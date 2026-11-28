@@ -2142,8 +2142,22 @@ async function main() {
     };
     const deskPt = await clickDesktop([winRect]);
     check("window: a free desktop point exists", !!deskPt, JSON.stringify(deskPt));
-    await sleep(2000);
-    const afterDesktop = await findHeader("calc-desktop-click", 139, 92, 246);
+    // Poll, don't single-read: under TCG load the header is
+    // transiently absent for seconds after the click (the focus
+    // settle lands late) and a fixed 2s wait fires too early —
+    // the m9 window flake (14x+: #194, #185, #196, #199, #198,
+    // #201, #203, #205, #206 x2). waitHeader returns as soon as
+    // the header is found, so the common case is faster than the
+    // old sleep; a genuinely buried window still fails loud at
+    // the deadline with the same name and detail.
+    const afterDesktop = await waitHeader(
+      "calc-desktop-click",
+      139,
+      92,
+      246,
+      (box) => !!box,
+      15000,
+    );
     check(
       "window: desktop click leaves the window visible (header still found)",
       !!afterDesktop.box,
@@ -2153,8 +2167,14 @@ async function main() {
     // and the tray) is shell chrome, not desktop — the window must
     // stay visible there too.
     await pointerClick(b.qmp, 1920, 1080, 960, 24);
-    await sleep(2000);
-    const afterTopBar = await findHeader("calc-topbar-click", 139, 92, 246);
+    const afterTopBar = await waitHeader(
+      "calc-topbar-click",
+      139,
+      92,
+      246,
+      (box) => !!box,
+      15000,
+    );
     check(
       "window: top-bar click leaves the window visible (header still found)",
       !!afterTopBar.box,
