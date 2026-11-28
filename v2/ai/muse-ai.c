@@ -103,6 +103,8 @@
 #define DEFAULT_KEY_FILE "/data/ai/muse-key"
 #define DEFAULT_CA_BUNDLE "/etc/ssl/certs/ca-certificates.crt"
 #define DEFAULT_GRANT "/usr/share/sevyn/ai/grant.json"
+#define DEFAULT_GOD_GRANT "/data/ai/grant-god.json"
+#define DEFAULT_GOD_MARKER "/data/ai/god-mode.json"
 #define DEFAULT_SETTINGS "/data/settings.json"
 #define DEFAULT_REGISTRY "/var/lib/sevyn/apps/registry.json"
 #define DEFAULT_AID_LOG "/data/logs/aid.log"
@@ -307,13 +309,57 @@ static char *read_key(void)
 /* grant + snapshot (context per ASK, §1.6)                            */
 /* ------------------------------------------------------------------ */
 
-/* Read the grant file and return a comma-separated permission list
+/* God mode (P2, design §2.4): the live grant is the god one only when
+ * the marker says god_mode is true AND the god grant parses — the
+ * daemon's eval_god_mode() rule, mirrored here so the model is told
+ * the grant that actually governs this ASK. A missing marker, an
+ * unparseable marker, or an unparseable god grant means standard
+ * mode. Evaluated once per ASK/session start; an in-flight ASK
+ * finishes under the grant it started with (design §2.5). The env
+ * names match the daemon's, so the backend inherits them (the daemon
+ * spawns it); the host tests flip god mode by pointing them at tmp
+ * files. */
+static int g_god_mode = 0;
+
+static int god_mode_on(void)
+{
+    const char *marker_path =
+        env_or("SEVYN_AI_GOD_MARKER", DEFAULT_GOD_MARKER);
+    char *text = read_file_cap(marker_path, 4096);
+    if (!text)
+        return 0;
+    char err[256];
+    jval_t *root = json_parse(text, err, sizeof(err));
+    free(text);
+    if (!root)
+        return 0;
+    int on = json_bool(json_obj_get(root, "god_mode"), 0);
+    json_free(root);
+    if (!on)
+        return 0;
+    /* The god grant must parse too — otherwise the daemon falls back
+     * to standard, and so must this prompt. */
+    const char *grant_path =
+        env_or("SEVYN_AI_GOD_GRANT", DEFAULT_GOD_GRANT);
+    char *gtext = read_file_cap(grant_path, 65536);
+    if (!gtext)
+        return 0;
+    jval_t *groot = json_parse(gtext, err, sizeof(err));
+    free(gtext);
+    if (!groot)
+        return 0;
+    const jval_t *perms = json_obj_get(groot, "permissions");
+    int ok = perms && perms->type == J_ARR;
+    json_free(groot);
+    return ok;
+}
+
+/* Read one grant file and return a comma-separated permission list
  * (malloc'd). Best-effort: an unreadable grant yields "unknown" —
  * the daemon is the authority on the grant, not this list; it is
  * only here so the model prefers actions the grant allows. */
-static char *grant_csv(void)
+static char *grant_csv_from(const char *path)
 {
-    const char *path = env_or("SEVYN_AI_GRANT", DEFAULT_GRANT);
     char *text = read_file_cap(path, 65536);
     if (!text)
         return strdup("unknown");
@@ -346,6 +392,16 @@ static char *grant_csv(void)
         return strdup("none");
     }
     return sb.data;
+}
+
+/* The grant that governs this ASK: the god grant when god mode is
+ * on, the standard grant otherwise. */
+static char *grant_csv(void)
+{
+    if (g_god_mode)
+        return grant_csv_from(
+            env_or("SEVYN_AI_GOD_GRANT", DEFAULT_GOD_GRANT));
+    return grant_csv_from(env_or("SEVYN_AI_GRANT", DEFAULT_GRANT));
 }
 
 /* Append the last `lines` lines of a file (best-effort) to sb. */
@@ -1091,8 +1147,10 @@ fail:
 
 /* The tools the model may call, OpenAI function-calling format.
  * READ is executed here (the backend reads the file and feeds the
- * content back); the rest become action lines for the daemon. */
-static const char *TOOLS_JSON =
+ * content back); the rest become action lines for the daemon.
+ * The base tools are offered in every session; the god tools
+ * (TOOLS_GOD_JSON) are appended only when god mode is on. */
+static const char *TOOLS_BASE_JSON =
     "["
     "{\"type\":\"function\",\"function\":{\"name\":\"launch\","
     "\"description\":\"Launch an app by id.\","
@@ -1140,8 +1198,34 @@ static const char *TOOLS_JSON =
     "Apply is god-mode-only; under the standard grant it is refused.\","
     "\"parameters\":{\"type\":\"object\",\"properties\":"
     "{\"action\":{\"type\":\"string\",\"description\":\"\\\"check\\\" or \\\"apply\\\" (default \\\"check\\\").\"}},"
-    "\"required\":[]}}}"
-    "]";
+    "\"required\":[]}}}";
+
+/* God-mode-only tools (P2): offered to the model only when god mode
+ * is on — a standard session never sees them, so the model cannot
+ * even propose them. The daemon still grant-checks every action
+ * line, so a hallucinated call is denied there too (defense in
+ * depth). Comma-leading fragment: build_request appends it after
+ * the base tools, then closes the array. */
+static const char *TOOLS_GOD_JSON =
+    ",{\"type\":\"function\",\"function\":{\"name\":\"install\","
+    "\"description\":\"Install a .sevyn app bundle from a file path. "
+    "God-mode-only. The bundle must be a valid .sevyn bundle; a "
+    "bundle that would replace or become a system app still needs "
+    "its signature.\","
+    "\"parameters\":{\"type\":\"object\",\"properties\":"
+    "{\"path\":{\"type\":\"string\",\"description\":\"Absolute path to the .sevyn bundle.\"}},"
+    "\"required\":[\"path\"]}}},"
+    "{\"type\":\"function\",\"function\":{\"name\":\"uninstall\","
+    "\"description\":\"Uninstall an app by id. God-mode-only. The "
+    "shell and terminal apps can never be uninstalled.\","
+    "\"parameters\":{\"type\":\"object\",\"properties\":"
+    "{\"id\":{\"type\":\"string\",\"description\":\"The app id to uninstall.\"}},"
+    "\"required\":[\"id\"]}}},"
+    "{\"type\":\"function\",\"function\":{\"name\":\"reboot\","
+    "\"description\":\"Reboot the device. God-mode-only. The device "
+    "goes down right after — only call it when the user asked for a "
+    "reboot.\","
+    "\"parameters\":{\"type\":\"object\",\"properties\":{}}}}";
 
 /* A list of JSON message objects (each a full {"role":...} object). */
 struct msg_list {
@@ -1220,7 +1304,10 @@ static char *build_request(const char *model, struct msg_list *ml)
         sb_append(&sb, ml->items[i]);
     }
     sb_append(&sb, "],\"tools\":");
-    sb_append(&sb, TOOLS_JSON);
+    sb_append(&sb, TOOLS_BASE_JSON);
+    if (g_god_mode)
+        sb_append(&sb, TOOLS_GOD_JSON);
+    sb_append(&sb, "]");
     sb_append(&sb, ",\"tool_choice\":\"auto\"}");
     return sb.data;
 }
@@ -1539,6 +1626,10 @@ int main(void)
         return 0;
     }
 
+    /* God mode is evaluated once here, before the prompt is built:
+     * the model is told the grant that actually governs this ASK. */
+    g_god_mode = god_mode_on();
+
     const char *api_base = env_or("MUSE_API_BASE", DEFAULT_API_BASE);
     const char *model = env_or("MUSE_MODEL", DEFAULT_MODEL);
     struct strbuf url;
@@ -1599,7 +1690,19 @@ int main(void)
               "8. update check asks whether a system update is "
               "available; update apply installs it and the device "
               "reboots. Apply is god-mode-only and is refused under "
-              "the standard grant — do not retry a refused apply.\"}");
+              "the standard grant — do not retry a refused apply. ");
+    if (g_god_mode) {
+        /* God mode is on: the grant line above already lists the
+         * god permissions, so these rules name what they mean. */
+        sb_append(&sys,
+                  "God mode is ON: you act with the user's full "
+                  "authority. install, uninstall, and reboot are "
+                  "available to you. The shell and terminal apps can "
+                  "never be uninstalled — do not try. A bundle that "
+                  "would replace or become a system app still needs "
+                  "its signature. Do not retry a refused god action. ");
+    }
+    sb_append(&sys, "\"}");
     if (msg_push(&msgs, sys.data) != 0) {
         sb_free(&sys);
         printf("ERR out of memory\n");
@@ -1929,6 +2032,51 @@ int main(void)
                         "\"apply\"");
                 }
                 free(act);
+            } else if (strcmp(c->name, "install") == 0 ||
+                       strcmp(c->name, "uninstall") == 0 ||
+                       strcmp(c->name, "reboot") == 0) {
+                /* P2 (god-mode tools): the model layer gates them —
+                 * they are only offered when god mode is on, so a
+                 * call here while god mode is off is a hallucinated
+                 * or scripted one. Refuse it here (no action line);
+                 * the daemon would deny it too if it ever reached
+                 * it (defense in depth). */
+                if (!g_god_mode) {
+                    struct strbuf em;
+                    if (sb_init(&em) == 0) {
+                        sb_append(&em, "ERR: ");
+                        sb_append(&em, c->name);
+                        sb_append(&em,
+                                  " needs god mode — the device "
+                                  "grant does not allow it");
+                        tool_err = em.data;
+                    }
+                } else if (strcmp(c->name, "install") == 0) {
+                    char *p = args_field(c->args_json, "path");
+                    if (p && p[0] != '\0') {
+                        struct strbuf sb;
+                        if (sb_init(&sb) == 0) {
+                            sb_append(&sb, "INSTALL ");
+                            sb_append(&sb, p);
+                            line = sb.data;
+                        }
+                    }
+                    free(p);
+                } else if (strcmp(c->name, "uninstall") == 0) {
+                    char *id = args_field(c->args_json, "id");
+                    if (id && id[0] != '\0') {
+                        struct strbuf sb;
+                        if (sb_init(&sb) == 0) {
+                            sb_append(&sb, "UNINSTALL ");
+                            sb_append(&sb, id);
+                            line = sb.data;
+                        }
+                    }
+                    free(id);
+                } else {
+                    /* reboot takes no arguments. */
+                    line = strdup("REBOOT");
+                }
             } else {
                 /* Unknown tool: tell the model so it can correct
                  * itself, and record nothing. */

@@ -24,6 +24,14 @@
 // installed apps" (15 apps) and "which ones can play music" (Just
 // Music, which only makes sense if the model saw the first turn) —
 // and "launch the Music app" gets a Music LAUNCH.
+//
+// P2 (god-mode model tools): "uninstall the test app" gets an
+// uninstall of a test app that is not installed, and "install the
+// missing bundle" gets an install of a bundle that does not exist.
+// The mock cannot know god mode — it always offers the call; the
+// model layer refuses it when god mode is off, and the daemon
+// executor fails it (not installed) when god mode is on. Either
+// way nothing is destroyed.
 const http = require("node:http");
 
 const PORT = 7071;
@@ -153,7 +161,10 @@ const server = http.createServer((req, res) => {
     //    first tool call — so P0 is unaffected.
     // 3. The CHAT prose branches (turn 1 lists, turn 2 remembers)
     //    and the CHAT music launch (turn 3).
-    // 4. Everything else gets the LAUNCH reply (P0 ASK).
+    // 4. The god-mode model-tool tasks (P2): uninstall / install.
+    //    These sit after the hasToolResult check so round 2 (the
+    //    model has seen the outcome) still gets no-tools.
+    // 5. Everything else gets the LAUNCH reply (P0 ASK).
     let reply;
     if (task.includes("session fix")) {
       if (sessionCount < SESSION_REPLIES.length) {
@@ -164,6 +175,10 @@ const server = http.createServer((req, res) => {
       }
     } else if (hasToolResult) {
       reply = NO_TOOLS_REPLY;
+    } else if (task.includes("uninstall the test app")) {
+      reply = toolReply("call_1", "uninstall", { id: "testapp" });
+    } else if (task.includes("install the missing bundle")) {
+      reply = toolReply("call_1", "install", { path: "/nonexistent.sevyn" });
     } else if (task.includes("launch the Music app")) {
       reply = LAUNCH_MUSIC_REPLY;
     } else if (task.includes("which ones can play music")) {

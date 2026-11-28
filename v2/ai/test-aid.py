@@ -1010,6 +1010,192 @@ def main():
               "LAUNCH" not in missing.stdout, missing.stdout)
         tls_good.stop()
 
+        # 14l. God-mode model tools (P2 follow-up): muse-ai offers
+        #      install / uninstall / reboot ONLY when god mode is on,
+        #      and the system prompt reports the god grant then.
+        #      The daemon-side executors are already proven in §16;
+        #      these checks prove the MODEL layer. god mode flips by
+        #      writing / removing the marker file + RELOAD (the same
+        #      reload_grant -> eval_god_mode path the CLI uses).
+        #      The section leaves god mode OFF (the marker removed):
+        #      §15's RELOADs must see the standard grant, and §16
+        #      starts from a fresh god-off state.
+        def set_god(on):
+            if on:
+                god_marker.write_text(json.dumps({
+                    "god_mode": True,
+                    "enabled_at": "2026-11-28T00:00:00Z",
+                    "enabled_by": "cli"}))
+            else:
+                god_marker.unlink(missing_ok=True)
+            c.send("RELOAD")
+            return c.readline().startswith("OK grant reloaded")
+
+        def god_status():
+            c.send("STATUS")
+            return c.readline()
+
+        def tool_names(request):
+            return [t["function"]["name"]
+                    for t in request.get("tools", [])]
+
+        def muse_ask(task, scenario):
+            """SELECT muse-ai, script the fake API, ASK, return the
+            daemon's reply line."""
+            c.send("SELECT muse-ai")
+            check("SELECT muse-ai ok (§14l)",
+                  c.readline() == "OK selected muse-ai")
+            fake_api.set_scenario(scenario)
+            fake_api.requests.clear()
+            c.send("ASK " + task)
+            return c.readline()
+
+        # 14l-a. God OFF: a scripted uninstall call is refused at
+        #      the MODEL layer — no action reaches the daemon, the
+        #      model is told the tool needs god mode, and the
+        #      offered tool list has no god tools.
+        check("god off to start (§14l)", set_god(False))
+        check("STATUS god_mode=off (§14l)",
+              "god_mode=off" in god_status())
+        reply = muse_ask("uninstall the notes app", [
+            resp_tool_calls([("call_1", "uninstall",
+                              {"id": "notes"})]),
+            resp_no_tools()])
+        check("ASK uninstall, god off -> 0/0/0 (model refuses)",
+              reply == "OK backend=muse-ai allowed=0 denied=0 "
+              "failed=0", reply)
+        check("god-off ASK made 2 API calls (refusal fed back)",
+              len(fake_api.requests) == 2,
+              f"requests={len(fake_api.requests)}")
+        check("god-off round 2 tells the model it needs god mode",
+              len(fake_api.requests) == 2 and
+              "needs god mode" in json.dumps(fake_api.requests[1]))
+        check("god-off tool list has no install/uninstall/reboot",
+              "install" not in tool_names(fake_api.requests[0]) and
+              "uninstall" not in tool_names(fake_api.requests[0]) and
+              "reboot" not in tool_names(fake_api.requests[0]),
+              str(tool_names(fake_api.requests[0])))
+        check("god-off prompt names the standard grant only",
+              "app.uninstall" not in
+              fake_api.requests[0]["messages"][0]["content"] and
+              "God mode is ON" not in
+              fake_api.requests[0]["messages"][0]["content"])
+        check("god-off refusal never reached appd",
+              "UNINSTALL notes" not in fake_appd.recorded())
+
+        # 14l-b. God ON: the same call runs — the tool list gains
+        #      the three god tools, the prompt names the god grant,
+        #      and appd records the UNINSTALL.
+        check("god on (§14l)", set_god(True))
+        check("STATUS god_mode=on (§14l)",
+              "god_mode=on" in god_status() and
+              "app.uninstall" in god_status())
+        reply = muse_ask("uninstall the notes app", [
+            resp_tool_calls([("call_1", "uninstall",
+                              {"id": "notes"})]),
+            resp_no_tools()])
+        check("ASK uninstall, god on -> allowed=1",
+              reply == "OK backend=muse-ai allowed=1 denied=0 "
+              "failed=0", reply)
+        check("god-on tool list has install/uninstall/reboot",
+              "install" in tool_names(fake_api.requests[0]) and
+              "uninstall" in tool_names(fake_api.requests[0]) and
+              "reboot" in tool_names(fake_api.requests[0]),
+              str(tool_names(fake_api.requests[0])))
+        check("god-on prompt names the god grant",
+              "God mode is ON" in
+              fake_api.requests[0]["messages"][0]["content"] and
+              "app.uninstall" in
+              fake_api.requests[0]["messages"][0]["content"])
+        check("god-on UNINSTALL reached appd",
+              wait_recorded(fake_appd, "UNINSTALL notes"))
+
+        # 14l-c. God ON install: the bundle path reaches appd.
+        reply = muse_ask("install the missing bundle", [
+            resp_tool_calls([("call_1", "install",
+                              {"path": "/tmp/test.sevyn"})]),
+            resp_no_tools()])
+        check("ASK install, god on -> allowed=1",
+              reply == "OK backend=muse-ai allowed=1 denied=0 "
+              "failed=0", reply)
+        check("god-on INSTALL reached appd",
+              wait_recorded(fake_appd, "INSTALL /tmp/test.sevyn"))
+
+        # 14l-d. God ON reboot: the fake CLI records the reboot
+        #      (no real reboot — the fake `sevyn` exits 0).
+        if cli_calls.exists():
+            cli_calls.unlink()
+        reply = muse_ask("reboot the device", [
+            resp_tool_calls([("call_1", "reboot", {})]),
+            resp_no_tools()])
+        check("ASK reboot, god on -> allowed=1",
+              reply == "OK backend=muse-ai allowed=1 denied=0 "
+              "failed=0", reply)
+        check("fake CLI saw reboot",
+              cli_calls.exists() and
+              "reboot" in cli_calls.read_text(),
+              cli_calls.read_text() if cli_calls.exists()
+              else "(none)")
+        check("REBOOT logged",
+              "AID REBOOT requested" in log_text())
+
+        # 14l-e. God ON, protected app: UNINSTALL terminal is
+        #      denied by the daemon and never reaches appd.
+        reply = muse_ask("uninstall the terminal", [
+            resp_tool_calls([("call_1", "uninstall",
+                              {"id": "terminal"})]),
+            resp_no_tools()])
+        check("ASK uninstall terminal, god on -> denied=1",
+              reply == "OK backend=muse-ai allowed=0 denied=1 "
+              "failed=0", reply)
+        check("appd never saw UNINSTALL terminal (§14l)",
+              "UNINSTALL terminal" not in fake_appd.recorded())
+        check("protected app denial logged (§14l)",
+              "protected app" in log_text())
+
+        # 14l-f. God OFF again: the gate is restored without a
+        #      restart, and the model is no longer offered the tools.
+        check("god off again (§14l)", set_god(False))
+        check("STATUS god_mode=off again (§14l)",
+              "god_mode=off" in god_status())
+        reply = muse_ask("uninstall the notes app", [
+            resp_tool_calls([("call_1", "uninstall",
+                              {"id": "notes"})]),
+            resp_no_tools()])
+        check("ASK uninstall, god off again -> 0/0/0",
+              reply == "OK backend=muse-ai allowed=0 denied=0 "
+              "failed=0", reply)
+        check("god-off again: tool list has no god tools",
+              "install" not in tool_names(fake_api.requests[0]) and
+              "uninstall" not in tool_names(fake_api.requests[0]) and
+              "reboot" not in tool_names(fake_api.requests[0]))
+
+        # 14l-g. God ON in a session: the install runs and the
+        #      RESULT OK is fed back to the model (round 2).
+        check("god on for the session (§14l)", set_god(True))
+        c.send("SELECT muse-ai")
+        check("SELECT muse-ai ok (§14l)",
+              c.readline() == "OK selected muse-ai")
+        fake_api.set_scenario([
+            resp_tool_calls([("call_1", "install",
+                              {"path": "/tmp/test.sevyn"})]),
+            resp_no_tools(),
+        ])
+        fake_api.requests.clear()
+        c.send("SESSION install the test bundle")
+        reply = c.readline()
+        check("SESSION install, god on -> allowed=1",
+              reply == "OK backend=muse-ai allowed=1 denied=0 "
+              "failed=0", reply)
+        check("session install reached appd",
+              wait_recorded(fake_appd, "INSTALL /tmp/test.sevyn"))
+        check("session round 2 carried the RESULT OK",
+              len(fake_api.requests) == 2 and
+              "RESULT OK" in json.dumps(fake_api.requests[1]))
+        check("god off at the end of §14l", set_god(False))
+        check("STATUS god_mode=off at the end of §14l",
+              "god_mode=off" in god_status())
+
         # 15. P1: WRITE (+ .sevyn-bak undo), UPDATE, session
         #     protocol. The widened grant names file.write +
         #     system.update; the standard grant names neither.
