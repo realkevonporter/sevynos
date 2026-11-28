@@ -51,6 +51,62 @@ def wait_for(name, pred, timeout=10.0, interval=0.1):
     return False
 
 
+def wait_stopped(sub, app_id, remaining, timeout=15.0):
+    """Wait for the STOPPED event for app_id carrying `remaining`.
+
+    Reads EVENT STOPPED lines until one matches (id, remaining).
+    Lines that do not match are kept in a spill buffer on the
+    client (sub.stopped_spill) instead of being discarded, so a
+    later wait_stopped call can still match them: a spontaneous
+    "EVENT STOPPED notes 0 1" read while waiting for files must
+    still be there for the notes checks afterwards. The exit
+    reason is deliberately NOT matched: under load a host can
+    already have exited on its own (its sleep expiring) before
+    CLOSE is processed, so the daemon correctly reports reason
+    "0" instead of "signal 15" — and a stale line from an earlier
+    close can also be ahead in the stream. Either one used to be
+    taken by the old single read_until("EVENT STOPPED") == <exact
+    string>, failing all three section-9 checks at once (4 hits:
+    main 041749b7 M12, #203 m8 head 01b641d4, #207 M12, #208 m4
+    head fd747b63). Reproduced locally 2/40 runs (and again with
+    full stream capture): a 41 s run let the 30 s sleeps expire
+    mid-section-9, and the stream read ["EVENT STOPPED notes 0 1",
+    "EVENT STOPPED notes signal 15 0", "EVENT STOPPED files 0 0"]
+    — the first line shifted every later read by one. The
+    remaining count is the bookkeeping under test, so it is still
+    asserted exactly; the reason is timing-dependent under load.
+    Returns (line, seen); line is "" on timeout.
+    """
+    deadline = time.time() + timeout
+
+    def matches(line):
+        parts = line.split(" ")
+        return (len(parts) >= 4 and parts[2] == app_id and
+                parts[-1] == str(remaining))
+
+    spill = getattr(sub, "stopped_spill", None)
+    if spill is None:
+        spill = sub.stopped_spill = []
+    for i, line in enumerate(spill):
+        if matches(line):
+            del spill[i]
+            return line, list(spill)
+    seen = list(spill)
+    try:
+        while time.time() < deadline:
+            line = sub.read_until(
+                "EVENT STOPPED", timeout=max(deadline - time.time(), 0.1))
+            seen.append(line)
+            if matches(line):
+                return line, seen
+            spill.append(line)
+    except (socket.timeout, EOFError):
+        pass
+    finally:
+        sub.s.settimeout(10)
+    return "", seen
+
+
 def sha256_hex(data: bytes) -> str:
     import hashlib
     return hashlib.sha256(data).hexdigest()
@@ -197,7 +253,9 @@ def main():
         f"echo \"FAKE-HOST args: $@\" >> \"{fake_host_log}\"\n"
         "echo \"HOST app running (SEVYNOS_M3_APP_READY) $@\"\n"
         "if [ \"$FAKE_HOST_MODE\" = \"crash\" ]; then exit 1; fi\n"
-        "exec sleep \"${FAKE_HOST_SLEEP:-30}\"\n")
+        # 300 s default, matching FAKE_HOST_SLEEP in env below: a
+        # host must not expire mid-test (see the env comment).
+        "exec sleep \"${FAKE_HOST_SLEEP:-300}\"\n")
     fake_host.chmod(0o755)
 
     env = {
@@ -211,6 +269,13 @@ def main():
         "SEVYN_APPS_SOCK": str(sock_path),
         "SEVYN_APP_CTL": str(ctl_path),
         "FAKE_HOST_MODE": "ok",
+        # Hosts must not expire mid-test: a sleep that runs out
+        # makes the daemon report a spontaneous STOPPED (reason
+        # "0") that shifts the section-9 event reads. 300 s is
+        # past the test's own 120 s per-run timeout, and it is set
+        # here (not just as the script default) so an ambient
+        # FAKE_HOST_SLEEP cannot shrink it.
+        "FAKE_HOST_SLEEP": "300",
     }
     appd_log = open(tmp / "appd.log", "w")
     appd = subprocess.Popen([str(appd_bin)], env=env, stdout=appd_log,
@@ -344,7 +409,9 @@ def main():
             "#!/bin/sh\n"
             f"echo \"FAKE-HOST args: $@\" >> \"{fake_host_log}\"\n"
             "echo \"HOST app running (SEVYNOS_M3_APP_READY) $@\"\n"
-            "exec sleep \"${FAKE_HOST_SLEEP:-30}\"\n")
+            # 300 s default, matching FAKE_HOST_SLEEP in env: a host
+            # must not expire mid-test (see the env comment).
+            "exec sleep \"${FAKE_HOST_SLEEP:-300}\"\n")
         fake_host.chmod(0o755)
         ctl_w = open(ctl_path, "w")
         ctl_w.write("PING\n")
@@ -420,19 +487,23 @@ def main():
         c.send("CLOSE files")
         check("CLOSE files ok (2nd time)",
               c.readline() == "OK closed files")
-        check("files stopped after close",
-              sub.read_until("EVENT STOPPED") ==
-              "EVENT STOPPED files signal 15 0")
+        # Wait for the files STOPPED event with remaining 0 instead
+        # of taking the first STOPPED line: see wait_stopped.
+        _stopped, _seen = wait_stopped(sub, "files", 0)
+        check("files stopped after close", _stopped != "",
+              f"saw {_seen}")
         # CLOSE notes closes BOTH instances: the first STOPPED
-        # carries remaining 1, the second remaining 0.
+        # carries remaining 1, the second remaining 0. Each check
+        # waits for its own (notes, remaining) event — see
+        # wait_stopped.
         c.send("CLOSE notes")
         check("CLOSE notes ok", c.readline() == "OK closed notes")
+        _stopped, _seen = wait_stopped(sub, "notes", 1)
         check("first notes STOPPED carries remaining 1",
-              sub.read_until("EVENT STOPPED") ==
-              "EVENT STOPPED notes signal 15 1")
+              _stopped != "", f"saw {_seen}")
+        _stopped, _seen = wait_stopped(sub, "notes", 0)
         check("second notes STOPPED carries remaining 0",
-              sub.read_until("EVENT STOPPED") ==
-              "EVENT STOPPED notes signal 15 0")
+              _stopped != "", f"saw {_seen}")
         check("notes pid files removed", wait_for(
             "notes pid files gone",
             lambda: not (run / "notes.pid").exists() and
