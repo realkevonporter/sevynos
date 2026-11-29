@@ -1375,7 +1375,16 @@ void Wayland::onDataDeviceDrop(void* data, wl_data_device* device) {
     self->dragOfferMimes_.clear();
     return;
   }
+  // The receive must reach the compositor BEFORE the blocking read
+  // below: this handler runs inside wl_display_dispatch, and the
+  // request otherwise sits in the outgoing buffer until dispatch
+  // returns — the source is never asked, the read times out, and
+  // the send arrives only after the drop is already logged empty
+  // (m9 job 141335361783: drop "(0 files)" at [424314], send at
+  // [424403], 89 ms after the 2000 ms read gave up). Flush it out
+  // now so the roundtrip starts before we wait on it.
   wl_data_offer_receive(self->dragOffer_, mime.c_str(), fds[1]);
+  wl_display_flush(self->display_);
   close(fds[1]);
   std::string text = readTextFromFd(fds[0], kFileDragMaxBytes, 2000);
   close(fds[0]);
