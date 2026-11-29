@@ -1196,6 +1196,99 @@ def main():
         check("STATUS god_mode=off at the end of §14l",
               "god_mode=off" in god_status())
 
+        # 14m. God-mode app-build flow (bundle authoring): the
+        #      model is told it may build a new app — the one
+        #      exception to rule 1 — and the WRITE path creates the
+        #      missing workspace parents. God off, the prompt never
+        #      mentions the flow. The scripted model writes a
+        #      manifest + index under <write-root>/ai/apps/
+        #      tictactoe/ (no parent exists yet), runs exec "app
+        #      build … --out …", then installs the bundle.
+        #      The section leaves god mode OFF, as §14l did.
+        ws = read_root / "ai" / "apps" / "tictactoe"
+        manifest_path = str(ws / "manifest.json")
+        index_path = str(ws / "index.tsx")
+        bundle_path = str(read_root / "ai" / "apps" / "tictactoe.sevyn")
+        manifest = ('{"id":"tictactoe","name":"Tic Tac Toe",'
+                    '"version":"1.0.0","color":"#5B5BD6","glyph":"X"}')
+        index = ('import * as React from "react";\n'
+                 'import { View, Text } from "sevyn-renderer";\n'
+                 'render(<View><Text>Tic Tac Toe</Text></View>);')
+        # 14m-a. God OFF: the prompt never mentions building an
+        #      app — the flow is god-mode-only.
+        check("god off to start (§14m)", set_god(False))
+        reply = muse_ask("build me a tic tac toe app", [
+            resp_no_tools()])
+        check("ASK build app, god off -> 0/0/0",
+              reply == "OK backend=muse-ai allowed=0 denied=0 "
+              "failed=0", reply)
+        check("god-off prompt never mentions the build flow",
+              "Building an app" not in
+              fake_api.requests[0]["messages"][0]["content"] and
+              "/data/ai/apps/" not in
+              fake_api.requests[0]["messages"][0]["content"])
+        # 14m-b. God ON, in a SESSION (the sidebar's mode): the
+        #      prompt authorizes the flow, the exec tool names the
+        #      app build verb, and the scripted build runs end to
+        #      end — one action per round, RESULT fed back each time.
+        #      (ASK mode ends the loop after one action, so a
+        #      multi-step build can only run as a session.)
+        check("god on (§14m)", set_god(True))
+        if cli_calls.exists():
+            cli_calls.unlink()
+        c.send("SELECT muse-ai")
+        check("SELECT muse-ai ok (§14m)",
+              c.readline() == "OK selected muse-ai")
+        fake_api.set_scenario([
+            resp_tool_calls([("call_1", "write",
+                              {"path": manifest_path,
+                               "content": manifest})]),
+            resp_tool_calls([("call_2", "write",
+                              {"path": index_path,
+                               "content": index})]),
+            resp_tool_calls([("call_3", "exec",
+                              {"args": "app build " + str(ws) +
+                               " --out " + bundle_path})]),
+            resp_tool_calls([("call_4", "install",
+                              {"path": bundle_path})]),
+            resp_no_tools()])
+        fake_api.requests.clear()
+        c.send("SESSION build me a tic tac toe app")
+        reply = c.readline()
+        check("SESSION build app, god on -> allowed=4",
+              reply == "OK backend=muse-ai allowed=4 denied=0 "
+              "failed=0", reply)
+        check("god-on prompt authorizes the build flow",
+              "Building an app" in
+              fake_api.requests[0]["messages"][0]["content"] and
+              "/data/ai/apps/" in
+              fake_api.requests[0]["messages"][0]["content"] and
+              "app build" in
+              fake_api.requests[0]["messages"][0]["content"])
+        check("exec tool description names app build",
+              any("app build" in t["function"]["description"]
+                  for t in fake_api.requests[0].get("tools", [])
+                  if t["function"]["name"] == "exec"),
+              str([t["function"]["name"]
+                   for t in fake_api.requests[0].get("tools", [])]))
+        check("manifest written under the new workspace",
+              (ws / "manifest.json").exists() and
+              (ws / "manifest.json").read_text() == manifest)
+        check("index written under the new workspace",
+              (ws / "index.tsx").exists() and
+              (ws / "index.tsx").read_text() == index)
+        check("fake CLI saw app build with --out",
+              cli_calls.exists() and
+              ("app build " + str(ws) + " --out " + bundle_path)
+              in cli_calls.read_text(),
+              cli_calls.read_text() if cli_calls.exists()
+              else "(none)")
+        check("INSTALL reached appd",
+              wait_recorded(fake_appd, "INSTALL " + bundle_path))
+        check("god off at the end of §14m", set_god(False))
+        check("STATUS god_mode=off at the end of §14m",
+              "god_mode=off" in god_status())
+
         # 15. P1: WRITE (+ .sevyn-bak undo), UPDATE, session
         #     protocol. The widened grant names file.write +
         #     system.update; the standard grant names neither.

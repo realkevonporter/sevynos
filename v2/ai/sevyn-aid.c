@@ -1319,6 +1319,53 @@ static int write_path_allowed(const char *path)
     return 1;
 }
 
+/* The app-build workspace: the one tree WRITE may create parent
+ * directories under. Production: /data/ai/apps/. Under the
+ * test-only write root it is <root>/ai/apps/ (same relative shape),
+ * so the host tests can exercise it. */
+static int under_app_workspace(const char *path)
+{
+    char prefix[192];
+    const char *root = g_write_root;
+    int n;
+    if (root && *root) {
+        size_t rn = strlen(root);
+        if (rn > 0 && root[rn - 1] == '/')
+            n = snprintf(prefix, sizeof(prefix), "%sai/apps/", root);
+        else
+            n = snprintf(prefix, sizeof(prefix), "%s/ai/apps/", root);
+    } else {
+        n = snprintf(prefix, sizeof(prefix), "/data/ai/apps/");
+    }
+    if (n < 0 || (size_t)n >= sizeof(prefix))
+        return 0;
+    return strncmp(path, prefix, (size_t)n) == 0;
+}
+
+/* mkdir -p for a directory path (0755): create every missing
+ * component. Returns 0 when the path is a directory afterwards.
+ * A non-directory in the way fails. */
+static int mkdir_p(const char *path)
+{
+    char tmp[160];
+    size_t n = strlen(path);
+    struct stat st;
+    if (n == 0 || n >= sizeof(tmp))
+        return -1;
+    memcpy(tmp, path, n + 1);
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            if (mkdir(tmp, 0755) != 0 && errno != EEXIST)
+                return -1;
+            *p = '/';
+        }
+    }
+    if (mkdir(tmp, 0755) != 0 && errno != EEXIST)
+        return -1;
+    return (stat(tmp, &st) == 0 && S_ISDIR(st.st_mode)) ? 0 : -1;
+}
+
 /* Decode the wire content: \n -> newline, \t -> tab, \\ ->
  * backslash; any other \x stays literal (backslash + char).
  * Returns malloc'd text. */
@@ -1452,9 +1499,13 @@ static int exec_write(const struct action *a, char *err, size_t errcap)
             return -1;
         }
     } else {
-        /* A new file: the parent directory must already exist.
-         * The path is an action token (127 chars), so the parent
-         * fits in 128. */
+        /* A new file: the parent directory must already exist —
+         * except under the app-build workspace, where the missing
+         * parent chain is a new app's source dir and is created.
+         * Everywhere else a missing parent is still a refusal, and
+         * a non-directory in the way is never replaced. The path
+         * is an action token (127 chars), so the parent fits
+         * in 128. */
         char parent[128];
         snprintf(parent, sizeof(parent), "%s", path);
         char *slash = strrchr(parent, '/');
@@ -1466,10 +1517,17 @@ static int exec_write(const struct action *a, char *err, size_t errcap)
         *slash = '\0';
         struct stat pst;
         if (stat(parent, &pst) != 0 || !S_ISDIR(pst.st_mode)) {
-            free(content);
-            snprintf(err, errcap,
-                     "WRITE parent directory missing: %s", parent);
-            return -1;
+            if (stat(parent, &pst) != 0 &&
+                under_app_workspace(path) &&
+                mkdir_p(parent) == 0 &&
+                stat(parent, &pst) == 0 && S_ISDIR(pst.st_mode)) {
+                log_line("AID WRITE mkdir %s (app workspace)", parent);
+            } else {
+                free(content);
+                snprintf(err, errcap,
+                         "WRITE parent directory missing: %s", parent);
+                return -1;
+            }
         }
     }
     if (write_file_atomic(path, content) != 0) {

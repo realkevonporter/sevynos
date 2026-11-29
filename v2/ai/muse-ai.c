@@ -574,6 +574,53 @@ static int write_path_allowed(const char *path)
     return 1;
 }
 
+/* The app-build workspace: the one tree WRITE may create parent
+ * directories under. Production: /data/ai/apps/. Under the
+ * test-only write root it is <root>/ai/apps/ (same relative shape),
+ * so the host tests can exercise it. */
+static int under_app_workspace(const char *path)
+{
+    char prefix[192];
+    const char *root = getenv("SEVYN_AI_WRITE_ROOT");
+    int n;
+    if (root && *root) {
+        size_t rn = strlen(root);
+        if (rn > 0 && root[rn - 1] == '/')
+            n = snprintf(prefix, sizeof(prefix), "%sai/apps/", root);
+        else
+            n = snprintf(prefix, sizeof(prefix), "%s/ai/apps/", root);
+    } else {
+        n = snprintf(prefix, sizeof(prefix), "/data/ai/apps/");
+    }
+    if (n < 0 || (size_t)n >= sizeof(prefix))
+        return 0;
+    return strncmp(path, prefix, (size_t)n) == 0;
+}
+
+/* mkdir -p for a directory path (0755): create every missing
+ * component. Returns 0 when the path is a directory afterwards.
+ * A non-directory in the way fails. */
+static int mkdir_p(const char *path)
+{
+    char tmp[160];
+    size_t n = strlen(path);
+    struct stat st;
+    if (n == 0 || n >= sizeof(tmp))
+        return -1;
+    memcpy(tmp, path, n + 1);
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            if (mkdir(tmp, 0755) != 0 && errno != EEXIST)
+                return -1;
+            *p = '/';
+        }
+    }
+    if (mkdir(tmp, 0755) != 0 && errno != EEXIST)
+        return -1;
+    return (stat(tmp, &st) == 0 && S_ISDIR(st.st_mode)) ? 0 : -1;
+}
+
 /* Validate a WRITE before emitting it: path allowed, and (when the
  * file exists) a regular file within the read cap, so the model
  * does not replace a file it could not have fully read. A new file
@@ -616,6 +663,14 @@ static int write_precheck(const char *path, char *err, size_t errcap)
     *slash = '\0';
     struct stat pst;
     if (stat(parent, &pst) != 0 || !S_ISDIR(pst.st_mode)) {
+        /* App-build workspace: a new app's source dir may not
+         * exist yet — create the missing parent chain there.
+         * Everywhere else a missing parent is still a refusal,
+         * and a non-directory in the way is never replaced. */
+        if (stat(parent, &pst) != 0 && under_app_workspace(path) &&
+            mkdir_p(parent) == 0 &&
+            stat(parent, &pst) == 0 && S_ISDIR(pst.st_mode))
+            return 1;
         snprintf(err, errcap, "parent directory missing: %s", parent);
         return 0;
     }
@@ -1178,7 +1233,8 @@ static const char *TOOLS_BASE_JSON =
     "{\"path\":{\"type\":\"string\",\"description\":\"Absolute path to read.\"}},"
     "\"required\":[\"path\"]}}},"
     "{\"type\":\"function\",\"function\":{\"name\":\"exec\","
-    "\"description\":\"Run sevyn CLI verbs (e.g. \\\"update status\\\"). "
+    "\"description\":\"Run sevyn CLI verbs (e.g. \\\"update status\\\", "
+    "\\\"app build <src-dir>\\\"). "
     "Never a shell command; only sevyn verbs.\","
     "\"parameters\":{\"type\":\"object\",\"properties\":"
     "{\"args\":{\"type\":\"string\",\"description\":\"The sevyn CLI arguments, e.g. \\\"update status\\\".\"}},"
@@ -1187,7 +1243,10 @@ static const char *TOOLS_BASE_JSON =
     "\"description\":\"Replace a file's content. Only /data/ and "
     "/var/lib/sevyn/ are writable; the previous copy is kept as "
     "<path>.sevyn-bak. The existing file must be 64 KiB or smaller, "
-    "and the content must fit one action line (about 1900 bytes).\","
+    "and the content must fit one action line (about 1900 bytes). "
+    "When building an app in god mode, new files under "
+    "/data/ai/apps/<id>/ are allowed; everywhere else write replaces "
+    "an existing file.\","
     "\"parameters\":{\"type\":\"object\",\"properties\":"
     "{\"path\":{\"type\":\"string\",\"description\":\"Absolute path to write.\"},"
     "\"content\":{\"type\":\"string\",\"description\":\"The new file content.\"}},"
@@ -1700,7 +1759,24 @@ int main(void)
                   "available to you. The shell and terminal apps can "
                   "never be uninstalled — do not try. A bundle that "
                   "would replace or become a system app still needs "
-                  "its signature. Do not retry a refused god action. ");
+                  "its signature. Do not retry a refused god action. "
+                  "Building an app is the one exception to rule 1: "
+                  "when the user asks you to build an app, you may "
+                  "create it. Choose an app id from the request "
+                  "(lowercase letters, digits, - and _, 1-64 "
+                  "characters, first character a lowercase letter or "
+                  "digit; e.g. \\\"tic tac toe\\\" becomes \\\"tictactoe\\\"). "
+                  "Write its manifest.json and index.tsx under "
+                  "/data/ai/apps/<id>/. New files are allowed ONLY "
+                  "there; write stays replace-only everywhere else. "
+                  "Each write must fit one action line (about 1900 "
+                  "bytes): write a longer source in successive full "
+                  "rewrites, each adding the next piece. Then run "
+                  "exec \\\"app build /data/ai/apps/<id> --out "
+                  "/data/ai/apps/<id>.sevyn\\\", then install the "
+                  "bundle, then launch the app. Never put "
+                  "system:true or protected:true in a manifest: user "
+                  "apps are unsigned and never system. ");
     }
     sb_append(&sys, "\"}");
     if (msg_push(&msgs, sys.data) != 0) {
