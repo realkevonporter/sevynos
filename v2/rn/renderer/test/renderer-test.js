@@ -1722,6 +1722,220 @@ check("context menu: a plain View with onContextMenu emits a hit rect", () => {
 });
 
 // Restore the shell tree for a clean end state.
+// --- AI sidebar text wrap (2026-11-28) -------------------------------
+// Kevon's GF65 photo: the sent text spilled outside the chat pill and
+// the input text spilled outside the well. Root cause was the
+// renderer, not the sidebar: installTextMeasure passed maxW = 0 for
+// an exactly-constrained width, so a stretched Text reported
+// single-line height while the painter wrapped it into several lines.
+// The mock never passes at-most (2) and never stretches measure
+// children, so the installed measure function is tested directly.
+check("Text measure: exact width wraps the height, at-most wraps the width", () => {
+  function MeasureApp() {
+    return h(
+      "View",
+      { style: { width: 400, height: 100 } },
+      h(
+        "Text",
+        { style: { fontSize: 14 } },
+        "do you know the name of this operating system?",
+      ),
+    );
+  }
+  renderer.update(h(MeasureApp));
+  const inst = [...renderer._instancesByYogaId.values()].find((i) => i.type === "Text");
+  assert.ok(inst, "text instance exists");
+  const measure = Sevyn._nodes.get(inst.yogaId).measure;
+  assert.equal(typeof measure, "function", "measure function installed");
+  // Exactly 256 wide: the height must be the wrapped height (2 lines
+  // at 17.5px), not the single-line height — the old code returned
+  // 17.5 here while the painter drew 35px, spilling below the pill.
+  const exact = measure(256, 1, 0, 0);
+  assert.equal(exact.width, 256, "exact width wins");
+  assert.equal(exact.height, 35, "exact width wraps to two lines");
+  // At-most 256 wide: the width must be the longest wrapped line
+  // (215.6px), not the unwrapped single-line width (354.2px).
+  const atMost = measure(256, 2, 0, 0);
+  assert.ok(
+    atMost.width <= 256 && atMost.width > 200,
+    "at-most width is the wrapped width, got " + atMost.width,
+  );
+  assert.equal(atMost.height, 35, "at-most height is the wrapped height");
+  // Undefined: the full single-line size, as before.
+  const undef = measure(0, 0, 0, 0);
+  assert.ok(
+    Math.abs(undef.width - 354.2) < 0.01,
+    "undefined width is the full line, got " + undef.width,
+  );
+  assert.equal(undef.height, 17.5, "undefined height is one line");
+  renderer.update(h(App));
+});
+
+check("Text measure: multi-paragraph prose measures its painted height", () => {
+  // The AI rows (sidebar + full-screen): the prose carries \n
+  // paragraph breaks. The old code measured one line (17.5px) while
+  // the painter drew every paragraph, so rows printed on top of each
+  // other. The height must equal the painted lines at the exact width.
+  const prose =
+    "I can build that here — creating an app would need file writes.\nCommon permissions are cli.exec, camera, and status.read.";
+  function ProseApp() {
+    return h(
+      "View",
+      { style: { width: 400, height: 200 } },
+      h("Text", { style: { width: 256, fontSize: 14 } }, prose),
+    );
+  }
+  renderer.update(h(ProseApp));
+  const ops = lastPresent().ops;
+  const textOp = ops.find(
+    (o) => o.type === "text" && o.text.includes("Common permissions"),
+  );
+  assert.ok(textOp, "prose presented");
+  assert.equal(textOp.text.split("\n").length, 4, "prose paints four lines");
+  const inst = [...renderer._instancesByYogaId.values()].find((i) => i.type === "Text");
+  const layout = Sevyn.yogaGetLayout(inst.yogaId);
+  assert.equal(layout.width, 256, "text node is the exact width");
+  assert.equal(layout.height, 70, "text node is four lines tall");
+  renderer.update(h(App));
+});
+
+// --- TextInput scroll + clip (2026-11-28) ------------------------------
+// The AI sidebar's input well: padded, fixed width, long value. The
+// old code drew the value un-wrapped from the node's left edge with
+// no clip, so it spilled over the well's right border (and ignored
+// the well's own padding on the left).
+const longInputSelections = [];
+function LongInputApp() {
+  const [value, setValue] = React.useState(
+    "This is a test to show you the broken design",
+  );
+  return h(
+    "View",
+    { style: { width: 360, height: 100, backgroundColor: "#0b1220" } },
+    h("TextInput", {
+      value,
+      onChangeText: setValue,
+      onSelectionChange: (e) => longInputSelections.push(e.nativeEvent.selection),
+      autoFocus: true,
+      style: {
+        width: 210,
+        height: 40,
+        paddingLeft: 12,
+        paddingRight: 12,
+        backgroundColor: "#1f2937",
+        fontSize: 14,
+        color: "#ffffff",
+      },
+    }),
+  );
+}
+
+check("TextInput: long text scrolls inside the well and clips", () => {
+  renderer.update(h(LongInputApp));
+  const ops = lastPresent().ops;
+  const input = ops.find(
+    (o) => o.type === "rect" && o.color === "#1f2937" && o.nodeId >= 0,
+  );
+  assert.ok(input, "input well presented");
+  assert.equal(input.w, 210, "well width");
+  const clip = ops.find((o) => o.type === "pushClip");
+  assert.ok(clip, "input text is clipped");
+  assert.equal(clip.x, input.x + 12, "clip starts at the content edge");
+  assert.equal(clip.w, input.w - 24, "clip spans the content width");
+  const clipIdx = ops.indexOf(clip);
+  const popIdx = ops.findIndex((o) => o.type === "popClip");
+  assert.ok(popIdx > clipIdx, "clip is popped after the text");
+  const textOp = ops.find(
+    (o) => o.type === "text" && o.text.startsWith("This is a test"),
+  );
+  assert.ok(textOp, "input text presented");
+  assert.ok(
+    textOp.x < input.x + 12,
+    "long text scrolls left so the caret stays visible, got " + textOp.x,
+  );
+  assert.equal(textOp.w, input.w - 24, "text op spans the content width");
+  const c = caret();
+  assert.ok(c, "caret drawn");
+  assert.ok(
+    Math.abs(c.x + c.w - (input.x + input.w - 12)) < 0.01,
+    "caret sits at the content right edge, got " + c.x,
+  );
+});
+
+check("TextInput: click at the visible left edge lands mid-text", () => {
+  // The value is 44 chars and the caret starts at the end, so the
+  // text is scrolled right (scrollX 155.8). A click just inside the
+  // content left edge must map through the scroll to the char under
+  // it (offset 20) — with the old (unscrolled) math it would land
+  // near offset 0 instead.
+  const ops = lastPresent().ops;
+  const input = ops.find(
+    (o) => o.type === "rect" && o.color === "#1f2937" && o.nodeId >= 0,
+  );
+  assert.ok(input, "input well presented");
+  longInputSelections.length = 0;
+  pressAt(input.x + 13, input.y + 20, 1, input.nodeId);
+  releaseAt(input.x + 13, input.y + 20, 1);
+  assert.ok(longInputSelections.length > 0, "click placed the caret");
+  const sel = longInputSelections[longInputSelections.length - 1];
+  assert.equal(sel.start, 20, "click at the left edge lands mid-text");
+  assert.equal(sel.end, 20, "click is a caret, not a range");
+  // The caret at offset 20 fits, so the text scrolls back to the
+  // start and the caret sits at the content edge + 20 chars.
+  const c = caret();
+  assert.ok(c, "caret drawn after the click");
+  assert.ok(
+    Math.abs(c.x - (input.x + 12 + 20 * 7.7 + 1)) < 0.01,
+    "caret follows the click, got " + c.x,
+  );
+  renderer.update(h(App));
+});
+
+function ShortInputApp() {
+  const [value, setValue] = React.useState("hi");
+  return h(
+    "View",
+    { style: { width: 360, height: 100, backgroundColor: "#0b1220" } },
+    h("TextInput", {
+      value,
+      onChangeText: setValue,
+      autoFocus: true,
+      style: {
+        width: 210,
+        height: 40,
+        paddingLeft: 12,
+        paddingRight: 12,
+        backgroundColor: "#1f2937",
+        fontSize: 14,
+        color: "#ffffff",
+      },
+    }),
+  );
+}
+
+check("TextInput: short text starts at the content edge, no scroll", () => {
+  renderer.update(h(ShortInputApp));
+  const ops = lastPresent().ops;
+  const input = ops.find(
+    (o) => o.type === "rect" && o.color === "#1f2937" && o.nodeId >= 0,
+  );
+  assert.ok(input, "input well presented");
+  const textOp = ops.find((o) => o.type === "text" && o.text === "hi");
+  assert.ok(textOp, "input text presented");
+  assert.equal(
+    textOp.x,
+    input.x + 12,
+    "short text starts at the content edge, not the well edge",
+  );
+  const c = caret();
+  assert.ok(c, "caret drawn");
+  assert.ok(
+    Math.abs(c.x - (input.x + 12 + 2 * 7.7 + 1)) < 0.01,
+    "caret follows the short text, got " + c.x,
+  );
+  renderer.update(h(App));
+});
+
 renderer.update(h(App));
 
 // --- App store: first-boot race (M9) -----------------------------------

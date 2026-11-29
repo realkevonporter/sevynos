@@ -245,10 +245,31 @@ function installTextMeasure(inst) {
     const font = fontOf(inst);
     const text = textContent(inst);
     // widthMode: 0 undefined, 1 exactly, 2 at-most (matches Yoga).
-    const maxW = wm === 2 ? w : 0;
+    // An exact width is a wrap constraint, not a free pass: the
+    // height must be the WRAPPED height at that width. The old code
+    // passed maxW = 0 for exactly, so a Text stretched to an exact
+    // width reported single-line height while the painter wrapped it
+    // into several lines — the extra lines painted outside the node's
+    // box (the AI sidebar bubble: text spilled below the pill, and
+    // wrapped AI prose overlapped the next row). At-most needs the
+    // wrapped width too: measureText returns the unwrapped width even
+    // when it wrapped, so a Text measured at-most sized to its full
+    // single-line width and overflowed its parent horizontally.
+    const maxW = wm === 2 || wm === 1 ? w : 0;
     const m = Sevyn.measureText(text, font.size, font.bold, maxW);
+    // Wrapped width: the longest wrapped line (maxW > 0), else the
+    // full width. Wrap here and measure each line — the painter draws
+    // exactly this wrap, so measure and paint agree.
+    let width = m.width;
+    if (maxW > 0) {
+      const wrapped = wrapText(text, font.size, font.bold, maxW);
+      width = 0;
+      for (const line of wrapped.split("\n")) {
+        width = Math.max(width, Sevyn.measureText(line, font.size, font.bold, 0).width);
+      }
+    }
     // Exactly-constrained width wins; otherwise the measured width.
-    const width = wm === 1 ? w : m.width;
+    if (wm === 1) width = w;
     return { width, height: m.height };
   });
 }
@@ -279,7 +300,17 @@ function installTextInputMeasure(inst) {
       : display;
     const lines = multiline ? wrapped.split("\n").length : 1;
     const m = Sevyn.measureText(display, font.size, font.bold, 0);
-    const width = wm === 1 ? w : m.width;
+    // A multiline input measured at-most sizes to its longest wrapped
+    // line, not its unwrapped width — the same measure contract as
+    // Text. A single-line input sizes to its full text, as before.
+    let width = m.width;
+    if (multiline && maxW > 0) {
+      width = 0;
+      for (const line of wrapped.split("\n")) {
+        width = Math.max(width, Sevyn.measureText(line, font.size, font.bold, 0).width);
+      }
+    }
+    if (wm === 1) width = w;
     return { width, height: font.size * 1.25 * lines };
   });
 }
@@ -287,32 +318,44 @@ function installTextInputMeasure(inst) {
 // ------------------------------------------------------------ draw emission
 function wrapText(text, fontSize, bold, maxWidth) {
   // Greedy word wrap into \n-separated lines; the painter draws one
-  // line per \n. Returns the wrapped string.
+  // line per \n. Returns the wrapped string. Each \n-separated
+  // logical line wraps on its own: the old space-only split packed
+  // words across \n boundaries (measureTextWidth stops at \n, so the
+  // trial undercounted), which under-wrapped multi-paragraph text —
+  // the host's measureTextHeight counts the \n breaks but the paint
+  // packed across them, so a row sized taller than its paint (and a
+  // long post-\n segment could overflow the width un-wrapped).
   if (maxWidth <= 0) return text;
-  const words = text.split(" ");
+  return text
+    .split("\n")
+    .map((line) => wrapLogicalLine(line, fontSize, bold, maxWidth))
+    .join("\n");
+}
+
+// Greedy word wrap of ONE logical (\n-free) line.
+function wrapLogicalLine(line, fontSize, bold, maxWidth) {
+  const words = line.split(" ");
   const lines = [];
-  let line = "";
+  let cur = "";
   for (const word of words) {
-    const trial = line ? line + " " + word : word;
+    const trial = cur ? cur + " " + word : word;
     if (Sevyn.measureText(trial, fontSize, bold, 0).width <= maxWidth) {
-      line = trial;
+      cur = trial;
     } else {
-      if (line) lines.push(line);
-      line = word;
+      if (cur) lines.push(cur);
+      cur = word;
     }
   }
-  if (line) lines.push(line);
+  if (cur) lines.push(cur);
   return lines.join("\n");
 }
 
 // Wrap a multiline value: each logical (\n-separated) line is wrapped
 // with wrapText, and the lines are re-joined — the painter draws one
-// line per \n, so explicit newlines survive the wrap.
+// line per \n, so explicit newlines survive the wrap. (wrapText is
+// \n-aware itself now; this stays as the multiline entry point.)
 function wrapMultiline(text, fontSize, bold, maxWidth) {
-  return text
-    .split("\n")
-    .map((line) => wrapText(line, fontSize, bold, maxWidth))
-    .join("\n");
+  return wrapText(text, fontSize, bold, maxWidth);
 }
 
 // Greedy wrap of ONE logical line, mirroring wrapText's splits exactly
@@ -504,7 +547,17 @@ function emitInstance(inst, ox, oy, ops, clip) {
     // when secure). Multiline wraps it at the box width, reusing the
     // Text branch's wrap; single-line draws un-wrapped, as before.
     const drawn = showingPlaceholder ? inst.props.placeholder : textInputValueText(inst);
-    const display = multiline ? wrapMultiline(drawn, font.size, font.bold, w) : drawn;
+    // The input's own padding insets the text: glyphs live in the
+    // content box, never flush against the well's border and never
+    // past it. Multiline wraps at the content width; single-line
+    // scrolls horizontally so the caret stays visible.
+    const { padL, padR } = textInputPadding(inst);
+    const contentX = x + padL;
+    const contentW = Math.max(0, w - padL - padR);
+    const scrollX = textInputScrollX(inst, contentW);
+    const display = multiline
+      ? wrapMultiline(drawn, font.size, font.bold, contentW)
+      : drawn;
     // Hit rect (background or transparent) so a click focuses the input.
     ops.push({
       type: "rect",
@@ -516,6 +569,11 @@ function emitInstance(inst, ox, oy, ops, clip) {
       radius: st.borderRadius || 0,
       nodeId: inst.yogaId,
     });
+    // Clip the text, highlight, and caret to the content box: long
+    // single-line text must scroll inside the well, never paint past
+    // it (the old code drew un-wrapped from the node's left edge with
+    // no clip, so it spilled over the well's right border).
+    ops.push({ type: "pushClip", x: contentX, y, w: contentW, h });
     // Selection highlight (gap unit 3): the selected range, drawn
     // under the text so the glyphs stay readable — the painter
     // blends the alpha. One rect per visual line the range covers;
@@ -532,7 +590,12 @@ function emitInstance(inst, ox, oy, ops, clip) {
       const { start, end } = selectionRangeFor(inst);
       if (start !== end) {
         const hlText = textInputValueText(inst);
-        const hlLines = visualLines(hlText, font.size, font.bold, multiline ? w : 0);
+        const hlLines = visualLines(
+          hlText,
+          font.size,
+          font.bold,
+          multiline ? contentW : 0,
+        );
         const lineH = font.size * 1.25;
         hlLines.forEach((line, row) => {
           const s = Math.max(start, line.start);
@@ -552,7 +615,7 @@ function emitInstance(inst, ox, oy, ops, clip) {
           ).width;
           ops.push({
             type: "rect",
-            x: x + x0,
+            x: contentX + x0 - scrollX,
             y: y + row * lineH + 1,
             w: Math.max(0, x1 - x0),
             h: Math.max(1, lineH - 2),
@@ -565,9 +628,9 @@ function emitInstance(inst, ox, oy, ops, clip) {
     if (display) {
       ops.push({
         type: "text",
-        x,
+        x: contentX - scrollX,
         y,
-        w,
+        w: contentW,
         h,
         text: display,
         fontSize: font.size,
@@ -584,7 +647,12 @@ function emitInstance(inst, ox, oy, ops, clip) {
     if (focusedInstance === inst) {
       const caretText = textInputValueText(inst);
       const offset = caretOffsetFor(inst);
-      const lines = visualLines(caretText, font.size, font.bold, multiline ? w : 0);
+      const lines = visualLines(
+        caretText,
+        font.size,
+        font.bold,
+        multiline ? contentW : 0,
+      );
       let line = lines.find((l) => offset >= l.start && offset <= l.end);
       if (!line) line = lines[lines.length - 1];
       const row = lines.indexOf(line);
@@ -595,7 +663,7 @@ function emitInstance(inst, ox, oy, ops, clip) {
       const lineH = font.size * 1.25;
       ops.push({
         type: "rect",
-        x: x + colW + 1,
+        x: contentX + colW - scrollX + 1,
         y: y + row * lineH + 1,
         w: 2,
         h: Math.max(1, lineH - 2),
@@ -603,6 +671,7 @@ function emitInstance(inst, ox, oy, ops, clip) {
         nodeId: -1,
       });
     }
+    ops.push({ type: "popClip" });
   }
 
   // Focus ring: a thin outline around the focused pressable / input.
@@ -950,6 +1019,39 @@ function inputBox(inst) {
   return { x: pageX, y: pageY, width: l.width, height: l.height };
 }
 
+// A TextInput draws its own text, so its OWN padding insets the
+// glyphs — unlike a Text child, whose position Yoga already insets by
+// the parent's padding. Shared by the paint path (emitInstance) and
+// the pointer path (offsetAtPoint) so a click lands on the glyph
+// under it.
+function textInputPadding(inst) {
+  const st = flattenStyle(inst.props && inst.props.style);
+  const padL = st.paddingLeft || st.paddingHorizontal || st.padding || 0;
+  const padR = st.paddingRight || st.paddingHorizontal || st.padding || 0;
+  return { padL, padR };
+}
+
+// Horizontal scroll (px) for a single-line input: 0 while the caret
+// fits inside the content width, then just enough that the caret
+// stays visible at the right edge. Stateless — derived from the caret
+// each present, so typing, arrows, Home/End, and deletes all
+// re-scroll correctly. Unfocused inputs show their start (scroll 0);
+// multiline inputs wrap instead of scrolling.
+function textInputScrollX(inst, contentW) {
+  if (!inst || focusedInstance !== inst) return 0;
+  if (inst.props && inst.props.multiline) return 0;
+  const font = fontOf(inst);
+  const caretText = textInputValueText(inst);
+  const offset = caretOffsetFor(inst);
+  const lines = visualLines(caretText, font.size, font.bold, 0);
+  let line = lines.find((l) => offset >= l.start && offset <= l.end);
+  if (!line) line = lines[lines.length - 1];
+  const colText = caretText.slice(line.start, offset);
+  const colW = colText ? Sevyn.measureText(colText, font.size, font.bold, 0).width : 0;
+  // +3 keeps the 2px caret (drawn at +1) inside the content box.
+  return Math.max(0, colW + 3 - contentW);
+}
+
 // Character offset under a pointer point, for click-to-place and
 // drag-select. The row comes from the wrapped visual lines (the same
 // wrapping the display uses); within the row the caret goes to the
@@ -962,12 +1064,17 @@ function offsetAtPoint(inst, px, py) {
   const font = fontOf(inst);
   const multiline = !!(inst.props && inst.props.multiline);
   const text = textInputValueText(inst);
-  const lines = visualLines(text, font.size, font.bold, multiline ? box.width : 0);
+  const { padL, padR } = textInputPadding(inst);
+  const contentW = Math.max(0, box.width - padL - padR);
+  const lines = visualLines(text, font.size, font.bold, multiline ? contentW : 0);
   const lineH = font.size * 1.25;
   let row = Math.floor((py - box.y) / lineH);
   row = Math.max(0, Math.min(lines.length - 1, row));
   const line = lines[row];
-  const localX = px - box.x;
+  // The glyphs start at the content box's left edge, shifted by the
+  // single-line scroll — the same origin the paint path uses.
+  const scrollX = textInputScrollX(inst, contentW);
+  const localX = px - box.x - padL + scrollX;
   let best = line.start;
   let bestDist = Infinity;
   for (let i = line.start; i <= line.end; i++) {
