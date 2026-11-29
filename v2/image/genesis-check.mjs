@@ -1102,6 +1102,44 @@ async function main() {
     await sleep(120);
     await b.qmp.input([{ type: "btn", data: { button: "left", down: false } }]);
   };
+  // A click is only proven delivered when Genesis logs it: input.rs
+  // logs SEVYN POINTER BUTTON for every delivered button press. QMP
+  // accepts input-send-event even when the press never reaches the
+  // compositor — the lost-press family (the #203 restore press: the
+  // second press of each double-click never arrived, and the blind
+  // 3-attempt retry lost it the same way) — so a bare send is not
+  // proof. Wait for a fresh POINTER BUTTON pressed marker after the
+  // press and re-send the press once if it never appears; a press
+  // that landed logs within ~1 s even under TCG, so a 10 s silence
+  // means it was lost, not slow. Returns the marker line, or null
+  // when the press stayed unconfirmed (the caller then fails its
+  // assertion loudly, with the warning in the log). Use only where
+  // a marker IS expected — never for the top-bar fall-through
+  // click, which reaches no surface by design. The #203 restore
+  // double-click should use this when it rebases onto main.
+  const clickConfirmed = async () => {
+    const before = logLines(b.logPath).length;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await b.qmp.input([{ type: "btn", data: { button: "left", down: true } }]);
+      const line = await waitForLog(
+        b.logPath,
+        /SEVYN POINTER BUTTON button=272 state=pressed surface=(\S+)/,
+        10000,
+        before,
+      );
+      if (line) {
+        await sleep(120);
+        await b.qmp.input([{ type: "btn", data: { button: "left", down: false } }]);
+        return line;
+      }
+      console.log(
+        "genesis-check: click produced no POINTER BUTTON marker; re-sending once",
+      );
+    }
+    console.log("genesis-check: WARNING: click still unconfirmed after retry");
+    await b.qmp.input([{ type: "btn", data: { button: "left", down: false } }]);
+    return null;
+  };
   const dragPointer = async (x0, y0, x1, y1, w, h, steps = 12) => {
     const cx = (x) => Math.max(0, Math.min(x, w - 1));
     const cy = (y) => Math.max(0, Math.min(y, h - 1));
@@ -1285,20 +1323,25 @@ async function main() {
     topBarFocus === null,
     topBarFocus === null ? "" : `surface=${topBarFocus}`,
   );
-  const clickReaches = async (pt) => {
-    const before = logLines(b.logPath).length;
+  const clickReaches = async (pt, expectMarker = true) => {
     await moveTo(pt.x, pt.y, W, H);
     await sleep(300);
-    await click();
-    const line = await waitForLog(
-      b.logPath,
-      /SEVYN POINTER BUTTON button=272 state=pressed surface=(\S+)/,
-      10000,
-      before,
-    );
+    let line;
+    if (expectMarker) {
+      line = await clickConfirmed();
+    } else {
+      const before = logLines(b.logPath).length;
+      await click();
+      line = await waitForLog(
+        b.logPath,
+        /SEVYN POINTER BUTTON button=272 state=pressed surface=(\S+)/,
+        10000,
+        before,
+      );
+    }
     return line ? line.match(/surface=(\S+)/)[1] : null;
   };
-  const topBarClick = await clickReaches(topBarPt);
+  const topBarClick = await clickReaches(topBarPt, false);
   check(
     "input: click on the bare top bar reaches no surface (fall-through)",
     topBarClick === "(none)",
@@ -1432,6 +1475,80 @@ async function main() {
     termKey === termFocus,
     `key focus=${termKey}, expected ${termFocus}`,
   );
+
+  // 1f. Window visibility: a click on the empty desktop — and on the
+  // top bar's empty stretch — must NOT cover the Terminal window.
+  // This is the property the m9 window pair used to assert on the
+  // Weston image; it cannot pass there (the shell's fullscreen
+  // desktop surface is hit-testable, so its rect is in the host's
+  // input region, and Weston 13 has no layer-shell — the shell is a
+  // fullscreen xdg_toplevel that Weston raises on any pointer hit).
+  // On Genesis the shell is a Background layer surface, so a click
+  // on it cannot cover a toplevel — this is where the property is
+  // testable, and where it guards the shipped compositor. The
+  // desktop click is confirmed delivered (clickConfirmed) before the
+  // visibility assertion, so a lost press cannot pass vacuously.
+  {
+    const deskPt =
+      termRect.right + 100 < W - 20
+        ? { x: termRect.right + 100, y: 300 }
+        : termRect.bottom + 100 < H - 20
+          ? { x: Math.floor(W / 2), y: termRect.bottom + 100 }
+          : null;
+    const headBefore = await shot(b.qmp, join(OUT, "genesis-shot-win-before.ppm"));
+    const foundBefore = findTermHeader(headBefore);
+    check(
+      "window: Terminal header found before the desktop click",
+      !!foundBefore,
+      foundBefore ? JSON.stringify(foundBefore) : "no header",
+    );
+    if (foundBefore && deskPt) {
+      await moveTo(deskPt.x, deskPt.y, W, H);
+      await sleep(300);
+      const deskLine = await clickConfirmed();
+      const deskSurface = deskLine ? deskLine.match(/surface=(\S+)/)[1] : null;
+      check(
+        "window: desktop click reaches the Shell layer",
+        deskSurface === "layer=sevyn-shell",
+        deskSurface === null ? "no POINTER BUTTON marker" : `surface=${deskSurface}`,
+      );
+      await sleep(2000);
+      const afterDesktop = await shot(b.qmp, join(OUT, "genesis-shot-win-desktop.ppm"));
+      const foundDesktop = findTermHeader(afterDesktop);
+      check(
+        "window: desktop click leaves the Terminal visible (header still found)",
+        !!foundDesktop,
+        foundDesktop ? JSON.stringify(foundDesktop) : "hidden",
+      );
+      await moveTo(topBarPt.x, topBarPt.y, W, H);
+      await sleep(300);
+      await click();
+      await sleep(2000);
+      const afterTopBar = await shot(b.qmp, join(OUT, "genesis-shot-win-topbar.ppm"));
+      const foundTopBar = findTermHeader(afterTopBar);
+      check(
+        "window: top-bar click leaves the Terminal visible (header still found)",
+        !!foundTopBar,
+        foundTopBar ? JSON.stringify(foundTopBar) : "hidden",
+      );
+    } else {
+      check(
+        "window: desktop click reaches the Shell layer",
+        false,
+        deskPt ? "no header" : "no free desktop point",
+      );
+      check(
+        "window: desktop click leaves the Terminal visible (header still found)",
+        false,
+        deskPt ? "no header" : "no free desktop point",
+      );
+      check(
+        "window: top-bar click leaves the Terminal visible (header still found)",
+        false,
+        deskPt ? "no header" : "no free desktop point",
+      );
+    }
+  }
 
   // The Terminal really got the keys: type a sevyn command into its
   // input and wait for the host's EXEC line. The input row sits
