@@ -1204,6 +1204,11 @@ def main():
         #      manifest + index under <write-root>/ai/apps/
         #      tictactoe/ (no parent exists yet), runs exec "app
         #      build … --out …", then installs the bundle.
+        #      The prompt also names the import contract
+        #      (components from sevyn-host, render from
+        #      sevyn-renderer, never react-native): the GF65 build
+        #      failed on `import ... from 'react-native'` before
+        #      this was taught.
         #      The section leaves god mode OFF, as §14l did.
         ws = read_root / "ai" / "apps" / "tictactoe"
         manifest_path = str(ws / "manifest.json")
@@ -1212,7 +1217,8 @@ def main():
         manifest = ('{"id":"tictactoe","name":"Tic Tac Toe",'
                     '"version":"1.0.0","color":"#5B5BD6","glyph":"X"}')
         index = ('import * as React from "react";\n'
-                 'import { View, Text } from "sevyn-renderer";\n'
+                 'import { render } from "sevyn-renderer";\n'
+                 'import { View, Text } from "sevyn-host";\n'
                  'render(<View><Text>Tic Tac Toe</Text></View>);')
         # 14m-a. God OFF: the prompt never mentions building an
         #      app — the flow is god-mode-only.
@@ -1226,6 +1232,8 @@ def main():
               "Building an app" not in
               fake_api.requests[0]["messages"][0]["content"] and
               "/data/ai/apps/" not in
+              fake_api.requests[0]["messages"][0]["content"] and
+              "sevyn-host" not in
               fake_api.requests[0]["messages"][0]["content"])
         # 14m-b. God ON, in a SESSION (the sidebar's mode): the
         #      prompt authorizes the flow, the exec tool names the
@@ -1264,6 +1272,13 @@ def main():
               "/data/ai/apps/" in
               fake_api.requests[0]["messages"][0]["content"] and
               "app build" in
+              fake_api.requests[0]["messages"][0]["content"])
+        check("god-on prompt names the import contract",
+              "from 'sevyn-host'" in
+              fake_api.requests[0]["messages"][0]["content"] and
+              "from 'sevyn-renderer'" in
+              fake_api.requests[0]["messages"][0]["content"] and
+              "Never import from 'react-native'" in
               fake_api.requests[0]["messages"][0]["content"])
         check("exec tool description names app build",
               any("app build" in t["function"]["description"]
