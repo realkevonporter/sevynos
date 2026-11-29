@@ -12,6 +12,15 @@
 // move. The target performs the move in both paths; the source
 // never deletes — on drag end it just refreshes.
 //
+// The handoff trigger is the bounds crossing in the move handler,
+// not the pointer leave: Weston never delivers a leave while a
+// button is held (Wayland implicit grab — the pressed surface
+// keeps pointer focus until release), so a leave-triggered
+// handoff can never fire mid-drag there and the drag would end at
+// release with no drop. The leave branch in the up handler stays
+// for compositors that do deliver it mid-drag (Genesis); either
+// path hands off once, guarded by handedOff.
+//
 // The hook also owns the INCOMING side: while another client's
 // drag hovers this window, drag-drop enter/motion/leave/drop
 // events arrive through subscribeDragDrop; the hook resolves the
@@ -29,6 +38,7 @@
 // Files app's node tests through the mock host.
 import * as React from "react";
 import {
+  getSurfaceSizeSnapshot,
   subscribeDragDrop,
   subscribePointerMove,
   subscribePointerUp,
@@ -170,6 +180,18 @@ export function useFileDrag(options: FileDragOptions): FileDragHandle {
     setLabel(null);
   }
 
+  // Hand the active drag to the compositor (Wayland DnD): the
+  // source stops owning the gesture, the chip clears, and the
+  // dragend event ends the session (the source just refreshes).
+  // False from startFileDrag (headless, no data device) ends the
+  // session at once — there is no drag to finish.
+  function handOff(s: DragSession): void {
+    const started = startFileDrag(pathsFor(s.entries));
+    s.handedOff = true;
+    clearVisuals();
+    if (!started) endSession();
+  }
+
   React.useEffect(() => {
     const unsubMove = subscribePointerMove((ev) => {
       const s = sessionRef.current;
@@ -182,6 +204,21 @@ export function useFileDrag(options: FileDragOptions): FileDragHandle {
         s.dragging = true;
         setLabel(displayNameFor(s.entries));
       }
+      // Weston never delivers a pointer leave while a button is
+      // held (Wayland implicit grab): the pressed surface keeps
+      // pointer focus until release, so the leave-triggered
+      // handoff in the up handler below can never fire mid-drag —
+      // the drag would end at release with no drop (m9, five
+      // runs: press confirmed delivered, no startFileDrag, no
+      // drop). Hand off here instead, the moment the pointer
+      // leaves the surface bounds. On Genesis the leave arrives
+      // mid-drag and hands off there; handedOff guards the second
+      // path either way.
+      const { width, height } = getSurfaceSizeSnapshot();
+      if (ev.x < 0 || ev.y < 0 || ev.x >= width || ev.y >= height) {
+        handOff(s);
+        return true;
+      }
       const nextHover = optionsRef.current.targetAt(ev.x, ev.y);
       setChip({ label: displayNameFor(s.entries), x: ev.x, y: ev.y });
       setHover(nextHover);
@@ -193,17 +230,17 @@ export function useFileDrag(options: FileDragOptions): FileDragHandle {
       // A leave is not a release — the pointer left the surface
       // mid-drag, so hand the drag to the compositor (when it
       // started) instead of committing a drop at the last known
-      // position. A press that never crossed the threshold just
-      // ends: it was never a drag.
+      // position. On Weston this branch never fires mid-drag (the
+      // implicit grab holds the leave until release); the move
+      // handler above hands off on the bounds crossing instead.
+      // A press that never crossed the threshold just ends: it
+      // was never a drag.
       if (ev.left) {
         if (!s.dragging) {
           sessionRef.current = null;
           return false;
         }
-        const started = startFileDrag(pathsFor(s.entries));
-        s.handedOff = true;
-        clearVisuals();
-        if (!started) endSession();
+        handOff(s);
         return true;
       }
       // A release: a drag commits into the folder under the

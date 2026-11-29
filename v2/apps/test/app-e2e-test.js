@@ -1616,6 +1616,20 @@ check(
     Sevyn._handlers.pointer({ type: "leave", x: delta.x, y: delta.y + 40 });
     assert.deepEqual(Sevyn._startFileDragCalls, [["/data/delta.txt"]]);
     assert.ok(!chipPresent(), "chip clears on handoff");
+    // Moving out of the surface bounds mid-drag hands off the same
+    // way — Weston never delivers a leave while a button is held
+    // (implicit grab), so the leave above cannot be the only
+    // trigger: the drag would end at release with no drop (m9, five
+    // runs). The surface here is 800x500, so x=-10 is outside it.
+    pressRect(rows[3]);
+    moveTo(gamma.x, gamma.y - 10);
+    assert.ok(chipPresent(), "chip shows for the bounds handoff drag");
+    moveTo(-10, gamma.y - 10);
+    assert.deepEqual(Sevyn._startFileDragCalls, [
+      ["/data/delta.txt"],
+      ["/data/gamma.txt"],
+    ]);
+    assert.ok(!chipPresent(), "chip clears on bounds handoff");
   },
 );
 
