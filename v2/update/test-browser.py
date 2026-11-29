@@ -679,6 +679,78 @@ def main():
           and any(t["id"] == "E" * 32 for t in TABS),
           str(REQUESTS) + " / " + str([t["id"] for t in TABS]))
 
+    # --- browser open: idempotent when the URL redirects (www.) ---
+    # `browser open https://google.com` when the running tab shows
+    # "https://www.google.com/" (Google 301-redirects the bare host
+    # to www): the open must return that tab, not relaunch — and the
+    # single-tab enforcement must keep it. Without the www.
+    # tolerance in browser_url_equal the open relaunched on every
+    # Go, and the enforcement closed the redirected tab as an
+    # "extra"; the app then never found the tab by URL and never
+    # called `browser embed`, so the page stayed detached (the
+    # 2026-11-29 GF65 report: Google tab open, "embedded: no", no
+    # failure detail because no embed was ever attempted).
+    TABS[:] = [dict(_INITIAL_TABS[0]), {
+        "description": "",
+        "devtoolsFrontendUrl": "",
+        "id": "G" * 32,
+        "title": "Google",
+        "type": "page",
+        "url": "https://www.google.com/",
+        "webSocketDebuggerUrl": "",
+    }]
+    REQUESTS.clear()
+    if argv_log.exists():
+        argv_log.unlink()
+    redir_pid_file = tmp / "dummy-redir.pid"
+    proc = subprocess.run(
+        [sys.executable, str(dummy)],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
+        env={**os.environ, "DUMMY_PID_FILE": str(redir_pid_file)})
+    deadline = time.time() + 5
+    redir_pid = None
+    while time.time() < deadline:
+        try:
+            redir_pid = int(redir_pid_file.read_text().strip())
+            break
+        except (FileNotFoundError, ValueError):
+            time.sleep(0.05)
+    check("browser open: redirect dummy started",
+          redir_pid is not None, "")
+    if redir_pid is None:
+        print("FAILURES:", FAILURES)
+        return 1
+    state_path.write_text(f"pid={redir_pid}\ngpu=yes\n")
+    try:
+        r = run_cli(binary, ["browser", "open", "https://google.com"],
+                    warm_env)
+    finally:
+        try:
+            os.kill(redir_pid, 9)
+        except OSError:
+            pass
+    check("browser open: redirect open exits 0 + opened + tab id",
+          r.returncode == 0 and "opened: https://google.com" in r.stdout
+          and "tab: " + "G" * 32 in r.stdout,
+          r.stdout + r.stderr)
+    check("browser open: redirect open prints the redirected tab URL",
+          "https://www.google.com/" in r.stdout, r.stdout)
+    check("browser open: redirect open issues no PUT /json/new",
+          ("PUT", "/json/new?https://google.com") not in REQUESTS,
+          str(REQUESTS))
+    check("browser open: redirect open launches nothing",
+          not argv_log.exists() or not argv_log.read_text().strip(),
+          argv_log.read_text() if argv_log.exists() else "")
+    check("browser open: redirect open leaves Chromium alive",
+          not _pid_gone(redir_pid), f"pid {redir_pid} is gone")
+    check("browser open: redirect open closes the stale local tab",
+          ("GET", "/json/close/" + "A" * 32) in REQUESTS,
+          str(REQUESTS))
+    check("browser open: redirect open keeps the www tab",
+          ("GET", "/json/close/" + "G" * 32) not in REQUESTS
+          and any(t["id"] == "G" * 32 for t in TABS),
+          str(REQUESTS) + " / " + str([t["id"] for t in TABS]))
+
     # --- browser open: no duplicate launch while Chromium starts ---
     # CDP is down but a Chromium process is alive (a launch already
     # in flight — a cold start under TCG takes ~13 s). Launching a
@@ -859,7 +931,7 @@ def main():
         "            self._j(200, {'Browser': 'Chrome/159.0.8150.0'})\n"
         "        elif self.path == '/json/list':\n"
         "            self._j(200, [{'id': 'E' * 32, 'title': 'Delayed Page',\n"
-        "                           'type': 'page', 'url': url}])\n"
+        "                           'type': 'page', 'url': os.environ.get('FAKE_CDP_TAB_URL', url)}])\n"
         "        else:\n"
         "            self.send_response(404); self.end_headers()\n"
         "time.sleep(1)\n"
@@ -880,6 +952,31 @@ def main():
           and "tab: " + "E" * 32 in r.stdout,
           r.stdout + r.stderr)
     check("browser open: slow-start wait bounded (~1 s, not the full 10)",
+          dt < 10, f"took {dt:.1f}s")
+
+    # --- browser open: a redirected tab is reported by identity ---
+    # The server redirects to an unrelated URL (short link, or a
+    # host+path the www. tolerance cannot match): `browser open`
+    # must still report the opened tab — M13 is single-tab, so the
+    # sole listed page tab IS the opened one. Without the sole-tab
+    # fallback no "tab:" line is printed, the app never finds the
+    # tab, and the embed is never attempted (2026-11-29). The fake
+    # serves no /json/close, so the enforcement's close attempt
+    # against the redirected tab 404s and the tab stays listed.
+    redir_slow_env = {"SEVYN_CDP_PORT": str(free_port()),
+                      "SEVYN_CHROMIUM_BIN": str(fake_chromium),
+                      "SEVYN_CDP_WAIT_S": "10",
+                      "FAKE_CDP_TAB_URL": "https://www.example.org/welcome"}
+    t0 = time.time()
+    r = run_cli(binary, ["browser", "open", "https://example.com"],
+                redir_slow_env)
+    dt = time.time() - t0
+    check("browser open: redirected tab reported by identity",
+          r.returncode == 0 and "opened: https://example.com" in r.stdout
+          and "tab: " + "E" * 32 in r.stdout
+          and "https://www.example.org/welcome" in r.stdout,
+          r.stdout + r.stderr)
+    check("browser open: redirected-tab wait bounded",
           dt < 10, f"took {dt:.1f}s")
 
     # --- browser open: CDP port bound but silent (m13(a)) ---

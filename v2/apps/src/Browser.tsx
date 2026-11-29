@@ -206,13 +206,26 @@ export function Browser(): React.ReactElement {
   // early if the tab disappears again (the user closed it mid-poll).
   // Returns the settled tab, the tab found by URL only when its title
   // never arrives within the bound, or null.
-  async function settleOpenedTab(url: string): Promise<Tab | null> {
+  // The tab is matched by its CDP id when known (matchId): the
+  // server may redirect the requested URL (google.com ->
+  // www.google.com/), so the tab's URL is not the requested one and
+  // a URL match never finds it — the embed was then never attempted
+  // and the page stayed detached (2026-11-29). With no id, fall back
+  // to the requested-URL match (a slow start that never printed a
+  // tab line).
+  async function settleOpenedTab(
+    url: string,
+    matchId: string | null,
+  ): Promise<Tab | null> {
     let byUrl: Tab | null = null;
     let seen = false;
     for (let i = 0; i < SETTLE_ATTEMPTS; i++) {
       await sleep(SETTLE_STEP_MS);
       const found = refresh();
-      byUrl = found.find((t) => t.url === url) ?? null;
+      byUrl =
+        (matchId
+          ? found.find((t) => t.id === matchId)
+          : found.find((t) => t.url === url)) ?? null;
       if (byUrl) {
         seen = true;
         if (byUrl.title !== "") return byUrl;
@@ -243,12 +256,21 @@ export function Browser(): React.ReactElement {
     // Already settled: the first refresh found the tab with a real
     // title, so the strip is right and there is nothing to re-poll.
     // Chromium is up, so report the content rect for adoption now.
-    const listed = found.find((t) => t.url === url) ?? null;
+    // Match the tab by the CDP id `browser open` just reported, not
+    // by the requested URL: a server redirect changes the tab's URL
+    // (google.com -> www.google.com/), so a URL match never finds
+    // it and the embed is never attempted (2026-11-29). With no id
+    // reported, fall back to the requested-URL match.
+    const matchId = opened ? opened.id : null;
+    const listed =
+      (matchId
+        ? found.find((t) => t.id === matchId)
+        : found.find((t) => t.url === url)) ?? null;
     if (listed && listed.title !== "") {
       reportEmbed();
       return;
     }
-    const settled = await settleOpenedTab(url);
+    const settled = await settleOpenedTab(url, matchId);
     if (settled) {
       setActiveId(settled.id);
       // Cold start: `browser open` returned no tab line, so no
