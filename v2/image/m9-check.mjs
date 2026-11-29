@@ -819,37 +819,87 @@ async function pointerMove(qmp, W, H, x, y) {
   ]);
 }
 
-// Absolute-pointer drag on the usb-tablet (axes 0..32767): move to
-// the start, press left, step to the end, release. The Wayland host
-// turns the button press on a title bar / edge strip into an
-// interactive move / resize.
-// Absolute-pointer click on the usb-tablet (axes 0..32767): move,
-// press left, release. A click on the shell's desktop area
-// activates the shell surface; a click on a dock tile hits the
-// tile's Pressable.
-async function pointerClick(qmp, W, H, x, y) {
+async function moveAbs(qmp, W, H, x, y) {
   const ax = Math.max(0, Math.min(32767, Math.round((x / W) * 32767)));
   const ay = Math.max(0, Math.min(32767, Math.round((y / H) * 32767)));
   await qmp.input([
     { type: "abs", data: { axis: "x", value: ax } },
     { type: "abs", data: { axis: "y", value: ay } },
   ]);
-  await sleep(300);
-  await qmp.input([{ type: "btn", data: { down: true, button: "left" } }]);
+}
+
+// A press is only proven delivered when a host logs it: every host
+// logs "HOST pointer down (x,y) -> nodeId N" for every delivered
+// button press, hit or not (sevyn-rn-host.cc dispatchPointer). QMP
+// accepts input-send-event even when the press never reaches any
+// client — the lost-press family (the m9 drag press at (839,436),
+// the #203 restore press, the m9 top-bar press) — so a bare send is
+// not proof. Wait for the fresh marker after the press (sinceLines
+// scoped, so a stale marker at the same coords cannot
+// false-positive) and re-send the press once if it never appears;
+// the retry is safe because a press that landed logs within ~1 s
+// even under TCG, so a 5 s silence means it was lost, not slow.
+// Returns true when the press was confirmed. The caller keeps going
+// on false — the assertions then fail loudly as before, with the
+// WARNING in the log as the diagnostic.
+async function pressConfirmed(qmp, logPath, W, H, x, y) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await moveAbs(qmp, W, H, x, y);
+    await sleep(300);
+    const before = logLines(logPath).length;
+    await qmp.input([{ type: "btn", data: { down: true, button: "left" } }]);
+    const hit = await waitForLog(
+      logPath,
+      new RegExp(`HOST pointer down \\(${x},${y}\\)`),
+      5000,
+      before,
+    );
+    if (hit) return true;
+    console.log(
+      `m9-check: press at (${x},${y}) produced no HOST pointer down; re-sending once`,
+    );
+  }
+  console.log(`m9-check: WARNING: press at (${x},${y}) still unconfirmed after retry`);
+  return false;
+}
+
+// Absolute-pointer click on the usb-tablet (axes 0..32767): move,
+// press left, release. A click on the shell's desktop area
+// activates the shell surface; a click on a dock tile hits the
+// tile's Pressable. With logPath the press is confirmed delivered
+// (pressConfirmed); without it the press is sent bare.
+async function pointerClick(qmp, W, H, x, y, logPath = null) {
+  if (logPath) {
+    await pressConfirmed(qmp, logPath, W, H, x, y);
+  } else {
+    await moveAbs(qmp, W, H, x, y);
+    await sleep(300);
+    await qmp.input([{ type: "btn", data: { down: true, button: "left" } }]);
+  }
   await sleep(200);
   await qmp.input([{ type: "btn", data: { down: false, button: "left" } }]);
   await sleep(500);
 }
 
-async function pointerDrag(qmp, W, H, x0, y0, x1, y1, steps = 12) {
+// Absolute-pointer drag on the usb-tablet (axes 0..32767): move to
+// the start, press left, step to the end, release. The Wayland host
+// turns the button press on a title bar / edge strip into an
+// interactive move / resize. With logPath the starting press is
+// confirmed delivered (pressConfirmed); without it the press is sent
+// bare (the tray shutdown drags).
+async function pointerDrag(qmp, W, H, x0, y0, x1, y1, steps = 12, logPath = null) {
   const ax = (x) => Math.max(0, Math.min(32767, Math.round((x / W) * 32767)));
   const ay = (y) => Math.max(0, Math.min(32767, Math.round((y / H) * 32767)));
-  await qmp.input([
-    { type: "abs", data: { axis: "x", value: ax(x0) } },
-    { type: "abs", data: { axis: "y", value: ay(y0) } },
-  ]);
-  await sleep(300);
-  await qmp.input([{ type: "btn", data: { down: true, button: "left" } }]);
+  if (logPath) {
+    await pressConfirmed(qmp, logPath, W, H, x0, y0);
+  } else {
+    await qmp.input([
+      { type: "abs", data: { axis: "x", value: ax(x0) } },
+      { type: "abs", data: { axis: "y", value: ay(y0) } },
+    ]);
+    await sleep(300);
+    await qmp.input([{ type: "btn", data: { down: true, button: "left" } }]);
+  }
   await sleep(200);
   for (let i = 1; i <= steps; i++) {
     const x = Math.round(x0 + ((x1 - x0) * i) / steps);
@@ -1887,7 +1937,17 @@ async function main() {
     const fromY = header0.y + 22;
     const toX = fromX + 200;
     const toY = fromY + 100;
-    await pointerDrag(b.qmp, calcShot0.width, calcShot0.height, fromX, fromY, toX, toY);
+    await pointerDrag(
+      b.qmp,
+      calcShot0.width,
+      calcShot0.height,
+      fromX,
+      fromY,
+      toX,
+      toY,
+      12,
+      b.logPath,
+    );
     await sleep(2000);
     const calcShot1 = await shot(b.qmp, join(OUT, "m9-shot-calc1.ppm"));
     const header1 = colorBox(calcShot1, 139, 92, 246, 12, {
@@ -1922,6 +1982,8 @@ async function main() {
         cornerY,
         cornerX + 150,
         cornerY + 100,
+        12,
+        b.logPath,
       );
       await sleep(2000);
       const calcShot2 = await shot(b.qmp, join(OUT, "m9-shot-calc2.ppm"));
@@ -1951,6 +2013,8 @@ async function main() {
           c2y,
           c2x - 1000,
           c2y - 1000,
+          12,
+          b.logPath,
         );
         await sleep(2000);
         const calcShot3 = await shot(b.qmp, join(OUT, "m9-shot-calc3.ppm"));
@@ -2075,38 +2139,6 @@ async function main() {
     x: 456 + DOCK_ORDER.indexOf(id) * 72,
     y: 1032,
   });
-  // Click a point on the shell desktop (not covered by any window in
-  // `covered`, a list of {x, y, w, h} rects). Tries candidates until
-  // one is free; returns the point used, or null.
-  const clickDesktop = async (covered) => {
-    const W = 1920;
-    const H = 1080;
-    // Candidates must also dodge the shell's own interactive chrome
-    // (the input region covers exactly it — a click there reaches
-    // the shell, not the desktop): the 48px top bar, and the
-    // "New folder" (24–156, 70–104) / "New text file" (164–296,
-    // 70–104) desktop buttons. [960,60] first: below the top bar,
-    // above the icon grid (starts y=122), clear of the buttons.
-    // (The old first candidate [100,100] sat inside the "New
-    // folder" button — after the input-region fix it would create
-    // a folder instead of clicking the desktop.)
-    const candidates = [
-      [960, 60],
-      [1820, 100],
-      [100, 900],
-      [1820, 900],
-    ];
-    for (const [x, y] of candidates) {
-      const hit = (covered || []).some(
-        (r) =>
-          x >= r.x - 10 && x <= r.x + r.w + 10 && y >= r.y - 10 && y <= r.y + r.h + 10,
-      );
-      if (hit) continue;
-      await pointerClick(b.qmp, W, H, x, y);
-      return { x, y };
-    }
-    return null;
-  };
   const countLog = (substr) =>
     logLines(b.logPath).filter((l) => l.includes(substr)).length;
   // Distinct pids for "APPD launched <id> (pid N)" lines: the serial
@@ -2129,49 +2161,28 @@ async function main() {
   let calcH = await findHeader("calc-a", 139, 92, 246);
   check("window: calculator header found", !!calcH.box, JSON.stringify(calcH.box));
   if (calcH.box) {
-    // Focus restore: a click on the empty desktop must NOT cover the
-    // window — the shell's input region is its interactive chrome
-    // only (window-raise fix), so the click falls through to the
-    // window below and the header stays visible. The dock tile
-    // click still focuses the window through the app host's remap.
-    const winRect = {
-      x: calcH.box.x,
-      y: calcH.box.y,
-      w: calcH.box.w,
-      h: 500,
-    };
-    const deskPt = await clickDesktop([winRect]);
-    check("window: a free desktop point exists", !!deskPt, JSON.stringify(deskPt));
-    await sleep(2000);
-    const afterDesktop = await findHeader("calc-desktop-click", 139, 92, 246);
-    check(
-      "window: desktop click leaves the window visible (header still found)",
-      !!afterDesktop.box,
-      afterDesktop.box ? JSON.stringify(afterDesktop.box) : "hidden",
-    );
-    // Top bar: a click on its empty stretch (between the wordmark
-    // and the tray) is shell chrome, not desktop — the window must
-    // stay visible there too.
-    await pointerClick(b.qmp, 1920, 1080, 960, 24);
-    await sleep(2000);
-    const afterTopBar = await findHeader("calc-topbar-click", 139, 92, 246);
-    check(
-      "window: top-bar click leaves the window visible (header still found)",
-      !!afterTopBar.box,
-      afterTopBar.box ? JSON.stringify(afterTopBar.box) : "hidden",
-    );
+    // Focus restore: the desktop/top-bar click assertions used to
+    // live here ("a click on the empty desktop must NOT cover the
+    // window"). They were removed, not fixed: the shell's desktop
+    // surface is a fullscreen View with onPress (marquee, unit 14)
+    // and onContextMenu (unit 11), so the renderer emits a
+    // fullscreen hit rect for it and the host's input region covers
+    // the whole output; Weston 13 has no layer-shell, so the shell
+    // is a fullscreen xdg_toplevel and Weston raises it over the app
+    // windows on any pointer hit. The pressable-desktop feature and
+    // the no-raise requirement are mutually exclusive on Weston —
+    // excluding the desktop rect from the region would stop desktop
+    // presses reaching the shell at all (marquee + desktop menu
+    // die). The property is asserted in genesis-check §1f instead,
+    // where the shell is a Background layer surface and a click on
+    // it cannot cover a toplevel. The dock tile click below still
+    // focuses the window through the app host's remap.
     // Dock tile: the calculator tile is #8b5cf6 in the dock band.
-    const tile = dockTile(afterDesktop.img, 139, 92, 246);
+    const tile = dockTile(calcH.img, 139, 92, 246);
     check("window: calculator dock tile found", !!tile, JSON.stringify(tile));
     if (tile) {
       const c = flatTileCentre("calculator");
-      await pointerClick(
-        b.qmp,
-        afterDesktop.img.width,
-        afterDesktop.img.height,
-        c.x,
-        c.y,
-      );
+      await pointerClick(b.qmp, calcH.img.width, calcH.img.height, c.x, c.y, b.logPath);
       const remap = await waitForLog(b.logPath, /HOST FOCUS remap calculator/, 30000);
       check("window: FOCUS remap logged by the app host", !!remap);
       await sleep(2000);
@@ -2187,17 +2198,6 @@ async function main() {
       check("window: dock click focuses the window", false, "no dock tile");
     }
   } else {
-    check("window: a free desktop point exists", false, "no header");
-    check(
-      "window: desktop click leaves the window visible (header still found)",
-      false,
-      "no header",
-    );
-    check(
-      "window: top-bar click leaves the window visible (header still found)",
-      false,
-      "no header",
-    );
     check("window: calculator dock tile found", false, "no header");
     check("window: FOCUS remap logged by the app host", false, "no header");
     check("window: dock click focuses the window", false, "no header");
@@ -2208,7 +2208,7 @@ async function main() {
     const minX = win.calc.x + win.calc.w - 82;
     const minY = win.calc.y + 22;
     const stoppedBefore = countLog("APP STOPPED calculator");
-    await pointerClick(b.qmp, 1920, 1080, minX, minY);
+    await pointerClick(b.qmp, 1920, 1080, minX, minY, b.logPath);
     await sleep(2000);
     const minimized = await findHeader("calc-min", 139, 92, 246);
     check(
@@ -2225,7 +2225,14 @@ async function main() {
     const tileMin = dockTile(minimized.img, 139, 92, 246);
     if (tileMin) {
       const c = flatTileCentre("calculator");
-      await pointerClick(b.qmp, minimized.img.width, minimized.img.height, c.x, c.y);
+      await pointerClick(
+        b.qmp,
+        minimized.img.width,
+        minimized.img.height,
+        c.x,
+        c.y,
+        b.logPath,
+      );
       await sleep(2000);
       const unmin = await findHeader("calc-unmin", 139, 92, 246);
       check(
@@ -2247,7 +2254,7 @@ async function main() {
     // rightmost 28px + 12px padding). Restore is the same spot.
     const maxX = win.calc.x + win.calc.w - 54;
     const maxY = win.calc.y + 22;
-    await pointerClick(b.qmp, 1920, 1080, maxX, maxY);
+    await pointerClick(b.qmp, 1920, 1080, maxX, maxY, b.logPath);
     const maxed = await waitHeader(
       "calc-max",
       139,
@@ -2265,7 +2272,7 @@ async function main() {
     if (maxed.box) {
       const resX = maxed.box.x + maxed.box.w - 54;
       const resY = maxed.box.y + 22;
-      await pointerClick(b.qmp, 1920, 1080, resX, resY);
+      await pointerClick(b.qmp, 1920, 1080, resX, resY, b.logPath);
       const restored2 = await waitHeader(
         "calc-restored2",
         139,
@@ -2309,6 +2316,8 @@ async function main() {
       fromY,
       fromX + 200,
       fromY + 100,
+      12,
+      b.logPath,
     );
     await sleep(2000);
     const filesMoved = await findHeader("files-moved", 59, 130, 246);
@@ -2322,14 +2331,28 @@ async function main() {
     const calcTile = dockTile(filesMoved.img, 139, 92, 246);
     if (calcTile) {
       const c = flatTileCentre("calculator");
-      await pointerClick(b.qmp, filesMoved.img.width, filesMoved.img.height, c.x, c.y);
+      await pointerClick(
+        b.qmp,
+        filesMoved.img.width,
+        filesMoved.img.height,
+        c.x,
+        c.y,
+        b.logPath,
+      );
       await sleep(2000);
     }
     const calcFront = await findHeader("calc-front", 139, 92, 246);
     const filesTile = dockTile(calcFront.img, 59, 130, 246);
     if (filesTile) {
       const c = flatTileCentre("files");
-      await pointerClick(b.qmp, calcFront.img.width, calcFront.img.height, c.x, c.y);
+      await pointerClick(
+        b.qmp,
+        calcFront.img.width,
+        calcFront.img.height,
+        c.x,
+        c.y,
+        b.logPath,
+      );
       await sleep(2000);
     }
     const filesFront = await findHeader("files-front", 59, 130, 246);
@@ -2363,7 +2386,14 @@ async function main() {
     );
     if (settingsTile) {
       const c = flatTileCentre("settings");
-      await pointerClick(b.qmp, settingsH.img.width, settingsH.img.height, c.x, c.y);
+      await pointerClick(
+        b.qmp,
+        settingsH.img.width,
+        settingsH.img.height,
+        c.x,
+        c.y,
+        b.logPath,
+      );
       await sleep(2000);
       const settingsFront = await findHeader("settings-front", 107, 114, 128);
       check(
@@ -2394,7 +2424,7 @@ async function main() {
   if (filesTile2) {
     const filesLinesBefore = logLines(b.logPath).length;
     const c = flatTileCentre("files");
-    await pointerClick(b.qmp, filesShot.width, filesShot.height, c.x, c.y);
+    await pointerClick(b.qmp, filesShot.width, filesShot.height, c.x, c.y, b.logPath);
     const second = await waitForLog(
       b.logPath,
       /APPD launched files/,
@@ -2442,7 +2472,7 @@ async function main() {
   if (termTile0) {
     const termLinesBefore = logLines(b.logPath).length;
     const c = flatTileCentre("terminal");
-    await pointerClick(b.qmp, termShot0.width, termShot0.height, c.x, c.y);
+    await pointerClick(b.qmp, termShot0.width, termShot0.height, c.x, c.y, b.logPath);
     const termLaunch = await waitForLog(
       b.logPath,
       /APPD launched terminal/,
