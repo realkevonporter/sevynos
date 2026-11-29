@@ -27,6 +27,8 @@
 // Usage:
 //   node build-user-app.mjs --src <dir> [--out <bundle.sevyn>]
 //                           [--toolchain <dir>] [--hermesc <path>]
+//   --out may also name an existing directory: the bundle is written
+//   inside it as <id>.sevyn.
 //   --toolchain: dir holding hermesc + node_modules/ (esbuild, react,
 //     react-reconciler) + renderer/ (sevyn-renderer.js + siblings) +
 //     host.ts. Default: the script's own directory (on-device layout:
@@ -372,7 +374,22 @@ if (assets.length === 0) {
 } else {
   entries.push(...assets);
 }
-const outPath = getArg("--out", join(process.cwd(), manifest.id + ".sevyn"));
-mkdirSync(dirname(resolve(outPath)), { recursive: true });
-writeFileSync(outPath, zipWrite(entries));
+const outPath = (() => {
+  const raw = getArg("--out", join(process.cwd(), manifest.id + ".sevyn"));
+  const resolved = resolve(raw);
+  // --out may name an existing directory (e.g. `--out /data/`): the
+  // bundle goes inside it as <id>.sevyn, matching the documented
+  // default ("<id>.sevyn in the current dir"). Without this, the
+  // write below throws a raw EISDIR stack trace.
+  if (existsSync(resolved) && statSync(resolved).isDirectory())
+    return join(resolved, manifest.id + ".sevyn");
+  return resolved;
+})();
+try {
+  mkdirSync(dirname(outPath), { recursive: true });
+  writeFileSync(outPath, zipWrite(entries));
+} catch (e) {
+  // Never a raw Node stack trace: name the output and the reason.
+  fail(`cannot write output '${outPath}': ${e.message}`);
+}
 console.log(`built ${outPath} (${manifest.id} ${manifest.version})`);

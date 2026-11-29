@@ -414,6 +414,24 @@ if (!HERMESC) {
       "no auto icon.txt when assets/ exists",
     );
   });
+  check("full build: --out as a directory writes <id>.sevyn inside it", () => {
+    const dir = writeSrc("hello-outdir", HELLO_MANIFEST, HELLO_ENTRY);
+    const outDir = path.join(TMP, "outdir");
+    fs.mkdirSync(outDir);
+    const r = runBuild(dir, ["--out", outDir]);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /built .*hello\.sevyn \(hello 1\.0\.0\)/);
+    assertBundle(path.join(outDir, "hello.sevyn"), "hello", "1.0.0", ["assets/icon.txt"]);
+  });
+  check("full build: --out under a file is a clean error, not a stack trace", () => {
+    const dir = writeSrc("hello-outbad", HELLO_MANIFEST, HELLO_ENTRY);
+    const blocker = path.join(TMP, "blocker");
+    fs.writeFileSync(blocker, "x");
+    const r = runBuild(dir, ["--out", path.join(blocker, "hello.sevyn")]);
+    assert.notEqual(r.status, 0);
+    assert.match(r.stderr, /build: cannot write output/);
+    assert.doesNotMatch(r.stderr, /Error: |at Object\.|at file:/);
+  });
 }
 
 console.log(
