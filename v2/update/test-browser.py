@@ -27,6 +27,13 @@ the CLI half of that contract; the host half (bridge ops,
 idempotency, chromium_died) is proven by
 v2/rn/host/test-compositor-bridge.cc against a fake compositor.
 
+WebView: `browser embed-app <appid> <x> <y> <w> <h>`,
+`browser release-app <appid>`, and `browser embedded-app <appid>`
+are the same protocol over the TARGET app's control socket
+(sevyn-runtime-<appid>.sock under SEVYN_RUNTIME_SOCK_DIR) — the
+verbs the WebView component (v2/rn/renderer/webview.js) drives.
+The fake runtime proves the CLI half here too.
+
 Run: python3 v2/update/test-browser.py
 Exit 0 = all checks pass.
 """
@@ -235,11 +242,12 @@ class FakeStatusd(threading.Thread):
 class FakeRuntime(threading.Thread):
     """Unix socket server speaking the host control protocol
     (v2/rn/host/runtime-control.h): `browser-embed <pid> <x> <y>
-    <w> <h>` -> "embedded: yes <x>,<y>,<w>x<h>", and
-    `browser-embedded-status` -> the current adopted state.
-    Records every embed line it receives. With fail_embed set, the
-    embed answers "error: compositor unavailable" (a host whose
-    compositor socket is gone) instead of adopting."""
+    <w> <h>` -> "embedded: yes <x>,<y>,<w>x<h>",
+    `browser-embedded-status` -> the current adopted state, and
+    `browser-release` -> "ok released" / "ok not-embedded".
+    Records every embed/release line it receives. With fail_embed
+    set, the embed answers "error: compositor unavailable" (a host
+    whose compositor socket is gone) instead of adopting."""
 
     def __init__(self, path, fail_embed=False):
         super().__init__(daemon=True)
@@ -291,6 +299,13 @@ class FakeRuntime(threading.Thread):
                         conn.sendall(
                             f"embedded: yes {rect[0]},{rect[1]},"
                             f"{rect[2]}x{rect[3]}\n".encode())
+                elif parts[0] == "browser-release" and len(parts) == 1:
+                    with self.lock:
+                        self.recorded_lines.append(line)
+                        was = self.embedded is not None
+                        self.embedded = None
+                    conn.sendall(
+                        b"ok released\n" if was else b"ok not-embedded\n")
                 elif parts[0] == "browser-embed" and len(parts) == 6:
                     with self.lock:
                         self.recorded_lines.append(line)
@@ -1105,6 +1120,96 @@ def main():
         r = run_cli(binary, args, embed_env)
         check(f"browser embed: bad args exit 1 ({' '.join(args[2:])})",
               r.returncode == 1, r.stdout + r.stderr)
+
+    # --- browser embed-app / release-app / embedded-app (WebView) ---
+    # The per-app verbs: the CLI connects to the TARGET app's control
+    # socket (sevyn-runtime-<appid>.sock under SEVYN_RUNTIME_SOCK_DIR,
+    # like the host's defaultSocketPath), not the Browser's. The state
+    # file still names a live pid as the Chromium pid.
+    app_runtime_path = str(tmp / "sevyn-runtime-myapp.sock")
+    app_runtime = FakeRuntime(app_runtime_path)
+    app_runtime.start()
+    app_env = dict(env)
+    app_env.pop("SEVYN_RUNTIME_SOCK", None)
+    app_env["SEVYN_RUNTIME_SOCK_DIR"] = str(tmp)
+    app_env["SEVYN_CHROMIUM_STATE"] = str(embed_state)
+    try:
+        r = run_cli(binary,
+                    ["browser", "embed-app", "myapp", "0", "152", "800",
+                     "348"],
+                    app_env)
+        check("browser embed-app: exit 0 on adoption", r.returncode == 0,
+              r.stdout + r.stderr)
+        check("browser embed-app: prints the adopted rect",
+              r.stdout.strip() == "embedded: yes 0,152,800x348", r.stdout)
+        check("browser embed-app: host got browser-embed with the state pid",
+              app_runtime.recorded() ==
+              [f"browser-embed {os.getpid()} 0 152 800 348"],
+              str(app_runtime.recorded()))
+        r = run_cli(binary, ["browser", "embedded-app", "myapp"], app_env)
+        check("browser embedded-app: exit 0 with the adopted rect",
+              r.returncode == 0 and
+              r.stdout.strip() == "embedded: yes 0,152,800x348",
+              r.stdout + r.stderr)
+        r = run_cli(binary, ["browser", "release-app", "myapp"], app_env)
+        check("browser release-app: exit 0 and prints ok released",
+              r.returncode == 0 and r.stdout.strip() == "ok released",
+              r.stdout + r.stderr)
+        check("browser release-app: host got browser-release",
+              app_runtime.recorded()[-1] == "browser-release",
+              str(app_runtime.recorded()))
+        r = run_cli(binary, ["browser", "embedded-app", "myapp"], app_env)
+        check("browser embedded-app: exit 0 with embedded no after release",
+              r.returncode == 0 and r.stdout.strip() == "embedded: no",
+              r.stdout + r.stderr)
+        # Releasing again is not an error (the WebView releases on
+        # unmount even when nothing is adopted).
+        r = run_cli(binary, ["browser", "release-app", "myapp"], app_env)
+        check("browser release-app: second release prints ok not-embedded",
+              r.returncode == 0 and r.stdout.strip() == "ok not-embedded",
+              r.stdout + r.stderr)
+        # A different app id has its own socket: nothing answers
+        # there, so embed-app fails instead of reaching myapp.
+        r = run_cli(binary,
+                    ["browser", "embed-app", "otherapp", "0", "152", "800",
+                     "348"],
+                    app_env)
+        check("browser embed-app: another app's socket is exit 1",
+              r.returncode == 1 and "not running" in r.stderr,
+              r.stdout + r.stderr)
+        # Bad arguments never reach the socket (bad id, bad rect,
+        # missing rect, path-traversal id).
+        for args in (["browser", "embed-app", "myapp", "0", "152", "800"],
+                     ["browser", "embed-app", "myapp", "0", "152", "0",
+                      "348"],
+                     ["browser", "embed-app", "myapp", "0", "152", "800",
+                      "x"],
+                     ["browser", "embed-app", "../myapp", "0", "152", "800",
+                      "348"],
+                     ["browser", "embed-app", "my app", "0", "152", "800",
+                      "348"],
+                     ["browser", "release-app"],
+                     ["browser", "embedded-app", "myapp", "extra"]):
+            r = run_cli(binary, args, app_env)
+            check("browser embed-app/release-app: bad args exit 1 "
+                  f"({' '.join(args[1:])})",
+                  r.returncode == 1, r.stdout + r.stderr)
+        # SEVYN_RUNTIME_SOCK (the full-path override) wins over the
+        # per-app directory, the same way the host's defaultSocketPath
+        # honours it.
+        override_env = dict(app_env)
+        override_env["SEVYN_RUNTIME_SOCK"] = app_runtime_path
+        override_env.pop("SEVYN_RUNTIME_SOCK_DIR", None)
+        r = run_cli(binary,
+                    ["browser", "embed-app", "someother", "0", "152", "800",
+                     "348"],
+                    override_env)
+        check("browser embed-app: SEVYN_RUNTIME_SOCK override wins",
+              r.returncode == 0 and
+              r.stdout.strip() == "embedded: yes 0,152,800x348",
+              r.stdout + r.stderr)
+    finally:
+        app_runtime.close()
 
     # --- net ---
     r = run_cli(binary, ["net", "status"], {})

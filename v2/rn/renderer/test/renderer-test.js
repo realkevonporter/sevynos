@@ -7,6 +7,15 @@ const assert = require("node:assert/strict");
 global.Sevyn = require("./mock-sevyn");
 const React = require("react");
 const renderer = require("../sevyn-renderer");
+const {
+  WebView,
+  _runCli,
+  _parseTabs,
+  _parseTabLine,
+  _parseEmbedded,
+  _visibleRect,
+  _normalizeUrl,
+} = require("../webview");
 
 const { createElement: h } = React;
 
@@ -2147,6 +2156,392 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   } finally {
     Sevyn.listApps = realListApps;
   }
+
+  // --- WebView -------------------------------------------------------
+  // The browser primitive (v2/rn/renderer/webview.js): the "WebView"
+  // host type, the permission gate, the embed-call shaping with a
+  // mocked Sevyn.exec, and history navigation through the ref.
+  // A fake `sevyn browser ...` CLI behind Sevyn.exec: one live tab,
+  // an adoption state per app id. Answers like the real CLI (see
+  // v2/update/test-browser.py's fake runtime + fake CDP).
+  const webviewCli = {
+    tabs: [],
+    embedded: {},
+    nextTab: 1,
+    reset() {
+      this.tabs = [];
+      this.embedded = {};
+      this.nextTab = 1;
+    },
+    handle(cmdline) {
+      const parts = cmdline.split(" ");
+      if (parts[0] !== "sevyn" || parts[1] !== "browser") return "0\n";
+      const verb = parts[2];
+      if (verb === "open") {
+        const url = parts[3];
+        const id = "TAB" + String(this.nextTab++).padStart(4, "0");
+        const title = "Title for " + url;
+        this.tabs = [{ id, title, url }];
+        return "0\nopened: " + url + "\ntab: " + id + "\t" + title + "\t" + url + "\n";
+      }
+      if (verb === "tabs") {
+        let out = "0\n";
+        for (const t of this.tabs)
+          out += "TAB " + t.id + "\t" + t.title + "\t" + t.url + "\n";
+        return out;
+      }
+      if (verb === "embed-app") {
+        const rect = parts[4] + "," + parts[5] + "," + parts[6] + "x" + parts[7];
+        this.embedded[parts[3]] = rect;
+        return "0\nembedded: yes " + rect + "\n";
+      }
+      if (verb === "embedded-app") {
+        const rect = this.embedded[parts[3]];
+        return "0\n" + (rect ? "embedded: yes " + rect : "embedded: no") + "\n";
+      }
+      if (verb === "release-app") {
+        const was = !!this.embedded[parts[3]];
+        delete this.embedded[parts[3]];
+        return "0\n" + (was ? "ok released" : "ok not-embedded") + "\n";
+      }
+      if (verb === "close") {
+        const id = parts[3];
+        this.tabs = this.tabs.filter((t) => t.id !== id);
+        return "0\nclosed: " + id + "\n";
+      }
+      return "0\n";
+    },
+  };
+  const execLines = () => Sevyn._logs.filter((l) => l.indexOf("EXEC ") === 0);
+  const lastPresent = () => Sevyn._presents[Sevyn._presents.length - 1];
+
+  // Helpers: URL normalization, tab/embedded parsing, visible rect.
+  assert.equal(_normalizeUrl("example.com"), "https://example.com");
+  assert.equal(_normalizeUrl("https://example.com/"), "https://example.com/");
+  assert.equal(_normalizeUrl(""), "");
+  assert.equal(_normalizeUrl("  "), "");
+  assert.deepEqual(_parseTabs("TAB AAA\tExample\thttps://example.com/\n"), [
+    { id: "AAA", title: "Example", url: "https://example.com/" },
+  ]);
+  assert.deepEqual(_parseTabs("no tabs here\n"), []);
+  assert.deepEqual(
+    _parseTabLine(
+      "opened: https://example.com\ntab: AAA\tExample\thttps://example.com/\n",
+    ),
+    { id: "AAA", title: "Example", url: "https://example.com/" },
+  );
+  assert.equal(_parseTabLine("opened: https://example.com\n"), null);
+  assert.deepEqual(_parseEmbedded("embedded: yes 0,152,800x348\n"), {
+    state: "yes",
+    rect: "0,152,800x348",
+  });
+  assert.deepEqual(_parseEmbedded("embedded: no\n"), { state: "no", rect: "" });
+  assert.equal(_parseEmbedded("running: yes\n"), null);
+  assert.deepEqual(_visibleRect({ x: 10, y: 20, width: 100, height: 50 }, 800, 500), {
+    x: 10,
+    y: 20,
+    width: 100,
+    height: 50,
+  });
+  assert.deepEqual(_visibleRect({ x: -10, y: -5, width: 100, height: 50 }, 800, 500), {
+    x: 0,
+    y: 0,
+    width: 90,
+    height: 45,
+  });
+  assert.deepEqual(_visibleRect({ x: 750, y: 480, width: 100, height: 50 }, 800, 500), {
+    x: 750,
+    y: 480,
+    width: 50,
+    height: 20,
+  });
+  assert.equal(_visibleRect({ x: 900, y: 0, width: 100, height: 50 }, 800, 500), null);
+  assert.equal(_visibleRect({ x: 0, y: 0, width: 0, height: 50 }, 800, 500), null);
+  passed++;
+  console.log("ok - WebView helpers: normalize/parse/visible-rect");
+
+  // The host type paints its background rect (never a hit rect) and
+  // its children recurse through the shared path.
+  renderer.unmount();
+  renderer.render(
+    h(
+      "View",
+      { style: { width: 800, height: 500, backgroundColor: "#0b0b0f" } },
+      h(
+        "WebView",
+        { style: { width: 800, height: 400, backgroundColor: "#ffffff" } },
+        h(
+          "Text",
+          { style: { fontSize: 14, color: "#475569" } },
+          "Embedding the page into this window…",
+        ),
+      ),
+    ),
+    { width: 800, height: 500 },
+  );
+  {
+    const ops = lastPresent().ops;
+    const bg = ops.find((o) => o.type === "rect" && o.color === "#ffffff");
+    assert.ok(bg, "WebView background rect emitted");
+    assert.equal(bg.x, 0);
+    assert.equal(bg.y, 0);
+    assert.equal(bg.w, 800);
+    assert.equal(bg.h, 400);
+    assert.equal(bg.nodeId, -1, "WebView rect is never a hit rect");
+    assert.ok(
+      ops.some(
+        (o) => o.type === "text" && o.text === "Embedding the page into this window…",
+      ),
+      "WebView children recurse (placeholder text drawn)",
+    );
+    // measureInWindow: the scroll-corrected absolute box.
+    let webviewInst = null;
+    for (const inst of renderer._instancesByYogaId.values()) {
+      if (inst.type === "WebView") webviewInst = inst;
+    }
+    assert.ok(webviewInst, "WebView instance exists");
+    let box = null;
+    webviewInst.measureInWindow((pageX, pageY, width, height) => {
+      box = { x: pageX, y: pageY, width, height };
+    });
+    assert.deepEqual(box, { x: 0, y: 0, width: 800, height: 400 });
+  }
+  passed++;
+  console.log("ok - WebView host type: background rect + children + measureInWindow");
+
+  // No source: the placeholder, no CLI calls.
+  renderer.unmount();
+  webviewCli.reset();
+  Sevyn._execHandler = (cmd) => webviewCli.handle(cmd);
+  renderer.render(h(WebView, { style: { flex: 1 } }), { width: 800, height: 500 });
+  await sleep(20);
+  {
+    const ops = lastPresent().ops;
+    assert.ok(
+      ops.some((o) => o.type === "text" && o.text === "Browse the web."),
+      "no-source placeholder shown",
+    );
+    assert.equal(execLines().length, 0, "no CLI calls without a source");
+  }
+  passed++;
+  console.log("ok - WebView: no source shows the placeholder, no CLI calls");
+
+  // Permission gate: without the browser permission the component
+  // shows the permission text and issues no CLI calls.
+  renderer.unmount();
+  webviewCli.reset();
+  const realHasPermission = Sevyn.hasPermission;
+  Sevyn.hasPermission = (name) => name !== "browser";
+  try {
+    renderer.render(
+      h(WebView, { source: { uri: "https://example.com" }, style: { flex: 1 } }),
+      { width: 800, height: 500 },
+    );
+    await sleep(20);
+    const ops = lastPresent().ops;
+    assert.ok(
+      ops.some(
+        (o) =>
+          o.type === "text" &&
+          o.text === "This app needs the browser permission to show web pages.",
+      ),
+      "permission-required text shown",
+    );
+    assert.equal(execLines().length, 0, "no CLI calls without the permission");
+  } finally {
+    Sevyn.hasPermission = realHasPermission;
+  }
+  passed++;
+  console.log("ok - WebView: permission gate blocks the open and shows the reason");
+
+  // Mount with a source: open + settle + embed, states reported;
+  // history navigation through the ref; unmount releases.
+  renderer.unmount();
+  webviewCli.reset();
+  Sevyn._execHandler = (cmd) => webviewCli.handle(cmd);
+  const navStates = [];
+  const embedStates = [];
+  const ref = React.createRef();
+  const webviewEl = (source) =>
+    h(WebView, {
+      source,
+      style: { flex: 1 },
+      onNavigationStateChange: (s) => navStates.push(Object.assign({}, s)),
+      onEmbedStateChange: (s) => embedStates.push(Object.assign({}, s)),
+      ref,
+    });
+  renderer.render(webviewEl({ uri: "https://example.com" }), {
+    width: 800,
+    height: 500,
+  });
+  await sleep(50);
+  {
+    const execs = execLines();
+    assert.ok(
+      execs.indexOf("EXEC sevyn browser open https://example.com") === 0,
+      "open is the first CLI call: " + execs.join(" | "),
+    );
+    assert.ok(
+      execs.some((l) => l === "EXEC sevyn browser tabs"),
+      "settle polls browser tabs",
+    );
+    assert.ok(
+      execs.some((l) => l === "EXEC sevyn browser embed-app shell 0 0 800 500"),
+      "embed-app carries the measured rect: " + execs.join(" | "),
+    );
+    const lastNav = navStates[navStates.length - 1];
+    assert.equal(lastNav.loading, false);
+    assert.equal(lastNav.url, "https://example.com");
+    assert.equal(lastNav.title, "Title for https://example.com");
+    assert.ok(lastNav.tabId, "settled tab id reported");
+    assert.equal(lastNav.canGoBack, false);
+    assert.equal(lastNav.canGoForward, false);
+    assert.equal(lastNav.error, null);
+    const lastEmbed = embedStates[embedStates.length - 1];
+    assert.equal(lastEmbed.embedded, "yes 0,0,800x500");
+    assert.equal(lastEmbed.error, null);
+    assert.ok(
+      lastPresent().ops.some(
+        (o) =>
+          o.type === "text" &&
+          o.text.indexOf("The page renders in the adopted Chromium window") === 0,
+      ),
+      "adopted fallback text drawn under the surface",
+    );
+    assert.ok(
+      ref.current &&
+        typeof ref.current.goBack === "function" &&
+        typeof ref.current.goForward === "function" &&
+        typeof ref.current.reload === "function",
+      "ref exposes goBack/goForward/reload (useImperativeHandle)",
+    );
+  }
+  passed++;
+  console.log("ok - WebView: mount opens, settles, embeds, reports states");
+
+  // A redirecting open still settles and embeds: the tab is tracked
+  // by the CDP id `browser open` reported, not by the requested URL
+  // (SevynOS PR #215 — the same failure the Browser showed
+  // on-device: google.com 301-redirects to www.google.com/, so a
+  // URL match never finds the tab and the embed is never attempted).
+  renderer.unmount();
+  webviewCli.reset();
+  const origHandle = webviewCli.handle;
+  webviewCli.handle = function (cmdline) {
+    const out = origHandle.call(webviewCli, cmdline);
+    if (cmdline === "sevyn browser open https://google.com") {
+      // The server redirects: the live tab carries the redirected
+      // URL, and the open line reports it with the same tab id.
+      const tab = webviewCli.tabs[0];
+      tab.url = "https://www.google.com/";
+      tab.title = "Google";
+      return (
+        "0\nopened: https://google.com\ntab: " +
+        tab.id +
+        "\tGoogle\thttps://www.google.com/\n"
+      );
+    }
+    return out;
+  };
+  try {
+    renderer.render(webviewEl({ uri: "https://google.com" }), {
+      width: 800,
+      height: 500,
+    });
+    await sleep(50);
+    const lastNav = navStates[navStates.length - 1];
+    assert.equal(lastNav.url, "https://www.google.com/", "settled on the redirected URL");
+    assert.equal(lastNav.title, "Google");
+    assert.equal(lastNav.loading, false);
+    assert.ok(lastNav.tabId, "settled tab id reported");
+    assert.ok(
+      execLines().some((l) => l === "EXEC sevyn browser embed-app shell 0 0 800 500"),
+      "embed-app attempted after the redirecting open: " + execLines().join(" | "),
+    );
+    const lastEmbed = embedStates[embedStates.length - 1];
+    assert.equal(lastEmbed.embedded, "yes 0,0,800x500");
+  } finally {
+    webviewCli.handle = origHandle;
+  }
+  // Restore the mount the next check expects: a fresh session whose
+  // history holds only https://example.com, so the second-navigation
+  // check's goBack reopens example.com, not the redirected URL.
+  renderer.unmount();
+  webviewCli.reset();
+  renderer.render(webviewEl({ uri: "https://example.com" }), {
+    width: 800,
+    height: 500,
+  });
+  await sleep(50);
+  passed++;
+  console.log("ok - WebView: a redirecting open still settles by tab id and embeds");
+
+  // Second navigation, then back / forward / reload through the ref.
+  renderer.update(webviewEl({ uri: "https://example.org" }));
+  await sleep(50);
+  {
+    const lastNav = navStates[navStates.length - 1];
+    assert.equal(lastNav.url, "https://example.org");
+    assert.equal(lastNav.canGoBack, true, "second page can go back");
+    assert.equal(lastNav.canGoForward, false);
+  }
+  assert.equal(await ref.current.goBack(), true);
+  await sleep(50);
+  {
+    const lastNav = navStates[navStates.length - 1];
+    assert.equal(lastNav.url, "https://example.com", "goBack reopens the first URL");
+    assert.equal(lastNav.canGoBack, false);
+    assert.equal(lastNav.canGoForward, true, "forward is available after back");
+    assert.ok(
+      execLines().some((l) => l === "EXEC sevyn browser open https://example.com"),
+      "goBack opens the previous URL",
+    );
+  }
+  assert.equal(await ref.current.goForward(), true);
+  await sleep(50);
+  {
+    const lastNav = navStates[navStates.length - 1];
+    assert.equal(lastNav.url, "https://example.org", "goForward reopens the second URL");
+  }
+  const tabBeforeReload = navStates[navStates.length - 1].tabId;
+  assert.equal(await ref.current.reload(), true);
+  await sleep(50);
+  {
+    const execs = execLines();
+    const closeIdx = execs.findIndex(
+      (l) => l === "EXEC sevyn browser close " + tabBeforeReload,
+    );
+    const openIdx = execs.findIndex(
+      (l, i) => i > closeIdx && l === "EXEC sevyn browser open https://example.org",
+    );
+    assert.ok(closeIdx >= 0, "reload closes the tab first");
+    assert.ok(openIdx > closeIdx, "reload reopens after the close");
+    assert.equal(navStates[navStates.length - 1].url, "https://example.org");
+    assert.equal(navStates[navStates.length - 1].canGoBack, true);
+  }
+  passed++;
+  console.log("ok - WebView: goBack/goForward/reload shape the CLI calls");
+
+  // Unmount releases the adoption (never `browser quit`).
+  const execsBeforeUnmount = execLines().length;
+  renderer.unmount();
+  {
+    const execs = execLines();
+    assert.ok(
+      execs
+        .slice(execsBeforeUnmount)
+        .some((l) => l === "EXEC sevyn browser release-app shell"),
+      "unmount releases the adoption",
+    );
+    assert.ok(
+      !execs.slice(execsBeforeUnmount).some((l) => l.indexOf("browser quit") >= 0),
+      "unmount never quits the shared Chromium",
+    );
+    assert.equal(webviewCli.embedded.shell, undefined, "fake host released");
+  }
+  passed++;
+  console.log("ok - WebView: unmount releases, never quits");
+  Sevyn._execHandler = null;
 
   // Backstop path: a fresh module, empty snapshot, then an event
   // arrives before the timer fires — the event re-LISTs immediately.

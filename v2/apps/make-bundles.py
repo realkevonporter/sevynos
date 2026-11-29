@@ -68,7 +68,7 @@ OVERRIDES = {
     "settings": {"permissions": ["cli.exec"]},
     "files": {"permissions": ["status.read", "cli.exec"],
               "singleInstance": False},
-    "browser": {"permissions": ["cli.exec"], "singleInstance": False},
+    "browser": {"permissions": ["cli.exec", "browser"], "singleInstance": False},
     # Camera is a real app with its own hbc (native camd via
     # `sevyn camera`): cli.exec for the CLI, plus the camera
     # capability the app checks on launch (first-use consent screen).

@@ -40,6 +40,21 @@
  *                               the Browser host's control socket;
  *                               the host is the only process that
  *                               talks to the compositor).
+ *   sevyn browser embed-app <appid> <x> <y> <w> <h>
+ *                               the WebView verb: adopt Chromium into
+ *                               <appid>'s window at the given rect
+ *                               (same protocol as `browser embed`,
+ *                               over that app's control socket).
+ *   sevyn browser release-app <appid>
+ *                               release <appid>'s adoption (the
+ *                               WebView's unmount verb — never
+ *                               `browser quit`, which kills the
+ *                               shared Chromium for every app).
+ *   sevyn browser embedded-app <appid>
+ *                               print <appid>'s adopted state
+ *                               ("embedded: yes <rect>" / "embedded:
+ *                               no"); exit 0 when the host answers,
+ *                               even for "embedded: no".
  *   sevyn browser tabs          list open tabs (CDP)
  *   sevyn browser activate <id> bring a tab forward
  *   sevyn browser close <id>    close a tab
@@ -4516,9 +4531,51 @@ static int cmd_camera(int argc, char **argv)
  * (the same env-override shape as SEVYN_CHROMIUM_STATE). */
 #define RUNTIME_SOCK "/run/sevyn-runtime-browser.sock"
 
-static int connect_runtime(void)
+/* Connect to one app host's control socket. The path mirrors the
+ * host's RuntimeControlServer::defaultSocketPath
+ * (v2/rn/host/runtime-control.cc): SEVYN_RUNTIME_SOCK overrides the
+ * whole path (the host-side test uses it for a fake runtime);
+ * otherwise the directory is SEVYN_RUNTIME_SOCK_DIR or /run and the
+ * socket is sevyn-runtime-<appid>.sock inside it. */
+static int connect_runtime_path(const char *path)
 {
-    return connect_sock("SEVYN_RUNTIME_SOCK", RUNTIME_SOCK);
+    return connect_sock("SEVYN_RUNTIME_SOCK", path);
+}
+
+static int runtime_socket_path_for(const char *appid, char *buf, size_t cap)
+{
+    const char *dir = getenv("SEVYN_RUNTIME_SOCK_DIR");
+    if (!dir || !*dir)
+        dir = "/run";
+    if (snprintf(buf, cap, "%s/sevyn-runtime-%s.sock", dir, appid) >=
+        (int)cap)
+        return 0;
+    return 1;
+}
+
+/* An app id as it appears in a runtime socket path: the
+ * build-user-app validId shape ([a-z0-9_-], 1..64 chars, alnum
+ * first) — a slash or ".." in argv must never reach the path.
+ * Returns 1 when the id is safe to interpolate. */
+static int valid_runtime_appid(const char *id)
+{
+    size_t n;
+    size_t i;
+    if (!id)
+        return 0;
+    n = strlen(id);
+    if (n < 1 || n > 64)
+        return 0;
+    if (!((id[0] >= 'a' && id[0] <= 'z') ||
+          (id[0] >= '0' && id[0] <= '9')))
+        return 0;
+    for (i = 0; i < n; i++) {
+        char c = id[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' ||
+              c == '-'))
+            return 0;
+    }
+    return 1;
 }
 
 /* One control-socket round-trip: send one line, read one reply
@@ -4527,9 +4584,10 @@ static int connect_runtime(void)
  * accepted and never replies — the host's bridge op itself times
  * out at 3 s, so a healthy round-trip is far under this, and the
  * CLI stays well inside the host exec's 10 s kill. */
-static int runtime_roundtrip(const char *cmd, char *reply, size_t cap)
+static int runtime_roundtrip_path(const char *path, const char *cmd,
+                                  char *reply, size_t cap)
 {
-    int fd = connect_runtime();
+    int fd = connect_runtime_path(path);
     if (fd < 0)
         return 0;
     struct timeval tv;
@@ -4541,6 +4599,11 @@ static int runtime_roundtrip(const char *cmd, char *reply, size_t cap)
         ok = 1;
     close(fd);
     return ok;
+}
+
+static int runtime_roundtrip(const char *cmd, char *reply, size_t cap)
+{
+    return runtime_roundtrip_path(RUNTIME_SOCK, cmd, reply, cap);
 }
 
 /* The Runtime's adopted state as one line ("embedded: yes
@@ -4607,6 +4670,103 @@ static int cmd_browser_embed(int argc, char **argv)
     }
     printf("%s\n", reply);
     return strncmp(reply, "embedded: yes", 13) == 0 ? 0 : 1;
+}
+
+/* `browser embed-app <appid> <x> <y> <w> <h>` (WebView): adopt
+ * Chromium into <appid>'s window at the given rect. The same
+ * protocol as `browser embed`, over that app's control socket — the
+ * WebView passes Sevyn.appId. Reads the Chromium pid from
+ * /data/chromium.state, like `browser embed`. Exit 0 only when the
+ * host confirms the adoption. */
+static int cmd_browser_embed_app(int argc, char **argv)
+{
+    int x, y, w, h;
+    pid_t pid;
+    char cmd[128];
+    char reply[256];
+    char path[256];
+    if (argc != 8 || !valid_runtime_appid(argv[3]) ||
+        !parse_cli_int(argv[4], &x) || !parse_cli_int(argv[5], &y) ||
+        !parse_cli_int(argv[6], &w) || !parse_cli_int(argv[7], &h) ||
+        x < 0 || y < 0 || w <= 0 || h <= 0) {
+        fprintf(stderr,
+                "error: usage: sevyn browser embed-app <appid> <x> <y> <w> <h>\n");
+        return 1;
+    }
+    if (!runtime_socket_path_for(argv[3], path, sizeof(path))) {
+        fprintf(stderr, "error: bad app id %s\n", argv[3]);
+        return 1;
+    }
+    pid = browser_state_pid();
+    if (pid <= 0 || browser_pid_gone(pid)) {
+        fprintf(stderr, "error: Chromium is not running\n");
+        return 1;
+    }
+    snprintf(cmd, sizeof(cmd), "browser-embed %d %d %d %d %d", (int)pid, x,
+             y, w, h);
+    if (!runtime_roundtrip_path(path, cmd, reply, sizeof(reply))) {
+        fprintf(stderr,
+                "error: app %s is not running (no runtime socket)\n",
+                argv[3]);
+        return 1;
+    }
+    printf("%s\n", reply);
+    return strncmp(reply, "embedded: yes", 13) == 0 ? 0 : 1;
+}
+
+/* `browser release-app <appid>` (WebView): release <appid>'s
+ * adoption. Exit 0 when the host answers ("ok released" / "ok
+ * not-embedded" both print and succeed — releasing something that
+ * was never adopted is not an error). */
+static int cmd_browser_release_app(int argc, char **argv)
+{
+    char reply[256];
+    char path[256];
+    if (argc != 4 || !valid_runtime_appid(argv[3])) {
+        fprintf(stderr, "error: usage: sevyn browser release-app <appid>\n");
+        return 1;
+    }
+    if (!runtime_socket_path_for(argv[3], path, sizeof(path))) {
+        fprintf(stderr, "error: bad app id %s\n", argv[3]);
+        return 1;
+    }
+    if (!runtime_roundtrip_path(path, "browser-release", reply,
+                                sizeof(reply))) {
+        fprintf(stderr,
+                "error: app %s is not running (no runtime socket)\n",
+                argv[3]);
+        return 1;
+    }
+    printf("%s\n", reply);
+    return 0;
+}
+
+/* `browser embedded-app <appid>` (WebView): print <appid>'s adopted
+ * state ("embedded: yes <rect>" / "embedded: no"). Exit 0 when the
+ * host answers, even for "embedded: no" — the same best-effort
+ * shape as browser_embedded_line. */
+static int cmd_browser_embedded_app(int argc, char **argv)
+{
+    char reply[256];
+    char path[256];
+    if (argc != 4 || !valid_runtime_appid(argv[3])) {
+        fprintf(stderr, "error: usage: sevyn browser embedded-app <appid>\n");
+        return 1;
+    }
+    if (!runtime_socket_path_for(argv[3], path, sizeof(path))) {
+        fprintf(stderr, "error: bad app id %s\n", argv[3]);
+        return 1;
+    }
+    if (!runtime_roundtrip_path(path, "browser-embedded-status", reply,
+                                sizeof(reply)) ||
+        strncmp(reply, "embedded:", 9) != 0) {
+        fprintf(stderr,
+                "error: app %s is not running (no runtime socket)\n",
+                argv[3]);
+        return 1;
+    }
+    printf("%s\n", reply);
+    return 0;
 }
 
 static int cmd_browser_status(void)
@@ -5003,6 +5163,15 @@ static int cmd_browser(int argc, char **argv)
     }
     if (strcmp(verb, "embed") == 0) {
         return cmd_browser_embed(argc, argv);
+    }
+    if (strcmp(verb, "embed-app") == 0) {
+        return cmd_browser_embed_app(argc, argv);
+    }
+    if (strcmp(verb, "release-app") == 0) {
+        return cmd_browser_release_app(argc, argv);
+    }
+    if (strcmp(verb, "embedded-app") == 0) {
+        return cmd_browser_embedded_app(argc, argv);
     }
     if (strcmp(verb, "tabs") == 0) {
         if (argc != 3)
