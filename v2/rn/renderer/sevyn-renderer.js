@@ -644,9 +644,8 @@ function emitInstance(inst, ox, oy, ops, clip) {
     // placeholder — an empty input's caret sits at the left edge, not
     // after the placeholder text. Multiline: the caret's visual row
     // and column come from the same wrapping the display uses.
-    if (focusedInstance === inst) {
+    function caretRect(offset, color) {
       const caretText = textInputValueText(inst);
-      const offset = caretOffsetFor(inst);
       const lines = visualLines(
         caretText,
         font.size,
@@ -661,15 +660,26 @@ function emitInstance(inst, ox, oy, ops, clip) {
         ? Sevyn.measureText(colText, font.size, font.bold, 0).width
         : 0;
       const lineH = font.size * 1.25;
-      ops.push({
+      return {
         type: "rect",
         x: contentX + colW - scrollX + 1,
         y: y + row * lineH + 1,
         w: 2,
         h: Math.max(1, lineH - 2),
-        color: font.color,
+        color,
         nodeId: -1,
-      });
+      };
+    }
+    if (focusedInstance === inst) {
+      ops.push(caretRect(caretOffsetFor(inst), font.color));
+    }
+    // Text-drag drop caret (gap unit 16): the insertion point of an
+    // in-flight text drag hovers this input — violet, so it reads as
+    // "drop here" beside the text caret. It paints whether or not
+    // the input is focused: the hover target is usually unfocused
+    // (the source input holds focus until the drop).
+    if (textDropCaret && textDropCaret.inst === inst) {
+      ops.push(caretRect(textDropCaret.offset, "#5B5BD6"));
     }
     ops.push({ type: "popClip" });
   }
@@ -1579,6 +1589,103 @@ function handleKey(ev) {
 // left-button drag on a TextInput is active, null otherwise.
 let textDrag = null;
 
+// Text-drag state (gap unit 16, audit #19): a press inside an
+// existing non-collapsed selection arms a drag of the selected text
+// instead of collapsing it + drag-selecting. { inst, text, start,
+// end } is the source range; pressX/pressY is where the press
+// landed; dragging turns true past the threshold; handedOff turns
+// true once the drag leaves this surface for the compositor.
+let textDragSource = null;
+
+// A press becomes a text drag after moving this far (px) — the same
+// value as DRAG_THRESHOLD_PX in drag.ts (the file-drag hook), so a
+// click that jitters a pixel never starts a drag.
+const TEXT_DRAG_THRESHOLD_PX = 4;
+
+// The MIME a text drag offers (and accepts on drop): plain text,
+// the same MIME the clipboard uses (text-clipboard.h).
+const TEXT_DRAG_MIME = "text/plain";
+
+// True when the offered MIME list carries text: exact "text/plain"
+// first, then any "text/plain;..." variant (Chromium's
+// "text/plain;charset=utf-8") — the same rule as selectTextMime in
+// text-clipboard.h.
+function hasTextMime(mimes) {
+  if (!Array.isArray(mimes)) return false;
+  for (const m of mimes) if (m === TEXT_DRAG_MIME) return true;
+  for (const m of mimes)
+    if (typeof m === "string" && m.indexOf("text/plain;") === 0) return true;
+  return false;
+}
+
+// The topmost visible TextInput containing the surface point (x, y),
+// or null. Tree order is paint order, so the last match wins — the
+// same walk focusables() uses, restricted to TextInputs.
+function textInputAtPoint(x, y) {
+  let found = null;
+  function walk(inst) {
+    if (!inst || inst.hidden) return;
+    if (inst.type === "TextInput") {
+      const box = inputBox(inst);
+      if (x >= box.x && x < box.x + box.width && y >= box.y && y < box.y + box.height)
+        found = inst;
+    }
+    for (const c of inst.children) walk(c);
+  }
+  if (rootContainer) for (const c of rootContainer.children) walk(c);
+  return found;
+}
+
+// Replace the range [start, end) of a TextInput's value with
+// `insert` — the single mutation point for drop insertions and the
+// dragend source deletion, mirroring the change() closure in
+// handleTextInputKey exactly (one undo step, a new edit clears the
+// redo stack, onChangeText, caret clamped to the new value,
+// selection collapsed, onSelectionChange notified). Returns the caret
+// after the edit (start + the inserted length). A single-line input
+// cannot hold a newline: strip it (a pasted key never has one; a
+// dropped paragraph stays one line) — the same rule as paste.
+// Multiline keeps newlines.
+// A single-line input never holds a newline — the strip applied to
+// a dropped or dragged-in text.
+function stripNewlinesFor(inst, text) {
+  const multiline = !!(inst.props && inst.props.multiline);
+  return multiline ? text : text.replace(/[\r\n]+/g, "");
+}
+
+// Apply a computed value to an input: one undo step, one
+// onChangeText, caret collapsed to `caret`, onSelectionChange.
+// replaceRange's single-mutation point — the drag commit uses it
+// directly so a same-input move is one mutation, not two.
+function applyInputValue(inst, next, caret) {
+  const prev = selectionRangeFor(inst);
+  pushUndo(inst);
+  const props = inst.props || {};
+  if (typeof props.onChangeText === "function") props.onChangeText(next);
+  const c = Math.max(0, Math.min(next.length, caret));
+  inst.caretOffset = c;
+  inst.selectionAnchor = null;
+  inst.selectionStart = c;
+  inst.selectionEnd = c;
+  notifySelectionChange(inst, prev, { start: c, end: c });
+  return c;
+}
+
+function replaceRange(inst, start, end, insert) {
+  const text = stripNewlinesFor(inst, insert);
+  const value = textInputValue(inst);
+  const next = value.slice(0, start) + text + value.slice(end);
+  return applyInputValue(inst, next, start + text.length);
+}
+
+// The insertion caret of an in-flight text drag: { inst, offset }
+// while a dragged text hovers a TextInput, null otherwise. Painted
+// by emitInstance (violet, beside the text caret) — the drop
+// feedback. The target's own caret/selection is never moved for
+// feedback: moving it would collapse the dragged selection when the
+// target is the source input.
+let textDropCaret = null;
+
 // Left button: the Wayland host forwards the Linux input code
 // (0x110 left, 0x111 right — wayland.h); the headless event-file
 // driver and the mock tests send 1. Anything else (right, middle)
@@ -1605,6 +1712,37 @@ function handlePointer(ev) {
   // the drag here keeps it from dragging the selection to an edge.
   if (ev.type === "leave") textDrag = null;
   if (ev.type === "button" && !ev.pressed) textDrag = null;
+  // Text drag (gap unit 16): release commits or cancels the local
+  // drop; the pointer leaving the surface hands the drag to the
+  // compositor instead. (Weston's implicit grab means no leave
+  // arrives while a button is held, so the move handler hands off on
+  // the bounds crossing — the leave here is the belt and braces.)
+  if (ev.type === "leave" && textDragSource) {
+    if (!textDragSource.dragging) textDragSource = null;
+    else if (!textDragSource.handedOff) handOffTextDrag(textDragSource);
+  }
+  if (ev.type === "button" && !ev.pressed && textDragSource) {
+    const s = textDragSource;
+    if (s.handedOff) {
+      // The compositor owns the drag now; its dragend event ends the
+      // session (and deletes the source selection on a MOVE drop). A
+      // stray button-up here must not clear the session first.
+    } else {
+      textDragSource = null;
+      textDropCaret = null;
+      if (s.dragging) {
+        // The drop mutated input values through onChangeText — flush
+        // the state update out now (the release path returns below
+        // without presenting, like the press branch's flush).
+        if (commitLocalTextDrop(s, ev.x, ev.y)) {
+          SevynReconciler.flushSyncWork();
+          presentRoot();
+        }
+      }
+      // Armed but never dragged: a click — the selection stays as it
+      // was (the press inside it did not collapse it).
+    }
+  }
   // Pointer-up subscribers (gap unit 14, audit #23): a drag started
   // from an onPress (the marquee) ends on release — or on the pointer
   // leaving the surface — and the app must commit then. Button-up
@@ -1654,6 +1792,57 @@ function handlePointer(ev) {
   }
   if (moveEv) {
     let changed = false;
+    // Text drag (gap unit 16): motion while a text drag is armed
+    // either starts it (past the threshold) or tracks the drop
+    // target. The drag-select branch below never runs for an armed
+    // drag — arming leaves textDrag null, so motion cannot extend
+    // the selection while a text drag is in flight. The drop caret
+    // is the feedback (textDropCaret, painted violet) — the target's
+    // own caret and selection are never moved for it, so the dragged
+    // selection stays highlighted when the target is the source.
+    if (textDragSource && !textDragSource.handedOff) {
+      const s = textDragSource;
+      const dx = moveEv.x - s.pressX;
+      const dy = moveEv.y - s.pressY;
+      if (!s.dragging) {
+        if (
+          Math.abs(dx) > TEXT_DRAG_THRESHOLD_PX ||
+          Math.abs(dy) > TEXT_DRAG_THRESHOLD_PX
+        ) {
+          s.dragging = true;
+        }
+      }
+      if (s.dragging) {
+        // Weston never delivers a pointer leave while a button is
+        // held (implicit grab — the file-drag hook hands off on the
+        // bounds crossing for the same reason): hand the drag to the
+        // compositor the moment the pointer leaves the surface
+        // bounds.
+        const { width, height } = getSurfaceSizeSnapshot();
+        if (moveEv.x < 0 || moveEv.y < 0 || moveEv.x >= width || moveEv.y >= height) {
+          handOffTextDrag(s);
+          changed = true;
+        } else {
+          const target = textInputAtPoint(moveEv.x, moveEv.y);
+          if (!target) {
+            if (textDropCaret !== null) {
+              textDropCaret = null;
+              changed = true;
+            }
+          } else {
+            const off = offsetAtPoint(target, moveEv.x, moveEv.y);
+            if (
+              !textDropCaret ||
+              textDropCaret.inst !== target ||
+              textDropCaret.offset !== off
+            ) {
+              textDropCaret = { inst: target, offset: off };
+              changed = true;
+            }
+          }
+        }
+      }
+    }
     // Drag-select: motion while a TextInput drag is active extends
     // the selection from the press anchor to the char under the
     // pointer. Only a moved caret re-presents — motion that stays
@@ -1699,6 +1888,7 @@ function handlePointer(ev) {
   );
   if (!inst) {
     textDrag = null;
+    textDragSource = null;
     return;
   }
   if (isRightButton(ev)) {
@@ -1712,12 +1902,18 @@ function handlePointer(ev) {
     // onContextMenu ignores the gesture entirely.
     focusInstance(inst);
     textDrag = null;
+    textDragSource = null;
     if (inst.props && inst.props.onContextMenu) {
       inst.props.onContextMenu({
         nativeEvent: { x: ev.x, y: ev.y, button: ev.button },
       });
     }
   } else {
+    // The selection is read BEFORE focusInstance: focusing a
+    // TextInput puts the caret at the end with no selection, which
+    // would hide the range this press is supposed to drag.
+    const preRange = inst.type === "TextInput" ? selectionRangeFor(inst) : null;
+    const preCaret = inst.type === "TextInput" ? caretOffsetFor(inst) : 0;
     focusInstance(inst);
     if (inst.type === "TextInput" && isLeftButton(ev)) {
       // Left press on a TextInput starts a drag-select: the anchor is
@@ -1725,8 +1921,39 @@ function handlePointer(ev) {
       // motion leaves the caret there, replacing the old tap-focus
       // behaviour that always put the caret at the end).
       const off = offsetAtPoint(inst, ev.x, ev.y);
-      textDrag = { inst, anchor: off };
-      setSelectionState(inst, off, off);
+      // Text drag (gap unit 16, audit #19): a press INSIDE a
+      // non-collapsed selection arms a drag of the selected text
+      // instead of collapsing it + drag-selecting. A secure (password)
+      // input never arms — its contents are not shown, let alone
+      // dragged (the clipboard rule, unit 2).
+      const range = preRange;
+      const secure = !!(inst.props && inst.props.secureTextEntry);
+      if (!secure && range.end > range.start && off >= range.start && off <= range.end) {
+        textDrag = null;
+        textDragSource = {
+          inst,
+          text: textInputValue(inst).slice(range.start, range.end),
+          start: range.start,
+          end: range.end,
+          pressX: ev.x,
+          pressY: ev.y,
+          dragging: false,
+          handedOff: false,
+        };
+        // focusInstance collapsed the selection to the end above;
+        // the dragged range stays highlighted while the drag is
+        // armed (a click without motion keeps it — the arming
+        // press must not collapse what it is about to drag).
+        setSelectionState(
+          inst,
+          preCaret,
+          preCaret === range.start ? range.end : range.start,
+        );
+      } else {
+        textDragSource = null;
+        textDrag = { inst, anchor: off };
+        setSelectionState(inst, off, off);
+      }
     } else {
       textDrag = null;
     }
@@ -2004,6 +2231,134 @@ function startFileDrag(paths) {
   return false;
 }
 
+// Text drag handoff (gap unit 16, audit #19): start a Wayland DnD
+// drag carrying the given text. The host returns false when there is
+// no compositor drag to start (headless runs, or no data device);
+// the caller then just ends its local drag session with no move.
+function startTextDrag(text) {
+  if (typeof Sevyn.startTextDrag === "function") {
+    try {
+      return Sevyn.startTextDrag(text) === true;
+    } catch (e) {
+      Sevyn.log("startTextDrag failed: " + (e && e.message ? e.message : String(e)));
+    }
+  }
+  return false;
+}
+
+// Hand an in-flight text drag to the compositor (Wayland DnD): the
+// source stops owning the gesture and the dragend event ends the
+// session (the source deletes its selection only on a MOVE drop).
+// False from startTextDrag (headless, no data device) ends the
+// session at once — there is no drag to finish.
+function handOffTextDrag(s) {
+  const started = startTextDrag(s.text);
+  s.handedOff = true;
+  textDropCaret = null;
+  if (!started) textDragSource = null;
+}
+
+// Commit a local (same-window) text drop: insert the dragged text at
+// the drop caret, delete it from the source (a move — the local path
+// is always a move, the same input or another one in this window).
+// Dropping back inside the dragged range is a no-op. Returns true
+// when text was inserted. Contents are never logged — only the
+// length (clipboard rule, unit 2).
+function commitLocalTextDrop(s, x, y) {
+  const target = textInputAtPoint(x, y);
+  textDropCaret = null;
+  if (!target) return false; // cancelled over empty space
+  const off = offsetAtPoint(target, x, y);
+  if (target === s.inst && off >= s.start && off <= s.end) return false;
+  if (target === s.inst) {
+    let dropOff = off;
+    if (off > s.end) dropOff = off - (s.end - s.start);
+    // One mutation, not two: a controlled input's props only update
+    // on re-render, so a delete followed by an insert would read the
+    // pre-delete value for the insert and duplicate the word.
+    const text = stripNewlinesFor(target, s.text);
+    const value = textInputValue(s.inst);
+    const afterDelete = value.slice(0, s.start) + value.slice(s.end);
+    const next = afterDelete.slice(0, dropOff) + text + afterDelete.slice(dropOff);
+    const caret = applyInputValue(s.inst, next, dropOff + text.length);
+    Sevyn.log("TEXT drop inserted " + (caret - dropOff) + " chars");
+  } else {
+    const caret = replaceRange(target, off, off, s.text);
+    replaceRange(s.inst, s.start, s.end, "");
+    Sevyn.log("TEXT drop inserted " + (caret - off) + " chars");
+  }
+  return true;
+}
+
+// True while an incoming drag offering text is over this surface
+// (set on enter, cleared on leave/drop/dragend) — motion carries no
+// MIME list, so the enter has to remember it.
+let incomingTextDrag = false;
+
+// The renderer's own drag-drop listener (gap unit 16): incoming
+// text drags from another client. It participates in the same
+// consumed contract as the app hooks — true on enter accepts the
+// offer (the host checks the MIME too), true on drop means the text
+// landed. The file-drag hook ignores text offers (it checks for its
+// own MIME), so the two listeners never fight over an event.
+function handleTextDragDrop(ev) {
+  // The end of a drag this client started. Delete the source
+  // selection only on a MOVE drop — a copy (or an unknown action)
+  // leaves the source text in place, the safe default.
+  if (ev.type === "dragend") {
+    const s = textDragSource;
+    if (!s || !s.handedOff) return false;
+    textDragSource = null;
+    textDropCaret = null;
+    if (ev.dropped === true && ev.action === "move") {
+      replaceRange(s.inst, s.start, s.end, "");
+      Sevyn.log("TEXT drag source cleared " + (s.end - s.start) + " chars");
+    }
+    return true;
+  }
+  if (ev.type === "enter" || ev.type === "motion") {
+    // Motion carries no MIME list (enter does) — the enter already
+    // recorded that this drag offers text, so motion only tracks the
+    // caret.
+    if (ev.type === "enter") {
+      if (!hasTextMime(ev.mimes)) return false;
+      textDropCaret = null;
+      incomingTextDrag = true;
+    }
+    if (!incomingTextDrag) return false;
+    const target = textInputAtPoint(ev.x, ev.y);
+    if (!target) {
+      textDropCaret = null;
+      return ev.type === "enter";
+    }
+    const off = offsetAtPoint(target, ev.x, ev.y);
+    if (!textDropCaret || textDropCaret.inst !== target || textDropCaret.offset !== off) {
+      textDropCaret = { inst: target, offset: off };
+      return true;
+    }
+    return ev.type === "enter";
+  }
+  if (ev.type === "leave") {
+    incomingTextDrag = false;
+    textDropCaret = null;
+    return false;
+  }
+  if (ev.type === "drop") {
+    incomingTextDrag = false;
+    textDropCaret = null;
+    const text = typeof ev.text === "string" ? ev.text : "";
+    if (text === "") return false;
+    const target = textInputAtPoint(ev.x, ev.y);
+    if (!target) return false;
+    const off = offsetAtPoint(target, ev.x, ev.y);
+    const caret = replaceRange(target, off, off, text);
+    focusInstance(target);
+    Sevyn.log("TEXT drop inserted " + (caret - off) + " chars");
+    return true;
+  }
+  return false;
+}
+
 // Pointer-up subscribers. Release (and pointer-leave, which ends a
 // drag off-surface) notifies here; a listener returns true only when
 // it changed state — the renderer re-presents only then, the same
@@ -2274,6 +2629,11 @@ function render(element, options) {
   Sevyn.onKey(handleKey);
   Sevyn.onStatus(handleStatus);
   if (typeof Sevyn.onDragDrop === "function") Sevyn.onDragDrop(handleDragDrop);
+  // The renderer's own text-drag listener joins the same fan-out
+  // handleDragDrop runs (the host holds ONE drag-drop handler, so a
+  // second onDragDrop call would overwrite the file-drag hook). The
+  // Set dedupes, so re-rendering re-subscribes the same function.
+  subscribeDragDrop(handleTextDragDrop);
   if (typeof Sevyn.onScroll === "function") Sevyn.onScroll(scrollAt);
   if (typeof Sevyn.onAppEvent === "function") Sevyn.onAppEvent(handleAppEvent);
   if (typeof Sevyn.onWindowState === "function") Sevyn.onWindowState(handleWindowState);
@@ -2498,6 +2858,7 @@ module.exports = {
   subscribePointerUp,
   subscribeDragDrop,
   startFileDrag,
+  startTextDrag,
   subscribeSurfaceSize,
   getSurfaceSizeSnapshot,
   setContextMenuKeyHandler,

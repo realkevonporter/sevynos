@@ -180,7 +180,14 @@ class Wayland {
     double x = 0, y = 0;
     std::vector<std::string> mimes;
     std::vector<std::string> paths;
+    // Text drag (gap unit 16): the dropped text, when the accepted
+    // offer carried "text/plain".
+    std::string text;
     bool dropped = false;
+    // The action the target chose for a drag of ours ("move" |
+    // "copy"; empty when unknown — the source treats unknown as a
+    // copy and never deletes).
+    std::string action;
   };
   using DragHandler = std::function<bool(const DragEvent&)>;
   void setDragHandler(DragHandler h) { dragHandler_ = h; }
@@ -191,6 +198,13 @@ class Wayland {
   // with MOVE|COPY actions and no icon (v1); the target performs
   // the move, this client only serves the URI list.
   bool startFileDrag(const std::vector<std::string>& paths);
+  // Start a text drag carrying this text (gap unit 16, audit #19).
+  // Same return contract as startFileDrag. The drag offers
+  // "text/plain" with MOVE|COPY actions and no icon (v1); the
+  // target inserts the text, and deletes the source selection only
+  // when the target chose MOVE (reported back in the dragend
+  // event's action).
+  bool startTextDrag(const std::string& text);
 
   // Resize the surface to a new size (M9): destroy both wl_buffers
   // (doPresent recreates them at the new size), resize both
@@ -428,9 +442,20 @@ class Wayland {
   // the drag on the compositor side — the host never destroys
   // dragOffer_ itself, it only clears the pointer on leave/drop,
   // so a stale pointer is never dereferenced.
+  //
+  // Text drag (gap unit 16): dragText_ is the text a drag of ours
+  // serves (served alongside the URI list from the same source
+  // object — a drag offers one MIME or the other, never both at
+  // once in practice, but the send handler answers whichever MIME
+  // the target asked for); dragAction_ is the action the target
+  // chose for a drag of ours ("move" | "copy", empty until the
+  // compositor reports it — the source deletes its selection only
+  // on "move").
   DragHandler dragHandler_;
   wl_data_source* dragSource_ = nullptr;
   std::string dragUris_;
+  std::string dragText_;
+  std::string dragAction_;
   wl_data_offer* dragOffer_ = nullptr;
   std::vector<std::string> dragOfferMimes_;
   bool dragDropPerformed_ = false;

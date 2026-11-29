@@ -2692,6 +2692,340 @@ async function main() {
     );
   }
 
+  // Text drag (gap unit 16, audit #19): drag the word "dragme" from
+  // one Terminal window's command line into a second Terminal
+  // window's command line. Terminal is the only TextInput-bearing
+  // app in the image, so the cross-window proof is Terminal ->
+  // Terminal. The source is the window the keyboard-focus section
+  // just opened (focused, its input empty); the second window is
+  // launched below and dragged aside so the two inputs are
+  // separable by region.
+  //
+  // The proof is the host log, the same as the file drag's DESKTOP
+  // drop line: the target logs "TEXT drop inserted N chars", the
+  // source logs "TEXT drag source cleared N chars" on the MOVE
+  // dragend — and the Wayland layer logs the handoff ("WAYLAND text
+  // drag started") and the cross-client receive ("WAYLAND text drop
+  // received"), which the local same-window path alone would never
+  // produce. N is read from the drop line and must match the
+  // source-clear count (a QMP-dropped keystroke can make N 5
+  // instead of 6; the move is proven by the match, not the exact
+  // count).
+  {
+    const t1 = await findHeader("textdrag-t1", 17, 24, 39, 8);
+    check("m9: text drag source window found", !!t1.box, JSON.stringify(t1.box));
+    if (t1.box) {
+      const srcShot = await shot(b.qmp, join(OUT, "m9-shot-textdrag-src.ppm"));
+      const srcInput = colorBox(srcShot, 31, 41, 55, 12, {
+        x0: t1.box.x - 10,
+        y0: t1.box.y - 10,
+        x1: t1.box.x + t1.box.w + 10,
+        y1: t1.box.y + t1.box.h + 10,
+      });
+      check(
+        "m9: text drag source input found (Terminal #1f2937 input)",
+        !!srcInput && srcInput.h >= 24 && srcInput.h <= 32,
+        JSON.stringify(srcInput),
+      );
+      if (srcInput) {
+        const srcCY = srcInput.y + Math.round(srcInput.h / 2);
+        await typeText(b.qmp, "dragme");
+        await sleep(500);
+        // Drag-select the whole word: no Ctrl+A in the renderer.
+        // The press 2px in maps to offset 0 and the release 2px
+        // from the right edge maps to the end (offsetAtPoint picks
+        // the nearest boundary).
+        await pointerDrag(
+          b.qmp,
+          srcShot.width,
+          srcShot.height,
+          srcInput.x + 2,
+          srcCY,
+          srcInput.x + srcInput.w - 2,
+          srcCY,
+          12,
+          b.logPath,
+        );
+        await sleep(500);
+        // The second window: LAUNCH opens a new Terminal
+        // (multi-instance), cascaded down-right over the first at
+        // the same default size. Its title-bar centre follows from
+        // the union box (the union's bottom-right corner is the
+        // second window's, since it is the lower / righter one).
+        const termLinesBefore = logLines(b.logPath).length;
+        const term2Launch = await appdCmd(
+          b,
+          "LAUNCH terminal",
+          /APPD LAUNCH OK terminal/,
+        );
+        check("m9: text drag second terminal launches", !!term2Launch);
+        await waitForLog(
+          b.logPath,
+          /HOST app running .* terminal/,
+          60000,
+          termLinesBefore,
+        );
+        await sleep(3000);
+        const unionShot = await shot(b.qmp, join(OUT, "m9-shot-textdrag-union.ppm"));
+        const union = colorBox(unionShot, 17, 24, 39, 8, {
+          x0: 0,
+          y0: 48,
+          x1: unionShot.width,
+          y1: unionShot.height - 96,
+        });
+        check("m9: text drag union box found", !!union, JSON.stringify(union));
+        if (union) {
+          const t2x = union.x + union.w - t1.box.w;
+          const t2y = union.y + union.h - t1.box.h;
+          const t2cx = t2x + Math.round(t1.box.w / 2);
+          const t2cy = t2y + 22;
+          // Drag the second window clear of the first: right of it
+          // when that fits on screen, else below it, else the
+          // top-right corner. The title bar is 44px tall, so a
+          // ±40px position error still lands the grab on it.
+          let newX = t1.box.x + t1.box.w + 40;
+          let newY = t2y;
+          if (newX + t1.box.w > 1900) {
+            newX = t2x;
+            newY = t1.box.y + t1.box.h + 40;
+          }
+          if (newY + t1.box.h > 980) {
+            newX = 1920 - t1.box.w - 20;
+            newY = 60;
+          }
+          const newCX = newX + Math.round(t1.box.w / 2);
+          const newCY = newY + 22;
+          await pointerDrag(
+            b.qmp,
+            unionShot.width,
+            unionShot.height,
+            t2cx,
+            t2cy,
+            newCX,
+            newCY,
+            12,
+            b.logPath,
+          );
+          await sleep(2000);
+          const t2box = { x: newX, y: newY, w: t1.box.w, h: t1.box.h };
+          const afterShot = await shot(b.qmp, join(OUT, "m9-shot-textdrag-after.ppm"));
+          const dstInput = colorBox(afterShot, 31, 41, 55, 12, {
+            x0: Math.max(0, t2box.x - 40),
+            y0: Math.max(48, t2box.y - 40),
+            x1: Math.min(afterShot.width, t2box.x + t2box.w + 40),
+            y1: Math.min(afterShot.height - 96, t2box.y + t2box.h + 40),
+          });
+          check(
+            "m9: text drag target input found (second Terminal #1f2937 input)",
+            !!dstInput && dstInput.h >= 24 && dstInput.h <= 32,
+            JSON.stringify(dstInput),
+          );
+          // Re-find the source input: the drag above may have
+          // shifted focus, but the source window never moved.
+          const srcInput2 = colorBox(afterShot, 31, 41, 55, 12, {
+            x0: Math.max(0, t1.box.x - 10),
+            y0: Math.max(48, t1.box.y - 10),
+            x1: Math.min(afterShot.width, t1.box.x + t1.box.w + 10),
+            y1: Math.min(afterShot.height - 96, t1.box.y + t1.box.h + 10),
+          });
+          check(
+            "m9: text drag source input still found after the move",
+            !!srcInput2 && srcInput2.h >= 24 && srcInput2.h <= 32,
+            JSON.stringify(srcInput2),
+          );
+          if (dstInput && srcInput2) {
+            const dstCX = dstInput.x + Math.round(dstInput.w / 2);
+            const dstCY = dstInput.y + Math.round(dstInput.h / 2);
+            const fromX = srcInput2.x + Math.round(srcInput2.w / 2);
+            const fromY = srcInput2.y + Math.round(srcInput2.h / 2);
+            // The drag: press inside the selected word (any point
+            // in the input maps to an offset inside [0, N] — the
+            // input holds only the word), motion past the threshold
+            // starts it, leaving the source window hands it to the
+            // compositor, release over the target input drops it.
+            await pointerDrag(
+              b.qmp,
+              afterShot.width,
+              afterShot.height,
+              fromX,
+              fromY,
+              dstCX,
+              dstCY,
+              12,
+              b.logPath,
+            );
+            await sleep(2000);
+            const dropLine = await waitForLog(
+              b.logPath,
+              /TEXT drop inserted (\d+) chars/,
+              30000,
+            );
+            const dropped = dropLine ? Number(dropLine.match(/(\d+) chars/)[1]) : 0;
+            check(
+              "m9: text drag drops into the second Terminal (TEXT drop log)",
+              !!dropLine && dropped >= 5,
+              dropLine || "no drop line",
+            );
+            const clearLine = await waitForLog(
+              b.logPath,
+              /TEXT drag source cleared (\d+) chars/,
+              30000,
+            );
+            const cleared = clearLine ? Number(clearLine.match(/(\d+) chars/)[1]) : 0;
+            check(
+              "m9: text drag source clears on MOVE dragend (same count)",
+              !!clearLine && cleared === dropped && dropped >= 5,
+              clearLine || "no source-clear line",
+            );
+            const started = await waitForLog(
+              b.logPath,
+              /WAYLAND text drag started \(\d+ bytes\)/,
+              30000,
+            );
+            check(
+              "m9: text drag hands off to Wayland (drag started log)",
+              !!started,
+              started || "no handoff line",
+            );
+            const received = await waitForLog(
+              b.logPath,
+              /WAYLAND text drop received \(\d+ bytes\)/,
+              30000,
+            );
+            check(
+              "m9: text drag crosses clients (drop received log)",
+              !!received,
+              received || "no receive line",
+            );
+          } else {
+            check(
+              "m9: text drag drops into the second Terminal (TEXT drop log)",
+              false,
+              "no target/source input",
+            );
+            check(
+              "m9: text drag source clears on MOVE dragend (same count)",
+              false,
+              "no target/source input",
+            );
+            check(
+              "m9: text drag hands off to Wayland (drag started log)",
+              false,
+              "no target/source input",
+            );
+            check(
+              "m9: text drag crosses clients (drop received log)",
+              false,
+              "no target/source input",
+            );
+          }
+        } else {
+          check(
+            "m9: text drag target input found (second Terminal #1f2937 input)",
+            false,
+            "no union box",
+          );
+          check(
+            "m9: text drag source input still found after the move",
+            false,
+            "no union box",
+          );
+          check(
+            "m9: text drag drops into the second Terminal (TEXT drop log)",
+            false,
+            "no union box",
+          );
+          check(
+            "m9: text drag source clears on MOVE dragend (same count)",
+            false,
+            "no union box",
+          );
+          check(
+            "m9: text drag hands off to Wayland (drag started log)",
+            false,
+            "no union box",
+          );
+          check(
+            "m9: text drag crosses clients (drop received log)",
+            false,
+            "no union box",
+          );
+        }
+      } else {
+        check("m9: text drag second terminal launches", false, "no source input");
+        check("m9: text drag union box found", false, "no source input");
+        check(
+          "m9: text drag target input found (second Terminal #1f2937 input)",
+          false,
+          "no source input",
+        );
+        check(
+          "m9: text drag source input still found after the move",
+          false,
+          "no source input",
+        );
+        check(
+          "m9: text drag drops into the second Terminal (TEXT drop log)",
+          false,
+          "no source input",
+        );
+        check(
+          "m9: text drag source clears on MOVE dragend (same count)",
+          false,
+          "no source input",
+        );
+        check(
+          "m9: text drag hands off to Wayland (drag started log)",
+          false,
+          "no source input",
+        );
+        check(
+          "m9: text drag crosses clients (drop received log)",
+          false,
+          "no source input",
+        );
+      }
+    } else {
+      check(
+        "m9: text drag source input found (Terminal #1f2937 input)",
+        false,
+        "no source window",
+      );
+      check("m9: text drag second terminal launches", false, "no source window");
+      check("m9: text drag union box found", false, "no source window");
+      check(
+        "m9: text drag target input found (second Terminal #1f2937 input)",
+        false,
+        "no source window",
+      );
+      check(
+        "m9: text drag source input still found after the move",
+        false,
+        "no source window",
+      );
+      check(
+        "m9: text drag drops into the second Terminal (TEXT drop log)",
+        false,
+        "no source window",
+      );
+      check(
+        "m9: text drag source clears on MOVE dragend (same count)",
+        false,
+        "no source window",
+      );
+      check(
+        "m9: text drag hands off to Wayland (drag started log)",
+        false,
+        "no source window",
+      );
+      check(
+        "m9: text drag crosses clients (drop received log)",
+        false,
+        "no source window",
+      );
+    }
+  }
+
   // --- Shutdown/restart: the power verbs + clean teardown. ---
   // The Terminal may have lost focus to the app windows above, and a
   // re-LAUNCH of a running app is a no-op (no focus restore yet —

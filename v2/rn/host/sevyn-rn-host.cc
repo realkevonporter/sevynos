@@ -1230,6 +1230,19 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
              return jsi::Value(wayland_->startFileDrag(paths));
            return jsi::Value(false);
          });
+  // Text drag (gap unit 16): start a Wayland DnD drag carrying the
+  // given text. Same return contract as startFileDrag. The text
+  // itself is never logged.
+  hostFn("startTextDrag", 1,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+                size_t count) {
+           if (count < 1 || !args[0].isString())
+             return jsi::Value(false);
+           if (wayland_)
+             return jsi::Value(
+                 wayland_->startTextDrag(jsString(rt, args[0])));
+           return jsi::Value(false);
+         });
   // The renderer subscribes in render() (see sevyn-renderer.js
   // handleDragDrop); the Wayland drag handler below forwards the
   // events through it.
@@ -1705,9 +1718,22 @@ bool RnHost::dispatchDragDrop(const Wayland::DragEvent& ev) {
         paths.setValueAtIndex(rt, i,
                               jsi::String::createFromUtf8(rt, ev.paths[i]));
       o.setProperty(rt, "paths", paths);
+      // Text drag (gap unit 16): the dropped text rides alongside
+      // the paths (empty for a file drop). Set only when non-empty —
+      // an empty text is "no text offered", not an empty drop.
+      if (!ev.text.empty())
+        o.setProperty(rt, "text",
+                      jsi::String::createFromUtf8(rt, ev.text));
     }
-    if (ev.type == "dragend")
+    if (ev.type == "dragend") {
       o.setProperty(rt, "dropped", ev.dropped);
+      // The target's chosen action ("move" | "copy"; empty when it
+      // never chose — JS treats that as a copy and never deletes
+      // the source selection).
+      if (!ev.action.empty())
+        o.setProperty(rt, "action",
+                      jsi::String::createFromUtf8(rt, ev.action));
+    }
     jsi::Value result = dragDropHandler_->call(rt, o);
     rt.drainMicrotasks();
     return result.isBool() && result.getBool();

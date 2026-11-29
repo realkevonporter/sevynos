@@ -17,6 +17,8 @@
 #include <string>
 #include <vector>
 
+#include "text-clipboard.h"
+
 namespace sevyn {
 
 // MIME type offered for a file drag, and accepted on drop. The
@@ -164,6 +166,17 @@ inline std::string selectFileMime(const std::vector<std::string>& mimes) {
       return mime;
   }
   return "";
+}
+
+// The drag MIME from an offer's list (gap unit 16): files first
+// (text/uri-list), then plain text — an offer carrying both is a
+// file drag, and the file hook owns it. "" when the offer carries
+// neither a file list nor text.
+inline std::string selectDragMime(const std::vector<std::string>& mimes) {
+  std::string mime = selectFileMime(mimes);
+  if (!mime.empty())
+    return mime;
+  return selectTextMime(mimes);
 }
 
 } // namespace sevyn

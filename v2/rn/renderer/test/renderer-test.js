@@ -1652,6 +1652,255 @@ check("drag-drop: startFileDrag reaches the host and records its calls", () => {
   assert.deepEqual(Sevyn._startFileDragCalls, [["/data/a.txt", "/data/b.txt"]]);
 });
 
+// --- Text drag into inputs (gap unit 16, audit #19) -------------------
+// The command input holds whatever the earlier sections left; every
+// check below re-establishes its own state (focus, Ctrl+A, type the
+// word) so it does not depend on the section before it. The mock
+// measures 0.55 * size per char, so at fontSize 16 a char boundary
+// sits at hit.x + i * 8.8.
+let secureValue = "";
+function textDragSetup() {
+  renderer.update(h(InputApp));
+  Sevyn._startTextDragCalls.length = 0;
+  const hit = hitRect(32, "#1f2937");
+  const midY = hit.y + 16;
+  // Focus the command input (a click — the press is outside any
+  // selection, so it places the caret, not a drag).
+  pressAt(hit.x + 1, midY, 1, hit.nodeId);
+  releaseAt(hit.x + 1, midY, 1);
+  keyCtrl(30); // Ctrl+A — select all
+  // Type "hello world" over the selection (typing replaces it).
+  for (const code of [35, 18, 38, 38, 24, 57, 17, 24, 19, 38, 32]) key(code);
+  assert.equal(inputValue, "hello world", "setup word typed");
+  key(105, true);
+  key(105, true);
+  key(105, true);
+  key(105, true);
+  key(105, true); // Shift+Left x5 — select "world" [6,11]
+  assert.deepEqual(commandSelection(), { start: 6, end: 11, caret: 6 });
+  return { hit, midY };
+}
+function noteHit() {
+  return hitRect(64, "#312e81");
+}
+function dropCaret() {
+  // The drop caret is the only 2-wide VIOLET rect (the text caret
+  // is white, the focus ring gold).
+  return lastPresent().ops.find(
+    (o) => o.type === "rect" && o.w === 2 && o.color === "#5B5BD6",
+  );
+}
+function clearNote() {
+  const note = noteHit();
+  const cy = note.y + Math.round(note.h / 2);
+  pressAt(note.x + 2, cy, 1, note.nodeId);
+  releaseAt(note.x + 2, cy, 1);
+  keyCtrl(30); // Ctrl+A — select all in the note
+  key(14); // Backspace — clear it
+  assert.equal(noteValue, "", "note cleared");
+}
+
+check("text drag: startTextDrag reaches the host and records its calls", () => {
+  assert.deepEqual(Sevyn._startTextDragCalls, [], "no calls yet");
+  assert.equal(renderer.startTextDrag("hello"), true, "host starts the drag");
+  assert.deepEqual(Sevyn._startTextDragCalls, ["hello"]);
+});
+
+check("text drag: press inside a selection arms, click without motion keeps it", () => {
+  const { hit, midY } = textDragSetup();
+  const charX = (i) => hit.x + i * 8.8;
+  pressAt(charX(8), midY, 1, hit.nodeId);
+  releaseAt(charX(8), midY, 1);
+  assert.deepEqual(
+    commandSelection(),
+    { start: 6, end: 11, caret: 6 },
+    "click kept the selection instead of collapsing it",
+  );
+  assert.equal(inputValue, "hello world", "click changed nothing");
+  assert.deepEqual(Sevyn._startTextDragCalls, [], "no handoff on a click");
+});
+
+check("text drag: drag within the window moves the word to the other input", () => {
+  const { hit, midY } = textDragSetup();
+  const charX = (i) => hit.x + i * 8.8;
+  clearNote();
+  const note = noteHit();
+  const noteCX = note.x + Math.round(note.w / 2);
+  const noteCY = note.y + Math.round(note.h / 2);
+  pressAt(charX(8), midY, 1, hit.nodeId);
+  moveTo(charX(8) + 20, midY); // past the 4px threshold — dragging
+  moveTo(noteCX, noteCY); // hover the note input — drop caret tracks
+  assert.ok(dropCaret(), "drop caret paints over the target input");
+  releaseAt(noteCX, noteCY);
+  assert.equal(inputValue, "hello ", "source lost the word");
+  assert.equal(noteValue, "world", "target gained the word");
+  assert.deepEqual(
+    commandSelection(),
+    { start: 6, end: 6, caret: 6 },
+    "source caret at the deletion point",
+  );
+  assert.deepEqual(Sevyn._startTextDragCalls, [], "local drag never handed off");
+  assert.ok(
+    Sevyn._logs.some((l) => l.includes("TEXT drop inserted 5 chars")),
+    "drop logged with the length, not the text",
+  );
+});
+
+check("text drag: drag past the surface edge hands off to the compositor", () => {
+  const { hit, midY } = textDragSetup();
+  const charX = (i) => hit.x + i * 8.8;
+  pressAt(charX(8), midY, 1, hit.nodeId);
+  moveTo(charX(8) + 20, midY);
+  moveTo(-10, midY); // past the surface edge — hand off
+  assert.deepEqual(Sevyn._startTextDragCalls, ["world"], "handed the selected text off");
+  releaseAt(-10, midY); // handed off: no local commit
+  assert.equal(inputValue, "hello world", "handed-off drag changed nothing locally");
+  // dragend MOVE: the source deletes its selection.
+  Sevyn._handlers.dragDrop({
+    type: "dragend",
+    x: 0,
+    y: 0,
+    dropped: true,
+    action: "move",
+  });
+  assert.equal(inputValue, "hello ", "MOVE dragend cleared the source selection");
+  assert.ok(
+    Sevyn._logs.some((l) => l.includes("TEXT drag source cleared 5 chars")),
+    "source clear logged",
+  );
+});
+
+check("text drag: dragend COPY leaves the source text in place", () => {
+  const { hit, midY } = textDragSetup();
+  const charX = (i) => hit.x + i * 8.8;
+  pressAt(charX(8), midY, 1, hit.nodeId);
+  moveTo(charX(8) + 20, midY);
+  moveTo(-10, midY);
+  assert.deepEqual(Sevyn._startTextDragCalls, ["world"]);
+  releaseAt(-10, midY);
+  Sevyn._handlers.dragDrop({
+    type: "dragend",
+    x: 0,
+    y: 0,
+    dropped: true,
+    action: "copy",
+  });
+  assert.equal(inputValue, "hello world", "COPY dragend kept the source text");
+});
+
+check("text drag: incoming text drop inserts at the caret, file offers ignored", () => {
+  renderer.update(h(InputApp));
+  Sevyn._startTextDragCalls.length = 0;
+  clearNote();
+  const note = noteHit();
+  const noteCX = note.x + Math.round(note.w / 2);
+  const noteCY = note.y + Math.round(note.h / 2);
+  // A file offer: the text handler ignores it (no drop caret, not consumed).
+  const fileConsumed = Sevyn._handlers.dragDrop({
+    type: "enter",
+    x: noteCX,
+    y: noteCY,
+    mimes: ["text/uri-list"],
+  });
+  assert.equal(fileConsumed, false, "file offer not consumed by the text handler");
+  assert.equal(dropCaret(), undefined, "no drop caret for a file offer");
+  // A text offer: accepted, caret tracks, drop inserts.
+  const textConsumed = Sevyn._handlers.dragDrop({
+    type: "enter",
+    x: noteCX,
+    y: noteCY,
+    mimes: ["text/plain"],
+  });
+  assert.equal(textConsumed, true, "text offer accepted over an input");
+  Sevyn._handlers.dragDrop({ type: "motion", x: noteCX, y: noteCY });
+  assert.ok(dropCaret(), "drop caret paints on motion over the target");
+  const dropConsumed = Sevyn._handlers.dragDrop({
+    type: "drop",
+    x: noteCX,
+    y: noteCY,
+    text: "hi",
+  });
+  assert.equal(dropConsumed, true, "drop consumed");
+  assert.equal(noteValue, "hi", "dropped text inserted");
+  assert.ok(
+    Sevyn._logs.some((l) => l.includes("TEXT drop inserted 2 chars")),
+    "incoming drop logged",
+  );
+});
+
+check("text drag: dropped newlines are stripped in a single-line input", () => {
+  const { hit, midY } = textDragSetup();
+  key(107); // End — collapse the selection to the end (caret 11)
+  assert.deepEqual(commandSelection(), { start: 11, end: 11, caret: 11 });
+  // The test input is content-width, so its box moved when the word
+  // was typed: re-find it fresh, and drop 2px inside its right edge
+  // (past the 11-char text, so the drop lands at the end).
+  const fresh = hitRect(32, "#1f2937");
+  const dropX = fresh.x + fresh.w - 2;
+  Sevyn._handlers.dragDrop({
+    type: "enter",
+    x: dropX,
+    y: midY,
+    mimes: ["text/plain"],
+  });
+  const consumed = Sevyn._handlers.dragDrop({
+    type: "drop",
+    x: dropX,
+    y: midY,
+    text: "ab\ncd",
+  });
+  assert.equal(consumed, true, "drop consumed");
+  assert.equal(inputValue, "hello worldabcd", "newlines stripped on single-line drop");
+});
+
+check("text drag: a secure input never arms a drag", () => {
+  // A password field: press inside a selection drag-selects instead
+  // of arming (its contents are not shown, let alone dragged).
+  function SecureApp() {
+    const [value, setValue] = React.useState("secret");
+    secureValue = value;
+    return h(
+      "View",
+      { style: { width: 800, height: 500, backgroundColor: "#111827" } },
+      h("TextInput", {
+        value,
+        onChangeText: setValue,
+        secureTextEntry: true,
+        placeholder: "password",
+        autoFocus: true,
+        style: {
+          height: 32,
+          backgroundColor: "#1f2937",
+          fontSize: 16,
+          color: "#ffffff",
+        },
+      }),
+    );
+  }
+  renderer.update(h(SecureApp));
+  Sevyn._startTextDragCalls.length = 0;
+  const hit = hitRect(32, "#1f2937");
+  const midY = hit.y + 16;
+  const charX = (i) => hit.x + i * 8.8;
+  pressAt(charX(1), midY, 1, hit.nodeId);
+  releaseAt(charX(1), midY, 1);
+  keyCtrl(30); // Ctrl+A — select all (masked, still [0,6])
+  pressAt(charX(3), midY, 1, hit.nodeId);
+  moveTo(charX(5), midY); // past the threshold — a drag-select, not a text drag
+  releaseAt(charX(5), midY, 1);
+  const inst = inputInstByPlaceholder("password");
+  assert.deepEqual(
+    selectionOf(inst),
+    { start: 3, end: 5, caret: 5 },
+    "secure press drag-selected instead of arming",
+  );
+  assert.equal(secureValue, "secret", "secure value unchanged");
+  assert.deepEqual(Sevyn._startTextDragCalls, [], "secure input never handed off");
+  // Restore the press-mods tree: the ScrollView check below reads
+  // its rects from the current presents.
+  renderer.update(h(PressModsApp));
+});
+
 // Pointer-up `left` (gap unit 15): a leave is not a release — the
 // listener can tell them apart, so a file drag hands off to the
 // compositor instead of committing a drop at the last position.
