@@ -13,8 +13,11 @@
 //                   permissions?, singleInstance?}
 //   index.tsx (or index.ts / index.js) — the entry; must call render().
 //   assets/ (optional) — copied verbatim into the bundle's assets/.
-// Imports available to the entry: react, sevyn-renderer, sevyn-host
-// (View/Text/Image/Pressable/ScrollView/TextInput string constants).
+// Imports available to the entry: react, react-native (the v1 shim:
+// View/Text/Image/Pressable/ScrollView/TextInput + the RN API surface
+// it implements — see react-native.js next to this script),
+// sevyn-renderer, sevyn-host (View/Text/Image/Pressable/ScrollView/
+// TextInput string constants).
 // No typecheck on-device: esbuild strips types without checking.
 //
 // Validation mirrors the loader's manifest rules
@@ -31,9 +34,9 @@
 //   inside it as <id>.sevyn.
 //   --toolchain: dir holding hermesc + node_modules/ (esbuild, react,
 //     react-reconciler) + renderer/ (sevyn-renderer.js + siblings) +
-//     host.ts. Default: the script's own directory (on-device layout:
-//     /usr/share/sevyn/app-build/). --hermesc overrides the hermesc
-//     path (also SEVYN_HERMESC).
+//     host.ts + react-native.js (the RN shim). Default: the script's
+//     own directory (on-device layout: /usr/share/sevyn/app-build/).
+//     --hermesc overrides the hermesc path (also SEVYN_HERMESC).
 //
 // Exit 0 on success (prints the output path + id + version). Any
 // failure exits 1 with a clear "build: ..." error line.
@@ -279,6 +282,7 @@ for (const [label, p] of [
   ["node_modules", nodeModules],
   ["renderer", join(rendererDir, "sevyn-renderer.js")],
   ["host module", hostModule],
+  ["react-native shim", join(toolchain, "react-native.js")],
 ]) {
   if (!existsSync(p))
     fail(`toolchain incomplete: ${label} not found at ${p} (pass --toolchain <dir>)`);
@@ -294,6 +298,9 @@ await build({
   alias: {
     react: join(nodeModules, "react"),
     "react-reconciler": join(nodeModules, "react-reconciler"),
+    // Phase 1 bridge (Shape B): the RN shim, staged in the toolchain
+    // next to this script — `from 'react-native'` resolves to it.
+    "react-native": join(toolchain, "react-native.js"),
     "sevyn-renderer": join(rendererDir, "sevyn-renderer.js"),
     "sevyn-host": hostModule,
   },

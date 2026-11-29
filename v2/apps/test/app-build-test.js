@@ -6,7 +6,8 @@
 //
 // The test assembles a toolchain dir in the temp dir with the same
 // layout the image stages (/usr/share/sevyn/app-build/): the build
-// script + hermesc + node_modules + renderer/ + host.ts. node_modules
+// script + hermesc + node_modules + renderer/ + host.ts +
+// react-native.js (the RN shim — same file the image stages).
 // is v2/apps/node_modules (the apps tests install it first; same
 // pinned esbuild/react/react-reconciler). The script is COPIED, not
 // symlinked: Node ESM realpaths the entry point, so a symlinked script
@@ -117,6 +118,10 @@ const HERMESC = findHermesc();
 const TOOLCHAIN = path.join(TMP, "toolchain");
 fs.mkdirSync(TOOLCHAIN);
 fs.copyFileSync(SCRIPT, path.join(TOOLCHAIN, "build-user-app.mjs"));
+fs.copyFileSync(
+  path.join(REPO, "app-build", "react-native.js"),
+  path.join(TOOLCHAIN, "react-native.js"),
+);
 fs.symlinkSync(path.join(APPS, "node_modules"), path.join(TOOLCHAIN, "node_modules"));
 fs.symlinkSync(path.join(REPO, "rn", "renderer"), path.join(TOOLCHAIN, "renderer"));
 fs.symlinkSync(path.join(APPS, "src", "host.ts"), path.join(TOOLCHAIN, "host.ts"));
@@ -303,6 +308,121 @@ render(React.createElement(App), {
 });
 `;
 
+// The same game written the way the on-device AI writes it — and the
+// way any React Native developer writes it: `View`/`Text` from
+// 'react-native', entered through AppRegistry. This is the exact
+// import that failed on-device before P1-A (esbuild could not resolve
+// 'react-native'); the build case below asserts it builds now.
+const RN_TTT_MANIFEST = {
+  id: "tictactoe-rn",
+  name: "Tic Tac Toe (RN)",
+  version: "1.0.0",
+  color: "#5B5BD6",
+  glyph: "X",
+};
+const RN_TTT_ENTRY = `import * as React from "react";
+import { AppRegistry, View, Text, Pressable } from "react-native";
+
+type Mark = "X" | "O" | null;
+
+const LINES = [
+  [0, 1, 2],
+  [3, 4, 5],
+  [6, 7, 8],
+  [0, 3, 6],
+  [1, 4, 7],
+  [2, 5, 8],
+  [0, 4, 8],
+  [2, 4, 6],
+];
+
+function winnerOf(squares: Mark[]): Mark {
+  for (const [a, b, c] of LINES) {
+    if (squares[a] && squares[a] === squares[b] && squares[a] === squares[c])
+      return squares[a];
+  }
+  return null;
+}
+
+function App(): React.ReactElement {
+  const [squares, setSquares] = React.useState<Mark[]>(Array(9).fill(null));
+  const [turn, setTurn] = React.useState<"X" | "O">("X");
+  const winner = winnerOf(squares);
+  const full = squares.every(Boolean);
+  const status = winner
+    ? winner + " wins!"
+    : full
+      ? "Draw — tap New game"
+      : turn + "'s turn";
+
+  function tap(i: number): void {
+    if (winner || squares[i]) return;
+    const next = squares.slice();
+    next[i] = turn;
+    setSquares(next);
+    setTurn(turn === "X" ? "O" : "X");
+  }
+
+  function reset(): void {
+    setSquares(Array(9).fill(null));
+    setTurn("X");
+  }
+
+  return (
+    <View style={{ flex: 1, padding: 16, backgroundColor: "#f9fafb" }}>
+      <Text style={{ fontSize: 20, fontWeight: "bold", color: "#111827", textAlign: "center" }}>
+        Tic Tac Toe
+      </Text>
+      <Text style={{ fontSize: 15, color: "#6b7280", textAlign: "center", marginTop: 4 }}>
+        {status}
+      </Text>
+      {[0, 1, 2].map((row) => (
+        <View key={row} style={{ flexDirection: "row", marginTop: 8 }}>
+          {[0, 1, 2].map((col) => {
+            const i = row * 3 + col;
+            return (
+              <Pressable
+                key={i}
+                onPress={() => tap(i)}
+                style={{
+                  flex: 1,
+                  height: 96,
+                  margin: 4,
+                  borderRadius: 8,
+                  backgroundColor: "#ffffff",
+                  justifyContent: "center",
+                  alignItems: "center",
+                }}
+              >
+                <Text style={{ fontSize: 36, fontWeight: "bold", color: "#111827", textAlign: "center" }}>
+                  {squares[i] || ""}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+      ))}
+      <Pressable
+        onPress={reset}
+        style={{
+          height: 44,
+          marginTop: 16,
+          borderRadius: 8,
+          backgroundColor: "#111827",
+          justifyContent: "center",
+          alignItems: "center",
+        }}
+      >
+        <Text style={{ fontSize: 15, fontWeight: "bold", color: "#ffffff" }}>New game</Text>
+      </Pressable>
+    </View>
+  );
+}
+
+AppRegistry.registerComponent("tictactoe-rn", () => App);
+AppRegistry.runApplication("tictactoe-rn", {});
+`;
+
 // --- validation cases (no hermesc needed) ---------------------------------
 const BAD_CASES = [
   ["bad id (uppercase/space)", { ...HELLO_MANIFEST, id: "Bad ID" }],
@@ -376,6 +496,7 @@ function assertBundle(outPath, id, version, extraNames) {
 if (!HERMESC) {
   skip("full build: hello app", "no hermesc found");
   skip("full build: tic-tac-toe app", "no hermesc found");
+  skip("full build: tic-tac-toe app from react-native imports", "no hermesc found");
   skip("full build: assets passthrough", "no hermesc found");
 } else {
   console.log("hermesc: " + HERMESC);
@@ -396,6 +517,14 @@ if (!HERMESC) {
     assert.equal(r.status, 0, r.stderr);
     assert.match(r.stdout, /built .*tic-tac-toe\.sevyn \(tic-tac-toe 1\.0\.0\)/);
     assertBundle(out, "tic-tac-toe", "1.0.0", ["assets/icon.txt"]);
+  });
+  check("full build: tic-tac-toe app from react-native imports", () => {
+    const dir = writeSrc("tictactoe-rn", RN_TTT_MANIFEST, RN_TTT_ENTRY);
+    const out = path.join(TMP, "tictactoe-rn.sevyn");
+    const r = runBuild(dir, ["--out", out]);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /built .*tictactoe-rn\.sevyn \(tictactoe-rn 1\.0\.0\)/);
+    assertBundle(out, "tictactoe-rn", "1.0.0", ["assets/icon.txt"]);
   });
   check("full build: assets passthrough", () => {
     const dir = writeSrc("hello-assets", HELLO_MANIFEST, HELLO_ENTRY, {
