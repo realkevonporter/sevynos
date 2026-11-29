@@ -2817,6 +2817,18 @@ async function main() {
     // the bar actually moves. A button-release goes first in case a
     // previous attempt's release was lost too (a stuck-down button
     // would turn the next move into an unintended drag).
+    // Endpoint: drag inward by 360x210, NOT by (-1000,-1000). The
+    // old target put the pointer at the top-left corner (123,0) and
+    // the window VANISHED right after the resize completed (the
+    // resize log shows 800x500 -> ... -> 480x320, then the desktop
+    // is empty with "Welcome to SevynOS" — yet the Terminal stays
+    // running, dock dot present, just hidden). The calculator's
+    // identical (-1000,-1000) drag ends at (603,0), mid-top-bar,
+    // and its window survives — so the top-left corner is what
+    // hides the windows. 360x210 still overshoots the minimum
+    // (800-480=320, 500-320=180), so the host clamps to 480x320,
+    // and the pointer ends inside the resized window, not in a
+    // corner.
     const shrinkToMin = async (bar, tag, otherBar) => {
       for (let attempt = 0; attempt < 3; attempt++) {
         await b.qmp.input([{ type: "btn", data: { down: false, button: "left" } }]);
@@ -2829,8 +2841,8 @@ async function main() {
           1080,
           cornerX,
           cornerY,
-          cornerX - 1000,
-          cornerY - 1000,
+          cornerX - 360,
+          cornerY - 210,
           16,
           b.logPath,
         );
