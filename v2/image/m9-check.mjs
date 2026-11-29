@@ -2807,31 +2807,50 @@ async function main() {
     // clamps), then re-find the bar at its new position. `otherBar`
     // is the bar of a window that must not move (null when there is
     // only one window). Returns the new bar, or null.
+    // Retry: the corner press is confirmed delivered (pressConfirmed
+    // waits for HOST pointer down), but the 12 motion steps after it
+    // have no confirmation — under TCG load they can all be dropped
+    // from the input queue (the known m9 lost-input flake), so a
+    // drag can silently do nothing even though the press landed.
+    // The calculator's identical (-1000,-1000) corner drag passed in
+    // this same run, so the mechanism is fine; retry the drag until
+    // the bar actually moves. A button-release goes first in case a
+    // previous attempt's release was lost too (a stuck-down button
+    // would turn the next move into an unintended drag).
     const shrinkToMin = async (bar, tag, otherBar) => {
-      const cornerX = bar.x + bar.w + 4;
-      const cornerY = bar.y + bar.h + 4;
-      await pointerDrag(
-        b.qmp,
-        1920,
-        1080,
-        cornerX,
-        cornerY,
-        cornerX - 1000,
-        cornerY - 1000,
-        12,
-        b.logPath,
-      );
-      await sleep(2000);
-      const img = await shot(b.qmp, join(OUT, `m9-shot-textdrag-${tag}.ppm`));
-      const bars = findInputBars(img);
-      return (
-        bars.find(
-          (b2) =>
-            !otherBar ||
-            Math.abs(b2.y - otherBar.y) > 10 ||
-            Math.abs(b2.x - otherBar.x) > 10,
-        ) || null
-      );
+      for (let attempt = 0; attempt < 3; attempt++) {
+        await b.qmp.input([{ type: "btn", data: { down: false, button: "left" } }]);
+        await sleep(200);
+        const cornerX = bar.x + bar.w + 4;
+        const cornerY = bar.y + bar.h + 4;
+        await pointerDrag(
+          b.qmp,
+          1920,
+          1080,
+          cornerX,
+          cornerY,
+          cornerX - 1000,
+          cornerY - 1000,
+          16,
+          b.logPath,
+        );
+        await sleep(2000);
+        const img = await shot(b.qmp, join(OUT, `m9-shot-textdrag-${tag}.ppm`));
+        const bars = findInputBars(img);
+        const next =
+          bars.find(
+            (b2) =>
+              !otherBar ||
+              Math.abs(b2.y - otherBar.y) > 10 ||
+              Math.abs(b2.x - otherBar.x) > 10,
+          ) || null;
+        console.log(
+          `m9-check: shrink ${tag} attempt ${attempt + 1}: bar=${JSON.stringify(next)}`,
+        );
+        if (next && next.w <= 450) return next;
+        if (next) bar = next;
+      }
+      return null;
     };
 
     // 1. The source input (Terminal 1, focused by the
