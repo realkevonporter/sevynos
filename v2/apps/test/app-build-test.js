@@ -6,9 +6,14 @@
 //
 // The test assembles a toolchain dir in the temp dir with the same
 // layout the image stages (/usr/share/sevyn/app-build/): the build
-// script + hermesc + node_modules + renderer/ + host.ts, all symlinks
-// into the repo. node_modules is v2/apps/node_modules (the apps tests
-// install it first; same pinned esbuild/react/react-reconciler).
+// script + hermesc + node_modules + renderer/ + host.ts. node_modules
+// is v2/apps/node_modules (the apps tests install it first; same
+// pinned esbuild/react/react-reconciler). The script is COPIED, not
+// symlinked: Node ESM realpaths the entry point, so a symlinked script
+// resolves its bare `import "esbuild"` from the repo path
+// (v2/app-build/, whose node_modules CI never installs) instead of
+// from this toolchain dir. A copy's real path is here, so the import
+// resolves through the toolchain's node_modules symlink.
 //
 // Full-build cases need hermesc: SEVYN_HERMESC, or
 // $SEVYN_V2_DEPS_DIR/prefix/bin/hermesc, or
@@ -111,15 +116,16 @@ const HERMESC = findHermesc();
 // --- toolchain dir (on-device layout) -------------------------------------
 const TOOLCHAIN = path.join(TMP, "toolchain");
 fs.mkdirSync(TOOLCHAIN);
-fs.symlinkSync(SCRIPT, path.join(TOOLCHAIN, "build-user-app.mjs"));
+fs.copyFileSync(SCRIPT, path.join(TOOLCHAIN, "build-user-app.mjs"));
 fs.symlinkSync(path.join(APPS, "node_modules"), path.join(TOOLCHAIN, "node_modules"));
 fs.symlinkSync(path.join(REPO, "rn", "renderer"), path.join(TOOLCHAIN, "renderer"));
 fs.symlinkSync(path.join(APPS, "src", "host.ts"), path.join(TOOLCHAIN, "host.ts"));
 if (HERMESC) fs.symlinkSync(HERMESC, path.join(TOOLCHAIN, "hermesc"));
 
 function runBuild(srcDir, extraArgs) {
-  // The script is symlinked into the toolchain dir, so its
-  // import.meta.url resolves to the repo path — pass --toolchain
+  // The script is copied into the toolchain dir (see above: a symlink
+  // would resolve its imports from the repo path). Its import.meta.url
+  // is therefore the temp dir, not the repo — pass --toolchain
   // explicitly (also exercises the flag; on-device the script is a
   // real file next to the toolchain and the default applies).
   return spawnSync(
