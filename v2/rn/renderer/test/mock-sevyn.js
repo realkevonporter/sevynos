@@ -440,21 +440,27 @@ const Sevyn = {
   },
   measureText(text, size, bold, maxWidth) {
     // Deterministic stand-in: 0.55 * size per char, 1.25 * size per line.
+    // Mirrors the host's measureTextHeight: \n breaks lines, and each
+    // \n-separated segment wraps greedily at maxWidth.
     const charW = size * 0.55;
     if (!maxWidth || maxWidth <= 0) {
       return { width: text.length * charW, height: size * 1.25 };
     }
-    const words = text.split(" ");
-    let lines = 1;
-    let lineW = 0;
-    for (const word of words) {
-      const ww = word.length * charW;
-      if (lineW > 0 && lineW + charW + ww > maxWidth) {
-        lines++;
-        lineW = ww;
-      } else {
-        lineW += (lineW > 0 ? charW : 0) + ww;
+    let lines = 0;
+    for (const segment of text.split("\n")) {
+      const words = segment.split(" ");
+      let segmentLines = 1;
+      let lineW = 0;
+      for (const word of words) {
+        const ww = word.length * charW;
+        if (lineW > 0 && lineW + charW + ww > maxWidth) {
+          segmentLines++;
+          lineW = ww;
+        } else {
+          lineW += (lineW > 0 ? charW : 0) + ww;
+        }
       }
+      lines += segmentLines;
     }
     return {
       width: Math.min(text.length * charW, maxWidth),
