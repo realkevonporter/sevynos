@@ -988,7 +988,14 @@ function colorBox(img, r, g, b, tol = 10, box = null) {
 function findInputBars(img, minW = 300) {
   const { width: W, height: H, pixels } = img;
   const rows = [];
-  for (let y = 48; y < H - 96; y++) {
+  // Scan to the bottom edge, not just above the dock: the compositor
+  // cascades a new window far down-right (Terminal 2 landed at
+  // (982,510), its input bar at y=974), so a bar can overlap the
+  // dock zone. The dock itself never matches: it is ~86px tall and
+  // the bars below require h 24..32, and its icons are not #1f2937.
+  // (Verified on the head-5 union shot: full-height scan finds
+  // exactly the two Terminal bars, no dock false positive.)
+  for (let y = 48; y < H; y++) {
     let best = null;
     let runX = 0;
     let runLen = 0;
