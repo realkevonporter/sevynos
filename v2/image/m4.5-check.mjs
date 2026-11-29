@@ -1357,7 +1357,11 @@ async function main() {
   //    guest never executes a REBOOT (the host test proves that
   //    executor); the INSTALL here targets a bundle that does not
   //    exist, so the executor runs and the action fails without
-  //    destroying anything. God mode ends OFF, so the final frame
+  //    destroying anything. The muse-ai model checks prove the
+  //    MODEL layer too: with god off the model refuses the god
+  //    tools (nothing reaches the daemon), with god on the same
+  //    tasks run and the executor fails them (testapp / the bundle
+  //    does not exist). God mode ends OFF, so the final frame
   //    is clean.
   {
     // Re-focus the Terminal input first (same as §7: a typed
@@ -1407,6 +1411,31 @@ async function main() {
     check("god mode: still off after the bare enable", !!hit, hit || "");
   }
   {
+    // God OFF, muse-ai still selected: the mock routes this task
+    // to an uninstall tool call, but the MODEL layer refuses it —
+    // no action reaches the daemon, and no UNINSTALL line is
+    // logged anywhere. (The mock was called: the model asked.)
+    const before = logLines(b.logPath).length;
+    const { exec, hit } = await termCmd(
+      "ai ask uninstall the test app",
+      /TERMINAL ai-ask allowed=0 denied=0/,
+    );
+    check("god mode: `ai ask uninstall the test app` runs (EXEC 0)", !!exec, exec || "");
+    check("god mode: uninstall refused with god off (0/0)", !!hit, hit || "");
+    const mockCalled = await waitForLog(
+      b.logPath,
+      /MUSE-MOCK POST \/v1\/chat\/completions model=muse-spark-1.3/,
+      15000,
+      before,
+    );
+    check("god mode: the mock was called (model asked)", !!mockCalled, mockCalled || "");
+    const afterLines = logLines(b.logPath).slice(before);
+    check(
+      "god mode: no UNINSTALL reached the daemon (god off)",
+      !afterLines.some((l) => /UNINSTALL testapp/.test(l)),
+    );
+  }
+  {
     // `god on --confirm` enables: the daemon reloads under the
     // 11-permission god grant.
     const beforeGod = logLines(b.logPath).length;
@@ -1419,6 +1448,50 @@ async function main() {
       /TERMINAL ai-status selected=muse-ai god_mode=on/,
     );
     check("god mode: on after the confirm", !!hit, hit || "");
+  }
+  {
+    // God ON, muse-ai still selected: the model now HAS the god
+    // tools, so the same uninstall task runs — the executor runs
+    // and FAILS (testapp is not installed). The install of the
+    // missing bundle fails the same way. No reboot in the guest.
+    const before = logLines(b.logPath).length;
+    const { exec, hit } = await termCmd(
+      "ai ask uninstall the test app",
+      /TERMINAL ai-ask allowed=0 denied=0/,
+    );
+    check(
+      "god mode: `ai ask uninstall the test app` runs, god on (EXEC 0)",
+      !!exec,
+      exec || "",
+    );
+    check("god mode: uninstall ran, god on (allowed=0 denied=0)", !!hit, hit || "");
+    const failed = await waitForLog(
+      b.logPath,
+      /AID EXEC FAIL muse-ai UNINSTALL testapp/,
+      15000,
+      before,
+    );
+    check("god mode: UNINSTALL failure logged (executor ran)", !!failed, failed || "");
+  }
+  {
+    const before = logLines(b.logPath).length;
+    const { exec, hit } = await termCmd(
+      "ai ask install the missing bundle",
+      /TERMINAL ai-ask allowed=0 denied=0/,
+    );
+    check(
+      "god mode: `ai ask install the missing bundle` runs (EXEC 0)",
+      !!exec,
+      exec || "",
+    );
+    check("god mode: install ran (allowed=0 denied=0)", !!hit, hit || "");
+    const failed = await waitForLog(
+      b.logPath,
+      /AID EXEC FAIL muse-ai INSTALL \/nonexistent\.sevyn/,
+      15000,
+      before,
+    );
+    check("god mode: INSTALL failure logged (executor ran)", !!failed, failed || "");
   }
   {
     // The selected backend is muse-ai after §6/§7, so select
