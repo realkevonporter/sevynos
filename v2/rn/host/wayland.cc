@@ -1158,7 +1158,11 @@ void Wayland::onDataSourceSend(void* data, wl_data_source* source,
   Wayland* self = static_cast<Wayland*>(data);
   if (mime_type && strcmp(mime_type, kFileDragMime) == 0 &&
       source == self->dragSource_) {
-    // A file-drag target asked for our URI list.
+    // A file-drag target asked for our URI list. The send is the
+    // handoff the drop waits on: log it, so a 0-file drop can be
+    // told apart from a send that never ran.
+    logLine("WAYLAND file drag send mime=%s bytes=%zu", mime_type,
+            self->dragUris_.size());
     writeTextToFd(fd, self->dragUris_);
   } else if (mime_type && strcmp(mime_type, kClipboardTextMime) == 0) {
     writeTextToFd(fd, self->clipboard_.get());
@@ -1357,9 +1361,14 @@ void Wayland::onDataDeviceDrop(void* data, wl_data_device* device) {
     self->dragOfferMimes_.clear();
     return;
   }
-  // Bounded receive (200 ms, 1 MiB cap — the same window as the
-  // clipboard paste): a source that never answers cannot stall
-  // the dispatch loop.
+  // Bounded receive (2000 ms, 1 MiB cap): the transfer is a
+  // cross-process roundtrip (target -> compositor -> source ->
+  // write -> target) that runs while the guest is under load — an
+  // active gesture, the harness screenshotting, a dozen host
+  // processes on TCG — and 200 ms (the clipboard's window, where
+  // the copy source is idle) starved the source: the drop arrived
+  // with 0 files. A source that never answers still cannot stall
+  // the dispatch loop beyond the bound.
   int fds[2];
   if (pipe(fds) != 0) {
     self->dragOffer_ = nullptr;
@@ -1368,7 +1377,7 @@ void Wayland::onDataDeviceDrop(void* data, wl_data_device* device) {
   }
   wl_data_offer_receive(self->dragOffer_, mime.c_str(), fds[1]);
   close(fds[1]);
-  std::string text = readTextFromFd(fds[0], kFileDragMaxBytes, 200);
+  std::string text = readTextFromFd(fds[0], kFileDragMaxBytes, 2000);
   close(fds[0]);
   std::vector<std::string> paths = parseUriList(text);
   // Finish the offer FIRST, before JS runs: the source's drag
