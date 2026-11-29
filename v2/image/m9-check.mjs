@@ -834,26 +834,25 @@ async function moveAbs(qmp, W, H, x, y) {
 // accepts input-send-event even when the press never reaches any
 // client — the lost-press family (the m9 drag press at (839,436),
 // the #203 restore press, the m9 top-bar press) — so a bare send is
-// not proof. Wait for the fresh marker after the press (sinceLines
-// scoped, so a stale marker at the same coords cannot
-// false-positive) and re-send the press once if it never appears;
-// the retry is safe because a press that landed logs within ~1 s
-// even under TCG, so a 5 s silence means it was lost, not slow.
-// Returns true when the press was confirmed. The caller keeps going
-// on false — the assertions then fail loudly as before, with the
-// WARNING in the log as the diagnostic.
+// not proof. Wait for a fresh marker after the press and re-send the
+// press once if it never appears. The match is coordinate-free on
+// purpose: app hosts log SURFACE-LOCAL coords (a press at global
+// (682,70) on the Files window logs as (400,22)), so an exact-coord
+// match can never confirm an app-window press — and the harness is
+// the only input source, with presses sequential, so any fresh marker
+// after our down is ours (sinceLines scoped, so a stale marker
+// cannot false-positive). The 15 s window absorbs TCG slowness: a
+// dock press on the first #212 head took ~11 s from send to host
+// processing. Returns true when the press was confirmed. The caller
+// keeps going on false — the assertions then fail loudly as before,
+// with the WARNING in the log as the diagnostic.
 async function pressConfirmed(qmp, logPath, W, H, x, y) {
   for (let attempt = 0; attempt < 2; attempt++) {
     await moveAbs(qmp, W, H, x, y);
     await sleep(300);
     const before = logLines(logPath).length;
     await qmp.input([{ type: "btn", data: { down: true, button: "left" } }]);
-    const hit = await waitForLog(
-      logPath,
-      new RegExp(`HOST pointer down \\(${x},${y}\\)`),
-      5000,
-      before,
-    );
+    const hit = await waitForLog(logPath, /HOST pointer down/, 15000, before);
     if (hit) return true;
     console.log(
       `m9-check: press at (${x},${y}) produced no HOST pointer down; re-sending once`,
