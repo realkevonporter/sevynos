@@ -1895,6 +1895,60 @@ check("browser: tabs on mount, address-bar navigation opens a page", () => {
   assert.ok(Sevyn._logs.includes("BROWSER tabs 2"), "refresh after open logged");
 });
 
+check("browser: a redirected tab still triggers the embed", () => {
+  // The server redirects the requested URL (google.com ->
+  // www.google.com/): the tab's URL is not the requested one, so a
+  // URL match never finds it — the app must track the tab by the
+  // CDP id `browser open` just reported and still call
+  // `sevyn browser embed`. Without the id tracking, go() polls for
+  // the requested URL, never finds the tab, and the embed is never
+  // attempted — the page stays detached with "embedded: no" and no
+  // failure detail, exactly the 2026-11-29 GF65 report.
+  const seen = [];
+  let opened = false;
+  const handler = (cmd) => {
+    seen.push(cmd);
+    if (cmd === "sevyn browser tabs") {
+      if (!opened) return "0\n";
+      return "0\nTAB " + "G".repeat(32) + "\tGoogle\thttps://www.google.com/\n";
+    }
+    if (cmd === "sevyn browser status")
+      return "0\nrunning: yes\ncdp: yes\ntabs: 1\nversion: Chrome/159.0.8150.0\nembedded: no\n";
+    if (cmd === "sevyn browser open https://google.com") {
+      opened = true;
+      return (
+        "0\nopened: https://google.com\n" +
+        "tab: " +
+        "G".repeat(32) +
+        "\tGoogle\thttps://www.google.com/\n"
+      );
+    }
+    if (cmd.startsWith("sevyn browser embed")) return "0\nembedded: yes 0,152,800x348\n";
+    return "0\n";
+  };
+  loadAs(
+    {
+      id: "browser",
+      name: "Browser",
+      color: "#0ea5e9",
+      glyph: "B",
+      permissions: ["cli.exec"],
+    },
+    browserBundle,
+    handler,
+  );
+  type("google.com");
+  pressEnter();
+  assert.ok(
+    seen.some((c) => c.startsWith("sevyn browser embed")),
+    "the embed was attempted after a redirecting open, saw=" + JSON.stringify(seen),
+  );
+  assert.ok(
+    Sevyn._logs.includes("BROWSER embedded yes 0,152,800x348"),
+    "embed confirmation logged, logs=" + JSON.stringify(Sevyn._logs),
+  );
+});
+
 // --- M10 comms -----------------------------------------------------------
 // Canned `sevyn comms` answers. `loggedIn` flips the mount between
 // the login form and the room/call screens.

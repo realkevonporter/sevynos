@@ -4178,7 +4178,17 @@ static void normalize_url(const char *url, char *out, size_t cap)
  * PUT /json/new path never ran the single-tab enforcement. Compare
  * with one trailing '/' ignored on either side. about:blank and
  * devtools URLs never reach this helper (their callers exempt
- * them first). */
+ * them first).
+ *
+ * A server redirect may also add (or drop) the www. subdomain:
+ * `browser open https://google.com` reports its tab as
+ * "https://www.google.com/" — without the www. tolerance the
+ * just-opened tab never matched the requested URL, so the app
+ * never found the tab it had just opened and never called
+ * `browser embed` (the detached-window report, 2026-11-29: the
+ * Browser showed the Google tab with "embedded: no" and no
+ * failure detail, because no embed was ever attempted). Compare
+ * again with a leading "www." ignored on either host. */
 static int browser_url_equal(const char *a, const char *b)
 {
     if (strcmp(a, b) == 0)
@@ -4188,7 +4198,29 @@ static int browser_url_equal(const char *a, const char *b)
         la--;
     if (lb > 0 && b[lb - 1] == '/')
         lb--;
-    return la == lb && strncmp(a, b, la) == 0;
+    if (la == lb && strncmp(a, b, la) == 0)
+        return 1;
+    /* The www. redirect: compare the hosts with a leading "www."
+     * ignored on either side. The host starts after "://" (or at
+     * the string start for a bare host). Lengths are measured from
+     * the slash-stripped ends so the comparison stays exact. */
+    const char *ha = strstr(a, "://");
+    const char *hb = strstr(b, "://");
+    ha = ha ? ha + 3 : a;
+    hb = hb ? hb + 3 : b;
+    const char *ea = a + la;
+    const char *eb = b + lb;
+    if (ha > ea || hb > eb)
+        return 0;
+    if (ha + 4 <= ea && strncmp(ha, "www.", 4) == 0)
+        ha += 4;
+    if (hb + 4 <= eb && strncmp(hb, "www.", 4) == 0)
+        hb += 4;
+    size_t ra = (size_t)(ea - ha);
+    size_t rb = (size_t)(eb - hb);
+    if (ra == 0 || rb == 0)
+        return 0;
+    return ra == rb && strncmp(ha, hb, ra) == 0;
 }
 
 /* Extract one page target's id/title/url from a /json/list body.
@@ -4279,14 +4311,66 @@ static void find_tab_by_url(const char *id, const char *title,
     t->url = strdup(url);
 }
 
+/* The single page tab, when the list holds exactly one: the
+ * fallback for print_opened_tab when the URL lookup misses. */
+struct sole_tab {
+    int count;
+    char *id;
+    char *title;
+    char *url;
+};
+
+static void find_sole_tab(const char *id, const char *title,
+                          const char *url, void *ctx)
+{
+    struct sole_tab *s = (struct sole_tab *)ctx;
+    s->count++;
+    if (s->count == 1) {
+        s->id = strdup(id);
+        s->title = strdup(title);
+        s->url = strdup(url);
+    } else {
+        /* A second tab: not sole any more — drop the first. */
+        free(s->id);
+        free(s->title);
+        free(s->url);
+        s->id = NULL;
+        s->title = NULL;
+        s->url = NULL;
+    }
+}
+
 /* CDP is answering and the launched URL should be the first tab:
- * print "opened:" + the tab line for it. */
+ * print "opened:" + the tab line for it. The tab is found by URL
+ * — except when the server redirected (google.com ->
+ * www.google.com/, short links, http -> https): then no tab's URL
+ * equals the requested one. M13 is single-tab by design, so when
+ * exactly one page tab is listed it IS the opened tab — report it
+ * by identity instead of by URL, so the caller (the Browser app)
+ * can track it and the embed can be attempted. Without the tab
+ * line the app never finds the tab it just opened and the page
+ * stays detached (2026-11-29). */
 static void print_opened_tab(const char *url)
 {
     char body[262144];
     struct tab_by_url t = { .want = url };
-    if (cdp_request("GET", "/json/list", body, sizeof(body)) == 200)
+    int listed =
+        cdp_request("GET", "/json/list", body, sizeof(body)) == 200;
+    if (listed)
         for_each_page_tab(body, find_tab_by_url, &t);
+    if (!t.id && listed) {
+        struct sole_tab s = { .count = 0 };
+        for_each_page_tab(body, find_sole_tab, &s);
+        if (s.count == 1) {
+            t.id = s.id;
+            t.title = s.title;
+            t.url = s.url;
+        } else {
+            free(s.id);
+            free(s.title);
+            free(s.url);
+        }
+    }
     printf("opened: %s\n", url);
     if (t.id)
         printf("tab: %s\t%s\t%s\n", t.id, t.title ? t.title : "",
