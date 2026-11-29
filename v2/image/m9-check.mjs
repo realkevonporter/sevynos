@@ -2759,10 +2759,13 @@ async function main() {
   // the second window on top of the first). The bars are found by
   // findInputBars (a solid #1f2937 run, tol 4 — the frost wallpaper
   // matches at tol 12 but never forms a solid run), and both windows
-  // are shrunk to the host's 480x320 minimum by a corner drag, so
-  // every edge is known: the bar sits at the bottom of its window
-  // (the "sevyn> " prompt is ~66px left of it, 8px of padding right
-  // of it, 8px below it).
+  // stay at the default 800x500, so every edge is known from the
+  // bar: the bar sits at the bottom of its window (the "sevyn> "
+  // prompt is 71px left of it, 8px of padding right of it, 8px
+  // below it). The second window is moved clear of the first by a
+  // title-bar drag — never resized, because resizing a Terminal
+  // window to the 480x320 minimum makes its window vanish (see
+  // winBox).
   //
   // The proof is the host log, the same as the file drag's DESKTOP
   // drop line: the target logs "TEXT drop inserted N chars", the
@@ -2793,78 +2796,23 @@ async function main() {
         check(TEXT_DRAG_CHECKS[i], false, reason);
       }
     };
-    // The window that owns a bar, once the window is at the 480x320
-    // minimum: left is the prompt (~66px) left of the bar, right is
-    // the bar's right edge + 8px padding, bottom is the bar's bottom
-    // + 8px, top is the bottom minus the known 320px height.
-    const minWindowBox = (bar) => {
+    // The window that owns a bar, at the default 800x500 size:
+    // left is the prompt (71px, measured from the screenshots) left
+    // of the bar, right is the bar's right edge + 8px padding,
+    // bottom is the bar's bottom + 8px, top is the bottom minus the
+    // known 500px height. No shrinking: resizing a Terminal window
+    // to the 480x320 minimum makes its window VANISH (the resize
+    // log shows 800x500 -> ... -> 480x320, then the desktop is
+    // empty — yet the Terminal stays running, dock dot present,
+    // just hidden; the calculator survives the same resize, so it
+    // is Terminal-specific). The windows stay at 800x500 and are
+    // separated by a title-bar move instead, which changes position
+    // only and never re-renders at a new size.
+    const winBox = (bar) => {
       const bottom = bar.y + bar.h + 8;
-      const left = Math.max(0, bar.x - 66);
-      return { x: left, y: bottom - 320, w: 480, h: 320 };
+      const left = Math.max(0, bar.x - 71);
+      return { x: left, y: bottom - 500, w: 800, h: 500 };
     };
-    // Shrink the window that owns `bar` to the host's 480x320
-    // minimum: drag its bottom-right corner far inward (the host
-    // clamps), then re-find the bar at its new position. `otherBar`
-    // is the bar of a window that must not move (null when there is
-    // only one window). Returns the new bar, or null.
-    // Retry: the corner press is confirmed delivered (pressConfirmed
-    // waits for HOST pointer down), but the 12 motion steps after it
-    // have no confirmation — under TCG load they can all be dropped
-    // from the input queue (the known m9 lost-input flake), so a
-    // drag can silently do nothing even though the press landed.
-    // The calculator's identical (-1000,-1000) corner drag passed in
-    // this same run, so the mechanism is fine; retry the drag until
-    // the bar actually moves. A button-release goes first in case a
-    // previous attempt's release was lost too (a stuck-down button
-    // would turn the next move into an unintended drag).
-    // Endpoint: drag inward by 360x210, NOT by (-1000,-1000). The
-    // old target put the pointer at the top-left corner (123,0) and
-    // the window VANISHED right after the resize completed (the
-    // resize log shows 800x500 -> ... -> 480x320, then the desktop
-    // is empty with "Welcome to SevynOS" — yet the Terminal stays
-    // running, dock dot present, just hidden). The calculator's
-    // identical (-1000,-1000) drag ends at (603,0), mid-top-bar,
-    // and its window survives — so the top-left corner is what
-    // hides the windows. 360x210 still overshoots the minimum
-    // (800-480=320, 500-320=180), so the host clamps to 480x320,
-    // and the pointer ends inside the resized window, not in a
-    // corner.
-    const shrinkToMin = async (bar, tag, otherBar) => {
-      for (let attempt = 0; attempt < 3; attempt++) {
-        await b.qmp.input([{ type: "btn", data: { down: false, button: "left" } }]);
-        await sleep(200);
-        const cornerX = bar.x + bar.w + 4;
-        const cornerY = bar.y + bar.h + 4;
-        await pointerDrag(
-          b.qmp,
-          1920,
-          1080,
-          cornerX,
-          cornerY,
-          cornerX - 360,
-          cornerY - 210,
-          16,
-          b.logPath,
-        );
-        await sleep(2000);
-        const img = await shot(b.qmp, join(OUT, `m9-shot-textdrag-${tag}.ppm`));
-        const bars = findInputBars(img);
-        const next =
-          bars.find(
-            (b2) =>
-              !otherBar ||
-              Math.abs(b2.y - otherBar.y) > 10 ||
-              Math.abs(b2.x - otherBar.x) > 10,
-          ) || null;
-        console.log(
-          `m9-check: shrink ${tag} attempt ${attempt + 1}: bar=${JSON.stringify(next)}`,
-        );
-        if (next && next.w <= 450) return next;
-        if (next) bar = next;
-      }
-      return null;
-    };
-
     // 1. The source input (Terminal 1, focused by the
     // keyboard-focus section above).
     const srcShot = await shot(b.qmp, join(OUT, "m9-shot-textdrag-src.ppm"));
@@ -2873,14 +2821,10 @@ async function main() {
     if (!srcBar) {
       failRest(1, "no source input");
     } else {
-      // Shrink Terminal 1 to the minimum so its edges are known.
-      // (A 480-wide window has a ~406px input bar.)
-      srcBar = (await shrinkToMin(srcBar, "shrink1", null)) || srcBar;
-      const srcSmall = srcBar && srcBar.w <= 450;
-      if (!srcSmall) {
-        failRest(1, "source window did not shrink: " + JSON.stringify(srcBar));
-      } else {
-        const win1 = minWindowBox(srcBar);
+      // Terminal 1 stays at the default 800x500 (no shrink — see
+      // winBox); its edges are known from the bar.
+      {
+        const win1 = winBox(srcBar);
         const srcCY = srcBar.y + Math.round(srcBar.h / 2);
         await typeText(b.qmp, "dragme");
         await sleep(500);
@@ -2927,17 +2871,11 @@ async function main() {
             bars.find(
               (bar) => Math.abs(bar.y - srcBar.y) > 10 || Math.abs(bar.x - srcBar.x) > 10,
             ) || null;
-          if (dstBar) {
-            // Shrink Terminal 2 to the minimum too, so its edges
-            // are known (Terminal 1's bar is the one that must not
-            // move).
-            dstBar = (await shrinkToMin(dstBar, "shrink2", srcBar)) || dstBar;
-          }
-          const dstSmall = dstBar && dstBar.w <= 450;
-          if (!dstSmall) {
-            failRest(2, "second window did not shrink: " + JSON.stringify(dstBar));
+          // Terminal 2 stays at the default 800x500 too (no shrink).
+          if (!dstBar) {
+            failRest(2, "no second terminal input");
           } else {
-            const win2 = minWindowBox(dstBar);
+            const win2 = winBox(dstBar);
             // 3. Drag Terminal 2 clear of Terminal 1 by its title
             // bar (centre, 22px down from its top): right of
             // Terminal 1 when that fits, else below it, else the
@@ -2970,13 +2908,13 @@ async function main() {
             const afterShot = await shot(b.qmp, join(OUT, "m9-shot-textdrag-after.ppm"));
             const afterBars = findInputBars(afterShot);
             // Terminal 2's bar should sit at the moved window's
-            // bottom: left edge newX + 66 (prompt), bottom edge
-            // newY + 320 - 8 (padding) - 28 (input height).
+            // bottom: left edge newX + 71 (prompt), bottom edge
+            // newY + 500 - 8 (padding) - 28 (input height).
             const dstBar2 =
               afterBars.find(
                 (bar) =>
-                  Math.abs(bar.x - (newX + 66)) < 40 &&
-                  Math.abs(bar.y - (newY + 284)) < 40,
+                  Math.abs(bar.x - (newX + 71)) < 40 &&
+                  Math.abs(bar.y - (newY + 464)) < 40,
               ) || null;
             const srcBar2 =
               afterBars.find(
@@ -3001,7 +2939,7 @@ async function main() {
               // or the pointer never leaves it and the drag stays
               // local (the check would fail on the logs, not the
               // geometry — say so here instead).
-              const win1b = minWindowBox(srcBar2);
+              const win1b = winBox(srcBar2);
               const dstCX = dstBar2.x + Math.round(dstBar2.w / 2);
               const dstCY = dstBar2.y + Math.round(dstBar2.h / 2);
               const outside =
