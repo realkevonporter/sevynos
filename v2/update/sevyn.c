@@ -342,7 +342,16 @@ static void print_usage(FILE *f)
             "                              run an installed app headless\n"
             "                              (M9: the check drives the app\n"
             "                              screens through it, as tokrah run\n"
-            "                              does for Tokrah)\n");
+            "                              does for Tokrah)\n"
+            "  sevyn app build <src-dir> [--out <bundle>]\n"
+            "                              build an app source dir into a\n"
+            "                              .sevyn bundle (manifest.json +\n"
+            "                              index.tsx + assets/)\n"
+            "  sevyn app install <bundle>\n"
+            "                              install a .sevyn bundle (hands\n"
+            "                              it to appd; the loader checks\n"
+            "                              the manifest, bundleHash and\n"
+            "                              signature policy)\n");
 }
 
 static int usage(void)
@@ -6919,8 +6928,128 @@ static int cmd_net(int argc, char **argv)
 
 #define APPS_DIR "/var/lib/sevyn/apps"
 
+/* `sevyn app build <src-dir> [--out <bundle>]` builds an app source
+ * dir into a .sevyn bundle: manifest.json + index.tsx (or .ts/.js) +
+ * assets/. The real work lives in v2/app-build/build-user-app.mjs
+ * (esbuild -> hermesc -> zip); this verb just runs it under the
+ * staged node (code-server's bundled node, SEVYN_NODE override) and
+ * propagates its exit code. The toolchain is staged in the image at
+ * /usr/share/sevyn/app-build/; on an image without it the verb says
+ * so instead of failing obscurely. */
+#define APP_BUILD_NODE "/usr/share/sevyn/code-server/lib/node"
+#define APP_BUILD_SCRIPT "/usr/share/sevyn/app-build/build-user-app.mjs"
+
+static int cmd_app_build(int argc, char **argv)
+{
+    if (argc < 4)
+        return usage();
+    const char *src = argv[3];
+    const char *out = NULL;
+    for (int i = 4; i < argc; i++) {
+        if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) {
+            out = argv[++i];
+        } else {
+            return usage();
+        }
+    }
+    const char *node = getenv("SEVYN_NODE");
+    if (!node || !*node)
+        node = APP_BUILD_NODE;
+    const char *script = getenv("SEVYN_APP_BUILD_SCRIPT");
+    if (!script || !*script)
+        script = APP_BUILD_SCRIPT;
+    struct stat st;
+    if (stat(node, &st) != 0) {
+        fprintf(stderr,
+                "error: app build toolchain is not installed (no %s — "
+                "update to a newer image)\n",
+                node);
+        return 1;
+    }
+    if (stat(script, &st) != 0) {
+        fprintf(stderr,
+                "error: app build script is not installed (no %s — "
+                "update to a newer image)\n",
+                script);
+        return 1;
+    }
+    const char *args[8];
+    int n = 0;
+    args[n++] = node;
+    args[n++] = script;
+    args[n++] = "--src";
+    args[n++] = src;
+    if (out) {
+        args[n++] = "--out";
+        args[n++] = out;
+    }
+    args[n] = NULL;
+    pid_t pid = fork();
+    if (pid < 0) {
+        fprintf(stderr, "error: cannot fork for the app build\n");
+        return 1;
+    }
+    if (pid == 0) {
+        execv(node, (char *const *)args);
+        fprintf(stderr, "error: cannot exec %s\n", node);
+        _exit(1);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR)
+            return 1;
+    }
+    if (WIFEXITED(status))
+        return WEXITSTATUS(status);
+    return 1;
+}
+
+/* `sevyn app install <bundle>` hands the bundle to appd's INSTALL
+ * verb over /run/sevyn-apps.sock (SEVYN_APPS_SOCK override) and
+ * prints the daemon's reply. The loader does the real work — the
+ * manifest check, the bundleHash check, the signature policy — so a
+ * user bundle can never replace a system or protected app. */
+#define DEFAULT_APPS_SOCK "/run/sevyn-apps.sock"
+
+static int cmd_app_install(int argc, char **argv)
+{
+    if (argc != 4)
+        return usage();
+    int fd = connect_sock("SEVYN_APPS_SOCK", DEFAULT_APPS_SOCK);
+    if (fd < 0) {
+        fprintf(stderr, "error: cannot connect to appd (%s)\n",
+                DEFAULT_APPS_SOCK);
+        return 1;
+    }
+    char line[16384];
+    if (snprintf(line, sizeof(line), "INSTALL %s", argv[3]) >=
+        (int)sizeof(line)) {
+        fprintf(stderr, "error: bundle path too long\n");
+        close(fd);
+        return 1;
+    }
+    if (send_line(fd, line) != 0) {
+        fprintf(stderr, "error: cannot send INSTALL to appd\n");
+        close(fd);
+        return 1;
+    }
+    if (read_line(fd, line, sizeof(line)) <= 0) {
+        fprintf(stderr, "error: no reply from appd\n");
+        close(fd);
+        return 1;
+    }
+    close(fd);
+    return print_reply(line);
+}
+
 static int cmd_app(int argc, char **argv)
 {
+    if (argc < 3)
+        return usage();
+    if (strcmp(argv[2], "build") == 0)
+        return cmd_app_build(argc, argv);
+    if (strcmp(argv[2], "install") == 0)
+        return cmd_app_install(argc, argv);
     if (argc < 4 || strcmp(argv[2], "run") != 0)
         return usage();
     const char *app_id = argv[3];

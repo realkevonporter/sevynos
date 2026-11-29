@@ -613,6 +613,17 @@ python3 "$APPS_DIR/make-bundles.py" \
 # Tokrah staging lived here (Metro bundle + Hermes compile + pristine
 # .sevyn packaging + mock API staging). Removed while Tokrah is out of
 # the build (Kevon, 2026-11-25); v2/tokrah/ stays in the tree, dormant.
+
+# --- App build toolchain (on-device app authoring) -------------------------
+# `sevyn app build` runs on the device, so the image stages the
+# toolchain it needs: esbuild + react + react-reconciler (npm ci,
+# frozen lockfile, same versions as v2/apps) + the renderer sources.
+# hermesc is staged separately below (pinned release tarball).
+APP_BUILD_DIR="$ROOT/app-build"
+if [ ! -d "$APP_BUILD_DIR/node_modules" ]; then
+  (cd "$APP_BUILD_DIR" && npm ci --no-audit --no-fund)
+fi
+
 # --- Sevyn Code (code-server) ---------------------------------------------
 # code-server 4.105.0, linux-amd64. CI downloads the release tarball;
 # CODE_SERVER_TARBALL points at a local copy instead (used for local
@@ -720,6 +731,29 @@ strip --strip-all "$TAILSCALE_DIR/tailscaled" "$TAILSCALE_DIR/tailscale" 2>/dev/
   || { echo "error: stripped tailscaled does not run --version" >&2; exit 1; }
 echo "Tailscale $TAILSCALE_VERSION staged ($(du -sh "$TAILSCALE_DIR" | cut -f1))"
 
+# --- hermesc (on-device app authoring) --------------------------------------
+# The Hermes 0.13.0 release tarball (pinned + sha256-verified, same
+# pattern as Tailscale). Only the `hermesc` binary is staged (3.9 MB,
+# statically linked) — not hermes/hdb/hvm. `sevyn app build` runs it
+# to compile bundled JS to .hbc. HERMES_TARBALL points at a local
+# copy instead (same pattern as Chromium / code-server).
+HERMES_VERSION="0.13.0"
+HERMES_SHA256="aead6eb0b8f563bb022354352eae32dad96c933330b6c1941b6db17674ca68ae"
+HERMES_TARBALL="${HERMES_TARBALL:-}"
+if [ -z "$HERMES_TARBALL" ]; then
+  HERMES_TARBALL="$BUILD_TMP/hermes-cli.tar.gz"
+  curl -fsSL --retry 3 --retry-all-errors --retry-delay 5 -o "$HERMES_TARBALL" \
+    "https://github.com/facebook/hermes/releases/download/v${HERMES_VERSION}/hermes-cli-linux.tar.gz" \
+    || { echo "error: Hermes download failed" >&2; exit 1; }
+fi
+[ -f "$HERMES_TARBALL" ] || { echo "error: Hermes tarball not found: $HERMES_TARBALL" >&2; exit 1; }
+echo "$HERMES_SHA256  $HERMES_TARBALL" | sha256sum -c - \
+  || { echo "error: Hermes tarball sha256 mismatch" >&2; exit 1; }
+mkdir -p "$BUILD_TMP/hermes-cli"
+tar xzf "$HERMES_TARBALL" -C "$BUILD_TMP/hermes-cli"
+[ -x "$BUILD_TMP/hermes-cli/hermesc" ] || { echo "error: Hermes tarball has no hermesc" >&2; exit 1; }
+echo "hermesc $HERMES_VERSION staged ($(du -sh "$BUILD_TMP/hermes-cli/hermesc" | cut -f1))"
+
 # --- stage the rootfs ------------------------------------------------------
 mkdir -p "$STAGE/bin" "$STAGE/proc" "$STAGE/sys" "$STAGE/dev" "$STAGE/run" \
          "$STAGE/tmp" "$STAGE/data" "$STAGE/root/.local/share/code-server/User" \
@@ -729,6 +763,7 @@ mkdir -p "$STAGE/bin" "$STAGE/proc" "$STAGE/sys" "$STAGE/dev" "$STAGE/run" \
          "$STAGE/usr/share/sevyn/chromium" \
          "$STAGE/usr/share/sevyn/ai/backends" \
          "$STAGE/usr/share/sevyn/test-bundles" \
+         "$STAGE/usr/share/sevyn/app-build" \
          "$STAGE/usr/share/sevyn/comms" "$STAGE/usr/share/sevyn/comms-mock" \
          "$STAGE/usr/share/sevyn/trusted-keys" "$STAGE/var/lib/sevyn/apps" \
          "$STAGE/usr/share/sevyn/install"
@@ -944,6 +979,20 @@ cp "$TAILSCALE_DIR/tailscaled" "$STAGE/usr/local/bin/tailscaled"
 cp "$TAILSCALE_DIR/tailscale" "$STAGE/usr/local/bin/tailscale"
 cp "$ROOT/ai/grant.json" "$STAGE/usr/share/sevyn/ai/grant.json"
 cp "$ROOT/ai/grant-god.json" "$STAGE/usr/share/sevyn/ai/grant-god.json"
+
+# --- App build toolchain (on-device app authoring) ------------------------
+# hermesc (pinned release binary) + the build script + the renderer
+# sources + host.ts + the toolchain node_modules. `sevyn app build`
+# runs this on-device; the whole dir is ~16 MB on an ~870 MB image.
+mkdir -p "$STAGE/usr/share/sevyn/app-build/renderer"
+cp "$BUILD_TMP/hermes-cli/hermesc" "$STAGE/usr/share/sevyn/app-build/hermesc"
+chmod 0755 "$STAGE/usr/share/sevyn/app-build/hermesc"
+cp "$ROOT/app-build/build-user-app.mjs" "$STAGE/usr/share/sevyn/app-build/"
+cp "$ROOT/apps/src/host.ts" "$STAGE/usr/share/sevyn/app-build/host.ts"
+cp "$ROOT/rn/renderer/"*.js "$STAGE/usr/share/sevyn/app-build/renderer/"
+cp -a "$APP_BUILD_DIR/node_modules" "$STAGE/usr/share/sevyn/app-build/node_modules"
+[ -x "$STAGE/usr/share/sevyn/app-build/hermesc" ] || { echo "error: staged hermesc not executable" >&2; exit 1; }
+echo "app-build toolchain staged ($(du -sh "$STAGE/usr/share/sevyn/app-build" | cut -f1))"
 
 # Sevyn Code: the extracted code-server tree, plus the terminal
 # default (the integrated terminal spawns `sevyn` with no args, so

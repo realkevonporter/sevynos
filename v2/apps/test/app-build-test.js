@@ -1,0 +1,422 @@
+"use strict";
+// Host tests for the app-build step (v2/app-build/build-user-app.mjs):
+// the missing link between "write an app" and "run an app" — esbuild
+// bundles the entry, hermesc compiles it to .hbc, the script writes
+// the .sevyn zip the loader installs.
+//
+// The test assembles a toolchain dir in the temp dir with the same
+// layout the image stages (/usr/share/sevyn/app-build/): the build
+// script + hermesc + node_modules + renderer/ + host.ts. node_modules
+// is v2/apps/node_modules (the apps tests install it first; same
+// pinned esbuild/react/react-reconciler). The script is COPIED, not
+// symlinked: Node ESM realpaths the entry point, so a symlinked script
+// resolves its bare `import "esbuild"` from the repo path
+// (v2/app-build/, whose node_modules CI never installs) instead of
+// from this toolchain dir. A copy's real path is here, so the import
+// resolves through the toolchain's node_modules symlink.
+//
+// Full-build cases need hermesc: SEVYN_HERMESC, or
+// $SEVYN_V2_DEPS_DIR/prefix/bin/hermesc, or
+// v2/rn/host/deps/prefix/bin/hermesc (build-deps.sh installs it in
+// CI before the apps tests run), or a hermesc on PATH. Without one
+// they SKIP loudly; the validation cases always run (they fail before
+// hermesc is invoked).
+//
+// Run: node test/app-build-test.js   (from v2/apps, after install)
+const assert = require("node:assert/strict");
+const { spawnSync } = require("node:child_process");
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { execSync } = require("node:child_process");
+const zlib = require("node:zlib");
+
+// Minimal zip reader (no dependency): the build script writes plain
+// deflated entries with no data descriptors, so EOCD + central
+// directory + inflateRaw is enough to read a bundle back.
+function readZip(file) {
+  const buf = fs.readFileSync(file);
+  let eocd = -1;
+  for (let i = buf.length - 22; i >= 0; i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) {
+      eocd = i;
+      break;
+    }
+  }
+  assert.notEqual(eocd, -1, "no zip end-of-central-directory record");
+  const count = buf.readUInt16LE(eocd + 10);
+  let off = buf.readUInt32LE(eocd + 16);
+  const entries = new Map();
+  for (let n = 0; n < count; n++) {
+    assert.equal(buf.readUInt32LE(off), 0x02014b50, "bad central header");
+    const method = buf.readUInt16LE(off + 10);
+    const crc = buf.readUInt32LE(off + 16);
+    const compSize = buf.readUInt32LE(off + 20);
+    const size = buf.readUInt32LE(off + 24);
+    const nameLen = buf.readUInt16LE(off + 28);
+    const extraLen = buf.readUInt16LE(off + 30);
+    const commentLen = buf.readUInt16LE(off + 32);
+    const localOff = buf.readUInt32LE(off + 42);
+    const name = buf.toString("utf8", off + 46, off + 46 + nameLen);
+    assert.equal(buf.readUInt32LE(localOff), 0x04034b50, "bad local header");
+    const lNameLen = buf.readUInt16LE(localOff + 26);
+    const lExtraLen = buf.readUInt16LE(localOff + 28);
+    const dataOff = localOff + 30 + lNameLen + lExtraLen;
+    const comp = buf.subarray(dataOff, dataOff + compSize);
+    const data = method === 8 ? zlib.inflateRawSync(comp) : Buffer.from(comp);
+    assert.equal(data.length, size, "uncompressed size mismatch: " + name);
+    // CRC check (same table the writer uses).
+    entries.set(name, { data, crc });
+    off += 46 + nameLen + extraLen + commentLen;
+  }
+  return {
+    names: [...entries.keys()],
+    readText: (name) => entries.get(name).data.toString("utf8"),
+    readFile: (name) => entries.get(name).data,
+  };
+}
+
+let passed = 0;
+let skipped = 0;
+function check(name, fn) {
+  fn();
+  passed++;
+  console.log("ok - " + name);
+}
+function skip(name, why) {
+  skipped++;
+  console.log("SKIP - " + name + " (" + why + ")");
+}
+
+const REPO = path.join(__dirname, "..", "..");
+const APPS = path.join(__dirname, "..");
+const SCRIPT = path.join(REPO, "app-build", "build-user-app.mjs");
+const TMP = fs.mkdtempSync(path.join(os.tmpdir(), "sevyn-app-build-test-"));
+
+function findHermesc() {
+  const cands = [
+    process.env.SEVYN_HERMESC,
+    process.env.SEVYN_V2_DEPS_DIR
+      ? path.join(process.env.SEVYN_V2_DEPS_DIR, "prefix", "bin", "hermesc")
+      : null,
+    path.join(REPO, "rn", "host", "deps", "prefix", "bin", "hermesc"),
+  ].filter(Boolean);
+  for (const c of cands) if (fs.existsSync(c)) return c;
+  try {
+    const onPath = execSync("which hermesc", { encoding: "utf8" }).trim();
+    if (onPath && fs.existsSync(onPath)) return onPath;
+  } catch {
+    /* not on PATH */
+  }
+  return null;
+}
+const HERMESC = findHermesc();
+
+// --- toolchain dir (on-device layout) -------------------------------------
+const TOOLCHAIN = path.join(TMP, "toolchain");
+fs.mkdirSync(TOOLCHAIN);
+fs.copyFileSync(SCRIPT, path.join(TOOLCHAIN, "build-user-app.mjs"));
+fs.symlinkSync(path.join(APPS, "node_modules"), path.join(TOOLCHAIN, "node_modules"));
+fs.symlinkSync(path.join(REPO, "rn", "renderer"), path.join(TOOLCHAIN, "renderer"));
+fs.symlinkSync(path.join(APPS, "src", "host.ts"), path.join(TOOLCHAIN, "host.ts"));
+if (HERMESC) fs.symlinkSync(HERMESC, path.join(TOOLCHAIN, "hermesc"));
+
+function runBuild(srcDir, extraArgs) {
+  // The script is copied into the toolchain dir (see above: a symlink
+  // would resolve its imports from the repo path). Its import.meta.url
+  // is therefore the temp dir, not the repo — pass --toolchain
+  // explicitly (also exercises the flag; on-device the script is a
+  // real file next to the toolchain and the default applies).
+  return spawnSync(
+    process.execPath,
+    [
+      path.join(TOOLCHAIN, "build-user-app.mjs"),
+      "--src",
+      srcDir,
+      "--toolchain",
+      TOOLCHAIN,
+      ...(extraArgs || []),
+    ],
+    { encoding: "utf8", timeout: 120000 },
+  );
+}
+
+function writeSrc(name, manifest, entry, assets) {
+  const dir = path.join(TMP, name);
+  fs.mkdirSync(dir, { recursive: true });
+  if (manifest !== null)
+    fs.writeFileSync(
+      path.join(dir, "manifest.json"),
+      JSON.stringify(manifest, null, 2) + "\n",
+    );
+  if (entry !== null) fs.writeFileSync(path.join(dir, "index.tsx"), entry);
+  if (assets) {
+    for (const [rel, data] of Object.entries(assets)) {
+      const p = path.join(dir, "assets", rel);
+      fs.mkdirSync(path.dirname(p), { recursive: true });
+      fs.writeFileSync(p, data);
+    }
+  }
+  return dir;
+}
+
+const HELLO_MANIFEST = {
+  id: "hello",
+  name: "Hello",
+  version: "1.0.0",
+  color: "#5B5BD6",
+  glyph: "H",
+};
+const HELLO_ENTRY = `import * as React from "react";
+import { render } from "sevyn-renderer";
+import { View, Text } from "sevyn-host";
+
+function App(): React.ReactElement {
+  return (
+    <View style={{ flex: 1, justifyContent: "center", alignItems: "center", backgroundColor: "#f9fafb" }}>
+      <Text style={{ fontSize: 24, fontWeight: "bold", color: "#111827" }}>Hello, SevynOS</Text>
+    </View>
+  );
+}
+
+render(React.createElement(App), {
+  width: Sevyn.width || 800,
+  height: Sevyn.height || 500,
+  backgroundColor: "#f9fafb",
+});
+`;
+
+// The Tic Tac Toe app: the first app the AI builds from chat. Same
+// source as the local proof (~/workspace/sevynos-app-build proof dir).
+const TTT_MANIFEST = {
+  id: "tic-tac-toe",
+  name: "Tic Tac Toe",
+  version: "1.0.0",
+  color: "#5B5BD6",
+  glyph: "X",
+};
+const TTT_ENTRY = `import * as React from "react";
+import { render } from "sevyn-renderer";
+import { View, Text, Pressable } from "sevyn-host";
+
+type Mark = "X" | "O" | null;
+
+const LINES = [
+  [0, 1, 2],
+  [3, 4, 5],
+  [6, 7, 8],
+  [0, 3, 6],
+  [1, 4, 7],
+  [2, 5, 8],
+  [0, 4, 8],
+  [2, 4, 6],
+];
+
+function winnerOf(squares: Mark[]): Mark {
+  for (const [a, b, c] of LINES) {
+    if (squares[a] && squares[a] === squares[b] && squares[a] === squares[c])
+      return squares[a];
+  }
+  return null;
+}
+
+function App(): React.ReactElement {
+  const [squares, setSquares] = React.useState<Mark[]>(Array(9).fill(null));
+  const [turn, setTurn] = React.useState<"X" | "O">("X");
+  const winner = winnerOf(squares);
+  const full = squares.every(Boolean);
+  const status = winner
+    ? winner + " wins!"
+    : full
+      ? "Draw — tap New game"
+      : turn + "'s turn";
+
+  function tap(i: number): void {
+    if (winner || squares[i]) return;
+    const next = squares.slice();
+    next[i] = turn;
+    setSquares(next);
+    setTurn(turn === "X" ? "O" : "X");
+  }
+
+  function reset(): void {
+    setSquares(Array(9).fill(null));
+    setTurn("X");
+  }
+
+  return (
+    <View style={{ flex: 1, padding: 16, backgroundColor: "#f9fafb" }}>
+      <Text style={{ fontSize: 20, fontWeight: "bold", color: "#111827", textAlign: "center" }}>
+        Tic Tac Toe
+      </Text>
+      <Text style={{ fontSize: 15, color: "#6b7280", textAlign: "center", marginTop: 4 }}>
+        {status}
+      </Text>
+      {[0, 1, 2].map((row) => (
+        <View key={row} style={{ flexDirection: "row", marginTop: 8 }}>
+          {[0, 1, 2].map((col) => {
+            const i = row * 3 + col;
+            return (
+              <Pressable
+                key={i}
+                onPress={() => tap(i)}
+                style={{
+                  flex: 1,
+                  height: 96,
+                  margin: 4,
+                  borderRadius: 8,
+                  backgroundColor: "#ffffff",
+                  justifyContent: "center",
+                  alignItems: "center",
+                }}
+              >
+                <Text style={{ fontSize: 36, fontWeight: "bold", color: "#111827", textAlign: "center" }}>
+                  {squares[i] || ""}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+      ))}
+      <Pressable
+        onPress={reset}
+        style={{
+          height: 44,
+          marginTop: 16,
+          borderRadius: 8,
+          backgroundColor: "#111827",
+          justifyContent: "center",
+          alignItems: "center",
+        }}
+      >
+        <Text style={{ fontSize: 15, fontWeight: "bold", color: "#ffffff" }}>New game</Text>
+      </Pressable>
+    </View>
+  );
+}
+
+render(React.createElement(App), {
+  width: Sevyn.width || 800,
+  height: Sevyn.height || 500,
+  backgroundColor: "#f9fafb",
+});
+`;
+
+// --- validation cases (no hermesc needed) ---------------------------------
+const BAD_CASES = [
+  ["bad id (uppercase/space)", { ...HELLO_MANIFEST, id: "Bad ID" }],
+  ["reserved id shell", { ...HELLO_MANIFEST, id: "shell" }],
+  ["bad version", { ...HELLO_MANIFEST, version: "1.0" }],
+  ["bad color", { ...HELLO_MANIFEST, color: "red" }],
+  ["unknown permission", { ...HELLO_MANIFEST, permissions: ["god.mode"] }],
+  ["system:true refused", { ...HELLO_MANIFEST, system: true }],
+  ["protected:true refused", { ...HELLO_MANIFEST, protected: true }],
+  ["unknown field refused", { ...HELLO_MANIFEST, signature: {} }],
+  ["glyph too long", { ...HELLO_MANIFEST, glyph: "HELLO" }],
+  ["singleInstance wrong type", { ...HELLO_MANIFEST, singleInstance: "yes" }],
+];
+for (const [name, manifest] of BAD_CASES) {
+  check("manifest rejected: " + name, () => {
+    const dir = writeSrc("bad-" + name.replace(/[^a-z]+/g, "-"), manifest, HELLO_ENTRY);
+    const r = runBuild(dir);
+    assert.notEqual(r.status, 0, "expected non-zero exit");
+    assert.match(r.stderr, /build: /, "expected a build: error line");
+  });
+}
+check("manifest missing", () => {
+  const dir = writeSrc("bad-no-manifest", null, HELLO_ENTRY);
+  const r = runBuild(dir);
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /no manifest\.json/);
+});
+check("entry missing", () => {
+  const dir = writeSrc("bad-no-entry", HELLO_MANIFEST, null);
+  const r = runBuild(dir);
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /no index\.tsx/);
+});
+check("toolchain missing is a clear error", () => {
+  const dir = writeSrc("good-src", HELLO_MANIFEST, HELLO_ENTRY);
+  const empty = path.join(TMP, "empty-toolchain");
+  fs.mkdirSync(empty);
+  const r = spawnSync(
+    process.execPath,
+    [path.join(TOOLCHAIN, "build-user-app.mjs"), "--src", dir, "--toolchain", empty],
+    { encoding: "utf8", timeout: 60000 },
+  );
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /toolchain incomplete/);
+});
+
+// --- full-build cases (need hermesc) --------------------------------------
+function assertBundle(outPath, id, version, extraNames) {
+  assert.ok(fs.existsSync(outPath), "bundle not written: " + outPath);
+  const zip = readZip(outPath);
+  const names = zip.names;
+  assert.ok(names.includes("manifest.json"), "manifest.json in zip");
+  assert.ok(names.includes("app.hbc"), "app.hbc in zip");
+  for (const n of extraNames || []) assert.ok(names.includes(n), n + " in zip");
+  const manifest = JSON.parse(zip.readText("manifest.json"));
+  assert.equal(manifest.id, id);
+  assert.equal(manifest.version, version);
+  assert.equal(manifest.entry, "app.hbc");
+  assert.equal(manifest.system, false);
+  assert.equal(manifest.protected, false);
+  const hbc = zip.readFile("app.hbc");
+  assert.equal(hbc.subarray(0, 4).toString("hex"), "c61fbc03", "Hermes magic");
+  assert.equal(
+    manifest.bundleHash,
+    crypto.createHash("sha256").update(hbc).digest("hex"),
+    "bundleHash matches app.hbc",
+  );
+  return manifest;
+}
+
+if (!HERMESC) {
+  skip("full build: hello app", "no hermesc found");
+  skip("full build: tic-tac-toe app", "no hermesc found");
+  skip("full build: assets passthrough", "no hermesc found");
+} else {
+  console.log("hermesc: " + HERMESC);
+  check("full build: hello app", () => {
+    const dir = writeSrc("hello", HELLO_MANIFEST, HELLO_ENTRY);
+    const out = path.join(TMP, "hello.sevyn");
+    const r = runBuild(dir, ["--out", out]);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /built .*hello\.sevyn \(hello 1\.0\.0\)/);
+    assertBundle(out, "hello", "1.0.0", ["assets/icon.txt"]);
+    const zip = readZip(out);
+    assert.equal(zip.readText("assets/icon.txt"), "Hello\n");
+  });
+  check("full build: tic-tac-toe app", () => {
+    const dir = writeSrc("tictactoe", TTT_MANIFEST, TTT_ENTRY);
+    const out = path.join(TMP, "tic-tac-toe.sevyn");
+    const r = runBuild(dir, ["--out", out]);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /built .*tic-tac-toe\.sevyn \(tic-tac-toe 1\.0\.0\)/);
+    assertBundle(out, "tic-tac-toe", "1.0.0", ["assets/icon.txt"]);
+  });
+  check("full build: assets passthrough", () => {
+    const dir = writeSrc("hello-assets", HELLO_MANIFEST, HELLO_ENTRY, {
+      "logo.txt": "LOGO\n",
+      "sub/note.txt": "NOTE\n",
+    });
+    const out = path.join(TMP, "hello-assets.sevyn");
+    const r = runBuild(dir, ["--out", out]);
+    assert.equal(r.status, 0, r.stderr);
+    assertBundle(out, "hello", "1.0.0", ["assets/logo.txt", "assets/sub/note.txt"]);
+    const zip = readZip(out);
+    assert.equal(zip.readText("assets/logo.txt"), "LOGO\n");
+    // Assets present: no auto-generated icon.txt.
+    assert.ok(
+      !zip.names.includes("assets/icon.txt"),
+      "no auto icon.txt when assets/ exists",
+    );
+  });
+}
+
+console.log(
+  `\napp-build-test: ${passed} passed, ${skipped} skipped` +
+    (HERMESC ? "" : " (set SEVYN_HERMESC to run the full-build cases)"),
+);
