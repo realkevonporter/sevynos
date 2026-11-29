@@ -2897,7 +2897,15 @@ async function main() {
             }
             if (newY + win2.h > 980) {
               newX = 1920 - win2.w - 20;
-              newY = 60;
+              // Terminal 2's bar must clear Terminal 1's bar
+              // vertically, or findInputBars' row-grouping merges the
+              // two bars into one tall bar and rejects it (the
+              // head-6 run: Terminal 2 at (1100,60) put its bar at
+              // y=524, overlapping Terminal 1's bar at y=513..541,
+              // so the re-find saw no bars at all). Put Terminal 2's
+              // bar 3px below Terminal 1's bar bottom (bar y =
+              // newY + 464 for an 800x500 window).
+              newY = srcBar.y + srcBar.h + 3 - 464;
             }
             await pointerDrag(
               b.qmp,
