@@ -7,7 +7,9 @@
 //   2. a flat draw-op list per commit (via Sevyn.present).
 //
 // Host component types: View, Text, Image, Pressable, ScrollView,
-// TextInput (M4 — single-line text entry; see below).
+// TextInput (M4 — single-line text entry; see below), WebView (the
+// browser primitive — a background rect + placeholder children; the
+// adopted Chromium surface is composited on top by Genesis).
 // The shell app is written against these; nothing else exists yet.
 //
 // Event flow (host -> JS):
@@ -162,8 +164,11 @@ function makeInstance(type, props) {
     if (cb) cb(b.x, b.y, b.width, b.height, b.pageX, b.pageY);
   };
   inst.measureInWindow = (cb) => {
-    const b = measureBox(inst);
-    if (cb) cb(b.pageX, b.pageY, b.width, b.height);
+    // Scroll-corrected, like the positions emitInstance draws at:
+    // a WebView inside a ScrollView measures its visible rect, not
+    // its pre-scroll layout box (see absoluteBox).
+    const b = absoluteBox(inst);
+    if (cb) cb(b.x, b.y, b.width, b.height);
   };
   inst.measureLayout = (relativeTo, onSuccess, onFail) => {
     let node = inst;
@@ -508,6 +513,25 @@ function emitInstance(inst, ox, oy, ops, clip) {
       // Pressable with no background still needs a hit rect — and
       // so does a View with onContextMenu and no background.
       ops.push({ type: "rect", x, y, w, h, color: "#00000000", nodeId: hitId });
+    }
+  } else if (inst.type === "WebView") {
+    // A WebView paints its background rect like a View; the adopted
+    // Chromium surface is composited on top of it by Genesis, so the
+    // rect is the page's place in the window. Children (the
+    // placeholder / failure text) recurse through the shared path
+    // below. Never a hit rect: pointer input over the page goes to
+    // Chromium through the compositor, not through the RN hit path.
+    if (st.backgroundColor) {
+      ops.push({
+        type: "rect",
+        x,
+        y,
+        w,
+        h,
+        color: st.backgroundColor,
+        radius: st.borderRadius || 0,
+        nodeId: -1,
+      });
     }
   } else if (inst.type === "Text") {
     const font = fontOf(inst);
@@ -996,12 +1020,14 @@ function wordEndAfter(value, pos) {
   return i;
 }
 
-// Absolute box of a TextInput in root coordinates, matching the
+// Absolute box of an instance in root coordinates, matching the
 // positions emitInstance draws at: Yoga layouts summed up the parent
 // chain, minus each ancestor ScrollView's scroll offset (the Yoga
 // layout alone is pre-scroll). measureBox cannot do this — it has no
-// scroll correction.
-function inputBox(inst) {
+// scroll correction. Shared by the TextInput caret math and by the
+// WebView's embed rect (a WebView inside a ScrollView reports its
+// visible position, not its pre-scroll box).
+function absoluteBox(inst) {
   const l = Sevyn.yogaGetLayout(inst.yogaId);
   let pageX = 0;
   let pageY = 0;
@@ -1060,7 +1086,7 @@ function textInputScrollX(inst, contentW) {
 // Left-aligned text is assumed, matching the caret math in
 // emitInstance.
 function offsetAtPoint(inst, px, py) {
-  const box = inputBox(inst);
+  const box = absoluteBox(inst);
   const font = fontOf(inst);
   const multiline = !!(inst.props && inst.props.multiline);
   const text = textInputValueText(inst);

@@ -285,9 +285,13 @@ static int write_file_atomic(const char *path, const char *data, size_t len)
  * CLI via the host's Sevyn.exec bridge. The host enforces the same
  * set; an app without cli.exec gets an ERR from Sevyn.exec. Camera:
  * "camera" — capture via camd; the Camera app gates on it with
- * Sevyn.hasPermission("camera") plus its own first-use consent. */
+ * Sevyn.hasPermission("camera") plus its own first-use consent.
+ * Browser: "browser" — embed web pages via the WebView component
+ * (v2/rn/renderer/webview.js); the component gates on
+ * Sevyn.hasPermission("browser") the same way, and also needs
+ * cli.exec (it drives `sevyn browser ...` through Sevyn.exec). */
 static const char *kKnownPermissions[] = { "status.read", "cli.exec",
-                                           "camera", NULL };
+                                           "camera", "browser", NULL };
 
 static int permission_known(const char *p)
 {

@@ -1,5 +1,5 @@
 // SevynOS host components (react-reconciler host config).
-// The renderer implements exactly these six; anything else is a bug.
+// The renderer implements exactly these seven; anything else is a bug.
 // Styles are the subset the host's applyStyle understands (see
 // v2/rn/README.md): Yoga layout props + backgroundColor, color,
 // fontSize, fontWeight, textAlign, borderRadius.
@@ -18,6 +18,7 @@ declare module "react" {
       Pressable: any;
       ScrollView: any;
       TextInput: any;
+      WebView: any;
     }
   }
 }

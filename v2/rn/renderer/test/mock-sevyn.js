@@ -58,7 +58,7 @@ const MOCK_APPS = [
     system: false,
     protected: false,
     singleInstance: false,
-    permissions: [],
+    permissions: ["cli.exec", "browser"],
   },
   {
     id: "settings",

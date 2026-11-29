@@ -69,7 +69,7 @@ function fail(msg) {
   process.exit(1);
 }
 
-const KNOWN_PERMISSIONS = new Set(["status.read", "cli.exec", "camera"]);
+const KNOWN_PERMISSIONS = new Set(["status.read", "cli.exec", "camera", "browser"]);
 
 // --- manifest validation (loader parity: sevyn-loader.c) --------------
 function validId(id) {

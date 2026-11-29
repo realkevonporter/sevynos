@@ -2077,7 +2077,10 @@ check("browser: tabs on mount, address-bar navigation opens a page", () => {
       name: "Browser",
       color: "#0ea5e9",
       glyph: "B",
-      permissions: ["cli.exec"],
+      // The stock Browser's manifest (v2/apps/make-bundles.py)
+      // declares cli.exec + browser; the WebView gates on the
+      // browser permission, so the harness must impersonate both.
+      permissions: ["cli.exec", "browser"],
     },
     browserBundle,
     handler,
@@ -2140,7 +2143,11 @@ check("browser: a redirected tab still triggers the embed", () => {
       name: "Browser",
       color: "#0ea5e9",
       glyph: "B",
-      permissions: ["cli.exec"],
+      // The stock Browser's manifest (v2/apps/make-bundles.py)
+      // declares cli.exec + browser; the WebView gates on the
+      // browser permission, so the harness must impersonate both —
+      // with cli.exec alone the source-change effect never opens.
+      permissions: ["cli.exec", "browser"],
     },
     browserBundle,
     handler,
