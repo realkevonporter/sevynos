@@ -29,6 +29,14 @@
  *                               survives an app restart
  *   sevyn code status           Sevyn Code: running, serving, version,
  *                               terminal shell
+ *   sevyn lock set-passcode    set the device passcode (6 digits,
+ *                              entry + confirm on stdin; when a
+ *                              passcode already exists the current
+ *                              one is asked for first)
+ *   sevyn lock status          passcode set? device locked? (read-only,
+ *                              no secret material in the output)
+ *   sevyn lock                 lock now (spawn the lock client)
+ *   sevyn lock clear-passcode  delete the passcode record (recovery)
  *   sevyn browser open [url]    open a URL (launch Chromium if needed).
  *                               Prints "opened:" + the tab when CDP
  *                               answers, "launched:" when Chromium is
@@ -124,6 +132,7 @@
 #include <sys/types.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -233,6 +242,13 @@ static void print_usage(FILE *f)
             "                              default when unset)\n"
             "  sevyn settings set <key> <value>\n"
             "                              set a setting (validated)\n"
+            "  sevyn lock set-passcode   set the device passcode (6\n"
+            "                              digits, entry + confirm on\n"
+            "                              stdin)\n"
+            "  sevyn lock status         passcode set? device locked?\n"
+            "  sevyn lock                lock now (spawn the lock client)\n"
+            "  sevyn lock clear-passcode delete the passcode record\n"
+            "                              (recovery use)\n"
             "  sevyn onboarding skip       print skip=1 when the kernel\n"
             "                              cmdline carries sevyn.onboarding=0\n"
             "  sevyn ai list               list the plugged-in AIs\n"
@@ -1841,6 +1857,561 @@ static int cmd_settings(int argc, char **argv)
 }
 
 /* ------------------------------------------------------------------ */
+/* lock — device passcode record + `sevyn lock` verbs (P2)            */
+/* ------------------------------------------------------------------ */
+
+/* The passcode record lives OUTSIDE /data/settings.json (world-
+ * readable plain JSON): a root-only record at /data/lock/passcode,
+ * mode 0600. Format (4 lines, nothing else):
+ *   v=1
+ *   iterations=<n>
+ *   salt=<32 hex chars: 16 random bytes>
+ *   hash=<64 hex chars: the iterated hash>
+ * Never the passcode, never an unsalted hash. The version field is
+ * what lets the hash upgrade later without a format break.
+ * The hash is salted, iterated SHA-256 via the existing EVP helper
+ * (ai_relay_sha256): d = SHA256(salt || passcode), then SHA256(d)
+ * repeated (iterations - 1) times. Iterations are in the tens of
+ * thousands so one check costs ~100 ms on target hardware — slow
+ * enough to blunt guessing, fast enough that unlock feels instant.
+ * Verification ALWAYS runs the full iteration count and compares
+ * in constant time, so a wrong code costs the same as a right code
+ * (no timing oracle). The passcode, the salt, and the hash are
+ * NEVER logged, not even in debug logs.
+ *
+ * Writes are atomic temp + rename in the same directory (the torn-
+ * write lesson from the slot-state.json readState flake): a reader
+ * only ever sees the old record or the new one, never a half-
+ * written file. Reads retry a few times and then fail CLOSED: an
+ * unreadable or corrupt record is "locked, recovery console",
+ * never "unlocked". The lock client (P3, `sevyn-rn-host --lock`)
+ * reads this same record and checks the entered code; Genesis
+ * never sees the passcode, the salt, or the hash.
+ *
+ * Contract for callers (P4 Settings, P6 onboarding step):
+ * `set-passcode` reads the codes from stdin (entry + confirm, one
+ * per line; echo is off when stdin is a TTY). When a record already
+ * exists it first asks for the CURRENT passcode and verifies it —
+ * changing a passcode without knowing the old one is not possible
+ * through this verb. `status` prints only `passcode:` + `locked:`
+ * (no secret material). `lock` refuses when no record exists: the
+ * lock cannot engage before setup creates a passcode. */
+
+/* Forward declarations: the EVP helpers live further down in this
+ * file (the AI relay section); the lock section uses them. */
+static int ai_relay_sha256(const unsigned char *data, size_t len,
+                           unsigned char out[32]);
+static void ai_relay_hex(const unsigned char *in, size_t len, char *out);
+
+#define LOCK_RECORD_DEFAULT "/data/lock/passcode"
+#define LOCK_RECORD_VERSION 1
+/* Iterations for the hash. Tuned so one check costs ~100 ms on
+ * target hardware (see the timing test in test-lock.py). */
+#define LOCK_ITERATIONS 50000
+#define LOCK_ITERATIONS_MIN 1000
+#define LOCK_ITERATIONS_MAX 1000000
+#define LOCK_SALT_BYTES 16
+#define LOCK_READ_RETRIES 3
+
+static const char *lock_record_path(void)
+{
+    return env_or("SEVYN_LOCK_RECORD_PATH", LOCK_RECORD_DEFAULT);
+}
+
+/* The lock client binary (sevyn-rn-host --lock, lands in P3).
+ * Env override exists so the spawn is testable off-device. */
+static const char *lock_client_path(void)
+{
+    return env_or("SEVYN_LOCK_CLIENT", SHELL_BIN);
+}
+
+/* Wipe a secret buffer (volatile so the store is not optimised
+ * away). Call on every passcode buffer as soon as it is done. */
+static void lock_wipe(void *p, size_t n)
+{
+    volatile unsigned char *v = (volatile unsigned char *)p;
+    while (n--)
+        *v++ = 0;
+}
+
+typedef struct {
+    int version;
+    int iterations;
+    unsigned char salt[LOCK_SALT_BYTES];
+    unsigned char hash[32];
+} lock_record_t;
+
+/* Strict hex decode: exactly 2*len chars, [0-9a-fA-F] only. */
+static int lock_hex_decode(const char *hex, unsigned char *out, size_t len)
+{
+    if (strlen(hex) != 2 * len)
+        return -1;
+    for (size_t i = 0; i < len; i++) {
+        int hi = -1, lo = -1;
+        char a = hex[2 * i], b = hex[2 * i + 1];
+        if (a >= '0' && a <= '9')
+            hi = a - '0';
+        else if (a >= 'a' && a <= 'f')
+            hi = a - 'a' + 10;
+        else if (a >= 'A' && a <= 'F')
+            hi = a - 'A' + 10;
+        if (b >= '0' && b <= '9')
+            lo = b - '0';
+        else if (b >= 'a' && b <= 'f')
+            lo = b - 'a' + 10;
+        else if (b >= 'A' && b <= 'F')
+            lo = b - 'A' + 10;
+        if (hi < 0 || lo < 0)
+            return -1;
+        out[i] = (unsigned char)((hi << 4) | lo);
+    }
+    return 0;
+}
+
+/* The iterated hash: d = SHA256(salt || passcode), then SHA256(d)
+ * (iterations - 1) more times. Always the full count — the caller
+ * never short-circuits, so right and wrong codes cost the same. */
+static int lock_derive(const unsigned char *salt, const char *code,
+                       int iterations, unsigned char out[32])
+{
+    size_t code_len = strlen(code);
+    unsigned char *first = malloc(LOCK_SALT_BYTES + code_len);
+    if (!first)
+        return -1;
+    memcpy(first, salt, LOCK_SALT_BYTES);
+    memcpy(first + LOCK_SALT_BYTES, code, code_len);
+    int rc = ai_relay_sha256(first, LOCK_SALT_BYTES + code_len, out);
+    lock_wipe(first, LOCK_SALT_BYTES + code_len);
+    free(first);
+    if (rc != 0)
+        return -1;
+    for (int i = 1; i < iterations; i++) {
+        if (ai_relay_sha256(out, 32, out) != 0)
+            return -1;
+    }
+    return 0;
+}
+
+/* Constant-time compare: no early exit on the first differing byte. */
+static int lock_ct_equal(const unsigned char *a, const unsigned char *b,
+                         size_t len)
+{
+    unsigned char diff = 0;
+    for (size_t i = 0; i < len; i++)
+        diff |= (unsigned char)(a[i] ^ b[i]);
+    return diff == 0;
+}
+
+static int lock_random_salt(unsigned char salt[LOCK_SALT_BYTES])
+{
+    FILE *f = fopen("/dev/urandom", "r");
+    if (!f)
+        return -1;
+    size_t n = fread(salt, 1, LOCK_SALT_BYTES, f);
+    fclose(f);
+    return n == LOCK_SALT_BYTES ? 0 : -1;
+}
+
+/* Parse the record text. Strict: exactly the four lines, in order,
+ * version 1, iterations in range, well-formed hex. Anything else
+ * is corrupt — a torn or hand-edited record must never parse into
+ * a "valid" record with a different hash. */
+static int lock_parse_record(const char *text, lock_record_t *rec)
+{
+    char v[16], iter[16], salt_hex[33], hash_hex[65];
+    char extra = '\0';
+    /* sscanf %s fields cap each line; the trailing %c catches any
+     * fifth line or trailing junk. */
+    int n = sscanf(text, "v=%15s\niterations=%15s\nsalt=%32s\nhash=%64s%c",
+                   v, iter, salt_hex, hash_hex, &extra);
+    if (n != 4)
+        return -1;
+    if (strcmp(v, "1") != 0)
+        return -1;
+    char *end = NULL;
+    long it = strtol(iter, &end, 10);
+    if (!end || *end != '\0' || it < LOCK_ITERATIONS_MIN ||
+        it > LOCK_ITERATIONS_MAX)
+        return -1;
+    if (lock_hex_decode(salt_hex, rec->salt, LOCK_SALT_BYTES) != 0)
+        return -1;
+    if (lock_hex_decode(hash_hex, rec->hash, 32) != 0)
+        return -1;
+    rec->version = LOCK_RECORD_VERSION;
+    rec->iterations = (int)it;
+    return 0;
+}
+
+/* Read the record. Returns 0 and fills *rec when a valid record
+ * exists; 1 when there is no record (missing file — not an error);
+ * -1 when the file exists but cannot be read or parsed, after
+ * retries (fail closed: the caller treats this as locked, never
+ * as "no passcode"). A stale temp file is ignored — only the
+ * record path itself is ever read. */
+static int lock_read_record(lock_record_t *rec)
+{
+    const char *path = lock_record_path();
+    for (int attempt = 0; attempt < LOCK_READ_RETRIES; attempt++) {
+        char *text = read_file_cap(path, 1024);
+        if (!text) {
+            if (errno == ENOENT || access(path, F_OK) != 0)
+                return 1;
+            /* Transient read failure: retry briefly, then fail. */
+            struct timespec nap = { .tv_sec = 0, .tv_nsec = 20000000L };
+            nanosleep(&nap, NULL);
+            continue;
+        }
+        int rc = lock_parse_record(text, rec);
+        free(text);
+        if (rc == 0)
+            return 0;
+        /* Present but unparseable: a torn write cannot produce
+         * this (writes are atomic rename), so it is corruption,
+         * not a race — retry once in case a rename landed mid-
+         * read, then fail closed. */
+        struct timespec nap = { .tv_sec = 0, .tv_nsec = 20000000L };
+        nanosleep(&nap, NULL);
+    }
+    return -1;
+}
+
+/* mkdir -p for the record's parent directory (0700: the record
+ * inside it is 0600, and the directory must not let anyone else
+ * list or replace it). */
+static int lock_mkdir_p(const char *dir)
+{
+    char tmp[PATH_MAX];
+    if (strlen(dir) >= sizeof(tmp))
+        return -1;
+    strcpy(tmp, dir);
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            if (mkdir(tmp, 0700) != 0 && errno != EEXIST)
+                return -1;
+            *p = '/';
+        }
+    }
+    if (mkdir(tmp, 0700) != 0 && errno != EEXIST)
+        return -1;
+    return 0;
+}
+
+/* Atomic write: temp file (0600 from creation) in the same
+ * directory, fsync, rename over the record, fsync the directory.
+ * A crash mid-write leaves the old record or no record — never a
+ * half-written one. */
+static int lock_write_record(const lock_record_t *rec)
+{
+    const char *path = lock_record_path();
+    char dir[PATH_MAX];
+    const char *slash = strrchr(path, '/');
+    if (!slash)
+        snprintf(dir, sizeof(dir), ".");
+    else if (slash == path)
+        snprintf(dir, sizeof(dir), "/");
+    else
+        snprintf(dir, sizeof(dir), "%.*s", (int)(slash - path), path);
+    if (lock_mkdir_p(dir) != 0) {
+        fprintf(stderr, "error: cannot create %s: %s\n", dir,
+                strerror(errno));
+        return -1;
+    }
+    char tmp_path[PATH_MAX + 32];
+    snprintf(tmp_path, sizeof(tmp_path), "%s/.passcode.tmp.%ld", dir,
+             (long)getpid());
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fd < 0) {
+        fprintf(stderr, "error: cannot write %s: %s\n", tmp_path,
+                strerror(errno));
+        return -1;
+    }
+    char salt_hex[2 * LOCK_SALT_BYTES + 1];
+    char hash_hex[65];
+    ai_relay_hex(rec->salt, LOCK_SALT_BYTES, salt_hex);
+    ai_relay_hex(rec->hash, 32, hash_hex);
+    char text[256];
+    int len = snprintf(text, sizeof(text),
+                       "v=%d\niterations=%d\nsalt=%s\nhash=%s\n",
+                       rec->version, rec->iterations, salt_hex, hash_hex);
+    if (len < 0 || (size_t)len >= sizeof(text)) {
+        close(fd);
+        unlink(tmp_path);
+        return -1;
+    }
+    /* The hash hex is derived from the record, never logged: this
+     * write is the only place the record bytes leave memory, and
+     * they go to the 0600 file, never to any log. */
+    ssize_t w = write(fd, text, (size_t)len);
+    if (w != len || fsync(fd) != 0 || fchmod(fd, 0600) != 0 ||
+        close(fd) != 0) {
+        close(fd);
+        unlink(tmp_path);
+        fprintf(stderr, "error: cannot write %s: %s\n", tmp_path,
+                strerror(errno));
+        return -1;
+    }
+    if (rename(tmp_path, path) != 0) {
+        unlink(tmp_path);
+        fprintf(stderr, "error: cannot write %s: %s\n", path,
+                strerror(errno));
+        return -1;
+    }
+    int dfd = open(dir, O_RDONLY);
+    if (dfd >= 0) {
+        (void)fsync(dfd);
+        close(dfd);
+    }
+    return 0;
+}
+
+/* Check a candidate code against the record. Returns 1 on match,
+ * 0 on mismatch, -1 when no record exists, -2 when the record is
+ * unreadable/corrupt (fail closed). The full iteration count runs
+ * on every path that has a readable record, so a wrong code costs
+ * the same as a right one. */
+static int lock_verify_code(const char *code)
+{
+    lock_record_t rec;
+    int rc = lock_read_record(&rec);
+    if (rc == 1)
+        return -1;
+    if (rc != 0)
+        return -2;
+    unsigned char digest[32];
+    if (lock_derive(rec.salt, code, rec.iterations, digest) != 0) {
+        lock_wipe(&rec, sizeof(rec));
+        return -2;
+    }
+    int match = lock_ct_equal(digest, rec.hash, 32);
+    lock_wipe(digest, sizeof(digest));
+    lock_wipe(&rec, sizeof(rec));
+    return match ? 1 : 0;
+}
+
+static int valid_passcode(const char *s)
+{
+    if (strlen(s) != 6)
+        return 0;
+    for (int i = 0; i < 6; i++) {
+        if (s[i] < '0' || s[i] > '9')
+            return 0;
+    }
+    return 1;
+}
+
+/* Read one secret line from stdin. Prompts go to stderr so stdout
+ * stays machine-clean; echo is off while reading from a TTY so a
+ * shoulder-surfer cannot read the code off the screen. */
+static int lock_read_secret(const char *prompt, char *buf, size_t cap)
+{
+    int tty = isatty(STDIN_FILENO);
+    struct termios oldt;
+    int have_oldt = 0;
+    if (tty) {
+        fprintf(stderr, "%s", prompt);
+        fflush(stderr);
+        if (tcgetattr(STDIN_FILENO, &oldt) == 0) {
+            struct termios newt = oldt;
+            newt.c_lflag &= (tcflag_t)~ECHO;
+            if (tcsetattr(STDIN_FILENO, TCSANOW, &newt) == 0)
+                have_oldt = 1;
+        }
+    }
+    char *r = fgets(buf, (int)cap, stdin);
+    if (tty) {
+        if (have_oldt)
+            tcsetattr(STDIN_FILENO, TCSANOW, &oldt);
+        fprintf(stderr, "\n");
+    }
+    if (!r)
+        return -1;
+    size_t n = strlen(buf);
+    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r'))
+        buf[--n] = '\0';
+    return 0;
+}
+
+static int cmd_lock_set_passcode(void)
+{
+    lock_record_t existing;
+    int read_rc = lock_read_record(&existing);
+    if (read_rc == -1) {
+        fprintf(stderr,
+                "error: passcode record is unreadable; clear it from "
+                "the recovery console first\n");
+        return 1;
+    }
+    if (read_rc == 0) {
+        /* A record exists: the current passcode must verify first.
+         * Changing a passcode without knowing the old one is not
+         * possible through this verb. */
+        char current[64];
+        if (lock_read_secret("Enter current passcode: ", current,
+                             sizeof(current)) != 0) {
+            fprintf(stderr, "error: could not read passcode\n");
+            return 1;
+        }
+        int v = lock_verify_code(current);
+        lock_wipe(current, sizeof(current));
+        lock_wipe(&existing, sizeof(existing));
+        if (v != 1) {
+            fprintf(stderr, "error: current passcode is incorrect\n");
+            return 1;
+        }
+    }
+    char entry[64], confirm[64];
+    if (lock_read_secret("Enter new passcode: ", entry,
+                         sizeof(entry)) != 0 ||
+        lock_read_secret("Confirm new passcode: ", confirm,
+                         sizeof(confirm)) != 0) {
+        fprintf(stderr, "error: could not read passcode\n");
+        lock_wipe(entry, sizeof(entry));
+        lock_wipe(confirm, sizeof(confirm));
+        return 1;
+    }
+    if (!valid_passcode(entry) || !valid_passcode(confirm)) {
+        fprintf(stderr,
+                "error: passcode must be exactly 6 digits\n");
+        lock_wipe(entry, sizeof(entry));
+        lock_wipe(confirm, sizeof(confirm));
+        return 1;
+    }
+    if (strcmp(entry, confirm) != 0) {
+        fprintf(stderr, "error: passcodes do not match\n");
+        lock_wipe(entry, sizeof(entry));
+        lock_wipe(confirm, sizeof(confirm));
+        return 1;
+    }
+    lock_record_t rec;
+    rec.version = LOCK_RECORD_VERSION;
+    rec.iterations = LOCK_ITERATIONS;
+    if (lock_random_salt(rec.salt) != 0) {
+        fprintf(stderr, "error: cannot generate a salt\n");
+        lock_wipe(entry, sizeof(entry));
+        lock_wipe(confirm, sizeof(confirm));
+        return 1;
+    }
+    if (lock_derive(rec.salt, entry, rec.iterations, rec.hash) != 0) {
+        fprintf(stderr, "error: cannot hash the passcode\n");
+        lock_wipe(entry, sizeof(entry));
+        lock_wipe(confirm, sizeof(confirm));
+        lock_wipe(&rec, sizeof(rec));
+        return 1;
+    }
+    if (lock_write_record(&rec) != 0) {
+        lock_wipe(entry, sizeof(entry));
+        lock_wipe(confirm, sizeof(confirm));
+        lock_wipe(&rec, sizeof(rec));
+        return 1;
+    }
+    /* Read-back: the freshly written record must verify against
+     * the code just entered, or the write did not land. */
+    int v = lock_verify_code(entry);
+    lock_wipe(entry, sizeof(entry));
+    lock_wipe(confirm, sizeof(confirm));
+    lock_wipe(&rec, sizeof(rec));
+    if (v != 1) {
+        fprintf(stderr,
+                "error: passcode record did not verify after writing\n");
+        return 1;
+    }
+    printf("passcode set\n");
+    return 0;
+}
+
+static int cmd_lock_status(void)
+{
+    lock_record_t rec;
+    int rc = lock_read_record(&rec);
+    if (rc == 1) {
+        printf("passcode: no\nlocked: no\n");
+        return 0;
+    }
+    if (rc == -1) {
+        /* Corrupt record: fail closed — report it, do not claim
+         * "no passcode". (locked: no here means no live lock
+         * session exists yet; the live locked state arrives with
+         * the P1 Genesis wiring + P3 lock client.) */
+        printf("passcode: corrupt\nlocked: no\n");
+        return 1;
+    }
+    lock_wipe(&rec, sizeof(rec));
+    printf("passcode: yes\nlocked: no\n");
+    return 0;
+}
+
+static int cmd_lock_engage(void)
+{
+    lock_record_t rec;
+    int rc = lock_read_record(&rec);
+    if (rc == 1) {
+        fprintf(stderr,
+                "error: no passcode set (run 'sevyn lock "
+                "set-passcode' first)\n");
+        return 1;
+    }
+    if (rc == -1) {
+        fprintf(stderr, "error: passcode record is unreadable\n");
+        return 1;
+    }
+    lock_wipe(&rec, sizeof(rec));
+    const char *client = lock_client_path();
+    if (access(client, X_OK) != 0) {
+        fprintf(stderr,
+                "error: lock client not available (%s --lock)\n",
+                client);
+        return 1;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        fprintf(stderr, "error: cannot spawn the lock client: %s\n",
+                strerror(errno));
+        return 1;
+    }
+    if (pid == 0) {
+        execl(client, client, "--lock", (char *)NULL);
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+        ;
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 127) {
+        fprintf(stderr,
+                "error: lock client not available (%s --lock)\n",
+                client);
+        return 1;
+    }
+    if (WIFEXITED(status))
+        return WEXITSTATUS(status) == 0 ? 0 : 1;
+    return 1;
+}
+
+static int cmd_lock_clear_passcode(void)
+{
+    const char *path = lock_record_path();
+    if (unlink(path) != 0 && errno != ENOENT) {
+        fprintf(stderr, "error: cannot delete %s: %s\n", path,
+                strerror(errno));
+        return 1;
+    }
+    printf("passcode cleared\n");
+    return 0;
+}
+
+static int cmd_lock(int argc, char **argv)
+{
+    if (argc == 2)
+        return cmd_lock_engage();
+    if (argc == 3 && strcmp(argv[2], "set-passcode") == 0)
+        return cmd_lock_set_passcode();
+    if (argc == 3 && strcmp(argv[2], "status") == 0)
+        return cmd_lock_status();
+    if (argc == 3 && strcmp(argv[2], "clear-passcode") == 0)
+        return cmd_lock_clear_passcode();
+    return usage();
+}
+
 /* onboarding — first-boot setup skip                                  */
 /* ------------------------------------------------------------------ */
 
@@ -11395,6 +11966,8 @@ static int dispatch(int argc, char **argv)
         return cmd_files(argc, argv);
     if (strcmp(argv[1], "settings") == 0)
         return cmd_settings(argc, argv);
+    if (strcmp(argv[1], "lock") == 0)
+        return cmd_lock(argc, argv);
     if (strcmp(argv[1], "onboarding") == 0)
         return cmd_onboarding(argc, argv);
     if (strcmp(argv[1], "code") == 0)
