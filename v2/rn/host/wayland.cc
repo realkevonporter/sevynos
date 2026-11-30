@@ -632,6 +632,9 @@ void Wayland::onXdgToplevelConfigure(void* data, xdg_toplevel* toplevel,
   bool maxChanged = (maximized != self->maximized_);
   bool fsChanged = (appFullscreen != self->appFullscreen_);
   bool flagChanged = maxChanged || fsChanged;
+  // Whether the window was fully windowed before this configure —
+  // read before the assignments below update the flags.
+  const bool wasWindowed = !self->maximized_ && !self->appFullscreen_;
   if (maxChanged)
     self->maximized_ = maximized;
   if (fsChanged)
@@ -644,7 +647,15 @@ void Wayland::onXdgToplevelConfigure(void* data, xdg_toplevel* toplevel,
   // so the compositor gets a second, definitely-armed chance to
   // reposition the window.
   if (flagChanged) {
-    if ((maxChanged && maximized) || (fsChanged && appFullscreen)) {
+    // Save the pre-transition size only when entering the FIRST
+    // expanded state — i.e. the window was fully windowed before
+    // this configure. Entering fullscreen from maximized (or arming
+    // maximized under a fullscreen window) must not overwrite the
+    // pre-maximize size, or the later unmaximize "restores" to the
+    // maximized size and the window never comes back windowed
+    // (genesis-check §1i restore-after-fullscreen).
+    if (((maxChanged && maximized) || (fsChanged && appFullscreen)) &&
+        wasWindowed) {
       self->savedWidth_ = self->width_;
       self->savedHeight_ = self->height_;
     }
