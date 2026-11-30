@@ -231,7 +231,7 @@ async function main() {
       "-initrd",
       join(OUT, "initramfs.cpio.gz"),
       "-append",
-      "console=ttyS0",
+      "console=ttyS0 sevyn.onboarding=0",
       "-display",
       "none",
       // No emulated VGA: q35 defaults to a VGA adapter (720x400 text

@@ -1315,6 +1315,103 @@ def main():
     check("settings get: hand-edited invalid style repairs to default",
           r.stdout.strip() == "wallpaperStyle=default", r.stdout + r.stderr)
 
+    # --- settings: onboarding keys (first-boot setup) ---
+    # The nine-key store: every new key round-trips, an invalid
+    # value is refused (exit 1, file untouched), and a set writes
+    # one complete valid JSON file (atomic temp+rename — no .tmp
+    # left behind, no torn half).
+    onboarding_cases = [
+        ("onboardingCompleted", "1", "0"),
+        ("onboardingStep", "4", "0"),
+        ("language", "en-US", "en"),
+        ("region", "GB", "US"),
+        ("timezone", "Europe/London", "UTC"),
+        ("sevynIdHandle", "kevon@sevynid.com", ""),
+        ("mode", "light", "dark"),
+    ]
+    for key, good, default in onboarding_cases:
+        r = run_cli(binary, ["settings", "get", key], settings_env)
+        check(f"settings get: fresh default {key} is {default or '(empty)'}",
+              r.returncode == 0
+              and r.stdout.strip() == f"{key}={default}",
+              r.stdout + r.stderr)
+        r = run_cli(binary, ["settings", "set", key, good], settings_env)
+        check(f"settings set: {key}={good} exits 0",
+              r.returncode == 0, r.stdout + r.stderr)
+        r = run_cli(binary, ["settings", "get", key], settings_env)
+        check(f"settings get: {key}={good} survives a read-back",
+              r.returncode == 0
+              and r.stdout.strip() == f"{key}={good}",
+              r.stdout + r.stderr)
+    # Invalid values are refused and leave the stored value alone.
+    invalid_cases = [
+        ("onboardingCompleted", "2"),
+        ("onboardingStep", "10"),
+        ("language", "english"),
+        ("region", "usa"),
+        ("timezone", "New York"),
+        ("sevynIdHandle", 'a"b'),
+        ("mode", "blue"),
+    ]
+    for key, bad in invalid_cases:
+        before = Path(settings_path).read_text()
+        r = run_cli(binary, ["settings", "set", key, bad], settings_env)
+        check(f"settings set: {key}={bad} exits 1", r.returncode == 1)
+        check(f"settings set: refused {key} leaves the file alone",
+              Path(settings_path).read_text() == before)
+    # The file on disk is one complete valid JSON object with all
+    # nine keys, and no temp file survives the write.
+    stored = json.loads(Path(settings_path).read_text())
+    check("settings file: valid JSON with all nine keys",
+          set(stored) == {"wallpaperStyle", "wallpaperColor",
+                          "onboardingCompleted", "onboardingStep",
+                          "language", "region", "timezone",
+                          "sevynIdHandle", "mode"},
+          str(sorted(stored)))
+    check("settings file: no .tmp left behind",
+          not Path(settings_path + ".tmp").exists())
+    # A hand-edited file with only the onboarding flag reads back
+    # with defaults for everything else (the test-image seed shape).
+    Path(settings_path).write_text('{"onboardingCompleted": "1"}\n')
+    r = run_cli(binary, ["settings", "get", "onboardingCompleted"],
+                settings_env)
+    check("settings get: seeded flag reads back as 1",
+          r.stdout.strip() == "onboardingCompleted=1",
+          r.stdout + r.stderr)
+    r = run_cli(binary, ["settings", "get", "language"], settings_env)
+    check("settings get: seeded file defaults language to en",
+          r.stdout.strip() == "language=en", r.stdout + r.stderr)
+
+    # --- onboarding skip verb ---
+    # `sevyn onboarding skip` reads the kernel cmdline (SEVYN_CMDLINE_PATH
+    # overrides it off-device, same pattern as SEVYN_SETTINGS_PATH):
+    # skip=1 only for a whole `sevyn.onboarding=0` token.
+    cmdline_path = str(tmp / "cmdline")
+    cmdline_env = {"SEVYN_CMDLINE_PATH": cmdline_path}
+    Path(cmdline_path).write_text(
+        "console=ttyS0 sevyn.slot=A sevyn.onboarding=0\n")
+    r = run_cli(binary, ["onboarding", "skip"], cmdline_env)
+    check("onboarding skip: flag on the cmdline prints skip=1",
+          r.returncode == 0 and r.stdout.strip() == "skip=1",
+          r.stdout + r.stderr)
+    Path(cmdline_path).write_text("console=ttyS0 sevyn.slot=A\n")
+    r = run_cli(binary, ["onboarding", "skip"], cmdline_env)
+    check("onboarding skip: no flag prints skip=0",
+          r.returncode == 0 and r.stdout.strip() == "skip=0",
+          r.stdout + r.stderr)
+    Path(cmdline_path).write_text(
+        "console=ttyS0 xsevyn.onboarding=0\n")
+    r = run_cli(binary, ["onboarding", "skip"], cmdline_env)
+    check("onboarding skip: xsevyn.onboarding=0 is not a token",
+          r.stdout.strip() == "skip=0", r.stdout + r.stderr)
+    Path(cmdline_path).write_text(
+        "console=ttyS0 sevyn.onboarding=01\n")
+    r = run_cli(binary, ["onboarding", "skip"], cmdline_env)
+    check("onboarding skip: sevyn.onboarding=01 is not a token",
+          r.stdout.strip() == "skip=0", r.stdout + r.stderr)
+    r = run_cli(binary, ["onboarding", "frobnicate"], cmdline_env)
+    check("onboarding: unknown subcommand exits 1", r.returncode == 1)
+
     # --- browser multi-tab (bug 4) ---
     # One --app instance per tab: `browser open-tab` launches a
     # fresh Chromium on the next free slot (base port + slot, own

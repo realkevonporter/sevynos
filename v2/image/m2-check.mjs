@@ -268,7 +268,7 @@ async function main() {
       "-initrd",
       join(OUT, "initramfs.cpio.gz"),
       "-append",
-      "console=ttyS0",
+      "console=ttyS0 sevyn.onboarding=0",
       "-display",
       "none",
       "-vga",
