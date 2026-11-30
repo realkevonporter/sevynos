@@ -15,6 +15,7 @@ const {
   _parseEmbedded,
   _visibleRect,
   _normalizeUrl,
+  _urlsEqual,
 } = require("../webview");
 
 const { createElement: h } = React;
@@ -2433,6 +2434,21 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         this.tabs = [{ id, title, url }];
         return "0\nopened: " + url + "\ntab: " + id + "\t" + title + "\t" + url + "\n";
       }
+      if (verb === "open-tab") {
+        // Multi-tab: a new tab ADDS to the list (the old tabs
+        // survive — the whole point of the feature).
+        const url = parts[3];
+        const id = "TAB" + String(this.nextTab++).padStart(4, "0");
+        const title = "Title for " + url;
+        this.tabs.push({ id, title, url });
+        return "0\nopened: " + url + "\ntab: " + id + "\t" + title + "\t" + url + "\n";
+      }
+      if (verb === "activate") {
+        const id = parts[3];
+        if (!this.tabs.some((t) => t.id === id))
+          return "1\nerror: no such tab " + id + "\n";
+        return "0\nactivated: " + id + "\n";
+      }
       if (verb === "tabs") {
         let out = "0\n";
         for (const t of this.tabs)
@@ -2469,6 +2485,13 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   assert.equal(_normalizeUrl("https://example.com/"), "https://example.com/");
   assert.equal(_normalizeUrl(""), "");
   assert.equal(_normalizeUrl("  "), "");
+  // urlsEqual: the CLI's browser_url_equal in JS (trailing slash +
+  // www. tolerance, about:blank == chrome://newtab/).
+  assert.equal(_urlsEqual("https://example.com", "https://example.com/"), true);
+  assert.equal(_urlsEqual("https://www.example.com/", "https://example.com"), true);
+  assert.equal(_urlsEqual("about:blank", "chrome://newtab/"), true);
+  assert.equal(_urlsEqual("https://example.com/", "https://example.org/"), false);
+  assert.equal(_urlsEqual("https://example.com/a", "https://example.com/b"), false);
   assert.deepEqual(_parseTabs("TAB AAA\tExample\thttps://example.com/\n"), [
     { id: "AAA", title: "Example", url: "https://example.com/" },
   ]);
@@ -2611,9 +2634,10 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const navStates = [];
   const embedStates = [];
   const ref = React.createRef();
-  const webviewEl = (source) =>
+  const webviewEl = (source, tabId) =>
     h(WebView, {
       source,
+      tabId: tabId || null,
       style: { flex: 1 },
       onNavigationStateChange: (s) => navStates.push(Object.assign({}, s)),
       onEmbedStateChange: (s) => embedStates.push(Object.assign({}, s)),
@@ -2770,6 +2794,63 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   }
   passed++;
   console.log("ok - WebView: goBack/goForward/reload shape the CLI calls");
+
+  // Tab switch via the tabId prop: the component ADOPTS the tab
+  // (no `browser open` call — the Browser already opened it), the
+  // history resets to the new tab, and switching back adopts the
+  // old tab the same way. The reload shape above is unchanged.
+  const idOrg = navStates[navStates.length - 1].tabId;
+  const openTabOut = webviewCli.handle("sevyn browser open-tab https://example.net");
+  const idNet = _parseTabLine(openTabOut).id;
+  assert.ok(idNet && idNet !== idOrg, "open-tab made a second tab");
+  const execsBeforeSwitch = execLines().length;
+  renderer.update(webviewEl({ uri: "https://example.net" }, idNet));
+  await sleep(50);
+  {
+    const fresh = execLines().slice(execsBeforeSwitch);
+    assert.ok(
+      !fresh.some((l) => l.indexOf("sevyn browser open ") === 5),
+      "adopt issues no browser open: " + fresh.join(" | "),
+    );
+    assert.ok(
+      fresh.some((l) => l === "EXEC sevyn browser tabs"),
+      "adopt reads the tab list to confirm the switch",
+    );
+    assert.ok(
+      fresh.some((l) => l === "EXEC sevyn browser embed-app shell 0 0 800 500"),
+      "adopt re-embeds the new tab: " + fresh.join(" | "),
+    );
+    const lastNav = navStates[navStates.length - 1];
+    assert.equal(lastNav.url, "https://example.net", "adopted the new tab");
+    assert.equal(lastNav.tabId, idNet);
+    assert.equal(lastNav.loading, false);
+    assert.equal(lastNav.canGoBack, false, "history resets on a tab switch");
+    assert.equal(lastNav.canGoForward, false);
+    assert.equal(await ref.current.goBack(), false, "no back history after a switch");
+  }
+  // Switch back: the old tab adopts the same way, with its own
+  // reset history.
+  const execsBeforeBack = execLines().length;
+  renderer.update(webviewEl({ uri: "https://example.org" }, idOrg));
+  await sleep(50);
+  {
+    const fresh = execLines().slice(execsBeforeBack);
+    assert.ok(
+      !fresh.some((l) => l.indexOf("sevyn browser open ") === 5),
+      "adopt back issues no browser open: " + fresh.join(" | "),
+    );
+    const lastNav = navStates[navStates.length - 1];
+    assert.equal(lastNav.url, "https://example.org", "adopted the old tab back");
+    assert.equal(lastNav.tabId, idOrg);
+    assert.equal(lastNav.canGoBack, false, "history resets on the way back too");
+    assert.equal(
+      await ref.current.goBack(),
+      false,
+      "no back history after switching back",
+    );
+  }
+  passed++;
+  console.log("ok - WebView: tabId switch adopts without a browser open, history resets");
 
   // Unmount releases the adoption (never `browser quit`).
   const execsBeforeUnmount = execLines().length;

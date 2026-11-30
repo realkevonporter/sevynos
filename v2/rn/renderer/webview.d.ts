@@ -37,6 +37,11 @@ export interface WebViewEmbedState {
 
 export interface WebViewProps {
   source?: WebViewSource | null;
+  // The tab this component shows (the Browser's active tab id, or
+  // null when the app drives the WebView without tabs). A change to
+  // a different tab is an ADOPT (the tab already exists); the same
+  // tab with a new source URI is a NAVIGATION.
+  tabId?: string | null;
   onNavigationStateChange?: (state: WebViewNavigationState) => void;
   onEmbedStateChange?: (state: WebViewEmbedState) => void;
   style?: any;

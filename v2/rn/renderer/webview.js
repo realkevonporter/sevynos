@@ -3,15 +3,27 @@
 // embed (the Browser app's Stage 5 machinery, generalized for
 // third-party .sevyn apps).
 //
-// One shared Chromium instance system-wide, one tab, one adopted
-// surface; last-embed-wins (the `browser open` single-tab contract +
-// the host's already-adopted move+resize recovery). The WebView NEVER
-// calls `browser quit` — that kills the shared Chromium for every
-// app; on unmount it calls `browser release-app` instead. Navigation
-// is the existing CLI surface: back/forward are `browser open` of the
-// neighbouring URL, reload closes the tab first (open is idempotent
-// for the same URL, so a plain open cannot reload). No new CDP verbs
-// in v1; a WebSocket Page.navigate stays the named follow-up.
+// One Chromium instance PER TAB (multi-tab, 2026-11-29): each tab is
+// its own --app instance on its own CDP port with its own profile
+// dir, and the Browser adopts the active tab's instance — a tab is
+// not a PUT /json/new target (that opens a new top-level normal
+// Chrome window, not a tab in the --app window). This component
+// shows the ACTIVE tab (the `tabId` prop); multi-tab state lives in
+// the Browser, which opens/activates/closes tabs through the CLI
+// and passes the active tab's id + URL down here. A tab switch is
+// an ADOPT (no `browser open` call — the CLI already did the work),
+// a same-tab source change is a NAVIGATION (the existing ensurePage
+// → `browser open`). The WebView NEVER calls `browser quit` — that
+// kills every tab's instance for every app; on unmount it calls
+// `browser release-app` instead. Navigation is the existing CLI
+// surface: back/forward are `browser open` of the neighbouring URL,
+// reload closes the tab first (open is idempotent for the same URL,
+// so a plain open cannot reload). No new CDP verbs in v1; a
+// WebSocket Page.navigate stays the named follow-up. History is
+// per-tab and resets on a tab switch (the v1 limitation: the
+// component keeps one history stack, and a switch starts it over
+// at the new tab's page — the back-history for a tab that is still
+// starting may include the previous tab's URLs until it settles).
 //
 // Adoption is NOT assumed: the embed can fail (no compositor under
 // Weston: "compositor unavailable"; on-device app-path adoption is
@@ -81,6 +93,11 @@ function runCli(cmdline) {
 function normalizeUrl(raw) {
   const url = typeof raw === "string" ? raw.trim() : "";
   if (url === "") return "";
+  // about:blank is a real scheme, not a bare host — keep it
+  // literal (the CLI's normalize_url has the same guard). Mangling
+  // it to https://about:blank breaks the adopt check: a blank tab
+  // reports chrome://newtab/, which only matches the literal.
+  if (url === "about:blank") return url;
   if (url.indexOf("://") >= 0) return url;
   return "https://" + url;
 }
@@ -134,6 +151,30 @@ function findById(tabs, id) {
   return null;
 }
 
+// URL equality for the adopt check — mirrors the CLI's
+// browser_url_equal (sevyn.c): a trailing slash and a leading
+// "www." are ignored on either side, and about:blank is the same
+// blank page as chrome://newtab/ (a blank tab reports the latter).
+function urlsEqual(a, b) {
+  if (a === b) return true;
+  if (
+    (a === "about:blank" && b === "chrome://newtab/") ||
+    (a === "chrome://newtab/" && b === "about:blank")
+  )
+    return true;
+  function canon(u) {
+    let s = u;
+    if (s.length > 0 && s[s.length - 1] === "/") s = s.slice(0, -1);
+    const i = s.indexOf("://");
+    if (i < 0) return s;
+    const scheme = s.slice(0, i + 3);
+    let rest = s.slice(i + 3);
+    if (rest.indexOf("www.") === 0) rest = rest.slice(4);
+    return scheme + rest;
+  }
+  return canon(a) === canon(b);
+}
+
 // Visible portion of a box inside the window: intersect with the
 // window bounds. Null when nothing is visible — the caller releases
 // the adoption then, instead of embedding an empty rect.
@@ -153,6 +194,12 @@ function rectKey(rect) {
 function WebViewInner(props, ref) {
   const source = props.source || null;
   const uri = source && typeof source.uri === "string" ? source.uri : "";
+  // The tab this component shows (the Browser's active tab id, or
+  // null when the app drives the WebView without tabs). A change to
+  // a different tab is an ADOPT (the tab already exists — the
+  // Browser opened/activated it); the same tab with a new URI is a
+  // NAVIGATION. See the source-change effect below.
+  const tabId = typeof props.tabId === "string" ? props.tabId : null;
   const style = props.style || {};
   const onNavigationStateChange = props.onNavigationStateChange;
   const onEmbedStateChange = props.onEmbedStateChange;
@@ -371,6 +418,26 @@ function WebViewInner(props, ref) {
     return attempt(1, byUrl, seen);
   }
 
+  // Presence-based settle poll for an ADOPT (adoptTab below): the
+  // tab only has to EXIST in `browser tabs` — a blank tab never
+  // gets a title, so the title wait in settlePoll would run the
+  // whole 10 s bound and never settle. Same bound, same sequence
+  // guard; returns the tab when it appears, null when it never
+  // does within the bound.
+  function settlePollById(matchId, seq) {
+    function attempt(i) {
+      if (!session.mounted || seq !== session.seq) return Promise.resolve(null);
+      if (i >= SETTLE_ATTEMPTS) return Promise.resolve(null);
+      return sleep(SETTLE_STEP_MS).then(function () {
+        if (!session.mounted || seq !== session.seq) return null;
+        const match = settleOnce("", matchId);
+        if (match) return match;
+        return attempt(i + 1);
+      });
+    }
+    return attempt(1);
+  }
+
   // Record a settled tab: track it, push it onto the component-side
   // history for a fresh navigation, report the loaded state, and
   // embed the rect now that Chromium has mapped.
@@ -466,6 +533,86 @@ function WebViewInner(props, ref) {
     });
   }
 
+  // Record an adopted tab: track it, reset the component-side
+  // history to this tab's page (a switch starts the history over
+  // — the v1 limitation), report the loaded state, and embed the
+  // rect now that the tab is settled. The history uses the tab's
+  // REAL url (chrome://newtab/ for a blank tab), not the source
+  // URI the Browser passed (about:blank) — back/forward/reload
+  // must drive the page the tab actually shows.
+  function finishAdopt(tab) {
+    session.tabId = tab.id;
+    session.tabUrl = tab.url;
+    session.history = [tab.url];
+    session.index = 0;
+    reportNav({
+      url: tab.url,
+      title: tab.title,
+      canGoBack: false,
+      canGoForward: false,
+      loading: false,
+      tabId: tab.id,
+      error: null,
+    });
+    syncEmbed();
+  }
+
+  // Adopt an existing tab (a tab switch, or the "+" new tab): the
+  // Browser already opened/activated it through the CLI, so there
+  // is NO `browser open` call here — the tab is settled by its CDP
+  // id and embedded. Settles on PRESENCE, not title: a blank tab
+  // never gets a title, and the title wait would burn the whole
+  // bound. The history resets to this tab (see finishAdopt).
+  function adoptTab(id, url) {
+    const seq = ++session.seq;
+    // Track the tab before the settle, so a render in between
+    // cannot embed a stale one.
+    session.tabId = id;
+    session.tabUrl = url;
+    session.history = [url];
+    session.index = 0;
+    // The old adoption references the previous tab's instance:
+    // drop it so syncEmbed re-issues the embed for this tab even
+    // when the rect is unchanged (the host adopts the new pid on
+    // the embed-app call — a same-rect adopt is still a new
+    // adoption).
+    session.embedded = false;
+    session.lastEmbeddedRect = null;
+    reportNav({
+      url: url,
+      title: "",
+      canGoBack: false,
+      canGoForward: false,
+      loading: true,
+      tabId: id,
+      error: null,
+    });
+    const first = settleOnce(url, id);
+    if (first) {
+      finishAdopt(first);
+      return Promise.resolve(first);
+    }
+    return settlePollById(id, seq).then(function (tab) {
+      if (!session.mounted || seq !== session.seq) return null;
+      if (!tab) {
+        // The tab never appeared within the bound — no embed; the
+        // placeholder stays (the Browser app's behaviour).
+        reportNav({
+          url: url,
+          title: "",
+          canGoBack: false,
+          canGoForward: false,
+          loading: false,
+          tabId: session.tabId,
+          error: null,
+        });
+        return null;
+      }
+      finishAdopt(tab);
+      return tab;
+    });
+  }
+
   React.useImperativeHandle(ref, function () {
     return {
       goBack: function () {
@@ -530,18 +677,54 @@ function WebViewInner(props, ref) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Source change: open the new URL (a fresh history entry).
+  // Source change: adopt a switched-to tab, or navigate the active
+  // tab to a new URL (a fresh history entry).
+  //
+  // The tabId prop is what distinguishes the two. When it names a
+  // DIFFERENT tab than the session holds, the Browser has switched
+  // tabs (activate / "+" new tab) — but the source URI alone does
+  // not say whether that tab's page IS the source (adopt) or the
+  // source is a new URL for it (navigate, e.g. a go() right after
+  // mount, when the session is still empty): the tab list is the
+  // arbiter — a tab whose listed URL matches the source is
+  // adopted, anything else is a navigation through ensurePage.
+  // When the tabId is the SAME tab and the URL already settled,
+  // the prop only caught up after handleNav (setActiveId) — do
+  // nothing, or the navigation would run twice. A null/empty
+  // source (no tabs left) clears the session so syncEmbed no-ops
+  // instead of embedding a dead tab.
   React.useEffect(
     function () {
       if (!permitted) return undefined;
-      if (uri === "") return undefined;
+      if (uri === "") {
+        if (session.tabId !== null) {
+          releaseEmbed();
+          session.tabId = null;
+          session.tabUrl = "";
+          session.history = [];
+          session.index = -1;
+        }
+        return undefined;
+      }
       const url = normalizeUrl(uri);
       if (url === "") return undefined;
+      if (tabId && tabId === session.tabId && urlsEqual(session.tabUrl, url)) {
+        return undefined;
+      }
+      if (tabId && tabId !== session.tabId) {
+        const res = runCli("sevyn browser tabs");
+        const tabs = res.code === 0 ? parseTabs(res.out) : [];
+        const tab = findById(tabs, tabId);
+        if (tab && urlsEqual(tab.url, url)) {
+          adoptTab(tabId, tab.url);
+          return undefined;
+        }
+      }
       ensurePage(url, true);
       return undefined;
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [uri, permitted],
+    [uri, permitted, tabId],
   );
 
   // Re-report the rect after every render: layout can move the view
@@ -612,5 +795,6 @@ module.exports = {
   _parseEmbedded: parseEmbedded,
   _visibleRect: visibleRect,
   _normalizeUrl: normalizeUrl,
+  _urlsEqual: urlsEqual,
   _settleAttempts: SETTLE_ATTEMPTS,
 };

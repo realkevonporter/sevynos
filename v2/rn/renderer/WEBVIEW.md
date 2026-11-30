@@ -44,6 +44,16 @@ export function Help(): React.ReactElement {
 - `source={{ uri }}` — the URL to open. Changing it navigates (a
   fresh history entry). A bare host (`example.com`) is normalized to
   `https://example.com`, the same way the Browser app normalizes.
+  `about:blank` stays literal (it is a real scheme, not a bare
+  host — the CLI's `normalize_url` has the same guard).
+- `tabId` (optional) — the CDP tab id the WebView should show.
+  When the prop changes to a different non-null id, the component
+  ADOPTS that tab instead of navigating: it reads `browser tabs`,
+  settles the tab by id (presence, not title — a blank tab never
+  titles), resets its history to the tab's real URL, and re-embeds
+  — no `browser open` call, so the current tab is never replaced.
+  The Browser app passes the active tab's id; a plain WebView
+  caller omits it and gets navigation-only behaviour.
 - `onNavigationStateChange(state)` — `{ url, title, canGoBack,
 canGoForward, loading }`, plus two extensions: `tabId` (the CDP
   tab id of the settled tab, null before the first settle — the
@@ -114,13 +124,30 @@ same URL) and then opens it. No new CDP verbs in v1; a WebSocket
 `Page.navigate` is the named follow-up for instant navigation (the
 CLI speaks CDP over HTTP only).
 
+Switching tabs is the adopt path above (the `tabId` prop): the
+component decides adopt vs navigation from the tab list, not from
+the prop alone — on a tabId change it queries `browser tabs`, and
+adopts only a tab whose listed URL matches the source (trailing
+slash / `www.` tolerance, `about:blank` == `chrome://newtab/`,
+mirroring the CLI's `browser_url_equal`); anything else is a
+navigation (this covers `go()` right after mount, when the session
+is still empty). A same-tabId + already-settled-URL re-run is a
+no-op, so a navigation never runs twice. Adopt resets the embed
+tracking, so the component re-issues `embed-app` for the new tab's
+instance even when the rect is unchanged.
+
 ## v1 constraints (read before you ship on this)
 
-- **One shared Chromium, one tab, last-embed-wins.** The whole
-  system shares one Chromium instance and one tab (the `browser
-open` single-tab contract + the host's already-adopted
-  move+resize recovery). Two WebViews in two apps fight over the
-  same surface; the last embed wins.
+- **One Chromium --app instance per tab (multi-tab, 2026-11-29).**
+  The old "one shared Chromium, one tab" constraint is gone: each
+  tab is its own `chromium --app=<url>` process (one CDP port +
+  profile dir per tab — `PUT /json/new` opens a new top-level
+  normal Chrome window, not a tab in the `--app` window, so a
+  PUT-based tab design is impossible; probed 2026-11-29, see the
+  Browser app's `browser open-tab` verb). The WebView shows the
+  ACTIVE tab; multi-tab state (which tabs exist, which is active)
+  lives in the Browser app, not here. Two WebViews in two apps
+  still fight over the same surface; the last embed wins.
 - **Never `browser quit`.** The WebView never kills Chromium — that
   would kill the shared instance for every app. Unmount releases
   the adoption; the page becomes a standalone Chromium window
@@ -155,6 +182,18 @@ WebView measures its own rect. The active tab's title still shows
 above the WebView while the page is not adopted (it was covered by
 Chromium once adopted, so it hides then and the WebView grows into
 the freed space).
+
+Multi-tab (2026-11-29, bug 4): "+" is a real new tab — `browser
+open-tab about:blank`, which launches a fresh --app instance and
+makes it active; the Browser passes its id as the WebView's
+`tabId`, so the WebView adopts it without a `browser open` call
+and the current tab is never replaced. Switching a tab activates
+that tab's instance through the CLI (`browser activate <id>`) and
+adopts it the same way; closing a tab stops only its instance
+(`browser close <id>`) and the app activates a neighbour. V1 wart:
+if a new tab is still starting when "+" is tapped and its id is
+unknown, the back-history for that tab may include the previous
+tab's URLs until first settled.
 
 ## CI gap (known, not this component's job)
 

@@ -1315,6 +1315,331 @@ def main():
     check("settings get: hand-edited invalid style repairs to default",
           r.stdout.strip() == "wallpaperStyle=default", r.stdout + r.stderr)
 
+    # --- browser multi-tab (bug 4) ---
+    # One --app instance per tab: `browser open-tab` launches a
+    # fresh Chromium on the next free slot (base port + slot, own
+    # profile dir) and makes it active; `browser open` navigates
+    # the active instance only; `browser activate` / `close` act
+    # on the owning instance. A separate base port keeps this
+    # section off the harness fake CDP server (which answers on
+    # the base port and is not a Chromium instance). The tab fake
+    # serves CDP on the --remote-debugging-port from its argv,
+    # with the --app URL as its only page tab; its tab id is
+    # derived from the port, so a tab keeps its id across a warm
+    # open (relaunch) of its instance. about:blank reports as
+    # chrome://newtab/ with the "New Tab" title — real Chromium
+    # does — which is what the CLI's blank equivalence matches.
+    tab_fake = tmp / "fake-chromium-tab.py"
+    tab_fake.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys, threading, time\n"
+        "from http.server import BaseHTTPRequestHandler, "
+        "ThreadingHTTPServer\n"
+        "port = None\n"
+        "url = 'about:blank'\n"
+        "for a in sys.argv[1:]:\n"
+        "    if a.startswith('--remote-debugging-port='):\n"
+        "        port = int(a.split('=', 1)[1])\n"
+        "    elif a.startswith('--app='):\n"
+        "        url = a[6:]\n"
+        "log = os.environ.get('FAKE_ARGV_LOG', '')\n"
+        "if log:\n"
+        "    with open(log, 'a') as f:\n"
+        "        f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        "if port is None:\n"
+        "    sys.exit(2)\n"
+        "tab_id = '%032X' % port\n"
+        "# Chromium canonicalizes a bare-host URL (a trailing slash),\n"
+        "# so the fake does too — the CLI's tab lookup relies on it.\n"
+        "from urllib.parse import urlparse as _up\n"
+        "_p = _up(url)\n"
+        "tab_url = url\n"
+        "if _p.scheme in ('http', 'https') and _p.netloc and not _p.path:\n"
+        "    tab_url = url + '/'\n"
+        "if url == 'about:blank':\n"
+        "    tab_url = 'chrome://newtab/'\n"
+        "tab_title = 'New Tab' if url == 'about:blank' else url\n"
+        "class H(BaseHTTPRequestHandler):\n"
+        "    protocol_version = 'HTTP/1.0'\n"
+        "    def log_message(self, *a): pass\n"
+        "    def _j(self, code, obj):\n"
+        "        body = json.dumps(obj).encode()\n"
+        "        self.send_response(code)\n"
+        "        self.send_header('Content-Type', 'application/json')\n"
+        "        self.send_header('Content-Length', str(len(body)))\n"
+        "        self.end_headers()\n"
+        "        self.wfile.write(body)\n"
+        "    def do_GET(self):\n"
+        "        if self.path == '/json/version':\n"
+        "            self._j(200, {'Browser': 'Chrome/159.0.8150.0'})\n"
+        "        elif self.path == '/json/list':\n"
+        "            self._j(200, [{'id': tab_id, 'title': tab_title,\n"
+        "                           'type': 'page', 'url': tab_url,\n"
+        "                           'webSocketDebuggerUrl': ''}])\n"
+        "        elif (self.path.startswith('/json/activate/') or\n"
+        "              self.path.startswith('/json/close/')):\n"
+        "            self._j(200, {'id': tab_id})\n"
+        "        else:\n"
+        "            self.send_response(404); self.end_headers()\n"
+        "srv = ThreadingHTTPServer(('127.0.0.1', port), H)\n"
+        "threading.Thread(target=srv.serve_forever, daemon=True).start()\n"
+        "import subprocess\n"
+        "# A renderer-like child: real Chromium's children inherit\n"
+        "# --remote-debugging-port= and --user-data-dir= in their\n"
+        "# cmdlines (no --app=). The scan must count the instance\n"
+        "# once, not once per child — M5 on #225 listed one tab\n"
+        "# 4 times. Like a real child it exits when its parent\n"
+        "# dies (reparented to pid 1), so a stop never leaves it\n"
+        "# holding the port.\n"
+        "_profile = ''\n"
+        "for _a in sys.argv[1:]:\n"
+        "    if _a.startswith('--user-data-dir='):\n"
+        "        _profile = _a.split('=', 1)[1]\n"
+        "subprocess.Popen([sys.executable, '-c',\n"
+        "                  'import os, time; [time.sleep(0.2) for _ in '\n"
+        "                  'range(300) if os.getppid() != 1]',\n"
+        "                  '--type=renderer',\n"
+        "                  '--remote-debugging-port=%d' % port,\n"
+        "                  '--user-data-dir=' + _profile])\n"
+        "while True:\n"
+        "    time.sleep(3600)\n")
+    os.chmod(tab_fake, 0o755)
+    mt_port = free_port()
+    mt_state = tmp / "mt-chromium.state"
+    mt_argv_log = tmp / "mt-argv.log"
+    mt_runtime = FakeRuntime(str(tmp / "mt-runtime.sock"))
+    mt_runtime.start()
+    mt_env = {"SEVYN_CDP_PORT": str(mt_port),
+              "SEVYN_CHROMIUM_BIN": str(tab_fake),
+              "SEVYN_CHROMIUM_STATE": str(mt_state),
+              "SEVYN_CDP_WAIT_S": "6",
+              "FAKE_ARGV_LOG": str(mt_argv_log),
+              "SEVYN_RUNTIME_SOCK": str(tmp / "mt-runtime.sock")}
+    mt_pids = []
+
+    def mt_state_pid():
+        try:
+            for line in mt_state.read_text().splitlines():
+                if line.startswith("pid="):
+                    return int(line[4:])
+        except (FileNotFoundError, ValueError):
+            return None
+        return None
+
+    def mt_tabs():
+        r = run_cli(binary, ["browser", "tabs"], mt_env)
+        if r.returncode != 0:
+            return [], r
+        out = []
+        for line in r.stdout.splitlines():
+            if line.startswith("TAB "):
+                parts = line[4:].split("\t")
+                if len(parts) == 3:
+                    out.append(tuple(parts))
+        return out, r
+
+    def mt_tab_id(stdout):
+        lines = [l for l in stdout.splitlines() if l.startswith("tab: ")]
+        if not lines:
+            return None
+        return lines[0][5:].split("\t")[0]
+
+    try:
+        # open-tab #1: a fresh instance on slot 0, active.
+        r = run_cli(binary, ["browser", "open-tab", "https://example.com"],
+                    mt_env)
+        check("multi-tab: open-tab exits 0 + prints opened",
+              r.returncode == 0 and
+              "opened: https://example.com" in r.stdout,
+              r.stdout + r.stderr)
+        id1 = mt_tab_id(r.stdout)
+        check("multi-tab: open-tab prints the tab line",
+              id1 is not None and "https://example.com/" in r.stdout,
+              r.stdout)
+        pid1 = mt_state_pid()
+        if pid1:
+            mt_pids.append(pid1)
+        check("multi-tab: open-tab records a live state pid",
+              pid1 is not None and not _pid_gone(pid1), f"pid={pid1}")
+        argv = _wait_for_argv(mt_argv_log)
+        check("multi-tab: tab 1 launched on the base port + shared profile",
+              any(f"--remote-debugging-port={mt_port}" in a and
+                  '"--user-data-dir=/tmp/chromium-profile"' in a
+                  for a in argv),
+              str(argv))
+        tabs, _ = mt_tabs()
+        check("multi-tab: one tab after the first open-tab",
+              len(tabs) == 1 and tabs[0][0] == id1, str(tabs))
+
+        # open-tab #2: a second instance on slot 1; tab 1 survives.
+        r = run_cli(binary, ["browser", "open-tab", "https://example.org"],
+                    mt_env)
+        check("multi-tab: second open-tab exits 0 + prints opened",
+              r.returncode == 0 and
+              "opened: https://example.org" in r.stdout,
+              r.stdout + r.stderr)
+        id2 = mt_tab_id(r.stdout)
+        check("multi-tab: second tab has a different id",
+              id2 is not None and id2 != id1, r.stdout)
+        pid2 = mt_state_pid()
+        if pid2:
+            mt_pids.append(pid2)
+        check("multi-tab: second open-tab becomes active (new state pid)",
+              pid2 is not None and pid2 != pid1, f"pid1={pid1} pid2={pid2}")
+        check("multi-tab: first instance still alive after open-tab",
+              pid1 is not None and not _pid_gone(pid1), f"pid1={pid1}")
+        argv = _wait_for_argv(mt_argv_log)
+        check("multi-tab: tab 2 launched on base+1 + its own profile",
+              any(f"--remote-debugging-port={mt_port + 1}" in a and
+                  '"--user-data-dir=/tmp/chromium-profile-tab1"' in a
+                  for a in argv),
+              str(argv))
+        tabs, _ = mt_tabs()
+        check("multi-tab: tabs lists both, in slot order",
+              len(tabs) == 2 and tabs[0][0] == id1 and tabs[1][0] == id2,
+              str(tabs))
+        r = run_cli(binary, ["browser", "status"], mt_env)
+        check("multi-tab: status aggregates both tabs",
+              r.returncode == 0 and "running: yes" in r.stdout and
+              "tabs: 2" in r.stdout and
+              "version: Chrome/159.0.8150.0" in r.stdout,
+              r.stdout + r.stderr)
+
+        # Warm `browser open` navigates the ACTIVE instance only.
+        n_argv = len(_wait_for_argv(mt_argv_log))
+        r = run_cli(binary, ["browser", "open", "https://example.net"],
+                    mt_env)
+        check("multi-tab: warm open prints opened + the active tab",
+              r.returncode == 0 and
+              "opened: https://example.net" in r.stdout and
+              mt_tab_id(r.stdout) == id2, r.stdout + r.stderr)
+        pid2b = mt_state_pid()
+        if pid2b:
+            mt_pids.append(pid2b)
+        check("multi-tab: warm open relaunched the active instance",
+              pid2b is not None and pid2b != pid2, f"pid2={pid2} pid2b={pid2b}")
+        check("multi-tab: warm open leaves the other instance alive",
+              pid1 is not None and not _pid_gone(pid1), f"pid1={pid1}")
+        check("multi-tab: warm open relaunched on the same slot",
+              len(_wait_for_argv(mt_argv_log)) == n_argv + 1 and
+              any(f"--remote-debugging-port={mt_port + 1}" in a and
+                  '"--user-data-dir=/tmp/chromium-profile-tab1"' in a
+                  for a in _wait_for_argv(mt_argv_log)),
+              str(_wait_for_argv(mt_argv_log)))
+        tabs, _ = mt_tabs()
+        check("multi-tab: warm open keeps both tabs (other untouched)",
+              len(tabs) == 2 and tabs[0][0] == id1 and
+              tabs[0][2] == "https://example.com/" and tabs[1][0] == id2 and
+              tabs[1][2] == "https://example.net/", str(tabs))
+
+        # Activate tab 1: state pid switches, and the CLI re-embeds
+        # the new active instance at the current rect.
+        r = run_cli(binary, ["browser", "embed", "0", "152", "800", "348"],
+                    mt_env)
+        check("multi-tab: embed the active tab first",
+              r.returncode == 0 and
+              r.stdout.strip() == "embedded: yes 0,152,800x348", r.stdout)
+        r = run_cli(binary, ["browser", "activate", id1], mt_env)
+        check("multi-tab: activate exits 0 + prints the id",
+              r.returncode == 0 and f"activated: {id1}" in r.stdout,
+              r.stdout + r.stderr)
+        check("multi-tab: activate switches the state pid to tab 1",
+              mt_state_pid() == pid1,
+              f"state={mt_state_pid()} pid1={pid1}")
+        check("multi-tab: activate re-embeds the new active instance",
+              f"browser-embed {pid1} 0 152 800 348" in mt_runtime.recorded(),
+              str(mt_runtime.recorded()))
+
+        # Close tab 2: only its instance dies.
+        r = run_cli(binary, ["browser", "close", id2], mt_env)
+        check("multi-tab: close exits 0 + prints the id",
+              r.returncode == 0 and f"closed: {id2}" in r.stdout,
+              r.stdout + r.stderr)
+        check("multi-tab: closed tab's instance is gone",
+              pid2b is not None and _pid_gone(pid2b), f"pid2b={pid2b}")
+        check("multi-tab: other tab survives the close",
+              pid1 is not None and not _pid_gone(pid1), f"pid1={pid1}")
+        tabs, _ = mt_tabs()
+        check("multi-tab: one tab left after the close",
+              len(tabs) == 1 and tabs[0][0] == id1, str(tabs))
+
+        # Unknown ids fail in multi-tab mode too.
+        r = run_cli(binary, ["browser", "activate", "NOPE"], mt_env)
+        check("multi-tab: activate unknown id exits 1", r.returncode == 1,
+              r.stdout + r.stderr)
+        r = run_cli(binary, ["browser", "close", "NOPE"], mt_env)
+        check("multi-tab: close unknown id exits 1", r.returncode == 1,
+              r.stdout + r.stderr)
+
+        # Blank tab: open-tab about:blank reports chrome://newtab/,
+        # and a warm `browser open about:blank` on it is idempotent
+        # (no relaunch — the state pid does not change).
+        r = run_cli(binary, ["browser", "open-tab", "about:blank"], mt_env)
+        check("multi-tab: open-tab about:blank exits 0 + prints opened",
+              r.returncode == 0 and "opened: about:blank" in r.stdout,
+              r.stdout + r.stderr)
+        id3 = mt_tab_id(r.stdout)
+        check("multi-tab: blank tab reports chrome://newtab/",
+              id3 is not None and "chrome://newtab/" in r.stdout, r.stdout)
+        pid3 = mt_state_pid()
+        if pid3:
+            mt_pids.append(pid3)
+        tabs, _ = mt_tabs()
+        check("multi-tab: blank tab joins the list",
+              len(tabs) == 2 and tabs[1][0] == id3 and
+              tabs[1][2] == "chrome://newtab/", str(tabs))
+        n_argv = len(_wait_for_argv(mt_argv_log))
+        r = run_cli(binary, ["browser", "open", "about:blank"], mt_env)
+        check("multi-tab: warm open about:blank is idempotent",
+              r.returncode == 0 and
+              "opened: about:blank" in r.stdout and
+              mt_tab_id(r.stdout) == id3, r.stdout + r.stderr)
+        check("multi-tab: idempotent blank open does not relaunch",
+              mt_state_pid() == pid3 and
+              len(_wait_for_argv(mt_argv_log)) == n_argv,
+              f"state={mt_state_pid()} pid3={pid3}")
+
+        # Close the last two tabs: the browser empties out.
+        r = run_cli(binary, ["browser", "close", id1], mt_env)
+        check("multi-tab: close the first tab",
+              r.returncode == 0 and f"closed: {id1}" in r.stdout,
+              r.stdout + r.stderr)
+        check("multi-tab: first tab's instance is gone",
+              pid1 is not None and _pid_gone(pid1), f"pid1={pid1}")
+        tabs, _ = mt_tabs()
+        check("multi-tab: blank tab is the only one left",
+              len(tabs) == 1 and tabs[0][0] == id3, str(tabs))
+        r = run_cli(binary, ["browser", "close", id3], mt_env)
+        check("multi-tab: close the last tab",
+              r.returncode == 0 and f"closed: {id3}" in r.stdout,
+              r.stdout + r.stderr)
+        check("multi-tab: last tab's instance is gone",
+              pid3 is not None and _pid_gone(pid3), f"pid3={pid3}")
+        r = run_cli(binary, ["browser", "tabs"], mt_env)
+        check("multi-tab: tabs exits 1 when the browser is empty",
+              r.returncode == 1, r.stdout + r.stderr)
+        r = run_cli(binary, ["browser", "status"], mt_env)
+        check("multi-tab: status reports running no when empty",
+              r.returncode == 1 and "running: no" in r.stdout,
+              r.stdout + r.stderr)
+
+        # Quit stops everything (nothing left here — the state
+        # file still names the dead last pid, so quit reports ok
+        # and unlinks it; the verb must stay idempotent after a
+        # multi-tab run).
+        r = run_cli(binary, ["browser", "quit"], mt_env)
+        check("multi-tab: quit after closing all tabs",
+              r.returncode == 0 and "quit: ok" in r.stdout and
+              not mt_state.exists(), r.stdout + r.stderr)
+    finally:
+        mt_runtime.close()
+        for pid in mt_pids:
+            if pid and not _pid_gone(pid):
+                try:
+                    os.kill(pid, 9)
+                except OSError:
+                    pass
+
     server.shutdown()
     server.server_close()
 
