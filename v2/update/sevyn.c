@@ -226,10 +226,15 @@ static void print_usage(FILE *f)
             "  sevyn files clipboard set <cut|copy> <path> <name>\n"
             "      <file|directory>        set the clipboard\n"
             "  sevyn files clipboard clear   clear the clipboard\n"
-            "  sevyn settings get <key>    show a setting (wallpaperStyle|\n"
-            "                              wallpaperColor; the default when unset)\n"
+            "  sevyn settings get <key>    show a setting (wallpaperStyle,\n"
+            "                              wallpaperColor, onboardingCompleted,\n"
+            "                              onboardingStep, language, region,\n"
+            "                              timezone, sevynIdHandle, mode; the\n"
+            "                              default when unset)\n"
             "  sevyn settings set <key> <value>\n"
             "                              set a setting (validated)\n"
+            "  sevyn onboarding skip       print skip=1 when the kernel\n"
+            "                              cmdline carries sevyn.onboarding=0\n"
             "  sevyn ai list               list the plugged-in AIs\n"
             "  sevyn ai select <id>        plug in a different AI\n"
             "  sevyn ai status             show the selected AI + grant\n"
@@ -1534,10 +1539,29 @@ static int cmd_files(int argc, char **argv)
  * `get` prints `key=value` so the apps' parseField reads it, the
  * same shape as `sevyn update status`. The path honours
  * SEVYN_SETTINGS_PATH (same env_or pattern as the shell pid file)
- * so the verbs are testable off-device. */
+ * so the verbs are testable off-device.
+ *
+ * Onboarding keys (first-boot setup): onboardingCompleted ("1"
+ * when the user finished setup), onboardingStep (furthest
+ * completed step, 0-9, for mid-flow resume), language (BCP 47,
+ * "en" in v1), region (ISO country, "US"), timezone (IANA,
+ * "UTC"), sevynIdHandle (display only — the OIDC tokens live in
+ * the root-only account record, never here), mode ("dark" |
+ * "light"). Every value validates to a charset with no '"' or
+ * '\\', so the writer interpolates plain %s into the JSON. Writes
+ * are atomic (temp file + rename): a torn settings file used to
+ * re-open onboarding on every boot — the same torn-write family
+ * as the slot-state.json readState flake. */
 
 #define DEFAULT_WALLPAPER_STYLE "default"
 #define DEFAULT_WALLPAPER_COLOR "#090b11"
+#define DEFAULT_ONBOARDING_COMPLETED "0"
+#define DEFAULT_ONBOARDING_STEP "0"
+#define DEFAULT_LANGUAGE "en"
+#define DEFAULT_REGION "US"
+#define DEFAULT_TIMEZONE "UTC"
+#define DEFAULT_SEVYN_ID_HANDLE ""
+#define DEFAULT_MODE "dark"
 
 static const char *settings_path(void)
 {
@@ -1565,90 +1589,237 @@ static int valid_wallpaper_color(const char *v)
     return 1;
 }
 
+static int valid_onboarding_completed(const char *v)
+{
+    return strcmp(v, "0") == 0 || strcmp(v, "1") == 0;
+}
+
+static int valid_onboarding_step(const char *v)
+{
+    return strlen(v) == 1 && v[0] >= '0' && v[0] <= '9';
+}
+
+static int valid_language(const char *v)
+{
+    /* BCP 47, v1 is "en": 2-3 lowercase letters, optional -XX. */
+    size_t n = strlen(v);
+    if (n < 2 || n > 5)
+        return 0;
+    size_t i = 0;
+    while (i < n && v[i] >= 'a' && v[i] <= 'z')
+        i++;
+    if (i < 2 || i > 3)
+        return 0;
+    if (i == n)
+        return 1;
+    return n - i == 3 && v[i] == '-' && v[i + 1] >= 'A' &&
+           v[i + 1] <= 'Z' && v[i + 2] >= 'A' && v[i + 2] <= 'Z';
+}
+
+static int valid_region(const char *v)
+{
+    return strlen(v) == 2 && v[0] >= 'A' && v[0] <= 'Z' &&
+           v[1] >= 'A' && v[1] <= 'Z';
+}
+
+static int valid_timezone(const char *v)
+{
+    /* IANA name: letters, digits, /, _, +, -, . — no spaces. */
+    size_t n = strlen(v);
+    if (n == 0 || n > 64)
+        return 0;
+    for (size_t i = 0; i < n; i++) {
+        char c = v[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '/' || c == '_' ||
+              c == '+' || c == '-' || c == '.'))
+            return 0;
+    }
+    return 1;
+}
+
+static int valid_sevyn_id_handle(const char *v)
+{
+    /* Display only ("kevon@sevynid.com"): printable, no spaces,
+       no '"' or '\\' (the JSON writer interpolates plain %s). */
+    size_t n = strlen(v);
+    if (n == 0 || n > 128)
+        return 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)v[i];
+        if (c < 0x21 || c > 0x7e || c == '"' || c == '\\')
+            return 0;
+    }
+    return 1;
+}
+
+static int valid_mode(const char *v)
+{
+    return strcmp(v, "dark") == 0 || strcmp(v, "light") == 0;
+}
+
+typedef int (*settings_validator)(const char *v);
+
+typedef struct {
+    const char *key;
+    const char *def;
+    settings_validator valid;
+} settings_key_def;
+
+static const settings_key_def SETTINGS_KEYS[] = {
+    {"wallpaperStyle", DEFAULT_WALLPAPER_STYLE, valid_wallpaper_style},
+    {"wallpaperColor", DEFAULT_WALLPAPER_COLOR, valid_wallpaper_color},
+    {"onboardingCompleted", DEFAULT_ONBOARDING_COMPLETED,
+     valid_onboarding_completed},
+    {"onboardingStep", DEFAULT_ONBOARDING_STEP, valid_onboarding_step},
+    {"language", DEFAULT_LANGUAGE, valid_language},
+    {"region", DEFAULT_REGION, valid_region},
+    {"timezone", DEFAULT_TIMEZONE, valid_timezone},
+    {"sevynIdHandle", DEFAULT_SEVYN_ID_HANDLE, valid_sevyn_id_handle},
+    {"mode", DEFAULT_MODE, valid_mode},
+};
+#define SETTINGS_NKEYS (sizeof(SETTINGS_KEYS) / sizeof(SETTINGS_KEYS[0]))
+
 static int valid_settings_key(const char *key)
 {
-    return strcmp(key, "wallpaperStyle") == 0 ||
-           strcmp(key, "wallpaperColor") == 0;
+    for (size_t i = 0; i < SETTINGS_NKEYS; i++) {
+        if (strcmp(key, SETTINGS_KEYS[i].key) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+static const settings_key_def *settings_key_def_for(const char *key)
+{
+    for (size_t i = 0; i < SETTINGS_NKEYS; i++) {
+        if (strcmp(key, SETTINGS_KEYS[i].key) == 0)
+            return &SETTINGS_KEYS[i];
+    }
+    return NULL;
 }
 
 /* Current settings from disk (defaults for anything absent or
- * invalid, so a hand-edited file can never wedge the shell). The
- * caller frees the returned strings. */
-static void read_settings(char **style, char **color)
+ * invalid, so a hand-edited file can never wedge the shell).
+ * values[] parallels SETTINGS_KEYS; the caller frees each entry
+ * with free_settings(). */
+typedef struct {
+    char *values[SETTINGS_NKEYS];
+} settings_t;
+
+static void free_settings(settings_t *s)
 {
-    *style = strdup(DEFAULT_WALLPAPER_STYLE);
-    *color = strdup(DEFAULT_WALLPAPER_COLOR);
-    char *text = read_file_cap(settings_path(), 4096);
+    for (size_t i = 0; i < SETTINGS_NKEYS; i++)
+        free(s->values[i]);
+}
+
+static void read_settings(settings_t *s)
+{
+    for (size_t i = 0; i < SETTINGS_NKEYS; i++)
+        s->values[i] = strdup(SETTINGS_KEYS[i].def);
+    char *text = read_file_cap(settings_path(), 8192);
     if (!text)
         return;
-    char *s = json_string_after(text, NULL, "\"wallpaperStyle\"");
-    if (s) {
-        if (valid_wallpaper_style(s)) {
-            free(*style);
-            *style = s;
-        } else {
-            free(s);
-        }
-    }
-    char *c = json_string_after(text, NULL, "\"wallpaperColor\"");
-    if (c) {
-        if (valid_wallpaper_color(c)) {
-            free(*color);
-            *color = c;
-        } else {
-            free(c);
+    for (size_t i = 0; i < SETTINGS_NKEYS; i++) {
+        char pattern[64];
+        snprintf(pattern, sizeof(pattern), "\"%s\"", SETTINGS_KEYS[i].key);
+        char *v = json_string_after(text, NULL, pattern);
+        if (v) {
+            if (SETTINGS_KEYS[i].valid(v)) {
+                free(s->values[i]);
+                s->values[i] = v;
+            } else {
+                free(v);
+            }
         }
     }
     free(text);
 }
 
+/* Atomic write: temp file in the same directory + rename, so a
+ * kill mid-write leaves either the old file or the new one, never
+ * a torn half. The completion flag is the write that must never
+ * tear — a torn file re-opens onboarding on every boot. */
+static int write_settings(const settings_t *s)
+{
+    const char *path = settings_path();
+    char tmp[512];
+    if (snprintf(tmp, sizeof(tmp), "%s.tmp", path) >= (int)sizeof(tmp))
+        return -1;
+    FILE *f = fopen(tmp, "w");
+    if (!f) {
+        fprintf(stderr, "error: cannot write %s: %s\n", tmp,
+                strerror(errno));
+        return -1;
+    }
+    fprintf(f, "{");
+    for (size_t i = 0; i < SETTINGS_NKEYS; i++) {
+        fprintf(f, "%s\"%s\": \"%s\"", i == 0 ? "" : ", ",
+                SETTINGS_KEYS[i].key, s->values[i]);
+    }
+    fprintf(f, "}\n");
+    if (fclose(f) != 0) {
+        fprintf(stderr, "error: cannot write %s: %s\n", tmp,
+                strerror(errno));
+        unlink(tmp);
+        return -1;
+    }
+    if (rename(tmp, path) != 0) {
+        fprintf(stderr, "error: cannot write %s: %s\n", path,
+                strerror(errno));
+        unlink(tmp);
+        return -1;
+    }
+    return 0;
+}
+
+static const char *settings_get_value(const settings_t *s, const char *key)
+{
+    for (size_t i = 0; i < SETTINGS_NKEYS; i++) {
+        if (strcmp(key, SETTINGS_KEYS[i].key) == 0)
+            return s->values[i];
+    }
+    return NULL;
+}
+
 static int cmd_settings_get(const char *key)
 {
-    char *style = NULL, *color = NULL;
-    read_settings(&style, &color);
-    printf("%s=%s\n", key,
-           strcmp(key, "wallpaperStyle") == 0 ? style : color);
-    free(style);
-    free(color);
+    settings_t s;
+    read_settings(&s);
+    printf("%s=%s\n", key, settings_get_value(&s, key));
+    free_settings(&s);
     return 0;
 }
 
 static int cmd_settings_set(const char *key, const char *value)
 {
-    if (strcmp(key, "wallpaperStyle") == 0) {
-        if (!valid_wallpaper_style(value)) {
+    const settings_key_def *def = settings_key_def_for(key);
+    if (!def || !def->valid(value)) {
+        /* Keep the wallpaper errors word-for-word: the settings
+           tests assert the accepted-styles list. */
+        if (strcmp(key, "wallpaperStyle") == 0) {
             fprintf(stderr,
                     "error: wallpaperStyle must be default|solid|cosmic|minimal|macos|macos-light|frost\n");
-            return 1;
+        } else if (strcmp(key, "wallpaperColor") == 0) {
+            fprintf(stderr,
+                    "error: wallpaperColor must be a #rrggbb hex color\n");
+        } else {
+            fprintf(stderr, "error: invalid value for %s\n", key);
         }
-    } else if (!valid_wallpaper_color(value)) {
-        fprintf(stderr,
-                "error: wallpaperColor must be a #rrggbb hex color\n");
         return 1;
     }
-    char *style = NULL, *color = NULL;
-    read_settings(&style, &color);
-    if (strcmp(key, "wallpaperStyle") == 0) {
-        free(style);
-        style = strdup(value);
-    } else {
-        free(color);
-        color = strdup(value);
+    settings_t s;
+    read_settings(&s);
+    for (size_t i = 0; i < SETTINGS_NKEYS; i++) {
+        if (strcmp(key, SETTINGS_KEYS[i].key) == 0) {
+            free(s.values[i]);
+            s.values[i] = strdup(value);
+        }
     }
-    FILE *f = fopen(settings_path(), "w");
-    if (!f) {
-        fprintf(stderr, "error: cannot write %s: %s\n", settings_path(),
-                strerror(errno));
-        free(style);
-        free(color);
+    int rc = write_settings(&s);
+    free_settings(&s);
+    if (rc != 0)
         return 1;
-    }
-    fprintf(f, "{\"wallpaperStyle\": \"%s\", \"wallpaperColor\": \"%s\"}\n",
-            style, color);
-    fclose(f);
     printf("%s=%s\n", key, value);
-    free(style);
-    free(color);
     return 0;
 }
 
@@ -1665,6 +1836,62 @@ static int cmd_settings(int argc, char **argv)
         if (argc != 5 || !valid_settings_key(argv[3]))
             return usage();
         return cmd_settings_set(argv[3], argv[4]);
+    }
+    return usage();
+}
+
+/* ------------------------------------------------------------------ */
+/* onboarding — first-boot setup skip                                  */
+/* ------------------------------------------------------------------ */
+
+/* `sevyn onboarding skip` prints skip=1 when the kernel cmdline
+ * carries sevyn.onboarding=0 (check boots, which pass it in
+ * -append; UEFI boots cannot carry -append, so test images seed
+ * the flag in /data/settings.json instead — see
+ * v2/image/test-seed/). The shell gate asks here because
+ * Sevyn.exec runs only the sevyn CLI: it cannot read
+ * /proc/cmdline or env vars itself. The cmdline path honours
+ * SEVYN_CMDLINE_PATH so the verb is testable off-device (same
+ * pattern as SEVYN_SETTINGS_PATH). */
+static const char *cmdline_path(void)
+{
+    return env_or("SEVYN_CMDLINE_PATH", "/proc/cmdline");
+}
+
+static int cmdline_has_onboarding_skip(void)
+{
+    char *text = read_file_cap(cmdline_path(), 4096);
+    if (!text)
+        return 0;
+    /* Token match with boundaries: "sevyn.onboarding=0" at the
+       start or after whitespace, followed by whitespace or end. */
+    const char *tok = "sevyn.onboarding=0";
+    size_t n = strlen(tok);
+    int found = 0;
+    for (char *p = text; (p = strstr(p, tok)) != NULL; p++) {
+        int before_ok = (p == text) || p[-1] == ' ' || p[-1] == '\t' ||
+                        p[-1] == '\n';
+        char after = p[n];
+        int after_ok =
+            after == '\0' || after == ' ' || after == '\t' || after == '\n';
+        if (before_ok && after_ok) {
+            found = 1;
+            break;
+        }
+    }
+    free(text);
+    return found;
+}
+
+static int cmd_onboarding(int argc, char **argv)
+{
+    if (argc < 3)
+        return usage();
+    if (strcmp(argv[2], "skip") == 0) {
+        if (argc != 3)
+            return usage();
+        printf("skip=%d\n", cmdline_has_onboarding_skip());
+        return 0;
     }
     return usage();
 }
@@ -11168,6 +11395,8 @@ static int dispatch(int argc, char **argv)
         return cmd_files(argc, argv);
     if (strcmp(argv[1], "settings") == 0)
         return cmd_settings(argc, argv);
+    if (strcmp(argv[1], "onboarding") == 0)
+        return cmd_onboarding(argc, argv);
     if (strcmp(argv[1], "code") == 0)
         return cmd_code(argc, argv);
     if (strcmp(argv[1], "browser") == 0)

@@ -350,7 +350,7 @@ async function boot(tag, mode = "kernel") {
       "-initrd",
       initrd,
       "-append",
-      `console=ttyS0 sevyn.slot=${bootSlot}`,
+      `console=ttyS0 sevyn.slot=${bootSlot} sevyn.onboarding=0`,
     );
   }
   args.push(

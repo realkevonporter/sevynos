@@ -368,7 +368,7 @@ async function boot(tag, opts = {}) {
       "-initrd",
       join(OUT, "initramfs.cpio.gz"),
       "-append",
-      "console=ttyS0 sevyn.slot=A",
+      "console=ttyS0 sevyn.slot=A sevyn.onboarding=0",
     );
   }
   args.push(

@@ -291,7 +291,7 @@ async function boot(tag, extraAppend = "") {
     "-initrd",
     initrd,
     "-append",
-    `console=ttyS0 sevyn.slot=${bootSlot}${extraAppend}`,
+    `console=ttyS0 sevyn.slot=${bootSlot} sevyn.onboarding=0${extraAppend}`,
     "-display",
     "none",
     "-vga",

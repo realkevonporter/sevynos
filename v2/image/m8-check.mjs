@@ -403,7 +403,7 @@ async function boot(tag) {
       "-initrd",
       initrd,
       "-append",
-      `console=ttyS0 sevyn.slot=${bootSlot} sevyn.update_url=http://10.0.2.2:${feedPort}/updates.json`,
+      `console=ttyS0 sevyn.slot=${bootSlot} sevyn.update_url=http://10.0.2.2:${feedPort}/updates.json sevyn.onboarding=0`,
       "-display",
       "none",
       "-vga",

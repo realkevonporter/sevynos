@@ -622,7 +622,7 @@ async function boot(tag, appendExtra, opts = {}) {
     "-initrd",
     join(OUT, "initramfs.cpio.gz"),
     "-append",
-    `console=ttyS0 sevyn.slot=A${appendExtra ? " " + appendExtra : ""}`,
+    `console=ttyS0 sevyn.slot=A sevyn.onboarding=0${appendExtra ? " " + appendExtra : ""}`,
     "-display",
     "none",
     "-vga",

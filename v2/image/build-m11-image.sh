@@ -1158,12 +1158,21 @@ chmod +x "$STAGE/init"
 # rootless by make-disk-image.py from the kernel + initramfs just
 # produced. make-data-disk.py builds the data partition's ext4
 # (A/B slots + slot-state) inside it.
+# Onboarding skip (test images only): UEFI boots carry no -append,
+# so the flag cannot come from the kernel cmdline here — seed
+# /data/settings.json with onboardingCompleted=1 via --seed-dir.
+# The nightly build-genesis-image.sh deliberately passes no
+# --seed-dir, so production images are never seeded. (The
+# installer-built target disks get no seed — a fresh install
+# correctly shows onboarding on first boot; the m11 check's target
+# boots assert boot markers + appd acks only, never the desktop.)
 python3 "$ROOT/image/make-disk-image.py" \
   --kernel "$OUT/vmlinuz" \
   --initramfs "$OUT/initramfs.cpio.gz" \
   --version "$os_version" \
   --make-data-disk "$ROOT/image/make-data-disk.py" \
   --sysroot "$SYSROOT" \
+  --seed-dir "$ROOT/image/test-seed" \
   --out "$OUT/sevynos.img" \
   || { echo "error: disk image build failed" >&2; exit 1; }
 

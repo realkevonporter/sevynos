@@ -344,7 +344,7 @@ async function boot(tag) {
     "-initrd",
     initrd,
     "-append",
-    `console=ttyS0 sevyn.slot=${bootSlot} sevyn.mockcomms=1`,
+    `console=ttyS0 sevyn.slot=${bootSlot} sevyn.mockcomms=1 sevyn.onboarding=0`,
   );
   args.push(
     "-display",

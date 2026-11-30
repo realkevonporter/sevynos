@@ -314,7 +314,7 @@ async function boot(tag) {
       // (127.0.0.1:7071) for the muse-ai section below, and
       // sevyn.mockrelay=1 starts the mock relay for the §9 relay
       // section — test doubles, never system services.
-      `console=ttyS0 sevyn.slot=${bootSlot} sevyn.mockmuse=1 sevyn.mockrelay=1`,
+      `console=ttyS0 sevyn.slot=${bootSlot} sevyn.mockmuse=1 sevyn.mockrelay=1 sevyn.onboarding=0`,
       "-display",
       "none",
       "-vga",
