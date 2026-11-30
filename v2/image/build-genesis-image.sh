@@ -982,12 +982,14 @@ cp "$ROOT/ai/grant-god.json" "$STAGE/usr/share/sevyn/ai/grant-god.json"
 
 # --- App build toolchain (on-device app authoring) ------------------------
 # hermesc (pinned release binary) + the build script + the renderer
-# sources + host.ts + the toolchain node_modules. `sevyn app build`
-# runs this on-device; the whole dir is ~16 MB on an ~870 MB image.
+# sources + host.ts + the react-native shim + the toolchain
+# node_modules. `sevyn app build` runs this on-device; the whole dir
+# is ~16 MB on an ~870 MB image.
 mkdir -p "$STAGE/usr/share/sevyn/app-build/renderer"
 cp "$BUILD_TMP/hermes-cli/hermesc" "$STAGE/usr/share/sevyn/app-build/hermesc"
 chmod 0755 "$STAGE/usr/share/sevyn/app-build/hermesc"
 cp "$ROOT/app-build/build-user-app.mjs" "$STAGE/usr/share/sevyn/app-build/"
+cp "$ROOT/app-build/react-native.js" "$STAGE/usr/share/sevyn/app-build/"
 cp "$ROOT/apps/src/host.ts" "$STAGE/usr/share/sevyn/app-build/host.ts"
 cp "$ROOT/rn/renderer/"*.js "$STAGE/usr/share/sevyn/app-build/renderer/"
 cp -a "$APP_BUILD_DIR/node_modules" "$STAGE/usr/share/sevyn/app-build/node_modules"
