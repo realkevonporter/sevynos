@@ -632,6 +632,9 @@ void Wayland::onXdgToplevelConfigure(void* data, xdg_toplevel* toplevel,
   bool maxChanged = (maximized != self->maximized_);
   bool fsChanged = (appFullscreen != self->appFullscreen_);
   bool flagChanged = maxChanged || fsChanged;
+  // Whether the window was fully windowed before this configure —
+  // read before the assignments below update the flags.
+  const bool wasWindowed = !self->maximized_ && !self->appFullscreen_;
   if (maxChanged)
     self->maximized_ = maximized;
   if (fsChanged)
@@ -644,7 +647,15 @@ void Wayland::onXdgToplevelConfigure(void* data, xdg_toplevel* toplevel,
   // so the compositor gets a second, definitely-armed chance to
   // reposition the window.
   if (flagChanged) {
-    if ((maxChanged && maximized) || (fsChanged && appFullscreen)) {
+    // Save the pre-transition size only when entering the FIRST
+    // expanded state — i.e. the window was fully windowed before
+    // this configure. Entering fullscreen from maximized (or arming
+    // maximized under a fullscreen window) must not overwrite the
+    // pre-maximize size, or the later unmaximize "restores" to the
+    // maximized size and the window never comes back windowed
+    // (genesis-check §1i restore-after-fullscreen).
+    if (((maxChanged && maximized) || (fsChanged && appFullscreen)) &&
+        wasWindowed) {
       self->savedWidth_ = self->width_;
       self->savedHeight_ = self->height_;
     }
@@ -945,10 +956,12 @@ void Wayland::onPointerButton(void* data, wl_pointer* pointer, uint32_t serial,
   // JS below — the title bar holds no pressables, and the close X
   // is outside the move region, so nothing in JS fires for a drag.
   // A second press in the move region within 500ms is a double-
-  // click: it toggles maximize instead of starting a move grab
+  // click: it toggles fullscreen instead of starting a move grab
   // (the first press already started one, which ends on release).
-  // Never while fullscreen — a fullscreen window has nowhere to
-  // move to, and fullscreen exits through the middle button.
+  // It also fires while fullscreen — that is the fullscreen exit
+  // (the middle button maximizes now, so the double-click is the
+  // only way out). A fullscreen or maximized window still never
+  // starts a move grab: it has nowhere to move to.
   if (state == WL_POINTER_BUTTON_STATE_PRESSED && button == 0x110 &&
       !self->fullscreen_ && self->xdgToplevel_ && self->seat_) {
     const double x = self->pointerX_;
@@ -965,15 +978,14 @@ void Wayland::onPointerButton(void* data, wl_pointer* pointer, uint32_t serial,
     if (edges != XDG_TOPLEVEL_RESIZE_EDGE_NONE) {
       xdg_toplevel_resize(self->xdgToplevel_, self->seat_, serial, edges);
     } else if (y < kTitleBarHeight && x < w - kCloseZoneWidth) {
-      bool doubleClick = !self->appFullscreen_ &&
-                         self->haveLastTitleBarPress_ &&
+      bool doubleClick = self->haveLastTitleBarPress_ &&
                          (time - self->lastTitleBarPressMs_) < 500;
       if (doubleClick) {
         self->haveLastTitleBarPress_ = false;
-        if (self->maximized_)
-          self->unmaximize();
+        if (self->appFullscreen_)
+          self->unsetFullscreen();
         else
-          self->maximize();
+          self->setFullscreen();
       } else {
         // A maximized window cannot move (it is locked to the work
         // area; the compositor does not unmaximize on move), so do

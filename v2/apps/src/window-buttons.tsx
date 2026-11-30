@@ -3,14 +3,16 @@
 // (Browser, Files, Settings, Terminal).
 //
 // Minimize hides the window (a dock click restores it through the
-// focus path); the middle button toggles fullscreen (the compositor
-// confirms it through the configure states) and shows ❐ while the
-// window is fullscreen OR maximized — either expanded state. A
-// title-bar double-click toggles maximize (host, 500ms threshold).
-// The expanded state comes from the renderer's window-state store,
-// which the host updates from the compositor's configure states —
-// so a title-bar drag that restores a maximized window updates the
-// glyph too.
+// focus path); the middle button toggles maximize/restore (the
+// compositor confirms it through the configure states) and shows ❐
+// while the window is fullscreen OR maximized — either expanded
+// state. A title-bar double-click toggles fullscreen (host, 500ms
+// threshold). The expanded state comes from the renderer's
+// window-state store, which the host updates from the compositor's
+// configure states — so a title-bar drag that restores a maximized
+// window updates the glyph too. The two gestures swapped meanings
+// by Kevon's ruling (2026-11-29): ▢ used to toggle fullscreen and
+// the double-click used to toggle maximize.
 //
 // The window's active state (keyboard focus) for title bars: a
 // title bar dims its title + controls when the window loses focus
@@ -62,8 +64,8 @@ export function WindowButtons(): React.ReactElement {
       </Pressable>
       <Pressable
         onPress={() => {
-          if (snap.fullscreen) Sevyn.unfullscreenApp();
-          else Sevyn.fullscreenApp();
+          if (snap.maximized) Sevyn.unmaximizeApp();
+          else Sevyn.maximizeApp();
         }}
         style={BTN_STYLE}
       >
