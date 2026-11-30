@@ -913,6 +913,28 @@ async function pointerClick(qmp, W, H, x, y, logPath = null) {
   await sleep(500);
 }
 
+// Two clicks with no pointer move between them: the host's
+// double-click window is 500ms. Sent blind and judged by the
+// effect — confirming each press in turn (pressConfirmed waits up
+// to 15s per press) would destroy the window, the same lesson as
+// genesis-check's clickConfirmed. The pair is sent WIDE — 50ms
+// hold, 300ms between the release and the second press (press1 to
+// press2 ~350ms, inside the 500ms window): genesis-check proved
+// the 120ms cadence loses the second press on an expanded window
+// under Genesis, and the wide pair delivers both.
+async function pointerDoubleClick(qmp, W, H, x, y) {
+  await moveAbs(qmp, W, H, x, y);
+  await sleep(300);
+  await qmp.input([{ type: "btn", data: { down: true, button: "left" } }]);
+  await sleep(50);
+  await qmp.input([{ type: "btn", data: { down: false, button: "left" } }]);
+  await sleep(300);
+  await qmp.input([{ type: "btn", data: { down: true, button: "left" } }]);
+  await sleep(50);
+  await qmp.input([{ type: "btn", data: { down: false, button: "left" } }]);
+  await sleep(500);
+}
+
 // Absolute-pointer drag on the usb-tablet (axes 0..32767): move to
 // the start, press left, step to the end, release. The Wayland host
 // turns the button press on a title bar / edge strip into an
@@ -2359,6 +2381,9 @@ async function main() {
     // zone — lives in genesis-check, which runs the Genesis image.)
     // Maximize: the ▢ button is the middle of the three (✕ is the
     // rightmost 28px + 12px padding). Restore is the same spot.
+    // (The ▢ button used to toggle fullscreen; since the
+    // window-button swap it maximizes, and the fullscreen test
+    // below uses a title-bar double-click instead.)
     const maxX = win.calc.x + win.calc.w - 54;
     const maxY = win.calc.y + 22;
     await pointerClick(b.qmp, 1920, 1080, maxX, maxY, b.logPath);
@@ -2393,14 +2418,15 @@ async function main() {
         JSON.stringify(restored2.box),
       );
       win.calc = restored2.box;
-      // Fullscreen (polish surface (b)): the middle button toggles
-      // fullscreen — the window covers the whole output including
-      // the top bar (header at y=0, 40px bar). A second press
-      // restores the windowed size.
+      // Fullscreen (window-button swap): a title-bar double-click
+      // toggles fullscreen — the window covers the whole output
+      // including the top bar (header at y=0, 40px bar). A second
+      // double-click restores the windowed size. (The ▢ button
+      // used to do this; it maximizes now.)
       if (restored2.box) {
-        const fsX = restored2.box.x + restored2.box.w - 54;
+        const fsX = restored2.box.x + Math.floor(restored2.box.w / 2);
         const fsY = restored2.box.y + 20;
-        await pointerClick(b.qmp, 1920, 1080, fsX, fsY, b.logPath);
+        await pointerDoubleClick(b.qmp, 1920, 1080, fsX, fsY);
         const fsed = await waitHeader(
           "calc-fs",
           139,
@@ -2416,9 +2442,9 @@ async function main() {
           JSON.stringify(fsed.box),
         );
         if (fsed.box) {
-          const fsRx = fsed.box.x + fsed.box.w - 54;
+          const fsRx = fsed.box.x + Math.floor(fsed.box.w / 2);
           const fsRy = fsed.box.y + 20;
-          await pointerClick(b.qmp, 1920, 1080, fsRx, fsRy, b.logPath);
+          await pointerDoubleClick(b.qmp, 1920, 1080, fsRx, fsRy);
           const restored3 = await waitHeader(
             "calc-restored3",
             139,

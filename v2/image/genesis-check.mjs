@@ -1144,9 +1144,9 @@ async function main() {
   // double-click window is 500ms, and two click()s span ~240ms.
   // `betweenMs` inserts a pause between the first release and the
   // second press (the pair still fits the 500ms window: press1 to
-  // press2 is holdMs + betweenMs). The restore pair uses a wide
-  // gap (see the restore comment): at the 120ms cadence the second
-  // press never reached the compositor on a maximized window.
+  // press2 is holdMs + betweenMs). The fullscreen pairs use a wide
+  // gap (see §1i): at the 120ms cadence the second press never
+  // reached the compositor on a maximized window.
   const doubleClick = async (x, y, { holdMs = 120, betweenMs = 0 } = {}) => {
     await moveTo(x, y, W, H);
     await click(holdMs);
@@ -1737,19 +1737,33 @@ async function main() {
     }
   }
 
-  // 1h. Maximize + rounded corners (polish surface (b)): a
-  // title-bar double-click toggles maximize. Under Genesis the
-  // shell's 48px exclusive zone makes the work area start below
-  // the top bar, so a maximized window's header sits at y=48
-  // (40px bar). The verdict is the band's TOP edge + width: top
-  // 48 + full width is maximized below the bar, top 0 is
-  // fullscreen, and a windowed header is only ~800 wide. The
-  // band's BOTTOM edge is NOT asserted: the Terminal's body
-  // shares the header's colour, so bottom is the window body's
-  // extent (~498 windowed), never the header's bottom edge —
-  // asserting bottom 88 failed on the first run even though the
-  // host had requested maximize. Restore is the same double-click.
-  // The corner verdict then proves the compositor rounds the
+  // The ▢ button centres at (window right edge − 54, header top + 20).
+  // For a maximized/fullscreen window the detected band's right edge
+  // is NOT the window edge: findWindowHeader's median-longest-run
+  // path stops at the button cluster (~right−70), so clicking
+  // band.right−54 lands on bare title bar and the restore never
+  // happens (the #219 genesis-check failure: the maximized band read
+  // right=1209 while the window truly spans to 1279, so the restore
+  // click at x=1155 missed the ▢ at x=1225 three times). A full-width
+  // band spans the whole output, so its right edge is W−1.
+  const maxButtonPoint = (band) => {
+    const right = band.right - band.left >= W - 80 ? W - 1 : band.right;
+    return { x: right - 54, y: band.top + 20 };
+  };
+
+  // 1h. Maximize + rounded corners (window-button swap): the ▢
+  // middle button toggles maximize. Under Genesis the shell's 48px
+  // exclusive zone makes the work area start below the top bar, so
+  // a maximized window's header sits at y=48 (40px bar). The
+  // verdict is the band's TOP edge + width: top 48 + full width is
+  // maximized below the bar, top 0 is fullscreen, and a windowed
+  // header is only ~800 wide. The band's BOTTOM edge is NOT
+  // asserted: the Terminal's body shares the header's colour, so
+  // bottom is the window body's extent (~498 windowed), never the
+  // header's bottom edge — asserting bottom 88 failed on the first
+  // run even though the host had requested maximize. Restore is the
+  // same ▢ click; fullscreen moved to a title-bar double-click
+  // (§1i). The corner verdict then proves the compositor rounds the
   // corners (radius 10): the corner pixel is the wallpaper, a
   // pixel 12px in is the header colour. The wallpaper is dark in
   // places, so the verdict is only meaningful where the wallpaper
@@ -1760,27 +1774,52 @@ async function main() {
   {
     const frame0 = await shot(b.qmp, join(OUT, "genesis-shot-max-before.ppm"));
     const before = findTermHeader(frame0);
+    // Maximize is a ▢ click (middle of the three title-bar buttons:
+    // ✕ is the rightmost 28px + 12px padding, so ▢ centres at
+    // right−54, vertically centred in the 40px bar). The click point
+    // comes from maxButtonPoint (above): a maximized band's detected
+    // right edge is the button cluster, not the window edge. The click is
+    // confirmed delivered (clickConfirmed waits for the POINTER
+    // BUTTON marker); a lost press costs the 20s confirmation wait,
+    // so retry the click up to 3 attempts, re-reading the live
+    // header each time — a late maximize is taken, not re-clicked
+    // (a click on a maximized header's ▢ would restore).
     let maxed = null;
     if (before) {
-      await doubleClick(
-        before.left + Math.floor((before.right - before.left) / 2),
-        before.top + 20,
-      );
-      const deadline = Date.now() + 15000;
-      while (!maxed && Date.now() < deadline) {
-        try {
-          const frame = await shot(b.qmp, join(OUT, "genesis-shot-max.ppm"));
-          const band = findTermHeader(frame);
-          if (
-            band &&
-            band.right - band.left >= W - 80 &&
-            band.top >= 47 &&
-            band.top <= 49
-          ) {
-            maxed = band;
+      for (let attempt = 0; attempt < 3 && !maxed; attempt++) {
+        let cur = before;
+        if (attempt > 0) {
+          try {
+            const curFrame = await shot(b.qmp, join(OUT, "genesis-shot-max.ppm"));
+            const bd = findTermHeader(curFrame);
+            if (bd) cur = bd;
+          } catch {}
+          if (cur && cur.right - cur.left >= W - 80 && cur.top >= 47 && cur.top <= 49) {
+            maxed = cur;
+            break;
           }
-        } catch {}
-        if (!maxed) await sleep(1000);
+        }
+        if (cur) {
+          const pt = maxButtonPoint(cur);
+          await moveTo(pt.x, pt.y, W, H);
+          await clickConfirmed();
+        }
+        const deadline = Date.now() + 15000;
+        while (!maxed && Date.now() < deadline) {
+          try {
+            const frame = await shot(b.qmp, join(OUT, "genesis-shot-max.ppm"));
+            const band = findTermHeader(frame);
+            if (
+              band &&
+              band.right - band.left >= W - 80 &&
+              band.top >= 47 &&
+              band.top <= 49
+            ) {
+              maxed = band;
+            }
+          } catch {}
+          if (!maxed) await sleep(1000);
+        }
       }
     }
     check(
@@ -1791,20 +1830,13 @@ async function main() {
     if (maxed) {
       let restored = null;
       let restoredFrame = null;
-      // The restore double-click's second press can be lost below
-      // Genesis (QMP -> virtio-input -> libinput): on the d47850fa
-      // run the second press never arrived (no POINTER BUTTON line
-      // in the boot log) and the unmaximize never fired, even
-      // though the identical maximize double-click worked in the
-      // same run. The Genesis-side restore path
-      // (manager_set_maximized(false) -> sizeless configure ->
-      // host restores the saved size) and the host-side saved size
-      // are both correct on inspection — the unmaximize simply
-      // never fired, so the saved size was never consulted. Retry
-      // the double-click (up to 3 attempts, re-reading the live
-      // header each time) before failing; a late restore from a
-      // previous attempt is taken, not re-clicked (a click on a
-      // windowed header would re-maximize).
+      // Restore is the same ▢ click (the double-click is fullscreen
+      // now, §1i). Retry up to 3 attempts, re-reading the live
+      // header each time; a late restore from a previous attempt is
+      // taken, not re-clicked (a click on a windowed header's ▢
+      // would re-maximize). (The restore used to be a double-click;
+      // the wide-pair saga behind it is recorded in the surface-(b)
+      // build notes.)
       for (let attempt = 0; attempt < 3 && !restored; attempt++) {
         let cur = maxed;
         let curFrame = null;
@@ -1820,31 +1852,9 @@ async function main() {
             break;
           }
         }
-        // Double-click as one pair, not two confirmed clicks: the
-        // host's double-click window is 500ms, and confirming each
-        // press in turn destroys it (the e2629194 parent run proved
-        // it: the two clickConfirmed()s took ~26s per attempt, the
-        // host saw three lone presses, never a pair). The pair is
-        // sent WIDE — 50ms hold, 300ms between the release and the
-        // second press (press1 to press2 ~350ms, inside the 500ms
-        // window) — because at the 120ms cadence the second press
-        // never reached the compositor on a maximized window: on
-        // head e2629194 (job 141305674486, artifact 15305537604)
-        // all three attempts landed only the FIRST press
-        // ([60104], [65915], [71747] HOST pointer down (639,20));
-        // the second press of each pair is absent from the boot
-        // log, while the maximize pair at the same cadence landed
-        // both presses 128ms apart. The compositor presents at
-        // ~0.2fps once maximized (vs 6.1 during maximize), so the
-        // working theory is drain time: the guest needs ~300ms to
-        // take each button event after the maximize. Judged by the
-        // EFFECT — the windowed header in the poll below — not by
-        // per-press markers. The 3-attempt retry is the backstop.
-        await doubleClick(
-          cur.left + Math.floor((cur.right - cur.left) / 2),
-          cur.top + 20,
-          { holdMs: 50, betweenMs: 300 },
-        );
+        const pt = maxButtonPoint(cur);
+        await moveTo(pt.x, pt.y, W, H);
+        await clickConfirmed();
         const deadline = Date.now() + 5000;
         while (!restored && Date.now() < deadline) {
           try {
@@ -1930,7 +1940,118 @@ async function main() {
     }
   }
 
-  // 1i. Close: appd CLOSE ends the session, the window leaves the
+  // 1i. Fullscreen (window-button swap): a title-bar double-click
+  // toggles fullscreen — the window covers the whole output
+  // including the top bar (header at y=0, full width), and a
+  // second double-click restores it. The double-clicks use the
+  // WIDE pair (50ms hold, 300ms between): at the 120ms cadence
+  // the second press never reached the compositor on a maximized
+  // window (the #203 restore saga), and a fullscreen window
+  // presents just as slowly. The matrix also proves the maximized
+  // bit survives fullscreen: exiting fullscreen from a maximized
+  // window lands back below the top bar (top 48), not windowed.
+  {
+    const isFs = (band) => band.right - band.left >= W - 80 && band.top <= 1;
+    const isMax = (band) =>
+      band.right - band.left >= W - 80 && band.top >= 47 && band.top <= 49;
+    const isWin = (band) => band.right - band.left < 1000 && band.right - band.left > 400;
+    const waitBand = async (name, pred, timeoutMs) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        try {
+          const frame = await shot(b.qmp, join(OUT, name));
+          const band = findTermHeader(frame);
+          if (band && pred(band)) return band;
+        } catch {}
+        await sleep(1000);
+      }
+      return null;
+    };
+    const clickMaxButton = async (band) => {
+      const pt = maxButtonPoint(band);
+      await moveTo(pt.x, pt.y, W, H);
+      await clickConfirmed();
+    };
+    const dblClickWide = async (band) => {
+      await doubleClick(
+        band.left + Math.floor((band.right - band.left) / 2),
+        band.top + 20,
+        { holdMs: 50, betweenMs: 300 },
+      );
+    };
+    const fsFrame0 = await shot(b.qmp, join(OUT, "genesis-shot-fs-before.ppm"));
+    const fsBefore = findTermHeader(fsFrame0);
+    // Windowed -> fullscreen.
+    let fsed = null;
+    if (fsBefore && isWin(fsBefore)) {
+      await dblClickWide(fsBefore);
+      fsed = await waitBand("genesis-shot-fs.ppm", isFs, 15000);
+    }
+    check(
+      "polish: fullscreen covers the top bar (header top 0, full width)",
+      !!fsed,
+      fsed ? JSON.stringify(fsed) : "no fullscreen header found",
+    );
+    // Fullscreen -> windowed.
+    let fsRestored = null;
+    if (fsed) {
+      await dblClickWide(fsed);
+      fsRestored = await waitBand("genesis-shot-fs-restored.ppm", isWin, 15000);
+    }
+    check(
+      "polish: fullscreen restores on second double-click",
+      !!fsRestored,
+      fsRestored ? JSON.stringify(fsRestored) : "no windowed header after fullscreen",
+    );
+    // Windowed -> maximized (▢) -> fullscreen -> maximized.
+    let fsMaxed = null;
+    if (fsRestored) {
+      await clickMaxButton(fsRestored);
+      fsMaxed = await waitBand("genesis-shot-fs-max.ppm", isMax, 15000);
+    }
+    check(
+      "polish: maximize before fullscreen (header top 48, full width)",
+      !!fsMaxed,
+      fsMaxed ? JSON.stringify(fsMaxed) : "no maximized header found",
+    );
+    let fsFromMax = null;
+    if (fsMaxed) {
+      await dblClickWide(fsMaxed);
+      fsFromMax = await waitBand("genesis-shot-fs-from-max.ppm", isFs, 15000);
+    }
+    check(
+      "polish: fullscreen from maximized covers the top bar",
+      !!fsFromMax,
+      fsFromMax ? JSON.stringify(fsFromMax) : "no fullscreen header found",
+    );
+    let fsBackToMax = null;
+    if (fsFromMax) {
+      await dblClickWide(fsFromMax);
+      fsBackToMax = await waitBand("genesis-shot-fs-back-to-max.ppm", isMax, 15000);
+    }
+    check(
+      "polish: fullscreen exit returns to maximized (header top 48)",
+      !!fsBackToMax,
+      fsBackToMax ? JSON.stringify(fsBackToMax) : "no maximized header found",
+    );
+    if (fsBackToMax) {
+      await clickMaxButton(fsBackToMax);
+      const fsFinal = await waitBand("genesis-shot-fs-final.ppm", isWin, 15000);
+      check(
+        "polish: restore returns to a windowed size (after fullscreen)",
+        !!fsFinal,
+        fsFinal ? JSON.stringify(fsFinal) : "no windowed header after restore",
+      );
+    } else {
+      check(
+        "polish: restore returns to a windowed size (after fullscreen)",
+        false,
+        "not maximized",
+      );
+    }
+  }
+
+  // 1j. Close: appd CLOSE ends the session, the window leaves the
   // screen, the Shell survives.
   const closeOk = await appdCmd(b, "CLOSE terminal", /APPD CLOSE OK terminal/);
   check("close: appd CLOSE terminal accepted", !!closeOk, closeOk || "");
