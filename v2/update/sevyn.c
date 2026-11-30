@@ -4501,6 +4501,12 @@ struct chromium_instance {
     pid_t pid;
     int port;
     char profile[512];
+    /* Set when this pid's cmdline carries --app= — the main
+     * browser process. Its renderer/utility children inherit
+     * --remote-debugging-port= (and --user-data-dir=) in their
+     * cmdlines, so one instance looks like many pids; the dedup
+     * below keeps one entry per port, preferring the --app= pid. */
+    int main;
 };
 
 /* Profile dir for a tab slot: the shared profile for slot 0, a
@@ -4599,8 +4605,34 @@ static int browser_find_chromium_instances(struct chromium_instance *inst,
         browser_profile_for_slot(slot, expect, sizeof(expect));
         if (strcmp(profile, expect) != 0)
             continue;
+        /* One instance per port. A Chromium's renderer/utility
+         * children inherit --remote-debugging-port= (and
+         * --user-data-dir=) in their cmdlines, so without this a
+         * single `browser open` lists the same tab once per
+         * child — M5 on #225 showed n=4 with one tab id repeated
+         * 4 times, and step 7's n=1 assertion failed on it. The
+         * main browser process is the pid whose cmdline carries
+         * --app= (children never do); without one, keep the
+         * lowest pid. Killing / embedding that pid is what stops
+         * or adopts the instance; a renderer pid would do
+         * neither. */
+        int has_app = strstr(buf, "--app=") != NULL;
+        int dup;
+        for (dup = 0; dup < n; dup++) {
+            if (inst[dup].port != port)
+                continue;
+            if ((has_app && !inst[dup].main) ||
+                (!has_app && !inst[dup].main && pid < inst[dup].pid)) {
+                inst[dup].pid = pid;
+                inst[dup].main = has_app;
+            }
+            break;
+        }
+        if (dup < n)
+            continue;
         inst[n].pid = pid;
         inst[n].port = port;
+        inst[n].main = has_app;
         snprintf(inst[n].profile, sizeof(inst[n].profile), "%s", profile);
         n++;
     }
@@ -5182,14 +5214,21 @@ static int browser_kill_pid(pid_t pid, int term_s, int kill_s)
     return browser_pid_gone(pid);
 }
 
-/* Find Chromium processes by their command line: any process whose
- * argv carries --remote-debugging-port=<cdp port>. The CLI itself
- * never carries that flag, so it never matches itself; the
- * Chromium binary does (see browser_launch). Fills pids[] with up
- * to cap pids and returns how many were found. A zombie's cmdline
- * is empty, so a dead-but-unreaped Chromium is not found — which
- * is correct, it holds no lock and no port. */
-static int browser_find_chromium_pids(pid_t *pids, int cap)
+/* Find Chromium processes by their command line: every pid whose
+ * argv carries --remote-debugging-port=<port> — the main browser
+ * process AND its renderer/utility children (they inherit the
+ * flag). The CLI itself never carries that flag, so it never
+ * matches itself; the Chromium binary does (see browser_launch).
+ * Fills pids[] with up to cap pids and returns how many were
+ * found. A zombie's cmdline is empty, so a dead-but-unreaped
+ * Chromium is not found — which is correct, it holds no lock and
+ * no port. This is the kill list for stopping an instance: the
+ * children die with the main process in real Chromium, but the
+ * stop must not rely on that (and the re-scan right after would
+ * still see a lingering child as a live instance on the port).
+ * Counting / listing uses browser_find_chromium_instances (one
+ * entry per port) instead. */
+static int browser_find_chromium_pids_port(pid_t *pids, int cap, int port)
 {
     DIR *d;
     struct dirent *de;
@@ -5197,8 +5236,7 @@ static int browser_find_chromium_pids(pid_t *pids, int cap)
     int n = 0;
     if (cap <= 0)
         return 0;
-    snprintf(flag, sizeof(flag), "--remote-debugging-port=%d",
-             cdp_port());
+    snprintf(flag, sizeof(flag), "--remote-debugging-port=%d", port);
     d = opendir("/proc");
     if (!d)
         return 0;
@@ -5237,6 +5275,12 @@ static int browser_find_chromium_pids(pid_t *pids, int cap)
     }
     closedir(d);
     return n;
+}
+
+/* Base-port wrapper for the legacy callers (liveness, relaunch). */
+static int browser_find_chromium_pids(pid_t *pids, int cap)
+{
+    return browser_find_chromium_pids_port(pids, cap, cdp_port());
 }
 
 /* True when any Chromium process is alive right now: the state
@@ -5382,8 +5426,13 @@ static int cmd_browser_quit(void)
     if (state_pid > 0)
         pids[n++] = state_pid;
     ninst = browser_find_chromium_instances(inst, BROWSER_MAX_SLOTS);
+    /* Kill list is pid-level: every pid on each instance's port
+     * (the main process AND its renderer/utility children, which
+     * inherit the flag) — killing only the main pid would leave a
+     * lingering child holding the port in the re-scan's eyes. */
     for (i = 0; i < ninst && n < 64; i++)
-        pids[n++] = inst[i].pid;
+        n += browser_find_chromium_pids_port(pids + n, 64 - n,
+                                            inst[i].port);
     /* Dedupe: the state pid is usually also found by the scan. */
     for (i = 0; i < n; i++) {
         for (j = i + 1; j < n; j++) {
@@ -5475,18 +5524,20 @@ static int browser_stop_for_relaunch(void)
 static int browser_stop_instance(pid_t pid, int port)
 {
     struct chromium_instance inst[BROWSER_MAX_SLOTS];
-    pid_t pids[16];
+    pid_t pids[64];
     int n = 0;
     int i;
     int j;
     int ok = 1;
-    int ninst = browser_find_chromium_instances(inst, BROWSER_MAX_SLOTS);
+    /* The kill list is pid-level, not instance-level: every pid
+     * carrying this port's flag — the main browser process AND
+     * its renderer/utility children (they inherit the flag). The
+     * deduped instance scan would give only the main pid, and a
+     * lingering child would make the re-scan below report the
+     * port still live. */
     if (pid > 0 && !browser_pid_gone(pid))
         pids[n++] = pid;
-    for (i = 0; i < ninst; i++) {
-        if (inst[i].port == port && inst[i].pid != pid)
-            pids[n++] = inst[i].pid;
-    }
+    n += browser_find_chromium_pids_port(pids + n, 64 - n, port);
     /* Dedupe: the pid is usually also found by the scan. */
     for (i = 0; i < n; i++) {
         for (j = i + 1; j < n; j++) {
@@ -5502,7 +5553,7 @@ static int browser_stop_instance(pid_t pid, int port)
     }
     if (pid > 0 && !browser_pid_gone(pid))
         ok = 0;
-    ninst = browser_find_chromium_instances(inst, BROWSER_MAX_SLOTS);
+    int ninst = browser_find_chromium_instances(inst, BROWSER_MAX_SLOTS);
     if (browser_find_instance_on_port(inst, ninst, port) >= 0)
         ok = 0;
     if (ok)
