@@ -1194,9 +1194,26 @@ done
 # are Weston's loadable modules. Genesis renders with its own GLES
 # renderer (Smithay) or the Pixman fallback, both linked into the
 # sevyn-compositor binary; its only loadable graphics deps are the
-# Mesa DRI drivers + libgbm, staged above. No Adwaita cursor theme
-# either: Genesis draws its own built-in default arrow (no cursor
-# theme system — compositor/README.md, "Cursor").
+# Mesa DRI drivers + libgbm, staged above.
+# Adwaita cursor theme: the RN host loads "Adwaita" by name on every
+# pointer enter (v2/rn/host/wayland.cc setCursor) — without it
+# wl_cursor_theme_load returns NULL and the host never sets a cursor,
+# so every window falls back to Genesis's 16px white arrow, which is
+# near-invisible on light content (GF65: cursor invisible over the
+# WebView and over other apps overlapping it). M13 staged this theme;
+# the Genesis fork dropped it on the reasoning that Genesis draws its
+# own arrow — but the host still needs the theme. Restore parity:
+# cursors/ + index.theme only (~11 MB), the same two files M13
+# staged. Fail loudly without left_ptr: a silently missing theme is
+# exactly how this broke (public-build.yml installs
+# adwaita-icon-theme, so the theme is present in CI).
+mkdir -p "$STAGE/usr/share/icons"
+if [ -d "$SYSROOT/usr/share/icons/Adwaita" ]; then
+  mkdir -p "$STAGE/usr/share/icons/Adwaita"
+  cp -a "$SYSROOT/usr/share/icons/Adwaita/cursors" "$STAGE/usr/share/icons/Adwaita/" 2>/dev/null || true
+  cp -a "$SYSROOT/usr/share/icons/Adwaita/index.theme" "$STAGE/usr/share/icons/Adwaita/" 2>/dev/null || true
+fi
+[ -f "$STAGE/usr/share/icons/Adwaita/cursors/left_ptr" ] || { echo "error: Adwaita left_ptr not staged (install adwaita-icon-theme)" >&2; exit 1; }
 
 # M7: the 7 QEMU modules stay, plus the real-hardware drivers for
 # the GF65 Thin 9SD (stage-modules.py resolves each module's dep
