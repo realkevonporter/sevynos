@@ -33,11 +33,12 @@
 import * as React from "react";
 import { View, Text, Pressable, Image } from "./host";
 import { type ShellApp } from "./apps";
-import type { ContextMenuEvent } from "../../rn/renderer/sevyn-renderer";
+import type { ContextMenuEvent, PressEvent } from "../../rn/renderer/sevyn-renderer";
 import {
   subscribeSurfaceSize,
   getSurfaceSizeSnapshot,
 } from "../../rn/renderer/sevyn-renderer";
+import { dockInsertionIndex, useReorderDrag } from "../../rn/renderer/icon-drag";
 
 export interface DockProps {
   apps: ShellApp[];
@@ -47,6 +48,12 @@ export interface DockProps {
   // context menu for that app. The dock does not own the menu —
   // see the header comment — it only forwards the event.
   onTileContextMenu(appId: string, ev: ContextMenuEvent): void;
+  // Drag reorder (gap unit 17, audit #20): the dragged app's id and
+  // the index it lands at in the dock order. The shell persists it.
+  onReorder(appId: string, toIndex: number): void;
+  // Whether a drag may start at all (false while the shell's dock
+  // menu is open — a drag must not start under a menu).
+  canDrag?: () => boolean;
 }
 
 // --- geometry (pure; exercised by the shell e2e test) ---
@@ -105,11 +112,116 @@ export function restingPillHeight(tile: number): number {
   return 2 * DOCK_PAD_Y + tile + DOCK_DOT_GAP + DOCK_DOT;
 }
 
+// Resting centers of the n tiles, left to right, for a surface of
+// width surfaceWidth: the pill is centered, so the first tile's
+// center sits a pad + half a tile right of the pill's left edge.
+// (Pure; exercised by the node tests.)
+export function dockTileCenters(n: number, tile: number, surfaceWidth: number): number[] {
+  const pillLeft = (surfaceWidth - restingPillWidth(n, tile)) / 2;
+  const centers: number[] = [];
+  for (let i = 0; i < n; i += 1) {
+    centers.push(pillLeft + DOCK_PAD_X + tile / 2 + i * (tile + DOCK_GAP));
+  }
+  return centers;
+}
+
 export function Dock(props: DockProps): React.ReactElement {
   const size = React.useSyncExternalStore(subscribeSurfaceSize, getSurfaceSizeSnapshot);
   const surfaceWidth = size.width;
   const n = props.apps.length;
   const tile = restingTileSize(n, surfaceWidth);
+  const pillHeight = restingPillHeight(tile);
+  const pillWidth = restingPillWidth(n, tile);
+  const pillLeft = (surfaceWidth - pillWidth) / 2;
+  const pillTop = size.height - DOCK_BOTTOM_MARGIN - pillHeight;
+  // The pressed tile's id, captured at press time: the click and the
+  // drop resolve through it, never through a possibly stale index
+  // (the app list can only change on an app event mid-drag).
+  const pressedIdRef = React.useRef<string | null>(null);
+
+  // Drag reorder (gap unit 17): the tile follows the pointer, the
+  // others slide to the live insertion slot. The commit zone is the
+  // pill expanded a little (8px sideways, 32px above) — a release
+  // outside it cancels, the tile goes home.
+  const reorder = useReorderDrag({
+    canDrag: props.canDrag,
+    insertionIndexAt: (x, y) => {
+      if (
+        x < pillLeft - DOCK_GAP ||
+        x > pillLeft + pillWidth + DOCK_GAP ||
+        y < pillTop - 32 ||
+        y > size.height
+      ) {
+        return null;
+      }
+      const from = reorder.dragFrom;
+      if (from === null) return null;
+      return dockInsertionIndex(x, from, dockTileCenters(n, tile, surfaceWidth));
+    },
+    onDrop: (from, to) => {
+      const id = pressedIdRef.current;
+      if (id) props.onReorder(id, to);
+    },
+    onClick: () => {
+      const id = pressedIdRef.current;
+      if (id) props.onLaunch(id);
+    },
+  });
+  const dragging = reorder.dragging;
+  const dragFrom = reorder.dragFrom;
+  const liveIndex =
+    dragging && dragFrom !== null ? (reorder.liveIndex ?? dragFrom) : null;
+  // The preview order: the others in order, with the dragged tile's
+  // slot left open at the live insertion index. The pill keeps its
+  // size — the spacer holds the slot — so nothing else shifts.
+  const preview: (ShellApp | null)[] =
+    dragging && dragFrom !== null && liveIndex !== null
+      ? (() => {
+          const others = props.apps.filter((_, i) => i !== dragFrom);
+          return [...others.slice(0, liveIndex), null, ...others.slice(liveIndex)];
+        })()
+      : props.apps;
+
+  // One tile's face (monogram + real icon), shared by the tile in
+  // the row and the floating tile mid-drag.
+  function tileFace(app: ShellApp, ts: number): React.ReactElement {
+    const radius = Math.max(8, Math.round(ts * 0.225));
+    return (
+      <View
+        style={{
+          width: ts,
+          height: ts,
+          backgroundColor: app.color,
+          borderRadius: radius,
+          justifyContent: "center",
+          alignItems: "center",
+        }}
+      >
+        <Text
+          style={{
+            fontSize: Math.max(16, Math.round(ts * 0.44)),
+            fontWeight: "bold",
+            color: "#ffffff",
+            textAlign: "center",
+          }}
+        >
+          {app.glyph}
+        </Text>
+        {/* Real icon over the monogram: a missing file
+            draws nothing, so the monogram shows. */}
+        <Image
+          source={iconPath(app.id)}
+          style={{
+            position: "absolute",
+            left: 0,
+            top: 0,
+            width: ts,
+            height: ts,
+          }}
+        />
+      </View>
+    );
+  }
 
   return (
     <View
@@ -140,9 +252,29 @@ export function Dock(props: DockProps): React.ReactElement {
             paddingBottom: DOCK_PAD_Y,
           }}
         >
-          {props.apps.map((app, i) => {
+          {/* The preview order mid-drag: the others in order, with
+              the dragged tile's slot held open at the live insertion
+              index — the pill keeps its size, so nothing else
+              shifts. Outside a drag this is the app order. */}
+          {preview.map((entry, i) => {
             const ts = tile;
-            const radius = Math.max(8, Math.round(ts * 0.225));
+            if (entry === null) {
+              return (
+                <View
+                  key="drag-slot"
+                  style={{
+                    width: ts,
+                    marginLeft: i === 0 ? 0 : DOCK_GAP,
+                  }}
+                />
+              );
+            }
+            const app = entry;
+            // The index in the full app list (the drag hook resolves
+            // through it): the preview order and the app order agree
+            // outside a drag, and findIndex keeps it right for a
+            // tile pressed mid-drag too.
+            const appIndex = props.apps.findIndex((a) => a.id === app.id);
             return (
               <View
                 key={app.id}
@@ -154,7 +286,14 @@ export function Dock(props: DockProps): React.ReactElement {
                 }}
               >
                 <Pressable
-                  onPress={() => props.onLaunch(app.id)}
+                  // A press arms the reorder drag (gap unit 17): a
+                  // drag follows the pointer, a plain press launches
+                  // at release time through the hook's onClick, and
+                  // a keyboard press (no position) launches at once.
+                  onPress={(ev: PressEvent) => {
+                    pressedIdRef.current = app.id;
+                    if (!reorder.beginDrag(ev, appIndex)) props.onLaunch(app.id);
+                  }}
                   // A right-click dispatches onContextMenu, not
                   // onPress (renderer, unit 9), so this never
                   // launches the app — the shell opens the menu.
@@ -164,34 +303,9 @@ export function Dock(props: DockProps): React.ReactElement {
                   style={{
                     width: ts,
                     height: ts,
-                    backgroundColor: app.color,
-                    borderRadius: radius,
-                    justifyContent: "center",
-                    alignItems: "center",
                   }}
                 >
-                  <Text
-                    style={{
-                      fontSize: Math.max(16, Math.round(ts * 0.44)),
-                      fontWeight: "bold",
-                      color: "#ffffff",
-                      textAlign: "center",
-                    }}
-                  >
-                    {app.glyph}
-                  </Text>
-                  {/* Real icon over the monogram: a missing file
-                      draws nothing, so the monogram shows. */}
-                  <Image
-                    source={iconPath(app.id)}
-                    style={{
-                      position: "absolute",
-                      left: 0,
-                      top: 0,
-                      width: ts,
-                      height: ts,
-                    }}
-                  />
+                  {tileFace(app, ts)}
                 </Pressable>
                 {/* The dot spacer keeps every column the same height
                     so tiles stay aligned whether or not the app is
@@ -236,6 +350,32 @@ export function Dock(props: DockProps): React.ReactElement {
           }}
         />
       </View>
+      {/* The dragged tile, floating at the pointer mid-drag: a plain
+          View, never a Pressable, so it cannot swallow a press — and
+          mid-drag all pointer handling is host-level anyway (motion /
+          release never hit-test), like the marquee band. */}
+      {dragging && dragFrom !== null && reorder.dragPoint
+        ? (() => {
+            const dragged = props.apps.find((a) => a.id === pressedIdRef.current);
+            if (!dragged) return null;
+            return (
+              <View
+                style={{
+                  position: "absolute",
+                  left: reorder.dragPoint.x - tile / 2,
+                  top:
+                    reorder.dragPoint.y -
+                    (size.height - DOCK_BOTTOM_MARGIN - pillHeight) -
+                    tile / 2,
+                  width: tile,
+                  height: tile,
+                }}
+              >
+                {tileFace(dragged, tile)}
+              </View>
+            );
+          })()
+        : null}
     </View>
   );
 }

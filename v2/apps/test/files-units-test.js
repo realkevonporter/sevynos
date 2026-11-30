@@ -44,6 +44,9 @@ fs.writeFileSync(
     ";\n" +
     "export * as drag from " +
     JSON.stringify(path.join(__dirname, "..", "..", "rn", "renderer", "drag.ts")) +
+    ";\n" +
+    "export * as iconDrag from " +
+    JSON.stringify(path.join(__dirname, "..", "..", "rn", "renderer", "icon-drag.ts")) +
     ";\n",
 );
 
@@ -55,7 +58,7 @@ esbuild.buildSync({
   outfile: bundle,
   logLevel: "silent",
 });
-const { clipboard, volumes, icons, selection, marquee, drag } = require(bundle);
+const { clipboard, volumes, icons, selection, marquee, drag, iconDrag } = require(bundle);
 
 const cutDir = {
   kind: "cut",
@@ -604,6 +607,55 @@ check("drag: entriesForDroppedPaths splits paths into entries", () => {
     { name: "b.png", kind: "file", sourceDir: "/data/Photos" },
   ]);
   assert.deepEqual(drag.entriesForDroppedPaths([]), []);
+});
+
+check("icon-drag: moveItem moves an item within the list", () => {
+  assert.deepEqual(iconDrag.moveItem(["a", "b", "c", "d"], 0, 2), ["b", "c", "a", "d"]);
+  assert.deepEqual(iconDrag.moveItem(["a", "b", "c", "d"], 3, 1), ["a", "d", "b", "c"]);
+  assert.deepEqual(iconDrag.moveItem(["a", "b", "c"], 1, 1), ["a", "b", "c"]);
+  assert.deepEqual(iconDrag.moveItem(["a", "b", "c"], 5, 0), ["a", "b", "c"]);
+  assert.deepEqual(iconDrag.moveItem(["a", "b", "c"], 0, 9), ["b", "c", "a"]);
+  assert.deepEqual(iconDrag.moveItem(["a", "b", "c"], 2, -4), ["c", "a", "b"]);
+});
+
+check("icon-drag: applyOrder puts stored ids first, appends new, drops stale", () => {
+  const items = [{ id: "a" }, { id: "b" }, { id: "c" }];
+  const key = (it) => it.id;
+  assert.deepEqual(iconDrag.applyOrder(items, null, key), items);
+  assert.deepEqual(
+    iconDrag.applyOrder(items, ["c", "a"], key).map((it) => it.id),
+    ["c", "a", "b"],
+  );
+  assert.deepEqual(
+    iconDrag.applyOrder(items, ["z", "b"], key).map((it) => it.id),
+    ["b", "a", "c"],
+  );
+  assert.deepEqual(
+    iconDrag.applyOrder(items, [], key).map((it) => it.id),
+    ["a", "b", "c"],
+  );
+});
+
+check("icon-drag: dockInsertionIndex counts other centres left of the pointer", () => {
+  const centers = [100, 200, 300];
+  assert.equal(iconDrag.dockInsertionIndex(50, 0, centers), 0);
+  assert.equal(iconDrag.dockInsertionIndex(150, 0, centers), 0);
+  assert.equal(iconDrag.dockInsertionIndex(250, 0, centers), 1);
+  assert.equal(iconDrag.dockInsertionIndex(350, 0, centers), 2);
+  // The dragged tile's own centre never counts.
+  assert.equal(iconDrag.dockInsertionIndex(150, 1, centers), 1);
+  assert.equal(iconDrag.dockInsertionIndex(250, 1, centers), 1);
+  assert.equal(iconDrag.dockInsertionIndex(250, 2, centers), 2);
+});
+
+check("icon-drag: desktopTargetIndex maps a pointer to a row-major cell, clamped", () => {
+  const grid = { left: 0, top: 0, cellWidth: 100, cellHeight: 100 };
+  assert.equal(iconDrag.desktopTargetIndex(50, 50, 3, 5, grid), 0);
+  assert.equal(iconDrag.desktopTargetIndex(150, 50, 3, 5, grid), 1);
+  assert.equal(iconDrag.desktopTargetIndex(50, 150, 3, 5, grid), 3);
+  assert.equal(iconDrag.desktopTargetIndex(999, 999, 3, 5, grid), 4);
+  assert.equal(iconDrag.desktopTargetIndex(-10, -10, 3, 5, grid), 0);
+  assert.equal(iconDrag.desktopTargetIndex(50, 50, 3, 0, grid), 0);
 });
 
 console.log(`\nfiles units: ${passed} checks passed`);
