@@ -167,7 +167,14 @@ function check(name, ok, detail = "") {
 
 function execAsync(cmd, args, opts = {}) {
   return new Promise((resolve, reject) => {
-    execFile(cmd, args, { timeout: 300000, ...opts }, (err, stdout, stderr) => {
+    // 600s, not 300s: the Step-0 host gate (test-install.py) builds
+    // ~17 GiB of mock-disk fixtures and takes just over 300s under
+    // a loaded shared box (301s/307s on #234, killed twice). A
+    // timeout kill discards the child's partial stdout, so the
+    // failure surfaces as "no output" — the timeout, not the test,
+    // is the failure. The outer M11 timeout (12600s) still bounds
+    // the whole run.
+    execFile(cmd, args, { timeout: 600000, ...opts }, (err, stdout, stderr) => {
       if (err) reject(new Error(`${cmd} ${args.join(" ")}: ${stderr || err.message}`));
       else resolve(stdout);
     });
