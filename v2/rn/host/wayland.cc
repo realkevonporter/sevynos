@@ -1244,6 +1244,42 @@ bool Wayland::startFileDrag(const std::vector<std::string>& paths) {
   return true;
 }
 
+bool Wayland::startTextDrag(const std::string& text) {
+  if (!dataDevice_ || !surface_ || text.empty())
+    return false; // No manager (or headless): no compositor drag.
+  // Drop a previous drag source first (a drag that never finished):
+  // destroying it cancels the old drag server-side, and a
+  // `cancelled` already in flight for it is skipped by the pointer
+  // check in onDataSourceCancelled.
+  if (dragSource_) {
+    wl_data_source_destroy(dragSource_);
+    dragSource_ = nullptr;
+  }
+  static const wl_data_source_listener kDragSourceListener = {
+      &Wayland::onDataSourceTarget, &Wayland::onDataSourceSend,
+      &Wayland::onDataSourceCancelled,
+      &Wayland::onDataSourceDndDropPerformed,
+      &Wayland::onDataSourceDndFinished, &Wayland::onDataSourceAction};
+  dragSource_ = wl_data_device_manager_create_data_source(dataDeviceManager_);
+  wl_data_source_add_listener(dragSource_, &kDragSourceListener, this);
+  wl_data_source_offer(dragSource_, kClipboardTextMime);
+  wl_data_source_set_actions(
+      dragSource_, WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE |
+                       WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY);
+  dragText_ = text;
+  dragAction_.clear();
+  dragDropPerformed_ = false;
+  // lastInputSerial_ is the button-press serial (set in
+  // onPointerButton): the compositor requires the serial of the
+  // press that started the drag, so a stale or zero serial makes
+  // the drag fail silently. No icon in v1 — the drag is shown by
+  // the target's drop caret and the source's selection.
+  wl_data_device_start_drag(dataDevice_, dragSource_, surface_, nullptr,
+                            lastInputSerial_);
+  logLine("WAYLAND text drag started (%zu bytes)", text.size());
+  return true;
+}
+
 void Wayland::onDataSourceTarget(void* data, wl_data_source* source,
                                  const char* mime_type) {
   (void)data;
@@ -1263,6 +1299,16 @@ void Wayland::onDataSourceSend(void* data, wl_data_source* source,
     logLine("WAYLAND file drag send mime=%s bytes=%zu", mime_type,
             self->dragUris_.size());
     writeTextToFd(fd, self->dragUris_);
+  } else if (mime_type && strcmp(mime_type, kClipboardTextMime) == 0 &&
+             source == self->dragSource_) {
+    // A text-drag target asked for our dragged text. The send is
+    // the handoff the drop waits on: log the byte count only, never
+    // the text itself (clipboard rule — the bytes are the user's
+    // text). This branch must precede the clipboard fallback below,
+    // or a drag target would be served the clipboard instead.
+    logLine("WAYLAND text drag send mime=%s bytes=%zu", mime_type,
+            self->dragText_.size());
+    writeTextToFd(fd, self->dragText_);
   } else if (mime_type && strcmp(mime_type, kClipboardTextMime) == 0) {
     writeTextToFd(fd, self->clipboard_.get());
   }
@@ -1290,6 +1336,7 @@ void Wayland::onDataSourceCancelled(void* data, wl_data_source* source) {
       DragEvent ev;
       ev.type = "dragend";
       ev.dropped = false;
+      ev.action = self->dragAction_;
       self->dragHandler_(ev);
     }
   }
@@ -1309,27 +1356,36 @@ void Wayland::onDataSourceDndFinished(void* data, wl_data_source* source) {
   // The target finished (or the drag was cancelled): the drag is
   // over, the source object is dead server-side, and JS gets the
   // end report — dropped is true only when a target accepted the
-  // drop (see onDataSourceDndDropPerformed).
+  // drop (see onDataSourceDndDropPerformed), and action is the
+  // target's choice ("" when it never chose — JS treats that as a
+  // copy and never deletes the source selection).
   wl_data_source_destroy(source);
   self->dragSource_ = nullptr;
   if (self->dragHandler_) {
     DragEvent ev;
     ev.type = "dragend";
     ev.dropped = self->dragDropPerformed_;
+    ev.action = self->dragAction_;
     self->dragHandler_(ev);
   }
 }
 
 void Wayland::onDataSourceAction(void* data, wl_data_source* source,
                                 uint32_t dnd_action) {
-  (void)data;
-  (void)source;
-  (void)dnd_action;
-  // The chosen action is the target's business (it performs the
-  // move); the source never deletes, so there is nothing to do
-  // here — the callback exists only because the listener table
-  // needs all six entries. The action is not logged: the drag
-  // itself is the event, and the paths must never land in a log.
+  Wayland* self = static_cast<Wayland*>(data);
+  if (source != self->dragSource_)
+    return; // A selection has no DnD action.
+  // The target chose how the drop behaves. For a file drag the
+  // choice is the target's business (it performs the move); for a
+  // text drag the SOURCE deletes its selection, and only on MOVE
+  // (gap unit 16) — so the choice is recorded here for the dragend
+  // report, because that event carries no action of its own. An
+  // unrecorded action stays empty, and JS treats it as a copy (the
+  // safe default: never delete on an unknown action).
+  if (dnd_action == WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE)
+    self->dragAction_ = "move";
+  else if (dnd_action == WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY)
+    self->dragAction_ = "copy";
 }
 
 void Wayland::onDataOfferOffer(void* data, wl_data_offer* offer,
@@ -1398,12 +1454,15 @@ void Wayland::onDataDeviceEnter(void* data, wl_data_device* device,
   ev.x = self->dragX_;
   ev.y = self->dragY_;
   ev.mimes = mimes;
-  // Accept only when JS wants the files AND the offer carries
-  // them: the accept + MOVE action is what makes the compositor
-  // deliver the drop (an unaccepted offer gets no drop — the
-  // source gets cancelled instead).
-  if (self->dragHandler_(ev) && !selectFileMime(mimes).empty()) {
-    wl_data_offer_accept(offer, serial, kFileDragMime);
+  // Accept only when JS wants the drag AND the offer carries a MIME
+  // we handle: the accept + MOVE action is what makes the
+  // compositor deliver the drop (an unaccepted offer gets no drop —
+  // the source gets cancelled instead). Files win over text when
+  // an offer carries both (selectDragMime); the accepted MIME is
+  // the one the drop receives.
+  const std::string mime = selectDragMime(mimes);
+  if (self->dragHandler_(ev) && !mime.empty()) {
+    wl_data_offer_accept(offer, serial, mime.c_str());
     wl_data_offer_set_actions(
         offer, WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE,
         WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE);
@@ -1452,7 +1511,7 @@ void Wayland::onDataDeviceDrop(void* data, wl_data_device* device) {
     // receive, and finish would be a protocol error.
     return;
   }
-  const std::string mime = selectFileMime(self->dragOfferMimes_);
+  const std::string mime = selectDragMime(self->dragOfferMimes_);
   if (mime.empty()) {
     // We never accepted this offer, so the compositor should not
     // have delivered a drop — but if it did, do not finish it.
@@ -1487,7 +1546,18 @@ void Wayland::onDataDeviceDrop(void* data, wl_data_device* device) {
   close(fds[1]);
   std::string text = readTextFromFd(fds[0], kFileDragMaxBytes, 2000);
   close(fds[0]);
-  std::vector<std::string> paths = parseUriList(text);
+  // The accepted MIME decides the shape: a URI list parses to
+  // paths (file drag), plain text rides through as the dropped text
+  // (text drag, gap unit 16). The 1 MiB cap bounds both — a dragged
+  // selection is far smaller, and a hostile source cannot OOM the
+  // host through a drop.
+  std::vector<std::string> paths;
+  std::string droppedText;
+  if (mime == kFileDragMime) {
+    paths = parseUriList(text);
+  } else {
+    droppedText = text;
+  }
   // Finish the offer FIRST, before JS runs: the source's drag
   // ends when the transfer is done, and the move decision (JS)
   // must not hold the protocol hostage. A refused move still
@@ -1495,13 +1565,20 @@ void Wayland::onDataDeviceDrop(void* data, wl_data_device* device) {
   wl_data_offer_finish(self->dragOffer_);
   self->dragOffer_ = nullptr;
   self->dragOfferMimes_.clear();
-  logLine("WAYLAND file drop received (%zu files)", paths.size());
+  if (mime == kFileDragMime) {
+    logLine("WAYLAND file drop received (%zu files)", paths.size());
+  } else {
+    // The text itself is never logged (clipboard rule) — only its
+    // byte count.
+    logLine("WAYLAND text drop received (%zu bytes)", droppedText.size());
+  }
   if (self->dragHandler_) {
     DragEvent ev;
     ev.type = "drop";
     ev.x = self->dragX_;
     ev.y = self->dragY_;
     ev.paths = paths;
+    ev.text = droppedText;
     self->dragHandler_(ev);
   }
 }

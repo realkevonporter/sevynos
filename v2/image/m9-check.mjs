@@ -978,6 +978,66 @@ function colorBox(img, r, g, b, tol = 10, box = null) {
   return { x: minX, y: minY, w: maxX - minX + 1, h: maxY - minY + 1, n };
 }
 
+// The Terminal command-line inputs: solid #1f2937 strips, 28px high,
+// spanning most of their window's width. A plain bounding box of the
+// colour also catches the frost wallpaper's dark pixels (tol 12
+// matches them), but the wallpaper never forms a 300px solid run at
+// tol 4 — and the other apps' inputs are white/light, so #1f2937 is
+// Terminal-only. Returns every bar {x, y, w, h} with h 24..32 and
+// w >= minW, sorted by y (topmost first).
+function findInputBars(img, minW = 300) {
+  const { width: W, height: H, pixels } = img;
+  const rows = [];
+  // Scan to the bottom edge, not just above the dock: the compositor
+  // cascades a new window far down-right (Terminal 2 landed at
+  // (982,510), its input bar at y=974), so a bar can overlap the
+  // dock zone. The dock itself never matches: it is ~86px tall and
+  // the bars below require h 24..32, and its icons are not #1f2937.
+  // (Verified on the head-5 union shot: full-height scan finds
+  // exactly the two Terminal bars, no dock false positive.)
+  for (let y = 48; y < H; y++) {
+    let best = null;
+    let runX = 0;
+    let runLen = 0;
+    for (let x = 0; x < W; x++) {
+      const i = (y * W + x) * 3;
+      const hit =
+        Math.abs(pixels[i] - 31) <= 4 &&
+        Math.abs(pixels[i + 1] - 41) <= 4 &&
+        Math.abs(pixels[i + 2] - 55) <= 4;
+      if (hit) {
+        if (runLen === 0) runX = x;
+        runLen++;
+      } else {
+        if (runLen >= minW && (!best || runLen > best.len)) {
+          best = { x: runX, len: runLen };
+        }
+        runLen = 0;
+      }
+    }
+    if (runLen >= minW && (!best || runLen > best.len)) {
+      best = { x: runX, len: runLen };
+    }
+    if (best) rows.push({ y, x: best.x, w: best.len });
+  }
+  // Group consecutive rows into bars (edge rows blend and may run
+  // short — group on y alone, keep the widest run and its x).
+  const bars = [];
+  for (const r of rows) {
+    const last = bars[bars.length - 1];
+    if (last && r.y <= last.y + last.h + 1) {
+      last.h = r.y - last.y + 1;
+      if (r.w > last.w) {
+        last.w = r.w;
+        last.x = r.x;
+      }
+    } else {
+      bars.push({ x: r.x, y: r.y, w: r.w, h: 1 });
+    }
+  }
+  return bars.filter((bar) => bar.h >= 24 && bar.h <= 32 && bar.w >= minW);
+}
+
 // --- ESP + data partition surgery (host-side, rootless) ---
 // The GPT image's partitions are addressed by byte offset (mtools
 // @@offset for the FAT ESP; dd extract + debugfs for the ext4 data
@@ -2758,6 +2818,286 @@ async function main() {
       false,
       "no dock tile",
     );
+  }
+
+  // Text drag (gap unit 16, audit #19): drag the word "dragme" from
+  // one Terminal window's command line into a second Terminal
+  // window's command line. Terminal is the only TextInput-bearing
+  // app in the image, so the cross-window proof is Terminal ->
+  // Terminal.
+  //
+  // Geometry is derived from the input bars, not from the window
+  // header colour: the Terminal header (#111827) is the same colour
+  // as its content and as the other dark windows, so a bounding box
+  // of it is the union of every dark window on screen (the first
+  // version of this section read that union as the window and put
+  // the second window on top of the first). The bars are found by
+  // findInputBars (a solid #1f2937 run, tol 4 — the frost wallpaper
+  // matches at tol 12 but never forms a solid run), and both windows
+  // stay at the default 800x500, so every edge is known from the
+  // bar: the bar sits at the bottom of its window (the "sevyn> "
+  // prompt is 71px left of it, 8px of padding right of it, 8px
+  // below it). The second window is moved clear of the first by a
+  // title-bar drag — never resized, because resizing a Terminal
+  // window to the 480x320 minimum makes its window vanish (see
+  // winBox).
+  //
+  // The proof is the host log, the same as the file drag's DESKTOP
+  // drop line: the target logs "TEXT drop inserted N chars", the
+  // source logs "TEXT drag source cleared N chars" on the MOVE
+  // dragend — and the Wayland layer logs the handoff ("WAYLAND text
+  // drag started") and the cross-client receive ("WAYLAND text drop
+  // received"), which the local same-window path alone would never
+  // produce. N is read from the drop line and must match the
+  // source-clear count (a QMP-dropped keystroke can make N 5
+  // instead of 6; the move is proven by the match, not the exact
+  // count).
+  {
+    const TEXT_DRAG_CHECKS = [
+      "m9: text drag source input found (Terminal #1f2937 input)",
+      "m9: text drag second terminal launches",
+      "m9: text drag target window positioned clear of the source",
+      "m9: text drag target input found (second Terminal #1f2937 input)",
+      "m9: text drag source input still found after the move",
+      "m9: text drag drops into the second Terminal (TEXT drop log)",
+      "m9: text drag source clears on MOVE dragend (same count)",
+      "m9: text drag hands off to Wayland (drag started log)",
+      "m9: text drag crosses clients (drop received log)",
+    ];
+    // Mark every check from `from` onward false with `reason`, so a
+    // failure early in the section never silently skips the rest.
+    const failRest = (from, reason) => {
+      for (let i = from; i < TEXT_DRAG_CHECKS.length; i++) {
+        check(TEXT_DRAG_CHECKS[i], false, reason);
+      }
+    };
+    // The window that owns a bar, at the default 800x500 size:
+    // left is the prompt (71px, measured from the screenshots) left
+    // of the bar, right is the bar's right edge + 8px padding,
+    // bottom is the bar's bottom + 8px, top is the bottom minus the
+    // known 500px height. No shrinking: resizing a Terminal window
+    // to the 480x320 minimum makes its window VANISH (the resize
+    // log shows 800x500 -> ... -> 480x320, then the desktop is
+    // empty — yet the Terminal stays running, dock dot present,
+    // just hidden; the calculator survives the same resize, so it
+    // is Terminal-specific). The windows stay at 800x500 and are
+    // separated by a title-bar move instead, which changes position
+    // only and never re-renders at a new size.
+    const winBox = (bar) => {
+      const bottom = bar.y + bar.h + 8;
+      const left = Math.max(0, bar.x - 71);
+      return { x: left, y: bottom - 500, w: 800, h: 500 };
+    };
+    // 1. The source input (Terminal 1, focused by the
+    // keyboard-focus section above).
+    const srcShot = await shot(b.qmp, join(OUT, "m9-shot-textdrag-src.ppm"));
+    let srcBar = findInputBars(srcShot)[0] || null;
+    check(TEXT_DRAG_CHECKS[0], !!srcBar, JSON.stringify(srcBar));
+    if (!srcBar) {
+      failRest(1, "no source input");
+    } else {
+      // Terminal 1 stays at the default 800x500 (no shrink — see
+      // winBox); its edges are known from the bar.
+      {
+        const win1 = winBox(srcBar);
+        const srcCY = srcBar.y + Math.round(srcBar.h / 2);
+        await typeText(b.qmp, "dragme");
+        await sleep(500);
+        // Drag-select the whole word: no Ctrl+A in the renderer.
+        // The press 2px in maps to offset 0 and the release 2px
+        // from the right edge maps to the end (offsetAtPoint picks
+        // the nearest boundary).
+        await pointerDrag(
+          b.qmp,
+          srcShot.width,
+          srcShot.height,
+          srcBar.x + 2,
+          srcCY,
+          srcBar.x + srcBar.w - 2,
+          srcCY,
+          12,
+          b.logPath,
+        );
+        await sleep(500);
+        // 2. The second window: LAUNCH opens a new Terminal
+        // (multi-instance), cascaded down-right over the first.
+        const termLinesBefore = logLines(b.logPath).length;
+        const term2Launch = await appdCmd(
+          b,
+          "LAUNCH terminal",
+          /APPD LAUNCH OK terminal/,
+        );
+        check(TEXT_DRAG_CHECKS[1], !!term2Launch);
+        if (!term2Launch) {
+          failRest(2, "second terminal did not launch");
+        } else {
+          await waitForLog(
+            b.logPath,
+            /HOST app running .* terminal/,
+            60000,
+            termLinesBefore,
+          );
+          await sleep(3000);
+          const unionShot = await shot(b.qmp, join(OUT, "m9-shot-textdrag-union.ppm"));
+          const bars = findInputBars(unionShot);
+          // Terminal 2's bar is the one that is not Terminal 1's
+          // (the cascade puts it down-right).
+          let dstBar =
+            bars.find(
+              (bar) => Math.abs(bar.y - srcBar.y) > 10 || Math.abs(bar.x - srcBar.x) > 10,
+            ) || null;
+          // Terminal 2 stays at the default 800x500 too (no shrink).
+          if (!dstBar) {
+            failRest(2, "no second terminal input");
+          } else {
+            const win2 = winBox(dstBar);
+            // 3. Drag Terminal 2 clear of Terminal 1 by its title
+            // bar (centre, 22px down from its top): right of
+            // Terminal 1 when that fits, else below it, else the
+            // top-right corner.
+            const t1Right = win1.x + win1.w;
+            const t1Bottom = win1.y + win1.h;
+            let newX = t1Right + 40;
+            let newY = win2.y;
+            if (newX + win2.w > 1900) {
+              newX = win2.x;
+              newY = t1Bottom + 40;
+            }
+            if (newY + win2.h > 980) {
+              newX = 1920 - win2.w - 20;
+              // Terminal 2's bar must clear Terminal 1's bar
+              // vertically, or findInputBars' row-grouping merges the
+              // two bars into one tall bar and rejects it (the
+              // head-6 run: Terminal 2 at (1100,60) put its bar at
+              // y=524, overlapping Terminal 1's bar at y=513..541,
+              // so the re-find saw no bars at all). Put Terminal 2's
+              // bar 3px below Terminal 1's bar bottom (bar y =
+              // newY + 464 for an 800x500 window).
+              newY = srcBar.y + srcBar.h + 3 - 464;
+            }
+            await pointerDrag(
+              b.qmp,
+              unionShot.width,
+              unionShot.height,
+              win2.x + Math.round(win2.w / 2),
+              win2.y + 22,
+              newX + Math.round(win2.w / 2),
+              newY + 22,
+              12,
+              b.logPath,
+            );
+            await sleep(2000);
+            // 4-5. Re-find both bars at their new positions.
+            const afterShot = await shot(b.qmp, join(OUT, "m9-shot-textdrag-after.ppm"));
+            const afterBars = findInputBars(afterShot);
+            // Terminal 2's bar should sit at the moved window's
+            // bottom: left edge newX + 71 (prompt), bottom edge
+            // newY + 500 - 8 (padding) - 28 (input height).
+            const dstBar2 =
+              afterBars.find(
+                (bar) =>
+                  Math.abs(bar.x - (newX + 71)) < 40 &&
+                  Math.abs(bar.y - (newY + 464)) < 40,
+              ) || null;
+            const srcBar2 =
+              afterBars.find(
+                (bar) =>
+                  Math.abs(bar.x - srcBar.x) < 10 && Math.abs(bar.y - srcBar.y) < 10,
+              ) || null;
+            const moved =
+              !!dstBar2 &&
+              (Math.abs(dstBar2.x - dstBar.x) > 40 ||
+                Math.abs(dstBar2.y - dstBar.y) > 40);
+            check(
+              TEXT_DRAG_CHECKS[2],
+              moved,
+              `before=${JSON.stringify(dstBar)} after=${JSON.stringify(dstBar2)}`,
+            );
+            check(TEXT_DRAG_CHECKS[3], !!dstBar2, JSON.stringify(dstBar2));
+            check(TEXT_DRAG_CHECKS[4], !!srcBar2, JSON.stringify(srcBar2));
+            if (!dstBar2 || !srcBar2) {
+              failRest(5, "no target/source input after the move");
+            } else {
+              // The drop point must be outside Terminal 1's window,
+              // or the pointer never leaves it and the drag stays
+              // local (the check would fail on the logs, not the
+              // geometry — say so here instead).
+              const win1b = winBox(srcBar2);
+              const dstCX = dstBar2.x + Math.round(dstBar2.w / 2);
+              const dstCY = dstBar2.y + Math.round(dstBar2.h / 2);
+              const outside =
+                dstCX < win1b.x ||
+                dstCX > win1b.x + win1b.w ||
+                dstCY < win1b.y ||
+                dstCY > win1b.y + win1b.h;
+              if (!outside) {
+                failRest(5, "target input still inside the source window");
+              } else {
+                // The drag: press inside the selected word (the
+                // input holds only the word, so any point in it maps
+                // to an offset inside [0, N]), motion past the
+                // threshold starts it, leaving the source window
+                // hands it to the compositor, release over the
+                // target input drops it.
+                const fromX = srcBar2.x + Math.round(srcBar2.w / 2);
+                const fromY = srcBar2.y + Math.round(srcBar2.h / 2);
+                const dragLinesBefore = logLines(b.logPath).length;
+                await pointerDrag(
+                  b.qmp,
+                  afterShot.width,
+                  afterShot.height,
+                  fromX,
+                  fromY,
+                  dstCX,
+                  dstCY,
+                  12,
+                  b.logPath,
+                );
+                await sleep(2000);
+                const dropLine = await waitForLog(
+                  b.logPath,
+                  /TEXT drop inserted (\d+) chars/,
+                  30000,
+                  dragLinesBefore,
+                );
+                const dropped = dropLine ? Number(dropLine.match(/(\d+) chars/)[1]) : 0;
+                check(
+                  TEXT_DRAG_CHECKS[5],
+                  !!dropLine && dropped >= 5,
+                  dropLine || "no drop line",
+                );
+                const clearLine = await waitForLog(
+                  b.logPath,
+                  /TEXT drag source cleared (\d+) chars/,
+                  30000,
+                  dragLinesBefore,
+                );
+                const cleared = clearLine ? Number(clearLine.match(/(\d+) chars/)[1]) : 0;
+                check(
+                  TEXT_DRAG_CHECKS[6],
+                  !!clearLine && cleared === dropped && dropped >= 5,
+                  clearLine || "no source-clear line",
+                );
+                const started = await waitForLog(
+                  b.logPath,
+                  /WAYLAND text drag started \(\d+ bytes\)/,
+                  30000,
+                  dragLinesBefore,
+                );
+                check(TEXT_DRAG_CHECKS[7], !!started, started || "no handoff line");
+                const received = await waitForLog(
+                  b.logPath,
+                  /WAYLAND text drop received \(\d+ bytes\)/,
+                  30000,
+                  dragLinesBefore,
+                );
+                check(TEXT_DRAG_CHECKS[8], !!received, received || "no receive line");
+              }
+            }
+          }
+        }
+      }
+    }
   }
 
   // --- Shutdown/restart: the power verbs + clean teardown. ---

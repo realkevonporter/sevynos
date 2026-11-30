@@ -750,6 +750,81 @@ check("terminal: Ctrl+C cancels the typed line, empty-prompt Ctrl+C is harmless"
   );
 });
 
+// Text drag (gap unit 16, audit #19): a press inside a selection and
+// a drag within the window moves the text — here, "world" from the end
+// of the typed line to the front of the same prompt. The Terminal's
+// input is a controlled input (value + onChangeText), so this proves
+// the drag integrates with the app's own state, not just the
+// renderer's test fixtures.
+check("terminal: dragging a selected word to the front of the prompt moves it", () => {
+  loadAs(
+    {
+      id: "terminal",
+      name: "Terminal",
+      color: "#111827",
+      glyph: ">",
+      permissions: ["cli.exec"],
+    },
+    terminalBundle,
+    () => "0\n",
+  );
+  type("hello world");
+  // Shift+Left x5 — select "world" ([6,11]).
+  for (let i = 0; i < 5; i++) {
+    Sevyn._handlers.key({ key: 105, pressed: true, shift: true });
+  }
+  const present = Sevyn._presents[Sevyn._presents.length - 1];
+  const hit = present.ops.find(
+    (o) => o.type === "rect" && o.color === "#1f2937" && o.h === 28,
+  );
+  assert.ok(hit, "terminal input rect found");
+  const midY = hit.y + 14;
+  // Press in the middle of "world" (chars are ~8.25px at fontSize 15,
+  // so x+70 is inside [6,11] with either padding), drag past the
+  // threshold, then to the front of the input, and release.
+  Sevyn._handlers.pointer({
+    type: "button",
+    x: hit.x + 70,
+    y: midY,
+    button: 1,
+    pressed: true,
+    nodeId: hit.nodeId,
+  });
+  Sevyn._handlers.pointer({
+    type: "motion",
+    x: hit.x + 90,
+    y: midY,
+    button: 0,
+    pressed: false,
+  });
+  Sevyn._handlers.pointer({
+    type: "motion",
+    x: hit.x + 2,
+    y: midY,
+    button: 0,
+    pressed: false,
+  });
+  Sevyn._handlers.pointer({
+    type: "button",
+    x: hit.x + 2,
+    y: midY,
+    button: 1,
+    pressed: false,
+    nodeId: hit.nodeId,
+  });
+  const texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(
+    texts.includes("worldhello "),
+    "word moved to the front of the prompt, texts=" + JSON.stringify(texts),
+  );
+  assert.ok(!texts.includes("hello world"), "source word is gone from its old position");
+  assert.deepEqual(
+    Sevyn._startTextDragCalls,
+    [],
+    "the move stayed inside the window — no compositor handoff",
+  );
+});
+
 check("settings: channel switch applies and logs", () => {
   let channel = "nightly";
   let aiSelected = "echo-ai";

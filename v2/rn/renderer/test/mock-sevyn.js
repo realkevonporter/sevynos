@@ -508,6 +508,13 @@ const Sevyn = {
     Sevyn._startFileDragCalls.push(paths.slice());
     return true;
   },
+  // Text drag (gap unit 16, audit #19): the same recording contract
+  // as startFileDrag — the handoff test asserts on the dragged text.
+  _startTextDragCalls: [],
+  startTextDrag(text) {
+    Sevyn._startTextDragCalls.push(text);
+    return true;
+  },
   onKey(fn) {
     handlers.key = fn;
   },
@@ -792,6 +799,7 @@ const Sevyn = {
     handlers.scroll = null;
     handlers.dragDrop = null;
     Sevyn._startFileDragCalls.length = 0;
+    Sevyn._startTextDragCalls.length = 0;
   },
 };
 

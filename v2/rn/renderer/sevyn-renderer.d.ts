@@ -93,12 +93,22 @@ export interface DragDropEvent {
   mimes?: string[];
   paths?: string[];
   dropped?: boolean;
+  // Incoming text (gap unit 16, audit #19): the dragged text, when
+  // the offer carries "text/plain" — delivered on drop.
+  text?: string;
+  // The action the compositor chose for the drag (gap unit 16):
+  // "move" deletes the source selection on dragend, "copy" (or
+  // unknown) leaves it in place.
+  action?: "move" | "copy";
 }
 export function subscribeDragDrop(fn: (ev: DragDropEvent) => boolean | void): () => void;
 // Start a Wayland DnD drag carrying the given absolute paths (gap
 // unit 15, audit #18). Returns false when there is no compositor
 // drag to start (headless runs, or no data device).
 export function startFileDrag(paths: string[]): boolean;
+// Start a Wayland DnD drag carrying the given text (gap unit 16,
+// audit #19). Same return contract as startFileDrag.
+export function startTextDrag(text: string): boolean;
 // Context-menu key handler (gap unit 9, audit #12). The open
 // ContextMenu (./context-menu.js) registers a handler that owns the
 // navigation keys while it is mounted; handleKey offers each pressed

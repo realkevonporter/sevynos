@@ -1,4 +1,5 @@
-// SevynOS v2 — file-drag test (gap build unit 15).
+// SevynOS v2 — file-drag test (gap build unit 15; text drag added
+// by gap build unit 16).
 //
 // Drives the URI-list build/parse and MIME negotiation
 // (file-drag.h) with no Wayland, no compositor and no Hermes:
@@ -7,7 +8,9 @@
 //   2. parseUriList recovers the paths (round-trip), skipping
 //      comments, blanks, non-file URIs, relative paths, and lines
 //      with malformed escapes;
-//   3. selectFileMime accepts exactly "text/uri-list" and nothing else.
+//   3. selectFileMime accepts exactly "text/uri-list" and nothing else;
+//   4. selectDragMime (unit 16) picks the drag MIME: files first,
+//      then plain text, empty when the offer carries neither.
 //
 // The Wayland wiring (wayland.cc offers the source, receives the
 // offer) is proven by the host-compile job and by the QEMU
@@ -109,6 +112,24 @@ int main() {
     check(selectFileMime({}).empty(), "mime: empty offer list -> empty");
     check(selectFileMime({"text/uri-list;charset=utf-8"}).empty(),
           "mime: suffixed variant is not the file MIME");
+  }
+
+  // 4. Drag MIME negotiation (gap unit 16, audit #19).
+  {
+    check(selectDragMime({"text/plain"}) == "text/plain",
+          "drag mime: plain text accepted");
+    check(selectDragMime({"text/plain;charset=utf-8"}) ==
+              "text/plain;charset=utf-8",
+          "drag mime: Chromium's suffixed text variant accepted");
+    check(selectDragMime({"text/uri-list", "text/plain"}) ==
+              "text/uri-list",
+          "drag mime: files win when an offer carries both");
+    check(selectDragMime({"image/png", "text/plain", "text/html"}) ==
+              "text/plain",
+          "drag mime: text picked out of a mixed offer");
+    check(selectDragMime({"image/png", "text/html"}).empty(),
+          "drag mime: neither files nor text -> empty");
+    check(selectDragMime({}).empty(), "drag mime: empty offer list -> empty");
   }
 
   if (failures != 0) {
