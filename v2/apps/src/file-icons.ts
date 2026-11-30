@@ -1,36 +1,33 @@
 /**
  * SPDX-License-Identifier: GPL-3.0-or-later
  *
- * Direction-C file/folder icons for File Explorer (ported from the
- * #122 File Explorer: same tile colors, same extension mapping, same
- * function names).
+ * Yaru file/folder icons for File Explorer. The icon is the staged
+ * PNG from v2/shell/icons/file-icons/ (coloured by the user's
+ * accent); the tile color and glyph below survive as the fallback
+ * for a missing file, the Dock's contract.
  *
- * v2 has no icon font and no new PNG assets in this port, so the tile
- * is a solid color View (the type's brand color — the gradient
- * mid-point, same convention as the shell's application tiles) with a
- * white text glyph on it. glyphForIcon maps each icon name to its
- * glyph character.
+ * (Ported from the #122 File Explorer: same extension mapping,
+ * same function names. v2 has no icon font, so the fallback glyph
+ * is a white text character on the type's brand color.)
  */
+
+import type { SpecialFolder } from "./icons";
+import { specialFolderFor } from "./icons";
 
 export type FileIconName =
   "folder" | "image" | "music-note" | "film" | "gear" | "file-text" | "hard-drive";
 
+/** The tile kind for a file or folder entry — a drive is not an entry. */
 export type FileTileKind =
-  | "folder"
-  | "image"
-  | "video"
-  | "audio"
-  | "code"
-  | "document"
-  | "archive"
-  | "drive"
-  | "file";
+  "folder" | "image" | "video" | "audio" | "code" | "document" | "archive" | "file";
 
 export interface FileTile {
   readonly icon: FileIconName;
-  /** Tile background: the type's brand color (gradient mid-point). */
+  /** Tile background: the type's brand color (the fallback glyph). */
   readonly tileColor: string;
   readonly kind: FileTileKind;
+  /** Standard-folder emblem, for directories named like one. */
+  readonly special: SpecialFolder | null;
 }
 
 const TILE_COLORS: Readonly<Record<FileTileKind, string>> = {
@@ -41,7 +38,6 @@ const TILE_COLORS: Readonly<Record<FileTileKind, string>> = {
   code: "#0EA5C9",
   document: "#3B82F6",
   archive: "#E8930C",
-  drive: "#1D9BF0",
   file: "#64748B",
 };
 
@@ -89,17 +85,24 @@ function tileKindFor(name: string, kind: "file" | "directory"): FileTileKind {
   return "file";
 }
 
-/** Direction-C tile (icon + tile color) for a file or folder entry. */
+/** Yaru icon (icon + kind + emblem) for a file or folder entry. */
 export function fileTileForEntry(name: string, kind: "file" | "directory"): FileTile {
   const tileKind = tileKindFor(name, kind);
   return {
     icon: getFileIcon(name, kind),
     tileColor: TILE_COLORS[tileKind],
     kind: tileKind,
+    special: kind === "directory" ? specialFolderFor(name) : null,
   };
 }
 
-/** Direction-C tile for a drive / device row. */
-export function driveTile(): FileTile {
-  return { icon: "hard-drive", tileColor: DRIVE_TILE_COLOR, kind: "drive" };
+/** Direction-C tile for a drive / device row — not an entry, so it
+ * has no icon kind (drives keep the old hard-drive tile). */
+export function driveTile() {
+  return {
+    icon: "hard-drive" as const,
+    tileColor: DRIVE_TILE_COLOR,
+    kind: "drive" as const,
+    special: null,
+  };
 }

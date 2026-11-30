@@ -36,6 +36,9 @@ fs.writeFileSync(
     "export * as icons from " +
     JSON.stringify(path.join(__dirname, "..", "src", "file-icons.ts")) +
     ";\n" +
+    "export * as iconPaths from " +
+    JSON.stringify(path.join(__dirname, "..", "src", "icons.ts")) +
+    ";\n" +
     "export * as selection from " +
     JSON.stringify(path.join(__dirname, "..", "..", "rn", "renderer", "selection.ts")) +
     ";\n" +
@@ -58,7 +61,16 @@ esbuild.buildSync({
   outfile: bundle,
   logLevel: "silent",
 });
-const { clipboard, volumes, icons, selection, marquee, drag, iconDrag } = require(bundle);
+const {
+  clipboard,
+  volumes,
+  icons,
+  iconPaths,
+  selection,
+  marquee,
+  drag,
+  iconDrag,
+} = require(bundle);
 
 const cutDir = {
   kind: "cut",
@@ -306,6 +318,7 @@ check("file-icons: fileTileForEntry varies the tile color by type", () => {
     icon: "folder",
     tileColor: "#F5A623",
     kind: "folder",
+    special: null,
   });
   assert.equal(icons.fileTileForEntry("photo.png", "file").kind, "image");
   assert.equal(icons.fileTileForEntry("clip.mp4", "file").kind, "video");
@@ -314,6 +327,64 @@ check("file-icons: fileTileForEntry varies the tile color by type", () => {
   assert.equal(icons.fileTileForEntry("notes.txt", "file").kind, "document");
   assert.equal(icons.fileTileForEntry("backup.zip", "file").kind, "archive");
   assert.equal(icons.fileTileForEntry("unknown.xyz", "file").kind, "file");
+});
+
+check("file-icons: standard folders carry their emblem, others none", () => {
+  assert.equal(icons.fileTileForEntry("Documents", "directory").special, "documents");
+  assert.equal(icons.fileTileForEntry("Downloads", "directory").special, "downloads");
+  assert.equal(icons.fileTileForEntry("Music", "directory").special, "music");
+  assert.equal(icons.fileTileForEntry("Pictures", "directory").special, "pictures");
+  assert.equal(icons.fileTileForEntry("Videos", "directory").special, "videos");
+  assert.equal(icons.fileTileForEntry("Public", "directory").special, "public");
+  assert.equal(icons.fileTileForEntry("Templates", "directory").special, "templates");
+  assert.equal(icons.fileTileForEntry("Desktop", "directory").special, "desktop");
+  assert.equal(icons.fileTileForEntry("Photos", "directory").special, null);
+  assert.equal(icons.fileTileForEntry("notes.txt", "file").special, null);
+});
+
+check("file-icons: normalizeAccent defaults unknown or empty to violet", () => {
+  assert.equal(iconPaths.normalizeAccent("coral"), "coral");
+  assert.equal(iconPaths.normalizeAccent("neutral"), "neutral");
+  assert.equal(iconPaths.normalizeAccent(""), "violet");
+  assert.equal(iconPaths.normalizeAccent("orange"), "violet");
+  assert.equal(iconPaths.normalizeAccent("Violet"), "violet");
+});
+
+check("file-icons: specialFolderFor matches the exact XDG names", () => {
+  assert.equal(iconPaths.specialFolderFor("Documents"), "documents");
+  assert.equal(iconPaths.specialFolderFor("Desktop"), "desktop");
+  assert.equal(iconPaths.specialFolderFor("documents"), null);
+  assert.equal(iconPaths.specialFolderFor("Photos"), null);
+});
+
+check("file-icons: fileIconPath resolves the staged PNG by kind and accent", () => {
+  const dir = "/usr/share/sevyn/shell/file-icons/";
+  assert.equal(iconPaths.fileIconPath("folder", "violet"), dir + "folder-violet.png");
+  assert.equal(iconPaths.fileIconPath("document", "coral"), dir + "document-coral.png");
+  assert.equal(
+    iconPaths.fileIconPath("folder", "neutral", "light"),
+    dir + "folder-neutral-onlight.png",
+  );
+  assert.equal(
+    iconPaths.fileIconPath("folder", "neutral", "dark"),
+    dir + "folder-neutral-ondark.png",
+  );
+  assert.equal(
+    iconPaths.fileIconPath("folder", "neutral"),
+    dir + "folder-neutral-onlight.png",
+  );
+  assert.equal(
+    iconPaths.fileIconPath("folder", "violet", "light", "documents"),
+    dir + "folder-documents-violet.png",
+  );
+  assert.equal(iconPaths.fileIconPath("image", "teal"), dir + "image-teal.png");
+});
+
+check("file-icons: fileIconWidth keeps folders and files at the same height", () => {
+  assert.equal(iconPaths.fileIconWidth("folder", 48), 57);
+  assert.equal(iconPaths.fileIconWidth("document", 48), 40);
+  assert.equal(iconPaths.fileIconWidth("folder", 24), 29);
+  assert.equal(iconPaths.fileIconWidth("document", 24), 20);
 });
 
 check("file-icons: every type gets a distinct tile color", () => {
@@ -337,6 +408,7 @@ check("file-icons: driveTile is a hard-drive glyph on the drive color", () => {
     icon: "hard-drive",
     tileColor: "#1D9BF0",
     kind: "drive",
+    special: null,
   });
 });
 

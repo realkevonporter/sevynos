@@ -38,6 +38,7 @@ import {
   normalizeWallpaperColor,
   wallpaperVariantFor,
 } from "./wallpaper-variants";
+import { normalizeAccent } from "./icons";
 import { subscribeApps, getAppsSnapshot } from "../../rn/renderer/sevyn-renderer";
 import type { ContextMenuEvent } from "../../rn/renderer/sevyn-renderer";
 import { ContextMenu } from "../../rn/renderer/context-menu";
@@ -265,6 +266,10 @@ export function Shell(): React.ReactElement {
   const wallpaperStyle = normalizeWallpaperStyle(readSetting("wallpaperStyle"));
   const wallpaperColor = normalizeWallpaperColor(readSetting("wallpaperColor"));
   const variant = wallpaperVariantFor(wallpaperStyle, wallpaperColor);
+  // Accent (folder/file icon colour): re-read on every render, so
+  // a choice picked in Settings applies when Settings closes, the
+  // same as the wallpaper above.
+  const accent = normalizeAccent(readSetting("accent"));
 
   return (
     <View
@@ -307,7 +312,7 @@ export function Shell(): React.ReactElement {
           >
             {/* Desktop icons paint over the wallpaper, under the
             centered welcome text. */}
-            <DesktopIcons onLaunch={onLaunch} />
+            <DesktopIcons onLaunch={onLaunch} accent={accent} />
             {showStarting ? (
               <Text style={{ fontSize: 22, color: "#ffffff", textAlign: "center" }}>
                 {"Starting " + (app as ShellApp).name + "…"}

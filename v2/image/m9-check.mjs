@@ -2021,11 +2021,36 @@ async function main() {
   await termCmd(b, "files write /data/notes/hello.txt Hello M9");
   // File drag (gap unit 15): the drag source file and the desktop
   // drop target. /data/Desktop is not seeded in this image, so the
-  // test creates it; the file is the only top-level file in /data
-  // (everything else up there is a directory), so its document tile
-  // (#3B82F6) is unique in the Files list column below the header.
+  // test creates it. drag-me.txt is one of TWO top-level files in
+  // /data — slot-state.json is the other (the rest up there are
+  // directories) — so its Yaru white document icon is NOT unique
+  // in the Files list column: slot-state.json's white code icon and
+  // the ".." row's white up-arrow share it. The headless probe
+  // below locates drag-me.txt's row by name instead; the pixel
+  // search in the drag section is band-scoped to that row.
   await termCmd(b, "files mkdir /data/Desktop");
   await termCmd(b, "files write /data/drag-me.txt Drag M9");
+  // Headless probe for the file drag: run Files headless and read
+  // drag-me.txt's row index from its ops texts. The host logs
+  // compact ops ONLY in headless mode — the windowed list cannot be
+  // probed from the ops log — and the row order is raw readdir
+  // order, so the check must not assume it. The headless run lists
+  // the same /data at the same moment, so the row index carries
+  // over to the windowed list; the band is derived from the window
+  // geometry in the drag section. Entry j's band sits 36px below
+  // the ".." row's band, so the text centres differ by 36 * (j+1).
+  const filesOps = await appRun(
+    "files",
+    "--name Files --color #3b82f6 --glyph F --permissions cli.exec",
+  );
+  const dragMeText = (filesOps?.texts || []).find((t) => t.t === "drag-me.txt");
+  const dotDotText = (filesOps?.texts || []).find((t) => t.t === "..");
+  const dragMeRow =
+    dragMeText && dotDotText
+      ? Math.round(
+          (dragMeText.y + dragMeText.h / 2 - (dotDotText.y + dotDotText.h / 2)) / 36,
+        ) - 1
+      : null;
   const notesOps = await appRun(
     "notes",
     "--name Notes --color #eab308 --glyph N --permissions cli.exec",
@@ -2557,25 +2582,52 @@ async function main() {
     win.files = filesFront.box;
     // File drag (gap unit 15, audit #18): drag drag-me.txt out of
     // the Files window onto the desktop. The source row is found by
-    // its document tile (#3B82F6) in the list column below the
-    // header — the only such tile there, since drag-me.txt is the
-    // only top-level file in /data. The release point is the first
+    // NAME first, pixels second: the headless probe above located
+    // drag-me.txt's row, and the white icon search runs only inside
+    // that single 36px row band (same icon column, x 184–204
+    // window-relative, pure white at tolerance 3; the list
+    // background is #f9fafb, 6/5/4 per channel away, so tol 3
+    // excludes it). A global search cannot work — slot-state.json's
+    // white code icon and the ".." row's white up-arrow share the
+    // column, so a whole-column box spans all three elements
+    // (19x196 on head d34c593c) and can never be one tile. The
+    // release point is the first
     // free desktop candidate (below the top bar, clear of every
     // top bar, clear of every window). The move is proven by the
     // shell's DESKTOP drop log line; the icon it leaves on the
     // desktop is proven after the windows close below.
     if (filesFront.box) {
       const filesShot = await shot(b.qmp, join(OUT, "m9-shot-drag-source.ppm"));
-      const tile = colorBox(filesShot, 59, 130, 246, 12, {
+      // The column-wide white box before the drag, for the refresh
+      // comparison below: drag-me.txt's ~372 white pixels leave,
+      // the ".." arrow and slot-state.json's icon stay.
+      const colBefore = colorBox(filesShot, 255, 255, 255, 3, {
         x0: filesFront.box.x + 168,
         y0: filesFront.box.y + 112,
-        x1: filesFront.box.x + filesFront.box.w,
+        x1: filesFront.box.x + 208,
         y1: filesShot.height - 96,
       });
+      // Row band in screen coords: the list content starts
+      // LIST_TOP (108) below the window top, padded 8px, with the
+      // ".." row first (36px) and entry j after it — so entry j's
+      // band top is window-top + 152 + 36j. A null row (the probe
+      // found no drag-me.txt text) fails the check loudly instead
+      // of dragging the wrong row.
+      const rowY =
+        dragMeRow === null ? null : filesFront.box.y + 108 + 8 + 36 + dragMeRow * 36;
+      const tile =
+        rowY === null
+          ? null
+          : colorBox(filesShot, 255, 255, 255, 3, {
+              x0: filesFront.box.x + 168,
+              y0: rowY,
+              x1: filesFront.box.x + 208,
+              y1: rowY + 36,
+            });
       check(
         "m9: file drag source row found (one document tile in the list)",
-        !!tile && tile.w >= 20 && tile.w <= 28 && tile.h >= 20 && tile.h <= 28,
-        JSON.stringify(tile),
+        !!tile && tile.w >= 16 && tile.w <= 28 && tile.h >= 20 && tile.h <= 28,
+        JSON.stringify({ row: dragMeRow, tile }),
       );
       if (tile) {
         const covered = [calcFront.box, filesFront.box]
@@ -2626,20 +2678,26 @@ async function main() {
           );
           check("m9: file drag to desktop moves the file (DESKTOP drop log)", !!dropLine);
           // The source refreshes after the drop (the dragend
-          // refresh): re-screenshot the Files window and prove the
-          // document tile is gone from the list column — drag-me.txt
-          // was the only top-level file in /data.
+          // refresh): re-screenshot the Files window and prove one
+          // file icon left the list column. A band-scoped "tile
+          // gone" check cannot work here — the rows below the
+          // dragged one shift up a pitch, so slot-state.json's icon
+          // can land in drag-me.txt's old band. Compare the column
+          // instead: drag-me.txt's ~372 white pixels leave while
+          // the ".." arrow (~33) and slot-state.json's icon (~375)
+          // stay, so the column total must drop by at least 250 —
+          // a folder leaving instead would change it by 0.
           const afterShot = await shot(b.qmp, join(OUT, "m9-shot-drag-after.ppm"));
-          const gone = colorBox(afterShot, 59, 130, 246, 12, {
+          const colAfter = colorBox(afterShot, 255, 255, 255, 3, {
             x0: filesFront.box.x + 168,
             y0: filesFront.box.y + 112,
-            x1: filesFront.box.x + filesFront.box.w,
+            x1: filesFront.box.x + 208,
             y1: afterShot.height - 96,
           });
           check(
             "m9: file drag source refreshes (document tile gone from the list)",
-            !gone,
-            JSON.stringify(gone),
+            !!colAfter && !!colBefore && colAfter.n < colBefore.n - 250,
+            JSON.stringify({ before: colBefore, after: colAfter }),
           );
         } else {
           check(
@@ -2758,22 +2816,24 @@ async function main() {
   // File drag (gap unit 15): the moved file now has a desktop icon
   // — the shell re-renders on the app STOPPED event, so the icon
   // appears without a manual refresh. It is the only icon on the
-  // desktop (the drag created /data/Desktop), a 48px document tile
-  // at the first grid slot (24,70)-(128,162).
+  // desktop (the drag created /data/Desktop), a 40x48 white
+  // document (Yaru icon, document-violet.png) at the first grid
+  // slot — the icon is centred in the 104px cell at (56,78). The
+  // search region stops above the name text, which is white too.
   const deskShot = await shot(b.qmp, join(OUT, "m9-shot-drag-desktop.ppm"));
-  const deskIcon = colorBox(deskShot, 59, 130, 246, 12, {
-    x0: 24,
-    y0: 70,
-    x1: 130,
-    y1: 165,
+  const deskIcon = colorBox(deskShot, 255, 255, 255, 12, {
+    x0: 50,
+    y0: 74,
+    x1: 102,
+    y1: 130,
   });
   check(
-    "m9: dragged file leaves a desktop icon (48px document tile)",
+    "m9: dragged file leaves a desktop icon (40x48 white document)",
     !!deskIcon &&
-      deskIcon.w >= 40 &&
-      deskIcon.w <= 56 &&
-      deskIcon.h >= 40 &&
-      deskIcon.h <= 56,
+      deskIcon.w >= 36 &&
+      deskIcon.w <= 44 &&
+      deskIcon.h >= 44 &&
+      deskIcon.h <= 52,
     JSON.stringify(deskIcon),
   );
   // Focus settles back onto the Terminal a beat after the close —
@@ -2825,6 +2885,22 @@ async function main() {
         "window: new terminal window takes keyboard focus (typed command runs)",
         !!focusOk,
       );
+      // Post-drag capture (file drag, gap unit 15): the moved
+      // file's fate in names, not pixels. `files list` prints into
+      // this Terminal (never to the serial log), so screenshot it:
+      // /data must no longer hold drag-me.txt and /data/Desktop
+      // must hold it. This settles the open question from the
+      // d34c593c run, where a folder row left /data with no DESKTOP
+      // drop log line. Runs here because focus is proven above —
+      // this is the first terminal after the drag that is known to
+      // take typed commands. A capture, not a check: it never fails
+      // the run.
+      if (focusOk) {
+        await termCmd(b, "files list /data", 60000);
+        await termCmd(b, "files list /data/Desktop", 60000);
+        await sleep(2000);
+        await shot(b.qmp, join(OUT, "m9-shot-drag-listing.ppm"));
+      }
     } else {
       check(
         "window: new terminal window takes keyboard focus (typed command runs)",

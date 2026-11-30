@@ -25,7 +25,7 @@ Regenerate: python3 v2/shell/icons/build_icons.py   (from the repo root)
 import math
 import os
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFilter
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = HERE  # icons land next to this script: v2/shell/icons/
@@ -424,6 +424,381 @@ def main():
     sheet.convert("RGB").save(os.path.join(OUT, "preview-dock.png"))
     print("wrote", len(APPS), "dock icons + variants +",
           len(SYMBOLS), "symbols to", OUT)
+    build_file_icons()
+
+
+# ---------------------------------------------------------------- file/folder icons
+# Yaru style (Kevon, 2026-11-30 — "Just make ours like Ubuntu's"):
+# a wide squat folder, back piece + tab DARKER than the front, the
+# tab swooping down in an S-curve on the top-left, the front body
+# inset so the back shows as a thin sliver at the top and sides;
+# white documents with a folded corner, accent glyphs, and exactly
+# the same height as the folders (Kevon's correction, 2026-11-30).
+# Geometry measured from the real Yaru asset (ubuntu/yaru master,
+# icons/Yaru/256x256/places/folder.png): opaque bbox 242x206,
+# aspect W/H 1.169, front #DA5B2A, back/tab #A22805.
+#
+# One 256px-tall master per icon: the PNG is 256 tall including a
+# 16px shadow zone at the bottom, so the visible icon is 240 tall
+# and folders/files share the same height. The soft shadow is baked
+# into the PNG alpha (the host painter has no blur/shadow op).
+# The host painter draws images with bilinear sampling, so one
+# master scales cleanly to every display size (no per-size assets).
+#
+# Colour: the folder takes the user's accent (six accents from
+# v2/rn/renderer/tokens.js), NOT Ubuntu orange — violet default.
+# The back is the front darkened in HLS (lightness x 0.73, same
+# hue/saturation): that reproduces the confirmed mockup's violet
+# back #2E2EB0 from the #5B5BD6 front (asserted below — the
+# earlier x0.6 guess gives #252592, too dark). Neutral is
+# monochrome: its light fill #14141A is invisible on the dark
+# desktop and its dark fill #FAFAFA invisible in light Files, so
+# neutral folders ship in two surface variants (ondark/onlight);
+# every other accent ships one fill that reads on both surfaces.
+# File documents are white on both surfaces, so file glyphs never
+# need a surface variant (neutral glyph #14141A on white).
+
+import colorsys
+
+FI_H = 256            # PNG height, shadow zone included
+FI_VISIBLE = 240      # visible icon height (equal for folders + files)
+FI_PAD = 12           # side padding so the baked shadow fades fully
+FI_FOLDER_W = 281     # 240 * 1.169 (Yaru aspect)
+FI_FILE_W = 190       # 240 * 0.793
+FI_SHADOW_DY = 7
+FI_SHADOW_ALPHA = 70
+FI_SHADOW_BLUR = 9
+FI_FOLD = "#E5E7EB"   # folded corner, light gray (Yaru)
+FI_FOLD_EDGE = "#D1D5DB"
+
+# Accent light fills (v2/rn/renderer/tokens.js, accents.*.light).
+FI_ACCENTS = {
+    "violet": "#5B5BD6",
+    "coral": "#FF6B4A",
+    "teal": "#0EA5A5",
+    "rose": "#E84A7A",
+    "sky": "#0284C7",
+    "neutral": "#14141A",
+}
+FI_NEUTRAL_DARK = "#FAFAFA"  # neutral folder on a dark surface
+
+# Special folders (Ubuntu's Files emblems): the plain folder plus
+# one emblem variant per standard folder.
+FI_FOLDER_SPECIALS = [
+    None, "desktop", "documents", "downloads", "music",
+    "pictures", "videos", "public", "templates",
+]
+FI_FILE_KINDS = ["image", "audio", "video", "code", "document",
+                 "archive", "file"]
+
+
+def fi_back(front_hex):
+    """Back/tab colour: the front darkened in HLS (lightness x 0.73)."""
+    h = front_hex.lstrip("#")
+    r, g, b = (int(h[i:i + 2], 16) / 255 for i in (0, 2, 4))
+    hh, ll, ss = colorsys.rgb_to_hls(r, g, b)
+    r2, g2, b2 = colorsys.hls_to_rgb(hh, ll * 0.73, ss)
+    return (round(r2 * 255), round(g2 * 255), round(b2 * 255))
+
+
+def fi_folder_filename(special, accent, surface):
+    base = "folder" + ("" if special is None else "-" + special)
+    if accent == "neutral":
+        return "%s-neutral-on%s.png" % (base, surface)
+    return "%s-%s.png" % (base, accent)
+
+
+def fi_file_filename(kind, accent):
+    return "%s-%s.png" % (kind, accent)
+
+
+def _fi_cubic(p0, p1, p2, p3, n=24):
+    pts = []
+    for i in range(n + 1):
+        t = i / n
+        mt = 1 - t
+        pts.append((
+            mt ** 3 * p0[0] + 3 * mt * mt * t * p1[0]
+            + 3 * mt * t * t * p2[0] + t ** 3 * p3[0],
+            mt ** 3 * p0[1] + 3 * mt * mt * t * p1[1]
+            + 3 * mt * t * t * p2[1] + t ** 3 * p3[1],
+        ))
+    return pts
+
+
+def _folder_back_points(w, h):
+    """Back piece + tab outline (1x icon space, origin top-left).
+
+    Tab top y=6, swooping down to the body top y=22; the front body
+    sits at y=41, so ~19px of back shows above it. Tab width ~37%.
+    """
+    pts = [(14, 6), (74, 6)]
+    pts += _fi_cubic((74, 6), (94, 6), (86, 22), (105, 22))
+    pts += [(w - 17, 22), (w - 6, 26), (w, 39)]
+    pts += [(w, h - 17), (w - 6, h - 4), (w - 17, h)]
+    pts += [(17, h), (6, h - 4), (0, h - 17)]
+    pts += [(0, 23), (4, 12), (8, 8)]
+    return pts
+
+
+# ---------------------------------------------------------------- glyphs (100-space)
+# Each takes (d, x0, y0, k, color): d is a 4x ImageDraw, (x0, y0)
+# the glyph box's top-left in 4x coords, k = box/100 in 4x units.
+# Coords below are in 100-space; widths are % of the box.
+
+def _g_mountains(d, x0, y0, k, c, bg=None):
+    d.ellipse([(x0 + 60 * k, y0 + 12 * k), (x0 + 78 * k, y0 + 30 * k)],
+              fill=c)
+    d.polygon([(x0 + 8 * k, y0 + 88 * k), (x0 + 32 * k, y0 + 42 * k),
+               (x0 + 48 * k, y0 + 64 * k), (x0 + 64 * k, y0 + 38 * k),
+               (x0 + 92 * k, y0 + 88 * k)], fill=c)
+
+
+def _g_note(d, x0, y0, k, c, bg=None):
+    d.ellipse([(x0 + 14 * k, y0 + 70 * k), (x0 + 32 * k, y0 + 88 * k)],
+              fill=c)
+    d.ellipse([(x0 + 62 * k, y0 + 70 * k), (x0 + 80 * k, y0 + 88 * k)],
+              fill=c)
+    d.rectangle([(x0 + 28 * k, y0 + 14 * k), (x0 + 33 * k, y0 + 74 * k)],
+                fill=c)
+    d.rectangle([(x0 + 76 * k, y0 + 14 * k), (x0 + 81 * k, y0 + 74 * k)],
+                fill=c)
+    d.rectangle([(x0 + 28 * k, y0 + 14 * k), (x0 + 81 * k, y0 + 26 * k)],
+                fill=c)
+
+
+def _g_play(d, x0, y0, k, c, bg=None):
+    d.polygon([(x0 + 28 * k, y0 + 16 * k), (x0 + 28 * k, y0 + 84 * k),
+               (x0 + 80 * k, y0 + 50 * k)], fill=c)
+
+
+def _g_code(d, x0, y0, k, c, bg=None):
+    w = max(1, round(8 * k))
+    d.line([(x0 + 36 * k, y0 + 22 * k), (x0 + 14 * k, y0 + 50 * k),
+            (x0 + 36 * k, y0 + 78 * k)], fill=c, width=w, joint="curve")
+    d.line([(x0 + 64 * k, y0 + 22 * k), (x0 + 86 * k, y0 + 50 * k),
+            (x0 + 64 * k, y0 + 78 * k)], fill=c, width=w, joint="curve")
+    d.line([(x0 + 55 * k, y0 + 16 * k), (x0 + 45 * k, y0 + 84 * k)],
+           fill=c, width=w)
+
+
+def _g_lines(d, x0, y0, k, c, bg=None):
+    for y1, y2, x2 in ((24, 31, 84), (41, 48, 84), (58, 65, 84),
+                       (75, 82, 64)):
+        d.rectangle([(x0 + 16 * k, y0 + y1 * k), (x0 + x2 * k, y0 + y2 * k)],
+                    fill=c)
+
+
+def _g_archive(d, x0, y0, k, c, bg=None):
+    # Box with a lid: the lid and body are split by a gap in the
+    # background colour, with a clasp bridging it.
+    bg = bg or (255, 255, 255, 255)
+    d.rounded_rectangle([(x0 + 14 * k, y0 + 28 * k), (x0 + 86 * k, y0 + 48 * k)],
+                        radius=5 * k, fill=c)
+    d.rounded_rectangle([(x0 + 18 * k, y0 + 54 * k), (x0 + 82 * k, y0 + 88 * k)],
+                        radius=5 * k, fill=c)
+    d.rectangle([(x0 + 14 * k, y0 + 48 * k), (x0 + 86 * k, y0 + 54 * k)],
+                fill=bg)
+    d.rectangle([(x0 + 44 * k, y0 + 40 * k), (x0 + 56 * k, y0 + 60 * k)],
+                fill=c)
+
+
+def _g_document(d, x0, y0, k, c, bg=None):
+    # Small page emblem (Documents folder): the page is the glyph
+    # colour; the fold and lines are the background colour, so they
+    # show (an all-white page would be a blank rectangle).
+    bg = bg or (255, 255, 255, 255)
+    d.rounded_rectangle([(x0 + 26 * k, y0 + 12 * k), (x0 + 74 * k, y0 + 88 * k)],
+                        radius=6 * k, fill=c)
+    d.polygon([(x0 + 58 * k, y0 + 12 * k), (x0 + 74 * k, y0 + 12 * k),
+               (x0 + 74 * k, y0 + 28 * k)], fill=bg)
+    for y1, y2, x2 in ((42, 46, 66), (54, 58, 66), (66, 70, 58)):
+        d.rectangle([(x0 + 34 * k, y0 + y1 * k), (x0 + x2 * k, y0 + y2 * k)],
+                    fill=bg)
+
+
+def _g_download(d, x0, y0, k, c, bg=None):
+    d.rectangle([(x0 + 44 * k, y0 + 10 * k), (x0 + 56 * k, y0 + 56 * k)],
+                fill=c)
+    d.polygon([(x0 + 22 * k, y0 + 50 * k), (x0 + 78 * k, y0 + 50 * k),
+               (x0 + 50 * k, y0 + 82 * k)], fill=c)
+    d.rectangle([(x0 + 20 * k, y0 + 88 * k), (x0 + 80 * k, y0 + 94 * k)],
+                fill=c)
+
+
+def _g_film(d, x0, y0, k, c, bg=None):
+    d.rounded_rectangle([(x0 + 20 * k, y0 + 24 * k), (x0 + 80 * k, y0 + 76 * k)],
+                        radius=6 * k, outline=c, width=max(1, round(7 * k)))
+    d.polygon([(x0 + 38 * k, y0 + 36 * k), (x0 + 38 * k, y0 + 64 * k),
+               (x0 + 66 * k, y0 + 50 * k)], fill=c)
+
+
+def _g_share(d, x0, y0, k, c, bg=None):
+    w = max(1, round(7 * k))
+    d.line([(x0 + 28 * k, y0 + 50 * k), (x0 + 72 * k, y0 + 24 * k)],
+           fill=c, width=w)
+    d.line([(x0 + 28 * k, y0 + 50 * k), (x0 + 72 * k, y0 + 76 * k)],
+           fill=c, width=w)
+    for cx, cy in ((28, 50), (72, 24), (72, 76)):
+        d.ellipse([(x0 + (cx - 11) * k, y0 + (cy - 11) * k),
+                   (x0 + (cx + 11) * k, y0 + (cy + 11) * k)], fill=c)
+
+
+def _g_pencil(d, x0, y0, k, c, bg=None):
+    # Diagonal pencil: hexagonal body + wood tip, the tip separated
+    # from the body by a line in the background colour.
+    bg = bg or (255, 255, 255, 255)
+    d.polygon([(x0 + 30 * k, y0 + 58 * k), (x0 + 60 * k, y0 + 28 * k),
+               (x0 + 72 * k, y0 + 40 * k), (x0 + 42 * k, y0 + 70 * k)],
+              fill=c)
+    d.polygon([(x0 + 30 * k, y0 + 58 * k), (x0 + 42 * k, y0 + 70 * k),
+               (x0 + 24 * k, y0 + 80 * k)], fill=c)
+    d.line([(x0 + 30 * k, y0 + 58 * k), (x0 + 42 * k, y0 + 70 * k)],
+           fill=bg, width=max(1, round(3 * k)))
+
+
+def _g_monitor(d, x0, y0, k, c, bg=None):
+    d.rounded_rectangle([(x0 + 16 * k, y0 + 18 * k), (x0 + 84 * k, y0 + 62 * k)],
+                        radius=6 * k, fill=c)
+    d.rectangle([(x0 + 46 * k, y0 + 62 * k), (x0 + 54 * k, y0 + 76 * k)],
+                fill=c)
+    d.rectangle([(x0 + 32 * k, y0 + 76 * k), (x0 + 68 * k, y0 + 82 * k)],
+                fill=c)
+
+
+# Emblem on a special folder (white); file glyph (accent colour).
+FI_EMBLEMS = {
+    "desktop": _g_monitor,
+    "documents": _g_document,
+    "downloads": _g_download,
+    "music": _g_note,
+    "pictures": _g_mountains,
+    "videos": _g_film,
+    "public": _g_share,
+    "templates": _g_pencil,
+}
+FI_FILE_GLYPHS = {
+    "image": _g_mountains,
+    "audio": _g_note,
+    "video": _g_play,
+    "code": _g_code,
+    "document": _g_lines,
+    "archive": _g_archive,
+}
+
+
+def _fi_shadow(canvas, draw_fn, w):
+    """Baked soft shadow: the silhouette offset down, blurred."""
+    layer = Image.new("RGBA", (w * SS, FI_H * SS), (0, 0, 0, 0))
+    d = ImageDraw.Draw(layer)
+    draw_fn(d)
+    black = Image.new("RGBA", (w * SS, FI_H * SS), (0, 0, 0, 0))
+    alpha = layer.split()[3].point(lambda a: a * FI_SHADOW_ALPHA // 255)
+    black.putalpha(alpha)
+    black = black.filter(ImageFilter.GaussianBlur(FI_SHADOW_BLUR * SS))
+    canvas.alpha_composite(black, (0, FI_SHADOW_DY * SS))
+
+
+def _fi_folder(front, back, special):
+    """One folder PNG (canvas FI_FOLDER_W+2*PAD x FI_H)."""
+    w = FI_FOLDER_W + 2 * FI_PAD
+    canvas = Image.new("RGBA", (w * SS, FI_H * SS), (0, 0, 0, 0))
+    ox, oy = FI_PAD * SS, 0
+    back_pts = [(ox + x * SS, oy + y * SS)
+                for x, y in _folder_back_points(FI_FOLDER_W, FI_VISIBLE)]
+
+    def silhouette(d):
+        d.polygon(back_pts, fill=(0, 0, 0, 255))
+    _fi_shadow(canvas, silhouette, w)
+    d = ImageDraw.Draw(canvas)
+    d.polygon(back_pts, fill=back + (255,))
+    d.rounded_rectangle(
+        [(ox + 8 * SS, oy + 41 * SS),
+         (ox + (FI_FOLDER_W - 8) * SS, oy + FI_VISIBLE * SS)],
+        radius=15 * SS, fill=front + (255,))
+    if special is not None:
+        # White emblem, centred on the front body.
+        size = 78
+        x0 = ox + (FI_FOLDER_W / 2 - size / 2) * SS
+        y0 = oy + (140 - size / 2) * SS
+        FI_EMBLEMS[special](d, x0, y0, size * SS / 100,
+                            (255, 255, 255, 255), front + (255,))
+    return canvas.resize((w, FI_H), Image.LANCZOS)
+
+
+def _fi_file(glyph_rgb):
+    """One file PNG (canvas FI_FILE_W+2*PAD x FI_H). glyph None = blank."""
+    w = FI_FILE_W + 2 * FI_PAD
+    canvas = Image.new("RGBA", (w * SS, FI_H * SS), (0, 0, 0, 0))
+    ox, oy = FI_PAD * SS, 0
+
+    def silhouette(d):
+        d.rounded_rectangle(
+            [(ox, oy), (ox + FI_FILE_W * SS, oy + FI_VISIBLE * SS)],
+            radius=14 * SS, fill=(0, 0, 0, 255))
+    _fi_shadow(canvas, silhouette, w)
+    d = ImageDraw.Draw(canvas)
+    d.rounded_rectangle(
+        [(ox, oy), (ox + FI_FILE_W * SS, oy + FI_VISIBLE * SS)],
+        radius=14 * SS, fill=(255, 255, 255, 255))
+    # Folded corner (light gray), top-right.
+    fx = ox + FI_FILE_W * SS
+    d.polygon([(fx - 46 * SS, oy), (fx, oy), (fx, oy + 46 * SS)],
+              fill=hexrgb(FI_FOLD) + (255,))
+    d.line([(fx - 46 * SS, oy + 46 * SS), (fx, oy + 46 * SS)],
+           fill=hexrgb(FI_FOLD_EDGE) + (255,), width=2 * SS)
+    if glyph_rgb is not None:
+        size = 92
+        x0 = ox + (FI_FILE_W / 2 - size / 2) * SS
+        y0 = oy + (138 - size / 2) * SS
+        FI_FILE_GLYPHS[glyph_rgb[0]](d, x0, y0, size * SS / 100,
+                                     glyph_rgb[1] + (255,),
+                                     (255, 255, 255, 255))
+    return canvas.resize((w, FI_H), Image.LANCZOS)
+
+
+def build_file_icons():
+    """Generate the 105 file/folder PNGs under icons/file-icons/."""
+    out = os.path.join(OUT, "file-icons")
+    os.makedirs(out, exist_ok=True)
+    # The back rule must reproduce the confirmed mockup's violet
+    # back #2E2EB0 from the #5B5BD6 front (within 2 levels/channel).
+    vb = fi_back(FI_ACCENTS["violet"])
+    assert max(abs(a - b) for a, b in zip(vb, (46, 46, 176))) <= 2, vb
+    count = 0
+    for accent, front_hex in FI_ACCENTS.items():
+        front = hexrgb(front_hex)
+        back = fi_back(front_hex)
+        surfaces = ("dark", "light") if accent == "neutral" else (None,)
+        for surface in surfaces:
+            f = front if surface is None or surface == "light" \
+                else hexrgb(FI_NEUTRAL_DARK)
+            b = back if surface is None or surface == "light" \
+                else fi_back(FI_NEUTRAL_DARK)
+            for special in FI_FOLDER_SPECIALS:
+                name = fi_folder_filename(special, accent, surface or "dark")
+                _fi_folder(f, b, special).save(os.path.join(out, name))
+                count += 1
+        glyph = hexrgb(front_hex)
+        for kind in FI_FILE_KINDS:
+            fn = FI_FILE_GLYPHS.get(kind)
+            img = _fi_file((kind, glyph) if fn else None)
+            img.save(os.path.join(out, fi_file_filename(kind, accent)))
+            count += 1
+    # Preview sheet: violet folders (plain + 8 emblems) and files,
+    # on the dark desktop background, at display size.
+    sheet = Image.new("RGBA", (9 * 64 + 10 * 8, 2 * 56 + 24), (6, 8, 15, 255))
+    for i, special in enumerate(FI_FOLDER_SPECIALS):
+        tile = Image.open(os.path.join(
+            out, fi_folder_filename(special, "violet", "dark")))
+        tile = tile.resize((64, 54), Image.LANCZOS)
+        sheet.alpha_composite(tile, (8 + i * 72, 8))
+    for i, kind in enumerate(FI_FILE_KINDS):
+        tile = Image.open(os.path.join(out, fi_file_filename(kind, "violet")))
+        tile = tile.resize((45, 54), Image.LANCZOS)
+        sheet.alpha_composite(tile, (8 + i * 72, 72))
+    sheet.convert("RGB").save(os.path.join(OUT, "preview-file-icons.png"))
+    print("wrote", count, "file/folder icons to", out)
 
 
 if __name__ == "__main__":

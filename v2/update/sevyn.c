@@ -1578,6 +1578,7 @@ static int cmd_files(int argc, char **argv)
 #define DEFAULT_TIMEZONE "UTC"
 #define DEFAULT_SEVYN_ID_HANDLE ""
 #define DEFAULT_MODE "dark"
+#define DEFAULT_ACCENT "violet"
 
 static const char *settings_path(void)
 {
@@ -1674,6 +1675,15 @@ static int valid_mode(const char *v)
     return strcmp(v, "dark") == 0 || strcmp(v, "light") == 0;
 }
 
+static int valid_accent(const char *v)
+{
+    /* The six accents (v2/rn/renderer/tokens.js, accent.accents):
+       the folder/file icon colour, chosen in Settings → Appearance. */
+    return strcmp(v, "neutral") == 0 || strcmp(v, "violet") == 0 ||
+           strcmp(v, "coral") == 0 || strcmp(v, "teal") == 0 ||
+           strcmp(v, "rose") == 0 || strcmp(v, "sky") == 0;
+}
+
 typedef int (*settings_validator)(const char *v);
 
 typedef struct {
@@ -1693,6 +1703,7 @@ static const settings_key_def SETTINGS_KEYS[] = {
     {"timezone", DEFAULT_TIMEZONE, valid_timezone},
     {"sevynIdHandle", DEFAULT_SEVYN_ID_HANDLE, valid_sevyn_id_handle},
     {"mode", DEFAULT_MODE, valid_mode},
+    {"accent", DEFAULT_ACCENT, valid_accent},
 };
 #define SETTINGS_NKEYS (sizeof(SETTINGS_KEYS) / sizeof(SETTINGS_KEYS[0]))
 
@@ -1818,6 +1829,9 @@ static int cmd_settings_set(const char *key, const char *value)
         } else if (strcmp(key, "wallpaperColor") == 0) {
             fprintf(stderr,
                     "error: wallpaperColor must be a #rrggbb hex color\n");
+        } else if (strcmp(key, "accent") == 0) {
+            fprintf(stderr,
+                    "error: accent must be neutral|violet|coral|teal|rose|sky\n");
         } else {
             fprintf(stderr, "error: invalid value for %s\n", key);
         }

@@ -881,6 +881,21 @@ cp "$ROOT/shell/icons/hero/"*.png "$STAGE/usr/share/sevyn/shell/icons/hero/"
 cp "$ROOT/shell/icons/small/"*.png "$STAGE/usr/share/sevyn/shell/icons/small/"
 cp "$ROOT/shell/icons/title/"*.png "$STAGE/usr/share/sevyn/shell/icons/title/"
 cp "$ROOT/shell/icons/symbols/"*.png "$STAGE/usr/share/sevyn/shell/icons/symbols/"
+# File/folder icons (Yaru style, v2/shell/icons/build_icons.py):
+# staged under a separate dir so the dock e2e's 14-image count
+# under icons/ is untouched. The default (violet) folder and the
+# two neutral surface variants must exist or the build fails — a
+# missing icon would silently fall back to the monogram on the
+# desktop and in Files.
+for f in folder-violet folder-neutral-ondark folder-neutral-onlight document-violet; do
+  if [ ! -f "$ROOT/shell/icons/file-icons/$f.png" ]; then
+    echo "error: missing file icon $ROOT/shell/icons/file-icons/$f.png (run v2/shell/icons/build_icons.py)" >&2
+    exit 1
+  fi
+done
+mkdir -p "$STAGE/usr/share/sevyn/shell/file-icons"
+cp "$ROOT/shell/icons/file-icons/"*.png "$STAGE/usr/share/sevyn/shell/file-icons/"
+
 # Bundled image wallpapers (v2/shell/wallpapers/): the shell's
 # Wallpaper renders them by absolute path, so they are staged with
 # the shell. A missing file must fail the build — the wallpaper

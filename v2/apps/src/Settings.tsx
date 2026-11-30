@@ -76,6 +76,22 @@ const WALLPAPER_COLORS = [
   { name: "Teal", value: "#0F766E" },
 ] as const;
 
+/** The six accents (v2/rn/renderer/tokens.js, accents.*.light):
+    the folder/file icon colour. The swatch shows the fill. */
+const ACCENTS = [
+  { name: "Neutral", value: "neutral", fill: "#14141A" },
+  { name: "Violet", value: "violet", fill: "#5B5BD6" },
+  { name: "Coral", value: "coral", fill: "#FF6B4A" },
+  { name: "Teal", value: "teal", fill: "#0EA5A5" },
+  { name: "Rose", value: "rose", fill: "#E84A7A" },
+  { name: "Sky", value: "sky", fill: "#0284C7" },
+] as const;
+
+function readAccent(): string {
+  const { out } = runCli("sevyn settings get accent");
+  return parseField(out, "accent") ?? "violet";
+}
+
 function readChannel(): string {
   const { out } = runCli("sevyn update status");
   return parseField(out, "channel") ?? "unknown";
@@ -354,6 +370,8 @@ export function Settings(): React.ReactElement {
     readWallpaperColor(),
   );
   const [wallpaperMessage, setWallpaperMessage] = React.useState<string>("");
+  const [accent, setAccent] = React.useState<string>(() => readAccent());
+  const [accentMessage, setAccentMessage] = React.useState<string>("");
   const color = Sevyn.appColor;
   // Polish surface (b): the title bar dims when the window loses
   // keyboard focus.
@@ -600,6 +618,24 @@ export function Settings(): React.ReactElement {
         : "Wallpaper color is " + current + ".",
     );
     Sevyn.log("SETTINGS wallpaperColor=" + current);
+  }
+
+  // Accent (folder/file icon colour): written the same way as the
+  // wallpaper — the shell and Files pick it up when Settings closes.
+  function setAccentTo(next: string): void {
+    const { code } = runCli("sevyn settings set accent " + next);
+    if (code !== 0) {
+      setAccentMessage("Could not set the accent.");
+      return;
+    }
+    const current = readAccent();
+    setAccent(current);
+    setAccentMessage(
+      current === next
+        ? "Accent set to " + next + ". Applies when Settings closes."
+        : "Accent is " + current + ".",
+    );
+    Sevyn.log("SETTINGS accent=" + current);
   }
 
   async function shutdownSystem(): Promise<void> {
@@ -923,6 +959,39 @@ export function Settings(): React.ReactElement {
           height: 44,
           borderRadius: 8,
           backgroundColor: value,
+          justifyContent: "center",
+          alignItems: "center",
+          marginRight: 8,
+          marginTop: 8,
+        }}
+      >
+        {active ? (
+          <Text
+            style={{
+              fontSize: 18,
+              fontWeight: "bold",
+              color: "#ffffff",
+              textAlign: "center",
+            }}
+          >
+            ✓
+          </Text>
+        ) : null}
+      </Pressable>
+    );
+  }
+
+  function accentSwatch(name: string, value: string, fill: string): React.ReactElement {
+    const active = accent === value;
+    return (
+      <Pressable
+        key={value}
+        onPress={() => setAccentTo(value)}
+        style={{
+          width: 44,
+          height: 44,
+          borderRadius: 8,
+          backgroundColor: fill,
           justifyContent: "center",
           alignItems: "center",
           marginRight: 8,
@@ -2027,6 +2096,21 @@ export function Settings(): React.ReactElement {
           {wallpaperMessage ? (
             <Text style={{ fontSize: 14, color: "#6b7280", marginTop: 8 }}>
               {wallpaperMessage}
+            </Text>
+          ) : null}
+          <Text style={{ fontSize: 14, color: "#374151", marginTop: 16 }}>
+            Accent: {ACCENTS.find((a) => a.value === accent)?.name ?? accent}
+          </Text>
+          <Text style={{ fontSize: 14, color: "#374151", marginTop: 8 }}>
+            The colour of folders and file icons, on the desktop and in Files. It applies
+            when Settings closes.
+          </Text>
+          <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
+            {ACCENTS.map((a) => accentSwatch(a.name, a.value, a.fill))}
+          </View>
+          {accentMessage ? (
+            <Text style={{ fontSize: 14, color: "#6b7280", marginTop: 8 }}>
+              {accentMessage}
             </Text>
           ) : null}
         </View>
