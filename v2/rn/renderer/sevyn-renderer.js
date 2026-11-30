@@ -1010,8 +1010,9 @@ function wordEndAfter(value, pos) {
 // positions emitInstance draws at: Yoga layouts summed up the parent
 // chain, minus each ancestor ScrollView's scroll offset (the Yoga
 // layout alone is pre-scroll). measureBox cannot do this — it has no
-// scroll correction. Shared by TextInput (pointer/drag) and WebView
-// (embed rect).
+// scroll correction. Shared by the TextInput caret math and by the
+// WebView's embed rect (a WebView inside a ScrollView reports its
+// visible position, not its pre-scroll box).
 function absoluteBox(inst) {
   const l = Sevyn.yogaGetLayout(inst.yogaId);
   let pageX = 0;
