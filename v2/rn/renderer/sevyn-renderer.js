@@ -1006,12 +1006,13 @@ function wordEndAfter(value, pos) {
   return i;
 }
 
-// Absolute box of a TextInput in root coordinates, matching the
+// Absolute box of an instance in root coordinates, matching the
 // positions emitInstance draws at: Yoga layouts summed up the parent
 // chain, minus each ancestor ScrollView's scroll offset (the Yoga
 // layout alone is pre-scroll). measureBox cannot do this — it has no
-// scroll correction.
-function inputBox(inst) {
+// scroll correction. Shared by TextInput (pointer/drag) and WebView
+// (embed rect).
+function absoluteBox(inst) {
   const l = Sevyn.yogaGetLayout(inst.yogaId);
   let pageX = 0;
   let pageY = 0;
@@ -1070,7 +1071,7 @@ function textInputScrollX(inst, contentW) {
 // Left-aligned text is assumed, matching the caret math in
 // emitInstance.
 function offsetAtPoint(inst, px, py) {
-  const box = inputBox(inst);
+  const box = absoluteBox(inst);
   const font = fontOf(inst);
   const multiline = !!(inst.props && inst.props.multiline);
   const text = textInputValueText(inst);
@@ -1626,7 +1627,7 @@ function textInputAtPoint(x, y) {
   function walk(inst) {
     if (!inst || inst.hidden) return;
     if (inst.type === "TextInput") {
-      const box = inputBox(inst);
+      const box = absoluteBox(inst);
       if (x >= box.x && x < box.x + box.width && y >= box.y && y < box.y + box.height)
         found = inst;
     }
