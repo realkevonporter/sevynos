@@ -22,6 +22,13 @@ import { Dock } from "./Dock";
 import { AiButton } from "./AiButton";
 import { AiSidebar } from "./AiSidebar";
 import { APPS, type ShellApp } from "./apps";
+import {
+  applyOrder,
+  DOCK_ORDER_PATH,
+  moveItem,
+  readOrder,
+  writeOrder,
+} from "./order-store";
 import { StatusTray } from "./StatusTray";
 import { Wallpaper } from "./Wallpaper";
 import { DesktopIcons } from "./DesktopIcons";
@@ -57,6 +64,10 @@ export function Shell(): React.ReactElement {
     x: number;
     y: number;
   } | null>(null);
+  // Dock order (gap unit 17): a re-render trigger only — bumping
+  // this after a reorder re-reads the order file immediately (the
+  // shell otherwise re-renders on app events).
+  const [, setOrderTick] = React.useState(0);
   // AI sidebar (DESIGN.md §2.8, phase 1): the corner button opens
   // it; the sidebar closes itself. Opening it closes the power
   // menu — the two panels overlap in the top-right corner.
@@ -104,7 +115,7 @@ export function Shell(): React.ReactElement {
   const snap = React.useSyncExternalStore(subscribeApps, getAppsSnapshot);
   // appd's list is the source of truth; the built-in 12 are the
   // fallback when it is empty (appd down at first mount).
-  const apps: ShellApp[] =
+  const baseApps: ShellApp[] =
     snap.apps.length > 0
       ? snap.apps.map((a) => ({
           id: a.id,
@@ -115,6 +126,12 @@ export function Shell(): React.ReactElement {
           singleInstance: a.singleInstance !== false,
         }))
       : APPS;
+  // Dock order (gap unit 17, audit #20): the persisted order, read
+  // from the file on every render — the file is the source of truth,
+  // so a reorder survives a relaunch; unknown ids append in default
+  // order, stale ids drop. Same read-on-render pattern as the
+  // wallpaper settings and the desktop re-list.
+  const apps: ShellApp[] = applyOrder(baseApps, readOrder(DOCK_ORDER_PATH), (a) => a.id);
   const running = new Set(snap.running);
 
   const onLaunch = (appId: string) => {
@@ -183,6 +200,23 @@ export function Shell(): React.ReactElement {
     const app = apps.find((a) => a.id === appId);
     if (!app) return;
     setDockMenu({ app, x: ev.nativeEvent.x, y: ev.nativeEvent.y });
+  }
+
+  // Dock reorder (gap unit 17, audit #20): persist the new order
+  // and re-render from the file. A drop back on its own slot is a
+  // no-op — nothing is written or logged.
+  function onDockReorder(appId: string, toIndex: number): void {
+    const fromIndex = apps.findIndex((a) => a.id === appId);
+    if (fromIndex < 0 || fromIndex === toIndex) return;
+    const next = moveItem(
+      apps.map((a) => a.id),
+      fromIndex,
+      toIndex,
+    );
+    writeOrder(DOCK_ORDER_PATH, next);
+    // The m9-check assertion line: one per reorder.
+    Sevyn.log("DOCK reorder " + appId + " to " + toIndex);
+    setOrderTick((t) => t + 1);
   }
 
   const app = launching ? apps.find((a) => a.id === launching) : undefined;
@@ -267,6 +301,8 @@ export function Shell(): React.ReactElement {
         running={running}
         onLaunch={onLaunch}
         onTileContextMenu={onDockTileContextMenu}
+        onReorder={onDockReorder}
+        canDrag={() => dockMenu === null}
       />
       {/* Power menu: last child, so it paints over the desktop. The
           backdrop closes it on a tap outside; the rows run `sevyn

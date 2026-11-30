@@ -52,7 +52,17 @@
 import * as React from "react";
 import { View, Text, Pressable } from "./host";
 import { ContextMenu } from "../../rn/renderer/context-menu";
-import type { ContextMenuEvent, DragDropEvent } from "../../rn/renderer/sevyn-renderer";
+import type {
+  ContextMenuEvent,
+  DragDropEvent,
+  PressEvent,
+} from "../../rn/renderer/sevyn-renderer";
+import {
+  desktopTargetIndex,
+  moveItem,
+  useReorderDrag,
+} from "../../rn/renderer/icon-drag";
+import { applyOrder, DESKTOP_ORDER_PATH, readOrder, writeOrder } from "./order-store";
 import {
   subscribeDragDrop,
   subscribeSurfaceSize,
@@ -238,6 +248,17 @@ export function DesktopIcons(props: DesktopIconsProps): React.ReactElement {
   const columns = desktopColumns(size.width);
   const iconTop = ICON_TOP;
 
+  // Icon order (gap unit 17, audit #20): the persisted order, read
+  // from the file on every render — the file is the source of truth,
+  // so a reorder survives a relaunch; new entries append in listing
+  // order, stale names drop. The grid, the marquee, and the drag all
+  // run off this ordered list, so they cannot drift apart.
+  const ordered = applyOrder(entries, readOrder(DESKTOP_ORDER_PATH), (e) => e.name);
+  // The pressed icon's name, captured at press time: the click and
+  // the drop resolve through it, never through a possibly stale
+  // index (the listing can only change on a re-list mid-drag).
+  const pressedNameRef = React.useRef<string | null>(null);
+
   // Multi-selection (gap unit 14, audit #23): the selected desktop
   // entries, in listing order, plus the anchor a Shift-marquee
   // ranges from. No operations act on it yet — the marquee is the
@@ -248,9 +269,59 @@ export function DesktopIcons(props: DesktopIconsProps): React.ReactElement {
   const marquee = useMarqueeSelection({
     selection,
     onSelection: setSelection,
-    names: entries.map((e) => e.name),
-    indicesForRect: (rect) => indicesInDesktopRect(rect, entries, columns),
+    names: ordered.map((e) => e.name),
+    indicesForRect: (rect) => indicesInDesktopRect(rect, ordered, columns),
   });
+
+  // Icon drag (gap unit 17, audit #20): the icon follows the
+  // pointer, the others reflow to the preview order. The target is
+  // the grid cell under the pointer (desktop coords — the pointer
+  // is in window coords, the desktop starts DESKTOP_TOP below the
+  // window top); a release over the top bar cancels. A drag never
+  // starts while the context menu is open. Single icon only (v1):
+  // a pressed icon in a multi-selection moves alone — see NOTES.
+  const reorder = useReorderDrag({
+    canDrag: () => menu === null,
+    insertionIndexAt: (x, y) => {
+      const desktopY = y - DESKTOP_TOP;
+      if (desktopY < 0) return null;
+      return desktopTargetIndex(x, desktopY, columns, ordered.length, {
+        left: ICON_LEFT,
+        top: ICON_TOP,
+        cellWidth: ITEM_WIDTH + HORIZONTAL_GAP,
+        cellHeight: ITEM_HEIGHT + VERTICAL_GAP,
+      });
+    },
+    onDrop: (from, to) => {
+      const name = pressedNameRef.current;
+      if (!name || from === to) return;
+      const next = moveItem(
+        ordered.map((e) => e.name),
+        from,
+        to,
+      );
+      writeOrder(DESKTOP_ORDER_PATH, next);
+      // The m9-check assertion line: one per reorder.
+      Sevyn.log("DESKTOP reorder " + name + " to " + to);
+      setRefresh((r) => r + 1);
+    },
+    onClick: () => {
+      const name = pressedNameRef.current;
+      const entry = ordered.find((e) => e.name === name);
+      if (entry) openInFiles(entry);
+    },
+  });
+  const dragging = reorder.dragging;
+  const dragFrom = reorder.dragFrom;
+  const liveIndex =
+    dragging && dragFrom !== null ? (reorder.liveIndex ?? dragFrom) : null;
+  // The preview order: the dragged icon moved to the live cell.
+  // The grid renders from it, with the dragged icon's cell left
+  // empty — the icon itself floats at the pointer.
+  const preview =
+    liveIndex !== null && dragFrom !== null
+      ? moveItem(ordered, dragFrom, liveIndex)
+      : ordered;
   // The drag rect in desktop coords, for the band overlay. The top
   // is clamped at the surface edge (display only — the selection
   // rect is unclamped, and a drag into the top bar touches no icon)
@@ -374,17 +445,29 @@ export function DesktopIcons(props: DesktopIconsProps): React.ReactElement {
         bottom: 0,
       }}
     >
-      {entries.map((entry, index) => {
+      {/* The preview order mid-drag: the others reflowed around the
+          dragged icon's live cell, left empty — the icon itself
+          floats at the pointer. Outside a drag this is the order. */}
+      {preview.map((entry, index) => {
         const row = Math.floor(index / columns);
         const column = index % columns;
         const x = ICON_LEFT + column * (ITEM_WIDTH + HORIZONTAL_GAP);
         const y = iconTop + row * (ITEM_HEIGHT + VERTICAL_GAP);
         const tile = desktopTileForEntry(entry.name, entry.kind);
         const isSelected = selection.selected.includes(entry.name);
+        // The dragged icon's cell, held open mid-drag.
+        if (liveIndex !== null && index === liveIndex) return null;
         return (
           <Pressable
             key={entry.name}
-            onPress={() => openInFiles(entry)}
+            // A press arms the icon drag (gap unit 17): a drag
+            // follows the pointer, a plain press opens Files at
+            // release time through the hook's onClick, and a
+            // keyboard press (no position) opens at once.
+            onPress={(ev: PressEvent) => {
+              pressedNameRef.current = entry.name;
+              if (!reorder.beginDrag(ev, index)) openInFiles(entry);
+            }}
             style={{
               position: "absolute",
               left: x,
@@ -464,6 +547,65 @@ export function DesktopIcons(props: DesktopIconsProps): React.ReactElement {
           }}
         />
       ) : null}
+      {/* The dragged icon, floating at the pointer mid-drag (gap
+          unit 17): a plain View, never a Pressable, so it cannot
+          swallow a press — and mid-drag all pointer handling is
+          host-level anyway, like the marquee band. Positioned in
+          desktop coords (the pointer is in window coords, the
+          desktop starts DESKTOP_TOP below the window top). */}
+      {dragging && reorder.dragPoint && pressedNameRef.current
+        ? (() => {
+            const dragged = ordered.find((e) => e.name === pressedNameRef.current);
+            if (!dragged) return null;
+            const tile = desktopTileForEntry(dragged.name, dragged.kind);
+            return (
+              <View
+                style={{
+                  position: "absolute",
+                  left: reorder.dragPoint.x - ITEM_WIDTH / 2,
+                  top: reorder.dragPoint.y - DESKTOP_TOP - ITEM_HEIGHT / 2,
+                  width: ITEM_WIDTH,
+                  height: ITEM_HEIGHT,
+                  borderRadius: 8,
+                  alignItems: "center",
+                  paddingTop: 8,
+                }}
+              >
+                <View
+                  style={{
+                    width: 48,
+                    height: 48,
+                    backgroundColor: tile.tileColor,
+                    borderRadius: 8,
+                    justifyContent: "center",
+                    alignItems: "center",
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontSize: 24,
+                      fontWeight: "bold",
+                      color: "#ffffff",
+                      textAlign: "center",
+                    }}
+                  >
+                    {dragged.name.slice(0, 1).toUpperCase()}
+                  </Text>
+                </View>
+                <Text
+                  style={{
+                    fontSize: 12,
+                    color: "#ffffff",
+                    marginTop: 6,
+                    textAlign: "center",
+                  }}
+                >
+                  {dragged.name}
+                </Text>
+              </View>
+            );
+          })()
+        : null}
       {/* Context menu (gap unit 11): last child so it draws and
           hit-tests above everything else. The desktop offers only
           the two create actions today — nothing is invented here. */}
