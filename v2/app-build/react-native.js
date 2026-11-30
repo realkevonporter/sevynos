@@ -5,7 +5,7 @@
 // for user apps (`sevyn app build`) the way it already does for Tokrah
 // in the bring-up harness. The Tokrah original is the source of truth
 // — keep the two in sync until the Shape B cutover deletes this copy
-// along with the shim. It differs from the original in TWO places:
+// along with the shim. It differs from the original in THREE places:
 // (1) the require() below: on-device this file lives at
 // /usr/share/sevyn/app-build/react-native.js, next to
 // renderer/sevyn-renderer.js, so the renderer is required by the
@@ -15,6 +15,10 @@
 // no `class` syntax at all, and Metro's Babel downlevels it for
 // Tokrah while esbuild at target es2019 preserves it — the classes
 // were the three hermesc errors the app-build test caught in this PR.
+// (3) P1-B: SafeAreaView and Button are real here (View + top-bar
+// inset; Pressable + Text) while the Tokrah original still leaves
+// them to the Proxy null stub — the user-app toolchain is P1-B's
+// scope, and Tokrah adopts them when a Tokrah flow needs them.
 //
 // Implements the React Native API surface Tokrah's mount path uses,
 // backed by the v2 renderer's host components (View/Text/Image/
@@ -465,6 +469,62 @@ function KeyboardAvoidingView(props) {
     props && props.children,
   );
 }
+// SafeAreaView — real in this copy (P1-B). Maps to View with the
+// shell top bar (32px, design manifest) as the top inset, so an app
+// that wraps its root in SafeAreaView renders below the top bar
+// instead of a blank screen (the Proxy used to resolve it to null).
+// The host may publish Sevyn.topBarHeight to override the default
+// (it does not today). Bottom/left/right insets are 0 on SevynOS: no
+// home indicator, and window content never extends under the dock.
+// The inset applies whether the window is maximized or not — the host
+// publishes no maximized signal yet, so this follows RN's
+// always-apply contract; a windowed app gets the same 32px.
+function topBarHeight() {
+  const s = typeof Sevyn !== "undefined" ? Sevyn : null;
+  return s && typeof s.topBarHeight === "number" ? s.topBarHeight : 32;
+}
+function SafeAreaView(props) {
+  const p = props || {};
+  const edges = p.edges || ["top", "bottom", "left", "right"];
+  const mode = p.mode || "padding";
+  const inset = {};
+  if (edges.indexOf("top") !== -1) {
+    if (mode === "margin") inset.marginTop = topBarHeight();
+    else inset.paddingTop = topBarHeight();
+  }
+  return React.createElement("View", { style: [inset, p.style] }, p.children);
+}
+// Button — real in this copy (P1-B). A Pressable with a Text label:
+// violet accent background (#5B5BD6, the SevynOS accent), white
+// label, 8px radius. `color` overrides the background. Disabled
+// renders gray and never fires onPress — the renderer has no
+// `disabled` on Pressable yet, so the gate lives here.
+function Button(props) {
+  const p = props || {};
+  const disabled = !!p.disabled;
+  return React.createElement(
+    "Pressable",
+    {
+      onPress: disabled ? undefined : p.onPress,
+      accessibilityLabel: p.accessibilityLabel,
+      style: [
+        {
+          backgroundColor: disabled ? "#d1d5db" : p.color || "#5B5BD6",
+          paddingVertical: 10,
+          paddingHorizontal: 16,
+          borderRadius: 8,
+          alignItems: "center",
+          justifyContent: "center",
+        },
+      ],
+    },
+    React.createElement(
+      "Text",
+      { style: { color: "#ffffff", fontSize: 16, textAlign: "center" } },
+      p.title || "",
+    ),
+  );
+}
 function TouchableOpacity(props) {
   return React.createElement("Pressable", props, props && props.children);
 }
@@ -599,6 +659,8 @@ const exportsObj = {
   ActivityIndicator,
   Modal,
   KeyboardAvoidingView,
+  SafeAreaView,
+  Button,
   TouchableOpacity,
   Switch,
   FlatList,

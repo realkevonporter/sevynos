@@ -7,7 +7,8 @@
 // The test assembles a toolchain dir in the temp dir with the same
 // layout the image stages (/usr/share/sevyn/app-build/): the build
 // script + hermesc + node_modules + renderer/ + host.ts +
-// react-native.js (the RN shim — same file the image stages).
+// react-native.js (the RN shim — same file the image stages) +
+// stubs/ (the P1-B stub set — same files the image stages).
 // is v2/apps/node_modules (the apps tests install it first; same
 // pinned esbuild/react/react-reconciler). The script is COPIED, not
 // symlinked: Node ESM realpaths the entry point, so a symlinked script
@@ -122,6 +123,22 @@ fs.copyFileSync(
   path.join(REPO, "app-build", "react-native.js"),
   path.join(TOOLCHAIN, "react-native.js"),
 );
+// P1-B stub set, same layout the image stages (stubs/ under the
+// toolchain). A missing source file throws here — loud, before any
+// build case runs.
+fs.mkdirSync(path.join(TOOLCHAIN, "stubs"));
+for (const stub of [
+  "stub-reanimated.js",
+  "stub-gesture-handler.js",
+  "stub-safe-area.js",
+  "stub-screens.js",
+  "stub-vector-icons.js",
+]) {
+  fs.copyFileSync(
+    path.join(REPO, "app-build", "stubs", stub),
+    path.join(TOOLCHAIN, "stubs", stub),
+  );
+}
 fs.symlinkSync(path.join(APPS, "node_modules"), path.join(TOOLCHAIN, "node_modules"));
 fs.symlinkSync(path.join(REPO, "rn", "renderer"), path.join(TOOLCHAIN, "renderer"));
 fs.symlinkSync(path.join(APPS, "src", "host.ts"), path.join(TOOLCHAIN, "host.ts"));
@@ -423,6 +440,83 @@ AppRegistry.registerComponent("tictactoe-rn", () => App);
 AppRegistry.runApplication("tictactoe-rn", {});
 `;
 
+// P1-B: the same app shape, but through the two real components and
+// the stub set — SafeAreaView wrapping the root (it rendered null
+// before P1-B), a Button with a real onPress, and one load + one use
+// from each stub package (reanimated, gesture-handler,
+// safe-area-context, screens, vector-icons). The build case below
+// asserts all six imports resolve and hermesc compiles the bundle —
+// that is the gate that catches a Hermes-hostile stub (the
+// `class` trap P1-A found in the shim). Runtime behavior (the 32px
+// inset, the Button tap) is P1-C's m9 territory, not this test's.
+const RN_STUBS_MANIFEST = {
+  id: "rn-stubs",
+  name: "RN stubs",
+  version: "1.0.0",
+  color: "#5B5BD6",
+  glyph: "S",
+};
+const RN_STUBS_ENTRY = `import * as React from "react";
+import {
+  AppRegistry,
+  View,
+  Text,
+  SafeAreaView,
+  Button,
+} from "react-native";
+import { useSharedValue, Animated } from "react-native-reanimated";
+import {
+  Gesture,
+  GestureDetector,
+  GestureHandlerRootView,
+} from "react-native-gesture-handler";
+import {
+  SafeAreaProvider,
+  useSafeAreaInsets,
+} from "react-native-safe-area-context";
+import { Screen } from "react-native-screens";
+import { Ionicons } from "@expo/vector-icons";
+
+function Inner(): React.ReactElement {
+  const insets = useSafeAreaInsets();
+  const sv = useSharedValue(0);
+  const [count, setCount] = React.useState(0);
+  const tap = Gesture.Tap().onEnd(() => setCount((c) => c + 1));
+  return (
+    <SafeAreaView style={{ flex: 1, backgroundColor: "#f9fafb" }}>
+      <Text style={{ fontSize: 20, fontWeight: "bold", color: "#111827", textAlign: "center" }}>
+        P1-B stubs
+      </Text>
+      <Text style={{ fontSize: 15, color: "#6b7280", textAlign: "center" }}>
+        top inset {insets.top} · shared {sv.value} · taps {count}
+      </Text>
+      <Button title="Tap me" onPress={() => setCount((c) => c + 1)} />
+      <GestureDetector gesture={tap}>
+        <Animated.View style={{ height: 44, backgroundColor: "#ffffff" }}>
+          <Ionicons name="home" size={24} color="#111827" />
+        </Animated.View>
+      </GestureDetector>
+      <Screen>
+        <Text>screen child</Text>
+      </Screen>
+    </SafeAreaView>
+  );
+}
+
+function App(): React.ReactElement {
+  return (
+    <GestureHandlerRootView style={{ flex: 1 }}>
+      <SafeAreaProvider>
+        <Inner />
+      </SafeAreaProvider>
+    </GestureHandlerRootView>
+  );
+}
+
+AppRegistry.registerComponent("rn-stubs", () => App);
+AppRegistry.runApplication("rn-stubs", {});
+`;
+
 // --- validation cases (no hermesc needed) ---------------------------------
 const BAD_CASES = [
   ["bad id (uppercase/space)", { ...HELLO_MANIFEST, id: "Bad ID" }],
@@ -497,6 +591,7 @@ if (!HERMESC) {
   skip("full build: hello app", "no hermesc found");
   skip("full build: tic-tac-toe app", "no hermesc found");
   skip("full build: tic-tac-toe app from react-native imports", "no hermesc found");
+  skip("full build: SafeAreaView + Button + stub set", "no hermesc found");
   skip("full build: assets passthrough", "no hermesc found");
 } else {
   console.log("hermesc: " + HERMESC);
@@ -525,6 +620,14 @@ if (!HERMESC) {
     assert.equal(r.status, 0, r.stderr);
     assert.match(r.stdout, /built .*tictactoe-rn\.sevyn \(tictactoe-rn 1\.0\.0\)/);
     assertBundle(out, "tictactoe-rn", "1.0.0", ["assets/icon.txt"]);
+  });
+  check("full build: SafeAreaView + Button + stub set", () => {
+    const dir = writeSrc("rn-stubs", RN_STUBS_MANIFEST, RN_STUBS_ENTRY);
+    const out = path.join(TMP, "rn-stubs.sevyn");
+    const r = runBuild(dir, ["--out", out]);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /built .*rn-stubs\.sevyn \(rn-stubs 1\.0\.0\)/);
+    assertBundle(out, "rn-stubs", "1.0.0", ["assets/icon.txt"]);
   });
   check("full build: assets passthrough", () => {
     const dir = writeSrc("hello-assets", HELLO_MANIFEST, HELLO_ENTRY, {

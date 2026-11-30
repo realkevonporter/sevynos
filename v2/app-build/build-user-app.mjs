@@ -17,7 +17,12 @@
 // View/Text/Image/Pressable/ScrollView/TextInput + the RN API surface
 // it implements — see react-native.js next to this script),
 // sevyn-renderer, sevyn-host (View/Text/Image/Pressable/ScrollView/
-// TextInput string constants).
+// TextInput string constants), plus the P1-B stub set (stubs/ next to
+// this script): react-native-reanimated, react-native-gesture-handler,
+// react-native-safe-area-context, react-native-screens,
+// @expo/vector-icons — file copies of the Tokrah stubs, inert by
+// design (they never throw at load; animations complete instantly,
+// gestures are inert, safe-area insets are zero).
 // No typecheck on-device: esbuild strips types without checking.
 //
 // Validation mirrors the loader's manifest rules
@@ -36,6 +41,8 @@
 //     react-reconciler) + renderer/ (sevyn-renderer.js + siblings) +
 //     host.ts + react-native.js (the RN shim). Default: the script's
 //     own directory (on-device layout: /usr/share/sevyn/app-build/).
+//     The P1-B stub set lives in stubs/ next to the script; a missing
+//     stub file fails the build loudly here instead of at app load.
 //     --hermesc overrides the hermesc path (also SEVYN_HERMESC).
 //
 // Exit 0 on success (prints the output path + id + version). Any
@@ -283,6 +290,11 @@ for (const [label, p] of [
   ["renderer", join(rendererDir, "sevyn-renderer.js")],
   ["host module", hostModule],
   ["react-native shim", join(toolchain, "react-native.js")],
+  ["reanimated stub", join(toolchain, "stubs", "stub-reanimated.js")],
+  ["gesture-handler stub", join(toolchain, "stubs", "stub-gesture-handler.js")],
+  ["safe-area stub", join(toolchain, "stubs", "stub-safe-area.js")],
+  ["screens stub", join(toolchain, "stubs", "stub-screens.js")],
+  ["vector-icons stub", join(toolchain, "stubs", "stub-vector-icons.js")],
 ]) {
   if (!existsSync(p))
     fail(`toolchain incomplete: ${label} not found at ${p} (pass --toolchain <dir>)`);
@@ -301,6 +313,15 @@ await build({
     // Phase 1 bridge (Shape B): the RN shim, staged in the toolchain
     // next to this script — `from 'react-native'` resolves to it.
     "react-native": join(toolchain, "react-native.js"),
+    // P1-B stub set: file copies of the Tokrah stubs, staged in
+    // stubs/ next to this script — `from 'react-native-reanimated'`
+    // (and the rest) resolves to the inert stub, never throws at
+    // load, and fails loudly above if a stub file is missing.
+    "react-native-reanimated": join(toolchain, "stubs", "stub-reanimated.js"),
+    "react-native-gesture-handler": join(toolchain, "stubs", "stub-gesture-handler.js"),
+    "react-native-safe-area-context": join(toolchain, "stubs", "stub-safe-area.js"),
+    "react-native-screens": join(toolchain, "stubs", "stub-screens.js"),
+    "@expo/vector-icons": join(toolchain, "stubs", "stub-vector-icons.js"),
     "sevyn-renderer": join(rendererDir, "sevyn-renderer.js"),
     "sevyn-host": hostModule,
   },
