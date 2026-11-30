@@ -1094,216 +1094,244 @@ check("status push re-renders the tray", () => {
   );
 });
 
-// Icon drag / dock reorder (gap unit 17, audit #20): dragging a
-// dock tile past its neighbours slides the others aside and drops
-// it into the new slot; the order persists through the order file.
-// Geometry at the mock surface (14 apps, 61px tiles, 974px pill at
-// x25 — tile centres 63.5 + i*69): Files starts at centre 63.5,
-// Browser's centre is 201.5, so a release at x210 lands at index
-// 2. The pointer path uses the hover test's assumed-geometry tile
-// centre y (715.5): the mock stacks the dock below the surface
-// vertically, so the rect y is not the tile's real y — the press
-// dispatches by nodeId, and 715.5 sits inside the dock's commit
-// zone either way.
-check("dock drag: Files dragged past Browser lands at index 2 and persists", () => {
-  const last = lastPresent();
-  assert.deepEqual(
-    tileGlyphs(last.ops).slice(0, 3),
-    ["F", ">", "B"],
-    "row starts files, terminal, browser",
-  );
-  const filesTile = tiles(last.ops)[0];
-  const cx = filesTile.x + filesTile.w / 2;
-  const tileY = 715.5;
-  const launchesBefore = Sevyn._logs.filter((l) => l === "LAUNCH files").length;
-  const reordersBefore = Sevyn._logs.filter((l) => l.startsWith("DOCK reorder")).length;
-  // Press arms the drag; a 2px jitter stays a click (under the 4px
-  // threshold) and launches nothing.
-  Sevyn._handlers.pointer({
-    type: "button",
-    x: cx,
-    y: tileY,
-    button: 1,
-    pressed: true,
-    nodeId: filesTile.nodeId,
-  });
-  moveTo(cx + 2, tileY);
-  assert.equal(tiles(lastPresent().ops).length, 14, "no drag under the threshold");
-  // Past Browser's centre: the tile lifts and the others slide —
-  // the second move sees the armed drag and slots it at 2.
-  moveTo(210, tileY);
-  moveTo(210, tileY);
-  assert.equal(tiles(lastPresent().ops).length, 13, "dragged tile lifts out of the row");
-  // The dragged tile floats at the pointer: the mock lays text out
-  // from its container's left edge, so the floating monogram sits
-  // at pointer x minus half a tile, in the dock band.
-  const floating = lastPresent().ops.find(
-    (o) =>
-      o.type === "text" &&
-      o.text === "F" &&
-      Math.abs(o.x - (210 - filesTile.w / 2)) < 3 &&
-      Math.abs(o.y - filesTile.y) < 40,
-  );
-  assert.ok(floating, "dragged tile floats at the pointer");
-  assert.equal(
-    Sevyn._logs.filter((l) => l === "LAUNCH files").length,
-    launchesBefore,
-    "a drag never launches",
-  );
-  // Release commits: the log line, the persisted file, and the
-  // re-rendered row all agree on [terminal, browser, files, ...].
-  release(filesTile, 210, tileY);
-  assert.equal(
-    Sevyn._logs.filter((l) => l.startsWith("DOCK reorder")).length,
-    reordersBefore + 1,
-    "one reorder logged",
-  );
-  assert.ok(
-    Sevyn._logs.some((l) => l === "DOCK reorder files to 2"),
-    "reorder files to 2 logged",
-  );
-  const expectedOrder = [
-    "terminal",
-    "browser",
-    "files",
-    "settings",
-    "music",
-    "photos",
-    "calendar",
-    "notes",
-    "calculator",
-    "camera",
-    "messages",
-    "store",
-    "video-calls",
-    "voice-calls",
-  ];
-  const expectedWrite =
-    'EXEC sevyn files write /data/.sevyn/dock-order.json "' +
-    JSON.stringify(expectedOrder).replace(/"/g, '\\"') +
-    '"';
-  assert.ok(
-    Sevyn._logs.some((l) => l === expectedWrite),
-    "order file written, logs=" + JSON.stringify(Sevyn._logs),
-  );
-  assert.deepEqual(
-    tileGlyphs(lastPresent().ops).slice(0, 3),
-    [">", "B", "F"],
-    "row re-rendered from the persisted order",
-  );
-});
-
-// Desktop icon drag (gap unit 17, audit #20): dragging Photos onto
-// Notes.txt's cell swaps them; the order persists through the file.
-// Window coords: Photos x 24..128, Notes.txt x 146..250, both at
-// y 70..162 — the second icon's centre (198, 116) is the target.
-check("desktop drag: Photos dragged onto Notes.txt lands at index 1 and persists", () => {
-  const last = lastPresent();
-  assert.deepEqual(
-    desktopNames(last.ops),
-    ["Photos", "Notes.txt"],
-    "desktop starts Photos, Notes.txt",
-  );
-  const photos = desktopItems(last.ops)[0];
-  const cx = photos.x + photos.w / 2;
-  const cy = photos.y + photos.h / 2;
-  const reordersBefore = Sevyn._logs.filter((l) =>
-    l.startsWith("DESKTOP reorder"),
-  ).length;
-  Sevyn._handlers.pointer({
-    type: "button",
-    x: cx,
-    y: cy,
-    button: 1,
-    pressed: true,
-    nodeId: photos.nodeId,
-  });
-  moveTo(198, cy);
-  moveTo(198, cy);
-  assert.equal(
-    desktopItems(lastPresent().ops).length,
-    1,
-    "dragged icon lifts out of the grid",
-  );
-  // The dragged icon floats at the pointer: the mock lays text out
-  // from its container's left edge, so the floating monogram sits
-  // at pointer x minus half an icon, 29px above the pointer's y
-  // (the monogram sits 14px above the 92px tile's centre).
-  const floating = lastPresent().ops.find(
-    (o) =>
-      o.type === "text" &&
-      o.text === "P" &&
-      Math.abs(o.x - (198 - photos.w / 2)) < 3 &&
-      Math.abs(o.y - (cy - 29)) < 5,
-  );
-  assert.ok(floating, "dragged icon floats at the pointer");
-  release(photos, 198, cy);
-  assert.equal(
-    Sevyn._logs.filter((l) => l.startsWith("DESKTOP reorder")).length,
-    reordersBefore + 1,
-    "one reorder logged",
-  );
-  assert.ok(
-    Sevyn._logs.some((l) => l === "DESKTOP reorder Photos to 1"),
-    "reorder Photos to 1 logged",
-  );
-  const expectedWrite =
-    'EXEC sevyn files write /data/.sevyn/desktop-order.json "' +
-    JSON.stringify(["Notes.txt", "Photos"]).replace(/"/g, '\\"') +
-    '"';
-  assert.ok(
-    Sevyn._logs.some((l) => l === expectedWrite),
-    "order file written, logs=" + JSON.stringify(Sevyn._logs),
-  );
-  assert.deepEqual(
-    desktopNames(lastPresent().ops),
-    ["Notes.txt", "Photos"],
-    "grid re-rendered from the persisted order",
-  );
-});
-
-// A dock tile dropped outside the dock cancels: no log, no write,
-// the row unchanged. Files is at index 2 after the reorder above.
-check("dock drag: dropping outside the dock cancels, order unchanged", () => {
-  const last = lastPresent();
-  const glyphsBefore = tileGlyphs(last.ops);
-  const filesIdx = glyphsBefore.indexOf("F");
-  assert.equal(filesIdx, 2, "Files sits at index 2");
-  const filesTile = tiles(last.ops)[filesIdx];
-  const cx = filesTile.x + filesTile.w / 2;
-  const tileY = 715.5;
-  const reordersBefore = Sevyn._logs.filter((l) => l.startsWith("DOCK reorder")).length;
-  const writesBefore = Sevyn._logs.filter((l) => l.includes("dock-order.json")).length;
-  Sevyn._handlers.pointer({
-    type: "button",
-    x: cx,
-    y: tileY,
-    button: 1,
-    pressed: true,
-    nodeId: filesTile.nodeId,
-  });
-  // (500, 300) is above the dock's commit zone — the tile lifts,
-  // but the release is outside it.
-  moveTo(500, 300);
-  moveTo(500, 300);
-  assert.equal(tiles(lastPresent().ops).length, 13, "tile lifts mid-drag");
-  release(filesTile, 500, 300);
-  assert.equal(
-    Sevyn._logs.filter((l) => l.startsWith("DOCK reorder")).length,
-    reordersBefore,
-    "no reorder logged for a cancelled drag",
-  );
-  assert.equal(
-    Sevyn._logs.filter((l) => l.includes("dock-order.json")).length,
-    writesBefore,
-    "no order write for a cancelled drag",
-  );
-  assert.deepEqual(tileGlyphs(lastPresent().ops), glyphsBefore, "row unchanged");
-});
-
 (async () => {
   // Let the microtask queue flush before driving the pointer.
   await new Promise((r) => setTimeout(r, 0));
+
+  // Icon drag / dock reorder (gap unit 17, audit #20): dragging a
+  // dock tile past its neighbours slides the others aside and drops
+  // it into the new slot; the order persists through the order file.
+  // Geometry at the mock surface (14 apps, 61px tiles, 974px pill at
+  // x25 — tile centres 63.5 + i*69): Files starts at centre 63.5,
+  // Browser's centre is 201.5, so a release at x210 lands at index
+  // 2. The pointer path uses the hover test's assumed-geometry tile
+  // centre y (715.5): the mock stacks the dock below the surface
+  // vertically, so the rect y is not the tile's real y — the press
+  // dispatches by nodeId, and 715.5 sits inside the dock's commit
+  // zone either way.
+  await checkAsync(
+    "dock drag: Files dragged past Browser lands at index 2 and persists",
+    async () => {
+      const last = lastPresent();
+      assert.deepEqual(
+        tileGlyphs(last.ops).slice(0, 3),
+        ["F", ">", "B"],
+        "row starts files, terminal, browser",
+      );
+      const filesTile = tiles(last.ops)[0];
+      const cx = filesTile.x + filesTile.w / 2;
+      const tileY = 715.5;
+      const launchesBefore = Sevyn._logs.filter((l) => l === "LAUNCH files").length;
+      const reordersBefore = Sevyn._logs.filter((l) =>
+        l.startsWith("DOCK reorder"),
+      ).length;
+      // Press arms the drag; a 2px jitter stays a click (under the 4px
+      // threshold) and launches nothing.
+      Sevyn._handlers.pointer({
+        type: "button",
+        x: cx,
+        y: tileY,
+        button: 1,
+        pressed: true,
+        nodeId: filesTile.nodeId,
+      });
+      moveTo(cx + 2, tileY);
+      assert.equal(tiles(lastPresent().ops).length, 14, "no drag under the threshold");
+      // Past Browser's centre: the tile lifts and the others slide —
+      // the second move sees the armed drag and slots it at 2. The drag
+      // visual renders on a coalesced flush (one render per tick), so
+      // the flush must land before asserting the lifted tile.
+      moveTo(210, tileY);
+      moveTo(210, tileY);
+      await flush();
+      assert.equal(
+        tiles(lastPresent().ops).length,
+        13,
+        "dragged tile lifts out of the row",
+      );
+      // The dragged tile floats at the pointer: the mock lays text out
+      // from its container's left edge, so the floating monogram sits
+      // at pointer x minus half a tile, in the dock band.
+      const floating = lastPresent().ops.find(
+        (o) =>
+          o.type === "text" &&
+          o.text === "F" &&
+          Math.abs(o.x - (210 - filesTile.w / 2)) < 3 &&
+          Math.abs(o.y - filesTile.y) < 40,
+      );
+      assert.ok(floating, "dragged tile floats at the pointer");
+      assert.equal(
+        Sevyn._logs.filter((l) => l === "LAUNCH files").length,
+        launchesBefore,
+        "a drag never launches",
+      );
+      // Release commits: the log line, the persisted file, and the
+      // re-rendered row all agree on [terminal, browser, files, ...].
+      release(filesTile, 210, tileY);
+      assert.equal(
+        Sevyn._logs.filter((l) => l.startsWith("DOCK reorder")).length,
+        reordersBefore + 1,
+        "one reorder logged",
+      );
+      assert.ok(
+        Sevyn._logs.some((l) => l === "DOCK reorder files to 2"),
+        "reorder files to 2 logged",
+      );
+      const expectedOrder = [
+        "terminal",
+        "browser",
+        "files",
+        "settings",
+        "music",
+        "photos",
+        "calendar",
+        "notes",
+        "calculator",
+        "camera",
+        "messages",
+        "store",
+        "video-calls",
+        "voice-calls",
+      ];
+      const expectedWrite =
+        'EXEC sevyn files write /data/.sevyn/dock-order.json "' +
+        JSON.stringify(expectedOrder).replace(/"/g, '\\"') +
+        '"';
+      assert.ok(
+        Sevyn._logs.some((l) => l === expectedWrite),
+        "order file written, logs=" + JSON.stringify(Sevyn._logs),
+      );
+      assert.deepEqual(
+        tileGlyphs(lastPresent().ops).slice(0, 3),
+        [">", "B", "F"],
+        "row re-rendered from the persisted order",
+      );
+    },
+  );
+
+  // Desktop icon drag (gap unit 17, audit #20): dragging Photos onto
+  // Notes.txt's cell swaps them; the order persists through the file.
+  // Window coords: Photos x 24..128, Notes.txt x 146..250, both at
+  // y 70..162 — the second icon's centre (198, 116) is the target.
+  await checkAsync(
+    "desktop drag: Photos dragged onto Notes.txt lands at index 1 and persists",
+    async () => {
+      const last = lastPresent();
+      assert.deepEqual(
+        desktopNames(last.ops),
+        ["Photos", "Notes.txt"],
+        "desktop starts Photos, Notes.txt",
+      );
+      const photos = desktopItems(last.ops)[0];
+      const cx = photos.x + photos.w / 2;
+      const cy = photos.y + photos.h / 2;
+      const reordersBefore = Sevyn._logs.filter((l) =>
+        l.startsWith("DESKTOP reorder"),
+      ).length;
+      Sevyn._handlers.pointer({
+        type: "button",
+        x: cx,
+        y: cy,
+        button: 1,
+        pressed: true,
+        nodeId: photos.nodeId,
+      });
+      moveTo(198, cy);
+      moveTo(198, cy);
+      // The drag visual renders on a coalesced flush (one render per
+      // tick), so the flush must land before asserting the lifted icon.
+      await flush();
+      assert.equal(
+        desktopItems(lastPresent().ops).length,
+        1,
+        "dragged icon lifts out of the grid",
+      );
+      // The dragged icon floats at the pointer: the mock lays text out
+      // from its container's left edge, so the floating monogram sits
+      // at pointer x minus half an icon, 29px above the pointer's y
+      // (the monogram sits 14px above the 92px tile's centre).
+      const floating = lastPresent().ops.find(
+        (o) =>
+          o.type === "text" &&
+          o.text === "P" &&
+          Math.abs(o.x - (198 - photos.w / 2)) < 3 &&
+          Math.abs(o.y - (cy - 29)) < 5,
+      );
+      assert.ok(floating, "dragged icon floats at the pointer");
+      release(photos, 198, cy);
+      assert.equal(
+        Sevyn._logs.filter((l) => l.startsWith("DESKTOP reorder")).length,
+        reordersBefore + 1,
+        "one reorder logged",
+      );
+      assert.ok(
+        Sevyn._logs.some((l) => l === "DESKTOP reorder Photos to 1"),
+        "reorder Photos to 1 logged",
+      );
+      const expectedWrite =
+        'EXEC sevyn files write /data/.sevyn/desktop-order.json "' +
+        JSON.stringify(["Notes.txt", "Photos"]).replace(/"/g, '\\"') +
+        '"';
+      assert.ok(
+        Sevyn._logs.some((l) => l === expectedWrite),
+        "order file written, logs=" + JSON.stringify(Sevyn._logs),
+      );
+      assert.deepEqual(
+        desktopNames(lastPresent().ops),
+        ["Notes.txt", "Photos"],
+        "grid re-rendered from the persisted order",
+      );
+    },
+  );
+
+  // A dock tile dropped outside the dock cancels: no log, no write,
+  // the row unchanged. Files is at index 2 after the reorder above.
+  await checkAsync(
+    "dock drag: dropping outside the dock cancels, order unchanged",
+    async () => {
+      const last = lastPresent();
+      const glyphsBefore = tileGlyphs(last.ops);
+      const filesIdx = glyphsBefore.indexOf("F");
+      assert.equal(filesIdx, 2, "Files sits at index 2");
+      const filesTile = tiles(last.ops)[filesIdx];
+      const cx = filesTile.x + filesTile.w / 2;
+      const tileY = 715.5;
+      const reordersBefore = Sevyn._logs.filter((l) =>
+        l.startsWith("DOCK reorder"),
+      ).length;
+      const writesBefore = Sevyn._logs.filter((l) =>
+        l.includes("dock-order.json"),
+      ).length;
+      Sevyn._handlers.pointer({
+        type: "button",
+        x: cx,
+        y: tileY,
+        button: 1,
+        pressed: true,
+        nodeId: filesTile.nodeId,
+      });
+      // (500, 300) is above the dock's commit zone — the tile lifts,
+      // but the release is outside it.
+      moveTo(500, 300);
+      moveTo(500, 300);
+      // The drag visual renders on a coalesced flush (one render per
+      // tick), so the flush must land before asserting the lifted tile.
+      await flush();
+      assert.equal(tiles(lastPresent().ops).length, 13, "tile lifts mid-drag");
+      release(filesTile, 500, 300);
+      assert.equal(
+        Sevyn._logs.filter((l) => l.startsWith("DOCK reorder")).length,
+        reordersBefore,
+        "no reorder logged for a cancelled drag",
+      );
+      assert.equal(
+        Sevyn._logs.filter((l) => l.includes("dock-order.json")).length,
+        writesBefore,
+        "no order write for a cancelled drag",
+      );
+      assert.deepEqual(tileGlyphs(lastPresent().ops), glyphsBefore, "row unchanged");
+    },
+  );
 
   await checkAsync("pointer move over a tile does not magnify it", () => {
     // Hover point from the dock's assumed geometry (1024x768, 14
