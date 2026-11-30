@@ -183,6 +183,53 @@ export function useReorderDrag(options: ReorderDragOptions): ReorderDragHandle {
   const optionsRef = React.useRef(options);
   optionsRef.current = options;
 
+  // Coalesced motion flush: pointer motion arrives faster than a
+  // present completes (each present ends in a vsync-blocking
+  // eglSwapBuffers, so one present costs up to a frame when motion
+  // outruns the refresh rate), so rendering every motion renders
+  // stale positions and the icon trails the pointer — the dispatch
+  // loop falls behind by the queue depth. Record the latest position
+  // per motion and render at most once per flush: the flush fires on
+  // the host's next main-loop tick (fireDueTimers runs after
+  // dispatch), so each tick renders the freshest position and the
+  // queue can never grow. Only the render is deferred — the
+  // threshold math below still runs per motion, and the drop still
+  // uses the live release coordinates.
+  const pendingRef = React.useRef<{
+    x: number;
+    y: number;
+    timer: ReturnType<typeof setTimeout>;
+  } | null>(null);
+
+  function flushDrag(): void {
+    const p = pendingRef.current;
+    pendingRef.current = null;
+    const s = sessionRef.current;
+    if (!p || !s || !s.dragging) return;
+    const index = optionsRef.current.insertionIndexAt(p.x, p.y);
+    setDrag((prev) => {
+      const nextIndex = index ?? prev?.index ?? s.fromIndex;
+      if (
+        prev &&
+        prev.from === s.fromIndex &&
+        prev.point.x === p.x &&
+        prev.point.y === p.y &&
+        prev.index === nextIndex
+      ) {
+        return prev;
+      }
+      return { from: s.fromIndex, point: { x: p.x, y: p.y }, index: nextIndex };
+    });
+  }
+
+  function cancelFlush(): void {
+    const p = pendingRef.current;
+    if (p) {
+      clearTimeout(p.timer);
+      pendingRef.current = null;
+    }
+  }
+
   function clearVisuals(): void {
     setDrag(null);
   }
@@ -205,25 +252,26 @@ export function useReorderDrag(options: ReorderDragOptions): ReorderDragHandle {
         return false;
       }
       s.dragging = true;
-      const index = optionsRef.current.insertionIndexAt(ev.x, ev.y);
-      setDrag((prev) => {
-        const nextIndex = index ?? prev?.index ?? s.fromIndex;
-        if (
-          prev &&
-          prev.from === s.fromIndex &&
-          prev.point.x === ev.x &&
-          prev.point.y === ev.y &&
-          prev.index === nextIndex
-        ) {
-          return prev;
-        }
-        return { from: s.fromIndex, point: { x: ev.x, y: ev.y }, index: nextIndex };
-      });
+      // Record the latest position; a flush already scheduled covers
+      // this motion too, so a burst of motions renders once.
+      if (pendingRef.current) {
+        pendingRef.current.x = ev.x;
+        pendingRef.current.y = ev.y;
+        return true;
+      }
+      pendingRef.current = {
+        x: ev.x,
+        y: ev.y,
+        timer: setTimeout(flushDrag, 0),
+      };
       return true;
     });
     const unsubUp = subscribePointerUp((ev) => {
       const s = sessionRef.current;
       if (!s) return false;
+      // A flush pending from the last motion must not fire after the
+      // release and resurrect the drag visual.
+      cancelFlush();
       sessionRef.current = null;
       // A leave is not a release — the pointer left the surface, so
       // a drag cancels and a press that never became a drag is not a
@@ -250,6 +298,7 @@ export function useReorderDrag(options: ReorderDragOptions): ReorderDragHandle {
       return true;
     });
     return () => {
+      cancelFlush();
       unsubMove();
       unsubUp();
     };
