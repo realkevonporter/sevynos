@@ -43,8 +43,12 @@ const stub = new Proxy(StubComponent, {
     return undefined;
   },
 });
+// `Screen` is an own property (not just served by the get trap): esbuild's
+// __copyProps enumerates only own keys when bundling a CJS module, so a
+// Proxy-only named import resolves to `undefined` at runtime (rn-stubs
+// mounted blank, React #130). Any future named import needs the same.
 module.exports = new Proxy(
-  { default: stub },
+  { default: stub, Screen: stub },
   {
     get(_t, prop) {
       if (prop === "__esModule") return true;
