@@ -23,6 +23,16 @@
 // The page rendering itself is proven by the harness screendump
 // (Chromium's window shows the page), not by this app.
 //
+// Multi-tab (2026-11-29, bug 4): each tab is its own Chromium
+// --app instance (the CLI's `browser open-tab`, one port + profile
+// dir per tab — PUT /json/new would open a new top-level normal
+// Chrome window, not a tab in the --app window). "+" opens a real
+// new tab, switching activates that tab's instance through the CLI
+// and adopts it in the WebView (tabId prop), closing a tab stops
+// only its instance and the app activates a neighbour. The WebView
+// shows the active tab; its history resets on a switch (see
+// webview.js).
+//
 // The content area is a <WebView> (v2/rn/renderer/webview.js): it
 // owns the open / settle / embed / release lifecycle and measures
 // its own rect — the old 152 px chrome constant is gone as a
@@ -63,9 +73,28 @@ function parseTabs(out: string): Tab[] {
   return tabs;
 }
 
+// Parse the "tab: <id>\t<title>\t<url>" line from `browser
+// open-tab` output — the new tab's id, which the WebView adopts
+// from the tabId prop (no `browser open` call, so the current tab
+// is never replaced).
+function parseTabLine(out: string): Tab | null {
+  for (const line of out.split("\n")) {
+    if (!line.startsWith("tab: ")) continue;
+    const parts = line.slice(5).split("\t");
+    if (parts.length >= 3) return { id: parts[0], title: parts[1], url: parts[2] };
+  }
+  return null;
+}
+
 function normalizeUrl(raw: string): string {
   const url = raw.trim();
   if (url === "") return "";
+  // about:blank is a real scheme, not a bare host — keep it
+  // literal (the CLI's normalize_url and the WebView's
+  // normalizeUrl have the same guard); mangling it to
+  // https://about:blank would navigate the active tab to a dead
+  // host instead of a blank page.
+  if (url === "about:blank") return url;
   if (url.includes("://")) return url;
   return "https://" + url;
 }
@@ -212,7 +241,44 @@ export function Browser(): React.ReactElement {
     }
     setActiveId(tab.id);
     setAddress(tab.url);
+    // The WebView adopts this tab (tabId prop + source) — the
+    // #216 gap was that switching never updated the WebView's
+    // session, so the content kept showing the old tab.
+    setSource({ uri: tab.url });
     Sevyn.log("BROWSER activate id=" + tab.id);
+  }
+
+  function newTab(): void {
+    setError(null);
+    // "+" opens a real new tab: a fresh --app instance (the CLI's
+    // `browser open-tab`) that becomes the active tab. The WebView
+    // adopts it from the tabId prop — no `browser open` call, so
+    // the current tab is never replaced. The address bar is
+    // cleared (as before) so the user can type.
+    const { code, out } = runCli("sevyn browser open-tab about:blank");
+    if (code !== 0) {
+      setError("could not open a new tab");
+      return;
+    }
+    refresh();
+    const tab = parseTabLine(out);
+    if (tab) {
+      // Fast start: the tab line names the new tab — adopt it.
+      setActiveId(tab.id);
+      setAddress("");
+      setSource({ uri: "about:blank" });
+      return;
+    }
+    // Slow start: the instance is still starting (no tab line
+    // yet). The new instance is already the active one (the
+    // launch wrote the state file), so drive it through the
+    // WebView: with no tabId it navigates via `browser open
+    // about:blank`, which targets the active (new) instance and
+    // settles on its blank tab; handleNav picks the tab id up
+    // from the settle and the strip refreshes.
+    setActiveId(null);
+    setAddress("");
+    setSource({ uri: "about:blank" });
   }
 
   function closeTab(tab: Tab): void {
@@ -223,8 +289,25 @@ export function Browser(): React.ReactElement {
     }
     const found = refresh();
     if (activeId === tab.id) {
-      setActiveId(found.length > 0 ? found[0].id : null);
-      setAddress(found.length > 0 ? found[0].url : "");
+      if (found.length === 0) {
+        // No tabs left: clear the view.
+        setActiveId(null);
+        setAddress("");
+        setSource(null);
+        return;
+      }
+      // The CLI's close does not pick a next tab — the app does:
+      // activate the first remaining tab and show it (the WebView
+      // adopts it from the tabId prop).
+      const next = found[0];
+      const act = runCli("sevyn browser activate " + next.id);
+      if (act.code !== 0) {
+        setError("could not activate " + next.title);
+        return;
+      }
+      setActiveId(next.id);
+      setAddress(next.url);
+      setSource({ uri: next.url });
     }
   }
 
@@ -323,9 +406,7 @@ export function Browser(): React.ReactElement {
           </Pressable>
         ))}
         <Pressable
-          onPress={() => {
-            setAddress("");
-          }}
+          onPress={newTab}
           style={{
             width: 28,
             height: 28,
@@ -414,6 +495,7 @@ export function Browser(): React.ReactElement {
         ) : null}
         <WebView
           source={source}
+          tabId={activeId}
           style={{ flex: 1 }}
           onNavigationStateChange={handleNav}
           onEmbedStateChange={handleEmbed}

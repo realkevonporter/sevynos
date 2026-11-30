@@ -34,6 +34,14 @@
  *                               answers, "launched:" when Chromium is
  *                               still starting (poll `browser status`
  *                               / `browser tabs` for readiness).
+ *                               Multi-tab: navigates the ACTIVE tab's
+ *                               instance only; other tabs are
+ *                               untouched.
+ *   sevyn browser open-tab <url> open a URL in a NEW tab — a fresh
+ *                               --app instance on the next free slot
+ *                               (base port + slot, own profile dir);
+ *                               the new tab becomes active. Never
+ *                               kills another tab's instance.
  *   sevyn browser embed <x> <y> <w> <h>
  *                               adopt Chromium into the Browser
  *                               window's content rect (Stage 5: via
@@ -55,9 +63,15 @@
  *                               ("embedded: yes <rect>" / "embedded:
  *                               no"); exit 0 when the host answers,
  *                               even for "embedded: no".
- *   sevyn browser tabs          list open tabs (CDP)
- *   sevyn browser activate <id> bring a tab forward
- *   sevyn browser close <id>    close a tab
+ *   sevyn browser tabs          list open tabs (CDP) — across ALL
+ *                               tab instances in slot order
+ *   sevyn browser activate <id> bring a tab forward (makes its
+ *                               instance the active one and
+ *                               re-embeds it at the current rect)
+ *   sevyn browser close <id>    close a tab (stops that tab's
+ *                               instance; never auto-activates a
+ *                               neighbour — the app picks the next
+ *                               active tab)
  *   sevyn browser quit          stop Chromium (state pid + any
  *                               Chromium found by a /proc cmdline
  *                               scan; idempotent — ok when not
@@ -243,6 +257,9 @@ static void print_usage(FILE *f)
             "                              if it is not running; prints\n"
             "                              \"opened:\" + tab, or \"launched:\"\n"
             "                              while Chromium is starting)\n"
+            "  sevyn browser open-tab <url> open a URL in a new tab\n"
+            "                              (fresh --app instance; the new\n"
+            "                              tab becomes active)\n"
             "  sevyn browser embed <x> <y> <w> <h>\n"
             "                              adopt Chromium into the Browser\n"
             "                              window's content rect\n"
@@ -3753,11 +3770,16 @@ static int cmd_music(int argc, char **argv)
 /* Chromium runs as a real Wayland client (--ozone-platform=wayland)
  * with its DevTools port on 127.0.0.1:9222. The CLI drives it over
  * plain CDP HTTP: GET /json/version (is it up?), GET /json/list
- * (tabs), PUT /json/new?<url> (new tab — GET is 405 on modern
- * Chromium, so this needs a real HTTP client, not wget), GET
- * /json/activate/<id>, GET /json/close/<id>. Env overrides exist so
- * the host-side test can point at a stub: SEVYN_CDP_PORT,
- * SEVYN_CHROMIUM_BIN, SEVYN_CDP_WAIT_S. */
+ * (tabs), GET /json/activate/<id>, GET /json/close/<id>. PUT
+ * /json/new is NOT used: it opens the new tab in a NEW top-level
+ * normal Chrome window, not inside the --app window (probe
+ * 2026-11-29, Chrome 159 + the GF65 observation at 6b3689a) — so
+ * multi-tab is one --app instance per tab instead (see
+ * browser_find_chromium_instances): each tab is its own Chromium
+ * process on its own CDP port (base + slot) with its own profile
+ * dir, and the Browser adopts the active tab's instance. Env
+ * overrides exist so the host-side test can point at a stub:
+ * SEVYN_CDP_PORT, SEVYN_CHROMIUM_BIN, SEVYN_CDP_WAIT_S. */
 
 static int cdp_port(void)
 {
@@ -3774,9 +3796,11 @@ static int cdp_port(void)
  * the HTTP status code (0 on transport failure); body_out gets the
  * response body, NUL-terminated (up to cap-1 bytes). Reads
  * Content-Length bytes of body, then returns — it must NOT wait for
- * EOF (see the read loop). */
-static int cdp_request_timeout(const char *method, const char *path,
-                               char *body_out, size_t cap, int timeout_s)
+ * EOF (see the read loop). The _port form talks to an explicit CDP
+ * port (a multi-tab instance); the plain form uses cdp_port(). */
+static int cdp_request_timeout_port(const char *method, const char *path,
+                                    char *body_out, size_t cap,
+                                    int timeout_s, int port)
 {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0)
@@ -3787,7 +3811,7 @@ static int cdp_request_timeout(const char *method, const char *path,
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
-    addr.sin_port = htons((uint16_t)cdp_port());
+    addr.sin_port = htons((uint16_t)port);
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
         close(fd);
@@ -3874,21 +3898,39 @@ static int cdp_request_timeout(const char *method, const char *path,
 /* The normal CDP request: a 5 s socket timeout. The wait path
  * (wait_for_cdp) uses cdp_request_timeout directly with ~1 s —
  * a 5 s probe there would blow the wait budget (see below). */
+static int cdp_request_timeout(const char *method, const char *path,
+                               char *body_out, size_t cap, int timeout_s)
+{
+    return cdp_request_timeout_port(method, path, body_out, cap, timeout_s,
+                                    cdp_port());
+}
+
 static int cdp_request(const char *method, const char *path, char *body_out,
                        size_t cap)
 {
     return cdp_request_timeout(method, path, body_out, cap, 5);
 }
 
+static int cdp_request_port(const char *method, const char *path,
+                            char *body_out, size_t cap, int port)
+{
+    return cdp_request_timeout_port(method, path, body_out, cap, 5, port);
+}
+
 /* Is Chromium up and answering CDP? The probe timeout is explicit:
  * the wait path probes with ~1 s (a bound-but-silent port must not
  * eat the whole wait budget on one recv), everything else uses
  * the normal 5 s. */
-static int browser_running_timeout(int timeout_s)
+static int browser_running_timeout_port(int timeout_s, int port)
 {
     char body[4096];
-    return cdp_request_timeout("GET", "/json/version", body, sizeof(body),
-                               timeout_s) == 200;
+    return cdp_request_timeout_port("GET", "/json/version", body,
+                                    sizeof(body), timeout_s, port) == 200;
+}
+
+static int browser_running_timeout(int timeout_s)
+{
+    return browser_running_timeout_port(timeout_s, cdp_port());
 }
 
 static int browser_running(void)
@@ -4008,18 +4050,24 @@ static void browser_log_gpu(const char *mode)
  * every 200 ms with a ~1 s probe timeout, and does one final probe
  * at/after the deadline — so a 3 s wait costs at most ~3 s plus
  * two short probes, and the 3 s + 3 s split in `browser open`
- * stays well under the 10 s host kill. */
-static int wait_for_cdp(int wait_s)
+ * stays well under the 10 s host kill. The _port form waits on an
+ * explicit CDP port (a multi-tab instance). */
+static int wait_for_cdp_port(int wait_s, int port)
 {
     if (wait_s <= 0)
         wait_s = 6;
     time_t deadline = time(NULL) + wait_s;
     while (time(NULL) < deadline) {
-        if (browser_running_timeout(1))
+        if (browser_running_timeout_port(1, port))
             return 1;
         usleep(200000);
     }
-    return browser_running_timeout(1);
+    return browser_running_timeout_port(1, port);
+}
+
+static int wait_for_cdp(int wait_s)
+{
+    return wait_for_cdp_port(wait_s, cdp_port());
 }
 
 /* Launch Chromium detached and return immediately. The caller must
@@ -4047,8 +4095,12 @@ static int wait_for_cdp(int wait_s)
  * when disable_gpu is set — the fallback relaunch in
  * `browser open`).
  * Live resize sync is out of scope for M13 (it would need a CDP
- * WebSocket in this CLI): the window keeps its launch size. */
-static int browser_launch(const char *url, int disable_gpu)
+ * WebSocket in this CLI): the window keeps its launch size. The
+ * _port form launches on an explicit CDP port with an explicit
+ * profile dir (a multi-tab instance); the plain form uses
+ * cdp_port() + CHROMIUM_PROFILE. */
+static int browser_launch_port(const char *url, int disable_gpu, int port,
+                               const char *profile)
 {
     const char *bin = env_or("SEVYN_CHROMIUM_BIN", CHROMIUM_BIN);
     pid_t child = fork();
@@ -4101,12 +4153,11 @@ static int browser_launch(const char *url, int disable_gpu)
         int nullfd = open("/dev/null", O_RDWR);
         if (nullfd >= 0)
             dup2(nullfd, STDIN_FILENO);
-        char port[32];
-        snprintf(port, sizeof(port), "--remote-debugging-port=%d",
-                 cdp_port());
+        char port_arg[32];
+        snprintf(port_arg, sizeof(port_arg), "--remote-debugging-port=%d",
+                 port);
         char datadir[512];
-        snprintf(datadir, sizeof(datadir), "--user-data-dir=%s",
-                 CHROMIUM_PROFILE);
+        snprintf(datadir, sizeof(datadir), "--user-data-dir=%s", profile);
         /* Stage 5: no --window-size. The compositor configures
          * Chromium's size on first map, and `browser embed`
          * configures it to the content rect after launch — the
@@ -4131,8 +4182,13 @@ static int browser_launch(const char *url, int disable_gpu)
         setenv("DBUS_SESSION_BUS_ADDRESS", "/dev/null", 1);
         /* --app=<url>: chromeless content window — no Chromium tabs
          * or omnibox; the SevynOS Browser app is the only chrome.
-         * The URL is never passed positionally with --app. */
-        int has_url = url && *url && strcmp(url, "about:blank") != 0;
+         * The URL is never passed positionally with --app.
+         * about:blank is passed too (it used to be excluded): an
+         * explicit blank open must still be chromeless, and the
+         * tab it creates reports chrome://newtab/ (see
+         * browser_url_equal). `browser open` with no URL still
+         * passes NULL here, so that path is unchanged. */
+        int has_url = url && *url;
         char app[2048];
         const char *args[16];
         int n = 0;
@@ -4149,7 +4205,7 @@ static int browser_launch(const char *url, int disable_gpu)
             snprintf(app, sizeof(app), "--app=%s", url);
             args[n++] = app;
         }
-        args[n++] = port;
+        args[n++] = port_arg;
         args[n++] = datadir;
         args[n] = NULL;
         execv(bin, (char *const *)args);
@@ -4165,6 +4221,12 @@ static int browser_launch(const char *url, int disable_gpu)
     while (waitpid(child, &st, 0) < 0 && errno == EINTR) {
     }
     return 0;
+}
+
+static int browser_launch(const char *url, int disable_gpu)
+{
+    return browser_launch_port(url, disable_gpu, cdp_port(),
+                               CHROMIUM_PROFILE);
 }
 
 /* Prepend https:// when the URL has no scheme (the address bar and
@@ -4191,9 +4253,10 @@ static void normalize_url(const char *url, char *out, size_t cap)
  * matched exactly, which is why only bare-host URLs failed — and
  * why example.com passed on #155/#156/#133 heads, whose old CDP
  * PUT /json/new path never ran the single-tab enforcement. Compare
- * with one trailing '/' ignored on either side. about:blank and
- * devtools URLs never reach this helper (their callers exempt
- * them first).
+ * with one trailing '/' ignored on either side. about:blank
+ * reaches this helper (its chrome://newtab/ twin is handled
+ * above); devtools URLs never do (their callers exempt them
+ * first).
  *
  * A server redirect may also add (or drop) the www. subdomain:
  * `browser open https://google.com` reports its tab as
@@ -4207,6 +4270,17 @@ static void normalize_url(const char *url, char *out, size_t cap)
 static int browser_url_equal(const char *a, const char *b)
 {
     if (strcmp(a, b) == 0)
+        return 1;
+    /* A blank tab reports its URL as chrome://newtab/ (Chromium's
+     * new-tab page), while the CLI asks for about:blank — the two
+     * are the same blank page for every tab lookup (idempotent
+     * open, enforcement, the sole-tab fallback). Without this, a
+     * blank tab never matches its own URL and every Go on it
+     * relaunches the instance. */
+    if ((strcmp(a, "about:blank") == 0 &&
+         strcmp(b, "chrome://newtab/") == 0) ||
+        (strcmp(a, "chrome://newtab/") == 0 &&
+         strcmp(b, "about:blank") == 0))
         return 1;
     size_t la = strlen(a), lb = strlen(b);
     if (la > 0 && a[la - 1] == '/')
@@ -4364,13 +4438,15 @@ static void find_sole_tab(const char *id, const char *title,
  * by identity instead of by URL, so the caller (the Browser app)
  * can track it and the embed can be attempted. Without the tab
  * line the app never finds the tab it just opened and the page
- * stays detached (2026-11-29). */
-static void print_opened_tab(const char *url)
+ * stays detached (2026-11-29). The _port form reads the list from
+ * an explicit CDP port (a multi-tab instance). */
+static void print_opened_tab_port(const char *url, int port)
 {
     char body[262144];
     struct tab_by_url t = { .want = url };
     int listed =
-        cdp_request("GET", "/json/list", body, sizeof(body)) == 200;
+        cdp_request_port("GET", "/json/list", body, sizeof(body), port) ==
+        200;
     if (listed)
         for_each_page_tab(body, find_tab_by_url, &t);
     if (!t.id && listed) {
@@ -4393,6 +4469,220 @@ static void print_opened_tab(const char *url)
     free(t.id);
     free(t.title);
     free(t.url);
+}
+
+static void print_opened_tab(const char *url)
+{
+    print_opened_tab_port(url, cdp_port());
+}
+
+/* Multi-tab instances (2026-11-29, bug 4). PUT /json/new opens a
+ * new tab in a NEW top-level normal Chrome window, not inside the
+ * --app window — so a tab is its own Chromium --app instance:
+ * slot k runs on CDP port base+k with profile CHROMIUM_PROFILE
+ * (slot 0) or CHROMIUM_PROFILE-tab<k> (k>0). Instances are
+ * discovered, never registered: the CLI scans /proc for
+ * --remote-debugging-port=<any> and reads each instance's port +
+ * profile dir from its cmdline. A dead instance vanishes from the
+ * scan on its own (a zombie's cmdline is empty), so there is no
+ * registry file to go stale and no prune logic. The active
+ * instance is the one whose pid the state file names. When the
+ * scan finds zero instances the CLI behaves exactly as before
+ * (legacy mode — every existing check runs there). */
+
+/* Hard cap on tab slots (ports base..base+63). The slot window is
+ * what keeps a stray Chromium on an unrelated port out of this
+ * browser's tab list (the host test's silent fake, on its own
+ * free port, is the proof); `browser open-tab` refuses past it
+ * rather than launching a tab the CLI could never see again. */
+#define BROWSER_MAX_SLOTS 64
+
+struct chromium_instance {
+    pid_t pid;
+    int port;
+    char profile[512];
+};
+
+/* Profile dir for a tab slot: the shared profile for slot 0, a
+ * per-tab dir after that. A fresh profile per tab is what keeps
+ * Chromium from handing a launch off to the other tab's instance
+ * (same profile + same port would hand off; a different port
+ * alone is not enough — Chromium still hands off to a running
+ * instance that owns the profile). */
+static void browser_profile_for_slot(int slot, char *buf, size_t cap)
+{
+    if (slot <= 0)
+        snprintf(buf, cap, "%s", CHROMIUM_PROFILE);
+    else
+        snprintf(buf, cap, "%s-tab%d", CHROMIUM_PROFILE, slot);
+}
+
+/* Scan /proc for Chromium processes carrying
+ * --remote-debugging-port=<N> for ANY N (not just the base port),
+ * and fill instances[] with up to cap of them, sorted by port
+ * ascending (slot order — the tab list is printed in slot order).
+ * Returns how many were found. */
+static int browser_find_chromium_instances(struct chromium_instance *inst,
+                                           int cap)
+{
+    DIR *d;
+    struct dirent *de;
+    int n = 0;
+    int i;
+    int j;
+    if (cap <= 0)
+        return 0;
+    d = opendir("/proc");
+    if (!d)
+        return 0;
+    while ((de = readdir(d)) != NULL) {
+        char path[128];
+        char buf[4096];
+        int fd;
+        ssize_t r;
+        ssize_t k;
+        pid_t pid;
+        char *end;
+        char *flag;
+        char *prof;
+        if (n >= cap)
+            break;
+        pid = (pid_t)strtol(de->d_name, &end, 10);
+        if (end == de->d_name || *end != '\0' || pid <= 0)
+            continue;
+        if (pid == getpid())
+            continue;
+        snprintf(path, sizeof(path), "/proc/%d/cmdline", (int)pid);
+        fd = open(path, O_RDONLY);
+        if (fd < 0)
+            continue;
+        r = read(fd, buf, sizeof(buf) - 1);
+        close(fd);
+        if (r <= 0)
+            continue;
+        /* cmdline is NUL-separated argv: flatten it so the flags
+         * (never argv[0]) are searchable. */
+        for (k = 0; k < r; k++) {
+            if (buf[k] == '\0')
+                buf[k] = ' ';
+        }
+        buf[r] = '\0';
+        flag = strstr(buf, "--remote-debugging-port=");
+        if (!flag)
+            continue;
+        /* Multi-tab identity: an instance belongs to this browser
+         * only when its (port, profile) pair is a slot — port
+         * base+k with profile CHROMIUM_PROFILE[-tab<k>]. A
+         * Chromium on an unrelated port (a stray from another
+         * run, or the host test's silent fake on its own free
+         * port) is not one of our tabs, even when it carries the
+         * shared profile: the pair is the identity, not either
+         * half alone. */
+        int port = atoi(flag + strlen("--remote-debugging-port="));
+        int slot = port - cdp_port();
+        char profile[512];
+        profile[0] = '\0';
+        prof = strstr(buf, "--user-data-dir=");
+        if (prof) {
+            prof += strlen("--user-data-dir=");
+            size_t m = 0;
+            while (prof[m] && prof[m] != ' ' &&
+                   m < sizeof(profile) - 1) {
+                profile[m] = prof[m];
+                m++;
+            }
+            profile[m] = '\0';
+        }
+        if (slot < 0 || slot >= BROWSER_MAX_SLOTS)
+            continue;
+        char expect[512];
+        browser_profile_for_slot(slot, expect, sizeof(expect));
+        if (strcmp(profile, expect) != 0)
+            continue;
+        inst[n].pid = pid;
+        inst[n].port = port;
+        snprintf(inst[n].profile, sizeof(inst[n].profile), "%s", profile);
+        n++;
+    }
+    closedir(d);
+    /* Insertion sort by port (n is small — a handful of tabs). */
+    for (i = 1; i < n; i++) {
+        struct chromium_instance tmp = inst[i];
+        for (j = i - 1; j >= 0 && inst[j].port > tmp.port; j--)
+            inst[j + 1] = inst[j];
+        inst[j + 1] = tmp;
+    }
+    return n;
+}
+
+/* The instance (if any) listening on `port`, by /proc scan.
+ * Returns its index into inst[], or -1. */
+static int browser_find_instance_on_port(struct chromium_instance *inst,
+                                         int n, int port)
+{
+    int i;
+    for (i = 0; i < n; i++) {
+        if (inst[i].port == port)
+            return i;
+    }
+    return -1;
+}
+
+/* Lowest free tab slot: the first k whose port has no live
+ * instance on it AND no CDP answer on it (a bound-but-silent port
+ * — a starting instance, or a stray server — is skipped, so a new
+ * tab never collides with a port something already owns). The
+ * probe uses the 1 s timeout: a silent port must not eat the
+ * whole allocation budget on one recv. Returns -1 when every slot
+ * is taken (the caller refuses rather than launching a tab the
+ * CLI could never see again). */
+static int browser_allocate_slot(struct chromium_instance *inst, int n)
+{
+    int slot = 0;
+    for (;;) {
+        int port = cdp_port() + slot;
+        if (slot >= BROWSER_MAX_SLOTS)
+            return -1;
+        if (browser_find_instance_on_port(inst, n, port) < 0 &&
+            !browser_running_timeout_port(1, port))
+            return slot;
+        slot++;
+    }
+}
+
+struct tab_id_found {
+    const char *want;
+    int found;
+};
+
+static void find_tab_by_id(const char *id, const char *title,
+                           const char *url, void *ctx)
+{
+    struct tab_id_found *f = (struct tab_id_found *)ctx;
+    (void)title;
+    (void)url;
+    if (strcmp(id, f->want) == 0)
+        f->found = 1;
+}
+
+/* The instance (if any) whose /json/list holds the page tab `id`.
+ * Returns its index into inst[], or -1 when no live instance
+ * lists that tab. */
+static int browser_find_tab_owner(struct chromium_instance *inst, int n,
+                                  const char *id)
+{
+    int i;
+    for (i = 0; i < n; i++) {
+        char body[262144];
+        struct tab_id_found f = { .want = id, .found = 0 };
+        if (cdp_request_port("GET", "/json/list", body, sizeof(body),
+                             inst[i].port) != 200)
+            continue;
+        for_each_page_tab(body, find_tab_by_id, &f);
+        if (f.found)
+            return i;
+    }
+    return -1;
 }
 
 /* camera — native V4L2 capture via camd (no Chromium, no ffmpeg)   */
@@ -4771,26 +5061,87 @@ static int cmd_browser_embedded_app(int argc, char **argv)
 
 static int cmd_browser_status(void)
 {
-    if (!browser_running()) {
+    struct chromium_instance inst[BROWSER_MAX_SLOTS];
+    int ninst = browser_find_chromium_instances(inst, BROWSER_MAX_SLOTS);
+    if (ninst == 0) {
+        /* Legacy mode: no instance at all — the exact old
+         * behaviour. */
+        if (!browser_running()) {
+            char embedded[128];
+            browser_embedded_line(embedded, sizeof(embedded));
+            printf("running: no\n");
+            printf("%s\n", embedded);
+            return 1;
+        }
+        char body[262144];
+        char ver[4096];
+        char gpu[32];
         char embedded[128];
+        int tabs = 0;
+        char *version = NULL;
+        if (cdp_request("GET", "/json/list", body, sizeof(body)) == 200) {
+            struct tab_count c = { 0 };
+            for_each_page_tab(body, count_tab, &c);
+            tabs = c.n;
+        }
+        if (cdp_request("GET", "/json/version", ver, sizeof(ver)) == 200)
+            version = json_string_after(ver, NULL, "\"Browser\"");
         browser_embedded_line(embedded, sizeof(embedded));
-        printf("running: no\n");
+        printf("running: yes\n");
+        printf("cdp: yes\n");
+        printf("tabs: %d\n", tabs);
+        printf("version: %s\n", version ? version : "unknown");
+        printf("gpu: %s\n", browser_state_gpu(gpu, sizeof(gpu)));
         printf("%s\n", embedded);
-        return 1;
+        free(version);
+        return 0;
     }
+    /* Multi-tab mode: aggregate across the live instances. The
+     * running=yes entailment is load-bearing (m5/m13 poll
+     * `browser status` for running=yes as the "CDP answers"
+     * signal, and a dead CDP must never produce it): running=yes
+     * is printed only when at least one instance answers CDP.
+     * Instances that are still starting contribute no tabs and
+     * no version; when none answers, the answer is running=no,
+     * exit 1 — exactly the legacy CDP-down shape. */
     char body[262144];
     char ver[4096];
     char gpu[32];
     char embedded[128];
     int tabs = 0;
+    int any_cdp = 0;
     char *version = NULL;
-    if (cdp_request("GET", "/json/list", body, sizeof(body)) == 200) {
-        struct tab_count c = { 0 };
-        for_each_page_tab(body, count_tab, &c);
-        tabs = c.n;
+    pid_t state_pid = browser_state_pid();
+    int i;
+    for (i = 0; i < ninst; i++) {
+        if (cdp_request_port("GET", "/json/list", body, sizeof(body),
+                             inst[i].port) == 200) {
+            struct tab_count c = { 0 };
+            for_each_page_tab(body, count_tab, &c);
+            tabs += c.n;
+            any_cdp = 1;
+        }
     }
-    if (cdp_request("GET", "/json/version", ver, sizeof(ver)) == 200)
-        version = json_string_after(ver, NULL, "\"Browser\"");
+    if (!any_cdp) {
+        browser_embedded_line(embedded, sizeof(embedded));
+        printf("running: no\n");
+        printf("%s\n", embedded);
+        return 1;
+    }
+    /* Version from the active instance when it answers, else the
+     * first answering one. */
+    for (i = 0; i < ninst && !version; i++) {
+        if (inst[i].pid != state_pid)
+            continue;
+        if (cdp_request_port("GET", "/json/version", ver, sizeof(ver),
+                             inst[i].port) == 200)
+            version = json_string_after(ver, NULL, "\"Browser\"");
+    }
+    for (i = 0; i < ninst && !version; i++) {
+        if (cdp_request_port("GET", "/json/version", ver, sizeof(ver),
+                             inst[i].port) == 200)
+            version = json_string_after(ver, NULL, "\"Browser\"");
+    }
     browser_embedded_line(embedded, sizeof(embedded));
     printf("running: yes\n");
     printf("cdp: yes\n");
@@ -4901,6 +5252,7 @@ static int browser_chromium_process_alive(void)
     return browser_find_chromium_pids(pids, 64) > 0;
 }
 
+
 struct tab_url_found {
     const char *want;
     int found;
@@ -4921,19 +5273,27 @@ static void find_tab_by_url_flag(const char *id, const char *title,
  * Used for the idempotent open: a re-go / retry for a URL that is
  * already the running tab must return that tab, not launch a
  * duplicate Chromium. False when CDP is down or the URL is not
- * open. */
-static int browser_opened_tab_is(const char *url)
+ * open. The _port form checks an explicit CDP port (a multi-tab
+ * instance). */
+static int browser_opened_tab_is_port(const char *url, int port)
 {
     char body[262144];
     struct tab_url_found f = { .want = url, .found = 0 };
-    if (cdp_request("GET", "/json/list", body, sizeof(body)) != 200)
+    if (cdp_request_port("GET", "/json/list", body, sizeof(body), port) !=
+        200)
         return 0;
     for_each_page_tab(body, find_tab_by_url_flag, &f);
     return f.found;
 }
 
+static int browser_opened_tab_is(const char *url)
+{
+    return browser_opened_tab_is_port(url, cdp_port());
+}
+
 struct close_extras {
     const char *keep_url;
+    int port;
     int closed;
 };
 
@@ -4947,27 +5307,31 @@ static void close_extra_tab(const char *id, const char *title,
     if (browser_url_equal(url, c->keep_url))
         return;
     if (strcmp(url, "about:blank") == 0 ||
+        strncmp(url, "chrome://newtab", 16) == 0 ||
         strncmp(url, "chrome-devtools://", 18) == 0 ||
         strncmp(url, "devtools://", 11) == 0)
         return;
     snprintf(path, sizeof(path), "/json/close/%s", id);
-    if (cdp_request("GET", path, body, sizeof(body)) == 200)
+    if (cdp_request_port("GET", path, body, sizeof(body), c->port) == 200)
         c->closed++;
 }
 
-/* Single-tab safety net, run after a launch that reached CDP: M13
- * is single-tab by design, so a launch must leave exactly one
- * page tab — the requested URL. If a handoff somehow still
- * happened (an old instance survived the stop and the new launch
- * handed its URL to it), the list holds the old tabs too; close
- * every page tab except the requested URL to restore the
- * contract. Best-effort: a failed close is ignored, the open
- * itself already succeeded. */
-static void browser_enforce_single_tab(const char *url)
+/* Single-tab safety net, run after a launch that reached CDP: an
+ * instance must hold exactly one page tab — the requested URL. If
+ * a handoff somehow still happened (an old instance survived the
+ * stop and the new launch handed its URL to it), the list holds
+ * the old tabs too; close every page tab except the requested URL
+ * to restore the contract. Best-effort: a failed close is
+ * ignored, the open itself already succeeded. The contract is
+ * PER INSTANCE now (multi-tab: each instance holds one tab, and
+ * the Browser holds one instance per tab) — the _port form
+ * enforces on one instance only, never across tabs. */
+static void browser_enforce_single_tab_port(const char *url, int port)
 {
     char body[262144];
-    struct close_extras c = { .keep_url = url, .closed = 0 };
-    if (cdp_request("GET", "/json/list", body, sizeof(body)) != 200)
+    struct close_extras c = { .keep_url = url, .port = port, .closed = 0 };
+    if (cdp_request_port("GET", "/json/list", body, sizeof(body), port) !=
+        200)
         return;
     for_each_page_tab(body, close_extra_tab, &c);
     if (c.closed > 0) {
@@ -4980,6 +5344,11 @@ static void browser_enforce_single_tab(const char *url)
     }
 }
 
+static void browser_enforce_single_tab(const char *url)
+{
+    browser_enforce_single_tab_port(url, cdp_port());
+}
+
 /* Stop the running Chromium for a warm-open relaunch: SIGTERM the
  * pid in the state file, wait up to ~2 s for it to exit and release
  * the profile lock / CDP port, then escalate to SIGKILL and wait up
@@ -4989,7 +5358,9 @@ static void browser_enforce_single_tab(const char *url)
 static int cmd_browser_quit(void)
 {
     /* Stop every Chromium: the state pid, and any Chromium found
-     * by a /proc cmdline scan. The state pid goes stale when a
+     * by a /proc cmdline scan — on ANY CDP port, not just the base
+     * one (multi-tab: each tab is an instance on base+slot, and
+     * quit must stop them all). The state pid goes stale when a
      * launch hands off — the state file then names a dead pid
      * while the real Chromium keeps running — and killing only the
      * state pid is a no-op in that state (m13 lifecycle: `browser
@@ -5002,13 +5373,17 @@ static int cmd_browser_quit(void)
     const char *path = chromium_state_path();
     pid_t pids[64];
     pid_t state_pid;
+    struct chromium_instance inst[BROWSER_MAX_SLOTS];
+    int ninst = 0;
     int n = 0;
     int i;
     int j;
     state_pid = browser_state_pid();
     if (state_pid > 0)
         pids[n++] = state_pid;
-    n += browser_find_chromium_pids(pids + n, 64 - n);
+    ninst = browser_find_chromium_instances(inst, BROWSER_MAX_SLOTS);
+    for (i = 0; i < ninst && n < 64; i++)
+        pids[n++] = inst[i].pid;
     /* Dedupe: the state pid is usually also found by the scan. */
     for (i = 0; i < n; i++) {
         for (j = i + 1; j < n; j++) {
@@ -5086,6 +5461,55 @@ static int browser_stop_for_relaunch(void)
     return ok;
 }
 
+/* Stop ONE Chromium instance (one tab's process) for a warm-open
+ * relaunch of that tab: SIGTERM the pid and any Chromium found
+ * on `port`, wait up to ~2 s each, then SIGKILL and wait ~2 s
+ * more. The other tabs' instances are untouched — this is the
+ * multi-tab counterpart of browser_stop_for_relaunch, which
+ * stops everything. The scan is the arbiter (CDP quiet is NOT
+ * checked: the host test serves CDP from a separate fake server
+ * that never dies). Returns 1 when the pid is gone AND no
+ * instance is left on the port; 0 when something is still alive
+ * — the caller must NOT launch then. The state file is removed
+ * on success so the relaunch records a fresh pid. */
+static int browser_stop_instance(pid_t pid, int port)
+{
+    struct chromium_instance inst[BROWSER_MAX_SLOTS];
+    pid_t pids[16];
+    int n = 0;
+    int i;
+    int j;
+    int ok = 1;
+    int ninst = browser_find_chromium_instances(inst, BROWSER_MAX_SLOTS);
+    if (pid > 0 && !browser_pid_gone(pid))
+        pids[n++] = pid;
+    for (i = 0; i < ninst; i++) {
+        if (inst[i].port == port && inst[i].pid != pid)
+            pids[n++] = inst[i].pid;
+    }
+    /* Dedupe: the pid is usually also found by the scan. */
+    for (i = 0; i < n; i++) {
+        for (j = i + 1; j < n; j++) {
+            if (pids[j] == pids[i]) {
+                pids[j] = pids[--n];
+                j--;
+            }
+        }
+    }
+    for (i = 0; i < n; i++) {
+        if (!browser_kill_pid(pids[i], 2, 2))
+            ok = 0;
+    }
+    if (pid > 0 && !browser_pid_gone(pid))
+        ok = 0;
+    ninst = browser_find_chromium_instances(inst, BROWSER_MAX_SLOTS);
+    if (browser_find_instance_on_port(inst, ninst, port) >= 0)
+        ok = 0;
+    if (ok)
+        unlink(chromium_state_path());
+    return ok;
+}
+
 /* (Re-)launch Chromium for `browser open` and wait a BOUNDED time
  * for CDP so a fast start returns the tab synchronously. The wait
  * must stay well under the host's 10 s exec timeout (default 6 s)
@@ -5150,6 +5574,185 @@ static int browser_open_launch(const char *url, const char *launch_url)
     return 0;
 }
 
+/* The _port form of browser_open_launch: (re-)launch Chromium on
+ * an explicit CDP port with an explicit profile dir, with the
+ * same split-wait + GPU fallback shape. The fallback kill targets
+ * the state pid — the launch writes it, so it names the instance
+ * this function just started. */
+static int browser_open_launch_port(const char *url, const char *launch_url,
+                                    int port, const char *profile)
+{
+    const char *wait_s = env_or("SEVYN_CDP_WAIT_S", "6");
+    int wait = atoi(wait_s);
+    if (wait <= 0)
+        wait = 6;
+    /* Split the budget: first attempt gets the larger half. */
+    int wait1 = (wait + 1) / 2;
+    int wait2 = wait - wait1;
+    if (browser_launch_port(launch_url, 0, port, profile) != 0)
+        return 1;
+    if (wait_for_cdp_port(wait1, port)) {
+        browser_log_gpu("yes");
+        browser_enforce_single_tab_port(url, port);
+        print_opened_tab_port(url, port);
+        return 0;
+    }
+    pid_t old = browser_state_pid();
+    if (old > 0 && !browser_kill_pid(old, 1, 2)) {
+        /* The GPU attempt would not die: do not launch a duplicate
+         * on top of it (it would hand off). It is still starting
+         * and may come up; the caller polls for readiness. */
+        printf("launched: %s\n", url);
+        return 0;
+    }
+    if (browser_launch_port(launch_url, 1, port, profile) != 0)
+        return 1;
+    browser_log_gpu("fallback");
+    if (wait_for_cdp_port(wait2, port)) {
+        browser_enforce_single_tab_port(url, port);
+        print_opened_tab_port(url, port);
+        return 0;
+    }
+    printf("launched: %s\n", url);
+    return 0;
+}
+
+/* Best-effort re-embed after `browser activate`: the host may
+ * still have the old tab's instance adopted; sending
+ * browser-embed for the new active pid at the current rect
+ * re-aligns it (the host releases a dead-pid adoption and adopts
+ * fresh — runtime-control.cc embedLocked). When nothing is
+ * embedded (no socket, or "embedded: no") this is a silent no-op:
+ * the WebView re-embeds anyway on its next syncEmbed, so a failed
+ * re-embed here must never fail the activate. */
+static void browser_reembed_active(void)
+{
+    char embedded[128];
+    char cmd[128];
+    char reply[256];
+    pid_t pid;
+    int x, y, w, h;
+    pid = browser_state_pid();
+    if (pid <= 0 || browser_pid_gone(pid))
+        return;
+    if (!runtime_roundtrip("browser-embedded-status", embedded,
+                           sizeof(embedded)))
+        return;
+    if (sscanf(embedded, "embedded: yes %d,%d,%dx%d", &x, &y, &w, &h) != 4)
+        return;
+    snprintf(cmd, sizeof(cmd), "browser-embed %d %d %d %d %d", (int)pid, x,
+             y, w, h);
+    runtime_roundtrip(cmd, reply, sizeof(reply));
+}
+
+/* `browser activate <id>` / `browser close <id>` in multi-tab
+ * mode (at least one instance is live). The tab is found by id
+ * across the instances' /json/list; the owning instance is the
+ * one acted on. Activate makes that instance the active one
+ * (state file to its pid, gpu preserved) and re-embeds it at the
+ * current rect; close asks its CDP to close the tab, then kills
+ * the instance — a tab IS its instance, so closing the tab stops
+ * the process. Close does NOT auto-activate a neighbour: picking
+ * the next active tab is the app's job (the Browser does it). No
+ * browser-release is sent from the CLI on close: the next embed
+ * releases a dead-pid adoption on its own. Unknown id ->
+ * exit 1. */
+static int cmd_browser_activate_close(const char *verb, const char *id,
+                                      struct chromium_instance *inst, int n)
+{
+    int owner = browser_find_tab_owner(inst, n, id);
+    char path[4096];
+    char body[4096];
+    if (owner < 0) {
+        fprintf(stderr, "error: no such tab %s\n", id);
+        return 1;
+    }
+    if (strcmp(verb, "activate") == 0) {
+        char gpu[32];
+        snprintf(path, sizeof(path), "/json/activate/%s", id);
+        if (cdp_request_port("GET", path, body, sizeof(body),
+                             inst[owner].port) != 200) {
+            fprintf(stderr, "error: no such tab %s\n", id);
+            return 1;
+        }
+        browser_state_gpu(gpu, sizeof(gpu));
+        browser_write_state(inst[owner].pid, gpu);
+        browser_reembed_active();
+        printf("activated: %s\n", id);
+        return 0;
+    }
+    /* close */
+    snprintf(path, sizeof(path), "/json/close/%s", id);
+    cdp_request_port("GET", path, body, sizeof(body), inst[owner].port);
+    browser_kill_pid(inst[owner].pid, 1, 1);
+    printf("closed: %s\n", id);
+    return 0;
+}
+
+/* `browser open <url>` in multi-tab mode (at least one instance
+ * is live): navigate the ACTIVE instance only — the other tabs'
+ * instances are untouched. The active instance is the one whose
+ * pid the state file names; with no active instance (stale state
+ * pid, e.g. after the active tab was closed from the CLI) the
+ * open cold-launches a fresh instance on a free slot. The shape
+ * mirrors the legacy warm path (idempotent check, stop +
+ * relaunch, starting-instance wait) but scoped to the active
+ * instance's port and profile, so a navigation never kills
+ * another tab. */
+static int cmd_browser_open_multitab(const char *url, const char *launch_url,
+                                     struct chromium_instance *inst, int n)
+{
+    pid_t state_pid = browser_state_pid();
+    int active = -1;
+    int i;
+    for (i = 0; i < n; i++) {
+        if (inst[i].pid == state_pid)
+            active = i;
+    }
+    if (active < 0) {
+        /* No active instance: cold-launch a fresh one on the
+         * lowest free slot — the stale state pid names nothing
+         * live. */
+        int slot = browser_allocate_slot(inst, n);
+        if (slot < 0) {
+            fprintf(stderr, "error: too many tabs (max %d)\n",
+                    BROWSER_MAX_SLOTS);
+            return 1;
+        }
+        char profile[512];
+        browser_profile_for_slot(slot, profile, sizeof(profile));
+        return browser_open_launch_port(url, launch_url, cdp_port() + slot,
+                                        profile);
+    }
+    int port = inst[active].port;
+    /* Idempotent open on the active instance — but only when CDP
+     * is answering: the tab lookup is a 5 s request, and probing
+     * a starting instance with it would burn the whole budget on
+     * one recv (see wait_for_cdp). */
+    if (browser_running_timeout_port(1, port)) {
+        if (browser_opened_tab_is_port(url, port)) {
+            browser_enforce_single_tab_port(url, port);
+            print_opened_tab_port(url, port);
+            return 0;
+        }
+    } else if (!wait_for_cdp_port(2, port)) {
+        /* Still starting: return "launched:" and let the caller
+         * poll — do NOT kill it and do NOT launch a duplicate. */
+        printf("launched: %s\n", url);
+        return 0;
+    } else if (browser_opened_tab_is_port(url, port)) {
+        browser_enforce_single_tab_port(url, port);
+        print_opened_tab_port(url, port);
+        return 0;
+    }
+    if (!browser_stop_instance(inst[active].pid, port)) {
+        fprintf(stderr, "error: could not stop Chromium for relaunch\n");
+        return 1;
+    }
+    return browser_open_launch_port(url, launch_url, port,
+                                    inst[active].profile);
+}
+
 static int cmd_browser(int argc, char **argv)
 {
     if (argc < 3)
@@ -5176,16 +5779,44 @@ static int cmd_browser(int argc, char **argv)
     if (strcmp(verb, "tabs") == 0) {
         if (argc != 3)
             return usage();
-        if (!browser_running()) {
+        struct chromium_instance inst[BROWSER_MAX_SLOTS];
+        int ninst = browser_find_chromium_instances(inst, BROWSER_MAX_SLOTS);
+        if (ninst == 0) {
+            if (!browser_running()) {
+                fprintf(stderr, "error: Chromium is not running\n");
+                return 1;
+            }
+            char body[262144];
+            if (cdp_request("GET", "/json/list", body, sizeof(body)) !=
+                200) {
+                fprintf(stderr, "error: CDP /json/list failed\n");
+                return 1;
+            }
+            for_each_page_tab(body, print_tab, NULL);
+            return 0;
+        }
+        /* Multi-tab mode: one TAB line per page tab, across all
+         * instances in slot (port) order. An instance that is
+         * still starting contributes nothing; when no instance
+         * answers, exit 1 like the legacy CDP-down shape (the
+         * WebView's settle poll retries on it). */
+        char body[262144];
+        int listed = 0;
+        int i;
+        for (i = 0; i < ninst; i++) {
+            if (cdp_request_port("GET", "/json/list", body, sizeof(body),
+                                 inst[i].port) != 200)
+                continue;
+            struct tab_count c = { 0 };
+            for_each_page_tab(body, count_tab, &c);
+            if (c.n > 0)
+                listed = 1;
+            for_each_page_tab(body, print_tab, NULL);
+        }
+        if (!listed) {
             fprintf(stderr, "error: Chromium is not running\n");
             return 1;
         }
-        char body[262144];
-        if (cdp_request("GET", "/json/list", body, sizeof(body)) != 200) {
-            fprintf(stderr, "error: CDP /json/list failed\n");
-            return 1;
-        }
-        for_each_page_tab(body, print_tab, NULL);
         return 0;
     }
     if (strcmp(verb, "quit") == 0) {
@@ -5193,18 +5824,53 @@ static int cmd_browser(int argc, char **argv)
             return usage();
         return cmd_browser_quit();
     }
+    if (strcmp(verb, "open-tab") == 0) {
+        if (argc != 4)
+            return usage();
+        /* `browser open-tab <url>`: open the URL in a NEW tab — a
+         * fresh --app instance on the lowest free slot — and make
+         * it the active tab. Never kills another instance and
+         * never enforces across tabs: the other tabs' pages stay
+         * exactly where they were. The launch writes the state
+         * file, so the new tab is active when it returns. */
+        char url[2048];
+        if (strcmp(argv[3], "about:blank") == 0)
+            snprintf(url, sizeof(url), "about:blank");
+        else
+            normalize_url(argv[3], url, sizeof(url));
+        struct chromium_instance inst[BROWSER_MAX_SLOTS];
+        int ninst = browser_find_chromium_instances(inst, BROWSER_MAX_SLOTS);
+        int slot = browser_allocate_slot(inst, ninst);
+        if (slot < 0) {
+            fprintf(stderr, "error: too many tabs (max %d)\n",
+                    BROWSER_MAX_SLOTS);
+            return 1;
+        }
+        char profile[512];
+        browser_profile_for_slot(slot, profile, sizeof(profile));
+        return browser_open_launch_port(url, url, cdp_port() + slot,
+                                        profile);
+    }
     if (strcmp(verb, "open") == 0) {
         if (argc != 3 && argc != 4)
             return usage();
-        /* No URL: about:blank stays literal (normalize_url would
-         * turn it into "https://about:blank"); the launch then
-         * takes the plain path and the tab lookup matches. */
+        /* No URL, or an explicit about:blank: about:blank stays
+         * literal (normalize_url would turn it into
+         * "https://about:blank"); the launch then takes the plain
+         * path and the tab lookup matches. */
         char url[2048];
-        if (argc == 4)
+        if (argc == 4 && strcmp(argv[3], "about:blank") == 0)
+            snprintf(url, sizeof(url), "about:blank");
+        else if (argc == 4)
             normalize_url(argv[3], url, sizeof(url));
         else
             snprintf(url, sizeof(url), "about:blank");
         const char *launch_url = argc == 4 ? url : NULL;
+        /* Multi-tab mode: navigate the active instance only. */
+        struct chromium_instance inst[BROWSER_MAX_SLOTS];
+        int ninst = browser_find_chromium_instances(inst, BROWSER_MAX_SLOTS);
+        if (ninst > 0)
+            return cmd_browser_open_multitab(url, launch_url, inst, ninst);
         if (browser_running()) {
             /* Warm open: relaunch chromeless. PUT /json/new opens
              * the new tab in a NEW top-level window, and Chrome
@@ -5225,9 +5891,10 @@ static int cmd_browser(int argc, char **argv)
              * content window still cascades.) A WebSocket
              * Page.navigate would avoid the restart — and is the
              * follow-up for instant navigation — but the CLI
-             * speaks CDP over HTTP only. M13 stays single-tab by
-             * design: the relaunch leaves exactly ONE tab, the
-             * new one. */
+             * speaks CDP over HTTP only. The single-tab contract
+             * is per-instance now (multi-tab: one tab per
+             * instance): the relaunch leaves exactly ONE tab on
+             * the active instance, the new one. */
             /* Idempotent open: the running tab already shows this
              * URL — return it. A re-go / retry must not relaunch:
              * the tab is already there, and a relaunch while the
@@ -5285,6 +5952,10 @@ static int cmd_browser(int argc, char **argv)
     if (strcmp(verb, "activate") == 0 || strcmp(verb, "close") == 0) {
         if (argc != 4)
             return usage();
+        struct chromium_instance inst[BROWSER_MAX_SLOTS];
+        int ninst = browser_find_chromium_instances(inst, BROWSER_MAX_SLOTS);
+        if (ninst > 0)
+            return cmd_browser_activate_close(verb, argv[3], inst, ninst);
         if (!browser_running()) {
             fprintf(stderr, "error: Chromium is not running\n");
             return 1;

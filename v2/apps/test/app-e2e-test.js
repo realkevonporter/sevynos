@@ -481,6 +481,53 @@ function tapText(label, fontSize) {
   });
 }
 
+// Press the Browser's "+" new-tab button: the 28x28 rect in the
+// tab-strip band (below the 40px title bar). The tab chips are the
+// same height but wider, and the title-bar buttons sit above the
+// band — so the size + band pin the "+" uniquely.
+function tapPlus() {
+  const present = Sevyn._presents[Sevyn._presents.length - 1];
+  const plus = present.ops
+    .filter((o) => o.type === "rect" && o.w === 28 && o.h === 28 && o.y >= 40 && o.y < 76)
+    .sort((a, b) => b.x - a.x)[0];
+  assert.ok(plus, "the + button is rendered");
+  Sevyn._handlers.pointer({
+    type: "button",
+    x: plus.x + plus.w / 2,
+    y: plus.y + plus.h / 2,
+    button: 1,
+    pressed: true,
+    nodeId: plus.nodeId,
+  });
+}
+
+// Press a tab chip's close X: the 20x20 rect right of the tab's
+// title text, in the same row.
+function tapTabClose(title) {
+  const present = Sevyn._presents[Sevyn._presents.length - 1];
+  const text = present.ops.find(
+    (o) => o.type === "text" && o.text === title && o.fontSize === 13,
+  );
+  assert.ok(text, `tab ${JSON.stringify(title)} found`);
+  const close = present.ops.find(
+    (o) =>
+      o.type === "rect" &&
+      o.w === 20 &&
+      o.h === 20 &&
+      o.x > text.x + text.w &&
+      Math.abs(o.y - text.y) < 20,
+  );
+  assert.ok(close, `close button for ${JSON.stringify(title)} found`);
+  Sevyn._handlers.pointer({
+    type: "button",
+    x: close.x + close.w / 2,
+    y: close.y + close.h / 2,
+    button: 1,
+    pressed: true,
+    nodeId: close.nodeId,
+  });
+}
+
 check("calculator: 2 + 3 = 5", () => {
   loadAs({
     id: "calculator",
@@ -2238,6 +2285,123 @@ check("browser: a redirected tab still triggers the embed", () => {
     "embed confirmation logged, logs=" + JSON.stringify(Sevyn._logs),
   );
 });
+
+// --- browser multi-tab (bug 4) -----------------------------------------
+// "+" opens a real second tab (a fresh --app instance) without
+// replacing the first; switching tabs shows the first tab's URL
+// again; closing the second leaves one tab. The canned handler is
+// the CLI's multi-tab contract: open-tab adds a tab and makes it
+// active, activate switches the active id, close removes the tab.
+check(
+  "browser: + opens a second tab, switching keeps both, closing one keeps the other",
+  () => {
+    const idA = "A".repeat(32);
+    const idB = "B".repeat(32);
+    let tabs = [
+      {
+        id: idA,
+        title: "SevynOS M5 Test Page",
+        url: "http://10.0.2.2:18080/m5-page.html",
+      },
+    ];
+    const seen = [];
+    const handler = (cmd) => {
+      seen.push(cmd);
+      if (cmd === "sevyn browser tabs") {
+        let out = "0\n";
+        for (const t of tabs) out += "TAB " + t.id + "\t" + t.title + "\t" + t.url + "\n";
+        return out;
+      }
+      if (cmd === "sevyn browser status")
+        return (
+          "0\nrunning: yes\ncdp: yes\ntabs: " +
+          tabs.length +
+          "\nversion: Chrome/159.0.8150.0\n"
+        );
+      if (cmd === "sevyn browser open-tab about:blank") {
+        tabs.push({ id: idB, title: "New Tab", url: "chrome://newtab/" });
+        return "0\nopened: about:blank\ntab: " + idB + "\tNew Tab\tchrome://newtab/\n";
+      }
+      if (cmd === "sevyn browser activate " + idA) return "0\nactivated: " + idA + "\n";
+      if (cmd === "sevyn browser activate " + idB) return "0\nactivated: " + idB + "\n";
+      if (cmd === "sevyn browser close " + idB) {
+        tabs = tabs.filter((t) => t.id !== idB);
+        return "0\nclosed: " + idB + "\n";
+      }
+      if (cmd.startsWith("sevyn browser embed"))
+        return "0\nembedded: yes 0,152,800x348\n";
+      return "0\n";
+    };
+    loadAs(
+      {
+        id: "browser",
+        name: "Browser",
+        color: "#0ea5e9",
+        glyph: "B",
+        permissions: ["cli.exec", "browser"],
+      },
+      browserBundle,
+      handler,
+    );
+    let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+    assert.ok(
+      texts.some((t) => t.includes("SevynOS M5 Test Page")),
+      "the first tab is shown on mount",
+    );
+    // "+" opens a second (blank) tab — the first tab stays.
+    tapPlus();
+    assert.ok(
+      seen.some((c) => c === "sevyn browser open-tab about:blank"),
+      "+ calls open-tab, saw=" + JSON.stringify(seen),
+    );
+    texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+    assert.ok(
+      texts.some((t) => t.includes("SevynOS M5 Test P")),
+      "the first tab is still shown after + (truncated in the strip)",
+    );
+    assert.ok(
+      texts.some((t) => t.includes("New Tab")),
+      "the second tab is shown after +",
+    );
+    assert.ok(Sevyn._logs.includes("BROWSER tabs 2"), "refresh after + logged tabs 2");
+    // Switch back to the first tab: the strip still shows both, and
+    // the active tab's URL is the first tab's again. (The chip shows
+    // the title truncated to 18 chars by shortTitle, so tap that.)
+    tapText("SevynOS M5 Test P…", 13);
+    assert.ok(
+      Sevyn._logs.includes("BROWSER activate id=" + idA),
+      "activate logged, logs=" + JSON.stringify(Sevyn._logs),
+    );
+    texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+    assert.ok(
+      texts.some((t) => t.includes("http://10.0.2.2:18080/m5-page.html")),
+      "the first tab's URL is shown after switching back",
+    );
+    assert.ok(
+      texts.some((t) => t.includes("New Tab")),
+      "the second tab is still in the strip after switching back",
+    );
+    // Close the second tab: one tab left, the first.
+    tapTabClose("New Tab");
+    assert.ok(
+      seen.some((c) => c === "sevyn browser close " + idB),
+      "close calls the CLI, saw=" + JSON.stringify(seen),
+    );
+    texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+    assert.ok(
+      texts.some((t) => t.includes("SevynOS M5 Test P")),
+      "the first tab survives closing the second",
+    );
+    assert.ok(
+      !texts.some((t) => t.includes("New Tab")),
+      "the closed tab leaves the strip",
+    );
+    assert.ok(
+      Sevyn._logs.includes("BROWSER tabs 1"),
+      "refresh after close logged tabs 1",
+    );
+  },
+);
 
 // --- M10 comms -----------------------------------------------------------
 // Canned `sevyn comms` answers. `loggedIn` flips the mount between
