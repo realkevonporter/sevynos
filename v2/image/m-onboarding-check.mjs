@@ -18,6 +18,17 @@
 // otherwise the behavioral assertions are the proof and the log
 // says so).
 //
+// Screen identity is proven by pixels, not ops: the shell runs
+// windowed under Weston and the host logs compact ops ONLY in
+// headless mode, so there is no ops text to read here. The button
+// is the violet box (found by pixel scan); the screen is the title
+// glyphs above it (Hello "SevynOS" vs Ready "You're ready" count
+// differently); and each click is proven by the settings write it
+// produces (`EXEC sevyn settings set onboardingStep 1` after
+// Continue, `... onboardingCompleted 1` after Start) in the serial
+// log. A click on the wrong screen writes the wrong key, so the
+// EXEC line retroactively proves which screen was showing.
+//
 // This is the check-harness path, not the shippable flow: it reaches
 // the desktop without the Terms step (mandatory per scope D4), which
 // only exists once the middle screens land.
@@ -553,60 +564,27 @@ async function screenSettled(b, timeoutMs = 30000) {
   return null;
 }
 
-// --- Shell ops (as m9-check) ---
-// The host logs the shell's presented ops as "HOST headless ops
-// {...}" on the serial console: texts carry the exact strings on
-// screen, press carries the pressable rects. The guest writes long
-// ops lines in pieces; a line caught mid-flush is unparseable, so
-// keep scanning back for the last complete one.
-function latestOps(b, sinceLines = 0) {
-  const lines = logLines(b.logPath).slice(sinceLines);
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const m = lines[i].match(/HOST headless ops (\{.*\})$/);
-    if (m) {
-      try {
-        return JSON.parse(m[1]);
-      } catch {
-        continue;
-      }
-    }
-  }
-  return null;
-}
-// Centre of a text rect (exact match, or first of several).
-function textCenter(ops, text) {
-  const t = (ops?.texts || []).find((t) => t.t === text);
-  if (!t) return null;
-  return { x: t.x + t.w / 2, y: t.y + t.h / 2 };
-}
-function hasText(ops, text) {
-  return (ops?.texts || []).some((t) => t.t === text);
-}
-// Centre of the pressable rect containing a point (a button's
-// Pressable wraps its label text; clicking the text alone does not
-// hit-test). Returns the SMALLEST containing pressable (the most
-// specific / topmost element). Falls back to the point itself.
-function pressableFor(ops, x, y) {
-  let best = null;
-  for (const p of ops?.press || []) {
-    if (x >= p.x && x <= p.x + p.w && y >= p.y && y <= p.y + p.h) {
-      if (!best || p.w * p.h < best.w * best.h) best = p;
-    }
-  }
-  if (best) return { x: best.x + best.w / 2, y: best.y + best.h / 2 };
-  return { x, y };
-}
-// Poll the ops log until a text appears (or the timeout lapses).
-// Returns the ops that contained it, or null.
-async function waitForOpsText(b, text, timeoutMs) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const ops = latestOps(b);
-    if (ops && hasText(ops, text)) return ops;
-    await sleep(1000);
-  }
-  return null;
-}
+// --- Shell UI location (pixels + EXEC lines, NOT ops) ---
+// The shell runs WINDOWED under Weston in QEMU, and the host logs
+// compact "HOST headless ops" ONLY in headless mode (`sevyn app run
+// --headless` — m9-check.mjs:1857). The shell never emits ops, so a
+// check that locates the onboarding buttons by ops text waits
+// forever: the first run of this check failed exactly that way
+// (zero ops lines in all four boot logs, while the violet Continue
+// button painted at the exact expected geometry). The m-checks'
+// established pattern for shell UI is pixels (m2/m9 locate the
+// desktop by pixel counts), and the flow-advancement proof is the
+// guest's own serial log: every settings write is a Sevyn.exec,
+// which the host logs as `EXEC sevyn settings set <key> <value>`.
+// So: the button is the violet box (found by pixel scan, clicked
+// at its centre, press confirmed by the host's "HOST pointer down"
+// marker), and the screen is identified by the title glyphs above
+// it — Hello's title is "SevynOS", Ready's is "You're ready", and
+// their white-pixel counts in the title band differ — plus the
+// EXEC write the click produces (onboardingStep after Continue,
+// onboardingCompleted after Start). A click on the wrong screen
+// writes the wrong key, so the EXEC line retroactively proves
+// which screen was showing.
 
 // --- Pointer input (as m9-check) ---
 async function moveAbs(qmp, W, H, x, y) {
@@ -676,6 +654,51 @@ async function violetButton(b) {
     y1: 780,
   });
   return { img, box };
+}
+// Poll screendumps until the violet button paints (the shell's
+// first present can lag the mount by seconds under TCG). Returns
+// the shot + box, or null.
+async function waitForViolet(b, timeoutMs = 120000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const r = await violetButton(b);
+      if (r.box) return r;
+    } catch {
+      // No readable frame yet; keep polling.
+    }
+    await sleep(1000);
+  }
+  return null;
+}
+// White title glyphs above the button (Onboarding.tsx: 16px bold
+// #ffffff title, 14px #9ca3af body below it). The title sits in the
+// band [box.y-95, box.y-50]: Hello's title is at box.y-74..-54 and
+// Ready's at box.y-90..-70 (Ready's two-line body pushes the card
+// taller), so the band covers both. Only near-white pixels count —
+// the #9ca3af body (156,163,175) and the #1f2937 card fall below the
+// threshold, so the count is the title glyphs alone. "SevynOS" (7
+// glyphs) and "You're ready" (11 non-space glyphs) count
+// differently, so the number identifies the screen.
+function titlePixels(img, box) {
+  const { width: W, pixels } = img;
+  let n = 0;
+  for (let y = Math.max(0, box.y - 95); y < Math.min(img.height, box.y - 50); y++) {
+    for (let x = 720; x < 1200; x++) {
+      const i = (y * W + x) * 3;
+      if (pixels[i] >= 200 && pixels[i + 1] >= 200 && pixels[i + 2] >= 200) n++;
+    }
+  }
+  return n;
+}
+// Wait for a serial-log line matching pattern after sinceLines
+// (the guest's EXEC log proves a settings write landed).
+async function waitForExec(b, pattern, timeoutMs, sinceLines = 0) {
+  return waitForLog(b.logPath, pattern, timeoutMs, sinceLines);
+}
+// Does the boot log contain a line matching pattern anywhere?
+function logHas(b, pattern) {
+  return logLines(b.logPath).some((l) => pattern.test(l));
 }
 // The desktop must NOT be showing: no #15151c top-bar row, no dock
 // glass in the bottom band.
@@ -796,35 +819,39 @@ async function main() {
   let b = await boot("hello");
   await connectSockets(b);
   await bootReady(b);
-  const helloOps = await waitForOpsText(
-    b,
-    "Welcome to SevynOS. Let's get you set up.",
-    120000,
-  );
-  check("boot1 hello: Hello body text in ops", !!helloOps);
-  check(
-    "boot1 hello: Continue button in ops",
-    !!helloOps && hasText(helloOps, "Continue"),
-  );
-  const helloShot = await violetButton(b);
-  const helloBox = helloShot.box;
+  const helloShot = await waitForViolet(b);
   check(
     "boot1 hello: Continue button paints violet (44px high)",
-    !!helloBox && helloBox.h >= 40 && helloBox.h <= 48 && helloBox.w >= 300,
-    helloBox
-      ? `${helloBox.w}x${helloBox.h} at ${helloBox.x},${helloBox.y}`
+    !!helloShot?.box &&
+      helloShot.box.h >= 40 &&
+      helloShot.box.h <= 48 &&
+      helloShot.box.w >= 300,
+    helloShot?.box
+      ? `${helloShot.box.w}x${helloShot.box.h} at ${helloShot.box.x},${helloShot.box.y}`
       : "no violet box",
   );
-  const helloAbsent = desktopAbsent(helloShot.img);
+  const helloAbsent = helloShot
+    ? desktopAbsent(helloShot.img)
+    : { topBar: -1, dockBg: -1 };
   check(
     "boot1 hello: no top bar while onboarding",
-    helloAbsent.topBar < 100,
+    helloAbsent.topBar >= 0 && helloAbsent.topBar < 100,
     `${helloAbsent.topBar}`,
   );
   check(
     "boot1 hello: no dock while onboarding",
-    helloAbsent.dockBg < 100,
+    helloAbsent.dockBg >= 0 && helloAbsent.dockBg < 100,
     `${helloAbsent.dockBg}`,
+  );
+  const helloTitlePx = helloShot?.box ? titlePixels(helloShot.img, helloShot.box) : -1;
+  check(
+    "boot1 hello: title glyphs above the button",
+    helloTitlePx > 0,
+    `${helloTitlePx}`,
+  );
+  check(
+    "boot1 hello: no settings write before Continue",
+    !logHas(b, /EXEC sevyn settings set /),
   );
   const off1 = await powerOff(b);
   check("boot1 hello: guest powers off on Hello", off1);
@@ -833,35 +860,68 @@ async function main() {
   b = await boot("resume-hello");
   await connectSockets(b);
   await bootReady(b);
-  const helloAgainOps = await waitForOpsText(
-    b,
-    "Welcome to SevynOS. Let's get you set up.",
-    120000,
+  const helloAgainShot = await waitForViolet(b);
+  check(
+    "boot2 resume: Hello again after poweroff on Hello",
+    !!helloAgainShot?.box,
+    helloAgainShot?.box
+      ? `${helloAgainShot.box.w}x${helloAgainShot.box.h} at ${helloAgainShot.box.x},${helloAgainShot.box.y}`
+      : "no violet box",
   );
-  check("boot2 resume: Hello again after poweroff on Hello", !!helloAgainOps);
+  const helloAgainAbsent = helloAgainShot
+    ? desktopAbsent(helloAgainShot.img)
+    : { topBar: -1, dockBg: -1 };
   check(
     "boot2 resume: no desktop on the resumed Hello boot",
-    !!helloAgainOps && !hasText(helloAgainOps, "Pick an app from the dock to begin."),
+    helloAgainAbsent.topBar >= 0 &&
+      helloAgainAbsent.topBar < 100 &&
+      helloAgainAbsent.dockBg >= 0 &&
+      helloAgainAbsent.dockBg < 100,
+    `topBar=${helloAgainAbsent.topBar} dockBg=${helloAgainAbsent.dockBg}`,
   );
-  const contCenter = helloAgainOps ? textCenter(helloAgainOps, "Continue") : null;
-  check("boot2 resume: Continue button located", !!contCenter);
-  if (contCenter) {
-    const tap = pressableFor(helloAgainOps, contCenter.x, contCenter.y);
-    await pointerClick(b.qmp, 1920, 1080, tap.x, tap.y, b.logPath);
-  }
-  const readyOps = await waitForOpsText(b, "You're ready", 60000);
-  check("boot2 ready: 'You're ready' appears after Continue", !!readyOps);
+  const helloAgainTitlePx = helloAgainShot?.box
+    ? titlePixels(helloAgainShot.img, helloAgainShot.box)
+    : -1;
   check(
-    "boot2 ready: Start button in ops",
-    !!readyOps && hasText(readyOps, "Start using SevynOS"),
+    "boot2 resume: same Hello title as boot 1",
+    helloAgainTitlePx > 0 && helloAgainTitlePx === helloTitlePx,
+    `boot2=${helloAgainTitlePx} boot1=${helloTitlePx}`,
   );
-  const readyShot = await violetButton(b);
-  const readyBox = readyShot.box;
+  if (helloAgainShot?.box) {
+    const before = logLines(b.logPath).length;
+    await pointerClick(
+      b.qmp,
+      1920,
+      1080,
+      helloAgainShot.box.x + helloAgainShot.box.w / 2,
+      helloAgainShot.box.y + helloAgainShot.box.h / 2,
+      b.logPath,
+    );
+    const stepWrite = await waitForExec(
+      b,
+      /EXEC sevyn settings set onboardingStep 1/,
+      60000,
+      before,
+    );
+    check("boot2 ready: Continue wrote onboardingStep 1", !!stepWrite);
+  } else {
+    check("boot2 ready: Continue wrote onboardingStep 1", false, "no button to click");
+  }
+  const readyShot = await waitForViolet(b);
+  const readyTitlePx = readyShot?.box ? titlePixels(readyShot.img, readyShot.box) : -1;
+  check(
+    "boot2 ready: 'You're ready' after Continue (title changed)",
+    readyShot?.box && readyTitlePx > 0 && readyTitlePx !== helloTitlePx,
+    `ready=${readyTitlePx} hello=${helloTitlePx}`,
+  );
   check(
     "boot2 ready: Start button paints violet (44px high)",
-    !!readyBox && readyBox.h >= 40 && readyBox.h <= 48 && readyBox.w >= 300,
-    readyBox
-      ? `${readyBox.w}x${readyBox.h} at ${readyBox.x},${readyBox.y}`
+    !!readyShot?.box &&
+      readyShot.box.h >= 40 &&
+      readyShot.box.h <= 48 &&
+      readyShot.box.w >= 300,
+    readyShot?.box
+      ? `${readyShot.box.w}x${readyShot.box.h} at ${readyShot.box.x},${readyShot.box.y}`
       : "no violet box",
   );
   // The step flag must be on disk before the poweroff below: the
@@ -875,19 +935,43 @@ async function main() {
   b = await boot("resume-ready");
   await connectSockets(b);
   await bootReady(b);
-  const readyAgainOps = await waitForOpsText(b, "You're ready", 120000);
-  check("boot3 resume: 'You're ready' again after poweroff on Ready", !!readyAgainOps);
+  const readyAgainShot = await waitForViolet(b);
+  const readyAgainTitlePx = readyAgainShot?.box
+    ? titlePixels(readyAgainShot.img, readyAgainShot.box)
+    : -1;
+  check(
+    "boot3 resume: 'You're ready' again after poweroff on Ready",
+    !!readyAgainShot?.box && readyAgainTitlePx > 0,
+    readyAgainShot?.box ? `titlePx=${readyAgainTitlePx}` : "no violet box",
+  );
   check(
     "boot3 resume: Hello does not re-appear on the resumed Ready boot",
-    !!readyAgainOps && !hasText(readyAgainOps, "Continue"),
+    readyAgainTitlePx > 0 && readyAgainTitlePx !== helloTitlePx,
+    `boot3=${readyAgainTitlePx} hello=${helloTitlePx}`,
   );
-  const startCenter = readyAgainOps
-    ? textCenter(readyAgainOps, "Start using SevynOS")
-    : null;
-  check("boot3 resume: Start button located", !!startCenter);
-  if (startCenter) {
-    const tap = pressableFor(readyAgainOps, startCenter.x, startCenter.y);
-    await pointerClick(b.qmp, 1920, 1080, tap.x, tap.y, b.logPath);
+  if (readyAgainShot?.box) {
+    const before = logLines(b.logPath).length;
+    await pointerClick(
+      b.qmp,
+      1920,
+      1080,
+      readyAgainShot.box.x + readyAgainShot.box.w / 2,
+      readyAgainShot.box.y + readyAgainShot.box.h / 2,
+      b.logPath,
+    );
+    const doneWrite = await waitForExec(
+      b,
+      /EXEC sevyn settings set onboardingCompleted 1/,
+      60000,
+      before,
+    );
+    check("boot3 desktop: Start wrote onboardingCompleted 1", !!doneWrite);
+  } else {
+    check(
+      "boot3 desktop: Start wrote onboardingCompleted 1",
+      false,
+      "no button to click",
+    );
   }
   const settled3 = await screenSettled(b, 60000);
   check("boot3 desktop: top bar + dock settle after Start", !!settled3);
@@ -906,14 +990,13 @@ async function main() {
   await bootReady(b);
   const settled4 = await screenSettled(b, 60000);
   check("boot4 desktop: top bar + dock settle on the completed boot", !!settled4);
-  const ops4 = latestOps(b);
+  const desktopShot = await violetButton(b);
   check(
-    "boot4 desktop: no Hello on the completed boot",
-    !!ops4 && !hasText(ops4, "Welcome to SevynOS. Let's get you set up."),
-  );
-  check(
-    "boot4 desktop: no Ready screen on the completed boot",
-    !!ops4 && !hasText(ops4, "You're ready"),
+    "boot4 desktop: no onboarding button on the completed boot",
+    !desktopShot.box,
+    desktopShot.box
+      ? `violet box ${desktopShot.box.w}x${desktopShot.box.h} at ${desktopShot.box.x},${desktopShot.box.y}`
+      : "no violet box",
   );
 
   // Flags on disk, when the runner can read them (debugfs ships in
