@@ -108,6 +108,13 @@ wayland-scanner private-code \
 
 gcc -O2 -Wall -o "$BUILD_TMP/sevyn-statusd" "$ROOT/services/statusd.c"
 gcc -O2 -Wall -o "$BUILD_TMP/sevyn-status-client" "$ROOT/services/status-client.c"
+# The sevyn CLI (onboarding gate, piece 2): the shell reads settings
+# and the onboarding skip flag through Sevyn.exec, which runs only
+# this binary — an image that runs the shell without it shows
+# first-run setup on every boot (m2 failed exactly this way: every
+# EXEC -> 127). Links OpenSSL (libssl-dev), like the M9 image.
+gcc -O2 -Wall -Wextra -o "$BUILD_TMP/sevyn" \
+  "$ROOT/update/sevyn.c" -lcrypto
 
 # wayland-scanner's private-code output is C: its `const struct
 # wl_interface` definitions have external linkage in C, but in C++
@@ -194,7 +201,8 @@ python3 "$ROOT/image/copy-closure.py" "$SYSROOT" "$STAGE" \
   "$SYSROOT/usr/libexec/weston-keyboard:/usr/libexec/weston-keyboard" \
   "$BUILD_TMP/sevyn-statusd:/usr/local/bin/sevyn-statusd" \
   "$BUILD_TMP/sevyn-status-client:/usr/local/bin/sevyn-status-client" \
-  "$BUILD_TMP/sevyn-rn-host:/usr/local/bin/sevyn-rn-host"
+  "$BUILD_TMP/sevyn-rn-host:/usr/local/bin/sevyn-rn-host" \
+  "$BUILD_TMP/sevyn:/usr/local/bin/sevyn"
 
 cp "$BUILD_TMP/shell-dist/shell.hbc" "$STAGE/usr/share/sevyn/shell/shell.hbc"
 

@@ -70,6 +70,13 @@ const orderFiles = {};
 Sevyn._execHandler = (cmd) => {
   if (cmd === "sevyn settings get wallpaperStyle") return "0\nwallpaperStyle=default\n";
   if (cmd === "sevyn settings get wallpaperColor") return "0\nwallpaperColor=#090b11\n";
+  // Onboarding gate (piece 2): the shell mounts first-run setup
+  // unless onboardingCompleted is "1" (or the skip flag is on).
+  // This harness drives the desktop, so the flag is set; the
+  // QEMU m-onboarding-check drives the real flow.
+  if (cmd === "sevyn settings get onboardingCompleted")
+    return "0\nonboardingCompleted=1\n";
+  if (cmd === "sevyn onboarding skip") return "0\nskip=0\n";
   if (cmd === "sevyn files list /data/Desktop") return "0\nd Photos\nf Notes.txt\n";
   if (cmd.startsWith("sevyn files cat /data/.sevyn/")) {
     const p = cmd.slice("sevyn files cat ".length);
