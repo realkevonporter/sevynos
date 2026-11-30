@@ -108,6 +108,13 @@ wayland-scanner private-code \
 
 gcc -O2 -Wall -o "$BUILD_TMP/sevyn-statusd" "$ROOT/services/statusd.c"
 gcc -O2 -Wall -o "$BUILD_TMP/sevyn-status-client" "$ROOT/services/status-client.c"
+# The sevyn CLI (onboarding gate, piece 2): the shell reads settings
+# and the onboarding skip flag through Sevyn.exec, which runs only
+# this binary — an image that runs the shell without it shows
+# first-run setup on every boot (m2 failed exactly this way: every
+# EXEC -> 127). Links OpenSSL (libssl-dev), like the M9 image.
+gcc -O2 -Wall -Wextra -o "$BUILD_TMP/sevyn" \
+  "$ROOT/update/sevyn.c" -lcrypto
 
 # The loader + app daemon (M3): install/verify/uninstall .sevyn
 # bundles, own the registry, seed it from pristine at first boot, and
@@ -231,7 +238,8 @@ python3 "$ROOT/image/copy-closure.py" "$SYSROOT" "$STAGE" \
   "$BUILD_TMP/sevyn-status-client:/usr/local/bin/sevyn-status-client" \
   "$BUILD_TMP/sevyn-loader:/usr/local/bin/sevyn-loader" \
   "$BUILD_TMP/sevyn-appd:/usr/local/bin/sevyn-appd" \
-  "$BUILD_TMP/sevyn-rn-host:/usr/local/bin/sevyn-rn-host"
+  "$BUILD_TMP/sevyn-rn-host:/usr/local/bin/sevyn-rn-host" \
+  "$BUILD_TMP/sevyn:/usr/local/bin/sevyn"
 
 cp "$BUILD_TMP/shell-dist/shell.hbc" "$STAGE/usr/share/sevyn/shell/shell.hbc"
 cp "$BUILD_TMP/pristine/"*.sevyn "$STAGE/usr/share/sevyn/pristine/"

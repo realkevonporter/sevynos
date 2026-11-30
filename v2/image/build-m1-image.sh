@@ -102,6 +102,13 @@ gcc -O2 -Wall -o "$BUILD_TMP/sevyn-test-client" \
   -I"$BUILD_TMP" $(pkg-config --cflags --libs wayland-client)
 gcc -O2 -Wall -o "$BUILD_TMP/sevyn-statusd" "$ROOT/services/statusd.c"
 gcc -O2 -Wall -o "$BUILD_TMP/sevyn-status-client" "$ROOT/services/status-client.c"
+# The sevyn CLI (onboarding gate, piece 2): the shell reads settings
+# and the onboarding skip flag through Sevyn.exec, which runs only
+# this binary — an image that runs the shell without it shows
+# first-run setup on every boot (m2 failed exactly this way: every
+# EXEC -> 127). Links OpenSSL (libssl-dev), like the M9 image.
+gcc -O2 -Wall -Wextra -o "$BUILD_TMP/sevyn" \
+  "$ROOT/update/sevyn.c" -lcrypto
 
 # --- stage the rootfs ----------------------------------------------------
 mkdir -p "$STAGE/bin" "$STAGE/proc" "$STAGE/sys" "$STAGE/dev" "$STAGE/run" \
@@ -132,7 +139,8 @@ python3 "$ROOT/image/copy-closure.py" "$SYSROOT" "$STAGE" \
   "$SYSROOT/usr/libexec/weston-keyboard:/usr/libexec/weston-keyboard" \
   "$BUILD_TMP/sevyn-test-client:/usr/local/bin/sevyn-test-client" \
   "$BUILD_TMP/sevyn-statusd:/usr/local/bin/sevyn-statusd" \
-  "$BUILD_TMP/sevyn-status-client:/usr/local/bin/sevyn-status-client"
+  "$BUILD_TMP/sevyn-status-client:/usr/local/bin/sevyn-status-client" \
+  "$BUILD_TMP/sevyn:/usr/local/bin/sevyn"
 
 # Data Weston and its stack load with dlopen / by path (not via ldd).
 for d in \

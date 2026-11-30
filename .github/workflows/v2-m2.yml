@@ -69,6 +69,7 @@ jobs:
             wayland-protocols \
             libfreetype-dev \
             libpng-dev \
+            libssl-dev \
             weston \
             seatd \
             udev \

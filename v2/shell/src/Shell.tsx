@@ -19,6 +19,7 @@
 import * as React from "react";
 import { View, Text, Pressable } from "./host";
 import { Dock } from "./Dock";
+import { Onboarding } from "./Onboarding";
 import { AiButton } from "./AiButton";
 import { AiSidebar } from "./AiSidebar";
 import { APPS, type ShellApp } from "./apps";
@@ -54,6 +55,18 @@ function readSetting(key: string): string | null {
   return m ? m[1] : null;
 }
 
+// The check skip (piece 1): `sevyn onboarding skip` prints `skip=1`
+// when the kernel cmdline carries a whole `sevyn.onboarding=0`
+// token, else `skip=0`. Same "0\n" leading line as settings get —
+// skip it before the match. Fail-safe: anything unparseable reads
+// as no skip, so onboarding shows instead of being skipped.
+function readSkip(): boolean {
+  const raw = Sevyn.exec("sevyn onboarding skip");
+  const nl = raw.indexOf("\n");
+  if (nl < 0) return false;
+  return raw.slice(nl + 1).trim() === "skip=1";
+}
+
 export function Shell(): React.ReactElement {
   const [launching, setLaunching] = React.useState<string | null>(null);
   const [powerMenu, setPowerMenu] = React.useState(false);
@@ -72,6 +85,15 @@ export function Shell(): React.ReactElement {
   // it; the sidebar closes itself. Opening it closes the power
   // menu — the two panels overlap in the top-right corner.
   const [aiOpen, setAiOpen] = React.useState(false);
+  // Onboarding gate (piece 2): the shell mounts the first-run
+  // setup instead of the desktop until onboardingCompleted is "1"
+  // — or the check skip flag is on the cmdline (every m-check
+  // passes sevyn.onboarding=0; UEFI boots seed the flag instead).
+  // Read once at mount, unconditionally: the hooks below must run
+  // in the same order on every render.
+  const [onboardingDone, setOnboardingDone] = React.useState(
+    () => readSetting("onboardingCompleted") === "1" || readSkip(),
+  );
   // Hourly time resync (#134 follow-up): the old time service
   // re-synced every hour (DEFAULT_RESYNC_INTERVAL_MS); the v2
   // image init only syncs once at boot, so the shell owns the
@@ -253,144 +275,160 @@ export function Shell(): React.ReactElement {
       }}
     >
       <Wallpaper style={wallpaperStyle} color={wallpaperColor} />
-      <View
-        style={{
-          flexDirection: "row",
-          height: 48,
-          backgroundColor: "#15151c",
-          alignItems: "center",
-          paddingLeft: 16,
-          paddingRight: 16,
-        }}
-      >
-        <Text style={{ fontSize: 16, fontWeight: "bold", color: "#ffffff" }}>
-          SevynOS
-        </Text>
-        <View style={{ flex: 1 }} />
-        <StatusTray onPowerPress={() => setPowerMenu(true)} />
-      </View>
-      <View
-        style={{
-          flex: 1,
-          justifyContent: "center",
-          alignItems: "center",
-        }}
-      >
-        {/* Desktop icons paint over the wallpaper, under the
+      {/* Onboarding gate (piece 2): the wallpaper stays outside the
+          branch, so first-run setup paints over it; the top bar,
+          desktop, dock, power menu, and AI live only in the desktop
+          branch. onComplete mounts the desktop in-session — no
+          reboot, no host re-launch. */}
+      {onboardingDone ? (
+        <React.Fragment>
+          <View
+            style={{
+              flexDirection: "row",
+              height: 48,
+              backgroundColor: "#15151c",
+              alignItems: "center",
+              paddingLeft: 16,
+              paddingRight: 16,
+            }}
+          >
+            <Text style={{ fontSize: 16, fontWeight: "bold", color: "#ffffff" }}>
+              SevynOS
+            </Text>
+            <View style={{ flex: 1 }} />
+            <StatusTray onPowerPress={() => setPowerMenu(true)} />
+          </View>
+          <View
+            style={{
+              flex: 1,
+              justifyContent: "center",
+              alignItems: "center",
+            }}
+          >
+            {/* Desktop icons paint over the wallpaper, under the
             centered welcome text. */}
-        <DesktopIcons onLaunch={onLaunch} />
-        {showStarting ? (
-          <Text style={{ fontSize: 22, color: "#ffffff", textAlign: "center" }}>
-            {"Starting " + (app as ShellApp).name + "…"}
-          </Text>
-        ) : (
-          <Text style={{ fontSize: 22, color: "#ffffff", textAlign: "center" }}>
-            Welcome to SevynOS
-          </Text>
-        )}
-        <Text
-          style={{ fontSize: 14, color: "#9ca3af", textAlign: "center", marginTop: 12 }}
-        >
-          {showStarting
-            ? "Opening in its own window."
-            : "Pick an app from the dock to begin."}
-        </Text>
-      </View>
-      <Dock
-        apps={apps}
-        running={running}
-        onLaunch={onLaunch}
-        onTileContextMenu={onDockTileContextMenu}
-        onReorder={onDockReorder}
-        canDrag={() => dockMenu === null}
-      />
-      {/* Power menu: last child, so it paints over the desktop. The
+            <DesktopIcons onLaunch={onLaunch} />
+            {showStarting ? (
+              <Text style={{ fontSize: 22, color: "#ffffff", textAlign: "center" }}>
+                {"Starting " + (app as ShellApp).name + "…"}
+              </Text>
+            ) : (
+              <Text style={{ fontSize: 22, color: "#ffffff", textAlign: "center" }}>
+                Welcome to SevynOS
+              </Text>
+            )}
+            <Text
+              style={{
+                fontSize: 14,
+                color: "#9ca3af",
+                textAlign: "center",
+                marginTop: 12,
+              }}
+            >
+              {showStarting
+                ? "Opening in its own window."
+                : "Pick an app from the dock to begin."}
+            </Text>
+          </View>
+          <Dock
+            apps={apps}
+            running={running}
+            onLaunch={onLaunch}
+            onTileContextMenu={onDockTileContextMenu}
+            onReorder={onDockReorder}
+            canDrag={() => dockMenu === null}
+          />
+          {/* Power menu: last child, so it paints over the desktop. The
           backdrop closes it on a tap outside; the rows run `sevyn
           poweroff` / `sevyn reboot` through the shell's trusted exec
           (the shell always has every permission). Positions are
           deterministic at 1920x1080 — the m9-check taps them by
           coordinate (button centre 1872,24; Shut Down 1804,70;
           Restart 1804,114). */}
-      {powerMenu ? (
-        <React.Fragment>
-          <Pressable
-            testID="power-menu-backdrop"
-            onPress={() => setPowerMenu(false)}
-            style={{
-              position: "absolute",
-              left: 0,
-              top: 0,
-              right: 0,
-              bottom: 0,
-            }}
-          />
-          <View
-            style={{
-              position: "absolute",
-              top: 48,
-              right: 16,
-              width: 200,
-              backgroundColor: "#1f2937",
-              borderRadius: 12,
-              paddingTop: 4,
-              paddingBottom: 4,
-            }}
-          >
-            <Pressable
-              testID="power-shutdown"
-              onPress={() => {
-                Sevyn.exec("sevyn poweroff");
-                setPowerMenu(false);
-              }}
-              style={{
-                height: 44,
-                justifyContent: "center",
-                paddingLeft: 16,
-              }}
-            >
-              <Text style={{ fontSize: 15, color: "#ffffff" }}>Shut Down</Text>
-            </Pressable>
-            <Pressable
-              testID="power-restart"
-              onPress={() => {
-                Sevyn.exec("sevyn reboot");
-                setPowerMenu(false);
-              }}
-              style={{
-                height: 44,
-                justifyContent: "center",
-                paddingLeft: 16,
-              }}
-            >
-              <Text style={{ fontSize: 15, color: "#ffffff" }}>Restart</Text>
-            </Pressable>
-          </View>
-        </React.Fragment>
-      ) : null}
-      {/* AI button + sidebar: last children, so they paint over the
+          {powerMenu ? (
+            <React.Fragment>
+              <Pressable
+                testID="power-menu-backdrop"
+                onPress={() => setPowerMenu(false)}
+                style={{
+                  position: "absolute",
+                  left: 0,
+                  top: 0,
+                  right: 0,
+                  bottom: 0,
+                }}
+              />
+              <View
+                style={{
+                  position: "absolute",
+                  top: 48,
+                  right: 16,
+                  width: 200,
+                  backgroundColor: "#1f2937",
+                  borderRadius: 12,
+                  paddingTop: 4,
+                  paddingBottom: 4,
+                }}
+              >
+                <Pressable
+                  testID="power-shutdown"
+                  onPress={() => {
+                    Sevyn.exec("sevyn poweroff");
+                    setPowerMenu(false);
+                  }}
+                  style={{
+                    height: 44,
+                    justifyContent: "center",
+                    paddingLeft: 16,
+                  }}
+                >
+                  <Text style={{ fontSize: 15, color: "#ffffff" }}>Shut Down</Text>
+                </Pressable>
+                <Pressable
+                  testID="power-restart"
+                  onPress={() => {
+                    Sevyn.exec("sevyn reboot");
+                    setPowerMenu(false);
+                  }}
+                  style={{
+                    height: 44,
+                    justifyContent: "center",
+                    paddingLeft: 16,
+                  }}
+                >
+                  <Text style={{ fontSize: 15, color: "#ffffff" }}>Restart</Text>
+                </Pressable>
+              </View>
+            </React.Fragment>
+          ) : null}
+          {/* AI button + sidebar: last children, so they paint over the
           desktop (and over the power menu, which they close on
           open). The button hides while the sidebar is open. */}
-      {aiOpen ? null : (
-        <AiButton
-          onPress={() => {
-            setPowerMenu(false);
-            setAiOpen(true);
-          }}
-        />
-      )}
-      {aiOpen ? <AiSidebar onClose={() => setAiOpen(false)} /> : null}
-      {/* Dock right-click menu (gap unit 12): last child, so it
+          {aiOpen ? null : (
+            <AiButton
+              onPress={() => {
+                setPowerMenu(false);
+                setAiOpen(true);
+              }}
+            />
+          )}
+          {aiOpen ? <AiSidebar onClose={() => setAiOpen(false)} /> : null}
+          {/* Dock right-click menu (gap unit 12): last child, so it
           draws (and hit-tests) above everything else. A right-click
           on empty dock space offers nothing — only tiles forward
           onContextMenu — so there is no empty-space menu here. */}
-      {dockMenu ? (
-        <ContextMenu
-          x={dockMenu.x}
-          y={dockMenu.y}
-          items={dockMenuItems(dockMenu.app)}
-          onDismiss={() => setDockMenu(null)}
-        />
-      ) : null}
+          {dockMenu ? (
+            <ContextMenu
+              x={dockMenu.x}
+              y={dockMenu.y}
+              items={dockMenuItems(dockMenu.app)}
+              onDismiss={() => setDockMenu(null)}
+            />
+          ) : null}
+        </React.Fragment>
+      ) : (
+        <Onboarding onComplete={() => setOnboardingDone(true)} />
+      )}
     </View>
   );
 }
