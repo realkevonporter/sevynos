@@ -97,9 +97,13 @@ jobs:
   # rust-toolchain.toml) on every PR. Hermes + Yoga are cached in
   # v2/rn/host/deps (build-deps.sh is idempotent via its marker); a
   # cache miss builds them (~10–20 min), hence the longer timeout.
+  # B1a: the host links libfabric.a, so the Fabric static lib is built
+  # first (build-fabric.sh, cached in v2/rn/host/fabric-build on the
+  # same key as the v2-fabric.yml job — a warm cache makes it ~a minute;
+  # a cache miss builds the ~70-target closure, hence the 60-min timeout).
   host-compile:
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
       - name: Install host build dependencies
@@ -117,6 +121,15 @@ jobs:
             sevyn-deps-
       - name: Build native deps (Hermes + Yoga; cached after first run)
         run: sh v2/rn/host/build-deps.sh
+      - name: Cache Fabric build (vendor + third-party + archives)
+        uses: actions/cache@v4
+        with:
+          path: v2/rn/host/fabric-build
+          key: sevyn-fabric-${{ hashFiles('v2/rn/host/build-fabric.sh', 'v2/rn/host/fabric/CMakeLists.txt') }}-rn-0.88.1
+          restore-keys: |
+            sevyn-fabric-
+      - name: Build the Fabric static lib (cached after first run)
+        run: sh v2/rn/host/build-fabric.sh
       - name: Build the C++ host (same script as the shipping image)
         run: >-
           sh v2/rn/host/build-host.sh v2/rn/host/deps

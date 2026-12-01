@@ -6,7 +6,7 @@
 # drift apart. The `namespace` issue (PR #158) reached CI because the
 # only compile gate for the host was the image build itself.
 #
-# Usage: build-host.sh <deps-dir> <protocols-dir> <out> [build-tmp]
+# Usage: build-host.sh <deps-dir> <protocols-dir> <out> [build-tmp] [fabric-dir]
 #   deps-dir:      the build-deps.sh output dir (v2/rn/host/deps) —
 #                  prefix/ has hermesc + libhermes.a + libyogacore.a,
 #                  build/hermes/ has the rest of the Hermes archives,
@@ -19,6 +19,11 @@
 #   build-tmp:     scratch dir for the generated protocols + objects
 #                  (default: a fresh mktemp -d, removed on exit; a
 #                  caller-provided dir is left alone).
+#   fabric-dir:    the build-fabric.sh output dir (default
+#                  v2/rn/host/fabric-build) — lib/libfabric.a is linked
+#                  into the host (B1a). No Fabric symbol is referenced
+#                  yet, so the archive contributes no objects until B1b;
+#                  the link proves the wiring + that the archive resolves.
 #
 # Requirements: g++, gcc, pkg-config, wayland-scanner, and the -dev
 # packages for wayland-client, wayland-cursor, freetype2, libpng, egl,
@@ -36,12 +41,18 @@ else
   BUILD_TMP="$(mktemp -d)"
   trap 'rm -rf "$BUILD_TMP"' EXIT INT TERM
 fi
+# B1a: the Fabric static lib (build-fabric.sh output). Default is the
+# build-fabric.sh default dir, so callers that already build fabric
+# (quality.yml host-compile, the genesis/m13 image jobs) need no new
+# argument. A caller that wants a different fabric dir passes it here.
+FABRIC_DIR="${5:-$HOST_DIR/fabric-build}"
 
 PREFIX="$DEPS_DIR/prefix"
 HERMES_BUILD="$DEPS_DIR/build/hermes"
 HERMES_SRC="$(ls -d "$DEPS_DIR"/src/hermes-*/)"
 [ -x "$PREFIX/bin/hermesc" ] || { echo "error: $PREFIX/bin/hermesc missing (run build-deps.sh first)" >&2; exit 1; }
 [ -f "$PREFIX/lib/libyogacore.a" ] || { echo "error: $PREFIX/lib/libyogacore.a missing (run build-deps.sh first)" >&2; exit 1; }
+[ -f "$FABRIC_DIR/lib/libfabric.a" ] || { echo "error: $FABRIC_DIR/lib/libfabric.a missing (run build-fabric.sh first)" >&2; exit 1; }
 # wlr-layer-shell is a wlroots extension, not part of upstream
 # wayland-protocols: the XML is vendored in the repo.
 [ -f "$HOST_DIR/wlr-layer-shell-unstable-v1.xml" ] || {
@@ -90,9 +101,16 @@ gcc -O2 -c $(pkg-config --cflags wayland-client) \
 # installed by cmake --install, so the source public/ dir is on the
 # include path too. Link: every Hermes build archive (except the lean
 # variants, which would duplicate libhermes's symbols) inside
-# --start-group/--end-group so order does not matter, plus yogacore.
+# --start-group/--end-group so order does not matter, plus yogacore
+# (the vendored Yoga, B1a) + libfabric.a (B1a — linked, no Fabric
+# symbol referenced yet; B1b references it). The host has ONE Yoga:
+# the deps yogacore and libfabric.a's yogacore are the same vendored
+# source, so no duplicate/ODR hazard between them.
 # ICU: Hermes's libhermesPlatformUnicode.a calls ICU (ucol_*/uloc_*/udat_*,
 # verified in CI run 42333389196) — link icui18n/icuuc/icudata.
+# libatomic: libfabric.a's ReactNativeFeatureFlagsAccessor uses 16-byte
+# atomics (__atomic_load_16/__atomic_store_16); x86_64 needs -latomic
+# for them (host-compile failed on #248's head without it).
 HERMES_LIBS="$(find "$HERMES_BUILD" -name '*.a' ! -name '*lean*' ! -path '*unittests*' ! -name '*Test*' | sort)"
 # M12 Genesis: the GPU present path needs EGL + GLES2 + wayland-egl
 # headers. Fail loudly without them — a silent CPU-only M12 image is
@@ -117,7 +135,7 @@ g++ -O2 -std=c++17 -Wall -Wextra -DSEVYN_HAVE_EGL=1 \
   "$HOST_DIR/yoga-bridge.cc" "$HOST_DIR/sevyn-rn-host.cc" \
   "$BUILD_TMP/xdg-shell-protocol.o" \
   "$BUILD_TMP/wlr-layer-shell-unstable-v1-protocol.o" \
-  -Wl,--start-group $HERMES_LIBS "$PREFIX/lib/libyogacore.a" -Wl,--end-group \
-  $(pkg-config --libs wayland-client wayland-cursor freetype2 libpng egl glesv2 wayland-egl) $(pkg-config --libs icu-uc icu-i18n) -lpthread -ldl
+  -Wl,--start-group $HERMES_LIBS "$PREFIX/lib/libyogacore.a" "$FABRIC_DIR/lib/libfabric.a" -Wl,--end-group \
+  $(pkg-config --libs wayland-client wayland-cursor freetype2 libpng egl glesv2 wayland-egl) $(pkg-config --libs icu-uc icu-i18n) -lpthread -ldl -latomic
 
 echo "host built: $OUT"
