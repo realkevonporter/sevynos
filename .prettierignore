@@ -25,3 +25,8 @@ out
 *.dmg
 *.iso
 third_party
+
+# Vendored upstream React Native 0.88.1 (PR #244) — not our code.
+# Its Flow syntax (readonly modifiers) is not parseable by Prettier,
+# which fails `format:check` on 326 files. Do not reformat upstream.
+v2/rn/vendor/react-native-0.88/
