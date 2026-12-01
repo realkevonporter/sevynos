@@ -347,9 +347,40 @@ async function main() {
     ]);
   };
   const click = async () => {
-    await qmp.input([{ type: "btn", data: { button: "left", down: true } }]);
+    // A press is only proven delivered when the host logs it: the
+    // host logs "HOST pointer down (x,y) -> nodeId N" for every
+    // delivered button press. QMP accepts input-send-event even when
+    // the press never reaches any client — the lost-press family
+    // (m2 on #234: the Files-tile click was lost twice in a row, ~1
+    // in 3 runs at the current rate) — so a bare send is not proof.
+    // Wait for a fresh marker after the press and re-send the press
+    // once if it never appears. The match is coordinate-free on
+    // purpose: the harness is the only input source, with presses
+    // sequential, so any fresh marker after our down is ours
+    // (sinceLines scoped, so a stale marker cannot false-positive).
+    // The 15 s window absorbs TCG slowness (m9: a dock press took
+    // ~11 s from send to host processing). Returns true when the
+    // press was confirmed. The caller keeps going on false — the
+    // assertion then fails loudly as before, with the WARNING in
+    // the log as the diagnostic. Same pattern as m9's
+    // pressConfirmed.
+    let confirmed = false;
+    for (let attempt = 0; attempt < 2 && !confirmed; attempt++) {
+      const before = logLines().length;
+      await qmp.input([{ type: "btn", data: { button: "left", down: true } }]);
+      const hit = await waitForLog(/HOST pointer down/, 15000, before);
+      if (hit) {
+        confirmed = true;
+      } else {
+        console.log("m2-check: press produced no HOST pointer down; re-sending once");
+      }
+    }
     await sleep(120);
     await qmp.input([{ type: "btn", data: { button: "left", down: false } }]);
+    if (!confirmed) {
+      console.log("m2-check: WARNING: press still unconfirmed after retry");
+    }
+    return confirmed;
   };
 
   // 2. First screendump: shell surface colours.
@@ -484,10 +515,13 @@ async function main() {
     `chevron pixels=${chevron}`,
   );
 
-  // 4. Click the Files tile: LAUNCH files in the log. The main area
-  // must NOT change: since M3 the shell shows "Starting…" only when
-  // launchApp returns true, and with no appd in this image it returns
-  // false — so a click here logs LAUNCH but shows no "Starting…".
+  // 4. Click the Files tile: LAUNCH files in the log. The click is
+  // confirmed delivered (HOST pointer down) with one re-send — the
+  // lost-press family lost this click twice on #234, ~1 in 3 runs.
+  // The main area must NOT change: since M3 the shell shows
+  // "Starting…" only when launchApp returns true, and with no appd
+  // in this image it returns false — so a click here logs LAUNCH
+  // but shows no "Starting…".
   // (Real launching, with the "Starting…" state, is m3-check's job.)
   const shotBefore = await shot(qmp, join(OUT, "m2-shot-before-click.ppm"));
   {
@@ -508,9 +542,13 @@ async function main() {
     // invisible even though clicks land.
     const cursor = await waitForLog(/WAYLAND cursor set \(left_ptr/, 10000, before);
     check("pointer: shell sets the cursor on enter", !!cursor, cursor || "");
-    await click();
+    const confirmed = await click();
     const hit = await waitForLog(/LAUNCH files/, 10000, before);
-    check("input: click Files tile logs LAUNCH files", !!hit);
+    check(
+      "input: click Files tile logs LAUNCH files",
+      !!hit,
+      confirmed ? "press confirmed" : "press unconfirmed",
+    );
   }
   // Move the pointer to the top-left corner before the after-shot:
   // the corner keeps the cursor itself out of the diff region (the
