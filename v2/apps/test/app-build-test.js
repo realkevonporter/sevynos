@@ -17,6 +17,15 @@
 // from this toolchain dir. A copy's real path is here, so the import
 // resolves through the toolchain's node_modules symlink.
 //
+// B0/W4: the Metro case assembles a SECOND toolchain dir (see
+// ensureMetroToolchain) with the Metro driver + config + the rn/
+// adapters + REAL COPIES of v2/app-build/node_modules and renderer/
+// — Metro's haste map does not crawl symlinked directories, so the
+// symlinked assembly above cannot run Metro (proven: @babel/runtime
+// and ./renderer/sevyn-renderer.js both fail through symlinks).
+// v2/app-build/node_modules is installed lazily with `npm ci` if it
+// is missing (the apps-test CI job only installs v2/apps).
+//
 // Full-build cases need hermesc: SEVYN_HERMESC, or
 // $SEVYN_V2_DEPS_DIR/prefix/bin/hermesc, or
 // v2/rn/host/deps/prefix/bin/hermesc (build-deps.sh installs it in
@@ -144,7 +153,7 @@ fs.symlinkSync(path.join(REPO, "rn", "renderer"), path.join(TOOLCHAIN, "renderer
 fs.symlinkSync(path.join(APPS, "src", "host.ts"), path.join(TOOLCHAIN, "host.ts"));
 if (HERMESC) fs.symlinkSync(HERMESC, path.join(TOOLCHAIN, "hermesc"));
 
-function runBuild(srcDir, extraArgs) {
+function runBuild(srcDir, extraArgs, toolchainDir, env) {
   // The script is copied into the toolchain dir (see above: a symlink
   // would resolve its imports from the repo path). Its import.meta.url
   // is therefore the temp dir, not the repo — pass --toolchain
@@ -153,15 +162,87 @@ function runBuild(srcDir, extraArgs) {
   return spawnSync(
     process.execPath,
     [
-      path.join(TOOLCHAIN, "build-user-app.mjs"),
+      path.join(toolchainDir || TOOLCHAIN, "build-user-app.mjs"),
       "--src",
       srcDir,
       "--toolchain",
-      TOOLCHAIN,
+      toolchainDir || TOOLCHAIN,
       ...(extraArgs || []),
     ],
-    { encoding: "utf8", timeout: 120000 },
+    { encoding: "utf8", timeout: 120000, env: env || process.env },
   );
+}
+
+// B0/W4: the Metro-capable toolchain (real copies — see the header
+// comment). Assembled lazily, only for the Metro case, and memoized.
+// Returns { toolchain, env } — env carries SEVYN_RN_VENDOR (the
+// vendored tree in the repo; the temp toolchain has no ../rn/
+// fallback, so the env var is the vendor, not a 37 MB copy).
+let METRO = null;
+function ensureMetroToolchain() {
+  if (METRO) return METRO;
+  const appBuild = path.join(REPO, "app-build");
+  const nodeModules = path.join(appBuild, "node_modules");
+  if (!fs.existsSync(nodeModules)) {
+    console.log("metro toolchain: npm ci in v2/app-build (not installed)");
+    const r = spawnSync("npm", ["ci", "--no-audit", "--no-fund"], {
+      cwd: appBuild,
+      encoding: "utf8",
+      timeout: 300000,
+    });
+    assert.equal(r.status, 0, "npm ci in v2/app-build failed: " + r.stderr);
+    assert.ok(
+      fs.existsSync(nodeModules),
+      "v2/app-build/node_modules missing after npm ci",
+    );
+  }
+  const toolchain = path.join(TMP, "metro-toolchain");
+  fs.mkdirSync(toolchain);
+  for (const f of [
+    "build-user-app.mjs",
+    "build-metro.mjs",
+    "metro.config.js",
+    "babel.config.js",
+    "env.js",
+    "react-native.js",
+  ]) {
+    fs.copyFileSync(path.join(appBuild, f), path.join(toolchain, f));
+  }
+  fs.mkdirSync(path.join(toolchain, "stubs"));
+  for (const stub of [
+    "stub-reanimated.js",
+    "stub-gesture-handler.js",
+    "stub-safe-area.js",
+    "stub-screens.js",
+    "stub-vector-icons.js",
+    "stub-empty.js",
+    "stub-turbo-module-registry.js",
+    "stub-renderer-proxy.js",
+    "stub-native-module.js",
+  ]) {
+    fs.copyFileSync(
+      path.join(appBuild, "stubs", stub),
+      path.join(toolchain, "stubs", stub),
+    );
+  }
+  fs.mkdirSync(path.join(toolchain, "rn"));
+  for (const f of fs.readdirSync(path.join(appBuild, "rn"))) {
+    fs.copyFileSync(path.join(appBuild, "rn", f), path.join(toolchain, "rn", f));
+  }
+  fs.cpSync(nodeModules, path.join(toolchain, "node_modules"), { recursive: true });
+  fs.cpSync(path.join(REPO, "rn", "renderer"), path.join(toolchain, "renderer"), {
+    recursive: true,
+  });
+  fs.copyFileSync(path.join(APPS, "src", "host.ts"), path.join(toolchain, "host.ts"));
+  if (HERMESC) fs.symlinkSync(HERMESC, path.join(toolchain, "hermesc"));
+  METRO = {
+    toolchain,
+    env: {
+      ...process.env,
+      SEVYN_RN_VENDOR: path.join(REPO, "rn", "vendor", "react-native-0.88"),
+    },
+  };
+  return METRO;
 }
 
 function writeSrc(name, manifest, entry, assets) {
@@ -419,6 +500,7 @@ if (!HERMESC) {
   skip("full build: tic-tac-toe app from react-native imports", "no hermesc found");
   skip("full build: SafeAreaView + Button + stub set", "no hermesc found");
   skip("full build: assets passthrough", "no hermesc found");
+  skip("full build: tic-tac-toe app via Metro (real react-native)", "no hermesc found");
 } else {
   console.log("hermesc: " + HERMESC);
   check("full build: hello app", () => {
@@ -454,6 +536,55 @@ if (!HERMESC) {
     assert.equal(r.status, 0, r.stderr);
     assert.match(r.stdout, /built .*rn-stubs\.sevyn \(rn-stubs 1\.0\.0\)/);
     assertBundle(out, "rn-stubs", "1.0.0", ["assets/icon.txt"]);
+  });
+  // B0/W4: the same Tic Tac Toe source, bundled by Metro against the
+  // vendored real react-native 0.88 package instead of the shim.
+  // The zip assertions (magic + bundleHash) are the same as the
+  // esbuild case; the real-package proof is the driver's raw JS: it
+  // must contain names only the vendored package contributes:
+  // codegenNativeCommands + ReactNativeVersion (the shim mentions
+  // AppRegistry/processColor/UIManager too, so those do not
+  // distinguish; the HBC string table keeps them as well). The third
+  // string is the View adapter's vendor-tree path — Babel preserves
+  // the adapters' header comments, so it proves the substitution
+  // wiring ran: the real index.js's View require resolved to the
+  // shim's adapter through Metro's resolveRequest.
+  check("full build: tic-tac-toe app via Metro (real react-native)", () => {
+    const metro = ensureMetroToolchain();
+    const dir = copySrc("rn-tictactoe");
+    const out = path.join(TMP, "tictactoe-rn-metro.sevyn");
+    const r = runBuild(
+      dir,
+      ["--out", out, "--bundler", "metro"],
+      metro.toolchain,
+      metro.env,
+    );
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /built .*tictactoe-rn-metro\.sevyn \(tictactoe-rn 1\.0\.0\)/);
+    assertBundle(out, "tictactoe-rn", "1.0.0", ["assets/icon.txt"]);
+    const jsOut = path.join(TMP, "tictactoe-metro.js");
+    const m = spawnSync(
+      process.execPath,
+      [
+        path.join(metro.toolchain, "build-metro.mjs"),
+        "--src",
+        dir,
+        "--out",
+        jsOut,
+        "--toolchain",
+        metro.toolchain,
+      ],
+      { encoding: "utf8", timeout: 180000, env: metro.env },
+    );
+    assert.equal(m.status, 0, m.stderr);
+    const js = fs.readFileSync(jsOut, "utf8");
+    for (const name of [
+      "codegenNativeCommands",
+      "ReactNativeVersion",
+      "Libraries/Components/View/View.js",
+    ]) {
+      assert.ok(js.includes(name), "real-RN marker in Metro bundle: " + name);
+    }
   });
   check("full build: assets passthrough", () => {
     const dir = writeSrc("hello-assets", HELLO_MANIFEST, HELLO_ENTRY, {

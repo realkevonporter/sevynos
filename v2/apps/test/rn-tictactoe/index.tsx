@@ -124,4 +124,9 @@ function App(): React.ReactElement {
 }
 
 AppRegistry.registerComponent("tictactoe-rn", () => App);
-AppRegistry.runApplication("tictactoe-rn", {});
+// On SevynOS there is no native side to call runApplication, so
+// the entry calls it itself — and it must pass a rootTag: real
+// react-native's renderApplication invariants on one. Tag 1 is the
+// host's single root surface (the shim's AppRegistry returns
+// { rootTag: 1 }); the v2 reconciler keeps one root.
+AppRegistry.runApplication("tictactoe-rn", { rootTag: 1 });

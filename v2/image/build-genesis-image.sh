@@ -637,18 +637,34 @@ fi
 # from v2/app-build/, whose node_modules this script never installs).
 # Same block as build-m9-image.sh — the two image scripts are forks;
 # keep them in parity.
+# B0/W4: the toolchain dir holds REAL COPIES of node_modules and
+# renderer/ (not symlinks) — Metro's haste map does not crawl
+# symlinked directories, so a symlinked node_modules fails the Metro
+# build on `@babel/runtime` and a symlinked renderer/ on
+# `./renderer/sevyn-renderer.js` (both proven locally). esbuild
+# follows real dirs fine, so one assembly serves both bundlers.
+# node_modules is v2/app-build's (npm ci above): it holds Metro +
+# the RN runtime deps the vendored package imports, and the same
+# react/react-reconciler the esbuild path aliases. The Metro test
+# bundle (tictactoe-rn-metro.sevyn, same app id, distinct file) is
+# built with --bundler metro and SEVYN_RN_VENDOR pointing at the
+# vendored tree — no 37 MB vendor copy into the build tmp dir.
 RN_TOOLCHAIN="$BUILD_TMP/rn-toolchain"
-mkdir -p "$RN_TOOLCHAIN/stubs"
+mkdir -p "$RN_TOOLCHAIN/stubs" "$RN_TOOLCHAIN/rn"
 cp "$ROOT/app-build/build-user-app.mjs" "$ROOT/app-build/react-native.js" "$RN_TOOLCHAIN/"
+cp "$ROOT/app-build/build-metro.mjs" "$ROOT/app-build/metro.config.js" "$ROOT/app-build/babel.config.js" "$ROOT/app-build/env.js" "$RN_TOOLCHAIN/"
 cp "$ROOT/app-build/stubs/"*.js "$RN_TOOLCHAIN/stubs/"
-ln -s "$ROOT/apps/node_modules" "$RN_TOOLCHAIN/node_modules"
-ln -s "$ROOT/rn/renderer" "$RN_TOOLCHAIN/renderer"
-ln -s "$ROOT/apps/src/host.ts" "$RN_TOOLCHAIN/host.ts"
+cp "$ROOT/app-build/rn/"*.js "$RN_TOOLCHAIN/rn/"
+cp -a "$APP_BUILD_DIR/node_modules" "$RN_TOOLCHAIN/node_modules"
+cp -a "$ROOT/rn/renderer" "$RN_TOOLCHAIN/renderer"
+cp "$ROOT/apps/src/host.ts" "$RN_TOOLCHAIN/host.ts"
 ln -s "$PREFIX/bin/hermesc" "$RN_TOOLCHAIN/hermesc"
 node "$RN_TOOLCHAIN/build-user-app.mjs" --src "$ROOT/apps/test/rn-tictactoe" --out "$BUILD_TMP/test-bundles" --toolchain "$RN_TOOLCHAIN"
 node "$RN_TOOLCHAIN/build-user-app.mjs" --src "$ROOT/apps/test/rn-stubs" --out "$BUILD_TMP/test-bundles" --toolchain "$RN_TOOLCHAIN"
+SEVYN_RN_VENDOR="$ROOT/rn/vendor/react-native-0.88" node "$RN_TOOLCHAIN/build-user-app.mjs" --src "$ROOT/apps/test/rn-tictactoe" --out "$BUILD_TMP/test-bundles/tictactoe-rn-metro.sevyn" --toolchain "$RN_TOOLCHAIN" --bundler metro
 [ -f "$BUILD_TMP/test-bundles/tictactoe-rn.sevyn" ] || { echo "error: tictactoe-rn.sevyn not built" >&2; exit 1; }
 [ -f "$BUILD_TMP/test-bundles/rn-stubs.sevyn" ] || { echo "error: rn-stubs.sevyn not built" >&2; exit 1; }
+[ -f "$BUILD_TMP/test-bundles/tictactoe-rn-metro.sevyn" ] || { echo "error: tictactoe-rn-metro.sevyn not built" >&2; exit 1; }
 
 # --- Sevyn Code (code-server) ---------------------------------------------
 # code-server 4.105.0, linux-amd64. CI downloads the release tarball;
@@ -1001,7 +1017,13 @@ else
   ln -s ../code-server/lib/node "$STAGE/usr/share/sevyn/comms/node"
 fi
 cp "$BUILD_TMP/pristine/"*.sevyn "$STAGE/usr/share/sevyn/pristine/"
-cp "$BUILD_TMP/test-bundles/"*.sevyn "$STAGE/usr/share/sevyn/test-bundles/"
+# Test bundles are NOT staged into the genesis image: genesis-check
+# never references /usr/share/sevyn/test-bundles, and the m3/m9
+# checks boot their own images, whose scripts build + stage their
+# own copies (build-m3-image.sh / build-m9-image.sh). Staging them
+# here cost 825,178 initramfs B (1,650,356 image B) for nothing.
+# The bundles are still built above (lines 662-667) — the build
+# proves the toolchain works in this image's environment.
 cp "$BUILD_TMP/trusted-keys/"*.pub "$STAGE/usr/share/sevyn/trusted-keys/"
 cp "$BUILD_TMP/trusted-update-keys/trusted-update-keys.json" "$STAGE/usr/share/sevyn/trusted-update-keys.json"
 cp "$OUT/os-version" "$STAGE/usr/share/sevyn/os-version"
@@ -1025,18 +1047,79 @@ cp "$ROOT/ai/grant-god.json" "$STAGE/usr/share/sevyn/ai/grant-god.json"
 # hermesc (pinned release binary) + the build script + the renderer
 # sources + host.ts + the react-native shim + the P1-B stub set
 # (stubs/) + the toolchain node_modules. `sevyn app build` runs this
-# on-device; the whole dir is ~16 MB on an ~870 MB image.
+# on-device. B0/W4 adds the Metro path: build-metro.mjs +
+# metro.config.js + babel.config.js + env.js + the 4 machinery stubs
+# (stubs/) + the rn/ adapters + the vendored react-native 0.88 tree
+# (vendor/, 37 MB). The whole dir is ~138 MB on an ~870 MB image
+# (~101 MB toolchain + 37 MB vendor) — the Metro decision (Kevon,
+# 2026-12-01) was made ignoring time and difficulty; the size is
+# reported here, not re-litigated.
 mkdir -p "$STAGE/usr/share/sevyn/app-build/renderer"
 mkdir -p "$STAGE/usr/share/sevyn/app-build/stubs"
+mkdir -p "$STAGE/usr/share/sevyn/app-build/rn"
+mkdir -p "$STAGE/usr/share/sevyn/app-build/vendor"
 cp "$BUILD_TMP/hermes-cli/hermesc" "$STAGE/usr/share/sevyn/app-build/hermesc"
 chmod 0755 "$STAGE/usr/share/sevyn/app-build/hermesc"
 cp "$ROOT/app-build/build-user-app.mjs" "$STAGE/usr/share/sevyn/app-build/"
+cp "$ROOT/app-build/build-metro.mjs" "$ROOT/app-build/metro.config.js" "$ROOT/app-build/babel.config.js" "$ROOT/app-build/env.js" "$STAGE/usr/share/sevyn/app-build/"
 cp "$ROOT/app-build/react-native.js" "$STAGE/usr/share/sevyn/app-build/"
-cp "$ROOT/app-build/stubs/stub-reanimated.js" "$ROOT/app-build/stubs/stub-gesture-handler.js" "$ROOT/app-build/stubs/stub-safe-area.js" "$ROOT/app-build/stubs/stub-screens.js" "$ROOT/app-build/stubs/stub-vector-icons.js" "$STAGE/usr/share/sevyn/app-build/stubs/"
+cp "$ROOT/app-build/stubs/stub-reanimated.js" "$ROOT/app-build/stubs/stub-gesture-handler.js" "$ROOT/app-build/stubs/stub-safe-area.js" "$ROOT/app-build/stubs/stub-screens.js" "$ROOT/app-build/stubs/stub-vector-icons.js" "$ROOT/app-build/stubs/stub-empty.js" "$ROOT/app-build/stubs/stub-turbo-module-registry.js" "$ROOT/app-build/stubs/stub-renderer-proxy.js" "$ROOT/app-build/stubs/stub-native-module.js" "$STAGE/usr/share/sevyn/app-build/stubs/"
+cp "$ROOT/app-build/rn/"*.js "$STAGE/usr/share/sevyn/app-build/rn/"
+cp -a "$ROOT/rn/vendor/react-native-0.88" "$STAGE/usr/share/sevyn/app-build/vendor/react-native-0.88"
 cp "$ROOT/apps/src/host.ts" "$STAGE/usr/share/sevyn/app-build/host.ts"
 cp "$ROOT/rn/renderer/"*.js "$STAGE/usr/share/sevyn/app-build/renderer/"
 cp -a "$APP_BUILD_DIR/node_modules" "$STAGE/usr/share/sevyn/app-build/node_modules"
+# B0/W4 size: the staged vendor tree + toolchain node_modules pushed
+# the image over GitHub's 2 GiB release-asset cap (2,170,552,320 B on
+# the #245 head vs the 2,147,483,648 cap — 23,068,672 B over). Prune
+# the STAGED copies only — the repo trees stay whole (Fabric CI builds
+# from the vendor tree; the toolchain node_modules builds the test
+# bundles above). Every initramfs byte costs 2 image bytes (data disk
+# = 2x(kernel+initramfs)+33 MB). Measured with gzip -9 on staged
+# replicas (2026-12-01): vendor dead dirs + __tests__ + *.md +
+# react-devtools-core + @types + terser = 9,100,730 initramfs B
+# (18,201,460 image B); node_modules *.map/*.md/*.d.ts = 2,314,453
+# initramfs B (4,628,906 image B); unstaged test bundles = 825,178
+# initramfs B (1,650,356 image B). Total ~24.5 MB image vs 23.1 MB
+# needed (~1.4 MB margin, plus the unstaged m3 fixtures).
+# NOT cut — verified required by rebuilding Metro after removal:
+# the polyfill cluster (caniuse-lite <- browserslist <-
+# @babel/helper-compilation-targets; babel-plugin-polyfill-corejs3 +
+# core-js-compat + babel-plugin-polyfill-regenerator <-
+# @babel/plugin-transform-runtime, which the RN preset uses).
+# The *.map/*.md/*.d.ts cuts were verified the same way: both
+# bundlers rebuild clean against the pruned replica and the Metro
+# bundle still mounts + taps under the host harness (Metro runs
+# sourceMap:false; nothing on-device typechecks; esbuild strips
+# types without .d.ts).
+VENDOR_STAGE="$STAGE/usr/share/sevyn/app-build/vendor/react-native-0.88"
+NM_STAGE="$STAGE/usr/share/sevyn/app-build/node_modules"
+# Vendor dirs that exist only to build native iOS/Android/C++ targets
+# or to document the package — never read by Metro or the host at
+# bundle time. Libraries/ + src/ stay: 170 files import src/private.
+for d in ReactCommon ReactAndroid scripts React types_DEPRECATED flow ReactCxxPlatform __typetests__ sdks ReactApple third-party-podspecs; do
+  rm -rf "$VENDOR_STAGE/$d"
+done
+rm -f "$VENDOR_STAGE/Package.swift"
+find "$VENDOR_STAGE" -type d -name '__tests__' -prune -exec rm -rf {} +
+find "$VENDOR_STAGE" -type f -name '*.md' -delete
+# react-devtools-core: required only by the vendor's
+# setUpReactDevTools, which the stubbed InitializeCore never loads —
+# and Metro runs dev:false, so no inspector attaches. @types/* are
+# type-only (Babel strips types; no tsc runs on-device). terser is
+# Metro's minifier, but build-metro.mjs passes minify:false, so it is
+# never loaded. None of the three is in the built Metro bundle
+# (verified: the bundle contains no react-devtools-core reference).
+rm -rf "$NM_STAGE/react-devtools-core" "$NM_STAGE/@types" "$NM_STAGE/terser"
+# Devtools-only / documentation / type-only files in the toolchain
+# node_modules: *.map (Metro runs sourceMap:false), *.md (READMEs,
+# never read), *.d.ts (no tsc runs on-device; esbuild strips types).
+find "$NM_STAGE" -type f -name '*.map' -delete
+find "$NM_STAGE" -type f -name '*.md' -delete
+find "$NM_STAGE" -type f -name '*.d.ts' -delete
+[ ! -d "$VENDOR_STAGE/ReactCommon" ] || { echo "error: vendor prune did not run" >&2; exit 1; }
 [ -x "$STAGE/usr/share/sevyn/app-build/hermesc" ] || { echo "error: staged hermesc not executable" >&2; exit 1; }
+[ -f "$STAGE/usr/share/sevyn/app-build/vendor/react-native-0.88/package.json" ] || { echo "error: staged RN vendor tree missing" >&2; exit 1; }
 echo "app-build toolchain staged ($(du -sh "$STAGE/usr/share/sevyn/app-build" | cut -f1))"
 
 # Sevyn Code: the extracted code-server tree, plus the terminal

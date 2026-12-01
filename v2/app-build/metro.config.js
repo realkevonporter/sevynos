@@ -1,0 +1,224 @@
+// SevynOS — Metro config for building user apps against the real
+// react-native 0.88.1 package (B0/W4).
+//
+// The app entry lives in an arbitrary source dir; the toolchain
+// (this file's dir), the vendored react-native package, and the app
+// source are joined by watchFolders. `react-native` resolves to the
+// vendored copy — never to an npm install (there is none: the
+// toolchain's package.json deliberately has no react-native dep, so
+// the vendored tree is the single canonical copy).
+//
+// What is real vs substituted (the honest boundary — B1 owns the
+// rest): the real package provides the non-component surface
+// (StyleSheet, Dimensions, Platform, Easing, ...) and Metro's Babel
+// transform strips its Flow annotations. The host components
+// (View/Text/Image/Pressable/ScrollView/TextInput/SafeAreaView/
+// Button/FlatList/SectionList/VirtualizedList/Modal) resolve to the
+// shim's implementations via rn/*.js adapters — the real ones are
+// Fabric components and cannot render through the v2 reconciler
+// renderer (its host config takes string types). The deep machinery
+// (InitializeCore, TurboModuleRegistry, RendererProxy/ReactFabric,
+// BatchedBridge) is substituted with the same stand-ins as
+// v2/tokrah/metro.config.js — on the host there is no bridge, so the
+// real files throw at load (__fbBatchedBridgeConfig).
+//
+// Env: SEVYN_APP_SRC (required — the app source dir),
+// SEVYN_TOOLCHAIN (default: this file's dir), SEVYN_RN_VENDOR
+// (optional override; otherwise <toolchain>/vendor/react-native-0.88
+// — the on-device staged layout — else
+// <toolchain>/../rn/vendor/react-native-0.88 — the repo layout).
+// Platform 'ios' at runBuild time (not a custom 'sevyn'): native
+// packages ship .ios/.android files with no .native fallback, so a
+// custom platform fails to resolve them; the shim is selected by
+// module NAME, not by file extension.
+const path = require("path");
+const fs = require("fs");
+
+const TOOLCHAIN = process.env.SEVYN_TOOLCHAIN || __dirname;
+const SRC_DIR = process.env.SEVYN_APP_SRC;
+if (!SRC_DIR) {
+  throw new Error(
+    "v2/app-build/metro.config.js needs SEVYN_APP_SRC (the app source dir)",
+  );
+}
+
+function resolveVendor() {
+  const cands = [
+    process.env.SEVYN_RN_VENDOR,
+    path.join(TOOLCHAIN, "vendor", "react-native-0.88"),
+    path.join(TOOLCHAIN, "..", "rn", "vendor", "react-native-0.88"),
+  ].filter(Boolean);
+  for (const c of cands) {
+    if (fs.existsSync(path.join(c, "package.json"))) return path.resolve(c);
+  }
+  throw new Error(
+    "metro.config.js: real react-native 0.88.1 not found — tried " +
+      cands.join(", ") +
+      " (pass SEVYN_RN_VENDOR or stage the vendor tree under the toolchain)",
+  );
+}
+const VENDOR = resolveVendor();
+
+// Bare-name require (NOT an absolute path): this package's
+// package.json has `exports` but no `main`, and Node's CJS loader
+// ignores `exports` when resolving a directory by absolute path —
+// it only consults `exports` for bare-name lookups. The bare name
+// resolves through the toolchain's node_modules (this file lives in
+// the toolchain dir, and the test copies it into the temp toolchain
+// whose node_modules is the toolchain's).
+const { getDefaultConfig } = require("@react-native/metro-config");
+
+const STUBS = path.join(TOOLCHAIN, "stubs");
+const RN_ADAPTERS = path.join(TOOLCHAIN, "rn");
+const ENV_JS = path.join(TOOLCHAIN, "env.js");
+const NODE_MODULES = path.join(TOOLCHAIN, "node_modules");
+const REACT = path.join(NODE_MODULES, "react");
+const RECONCILER = path.join(NODE_MODULES, "react-reconciler");
+
+// P1-B stub set (same files the esbuild path aliases).
+const DEDICATED = {
+  "react-native-reanimated": "stub-reanimated.js",
+  "react-native-gesture-handler": "stub-gesture-handler.js",
+  "react-native-safe-area-context": "stub-safe-area.js",
+  "react-native-screens": "stub-screens.js",
+  "@expo/vector-icons": "stub-vector-icons.js",
+};
+
+// Host components: real RN's are Fabric components (B1); until then
+// the shim's implementations (rn/*.js adapters). Keyed by the tail
+// of the resolved vendor path, since the real index.js imports them
+// by relative path.
+const COMPONENT_ADAPTERS = {
+  "Libraries/Components/View/View.js": "view.js",
+  "Libraries/Text/Text.js": "text.js",
+  "Libraries/Image/Image.js": "image.js",
+  "Libraries/Components/Pressable/Pressable.js": "pressable.js",
+  "Libraries/Components/ScrollView/ScrollView.js": "scrollview.js",
+  "Libraries/Components/TextInput/TextInput.js": "textinput.js",
+  "Libraries/Components/SafeAreaView/SafeAreaView.js": "safe-area-view.js",
+  "Libraries/Components/Button.js": "button.js",
+  "Libraries/Lists/FlatList.js": "flat-list.js",
+  "Libraries/Lists/SectionList.js": "section-list.js",
+  // VirtualizedSectionList is the engine under SectionList (index.js
+  // re-exports it as its own getter); the shim's SectionList covers
+  // both, and the real file imports @react-native/virtualized-lists,
+  // which is not installed (see package.json).
+  "Libraries/Lists/VirtualizedSectionList.js": "section-list.js",
+  "Libraries/Lists/VirtualizedList.js": "virtualized-list.js",
+  "Libraries/Modal/Modal.js": "modal.js",
+};
+
+// Deep native-module machinery: no bridge on the host — serve the
+// same no-op stand-ins as v2/tokrah/metro.config.js.
+const MACHINERY = {
+  "Libraries/Core/InitializeCore.js": "stub-empty.js",
+  "Libraries/TurboModule/TurboModuleRegistry.js": "stub-turbo-module-registry.js",
+  "Libraries/ReactNative/RendererProxy.js": "stub-renderer-proxy.js",
+  "Libraries/ReactNative/RendererImplementation.js": "stub-renderer-proxy.js",
+  "Libraries/Renderer/shims/ReactFabric.js": "stub-renderer-proxy.js",
+  "Libraries/BatchedBridge/NativeModules.js": "stub-native-module.js",
+  "Libraries/BatchedBridge/BatchedBridge.js": "stub-native-module.js",
+  "Libraries/BatchedBridge/MessageQueue.js": "stub-native-module.js",
+};
+
+const config = getDefaultConfig(TOOLCHAIN);
+// The real RN polyfills assume a native bridge; the toolchain's
+// env.js replaces them (console, timers, TextEncoder, URL, Intl,
+// XHR/fetch over `sevyn net fetch`). env.js must come back from
+// getPolyfills, NOT getModulesRunBeforeMainModule: the latter is
+// honored ONLY by Metro's dev server, and build-metro.mjs calls
+// Metro.runBuild, which prepends only what getPolyfills returns
+// (via getPrependedScripts) — the pre-module config was dead, so
+// the bundle shipped with no console global at all (m9: Property
+// 'console' doesn't exist at runApplication). getPolyfills returns
+// the WHOLE env.js, not a console-only shim: every env global it
+// installs (timers, TextEncoder, URL, Intl, XHR) is equally
+// missing from the host's Hermes. getModulesRunBeforeMainModule
+// stays []: the @react-native/metro-config default is
+// react-native/setup-env (bridge setup — throws on this host).
+// Metro's own module-system polyfill still prepends; that one is
+// bridge-free.
+config.serializer.getModulesRunBeforeMainModule = () => [];
+config.serializer.getPolyfills = () => [ENV_JS];
+config.watchFolders = [SRC_DIR, TOOLCHAIN, VENDOR];
+config.resolver = config.resolver || {};
+config.resolver.platforms = ["sevyn", "native"];
+// Files outside the app source (the vendor tree, the toolchain)
+// resolve their deps by walking up from their own location — which
+// never reaches the toolchain's node_modules. This is where the RN
+// runtime deps (@react-native/normalize-colors, ...) come from.
+config.resolver.nodeModulesPaths = [NODE_MODULES];
+// The vendor tree's sdks/hermes dir holds native prebuilts that
+// break Metro's haste map (same blockList as the vendored
+// metro.config.js).
+config.resolver.blockList = [/buck-out/, /sdks\/hermes/];
+const defaultResolve = config.resolver.resolveRequest;
+config.resolver.resolveRequest = (context, moduleName, platform) => {
+  if (moduleName === "react-native") {
+    return { type: "sourceFile", filePath: path.join(VENDOR, "index.js") };
+  }
+  if (moduleName === "react" || moduleName === "react/jsx-runtime") {
+    return {
+      type: "sourceFile",
+      filePath:
+        moduleName === "react"
+          ? path.join(REACT, "index.js")
+          : path.join(REACT, "jsx-runtime.js"),
+    };
+  }
+  if (moduleName === "react-reconciler") {
+    return { type: "sourceFile", filePath: path.join(RECONCILER, "index.js") };
+  }
+  if (moduleName === "sevyn-renderer") {
+    return {
+      type: "sourceFile",
+      filePath: path.join(TOOLCHAIN, "renderer", "sevyn-renderer.js"),
+    };
+  }
+  if (moduleName === "sevyn-host") {
+    return { type: "sourceFile", filePath: path.join(TOOLCHAIN, "host.ts") };
+  }
+  if (DEDICATED[moduleName]) {
+    return {
+      type: "sourceFile",
+      filePath: path.join(STUBS, DEDICATED[moduleName]),
+    };
+  }
+  // Deep react-native paths: the real index.js imports these by
+  // relative path too, so a bare-name check alone never matches
+  // them — substitute after resolution, by the tail of the resolved
+  // vendor path (same pattern as v2/tokrah/metro.config.js).
+  const resolved = defaultResolve
+    ? defaultResolve(context, moduleName, platform)
+    : context.resolveRequest(context, moduleName, platform);
+  const fp = resolved && resolved.filePath ? resolved.filePath : "";
+  const tail = fp.startsWith(VENDOR + path.sep) ? fp.slice(VENDOR.length + 1) : "";
+  if (tail && COMPONENT_ADAPTERS[tail]) {
+    return {
+      type: "sourceFile",
+      filePath: path.join(RN_ADAPTERS, COMPONENT_ADAPTERS[tail]),
+    };
+  }
+  if (tail && MACHINERY[tail]) {
+    return { type: "sourceFile", filePath: path.join(STUBS, MACHINERY[tail]) };
+  }
+  // Browser-field remap for Node-variant files (same as Tokrah):
+  // packages that ship a `.node.js` file declare the browser
+  // sibling in their package.json `browser` field, but Metro does
+  // not apply that mapping for the platform here — it bundles the
+  // Node variant, whose XHR needs Node's `http`, absent in Hermes.
+  // Prefer the `.js` sibling whenever one exists next to a `.node.js`
+  // resolution.
+  if (fp.endsWith(".node.js")) {
+    const sibling = fp.slice(0, -".node.js".length) + ".js";
+    try {
+      fs.accessSync(sibling);
+      return { type: "sourceFile", filePath: sibling };
+    } catch (e) {
+      // No browser sibling — keep the Node variant.
+    }
+  }
+  return resolved;
+};
+
+module.exports = config;
