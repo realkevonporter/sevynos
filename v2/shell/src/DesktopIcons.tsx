@@ -51,6 +51,7 @@
 import * as React from "react";
 import { View, Text, Pressable, Image } from "./host";
 import { ContextMenu } from "../../rn/renderer/context-menu";
+import { tokens } from "../../rn/renderer/tokens";
 import type {
   ContextMenuEvent,
   DragDropEvent,
@@ -101,12 +102,11 @@ const VERTICAL_GAP = 16;
 // right-click menu (gap unit 11), so the grid takes their place.
 const ICON_TOP = 22;
 const ICON_LEFT = 24;
-// The desktop starts below the shell's 48px top bar (see Shell.tsx):
+// The desktop starts below the shell's top bar (see Shell.tsx):
 // pointer coords are window coords, so the marquee math subtracts
-// this to reach desktop coords. The manifest (layout decisions,
-// 2026-11-28) will shrink the top bar to 32px — when it does, this
-// moves with it.
-const DESKTOP_TOP = 48;
+// this to reach desktop coords. It follows the bar's token
+// (polish surface (c) shrank the bar 48 → 32).
+const DESKTOP_TOP = tokens.topbar.height;
 
 export type DesktopTileKind =
   "folder" | "image" | "video" | "audio" | "code" | "document" | "archive" | "file";

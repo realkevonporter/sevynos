@@ -536,11 +536,20 @@ async function screenSettled(b, timeoutMs = 30000) {
   while (Date.now() - settleStart < timeoutMs) {
     try {
       const img = await shot(b.qmp, shotPath);
-      const topBar = countColor(img, 21, 21, 28, 10, {
+      // Top bar glass (polish surface (c)): the bar is the dock's
+      // glass mirrored — the SAME two-layer stack, so the fill reads
+      // the dock's (52,54,59), not a single-layer blend: the edge
+      // ring's #ffffff14 paints under the fill, so ring 8% over the
+      // flat base #06080F is (25,27,33), then fill 12% over that is
+      // (52,54,59). (A single-layer fill-over-base blend gives
+      // (35,37,43) — wrong; the m4.5 run on the first head proved it:
+      // the bar rendered (52,54,59) over 27,236px and (35,37,43)
+      // over only 4,586px.)
+      const topBar = countColor(img, 52, 54, 59, 10, {
         x0: 0,
         y0: 0,
         x1: img.width,
-        y1: 48,
+        y1: 32,
       });
       // M9: the dock sits at the bottom of the CURRENT frame (1920x1080
       // in this check, not the M7 1024x768) — measure from the frame.
@@ -700,14 +709,23 @@ async function waitForExec(b, pattern, timeoutMs, sinceLines = 0) {
 function logHas(b, pattern) {
   return logLines(b.logPath).some((l) => pattern.test(l));
 }
-// The desktop must NOT be showing: no #15151c top-bar row, no dock
+// The desktop must NOT be showing: no glass top-bar row, no dock
 // glass in the bottom band.
 function desktopAbsent(img) {
-  const topBar = countColor(img, 21, 21, 28, 10, {
+  // Top bar glass (polish surface (c)): the bar is the dock's
+  // glass mirrored — the SAME two-layer stack, so the fill reads
+  // the dock's (52,54,59), not a single-layer blend: the edge
+  // ring's #ffffff14 paints under the fill, so ring 8% over the
+  // flat base #06080F is (25,27,33), then fill 12% over that is
+  // (52,54,59). (A single-layer fill-over-base blend gives
+  // (35,37,43) — wrong; the m4.5 run on the first head proved it:
+  // the bar rendered (52,54,59) over 27,236px and (35,37,43)
+  // over only 4,586px.)
+  const topBar = countColor(img, 52, 54, 59, 10, {
     x0: 0,
     y0: 0,
     x1: img.width,
-    y1: 48,
+    y1: 32,
   });
   const dockBg = countColor(img, 52, 54, 59, 10, {
     x0: 0,

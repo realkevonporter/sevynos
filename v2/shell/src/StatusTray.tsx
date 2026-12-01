@@ -16,6 +16,7 @@
 import * as React from "react";
 import { View, Text, Image, Pressable } from "./host";
 import { subscribeStatus, getStatusSnapshot } from "../../rn/renderer/sevyn-renderer";
+import { tokens } from "../../rn/renderer/tokens";
 import { symbolPath } from "./icons";
 
 export interface StatusSnapshot {
@@ -136,10 +137,10 @@ export function StatusTray(props: StatusTrayProps): React.ReactElement {
       {status["ai.god_mode"] === "on" ? (
         <View
           style={{
-            height: 36,
+            height: tokens.topbar.pillHeight,
             marginLeft: 16,
             paddingHorizontal: 10,
-            borderRadius: 6,
+            borderRadius: tokens.topbar.pillRadius,
             backgroundColor: "#b45309",
             justifyContent: "center",
             alignItems: "center",
@@ -160,10 +161,10 @@ export function StatusTray(props: StatusTrayProps): React.ReactElement {
       {status["ai.relay"] === "on" ? (
         <View
           style={{
-            height: 36,
+            height: tokens.topbar.pillHeight,
             marginLeft: 16,
             paddingHorizontal: 10,
-            borderRadius: 6,
+            borderRadius: tokens.topbar.pillRadius,
             backgroundColor: "#1e40af",
             justifyContent: "center",
             alignItems: "center",
@@ -186,10 +187,10 @@ export function StatusTray(props: StatusTrayProps): React.ReactElement {
       {status["ai.screen"] === "on" ? (
         <View
           style={{
-            height: 36,
+            height: tokens.topbar.pillHeight,
             marginLeft: 16,
             paddingHorizontal: 10,
-            borderRadius: 6,
+            borderRadius: tokens.topbar.pillRadius,
             backgroundColor: "#991b1b",
             justifyContent: "center",
             alignItems: "center",
@@ -211,9 +212,9 @@ export function StatusTray(props: StatusTrayProps): React.ReactElement {
         onPress={props.onPowerPress}
         style={{
           width: 64,
-          height: 36,
+          height: tokens.topbar.pillHeight,
           marginLeft: 16,
-          borderRadius: 6,
+          borderRadius: tokens.topbar.pillRadius,
           backgroundColor: "#26262e",
           justifyContent: "center",
           alignItems: "center",

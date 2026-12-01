@@ -1078,7 +1078,7 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
              // hit-test list just rebuilt (every Pressable and
              // TextInput; the renderer already marks exactly those
              // with a nodeId, sevyn-renderer.js emitInstance) — and
-             // nothing else. The opaque top bar (Shell.tsx, 48px)
+             // nothing else. The glass top bar (Shell.tsx, 32px)
              // is NOT added as a whole: its only pressable, the
              // tray Power button, is already in the hit list, and
              // the bar's empty stretch is non-interactive chrome,

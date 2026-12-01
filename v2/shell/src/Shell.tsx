@@ -1,7 +1,7 @@
 // SevynOS v2 M3 — the shell.
 //
 // Layout (1024x768):
-//   top bar (48px): "SevynOS" wordmark + live status tray
+//   top bar (32px): "SevynOS" wordmark + live status tray
 //   main area (flex 1): welcome view, or "Starting <app>…" after a launch
 //   dock: floating Liquid Glass pill, centered, sized to its apps
 //         (see Dock.tsx — macOS 27 style, no magnification)
@@ -40,6 +40,7 @@ import {
 } from "./wallpaper-variants";
 import { normalizeAccent } from "./icons";
 import { subscribeApps, getAppsSnapshot } from "../../rn/renderer/sevyn-renderer";
+import { tokens } from "../../rn/renderer/tokens";
 import type { ContextMenuEvent } from "../../rn/renderer/sevyn-renderer";
 import { ContextMenu } from "../../rn/renderer/context-menu";
 import type { ContextMenuItem } from "../../rn/renderer/context-menu";
@@ -287,21 +288,60 @@ export function Shell(): React.ReactElement {
           reboot, no host re-launch. */}
       {onboardingDone ? (
         <React.Fragment>
+          {/* Top bar (polish surface (c)): 32px, the dock's glass mirrored
+              exactly — the edge ring is a 1px-larger View behind the fill
+              (padding 1), the highlight/shade are absolute 1px strips just
+              inside it. Dark-first: no light/dark mode state exists yet
+              (no appearance setting; Settings → Appearance is
+              wallpaper-only today), so the bar reads the dark glass tokens
+              — the same alias pattern as AiSidebar's `C`. One alias flips
+              the bar when the mode switch lands; the light glass values
+              are already in tokens.topbar.glass.*.light. */}
           <View
             style={{
-              flexDirection: "row",
-              height: 48,
-              backgroundColor: "#15151c",
-              alignItems: "center",
-              paddingLeft: 16,
-              paddingRight: 16,
+              height: tokens.topbar.height,
+              backgroundColor: tokens.topbar.glass.edge.dark,
+              padding: 1,
             }}
           >
-            <Text style={{ fontSize: 16, fontWeight: "bold", color: "#ffffff" }}>
-              SevynOS
-            </Text>
-            <View style={{ flex: 1 }} />
-            <StatusTray onPowerPress={() => setPowerMenu(true)} />
+            <View
+              style={{
+                flex: 1,
+                flexDirection: "row",
+                backgroundColor: tokens.topbar.glass.fill.dark,
+                alignItems: "center",
+                paddingLeft: tokens.topbar.padX,
+                paddingRight: tokens.topbar.padX,
+              }}
+            >
+              <Text style={{ fontSize: 16, fontWeight: "bold", color: "#ffffff" }}>
+                SevynOS
+              </Text>
+              <View style={{ flex: 1 }} />
+              <StatusTray onPowerPress={() => setPowerMenu(true)} />
+            </View>
+            {/* Top highlight: a 1px strip just inside the ring. */}
+            <View
+              style={{
+                position: "absolute",
+                left: 1,
+                right: 1,
+                top: 1,
+                height: 1,
+                backgroundColor: tokens.topbar.glass.highlight.dark,
+              }}
+            />
+            {/* Bottom shade, same shape, for depth. */}
+            <View
+              style={{
+                position: "absolute",
+                left: 1,
+                right: 1,
+                bottom: 1,
+                height: 1,
+                backgroundColor: tokens.topbar.glass.shade.dark,
+              }}
+            />
           </View>
           <View
             style={{
@@ -348,8 +388,8 @@ export function Shell(): React.ReactElement {
           poweroff` / `sevyn reboot` through the shell's trusted exec
           (the shell always has every permission). Positions are
           deterministic at 1920x1080 — the m9-check taps them by
-          coordinate (button centre 1872,24; Shut Down 1804,70;
-          Restart 1804,114). */}
+          coordinate (button centre 1872,16; Shut Down 1804,54;
+          Restart 1804,98). */}
           {powerMenu ? (
             <React.Fragment>
               <Pressable
@@ -366,7 +406,7 @@ export function Shell(): React.ReactElement {
               <View
                 style={{
                   position: "absolute",
-                  top: 48,
+                  top: tokens.topbar.height,
                   right: 16,
                   width: 200,
                   backgroundColor: "#1f2937",

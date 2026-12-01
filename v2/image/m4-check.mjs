@@ -541,11 +541,11 @@ async function screenSettled(b, timeoutMs = 30000) {
   while (Date.now() - settleStart < timeoutMs) {
     try {
       const img = await shot(b.qmp, shotPath);
-      const topBar = countColor(img, 21, 21, 28, 10, {
+      const topBar = countColor(img, 52, 54, 59, 10, {
         x0: 0,
         y0: 0,
         x1: img.width,
-        y1: 48,
+        y1: 32,
       });
       const dockBg = countColor(img, 52, 54, 59, 10, {
         x0: 0,
@@ -782,11 +782,11 @@ async function main() {
     check("terminal: `shell kill` runs (EXEC 0)", !!exec, exec || "");
     await sleep(2000);
     const shotDead = await shot(b.qmp, join(OUT, "m4-shot-shell-dead.ppm"));
-    const deadTop = countColor(shotDead, 21, 21, 28, 10, {
+    const deadTop = countColor(shotDead, 52, 54, 59, 10, {
       x0: 0,
       y0: 0,
       x1: shotDead.width,
-      y1: 48,
+      y1: 32,
     });
     // The dock is a floating glass pill now, so its glass interior
     // (52,54,59) — over the default wallpaper's flat base #06080F —
@@ -1055,11 +1055,11 @@ async function main() {
   // Final frame + clean poweroff.
   const shotFinal = join(OUT, "m4-shot-final.ppm");
   const imgFinal = await shot(b.qmp, shotFinal);
-  const fTop = countColor(imgFinal, 21, 21, 28, 10, {
+  const fTop = countColor(imgFinal, 52, 54, 59, 10, {
     x0: 0,
     y0: 0,
     x1: imgFinal.width,
-    y1: 48,
+    y1: 32,
   });
   const fDock = countColor(imgFinal, 52, 54, 59, 10, {
     x0: 0,
