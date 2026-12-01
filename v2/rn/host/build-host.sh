@@ -108,6 +108,9 @@ gcc -O2 -c $(pkg-config --cflags wayland-client) \
 # source, so no duplicate/ODR hazard between them.
 # ICU: Hermes's libhermesPlatformUnicode.a calls ICU (ucol_*/uloc_*/udat_*,
 # verified in CI run 42333389196) — link icui18n/icuuc/icudata.
+# libatomic: libfabric.a's ReactNativeFeatureFlagsAccessor uses 16-byte
+# atomics (__atomic_load_16/__atomic_store_16); x86_64 needs -latomic
+# for them (host-compile failed on #248's head without it).
 HERMES_LIBS="$(find "$HERMES_BUILD" -name '*.a' ! -name '*lean*' ! -path '*unittests*' ! -name '*Test*' | sort)"
 # M12 Genesis: the GPU present path needs EGL + GLES2 + wayland-egl
 # headers. Fail loudly without them — a silent CPU-only M12 image is
@@ -133,6 +136,6 @@ g++ -O2 -std=c++17 -Wall -Wextra -DSEVYN_HAVE_EGL=1 \
   "$BUILD_TMP/xdg-shell-protocol.o" \
   "$BUILD_TMP/wlr-layer-shell-unstable-v1-protocol.o" \
   -Wl,--start-group $HERMES_LIBS "$PREFIX/lib/libyogacore.a" "$FABRIC_DIR/lib/libfabric.a" -Wl,--end-group \
-  $(pkg-config --libs wayland-client wayland-cursor freetype2 libpng egl glesv2 wayland-egl) $(pkg-config --libs icu-uc icu-i18n) -lpthread -ldl
+  $(pkg-config --libs wayland-client wayland-cursor freetype2 libpng egl glesv2 wayland-egl) $(pkg-config --libs icu-uc icu-i18n) -lpthread -ldl -latomic
 
 echo "host built: $OUT"
