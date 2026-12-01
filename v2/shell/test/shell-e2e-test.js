@@ -70,6 +70,7 @@ const orderFiles = {};
 Sevyn._execHandler = (cmd) => {
   if (cmd === "sevyn settings get wallpaperStyle") return "0\nwallpaperStyle=default\n";
   if (cmd === "sevyn settings get wallpaperColor") return "0\nwallpaperColor=#090b11\n";
+  if (cmd === "sevyn settings get accent") return "0\naccent=violet\n";
   // Onboarding gate (piece 2): the shell mounts first-run setup
   // unless onboardingCompleted is "1" (or the skip flag is on).
   // This harness drives the desktop, so the flag is set; the
@@ -522,12 +523,34 @@ check("desktop icons: /data/Desktop entries render as tiles", () => {
   assert.equal(desktopActions(last.ops).length, 0, "no 132x34 action buttons");
   const items = desktopItems(last.ops);
   assert.equal(items.length, 2, "2 desktop icons, got " + items.length);
-  // Direction-C tile colors: folder amber, document blue.
-  const tileColors = last.ops
-    .filter((o) => o.type === "rect" && o.w === 48 && o.h === 48)
-    .map((o) => o.color);
-  assert.ok(tileColors.includes("#F5A623"), "folder tile amber");
-  assert.ok(tileColors.includes("#3B82F6"), "document tile blue");
+  // Yaru icons: one image op per desktop icon, folders and files at
+  // the same height (48), the folder wider (57) than the file (40)
+  // — the PNG aspects (305x256 / 214x256). The monogram letters
+  // stay underneath as the missing-file fallback.
+  const fileIcons = last.ops
+    .filter((o) => o.type === "image")
+    .filter(
+      (im) =>
+        typeof im.asset === "string" &&
+        im.asset.startsWith("/usr/share/sevyn/shell/file-icons/"),
+    );
+  assert.equal(fileIcons.length, 2, "2 file icons, got " + fileIcons.length);
+  const folderIcon = fileIcons.find((im) =>
+    im.asset.endsWith("file-icons/folder-violet.png"),
+  );
+  const fileIcon = fileIcons.find((im) =>
+    im.asset.endsWith("file-icons/document-violet.png"),
+  );
+  assert.ok(folderIcon, "folder icon present");
+  assert.ok(fileIcon, "document icon present");
+  assert.equal(folderIcon.h, 48, "folder icon height 48");
+  assert.equal(fileIcon.h, 48, "file icon height 48");
+  assert.equal(folderIcon.w, 57, "folder icon width 57");
+  assert.equal(fileIcon.w, 40, "file icon width 40");
+  assert.ok(
+    Sevyn._logs.some((l) => l === "EXEC sevyn settings get accent"),
+    "accent read, logs=" + JSON.stringify(Sevyn._logs),
+  );
   assert.ok(
     Sevyn._logs.some((l) => l === "EXEC sevyn files list /data/Desktop"),
     "desktop listed, logs=" + JSON.stringify(Sevyn._logs),

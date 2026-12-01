@@ -1,11 +1,10 @@
 // SevynOS v2 — desktop icons (port of #123).
 //
 // Lists /data/Desktop through the existing `sevyn files list` verb
-// and shows one direction-C tile per entry (the tile colors mirror
-// File Explorer's palette, same as #123 — duplicated here instead
-// of imported, so the shell stays self-contained). The shell has no
-// vector icons, so each tile carries the entry's initial as its
-// monogram, the Dock's convention.
+// and shows one Yaru file/folder icon per entry (the staged PNG
+// from v2/shell/icons/file-icons/, coloured by the user's accent).
+// The first-letter monogram stays rendered underneath as a fallback
+// for a missing file, the Dock's convention.
 //
 // Behaviour:
 //   - folder tap launches Files (it opens at /data root — a
@@ -50,7 +49,7 @@
 // verbs for them, and no icon menu trigger to hang them on).
 
 import * as React from "react";
-import { View, Text, Pressable } from "./host";
+import { View, Text, Pressable, Image } from "./host";
 import { ContextMenu } from "../../rn/renderer/context-menu";
 import type {
   ContextMenuEvent,
@@ -63,6 +62,13 @@ import {
   useReorderDrag,
 } from "../../rn/renderer/icon-drag";
 import { applyOrder, DESKTOP_ORDER_PATH, readOrder, writeOrder } from "./order-store";
+import {
+  fileIconPath,
+  fileIconWidth,
+  specialFolderFor,
+  type FileIconAccent,
+  type SpecialFolder,
+} from "./icons";
 import {
   subscribeDragDrop,
   subscribeSurfaceSize,
@@ -106,9 +112,11 @@ export type DesktopTileKind =
   "folder" | "image" | "video" | "audio" | "code" | "document" | "archive" | "file";
 
 export interface DesktopTile {
-  /** Tile background: the type's brand color (gradient mid-point). */
+  /** The type's brand color — the monogram fallback under the icon. */
   readonly tileColor: string;
   readonly kind: DesktopTileKind;
+  /** Standard-folder emblem, for directories named like one. */
+  readonly special: SpecialFolder | null;
 }
 
 const TILE_COLORS: Readonly<Record<DesktopTileKind, string>> = {
@@ -135,13 +143,61 @@ function tileKindFor(name: string, kind: "file" | "directory"): DesktopTileKind 
   return "file";
 }
 
-/** Direction-C tile (kind + tile color) for a desktop entry. */
+/** Yaru icon (kind + emblem) for a desktop entry; the tile color
+    survives as the monogram fallback under the staged PNG. */
 export function desktopTileForEntry(
   name: string,
   kind: "file" | "directory",
 ): DesktopTile {
   const tileKind = tileKindFor(name, kind);
-  return { tileColor: TILE_COLORS[tileKind], kind: tileKind };
+  return {
+    tileColor: TILE_COLORS[tileKind],
+    kind: tileKind,
+    special: kind === "directory" ? specialFolderFor(name) : null,
+  };
+}
+
+/** Yaru file/folder icon (M=48): the staged PNG over the first-letter
+    monogram — a missing file draws nothing, so the monogram shows
+    (the Dock's contract). Folders and files share the height. */
+function DesktopFileIcon(props: {
+  entry: DesktopEntry;
+  accent: FileIconAccent;
+}): React.ReactElement {
+  const tile = desktopTileForEntry(props.entry.name, props.entry.kind);
+  const height = 48;
+  const width = fileIconWidth(tile.kind, height);
+  return (
+    <View
+      style={{
+        width,
+        height,
+        justifyContent: "center",
+        alignItems: "center",
+      }}
+    >
+      <Text
+        style={{
+          fontSize: 24,
+          fontWeight: "bold",
+          color: "#ffffff",
+          textAlign: "center",
+        }}
+      >
+        {props.entry.name.slice(0, 1).toUpperCase()}
+      </Text>
+      <Image
+        source={fileIconPath(tile.kind, props.accent, "dark", tile.special)}
+        style={{
+          position: "absolute",
+          left: 0,
+          top: 0,
+          width,
+          height,
+        }}
+      />
+    </View>
+  );
 }
 
 export interface DesktopEntry {
@@ -234,6 +290,8 @@ function unusedName(taken: Set<string>, base: string, suffix: string): string {
 
 export interface DesktopIconsProps {
   onLaunch(appId: string): void;
+  /** The user's accent (Settings → Appearance), read by the shell. */
+  accent: FileIconAccent;
 }
 
 export function DesktopIcons(props: DesktopIconsProps): React.ReactElement {
@@ -453,7 +511,6 @@ export function DesktopIcons(props: DesktopIconsProps): React.ReactElement {
         const column = index % columns;
         const x = ICON_LEFT + column * (ITEM_WIDTH + HORIZONTAL_GAP);
         const y = iconTop + row * (ITEM_HEIGHT + VERTICAL_GAP);
-        const tile = desktopTileForEntry(entry.name, entry.kind);
         const isSelected = selection.selected.includes(entry.name);
         // The dragged icon's cell, held open mid-drag.
         if (liveIndex !== null && index === liveIndex) return null;
@@ -480,27 +537,7 @@ export function DesktopIcons(props: DesktopIconsProps): React.ReactElement {
               backgroundColor: isSelected ? "#FFFFFF29" : "#00000000",
             }}
           >
-            <View
-              style={{
-                width: 48,
-                height: 48,
-                backgroundColor: tile.tileColor,
-                borderRadius: 8,
-                justifyContent: "center",
-                alignItems: "center",
-              }}
-            >
-              <Text
-                style={{
-                  fontSize: 24,
-                  fontWeight: "bold",
-                  color: "#ffffff",
-                  textAlign: "center",
-                }}
-              >
-                {entry.name.slice(0, 1).toUpperCase()}
-              </Text>
-            </View>
+            <DesktopFileIcon entry={entry} accent={props.accent} />
             <Text
               style={{
                 fontSize: 12,
@@ -557,7 +594,6 @@ export function DesktopIcons(props: DesktopIconsProps): React.ReactElement {
         ? (() => {
             const dragged = ordered.find((e) => e.name === pressedNameRef.current);
             if (!dragged) return null;
-            const tile = desktopTileForEntry(dragged.name, dragged.kind);
             return (
               <View
                 style={{
@@ -571,27 +607,7 @@ export function DesktopIcons(props: DesktopIconsProps): React.ReactElement {
                   paddingTop: 8,
                 }}
               >
-                <View
-                  style={{
-                    width: 48,
-                    height: 48,
-                    backgroundColor: tile.tileColor,
-                    borderRadius: 8,
-                    justifyContent: "center",
-                    alignItems: "center",
-                  }}
-                >
-                  <Text
-                    style={{
-                      fontSize: 24,
-                      fontWeight: "bold",
-                      color: "#ffffff",
-                      textAlign: "center",
-                    }}
-                  >
-                    {dragged.name.slice(0, 1).toUpperCase()}
-                  </Text>
-                </View>
+                <DesktopFileIcon entry={dragged} accent={props.accent} />
                 <Text
                   style={{
                     fontSize: 12,

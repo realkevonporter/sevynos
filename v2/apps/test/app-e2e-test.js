@@ -993,13 +993,17 @@ check("settings: channel switch applies and logs", () => {
   // Timezone, Apply, echo-ai, plan-ai, key input, Save key, Clear key,
   // God toggle, login server, auth key, Join, Agent toggle, Forget,
   // Shut Down, Restart, Default, Solid, Cosmic, Minimal, macOS,
-  // macOS Light, Frost]: Stable -> Sync Now -> Timezone -> Apply -> echo-ai
+  // macOS Light, Frost, neutral, violet, coral, teal, rose, sky] — 35:
+  // the accent swatches always render (after the wallpaper swatches,
+  // which only show for the solid style), so they join the order here
+  // too. Stable -> Sync Now -> Timezone -> Apply -> echo-ai
   // -> plan-ai -> key input -> Save key -> Clear key -> God toggle ->
   // login server -> auth key -> Join -> Agent toggle -> Forget ->
   // Shut Down -> Restart -> Default -> Solid -> Cosmic -> Minimal ->
-  // macOS -> macOS Light -> Frost -> — -> ▢ -> X -> Scan -> Nightly. Stable
-  // is 6th, Nightly 5th, so 28 Tabs wrap back to Nightly.
-  pressTab(28);
+  // macOS -> macOS Light -> Frost -> neutral -> violet -> coral ->
+  // teal -> rose -> sky -> — -> ▢ -> X -> Scan -> Nightly. Stable
+  // is 6th, Nightly 5th, so 34 Tabs wrap back to Nightly.
+  pressTab(34);
   pressEnter();
   assert.ok(Sevyn._logs.includes("SETTINGS channel=nightly"), "channel switched back");
   // Nightly -> Stable -> Sync Now -> Timezone -> Apply -> echo-ai ->
@@ -1129,7 +1133,10 @@ check("settings: wallpaper style + color apply and log", () => {
   // Timezone, Apply, echo-ai, plan-ai, key input, Save key, Clear key,
   // God toggle, login server, auth key, Join, Agent toggle, Forget,
   // Shut Down, Restart, Default, Solid, Cosmic, Minimal, macOS,
-  // macOS Light]: Default is the 23rd focusable.
+  // macOS Light, Frost, neutral, violet, coral, teal, rose, sky]:
+  // Default is the 23rd focusable. (The accent swatches always
+  // render; the wallpaper colour swatches join only once solid is
+  // picked, after Frost and before the accent swatches.)
   pressTab(23);
   pressEnter();
   assert.ok(

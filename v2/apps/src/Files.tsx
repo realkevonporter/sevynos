@@ -60,8 +60,15 @@ import type {
   PressEvent,
   ScrollViewInstance,
 } from "../../rn/renderer/sevyn-renderer";
-import { runCli } from "./cli";
-import { appIconTitlePath, symbolPath } from "./icons";
+import { runCli, parseField } from "./cli";
+import {
+  appIconTitlePath,
+  symbolPath,
+  fileIconPath,
+  fileIconWidth,
+  normalizeAccent,
+  type FileIconAccent,
+} from "./icons";
 import {
   applyPressSelection,
   clearSelection,
@@ -99,6 +106,12 @@ import {
 import { driveTile, fileTileForEntry, glyphForIcon } from "./file-icons";
 
 type Entry = { type: string; name: string };
+
+/** The user's accent (Settings → Appearance), violet default. */
+function readAccent(): FileIconAccent {
+  const { out } = runCli("sevyn settings get accent");
+  return normalizeAccent(parseField(out, "accent"));
+}
 
 function listDir(path: string): { entries: Entry[]; error: string | null } {
   const { code, out } = runCli("sevyn files list " + path);
@@ -207,6 +220,9 @@ function indicesInListRect(
 
 export function Files(): React.ReactElement {
   const [path, setPath] = React.useState("/data");
+  // Accent (folder/file icon colour): re-read on every render, so a
+  // choice picked in Settings applies on the next navigation.
+  const accent = readAccent();
   const [entries, setEntries] = React.useState<Entry[]>(() => {
     const r = listDir("/data");
     if (!r.error) Sevyn.log("FILES listed /data (" + r.entries.length + ")");
@@ -890,6 +906,11 @@ export function Files(): React.ReactElement {
           {entries.map((e) => {
             const tile = fileTileForEntry(e.name, e.type === "d" ? "directory" : "file");
             const isSelected = selection.selected.includes(e.name);
+            // Yaru icon (24px): the staged PNG over the type glyph —
+            // a missing file draws nothing, so the glyph shows (the
+            // Dock's contract). Folders and files share the height.
+            const iconHeight = 24;
+            const iconWidth = fileIconWidth(tile.kind, iconHeight);
             return (
               <Pressable
                 key={e.name}
@@ -918,18 +939,26 @@ export function Files(): React.ReactElement {
                 <View style={{ flexDirection: "row", alignItems: "center" }}>
                   <View
                     style={{
-                      width: 24,
-                      height: 24,
-                      borderRadius: 6,
-                      backgroundColor: tile.tileColor,
+                      width: iconWidth,
+                      height: iconHeight,
                       justifyContent: "center",
                       alignItems: "center",
                       marginRight: 8,
                     }}
                   >
-                    <Text style={{ fontSize: 14, color: "#ffffff" }}>
+                    <Text style={{ fontSize: 14, color: tile.tileColor }}>
                       {glyphForIcon(tile.icon)}
                     </Text>
+                    <Image
+                      source={fileIconPath(tile.kind, accent, "light", tile.special)}
+                      style={{
+                        position: "absolute",
+                        left: 0,
+                        top: 0,
+                        width: iconWidth,
+                        height: iconHeight,
+                      }}
+                    />
                   </View>
                   <Text
                     style={{
