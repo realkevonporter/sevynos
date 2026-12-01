@@ -322,6 +322,18 @@ APPS_DIR="$ROOT/apps"
 if [ ! -d "$APPS_DIR/node_modules" ]; then
   (cd "$APPS_DIR" && npm ci --no-audit --no-fund)
 fi
+
+# --- App build toolchain deps (B0/W4: the Metro test bundle) --------------
+# The test-bundles block below builds the Metro tictactoe bundle from
+# v2/app-build/node_modules (Metro + the RN runtime deps), so install
+# it here — this script previously had no npm ci block for
+# v2/app-build (its test toolchain symlinked v2/apps/node_modules,
+# which has no Metro). Same block as build-genesis-image.sh — the two
+# image scripts are forks; keep them in parity.
+APP_BUILD_DIR="$ROOT/app-build"
+if [ ! -d "$APP_BUILD_DIR/node_modules" ]; then
+  (cd "$APP_BUILD_DIR" && npm ci --no-audit --no-fund)
+fi
 (cd "$APPS_DIR" && node build-app.mjs --hermesc "$PREFIX/bin/hermesc" --out "$BUILD_TMP/app-dist")
 (cd "$APPS_DIR" && node build-app.mjs --entry crash --hermesc "$PREFIX/bin/hermesc" --out "$BUILD_TMP/app-dist")
 (cd "$APPS_DIR" && node build-app.mjs --entry terminal --hermesc "$PREFIX/bin/hermesc" --out "$BUILD_TMP/app-dist")
@@ -356,14 +368,36 @@ python3 "$APPS_DIR/make-bundles.py" \
 # (the script is COPIED, not symlinked — Node ESM realpaths the entry
 # and a symlinked script would resolve its bare `import "esbuild"`
 # from v2/app-build/, whose node_modules this script never installs).
+# Same block as build-genesis-image.sh — the two image scripts are forks;
+# keep them in parity.
+# B0/W4: the toolchain dir holds REAL COPIES of node_modules and
+# renderer/ (not symlinks) — Metro's haste map does not crawl
+# symlinked directories, so a symlinked node_modules fails the Metro
+# build on `@babel/runtime` and a symlinked renderer/ on
+# `./renderer/sevyn-renderer.js` (both proven locally). esbuild
+# follows real dirs fine, so one assembly serves both bundlers.
+# node_modules is v2/app-build's (npm ci above): it holds Metro +
+# the RN runtime deps the vendored package imports, and the same
+# react/react-reconciler the esbuild path aliases. The Metro test
+# bundle (tictactoe-rn-metro.sevyn, same app id, distinct file) is
+# built with --bundler metro and SEVYN_RN_VENDOR pointing at the
+# vendored tree — no 37 MB vendor copy into the build tmp dir.
 RN_TOOLCHAIN="$BUILD_TMP/rn-toolchain"
-mkdir -p "$RN_TOOLCHAIN/stubs"
+mkdir -p "$RN_TOOLCHAIN/stubs" "$RN_TOOLCHAIN/rn"
 cp "$ROOT/app-build/build-user-app.mjs" "$ROOT/app-build/react-native.js" "$RN_TOOLCHAIN/"
+cp "$ROOT/app-build/build-metro.mjs" "$ROOT/app-build/metro.config.js" "$ROOT/app-build/babel.config.js" "$ROOT/app-build/env.js" "$RN_TOOLCHAIN/"
 cp "$ROOT/app-build/stubs/"*.js "$RN_TOOLCHAIN/stubs/"
-ln -s "$ROOT/apps/node_modules" "$RN_TOOLCHAIN/node_modules"
-ln -s "$ROOT/rn/renderer" "$RN_TOOLCHAIN/renderer"
-ln -s "$ROOT/apps/src/host.ts" "$RN_TOOLCHAIN/host.ts"
+cp "$ROOT/app-build/rn/"*.js "$RN_TOOLCHAIN/rn/"
+cp -a "$APP_BUILD_DIR/node_modules" "$RN_TOOLCHAIN/node_modules"
+cp -a "$ROOT/rn/renderer" "$RN_TOOLCHAIN/renderer"
+cp "$ROOT/apps/src/host.ts" "$RN_TOOLCHAIN/host.ts"
 ln -s "$PREFIX/bin/hermesc" "$RN_TOOLCHAIN/hermesc"
+node "$RN_TOOLCHAIN/build-user-app.mjs" --src "$ROOT/apps/test/rn-tictactoe" --out "$BUILD_TMP/test-bundles" --toolchain "$RN_TOOLCHAIN"
+node "$RN_TOOLCHAIN/build-user-app.mjs" --src "$ROOT/apps/test/rn-stubs" --out "$BUILD_TMP/test-bundles" --toolchain "$RN_TOOLCHAIN"
+SEVYN_RN_VENDOR="$ROOT/rn/vendor/react-native-0.88" node "$RN_TOOLCHAIN/build-user-app.mjs" --src "$ROOT/apps/test/rn-tictactoe" --out "$BUILD_TMP/test-bundles/tictactoe-rn-metro.sevyn" --toolchain "$RN_TOOLCHAIN" --bundler metro
+[ -f "$BUILD_TMP/test-bundles/tictactoe-rn.sevyn" ] || { echo "error: tictactoe-rn.sevyn not built" >&2; exit 1; }
+[ -f "$BUILD_TMP/test-bundles/rn-stubs.sevyn" ] || { echo "error: rn-stubs.sevyn not built" >&2; exit 1; }
+[ -f "$BUILD_TMP/test-bundles/tictactoe-rn-metro.sevyn" ] || { echo "error: tictactoe-rn-metro.sevyn not built" >&2; exit 1; }
 node "$RN_TOOLCHAIN/build-user-app.mjs" --src "$ROOT/apps/test/rn-tictactoe" --out "$BUILD_TMP/test-bundles" --toolchain "$RN_TOOLCHAIN"
 node "$RN_TOOLCHAIN/build-user-app.mjs" --src "$ROOT/apps/test/rn-stubs" --out "$BUILD_TMP/test-bundles" --toolchain "$RN_TOOLCHAIN"
 [ -f "$BUILD_TMP/test-bundles/tictactoe-rn.sevyn" ] || { echo "error: tictactoe-rn.sevyn not built" >&2; exit 1; }

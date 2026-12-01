@@ -1,10 +1,31 @@
 {
   "dependencies": {
+    "@babel/runtime": "^7.28.0",
+    "@react-native/asset-utils": "0.88.1",
+    "@react-native/babel-preset": "0.88.1",
+    "@react-native/metro-config": "0.88.1",
+    "@react-native/normalize-colors": "0.88.1",
+    "anser": "^1.4.9",
+    "ansi-regex": "^5.0.0",
+    "base64-js": "^1.5.1",
     "esbuild": "0.25.12",
+    "invariant": "^2.2.4",
+    "memoize-one": "^5.0.0",
+    "metro": "0.87.1",
+    "metro-runtime": "^0.87.1",
+    "nullthrows": "^1.1.1",
+    "pretty-format": "^29.7.0",
+    "promise": "^8.3.0",
     "react": "19.3.1",
-    "react-reconciler": "0.34.0"
+    "react-devtools-core": "^6.1.5",
+    "react-reconciler": "0.34.0",
+    "react-refresh": "^0.14.0",
+    "regenerator-runtime": "^0.13.2",
+    "scheduler": "0.28.0",
+    "stacktrace-parser": "^0.1.10",
+    "whatwg-fetch": "^3.0.0"
   },
-  "description": "SevynOS — on-device toolchain for building user apps into .sevyn bundles (esbuild + react + renderer; hermesc is staged separately from the Hermes 0.13.0 release)",
+  "description": "SevynOS \u2014 on-device toolchain for building user apps into .sevyn bundles (esbuild + Metro + react + renderer; hermesc is staged separately from the Hermes release). Metro mode bundles against the real react-native 0.88.1 vendored at v2/rn/vendor/react-native-0.88/ (staged on-device under the toolchain's vendor/). The react-native runtime deps below are exactly the packages the vendored JS imports (verified by grep over Libraries/ + index.js); the build-time-only ones from the vendored package.json are deliberately NOT here \u2014 @react-native/codegen, @react-native/community-cli-plugin, @react-native/gradle-plugin, flow-parser, flow-enums-runtime, hermes-compiler (hermesc is staged separately), metro-source-map, semver, tinyglobby, ws, yargs are never imported by the bundled JS, and Metro pulls what it needs transitively.",
   "name": "@sevynos/app-build",
   "private": true,
   "version": "0.1.0"

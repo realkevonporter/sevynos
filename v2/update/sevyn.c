@@ -397,9 +397,13 @@ static void print_usage(FILE *f)
             "                              screens through it, as tokrah run\n"
             "                              does for Tokrah)\n"
             "  sevyn app build <src-dir> [--out <bundle>]\n"
+            "                              [--bundler <esbuild|metro>]\n"
             "                              build an app source dir into a\n"
             "                              .sevyn bundle (manifest.json +\n"
-            "                              index.tsx + assets/)\n"
+            "                              index.tsx + assets/); --bundler\n"
+            "                              metro bundles against the real\n"
+            "                              react-native package, esbuild\n"
+            "                              (default) against the shim\n"
             "  sevyn app install <bundle>\n"
             "                              install a .sevyn bundle (hands\n"
             "                              it to appd; the loader checks\n"
@@ -8715,14 +8719,16 @@ static int cmd_net(int argc, char **argv)
 
 #define APPS_DIR "/var/lib/sevyn/apps"
 
-/* `sevyn app build <src-dir> [--out <bundle>]` builds an app source
- * dir into a .sevyn bundle: manifest.json + index.tsx (or .ts/.js) +
- * assets/. The real work lives in v2/app-build/build-user-app.mjs
- * (esbuild -> hermesc -> zip); this verb just runs it under the
- * staged node (code-server's bundled node, SEVYN_NODE override) and
- * propagates its exit code. The toolchain is staged in the image at
- * /usr/share/sevyn/app-build/; on an image without it the verb says
- * so instead of failing obscurely. */
+/* `sevyn app build <src-dir> [--out <bundle>] [--bundler <esbuild|metro>]`
+ * builds an app source dir into a .sevyn bundle: manifest.json +
+ * index.tsx (or .ts/.js) + assets/. The real work lives in
+ * v2/app-build/build-user-app.mjs (bundler -> hermesc -> zip); this
+ * verb just runs it under the staged node (code-server's bundled node,
+ * SEVYN_NODE override) and propagates its exit code. --bundler is
+ * passed through verbatim (esbuild is the script's default); an
+ * unknown bundler fails loudly in the script, not here. The toolchain
+ * is staged in the image at /usr/share/sevyn/app-build/; on an image
+ * without it the verb says so instead of failing obscurely. */
 #define APP_BUILD_NODE "/usr/share/sevyn/code-server/lib/node"
 #define APP_BUILD_SCRIPT "/usr/share/sevyn/app-build/build-user-app.mjs"
 
@@ -8732,9 +8738,12 @@ static int cmd_app_build(int argc, char **argv)
         return usage();
     const char *src = argv[3];
     const char *out = NULL;
+    const char *bundler = NULL;
     for (int i = 4; i < argc; i++) {
         if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) {
             out = argv[++i];
+        } else if (strcmp(argv[i], "--bundler") == 0 && i + 1 < argc) {
+            bundler = argv[++i];
         } else {
             return usage();
         }
@@ -8760,7 +8769,7 @@ static int cmd_app_build(int argc, char **argv)
                 script);
         return 1;
     }
-    const char *args[8];
+    const char *args[10];
     int n = 0;
     args[n++] = node;
     args[n++] = script;
@@ -8769,6 +8778,10 @@ static int cmd_app_build(int argc, char **argv)
     if (out) {
         args[n++] = "--out";
         args[n++] = out;
+    }
+    if (bundler) {
+        args[n++] = "--bundler";
+        args[n++] = bundler;
     }
     args[n] = NULL;
     pid_t pid = fork();

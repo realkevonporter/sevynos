@@ -1,12 +1,22 @@
 // SevynOS — build a user app source dir into a .sevyn bundle.
 //
-// The missing step between "write an app" and "run an app": esbuild
-// bundles the entry (TSX/JS + react + the Sevyn renderer) into one IIFE
+// The missing step between "write an app" and "run an app": a bundler
+// turns the entry (TSX/JS + react + the Sevyn renderer) into one JS
 // file, hermesc compiles it to Hermes bytecode, and the script writes
 // the .sevyn zip (manifest.json + app.hbc + assets/) the loader
 // installs. Mirrors v2/apps/build-app.mjs (same esbuild options, same
 // Hermes-safe __copyProps rewrite, same hermesc invocation) with a user
 // entry instead of the stock entries.
+//
+// Two bundlers (B0/W4 — `--bundler`, default esbuild):
+//   esbuild — the Phase 1 bridge path: bundles against the v1 RN shim
+//     (react-native.js next to this script). Fast, and the fallback
+//     while the real package is not staged.
+//   metro — the real React Native 0.88 path: Metro (with the RN babel
+//     preset) bundles the entry against the vendored react-native
+//     package, host components resolving to the shim's implementations
+//     via the rn/ adapters (see metro.config.js). The entry is written
+//     the way any React Native developer writes it.
 //
 // Input — a source dir with:
 //   manifest.json  {id, name, version, color, glyph,
@@ -35,6 +45,7 @@
 // Usage:
 //   node build-user-app.mjs --src <dir> [--out <bundle.sevyn>]
 //                           [--toolchain <dir>] [--hermesc <path>]
+//                           [--bundler <esbuild|metro>]
 //   --out may also name an existing directory: the bundle is written
 //   inside it as <id>.sevyn.
 //   --toolchain: dir holding hermesc + node_modules/ (esbuild, react,
@@ -44,6 +55,13 @@
 //     The P1-B stub set lives in stubs/ next to the script; a missing
 //     stub file fails the build loudly here instead of at app load.
 //     --hermesc overrides the hermesc path (also SEVYN_HERMESC).
+//   --bundler (also SEVYN_BUNDLER, default esbuild): esbuild bundles
+//     against the shim; metro bundles against the vendored real
+//     react-native via build-metro.mjs (same directory) and needs the
+//     vendor tree — <toolchain>/vendor/react-native-0.88, or
+//     SEVYN_RN_VENDOR, or <toolchain>/../rn/vendor/react-native-0.88
+//     (same order as metro.config.js resolveVendor, which is the
+//     source of truth).
 //
 // Exit 0 on success (prints the output path + id + version). Any
 // failure exits 1 with a clear "build: ..." error line.
@@ -300,59 +318,137 @@ for (const [label, p] of [
     fail(`toolchain incomplete: ${label} not found at ${p} (pass --toolchain <dir>)`);
 }
 
+const bundler = getArg("--bundler", process.env.SEVYN_BUNDLER || "esbuild");
+if (bundler !== "esbuild" && bundler !== "metro")
+  fail(`--bundler must be esbuild or metro (got '${bundler}')`);
+
 const tmpDir = mkdtempSync(join(tmpdir(), "sevyn-app-build-"));
 const jsOut = join(tmpDir, "app.js");
 const hbcOut = join(tmpDir, "app.hbc");
 
-await build({
-  entryPoints: [join(srcAbs, entryName)],
-  bundle: true,
-  alias: {
-    react: join(nodeModules, "react"),
-    "react-reconciler": join(nodeModules, "react-reconciler"),
-    // Phase 1 bridge (Shape B): the RN shim, staged in the toolchain
-    // next to this script — `from 'react-native'` resolves to it.
-    "react-native": join(toolchain, "react-native.js"),
-    // P1-B stub set: file copies of the Tokrah stubs, staged in
-    // stubs/ next to this script — `from 'react-native-reanimated'`
-    // (and the rest) resolves to the inert stub, never throws at
-    // load, and fails loudly above if a stub file is missing.
-    "react-native-reanimated": join(toolchain, "stubs", "stub-reanimated.js"),
-    "react-native-gesture-handler": join(toolchain, "stubs", "stub-gesture-handler.js"),
-    "react-native-safe-area-context": join(toolchain, "stubs", "stub-safe-area.js"),
-    "react-native-screens": join(toolchain, "stubs", "stub-screens.js"),
-    "@expo/vector-icons": join(toolchain, "stubs", "stub-vector-icons.js"),
-    "sevyn-renderer": join(rendererDir, "sevyn-renderer.js"),
-    "sevyn-host": hostModule,
-  },
-  nodePaths: [nodeModules],
-  format: "iife",
-  platform: "neutral",
-  target: "es2019",
-  jsx: "automatic",
-  define: { "process.env.NODE_ENV": '"production"' },
-  outfile: jsOut,
-  logLevel: "warning",
-});
-
-// Hermes-safe CJS interop (same rewrite as the stock builds): esbuild's
-// __copyProps defines each copied export as a GETTER closing over the
-// loop variable; Hermes 0.13.0 shares that binding across iterations,
-// so every getter reads the LAST export. Read the value EAGERLY as a
-// data property instead. Unlike the stock builds the helper count
-// varies with the entry's imports, so rewrite ALL occurrences and fail
-// loudly if the needle survives (esbuild helper changed).
-{
-  const src = readFileSync(jsOut, "utf8");
-  const needle = "get: () => from[key]";
-  const hits = src.split(needle).length - 1;
-  if (hits > 0) {
-    writeFileSync(jsOut, src.split(needle).join("value: from[key]"));
-    console.log(`rewrote ${hits} __copyProps getter(s) (Hermes-safe)`);
+if (bundler === "metro") {
+  // Metro mode needs the Metro driver + config + the real-package
+  // substitutions staged in the toolchain, on top of the shared
+  // checks above (hermesc, node_modules, renderer, host, shim,
+  // P1-B stubs — the Metro bundle still loads the shim through the
+  // rn/ adapters, and still compiles with hermesc).
+  const metroFiles = [
+    ["Metro driver", join(toolchain, "build-metro.mjs")],
+    ["Metro config", join(toolchain, "metro.config.js")],
+    ["Metro babel config", join(toolchain, "babel.config.js")],
+    ["Metro pre-module", join(toolchain, "env.js")],
+    ["empty stub", join(toolchain, "stubs", "stub-empty.js")],
+    [
+      "turbo-module-registry stub",
+      join(toolchain, "stubs", "stub-turbo-module-registry.js"),
+    ],
+    ["renderer-proxy stub", join(toolchain, "stubs", "stub-renderer-proxy.js")],
+    ["native-module stub", join(toolchain, "stubs", "stub-native-module.js")],
+    ["View adapter", join(toolchain, "rn", "view.js")],
+    ["Text adapter", join(toolchain, "rn", "text.js")],
+    ["Image adapter", join(toolchain, "rn", "image.js")],
+    ["Pressable adapter", join(toolchain, "rn", "pressable.js")],
+    ["ScrollView adapter", join(toolchain, "rn", "scrollview.js")],
+    ["TextInput adapter", join(toolchain, "rn", "textinput.js")],
+    ["SafeAreaView adapter", join(toolchain, "rn", "safe-area-view.js")],
+    ["Button adapter", join(toolchain, "rn", "button.js")],
+    ["FlatList adapter", join(toolchain, "rn", "flat-list.js")],
+    ["SectionList adapter", join(toolchain, "rn", "section-list.js")],
+    ["VirtualizedList adapter", join(toolchain, "rn", "virtualized-list.js")],
+    ["Modal adapter", join(toolchain, "rn", "modal.js")],
+  ];
+  for (const [label, p] of metroFiles) {
+    if (!existsSync(p))
+      fail(
+        `toolchain incomplete for --bundler metro: ${label} not found at ${p} (pass --toolchain <dir>)`,
+      );
   }
-  const after = readFileSync(jsOut, "utf8");
-  if (after.includes(needle))
-    fail("__copyProps rewrite did not apply; esbuild helper changed");
+  // Vendor tree, same order as metro.config.js resolveVendor (which
+  // is the source of truth — this is only the early, clear error).
+  const vendorCandidates = [
+    process.env.SEVYN_RN_VENDOR || "",
+    join(toolchain, "vendor", "react-native-0.88"),
+    join(toolchain, "..", "rn", "vendor", "react-native-0.88"),
+  ].filter(Boolean);
+  const vendorFound = vendorCandidates.some(
+    (c) => existsSync(c) && existsSync(join(c, "package.json")),
+  );
+  if (!vendorFound)
+    fail(
+      "toolchain incomplete for --bundler metro: no react-native vendor tree " +
+        "(looked for SEVYN_RN_VENDOR, <toolchain>/vendor/react-native-0.88, " +
+        "<toolchain>/../rn/vendor/react-native-0.88)",
+    );
+  // Metro's own driver: bundles the entry against the vendored real
+  // package into jsOut. Its stdout stays visible (Metro progress +
+  // errors); a non-zero exit fails here with a clear line.
+  const r = spawnSync(
+    process.execPath,
+    [
+      join(toolchain, "build-metro.mjs"),
+      "--src",
+      srcAbs,
+      "--out",
+      jsOut,
+      "--toolchain",
+      toolchain,
+    ],
+    { stdio: "inherit" },
+  );
+  if (r.status !== 0) fail(`Metro bundling failed (exit ${r.status})`);
+} else {
+  await build({
+    entryPoints: [join(srcAbs, entryName)],
+    bundle: true,
+    alias: {
+      react: join(nodeModules, "react"),
+      "react-reconciler": join(nodeModules, "react-reconciler"),
+      // Phase 1 bridge (Shape B): the RN shim, staged in the toolchain
+      // next to this script — `from 'react-native'` resolves to it.
+      "react-native": join(toolchain, "react-native.js"),
+      // P1-B stub set: file copies of the Tokrah stubs, staged in
+      // stubs/ next to this script — `from 'react-native-reanimated'`
+      // (and the rest) resolves to the inert stub, never throws at
+      // load, and fails loudly above if a stub file is missing.
+      "react-native-reanimated": join(toolchain, "stubs", "stub-reanimated.js"),
+      "react-native-gesture-handler": join(toolchain, "stubs", "stub-gesture-handler.js"),
+      "react-native-safe-area-context": join(toolchain, "stubs", "stub-safe-area.js"),
+      "react-native-screens": join(toolchain, "stubs", "stub-screens.js"),
+      "@expo/vector-icons": join(toolchain, "stubs", "stub-vector-icons.js"),
+      "sevyn-renderer": join(rendererDir, "sevyn-renderer.js"),
+      "sevyn-host": hostModule,
+    },
+    nodePaths: [nodeModules],
+    format: "iife",
+    platform: "neutral",
+    target: "es2019",
+    jsx: "automatic",
+    define: { "process.env.NODE_ENV": '"production"' },
+    outfile: jsOut,
+    logLevel: "warning",
+  });
+
+  // Hermes-safe CJS interop (same rewrite as the stock builds):
+  // esbuild's __copyProps defines each copied export as a GETTER
+  // closing over the loop variable; Hermes 0.13.0 shares that binding
+  // across iterations, so every getter reads the LAST export. Read
+  // the value EAGERLY as a data property instead. Unlike the stock
+  // builds the helper count varies with the entry's imports, so
+  // rewrite ALL occurrences and fail loudly if the needle survives
+  // (esbuild helper changed). Metro mode skips this: Metro emits no
+  // esbuild __copyProps helper.
+  {
+    const src = readFileSync(jsOut, "utf8");
+    const needle = "get: () => from[key]";
+    const hits = src.split(needle).length - 1;
+    if (hits > 0) {
+      writeFileSync(jsOut, src.split(needle).join("value: from[key]"));
+      console.log(`rewrote ${hits} __copyProps getter(s) (Hermes-safe)`);
+    }
+    const after = readFileSync(jsOut, "utf8");
+    if (after.includes(needle))
+      fail("__copyProps rewrite did not apply; esbuild helper changed");
+  }
 }
 
 // hermesc warns about undeclared globals (window, process, Sevyn, …)

@@ -2173,6 +2173,66 @@ async function main() {
     check("rn: Button tap counts (taps 1)", false, "no Tap me button");
   }
 
+  // B0/W4: the Metro-built Tic Tac Toe — the same source, bundled by
+  // Metro against the vendored real react-native 0.88 package
+  // (tictactoe-rn-metro.sevyn, staged into test-bundles/ at
+  // image-build time). Same app id as the esbuild bundle, so the
+  // install replaces it (the loader installs-or-replaces, atomically);
+  // the headless run below therefore executes the Metro bundle.
+  // Mount + one tap is the CI gate for the Metro path — the host can
+  // run what Metro builds.
+  const rnMetroInstall = await termCmd(
+    b,
+    "app install /usr/share/sevyn/test-bundles/tictactoe-rn-metro.sevyn",
+  );
+  check("rn: install Metro tictactoe-rn test bundle", !!rnMetroInstall);
+  const rnMetroOps = await appRun(
+    "tictactoe-rn",
+    "--name Tictactoe --color #5B5BD6 --glyph X",
+  );
+  const rnMetroTexts = opsTexts(rnMetroOps);
+  check(
+    "rn: Metro Tic Tac Toe (RN) mounts from real react-native",
+    !!rnMetroOps &&
+      rnMetroTexts.includes("Tic Tac Toe") &&
+      rnMetroTexts.includes("X's turn"),
+    rnMetroOps ? `${rnMetroTexts.length} texts` : "no ops",
+  );
+  // One tap: same board geometry as the esbuild case (the 9 cells
+  // are the h=96 pressables); tap the top-left cell and the mark +
+  // the turn change must show on the final screen.
+  const rnMetroCells = (rnMetroOps?.press || [])
+    .filter((p) => p.h >= 90 && p.h <= 102)
+    .sort((a, b) => a.y - b.y || a.x - b.x);
+  check(
+    "rn: Metro Tic Tac Toe board has 9 tappable cells",
+    rnMetroCells.length === 9,
+    `${rnMetroCells.length} cell pressables`,
+  );
+  if (rnMetroCells.length === 9) {
+    const cell = rnMetroCells[0];
+    await termCmd(
+      b,
+      `files write /tmp/m9-in-tictactoe-metro.txt 1000 tap ${Math.round(cell.x + cell.w / 2)} ${Math.round(cell.y + cell.h / 2)}`,
+    );
+    const rnMetroAfter = await appRun(
+      "tictactoe-rn",
+      "--name Tictactoe --color #5B5BD6 --glyph X --input /tmp/m9-in-tictactoe-metro.txt",
+      10,
+      true,
+    );
+    const rnMetroAfterTexts = opsTexts(rnMetroAfter);
+    check(
+      "rn: Metro Tic Tac Toe tap marks X and passes the turn",
+      !!rnMetroAfter &&
+        rnMetroAfterTexts.includes("X") &&
+        rnMetroAfterTexts.includes("O's turn"),
+      rnMetroAfter ? `${rnMetroAfterTexts.length} texts` : "no ops",
+    );
+  } else {
+    check("rn: Metro Tic Tac Toe tap marks X and passes the turn", false, "no cells");
+  }
+
   // M9: move + resize, windowed, via QMP drags. The calculator
   // window's header is #8b5cf6; its box is found from the pixels,
   // dragged, and found again. (The headless probes above prove the
