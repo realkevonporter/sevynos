@@ -4,9 +4,12 @@
 // list <path>` through the host's Sevyn.exec bridge (cli.exec
 // permission). Directories are pressables — tap to select, tap a
 // selected directory again (or Tab + Enter on it) to navigate in;
-// ".." goes up. The app logs FILES listed <path> (<n>) after every
-// successful listing, which is what the harness asserts on. Files are
-// shown, not opened — opening is a later milestone.
+// ".." goes up. Files open the same way: tap a selected file again
+// (or Tab + Enter on it) to open it in the app for its extension
+// (see file-associations.ts); a type with no app says so on the
+// status line instead of guessing. The app logs FILES listed <path>
+// (<n>) after every successful listing, which is what the harness
+// asserts on.
 //
 // Right-click (gap unit 10, audit #13) opens the unit-9 context
 // menu on the hit row — Cut / Copy / Paste / Delete, the toolbar's
@@ -15,7 +18,7 @@
 // file clipboard. Right-click on empty list space offers Paste
 // alone when the clipboard holds an item, and nothing when it
 // doesn't. A right-click never fires the row's onPress, so it never
-// selects-again-to-open a directory. No Open / Rename / Trash —
+// selects-again-to-open a directory or a file. No Rename / Trash —
 // those are later gap units.
 //
 // Multi-select (gap unit 13, audit #22): plain click selects one
@@ -104,6 +107,7 @@ import {
   type Volume,
 } from "./volumes";
 import { driveTile, fileTileForEntry, glyphForIcon } from "./file-icons";
+import { appForPath, extensionOf } from "./file-associations";
 
 type Entry = { type: string; name: string };
 
@@ -294,12 +298,36 @@ export function Files(): React.ReactElement {
     return es.map((e) => e.name);
   }
 
+  // Open a file in the app for its extension (file-associations.ts):
+  // launch the app with the file, so it opens there. A type with no
+  // app says so on the status line; a launch that fails says so in
+  // the error line.
+  function openFileEntry(e: Entry): void {
+    const fullPath = joinPath(path, e.name);
+    const appId = appForPath(fullPath);
+    if (appId === null) {
+      const ext = extensionOf(fullPath);
+      setStatus(
+        ext === ""
+          ? "No app can open " + e.name + "."
+          : "No app can open ." + ext + " files.",
+      );
+      return;
+    }
+    if (Sevyn.launchApp(appId, fullPath)) {
+      Sevyn.log("FILES open " + fullPath + " in " + appId);
+      return;
+    }
+    setError("Could not open " + e.name + " in " + appId + ".");
+  }
+
   // Plain click selects one item; Ctrl/Cmd-click toggles it (the
   // anchor moves to it); Shift-click adds the range from the anchor.
   // The select-again-to-open rule is unchanged for the single case:
-  // a plain click on the SOLE selected directory navigates into it.
-  // A plain click on a directory that is one of several selected
-  // only collapses the selection to it — otherwise a multi-selection
+  // a plain click on the SOLE selected entry opens it — a directory
+  // navigates in, a file opens in the app for its extension.
+  // A plain click on an entry that is one of several selected only
+  // collapses the selection to it — otherwise a multi-selection
   // could never be collapsed by clicking one of its members.
   function pressEntry(e: Entry, ev?: PressEvent): void {
     const index = entries.findIndex((entry) => entry.name === e.name);
@@ -312,10 +340,13 @@ export function Files(): React.ReactElement {
       !modifiers.ctrlKey &&
       !modifiers.metaKey &&
       selection.selected.length === 1 &&
-      selection.selected[0] === e.name &&
-      e.type === "d"
+      selection.selected[0] === e.name
     ) {
-      navigate(joinPath(path, e.name));
+      if (e.type === "d") {
+        navigate(joinPath(path, e.name));
+      } else {
+        openFileEntry(e);
+      }
       return;
     }
     const next = applyPressSelection(namesOf(entries), selection, index, modifiers);

@@ -27,6 +27,7 @@ import {
   getAppsSnapshot,
 } from "../../rn/renderer/sevyn-renderer";
 import { runCli } from "./cli";
+import { getOpenFile, subscribeOpenFile } from "./open-file";
 import {
   appIconHeroPath,
   appIconLargePath,
@@ -454,6 +455,26 @@ function listNotes(): string[] {
   return names;
 }
 
+/** The file name of a path ("/data/notes/Note 1" -> "Note 1"). */
+function baseName(path: string): string {
+  const i = path.lastIndexOf("/");
+  return i >= 0 ? path.slice(i + 1) : path;
+}
+
+/** The parent directory of a path ("/data/notes/Note 1" -> "/data/notes"). */
+function parentDir(path: string): string {
+  const i = path.lastIndexOf("/");
+  return i > 0 ? path.slice(0, i) : "/";
+}
+
+/**
+ * Double-quote a path for a `sevyn files` command line, so a name
+ * with a space stays one argument (the host's exec honours quotes).
+ */
+function quotePath(path: string): string {
+  return '"' + path.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
+}
+
 // Find in note (gap unit 5, audit #6): all case-insensitive,
 // non-overlapping occurrences of the query, in order. An empty query
 // has no matches — the caller clears the match instead.
@@ -472,9 +493,23 @@ function findMatches(text: string, query: string): Array<{ start: number; end: n
 
 function Notes(): React.ReactElement {
   const [names, setNames] = React.useState<string[]>(() => listNotes());
+  // The open file, as a FULL path ("/data/notes/Note 1" for a note
+  // from the list, or any path Files opened — a .txt from anywhere
+  // keeps its location, and save writes back to it).
   const [open, setOpen] = React.useState<string | null>(null);
   const [body, setBody] = React.useState<string>("");
   const [saved, setSaved] = React.useState<string>("");
+
+  // Open-with: a file launched from Files (Sevyn.openFile at
+  // launch, or an EVENT OPEN while already running) opens here.
+  // openPath is a hoisted function declaration, so the mount effect
+  // below may reference it before its definition in the source.
+  React.useEffect(() => {
+    const initial = getOpenFile();
+    if (initial !== null) openPath(initial);
+    subscribeOpenFile((p) => openPath(p));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // --- Find in note (gap unit 5, audit #6). -------------------------
   // Ctrl+F (or the Find button) opens the bar; typing selects the
@@ -554,30 +589,37 @@ function Notes(): React.ReactElement {
     }
   }
 
-  function openNote(name: string): void {
-    const { code, out } = runCli("sevyn files cat /data/notes/" + name);
+  // Open a file by full path — a note from the list, or a text file
+  // Files opened from anywhere. Save writes back to this path.
+  function openPath(path: string): void {
+    const { code, out } = runCli("sevyn files cat " + quotePath(path));
     resetFind();
-    setOpen(name);
+    setOpen(path);
     setBody(code === 0 ? out : "");
     setSaved("");
   }
 
+  function openNote(name: string): void {
+    openPath("/data/notes/" + name);
+  }
+
   function newNote(): void {
-    const name = "Note " + (names.length + 1);
+    const path = "/data/notes/Note " + (names.length + 1);
     resetFind();
-    setOpen(name);
+    setOpen(path);
     setBody("");
     setSaved("");
   }
 
   function saveNote(): void {
     if (!open) return;
-    runCli("sevyn files mkdir /data/notes");
+    // The open file may live anywhere (a .txt from Files), so make
+    // its parent directory, not just /data/notes.
+    runCli("sevyn files mkdir " + quotePath(parentDir(open)));
     // `files write` joins its arguments with spaces; quote the
     // path so a name with a space stays one argument. Long notes
     // hit the host's 64-token CLI cap — v1 keeps notes short.
-    const quoted = '"' + open.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
-    const { code } = runCli("sevyn files write /data/notes/" + quoted + " " + body);
+    const { code } = runCli("sevyn files write " + quotePath(open) + " " + body);
     if (code !== 0) {
       setSaved("Could not save.");
       return;
@@ -632,7 +674,7 @@ function Notes(): React.ReactElement {
             <Text style={{ fontSize: 15, color: "#111827" }}>{"< Notes"}</Text>
           </Pressable>
           <Text style={{ fontSize: 16, fontWeight: "bold", color: "#111827", flex: 1 }}>
-            {open}
+            {baseName(open)}
           </Text>
           <Pressable
             onPress={openFind}
@@ -904,6 +946,45 @@ function countPhotos(): number {
   return n;
 }
 
+// --- Photos: the image an open-with delivery named, or the honest
+// empty state. The host Image loads a PNG from any path, so a .png
+// opened from Files displays here. JPEGs open in the Browser (the
+// host has no JPEG decoder yet), so this viewer only ever receives
+// PNGs through the association. The image fills the window — images
+// have no intrinsic size in the renderer, so aspect is not
+// preserved (a follow-up needs an image-size API).
+function PhotosViewer(): React.ReactElement {
+  const [open, setOpen] = React.useState<string | null>(() => getOpenFile());
+  React.useEffect(() => {
+    subscribeOpenFile((p) => setOpen(p));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  if (open === null) {
+    const n = countPhotos();
+    return (
+      <EmptyState
+        glyph={Sevyn.appGlyph}
+        color={Sevyn.appColor}
+        title={n === 0 ? "No photos yet" : n + (n === 1 ? " photo" : " photos")}
+        body={
+          n === 0
+            ? "Photos saved on this device will appear here."
+            : "Photos found on this device."
+        }
+      />
+    );
+  }
+  return (
+    <Image
+      source={open}
+      style={{
+        width: Sevyn.width,
+        height: Sevyn.height - tokens.window.titleBarHeight,
+      }}
+    />
+  );
+}
+
 export function App(): React.ReactElement {
   const permitted = Sevyn.hasPermission("status.read");
   const status = React.useSyncExternalStore(subscribeStatus, getStatusSnapshot);
@@ -924,19 +1005,7 @@ export function App(): React.ReactElement {
   } else if (id === "store") {
     body = <Store />;
   } else if (id === "photos") {
-    const n = countPhotos();
-    body = (
-      <EmptyState
-        glyph={Sevyn.appGlyph}
-        color={color}
-        title={n === 0 ? "No photos yet" : n + (n === 1 ? " photo" : " photos")}
-        body={
-          n === 0
-            ? "Photos saved on this device will appear here."
-            : "Photos found on this device."
-        }
-      />
-    );
+    body = <PhotosViewer />;
   } else if (id === "messages") {
     body = (
       <EmptyState

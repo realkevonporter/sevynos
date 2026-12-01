@@ -54,7 +54,12 @@
 //   Sevyn.onAppEvent(line) line = "EVENT LAUNCHED files" — appd push.
 //   Sevyn.listApps()     -> [{id, name, version, color, glyph,
 //                          system, protected, permissions}] — appd LIST.
-//   Sevyn.launchApp(id)  -> bool — appd LAUNCH.
+//   Sevyn.launchApp(id[, filePath]) -> bool — appd LAUNCH. With a
+//                          file path, the app opens that file (a fresh
+//                          host starts with --open <path>; a running
+//                          single-instance app gets EVENT OPEN).
+//   Sevyn.openFile       the file this host was launched to open
+//                          (--open <path>); "" when launched without one.
 //   Sevyn.exec(cmdline)  -> "<exit-code>\n<output>" — one-shot run of
 //                          /usr/local/bin/sevyn only; gated by the
 //                          cli.exec permission (ERR string otherwise).

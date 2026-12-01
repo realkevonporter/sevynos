@@ -54,6 +54,7 @@ import { View, Text, Image, Pressable, TextInput } from "./host";
 import { WindowButtons, useWindowActive } from "./window-buttons";
 import { tokens } from "../../rn/renderer/tokens";
 import { runCli, parseField } from "./cli";
+import { getOpenFile, subscribeOpenFile } from "./open-file";
 import { appIconTitlePath, symbolPath } from "./icons";
 import { WebView } from "../../rn/renderer/webview";
 import type {
@@ -97,6 +98,15 @@ function normalizeUrl(raw: string): string {
   if (url === "about:blank") return url;
   if (url.includes("://")) return url;
   return "https://" + url;
+}
+
+/**
+ * A file:// URL for a local path. Each segment is encoded, so a
+ * space (or "#" or "?") in a file name survives the CLI's argument
+ * split and Chromium decodes it back.
+ */
+function fileUrl(path: string): string {
+  return "file://" + path.split("/").map(encodeURIComponent).join("/");
 }
 
 function shortTitle(title: string): string {
@@ -231,6 +241,25 @@ export function Browser(): React.ReactElement {
     setSource({ uri: url });
     setAddress(url);
   }
+
+  // Open a local file (an image, a PDF, a page from Files) in
+  // Chromium: the WebView opens the file:// URL through
+  // `browser open` and Chromium renders it.
+  function openPath(path: string): void {
+    const url = fileUrl(path);
+    setError(null);
+    setSource({ uri: url });
+    setAddress(url);
+  }
+
+  // Open-with: a file launched from Files (Sevyn.openFile at launch,
+  // or an EVENT OPEN while already running) opens here.
+  React.useEffect(() => {
+    const initial = getOpenFile();
+    if (initial !== null) openPath(initial);
+    subscribeOpenFile((p) => openPath(p));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   function activate(tab: Tab): void {
     setError(null);

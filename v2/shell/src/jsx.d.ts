@@ -105,7 +105,11 @@ declare global {
     audioStatus(): Promise<string>;
     audioScan(directory?: string): Promise<string>;
     listApps(): SevynAppInfo[];
-    launchApp(appId: string): boolean;
+    // Launch an app; with a file path, the app opens that file
+    // (a fresh host starts with --open <path>; a running
+    // single-instance app gets it as EVENT OPEN). The shell only
+    // ever launches without a file.
+    launchApp(appId: string, filePath?: string): boolean;
     // Focus a running app (dock click on a running single-instance
     // app): appd raises its window. False when it is not running.
     focusApp(appId: string): boolean;

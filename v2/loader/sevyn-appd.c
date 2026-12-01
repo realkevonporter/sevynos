@@ -38,7 +38,11 @@
  *   SUBSCRIBE            -> OK subscribed (this connection then also
  *                           receives EVENT lines)
  *   LIST                 -> APP <loader list line> ... then OK list
- *   LAUNCH <id>          -> OK launched <id> / ERR <reason>
+ *   LAUNCH <id> [path]  -> OK launched <id> / OK opened <id> /
+ *                           ERR <reason> (a path is the file to open:
+ *                           a fresh host starts with --open <path>;
+ *                           a single-instance app that is already
+ *                           running gets EVENT OPEN instead)
  *   CLOSE <id>           -> OK closed <id> / ERR not-running
  *                           (closes EVERY instance of the id)
  *   FOCUS <id>           -> OK focused <id> / ERR not-running
@@ -49,6 +53,9 @@
  *   REINSTALL <id>       -> OK reinstalled <id> / ERR <reason>
  * Events (subscribers only):
  *   EVENT LAUNCHED <id>
+ *   EVENT OPEN <id> <path>       (a file delivered to a running
+ *           single-instance app — LAUNCH <id> <path> while it is
+ *           already running; the target host forwards it to JS)
  *   EVENT FOCUS <id> <pid>          (the target instance's pid)
  *   EVENT STOPPED <id> <exit-code> <remaining>  (clean exit, or
  *           SIGTERM after a CLOSE request; remaining = instances of
@@ -582,8 +589,12 @@ static int list_line_single(const char *line)
 
 /* Launch an app. On success returns 0 and the pid is recorded; on
  * failure returns -1 with err set. A single-instance app refuses a
- * second launch; a multi-instance app may launch again. */
-static int launch_app(const char *id, char *err, size_t errcap)
+ * second launch; a multi-instance app may launch again. With a
+ * non-empty path, the fresh host starts with --open <path> so it
+ * opens that file; a single-instance app that is already running
+ * instead gets the file as EVENT OPEN, and *opened is set to 1. */
+static int launch_app(const char *id, const char *path, int *opened,
+                      char *err, size_t errcap)
 {
     char *line = loader_list_one(id);
     if (!line) {
@@ -593,6 +604,13 @@ static int launch_app(const char *id, char *err, size_t errcap)
     int single = list_line_single(line);
     if (single && find_app(id)) {
         free(line);
+        if (path && path[0]) {
+            broadcast_event("EVENT OPEN %s %s\n", id, path);
+            log_line("APPD opened %s in %s (already running)", path, id);
+            if (opened)
+                *opened = 1;
+            return 0;
+        }
         snprintf(err, errcap, "already-running");
         return -1;
     }
@@ -635,19 +653,38 @@ static int launch_app(const char *id, char *err, size_t errcap)
     }
     if (pid == 0) {
         /* Child: its own session; stdio stays inherited (the console),
-         * so the host's logLine output reaches the serial log. */
+         * so the host's logLine output reaches the serial log. The
+         * argument list is built, not hard-coded per branch, so the
+         * optional --open <path> (open-with) appends in one place.
+         * The order matches the old execl calls exactly. */
         setsid();
+        const char *argv[32];
+        int ai = 0;
+        argv[ai++] = g_host;
+        argv[ai++] = "--bundle";
+        argv[ai++] = hbc;
+        argv[ai++] = "--width";
+        argv[ai++] = "800";
+        argv[ai++] = "--height";
+        argv[ai++] = "500";
+        argv[ai++] = "--app";
+        argv[ai++] = id;
+        argv[ai++] = "--name";
+        argv[ai++] = app_name;
+        argv[ai++] = "--color";
+        argv[ai++] = app_color;
+        argv[ai++] = "--glyph";
+        argv[ai++] = app_glyph;
         if (perms[0]) {
-            execl(g_host, g_host, "--bundle", hbc, "--width", "800",
-                  "--height", "500", "--app", id, "--name", app_name,
-                  "--color", app_color, "--glyph", app_glyph,
-                  "--permissions", perms, (char *)NULL);
-        } else {
-            execl(g_host, g_host, "--bundle", hbc, "--width", "800",
-                  "--height", "500", "--app", id, "--name", app_name,
-                  "--color", app_color, "--glyph", app_glyph,
-                  (char *)NULL);
+            argv[ai++] = "--permissions";
+            argv[ai++] = perms;
         }
+        if (path && path[0]) {
+            argv[ai++] = "--open";
+            argv[ai++] = path;
+        }
+        argv[ai] = NULL;
+        execv(g_host, (char *const *)argv);
         _exit(127);
     }
     free(hbc);
@@ -871,19 +908,59 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
             if (from_ctl)
                 log_line("APPD LAUNCH FAIL usage");
             else if (reply)
-                reply(ctx, "ERR usage: LAUNCH <id>\n");
+                reply(ctx, "ERR usage: LAUNCH <id> [path]\n");
             return;
         }
-        if (launch_app(arg, err, sizeof(err)) == 0) {
+        /* LAUNCH <id> [path]: the id is the first word; the rest is
+         * the file to open. A path may contain spaces, so it is the
+         * whole remainder, not one word. */
+        char id[65];
+        const char *path = NULL;
+        char *sp = strchr(arg, ' ');
+        if (sp) {
+            size_t idlen = (size_t)(sp - arg);
+            if (idlen >= sizeof(id)) {
+                if (from_ctl)
+                    log_line("APPD LAUNCH FAIL id too long");
+                else if (reply)
+                    reply(ctx, "ERR id too long\n");
+                return;
+            }
+            memcpy(id, arg, idlen);
+            id[idlen] = '\0';
+            path = sp + 1;
+            while (*path == ' ')
+                path++;
+            if (!*path)
+                path = NULL;
+        } else {
+            snprintf(id, sizeof(id), "%s", arg);
+        }
+        /* The path is a file to open: it must be absolute, carry no
+         * newline (the protocol is newline-terminated, and EVENT
+         * OPEN carries it verbatim), and leave room in the event
+         * line ("EVENT OPEN <id> <path>\n" fits in LINE_CAP). */
+        if (path &&
+            (path[0] != '/' || strchr(path, '\n') || strchr(path, '\r') ||
+             strlen(path) > (size_t)(LINE_CAP - 80))) {
             if (from_ctl)
-                log_line("APPD LAUNCH OK %s", arg);
+                log_line("APPD LAUNCH FAIL bad path");
+            else if (reply)
+                reply(ctx, "ERR bad path\n");
+            return;
+        }
+        int opened = 0;
+        if (launch_app(id, path, &opened, err, sizeof(err)) == 0) {
+            if (from_ctl)
+                log_line("APPD LAUNCH OK %s", id);
             else if (reply) {
-                snprintf(out, sizeof(out), "OK launched %s\n", arg);
+                snprintf(out, sizeof(out), "OK %s %s\n",
+                         opened ? "opened" : "launched", id);
                 reply(ctx, out);
             }
         } else {
             if (from_ctl)
-                log_line("APPD LAUNCH FAIL %s %s", arg, err);
+                log_line("APPD LAUNCH FAIL %s %s", id, err);
             else if (reply) {
                 snprintf(out, sizeof(out), "ERR %s\n", err);
                 reply(ctx, out);

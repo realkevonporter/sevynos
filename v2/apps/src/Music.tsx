@@ -48,6 +48,7 @@ import { View, Text, Image, Pressable, ScrollView } from "./host";
 import { WindowButtons, useWindowActive } from "./window-buttons";
 import { tokens } from "../../rn/renderer/tokens";
 import { runCli } from "./cli";
+import { getOpenFile, subscribeOpenFile } from "./open-file";
 import { appIconTitlePath, symbolPath } from "./icons";
 import { AudiodError, SevynAudio } from "../../rn/renderer/sevyn-audio";
 import type { AudiodStatus, AudiodTrack } from "../../rn/renderer/sevyn-audio";
@@ -274,6 +275,34 @@ export function Music(): React.ReactElement {
     setStatus(next);
     Sevyn.log("MUSIC play " + track.path);
   }
+
+  // Play a file opened from Files (not necessarily in the scanned
+  // library): build the track the same way the files-list fallback
+  // does and play it by path.
+  async function playPath(path: string): Promise<void> {
+    const track: Track = {
+      id: path,
+      title: titleOf(path),
+      artist: "Unknown Artist",
+      album: "Local Library",
+      durationSec: 0,
+      path,
+      format: formatOf(path),
+    };
+    await playTrack(track);
+  }
+
+  // Open-with: a file launched from Files (Sevyn.openFile at launch,
+  // or an EVENT OPEN while already running) plays here. Only audio
+  // files arrive through the association; anything else is ignored.
+  React.useEffect(() => {
+    const initial = getOpenFile();
+    if (initial !== null && isAudioName(initial)) void playPath(initial);
+    subscribeOpenFile((p) => {
+      if (isAudioName(p)) void playPath(p);
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   async function togglePlay(): Promise<void> {
     if (status.paused) {
