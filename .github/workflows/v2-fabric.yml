@@ -1,0 +1,92 @@
+# SevynOS v2 B0/W1 — build the Fabric static lib (React Native 0.88.1).
+#
+# Runs on pushes and PRs touching v2/ (the fresh build). The job builds
+# the Fabric renderer core + components from the vendored react-native
+# 0.88.1 package (v2/rn/vendor/react-native-0.88) with
+# v2/rn/host/build-fabric.sh — no QEMU, no host link (B1 links it into
+# sevyn-rn-host). The third-party sources (folly, glog, double-conversion,
+# fmt, boost, fast_float) are fetched at build time by the script and
+# live in the cached fabric dir, same pattern as build-deps.sh.
+#
+# The fabric dir is cached on the pinned versions + the build script and
+# wrapper CMakeLists hashes, so a warm cache makes this job about a
+# minute (the marker skips the build); a cache miss builds the whole
+# closure (~70 targets), hence the longer timeout.
+name: SevynOS v2 Fabric
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "v2/**"
+      - ".github/workflows/v2-fabric.yml"
+  pull_request:
+    paths:
+      - "v2/**"
+      - ".github/workflows/v2-fabric.yml"
+
+jobs:
+  fabric-build:
+    runs-on: [self-hosted, sevynos-kvm]
+    timeout-minutes: 120
+    steps:
+      - name: Reclaim workspace from a previous sudo build
+        # The image build runs under sudo, so a previous job killed
+        # before its end-of-job chown can leave root-owned files in
+        # the workspace; checkout cannot clean them (EACCES) and dies
+        # before any later chown can run. Reclaim first.
+        run: sudo chown -R "$USER" "$GITHUB_WORKSPACE" || true
+
+      - uses: actions/checkout@v4
+
+      - name: Install Fabric build dependencies
+        run: |
+          # Several self-hosted runners share this box, so concurrent
+          # apt runs fight over the dpkg lock — retry a few times.
+          apt_ok=0
+          for attempt in 1 2 3 4 5 6; do
+            if sudo apt-get update -qq && sudo apt-get install -y -qq \
+            gcc \
+            g++ \
+            cmake \
+            ninja-build \
+            pkg-config \
+            curl \
+            python3; then
+              apt_ok=1
+              break
+            fi
+            sleep 20
+          done
+          [ "$apt_ok" = 1 ]
+
+      - name: Cache Fabric build (vendor + third-party + archives)
+        uses: actions/cache@v4
+        with:
+          path: v2/rn/host/fabric-build
+          key: sevyn-fabric-${{ hashFiles('v2/rn/host/build-fabric.sh', 'v2/rn/host/fabric/CMakeLists.txt') }}-rn-0.88.1
+          restore-keys: |
+            sevyn-fabric-
+
+      - name: Build the Fabric static lib
+        run: sh v2/rn/host/build-fabric.sh
+
+      - name: Verify the deliverable
+        run: |
+          ls -l v2/rn/host/fabric-build/lib/libfabric.a
+          echo "objects: $(ar t v2/rn/host/fabric-build/lib/libfabric.a | wc -l)"
+          nm -C v2/rn/host/fabric-build/lib/libfabric.a 2>/dev/null | grep -q "facebook::react::ShadowNode" && echo "fabric: ShadowNode present"
+          nm -C v2/rn/host/fabric-build/lib/libfabric.a 2>/dev/null | grep -q "YGNodeNew" && echo "fabric: Yoga present"
+          nm -C v2/rn/host/fabric-build/lib/libfabric.a 2>/dev/null | grep -q "facebook::jsi::Value" && echo "fabric: JSI present"
+          cat v2/rn/host/fabric-build/.sevyn-fabric
+          echo "FABRIC BUILD PASSED"
+
+      - name: Upload CMake logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sevynos-v2-fabric-logs
+          path: |
+            v2/rn/host/fabric-build/build/CMakeFiles/CMakeOutput.log
+            v2/rn/host/fabric-build/build/CMakeFiles/CMakeError.log
+          if-no-files-found: warn

@@ -2,7 +2,18 @@
 # SevynOS v2 M2 — build the RN host's native dependencies.
 #
 # Fetches and builds, from pinned sources:
-#   Hermes 0.13.0  (JS engine + hermesc; libhermes.a + JSI headers)
+#   Hermes V1 @ defe64b07e71 (JS engine + hermesc; libhermesvm_a.a +
+#                             libhermescompiler.a + JSI headers)
+#     The 0.88.1 release needs Hermes V1 260318099.0.5 (a Meta-internal
+#     version string with no public commit mapping). defe64b07e71
+#     (2026-10-27T23:16:46Z, "Bump bytecode version to 100") is the last
+#     main commit in the 0.88.1 release window — the best public
+#     approximation. Bytecode version is now 100 (was 99 in 0.13.0).
+#     Hermes main renamed the embed lib (libhermes.a is gone — it is
+#     libhermesvm_a.a now, with NO install rule, so build-deps.sh copies
+#     it into the prefix) and dropped the install rule for
+#     API/hermes/hermes.h (copied below too). The host links the build
+#     archives via the build/hermes glob in build-host.sh, unchanged.
 #   Yoga @ 41118bd (flexbox layout; libyogacore.a + headers)
 #   Rust 1.100.0   (rustup pinned stable — Kevon's call 2026-11-24;
 #                   apt's rustc 1.75 is too old to rely on)
@@ -10,11 +21,11 @@
 #
 # Layout:
 #   $DEPS_DIR/
-#     src/hermes-0.13.0/      extracted Hermes source
+#     src/hermes-defe64b07e71/  extracted Hermes source
 #     src/yoga-<commit>/      extracted Yoga source
 #     build/hermes/           Hermes CMake build dir (kept: the host links
 #                             the static archives from here, because
-#                             libhermes's PRIVATE deps — hermesVMRuntime,
+#                             libhermesvm_a's PRIVATE deps — hermesVMRuntime,
 #                             the llvh LLVM libs — are not installed)
 #     build/yoga/             Yoga CMake build dir
 #     prefix/                 cmake --install prefix:
@@ -22,14 +33,18 @@
 #       include/hermes/       Hermes public headers
 #       include/jsi/          JSI headers
 #       include/yoga/         Yoga headers
-#       lib/libhermes.a       embed library (public face)
+#       lib/libhermesvm_a.a   embed library (public face; copied from
+#                             the build dir — Hermes main has no install
+#                             rule for it, and the old libhermes.a target
+#                             is gone)
+#       lib/libhermescompiler.a  compiler library (same reason)
 #       lib/libyogacore.a     layout library
 #       lib/libjsi.a
 #     .sevyn-deps             marker with the pinned versions; the script
 #                             is idempotent — a matching marker skips the
 #                             whole build (this is what CI caches).
 #
-# The host links libhermes.a + libyogacore.a + libjsi.a + every other
+# The host links libhermesvm_a.a + libyogacore.a + libjsi.a + every other
 # static archive under build/hermes (except the lean variants and
 # unittests), inside --start-group/--end-group so link order does not
 # matter. See v2/image/build-m2-image.sh.
@@ -52,15 +67,15 @@ BUILD_DIR="$DEPS_DIR/build"
 PREFIX="$DEPS_DIR/prefix"
 MARKER="$DEPS_DIR/.sevyn-deps"
 
-HERMES_VERSION="0.13.0"
-HERMES_SHA256="40ecd782552335126fdb91f63f6822a7f4bef71ef3ec980fe34a263fbf447c93"
-HERMES_URL="https://github.com/facebook/hermes/archive/refs/tags/v${HERMES_VERSION}.tar.gz"
+HERMES_COMMIT="defe64b07e713c6e9bce98bfaff6e71e7fc84726"
+HERMES_SHA256="5b3567b83669f92ab8fbf72e2dd91cb7ca019d6ad87cb98b8023d0a43a6b6616"
+HERMES_URL="https://codeload.github.com/facebook/hermes/tar.gz/${HERMES_COMMIT}"
 YOGA_COMMIT="41118bd3a86c637fdb43a90fd596e78375137d0f"
 YOGA_SHA256="afddb3b7c273642223d4237f82a41a5bfe1ad865fff1317ef6c38eaf7c9026a4"
 YOGA_URL="https://codeload.github.com/facebook/yoga/tar.gz/${YOGA_COMMIT}"
 RUST_VERSION="1.100.0"
 
-MARKER_CONTENT="hermes=${HERMES_VERSION} yoga=${YOGA_COMMIT}"
+MARKER_CONTENT="hermes=${HERMES_COMMIT} yoga=${YOGA_COMMIT}"
 
 # --- Rust toolchain (pinned) -------------------------------------------
 # rustup, exact version in the repo (recorded next to the Hermes/Yoga
@@ -83,7 +98,7 @@ fi
 
 if [ -f "$MARKER" ] && [ "$(cat "$MARKER")" = "$MARKER_CONTENT" ] \
    && [ -x "$PREFIX/bin/hermesc" ] \
-   && [ -f "$PREFIX/lib/libhermes.a" ] \
+   && [ -f "$PREFIX/lib/libhermesvm_a.a" ] \
    && [ -f "$PREFIX/lib/libyogacore.a" ]; then
   echo "deps up to date ($MARKER_CONTENT) — skipping build"
   exit 0
@@ -114,12 +129,15 @@ fetch() {
   }
 }
 
-fetch "$HERMES_URL" "$HERMES_SHA256" "$SRC_DIR/hermes-${HERMES_VERSION}.tar.gz"
+fetch "$HERMES_URL" "$HERMES_SHA256" "$SRC_DIR/hermes-${HERMES_COMMIT}.tar.gz"
 fetch "$YOGA_URL" "$YOGA_SHA256" "$SRC_DIR/yoga-${YOGA_COMMIT}.tar.gz"
 
 # --- extract --------------------------------------------------------------
-if [ ! -d "$SRC_DIR/hermes-${HERMES_VERSION}" ]; then
-  tar -xzf "$SRC_DIR/hermes-${HERMES_VERSION}.tar.gz" -C "$SRC_DIR"
+# Codeload names the top dir after the ref as requested (hermes-<abbrev>),
+# so strip it like the Yoga block below instead of assuming a name.
+if [ ! -d "$SRC_DIR/hermes-${HERMES_COMMIT}" ]; then
+  mkdir -p "$SRC_DIR/hermes-${HERMES_COMMIT}"
+  tar -xzf "$SRC_DIR/hermes-${HERMES_COMMIT}.tar.gz" -C "$SRC_DIR/hermes-${HERMES_COMMIT}" --strip-components=1
 fi
 if [ ! -d "$SRC_DIR/yoga-${YOGA_COMMIT}" ]; then
   mkdir -p "$SRC_DIR/yoga-${YOGA_COMMIT}"
@@ -137,28 +155,27 @@ fi
 echo "building with $JOBS parallel jobs"
 
 # --- Hermes ---------------------------------------------------------------
-# Build only the targets the host needs (libhermes + hermesc) so the
-# build dir holds no lean/test archives that would clash at link time.
-# The tool targets (hermes, hdb, hbcdump, hvm, hcdp) are built too —
-# NOT because the host needs them, but because `cmake --install`
-# unconditionally installs all six tool binaries and fails the whole
-# install when any was never built (hermes bit us, then hdb). They are
-# executables, not archives, so they add nothing the host link picks up.
-HERMES_SRC="$SRC_DIR/hermes-${HERMES_VERSION}"
+# Build only the targets the host needs (hermesvm_a + hermescompiler +
+# hermesc) so the build dir holds no lean/test archives that would clash
+# at link time. The tool targets (hermes, hdb, hbcdump, hvm, hcdp,
+# test-runner) are built too — NOT because the host needs them, but
+# because `cmake --install` unconditionally installs all seven tool
+# binaries and fails the whole install when any was never built (hermes
+# bit us, then hdb). They are executables, not archives, so they add
+# nothing the host link picks up.
+HERMES_SRC="$SRC_DIR/hermes-${HERMES_COMMIT}"
 HERMES_BUILD="$BUILD_DIR/hermes"
-# -include string: Hermes 0.13.0's API/hermes/cdp/DomainState.h uses
-# std::string (unordered_map<string, …>) but never #includes <string> —
+# -include string: Hermes 0.13.0's API/hermes/cdp/DomainState.h used
+# std::string (unordered_map<string, …>) but never #included <string> —
 # it relied on a transitive include that GCC 13's libstdc++ no longer
-# provides, so the libhermes build dies at 98% with "incomplete type
-# std::__cxx11::basic_string". Forcing the include for every TU covers
-# this file and any other latent instance in the tree, without patching
-# vendored sources. Harmless for TUs that already compile (<string> is
-# idempotent). Verified the failure in CI run 42326585817.
+# provides, so the libhermes build died at 98% with "incomplete type
+# std::__cxx11::basic_string". Kept as insurance for main (harmless:
+# <string> is idempotent). Verified the failure in CI run 42326585817.
 # -DBUILD_SHARED_LIBS=OFF: on Linux, Hermes defaults shared libs ON, so
-# libhermes/jsi build as .so — but the host links STATIC archives from
-# the build dir (and the verify step below expects libhermes.a/libjsi.a
-# in the prefix). Static also keeps the image free of .so runtime deps.
-# Verified the .so install in CI run 42330696308.
+# hermesvm/jsi build as .so — but the host links STATIC archives from
+# the build dir (and the verify step below expects libhermesvm_a.a /
+# libjsi.a in the prefix). Static also keeps the image free of .so
+# runtime deps. Verified the .so install in CI run 42330696308.
 # -DHERMES_BUILD_SHARED_JSI=OFF: the jsi subdir is configured with
 # BUILD_SHARED_LIBS temporarily set to HERMES_BUILD_SHARED_JSI (ON by
 # default on Linux), so BUILD_SHARED_LIBS=OFF alone still builds
@@ -172,17 +189,25 @@ cmake -S "$HERMES_SRC" -B "$HERMES_BUILD" \
   -DBUILD_SHARED_LIBS=OFF \
   -DHERMES_BUILD_SHARED_JSI=OFF \
   -DCMAKE_INSTALL_PREFIX="$PREFIX"
-cmake --build "$HERMES_BUILD" --target hermesc libhermes jsi hermes hdb hbcdump hvm hcdp --parallel "$JOBS"
+cmake --build "$HERMES_BUILD" --target hermesc hermesvm_a hermescompiler jsi hermes hdb hbcdump hvm hcdp test-runner --parallel "$JOBS"
 cmake --install "$HERMES_BUILD"
-# libjsi.a is NOT installed by `cmake --install` — Hermes's jsi
-# CMakeLists installs only the headers (no install(TARGETS jsi) rule),
-# so the archive only exists in the build dir. The host links jsi from
-# the build dir (see build-m2-image.sh), but the prefix layout documents
-# lib/libjsi.a, so copy it over to keep the layout — and the verify step
-# below — true.
-JSI_A="$(find "$HERMES_BUILD" -name 'libjsi.a' | head -n 1)"
-[ -n "$JSI_A" ] || { echo "error: libjsi.a not found in $HERMES_BUILD" >&2; exit 1; }
-cp "$JSI_A" "$PREFIX/lib/libjsi.a"
+# libhermesvm_a.a / libhermescompiler.a / libjsi.a are NOT installed by
+# `cmake --install` — Hermes main has no install(TARGETS ...) rule for
+# them (and the old libhermes.a target is gone), so the archives only
+# exist in the build dir. Copy them into the prefix to keep the layout
+# — and the verify step below — true. The host links them from the
+# build dir (see build-m2-image.sh), but the prefix copy documents
+# what the host depends on.
+for lib in libhermesvm_a.a libhermescompiler.a libjsi.a; do
+  found="$(find "$HERMES_BUILD" -name "$lib" | head -n 1)"
+  [ -n "$found" ] || { echo "error: $lib not found in $HERMES_BUILD" >&2; exit 1; }
+  cp "$found" "$PREFIX/lib/$lib"
+done
+# API/hermes/hermes.h has no install rule in Hermes main either (only
+# the Public/ headers and the jsi headers are installed) — copy it so
+# <hermes/hermes.h> resolves from the prefix.
+mkdir -p "$PREFIX/include/hermes"
+cp "$HERMES_SRC/API/hermes/hermes.h" "$PREFIX/include/hermes/hermes.h"
 
 # --- Yoga ------------------------------------------------------------------
 YOGA_SRC="$SRC_DIR/yoga-${YOGA_COMMIT}"
@@ -200,7 +225,8 @@ cmake --build "$YOGA_BUILD" --target yogacore gtest gtest_main gmock gmock_main 
 cmake --install "$YOGA_BUILD"
 
 # --- verify + mark ---------------------------------------------------------
-for f in "$PREFIX/bin/hermesc" "$PREFIX/lib/libhermes.a" \
+for f in "$PREFIX/bin/hermesc" "$PREFIX/lib/libhermesvm_a.a" \
+         "$PREFIX/lib/libhermescompiler.a" \
          "$PREFIX/lib/libyogacore.a" "$PREFIX/lib/libjsi.a" \
          "$PREFIX/include/hermes/hermes.h" "$PREFIX/include/jsi/jsi.h" \
          "$PREFIX/include/yoga/Yoga.h"; do
