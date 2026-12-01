@@ -2372,33 +2372,14 @@ async function main() {
     if (!t) return null;
     return { x: t.x, y: img.height - 48 };
   };
-  // Flat-dock tile centres (appd alphabetical seed order, 15 apps at
-  // 64px, pitch 72, first centre x=456, y=height-48). Tiles never
-  // grow — the dock has no magnification — so the flat geometric
-  // centre is always the true centre; the finder stays only as a
-  // presence check. The geometry is anchored by the dock section
-  // above (Browser 456, Voice Calls 1464, pitch 72).
-  const DOCK_ORDER = [
-    "browser",
-    "calculator",
-    "calendar",
-    "camera",
-    "files",
-    "installer",
-    "messages",
-    "music",
-    "notes",
-    "photos",
-    "settings",
-    "store",
-    "terminal",
-    "video-calls",
-    "voice-calls",
-  ];
-  const flatTileCentre = (id) => ({
-    x: 456 + DOCK_ORDER.indexOf(id) * 72,
-    y: 1032,
-  });
+  // Dock clicks use the colour-found tile centre (dockTile), never a
+  // hardcoded geometry: the dock centres its row, so installing apps
+  // shifts every tile. The old flat geometry (15 apps, first centre
+  // x=456) clicked the neighbour once the two RN test apps were
+  // installed — m9 head 374f7e99: every dock click landed one tile to
+  // the right (calculator→calendar, files→installer,
+  // settings→store, terminal→video-calls) and 25 checks failed
+  // downstream of the FOCUS click.
   const countLog = (substr) =>
     logLines(b.logPath).filter((l) => l.includes(substr)).length;
   // Distinct pids for "APPD launched <id> (pid N)" lines: the serial
@@ -2441,8 +2422,14 @@ async function main() {
     const tile = dockTile(calcH.img, 139, 92, 246);
     check("window: calculator dock tile found", !!tile, JSON.stringify(tile));
     if (tile) {
-      const c = flatTileCentre("calculator");
-      await pointerClick(b.qmp, calcH.img.width, calcH.img.height, c.x, c.y, b.logPath);
+      await pointerClick(
+        b.qmp,
+        calcH.img.width,
+        calcH.img.height,
+        tile.x,
+        tile.y,
+        b.logPath,
+      );
       const remap = await waitForLog(b.logPath, /HOST FOCUS remap calculator/, 30000);
       check("window: FOCUS remap logged by the app host", !!remap);
       await sleep(2000);
@@ -2484,13 +2471,12 @@ async function main() {
     // Restore from minimized: dock click → focus remap.
     const tileMin = dockTile(minimized.img, 139, 92, 246);
     if (tileMin) {
-      const c = flatTileCentre("calculator");
       await pointerClick(
         b.qmp,
         minimized.img.width,
         minimized.img.height,
-        c.x,
-        c.y,
+        tileMin.x,
+        tileMin.y,
         b.logPath,
       );
       await sleep(2000);
@@ -2659,13 +2645,12 @@ async function main() {
     );
     const calcTile = dockTile(filesMoved.img, 139, 92, 246);
     if (calcTile) {
-      const c = flatTileCentre("calculator");
       await pointerClick(
         b.qmp,
         filesMoved.img.width,
         filesMoved.img.height,
-        c.x,
-        c.y,
+        calcTile.x,
+        calcTile.y,
         b.logPath,
       );
       await sleep(2000);
@@ -2673,13 +2658,12 @@ async function main() {
     const calcFront = await findHeader("calc-front", 139, 92, 246);
     const filesTile = dockTile(calcFront.img, 59, 130, 246);
     if (filesTile) {
-      const c = flatTileCentre("files");
       await pointerClick(
         b.qmp,
         calcFront.img.width,
         calcFront.img.height,
-        c.x,
-        c.y,
+        filesTile.x,
+        filesTile.y,
         b.logPath,
       );
       await sleep(2000);
@@ -2861,13 +2845,12 @@ async function main() {
       JSON.stringify(settingsTile),
     );
     if (settingsTile) {
-      const c = flatTileCentre("settings");
       await pointerClick(
         b.qmp,
         settingsH.img.width,
         settingsH.img.height,
-        c.x,
-        c.y,
+        settingsTile.x,
+        settingsTile.y,
         b.logPath,
       );
       await sleep(2000);
@@ -2899,8 +2882,14 @@ async function main() {
   const filesTile2 = dockTile(filesShot, 59, 130, 246);
   if (filesTile2) {
     const filesLinesBefore = logLines(b.logPath).length;
-    const c = flatTileCentre("files");
-    await pointerClick(b.qmp, filesShot.width, filesShot.height, c.x, c.y, b.logPath);
+    await pointerClick(
+      b.qmp,
+      filesShot.width,
+      filesShot.height,
+      filesTile2.x,
+      filesTile2.y,
+      b.logPath,
+    );
     const second = await waitForLog(
       b.logPath,
       /APPD launched files/,
@@ -2970,8 +2959,14 @@ async function main() {
   check("window: terminal dock tile found", !!termTile0, JSON.stringify(termTile0));
   if (termTile0) {
     const termLinesBefore = logLines(b.logPath).length;
-    const c = flatTileCentre("terminal");
-    await pointerClick(b.qmp, termShot0.width, termShot0.height, c.x, c.y, b.logPath);
+    await pointerClick(
+      b.qmp,
+      termShot0.width,
+      termShot0.height,
+      termTile0.x,
+      termTile0.y,
+      b.logPath,
+    );
     const termLaunch = await waitForLog(
       b.logPath,
       /APPD launched terminal/,
