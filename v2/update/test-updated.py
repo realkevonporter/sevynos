@@ -608,16 +608,20 @@ def main():
     ok_reboot = False
     # The reboot is requested by a forked `reboot -f` stub; under
     # box saturation the fork/exec can land >10 s after APPLY
-    # returns (9 occurrences across the queue, e.g. #143 M10 att2,
-    # #148 M9/M12/M13 att1). Poll 30 s — the loop exits on the
-    # first sighting, so a healthy run pays nothing extra.
-    for _ in range(300):
+    # returns (10 occurrences across the queue, e.g. #143 M10 att2,
+    # #148 M9/M12/M13 att1, #243 m4-5 as the latest). Poll 60 s —
+    # the loop exits on the first sighting, so a healthy run pays
+    # nothing extra. (60 s, not 30 s: the worst observed lateness
+    # is now >30 s.)
+    for _ in range(600):
         if reboot_marker.exists() and \
                 len(reboot_marker.read_text().splitlines()) > n_reboots:
             ok_reboot = True
             break
         time.sleep(0.1)
-    check("bad apply requested a reboot", ok_reboot)
+    n_rb_bad = (len(reboot_marker.read_text().splitlines())
+                if reboot_marker.exists() else 0)
+    check("bad apply requested a reboot", ok_reboot, f"reboots={n_rb_bad}")
     st = state()
     check("bad apply flipped state to A",
           st["active"] == "A" and st["version"] == "m8-test-bad",
@@ -1094,11 +1098,14 @@ def main():
         return len(reboot_marker.read_text().splitlines()) \
             if reboot_marker.exists() else 0
 
-    def geo_wait_reboot(n_before, timeout=30.0):
-        # 30 s, not 10 s: the same forked-stub race as the bad-apply
-        # poll — under load the reboot marker lands late, and a late
-        # geometry reboot also trips the following no-fit check (the
-        # late line increments the count after no-fit read it).
+    def geo_wait_reboot(n_before, timeout=60.0):
+        # 60 s, not 30 s: the same forked-stub race as the bad-apply
+        # poll — under load the reboot marker lands >30 s late
+        # (#236 m12: the geometry-degraded reboot missed its 30 s
+        # window; #148 M7 att1 saw an ESP reboot >30 s late, which
+        # is why the ESP poll is already 60 s). A late geometry
+        # reboot also trips the following no-fit check (the late
+        # line increments the count after no-fit read it).
         end = time.time() + timeout
         while time.time() < end:
             if geo_reboots() > n_before:
@@ -1212,7 +1219,7 @@ def main():
     check("geometry degraded: APPLY accepted",
           d_geo3.sock("APPLY") == "OK applying geo-degraded-2")
     check("geometry degraded: apply requested a reboot",
-          geo_wait_reboot(n_rb))
+          geo_wait_reboot(n_rb), f"reboots={geo_reboots()}")
     check("geometry degraded: degradation is logged loudly",
           d_geo3.watcher.wait_for("previous' entry will be omitted",
                                   timeout=15))
@@ -1447,7 +1454,7 @@ def main():
     check("https: APPLY accepted",
           d_https.sock("APPLY") == "OK applying geo-https-2")
     check("https: apply requested a reboot",
-          geo_wait_reboot(n_rb))
+          geo_wait_reboot(n_rb), f"reboots={geo_reboots()}")
     st_https = json.loads((gd6 / "slot-state.json").read_text())
     check("https: apply flipped state to B",
           st_https["active"] == "B" and st_https["good"] == "A" and
@@ -1477,10 +1484,11 @@ def main():
           d_https.sock(f"URL {long_headers}") == f"OK url {long_headers}"
           and d_https.sock("CHECK") == "OK available geo-https-3")
     n_rb = geo_reboots()
+    lh_reply = d_https.sock("APPLY")
     check("https: APPLY through long headers accepted",
-          d_https.sock("APPLY") == "OK applying geo-https-3")
+          lh_reply == "OK applying geo-https-3", lh_reply)
     check("https: apply through long headers requested a reboot",
-          geo_wait_reboot(n_rb))
+          geo_wait_reboot(n_rb), f"reboots={geo_reboots()}")
     st_https = json.loads((gd6 / "slot-state.json").read_text())
     # NB: "good" stays A — APPLY never moves it; only a booted
     # health READY marks a slot good (cf. "health READY marks slot
