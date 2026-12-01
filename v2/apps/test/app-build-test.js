@@ -183,6 +183,16 @@ function writeSrc(name, manifest, entry, assets) {
   return dir;
 }
 
+// P1-C: copy a test-app source dir from the tree into the temp dir
+// (manifest.json + index.tsx, verbatim). The two RN apps live in the
+// tree so the host test and the m9 image build prove the same source.
+function copySrc(name) {
+  const src = path.join(__dirname, name);
+  const dir = path.join(TMP, name);
+  fs.cpSync(src, dir, { recursive: true });
+  return dir;
+}
+
 const HELLO_MANIFEST = {
   id: "hello",
   name: "Hello",
@@ -325,197 +335,13 @@ render(React.createElement(App), {
 });
 `;
 
-// The same game written the way the on-device AI writes it — and the
-// way any React Native developer writes it: `View`/`Text` from
-// 'react-native', entered through AppRegistry. This is the exact
-// import that failed on-device before P1-A (esbuild could not resolve
-// 'react-native'); the build case below asserts it builds now.
-const RN_TTT_MANIFEST = {
-  id: "tictactoe-rn",
-  name: "Tic Tac Toe (RN)",
-  version: "1.0.0",
-  color: "#5B5BD6",
-  glyph: "X",
-};
-const RN_TTT_ENTRY = `import * as React from "react";
-import { AppRegistry, View, Text, Pressable } from "react-native";
+// P1-C: the Tic Tac Toe (RN) app lives as a source dir next to this
+// test (test/rn-tictactoe/) — the host test builds it here, the m9
+// image build bundles the same dir into test-bundles/.
 
-type Mark = "X" | "O" | null;
-
-const LINES = [
-  [0, 1, 2],
-  [3, 4, 5],
-  [6, 7, 8],
-  [0, 3, 6],
-  [1, 4, 7],
-  [2, 5, 8],
-  [0, 4, 8],
-  [2, 4, 6],
-];
-
-function winnerOf(squares: Mark[]): Mark {
-  for (const [a, b, c] of LINES) {
-    if (squares[a] && squares[a] === squares[b] && squares[a] === squares[c])
-      return squares[a];
-  }
-  return null;
-}
-
-function App(): React.ReactElement {
-  const [squares, setSquares] = React.useState<Mark[]>(Array(9).fill(null));
-  const [turn, setTurn] = React.useState<"X" | "O">("X");
-  const winner = winnerOf(squares);
-  const full = squares.every(Boolean);
-  const status = winner
-    ? winner + " wins!"
-    : full
-      ? "Draw — tap New game"
-      : turn + "'s turn";
-
-  function tap(i: number): void {
-    if (winner || squares[i]) return;
-    const next = squares.slice();
-    next[i] = turn;
-    setSquares(next);
-    setTurn(turn === "X" ? "O" : "X");
-  }
-
-  function reset(): void {
-    setSquares(Array(9).fill(null));
-    setTurn("X");
-  }
-
-  return (
-    <View style={{ flex: 1, padding: 16, backgroundColor: "#f9fafb" }}>
-      <Text style={{ fontSize: 20, fontWeight: "bold", color: "#111827", textAlign: "center" }}>
-        Tic Tac Toe
-      </Text>
-      <Text style={{ fontSize: 15, color: "#6b7280", textAlign: "center", marginTop: 4 }}>
-        {status}
-      </Text>
-      {[0, 1, 2].map((row) => (
-        <View key={row} style={{ flexDirection: "row", marginTop: 8 }}>
-          {[0, 1, 2].map((col) => {
-            const i = row * 3 + col;
-            return (
-              <Pressable
-                key={i}
-                onPress={() => tap(i)}
-                style={{
-                  flex: 1,
-                  height: 96,
-                  margin: 4,
-                  borderRadius: 8,
-                  backgroundColor: "#ffffff",
-                  justifyContent: "center",
-                  alignItems: "center",
-                }}
-              >
-                <Text style={{ fontSize: 36, fontWeight: "bold", color: "#111827", textAlign: "center" }}>
-                  {squares[i] || ""}
-                </Text>
-              </Pressable>
-            );
-          })}
-        </View>
-      ))}
-      <Pressable
-        onPress={reset}
-        style={{
-          height: 44,
-          marginTop: 16,
-          borderRadius: 8,
-          backgroundColor: "#111827",
-          justifyContent: "center",
-          alignItems: "center",
-        }}
-      >
-        <Text style={{ fontSize: 15, fontWeight: "bold", color: "#ffffff" }}>New game</Text>
-      </Pressable>
-    </View>
-  );
-}
-
-AppRegistry.registerComponent("tictactoe-rn", () => App);
-AppRegistry.runApplication("tictactoe-rn", {});
-`;
-
-// P1-B: the same app shape, but through the two real components and
-// the stub set — SafeAreaView wrapping the root (it rendered null
-// before P1-B), a Button with a real onPress, and one load + one use
-// from each stub package (reanimated, gesture-handler,
-// safe-area-context, screens, vector-icons). The build case below
-// asserts all six imports resolve and hermesc compiles the bundle —
-// that is the gate that catches a Hermes-hostile stub (the
-// `class` trap P1-A found in the shim). Runtime behavior (the 32px
-// inset, the Button tap) is P1-C's m9 territory, not this test's.
-const RN_STUBS_MANIFEST = {
-  id: "rn-stubs",
-  name: "RN stubs",
-  version: "1.0.0",
-  color: "#5B5BD6",
-  glyph: "S",
-};
-const RN_STUBS_ENTRY = `import * as React from "react";
-import {
-  AppRegistry,
-  View,
-  Text,
-  SafeAreaView,
-  Button,
-} from "react-native";
-import { useSharedValue, Animated } from "react-native-reanimated";
-import {
-  Gesture,
-  GestureDetector,
-  GestureHandlerRootView,
-} from "react-native-gesture-handler";
-import {
-  SafeAreaProvider,
-  useSafeAreaInsets,
-} from "react-native-safe-area-context";
-import { Screen } from "react-native-screens";
-import { Ionicons } from "@expo/vector-icons";
-
-function Inner(): React.ReactElement {
-  const insets = useSafeAreaInsets();
-  const sv = useSharedValue(0);
-  const [count, setCount] = React.useState(0);
-  const tap = Gesture.Tap().onEnd(() => setCount((c) => c + 1));
-  return (
-    <SafeAreaView style={{ flex: 1, backgroundColor: "#f9fafb" }}>
-      <Text style={{ fontSize: 20, fontWeight: "bold", color: "#111827", textAlign: "center" }}>
-        P1-B stubs
-      </Text>
-      <Text style={{ fontSize: 15, color: "#6b7280", textAlign: "center" }}>
-        top inset {insets.top} · shared {sv.value} · taps {count}
-      </Text>
-      <Button title="Tap me" onPress={() => setCount((c) => c + 1)} />
-      <GestureDetector gesture={tap}>
-        <Animated.View style={{ height: 44, backgroundColor: "#ffffff" }}>
-          <Ionicons name="home" size={24} color="#111827" />
-        </Animated.View>
-      </GestureDetector>
-      <Screen>
-        <Text>screen child</Text>
-      </Screen>
-    </SafeAreaView>
-  );
-}
-
-function App(): React.ReactElement {
-  return (
-    <GestureHandlerRootView style={{ flex: 1 }}>
-      <SafeAreaProvider>
-        <Inner />
-      </SafeAreaProvider>
-    </GestureHandlerRootView>
-  );
-}
-
-AppRegistry.registerComponent("rn-stubs", () => App);
-AppRegistry.runApplication("rn-stubs", {});
-`;
+// P1-C: the stubs app lives as a source dir next to this test
+// (test/rn-stubs/) — the host test builds it here, the m9 image build
+// bundles the same dir into test-bundles/.
 
 // --- validation cases (no hermesc needed) ---------------------------------
 const BAD_CASES = [
@@ -614,7 +440,7 @@ if (!HERMESC) {
     assertBundle(out, "tic-tac-toe", "1.0.0", ["assets/icon.txt"]);
   });
   check("full build: tic-tac-toe app from react-native imports", () => {
-    const dir = writeSrc("tictactoe-rn", RN_TTT_MANIFEST, RN_TTT_ENTRY);
+    const dir = copySrc("rn-tictactoe");
     const out = path.join(TMP, "tictactoe-rn.sevyn");
     const r = runBuild(dir, ["--out", out]);
     assert.equal(r.status, 0, r.stderr);
@@ -622,7 +448,7 @@ if (!HERMESC) {
     assertBundle(out, "tictactoe-rn", "1.0.0", ["assets/icon.txt"]);
   });
   check("full build: SafeAreaView + Button + stub set", () => {
-    const dir = writeSrc("rn-stubs", RN_STUBS_MANIFEST, RN_STUBS_ENTRY);
+    const dir = copySrc("rn-stubs");
     const out = path.join(TMP, "rn-stubs.sevyn");
     const r = runBuild(dir, ["--out", out]);
     assert.equal(r.status, 0, r.stderr);

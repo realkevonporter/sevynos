@@ -624,6 +624,32 @@ if [ ! -d "$APP_BUILD_DIR/node_modules" ]; then
   (cd "$APP_BUILD_DIR" && npm ci --no-audit --no-fund)
 fi
 
+# --- React Native test apps (P1-C: the m9 headless check) -------------------
+# The m9 check installs + runs the two Phase 1 test apps headlessly
+# (tictactoe-rn: mount + one tap; rn-stubs: SafeAreaView inset +
+# Button tap). The m9 image has no app-build toolchain on-device, so
+# the bundles are built here, on the build host, from the same source
+# dirs the app-build host test builds (v2/apps/test/rn-*/), and staged
+# into test-bundles/ next to the crash/tampered/badsystem fixtures.
+# The toolchain dir is assembled the way app-build-test.js does it
+# (the script is COPIED, not symlinked — Node ESM realpaths the entry
+# and a symlinked script would resolve its bare `import "esbuild"`
+# from v2/app-build/, whose node_modules this script never installs).
+# Same block as build-m9-image.sh — the two image scripts are forks;
+# keep them in parity.
+RN_TOOLCHAIN="$BUILD_TMP/rn-toolchain"
+mkdir -p "$RN_TOOLCHAIN/stubs"
+cp "$ROOT/app-build/build-user-app.mjs" "$ROOT/app-build/react-native.js" "$RN_TOOLCHAIN/"
+cp "$ROOT/app-build/stubs/"*.js "$RN_TOOLCHAIN/stubs/"
+ln -s "$ROOT/apps/node_modules" "$RN_TOOLCHAIN/node_modules"
+ln -s "$ROOT/rn/renderer" "$RN_TOOLCHAIN/renderer"
+ln -s "$ROOT/apps/src/host.ts" "$RN_TOOLCHAIN/host.ts"
+ln -s "$PREFIX/bin/hermesc" "$RN_TOOLCHAIN/hermesc"
+node "$RN_TOOLCHAIN/build-user-app.mjs" --src "$ROOT/apps/test/rn-tictactoe" --out "$BUILD_TMP/test-bundles" --toolchain "$RN_TOOLCHAIN"
+node "$RN_TOOLCHAIN/build-user-app.mjs" --src "$ROOT/apps/test/rn-stubs" --out "$BUILD_TMP/test-bundles" --toolchain "$RN_TOOLCHAIN"
+[ -f "$BUILD_TMP/test-bundles/tictactoe-rn.sevyn" ] || { echo "error: tictactoe-rn.sevyn not built" >&2; exit 1; }
+[ -f "$BUILD_TMP/test-bundles/rn-stubs.sevyn" ] || { echo "error: rn-stubs.sevyn not built" >&2; exit 1; }
+
 # --- Sevyn Code (code-server) ---------------------------------------------
 # code-server 4.105.0, linux-amd64. CI downloads the release tarball;
 # CODE_SERVER_TARBALL points at a local copy instead (used for local

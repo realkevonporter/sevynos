@@ -345,6 +345,30 @@ python3 "$APPS_DIR/make-bundles.py" \
   --trusted-keys-dir "$BUILD_TMP/trusted-keys" \
   --test-bundles-dir "$BUILD_TMP/test-bundles"
 
+# --- React Native test apps (P1-C: the m9 headless check) -------------------
+# The m9 check installs + runs the two Phase 1 test apps headlessly
+# (tictactoe-rn: mount + one tap; rn-stubs: SafeAreaView inset +
+# Button tap). The m9 image has no app-build toolchain on-device, so
+# the bundles are built here, on the build host, from the same source
+# dirs the app-build host test builds (v2/apps/test/rn-*/), and staged
+# into test-bundles/ next to the crash/tampered/badsystem fixtures.
+# The toolchain dir is assembled the way app-build-test.js does it
+# (the script is COPIED, not symlinked — Node ESM realpaths the entry
+# and a symlinked script would resolve its bare `import "esbuild"`
+# from v2/app-build/, whose node_modules this script never installs).
+RN_TOOLCHAIN="$BUILD_TMP/rn-toolchain"
+mkdir -p "$RN_TOOLCHAIN/stubs"
+cp "$ROOT/app-build/build-user-app.mjs" "$ROOT/app-build/react-native.js" "$RN_TOOLCHAIN/"
+cp "$ROOT/app-build/stubs/"*.js "$RN_TOOLCHAIN/stubs/"
+ln -s "$ROOT/apps/node_modules" "$RN_TOOLCHAIN/node_modules"
+ln -s "$ROOT/rn/renderer" "$RN_TOOLCHAIN/renderer"
+ln -s "$ROOT/apps/src/host.ts" "$RN_TOOLCHAIN/host.ts"
+ln -s "$PREFIX/bin/hermesc" "$RN_TOOLCHAIN/hermesc"
+node "$RN_TOOLCHAIN/build-user-app.mjs" --src "$ROOT/apps/test/rn-tictactoe" --out "$BUILD_TMP/test-bundles" --toolchain "$RN_TOOLCHAIN"
+node "$RN_TOOLCHAIN/build-user-app.mjs" --src "$ROOT/apps/test/rn-stubs" --out "$BUILD_TMP/test-bundles" --toolchain "$RN_TOOLCHAIN"
+[ -f "$BUILD_TMP/test-bundles/tictactoe-rn.sevyn" ] || { echo "error: tictactoe-rn.sevyn not built" >&2; exit 1; }
+[ -f "$BUILD_TMP/test-bundles/rn-stubs.sevyn" ] || { echo "error: rn-stubs.sevyn not built" >&2; exit 1; }
+
 # Tokrah staging lived here (Metro bundle + Hermes compile + pristine
 # .sevyn packaging + mock API staging). Removed while Tokrah is out of
 # the build (Kevon, 2026-11-25); v2/tokrah/ stays in the tree, dormant.

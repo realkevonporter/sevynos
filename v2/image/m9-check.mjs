@@ -15,7 +15,10 @@
 //      (/dev/vda fallback), the real-hardware modules loaded (i915,
 //      iwlwifi, nvme) — the M9 polish proved (full-screen shell at
 //      1920x1080, move/resize drags, Settings wifi UI + app screens
-//      via `sevyn app run --headless`, wifi no-hardware state).
+//      via `sevyn app run --headless`, wifi no-hardware state, the
+//      Phase 1 React Native test apps installed from test-bundles/
+//      and run headlessly: mount + one tap, the SafeAreaView inset,
+//      the Button tap).
 //      (The full Tokrah live flow in-guest — phases A–D +
 //      interactive dock launch — is removed with it until Tokrah
 //      comes back.)
@@ -2061,6 +2064,117 @@ async function main() {
     !!notesOps && notesTexts.some((t) => t.includes("hello")),
     notesOps ? `${notesTexts.length} texts` : "no ops",
   );
+
+  // P1-C: the Phase 1 React Native test apps — built at image-build
+  // time from v2/apps/test/rn-*/ and staged into test-bundles/ (the m9
+  // image has no app-build toolchain on-device, so they cannot be
+  // built in the guest). Install them from the staged bundles, then
+  // run them headlessly: mount + one tap is the CI gate for the
+  // promoted react-native shim (P1-A/P1-B) — the shim had no CI gate
+  // since the M6 job was deleted.
+  const rnTttInstall = await termCmd(
+    b,
+    "app install /usr/share/sevyn/test-bundles/tictactoe-rn.sevyn",
+  );
+  check("rn: install tictactoe-rn test bundle", !!rnTttInstall);
+  const rnStubsInstall = await termCmd(
+    b,
+    "app install /usr/share/sevyn/test-bundles/rn-stubs.sevyn",
+  );
+  check("rn: install rn-stubs test bundle", !!rnStubsInstall);
+  const rnTttOps = await appRun(
+    "tictactoe-rn",
+    "--name Tic Tac Toe (RN) --color #5B5BD6 --glyph X",
+  );
+  const rnTttTexts = opsTexts(rnTttOps);
+  check(
+    "rn: Tic Tac Toe (RN) mounts from react-native imports",
+    !!rnTttOps && rnTttTexts.includes("Tic Tac Toe") && rnTttTexts.includes("X's turn"),
+    rnTttOps ? `${rnTttTexts.length} texts` : "no ops",
+  );
+  // One tap: the 9 board cells are the h=96 pressables (the "New
+  // game" button is h=44); tap the top-left cell and the mark + the
+  // turn change must show on the final screen.
+  const rnCells = (rnTttOps?.press || [])
+    .filter((p) => p.h >= 90 && p.h <= 102)
+    .sort((a, b) => a.y - b.y || a.x - b.x);
+  check(
+    "rn: Tic Tac Toe board has 9 tappable cells",
+    rnCells.length === 9,
+    `${rnCells.length} cell pressables`,
+  );
+  if (rnCells.length === 9) {
+    const cell = rnCells[0];
+    await termCmd(
+      b,
+      `files write /tmp/m9-in-tictactoe.txt 1000 tap ${Math.round(cell.x + cell.w / 2)} ${Math.round(cell.y + cell.h / 2)}`,
+    );
+    const rnTttAfter = await appRun(
+      "tictactoe-rn",
+      "--name Tic Tac Toe (RN) --color #5B5BD6 --glyph X --input /tmp/m9-in-tictactoe.txt",
+      10,
+      true,
+    );
+    const rnTttAfterTexts = opsTexts(rnTttAfter);
+    check(
+      "rn: Tic Tac Toe tap marks X and passes the turn",
+      !!rnTttAfter &&
+        rnTttAfterTexts.includes("X") &&
+        rnTttAfterTexts.includes("O's turn"),
+      rnTttAfter ? `${rnTttAfterTexts.length} texts` : "no ops",
+    );
+  } else {
+    check("rn: Tic Tac Toe tap marks X and passes the turn", false, "no cells");
+  }
+  const rnStubsOps = await appRun(
+    "rn-stubs",
+    "--name RN stubs --color #5B5BD6 --glyph S",
+  );
+  const rnStubsTexts = opsTexts(rnStubsOps);
+  check(
+    "rn: RN stubs app mounts (SafeAreaView renders, not null)",
+    !!rnStubsOps &&
+      rnStubsTexts.includes("P1-B stubs") &&
+      rnStubsTexts.includes("Tap me") &&
+      rnStubsTexts.includes("top inset 0 · shared 0 · taps 0"),
+    rnStubsOps ? `${rnStubsTexts.length} texts` : "no ops",
+  );
+  // SafeAreaView's 32px top inset (P1-B): the title is the first child
+  // of the SafeAreaView, so its rect top must sit at y=32, not y=0.
+  // The status line's "top inset 0" is the safe-area-context STUB
+  // reporting zero insets (see v2/app-build/README.md) — the two
+  // disagree by design until a real inset host function lands.
+  const rnTitle = (rnStubsOps?.texts || []).find((t) => t.t === "P1-B stubs");
+  check(
+    "rn: SafeAreaView applies the 32px top-bar inset",
+    !!rnTitle && rnTitle.y >= 32,
+    rnTitle ? `title y=${rnTitle.y}` : "no title text",
+  );
+  // Button tap: the "Tap me" Button is a Pressable + Text; tapping it
+  // must count (the stub's Gesture tap is inert by design and is not
+  // what this proves).
+  const rnTapMe = rnStubsOps ? textCenter(rnStubsOps, "Tap me") : null;
+  const rnButton = rnTapMe ? pressableFor(rnStubsOps, rnTapMe.x, rnTapMe.y) : null;
+  if (rnButton) {
+    await termCmd(
+      b,
+      `files write /tmp/m9-in-rnstubs.txt 1000 tap ${Math.round(rnButton.x)} ${Math.round(rnButton.y)}`,
+    );
+    const rnStubsAfter = await appRun(
+      "rn-stubs",
+      "--name RN stubs --color #5B5BD6 --glyph S --input /tmp/m9-in-rnstubs.txt",
+      10,
+      true,
+    );
+    const rnStubsAfterTexts = opsTexts(rnStubsAfter);
+    check(
+      "rn: Button tap counts (taps 1)",
+      !!rnStubsAfter && rnStubsAfterTexts.includes("top inset 0 · shared 0 · taps 1"),
+      rnStubsAfter ? `${rnStubsAfterTexts.length} texts` : "no ops",
+    );
+  } else {
+    check("rn: Button tap counts (taps 1)", false, "no Tap me button");
+  }
 
   // M9: move + resize, windowed, via QMP drags. The calculator
   // window's header is #8b5cf6; its box is found from the pixels,
