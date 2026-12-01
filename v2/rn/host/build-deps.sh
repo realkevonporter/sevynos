@@ -14,7 +14,12 @@
 #     it into the prefix) and dropped the install rule for
 #     API/hermes/hermes.h (copied below too). The host links the build
 #     archives via the build/hermes glob in build-host.sh, unchanged.
-#   Yoga @ 41118bd (flexbox layout; libyogacore.a + headers)
+#   Yoga, vendored (react-native 0.88.1's ReactCommon/yoga;
+#     libyogacore.a + headers) — B1a: the reconciler's Yoga is
+#     re-pinned from the standalone 41118bd fetch to the vendored
+#     copy, so the host has ONE Yoga: the one Fabric is tested
+#     against (libfabric.a's yogacore is the same vendored source).
+#     No codeload fetch for Yoga any more.
 #   Rust 1.100.0   (rustup pinned stable — Kevon's call 2026-11-24;
 #                   apt's rustc 1.75 is too old to rely on)
 # into SEVYN_V2_DEPS_DIR (default v2/rn/host/deps).
@@ -22,7 +27,8 @@
 # Layout:
 #   $DEPS_DIR/
 #     src/hermes-defe64b07e71/  extracted Hermes source
-#     src/yoga-<commit>/      extracted Yoga source
+#     (Yoga is NOT fetched — it is built from the vendored tree,
+#     v2/rn/vendor/react-native-0.88/ReactCommon/yoga, in place.)
 #     build/hermes/           Hermes CMake build dir (kept: the host links
 #                             the static archives from here, because
 #                             libhermesvm_a's PRIVATE deps — hermesVMRuntime,
@@ -76,12 +82,15 @@ HERMES_COMMIT="defe64b07e713c6e9bce98bfaff6e71e7fc84726"
 # W1 download (bytecode version 100 confirmed in source).
 HERMES_SHA256="3a0e767cab19adea632584f40e95b3a53bf1dd4e31b5680df69a305dd17740aa"
 HERMES_URL="https://codeload.github.com/facebook/hermes/tar.gz/${HERMES_COMMIT}"
-YOGA_COMMIT="41118bd3a86c637fdb43a90fd596e78375137d0f"
-YOGA_SHA256="afddb3b7c273642223d4237f82a41a5bfe1ad865fff1317ef6c38eaf7c9026a4"
-YOGA_URL="https://codeload.github.com/facebook/yoga/tar.gz/${YOGA_COMMIT}"
+# Yoga: vendored, not fetched. The reconciler's Yoga is the vendored
+# copy (react-native 0.88.1's ReactCommon/yoga) — B1a unification
+# (DESIGN.md §1.11). The version is pinned by the vendored tree, so
+# there is no commit/sha/url to pin here; the marker below records
+# the vendored version instead.
+YOGA_VENDOR_DIR="$ROOT/vendor/react-native-0.88/ReactCommon/yoga"
 RUST_VERSION="1.100.0"
 
-MARKER_CONTENT="hermes=${HERMES_COMMIT} yoga=${YOGA_COMMIT}"
+MARKER_CONTENT="hermes=${HERMES_COMMIT} yoga=vendored-0.88.1"
 
 # --- Rust toolchain (pinned) -------------------------------------------
 # rustup, exact version in the repo (recorded next to the Hermes/Yoga
@@ -136,7 +145,7 @@ fetch() {
 }
 
 fetch "$HERMES_URL" "$HERMES_SHA256" "$SRC_DIR/hermes-${HERMES_COMMIT}.tar.gz"
-fetch "$YOGA_URL" "$YOGA_SHA256" "$SRC_DIR/yoga-${YOGA_COMMIT}.tar.gz"
+# (No Yoga fetch — the vendored tree is the source; see YOGA_VENDOR_DIR.)
 
 # --- extract --------------------------------------------------------------
 # Codeload names the top dir after the ref as requested (hermes-<abbrev>),
@@ -145,10 +154,12 @@ if [ ! -d "$SRC_DIR/hermes-${HERMES_COMMIT}" ]; then
   mkdir -p "$SRC_DIR/hermes-${HERMES_COMMIT}"
   tar -xzf "$SRC_DIR/hermes-${HERMES_COMMIT}.tar.gz" -C "$SRC_DIR/hermes-${HERMES_COMMIT}" --strip-components=1
 fi
-if [ ! -d "$SRC_DIR/yoga-${YOGA_COMMIT}" ]; then
-  mkdir -p "$SRC_DIR/yoga-${YOGA_COMMIT}"
-  tar -xzf "$SRC_DIR/yoga-${YOGA_COMMIT}.tar.gz" -C "$SRC_DIR/yoga-${YOGA_COMMIT}" --strip-components=1
-fi
+# The vendored Yoga must be present (the checkout is incomplete without
+# the vendor tree — W1 vendored react-native 0.88.1 in-tree).
+[ -d "$YOGA_VENDOR_DIR/yoga" ] || {
+  echo "error: vendored Yoga not found at $YOGA_VENDOR_DIR" >&2
+  exit 1
+}
 
 # Parallelism: Hermes is a big build; use all cores but leave one free.
 if command -v nproc >/dev/null 2>&1; then
@@ -238,21 +249,33 @@ done
 mkdir -p "$PREFIX/include/hermes"
 cp "$HERMES_SRC/API/hermes/hermes.h" "$PREFIX/include/hermes/hermes.h"
 
-# --- Yoga ------------------------------------------------------------------
-YOGA_SRC="$SRC_DIR/yoga-${YOGA_COMMIT}"
+# --- Yoga (vendored) --------------------------------------------------------
+# B1a: the reconciler's Yoga is the vendored copy — the same source
+# libfabric.a's yogacore is built from (build-fabric.sh), so the host
+# has ONE Yoga and no ABI skew between the reconciler and Fabric.
+# The vendored Yoga has NO install() rule (its yoga/CMakeLists.txt
+# defines yogacore only), so the archive + headers are staged into
+# the prefix by hand below — mirroring what the standalone Yoga's
+# `cmake --install` used to do. The vendored top-level CMakeLists
+# does NOT add tests/, so no googletest workaround is needed.
+YOGA_SRC="$YOGA_VENDOR_DIR"
 YOGA_BUILD="$BUILD_DIR/yoga"
 drop_stale_build_dir "$YOGA_SRC" "$YOGA_BUILD"
 cmake -S "$YOGA_SRC" -B "$YOGA_BUILD" \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_INSTALL_PREFIX="$PREFIX"
-# Yoga's top-level CMake unconditionally adds tests/, which FetchContents
-# googletest — and `cmake --install` then tries to install libgmock.a /
-# libgtest.a (+ _main variants) even though only yogacore was built, so
-# the install dies on the missing archives. Build the four googletest
-# libs too (small, ~30s); they live in the Yoga build dir, so they add
-# nothing the host link picks up (it only scans the Hermes build dir).
-cmake --build "$YOGA_BUILD" --target yogacore gtest gtest_main gmock gmock_main --parallel "$JOBS"
-cmake --install "$YOGA_BUILD"
+cmake --build "$YOGA_BUILD" --target yogacore --parallel "$JOBS"
+# Stage the archive + headers into the prefix (no install rule upstream).
+YOGACORE_BUILT="$(find "$YOGA_BUILD" -name 'libyogacore.a' | head -n 1)"
+[ -n "$YOGACORE_BUILT" ] || { echo "error: libyogacore.a not found in $YOGA_BUILD" >&2; exit 1; }
+cp "$YOGACORE_BUILT" "$PREFIX/lib/libyogacore.a"
+# Headers: the include dir is $PREFIX/include, included as
+# <yoga/Yoga.h>; Yoga.h pulls in the subdir headers (algorithm/,
+# config/, enums/, node/, style/, ...), so copy the whole yoga/
+# header tree, preserving structure.
+mkdir -p "$PREFIX/include/yoga"
+(cd "$YOGA_SRC" && find yoga -name '*.h' -exec cp --parents {} "$PREFIX/include/" \;)
+[ -f "$PREFIX/include/yoga/Yoga.h" ] || { echo "error: Yoga.h not staged in $PREFIX/include/yoga" >&2; exit 1; }
 
 # --- verify + mark ---------------------------------------------------------
 for f in "$PREFIX/bin/hermesc" "$PREFIX/lib/libhermesvm_a.a" \
