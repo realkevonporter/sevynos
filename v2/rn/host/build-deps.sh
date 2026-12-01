@@ -160,6 +160,28 @@ fi
 [ "$JOBS" -lt 1 ] && JOBS=1
 echo "building with $JOBS parallel jobs"
 
+# A CMake build dir whose CMakeCache.txt was generated for a different
+# source dir or a different absolute path cannot be reconfigured — CMake
+# dies with "the source … does not match the source used to generate
+# cache". That is exactly what a CI cache restore delivers after a pin
+# change (old Hermes 0.13.0 cache under the new defe64b source dir) or
+# across runners (different $GITHUB_WORKSPACE path). The marker check
+# above already skipped the up-to-date case, so reaching here means a
+# rebuild — drop a build dir whose cache is stale for this source/path
+# instead of dying at configure. A matching cache is kept, so an
+# interrupted build still resumes incrementally.
+drop_stale_build_dir() {
+  _src="$1"; _build="$2"
+  if [ -f "$_build/CMakeCache.txt" ]; then
+    _cached_src="$(grep '^CMAKE_HOME_DIRECTORY:' "$_build/CMakeCache.txt" | sed 's/^[^=]*=//')"
+    _cached_dir="$(grep '^CMAKE_CACHEFILE_DIR:' "$_build/CMakeCache.txt" | sed 's/^[^=]*=//')"
+    if [ "$_cached_src" != "$_src" ] || [ "$_cached_dir" != "$_build" ]; then
+      echo "dropping stale build dir $_build (cached source $_cached_src, dir $_cached_dir)"
+      rm -rf "$_build"
+    fi
+  fi
+}
+
 # --- Hermes ---------------------------------------------------------------
 # Build only the targets the host needs (hermesvm_a + hermescompiler +
 # hermesc) so the build dir holds no lean/test archives that would clash
@@ -171,6 +193,7 @@ echo "building with $JOBS parallel jobs"
 # nothing the host link picks up.
 HERMES_SRC="$SRC_DIR/hermes-${HERMES_COMMIT}"
 HERMES_BUILD="$BUILD_DIR/hermes"
+drop_stale_build_dir "$HERMES_SRC" "$HERMES_BUILD"
 # -include string: Hermes 0.13.0's API/hermes/cdp/DomainState.h used
 # std::string (unordered_map<string, …>) but never #included <string> —
 # it relied on a transitive include that GCC 13's libstdc++ no longer
@@ -218,6 +241,7 @@ cp "$HERMES_SRC/API/hermes/hermes.h" "$PREFIX/include/hermes/hermes.h"
 # --- Yoga ------------------------------------------------------------------
 YOGA_SRC="$SRC_DIR/yoga-${YOGA_COMMIT}"
 YOGA_BUILD="$BUILD_DIR/yoga"
+drop_stale_build_dir "$YOGA_SRC" "$YOGA_BUILD"
 cmake -S "$YOGA_SRC" -B "$YOGA_BUILD" \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_INSTALL_PREFIX="$PREFIX"
