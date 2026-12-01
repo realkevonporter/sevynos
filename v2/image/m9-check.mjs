@@ -2084,7 +2084,7 @@ async function main() {
   check("rn: install rn-stubs test bundle", !!rnStubsInstall);
   const rnTttOps = await appRun(
     "tictactoe-rn",
-    "--name Tic Tac Toe (RN) --color #5B5BD6 --glyph X",
+    "--name Tictactoe --color #5B5BD6 --glyph X",
   );
   const rnTttTexts = opsTexts(rnTttOps);
   check(
@@ -2111,7 +2111,7 @@ async function main() {
     );
     const rnTttAfter = await appRun(
       "tictactoe-rn",
-      "--name Tic Tac Toe (RN) --color #5B5BD6 --glyph X --input /tmp/m9-in-tictactoe.txt",
+      "--name Tictactoe --color #5B5BD6 --glyph X --input /tmp/m9-in-tictactoe.txt",
       10,
       true,
     );
@@ -2126,10 +2126,7 @@ async function main() {
   } else {
     check("rn: Tic Tac Toe tap marks X and passes the turn", false, "no cells");
   }
-  const rnStubsOps = await appRun(
-    "rn-stubs",
-    "--name RN stubs --color #5B5BD6 --glyph S",
-  );
+  const rnStubsOps = await appRun("rn-stubs", "--name Stubs --color #5B5BD6 --glyph S");
   const rnStubsTexts = opsTexts(rnStubsOps);
   check(
     "rn: RN stubs app mounts (SafeAreaView renders, not null)",
@@ -2162,7 +2159,7 @@ async function main() {
     );
     const rnStubsAfter = await appRun(
       "rn-stubs",
-      "--name RN stubs --color #5B5BD6 --glyph S --input /tmp/m9-in-rnstubs.txt",
+      "--name Stubs --color #5B5BD6 --glyph S --input /tmp/m9-in-rnstubs.txt",
       10,
       true,
     );
