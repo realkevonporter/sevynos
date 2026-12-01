@@ -21,6 +21,11 @@ never takes down the shell.
 | `../loader/`                 | M3: the `.sevyn` loader + app daemon (C, outside `rn/` — see `v2/loader/`).                                                                                                                                                                                                    |
 | `../apps/`                   | M3: the stock-app template (one RN screen, packaged per app by `make-bundles.py`).                                                                                                                                                                                             |
 
+User apps import from `react-native`, not from this host: the
+on-device app-build toolchain (`../app-build/`) resolves the import
+to the Phase 1 shim — the import contract (what is real, what is a
+stub, what fails loudly) is documented in `../app-build/README.md`.
+
 ## Host ↔ JS contract
 
 The host installs a `Sevyn` global before running the bundle:

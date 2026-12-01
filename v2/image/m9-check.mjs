@@ -15,7 +15,10 @@
 //      (/dev/vda fallback), the real-hardware modules loaded (i915,
 //      iwlwifi, nvme) — the M9 polish proved (full-screen shell at
 //      1920x1080, move/resize drags, Settings wifi UI + app screens
-//      via `sevyn app run --headless`, wifi no-hardware state).
+//      via `sevyn app run --headless`, wifi no-hardware state, the
+//      Phase 1 React Native test apps installed from test-bundles/
+//      and run headlessly: mount + one tap, the SafeAreaView inset,
+//      the Button tap).
 //      (The full Tokrah live flow in-guest — phases A–D +
 //      interactive dock launch — is removed with it until Tokrah
 //      comes back.)
@@ -2062,6 +2065,114 @@ async function main() {
     notesOps ? `${notesTexts.length} texts` : "no ops",
   );
 
+  // P1-C: the Phase 1 React Native test apps — built at image-build
+  // time from v2/apps/test/rn-*/ and staged into test-bundles/ (the m9
+  // image has no app-build toolchain on-device, so they cannot be
+  // built in the guest). Install them from the staged bundles, then
+  // run them headlessly: mount + one tap is the CI gate for the
+  // promoted react-native shim (P1-A/P1-B) — the shim had no CI gate
+  // since the M6 job was deleted.
+  const rnTttInstall = await termCmd(
+    b,
+    "app install /usr/share/sevyn/test-bundles/tictactoe-rn.sevyn",
+  );
+  check("rn: install tictactoe-rn test bundle", !!rnTttInstall);
+  const rnStubsInstall = await termCmd(
+    b,
+    "app install /usr/share/sevyn/test-bundles/rn-stubs.sevyn",
+  );
+  check("rn: install rn-stubs test bundle", !!rnStubsInstall);
+  const rnTttOps = await appRun(
+    "tictactoe-rn",
+    "--name Tictactoe --color #5B5BD6 --glyph X",
+  );
+  const rnTttTexts = opsTexts(rnTttOps);
+  check(
+    "rn: Tic Tac Toe (RN) mounts from react-native imports",
+    !!rnTttOps && rnTttTexts.includes("Tic Tac Toe") && rnTttTexts.includes("X's turn"),
+    rnTttOps ? `${rnTttTexts.length} texts` : "no ops",
+  );
+  // One tap: the 9 board cells are the h=96 pressables (the "New
+  // game" button is h=44); tap the top-left cell and the mark + the
+  // turn change must show on the final screen.
+  const rnCells = (rnTttOps?.press || [])
+    .filter((p) => p.h >= 90 && p.h <= 102)
+    .sort((a, b) => a.y - b.y || a.x - b.x);
+  check(
+    "rn: Tic Tac Toe board has 9 tappable cells",
+    rnCells.length === 9,
+    `${rnCells.length} cell pressables`,
+  );
+  if (rnCells.length === 9) {
+    const cell = rnCells[0];
+    await termCmd(
+      b,
+      `files write /tmp/m9-in-tictactoe.txt 1000 tap ${Math.round(cell.x + cell.w / 2)} ${Math.round(cell.y + cell.h / 2)}`,
+    );
+    const rnTttAfter = await appRun(
+      "tictactoe-rn",
+      "--name Tictactoe --color #5B5BD6 --glyph X --input /tmp/m9-in-tictactoe.txt",
+      10,
+      true,
+    );
+    const rnTttAfterTexts = opsTexts(rnTttAfter);
+    check(
+      "rn: Tic Tac Toe tap marks X and passes the turn",
+      !!rnTttAfter &&
+        rnTttAfterTexts.includes("X") &&
+        rnTttAfterTexts.includes("O's turn"),
+      rnTttAfter ? `${rnTttAfterTexts.length} texts` : "no ops",
+    );
+  } else {
+    check("rn: Tic Tac Toe tap marks X and passes the turn", false, "no cells");
+  }
+  const rnStubsOps = await appRun("rn-stubs", "--name Stubs --color #5B5BD6 --glyph S");
+  const rnStubsTexts = opsTexts(rnStubsOps);
+  check(
+    "rn: RN stubs app mounts (SafeAreaView renders, not null)",
+    !!rnStubsOps &&
+      rnStubsTexts.includes("P1-B stubs") &&
+      rnStubsTexts.includes("Tap me") &&
+      rnStubsTexts.includes("top inset 0 · shared 0 · taps 0"),
+    rnStubsOps ? `${rnStubsTexts.length} texts` : "no ops",
+  );
+  // SafeAreaView's 32px top inset (P1-B): the title is the first child
+  // of the SafeAreaView, so its rect top must sit at y=32, not y=0.
+  // The status line's "top inset 0" is the safe-area-context STUB
+  // reporting zero insets (see v2/app-build/README.md) — the two
+  // disagree by design until a real inset host function lands.
+  const rnTitle = (rnStubsOps?.texts || []).find((t) => t.t === "P1-B stubs");
+  check(
+    "rn: SafeAreaView applies the 32px top-bar inset",
+    !!rnTitle && rnTitle.y >= 32,
+    rnTitle ? `title y=${rnTitle.y}` : "no title text",
+  );
+  // Button tap: the "Tap me" Button is a Pressable + Text; tapping it
+  // must count (the stub's Gesture tap is inert by design and is not
+  // what this proves).
+  const rnTapMe = rnStubsOps ? textCenter(rnStubsOps, "Tap me") : null;
+  const rnButton = rnTapMe ? pressableFor(rnStubsOps, rnTapMe.x, rnTapMe.y) : null;
+  if (rnButton) {
+    await termCmd(
+      b,
+      `files write /tmp/m9-in-rnstubs.txt 1000 tap ${Math.round(rnButton.x)} ${Math.round(rnButton.y)}`,
+    );
+    const rnStubsAfter = await appRun(
+      "rn-stubs",
+      "--name Stubs --color #5B5BD6 --glyph S --input /tmp/m9-in-rnstubs.txt",
+      10,
+      true,
+    );
+    const rnStubsAfterTexts = opsTexts(rnStubsAfter);
+    check(
+      "rn: Button tap counts (taps 1)",
+      !!rnStubsAfter && rnStubsAfterTexts.includes("top inset 0 · shared 0 · taps 1"),
+      rnStubsAfter ? `${rnStubsAfterTexts.length} texts` : "no ops",
+    );
+  } else {
+    check("rn: Button tap counts (taps 1)", false, "no Tap me button");
+  }
+
   // M9: move + resize, windowed, via QMP drags. The calculator
   // window's header is #8b5cf6; its box is found from the pixels,
   // dragged, and found again. (The headless probes above prove the
@@ -2261,33 +2372,14 @@ async function main() {
     if (!t) return null;
     return { x: t.x, y: img.height - 48 };
   };
-  // Flat-dock tile centres (appd alphabetical seed order, 15 apps at
-  // 64px, pitch 72, first centre x=456, y=height-48). Tiles never
-  // grow — the dock has no magnification — so the flat geometric
-  // centre is always the true centre; the finder stays only as a
-  // presence check. The geometry is anchored by the dock section
-  // above (Browser 456, Voice Calls 1464, pitch 72).
-  const DOCK_ORDER = [
-    "browser",
-    "calculator",
-    "calendar",
-    "camera",
-    "files",
-    "installer",
-    "messages",
-    "music",
-    "notes",
-    "photos",
-    "settings",
-    "store",
-    "terminal",
-    "video-calls",
-    "voice-calls",
-  ];
-  const flatTileCentre = (id) => ({
-    x: 456 + DOCK_ORDER.indexOf(id) * 72,
-    y: 1032,
-  });
+  // Dock clicks use the colour-found tile centre (dockTile), never a
+  // hardcoded geometry: the dock centres its row, so installing apps
+  // shifts every tile. The old flat geometry (15 apps, first centre
+  // x=456) clicked the neighbour once the two RN test apps were
+  // installed — m9 head 374f7e99: every dock click landed one tile to
+  // the right (calculator→calendar, files→installer,
+  // settings→store, terminal→video-calls) and 25 checks failed
+  // downstream of the FOCUS click.
   const countLog = (substr) =>
     logLines(b.logPath).filter((l) => l.includes(substr)).length;
   // Distinct pids for "APPD launched <id> (pid N)" lines: the serial
@@ -2330,8 +2422,14 @@ async function main() {
     const tile = dockTile(calcH.img, 139, 92, 246);
     check("window: calculator dock tile found", !!tile, JSON.stringify(tile));
     if (tile) {
-      const c = flatTileCentre("calculator");
-      await pointerClick(b.qmp, calcH.img.width, calcH.img.height, c.x, c.y, b.logPath);
+      await pointerClick(
+        b.qmp,
+        calcH.img.width,
+        calcH.img.height,
+        tile.x,
+        tile.y,
+        b.logPath,
+      );
       const remap = await waitForLog(b.logPath, /HOST FOCUS remap calculator/, 30000);
       check("window: FOCUS remap logged by the app host", !!remap);
       await sleep(2000);
@@ -2373,13 +2471,12 @@ async function main() {
     // Restore from minimized: dock click → focus remap.
     const tileMin = dockTile(minimized.img, 139, 92, 246);
     if (tileMin) {
-      const c = flatTileCentre("calculator");
       await pointerClick(
         b.qmp,
         minimized.img.width,
         minimized.img.height,
-        c.x,
-        c.y,
+        tileMin.x,
+        tileMin.y,
         b.logPath,
       );
       await sleep(2000);
@@ -2548,13 +2645,12 @@ async function main() {
     );
     const calcTile = dockTile(filesMoved.img, 139, 92, 246);
     if (calcTile) {
-      const c = flatTileCentre("calculator");
       await pointerClick(
         b.qmp,
         filesMoved.img.width,
         filesMoved.img.height,
-        c.x,
-        c.y,
+        calcTile.x,
+        calcTile.y,
         b.logPath,
       );
       await sleep(2000);
@@ -2562,13 +2658,12 @@ async function main() {
     const calcFront = await findHeader("calc-front", 139, 92, 246);
     const filesTile = dockTile(calcFront.img, 59, 130, 246);
     if (filesTile) {
-      const c = flatTileCentre("files");
       await pointerClick(
         b.qmp,
         calcFront.img.width,
         calcFront.img.height,
-        c.x,
-        c.y,
+        filesTile.x,
+        filesTile.y,
         b.logPath,
       );
       await sleep(2000);
@@ -2750,13 +2845,12 @@ async function main() {
       JSON.stringify(settingsTile),
     );
     if (settingsTile) {
-      const c = flatTileCentre("settings");
       await pointerClick(
         b.qmp,
         settingsH.img.width,
         settingsH.img.height,
-        c.x,
-        c.y,
+        settingsTile.x,
+        settingsTile.y,
         b.logPath,
       );
       await sleep(2000);
@@ -2788,8 +2882,14 @@ async function main() {
   const filesTile2 = dockTile(filesShot, 59, 130, 246);
   if (filesTile2) {
     const filesLinesBefore = logLines(b.logPath).length;
-    const c = flatTileCentre("files");
-    await pointerClick(b.qmp, filesShot.width, filesShot.height, c.x, c.y, b.logPath);
+    await pointerClick(
+      b.qmp,
+      filesShot.width,
+      filesShot.height,
+      filesTile2.x,
+      filesTile2.y,
+      b.logPath,
+    );
     const second = await waitForLog(
       b.logPath,
       /APPD launched files/,
@@ -2859,8 +2959,14 @@ async function main() {
   check("window: terminal dock tile found", !!termTile0, JSON.stringify(termTile0));
   if (termTile0) {
     const termLinesBefore = logLines(b.logPath).length;
-    const c = flatTileCentre("terminal");
-    await pointerClick(b.qmp, termShot0.width, termShot0.height, c.x, c.y, b.logPath);
+    await pointerClick(
+      b.qmp,
+      termShot0.width,
+      termShot0.height,
+      termTile0.x,
+      termTile0.y,
+      b.logPath,
+    );
     const termLaunch = await waitForLog(
       b.logPath,
       /APPD launched terminal/,
