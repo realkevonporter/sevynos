@@ -160,7 +160,17 @@ const FIRST_FRAME_BUDGET_MS = 3000;
 const RSS_BUDGET_MB = 200;
 
 // Shell / Terminal colours (as m13-check; the same shell + apps).
-const TOP_BAR_RGB = [21, 21, 28];
+// Top bar glass (polish surface (c)): the bar is the dock's glass
+// mirrored — the SAME two-layer stack, so its fill reads the dock
+// pill's (52,54,59): the edge ring's #ffffff14 paints under the fill,
+// ring 8% over the flat base #06080F is (25,27,33), then fill 12%
+// over that is (52,54,59). (A single-layer fill-over-base blend gives
+// (35,37,43) — wrong; the m4.5 run on the first head proved it: the
+// bar rendered (52,54,59) over 27,236px of the band and (35,37,43)
+// over only 4,586px. The violet aura tints the top-right corner
+// instead — the fsEdge checks count that region with its own
+// composite, (66,68,84).)
+const TOP_BAR_RGB = [52, 54, 59];
 const DOCK_RGB = [52, 54, 59];
 const TERM_HEADER_RGB = [17, 24, 39];
 const TERM_INPUT_RGB = [31, 41, 55];
@@ -328,8 +338,8 @@ function countColor(img, r, g, b, tol = 10, box = null) {
 // from rows in the header band itself, with a longest-run median
 // fallback when a wallpaper band pollutes the min/max.
 //
-// The scan starts at y=0, not y=48: with the tight Terminal
-// tolerance (±2) the top bar (21,21,28) no longer matches the
+// The scan starts at y=0, not y=32: with the tight Terminal
+// tolerance (±2) the top bar glass (52,54,59) no longer matches the
 // header colour, so the old skip is unnecessary — and the window's
 // true top IS 0 (the compositor places the first window at (0,0)).
 // `tol` defaults to the m13 ±10; Terminal call sites pass
@@ -807,7 +817,7 @@ async function screenSettled(b, timeoutMs = 120000) {
         x0: 0,
         y0: 0,
         x1: img.width,
-        y1: 48,
+        y1: 32,
       });
       const dockBg = countColor(img, ...DOCK_RGB, 10, {
         x0: 0,
@@ -1752,9 +1762,9 @@ async function main() {
   };
 
   // 1h. Maximize + rounded corners (window-button swap): the ▢
-  // middle button toggles maximize. Under Genesis the shell's 48px
+  // middle button toggles maximize. Under Genesis the shell's 32px
   // exclusive zone makes the work area start below the top bar, so
-  // a maximized window's header sits at y=48 (40px bar). The
+  // a maximized window's header sits at y=32 (40px bar). The
   // verdict is the band's TOP edge + width: top 48 + full width is
   // maximized below the bar, top 0 is fullscreen, and a windowed
   // header is only ~800 wide. The band's BOTTOM edge is NOT
@@ -1794,7 +1804,7 @@ async function main() {
             const bd = findTermHeader(curFrame);
             if (bd) cur = bd;
           } catch {}
-          if (cur && cur.right - cur.left >= W - 80 && cur.top >= 47 && cur.top <= 49) {
+          if (cur && cur.right - cur.left >= W - 80 && cur.top >= 31 && cur.top <= 33) {
             maxed = cur;
             break;
           }
@@ -1812,8 +1822,8 @@ async function main() {
             if (
               band &&
               band.right - band.left >= W - 80 &&
-              band.top >= 47 &&
-              band.top <= 49
+              band.top >= 31 &&
+              band.top <= 33
             ) {
               maxed = band;
             }
@@ -1823,7 +1833,7 @@ async function main() {
       }
     }
     check(
-      "polish: maximize fills below the top bar (header top 48, full width)",
+      "polish: maximize fills below the top bar (header top 32, full width)",
       !!maxed,
       maxed ? JSON.stringify(maxed) : "no maximized header found",
     );
@@ -1949,11 +1959,11 @@ async function main() {
   // window (the #203 restore saga), and a fullscreen window
   // presents just as slowly. The matrix also proves the maximized
   // bit survives fullscreen: exiting fullscreen from a maximized
-  // window lands back below the top bar (top 48), not windowed.
+  // window lands back below the top bar (top 32), not windowed.
   {
     const isFs = (band) => band.right - band.left >= W - 80 && band.top <= 1;
     const isMax = (band) =>
-      band.right - band.left >= W - 80 && band.top >= 47 && band.top <= 49;
+      band.right - band.left >= W - 80 && band.top >= 31 && band.top <= 33;
     const isWin = (band) => band.right - band.left < 1000 && band.right - band.left > 400;
     const waitBand = async (name, pred, timeoutMs) => {
       const deadline = Date.now() + timeoutMs;
@@ -2010,7 +2020,7 @@ async function main() {
       fsMaxed = await waitBand("genesis-shot-fs-max.ppm", isMax, 15000);
     }
     check(
-      "polish: maximize before fullscreen (header top 48, full width)",
+      "polish: maximize before fullscreen (header top 32, full width)",
       !!fsMaxed,
       fsMaxed ? JSON.stringify(fsMaxed) : "no maximized header found",
     );
@@ -2030,7 +2040,7 @@ async function main() {
       fsBackToMax = await waitBand("genesis-shot-fs-back-to-max.ppm", isMax, 15000);
     }
     check(
-      "polish: fullscreen exit returns to maximized (header top 48)",
+      "polish: fullscreen exit returns to maximized (header top 32)",
       !!fsBackToMax,
       fsBackToMax ? JSON.stringify(fsBackToMax) : "no maximized header found",
     );
@@ -2097,7 +2107,7 @@ async function main() {
   try {
     const frame = await shot(b.qmp, join(OUT, "genesis-shot-shell-alive.ppm"));
     shellAlive =
-      countColor(frame, ...TOP_BAR_RGB, 10, { x0: 0, y0: 0, x1: W, y1: 48 }) > 10000;
+      countColor(frame, ...TOP_BAR_RGB, 10, { x0: 0, y0: 0, x1: W, y1: 32 }) > 10000;
   } catch {}
   check("close: Shell still paints after the Terminal closes", shellAlive);
 

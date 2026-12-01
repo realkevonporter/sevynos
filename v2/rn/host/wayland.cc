@@ -118,20 +118,19 @@ void Wayland::createSurface() {
           layerSurface_, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP |
                              ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
                              ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
-      // Polish surface (b): the shell reserves its 48px top bar, so
+      // Polish surface (c): the shell reserves its 32px top bar, so
       // a maximized window fills the work area below it (the
       // compositor's non_exclusive_zone) instead of covering the bar.
-      // Surface (c) shrinks the bar to 32px and the zone follows.
       // NOTE the anchor deliberately omits BOTTOM: Smithay's
       // layer-map arrange() applies a surface's exclusive zone
       // from the edge(s) it is anchored to, and a surface anchored
       // TOP+BOTTOM hits the TOP&&BOTTOM arm, which reserves from
-      // the LEFT (work area {48,0,1232,800} — wrong). Anchored
+      // the LEFT (work area {32,0,1248,800} — wrong). Anchored
       // TOP|LEFT|RIGHT the LEFT&&RIGHT arm reserves from the top
-      // (work area {0,48,1280,752}). The surface geometry is
+      // (work area {0,32,1280,768}). The surface geometry is
       // unchanged either way: its size is explicit (1280x800 at
       // (0,0)), the anchor only steers the zone computation.
-      zwlr_layer_surface_v1_set_exclusive_zone(layerSurface_, 48);
+      zwlr_layer_surface_v1_set_exclusive_zone(layerSurface_, 32);
       zwlr_layer_surface_v1_set_keyboard_interactivity(
           layerSurface_,
           ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);

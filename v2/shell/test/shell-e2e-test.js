@@ -134,7 +134,7 @@ const lastPresent = () => Sevyn._presents[Sevyn._presents.length - 1];
 // that size — otherwise the button counts as a 15th tile.
 const AI_BUTTON_SIZE = 56;
 // Tile pressables, left to right. The tray power button (#100) is also a
-// rect with a nodeId, but it lives in the top tray (y < 48); the dock
+// rect with a nodeId, but it lives in the top tray (y < 32); the dock
 // tiles are below it, so the y filter keeps it out of the count.
 // Dock tiles are the only SQUARE pressables down here: the desktop
 // "New folder" / "New text file" actions are 132x34 and the desktop
@@ -147,7 +147,7 @@ const tiles = (ops) =>
         o.nodeId != null &&
         o.nodeId >= 0 &&
         o.type === "rect" &&
-        o.y >= 48 &&
+        o.y >= 32 &&
         o.w === o.h &&
         o.w > 10 &&
         o.w !== AI_BUTTON_SIZE,
@@ -874,16 +874,16 @@ check("desktop marquee: drag selects both icons, one icon, click changes nothing
 check(
   "desktop drop: file drag highlights the surface and drops into /data/Desktop",
   () => {
-    // The overlay fills the desktop surface between the 48px top
-    // bar and the 56px dock: 1024 wide, 664 tall, at y=48.
+    // The overlay fills the desktop surface between the 32px top
+    // bar and the 56px dock: 1024 wide, 680 tall, at y=32.
     function dropHoverPresent() {
       return lastPresent().ops.some(
         (o) =>
           o.type === "rect" &&
           o.color === "#5B5BD626" &&
           o.w === 1024 &&
-          o.h === 664 &&
-          o.y === 48,
+          o.h === 680 &&
+          o.y === 32,
       );
     }
     const moveBefore = Sevyn._logs.filter((l) =>

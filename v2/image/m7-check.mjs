@@ -525,11 +525,11 @@ async function screenSettled(b, timeoutMs = 30000) {
   while (Date.now() - settleStart < timeoutMs) {
     try {
       const img = await shot(b.qmp, shotPath);
-      const topBar = countColor(img, 21, 21, 28, 10, {
+      const topBar = countColor(img, 52, 54, 59, 10, {
         x0: 0,
         y0: 0,
         x1: img.width,
-        y1: 48,
+        y1: 32,
       });
       const dockBg = countColor(img, 52, 54, 59, 10, {
         x0: 0,

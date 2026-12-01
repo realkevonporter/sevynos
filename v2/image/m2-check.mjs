@@ -398,7 +398,10 @@ async function main() {
       await sleep(1000);
       continue;
     }
-    // Top bar #15151c (21,21,28); dock glass (52,54,59) — the pill
+    // Top bar glass (52,54,59) — polish surface (c): the bar mirrors
+    // the dock's two-layer glass (ring #ffffff14 under fill #ffffff1f),
+    // so its fill reads the dock pill's (52,54,59); dock glass (52,54,59)
+    // — the pill
     // interior: the edge ring's #ffffff14 paints under the pill,
     // then the pill's own #ffffff1f fill composites over it, over
     // the default wallpaper's flat base #06080F (the auras do not
@@ -408,7 +411,7 @@ async function main() {
     // what's behind.) The band is the bottom 128px of the frame —
     // the pill sits at the bottom with an 8px margin, so this holds
     // at any surface size (CI runs at 1280x800, not 1024x768).
-    topBar = countColor(img, 21, 21, 28, 10, { x0: 0, y0: 0, x1: img.width, y1: 48 });
+    topBar = countColor(img, 52, 54, 59, 10, { x0: 0, y0: 0, x1: img.width, y1: 32 });
     dockBg = countColor(img, 52, 54, 59, 10, {
       x0: 0,
       y0: img.height - 128,
@@ -562,7 +565,7 @@ async function main() {
   // in this image it returns false — so a click here logs LAUNCH
   // but shows no "Starting…". (Real launching, with the
   // "Starting…" state, is m3-check's job.)
-  const mainDiff = diffBox(shotBefore, shotAfter, { x0: 0, y0: 48, x1: W, y1: H - 128 });
+  const mainDiff = diffBox(shotBefore, shotAfter, { x0: 0, y0: 32, x1: W, y1: H - 128 });
   check(
     "screen: main area unchanged after click (no fake Starting…)",
     mainDiff < 100,
@@ -589,7 +592,7 @@ async function main() {
       x0: 600,
       y0: 0,
       x1: W,
-      y1: 48,
+      y1: 32,
     });
     if (trayDiff <= 20) await sleep(1000);
   }
@@ -625,7 +628,7 @@ async function main() {
   // 7. Final frame still shows the shell, then clean poweroff.
   const shotFinal = join(OUT, "m2-shot-final.ppm");
   const imgFinal = await shot(qmp, shotFinal);
-  const fTop = countColor(imgFinal, 21, 21, 28, 10, { x0: 0, y0: 0, x1: W, y1: 48 });
+  const fTop = countColor(imgFinal, 52, 54, 59, 10, { x0: 0, y0: 0, x1: W, y1: 32 });
   const fDock = countColor(imgFinal, 52, 54, 59, 10, {
     x0: 0,
     y0: H - 128,

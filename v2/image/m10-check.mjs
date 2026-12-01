@@ -530,11 +530,11 @@ async function screenSettled(b, timeoutMs = 30000) {
   while (Date.now() - settleStart < timeoutMs) {
     try {
       const img = await shot(b.qmp, shotPath);
-      const topBar = countColor(img, 21, 21, 28, 10, {
+      const topBar = countColor(img, 52, 54, 59, 10, {
         x0: 0,
         y0: 0,
         x1: img.width,
-        y1: 48,
+        y1: 32,
       });
       // M9: the dock sits at the bottom of the CURRENT frame (1920x1080
       // in this check, not the M7 1024x768) — measure from the frame.
@@ -971,12 +971,17 @@ async function main() {
   );
   let fsEdge = false;
   if (settled) {
+    // Top-right corner: inside the violet aura circle, so the glass
+    // composite there is (66,68,84) — aura rgba(139,156,254,0.20)
+    // over the flat base is (32,37,62), then grain veil, ring, fill:
+    // the same two-layer stack as the flat band, over the aura
+    // instead of the base. Measured on the m4.5 run's final frame.
     fsEdge =
-      countColor(settled, 21, 21, 28, 10, {
+      countColor(settled, 66, 68, 84, 10, {
         x0: 1728,
         y0: 0,
         x1: 1920,
-        y1: 48,
+        y1: 32,
       }) > 1000;
   }
   check("m10: top bar spans the full 1920 width", fsEdge);

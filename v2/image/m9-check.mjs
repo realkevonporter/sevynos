@@ -635,11 +635,20 @@ async function screenSettled(b, timeoutMs = 30000) {
   while (Date.now() - settleStart < timeoutMs) {
     try {
       const img = await shot(b.qmp, shotPath);
-      const topBar = countColor(img, 21, 21, 28, 10, {
+      // Top bar glass (polish surface (c)): the bar is the dock's
+      // glass mirrored — the SAME two-layer stack, so the fill reads
+      // the dock's (52,54,59), not a single-layer blend: the edge
+      // ring's #ffffff14 paints under the fill, so ring 8% over the
+      // flat base #06080F is (25,27,33), then fill 12% over that is
+      // (52,54,59). (A single-layer fill-over-base blend gives
+      // (35,37,43) — wrong; the m4.5 run on the first head proved it:
+      // the bar rendered (52,54,59) over 27,236px and (35,37,43)
+      // over only 4,586px.)
+      const topBar = countColor(img, 52, 54, 59, 10, {
         x0: 0,
         y0: 0,
         x1: img.width,
-        y1: 48,
+        y1: 32,
       });
       // M9: the dock sits at the bottom of the CURRENT frame (1920x1080
       // in this check, not the M7 1024x768) — measure from the frame.
@@ -1020,7 +1029,7 @@ function findInputBars(img, minW = 300) {
   // the bars below require h 24..32, and its icons are not #1f2937.
   // (Verified on the head-5 union shot: full-height scan finds
   // exactly the two Terminal bars, no dock false positive.)
-  for (let y = 48; y < H; y++) {
+  for (let y = 32; y < H; y++) {
     let best = null;
     let runX = 0;
     let runLen = 0;
@@ -1501,12 +1510,17 @@ async function main() {
   );
   let fsEdge = false;
   if (settled) {
+    // Top-right corner: inside the violet aura circle, so the glass
+    // composite there is (66,68,84) — aura rgba(139,156,254,0.20)
+    // over the flat base is (32,37,62), then grain veil, ring, fill:
+    // the same two-layer stack as the flat band, over the aura
+    // instead of the base. Measured on the m4.5 run's final frame.
     fsEdge =
-      countColor(settled, 21, 21, 28, 10, {
+      countColor(settled, 66, 68, 84, 10, {
         x0: 1728,
         y0: 0,
         x1: 1920,
-        y1: 48,
+        y1: 32,
       }) > 1000;
   }
   check("m9: top bar spans the full 1920 width", fsEdge);
@@ -2244,7 +2258,7 @@ async function main() {
   const calcShot0 = await shot(b.qmp, join(OUT, "m9-shot-calc0.ppm"));
   const header0 = colorBox(calcShot0, 139, 92, 246, 12, {
     x0: 0,
-    y0: 48,
+    y0: 32,
     x1: calcShot0.width,
     y1: calcShot0.height - 96, // above the dock (its icon is #8b5cf6 too)
   });
@@ -2269,7 +2283,7 @@ async function main() {
     const calcShot1 = await shot(b.qmp, join(OUT, "m9-shot-calc1.ppm"));
     const header1 = colorBox(calcShot1, 139, 92, 246, 12, {
       x0: 0,
-      y0: 48,
+      y0: 32,
       x1: calcShot1.width,
       y1: calcShot1.height - 96, // above the dock (its icon is #8b5cf6 too)
     });
@@ -2306,7 +2320,7 @@ async function main() {
       const calcShot2 = await shot(b.qmp, join(OUT, "m9-shot-calc2.ppm"));
       const header2 = colorBox(calcShot2, 139, 92, 246, 12, {
         x0: 0,
-        y0: 48,
+        y0: 32,
         x1: calcShot2.width,
         y1: calcShot2.height - 96, // above the dock (its icon is #8b5cf6 too)
       });
@@ -2337,7 +2351,7 @@ async function main() {
         const calcShot3 = await shot(b.qmp, join(OUT, "m9-shot-calc3.ppm"));
         const header3 = colorBox(calcShot3, 139, 92, 246, 12, {
           x0: 0,
-          y0: 48,
+          y0: 32,
           x1: calcShot3.width,
           y1: calcShot3.height - 96, // above the dock (its icon is #8b5cf6 too)
         });
@@ -2382,7 +2396,7 @@ async function main() {
   // header is an 800x40 solid strip (~32000 pixels, minus the
   // rounded corners); a covered window shows only a few stray
   // pixels, which is not "found".
-  const findHeader = async (tag, r, g, bl, tol = 12, y0 = 48) => {
+  const findHeader = async (tag, r, g, bl, tol = 12, y0 = 32) => {
     const img = await shot(b.qmp, join(OUT, `m9-shot-win-${tag}.ppm`));
     const box = colorBox(img, r, g, bl, tol, {
       x0: 0,
@@ -2404,12 +2418,13 @@ async function main() {
   // was NOT timing: an old-size commit after set_maximized poisoned
   // the reposition. Fixed in the host by deferring presents while a
   // maximize/unmaximize is in flight — see sizeChangePending_ in
-  // v2/rn/host/wayland.h.) A maximized window's header sits at
-  // y=48..88 (below the shell's 48px top bar, polish surface (b)),
-  // so the maximize poll searches from y0=0: a misconfigured zone
-  // would put the header at y=0, and the predicate (y >= 48)
-  // rejects it instead of missing it.
-  const waitHeader = async (tag, r, g, bl, pred, timeoutMs = 15000, y0 = 48) => {
+  // v2/rn/host/wayland.h.) This image runs WESTON (no layer-shell,
+  // no exclusive zone), so a maximized window fills the output from
+  // y=0 — the below-the-top-bar proof lives in genesis-check. The
+  // header-search default y0=32 skips the shell's 32px top bar band
+  // (polish surface (c)); the maximize/fullscreen polls pass y0=0
+  // explicitly because the header they want IS at y=0.
+  const waitHeader = async (tag, r, g, bl, pred, timeoutMs = 15000, y0 = 32) => {
     const deadline = Date.now() + timeoutMs;
     let last = null;
     do {
@@ -2559,7 +2574,7 @@ async function main() {
     // This image runs WESTON, which has no layer-shell: there is
     // no exclusive zone, so the work area IS the output and a
     // maximized window fills it from y=0. (The below-the-top-bar
-    // proof — header at y=48 under the shell's 48px exclusive
+    // proof — header at y=32 under the shell's 32px exclusive
     // zone — lives in genesis-check, which runs the Genesis image.)
     // Maximize: the ▢ button is the middle of the three (✕ is the
     // rightmost 28px + 12px padding). Restore is the same spot.
@@ -2978,14 +2993,14 @@ async function main() {
   // appears without a manual refresh. It is the only icon on the
   // desktop (the drag created /data/Desktop), a 40x48 white
   // document (Yaru icon, document-violet.png) at the first grid
-  // slot — the icon is centred in the 104px cell at (56,78). The
+  // slot — the icon is centred in the 104px cell at (56,62). The
   // search region stops above the name text, which is white too.
   const deskShot = await shot(b.qmp, join(OUT, "m9-shot-drag-desktop.ppm"));
   const deskIcon = colorBox(deskShot, 255, 255, 255, 12, {
     x0: 50,
-    y0: 74,
+    y0: 58,
     x1: 102,
-    y1: 130,
+    y1: 114,
   });
   check(
     "m9: dragged file leaves a desktop icon (40x48 white document)",
@@ -3434,8 +3449,9 @@ async function main() {
 
   // Tray power menu: boot a third time, tap the Power button in the
   // top bar (fixed 64px wide, right edge at 1920-16 — centre
-  // 1872,24), prove the menu paints, then tap Shut Down and prove
-  // the guest powers off through the tray path.
+  // 1872,16; the button is 28 tall in the 32px bar), prove the menu
+  // paints, then tap Shut Down and prove the guest powers off
+  // through the tray path.
   const b3 = await boot("power-tray");
   await connectSockets(b3);
   const ready3 = await waitForLog(b3.logPath, /SEVYNOS_M5_READY/, 300000);
@@ -3446,9 +3462,9 @@ async function main() {
   if (settled3) {
     powerBtn = countColor(settled3, 38, 38, 46, 10, {
       x0: 1840,
-      y0: 6,
+      y0: 2,
       x1: 1904,
-      y1: 42,
+      y1: 30,
     });
   }
   check(
@@ -3456,7 +3472,7 @@ async function main() {
     powerBtn > 500,
     `btn=${powerBtn}`,
   );
-  await pointerDrag(b3.qmp, 1920, 1080, 1872, 24, 1872, 24);
+  await pointerDrag(b3.qmp, 1920, 1080, 1872, 16, 1872, 16);
   const powerTap = await waitForLog(
     b3.logPath,
     /POINTER nodeId \d+ inst Pressable onPress true testID tray-power/,
@@ -3469,9 +3485,9 @@ async function main() {
     const menuShot = await shot(b3.qmp, join(OUT, "m9-shot-power-menu.ppm"));
     menuPx = countColor(menuShot, 31, 41, 55, 10, {
       x0: 1704,
-      y0: 48,
+      y0: 32,
       x1: 1904,
-      y1: 136,
+      y1: 120,
     });
   } catch {}
   check("shutdown: power menu paints (#1f2937)", menuPx > 10000, `menu=${menuPx}`);
@@ -3480,7 +3496,7 @@ async function main() {
   // expected outcome here, not a failure. The tap itself is proven
   // by the log + exit checks below, which still gate the probe.
   try {
-    await pointerDrag(b3.qmp, 1920, 1080, 1804, 70, 1804, 70);
+    await pointerDrag(b3.qmp, 1920, 1080, 1804, 54, 1804, 54);
   } catch (e) {
     console.log(`note: tray shutdown drag ended with the guest: ${e.message}`);
   }
