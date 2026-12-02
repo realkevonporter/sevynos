@@ -259,6 +259,10 @@ export function Files(): React.ReactElement {
     target: string | null;
   } | null>(null);
   const seenMounts = React.useRef<Set<string>>(new Set(volumes.map((v) => v.mountPoint)));
+  // The volume-refresh interval reads the path through a ref, so the
+  // effect below can run once with an empty dep list (see Camera.tsx).
+  const pathRef = React.useRef(path);
+  pathRef.current = path;
   const color = Sevyn.appColor;
   // Polish surface (b): the title bar dims when the window loses
   // keyboard focus.
@@ -288,6 +292,49 @@ export function Files(): React.ReactElement {
     Sevyn.log("FILES listed " + next + " (" + r.entries.length + ")");
     refreshVolumes(next);
   }
+
+  // A newly inserted stick must appear without reopening Files:
+  // refresh the volume list on a timer while this window is the
+  // active one (the mount daemon polls the same way; 3 s keeps
+  // insert-to-sidebar latency under ~5 s). Polling only while active
+  // matches the Camera preview / Music position pattern — no work
+  // while the window sits in the background — and the effect re-run
+  // on focus change clears the timer.
+  // The appId guard stops a stale poll: the e2e harness runs several
+  // apps in one process and unmount does not flush effect cleanups
+  // there, so a replaced app's timer would otherwise survive and
+  // keep the process alive (the mock's own _reset note records the
+  // same leak for the Terminal's setTimeout). On-device each app is
+  // its own process, so appId never changes while Files runs.
+  // refreshVolumes already handles the unplug case (it navigates back
+  // to /data with a "Device unplugged" status when the browsed path
+  // vanishes), so the timer also covers eject-while-browsing.
+  // A self-rescheduling setTimeout, not setInterval: the host
+  // (v2/rn/host/sevyn-rn-host.cc) installs setTimeout /
+  // clearTimeout only — there is no setInterval in the app's
+  // runtime. (Same shape as the shell's hourly sync in Shell.tsx.)
+  React.useEffect(() => {
+    if (!windowActive) return undefined;
+    const myId = Sevyn.appId;
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const tick = (): void => {
+      if (stopped || Sevyn.appId !== myId) return;
+      refreshVolumes(pathRef.current);
+      if (!stopped && Sevyn.appId === myId) {
+        timer = setTimeout(tick, 3000);
+      }
+    };
+    timer = setTimeout(tick, 3000);
+    return () => {
+      stopped = true;
+      if (timer !== undefined) clearTimeout(timer);
+    };
+    // refreshVolumes is stable by construction (it only touches refs
+    // and stable setters); the effect re-runs only when the window's
+    // active state changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [windowActive]);
 
   function selectedEntries(): Entry[] {
     const picked = new Set(selection.selected);

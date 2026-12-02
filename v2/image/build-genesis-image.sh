@@ -368,6 +368,12 @@ gcc -O2 -Wall -Wextra -o "$BUILD_TMP/sevyn-loader" \
   "$ROOT/loader/verify.c" -lcrypto
 gcc -O2 -Wall -Wextra -o "$BUILD_TMP/sevyn-appd" \
   "$ROOT/loader/sevyn-appd.c" "$ROOT/loader/json.c"
+# The USB mount daemon: watches /sys/block for removable sticks and
+# mounts them under /media/<label> so Files lists them (`sevyn files
+# volumes` only reports what is already mounted — nothing else mounts
+# a stick on insert). Pure libc, no new dependencies.
+gcc -O2 -Wall -Wextra -o "$BUILD_TMP/sevyn-mountd" \
+  "$ROOT/loader/sevyn-mountd.c"
 gcc -O2 -Wall -Wextra -o "$BUILD_TMP/ed25519-sign" \
   "$ROOT/loader/ed25519-sign.c" -lcrypto
 
@@ -862,6 +868,7 @@ python3 "$ROOT/image/copy-closure.py" "$SYSROOT" "$STAGE" \
   "$BUILD_TMP/sevyn-status-client:/usr/local/bin/sevyn-status-client" \
   "$BUILD_TMP/sevyn-loader:/usr/local/bin/sevyn-loader" \
   "$BUILD_TMP/sevyn-appd:/usr/local/bin/sevyn-appd" \
+  "$BUILD_TMP/sevyn-mountd:/usr/local/bin/sevyn-mountd" \
   "$BUILD_TMP/sevyn-aid:/usr/local/bin/sevyn-aid" \
   "$BUILD_TMP/muse-ai:/usr/share/sevyn/ai/backends/muse-ai" \
   "$BUILD_TMP/sevyn-updated:/usr/local/bin/sevyn-updated" \
@@ -1365,6 +1372,11 @@ fi
 # unprovable in QEMU and unusable on real hardware. xhci-hcd is
 # built into the kernel; xhci-pci was already staged. The dep
 # closure (scsi_mod) resolves via modinfo.
+# USB auto-mount: exfat + ntfs3 — the exFAT/NTFS drivers for removable
+# sticks (vfat is built into the kernel). The init insmods every staged
+# module at boot (sevyn-modules.txt), so these are loaded before
+# mountd starts. The build fails loudly if either is absent from the
+# sysroot — that is the verification.
 # AI relay 1a: wireguard — the in-kernel WireGuard module the
 # Tailscale mesh runs on. It lives in the BASE linux-modules
 # package (not -extra), CONFIG_WIREGUARD=m, so no new apt install
@@ -1379,6 +1391,7 @@ python3 "$ROOT/image/stage-modules.py" "$SYSROOT" "$kernel_version" "$STAGE" \
   uvcvideo videodev videobuf2-common videobuf2-memops videobuf2-v4l2 \
   i2c-hid-acpi i2c-hid hid-multitouch intel-lpss-pci \
   nls_iso8859-1 nls_utf8 \
+  exfat ntfs3 \
   usb-storage uas sd_mod \
   wireguard
 
@@ -1675,6 +1688,14 @@ echo "M5 init: $WIFI"
 # owns /run/sevyn-apps.sock. The shell connects to it for its dock
 # list and launches; the harness drives it over /dev/ttyS2.
 /usr/local/bin/sevyn-appd &
+# Mount daemon: watches for removable USB sticks and mounts them under
+# /media/<label> so Files lists them. Starts after the udevd settle
+# above, so /sys/block is populated; its log goes to /data/logs/
+# mountd.log — /data is the persistent data disk, so the log survives
+# a reboot/poweroff (a /tmp log would be destroyed with the guest).
+mkdir -p /media /data/logs
+/usr/local/bin/sevyn-mountd >/data/logs/mountd.log 2>&1 &
+echo "M7 init: mountd started @ $(cut -d" " -f1 /proc/uptime)s"
 # AI daemon (M4.5): owns /run/sevyn-ai.sock. Starts after appd +
 # statusd so its first ASK can reach both. The harness drives it over
 # /dev/ttyS4; the Terminal and Settings drive it through `sevyn ai`.
