@@ -16,13 +16,16 @@
 // blue forest aerial (winding road, mist) over the same midnight
 // base as "macos", as a PNG staged under
 // /usr/share/sevyn/shell/wallpapers/.
+// "glow" is the second: a dark teal-blue glowing forest (mist,
+// glowing blue plants) — the background of the Safari Start Page
+// mockup — over the same midnight base, staged the same way.
 // Bundled image wallpapers ARE supported: a variant may name an
 // asset PNG staged with the shell. User files are still not
 // supported — there is no binary read for user files, so only
 // assets shipped in the image can be wallpapers.
 
 export type WallpaperStyle =
-  "default" | "solid" | "cosmic" | "minimal" | "macos" | "macos-light" | "frost";
+  "default" | "solid" | "cosmic" | "minimal" | "macos" | "macos-light" | "frost" | "glow";
 
 export const WALLPAPER_STYLES: readonly { label: string; value: WallpaperStyle }[] = [
   { label: "Default", value: "default" },
@@ -32,6 +35,7 @@ export const WALLPAPER_STYLES: readonly { label: string; value: WallpaperStyle }
   { label: "macOS", value: "macos" },
   { label: "macOS Light", value: "macos-light" },
   { label: "Frost", value: "frost" },
+  { label: "Glow", value: "glow" },
 ];
 
 /** Flat colors offered for the solid wallpaper style. */
@@ -59,7 +63,8 @@ export function isWallpaperStyle(
     value === "minimal" ||
     value === "macos" ||
     value === "macos-light" ||
-    value === "frost"
+    value === "frost" ||
+    value === "glow"
   );
 }
 
@@ -110,6 +115,7 @@ export interface WallpaperVariantSpec {
 // Bundled image wallpapers: staged into the image under
 // /usr/share/sevyn/shell/wallpapers/ (see build-m13-image.sh).
 export const FROST_WALLPAPER_PATH = "/usr/share/sevyn/shell/wallpapers/frost.png";
+export const GLOW_WALLPAPER_PATH = "/usr/share/sevyn/shell/wallpapers/glow.png";
 
 export function wallpaperVariantFor(
   style: WallpaperStyle | undefined,
@@ -232,6 +238,17 @@ export function wallpaperVariantFor(
         horizon: false,
         grain: false,
         image: FROST_WALLPAPER_PATH,
+      });
+    case "glow":
+      // Glowing-forest photographic wallpaper from the Safari Start
+      // Page mockup: dark teal-blue forest, same midnight base as
+      // frost, no auras — the photo carries the scene.
+      return Object.freeze({
+        background: "#0c0a26",
+        auras: Object.freeze([]),
+        horizon: false,
+        grain: false,
+        image: GLOW_WALLPAPER_PATH,
       });
     case "minimal":
       return Object.freeze({
