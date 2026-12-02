@@ -605,10 +605,7 @@ if (!HERMESC) {
       metro.env,
     );
     assert.equal(r.status, 0, r.stderr);
-    assert.match(
-      r.stdout,
-      /built .*rn-fabric-hello\\.sevyn \\(rn-fabric-hello 1\\.0\\.0\\)/,
-    );
+    assert.match(r.stdout, /built .*rn-fabric-hello\.sevyn \(rn-fabric-hello 1\.0\.0\)/);
     const manifest = assertBundle(out, "rn-fabric-hello", "1.0.0", []);
     assert.equal(manifest.renderer, "fabric", "output manifest names renderer fabric");
     const jsOut = path.join(TMP, "rn-fabric-hello.js");
