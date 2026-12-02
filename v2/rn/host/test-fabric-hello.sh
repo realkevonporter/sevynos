@@ -75,9 +75,13 @@ fail() { echo "FAIL: $1" >&2; echo "--- host log ---" >&2; cat "$LOG" >&2; exit 
 grep -q "SEVYN_FABRIC_BOOTSTRAP" "$LOG" || fail "no SEVYN_FABRIC_BOOTSTRAP (Fabric did not start)"
 grep -q "SEVYN_FABRIC_MOUNT" "$LOG" || fail "no SEVYN_FABRIC_MOUNT (no mount transaction logged)"
 # The Text node: "Hello, SevynOS — Fabric is live" at fontSize 20 in a
-# 220px card wraps to two lines (line height 25) → frame height 50.
-# The frame is printed as WxH; the width depends on the wrap, the
-# height is the proof the TextLayoutManager measured + wrapped.
-grep -qE "SEVYN_FABRIC_MOUNT (Create|Update) Paragraph .* [0-9]+x50" "$LOG" || \
-  fail "no Paragraph mutation with a two-line frame height (50)"
+# 220px card wraps to two lines (line height 25) → raw height 50, but the
+# frame is 51: measure() rounds through Meta's
+# internal_roundTextMeasurementToPixelGrid, which adds a 0.001 epsilon
+# before ceil so a height sitting exactly on a pixel boundary gains one
+# pixel (RN #53450 — without it the final line can clip). The frame is
+# printed as WxH; the width depends on the wrap, the height is the proof
+# the TextLayoutManager measured + wrapped.
+grep -qE "SEVYN_FABRIC_MOUNT (Create|Update) Paragraph .* [0-9]+x51" "$LOG" || \
+  fail "no Paragraph mutation with a two-line frame height (51)"
 echo "PASS: fabric hello mounted (bootstrap + mount log + two-line Paragraph)"
