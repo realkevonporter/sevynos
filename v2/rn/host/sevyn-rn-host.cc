@@ -2598,6 +2598,11 @@ int RnHost::run() {
   // (an inline image build) — a fabric bundle fails loudly there
   // instead of silently running as reconciler.
   if (isApp && readRenderer() == "fabric") {
+#ifdef SEVYN_HAVE_FABRIC
+    // Force the linker to extract sevyn-fabric.cc.o from libfabric.a:
+    // a weak reference alone never triggers archive extraction.
+    sevyn::fabric::fabricLinkAnchor();
+#endif
     if (!sevyn::fabric::createFabricRuntime) {
       logLine("HOST fabric bundle requested but this host was built "
               "without libfabric.a (fabric runtime not linked)");

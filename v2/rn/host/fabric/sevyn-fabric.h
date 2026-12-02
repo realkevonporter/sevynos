@@ -87,4 +87,15 @@ __attribute__((weak)) std::unique_ptr<FabricRuntime> createFabricRuntime(
     int height,
     const std::string& moduleName);
 
+// Link anchor: a STRONG (non-weak) symbol defined in libfabric.a.
+// GNU ld extracts members from a static archive only to satisfy strong
+// undefined references — a weak reference to createFabricRuntime never
+// pulls sevyn-fabric.cc.o out of the archive, so the weak symbol stays
+// null even though libfabric.a is on the link line. The host calls this
+// (under SEVYN_HAVE_FABRIC, defined by build-host.sh) before the null
+// check, forcing the extraction. Inline image builds do not define
+// SEVYN_HAVE_FABRIC and never reference it, so their weak symbols still
+// resolve to null as designed.
+void fabricLinkAnchor();
+
 } // namespace sevyn::fabric

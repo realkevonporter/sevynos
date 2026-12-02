@@ -121,7 +121,12 @@ if ! pkg-config --exists egl glesv2 wayland-egl; then
   exit 1
 fi
 # shellcheck disable=SC2086
-g++ -O2 -std=c++17 -Wall -Wextra -DSEVYN_HAVE_EGL=1 \
+# SEVYN_HAVE_FABRIC=1: the host references the strong fabricLinkAnchor,
+# forcing ld to extract sevyn-fabric.cc.o from libfabric.a (a weak
+# reference to createFabricRuntime alone never triggers extraction).
+# Inline image builds do not define it, so their hosts keep the weak
+# symbols null as designed.
+g++ -O2 -std=c++17 -Wall -Wextra -DSEVYN_HAVE_EGL=1 -DSEVYN_HAVE_FABRIC=1 \
   -I"$HOST_DIR" -I"$BUILD_TMP" \
   -I"$PREFIX/include" -I"$HERMES_SRC/public" \
   $(pkg-config --cflags wayland-client wayland-cursor freetype2 libpng egl glesv2 wayland-egl) \

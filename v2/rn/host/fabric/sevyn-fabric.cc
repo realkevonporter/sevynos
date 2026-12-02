@@ -194,6 +194,11 @@ void FabricRuntime::induceBeat() {
     impl_->eventBeat->induceBeat();
 }
 
+// Link anchor (see sevyn-fabric.h): a strong symbol in the same object
+// as createFabricRuntime, so extracting it also defines the weak entry
+// point. The call itself is the reference; the function does nothing.
+void fabricLinkAnchor() {}
+
 std::unique_ptr<FabricRuntime> createFabricRuntime(
     facebook::jsi::Runtime& runtime, int width, int height, const std::string& moduleName) {
   return std::make_unique<FabricRuntime>(runtime, width, height, moduleName);
