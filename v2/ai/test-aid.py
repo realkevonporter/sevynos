@@ -347,7 +347,7 @@ def main():
     sevyn_build = subprocess.run(
         ["gcc", "-O2", "-Wall", "-Wextra",
          "-o", str(sevyn_bin), str(HERE.parent / "update" / "sevyn.c"),
-         "-lcrypto"],
+         "-lssl", "-lcrypto"],
         capture_output=True, text=True)
     if sevyn_build.returncode != 0:
         print("FAIL: build of sevyn failed")

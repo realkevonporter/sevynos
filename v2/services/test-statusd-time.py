@@ -196,10 +196,11 @@ def main():
 
     # 0. Both C files build warning-free (the image build uses
     # -Wall -Wextra; a warning here is a failure). sevyn.c links
-    # libcrypto since Phase 2 (relay Ed25519 via OpenSSL EVP);
-    # -lcrypto is harmless on statusd.c, which does not use it.
+    # libcrypto since Phase 2 (relay Ed25519 via OpenSSL EVP) and
+    # libssl since Sevyn ID PR 1 (the `sevyn id` TLS exchange);
+    # -lssl -lcrypto is harmless on statusd.c, which uses neither.
     for src, out in [(STATUSD_SRC, statusd_bin), (SEVYN_SRC, sevyn_bin)]:
-        proc = run(["gcc", "-O2", "-Wall", "-Wextra", "-o", str(out), str(src), "-lcrypto"])
+        proc = run(["gcc", "-O2", "-Wall", "-Wextra", "-o", str(out), str(src), "-lssl", "-lcrypto"])
         check(f"build {src.name} warning-free", proc.returncode == 0,
               proc.stderr.strip()[:300])
 

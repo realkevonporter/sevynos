@@ -258,6 +258,7 @@ if (process.env.SEVYN_CAMD_SKIP_CLI !== "1") {
     "-o",
     sevynBin,
     SEVYN_C,
+    "-lssl",
     "-lcrypto",
   ]);
   check("sevyn CLI compiles clean (-Wall -Wextra -Werror)", true);

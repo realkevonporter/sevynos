@@ -505,12 +505,13 @@ echo "Genesis compositor built: $(ls -l "$BUILD_TMP/sevyn-compositor" | awk '{pr
 # the feed check/download/apply flow; `sevyn` is the CLI (M4: update
 # + shell + files + code verbs, REPL mode). The daemon links OpenSSL
 # for Ed25519 feed verification; the CLI links it too (Phase 2:
-# Ed25519 relay keypair generation).
+# Ed25519 relay keypair generation; Sevyn ID PR 1: the CLI links
+# -lssl for the `sevyn id` TLS token exchange).
 gcc -O2 -Wall -Wextra -o "$BUILD_TMP/sevyn-updated" \
   "$ROOT/update/sevyn-updated.c" "$ROOT/update/canonical.c" \
   "$ROOT/loader/json.c" "$ROOT/loader/verify.c" -lssl -lcrypto
 gcc -O2 -Wall -Wextra -o "$BUILD_TMP/sevyn" \
-  "$ROOT/update/sevyn.c" -lcrypto
+  "$ROOT/update/sevyn.c" -lssl -lcrypto
 
 # The camera daemon (camd): native V4L2 capture, no Chromium, no
 # ffmpeg. Links libjpeg-turbo (YUYV/MJPEG encode + decode) and

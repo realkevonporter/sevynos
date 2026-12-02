@@ -206,3 +206,22 @@ jobs:
           gcc libssl-dev
       - name: Run the CLI lock tests (temp record + fake client)
         run: python3 v2/update/test-lock.py
+
+  # Sevyn ID record (PR 1): the token record + `sevyn id` verbs.
+  # Compiles sevyn.c (links -lssl -lcrypto for the TLS exchange)
+  # and drives the verbs against temp record paths + a mock IdP
+  # (plain HTTP and local TLS with a test CA bundle) — no QEMU, no
+  # Genesis, no live stack. The guest end-to-end proof (real
+  # Zitadel, WebView capture) is the m-onboarding ID walk; this job
+  # is the gate for the record and verbs.
+  sevyn-id-record:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install build dependencies
+        run: >-
+          sudo apt-get update && sudo apt-get install --yes
+          gcc libssl-dev openssl
+      - name: Run the CLI Sevyn ID tests (temp records + mock IdP)
+        run: python3 v2/update/test-sevynid.py

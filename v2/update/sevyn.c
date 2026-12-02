@@ -37,6 +37,19 @@
  *                              no secret material in the output)
  *   sevyn lock                 lock now (spawn the lock client)
  *   sevyn lock clear-passcode  delete the passcode record (recovery)
+ *   sevyn id begin [--create]  start a Sevyn ID sign-in: PKCE + state
+ *                              into the pending record, print the
+ *                              authorize URL (nothing secret)
+ *   sevyn id exchange <code> <state>
+ *                              exchange the authorization code for
+ *                              tokens over TLS (verified CA + hostname);
+ *                              writes /data/sevynid.json (0600)
+ *   sevyn id status            signed in? handle, verified, expiry
+ *                              (read-only, no secret material)
+ *   sevyn id refresh           refresh the access token; on failure
+ *                              deletes the record (signed out)
+ *   sevyn id signout           revoke the refresh token, delete the
+ *                              record, clear sevynIdHandle
  *   sevyn browser open [url]    open a URL (launch Chromium if needed).
  *                               Prints "opened:" + the tab when CDP
  *                               answers, "launched:" when Chromium is
@@ -120,6 +133,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <openssl/evp.h>
+#include <openssl/ssl.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
@@ -251,6 +265,14 @@ static void print_usage(FILE *f)
             "  sevyn lock                lock now (spawn the lock client)\n"
             "  sevyn lock clear-passcode delete the passcode record\n"
             "                              (recovery use)\n"
+            "  sevyn id begin [--create] start a Sevyn ID sign-in\n"
+            "                              (prints the authorize URL)\n"
+            "  sevyn id exchange <code> <state>\n"
+            "                              exchange the code for tokens\n"
+            "  sevyn id status           signed in? handle, verified,\n"
+            "                              expiry (no secret material)\n"
+            "  sevyn id refresh          refresh the access token\n"
+            "  sevyn id signout          revoke + delete the record\n"
             "  sevyn onboarding skip       print skip=1 when the kernel\n"
             "                              cmdline carries sevyn.onboarding=0\n"
             "  sevyn ai list               list the plugged-in AIs\n"
@@ -1664,9 +1686,12 @@ static int valid_timezone(const char *v)
 static int valid_sevyn_id_handle(const char *v)
 {
     /* Display only ("kevon@sevynid.com"): printable, no spaces,
-       no '"' or '\\' (the JSON writer interpolates plain %s). */
+       no '"' or '\\' (the JSON writer interpolates plain %s).
+       Empty is allowed: "" is the default and the signed-out
+       value — sign-out cannot clear the display handle until the
+       validator allows it (Sevyn ID PR 1). */
     size_t n = strlen(v);
-    if (n == 0 || n > 128)
+    if (n > 128)
         return 0;
     for (size_t i = 0; i < n; i++) {
         unsigned char c = (unsigned char)v[i];
@@ -1823,6 +1848,28 @@ static int cmd_settings_get(const char *key)
     return 0;
 }
 
+/* Quiet write: read-modify-write of one key, no stdout. The
+ * `sevyn id` verbs use this to set sevynIdHandle — their stdout
+ * contract is a single `handle=…` line, so they cannot go through
+ * cmd_settings_set (which prints `key=value`). The caller must
+ * have validated the value already (settings_set_value trusts it
+ * the way write_settings trusts read_settings: values are
+ * validated at the boundary, never here). */
+static int settings_set_value(const char *key, const char *value)
+{
+    settings_t s;
+    read_settings(&s);
+    for (size_t i = 0; i < SETTINGS_NKEYS; i++) {
+        if (strcmp(key, SETTINGS_KEYS[i].key) == 0) {
+            free(s.values[i]);
+            s.values[i] = strdup(value);
+        }
+    }
+    int rc = write_settings(&s);
+    free_settings(&s);
+    return rc;
+}
+
 static int cmd_settings_set(const char *key, const char *value)
 {
     const settings_key_def *def = settings_key_def_for(key);
@@ -1843,17 +1890,7 @@ static int cmd_settings_set(const char *key, const char *value)
         }
         return 1;
     }
-    settings_t s;
-    read_settings(&s);
-    for (size_t i = 0; i < SETTINGS_NKEYS; i++) {
-        if (strcmp(key, SETTINGS_KEYS[i].key) == 0) {
-            free(s.values[i]);
-            s.values[i] = strdup(value);
-        }
-    }
-    int rc = write_settings(&s);
-    free_settings(&s);
-    if (rc != 0)
+    if (settings_set_value(key, value) != 0)
         return 1;
     printf("%s=%s\n", key, value);
     return 0;
@@ -2429,6 +2466,1536 @@ static int cmd_lock(int argc, char **argv)
         return cmd_lock_status();
     if (argc == 3 && strcmp(argv[2], "clear-passcode") == 0)
         return cmd_lock_clear_passcode();
+    return usage();
+}
+
+/* ------------------------------------------------------------------ */
+/* id — Sevyn ID account record + `sevyn id` verbs (Sevyn ID PR 1)   */
+/* ------------------------------------------------------------------ */
+
+/* The account record lives OUTSIDE /data/settings.json (world-
+ * readable plain JSON): a root-only record at /data/sevynid.json,
+ * mode 0600, JSON, v=1. Format:
+ *   {"v":1,"handle":"…","email":"…","email_verified":true,
+ *    "access_token":"…","refresh_token":"…","id_token":"…",
+ *    "expires_at":<unix>,"token_type":"Bearer",
+ *    "scope":"openid profile email offline_access"}
+ * expires_at is now + expires_in − 60 s (skew margin). Only the
+ * `sevyn id` verbs read or write it; the shell/Settings call
+ * `sevyn id status` + `sevyn settings get sevynIdHandle` and never
+ * read the file. Writes are atomic temp + rename in the same
+ * directory (the lock record's pattern); reads retry and fail
+ * CLOSED (unreadable/corrupt/expired → signed-out, never a crash).
+ * Every string field is charset-validated before it reaches the
+ * writer (tokens: printable, no '"' or '\\', no spaces; email /
+ * scope: printable, spaces allowed, no '"' or '\\'; handle: the
+ * settings validator), so the writer interpolates plain %s into
+ * the JSON — the same invariant as the settings writer.
+ *
+ * The pending login (PKCE verifier + state + created-at) lives in
+ * /data/sevynid-pending, mode 0600, 10-minute expiry, single
+ * pending login (a second `begin` overwrites). It is deleted on a
+ * successful exchange and on a state mismatch; on any other
+ * exchange failure it is kept when the code was never delivered
+ * (transport failure — retry is possible) and deleted once the
+ * server answered (the code is spent either way).
+ *
+ * The exchange does not happen in JS: the shell has no fetch/XHR
+ * and `sevyn net fetch` is HTTP-only, while Zitadel's token
+ * endpoint is HTTPS-only. The verbs below own PKCE, the TLS POST,
+ * and the record. TLS is OpenSSL with CA + hostname verification
+ * mandatory (SSL_set1_host — SNI alone does not verify the name);
+ * there is no insecure mode. Plain http:// is the loopback mock
+ * only: the mock is reachable only when SEVYN_ID_ISSUER points at
+ * it, so a user device can never accidentally hit the mock, and an
+ * http:// URL to a real host is refused rather than sending the
+ * code and the tokens in the clear.
+ *
+ * Env overrides (the SEVYN_SETTINGS_PATH / SEVYN_LOCK_RECORD_PATH
+ * pattern): SEVYN_ID_ISSUER (default https://auth.sevynid.com, no
+ * trailing slash), SEVYN_ID_CA_BUNDLE (default
+ * /etc/ssl/certs/ca-certificates.crt), SEVYN_ID_CLIENT_ID (no
+ * default — the client is registered after the loopback probe, so
+ * `begin` fails loudly until it is set), SEVYN_ID_RECORD_PATH,
+ * SEVYN_ID_PENDING_PATH (tests).
+ *
+ * Never log a secret: the verbs print handle=/verified=/
+ * expires_in= only. The exchange takes the code as an argument and
+ * never logs it; the verifier lives only in the pending record. */
+
+/* Forward declaration: the base64 decoder lives in the AI relay
+ * section further down (the lock section forward-declares
+ * ai_relay_sha256 / ai_relay_hex the same way). */
+static int ai_relay_b64_decode(const char *in, unsigned char *out,
+                               size_t cap, size_t *out_len);
+
+#define SEVYN_ID_RECORD_DEFAULT "/data/sevynid.json"
+#define SEVYN_ID_PENDING_DEFAULT "/data/sevynid-pending"
+#define SEVYN_ID_ISSUER_DEFAULT "https://auth.sevynid.com"
+#define SEVYN_ID_CA_BUNDLE_DEFAULT "/etc/ssl/certs/ca-certificates.crt"
+#define SEVYN_ID_REDIRECT_URI "http://127.0.0.1:8765/callback"
+#define SEVYN_ID_RECORD_VERSION 1
+#define SEVYN_ID_PENDING_TTL 600
+#define SEVYN_ID_SKEW_MARGIN 60
+#define SEVYN_ID_READ_RETRIES 3
+#define SEVYN_ID_RESP_CAP 32768
+/* A stored token is at most 8191 chars; percent-encoding can
+ * triple it, so encoded-token buffers are 3x + 1. */
+#define SEVYN_ID_TOKEN_ENC_CAP 24576
+/* Zitadel client IDs are ~18 digits; 128 is generous headroom. */
+#define SEVYN_ID_CLIENT_ID_MAX 128
+
+static const char *sevyn_id_record_path(void)
+{
+    return env_or("SEVYN_ID_RECORD_PATH", SEVYN_ID_RECORD_DEFAULT);
+}
+
+static const char *sevyn_id_pending_path(void)
+{
+    return env_or("SEVYN_ID_PENDING_PATH", SEVYN_ID_PENDING_DEFAULT);
+}
+
+static const char *sevyn_id_issuer(void)
+{
+    return env_or("SEVYN_ID_ISSUER", SEVYN_ID_ISSUER_DEFAULT);
+}
+
+static const char *sevyn_id_ca_bundle(void)
+{
+    return env_or("SEVYN_ID_CA_BUNDLE", SEVYN_ID_CA_BUNDLE_DEFAULT);
+}
+
+static const char *sevyn_id_client_id(void)
+{
+    return env_or("SEVYN_ID_CLIENT_ID", "");
+}
+
+/* The client ID, validated: non-empty and within the cap (Zitadel
+ * IDs are ~18 digits). Returns NULL when unset or too long. */
+static const char *sevyn_id_client_id_checked(void)
+{
+    const char *id = sevyn_id_client_id();
+    if (!*id || strlen(id) > SEVYN_ID_CLIENT_ID_MAX)
+        return NULL;
+    return id;
+}
+
+/* Issuer with trailing slashes stripped (an env override with one
+ * must not produce a double slash in the endpoint URLs). */
+static int sevyn_id_issuer_trimmed(char *out, size_t cap)
+{
+    const char *issuer = sevyn_id_issuer();
+    size_t n = strlen(issuer);
+    while (n > 0 && issuer[n - 1] == '/')
+        n--;
+    if (n == 0 || n >= cap)
+        return -1;
+    memcpy(out, issuer, n);
+    out[n] = '\0';
+    return 0;
+}
+
+/* Full endpoint URL: <issuer><path>. The paths are the standard
+ * Zitadel paths (DESIGN.md §2.4) — confirmed against discovery at
+ * registration time; the build follows discovery, not this list,
+ * if a path ever differs. */
+static int sevyn_id_endpoint(const char *path, char *out, size_t cap)
+{
+    char issuer[512];
+    if (sevyn_id_issuer_trimmed(issuer, sizeof(issuer)) != 0)
+        return -1;
+    if (strncmp(issuer, "https://", 8) != 0 &&
+        strncmp(issuer, "http://", 7) != 0)
+        return -1;
+    if (snprintf(out, cap, "%s%s", issuer, path) >= (int)cap)
+        return -1;
+    return 0;
+}
+
+/* Random bytes from /dev/urandom (the lock salt's source). */
+static int sevyn_id_random_bytes(unsigned char *buf, size_t n)
+{
+    FILE *f = fopen("/dev/urandom", "r");
+    if (!f)
+        return -1;
+    size_t got = fread(buf, 1, n, f);
+    fclose(f);
+    return got == n ? 0 : -1;
+}
+
+/* Base64url encode, no padding (32 bytes -> 43 chars, 16 -> 22).
+ * Returns 0 on success, -1 when the output does not fit. */
+static int sevyn_id_b64url_encode(const unsigned char *in, size_t len,
+                                  char *out, size_t cap)
+{
+    static const char tbl[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    size_t pad = (3 - (len % 3)) % 3;
+    size_t need = ((len + 2) / 3) * 4 - pad;
+    if (cap < need + 1)
+        return -1;
+    size_t o = 0;
+    for (size_t i = 0; i < len; i += 3) {
+        unsigned int v = (unsigned int)in[i] << 16;
+        if (i + 1 < len)
+            v |= (unsigned int)in[i + 1] << 8;
+        if (i + 2 < len)
+            v |= in[i + 2];
+        out[o++] = tbl[(v >> 18) & 63];
+        out[o++] = tbl[(v >> 12) & 63];
+        if (i + 1 < len)
+            out[o++] = tbl[(v >> 6) & 63];
+        if (i + 2 < len)
+            out[o++] = tbl[v & 63];
+    }
+    out[o] = '\0';
+    return 0;
+}
+
+/* Base64url decode (translates -_ to +/, pads, reuses the relay's
+ * strict base64 decoder). Returns 0 and sets *out_len, or -1. */
+static int sevyn_id_b64url_decode(const char *in, unsigned char *out,
+                                  size_t cap, size_t *out_len)
+{
+    size_t ilen = strlen(in);
+    if (ilen == 0 || ilen > 8192)
+        return -1;
+    size_t padded = ((ilen + 3) / 4) * 4;
+    char *tmp = malloc(padded + 1);
+    if (!tmp)
+        return -1;
+    for (size_t i = 0; i < ilen; i++) {
+        char c = in[i];
+        if (c == '-')
+            tmp[i] = '+';
+        else if (c == '_')
+            tmp[i] = '/';
+        else
+            tmp[i] = c;
+    }
+    for (size_t i = ilen; i < padded; i++)
+        tmp[i] = '=';
+    tmp[padded] = '\0';
+    int rc = ai_relay_b64_decode(tmp, out, cap, out_len);
+    free(tmp);
+    return rc;
+}
+
+/* Percent-encode for application/x-www-form-urlencoded bodies and
+ * authorize-query values: everything outside the unreserved set
+ * becomes %XX. Returns 0, or -1 when the output does not fit. */
+static int sevyn_id_url_encode(const char *src, char *dst, size_t cap)
+{
+    static const char hexd[] = "0123456789ABCDEF";
+    size_t o = 0;
+    for (const unsigned char *p = (const unsigned char *)src; *p; p++) {
+        unsigned char c = *p;
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' ||
+            c == '~') {
+            if (o + 1 >= cap)
+                return -1;
+            dst[o++] = (char)c;
+        } else {
+            if (o + 3 >= cap)
+                return -1;
+            dst[o++] = '%';
+            dst[o++] = hexd[(c >> 4) & 0xf];
+            dst[o++] = hexd[c & 0xf];
+        }
+    }
+    if (o >= cap)
+        return -1;
+    dst[o] = '\0';
+    return 0;
+}
+
+/* JSON number / boolean after a "key": (the record and the token
+ * response are both flat JSON the verbs write themselves, so a
+ * small scanner is enough — the same shape as json_string_after). */
+static int sevyn_id_json_long(const char *text, const char *key, long *out)
+{
+    const char *p = strstr(text, key);
+    if (!p)
+        return -1;
+    p = strchr(p + strlen(key), ':');
+    if (!p)
+        return -1;
+    p++;
+    while (*p == ' ' || *p == '\t')
+        p++;
+    char *end = NULL;
+    long v = strtol(p, &end, 10);
+    if (end == p)
+        return -1;
+    *out = v;
+    return 0;
+}
+
+static int sevyn_id_json_bool(const char *text, const char *key, int *out)
+{
+    const char *p = strstr(text, key);
+    if (!p)
+        return -1;
+    p = strchr(p + strlen(key), ':');
+    if (!p)
+        return -1;
+    p++;
+    while (*p == ' ' || *p == '\t')
+        p++;
+    if (strncmp(p, "true", 4) == 0) {
+        *out = 1;
+        return 0;
+    }
+    if (strncmp(p, "false", 5) == 0) {
+        *out = 0;
+        return 0;
+    }
+    return -1;
+}
+
+/* Directory part of a path (".", "/" or the prefix before the
+ * last '/'). */
+static int sevyn_id_dir_of(const char *path, char *dir, size_t cap)
+{
+    const char *slash = strrchr(path, '/');
+    if (!slash)
+        return snprintf(dir, cap, ".") >= (int)cap ? -1 : 0;
+    if (slash == path)
+        return snprintf(dir, cap, "/") >= (int)cap ? -1 : 0;
+    if ((size_t)(slash - path) >= cap)
+        return -1;
+    snprintf(dir, cap, "%.*s", (int)(slash - path), path);
+    return 0;
+}
+
+/* Atomic write of `text` (NUL-terminated) to `path`: temp file
+ * (0600 from creation) in the same directory, fsync, rename over
+ * the record, fsync the directory. A crash mid-write leaves the
+ * old record or no record — never a half-written one. Shared by
+ * the pending record and the token record. */
+static int sevyn_id_atomic_write(const char *path, const char *tmp_name,
+                                 const char *text)
+{
+    char dir[PATH_MAX];
+    if (sevyn_id_dir_of(path, dir, sizeof(dir)) != 0)
+        return -1;
+    if (lock_mkdir_p(dir) != 0) {
+        fprintf(stderr, "error: cannot create %s: %s\n", dir,
+                strerror(errno));
+        return -1;
+    }
+    char tmp_path[PATH_MAX + 32];
+    snprintf(tmp_path, sizeof(tmp_path), "%s/%s.%ld", dir, tmp_name,
+             (long)getpid());
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fd < 0) {
+        fprintf(stderr, "error: cannot write %s: %s\n", tmp_path,
+                strerror(errno));
+        return -1;
+    }
+    size_t len = strlen(text);
+    ssize_t w = write(fd, text, len);
+    if (w != (ssize_t)len || fsync(fd) != 0 || fchmod(fd, 0600) != 0 ||
+        close(fd) != 0) {
+        close(fd);
+        unlink(tmp_path);
+        fprintf(stderr, "error: cannot write %s: %s\n", tmp_path,
+                strerror(errno));
+        return -1;
+    }
+    if (rename(tmp_path, path) != 0) {
+        unlink(tmp_path);
+        fprintf(stderr, "error: cannot write %s: %s\n", path,
+                strerror(errno));
+        return -1;
+    }
+    int dfd = open(dir, O_RDONLY);
+    if (dfd >= 0) {
+        (void)fsync(dfd);
+        close(dfd);
+    }
+    return 0;
+}
+
+/* --- pending login record ----------------------------------------- */
+
+typedef struct {
+    long created_at;
+    char state[24];    /* 16 random bytes, base64url, 22 chars */
+    char verifier[44]; /* 32 random bytes, base64url, 43 chars */
+} sevyn_id_pending_t;
+
+static int sevyn_id_b64url_chars(const char *s)
+{
+    for (const char *p = s; *p; p++) {
+        char c = *p;
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+              (c >= '0' && c <= '9') || c == '-' || c == '_'))
+            return 0;
+    }
+    return 1;
+}
+
+/* Strict parse: exactly the four lines, in order, version 1, exact
+ * field lengths. Anything else is corrupt. */
+static int sevyn_id_parse_pending(const char *text,
+                                  sevyn_id_pending_t *pend)
+{
+    char v[16], created[32], state[32], verifier[64];
+    char extra = '\0';
+    int n = sscanf(text,
+                   "v=%15s\ncreated_at=%31s\nstate=%31s\nverifier=%63s%c",
+                   v, created, state, verifier, &extra);
+    if (n != 4)
+        return -1;
+    if (strcmp(v, "1") != 0)
+        return -1;
+    char *end = NULL;
+    long ts = strtol(created, &end, 10);
+    if (!end || *end != '\0' || ts <= 0)
+        return -1;
+    if (strlen(state) != 22 || !sevyn_id_b64url_chars(state))
+        return -1;
+    if (strlen(verifier) != 43 || !sevyn_id_b64url_chars(verifier))
+        return -1;
+    pend->created_at = ts;
+    snprintf(pend->state, sizeof(pend->state), "%s", state);
+    snprintf(pend->verifier, sizeof(pend->verifier), "%s", verifier);
+    return 0;
+}
+
+/* Read the pending record. Returns 0 and fills *pend when a valid
+ * record exists; 1 when there is no record (missing file — not an
+ * error); -1 when the file exists but cannot be read or parsed,
+ * after retries; -2 when the record is past its 10-minute expiry. */
+static int sevyn_id_read_pending(sevyn_id_pending_t *pend)
+{
+    const char *path = sevyn_id_pending_path();
+    for (int attempt = 0; attempt < SEVYN_ID_READ_RETRIES; attempt++) {
+        char *text = read_file_cap(path, 1024);
+        if (!text) {
+            if (errno == ENOENT || access(path, F_OK) != 0)
+                return 1;
+            struct timespec nap = { .tv_sec = 0, .tv_nsec = 20000000L };
+            nanosleep(&nap, NULL);
+            continue;
+        }
+        int rc = sevyn_id_parse_pending(text, pend);
+        free(text);
+        if (rc == 0) {
+            if (pend->created_at + SEVYN_ID_PENDING_TTL <=
+                (long)time(NULL))
+                return -2;
+            return 0;
+        }
+        /* Present but unparseable: a torn write cannot produce
+         * this (writes are atomic rename), so it is corruption,
+         * not a race — retry once in case a rename landed mid-
+         * read, then fail closed. */
+        struct timespec nap = { .tv_sec = 0, .tv_nsec = 20000000L };
+        nanosleep(&nap, NULL);
+    }
+    return -1;
+}
+
+static int sevyn_id_write_pending(const sevyn_id_pending_t *pend)
+{
+    char text[256];
+    int len = snprintf(text, sizeof(text),
+                       "v=%d\ncreated_at=%ld\nstate=%s\nverifier=%s\n",
+                       SEVYN_ID_RECORD_VERSION, pend->created_at,
+                       pend->state, pend->verifier);
+    if (len < 0 || (size_t)len >= sizeof(text))
+        return -1;
+    return sevyn_id_atomic_write(sevyn_id_pending_path(),
+                                 ".sevynid-pending.tmp", text);
+}
+
+/* --- token record --------------------------------------------------- */
+
+typedef struct {
+    char *handle;
+    char *email;
+    int email_verified;
+    char *access_token;
+    char *refresh_token;
+    char *id_token;
+    long expires_at;
+    char *token_type;
+    char *scope;
+} sevyn_id_record_t;
+
+/* Wipe the secrets before freeing: the tokens must not linger in
+ * freed heap. */
+static void sevyn_id_free_record(sevyn_id_record_t *rec)
+{
+    if (rec->access_token) {
+        lock_wipe(rec->access_token, strlen(rec->access_token));
+        free(rec->access_token);
+    }
+    if (rec->refresh_token) {
+        lock_wipe(rec->refresh_token, strlen(rec->refresh_token));
+        free(rec->refresh_token);
+    }
+    if (rec->id_token) {
+        lock_wipe(rec->id_token, strlen(rec->id_token));
+        free(rec->id_token);
+    }
+    free(rec->handle);
+    free(rec->email);
+    free(rec->token_type);
+    free(rec->scope);
+    memset(rec, 0, sizeof(*rec));
+}
+
+/* Token charset: printable, no '"' or '\\' (the writer
+ * interpolates plain %s), no spaces. Covers JWTs and Zitadel's
+ * opaque refresh tokens; anything else is refused at the write. */
+static int sevyn_id_token_chars(const char *s, size_t max_len)
+{
+    size_t n = strlen(s);
+    if (n == 0 || n > max_len)
+        return 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x21 || c > 0x7e || c == '"' || c == '\\')
+            return 0;
+    }
+    return 1;
+}
+
+/* Printable string, spaces allowed (email / scope — the scope
+ * "openid profile email offline_access" has spaces), no '"' or
+ * '\\'. Empty is allowed (an absent email claim stores as ""). */
+static int sevyn_id_printable_chars(const char *s, size_t max_len)
+{
+    size_t n = strlen(s);
+    if (n > max_len)
+        return 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x20 || c > 0x7e || c == '"' || c == '\\')
+            return 0;
+    }
+    return 1;
+}
+
+/* Strict parse: version 1, handle + all three tokens present and
+ * well-formed, expires_at present. email / token_type / scope
+ * default when absent. Anything else is corrupt. */
+static int sevyn_id_parse_record(const char *text, sevyn_id_record_t *rec)
+{
+    long v = 0, expires_at = 0;
+    if (sevyn_id_json_long(text, "\"v\"", &v) != 0 ||
+        v != SEVYN_ID_RECORD_VERSION)
+        return -1;
+    rec->handle = json_string_after(text, NULL, "\"handle\"");
+    rec->email = json_string_after(text, NULL, "\"email\"");
+    rec->access_token = json_string_after(text, NULL, "\"access_token\"");
+    rec->refresh_token =
+        json_string_after(text, NULL, "\"refresh_token\"");
+    rec->id_token = json_string_after(text, NULL, "\"id_token\"");
+    rec->token_type = json_string_after(text, NULL, "\"token_type\"");
+    rec->scope = json_string_after(text, NULL, "\"scope\"");
+    if (!rec->handle || !*rec->handle ||
+        !valid_sevyn_id_handle(rec->handle))
+        goto fail;
+    if (!rec->access_token ||
+        !sevyn_id_token_chars(rec->access_token, 8191))
+        goto fail;
+    if (!rec->refresh_token ||
+        !sevyn_id_token_chars(rec->refresh_token, 8191))
+        goto fail;
+    if (!rec->id_token || !sevyn_id_token_chars(rec->id_token, 8191))
+        goto fail;
+    if (sevyn_id_json_long(text, "\"expires_at\"", &expires_at) != 0 ||
+        expires_at <= 0)
+        goto fail;
+    rec->expires_at = expires_at;
+    if (!rec->email)
+        rec->email = strdup("");
+    if (!rec->token_type)
+        rec->token_type = strdup("Bearer");
+    if (!rec->scope)
+        rec->scope = strdup("");
+    int verified = 0;
+    if (sevyn_id_json_bool(text, "\"email_verified\"", &verified) == 0)
+        rec->email_verified = verified;
+    else
+        rec->email_verified = 0;
+    return 0;
+fail:
+    sevyn_id_free_record(rec);
+    return -1;
+}
+
+/* Read the record. Returns 0 and fills *rec when a valid record
+ * exists; 1 when there is no record (missing file — not an error);
+ * -1 when the file exists but cannot be read or parsed, after
+ * retries (fail closed: the caller treats this as signed-out). */
+static int sevyn_id_read_record(sevyn_id_record_t *rec)
+{
+    const char *path = sevyn_id_record_path();
+    memset(rec, 0, sizeof(*rec));
+    for (int attempt = 0; attempt < SEVYN_ID_READ_RETRIES; attempt++) {
+        char *text = read_file_cap(path, 32768);
+        if (!text) {
+            if (errno == ENOENT || access(path, F_OK) != 0)
+                return 1;
+            struct timespec nap = { .tv_sec = 0, .tv_nsec = 20000000L };
+            nanosleep(&nap, NULL);
+            continue;
+        }
+        int rc = sevyn_id_parse_record(text, rec);
+        free(text);
+        if (rc == 0)
+            return 0;
+        struct timespec nap = { .tv_sec = 0, .tv_nsec = 20000000L };
+        nanosleep(&nap, NULL);
+    }
+    return -1;
+}
+
+/* Write the record (atomic). Every field is length- and charset-
+ * checked first, so the plain-%s interpolation cannot break the
+ * JSON — the same invariant as the settings writer. */
+static int sevyn_id_write_record(const sevyn_id_record_t *rec)
+{
+    if (!rec->handle || !valid_sevyn_id_handle(rec->handle))
+        return -1;
+    if (!rec->email || !sevyn_id_printable_chars(rec->email, 256))
+        return -1;
+    if (!rec->access_token ||
+        !sevyn_id_token_chars(rec->access_token, 8191))
+        return -1;
+    if (!rec->refresh_token ||
+        !sevyn_id_token_chars(rec->refresh_token, 8191))
+        return -1;
+    if (!rec->id_token || !sevyn_id_token_chars(rec->id_token, 8191))
+        return -1;
+    if (!rec->token_type || strlen(rec->token_type) > 32 ||
+        !sevyn_id_token_chars(rec->token_type, 32))
+        return -1;
+    if (!rec->scope || !sevyn_id_printable_chars(rec->scope, 256))
+        return -1;
+    if (rec->expires_at <= 0)
+        return -1;
+    char *text = malloc(32768);
+    if (!text)
+        return -1;
+    int len = snprintf(text, 32768,
+                       "{\"v\":%d,\"handle\":\"%s\",\"email\":\"%s\","
+                       "\"email_verified\":%s,"
+                       "\"access_token\":\"%s\",\"refresh_token\":\"%s\","
+                       "\"id_token\":\"%s\",\"expires_at\":%ld,"
+                       "\"token_type\":\"%s\",\"scope\":\"%s\"}\n",
+                       SEVYN_ID_RECORD_VERSION, rec->handle, rec->email,
+                       rec->email_verified ? "true" : "false",
+                       rec->access_token, rec->refresh_token,
+                       rec->id_token, rec->expires_at, rec->token_type,
+                       rec->scope);
+    if (len < 0 || len >= 32768) {
+        free(text);
+        return -1;
+    }
+    int rc = sevyn_id_atomic_write(sevyn_id_record_path(),
+                                   ".sevynid.json.tmp", text);
+    free(text);
+    return rc;
+}
+
+/* --- ID token claims -------------------------------------------------- */
+
+/* The handle comes from the ID token's `preferred_username` claim
+ * (Stalwart directory: claimUsername preferred_username,
+ * usernameDomain sevynid.com) — never a hardcoded handle. The
+ * signature is not verified here: the token arrives over a
+ * CA+hostname-verified TLS POST to the token endpoint, which is
+ * the trust anchor for this exchange (the same trust model as the
+ * token endpoint itself). */
+static int sevyn_id_jwt_claims(const char *id_token, char *handle,
+                               size_t handle_cap, char *email,
+                               size_t email_cap, int *email_verified)
+{
+    const char *dot1 = strchr(id_token, '.');
+    if (!dot1)
+        return -1;
+    const char *dot2 = strchr(dot1 + 1, '.');
+    if (!dot2)
+        return -1;
+    size_t plen = (size_t)(dot2 - (dot1 + 1));
+    if (plen == 0 || plen > 4096)
+        return -1;
+    char seg[4097];
+    memcpy(seg, dot1 + 1, plen);
+    seg[plen] = '\0';
+    unsigned char json[4096];
+    size_t jlen = 0;
+    if (sevyn_id_b64url_decode(seg, json, sizeof(json) - 1, &jlen) != 0)
+        return -1;
+    json[jlen] = '\0';
+    char *h = json_string_after((const char *)json, NULL,
+                                "\"preferred_username\"");
+    if (!h || !*h || !valid_sevyn_id_handle(h)) {
+        free(h);
+        return -1;
+    }
+    if (strlen(h) >= handle_cap) {
+        free(h);
+        return -1;
+    }
+    snprintf(handle, handle_cap, "%s", h);
+    free(h);
+    char *e = json_string_after((const char *)json, NULL, "\"email\"");
+    if (e) {
+        /* Printable, no '"' or '\\' — the record writer
+         * interpolates plain %s. Anything else stores as "". */
+        int ok = strlen(e) < email_cap;
+        for (const char *p = e; ok && *p; p++) {
+            unsigned char c = (unsigned char)*p;
+            if (c < 0x21 || c > 0x7e || c == '"' || c == '\\')
+                ok = 0;
+        }
+        if (ok)
+            snprintf(email, email_cap, "%s", e);
+        else
+            email[0] = '\0';
+        free(e);
+    } else {
+        email[0] = '\0';
+    }
+    int verified = 0;
+    if (sevyn_id_json_bool((const char *)json, "\"email_verified\"",
+                           &verified) == 0)
+        *email_verified = verified;
+    else
+        *email_verified = 0;
+    return 0;
+}
+
+/* --- HTTP(S) POST ------------------------------------------------------- */
+
+/* Write the whole buffer over the plain socket or the TLS session. */
+static int sevyn_id_conn_write(SSL *ssl, int fd, const char *buf,
+                               size_t len)
+{
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n;
+        if (ssl)
+            n = SSL_write(ssl, buf + off, (int)(len - off));
+        else
+            n = send(fd, buf + off, len - off, 0);
+        if (n <= 0)
+            return -1;
+        off += (size_t)n;
+    }
+    return 0;
+}
+
+/* POST a form body to an http(s) URL; the response BODY lands in
+ * resp (cap bytes). Returns 0 with *status_out set on any HTTP
+ * response (even 4xx/5xx — the caller decides); -1 on transport
+ * or TLS failure, with the reason in errbuf (never any secret).
+ * The response cap is 32 KB: token responses are a few KB, and a
+ * body over the cap fails rather than truncating into a
+ * half-parsed JSON. A chunked body is refused rather than
+ * mis-decoded (the token endpoint sends Content-Length). */
+static int sevyn_id_post(const char *url, const char *body, char *resp,
+                         size_t cap, int *status_out, char *errbuf,
+                         size_t errcap)
+{
+    int use_tls = 0;
+    const char *rest = NULL;
+    if (strncmp(url, "https://", 8) == 0) {
+        use_tls = 1;
+        rest = url + 8;
+    } else if (strncmp(url, "http://", 7) == 0) {
+        use_tls = 0;
+        rest = url + 7;
+    } else {
+        snprintf(errbuf, errcap, "unsupported URL scheme");
+        return -1;
+    }
+    const char *slash = strchr(rest, '/');
+    char hostport[256];
+    const char *path = "/";
+    if (slash) {
+        size_t hlen = (size_t)(slash - rest);
+        if (hlen >= sizeof(hostport)) {
+            snprintf(errbuf, errcap, "host too long");
+            return -1;
+        }
+        memcpy(hostport, rest, hlen);
+        hostport[hlen] = '\0';
+        path = slash;
+    } else {
+        if (strlen(rest) >= sizeof(hostport)) {
+            snprintf(errbuf, errcap, "host too long");
+            return -1;
+        }
+        snprintf(hostport, sizeof(hostport), "%s", rest);
+    }
+    char host[256];
+    char portstr[16];
+    snprintf(portstr, sizeof(portstr), "%s", use_tls ? "443" : "80");
+    const char *colon = strrchr(hostport, ':');
+    if (colon && colon != hostport) {
+        size_t hlen = (size_t)(colon - hostport);
+        if (hlen >= sizeof(host)) {
+            snprintf(errbuf, errcap, "host too long");
+            return -1;
+        }
+        memcpy(host, hostport, hlen);
+        host[hlen] = '\0';
+        snprintf(portstr, sizeof(portstr), "%s", colon + 1);
+    } else {
+        snprintf(host, sizeof(host), "%s", hostport);
+    }
+    /* Plain HTTP is the loopback mock only: the live IdP is HTTPS,
+     * and an http:// URL to a real host would send the code and
+     * the tokens in the clear. */
+    if (!use_tls && strcmp(host, "127.0.0.1") != 0 &&
+        strcmp(host, "localhost") != 0 && strcmp(host, "::1") != 0) {
+        snprintf(errbuf, errcap, "http:// is for the loopback mock only");
+        return -1;
+    }
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo *res = NULL;
+    if (getaddrinfo(host, portstr, &hints, &res) != 0 || !res) {
+        snprintf(errbuf, errcap, "cannot resolve %.100s", host);
+        return -1;
+    }
+    int fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    if (fd < 0) {
+        freeaddrinfo(res);
+        snprintf(errbuf, errcap, "socket failed");
+        return -1;
+    }
+    struct timeval tv = { .tv_sec = 8, .tv_usec = 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    if (connect(fd, res->ai_addr, res->ai_addrlen) != 0) {
+        snprintf(errbuf, errcap, "cannot connect to %.100s:%.10s", host,
+                 portstr);
+        close(fd);
+        freeaddrinfo(res);
+        return -1;
+    }
+    freeaddrinfo(res);
+    SSL_CTX *ctx = NULL;
+    SSL *ssl = NULL;
+    if (use_tls) {
+        ctx = SSL_CTX_new(TLS_client_method());
+        if (!ctx) {
+            snprintf(errbuf, errcap, "cannot create TLS context");
+            close(fd);
+            return -1;
+        }
+        /* CA + hostname verification, mandatory, no insecure mode:
+         * the CA bundle is loaded explicitly (OpenSSL's
+         * compiled-in default paths do not exist in the image —
+         * the same lesson as muse-ai.c), and SSL_set1_host makes
+         * verification check the hostname against the certificate
+         * (muse-ai sets SNI only, which does not verify the name).
+         * A failure aborts the handshake — fail-closed, never an
+         * unverified POST. */
+        SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+        if (SSL_CTX_load_verify_locations(ctx, sevyn_id_ca_bundle(),
+                                          NULL) != 1) {
+            snprintf(errbuf, errcap, "cannot load CA bundle %s",
+                     sevyn_id_ca_bundle());
+            SSL_CTX_free(ctx);
+            close(fd);
+            return -1;
+        }
+        ssl = SSL_new(ctx);
+        if (!ssl) {
+            snprintf(errbuf, errcap, "cannot create TLS session");
+            SSL_CTX_free(ctx);
+            close(fd);
+            return -1;
+        }
+        SSL_set_fd(ssl, fd);
+        SSL_set_tlsext_host_name(ssl, host);
+        if (SSL_set1_host(ssl, host) != 1) {
+            snprintf(errbuf, errcap, "cannot set TLS hostname");
+            SSL_free(ssl);
+            SSL_CTX_free(ctx);
+            close(fd);
+            return -1;
+        }
+        if (SSL_connect(ssl) != 1) {
+            snprintf(errbuf, errcap, "TLS handshake failed");
+            SSL_free(ssl);
+            SSL_CTX_free(ctx);
+            close(fd);
+            return -1;
+        }
+    }
+    char req[8192];
+    int reqlen = snprintf(
+        req, sizeof(req),
+        "POST %s HTTP/1.1\r\nHost: %s\r\n"
+        "Content-Type: application/x-www-form-urlencoded\r\n"
+        "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+        path, hostport, strlen(body), body);
+    if (reqlen < 0 || (size_t)reqlen >= sizeof(req)) {
+        snprintf(errbuf, errcap, "request too long");
+        if (ssl) {
+            SSL_shutdown(ssl);
+            SSL_free(ssl);
+            SSL_CTX_free(ctx);
+        }
+        close(fd);
+        return -1;
+    }
+    if (sevyn_id_conn_write(ssl, fd, req, (size_t)reqlen) != 0) {
+        snprintf(errbuf, errcap, "cannot send request");
+        if (ssl) {
+            SSL_shutdown(ssl);
+            SSL_free(ssl);
+            SSL_CTX_free(ctx);
+        }
+        close(fd);
+        return -1;
+    }
+    size_t got = 0;
+    for (;;) {
+        if (got >= cap - 1) {
+            snprintf(errbuf, errcap, "response over the cap");
+            if (ssl) {
+                SSL_shutdown(ssl);
+                SSL_free(ssl);
+                SSL_CTX_free(ctx);
+            }
+            close(fd);
+            return -1;
+        }
+        ssize_t n;
+        if (ssl)
+            n = SSL_read(ssl, resp + got, (int)(cap - 1 - got));
+        else
+            n = recv(fd, resp + got, cap - 1 - got, 0);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        if (n == 0)
+            break;
+        got += (size_t)n;
+    }
+    if (ssl) {
+        SSL_shutdown(ssl);
+        SSL_free(ssl);
+        SSL_CTX_free(ctx);
+    }
+    close(fd);
+    resp[got] = '\0';
+    int status = 0;
+    if (sscanf(resp, "HTTP/%*d.%*d %d", &status) != 1 &&
+        sscanf(resp, "HTTP %d", &status) != 1) {
+        snprintf(errbuf, errcap, "malformed HTTP response");
+        return -1;
+    }
+    *status_out = status;
+    char *hdr_end = strstr(resp, "\r\n\r\n");
+    if (!hdr_end) {
+        snprintf(errbuf, errcap,
+                 "malformed HTTP response (no header/body split)");
+        return -1;
+    }
+    /* Chunked transfer: the token endpoint (Zitadel, and the mock)
+     * sends Content-Length; a chunked body is refused rather than
+     * mis-decoded (same honesty as net fetch's raw-chunked note).
+     * The search is bounded to the headers (NUL at hdr_end, then
+     * restored) so a "chunked" in the body cannot false-positive. */
+    {
+        char save = *hdr_end;
+        *hdr_end = '\0';
+        int chunked =
+            strcasestr(resp, "transfer-encoding: chunked") != NULL;
+        *hdr_end = save;
+        if (chunked) {
+            snprintf(errbuf, errcap, "chunked responses unsupported");
+            return -1;
+        }
+    }
+    char *body_start = hdr_end + 4;
+    size_t body_len = got - (size_t)(body_start - resp);
+    memmove(resp, body_start, body_len);
+    resp[body_len] = '\0';
+    return 0;
+}
+
+/* --- verbs ------------------------------------------------------------ */
+
+/* `sevyn id begin [--create]`: generate the PKCE verifier (32
+ * random bytes -> 43-char base64url) + S256 challenge + state (16
+ * random bytes, base64url), write the pending record, print the
+ * authorize URL and nothing secret. `--create` adds prompt=create
+ * (the registration entry). A second `begin` overwrites the
+ * pending record (single pending login). */
+static int cmd_id_begin(int argc, char **argv)
+{
+    int create = 0;
+    if (argc == 4 && strcmp(argv[3], "--create") == 0) {
+        create = 1;
+    } else if (argc != 3) {
+        return usage();
+    }
+    const char *client_id = sevyn_id_client_id_checked();
+    if (!client_id) {
+        /* The client is registered after the loopback probe
+         * (DESIGN.md §7/§9) — until then there is no client ID
+         * to build an authorize URL with, and failing loudly
+         * beats printing a URL that can never work. */
+        fprintf(stderr,
+                "error: no Sevyn ID client registered yet "
+                "(SEVYN_ID_CLIENT_ID unset)\n");
+        return 1;
+    }
+    unsigned char vbytes[32], sbytes[16];
+    if (sevyn_id_random_bytes(vbytes, sizeof(vbytes)) != 0 ||
+        sevyn_id_random_bytes(sbytes, sizeof(sbytes)) != 0) {
+        fprintf(stderr, "error: cannot generate PKCE values\n");
+        return 1;
+    }
+    char verifier[44], state[24], challenge[44];
+    if (sevyn_id_b64url_encode(vbytes, sizeof(vbytes), verifier,
+                               sizeof(verifier)) != 0 ||
+        sevyn_id_b64url_encode(sbytes, sizeof(sbytes), state,
+                               sizeof(state)) != 0) {
+        fprintf(stderr, "error: cannot encode PKCE values\n");
+        return 1;
+    }
+    unsigned char digest[32];
+    if (ai_relay_sha256((const unsigned char *)verifier,
+                        strlen(verifier), digest) != 0 ||
+        sevyn_id_b64url_encode(digest, sizeof(digest), challenge,
+                               sizeof(challenge)) != 0) {
+        fprintf(stderr, "error: cannot compute PKCE challenge\n");
+        return 1;
+    }
+    sevyn_id_pending_t pend;
+    pend.created_at = (long)time(NULL);
+    snprintf(pend.state, sizeof(pend.state), "%s", state);
+    snprintf(pend.verifier, sizeof(pend.verifier), "%s", verifier);
+    if (sevyn_id_write_pending(&pend) != 0) {
+        lock_wipe(vbytes, sizeof(vbytes));
+        lock_wipe(sbytes, sizeof(sbytes));
+        lock_wipe(digest, sizeof(digest));
+        lock_wipe(verifier, sizeof(verifier));
+        lock_wipe(&pend, sizeof(pend));
+        return 1;
+    }
+    lock_wipe(vbytes, sizeof(vbytes));
+    lock_wipe(sbytes, sizeof(sbytes));
+    lock_wipe(digest, sizeof(digest));
+    char issuer[512];
+    if (sevyn_id_issuer_trimmed(issuer, sizeof(issuer)) != 0) {
+        fprintf(stderr, "error: bad issuer\n");
+        lock_wipe(verifier, sizeof(verifier));
+        lock_wipe(&pend, sizeof(pend));
+        return 1;
+    }
+    char redirect_enc[128], client_enc[512], scope_enc[128];
+    if (sevyn_id_url_encode(SEVYN_ID_REDIRECT_URI, redirect_enc,
+                            sizeof(redirect_enc)) != 0 ||
+        sevyn_id_url_encode(client_id, client_enc,
+                            sizeof(client_enc)) != 0 ||
+        sevyn_id_url_encode("openid profile email offline_access",
+                            scope_enc, sizeof(scope_enc)) != 0) {
+        fprintf(stderr, "error: cannot build the authorize URL\n");
+        lock_wipe(verifier, sizeof(verifier));
+        lock_wipe(&pend, sizeof(pend));
+        return 1;
+    }
+    char url[1024];
+    int n = snprintf(url, sizeof(url),
+                     "%s/oauth/v2/authorize?response_type=code"
+                     "&client_id=%s&redirect_uri=%s&scope=%s"
+                     "&state=%s&code_challenge=%s"
+                     "&code_challenge_method=S256%s",
+                     issuer, client_enc, redirect_enc, scope_enc, state,
+                     challenge, create ? "&prompt=create" : "");
+    if (n < 0 || (size_t)n >= sizeof(url)) {
+        fprintf(stderr, "error: authorize URL too long\n");
+        lock_wipe(verifier, sizeof(verifier));
+        lock_wipe(&pend, sizeof(pend));
+        return 1;
+    }
+    /* The challenge and the state are in the URL by design (PKCE);
+     * the verifier never leaves the pending record. */
+    printf("authorize_url=%s\n", url);
+    lock_wipe(verifier, sizeof(verifier));
+    lock_wipe(&pend, sizeof(pend));
+    return 0;
+}
+
+/* `sevyn id exchange <code> <state>`: verify `state` against the
+ * pending record (mismatch fails closed and deletes the record),
+ * POST the code + verifier to the token endpoint, write the token
+ * record atomically, delete the pending record, set the display
+ * handle from the ID token's preferred_username claim. Prints
+ * `handle=… verified=…` only — never a token, never the code. */
+static int cmd_id_exchange(const char *code, const char *state)
+{
+    if (strlen(code) == 0 || strlen(code) > 512 || strlen(state) == 0 ||
+        strlen(state) > 64) {
+        fprintf(stderr, "error: bad code or state\n");
+        return 1;
+    }
+    for (const char *p = code; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c <= 0x20 || c >= 0x7f) {
+            fprintf(stderr, "error: bad code or state\n");
+            return 1;
+        }
+    }
+    sevyn_id_pending_t pend;
+    int prc = sevyn_id_read_pending(&pend);
+    if (prc == 1) {
+        fprintf(stderr,
+                "error: no pending login (run 'sevyn id begin' first)\n");
+        return 1;
+    }
+    if (prc == -1) {
+        fprintf(stderr, "error: pending login record is unreadable\n");
+        return 1;
+    }
+    if (prc == -2) {
+        unlink(sevyn_id_pending_path());
+        fprintf(stderr,
+                "error: pending login expired "
+                "(run 'sevyn id begin' again)\n");
+        return 1;
+    }
+    if (strlen(state) != strlen(pend.state) ||
+        !lock_ct_equal((const unsigned char *)state,
+                       (const unsigned char *)pend.state,
+                       strlen(state))) {
+        /* Mismatch fails closed and deletes the record; the user
+         * restarts the flow (the code is single-use, so retrying
+         * the same code is never the right recovery). */
+        unlink(sevyn_id_pending_path());
+        lock_wipe(&pend, sizeof(pend));
+        fprintf(stderr,
+                "error: state mismatch — restart the flow "
+                "(run 'sevyn id begin' again)\n");
+        return 1;
+    }
+    char token_url[1024];
+    if (sevyn_id_endpoint("/oauth/v2/token", token_url,
+                          sizeof(token_url)) != 0) {
+        fprintf(stderr, "error: bad issuer\n");
+        lock_wipe(&pend, sizeof(pend));
+        return 1;
+    }
+    char code_enc[2048], redirect_enc[128], client_enc[512],
+        verifier_enc[128];
+    const char *client_id = sevyn_id_client_id_checked();
+    if (!client_id) {
+        fprintf(stderr, "error: bad client ID\n");
+        lock_wipe(&pend, sizeof(pend));
+        return 1;
+    }
+    if (sevyn_id_url_encode(code, code_enc, sizeof(code_enc)) != 0 ||
+        sevyn_id_url_encode(SEVYN_ID_REDIRECT_URI, redirect_enc,
+                            sizeof(redirect_enc)) != 0 ||
+        sevyn_id_url_encode(client_id, client_enc,
+                            sizeof(client_enc)) != 0 ||
+        sevyn_id_url_encode(pend.verifier, verifier_enc,
+                            sizeof(verifier_enc)) != 0) {
+        fprintf(stderr, "error: cannot build the token request\n");
+        lock_wipe(&pend, sizeof(pend));
+        return 1;
+    }
+    char body[4096];
+    int blen = snprintf(body, sizeof(body),
+                        "grant_type=authorization_code&code=%s"
+                        "&redirect_uri=%s&client_id=%s&code_verifier=%s",
+                        code_enc, redirect_enc, client_enc, verifier_enc);
+    if (blen < 0 || (size_t)blen >= sizeof(body)) {
+        fprintf(stderr, "error: token request too long\n");
+        lock_wipe(&pend, sizeof(pend));
+        return 1;
+    }
+    char *resp = malloc(SEVYN_ID_RESP_CAP);
+    if (!resp) {
+        lock_wipe(&pend, sizeof(pend));
+        return 1;
+    }
+    char errbuf[256];
+    int status = 0;
+    if (sevyn_id_post(token_url, body, resp, SEVYN_ID_RESP_CAP, &status,
+                      errbuf, sizeof(errbuf)) != 0) {
+        /* Transport failure: the code was never delivered, so the
+         * pending record is kept and the exchange can be retried. */
+        fprintf(stderr, "error: token exchange failed: %s\n", errbuf);
+        free(resp);
+        lock_wipe(&pend, sizeof(pend));
+        return 1;
+    }
+    /* The server answered: the code is spent either way, so the
+     * pending record goes now, before the status is even read. */
+    unlink(sevyn_id_pending_path());
+    if (status != 200) {
+        fprintf(stderr, "error: token exchange failed (HTTP %d)\n",
+                status);
+        free(resp);
+        lock_wipe(&pend, sizeof(pend));
+        return 1;
+    }
+    char *access = json_string_after(resp, NULL, "\"access_token\"");
+    char *refresh = json_string_after(resp, NULL, "\"refresh_token\"");
+    char *idtok = json_string_after(resp, NULL, "\"id_token\"");
+    long expires_in = 0;
+    if (!access || !*access || !refresh || !*refresh || !idtok ||
+        !*idtok ||
+        sevyn_id_json_long(resp, "\"expires_in\"", &expires_in) != 0 ||
+        expires_in <= 0) {
+        fprintf(stderr, "error: token response is missing fields\n");
+        free(access);
+        free(refresh);
+        free(idtok);
+        free(resp);
+        lock_wipe(&pend, sizeof(pend));
+        return 1;
+    }
+    char handle[129], email[256];
+    int verified = 0;
+    if (sevyn_id_jwt_claims(idtok, handle, sizeof(handle), email,
+                            sizeof(email), &verified) != 0) {
+        fprintf(stderr,
+                "error: cannot read the handle from the ID token\n");
+        free(access);
+        free(refresh);
+        free(idtok);
+        free(resp);
+        lock_wipe(&pend, sizeof(pend));
+        return 1;
+    }
+    sevyn_id_record_t rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.handle = strdup(handle);
+    rec.email = strdup(email);
+    rec.email_verified = verified;
+    rec.access_token = access;
+    rec.refresh_token = refresh;
+    rec.id_token = idtok;
+    rec.expires_at = (long)time(NULL) + expires_in -
+                     (expires_in > SEVYN_ID_SKEW_MARGIN
+                          ? SEVYN_ID_SKEW_MARGIN
+                          : 0);
+    char *tt = json_string_after(resp, NULL, "\"token_type\"");
+    if (tt && *tt) {
+        rec.token_type = tt;
+    } else {
+        free(tt);
+        rec.token_type = strdup("Bearer");
+    }
+    char *sc = json_string_after(resp, NULL, "\"scope\"");
+    if (sc && *sc) {
+        rec.scope = sc;
+    } else {
+        free(sc);
+        rec.scope = strdup("");
+    }
+    free(resp);
+    lock_wipe(&pend, sizeof(pend));
+    if (sevyn_id_write_record(&rec) != 0) {
+        fprintf(stderr, "error: cannot write the token record\n");
+        sevyn_id_free_record(&rec);
+        return 1;
+    }
+    if (settings_set_value("sevynIdHandle", handle) != 0)
+        fprintf(stderr,
+                "warning: could not save the display handle\n");
+    printf("handle=%s verified=%d\n", handle, verified);
+    sevyn_id_free_record(&rec);
+    return 0;
+}
+
+/* `sevyn id status`: read the record, fail-closed. Unreadable /
+ * corrupt / expired / missing all print the same signed-out line —
+ * the shell polls this, so the shape never changes and no secret
+ * material ever appears in it. */
+static int cmd_id_status(void)
+{
+    sevyn_id_record_t rec;
+    int rc = sevyn_id_read_record(&rec);
+    if (rc != 0) {
+        printf("signed_in=0 handle= verified=0 expires_in=0\n");
+        return 0;
+    }
+    long now = (long)time(NULL);
+    if (rec.expires_at <= now) {
+        sevyn_id_free_record(&rec);
+        printf("signed_in=0 handle= verified=0 expires_in=0\n");
+        return 0;
+    }
+    printf("signed_in=1 handle=%s verified=%d expires_in=%ld\n",
+           rec.handle, rec.email_verified, rec.expires_at - now);
+    sevyn_id_free_record(&rec);
+    return 0;
+}
+
+/* Sign out locally: delete the record and clear the display
+ * handle. Used on every refresh failure path. */
+static void sevyn_id_sign_out_local(void)
+{
+    unlink(sevyn_id_record_path());
+    settings_set_value("sevynIdHandle", "");
+}
+
+/* `sevyn id refresh`: refresh-token grant, atomic rewrite of the
+ * record. The server may rotate the refresh token and may return
+ * a new ID token — both replace the stored values when present,
+ * otherwise the old ones are kept. On any failure the record is
+ * deleted and the display handle cleared: the user is signed out
+ * and re-signs in from Settings, never stuck in an error loop. */
+static int cmd_id_refresh(void)
+{
+    sevyn_id_record_t rec;
+    int rc = sevyn_id_read_record(&rec);
+    if (rc == 1) {
+        fprintf(stderr, "error: not signed in\n");
+        return 1;
+    }
+    if (rc != 0) {
+        sevyn_id_sign_out_local();
+        fprintf(stderr,
+                "error: token record is unreadable; signed out\n");
+        return 1;
+    }
+    char token_url[1024];
+    if (sevyn_id_endpoint("/oauth/v2/token", token_url,
+                          sizeof(token_url)) != 0) {
+        fprintf(stderr, "error: bad issuer\n");
+        sevyn_id_free_record(&rec);
+        return 1;
+    }
+    char refresh_enc[SEVYN_ID_TOKEN_ENC_CAP], client_enc[512];
+    const char *client_id = sevyn_id_client_id_checked();
+    if (!client_id) {
+        fprintf(stderr, "error: bad client ID\n");
+        sevyn_id_free_record(&rec);
+        return 1;
+    }
+    if (sevyn_id_url_encode(rec.refresh_token, refresh_enc,
+                            sizeof(refresh_enc)) != 0 ||
+        sevyn_id_url_encode(client_id, client_enc,
+                            sizeof(client_enc)) != 0) {
+        fprintf(stderr, "error: cannot build the refresh request\n");
+        sevyn_id_free_record(&rec);
+        return 1;
+    }
+    char *body = malloc(SEVYN_ID_TOKEN_ENC_CAP + 512);
+    if (!body) {
+        sevyn_id_free_record(&rec);
+        return 1;
+    }
+    int blen = snprintf(body, SEVYN_ID_TOKEN_ENC_CAP + 512,
+                        "grant_type=refresh_token&refresh_token=%s"
+                        "&client_id=%s",
+                        refresh_enc, client_enc);
+    if (blen < 0 || blen >= SEVYN_ID_TOKEN_ENC_CAP + 512) {
+        fprintf(stderr, "error: refresh request too long\n");
+        free(body);
+        sevyn_id_free_record(&rec);
+        return 1;
+    }
+    char *resp = malloc(SEVYN_ID_RESP_CAP);
+    if (!resp) {
+        free(body);
+        sevyn_id_free_record(&rec);
+        return 1;
+    }
+    char errbuf[256];
+    int status = 0;
+    int post_rc = sevyn_id_post(token_url, body, resp, SEVYN_ID_RESP_CAP,
+                                &status, errbuf, sizeof(errbuf));
+    free(body);
+    if (post_rc != 0) {
+        fprintf(stderr, "error: refresh failed (%s); signed out\n",
+                errbuf);
+        free(resp);
+        sevyn_id_free_record(&rec);
+        sevyn_id_sign_out_local();
+        return 1;
+    }
+    if (status != 200) {
+        fprintf(stderr, "error: refresh failed (HTTP %d); signed out\n",
+                status);
+        free(resp);
+        sevyn_id_free_record(&rec);
+        sevyn_id_sign_out_local();
+        return 1;
+    }
+    char *access = json_string_after(resp, NULL, "\"access_token\"");
+    long expires_in = 0;
+    if (!access || !*access ||
+        sevyn_id_json_long(resp, "\"expires_in\"", &expires_in) != 0 ||
+        expires_in <= 0) {
+        fprintf(stderr,
+                "error: refresh response is missing fields; signed out\n");
+        free(access);
+        free(resp);
+        sevyn_id_free_record(&rec);
+        sevyn_id_sign_out_local();
+        return 1;
+    }
+    free(rec.access_token);
+    rec.access_token = access;
+    char *new_refresh =
+        json_string_after(resp, NULL, "\"refresh_token\"");
+    if (new_refresh && *new_refresh) {
+        free(rec.refresh_token);
+        rec.refresh_token = new_refresh;
+    } else {
+        free(new_refresh);
+    }
+    char *new_idtok = json_string_after(resp, NULL, "\"id_token\"");
+    if (new_idtok && *new_idtok) {
+        char handle[129], email[256];
+        int verified = 0;
+        if (sevyn_id_jwt_claims(new_idtok, handle, sizeof(handle),
+                                email, sizeof(email), &verified) == 0) {
+            free(rec.handle);
+            rec.handle = strdup(handle);
+            free(rec.email);
+            rec.email = strdup(email);
+            rec.email_verified = verified;
+        }
+        free(rec.id_token);
+        rec.id_token = new_idtok;
+    } else {
+        free(new_idtok);
+    }
+    char *tt = json_string_after(resp, NULL, "\"token_type\"");
+    if (tt && *tt) {
+        free(rec.token_type);
+        rec.token_type = tt;
+    } else {
+        free(tt);
+    }
+    char *sc = json_string_after(resp, NULL, "\"scope\"");
+    if (sc && *sc) {
+        free(rec.scope);
+        rec.scope = sc;
+    } else {
+        free(sc);
+    }
+    rec.expires_at = (long)time(NULL) + expires_in -
+                     (expires_in > SEVYN_ID_SKEW_MARGIN
+                          ? SEVYN_ID_SKEW_MARGIN
+                          : 0);
+    free(resp);
+    if (sevyn_id_write_record(&rec) != 0) {
+        /* The disk still holds the old record (atomic write
+         * failed before the rename); the new tokens are lost,
+         * so the next refresh will fail server-side if the old
+         * token was rotated — that path signs out cleanly. */
+        fprintf(stderr, "error: cannot rewrite the token record\n");
+        sevyn_id_free_record(&rec);
+        return 1;
+    }
+    if (settings_set_value("sevynIdHandle", rec.handle) != 0)
+        fprintf(stderr,
+                "warning: could not save the display handle\n");
+    printf("handle=%s verified=%d expires_in=%ld\n", rec.handle,
+           rec.email_verified, rec.expires_at - (long)time(NULL));
+    sevyn_id_free_record(&rec);
+    return 0;
+}
+
+/* `sevyn id signout`: revoke the refresh token at the IdP, then
+ * delete the record and clear the display handle. A revocation
+ * failure does not block local sign-out — the record is deleted
+ * regardless and the failure is reported, not hidden. */
+static int cmd_id_signout(void)
+{
+    sevyn_id_record_t rec;
+    int rc = sevyn_id_read_record(&rec);
+    if (rc == 1) {
+        settings_set_value("sevynIdHandle", "");
+        printf("signed_out=1\n");
+        return 0;
+    }
+    if (rc != 0) {
+        sevyn_id_sign_out_local();
+        printf("signed_out=1\n");
+        return 0;
+    }
+    char revoke_url[1024];
+    if (sevyn_id_endpoint("/oauth/v2/revoke", revoke_url,
+                          sizeof(revoke_url)) == 0) {
+        char token_enc[SEVYN_ID_TOKEN_ENC_CAP];
+        if (sevyn_id_url_encode(rec.refresh_token, token_enc,
+                                sizeof(token_enc)) == 0) {
+            char *body = malloc(SEVYN_ID_TOKEN_ENC_CAP + 64);
+            if (body) {
+                snprintf(body, SEVYN_ID_TOKEN_ENC_CAP + 64,
+                         "token=%s&token_type_hint=refresh_token",
+                         token_enc);
+                char resp[4096];
+                char errbuf[256];
+                int status = 0;
+                if (sevyn_id_post(revoke_url, body, resp, sizeof(resp),
+                                  &status, errbuf,
+                                  sizeof(errbuf)) != 0) {
+                    fprintf(stderr,
+                            "warning: refresh-token revocation failed "
+                            "(%s); signed out locally anyway\n",
+                            errbuf);
+                } else if (status != 200) {
+                    fprintf(stderr,
+                            "warning: refresh-token revocation failed "
+                            "(HTTP %d); signed out locally anyway\n",
+                            status);
+                }
+                free(body);
+            }
+        }
+    }
+    sevyn_id_free_record(&rec);
+    sevyn_id_sign_out_local();
+    printf("signed_out=1\n");
+    return 0;
+}
+
+static int cmd_id(int argc, char **argv)
+{
+    if (argc < 3)
+        return usage();
+    if (strcmp(argv[2], "begin") == 0)
+        return cmd_id_begin(argc, argv);
+    if (strcmp(argv[2], "exchange") == 0) {
+        if (argc != 5)
+            return usage();
+        return cmd_id_exchange(argv[3], argv[4]);
+    }
+    if (strcmp(argv[2], "status") == 0) {
+        if (argc != 3)
+            return usage();
+        return cmd_id_status();
+    }
+    if (strcmp(argv[2], "refresh") == 0) {
+        if (argc != 3)
+            return usage();
+        return cmd_id_refresh();
+    }
+    if (strcmp(argv[2], "signout") == 0) {
+        if (argc != 3)
+            return usage();
+        return cmd_id_signout();
+    }
     return usage();
 }
 
@@ -12039,6 +13606,8 @@ static int dispatch(int argc, char **argv)
         return cmd_volume(argc, argv);
     if (strcmp(argv[1], "lock") == 0)
         return cmd_lock(argc, argv);
+    if (strcmp(argv[1], "id") == 0)
+        return cmd_id(argc, argv);
     if (strcmp(argv[1], "onboarding") == 0)
         return cmd_onboarding(argc, argv);
     if (strcmp(argv[1], "code") == 0)

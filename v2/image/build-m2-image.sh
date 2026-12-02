@@ -114,7 +114,7 @@ gcc -O2 -Wall -o "$BUILD_TMP/sevyn-status-client" "$ROOT/services/status-client.
 # first-run setup on every boot (m2 failed exactly this way: every
 # EXEC -> 127). Links OpenSSL (libssl-dev), like the M9 image.
 gcc -O2 -Wall -Wextra -o "$BUILD_TMP/sevyn" \
-  "$ROOT/update/sevyn.c" -lcrypto
+  "$ROOT/update/sevyn.c" -lssl -lcrypto
 
 # wayland-scanner's private-code output is C: its `const struct
 # wl_interface` definitions have external linkage in C, but in C++

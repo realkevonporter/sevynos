@@ -393,7 +393,7 @@ gcc -O2 -Wall -Wextra -o "$BUILD_TMP/sevyn-updated" \
   "$ROOT/update/sevyn-updated.c" "$ROOT/update/canonical.c" \
   "$ROOT/loader/json.c" "$ROOT/loader/verify.c" -lssl -lcrypto
 gcc -O2 -Wall -Wextra -o "$BUILD_TMP/sevyn" \
-  "$ROOT/update/sevyn.c" -lcrypto
+  "$ROOT/update/sevyn.c" -lssl -lcrypto
 
 # The camera daemon (camd): native V4L2 capture, no Chromium, no
 # ffmpeg. Links libjpeg-turbo (YUYV/MJPEG encode + decode) and
