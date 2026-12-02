@@ -88,6 +88,19 @@ jobs:
             sevynos-v2-deps-
       - name: Build v2 native deps
         run: sh v2/rn/host/build-deps.sh
+      # B1a: the image build links the Fabric static lib (build-host.sh
+      # fails without libfabric.a), so build it first — same cache key
+      # as the v2-fabric.yml job, so a warm cache makes it ~a minute.
+      - name: Cache Fabric build (vendor + third-party + archives)
+        uses: actions/cache@v4
+        with:
+          path: v2/rn/host/fabric-build
+          key: sevyn-fabric-${{ hashFiles('v2/rn/host/build-fabric.sh', 'v2/rn/host/fabric/CMakeLists.txt') }}-rn-0.88.1
+          restore-keys: |
+            sevyn-fabric-
+
+      - name: Build the Fabric static lib (cached after first run)
+        run: sh v2/rn/host/build-fabric.sh
       - name: Build v2 (Genesis standalone compositor) image
         run: |
           sudo sh v2/image/build-genesis-image.sh
