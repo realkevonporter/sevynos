@@ -220,11 +220,13 @@ cp "$BUILD_TMP/cargo-target/release/sevyn-relay" "$BUILD_TMP/sevyn-relay"
 gcc -O2 -Wall -Wextra -o "$BUILD_TMP/sevyn-updated" \
   "$ROOT/update/sevyn-updated.c" "$ROOT/update/canonical.c" \
   "$ROOT/loader/json.c" "$ROOT/loader/verify.c" -lssl -lcrypto
-# The CLI links -lcrypto (Phase 2): `sevyn ai relay on` generates
-# the device Ed25519 keypair with OpenSSL EVP. libcrypto.so.3 is
-# already staged (muse-ai's closure), so no new runtime dep.
+# The CLI links -lssl -lcrypto (Phase 2): `sevyn ai relay on`
+# generates the device Ed25519 keypair with OpenSSL EVP; Sevyn ID
+# PR 1 adds the `sevyn id` TLS token exchange (-lssl). libssl.so.3
+# + libcrypto.so.3 are already staged (muse-ai's closure), so no
+# new runtime dep.
 gcc -O2 -Wall -Wextra -o "$BUILD_TMP/sevyn" \
-  "$ROOT/update/sevyn.c" -lcrypto
+  "$ROOT/update/sevyn.c" -lssl -lcrypto
 
 # Update trust anchor (see the header): committed release anchor, or a
 # fresh per-image test keypair.

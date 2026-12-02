@@ -143,7 +143,8 @@ def main():
         signal.signal(signal.SIGINT, _cleanup_and_die)
         sevyn = td / "sevyn"
         r = subprocess.run(["gcc", "-O2", "-Wall", "-Wextra", "-o",
-                            str(sevyn), str(SEVYN_C), "-lcrypto"],
+                            str(sevyn), str(SEVYN_C), "-lssl",
+                            "-lcrypto"],
                            capture_output=True, text=True)
         check("sevyn.c compiles warning-clean", r.returncode == 0,
               r.stderr[:400])
