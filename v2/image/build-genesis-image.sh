@@ -368,6 +368,12 @@ gcc -O2 -Wall -Wextra -o "$BUILD_TMP/sevyn-loader" \
   "$ROOT/loader/verify.c" -lcrypto
 gcc -O2 -Wall -Wextra -o "$BUILD_TMP/sevyn-appd" \
   "$ROOT/loader/sevyn-appd.c" "$ROOT/loader/json.c"
+# The USB mount daemon: watches /sys/block for removable sticks and
+# mounts them under /media/<label> so Files lists them (`sevyn files
+# volumes` only reports what is already mounted — nothing else mounts
+# a stick on insert). Pure libc, no new dependencies.
+gcc -O2 -Wall -Wextra -o "$BUILD_TMP/sevyn-mountd" \
+  "$ROOT/loader/sevyn-mountd.c"
 gcc -O2 -Wall -Wextra -o "$BUILD_TMP/ed25519-sign" \
   "$ROOT/loader/ed25519-sign.c" -lcrypto
 
@@ -862,6 +868,7 @@ python3 "$ROOT/image/copy-closure.py" "$SYSROOT" "$STAGE" \
   "$BUILD_TMP/sevyn-status-client:/usr/local/bin/sevyn-status-client" \
   "$BUILD_TMP/sevyn-loader:/usr/local/bin/sevyn-loader" \
   "$BUILD_TMP/sevyn-appd:/usr/local/bin/sevyn-appd" \
+  "$BUILD_TMP/sevyn-mountd:/usr/local/bin/sevyn-mountd" \
   "$BUILD_TMP/sevyn-aid:/usr/local/bin/sevyn-aid" \
   "$BUILD_TMP/muse-ai:/usr/share/sevyn/ai/backends/muse-ai" \
   "$BUILD_TMP/sevyn-updated:/usr/local/bin/sevyn-updated" \
@@ -1367,6 +1374,11 @@ fi
 # unprovable in QEMU and unusable on real hardware. xhci-hcd is
 # built into the kernel; xhci-pci was already staged. The dep
 # closure (scsi_mod) resolves via modinfo.
+# USB auto-mount: exfat + ntfs3 — the exFAT/NTFS drivers for removable
+# sticks (vfat is built into the kernel). The init insmods every staged
+# module at boot (sevyn-modules.txt), so these are loaded before
+# mountd starts. The build fails loudly if either is absent from the
+# sysroot — that is the verification.
 # AI relay 1a: wireguard — the in-kernel WireGuard module the
 # Tailscale mesh runs on. It lives in the BASE linux-modules
 # package (not -extra), CONFIG_WIREGUARD=m, so no new apt install
@@ -1381,6 +1393,7 @@ python3 "$ROOT/image/stage-modules.py" "$SYSROOT" "$kernel_version" "$STAGE" \
   uvcvideo videodev videobuf2-common videobuf2-memops videobuf2-v4l2 \
   i2c-hid-acpi i2c-hid hid-multitouch intel-lpss-pci \
   nls_iso8859-1 nls_utf8 \
+  exfat ntfs3 \
   usb-storage uas sd_mod \
   wireguard
 
@@ -1677,6 +1690,14 @@ echo "M5 init: $WIFI"
 # owns /run/sevyn-apps.sock. The shell connects to it for its dock
 # list and launches; the harness drives it over /dev/ttyS2.
 /usr/local/bin/sevyn-appd &
+# Mount daemon: watches for removable USB sticks and mounts them under
+# /media/<label> so Files lists them. Starts after the udevd settle
+# above, so /sys/block is populated; its log goes to /data/logs/
+# mountd.log — /data is the persistent data disk, so the log survives
+# a reboot/poweroff (a /tmp log would be destroyed with the guest).
+mkdir -p /media /data/logs
+/usr/local/bin/sevyn-mountd >/data/logs/mountd.log 2>&1 &
+echo "M7 init: mountd started @ $(cut -d" " -f1 /proc/uptime)s"
 # AI daemon (M4.5): owns /run/sevyn-ai.sock. Starts after appd +
 # statusd so its first ASK can reach both. The harness drives it over
 # /dev/ttyS4; the Terminal and Settings drive it through `sevyn ai`.
@@ -2141,23 +2162,29 @@ python3 "$ROOT/image/make-disk-image.py" \
   || { echo "error: disk image build failed" >&2; exit 1; }
 
 # Genesis image size budget: GitHub caps release assets at 2 GiB
-# (2,147,483,648 bytes) and the nightly publish guard fails at >= cap
-# — the M13 nightly on main d479fdb7 failed exactly this way, the
-# image hitting the cap after sample-media seeding grew the data disk
-# by ~32 MiB. This builder stages no sample media and no Weston, but
-# the data-disk default dominates the size, so enforce the cap here:
-# hard fail at the cap, warn within 47 MiB of it.
+# (2,147,483,648 bytes). The published asset is sevynos.img.gz — the raw
+# image is never published (public-build.yml publishes only the .gz, and
+# the raw image sits at its partition-layout floor of 2 GiB by
+# construction: 1152 MiB ESP + 2x(kernel+initramfs)+33 MiB data + 2 MiB
+# GPT). Enforce the cap on the .gz, not the raw image: a raw-image check
+# fails on any content growth past ~430 MiB even though the .gz has
+# ~1.2 GiB of headroom (measured 857.5 MiB on the nightly from 06766f19).
+# The nightly's own "Guard release assets" step remains the second check.
 GENESIS_IMG="$OUT/sevynos-genesis.img"
 GENESIS_IMG_BYTES=$(stat -c %s "$GENESIS_IMG")
+gzip -9 -k "$GENESIS_IMG" \
+  || { echo "error: gzip of genesis image failed" >&2; exit 1; }
+GENESIS_IMG_GZ="$GENESIS_IMG.gz"
+GENESIS_IMG_GZ_BYTES=$(stat -c %s "$GENESIS_IMG_GZ")
 GENESIS_IMG_CAP=2147483648
 GENESIS_IMG_WARN=2100000000
-echo "Genesis image size: $GENESIS_IMG_BYTES bytes (cap $GENESIS_IMG_CAP)"
-if [ "$GENESIS_IMG_BYTES" -ge "$GENESIS_IMG_CAP" ]; then
-  echo "error: Genesis image is $GENESIS_IMG_BYTES bytes, at or over the 2 GiB GitHub release-asset cap ($GENESIS_IMG_CAP) — it cannot publish" >&2
+echo "Genesis image size: $GENESIS_IMG_GZ_BYTES bytes gzipped (cap $GENESIS_IMG_CAP; raw $GENESIS_IMG_BYTES bytes)"
+if [ "$GENESIS_IMG_GZ_BYTES" -ge "$GENESIS_IMG_CAP" ]; then
+  echo "error: Genesis image is $GENESIS_IMG_GZ_BYTES bytes gzipped, at or over the 2 GiB GitHub release-asset cap ($GENESIS_IMG_CAP) — it cannot publish" >&2
   exit 1
 fi
-if [ "$GENESIS_IMG_BYTES" -ge "$GENESIS_IMG_WARN" ]; then
-  echo "warning: Genesis image is $GENESIS_IMG_BYTES bytes, within $((GENESIS_IMG_CAP - GENESIS_IMG_BYTES)) bytes of the 2 GiB cap" >&2
+if [ "$GENESIS_IMG_GZ_BYTES" -ge "$GENESIS_IMG_WARN" ]; then
+  echo "warning: Genesis image is $GENESIS_IMG_GZ_BYTES bytes gzipped, within $((GENESIS_IMG_CAP - GENESIS_IMG_GZ_BYTES)) bytes of the 2 GiB cap" >&2
 fi
 
 echo "Built Genesis image in $OUT (kernel $kernel_version, OS version $os_version)"

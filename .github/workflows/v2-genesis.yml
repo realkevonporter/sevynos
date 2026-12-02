@@ -203,6 +203,9 @@ jobs:
       - name: Build the Fabric static lib (cached after first run)
         run: sh v2/rn/host/build-fabric.sh
 
+      - name: Mount daemon checks
+        run: python3 v2/loader/test-mountd.py
+
       - name: Build the Genesis image
         run: |
           # The harness boots the built image as version genesis-test-1,
