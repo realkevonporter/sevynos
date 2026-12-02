@@ -556,6 +556,27 @@ const Sevyn = {
     logs.push("CLOSEAPP");
     return true;
   },
+  // Lock (P3): the host's verifyPasscode/unlock. Records calls;
+  // tests answer through _verifyHandler (a function of code ->
+  // {ok, retryAfter}), defaulting to "123456" correct with a 1 s
+  // delay on a wrong code — the real host's first-wrong delay.
+  // unlock() records the call and returns true, as the real host
+  // does in --lock mode.
+  _verifyCalls: [],
+  _verifyHandler: null,
+  _unlockCalls: 0,
+  verifyPasscode(code) {
+    Sevyn._verifyCalls.push(code);
+    if (typeof Sevyn._verifyHandler === "function") {
+      return Sevyn._verifyHandler(code);
+    }
+    return code === "123456" ? { ok: true, retryAfter: 0 } : { ok: false, retryAfter: 1 };
+  },
+  unlock() {
+    Sevyn._unlockCalls++;
+    logs.push("UNLOCK");
+    return true;
+  },
   minimizeApp() {
     logs.push("MINIMIZEAPP");
     return true;
@@ -777,6 +798,9 @@ const Sevyn = {
   _reset() {
     Sevyn._status = { battery: "87", wifi: "on", volume: "43" };
     Sevyn._execHandler = null;
+    Sevyn._verifyCalls.length = 0;
+    Sevyn._verifyHandler = null;
+    Sevyn._unlockCalls = 0;
     Sevyn._clipboard = "";
     Sevyn._audioReset();
     nodes.clear();

@@ -454,6 +454,7 @@ if [ ! -d "$SHELL_DIR/node_modules" ]; then
 fi
 (cd "$SHELL_DIR" && node build-shell.mjs --hermesc "$PREFIX/bin/hermesc" --out "$BUILD_TMP/shell-dist")
 [ -f "$BUILD_TMP/shell-dist/shell.hbc" ] || { echo "error: shell.hbc not built" >&2; exit 1; }
+[ -f "$BUILD_TMP/shell-dist/lock.hbc" ] || { echo "error: lock.hbc not built" >&2; exit 1; }
 
 # --- build the app bundles (M4 + M5) --------------------------------------
 # Terminal, Settings, Files are real apps with their own .hbc (M4);
@@ -713,6 +714,7 @@ cp "$SYSROOT/usr/lib/grub/x86_64-efi/"*.mod "$SYSROOT/usr/lib/grub/x86_64-efi/"*
 cp "$SYSROOT/usr/lib/grub/x86_64-efi/moddep.lst" "$STAGE/usr/share/sevyn/install/moddep.lst" 2>/dev/null || true
 
 cp "$BUILD_TMP/shell-dist/shell.hbc" "$STAGE/usr/share/sevyn/shell/shell.hbc"
+cp "$BUILD_TMP/shell-dist/lock.hbc" "$STAGE/usr/share/sevyn/shell/lock.hbc"
 # App icons (direction C, v2/shell/icons/build_icons.py): the dock,
 # the Store, and the title bars reference them by absolute path, so
 # they are staged with the shell. All 16 dock icons must exist or

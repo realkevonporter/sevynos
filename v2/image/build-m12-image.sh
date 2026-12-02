@@ -219,7 +219,8 @@ done
 }
 for f in "$SYSROOT/usr/bin/weston" "$SYSROOT/usr/sbin/seatd" \
          "$SYSROOT/usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml" \
-         "$SYSROOT/usr/share/wayland-protocols/stable/presentation-time/presentation-time.xml"; do
+         "$SYSROOT/usr/share/wayland-protocols/stable/presentation-time/presentation-time.xml" \
+         "$SYSROOT/usr/share/wayland-protocols/staging/ext-session-lock/ext-session-lock-v1.xml"; do
   if [ ! -f "$f" ]; then
     echo "error: missing $f (install weston, seatd, wayland-protocols)" >&2
     exit 1
@@ -277,6 +278,16 @@ wayland-scanner client-header \
 wayland-scanner private-code \
   "$SYSROOT/usr/share/wayland-protocols/stable/presentation-time/presentation-time.xml" \
   "$BUILD_TMP/presentation-time-protocol.c"
+# ext-session-lock-v1 (P3 lock client) ships in wayland-protocols
+# staging: generate it alongside the other protocols so the lock
+# client's #include resolves in every image build, not just the
+# build-host.sh ones (genesis, m13).
+wayland-scanner client-header \
+  "$SYSROOT/usr/share/wayland-protocols/staging/ext-session-lock/ext-session-lock-v1.xml" \
+  "$BUILD_TMP/ext-session-lock-v1-client-protocol.h"
+wayland-scanner private-code \
+  "$SYSROOT/usr/share/wayland-protocols/staging/ext-session-lock/ext-session-lock-v1.xml" \
+  "$BUILD_TMP/ext-session-lock-v1-protocol.c"
 
 gcc -O2 -Wall -o "$BUILD_TMP/sevyn-statusd" "$ROOT/services/statusd.c"
 gcc -O2 -Wall -o "$BUILD_TMP/sevyn-status-client" "$ROOT/services/status-client.c"
@@ -350,6 +361,10 @@ gcc -O2 -c $(pkg-config --cflags wayland-client) \
   -I"$BUILD_TMP" \
   -o "$BUILD_TMP/wlr-layer-shell-unstable-v1-protocol.o" \
   "$BUILD_TMP/wlr-layer-shell-unstable-v1-protocol.c"
+gcc -O2 -c $(pkg-config --cflags wayland-client) \
+  -I"$BUILD_TMP" \
+  -o "$BUILD_TMP/ext-session-lock-v1-protocol.o" \
+  "$BUILD_TMP/ext-session-lock-v1-protocol.c"
 
 # The RN host: Hermes embed + Yoga + Wayland + painter + status bridge.
 # Hermes's public headers (HermesExport.h, RuntimeConfig.h) are NOT
@@ -385,6 +400,7 @@ g++ -O2 -std=c++17 -Wall -Wextra -DSEVYN_HAVE_EGL=1 \
   "$ROOT/rn/host/yoga-bridge.cc" "$ROOT/rn/host/sevyn-rn-host.cc" \
   "$BUILD_TMP/xdg-shell-protocol.o" \
   "$BUILD_TMP/wlr-layer-shell-unstable-v1-protocol.o" \
+  "$BUILD_TMP/ext-session-lock-v1-protocol.o" \
   -Wl,--start-group $HERMES_LIBS "$PREFIX/lib/libyogacore.a" -Wl,--end-group \
   $(pkg-config --libs wayland-client wayland-cursor freetype2 libpng egl glesv2 wayland-egl) $(pkg-config --libs icu-uc icu-i18n) -lpthread -ldl
 
@@ -397,6 +413,7 @@ if [ ! -d "$SHELL_DIR/node_modules" ]; then
 fi
 (cd "$SHELL_DIR" && node build-shell.mjs --hermesc "$PREFIX/bin/hermesc" --out "$BUILD_TMP/shell-dist")
 [ -f "$BUILD_TMP/shell-dist/shell.hbc" ] || { echo "error: shell.hbc not built" >&2; exit 1; }
+[ -f "$BUILD_TMP/shell-dist/lock.hbc" ] || { echo "error: lock.hbc not built" >&2; exit 1; }
 
 # --- build the app bundles (M4 + M5) --------------------------------------
 # Terminal, Settings, Files are real apps with their own .hbc (M4);
@@ -583,6 +600,7 @@ cp "$SYSROOT/usr/lib/grub/x86_64-efi/"*.mod "$SYSROOT/usr/lib/grub/x86_64-efi/"*
 cp "$SYSROOT/usr/lib/grub/x86_64-efi/moddep.lst" "$STAGE/usr/share/sevyn/install/moddep.lst" 2>/dev/null || true
 
 cp "$BUILD_TMP/shell-dist/shell.hbc" "$STAGE/usr/share/sevyn/shell/shell.hbc"
+cp "$BUILD_TMP/shell-dist/lock.hbc" "$STAGE/usr/share/sevyn/shell/lock.hbc"
 # App icons (direction C, v2/shell/icons/build_icons.py): the dock,
 # the Store, and the title bars reference them by absolute path, so
 # they are staged with the shell. All 16 dock icons must exist or

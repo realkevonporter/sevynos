@@ -13,12 +13,21 @@
 //                      [--glyph <letter>] [--permissions <csv>]
 //                      [--headless] [--headless-seconds <n>]
 //                      [--headless-out <path>] [--headless-input <path>]
+//                      [--lock [--die-after-ms <n>]]
 //   bundle default: /usr/share/sevyn/shell/shell.hbc
+//   (lock default: /usr/share/sevyn/shell/lock.hbc)
 //   size default: 1024x768 (the Weston output mode); apps use 800x500
 //   headless (M6): no Wayland surface — the bundle still runs and
 //   presents, but ops go to a JSON dump (--headless-out) and input
 //   arrives from a timed event file (--headless-input); the run ends
 //   after --headless-seconds (exit 0).
+//   lock (P3): a short-lived session-lock client — binds
+//   ext-session-lock-v1, renders the lock bundle on the one lock
+//   surface, verifies the entered code through `sevyn lock
+//   verify-code`, and releases the lock + exits on success. A
+//   --die-after-ms <n> (test hook only) exits without unlocking n
+//   ms after engaging, so the check can prove the session stays
+//   locked when the client dies.
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -65,6 +74,9 @@ using namespace facebook;
 constexpr int kDefaultWidth = 1024;
 constexpr int kDefaultHeight = 768;
 constexpr const char* kDefaultBundle = "/usr/share/sevyn/shell/shell.hbc";
+// The lock client's bundle (P3): the minimal proof bundle
+// (LockMinimal), not the P4 Lock.tsx — see v2/shell/src/lock-main.tsx.
+constexpr const char* kLockBundle = "/usr/share/sevyn/shell/lock.hbc";
 
 // --- small JSI helpers ---
 std::string jsString(jsi::Runtime& rt, const jsi::Value& v) {
@@ -267,6 +279,104 @@ std::string runSevyn(const std::string& cmdline) {
   return std::to_string(code) + "\n" + out;
 }
 
+// --- Lock verification (P3): `sevyn lock verify-code` --------------------
+// The lock client never sees the passcode record's salt or hash: it
+// forks the sevyn CLI, writes the entered code to the child's stdin,
+// and reads only the exit code (0 match, 1 mismatch, 2 no/corrupt
+// record). The code never appears in argv (ps), in any log line, or
+// in the child's output (verify-code prints nothing). The local
+// copy is wiped before returning. Runs synchronously on the JS
+// thread — one check costs ~100 ms (50,000 hash iterations), fast
+// enough that the pad never feels stuck. Returns 0 (match),
+// 1 (mismatch), 2 (no/corrupt record, or the child could not run —
+// fail closed, never a match).
+int runLockVerify(std::string code) {
+  int result = 2;
+  int inPipe[2];
+  if (pipe(inPipe) != 0) {
+    std::fill(code.begin(), code.end(), '\0');
+    return 2;
+  }
+  pid_t pid = fork();
+  if (pid < 0) {
+    close(inPipe[0]);
+    close(inPipe[1]);
+    std::fill(code.begin(), code.end(), '\0');
+    return 2;
+  }
+  if (pid == 0) {
+    // Child: async-signal-safe calls only, then exec. stdin is the
+    // pipe (the code); stdout/stderr go to /dev/null — verify-code
+    // prints nothing, and a secret must never reach a log even by
+    // accident.
+    close(inPipe[1]);
+    int nullfd = open("/dev/null", O_WRONLY);
+    if (nullfd >= 0) {
+      dup2(nullfd, STDOUT_FILENO);
+      dup2(nullfd, STDERR_FILENO);
+    }
+    dup2(inPipe[0], STDIN_FILENO);
+    if (inPipe[0] > STDERR_FILENO)
+      close(inPipe[0]);
+    execl(kSevynCli, "sevyn", "lock", "verify-code", (char*)nullptr);
+    _exit(127);
+  }
+  close(inPipe[0]);
+  std::string input = code + "\n";
+  std::fill(code.begin(), code.end(), '\0');
+  size_t off = 0;
+  while (off < input.size()) {
+    ssize_t w = write(inPipe[1], input.data() + off, input.size() - off);
+    if (w < 0) {
+      if (errno == EINTR)
+        continue;
+      break;
+    }
+    off += (size_t)w;
+  }
+  std::fill(input.begin(), input.end(), '\0');
+  close(inPipe[1]);
+  // The hash costs ~100 ms; 10 s is the same backstop runSevyn
+  // gives a fast command. A wedged child is killed and reported
+  // as an error (fail closed), never as a match.
+  int status = 0;
+  const auto deadline = std::chrono::steady_clock::now() +
+                        std::chrono::seconds(10);
+  bool done = false;
+  while (!done) {
+    pid_t r = waitpid(pid, &status, WNOHANG);
+    if (r == pid) {
+      done = true;
+    } else if (r < 0 && errno != EINTR) {
+      break;
+    } else if (std::chrono::steady_clock::now() >= deadline) {
+      kill(pid, SIGKILL);
+      while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+      }
+      break;
+    } else {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+  }
+  if (done) {
+    if (WIFEXITED(status)) {
+      int c = WEXITSTATUS(status);
+      result = (c == 0 || c == 1 || c == 2) ? c : 2;
+    } else {
+      result = 2;
+    }
+  }
+  return result;
+}
+
+// Escalating wrong-code delays (D-L3, iOS shape, seconds): after the
+// 1st wrong code 1 s, 2nd 5 s, 3rd 15 s, 4th 1 min, 5th+ 5 min. No
+// erase, ever. Enforced in the client (see Sevyn.verifyPasscode), so
+// a second attempt inside the window never reaches `sevyn lock
+// verify-code` at all — the QEMU check observes exactly that: no
+// fresh verify line for the refused attempt.
+constexpr int kLockDelaysSec[] = {1, 5, 15, 60, 300};
+
 // --- Sevyn.execAsync: the same CLI run, off the JS thread ---------
 // Sevyn.exec is synchronous: a 5 s socket.io long-poll blocks the JS
 // thread for 5 s, and back-to-back polls starve the app (the feed
@@ -327,7 +437,8 @@ class RnHost {
          std::set<std::string> permissions, bool headless = false,
          int headlessSeconds = 0, std::string headlessOut = "",
          std::string headlessInput = "", std::string openFile = "",
-         std::string rendererOverride = "")
+         std::string rendererOverride = "", bool lockMode = false,
+         int lockDieAfterMs = 0)
       : width_(width),
         height_(height),
         bundle_(std::move(bundle)),
@@ -341,7 +452,9 @@ class RnHost {
         headlessOut_(std::move(headlessOut)),
         headlessInput_(std::move(headlessInput)),
         openFile_(std::move(openFile)),
-        rendererOverride_(std::move(rendererOverride)) {}
+        rendererOverride_(std::move(rendererOverride)),
+        lockMode_(lockMode),
+        lockDieAfterMs_(lockDieAfterMs) {}
 
   // Stop the subscriber threads FIRST, while every member their
   // handlers touch (statusMutex_/statusQueue_/statusSnapshot_,
@@ -467,6 +580,20 @@ class RnHost {
   // manifest). For testing / the headless probe; appd never passes it
   // (the manifest is the source of truth at launch).
   std::string rendererOverride_;
+  // Lock mode (P3, `sevyn-rn-host --lock`): a short-lived
+  // session-lock client, not a shell and not an app. lockStartMs_
+  // is set in run() once the lock is engaged (the Wayland
+  // constructor waits for the compositor's `locked`); the
+  // --die-after-ms test hook counts from there. wrongAttempts_ /
+  // lockDelayUntilMs_ are the D-L3 escalating-delay state: the
+  // count lives in this process only (a new lock session starts
+  // at zero), and the delay is enforced in Sevyn.verifyPasscode
+  // below, never in JS alone.
+  bool lockMode_ = false;
+  int lockDieAfterMs_ = 0;
+  long long lockStartMs_ = 0;
+  int wrongAttempts_ = 0;
+  long long lockDelayUntilMs_ = 0;
   // One timed input event from the headless input file. Events are
   // separated by ';' (the file is written through the Terminal's
   // single-line input, so it is one line):
@@ -1569,6 +1696,86 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
            }
            return jsi::Value(false);
          });
+  // Lock (P3): verify the entered 6-digit code against the
+  // passcode record, through `sevyn lock verify-code` (see
+  // runLockVerify above — the client never sees the salt or the
+  // hash, and the code is never logged). Returns
+  // {ok, retryAfter} — retryAfter is seconds to wait before the
+  // next attempt is accepted (0 when a fresh attempt is allowed).
+  // The D-L3 escalating delay is enforced HERE, not in JS: while
+  // now < lockDelayUntilMs_ the attempt is refused without forking
+  // sevyn at all (logged as LOCK DELAY; no fresh LOCK VERIFY
+  // line). The bundle disables its own pad for exactly the
+  // window, so through the bundle no verify is ever attempted
+  // inside it — this branch is defence-in-depth for a client that
+  // ignores the pad state, and the QEMU check proves the delay
+  // behaviourally (no fresh verify, no unlock, dots stay empty).
+  // A wrong code counts one attempt and
+  // arms the next delay (1 s, 5 s, 15 s, 1 min, 5 min); a right
+  // code resets the count; a record error (no/corrupt record, or
+  // the child could not run) counts nothing — it is not a wrong
+  // code — and stays locked (fail closed). The JS lock bundle
+  // disables the pad for retryAfter seconds; that is UX, this is
+  // the enforcement.
+  hostFn("verifyPasscode", 1,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+                size_t count) {
+           jsi::Object o(rt);
+           std::string code = count >= 1 ? jsString(rt, args[0]) : "";
+           const long long now = (long long)nowMs();
+           if (now < lockDelayUntilMs_) {
+             const long long retryAfter =
+                 (lockDelayUntilMs_ - now + 999) / 1000;
+             logLine("LOCK DELAY retry_after=%lld (attempt refused inside the delay window)",
+                     retryAfter);
+             std::fill(code.begin(), code.end(), '\0');
+             o.setProperty(rt, "ok", false);
+             o.setProperty(rt, "retryAfter", (double)retryAfter);
+             return o;
+           }
+           const int v = runLockVerify(code);
+           std::fill(code.begin(), code.end(), '\0');
+           if (v == 0) {
+             wrongAttempts_ = 0;
+             lockDelayUntilMs_ = 0;
+             logLine("LOCK VERIFY result=ok");
+             o.setProperty(rt, "ok", true);
+             o.setProperty(rt, "retryAfter", 0.0);
+             return o;
+           }
+           if (v == 1) {
+             wrongAttempts_++;
+             int idx = wrongAttempts_ - 1;
+             if (idx > 4)
+               idx = 4;
+             const int delaySec = kLockDelaysSec[idx];
+             lockDelayUntilMs_ = now + (long long)delaySec * 1000;
+             logLine("LOCK VERIFY result=wrong delay=%ds", delaySec);
+             o.setProperty(rt, "ok", false);
+             o.setProperty(rt, "retryAfter", (double)delaySec);
+             return o;
+           }
+           logLine("LOCK VERIFY result=error (no/corrupt record or verify failed)");
+           o.setProperty(rt, "ok", false);
+           o.setProperty(rt, "retryAfter", 0.0);
+           o.setProperty(rt, "error", "record");
+           return o;
+         });
+  // Lock (P3): release the session lock and exit. Only meaningful
+  // in --lock mode (a shell or an app has no lock to release); the
+  // JS lock bundle calls this after verifyPasscode says ok. The
+  // main loop exits 0 on the next tick, after Wayland::unlock()
+  // has told the compositor to restore the desktop and focus.
+  hostFn("unlock", 0,
+         [this](jsi::Runtime&, const jsi::Value&, const jsi::Value*,
+                size_t) {
+           if (!lockMode_ || !wayland_)
+             return jsi::Value(false);
+           wayland_->unlock();
+           logLine("HOST lock unlocked by client");
+           exitRequested_.store(true);
+           return jsi::Value(true);
+         });
   // Window state (app windows only — the fullscreen shell has no
   // minimize/maximize/fullscreen). After S1 the host initiates no
   // window management: the compositor frame owns minimize, maximize
@@ -1599,6 +1806,11 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
   // its own values are the defaults below).
   sevyn.setProperty(rt, "appId",
                     appId_.empty() ? "shell" : appId_.c_str());
+  // Lock mode (P3): true for `sevyn-rn-host --lock`, false for the
+  // shell and apps. The lock bundle is a dedicated bundle, so it
+  // never branches on this — P4's Lock.tsx may share code with the
+  // shell and need to know.
+  sevyn.setProperty(rt, "isLock", lockMode_);
   sevyn.setProperty(rt, "appName",
                     appName_.empty() ? "SevynOS" : appName_.c_str());
   sevyn.setProperty(rt, "appColor",
@@ -2455,14 +2667,15 @@ void RnHost::induceFabricBeat() {
 }
 
 int RnHost::run() {
-  const bool isApp = !appId_.empty();
+  const bool isApp = !appId_.empty() && !lockMode_;
   if (headless_) {
     logLine("HOST headless mode: no Wayland surface");
   } else {
   wayland_ = std::make_unique<Wayland>(
       width_, height_, /*fullscreen=*/!isApp,
-      isApp ? appName_ : "SevynOS Shell",
-      isApp ? appId_ : "sevyn-shell");
+      lockMode_ ? "SevynOS Lock" : (isApp ? appName_ : "SevynOS Shell"),
+      lockMode_ ? "sevyn-lock" : (isApp ? appId_ : "sevyn-shell"),
+      lockMode_);
   if (!wayland_->ok()) {
     logLine("HOST Wayland setup failed");
     return 1;
@@ -2478,6 +2691,11 @@ int RnHost::run() {
   width_ = wayland_->width();
   height_ = wayland_->height();
   }
+  // P3: the lock is engaged by now (the Wayland constructor waits
+  // for the compositor's `locked`) — the --die-after-ms test hook
+  // counts from here.
+  if (lockMode_ && !headless_)
+    lockStartMs_ = (long long)nowMs();
   if (isApp && !headless_) {
     // The compositor's close request ends the app (the shell is not
     // closable). Exit code 0: appd reports STOPPED, not CRASHED.
@@ -2518,9 +2736,13 @@ int RnHost::run() {
   // is "runtime:<own-pid>": one bundle, one Wayland connection,
   // one pid, so the compositor's registry.by_session is
   // unambiguous. Runs in headless mode as well, so `sevyn app
-  // run browser --headless` can be driven through it.
+  // run browser --headless` can be driven through it. The lock
+  // client runs as "lock", not "shell": an empty appId would bind
+  // the shell's own runtime socket (defaultSocketPath("") is
+  // "shell") and clash with the live shell behind the lock.
+  const std::string rtAppId = lockMode_ ? "lock" : appId_;
   runtimeControl_ = std::make_unique<RuntimeControlServer>(
-      appId_, RuntimeControlServer::defaultSocketPath(appId_),
+      rtAppId, RuntimeControlServer::defaultSocketPath(rtAppId),
       "runtime:" + std::to_string(getpid()));
   runtimeControl_->start();
 
@@ -2651,7 +2873,9 @@ int RnHost::run() {
     logLine("HOST fabric runtime started (SEVYN_FABRIC_BOOTSTRAP) %s", appId_.c_str());
   }
 
-  if (isApp)
+  if (lockMode_)
+    logLine("HOST lock running (SEVYNOS_LOCK_READY)");
+  else if (isApp)
     logLine("HOST app running (SEVYNOS_M3_APP_READY) %s", appId_.c_str());
   else
     logLine("HOST shell running (SEVYNOS_M2_READY)");
@@ -2715,8 +2939,20 @@ int RnHost::run() {
   while (true) {
     if (exitRequested_.load()) {
       logLine("HOST %s exiting (close requested)",
-              isApp ? "app" : "shell");
+              lockMode_ ? "lock" : (isApp ? "app" : "shell"));
       return 0;
+    }
+    // P3 --die-after-ms (test hook only): a real process death.
+    // _exit closes the Wayland connection without
+    // unlock_and_destroy, so the session stays locked (the
+    // protocol's fail-closed property — the P3 check's case d).
+    // logLine writes with raw write(), so the line above is
+    // already on the console before _exit.
+    if (lockMode_ && lockDieAfterMs_ > 0 &&
+        (long long)nowMs() - lockStartMs_ >= lockDieAfterMs_) {
+      logLine("HOST lock die-after (test hook): exiting without unlock after %d ms",
+              lockDieAfterMs_);
+      _exit(1);
     }
     if (!wayland_->dispatch(16)) {
       logLine("HOST Wayland display lost, exiting");
@@ -2773,6 +3009,7 @@ int main(int argc, char** argv) {
       (void)fcntl(STDERR_FILENO, F_SETFL, flags | O_NONBLOCK);
   }
   std::string bundle = kDefaultBundle;
+  bool bundleGiven = false;
   int width = kDefaultWidth, height = kDefaultHeight;
   std::string appId, appName, appColor, appGlyph, permissionsCsv;
   std::string renderer;
@@ -2780,11 +3017,18 @@ int main(int argc, char** argv) {
   int headlessSeconds = 0;
   std::string headlessOut, headlessInput;
   std::string openFile;
+  // P3 lock mode: a short-lived session-lock client (see the usage
+  // comment at the top of this file). --die-after-ms arms the test
+  // hook only in lock mode; 0 (or an unparseable value) leaves it
+  // off. An explicit --bundle wins over the lock default.
+  bool lockMode = false;
+  int lockDieAfterMs = 0;
   for (int i = 1; i < argc; i++) {
     std::string a = argv[i];
-    if (a == "--bundle" && i + 1 < argc)
+    if (a == "--bundle" && i + 1 < argc) {
       bundle = argv[++i];
-    else if (a == "--width" && i + 1 < argc)
+      bundleGiven = true;
+    } else if (a == "--width" && i + 1 < argc)
       width = atoi(argv[++i]);
     else if (a == "--height" && i + 1 < argc)
       height = atoi(argv[++i]);
@@ -2810,6 +3054,10 @@ int main(int argc, char** argv) {
       headlessInput = argv[++i];
     else if (a == "--open" && i + 1 < argc)
       openFile = argv[++i];
+    else if (a == "--lock")
+      lockMode = true;
+    else if (a == "--die-after-ms" && i + 1 < argc)
+      lockDieAfterMs = atoi(argv[++i]);
     else if (a == "--help" || a == "-h") {
       fprintf(stderr,
               "usage: sevyn-rn-host [--bundle <path>] [--width <px>] "
@@ -2818,10 +3066,14 @@ int main(int argc, char** argv) {
               "[--permissions <csv>] [--renderer <reconciler|fabric>] "
               "[--headless] "
               "[--headless-seconds <n>] [--headless-out <path>] "
-              "[--headless-input <path>] [--open <path>]\n");
+              "[--headless-input <path>] [--open <path>] [--lock [--die-after-ms <n>]]\n");
       return 0;
     }
   }
+  if (lockMode && !bundleGiven)
+    bundle = kLockBundle;
+  if (lockDieAfterMs < 0)
+    lockDieAfterMs = 0;
   std::set<std::string> permissions;
   size_t start = 0;
   while (start < permissionsCsv.size()) {
@@ -2836,14 +3088,17 @@ int main(int argc, char** argv) {
   // Shell mode (no --app) writes its pid file so `sevyn shell
   // kill|status` can find it. App hosts do not: their lifecycle is
   // appd's job. A stale file (dead pid) counts as not running — the
-  // CLI checks liveness, not just the file.
-  if (appId.empty()) {
+  // CLI checks liveness, not just the file. The lock client never
+  // writes it either: it would clobber the live shell's pid while
+  // the shell runs behind the lock, and `sevyn shell kill` would
+  // then kill the lock client instead of the shell.
+  if (appId.empty() && !lockMode) {
     std::ofstream pidFile("/run/sevyn-shell.pid");
     if (pidFile)
       pidFile << getpid() << "\n";
   }
   RnHost host(width, height, bundle, appId, appName, appColor, appGlyph,
               permissions, headless, headlessSeconds, headlessOut,
-              headlessInput, openFile, renderer);
+              headlessInput, openFile, renderer, lockMode, lockDieAfterMs);
   return host.run();
 }

@@ -100,7 +100,8 @@ for tool in busybox cpio curl gcc g++ pkg-config wayland-scanner python3 zstd mo
 done
 for f in "$SYSROOT/usr/bin/weston" "$SYSROOT/usr/sbin/seatd" \
          "$SYSROOT/usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml" \
-         "$SYSROOT/usr/share/wayland-protocols/stable/presentation-time/presentation-time.xml"; do
+         "$SYSROOT/usr/share/wayland-protocols/stable/presentation-time/presentation-time.xml" \
+         "$SYSROOT/usr/share/wayland-protocols/staging/ext-session-lock/ext-session-lock-v1.xml"; do
   if [ ! -f "$f" ]; then
     echo "error: missing $f (install weston, seatd, wayland-protocols)" >&2
     exit 1
@@ -158,6 +159,16 @@ wayland-scanner client-header \
 wayland-scanner private-code \
   "$SYSROOT/usr/share/wayland-protocols/stable/presentation-time/presentation-time.xml" \
   "$BUILD_TMP/presentation-time-protocol.c"
+# ext-session-lock-v1 (P3 lock client) ships in wayland-protocols
+# staging: generate it alongside the other protocols so the lock
+# client's #include resolves in every image build, not just the
+# build-host.sh ones (genesis, m13).
+wayland-scanner client-header \
+  "$SYSROOT/usr/share/wayland-protocols/staging/ext-session-lock/ext-session-lock-v1.xml" \
+  "$BUILD_TMP/ext-session-lock-v1-client-protocol.h"
+wayland-scanner private-code \
+  "$SYSROOT/usr/share/wayland-protocols/staging/ext-session-lock/ext-session-lock-v1.xml" \
+  "$BUILD_TMP/ext-session-lock-v1-protocol.c"
 
 gcc -O2 -Wall -o "$BUILD_TMP/sevyn-statusd" "$ROOT/services/statusd.c"
 gcc -O2 -Wall -o "$BUILD_TMP/sevyn-status-client" "$ROOT/services/status-client.c"
@@ -258,6 +269,10 @@ gcc -O2 -c $(pkg-config --cflags wayland-client) \
   -I"$BUILD_TMP" \
   -o "$BUILD_TMP/wlr-layer-shell-unstable-v1-protocol.o" \
   "$BUILD_TMP/wlr-layer-shell-unstable-v1-protocol.c"
+gcc -O2 -c $(pkg-config --cflags wayland-client) \
+  -I"$BUILD_TMP" \
+  -o "$BUILD_TMP/ext-session-lock-v1-protocol.o" \
+  "$BUILD_TMP/ext-session-lock-v1-protocol.c"
 
 # The RN host: Hermes embed + Yoga + Wayland + painter + status bridge.
 # Hermes's public headers (HermesExport.h, RuntimeConfig.h) are NOT
@@ -285,6 +300,7 @@ g++ -O2 -std=c++17 -Wall -Wextra \
   "$ROOT/rn/host/yoga-bridge.cc" "$ROOT/rn/host/sevyn-rn-host.cc" \
   "$BUILD_TMP/xdg-shell-protocol.o" \
   "$BUILD_TMP/wlr-layer-shell-unstable-v1-protocol.o" \
+  "$BUILD_TMP/ext-session-lock-v1-protocol.o" \
   -Wl,--start-group $HERMES_LIBS "$PREFIX/lib/libyogacore.a" -Wl,--end-group \
   $(pkg-config --libs wayland-client wayland-cursor freetype2 libpng) $(pkg-config --libs icu-uc icu-i18n) -lpthread -ldl
 
@@ -297,6 +313,7 @@ if [ ! -d "$SHELL_DIR/node_modules" ]; then
 fi
 (cd "$SHELL_DIR" && node build-shell.mjs --hermesc "$PREFIX/bin/hermesc" --out "$BUILD_TMP/shell-dist")
 [ -f "$BUILD_TMP/shell-dist/shell.hbc" ] || { echo "error: shell.hbc not built" >&2; exit 1; }
+[ -f "$BUILD_TMP/shell-dist/lock.hbc" ] || { echo "error: lock.hbc not built" >&2; exit 1; }
 
 # --- build the app bundles (M4) -------------------------------------------
 # Terminal, Settings, Files are real apps with their own .hbc (M4);
@@ -398,6 +415,7 @@ python3 "$ROOT/image/copy-closure.py" "$SYSROOT" "$STAGE" \
   "$CODE_SERVER_DIR/lib/node:/usr/share/sevyn/code-server/lib/node"
 
 cp "$BUILD_TMP/shell-dist/shell.hbc" "$STAGE/usr/share/sevyn/shell/shell.hbc"
+cp "$BUILD_TMP/shell-dist/lock.hbc" "$STAGE/usr/share/sevyn/shell/lock.hbc"
 cp "$BUILD_TMP/pristine/"*.sevyn "$STAGE/usr/share/sevyn/pristine/"
 cp "$BUILD_TMP/test-bundles/"*.sevyn "$STAGE/usr/share/sevyn/test-bundles/"
 cp "$BUILD_TMP/trusted-keys/"*.pub "$STAGE/usr/share/sevyn/trusted-keys/"

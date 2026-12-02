@@ -115,6 +115,25 @@ declare global {
     focusApp(appId: string): boolean;
     onAppEvent(fn: (line: string) => void): void;
     closeApp(): boolean;
+    // Lock (P3, `sevyn-rn-host --lock` only): verify the entered
+    // 6-digit code against the passcode record. Synchronous
+    // (~100 ms: the hash runs in `sevyn lock verify-code`, forked
+    // by the host). Returns {ok, retryAfter} — retryAfter is
+    // seconds to wait before the next attempt is accepted (0 when
+    // a fresh attempt is allowed); error is "record" when there is
+    // no/corrupt record (fail closed, stays locked). The code is
+    // never logged; the client never sees the salt or the hash.
+    verifyPasscode(code: string): {
+      ok: boolean;
+      retryAfter: number;
+      error?: string;
+    };
+    // Lock (P3): release the session lock and exit the lock client.
+    // False outside --lock mode. The lock bundle calls this after
+    // verifyPasscode says ok.
+    unlock(): boolean;
+    // True for `sevyn-rn-host --lock`, false for the shell/apps.
+    isLock: boolean;
     log(msg: string): void;
   };
 }
