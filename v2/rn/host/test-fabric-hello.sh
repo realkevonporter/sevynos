@@ -23,6 +23,12 @@ DEPS_DIR="${2:-$ROOT/rn/host/deps}"
 HERMESC="$DEPS_DIR/prefix/bin/hermesc"
 [ -x "$HOST" ] || { echo "error: host binary not found: $HOST" >&2; exit 1; }
 [ -x "$HERMESC" ] || { echo "error: hermesc not found: $HERMESC (run build-deps.sh first)" >&2; exit 1; }
+# HERMESC must be absolute: ln -s stores its target verbatim, and a
+# relative target resolves from the link's directory ($WORK, under
+# /tmp) — not from the CWD. A relative $2 makes $HERMESC relative,
+# the staged link dangles, and build-user-app.mjs's existsSync check
+# rejects it even though the binary exists in the deps dir.
+HERMESC="$(cd "$(dirname "$HERMESC")" && pwd)/$(basename "$HERMESC")"
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT INT TERM
