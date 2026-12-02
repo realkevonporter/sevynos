@@ -386,6 +386,35 @@ def s_control_center(d, w):
     d.ellipse([(10.5 * s, 10.5 * s), (17.5 * s, 17.5 * s)], fill=255)
 
 
+# Transport glyphs (Music app): drawn in the same 16x16 space as
+# close/plus, so the transport buttons read at the same weight.
+def s_play(d, w):
+    # Right-pointing triangle.
+    s = SS
+    d.polygon([(5 * s, 3 * s), (5 * s, 13 * s), (12 * s, 8 * s)], fill=255)
+
+
+def s_pause(d, w):
+    # Two bars.
+    s = SS
+    d.rectangle([(4 * s, 3 * s), (7 * s, 13 * s)], fill=255)
+    d.rectangle([(9 * s, 3 * s), (12 * s, 13 * s)], fill=255)
+
+
+def s_previous(d, w):
+    # Bar + left-pointing triangle (skip-to-previous).
+    s = SS
+    d.rectangle([(3 * s, 3 * s), (5 * s, 13 * s)], fill=255)
+    d.polygon([(13 * s, 3 * s), (13 * s, 13 * s), (6 * s, 8 * s)], fill=255)
+
+
+def s_next(d, w):
+    # Right-pointing triangle + bar (skip-to-next).
+    s = SS
+    d.polygon([(3 * s, 3 * s), (3 * s, 13 * s), (10 * s, 8 * s)], fill=255)
+    d.rectangle([(11 * s, 3 * s), (13 * s, 13 * s)], fill=255)
+
+
 SYMBOLS = {
     # name -> (width, height, draw fn)
     "close": (16, 16, s_close),
@@ -397,6 +426,10 @@ SYMBOLS = {
     "battery": (28, 14, s_battery),
     "volume": (20, 16, s_volume),
     "control-center": (20, 20, s_control_center),
+    "play": (16, 16, s_play),
+    "pause": (16, 16, s_pause),
+    "previous": (16, 16, s_previous),
+    "next": (16, 16, s_next),
 }
 
 # Tray symbols that also appear on the light top bar (surface (i)):
@@ -405,6 +438,11 @@ SYMBOLS = {
 # symbols-dark/ and picked by traySymbolPath() in icons.ts.
 DARK_TRAY_SYMBOLS = ("wifi", "battery", "volume", "control-center")
 DARK_GLYPH = (20, 20, 26, 255)  # #14141A
+
+# Transport glyphs for the Music app's light surfaces (same dark
+# variant as the tray symbols — the white glyphs would be invisible
+# on the light toolbar / Now Playing bar).
+DARK_APP_SYMBOLS = ("play", "pause", "previous", "next")
 
 
 def draw_symbol(name, dark=False):
@@ -438,7 +476,7 @@ def main():
             os.path.join(OUT, "title", app + ".png"))
     for name in SYMBOLS:
         draw_symbol(name).save(os.path.join(OUT, "symbols", name + ".png"))
-    for name in DARK_TRAY_SYMBOLS:
+    for name in DARK_TRAY_SYMBOLS + DARK_APP_SYMBOLS:
         draw_symbol(name, dark=True).save(
             os.path.join(OUT, "symbols-dark", name + ".png"))
 
