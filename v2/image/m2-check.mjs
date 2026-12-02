@@ -26,12 +26,10 @@
 //      dock shrinks its tiles to fit instead of scrolling.
 //   4. Click lands on the intended control: clicking the Files tile logs
 //      LAUNCH files, and the main area does NOT change (no "Starting…"
-//      without a real launch — M3 behaviour, see note above). Moving
-//      the pointer onto the tile first makes the shell set the pointer
-//      cursor (WAYLAND cursor set on the serial log) — the cursor is a
-//      hardware plane, so screendumps can't prove it; the log line is
-//      the proof. Without it the mouse is invisible even though clicks
-//      land.
+//      without a real launch — M3 behaviour, see note above). (S1
+//      deleted the host's setCursor, so there is no cursor log line
+//      to assert any more — Genesis draws its own cursor; on Weston
+//      the pointer is invisible to screendumps and the log.)
 //   5. Status is live: SETs injected on the host control serial change
 //      the tray (pixel diff in the tray region).
 //   6. Keys reach the focused control: after clicking Files, Tab moves
@@ -354,7 +352,7 @@ async function main() {
     // (m2 on #234: the Files-tile click was lost twice in a row, ~1
     // in 3 runs at the current rate) — so a bare send is not proof.
     // Wait for a fresh marker after the press and re-send the press
-    // once if it never appears. The match is coordinate-free on
+    // if it never appears. The match is coordinate-free on
     // purpose: the harness is the only input source, with presses
     // sequential, so any fresh marker after our down is ours
     // (sinceLines scoped, so a stale marker cannot false-positive).
@@ -364,15 +362,30 @@ async function main() {
     // assertion then fails loudly as before, with the WARNING in
     // the log as the diagnostic. Same pattern as m9's
     // pressConfirmed.
+    // A re-send must be a GENUINE re-press: send btn up (and sleep
+    // ~100 ms) before each re-send. A duplicate down with no
+    // intervening up is filtered by libinput as a no-transition
+    // press, so Weston never sees it — the #243 retry sent down,
+    // waited, sent down again, and the retry never reached the
+    // guest (m2 on #234 rebased head: both attempts unconfirmed).
+    const maxAttempts = 3;
     let confirmed = false;
-    for (let attempt = 0; attempt < 2 && !confirmed; attempt++) {
+    for (let attempt = 0; attempt < maxAttempts && !confirmed; attempt++) {
+      if (attempt > 0) {
+        await qmp.input([{ type: "btn", data: { button: "left", down: false } }]);
+        await sleep(100);
+      }
       const before = logLines().length;
       await qmp.input([{ type: "btn", data: { button: "left", down: true } }]);
       const hit = await waitForLog(/HOST pointer down/, 15000, before);
       if (hit) {
         confirmed = true;
-      } else {
+      } else if (attempt + 1 < maxAttempts) {
         console.log("m2-check: press produced no HOST pointer down; re-sending once");
+      } else {
+        console.log(
+          `m2-check: press still unconfirmed after ${maxAttempts} attempts (no more attempts)`,
+        );
       }
     }
     await sleep(120);
@@ -519,8 +532,12 @@ async function main() {
   );
 
   // 4. Click the Files tile: LAUNCH files in the log. The click is
-  // confirmed delivered (HOST pointer down) with one re-send — the
-  // lost-press family lost this click twice on #234, ~1 in 3 runs.
+  // confirmed delivered (HOST pointer down) with up to two genuine
+  // re-sends — the lost-press family lost this click twice on #234,
+  // ~1 in 3 runs. Before pressing, the readiness gate below proves
+  // the pointer path is live; without it the press goes out ~1.4 s
+  // after READY while wl_pointer is not created until ~6 s after
+  // READY, and the outcome is a race (m2 on #234 rebased head).
   // The main area must NOT change: since M3 the shell shows
   // "Starting…" only when launchApp returns true, and with no appd
   // in this image it returns false — so a click here logs LAUNCH
@@ -529,6 +546,60 @@ async function main() {
   const shotBefore = await shot(qmp, join(OUT, "m2-shot-before-click.ppm"));
   {
     const before = logLines().length;
+    // Readiness gate: wait for the pointer object, then prove
+    // enter+motion reached the host: the first QMP motion enters
+    // the shell surface at the target point, and the host logs
+    // "WAYLAND pointer enter (x,y)" on focus (S1 restored the
+    // enter line log-only when it deleted setCursor, for exactly
+    // this — so a check can gate on focus directly). If either
+    // gate times out, fail loudly here instead of pressing blind.
+    // The pointer line is scanned from the start of the log: it is
+    // logged exactly once, at pointer creation, and after a slow
+    // settle it may already predate this block — scoping it to
+    // `before` would time out spuriously. The enter can only come
+    // from the gate's own move to (640,400) (no pointer input is
+    // sent before this block), so it is scoped to `before`.
+    // The pointer does NOT appear on its own: in the three runs
+    // before this gate it arrived ~6 s after READY, ~4.5 s after
+    // the first QMP motion, and in the gated run (no motion sent
+    // yet) it never arrived in 30 s — the gate waited for a pointer
+    // that only appears after input, a deadlock. Send a harmless
+    // motion first (screen centre), then wait longer (60 s, the
+    // m12 precedent for slow polls under load) for the pointer to
+    // follow the motion in.
+    // Do NOT gate on the top-edge reveal: it can never arm here.
+    // The reveal needs the pointer at y < 6, but the shell's input
+    // region is restricted to its Pressables (the top bar is added
+    // as its buttons only, never as a whole), so a move to (0,0)
+    // leaves the region and delivers no motion at all — both m2
+    // attempts on #234 timed out exactly there (boot log: pointer
+    // version + enter (640,400), then silence). The reveal is a
+    // fullscreen-app-window feature (app windows keep the
+    // whole-surface region); it belongs in a check with a
+    // fullscreen app, not in this desktop readiness gate.
+    await moveTo(640, 400, W, H);
+    const ptr = await waitForLog(/WAYLAND pointer version/, 60000);
+    if (!ptr) {
+      check(
+        "input: pointer object exists before press",
+        false,
+        "no WAYLAND pointer version in 60 s",
+      );
+      cleanup();
+      finish(false);
+      return;
+    }
+    const enter = await waitForLog(/WAYLAND pointer enter \(/, 30000, before);
+    if (!enter) {
+      check(
+        "input: pointer enter+motion proven before press",
+        false,
+        "no WAYLAND pointer enter in 30 s",
+      );
+      cleanup();
+      finish(false);
+      return;
+    }
     // Files tile centre, from the computed geometry (at 1280x800
     // that is (136, 743); the old hardcoded (116, 709) was 1024x768).
     await moveTo(
@@ -538,13 +609,6 @@ async function main() {
       H,
     );
     await sleep(300);
-    // The pointer entering the shell surface must make the host set
-    // the cursor (enter serial → wl_pointer_set_cursor). The cursor
-    // lives on Weston's hardware plane, so no screendump can show it
-    // — the host's log line is the proof. Without this the mouse is
-    // invisible even though clicks land.
-    const cursor = await waitForLog(/WAYLAND cursor set \(left_ptr/, 10000, before);
-    check("pointer: shell sets the cursor on enter", !!cursor, cursor || "");
     const confirmed = await click();
     const hit = await waitForLog(/LAUNCH files/, 10000, before);
     check(

@@ -563,24 +563,29 @@ class RnHost {
   bool hasSizeHandler_ = false;
   bool hasWindowStateHandler_ = false;
   bool hasDragDropHandler_ = false;
-  // Window state ("normal" | "maximized" | "minimized"), tracked by
-  // the host: maximized comes from the compositor's configure states
-  // (Wayland state handler), minimized is set by minimizeApp() and
-  // cleared by a focus remap. Published to JS as Sevyn.windowState
+  // Window state ("normal" | "maximized"), tracked by the host:
+  // maximized comes from the compositor's configure states
+  // (Wayland state handler). Published to JS as Sevyn.windowState
   // and to the renderer's window-state store via onWindowState.
+  // "minimized" is unreachable after S1 (minimizeApp is deleted;
+  // the compositor frame owns minimize via unmap, which never
+  // touches this string).
   std::string windowState_ = "normal";
-  // Fullscreen + keyboard-focus flags, from the same Wayland state
-  // handler (configure states + keyboard enter/leave). They ride
-  // along with windowState_ in the onWindowState event (see
+  // Fullscreen + keyboard-focus + top-edge-reveal flags, from the
+  // same Wayland state handler (configure states + keyboard
+  // enter/leave + pointer motion while fullscreen). They ride along
+  // with windowState_ in the onWindowState event (see
   // emitWindowStateEvent) — the string alone cannot express them.
   bool windowFullscreen_ = false;
   bool windowActive_ = true;
+  bool windowTopEdge_ = false;
   // Last window-state event emitted to JS, for dedupe (the Wayland
   // handler fires on any flag change; setWindowState fires on a
   // string change; both funnel through emitWindowStateEvent).
   std::string lastEmittedWindowState_ = "normal";
   bool lastEmittedWindowFullscreen_ = false;
   bool lastEmittedWindowActive_ = true;
+  bool lastEmittedWindowTopEdge_ = false;
   // Text clipboard (gap unit 2): the headless-mode clipboard. With
   // no Wayland connection there is no compositor selection, so the
   // clipboard is just this string; in Wayland mode the Wayland layer
@@ -1565,45 +1570,13 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
            return jsi::Value(false);
          });
   // Window state (app windows only — the fullscreen shell has no
-  // minimize/maximize/fullscreen). minimizeApp hides the window; a
-  // dock click restores it through the focus path (remap).
-  // maximizeApp / unmaximizeApp ask the compositor; fullscreenApp /
-  // unfullscreenApp do the same for fullscreen. The new state is
-  // confirmed through the configure states array (see
+  // minimize/maximize/fullscreen). After S1 the host initiates no
+  // window management: the compositor frame owns minimize, maximize
+  // and fullscreen entry. The one verb that stays is the fullscreen
+  // EXIT — Esc and the top-edge reveal's exit button both come here
+  // (see dispatchKey and the title bar's revealed controls). The new
+  // state is confirmed through the configure states array (see
   // setWindowState / emitWindowStateEvent).
-  hostFn("minimizeApp", 0,
-         [this](jsi::Runtime&, const jsi::Value&, const jsi::Value*,
-                size_t) {
-           if (appId_.empty() || !wayland_)
-             return jsi::Value(false);
-           wayland_->minimize();
-           setWindowState("minimized");
-           return jsi::Value(true);
-         });
-  hostFn("maximizeApp", 0,
-         [this](jsi::Runtime&, const jsi::Value&, const jsi::Value*,
-                size_t) {
-           if (appId_.empty() || !wayland_)
-             return jsi::Value(false);
-           wayland_->maximize();
-           return jsi::Value(true);
-         });
-  hostFn("unmaximizeApp", 0,
-         [this](jsi::Runtime&, const jsi::Value&, const jsi::Value*,
-                size_t) {
-           if (appId_.empty() || !wayland_)
-             return jsi::Value(false);
-           wayland_->unmaximize();
-           return jsi::Value(true);
-         });
-  hostFn("fullscreenApp", 0,
-         [this](jsi::Runtime&, const jsi::Value&, const jsi::Value*,
-                size_t) {
-           if (appId_.empty() || !wayland_)
-             return jsi::Value(false);
-           wayland_->setFullscreen();
-           return jsi::Value(true);
-         });
   hostFn("unfullscreenApp", 0,
          [this](jsi::Runtime&, const jsi::Value&, const jsi::Value*,
                 size_t) {
@@ -1859,28 +1832,30 @@ void RnHost::setWindowState(const std::string& state) {
   emitWindowStateEvent();
 }
 
-// The onWindowState event carries the full triple: the "normal" |
-// "maximized" | "minimized" string (the renderer's initial value
-// and the minimize/restore logic) plus fullscreen + active, which
-// the string alone cannot express. Deduped on the triple — a
-// fullscreen toggle with no string change still emits, and a
-// repeated identical event never does.
+// The onWindowState event carries the full 4-tuple: the "normal" |
+// "maximized" string (the renderer's initial value) plus fullscreen
+// + active + topEdge, which the string alone cannot express.
+// Deduped on the 4-tuple — a fullscreen toggle with no string
+// change still emits, and a repeated identical event never does.
 void RnHost::emitWindowStateEvent() {
   if (!runtime_ || !hasWindowStateHandler_)
     return;
   if (windowState_ == lastEmittedWindowState_ &&
       windowFullscreen_ == lastEmittedWindowFullscreen_ &&
-      windowActive_ == lastEmittedWindowActive_)
+      windowActive_ == lastEmittedWindowActive_ &&
+      windowTopEdge_ == lastEmittedWindowTopEdge_)
     return;
   lastEmittedWindowState_ = windowState_;
   lastEmittedWindowFullscreen_ = windowFullscreen_;
   lastEmittedWindowActive_ = windowActive_;
+  lastEmittedWindowTopEdge_ = windowTopEdge_;
   jsi::Runtime& rt = *runtime_;
   try {
     jsi::Object ev(rt);
     ev.setProperty(rt, "state", windowState_.c_str());
     ev.setProperty(rt, "fullscreen", windowFullscreen_);
     ev.setProperty(rt, "active", windowActive_);
+    ev.setProperty(rt, "topEdge", windowTopEdge_);
     windowStateHandler_->call(rt, ev);
     rt.drainMicrotasks();
   } catch (const jsi::JSError& e) {
@@ -1912,6 +1887,24 @@ void RnHost::dispatchKey(uint32_t key, bool pressed,
   }
   if (quit == QuitAction::kSwallow)
     return;
+  // Fullscreen exit (S1, Kevon's ruling 2026-11-30): Esc leaves
+  // fullscreen. Intercepted here, before the key reaches JS, like
+  // the quit shortcut above. Rule: when fullscreen is active, Esc
+  // exits fullscreen and the app never sees it — the press exits,
+  // and the release is swallowed with it (windowFullscreen_ is
+  // still true until the restore configure lands). Otherwise Esc
+  // flows to the app normally, so app-level Esc use (closing a
+  // dialog) is untouched. The shell never takes this branch: its
+  // windowFullscreen_ stays false (the Wayland handler never fires
+  // for the shell). A bare Esc only — Esc with modifiers is not an
+  // exit (an app may bind it), so it falls through to JS.
+  if (key == kEscKey && windowFullscreen_ && !modifiers.any()) {
+    if (pressed && wayland_) {
+      logLine("HOST Esc exits fullscreen (app %s)", appId_.c_str());
+      wayland_->unsetFullscreen();
+    }
+    return;
+  }
   if (!hasKeyHandler_ || !runtime_)
     return;
   jsi::Runtime& rt = *runtime_;
@@ -2558,19 +2551,18 @@ int RnHost::run() {
   wayland_->setSizeHandler(
       [this](int w, int h) { dispatchSize(w, h); });
   // Window-focus fix: a configure that flips the maximized or
-  // fullscreen flag (maximize/unmaximize, setFullscreen/
-  // unsetFullscreen, or a title-bar drag restoring a maximized
-  // window) updates the window state for the title bar; a keyboard
-  // enter/leave updates the active flag the same way. A minimized
-  // window gets no configures, so its state is never overwritten
-  // here — minimizeApp()/the focus remap own it.
+  // fullscreen flag (frame actions, or the host's unsetFullscreen)
+  // updates the window state for the title bar; a keyboard
+  // enter/leave updates the active flag the same way; pointer
+  // motion while fullscreen updates the top-edge reveal flag.
   wayland_->setWindowStateHandler(
-      [this](bool maximized, bool fullscreen, bool active) {
+      [this](bool maximized, bool fullscreen, bool active, bool topEdge) {
         windowFullscreen_ = fullscreen;
         windowActive_ = active;
+        windowTopEdge_ = topEdge;
         if (maximized)
           setWindowState("maximized");
-        else if (windowState_ != "minimized")
+        else
           setWindowState("normal");
         emitWindowStateEvent();
       });

@@ -119,21 +119,30 @@ declare global {
     closeApp(): boolean;
     // Window state (app windows only): minimize hides the window
     // (a dock click restores it through the focus path); maximize /
-    // unmaximize and fullscreen / unfullscreen ask the compositor.
-    // windowState is the host's tracked state ("normal" |
-    // "maximized" | "minimized"); the renderer subscribes via
-    // onWindowState and re-renders the title bar when it changes.
-    // The event carries the full triple: the string plus fullscreen
-    // (the compositor's FULLSCREEN state) and active (keyboard
-    // focus — false while another window or the shell has focus).
+    // unmaximize ask the compositor. Fullscreen entry is
+    // compositor-only after S1 (frame ▢ button or frame title-bar
+    // double-click); unfullscreenApp is the fullscreen EXIT, used
+    // by Esc and by the top-edge reveal's exit button. windowState
+    // is the host's tracked state ("normal" | "maximized"); the
+    // renderer subscribes via onWindowState and re-renders the
+    // title bar when it changes. The event carries the full
+    // 4-tuple: the string plus fullscreen (the compositor's
+    // FULLSCREEN state), active (keyboard focus — false while
+    // another window or the shell has focus), and topEdge (the
+    // pointer is at the top edge while fullscreen, so the window
+    // controls are revealed).
     minimizeApp(): boolean;
     maximizeApp(): boolean;
     unmaximizeApp(): boolean;
-    fullscreenApp(): boolean;
     unfullscreenApp(): boolean;
     windowState: string;
     onWindowState(
-      fn: (ev: { state: string; fullscreen: boolean; active: boolean }) => void,
+      fn: (ev: {
+        state: string;
+        fullscreen: boolean;
+        active: boolean;
+        topEdge: boolean;
+      }) => void,
     ): void;
     log(msg: string): void;
   };

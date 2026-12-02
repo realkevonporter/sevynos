@@ -55,7 +55,12 @@
 //      window rect is measured with a tight (±2) colour tolerance:
 //      the shell wallpaper colour #111320 sits inside the old ±10
 //      tolerance of the header colour #111827 and inflates the rect
-//      to 985 wide.
+//      to 985 wide. The move is proven by the compositor's MOVE
+//      GRAB START marker plus a mid-drag position probe with one
+//      retry (the m9 check's frame-drag probe, moved here — the m9
+//      guest runs Weston, which draws no frame, so the probe has no
+//      owner there; the marker tells a lost press from a grab that
+//      never started).
 //   7. Recovery console: a second boot with sevyn.recovery=1 prints
 //      the recovery marker, never prints SEVYN READY (the
 //      compositor is skipped entirely), and the sevyn CLI answers
@@ -1163,13 +1168,45 @@ async function main() {
     if (betweenMs > 0) await sleep(betweenMs);
     await click(holdMs);
   };
-  const dragPointer = async (x0, y0, x1, y1, w, h, steps = 12) => {
+  // hooks: { confirmGrab, afterStep, onStep } — all optional.
+  // confirmGrab waits (<= 10s) for a fresh SEVYN MOVE GRAB START
+  // marker for this press before moving: a title-bar press that
+  // reaches the compositor must start a grab, so the marker is
+  // the primary proof — not the window moving, which a lost press
+  // defeats silently. When it never arrives, the fresh POINTER
+  // BUTTON line tells the two failures apart: present means the
+  // press arrived and the grab never started (a compositor bug);
+  // absent means the press was lost in QMP delivery. afterStep /
+  // onStep run onStep(i) once, while the button is still held,
+  // after that motion step — for a mid-drag position probe.
+  // Returns { grabLine, grabDiagnosis } (both null when
+  // confirmGrab is off).
+  const dragPointer = async (x0, y0, x1, y1, w, h, steps = 12, hooks = null) => {
     const cx = (x) => Math.max(0, Math.min(x, w - 1));
     const cy = (y) => Math.max(0, Math.min(y, h - 1));
     await moveTo(cx(x0), cy(y0), w, h);
     await sleep(300);
+    const pressLinesBefore = logLines(b.logPath).length;
     await b.qmp.input([{ type: "btn", data: { button: "left", down: true } }]);
     await sleep(200);
+    let grabLine = null;
+    let grabDiagnosis = null;
+    if (hooks?.confirmGrab) {
+      grabLine = await waitForLog(
+        b.logPath,
+        /SEVYN MOVE GRAB START window=/,
+        10000,
+        pressLinesBefore,
+      );
+      if (!grabLine) {
+        const pressedLine = findLog(
+          b.logPath,
+          /SEVYN POINTER BUTTON button=272 state=pressed/,
+          pressLinesBefore,
+        );
+        grabDiagnosis = pressedLine ? "grab-never-started" : "lost-press";
+      }
+    }
     for (let i = 1; i <= steps; i++) {
       await moveTo(
         cx(Math.round(x0 + ((x1 - x0) * i) / steps)),
@@ -1178,9 +1215,11 @@ async function main() {
         h,
       );
       await sleep(80);
+      if (hooks && i === hooks.afterStep) await hooks.onStep(i);
     }
     await b.qmp.input([{ type: "btn", data: { button: "left", down: false } }]);
     await sleep(500);
+    return { grabLine, grabDiagnosis };
   };
   const keyDown = async (qcode) => {
     await b.qmp.input([
@@ -1575,14 +1614,19 @@ async function main() {
 
   // The Terminal really got the keys: type a sevyn command into its
   // input and wait for the host's EXEC line. The input row sits
-  // ~17 px above the window's bottom edge (m13: top+482 in a
-  // 499 px window); the row is verified by its background colour
-  // before clicking, and the EXEC wait is the verdict — a failed
-  // refocus never silently passes, it just fails the EXEC wait.
+  // ~17 px above the CONTENT's bottom edge: the detected header
+  // band starts at the compositor frame's top, and the content
+  // starts 41 px lower (the 40 px frame title bar + 1 px border),
+  // so the row is contentTop + termH - 17. (m13's "top+482 in a
+  // 499 px window" predates the frame.) The row is verified by its
+  // background colour before clicking, and the EXEC wait is the
+  // verdict — a failed refocus never silently passes, it just fails
+  // the EXEC wait.
   const inputPoint = (frame, header) => {
-    const y = header.top + termH - 17;
+    const contentTop = header.top + 41;
+    const y = contentTop + termH - 17;
     const x = header.left + 200;
-    if (x < header.left || x > header.right || y < header.top || y > header.top + termH)
+    if (x < header.left || x > header.right || y < contentTop || y > contentTop + termH)
       return null;
     let n = 0;
     let tot = 0;
@@ -1629,19 +1673,86 @@ async function main() {
   }
 
   // 1f. Move follows: drag the Terminal title bar, then drag it back.
+  // The drag probes itself mid-flight (ported from the m9
+  // frame-drag probe): halfway through the motion, a screenshot must
+  // show the header part-way to the target — no movement on the
+  // probe means the press was lost or the grab never started, and
+  // the drag is re-pressed and re-dragged once from the same start
+  // (the window never moved, so the geometry is unchanged). The
+  // grab marker is the primary proof: a title-bar press that
+  // reaches the compositor logs MOVE GRAB START before any motion,
+  // so the marker distinguishes a lost press from a grab that never
+  // started — the distinction the m9 check could never make, since
+  // its guest runs Weston and the marker is never logged there.
+  // A drag step is ~13px in x, so a 40px tolerance absorbs a couple
+  // of steps of render lag under TCG.
   const dragTerminal = async (dx, dy, tag) => {
     const frame = await shot(b.qmp, join(OUT, `genesis-shot-drag-${tag}-before.ppm`));
     const before = findTermHeader(frame);
     if (!before) return null;
     const start = dragStartPoint(frame, before, ...TERM_HEADER_RGB, TERM_MATCH_TOL);
     if (!start) return null;
-    await dragPointer(start.x, start.y, start.x + dx, start.y + dy, W, H);
+    const wantMid = {
+      left: before.left + Math.round(dx / 2),
+      top: before.top + Math.round(dy / 2),
+    };
+    let probeMoved = false;
+    let grabLine = null;
+    let grabDiagnosis = null;
+    for (let attempt = 0; attempt < 2 && !probeMoved; attempt++) {
+      const res = await dragPointer(
+        start.x,
+        start.y,
+        start.x + dx,
+        start.y + dy,
+        W,
+        H,
+        12,
+        {
+          confirmGrab: true,
+          afterStep: 6,
+          onStep: async () => {
+            await sleep(1000);
+            const probeShot = await shot(
+              b.qmp,
+              join(OUT, `genesis-shot-drag-${tag}-probe-${attempt + 1}.ppm`),
+            );
+            const mid = findTermHeader(probeShot);
+            const dist =
+              mid === null
+                ? null
+                : Math.max(
+                    Math.abs(mid.left - wantMid.left),
+                    Math.abs(mid.top - wantMid.top),
+                  );
+            probeMoved = dist !== null && dist < 40;
+            console.log(
+              `genesis-check: frame drag probe (attempt ${attempt + 1}): ` +
+                (probeMoved
+                  ? `header part-way to target (${mid.left},${mid.top}) — grab live`
+                  : `NO MOVE — no header near (${wantMid.left},${wantMid.top})`),
+            );
+          },
+        },
+      );
+      grabLine = res.grabLine ?? grabLine;
+      grabDiagnosis = res.grabDiagnosis ?? grabDiagnosis;
+      if (!probeMoved) {
+        console.log(
+          `genesis-check: frame drag probe: no movement on attempt ${attempt + 1} — ` +
+            `${grabDiagnosis ?? "grab unproven"}; ${attempt === 0 ? "retrying once" : "giving up"}`,
+        );
+        await sleep(1000);
+      }
+    }
     const afterFrame = await shot(b.qmp, join(OUT, `genesis-shot-drag-${tag}-after.ppm`));
     const after = findTermHeader(afterFrame);
-    if (!after) return { before, after: null };
+    if (!after) return { before, after: null, grabLine, grabDiagnosis };
     const moved =
       Math.abs(after.top - before.top) > 10 || Math.abs(after.left - before.left) > 10;
-    return moved ? { before, after } : null;
+    return moved
+      ? { before, after, grabLine, grabDiagnosis }
+      : { before, after: null, grabLine, grabDiagnosis };
   };
   const aside = await dragTerminal(150, 80, "aside");
   check(
@@ -1650,6 +1761,19 @@ async function main() {
     aside?.after
       ? `(${aside.before.left},${aside.before.top}) -> (${aside.after.left},${aside.after.top})`
       : "drag produced no measurable move",
+  );
+  check(
+    "move: MOVE GRAB START logged for the title-bar press",
+    !!aside?.grabLine,
+    aside?.grabLine
+      ? aside.grabLine.slice(0, 160)
+      : aside === null
+        ? "no header found — the drag never started"
+        : aside.grabDiagnosis === "grab-never-started"
+          ? "press reached the compositor (POINTER BUTTON logged) but no MOVE GRAB START followed"
+          : aside.grabDiagnosis === "lost-press"
+            ? "no POINTER BUTTON for the press — it never reached the compositor"
+            : "no grab marker — the drag never started",
   );
   if (aside?.after) {
     let backOk = false;
@@ -1950,16 +2074,33 @@ async function main() {
     }
   }
 
-  // 1i. Fullscreen (window-button swap): a title-bar double-click
-  // toggles fullscreen — the window covers the whole output
-  // including the top bar (header at y=0, full width), and a
-  // second double-click restores it. The double-clicks use the
-  // WIDE pair (50ms hold, 300ms between): at the 120ms cadence
-  // the second press never reached the compositor on a maximized
-  // window (the #203 restore saga), and a fullscreen window
-  // presents just as slowly. The matrix also proves the maximized
-  // bit survives fullscreen: exiting fullscreen from a maximized
-  // window lands back below the top bar (top 32), not windowed.
+  // 1i. Fullscreen (S1): ENTER is still a title-bar double-click —
+  // but it is the COMPOSITOR frame title bar, not the RN header.
+  // The detected band's top IS the frame top (the frame fill uses
+  // the app color, the same color as the RN header, so the band
+  // spans frame bar + RN header as one run): band.top+20 is
+  // frame-local y 20, inside the TitleBar zone, so the old enter
+  // point needs no coordinate change — the compositor's TitleBar
+  // double-click branch (input.rs, G3) toggles fullscreen, and the
+  // host handler S1 deletes never saw it. EXIT is where S1 changes
+  // things: in fullscreen the frame sits above the output
+  // (frame rect (-1,-41,...)), so every on-screen point is
+  // frame-local y >= 41 = Content — there is NO compositor
+  // TitleBar zone on screen, and the old exit double-click (which
+  // landed on the RN header and only worked through the deleted
+  // host handler) is gone. S1 ships TWO exit paths, and the matrix
+  // proves both: (a) the top-edge reveal — pointer to the top edge
+  // (y < 6) arms the reveal (the host logs WAYLAND top-edge reveal
+  // on), the window controls appear, and the revealed ❐ at
+  // maxButtonPoint (W-55, 20) exits fullscreen; (b) Esc — the host
+  // intercepts it while fullscreen and exits, the app never sees
+  // it. The double-clicks use the WIDE pair (50ms hold, 300ms
+  // between): at the 120ms cadence the second press never reached
+  // the compositor on a maximized window (the #203 restore saga),
+  // and a fullscreen window presents just as slowly. The matrix
+  // also proves the maximized bit survives fullscreen: exiting
+  // fullscreen from a maximized window lands back below the top
+  // bar (top 32), not windowed.
   {
     const isFs = (band) => band.right - band.left >= W - 80 && band.top <= 1;
     const isMax = (band) =>
@@ -1989,9 +2130,36 @@ async function main() {
         { holdMs: 50, betweenMs: 300 },
       );
     };
+    // Exit path (a) — top-edge reveal: pointer to the top edge
+    // arms the reveal (host log line), the controls appear, and
+    // the revealed ❐ (maxButtonPoint: W-55, 20, inside the RN ❐
+    // span) exits fullscreen. The 2 s settle lets the JS
+    // re-render + present land before the click.
+    const exitViaReveal = async (band) => {
+      const before = logLines(b.logPath).length;
+      await moveTo(Math.floor(W / 2), 3, W, H);
+      const armed = await waitForLog(
+        b.logPath,
+        /WAYLAND top-edge reveal on/,
+        15000,
+        before,
+      );
+      check(
+        "polish: top-edge reveal arms (host logs reveal on)",
+        !!armed,
+        armed || "no WAYLAND top-edge reveal on line",
+      );
+      await sleep(2000);
+      await clickMaxButton(band);
+    };
+    // Exit path (b) — Esc: the host intercepts it while
+    // fullscreen and exits; the app never sees the key.
+    const exitViaEsc = async () => {
+      await key("esc");
+    };
     const fsFrame0 = await shot(b.qmp, join(OUT, "genesis-shot-fs-before.ppm"));
     const fsBefore = findTermHeader(fsFrame0);
-    // Windowed -> fullscreen.
+    // Windowed -> fullscreen (compositor frame title-bar double-click).
     let fsed = null;
     if (fsBefore && isWin(fsBefore)) {
       await dblClickWide(fsBefore);
@@ -2002,14 +2170,14 @@ async function main() {
       !!fsed,
       fsed ? JSON.stringify(fsed) : "no fullscreen header found",
     );
-    // Fullscreen -> windowed.
+    // Fullscreen -> windowed, via the top-edge reveal.
     let fsRestored = null;
     if (fsed) {
-      await dblClickWide(fsed);
+      await exitViaReveal(fsed);
       fsRestored = await waitBand("genesis-shot-fs-restored.ppm", isWin, 15000);
     }
     check(
-      "polish: fullscreen restores on second double-click",
+      "polish: fullscreen exits via top-edge reveal (header windowed)",
       !!fsRestored,
       fsRestored ? JSON.stringify(fsRestored) : "no windowed header after fullscreen",
     );
@@ -2034,13 +2202,14 @@ async function main() {
       !!fsFromMax,
       fsFromMax ? JSON.stringify(fsFromMax) : "no fullscreen header found",
     );
+    // Fullscreen -> maximized, via Esc.
     let fsBackToMax = null;
     if (fsFromMax) {
-      await dblClickWide(fsFromMax);
+      await exitViaEsc();
       fsBackToMax = await waitBand("genesis-shot-fs-back-to-max.ppm", isMax, 15000);
     }
     check(
-      "polish: fullscreen exit returns to maximized (header top 32)",
+      "polish: fullscreen exits via Esc (header top 32)",
       !!fsBackToMax,
       fsBackToMax ? JSON.stringify(fsBackToMax) : "no maximized header found",
     );

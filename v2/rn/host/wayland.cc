@@ -271,58 +271,21 @@ void Wayland::remap() {
   flushPending();
 }
 
-void Wayland::minimize() {
-  if (!xdgToplevel_ || fullscreen_)
-    return;
-  logLine("WAYLAND minimize");
-  xdg_toplevel_set_minimized(xdgToplevel_);
-}
-
-void Wayland::maximize() {
-  if (!xdgToplevel_ || fullscreen_ || maximized_)
-    return;
-  logLine("WAYLAND maximize");
-  xdg_toplevel_set_maximized(xdgToplevel_);
-  // Defer presents until the maximize configure is processed (see
-  // sizeChangePending_ in wayland.h): the button-press release
-  // re-render would otherwise commit a frame at the OLD size after
-  // this request and poison the compositor's reposition.
-  sizeChangePending_ = true;
-  logLine("WAYLAND maximize: deferring presents until configure");
-}
-
-void Wayland::unmaximize() {
-  if (!xdgToplevel_ || fullscreen_ || !maximized_)
-    return;
-  logLine("WAYLAND unmaximize");
-  xdg_toplevel_unset_maximized(xdgToplevel_);
-  // Same gate as maximize(): a commit at the maximized size after
-  // this request but before the restore configure would poison the
-  // restore the same way.
-  sizeChangePending_ = true;
-  logLine("WAYLAND unmaximize: deferring presents until configure");
-}
-
-void Wayland::setFullscreen() {
-  if (!xdgToplevel_ || fullscreen_ || appFullscreen_)
-    return;
-  logLine("WAYLAND setFullscreen");
-  xdg_toplevel_set_fullscreen(xdgToplevel_, nullptr);
-  // Same gate as maximize(): a commit at the windowed size after
-  // this request but before the fullscreen configure would poison
-  // the compositor's reposition the same way.
-  sizeChangePending_ = true;
-  logLine("WAYLAND setFullscreen: deferring presents until configure");
-}
-
+// The fullscreen EXIT (S1): the only window-management verb the
+// host keeps. Esc and the top-edge reveal's exit button both come
+// here; entering fullscreen is compositor-only after S1 (frame ▢
+// button or frame title-bar double-click, G3). The size-change gate
+// is the same one a maximize request used: a commit at the
+// fullscreen size after this request but before the restore
+// configure would poison the compositor's reposition the same way.
 void Wayland::unsetFullscreen() {
   if (!xdgToplevel_ || fullscreen_ || !appFullscreen_)
     return;
   logLine("WAYLAND unsetFullscreen");
   xdg_toplevel_unset_fullscreen(xdgToplevel_);
-  // Same gate as maximize(): a commit at the fullscreen size after
-  // this request but before the restore configure would poison the
-  // restore the same way.
+  // The size-change gate (see sizeChangePending_ in wayland.h):
+  // a commit at the fullscreen size after this request but before
+  // the restore configure would poison the restore the same way.
   sizeChangePending_ = true;
   logLine("WAYLAND unsetFullscreen: deferring presents until configure");
 }
@@ -347,10 +310,6 @@ Wayland::~Wayland() {
     xdg_surface_destroy(xdgSurface_);
   if (surface_)
     wl_surface_destroy(surface_);
-  if (cursorSurface_)
-    wl_surface_destroy(cursorSurface_);
-  if (cursorTheme_)
-    wl_cursor_theme_destroy(cursorTheme_);
   // Text clipboard (gap unit 2): the source and the offers die
   // with the connection; the device before the seat it hangs off,
   // the manager last among the clipboard objects.
@@ -552,20 +511,6 @@ void Wayland::onXdgSurfaceConfigure(void* data, xdg_surface* surface,
   Wayland* self = static_cast<Wayland*>(data);
   xdg_surface_ack_configure(surface, serial);
   self->configured_ = true;
-  // Apply a deferred unmaximize restore (see restorePending_ in
-  // wayland.h): the ack above cleared the compositor's maximized
-  // bookkeeping, so committing the saved pre-maximize size now is
-  // legal. Committing it in onXdgToplevelConfigure (before this
-  // ack) made Weston raise xdg_wm_base error 4 and kill the
-  // connection.
-  if (self->restorePending_) {
-    self->restorePending_ = false;
-    if (self->savedWidth_ > 0 && self->savedHeight_ > 0) {
-      logLine("WAYLAND restore to saved size %dx%d (after ack)",
-              self->savedWidth_, self->savedHeight_);
-      self->resize(self->savedWidth_, self->savedHeight_);
-    }
-  }
   // The compositor is ready for content; present anything pending.
   self->flushPending();
 }
@@ -598,19 +543,25 @@ void Wayland::onLayerSurfaceClosed(void* data,
   logLine("WAYLAND layer surface closed by compositor");
 }
 
+void Wayland::notifyWindowState() {
+  if (windowStateHandler_)
+    windowStateHandler_(maximized_, appFullscreen_, active_, topEdgeReveal_);
+}
+
 void Wayland::onXdgToplevelConfigure(void* data, xdg_toplevel* toplevel,
                                      int32_t width, int32_t height,
                                      wl_array* states) {
   (void)toplevel;
   Wayland* self = static_cast<Wayland*>(data);
-  // The configure answers a maximize/unmaximize request (or a resize
-  // drag); either way the size-change window is over — presents may
-  // flow again. resize() below (or the surface configure's
-  // flushPending) replays any deferred present.
+  // The configure answers a fullscreen-exit request (Esc, or the
+  // top-edge reveal's exit button) or a compositor-initiated state
+  // change (frame ▢ / frame double-click); either way the
+  // size-change window is over — presents may flow again. resize()
+  // below (or the surface configure's flushPending) replays any
+  // deferred present.
   self->sizeChangePending_ = false;
   // Track the maximized + fullscreen flags from the states array
-  // (maximize/unmaximize, setFullscreen/unsetFullscreen, or a
-  // title-bar drag restoring a maximized window). The flags can
+  // (frame actions, or the host's unsetFullscreen). The flags can
   // change in a configure that carries no size, so parse them before
   // the size early-return below.
   bool maximized = false;
@@ -631,34 +582,19 @@ void Wayland::onXdgToplevelConfigure(void* data, xdg_toplevel* toplevel,
   bool maxChanged = (maximized != self->maximized_);
   bool fsChanged = (appFullscreen != self->appFullscreen_);
   bool flagChanged = maxChanged || fsChanged;
-  // Whether the window was fully windowed before this configure —
-  // read before the assignments below update the flags.
-  const bool wasWindowed = !self->maximized_ && !self->appFullscreen_;
   if (maxChanged)
     self->maximized_ = maximized;
-  if (fsChanged)
+  if (fsChanged) {
     self->appFullscreen_ = appFullscreen;
-  // Save the pre-transition size (before resize() below runs) so a
-  // configure that carries no size can restore to it — the same rule
-  // for unmaximize and for unfullscreen. Arm the settle commit on
-  // either transition (see maximizeSettlePending_ in wayland.h): on
-  // the next frame callback after this configure, commit once more
-  // so the compositor gets a second, definitely-armed chance to
-  // reposition the window.
-  if (flagChanged) {
-    // Save the pre-transition size only when entering the FIRST
-    // expanded state — i.e. the window was fully windowed before
-    // this configure. Entering fullscreen from maximized (or arming
-    // maximized under a fullscreen window) must not overwrite the
-    // pre-maximize size, or the later unmaximize "restores" to the
-    // maximized size and the window never comes back windowed
-    // (genesis-check §1i restore-after-fullscreen).
-    if (((maxChanged && maximized) || (fsChanged && appFullscreen)) &&
-        wasWindowed) {
-      self->savedWidth_ = self->width_;
-      self->savedHeight_ = self->height_;
+    // Leaving fullscreen disarms the top-edge reveal (the controls
+    // hide again); entering it leaves the reveal off until the
+    // pointer actually goes to the top edge. The disarm rides the
+    // notifyState below (flagChanged is true here); a suppressed
+    // remap configure re-syncs on the next pointer motion.
+    if (!appFullscreen && self->topEdgeReveal_) {
+      self->topEdgeReveal_ = false;
+      logLine("WAYLAND top-edge reveal off (fullscreen exit)");
     }
-    self->maximizeSettlePending_ = true;
   }
   // Notify the JS window-state handler AFTER any resize below: the
   // handler re-renders the title bar, which presents a frame. If it
@@ -673,56 +609,27 @@ void Wayland::onXdgToplevelConfigure(void* data, xdg_toplevel* toplevel,
     if (flagChanged && !self->suppressWindowState_) {
       logLine("WAYLAND toplevel %s%s", maximized ? "maximized" : "restored",
               appFullscreen ? " fullscreen" : "");
-      if (self->windowStateHandler_)
-        self->windowStateHandler_(maximized, appFullscreen, self->active_);
+      self->notifyWindowState();
     }
   };
-  // M9: honor the compositor's size. Zero means "no opinion" — the
+  // Honor the compositor's size. Zero means "no opinion" — the
   // client keeps its size (Weston sends 0,0 for the initial
   // fullscreen configure when the output mode already matches).
-  // A resize drag ends with a configure carrying the new size; the
-  // fullscreen shell gets one when the output mode changes. App
-  // windows clamp to the minimum size.
-  // Exception: on unmaximize/unfullscreen, a sizeless configure
-  // means "restore to your pre-transition size" — the client keeps
-  // the expanded size otherwise, and the window stays fullscreen.
-  // (Weston sends 0,0 on unmaximize when it has no saved size;
-  // verified in CI: the restore configure carried no size and no
-  // resize ran.) Only when NEITHER expanded state remains: a
-  // fullscreen window that unmaximizes stays fullscreen.
-  // Defer the resize to onXdgSurfaceConfigure (restorePending_):
-  // committing 800x500 before acking the configure makes Weston
-  // raise xdg_wm_base error 4 and kill the connection.
+  // A compositor-initiated resize ends with a configure carrying
+  // the new size; the fullscreen shell gets one when the output
+  // mode changes. Restore sizes are the compositor's job now (S1):
+  // on unmaximize/unfullscreen the compositor sends the restored
+  // size; a sizeless configure just keeps the current size and the
+  // compositor repositions on the ack. There is no minimum clamp
+  // here anymore — the compositor owns the minimum (G4 follow-up
+  // on 320x200 vs 480x320 is owed separately, not S1).
   if (width <= 0 || height <= 0) {
-    if (flagChanged && !maximized && !appFullscreen &&
-        self->savedWidth_ > 0 && self->savedHeight_ > 0) {
-      logLine("WAYLAND restore to saved size %dx%d deferred (sizeless configure)",
-              self->savedWidth_, self->savedHeight_);
-      self->restorePending_ = true;
-    }
     notifyState();
     return;
   }
   int w = width;
   int h = height;
-  if (!self->fullscreen_) {
-    if (w < kMinWidth)
-      w = kMinWidth;
-    if (h < kMinHeight)
-      h = kMinHeight;
-  }
   if (w == self->width_ && h == self->height_) {
-    // Same exception as above: on unmaximize/unfullscreen the
-    // compositor may echo the expanded size instead of the restored
-    // one; restore to the saved pre-transition size (deferred to
-    // after the ack, as above).
-    if (flagChanged && !maximized && !appFullscreen &&
-        self->savedWidth_ > 0 && self->savedHeight_ > 0 &&
-        (self->savedWidth_ != w || self->savedHeight_ != h)) {
-      logLine("WAYLAND restore to saved size %dx%d deferred (configure echoed maximized size)",
-              self->savedWidth_, self->savedHeight_);
-      self->restorePending_ = true;
-    }
     notifyState();
     return;
   }
@@ -830,18 +737,31 @@ void Wayland::onFrameDone() {
   if (lastCommitted_ >= 0)
     busy_[1 - lastCommitted_] = false;
   flushPending();
-  // Maximize/restore settle (see maximizeSettlePending_ in
-  // wayland.h): the compositor has now presented a frame at the new
-  // size, so commit once more — a second, definitely-armed chance
-  // to reposition the window.
-  if (maximizeSettlePending_) {
-    maximizeSettlePending_ = false;
-    logLine("WAYLAND settle commit after maximize/restore");
-    havePending_ = true;
-    flushPending();
-  }
   if (frameHandler_)
     frameHandler_();
+}
+
+void Wayland::updateTopEdgeReveal() {
+  // Top-edge reveal (S1): while an app window is fullscreen, the
+  // window controls stay hidden until the pointer goes to the top
+  // edge. Arm in the top kTopEdgeRevealArmY px; disarm below
+  // kTopEdgeRevealHideY (the title bar + slack, so the pointer can
+  // travel from the edge down to the revealed buttons without
+  // disarming). The notify is unconditional while fullscreen — the
+  // RnHost side dedupes, so this is cheap and self-healing after
+  // a remap that suppressed the configure notify.
+  if (!appFullscreen_)
+    return;
+  bool reveal = topEdgeReveal_;
+  if (!reveal && pointerY_ < kTopEdgeRevealArmY)
+    reveal = true;
+  else if (reveal && pointerY_ > kTopEdgeRevealHideY)
+    reveal = false;
+  if (reveal != topEdgeReveal_) {
+    topEdgeReveal_ = reveal;
+    logLine("WAYLAND top-edge reveal %s", reveal ? "on" : "off");
+  }
+  notifyWindowState();
 }
 
 void Wayland::onPointerEnter(void* data, wl_pointer* pointer, uint32_t serial,
@@ -849,69 +769,27 @@ void Wayland::onPointerEnter(void* data, wl_pointer* pointer, uint32_t serial,
                              wl_fixed_t sy) {
   Wayland* self = static_cast<Wayland*>(data);
   (void)pointer;
+  (void)serial;
   (void)surface;
   self->pointerX_ = wl_fixed_to_double(sx);
   self->pointerY_ = wl_fixed_to_double(sy);
-  // The enter serial is the only one wl_pointer_set_cursor accepts:
-  // without it Weston shows no cursor at all (the invisible-cursor
-  // bug — nothing in the guest ever set one).
-  self->setCursor(serial);
+  // The only enter log was "WAYLAND cursor set", deleted by S1 with
+  // setCursor — restore enter visibility (log-only) so a future
+  // check can gate on focus directly and the next diagnosis can see
+  // whether focus was established (m2 on #234 rebased head: the
+  // enter was unobservable, leaving focus at the failed press
+  // unproven).
+  logLine("WAYLAND pointer enter (%.0f,%.0f)", self->pointerX_, self->pointerY_);
+  // A focus change arrives as enter with no motion event (Smithay
+  // sends enter-only when the pointer's focus changes — the QMP
+  // tablet's first abs move enters the surface at the target
+  // point), so the reveal must be evaluated here too, not only on
+  // motion — otherwise a pointer coming from the compositor frame
+  // straight to the top edge never arms it.
+  self->updateTopEdgeReveal();
   if (self->pointerHandler_)
     self->pointerHandler_("enter", self->pointerX_, self->pointerY_, 0, false,
                           self->modifiers_);
-}
-
-// Load the default arrow cursor and hand it to the compositor for
-// this pointer enter. One static arrow for the whole shell/apps —
-// no per-surface cursors. Loads lazily: shm_ is bound by the first
-// enter, and a failed theme load is logged once, not retried every
-// enter (a missing theme would otherwise spam the serial log).
-void Wayland::setCursor(uint32_t serial) {
-  if (!pointer_ || !shm_ || !compositor_)
-    return;
-  if (!cursorTried_) {
-    cursorTried_ = true;
-    // Load "Adwaita" by name, not the default theme: the image's
-    // default theme (usr/share/icons/default/index.theme) is a
-    // dangling symlink to /etc/alternatives/x-cursor-theme, which
-    // does not exist in the image — so the default lookup finds no
-    // cursor and Weston shows nothing. Adwaita's cursors (including
-    // left_ptr) are staged in the image.
-    cursorTheme_ = wl_cursor_theme_load("Adwaita", 24, shm_);
-    if (!cursorTheme_) {
-      logLine("WAYLAND cursor theme load failed (Adwaita)");
-      return;
-    }
-    cursor_ = wl_cursor_theme_get_cursor(cursorTheme_, "left_ptr");
-    if (!cursor_ || cursor_->image_count < 1) {
-      logLine("WAYLAND cursor left_ptr not found in theme");
-      return;
-    }
-    cursorSurface_ = wl_compositor_create_surface(compositor_);
-    if (!cursorSurface_) {
-      logLine("WAYLAND cursor surface creation failed");
-      return;
-    }
-    wl_cursor_image* image = cursor_->images[0];
-    wl_buffer* buffer = wl_cursor_image_get_buffer(image);
-    if (!buffer) {
-      logLine("WAYLAND cursor image has no buffer");
-      return;
-    }
-    wl_surface_attach(cursorSurface_, buffer, 0, 0);
-    wl_surface_damage(cursorSurface_, 0, 0, image->width, image->height);
-    wl_surface_commit(cursorSurface_);
-  }
-  if (!cursor_ || !cursorSurface_)
-    return;
-  wl_cursor_image* image = cursor_->images[0];
-  wl_pointer_set_cursor(pointer_, serial, cursorSurface_, image->hotspot_x,
-                        image->hotspot_y);
-  if (!cursorLogged_) {
-    cursorLogged_ = true;
-    logLine("WAYLAND cursor set (left_ptr %dx%d hotspot %d,%d)", image->width,
-            image->height, image->hotspot_x, image->hotspot_y);
-  }
 }
 
 void Wayland::onPointerLeave(void* data, wl_pointer* pointer, uint32_t serial,
@@ -920,6 +798,13 @@ void Wayland::onPointerLeave(void* data, wl_pointer* pointer, uint32_t serial,
   (void)pointer;
   (void)serial;
   (void)surface;
+  // Leaving the surface disarms the top-edge reveal (the pointer
+  // cannot reach the revealed buttons from outside the window).
+  if (self->topEdgeReveal_) {
+    self->topEdgeReveal_ = false;
+    logLine("WAYLAND top-edge reveal off (pointer leave)");
+    self->notifyWindowState();
+  }
   if (self->pointerHandler_)
     self->pointerHandler_("leave", self->pointerX_, self->pointerY_, 0, false,
                           self->modifiers_);
@@ -932,6 +817,9 @@ void Wayland::onPointerMotion(void* data, wl_pointer* pointer, uint32_t time,
   (void)time;
   self->pointerX_ = wl_fixed_to_double(sx);
   self->pointerY_ = wl_fixed_to_double(sy);
+  // Top-edge reveal (S1): evaluated here and on enter — see
+  // updateTopEdgeReveal.
+  self->updateTopEdgeReveal();
   if (self->pointerHandler_)
     self->pointerHandler_("motion", self->pointerX_, self->pointerY_, 0,
                           false, self->modifiers_);
@@ -945,65 +833,14 @@ void Wayland::onPointerButton(void* data, wl_pointer* pointer, uint32_t serial,
   // onKeyboardKey): a click is an input event, and a copy made
   // right after it carries this serial.
   self->lastInputSerial_ = serial;
-  // M9 move + resize (app windows only — the shell is fullscreen).
-  // Left-button press in the title bar (40px, minus the close-X
-  // zone) starts an interactive move; a press in the 8px right /
-  // bottom edge strips (or the bottom-right corner) starts an
-  // interactive resize. The compositor owns the drag from here: it
-  // sends a configure with the new size on release, which flows
-  // through onXdgToplevelConfigure. The press is still forwarded to
-  // JS below — the title bar holds no pressables, and the close X
-  // is outside the move region, so nothing in JS fires for a drag.
-  // A second press in the move region within 500ms is a double-
-  // click: it toggles fullscreen instead of starting a move grab
-  // (the first press already started one, which ends on release).
-  // It also fires while fullscreen — that is the fullscreen exit
-  // (the middle button maximizes now, so the double-click is the
-  // only way out). A fullscreen or maximized window still never
-  // starts a move grab: it has nowhere to move to.
-  if (state == WL_POINTER_BUTTON_STATE_PRESSED && button == 0x110 &&
-      !self->fullscreen_ && self->xdgToplevel_ && self->seat_) {
-    const double x = self->pointerX_;
-    const double y = self->pointerY_;
-    const int w = self->width_;
-    const int h = self->height_;
-    uint32_t edges = XDG_TOPLEVEL_RESIZE_EDGE_NONE;
-    if (x >= w - kResizeEdge && y >= h - kResizeEdge)
-      edges = XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM_RIGHT;
-    else if (x >= w - kResizeEdge)
-      edges = XDG_TOPLEVEL_RESIZE_EDGE_RIGHT;
-    else if (y >= h - kResizeEdge)
-      edges = XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM;
-    if (edges != XDG_TOPLEVEL_RESIZE_EDGE_NONE) {
-      xdg_toplevel_resize(self->xdgToplevel_, self->seat_, serial, edges);
-    } else if (y < kTitleBarHeight && x < w - kCloseZoneWidth) {
-      bool doubleClick = self->haveLastTitleBarPress_ &&
-                         (time - self->lastTitleBarPressMs_) < 500;
-      if (doubleClick) {
-        self->haveLastTitleBarPress_ = false;
-        if (self->appFullscreen_)
-          self->unsetFullscreen();
-        else
-          self->setFullscreen();
-      } else {
-        // A maximized window cannot move (it is locked to the work
-        // area; the compositor does not unmaximize on move), so do
-        // not start a move grab for it. The grab is a no-op for
-        // movement, and its pointer capture interferes with the
-        // second press of a restore double-click: on the maximized
-        // window the second press is lost below the compositor (no
-        // POINTER BUTTON line) and the unmaximize never fires, while
-        // the identical maximize double-click on a windowed window
-        // works. Just record the press so the double-click can
-        // restore; the windowed case still starts the grab.
-        if (!self->appFullscreen_ && !self->maximized_) {
-          xdg_toplevel_move(self->xdgToplevel_, self->seat_, serial);
-        }
-        self->lastTitleBarPressMs_ = time;
-        self->haveLastTitleBarPress_ = true;
-      }
-    }
-  }
+  // S1: the host initiates no grabs and no double-click toggles —
+  // the compositor frame owns move, resize, maximize and fullscreen
+  // entry, and the fullscreen exits are Esc and the top-edge
+  // reveal's exit button (see updateTopEdgeReveal / dispatchKey). Every
+  // press is still forwarded to JS below, so the title bar's
+  // Pressables (minimize / maximize / close) keep receiving clicks
+  // until S2 deletes the title bar.
+  (void)time;
   if (self->pointerHandler_)
     self->pointerHandler_("button", self->pointerX_, self->pointerY_, button,
                           state == WL_POINTER_BUTTON_STATE_PRESSED,
@@ -1103,8 +940,7 @@ void Wayland::onKeyboardEnter(void* data, wl_keyboard* keyboard,
     return;
   self->active_ = true;
   logLine("WAYLAND keyboard focus gained");
-  if (self->windowStateHandler_)
-    self->windowStateHandler_(self->maximized_, self->appFullscreen_, true);
+  self->notifyWindowState();
 }
 
 void Wayland::onKeyboardLeave(void* data, wl_keyboard* keyboard,
@@ -1119,8 +955,7 @@ void Wayland::onKeyboardLeave(void* data, wl_keyboard* keyboard,
     return;
   self->active_ = false;
   logLine("WAYLAND keyboard focus lost");
-  if (self->windowStateHandler_)
-    self->windowStateHandler_(self->maximized_, self->appFullscreen_, false);
+  self->notifyWindowState();
 }
 
 void Wayland::onKeyboardKey(void* data, wl_keyboard* keyboard, uint32_t serial,

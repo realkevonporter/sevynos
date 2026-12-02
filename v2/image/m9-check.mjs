@@ -929,30 +929,15 @@ async function pointerClick(qmp, W, H, x, y, logPath = null) {
 // double-click window is 500ms. Sent blind and judged by the
 // effect — confirming each press in turn (pressConfirmed waits up
 // to 15s per press) would destroy the window, the same lesson as
-// genesis-check's clickConfirmed. The pair is sent WIDE — 50ms
-// hold, 300ms between the release and the second press (press1 to
-// press2 ~350ms, inside the 500ms window): genesis-check proved
-// the 120ms cadence loses the second press on an expanded window
-// under Genesis, and the wide pair delivers both.
-async function pointerDoubleClick(qmp, W, H, x, y) {
-  await moveAbs(qmp, W, H, x, y);
-  await sleep(300);
-  await qmp.input([{ type: "btn", data: { down: true, button: "left" } }]);
-  await sleep(50);
-  await qmp.input([{ type: "btn", data: { down: false, button: "left" } }]);
-  await sleep(300);
-  await qmp.input([{ type: "btn", data: { down: true, button: "left" } }]);
-  await sleep(50);
-  await qmp.input([{ type: "btn", data: { down: false, button: "left" } }]);
-  await sleep(500);
-}
 
 // Absolute-pointer drag on the usb-tablet (axes 0..32767): move to
-// the start, press left, step to the end, release. The Wayland host
-// turns the button press on a title bar / edge strip into an
-// interactive move / resize. With logPath the starting press is
-// confirmed delivered (pressConfirmed); without it the press is sent
-// bare (the tray shutdown drags).
+// the start, press left, step to the end, release. (S1: the host no
+// longer turns a title-bar / edge press into an interactive move /
+// resize — the compositor frame owns those. Drags here are for
+// in-app gestures, e.g. the file drag, which JS handles.) With
+// logPath the starting press is confirmed delivered
+// (pressConfirmed); without it the press is sent bare (the tray
+// shutdown drags).
 async function pointerDrag(qmp, W, H, x0, y0, x1, y1, steps = 12, logPath = null) {
   const ax = (x) => Math.max(0, Math.min(32767, Math.round((x / W) * 32767)));
   const ay = (y) => Math.max(0, Math.min(32767, Math.round((y / H) * 32767)));
@@ -1907,30 +1892,6 @@ async function main() {
     }
     return ops;
   };
-  // Bottom edge of a window: scan the padding column just inside
-  // its left edge for the last #f9fafb (app body) pixel below the
-  // header — the shell desktop behind the window is not #f9fafb.
-  // The scan stops above the dock band (height - 96): the dock's
-  // white monogram glyphs read as #f9fafb at tolerance 10, and a
-  // glyph in this column would otherwise be mistaken for the
-  // window's bottom edge (the dock redesign moved the tiles, so the
-  // Calendar glyph now sits in the Calculator window's column).
-  const windowBottom = (img, x, topY) => {
-    let last = topY;
-    const stopY = img.height - 96;
-    for (let y = topY; y < stopY; y++) {
-      const i = (y * img.width + x) * 3;
-      const px = img.pixels;
-      if (
-        Math.abs(px[i] - 249) <= 10 &&
-        Math.abs(px[i + 1] - 250) <= 10 &&
-        Math.abs(px[i + 2] - 251) <= 10
-      ) {
-        last = y;
-      }
-    }
-    return last;
-  };
   const opsTexts = (ops) => (ops?.texts || []).map((t) => t.t);
   const settingsOps = await appRun(
     "settings",
@@ -2247,10 +2208,12 @@ async function main() {
     check("rn: Metro Tic Tac Toe tap marks X and passes the turn", false, "no cells");
   }
 
-  // M9: move + resize, windowed, via QMP drags. The calculator
-  // window's header is #8b5cf6; its box is found from the pixels,
-  // dragged, and found again. (The headless probes above prove the
-  // content; these drags prove the windowing.)
+  // M9: calculator launch + header-found (S1). The move / resize /
+  // clamp drags that used to follow are DELETED: the host no longer
+  // initiates move/resize grabs (the compositor frame owns them),
+  // so there is nothing on Weston to drag. Launch + header-found +
+  // close stay; the windowing coverage lives in genesis-check now
+  // (D3(a) first step — S3 migrates it properly).
   const calcLaunch = await appdCmd(b, "LAUNCH calculator", /APPD LAUNCH OK calculator/);
   check("m9: calculator launches windowed", !!calcLaunch);
   await waitForLog(b.logPath, /HOST app running .* calculator/, 60000);
@@ -2263,127 +2226,6 @@ async function main() {
     y1: calcShot0.height - 96, // above the dock (its icon is #8b5cf6 too)
   });
   check("m9: calculator window header found", !!header0, JSON.stringify(header0));
-  if (header0) {
-    const fromX = header0.x + Math.round(header0.w / 2);
-    const fromY = header0.y + 20;
-    const toX = fromX + 200;
-    const toY = fromY + 100;
-    await pointerDrag(
-      b.qmp,
-      calcShot0.width,
-      calcShot0.height,
-      fromX,
-      fromY,
-      toX,
-      toY,
-      12,
-      b.logPath,
-    );
-    await sleep(2000);
-    const calcShot1 = await shot(b.qmp, join(OUT, "m9-shot-calc1.ppm"));
-    const header1 = colorBox(calcShot1, 139, 92, 246, 12, {
-      x0: 0,
-      y0: 32,
-      x1: calcShot1.width,
-      y1: calcShot1.height - 96, // above the dock (its icon is #8b5cf6 too)
-    });
-    const moved =
-      !!header1 &&
-      Math.abs(header1.x - header0.x - 200) < 40 &&
-      Math.abs(header1.y - header0.y - 100) < 40;
-    check(
-      "m9: window drags to move (title bar, +200/+100)",
-      moved,
-      `before=${JSON.stringify(header0)} after=${JSON.stringify(header1)}`,
-    );
-    if (header1) {
-      // Resize: drag the bottom-right corner outward; the header
-      // (which spans the window width) must get wider. The corner
-      // is measured from the shot (bottom edge via the body-colour
-      // column scan), not guessed — the window's height is whatever
-      // the host opened it at.
-      const bottom1 = windowBottom(calcShot1, header1.x + 8, header1.y + 40);
-      const cornerX = header1.x + header1.w - 4;
-      const cornerY = bottom1 - 4;
-      await pointerDrag(
-        b.qmp,
-        calcShot1.width,
-        calcShot1.height,
-        cornerX,
-        cornerY,
-        cornerX + 150,
-        cornerY + 100,
-        12,
-        b.logPath,
-      );
-      await sleep(2000);
-      const calcShot2 = await shot(b.qmp, join(OUT, "m9-shot-calc2.ppm"));
-      const header2 = colorBox(calcShot2, 139, 92, 246, 12, {
-        x0: 0,
-        y0: 32,
-        x1: calcShot2.width,
-        y1: calcShot2.height - 96, // above the dock (its icon is #8b5cf6 too)
-      });
-      const grew = !!header2 && header2.w > header1.w + 100 && header2.h === 40;
-      check(
-        "m9: window drags to resize (corner, header wider by ~150)",
-        grew,
-        `before w=${header1.w} after w=${header2 ? header2.w : "none"}`,
-      );
-      if (header2) {
-        // Minimum clamp: drag the corner far inward; the window
-        // must stay >= 480 wide (the host clamps at 480x320).
-        const bottom2 = windowBottom(calcShot2, header2.x + 8, header2.y + 40);
-        const c2x = header2.x + header2.w - 4;
-        const c2y = bottom2 - 4;
-        await pointerDrag(
-          b.qmp,
-          calcShot2.width,
-          calcShot2.height,
-          c2x,
-          c2y,
-          c2x - 1000,
-          c2y - 1000,
-          12,
-          b.logPath,
-        );
-        await sleep(2000);
-        const calcShot3 = await shot(b.qmp, join(OUT, "m9-shot-calc3.ppm"));
-        const header3 = colorBox(calcShot3, 139, 92, 246, 12, {
-          x0: 0,
-          y0: 32,
-          x1: calcShot3.width,
-          y1: calcShot3.height - 96, // above the dock (its icon is #8b5cf6 too)
-        });
-        check(
-          "m9: resize clamps at the 480px minimum width",
-          !!header3 && header3.w >= 470,
-          `w=${header3 ? header3.w : "none"}`,
-        );
-      } else {
-        check(
-          "m9: resize clamps at the 480px minimum width",
-          false,
-          "no header after grow",
-        );
-      }
-    } else {
-      check(
-        "m9: window drags to resize (corner, header wider by ~150)",
-        false,
-        "window did not move",
-      );
-      check("m9: resize clamps at the 480px minimum width", false, "window did not move");
-    }
-  } else {
-    check("m9: window drags to move (title bar, +200/+100)", false, "no header");
-    check(
-      "m9: window drags to resize (corner, header wider by ~150)",
-      false,
-      "no header",
-    );
-    check("m9: resize clamps at the 480px minimum width", false, "no header");
-  }
   const calcClose = await appdCmd(b, "CLOSE calculator", /APPD CLOSE OK calculator/);
   check("m9: calculator closes", !!calcClose);
 
@@ -2524,165 +2366,11 @@ async function main() {
     check("window: FOCUS remap logged by the app host", false, "no header");
     check("window: dock click focuses the window", false, "no header");
   }
-  if (win.calc) {
-    // Minimize: the — button is the leftmost of the three title-bar
-    // buttons (— ▢ ✕, each 28px, 12px right padding).
-    const minX = win.calc.x + win.calc.w - 82;
-    const minY = win.calc.y + 20;
-    const stoppedBefore = countLog("APP STOPPED calculator");
-    await pointerClick(b.qmp, 1920, 1080, minX, minY, b.logPath);
-    await sleep(2000);
-    const minimized = await findHeader("calc-min", 139, 92, 246);
-    check(
-      "window: minimize hides the window",
-      !minimized.box,
-      minimized.box ? JSON.stringify(minimized.box) : "hidden",
-    );
-    check(
-      "window: minimize does not stop the app",
-      countLog("APP STOPPED calculator") === stoppedBefore,
-      `stopped=${countLog("APP STOPPED calculator")} before=${stoppedBefore}`,
-    );
-    // Restore from minimized: dock click → focus remap.
-    const tileMin = dockTile(minimized.img, 139, 92, 246);
-    if (tileMin) {
-      await pointerClick(
-        b.qmp,
-        minimized.img.width,
-        minimized.img.height,
-        tileMin.x,
-        tileMin.y,
-        b.logPath,
-      );
-      await sleep(2000);
-      const unmin = await findHeader("calc-unmin", 139, 92, 246);
-      check(
-        "window: dock click restores a minimized window",
-        !!unmin.box,
-        JSON.stringify(unmin.box),
-      );
-      win.calc = unmin.box;
-    } else {
-      check("window: dock click restores a minimized window", false, "no dock tile");
-    }
-  } else {
-    check("window: minimize hides the window", false, "no restored window");
-    check("window: minimize does not stop the app", false, "no restored window");
-    check("window: dock click restores a minimized window", false, "no restored window");
-  }
-  if (win.calc) {
-    // This image runs WESTON, which has no layer-shell: there is
-    // no exclusive zone, so the work area IS the output and a
-    // maximized window fills it from y=0. (The below-the-top-bar
-    // proof — header at y=32 under the shell's 32px exclusive
-    // zone — lives in genesis-check, which runs the Genesis image.)
-    // Maximize: the ▢ button is the middle of the three (✕ is the
-    // rightmost 28px + 12px padding). Restore is the same spot.
-    // (The ▢ button used to toggle fullscreen; since the
-    // window-button swap it maximizes, and the fullscreen test
-    // below uses a title-bar double-click instead.)
-    const maxX = win.calc.x + win.calc.w - 54;
-    const maxY = win.calc.y + 22;
-    await pointerClick(b.qmp, 1920, 1080, maxX, maxY, b.logPath);
-    const maxed = await waitHeader(
-      "calc-max",
-      139,
-      92,
-      246,
-      (box) => box.w >= 1800 && box.h === 40 && box.y === 0,
-      15000,
-      0,
-    );
-    check(
-      "window: maximize fills the output",
-      !!maxed.box && maxed.box.w >= 1800 && maxed.box.h === 40 && maxed.box.y === 0,
-      JSON.stringify(maxed.box),
-    );
-    if (maxed.box) {
-      const resX = maxed.box.x + maxed.box.w - 54;
-      const resY = maxed.box.y + 22;
-      await pointerClick(b.qmp, 1920, 1080, resX, resY, b.logPath);
-      const restored2 = await waitHeader(
-        "calc-restored2",
-        139,
-        92,
-        246,
-        (box) => box.w < 1000 && box.w > 400,
-      );
-      check(
-        "window: restore returns to a windowed size",
-        !!restored2.box && restored2.box.w < 1000 && restored2.box.w > 400,
-        JSON.stringify(restored2.box),
-      );
-      win.calc = restored2.box;
-      // Fullscreen (window-button swap): a title-bar double-click
-      // toggles fullscreen — the window covers the whole output
-      // including the top bar (header at y=0, 40px bar). A second
-      // double-click restores the windowed size. (The ▢ button
-      // used to do this; it maximizes now.)
-      if (restored2.box) {
-        const fsX = restored2.box.x + Math.floor(restored2.box.w / 2);
-        const fsY = restored2.box.y + 20;
-        await pointerDoubleClick(b.qmp, 1920, 1080, fsX, fsY);
-        const fsed = await waitHeader(
-          "calc-fs",
-          139,
-          92,
-          246,
-          (box) => box.w >= 1800 && box.h === 40 && box.y === 0,
-          15000,
-          0,
-        );
-        check(
-          "window: fullscreen covers the top bar",
-          !!fsed.box && fsed.box.w >= 1800 && fsed.box.h === 40 && fsed.box.y === 0,
-          JSON.stringify(fsed.box),
-        );
-        if (fsed.box) {
-          const fsRx = fsed.box.x + Math.floor(fsed.box.w / 2);
-          const fsRy = fsed.box.y + 20;
-          await pointerDoubleClick(b.qmp, 1920, 1080, fsRx, fsRy);
-          const restored3 = await waitHeader(
-            "calc-restored3",
-            139,
-            92,
-            246,
-            (box) => box.w < 1000 && box.w > 400,
-          );
-          check(
-            "window: fullscreen restores on second press",
-            !!restored3.box && restored3.box.w < 1000 && restored3.box.w > 400,
-            JSON.stringify(restored3.box),
-          );
-          win.calc = restored3.box;
-        } else {
-          check("window: fullscreen restores on second press", false, "not fullscreen");
-        }
-      } else {
-        check("window: fullscreen covers the top bar", false, "not restored");
-        check("window: fullscreen restores on second press", false, "not restored");
-      }
-    } else {
-      check("window: restore returns to a windowed size", false, "not maximized");
-      check(
-        "window: corners are rounded (corner pixel is not the header colour)",
-        false,
-        "not maximized",
-      );
-      check("window: fullscreen covers the top bar", false, "not maximized");
-      check("window: fullscreen restores on second press", false, "not maximized");
-    }
-  } else {
-    check("window: maximize fills below the top bar", false, "no restored window");
-    check("window: restore returns to a windowed size", false, "no restored window");
-    check(
-      "window: corners are rounded (corner pixel is not the header colour)",
-      false,
-      "no restored window",
-    );
-    check("window: fullscreen covers the top bar", false, "no restored window");
-    check("window: fullscreen restores on second press", false, "no restored window");
-  }
+  // (S1) The minimize + maximize/restore/fullscreen checks that
+  // used to run here are DELETED: the host title-bar buttons they
+  // clicked are gone (the compositor frame owns minimize, maximize
+  // and fullscreen now). The coverage lives in genesis-check §1i,
+  // which runs the Genesis image.
   // Multi-window: Files (multi-instance) + Calculator side by side,
   // then the single-instance rule (Settings) and the multi-instance
   // dock rule (Files opens a second window).
@@ -2710,14 +2398,12 @@ async function main() {
       b.logPath,
     );
     await sleep(2000);
+    // (S1) The "files window drags to a new position" check that
+    // used to run here is DELETED: the host title-bar drag it
+    // proved is gone (the compositor frame owns moves now). The
+    // drag above stays as a no-op — the dock-switch checks below
+    // rely on Weston cascading the two windows apart.
     const filesMoved = await findHeader("files-moved", 59, 130, 246);
-    check(
-      "window: files window drags to a new position (+200/+100)",
-      !!filesMoved.box &&
-        Math.abs(filesMoved.box.x - filesH.box.x - 200) < 40 &&
-        Math.abs(filesMoved.box.y - filesH.box.y - 100) < 40,
-      `before=${JSON.stringify(filesH.box)} after=${JSON.stringify(filesMoved.box)}`,
-    );
     const calcTile = dockTile(filesMoved.img, 139, 92, 246);
     if (calcTile) {
       await pointerClick(
@@ -3180,28 +2866,11 @@ async function main() {
       failRest(1, "no source input");
     } else {
       // Terminal 1 stays at the default 800x500 (no shrink — see
-      // winBox); its edges are known from the bar.
+      // winBox); its edges are known from the bar. The word is
+      // typed + selected in step 3, after the drag direction is
+      // chosen — the source may be either window (see step 3).
       {
         const win1 = winBox(srcBar);
-        const srcCY = srcBar.y + Math.round(srcBar.h / 2);
-        await typeText(b.qmp, "dragme");
-        await sleep(500);
-        // Drag-select the whole word: no Ctrl+A in the renderer.
-        // The press 2px in maps to offset 0 and the release 2px
-        // from the right edge maps to the end (offsetAtPoint picks
-        // the nearest boundary).
-        await pointerDrag(
-          b.qmp,
-          srcShot.width,
-          srcShot.height,
-          srcBar.x + 2,
-          srcCY,
-          srcBar.x + srcBar.w - 2,
-          srcCY,
-          12,
-          b.logPath,
-        );
-        await sleep(500);
         // 2. The second window: LAUNCH opens a new Terminal
         // (multi-instance), cascaded down-right over the first.
         const termLinesBefore = logLines(b.logPath).length;
@@ -3234,87 +2903,146 @@ async function main() {
             failRest(2, "no second terminal input");
           } else {
             const win2 = winBox(dstBar);
-            // 3. Drag Terminal 2 clear of Terminal 1 by its title
-            // bar (centre, 22px down from its top): right of
-            // Terminal 1 when that fits, else below it, else the
-            // top-right corner.
-            const t1Right = win1.x + win1.w;
-            const t1Bottom = win1.y + win1.h;
-            let newX = t1Right + 40;
-            let newY = win2.y;
-            if (newX + win2.w > 1900) {
-              newX = win2.x;
-              newY = t1Bottom + 40;
-            }
-            if (newY + win2.h > 980) {
-              newX = 1920 - win2.w - 20;
-              // Terminal 2's bar must clear Terminal 1's bar
-              // vertically, or findInputBars' row-grouping merges the
-              // two bars into one tall bar and rejects it (the
-              // head-6 run: Terminal 2 at (1100,60) put its bar at
-              // y=524, overlapping Terminal 1's bar at y=513..541,
-              // so the re-find saw no bars at all). Put Terminal 2's
-              // bar 3px below Terminal 1's bar bottom (bar y =
-              // newY + 464 for an 800x500 window).
-              newY = srcBar.y + srcBar.h + 3 - 464;
-            }
-            await pointerDrag(
-              b.qmp,
-              unionShot.width,
-              unionShot.height,
-              win2.x + Math.round(win2.w / 2),
-              win2.y + 22,
-              newX + Math.round(win2.w / 2),
-              newY + 22,
-              12,
-              b.logPath,
-            );
-            await sleep(2000);
-            // 4-5. Re-find both bars at their new positions.
-            const afterShot = await shot(b.qmp, join(OUT, "m9-shot-textdrag-after.ppm"));
-            const afterBars = findInputBars(afterShot);
-            // Terminal 2's bar should sit at the moved window's
-            // bottom: left edge newX + 71 (prompt), bottom edge
-            // newY + 500 - 8 (padding) - 28 (input height).
-            const dstBar2 =
-              afterBars.find(
-                (bar) =>
-                  Math.abs(bar.x - (newX + 71)) < 40 &&
-                  Math.abs(bar.y - (newY + 464)) < 40,
-              ) || null;
-            const srcBar2 =
-              afterBars.find(
-                (bar) =>
-                  Math.abs(bar.x - srcBar.x) < 10 && Math.abs(bar.y - srcBar.y) < 10,
-              ) || null;
-            const moved =
-              !!dstBar2 &&
-              (Math.abs(dstBar2.x - dstBar.x) > 40 ||
-                Math.abs(dstBar2.y - dstBar.y) > 40);
-            check(
-              TEXT_DRAG_CHECKS[2],
-              moved,
-              `before=${JSON.stringify(dstBar)} after=${JSON.stringify(dstBar2)}`,
-            );
-            check(TEXT_DRAG_CHECKS[3], !!dstBar2, JSON.stringify(dstBar2));
-            check(TEXT_DRAG_CHECKS[4], !!srcBar2, JSON.stringify(srcBar2));
-            if (!dstBar2 || !srcBar2) {
-              failRest(5, "no target/source input after the move");
-            } else {
-              // The drop point must be outside Terminal 1's window,
-              // or the pointer never leaves it and the drag stays
-              // local (the check would fail on the logs, not the
-              // geometry — say so here instead).
-              const win1b = winBox(srcBar2);
-              const dstCX = dstBar2.x + Math.round(dstBar2.w / 2);
-              const dstCY = dstBar2.y + Math.round(dstBar2.h / 2);
+            // 3. Choose the drag direction from the cascade
+            // geometry — there is NO title-bar move in this guest
+            // (DIAGNOSIS2): the m9 image runs Weston, which draws
+            // no frame, and S1 removed the host's xdg_toplevel_move,
+            // so a frame drag has no owner here and the probe that
+            // lived on it moves to genesis-check, where the frame
+            // exists. The cascade already placed Terminal 2
+            // somewhere; the drag runs in whichever direction the
+            // geometry allows. Both directions are judged by the
+            // same three rules (the #238 candidate-loop rules,
+            // computed from the actual bars):
+            //   (a) the drop point (target bar centre) is outside
+            //       the source window, or the drag stays local;
+            //   (b) the source bar's visible piece is >= 362px, so
+            //       24+ rows still qualify after the ~62px the
+            //       `sevyn> ` prompt eats (findInputBars needs
+            //       h 24..32 at minW 300);
+            //   (c) the two bars' row-bands are >= 32px apart, or
+            //       findInputBars merges them into one bar.
+            // Role A is Terminal 1 -> Terminal 2 (the original
+            // direction); role B is Terminal 2 -> Terminal 1 (the
+            // new window is the source). The first passing role
+            // wins; neither passing fails loudly with the measured
+            // geometry — a re-run lands the cascade elsewhere, but
+            // a drag of a dead zone is never attempted. No window
+            // is moved: the cascade already separated them.
+            const roleOk = (src, dst, srcWin) => {
+              const dropX = dst.x + Math.round(dst.w / 2);
+              const dropY = dst.y + Math.round(dst.h / 2);
               const outside =
-                dstCX < win1b.x ||
-                dstCX > win1b.x + win1b.w ||
-                dstCY < win1b.y ||
-                dstCY > win1b.y + win1b.h;
-              if (!outside) {
-                failRest(5, "target input still inside the source window");
+                dropX < srcWin.x ||
+                dropX > srcWin.x + srcWin.w ||
+                dropY < srcWin.y ||
+                dropY > srcWin.y + srcWin.h;
+              const bandsApart = Math.abs(dst.y - src.y) >= 32;
+              const srcVisible = src.w >= 362;
+              return {
+                ok: outside && bandsApart && srcVisible,
+                outside,
+                bandsApart,
+                srcVisible,
+                drop: { x: dropX, y: dropY },
+              };
+            };
+            const evalA = roleOk(srcBar, dstBar, win1);
+            const evalB = roleOk(dstBar, srcBar, win2);
+            console.log(
+              `m9-check: text drag roles: A (T1->T2) ${JSON.stringify(evalA)}, ` +
+                `B (T2->T1) ${JSON.stringify(evalB)}`,
+            );
+            if (!evalA.ok && !evalB.ok) {
+              failRest(
+                2,
+                `no cascade geometry passes the drag rules: A=${JSON.stringify(evalA)} B=${JSON.stringify(evalB)}`,
+              );
+            } else {
+              if (evalB.ok && !evalA.ok) {
+                // Role B: the source is Terminal 2 (the new window),
+                // the target Terminal 1. srcBar/dstBar are `let` —
+                // rebind them so the rest of the section reads
+                // source/target, whichever window that is.
+                const tmpBar = srcBar;
+                srcBar = dstBar;
+                dstBar = tmpBar;
+              }
+              // Focus the source window and type + select the word
+              // there. The just-launched window is already focused;
+              // the other needs a click on its input bar first.
+              const srcCY = srcBar.y + Math.round(srcBar.h / 2);
+              await pointerClick(
+                b.qmp,
+                unionShot.width,
+                unionShot.height,
+                srcBar.x + Math.round(srcBar.w / 2),
+                srcCY,
+                b.logPath,
+              );
+              await typeText(b.qmp, "dragme");
+              await sleep(500);
+              // Drag-select the whole word: no Ctrl+A in the
+              // renderer. The press 2px in maps to offset 0 and the
+              // release 2px from the right edge maps to the end
+              // (offsetAtPoint picks the nearest boundary).
+              await pointerDrag(
+                b.qmp,
+                unionShot.width,
+                unionShot.height,
+                srcBar.x + 2,
+                srcCY,
+                srcBar.x + srcBar.w - 2,
+                srcCY,
+                12,
+                b.logPath,
+              );
+              await sleep(500);
+              await sleep(2000);
+              // 4-5. Re-find both bars at their (unmoved) positions.
+              const afterShot = await shot(
+                b.qmp,
+                join(OUT, "m9-shot-textdrag-after.ppm"),
+              );
+              const afterBars = findInputBars(afterShot);
+              const dstBar2 =
+                afterBars.find(
+                  (bar) =>
+                    Math.abs(bar.x - dstBar.x) < 40 && Math.abs(bar.y - dstBar.y) < 40,
+                ) || null;
+              const srcBar2 =
+                afterBars.find(
+                  (bar) =>
+                    Math.abs(bar.x - srcBar.x) < 10 && Math.abs(bar.y - srcBar.y) < 10,
+                ) || null;
+              // Check 2 is the geometric requirement itself — the
+              // cascade positioned the target clear of the source
+              // (or the roles were chosen so it is). No window was
+              // moved; "positioned clear" is proven from the
+              // re-found bars, not from a displacement.
+              const win1b = srcBar2 ? winBox(srcBar2) : null;
+              const dstCX = dstBar2 ? dstBar2.x + Math.round(dstBar2.w / 2) : 0;
+              const dstCY = dstBar2 ? dstBar2.y + Math.round(dstBar2.h / 2) : 0;
+              const outside =
+                !!win1b &&
+                (dstCX < win1b.x ||
+                  dstCX > win1b.x + win1b.w ||
+                  dstCY < win1b.y ||
+                  dstCY > win1b.y + win1b.h);
+              check(
+                TEXT_DRAG_CHECKS[2],
+                outside,
+                `drop=(${dstCX},${dstCY}) sourceWin=${JSON.stringify(win1b)} target=${JSON.stringify(dstBar2)}`,
+              );
+              check(TEXT_DRAG_CHECKS[3], !!dstBar2, JSON.stringify(dstBar2));
+              check(TEXT_DRAG_CHECKS[4], !!srcBar2, JSON.stringify(srcBar2));
+              if (!dstBar2 || !srcBar2 || !outside) {
+                failRest(
+                  5,
+                  !dstBar2 || !srcBar2
+                    ? "no target/source input after the move"
+                    : "target input still inside the source window",
+                );
               } else {
                 // The drag: press inside the selected word (the
                 // input holds only the word, so any point in it maps
@@ -3393,6 +3121,23 @@ async function main() {
   const termReopen = await appdCmd(b, "LAUNCH terminal", /APPD LAUNCH OK terminal/);
   check("shutdown: terminal relaunches (focused) for the reboot probe", !!termReopen);
   await sleep(5000);
+  // Which compositor runs in this guest? (DIAGNOSIS2: the m9 image
+  // runs Weston, not sevyn-compositor, so /tmp/genesis.log never
+  // exists here and the copy this replaces can never succeed.)
+  // Prove it from inside the guest, best-effort, never failing the
+  // check: `files cat` exits 0 iff the file is readable, and the
+  // EXEC line carries the exit code into the boot log. A bare
+  // `files list /tmp` cannot prove this — its output goes to the
+  // Terminal screen, not the boot log. Expected: weston.log
+  // present (exit 0), genesis.log absent (exit 1).
+  const westonLog = await termCmd(b, "files cat /tmp/weston.log 1 1", 30000);
+  console.log(
+    `m9-check: compositor proof: /tmp/weston.log ${westonLog ? "present" : "MISSING (expected present)"}`,
+  );
+  const genesisLog = await termCmd(b, "files cat /tmp/genesis.log 1 1", 30000);
+  console.log(
+    `m9-check: compositor proof: /tmp/genesis.log ${genesisLog ? "PRESENT (unexpected — a Genesis compositor runs here)" : "absent (expected — Weston guest)"}`,
+  );
   // Search the whole log, not just lines after `before`: the `before`
   // count overcounts by one when the file ends with "\n" (split yields
   // a trailing ""), so the first line written after capture is skipped

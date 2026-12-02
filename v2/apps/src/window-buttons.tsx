@@ -6,13 +6,16 @@
 // focus path); the middle button toggles maximize/restore (the
 // compositor confirms it through the configure states) and shows ❐
 // while the window is fullscreen OR maximized — either expanded
-// state. A title-bar double-click toggles fullscreen (host, 500ms
-// threshold). The expanded state comes from the renderer's
-// window-state store, which the host updates from the compositor's
-// configure states — so a title-bar drag that restores a maximized
-// window updates the glyph too. The two gestures swapped meanings
-// by Kevon's ruling (2026-11-29): ▢ used to toggle fullscreen and
-// the double-click used to toggle maximize.
+// state. While fullscreen the controls are hidden until the pointer
+// goes to the top edge (the S1 top-edge reveal, macOS-style): the
+// host reports the reveal through the window-state store, and only
+// then do the controls appear — the middle button is the fullscreen
+// exit (❐, unfullscreenApp) while fullscreen. A title-bar
+// double-click no longer toggles anything: the host handler is gone
+// in S1, and the compositor frame owns fullscreen entry (its ▢
+// button or its title-bar double-click). The two gestures swapped
+// meanings by Kevon's ruling (2026-11-29): ▢ used to toggle
+// fullscreen and the double-click used to toggle maximize.
 //
 // The window's active state (keyboard focus) for title bars: a
 // title bar dims its title + controls when the window loses focus
@@ -48,10 +51,15 @@ const BTN_STYLE = {
   alignItems: "center",
 };
 
-export function WindowButtons(): React.ReactElement {
+export function WindowButtons(): React.ReactElement | null {
   const snap = React.useSyncExternalStore(subscribeWindowState, getWindowStateSnapshot);
   const expanded = snap.maximized || snap.fullscreen;
   const glyphColor = snap.active ? "#ffffff" : tokens.color.dark.textSecondary;
+  // Top-edge reveal (S1): while fullscreen the controls stay hidden
+  // until the pointer goes to the top edge — the host reports the
+  // reveal, and only then do the buttons appear. (The close X lives
+  // outside this component and stays visible throughout.)
+  if (snap.fullscreen && !snap.topEdge) return null;
   return (
     <View style={{ flexDirection: "row", alignItems: "center" }}>
       <Pressable
@@ -64,7 +72,11 @@ export function WindowButtons(): React.ReactElement {
       </Pressable>
       <Pressable
         onPress={() => {
-          if (snap.maximized) Sevyn.unmaximizeApp();
+          // Fullscreen + revealed: the middle button is the
+          // fullscreen exit (the reveal's exit control). Otherwise
+          // it toggles maximize/restore as before.
+          if (snap.fullscreen) Sevyn.unfullscreenApp();
+          else if (snap.maximized) Sevyn.unmaximizeApp();
           else Sevyn.maximizeApp();
         }}
         style={BTN_STYLE}
