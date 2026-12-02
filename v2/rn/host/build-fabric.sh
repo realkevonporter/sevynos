@@ -24,9 +24,10 @@
 #                         ComponentDescriptors for the core components)
 #     build/              CMake build dir (per-target .a files live here)
 #     lib/libfabric.a     the merged deliverable
-#     .sevyn-fabric       marker with the pinned versions + script hash;
-#                         the script is idempotent — a matching marker
-#                         skips the whole build (this is what CI caches).
+#     .sevyn-fabric       marker with the pinned versions + sevyn-sources
+#                         hash; the script is idempotent — a matching
+#                         marker skips the whole build (this is what CI
+#                         caches).
 #
 # This builds the lib ONLY. It is NOT linked into sevyn-rn-host here —
 # that is B1. The gate is that every target compiles on the Linux host
@@ -76,7 +77,19 @@ FF_URL="https://github.com/fastfloat/fast_float/archive/v${FF_VERSION}.tar.gz"
 NPM_SHA256="092228927de1b20001001f3bf1f494bd4bac5fff60da83f796655dc7b784489a"
 NPM_URL="https://registry.npmjs.org/react-native/-/react-native-${RN_VERSION}.tgz"
 
-MARKER_CONTENT="rn=${RN_VERSION} folly=${FOLLY_VERSION} glog=${GLOG_VERSION} dc=${DC_VERSION} fmt=${FMT_VERSION} boost=${BOOST_VERSION} ff=${FF_VERSION}"
+# The SevynOS Fabric sources (v2/rn/host/fabric/sevyn-*.cc/.h) are
+# compiled into libfabric.a by the sevyn_fabric CMake target. Their
+# content is part of the marker: a change to any of them must rebuild
+# the lib. Without this, CI would silently link a stale archive —
+# the cache key in quality.yml / v2-fabric.yml hashes only
+# build-fabric.sh + CMakeLists.txt, not these sources, and the marker
+# below would still match on the pinned versions alone. (Found when
+# the sevyn-fabric.h jsi-namespace fix would otherwise never reach
+# the linked lib: the host compiles against the new header while
+# libfabric.a still defines the old createFabricRuntime symbol.)
+SEVYN_FABRIC_HASH="$(sha256sum "$HOST_DIR"/fabric/sevyn-*.cc "$HOST_DIR"/fabric/sevyn-*.h | sha256sum | awk '{print $1}')"
+
+MARKER_CONTENT="rn=${RN_VERSION} folly=${FOLLY_VERSION} glog=${GLOG_VERSION} dc=${DC_VERSION} fmt=${FMT_VERSION} boost=${BOOST_VERSION} ff=${FF_VERSION} sevyn=${SEVYN_FABRIC_HASH}"
 
 [ -d "$VENDOR_DIR/ReactCommon" ] || {
   echo "error: vendored react-native not found at $VENDOR_DIR" >&2
@@ -299,7 +312,7 @@ cmake -S "$HOST_DIR/fabric" -B "$BUILD_DIR" \
   -DTHIRD_PARTY_DIR="$TP_DIR" \
   -DCODEGEN_DIR="$CODEGEN_DIR" \
   -DANDROID_ABI="$ABI"
-cmake --build "$BUILD_DIR" --target fabric --parallel "$JOBS"
+cmake --build "$BUILD_DIR" --target fabric sevyn_fabric --parallel "$JOBS"
 
 # --- verify + merge into a single libfabric.a ------------------------------
 # The `fabric` target already archives every OBJECT target. The STATIC

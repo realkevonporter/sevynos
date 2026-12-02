@@ -314,6 +314,10 @@ struct manifest {
     char **permissions;
     size_t npermissions;
     char *bundle_hash;
+    /* Renderer (optional, B1b): "reconciler" (default) or "fabric".
+     * NULL = absent = reconciler. The host reads it at launch; the
+     * loader validates it here so a built bundle always installs. */
+    char *renderer;
     /* Signature (optional). */
     int has_signature;
     char *sig_key_id;
@@ -335,6 +339,7 @@ static void manifest_free(struct manifest *m)
         free(m->permissions[i]);
     free(m->permissions);
     free(m->bundle_hash);
+    free(m->renderer);
     free(m->sig_key_id);
     memset(m, 0, sizeof(*m));
 }
@@ -499,6 +504,17 @@ static int parse_manifest(const jval_t *obj, struct manifest *m, char *err,
             }
             m->permissions[m->npermissions++] = strdup(p);
         }
+    }
+    /* Optional renderer (B1b): reconciler (default) or fabric. */
+    v = json_obj_get(obj, "renderer");
+    if (v) {
+        s = json_str(v);
+        if (!s || (strcmp(s, "reconciler") != 0 && strcmp(s, "fabric") != 0)) {
+            snprintf(err, errcap,
+                     "manifest: renderer must be 'reconciler' or 'fabric'");
+            goto fail;
+        }
+        m->renderer = strdup(s);
     }
     if (!(s = req_str(obj, "bundleHash", err, errcap)))
         goto fail;

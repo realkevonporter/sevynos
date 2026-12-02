@@ -26,7 +26,11 @@
 // SEVYN_TOOLCHAIN (default: this file's dir), SEVYN_RN_VENDOR
 // (optional override; otherwise <toolchain>/vendor/react-native-0.88
 // — the on-device staged layout — else
-// <toolchain>/../rn/vendor/react-native-0.88 — the repo layout).
+// <toolchain>/../rn/vendor/react-native-0.88 — the repo layout),
+// SEVYN_RENDERER (reconciler default, fabric opt-in — B1b: fabric
+// bundles use the real RendererProxy / ReactFabric / components and
+// skip the v2-reconciler adapters + stub renderer proxy; the
+// reconciler path is unchanged).
 // Platform 'ios' at runBuild time (not a custom 'sevyn'): native
 // packages ship .ios/.android files with no .native fallback, so a
 // custom platform fails to resolve them; the shim is selected by
@@ -109,17 +113,40 @@ const COMPONENT_ADAPTERS = {
 };
 
 // Deep native-module machinery: no bridge on the host — serve the
-// same no-op stand-ins as v2/tokrah/metro.config.js.
+// same no-op stand-ins as v2/tokrah/metro.config.js. These stay
+// substituted in BOTH renderers (InitializeCore's bridge setup,
+// the TurboModule registry, BatchedBridge — the TurboModule registry
+// is B2's work).
 const MACHINERY = {
   "Libraries/Core/InitializeCore.js": "stub-empty.js",
   "Libraries/TurboModule/TurboModuleRegistry.js": "stub-turbo-module-registry.js",
-  "Libraries/ReactNative/RendererProxy.js": "stub-renderer-proxy.js",
-  "Libraries/ReactNative/RendererImplementation.js": "stub-renderer-proxy.js",
-  "Libraries/Renderer/shims/ReactFabric.js": "stub-renderer-proxy.js",
   "Libraries/BatchedBridge/NativeModules.js": "stub-native-module.js",
   "Libraries/BatchedBridge/BatchedBridge.js": "stub-native-module.js",
   "Libraries/BatchedBridge/MessageQueue.js": "stub-native-module.js",
 };
+
+// Reconciler-only machinery (B1b): in fabric mode the REAL files are
+// bundled — the real RendererProxy / RendererImplementation /
+// ReactFabric drive the host's Fabric runtime through
+// global.nativeFabricUIManager (installed by UIManagerBinding).
+// In reconciler mode the stub is substituted, as before.
+const MACHINERY_RECONCILER_ONLY = {
+  "Libraries/ReactNative/RendererProxy.js": "stub-renderer-proxy.js",
+  "Libraries/ReactNative/RendererImplementation.js": "stub-renderer-proxy.js",
+  "Libraries/Renderer/shims/ReactFabric.js": "stub-renderer-proxy.js",
+};
+
+// Fabric-only machinery (B1b): setup-env's bridge setup
+// (setUpBatchedBridge, JSTimers, ...) is dead on the bridgeless host
+// and throws at load; env.js already installs the globals (console,
+// timers, TextEncoder, URL, Intl, XHR), so the real setup-env is
+// replaced by empty for fabric bundles.
+const MACHINERY_FABRIC_ONLY = {
+  "src/setup-env.js": "stub-empty.js",
+};
+
+const RENDERER = process.env.SEVYN_RENDERER || "reconciler";
+const IS_FABRIC = RENDERER === "fabric";
 
 const config = getDefaultConfig(TOOLCHAIN);
 // The real RN polyfills assume a native bridge; the toolchain's
@@ -193,7 +220,10 @@ config.resolver.resolveRequest = (context, moduleName, platform) => {
     : context.resolveRequest(context, moduleName, platform);
   const fp = resolved && resolved.filePath ? resolved.filePath : "";
   const tail = fp.startsWith(VENDOR + path.sep) ? fp.slice(VENDOR.length + 1) : "";
-  if (tail && COMPONENT_ADAPTERS[tail]) {
+  // B1b: in fabric mode the REAL components are used (the adapters
+  // produce v2-reconciler string types the Fabric host config cannot
+  // use); in reconciler mode the adapters are substituted, as before.
+  if (tail && COMPONENT_ADAPTERS[tail] && !IS_FABRIC) {
     return {
       type: "sourceFile",
       filePath: path.join(RN_ADAPTERS, COMPONENT_ADAPTERS[tail]),
@@ -201,6 +231,18 @@ config.resolver.resolveRequest = (context, moduleName, platform) => {
   }
   if (tail && MACHINERY[tail]) {
     return { type: "sourceFile", filePath: path.join(STUBS, MACHINERY[tail]) };
+  }
+  if (tail && !IS_FABRIC && MACHINERY_RECONCILER_ONLY[tail]) {
+    return {
+      type: "sourceFile",
+      filePath: path.join(STUBS, MACHINERY_RECONCILER_ONLY[tail]),
+    };
+  }
+  if (tail && IS_FABRIC && MACHINERY_FABRIC_ONLY[tail]) {
+    return {
+      type: "sourceFile",
+      filePath: path.join(STUBS, MACHINERY_FABRIC_ONLY[tail]),
+    };
   }
   // Browser-field remap for Node-variant files (same as Tokrah):
   // packages that ship a `.node.js` file declare the browser

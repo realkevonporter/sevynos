@@ -3,6 +3,7 @@
 // Usage:
 //   node build-metro.mjs --src <app-dir> --out <app.js>
 //                        [--toolchain <dir>] [--vendor <dir>]
+//                        [--renderer <reconciler|fabric>]
 // NOTE: use stock `metro`, not @expo/metro — the Expo config's
 // transform worker emits packed source maps that only the @expo/metro
 // serializer understands (stock Metro throws on them); user apps use
@@ -62,6 +63,14 @@ for (const [label, p] of [
 process.env.SEVYN_APP_SRC = srcAbs;
 process.env.SEVYN_TOOLCHAIN = toolchain;
 if (vendor) process.env.SEVYN_RN_VENDOR = resolve(vendor);
+// B1b: the renderer (reconciler default, fabric opt-in). metro.config.js
+// reads it to decide whether the real RendererProxy / ReactFabric /
+// component implementations are bundled (fabric) or the v2-reconciler
+// adapters + stub renderer proxy are substituted (reconciler).
+const renderer = getArg("--renderer", process.env.SEVYN_RENDERER || "reconciler");
+if (renderer !== "reconciler" && renderer !== "fabric")
+  fail(`--renderer must be reconciler or fabric (got '${renderer}')`);
+process.env.SEVYN_RENDERER = renderer;
 
 const requireToolchain = createRequire(join(toolchain, "package.json"));
 let Metro;

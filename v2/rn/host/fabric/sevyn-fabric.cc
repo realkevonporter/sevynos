@@ -1,0 +1,202 @@
+// SevynOS v2 B1b — Fabric runtime bootstrap (see sevyn-fabric.h).
+//
+// One app = one FabricRuntime = one sevyn-rn-host process. The
+// bootstrap, in order:
+//   1. ContextContainer + the SevynOS TextLayoutManager (registered
+//      under "TextLayoutManager"; the Paragraph descriptor reads it
+//      from the container — if it is absent the Paragraph falls back
+//      to a stub that measures 0).
+//   2. RuntimeExecutor (immediate-invoke: all Fabric work happens on
+//      the host's JS thread) + RuntimeScheduler + its JS binding
+//      (UIManagerBinding's completeRoot calls
+//      RuntimeSchedulerBinding::getBinding, so it must be installed
+//      before the bundle runs; the Scheduler reads the scheduler
+//      from the ContextContainer under RuntimeSchedulerKey, so it
+//      goes in before the Scheduler is created).
+//   3. SchedulerToolbox (component registry factory, runtime
+//      executor, event-beat factory) + Scheduler + UIManagerBinding
+//      (installs global.nativeFabricUIManager, which the JS Fabric
+//      renderer calls through).
+//   4. The single root surface (SurfaceId 1, one surface, one root),
+//      constrained to the surface size, LTR, then registered +
+//      started (start() calls UIManager::startSurface, which creates
+//      the root ShadowTree; the bundle's runApplication renders into
+//      it).
+#include "sevyn-fabric.h"
+
+#include <jsi/jsi.h>
+#include <react/renderer/componentregistry/ComponentDescriptorProvider.h>
+#include <react/renderer/componentregistry/ComponentDescriptorProviderRegistry.h>
+#include <react/renderer/componentregistry/ComponentDescriptorRegistry.h>
+#include <react/renderer/components/image/ImageComponentDescriptor.h>
+#include <react/renderer/components/modal/ModalHostViewComponentDescriptor.h>
+#include <react/renderer/components/root/RootComponentDescriptor.h>
+#include <react/renderer/components/safeareaview/SafeAreaViewComponentDescriptor.h>
+#include <react/renderer/components/scrollview/ScrollViewComponentDescriptor.h>
+#include <react/renderer/components/text/ParagraphComponentDescriptor.h>
+#include <react/renderer/components/text/RawTextComponentDescriptor.h>
+#include <react/renderer/components/text/TextComponentDescriptor.h>
+#include <react/renderer/components/view/ViewComponentDescriptor.h>
+#include <react/renderer/core/EventDispatcher.h>
+#include <react/renderer/runtimescheduler/RuntimeScheduler.h>
+#include <react/renderer/runtimescheduler/RuntimeSchedulerBinding.h>
+#include <react/renderer/scheduler/Scheduler.h>
+#include <react/renderer/scheduler/SchedulerToolbox.h>
+#include <react/renderer/scheduler/SurfaceHandler.h>
+#include <react/renderer/uimanager/UIManagerBinding.h>
+#include <react/utils/ContextContainer.h>
+
+#include "common.h"
+#include "sevyn-event-beat.h"
+#include "sevyn-scheduler-delegate.h"
+#include "sevyn-text-layout-manager.h"
+
+namespace sevyn::fabric {
+
+namespace {
+
+// The component registry factory: Meta's ConcreteComponentDescriptors,
+// as-is (DESIGN.md §1.4). TextInput is DELIBERATELY absent: RN 0.88.1
+// has no cross-platform TextInput descriptor (only AndroidTextInput
+// and iOS TextInput exist) — a SevynOS TextInput descriptor (or a
+// platform-variant decision) is owed. The hello-world bundle does not
+// use TextInput, so the gate is unaffected. Recorded in the PR.
+facebook::react::ComponentDescriptorRegistry::Shared makeRegistry(
+    const facebook::react::EventDispatcher::Weak& eventDispatcher,
+    const std::shared_ptr<const facebook::react::ContextContainer>& contextContainer) {
+  using namespace facebook::react;
+  ComponentDescriptorProviderRegistry providerRegistry;
+  providerRegistry.add(concreteComponentDescriptorProvider<RootComponentDescriptor>());
+  providerRegistry.add(concreteComponentDescriptorProvider<ViewComponentDescriptor>());
+  providerRegistry.add(concreteComponentDescriptorProvider<ScrollViewComponentDescriptor>());
+  providerRegistry.add(concreteComponentDescriptorProvider<ParagraphComponentDescriptor>());
+  providerRegistry.add(concreteComponentDescriptorProvider<TextComponentDescriptor>());
+  providerRegistry.add(concreteComponentDescriptorProvider<RawTextComponentDescriptor>());
+  providerRegistry.add(concreteComponentDescriptorProvider<ImageComponentDescriptor>());
+  providerRegistry.add(concreteComponentDescriptorProvider<ModalHostViewComponentDescriptor>());
+  providerRegistry.add(concreteComponentDescriptorProvider<SafeAreaViewComponentDescriptor>());
+  ComponentDescriptorParameters parameters{
+      .eventDispatcher = eventDispatcher,
+      .contextContainer = contextContainer,
+      .flavor = nullptr,
+  };
+  return providerRegistry.createComponentDescriptorRegistry(parameters);
+}
+
+} // namespace
+
+struct FabricRuntime::Impl {
+  // Destruction order is reverse declaration. The Scheduler must die
+  // before the RuntimeScheduler (the EventBeat holds a reference to
+  // it), and the SurfaceHandler must die before the Scheduler (it
+  // holds the UIManager link). The jsi runtime outlives all of these
+  // — the host destroys the FabricRuntime before the runtime.
+  std::shared_ptr<const facebook::react::ContextContainer> contextContainer;
+  std::shared_ptr<facebook::react::RuntimeScheduler> runtimeScheduler;
+  std::shared_ptr<facebook::react::RuntimeSchedulerBinding> runtimeSchedulerBinding;
+  std::shared_ptr<SevynTextLayoutManager> textLayoutManager;
+  std::unique_ptr<SevynSchedulerDelegate> delegate;
+  std::unique_ptr<facebook::react::Scheduler> scheduler;
+  std::unique_ptr<facebook::react::SurfaceHandler> surfaceHandler;
+  // The beat the Scheduler created via the toolbox factory (owned by
+  // the Scheduler; a non-owning pointer, valid while the Scheduler
+  // lives).
+  SevynEventBeat* eventBeat = nullptr;
+  bool surfaceRegistered = false;
+  bool surfaceStarted = false;
+  int width = 0;
+  int height = 0;
+  std::string moduleName;
+};
+
+FabricRuntime::FabricRuntime(
+    facebook::jsi::Runtime& runtime, int width, int height, const std::string& moduleName)
+    : impl_(std::make_unique<Impl>()) {
+  using namespace facebook::react;
+  impl_->width = width;
+  impl_->height = height;
+  impl_->moduleName = moduleName;
+
+  // 1. ContextContainer + TextLayoutManager.
+  impl_->contextContainer = std::make_shared<const ContextContainer>();
+  impl_->textLayoutManager = std::make_shared<SevynTextLayoutManager>(impl_->contextContainer);
+  impl_->contextContainer->insert(
+      "TextLayoutManager",
+      std::shared_ptr<const TextLayoutManager>(impl_->textLayoutManager));
+
+  // 2. RuntimeExecutor + RuntimeScheduler + its JS binding. The
+  // executor is immediate-invoke: all Fabric work happens on the
+  // host's JS thread (the host runs JS on its own thread), so there
+  // is no queue and no cross-thread hop.
+  RuntimeExecutor runtimeExecutor = [&runtime](std::function<void(facebook::jsi::Runtime&)>&& callback) {
+    callback(runtime);
+  };
+  impl_->runtimeScheduler = std::make_shared<RuntimeScheduler>(runtimeExecutor);
+  impl_->contextContainer->insert(
+      RuntimeSchedulerKey, std::weak_ptr<RuntimeScheduler>(impl->runtimeScheduler));
+  impl_->runtimeSchedulerBinding =
+      RuntimeSchedulerBinding::createAndInstallIfNeeded(runtime, impl->runtimeScheduler);
+
+  // 3. SchedulerToolbox + Scheduler + UIManagerBinding.
+  SchedulerToolbox toolbox;
+  toolbox.contextContainer = impl->contextContainer;
+  toolbox.componentRegistryFactory = &makeRegistry;
+  toolbox.runtimeExecutor = runtimeExecutor;
+  toolbox.eventBeatFactory = [impl = impl_.get()](std::shared_ptr<EventBeat::OwnerBox> ownerBox) {
+    auto beat = std::make_unique<SevynEventBeat>(std::move(ownerBox), *impl->runtimeScheduler);
+    impl->eventBeat = beat.get();
+    return beat;
+  };
+  // commitHooks: empty. animationChoreographer: null
+  // (useSharedAnimatedBackend() defaults false, so it is never used).
+  impl_->delegate = std::make_unique<SevynSchedulerDelegate>();
+  impl_->scheduler = std::make_unique<Scheduler>(toolbox, nullptr, impl_->delegate.get());
+  UIManagerBinding::createAndInstallIfNeeded(runtime, impl_->scheduler->getUIManager());
+
+  // 4. The single root surface (SurfaceId 1), constrained to the
+  // surface size, LTR, then registered + started.
+  impl_->surfaceHandler = std::make_unique<SurfaceHandler>(moduleName, 1);
+  LayoutConstraints constraints;
+  constraints.minimumSize = Size{.width = 0, .height = 0};
+  constraints.maximumSize = Size{.width = (Float)width, .height = (Float)height};
+  constraints.layoutDirection = LayoutDirection::LeftToRight;
+  LayoutContext layoutContext;
+  layoutContext.pointScaleFactor = 1.0;
+  impl_->surfaceHandler->constraintLayout(constraints, layoutContext);
+  impl_->scheduler->registerSurface(*impl_->surfaceHandler);
+  impl_->surfaceRegistered = true;
+  impl_->surfaceHandler->start();
+  impl_->surfaceStarted = true;
+
+  logLine("SEVYN_FABRIC_BOOTSTRAP surface=1 module=%s size=%dx%d", moduleName.c_str(), width,
+          height);
+}
+
+FabricRuntime::~FabricRuntime() {
+  if (!impl_)
+    return;
+  // The SurfaceHandler's destructor asserts Unregistered, so stop +
+  // unregister before the members are destroyed (the bools guard a
+  // constructor that threw partway — a surface that never started is
+  // never stopped, one that never registered is never unregistered).
+  if (impl_->surfaceStarted && impl_->surfaceHandler) {
+    impl_->surfaceHandler->stop();
+    impl_->surfaceStarted = false;
+  }
+  if (impl_->surfaceRegistered && impl_->scheduler && impl_->surfaceHandler) {
+    impl_->scheduler->unregisterSurface(*impl_->surfaceHandler);
+    impl_->surfaceRegistered = false;
+  }
+}
+
+void FabricRuntime::induceBeat() {
+  if (impl_ && impl_->eventBeat != nullptr)
+    impl_->eventBeat->induceBeat();
+}
+
+std::unique_ptr<FabricRuntime> createFabricRuntime(
+    facebook::jsi::Runtime& runtime, int width, int height, const std::string& moduleName) {
+  return std::make_unique<FabricRuntime>(runtime, width, height, moduleName);
+}
+
+} // namespace sevyn::fabric

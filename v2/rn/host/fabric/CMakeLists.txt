@@ -565,3 +565,26 @@ target_link_libraries(fabric PUBLIC
   boost
   fast_float
 )
+
+# --- SevynOS platform layer (B1b) -------------------------------------------
+# The Fabric bootstrap + SchedulerDelegate + TextLayoutManager +
+# EventBeat (v2/rn/host/fabric/sevyn-*.cc). A STATIC target so its
+# objects land in a libsevyn_fabric.a, which build-fabric.sh's glob
+# merges into libfabric.a alongside the `fabric` target's archive.
+# It links `fabric` (inheriting all Fabric include dirs + C++20) and
+# the host dir (for painter.h / common.h — the TextLayoutManager
+# re-expresses the painter's FreeType measurement, and the delegate
+# logs through logLine). build-fabric.sh builds this target alongside
+# `fabric`, so its libsevyn_fabric.a is picked up by the merge glob
+# and lands in libfabric.a. The host itself never includes a Fabric
+# header: sevyn-rn-host.cc includes only the pimpl sevyn-fabric.h
+# (no Fabric includes, no C++20), so build-host.sh stays C++17.
+add_library(sevyn_fabric STATIC
+  sevyn-fabric.cc
+  sevyn-scheduler-delegate.cc
+  sevyn-text-layout-manager.cc
+  sevyn-event-beat.cc
+)
+target_link_libraries(sevyn_fabric PUBLIC fabric)
+target_include_directories(sevyn_fabric PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
+target_compile_reactnative_options(sevyn_fabric PRIVATE)

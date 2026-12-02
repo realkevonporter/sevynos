@@ -501,6 +501,7 @@ if (!HERMESC) {
   skip("full build: SafeAreaView + Button + stub set", "no hermesc found");
   skip("full build: assets passthrough", "no hermesc found");
   skip("full build: tic-tac-toe app via Metro (real react-native)", "no hermesc found");
+  skip("full build: fabric hello via Metro (--renderer fabric)", "no hermesc found");
 } else {
   console.log("hermesc: " + HERMESC);
   check("full build: hello app", () => {
@@ -585,6 +586,60 @@ if (!HERMESC) {
     ]) {
       assert.ok(js.includes(name), "real-RN marker in Metro bundle: " + name);
     }
+  });
+  // B1b: the Fabric hello-world, built with --bundler metro
+  // --renderer fabric. The output manifest names renderer "fabric"
+  // (the opt-in field), and the Metro JS contains the REAL Fabric
+  // renderer — global.nativeFabricUIManager (the real
+  // FabricUIManager.js) — not the W4 stub renderer proxy. The stub
+  // path is unchanged: a reconciler Metro bundle still substitutes
+  // the adapters + stub (see the test above).
+  check("full build: fabric hello via Metro (--renderer fabric)", () => {
+    const metro = ensureMetroToolchain();
+    const dir = copySrc("rn-fabric-hello");
+    const out = path.join(TMP, "rn-fabric-hello.sevyn");
+    const r = runBuild(
+      dir,
+      ["--out", out, "--bundler", "metro", "--renderer", "fabric"],
+      metro.toolchain,
+      metro.env,
+    );
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(
+      r.stdout,
+      /built .*rn-fabric-hello\\.sevyn \\(rn-fabric-hello 1\\.0\\.0\\)/,
+    );
+    const manifest = assertBundle(out, "rn-fabric-hello", "1.0.0", []);
+    assert.equal(manifest.renderer, "fabric", "output manifest names renderer fabric");
+    const jsOut = path.join(TMP, "rn-fabric-hello.js");
+    const m = spawnSync(
+      process.execPath,
+      [
+        path.join(metro.toolchain, "build-metro.mjs"),
+        "--src",
+        dir,
+        "--out",
+        jsOut,
+        "--toolchain",
+        metro.toolchain,
+        "--renderer",
+        "fabric",
+      ],
+      { encoding: "utf8", timeout: 180000, env: metro.env },
+    );
+    assert.equal(m.status, 0, m.stderr);
+    const js = fs.readFileSync(jsOut, "utf8");
+    assert.ok(
+      js.includes("nativeFabricUIManager"),
+      "real FabricUIManager in fabric Metro bundle",
+    );
+    // The reconciler adapters must NOT be in a fabric bundle (they
+    // produce v2-reconciler string types the Fabric host config
+    // cannot use).
+    assert.ok(
+      !js.includes("Libraries/Components/View/View.js"),
+      "no View adapter path in fabric Metro bundle",
+    );
   });
   check("full build: assets passthrough", () => {
     const dir = writeSrc("hello-assets", HELLO_MANIFEST, HELLO_ENTRY, {

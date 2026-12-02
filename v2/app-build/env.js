@@ -31,6 +31,13 @@
   const hasSevyn =
     typeof Sevyn !== "undefined" && Sevyn && typeof Sevyn.exec === "function";
 
+  // B1b: SevynOS IS bridgeless — there is no BatchedBridge, no
+  // native-module queue. The real ReactFabric skips its
+  // BatchedBridge.registerCallableModule call when this is true, and
+  // setUpBatchedBridge skips JSTimers. Set unconditionally: the
+  // reconciler stub never consults it, so it is harmless there.
+  globalThis.RN$Bridgeless = true;
+
   // The Expo native runtime installs `globalThis.expo` (modules
   // registry + the native EventEmitter base class). expo-modules-core
   // reads it at load (`globalThis.expo.EventEmitter`). On the SevynOS

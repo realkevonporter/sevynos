@@ -1,0 +1,90 @@
+// SevynOS v2 B1b — Fabric runtime bootstrap (public API for sevyn-rn-host.cc).
+//
+// This header is the ONLY Fabric-facing header the host includes. It is a
+// pimpl: it declares no Fabric type, includes no Fabric header, and uses
+// only standard types — so sevyn-rn-host.cc compiles without any Fabric
+// include dir and without C++20 (the Fabric headers need both; the
+// fabric/*.cc sources are built by the Fabric CMake target, which has
+// them). The implementation lives in sevyn-fabric.cc.
+//
+// WEAK LINK (read before changing): the bootstrap + the runtime's
+// methods are declared __attribute__((weak)). The strong definitions
+// live in libfabric.a (the `sevyn_fabric` CMake target, merged into
+// libfabric.a by build-fabric.sh). build-host.sh links libfabric.a, so
+// a host built by it gets the strong definitions. The 12 inline
+// host-compile blocks in v2/image/ do NOT link libfabric.a (and do not
+// build fabric) — for those builds the weak symbols resolve to null and
+// the host fails loudly if a fabric bundle is requested ("fabric runtime
+// not linked into this host build"). B1c wires the m9 inline block to
+// link libfabric.a when the m9 Fabric check lands. Do NOT call a
+// FabricRuntime method without first proving createFabricRuntime is
+// non-null: a FabricRuntime only ever exists when the library was
+// linked, so its methods are only ever invoked on a real object.
+// Destroying a null unique_ptr<FabricRuntime> is safe (delete nullptr
+// short-circuits before the weak destructor is invoked).
+#pragma once
+
+#include <memory>
+#include <string>
+
+// Forward-declare the Hermes JSI runtime. This MUST live in
+// `facebook::jsi`, not a top-level `jsi`: the real type is
+// `facebook::jsi::Runtime`, and sevyn-rn-host.cc has `using namespace
+// facebook;` — a top-level `namespace jsi` makes unqualified
+// `jsi::...` ambiguous between `::jsi` and `facebook::jsi`, and the
+// header would then declare createFabricRuntime taking a different
+// type than the host passes (host-compile error: "reference to 'jsi'
+// is ambiguous", sevyn-rn-host.cc:70).
+namespace facebook::jsi {
+class Runtime;
+} // namespace facebook::jsi
+
+namespace sevyn::fabric {
+
+// Owns one Fabric runtime: the Scheduler (+ its UIManager), the
+// SurfaceHandler for the single root surface, the RuntimeScheduler, the
+// ContextContainer (with the SevynOS TextLayoutManager registered), the
+// SchedulerDelegate, and the EventBeat. One app = one FabricRuntime =
+// one sevyn-rn-host process. Lives for the app's lifetime; destroy it
+// before the Hermes runtime (the Scheduler holds a RuntimeExecutor
+// that calls into the runtime).
+class FabricRuntime {
+ public:
+  // Constructs + starts the runtime (ContextContainer, RuntimeScheduler,
+  // Scheduler, UIManagerBinding, the single root surface). Must be
+  // called on the JS thread, before the bundle is evaluated. The
+  // constructor is NOT weak — the host never calls it directly, only
+  // via createFabricRuntime (which is weak and null-checked).
+  FabricRuntime(facebook::jsi::Runtime& runtime, int width, int height, const std::string& moduleName);
+  __attribute__((weak)) ~FabricRuntime();
+
+  FabricRuntime(const FabricRuntime&) = delete;
+  FabricRuntime& operator=(const FabricRuntime&) = delete;
+  FabricRuntime(FabricRuntime&&) = delete;
+  FabricRuntime& operator=(FabricRuntime&&) = delete;
+
+  // Induce one event beat (flush any queued Fabric events). Called by
+  // the host's main loop each tick; a no-op when no beat was requested.
+  __attribute__((weak)) void induceBeat();
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+// Create + start the Fabric runtime for one surface, and install the
+// UIManagerBinding + RuntimeSchedulerBinding into the Hermes runtime.
+// Must be called on the JS thread, before the bundle is evaluated (the
+// bundle's runApplication renders into the surface this starts).
+// `moduleName` is the component name the entry registers with
+// AppRegistry (the app's manifest id). `width`/`height` are the surface
+// size in logical pixels. Returns nullptr only when the weak symbol is
+// unresolved (the host was built without libfabric.a) — the caller
+// logs and fails loudly in that case; it never proceeds as reconciler.
+__attribute__((weak)) std::unique_ptr<FabricRuntime> createFabricRuntime(
+    facebook::jsi::Runtime& runtime,
+    int width,
+    int height,
+    const std::string& moduleName);
+
+} // namespace sevyn::fabric
