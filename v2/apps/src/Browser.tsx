@@ -48,6 +48,27 @@
 // v1). Until adoption confirms, the content area shows a
 // placeholder; on failure it shows the failure (not a blank area)
 // and the page stays drivable over CDP.
+//
+// Chrome (macOS Safari look, 2026-12-02): the title bar stays the
+// app colour and the tab strip + toolbar below it are one light
+// Safari toolbar — sunken grey (#F2F2F7), white active tab and
+// white pill address field, no Go button (Return navigates, as in
+// Safari). The geometry the harnesses pin is NOT part of the look
+// and must not move with it:
+//   - title bar 40px, background Sevyn.appColor (#0ea5e9): m5/m9/
+//     m13 find the Browser window by scanning for that colour
+//     (findWindowHeader), so the bar can never go neutral.
+//   - tab strip 36px; "+" is a 28x28 rect in that band
+//     (app-e2e tapPlus); tab close is 20x20 right of the 13px
+//     title (tapTabClose); shortTitle truncates to 18 chars.
+//   - address row 44px, input vertically centred and full-width:
+//     m5 clicks it at header.top + 98 (40 + 36 + 22) and
+//     header.left + 200 — a centred narrow Safari pill would miss.
+//   - status bar 28px keeps the active tab's URL as text
+//     (app-e2e asserts it on mount, when the address field is
+//     still empty).
+// No dark-mode chrome yet: apps are light-only today and no mode
+// signal reaches them — a dark Safari toolbar waits on that.
 
 import * as React from "react";
 import { View, Text, Image, Pressable, TextInput } from "./host";
@@ -347,13 +368,16 @@ export function Browser(): React.ReactElement {
       style={{
         flex: 1,
         flexDirection: "column",
-        backgroundColor: "#f0f9ff",
+        backgroundColor: tokens.color.light.elevated,
       }}
     >
       <View
         style={{
           flexDirection: "row",
           height: tokens.window.titleBarHeight,
+          // App colour — pinned: m5/m9/m13 find this window by
+          // scanning for #0ea5e9 (see the header comment). Never
+          // restyle this row neutral for the Safari look.
           backgroundColor: color,
           alignItems: "center",
           paddingLeft: 16,
@@ -397,7 +421,7 @@ export function Browser(): React.ReactElement {
         style={{
           flexDirection: "row",
           height: 36,
-          backgroundColor: "#e0f2fe",
+          backgroundColor: tokens.color.light.sunken,
           alignItems: "center",
           paddingLeft: 8,
           paddingRight: 8,
@@ -410,8 +434,14 @@ export function Browser(): React.ReactElement {
             style={{
               height: 28,
               maxWidth: 150,
-              backgroundColor: t.id === (active && active.id) ? "#ffffff" : "#bae6fd",
-              borderRadius: 6,
+              // Safari tab: the active tab is a white rounded rect
+              // on the grey bar; an inactive tab is the bar itself
+              // (same fill as the strip, so it reads transparent).
+              backgroundColor:
+                t.id === (active && active.id)
+                  ? tokens.color.light.elevated
+                  : tokens.color.light.sunken,
+              borderRadius: 8,
               flexDirection: "row",
               alignItems: "center",
               paddingLeft: 8,
@@ -419,7 +449,17 @@ export function Browser(): React.ReactElement {
               marginRight: 6,
             }}
           >
-            <Text style={{ fontSize: 13, color: "#0c4a6e" }}>{shortTitle(t.title)}</Text>
+            <Text
+              style={{
+                fontSize: 13,
+                color:
+                  t.id === (active && active.id)
+                    ? tokens.color.light.textPrimary
+                    : tokens.color.light.textSecondary,
+              }}
+            >
+              {shortTitle(t.title)}
+            </Text>
             <Pressable
               onPress={() => closeTab(t)}
               style={{
@@ -430,7 +470,18 @@ export function Browser(): React.ReactElement {
                 marginLeft: 4,
               }}
             >
-              <Image source={symbolPath("close")} style={{ width: 16, height: 16 }} />
+              {/* Text, not the close symbol: the PNG symbols are
+                  white glyphs (see icons/build_icons.py) and would
+                  vanish on this light chrome. */}
+              <Text
+                style={{
+                  fontSize: 14,
+                  color: tokens.color.light.textSecondary,
+                  textAlign: "center",
+                }}
+              >
+                ×
+              </Text>
             </Pressable>
           </Pressable>
         ))}
@@ -440,12 +491,22 @@ export function Browser(): React.ReactElement {
             width: 28,
             height: 28,
             borderRadius: 6,
-            backgroundColor: "#bae6fd",
+            backgroundColor: tokens.color.light.sunken,
             justifyContent: "center",
             alignItems: "center",
           }}
         >
-          <Image source={symbolPath("plus")} style={{ width: 16, height: 16 }} />
+          {/* Text, not the plus symbol — same white-glyph reason
+              as the tab close above. */}
+          <Text
+            style={{
+              fontSize: 20,
+              color: tokens.color.light.textSecondary,
+              textAlign: "center",
+            }}
+          >
+            +
+          </Text>
         </Pressable>
       </View>
       <View
@@ -455,7 +516,10 @@ export function Browser(): React.ReactElement {
           alignItems: "center",
           paddingLeft: 8,
           paddingRight: 8,
-          backgroundColor: "#ffffff",
+          // One continuous Safari toolbar with the tab strip above:
+          // grey surface, white field. No Go button — Safari has
+          // none; Return navigates (onSubmitEditing).
+          backgroundColor: tokens.color.light.sunken,
         }}
       >
         <TextInput
@@ -467,26 +531,13 @@ export function Browser(): React.ReactElement {
           style={{
             flex: 1,
             height: 30,
-            backgroundColor: "#f1f5f9",
+            backgroundColor: tokens.color.light.elevated,
+            borderRadius: 8,
             fontSize: 14,
-            color: "#0f172a",
-            paddingLeft: 8,
+            color: tokens.color.light.textPrimary,
+            paddingLeft: 12,
           }}
         />
-        <Pressable
-          onPress={go}
-          style={{
-            width: 52,
-            height: 30,
-            borderRadius: 6,
-            backgroundColor: color,
-            justifyContent: "center",
-            alignItems: "center",
-            marginLeft: 8,
-          }}
-        >
-          <Text style={{ fontSize: 14, fontWeight: "bold", color: "#ffffff" }}>Go</Text>
-        </Pressable>
       </View>
       <View
         style={{
@@ -513,7 +564,7 @@ export function Browser(): React.ReactElement {
           <Text
             style={{
               fontSize: 15,
-              color: "#0f172a",
+              color: tokens.color.light.textPrimary,
               paddingLeft: 16,
               paddingRight: 16,
               paddingTop: 16,
@@ -533,7 +584,7 @@ export function Browser(): React.ReactElement {
           <Text
             style={{
               fontSize: 14,
-              color: "#dc2626",
+              color: tokens.color.danger.light,
               marginTop: 8,
               paddingLeft: 16,
               paddingRight: 16,

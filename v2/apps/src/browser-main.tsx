@@ -3,10 +3,13 @@
 
 import * as React from "react";
 import { render } from "../../rn/renderer/sevyn-renderer";
+import { tokens } from "../../rn/renderer/tokens";
 import { Browser } from "./Browser";
 
 render(React.createElement(Browser), {
   width: Sevyn.width || 800,
   height: Sevyn.height || 500,
-  backgroundColor: "#f0f9ff",
+  // Matches the Browser root (Safari chrome, light) — the old sky
+  // #f0f9ff showed through around the app before its first paint.
+  backgroundColor: tokens.color.light.elevated,
 });
