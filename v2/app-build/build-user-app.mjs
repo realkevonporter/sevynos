@@ -132,11 +132,12 @@ function validateManifest(raw) {
     "glyph",
     "permissions",
     "singleInstance",
+    "renderer",
   ]);
   for (const k of Object.keys(m)) {
     if (!allowed.has(k))
       fail(
-        `manifest.json: unknown field '${k}' (allowed: id, name, version, color, glyph, permissions, singleInstance)`,
+        `manifest.json: unknown field '${k}' (allowed: id, name, version, color, glyph, permissions, singleInstance, renderer)`,
       );
   }
   if (m.system === true || m.protected === true)
@@ -169,6 +170,12 @@ function validateManifest(raw) {
   }
   if (m.singleInstance !== undefined && typeof m.singleInstance !== "boolean")
     fail("manifest.json: singleInstance must be a boolean");
+  // B1b: the renderer field (reconciler default, fabric opt-in). The
+  // host reads it at launch; the loader validates it on install.
+  if (m.renderer !== undefined && m.renderer !== "reconciler" && m.renderer !== "fabric")
+    fail(
+      `manifest.json: renderer must be 'reconciler' or 'fabric' (got '${m.renderer}')`,
+    );
   return {
     id: m.id,
     name: m.name,
@@ -177,6 +184,7 @@ function validateManifest(raw) {
     glyph: m.glyph,
     permissions: m.permissions || [],
     singleInstance: m.singleInstance !== undefined ? m.singleInstance : true,
+    renderer: m.renderer !== undefined ? m.renderer : "reconciler",
   };
 }
 
@@ -322,6 +330,22 @@ const bundler = getArg("--bundler", process.env.SEVYN_BUNDLER || "esbuild");
 if (bundler !== "esbuild" && bundler !== "metro")
   fail(`--bundler must be esbuild or metro (got '${bundler}')`);
 
+// B1b: the renderer flag (reconciler default, fabric opt-in). The
+// flag (or SEVYN_RENDERER) overrides the manifest's renderer field;
+// the resolved renderer is written into the output manifest (only
+// when fabric — reconciler bundles omit the field, the default) and
+// passed to Metro so it bundles the real renderer for fabric apps.
+// Never flipped in B1: the flag exists so a fabric bundle can be
+// built and probed; the reconciler stays the default everywhere.
+const renderer = getArg(
+  "--renderer",
+  process.env.SEVYN_RENDERER || manifest.renderer || "reconciler",
+);
+if (renderer !== "reconciler" && renderer !== "fabric")
+  fail(`--renderer must be reconciler or fabric (got '${renderer}')`);
+if (renderer === "fabric" && bundler !== "metro")
+  fail("--renderer fabric requires --bundler metro (Fabric runs the real react-native)");
+
 const tmpDir = mkdtempSync(join(tmpdir(), "sevyn-app-build-"));
 const jsOut = join(tmpDir, "app.js");
 const hbcOut = join(tmpDir, "app.hbc");
@@ -392,6 +416,8 @@ if (bundler === "metro") {
       jsOut,
       "--toolchain",
       toolchain,
+      "--renderer",
+      renderer,
     ],
     { stdio: "inherit" },
   );
@@ -481,6 +507,9 @@ const outManifest = {
   singleInstance: manifest.singleInstance,
   permissions: manifest.permissions,
   bundleHash,
+  // B1b: the renderer field is written only when fabric (opt-in);
+  // reconciler bundles omit it — the field's absence IS the default.
+  ...(renderer === "fabric" ? { renderer: "fabric" } : {}),
 };
 const entries = [
   {

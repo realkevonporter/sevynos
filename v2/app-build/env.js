@@ -31,6 +31,35 @@
   const hasSevyn =
     typeof Sevyn !== "undefined" && Sevyn && typeof Sevyn.exec === "function";
 
+  // B1b: SevynOS IS bridgeless — there is no BatchedBridge, no
+  // native-module queue. The real ReactFabric skips its
+  // BatchedBridge.registerCallableModule call when this is true, and
+  // setUpBatchedBridge skips JSTimers.
+  globalThis.RN$Bridgeless = true;
+
+  // B1b: the bridgeless contract — the real registerCallableModule
+  // calls global.RN$registerCallableModule whenever RN$Bridgeless
+  // is true, and AppRegistry calls it at load, so EVERY Metro
+  // bundle needs the global to exist. The Fabric runtime installs
+  // a native one before the bundle evaluates; this fallback only
+  // applies when no native one exists (reconciler bundles), and
+  // stores the factories in a JS-side registry. Nothing invokes
+  // them yet (write-only in B1b, mirroring the Fabric map) — the
+  // entry calls runApplication itself. Without this, a reconciler
+  // Metro bundle throws "undefined is not a function" at
+  // AppRegistry load and never mounts (m9 Metro Tic Tac Toe).
+  if (typeof globalThis.RN$registerCallableModule !== "function") {
+    const sevynCallableModules = {};
+    globalThis.RN$registerCallableModule = (name, factory) => {
+      if (typeof name !== "string" || typeof factory !== "function") {
+        throw new Error(
+          "registerCallableModule requires a string name and a function factory",
+        );
+      }
+      sevynCallableModules[name] = factory;
+    };
+  }
+
   // The Expo native runtime installs `globalThis.expo` (modules
   // registry + the native EventEmitter base class). expo-modules-core
   // reads it at load (`globalThis.expo.EventEmitter`). On the SevynOS

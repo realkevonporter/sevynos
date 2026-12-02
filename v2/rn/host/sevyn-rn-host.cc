@@ -50,6 +50,7 @@
 #include "audiod-client.h"
 #include "common.h"
 #include "compositor-bridge.h"
+#include "fabric/sevyn-fabric.h"
 #include "painter.h"
 #include "runtime-control.h"
 #include "status.h"
@@ -325,7 +326,8 @@ class RnHost {
          std::string appName, std::string appColor, std::string appGlyph,
          std::set<std::string> permissions, bool headless = false,
          int headlessSeconds = 0, std::string headlessOut = "",
-         std::string headlessInput = "", std::string openFile = "")
+         std::string headlessInput = "", std::string openFile = "",
+         std::string rendererOverride = "")
       : width_(width),
         height_(height),
         bundle_(std::move(bundle)),
@@ -338,7 +340,8 @@ class RnHost {
         headlessSeconds_(headlessSeconds),
         headlessOut_(std::move(headlessOut)),
         headlessInput_(std::move(headlessInput)),
-        openFile_(std::move(openFile)) {}
+        openFile_(std::move(openFile)),
+        rendererOverride_(std::move(rendererOverride)) {}
 
   // Stop the subscriber threads FIRST, while every member their
   // handlers touch (statusMutex_/statusQueue_/statusSnapshot_,
@@ -363,6 +366,12 @@ class RnHost {
     // runs a clean teardown; SIGTERM kills never reach this code).
     yoga_.reset();
     wayland_.reset();
+    // The Fabric runtime holds a RuntimeExecutor into the Hermes
+    // runtime; destroy it first too (it is a later member than
+    // runtime_, so implicit destruction already does this — the
+    // explicit reset is for the same reason as above: be explicit
+    // about the order the teardown depends on).
+    fabric_.reset();
   }
 
   int run();
@@ -412,6 +421,16 @@ class RnHost {
   void logHeadlessOps(const std::vector<DrawOp>& ops);
   void loadHeadlessInput();
   void fireDueHeadlessInput();
+  // B1b (Fabric dispatch): read the bundle's renderer — the
+  // --renderer flag (when given) overrides the manifest.json
+  // `renderer` field in the bundle's dir; absent / unreadable /
+  // invalid reads as "reconciler" (the default — a bundle that does
+  // not name a renderer runs the reconciler, exactly as today). The
+  // manifest is read with a minimal string scan (no JSON parser in
+  // the host). induceFabricBeat forwards one beat to the Fabric
+  // runtime (a no-op when there is none); called each main-loop tick.
+  std::string readRenderer() const;
+  void induceFabricBeat();
   bool hasPermission(const std::string& name) const {
     // The shell is trusted: it always has every permission. An app
     // has only what its manifest granted (passed on the command line
@@ -444,6 +463,10 @@ class RnHost {
   int headlessSeconds_ = 0;
   std::string headlessOut_;
   std::string headlessInput_;
+  // --renderer <reconciler|fabric> override (empty = read the
+  // manifest). For testing / the headless probe; appd never passes it
+  // (the manifest is the source of truth at launch).
+  std::string rendererOverride_;
   // One timed input event from the headless input file. Events are
   // separated by ';' (the file is written through the Terminal's
   // single-line input, so it is one line):
@@ -499,6 +522,11 @@ class RnHost {
   // threads that run the calls.
   AudiodClient audiod_;
   std::unique_ptr<jsi::Runtime> runtime_;
+  // The Fabric runtime (B1b), for fabric-marked bundles. Declared
+  // after runtime_ so it is destroyed BEFORE the runtime (the
+  // Scheduler holds a RuntimeExecutor that calls into it). Null for
+  // reconciler bundles (the default) and for the shell.
+  std::unique_ptr<sevyn::fabric::FabricRuntime> fabric_;
   std::unordered_map<std::string, std::string> statusSnapshot_;
   std::mutex statusMutex_;
   std::queue<std::pair<std::string, std::string>> statusQueue_;
@@ -2388,6 +2416,51 @@ void RnHost::fireDueHeadlessInput() {
   }
 }
 
+std::string RnHost::readRenderer() const {
+  if (!rendererOverride_.empty()) {
+    if (rendererOverride_ == "reconciler" || rendererOverride_ == "fabric")
+      return rendererOverride_;
+    logLine("HOST --renderer %s is not reconciler|fabric, ignoring",
+            rendererOverride_.c_str());
+  }
+  // The manifest sits alongside app.hbc in the bundle's dir (the
+  // loader extracts the whole bundle tree into the app dir). A minimal
+  // string scan: find `"renderer"` then the quoted value after it.
+  // Anything absent / unreadable / invalid reads as the default.
+  std::string dir = bundle_;
+  size_t slash = dir.find_last_of('/');
+  std::string manifestPath =
+      (slash == std::string::npos) ? "manifest.json" : dir.substr(0, slash + 1) + "manifest.json";
+  std::ifstream in(manifestPath);
+  if (!in)
+    return "reconciler";
+  std::stringstream ss;
+  ss << in.rdbuf();
+  std::string json = ss.str();
+  size_t key = json.find("\"renderer\"");
+  if (key == std::string::npos)
+    return "reconciler";
+  size_t colon = json.find(':', key + 10);
+  if (colon == std::string::npos)
+    return "reconciler";
+  size_t open = json.find('"', colon + 1);
+  if (open == std::string::npos)
+    return "reconciler";
+  size_t close = json.find('"', open + 1);
+  if (close == std::string::npos)
+    return "reconciler";
+  std::string value = json.substr(open + 1, close - open - 1);
+  if (value == "reconciler" || value == "fabric")
+    return value;
+  logLine("HOST manifest renderer %s is not reconciler|fabric, ignoring", value.c_str());
+  return "reconciler";
+}
+
+void RnHost::induceFabricBeat() {
+  if (fabric_)
+    fabric_->induceBeat();
+}
+
 int RnHost::run() {
   const bool isApp = !appId_.empty();
   if (headless_) {
@@ -2513,6 +2586,39 @@ int RnHost::run() {
   installSevyn(rt);
   installTimers(rt);
 
+  // B1b (Fabric dispatch): a fabric-marked bundle runs the Fabric
+  // runtime (bootstrap + TextLayoutManager + bundle dispatch); a
+  // reconciler bundle (the default — including the shell, which has
+  // no manifest) runs the v2 reconciler exactly as today. The
+  // bootstrap installs UIManagerBinding + RuntimeSchedulerBinding
+  // into the runtime and registers the single root surface, so it
+  // must happen before the bundle is evaluated. The surface itself
+  // starts AFTER the bundle evaluates: starting it invokes the
+  // bundle's runApplication (AppRegistryBinding::startSurface reads
+  // the RN$AppRegistry global, installed only by the bundle), and
+  // starting it first aborts inside Meta's noexcept functions. A null
+  // createFabricRuntime means this host was built without libfabric.a
+  // (an inline image build) — a fabric bundle fails loudly there
+  // instead of silently running as reconciler.
+  if (isApp && readRenderer() == "fabric") {
+#ifdef SEVYN_HAVE_FABRIC
+    // Force the linker to extract sevyn-fabric.cc.o from libfabric.a:
+    // a weak reference alone never triggers archive extraction.
+    sevyn::fabric::fabricLinkAnchor();
+#endif
+    if (!sevyn::fabric::createFabricRuntime) {
+      logLine("HOST fabric bundle requested but this host was built "
+              "without libfabric.a (fabric runtime not linked)");
+      return 1;
+    }
+    try {
+      fabric_ = sevyn::fabric::createFabricRuntime(rt, width_, height_, appId_);
+    } catch (const std::exception& e) {
+      logLine("HOST Fabric bootstrap failed: %s", e.what());
+      return 1;
+    }
+  }
+
   // Load the bundle (Hermes bytecode). A throwing bundle fails here
   // with exit 1: for an app that is the sandbox working — appd reaps
   // it as APP CRASHED and the shell keeps running.
@@ -2536,6 +2642,23 @@ int RnHost::run() {
     logLine("HOST bundle stack: %s", e.getStack().c_str());
     return 1;
   }
+
+  // Fabric surface start: after the bundle evaluates, so the
+  // RN$AppRegistry global exists. This invokes the bundle's
+  // runApplication (the native side owns it — the bundle entry only
+  // registers the component). A failure here is catchable: the
+  // pre-check in FabricRuntime::startSurface throws before entering
+  // Meta's noexcept functions.
+  if (isApp && readRenderer() == "fabric" && fabric_) {
+    try {
+      fabric_->startSurface(rt);
+    } catch (const std::exception& e) {
+      logLine("HOST Fabric surface start failed: %s", e.what());
+      return 1;
+    }
+    logLine("HOST fabric runtime started (SEVYN_FABRIC_BOOTSTRAP) %s", appId_.c_str());
+  }
+
   if (isApp)
     logLine("HOST app running (SEVYNOS_M3_APP_READY) %s", appId_.c_str());
   else
@@ -2575,6 +2698,7 @@ int RnHost::run() {
         fireDueHeadlessInput();
         fireDueTimers(rt);
         rt.drainMicrotasks();
+        induceFabricBeat();
         drainStatusQueue();
         drainAppEventQueue();
         drainExecCompletions(rt);
@@ -2616,6 +2740,7 @@ int RnHost::run() {
     try {
       fireDueTimers(rt);
       rt.drainMicrotasks();
+      induceFabricBeat();
       drainStatusQueue();
       drainAppEventQueue();
       drainExecCompletions(rt);
@@ -2658,6 +2783,7 @@ int main(int argc, char** argv) {
   std::string bundle = kDefaultBundle;
   int width = kDefaultWidth, height = kDefaultHeight;
   std::string appId, appName, appColor, appGlyph, permissionsCsv;
+  std::string renderer;
   bool headless = false;
   int headlessSeconds = 0;
   std::string headlessOut, headlessInput;
@@ -2680,6 +2806,8 @@ int main(int argc, char** argv) {
       appGlyph = argv[++i];
     else if (a == "--permissions" && i + 1 < argc)
       permissionsCsv = argv[++i];
+    else if (a == "--renderer" && i + 1 < argc)
+      renderer = argv[++i];
     else if (a == "--headless")
       headless = true;
     else if (a == "--headless-seconds" && i + 1 < argc)
@@ -2695,7 +2823,8 @@ int main(int argc, char** argv) {
               "usage: sevyn-rn-host [--bundle <path>] [--width <px>] "
               "[--height <px>] [--app <id>] [--name <name>] "
               "[--color <#rrggbb>] [--glyph <letter>] "
-              "[--permissions <csv>] [--headless] "
+              "[--permissions <csv>] [--renderer <reconciler|fabric>] "
+              "[--headless] "
               "[--headless-seconds <n>] [--headless-out <path>] "
               "[--headless-input <path>] [--open <path>]\n");
       return 0;
@@ -2723,6 +2852,6 @@ int main(int argc, char** argv) {
   }
   RnHost host(width, height, bundle, appId, appName, appColor, appGlyph,
               permissions, headless, headlessSeconds, headlessOut,
-              headlessInput, openFile);
+              headlessInput, openFile, renderer);
   return host.run();
 }

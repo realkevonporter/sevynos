@@ -5,6 +5,7 @@
     "@react-native/babel-preset": "0.88.1",
     "@react-native/metro-config": "0.88.1",
     "@react-native/normalize-colors": "0.88.1",
+    "@react-native/virtualized-lists": "0.88.1",
     "anser": "^1.4.9",
     "ansi-regex": "^5.0.0",
     "base64-js": "^1.5.1",
@@ -25,7 +26,7 @@
     "stacktrace-parser": "^0.1.10",
     "whatwg-fetch": "^3.0.0"
   },
-  "description": "SevynOS \u2014 on-device toolchain for building user apps into .sevyn bundles (esbuild + Metro + react + renderer; hermesc is staged separately from the Hermes release). Metro mode bundles against the real react-native 0.88.1 vendored at v2/rn/vendor/react-native-0.88/ (staged on-device under the toolchain's vendor/). The react-native runtime deps below are exactly the packages the vendored JS imports (verified by grep over Libraries/ + index.js); the build-time-only ones from the vendored package.json are deliberately NOT here \u2014 @react-native/codegen, @react-native/community-cli-plugin, @react-native/gradle-plugin, flow-parser, flow-enums-runtime, hermes-compiler (hermesc is staged separately), metro-source-map, semver, tinyglobby, ws, yargs are never imported by the bundled JS, and Metro pulls what it needs transitively.",
+  "description": "SevynOS \u2014 on-device toolchain for building user apps into .sevyn bundles (esbuild + Metro + react + renderer; hermesc is staged separately from the Hermes release). Metro mode bundles against the real react-native 0.88.1 vendored at v2/rn/vendor/react-native-0.88/ (staged on-device under the toolchain's vendor/). The react-native runtime deps below are exactly the packages the vendored JS imports (verified by grep over Libraries/ + index.js) \u2014 including @react-native/virtualized-lists, which the real Modal/FlatList/SectionList/VirtualizedList files import and which the fabric-mode bundle traverses (the reconciler-mode adapters substitute those files, so it was safe to omit before B1b); the build-time-only ones from the vendored package.json are deliberately NOT here \u2014 @react-native/codegen, @react-native/community-cli-plugin, @react-native/gradle-plugin, flow-parser, flow-enums-runtime, hermes-compiler (hermesc is staged separately), metro-source-map, semver, tinyglobby, ws, yargs are never imported by the bundled JS, and Metro pulls what it needs transitively.",
   "name": "@sevynos/app-build",
   "private": true,
   "version": "0.1.0"

@@ -1,0 +1,91 @@
+// SevynOS v2 B1b — TextLayoutManager implementation.
+//
+// Re-expresses the painter's FreeType capability behind Fabric's
+// TextLayoutManager interface (DESIGN.md §1.5): measure an attributed
+// string (text + font size + weight + max width) → line breaks + the
+// measured size, using the painter's measure + a greedy word wrap,
+// with Fabric's TextMeasureCache in front. Lives in the host tree, NOT
+// the vendor tree (vendored sources are never patched, W1 rule).
+//
+// The interface is the cxx platform TextLayoutManager (subclassed) +
+// measureLines (so TextLayoutManagerExtended::supportsLineMeasurement()
+// is true, and ParagraphShadowNode::baseline + onTextLayout work).
+// prepareLayout / measurePreparedLayout are deliberately NOT provided:
+// supportsPreparedTextLayout() is then false at compile time and
+// ParagraphShadowNode::measureContent takes the measure() path.
+// No new font code, no complex text shaping (W3 concern; the
+// reconciler doesn't do it either, so parity not regression).
+//
+// HEADLESS: the host has no Wayland and no Painter in headless mode,
+// so this class owns its OWN measurement Painter (1x1 — memfd + mmap
+// work headless, no Wayland needed; the font faces load from the
+// DejaVu paths). It is never presented; it exists only to measure.
+// The font MUST be present for a real wrap: without a font,
+// measureTextWidth returns 0 for every word, so nothing wraps and the
+// height is one line. (fonts-dejavu-core is installed in the
+// host-compile CI job for exactly this reason.)
+#pragma once
+
+#include <memory>
+#include <string>
+#include <vector>
+
+#include <react/renderer/attributedstring/AttributedStringBox.h>
+#include <react/renderer/attributedstring/ParagraphAttributes.h>
+#include <react/renderer/textlayoutmanager/TextLayoutManager.h>
+#include <react/renderer/textlayoutmanager/TextMeasureCache.h>
+
+#include "painter.h"
+
+namespace sevyn::fabric {
+
+class SevynTextLayoutManager final : public facebook::react::TextLayoutManager {
+ public:
+  explicit SevynTextLayoutManager(
+      const std::shared_ptr<const facebook::react::ContextContainer>& contextContainer);
+  ~SevynTextLayoutManager() override = default;
+
+  SevynTextLayoutManager(const SevynTextLayoutManager&) = delete;
+  SevynTextLayoutManager& operator=(const SevynTextLayoutManager&) = delete;
+
+  // The primary measurement path (ParagraphShadowNode::measureContent).
+  // Cached in the inherited TextMeasureCache.
+  facebook::react::TextMeasurement measure(
+      const facebook::react::AttributedStringBox& attributedStringBox,
+      const facebook::react::ParagraphAttributes& paragraphAttributes,
+      const facebook::react::TextLayoutContext& layoutContext,
+      const facebook::react::LayoutConstraints& layoutConstraints) const override;
+
+  // Line measurements (ParagraphShadowNode::baseline + onTextLayout).
+  // Not cached in B1b (called once per layout, not on the hot path).
+  facebook::react::LinesMeasurements measureLines(
+      const facebook::react::AttributedStringBox& attributedStringBox,
+      const facebook::react::ParagraphAttributes& paragraphAttributes,
+      const facebook::react::Size& size) const;
+
+ private:
+  // One wrapped line: its text, its measured width, its line height,
+  // and the largest font size on it (for the line metrics).
+  struct Line {
+    std::string text;
+    float width = 0;
+    float height = 0;
+    float fontSize = 0;
+  };
+
+  // Greedy word-wrap of the attributed string at maxWidth (<= 0 or
+  // infinite = no wrap), honouring explicit newlines and truncating to
+  // maxLines (0 = unlimited). Words are measured with their own
+  // fragment's font (size/bold). Returns the lines in order.
+  std::vector<Line> wrapLines(
+      const facebook::react::AttributedString& attributedString,
+      float maxWidth,
+      int maxLines) const;
+
+  // The measurement Painter (owned; 1x1, never presented). Mutable so
+  // the const measure()/measureLines() can use its (non-const) measure
+  // methods, which mutate the glyph cache.
+  mutable std::unique_ptr<sevyn::Painter> painter_;
+};
+
+} // namespace sevyn::fabric

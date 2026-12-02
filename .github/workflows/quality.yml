@@ -111,7 +111,12 @@ jobs:
           sudo apt-get update && sudo apt-get install --yes
           gcc g++ cmake ninja-build pkg-config curl python3
           libwayland-dev libegl-dev libgles-dev wayland-protocols
-          libfreetype-dev libpng-dev libicu-dev
+          libfreetype-dev libpng-dev libicu-dev fonts-dejavu-core
+      # B1b: fonts-dejavu-core is NOT cosmetic — the Fabric
+      # TextLayoutManager measures with the DejaVu faces (its own
+      # 1x1 Painter, headless-safe); without a font every word
+      # measures 0 wide, nothing wraps, and the two-line probe below
+      # fails.
       - name: Cache native deps (Hermes + Yoga)
         uses: actions/cache@v4
         with:
@@ -134,6 +139,13 @@ jobs:
         run: >-
           sh v2/rn/host/build-host.sh v2/rn/host/deps
           /usr/share/wayland-protocols /tmp/sevyn-rn-host /tmp/sevyn-host-build
+      # B1b gate: the Fabric hello-world loads headless and the host
+      # logs the mount mutations (SEVYN_FABRIC_MOUNT) with a two-line
+      # Paragraph frame — the proof the bootstrap + TextLayoutManager
+      # + dispatch work. The m9 Fabric check (assertions 1-3) is
+      # B1c's gate, not this job's.
+      - name: Headless Fabric hello-world probe (B1b gate)
+        run: sh v2/rn/host/test-fabric-hello.sh /tmp/sevyn-rn-host v2/rn/host/deps
       - name: Compile + run the key-modifier unit test (no Wayland, no Hermes)
         run: >-
           g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host
