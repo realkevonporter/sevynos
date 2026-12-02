@@ -36,46 +36,70 @@
 // as an error line on screen. Nothing in this file throws into
 // Genesis, and no handler awaits without a catch.
 //
-// Layout — the macOS Music look (Kevon, 2026-12-02, item 2 of the
-// macOS-look program). The window title bar is unchanged (controls
-// stay RIGHT per the locked layout-manifest Decision 1 — macOS puts
-// its traffic lights left, SevynOS does not). Under it:
+// Layout — the macOS Music look, built to Kevon's mockup
+// (2026-12-02, item 2 of the macOS-look program). The window title
+// bar and traffic lights are the Genesis frame item — another
+// builder owns those; this file builds the sidebar, the main area,
+// and the Now Playing bar. The title bar here is unchanged
+// (controls stay RIGHT per the locked layout-manifest Decision 1 —
+// macOS puts its traffic lights left, SevynOS does not).
 //
-//   toolbar    — transport cluster (Previous / Play-Pause / Next)
-//                left, the LCD centre (track title + artist over a
-//                progress bar with elapsed / total), macOS Music's
-//                toolbar shape. The progress bar is a display, not
-//                a scrubber: the host has no slider/drag for it,
-//                so seek stays the ±10 s buttons in the Now Playing
-//                bar below.
-//   sidebar    — Library (Songs / Artists / Albums — the same
-//                tracks, grouped; no new data) and Playlists, which
-//                is a placeholder until playlists land: the list
-//                shows "No playlists yet", never a fake playlist.
-//   song list  — macOS Songs columns (Title / Artist / Album /
-//                Time) with a 32px album-art tile per row. There is
-//                no artwork metadata yet (out of v1), so the tile
-//                is the audio type colour with the ♪ glyph — the
-//                same tile Files uses for audio files.
-//   now playing — the bottom bar: 48px art, title / artist ·
-//                position / duration · state, seek ±10 s, Stop,
-//                and the volume cluster.
+//   sidebar    — Library: Recently Added (default), Artists,
+//                Albums, Songs; divider; Playlists: Favorites,
+//                Chill, Workout. The selected row is a violet pill
+//                (the accent at 15% with an accent label).
+//   main area  — a pill search bar ("Search albums, artists, or
+//                songs") filtering the active view client-side,
+//                then the album grid: large rounded-square covers
+//                with a bold title + artist beneath each, 3 across.
+//                Recently Added is the grid in reverse scan order;
+//                Albums is the same grid alphabetically. Artists is
+//                the track list grouped by artist; Songs is the
+//                flat track list with Title / Artist / Album / Time
+//                columns. Tapping an album tile plays its first
+//                track.
+//   album art  — the scan carries no artwork (no embedded-art
+//                channel in the adapter), so every tile is
+//                deterministic generated art: a vivid base colour
+//                with translucent abstract blobs, hashed from the
+//                album so an album always gets the same tile.
+//                Embedded art is a follow-up needing scan support.
+//   now playing — the bottom bar: album thumbnail + track title /
+//                artist · position / duration · state on the left;
+//                the transport centred (Previous / Play-Pause /
+//                Next as icons, the Play-Pause button a violet
+//                circle); seek ±10 s, Stop, and the volume cluster
+//                on the right with the AirPlay glyph (look only —
+//                AirPlay is not implemented). The progress bar is
+//                the bar's bottom strip, with elapsed / total at
+//                its ends. It is a display, not a scrubber: the
+//                host has no slider/drag for it, so seek stays the
+//                ±10 s buttons.
+//
+// "Recently Added" has no date to sort by — the scan carries no
+// added date — so it shows the albums in reverse scan order (most
+// recently discovered first). True date-added ordering waits on
+// scan metadata.
+//
+// Playlists have no store yet: there is no like mechanism and no
+// playlist editor, so Favorites / Chill / Workout show empty
+// states. Playlist creation is a follow-up.
 //
 // Deliberately out of v1 (follow-ups, see the PR): playlists,
-// shuffle/repeat, metadata tags/artwork, search, auto-advance.
+// shuffle/repeat, metadata tags/artwork, search backend (search
+// here is client-side filtering), auto-advance.
 //
 // The adapter needs no manifest permission — the host's Sevyn.audio*
 // functions are ungated — so there is no permission gate here.
 // cli.exec stays in the manifest only for the files-list fallback.
 
 import * as React from "react";
-import { View, Text, Image, Pressable, ScrollView } from "./host";
+import { View, Text, TextInput, Image, Pressable, ScrollView } from "./host";
 import { WindowButtons, useWindowActive } from "./window-buttons";
 import { tokens } from "../../rn/renderer/tokens";
 import { runCli } from "./cli";
 import { getOpenFile, subscribeOpenFile } from "./open-file";
 import { appIconTitlePath, symbolDarkPath, symbolPath } from "./icons";
-import { glyphForIcon } from "./file-icons";
 import { AudiodError, SevynAudio } from "../../rn/renderer/sevyn-audio";
 import type { AudiodStatus, AudiodTrack } from "../../rn/renderer/sevyn-audio";
 
@@ -86,25 +110,32 @@ const SEEK_STEP = 10;
 
 const AUDIO_EXTENSIONS = new Set([".wav", ".mp3", ".flac", ".ogg"]);
 
-// macOS Music geometry, on the manifest's 4pt scale. The sidebar
-// matches Files' (168) widened for the longer section labels; the
-// toolbar is the macOS Music toolbar height; rows are the manifest
+// Mockup geometry, on the manifest's 4pt scale. The sidebar is
+// 200px (the mockup's ~21% of the window); the grid is 3 across
+// with 20px outer padding and 16px gaps; rows are the manifest
 // 36px list row grown to 40 so the 32px art tile breathes.
 const SIDEBAR_WIDTH = 200;
-const TOOLBAR_HEIGHT = 56;
-const NOW_PLAYING_HEIGHT = 72;
+const SIDEBAR_ROW_HEIGHT = 32;
+const NOW_PLAYING_ART = 56;
 const ROW_HEIGHT = 40;
 const ART_SIZE = 32;
-const NOW_PLAYING_ART = 48;
+const GRID_PAD = 20;
+const GRID_GAP = 16;
+const GRID_COLS_WIDE = 3;
+const GRID_COLS_NARROW = 2;
 const ARTIST_COL_WIDTH = 140;
 const ALBUM_COL_WIDTH = 140;
 const TIME_COL_WIDTH = 48;
 
 // Light-mode tokens (the app body is light-only today, per the
 // manifest — dark app bodies are unbuilt). Accent is the signal:
-// selection tint, progress fill, primary button, state label.
+// selection tint, progress fill, primary button, state label, the
+// sidebar's selected pill.
 const L = tokens.color.light;
 const SELECTION_ALPHA = tokens.files.selectionAlpha.light;
+// The mockup's selected sidebar pill reads stronger than the 12%
+// list selection — 15% over white.
+const SIDEBAR_SELECTED_ALPHA = 0.15;
 
 /** The user's accent as a translucent tint (selection, sidebar). */
 function tintOf(hex: string, alpha: number): string {
@@ -142,8 +173,17 @@ type LibraryResult = {
   error: string;
 };
 
-/** The sidebar's library view: the same tracks, flat or grouped. */
-type LibraryView = "songs" | "artists" | "albums";
+/** The sidebar's view: library views over the real tracks, plus
+ * the three playlist rows (empty states — no playlist store yet). */
+type LibraryView =
+  "recent" | "artists" | "albums" | "songs" | "favorites" | "chill" | "workout";
+
+type Album = {
+  key: string;
+  title: string;
+  artist: string;
+  rows: Track[];
+};
 
 function isAudioName(name: string): boolean {
   const lower = name.toLowerCase();
@@ -245,6 +285,105 @@ function groupTracks(
   return groups;
 }
 
+/** Albums from the tracks: one tile per album + artist pair. */
+function albumsOf(list: Track[]): Album[] {
+  const albums: Album[] = [];
+  for (const t of list) {
+    const key = t.album + "\n" + t.artist;
+    const found = albums.find((a) => a.key === key);
+    if (found !== undefined) found.rows.push(t);
+    else albums.push({ key, title: t.album, artist: t.artist, rows: [t] });
+  }
+  return albums;
+}
+
+/** Deterministic hash: an album always gets the same art. */
+function hashOf(key: string): number {
+  let h = 0;
+  for (let i = 0; i < key.length; i++) h = (h * 31 + key.charCodeAt(i)) >>> 0;
+  return h;
+}
+
+// Generated album art, in the mockup's colourful abstract style:
+// a vivid base with translucent blobs. Six schemes; two blob
+// arrangements (fractions of the tile, all inside it — the host
+// has no overflow clip, so no blob may cross the tile's edge).
+const ART_SCHEMES: { base: string; blobs: string[] }[] = [
+  {
+    base: "#7c3aed",
+    blobs: ["rgba(167,139,250,0.85)", "rgba(109,40,217,0.7)", "rgba(196,181,253,0.6)"],
+  },
+  {
+    base: "#0d9488",
+    blobs: ["rgba(45,212,191,0.85)", "rgba(13,148,136,0.7)", "rgba(153,246,228,0.6)"],
+  },
+  {
+    base: "#ea580c",
+    blobs: ["rgba(249,115,22,0.85)", "rgba(154,52,18,0.7)", "rgba(253,186,116,0.6)"],
+  },
+  {
+    base: "#db2777",
+    blobs: ["rgba(244,114,182,0.85)", "rgba(190,24,93,0.7)", "rgba(251,207,232,0.6)"],
+  },
+  {
+    base: "#059669",
+    blobs: ["rgba(52,211,153,0.85)", "rgba(5,150,105,0.7)", "rgba(167,243,208,0.6)"],
+  },
+  {
+    base: "#e11d48",
+    blobs: ["rgba(251,113,133,0.85)", "rgba(225,29,72,0.7)", "rgba(254,205,211,0.6)"],
+  },
+];
+
+const BLOB_LAYOUTS: { d: number; x: number; y: number }[][] = [
+  [
+    { d: 0.68, x: 0.3, y: 0.02 },
+    { d: 0.64, x: 0.02, y: 0.36 },
+    { d: 0.4, x: 0.38, y: 0.3 },
+  ],
+  [
+    { d: 0.7, x: 0.02, y: 0.02 },
+    { d: 0.64, x: 0.34, y: 0.36 },
+    { d: 0.38, x: 0.32, y: 0.08 },
+  ],
+];
+
+/** The generated art tile for an album (or any key). */
+function albumArt(key: string, size: number): React.ReactElement {
+  const h = hashOf(key);
+  const scheme = ART_SCHEMES[h % ART_SCHEMES.length] ?? ART_SCHEMES[0];
+  const layout = BLOB_LAYOUTS[h % BLOB_LAYOUTS.length] ?? BLOB_LAYOUTS[0];
+  const radius = Math.max(6, Math.round(size * 0.1));
+  return (
+    <View
+      style={{
+        width: size,
+        height: size,
+        borderRadius: radius,
+        backgroundColor: scheme.base,
+      }}
+    >
+      {layout.map((b, i) => {
+        const d = Math.round(size * b.d);
+        return (
+          <View
+            key={i}
+            style={{
+              position: "absolute",
+              left: Math.round(size * b.x),
+              top: Math.round(size * b.y),
+              width: d,
+              height: d,
+              borderRadius: Math.round(d / 2),
+              backgroundColor: scheme.blobs[i] ?? scheme.blobs[0],
+            }}
+          />
+        );
+      })}
+    </View>
+  );
+}
+
 export function Music(): React.ReactElement {
   const color = Sevyn.appColor;
   // Polish surface (b): the title bar dims when the window loses
@@ -255,7 +394,8 @@ export function Music(): React.ReactElement {
   const [status, setStatus] = React.useState<PlaybackStatus>(IDLE_STATUS);
   const [currentPath, setCurrentPath] = React.useState<string | null>(null);
   const [error, setError] = React.useState<string>("");
-  const [view, setView] = React.useState<LibraryView>("songs");
+  const [view, setView] = React.useState<LibraryView>("recent");
+  const [query, setQuery] = React.useState<string>("");
   const pollRef = React.useRef<boolean>(false);
 
   const tracks = library.tracks;
@@ -273,6 +413,29 @@ export function Music(): React.ReactElement {
         ? "Finished"
         : "Stopped";
   const selectionTint = tintOf(color, SELECTION_ALPHA);
+  const sidebarSelectedTint = tintOf(color, SIDEBAR_SELECTED_ALPHA);
+
+  // Client-side search: album, artist, or song, case-insensitive.
+  const q = query.trim().toLowerCase();
+  const filteredTracks =
+    q === ""
+      ? tracks
+      : tracks.filter(
+          (t) =>
+            t.title.toLowerCase().includes(q) ||
+            t.artist.toLowerCase().includes(q) ||
+            t.album.toLowerCase().includes(q),
+        );
+
+  // Grid geometry from the live window width (Sevyn.width updates
+  // on resize and the renderer re-renders): 3 across, 2 when the
+  // main area is too narrow for three.
+  const winWidth = typeof Sevyn.width === "number" && Sevyn.width > 0 ? Sevyn.width : 800;
+  const contentWidth = winWidth - SIDEBAR_WIDTH;
+  const gridCols = contentWidth < 560 ? GRID_COLS_NARROW : GRID_COLS_WIDE;
+  const tileSize = Math.floor(
+    (contentWidth - GRID_PAD * 2 - GRID_GAP * (gridCols - 1)) / gridCols,
+  );
 
   // Library + playback state load once on mount (the scan is
   // async — the adapter never blocks the JS thread). The status
@@ -506,21 +669,17 @@ export function Music(): React.ReactElement {
   }
 
   /**
-   * One transport / secondary control: a 28px button (the manifest's
-   * minimum control size) with a drawn glyph and its label. The
-   * labels stay — the app e2e checks tap by them — so the buttons
-   * read as a labeled macOS-style cluster rather than bare icons.
-   * The glyphs are the dark symbol variants on neutral buttons
-   * (the white ones would be invisible on the light fill) and the
-   * white variants on the primary button.
+   * One secondary control: a 28px button (the manifest's minimum
+   * control size) with its label. The labels stay — the app e2e
+   * checks tap by them — so seek / stop / volume keep text buttons
+   * while the transport itself is icon-only, per the mockup.
    */
   function controlButton(
     label: string,
     onPress: () => void,
-    opts?: { primary?: boolean; icon?: string },
+    opts?: { primary?: boolean },
   ): React.ReactElement {
     const primary = opts?.primary === true;
-    const icon = opts?.icon;
     return (
       <Pressable
         onPress={onPress}
@@ -528,19 +687,13 @@ export function Music(): React.ReactElement {
           backgroundColor: primary ? color : "#e5e7eb",
           borderRadius: 6,
           height: 28,
-          paddingLeft: icon !== undefined ? 10 : 12,
+          paddingLeft: 12,
           paddingRight: 12,
           alignItems: "center",
           justifyContent: "center",
           flexDirection: "row",
         }}
       >
-        {icon !== undefined ? (
-          <Image
-            source={primary ? symbolPath(icon) : symbolDarkPath(icon)}
-            style={{ width: 16, height: 16, marginRight: 6 }}
-          />
-        ) : null}
         <Text
           style={{
             color: primary ? "#ffffff" : "#111827",
@@ -554,139 +707,29 @@ export function Music(): React.ReactElement {
     );
   }
 
-  // Album art: no artwork metadata yet, so the tile is the audio
-  // type colour (file-icons.ts) with the ♪ glyph — the same tile
-  // Files uses for audio files.
-  function artTile(size: number): React.ReactElement {
-    const glyphSize = size === NOW_PLAYING_ART ? 24 : 16;
+  /** An icon-only transport button (Previous / Next): 36px, dark glyph. */
+  function iconButton(icon: string, onPress: () => void): React.ReactElement {
     return (
-      <View
+      <Pressable
+        onPress={onPress}
         style={{
-          width: size,
-          height: size,
-          borderRadius: 6,
-          backgroundColor: "#10b981",
+          width: 36,
+          height: 36,
+          borderRadius: 18,
           justifyContent: "center",
           alignItems: "center",
         }}
       >
-        <Text style={{ fontSize: glyphSize, color: "#ffffff", textAlign: "center" }}>
-          {glyphForIcon("music-note")}
-        </Text>
-      </View>
+        <Image source={symbolDarkPath(icon)} style={{ width: 20, height: 20 }} />
+      </Pressable>
     );
   }
 
-  // The macOS Music toolbar: transport left, the LCD centre.
-  function toolbar(): React.ReactElement {
-    const playIcon = status.paused || !status.playing ? "play" : "pause";
-    const playLabel = status.paused ? "Resume" : status.playing ? "Pause" : "Play";
-    const progress = durationSec > 0 ? status.positionSec : 0;
-    const remainder = Math.max(durationSec - status.positionSec, 0);
-    return (
-      <View>
-        <View
-          style={{
-            height: TOOLBAR_HEIGHT,
-            backgroundColor: L.surface,
-            flexDirection: "row",
-            alignItems: "center",
-            paddingLeft: 16,
-            paddingRight: 16,
-          }}
-        >
-          <View style={{ flexDirection: "row" }}>
-            <View style={{ marginRight: 8 }}>
-              {controlButton(
-                "Previous",
-                () => {
-                  void playPrevious();
-                },
-                { icon: "previous" },
-              )}
-            </View>
-            <View style={{ marginRight: 8 }}>
-              {controlButton(
-                playLabel,
-                () => {
-                  void togglePlay();
-                },
-                { primary: true, icon: playIcon },
-              )}
-            </View>
-            {controlButton(
-              "Next",
-              () => {
-                void playNext();
-              },
-              { icon: "next" },
-            )}
-          </View>
-          <View
-            style={{
-              flex: 1,
-              marginLeft: 16,
-              alignItems: "stretch",
-            }}
-          >
-            <Text
-              style={{
-                fontSize: 13,
-                fontWeight: "600",
-                color: L.textPrimary,
-                textAlign: "center",
-              }}
-            >
-              {current !== null ? current.title : "Nothing playing"}
-            </Text>
-            <Text
-              style={{
-                fontSize: 12,
-                color: L.textSecondary,
-                textAlign: "center",
-                marginTop: 2,
-              }}
-            >
-              {current !== null ? current.artist : "Tap a track to play it."}
-            </Text>
-            <View
-              style={{
-                flexDirection: "row",
-                alignItems: "center",
-                marginTop: 4,
-              }}
-            >
-              <Text style={{ fontSize: 12, color: L.textSecondary }}>
-                {formatTime(status.positionSec)}
-              </Text>
-              <View
-                style={{
-                  flex: 1,
-                  height: 4,
-                  backgroundColor: L.border,
-                  borderRadius: 2,
-                  flexDirection: "row",
-                  marginLeft: 8,
-                  marginRight: 8,
-                }}
-              >
-                <View
-                  style={{ flex: progress, backgroundColor: color, borderRadius: 2 }}
-                />
-                <View style={{ flex: remainder }} />
-              </View>
-              <Text style={{ fontSize: 12, color: L.textSecondary }}>
-                {durationSec > 0 ? formatTime(durationSec) : "–:––"}
-              </Text>
-            </View>
-          </View>
-        </View>
-        <View style={{ height: 1, backgroundColor: L.border }} />
-      </View>
-    );
-  }
-
-  function sidebarItem(label: string, next: LibraryView): React.ReactElement {
+  function sidebarItem(
+    label: string,
+    icon: string,
+    next: LibraryView,
+  ): React.ReactElement {
     const selected = view === next;
     return (
       <Pressable
@@ -694,20 +737,25 @@ export function Music(): React.ReactElement {
           setView(next);
         }}
         style={{
-          height: 28,
-          borderRadius: 6,
-          justifyContent: "center",
-          paddingLeft: 8,
-          paddingRight: 8,
+          height: SIDEBAR_ROW_HEIGHT,
+          borderRadius: 16,
+          flexDirection: "row",
+          alignItems: "center",
+          paddingLeft: 12,
+          paddingRight: 12,
           marginTop: 4,
-          backgroundColor: selected ? selectionTint : L.hover,
+          backgroundColor: selected ? sidebarSelectedTint : L.hover,
         }}
       >
+        <Image
+          source={symbolDarkPath(icon)}
+          style={{ width: 20, height: 20, marginRight: 8 }}
+        />
         <Text
           style={{
-            fontSize: 14,
+            fontSize: 15,
             fontWeight: selected ? "600" : "normal",
-            color: L.textPrimary,
+            color: selected ? color : L.textPrimary,
           }}
         >
           {label}
@@ -724,25 +772,63 @@ export function Music(): React.ReactElement {
           backgroundColor: L.hover,
           paddingLeft: 12,
           paddingRight: 8,
-          paddingTop: 8,
+          paddingTop: 12,
         }}
       >
-        <View style={{ height: 16, justifyContent: "center" }}>
-          <Text style={{ fontSize: 13, fontWeight: "bold", color: "#374151" }}>
-            Library
-          </Text>
-        </View>
-        {sidebarItem("Songs", "songs")}
-        {sidebarItem("Artists", "artists")}
-        {sidebarItem("Albums", "albums")}
-        <View style={{ height: 16, justifyContent: "center", marginTop: 20 }}>
-          <Text style={{ fontSize: 13, fontWeight: "bold", color: "#374151" }}>
-            Playlists
-          </Text>
-        </View>
-        <Text style={{ fontSize: 13, color: L.textMuted, marginTop: 8, paddingLeft: 8 }}>
-          No playlists yet
+        <Text style={{ fontSize: 13, color: L.textSecondary, paddingLeft: 12 }}>
+          Library
         </Text>
+        {sidebarItem("Recently Added", "clock", "recent")}
+        {sidebarItem("Artists", "mic", "artists")}
+        {sidebarItem("Albums", "disc", "albums")}
+        {sidebarItem("Songs", "note", "songs")}
+        <View
+          style={{
+            height: 1,
+            backgroundColor: L.border,
+            marginLeft: 12,
+            marginRight: 8,
+            marginTop: 12,
+            marginBottom: 12,
+          }}
+        />
+        <Text style={{ fontSize: 13, color: L.textSecondary, paddingLeft: 12 }}>
+          Playlists
+        </Text>
+        {sidebarItem("Favorites", "heart", "favorites")}
+        {sidebarItem("Chill", "note", "chill")}
+        {sidebarItem("Workout", "bolt", "workout")}
+      </View>
+    );
+  }
+
+  function searchBar(): React.ReactElement {
+    return (
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          backgroundColor: L.sunken,
+          borderRadius: 18,
+          height: 36,
+          paddingLeft: 12,
+          paddingRight: 12,
+          marginLeft: GRID_PAD,
+          marginRight: GRID_PAD,
+          marginTop: 16,
+          marginBottom: 12,
+        }}
+      >
+        <Image
+          source={symbolDarkPath("search")}
+          style={{ width: 16, height: 16, marginRight: 8 }}
+        />
+        <TextInput
+          value={query}
+          onChangeText={setQuery}
+          placeholder="Search albums, artists, or songs"
+          style={{ flex: 1, height: 36, fontSize: 14, color: L.textPrimary }}
+        />
       </View>
     );
   }
@@ -767,7 +853,7 @@ export function Music(): React.ReactElement {
           marginRight: 8,
         }}
       >
-        {artTile(ART_SIZE)}
+        {albumArt(track.album + "\n" + track.artist, ART_SIZE)}
         <View style={{ flex: 1, marginLeft: 8, justifyContent: "center" }}>
           <Text style={{ fontSize: 15, color: L.textPrimary }}>{track.title}</Text>
           {isCurrent ? (
@@ -838,11 +924,84 @@ export function Music(): React.ReactElement {
     );
   }
 
+  function noResults(): React.ReactElement {
+    return (
+      <View style={{ paddingLeft: GRID_PAD, paddingRight: GRID_PAD, paddingTop: 24 }}>
+        <Text style={{ fontSize: 18, fontWeight: "bold", color: L.textPrimary }}>
+          No results
+        </Text>
+        <Text style={{ fontSize: 14, color: L.textSecondary, marginTop: 8 }}>
+          {'No results for "' + query + '".'}
+        </Text>
+      </View>
+    );
+  }
+
+  // The album grid: one tile per album, 3 across (2 when narrow).
+  // Tapping a tile plays the album's first track.
+  function albumGrid(albums: Album[]): React.ReactElement {
+    if (albums.length === 0) return noResults();
+    const rows: Album[][] = [];
+    for (let i = 0; i < albums.length; i += gridCols) {
+      rows.push(albums.slice(i, i + gridCols));
+    }
+    return (
+      <ScrollView style={{ flex: 1 }}>
+        <View
+          style={{
+            paddingLeft: GRID_PAD,
+            paddingRight: GRID_PAD,
+            paddingTop: 8,
+            paddingBottom: 20,
+          }}
+        >
+          {rows.map((row, ri) => (
+            <View key={ri} style={{ flexDirection: "row", marginBottom: 20 }}>
+              {row.map((album, ci) => (
+                <Pressable
+                  key={album.key}
+                  onPress={() => {
+                    const first = album.rows[0];
+                    if (first !== undefined) void playTrack(first);
+                  }}
+                  style={{
+                    width: tileSize,
+                    marginRight: ci < row.length - 1 ? GRID_GAP : 0,
+                  }}
+                >
+                  {albumArt(album.key, tileSize)}
+                  <Text
+                    style={{
+                      fontSize: 15,
+                      fontWeight: "bold",
+                      color: L.textPrimary,
+                      textAlign: "center",
+                      marginTop: 8,
+                    }}
+                  >
+                    {album.title}
+                  </Text>
+                  <Text
+                    style={{
+                      fontSize: 13,
+                      color: L.textSecondary,
+                      textAlign: "center",
+                      marginTop: 2,
+                    }}
+                  >
+                    {album.artist}
+                  </Text>
+                </Pressable>
+              ))}
+            </View>
+          ))}
+        </View>
+      </ScrollView>
+    );
+  }
+
   function songList(): React.ReactElement {
-    const groups =
-      view === "songs"
-        ? null
-        : groupTracks(tracks, view === "artists" ? "artist" : "album");
+    if (filteredTracks.length === 0) return noResults();
     return (
       <View style={{ flex: 1 }}>
         <View
@@ -856,7 +1015,8 @@ export function Music(): React.ReactElement {
           }}
         >
           <Text style={{ fontSize: 13, color: L.textSecondary }}>
-            {String(tracks.length) + (tracks.length === 1 ? " track" : " tracks")}
+            {String(filteredTracks.length) +
+              (filteredTracks.length === 1 ? " track" : " tracks")}
           </Text>
           {library.source === "files" ? (
             <Text style={{ fontSize: 13, color: L.textSecondary, marginLeft: 8 }}>
@@ -866,29 +1026,75 @@ export function Music(): React.ReactElement {
         </View>
         {columnHeaders()}
         <ScrollView style={{ flex: 1, paddingTop: 4, paddingBottom: 8 }}>
-          {groups === null
-            ? tracks.map((track) => trackRow(track))
-            : groups.map((group) => (
-                <View key={group.key}>
-                  <Text
-                    style={{
-                      fontSize: 13,
-                      fontWeight: "bold",
-                      color: "#374151",
-                      paddingLeft: 16,
-                      paddingRight: 16,
-                      paddingTop: 8,
-                      paddingBottom: 4,
-                    }}
-                  >
-                    {group.key}
-                  </Text>
-                  {group.rows.map((track) => trackRow(track))}
-                </View>
-              ))}
+          {filteredTracks.map((track) => trackRow(track))}
         </ScrollView>
       </View>
     );
+  }
+
+  function artistList(): React.ReactElement {
+    const groups = groupTracks(filteredTracks, "artist");
+    if (groups.length === 0) return noResults();
+    return (
+      <ScrollView style={{ flex: 1, paddingTop: 4, paddingBottom: 8 }}>
+        {groups.map((group) => (
+          <View key={group.key}>
+            <Text
+              style={{
+                fontSize: 13,
+                fontWeight: "bold",
+                color: "#374151",
+                paddingLeft: 16,
+                paddingRight: 16,
+                paddingTop: 8,
+                paddingBottom: 4,
+              }}
+            >
+              {group.key}
+            </Text>
+            {group.rows.map((track) => trackRow(track))}
+          </View>
+        ))}
+      </ScrollView>
+    );
+  }
+
+  function playlistEmpty(title: string, body: string): React.ReactElement {
+    return (
+      <View style={{ paddingLeft: GRID_PAD, paddingRight: GRID_PAD, paddingTop: 24 }}>
+        <Text style={{ fontSize: 18, fontWeight: "bold", color: L.textPrimary }}>
+          {title}
+        </Text>
+        <Text style={{ fontSize: 14, color: L.textSecondary, marginTop: 8 }}>{body}</Text>
+      </View>
+    );
+  }
+
+  function contentForView(): React.ReactElement {
+    switch (view) {
+      case "recent":
+        // No added date in the scan, so Recently Added is the
+        // albums in reverse scan order (most recently discovered
+        // first) — the albums reverse, the tracks inside each
+        // album keep scan order. See the file header.
+        return albumGrid(albumsOf(filteredTracks).reverse());
+      case "albums":
+        return albumGrid(
+          albumsOf(filteredTracks).sort((a, b) =>
+            a.title < b.title ? -1 : a.title > b.title ? 1 : 0,
+          ),
+        );
+      case "artists":
+        return artistList();
+      case "songs":
+        return songList();
+      case "favorites":
+        return playlistEmpty("Favorites", "No favorites yet.");
+      case "chill":
+        return playlistEmpty("Chill", "This playlist is empty.");
+      case "workout":
+        return playlistEmpty("Workout", "This playlist is empty.");
+    }
   }
 
   const positionText =
@@ -897,28 +1103,51 @@ export function Music(): React.ReactElement {
     (durationSec > 0 ? formatTime(durationSec) : "–:––");
 
   function nowPlayingBar(): React.ReactElement {
+    const playIcon = status.paused || !status.playing ? "play" : "pause";
+    const progress = durationSec > 0 ? status.positionSec : 0;
+    const remainder = Math.max(durationSec - status.positionSec, 0);
     return (
       <View style={{ backgroundColor: L.surface }}>
         <View style={{ height: 1, backgroundColor: L.border }} />
         <View
           style={{
-            height: NOW_PLAYING_HEIGHT,
+            height: 56,
             flexDirection: "row",
             alignItems: "center",
             paddingLeft: 16,
             paddingRight: 16,
           }}
         >
-          {artTile(NOW_PLAYING_ART)}
-          <View style={{ flex: 1, marginLeft: 12, justifyContent: "center" }}>
-            <Text style={{ fontSize: 15, fontWeight: "bold", color: L.textPrimary }}>
-              {current !== null ? current.title : "Nothing playing"}
-            </Text>
-            <Text style={{ fontSize: 12, color: L.textSecondary, marginTop: 2 }}>
-              {current !== null
-                ? current.artist + " · " + positionText + " · " + stateLabel
-                : stateLabel}
-            </Text>
+          <View style={{ flex: 1, flexDirection: "row", alignItems: "center" }}>
+            {current !== null ? (
+              albumArt(current.album + "\n" + current.artist, NOW_PLAYING_ART)
+            ) : (
+              <View
+                style={{
+                  width: NOW_PLAYING_ART,
+                  height: NOW_PLAYING_ART,
+                  borderRadius: 8,
+                  backgroundColor: "#e5e7eb",
+                  justifyContent: "center",
+                  alignItems: "center",
+                }}
+              >
+                <Image
+                  source={symbolDarkPath("note")}
+                  style={{ width: 24, height: 24 }}
+                />
+              </View>
+            )}
+            <View style={{ flex: 1, marginLeft: 12, justifyContent: "center" }}>
+              <Text style={{ fontSize: 15, fontWeight: "bold", color: L.textPrimary }}>
+                {current !== null ? current.title : "Nothing playing"}
+              </Text>
+              <Text style={{ fontSize: 12, color: L.textSecondary, marginTop: 2 }}>
+                {current !== null
+                  ? current.artist + " · " + positionText + " · " + stateLabel
+                  : "Tap a track to play it."}
+              </Text>
+            </View>
           </View>
           <View style={{ flexDirection: "row", alignItems: "center" }}>
             <View style={{ marginRight: 8 }}>
@@ -926,12 +1155,38 @@ export function Music(): React.ReactElement {
                 void seekBy(-SEEK_STEP);
               })}
             </View>
+            <View style={{ marginRight: 8 }}>{iconButton("previous", playPrevious)}</View>
             <View style={{ marginRight: 8 }}>
-              {controlButton("+10s", () => {
-                void seekBy(SEEK_STEP);
-              })}
+              <Pressable
+                onPress={() => {
+                  void togglePlay();
+                }}
+                style={{
+                  width: 40,
+                  height: 40,
+                  borderRadius: 20,
+                  backgroundColor: color,
+                  justifyContent: "center",
+                  alignItems: "center",
+                }}
+              >
+                <Image source={symbolPath(playIcon)} style={{ width: 20, height: 20 }} />
+              </Pressable>
             </View>
-            <View style={{ marginRight: 16 }}>
+            <View style={{ marginRight: 8 }}>{iconButton("next", playNext)}</View>
+            {controlButton("+10s", () => {
+              void seekBy(SEEK_STEP);
+            })}
+          </View>
+          <View
+            style={{
+              flex: 1,
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "flex-end",
+            }}
+          >
+            <View style={{ marginRight: 8 }}>
               {controlButton("Stop", () => {
                 void stopPlayback();
               })}
@@ -954,10 +1209,44 @@ export function Music(): React.ReactElement {
             >
               {"Volume " + String(status.volume) + "%"}
             </Text>
-            {controlButton("Volume +", () => {
-              void changeVolume(VOLUME_STEP);
-            })}
+            <View style={{ marginRight: 8 }}>
+              {controlButton("Volume +", () => {
+                void changeVolume(VOLUME_STEP);
+              })}
+            </View>
+            <Image source={symbolDarkPath("airplay")} style={{ width: 20, height: 20 }} />
           </View>
+        </View>
+        <View
+          style={{
+            height: 32,
+            flexDirection: "row",
+            alignItems: "center",
+            paddingLeft: 16 + NOW_PLAYING_ART + 12,
+            paddingRight: 16,
+            paddingBottom: 8,
+          }}
+        >
+          <Text style={{ fontSize: 12, color: L.textSecondary }}>
+            {formatTime(status.positionSec)}
+          </Text>
+          <View
+            style={{
+              flex: 1,
+              height: 4,
+              backgroundColor: L.border,
+              borderRadius: 2,
+              flexDirection: "row",
+              marginLeft: 8,
+              marginRight: 8,
+            }}
+          >
+            <View style={{ flex: progress, backgroundColor: color, borderRadius: 2 }} />
+            <View style={{ flex: remainder }} />
+          </View>
+          <Text style={{ fontSize: 12, color: L.textSecondary }}>
+            {durationSec > 0 ? formatTime(durationSec) : "–:––"}
+          </Text>
         </View>
       </View>
     );
@@ -966,10 +1255,10 @@ export function Music(): React.ReactElement {
   return (
     <View style={{ flex: 1, backgroundColor: L.appBody }}>
       {header("Music")}
-      {toolbar()}
       <View style={{ flex: 1, flexDirection: "row" }}>
         {sidebar()}
         <View style={{ flex: 1 }}>
+          {searchBar()}
           {library.error !== "" ? (
             <Text
               style={{
@@ -1008,7 +1297,7 @@ export function Music(): React.ReactElement {
               </View>
             </View>
           ) : (
-            songList()
+            contentForView()
           )}
         </View>
       </View>
