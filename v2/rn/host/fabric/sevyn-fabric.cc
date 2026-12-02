@@ -165,11 +165,13 @@ FabricRuntime::FabricRuntime(
   impl_->surfaceHandler->constraintLayout(constraints, layoutContext);
   impl_->scheduler->registerSurface(*impl_->surfaceHandler);
   impl_->surfaceRegistered = true;
-  impl_->surfaceHandler->start();
-  impl_->surfaceStarted = true;
 
-  logLine("SEVYN_FABRIC_BOOTSTRAP surface=1 module=%s size=%dx%d", moduleName.c_str(), width,
-          height);
+  // NOTE: the surface is registered + constrained here but NOT
+  // started. start() invokes the bundle's runApplication (via
+  // UIManager::startSurface -> AppRegistryBinding::startSurface),
+  // which reads the RN$AppRegistry global that only the bundle
+  // installs — so the surface starts in startSurface(), after the
+  // host evaluates the bundle.
 }
 
 FabricRuntime::~FabricRuntime() {
@@ -192,6 +194,26 @@ FabricRuntime::~FabricRuntime() {
 void FabricRuntime::induceBeat() {
   if (impl_ && impl_->eventBeat != nullptr)
     impl_->eventBeat->induceBeat();
+}
+
+void FabricRuntime::startSurface(facebook::jsi::Runtime& runtime) {
+  if (!impl_ || impl_->surfaceStarted)
+    return;
+  // Pre-check, outside Meta's noexcept functions: if the bundle never
+  // installed RN$AppRegistry (it never imported react-native), fail
+  // with a catchable error instead of std::terminate inside
+  // UIManager::startSurface.
+  auto registry = runtime.global().getProperty(runtime, "RN$AppRegistry");
+  if (!registry.isObject()) {
+    throw std::runtime_error(
+        "FabricRuntime::startSurface failed. RN$AppRegistry was not "
+        "installed — the bundle never ran AppRegistry (it does not "
+        "import react-native).");
+  }
+  impl_->surfaceHandler->start();
+  impl_->surfaceStarted = true;
+  logLine("SEVYN_FABRIC_BOOTSTRAP surface=1 module=%s size=%dx%d",
+          impl_->moduleName.c_str(), impl_->width, impl_->height);
 }
 
 // Link anchor (see sevyn-fabric.h): a strong symbol in the same object

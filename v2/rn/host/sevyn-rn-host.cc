@@ -2591,9 +2591,12 @@ int RnHost::run() {
   // reconciler bundle (the default — including the shell, which has
   // no manifest) runs the v2 reconciler exactly as today. The
   // bootstrap installs UIManagerBinding + RuntimeSchedulerBinding
-  // into the runtime and starts the single root surface, so it must
-  // happen before the bundle is evaluated (the bundle's
-  // runApplication renders into that surface). A null
+  // into the runtime and registers the single root surface, so it
+  // must happen before the bundle is evaluated. The surface itself
+  // starts AFTER the bundle evaluates: starting it invokes the
+  // bundle's runApplication (AppRegistryBinding::startSurface reads
+  // the RN$AppRegistry global, installed only by the bundle), and
+  // starting it first aborts inside Meta's noexcept functions. A null
   // createFabricRuntime means this host was built without libfabric.a
   // (an inline image build) — a fabric bundle fails loudly there
   // instead of silently running as reconciler.
@@ -2614,7 +2617,6 @@ int RnHost::run() {
       logLine("HOST Fabric bootstrap failed: %s", e.what());
       return 1;
     }
-    logLine("HOST fabric runtime started (SEVYN_FABRIC_BOOTSTRAP) %s", appId_.c_str());
   }
 
   // Load the bundle (Hermes bytecode). A throwing bundle fails here
@@ -2640,6 +2642,23 @@ int RnHost::run() {
     logLine("HOST bundle stack: %s", e.getStack().c_str());
     return 1;
   }
+
+  // Fabric surface start: after the bundle evaluates, so the
+  // RN$AppRegistry global exists. This invokes the bundle's
+  // runApplication (the native side owns it — the bundle entry only
+  // registers the component). A failure here is catchable: the
+  // pre-check in FabricRuntime::startSurface throws before entering
+  // Meta's noexcept functions.
+  if (isApp && readRenderer() == "fabric" && fabric_) {
+    try {
+      fabric_->startSurface(rt);
+    } catch (const std::exception& e) {
+      logLine("HOST Fabric surface start failed: %s", e.what());
+      return 1;
+    }
+    logLine("HOST fabric runtime started (SEVYN_FABRIC_BOOTSTRAP) %s", appId_.c_str());
+  }
+
   if (isApp)
     logLine("HOST app running (SEVYNOS_M3_APP_READY) %s", appId_.c_str());
   else

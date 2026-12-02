@@ -48,8 +48,7 @@ function App(): React.ReactElement {
 }
 
 AppRegistry.registerComponent("rn-fabric-hello", () => App);
-// On SevynOS there is no native side to call runApplication, so
-// the entry calls it itself — and it must pass a rootTag: real
-// react-native's renderApplication invariants on one. Tag 1 is the
-// host's single root surface.
-AppRegistry.runApplication("rn-fabric-hello", { rootTag: 1 });
+// The entry only registers the component. The native side starts the
+// surface after the bundle evaluates, which invokes runApplication
+// (AppRegistryBinding::startSurface) for rootTag 1 — the host's single
+// root surface.

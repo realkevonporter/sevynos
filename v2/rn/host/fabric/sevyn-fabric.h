@@ -50,9 +50,10 @@ namespace sevyn::fabric {
 // that calls into the runtime).
 class FabricRuntime {
  public:
-  // Constructs + starts the runtime (ContextContainer, RuntimeScheduler,
-  // Scheduler, UIManagerBinding, the single root surface). Must be
-  // called on the JS thread, before the bundle is evaluated. The
+  // Constructs the runtime (ContextContainer, RuntimeScheduler,
+  // Scheduler, UIManagerBinding, the single root surface, registered
+  // but NOT started). Must be called on the JS thread, before the bundle
+  // is evaluated; call startSurface() after the bundle evaluates. The
   // constructor is NOT weak — the host never calls it directly, only
   // via createFabricRuntime (which is weak and null-checked).
   FabricRuntime(facebook::jsi::Runtime& runtime, int width, int height, const std::string& moduleName);
@@ -62,6 +63,18 @@ class FabricRuntime {
   FabricRuntime& operator=(const FabricRuntime&) = delete;
   FabricRuntime(FabricRuntime&&) = delete;
   FabricRuntime& operator=(FabricRuntime&&) = delete;
+
+  // Start the single root surface (SurfaceHandler::start ->
+  // UIManager::startSurface -> AppRegistryBinding::startSurface ->
+  // the bundle's runApplication). Must be called on the JS thread
+  // AFTER the bundle is evaluated: startSurface reads the
+  // RN$AppRegistry JS global, which only the bundle installs
+  // (AppRegistry.js: `global.RN$AppRegistry = AppRegistry`). Calling
+  // it before the bundle runs aborts the process — the throw crosses
+  // Meta's noexcept functions (SurfaceHandler::start,
+  // UIManager::startSurface), so it terminates instead of reaching
+  // the host's catch. Safe to call once; a second call is a no-op.
+  __attribute__((weak)) void startSurface(facebook::jsi::Runtime& runtime);
 
   // Induce one event beat (flush any queued Fabric events). Called by
   // the host's main loop each tick; a no-op when no beat was requested.
@@ -74,8 +87,10 @@ class FabricRuntime {
 
 // Create + start the Fabric runtime for one surface, and install the
 // UIManagerBinding + RuntimeSchedulerBinding into the Hermes runtime.
-// Must be called on the JS thread, before the bundle is evaluated (the
-// bundle's runApplication renders into the surface this starts).
+// Must be called on the JS thread, before the bundle is evaluated. The
+// surface is started separately, after the bundle is evaluated, by
+// startSurface() — starting it here would invoke the bundle's
+// runApplication before the bundle has run.
 // `moduleName` is the component name the entry registers with
 // AppRegistry (the app's manifest id). `width`/`height` are the surface
 // size in logical pixels. Returns nullptr only when the weak symbol is
