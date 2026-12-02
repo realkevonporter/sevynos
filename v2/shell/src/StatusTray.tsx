@@ -17,7 +17,8 @@ import * as React from "react";
 import { View, Text, Image, Pressable } from "./host";
 import { subscribeStatus, getStatusSnapshot } from "../../rn/renderer/sevyn-renderer";
 import { tokens } from "../../rn/renderer/tokens";
-import { symbolPath } from "./icons";
+import { traySymbolPath } from "./icons";
+import type { ShellMode } from "./ControlCenter";
 
 export interface StatusSnapshot {
   battery?: string;
@@ -86,17 +87,28 @@ const itemStyle = {
   marginLeft: 16,
 } as const;
 
-const labelStyle = {
-  fontSize: 13,
-  color: "#d1d5db",
-  marginLeft: 6,
-} as const;
+// The tray labels + symbols follow the mode (surface (i)): in light
+// mode the bar is light glass, so the labels go dark and the symbols
+// pick their dark variants (traySymbolPath). The GOD/RELAY/SCREEN
+// pills are fixed colours and do not change.
+function labelStyleFor(mode: ShellMode) {
+  return {
+    fontSize: 13,
+    color: tokens.color[mode].textSecondary,
+    marginLeft: 6,
+  } as const;
+}
 
 export interface StatusTrayProps {
+  mode: ShellMode;
+  onControlCenterPress(): void;
   onPowerPress(): void;
 }
 
 export function StatusTray(props: StatusTrayProps): React.ReactElement {
+  const { mode } = props;
+  const palette = tokens.color[mode];
+  const labelStyle = labelStyleFor(mode);
   const status = React.useSyncExternalStore(
     subscribeStatus,
     getStatusSnapshot,
@@ -104,13 +116,13 @@ export function StatusTray(props: StatusTrayProps): React.ReactElement {
   return (
     <React.Fragment>
       <View style={itemStyle}>
-        <Image source={symbolPath("wifi")} style={{ width: 20, height: 14 }} />
+        <Image source={traySymbolPath("wifi", mode)} style={{ width: 20, height: 14 }} />
         <Text style={labelStyle}>{wifiLabel(status.wifi)}</Text>
       </View>
       <View style={itemStyle}>
         <View style={{ width: BATTERY_W, height: BATTERY_H }}>
           <Image
-            source={symbolPath("battery")}
+            source={traySymbolPath("battery", mode)}
             style={{ width: BATTERY_W, height: BATTERY_H }}
           />
           <View
@@ -120,14 +132,17 @@ export function StatusTray(props: StatusTrayProps): React.ReactElement {
               top: BATTERY_FILL_TOP,
               width: batteryFillWidth(status.battery),
               height: BATTERY_FILL_H,
-              backgroundColor: "#ffffff",
+              backgroundColor: palette.textPrimary,
             }}
           />
         </View>
         <Text style={labelStyle}>{batteryLabel(status.battery)}</Text>
       </View>
       <View style={itemStyle}>
-        <Image source={symbolPath("volume")} style={{ width: 20, height: 16 }} />
+        <Image
+          source={traySymbolPath("volume", mode)}
+          style={{ width: 20, height: 16 }}
+        />
         <Text style={labelStyle}>{volumeLabel(status.volume)}</Text>
       </View>
       {/* GOD pill (P2, D1): the status-bar mark while god mode is
@@ -201,6 +216,32 @@ export function StatusTray(props: StatusTrayProps): React.ReactElement {
           </Text>
         </View>
       ) : null}
+      {/* Control Center button (surface (i)): the two-slider
+          symbol, immediately LEFT of Power so Power stays pinned to
+          the right edge (the m9-check taps Power by coordinate).
+          Once surface (h) removes Power, this becomes rightmost
+          naturally. The 28x28 hit area matches tokens.controlCenter
+          (iconHitArea 28, iconSize 20, radius 6). */}
+      <Pressable
+        testID="tray-control-center"
+        onPress={props.onControlCenterPress}
+        style={{
+          width: tokens.controlCenter.iconHitArea,
+          height: tokens.controlCenter.iconHitArea,
+          marginLeft: 16,
+          borderRadius: 6,
+          justifyContent: "center",
+          alignItems: "center",
+        }}
+      >
+        <Image
+          source={traySymbolPath("control-center", mode)}
+          style={{
+            width: tokens.controlCenter.iconSize,
+            height: tokens.controlCenter.iconSize,
+          }}
+        />
+      </Pressable>
       {/* Power button: the tray's only pressable. A text label, not a
           symbol — the tray font (DejaVu Sans) has no power glyph
           (U+23FB), so a symbol would render as tofu. Fixed 64px wide
@@ -215,12 +256,14 @@ export function StatusTray(props: StatusTrayProps): React.ReactElement {
           height: tokens.topbar.pillHeight,
           marginLeft: 16,
           borderRadius: tokens.topbar.pillRadius,
-          backgroundColor: "#26262e",
+          backgroundColor: mode === "dark" ? "#26262e" : "#e5e7eb",
           justifyContent: "center",
           alignItems: "center",
         }}
       >
-        <Text style={{ fontSize: 13, color: "#d1d5db", textAlign: "center" }}>Power</Text>
+        <Text style={{ fontSize: 13, color: palette.textSecondary, textAlign: "center" }}>
+          Power
+        </Text>
       </Pressable>
     </React.Fragment>
   );

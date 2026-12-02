@@ -242,6 +242,8 @@ static void print_usage(FILE *f)
             "                              default when unset)\n"
             "  sevyn settings set <key> <value>\n"
             "                              set a setting (validated)\n"
+            "  sevyn volume set <n>      set the system volume (0..100;\n"
+            "                              writes the statusd volume key)\n"
             "  sevyn lock set-passcode   set the device passcode (6\n"
             "                              digits, entry + confirm on\n"
             "                              stdin)\n"
@@ -8205,6 +8207,46 @@ static int statusd_set_screen(const char *value)
     return rc;
 }
 
+/* `SET volume <n>` (Control Center, surface (i)): the volume slider's
+ * statusd half. statusd owns the `volume` key (default 50) and the
+ * tray reads it from the statusd snapshot, so the slider writes the
+ * key here AND the audio level via `Sevyn.audioVolume` (audiod) —
+ * the two halves are separate daemons and neither updates the other.
+ * Best-effort like the relay/screen SETs above, but this verb reports
+ * a dead statusd (exit 1) instead of swallowing it: the shell's
+ * fire-and-forget call logs the failure. */
+static int statusd_set_volume(int value)
+{
+    int fd = connect_sock("SEVYN_STATUS_SOCK", STATUS_SOCK);
+    if (fd < 0)
+        return -1;
+    char cmd[64];
+    snprintf(cmd, sizeof(cmd), "SET volume %d", value);
+    int rc = send_line(fd, cmd) == 0 ? 0 : -1;
+    close(fd);
+    return rc;
+}
+
+/* `sevyn volume set <n>` — Control Center (surface (i)): write the
+ * statusd `volume` key (0..100). Prints `volume=<n>`. */
+static int cmd_volume(int argc, char **argv)
+{
+    if (argc != 4 || strcmp(argv[2], "set") != 0)
+        return usage();
+    char *end = NULL;
+    long v = strtol(argv[3], &end, 10);
+    if (end == argv[3] || *end != '\0' || v < 0 || v > 100) {
+        fprintf(stderr, "error: volume must be an integer 0..100\n");
+        return 1;
+    }
+    if (statusd_set_volume((int)v) != 0) {
+        fprintf(stderr, "error: statusd unreachable\n");
+        return 1;
+    }
+    printf("volume=%ld\n", v);
+    return 0;
+}
+
 /* Find the first https:// URL in `tailscale up` output (the
  * interactive-login URL). Returns 1 and copies it to out, 0 when
  * there is none. */
@@ -11993,6 +12035,8 @@ static int dispatch(int argc, char **argv)
         return cmd_files(argc, argv);
     if (strcmp(argv[1], "settings") == 0)
         return cmd_settings(argc, argv);
+    if (strcmp(argv[1], "volume") == 0)
+        return cmd_volume(argc, argv);
     if (strcmp(argv[1], "lock") == 0)
         return cmd_lock(argc, argv);
     if (strcmp(argv[1], "onboarding") == 0)

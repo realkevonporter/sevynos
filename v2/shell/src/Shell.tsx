@@ -31,6 +31,7 @@ import {
   writeOrder,
 } from "./order-store";
 import { StatusTray } from "./StatusTray";
+import { ControlCenter, normalizeMode, type ShellMode } from "./ControlCenter";
 import { Wallpaper } from "./Wallpaper";
 import { DesktopIcons } from "./DesktopIcons";
 import {
@@ -72,6 +73,16 @@ function readSkip(): boolean {
 export function Shell(): React.ReactElement {
   const [launching, setLaunching] = React.useState<string | null>(null);
   const [powerMenu, setPowerMenu] = React.useState(false);
+  // Control Center (polish surface (i)): the panel that hangs off
+  // the control icon at the bar's right end. Opening it closes the
+  // power menu and the dock menu (and vice versa) — only one top
+  // panel is open at a time.
+  const [controlCenter, setControlCenter] = React.useState(false);
+  // Mode (surface (i)): a re-render trigger only — bumping this
+  // after writing the mode setting re-reads it immediately (the
+  // shell re-reads settings on every render, like the wallpaper
+  // and accent above).
+  const [, setModeTick] = React.useState(0);
   // Dock right-click menu (gap unit 12, audit #15): which app's
   // menu is open, and where the pointer was. Null when closed.
   const [dockMenu, setDockMenu] = React.useState<{
@@ -223,6 +234,7 @@ export function Shell(): React.ReactElement {
   function onDockTileContextMenu(appId: string, ev: ContextMenuEvent): void {
     const app = apps.find((a) => a.id === appId);
     if (!app) return;
+    setControlCenter(false);
     setDockMenu({ app, x: ev.nativeEvent.x, y: ev.nativeEvent.y });
   }
 
@@ -271,6 +283,17 @@ export function Shell(): React.ReactElement {
   // a choice picked in Settings applies when Settings closes, the
   // same as the wallpaper above.
   const accent = normalizeAccent(readSetting("accent"));
+  // Mode (surface (i)): the `mode` setting (dark default, light |
+  // dark — sevyn.c, unconsumed until this PR). The Control Center's
+  // segmented control writes it; the top bar glass, wordmark, tray,
+  // and panel all read it here. The dock keeps its dark glass in
+  // v1 (a follow-up — the dock is a separate surface).
+  const mode: ShellMode = normalizeMode(readSetting("mode"));
+
+  function onModeChange(next: ShellMode): void {
+    Sevyn.exec("sevyn settings set mode " + next);
+    setModeTick((t) => t + 1);
+  }
 
   return (
     <View
@@ -288,19 +311,17 @@ export function Shell(): React.ReactElement {
           reboot, no host re-launch. */}
       {onboardingDone ? (
         <React.Fragment>
-          {/* Top bar (polish surface (c)): 32px, the dock's glass mirrored
-              exactly — the edge ring is a 1px-larger View behind the fill
-              (padding 1), the highlight/shade are absolute 1px strips just
-              inside it. Dark-first: no light/dark mode state exists yet
-              (no appearance setting; Settings → Appearance is
-              wallpaper-only today), so the bar reads the dark glass tokens
-              — the same alias pattern as AiSidebar's `C`. One alias flips
-              the bar when the mode switch lands; the light glass values
-              are already in tokens.topbar.glass.*.light. */}
+          {/* Top bar (polish surface (c), mode from surface (i)):
+              32px, the dock's glass mirrored exactly — the edge ring
+              is a 1px-larger View behind the fill (padding 1), the
+              highlight/shade are absolute 1px strips just inside
+              it. The glass, wordmark, and tray all follow the `mode`
+              setting (surface (i) writes it): one alias flips the
+              bar when the mode switch lands. */}
           <View
             style={{
               height: tokens.topbar.height,
-              backgroundColor: tokens.topbar.glass.edge.dark,
+              backgroundColor: tokens.topbar.glass.edge[mode],
               padding: 1,
             }}
           >
@@ -308,17 +329,41 @@ export function Shell(): React.ReactElement {
               style={{
                 flex: 1,
                 flexDirection: "row",
-                backgroundColor: tokens.topbar.glass.fill.dark,
+                backgroundColor: tokens.topbar.glass.fill[mode],
                 alignItems: "center",
                 paddingLeft: tokens.topbar.padX,
                 paddingRight: tokens.topbar.padX,
               }}
             >
-              <Text style={{ fontSize: 16, fontWeight: "bold", color: "#ffffff" }}>
+              <Text
+                style={{
+                  fontSize: 16,
+                  fontWeight: "bold",
+                  color: tokens.color[mode].textPrimary,
+                }}
+              >
                 SevynOS
               </Text>
               <View style={{ flex: 1 }} />
-              <StatusTray onPowerPress={() => setPowerMenu(true)} />
+              <StatusTray
+                mode={mode}
+                onControlCenterPress={() => {
+                  // The icon toggles the panel (manifest §4a: tapping
+                  // the icon again dismisses it). Opening closes the
+                  // power menu and the dock menu.
+                  if (controlCenter) {
+                    setControlCenter(false);
+                  } else {
+                    setPowerMenu(false);
+                    setDockMenu(null);
+                    setControlCenter(true);
+                  }
+                }}
+                onPowerPress={() => {
+                  setControlCenter(false);
+                  setPowerMenu(true);
+                }}
+              />
             </View>
             {/* Top highlight: a 1px strip just inside the ring. */}
             <View
@@ -328,7 +373,7 @@ export function Shell(): React.ReactElement {
                 right: 1,
                 top: 1,
                 height: 1,
-                backgroundColor: tokens.topbar.glass.highlight.dark,
+                backgroundColor: tokens.topbar.glass.highlight[mode],
               }}
             />
             {/* Bottom shade, same shape, for depth. */}
@@ -339,7 +384,7 @@ export function Shell(): React.ReactElement {
                 right: 1,
                 bottom: 1,
                 height: 1,
-                backgroundColor: tokens.topbar.glass.shade.dark,
+                backgroundColor: tokens.topbar.glass.shade[mode],
               }}
             />
           </View>
@@ -446,6 +491,18 @@ export function Shell(): React.ReactElement {
               </View>
             </React.Fragment>
           ) : null}
+          {/* Control Center (surface (i)): a panel, not a menu —
+          it hangs off the control icon at the bar's right end.
+          Last child, so it paints over the desktop (and over the
+          power menu, which it closes on open). */}
+          {controlCenter ? (
+            <ControlCenter
+              mode={mode}
+              accent={accent}
+              onModeChange={onModeChange}
+              onClose={() => setControlCenter(false)}
+            />
+          ) : null}
           {/* AI button + sidebar: last children, so they paint over the
           desktop (and over the power menu, which they close on
           open). The button hides while the sidebar is open. */}
@@ -453,6 +510,7 @@ export function Shell(): React.ReactElement {
             <AiButton
               onPress={() => {
                 setPowerMenu(false);
+                setControlCenter(false);
                 setAiOpen(true);
               }}
             />

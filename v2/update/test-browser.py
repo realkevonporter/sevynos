@@ -1254,6 +1254,34 @@ def main():
                     {"SEVYN_STATUS_SOCK": status_path})
         check("net status: wifi value comes from statusd",
               "wifi: on" in r.stdout, r.stdout)
+
+        # --- volume: the Control Center slider's statusd half
+        # (surface (i)). `sevyn volume set <n>` writes the statusd
+        # `volume` key (0..100); the tray reads it from the snapshot.
+        # The audiod half is `Sevyn.audioVolume`, not this verb.
+        r = run_cli(binary, ["volume", "set", "80"],
+                    {"SEVYN_STATUS_SOCK": status_path})
+        check("volume set: exit 0", r.returncode == 0, r.stderr)
+        check("volume set: prints volume=80",
+              r.stdout.strip() == "volume=80", r.stdout)
+        deadline = time.time() + 5
+        seen = []
+        while time.time() < deadline:
+            seen = fake.recorded()
+            if "SET volume 80" in seen:
+                break
+            time.sleep(0.05)
+        check("volume set: sends SET volume 80 to statusd",
+              "SET volume 80" in seen, str(seen))
+        for bad in ("101", "-1", "abc"):
+            r = run_cli(binary, ["volume", "set", bad],
+                        {"SEVYN_STATUS_SOCK": status_path})
+            check(f"volume set: {bad} exits 1", r.returncode == 1)
+            check(f"volume set: {bad} names the 0..100 range",
+                  "0..100" in r.stderr, r.stderr)
+        r = run_cli(binary, ["volume", "set"],
+                    {"SEVYN_STATUS_SOCK": status_path})
+        check("volume set: missing value exits 1", r.returncode == 1)
     finally:
         fake.close()
 

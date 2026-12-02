@@ -77,11 +77,11 @@ def new_mask():
     return Image.new("L", (SIZE * SS, SIZE * SS), 0)
 
 
-def mask_to_rgba(mask, size):
+def mask_to_rgba(mask, size, color=(255, 255, 255, 255)):
     m = mask.resize((size, size), Image.LANCZOS)
     rgba = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    white = Image.new("RGBA", (size, size), (255, 255, 255, 255))
-    rgba.paste(white, (0, 0), m)
+    solid = Image.new("RGBA", (size, size), color)
+    rgba.paste(solid, (0, 0), m)
     return rgba
 
 
@@ -375,6 +375,17 @@ def s_volume(d, w):
           fill=255, width=2 * s)
 
 
+def s_control_center(d, w):
+    # Two horizontal sliders (Control Center): track lines + round
+    # knobs at different positions. The knobs are solid circles that
+    # cover the track where they sit — the iOS sliders look.
+    s = SS
+    d.line([(2 * s, 6 * s), (18 * s, 6 * s)], fill=255, width=2 * s)
+    d.line([(2 * s, 14 * s), (18 * s, 14 * s)], fill=255, width=2 * s)
+    d.ellipse([(2.5 * s, 2.5 * s), (9.5 * s, 9.5 * s)], fill=255)
+    d.ellipse([(10.5 * s, 10.5 * s), (17.5 * s, 17.5 * s)], fill=255)
+
+
 SYMBOLS = {
     # name -> (width, height, draw fn)
     "close": (16, 16, s_close),
@@ -385,26 +396,38 @@ SYMBOLS = {
     "wifi": (20, 14, s_wifi),
     "battery": (28, 14, s_battery),
     "volume": (20, 16, s_volume),
+    "control-center": (20, 20, s_control_center),
 }
 
+# Tray symbols that also appear on the light top bar (surface (i)):
+# the white glyphs would be invisible on light glass, so a dark
+# variant (tokens.text.primary, #14141A) is generated into
+# symbols-dark/ and picked by traySymbolPath() in icons.ts.
+DARK_TRAY_SYMBOLS = ("wifi", "battery", "volume", "control-center")
+DARK_GLYPH = (20, 20, 26, 255)  # #14141A
 
-def draw_symbol(name):
+
+def draw_symbol(name, dark=False):
     w, h, fn = SYMBOLS[name]
     mask = Image.new("L", (w * SS, h * SS), 0)
     fn(ImageDraw.Draw(mask), 0)
-    return mask_to_rgba(mask, w) if w == h else _resize_rgba(mask, w, h)
+    color = DARK_GLYPH if dark else (255, 255, 255, 255)
+    if w == h:
+        return mask_to_rgba(mask, w, color)
+    return _resize_rgba(mask, w, h, color)
 
 
-def _resize_rgba(mask, w, h):
+def _resize_rgba(mask, w, h, color=(255, 255, 255, 255)):
     m = mask.resize((w, h), Image.LANCZOS)
     rgba = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    white = Image.new("RGBA", (w, h), (255, 255, 255, 255))
-    rgba.paste(white, (0, 0), m)
+    solid = Image.new("RGBA", (w, h), color)
+    rgba.paste(solid, (0, 0), m)
     return rgba
 
 
 def main():
-    for sub in ("large", "hero", "small", "title", "symbols"):
+    for sub in ("large", "hero", "small", "title", "symbols",
+                "symbols-dark"):
         os.makedirs(os.path.join(OUT, sub), exist_ok=True)
     for app in APPS:
         appicon(app, 80, 12).save(os.path.join(OUT, app + ".png"))
@@ -415,6 +438,9 @@ def main():
             os.path.join(OUT, "title", app + ".png"))
     for name in SYMBOLS:
         draw_symbol(name).save(os.path.join(OUT, "symbols", name + ".png"))
+    for name in DARK_TRAY_SYMBOLS:
+        draw_symbol(name, dark=True).save(
+            os.path.join(OUT, "symbols-dark", name + ".png"))
 
     # Preview sheet: all 16 dock icons in a row on the dock bg.
     sheet = Image.new("RGBA", (16 * 80 + 15 * 8 + 16, 96), (16, 16, 20, 255))

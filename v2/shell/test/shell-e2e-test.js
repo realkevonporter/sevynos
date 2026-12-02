@@ -67,10 +67,29 @@ Sevyn.listApps = () => [
 // a relaunch re-reads it. The written arg is the shell's q()-quoted
 // JSON; unescape it back before storing.
 const orderFiles = {};
+// Control Center (surface (i)): the mode setting is stateful here
+// (like the wallpaper test's swap) so the segmented control's write
+// round-trips; the volume SET records the call and simulates the
+// statusd broadcast (the real SET broadcasts STATUS volume N, and
+// the tray + panel re-render from it).
+let modeSetting = "dark";
+const volumeSets = [];
 Sevyn._execHandler = (cmd) => {
   if (cmd === "sevyn settings get wallpaperStyle") return "0\nwallpaperStyle=default\n";
   if (cmd === "sevyn settings get wallpaperColor") return "0\nwallpaperColor=#090b11\n";
   if (cmd === "sevyn settings get accent") return "0\naccent=violet\n";
+  if (cmd === "sevyn settings get mode") return "0\nmode=" + modeSetting + "\n";
+  if (cmd.startsWith("sevyn settings set mode ")) {
+    modeSetting = cmd.slice("sevyn settings set mode ".length);
+    return "0\nmode=" + modeSetting + "\n";
+  }
+  if (cmd.startsWith("sevyn volume set ")) {
+    const n = cmd.slice("sevyn volume set ".length);
+    volumeSets.push(n);
+    Sevyn._status.volume = n;
+    Sevyn._handlers.status({ key: "volume", value: n });
+    return "0\nvolume=" + n + "\n";
+  }
   // Onboarding gate (piece 2): the shell mounts first-run setup
   // unless onboardingCompleted is "1" (or the skip flag is on).
   // This harness drives the desktop, so the flag is set; the
@@ -220,6 +239,19 @@ const click = (rect) => {
   tap(rect);
   release(rect);
 };
+// A press at an exact point (the slider needs the press position —
+// the value comes from the x). The nodeId is the hit rect's, so the
+// renderer routes the press to it.
+const pressAt = (rect, x, y) => {
+  Sevyn._handlers.pointer({
+    type: "button",
+    x,
+    y,
+    button: 1,
+    pressed: true,
+    nodeId: rect.nodeId,
+  });
+};
 // Pointer motion (the real Wayland host forwards it as "motion").
 const moveTo = (x, y) => {
   Sevyn._handlers.pointer({ type: "motion", x, y });
@@ -361,6 +393,105 @@ const rightClickRect = (rect, x, y) => {
 };
 const findMenuPanel = (ops) =>
   ops.find((o) => o.type === "rect" && o.color === "#1F2937" && o.w === 220);
+// Control Center (surface (i)): the panel is the 320-wide rect
+// in the top-bar glass edge colour (tokens.topbar.glass.edge:
+// #ffffff14 dark, #00000014 light) — the width alone also matches
+// an unrelated 320-wide overlay rect, so the colour pins it.
+const findControlPanel = (ops) =>
+  ops.find(
+    (o) =>
+      o.type === "rect" &&
+      o.w === 320 &&
+      (o.color === "#ffffff14" || o.color === "#00000014"),
+  );
+const controlPanelTexts = (ops) => {
+  const panel = findControlPanel(ops);
+  assert.ok(panel, "control center panel presented");
+  return ops
+    .filter(
+      (o) =>
+        o.type === "text" &&
+        o.x >= panel.x &&
+        o.x < panel.x + panel.w &&
+        o.y >= panel.y &&
+        o.y < panel.y + panel.h,
+    )
+    .map((o) => o.text);
+};
+// The control icon in the tray (28x28 hit area, 20x20 symbol): the
+// smallest hit rect containing the symbol's centre is its Pressable.
+const trayControlRect = (ops) => {
+  const img = ops.find(
+    (o) => o.type === "image" && o.asset.endsWith("symbols/control-center.png"),
+  );
+  assert.ok(img, "control center icon in tray");
+  const cx = img.x + img.w / 2;
+  const cy = img.y + img.h / 2;
+  return smallestRectAt(ops, cx, cy);
+};
+const openControlCenter = () => {
+  click(trayControlRect(lastPresent().ops));
+  const after = lastPresent();
+  assert.ok(findControlPanel(after.ops), "panel opens on icon tap");
+  return after;
+};
+// The segmented control's segments (surface (i)): find the segment
+// Pressable for a label. pressableAtText can't be used here — the
+// mock lays the dock pill at y=32 (the main area's height-0 quirk),
+// so a 61px dock tile overlaps the panel's top row and wins the
+// smallest-rect pick; the segment is 28px tall (tokens.controlCenter
+// .segmentedHeight 32 minus the container's 2px padding on each
+// side), the tile is 61px, so the height pins it. On-device the dock
+// is at the bottom and there is no overlap.
+const segmentRect = (ops, label) => {
+  const t = ops.find((o) => o.type === "text" && o.text === label);
+  assert.ok(t, "text " + label + " present");
+  const cx = t.x + t.w / 2;
+  const cy = t.y + t.h / 2;
+  const hit = ops
+    .filter(
+      (o) =>
+        o.type === "rect" &&
+        o.nodeId != null &&
+        o.nodeId >= 0 &&
+        o.h === 28 &&
+        cx >= o.x &&
+        cx < o.x + o.w &&
+        cy >= o.y &&
+        cy < o.y + o.h,
+    )
+    .sort((a, b) => a.w * a.h - b.w * b.h)[0];
+  assert.ok(hit, "segment pressable for " + label);
+  return hit;
+};
+// The volume track Pressable (surface (i)): the only 56px-tall
+// pressable inside the panel — the brightness track is a plain View
+// (no hit rect), the segments are 28px, and the dock tiles that
+// overlap the panel's top in the mock are 64px. Returns the track
+// rect (its centre y is the row centre) and the track-left from the
+// panel rect (the component's geometry constant: panel + 1 ring +
+// 12 padding + 64 label + 8 gap).
+const volumeTrack = (ops) => {
+  const panel = findControlPanel(ops);
+  assert.ok(panel, "control center panel presented");
+  const track = ops.find(
+    (o) =>
+      o.type === "rect" &&
+      o.nodeId != null &&
+      o.nodeId >= 0 &&
+      o.h === 56 &&
+      o.x >= panel.x &&
+      o.x < panel.x + panel.w &&
+      o.y >= panel.y &&
+      o.y < panel.y + panel.h,
+  );
+  assert.ok(track, "volume track pressable present");
+  return {
+    track,
+    trackLeft: panel.x + 85,
+    rowY: track.y + track.h / 2,
+  };
+};
 const menuTexts = (ops) => {
   const panel = findMenuPanel(ops);
   assert.ok(panel, "menu panel presented");
@@ -1540,6 +1671,180 @@ check("status push re-renders the tray", () => {
     );
     assert.ok(aiButtonRect(after.ops), "button back after close");
   });
+
+  // Control Center (polish surface (i)): the panel hangs off the
+  // control icon at the bar's right end. Baseline: the status-push
+  // test left the volume at 10 — reset it to the mock default (43)
+  // so the % label has a known value.
+  await checkAsync("control center: icon opens the panel with all rows", async () => {
+    Sevyn._status.volume = "43";
+    Sevyn._handlers.status({ key: "volume", value: "43" });
+    const after = openControlCenter();
+    const texts = controlPanelTexts(after.ops);
+    for (const t of [
+      "Light",
+      "Dark",
+      "Volume",
+      "Wi-Fi",
+      "Brightness",
+      "Bluetooth",
+      "Connected",
+    ]) {
+      assert.ok(
+        texts.includes(t),
+        "panel shows " + t + ", texts=" + JSON.stringify(texts),
+      );
+    }
+    assert.ok(
+      texts.filter((t) => t === "SOON").length === 2,
+      "two SOON tags (brightness + Bluetooth), texts=" + JSON.stringify(texts),
+    );
+    assert.ok(
+      texts.some((t) => t === "43%"),
+      "volume % shows status volume",
+    );
+  });
+
+  await checkAsync(
+    "control center: mode switch flips the bar to light and back",
+    async () => {
+      // Light.
+      tap(segmentRect(lastPresent().ops, "Light"));
+      await flush();
+      let after = lastPresent();
+      assert.ok(
+        after.ops.some(
+          (o) => o.type === "rect" && o.color === "#ffffffb3" && o.y === 1 && o.h === 28,
+        ),
+        "bar flips to light glass",
+      );
+      let images = after.ops.filter((o) => o.type === "image").map((o) => o.asset);
+      assert.ok(
+        images.some((a) => a.endsWith("symbols-dark/wifi.png")),
+        "tray wifi goes dark in light mode",
+      );
+      assert.ok(
+        images.some((a) => a.endsWith("symbols-dark/control-center.png")),
+        "control icon goes dark in light mode",
+      );
+      assert.ok(
+        images.some((a) => a.endsWith("symbols-dark/volume.png")),
+        "tray volume goes dark in light mode",
+      );
+      // Dark (restore).
+      tap(segmentRect(after.ops, "Dark"));
+      await flush();
+      after = lastPresent();
+      assert.ok(
+        after.ops.some(
+          (o) => o.type === "rect" && o.color === "#ffffff1f" && o.y === 1 && o.h === 28,
+        ),
+        "bar flips back to dark glass",
+      );
+      images = after.ops.filter((o) => o.type === "image").map((o) => o.asset);
+      assert.ok(
+        images.some((a) => a.endsWith("symbols/wifi.png")),
+        "tray wifi back to white",
+      );
+    },
+  );
+
+  await checkAsync("control center: volume drag writes audiod + statusd", async () => {
+    const ops = lastPresent().ops;
+    const { track, rowY } = volumeTrack(ops);
+    const before = volumeSets.length;
+    pressAt(track, 860, rowY); // value 50
+    moveTo(900, rowY); // value 76
+    release(track, 900, rowY);
+    await flush();
+    assert.ok(
+      volumeSets.length === before + 1 && volumeSets[before] === "76",
+      "sevyn volume set 76 run, sets=" + JSON.stringify(volumeSets),
+    );
+    assert.ok(
+      Sevyn._audio.calls.some((c) => c === "VOLUME 76"),
+      "audiod VOLUME 76, calls=" + JSON.stringify(Sevyn._audio.calls),
+    );
+    const after = lastPresent();
+    const texts = after.ops.filter((o) => o.type === "text").map((o) => o.text);
+    assert.ok(
+      texts.some((t) => t === "Vol 76"),
+      "tray shows Vol 76",
+    );
+    assert.ok(
+      texts.some((t) => t === "76%"),
+      "panel shows 76%",
+    );
+  });
+
+  await checkAsync("control center: volume tap sets the value", async () => {
+    const ops = lastPresent().ops;
+    const { track, rowY } = volumeTrack(ops);
+    const before = volumeSets.length;
+    pressAt(track, 822, rowY); // value 25
+    release(track, 822, rowY);
+    await flush();
+    assert.ok(
+      volumeSets.length === before + 1 && volumeSets[before] === "25",
+      "sevyn volume set 25 run, sets=" + JSON.stringify(volumeSets),
+    );
+    assert.ok(
+      Sevyn._audio.calls.some((c) => c === "VOLUME 25"),
+      "audiod VOLUME 25, calls=" + JSON.stringify(Sevyn._audio.calls),
+    );
+  });
+
+  await checkAsync(
+    "control center: dimmed rows write nothing, dismiss works three ways",
+    async () => {
+      const ops = lastPresent().ops;
+      // Tapping the dimmed brightness row writes nothing and keeps
+      // the panel open (the inner container swallows the tap).
+      const brightText = ops.find((o) => o.type === "text" && o.text === "Brightness");
+      assert.ok(brightText, "Brightness label present");
+      const brightY = brightText.y + brightText.h / 2;
+      const panel = findControlPanel(ops);
+      const before = volumeSets.length;
+      const audioBefore = Sevyn._audio.calls.length;
+      pressAt(smallestRectAt(ops, panel.x + 150, brightY), panel.x + 150, brightY);
+      release(
+        smallestRectAt(lastPresent().ops, panel.x + 150, brightY),
+        panel.x + 150,
+        brightY,
+      );
+      await flush();
+      assert.ok(volumeSets.length === before, "no volume write from brightness tap");
+      assert.ok(
+        Sevyn._audio.calls.length === audioBefore,
+        "no audiod call from brightness tap",
+      );
+      assert.ok(findControlPanel(lastPresent().ops), "panel stays open");
+      // Dismiss via backdrop: (100, 400) is empty desktop, clear of
+      // the icons and the dock band.
+      click(smallestRectAt(lastPresent().ops, 100, 400));
+      assert.equal(
+        findControlPanel(lastPresent().ops),
+        undefined,
+        "panel dismissed by backdrop",
+      );
+      // Dismiss via Esc.
+      openControlCenter();
+      Sevyn._handlers.key({ key: 1, pressed: true }); // Esc
+      assert.equal(
+        findControlPanel(lastPresent().ops),
+        undefined,
+        "panel dismissed by Esc",
+      );
+      // Dismiss via the icon again (it toggles).
+      openControlCenter();
+      click(trayControlRect(lastPresent().ops));
+      assert.equal(
+        findControlPanel(lastPresent().ops),
+        undefined,
+        "panel dismissed by icon toggle",
+      );
+    },
+  );
 
   console.log(`\n${passed} shell e2e checks passed`);
 })().catch((e) => {
