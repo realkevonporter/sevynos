@@ -301,10 +301,36 @@ fi
 echo "building with $JOBS parallel jobs"
 
 # --- configure + build ------------------------------------------------------
+# A CMake build dir whose CMakeCache.txt was generated for a different
+# source dir or a different absolute path cannot be reconfigured — CMake
+# dies with "the source … does not match the source used to generate
+# cache". That is exactly what a CI cache restore delivers after a pin
+# change or across runners (different $GITHUB_WORKSPACE path — the
+# fabric cache is shared between the GitHub-hosted host-compile job
+# and the self-hosted image jobs, so a restored build dir can carry a
+# CMakeCache.txt created under /home/runner/actions-runner-N/_work
+# while this job runs under /home/runner/work). The marker check above
+# already skipped the up-to-date case, so reaching here means a
+# rebuild — drop a build dir whose cache is stale for this source/path
+# instead of dying at configure. A matching cache is kept, so an
+# interrupted build still resumes incrementally.
+drop_stale_build_dir() {
+  _src="$1"; _build="$2"
+  if [ -f "$_build/CMakeCache.txt" ]; then
+    _cached_src="$(grep '^CMAKE_HOME_DIRECTORY:' "$_build/CMakeCache.txt" | sed 's/^[^=]*=//')"
+    _cached_dir="$(grep '^CMAKE_CACHEFILE_DIR:' "$_build/CMakeCache.txt" | sed 's/^[^=]*=//')"
+    if [ "$_cached_src" != "$_src" ] || [ "$_cached_dir" != "$_build" ]; then
+      echo "dropping stale build dir $_build (cached source $_cached_src, dir $_cached_dir)"
+      rm -rf "$_build"
+    fi
+  fi
+}
+
 # Force the fabric target to re-archive from its OBJECT inputs: the
 # merge below extracts $FABRIC_A as an input, so a stale archive from
 # an earlier (e.g. pre-fix) run would carry its objects forward.
 rm -f "$BUILD_DIR/libfabric.a"
+drop_stale_build_dir "$HOST_DIR/fabric" "$BUILD_DIR"
 cmake -S "$HOST_DIR/fabric" -B "$BUILD_DIR" \
   -DCMAKE_BUILD_TYPE=Release \
   -DBUILD_SHARED_LIBS=OFF \
