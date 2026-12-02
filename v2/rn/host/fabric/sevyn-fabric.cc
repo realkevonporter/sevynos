@@ -16,13 +16,17 @@
 //   3. SchedulerToolbox (component registry factory, runtime
 //      executor, event-beat factory) + Scheduler + UIManagerBinding
 //      (installs global.nativeFabricUIManager, which the JS Fabric
-//      renderer calls through).
+//      renderer calls through) + the callable-module registry
+//      (installs global.RN$registerCallableModule, which the bundle's
+//      registerCallableModule calls when RN$Bridgeless is true).
 //   4. The single root surface (SurfaceId 1, one surface, one root),
 //      constrained to the surface size, LTR, then registered +
 //      started (start() calls UIManager::startSurface, which creates
 //      the root ShadowTree; the bundle's runApplication renders into
 //      it).
 #include "sevyn-fabric.h"
+
+#include <unordered_map>
 
 #include <jsi/jsi.h>
 #include <react/renderer/componentregistry/ComponentDescriptorProvider.h>
@@ -107,6 +111,14 @@ struct FabricRuntime::Impl {
   int width = 0;
   int height = 0;
   std::string moduleName;
+  // Callable modules registered by the bundle through
+  // global.RN$registerCallableModule (Meta's ReactInstance keeps the
+  // same map; its callFunctionOnModule reads it back). Nothing on
+  // SevynOS reads it back yet — AppRegistryBinding::startSurface reads
+  // global.RN$AppRegistry directly — so the map is write-only in B1b.
+  // A callFunctionOnModule accessor is B1c/B2 work, if event dispatch
+  // needs native -> JS calls.
+  std::unordered_map<std::string, facebook::jsi::Function> callableModules;
 };
 
 FabricRuntime::FabricRuntime(
@@ -152,6 +164,54 @@ FabricRuntime::FabricRuntime(
   impl_->delegate = std::make_unique<SevynSchedulerDelegate>();
   impl_->scheduler = std::make_unique<Scheduler>(toolbox, nullptr, impl_->delegate.get());
   UIManagerBinding::createAndInstallIfNeeded(runtime, impl_->scheduler->getUIManager());
+
+  // 3.5. Callable-module registry (ReactInstance parity). Meta's
+  // bridgeless runtime installs global.RN$registerCallableModule; the
+  // vendored registerCallableModule.js calls it whenever
+  // global.RN$Bridgeless is true (env.js sets it), and the bundle's
+  // first registration is AppRegistry itself — without this global the
+  // bundle throws "undefined is not a function" at load, before any
+  // Fabric marker can print. The factories are stored in the Impl;
+  // the host function validates its arguments exactly as Meta's does,
+  // so a malformed call throws a catchable jsi::JSError (which the
+  // host's bundle-eval catch logs as "HOST bundle failed") instead of
+  // crashing. Capture follows the eventBeatFactory precedent below
+  // (raw Impl pointer): the host destroys the FabricRuntime before
+  // the Hermes runtime and never evaluates JS afterwards, so the
+  // function is never called with a dead Impl.
+  runtime.global().setProperty(
+      runtime,
+      "RN$registerCallableModule",
+      facebook::jsi::Function::createFromHostFunction(
+          runtime,
+          facebook::jsi::PropNameID::forAscii(runtime, "registerCallableModule"),
+          2,
+          [impl = impl_.get()](
+              facebook::jsi::Runtime& rt, const facebook::jsi::Value& /*unused*/,
+              const facebook::jsi::Value* args, size_t count) {
+            if (count != 2) {
+              throw facebook::jsi::JSError(
+                  rt, "registerCallableModule requires exactly 2 arguments");
+            }
+            if (!args[0].isString()) {
+              throw facebook::jsi::JSError(
+                  rt,
+                  "The first argument to registerCallableModule must be a "
+                  "string (the name of the JS module).");
+            }
+            if (!args[1].isObject() ||
+                !args[1].getObject(rt).isFunction(rt)) {
+              throw facebook::jsi::JSError(
+                  rt,
+                  "The second argument to registerCallableModule must be "
+                  "a function that returns the JS module.");
+            }
+            auto name = args[0].asString(rt).utf8(rt);
+            impl->callableModules.emplace(
+                std::move(name),
+                args[1].getObject(rt).getFunction(rt));
+            return facebook::jsi::Value::undefined();
+          }));
 
   // 4. The single root surface (SurfaceId 1), constrained to the
   // surface size, LTR, then registered + started.

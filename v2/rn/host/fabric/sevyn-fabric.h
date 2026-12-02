@@ -86,7 +86,8 @@ class FabricRuntime {
 };
 
 // Create + start the Fabric runtime for one surface, and install the
-// UIManagerBinding + RuntimeSchedulerBinding into the Hermes runtime.
+// UIManagerBinding + RuntimeSchedulerBinding and the callable-module
+// registry (global.RN$registerCallableModule) into the Hermes runtime.
 // Must be called on the JS thread, before the bundle is evaluated. The
 // surface is started separately, after the bundle is evaluated, by
 // startSurface() — starting it here would invoke the bundle's
