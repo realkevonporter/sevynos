@@ -2160,23 +2160,29 @@ python3 "$ROOT/image/make-disk-image.py" \
   || { echo "error: disk image build failed" >&2; exit 1; }
 
 # Genesis image size budget: GitHub caps release assets at 2 GiB
-# (2,147,483,648 bytes) and the nightly publish guard fails at >= cap
-# — the M13 nightly on main d479fdb7 failed exactly this way, the
-# image hitting the cap after sample-media seeding grew the data disk
-# by ~32 MiB. This builder stages no sample media and no Weston, but
-# the data-disk default dominates the size, so enforce the cap here:
-# hard fail at the cap, warn within 47 MiB of it.
+# (2,147,483,648 bytes). The published asset is sevynos.img.gz — the raw
+# image is never published (public-build.yml publishes only the .gz, and
+# the raw image sits at its partition-layout floor of 2 GiB by
+# construction: 1152 MiB ESP + 2x(kernel+initramfs)+33 MiB data + 2 MiB
+# GPT). Enforce the cap on the .gz, not the raw image: a raw-image check
+# fails on any content growth past ~430 MiB even though the .gz has
+# ~1.2 GiB of headroom (measured 857.5 MiB on the nightly from 06766f19).
+# The nightly's own "Guard release assets" step remains the second check.
 GENESIS_IMG="$OUT/sevynos-genesis.img"
 GENESIS_IMG_BYTES=$(stat -c %s "$GENESIS_IMG")
+gzip -9 -k "$GENESIS_IMG" \
+  || { echo "error: gzip of genesis image failed" >&2; exit 1; }
+GENESIS_IMG_GZ="$GENESIS_IMG.gz"
+GENESIS_IMG_GZ_BYTES=$(stat -c %s "$GENESIS_IMG_GZ")
 GENESIS_IMG_CAP=2147483648
 GENESIS_IMG_WARN=2100000000
-echo "Genesis image size: $GENESIS_IMG_BYTES bytes (cap $GENESIS_IMG_CAP)"
-if [ "$GENESIS_IMG_BYTES" -ge "$GENESIS_IMG_CAP" ]; then
-  echo "error: Genesis image is $GENESIS_IMG_BYTES bytes, at or over the 2 GiB GitHub release-asset cap ($GENESIS_IMG_CAP) — it cannot publish" >&2
+echo "Genesis image size: $GENESIS_IMG_GZ_BYTES bytes gzipped (cap $GENESIS_IMG_CAP; raw $GENESIS_IMG_BYTES bytes)"
+if [ "$GENESIS_IMG_GZ_BYTES" -ge "$GENESIS_IMG_CAP" ]; then
+  echo "error: Genesis image is $GENESIS_IMG_GZ_BYTES bytes gzipped, at or over the 2 GiB GitHub release-asset cap ($GENESIS_IMG_CAP) — it cannot publish" >&2
   exit 1
 fi
-if [ "$GENESIS_IMG_BYTES" -ge "$GENESIS_IMG_WARN" ]; then
-  echo "warning: Genesis image is $GENESIS_IMG_BYTES bytes, within $((GENESIS_IMG_CAP - GENESIS_IMG_BYTES)) bytes of the 2 GiB cap" >&2
+if [ "$GENESIS_IMG_GZ_BYTES" -ge "$GENESIS_IMG_WARN" ]; then
+  echo "warning: Genesis image is $GENESIS_IMG_GZ_BYTES bytes gzipped, within $((GENESIS_IMG_CAP - GENESIS_IMG_GZ_BYTES)) bytes of the 2 GiB cap" >&2
 fi
 
 echo "Built Genesis image in $OUT (kernel $kernel_version, OS version $os_version)"
