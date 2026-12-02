@@ -19,7 +19,7 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 HOST="${1:-/tmp/sevyn-rn-host}"
-DEPS_DIR="${2:-$ROOT/v2/rn/host/deps}"
+DEPS_DIR="${2:-$ROOT/rn/host/deps}"
 HERMESC="$DEPS_DIR/prefix/bin/hermesc"
 [ -x "$HOST" ] || { echo "error: host binary not found: $HOST" >&2; exit 1; }
 [ -x "$HERMESC" ] || { echo "error: hermesc not found: $HERMESC (run build-deps.sh first)" >&2; exit 1; }
@@ -28,7 +28,7 @@ WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT INT TERM
 
 # --- Stage the Metro toolchain (same assembly as build-m9-image.sh) ---
-APP_BUILD_DIR="$ROOT/v2/app-build"
+APP_BUILD_DIR="$ROOT/app-build"
 if [ ! -d "$APP_BUILD_DIR/node_modules" ]; then
   (cd "$APP_BUILD_DIR" && npm ci --no-audit --no-fund)
 fi
@@ -39,13 +39,13 @@ cp "$APP_BUILD_DIR/build-metro.mjs" "$APP_BUILD_DIR/metro.config.js" "$APP_BUILD
 cp "$APP_BUILD_DIR/stubs/"*.js "$TOOLCHAIN/stubs/"
 cp "$APP_BUILD_DIR/rn/"*.js "$TOOLCHAIN/rn/"
 cp -a "$APP_BUILD_DIR/node_modules" "$TOOLCHAIN/node_modules"
-cp -a "$ROOT/v2/rn/renderer" "$TOOLCHAIN/renderer"
-cp "$ROOT/v2/apps/src/host.ts" "$TOOLCHAIN/host.ts"
+cp -a "$ROOT/rn/renderer" "$TOOLCHAIN/renderer"
+cp "$ROOT/apps/src/host.ts" "$TOOLCHAIN/host.ts"
 ln -s "$HERMESC" "$TOOLCHAIN/hermesc"
 
 # --- Build the fabric hello bundle ---
-SEVYN_RN_VENDOR="$ROOT/v2/rn/vendor/react-native-0.88" node "$TOOLCHAIN/build-user-app.mjs" \
-  --src "$ROOT/v2/apps/test/rn-fabric-hello" \
+SEVYN_RN_VENDOR="$ROOT/rn/vendor/react-native-0.88" node "$TOOLCHAIN/build-user-app.mjs" \
+  --src "$ROOT/apps/test/rn-fabric-hello" \
   --out "$WORK/rn-fabric-hello.sevyn" \
   --toolchain "$TOOLCHAIN" --bundler metro --renderer fabric
 [ -f "$WORK/rn-fabric-hello.sevyn" ] || { echo "error: rn-fabric-hello.sevyn not built" >&2; exit 1; }
