@@ -133,13 +133,13 @@ FabricRuntime::FabricRuntime(
   };
   impl_->runtimeScheduler = std::make_shared<RuntimeScheduler>(runtimeExecutor);
   impl_->contextContainer->insert(
-      RuntimeSchedulerKey, std::weak_ptr<RuntimeScheduler>(impl->runtimeScheduler));
+      RuntimeSchedulerKey, std::weak_ptr<RuntimeScheduler>(impl_->runtimeScheduler));
   impl_->runtimeSchedulerBinding =
-      RuntimeSchedulerBinding::createAndInstallIfNeeded(runtime, impl->runtimeScheduler);
+      RuntimeSchedulerBinding::createAndInstallIfNeeded(runtime, impl_->runtimeScheduler);
 
   // 3. SchedulerToolbox + Scheduler + UIManagerBinding.
   SchedulerToolbox toolbox;
-  toolbox.contextContainer = impl->contextContainer;
+  toolbox.contextContainer = impl_->contextContainer;
   toolbox.componentRegistryFactory = &makeRegistry;
   toolbox.runtimeExecutor = runtimeExecutor;
   toolbox.eventBeatFactory = [impl = impl_.get()](std::shared_ptr<EventBeat::OwnerBox> ownerBox) {
