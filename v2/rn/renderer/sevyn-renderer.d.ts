@@ -42,11 +42,15 @@ export interface AppSnapshot {
 export function subscribeApps(fn: () => void): () => void;
 export function getAppsSnapshot(): AppSnapshot;
 // Window state store for useSyncExternalStore (title-bar ▢ / ❐,
-// fullscreen, and the active/inactive dimming).
+// fullscreen, and the active/inactive dimming). topEdge is the S1
+// top-edge reveal: while fullscreen the window controls are hidden
+// until the pointer goes to the top edge, and only then do they
+// appear (the revealed middle button exits fullscreen).
 export interface WindowStateSnapshot {
   maximized: boolean;
   fullscreen: boolean;
   active: boolean;
+  topEdge: boolean;
 }
 export function subscribeWindowState(fn: () => void): () => void;
 export function getWindowStateSnapshot(): WindowStateSnapshot;

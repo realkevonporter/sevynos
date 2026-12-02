@@ -1073,9 +1073,9 @@ check(
 );
 
 // --- Window state store (polish surface (b)) -------------------------
-// The host reports the window-state triple (state + fullscreen +
-// active) via Sevyn.onWindowState; the store snapshot is
-// {maximized, fullscreen, active} and a subscribed title bar
+// The host reports the window-state 4-tuple (state + fullscreen +
+// active + topEdge) via Sevyn.onWindowState; the store snapshot is
+// {maximized, fullscreen, active, topEdge} and a subscribed title bar
 // re-renders from it.
 function WindowStateApp() {
   const snap = React.useSyncExternalStore(
@@ -1099,6 +1099,7 @@ check("window state: initial snapshot is windowed, active", () => {
     maximized: false,
     fullscreen: false,
     active: true,
+    topEdge: false,
   });
   assert.ok(
     lastTexts().some((t) => t === "maximized=false fullscreen=false active=true"),
@@ -1116,6 +1117,7 @@ check("window state: maximize event flips maximized and re-renders", () => {
     maximized: true,
     fullscreen: false,
     active: true,
+    topEdge: false,
   });
   assert.ok(
     lastTexts().some((t) => t === "maximized=true fullscreen=false active=true"),
@@ -1133,6 +1135,7 @@ check("window state: fullscreen event flips fullscreen, maximize clears", () => 
     maximized: false,
     fullscreen: true,
     active: true,
+    topEdge: false,
   });
   assert.ok(
     lastTexts().some((t) => t === "maximized=false fullscreen=true active=true"),
@@ -1150,6 +1153,7 @@ check("window state: focus leave dims (active=false) and re-renders", () => {
     maximized: false,
     fullscreen: false,
     active: false,
+    topEdge: false,
   });
   assert.ok(
     lastTexts().some((t) => t === "maximized=false fullscreen=false active=false"),
@@ -1163,6 +1167,7 @@ check("window state: an event without active stays active (older host)", () => {
     maximized: false,
     fullscreen: false,
     active: true,
+    topEdge: false,
   });
 });
 
@@ -1172,9 +1177,51 @@ check("window state: a duplicate event does not re-present", () => {
   assert.equal(
     Sevyn._presents.length,
     presentsBefore,
-    "no re-render for an unchanged triple",
+    "no re-render for an unchanged 4-tuple",
   );
 });
+
+check(
+  "window state: topEdge event reveals controls, missing topEdge stays hidden",
+  () => {
+    Sevyn._handlers.windowState({
+      state: "normal",
+      fullscreen: true,
+      active: true,
+      topEdge: true,
+    });
+    assert.deepEqual(renderer.getWindowStateSnapshot(), {
+      maximized: false,
+      fullscreen: true,
+      active: true,
+      topEdge: true,
+    });
+    // No topEdge field (an older host) means not revealed.
+    Sevyn._handlers.windowState({
+      state: "normal",
+      fullscreen: true,
+      active: true,
+    });
+    assert.deepEqual(renderer.getWindowStateSnapshot(), {
+      maximized: false,
+      fullscreen: true,
+      active: true,
+      topEdge: false,
+    });
+    // Restore the windowed, unrevealed snapshot for the sections below.
+    Sevyn._handlers.windowState({
+      state: "normal",
+      fullscreen: false,
+      active: true,
+    });
+    assert.deepEqual(renderer.getWindowStateSnapshot(), {
+      maximized: false,
+      fullscreen: false,
+      active: true,
+      topEdge: false,
+    });
+  },
+);
 
 // Restore the shell tree for a clean end state.
 renderer.update(h(App));

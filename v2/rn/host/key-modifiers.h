@@ -82,6 +82,8 @@ class KeyModifiers {
   bool ctrl() const { return ctrlLeft_ || ctrlRight_; }
   bool alt() const { return altLeft_ || altRight_; }
   bool super() const { return metaLeft_ || metaRight_; }
+  // Any modifier held (any key of any pair).
+  bool any() const { return shift() || ctrl() || alt() || super(); }
   // Meta is the Super key on evdev — same state, second name.
   bool meta() const { return super(); }
 
@@ -106,6 +108,13 @@ class KeyModifiers {
 // unit) must keep working, and Ctrl+Q is not a SevynOS chord.
 inline constexpr uint32_t kQuitF4Key = 62;  // KEY_F4 (linux/input-event-codes.h)
 inline constexpr uint32_t kQuitQKey = 16;   // KEY_Q
+// Fullscreen exit (S1): Esc leaves fullscreen. It is a bare key, not
+// a chord — no modifiers — and it fires on the press (the release
+// is swallowed with it while fullscreen, so the app never sees
+// either half). F11 is deliberately NOT an exit here: as a toggle
+// it would need the enter path, which S1 deletes (fullscreen entry
+// is compositor-only after S1).
+inline constexpr uint32_t kEscKey = 1;  // KEY_ESC (linux/input-event-codes.h)
 
 inline bool isQuitShortcut(uint32_t key, bool pressed,
                            const KeyModifiers& modifiers) {

@@ -23,7 +23,6 @@
 #include <vector>
 
 #include <wayland-client.h>
-#include <wayland-cursor.h>
 
 #include "common.h"
 #include "file-drag.h"
@@ -222,31 +221,45 @@ class Wayland {
   // the new surface's first configure. A maximized window is
   // re-maximized on the new surface.
   void remap();
-  // Window state (xdg_toplevel): minimize hides the window (a dock
-  // click restores it via remap); maximize/unmaximize toggle the
-  // maximized state and setFullscreen/unsetFullscreen toggle the
-  // fullscreen state, both confirmed by the compositor through the
-  // configure states array (see maximized()/appFullscreen()).
-  void minimize();
-  void maximize();
-  void unmaximize();
-  void setFullscreen();
+  // Window state (xdg_toplevel): after S1 the host initiates no
+  // window management — the compositor frame owns minimize,
+  // maximize and fullscreen entry. The one verb that stays is the
+  // fullscreen EXIT: Esc and the top-edge reveal's exit button both
+  // call unsetFullscreen(), confirmed by the compositor through the
+  // configure states array (see appFullscreen()).
   void unsetFullscreen();
   bool maximized() const { return maximized_; }
   bool appFullscreen() const { return appFullscreen_; }
   // Fired when the compositor's configure changes the maximized or
-  // fullscreen flag (maximize/unmaximize, setFullscreen/
-  // unsetFullscreen, or a title-bar drag that restores a maximized
-  // window), and when keyboard focus enters/leaves the window (the
-  // active flag). The host forwards the full triple to JS, which
-  // renders the title bar from it (glyph, fullscreen, dimming).
-  // fullscreen_ (the shell's own fullscreen surface) is a different
-  // flag: this handler never fires for the shell.
-  using WindowStateHandler =
-      std::function<void(bool maximized, bool fullscreen, bool active)>;
+  // fullscreen flag (a title-bar drag that restores a maximized
+  // window, or the compositor's own frame actions), when keyboard
+  // focus enters/leaves the window (the active flag), and when the
+  // top-edge reveal arms or disarms while fullscreen (the topEdge
+  // flag — see kTopEdgeRevealArmY). The host forwards the full
+  // 4-tuple to JS, which renders the title bar from it (glyph,
+  // fullscreen, dimming, and whether the window controls are
+  // revealed). fullscreen_ (the shell's own fullscreen surface) is
+  // a different flag: this handler never fires for the shell.
+  using WindowStateHandler = std::function<void(bool maximized, bool fullscreen,
+                                                bool active, bool topEdge)>;
   void setWindowStateHandler(WindowStateHandler h) {
     windowStateHandler_ = h;
   }
+  // Notify JS of the current window state (maximized / fullscreen /
+  // active / top-edge reveal). The RnHost side dedupes, so calling
+  // this on every pointer motion while fullscreen is cheap and
+  // self-healing (a remap that suppressed the configure notify
+  // re-syncs on the next motion).
+  void notifyWindowState();
+  // Top-edge reveal arm/disarm evaluation (S1 fix, 2026-11-30):
+  // called from both onPointerMotion and onPointerEnter, after the
+  // pointer position is updated. The enter path is required: when
+  // the pointer's focus changes, the compositor sends
+  // wl_pointer.enter with no motion event, so a motion-only
+  // trigger never arms the reveal for a pointer that was over the
+  // compositor frame (the QMP tablet's first abs move enters the
+  // surface at the target point). No-op unless fullscreen.
+  void updateTopEdgeReveal();
   // Preferred output mode (0,0 when no wl_output mode arrived).
   int outputWidth() const { return outputWidth_; }
   int outputHeight() const { return outputHeight_; }
@@ -281,9 +294,6 @@ class Wayland {
   bool ensureGenesis();
   void requestFrame();
   void flushPending();
-  // Set the pointer cursor (default arrow) from the enter serial.
-  // Loads the theme lazily on first enter; a no-op until then.
-  void setCursor(uint32_t serial);
 
   // Listener entry points (static so they can be C callbacks).
   static void onRegistryGlobal(void* data, wl_registry* registry,
@@ -495,14 +505,6 @@ class Wayland {
   bool genesisDead_ = false;
   wl_pointer* pointer_ = nullptr;
   wl_keyboard* keyboard_ = nullptr;
-  // Pointer cursor: one static arrow for the whole shell/apps. The
-  // theme is loaded lazily on first pointer enter (shm_ is bound by
-  // then); cursor_ is owned by the theme, not by us.
-  wl_cursor_theme* cursorTheme_ = nullptr;
-  wl_cursor* cursor_ = nullptr;
-  wl_surface* cursorSurface_ = nullptr;
-  bool cursorTried_ = false;
-  bool cursorLogged_ = false;
 
   std::unique_ptr<Painter> painters_[2];
   wl_buffer* buffers_[2] = {nullptr, nullptr};
@@ -531,12 +533,13 @@ class Wayland {
 
   // Maximized state from the compositor's configure states array
   // (xdg_toplevel state MAXIMIZED). Set only by the configure
-  // handler — never assumed from a maximize() call.
+  // handler — never assumed from a request (the host initiates no
+  // window management after S1; the compositor frame owns it).
   bool maximized_ = false;
   // Fullscreen state of an APP window, from the configure states
   // array (xdg_toplevel state FULLSCREEN). Set only by the configure
-  // handler — never assumed from a setFullscreen() call. Distinct
-  // from fullscreen_ above, which marks the SHELL's own fullscreen
+  // handler — never assumed from a request. Distinct from
+  // fullscreen_ above, which marks the SHELL's own fullscreen
   // surface (an app window is never fullscreen_).
   bool appFullscreen_ = false;
   // Keyboard focus: true while the compositor has given this window
@@ -546,15 +549,24 @@ class Wayland {
   // starting false would render every title bar dimmed until the
   // first Enter arrives.
   bool active_ = true;
-  // Title-bar double-click (maximize toggle): timestamp of the last
-  // press in the move region, from the Wayland event clock.
-  uint32_t lastTitleBarPressMs_ = 0;
-  bool haveLastTitleBarPress_ = false;
+  // Top-edge reveal (S1, Kevon's ruling 2026-11-30): while an app
+  // window is fullscreen, the window controls are hidden until the
+  // pointer goes to the top edge — the macOS pattern. The host owns
+  // the trigger (it sees every pointer enter and motion); JS only renders the
+  // revealed controls. Armed when the pointer is in the top
+  // kTopEdgeRevealArmY px, disarmed when it drops below
+  // kTopEdgeRevealHideY (the 40px RN title bar + 4px slack, so the
+  // pointer can travel from the edge down to the revealed buttons
+  // without disarming), on pointer-leave, and on fullscreen exit.
+  // Reported to JS through the window-state handler's topEdge flag.
+  bool topEdgeReveal_ = false;
+  static constexpr double kTopEdgeRevealArmY = 6;
+  static constexpr double kTopEdgeRevealHideY = 44;
   // While remap() recreates the surface, the new surface's initial
   // configure carries no states — suppress the state handler there
   // so a maximized window does not flicker to "restored" mid-remap.
   bool suppressWindowState_ = false;
-  // While a maximize/unmaximize is in flight (set_*_maximized sent,
+  // While a fullscreen exit is in flight (unsetFullscreen sent,
   // configure not yet processed), presents are deferred (see
   // doPresent). A commit at the OLD size after the request but
   // before the configure poisons the compositor's reposition: Weston
@@ -567,36 +579,10 @@ class Wayland {
   // presents exactly such an old-size frame, so the gate has to live
   // here, not in the JS. Cleared by onXdgToplevelConfigure.
   bool sizeChangePending_ = false;
-  // After a maximize/unmaximize configure, commit once more when the
-  // frame callback for the first frame at the new size fires. The
-  // compositor (Weston on DRM) repositions a window on commit, but
-  // the first post-configure commit can land before it has armed
-  // the reposition — the window then sits at its cascade position
-  // at the new size until a later commit (in CI the maximized
-  // calculator only reached (0,0) when the Files launch
-  // re-evaluated the scene). A settle commit after the first
-  // presented frame gives the compositor a second,
-  // definitely-armed chance. Set on any maximize/unmaximize
-  // configure, consumed once in onFrameDone.
-  bool maximizeSettlePending_ = false;
-  // Pre-maximize size, saved when a maximize configure lands. On
-  // unmaximize Weston may send a configure with no size (0,0) or
-  // echo the maximized size; without a saved size the host would
-  // keep the maximized size and the window would stay fullscreen
-  // (its header at y=0, invisible to the check's y0=48 band).
-  int savedWidth_ = 0;
-  int savedHeight_ = 0;
-  // Set in onXdgToplevelConfigure when an unmaximize configure
-  // carries no size (or echoes the maximized size): the host must
-  // restore to the saved pre-maximize size, but NOT in that
-  // handler. The compositor only clears its maximized bookkeeping
-  // when the client acks the configure (onXdgSurfaceConfigure),
-  // and committing 800x500 before the ack makes Weston raise
-  // xdg_wm_base error 4 ("geometry does not match the configured
-  // maximized state") and kill the connection. So the resize is
-  // deferred to onXdgSurfaceConfigure, which acks first and then
-  // applies the pending restore.
-  bool restorePending_ = false;
+  // Restore sizes are the compositor's job now (S1): on unmaximize /
+  // unfullscreen the compositor sends the restored size (or a
+  // sizeless configure the host honors by keeping its size — the
+  // compositor repositions on the ack). No saved-size machinery.
   WindowStateHandler windowStateHandler_;
 
   // Modifier state (Ctrl / Alt / Super / Shift), tracked by evdev
@@ -614,22 +600,6 @@ class Wayland {
   FrameHandler frameHandler_;
   CloseHandler closeHandler_;
   SizeHandler sizeHandler_;
-
-  // M9 window geometry: the title bar is 40px on every app surface
-  // (template + Settings/Terminal/Files/Browser, polish surface (b);
-  // tokens.window.titleBarHeight), and the close X lives in the
-  // rightmost ~40px of it. The move region is the title bar minus
-  // the button zone; the resize zones are 8px strips on the right
-  // and bottom edges (+ the bottom-right corner). Minimum window
-  // size after a resize drag.
-  // The button zone is 100px: three 28px buttons (minimize,
-  // fullscreen, close) + 12px right padding. A press inside it must
-  // reach the JS Pressables, never start a move drag.
-  static constexpr int kTitleBarHeight = 40;
-  static constexpr int kCloseZoneWidth = 100;
-  static constexpr int kResizeEdge = 8;
-  static constexpr int kMinWidth = 480;
-  static constexpr int kMinHeight = 320;
 
   double pointerX_ = 0, pointerY_ = 0;
 
