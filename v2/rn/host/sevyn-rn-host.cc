@@ -325,7 +325,7 @@ class RnHost {
          std::string appName, std::string appColor, std::string appGlyph,
          std::set<std::string> permissions, bool headless = false,
          int headlessSeconds = 0, std::string headlessOut = "",
-         std::string headlessInput = "")
+         std::string headlessInput = "", std::string openFile = "")
       : width_(width),
         height_(height),
         bundle_(std::move(bundle)),
@@ -337,7 +337,8 @@ class RnHost {
         headless_(headless),
         headlessSeconds_(headlessSeconds),
         headlessOut_(std::move(headlessOut)),
-        headlessInput_(std::move(headlessInput)) {}
+        headlessInput_(std::move(headlessInput)),
+        openFile_(std::move(openFile)) {}
 
   // Stop the subscriber threads FIRST, while every member their
   // handlers touch (statusMutex_/statusQueue_/statusSnapshot_,
@@ -422,11 +423,15 @@ class RnHost {
   std::string bundle_;
   // App identity: empty for the shell. appd launches apps with
   // --app <id> --name <name> --color <#rrggbb> --glyph <letter>
-  // --permissions <csv>.
+  // --permissions <csv> [--open <path>].
   std::string appId_;
   std::string appName_;
   std::string appColor_;
   std::string appGlyph_;
+  // The file this host was launched to open (--open <path> from
+  // appd); empty when the app was launched without a file. Exposed
+  // to JS as Sevyn.openFile.
+  std::string openFile_;
   std::set<std::string> permissions_;
   // Headless mode (M6): no Wayland surface at all. The bundle still
   // executes, the reconciler still commits, and present() still runs —
@@ -1481,10 +1486,17 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
            // M3: the real app runtime — appd spawns a sandboxed host
            // for the app in its own window. The shell shows
            // "Starting…" until the LAUNCHED/STOPPED event arrives.
+           // The optional second argument is the file to open: appd
+           // starts the host with --open <path>, or delivers it to
+           // the running instance as EVENT OPEN.
            if (count >= 1) {
              std::string id = jsString(rt, args[0]);
-             bool ok = appClient_ && appClient_->launchApp(id);
-             logLine("LAUNCH %s %s", id.c_str(), ok ? "ok" : "failed");
+             std::string path;
+             if (count >= 2 && args[1].isString())
+               path = jsString(rt, args[1]);
+             bool ok = appClient_ && appClient_->launchApp(id, path);
+             logLine("LAUNCH %s %s%s", id.c_str(), ok ? "ok" : "failed",
+                     path.empty() ? "" : " (open file)");
              return jsi::Value(ok);
            }
            return jsi::Value(false);
@@ -1592,6 +1604,9 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
                     appColor_.empty() ? "#111827" : appColor_.c_str());
   sevyn.setProperty(rt, "appGlyph",
                     appGlyph_.empty() ? "S" : appGlyph_.c_str());
+  // The file this host was launched to open (--open <path>); empty
+  // when the app was launched without a file.
+  sevyn.setProperty(rt, "openFile", openFile_.c_str());
   // Window size, so apps lay out to the real window: the headless
   // Tokrah runs use a taller window so the login screen fits
   // without scrolling; the default app window is 800x500.
@@ -2646,6 +2661,7 @@ int main(int argc, char** argv) {
   bool headless = false;
   int headlessSeconds = 0;
   std::string headlessOut, headlessInput;
+  std::string openFile;
   for (int i = 1; i < argc; i++) {
     std::string a = argv[i];
     if (a == "--bundle" && i + 1 < argc)
@@ -2672,6 +2688,8 @@ int main(int argc, char** argv) {
       headlessOut = argv[++i];
     else if (a == "--headless-input" && i + 1 < argc)
       headlessInput = argv[++i];
+    else if (a == "--open" && i + 1 < argc)
+      openFile = argv[++i];
     else if (a == "--help" || a == "-h") {
       fprintf(stderr,
               "usage: sevyn-rn-host [--bundle <path>] [--width <px>] "
@@ -2679,7 +2697,7 @@ int main(int argc, char** argv) {
               "[--color <#rrggbb>] [--glyph <letter>] "
               "[--permissions <csv>] [--headless] "
               "[--headless-seconds <n>] [--headless-out <path>] "
-              "[--headless-input <path>]\n");
+              "[--headless-input <path>] [--open <path>]\n");
       return 0;
     }
   }
@@ -2705,6 +2723,6 @@ int main(int argc, char** argv) {
   }
   RnHost host(width, height, bundle, appId, appName, appColor, appGlyph,
               permissions, headless, headlessSeconds, headlessOut,
-              headlessInput);
+              headlessInput, openFile);
   return host.run();
 }

@@ -187,11 +187,15 @@ std::vector<AppInfo> AppClient::listApps() {
   return apps;
 }
 
-bool AppClient::launchApp(const std::string& id) {
-  std::vector<std::string> reply =
-      command({"LAUNCH " + id}, 10, 200);
+bool AppClient::launchApp(const std::string& id, const std::string& path) {
+  std::string cmd = "LAUNCH " + id;
+  if (!path.empty())
+    cmd += " " + path;
+  std::vector<std::string> reply = command({cmd}, 10, 200);
   for (const auto& line : reply) {
-    if (line.rfind("OK launched", 0) == 0)
+    // "OK launched" (fresh host) or "OK opened" (delivered to the
+    // running instance as EVENT OPEN).
+    if (line.rfind("OK launched", 0) == 0 || line.rfind("OK opened", 0) == 0)
       return true;
   }
   return false;

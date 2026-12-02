@@ -1,0 +1,75 @@
+// SevynOS v2 — file-type associations (extension -> app).
+//
+// One table, one place: Files resolves a file to its app here, so
+// adding a type later is a one-line change. Extensions are lowercase
+// without the dot; the lookup lowercases, so "Photo.JPG" and
+// "photo.jpg" resolve the same way.
+//
+// The mapping follows what each app can actually do today:
+//   - text goes to Notes, the v2 notepad (it edits plain text);
+//   - audio goes to Music, for the formats audiod decodes
+//     (.mp3/.wav/.flac/.ogg — .m4a is NOT decoded, so it is
+//     unmapped on purpose; see the gap note in the PR body);
+//   - .png goes to Photos: the host's Image loads a PNG from any
+//     path (Painter::loadImage). .jpg/.jpeg/.webp/.gif go to the
+//     Browser instead — Chromium renders them, and the host has no
+//     JPEG/WebP decoder yet (the Painter is PNG-only); when the
+//     JPEG decoder lands, those four lines move to "photos" here
+//     and nothing else changes;
+//   - .html/.htm, .pdf and video (.mp4/.webm/.mov) go to the
+//     Browser: Chromium renders pages, its built-in PDF viewer
+//     opens PDFs, and it plays video from a file:// URL.
+// A type with no entry here has no app: Files says so on screen
+// instead of guessing.
+
+/** Extension (lowercase, no dot) -> app id. One line per type. */
+export const ASSOCIATIONS: Readonly<Record<string, string>> = {
+  // Text -> Notes.
+  txt: "notes",
+  md: "notes",
+  log: "notes",
+  csv: "notes",
+  json: "notes",
+  // Audio -> Music (the formats audiod decodes).
+  mp3: "music",
+  wav: "music",
+  flac: "music",
+  ogg: "music",
+  // Images: PNG -> Photos (the host Image loads PNGs); JPEG/WebP/GIF
+  // -> Browser (Chromium renders them; the host has no decoder yet).
+  png: "photos",
+  jpg: "browser",
+  jpeg: "browser",
+  webp: "browser",
+  gif: "browser",
+  // Web pages, PDF, video -> Browser (Chromium renders and plays them).
+  html: "browser",
+  htm: "browser",
+  pdf: "browser",
+  mp4: "browser",
+  webm: "browser",
+  mov: "browser",
+};
+
+/** The extension of a path, lowercase without the dot ("" when none). */
+export function extensionOf(path: string): string {
+  const slash = path.lastIndexOf("/");
+  const base = slash >= 0 ? path.slice(slash + 1) : path;
+  const dot = base.lastIndexOf(".");
+  // No dot, a leading dot (a dotfile, not an extension), or a
+  // trailing dot: no extension.
+  if (dot <= 0 || dot === base.length - 1) return "";
+  return base.slice(dot + 1).toLowerCase();
+}
+
+/** The app id for an extension (with or without the dot), or null. */
+export function appForExtension(ext: string): string | null {
+  const key = ext.startsWith(".") ? ext.slice(1) : ext;
+  const app = ASSOCIATIONS[key.toLowerCase()];
+  return app !== undefined ? app : null;
+}
+
+/** The app id for a file path, or null when no app handles its type. */
+export function appForPath(path: string): string | null {
+  return appForExtension(extensionOf(path));
+}

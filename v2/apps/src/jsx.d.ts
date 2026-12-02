@@ -105,7 +105,13 @@ declare global {
     // Surface resize (M9): the renderer subscribes in render().
     onWindowResize(fn: (ev: { width: number; height: number }) => void): void;
     listApps(): SevynAppInfo[];
-    launchApp(appId: string): boolean;
+    // Launch an app; with a file path, the app opens that file
+    // (a fresh host starts with --open <path>; a running
+    // single-instance app gets it as EVENT OPEN).
+    launchApp(appId: string, filePath?: string): boolean;
+    // The file this app was launched to open (--open <path> from
+    // appd); "" when launched without a file.
+    openFile: string;
     // Focus a running app (dock click on a running single-instance
     // app): appd raises its window. False when it is not running.
     focusApp(appId: string): boolean;

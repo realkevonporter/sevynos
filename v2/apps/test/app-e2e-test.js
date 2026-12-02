@@ -263,7 +263,7 @@ function highlightRowY() {
 check("notes find: Ctrl+F, type, Enter cycles, Shift+Enter, Esc", () => {
   const handler = (cmd) => {
     if (cmd === "sevyn files list /data/notes") return "0\nf Shopping\n";
-    if (cmd === "sevyn files cat /data/notes/Shopping")
+    if (cmd === 'sevyn files cat "/data/notes/Shopping"')
       return "0\nbuy milk and bread\nbuy milk again\n";
     return "0\n";
   };
@@ -351,10 +351,10 @@ check("notes save: Ctrl+S writes, Saved shown, no-change save, edit then save", 
   const writes = [];
   const handler = (cmd) => {
     if (cmd === "sevyn files list /data/notes") return "0\nf Shopping\n";
-    if (cmd === "sevyn files cat /data/notes/Shopping")
+    if (cmd === 'sevyn files cat "/data/notes/Shopping"')
       return "0\nbuy milk and bread\nbuy milk again\n";
-    if (cmd === "sevyn files mkdir /data/notes") return "0\n";
-    if (cmd.startsWith("sevyn files write /data/notes/")) {
+    if (cmd === 'sevyn files mkdir "/data/notes"') return "0\n";
+    if (cmd.startsWith('sevyn files write "/data/notes/')) {
       writes.push(cmd);
       return "0\n";
     }

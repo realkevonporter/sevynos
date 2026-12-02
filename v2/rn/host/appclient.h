@@ -53,7 +53,10 @@ class AppClient {
   // Synchronous one-shot commands (each opens its own connection).
   // listApps retries for up to ~5s; launchApp for up to ~2s.
   std::vector<AppInfo> listApps();
-  bool launchApp(const std::string& id);
+  // Launch an app; with a file path, appd starts it with --open
+  // <path> (or, when a single-instance app is already running,
+  // delivers the file to it as EVENT OPEN). False when appd refuses.
+  bool launchApp(const std::string& id, const std::string& path = "");
   // Ask appd to focus a running app (EVENT FOCUS to its most recent
   // instance). False when the app is not running.
   bool focusApp(const std::string& id);

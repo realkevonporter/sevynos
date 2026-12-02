@@ -50,6 +50,12 @@ fs.writeFileSync(
     ";\n" +
     "export * as iconDrag from " +
     JSON.stringify(path.join(__dirname, "..", "..", "rn", "renderer", "icon-drag.ts")) +
+    ";\n" +
+    "export * as fileAssociations from " +
+    JSON.stringify(path.join(__dirname, "..", "src", "file-associations.ts")) +
+    ";\n" +
+    "export * as openFile from " +
+    JSON.stringify(path.join(__dirname, "..", "src", "open-file.ts")) +
     ";\n",
 );
 
@@ -70,6 +76,8 @@ const {
   marquee,
   drag,
   iconDrag,
+  fileAssociations,
+  openFile,
 } = require(bundle);
 
 const cutDir = {
@@ -729,5 +737,126 @@ check("icon-drag: desktopTargetIndex maps a pointer to a row-major cell, clamped
   assert.equal(iconDrag.desktopTargetIndex(-10, -10, 3, 5, grid), 0);
   assert.equal(iconDrag.desktopTargetIndex(50, 50, 3, 0, grid), 0);
 });
+
+// --- file associations (open-with) ---------------------------------------
+check("associations: txt/md/log/csv/json open in Notes (the notepad)", () => {
+  assert.equal(fileAssociations.appForPath("/data/notes/Note.txt"), "notes");
+  assert.equal(fileAssociations.appForPath("/data/readme.MD"), "notes");
+  assert.equal(fileAssociations.appForPath("/data/app.log"), "notes");
+  assert.equal(fileAssociations.appForPath("/data/data.csv"), "notes");
+  assert.equal(fileAssociations.appForPath("/data/cfg.json"), "notes");
+});
+
+check("associations: mp3/wav/flac/ogg open in Music", () => {
+  assert.equal(fileAssociations.appForPath("/data/song.mp3"), "music");
+  assert.equal(fileAssociations.appForPath("/data/song.WAV"), "music");
+  assert.equal(fileAssociations.appForPath("/data/song.flac"), "music");
+  assert.equal(fileAssociations.appForPath("/data/song.ogg"), "music");
+});
+
+check(
+  "associations: png opens in Photos; jpg/jpeg/webp/gif/pdf/html/mp4 open in the browser",
+  () => {
+    assert.equal(fileAssociations.appForPath("/data/photo.png"), "photos");
+    assert.equal(fileAssociations.appForPath("/data/photo.jpg"), "browser");
+    assert.equal(fileAssociations.appForPath("/data/photo.jpeg"), "browser");
+    assert.equal(fileAssociations.appForPath("/data/anim.webp"), "browser");
+    assert.equal(fileAssociations.appForPath("/data/anim.gif"), "browser");
+    assert.equal(fileAssociations.appForPath("/data/doc.pdf"), "browser");
+    assert.equal(fileAssociations.appForPath("/data/page.html"), "browser");
+    assert.equal(fileAssociations.appForPath("/data/clip.mp4"), "browser");
+    assert.equal(fileAssociations.appForPath("/data/clip.webm"), "browser");
+    assert.equal(fileAssociations.appForPath("/data/clip.mov"), "browser");
+  },
+);
+
+check("associations: extension lookup is case-insensitive and dot-prefixed", () => {
+  assert.equal(fileAssociations.appForExtension("TXT"), "notes");
+  assert.equal(fileAssociations.appForExtension(".jpg"), "browser");
+  assert.equal(fileAssociations.appForExtension(".PNG"), "photos");
+});
+
+check(
+  "associations: unmapped types (m4a, zip, exe) and extensionless files return null",
+  () => {
+    assert.equal(fileAssociations.appForPath("/data/song.m4a"), null);
+    assert.equal(fileAssociations.appForPath("/data/archive.zip"), null);
+    assert.equal(fileAssociations.appForPath("/data/setup.exe"), null);
+    assert.equal(fileAssociations.appForPath("/data/Makefile"), null);
+    assert.equal(fileAssociations.appForPath("/data/.hidden"), null);
+  },
+);
+
+check(
+  "associations: extensionOf takes the last dot; a leading dot is not an extension",
+  () => {
+    assert.equal(fileAssociations.extensionOf("/data/my.note.txt"), "txt");
+    assert.equal(fileAssociations.extensionOf("/data/noext"), "");
+    assert.equal(fileAssociations.extensionOf("/data/.hidden"), "");
+    assert.equal(fileAssociations.extensionOf("archive.tar.gz"), "gz");
+  },
+);
+
+check("associations: every entry in the table names a real app id", () => {
+  // Adding a type is one line in ASSOCIATIONS; this guards the
+  // table against a typo without freezing its size.
+  const known = new Set(["notes", "music", "photos", "browser"]);
+  for (const app of Object.values(fileAssociations.ASSOCIATIONS)) {
+    assert.ok(known.has(app), "unknown app id: " + app);
+  }
+});
+
+check("open-file: parseOpenEvent accepts a matching EVENT OPEN line", () => {
+  assert.equal(
+    openFile.parseOpenEvent("EVENT OPEN notes /data/notes/Note.txt", "notes"),
+    "/data/notes/Note.txt",
+  );
+  // A path with spaces survives (the whole remainder is the path).
+  assert.equal(
+    openFile.parseOpenEvent("EVENT OPEN music /data/My Song.mp3", "music"),
+    "/data/My Song.mp3",
+  );
+});
+
+check(
+  "open-file: parseOpenEvent rejects other apps, other events, and non-absolute paths",
+  () => {
+    assert.equal(
+      openFile.parseOpenEvent("EVENT OPEN notes /data/notes/Note.txt", "music"),
+      null,
+    );
+    assert.equal(openFile.parseOpenEvent("EVENT LAUNCHED notes", "notes"), null);
+    assert.equal(openFile.parseOpenEvent("EVENT FOCUS notes 1234", "notes"), null);
+    assert.equal(
+      openFile.parseOpenEvent("EVENT OPEN notes relative/path.txt", "notes"),
+      null,
+    );
+    assert.equal(openFile.parseOpenEvent("", "notes"), null);
+  },
+);
+
+check(
+  "open-file: getOpenFile reads Sevyn.openFile; subscribeOpenFile delivers EVENT OPEN",
+  () => {
+    let hostHandler = null;
+    const delivered = [];
+    globalThis.Sevyn = {
+      appId: "notes",
+      openFile: "/data/notes/Note.txt",
+      onAppEvent: (fn) => {
+        hostHandler = fn;
+      },
+    };
+    assert.equal(openFile.getOpenFile(), "/data/notes/Note.txt");
+    openFile.subscribeOpenFile((p) => delivered.push(p));
+    assert.ok(typeof hostHandler === "function");
+    hostHandler("EVENT OPEN notes /data/notes/Other.txt");
+    assert.deepEqual(delivered, ["/data/notes/Other.txt"]);
+    // Another app's event is ignored.
+    hostHandler("EVENT OPEN music /data/song.mp3");
+    assert.deepEqual(delivered, ["/data/notes/Other.txt"]);
+    delete globalThis.Sevyn;
+  },
+);
 
 console.log(`\nfiles units: ${passed} checks passed`);
