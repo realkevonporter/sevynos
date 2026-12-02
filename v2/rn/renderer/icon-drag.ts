@@ -183,51 +183,44 @@ export function useReorderDrag(options: ReorderDragOptions): ReorderDragHandle {
   const optionsRef = React.useRef(options);
   optionsRef.current = options;
 
-  // Coalesced motion flush: pointer motion arrives faster than a
-  // present completes (each present ends in a vsync-blocking
+  // Synchronous motion throttle: pointer motion arrives faster than
+  // a present completes (each present ends in a vsync-blocking
   // eglSwapBuffers, so one present costs up to a frame when motion
   // outruns the refresh rate), so rendering every motion renders
   // stale positions and the icon trails the pointer — the dispatch
-  // loop falls behind by the queue depth. Record the latest position
-  // per motion and render at most once per flush: the flush fires on
-  // the host's next main-loop tick (fireDueTimers runs after
-  // dispatch), so each tick renders the freshest position and the
-  // queue can never grow. Only the render is deferred — the
-  // threshold math below still runs per motion, and the drop still
-  // uses the live release coordinates.
-  const pendingRef = React.useRef<{
-    x: number;
-    y: number;
-    timer: ReturnType<typeof setTimeout>;
-  } | null>(null);
+  // loop falls behind by the queue depth. Render at most once per
+  // ~16ms, synchronously in the move handler, with the freshest
+  // recorded position: the handler returns true exactly when it
+  // changed state, so the renderer flushes + presents in the same
+  // dispatch. Motions inside the window only record the latest
+  // position and return false, so no present is spent on them. This
+  // must stay synchronous — the previous setTimeout(flushDrag, 0)
+  // coalescing never presented on the real host (the float is the
+  // only shell visual that depended on the async scheduler leg, and
+  // it never landed), while the drop kept working on the synchronous
+  // path. Only the render is throttled — the threshold math below
+  // still runs per motion, and the drop still uses the live release
+  // coordinates.
+  const lastCommitMsRef = React.useRef(0);
+  const latestRef = React.useRef<{ x: number; y: number } | null>(null);
 
-  function flushDrag(): void {
-    const p = pendingRef.current;
-    pendingRef.current = null;
+  function commitDrag(x: number, y: number): void {
     const s = sessionRef.current;
-    if (!p || !s || !s.dragging) return;
-    const index = optionsRef.current.insertionIndexAt(p.x, p.y);
+    if (!s || !s.dragging) return;
+    const index = optionsRef.current.insertionIndexAt(x, y);
     setDrag((prev) => {
       const nextIndex = index ?? prev?.index ?? s.fromIndex;
       if (
         prev &&
         prev.from === s.fromIndex &&
-        prev.point.x === p.x &&
-        prev.point.y === p.y &&
+        prev.point.x === x &&
+        prev.point.y === y &&
         prev.index === nextIndex
       ) {
         return prev;
       }
-      return { from: s.fromIndex, point: { x: p.x, y: p.y }, index: nextIndex };
+      return { from: s.fromIndex, point: { x, y }, index: nextIndex };
     });
-  }
-
-  function cancelFlush(): void {
-    const p = pendingRef.current;
-    if (p) {
-      clearTimeout(p.timer);
-      pendingRef.current = null;
-    }
   }
 
   function clearVisuals(): void {
@@ -251,27 +244,32 @@ export function useReorderDrag(options: ReorderDragOptions): ReorderDragHandle {
       ) {
         return false;
       }
+      // The arming motion always commits: the lift is a state
+      // transition, and the recorded position has no deferred flush
+      // — a throttled arming motion means the float never appears
+      // for a short drag burst. Only position updates while already
+      // dragging are throttled to one commit per ~16ms. (Captured
+      // before the assignment below: armed is true exactly when
+      // this motion is the one that starts the drag.)
+      const armed = !s.dragging;
       s.dragging = true;
-      // Record the latest position; a flush already scheduled covers
-      // this motion too, so a burst of motions renders once.
-      if (pendingRef.current) {
-        pendingRef.current.x = ev.x;
-        pendingRef.current.y = ev.y;
-        return true;
-      }
-      pendingRef.current = {
-        x: ev.x,
-        y: ev.y,
-        timer: setTimeout(flushDrag, 0),
-      };
+      // Record the latest position, then render at most once per
+      // ~16ms, synchronously: the handler returns true only when it
+      // changed state, so the renderer flushes + presents in the
+      // same dispatch. Inside the window the motion only updates
+      // the recorded position — the next motion past the throttle
+      // renders that freshest position.
+      latestRef.current = { x: ev.x, y: ev.y };
+      const now = Date.now();
+      if (!armed && now - lastCommitMsRef.current < 16) return false;
+      lastCommitMsRef.current = now;
+      const latest = latestRef.current;
+      commitDrag(latest.x, latest.y);
       return true;
     });
     const unsubUp = subscribePointerUp((ev) => {
       const s = sessionRef.current;
       if (!s) return false;
-      // A flush pending from the last motion must not fire after the
-      // release and resurrect the drag visual.
-      cancelFlush();
       sessionRef.current = null;
       // A leave is not a release — the pointer left the surface, so
       // a drag cancels and a press that never became a drag is not a
@@ -298,7 +296,6 @@ export function useReorderDrag(options: ReorderDragOptions): ReorderDragHandle {
       return true;
     });
     return () => {
-      cancelFlush();
       unsubMove();
       unsubUp();
     };
