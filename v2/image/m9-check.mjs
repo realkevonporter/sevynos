@@ -3512,6 +3512,143 @@ async function main() {
   check("shutdown: guest powers off from the tray menu", trayExited);
   closeBoot(b3);
 
+  // --- Control Center (polish surface (i)): the control icon, the
+  // panel, the mode switch, and the volume slider. A fourth boot:
+  // the power-tray boot above powers the guest off. The control icon
+  // is immediately LEFT of Power (28px hit, centre 1810,16 at 1920);
+  // the panel is 320 wide, anchored top 40 right 16 (left 1584 at
+  // 1920), surface #1f2937 dark / #ffffff light. The mode segments
+  // are centred at (1671,69) Light / (1816,69) Dark. The volume
+  // slider's knob range is x 1679..1833 at row centre y 121; a tap
+  // at 1802 sets 80 (50 is statusd's default — tapping it would be
+  // a no-op). The m9 guest runs statusd but NOT audiod, so
+  // the volume proof is the statusd write (STATUSD broadcast volume
+  // 80), not an audiod round-trip. Brightness/Bluetooth are dimmed
+  // SOON rows — no backend to prove, and the panel's SOON labels
+  // are asserted by the shell e2e test, not here.
+  const b4 = await boot("control-center");
+  await connectSockets(b4);
+  const ready4 = await waitForLog(b4.logPath, /SEVYNOS_M5_READY/, 300000);
+  check("control center: guest boots for the probe", !!ready4);
+  const settled4 = await screenSettled(b4, 60000);
+  check("control center: shell settles for the probe", !!settled4);
+  await pointerDrag(b4.qmp, 1920, 1080, 1810, 16, 1810, 16);
+  const ccTap = await waitForLog(
+    b4.logPath,
+    /POINTER nodeId \d+ inst Pressable onPress true testID tray-control-center/,
+    30000,
+  );
+  check(
+    "control center: tapping the icon opens the panel (onPress tray-control-center)",
+    !!ccTap,
+  );
+  await sleep(1000);
+  let ccPx = 0;
+  try {
+    const ccShot = await shot(b4.qmp, join(OUT, "m9-shot-control-center.ppm"));
+    ccPx = countColor(ccShot, 31, 41, 55, 10, {
+      x0: 1584,
+      y0: 40,
+      x1: 1904,
+      y1: 318,
+    });
+  } catch {}
+  check("control center: panel paints (#1f2937)", ccPx > 40000, `panel=${ccPx}`);
+  // Mode switch: Light flips the panel to the light surface.
+  await pointerDrag(b4.qmp, 1920, 1080, 1671, 69, 1671, 69);
+  const lightTap = await waitForLog(
+    b4.logPath,
+    /POINTER nodeId \d+ inst Pressable onPress true testID cc-mode-light/,
+    30000,
+  );
+  check("control center: tapping Light fires (onPress cc-mode-light)", !!lightTap);
+  await sleep(1000);
+  let ccLightPx = 0;
+  try {
+    const ccLightShot = await shot(b4.qmp, join(OUT, "m9-shot-control-center-light.ppm"));
+    ccLightPx = countColor(ccLightShot, 255, 255, 255, 10, {
+      x0: 1584,
+      y0: 40,
+      x1: 1904,
+      y1: 318,
+    });
+  } catch {}
+  check(
+    "control center: panel flips to light (#ffffff)",
+    ccLightPx > 40000,
+    `light=${ccLightPx}`,
+  );
+  // Dark restores it.
+  await pointerDrag(b4.qmp, 1920, 1080, 1816, 69, 1816, 69);
+  const darkTap = await waitForLog(
+    b4.logPath,
+    /POINTER nodeId \d+ inst Pressable onPress true testID cc-mode-dark/,
+    30000,
+  );
+  check("control center: tapping Dark fires (onPress cc-mode-dark)", !!darkTap);
+  await sleep(1000);
+  let ccDarkPx = 0;
+  try {
+    const ccDarkShot = await shot(b4.qmp, join(OUT, "m9-shot-control-center-dark.ppm"));
+    ccDarkPx = countColor(ccDarkShot, 31, 41, 55, 10, {
+      x0: 1584,
+      y0: 40,
+      x1: 1904,
+      y1: 318,
+    });
+  } catch {}
+  check(
+    "control center: panel flips back to dark (#1f2937)",
+    ccDarkPx > 40000,
+    `dark=${ccDarkPx}`,
+  );
+  // Volume: a tap at 1802 on the slider row (y 121) sets 80. 50 is
+  // statusd's default, so tapping 50 would be a value no-op and
+  // statusd (correctly) broadcasts nothing for an unchanged value.
+  await pointerDrag(b4.qmp, 1920, 1080, 1802, 121, 1802, 121);
+  const volTap = await waitForLog(
+    b4.logPath,
+    /POINTER nodeId \d+ inst Pressable onPress true testID cc-volume-slider/,
+    30000,
+  );
+  check(
+    "control center: tapping the volume slider fires (onPress cc-volume-slider)",
+    !!volTap,
+  );
+  const volWrite = await waitForLog(b4.logPath, /STATUSD broadcast volume 80/, 30000);
+  check(
+    "control center: volume tap writes statusd (STATUSD broadcast volume 80)",
+    !!volWrite,
+  );
+  // Dismiss: Esc closes the panel.
+  await pointerDrag(b4.qmp, 1920, 1080, 1810, 16, 1810, 16);
+  const ccClose = await waitForLog(
+    b4.logPath,
+    /POINTER nodeId \d+ inst Pressable onPress true testID tray-control-center/,
+    30000,
+  );
+  check(
+    "control center: tapping the icon again closes the panel (onPress tray-control-center)",
+    !!ccClose,
+  );
+  await sleep(1000);
+  let ccGonePx = 0;
+  try {
+    const ccGoneShot = await shot(b4.qmp, join(OUT, "m9-shot-control-center-closed.ppm"));
+    ccGonePx = countColor(ccGoneShot, 31, 41, 55, 10, {
+      x0: 1584,
+      y0: 40,
+      x1: 1904,
+      y1: 318,
+    });
+  } catch {}
+  check(
+    "control center: panel is gone after the second icon tap",
+    ccGonePx < 5000,
+    `panel=${ccGonePx}`,
+  );
+  closeBoot(b4);
+
   // --- UEFI boots: the ESP-sync installer proof (M9) ---
   // The test feed (m9-test-2, marker initramfs) is served from the
   // host; the update URL is written into the data partition's

@@ -916,13 +916,15 @@ mkdir -p "$STAGE/usr/share/sevyn/shell/icons/large" \
          "$STAGE/usr/share/sevyn/shell/icons/hero" \
          "$STAGE/usr/share/sevyn/shell/icons/small" \
          "$STAGE/usr/share/sevyn/shell/icons/title" \
-         "$STAGE/usr/share/sevyn/shell/icons/symbols"
+         "$STAGE/usr/share/sevyn/shell/icons/symbols" \
+         "$STAGE/usr/share/sevyn/shell/icons/symbols-dark"
 cp "$ROOT/shell/icons/"*.png "$STAGE/usr/share/sevyn/shell/icons/"
 cp "$ROOT/shell/icons/large/"*.png "$STAGE/usr/share/sevyn/shell/icons/large/"
 cp "$ROOT/shell/icons/hero/"*.png "$STAGE/usr/share/sevyn/shell/icons/hero/"
 cp "$ROOT/shell/icons/small/"*.png "$STAGE/usr/share/sevyn/shell/icons/small/"
 cp "$ROOT/shell/icons/title/"*.png "$STAGE/usr/share/sevyn/shell/icons/title/"
 cp "$ROOT/shell/icons/symbols/"*.png "$STAGE/usr/share/sevyn/shell/icons/symbols/"
+cp "$ROOT/shell/icons/symbols-dark/"*.png "$STAGE/usr/share/sevyn/shell/icons/symbols-dark/"
 # File/folder icons (Yaru style, v2/shell/icons/build_icons.py):
 # staged under a separate dir so the dock e2e's 14-image count
 # under icons/ is untouched. The default (violet) folder and the

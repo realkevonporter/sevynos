@@ -594,17 +594,22 @@ async function main() {
   // press lands on it, so click the main area first (it has no
   // pressable, so nothing launches and focus stays unset).
   // Tab TWICE: the renderer's focus list is the tree order, and the
-  // tray POWER button is focusable list[0] (shutdown fix) — the
-  // shell's two desktop actions ("New folder", "New text file") used
-  // to sit before the dock, so the Browser tile was list[3]; they
-  // moved into the desktop right-click menu (gap unit 11), so the
-  // Browser tile is list[1] now. One Tab + Enter would land on the
-  // power button; three would overshoot to the second tile.
+  // tray POWER button is focusable list[1] (shutdown fix) — the
+  // Control Center icon (surface (i), #251) is list[0], immediately
+  // left of Power, so the Browser tile is list[2] now. The shell's
+  // two desktop actions ("New folder", "New text file") used to sit
+  // before the dock, so the Browser tile was list[3]; they moved
+  // into the desktop right-click menu (gap unit 11), so it was
+  // list[1] until #251 added the control-center icon. Two Tabs +
+  // Enter would land on the power button; four would overshoot to
+  // the second tile.
   {
     const before = logLines().length;
     await moveTo(512, 300, W, H); // main area (welcome text), no pressable
     await sleep(300);
     await click();
+    await sleep(300);
+    await key("tab");
     await sleep(300);
     await key("tab");
     await sleep(300);

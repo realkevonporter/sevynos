@@ -1,0 +1,516 @@
+// SevynOS v2 — Control Center (polish surface (i), manifest §4a).
+//
+// A panel, not a menu: it hangs off the control icon at the bar's
+// right end (top 40, right 16, 320 wide). Live in v1: the mode
+// segmented control (light/dark) and the volume slider. Brightness
+// and Bluetooth are DIMMED with a SOON label — no backlight control
+// and no Bluetooth stack exist anywhere in the tree, so they must
+// not look functional. Wi-Fi is a status row only (statusd's wifi
+// is read-only — no toggle).
+//
+// Volume is TWO writes on release, because the two halves are
+// separate daemons and neither updates the other:
+//   - `SevynAudio.setVolume(n)` (audiod, the actual audio level;
+//     the reply reports the volume actually applied), and
+//   - `sevyn volume set <n>` (statusd, the source of truth the
+//     tray reads — the SET broadcasts and the tray re-renders).
+// If audiod is unreachable (the m9 guest runs no audiod) the
+// statusd value still lands and the failure is logged via
+// Sevyn.log — the setting is applied, the daemon apply is
+// best-effort. A drag that never commits changes nothing.
+//
+// The slider geometry is deterministic (fixed label/% widths, the
+// panel anchored to the window's right edge), so the track position
+// is computed from constants, not measured: panelLeft =
+// Sevyn.width − anchorRight − width; trackLeft = panelLeft + 1
+// (edge ring) + padding + label width + gap. The e2e test and the
+// m9 check recompute the same numbers from the same constants.
+//
+// Dismiss: the backdrop, Esc / Tab (the renderer's overlay key
+// slot, shared with the context menu — the panel is the topmost
+// overlay while open, and menus are closed then), or the icon.
+
+import * as React from "react";
+import { View, Text, Pressable } from "./host";
+import { tokens } from "../../rn/renderer/tokens";
+import {
+  subscribePointerMove,
+  subscribePointerUp,
+  subscribeStatus,
+  getStatusSnapshot,
+  subscribeSurfaceSize,
+  getSurfaceSizeSnapshot,
+  setContextMenuKeyHandler,
+  type PressEvent,
+} from "../../rn/renderer/sevyn-renderer";
+import { SevynAudio } from "../../rn/renderer/sevyn-audio";
+
+export type ShellMode = "dark" | "light";
+
+export function normalizeMode(v: string | null | undefined): ShellMode {
+  return v === "light" ? "light" : "dark";
+}
+
+export interface ControlCenterProps {
+  mode: ShellMode;
+  accent: string;
+  onModeChange(next: ShellMode): void;
+  onClose(): void;
+}
+
+type CcStatus = {
+  wifi?: string;
+  volume?: string;
+};
+
+function parseVolume(v: string | undefined): number {
+  const n = v == null ? NaN : parseFloat(v);
+  if (!Number.isFinite(n)) return 50;
+  return Math.max(0, Math.min(100, Math.round(n)));
+}
+
+function wifiStatusLabel(v: string | undefined): string {
+  if (v == null || v === "" || v === "unknown") return "Offline";
+  return v === "on" ? "Connected" : "Offline";
+}
+
+// Slider geometry (manifest §4a + tokens.controlCenter). The panel
+// is 320 wide with a 1px edge ring and 12px padding, so the content
+// is 294 wide; the volume row is label 64 + gap 8 + track (flex) +
+// gap 8 + % label 40, so the track is 174 wide. The knob centre
+// ranges 10px in from each end of the track (it stays on the track).
+// The panel is positioned by an explicit `left` (surface width −
+// anchorRight − width) rather than `right`: same visual result, and
+// the e2e mock's layout only honours `left` for absolute children
+// (the real Yoga honours both — the power menu proves `right`
+// on-device — but `left` keeps the mock faithful too).
+const CC = tokens.controlCenter;
+const LABEL_W = 64;
+const PCT_W = 40;
+const ROW_GAP = 8;
+const CONTENT_W = CC.width - 2 - 2 * CC.padding; // 294
+const TRACK_W = CONTENT_W - LABEL_W - ROW_GAP - PCT_W - ROW_GAP; // 174
+const KNOB_TRAVEL = TRACK_W - CC.sliderKnob; // 154
+const TRACK_TOP = (CC.sliderRowHeight - CC.sliderTrackHeight) / 2; // 26
+const KNOB_TOP = (CC.sliderRowHeight - CC.sliderKnob) / 2; // 18
+
+export function volumeTrackGeometry(windowWidth: number): {
+  trackLeft: number;
+  trackWidth: number;
+} {
+  const panelLeft = windowWidth - CC.anchorRight - CC.width;
+  return {
+    trackLeft: panelLeft + 1 + CC.padding + LABEL_W + ROW_GAP,
+    trackWidth: TRACK_W,
+  };
+}
+
+function valueFromX(x: number, trackLeft: number): number {
+  const v = Math.round(((x - (trackLeft + CC.sliderKnob / 2)) / KNOB_TRAVEL) * 100);
+  return Math.max(0, Math.min(100, v));
+}
+
+export function ControlCenter(props: ControlCenterProps): React.ReactElement {
+  const { mode, accent } = props;
+  const palette = tokens.color[mode];
+  // The surface size (the shell's established source — AiSidebar,
+  // DesktopIcons, Dock all read it this way; Sevyn.width is the
+  // host's raw property and the mock does not set it).
+  const size = React.useSyncExternalStore(subscribeSurfaceSize, getSurfaceSizeSnapshot);
+  const panelLeft = size.width - CC.anchorRight - CC.width;
+  const status = React.useSyncExternalStore(
+    subscribeStatus,
+    getStatusSnapshot,
+  ) as CcStatus;
+  const statusVolume = parseVolume(status.volume);
+
+  // The drag value while the pointer is down; null means the slider
+  // follows the status store (the source of truth).
+  const [dragValue, setDragValue] = React.useState<number | null>(null);
+  const sessionRef = React.useRef<{ active: boolean } | null>(null);
+  const dragValueRef = React.useRef<number | null>(null);
+  dragValueRef.current = dragValue;
+  const statusVolumeRef = React.useRef(statusVolume);
+  statusVolumeRef.current = statusVolume;
+  // The surface size for the drag geometry (a ref, like the values
+  // above — the move/up subscriptions are registered once).
+  const sizeRef = React.useRef(size);
+  sizeRef.current = size;
+
+  const shownValue = dragValue ?? statusVolume;
+
+  function commitVolume(n: number): void {
+    // statusd first (the tray updates from the broadcast), then the
+    // audio level. Both are best-effort; a failure is logged, never
+    // hidden, and the slider keeps the statusd value.
+    void Sevyn.execAsync("sevyn volume set " + n).then((raw) => {
+      const code = parseInt(raw.split("\n")[0], 10);
+      if (code !== 0) {
+        Sevyn.log("control-center: sevyn volume set " + n + " exited " + code);
+      }
+    });
+    void SevynAudio.setVolume(n).catch((e: { code?: string }) => {
+      Sevyn.log(
+        "control-center: audioVolume " + n + " failed (" + (e?.code ?? "unknown") + ")",
+      );
+    });
+  }
+
+  const commitVolumeRef = React.useRef(commitVolume);
+  commitVolumeRef.current = commitVolume;
+
+  React.useEffect(() => {
+    const unsubMove = subscribePointerMove((ev) => {
+      const s = sessionRef.current;
+      if (!s || !s.active) return false;
+      if (ev.x < 0 || ev.y < 0) return false;
+      const { trackLeft } = volumeTrackGeometry(sizeRef.current.width);
+      setDragValue(valueFromX(ev.x, trackLeft));
+      return true;
+    });
+    const unsubUp = subscribePointerUp((ev) => {
+      const s = sessionRef.current;
+      if (!s || !s.active) return false;
+      sessionRef.current = null;
+      // A leave is not a release — the pointer left the surface, so
+      // the drag cancels and nothing is written.
+      if (ev.left) {
+        setDragValue(null);
+        return true;
+      }
+      const n = dragValueRef.current ?? statusVolumeRef.current;
+      setDragValue(null);
+      commitVolumeRef.current(n);
+      return true;
+    });
+    return () => {
+      unsubMove();
+      unsubUp();
+    };
+  }, []);
+
+  // Esc / Tab dismisses the panel (the renderer's overlay key slot,
+  // shared with the context menu — the panel is the topmost overlay
+  // while open). Registered on mount, cleared on unmount.
+  React.useLayoutEffect(() => {
+    setContextMenuKeyHandler((ev: { key: number }) => {
+      if (ev.key === 1 || ev.key === 15) {
+        props.onClose();
+        return true;
+      }
+      return false;
+    });
+    return () => setContextMenuKeyHandler(null);
+  });
+
+  function onVolumePress(ev: PressEvent): void {
+    if (typeof ev.nativeEvent.x !== "number") return;
+    sessionRef.current = { active: true };
+    const { trackLeft } = volumeTrackGeometry(size.width);
+    setDragValue(valueFromX(ev.nativeEvent.x, trackLeft));
+  }
+
+  const knobLeft = (shownValue / 100) * KNOB_TRAVEL;
+  const fillWidth = CC.sliderKnob / 2 + knobLeft;
+  // The brightness row is dimmed and static — its knob sits at 50%
+  // and never moves (there is no backlight to drive).
+  const dimKnobLeft = 0.5 * KNOB_TRAVEL;
+  const dimFillWidth = CC.sliderKnob / 2 + dimKnobLeft;
+
+  const rowGap = { marginTop: CC.rowGap };
+
+  return (
+    <React.Fragment>
+      {/* Backdrop: click-away dismisses. The panel itself is a
+          sibling after this, so taps on it do not hit the backdrop. */}
+      <Pressable
+        testID="control-center-backdrop"
+        onPress={props.onClose}
+        style={{
+          position: "absolute",
+          left: 0,
+          top: 0,
+          width: size.width,
+          height: size.height,
+        }}
+      />
+      {/* Edge ring (manifest: dialog shadow is a proposal; until
+          then, edge rings as the dock already does): the outer View
+          is the edge colour, the inner View the surface fill. The
+          inner container is a Pressable with a no-op onPress so a
+          tap on a non-interactive part of the panel (the Wi-Fi row,
+          the dimmed rows, the gaps) is swallowed here instead of
+          falling through to the backdrop and dismissing the panel —
+          plain Views emit no hit rect, so without this the panel
+          would close when the user taps its own dead space. Child
+          Pressables (segments, slider) are smaller hit rects, so
+          they still win the hit test. */}
+      <View
+        testID="control-center-panel"
+        style={{
+          position: "absolute",
+          top: CC.anchorTop,
+          left: panelLeft,
+          width: CC.width,
+          borderRadius: CC.radius,
+          backgroundColor: tokens.topbar.glass.edge[mode],
+          padding: 1,
+        }}
+      >
+        <Pressable
+          onPress={() => {}}
+          style={{
+            borderRadius: CC.radius - 1,
+            backgroundColor: palette.surface,
+            padding: CC.padding,
+          }}
+        >
+          {/* Appearance: Light / Dark segmented, 32 high. The
+              container is the sunken well; the active segment is
+              the raised surface. */}
+          <View
+            style={{
+              flexDirection: "row",
+              height: CC.segmentedHeight,
+              borderRadius: 8,
+              backgroundColor: palette.sunken,
+              padding: 2,
+            }}
+          >
+            {(["light", "dark"] as const).map((m) => {
+              const active = mode === m;
+              return (
+                <Pressable
+                  key={m}
+                  testID={"cc-mode-" + m}
+                  onPress={() => {
+                    if (!active) props.onModeChange(m);
+                  }}
+                  style={{
+                    flex: 1,
+                    justifyContent: "center",
+                    alignItems: "center",
+                    borderRadius: 6,
+                    backgroundColor: active ? palette.elevated : "transparent",
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontSize: 13,
+                      color: active ? palette.textPrimary : palette.textSecondary,
+                      fontWeight: active ? "bold" : "normal",
+                    }}
+                  >
+                    {m === "light" ? "Light" : "Dark"}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+
+          {/* Volume slider row, 56 high. The Pressable is the
+              track's hit area (full row height, track width);
+              press arms the drag, moves update it, release
+              commits both backend writes. */}
+          <View
+            style={{
+              ...rowGap,
+              flexDirection: "row",
+              alignItems: "center",
+              height: CC.sliderRowHeight,
+            }}
+          >
+            <Text style={{ width: LABEL_W, fontSize: 14, color: palette.textPrimary }}>
+              Volume
+            </Text>
+            <Pressable
+              testID="cc-volume-slider"
+              onPress={onVolumePress}
+              style={{
+                flex: 1,
+                height: CC.sliderRowHeight,
+                justifyContent: "center",
+                marginLeft: ROW_GAP,
+              }}
+            >
+              <View
+                style={{
+                  height: CC.sliderTrackHeight,
+                  borderRadius: 2,
+                  backgroundColor: palette.border,
+                }}
+              />
+              <View
+                style={{
+                  position: "absolute",
+                  left: 0,
+                  top: TRACK_TOP,
+                  width: fillWidth,
+                  height: CC.sliderTrackHeight,
+                  borderRadius: 2,
+                  backgroundColor: accent,
+                }}
+              />
+              <View
+                style={{
+                  position: "absolute",
+                  left: knobLeft,
+                  top: KNOB_TOP,
+                  width: CC.sliderKnob,
+                  height: CC.sliderKnob,
+                  borderRadius: CC.sliderKnob / 2,
+                  backgroundColor: palette.textPrimary,
+                }}
+              />
+            </Pressable>
+            <Text
+              testID="cc-volume-value"
+              style={{
+                width: PCT_W,
+                marginLeft: ROW_GAP,
+                fontSize: 13,
+                color: palette.textSecondary,
+                textAlign: "right",
+              }}
+            >
+              {shownValue + "%"}
+            </Text>
+          </View>
+
+          {/* Wi-Fi status row, 44 high. Status only — statusd's
+              wifi is read-only, so there is no toggle. */}
+          <View
+            style={{
+              ...rowGap,
+              flexDirection: "row",
+              alignItems: "center",
+              height: CC.toggleRowHeight,
+            }}
+          >
+            <Text style={{ flex: 1, fontSize: 14, color: palette.textPrimary }}>
+              Wi-Fi
+            </Text>
+            <Text
+              testID="cc-wifi-status"
+              style={{ fontSize: 13, color: palette.textSecondary }}
+            >
+              {wifiStatusLabel(status.wifi)}
+            </Text>
+          </View>
+
+          {/* Brightness: dimmed + SOON. No backlight control exists
+              anywhere in the tree, so this row is not a Pressable —
+              it must not look functional. */}
+          <View
+            style={{
+              ...rowGap,
+              flexDirection: "row",
+              alignItems: "center",
+              height: CC.sliderRowHeight,
+            }}
+          >
+            <Text style={{ width: LABEL_W, fontSize: 14, color: palette.textMuted }}>
+              Brightness
+            </Text>
+            <View
+              style={{
+                flex: 1,
+                height: CC.sliderRowHeight,
+                justifyContent: "center",
+                marginLeft: ROW_GAP,
+              }}
+            >
+              <View
+                style={{
+                  height: CC.sliderTrackHeight,
+                  borderRadius: 2,
+                  backgroundColor: palette.border,
+                }}
+              />
+              <View
+                style={{
+                  position: "absolute",
+                  left: 0,
+                  top: TRACK_TOP,
+                  width: dimFillWidth,
+                  height: CC.sliderTrackHeight,
+                  borderRadius: 2,
+                  backgroundColor: palette.textMuted,
+                }}
+              />
+              <View
+                style={{
+                  position: "absolute",
+                  left: dimKnobLeft,
+                  top: KNOB_TOP,
+                  width: CC.sliderKnob,
+                  height: CC.sliderKnob,
+                  borderRadius: CC.sliderKnob / 2,
+                  backgroundColor: palette.textMuted,
+                }}
+              />
+            </View>
+            <Text
+              testID="cc-brightness-soon"
+              style={{
+                width: PCT_W,
+                marginLeft: ROW_GAP,
+                fontSize: 11,
+                color: palette.textMuted,
+                fontWeight: "bold",
+                textAlign: "right",
+              }}
+            >
+              SOON
+            </Text>
+          </View>
+
+          {/* Bluetooth: dimmed + SOON. Zero Bluetooth hits in the
+              whole tree — no stack, no toggle. */}
+          <View
+            style={{
+              ...rowGap,
+              flexDirection: "row",
+              alignItems: "center",
+              height: CC.toggleRowHeight,
+            }}
+          >
+            <Text style={{ flex: 1, fontSize: 14, color: palette.textMuted }}>
+              Bluetooth
+            </Text>
+            <Text
+              testID="cc-bluetooth-soon"
+              style={{
+                fontSize: 11,
+                color: palette.textMuted,
+                fontWeight: "bold",
+                marginRight: 8,
+              }}
+            >
+              SOON
+            </Text>
+            <View
+              style={{
+                width: CC.toggleWidth,
+                height: CC.toggleHeight,
+                borderRadius: CC.toggleHeight / 2,
+                backgroundColor: palette.border,
+                justifyContent: "center",
+              }}
+            >
+              <View
+                style={{
+                  width: CC.toggleKnob,
+                  height: CC.toggleKnob,
+                  borderRadius: CC.toggleKnob / 2,
+                  backgroundColor: palette.textMuted,
+                  marginLeft: 2,
+                }}
+              />
+            </View>
+          </View>
+        </Pressable>
+      </View>
+    </React.Fragment>
+  );
+}
