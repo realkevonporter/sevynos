@@ -48,6 +48,33 @@
 // v1). Until adoption confirms, the content area shows a
 // placeholder; on failure it shows the failure (not a blank area)
 // and the page stays drivable over CDP.
+//
+// Chrome (macOS Safari look, 2026-12-02): the title bar stays the
+// app colour and the tab strip + toolbar below it are one Safari
+// toolbar — back/forward left, a centred pill address field, share
+// + new-tab on the right; a blank tab shows the Safari Start Page
+// (Favorites, Suggestions, Privacy Report — see start-page.tsx).
+// Both modes exist (browser-palette.ts): the mode comes from `sevyn
+// settings get mode`, dark default. The geometry the harnesses pin
+// is NOT part of the look and must not move with it:
+//   - title bar 40px, background Sevyn.appColor (#0ea5e9): m5/m9/
+//     m13 find the Browser window by scanning for that colour
+//     (findWindowHeader), so the bar can never go neutral.
+//   - tab strip 36px; tab close is 20x20 right of the 13px title
+//     (app-e2e tapTabClose); shortTitle truncates to 18 chars.
+//   - toolbar 44px; "+" is a 28x28 rect in that band (app-e2e
+//     tapPlus, rightmost). The address pill is centred, max 480
+//     wide: at the 800px launch width it spans x160..640, so the
+//     m5 click at header.left + 200 (header.top + 98 = 40 + 36 +
+//     22, input centred) still lands in the field.
+//   - status bar 28px keeps the active tab's URL as text
+//     (app-e2e asserts it on mount, when the address field is
+//     still empty).
+// Back/forward drive the WebView's own history (goBack/goForward
+// via ref); there is no back to the start page yet — a navigation
+// from the start page starts a fresh history (follow-up). Share
+// copies the current URL to the clipboard (Safari's share sheet
+// does not exist yet).
 
 import * as React from "react";
 import { View, Text, Image, Pressable, TextInput } from "./host";
@@ -59,8 +86,11 @@ import { appIconTitlePath, symbolPath } from "./icons";
 import { WebView } from "../../rn/renderer/webview";
 import type {
   WebViewEmbedState,
+  WebViewHandle,
   WebViewNavigationState,
 } from "../../rn/renderer/webview";
+import { paletteFor, readBrowserMode } from "./browser-palette";
+import { StartPage } from "./start-page";
 
 type Tab = { id: string; title: string; url: string };
 
@@ -148,6 +178,14 @@ export function Browser(): React.ReactElement {
   // The WebView's source: go() sets it, the component opens it.
   const [source, setSource] = React.useState<{ uri: string } | null>(null);
   const color = Sevyn.appColor;
+  // Safari chrome palette for the system mode (read once on mount;
+  // a mode change in Settings applies on the next launch).
+  const [mode] = React.useState(readBrowserMode);
+  const palette = paletteFor(mode);
+  const [canGoBack, setCanGoBack] = React.useState(false);
+  const [canGoForward, setCanGoForward] = React.useState(false);
+  const [copied, setCopied] = React.useState(false);
+  const webViewRef = React.useRef<WebViewHandle | null>(null);
   // Polish surface (b): the title bar dims when the window loses
   // keyboard focus.
   const windowActive = useWindowActive();
@@ -206,6 +244,8 @@ export function Browser(): React.ReactElement {
   // not mirrored into the error line below.
   function handleNav(state: WebViewNavigationState): void {
     if (state.loading) return;
+    setCanGoBack(state.canGoBack);
+    setCanGoForward(state.canGoForward);
     if (state.tabId) setActiveId(state.tabId);
     if (!state.url || state.error) return;
     refresh();
@@ -232,14 +272,49 @@ export function Browser(): React.ReactElement {
     }
   }
 
-  function go(): void {
-    const url = normalizeUrl(address);
+  // Navigate the active tab to a URL: the address bar and the
+  // start page (Favorites/Suggestions) share this path. The WebView
+  // opens the URL, settles the tab, and embeds the page into its
+  // own rect; handleNav logs the open marker.
+  function navigateTo(raw: string): void {
+    const url = normalizeUrl(raw);
     if (url === "") return;
     setError(null);
-    // The WebView opens the URL, settles the tab, and embeds the
-    // page into its own rect; handleNav logs the open marker.
     setSource({ uri: url });
     setAddress(url);
+  }
+
+  function go(): void {
+    navigateTo(address);
+  }
+
+  function goBack(): void {
+    if (!canGoBack) return;
+    void webViewRef.current?.goBack();
+  }
+
+  function goForward(): void {
+    if (!canGoForward) return;
+    void webViewRef.current?.goForward();
+  }
+
+  // Share (Safari's share sheet does not exist yet): copy the
+  // current page's URL to the clipboard. The clipboard entry point
+  // is not on the app's Sevyn typing — reach it through a guarded
+  // cast, the way the renderer does (Sevyn.clipboardWrite).
+  function share(): void {
+    const url =
+      active && active.url !== "about:blank" && active.url !== "chrome://newtab/"
+        ? active.url
+        : "";
+    if (url === "") return;
+    const host = Sevyn as unknown as {
+      clipboardWrite?: (text: string) => void;
+    };
+    if (typeof host.clipboardWrite !== "function") return;
+    host.clipboardWrite(url);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1500);
   }
 
   // Open a local file (an image, a PDF, a page from Files) in
@@ -342,18 +417,45 @@ export function Browser(): React.ReactElement {
 
   const active = tabs.find((t) => t.id === activeId) ?? tabs[0] ?? null;
 
+  // The Safari Start Page: the active tab is blank (about:blank,
+  // which the tab list reports as chrome://newtab/) or there are no
+  // tabs — AND there is no pending navigation to a real URL. The
+  // second half matters: go() from the start page sets a real
+  // source while the tab list still shows the blank tab, and the
+  // WebView must mount then to open it — the tab list only refreshes
+  // once the WebView settles. While the page shows, the WebView is
+  // unmounted — a blank Chromium page must not adopt over it — so
+  // the embed state reads "no" until the next navigation mounts
+  // the WebView again.
+  const isBlankUri = (u: string): boolean =>
+    u === "" || u === "about:blank" || u === "chrome://newtab/";
+  const showStartPage =
+    (active === null || isBlankUri(active.url)) && isBlankUri(source?.uri ?? "");
+  React.useEffect(() => {
+    if (showStartPage) setEmbedded("no");
+  }, [showStartPage]);
+
+  // Back/forward/share are dead while the start page shows: the
+  // WebView is unmounted, so there is no history and no URL.
+  const backEnabled = !showStartPage && canGoBack;
+  const forwardEnabled = !showStartPage && canGoForward;
+  const shareEnabled = !showStartPage && active !== null && active.url !== "";
+
   return (
     <View
       style={{
         flex: 1,
         flexDirection: "column",
-        backgroundColor: "#f0f9ff",
+        backgroundColor: palette.page,
       }}
     >
       <View
         style={{
           flexDirection: "row",
           height: tokens.window.titleBarHeight,
+          // App colour — pinned: m5/m9/m13 find this window by
+          // scanning for #0ea5e9 (see the header comment). Never
+          // restyle this row neutral for the Safari look.
           backgroundColor: color,
           alignItems: "center",
           paddingLeft: 16,
@@ -397,7 +499,7 @@ export function Browser(): React.ReactElement {
         style={{
           flexDirection: "row",
           height: 36,
-          backgroundColor: "#e0f2fe",
+          backgroundColor: palette.toolbar,
           alignItems: "center",
           paddingLeft: 8,
           paddingRight: 8,
@@ -410,8 +512,12 @@ export function Browser(): React.ReactElement {
             style={{
               height: 28,
               maxWidth: 150,
-              backgroundColor: t.id === (active && active.id) ? "#ffffff" : "#bae6fd",
-              borderRadius: 6,
+              // Safari tab: the active tab is a rounded rect on the
+              // grey bar; an inactive tab is the bar itself (same
+              // fill as the strip, so it reads transparent).
+              backgroundColor:
+                t.id === (active && active.id) ? palette.field : palette.toolbar,
+              borderRadius: 8,
               flexDirection: "row",
               alignItems: "center",
               paddingLeft: 8,
@@ -419,7 +525,17 @@ export function Browser(): React.ReactElement {
               marginRight: 6,
             }}
           >
-            <Text style={{ fontSize: 13, color: "#0c4a6e" }}>{shortTitle(t.title)}</Text>
+            <Text
+              style={{
+                fontSize: 13,
+                color:
+                  t.id === (active && active.id)
+                    ? palette.textPrimary
+                    : palette.textSecondary,
+              }}
+            >
+              {shortTitle(t.title)}
+            </Text>
             <Pressable
               onPress={() => closeTab(t)}
               style={{
@@ -430,23 +546,21 @@ export function Browser(): React.ReactElement {
                 marginLeft: 4,
               }}
             >
-              <Image source={symbolPath("close")} style={{ width: 16, height: 16 }} />
+              {/* Text, not the close symbol: the PNG symbols are
+                  white glyphs (see icons/build_icons.py) and would
+                  vanish on this light chrome. */}
+              <Text
+                style={{
+                  fontSize: 14,
+                  color: palette.textSecondary,
+                  textAlign: "center",
+                }}
+              >
+                ×
+              </Text>
             </Pressable>
           </Pressable>
         ))}
-        <Pressable
-          onPress={newTab}
-          style={{
-            width: 28,
-            height: 28,
-            borderRadius: 6,
-            backgroundColor: "#bae6fd",
-            justifyContent: "center",
-            alignItems: "center",
-          }}
-        >
-          <Image source={symbolPath("plus")} style={{ width: 16, height: 16 }} />
-        </Pressable>
       </View>
       <View
         style={{
@@ -455,48 +569,133 @@ export function Browser(): React.ReactElement {
           alignItems: "center",
           paddingLeft: 8,
           paddingRight: 8,
-          backgroundColor: "#ffffff",
+          // One continuous Safari toolbar with the tab strip above.
+          // The address field is a centred pill (max 480 — see the
+          // header comment for the m5 click pin); back/forward and
+          // share/new-tab are text glyphs, not the PNG symbols
+          // (white glyphs — see the tab close above).
+          backgroundColor: palette.toolbar,
         }}
       >
-        <TextInput
-          value={address}
-          onChangeText={setAddress}
-          onSubmitEditing={go}
-          placeholder="Search or type a URL"
-          autoFocus
-          style={{
-            flex: 1,
-            height: 30,
-            backgroundColor: "#f1f5f9",
-            fontSize: 14,
-            color: "#0f172a",
-            paddingLeft: 8,
-          }}
-        />
         <Pressable
-          onPress={go}
+          onPress={goBack}
           style={{
-            width: 52,
-            height: 30,
+            width: 28,
+            height: 28,
             borderRadius: 6,
-            backgroundColor: color,
+            justifyContent: "center",
+            alignItems: "center",
+          }}
+        >
+          <Text
+            style={{
+              fontSize: 20,
+              color: backEnabled ? palette.textPrimary : palette.textMuted,
+              textAlign: "center",
+            }}
+          >
+            ‹
+          </Text>
+        </Pressable>
+        <Pressable
+          onPress={goForward}
+          style={{
+            width: 28,
+            height: 28,
+            borderRadius: 6,
             justifyContent: "center",
             alignItems: "center",
             marginLeft: 8,
           }}
         >
-          <Text style={{ fontSize: 14, fontWeight: "bold", color: "#ffffff" }}>Go</Text>
+          <Text
+            style={{
+              fontSize: 20,
+              color: forwardEnabled ? palette.textPrimary : palette.textMuted,
+              textAlign: "center",
+            }}
+          >
+            ›
+          </Text>
+        </Pressable>
+        <View
+          style={{
+            flex: 1,
+            alignItems: "center",
+            marginLeft: 8,
+            marginRight: 8,
+          }}
+        >
+          <TextInput
+            value={address}
+            onChangeText={setAddress}
+            onSubmitEditing={go}
+            placeholder="Search or enter website name"
+            autoFocus
+            style={{
+              width: "100%",
+              maxWidth: 480,
+              height: 30,
+              backgroundColor: palette.field,
+              borderRadius: 8,
+              fontSize: 14,
+              color: palette.textPrimary,
+              paddingLeft: 12,
+            }}
+          />
+        </View>
+        <Pressable
+          onPress={share}
+          style={{
+            width: 28,
+            height: 28,
+            borderRadius: 6,
+            justifyContent: "center",
+            alignItems: "center",
+          }}
+        >
+          <Text
+            style={{
+              fontSize: 16,
+              color: shareEnabled ? palette.textSecondary : palette.textMuted,
+              textAlign: "center",
+            }}
+          >
+            {copied ? "✓" : "↗"}
+          </Text>
+        </Pressable>
+        <Pressable
+          onPress={newTab}
+          style={{
+            width: 28,
+            height: 28,
+            borderRadius: 6,
+            backgroundColor: palette.toolbar,
+            justifyContent: "center",
+            alignItems: "center",
+            marginLeft: 8,
+          }}
+        >
+          <Text
+            style={{
+              fontSize: 20,
+              color: palette.textSecondary,
+              textAlign: "center",
+            }}
+          >
+            +
+          </Text>
         </Pressable>
       </View>
       <View
         style={{
           height: 28,
-          backgroundColor: "#e5e7eb",
+          backgroundColor: palette.statusBg,
           justifyContent: "center",
           paddingLeft: 12,
         }}
       >
-        <Text style={{ fontSize: 13, color: "#374151" }}>
+        <Text style={{ fontSize: 13, color: palette.statusText }}>
           {active ? active.url : "No tab open yet."}
           {version ? "  ·  " + version : ""}
           {gpu ? "  ·  gpu: " + gpu : ""}
@@ -504,44 +703,51 @@ export function Browser(): React.ReactElement {
         </Text>
       </View>
       <View style={{ flex: 1 }}>
-        {active && !(embedded && embedded.startsWith("yes")) ? (
-          // The active tab's title, as the old content area showed
-          // it (the app e2e test pins it). Hidden once the page is
-          // adopted: Chromium paints over the content area then, so
-          // the title was covered anyway — and the WebView grows
-          // into the freed space and re-embeds at the new rect.
-          <Text
-            style={{
-              fontSize: 15,
-              color: "#0f172a",
-              paddingLeft: 16,
-              paddingRight: 16,
-              paddingTop: 16,
-            }}
-          >
-            {active.title}
-          </Text>
-        ) : null}
-        <WebView
-          source={source}
-          tabId={activeId}
-          style={{ flex: 1 }}
-          onNavigationStateChange={handleNav}
-          onEmbedStateChange={handleEmbed}
-        />
-        {error ? (
-          <Text
-            style={{
-              fontSize: 14,
-              color: "#dc2626",
-              marginTop: 8,
-              paddingLeft: 16,
-              paddingRight: 16,
-            }}
-          >
-            {error}
-          </Text>
-        ) : null}
+        {showStartPage ? (
+          <StartPage colors={palette} onNavigate={navigateTo} />
+        ) : (
+          <View style={{ flex: 1, flexDirection: "column" }}>
+            {active && !(embedded && embedded.startsWith("yes")) ? (
+              // The active tab's title, as the old content area showed
+              // it (the app e2e test pins it). Hidden once the page is
+              // adopted: Chromium paints over the content area then, so
+              // the title was covered anyway — and the WebView grows
+              // into the freed space and re-embeds at the new rect.
+              <Text
+                style={{
+                  fontSize: 15,
+                  color: palette.textPrimary,
+                  paddingLeft: 16,
+                  paddingRight: 16,
+                  paddingTop: 16,
+                }}
+              >
+                {active.title}
+              </Text>
+            ) : null}
+            <WebView
+              ref={webViewRef}
+              source={source}
+              tabId={activeId}
+              style={{ flex: 1 }}
+              onNavigationStateChange={handleNav}
+              onEmbedStateChange={handleEmbed}
+            />
+            {error ? (
+              <Text
+                style={{
+                  fontSize: 14,
+                  color: palette.danger,
+                  marginTop: 8,
+                  paddingLeft: 16,
+                  paddingRight: 16,
+                }}
+              >
+                {error}
+              </Text>
+            ) : null}
+          </View>
+        )}
       </View>
     </View>
   );

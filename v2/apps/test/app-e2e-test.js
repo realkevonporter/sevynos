@@ -482,13 +482,16 @@ function tapText(label, fontSize) {
 }
 
 // Press the Browser's "+" new-tab button: the 28x28 rect in the
-// tab-strip band (below the 40px title bar). The tab chips are the
-// same height but wider, and the title-bar buttons sit above the
-// band — so the size + band pin the "+" uniquely.
+// toolbar band (below the 40px title bar + 36px tab strip). The
+// toolbar's back/forward/share buttons are the same size, so the
+// "+" is pinned as the RIGHTMOST 28x28 rect in the band — it sits
+// at the row's right end.
 function tapPlus() {
   const present = Sevyn._presents[Sevyn._presents.length - 1];
   const plus = present.ops
-    .filter((o) => o.type === "rect" && o.w === 28 && o.h === 28 && o.y >= 40 && o.y < 76)
+    .filter(
+      (o) => o.type === "rect" && o.w === 28 && o.h === 28 && o.y >= 76 && o.y < 120,
+    )
     .sort((a, b) => b.x - a.x)[0];
   assert.ok(plus, "the + button is rendered");
   Sevyn._handlers.pointer({
@@ -2409,6 +2412,95 @@ check(
     );
   },
 );
+
+// --- browser start page (Safari look) ------------------------------------
+// A blank tab shows the Safari Start Page (Favorites, Suggestions,
+// Privacy Report) instead of the WebView's blank placeholder; a
+// favorite tap navigates through the normal path.
+check("browser: blank tab shows the start page, a favorite navigates", () => {
+  const seen = [];
+  let tabs = [];
+  const handler = (cmd) => {
+    seen.push(cmd);
+    if (cmd === "sevyn browser tabs") {
+      let out = "0\n";
+      for (const t of tabs) out += "TAB " + t.id + "\t" + t.title + "\t" + t.url + "\n";
+      return out;
+    }
+    if (cmd === "sevyn browser status")
+      return (
+        "0\nrunning: yes\ncdp: yes\ntabs: " +
+        tabs.length +
+        "\nversion: Chrome/159.0.8150.0\n"
+      );
+    if (cmd === "sevyn browser open-tab about:blank") {
+      tabs.push({ id: "B".repeat(32), title: "New Tab", url: "chrome://newtab/" });
+      return (
+        "0\nopened: about:blank\ntab: " + "B".repeat(32) + "\tNew Tab\tchrome://newtab/\n"
+      );
+    }
+    if (cmd === "sevyn browser open https://www.google.com") {
+      tabs = [{ id: "B".repeat(32), title: "Google", url: "https://www.google.com/" }];
+      return (
+        "0\nopened: https://www.google.com\ntab: " +
+        "B".repeat(32) +
+        "\tGoogle\thttps://www.google.com/\n"
+      );
+    }
+    if (cmd.startsWith("sevyn browser embed")) return "0\nembedded: yes 0,152,800x348\n";
+    return "0\n";
+  };
+  loadAs(
+    {
+      id: "browser",
+      name: "Browser",
+      color: "#0ea5e9",
+      glyph: "B",
+      permissions: ["cli.exec", "browser"],
+    },
+    browserBundle,
+    handler,
+  );
+  // No tabs on mount: the start page shows, not a blank WebView.
+  let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(
+    texts.some((t) => t.includes("Favorites")),
+    "Favorites heading shown",
+  );
+  assert.ok(
+    texts.some((t) => t.includes("Suggestions")),
+    "Suggestions heading shown",
+  );
+  assert.ok(
+    texts.some((t) => t.includes("Privacy Report")),
+    "Privacy Report shown",
+  );
+  assert.ok(
+    texts.some((t) => t.includes("93")),
+    "illustrative tracker count shown",
+  );
+  // "+" opens a blank tab — the start page stays, with the tab in the strip.
+  tapPlus();
+  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(
+    texts.some((t) => t.includes("New Tab")),
+    "the new tab is in the strip",
+  );
+  assert.ok(
+    texts.some((t) => t.includes("Favorites")),
+    "start page still shown on a blank tab",
+  );
+  // Tapping the Google favorite navigates the tab to google.com.
+  tapText("Google", 13);
+  assert.ok(
+    seen.some((c) => c === "sevyn browser open https://www.google.com"),
+    "favorite opens its site, saw=" + JSON.stringify(seen),
+  );
+  assert.ok(
+    Sevyn._logs.includes("BROWSER open title=Google url=https://www.google.com/"),
+    "open marker logged, logs=" + JSON.stringify(Sevyn._logs),
+  );
+});
 
 // --- M10 comms -----------------------------------------------------------
 // Canned `sevyn comms` answers. `loggedIn` flips the mount between
