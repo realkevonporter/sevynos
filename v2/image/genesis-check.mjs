@@ -2540,6 +2540,25 @@ async function main() {
   const enterCode = async (code) => {
     for (const d of code) await tapPadDigit(d);
   };
+  // Fast unconfirmed tap path, for the in-window entry ONLY (lock(c)):
+  // the confirmed path (clickConfirmed) can cost ~10 s per tap when
+  // the POINTER BUTTON marker lags, so a 6-digit entry takes ~44 s —
+  // longer than the 15 s delay window. Digits 1–2 land inside the
+  // window (ignored) and 3–6 after it (accepted), leaving 4 stale
+  // digits that corrupt the unlock (lock(b) reads 123412 → 60 s
+  // lockout). Inside the window the pad ignores taps by design, so
+  // per-tap confirmation is unnecessary: the checks after the entry
+  // (no fresh verify, no unlock, dots empty) are the proof. This
+  // path must never be used where a tap must land — wrong codes and
+  // the unlock keep the confirmed enterCode.
+  const tapPadFast = async (pt) => {
+    await moveTo(pt.x, pt.y, W, H);
+    await click(120);
+    await sleep(120);
+  };
+  const enterCodeFast = async (code) => {
+    for (const d of code) await tapPadFast(digitPoint(d));
+  };
   const filledDotsPx = async () => {
     const frame = await shot(b.qmp, join(OUT, "genesis-shot-lock-dots.ppm"));
     return countColor(frame, 255, 255, 255, 2, {
@@ -2744,7 +2763,7 @@ async function main() {
   }
   const verifyBeforeRefused = verifyCount();
   const refusedAt = Date.now();
-  await enterCode(LOCK_CODE);
+  await enterCodeFast(LOCK_CODE);
   await sleep(1000);
   check(
     "lock(c): attempt inside the delay window is refused (no fresh verify)",
