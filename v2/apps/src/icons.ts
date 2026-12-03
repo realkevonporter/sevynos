@@ -36,6 +36,15 @@ export function symbolPath(name: string): string {
   return ICON_DIR + "/symbols/" + name + ".png";
 }
 
+// Dark symbol variant (symbols-dark/, #14141A) for glyphs drawn on
+// light app surfaces — the white symbols would be invisible there.
+// Mirrors the shell's traySymbolPath(), which picks the dark variant
+// for the light top bar; the apps copy needs it for the Music
+// transport / volume glyphs on the light toolbar and Now Playing bar.
+export function symbolDarkPath(name: string): string {
+  return ICON_DIR + "/symbols-dark/" + name + ".png";
+}
+
 // File/folder icons (Yaru style, accent-coloured).
 //
 // Same paths as the shell's v2/shell/src/icons.ts — the apps bundle

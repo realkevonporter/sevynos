@@ -386,6 +386,111 @@ def s_control_center(d, w):
     d.ellipse([(10.5 * s, 10.5 * s), (17.5 * s, 17.5 * s)], fill=255)
 
 
+# Transport glyphs (Music app): drawn in the same 16x16 space as
+# close/plus, so the transport buttons read at the same weight.
+def s_play(d, w):
+    # Right-pointing triangle.
+    s = SS
+    d.polygon([(5 * s, 3 * s), (5 * s, 13 * s), (12 * s, 8 * s)], fill=255)
+
+
+def s_pause(d, w):
+    # Two bars.
+    s = SS
+    d.rectangle([(4 * s, 3 * s), (7 * s, 13 * s)], fill=255)
+    d.rectangle([(9 * s, 3 * s), (12 * s, 13 * s)], fill=255)
+
+
+def s_previous(d, w):
+    # Bar + left-pointing triangle (skip-to-previous).
+    s = SS
+    d.rectangle([(3 * s, 3 * s), (5 * s, 13 * s)], fill=255)
+    d.polygon([(13 * s, 3 * s), (13 * s, 13 * s), (6 * s, 8 * s)], fill=255)
+
+
+def s_next(d, w):
+    # Right-pointing triangle + bar (skip-to-next).
+    s = SS
+    d.polygon([(3 * s, 3 * s), (3 * s, 13 * s), (10 * s, 8 * s)], fill=255)
+    d.rectangle([(11 * s, 3 * s), (13 * s, 13 * s)], fill=255)
+
+
+# Sidebar + search + AirPlay glyphs (Music app, mockup build):
+# drawn in 20x20 space, displayed at 20 (sidebar / Now Playing
+# bar) or 16 (search field — the painter scales with bilinear
+# sampling, so one master serves both).
+def s_clock(d, w):
+    # Circle outline + hands (12 and 3).
+    s = SS
+    d.ellipse([(2 * s, 2 * s), (18 * s, 18 * s)], outline=255, width=2 * s)
+    d.line([(10 * s, 10 * s), (10 * s, 5 * s)], fill=255, width=2 * s)
+    d.line([(10 * s, 10 * s), (14 * s, 10 * s)], fill=255, width=2 * s)
+
+
+def s_mic(d, w):
+    # Capsule + cradle arc + stem + base.
+    s = SS
+    d.rounded_rectangle([(7 * s, 2 * s), (13 * s, 11 * s)], radius=3 * s, fill=255)
+    d.arc([(4 * s, 7 * s), (16 * s, 17 * s)], 0, 180, fill=255, width=2 * s)
+    d.line([(10 * s, 12 * s), (10 * s, 17 * s)], fill=255, width=2 * s)
+    d.line([(7 * s, 17 * s), (13 * s, 17 * s)], fill=255, width=2 * s)
+
+
+def s_disc(d, w):
+    # Vinyl: outer ring + inner ring + centre dot.
+    s = SS
+    d.ellipse([(2 * s, 2 * s), (18 * s, 18 * s)], outline=255, width=2 * s)
+    d.ellipse([(7 * s, 7 * s), (13 * s, 13 * s)], outline=255, width=2 * s)
+    d.ellipse([(9 * s, 9 * s), (11 * s, 11 * s)], fill=255)
+
+
+def s_note(d, w):
+    # Eighth note: head + stem + flag.
+    s = SS
+    d.ellipse([(4 * s, 13 * s), (9 * s, 18 * s)], fill=255)
+    d.line([(8 * s, 4 * s), (8 * s, 14 * s)], fill=255, width=2 * s)
+    d.polygon([(8 * s, 4 * s), (13 * s, 7 * s), (8 * s, 9 * s)], fill=255)
+
+
+def s_heart(d, w):
+    # Two lobes + point.
+    s = SS
+    d.ellipse([(3 * s, 4 * s), (10 * s, 11 * s)], fill=255)
+    d.ellipse([(10 * s, 4 * s), (17 * s, 11 * s)], fill=255)
+    d.polygon([(4 * s, 8 * s), (16 * s, 8 * s), (10 * s, 18 * s)], fill=255)
+
+
+def s_bolt(d, w):
+    # Lightning bolt.
+    s = SS
+    d.polygon(
+        [
+            (11 * s, 2 * s),
+            (5 * s, 11 * s),
+            (9 * s, 11 * s),
+            (8 * s, 18 * s),
+            (15 * s, 9 * s),
+            (11 * s, 9 * s),
+        ],
+        fill=255,
+    )
+
+
+def s_search(d, w):
+    # Magnifier: ring + handle.
+    s = SS
+    d.ellipse([(3 * s, 3 * s), (14 * s, 14 * s)], outline=255, width=2 * s)
+    d.line([(12 * s, 12 * s), (17 * s, 17 * s)], fill=255, width=3 * s)
+
+
+def s_airplay(d, w):
+    # Triangle over a screen (AirPlay glyph).
+    s = SS
+    d.polygon([(10 * s, 2 * s), (4 * s, 11 * s), (16 * s, 11 * s)], fill=255)
+    d.rounded_rectangle([(3 * s, 13 * s), (17 * s, 18 * s)], radius=2 * s,
+                        outline=255, width=2 * s)
+
+
 SYMBOLS = {
     # name -> (width, height, draw fn)
     "close": (16, 16, s_close),
@@ -397,6 +502,18 @@ SYMBOLS = {
     "battery": (28, 14, s_battery),
     "volume": (20, 16, s_volume),
     "control-center": (20, 20, s_control_center),
+    "play": (16, 16, s_play),
+    "pause": (16, 16, s_pause),
+    "previous": (16, 16, s_previous),
+    "next": (16, 16, s_next),
+    "clock": (20, 20, s_clock),
+    "mic": (20, 20, s_mic),
+    "disc": (20, 20, s_disc),
+    "note": (20, 20, s_note),
+    "heart": (20, 20, s_heart),
+    "bolt": (20, 20, s_bolt),
+    "search": (20, 20, s_search),
+    "airplay": (20, 20, s_airplay),
 }
 
 # Tray symbols that also appear on the light top bar (surface (i)):
@@ -405,6 +522,24 @@ SYMBOLS = {
 # symbols-dark/ and picked by traySymbolPath() in icons.ts.
 DARK_TRAY_SYMBOLS = ("wifi", "battery", "volume", "control-center")
 DARK_GLYPH = (20, 20, 26, 255)  # #14141A
+
+# Transport glyphs for the Music app's light surfaces (same dark
+# variant as the tray symbols — the white glyphs would be invisible
+# on the light toolbar / Now Playing bar).
+DARK_APP_SYMBOLS = (
+    "play",
+    "pause",
+    "previous",
+    "next",
+    "clock",
+    "mic",
+    "disc",
+    "note",
+    "heart",
+    "bolt",
+    "search",
+    "airplay",
+)
 
 
 def draw_symbol(name, dark=False):
@@ -438,7 +573,7 @@ def main():
             os.path.join(OUT, "title", app + ".png"))
     for name in SYMBOLS:
         draw_symbol(name).save(os.path.join(OUT, "symbols", name + ".png"))
-    for name in DARK_TRAY_SYMBOLS:
+    for name in DARK_TRAY_SYMBOLS + DARK_APP_SYMBOLS:
         draw_symbol(name, dark=True).save(
             os.path.join(OUT, "symbols-dark", name + ".png"))
 

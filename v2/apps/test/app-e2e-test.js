@@ -481,6 +481,37 @@ function tapText(label, fontSize) {
   });
 }
 
+// Tap an icon-only button by its staged asset: find the image op,
+// then the pressable rect containing its centre (the same hit-test
+// as tapText). The Music transport is icon-only, per the mockup,
+// so its buttons are tapped this way.
+function tapImage(asset) {
+  const present = Sevyn._presents[Sevyn._presents.length - 1];
+  const image = present.ops.find((o) => o.type === "image" && o.asset === asset);
+  assert.ok(image, `image ${JSON.stringify(asset)} found`);
+  const cx = image.x + image.w / 2;
+  const cy = image.y + image.h / 2;
+  const rect = present.ops.find(
+    (o) =>
+      o.type === "rect" &&
+      o.nodeId != null &&
+      o.nodeId >= 0 &&
+      cx >= o.x &&
+      cx < o.x + o.w &&
+      cy >= o.y &&
+      cy < o.y + o.h,
+  );
+  assert.ok(rect, `pressable for image ${JSON.stringify(asset)} found`);
+  Sevyn._handlers.pointer({
+    type: "button",
+    x: cx,
+    y: cy,
+    button: 1,
+    pressed: true,
+    nodeId: rect.nodeId,
+  });
+}
+
 // Press the Browser's "+" new-tab button: the 28x28 rect in the
 // toolbar band (below the 40px title bar + 36px tab strip). The
 // toolbar's back/forward/share buttons are the same size, so the
@@ -2756,6 +2787,15 @@ function loadMusicAs(handler, permissions) {
   );
 }
 
+// The Music transport is icon-only (mockup): the staged symbol
+// assets the transport taps use. Previous / Next are the dark
+// variants (light bar); Play / Pause are white (violet button).
+const MUSIC_ICON_DIR = "/usr/share/sevyn/shell/icons";
+const MUSIC_PREV = MUSIC_ICON_DIR + "/symbols-dark/previous.png";
+const MUSIC_NEXT = MUSIC_ICON_DIR + "/symbols-dark/next.png";
+const MUSIC_PAUSE = MUSIC_ICON_DIR + "/symbols/pause.png";
+const MUSIC_PLAY = MUSIC_ICON_DIR + "/symbols/play.png";
+
 // Async flows (login + open room + send): the mock's execAsync
 // resolves on a microtask, so flush with setImmediate after each tap.
 const flush = () => new Promise((r) => setImmediate(r));
@@ -2898,7 +2938,33 @@ async function waitForMusicScan() {
   await checkAsync("music: library lists the 2 scanned tracks", async () => {
     loadMusicAs(musicFilesHandler());
     await waitForMusicScan();
-    const texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+    // Default view is the Recently Added album grid (mockup).
+    let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+    assert.ok(texts.includes("Local Library"), "album tile shown");
+    assert.ok(texts.includes("Unknown Artist"), "album artist shown");
+    assert.ok(texts.includes("Recently Added"), "sidebar default shown");
+    assert.ok(texts.includes("Tap a track to play it."), "now-playing idle line shown");
+    assert.ok(texts.includes("Volume 100%"), "volume shown");
+    // Tapping the album tile plays its first track.
+    tapText("Local Library", 15);
+    await flush();
+    await flush();
+    texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+    assert.ok(
+      texts.some((t) => t.includes("Playing")),
+      "album tile plays the first track, texts=" + JSON.stringify(texts),
+    );
+    assert.ok(
+      Sevyn._logs.includes("MUSIC play /data/01-sunrise-acoustic.wav"),
+      "first track played, logs=" + JSON.stringify(Sevyn._logs),
+    );
+    // Stop so the 1 s position poll clears before the next check.
+    tapText("Stop", 15);
+    await flush();
+    await flush();
+    // Songs view: the flat track list.
+    tapText("Songs", 15);
+    texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
     assert.ok(texts.includes("2 tracks"), "count shown");
     assert.ok(texts.includes("01-sunrise-acoustic"), "track 01 listed");
     assert.ok(texts.includes("song"), "mp3 track listed");
@@ -2914,17 +2980,27 @@ async function waitForMusicScan() {
       !texts.some((t) => t.includes("durations unknown")),
       "scan source, not the fallback",
     );
-    assert.ok(texts.includes("Tap a track to play it."), "now-playing idle line shown");
-    assert.ok(texts.includes("Volume 100%"), "volume shown");
     assert.ok(
       Sevyn._audio.calls.includes("SCAN /data"),
       "scan reached the host adapter, calls=" + JSON.stringify(Sevyn._audio.calls),
     );
+    // Artists + Albums views navigate over the same tracks.
+    tapText("Artists", 15);
+    texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+    assert.ok(texts.includes("Unknown Artist"), "artist group shown");
+    assert.ok(texts.includes("01-sunrise-acoustic"), "artist's track shown");
+    tapText("Albums", 15);
+    texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+    assert.ok(texts.includes("Local Library"), "album grid shown");
+    tapText("Recently Added", 15);
+    texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+    assert.ok(texts.includes("Local Library"), "back to the recent grid");
   });
 
   await checkAsync("music: adapter needs no permission", async () => {
     loadMusicAs(musicFilesHandler(), []);
     await waitForMusicScan();
+    tapText("Songs", 15);
     const texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
     assert.ok(texts.includes("2 tracks"), "library lists without cli.exec");
     assert.ok(!texts.some((t) => t.includes("permission")), "no permission gate shown");
@@ -2938,6 +3014,7 @@ async function waitForMusicScan() {
       );
     loadMusicAs(musicFilesHandler());
     await waitForMusicScan();
+    tapText("Songs", 15);
     const texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
     assert.ok(
       texts.some((t) => t.includes("7 tracks")),
@@ -2953,6 +3030,22 @@ async function waitForMusicScan() {
       "no fake durations in the fallback",
     );
     Sevyn.audioScan = realScan;
+  });
+
+  await checkAsync("music: search filters the grid", async () => {
+    loadMusicAs(musicFilesHandler());
+    await waitForMusicScan();
+    tapText("Search albums, artists, or songs", 14);
+    type("zzz");
+    await flush();
+    let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+    assert.ok(
+      texts.some((t) => t.includes('No results for "zzz"')),
+      "no-results state shown, texts=" + JSON.stringify(texts),
+    );
+    assert.ok(!texts.includes("Local Library"), "non-matching album filtered out");
+    renderer.unmount();
+    Sevyn._reset();
   });
 
   await checkAsync("music: empty library + Retry re-scans", async () => {
@@ -2981,6 +3074,7 @@ async function waitForMusicScan() {
     async () => {
       loadMusicAs(musicFilesHandler());
       await waitForMusicScan();
+      tapText("Songs", 15);
       tapText("01-sunrise-acoustic", 15);
       await flush();
       await flush();
@@ -3001,7 +3095,7 @@ async function waitForMusicScan() {
         texts.some((t) => t.includes("0:05 / 0:21")),
         "poll picked up the daemon position, texts=" + JSON.stringify(texts),
       );
-      tapText("Pause", 15);
+      tapImage(MUSIC_PAUSE);
       await flush();
       await flush();
       texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
@@ -3013,7 +3107,7 @@ async function waitForMusicScan() {
         texts.some((t) => t.includes("0:05 / 0:21")),
         "position frozen while paused, texts=" + JSON.stringify(texts),
       );
-      tapText("Resume", 15);
+      tapImage(MUSIC_PLAY);
       await flush();
       await flush();
       tapText("+10s", 15);
@@ -3029,14 +3123,14 @@ async function waitForMusicScan() {
       await flush();
       texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
       assert.ok(texts.includes("Volume 90%"), "volume down to 90%");
-      tapText("Next", 15);
+      tapImage(MUSIC_NEXT);
       await flush();
       await flush();
       assert.ok(
         Sevyn._logs.includes("MUSIC play /data/song.mp3"),
         "next plays song.mp3, logs=" + JSON.stringify(Sevyn._logs),
       );
-      tapText("Previous", 15);
+      tapImage(MUSIC_PREV);
       await flush();
       await flush();
       assert.ok(
@@ -3047,7 +3141,7 @@ async function waitForMusicScan() {
       tapText("song", 15);
       await flush();
       await flush();
-      tapText("Next", 15);
+      tapImage(MUSIC_NEXT);
       await flush();
       await flush();
       const playLogs = Sevyn._logs.filter((l) =>
@@ -3097,6 +3191,7 @@ async function waitForMusicScan() {
         );
       loadMusicAs(musicFilesHandler());
       await waitForMusicScan();
+      tapText("Songs", 15);
       tapText("boom", 15);
       await flush();
       await flush();
@@ -3140,6 +3235,7 @@ async function waitForMusicScan() {
     async () => {
       loadMusicAs(musicFilesHandler());
       await waitForMusicScan();
+      tapText("Songs", 15);
       tapText("01-sunrise-acoustic", 15);
       await flush();
       await flush();
