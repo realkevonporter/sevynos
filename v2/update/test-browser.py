@@ -669,6 +669,11 @@ def main():
     try:
         r = run_cli(binary, ["browser", "open", "https://example.com"],
                     warm_env)
+        # Capture liveness BEFORE the finally SIGKILLs the dummy:
+        # kill() returns before the victim dies, so a liveness
+        # check after the kill races the reaper (zombie counts as
+        # gone) and flakes "pid X is gone" under runner load.
+        idem_alive = not _pid_gone(idem_pid)
     finally:
         try:
             os.kill(idem_pid, 9)
@@ -685,7 +690,7 @@ def main():
           not argv_log.exists() or not argv_log.read_text().strip(),
           argv_log.read_text() if argv_log.exists() else "")
     check("browser open: idempotent open leaves Chromium alive",
-          not _pid_gone(idem_pid), f"pid {idem_pid} is gone")
+          idem_alive, f"pid {idem_pid} is gone")
     check("browser open: idempotent open closes the stale local tab",
           ("GET", "/json/close/" + "A" * 32) in REQUESTS,
           str(REQUESTS))
@@ -739,6 +744,10 @@ def main():
     try:
         r = run_cli(binary, ["browser", "open", "https://google.com"],
                     warm_env)
+        # Liveness captured before the finally's SIGKILL (see the
+        # idempotent open above): checking after the kill races
+        # the reaper and flakes "pid X is gone" under load.
+        redir_alive = not _pid_gone(redir_pid)
     finally:
         try:
             os.kill(redir_pid, 9)
@@ -757,7 +766,7 @@ def main():
           not argv_log.exists() or not argv_log.read_text().strip(),
           argv_log.read_text() if argv_log.exists() else "")
     check("browser open: redirect open leaves Chromium alive",
-          not _pid_gone(redir_pid), f"pid {redir_pid} is gone")
+          redir_alive, f"pid {redir_pid} is gone")
     check("browser open: redirect open closes the stale local tab",
           ("GET", "/json/close/" + "A" * 32) in REQUESTS,
           str(REQUESTS))
@@ -823,6 +832,11 @@ def main():
     try:
         r = run_cli(binary, ["browser", "open", "https://example.com"],
                     start_env)
+        # Liveness captured before the finally's SIGKILL (see the
+        # idempotent open above): checking after the kill races
+        # the reaper and flakes "pid X is gone" under load. This
+        # is the assertion that failed 3x consecutively on #264.
+        start_alive = not _pid_gone(start_pid)
     finally:
         try:
             os.kill(start_pid, 9)
@@ -836,7 +850,7 @@ def main():
           not argv_log.exists() or not argv_log.read_text().strip(),
           argv_log.read_text() if argv_log.exists() else "")
     check("browser open: starting instance is not killed",
-          not _pid_gone(start_pid), f"pid {start_pid} is gone")
+          start_alive, f"pid {start_pid} is gone")
     check("browser open: starting-instance wait bounded (~2 s)",
           dt < 8, f"took {dt:.1f}s")
 
