@@ -201,6 +201,8 @@ jobs:
           -lpthread && /tmp/test-compositor-bridge
       - name: Run the CLI browser tests (fake runtime socket)
         run: python3 v2/update/test-browser.py
+      - name: Run the CLI app-close tests (fake appd socket)
+        run: python3 v2/update/test-app-close.py
 
   # lock record (P2): the passcode record + `sevyn lock` verbs.
   # Compiles sevyn.c and drives the verbs against a temp record
