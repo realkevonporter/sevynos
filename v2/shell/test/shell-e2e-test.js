@@ -1343,9 +1343,11 @@ check("status push re-renders the tray", () => {
       moveTo(cx + 2, tileY);
       assert.equal(tiles(lastPresent().ops).length, 14, "no drag under the threshold");
       // Past Browser's centre: the tile lifts and the others slide —
-      // the second move sees the armed drag and slots it at 2. The drag
-      // visual renders on a coalesced flush (one render per tick), so
-      // the flush must land before asserting the lifted tile.
+      // the second move sees the armed drag and slots it at 2. The
+      // drag visual renders synchronously in the move handler,
+      // throttled to one commit per ~16ms, so the first move already
+      // committed the lifted tile (the flush below is a no-op wait
+      // kept for the mock's async cadence).
       moveTo(210, tileY);
       moveTo(210, tileY);
       await flush();
@@ -1443,8 +1445,10 @@ check("status push re-renders the tray", () => {
       });
       moveTo(198, cy);
       moveTo(198, cy);
-      // The drag visual renders on a coalesced flush (one render per
-      // tick), so the flush must land before asserting the lifted icon.
+      // The drag visual renders synchronously in the move handler,
+      // throttled to one commit per ~16ms, so the first move already
+      // committed the lifted icon (the flush below is a no-op wait
+      // kept for the mock's async cadence).
       await flush();
       assert.equal(
         desktopItems(lastPresent().ops).length,
@@ -1519,8 +1523,10 @@ check("status push re-renders the tray", () => {
       // but the release is outside it.
       moveTo(500, 300);
       moveTo(500, 300);
-      // The drag visual renders on a coalesced flush (one render per
-      // tick), so the flush must land before asserting the lifted tile.
+      // The drag visual renders synchronously in the move handler,
+      // throttled to one commit per ~16ms, so the first move already
+      // committed the lifted tile (the flush below is a no-op wait
+      // kept for the mock's async cadence).
       await flush();
       assert.equal(tiles(lastPresent().ops).length, 13, "tile lifts mid-drag");
       release(filesTile, 500, 300);

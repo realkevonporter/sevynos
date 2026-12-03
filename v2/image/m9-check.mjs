@@ -176,9 +176,20 @@ function readLog(path) {
 function logLines(path) {
   // The serial console writes CRLF; strip the trailing \r so
   // end-anchored patterns (e.g. the ops JSON) match.
-  return readLog(path)
+  const lines = readLog(path)
     .split("\n")
     .map((l) => (l.endsWith("\r") ? l.slice(0, -1) : l));
+  // A trailing newline leaves a phantom "" after the last real line.
+  // Counting it makes `logLines().length` one too big, so a
+  // sinceLines scope taken at capture excludes the FIRST line that
+  // lands after it: the press marker (m9: the (456,1021) dock press
+  // was in the log, onPress fired, Browser launched — yet
+  // pressConfirmed missed it twice) and the first ops line of a run
+  // (the "no ops" cascade). The retry's down cannot save the press:
+  // the button is already down, so no second marker is emitted.
+  // Drop the phantom so the count is the real line count.
+  if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+  return lines;
 }
 
 async function waitForLog(path, pattern, timeoutMs, sinceLines = 0) {
@@ -892,10 +903,14 @@ async function moveAbs(qmp, W, H, x, y) {
 // keeps going on false — the assertions then fail loudly as before,
 // with the WARNING in the log as the diagnostic.
 async function pressConfirmed(qmp, logPath, W, H, x, y) {
+  // The starting line count is captured ONCE, before the first
+  // attempt: a marker that lands after attempt 1's window expires
+  // but before the retry's capture would otherwise be excluded
+  // from the retry's search (waitForLog slices from `before`).
+  const before = logLines(logPath).length;
   for (let attempt = 0; attempt < 2; attempt++) {
     await moveAbs(qmp, W, H, x, y);
     await sleep(300);
-    const before = logLines(logPath).length;
     await qmp.input([{ type: "btn", data: { down: true, button: "left" } }]);
     const hit = await waitForLog(logPath, /HOST pointer down/, 15000, before);
     if (hit) return true;
@@ -1830,6 +1845,169 @@ async function main() {
       restored > 50 && restored < before * 1.3 + 100,
       `calc-top restored=${restored} (before=${before})`,
     );
+  }
+
+  // Dock drag (the #237 follow-up): the dragged tile must follow
+  // the pointer mid-drag. #237 coalesced motion renders through a
+  // setTimeout flush that never presented on the real host, so the
+  // icon stayed in its slot while drops still reordered — and m9
+  // had no dock-drag check at all, so it shipped green. The fix
+  // renders synchronously, throttled to one commit per ~16ms. This
+  // drags Browser (slot 0) right across Calculator and Calendar (2
+  // neighbours), screenshots mid-drag to prove the float tracks the
+  // pointer and the neighbours slid aside to the live slot, releases
+  // to prove the new order, then drags Browser back so the rest of
+  // the run sees the seed order.
+  if (settled) {
+    const dragY = 1021;
+    const browserX = foundTiles["browser"]?.x ?? 456;
+    const calcX = foundTiles["calculator"]?.x ?? 528;
+    const calX = foundTiles["calendar"]?.x ?? 600;
+    // Step the pointer in the pointerDrag cadence (80ms between
+    // motions — wider than the 16ms throttle, so every step
+    // commits) without releasing the button.
+    const dragStep = async (x0, x1, steps) => {
+      for (let i = 1; i <= steps; i++) {
+        const x = Math.round(x0 + ((x1 - x0) * i) / steps);
+        await moveAbs(b.qmp, 1920, 1080, x, dragY);
+        await sleep(80);
+      }
+    };
+    const tileAt = (img, color) => {
+      const [r, g, bl] = hexRgb(color);
+      return findDockTile(img, r, g, bl, 14);
+    };
+    const near = (v, want, tol) => v !== null && Math.abs(v - want) <= tol;
+    // The float is the dragged tile's gradient centred on the
+    // pointer; the neighbours slide one slot left when the live
+    // index moves past them.
+    const midX = calX + 12; // past Calendar's centre: live index 2
+    const endX = midX + 28;
+    const pressed = await pressConfirmed(b.qmp, b.logPath, 1920, 1080, browserX, dragY);
+    if (!pressed) {
+      // The press was sent (and may have been delivered — the
+      // marker can exist even when confirmation missed it), so
+      // release the button: leaving it down would make the next
+      // shell-surface press read as a duplicate down and be
+      // filtered. (pressConfirmed itself never releases.)
+      await b.qmp.input([{ type: "btn", data: { down: false, button: "left" } }]);
+      check(
+        "dock drag: dragged tile floats at the pointer mid-drag",
+        false,
+        "press unconfirmed",
+      );
+      check(
+        "dock drag: neighbours slide aside to the live slot mid-drag",
+        false,
+        "press unconfirmed",
+      );
+      check(
+        "dock drag: release lands Browser at index 2 and order persists",
+        false,
+        "press unconfirmed",
+      );
+      check(
+        "dock drag: restore drag returns Browser to slot 0",
+        false,
+        "press unconfirmed",
+      );
+    } else {
+      await dragStep(browserX, midX, 8);
+      await sleep(600);
+      const midImg = await shot(b.qmp, join(OUT, "m9-shot-dock-drag-mid.ppm"));
+      const floatTile = tileAt(midImg, "#0ea5e9");
+      check(
+        "dock drag: dragged tile floats at the pointer mid-drag",
+        !!floatTile && near(floatTile.x, midX, 24) && Math.abs(floatTile.yTop - 990) <= 8,
+        floatTile
+          ? `browser float centre x=${floatTile.x} yTop=${floatTile.yTop} (pointer x=${midX})`
+          : "browser tile not found mid-drag",
+      );
+      const midCalc = tileAt(midImg, "#8b5cf6");
+      const midCal = tileAt(midImg, "#ef4444");
+      check(
+        "dock drag: neighbours slide aside to the live slot mid-drag",
+        !!midCalc &&
+          near(midCalc.x, browserX, 12) &&
+          !!midCal &&
+          near(midCal.x, calcX, 12),
+        `calculator x=${midCalc?.x} (want ${browserX}) calendar x=${midCal?.x} (want ${calcX})`,
+      );
+      const reorderBefore = logLines(b.logPath).length;
+      await dragStep(midX, endX, 2);
+      await b.qmp.input([{ type: "btn", data: { down: false, button: "left" } }]);
+      await sleep(500);
+      const dropped = await waitForLog(
+        b.logPath,
+        /DOCK reorder browser to 2/,
+        15000,
+        reorderBefore,
+      );
+      const afterImg = await shot(b.qmp, join(OUT, "m9-shot-dock-drag-after.ppm"));
+      const afterBrowser = tileAt(afterImg, "#0ea5e9");
+      const afterCalc = tileAt(afterImg, "#8b5cf6");
+      const afterCal = tileAt(afterImg, "#ef4444");
+      const orderOk =
+        !!afterBrowser &&
+        near(afterBrowser.x, calX, 12) &&
+        !!afterCalc &&
+        near(afterCalc.x, browserX, 12) &&
+        !!afterCal &&
+        near(afterCal.x, calcX, 12);
+      await sleep(2000);
+      const persistImg = await shot(b.qmp, join(OUT, "m9-shot-dock-drag-persist.ppm"));
+      const persistBrowser = tileAt(persistImg, "#0ea5e9");
+      check(
+        "dock drag: release lands Browser at index 2 and order persists",
+        !!dropped && orderOk && !!persistBrowser && near(persistBrowser.x, calX, 12),
+        `reorder logged=${!!dropped} browser x=${afterBrowser?.x} (want ${calX}) ` +
+          `calculator x=${afterCalc?.x} (want ${browserX}) calendar x=${afterCal?.x} (want ${calcX}) ` +
+          `persist browser x=${persistBrowser?.x}`,
+      );
+      // Restore the seed order: drag Browser back left past
+      // Calendar and Calculator to slot 0, so the rest of the run
+      // (and any later dock assumption) sees the seed order.
+      const backPressed = await pressConfirmed(b.qmp, b.logPath, 1920, 1080, calX, dragY);
+      let restored = false;
+      let restoreDetail = "press unconfirmed";
+      if (backPressed) {
+        await dragStep(calX, browserX - 16, 8);
+        await b.qmp.input([{ type: "btn", data: { down: false, button: "left" } }]);
+        await sleep(500);
+        const backImg = await shot(b.qmp, join(OUT, "m9-shot-dock-drag-restored.ppm"));
+        const backBrowser = tileAt(backImg, "#0ea5e9");
+        const backCalc = tileAt(backImg, "#8b5cf6");
+        const backCal = tileAt(backImg, "#ef4444");
+        restored =
+          !!backBrowser &&
+          near(backBrowser.x, browserX, 12) &&
+          !!backCalc &&
+          near(backCalc.x, calcX, 12) &&
+          !!backCal &&
+          near(backCal.x, calX, 12);
+        restoreDetail =
+          `browser x=${backBrowser?.x} (want ${browserX}) ` +
+          `calculator x=${backCalc?.x} (want ${calcX}) calendar x=${backCal?.x} (want ${calX})`;
+      }
+      check("dock drag: restore drag returns Browser to slot 0", restored, restoreDetail);
+    }
+  } else {
+    check(
+      "dock drag: dragged tile floats at the pointer mid-drag",
+      false,
+      "no settled frame",
+    );
+    check(
+      "dock drag: neighbours slide aside to the live slot mid-drag",
+      false,
+      "no settled frame",
+    );
+    check(
+      "dock drag: release lands Browser at index 2 and order persists",
+      false,
+      "no settled frame",
+    );
+    check("dock drag: restore drag returns Browser to slot 0", false, "no settled frame");
   }
 
   // The Terminal app: open it once; every headless run is typed here.
