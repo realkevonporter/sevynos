@@ -896,6 +896,20 @@ python3 "$ROOT/image/copy-closure.py" "$SYSROOT" "$STAGE" \
 cp -a "$SYSROOT/usr/share/alsa" "$STAGE/usr/share/alsa"
 [ -f "$STAGE/usr/share/alsa/alsa.conf" ] || { echo "error: ALSA config not staged in the image" >&2; exit 1; }
 
+# ALSA's default PCM requires the "audio" group (defaults.pcm.ipc_gid audio
+# in alsa.conf). The image stages no /etc/group, so getgrnam("audio") fails
+# and snd_pcm_open("default") returns EINVAL — audiod reports no device and
+# there is no sound at all (GF65: "The field ipc_gid must be a valid group
+# (create group audio)"). Create the group (GID 29, the Debian/Ubuntu
+# standard) in the image.
+mkdir -p "$STAGE/etc"
+if [ ! -f "$STAGE/etc/group" ]; then
+  printf 'root:x:0:\n' >"$STAGE/etc/group"
+fi
+if ! grep -q '^audio:' "$STAGE/etc/group"; then
+  printf 'audio:x:29:\n' >>"$STAGE/etc/group"
+fi
+
 # M11: the bootloader files the installer stages onto the new ESP.
 # (The .signed names are the signed binaries; the installer expects
 # the plain names.)
