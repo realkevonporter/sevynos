@@ -607,21 +607,30 @@ def main():
           d2.sock("APPLY") == "OK applying m8-test-bad")
     ok_reboot = False
     # The reboot is requested by a forked `reboot -f` stub; under
-    # box saturation the fork/exec can land >10 s after APPLY
-    # returns (10 occurrences across the queue, e.g. #143 M10 att2,
-    # #148 M9/M12/M13 att1, #243 m4-5 as the latest). Poll 60 s —
-    # the loop exits on the first sighting, so a healthy run pays
-    # nothing extra. (60 s, not 30 s: the worst observed lateness
-    # is now >30 s.)
-    for _ in range(600):
-        if reboot_marker.exists() and \
-                len(reboot_marker.read_text().splitlines()) > n_reboots:
-            ok_reboot = True
-            break
-        time.sleep(0.1)
+    # box saturation the daemon can take >30 s to reach the reboot
+    # decision after APPLY returns (10 occurrences across the queue,
+    # e.g. #143 M10 att2, #148 M9/M12/M13 att1, #243 m4-5 as the
+    # latest). Synchronize on the daemon's own log line instead of
+    # the marker file: UPDATE APPLY REBOOTING is printed immediately
+    # before the fork, so it appears as soon as the daemon decides
+    # to reboot, however slow the daemon is under load. Once it
+    # appears, the fork/exec is fast, so a short marker poll
+    # suffices. Do NOT lengthen the poll again — the log line is
+    # the correct synchronization point, and the marker count stays
+    # as a diagnostic only.
+    if d2.watcher.wait_for("UPDATE APPLY REBOOTING", timeout=60):
+        for _ in range(100):
+            if reboot_marker.exists() and \
+                    len(reboot_marker.read_text().splitlines()) > n_reboots:
+                ok_reboot = True
+                break
+            time.sleep(0.1)
     n_rb_bad = (len(reboot_marker.read_text().splitlines())
                 if reboot_marker.exists() else 0)
     check("bad apply requested a reboot", ok_reboot, f"reboots={n_rb_bad}")
+    if not ok_reboot:
+        print("  daemon log tail (bad-apply reboot):")
+        print("\n".join(d2.watcher.text().splitlines()[-20:]))
     st = state()
     check("bad apply flipped state to A",
           st["active"] == "A" and st["version"] == "m8-test-bad",
