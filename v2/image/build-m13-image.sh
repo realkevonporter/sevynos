@@ -759,8 +759,13 @@ if [ ! -f "$ROOT/shell/wallpapers/frost.png" ]; then
   echo "error: missing wallpaper $ROOT/shell/wallpapers/frost.png" >&2
   exit 1
 fi
+if [ ! -f "$ROOT/shell/wallpapers/glow.png" ]; then
+  echo "error: missing wallpaper $ROOT/shell/wallpapers/glow.png" >&2
+  exit 1
+fi
 mkdir -p "$STAGE/usr/share/sevyn/shell/wallpapers"
 cp "$ROOT/shell/wallpapers/frost.png" "$STAGE/usr/share/sevyn/shell/wallpapers/"
+cp "$ROOT/shell/wallpapers/glow.png" "$STAGE/usr/share/sevyn/shell/wallpapers/"
 # --- commsd (M10) ---------------------------------------------------------
 # The Matrix daemon + its node_modules (npm ci --omit=dev; the SDK
 # has no runtime dev deps), the Chromium media-bridge page, and the

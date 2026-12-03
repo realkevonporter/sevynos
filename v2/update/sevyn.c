@@ -1618,7 +1618,7 @@ static int valid_wallpaper_style(const char *v)
     return strcmp(v, "default") == 0 || strcmp(v, "solid") == 0 ||
            strcmp(v, "cosmic") == 0 || strcmp(v, "minimal") == 0 ||
            strcmp(v, "macos") == 0 || strcmp(v, "macos-light") == 0 ||
-           strcmp(v, "frost") == 0;
+           strcmp(v, "frost") == 0 || strcmp(v, "glow") == 0;
 }
 
 static int valid_wallpaper_color(const char *v)
@@ -1878,7 +1878,7 @@ static int cmd_settings_set(const char *key, const char *value)
            tests assert the accepted-styles list. */
         if (strcmp(key, "wallpaperStyle") == 0) {
             fprintf(stderr,
-                    "error: wallpaperStyle must be default|solid|cosmic|minimal|macos|macos-light|frost\n");
+                    "error: wallpaperStyle must be default|solid|cosmic|minimal|macos|macos-light|frost|glow\n");
         } else if (strcmp(key, "wallpaperColor") == 0) {
             fprintf(stderr,
                     "error: wallpaperColor must be a #rrggbb hex color\n");

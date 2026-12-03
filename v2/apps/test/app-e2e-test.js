@@ -977,7 +977,7 @@ check("settings: channel switch applies and logs", () => {
   // Sync Now, Timezone, Apply, echo-ai, plan-ai, key input, Save
   // key, Clear key, God toggle, login server, auth key, Join,
   // Agent toggle, Forget, Shut Down, Restart, Default, Solid,
-  // Cosmic, Minimal, macOS, macOS Light, Frost] — 29. (The enable,
+  // Cosmic, Minimal, macOS, macOS Light, Frost, Glow] — 30. (The enable,
   // pairing, and revoke dialogs' buttons exist only while open, so
   // they never shift the count.)
   pressTab(6); // —, ▢, X, Scan, Nightly, Stable
@@ -996,17 +996,17 @@ check("settings: channel switch applies and logs", () => {
   // Timezone, Apply, echo-ai, plan-ai, key input, Save key, Clear key,
   // God toggle, login server, auth key, Join, Agent toggle, Forget,
   // Shut Down, Restart, Default, Solid, Cosmic, Minimal, macOS,
-  // macOS Light, Frost, neutral, violet, coral, teal, rose, sky] — 35:
+  // macOS Light, Frost, Glow, neutral, violet, coral, teal, rose, sky] — 36:
   // the accent swatches always render (after the wallpaper swatches,
   // which only show for the solid style), so they join the order here
   // too. Stable -> Sync Now -> Timezone -> Apply -> echo-ai
   // -> plan-ai -> key input -> Save key -> Clear key -> God toggle ->
   // login server -> auth key -> Join -> Agent toggle -> Forget ->
   // Shut Down -> Restart -> Default -> Solid -> Cosmic -> Minimal ->
-  // macOS -> macOS Light -> Frost -> neutral -> violet -> coral ->
+  // macOS -> macOS Light -> Frost -> Glow -> neutral -> violet -> coral ->
   // teal -> rose -> sky -> — -> ▢ -> X -> Scan -> Nightly. Stable
-  // is 6th, Nightly 5th, so 34 Tabs wrap back to Nightly.
-  pressTab(34);
+  // is 6th, Nightly 5th, so 35 Tabs wrap back to Nightly.
+  pressTab(35);
   pressEnter();
   assert.ok(Sevyn._logs.includes("SETTINGS channel=nightly"), "channel switched back");
   // Nightly -> Stable -> Sync Now -> Timezone -> Apply -> echo-ai ->
@@ -1128,6 +1128,7 @@ check("settings: wallpaper style + color apply and log", () => {
   assert.ok(texts.includes("macOS"), "macos style button shown");
   assert.ok(texts.includes("macOS Light"), "macos-light style button shown");
   assert.ok(texts.includes("Frost"), "frost style button shown");
+  assert.ok(texts.includes("Glow"), "glow style button shown");
   assert.ok(
     texts.some((t) => t.includes("Uploading your own photo is not supported yet")),
     "no-custom-image note shown under the Appearance intro",
@@ -1136,10 +1137,10 @@ check("settings: wallpaper style + color apply and log", () => {
   // Timezone, Apply, echo-ai, plan-ai, key input, Save key, Clear key,
   // God toggle, login server, auth key, Join, Agent toggle, Forget,
   // Shut Down, Restart, Default, Solid, Cosmic, Minimal, macOS,
-  // macOS Light, Frost, neutral, violet, coral, teal, rose, sky]:
+  // macOS Light, Frost, Glow, neutral, violet, coral, teal, rose, sky]:
   // Default is the 23rd focusable. (The accent swatches always
   // render; the wallpaper colour swatches join only once solid is
-  // picked, after Frost and before the accent swatches.)
+  // picked, after Glow and before the accent swatches.)
   pressTab(23);
   pressEnter();
   assert.ok(
@@ -1154,9 +1155,9 @@ check("settings: wallpaper style + color apply and log", () => {
     texts.some((t) => t.includes("Color: Sevyn Night")),
     "current color shown once solid is picked",
   );
-  // Swatches join the focus order after Frost: Solid -> Cosmic ->
-  // Minimal -> macOS -> macOS Light -> Frost -> Sevyn Night -> Slate.
-  pressTab(7);
+  // Swatches join the focus order after Glow: Solid -> Cosmic ->
+  // Minimal -> macOS -> macOS Light -> Frost -> Glow -> Sevyn Night -> Slate.
+  pressTab(8);
   pressEnter();
   assert.ok(
     Sevyn._logs.includes("SETTINGS wallpaperColor=#1E293B"),

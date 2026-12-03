@@ -641,6 +641,50 @@ check("wallpaper: frost variant paints the bundled image full-screen", () => {
   );
 });
 
+check("wallpaper: glow variant paints the bundled image full-screen", () => {
+  // The asset ships in the tree with the shell.
+  assert.ok(
+    fs.existsSync(path.join(__dirname, "..", "wallpapers", "glow.png")),
+    "glow.png staged in v2/shell/wallpapers",
+  );
+  // Same shape as the frost check above: swap the canned setting
+  // and dispatch an app event (which re-renders the shell through
+  // its apps snapshot) to present it as glow.
+  const prev = Sevyn._execHandler;
+  Sevyn._execHandler = (cmd) => {
+    if (cmd === "sevyn settings get wallpaperStyle") return "0\nwallpaperStyle=glow\n";
+    return prev(cmd);
+  };
+  Sevyn._handlers.appEvent("EVENT LAUNCHED calculator");
+  const last = lastPresent();
+  const images = last.ops.filter((o) => o.type === "image");
+  assert.ok(
+    images.some((a) => a.asset.endsWith("wallpapers/glow.png")),
+    "glow image op present, images=" + JSON.stringify(images),
+  );
+  const glow = images.find((a) => a.asset.endsWith("wallpapers/glow.png"));
+  assert.equal(glow.w, 1024, "glow image covers the surface width");
+  assert.equal(glow.h, 768, "glow image covers the surface height");
+  // No procedural auras under the photo (the macos violet aura is
+  // the canary — glow shares its midnight base, so the base stays).
+  const colors = last.ops.filter((o) => o.type === "rect").map((o) => o.color);
+  assert.ok(colors.includes("#0c0a26"), "glow base present");
+  assert.ok(!colors.includes("rgba(139, 92, 246, 0.24)"), "no aura under the glow photo");
+  // Restore the default setting and stop calculator, and
+  // re-present, so the checks after this one see the default
+  // wallpaper and no running calculator again.
+  Sevyn._execHandler = prev;
+  Sevyn._handlers.appEvent("EVENT STOPPED calculator signal 15");
+  const back = lastPresent();
+  assert.ok(
+    back.ops
+      .filter((o) => o.type === "rect")
+      .map((o) => o.color)
+      .includes("#06080F"),
+    "default base back after restore",
+  );
+});
+
 check("desktop icons: /data/Desktop entries render as tiles", () => {
   const last = lastPresent();
   const texts = last.ops.filter((o) => o.type === "text").map((o) => o.text);
