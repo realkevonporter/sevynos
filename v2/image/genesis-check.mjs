@@ -1210,6 +1210,18 @@ async function main() {
   // a marker IS expected — never for the top-bar fall-through
   // click, which reaches no surface by design. The #203 restore
   // double-click should use this when it rebases onto main.
+  // The retry releases first: a press can reach the compositor
+  // while its marker lags in the serial log (the lock pad-tap
+  // crash on #242 — the enterCode "0" press was delivered and the
+  // lock client ran onPress, but no marker was observed in 10 s).
+  // The button is then still down, so a bare re-press is a no-op:
+  // the compositor logs a marker only on a state change, and the
+  // retry can never produce one. Releasing first resets the button
+  // so the retry is a genuine press that will log a marker; it is
+  // harmless when the first press was genuinely lost (the button
+  // is already up, so the release changes nothing). The single
+  // `before` is kept deliberately: a late first-press marker is
+  // still accepted during the retry's wait.
   const clickConfirmed = async () => {
     const before = logLines(b.logPath).length;
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -1226,8 +1238,10 @@ async function main() {
         return line;
       }
       console.log(
-        "genesis-check: click produced no POINTER BUTTON marker; re-sending once",
+        "genesis-check: click produced no POINTER BUTTON marker; releasing and re-sending once",
       );
+      await b.qmp.input([{ type: "btn", data: { button: "left", down: false } }]);
+      await sleep(200);
     }
     console.log("genesis-check: WARNING: click still unconfirmed after retry");
     await b.qmp.input([{ type: "btn", data: { button: "left", down: false } }]);
