@@ -612,7 +612,19 @@ VERSION=$(cat /usr/share/sevyn/os-version 2>/dev/null || echo unknown)
 echo "M4 init: boot slot=${SLOT:-?} version=$VERSION"
 /usr/lib/systemd/systemd-udevd &
 echo "M7 init: udevd started @ $(cut -d" " -f1 /proc/uptime)s"
+# Wait for udevd itself to be ready before triggering: on a loaded
+# runner udevd's cold start can exceed the poll below, and a trigger
+# fired before the daemon is listening is lost — the by-label symlink
+# is never created and the boot continues permanently without /data.
+i=0
+while [ "$i" -lt 100 ] && ! /usr/bin/udevadm control --ping 2>/dev/null; do
+  sleep 0.1
+  i=$((i + 1))
+done
 /usr/bin/udevadm trigger --action=add --subsystem-match=block 2>/dev/null || echo "M7 init: block trigger failed"
+# Wait for the block-event queue to drain so /dev/disk/by-label/*
+# exists before the poll below; the poll stays as a fallback.
+/usr/bin/udevadm settle --timeout=30 2>/dev/null || echo "M7 init: udev settle timed out (polling anyway)"
 DATA_DEV=""
 i=0
 while [ -z "$DATA_DEV" ] && [ "$i" -lt 100 ]; do
