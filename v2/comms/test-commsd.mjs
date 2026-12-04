@@ -594,6 +594,22 @@ async function main() {
           begin1.state,
         JSON.stringify(begin1).slice(0, 300),
       );
+      // The authorize request must ask for the Matrix C-S API
+      // scope (MSC2967): a token with only `openid` is valid at
+      // MAS but Synapse refuses it for the C-S API, so /whoami
+      // fails with 401 "Token doesn't grant access to the Matrix
+      // C-S API" and the exchange fails even though MAS issued the
+      // token — the on-device "code was rejected" failure,
+      // 2026-12-04. The mock homeserver doesn't enforce scopes,
+      // so only this assertion on the authorize URL catches it.
+      {
+        const scope = new URL(begin1.authorizeUrl).searchParams.get("scope") || "";
+        check(
+          "SEVYNID BEGIN requests the Matrix C-S API scope",
+          scope.includes("urn:matrix:org.matrix.msc2967.client:api:*"),
+          scope,
+        );
+      }
       // A second BEGIN overwrites the pending login (single pending).
       const begin2 = await sevynid.c.cmd("SEVYNID BEGIN");
       check(
