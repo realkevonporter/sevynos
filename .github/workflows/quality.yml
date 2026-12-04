@@ -171,6 +171,11 @@ jobs:
           g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host
           -o /tmp/test-quit-shortcut v2/rn/host/test-quit-shortcut.cc
           && /tmp/test-quit-shortcut
+      - name: Compile + run the output-primary unit test (HDMI P4; no Wayland, no Hermes)
+        run: >-
+          g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host
+          -o /tmp/test-output-primary v2/rn/host/test-output-primary.cc
+          && /tmp/test-output-primary
       - name: Build the Rust workspace
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
