@@ -117,10 +117,20 @@ def data_file(disk, num, guest):
 
 def main():
     # Fixture disks are ~2 GiB: /tmp is a 512M tmpfs, so build them
-    # under ~/workspace (real disk) and clean up afterwards. The
-    # directory may not exist (CI runners have no ~/workspace), so
-    # create it first.
-    ws = Path.home() / "workspace"
+    # under a real-disk parent and clean up afterwards. The parent
+    # defaults to ~/workspace (local runs) and may not exist, so
+    # create it first. On CI the m11 workflow sets
+    # SEVYN_INSTALL_FIXTURE_PARENT to the job's build dir, so the
+    # fixtures live and die with the job: the end-of-job cleanup step
+    # (v2/image/cleanup-build-images.sh) removes them, and the next
+    # job's checkout clean is the backstop. Fixtures under the shared
+    # ~/workspace could only be reaped by the workflow's >2h sweep —
+    # a killed run's ~17 GiB sat for up to two hours while other jobs
+    # kept filling the disk.
+    parent = os.environ.get("SEVYN_INSTALL_FIXTURE_PARENT") or str(
+        Path.home() / "workspace"
+    )
+    ws = Path(parent)
     ws.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=ws) as td:
         td = Path(td)
@@ -132,8 +142,10 @@ def main():
         # disk on 2026-11-27 and took all six runners offline. Catch
         # SIGTERM/SIGINT (what the runner sends on cancel/timeout)
         # so the fixtures are removed and the process still dies by
-        # the signal; the workflow's always() sweep is the backstop
-        # for SIGKILL and anything else.
+        # the signal; the workflow's always() sweep (for the
+        # ~/workspace default) or the build-dir cleanup + checkout
+        # clean (for the CI placement) is the backstop for SIGKILL
+        # and anything else.
         def _cleanup_and_die(signum, _frame):
             shutil.rmtree(td, ignore_errors=True)
             signal.signal(signum, signal.SIG_DFL)
