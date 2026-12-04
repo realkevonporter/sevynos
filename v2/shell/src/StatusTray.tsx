@@ -17,7 +17,7 @@ import * as React from "react";
 import { View, Text, Image, Pressable } from "./host";
 import { subscribeStatus, getStatusSnapshot } from "../../rn/renderer/sevyn-renderer";
 import { tokens } from "../../rn/renderer/tokens";
-import { traySymbolPath } from "./icons";
+import { symbolPath, traySymbolPath } from "./icons";
 import type { ShellMode } from "./ControlCenter";
 
 export interface StatusSnapshot {
@@ -161,7 +161,12 @@ export function StatusTray(props: StatusTrayProps): React.ReactElement {
             alignItems: "center",
           }}
         >
-          <Text style={{ fontSize: 13, color: "#fef3c7", fontWeight: "bold" }}>GOD</Text>
+          {/* The god mark is a drawn crown (symbols/god.png), white
+              on the amber pill in both modes — the pill is a fixed
+              colour, so the white symbol (symbolPath) is correct in
+              both modes, not the dark tray variant (which exists for
+              symbols that sit directly on the light bar). */}
+          <Image source={symbolPath("god")} style={{ width: 16, height: 16 }} />
         </View>
       ) : null}
       {/* RELAY pill (Phase 2): the status-bar mark while a remote
