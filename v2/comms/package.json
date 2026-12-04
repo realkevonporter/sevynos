@@ -8,7 +8,8 @@
     "test": "node test-commsd.mjs"
   },
   "dependencies": {
-    "matrix-js-sdk": "45.0.0"
+    "matrix-js-sdk": "45.0.0",
+    "node-indexeddb": "^6.0.3"
   },
   "engines": {
     "node": ">=22.0.0"

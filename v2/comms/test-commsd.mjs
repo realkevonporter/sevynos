@@ -254,11 +254,36 @@ async function main() {
       }
       const c = new Commsd(sock);
       await c.connect();
-      return { proc, c };
+      return { proc, c, sock };
     }
 
-    const alice = await spawnDaemon("alice");
-    const bob = await spawnDaemon("bob");
+    // P7: stop a daemon cleanly (SHUTDOWN exits the process) and
+    // drop the stale socket file — the daemon never unlinks it, so
+    // a respawn's wait-for-sock would otherwise see the dead one.
+    // Waits for the process to actually exit: the LevelDB crypto
+    // store takes an exclusive lock, so a respawn must not open
+    // the store while the old process still holds it.
+    async function stopDaemon(d) {
+      try {
+        await d.c.cmd("SHUTDOWN");
+      } catch {
+        /* already gone */
+      }
+      d.c.close();
+      const deadline = Date.now() + 15000;
+      while (d.proc.exitCode === null && Date.now() < deadline) await sleep(200);
+      if (d.proc.exitCode === null) {
+        try {
+          d.proc.kill("SIGKILL");
+        } catch {
+          /* already gone */
+        }
+      }
+      await fs.rm(d.sock, { force: true });
+    }
+
+    let alice = await spawnDaemon("alice");
+    let bob = await spawnDaemon("bob");
 
     try {
       // -- login ------------------------------------------------------------
@@ -1072,6 +1097,81 @@ async function main() {
         JSON.stringify(r.probe || r),
       );
 
+      // -- P7: durable crypto store --------------------------------------
+      // The Olm identity + Megolm sessions persist in the LevelDB
+      // crypto store under the daemon's DATA_DIR, so a restart
+      // must NOT change the device fingerprint, and an encrypted
+      // message received before the restart must still decrypt
+      // after it. Both daemons go down for the restart check, so
+      // no live peer can re-share a key and rescue a fresh
+      // identity — and the SDK disables room key requests anyway
+      // (roomKeyRequestsEnabled = false), so the old message below
+      // decrypts from the persisted inbound session or not at
+      // all. (The mock delivers each to_device message once, so
+      // the room key is NOT re-delivered on re-sync either.)
+      const aliceStatusBefore = await alice.c.cmd("STATUS");
+      const bobStatusBefore = await bob.c.cmd("STATUS");
+      const aliceFpBefore = aliceStatusBefore.deviceEd25519;
+      const bobFpBefore = bobStatusBefore.deviceEd25519;
+      const aliceDeviceBefore = aliceStatusBefore.deviceId;
+      check(
+        "STATUS exposes the own device Ed25519 fingerprint",
+        typeof aliceFpBefore === "string" &&
+          aliceFpBefore.length > 0 &&
+          typeof bobFpBefore === "string" &&
+          bobFpBefore.length > 0 &&
+          aliceFpBefore !== bobFpBefore,
+        `alice=${aliceFpBefore} bob=${bobFpBefore}`,
+      );
+      await stopDaemon(alice);
+      await stopDaemon(bob);
+      bob = await spawnDaemon("bob");
+      const bobStatusAfter = await waitFor(
+        async () => {
+          const s = await bob.c.cmd("STATUS");
+          return s.ok && s.loggedIn === true ? s : null;
+        },
+        15000,
+        "bob to auto-start from its account after restart",
+      );
+      check(
+        "bob's device fingerprint is identical after restart",
+        bobStatusAfter.deviceEd25519 === bobFpBefore,
+        `before=${bobFpBefore} after=${bobStatusAfter.deviceEd25519}`,
+      );
+      const secretAfterRestart = await waitFor(
+        async () => {
+          const m = await bob.c.cmd("MESSAGES !dm-enc:test.local 10");
+          return m.ok
+            ? m.messages.find(
+                (x) => x.body === "secret hello" && x.encrypted && x.decrypted,
+              )
+            : null;
+        },
+        20000,
+        "bob to decrypt the pre-restart encrypted message after restart",
+      );
+      check(
+        "bob still decrypts the pre-restart encrypted message (Megolm session persisted)",
+        !!secretAfterRestart,
+        JSON.stringify(secretAfterRestart),
+      );
+      alice = await spawnDaemon("alice");
+      const aliceStatusAfter = await waitFor(
+        async () => {
+          const s = await alice.c.cmd("STATUS");
+          return s.ok && s.loggedIn === true ? s : null;
+        },
+        15000,
+        "alice to auto-start from its account after restart",
+      );
+      check(
+        "alice's device fingerprint is identical after restart",
+        aliceStatusAfter.deviceEd25519 === aliceFpBefore,
+        `before=${aliceFpBefore} after=${aliceStatusAfter.deviceEd25519}`,
+      );
+      await sleep(2000); // let alice's initial sync land before the logout phase
+
       // -- logout ---------------------------------------------------------------
       r = await alice.c.cmd("LOGOUT");
       check("alice logout", r.ok === true);
@@ -1083,6 +1183,33 @@ async function main() {
         r.ok === false && String(r.error || "").includes("not logged in"),
         JSON.stringify(r),
       );
+      // P7 — re-login after logout allocates a NEW deviceId, and
+      // the durable store is per-device, so the fresh device
+      // starts clean instead of tripping the stored-account
+      // mismatch ("the account in the store doesn't match the
+      // account in the constructor"). The new device gets a new
+      // identity by design — what must NOT happen is a failed
+      // login or a reused fingerprint from the old device.
+      r = await alice.c.cmd("LOGIN @alice:test.local testpass");
+      check(
+        "alice re-login after logout (new device, per-device store)",
+        r.ok && !!r.deviceId && r.deviceId !== aliceDeviceBefore,
+        JSON.stringify(r),
+      );
+      const aliceRelogin = await waitFor(
+        async () => {
+          const s = await alice.c.cmd("STATUS");
+          return s.ok && s.loggedIn === true && s.deviceEd25519 ? s : null;
+        },
+        15000,
+        "re-logged-in alice to report a fingerprint",
+      );
+      check(
+        "re-logged-in alice has a fresh device fingerprint",
+        aliceRelogin.deviceEd25519 !== aliceFpBefore,
+        `old=${aliceFpBefore} new=${aliceRelogin.deviceEd25519}`,
+      );
+      await sleep(2000); // let the re-logged-in sync land
 
       // -- Sevyn ID sign-in via MAS (P3) --------------------------------------
       // A third daemon, pointed at the mock MAS (OIDC provider) and
@@ -1238,8 +1365,8 @@ async function main() {
       check(
         "the Sevyn ID session sees the mock rooms",
         r.ok &&
-          ["!dm-plain:test.local", "!dm-enc:test.local", "!call:test.local"].every(
-            (id) => r.rooms.some((x) => x.roomId === id),
+          ["!dm-plain:test.local", "!dm-enc:test.local", "!call:test.local"].every((id) =>
+            r.rooms.some((x) => x.roomId === id),
           ),
         r.ok ? r.rooms.map((x) => x.roomId).join(",") : JSON.stringify(r),
       );
