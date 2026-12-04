@@ -514,6 +514,19 @@ async function boot(tag, mode = "kernel") {
     "qemu-xhci",
     "-device",
     "usb-tablet",
+    // HDA audio (M9 volume proof): the image stages snd-hda-intel,
+    // so an Intel HDA controller gives ALSA a real card 0 with a
+    // Master element for audiod to drive — the probe logs
+    // `audio device default available (card 0: ...)` and the startup
+    // unmute logs `mixer: 'Master' volume set to 100%`. The `none`
+    // backend discards the PCM (CI has no speakers) but the mixer
+    // exists, which is what the volume proof needs.
+    "-audiodev",
+    "none,id=snd0",
+    "-device",
+    "intel-hda",
+    "-device",
+    "hda-duplex,audiodev=snd0",
     "-nic",
     "user,model=virtio-net-pci",
     "-no-reboot",
@@ -3347,18 +3360,50 @@ async function main() {
   // 1920), surface #1f2937 dark / #ffffff light. The mode segments
   // are centred at (1671,69) Light / (1816,69) Dark. The volume
   // slider's knob range is x 1679..1833 at row centre y 121; a tap
-  // at 1802 sets 80 (50 is statusd's default — tapping it would be
-  // a no-op). The m9 guest runs statusd but NOT audiod, so
-  // the volume proof is the statusd write (STATUSD broadcast volume
-  // 80), not an audiod round-trip. Brightness/Bluetooth are dimmed
-  // SOON rows — no backend to prove, and the panel's SOON labels
-  // are asserted by the shell e2e test, not here.
+  // at 1802 sets 80 (100 is statusd's default — the slider shows
+  // 100% at boot, matching Music's Volume 100%). The volume proof
+  // is the AUDIOD ROUND-TRIP, not just the statusd write: the guest
+  // runs audiod (staged + started by build-m9-image.sh, HDA card
+  // from the boot's intel-hda device), so the tap must land in BOTH
+  // places — statusd broadcasts volume 80 AND audiod logs
+  // `mixer: 'Master' volume set to 80%`. What this does NOT prove:
+  // audiod's STATUS mixerVolume field is never read back — the
+  // Terminal's stdout is not in the serial log, so no primitive
+  // here can see it; the mixer set line is audiod's own
+  // confirmation that the hardware level moved. Brightness/Bluetooth
+  // are dimmed SOON rows — no backend to prove, and the panel's SOON
+  // labels are asserted by the shell e2e test, not here.
   const b4 = await boot("control-center");
   await connectSockets(b4);
   const ready4 = await waitForLog(b4.logPath, /SEVYNOS_M5_READY/, 300000);
   check("control center: guest boots for the probe", !!ready4);
   const settled4 = await screenSettled(b4, 60000);
   check("control center: shell settles for the probe", !!settled4);
+  // (a) The hardware mixer sits at 100% at startup: audiod probes
+  // card 0 (HDA Intel PCH analog — the boot's intel-hda device,
+  // not HDMI) and unmutes Master/Speaker/PCM/Headphone to 100%
+  // (0 dB) before the shell comes up; the shell's boot sync then
+  // pushes statusd's 100 into the hardware Master the same way.
+  // Both lines are already in the log once the shell is ready —
+  // they must appear before the panel is even opened.
+  const audioDev = await waitForLog(
+    b4.logPath,
+    /AUDIOD audio device default available \(card 0:/,
+    30000,
+  );
+  check(
+    "control center: audiod probed a hardware card at startup (card 0, not HDMI)",
+    !!audioDev,
+  );
+  const mixer100 = await waitForLog(
+    b4.logPath,
+    /AUDIOD mixer: 'Master' volume set to 100%/,
+    30000,
+  );
+  check(
+    "control center: hardware Master at 100% at startup (AUDIOD mixer 'Master' 100%)",
+    !!mixer100,
+  );
   await pointerDrag(b4.qmp, 1920, 1080, 1810, 16, 1810, 16);
   const ccTap = await waitForLog(
     b4.logPath,
@@ -3415,6 +3460,8 @@ async function main() {
   check("control center: tapping Dark fires (onPress cc-mode-dark)", !!darkTap);
   await sleep(1000);
   let ccDarkPx = 0;
+  let knob100 = 0;
+  let fill100 = 0;
   try {
     const ccDarkShot = await shot(b4.qmp, join(OUT, "m9-shot-control-center-dark.ppm"));
     ccDarkPx = countColor(ccDarkShot, 31, 41, 55, 10, {
@@ -3423,15 +3470,48 @@ async function main() {
       x1: 1904,
       y1: 318,
     });
+    // (c) The slider shows 100 by default: the knob sits at the
+    // track's right end (centre 1833,121 — 20x20 box 1823..1843 x
+    // 111..131) and the violet fill reaches the track end (the
+    // strip 1805..1822 x 118..124 is accent at 100%; at 80% the
+    // fill only reaches 1802, so the strip holds knob/track and no
+    // accent). Knob #fafafa (dark textPrimary), fill #8b8bff
+    // (dark violet).
+    knob100 = countColor(ccDarkShot, 250, 250, 250, 10, {
+      x0: 1823,
+      y0: 111,
+      x1: 1843,
+      y1: 131,
+    });
+    fill100 = countColor(ccDarkShot, 139, 139, 255, 10, {
+      x0: 1805,
+      y0: 118,
+      x1: 1822,
+      y1: 124,
+    });
   } catch {}
   check(
     "control center: panel flips back to dark (#1f2937)",
     ccDarkPx > 40000,
     `dark=${ccDarkPx}`,
   );
-  // Volume: a tap at 1802 on the slider row (y 121) sets 80. 50 is
-  // statusd's default, so tapping 50 would be a value no-op and
-  // statusd (correctly) broadcasts nothing for an unchanged value.
+  check(
+    "control center: volume knob sits at the right end at the default 100 (#fafafa)",
+    knob100 > 150,
+    `knob=${knob100}`,
+  );
+  check(
+    "control center: volume fill reaches the track end at the default 100 (#8b8bff)",
+    fill100 > 30,
+    `fill=${fill100}`,
+  );
+  // Volume: a tap at 1802 on the slider row (y 121) sets 80. 100 is
+  // statusd's default, so the tap moves the value (tapping 100
+  // would be a value no-op and statusd (correctly) would broadcast
+  // nothing for an unchanged value). The commit is two writes —
+  // `sevyn volume set 80` to statusd and MIXERVOLUME 80 to audiod —
+  // and the check asserts both land.
+  const volBefore = logLines(b4.logPath).length;
   await pointerDrag(b4.qmp, 1920, 1080, 1802, 121, 1802, 121);
   const volTap = await waitForLog(
     b4.logPath,
@@ -3446,6 +3526,37 @@ async function main() {
   check(
     "control center: volume tap writes statusd (STATUSD broadcast volume 80)",
     !!volWrite,
+  );
+  // (b) The same tap commits MIXERVOLUME 80 to audiod: audiod logs
+  // the hardware Master set. Scoped to lines after the tap, so a
+  // stale line can never false-positive (nothing else sets 80).
+  const mixer80 = await waitForLog(
+    b4.logPath,
+    /AUDIOD mixer: 'Master' volume set to 80%/,
+    30000,
+    volBefore,
+  );
+  check(
+    "control center: volume tap drives the hardware Master (AUDIOD mixer 'Master' 80%)",
+    !!mixer80,
+  );
+  // The slider follows the tap visually: the knob moves to 80
+  // (centre 1802,121 — 20x20 box 1792..1812 x 111..131).
+  await sleep(1000);
+  let knob80 = 0;
+  try {
+    const volShot = await shot(b4.qmp, join(OUT, "m9-shot-control-center-volume-80.ppm"));
+    knob80 = countColor(volShot, 250, 250, 250, 10, {
+      x0: 1792,
+      y0: 111,
+      x1: 1812,
+      y1: 131,
+    });
+  } catch {}
+  check(
+    "control center: volume knob moves to 80 after the tap (#fafafa)",
+    knob80 > 150,
+    `knob=${knob80}`,
   );
   // Dismiss: Esc closes the panel.
   await pointerDrag(b4.qmp, 1920, 1080, 1810, 16, 1810, 16);

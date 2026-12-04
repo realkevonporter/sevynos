@@ -102,6 +102,9 @@ declare global {
     audioStop(): Promise<string>;
     audioSeek(seconds: number): Promise<string>;
     audioVolume(volume: number): Promise<string>;
+    // Hardware Master level (MIXERVOLUME): the one system volume —
+    // scales Music and Chromium alike.
+    audioMixerVolume(volume: number): Promise<string>;
     audioStatus(): Promise<string>;
     audioScan(directory?: string): Promise<string>;
     listApps(): SevynAppInfo[];

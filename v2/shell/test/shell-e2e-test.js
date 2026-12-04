@@ -1834,8 +1834,8 @@ check("status push re-renders the tray", () => {
       "sevyn volume set 76 run, sets=" + JSON.stringify(volumeSets),
     );
     assert.ok(
-      Sevyn._audio.calls.some((c) => c === "VOLUME 76"),
-      "audiod VOLUME 76, calls=" + JSON.stringify(Sevyn._audio.calls),
+      Sevyn._audio.calls.some((c) => c === "MIXERVOLUME 76"),
+      "audiod MIXERVOLUME 76, calls=" + JSON.stringify(Sevyn._audio.calls),
     );
     const after = lastPresent();
     const texts = after.ops.filter((o) => o.type === "text").map((o) => o.text);
@@ -1861,8 +1861,8 @@ check("status push re-renders the tray", () => {
       "sevyn volume set 25 run, sets=" + JSON.stringify(volumeSets),
     );
     assert.ok(
-      Sevyn._audio.calls.some((c) => c === "VOLUME 25"),
-      "audiod VOLUME 25, calls=" + JSON.stringify(Sevyn._audio.calls),
+      Sevyn._audio.calls.some((c) => c === "MIXERVOLUME 25"),
+      "audiod MIXERVOLUME 25, calls=" + JSON.stringify(Sevyn._audio.calls),
     );
   });
 

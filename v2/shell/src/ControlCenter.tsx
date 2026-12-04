@@ -10,10 +10,17 @@
 //
 // Volume is TWO writes on release, because the two halves are
 // separate daemons and neither updates the other:
-//   - `SevynAudio.setVolume(n)` (audiod, the actual audio level;
-//     the reply reports the volume actually applied), and
+//   - `SevynAudio.setHardwareVolume(n)` (audiod's MIXERVOLUME:
+//     the hardware Master level — the one system volume, so the
+//     slider scales Music AND Chromium; the reply's mixerVolume
+//     is the level actually applied), and
 //   - `sevyn volume set <n>` (statusd, the source of truth the
 //     tray reads — the SET broadcasts and the tray re-renders).
+// The slider deliberately does NOT call SevynAudio.setVolume:
+// that is audiod's software level (Music's own per-app volume),
+// and driving both would double-attenuate (n% x n%). The
+// software level stays where Music left it (100 by default, so
+// it is bypassed) and the hardware Master is the single control.
 // If audiod is unreachable (the m9 guest runs no audiod) the
 // statusd value still lands and the failure is logged via
 // Sevyn.log — the setting is applied, the daemon apply is
@@ -141,7 +148,7 @@ export function ControlCenter(props: ControlCenterProps): React.ReactElement {
 
   function commitVolume(n: number): void {
     // statusd first (the tray updates from the broadcast), then the
-    // audio level. Both are best-effort; a failure is logged, never
+    // hardware Master level. Both are best-effort; a failure is logged, never
     // hidden, and the slider keeps the statusd value.
     void Sevyn.execAsync("sevyn volume set " + n).then((raw) => {
       const code = parseInt(raw.split("\n")[0], 10);
@@ -149,9 +156,13 @@ export function ControlCenter(props: ControlCenterProps): React.ReactElement {
         Sevyn.log("control-center: sevyn volume set " + n + " exited " + code);
       }
     });
-    void SevynAudio.setVolume(n).catch((e: { code?: string }) => {
+    void SevynAudio.setHardwareVolume(n).catch((e: { code?: string }) => {
       Sevyn.log(
-        "control-center: audioVolume " + n + " failed (" + (e?.code ?? "unknown") + ")",
+        "control-center: audioMixerVolume " +
+          n +
+          " failed (" +
+          (e?.code ?? "unknown") +
+          ")",
       );
     });
   }

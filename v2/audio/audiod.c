@@ -15,6 +15,12 @@
  *   STOP              stop playback (always ok, even when idle)
  *   SEEK <seconds>    seek inside the current track
  *   VOLUME <0..100>   set playback volume (clamped, amixer-style)
+ *   MIXERVOLUME <0..100>
+ *                     set the hardware Master level (clamped,
+ *                     amixer-style) — the one system volume: it
+ *                     scales Music (via audiod) and Chromium (which
+ *                     bypasses audiod) alike, because both go
+ *                     through the same hardware mixer
  *   SCAN [dir]        list playable files in dir (default /data)
  *                       with REAL probed durations
  *   SHUTDOWN          clean exit (tests)
@@ -84,6 +90,7 @@
 
 static const char *g_sock_path = DEFAULT_SOCK;
 static const char *g_device = DEFAULT_DEVICE;
+static int g_card = -1;       /* probed card for g_device (-1: none) */
 static volatile sig_atomic_t g_shutting_down = 0;
 static int g_listen_fd = -1;
 
@@ -126,7 +133,8 @@ typedef struct playback_state {
   uint64_t pause_frame;       /* position frozen at pause */
   bool ended;                 /* decoder hit EOF */
   char error[256];            /* last playback error, "" when none */
-  int volume;                 /* 0..100 */
+  int volume;                 /* 0..100, software (per-app) level */
+  int mixer_volume;           /* 0..100, hardware Master level */
   bool device_available;      /* startup probe result */
 } playback_state_t;
 
@@ -471,18 +479,21 @@ static void status_json_locked(char *out, size_t cap) {
     snprintf(out, cap,
              "{\"ok\":true,\"available\":%s,\"playing\":%s,\"paused\":%s,"
              "\"positionSec\":%.3f,\"durationSec\":%.3f,\"volume\":%d,"
+             "\"mixerVolume\":%d,"
              "\"track\":{\"path\":\"%s\",\"format\":\"%s\",\"durationSec\":%.3f},"
              "\"error\":\"%s\"}\n",
              g_st.device_available ? "true" : "false",
              g_st.playing ? "true" : "false", g_st.paused ? "true" : "false",
              state_position_sec_locked(), state_duration_sec_locked(), g_st.volume,
+             g_st.mixer_volume,
              path_esc, g_st.info.format, g_st.info.duration_sec, err_esc);
   } else {
     snprintf(out, cap,
              "{\"ok\":true,\"available\":%s,\"playing\":false,\"paused\":false,"
-             "\"positionSec\":0,\"durationSec\":0,\"volume\":%d,"
+             "\"positionSec\":0,\"durationSec\":0,\"volume\":%d,\"mixerVolume\":%d,"
              "\"track\":null,\"error\":\"%s\"}\n",
-             g_st.device_available ? "true" : "false", g_st.volume, err_esc);
+             g_st.device_available ? "true" : "false", g_st.volume,
+             g_st.mixer_volume, err_esc);
   }
 }
 
@@ -714,6 +725,10 @@ static void cmd_seek(const char *arg, char *out, size_t cap) {
   pthread_mutex_unlock(&g_st.mu);
 }
 
+/* Mixer section, below: the hardware Master setter the MIXERVOLUME
+ * verb drives. */
+static int set_hardware_master_volume(int percent);
+
 static void cmd_volume(const char *arg, char *out, size_t cap) {
   char *end = NULL;
   double v = strtod(arg ? arg : "", &end);
@@ -731,6 +746,39 @@ static void cmd_volume(const char *arg, char *out, size_t cap) {
     clamped = 100;
   pthread_mutex_lock(&g_st.mu);
   g_st.volume = clamped;
+  status_json_locked(out, cap);
+  pthread_mutex_unlock(&g_st.mu);
+}
+
+/* MIXERVOLUME — the one system volume. Unlike VOLUME (audiod's
+ * software level, which only scales what audiod itself plays), this
+ * sets the hardware Master level, so it scales Music AND Chromium
+ * (which bypasses audiod and writes ALSA directly). Same parse +
+ * clamp shape as cmd_volume; the reply is the status line, whose
+ * mixerVolume is the level actually applied. */
+static void cmd_mixervolume(const char *arg, char *out, size_t cap) {
+  char *end = NULL;
+  double v = strtod(arg ? arg : "", &end);
+  if (arg == NULL || end == arg || *end != '\0' || !isfinite(v)) {
+    fail_json(out, cap, "bad-argument", "MIXERVOLUME requires a number 0..100");
+    return;
+  }
+  int clamped = (int)v;
+  if (clamped < 0)
+    clamped = 0;
+  if (clamped > 100)
+    clamped = 100;
+  if (!g_st.device_available || g_card < 0) {
+    fail_json(out, cap, "no-audio-device",
+              "no hardware mixer: audio device unavailable");
+    return;
+  }
+  if (set_hardware_master_volume(clamped) != 0) {
+    fail_json(out, cap, "no-audio-device", "hardware Master element unavailable");
+    return;
+  }
+  pthread_mutex_lock(&g_st.mu);
+  g_st.mixer_volume = clamped;
   status_json_locked(out, cap);
   pthread_mutex_unlock(&g_st.mu);
 }
@@ -890,6 +938,8 @@ static int dispatch_line(const char *line, char *out, size_t cap) {
     cmd_seek(arg, out, cap);
   else if (strcmp(cmd, "VOLUME") == 0)
     cmd_volume(arg, out, cap);
+  else if (strcmp(cmd, "MIXERVOLUME") == 0)
+    cmd_mixervolume(arg, out, cap);
   else if (strcmp(cmd, "SCAN") == 0)
     cmd_scan(arg, out, cap);
   else if (strcmp(cmd, "SHUTDOWN") == 0) {
@@ -984,19 +1034,98 @@ static void handle_signal(int sig) {
 /* speakers and risk feedback.                                         */
 /* ------------------------------------------------------------------ */
 
-#define MIXER_UNMUTE_LEVEL_PERCENT 90
+#define MIXER_UNMUTE_LEVEL_PERCENT 100
 #define MIXER_CAPTURE_LEVEL_PERCENT 80
 
-static void unmute_mixer_element(snd_mixer_t *mixer, const char *name) {
+/* Open the mixer on `card` (hw:<card>). Returns 0 with *out set, or
+ * -1 (logged, fail-soft — the caller leaves the hardware as-is).
+ * Shared by the startup unmute and the MIXERVOLUME verb, so the
+ * open/attach/register/load sequence lives in exactly one place. */
+static int open_mixer_on_card(int card, snd_mixer_t **out) {
+  snd_mixer_t *mixer = NULL;
+  int rc = snd_mixer_open(&mixer, 0);
+  if (rc < 0) {
+    log_line("mixer: cannot open mixer: %s — hardware volume left as-is",
+             snd_strerror(rc));
+    return -1;
+  }
+  char card_name[32];
+  snprintf(card_name, sizeof(card_name), "hw:%d", card);
+  rc = snd_mixer_attach(mixer, card_name);
+  if (rc < 0) {
+    log_line("mixer: cannot attach to %s: %s — hardware volume left as-is",
+             card_name, snd_strerror(rc));
+    snd_mixer_close(mixer);
+    return -1;
+  }
+  rc = snd_mixer_selem_register(mixer, NULL, NULL);
+  if (rc < 0) {
+    log_line("mixer: cannot register mixer: %s — hardware volume left as-is",
+             snd_strerror(rc));
+    snd_mixer_close(mixer);
+    return -1;
+  }
+  rc = snd_mixer_load(mixer);
+  if (rc < 0) {
+    log_line("mixer: cannot load mixer for %s: %s — hardware volume left as-is",
+             card_name, snd_strerror(rc));
+    snd_mixer_close(mixer);
+    return -1;
+  }
+  *out = mixer;
+  return 0;
+}
+
+/* Find a playback element by name on an open mixer, or NULL (logged)
+ * when the codec has no such element. */
+static snd_mixer_elem_t *find_mixer_element(snd_mixer_t *mixer,
+                                            const char *name) {
   snd_mixer_selem_id_t *sid = NULL;
   snd_mixer_selem_id_alloca(&sid);
   snd_mixer_selem_id_set_index(sid, 0);
   snd_mixer_selem_id_set_name(sid, name);
   snd_mixer_elem_t *elem = snd_mixer_find_selem(mixer, sid);
-  if (elem == NULL) {
+  if (elem == NULL)
     log_line("mixer: no '%s' element, skipping", name);
-    return;
+  return elem;
+}
+
+/* Set one playback element's volume to `percent` (0..100) of its
+ * range. `elem` is the element for `name` (found by the caller);
+ * `name` is only for logging. Returns 0 on success, -1 when the
+ * element has no playback volume or the set fails (logged,
+ * fail-soft). */
+static int set_mixer_element_volume(snd_mixer_elem_t *elem, const char *name,
+                                    int percent) {
+  if (!snd_mixer_selem_has_playback_volume(elem)) {
+    log_line("mixer: '%s' has no playback volume, skipping", name);
+    return -1;
   }
+  long min = 0, max = 0;
+  int rc = snd_mixer_selem_get_playback_volume_range(elem, &min, &max);
+  if (rc < 0) {
+    log_line("mixer: cannot read '%s' volume range: %s", name, snd_strerror(rc));
+    return -1;
+  }
+  if (max <= min) {
+    log_line("mixer: '%s' has a degenerate volume range, skipping", name);
+    return -1;
+  }
+  long value = min + (max - min) * percent / 100;
+  rc = snd_mixer_selem_set_playback_volume_all(elem, value);
+  if (rc < 0) {
+    log_line("mixer: cannot set '%s' volume: %s", name, snd_strerror(rc));
+    return -1;
+  }
+  log_line("mixer: '%s' volume set to %d%% (%ld of %ld)", name, percent, value,
+           max);
+  return 0;
+}
+
+static void unmute_mixer_element(snd_mixer_t *mixer, const char *name) {
+  snd_mixer_elem_t *elem = find_mixer_element(mixer, name);
+  if (elem == NULL)
+    return;
   if (snd_mixer_selem_has_playback_switch(elem)) {
     int rc = snd_mixer_selem_set_playback_switch_all(elem, 1);
     if (rc < 0)
@@ -1004,23 +1133,32 @@ static void unmute_mixer_element(snd_mixer_t *mixer, const char *name) {
     else
       log_line("mixer: '%s' unmuted", name);
   }
-  if (snd_mixer_selem_has_playback_volume(elem)) {
-    long min = 0, max = 0;
-    int rc = snd_mixer_selem_get_playback_volume_range(elem, &min, &max);
-    if (rc < 0) {
-      log_line("mixer: cannot read '%s' volume range: %s", name, snd_strerror(rc));
-      return;
-    }
-    if (max > min) {
-      long value = min + (max - min) * MIXER_UNMUTE_LEVEL_PERCENT / 100;
-      rc = snd_mixer_selem_set_playback_volume_all(elem, value);
-      if (rc < 0)
-        log_line("mixer: cannot set '%s' volume: %s", name, snd_strerror(rc));
-      else
-        log_line("mixer: '%s' volume set to %d%% (%ld of %ld)", name,
-                 MIXER_UNMUTE_LEVEL_PERCENT, value, max);
-    }
+  /* The level is the unmute level (100% — the 0 dB ceiling, Fix 1);
+   * the shared setter logs the set line. */
+  (void)set_mixer_element_volume(elem, name, MIXER_UNMUTE_LEVEL_PERCENT);
+}
+
+/* Set the hardware Master level to `percent` (0..100) on the probed
+ * card (g_card — the card "default" resolves to, card 0 HDA Intel
+ * PCH analog, not card 1 HDMI). The one system volume: it scales
+ * audiod's PCM (Music) and Chromium's ALSA-direct output alike.
+ * Returns 0 on success, -1 (logged) when there is no hardware card
+ * or no Master element. */
+static int set_hardware_master_volume(int percent) {
+  if (g_card < 0) {
+    log_line("mixer: no hardware card for device '%s', cannot set Master",
+             g_device);
+    return -1;
   }
+  snd_mixer_t *mixer = NULL;
+  if (open_mixer_on_card(g_card, &mixer) != 0)
+    return -1;
+  snd_mixer_elem_t *elem = find_mixer_element(mixer, "Master");
+  int rc = -1;
+  if (elem != NULL)
+    rc = set_mixer_element_volume(elem, "Master", percent);
+  snd_mixer_close(mixer);
+  return rc;
 }
 
 static void unmute_capture_element(snd_mixer_t *mixer, const char *name) {
@@ -1068,35 +1206,8 @@ static void unmute_hardware_mixer(int card) {
     return;
   }
   snd_mixer_t *mixer = NULL;
-  int rc = snd_mixer_open(&mixer, 0);
-  if (rc < 0) {
-    log_line("mixer: cannot open mixer: %s — hardware volume left as-is",
-             snd_strerror(rc));
+  if (open_mixer_on_card(card, &mixer) != 0)
     return;
-  }
-  char card_name[32];
-  snprintf(card_name, sizeof(card_name), "hw:%d", card);
-  rc = snd_mixer_attach(mixer, card_name);
-  if (rc < 0) {
-    log_line("mixer: cannot attach to %s: %s — hardware volume left as-is",
-             card_name, snd_strerror(rc));
-    snd_mixer_close(mixer);
-    return;
-  }
-  rc = snd_mixer_selem_register(mixer, NULL, NULL);
-  if (rc < 0) {
-    log_line("mixer: cannot register mixer: %s — hardware volume left as-is",
-             snd_strerror(rc));
-    snd_mixer_close(mixer);
-    return;
-  }
-  rc = snd_mixer_load(mixer);
-  if (rc < 0) {
-    log_line("mixer: cannot load mixer for %s: %s — hardware volume left as-is",
-             card_name, snd_strerror(rc));
-    snd_mixer_close(mixer);
-    return;
-  }
   static const char *const elements[] = {"Master", "Speaker", "PCM", "Headphone"};
   for (size_t i = 0; i < sizeof(elements) / sizeof(elements[0]); i++)
     unmute_mixer_element(mixer, elements[i]);
@@ -1175,8 +1286,13 @@ int main(int argc, char **argv) {
   pthread_cond_init(&g_st.cond, &cond_attr);
   pthread_condattr_destroy(&cond_attr);
   g_st.volume = 100;
+  /* The hardware Master starts at the unmute level (100% — the 0 dB
+   * ceiling, Fix 1); MIXERVOLUME keeps this in step with the level
+   * actually driven. */
+  g_st.mixer_volume = MIXER_UNMUTE_LEVEL_PERCENT;
   int probe_card = -1;
   g_st.device_available = probe_device(&probe_card);
+  g_card = probe_card;
   if (g_st.device_available)
     unmute_hardware_mixer(probe_card);
 

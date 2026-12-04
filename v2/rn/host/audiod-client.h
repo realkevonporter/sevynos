@@ -68,6 +68,10 @@ class AudiodClient {
   std::string stop() const;
   std::string seek(double seconds) const;
   std::string setVolume(double volume) const;
+  // The one system volume: the hardware Master level (MIXERVOLUME).
+  // Unlike setVolume (audiod's software level, Music only), this
+  // scales Chromium too — both go through the same hardware mixer.
+  std::string setMixerVolume(double volume) const;
   std::string status() const;
   // std::nullopt = the daemon's default directory; an explicit empty
   // string is a bad-argument error (mirrors the old client).
