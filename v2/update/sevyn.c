@@ -433,7 +433,11 @@ static void print_usage(FILE *f)
             "                              install a .sevyn bundle (hands\n"
             "                              it to appd; the loader checks\n"
             "                              the manifest, bundleHash and\n"
-            "                              signature policy)\n");
+            "                              signature policy)\n"
+            "  sevyn app close <id>\n"
+            "                              stop a running app (every\n"
+            "                              instance of the id; hands\n"
+            "                              CLOSE to appd)\n");
 }
 
 static int usage(void)
@@ -10434,6 +10438,50 @@ static int cmd_app_build(int argc, char **argv)
  * user bundle can never replace a system or protected app. */
 #define DEFAULT_APPS_SOCK "/run/sevyn-apps.sock"
 
+/* `sevyn app close <id>` stops every running instance of the app via
+ * appd's CLOSE verb over /run/sevyn-apps.sock (SEVYN_APPS_SOCK
+ * override) and prints the daemon's reply. appd matches the id against
+ * running apps only — an id that is not running is an error
+ * ("not-running"), never a silent success. The id validation is the
+ * same as `run`'s (registry directory names: alnum, `-`, `_`) even
+ * though CLOSE never touches a path, so a mistyped id fails here with
+ * usage instead of reaching the daemon. */
+static int cmd_app_close(int argc, char **argv)
+{
+    if (argc != 4)
+        return usage();
+    const char *app_id = argv[3];
+    for (const char *p = app_id; *p; p++) {
+        if (!(isalnum((unsigned char)*p) || *p == '-' || *p == '_'))
+            return usage();
+    }
+    int fd = connect_sock("SEVYN_APPS_SOCK", DEFAULT_APPS_SOCK);
+    if (fd < 0) {
+        fprintf(stderr, "error: cannot connect to appd (%s)\n",
+                DEFAULT_APPS_SOCK);
+        return 1;
+    }
+    char line[16384];
+    if (snprintf(line, sizeof(line), "CLOSE %s", app_id) >=
+        (int)sizeof(line)) {
+        fprintf(stderr, "error: app id too long\n");
+        close(fd);
+        return 1;
+    }
+    if (send_line(fd, line) != 0) {
+        fprintf(stderr, "error: cannot send CLOSE to appd\n");
+        close(fd);
+        return 1;
+    }
+    if (read_line(fd, line, sizeof(line)) <= 0) {
+        fprintf(stderr, "error: no reply from appd\n");
+        close(fd);
+        return 1;
+    }
+    close(fd);
+    return print_reply(line);
+}
+
 static int cmd_app_install(int argc, char **argv)
 {
     if (argc != 4)
@@ -10473,6 +10521,8 @@ static int cmd_app(int argc, char **argv)
         return cmd_app_build(argc, argv);
     if (strcmp(argv[2], "install") == 0)
         return cmd_app_install(argc, argv);
+    if (strcmp(argv[2], "close") == 0)
+        return cmd_app_close(argc, argv);
     if (argc < 4 || strcmp(argv[2], "run") != 0)
         return usage();
     const char *app_id = argv[3];

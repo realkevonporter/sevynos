@@ -2984,6 +2984,93 @@ async function main() {
     );
   }
 
+  // App close verb (`sevyn app close <id>`): the calculator is closed
+  // above, so prove the negative first (closing a stopped app exits
+  // 1), then launch it fresh through appd, close it through the CLI
+  // in the focused Terminal, and prove it stops.
+  const calcStoppedBefore = countLog("APP STOPPED calculator");
+  const closeStopped = await termCmdCode(b, "app close calculator", 1);
+  check("m9: app close verb: closing a stopped app exits 1", !!closeStopped);
+  const calcLaunchClose = await appdCmd(
+    b,
+    "LAUNCH calculator",
+    /APPD LAUNCH OK calculator/,
+  );
+  check("m9: app close verb: calculator launches (appd)", !!calcLaunchClose);
+  if (calcLaunchClose) {
+    // The launch steals keyboard focus — re-focus the Terminal
+    // through appd, not by clicking a colour-derived box: the
+    // dark (17,24,39) header colour also matches the frost
+    // wallpaper, so findHeader's union box is not the window and
+    // the old box.x+200, box.y+482 click landed on the desktop
+    // (47px left of the Terminal), the close command never ran,
+    // and termCmd burned its whole 180s timeout (#238 m9 re-run,
+    // #239 m9 — same miss, byte-identical box). FOCUS removes the
+    // geometry entirely (the +482 also assumed a 500px-tall
+    // window). Verify focus before typing: the compositor logs
+    // WAYLAND keyboard focus gained when the remap restores it.
+    // If that line never comes, fail loudly here instead of
+    // typing into the desktop.
+    const focusLinesBefore = logLines(b.logPath).length;
+    const termFocus = await appdCmd(b, "FOCUS terminal", /APPD FOCUS OK terminal/);
+    const focusGained = termFocus
+      ? await waitForLog(
+          b.logPath,
+          /WAYLAND keyboard focus gained/,
+          30000,
+          focusLinesBefore,
+        )
+      : null;
+    check(
+      "m9: app close verb: terminal regains keyboard focus (appd FOCUS)",
+      !!focusGained,
+      focusGained
+        ? undefined
+        : termFocus
+          ? "no WAYLAND keyboard focus gained after FOCUS"
+          : "FOCUS terminal failed",
+    );
+    if (focusGained) {
+      await sleep(1000);
+      const stoppedLinesBefore = logLines(b.logPath).length;
+      const closeOk = await termCmd(b, "app close calculator");
+      check("m9: app close verb: `sevyn app close calculator` exits 0", !!closeOk);
+      const calcStopped = await waitForLog(
+        b.logPath,
+        /APP STOPPED calculator/,
+        30000,
+        stoppedLinesBefore,
+      );
+      check(
+        "m9: app close verb: calculator stops (APP STOPPED)",
+        !!calcStopped && countLog("APP STOPPED calculator") > calcStoppedBefore,
+        `stopped=${countLog("APP STOPPED calculator")} before=${calcStoppedBefore}`,
+      );
+    } else {
+      check(
+        "m9: app close verb: `sevyn app close calculator` exits 0",
+        false,
+        "terminal did not regain keyboard focus",
+      );
+      check(
+        "m9: app close verb: calculator stops (APP STOPPED)",
+        false,
+        "terminal did not regain keyboard focus",
+      );
+    }
+  } else {
+    check(
+      "m9: app close verb: `sevyn app close calculator` exits 0",
+      false,
+      "calculator did not launch",
+    );
+    check(
+      "m9: app close verb: calculator stops (APP STOPPED)",
+      false,
+      "calculator did not launch",
+    );
+  }
+
   // Text drag (gap unit 16, audit #19): drag the word "dragme" from
   // one Terminal window's command line into a second Terminal
   // window's command line. Terminal is the only TextInput-bearing
@@ -3239,65 +3326,83 @@ async function main() {
                     : "target input still inside the source window",
                 );
               } else {
-                // The drag: press inside the selected word (the
-                // input holds only the word, so any point in it maps
-                // to an offset inside [0, N]), motion past the
-                // threshold starts it, leaving the source window
-                // hands it to the compositor, release over the
-                // target input drops it.
-                const fromX = srcBar2.x + Math.round(srcBar2.w / 2);
-                const fromY = srcBar2.y + Math.round(srcBar2.h / 2);
-                const dragLinesBefore = logLines(b.logPath).length;
-                await pointerDrag(
-                  b.qmp,
-                  afterShot.width,
-                  afterShot.height,
-                  fromX,
-                  fromY,
-                  dstCX,
-                  dstCY,
-                  12,
-                  b.logPath,
-                );
-                await sleep(2000);
-                const dropLine = await waitForLog(
-                  b.logPath,
-                  /TEXT drop inserted (\d+) chars/,
-                  30000,
-                  dragLinesBefore,
-                );
-                const dropped = dropLine ? Number(dropLine.match(/(\d+) chars/)[1]) : 0;
-                check(
-                  TEXT_DRAG_CHECKS[5],
-                  !!dropLine && dropped >= 5,
-                  dropLine || "no drop line",
-                );
-                const clearLine = await waitForLog(
-                  b.logPath,
-                  /TEXT drag source cleared (\d+) chars/,
-                  30000,
-                  dragLinesBefore,
-                );
-                const cleared = clearLine ? Number(clearLine.match(/(\d+) chars/)[1]) : 0;
-                check(
-                  TEXT_DRAG_CHECKS[6],
-                  !!clearLine && cleared === dropped && dropped >= 5,
-                  clearLine || "no source-clear line",
-                );
-                const started = await waitForLog(
-                  b.logPath,
-                  /WAYLAND text drag started \(\d+ bytes\)/,
-                  30000,
-                  dragLinesBefore,
-                );
-                check(TEXT_DRAG_CHECKS[7], !!started, started || "no handoff line");
-                const received = await waitForLog(
-                  b.logPath,
-                  /WAYLAND text drop received \(\d+ bytes\)/,
-                  30000,
-                  dragLinesBefore,
-                );
-                check(TEXT_DRAG_CHECKS[8], !!received, received || "no receive line");
+                // The drop point must be outside Terminal 1's window,
+                // or the pointer never leaves it and the drag stays
+                // local (the check would fail on the logs, not the
+                // geometry — say so here instead).
+                const win1b = winBox(srcBar2);
+                const dstCX = dstBar2.x + Math.round(dstBar2.w / 2);
+                const dstCY = dstBar2.y + Math.round(dstBar2.h / 2);
+                const outside =
+                  dstCX < win1b.x ||
+                  dstCX > win1b.x + win1b.w ||
+                  dstCY < win1b.y ||
+                  dstCY > win1b.y + win1b.h;
+                if (!outside) {
+                  failRest(5, "target input still inside the source window");
+                } else {
+                  // The drag: press inside the selected word (the
+                  // input holds only the word, so any point in it maps
+                  // to an offset inside [0, N]), motion past the
+                  // threshold starts it, leaving the source window
+                  // hands it to the compositor, release over the
+                  // target input drops it.
+                  const fromX = srcBar2.x + Math.round(srcBar2.w / 2);
+                  const fromY = srcBar2.y + Math.round(srcBar2.h / 2);
+                  const dragLinesBefore = logLines(b.logPath).length;
+                  await pointerDrag(
+                    b.qmp,
+                    afterShot.width,
+                    afterShot.height,
+                    fromX,
+                    fromY,
+                    dstCX,
+                    dstCY,
+                    12,
+                    b.logPath,
+                  );
+                  await sleep(2000);
+                  const dropLine = await waitForLog(
+                    b.logPath,
+                    /TEXT drop inserted (\d+) chars/,
+                    30000,
+                    dragLinesBefore,
+                  );
+                  const dropped = dropLine ? Number(dropLine.match(/(\d+) chars/)[1]) : 0;
+                  check(
+                    TEXT_DRAG_CHECKS[5],
+                    !!dropLine && dropped >= 5,
+                    dropLine || "no drop line",
+                  );
+                  const clearLine = await waitForLog(
+                    b.logPath,
+                    /TEXT drag source cleared (\d+) chars/,
+                    30000,
+                    dragLinesBefore,
+                  );
+                  const cleared = clearLine
+                    ? Number(clearLine.match(/(\d+) chars/)[1])
+                    : 0;
+                  check(
+                    TEXT_DRAG_CHECKS[6],
+                    !!clearLine && cleared === dropped && dropped >= 5,
+                    clearLine || "no source-clear line",
+                  );
+                  const started = await waitForLog(
+                    b.logPath,
+                    /WAYLAND text drag started \(\d+ bytes\)/,
+                    30000,
+                    dragLinesBefore,
+                  );
+                  check(TEXT_DRAG_CHECKS[7], !!started, started || "no handoff line");
+                  const received = await waitForLog(
+                    b.logPath,
+                    /WAYLAND text drop received \(\d+ bytes\)/,
+                    30000,
+                    dragLinesBefore,
+                  );
+                  check(TEXT_DRAG_CHECKS[8], !!received, received || "no receive line");
+                }
               }
             }
           }
