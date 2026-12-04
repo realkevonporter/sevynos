@@ -610,6 +610,26 @@ async function main() {
           scope,
         );
       }
+      // The authorize request must also ask for a device scope
+      // (MSC2967): the CLIENT generates a device ID and requests
+      // `urn:matrix:org.matrix.msc2967.client:device:<id>`; MAS
+      // binds the token to that device. Without it MAS allocates
+      // no device, /whoami returns 200 with device_id:null, and
+      // the exchange throws "MAS login succeeded but the
+      // homeserver gave no identity" — the second on-device "code
+      // was rejected" failure, 2026-12-04.
+      {
+        const scope = new URL(begin1.authorizeUrl).searchParams.get("scope") || "";
+        const deviceScope = scope
+          .split(" ")
+          .find((s) => s.startsWith("urn:matrix:org.matrix.msc2967.client:device:"));
+        check(
+          "SEVYNID BEGIN requests a device scope with a generated device ID",
+          typeof deviceScope === "string" &&
+            /^[A-Za-z0-9]{10}$/.test(deviceScope.split(":").pop() || ""),
+          scope,
+        );
+      }
       // A second BEGIN overwrites the pending login (single pending).
       const begin2 = await sevynid.c.cmd("SEVYNID BEGIN");
       check(
