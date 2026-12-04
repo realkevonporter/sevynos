@@ -2183,42 +2183,16 @@ async function main() {
   // Notes: seed one real note, then the headless run must list it.
   await termCmd(b, "files mkdir /data/notes");
   await termCmd(b, "files write /data/notes/hello.txt Hello M9");
-  // File drag (gap unit 15): the drag source file and the desktop
-  // drop target. /data/Desktop is not seeded in this image — the
-  // shell ensures it on mount (DesktopIcons), so the test must NOT
-  // create it here: listing it below proves the shell did (GF65,
-  // 2026-11-30: the folder was missing on a real install and the
-  // desktop creates failed silently). drag-me.txt is one of TWO
-  // top-level files in /data — slot-state.json is the other (the
-  // rest up there are directories) — so its Yaru white document
-  // icon is NOT unique in the Files list column: slot-state.json's
-  // white code icon and the ".." row's white up-arrow share it. The
-  // headless probe below locates drag-me.txt's row by name instead;
-  // the pixel search in the drag section is band-scoped to that row.
+  // Desktop folder: /data/Desktop is not seeded in this image —
+  // the shell ensures it on mount (DesktopIcons), so the test must
+  // NOT create it here: listing it below proves the shell did
+  // (GF65, 2026-11-30: the folder was missing on a real install
+  // and the desktop creates failed silently). (S3: the file-drag
+  // setup that used to live here — writing drag-me.txt and the
+  // headless probe for its row — moved to genesis-check §1m with
+  // the drag test itself.)
   const desktopListed = await termCmd(b, "files list /data/Desktop", 60000);
   check("m9: desktop folder exists (shell ensures /data/Desktop)", !!desktopListed);
-  await termCmd(b, "files write /data/drag-me.txt Drag M9");
-  // Headless probe for the file drag: run Files headless and read
-  // drag-me.txt's row index from its ops texts. The host logs
-  // compact ops ONLY in headless mode — the windowed list cannot be
-  // probed from the ops log — and the row order is raw readdir
-  // order, so the check must not assume it. The headless run lists
-  // the same /data at the same moment, so the row index carries
-  // over to the windowed list; the band is derived from the window
-  // geometry in the drag section. Entry j's band sits 36px below
-  // the ".." row's band, so the text centres differ by 36 * (j+1).
-  const filesOps = await appRun(
-    "files",
-    "--name Files --color #3b82f6 --glyph F --permissions cli.exec",
-  );
-  const dragMeText = (filesOps?.texts || []).find((t) => t.t === "drag-me.txt");
-  const dotDotText = (filesOps?.texts || []).find((t) => t.t === "..");
-  const dragMeRow =
-    dragMeText && dotDotText
-      ? Math.round(
-          (dragMeText.y + dragMeText.h / 2 - (dotDotText.y + dotDotText.h / 2)) / 36,
-        ) - 1
-      : null;
   const notesOps = await appRun(
     "notes",
     "--name Notes --color #eab308 --glyph N --permissions cli.exec",
@@ -2419,53 +2393,23 @@ async function main() {
   const calcClose = await appdCmd(b, "CLOSE calculator", /APPD CLOSE OK calculator/);
   check("m9: calculator closes", !!calcClose);
 
-  // Window fix: focus restore + minimize/maximize + multi-window.
-  // The calculator is closed above, so launch it fresh for these
-  // checks (a clean window at Weston's default position).
-  const win = {};
-  // Find a window's header box by its title-bar colour, searching
-  // only above the dock (the dock tile shares the colour). A real
-  // header is an 800x40 solid strip (~32000 pixels, minus the
-  // rounded corners); a covered window shows only a few stray
-  // pixels, which is not "found".
-  const findHeader = async (tag, r, g, bl, tol = 12, y0 = 32) => {
-    const img = await shot(b.qmp, join(OUT, `m9-shot-win-${tag}.ppm`));
-    const box = colorBox(img, r, g, bl, tol, {
-      x0: 0,
-      y0,
-      x1: img.width,
-      y1: img.height - 96,
-    });
-    return {
-      img,
-      box: box && box.n >= 1000 ? box : null,
-    };
-  };
-  // Poll for a window header matching `pred`, screenshotting until
-  // it appears (up to timeoutMs). The compositor repositions a
-  // maximized window on the first commit at the new size; under TCG
-  // the configure round-trip + present + reposition takes seconds,
-  // so a fixed 2s wait is not enough — polling the end state is
-  // robust to that timing. (The stuck-at-cascade-position failure
-  // was NOT timing: an old-size commit after set_maximized poisoned
-  // the reposition. Fixed in the host by deferring presents while a
-  // maximize/unmaximize is in flight — see sizeChangePending_ in
-  // v2/rn/host/wayland.h.) This image runs WESTON (no layer-shell,
-  // no exclusive zone), so a maximized window fills the output from
-  // y=0 — the below-the-top-bar proof lives in genesis-check. The
-  // header-search default y0=32 skips the shell's 32px top bar band
-  // (polish surface (c)); the maximize/fullscreen polls pass y0=0
-  // explicitly because the header they want IS at y=0.
-  const waitHeader = async (tag, r, g, bl, pred, timeoutMs = 15000, y0 = 32) => {
-    const deadline = Date.now() + timeoutMs;
-    let last = null;
-    do {
-      last = await findHeader(tag, r, g, bl, 12, y0);
-      if (last.box && pred(last.box)) return last;
-      await sleep(500);
-    } while (Date.now() < deadline);
-    return last;
-  };
+  // Window (S3, D3(a)): the window tests moved to genesis-check.
+  // This image runs WESTON — there is no Genesis frame here, and
+  // after S2 there is no app-colour header band for a finder to
+  // match (the apps' own headers are gone; Weston draws no frame
+  // the checks can use). So the header-band finder (findHeader)
+  // and its poller (waitHeader) are DELETED, along with every
+  // check that located a window by its header band: the header-
+  // found checks, the dock-click-focuses check, the two-apps-
+  // coexist check, and the file-drag test (gap unit 15, which
+  // needs the Files window's box). Those live in genesis-check
+  // now (§1f/§1g/§1h/§1i/§1l frame coverage, §1m file drag),
+  // where the compositor frame band locates windows. What stays
+  // in m9 is what never needed a header band: dock-tile clicks
+  // (colour-found in the dock band), the HOST FOCUS remap log,
+  // and launch counts. The calculator is closed above, so launch
+  // it fresh for these checks (a clean window at Weston's default
+  // position).
   // Centre of a dock tile by its colour (the dock band only). The
   // tile is a gradient, so the finder matches the lightened TOP
   // colour (see findDockTile) instead of the base colour, which
@@ -2506,324 +2450,90 @@ async function main() {
   check("window: calculator launches (focus checks)", !!calcLaunch2);
   await waitForLog(b.logPath, /HOST app running .* calculator/, 60000);
   await sleep(3000);
-  let calcH = await findHeader("calc-a", 139, 92, 246);
-  check("window: calculator header found", !!calcH.box, JSON.stringify(calcH.box));
-  if (calcH.box) {
-    // Focus restore: the desktop/top-bar click assertions used to
-    // live here ("a click on the empty desktop must NOT cover the
-    // window"). They were removed, not fixed: the shell's desktop
-    // surface is a fullscreen View with onPress (marquee, unit 14)
-    // and onContextMenu (unit 11), so the renderer emits a
-    // fullscreen hit rect for it and the host's input region covers
-    // the whole output; Weston 13 has no layer-shell, so the shell
-    // is a fullscreen xdg_toplevel and Weston raises it over the app
-    // windows on any pointer hit. The pressable-desktop feature and
-    // the no-raise requirement are mutually exclusive on Weston —
-    // excluding the desktop rect from the region would stop desktop
-    // presses reaching the shell at all (marquee + desktop menu
-    // die). The property is asserted in genesis-check §1f instead,
-    // where the shell is a Background layer surface and a click on
-    // it cannot cover a toplevel. The dock tile click below still
-    // focuses the window through the app host's remap.
-    // Dock tile: the calculator tile is #8b5cf6 in the dock band.
-    const tile = dockTile(calcH.img, 139, 92, 246);
-    check("window: calculator dock tile found", !!tile, JSON.stringify(tile));
-    if (tile) {
-      await pointerClick(
-        b.qmp,
-        calcH.img.width,
-        calcH.img.height,
-        tile.x,
-        tile.y,
-        b.logPath,
-      );
-      const remap = await waitForLog(b.logPath, /HOST FOCUS remap calculator/, 30000);
-      check("window: FOCUS remap logged by the app host", !!remap);
-      await sleep(2000);
-      const restored = await findHeader("calc-restored", 139, 92, 246);
-      check(
-        "window: dock click focuses the window",
-        !!restored.box,
-        JSON.stringify(restored.box),
-      );
-      win.calc = restored.box;
-    } else {
-      check("window: FOCUS remap logged by the app host", false, "no dock tile");
-      check("window: dock click focuses the window", false, "no dock tile");
-    }
+  // Focus restore (S3): the dock tile click below focuses the
+  // window through the app host's remap (HOST FOCUS remap log).
+  // The "dock click focuses the window" header check that used to
+  // follow is DELETED: it located the window by its header band,
+  // which is gone on Weston after S2. The remap log is the proof
+  // here; the window-focuses-on-dock-click property is asserted
+  // in genesis-check, where the frame band locates the window.
+  // (The desktop/top-bar click assertions that used to live here
+  // were removed earlier, not fixed: the shell's desktop surface
+  // is a fullscreen View with onPress (marquee, unit 14) and
+  // onContextMenu (unit 11), so the renderer emits a fullscreen
+  // hit rect for it and the host's input region covers the whole
+  // output; Weston 13 has no layer-shell, so the shell is a
+  // fullscreen xdg_toplevel and Weston raises it over the app
+  // windows on any pointer hit. The property is asserted in
+  // genesis-check §1f instead, where the shell is a Background
+  // layer surface and a click on it cannot cover a toplevel.)
+  // Dock tile: the calculator tile is #8b5cf6 in the dock band.
+  const calcShot = await shot(b.qmp, join(OUT, "m9-shot-win-calc-tile.ppm"));
+  const tile = dockTile(calcShot, 139, 92, 246);
+  check("window: calculator dock tile found", !!tile, JSON.stringify(tile));
+  if (tile) {
+    await pointerClick(b.qmp, calcShot.width, calcShot.height, tile.x, tile.y, b.logPath);
+    const remap = await waitForLog(b.logPath, /HOST FOCUS remap calculator/, 30000);
+    check("window: FOCUS remap logged by the app host", !!remap);
+    await sleep(2000);
   } else {
-    check("window: calculator dock tile found", false, "no header");
-    check("window: FOCUS remap logged by the app host", false, "no header");
-    check("window: dock click focuses the window", false, "no header");
+    check("window: FOCUS remap logged by the app host", false, "no dock tile");
   }
   // (S1) The minimize + maximize/restore/fullscreen checks that
   // used to run here are DELETED: the host title-bar buttons they
   // clicked are gone (the compositor frame owns minimize, maximize
   // and fullscreen now). The coverage lives in genesis-check §1i,
   // which runs the Genesis image.
-  // Multi-window: Files (multi-instance) + Calculator side by side,
-  // then the single-instance rule (Settings) and the multi-instance
-  // dock rule (Files opens a second window).
+  // Multi-window + file drag (S3, D3(a)): MOVED to genesis-check.
+  // The two-apps-coexist check and the file-drag test (gap unit
+  // 15) both located windows by their header band (findHeader),
+  // which is gone on Weston after S2 — the Files window has no
+  // large blue region for a finder to match (its body is light
+  // gray/white), and Weston draws no frame. So they cannot run
+  // here. The coverage lives in genesis-check: §1l launches a
+  // second window beside the Terminal (two windows coexist, and
+  // the inactive one dims), and §1m is the file-drag test (same
+  // drag, located by the compositor frame band). What stays here
+  // is the Files launch itself — the multi-instance dock rule
+  // below needs a running Files.
   const filesLaunch = await appdCmd(b, "LAUNCH files", /APPD LAUNCH OK files/);
   check("window: files launches", !!filesLaunch);
   await waitForLog(b.logPath, /HOST app running .* files/, 60000);
   await sleep(3000);
-  let filesH = await findHeader("files-a", 59, 130, 246);
-  check("window: files header found", !!filesH.box, JSON.stringify(filesH.box));
-  if (filesH.box && win.calc) {
-    // Drag Files by its title bar so its header no longer overlaps
-    // the calculator's; then each dock click must bring its own
-    // window to the front.
-    const fromX = filesH.box.x + Math.round(filesH.box.w / 2);
-    const fromY = filesH.box.y + 20;
-    await pointerDrag(
-      b.qmp,
-      filesH.img.width,
-      filesH.img.height,
-      fromX,
-      fromY,
-      fromX + 200,
-      fromY + 100,
-      12,
-      b.logPath,
-    );
-    await sleep(2000);
-    // (S1) The "files window drags to a new position" check that
-    // used to run here is DELETED: the host title-bar drag it
-    // proved is gone (the compositor frame owns moves now). The
-    // drag above stays as a no-op — the dock-switch checks below
-    // rely on Weston cascading the two windows apart.
-    const filesMoved = await findHeader("files-moved", 59, 130, 246);
-    const calcTile = dockTile(filesMoved.img, 139, 92, 246);
-    if (calcTile) {
-      await pointerClick(
-        b.qmp,
-        filesMoved.img.width,
-        filesMoved.img.height,
-        calcTile.x,
-        calcTile.y,
-        b.logPath,
-      );
-      await sleep(2000);
-    }
-    const calcFront = await findHeader("calc-front", 139, 92, 246);
-    const filesTile = dockTile(calcFront.img, 59, 130, 246);
-    if (filesTile) {
-      await pointerClick(
-        b.qmp,
-        calcFront.img.width,
-        calcFront.img.height,
-        filesTile.x,
-        filesTile.y,
-        b.logPath,
-      );
-      await sleep(2000);
-    }
-    const filesFront = await findHeader("files-front", 59, 130, 246);
-    check(
-      "window: two different apps coexist (dock switches between them)",
-      !!calcFront.box && !!filesFront.box,
-      `calc=${JSON.stringify(calcFront.box)} files=${JSON.stringify(filesFront.box)}`,
-    );
-    win.files = filesFront.box;
-    // File drag (gap unit 15, audit #18): drag drag-me.txt out of
-    // the Files window onto the desktop. The source row is found by
-    // NAME first, pixels second: the headless probe above located
-    // drag-me.txt's row, and the white icon search runs only inside
-    // that single 36px row band (same icon column, x 184–204
-    // window-relative, pure white at tolerance 3; the list
-    // background is #f9fafb, 6/5/4 per channel away, so tol 3
-    // excludes it). A global search cannot work — slot-state.json's
-    // white code icon and the ".." row's white up-arrow share the
-    // column, so a whole-column box spans all three elements
-    // (19x196 on head d34c593c) and can never be one tile. The
-    // release point is the first
-    // free desktop candidate (below the top bar, clear of every
-    // top bar, clear of every window). The move is proven by the
-    // shell's DESKTOP drop log line; the icon it leaves on the
-    // desktop is proven after the windows close below.
-    if (filesFront.box) {
-      const filesShot = await shot(b.qmp, join(OUT, "m9-shot-drag-source.ppm"));
-      // The column-wide white box before the drag, for the refresh
-      // comparison below: drag-me.txt's ~372 white pixels leave,
-      // the ".." arrow and slot-state.json's icon stay.
-      const colBefore = colorBox(filesShot, 255, 255, 255, 3, {
-        x0: filesFront.box.x + 168,
-        y0: filesFront.box.y + 112,
-        x1: filesFront.box.x + 208,
-        y1: filesShot.height - 96,
-      });
-      // Row band in screen coords: the list content starts
-      // LIST_TOP (108) below the window top, padded 8px, with the
-      // ".." row first (36px) and entry j after it — so entry j's
-      // band top is window-top + 152 + 36j. A null row (the probe
-      // found no drag-me.txt text) fails the check loudly instead
-      // of dragging the wrong row.
-      const rowY =
-        dragMeRow === null ? null : filesFront.box.y + 108 + 8 + 36 + dragMeRow * 36;
-      const tile =
-        rowY === null
-          ? null
-          : colorBox(filesShot, 255, 255, 255, 3, {
-              x0: filesFront.box.x + 168,
-              y0: rowY,
-              x1: filesFront.box.x + 208,
-              y1: rowY + 36,
-            });
-      check(
-        "m9: file drag source row found (one document tile in the list)",
-        !!tile && tile.w >= 16 && tile.w <= 28 && tile.h >= 20 && tile.h <= 28,
-        JSON.stringify({ row: dragMeRow, tile }),
-      );
-      if (tile) {
-        const covered = [calcFront.box, filesFront.box]
-          .filter(Boolean)
-          .map((r) => ({ x: r.x, y: r.y, w: r.w, h: 700 }));
-        const target = [
-          [960, 60],
-          [1820, 100],
-          [100, 900],
-          [1820, 900],
-        ].find(
-          ([x, y]) =>
-            !covered.some(
-              (r) =>
-                x >= r.x - 10 &&
-                x <= r.x + r.w + 10 &&
-                y >= r.y - 10 &&
-                y <= r.y + r.h + 10,
-            ),
-        );
-        check(
-          "m9: file drag has a free desktop release point",
-          !!target,
-          JSON.stringify(target),
-        );
-        if (target) {
-          const fromX = tile.x + Math.round(tile.w / 2);
-          const fromY = tile.y + Math.round(tile.h / 2);
-          // Pass b.logPath so the drag press is confirmed delivered
-          // (pressConfirmed, one re-send) — the lost-press family hit
-          // this exact drag twice on the old head.
-          await pointerDrag(
-            b.qmp,
-            filesShot.width,
-            filesShot.height,
-            fromX,
-            fromY,
-            target[0],
-            target[1],
-            12,
-            b.logPath,
-          );
-          await sleep(2000);
-          const dropLine = await waitForLog(
-            b.logPath,
-            /DESKTOP drop moved drag-me\.txt to \/data\/Desktop/,
-            30000,
-          );
-          check("m9: file drag to desktop moves the file (DESKTOP drop log)", !!dropLine);
-          // The source refreshes after the drop (the dragend
-          // refresh): re-screenshot the Files window and prove one
-          // file icon left the list column. A band-scoped "tile
-          // gone" check cannot work here — the rows below the
-          // dragged one shift up a pitch, so slot-state.json's icon
-          // can land in drag-me.txt's old band. Compare the column
-          // instead: drag-me.txt's ~372 white pixels leave while
-          // the ".." arrow (~33) and slot-state.json's icon (~375)
-          // stay, so the column total must drop by at least 250 —
-          // a folder leaving instead would change it by 0.
-          const afterShot = await shot(b.qmp, join(OUT, "m9-shot-drag-after.ppm"));
-          const colAfter = colorBox(afterShot, 255, 255, 255, 3, {
-            x0: filesFront.box.x + 168,
-            y0: filesFront.box.y + 112,
-            x1: filesFront.box.x + 208,
-            y1: afterShot.height - 96,
-          });
-          check(
-            "m9: file drag source refreshes (document tile gone from the list)",
-            !!colAfter && !!colBefore && colAfter.n < colBefore.n - 250,
-            JSON.stringify({ before: colBefore, after: colAfter }),
-          );
-        } else {
-          check(
-            "m9: file drag to desktop moves the file (DESKTOP drop log)",
-            false,
-            "no free release point",
-          );
-        }
-      } else {
-        check("m9: file drag has a free desktop release point", false, "no source tile");
-        check(
-          "m9: file drag to desktop moves the file (DESKTOP drop log)",
-          false,
-          "no source tile",
-        );
-      }
-    } else {
-      check(
-        "m9: file drag source row found (one document tile in the list)",
-        false,
-        "no files window",
-      );
-      check("m9: file drag has a free desktop release point", false, "no files window");
-      check(
-        "m9: file drag to desktop moves the file (DESKTOP drop log)",
-        false,
-        "no files window",
-      );
-    }
-  } else {
-    check(
-      "window: two different apps coexist (dock switches between them)",
-      false,
-      "no files/calc header",
-    );
-  }
-  // Single-instance: Settings focuses on dock click, never relaunches.
+  // Single-instance (S3): Settings focuses on dock click, never
+  // relaunches. The proof is the launch count (no new "APPD
+  // launched settings" line) — the header-found check that used
+  // to gate this is DELETED (no header band on Weston after S2);
+  // the window-focuses-on-dock-click property is asserted in
+  // genesis-check, where the frame band locates the window.
   const settingsLaunch = await appdCmd(b, "LAUNCH settings", /APPD LAUNCH OK settings/);
   check("window: settings launches", !!settingsLaunch);
   await waitForLog(b.logPath, /HOST app running .* settings/, 60000);
   await sleep(3000);
-  const settingsH = await findHeader("settings-a", 107, 114, 128);
-  check("window: settings header found", !!settingsH.box, JSON.stringify(settingsH.box));
-  if (settingsH.box) {
-    const before = countLaunches("settings");
-    const settingsTile = dockTile(settingsH.img, 107, 114, 128);
-    check(
-      "window: settings dock tile found",
-      !!settingsTile,
-      JSON.stringify(settingsTile),
+  const before = countLaunches("settings");
+  const settingsShot = await shot(b.qmp, join(OUT, "m9-shot-win-settings-tile.ppm"));
+  const settingsTile = dockTile(settingsShot, 107, 114, 128);
+  check("window: settings dock tile found", !!settingsTile, JSON.stringify(settingsTile));
+  if (settingsTile) {
+    await pointerClick(
+      b.qmp,
+      settingsShot.width,
+      settingsShot.height,
+      settingsTile.x,
+      settingsTile.y,
+      b.logPath,
     );
-    if (settingsTile) {
-      await pointerClick(
-        b.qmp,
-        settingsH.img.width,
-        settingsH.img.height,
-        settingsTile.x,
-        settingsTile.y,
-        b.logPath,
-      );
-      await sleep(2000);
-      const settingsFront = await findHeader("settings-front", 107, 114, 128);
-      check(
-        "window: dock click on a running single-instance app focuses it",
-        !!settingsFront.box && countLaunches("settings") === before,
-        `header=${JSON.stringify(settingsFront.box)} launches=${countLaunches("settings")} before=${before}`,
-      );
-    } else {
-      check(
-        "window: dock click on a running single-instance app focuses it",
-        false,
-        "no dock tile",
-      );
-    }
-  } else {
-    check("window: settings dock tile found", false, "no header");
+    await sleep(2000);
     check(
-      "window: dock click on a running single-instance app focuses it",
+      "window: dock click on a running single-instance app does not relaunch it",
+      countLaunches("settings") === before,
+      `launches=${countLaunches("settings")} before=${before}`,
+    );
+  } else {
+    check(
+      "window: dock click on a running single-instance app does not relaunch it",
       false,
-      "no header",
+      "no dock tile",
     );
   }
   // Multi-instance dock rule: a dock click on running Files opens a
@@ -2864,29 +2574,10 @@ async function main() {
   await appdCmd(b, "CLOSE files", /APPD CLOSE OK files/);
   await appdCmd(b, "CLOSE settings", /APPD CLOSE OK settings/);
   await sleep(2000);
-  // File drag (gap unit 15): the moved file now has a desktop icon
-  // — the shell re-renders on the app STOPPED event, so the icon
-  // appears without a manual refresh. It is the only icon on the
-  // desktop (the shell ensured /data/Desktop at boot), a 40x48 white
-  // document (Yaru icon, document-violet.png) at the first grid
-  // slot — the icon is centred in the 104px cell at (56,62). The
-  // search region stops above the name text, which is white too.
-  const deskShot = await shot(b.qmp, join(OUT, "m9-shot-drag-desktop.ppm"));
-  const deskIcon = colorBox(deskShot, 255, 255, 255, 12, {
-    x0: 50,
-    y0: 58,
-    x1: 102,
-    y1: 114,
-  });
-  check(
-    "m9: dragged file leaves a desktop icon (40x48 white document)",
-    !!deskIcon &&
-      deskIcon.w >= 36 &&
-      deskIcon.w <= 44 &&
-      deskIcon.h >= 44 &&
-      deskIcon.h <= 52,
-    JSON.stringify(deskIcon),
-  );
+  // (S3) The desktop-icon check that used to run here ("dragged
+  // file leaves a desktop icon") moved to genesis-check §1m with
+  // the file-drag test — it verifies the drag's result, and no
+  // file is dragged in this image any more.
   // Focus settles back onto the Terminal a beat after the close —
   // typing at once lost the first keys. Wait for the refocus before
   // the dock click below.
@@ -2901,6 +2592,11 @@ async function main() {
   // so the dock click below opens the ONLY terminal — the typed
   // command can only run there, which is what proves focus. (The
   // dock lists all installed apps, so the terminal tile stays.)
+  // (S3) The "terminal window found" header gate that used to sit
+  // between the launch and the typing is DELETED (no header band
+  // on Weston after S2); the typed command running is itself the
+  // proof of focus, and the old terminal is closed above, so only
+  // the new window can produce the EXEC line.
   await appdCmd(b, "CLOSE calculator", /APPD CLOSE OK calculator/);
   await appdCmd(b, "CLOSE terminal", /APPD CLOSE OK terminal/);
   await sleep(2000);
@@ -2930,48 +2626,21 @@ async function main() {
       `launches=${countLaunches("terminal")} before=${termLaunchesBefore}`,
     );
     await sleep(2000);
-    const termH = await findHeader("term-a", 17, 24, 39, 8);
-    check("window: terminal window found", !!termH.box, JSON.stringify(termH.box));
-    if (termH.box) {
-      // `sevyn echo` is not a subcommand (exit 1) — the old check
-      // failed even though typing reached a terminal. Use a real
-      // command; the old terminal is closed above, so only the new
-      // window can produce this EXEC line.
-      const focusOk = await termCmd(b, "update status", 60000);
-      check(
-        "window: new terminal window takes keyboard focus (typed command runs)",
-        !!focusOk,
-      );
-      // Post-drag capture (file drag, gap unit 15): the moved
-      // file's fate in names, not pixels. `files list` prints into
-      // this Terminal (never to the serial log), so screenshot it:
-      // /data must no longer hold drag-me.txt and /data/Desktop
-      // must hold it. This settles the open question from the
-      // d34c593c run, where a folder row left /data with no DESKTOP
-      // drop log line. Runs here because focus is proven above —
-      // this is the first terminal after the drag that is known to
-      // take typed commands. A capture, not a check: it never fails
-      // the run.
-      if (focusOk) {
-        await termCmd(b, "files list /data", 60000);
-        await termCmd(b, "files list /data/Desktop", 60000);
-        await sleep(2000);
-        await shot(b.qmp, join(OUT, "m9-shot-drag-listing.ppm"));
-      }
-    } else {
-      check(
-        "window: new terminal window takes keyboard focus (typed command runs)",
-        false,
-        "no terminal window",
-      );
-    }
+    // `sevyn echo` is not a subcommand (exit 1) — the old check
+    // failed even though typing reached a terminal. Use a real
+    // command; the old terminal is closed above, so only the new
+    // window can produce this EXEC line.
+    const focusOk = await termCmd(b, "update status", 60000);
+    check(
+      "window: new terminal window takes keyboard focus (typed command runs)",
+      !!focusOk,
+    );
   } else {
     check(
       "window: dock click on the running terminal opens a new window",
       false,
       "no dock tile",
     );
-    check("window: terminal window found", false, "no dock tile");
     check(
       "window: new terminal window takes keyboard focus (typed command runs)",
       false,

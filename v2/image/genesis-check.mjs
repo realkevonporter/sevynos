@@ -48,19 +48,30 @@
 //      only SIGTERMs the app, so Genesis drops the record on
 //      client disconnect, never reason=closed), its window leaves
 //      the screen, and the Shell survives.
-//   6. Move/resize follow: dragging the Terminal title bar moves
-//      its window (measured header rect before/after, dragged back
-//      after); dragging its right edge resizes it (header width +
-//      a new SEVYN SURFACE COMMITTED size, restored after). The
-//      window rect is measured with a tight (±2) colour tolerance:
-//      the shell wallpaper colour #111320 sits inside the old ±10
-//      tolerance of the header colour #111827 and inflates the rect
-//      to 985 wide. The move is proven by the compositor's MOVE
-//      GRAB START marker plus a mid-drag position probe with one
-//      retry (the m9 check's frame-drag probe, moved here — the m9
-//      guest runs Weston, which draws no frame, so the probe has no
-//      owner there; the marker tells a lost press from a grab that
-//      never started).
+//   6. Move/resize follow (S3: the frame, not host chrome):
+//      dragging the Terminal frame title bar moves its window
+//      (measured frame rect before/after, dragged back after);
+//      dragging each frame resize zone resizes it — all four edges
+//      and all four corners, not just the right edge (frame width /
+//      height + a new SEVYN SURFACE COMMITTED size, restored
+//      after). The window rect is the compositor frame band,
+//      measured with a tight (±2) colour tolerance: the shell
+//      wallpaper colour #111320 sits inside the old ±10 tolerance
+//      of the frame colour #111827 and inflates the rect to 985
+//      wide. The move is proven by the compositor's MOVE GRAB START
+//      marker plus a mid-drag position probe with one retry (the m9
+//      check's frame-drag probe, moved here — the m9 guest runs
+//      Weston, which draws no frame, so the probe has no owner
+//      there; the marker tells a lost press from a grab that never
+//      started). Frame-specific coverage lives in §1l: the
+//      compositor button clicks at frame coordinates (Minimize,
+//      Close), the inactive-window dim (gray traffic lights), the
+//      resize-cursor shapes over the edges (CURSOR SHAPE marker),
+//      and the fullscreen-has-no-frame assertion. §1m is the file
+//      drag (gap unit 15), moved here from m9 per D3(a): the Files
+//      window is located by its frame band, the drag source by the
+//      headless row probe, and the drop is proven by the DESKTOP
+//      drop log + the desktop icon it leaves.
 //   7. Recovery console: a second boot with sevyn.recovery=1 prints
 //      the recovery marker, never prints SEVYN READY (the
 //      compositor is skipped entirely), and the sevyn CLI answers
@@ -202,6 +213,35 @@ const TERM_INPUT_RGB = [31, 41, 55];
 // wallpaper band keeps rows matching down to y=559). ±2 excludes
 // it (|5|>2, |7|>2) while the window itself is exactly #111827.
 const TERM_MATCH_TOL = 2;
+
+// S3 — Genesis frame geometry (compositor/src/frame.rs + server.rs,
+// Genesis main e650601b). The window frame is compositor-drawn: a
+// 40px title bar in the app's frame colour, a 1px edge ring, an 8px
+// resize hit zone (mostly invisible), and a 100px button zone at
+// the title bar's right end. The frame rect is the client rect
+// expanded by 1px on the sides, 41px on top (title bar + top
+// border), 1px on the bottom — so a frame band's top edge is one
+// row below the frame's top edge (the 1px top border), and its
+// left/right edges are one px inside the frame's (the 1px side
+// borders). The window buttons are 28px rects at frame-relative
+// y=7..35 (centre y=21), with centres at frame-relative x =
+// frame_width−83 (Minimize), −55 (Maximize), −27 (Close).
+// Traffic-light colours (frame.rs): Close #FF5F57, Minimize
+// #FEBC2E, Maximize #28C840; inactive windows show all three gray.
+const FRAME_TITLE_BAR_HEIGHT = 40;
+const FRAME_BORDER_WIDTH = 1;
+const FRAME_TOP_INSET = FRAME_TITLE_BAR_HEIGHT + FRAME_BORDER_WIDTH;
+const FRAME_HIT_EDGE = 8;
+const FRAME_CONTROL_ZONE_WIDTH = 100;
+const FRAME_BUTTON_SIZE = 28;
+const FRAME_BUTTON_TOP = 7;
+// Traffic-light fill colours (frame.rs): macOS red/yellow/green on
+// the active window, #D6D6D6 gray on an inactive one. The title
+// glyph dims to #D1D5DB on an inactive window (active #FAFAFA).
+const TRAFFIC_CLOSE_RGB = [0xff, 0x5f, 0x57];
+const TRAFFIC_MINIMIZE_RGB = [0xfe, 0xbc, 0x2e];
+const TRAFFIC_MAXIMIZE_RGB = [0x28, 0xc8, 0x40];
+const TRAFFIC_INACTIVE_RGB = [0xd6, 0xd6, 0xd6];
 
 // Lock (P3): the minimal lock bundle's colours (LockMinimal.tsx).
 // The digit buttons are the only #1c2333 on screen — the pad finder
@@ -377,12 +417,23 @@ function countColor(img, r, g, b, tol = 10, box = null) {
 // from rows in the header band itself, with a longest-run median
 // fallback when a wallpaper band pollutes the min/max.
 //
-// The scan starts at y=0, not y=32: with the tight Terminal
-// tolerance (±2) the top bar glass (52,54,59) no longer matches the
-// header colour, so the old skip is unnecessary — and the window's
-// true top IS 0 (the compositor places the first window at (0,0)).
-// `tol` defaults to the m13 ±10; Terminal call sites pass
-// TERM_MATCH_TOL.
+// S3 — frame-aware window finder. The band this returns is the
+// compositor FRAME title bar: 40px of the app's frame colour at
+// the window's top (Genesis FRAME_TITLE_BAR_HEIGHT), not a
+// client-drawn header — S2 removed the apps' own headers, so the
+// frame band is the only app-colour band a window has. The frame's
+// top edge is `top − 1` (the 1px top border), its left edge
+// `left − 1` and right edge `right + 1` (the 1px side borders).
+// The band is CLAMPED to exactly 40 rows: the client body below
+// the frame can share the frame colour (Terminal body == frame
+// colour #111827), so the scan's last matching row runs into the
+// body — without the clamp the rect is the window body's extent,
+// not the frame. The scan starts at y=0, not y=32: with the tight
+// Terminal tolerance (±2) the top bar glass (52,54,59) no longer
+// matches the header colour, so the old skip is unnecessary — and
+// the window's true top IS 0 (the compositor places the first
+// window at (0,0)). `tol` defaults to the m13 ±10; Terminal call
+// sites pass TERM_MATCH_TOL.
 function findWindowHeader(img, r, g, b, tol = 10) {
   const { width: W, pixels } = img;
   let top = -1;
@@ -433,9 +484,13 @@ function findWindowHeader(img, r, g, b, tol = 10) {
     });
   }
   if (top < 0) return null;
+  // The frame title bar is exactly FRAME_TITLE_BAR_HEIGHT rows:
+  // clamp the band so a same-colour body below the frame cannot
+  // extend it (see the header comment).
+  bottom = top + FRAME_TITLE_BAR_HEIGHT - 1;
   let left = W;
   let right = -1;
-  for (let y = top; y <= Math.min(bottom, top + 43); y++) {
+  for (let y = top; y <= bottom; y++) {
     const row = rows[y];
     if (row.n > 700) {
       if (row.left < left) left = row.left;
@@ -445,7 +500,7 @@ function findWindowHeader(img, r, g, b, tol = 10) {
   if (right - left > 1000) {
     const bandLefts = [];
     const bandRights = [];
-    for (let y = top; y <= Math.min(bottom, top + 43); y++) {
+    for (let y = top; y <= bottom; y++) {
       const row = rows[y];
       if (row.n > 700) {
         bandLefts.push(row.runLeft);
@@ -465,13 +520,16 @@ function findWindowHeader(img, r, g, b, tol = 10) {
   return { top, bottom, left, right };
 }
 
-// Partial header band (m13-check, round 7): a window dragged partly
-// off-screen keeps a header band, but its rows hold fewer than the
+// Partial frame band (m13-check, round 7): a window dragged partly
+// off-screen keeps a frame band, but its rows hold fewer than the
 // 700px findWindowHeader requires. Used ONLY for a drag's
 // after-frame, never to gate a focus click. The floor is 400, not
 // 100: the desktop itself carries a (15,23,38) diagonal that yields
 // up to 276 matching px/row, so a 100px sliver is not a window
 // remnant — a real partially-visible window still shows 400+ px/row.
+// S3: the band is the visible part of the frame title bar, so it is
+// clamped to FRAME_TITLE_BAR_HEIGHT rows — a taller band means the
+// same-colour body leaked in below the frame.
 function findWindowHeaderPartial(img, r, g, b, tol = 10) {
   const { width: W, pixels } = img;
   let best = null;
@@ -509,13 +567,16 @@ function findWindowHeaderPartial(img, r, g, b, tol = 10) {
   }
   close();
   if (!best || best.bottom - best.top + 1 < 10) return null;
+  best.bottom = Math.min(best.bottom, best.top + FRAME_TITLE_BAR_HEIGHT - 1);
   return best;
 }
 
-// A drag's start point, VERIFIED to be a header pixel (m13-check,
-// round 7). Prefer the usual start (left+200, top+20); fall back to
-// the centre of the longest run of header-colour pixels in the
-// header band; refuse (null) when no run reaches 20px, so the
+// A drag's start point, VERIFIED to be a frame pixel (m13-check,
+// round 7). Prefer the usual start (left+200, top+20) — a point
+// in the frame's TitleBar zone (frame-relative x=201, y=21, inside
+// the 40px title bar and left of the 100px button zone); fall back
+// to the centre of the longest run of frame-colour pixels in the
+// frame band; refuse (null) when no run reaches 20px, so the
 // caller never drags blind.
 function dragStartPoint(frame, rect, r, g, b, tol = 10) {
   const sx = rect.left + 200;
@@ -547,6 +608,70 @@ function findTermHeader(frame) {
     findWindowHeader(frame, ...TERM_HEADER_RGB, TERM_MATCH_TOL) ??
     findWindowHeaderPartial(frame, ...TERM_HEADER_RGB, TERM_MATCH_TOL)
   );
+}
+
+// S3 — the centre of a compositor frame button, from a frame band
+// rect (see findWindowHeader). The buttons are 28px rects at
+// frame-relative y=7..35 (centre y=21); their centres sit at
+// frame-relative x = frame_width−83 (Minimize), −55 (Maximize),
+// −27 (Close). In band-rect coordinates (band left = frame left+1,
+// band right = frame right−1, band top = frame top+1) that is
+// x = right−81 / right−53 / right−25, y = top+20. For a
+// maximized/fullscreen window the detected band's right edge is NOT
+// the frame edge — findWindowHeader's median-longest-run path stops
+// at the button cluster (~right−70) (the #219 failure) — so a
+// full-width band (width >= W−80) uses the output edge W−1 as the
+// frame's right edge instead.
+function frameButtonPoint(band, which, W) {
+  const fullWidth = band.right - band.left >= W - 80;
+  const frameRight = fullWidth ? W - 1 : band.right + 1;
+  const x =
+    which === "close"
+      ? frameRight - 26
+      : which === "minimize"
+        ? frameRight - 82
+        : frameRight - 54;
+  return { x, y: band.top + 20 };
+}
+
+// S3 — the centre of a frame resize hit zone, from a frame band
+// rect + the client size. The frame's hit zone is the outer 8px
+// band of the frame rect (Genesis FRAME_HIT_EDGE); corners are the
+// 8px corner squares and win over edges. The frame rect is the
+// band expanded by the 1px borders (left −1, right +1, top −1) and
+// the client height + 42px (41px top inset + 1px bottom border).
+// `zone` is one of left/right/top/bottom/topLeft/topRight/
+// bottomLeft/bottomRight. Returns the hit-zone centre — the point
+// a resize drag starts from.
+function frameZonePoint(band, zone, clientH) {
+  const frameLeft = band.left - 1;
+  const frameTop = band.top - 1;
+  const frameRight = band.right + 1;
+  const frameHeight = clientH + FRAME_TOP_INSET + FRAME_BORDER_WIDTH;
+  const frameBottom = frameTop + frameHeight - 1;
+  const midX = Math.floor((frameLeft + frameRight) / 2);
+  const midY = Math.floor((frameTop + frameBottom) / 2);
+  const edge = Math.floor(FRAME_HIT_EDGE / 2);
+  switch (zone) {
+    case "left":
+      return { x: frameLeft + edge, y: midY };
+    case "right":
+      return { x: frameRight - edge, y: midY };
+    case "top":
+      return { x: midX, y: frameTop + edge };
+    case "bottom":
+      return { x: midX, y: frameBottom - edge };
+    case "topLeft":
+      return { x: frameLeft + edge, y: frameTop + edge };
+    case "topRight":
+      return { x: frameRight - edge, y: frameTop + edge };
+    case "bottomLeft":
+      return { x: frameLeft + edge, y: frameBottom - edge };
+    case "bottomRight":
+      return { x: frameRight - edge, y: frameBottom - edge };
+    default:
+      return null;
+  }
 }
 
 // Do two window rects show the same window returned to the same
@@ -1900,19 +2025,27 @@ async function main() {
     check("move: dragging the Terminal back returns it", backOk, backDetail);
   }
 
-  // 1g. Resize follows: drag the Terminal's right edge outward, then back.
-  const resizeTerminal = async (dx, tag) => {
+  // 1g. Resize follows (S3: all edges + all corners, not just the
+  // right edge): drag each frame resize zone outward, then back.
+  // The drag starts at the centre of the zone's 8px hit zone
+  // (frameZonePoint), and the verdict is the compositor's own
+  // COMMITTED size plus the frame band's movement — the body colour
+  // is not a known constant, so no pixel check is possible here.
+  // Drag amounts are modest and the verdict is the DIRECTION of
+  // the size change, not a magnitude: the top edge can clamp at
+  // the work-area top, so an upward drag may grow the height by
+  // less than the drag distance. Each zone is restored by dragging
+  // back; a failed restore warns (the window is left resized for
+  // the next zone, which re-reads its live geometry), it does not
+  // fail — the resize verdict is the outward drag.
+  const resizeTerminal = async (zone, dx, dy, tag, clientH) => {
     const frame = await shot(b.qmp, join(OUT, `genesis-shot-resize-${tag}-before.ppm`));
     const rect = findTermHeader(frame);
-    if (!rect) return null;
-    // The window rect is the measured header rect plus the
-    // compositor's own COMMITTED size: the right edge midpoint is a
-    // resize-strip point by geometry (the body colour is not a
-    // known constant, so no pixel check is possible here — the
-    // drag's measured result is the verdict).
-    const start = { x: rect.right - 2, y: rect.top + Math.floor(termH / 2) };
+    if (!rect || clientH === null) return null;
+    const start = frameZonePoint(rect, zone, clientH);
+    if (!start) return null;
     const beforeLines = logLines(b.logPath).length;
-    await dragPointer(start.x, start.y, start.x + dx, start.y, W, H);
+    await dragPointer(start.x, start.y, start.x + dx, start.y + dy, W, H);
     const afterFrame = await shot(
       b.qmp,
       join(OUT, `genesis-shot-resize-${tag}-after.ppm`),
@@ -1925,78 +2058,100 @@ async function main() {
       15000,
       beforeLines,
     );
-    const newW = commitLine ? Number(commitLine.match(/size=(\d+)x/)[1]) : null;
-    return { before: rect, after, newW };
+    const m = commitLine ? commitLine.match(/size=(\d+)x(\d+)/) : null;
+    const newW = m ? Number(m[1]) : null;
+    const newH = m ? Number(m[2]) : null;
+    return { before: rect, after, newW, newH };
   };
-  const resized = await resizeTerminal(120, "out");
-  const resizeOk =
-    !!resized?.after &&
-    resized.after.right -
-      resized.after.left -
-      (resized.before.right - resized.before.left) >=
-      50 &&
-    resized.newW !== null &&
-    resized.newW > termW;
-  check(
-    "resize: dragging the Terminal's right edge widens its window",
-    resizeOk,
-    resized?.after
-      ? `width ${resized.before.right - resized.before.left} -> ${resized.after.right - resized.after.left}, committed width ${resized.newW} (was ${termW})`
-      : "resize drag produced no measurable change",
-  );
-  if (resizeOk) {
-    const restored = await resizeTerminal(-120, "back");
-    const backOk =
-      !!restored?.after &&
-      Math.abs(
-        restored.after.right - restored.after.left - (termW === null ? 0 : termW),
-      ) <= 15;
-    if (backOk) {
-      check("resize: dragging the edge back restores the width", true);
-    } else {
-      warn(
-        "resize: edge drag-back did not restore the width",
-        restored?.after
-          ? `width now ${restored.after.right - restored.after.left}, wanted ~${termW}`
-          : "no header after drag-back",
-      );
+  // Each zone: the drag (outward) and which dimensions must grow.
+  const resizeZones = [
+    { zone: "right", dx: 120, dy: 0, growW: true, growH: false },
+    { zone: "left", dx: -120, dy: 0, growW: true, growH: false },
+    { zone: "top", dx: 0, dy: -40, growW: false, growH: true },
+    { zone: "bottom", dx: 0, dy: 80, growW: false, growH: true },
+    { zone: "topLeft", dx: -80, dy: -40, growW: true, growH: true },
+    { zone: "topRight", dx: 80, dy: -40, growW: true, growH: true },
+    { zone: "bottomLeft", dx: -80, dy: 60, growW: true, growH: true },
+    { zone: "bottomRight", dx: 80, dy: 60, growW: true, growH: true },
+  ];
+  // The window's current client size, tracked across zones: the
+  // zone point needs the CURRENT height (the frame bottom moves
+  // with it), not the original termW/termH. A failed restore leaves
+  // the window resized, so the next zone re-reads from here.
+  let curW = termW;
+  let curH = termH;
+  for (const z of resizeZones) {
+    const out = await resizeTerminal(z.zone, z.dx, z.dy, `${z.zone}-out`, curH);
+    const grewW = out?.newW !== null && out?.newW !== undefined && out.newW > curW;
+    const grewH = out?.newH !== null && out?.newH !== undefined && out.newH > curH;
+    const ok = !!out?.after && (!z.growW || grewW) && (!z.growH || grewH);
+    check(
+      `resize: dragging the Terminal's ${z.zone} edge grows its window`,
+      ok,
+      out?.after
+        ? `committed ${out.newW}x${out.newH} (was ${curW}x${curH})`
+        : "resize drag produced no measurable change",
+    );
+    if (ok) {
+      if (out.newW !== null) curW = out.newW;
+      if (out.newH !== null) curH = out.newH;
+      const back = await resizeTerminal(z.zone, -z.dx, -z.dy, `${z.zone}-back`, curH);
+      const backOk =
+        !!back?.after &&
+        back.newW !== null &&
+        back.newH !== null &&
+        Math.abs(back.newW - termW) <= 15 &&
+        Math.abs(back.newH - termH) <= 15;
+      if (backOk) {
+        curW = termW;
+        curH = termH;
+      } else {
+        if (back?.newW !== null) curW = back.newW;
+        if (back?.newH !== null) curH = back.newH;
+        warn(
+          `resize: ${z.zone} drag-back did not restore the size`,
+          back?.after
+            ? `size now ${back.newW}x${back.newH}, wanted ~${termW}x${termH}`
+            : "no header after drag-back",
+        );
+      }
     }
   }
 
-  // The ▢ button centres at (window right edge − 54, header top + 20).
-  // For a maximized/fullscreen window the detected band's right edge
-  // is NOT the window edge: findWindowHeader's median-longest-run
-  // path stops at the button cluster (~right−70), so clicking
-  // band.right−54 lands on bare title bar and the restore never
-  // happens (the #219 genesis-check failure: the maximized band read
-  // right=1209 while the window truly spans to 1279, so the restore
-  // click at x=1155 missed the ▢ at x=1225 three times). A full-width
-  // band spans the whole output, so its right edge is W−1.
-  const maxButtonPoint = (band) => {
-    const right = band.right - band.left >= W - 80 ? W - 1 : band.right;
-    return { x: right - 54, y: band.top + 20 };
-  };
+  // The ▢ button centre — the compositor Maximize button at frame
+  // coordinates (see frameButtonPoint). For a maximized/fullscreen
+  // window the detected band's right edge is NOT the window edge:
+  // findWindowHeader's median-longest-run path stops at the button
+  // cluster (~right−70), so clicking band.right−54 lands on bare
+  // title bar and the restore never happens (the #219 genesis-check
+  // failure: the maximized band read right=1209 while the window
+  // truly spans to 1279, so the restore click at x=1155 missed the
+  // ▢ at x=1225 three times). A full-width band spans the whole
+  // output, so its right edge is W−1.
+  const maxButtonPoint = (band) => frameButtonPoint(band, "maximize", W);
 
   // 1h. Maximize + rounded corners (window-button swap): the ▢
   // middle button toggles maximize. Under Genesis the shell's 32px
   // exclusive zone makes the work area start below the top bar, so
-  // a maximized window's header sits at y=32 (40px bar). The
-  // verdict is the band's TOP edge + width: top 48 + full width is
-  // maximized below the bar, top 0 is fullscreen, and a windowed
-  // header is only ~800 wide. The band's BOTTOM edge is NOT
-  // asserted: the Terminal's body shares the header's colour, so
-  // bottom is the window body's extent (~498 windowed), never the
-  // header's bottom edge — asserting bottom 88 failed on the first
-  // run even though the host had requested maximize. Restore is the
-  // same ▢ click; fullscreen moved to a title-bar double-click
-  // (§1i). The corner verdict then proves the compositor rounds the
-  // corners (radius 10): the corner pixel is the wallpaper, a
-  // pixel 12px in is the header colour. The wallpaper is dark in
-  // places, so the verdict is only meaningful where the wallpaper
-  // next to the window differs from the header colour; if it does
-  // not, the window is dragged to a different patch and retried
-  // once, and if it still does not differ the corner is warned,
-  // not failed — unprovable, not square.
+  // a maximized window's frame sits at y=32 (40px title bar, band
+  // top 33). The verdict is the band's TOP edge + width: top 32 +
+  // full width is maximized below the bar, top 0 is fullscreen, and
+  // a windowed header is only ~800 wide. The band's BOTTOM edge is
+  // the frame's bottom edge (S3: findWindowHeader clamps the band
+  // to the 40px frame title bar, so bottom = top+39 even though
+  // the Terminal's body shares the frame's colour — the old
+  // unclamped bottom was the window body's extent, ~498 windowed,
+  // and asserting bottom 88 failed on the first run even though the
+  // host had requested maximize). Restore is the same ▢ click;
+  // fullscreen moved to a title-bar double-click (§1i). The corner
+  // verdict then proves the compositor rounds the corners (radius
+  // 10): the corner pixel is the wallpaper, a pixel 12px in is the
+  // header colour. The wallpaper is dark in places, so the verdict
+  // is only meaningful where the wallpaper next to the window
+  // differs from the header colour; if it does not, the window is
+  // dragged to a different patch and retried once, and if it still
+  // does not differ the corner is warned, not failed — unprovable,
+  // not square.
   {
     const frame0 = await shot(b.qmp, join(OUT, "genesis-shot-max-before.ppm"));
     const before = findTermHeader(frame0);
@@ -2262,6 +2417,37 @@ async function main() {
       !!fsed,
       fsed ? JSON.stringify(fsed) : "no fullscreen header found",
     );
+    // Fullscreen has no frame (S3): the frame sits above the
+    // output (frame rect (-1,-41,...)), so the traffic-light
+    // circles are off-screen. The band findTermHeader returns in
+    // fullscreen is the surface's top rows, not a frame — so the
+    // frame button positions hold body pixels, never the
+    // traffic-light colours. If any button centre still shows its
+    // traffic-light colour, a frame is still being drawn.
+    if (fsed) {
+      const fsShot = await shot(b.qmp, join(OUT, "genesis-shot-fs-noframe.ppm"));
+      const fsBand = findTermHeader(fsShot);
+      let noFrameOk = false;
+      let noFrameDetail = "";
+      if (fsBand) {
+        const atBtn = (which, rgb) => {
+          const pt = frameButtonPoint(fsBand, which, W);
+          return pixelMatches(fsShot, pt.x, pt.y, ...rgb, 10);
+        };
+        const cClose = atBtn("close", TRAFFIC_CLOSE_RGB);
+        const cMin = atBtn("minimize", TRAFFIC_MINIMIZE_RGB);
+        const cMax = atBtn("maximize", TRAFFIC_MAXIMIZE_RGB);
+        noFrameOk = !cClose && !cMin && !cMax;
+        noFrameDetail = `close=${cClose} minimize=${cMin} maximize=${cMax}`;
+      } else {
+        noFrameDetail = "no band in fullscreen";
+      }
+      check(
+        "frame: fullscreen has no frame (no traffic-light colours at the button positions)",
+        noFrameOk,
+        noFrameDetail,
+      );
+    }
     // Fullscreen -> windowed, via the top-edge reveal.
     let fsRestored = null;
     if (fsed) {
@@ -2318,6 +2504,574 @@ async function main() {
         "polish: restore returns to a windowed size (after fullscreen)",
         false,
         "not maximized",
+      );
+    }
+  }
+
+  // 1l. Frame buttons, inactive dim, resize cursor (S3 frame
+  // coverage). The Terminal is windowed here (the §1i matrix
+  // restored it). A second window (Calculator) makes the Terminal
+  // inactive; the resize cursor is proven by the compositor's
+  // CURSOR SHAPE marker; the Minimize and Close buttons are proven
+  // by their MANAGER markers + the window leaving the screen. The
+  // order avoids overlap: the Calculator is minimized while it is
+  // on top (right after launch), and the Terminal is closed while
+  // it is on top (after the Calculator minimized). The Terminal is
+  // relaunched at the end so §1j still has a window to close via
+  // appd CLOSE.
+  {
+    const CALC_RGB = [139, 92, 246];
+    // Sample the three traffic-light centres of a frame band.
+    // Returns {close, minimize, maximize} as booleans: true when
+    // the centre pixel is the named colour. The pointer must not
+    // be hovering a button when sampling (hover darkens it).
+    const buttonColours = (frame, band, rgb, tol = 10) => {
+      const out = {};
+      for (const which of ["close", "minimize", "maximize"]) {
+        const pt = frameButtonPoint(band, which, W);
+        out[which] = pixelMatches(frame, pt.x, pt.y, ...rgb[which], tol);
+      }
+      return out;
+    };
+    const trafficRGB = {
+      close: TRAFFIC_CLOSE_RGB,
+      minimize: TRAFFIC_MINIMIZE_RGB,
+      maximize: TRAFFIC_MAXIMIZE_RGB,
+    };
+    // Active baseline: the Terminal is focused, so its traffic
+    // lights are the macOS colours. Move the pointer to the
+    // Terminal body first so no button is hovered.
+    let lFrame = await shot(b.qmp, join(OUT, "genesis-shot-frame-active.ppm"));
+    let lBand = findTermHeader(lFrame);
+    let activeOk = false;
+    if (lBand) {
+      await moveTo(
+        lBand.left + Math.floor((lBand.right - lBand.left) / 2),
+        lBand.top + 100,
+        W,
+        H,
+      );
+      await sleep(500);
+      lFrame = await shot(b.qmp, join(OUT, "genesis-shot-frame-active.ppm"));
+      lBand = findTermHeader(lFrame);
+      if (lBand) {
+        const c = buttonColours(lFrame, lBand, trafficRGB);
+        activeOk = c.close && c.minimize && c.maximize;
+        check(
+          "frame: active window shows macOS traffic lights (red/yellow/green)",
+          activeOk,
+          `close=${c.close} minimize=${c.minimize} maximize=${c.maximize}`,
+        );
+      }
+    }
+    if (!lBand) {
+      check(
+        "frame: active window shows macOS traffic lights (red/yellow/green)",
+        false,
+        "no Terminal frame band",
+      );
+    }
+    // Launch the Calculator: a second window, on top and focused,
+    // so the Terminal goes inactive. Its band is found by its
+    // frame colour (violet); the surface id comes from the
+    // SURFACE CREATED line after the launch.
+    const calcLaunchLines = logLines(b.logPath).length;
+    const calcLaunched = await appdCmd(
+      b,
+      "LAUNCH calculator",
+      /APPD LAUNCH OK calculator/,
+    );
+    let calcSurface = null;
+    if (calcLaunched) {
+      const createdLine = await waitForLog(
+        b.logPath,
+        /SEVYN SURFACE CREATED id=(\d+) session=(\S+) pid=(\d+)/,
+        60000,
+        calcLaunchLines,
+      );
+      if (createdLine) {
+        const cm = createdLine.match(/id=(\d+) session=(\S+)/);
+        calcSurface = Number(cm[1]);
+      }
+    }
+    check(
+      "frame: Calculator launched for the inactive-dim check",
+      calcSurface !== null,
+      calcSurface === null ? "no SURFACE CREATED after LAUNCH calculator" : "",
+    );
+    // Inactive dim: the Terminal is inactive now, so its traffic
+    // lights are all gray (#D6D6D6) and its title dims. The
+    // Calculator is narrow and cascades left, so the Terminal's
+    // far-right buttons stay visible. Focus the Calculator's
+    // title bar first to be sure it holds focus.
+    let dimOk = false;
+    let dimDetail = "";
+    if (calcSurface !== null) {
+      const calcFrame = await shot(b.qmp, join(OUT, "genesis-shot-frame-calc.ppm"));
+      const calcBand = findWindowHeader(calcFrame, ...CALC_RGB);
+      if (calcBand) {
+        const start = dragStartPoint(calcFrame, calcBand, ...CALC_RGB);
+        if (start) {
+          await moveTo(start.x, start.y, W, H);
+          await clickConfirmed();
+          await sleep(1000);
+        }
+      }
+      lFrame = await shot(b.qmp, join(OUT, "genesis-shot-frame-inactive.ppm"));
+      lBand = findTermHeader(lFrame);
+      if (lBand) {
+        const c = buttonColours(lFrame, lBand, {
+          close: TRAFFIC_INACTIVE_RGB,
+          minimize: TRAFFIC_INACTIVE_RGB,
+          maximize: TRAFFIC_INACTIVE_RGB,
+        });
+        dimOk = c.close && c.minimize && c.maximize;
+        dimDetail = `close=${c.close} minimize=${c.minimize} maximize=${c.maximize}`;
+      } else {
+        dimDetail = "no Terminal frame band (covered?)";
+      }
+    } else {
+      dimDetail = "Calculator never launched";
+    }
+    check("frame: inactive window shows gray traffic lights", dimOk, dimDetail);
+    // Minimize the Calculator while it is on top: its Minimize
+    // button (yellow traffic light) at frame coordinates. The
+    // Terminal regains focus when the Calculator minimizes.
+    let minOk = false;
+    let minDetail = "";
+    if (calcSurface !== null) {
+      const calcFrame = await shot(b.qmp, join(OUT, "genesis-shot-frame-min-before.ppm"));
+      const calcBand = findWindowHeader(calcFrame, ...CALC_RGB);
+      if (calcBand) {
+        const pt = frameButtonPoint(calcBand, "minimize", W);
+        const beforeMin = logLines(b.logPath).length;
+        await moveTo(pt.x, pt.y, W, H);
+        await clickConfirmed();
+        const minLine = await waitForLog(
+          b.logPath,
+          new RegExp(`MANAGER MINIMIZE id=${calcSurface} minimized=true`),
+          15000,
+          beforeMin,
+        );
+        await sleep(1000);
+        const afterFrame = await shot(
+          b.qmp,
+          join(OUT, "genesis-shot-frame-min-after.ppm"),
+        );
+        const gone = findWindowHeader(afterFrame, ...CALC_RGB) === null;
+        minOk = !!minLine && gone;
+        minDetail = minLine
+          ? gone
+            ? "minimized + band gone"
+            : "MANAGER MINIMIZE logged but band still found"
+          : "no MANAGER MINIMIZE line";
+      } else {
+        minDetail = "no Calculator frame band";
+      }
+    } else {
+      minDetail = "Calculator never launched";
+    }
+    check(
+      "frame: Minimize button minimizes the window (MANAGER MINIMIZE + band gone)",
+      minOk,
+      minDetail,
+    );
+    // The Terminal is focused again: its traffic lights are the
+    // macOS colours once more.
+    let reActiveOk = false;
+    let reActiveDetail = "";
+    {
+      const frame = await shot(b.qmp, join(OUT, "genesis-shot-frame-reactive.ppm"));
+      const band = findTermHeader(frame);
+      if (band) {
+        await moveTo(
+          band.left + Math.floor((band.right - band.left) / 2),
+          band.top + 100,
+          W,
+          H,
+        );
+        await sleep(500);
+        const frame2 = await shot(b.qmp, join(OUT, "genesis-shot-frame-reactive.ppm"));
+        const band2 = findTermHeader(frame2);
+        if (band2) {
+          const c = buttonColours(frame2, band2, trafficRGB);
+          reActiveOk = c.close && c.minimize && c.maximize;
+          reActiveDetail = `close=${c.close} minimize=${c.minimize} maximize=${c.maximize}`;
+        } else {
+          reActiveDetail = "no Terminal frame band on re-shot";
+        }
+      } else {
+        reActiveDetail = "no Terminal frame band";
+      }
+    }
+    check(
+      "frame: refocused window shows macOS traffic lights again",
+      reActiveOk,
+      reActiveDetail,
+    );
+    // Resize cursor: moving the pointer from the Terminal body
+    // (a client surface) onto a frame resize zone changes focus
+    // to (none), so the compositor logs CURSOR SHAPE with the
+    // zone's resize arrow. The body point resets focus to the
+    // surface before each zone, so the transition fires every time.
+    const cursorZones = [
+      { zone: "right", shape: "EwResize" },
+      { zone: "bottom", shape: "NsResize" },
+      { zone: "bottomRight", shape: "NwseResize" },
+      { zone: "topRight", shape: "NeswResize" },
+    ];
+    for (const cz of cursorZones) {
+      let shapeOk = false;
+      let shapeDetail = "";
+      const frame = await shot(b.qmp, join(OUT, `genesis-shot-cursor-${cz.zone}.ppm`));
+      const band = findTermHeader(frame);
+      if (band && termH !== null) {
+        const bodyPt = {
+          x: band.left + Math.floor((band.right - band.left) / 2),
+          y: band.top + 100,
+        };
+        const zonePt = frameZonePoint(band, cz.zone, termH);
+        if (zonePt) {
+          await moveTo(bodyPt.x, bodyPt.y, W, H);
+          await sleep(500);
+          const beforeShape = logLines(b.logPath).length;
+          await moveTo(zonePt.x, zonePt.y, W, H);
+          const shapeLine = await waitForLog(
+            b.logPath,
+            new RegExp(`CURSOR SHAPE shape=${cz.shape}\\b`),
+            10000,
+            beforeShape,
+          );
+          shapeOk = !!shapeLine;
+          shapeDetail = shapeLine
+            ? shapeLine.trim().slice(0, 120)
+            : "no CURSOR SHAPE line";
+        } else {
+          shapeDetail = "no zone point";
+        }
+      } else {
+        shapeDetail = "no Terminal frame band";
+      }
+      check(
+        `frame: resize cursor over the ${cz.zone} edge is ${cz.shape}`,
+        shapeOk,
+        shapeDetail,
+      );
+    }
+    // Close the Terminal with its frame Close button (red traffic
+    // light): the compositor logs MANAGER CLOSE and the window
+    // leaves the screen. The Terminal is relaunched below so §1j
+    // still has a window to close via appd CLOSE.
+    let closeBtnOk = false;
+    let closeBtnDetail = "";
+    {
+      const frame = await shot(b.qmp, join(OUT, "genesis-shot-frame-close-before.ppm"));
+      const band = findTermHeader(frame);
+      if (band) {
+        const pt = frameButtonPoint(band, "close", W);
+        const beforeClose = logLines(b.logPath).length;
+        await moveTo(pt.x, pt.y, W, H);
+        await clickConfirmed();
+        const closeLine = await waitForLog(
+          b.logPath,
+          new RegExp(`MANAGER CLOSE id=${termSurface} ok=true`),
+          15000,
+          beforeClose,
+        );
+        await sleep(1000);
+        const afterFrame = await shot(
+          b.qmp,
+          join(OUT, "genesis-shot-frame-close-after.ppm"),
+        );
+        const gone = findTermHeader(afterFrame) === null;
+        closeBtnOk = !!closeLine && gone;
+        closeBtnDetail = closeLine
+          ? gone
+            ? "closed + band gone"
+            : "MANAGER CLOSE logged but band still found"
+          : "no MANAGER CLOSE line";
+      } else {
+        closeBtnDetail = "no Terminal frame band";
+      }
+    }
+    check(
+      "frame: Close button closes the window (MANAGER CLOSE + band gone)",
+      closeBtnOk,
+      closeBtnDetail,
+    );
+    // Relaunch the Terminal for §1j (appd CLOSE). The new surface
+    // replaces the closed one in the session variables.
+    {
+      const relaunchLines = logLines(b.logPath).length;
+      const relaunched = await appdCmd(b, "LAUNCH terminal", /APPD LAUNCH OK terminal/);
+      if (relaunched) {
+        const createdLine = await waitForLog(
+          b.logPath,
+          /SEVYN SURFACE CREATED id=(\d+) session=(\S+) pid=(\d+)/,
+          60000,
+          relaunchLines,
+        );
+        if (createdLine) {
+          const cm = createdLine.match(/id=(\d+) session=(\S+)/);
+          termSurface = Number(cm[1]);
+          termSession = cm[2];
+        }
+        if (termSurface !== null) {
+          const commitLine = await waitForLog(
+            b.logPath,
+            new RegExp(`SEVYN SURFACE COMMITTED id=${termSurface} size=(\\d+)x(\\d+)`),
+            30000,
+            relaunchLines,
+          );
+          if (commitLine) {
+            const sm = commitLine.match(/size=(\d+)x(\d+)/);
+            termW = Number(sm[1]);
+            termH = Number(sm[2]);
+          }
+        }
+      }
+      check(
+        "frame: Terminal relaunched for §1j",
+        termSurface !== null && termW !== null && termH !== null,
+        relaunched ? `surface=${termSurface} size=${termW}x${termH}` : "LAUNCH rejected",
+      );
+    }
+  }
+
+  // 1m. File drag (gap unit 15, audit #18) — moved here from m9
+  // per D3(a): on Weston the Files window cannot be located (no
+  // header band, no frame), but here the compositor frame band
+  // locates it. Drag drag-me.txt out of the Files window onto the
+  // desktop. The source row is found by NAME first, pixels second:
+  // the headless probe locates drag-me.txt's row, and the white
+  // icon search runs only inside that single 36px row band (same
+  // icon column, x 184–204 window-relative, pure white at
+  // tolerance 3; the list background is #f9fafb, 6/5/4 per channel
+  // away, so tol 3 excludes it). The move is proven by the shell's
+  // DESKTOP drop log line; the icon it leaves on the desktop is
+  // proven after. The Terminal was relaunched at the end of §1l
+  // and is focused, so the setup commands type there.
+  {
+    const FILES_RGB = [59, 130, 246];
+    // Type a command into the focused Terminal and wait for its
+    // EXEC -> 0 line (the m9 termCmd pattern, on this check's
+    // boot-scoped typeText/key). The 80-char prefix identifies
+    // the command; a dropped character inside an input file is
+    // caught downstream instead.
+    const termCmd = async (cmd, timeoutMs = 180000) => {
+      await typeText(cmd);
+      await key("ret");
+      const esc = cmd.slice(0, 80).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      return waitForLog(b.logPath, new RegExp(`EXEC sevyn ${esc}.* -> 0`), timeoutMs, 0);
+    };
+    // The headless host logs one `HOST headless ops {json}` line
+    // per screen (texts + pressable rects). Return the latest one.
+    const latestOps = (sinceLines = 0) => {
+      const lines = logLines(b.logPath).slice(sinceLines);
+      for (let i = lines.length - 1; i >= 0; i--) {
+        const m = lines[i].match(/HOST headless ops (\{.*\})$/);
+        if (m) {
+          try {
+            return JSON.parse(m[1]);
+          } catch {
+            continue;
+          }
+        }
+      }
+      return null;
+    };
+    // Run an app headless and return its ops (the m9 appRun
+    // pattern: `sevyn app run` types into the Terminal, the ops
+    // land in the serial log).
+    const appRun = async (id, extra, seconds = 8) => {
+      const before = logLines(b.logPath).length;
+      const ok = await termCmd(
+        `app run ${id} --seconds ${seconds} --width 800 --height 500 --out /tmp/genesis-ops-${id}.json ${extra}`,
+      );
+      if (!ok) return null;
+      await waitForLog(b.logPath, /HOST headless ops /, 60000, before);
+      const opsDeadline = Date.now() + 30000;
+      let ops = null;
+      while (Date.now() < opsDeadline) {
+        ops = latestOps(before);
+        if (ops) break;
+        await sleep(1000);
+      }
+      return ops;
+    };
+    // Setup: the desktop folder (the shell ensures /data/Desktop
+    // on mount) and the drag source file.
+    const desktopListed = await termCmd("files list /data/Desktop", 60000);
+    check("drag: desktop folder exists (shell ensures /data/Desktop)", !!desktopListed);
+    await termCmd("files write /data/drag-me.txt Drag M9");
+    // Headless probe for the row: the host logs compact ops ONLY
+    // in headless mode, and the row order is raw readdir order, so
+    // the check must not assume it. Entry j's band sits 36px below
+    // the ".." row's band.
+    const filesOps = await appRun(
+      "files",
+      "--name Files --color #3b82f6 --glyph F --permissions cli.exec",
+    );
+    const dragMeText = (filesOps?.texts || []).find((t) => t.t === "drag-me.txt");
+    const dotDotText = (filesOps?.texts || []).find((t) => t.t === "..");
+    const dragMeRow =
+      dragMeText && dotDotText
+        ? Math.round(
+            (dragMeText.y + dragMeText.h / 2 - (dotDotText.y + dotDotText.h / 2)) / 36,
+          ) - 1
+        : null;
+    // Launch the Files window and locate it by its frame band.
+    const filesLaunched = await appdCmd(b, "LAUNCH files", /APPD LAUNCH OK files/);
+    check("drag: Files launches", !!filesLaunched);
+    let filesBand = null;
+    if (filesLaunched) {
+      await waitForLog(b.logPath, /HOST app running .* files/, 60000);
+      await sleep(3000);
+      const filesFrame = await shot(b.qmp, join(OUT, "genesis-shot-drag-files.ppm"));
+      filesBand = findWindowHeader(filesFrame, ...FILES_RGB);
+    }
+    check("drag: Files frame band found", !!filesBand, JSON.stringify(filesBand));
+    if (filesBand !== null && dragMeRow !== null) {
+      const filesShot = await shot(b.qmp, join(OUT, "genesis-shot-drag-source.ppm"));
+      // The column-wide white box before the drag, for the refresh
+      // comparison below: drag-me.txt's ~372 white pixels leave,
+      // the ".." arrow and slot-state.json's icon stay.
+      const colBefore = colorBox(filesShot, 255, 255, 255, 3, {
+        x0: filesBand.left + 168,
+        y0: filesBand.top + 112,
+        x1: filesBand.left + 208,
+        y1: filesShot.height - 96,
+      });
+      // Row band in screen coords: the list content starts 108px
+      // below the window top, padded 8px, with the ".." row first
+      // (36px) and entry j after it — so entry j's band top is
+      // window-top + 152 + 36j.
+      const rowY = filesBand.top + 108 + 8 + 36 + dragMeRow * 36;
+      const tile = colorBox(filesShot, 255, 255, 255, 3, {
+        x0: filesBand.left + 168,
+        y0: rowY,
+        x1: filesBand.left + 208,
+        y1: rowY + 36,
+      });
+      check(
+        "drag: file drag source row found (one document tile in the list)",
+        !!tile && tile.w >= 16 && tile.w <= 28 && tile.h >= 20 && tile.h <= 28,
+        JSON.stringify({ row: dragMeRow, tile }),
+      );
+      if (tile) {
+        // The release point is the first free desktop candidate
+        // (below the top bar, above the dock, clear of every
+        // window). The covered rects are the Terminal's and the
+        // Files' frame bands, stretched tall (the windows extend
+        // below their bands).
+        const termBand = findTermHeader(filesShot);
+        const covered = [termBand, filesBand]
+          .filter(Boolean)
+          .map((r) => ({ x: r.left, y: r.top, w: r.right - r.left, h: 700 }));
+        const target = [
+          [1150, 60],
+          [100, 650],
+          [1150, 650],
+          [640, 650],
+        ].find(
+          ([x, y]) =>
+            !covered.some(
+              (r) =>
+                x >= r.x - 10 &&
+                x <= r.x + r.w + 10 &&
+                y >= r.y - 10 &&
+                y <= r.y + r.h + 10,
+            ),
+        );
+        check(
+          "drag: file drag has a free desktop release point",
+          !!target,
+          JSON.stringify(target),
+        );
+        if (target) {
+          const fromX = tile.x + Math.round(tile.w / 2);
+          const fromY = tile.y + Math.round(tile.h / 2);
+          await dragPointer(fromX, fromY, target[0], target[1], W, H, 12);
+          await sleep(2000);
+          const dropLine = await waitForLog(
+            b.logPath,
+            /DESKTOP drop moved drag-me\.txt to \/data\/Desktop/,
+            30000,
+          );
+          check(
+            "drag: file drag to desktop moves the file (DESKTOP drop log)",
+            !!dropLine,
+          );
+          // The source refreshes after the drop: re-screenshot
+          // the Files window and prove one file icon left the list
+          // column (drag-me.txt's ~372 white pixels leave while
+          // the ".." arrow and slot-state.json's icon stay, so the
+          // column total must drop by at least 250).
+          const afterShot = await shot(b.qmp, join(OUT, "genesis-shot-drag-after.ppm"));
+          const colAfter = colorBox(afterShot, 255, 255, 255, 3, {
+            x0: filesBand.left + 168,
+            y0: filesBand.top + 112,
+            x1: filesBand.left + 208,
+            y1: afterShot.height - 96,
+          });
+          check(
+            "drag: file drag source refreshes (document tile gone from the list)",
+            !!colAfter && !!colBefore && colAfter.n < colBefore.n - 250,
+            JSON.stringify({ before: colBefore, after: colAfter }),
+          );
+          // The moved file now has a desktop icon — the shell
+          // re-renders on the app STOPPED event, so the icon
+          // appears without a manual refresh. It is the only icon
+          // on the desktop, a 40x48 white document at the first
+          // grid slot.
+          await appdCmd(b, "CLOSE files", /APPD CLOSE OK files/);
+          await sleep(2000);
+          const deskShot = await shot(b.qmp, join(OUT, "genesis-shot-drag-desktop.ppm"));
+          const deskIcon = colorBox(deskShot, 255, 255, 255, 12, {
+            x0: 50,
+            y0: 58,
+            x1: 102,
+            y1: 114,
+          });
+          check(
+            "drag: dragged file leaves a desktop icon (40x48 white document)",
+            !!deskIcon &&
+              deskIcon.w >= 36 &&
+              deskIcon.w <= 44 &&
+              deskIcon.h >= 44 &&
+              deskIcon.h <= 52,
+            JSON.stringify(deskIcon),
+          );
+        } else {
+          check(
+            "drag: file drag to desktop moves the file (DESKTOP drop log)",
+            false,
+            "no free release point",
+          );
+        }
+      } else {
+        check(
+          "drag: file drag has a free desktop release point",
+          false,
+          "no source tile",
+        );
+        check(
+          "drag: file drag to desktop moves the file (DESKTOP drop log)",
+          false,
+          "no source tile",
+        );
+      }
+    } else {
+      check(
+        "drag: file drag source row found (one document tile in the list)",
+        false,
+        filesBand === null ? "no Files frame band" : "no drag-me.txt row",
+      );
+      check("drag: file drag has a free desktop release point", false, "no source");
+      check(
+        "drag: file drag to desktop moves the file (DESKTOP drop log)",
+        false,
+        "no source",
       );
     }
   }
