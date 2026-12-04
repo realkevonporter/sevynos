@@ -56,6 +56,9 @@ fs.writeFileSync(
     ";\n" +
     "export * as openFile from " +
     JSON.stringify(path.join(__dirname, "..", "src", "open-file.ts")) +
+    ";\n" +
+    "export * as grid from " +
+    JSON.stringify(path.join(__dirname, "..", "src", "files-grid.ts")) +
     ";\n",
 );
 
@@ -78,6 +81,7 @@ const {
   iconDrag,
   fileAssociations,
   openFile,
+  grid,
 } = require(bundle);
 
 const cutDir = {
@@ -858,5 +862,82 @@ check(
     delete globalThis.Sevyn;
   },
 );
+
+// --- grid view (macOS-look program: Files grid/list toggle) --------------
+check("grid: normalizeFilesView keeps grid, repairs anything else to list", () => {
+  assert.equal(grid.normalizeFilesView("grid"), "grid");
+  assert.equal(grid.normalizeFilesView("list"), "list");
+  assert.equal(grid.normalizeFilesView(null), "list");
+  assert.equal(grid.normalizeFilesView("icons"), "list");
+  assert.equal(grid.normalizeFilesView(""), "list");
+});
+
+check("grid: filesGridColumns fits the exact row, never below one", () => {
+  // The e2e surface is 800 wide: list 632, content 608 — five cells.
+  assert.equal(grid.filesGridColumns(632), 5);
+  // 96–107px of remainder fits one more cell (no trailing pitch
+  // on the last cell): content 636 → six, content 635 → five.
+  assert.equal(grid.filesGridColumns(660), 6);
+  assert.equal(grid.filesGridColumns(659), 5);
+  // A narrow list still shows one column.
+  assert.equal(grid.filesGridColumns(100), 1);
+  assert.equal(grid.filesGridColumns(0), 1);
+});
+
+check("grid: filesGridCellRect lays slots row-major from the content origin", () => {
+  assert.deepEqual(grid.filesGridCellRect(0, 5), {
+    x: 12,
+    y: 8,
+    width: 96,
+    height: 108,
+  });
+  assert.deepEqual(grid.filesGridCellRect(4, 5), {
+    x: 444,
+    y: 8,
+    width: 96,
+    height: 108,
+  });
+  assert.deepEqual(grid.filesGridCellRect(5, 5), {
+    x: 12,
+    y: 128,
+    width: 96,
+    height: 108,
+  });
+  assert.deepEqual(grid.filesGridCellRect(6, 5), {
+    x: 120,
+    y: 128,
+    width: 96,
+    height: 108,
+  });
+});
+
+check("grid: filesGridSlotAt hits cells, not the pitch gutters", () => {
+  // Centre of slot 0 and slot 6 (columns 5).
+  assert.equal(grid.filesGridSlotAt(60, 62, 5, 7), 0);
+  assert.equal(grid.filesGridSlotAt(168, 182, 5, 7), 6);
+  // The 12px gutters between cells belong to no slot.
+  assert.equal(grid.filesGridSlotAt(114, 62, 5, 7), null);
+  assert.equal(grid.filesGridSlotAt(60, 122, 5, 7), null);
+  // Past the last column, past the last slot, outside the grid.
+  assert.equal(grid.filesGridSlotAt(560, 62, 5, 7), null);
+  assert.equal(grid.filesGridSlotAt(228, 182, 5, 7), null);
+  assert.equal(grid.filesGridSlotAt(0, 62, 5, 7), null);
+  assert.equal(grid.filesGridSlotAt(60, 0, 5, 7), null);
+});
+
+check("grid: rows and wrapper height follow the slot count", () => {
+  assert.equal(grid.filesGridRows(0, 5), 0);
+  assert.equal(grid.filesGridRows(1, 5), 1);
+  assert.equal(grid.filesGridRows(5, 5), 1);
+  assert.equal(grid.filesGridRows(6, 5), 2);
+  assert.equal(grid.filesGridWrapperHeight(0), 0);
+  assert.equal(grid.filesGridWrapperHeight(1), 108);
+  assert.equal(grid.filesGridWrapperHeight(2), 228);
+});
+
+check("grid: accentTint renders an accent fill as rgba()", () => {
+  assert.equal(grid.accentTint("#5B5BD6", 0.12), "rgba(91, 91, 214, 0.12)");
+  assert.equal(grid.accentTint("#FF6B4A", 0.2), "rgba(255, 107, 74, 0.2)");
+});
 
 console.log(`\nfiles units: ${passed} checks passed`);
