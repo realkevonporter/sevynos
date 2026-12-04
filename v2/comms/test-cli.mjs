@@ -183,6 +183,40 @@ async function main() {
     `code=${r.code} out=${r.out.trim().slice(0, 80)}`,
   );
 
+  // MatrixRTC + DM forwarders (P5/#295 gap): the daemon is up but
+  // not logged in, so a forwarded verb comes back as the daemon's
+  // {"ok":false,"error":"not logged in"} JSON. Before the fix the
+  // CLI fell through to usage() for rtccall/rtcjoin/rtcleave/dm —
+  // exit 1 with empty stdout and usage on stderr — so the app saw
+  // "Could not start the call" before the daemon ever saw the verb.
+  // The "not logged in" JSON is the proof the verb reached the
+  // daemon; the exit code is still 1 (the verb failed), which is
+  // the contract the app relies on.
+  const forwarded = (name, args) =>
+    run(BIN, ["comms", ...args], env).then((res) => {
+      check(
+        `${name} reaches the daemon (not usage)`,
+        res.code === 1 &&
+          res.out.includes('"ok":false') &&
+          res.out.includes("not logged in"),
+        `code=${res.code} out=${res.out.trim().slice(0, 80)}`,
+      );
+    });
+  await forwarded("rtccall --video", ["rtccall", "@alice:test.local", "--video"]);
+  await forwarded("rtccall --audio", ["rtccall", "@alice:test.local", "--audio"]);
+  await forwarded("dm", ["dm", "@alice:test.local"]);
+  await forwarded("rtcjoin", ["rtcjoin", "somecallid"]);
+  await forwarded("rtcleave", ["rtcleave"]);
+
+  // An unknown verb still falls through to usage: exit 1, empty
+  // stdout, usage on stderr.
+  r = await run(BIN, ["comms", "frobnicate"], env);
+  check(
+    "unknown verb is a usage error",
+    r.code === 1 && r.out.trim() === "" && r.err.includes("sevyn comms"),
+    `code=${r.code} out=${r.out.trim().slice(0, 40)}`,
+  );
+
   // Unreachable daemon (bad socket): exit 1.
   r = await run(BIN, ["comms", "--socket", "/nonexistent.sock", "status"], {});
   check("unreachable daemon exits 1", r.code === 1, `code=${r.code}`);
