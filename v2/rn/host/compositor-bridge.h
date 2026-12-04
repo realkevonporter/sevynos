@@ -99,10 +99,34 @@ class CompositorBridge {
                       std::string& error);
   bool releaseAdoption(const std::string& session, std::string& error);
 
+  // Menus (M4, Genesis `menu.rs` + design §5.4): one menu per op —
+  // the bridge's 4 KB incoming-line cap forces one `menu-set` per
+  // top-level menu. `menuJson` / `itemsJson` are the documents the
+  // menu JSON writer (menu-json.h) builds. A line that would exceed
+  // the cap is refused client-side ("menu exceeds bridge line cap")
+  // instead of sent: Genesis drops a connection whose incoming
+  // buffer exceeds 4096 bytes, and a dropped connection loses the
+  // menus with it. Same true/false + `error` contract as the other
+  // ops ("compositor unavailable" / "compositor timeout" / the
+  // compositor's own error: "malformed request", "unknown menu").
+  bool menuSet(const std::string& session, const std::string& menuJson,
+               std::string& error);
+  bool menuClear(const std::string& session, std::string& error);
+  bool menuOpenById(const std::string& session, const std::string& menuId,
+                    int x, int y, std::string& error);
+  bool menuOpenInline(const std::string& session,
+                      const std::string& itemsJson, int x, int y,
+                      std::string& error);
+  bool menuClose(const std::string& session, std::string& error);
+
   // Close the connection and stop the reader thread. Idempotent.
   void stop();
 
  private:
+  // The bridge's incoming-line cap (Genesis runtime_bridge.rs):
+  // a line longer than this drops the connection. The check counts
+  // the trailing newline the client appends.
+  static constexpr size_t kMaxBridgeLineBytes = 4096;
   // How long one op waits for its reply before giving up (and
   // dropping the connection). The compositor flushes its reply in
   // the same poll that handles the request, so a healthy round

@@ -60,6 +60,7 @@
 #include "common.h"
 #include "compositor-bridge.h"
 #include "fabric/sevyn-fabric.h"
+#include "menu-json.h"
 #include "painter.h"
 #include "runtime-control.h"
 #include "status.h"
@@ -106,6 +107,91 @@ jsi::Value jsProp(jsi::Runtime& rt, const jsi::Object& obj, const char* name) {
 bool hasProp(jsi::Runtime& rt, const jsi::Object& obj, const char* name) {
   jsi::Value v = obj.getProperty(rt, name);
   return !v.isUndefined() && !v.isNull();
+}
+
+// --- Menus (M4, design §6.1): JS menu objects -> the wire structs -
+// The JS side keeps the ContextMenuItem shape (plus `shortcut` /
+// `checked` / `submenu`); the host translates it to the menu JSON
+// writer's structs and validates before anything reaches the wire
+// — a bad JS call is a `false` return, never a malformed line.
+// Throws jsi::JSError on a non-object value; callers catch it the
+// same way the other host functions' JS errors are caught.
+bool menuItemFromJs(jsi::Runtime& rt, const jsi::Value& v, MenuItem& out) {
+  if (!v.isObject())
+    return false;
+  jsi::Object o = v.asObject(rt);
+  out.id = jsString(rt, jsProp(rt, o, "id"));
+  out.label = jsString(rt, jsProp(rt, o, "label"));
+  if (hasProp(rt, o, "icon")) {
+    out.icon = jsString(rt, jsProp(rt, o, "icon"));
+    out.hasIcon = true;
+  }
+  if (hasProp(rt, o, "shortcut")) {
+    out.shortcut = jsString(rt, jsProp(rt, o, "shortcut"));
+    out.hasShortcut = true;
+  }
+  out.checked = jsBool(rt, jsProp(rt, o, "checked"));
+  out.disabled = jsBool(rt, jsProp(rt, o, "disabled"));
+  out.separator = jsBool(rt, jsProp(rt, o, "separator"));
+  if (hasProp(rt, o, "submenu")) {
+    jsi::Value sub = jsProp(rt, o, "submenu");
+    if (!sub.isObject())
+      return false;
+    jsi::Array arr = sub.asObject(rt).asArray(rt);
+    out.hasSubmenu = true;
+    for (size_t i = 0; i < arr.size(rt); i++) {
+      MenuItem child;
+      if (!menuItemFromJs(rt, arr.getValueAtIndex(rt, i), child))
+        return false;
+      out.submenu.push_back(std::move(child));
+    }
+  }
+  return true;
+}
+
+bool menuFromJs(jsi::Runtime& rt, const jsi::Value& v, Menu& out) {
+  if (!v.isObject())
+    return false;
+  jsi::Object o = v.asObject(rt);
+  out.id = jsString(rt, jsProp(rt, o, "id"));
+  out.title = jsString(rt, jsProp(rt, o, "title"));
+  if (hasProp(rt, o, "width")) {
+    out.width = (int)jsNumber(rt, jsProp(rt, o, "width"), 0);
+    out.hasWidth = true;
+  }
+  jsi::Value items = jsProp(rt, o, "items");
+  if (!items.isObject())
+    return false;
+  jsi::Array arr = items.asObject(rt).asArray(rt);
+  for (size_t i = 0; i < arr.size(rt); i++) {
+    MenuItem item;
+    if (!menuItemFromJs(rt, arr.getValueAtIndex(rt, i), item))
+      return false;
+    out.items.push_back(std::move(item));
+  }
+  return true;
+}
+
+// The string value of "key":"..." in a flat bridge event line, or
+// "" when absent — the same minimal parse the bridge client uses
+// (compositor-bridge.cc). Event lines are flat (`menu-picked`
+// carries only `menu` + `item` strings), so no JSON library is
+// needed to dispatch them.
+std::string menuEventField(const std::string& line, const char* key) {
+  std::string pat = std::string("\"") + key + "\"";
+  size_t at = line.find(pat);
+  if (at == std::string::npos)
+    return "";
+  size_t colon = line.find(':', at + pat.size());
+  if (colon == std::string::npos)
+    return "";
+  size_t q1 = line.find('"', colon + 1);
+  if (q1 == std::string::npos)
+    return "";
+  size_t q2 = line.find('"', q1 + 1);
+  if (q2 == std::string::npos)
+    return "";
+  return line.substr(q1 + 1, q2 - q1 - 1);
 }
 
 // --- Sevyn.exec: one-shot fork/exec of /usr/local/bin/sevyn only ---
@@ -526,6 +612,7 @@ class RnHost {
   void emitWindowStateEvent();
   void drainStatusQueue();
   void drainAppEventQueue();
+  void drainMenuEventQueue();
   void drainExecCompletions(jsi::Runtime& rt);
   // Headless helpers: write the latest present's ops as JSON, log the
   // compact ops (texts + pressable rects) when the screen changes,
@@ -661,6 +748,12 @@ class RnHost {
   // thread and drained on the main loop like the status queue.
   std::mutex appEventMutex_;
   std::queue<std::string> appEventQueue_;
+  // Menu events (menu-picked / menu-dismissed lines from the
+  // compositor bridge), queued by the bridge reader thread via
+  // RuntimeControlServer and drained on the main loop like the app
+  // events (M4, design §6.2).
+  std::mutex menuEventMutex_;
+  std::queue<std::string> menuEventQueue_;
   // Set by the window close handler / Sevyn.closeApp(): the main loop
   // exits cleanly (code 0) on the next tick.
   std::atomic<bool> exitRequested_{false};
@@ -678,6 +771,8 @@ class RnHost {
   std::optional<jsi::Function> keyHandler_;
   std::optional<jsi::Function> statusHandler_;
   std::optional<jsi::Function> appEventHandler_;
+  std::optional<jsi::Function> menuPickHandler_;
+  std::optional<jsi::Function> menuDismissHandler_;
   std::optional<jsi::Function> scrollHandler_;
   std::optional<jsi::Function> sizeHandler_;
   std::optional<jsi::Function> windowStateHandler_;
@@ -686,6 +781,8 @@ class RnHost {
   bool hasKeyHandler_ = false;
   bool hasStatusHandler_ = false;
   bool hasAppEventHandler_ = false;
+  bool hasMenuPickHandler_ = false;
+  bool hasMenuDismissHandler_ = false;
   bool hasScrollHandler_ = false;
   bool hasSizeHandler_ = false;
   bool hasWindowStateHandler_ = false;
@@ -1708,6 +1805,169 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
            }
            return jsi::Value::undefined();
          });
+  // Menus (M4, design §6.1): the app/shell registers its menu bar
+  // and opens popups; Genesis draws them and returns the pick as a
+  // bridge event (§6.2). No UI change lands here — the shell's menu
+  // bar and system menu are M5; this is the host side M5 builds on.
+  // setMenuBar replaces the whole bar: menu-clear first (a
+  // re-registration that dropped a menu must not leave it
+  // registered), then one menu-set per menu. False when the bar is
+  // invalid (see menu-json.h) or a bridge op fails; the failure is
+  // logged with the compositor's error. A menu-set that fails
+  // part-way leaves the earlier menus registered — the caller
+  // re-calls setMenuBar to repair the bar, the same way it
+  // re-registers after any state change.
+  hostFn("setMenuBar", 1,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+                size_t count) {
+           if (count < 1 || !args[0].isObject() || !runtimeControl_)
+             return jsi::Value(false);
+           std::vector<Menu> menus;
+           try {
+             jsi::Array arr = args[0].asObject(rt).asArray(rt);
+             for (size_t i = 0; i < arr.size(rt); i++) {
+               Menu menu;
+               if (!menuFromJs(rt, arr.getValueAtIndex(rt, i), menu)) {
+                 logLine("MENU setMenuBar: menu %zu is not a menu object",
+                         i);
+                 return jsi::Value(false);
+               }
+               std::string error;
+               if (!validateMenu(menu, error)) {
+                 logLine("MENU setMenuBar: menu \"%s\" invalid: %s",
+                         menu.id.c_str(), error.c_str());
+                 return jsi::Value(false);
+               }
+               menus.push_back(std::move(menu));
+             }
+           } catch (const jsi::JSError& e) {
+             logLine("MENU setMenuBar: bad menu array: %s",
+                     e.getMessage().c_str());
+             return jsi::Value(false);
+           }
+           std::string error;
+           if (!runtimeControl_->menuClear(error)) {
+             logLine("MENU setMenuBar: menu-clear failed: %s",
+                     error.c_str());
+             return jsi::Value(false);
+           }
+           for (const Menu& menu : menus) {
+             if (!runtimeControl_->menuSet(menuJson(menu), error)) {
+               logLine("MENU setMenuBar: menu-set \"%s\" failed: %s",
+                       menu.id.c_str(), error.c_str());
+               return jsi::Value(false);
+             }
+           }
+           return jsi::Value(true);
+         });
+  // openMenu({menu, x, y}) opens a registered menu by id; openMenu
+  // ({items, x, y}) opens an ad-hoc popup with inline items (a
+  // context menu — the items are not registered). Exactly one of
+  // `menu` / `items` must be present. False when the shape is bad,
+  // the items are invalid, or the bridge op fails ("unknown menu"
+  // for an id this session never registered).
+  hostFn("openMenu", 1,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+                size_t count) {
+           if (count < 1 || !args[0].isObject() || !runtimeControl_)
+             return jsi::Value(false);
+           jsi::Object opts = args[0].asObject(rt);
+           int x = (int)jsNumber(rt, jsProp(rt, opts, "x"), 0);
+           int y = (int)jsNumber(rt, jsProp(rt, opts, "y"), 0);
+           std::string error;
+           bool hasMenu = hasProp(rt, opts, "menu");
+           bool hasItems = hasProp(rt, opts, "items");
+           if (hasMenu == hasItems) {
+             logLine("MENU openMenu: pass exactly one of menu / items");
+             return jsi::Value(false);
+           }
+           if (hasMenu) {
+             std::string id = jsString(rt, jsProp(rt, opts, "menu"));
+             if (id.empty()) {
+               logLine("MENU openMenu: empty menu id");
+               return jsi::Value(false);
+             }
+             if (!runtimeControl_->menuOpenById(id, x, y, error)) {
+               logLine("MENU openMenu \"%s\" failed: %s", id.c_str(),
+                       error.c_str());
+               return jsi::Value(false);
+             }
+             return jsi::Value(true);
+           }
+           std::vector<MenuItem> items;
+           try {
+             jsi::Value v = jsProp(rt, opts, "items");
+             if (!v.isObject())
+               return jsi::Value(false);
+             jsi::Array arr = v.asObject(rt).asArray(rt);
+             for (size_t i = 0; i < arr.size(rt); i++) {
+               MenuItem item;
+               if (!menuItemFromJs(rt, arr.getValueAtIndex(rt, i), item)) {
+                 logLine("MENU openMenu: item %zu is not a menu item", i);
+                 return jsi::Value(false);
+               }
+               items.push_back(std::move(item));
+             }
+           } catch (const jsi::JSError& e) {
+             logLine("MENU openMenu: bad items array: %s",
+                     e.getMessage().c_str());
+             return jsi::Value(false);
+           }
+           if (!validateMenuItems(items, error)) {
+             logLine("MENU openMenu: items invalid: %s", error.c_str());
+             return jsi::Value(false);
+           }
+           if (!runtimeControl_->menuOpenInline(menuItemsJson(items), x, y,
+                                                error)) {
+             logLine("MENU openMenu inline failed: %s", error.c_str());
+             return jsi::Value(false);
+           }
+           return jsi::Value(true);
+         });
+  // Explicit dismiss: closes the open menu without a pick (the
+  // click-away / Esc paths close it without an op). False when
+  // there is no compositor to ask.
+  hostFn("closeMenu", 0,
+         [this](jsi::Runtime&, const jsi::Value&, const jsi::Value*,
+                size_t) {
+           if (!runtimeControl_)
+             return jsi::Value(false);
+           std::string error;
+           if (!runtimeControl_->menuClose(error)) {
+             logLine("MENU closeMenu failed: %s", error.c_str());
+             return jsi::Value(false);
+           }
+           return jsi::Value(true);
+         });
+  // Pick dispatch (design §6.2): the host calls the handler with
+  // {menu, item} when Genesis reports a pick. The JS that owns the
+  // menu maps the item id to its action and runs it. A picked item
+  // the owner no longer recognizes (stale id — the menu was
+  // re-registered between open and pick) is a no-op in JS.
+  hostFn("onMenuPick", 1,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+                size_t count) {
+           if (count >= 1 && args[0].isObject()) {
+             menuPickHandler_ =
+                 std::move(args[0].asObject(rt).asFunction(rt));
+             hasMenuPickHandler_ = true;
+           }
+           return jsi::Value::undefined();
+         });
+  // Dismiss dispatch: the host calls the handler with {menu} when
+  // the open menu closes without a pick (click-away, Esc, Tab).
+  // The shell needs it to clear its "a dropdown is open" state
+  // (M5's title switching tracks exactly that).
+  hostFn("onMenuDismiss", 1,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+                size_t count) {
+           if (count >= 1 && args[0].isObject()) {
+             menuDismissHandler_ =
+                 std::move(args[0].asObject(rt).asFunction(rt));
+             hasMenuDismissHandler_ = true;
+           }
+           return jsi::Value::undefined();
+         });
   hostFn("closeApp", 0,
          [this](jsi::Runtime&, const jsi::Value&, const jsi::Value*,
                 size_t) {
@@ -2260,6 +2520,49 @@ void RnHost::drainAppEventQueue() {
   }
 }
 
+void RnHost::drainMenuEventQueue() {
+  // Menu picks and dismissals, queued by the bridge reader thread
+  // and delivered to the JS handlers (design §6.2). A pick carries
+  // {menu, item}; a dismissal carries {menu}. Lines for another
+  // event kind never reach this queue (RuntimeControlServer filters
+  // them), but a defensive check keeps a stray line from calling a
+  // handler with an empty menu. A throwing handler is logged, not
+  // fatal — the same guard as the app-event drain above.
+  if (!runtime_)
+    return;
+  std::queue<std::string> q;
+  {
+    std::lock_guard<std::mutex> lk(menuEventMutex_);
+    q.swap(menuEventQueue_);
+  }
+  if (q.empty())
+    return;
+  jsi::Runtime& rt = *runtime_;
+  try {
+    while (!q.empty()) {
+      std::string line = q.front();
+      q.pop();
+      std::string event = menuEventField(line, "event");
+      std::string menu = menuEventField(line, "menu");
+      if (menu.empty())
+        continue;
+      if (event == "menu-picked" && hasMenuPickHandler_) {
+        jsi::Object ev(rt);
+        ev.setProperty(rt, "menu", menu.c_str());
+        ev.setProperty(rt, "item", menuEventField(line, "item").c_str());
+        menuPickHandler_->call(rt, ev);
+      } else if (event == "menu-dismissed" && hasMenuDismissHandler_) {
+        jsi::Object ev(rt);
+        ev.setProperty(rt, "menu", menu.c_str());
+        menuDismissHandler_->call(rt, ev);
+      }
+    }
+    rt.drainMicrotasks();
+  } catch (const jsi::JSError& e) {
+    logLine("JS menu handler failed: %s", e.getMessage().c_str());
+  }
+}
+
 void RnHost::drainExecCompletions(jsi::Runtime& rt) {
   std::queue<ExecCompletion> done;
   {
@@ -2770,6 +3073,14 @@ int RnHost::run() {
   runtimeControl_ = std::make_unique<RuntimeControlServer>(
       rtAppId, RuntimeControlServer::defaultSocketPath(rtAppId),
       "runtime:" + std::to_string(getpid()));
+  // Menus (M4, design §6.2): the control server forwards this
+  // session's menu-picked / menu-dismissed lines here; the queue
+  // is drained on the main loop into the JS handlers, the same
+  // pattern as the appd events above.
+  runtimeControl_->setMenuEventHandler([this](const std::string& line) {
+    std::lock_guard<std::mutex> lk(menuEventMutex_);
+    menuEventQueue_.push(line);
+  });
   runtimeControl_->start();
 
   if (!headless_) {
@@ -2943,6 +3254,7 @@ int RnHost::run() {
         induceFabricBeat();
         drainStatusQueue();
         drainAppEventQueue();
+        drainMenuEventQueue();
         drainExecCompletions(rt);
       } catch (const jsi::JSError& e) {
         logLine("HOST headless tick failed: %s", e.getMessage().c_str());
@@ -3001,6 +3313,7 @@ int RnHost::run() {
       induceFabricBeat();
       drainStatusQueue();
       drainAppEventQueue();
+      drainMenuEventQueue();
       drainExecCompletions(rt);
     } catch (const jsi::JSError& e) {
       logLine("HOST tick failed: %s", e.getMessage().c_str());

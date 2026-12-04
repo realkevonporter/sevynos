@@ -27,6 +27,7 @@
 #include <unistd.h>
 
 #include "common.h"
+#include "menu-json.h"
 
 namespace sevyn {
 
@@ -345,6 +346,67 @@ bool CompositorBridge::releaseAdoption(const std::string& session,
   snprintf(buf, sizeof(buf), "{\"v\":1,\"op\":\"release\",\"session\":\"%s\"}",
            session.c_str());
   return sendOp("release", buf, error);
+}
+
+// Menus (M4, design §5.4). One menu per op; the request JSON is
+// built here from the caller-supplied documents (menu-json.h) and
+// the fixed session shape ("runtime:<pid>", no escaping needed —
+// the same fixed token the adopt op sends). A line that would
+// exceed the bridge's 4 KB incoming-line cap is refused before
+// it is sent: Genesis drops the connection past the cap, and a
+// dropped connection loses the registered menus with it.
+bool CompositorBridge::menuSet(const std::string& session,
+                               const std::string& menuJson,
+                               std::string& error) {
+  std::string json = "{\"v\":1,\"op\":\"menu-set\",\"session\":\"" + session +
+                     "\",\"menu\":" + menuJson + "}";
+  if (json.size() + 1 > kMaxBridgeLineBytes) {
+    error = "menu exceeds bridge line cap";
+    return false;
+  }
+  return sendOp("menu-set", json, error);
+}
+
+bool CompositorBridge::menuClear(const std::string& session,
+                                 std::string& error) {
+  std::string json =
+      "{\"v\":1,\"op\":\"menu-clear\",\"session\":\"" + session + "\"}";
+  return sendOp("menu-clear", json, error);
+}
+
+bool CompositorBridge::menuOpenById(const std::string& session,
+                                    const std::string& menuId, int x, int y,
+                                    std::string& error) {
+  char buf[64];
+  snprintf(buf, sizeof(buf), ",\"x\":%d,\"y\":%d}", x, y);
+  std::string json = "{\"v\":1,\"op\":\"menu-open\",\"session\":\"" + session +
+                     "\",\"menu\":\"" + jsonEscape(menuId) + "\"" + buf;
+  if (json.size() + 1 > kMaxBridgeLineBytes) {
+    error = "menu exceeds bridge line cap";
+    return false;
+  }
+  return sendOp("menu-open", json, error);
+}
+
+bool CompositorBridge::menuOpenInline(const std::string& session,
+                                      const std::string& itemsJson, int x,
+                                      int y, std::string& error) {
+  char buf[64];
+  snprintf(buf, sizeof(buf), ",\"x\":%d,\"y\":%d}", x, y);
+  std::string json = "{\"v\":1,\"op\":\"menu-open\",\"session\":\"" + session +
+                     "\",\"items\":" + itemsJson + buf;
+  if (json.size() + 1 > kMaxBridgeLineBytes) {
+    error = "menu exceeds bridge line cap";
+    return false;
+  }
+  return sendOp("menu-open", json, error);
+}
+
+bool CompositorBridge::menuClose(const std::string& session,
+                                 std::string& error) {
+  std::string json =
+      "{\"v\":1,\"op\":\"menu-close\",\"session\":\"" + session + "\"}";
+  return sendOp("menu-close", json, error);
 }
 
 } // namespace sevyn
