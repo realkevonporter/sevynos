@@ -226,10 +226,16 @@ async function shot(qmp, path) {
 
 // --- data disk (debugfs, read-only from the harness) ---
 async function readState() {
-  // The guest rewrites /slot-state.json on boot; a debugfs read right
-  // after poweroff can catch it empty or truncated (same flush race
-  // as the screendump parse above). Retry instead of crashing on the
-  // first JSON.parse.
+  // The guest rewrites /slot-state.json on boot (atomically, temp +
+  // rename + fsync, in sevyn-updated). A debugfs read right after
+  // poweroff can still catch it empty or truncated when the previous
+  // boot was SIGKILLed instead of powered off cleanly: debugfs reads
+  // the filesystem blocks directly, bypassing the journal, so an
+  // unreplayed journal leaves it a stale view — and retrying cannot
+  // help, because nothing replays the journal while QEMU is dead.
+  // The clean poweroff (header step 3, poweroff() before every
+  // closeBoot) is what makes this read reliable; the retry below is
+  // only a backstop for the residual window.
   for (let attempt = 0; attempt < 6; attempt++) {
     const out = await execAsync("debugfs", ["-R", "cat /slot-state.json", DISK]);
     try {
@@ -391,9 +397,65 @@ async function connectQmp(b) {
   b.qmp = qmp;
 }
 
+// Connect to a QEMU unix-socket chardev (as m13-check's connect):
+// the socket file can appear a beat before the listener is ready,
+// so retry the connect (a failed attempt is discarded).
+async function connect(path) {
+  if (!(await waitForSocketFile(path))) {
+    throw new Error(`control socket never appeared: ${path}`);
+  }
+  const deadline = Date.now() + 10000;
+  for (;;) {
+    try {
+      return await new Promise((resolve, reject) => {
+        const s = net.connect(path);
+        s.once("connect", () => resolve(s));
+        s.once("error", reject);
+      });
+    } catch (e) {
+      if (Date.now() >= deadline) throw e;
+      await sleep(200);
+    }
+  }
+}
+
+async function waitExit(b, timeoutMs = 30000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (b.exited) return true;
+    await sleep(500);
+  }
+  return b.exited;
+}
+
+// Clean guest poweroff (header step 3, both boots): ask statusd via
+// the ctl serial to power off, so init stops the daemons, syncs and
+// unmounts /data, then powers off for real. This is what makes the
+// next boot's readState reliable — a SIGKILL leaves /data unclean
+// with an unreplayed journal, and debugfs (which bypasses the
+// journal) can then catch slot-state.json empty/stale: the readState
+// torn-write flake. Retrying the read cannot fix that, because
+// nothing replays the journal while QEMU is dead. closeBoot's
+// SIGKILL stays as the fallback when the guest does not exit in time.
+async function poweroff(b, label) {
+  let exited = false;
+  try {
+    if (!b.ctl) b.ctl = await connect(b.ctlSock);
+    b.ctl.write("POWEROFF\n");
+    exited = await waitExit(b, 30000);
+  } catch {
+    exited = false;
+  }
+  check(`shutdown: guest powers off on request (${label})`, exited);
+  return exited;
+}
+
 function closeBoot(b) {
   try {
     b.qmp?.close();
+  } catch {}
+  try {
+    b.ctl?.destroy();
   } catch {}
   try {
     b.qemu.kill("SIGKILL");
@@ -531,6 +593,7 @@ async function main() {
   await connectQmp(b);
   const img1 = await screenSettled(b);
   check("genesis: desktop paints on the GPU path (top bar + dock in screendump)", !!img1);
+  await poweroff(b, "main");
   closeBoot(b);
 
   if (timedOut()) {
@@ -562,6 +625,7 @@ async function main() {
     "fallback: desktop paints on the CPU path (top bar + dock in screendump)",
     !!img2,
   );
+  await poweroff(b, "fallback");
   closeBoot(b);
 
   finish(checks.every((c) => c.ok));
