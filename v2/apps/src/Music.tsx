@@ -497,14 +497,24 @@ export function Music(): React.ReactElement {
 
   // Real playback position, polled from the daemon while a track is
   // playing or paused (the shell has no push channel for playback
-  // state). The interval is cleared on unmount / state change.
+  // state). A self-rescheduling setTimeout, not setInterval: the host
+  // installs setTimeout / clearTimeout only — there is no setInterval
+  // in the app's runtime (bare setInterval throws "Property
+  // 'setInterval' doesn't exist" on-device). The timeout is cleared
+  // on unmount / state change.
   React.useEffect(() => {
     if (currentPath === null || (!status.playing && !status.paused)) return undefined;
-    const timer = setInterval(() => {
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const tick = (): void => {
+      if (stopped) return;
       void pollStatus();
-    }, STATUS_POLL_MS);
+      if (!stopped) timer = setTimeout(tick, STATUS_POLL_MS);
+    };
+    timer = setTimeout(tick, STATUS_POLL_MS);
     return () => {
-      clearInterval(timer);
+      stopped = true;
+      if (timer !== undefined) clearTimeout(timer);
     };
     // pollStatus is stable by construction (no deps); the effect
     // re-runs only when the playing/paused state changes.
