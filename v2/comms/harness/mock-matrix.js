@@ -14,7 +14,9 @@
 // the serial log for the wire (POST /send, m.call.invite, ...).
 //
 // Usage: node mock-matrix.js [--port 7071]
-//   Env: MOCK_MATRIX_PORT (default 7071), MOCK_LOG=1 (log lines).
+//   Env: MOCK_MATRIX_PORT (default 7071), MOCK_LOG=1 (log lines),
+//   MOCK_RTC_PORT (default 7073 — the mock lk-jwt-service port
+//   the transports endpoint advertises).
 //
 // Seeded users (password "testpass"):
 //   @alice:test.local (Alice), @bob:test.local (Bob)
@@ -23,12 +25,26 @@
 //   !dm-enc:test.local    — encrypted DM room (m.megolm.v1.aes-sha2)
 //   !call:test.local      — call room (Alice + Bob)
 // The server name is test.local; nothing here reaches the internet.
+//
+// MatrixRTC (P5): the mock also serves the MSC4143 transports
+// endpoint (advertising the mock lk-jwt-service), the OpenID
+// request_token endpoint (the token getLiveKitJwt presents to the
+// lk-jwt-service), and the PUT state-event route for
+// org.matrix.msc3401.call.member — recorded in memory and
+// delivered to the peer via sync (state + timeline), so the full
+// RTC lifecycle runs against the mocks. GET /__state exposes the
+// recorded state events + endpoint hit counts for the test to
+// assert on the wire format.
 
 import http from "node:http";
 import { randomBytes } from "node:crypto";
 
 const PORT = Number(process.env.MOCK_MATRIX_PORT || 7071);
 const LOG = process.env.MOCK_LOG === "1";
+// MatrixRTC (P5): the mock lk-jwt-service the transports endpoint
+// advertises. Same port the host test spawns mock-rtc.js on.
+const RTC_PORT = Number(process.env.MOCK_RTC_PORT || 7073);
+const RTC_URL = `http://127.0.0.1:${RTC_PORT}`;
 
 const SERVER = "test.local";
 const PASSWORD = "testpass";
@@ -81,6 +97,13 @@ tokens.set("mas-mock-token-alice-2", {
 const rooms = {};
 const toDevice = {}; // userId -> deviceId -> [event, ...]
 const deviceChanges = []; // { seq, userId }
+// MatrixRTC (P5): every PUT state event, in order —
+// { roomId, type, stateKey, sender, content } — plus hit counts
+// for the transports + OpenID endpoints, for the test to assert
+// on the wire format (GET /__state exposes them).
+const stateEvents = [];
+let transportsHits = 0;
+let openidHits = 0;
 
 function newRoom(id, name, encrypted) {
   const members = ["@alice:test.local", "@bob:test.local"];
@@ -271,6 +294,13 @@ const server = http.createServer(async (req, res) => {
         "m.homeserver": { base_url: `http://127.0.0.1:${PORT}` },
       });
     }
+    // Test introspection (P5): the recorded state events + the
+    // transports/OpenID hit counts. Unauthenticated, loopback-only,
+    // like the mock MAS /__state — the test asserts the RTC wire
+    // format against this, never against a daemon's word for it.
+    if (req.method === "GET" && path === "/__state") {
+      return send(res, 200, { stateEvents, transportsHits, openidHits });
+    }
     if (req.method === "POST" && path === "/_matrix/client/v3/login") {
       const body = await readBody(req);
       const ident = body.identifier || {};
@@ -341,6 +371,36 @@ const server = http.createServer(async (req, res) => {
         ttl: 86400,
       });
     }
+    // MatrixRTC (P5): MSC4143 transports — advertise the mock
+    // lk-jwt-service as the livekit transport. The daemon falls
+    // back to --rtc-livekit-url only when this has no livekit
+    // entry, so a hit here proves the transports path was used.
+    if (
+      req.method === "GET" &&
+      path === "/_matrix/client/unstable/org.matrix.msc4143/rtc/transports"
+    ) {
+      transportsHits++;
+      return send(res, 200, {
+        rtc_transports: [{ type: "livekit", livekit_service_url: RTC_URL }],
+      });
+    }
+    // MatrixRTC (P5): OpenID token the daemon presents to the
+    // lk-jwt-service. Obviously-fake values; the daemon passes
+    // them through to get_token, so the test can assert the
+    // request shape end to end.
+    if (
+      req.method === "POST" &&
+      path.match(/^\/_matrix\/client\/v3\/user\/[^/]+\/openid\/request_token$/)
+    ) {
+      await readBody(req);
+      openidHits++;
+      return send(res, 200, {
+        access_token: "mock-openid-token",
+        token_type: "Bearer",
+        matrix_server_name: "mock.matrix",
+        expires_in: 3600,
+      });
+    }
     if (req.method === "GET" && path.startsWith("/_matrix/client/v3/profile/")) {
       const userId = decodeURIComponent(path.split("/").pop());
       const user = users[userId];
@@ -402,6 +462,59 @@ const server = http.createServer(async (req, res) => {
       )
     ) {
       await readBody(req);
+      return send(res, 200, {});
+    }
+    // MatrixRTC (P5): PUT state events — the msc3401 membership
+    // route the daemon's sendStateEvent hits. The event is stored
+    // two ways: the room's state entry is replaced (so an initial
+    // sync carries it) AND the event is appended to the timeline
+    // (so a live sync delivers it — the SDK fires
+    // RoomStateEvent.Events for state events in the timeline,
+    // which is how the peer's daemon rings / connects / ends).
+    // An empty-content PUT is the leave (membership cleared).
+    if (
+      req.method === "PUT" &&
+      path.match(/^\/_matrix\/client\/v3\/rooms\/[^/]+\/state\/[^/]+\/[^/]+$/)
+    ) {
+      const parts = path.split("/");
+      const roomId = decodeURIComponent(parts[5]);
+      const eventType = decodeURIComponent(parts[7]);
+      const stateKey = decodeURIComponent(parts[8]);
+      const body = await readBody(req);
+      const room = rooms[roomId];
+      if (!room || !room.members.has(me.userId)) {
+        return send(res, 404, { errcode: "M_NOT_FOUND", error: "no room" });
+      }
+      const ev = {
+        event_id: eventId(),
+        type: eventType,
+        state_key: stateKey,
+        sender: me.userId,
+        room_id: roomId,
+        content: body,
+        origin_server_ts: Date.now(),
+        unsigned: { age: 0 },
+      };
+      const idx = room.state.findIndex(
+        (e) => e.type === eventType && e.state_key === stateKey,
+      );
+      const stateEntry = {
+        type: eventType,
+        state_key: stateKey,
+        sender: me.userId,
+        content: body,
+      };
+      if (idx >= 0) room.state[idx] = stateEntry;
+      else room.state.push(stateEntry);
+      room.timeline.push({ seq: nextSeq(), event: ev });
+      stateEvents.push({
+        roomId,
+        type: eventType,
+        stateKey,
+        sender: me.userId,
+        content: body,
+      });
+      log("state", req.method, path, JSON.stringify(body).slice(0, 300));
       return send(res, 200, {});
     }
     // send: the spec uses PUT (txnId in the path); accept POST too.

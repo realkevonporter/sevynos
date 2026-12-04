@@ -1003,7 +1003,7 @@ if [ ! -d "$COMMS_DIR/node_modules" ]; then
 fi
 mkdir -p "$BUILD_TMP/comms" "$BUILD_TMP/comms-mock"
 cp "$COMMS_DIR/commsd.mjs" "$COMMS_DIR/bridge.mjs" "$COMMS_DIR/bridge.html" \
-   "$COMMS_DIR/rcs.mjs" "$BUILD_TMP/comms/"
+   "$COMMS_DIR/livekit-client.umd.js" "$COMMS_DIR/rcs.mjs" "$BUILD_TMP/comms/"
 cp -r "$COMMS_DIR/node_modules" "$BUILD_TMP/comms/node_modules"
 cp "$COMMS_DIR/harness/mock-matrix.js" "$COMMS_DIR/harness/mock-acs.js" \
    "$BUILD_TMP/comms-mock/"

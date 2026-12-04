@@ -30,3 +30,9 @@ third_party
 # Its Flow syntax (readonly modifiers) is not parseable by Prettier,
 # which fails `format:check` on 326 files. Do not reformat upstream.
 v2/rn/vendor/react-native-0.88/
+
+# Vendored upstream livekit-client 2.26.2 UMD (P5, MatrixRTC) — not
+# our code. The bridge page loads it via file:// with no build step.
+# Do not reformat upstream; update by re-copying from node_modules
+# after `npm install livekit-client`.
+v2/comms/livekit-client.umd.js

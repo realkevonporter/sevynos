@@ -28,6 +28,9 @@
 //   addIceCandidate(call, candidate) -> void
 //   takeCandidates(callId) -> [{candidate, sdpMid, sdpMLineIndex}]
 //   endCall(callId) -> void
+//   joinLiveKit({callId, url, token, video}) -> {ok}   (MatrixRTC: media
+//     via the LiveKit SFU instead of P2P; the daemon supplies the JWT)
+//   leaveLiveKit(callId) -> void
 //   mediaState() -> "none" | "connecting" | "connected"
 //   close() -> void
 
@@ -67,6 +70,18 @@ export class NullBridge {
     return [];
   }
   async endCall() {}
+  // MatrixRTC on a NullBridge box is signaling-only, exactly like a
+  // legacy NullBridge call: no LiveKit room exists, so joining one
+  // reports { ok: false, media: "none" } (not a throw — the daemon
+  // must be able to tell "no media engine" apart from a failed
+  // LiveKit join and carry the call signaling-only, same as legacy)
+  // and leaving is a no-op.
+  async joinLiveKit() {
+    return { ok: false, media: "none" };
+  }
+  async leaveLiveKit() {
+    return { ok: true };
+  }
   mediaState() {
     return "none";
   }
@@ -120,6 +135,7 @@ export class ChromiumBridge {
     this.sessionId = null;
     this.targetId = null;
     this.calls = new Map(); // callId -> { video }
+    this.liveKitCalls = new Set(); // callIds with a live LiveKit room
     this.candidateQueue = new Map(); // callId -> [candidate, ...]
     this.started = false;
     this.starting = null; // in-flight ensureStarted() promise (mutex)
@@ -427,20 +443,51 @@ export class ChromiumBridge {
     }
   }
 
+  // MatrixRTC: join the LiveKit room for a call. The daemon supplies
+  // the SFU url + JWT; the page connects, publishes the cached local
+  // stream and subscribes to remote tracks. The callId is tracked
+  // here (liveKitCalls) so mediaState knows a LiveKit room is live
+  // even though `calls` (P2P) is empty. A page-side failure (bad
+  // token, unreachable SFU, publish error) throws — the daemon logs
+  // it and the call stays signaling-only.
+  async joinLiveKit({ callId, url, token, video }) {
+    await this.ensureStarted();
+    const result = await this.callFn("joinLiveKit", { callId, url, token, video });
+    this.liveKitCalls.add(callId);
+    return result;
+  }
+
+  // Best-effort: the page may already be gone (shutdown / crash), so
+  // a failed leave must not throw into the daemon's hangup path.
+  async leaveLiveKit(callId) {
+    this.liveKitCalls.delete(callId);
+    if (this.started) {
+      try {
+        await this.callFn("leaveLiveKit", { callId });
+      } catch {
+        /* page may be gone */
+      }
+    }
+  }
+
   mediaState() {
     if (!this.started) return "none";
     // Synchronous view is not available over CDP; the daemon refreshes
     // this from getStats when reporting. "connecting" while any call
     // is live, "connected" once frames flow (see refreshMediaState).
-    return this.calls.size > 0 ? "connecting" : "none";
+    // A live LiveKit room counts exactly like a live P2P call.
+    return this.calls.size > 0 || this.liveKitCalls.size > 0 ? "connecting" : "none";
   }
 
   async refreshMediaState() {
-    if (!this.started || this.calls.size === 0) return "none";
+    if (!this.started || (this.calls.size === 0 && this.liveKitCalls.size === 0))
+      return "none";
     try {
       const stats = await this.rawMediaState();
       // "connected" means frames are actually flowing — ICE connected
       // without frames is still "connecting" here, never faked.
+      // getStats reports LiveKit frames + room state the same way, so
+      // this check covers both P2P and LiveKit calls.
       if (stats && stats.framesReceived > 0 && stats.connectionState === "connected") {
         return "connected";
       }
@@ -452,7 +499,7 @@ export class ChromiumBridge {
 
   // Raw getStats numbers for the daemon's diagnostics log.
   async rawMediaState() {
-    if (!this.started || this.calls.size === 0) {
+    if (!this.started || (this.calls.size === 0 && this.liveKitCalls.size === 0)) {
       return { connectionState: "none", framesReceived: 0, calls: 0 };
     }
     return await this.callFn("getStats", {});
