@@ -10,6 +10,12 @@
  *   sevyn-loader reinstall <id>          reinstall from pristine
  *   sevyn-loader list                    print installed apps
  *   sevyn-loader verify <bundle.sevyn>   verify only, do not install
+ *                 On success prints a machine-readable summary to
+ *                 stdout (one key=value per line): id, name, version,
+ *                 system (0|1), signature (none|self-signed|trusted),
+ *                 permissions (comma-separated, empty if none). On
+ *                 failure prints `error=<reason>` to stdout and exits
+ *                 2 (bad bundle) or 3 (policy refusal).
  *
  * Exit codes: 0 ok; 1 usage error; 2 operation failed (bad bundle,
  * missing file, I/O); 3 policy refusal (protected app, system-app
@@ -1316,97 +1322,168 @@ static int cmd_list(void)
     return 0;
 }
 
-static int cmd_verify(const char *bundle_path)
+/* Print a machine-readable failure to stdout: a single `error=<reason>`
+ * line. Newlines in the reason are folded to spaces so the line stays
+ * one line (the UI parses stdout as key=value lines). The log_line
+ * calls at each failure site are kept — this is in addition to them. */
+static void verify_error(const char *fmt, ...)
+{
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    for (char *p = buf; *p; p++)
+        if (*p == '\n' || *p == '\r')
+            *p = ' ';
+    printf("error=%s\n", buf);
+    fflush(stdout);
+}
+
+/* Verify one bundle extracted into tmp_dir. Prints the machine-readable
+ * summary to stdout on success, `error=<reason>` on failure. */
+static int verify_bundle(const char *bundle_path, const char *tmp_dir)
 {
     char err[512];
+    if (unzip_bundle(bundle_path, tmp_dir) != 0) {
+        log_line("LOADER verify failed: cannot unzip %s", bundle_path);
+        verify_error("cannot unzip %s", bundle_path);
+        return 2;
+    }
+    char *manifest_path = path_join(tmp_dir, "manifest.json");
+    char *hbc_path = path_join(tmp_dir, "app.hbc");
+    size_t mlen = 0;
+    char *mdata = manifest_path ? read_file(manifest_path, &mlen) : NULL;
+    if (!mdata) {
+        log_line("LOADER verify failed: bundle has no manifest.json");
+        verify_error("bundle has no manifest.json");
+        free(manifest_path);
+        free(hbc_path);
+        return 2;
+    }
+    char jerr[256];
+    jval_t *root = json_parse(mdata, jerr, sizeof(jerr));
+    free(mdata);
+    if (!root) {
+        log_line("LOADER verify failed: manifest parse error: %s", jerr);
+        verify_error("manifest parse error: %s", jerr);
+        free(manifest_path);
+        free(hbc_path);
+        return 2;
+    }
+    struct manifest m;
+    int sig_ok = 0;
+    if (parse_manifest(root, &m, err, sizeof(err), &sig_ok) != 0) {
+        json_free(root);
+        log_line("LOADER verify failed: %s", err);
+        verify_error("%s", err);
+        free(manifest_path);
+        free(hbc_path);
+        return 2;
+    }
+    json_free(root);
+    if (!hbc_path || !file_exists(hbc_path)) {
+        log_line("LOADER verify failed: bundle has no app.hbc");
+        verify_error("bundle has no app.hbc");
+        manifest_free(&m);
+        free(manifest_path);
+        free(hbc_path);
+        return 2;
+    }
+    char hash[65];
+    if (sha256_file_hex(hbc_path, hash) != 0 ||
+        strcmp(hash, m.bundle_hash) != 0) {
+        log_line("LOADER verify failed: bundleHash mismatch for %s", m.id);
+        verify_error("bundleHash mismatch for %s", m.id);
+        manifest_free(&m);
+        free(manifest_path);
+        free(hbc_path);
+        return 2;
+    }
+    int trusted = (m.has_signature &&
+                   key_trusted(m.sig_key_id, m.sig_pubkey));
+    if (m.system && !trusted) {
+        log_line("LOADER verify failed: %s claims system without a "
+                 "trusted signature",
+                 m.id);
+        verify_error("%s claims system without a trusted signature", m.id);
+        manifest_free(&m);
+        free(manifest_path);
+        free(hbc_path);
+        return 3;
+    }
+    /* Mirror the install's replace-system policy so verify is truthful:
+     * replacing an installed system app needs a valid trusted signature,
+     * otherwise the dialog would offer Install and install would refuse. */
+    struct registry reg;
+    if (registry_load(&reg, err, sizeof(err)) != 0) {
+        log_line("LOADER verify failed: %s", err);
+        verify_error("%s", err);
+        manifest_free(&m);
+        free(manifest_path);
+        free(hbc_path);
+        return 2;
+    }
+    struct reg_entry *existing = registry_find(&reg, m.id);
+    if (existing && existing->system && !trusted) {
+        log_line("LOADER verify refused: replacing system app %s requires "
+                 "a trusted signature",
+                 m.id);
+        verify_error("replacing system app %s requires a trusted signature",
+                     m.id);
+        registry_free(&reg);
+        manifest_free(&m);
+        free(manifest_path);
+        free(hbc_path);
+        return 3;
+    }
+    registry_free(&reg);
+    log_line("LOADER verified %s %s (system=%d signature=%s trusted=%d)",
+             m.id, m.version, m.system,
+             m.has_signature ? "yes" : "no", trusted);
+    /* Machine-readable summary on stdout (one key=value per line; the
+     * value is the rest of the line after the first '=' — names may
+     * contain spaces and '='; newlines are excluded by manifest
+     * validation). */
+    const char *sig =
+        !m.has_signature ? "none" : (trusted ? "trusted" : "self-signed");
+    printf("id=%s\n", m.id);
+    printf("name=%s\n", m.name);
+    printf("version=%s\n", m.version);
+    printf("system=%d\n", m.system);
+    printf("signature=%s\n", sig);
+    printf("permissions=");
+    for (size_t i = 0; i < m.npermissions; i++)
+        printf("%s%s", i ? "," : "", m.permissions[i]);
+    printf("\n");
+    fflush(stdout);
+    manifest_free(&m);
+    free(manifest_path);
+    free(hbc_path);
+    return 0;
+}
+
+static int cmd_verify(const char *bundle_path)
+{
     if (!file_exists(bundle_path)) {
         log_line("LOADER verify failed: bundle not found: %s", bundle_path);
+        verify_error("bundle not found: %s", bundle_path);
         return 2;
     }
     char tmp_tmpl[PATH_MAX];
     if (snprintf(tmp_tmpl, sizeof(tmp_tmpl), "/tmp/.sevyn-verify-XXXXXX") >=
         (int)sizeof(tmp_tmpl)) {
         log_line("LOADER verify failed: path too long");
+        verify_error("path too long");
         return 2;
     }
     char *tmp_dir = mkdtemp(tmp_tmpl);
     if (!tmp_dir) {
         log_line("LOADER verify failed: mkdtemp: %s", strerror(errno));
+        verify_error("cannot create temp dir: %s", strerror(errno));
         return 2;
     }
-    int rc = 2;
-    if (unzip_bundle(bundle_path, tmp_dir) != 0) {
-        log_line("LOADER verify failed: cannot unzip %s", bundle_path);
-        goto out;
-    }
-    {
-        char *manifest_path = path_join(tmp_dir, "manifest.json");
-        char *hbc_path = path_join(tmp_dir, "app.hbc");
-        size_t mlen = 0;
-        char *mdata = manifest_path ? read_file(manifest_path, &mlen) : NULL;
-        if (!mdata) {
-            log_line("LOADER verify failed: bundle has no manifest.json");
-            free(manifest_path);
-            free(hbc_path);
-            goto out;
-        }
-        char jerr[256];
-        jval_t *root = json_parse(mdata, jerr, sizeof(jerr));
-        free(mdata);
-        if (!root) {
-            log_line("LOADER verify failed: manifest parse error: %s", jerr);
-            free(manifest_path);
-            free(hbc_path);
-            goto out;
-        }
-        struct manifest m;
-        int sig_ok = 0;
-        if (parse_manifest(root, &m, err, sizeof(err), &sig_ok) != 0) {
-            json_free(root);
-            log_line("LOADER verify failed: %s", err);
-            free(manifest_path);
-            free(hbc_path);
-            goto out;
-        }
-        json_free(root);
-        if (!hbc_path || !file_exists(hbc_path)) {
-            log_line("LOADER verify failed: bundle has no app.hbc");
-            manifest_free(&m);
-            free(manifest_path);
-            free(hbc_path);
-            goto out;
-        }
-        char hash[65];
-        if (sha256_file_hex(hbc_path, hash) != 0 ||
-            strcmp(hash, m.bundle_hash) != 0) {
-            log_line("LOADER verify failed: bundleHash mismatch for %s",
-                     m.id);
-            manifest_free(&m);
-            free(manifest_path);
-            free(hbc_path);
-            goto out;
-        }
-        int trusted = (m.has_signature &&
-                       key_trusted(m.sig_key_id, m.sig_pubkey));
-        if (m.system && !trusted) {
-            log_line("LOADER verify failed: %s claims system without a "
-                     "trusted signature",
-                     m.id);
-            manifest_free(&m);
-            free(manifest_path);
-            free(hbc_path);
-            rc = 3;
-            goto out;
-        }
-        log_line("LOADER verified %s %s (system=%d signature=%s trusted=%d)",
-                 m.id, m.version, m.system,
-                 m.has_signature ? "yes" : "no", trusted);
-        manifest_free(&m);
-        free(manifest_path);
-        free(hbc_path);
-        rc = 0;
-    }
-out:
+    int rc = verify_bundle(bundle_path, tmp_dir);
     rm_rf(tmp_dir);
     return rc;
 }

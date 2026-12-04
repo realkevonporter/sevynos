@@ -59,6 +59,9 @@ fs.writeFileSync(
     ";\n" +
     "export * as grid from " +
     JSON.stringify(path.join(__dirname, "..", "src", "files-grid.ts")) +
+    ";\n" +
+    "export * as appInstall from " +
+    JSON.stringify(path.join(__dirname, "..", "..", "rn", "renderer", "app-install.ts")) +
     ";\n",
 );
 
@@ -82,6 +85,7 @@ const {
   fileAssociations,
   openFile,
   grid,
+  appInstall,
 } = require(bundle);
 
 const cutDir = {
@@ -938,6 +942,159 @@ check("grid: rows and wrapper height follow the slot count", () => {
 check("grid: accentTint renders an accent fill as rgba()", () => {
   assert.equal(grid.accentTint("#5B5BD6", 0.12), "rgba(91, 91, 214, 0.12)");
   assert.equal(grid.accentTint("#FF6B4A", 0.2), "rgba(255, 107, 74, 0.2)");
+});
+
+// --- .sevyn double-click install (Option B) ----------------------------
+// The shared helper (v2/rn/renderer/app-install.ts): the verify
+// output parser, the verify/install CLI calls over an injected exec,
+// the .sevyn test, and the shell quoting.
+const VALID_VERIFY_OUT =
+  "id=myapp\n" +
+  "name=My Cool App\n" +
+  "version=1.2.3\n" +
+  "system=1\n" +
+  "signature=self-signed\n" +
+  "permissions=status.read,camera\n";
+
+check("app-install: parseVerifyOutput parses the six verify lines", () => {
+  assert.deepEqual(appInstall.parseVerifyOutput(VALID_VERIFY_OUT), {
+    ok: true,
+    id: "myapp",
+    name: "My Cool App",
+    version: "1.2.3",
+    system: true,
+    signature: "self-signed",
+    permissions: ["status.read", "camera"],
+  });
+});
+
+check("app-install: parseVerifyOutput turns an error line into a failure", () => {
+  assert.deepEqual(
+    appInstall.parseVerifyOutput("error=unknown permission: camera.record\n"),
+    { ok: false, error: "unknown permission: camera.record" },
+  );
+});
+
+check("app-install: parseVerifyOutput keeps an = inside the app name", () => {
+  const parsed = appInstall.parseVerifyOutput(
+    "id=pro\nname=App = Pro\nversion=2.0.0\nsystem=0\nsignature=none\npermissions=\n",
+  );
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.name, "App = Pro");
+});
+
+check("app-install: parseVerifyOutput reads empty permissions as none", () => {
+  const parsed = appInstall.parseVerifyOutput(
+    "id=plain\nname=Plain\nversion=1.0.0\nsystem=0\nsignature=trusted\npermissions=\n",
+  );
+  assert.deepEqual(parsed, {
+    ok: true,
+    id: "plain",
+    name: "Plain",
+    version: "1.0.0",
+    system: false,
+    signature: "trusted",
+    permissions: [],
+  });
+});
+
+check("app-install: parseVerifyOutput refuses missing or invalid fields", () => {
+  // Missing the version line.
+  assert.equal(
+    appInstall.parseVerifyOutput("id=x\nname=X\nsystem=0\nsignature=none\npermissions=\n")
+      .ok,
+    false,
+  );
+  // system is not 0/1.
+  assert.equal(
+    appInstall.parseVerifyOutput(
+      "id=x\nname=X\nversion=1.0.0\nsystem=2\nsignature=none\npermissions=\n",
+    ).ok,
+    false,
+  );
+  // signature is not one of none/self-signed/trusted.
+  assert.equal(
+    appInstall.parseVerifyOutput(
+      "id=x\nname=X\nversion=1.0.0\nsystem=0\nsignature=signed\npermissions=\n",
+    ).ok,
+    false,
+  );
+  // A line with no = is not verify output.
+  assert.equal(appInstall.parseVerifyOutput("garbage line\n").ok, false);
+});
+
+check("app-install: verifyBundle runs sevyn app verify and parses the reply", () => {
+  const seen = [];
+  const exec = (cmdline) => {
+    seen.push(cmdline);
+    return { code: 0, out: VALID_VERIFY_OUT };
+  };
+  const result = appInstall.verifyBundle(exec, "/data/My Cool App.sevyn");
+  assert.deepEqual(seen, ['sevyn app verify "/data/My Cool App.sevyn"']);
+  assert.equal(result.ok, true);
+  assert.equal(result.id, "myapp");
+  assert.equal(result.name, "My Cool App");
+});
+
+check("app-install: verifyBundle carries the loader's error on a bad bundle", () => {
+  const exec = () => ({ code: 2, out: "error=unknown permission: nope\n" });
+  assert.deepEqual(appInstall.verifyBundle(exec, "/data/bad.sevyn"), {
+    ok: false,
+    error: "unknown permission: nope",
+  });
+  // No output at all: the fallback names the file.
+  const silent = () => ({ code: 2, out: "" });
+  assert.deepEqual(appInstall.verifyBundle(silent, "/data/bad.sevyn"), {
+    ok: false,
+    error: "could not verify bad.sevyn",
+  });
+});
+
+check("app-install: installBundle runs sevyn app install and returns the id", () => {
+  const seen = [];
+  const exec = (cmdline) => {
+    seen.push(cmdline);
+    return { code: 0, out: "installed /data/My Cool App.sevyn\n" };
+  };
+  const result = appInstall.installBundle(exec, "/data/My Cool App.sevyn", "myapp");
+  assert.deepEqual(seen, ['sevyn app install "/data/My Cool App.sevyn"']);
+  assert.deepEqual(result, { ok: true, id: "myapp" });
+});
+
+check("app-install: installBundle reports a failed install", () => {
+  // appd's ERR line reaches stderr, so stdout is empty: the fallback
+  // names the file.
+  const silent = () => ({ code: 1, out: "" });
+  assert.deepEqual(appInstall.installBundle(silent, "/data/My Cool App.sevyn", "myapp"), {
+    ok: false,
+    error: "could not install My Cool App.sevyn",
+  });
+  // A raw ERR line in the output is unwrapped to the reason.
+  const errLine = () => ({ code: 1, out: "ERR loader rc=2\n" });
+  assert.deepEqual(appInstall.installBundle(errLine, "/data/bad.sevyn", "bad"), {
+    ok: false,
+    error: "loader rc=2",
+  });
+});
+
+check("app-install: isSevynBundle matches .sevyn case-insensitively", () => {
+  assert.equal(appInstall.isSevynBundle("/data/app.sevyn"), true);
+  assert.equal(appInstall.isSevynBundle("/data/app.SEVYN"), true);
+  assert.equal(appInstall.isSevynBundle("/data/My App.Sevyn"), true);
+  assert.equal(appInstall.isSevynBundle("/data/app.sevyn.txt"), false);
+  assert.equal(appInstall.isSevynBundle("/data/app.zip"), false);
+  assert.equal(appInstall.isSevynBundle("/data/sevyn"), false);
+  assert.equal(appInstall.isSevynBundle("/data/.sevyn"), false);
+});
+
+check("app-install: quoteShellArg double-quotes with backslash escaping", () => {
+  assert.equal(appInstall.quoteShellArg("/data/My App.sevyn"), '"/data/My App.sevyn"');
+  assert.equal(appInstall.quoteShellArg('a"b\\c'), '"a\\"b\\\\c"');
+});
+
+check("file-icons: a .sevyn bundle is an archive tile", () => {
+  assert.equal(icons.fileTileForEntry("myapp.sevyn", "file").kind, "archive");
+  assert.equal(icons.fileTileForEntry("myapp.SEVYN", "file").kind, "archive");
 });
 
 console.log(`\nfiles units: ${passed} checks passed`);

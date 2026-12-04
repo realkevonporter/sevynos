@@ -2204,6 +2204,124 @@ async function main() {
     notesOps ? `${notesTexts.length} texts` : "no ops",
   );
 
+  // .sevyn double-click install (Option B): opening a bundle in
+  // Files verifies it, asks in a confirm dialog, and installs on
+  // Install — the same install the terminal `app install` below
+  // performs, driven through the Files UI instead. The UI runs
+  // headless here (windowed apps log no ops): a probe run finds
+  // the bundle row, a dialog-probe run opens it and reads the
+  // Install button's rect off the dialog screen, and the install
+  // run taps that rect — the Calculator probe-then-input pattern,
+  // extended across the dialog boundary, because the button rect
+  // is only known once the dialog is open. This sits BEFORE the
+  // terminal installs below, so the Files UI performs the FIRST
+  // install of tictactoe-rn (the terminal install that follows is
+  // a reinstall, which the loader allows — it moves the existing
+  // install aside first). What this does NOT prove: the windowed
+  // double-click itself (pointer path + compositor frame) — the
+  // headless taps drive the same pressEntry / openFileEntry /
+  // dialog handlers the windowed UI uses, but the physical
+  // double-click timing is not exercised here.
+  const sevynStaged = await termCmd(
+    b,
+    "files copy /usr/share/sevyn/test-bundles/tictactoe-rn.sevyn /data/tictactoe-rn.sevyn",
+  );
+  check("files: stage tictactoe-rn bundle into /data", !!sevynStaged);
+  const filesProbe = await appRun(
+    "files",
+    "--name Files --color #3b82f6 --glyph F --permissions cli.exec",
+  );
+  const filesProbeTexts = opsTexts(filesProbe);
+  const bundleCenter = filesProbe ? textCenter(filesProbe, "tictactoe-rn.sevyn") : null;
+  const bundleRow = bundleCenter
+    ? pressableFor(filesProbe, bundleCenter.x, bundleCenter.y)
+    : null;
+  check(
+    "files: .sevyn bundle listed in Files (/data)",
+    !!filesProbe && !!bundleRow,
+    filesProbe ? `${filesProbeTexts.length} texts` : "no ops",
+  );
+  // The dialog probe: tap the row twice (select-again-to-open —
+  // the first tap selects, the second opens) and read the dialog
+  // off the final screen.
+  let installButton = null;
+  if (bundleRow) {
+    await termCmd(
+      b,
+      `files write /tmp/m9-in-files-dialog.txt 1000 tap ${Math.round(bundleRow.x)} ${Math.round(bundleRow.y)};2500 tap ${Math.round(bundleRow.x)} ${Math.round(bundleRow.y)}`,
+    );
+    const filesDialogOps = await appRun(
+      "files",
+      "--name Files --color #3b82f6 --glyph F --permissions cli.exec --input /tmp/m9-in-files-dialog.txt",
+      10,
+      true,
+    );
+    const filesDialogTexts = opsTexts(filesDialogOps);
+    const installCenter = filesDialogOps ? textCenter(filesDialogOps, "Install") : null;
+    installButton = installCenter
+      ? pressableFor(filesDialogOps, installCenter.x, installCenter.y)
+      : null;
+    check(
+      "files: opening .sevyn shows the install dialog",
+      !!filesDialogOps &&
+        filesDialogTexts.some((t) => t.includes("Install Tic Tac Toe (RN)?")) &&
+        filesDialogTexts.some((t) => t.includes("Version 1.0.0")) &&
+        filesDialogTexts.some((t) => t.includes("No permissions requested.")) &&
+        !!installButton,
+      filesDialogOps ? `${filesDialogTexts.length} texts` : "no ops",
+    );
+  } else {
+    check(
+      "files: opening .sevyn shows the install dialog",
+      false,
+      "bundle row not found",
+    );
+  }
+  // The install run: select, open, then tap Install (the button
+  // rect the dialog probe read). The 2 s gap after the open tap
+  // leaves room for the synchronous verify before the Install tap
+  // lands; the 12 s run leaves room for the install itself.
+  if (installButton) {
+    await termCmd(
+      b,
+      `files write /tmp/m9-in-files-install.txt 1000 tap ${Math.round(bundleRow.x)} ${Math.round(bundleRow.y)};2500 tap ${Math.round(bundleRow.x)} ${Math.round(bundleRow.y)};4500 tap ${Math.round(installButton.x)} ${Math.round(installButton.y)}`,
+    );
+    const filesInstallOps = await appRun(
+      "files",
+      "--name Files --color #3b82f6 --glyph F --permissions cli.exec --input /tmp/m9-in-files-install.txt",
+      12,
+      true,
+    );
+    const filesInstallTexts = opsTexts(filesInstallOps);
+    check(
+      "files: Install installs the bundle (status line)",
+      !!filesInstallOps &&
+        filesInstallTexts.some((t) => t.includes("Installed Tic Tac Toe (RN)")) &&
+        !filesInstallTexts.some((t) => t.includes("Install Tic Tac Toe (RN)?")),
+      filesInstallOps ? `${filesInstallTexts.length} texts` : "no ops",
+    );
+  } else {
+    check(
+      "files: Install installs the bundle (status line)",
+      false,
+      "Install button not found",
+    );
+  }
+  // Registry proof: the app installed through the UI mounts
+  // headlessly — the same mount the terminal install asserts below.
+  const filesInstalledOps = await appRun(
+    "tictactoe-rn",
+    "--name Tictactoe --color #5B5BD6 --glyph X",
+  );
+  const filesInstalledTexts = opsTexts(filesInstalledOps);
+  check(
+    "files: bundle installed via Files runs (in the registry)",
+    !!filesInstalledOps &&
+      filesInstalledTexts.includes("Tic Tac Toe") &&
+      filesInstalledTexts.includes("X's turn"),
+    filesInstalledOps ? `${filesInstalledTexts.length} texts` : "no ops",
+  );
+
   // P1-C: the Phase 1 React Native test apps — built at image-build
   // time from v2/apps/test/rn-*/ and staged into test-bundles/ (the m9
   // image has no app-build toolchain on-device, so they cannot be

@@ -99,6 +99,12 @@ import {
   useMarqueeSelection,
   type MarqueeRect,
 } from "../../rn/renderer/marquee";
+import {
+  installBundle,
+  isSevynBundle,
+  verifyBundle,
+  type VerifyInfo,
+} from "../../rn/renderer/app-install";
 
 export const DESKTOP_DIR = "/data/Desktop";
 
@@ -147,7 +153,7 @@ function tileKindFor(name: string, kind: "file" | "directory"): DesktopTileKind 
   if (["mp4", "mkv", "webm", "mov"].includes(ext)) return "video";
   if (["ts", "tsx", "js", "jsx", "json", "py", "rs", "cpp", "c", "h", "sh"].includes(ext))
     return "code";
-  if (["zip", "tar", "gz", "tgz"].includes(ext)) return "archive";
+  if (["zip", "tar", "gz", "tgz", "sevyn"].includes(ext)) return "archive";
   if (["txt", "md", "log", "pdf", "doc", "docx"].includes(ext)) return "document";
   return "file";
 }
@@ -285,6 +291,18 @@ function q(s: string): string {
   return '"' + s.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
 }
 
+// Sevyn.exec returns "<exit-code>\n<output>" (or an "ERR ..." string
+// with no newline when the call is refused) — the runCli shape from
+// the apps' cli.ts, local here because the shell cannot import from
+// v2/apps/src.
+function shellExec(cmdline: string): { code: number; out: string } {
+  const raw = Sevyn.exec(cmdline);
+  const nl = raw.indexOf("\n");
+  if (nl < 0) return { code: -1, out: raw };
+  const code = parseInt(raw.slice(0, nl), 10);
+  return { code: Number.isNaN(code) ? -1 : code, out: raw.slice(nl + 1) };
+}
+
 // First unused name: "New folder", "New folder 2", ... (same for
 // "New text file.txt").
 function unusedName(taken: Set<string>, base: string, suffix: string): string {
@@ -310,6 +328,12 @@ export function DesktopIcons(props: DesktopIconsProps): React.ReactElement {
   const [, setRefresh] = React.useState(0);
   // Right-click menu anchor (gap unit 11): null when closed.
   const [menu, setMenu] = React.useState<{ x: number; y: number } | null>(null);
+  // .sevyn double-click install (Option B): the verified bundle
+  // awaiting the user's Install/Cancel — null when no dialog is open.
+  const [installDialog, setInstallDialog] = React.useState<{
+    path: string;
+    info: VerifyInfo;
+  } | null>(null);
   const entries = listDesktopEntries();
   const taken = new Set(entries.map((e) => e.name));
   const columns = desktopColumns(size.width);
@@ -403,12 +427,53 @@ export function DesktopIcons(props: DesktopIconsProps): React.ReactElement {
     : null;
 
   function openInFiles(entry: DesktopEntry): void {
+    const fullPath = DESKTOP_DIR + "/" + entry.name;
+    // A .sevyn bundle installs (verify → confirm dialog), it never
+    // opens in Files — the same flow as Files' double-click.
+    if (entry.kind === "file" && isSevynBundle(fullPath)) {
+      const result = verifyBundle(shellExec, fullPath);
+      if (!result.ok) {
+        // The desktop has no error surface (other failures here log
+        // and move on too) — the reason goes to the log.
+        Sevyn.log("DESKTOP install failed " + entry.name + ": " + result.error);
+        return;
+      }
+      setInstallDialog({
+        path: fullPath,
+        info: {
+          id: result.id,
+          name: result.name,
+          version: result.version,
+          system: result.system,
+          signature: result.signature,
+          permissions: result.permissions,
+        },
+      });
+      return;
+    }
     // Files always opens at /data root — the parent of any desktop
     // entry — so launching it is the open, for folders and files.
     // Through the shell's launch path, so a tap gets the same
     // "Starting…" feedback (and focus behaviour) as a dock tap.
     Sevyn.log("DESKTOP open " + DESKTOP_DIR + "/" + entry.name);
     props.onLaunch("files");
+  }
+
+  function confirmBundleInstall(): void {
+    if (!installDialog) return;
+    const { path: bundlePath, info } = installDialog;
+    const result = installBundle(shellExec, bundlePath, info.id);
+    setInstallDialog(null);
+    if (!result.ok) {
+      Sevyn.log("DESKTOP install failed " + info.name + ": " + result.error);
+      return;
+    }
+    Sevyn.log("DESKTOP installed " + info.id);
+    // The listing is re-read on every render, so this re-lists the
+    // desktop at once (appd broadcasts EVENT INSTALLED, but an
+    // install launches nothing, so no LAUNCHED event re-renders
+    // the shell on its own).
+    setRefresh((r) => r + 1);
   }
 
   function newFolder(): void {
@@ -652,6 +717,100 @@ export function DesktopIcons(props: DesktopIconsProps): React.ReactElement {
           ]}
           onDismiss={() => setMenu(null)}
         />
+      ) : null}
+      {/* .sevyn install confirm (Option B): the same dialog as
+          Files — alert tokens, Cancel leading / Install trailing.
+          The buttons exist only while it is open, so they never
+          shift the focus order. */}
+      {installDialog ? (
+        <View
+          style={{
+            position: "absolute",
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+            backgroundColor: "#00000066",
+            justifyContent: "center",
+            alignItems: "center",
+          }}
+        >
+          <View
+            style={{
+              width: tokens.dialog.alertWidth,
+              borderRadius: tokens.dialog.alertRadius,
+              backgroundColor: "#ffffff",
+              padding: tokens.dialog.alertPadding,
+            }}
+          >
+            <Text style={{ fontSize: 16, fontWeight: "bold", color: "#111827" }}>
+              Install {installDialog.info.name}?
+            </Text>
+            <Text style={{ fontSize: 14, color: "#374151", marginTop: 8 }}>
+              Version {installDialog.info.version}
+            </Text>
+            {installDialog.info.system ? (
+              <Text style={{ fontSize: 14, color: "#374151", marginTop: 4 }}>
+                This is a system app.
+              </Text>
+            ) : null}
+            <Text style={{ fontSize: 14, color: "#374151", marginTop: 8 }}>
+              {installDialog.info.permissions.length === 0
+                ? "No permissions requested."
+                : "This app requests:"}
+            </Text>
+            {installDialog.info.permissions.map((p) => (
+              <Text key={p} style={{ fontSize: 14, color: "#374151", marginTop: 4 }}>
+                - {p}
+              </Text>
+            ))}
+            {installDialog.info.signature === "self-signed" ? (
+              <Text style={{ fontSize: 14, color: "#374151", marginTop: 8 }}>
+                This app is self-signed — it was not signed with a trusted SevynOS key.
+              </Text>
+            ) : null}
+            <View style={{ flexDirection: "row", marginTop: 12 }}>
+              <Pressable
+                onPress={() => setInstallDialog(null)}
+                style={{
+                  width: tokens.dialog.buttonMinWidth,
+                  height: tokens.dialog.buttonHeight,
+                  borderRadius: tokens.dialog.buttonRadius,
+                  backgroundColor: "#e5e7eb",
+                  justifyContent: "center",
+                  alignItems: "center",
+                  marginRight: tokens.dialog.buttonGap,
+                }}
+              >
+                <Text style={{ fontSize: 15, color: "#111827", textAlign: "center" }}>
+                  Cancel
+                </Text>
+              </Pressable>
+              <Pressable
+                onPress={confirmBundleInstall}
+                style={{
+                  width: tokens.dialog.buttonMinWidth,
+                  height: tokens.dialog.buttonHeight,
+                  borderRadius: tokens.dialog.buttonRadius,
+                  backgroundColor: "#5B5BD6",
+                  justifyContent: "center",
+                  alignItems: "center",
+                }}
+              >
+                <Text
+                  style={{
+                    fontSize: 15,
+                    fontWeight: "bold",
+                    color: "#ffffff",
+                    textAlign: "center",
+                  }}
+                >
+                  Install
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+        </View>
       ) : null}
     </View>
   );

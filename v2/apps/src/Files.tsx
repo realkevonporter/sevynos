@@ -129,6 +129,12 @@ import {
   type FilesView,
 } from "./files-grid";
 import { appForPath, extensionOf } from "./file-associations";
+import {
+  installBundle,
+  isSevynBundle,
+  verifyBundle,
+  type VerifyInfo,
+} from "../../rn/renderer/app-install";
 
 type Entry = { type: string; name: string };
 
@@ -305,6 +311,12 @@ export function Files(): React.ReactElement {
     y: number;
     target: string | null;
   } | null>(null);
+  // .sevyn double-click install (Option B): the verified bundle
+  // awaiting the user's Install/Cancel — null when no dialog is open.
+  const [installDialog, setInstallDialog] = React.useState<{
+    path: string;
+    info: VerifyInfo;
+  } | null>(null);
   const seenMounts = React.useRef<Set<string>>(new Set(volumes.map((v) => v.mountPoint)));
   // The volume-refresh interval reads the path through a ref, so the
   // effect below can run once with an empty dep list (see Camera.tsx).
@@ -350,6 +362,9 @@ export function Files(): React.ReactElement {
       return;
     }
     setError(null);
+    // Navigating away closes the install dialog (Install/Cancel
+    // close it too — it never survives a listing change).
+    setInstallDialog(null);
     setPath(next);
     setEntries(r.entries);
     setSelection(clearSelection());
@@ -424,12 +439,56 @@ export function Files(): React.ReactElement {
     return es.map((e) => e.name);
   }
 
+  // .sevyn double-click install (Option B): verify first, then ask.
+  // A failed verify says so in the error line and offers nothing; a
+  // verified bundle opens the confirm dialog — Install runs only
+  // from there, never on open.
+  function startBundleInstall(fullPath: string): void {
+    const result = verifyBundle(runCli, fullPath);
+    if (!result.ok) {
+      setError(result.error);
+      return;
+    }
+    setError(null);
+    setInstallDialog({
+      path: fullPath,
+      info: {
+        id: result.id,
+        name: result.name,
+        version: result.version,
+        system: result.system,
+        signature: result.signature,
+        permissions: result.permissions,
+      },
+    });
+  }
+
+  function confirmBundleInstall(): void {
+    if (!installDialog) return;
+    const { path: bundlePath, info } = installDialog;
+    const result = installBundle(runCli, bundlePath, info.id);
+    setInstallDialog(null);
+    if (!result.ok) {
+      setError(result.error);
+      return;
+    }
+    setStatus("Installed " + info.name);
+    Sevyn.log("FILES installed " + info.id);
+    navigate(path);
+  }
+
   // Open a file in the app for its extension (file-associations.ts):
   // launch the app with the file, so it opens there. A type with no
   // app says so on the status line; a launch that fails says so in
   // the error line.
   function openFileEntry(e: Entry): void {
     const fullPath = joinPath(path, e.name);
+    // A .sevyn bundle installs (verify → confirm dialog), it never
+    // opens in an app — file-associations has no entry for it.
+    if (e.type !== "d" && isSevynBundle(fullPath)) {
+      startBundleInstall(fullPath);
+      return;
+    }
     const appId = appForPath(fullPath);
     if (appId === null) {
       const ext = extensionOf(fullPath);
@@ -831,6 +890,18 @@ export function Files(): React.ReactElement {
   // one item. No Open / Rename / Trash — those are later gap units.
   const selectionCount = selection.selected.length;
   const countSuffix = selectionCount > 1 ? " (" + selectionCount + " items)" : "";
+  // The Install item: only when the selection is exactly one .sevyn
+  // file (the menu's target). A directory named *.sevyn is not a
+  // bundle, and multi-selections never offer Install.
+  const installTarget =
+    menu !== null &&
+    menu.target !== null &&
+    selection.selected.length === 1 &&
+    selection.selected[0] === menu.target
+      ? (entries.find(
+          (e) => e.name === menu.target && e.type !== "d" && isSevynBundle(e.name),
+        ) ?? null)
+      : null;
   const menuItems =
     menu === null
       ? []
@@ -857,6 +928,16 @@ export function Files(): React.ReactElement {
               label: "Delete" + countSuffix,
               onSelect: deleteSelected,
             },
+            ...(installTarget
+              ? [
+                  {
+                    id: "install",
+                    label: "Install",
+                    onSelect: () =>
+                      startBundleInstall(joinPath(path, installTarget.name)),
+                  },
+                ]
+              : []),
           ]
         : [{ id: "paste", label: "Paste", onSelect: paste }];
 
@@ -1442,6 +1523,101 @@ export function Files(): React.ReactElement {
           items={menuItems}
           onDismiss={() => setMenu(null)}
         />
+      ) : null}
+      {/* .sevyn install confirm (Option B): only while a verified
+          bundle awaits Install/Cancel. Alert tokens (manifest):
+          360 wide, radius 12, Cancel leading / Install trailing.
+          The buttons exist only while it is open, so they never
+          shift the focus order. */}
+      {installDialog ? (
+        <View
+          style={{
+            position: "absolute",
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+            backgroundColor: "#00000066",
+            justifyContent: "center",
+            alignItems: "center",
+          }}
+        >
+          <View
+            style={{
+              width: tokens.dialog.alertWidth,
+              borderRadius: tokens.dialog.alertRadius,
+              backgroundColor: "#ffffff",
+              padding: tokens.dialog.alertPadding,
+            }}
+          >
+            <Text style={{ fontSize: 16, fontWeight: "bold", color: "#111827" }}>
+              Install {installDialog.info.name}?
+            </Text>
+            <Text style={{ fontSize: 14, color: "#374151", marginTop: 8 }}>
+              Version {installDialog.info.version}
+            </Text>
+            {installDialog.info.system ? (
+              <Text style={{ fontSize: 14, color: "#374151", marginTop: 4 }}>
+                This is a system app.
+              </Text>
+            ) : null}
+            <Text style={{ fontSize: 14, color: "#374151", marginTop: 8 }}>
+              {installDialog.info.permissions.length === 0
+                ? "No permissions requested."
+                : "This app requests:"}
+            </Text>
+            {installDialog.info.permissions.map((p) => (
+              <Text key={p} style={{ fontSize: 14, color: "#374151", marginTop: 4 }}>
+                - {p}
+              </Text>
+            ))}
+            {installDialog.info.signature === "self-signed" ? (
+              <Text style={{ fontSize: 14, color: "#374151", marginTop: 8 }}>
+                This app is self-signed — it was not signed with a trusted SevynOS key.
+              </Text>
+            ) : null}
+            <View style={{ flexDirection: "row", marginTop: 12 }}>
+              <Pressable
+                onPress={() => setInstallDialog(null)}
+                style={{
+                  width: tokens.dialog.buttonMinWidth,
+                  height: tokens.dialog.buttonHeight,
+                  borderRadius: tokens.dialog.buttonRadius,
+                  backgroundColor: "#e5e7eb",
+                  justifyContent: "center",
+                  alignItems: "center",
+                  marginRight: tokens.dialog.buttonGap,
+                }}
+              >
+                <Text style={{ fontSize: 15, color: "#111827", textAlign: "center" }}>
+                  Cancel
+                </Text>
+              </Pressable>
+              <Pressable
+                onPress={confirmBundleInstall}
+                style={{
+                  width: tokens.dialog.buttonMinWidth,
+                  height: tokens.dialog.buttonHeight,
+                  borderRadius: tokens.dialog.buttonRadius,
+                  backgroundColor: "#5B5BD6",
+                  justifyContent: "center",
+                  alignItems: "center",
+                }}
+              >
+                <Text
+                  style={{
+                    fontSize: 15,
+                    fontWeight: "bold",
+                    color: "#ffffff",
+                    textAlign: "center",
+                  }}
+                >
+                  Install
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+        </View>
       ) : null}
     </View>
   );

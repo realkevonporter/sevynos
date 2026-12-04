@@ -450,6 +450,12 @@ static void print_usage(FILE *f)
             "                              it to appd; the loader checks\n"
             "                              the manifest, bundleHash and\n"
             "                              signature policy)\n"
+            "  sevyn app verify <bundle>\n"
+            "                              verify a .sevyn bundle without\n"
+            "                              installing it (prints id, name,\n"
+            "                              version, system, signature and\n"
+            "                              permissions; exit 0 valid, 2 bad\n"
+            "                              bundle, 3 policy refusal)\n"
             "  sevyn app close <id>\n"
             "                              stop a running app (every\n"
             "                              instance of the id; hands\n"
@@ -10484,6 +10490,11 @@ static int cmd_net(int argc, char **argv)
 #define APP_BUILD_NODE "/usr/share/sevyn/code-server/lib/node"
 #define APP_BUILD_SCRIPT "/usr/share/sevyn/app-build/build-user-app.mjs"
 
+/* The .sevyn bundle loader (same resolution as appd: SEVYN_LOADER env,
+ * default /usr/local/bin/sevyn-loader). `sevyn app verify` runs it
+ * directly — verify is read-only and needs no daemon. */
+#define LOADER_BIN "/usr/local/bin/sevyn-loader"
+
 static int cmd_app_build(int argc, char **argv)
 {
     if (argc < 4)
@@ -10638,6 +10649,62 @@ static int cmd_app_install(int argc, char **argv)
     return print_reply(line);
 }
 
+/* `sevyn app verify <bundle>`: fork/exec the loader (`sevyn-loader
+ * verify <bundle>`), forward its stdout verbatim to our own stdout,
+ * and return the loader's exit code (0 valid, 2 bad bundle, 3 policy
+ * refusal; 1 usage / loader cannot run). The loader's own log lines go
+ * to its stderr, which is inherited, so stdout stays machine-readable
+ * (id=/name=/version=/system=/signature=/permissions=, or error=). */
+static int cmd_app_verify(int argc, char **argv)
+{
+    if (argc != 4)
+        return usage();
+    const char *loader = env_or("SEVYN_LOADER", LOADER_BIN);
+    int pipefd[2];
+    if (pipe(pipefd) != 0) {
+        fprintf(stderr, "error: cannot create pipe: %s\n", strerror(errno));
+        return 1;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        fprintf(stderr, "error: fork failed: %s\n", strerror(errno));
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return 1;
+    }
+    if (pid == 0) {
+        close(pipefd[0]);
+        dup2(pipefd[1], STDOUT_FILENO);
+        close(pipefd[1]);
+        execl(loader, loader, "verify", argv[3], (char *)NULL);
+        _exit(1); /* loader cannot run */
+    }
+    close(pipefd[1]);
+    char buf[4096];
+    ssize_t r;
+    while ((r = read(pipefd[0], buf, sizeof(buf))) > 0) {
+        size_t off = 0;
+        while (off < (size_t)r) {
+            ssize_t w = write(STDOUT_FILENO, buf + off, (size_t)r - off);
+            if (w < 0) {
+                if (errno == EINTR)
+                    continue;
+                break;
+            }
+            off += (size_t)w;
+        }
+    }
+    close(pipefd[0]);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR)
+            return 1;
+    }
+    if (WIFEXITED(status))
+        return WEXITSTATUS(status);
+    return 1;
+}
+
 static int cmd_app(int argc, char **argv)
 {
     if (argc < 3)
@@ -10646,6 +10713,8 @@ static int cmd_app(int argc, char **argv)
         return cmd_app_build(argc, argv);
     if (strcmp(argv[2], "install") == 0)
         return cmd_app_install(argc, argv);
+    if (strcmp(argv[2], "verify") == 0)
+        return cmd_app_verify(argc, argv);
     if (strcmp(argv[2], "close") == 0)
         return cmd_app_close(argc, argv);
     if (argc < 4 || strcmp(argv[2], "run") != 0)
