@@ -424,6 +424,7 @@ export function Comms(): React.ReactElement {
   const [messages, setMessages] = React.useState<Msg[]>([]);
   const [draft, setDraft] = React.useState<string>("");
   const [target, setTarget] = React.useState<string>("");
+  const [dmTarget, setDmTarget] = React.useState<string>("");
   const [error, setError] = React.useState<string>("");
   const [rcs, setRcs] = React.useState(() => readRcs());
 
@@ -476,6 +477,28 @@ export function Comms(): React.ReactElement {
     }
     Sevyn.log("COMMS sent room=" + roomId);
     setMessages(readMessages(roomId));
+  }
+
+  // New message: resolve (or create) the DM room for a Matrix ID
+  // and open it, so the composer appears even when the room list
+  // is empty. Mirrors startCall's target input, but for messages.
+  async function startDm(): Promise<void> {
+    if (!dmTarget.trim()) {
+      setError("Enter a Matrix ID to message.");
+      return;
+    }
+    setError("");
+    const data = await cliJsonAsync<{ roomId: string }>(
+      "sevyn comms dm " + q(dmTarget.trim()),
+    );
+    if (!data || !data.roomId) {
+      setError("Could not start the conversation.");
+      return;
+    }
+    Sevyn.log("COMMS dm=" + data.roomId);
+    setDmTarget("");
+    setRooms(readRooms());
+    openRoom(data.roomId);
   }
 
   async function startCall(): Promise<void> {
@@ -714,6 +737,15 @@ export function Comms(): React.ReactElement {
           ) : (
             <View>
               <Text style={S.section}>CONVERSATIONS</Text>
+              <TextInput
+                style={S.input}
+                placeholder="@friend:sevynid.com"
+                value={dmTarget}
+                onChangeText={setDmTarget}
+              />
+              <Pressable style={S.button} onPress={startDm}>
+                <Text style={S.buttonText}>New message</Text>
+              </Pressable>
               {rooms.length === 0 ? (
                 <Text style={S.note}>
                   No conversations yet — they appear here after your first sync. Tap

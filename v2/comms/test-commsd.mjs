@@ -280,6 +280,40 @@ async function main() {
       const enc = r.rooms.find((x) => x.roomId === "!dm-enc:test.local");
       check("encrypted room flagged", !!enc && enc.encrypted === true);
 
+      // -- DM verb (new message flow) --------------------------------------
+      // DM resolves (or creates) the 2-member DM room for a user id
+      // and returns its room id — the app calls this from the
+      // "New message" block, then opens the room so the composer
+      // appears. A room id passes through unchanged.
+      r = await alice.c.cmd("DM @bob:test.local");
+      check(
+        "DM finds the existing DM",
+        r.ok &&
+          (r.roomId === "!dm-plain:test.local" || r.roomId === "!dm-enc:test.local"),
+        JSON.stringify(r),
+      );
+      r = await alice.c.cmd("DM @carol:test.local");
+      check(
+        "DM creates a new DM room",
+        r.ok &&
+          !!r.roomId &&
+          !["!dm-plain:test.local", "!dm-enc:test.local", "!call:test.local"].includes(
+            r.roomId,
+          ),
+        JSON.stringify(r),
+      );
+      const dmRoom = r.roomId;
+      r = await alice.c.cmd(`SEND ${dmRoom} hello in the new DM`);
+      check("alice sends into the new DM room", r.ok && !!r.eventId, JSON.stringify(r));
+      r = await alice.c.cmd("DM");
+      check("DM without a target errors", !r.ok, JSON.stringify(r));
+      r = await alice.c.cmd("DM !dm-plain:test.local");
+      check(
+        "DM passes a room id through",
+        r.ok && r.roomId === "!dm-plain:test.local",
+        JSON.stringify(r),
+      );
+
       // -- plain message ------------------------------------------------------
       r = await alice.c.cmd("SEND !dm-plain:test.local hello from alice");
       check("alice sends plain", r.ok && !!r.eventId, JSON.stringify(r));
@@ -1203,7 +1237,10 @@ async function main() {
       r = await sevynid.c.cmd("ROOMS");
       check(
         "the Sevyn ID session sees the mock rooms",
-        r.ok && r.rooms.length === 3,
+        r.ok &&
+          ["!dm-plain:test.local", "!dm-enc:test.local", "!call:test.local"].every(
+            (id) => r.rooms.some((x) => x.roomId === id),
+          ),
         r.ok ? r.rooms.map((x) => x.roomId).join(",") : JSON.stringify(r),
       );
       // Refresh: the MAS refresh_token grant rotates the access
@@ -1232,7 +1269,14 @@ async function main() {
       const roomsAfterRefresh = await waitFor(
         async () => {
           const m = await sevynid.c.cmd("ROOMS");
-          return m.ok && m.rooms.length === 3 ? m.rooms : null;
+          // The seeded rooms must be present; the count is not exact
+          // — an earlier test (the DM verb) may have created one.
+          const seeded =
+            m.ok &&
+            ["!dm-plain:test.local", "!dm-enc:test.local", "!call:test.local"].every(
+              (id) => m.rooms.some((x) => x.roomId === id),
+            );
+          return seeded ? m.rooms : null;
         },
         10000,
         "rooms to land after refresh",

@@ -80,6 +80,12 @@ const users = {
     displayname: "Bob",
     devices: {},
   },
+  // Carol has no seeded DM — the DM-verb test creates one with her.
+  "@carol:test.local": {
+    password: PASSWORD,
+    displayname: "Carol",
+    devices: {},
+  },
 };
 const tokens = new Map(); // accessToken -> { userId, deviceId }
 // Mock-MAS tokens (P3): the mock MAS issues these for @alice —
