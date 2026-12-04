@@ -523,6 +523,10 @@ function callView(c) {
     // field; the host test asserts on it where UDP is blocked and
     // frames can never flow.
     ice: c.rawMedia || null,
+    // Versions of the m.call.* events received for this call, as
+    // seen on the wire (see onTimeline). The host test asserts they
+    // are the STRING "1" (MSC2746).
+    versions: c.versions ?? null,
   };
 }
 
@@ -705,7 +709,7 @@ async function startCall(roomId, video) {
   await sendCallEvent(roomId, "m.call.invite", {
     call_id: callId,
     offer: { type: "offer", sdp: offer.sdp },
-    version: 1,
+    version: "1",
     // 180 s, not 60: the invite lifetime, the ring timer, and the
     // CDP budget must all agree — under TCG the answer prep
     // (getUserMedia + SDP) takes over a minute, so a 60 s ring
@@ -755,7 +759,7 @@ async function pumpCandidates(call) {
         await sendCallEvent(call.roomId, "m.call.candidates", {
           call_id: call.callId,
           candidates: cands,
-          version: 1,
+          version: "1",
           party_id: call.partyId,
         });
         // One line per call when the first batch goes out — the
@@ -783,7 +787,7 @@ async function answerCall(callId) {
   await sendCallEvent(call.roomId, "m.call.answer", {
     call_id: callId,
     answer: { type: "answer", sdp: answer.sdp },
-    version: 1,
+    version: "1",
     party_id: call.partyId,
   });
   call.state = "connected";
@@ -820,7 +824,7 @@ async function endCall(callId, reason) {
     call.hangupSent = true;
     void sendCallEvent(call.roomId, "m.call.hangup", {
       call_id: callId,
-      version: 1,
+      version: "1",
       party_id: call.partyId,
       reason: reason || "user hangup",
     }).catch(() => {
@@ -860,6 +864,12 @@ function onTimeline(ev, room) {
       media: "none",
       partyId: account.deviceId,
       offerSdp: offer.sdp,
+      // Versions of the m.call.* events received for this call, as
+      // seen on the wire — the host test asserts they are the
+      // STRING "1" (MSC2746). A numeric 1 fails ruma's
+      // VoipVersionId parse and Element X shows the event as
+      // "Unsupported event: invalid VoIP version ID" (2026-12-04).
+      versions: { invite: content.version },
     };
     calls.set(callId, call);
     ensureMediaPoll();
@@ -918,6 +928,7 @@ function onTimeline(ev, room) {
     if (!call || call.direction !== "outgoing" || call.state !== "ringing") return;
     const answer = content.answer;
     if (!answer || answer.type !== "answer") return;
+    call.versions = { ...call.versions, answer: content.version };
     // The answer arrived, so the invite's 180 s ring clock has done its
     // job. Replace it with a fresh 180 s for the handshake itself:
     // under TCG the answer can land near the end of the ring window,
@@ -944,6 +955,7 @@ function onTimeline(ev, room) {
   } else if (type === "m.call.candidates") {
     const call = calls.get(callId);
     if (!call) return;
+    call.versions = { ...call.versions, candidates: content.version };
     // Log receipt (count only — the candidate strings stay out of
     // the log): a call stuck at ICE "new" is almost always a
     // candidate that never arrived or never got added, and this is
@@ -968,6 +980,7 @@ function onTimeline(ev, room) {
   } else if (type === "m.call.hangup" || type === "m.call.reject") {
     const call = calls.get(callId);
     if (!call) return;
+    call.versions = { ...call.versions, hangup: content.version };
     if (call.timer) clearTimeout(call.timer);
     getBridge()
       .endCall(callId)
