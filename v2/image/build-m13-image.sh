@@ -1114,9 +1114,21 @@ fi
 # udp_tunnel, ip6_udp_tunnel, libchacha20poly1305,
 # curve25519-x86_64) resolves via modinfo. The build fails loudly
 # if the module is absent — that is the verification.
+# dGPU (nouveau): the GF65's HDMI port is wired to the NVIDIA dGPU
+# (GTX 16-series, TU116/TU117) — the Intel card only has the
+# internal panel, so without this there is no second /dev/dri/card*
+# at all and the TV can never be claimed (no signal, even with the
+# cable in at boot). nouveau is a module in linux-modules-extra
+# (CONFIG_DRM_NOUVEAU=m); stage-modules.py pulls its dep closure
+# (ttm/drm_gpuvm/drm_exec/gpu-sched/drm_ttm_helper/mxm-wmi) via
+# modinfo. It must come after i915 so Intel keeps fb0/console. The
+# signed Falcon firmware it needs on Turing is staged by
+# stage-firmware.py (nvidia/tu116/ + nvidia/tu117/) — the module
+# alone is not sufficient. The build fails loudly if the module is
+# absent — that is the verification.
 python3 "$ROOT/image/stage-modules.py" "$SYSROOT" "$kernel_version" "$STAGE" \
   virtio-gpu usbhid hid-generic xhci-pci virtio-blk virtio-net ext4 \
-  i915 iwlwifi iwlmvm mac80211 cfg80211 nvme alx \
+  i915 nouveau iwlwifi iwlmvm mac80211 cfg80211 nvme alx \
   snd-hda-intel snd-hda-codec-realtek snd-hda-codec-generic snd-hda-codec-hdmi \
   uvcvideo videodev videobuf2-common videobuf2-memops videobuf2-v4l2 \
   i2c-hid-acpi i2c-hid hid-multitouch intel-lpss-pci \
