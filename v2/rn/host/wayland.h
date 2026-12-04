@@ -28,6 +28,7 @@
 #include "file-drag.h"
 #include "genesis-presenter.h"
 #include "key-modifiers.h"
+#include "output-primary.h"
 #include "painter.h"
 #include "text-clipboard.h"
 
@@ -43,6 +44,8 @@ struct wl_data_offer;
 struct ext_session_lock_manager_v1;
 struct ext_session_lock_v1;
 struct ext_session_lock_surface_v1;
+struct zxdg_output_manager_v1;
+struct zxdg_output_v1;
 
 namespace sevyn {
 
@@ -321,6 +324,17 @@ class Wayland {
   // is missing or the device already exists.
   void maybeCreateDataDevice();
 
+  // HDMI P4 — bind the primary output: ask the xdg-output manager
+  // for one zxdg_output_v1 per bound wl_output (a no-op without a
+  // manager), then pick the primary from the records (see
+  // selectPrimaryOutput) and point output_/outputWidth_/
+  // outputHeight_/outputPreferred_ at it. requestXdgOutputs runs
+  // between the constructor's two roundtrips (the manager is bound
+  // in the first), selectPrimaryOutput after the second (the name
+  // events arrive in it).
+  void requestXdgOutputs();
+  void selectPrimaryOutput();
+
   void onFrameDone();
   void onBufferRelease(int index);
   void doPresent();
@@ -338,7 +352,9 @@ class Wayland {
   static void onRegistryGlobalRemove(void* data, wl_registry* registry,
                                      uint32_t name);
   // wl_output events: the mode events carry the output's preferred
-  // (native) mode, which sizes the fullscreen shell (M9).
+  // (native) mode, which sizes the fullscreen shell (M9). Every
+  // bound output is tracked (P4), not just the first: the mode
+  // events update the record for the output they arrived on.
   static void onOutputGeometry(void* data, wl_output* output, int32_t x,
                                int32_t y, int32_t physicalWidth,
                                int32_t physicalHeight, int32_t subpixel,
@@ -348,6 +364,21 @@ class Wayland {
                            int32_t width, int32_t height, int32_t refresh);
   static void onOutputDone(void* data, wl_output* output);
   static void onOutputScale(void* data, wl_output* output, int32_t factor);
+  // xdg-output events (P4): the compositor's per-output name is
+  // the primary marker — Genesis names its primary `SEVYN-1`
+  // (see output-primary.h). The name/description events update the
+  // record for that output; logical position/size are ignored (in
+  // mirror mode every output is at (0, 0), so position cannot pick
+  // the primary). `done` carries nothing the host needs.
+  static void onXdgOutputLogicalPosition(void* data, zxdg_output_v1* xdgOutput,
+                                         int32_t x, int32_t y);
+  static void onXdgOutputLogicalSize(void* data, zxdg_output_v1* xdgOutput,
+                                     int32_t width, int32_t height);
+  static void onXdgOutputDone(void* data, zxdg_output_v1* xdgOutput);
+  static void onXdgOutputName(void* data, zxdg_output_v1* xdgOutput,
+                              const char* name);
+  static void onXdgOutputDescription(void* data, zxdg_output_v1* xdgOutput,
+                                     const char* description);
   static void onSeatCapabilities(void* data, wl_seat* seat,
                                  uint32_t capabilities);
   static void onSeatName(void* data, wl_seat* seat, const char* name);
@@ -473,13 +504,30 @@ class Wayland {
   wl_compositor* compositor_ = nullptr;
   wl_shm* shm_ = nullptr;
   wl_output* output_ = nullptr;
-  // Preferred output mode from wl_output (M9 fullscreen): 0,0 until
-  // a mode event arrives. The shell sizes its painters to this when
-  // known, so the desktop fills the panel at native resolution.
+  // HDMI P4 — every bound wl_output, in bind order. output_ above
+  // is the SELECTED primary (the one selectPrimaryOutput picked),
+  // used for the lock surface and destroyed with the rest here;
+  // the shell sizes itself to the primary's mode (outputWidth_ /
+  // outputHeight_ below), never to the first global that happened
+  // to arrive. registryName_ is the wl_registry global id, so a
+  // global-remove can find (and drop) the record it names.
+  struct TrackedOutput {
+    uint32_t registryName = 0;
+    wl_output* output = nullptr;
+    zxdg_output_v1* xdgOutput = nullptr;
+    OutputInfo info;
+  };
+  std::vector<TrackedOutput> outputs_;
+  zxdg_output_manager_v1* xdgOutputManager_ = nullptr;
+  // Preferred output mode from the PRIMARY wl_output (M9
+  // fullscreen): 0,0 until a mode event arrives on the primary.
+  // The shell sizes its painters to this when known, so the
+  // desktop fills the panel at native resolution.
   int outputWidth_ = 0;
   int outputHeight_ = 0;
-  // True once a PREFERRED mode event arrived: preferred always wins
-  // over a merely CURRENT mode (they can differ).
+  // True once a PREFERRED mode event arrived on the primary:
+  // preferred always wins over a merely CURRENT mode (they can
+  // differ).
   bool outputPreferred_ = false;
   wl_seat* seat_ = nullptr;
   // Text clipboard (gap unit 2): the data-device manager global +

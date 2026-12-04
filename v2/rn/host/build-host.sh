@@ -70,6 +70,15 @@ LOCK_XML="$PROTOCOLS_DIR/staging/ext-session-lock/ext-session-lock-v1.xml"
   echo "error: missing $LOCK_XML (wayland-protocols staging — the lock client needs ext-session-lock-v1)" >&2
   exit 1
 }
+# xdg-output (HDMI P4: the host reads each output's name to find the
+# primary, `SEVYN-1`) ships in wayland-protocols unstable: fail
+# loudly when it is missing, so the host never silently builds
+# without its primary-output marker.
+XDG_OUTPUT_XML="$PROTOCOLS_DIR/unstable/xdg-output/xdg-output-unstable-v1.xml"
+[ -f "$XDG_OUTPUT_XML" ] || {
+  echo "error: missing $XDG_OUTPUT_XML (wayland-protocols unstable — the host needs xdg-output for HDMI P4)" >&2
+  exit 1
+}
 wayland-scanner client-header \
   "$PROTOCOLS_DIR/stable/xdg-shell/xdg-shell.xml" \
   "$BUILD_TMP/xdg-shell-client-protocol.h"
@@ -79,6 +88,9 @@ wayland-scanner client-header \
 wayland-scanner client-header \
   "$LOCK_XML" \
   "$BUILD_TMP/ext-session-lock-v1-client-protocol.h"
+wayland-scanner client-header \
+  "$XDG_OUTPUT_XML" \
+  "$BUILD_TMP/xdg-output-unstable-v1-client-protocol.h"
 wayland-scanner private-code \
   "$PROTOCOLS_DIR/stable/xdg-shell/xdg-shell.xml" \
   "$BUILD_TMP/xdg-shell-protocol.c"
@@ -88,6 +100,9 @@ wayland-scanner private-code \
 wayland-scanner private-code \
   "$LOCK_XML" \
   "$BUILD_TMP/ext-session-lock-v1-protocol.c"
+wayland-scanner private-code \
+  "$XDG_OUTPUT_XML" \
+  "$BUILD_TMP/xdg-output-unstable-v1-protocol.c"
 wayland-scanner client-header \
   "$PROTOCOLS_DIR/stable/presentation-time/presentation-time.xml" \
   "$BUILD_TMP/presentation-time-client-protocol.h"
@@ -114,6 +129,10 @@ gcc -O2 -c $(pkg-config --cflags wayland-client) \
   -I"$BUILD_TMP" \
   -o "$BUILD_TMP/ext-session-lock-v1-protocol.o" \
   "$BUILD_TMP/ext-session-lock-v1-protocol.c"
+gcc -O2 -c $(pkg-config --cflags wayland-client) \
+  -I"$BUILD_TMP" \
+  -o "$BUILD_TMP/xdg-output-unstable-v1-protocol.o" \
+  "$BUILD_TMP/xdg-output-unstable-v1-protocol.c"
 
 # The RN host: Hermes embed + Yoga + Wayland + painter + status bridge.
 # Hermes's public headers (HermesExport.h, RuntimeConfig.h) are NOT
@@ -160,6 +179,7 @@ g++ -O2 -std=c++17 -Wall -Wextra -DSEVYN_HAVE_EGL=1 -DSEVYN_HAVE_FABRIC=1 \
   "$BUILD_TMP/xdg-shell-protocol.o" \
   "$BUILD_TMP/wlr-layer-shell-unstable-v1-protocol.o" \
   "$BUILD_TMP/ext-session-lock-v1-protocol.o" \
+  "$BUILD_TMP/xdg-output-unstable-v1-protocol.o" \
   -Wl,--start-group $HERMES_LIBS "$PREFIX/lib/libyogacore.a" "$FABRIC_DIR/lib/libfabric.a" -Wl,--end-group \
   $(pkg-config --libs wayland-client wayland-cursor freetype2 libpng egl glesv2 wayland-egl) $(pkg-config --libs icu-uc icu-i18n) -lpthread -ldl -latomic
 
