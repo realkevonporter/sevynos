@@ -201,8 +201,24 @@ export function useReorderDrag(options: ReorderDragOptions): ReorderDragHandle {
   // path. Only the render is throttled — the threshold math below
   // still runs per motion, and the drop still uses the live release
   // coordinates.
+  //
+  // Tail flush: a throttled motion is only rendered if a later
+  // motion arrives past the window — the tail of a drag (the final
+  // motion(s) of a burst, e.g. under TCG where the guest dispatches
+  // queued motions in bursts) would otherwise never render, and the
+  // drag visual freezes at the last committed motion while the
+  // pointer has moved on (m9 dock-drag: the float sat one step
+  // behind, the live index stayed one behind, and the neighbour
+  // under the float read as undefined). So a throttled motion also
+  // schedules a flush for the moment the window opens: the timer
+  // commits the latest recorded position, and the commit presents
+  // (the reconciler presents on every commit). The timer is only a
+  // backstop — the synchronous commit above is still the primary
+  // path, and a motion past the window commits synchronously and
+  // drops the pending flush.
   const lastCommitMsRef = React.useRef(0);
   const latestRef = React.useRef<{ x: number; y: number } | null>(null);
+  const flushTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
 
   function commitDrag(x: number, y: number): void {
     const s = sessionRef.current;
@@ -225,6 +241,27 @@ export function useReorderDrag(options: ReorderDragOptions): ReorderDragHandle {
 
   function clearVisuals(): void {
     setDrag(null);
+  }
+
+  // Commit the latest recorded position, if the drag is still live
+  // and a position is recorded. Idempotent: commitDrag dedupes
+  // against the current drag state, so a flush after a synchronous
+  // commit is a no-op. The flush is a commit, so it restarts the
+  // throttle window from itself — otherwise a burst's tail could
+  // present twice inside one frame.
+  function flushDrag(): void {
+    flushTimerRef.current = null;
+    const latest = latestRef.current;
+    if (!latest) return;
+    lastCommitMsRef.current = Date.now();
+    commitDrag(latest.x, latest.y);
+  }
+
+  function clearFlushTimer(): void {
+    if (flushTimerRef.current !== null) {
+      clearTimeout(flushTimerRef.current);
+      flushTimerRef.current = null;
+    }
   }
 
   React.useEffect(() => {
@@ -261,7 +298,21 @@ export function useReorderDrag(options: ReorderDragOptions): ReorderDragHandle {
       // renders that freshest position.
       latestRef.current = { x: ev.x, y: ev.y };
       const now = Date.now();
-      if (!armed && now - lastCommitMsRef.current < 16) return false;
+      if (!armed && now - lastCommitMsRef.current < 16) {
+        // Throttled: schedule the tail flush (see above) so the
+        // recorded position renders within ~one frame of the window
+        // opening. Coalesced — one pending timer covers every
+        // throttled motion; each one only refreshes latestRef.
+        if (flushTimerRef.current === null) {
+          const delay = Math.max(0, 16 - (now - lastCommitMsRef.current));
+          flushTimerRef.current = setTimeout(flushDrag, delay);
+        }
+        return false;
+      }
+      // Past the window (or the arming motion): commit synchronously
+      // and drop any pending flush — the freshest position is now
+      // rendered.
+      clearFlushTimer();
       lastCommitMsRef.current = now;
       const latest = latestRef.current;
       commitDrag(latest.x, latest.y);
@@ -270,6 +321,17 @@ export function useReorderDrag(options: ReorderDragOptions): ReorderDragHandle {
     const unsubUp = subscribePointerUp((ev) => {
       const s = sessionRef.current;
       if (!s) return false;
+      // The session ends here: drop any pending tail flush, and —
+      // for a real release — commit the latest recorded position
+      // before the drop, so the visual and the drop agree. (The
+      // drop itself still uses the live release coordinates, which
+      // are authoritative.) A leave cancels the drag, so there is
+      // nothing to bring current.
+      clearFlushTimer();
+      if (s.dragging && !ev.left) {
+        const latest = latestRef.current;
+        if (latest) commitDrag(latest.x, latest.y);
+      }
       sessionRef.current = null;
       // A leave is not a release — the pointer left the surface, so
       // a drag cancels and a press that never became a drag is not a
@@ -296,6 +358,7 @@ export function useReorderDrag(options: ReorderDragOptions): ReorderDragHandle {
       return true;
     });
     return () => {
+      clearFlushTimer();
       unsubMove();
       unsubUp();
     };
@@ -308,6 +371,9 @@ export function useReorderDrag(options: ReorderDragOptions): ReorderDragHandle {
     if (typeof ev.nativeEvent.x !== "number" || typeof ev.nativeEvent.y !== "number")
       return false;
     if (optionsRef.current.canDrag && !optionsRef.current.canDrag()) return false;
+    // A new session starts clean: a flush pending from a previous
+    // drag must not commit its recorded position into this one.
+    clearFlushTimer();
     sessionRef.current = {
       pressEv: ev,
       fromIndex,
