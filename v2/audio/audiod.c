@@ -923,15 +923,131 @@ static void handle_signal(int sig) {
   }
 }
 
-static bool probe_device(void) {
+/* ------------------------------------------------------------------ */
+/* hardware mixer (HDA Master/Speaker unmute at startup)               */
+/*                                                                     */
+/* The image stages the HDA kernel modules but no audio userspace:     */
+/* no PipeWire, no PulseAudio, no alsactl/amixer, no alsactl restore   */
+/* at boot (see v2/audio/README.md). On Intel HDA / Realtek codecs    */
+/* the Master output switch powers up muted (or at 0) on a fresh      */
+/* boot, and nothing ever unmutes it — so audiod can open "default",   */
+/* decode, and write PCM while the codec gates everything to silence.  */
+/* The UI volume is in-process PCM scaling only; it never touches the  */
+/* codec. So audiod unmutes the hardware mixer itself at startup:     */
+/* still ALSA-direct, still no sound server, no amixer dependency.    */
+/* Missing elements are skipped (not every codec has "Speaker"); a     */
+/* mixer failure never fails startup — it only logs.                   */
+/* ------------------------------------------------------------------ */
+
+#define MIXER_UNMUTE_LEVEL_PERCENT 90
+
+static void unmute_mixer_element(snd_mixer_t *mixer, const char *name) {
+  snd_mixer_selem_id_t *sid = NULL;
+  snd_mixer_selem_id_alloca(&sid);
+  snd_mixer_selem_id_set_index(sid, 0);
+  snd_mixer_selem_id_set_name(sid, name);
+  snd_mixer_elem_t *elem = snd_mixer_find_selem(mixer, sid);
+  if (elem == NULL) {
+    log_line("mixer: no '%s' element, skipping", name);
+    return;
+  }
+  if (snd_mixer_selem_has_playback_switch(elem)) {
+    int rc = snd_mixer_selem_set_playback_switch_all(elem, 1);
+    if (rc < 0)
+      log_line("mixer: cannot unmute '%s': %s", name, snd_strerror(rc));
+    else
+      log_line("mixer: '%s' unmuted", name);
+  }
+  if (snd_mixer_selem_has_playback_volume(elem)) {
+    long min = 0, max = 0;
+    int rc = snd_mixer_selem_get_playback_volume_range(elem, &min, &max);
+    if (rc < 0) {
+      log_line("mixer: cannot read '%s' volume range: %s", name, snd_strerror(rc));
+      return;
+    }
+    if (max > min) {
+      long value = min + (max - min) * MIXER_UNMUTE_LEVEL_PERCENT / 100;
+      rc = snd_mixer_selem_set_playback_volume_all(elem, value);
+      if (rc < 0)
+        log_line("mixer: cannot set '%s' volume: %s", name, snd_strerror(rc));
+      else
+        log_line("mixer: '%s' volume set to %d%% (%ld of %ld)", name,
+                 MIXER_UNMUTE_LEVEL_PERCENT, value, max);
+    }
+  }
+}
+
+static void unmute_hardware_mixer(int card) {
+  if (card < 0) {
+    log_line("mixer: no hardware card for device '%s', skipping", g_device);
+    return;
+  }
+  snd_mixer_t *mixer = NULL;
+  int rc = snd_mixer_open(&mixer, 0);
+  if (rc < 0) {
+    log_line("mixer: cannot open mixer: %s — hardware volume left as-is",
+             snd_strerror(rc));
+    return;
+  }
+  char card_name[32];
+  snprintf(card_name, sizeof(card_name), "hw:%d", card);
+  rc = snd_mixer_attach(mixer, card_name);
+  if (rc < 0) {
+    log_line("mixer: cannot attach to %s: %s — hardware volume left as-is",
+             card_name, snd_strerror(rc));
+    snd_mixer_close(mixer);
+    return;
+  }
+  rc = snd_mixer_selem_register(mixer, NULL, NULL);
+  if (rc < 0) {
+    log_line("mixer: cannot register mixer: %s — hardware volume left as-is",
+             snd_strerror(rc));
+    snd_mixer_close(mixer);
+    return;
+  }
+  rc = snd_mixer_load(mixer);
+  if (rc < 0) {
+    log_line("mixer: cannot load mixer for %s: %s — hardware volume left as-is",
+             card_name, snd_strerror(rc));
+    snd_mixer_close(mixer);
+    return;
+  }
+  static const char *const elements[] = {"Master", "Speaker", "PCM", "Headphone"};
+  for (size_t i = 0; i < sizeof(elements) / sizeof(elements[0]); i++)
+    unmute_mixer_element(mixer, elements[i]);
+  snd_mixer_close(mixer);
+}
+
+static bool probe_device(int *card_out) {
+  *card_out = -1;
   snd_pcm_t *pcm = NULL;
   int rc = snd_pcm_open(&pcm, g_device, SND_PCM_STREAM_PLAYBACK, 0);
   if (rc < 0) {
     log_line("no audio device (%s): %s", g_device, snd_strerror(rc));
     return false;
   }
+  /* Log which hardware device "default" resolves to, so a silent
+   * codec (muted mixer, HDMI routing) isn't blind to diagnose. */
+  snd_pcm_info_t *info = NULL;
+  snd_pcm_info_alloca(&info);
+  if (snd_pcm_info(pcm, info) == 0) {
+    *card_out = snd_pcm_info_get_card(info);
+    char *card_name = NULL;
+    if (*card_out >= 0 && snd_card_get_name(*card_out, &card_name) == 0 &&
+        card_name != NULL) {
+      log_line("audio device %s available (card %d: %s, device %d: %s)", g_device,
+               *card_out, card_name, snd_pcm_info_get_device(info),
+               snd_pcm_info_get_name(info));
+      free(card_name);
+    } else {
+      log_line("audio device %s available (card %d, device %d: %s)", g_device,
+               *card_out, snd_pcm_info_get_device(info),
+               snd_pcm_info_get_name(info));
+    }
+  } else {
+    log_line("audio device %s available", g_device);
+  }
   snd_pcm_close(pcm);
-  log_line("audio device %s available", g_device);
   return true;
 }
 
@@ -966,7 +1082,10 @@ int main(int argc, char **argv) {
   pthread_cond_init(&g_st.cond, &cond_attr);
   pthread_condattr_destroy(&cond_attr);
   g_st.volume = 100;
-  g_st.device_available = probe_device();
+  int probe_card = -1;
+  g_st.device_available = probe_device(&probe_card);
+  if (g_st.device_available)
+    unmute_hardware_mixer(probe_card);
 
   unlink(g_sock_path);
   g_listen_fd = socket(AF_UNIX, SOCK_STREAM, 0);
