@@ -10,6 +10,7 @@ target/
 generated/
 artifacts/
 coverage/
+icon-drag.test.cjs
 
 # Tool caches
 .turbo/

@@ -7,10 +7,11 @@
   "name": "@sevynos/renderer",
   "private": true,
   "scripts": {
-    "test": "node test/renderer-test.js && node test/audio-test.js && node test/tokens-test.js"
+    "test": "esbuild icon-drag.ts --bundle --format=cjs --platform=node --external:react --external:./sevyn-renderer --outfile=icon-drag.test.cjs && node test/icon-drag-test.js && node test/renderer-test.js && node test/audio-test.js && node test/tokens-test.js"
   },
   "version": "0.2.0",
   "devDependencies": {
-    "@types/react": "^19.3.0"
+    "@types/react": "^19.3.0",
+    "esbuild": "0.25.12"
   }
 }

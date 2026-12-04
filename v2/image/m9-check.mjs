@@ -1971,14 +1971,26 @@ async function main() {
       let restored = false;
       let restoreDetail = "press unconfirmed";
       if (backPressed) {
+        const restoreBefore = logLines(b.logPath).length;
         await dragStep(calX, browserX - 16, 8);
         await b.qmp.input([{ type: "btn", data: { down: false, button: "left" } }]);
         await sleep(500);
+        // Wait for the drop to land (like the first drag above):
+        // the restore screenshots 500ms after release, but under
+        // TCG the release itself can still be queued, leaving the
+        // float/spacer on screen at screenshot time.
+        const restoreDropped = await waitForLog(
+          b.logPath,
+          /DOCK reorder browser to 0/,
+          15000,
+          restoreBefore,
+        );
         const backImg = await shot(b.qmp, join(OUT, "m9-shot-dock-drag-restored.ppm"));
         const backBrowser = tileAt(backImg, "#0ea5e9");
         const backCalc = tileAt(backImg, "#8b5cf6");
         const backCal = tileAt(backImg, "#ef4444");
         restored =
+          !!restoreDropped &&
           !!backBrowser &&
           near(backBrowser.x, browserX, 12) &&
           !!backCalc &&
@@ -1986,6 +1998,7 @@ async function main() {
           !!backCal &&
           near(backCal.x, calX, 12);
         restoreDetail =
+          `reorder logged=${!!restoreDropped} ` +
           `browser x=${backBrowser?.x} (want ${browserX}) ` +
           `calculator x=${backCalc?.x} (want ${calcX}) calendar x=${backCal?.x} (want ${calX})`;
       }
