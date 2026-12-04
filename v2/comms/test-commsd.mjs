@@ -26,6 +26,11 @@ const TMP = process.env.SEVYN_M10_TMP || "/tmp/sevyn-m10-test";
 const MATRIX_PORT = 7071;
 const MAS_PORT = 7072;
 const MAS_CLIENT_ID = "mock-mas-client";
+// MatrixRTC (P5): the mock lk-jwt-service. The transports endpoint
+// on the mock homeserver advertises this URL, and the daemons get
+// it as their --rtc-livekit-url fallback too.
+const RTC_PORT = 7073;
+const RTC_URL = `http://127.0.0.1:${RTC_PORT}`;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failures = 0;
@@ -191,7 +196,10 @@ async function main() {
   // (a previous run leaked a mock-acs UDP socket this way).
   try {
     procs.push(
-      startProc("node", [path.join(HERE, "harness/mock-matrix.js")], { MOCK_LOG: "0" }),
+      startProc("node", [path.join(HERE, "harness/mock-matrix.js")], {
+        MOCK_LOG: "0",
+        MOCK_RTC_PORT: String(RTC_PORT),
+      }),
     );
     procs.push(
       startProc("node", [path.join(HERE, "harness/mock-acs.js")], { MOCK_LOG: "0" }),
@@ -199,9 +207,16 @@ async function main() {
     procs.push(
       startProc("node", [path.join(HERE, "harness/mock-mas.js")], { MOCK_LOG: "0" }),
     );
+    procs.push(
+      startProc("node", [path.join(HERE, "harness/mock-rtc.js")], {
+        MOCK_LOG: "0",
+        MOCK_RTC_PORT: String(RTC_PORT),
+      }),
+    );
     await waitForPort(MATRIX_PORT);
     await waitForPort(5060); // SIP (TCP) + MSRP 5061, both bound by mock-acs
     await waitForPort(MAS_PORT); // mock MAS (OIDC provider for P3)
+    await waitForPort(RTC_PORT); // mock lk-jwt-service (LiveKit JWTs for P5)
     console.log("mocks up");
 
     const bridge = CHROME ? "chromium" : "null";
@@ -218,6 +233,8 @@ async function main() {
         sock,
         "--mock-matrix",
         `http://127.0.0.1:${MATRIX_PORT}`,
+        "--rtc-livekit-url",
+        RTC_URL,
         "--bridge",
         bridge,
         ...extraArgs,
@@ -307,7 +324,11 @@ async function main() {
         await sleep(8000);
         r = await alice.c.cmd("CALL !call:test.local --video");
       }
-      check("alice calls (video)", r.ok && r.state === "ringing", JSON.stringify(r));
+      check(
+        "alice calls (video)",
+        r.ok && r.state === "ringing" && r.rtc === false && r.transport === "legacy",
+        JSON.stringify(r),
+      );
       const callId = r.callId;
       const incoming = await waitFor(
         async () => {
@@ -521,6 +542,437 @@ async function main() {
         JSON.stringify(r),
       );
 
+      // -- MatrixRTC (P5): full lifecycle against the mock backend ----
+      // The mock homeserver now serves the MSC4143 transports
+      // endpoint (advertising the mock lk-jwt-service), the OpenID
+      // endpoint, and the PUT state-event route for
+      // org.matrix.msc3401.call.member, and mock-rtc.js stands in
+      // for the lk-jwt-service — so the whole signaling lifecycle
+      // runs here: membership wire format, get_token shape,
+      // RTCCALL -> peer membership -> connected (signaling-level;
+      // media stays "none" under the NullBridge, never faked),
+      // RTCLEAVE clearing the membership, and the return direction
+      // ringing on an incoming membership. The verb surface +
+      // routing guards above it still run first, unchanged.
+      r = await alice.c.cmd("RTCCALL");
+      check(
+        "RTCCALL with no target is a usage error",
+        r.ok === false && String(r.error || "").includes("usage: RTCCALL"),
+        JSON.stringify(r),
+      );
+      r = await bob.c.cmd("RTCJOIN sevyn-no-such-call");
+      check(
+        "RTCJOIN on an unknown call fails",
+        r.ok === false && String(r.error || "").includes("no such call"),
+        JSON.stringify(r),
+      );
+      r = await bob.c.cmd("RTCLEAVE sevyn-no-such-call");
+      check(
+        "RTCLEAVE on an unknown call fails",
+        r.ok === false && String(r.error || "").includes("no such call"),
+        JSON.stringify(r),
+      );
+      // RTCJOIN/RTCLEAVE must refuse a legacy call — the routing
+      // guards, not a silent no-op.
+      r = await alice.c.cmd("CALL !call:test.local --audio");
+      check(
+        "legacy call up for the RTC guard checks",
+        r.ok && r.state === "ringing" && r.rtc === false,
+        JSON.stringify(r),
+      );
+      const callId4 = r.callId;
+      const incoming4 = await waitFor(
+        async () => {
+          const c = await bob.c.cmd("CALLS");
+          return c.ok
+            ? c.calls.find((x) => x.callId === callId4 && x.state === "incoming")
+            : null;
+        },
+        10000,
+        "bob to see the guard-check incoming call",
+      );
+      check(
+        "bob sees the guard-check incoming call",
+        !!incoming4,
+        JSON.stringify(incoming4),
+      );
+      r = await bob.c.cmd(`RTCJOIN ${callId4}`);
+      check(
+        "RTCJOIN on a legacy call fails (not an RTC call)",
+        r.ok === false && String(r.error || "").includes("not an RTC call"),
+        JSON.stringify(r),
+      );
+      r = await bob.c.cmd(`RTCLEAVE ${callId4}`);
+      check(
+        "RTCLEAVE on a legacy call fails (not an RTC call)",
+        r.ok === false && String(r.error || "").includes("not an RTC call"),
+        JSON.stringify(r),
+      );
+      r = await bob.c.cmd(`ANSWER ${callId4}`);
+      check(
+        "ANSWER still routes the legacy call (not hijacked by RTC)",
+        r.ok && r.state === "connected",
+        JSON.stringify(r),
+      );
+      r = await alice.c.cmd(`HANGUP ${callId4}`);
+      check(
+        "HANGUP still routes the legacy call",
+        r.ok && r.state === "ended",
+        JSON.stringify(r),
+      );
+
+      // Test introspection helpers for the two mocks.
+      async function matrixState() {
+        const res = await fetch(`http://127.0.0.1:${MATRIX_PORT}/__state`);
+        return res.json();
+      }
+      async function rtcState() {
+        const res = await fetch(`http://127.0.0.1:${RTC_PORT}/__state`);
+        return res.json();
+      }
+      async function rtcControl(body) {
+        const res = await fetch(`http://127.0.0.1:${RTC_PORT}/__control`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        return res.json();
+      }
+      // The membership state key embeds the daemon's device id,
+      // which login generates — read it from STATUS.
+      const aliceStatus = await alice.c.cmd("STATUS");
+      const bobStatus = await bob.c.cmd("STATUS");
+      const aliceDeviceId = aliceStatus.deviceId;
+      const bobDeviceId = bobStatus.deviceId;
+      check(
+        "alice + bob report device ids (membership state keys need them)",
+        typeof aliceDeviceId === "string" &&
+          aliceDeviceId.length > 0 &&
+          typeof bobDeviceId === "string" &&
+          bobDeviceId.length > 0,
+        `alice=${aliceDeviceId} bob=${bobDeviceId}`,
+      );
+      const RTC_ROOM = "!call:test.local";
+      const aliceStateKey = `_@alice:test.local_${aliceDeviceId}_m.call`;
+      const bobStateKey = `_@bob:test.local_${bobDeviceId}_m.call`;
+      const membershipsFor = (events, stateKey) =>
+        (events || []).filter(
+          (e) => e.type === "org.matrix.msc3401.call.member" && e.stateKey === stateKey,
+        );
+      const keysOf = (o) =>
+        Object.keys(o || {})
+          .sort()
+          .join(",");
+
+      r = await alice.c.cmd("RTCCALL !call:test.local --video");
+      check(
+        "alice RTCCALLs (video, MatrixRTC)",
+        r.ok &&
+          r.state === "ringing" &&
+          r.rtc === true &&
+          r.transport === "matrixrtc" &&
+          r.media === "none",
+        JSON.stringify(r),
+      );
+      const rtcCallId = r.callId;
+      // Membership wire format: the mock recorded exactly what
+      // the daemon sent — type, leading-underscore state key, and
+      // the join content matching the real Synapse event.
+      {
+        const m = await matrixState();
+        const mine = membershipsFor(m.stateEvents, aliceStateKey);
+        check(
+          "mock recorded alice's RTC membership state event",
+          mine.length === 1 && mine[0].roomId === RTC_ROOM,
+          JSON.stringify(mine),
+        );
+        const join = mine[0]?.content;
+        check(
+          "membership wire format matches the real event",
+          !!join &&
+            join.application === "m.call" &&
+            join.call_id === "" &&
+            join.scope === "m.room" &&
+            join.device_id === aliceDeviceId &&
+            join.membershipID === `@alice:test.local:${aliceDeviceId}` &&
+            join.expires === 14400000 &&
+            join["m.call.intent"] === "video" &&
+            join.focus_active?.type === "livekit" &&
+            join.focus_active?.focus_selection === "multi_sfu" &&
+            Array.isArray(join.foci_preferred) &&
+            join.foci_preferred.length === 1 &&
+            join.foci_preferred[0].type === "livekit" &&
+            join.foci_preferred[0].livekit_alias === RTC_ROOM &&
+            join.foci_preferred[0].livekit_service_url === RTC_URL &&
+            !("created_ts" in join),
+          JSON.stringify(join),
+        );
+        check(
+          "the transports endpoint was consulted (not just the fallback)",
+          m.transportsHits >= 1,
+          `hits=${m.transportsHits}`,
+        );
+        check(
+          "the OpenID endpoint was consulted for the token",
+          m.openidHits >= 1,
+          `hits=${m.openidHits}`,
+        );
+      }
+      // get_token request shape: exactly the expected fields, no
+      // extras (the mock 400s on unknown fields, so a successful
+      // RTCCALL already proves the shape — this asserts it
+      // explicitly against the recorded body).
+      {
+        const t = await rtcState();
+        check(
+          "mock lk-jwt-service saw the get_token call",
+          t.calls >= 1 && t.lastError === null,
+          `calls=${t.calls} lastError=${t.lastError}`,
+        );
+        const tok = t.lastBody;
+        check(
+          "get_token request has exactly the expected fields (no extras)",
+          !!tok &&
+            keysOf(tok) === "member,openid_token,room_id,slot_id" &&
+            tok.room_id === RTC_ROOM &&
+            tok.slot_id === "m.call#ROOM" &&
+            keysOf(tok.openid_token) ===
+              "access_token,expires_in,matrix_server_name,token_type" &&
+            tok.openid_token.access_token === "mock-openid-token" &&
+            tok.openid_token.token_type === "Bearer" &&
+            tok.openid_token.matrix_server_name === "mock.matrix" &&
+            tok.openid_token.expires_in === 3600 &&
+            keysOf(tok.member) === "claimed_device_id,claimed_user_id,id" &&
+            tok.member.id === `@alice:test.local:${aliceDeviceId}` &&
+            tok.member.claimed_user_id === "@alice:test.local" &&
+            tok.member.claimed_device_id === aliceDeviceId,
+          JSON.stringify(tok),
+        );
+      }
+      const bobIncoming = await waitFor(
+        async () => {
+          const c = await bob.c.cmd("CALLS");
+          return c.ok
+            ? c.calls.find(
+                (x) => x.rtc === true && x.state === "incoming" && x.roomId === RTC_ROOM,
+              )
+            : null;
+        },
+        10000,
+        "bob to see the incoming RTC call",
+      );
+      check(
+        "bob sees the incoming RTC call (peer membership rings)",
+        !!bobIncoming &&
+          bobIncoming.peer === "@alice:test.local" &&
+          bobIncoming.transport === "matrixrtc" &&
+          bobIncoming.media === "none",
+        JSON.stringify(bobIncoming),
+      );
+      const bobRtcCallId = bobIncoming?.callId;
+      r = await bob.c.cmd(`RTCJOIN ${bobRtcCallId}`);
+      check(
+        "bob RTCJOINs (MatrixRTC)",
+        r.ok && r.state === "connected" && r.rtc === true && r.media === "none",
+        JSON.stringify(r),
+      );
+      const aliceRtcConnected = await waitFor(
+        async () => {
+          const c = await alice.c.cmd("CALLS");
+          return c.ok
+            ? c.calls.find((x) => x.callId === rtcCallId && x.state === "connected")
+            : null;
+        },
+        10000,
+        "alice to see the RTC call connected",
+      );
+      check(
+        "alice sees the RTC call connected (peer membership joined)",
+        !!aliceRtcConnected,
+        JSON.stringify(aliceRtcConnected),
+      );
+      // Bob's join sent his own membership + fetched his own JWT.
+      {
+        const m = await matrixState();
+        const his = membershipsFor(m.stateEvents, bobStateKey);
+        check(
+          "mock recorded bob's RTC membership too",
+          his.length === 1 && his[0].content["m.call.intent"] === "video",
+          JSON.stringify(his),
+        );
+        const t = await rtcState();
+        check(
+          "bob's RTCJOIN fetched its own LiveKit JWT",
+          t.calls >= 2,
+          `calls=${t.calls}`,
+        );
+      }
+      r = await alice.c.cmd(`RTCLEAVE ${rtcCallId}`);
+      check("alice RTCLEAVEs", r.ok && r.state === "ended", JSON.stringify(r));
+      {
+        // rtcLeave marks the call ended and sends the clearing
+        // membership in the background (best-effort), so the verb
+        // can return before the PUT lands — poll the mock's record
+        // until the empty-content event shows up.
+        const aliceLeave = await waitFor(
+          async () => {
+            const m = await matrixState();
+            const mine = membershipsFor(m.stateEvents, aliceStateKey);
+            const last = mine[mine.length - 1];
+            return mine.length >= 2 && last && Object.keys(last.content).length === 0
+              ? last
+              : null;
+          },
+          10000,
+          "the mock to record alice's empty-content leave",
+        );
+        check(
+          "RTCLEAVE clears the membership (empty-content state event)",
+          !!aliceLeave,
+          JSON.stringify(aliceLeave),
+        );
+      }
+      const bobRtcEnded = await waitFor(
+        async () => {
+          const c = await bob.c.cmd("CALLS");
+          return c.ok
+            ? c.calls.find((x) => x.callId === bobRtcCallId && x.state === "ended")
+            : null;
+        },
+        10000,
+        "bob to see the RTC call end",
+      );
+      check(
+        "bob sees the RTC call end when alice leaves",
+        !!bobRtcEnded,
+        JSON.stringify(bobRtcEnded),
+      );
+
+      // -- return direction: incoming membership ringing --------------
+      // Bob calls back (audio, so the intent is m.ring); alice's
+      // daemon must ring on the membership alone, and ANSWER must
+      // route the RTC call to RTCJOIN.
+      r = await bob.c.cmd("RTCCALL !call:test.local --audio");
+      check(
+        "bob RTCCALLs back (audio, MatrixRTC)",
+        r.ok && r.state === "ringing" && r.rtc === true && r.transport === "matrixrtc",
+        JSON.stringify(r),
+      );
+      const rtcCallId2 = r.callId;
+      const aliceIncoming2 = await waitFor(
+        async () => {
+          const c = await alice.c.cmd("CALLS");
+          return c.ok
+            ? c.calls.find(
+                (x) => x.rtc === true && x.state === "incoming" && x.roomId === RTC_ROOM,
+              )
+            : null;
+        },
+        10000,
+        "alice to see the incoming RTC call",
+      );
+      check(
+        "alice sees the incoming RTC call from bob's membership",
+        !!aliceIncoming2 &&
+          aliceIncoming2.peer === "@bob:test.local" &&
+          aliceIncoming2.video === false,
+        JSON.stringify(aliceIncoming2),
+      );
+      {
+        const m = await matrixState();
+        const his = membershipsFor(m.stateEvents, bobStateKey);
+        const last = his[his.length - 1];
+        check(
+          "bob's audio membership uses the m.ring intent",
+          his.length >= 1 && last?.content["m.call.intent"] === "m.ring",
+          JSON.stringify(last?.content),
+        );
+      }
+      r = await alice.c.cmd(`ANSWER ${aliceIncoming2.callId}`);
+      check(
+        "alice ANSWERS the incoming RTC call (routes to RTCJOIN)",
+        r.ok && r.state === "connected" && r.rtc === true && r.media === "none",
+        JSON.stringify(r),
+      );
+      const bobConnected2 = await waitFor(
+        async () => {
+          const c = await bob.c.cmd("CALLS");
+          return c.ok
+            ? c.calls.find((x) => x.callId === rtcCallId2 && x.state === "connected")
+            : null;
+        },
+        10000,
+        "bob to see the return RTC call connected",
+      );
+      check(
+        "bob sees the return RTC call connected",
+        !!bobConnected2,
+        JSON.stringify(bobConnected2),
+      );
+      r = await bob.c.cmd(`RTCLEAVE ${rtcCallId2}`);
+      check(
+        "bob RTCLEAVEs the return call",
+        r.ok && r.state === "ended",
+        JSON.stringify(r),
+      );
+      const aliceEnded2 = await waitFor(
+        async () => {
+          const c = await alice.c.cmd("CALLS");
+          return c.ok
+            ? c.calls.find(
+                (x) => x.callId === aliceIncoming2.callId && x.state === "ended",
+              )
+            : null;
+        },
+        10000,
+        "alice to see the return RTC call end",
+      );
+      check(
+        "alice sees the return RTC call end",
+        !!aliceEnded2,
+        JSON.stringify(aliceEnded2),
+      );
+
+      // -- fail-closed: the token service is down ----------------------
+      // The old "no RTC backend" check assumed the mock had none;
+      // the mock HAS one now, so the fail-closed proof moves to
+      // the token service failing: RTCCALL must fail with no live
+      // RTC call left behind and no membership sent.
+      const aliceMembershipsBefore = membershipsFor(
+        (await matrixState()).stateEvents,
+        aliceStateKey,
+      ).length;
+      await rtcControl({ mode: "token_500" });
+      r = await alice.c.cmd("RTCCALL !call:test.local --video");
+      check(
+        "RTCCALL fails when the LiveKit token service fails",
+        r.ok === false && typeof r.error === "string" && r.error.length > 0,
+        JSON.stringify(r),
+      );
+      {
+        const c = await alice.c.cmd("CALLS");
+        const live = c.ok
+          ? c.calls.find(
+              (x) =>
+                x.rtc === true && ["ringing", "incoming", "connected"].includes(x.state),
+            )
+          : { callId: "(CALLS failed)" };
+        check(
+          "a failed RTCCALL leaves no live RTC call",
+          c.ok && !live,
+          JSON.stringify(live),
+        );
+        const after = membershipsFor(
+          (await matrixState()).stateEvents,
+          aliceStateKey,
+        ).length;
+        check(
+          "a failed RTCCALL sends no membership",
+          after === aliceMembershipsBefore,
+          `before=${aliceMembershipsBefore} after=${after}`,
+        );
+      }
+      await rtcControl({ mode: "ok", reset: true });
       // -- RCS skeleton ---------------------------------------------------------
       r = await alice.c.cmd("RCS STATUS");
       check(
@@ -546,6 +998,12 @@ async function main() {
       check("alice logout", r.ok === true);
       r = await alice.c.cmd("STATUS");
       check("alice logged out after logout", r.ok && r.loggedIn === false);
+      r = await alice.c.cmd("RTCCALL !call:test.local --video");
+      check(
+        "RTCCALL while logged out fails",
+        r.ok === false && String(r.error || "").includes("not logged in"),
+        JSON.stringify(r),
+      );
 
       // -- Sevyn ID sign-in via MAS (P3) --------------------------------------
       // A third daemon, pointed at the mock MAS (OIDC provider) and

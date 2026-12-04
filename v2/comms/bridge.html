@@ -10,7 +10,10 @@
      No UI beyond the two video elements; no network calls of its own.
      Exposes window.__sevynCall: createOffer / createAnswer /
      setRemoteAnswer / addIceCandidate / takeCandidates / getStats /
-     closeCall. -->
+     closeCall (P2P WebRTC), plus joinLiveKit / leaveLiveKit (MatrixRTC
+     group calls via the LiveKit SFU — livekit-client.umd.js, loaded
+     below; Element X has no legacy 1:1 VoIP stack, so MatrixRTC media
+     goes through LiveKit, not P2P). -->
 <html>
   <head>
     <meta charset="utf-8" />
@@ -51,6 +54,12 @@
     <video id="remote" autoplay playsinline></video>
     <video id="local" autoplay playsinline muted></video>
     <div id="status">bridge ready</div>
+    <!-- LiveKit UMD (vendored livekit-client.umd.js): exposes the
+         `LivekitClient` global used by joinLiveKit below. Must load
+         before the main script. If it fails to load, joinLiveKit
+         throws "livekit-client UMD not loaded" instead of failing
+         silently. -->
+    <script src="livekit-client.umd.js"></script>
     <script>
       const pcs = new Map(); // callId -> { pc, candidates: [], local, remote }
       // One DTLS certificate for the whole page, generated at load
@@ -157,6 +166,111 @@
       // finds a resolved cached stream. Fire-and-forget: the warm
       // only waits for __sevynCall to exist, never for this.
       void localStream(true);
+      // --- LiveKit (MatrixRTC) -------------------------------------------
+      // Element X has no legacy 1:1 VoIP stack: MatrixRTC group calls
+      // carry media through the LiveKit SFU, not P2P. One LiveKit Room
+      // per callId, tracked here like `pcs` above. The daemon (commsd)
+      // calls joinLiveKit/leaveLiveKit with the JWT it obtained from
+      // the homeserver; the bridge never sees credentials beyond the
+      // call arguments.
+      const lkRooms = new Map(); // callId -> { room, published, audioEls, remoteVideoTracks, attachedVideoStream }
+      // Attach one subscribed remote track. Video paints on the shared
+      // #remote element (same surface as P2P); audio gets a dynamic
+      // <audio> element (autoplay) — the page has no audio element of
+      // its own. Idempotent: re-attaching an already-attached track is
+      // a no-op (the post-connect sweep and the TrackSubscribed event
+      // can both deliver the same track).
+      function lkAttachTrack(entry, track) {
+        const kind = track.kind;
+        if (kind === "video") {
+          if (entry.remoteVideoTracks.has(track)) return;
+          entry.remoteVideoTracks.add(track);
+          const stream = new MediaStream([track.mediaStreamTrack]);
+          entry.attachedVideoStream = stream;
+          document.getElementById("remote").srcObject = stream;
+          status("livekit remote video");
+        } else if (kind === "audio") {
+          if (entry.audioEls.has(track.mediaStreamTrack)) return;
+          const el = document.createElement("audio");
+          el.autoplay = true;
+          el.srcObject = new MediaStream([track.mediaStreamTrack]);
+          document.body.appendChild(el);
+          entry.audioEls.set(track.mediaStreamTrack, el);
+          status("livekit remote audio");
+        }
+      }
+      // Detach one unsubscribed remote track: remove its audio element,
+      // clear the shared #remote element only if it shows this call's
+      // stream (another LiveKit call may own it by then).
+      function lkDetachTrack(entry, track) {
+        if (track.kind === "video") {
+          entry.remoteVideoTracks.delete(track);
+          if (
+            entry.attachedVideoStream &&
+            document.getElementById("remote").srcObject === entry.attachedVideoStream
+          ) {
+            document.getElementById("remote").srcObject = null;
+            entry.attachedVideoStream = null;
+          }
+        } else if (track.kind === "audio") {
+          const el = entry.audioEls.get(track.mediaStreamTrack);
+          if (el) {
+            el.srcObject = null;
+            el.remove();
+            entry.audioEls.delete(track.mediaStreamTrack);
+          }
+        }
+      }
+      // Frames decoded from the shared #remote element (the daemon's
+      // media poll checks framesReceived > 0). 0 when the element has
+      // no stream or the browser cannot report playback quality.
+      function lkElementFrames() {
+        try {
+          const q = document.getElementById("remote").getVideoPlaybackQuality();
+          return (q && typeof q.totalVideoFrames === "number" && q.totalVideoFrames) || 0;
+        } catch {
+          return 0;
+        }
+      }
+      // Disconnect + clean up one LiveKit room: unpublish its local
+      // tracks WITHOUT stopping them (the localStream cache is shared
+      // across calls — stopping would hand the next call dead tracks,
+      // same rule as closeCall), disconnect without stopping tracks,
+      // remove its audio elements and its remote attachments.
+      async function lkLeave(callId) {
+        const entry = lkRooms.get(callId);
+        if (!entry) return;
+        lkRooms.delete(callId);
+        const { room } = entry;
+        for (const track of entry.published) {
+          try {
+            await room.localParticipant.unpublishTrack(track, false);
+          } catch {
+            /* already unpublished / room gone */
+          }
+        }
+        try {
+          await room.disconnect(false);
+        } catch {
+          /* already disconnected */
+        }
+        for (const el of entry.audioEls.values()) {
+          el.srcObject = null;
+          el.remove();
+        }
+        entry.audioEls.clear();
+        entry.remoteVideoTracks.clear();
+        if (
+          entry.attachedVideoStream &&
+          document.getElementById("remote").srcObject === entry.attachedVideoStream
+        ) {
+          document.getElementById("remote").srcObject = null;
+        }
+        entry.attachedVideoStream = null;
+        if (lkRooms.size === 0 && pcs.size === 0) {
+          document.getElementById("local").srcObject = null;
+        }
+      }
       function newPc(callId, video, iceServers) {
         const pc = new RTCPeerConnection({
           iceServers:
@@ -321,6 +435,49 @@
               }
             }
           }
+          // LiveKit rooms: the same numbers, ADDED to the P2P totals
+          // (never replacing them). connectionState is "connected"
+          // when any LiveKit room is connected, else that room's
+          // state (a room that never connected reads "disconnected"
+          // and is skipped, like a P2P pc stuck at "new").
+          // framesReceived sums each room's remote video tracks via
+          // their receiver stats — the only per-room measure, so it
+          // sums across rooms. A room whose track stats are not
+          // ready yet falls back to the shared #remote element's
+          // decoded-frame count, but only when that element shows
+          // this room's stream (the element alone cannot be summed
+          // across rooms, so it is a single-room fallback, never
+          // added twice).
+          for (const lk of lkRooms.values()) {
+            if (connectionState !== "connected" && lk.room.state !== "disconnected")
+              connectionState = lk.room.state;
+            let roomFrames = 0;
+            for (const track of lk.remoteVideoTracks) {
+              try {
+                const report = await track.getRTCStatsReport();
+                if (report) {
+                  for (const r of report.values()) {
+                    if (
+                      r.type === "inbound-rtp" &&
+                      typeof r.framesReceived === "number"
+                    ) {
+                      roomFrames += r.framesReceived;
+                    }
+                  }
+                }
+              } catch {
+                /* receiver stats not ready yet */
+              }
+            }
+            if (
+              roomFrames === 0 &&
+              lk.attachedVideoStream &&
+              document.getElementById("remote").srcObject === lk.attachedVideoStream
+            ) {
+              roomFrames = lkElementFrames();
+            }
+            framesReceived += roomFrames;
+          }
           return {
             connectionState,
             iceConnectionState,
@@ -336,7 +493,7 @@
             queuedDrained,
             queuedDropped,
             answerTimings: lastCallTimings,
-            calls: pcs.size,
+            calls: pcs.size + lkRooms.size,
           };
         },
         closeCall({ callId }) {
@@ -355,6 +512,94 @@
             document.getElementById("remote").srcObject = null;
             document.getElementById("local").srcObject = null;
           }
+          return { ok: true };
+        },
+        // --- LiveKit (MatrixRTC) ---------------------------------------
+        // joinLiveKit({ callId, url, token, video }): connect to the
+        // LiveKit SFU for a MatrixRTC call (the daemon supplies the
+        // url + JWT), publish the cached local stream (audio always,
+        // video when video=true), subscribe to remote tracks. Returns
+        // { ok: true } once connected and local tracks are published.
+        // Throws with a clear message on UMD/connect/publish failure.
+        async joinLiveKit({ callId, url, token, video }) {
+          if (typeof window.LivekitClient === "undefined") {
+            throw new Error("livekit-client UMD not loaded");
+          }
+          if (!url || !token) {
+            throw new Error("joinLiveKit needs a LiveKit url and token");
+          }
+          // A re-join of a live callId replaces the old room (stale
+          // re-invite) — never two rooms on one callId.
+          if (lkRooms.has(callId)) await lkLeave(callId);
+          const room = new window.LivekitClient.Room();
+          const entry = {
+            room,
+            published: [],
+            audioEls: new Map(),
+            remoteVideoTracks: new Set(),
+            attachedVideoStream: null,
+          };
+          room.on(window.LivekitClient.RoomEvent.TrackSubscribed, (track) => {
+            lkAttachTrack(entry, track);
+          });
+          room.on(window.LivekitClient.RoomEvent.TrackUnsubscribed, (track) => {
+            lkDetachTrack(entry, track);
+          });
+          // A server-side disconnect cleans the entry up by itself,
+          // so a dropped room does not linger as a phantom call in
+          // getStats. (lkLeave is idempotent, so this is a no-op
+          // when the daemon already left.)
+          room.on(window.LivekitClient.RoomEvent.Disconnected, () => {
+            void lkLeave(callId);
+          });
+          lkRooms.set(callId, entry);
+          try {
+            await room.connect(url, token);
+          } catch (e) {
+            lkRooms.delete(callId);
+            throw new Error("livekit connect failed: " + ((e && e.message) || e));
+          }
+          // Tracks already published by remote participants before we
+          // joined: the subscribe event fires for them too, but sweep
+          // anyway — a missed event must not leave a silent call.
+          // (lkAttachTrack is idempotent, so a double delivery is
+          // harmless.)
+          try {
+            for (const participant of room.remoteParticipants.values()) {
+              for (const pub of participant.trackPublications.values()) {
+                if (pub.track) lkAttachTrack(entry, pub.track);
+              }
+            }
+          } catch {
+            /* sweep is best-effort; the event path covers the rest */
+          }
+          // Publish local media from the cached localStream (same
+          // cache the P2P path uses). A null stream (no mic/camera)
+          // still joins receive-only, exactly like P2P.
+          const stream = await localStream(video);
+          if (stream) {
+            document.getElementById("local").srcObject = stream;
+            for (const track of stream.getTracks()) {
+              try {
+                await room.localParticipant.publishTrack(track);
+              } catch (e) {
+                // Roll the room back: a half-published join must not
+                // leave a live room behind for the daemon to trip on.
+                await lkLeave(callId);
+                throw new Error("livekit publish failed: " + ((e && e.message) || e));
+              }
+              entry.published.push(track);
+            }
+          }
+          status("livekit joined " + callId);
+          return { ok: true };
+        },
+        // leaveLiveKit({ callId }): disconnect that call's LiveKit
+        // room (unpublishing without stopping the shared cached local
+        // tracks), remove its remote attachments. Idempotent — leaving
+        // a call with no LiveKit room still returns { ok: true }.
+        async leaveLiveKit({ callId }) {
+          await lkLeave(callId);
           return { ok: true };
         },
       };

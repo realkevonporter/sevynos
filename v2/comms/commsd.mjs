@@ -7,8 +7,10 @@
 // thin UI over the `sevyn comms` CLI.
 //
 //   Matrix: login / sync / rooms / send / receive (plain + encrypted),
-//           1:1 call signaling (legacy m.call.* P2P VoIP — see the M10
-//           plan; Element X speaks MatrixRTC only, so calls are
+//           1:1 call signaling — legacy m.call.* P2P VoIP (M10) plus
+//           MatrixRTC (P5): msc3401 membership + LiveKit via
+//           matrix-rtc.sevynid.com, the path to Element X users
+//           (Element X speaks MatrixRTC only; legacy stays for
 //           SevynOS<->SevynOS and SevynOS<->Element Web/Desktop).
 //   Media:  the daemon does NOT own a PeerConnection (Node has none).
 //           The SDP comes from the media bridge (bridge.mjs): Chromium
@@ -23,7 +25,8 @@
 //   STATUS | LOGIN <user> <password> [homeserver] | LOGOUT | ROOMS |
 //   MESSAGES <roomId> [limit] | SEND <roomId> <text...> |
 //   CALL <roomId|userId> [--video|--audio] | ANSWER <callId> |
-//   HANGUP <callId> | CALLS | RCS STATUS | SHUTDOWN |
+//   HANGUP <callId> | CALLS | RTCCALL <roomId|userId> [--video|--audio] |
+//   RTCJOIN <callId> | RTCLEAVE <callId> | RCS STATUS | SHUTDOWN |
 //   SEVYNID BEGIN | SEVYNID EXCHANGE <code> <state> | SEVYNID REFRESH
 // Replies: one bare JSON line, `{ok:true, ...}` or `{ok:false, error}`
 // (the CLI prints it verbatim and exits 1 on ok:false).
@@ -93,6 +96,14 @@ const FAKE_MEDIA = arg("--fake-media", "1") !== "0";
 const BRIDGE_PAGE = arg("--bridge-page", "");
 const ACS_HOST = arg("--acs-host", "127.0.0.1");
 const ACS_PORT = Number(arg("--acs-port", "5060"));
+// MatrixRTC (P5): fallback livekit_service_url when the MSC4143
+// transports endpoint fails (or the homeserver has no matrix_rtc
+// block) — our own lk-jwt-service. Overridable for operators and
+// for tests (point it at a mock lk-jwt-service).
+const RTC_LIVEKIT_URL = arg(
+  "--rtc-livekit-url",
+  "https://matrix-rtc.sevynid.com/livekit/jwt",
+);
 const ACCOUNT_FILE = path.join(DATA_DIR, "account.json");
 
 function log(obj) {
@@ -356,6 +367,11 @@ async function startMatrix(acc) {
   });
   await c.initRustCrypto({ useIndexedDB: false });
   c.on(sdk.RoomEvent.Timeline, (ev, room) => onTimeline(ev, room));
+  // MatrixRTC membership (P5): a peer's msc3401 membership state
+  // event rings us / connects us / ends the call. The client
+  // re-emits RoomState events (sync.js reEmits them off the room),
+  // so this fires for initial-sync state and for deltas alike.
+  c.on(sdk.RoomStateEvent.Events, (ev) => onRtcMembership(ev));
   // Calls in encrypted rooms: an m.call.* sent into an encrypted
   // room arrives as ciphertext at Timeline time (getType() is
   // m.room.encrypted, so onTimeline ignores it); when the SDK
@@ -517,6 +533,12 @@ function callView(c) {
     direction: c.direction,
     state: c.state,
     media: c.media,
+    // Explicit on every call, not just RTC ones — the app routes
+    // ANSWER/HANGUP on this. livekitUrl/livekitToken are NEVER
+    // here (internal only: the URL + JWT must never leave the
+    // daemon, and are never logged either).
+    rtc: c.rtc === true,
+    transport: c.rtc === true ? "matrixrtc" : "legacy",
     // Raw bridge stats (connectionState, framesReceived, candidate
     // counts) so a caller can tell ICE "checking with pairs" apart
     // from "new with zero remote candidates" — the app ignores this
@@ -667,6 +689,22 @@ async function fetchIceServers() {
   return [];
 }
 
+// A call target is a room id or a user id: find the 2-member DM
+// room, or create one with an invite. Shared by legacy CALL and
+// RTCCALL (same resolution, same room).
+async function resolveCallRoom(target) {
+  if (!target.startsWith("@")) return target;
+  const dm = client.getRooms().find((r) => {
+    const members = r.getJoinedMembers().map((m) => m.userId);
+    return (
+      members.length === 2 && members.includes(target) && members.includes(account.userId)
+    );
+  });
+  if (dm) return dm.roomId;
+  const created = await client.createRoom({ invite: [target], is_direct: true });
+  return created.room_id;
+}
+
 async function startCall(roomId, video) {
   if (!client) throw new Error("not logged in");
   const b = getBridge();
@@ -705,7 +743,7 @@ async function startCall(roomId, video) {
   await sendCallEvent(roomId, "m.call.invite", {
     call_id: callId,
     offer: { type: "offer", sdp: offer.sdp },
-    version: 1,
+    version: "1",
     // 180 s, not 60: the invite lifetime, the ring timer, and the
     // CDP budget must all agree — under TCG the answer prep
     // (getUserMedia + SDP) takes over a minute, so a 60 s ring
@@ -755,7 +793,7 @@ async function pumpCandidates(call) {
         await sendCallEvent(call.roomId, "m.call.candidates", {
           call_id: call.callId,
           candidates: cands,
-          version: 1,
+          version: "1",
           party_id: call.partyId,
         });
         // One line per call when the first batch goes out — the
@@ -783,7 +821,7 @@ async function answerCall(callId) {
   await sendCallEvent(call.roomId, "m.call.answer", {
     call_id: callId,
     answer: { type: "answer", sdp: answer.sdp },
-    version: 1,
+    version: "1",
     party_id: call.partyId,
   });
   call.state = "connected";
@@ -820,7 +858,7 @@ async function endCall(callId, reason) {
     call.hangupSent = true;
     void sendCallEvent(call.roomId, "m.call.hangup", {
       call_id: callId,
-      version: 1,
+      version: "1",
       party_id: call.partyId,
       reason: reason || "user hangup",
     }).catch(() => {
@@ -981,6 +1019,380 @@ function onTimeline(ev, room) {
 }
 
 // ---------------------------------------------------------------------------
+// Calls — MatrixRTC (P5); LiveKit media via the bridge.
+// ---------------------------------------------------------------------------
+// Element X has no legacy 1:1 VoIP stack — only MatrixRTC (group
+// calls via LiveKit). The daemon owns signaling only: transports +
+// JWT + the msc3401 membership state event. Media lives in the
+// bridge (bridge.joinLiveKit / bridge.leaveLiveKit — the parallel
+// bridge half; a bridge without them signals only, media "none",
+// the same as a legacy NullBridge call). RTC calls use the same
+// media polling as legacy (liveCall / refreshCallsMedia include
+// them via the shared `calls` map), so their `media` flips to
+// "connected" when frames flow.
+// The LiveKit JWT and the OpenID token are NEVER logged and NEVER
+// appear in a callView / STATUS reply — they live on the call
+// object as livekitUrl/livekitToken (internal only).
+const RTC_MEMBERSHIP_TYPE = "org.matrix.msc3401.call.member";
+const RTC_MEMBERSHIP_EXPIRES_MS = 14400000; // 4 h, as the real event
+const RTC_MEMBERSHIP_REFRESH_MS = 60 * 60 * 1000; // re-send hourly
+const RTC_RING_TIMEOUT_MS = 180000; // same as the legacy ring clock
+
+function rtcStateKey() {
+  // Leading underscore: _<userId>_<deviceId>_m.call
+  return `_${account.userId}_${account.deviceId}_m.call`;
+}
+
+// The join content, matching the real Synapse event exactly: no
+// created_ts on first join, expires 4 h, livekit_alias is the
+// room id, intent "video" for video and "m.ring" for voice.
+function rtcMembershipContent(roomId, video, livekitServiceUrl) {
+  return {
+    application: "m.call",
+    call_id: "",
+    scope: "m.room",
+    device_id: account.deviceId,
+    membershipID: `${account.userId}:${account.deviceId}`,
+    expires: RTC_MEMBERSHIP_EXPIRES_MS,
+    "m.call.intent": video ? "video" : "m.ring",
+    focus_active: { type: "livekit", focus_selection: "multi_sfu" },
+    foci_preferred: [
+      {
+        type: "livekit",
+        livekit_alias: roomId,
+        livekit_service_url: livekitServiceUrl,
+      },
+    ],
+  };
+}
+
+async function sendRtcMembership(roomId, video, livekitServiceUrl) {
+  return client.sendStateEvent(
+    roomId,
+    RTC_MEMBERSHIP_TYPE,
+    rtcMembershipContent(roomId, video, livekitServiceUrl),
+    rtcStateKey(),
+  );
+}
+
+// Leave is the same state event with empty content — matches the
+// real DB leave event.
+async function leaveRtc(roomId) {
+  return client.sendStateEvent(roomId, RTC_MEMBERSHIP_TYPE, {}, rtcStateKey());
+}
+
+// MSC4143 transports: GET .../unstable/org.matrix.msc4143/rtc/transports.
+// The SDK's own shape is { rtc_transports: [...] }; accept
+// `transports` too. A failure (404 / no matrix_rtc block /
+// unreachable) falls back to our own lk-jwt-service — the call
+// still works, it just skips the homeserver's advertised SFU.
+// The DM may live on ANOTHER homeserver (federation); the
+// membership goes to the room wherever it lives, and the token
+// service is ours regardless of the room's server.
+async function getRtcTransports() {
+  const base = (account?.homeserver || HOMESERVER).replace(/\/+$/, "");
+  try {
+    const res = await fetch(
+      `${base}/_matrix/client/unstable/org.matrix.msc4143/rtc/transports`,
+      { headers: { Authorization: `Bearer ${account.accessToken}` } },
+    );
+    if (res.ok) {
+      const data = await res.json().catch(() => null);
+      const list = data?.rtc_transports || data?.transports || [];
+      const livekit = (Array.isArray(list) ? list : []).find(
+        (t) => t?.type === "livekit" && typeof t?.livekit_service_url === "string",
+      );
+      if (livekit) {
+        return { livekitServiceUrl: livekit.livekit_service_url, source: "transports" };
+      }
+    }
+    log({ kind: "rtc-transports-fallback", status: res.status });
+  } catch (e) {
+    log({ kind: "rtc-transports-fallback", error: String(e?.message || e) });
+  }
+  return { livekitServiceUrl: RTC_LIVEKIT_URL, source: "fallback" };
+}
+
+// LiveKit JWT from the lk-jwt-service: OpenID token via the SDK,
+// then POST {service}/get_token with the exact body the service
+// expects — it uses DisallowUnknownFields and 400s on extra
+// fields, so no delayed_event_id and no room name (the service
+// derives lkRoomAlias itself from room_id + slot_id).
+async function getLiveKitJwt(roomId, livekitServiceUrl) {
+  const openid = await client.getOpenIdToken();
+  const res = await fetch(`${livekitServiceUrl.replace(/\/+$/, "")}/get_token`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      room_id: roomId,
+      slot_id: "m.call#ROOM",
+      openid_token: {
+        access_token: openid.access_token,
+        token_type: openid.token_type,
+        matrix_server_name: openid.matrix_server_name,
+        expires_in: openid.expires_in,
+      },
+      member: {
+        id: `${account.userId}:${account.deviceId}`,
+        claimed_user_id: account.userId,
+        claimed_device_id: account.deviceId,
+      },
+    }),
+  });
+  if (!res.ok) {
+    throw new Error(
+      `LiveKit token service ${res.status}: ${(await res.text()).slice(0, 120)}`,
+    );
+  }
+  const data = await res.json().catch(() => null);
+  if (!data?.url || !data?.jwt) {
+    throw new Error("LiveKit token service returned no url/jwt");
+  }
+  return { url: data.url, jwt: data.jwt };
+}
+
+// Re-send our membership hourly while an RTC call is live: the
+// membership expires after 4 h, so an hourly refresh is well
+// within it. A failed refresh is retried next hour; the 4 h
+// expiry is the backstop.
+function startRtcMembershipRefresh(call) {
+  if (call.rtcRefreshTimer) clearInterval(call.rtcRefreshTimer);
+  call.rtcRefreshTimer = setInterval(() => {
+    if (call.state !== "ringing" && call.state !== "connected") return;
+    void sendRtcMembership(call.roomId, call.video, call.livekitServiceUrl).catch(() => {
+      /* the next hourly refresh retries */
+    });
+  }, RTC_MEMBERSHIP_REFRESH_MS);
+  call.rtcRefreshTimer.unref?.();
+}
+
+function clearRtcTimers(call) {
+  if (call.rtcRefreshTimer) {
+    clearInterval(call.rtcRefreshTimer);
+    call.rtcRefreshTimer = null;
+  }
+  if (call.timer) {
+    clearTimeout(call.timer);
+    call.timer = null;
+  }
+}
+
+async function startRtcCall(roomId, video) {
+  if (!client) throw new Error("not logged in");
+  // Transports + JWT first: a failure here fails the verb with
+  // no call object left behind (fail-closed — no orphan ringing
+  // call, no membership sent).
+  const { livekitServiceUrl } = await getRtcTransports();
+  const { url, jwt } = await getLiveKitJwt(roomId, livekitServiceUrl);
+  const room = client.getRoom(roomId);
+  const peer = room
+    ? room
+        .getJoinedMembers()
+        .map((m) => m.userId)
+        .find((u) => u !== account.userId) || null
+    : null;
+  const callId = newCallId();
+  const call = {
+    callId,
+    roomId,
+    peer,
+    video,
+    direction: "outgoing",
+    state: "ringing",
+    media: "none",
+    rtc: true,
+    transport: "matrixrtc",
+    livekitUrl: url,
+    livekitToken: jwt,
+    livekitServiceUrl,
+    membershipSent: false,
+    joinedLiveKit: false,
+  };
+  calls.set(callId, call);
+  ensureMediaPoll();
+  try {
+    await sendRtcMembership(roomId, video, livekitServiceUrl);
+    call.membershipSent = true;
+  } catch (e) {
+    calls.delete(callId);
+    throw new Error(`MatrixRTC join failed: ${String(e?.message || e)}`);
+  }
+  startRtcMembershipRefresh(call);
+  // Ringing timeout: 180 s, then leave so a dead call never
+  // lingers (and its membership never outlives the call).
+  call.timer = setTimeout(() => {
+    if (call.state === "ringing") void rtcLeave(callId, "timeout");
+  }, RTC_RING_TIMEOUT_MS);
+  call.timer.unref?.();
+  // Media: the bridge joins the LiveKit room. A bridge without
+  // joinLiveKit (NullBridge, or the bridge half not landed yet)
+  // signals only — media stays "none", same as a legacy
+  // NullBridge call. A LiveKit join failure fails the call:
+  // leave the membership and remove the call.
+  const b = getBridge();
+  if (typeof b.joinLiveKit === "function") {
+    try {
+      await b.joinLiveKit({ callId, url, token: jwt, video });
+      call.joinedLiveKit = true;
+    } catch (e) {
+      clearRtcTimers(call);
+      calls.delete(callId);
+      if (client) void leaveRtc(roomId).catch(() => {});
+      throw new Error(`LiveKit join failed: ${String(e?.message || e)}`);
+    }
+  } else {
+    log({ kind: "rtc-no-livekit-bridge", callId });
+  }
+  call.media = b.mediaState();
+  log({ kind: "rtc-call-invite", callId, roomId, peer, video });
+  return call;
+}
+
+async function rtcJoin(callId) {
+  const call = calls.get(callId);
+  if (!call) throw new Error(`no such call ${callId}`);
+  if (!call.rtc) throw new Error(`call ${callId} is not an RTC call`);
+  if (call.state !== "incoming")
+    throw new Error(`call ${callId} is ${call.state}, not incoming`);
+  const { livekitServiceUrl } = await getRtcTransports();
+  const { url, jwt } = await getLiveKitJwt(call.roomId, livekitServiceUrl);
+  call.livekitUrl = url;
+  call.livekitToken = jwt;
+  call.livekitServiceUrl = livekitServiceUrl;
+  await sendRtcMembership(call.roomId, call.video, livekitServiceUrl);
+  call.membershipSent = true;
+  startRtcMembershipRefresh(call);
+  const b = getBridge();
+  if (typeof b.joinLiveKit === "function") {
+    try {
+      await b.joinLiveKit({ callId, url, token: jwt, video: call.video });
+      call.joinedLiveKit = true;
+    } catch (e) {
+      // Leave the membership we just sent (we are not in the
+      // LiveKit room) but keep the call "incoming" — the peer's
+      // invitation still stands, so the user can retry. The ring
+      // timer is still armed (it is only cleared on success).
+      if (call.rtcRefreshTimer) {
+        clearInterval(call.rtcRefreshTimer);
+        call.rtcRefreshTimer = null;
+      }
+      call.membershipSent = false;
+      if (client) void leaveRtc(call.roomId).catch(() => {});
+      throw new Error(`LiveKit join failed: ${String(e?.message || e)}`);
+    }
+  } else {
+    log({ kind: "rtc-no-livekit-bridge", callId });
+  }
+  if (call.timer) clearTimeout(call.timer);
+  call.state = "connected";
+  call.media = b.mediaState();
+  const joined = { kind: "rtc-call-joined", callId, roomId: call.roomId };
+  log(joined);
+  mirrorConsole(joined);
+  return call;
+}
+
+async function rtcLeave(callId, reason) {
+  const call = calls.get(callId);
+  if (!call) throw new Error(`no such call ${callId}`);
+  if (!call.rtc) throw new Error(`call ${callId} is not an RTC call`);
+  clearRtcTimers(call);
+  // Mark ended FIRST, then tear down in the background — the
+  // same shape as endCall: the leave event send and the bridge
+  // teardown can both take seconds under TCG.
+  call.state = "ended";
+  call.media = "none";
+  const ended = { kind: "rtc-call-ended", callId, reason: reason || "hangup" };
+  log(ended);
+  mirrorConsole(ended);
+  const b = getBridge();
+  if (call.joinedLiveKit && typeof b.leaveLiveKit === "function") {
+    void b.leaveLiveKit(callId).catch(() => {
+      /* bridge already closed */
+    });
+  }
+  // Clear our membership so the peer sees us leave — only if we
+  // ever sent one; an unanswered incoming call has nothing to
+  // clear. Best-effort: the local state is ended regardless.
+  if (call.membershipSent && client) {
+    call.membershipSent = false;
+    void leaveRtc(call.roomId).catch(() => {});
+  }
+  return call;
+}
+
+// Incoming RTC membership state events (RoomStateEvent.Events).
+// Our own membership echoes back via sync — ignored by sender.
+// A peer's non-empty membership rings us (or connects our
+// outgoing call); an empty membership ends the call.
+function onRtcMembership(ev) {
+  if (ev.getType() !== RTC_MEMBERSHIP_TYPE) return;
+  const sender = ev.getSender();
+  if (!sender || sender === account?.userId) return;
+  const roomId = ev.getRoomId();
+  if (!roomId) return;
+  const content = ev.getContent() || {};
+  const live = [...calls.values()].filter(
+    (c) =>
+      c.rtc &&
+      c.roomId === roomId &&
+      c.peer === sender &&
+      ["incoming", "ringing", "connected"].includes(c.state),
+  );
+  if (Object.keys(content).length === 0) {
+    // The peer cleared their membership: the call is over.
+    for (const call of live) void rtcLeave(call.callId, "peer left").catch(() => {});
+    return;
+  }
+  const video = content["m.call.intent"] === "video";
+  const existing = live[0];
+  if (existing) {
+    // The peer joined our outgoing call: ringing -> connected.
+    if (existing.state === "ringing" && existing.direction === "outgoing") {
+      if (existing.timer) clearTimeout(existing.timer);
+      existing.state = "connected";
+      existing.media = getBridge().mediaState();
+      const connected = { kind: "rtc-call-connected", callId: existing.callId };
+      log(connected);
+      mirrorConsole(connected);
+    }
+    return;
+  }
+  // A peer we have no RTC call with joined: incoming RTC call.
+  const call = {
+    callId: newCallId(),
+    roomId,
+    peer: sender,
+    video,
+    direction: "incoming",
+    state: "incoming",
+    media: "none",
+    rtc: true,
+    transport: "matrixrtc",
+    livekitUrl: null,
+    livekitToken: null,
+    livekitServiceUrl: null,
+    membershipSent: false,
+    joinedLiveKit: false,
+  };
+  calls.set(call.callId, call);
+  ensureMediaPoll();
+  const incoming = {
+    kind: "rtc-call-incoming",
+    callId: call.callId,
+    roomId,
+    peer: sender,
+    video,
+  };
+  log(incoming);
+  mirrorConsole(incoming);
+  call.timer = setTimeout(() => {
+    if (call.state === "incoming") void rtcLeave(call.callId, "timeout");
+  }, RTC_RING_TIMEOUT_MS);
+  call.timer.unref?.();
+}
+
+// ---------------------------------------------------------------------------
 // Socket protocol (aid-style: one line in, one line out)
 // ---------------------------------------------------------------------------
 async function handleLine(line) {
@@ -1086,6 +1498,9 @@ async function handleLine(line) {
           /* no account file */
         }
         account = null;
+        // A leaked RTC refresh timer would re-send a membership
+        // after logout (against a stopped client) — clear them.
+        for (const c of calls.values()) clearRtcTimers(c);
         calls.clear();
         return { ok: true, loggedOut: true };
       }
@@ -1120,26 +1535,7 @@ async function handleLine(line) {
         let target = parts[1];
         const video = parts.includes("--video");
         if (!target) throw new Error("usage: CALL <roomId|userId> [--video|--audio]");
-        let roomId = target;
-        if (target.startsWith("@")) {
-          // Find the DM room, or create one with an invite.
-          const dm = client.getRooms().find((r) => {
-            const members = r.getJoinedMembers().map((m) => m.userId);
-            return (
-              members.length === 2 &&
-              members.includes(target) &&
-              members.includes(account.userId)
-            );
-          });
-          if (dm) roomId = dm.roomId;
-          else {
-            const created = await client.createRoom({
-              invite: [target],
-              is_direct: true,
-            });
-            roomId = created.room_id;
-          }
-        }
+        const roomId = await resolveCallRoom(target);
         const call = await startCall(roomId, video);
         return { ok: true, ...callView(call) };
       }
@@ -1152,7 +1548,12 @@ async function handleLine(line) {
         const id =
           parts[1] || [...calls.values()].find((c) => c.state === "incoming")?.callId;
         if (!id) throw new Error("no incoming call to answer");
-        const call = await answerCall(id);
+        // Route on the call's rtc flag: an incoming RTC call is
+        // answered by joining the LiveKit room, a legacy call by
+        // sending m.call.answer. This keeps the app working with
+        // the existing verbs.
+        const found = calls.get(id);
+        const call = found?.rtc ? await rtcJoin(id) : await answerCall(id);
         return { ok: true, ...callView(call) };
       }
       case "HANGUP": {
@@ -1164,7 +1565,38 @@ async function handleLine(line) {
             ["connected", "ringing", "incoming"].includes(c.state),
           )?.callId;
         if (!id) throw new Error("no active call to hang up");
-        const call = await endCall(id, "user hangup");
+        const found = calls.get(id);
+        const call = found?.rtc
+          ? await rtcLeave(id, "user hangup")
+          : await endCall(id, "user hangup");
+        return { ok: true, ...callView(call) };
+      }
+      case "RTCCALL": {
+        if (!client) throw new Error("not logged in");
+        const target = parts[1];
+        const video = parts.includes("--video");
+        if (!target) throw new Error("usage: RTCCALL <roomId|userId> [--video|--audio]");
+        const roomId = await resolveCallRoom(target);
+        const call = await startRtcCall(roomId, video);
+        return { ok: true, ...callView(call) };
+      }
+      case "RTCJOIN": {
+        if (!client) throw new Error("not logged in");
+        const id = parts[1];
+        if (!id) throw new Error("usage: RTCJOIN <callId>");
+        const call = await rtcJoin(id);
+        return { ok: true, ...callView(call) };
+      }
+      case "RTCLEAVE": {
+        if (!client) throw new Error("not logged in");
+        // No id: leave the (single) live RTC call.
+        const id =
+          parts[1] ||
+          [...calls.values()].find(
+            (c) => c.rtc && ["connected", "ringing", "incoming"].includes(c.state),
+          )?.callId;
+        if (!id) throw new Error("no active RTC call to leave");
+        const call = await rtcLeave(id, "user hangup");
         return { ok: true, ...callView(call) };
       }
       case "CALLS": {

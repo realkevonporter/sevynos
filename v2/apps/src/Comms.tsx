@@ -8,7 +8,8 @@
 //
 //   messages — the iMessage equivalent: rooms, threads, send.
 //   calls    — the FaceTime equivalent: voice + video calls in one
-//              app, with a voice/video toggle (Kevon, 2026-12-04).
+//              app, with a voice/video toggle (Kevon, 2026-12-04) and a
+//              legacy/MatrixRTC toggle for Element X users (P5).
 //
 // The renderer is synchronous and the apps have no timers (the
 // established pattern): reads happen on mount and on explicit
@@ -69,6 +70,7 @@ type Call = {
   direction: string;
   state: string;
   media: string;
+  rtc?: boolean;
 };
 type Status = {
   loggedIn: boolean;
@@ -406,8 +408,11 @@ export function Comms(): React.ReactElement {
   const isCalls = mode === "calls";
   const title = mode === "messages" ? "Messages" : "Calls";
   // Voice/video is a toggle inside the one Calls app (Kevon,
-  // 2026-12-04) — video is the default.
+  // 2026-12-04) — video is the default. MatrixRTC (P5) is a second
+  // toggle: legacy calls go to SevynOS users and Element Web/Desktop;
+  // MatrixRTC calls go to Element X users via LiveKit.
   const [wantVideo, setWantVideo] = React.useState<boolean>(true);
+  const [wantMatrixRtc, setWantMatrixRtc] = React.useState<boolean>(false);
   const [status, setStatus] = React.useState<Status | null>(() => {
     const st = readStatus();
     Sevyn.log("COMMS app=" + mode + " loggedIn=" + (st && st.loggedIn ? "yes" : "no"));
@@ -480,8 +485,9 @@ export function Comms(): React.ReactElement {
     }
     setError("");
     const flag = wantVideo ? "--video" : "--audio";
+    const verb = wantMatrixRtc ? "rtccall" : "call";
     const data = await cliJsonAsync<Call>(
-      "sevyn comms call " + q(target.trim()) + " " + flag,
+      "sevyn comms " + verb + " " + q(target.trim()) + " " + flag,
     );
     if (!data || !data.callId) {
       setError("Could not start the call.");
@@ -522,7 +528,7 @@ export function Comms(): React.ReactElement {
       <Text style={S.title}>{title}</Text>
       <Text style={S.sub}>
         {isCalls
-          ? "Calls over Matrix — SevynOS to SevynOS."
+          ? "Calls over Matrix — SevynOS to SevynOS, Element X via MatrixRTC."
           : "Messages over Matrix — end-to-end encrypted."}
       </Text>
 
@@ -543,6 +549,7 @@ export function Comms(): React.ReactElement {
                 <View style={S.card}>
                   <Text style={S.name}>
                     Incoming {incoming.video ? "video" : "voice"} call
+                    {incoming.rtc ? " (MatrixRTC)" : ""}
                   </Text>
                   <Text style={S.body}>From {incoming.peer || "unknown"}</Text>
                   <Pressable style={S.button} onPress={() => answer(incoming.callId)}>
@@ -560,6 +567,7 @@ export function Comms(): React.ReactElement {
                 <View style={S.card}>
                   <Text style={S.name}>
                     {active.video ? "Video call" : "Voice call"} — {active.state}
+                    {active.rtc ? " (MatrixRTC)" : ""}
                   </Text>
                   <Text style={S.body}>With {active.peer || "unknown"}</Text>
                   <Text style={S.meta}>
@@ -609,6 +617,32 @@ export function Comms(): React.ReactElement {
                         <Text style={!wantVideo ? S.buttonText : S.ghostText}>Voice</Text>
                       </Pressable>
                     </View>
+                    <View style={S.toggleRow}>
+                      <Pressable
+                        style={[
+                          S.toggle,
+                          !wantMatrixRtc ? S.toggleOn : S.toggleOff,
+                          { marginRight: 6 },
+                        ]}
+                        onPress={() => setWantMatrixRtc(false)}
+                      >
+                        <Text style={!wantMatrixRtc ? S.buttonText : S.ghostText}>
+                          Legacy
+                        </Text>
+                      </Pressable>
+                      <Pressable
+                        style={[
+                          S.toggle,
+                          wantMatrixRtc ? S.toggleOn : S.toggleOff,
+                          { marginLeft: 6 },
+                        ]}
+                        onPress={() => setWantMatrixRtc(true)}
+                      >
+                        <Text style={wantMatrixRtc ? S.buttonText : S.ghostText}>
+                          MatrixRTC
+                        </Text>
+                      </Pressable>
+                    </View>
                     <TextInput
                       style={S.input}
                       placeholder="@friend:sevynid.com or room ID"
@@ -621,8 +655,8 @@ export function Comms(): React.ReactElement {
                       </Text>
                     </Pressable>
                     <Text style={S.note}>
-                      Calls go to SevynOS users and Element Web/Desktop. Element X uses
-                      MatrixRTC, which needs a LiveKit server — not in this milestone.
+                      Legacy calls go to SevynOS users and Element Web/Desktop. MatrixRTC
+                      calls go to Element X users, via LiveKit.
                     </Text>
                   </View>
                   {calls.length > 0 ? (
@@ -632,6 +666,7 @@ export function Comms(): React.ReactElement {
                         <View key={c.callId} style={S.card}>
                           <Text style={S.name}>
                             {c.video ? "Video" : "Voice"} · {c.state}
+                            {c.rtc ? " · MatrixRTC" : ""}
                           </Text>
                           <Text style={S.meta}>
                             {c.direction} · {c.peer || c.roomId}
@@ -724,8 +759,8 @@ export function Comms(): React.ReactElement {
       )}
       {error ? <Text style={S.error}>{error}</Text> : null}
       <Text style={S.note}>
-        Working titles — Kevon picks the final app names. Calls to Element X need
-        MatrixRTC + LiveKit (a later milestone).
+        Working titles — Kevon picks the final app names. Calls to Element X use MatrixRTC
+        + LiveKit (P5).
       </Text>
     </ScrollView>
   );
