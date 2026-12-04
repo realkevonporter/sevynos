@@ -23,10 +23,25 @@
 //   STATUS | LOGIN <user> <password> [homeserver] | LOGOUT | ROOMS |
 //   MESSAGES <roomId> [limit] | SEND <roomId> <text...> |
 //   CALL <roomId|userId> [--video|--audio] | ANSWER <callId> |
-//   HANGUP <callId> | CALLS | RCS STATUS | SHUTDOWN
+//   HANGUP <callId> | CALLS | RCS STATUS | SHUTDOWN |
+//   SEVYNID BEGIN | SEVYNID EXCHANGE <code> <state> | SEVYNID REFRESH
 // Replies: one bare JSON line, `{ok:true, ...}` or `{ok:false, error}`
 // (the CLI prints it verbatim and exits 1 on ok:false).
 // The account (token + device) lives in <data>/account.json (0600).
+//
+// Sevyn ID sign-in (P3): the app drives the hosted MAS pages in a
+// WebView (SEVYNID BEGIN returns the authorize URL; the app captures
+// the code out of the tab URL the way `sevyn id` does) and hands the
+// code to SEVYNID EXCHANGE, which POSTs it to the MAS token endpoint
+// and stores the account with the MAS access token as the Matrix
+// token (MSC3861) + the MAS refresh token for renewal. The Matrix
+// userId/deviceId come from /whoami — the MAS ID token carries no
+// Matrix identity (claims: iss/sub/aud/iat/exp only), so nothing is
+// parsed out of it. A password login (LOGIN) and a Sevyn ID login
+// are the same account record with different authMethod values;
+// LOGOUT forgets either. The MAS refresh token is renewed on demand
+// (startup expiry check, sync auth-error, SEVYNID REFRESH) — there
+// is no background timer in the daemon.
 //
 // Known limit (documented in M10_PLAN.md): the crypto store is
 // in-memory (the SDK's IndexedDB store does not exist in Node), so
@@ -39,6 +54,7 @@ import net from "node:net";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { createInterface } from "node:readline";
+import { randomBytes, createHash } from "node:crypto";
 import { ChromiumBridge, NullBridge } from "./bridge.mjs";
 import { rcsStatus, rcsProbe } from "./rcs.mjs";
 
@@ -49,8 +65,23 @@ function arg(name, dflt) {
 }
 const DATA_DIR = arg("--data", "/data/comms");
 const SOCK_PATH = arg("--socket", "/run/sevyn-comms.sock");
-const HOMESERVER = arg("--homeserver", "https://matrix.org");
+const HOMESERVER = arg("--homeserver", "https://matrix.sevynid.com");
 const MOCK_MATRIX = arg("--mock-matrix", "");
+// MAS (Matrix Authentication Service) — the Sevyn ID sign-in for
+// comms (P3). The daemon performs the OIDC authorization-code flow
+// against MAS as a public native client (PKCE S256, loopback
+// redirect — the same shape as `sevyn id` against Zitadel, but a
+// different issuer + client: MAS is the Matrix auth service, not
+// the account IdP). The MAS access token IS the Matrix access token
+// (MSC3861), so no password ever exists for a Sevyn ID account.
+// The client was registered by dynamic client registration
+// (RFC 7591, POST /oauth2/registration — the same path Element X
+// uses against this MAS): client_id 01M9089QFDV4KM25X0K7EAJR07,
+// public (token_endpoint_auth_method "none", no secret).
+const MAS_ISSUER = arg("--mas-issuer", "https://mas.sevynid.com");
+const MAS_CLIENT_ID = arg("--mas-client-id", "01M9089QFDV4KM25X0K7EAJR07");
+const MAS_REDIRECT_URI = arg("--mas-redirect-uri", "http://127.0.0.1:8765/callback");
+const MAS_HOMESERVER = arg("--mas-homeserver", "https://matrix.sevynid.com");
 const BRIDGE_MODE = arg("--bridge", "null"); // "chromium" | "null"
 const CHROME_BIN = arg("--chrome", "");
 // Fake media (synthetic camera/mic) is the safe default — the check
@@ -89,10 +120,187 @@ function now() {
 }
 
 // ---------------------------------------------------------------------------
+// Sevyn ID sign-in via MAS (P3)
+// ---------------------------------------------------------------------------
+// The pending login lives in memory only (the daemon is the only
+// consumer — unlike `sevyn id`, whose C verbs are separate processes
+// and need the /data/sevynid-pending file). A daemon restart between
+// BEGIN and EXCHANGE loses it; the exchange then fails with "no
+// pending login" and the user restarts the flow — fail-closed, the
+// same recovery as an expired pending record.
+let sevynidPending = null; // { verifier, state, createdAt }
+const SEVYNID_PENDING_TTL_MS = 10 * 60 * 1000;
+
+function b64u(buf) {
+  return Buffer.from(buf).toString("base64url");
+}
+
+function pkcePair() {
+  const verifier = b64u(randomBytes(32)); // 43 chars
+  const challenge = b64u(createHash("sha256").update(verifier, "ascii").digest());
+  return { verifier, challenge };
+}
+
+// MAS endpoints, from discovery (mas.sevynid.com). The issuer has
+// no trailing slash; the authorize/token paths are the MAS
+// standard ones (not Zitadel's /oauth/v2/*). A mock MAS in the
+// harness serves the same paths on plain HTTP.
+function masEndpoint(path) {
+  const base = MAS_ISSUER.replace(/\/+$/, "");
+  return `${base}${path}`;
+}
+
+async function masTokenPost(params) {
+  const body = new URLSearchParams(params);
+  const res = await fetch(masEndpoint("/oauth2/token"), {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: body.toString(),
+  });
+  const text = await res.text();
+  let data = null;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    /* non-JSON error body */
+  }
+  if (!res.ok) {
+    throw new Error(
+      `MAS token endpoint ${res.status}: ${data?.error || text.slice(0, 120) || "token request failed"}`,
+    );
+  }
+  if (!data || typeof data.access_token !== "string" || !data.access_token) {
+    throw new Error("MAS token endpoint returned no access token");
+  }
+  return data;
+}
+
+// The Sevyn ID email for display, derived from the Matrix userId:
+// @<handle>:sevynid.com -> <handle>@sevynid.com (the email-first
+// mapping — the handle is canonical, the email is user-facing).
+function sevynIdHandleFromUserId(userId) {
+  const m = /^@([^:]+):sevynid\.com$/.exec(userId || "");
+  return m ? `${m[1]}@sevynid.com` : null;
+}
+
+async function sevynidBegin() {
+  const { verifier, challenge } = pkcePair();
+  const state = b64u(randomBytes(16));
+  sevynidPending = { verifier, state, createdAt: Date.now() };
+  const authorizeUrl =
+    `${masEndpoint("/authorize")}?` +
+    new URLSearchParams({
+      client_id: MAS_CLIENT_ID,
+      response_type: "code",
+      scope: "openid",
+      redirect_uri: MAS_REDIRECT_URI,
+      code_challenge: challenge,
+      code_challenge_method: "S256",
+      state,
+    }).toString();
+  log({ kind: "sevynid-begin", client: MAS_CLIENT_ID });
+  return {
+    ok: true,
+    authorizeUrl,
+    authorize_url: authorizeUrl,
+    redirectUri: MAS_REDIRECT_URI,
+    state,
+  };
+}
+
+async function sevynidExchange(code, state) {
+  if (!code || !state) throw new Error("usage: SEVYNID EXCHANGE <code> <state>");
+  const pend = sevynidPending;
+  if (!pend) throw new Error("no pending Sevyn ID login (run SEVYNID BEGIN first)");
+  if (Date.now() - pend.createdAt > SEVYNID_PENDING_TTL_MS) {
+    sevynidPending = null;
+    throw new Error("pending Sevyn ID login expired (run SEVYNID BEGIN again)");
+  }
+  // State mismatch fails closed and deletes the pending record —
+  // the code is single-use, so retrying it is never the recovery.
+  if (state !== pend.state) {
+    sevynidPending = null;
+    throw new Error("state mismatch — restart the flow (run SEVYNID BEGIN again)");
+  }
+  sevynidPending = null;
+  const tokens = await masTokenPost({
+    grant_type: "authorization_code",
+    code,
+    redirect_uri: MAS_REDIRECT_URI,
+    client_id: MAS_CLIENT_ID,
+    code_verifier: pend.verifier,
+  });
+  const homeserver = MOCK_MATRIX || MAS_HOMESERVER;
+  // whoami() is the source of truth for the Matrix identity: the
+  // MAS ID token carries no Matrix userId/deviceId. A temporary
+  // client (no deviceId yet) makes the call; the real client is
+  // built from the whoami answer below.
+  const tmp = sdk.createClient({ baseUrl: homeserver, accessToken: tokens.access_token });
+  const who = await tmp.whoami();
+  if (!who?.user_id || !who?.device_id) {
+    throw new Error("MAS login succeeded but the homeserver gave no identity");
+  }
+  const acc = {
+    homeserver,
+    userId: who.user_id,
+    deviceId: who.device_id,
+    accessToken: tokens.access_token,
+    authMethod: "sevynid",
+    masIssuer: MAS_ISSUER,
+    masClientId: MAS_CLIENT_ID,
+    masRefreshToken: tokens.refresh_token || null,
+    masExpiresAt:
+      typeof tokens.expires_in === "number"
+        ? Math.floor(Date.now() / 1000) + tokens.expires_in - 60
+        : 0,
+  };
+  await saveAccount(acc);
+  await startMatrix(acc);
+  log({ kind: "sevynid-login", user: acc.userId, homeserver });
+  return {
+    ok: true,
+    userId: acc.userId,
+    deviceId: acc.deviceId,
+    homeserver: acc.homeserver,
+    sevynIdHandle: sevynIdHandleFromUserId(acc.userId),
+  };
+}
+
+// Renew the MAS access token (refresh_token grant) and rewrite the
+// account. Throws on a rejected refresh token — the caller treats
+// that as signed-out (the refresh token is dead; the user
+// re-signs in from the app), never as a retryable error.
+async function refreshMasToken(acc) {
+  if (!acc || acc.authMethod !== "sevynid" || !acc.masRefreshToken) {
+    throw new Error("no Sevyn ID session to refresh");
+  }
+  const tokens = await masTokenPost({
+    grant_type: "refresh_token",
+    refresh_token: acc.masRefreshToken,
+    client_id: acc.masClientId || MAS_CLIENT_ID,
+  });
+  acc.accessToken = tokens.access_token;
+  if (tokens.refresh_token) acc.masRefreshToken = tokens.refresh_token;
+  acc.masExpiresAt =
+    typeof tokens.expires_in === "number"
+      ? Math.floor(Date.now() / 1000) + tokens.expires_in - 60
+      : 0;
+  await saveAccount(acc);
+  log({ kind: "sevynid-refresh", user: acc.userId });
+  return acc;
+}
+
+function masTokenExpired(acc) {
+  if (!acc || acc.authMethod !== "sevynid") return false;
+  if (!acc.masExpiresAt) return false; // no expiry known — use it
+  return Math.floor(Date.now() / 1000) >= acc.masExpiresAt;
+}
+
+// ---------------------------------------------------------------------------
 // Matrix client lifecycle
 // ---------------------------------------------------------------------------
 let client = null;
-let account = null; // { homeserver, userId, deviceId, accessToken }
+let account = null; // { homeserver, userId, deviceId, accessToken, ... }
 let starting = false;
 
 async function loadAccount() {
@@ -131,11 +339,23 @@ async function startMatrix(acc) {
   // would never ring. (Messages don't need this: they are resolved
   // lazily at MESSAGES time, after decryption has completed.)
   c.on(sdk.ClientEvent.Sync, (state, _prev, data) => {
+    if (state === sdk.SyncState.Prepared || state === sdk.SyncState.Syncing) {
+      // A good sync clears the one-refresh-per-episode guard, so a
+      // later expiry can refresh again instead of being stuck.
+      refreshAfterSyncErrorTried = false;
+    }
     if (state === sdk.SyncState.Error) {
       log({
         kind: "sync-error",
         error: String(data?.error?.message || data?.error || "sync error"),
       });
+      // An expired MAS access token surfaces as a sync auth error
+      // (M_UNKNOWN_TOKEN / 401). Refresh once and restart the
+      // client with the new token — the refresh token is the
+      // session, and a dead refresh token signs the user out
+      // (refreshMasToken throws; the client stays stopped and the
+      // app shows signed-out on its next Refresh).
+      void maybeRefreshAfterSyncError(data);
     }
   });
   c.on(sdk.MatrixEventEvent.Decrypted, (ev) => {
@@ -163,6 +383,35 @@ async function stopMatrix() {
       /* already stopped */
     }
     client = null;
+  }
+}
+
+// One refresh + restart per sync-auth-error episode: the flag
+// resets when a sync succeeds (startMatrix clears it), so a
+// persistently bad token cannot spin refresh attempts forever.
+let refreshAfterSyncErrorTried = false;
+async function maybeRefreshAfterSyncError(data) {
+  if (!account || account.authMethod !== "sevynid") return;
+  if (refreshAfterSyncErrorTried) return;
+  const err = String(data?.error?.message || data?.error || "");
+  const authError =
+    err.includes("M_UNKNOWN_TOKEN") ||
+    err.includes("M_MISSING_TOKEN") ||
+    err.includes("401") ||
+    err.includes("Unknown token") ||
+    masTokenExpired(account);
+  if (!authError) return;
+  refreshAfterSyncErrorTried = true;
+  try {
+    const refreshed = await refreshMasToken(account);
+    await stopMatrix();
+    await startMatrix(refreshed);
+    log({ kind: "sevynid-refresh-restart", user: refreshed.userId });
+  } catch (e) {
+    log({
+      kind: "sevynid-refresh-failed",
+      error: String(e?.message || e),
+    });
   }
 }
 
@@ -722,6 +971,11 @@ async function handleLine(line) {
           userId: account?.userId || null,
           homeserver: account?.homeserver || MOCK_MATRIX || HOMESERVER,
           deviceId: account?.deviceId || null,
+          authMethod: account?.authMethod || null,
+          sevynIdHandle:
+            account?.authMethod === "sevynid"
+              ? sevynIdHandleFromUserId(account.userId)
+              : null,
           rooms: client ? client.getRooms().length : 0,
           calls: [...calls.values()].map(callView),
           bridge: BRIDGE_MODE,
@@ -762,6 +1016,41 @@ async function handleLine(line) {
         await saveAccount(acc);
         await startMatrix(acc);
         return { ok: true, userId: acc.userId, deviceId: acc.deviceId };
+      }
+      case "SEVYNID": {
+        const sub = (parts[1] || "").toUpperCase();
+        if (sub === "BEGIN") {
+          if (client) throw new Error("already logged in (logout first)");
+          // Awaited (not returned bare): a rejection from the
+          // async exchange/begin must land in this handler's
+          // try/catch as {ok:false}, not escape as an unhandled
+          // rejection that kills the daemon (the stale-state test
+          // caught exactly that — the daemon died mid-suite).
+          return await sevynidBegin();
+        }
+        if (sub === "EXCHANGE") {
+          if (client) throw new Error("already logged in (logout first)");
+          const code = parts[2] || "";
+          const state = parts[3] || "";
+          return await sevynidExchange(code, state);
+        }
+        if (sub === "REFRESH") {
+          if (!client) throw new Error("not logged in");
+          const refreshed = await refreshMasToken(account);
+          // The running client holds the old token — restart it so
+          // the new one takes effect now, not on the next daemon
+          // start (the app's Refresh then reads the live session).
+          await stopMatrix();
+          await startMatrix(refreshed);
+          return {
+            ok: true,
+            userId: refreshed.userId,
+            homeserver: refreshed.homeserver,
+          };
+        }
+        throw new Error(
+          "usage: SEVYNID BEGIN | SEVYNID EXCHANGE <code> <state> | SEVYNID REFRESH",
+        );
       }
       case "LOGOUT": {
         await stopMatrix();
@@ -907,7 +1196,16 @@ async function main() {
     const rl = createInterface({ input: socket, crlfDelay: Infinity });
     rl.on("line", async (line) => {
       if (!line.trim()) return;
-      const reply = await handleLine(line);
+      // Belt and braces: handleLine catches verb errors as
+      // {ok:false}, but a bug that lets a rejection escape must
+      // still answer the socket (never die on a bad verb — the
+      // daemon is a long-running service and the app is waiting).
+      let reply;
+      try {
+        reply = await handleLine(line);
+      } catch (e) {
+        reply = { ok: false, error: String(e?.message || e) };
+      }
       socket.write(`${JSON.stringify(reply)}\n`);
     });
     socket.on("error", () => {});
@@ -939,10 +1237,28 @@ async function main() {
     }
     const acc = await loadAccount();
     if (acc) {
-      try {
-        await startMatrix(acc);
-      } catch (e) {
-        log({ kind: "autostart-failed", error: String(e?.message || e) });
+      // A Sevyn ID account whose MAS token is already expired
+      // refreshes before the client starts — otherwise the first
+      // sync fails auth and the app shows a dead session until
+      // the error path catches it. A failed refresh means the
+      // session is dead (revoked refresh token): do not start the
+      // client on an expired token — the user re-signs in from
+      // the app, which overwrites the dead account.
+      let dead = false;
+      if (acc.authMethod === "sevynid" && masTokenExpired(acc)) {
+        try {
+          await refreshMasToken(acc);
+        } catch (e) {
+          log({ kind: "autostart-refresh-failed", error: String(e?.message || e) });
+          dead = true;
+        }
+      }
+      if (!dead) {
+        try {
+          await startMatrix(acc);
+        } catch (e) {
+          log({ kind: "autostart-failed", error: String(e?.message || e) });
+        }
       }
     }
   });

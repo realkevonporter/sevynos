@@ -44,6 +44,27 @@ export interface SevynIdFlowDeps {
   /** Fired on every state transition (the calling screen mirrors
    *  it into React state and reads the getters for detail). */
   onState?: (state: SevynIdFlowState) => void;
+  /** The begin command (default "sevyn id begin"). The comms
+   *  Sevyn ID flow (P3) passes "sevyn comms sevynid begin" — the
+   *  driver is the same shape, the IdP is MAS instead of Zitadel. */
+  beginCmd?: string;
+  /** Flag appended when start(true) runs (default " --create" —
+   *  the Zitadel registration entry). The MAS flow has no create
+   *  flag (registration happens at Zitadel via the upstream), so
+   *  the comms flow passes "". */
+  createFlag?: string;
+  /** Extract the authorize URL from the begin output (default:
+   *  the `authorize_url=` line `sevyn id begin` prints). The
+   *  comms flow parses the daemon's JSON reply instead. */
+  parseBegin?: (out: string) => string | null;
+  /** The exchange command (default "sevyn id exchange"). The
+   *  comms flow passes "sevyn comms sevynid exchange". */
+  exchangeCmd?: string;
+  /** Extract the signed-in identity from the exchange output
+   *  (default: the `handle=… verified=…` line `sevyn id
+   *  exchange` prints). The comms flow parses the daemon's JSON
+   *  reply (userId + derived Sevyn ID email) instead. */
+  parseExchange?: (out: string) => { handle: string; verified: boolean } | null;
 }
 
 // Default poll interval (DESIGN.md §2.2: `sevyn browser tabs`
@@ -130,6 +151,17 @@ export function parseCallback(url: string, redirectUri: string): CallbackParse |
   return { error: "incomplete" };
 }
 
+/** The default exchange-result parse: the `handle=… verified=…`
+ *  line `sevyn id exchange` prints. */
+export function defaultParseExchange(out: string): {
+  handle: string;
+  verified: boolean;
+} | null {
+  const m = out.match(/handle=([^\s]+)\s+verified=([01])/);
+  if (!m) return null;
+  return { handle: m[1], verified: m[2] === "1" };
+}
+
 /** "TAB <id>\t<title>\t<url>" lines from `browser tabs`
  *  (same shape as webview.js parseTabs). */
 export function parseTabs(out: string): { id: string; title: string; url: string }[] {
@@ -157,6 +189,13 @@ export class SevynIdFlow {
   private readonly clearTimeoutFn: (timer: unknown) => void;
   private readonly pollMs: number;
   private readonly onStateCb: ((state: SevynIdFlowState) => void) | null;
+  private readonly beginCmdValue: string;
+  private readonly createFlagValue: string;
+  private readonly parseBeginFn: (out: string) => string | null;
+  private readonly exchangeCmdValue: string;
+  private readonly parseExchangeFn: (
+    out: string,
+  ) => { handle: string; verified: boolean } | null;
 
   private flowState: SevynIdFlowState = "idle";
   private authorizeUrlValue = "";
@@ -193,6 +232,11 @@ export class SevynIdFlow {
       });
     this.pollMs = deps.pollMs !== undefined ? deps.pollMs : SEVYN_ID_POLL_MS;
     this.onStateCb = deps.onState || null;
+    this.beginCmdValue = deps.beginCmd || "sevyn id begin";
+    this.createFlagValue = deps.createFlag !== undefined ? deps.createFlag : " --create";
+    this.parseBeginFn = deps.parseBegin || parseAuthorizeUrl;
+    this.exchangeCmdValue = deps.exchangeCmd || "sevyn id exchange";
+    this.parseExchangeFn = deps.parseExchange || defaultParseExchange;
   }
 
   get state(): SevynIdFlowState {
@@ -225,14 +269,17 @@ export class SevynIdFlow {
   start(create: boolean): void {
     if (this.flowState === "loading" || this.flowState === "capturing") return;
     this.reset();
-    const res = runCli(this.execFn, "sevyn id begin" + (create ? " --create" : ""));
+    const res = runCli(
+      this.execFn,
+      this.beginCmdValue + (create ? this.createFlagValue : ""),
+    );
     if (res.code !== 0) {
       this.fail(
         "Could not start sign-in — the Sevyn ID service did not answer. Try again.",
       );
       return;
     }
-    const url = parseAuthorizeUrl(res.out);
+    const url = this.parseBeginFn(res.out);
     if (!url) {
       this.fail("Could not start sign-in — the authorize URL was empty. Try again.");
       return;
@@ -339,19 +386,19 @@ export class SevynIdFlow {
     if (tabId) runCli(this.execFn, "sevyn browser close " + tabId);
     const res = runCli(
       this.execFn,
-      "sevyn id exchange " + q(parsed.code) + " " + q(parsed.state),
+      this.exchangeCmdValue + " " + q(parsed.code) + " " + q(parsed.state),
     );
     if (res.code !== 0) {
       this.fail("Sign-in failed — the code was rejected. Try again.");
       return;
     }
-    const m = res.out.match(/handle=([^\s]+)\s+verified=([01])/);
-    if (!m) {
+    const exchanged = this.parseExchangeFn(res.out);
+    if (!exchanged) {
       this.fail("Sign-in failed — the reply was unreadable. Try again.");
       return;
     }
-    this.handleValue = m[1];
-    this.verifiedValue = m[2] === "1";
+    this.handleValue = exchanged.handle;
+    this.verifiedValue = exchanged.verified;
     this.setState("done");
   }
 

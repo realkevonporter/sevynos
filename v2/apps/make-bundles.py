@@ -80,8 +80,11 @@ OVERRIDES = {
     # Files/Terminal/Browser, so it gets the flag here.
     "notes": {"singleInstance": False},
     # M10: one comms.hbc serves both (identity from Sevyn.appId).
-    "messages": {"permissions": ["cli.exec"]},
-    "calls": {"permissions": ["cli.exec"]},
+    # P3: the comms apps mount a WebView for the Sevyn ID sign-in
+    # (the MAS authorize pages), so they declare "browser" alongside
+    # "cli.exec" — the WebView component gates on both.
+    "messages": {"permissions": ["cli.exec", "browser"]},
+    "calls": {"permissions": ["cli.exec", "browser"]},
     "installer": {"permissions": ["cli.exec"]},
 }
 

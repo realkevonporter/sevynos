@@ -66,6 +66,18 @@ const users = {
   },
 };
 const tokens = new Map(); // accessToken -> { userId, deviceId }
+// Mock-MAS tokens (P3): the mock MAS issues these for @alice —
+// the Sevyn ID login lands as Alice, so the mock rooms/sync/calls
+// all work against it. The initial token and the refreshed one
+// (the refresh grant rotates the access token) are both seeded.
+tokens.set("mas-mock-token-alice", {
+  userId: "@alice:test.local",
+  deviceId: "SEVYNMASALICE",
+});
+tokens.set("mas-mock-token-alice-2", {
+  userId: "@alice:test.local",
+  deviceId: "SEVYNMASALICE",
+});
 const rooms = {};
 const toDevice = {}; // userId -> deviceId -> [event, ...]
 const deviceChanges = []; // { seq, userId }

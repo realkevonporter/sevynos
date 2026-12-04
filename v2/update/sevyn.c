@@ -342,6 +342,11 @@ static void print_usage(FILE *f)
             "  sevyn comms calls           list calls (JSON)\n"
             "  sevyn comms rcs status      RCS staging state\n"
             "  sevyn comms rcs probe       SIP/MSRP skeleton vs mock ACS\n"
+            "  sevyn comms sevynid begin   start a Sevyn ID sign-in\n"
+            "                              (MAS authorize URL)\n"
+            "  sevyn comms sevynid exchange <code> <state>\n"
+            "                              finish a Sevyn ID sign-in\n"
+            "  sevyn comms sevynid refresh renew the Sevyn ID session\n"
             "  sevyn camera [--socket <path>] <verb>\n"
             "                              talk to a camd other than the\n"
             "                              system one (same pattern as\n"
@@ -6141,6 +6146,24 @@ static int cmd_comms(int argc, char **argv)
         char cmd[64];
         snprintf(cmd, sizeof(cmd), "RCS %s", argv[3]);
         return comms_roundtrip(cmd);
+    }
+    /* Sevyn ID sign-in via MAS (P3): thin forwarders to the
+     * daemon's SEVYNID verbs — the daemon owns the PKCE, the
+     * token exchange, and the account record; this CLI never sees
+     * a token. The code/state are single-use argv tokens (the
+     * daemon enforces the shape); the authorize URL comes back as
+     * the daemon's JSON reply. */
+    if (strcmp(verb, "sevynid") == 0 && argc >= 4) {
+        if (strcmp(argv[3], "begin") == 0 && argc == 4)
+            return comms_roundtrip("SEVYNID BEGIN");
+        if (strcmp(argv[3], "exchange") == 0 && argc == 6) {
+            char cmd[1200];
+            snprintf(cmd, sizeof(cmd), "SEVYNID EXCHANGE %s %s", argv[4], argv[5]);
+            return comms_roundtrip(cmd);
+        }
+        if (strcmp(argv[3], "refresh") == 0 && argc == 4)
+            return comms_roundtrip("SEVYNID REFRESH");
+        return usage();
     }
     return usage();
 }
