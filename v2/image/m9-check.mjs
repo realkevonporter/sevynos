@@ -1528,7 +1528,7 @@ async function main() {
   // Diagnostic for the dock: ask appd for its LIST over the control
   // serial and count the apps it reports. The icons check below
   // proves what the DOCK shows; this proves what appd KNOWS — if
-  // appd lists 15 incl. messages but the dock shows fewer, the gap is
+  // appd lists 14 incl. messages but the dock shows fewer, the gap is
   // between appd and the dock (host/renderer/shell), not the
   // registry. The serial log duplicates lines, so ids are deduped.
   const listBefore = logLines(b.logPath).length;
@@ -1541,8 +1541,8 @@ async function main() {
     listIds.add(l.slice(idx + 10).split("|")[0]);
   }
   check(
-    "appd LIST returns 15 apps incl. messages",
-    !!listOk && listIds.size === 15 && listIds.has("messages"),
+    "appd LIST returns 14 apps incl. messages",
+    !!listOk && listIds.size === 14 && listIds.has("messages"),
     `${listIds.size} apps: ${[...listIds].sort().join(",")}`,
   );
 
@@ -1556,13 +1556,14 @@ async function main() {
   // seed_from_pristine qsorts the *.sevyn names), NOT the apps.ts
   // fallback order. The icons check below finds each tile by its
   // gradient top colour, so it does not depend on positions at all —
-  // the dock holds 15 apps (14 stock + installer — tokrah is out
+  // the dock holds 14 apps (13 stock + installer — tokrah is out
   // of the build for now), and any app missing from the dock fails
   // its own entry, not its neighbour.
   const ICON_APPS = [
     ["browser", "#0ea5e9"],
     ["calculator", "#8b5cf6"],
     ["calendar", "#ef4444"],
+    ["calls", "#7c3aed"],
     ["camera", "#14b8a6"],
     ["files", "#3b82f6"],
     ["installer", "#2563eb"],
@@ -1573,8 +1574,6 @@ async function main() {
     ["settings", "#6b7280"],
     ["store", "#f97316"],
     ["terminal", "#111827"],
-    ["video-calls", "#7c3aed"],
-    ["voice-calls", "#0d9488"],
   ];
   const hexRgb = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16));
   const lighten = (rgb, f) =>
@@ -1603,7 +1602,7 @@ async function main() {
   // can cover the TOP of the dock (its bottom edge lands mid-tile),
   // hiding the top rows — the bottom rows stay visible. Returns
   // {x, yTop} (tile centre x, tile top row) or null. Both colours
-  // are pairwise distinct at tol 8 across all 15 apps, so the
+  // are pairwise distinct at tol 8 across all 14 apps, so the
   // lookup is unambiguous — but the find itself uses at most tol 8:
   // in a gradient's middle rows a neighbour's top colour can come
   // within 14 of another's mid-gradient, while a true tile still
@@ -1742,10 +1741,10 @@ async function main() {
     for (const l of snapLines.slice(-4)) console.log(`  guest: ${l.trim()}`);
   }
   // Dock redesign: the dock is a floating glass pill (macOS 27 style),
-  // not a full-width bar. 15 apps at 64px tiles: pill 1088 wide, ring
-  // 1090, pill x416..1504, tiles y989..1053. First tile Browser at
-  // x424..488 (centre 456), last tile Voice Calls at x1432..1496
-  // (centre 1464), Calculator at x496..560 (centre 528).
+  // not a full-width bar. 14 apps at 64px tiles: pill 1016 wide, ring
+  // 1018, pill x452..1468, tiles y989..1053. First tile Browser at
+  // x460..524 (centre 492), last tile Terminal at x1396..1460
+  // (centre 1428), Calculator at x532..596 (centre 564).
   //
   // The tiles are gradient icons (#102), so the old solid base-colour
   // counts read 0 for every tile — a finder on the base colour returns
@@ -1777,22 +1776,22 @@ async function main() {
     const first = foundTiles["browser"];
     check(
       "dock: first tile fully visible (Browser gradient)",
-      !!first && first.x >= 424 && first.x <= 488 && Math.abs(first.yTop - 990) <= 4,
+      !!first && first.x >= 460 && first.x <= 524 && Math.abs(first.yTop - 990) <= 4,
       first
         ? `browser tile centre x=${first.x} yTop=${first.yTop}`
         : "browser tile not found",
     );
-    const last = foundTiles["voice-calls"];
+    const last = foundTiles["terminal"];
     check(
-      "dock: last tile fully visible (Voice Calls gradient)",
-      !!last && last.x >= 1432 && last.x <= 1496 && Math.abs(last.yTop - 990) <= 4,
+      "dock: last tile fully visible (Terminal gradient)",
+      !!last && last.x >= 1396 && last.x <= 1460 && Math.abs(last.yTop - 990) <= 4,
       last
-        ? `voice-calls tile centre x=${last.x} yTop=${last.yTop}`
-        : "voice-calls tile not found",
+        ? `terminal tile centre x=${last.x} yTop=${last.yTop}`
+        : "terminal tile not found",
     );
     const chevron =
-      countColor(settled, 31, 41, 55, 10, { x0: 416, y0: 982, x1: 424, y1: 1072 }) +
-      countColor(settled, 31, 41, 55, 10, { x0: 1496, y0: 982, x1: 1504, y1: 1072 });
+      countColor(settled, 31, 41, 55, 10, { x0: 452, y0: 982, x1: 460, y1: 1072 }) +
+      countColor(settled, 31, 41, 55, 10, { x0: 1460, y0: 982, x1: 1468, y1: 1072 });
     check(
       "dock: no scroll chevron in the dock band",
       chevron < 100,
@@ -1801,11 +1800,7 @@ async function main() {
   } else {
     check("dock: floating pill, no glass at the far edges", false, "no settled frame");
     check("dock: first tile fully visible (Browser gradient)", false, "no settled frame");
-    check(
-      "dock: last tile fully visible (Voice Calls gradient)",
-      false,
-      "no settled frame",
-    );
+    check("dock: last tile fully visible (Terminal gradient)", false, "no settled frame");
     check("dock: no scroll chevron in the dock band", false, "no settled frame");
   }
 
