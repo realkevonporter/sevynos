@@ -11,7 +11,7 @@
 // settings channel switch + AI selection, files navigation). The M5
 // Browser loads with cli.exec and a canned CDP-backed exec handler,
 // and drives its real flow (tabs on mount, address-bar navigation).
-// The M10 comms bundle loads as messages / video-calls / voice-calls
+// The M10 comms bundle loads as messages / calls
 // with a canned `sevyn comms` handler: login form, room list, thread
 // + send, and the call screens (the async login/send run in the
 // async section at the end — the mock's execAsync resolves on a
@@ -2660,19 +2660,28 @@ check("comms messages (logged in): room list + staged RCS card", () => {
   );
 });
 
-check("comms video-calls (logged in): start-call screen", () => {
-  loadCommsAs("video-calls", "Video Calls", true);
-  const texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
-  assert.ok(texts.includes("Video Calls"), "app title shown");
+check("comms calls (logged in): start-call screen + voice/video toggle", () => {
+  loadCommsAs("calls", "Calls", true);
+  let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(texts.includes("Calls"), "app title shown");
   assert.ok(texts.includes("START A CALL"), "start section shown");
   assert.ok(
     texts.some((t) => t.includes("@friend:matrix.org")),
     "call-target placeholder shown",
   );
+  assert.ok(texts.includes("Video"), "video toggle shown");
+  assert.ok(texts.includes("Voice"), "voice toggle shown");
+  assert.ok(texts.includes("Call (video)"), "video is the default call type");
+  tapText("Voice", 14);
+  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(texts.includes("Call (voice)"), "toggle switches to voice");
+  tapText("Video", 14);
+  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(texts.includes("Call (video)"), "toggle switches back to video");
 });
 
-check("comms voice-calls (logged in): incoming call banner", () => {
-  loadCommsAs("voice-calls", "Voice Calls", true, [
+check("comms calls (logged in): incoming call banner", () => {
+  loadCommsAs("calls", "Calls", true, [
     {
       callId: "sevyn-incoming1",
       roomId: "!general:test.local",
@@ -2684,6 +2693,7 @@ check("comms voice-calls (logged in): incoming call banner", () => {
     },
   ]);
   const texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(texts.includes("Calls"), "app title shown");
   assert.ok(
     texts.some((t) => t.includes("Incoming voice call")),
     "incoming banner shown",

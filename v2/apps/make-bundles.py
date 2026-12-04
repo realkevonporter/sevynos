@@ -53,7 +53,7 @@ SIGN_HELPER = REPO / "v2" / "loader" / "ed25519-sign.c"
 
 # Per-app overrides beyond apps.ts (id -> manifest fields). Terminal
 # is the protected system app (the recovery path); terminal, settings,
-# files, browser, music, and the three M10 comms apps run the `sevyn`
+# files, browser, music, and the two M10 comms apps run the `sevyn`
 # CLI, so they hold cli.exec. Files keeps status.read too: the M3 template
 # still shows a live status line in its window (m3-check step 5), and
 # the real M4 Files app simply never subscribes — it has no status line.
@@ -79,10 +79,9 @@ OVERRIDES = {
     # Notes is a template app (no own hbc) — multi-instance like
     # Files/Terminal/Browser, so it gets the flag here.
     "notes": {"singleInstance": False},
-    # M10: one comms.hbc serves all three (identity from Sevyn.appId).
+    # M10: one comms.hbc serves both (identity from Sevyn.appId).
     "messages": {"permissions": ["cli.exec"]},
-    "video-calls": {"permissions": ["cli.exec"]},
-    "voice-calls": {"permissions": ["cli.exec"]},
+    "calls": {"permissions": ["cli.exec"]},
     "installer": {"permissions": ["cli.exec"]},
 }
 
@@ -187,7 +186,7 @@ def main():
 
     hbc = Path(args.hbc).read_bytes()
     crash_hbc = Path(args.crash_hbc).read_bytes()
-    # M4 real apps ship their own bundles; M10's three comms apps
+    # M4 real apps ship their own bundles; M10's two comms apps
     # share one comms.hbc; Camera ships its own camera.hbc; Music ships
     # its own music.hbc; anything without one falls back to the
     # template (the other five stock apps).
@@ -202,10 +201,8 @@ def main():
                     if args.browser_hbc else hbc),
         "messages": (Path(args.comms_hbc).read_bytes()
                      if args.comms_hbc else hbc),
-        "video-calls": (Path(args.comms_hbc).read_bytes()
-                        if args.comms_hbc else hbc),
-        "voice-calls": (Path(args.comms_hbc).read_bytes()
-                        if args.comms_hbc else hbc),
+        "calls": (Path(args.comms_hbc).read_bytes()
+                  if args.comms_hbc else hbc),
         "installer": (Path(args.installer_hbc).read_bytes()
                      if args.installer_hbc else hbc),
         "camera": (Path(args.camera_hbc).read_bytes()

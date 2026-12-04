@@ -13,10 +13,9 @@
 // desktop-order.json) are stateful in the mock: a write round-trips
 // through the next render's cat, the way a relaunch re-reads them.
 //
-// The mock's app list is extended to 14 apps (the 12 stock apps plus
-// the two M10 call apps under their working titles) so the dock's
-// shrink-to-fit is exercised at the 1024px mock surface: 14 tiles at
-// 61px, not 64px.
+// The mock's app list is extended to 13 apps (the 12 stock apps plus
+// the M10 calls app under its working title). At the 1024px mock
+// surface 13 tiles fit at the 64px max, so no shrink-to-fit happens.
 //
 // Run: node test/shell-e2e-test.js   (from v2/shell, after npm run build)
 const assert = require("node:assert/strict");
@@ -29,26 +28,16 @@ global.Sevyn = require("../../rn/renderer/test/mock-sevyn");
 // bundle only needs the globals the host provides.
 global.queueMicrotask = global.queueMicrotask || ((fn) => Promise.resolve().then(fn));
 
-// 14 apps: the mock's 12 stock apps + the M10 call apps (working
-// titles; main has 12 today, 14 once M10 lands).
+// 13 apps: the mock's 12 stock apps + the M10 calls app (working
+// title; main has 12 today, 13 once M10 lands).
 const realListApps = Sevyn.listApps;
 Sevyn.listApps = () => [
   ...realListApps(),
   {
-    id: "video-calls",
-    name: "Video Calls",
+    id: "calls",
+    name: "Calls",
     version: "1.0.0",
     color: "#7c3aed",
-    glyph: "V",
-    system: false,
-    protected: false,
-    permissions: ["status.read"],
-  },
-  {
-    id: "voice-calls",
-    name: "Voice Calls",
-    version: "1.0.0",
-    color: "#0d9488",
     glyph: "V",
     system: false,
     protected: false,
@@ -438,10 +427,10 @@ const openControlCenter = () => {
 // The segmented control's segments (surface (i)): find the segment
 // Pressable for a label. pressableAtText can't be used here — the
 // mock lays the dock pill at y=32 (the main area's height-0 quirk),
-// so a 61px dock tile overlaps the panel's top row and wins the
+// so a 64px dock tile overlaps the panel's top row and wins the
 // smallest-rect pick; the segment is 28px tall (tokens.controlCenter
 // .segmentedHeight 32 minus the container's 2px padding on each
-// side), the tile is 61px, so the height pins it. On-device the dock
+// side), the tile is 64px, so the height pins it. On-device the dock
 // is at the bottom and there is no overlap.
 const segmentRect = (ops, label) => {
   const t = ops.find((o) => o.type === "text" && o.text === label);
@@ -732,28 +721,28 @@ check("desktop icons: /data/Desktop entries render as tiles", () => {
   );
 });
 
-check("dock shows 14 tiles, no chevrons, as a centered glass pill", () => {
+check("dock shows 13 tiles, no chevrons, as a centered glass pill", () => {
   const last = lastPresent();
   const texts = last.ops.filter((o) => o.type === "text").map((o) => o.text);
   assert.ok(!texts.includes("‹"), "no left chevron");
   assert.ok(!texts.includes("›"), "no right chevron");
-  // 14 app glyphs: F > B S M P C N = O M S V V — count tiles by their
-  // pressable rects instead (the two Ms, two Ss and two Vs collide).
+  // 13 app glyphs: F > B S M P C N = O M S V — count tiles by their
+  // pressable rects instead (the two Ms and two Ss collide).
   const hits = tiles(last.ops);
-  assert.equal(hits.length, 14, "14 pressable rects, got " + hits.length);
-  // Shrink-to-fit at 1024px: 14 tiles at 61px.
+  assert.equal(hits.length, 13, "13 pressable rects, got " + hits.length);
+  // 13 tiles at the 1024px mock surface fit at the 64px max.
   assert.ok(
-    hits.every((t) => t.w === 61 && t.h === 61),
-    "all tiles 61x61, got " + JSON.stringify(hits.map((t) => [t.w, t.h])),
+    hits.every((t) => t.w === 64 && t.h === 64),
+    "all tiles 64x64, got " + JSON.stringify(hits.map((t) => [t.w, t.h])),
   );
-  // Centered pill, not a full-width bar: 974px pill (976px ring) at
-  // x25, so the first tile starts at x33 and the last tile ends at
-  // x991.
-  assert.equal(hits[0].x, 33, "first tile x=33, got " + hits[0].x);
+  // Centered pill, not a full-width bar: 944px pill (946px ring) at
+  // x40, so the first tile starts at x48 and the last tile ends at
+  // x976.
+  assert.equal(hits[0].x, 48, "first tile x=48, got " + hits[0].x);
   assert.equal(
-    hits[13].x + hits[13].w,
-    991,
-    "last tile right=991, got " + (hits[13].x + hits[13].w),
+    hits[12].x + hits[12].w,
+    976,
+    "last tile right=976, got " + (hits[12].x + hits[12].w),
   );
   // Glass: the pill fill is present.
   assert.ok(
@@ -771,7 +760,7 @@ check("dock shows 14 tiles, no chevrons, as a centered glass pill", () => {
         im.asset.startsWith("/usr/share/sevyn/shell/icons/") &&
         !im.asset.includes("/symbols/"),
     );
-  assert.equal(images.length, 14, "14 icon images, got " + images.length);
+  assert.equal(images.length, 13, "13 icon images, got " + images.length);
   assert.ok(
     images.every((im) => im.asset.endsWith(".png")),
     "icon paths under /usr/share/sevyn/shell/icons/",
@@ -1340,14 +1329,14 @@ check("status push re-renders the tray", () => {
   // Icon drag / dock reorder (gap unit 17, audit #20): dragging a
   // dock tile past its neighbours slides the others aside and drops
   // it into the new slot; the order persists through the order file.
-  // Geometry at the mock surface (14 apps, 61px tiles, 974px pill at
-  // x25 — tile centres 63.5 + i*69): Files starts at centre 63.5,
-  // Browser's centre is 201.5, so a release at x210 lands at index
-  // 2. The pointer path uses the hover test's assumed-geometry tile
-  // centre y (715.5): the mock stacks the dock below the surface
-  // vertically, so the rect y is not the tile's real y — the press
-  // dispatches by nodeId, and 715.5 sits inside the dock's commit
-  // zone either way.
+  // Geometry at the mock surface (13 apps, 64px tiles, 944px pill at
+  // x40 — tile centres 80 + i*72): Files starts at centre 80,
+  // Browser's centre is 224, so a release at x240 lands at index 2
+  // (past Browser's centre). The pointer path uses the hover test's
+  // assumed-geometry tile centre y (715.5): the mock stacks the dock
+  // below the surface vertically, so the rect y is not the tile's
+  // real y — the press dispatches by nodeId, and 715.5 sits inside
+  // the dock's commit zone either way.
   await checkAsync(
     "dock drag: Files dragged past Browser lands at index 2 and persists",
     async () => {
@@ -1375,19 +1364,19 @@ check("status push re-renders the tray", () => {
         nodeId: filesTile.nodeId,
       });
       moveTo(cx + 2, tileY);
-      assert.equal(tiles(lastPresent().ops).length, 14, "no drag under the threshold");
+      assert.equal(tiles(lastPresent().ops).length, 13, "no drag under the threshold");
       // Past Browser's centre: the tile lifts and the others slide —
       // the second move sees the armed drag and slots it at 2. The
       // drag visual renders synchronously in the move handler,
       // throttled to one commit per ~16ms, so the first move already
       // committed the lifted tile (the flush below is a no-op wait
       // kept for the mock's async cadence).
-      moveTo(210, tileY);
-      moveTo(210, tileY);
+      moveTo(240, tileY);
+      moveTo(240, tileY);
       await flush();
       assert.equal(
         tiles(lastPresent().ops).length,
-        13,
+        12,
         "dragged tile lifts out of the row",
       );
       // The dragged tile floats at the pointer: the mock lays text out
@@ -1397,7 +1386,7 @@ check("status push re-renders the tray", () => {
         (o) =>
           o.type === "text" &&
           o.text === "F" &&
-          Math.abs(o.x - (210 - filesTile.w / 2)) < 3 &&
+          Math.abs(o.x - (240 - filesTile.w / 2)) < 3 &&
           Math.abs(o.y - filesTile.y) < 40,
       );
       assert.ok(floating, "dragged tile floats at the pointer");
@@ -1408,7 +1397,7 @@ check("status push re-renders the tray", () => {
       );
       // Release commits: the log line, the persisted file, and the
       // re-rendered row all agree on [terminal, browser, files, ...].
-      release(filesTile, 210, tileY);
+      release(filesTile, 240, tileY);
       assert.equal(
         Sevyn._logs.filter((l) => l.startsWith("DOCK reorder")).length,
         reordersBefore + 1,
@@ -1431,8 +1420,7 @@ check("status push re-renders the tray", () => {
         "camera",
         "messages",
         "store",
-        "video-calls",
-        "voice-calls",
+        "calls",
       ];
       const expectedWrite =
         'EXEC sevyn files write /data/.sevyn/dock-order.json "' +
@@ -1562,7 +1550,7 @@ check("status push re-renders the tray", () => {
       // committed the lifted tile (the flush below is a no-op wait
       // kept for the mock's async cadence).
       await flush();
-      assert.equal(tiles(lastPresent().ops).length, 13, "tile lifts mid-drag");
+      assert.equal(tiles(lastPresent().ops).length, 12, "tile lifts mid-drag");
       release(filesTile, 500, 300);
       assert.equal(
         Sevyn._logs.filter((l) => l.startsWith("DOCK reorder")).length,
@@ -1579,9 +1567,9 @@ check("status push re-renders the tray", () => {
   );
 
   await checkAsync("pointer move over a tile does not magnify it", () => {
-    // Hover point from the dock's assumed geometry (1024x768, 14
-    // apps, 61px tiles: 974px pill at x25, tile 3 centre
-    // (270.5, 715.5)). The mock lays out x correctly (centered pill)
+    // Hover point from the dock's assumed geometry (1024x768, 13
+    // apps, 64px tiles: 944px pill at x40, tile 3 centre
+    // (296, 715.5)). The mock lays out x correctly (centered pill)
     // but stacks the dock below the surface vertically — its flex
     // distribution ignores auto-height siblings — so the hover point
     // cannot come from the tile rects; sizes, not positions, are what
@@ -1592,13 +1580,13 @@ check("status push re-renders the tray", () => {
     // the pointer's first arrival on the surface is a wl_pointer
     // enter, not a motion event. The move-away below uses "move" so
     // both host vocabularies are covered too.
-    Sevyn._handlers.pointer({ type: "enter", x: 270.5, y: 715.5 });
+    Sevyn._handlers.pointer({ type: "enter", x: 296, y: 715.5 });
     const after = lastPresent();
     const afterTiles = tiles(after.ops);
-    // No magnification: every tile stays 61px under the pointer.
+    // No magnification: every tile stays 64px under the pointer.
     assert.ok(
-      afterTiles.every((t) => t.h === 61),
-      "all tiles stay 61px, got " + JSON.stringify(afterTiles.map((t) => t.h)),
+      afterTiles.every((t) => t.h === 64),
+      "all tiles stay 64px, got " + JSON.stringify(afterTiles.map((t) => t.h)),
     );
   });
 
@@ -1607,8 +1595,8 @@ check("status push re-renders the tray", () => {
     const after = lastPresent();
     const afterTiles = tiles(after.ops);
     assert.ok(
-      afterTiles.every((t) => t.h === 61),
-      "all tiles stay 61px",
+      afterTiles.every((t) => t.h === 64),
+      "all tiles stay 64px",
     );
   });
 

@@ -33,10 +33,10 @@ OUT = HERE  # icons land next to this script: v2/shell/icons/
 SS = 4  # supersample factor; all glyph coords are in 64-space
 SIZE = 64
 
-# App id -> tile colour. The 14 stock apps match v2/shell/src/apps.ts;
-# video-calls / voice-calls are the M10 working titles (M10 plan §3:
-# video-calls #7c3aed, voice-calls #0d9488) — their icons are staged
-# now so the dock shows them the moment M10 lands. Installer (M11)
+# App id -> tile colour. The 13 stock apps match v2/shell/src/apps.ts;
+# calls is the M10 working title (M10 plan §3: calls #7c3aed — voice
+# + video in one app, Kevon 2026-12-04) — its icon is staged now so
+# the dock shows it the moment M10 lands. Installer (M11)
 # and Tokrah (M6, third-party) have no apps.ts entry but are dock
 # apps, so they get icons too — a missing icon would silently fall
 # back to the flat monogram tile.
@@ -53,8 +53,7 @@ APPS = {
     "camera": "#14b8a6",
     "messages": "#22c55e",
     "store": "#f97316",
-    "video-calls": "#7c3aed",
-    "voice-calls": "#0d9488",
+    "calls": "#7c3aed",
     "installer": "#2563eb",
     "tokrah": "#E52B42",
 }
@@ -177,15 +176,6 @@ def g_video_calls(d, w):
                (38 * s, 40 * s)], fill=255)
 
 
-def g_voice_calls(d, w):
-    # telephone handset: thick C arc, flared ends
-    s = SS
-    d.arc([(15 * s, 11 * s), (49 * s, 53 * s)], 90, 270,
-          fill=255, width=8 * s)
-    d.ellipse([(26 * s, 5 * s), (38 * s, 17 * s)], fill=255)
-    d.ellipse([(26 * s, 47 * s), (38 * s, 59 * s)], fill=255)
-
-
 def g_music(d, w):
     # eighth note: head + stem + flag
     s = SS
@@ -258,8 +248,7 @@ GLYPHS = {
     "calculator": g_calculator,
     "camera": g_camera,
     "messages": g_messages,
-    "video-calls": g_video_calls,
-    "voice-calls": g_voice_calls,
+    "calls": g_video_calls,
     "music": g_music,
     "photos": g_photos,
     "store": g_store,

@@ -64,18 +64,12 @@ export const APPS: ShellApp[] = [
     glyph: "M",
     singleInstance: true,
   },
-  // M10 working titles — Kevon picks the final names later.
+  // M10 working title — Kevon picks the final name later.
+  // Voice + video are one app (Kevon, 2026-12-04).
   {
-    id: "video-calls",
-    name: "Video Calls",
+    id: "calls",
+    name: "Calls",
     color: "#7c3aed",
-    glyph: "V",
-    singleInstance: true,
-  },
-  {
-    id: "voice-calls",
-    name: "Voice Calls",
-    color: "#0d9488",
     glyph: "V",
     singleInstance: true,
   },
