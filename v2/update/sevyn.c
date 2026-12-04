@@ -335,10 +335,15 @@ static void print_usage(FILE *f)
             "                              list messages (JSON)\n"
             "  sevyn comms send <room> <text...>\n"
             "                              send a message\n"
+            "  sevyn comms dm <userId>     open (or create) a DM room\n"
             "  sevyn comms call <room|user> [--video|--audio]\n"
             "                              start a 1:1 call\n"
             "  sevyn comms answer <callId> answer an incoming call\n"
             "  sevyn comms hangup <callId> end a call\n"
+            "  sevyn comms rtccall <room|user> [--video|--audio]\n"
+            "                              start a 1:1 MatrixRTC call\n"
+            "  sevyn comms rtcjoin <callId> join a MatrixRTC call\n"
+            "  sevyn comms rtcleave [callId] leave a MatrixRTC call\n"
             "  sevyn comms calls           list calls (JSON)\n"
             "  sevyn comms rcs status      RCS staging state\n"
             "  sevyn comms rcs probe       SIP/MSRP skeleton vs mock ACS\n"
@@ -6150,6 +6155,50 @@ static int cmd_comms(int argc, char **argv)
             snprintf(cmd, sizeof(cmd), "HANGUP %s", argv[3]);
         else
             snprintf(cmd, sizeof(cmd), "HANGUP");
+        return comms_roundtrip(cmd);
+    }
+    /* MatrixRTC (P5): the daemon's RTCCALL/RTCJOIN/RTCLEAVE verbs
+     * were never forwarded — `sevyn comms rtccall` fell through to
+     * usage(), so the app showed "Could not start the call" before
+     * the daemon ever saw the verb. Mirror `call`/`answer`/
+     * `hangup`: rtccall takes the same target + --video/--audio
+     * (defaulting to --video, like `call`); rtcjoin needs the
+     * call id (the daemon throws without one); rtcleave takes an
+     * optional id (the daemon leaves the single live RTC call
+     * without one). The UI answers and hangs up RTC calls through
+     * `answer`/`hangup` (the daemon routes on the call's rtc flag),
+     * so rtcjoin/rtcleave are the Terminal/manual forms. */
+    if (strcmp(verb, "rtccall") == 0 && (argc == 4 || argc == 5)) {
+        char cmd[512];
+        if (argc == 5 && strcmp(argv[4], "--video") == 0)
+            snprintf(cmd, sizeof(cmd), "RTCCALL %s --video", argv[3]);
+        else if (argc == 5 && strcmp(argv[4], "--audio") == 0)
+            snprintf(cmd, sizeof(cmd), "RTCCALL %s --audio", argv[3]);
+        else if (argc == 4)
+            snprintf(cmd, sizeof(cmd), "RTCCALL %s --video", argv[3]);
+        else
+            return usage();
+        return comms_roundtrip(cmd);
+    }
+    if (strcmp(verb, "rtcjoin") == 0 && argc == 4) {
+        char cmd[512];
+        snprintf(cmd, sizeof(cmd), "RTCJOIN %s", argv[3]);
+        return comms_roundtrip(cmd);
+    }
+    if (strcmp(verb, "rtcleave") == 0 && (argc == 3 || argc == 4)) {
+        char cmd[512];
+        if (argc == 4)
+            snprintf(cmd, sizeof(cmd), "RTCLEAVE %s", argv[3]);
+        else
+            snprintf(cmd, sizeof(cmd), "RTCLEAVE");
+        return comms_roundtrip(cmd);
+    }
+    /* New message flow (#295): `sevyn comms dm <userId>` resolves
+     * (or creates) the DM room — same missing-forwarder gap as
+     * rtccall, same file. */
+    if (strcmp(verb, "dm") == 0 && argc == 4) {
+        char cmd[512];
+        snprintf(cmd, sizeof(cmd), "DM %s", argv[3]);
         return comms_roundtrip(cmd);
     }
     if (strcmp(verb, "rcs") == 0 && argc == 4 &&
