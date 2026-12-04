@@ -2,8 +2,10 @@
 //
 // One template serves every stock app: the host passes the app's
 // identity (Sevyn.appId / appName / appColor, from the manifest via
-// appd) and the app renders its own window — header with the app
-// name and a close X, body with real content for that app.
+// appd) and the app renders its own window — body with real content
+// for that app. The window frame (title bar + buttons) is drawn by
+// the compositor (S2 removed the app's own header); the app fills
+// the whole client surface.
 //
 // M9 gives each stock app a real first screen instead of the empty
 // glyph tile: a working calculator, a real month calendar, notes
@@ -18,8 +20,6 @@
 
 import * as React from "react";
 import { View, Text, Image, Pressable, ScrollView, TextInput } from "./host";
-import { WindowButtons, useWindowActive } from "./window-buttons";
-import { tokens } from "../../rn/renderer/tokens";
 import {
   subscribeStatus,
   getStatusSnapshot,
@@ -28,13 +28,7 @@ import {
 } from "../../rn/renderer/sevyn-renderer";
 import { runCli } from "./cli";
 import { getOpenFile, subscribeOpenFile } from "./open-file";
-import {
-  appIconHeroPath,
-  appIconLargePath,
-  appIconSmallPath,
-  appIconTitlePath,
-  symbolPath,
-} from "./icons";
+import { appIconHeroPath, appIconLargePath, appIconSmallPath } from "./icons";
 
 function statusText(status: { [key: string]: string }): string {
   const battery = status.battery ?? "—";
@@ -979,7 +973,7 @@ function PhotosViewer(): React.ReactElement {
       source={open}
       style={{
         width: Sevyn.width,
-        height: Sevyn.height - tokens.window.titleBarHeight,
+        height: Sevyn.height,
       }}
     />
   );
@@ -990,9 +984,6 @@ export function App(): React.ReactElement {
   const status = React.useSyncExternalStore(subscribeStatus, getStatusSnapshot);
   const name = Sevyn.appName;
   const color = Sevyn.appColor;
-  // Polish surface (b): the title bar dims when the window loses
-  // keyboard focus.
-  const windowActive = useWindowActive();
   const id = Sevyn.appId;
 
   let body: React.ReactElement;
@@ -1089,46 +1080,6 @@ export function App(): React.ReactElement {
         backgroundColor: "#f9fafb",
       }}
     >
-      <View
-        style={{
-          flexDirection: "row",
-          height: tokens.window.titleBarHeight,
-          backgroundColor: color,
-          alignItems: "center",
-          paddingLeft: 16,
-          paddingRight: 12,
-        }}
-      >
-        <Image
-          source={appIconTitlePath(Sevyn.appId)}
-          style={{ width: 20, height: 20, marginRight: 8 }}
-        />
-        <Text
-          style={{
-            fontSize: 16,
-            fontWeight: "bold",
-            color: windowActive ? "#ffffff" : tokens.color.dark.textSecondary,
-            flex: 1,
-          }}
-        >
-          {name}
-        </Text>
-        <WindowButtons />
-        <Pressable
-          onPress={() => {
-            Sevyn.closeApp();
-          }}
-          style={{
-            width: 28,
-            height: 28,
-            borderRadius: 6,
-            justifyContent: "center",
-            alignItems: "center",
-          }}
-        >
-          <Image source={symbolPath("close")} style={{ width: 16, height: 16 }} />
-        </Pressable>
-      </View>
       {/* GF65 scroll fix: the stock-app body scrolls when its content
           outgrows the window (notes list, store list). One wrap here
           serves every stock app; a flex:1 child fills the viewport

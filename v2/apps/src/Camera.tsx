@@ -33,10 +33,7 @@
 
 import * as React from "react";
 import { View, Text, Image, Pressable, ScrollView } from "./host";
-import { WindowButtons, useWindowActive } from "./window-buttons";
-import { tokens } from "../../rn/renderer/tokens";
 import { runCli, runCliAsync } from "./cli";
-import { appIconTitlePath, symbolPath } from "./icons";
 
 const PHOTOS_DIR = "/data/photos";
 const CAMERA_DIR = "/data/camera";
@@ -179,9 +176,6 @@ function previewSize(): { width: number; height: number } {
 
 export function Camera(): React.ReactElement {
   const color = Sevyn.appColor;
-  // Polish surface (b): the title bar dims when the window loses
-  // keyboard focus. header() below closes over this.
-  const windowActive = useWindowActive();
   const permitted = Sevyn.hasPermission("camera");
   const [consent, setConsent] = React.useState<boolean>(() => readConsent());
   const [status, setStatus] = React.useState<CamStatus>(() => readStatus());
@@ -325,51 +319,6 @@ export function Camera(): React.ReactElement {
 
   const size = previewSize();
 
-  function header(title: string): React.ReactElement {
-    return (
-      <View
-        style={{
-          flexDirection: "row",
-          height: tokens.window.titleBarHeight,
-          backgroundColor: color,
-          alignItems: "center",
-          paddingLeft: 16,
-          paddingRight: 12,
-        }}
-      >
-        <Image
-          source={appIconTitlePath("camera")}
-          style={{ width: 20, height: 20, marginRight: 8 }}
-        />
-        <Text
-          style={{
-            fontSize: 16,
-            fontWeight: "bold",
-            color: windowActive ? "#ffffff" : tokens.color.dark.textSecondary,
-            flex: 1,
-          }}
-        >
-          {title}
-        </Text>
-        <WindowButtons />
-        <Pressable
-          onPress={() => {
-            Sevyn.closeApp();
-          }}
-          style={{
-            width: 28,
-            height: 28,
-            borderRadius: 6,
-            justifyContent: "center",
-            alignItems: "center",
-          }}
-        >
-          <Image source={symbolPath("close")} style={{ width: 16, height: 16 }} />
-        </Pressable>
-      </View>
-    );
-  }
-
   function button(
     label: string,
     onPress: () => void,
@@ -441,7 +390,6 @@ export function Camera(): React.ReactElement {
   if (!permitted) {
     body = (
       <View style={{ flex: 1, backgroundColor: "#f9fafb" }}>
-        {header("Camera")}
         {centeredNote(
           "Camera permission is not granted",
           "This app needs the camera permission in its manifest to open the camera.",
@@ -451,7 +399,6 @@ export function Camera(): React.ReactElement {
   } else if (!consent) {
     body = (
       <View style={{ flex: 1, backgroundColor: "#f9fafb" }}>
-        {header("Camera")}
         <View
           style={{
             flex: 1,
@@ -479,7 +426,6 @@ export function Camera(): React.ReactElement {
   } else if (view === "gallery") {
     body = (
       <View style={{ flex: 1, backgroundColor: "#f9fafb" }}>
-        {header("Photos")}
         <ScrollView
           style={{ flex: 1, paddingLeft: 16, paddingRight: 16, paddingTop: 12 }}
         >
@@ -538,7 +484,6 @@ export function Camera(): React.ReactElement {
         : size;
     body = (
       <View style={{ flex: 1, backgroundColor: "#f9fafb" }}>
-        {header("Photos")}
         <ScrollView
           style={{ flex: 1, paddingLeft: 16, paddingRight: 16, paddingTop: 12 }}
         >
@@ -578,7 +523,6 @@ export function Camera(): React.ReactElement {
   } else if (!status.available) {
     body = (
       <View style={{ flex: 1, backgroundColor: "#f9fafb" }}>
-        {header("Camera")}
         {centeredNote("No camera yet", status.message)}
         <View
           style={{
@@ -597,7 +541,6 @@ export function Camera(): React.ReactElement {
   } else {
     body = (
       <View style={{ flex: 1, backgroundColor: "#f9fafb" }}>
-        {header("Camera")}
         <View style={{ flex: 1, paddingLeft: 16, paddingRight: 16, paddingTop: 12 }}>
           {previewPng !== null ? (
             <Image

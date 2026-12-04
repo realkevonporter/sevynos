@@ -38,11 +38,8 @@
 // Settings stays open.
 
 import * as React from "react";
-import { View, Text, Image, Pressable, ScrollView, TextInput } from "./host";
-import { WindowButtons, useWindowActive } from "./window-buttons";
-import { tokens } from "../../rn/renderer/tokens";
+import { View, Text, Pressable, ScrollView, TextInput } from "./host";
 import { runCli, runCliAsync, parseField } from "./cli";
-import { appIconTitlePath, symbolPath } from "./icons";
 
 function readWallpaperStyle(): string {
   const { out } = runCli("sevyn settings get wallpaperStyle");
@@ -373,10 +370,6 @@ export function Settings(): React.ReactElement {
   const [wallpaperMessage, setWallpaperMessage] = React.useState<string>("");
   const [accent, setAccent] = React.useState<string>(() => readAccent());
   const [accentMessage, setAccentMessage] = React.useState<string>("");
-  const color = Sevyn.appColor;
-  // Polish surface (b): the title bar dims when the window loses
-  // keyboard focus.
-  const windowActive = useWindowActive();
 
   function setChannelTo(next: string): void {
     const { code } = runCli("sevyn update channel " + next);
@@ -1026,46 +1019,6 @@ export function Settings(): React.ReactElement {
         backgroundColor: "#f9fafb",
       }}
     >
-      <View
-        style={{
-          flexDirection: "row",
-          height: tokens.window.titleBarHeight,
-          backgroundColor: color,
-          alignItems: "center",
-          paddingLeft: 16,
-          paddingRight: 12,
-        }}
-      >
-        <Image
-          source={appIconTitlePath("settings")}
-          style={{ width: 20, height: 20, marginRight: 8 }}
-        />
-        <Text
-          style={{
-            fontSize: 16,
-            fontWeight: "bold",
-            color: windowActive ? "#ffffff" : tokens.color.dark.textSecondary,
-            flex: 1,
-          }}
-        >
-          Settings
-        </Text>
-        <WindowButtons />
-        <Pressable
-          onPress={() => {
-            Sevyn.closeApp();
-          }}
-          style={{
-            width: 28,
-            height: 28,
-            borderRadius: 6,
-            justifyContent: "center",
-            alignItems: "center",
-          }}
-        >
-          <Image source={symbolPath("close")} style={{ width: 16, height: 16 }} />
-        </Pressable>
-      </View>
       <ScrollView style={{ flex: 1 }}>
         <View
           style={{ paddingLeft: 16, paddingRight: 16, paddingTop: 16, paddingBottom: 24 }}

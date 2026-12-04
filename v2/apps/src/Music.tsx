@@ -95,11 +95,10 @@
 
 import * as React from "react";
 import { View, Text, TextInput, Image, Pressable, ScrollView } from "./host";
-import { WindowButtons, useWindowActive } from "./window-buttons";
 import { tokens } from "../../rn/renderer/tokens";
 import { runCli } from "./cli";
 import { getOpenFile, subscribeOpenFile } from "./open-file";
-import { appIconTitlePath, symbolDarkPath, symbolPath } from "./icons";
+import { symbolDarkPath, symbolPath } from "./icons";
 import { AudiodError, SevynAudio } from "../../rn/renderer/sevyn-audio";
 import type { AudiodStatus, AudiodTrack } from "../../rn/renderer/sevyn-audio";
 
@@ -386,9 +385,6 @@ function albumArt(key: string, size: number): React.ReactElement {
 
 export function Music(): React.ReactElement {
   const color = Sevyn.appColor;
-  // Polish surface (b): the title bar dims when the window loses
-  // keyboard focus. header() below closes over this.
-  const windowActive = useWindowActive();
   const [library, setLibrary] = React.useState<LibraryResult>(EMPTY_LIBRARY);
   const [loading, setLoading] = React.useState<boolean>(true);
   const [status, setStatus] = React.useState<PlaybackStatus>(IDLE_STATUS);
@@ -621,51 +617,6 @@ export function Music(): React.ReactElement {
     } catch {
       setStatus(IDLE_STATUS);
     }
-  }
-
-  function header(title: string): React.ReactElement {
-    return (
-      <View
-        style={{
-          flexDirection: "row",
-          height: tokens.window.titleBarHeight,
-          backgroundColor: color,
-          alignItems: "center",
-          paddingLeft: 16,
-          paddingRight: 12,
-        }}
-      >
-        <Image
-          source={appIconTitlePath("music")}
-          style={{ width: 20, height: 20, marginRight: 8 }}
-        />
-        <Text
-          style={{
-            fontSize: 16,
-            fontWeight: "bold",
-            color: windowActive ? "#ffffff" : tokens.color.dark.textSecondary,
-            flex: 1,
-          }}
-        >
-          {title}
-        </Text>
-        <WindowButtons />
-        <Pressable
-          onPress={() => {
-            Sevyn.closeApp();
-          }}
-          style={{
-            width: 28,
-            height: 28,
-            borderRadius: 6,
-            justifyContent: "center",
-            alignItems: "center",
-          }}
-        >
-          <Image source={symbolPath("close")} style={{ width: 16, height: 16 }} />
-        </Pressable>
-      </View>
-    );
   }
 
   /**
@@ -1254,7 +1205,6 @@ export function Music(): React.ReactElement {
 
   return (
     <View style={{ flex: 1, backgroundColor: L.appBody }}>
-      {header("Music")}
       <View style={{ flex: 1, flexDirection: "row" }}>
         {sidebar()}
         <View style={{ flex: 1 }}>
