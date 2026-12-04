@@ -658,6 +658,12 @@ function emitInstance(inst, ox, oy, ops, clip) {
     }
   } else if (inst.type === "Image") {
     const src = inst.props && inst.props.source;
+    // Cover-fit (CSS object-fit: cover): when the app asks for it,
+    // the host crops the source to the target aspect instead of
+    // stretching the full source onto the full target rect. Opt-in —
+    // default (no resizeMode, or anything else) is the legacy
+    // stretch, so dock icons and app art are unchanged.
+    const cover = !!(inst.props && inst.props.resizeMode === "cover");
     if (src === "camera:live") {
       // Live camera preview: the host paints the current frame from
       // camd's shared-memory framebuffer at present time and
@@ -673,9 +679,19 @@ function emitInstance(inst, ox, oy, ops, clip) {
         h,
         asset: "/sevyn-camera-frame",
         nodeId,
+        cover,
       });
     } else if (src) {
-      ops.push({ type: "image", x, y, w, h, asset: String(src), nodeId });
+      ops.push({
+        type: "image",
+        x,
+        y,
+        w,
+        h,
+        asset: String(src),
+        nodeId,
+        cover,
+      });
     }
   } else if (inst.type === "TextInput") {
     const font = fontOf(inst);

@@ -41,6 +41,10 @@
 import * as React from "react";
 import { View, Text, Image, Pressable, ScrollView } from "./host";
 import { runCli, runCliAsync } from "./cli";
+import {
+  getSurfaceSizeSnapshot,
+  subscribeSurfaceSize,
+} from "../../rn/renderer/sevyn-renderer";
 
 const PHOTOS_DIR = "/data/photos";
 const CAMERA_DIR = "/data/camera";
@@ -177,14 +181,17 @@ function readConsent(): boolean {
   return false;
 }
 
-function previewSize(): { width: number; height: number } {
-  const width = Math.max(320, (Sevyn.width || 800) - 32);
-  return { width, height: Math.round((width * 9) / 16) };
-}
-
 export function Camera(): React.ReactElement {
   const color = Sevyn.appColor;
   const permitted = Sevyn.hasPermission("camera");
+  // The live stream and the viewer fill the window edge to edge, so
+  // the box follows the live surface size (the Files.tsx
+  // useSyncExternalStore pattern) — a resize re-renders it instead
+  // of leaving the old box behind.
+  const surfaceSize = React.useSyncExternalStore(
+    subscribeSurfaceSize,
+    getSurfaceSizeSnapshot,
+  );
   const [consent, setConsent] = React.useState<boolean>(() => readConsent());
   const [status, setStatus] = React.useState<CamStatus>(() => readStatus());
   const [photos, setPhotos] = React.useState<Photo[]>(() => readPhotos());
@@ -196,10 +203,6 @@ export function Camera(): React.ReactElement {
   const [saved, setSaved] = React.useState<string>("");
   const [selected, setSelected] = React.useState<Photo | null>(null);
   const [viewerPng, setViewerPng] = React.useState<string | null>(null);
-  const [viewerDims, setViewerDims] = React.useState<{
-    width: number;
-    height: number;
-  } | null>(null);
   const [viewerState, setViewerState] = React.useState<string>("");
   const pollRef = React.useRef<boolean>(false);
 
@@ -370,7 +373,6 @@ export function Camera(): React.ReactElement {
   async function openViewer(photo: Photo): Promise<void> {
     setSelected(photo);
     setViewerPng(null);
-    setViewerDims(null);
     setViewerState("Loading…");
     setView("viewer");
     const rgba = CAMERA_DIR + "/view-" + String(Date.now()) + ".rgba";
@@ -388,11 +390,6 @@ export function Camera(): React.ReactElement {
     }
     if (typeof data["png"] === "string") {
       setViewerPng(data["png"]);
-      if (typeof data["width"] === "number" && typeof data["height"] === "number")
-        setViewerDims({
-          width: data["width"],
-          height: data["height"],
-        });
       setViewerState("");
       Sevyn.log("CAMERA view " + photo.path);
     } else {
@@ -415,8 +412,6 @@ export function Camera(): React.ReactElement {
     setStatus(next);
     Sevyn.log("CAMERA status available=" + (next.available ? "yes" : "no"));
   }
-
-  const size = previewSize();
 
   function button(
     label: string,
@@ -571,47 +566,65 @@ export function Camera(): React.ReactElement {
       </View>
     );
   } else if (view === "viewer" && selected !== null) {
-    // Fit the decoded photo to the window width, keeping its aspect
-    // (test photos are not all 16:9 — a fixed 9/16 box would stretch
-    // them).
-    const viewerSize =
-      viewerDims !== null && viewerDims.width > 0
-        ? {
-            width: size.width,
-            height: Math.round((size.width * viewerDims.height) / viewerDims.width),
-          }
-        : size;
+    // The decoded photo fills the window edge to edge with
+    // cover-fit (the painter crops the source to the window aspect,
+    // so the photo keeps its aspect instead of stretching). The
+    // name/path and the back button overlay the photo.
     body = (
-      <View style={{ flex: 1, backgroundColor: "#f9fafb" }}>
-        <ScrollView
-          style={{ flex: 1, paddingLeft: 16, paddingRight: 16, paddingTop: 12 }}
-        >
-          <Text style={{ fontSize: 15, color: "#111827" }}>{selected.name}</Text>
-          <Text style={{ fontSize: 12, color: "#6b7280", marginTop: 2 }}>
-            {selected.path}
-          </Text>
-          {viewerState !== "" ? (
-            <Text style={{ fontSize: 14, color: "#6b7280", marginTop: 24 }}>
+      <View style={{ flex: 1, backgroundColor: "#000000" }}>
+        {viewerState !== "" ? (
+          <View
+            style={{
+              flex: 1,
+              justifyContent: "center",
+              alignItems: "center",
+              paddingLeft: 24,
+              paddingRight: 24,
+            }}
+          >
+            <Text style={{ fontSize: 14, color: "#9ca3af", textAlign: "center" }}>
               {viewerState}
             </Text>
-          ) : viewerPng !== null ? (
-            <Image
-              source={viewerPng}
-              style={{
-                width: viewerSize.width,
-                height: viewerSize.height,
-                marginTop: 12,
-                borderRadius: 12,
-              }}
-            />
-          ) : null}
-        </ScrollView>
+          </View>
+        ) : viewerPng !== null ? (
+          <Image
+            source={viewerPng}
+            resizeMode="cover"
+            style={{
+              width: surfaceSize.width,
+              height: surfaceSize.height,
+            }}
+          />
+        ) : null}
         <View
           style={{
+            position: "absolute",
+            left: 16,
+            right: 16,
+            top: 12,
+            backgroundColor: "#111827",
+            borderRadius: 10,
+            paddingLeft: 12,
+            paddingRight: 12,
+            paddingTop: 8,
+            paddingBottom: 8,
+          }}
+        >
+          <Text style={{ fontSize: 15, color: "#ffffff", fontWeight: "600" }}>
+            {selected.name}
+          </Text>
+          <Text style={{ fontSize: 12, color: "#d1d5db", marginTop: 2 }}>
+            {selected.path}
+          </Text>
+        </View>
+        <View
+          style={{
+            position: "absolute",
+            left: 0,
+            right: 0,
+            bottom: 0,
             flexDirection: "row",
-            paddingLeft: 16,
-            paddingRight: 16,
-            paddingTop: 12,
+            justifyContent: "center",
             paddingBottom: 16,
           }}
         >
@@ -638,80 +651,100 @@ export function Camera(): React.ReactElement {
       </View>
     );
   } else {
+    // The live stream (and the PNG fallback) fills the window edge
+    // to edge with cover-fit, and the buttons overlay the stream —
+    // like a real camera app. The status text rides in the same
+    // overlay, on dark pills so it stays legible over the stream.
     body = (
-      <View style={{ flex: 1, backgroundColor: "#f9fafb" }}>
-        <View style={{ flex: 1, paddingLeft: 16, paddingRight: 16, paddingTop: 12 }}>
-          {liveMode ? (
-            <Image
-              source="camera:live"
-              style={{ width: size.width, height: size.height, borderRadius: 12 }}
-            />
-          ) : previewPng !== null ? (
-            <Image
-              source={previewPng}
-              style={{ width: size.width, height: size.height, borderRadius: 12 }}
-            />
-          ) : (
-            <View
-              style={{
-                width: size.width,
-                height: size.height,
-                borderRadius: 12,
-                backgroundColor: "#111827",
-                justifyContent: "center",
-                alignItems: "center",
-              }}
-            >
-              <Text style={{ fontSize: 14, color: "#9ca3af", textAlign: "center" }}>
-                {previewError !== "" ? previewError : "Starting preview…"}
-              </Text>
-            </View>
-          )}
-          {saved !== "" ? (
-            <Text
-              style={{
-                fontSize: 14,
-                color: "#059669",
-                textAlign: "center",
-                marginTop: 8,
-              }}
-            >
-              {saved}
+      <View style={{ flex: 1, backgroundColor: "#000000" }}>
+        {liveMode ? (
+          <Image
+            source="camera:live"
+            resizeMode="cover"
+            style={{ width: surfaceSize.width, height: surfaceSize.height }}
+          />
+        ) : previewPng !== null ? (
+          <Image
+            source={previewPng}
+            resizeMode="cover"
+            style={{ width: surfaceSize.width, height: surfaceSize.height }}
+          />
+        ) : (
+          <View
+            style={{
+              width: surfaceSize.width,
+              height: surfaceSize.height,
+              backgroundColor: "#111827",
+              justifyContent: "center",
+              alignItems: "center",
+            }}
+          >
+            <Text style={{ fontSize: 14, color: "#9ca3af", textAlign: "center" }}>
+              {previewError !== "" ? previewError : "Starting preview…"}
             </Text>
-          ) : null}
-          {previewError !== "" && previewPng !== null ? (
-            <Text
-              style={{
-                fontSize: 13,
-                color: "#dc2626",
-                textAlign: "center",
-                marginTop: 8,
-              }}
-            >
-              {previewError}
-            </Text>
-          ) : null}
-        </View>
+          </View>
+        )}
         <View
           style={{
-            flexDirection: "row",
-            justifyContent: "center",
-            paddingLeft: 16,
-            paddingRight: 16,
-            paddingTop: 12,
+            position: "absolute",
+            left: 0,
+            right: 0,
+            bottom: 0,
+            alignItems: "center",
             paddingBottom: 16,
           }}
         >
-          <View style={{ marginRight: 12 }}>
-            {button(
-              capturing ? "Taking photo…" : "Take photo",
-              () => {
-                void capture();
-              },
-              { primary: true, disabled: capturing },
-            )}
+          {saved !== "" ? (
+            <View
+              style={{
+                backgroundColor: "#111827",
+                borderRadius: 10,
+                paddingLeft: 12,
+                paddingRight: 12,
+                paddingTop: 6,
+                paddingBottom: 6,
+                marginBottom: 12,
+              }}
+            >
+              <Text style={{ fontSize: 14, color: "#059669", textAlign: "center" }}>
+                {saved}
+              </Text>
+            </View>
+          ) : null}
+          {previewError !== "" && previewPng !== null ? (
+            <View
+              style={{
+                backgroundColor: "#111827",
+                borderRadius: 10,
+                paddingLeft: 12,
+                paddingRight: 12,
+                paddingTop: 6,
+                paddingBottom: 6,
+                marginBottom: 12,
+              }}
+            >
+              <Text style={{ fontSize: 13, color: "#f87171", textAlign: "center" }}>
+                {previewError}
+              </Text>
+            </View>
+          ) : null}
+          <View
+            style={{
+              flexDirection: "row",
+              justifyContent: "center",
+            }}
+          >
+            <View style={{ marginRight: 12 }}>
+              {button(
+                capturing ? "Taking photo…" : "Take photo",
+                () => {
+                  void capture();
+                },
+                { primary: true, disabled: capturing },
+              )}
+            </View>
+            {button("Photos (" + String(photos.length) + ")", () => setView("gallery"))}
           </View>
-          {button("Photos (" + String(photos.length) + ")", () => setView("gallery"))}
         </View>
       </View>
     );

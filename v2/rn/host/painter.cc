@@ -587,6 +587,26 @@ void Painter::blitRgba(const uint8_t* rgba, int iw, int ih,
                        const DrawOp& op) {
   if (!rgba || iw <= 0 || ih <= 0 || !pixels_)
     return;
+  // Cover-fit (opt-in via op.cover, CSS object-fit: cover): crop the
+  // source to the target aspect — center-crop the overflow — instead
+  // of stretching the full source onto the full target rect. The
+  // cropped rect is what the target maps onto, so the image fills
+  // the box edge to edge with its aspect preserved. Default (cover
+  // off) is the legacy stretch.
+  float srcX = 0, srcY = 0, srcW = (float)iw, srcH = (float)ih;
+  if (op.cover && op.w > 0 && op.h > 0) {
+    float targetAspect = op.w / op.h;
+    float srcAspect = (float)iw / (float)ih;
+    if (srcAspect > targetAspect) {
+      // Source wider than the target: crop the sides.
+      srcW = (float)ih * targetAspect;
+      srcX = ((float)iw - srcW) / 2;
+    } else if (srcAspect < targetAspect) {
+      // Source taller than the target: crop top and bottom.
+      srcH = (float)iw / targetAspect;
+      srcY = ((float)ih - srcH) / 2;
+    }
+  }
   // Bilinear sampling (dock redesign: icons magnify, so icon art is
   // drawn at non-native sizes — nearest-neighbour would crunch it).
   // Premultiplied-alpha interpolation keeps transparent edges clean.
@@ -603,8 +623,8 @@ void Painter::blitRgba(const uint8_t* rgba, int iw, int ih,
   int y1 = std::min(height_, (int)ceilf(op.y + op.h));
   for (int y = y0; y < y1; y++) {
     for (int x = x0; x < x1; x++) {
-      float sx = (x + 0.5f - op.x) / op.w * iw - 0.5f;
-      float sy = (y + 0.5f - op.y) / op.h * ih - 0.5f;
+      float sx = srcX + (x + 0.5f - op.x) / op.w * srcW - 0.5f;
+      float sy = srcY + (y + 0.5f - op.y) / op.h * srcH - 0.5f;
       int ix = (int)floorf(sx);
       int iy = (int)floorf(sy);
       float fx = sx - (float)ix;

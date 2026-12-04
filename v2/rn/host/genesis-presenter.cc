@@ -170,6 +170,34 @@ void rgba01(uint32_t c, float& r, float& g, float& b, float& a) {
   a = (c & 0xFF) / 255.0f;
 }
 
+// Cover-fit UVs (CSS object-fit: cover): crop the source to the
+// target aspect — center-crop the overflow — instead of mapping the
+// full texture onto the full rect. Falls back to the full UV rect
+// for degenerate boxes (the legacy stretch). The crop is symmetric
+// in UV space, so the texture orientation is preserved.
+void coverUv(float w, float h, int iw, int ih, float& u0, float& v0,
+             float& u1, float& v1) {
+  u0 = 0;
+  v0 = 0;
+  u1 = 1;
+  v1 = 1;
+  if (w <= 0 || h <= 0 || iw <= 0 || ih <= 0)
+    return;
+  float targetAspect = w / h;
+  float srcAspect = (float)iw / (float)ih;
+  if (srcAspect > targetAspect) {
+    // Source wider than the target: crop the sides.
+    float uCrop = (1 - targetAspect / srcAspect) / 2;
+    u0 = uCrop;
+    u1 = 1 - uCrop;
+  } else if (srcAspect < targetAspect) {
+    // Source taller than the target: crop top and bottom.
+    float vCrop = (1 - srcAspect / targetAspect) / 2;
+    v0 = vCrop;
+    v1 = 1 - vCrop;
+  }
+}
+
 } // namespace
 
 bool GenesisPresenter::init(wl_display* display, wl_surface* surface,
@@ -646,7 +674,10 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
         glEnableVertexAttribArray((GLuint)texUv_);
         glVertexAttribPointer((GLuint)texUv_, 2, GL_FLOAT, GL_FALSE,
                               4 * sizeof(float), (void*)(2 * sizeof(float)));
-        drawQuad(op.x, op.y, op.x + op.w, op.y + op.h, 0, 0, 1, 1);
+        float u0 = 0, v0 = 0, u1 = 1, v1 = 1;
+        if (op.cover)
+          coverUv(op.w, op.h, iw, ih, u0, v0, u1, v1);
+        drawQuad(op.x, op.y, op.x + op.w, op.y + op.h, u0, v0, u1, v1);
         glDisableVertexAttribArray((GLuint)texPos_);
         glDisableVertexAttribArray((GLuint)texUv_);
         break;
@@ -690,7 +721,10 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
         glVertexAttribPointer((GLuint)texUv_, 2, GL_FLOAT, GL_FALSE,
                               4 * sizeof(float),
                               (void*)(2 * sizeof(float)));
-        drawQuad(op.x, op.y, op.x + op.w, op.y + op.h, 0, 0, 1, 1);
+        float u0 = 0, v0 = 0, u1 = 1, v1 = 1;
+        if (op.cover)
+          coverUv(op.w, op.h, img->w, img->h, u0, v0, u1, v1);
+        drawQuad(op.x, op.y, op.x + op.w, op.y + op.h, u0, v0, u1, v1);
         glDisableVertexAttribArray((GLuint)texPos_);
         glDisableVertexAttribArray((GLuint)texUv_);
         break;
