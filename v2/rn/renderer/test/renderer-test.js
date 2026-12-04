@@ -3069,5 +3069,55 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     Sevyn.listApps = realListApps;
   }
 
+  // --- Image cover-fit (Photos/Camera edge-to-edge) ----------------------
+  // resizeMode="cover" is opt-in: the renderer passes cover:true in
+  // the op (the host crops the source to the target aspect instead of
+  // stretching), and the default (no resizeMode) stays the legacy
+  // stretch (cover:false) so dock icons and app art are unchanged.
+  function CoverApp() {
+    return h(
+      "View",
+      { style: { width: 1024, height: 768 } },
+      h("Image", {
+        source: "/data/photos/a.png",
+        resizeMode: "cover",
+        style: { width: 800, height: 600 },
+      }),
+      h("Image", {
+        source: "/data/photos/b.png",
+        style: { width: 100, height: 100 },
+      }),
+      h("Image", {
+        source: "camera:live",
+        resizeMode: "cover",
+        style: { width: 800, height: 600 },
+      }),
+    );
+  }
+
+  renderer.update(h(CoverApp));
+
+  check(
+    "Image cover-fit: resizeMode=cover passes cover:true, default stays stretch",
+    () => {
+      const ops = lastPresent().ops;
+      const coverImage = ops.find(
+        (o) => o.type === "image" && o.asset === "/data/photos/a.png",
+      );
+      assert.ok(coverImage, "cover image op emitted");
+      assert.equal(coverImage.cover, true, "cover image carries cover:true");
+      assert.equal(coverImage.w, 800, "cover image keeps the target box");
+      assert.equal(coverImage.h, 600, "cover image keeps the target box");
+      const plainImage = ops.find(
+        (o) => o.type === "image" && o.asset === "/data/photos/b.png",
+      );
+      assert.ok(plainImage, "plain image op emitted");
+      assert.equal(plainImage.cover, false, "default image carries cover:false");
+      const liveImage = ops.find((o) => o.type === "liveImage");
+      assert.ok(liveImage, "live image op emitted");
+      assert.equal(liveImage.cover, true, "cover live image carries cover:true");
+    },
+  );
+
   console.log(`\n${passed} renderer checks passed`);
 })();

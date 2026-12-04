@@ -1148,8 +1148,10 @@ std::vector<DrawOp> RnHost::parseOps(jsi::Runtime& rt,
       op.align = a == "center" ? 1 : (a == "right" ? 2 : 0);
     }
     if (op.kind == DrawOp::Kind::Image ||
-        op.kind == DrawOp::Kind::LiveImage)
+        op.kind == DrawOp::Kind::LiveImage) {
       op.asset = jsString(rt, jsProp(rt, o, "asset"));
+      op.cover = jsBool(rt, jsProp(rt, o, "cover"), false);
+    }
     ops.push_back(op);
   }
   return ops;

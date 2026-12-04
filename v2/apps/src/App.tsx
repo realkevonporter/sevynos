@@ -25,6 +25,8 @@ import {
   getStatusSnapshot,
   subscribeApps,
   getAppsSnapshot,
+  subscribeSurfaceSize,
+  getSurfaceSizeSnapshot,
 } from "../../rn/renderer/sevyn-renderer";
 import { runCli } from "./cli";
 import { getOpenFile, subscribeOpenFile } from "./open-file";
@@ -944,11 +946,17 @@ function countPhotos(): number {
 // empty state. The host Image loads a PNG from any path, so a .png
 // opened from Files displays here. JPEGs open in the Browser (the
 // host has no JPEG decoder yet), so this viewer only ever receives
-// PNGs through the association. The image fills the window — images
-// have no intrinsic size in the renderer, so aspect is not
-// preserved (a follow-up needs an image-size API).
+// PNGs through the association. The image fills the window edge to
+// edge with cover-fit (the painter crops the source to the window
+// aspect, so the photo keeps its aspect instead of stretching), and
+// the box follows the live surface size (the Files.tsx
+// useSyncExternalStore pattern) so a resize re-renders it.
 function PhotosViewer(): React.ReactElement {
   const [open, setOpen] = React.useState<string | null>(() => getOpenFile());
+  const surfaceSize = React.useSyncExternalStore(
+    subscribeSurfaceSize,
+    getSurfaceSizeSnapshot,
+  );
   React.useEffect(() => {
     subscribeOpenFile((p) => setOpen(p));
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -971,9 +979,10 @@ function PhotosViewer(): React.ReactElement {
   return (
     <Image
       source={open}
+      resizeMode="cover"
       style={{
-        width: Sevyn.width,
-        height: Sevyn.height,
+        width: surfaceSize.width,
+        height: surfaceSize.height,
       }}
     />
   );

@@ -39,6 +39,12 @@ struct DrawOp {
   int align = 0;
   // Image: absolute path in the image (assets are staged under /usr/share/sevyn/shell/).
   std::string asset;
+  // Image / LiveImage: cover-fit (CSS object-fit: cover). When true
+  // the painter crops the source to the target aspect (center-crop
+  // the overflow) instead of stretching the full source onto the
+  // full target rect. Opt-in — default false keeps the legacy
+  // stretch, so dock icons and app art are unchanged.
+  bool cover = false;
   // LiveImage: the live camera frame from camd's shared-memory
   // framebuffer (v2/camera/camera-frame.h). The painter reads the
   // current frame at paint time from the segment — the asset is the
