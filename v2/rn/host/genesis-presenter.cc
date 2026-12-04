@@ -388,11 +388,12 @@ void GenesisPresenter::clearAtlas() {
 }
 
 bool GenesisPresenter::atlasGlyph(uint32_t cp, float size, bool bold,
-                                 Painter& textSource, float& u0, float& v0,
-                                 float& u1, float& v1, int& w, int& h,
-                                 int& bitmapLeft, int& bitmapTop,
+                                 bool mono, Painter& textSource, float& u0,
+                                 float& v0, float& u1, float& v1, int& w,
+                                 int& h, int& bitmapLeft, int& bitmapTop,
                                  int& advance) {
   uint64_t key = ((uint64_t)(bold ? 1 : 0) << 56) |
+      ((uint64_t)(mono ? 1 : 0) << 57) |
       ((uint64_t)(uint32_t)ceilf(size) << 32) | cp;
   for (auto& e : atlas_) {
     if (e.first == key) {
@@ -409,7 +410,7 @@ bool GenesisPresenter::atlasGlyph(uint32_t cp, float size, bool bold,
       return true;
     }
   }
-  const Painter::GlyphBitmap* g = textSource.glyphBitmap(cp, size, bold);
+  const Painter::GlyphBitmap* g = textSource.glyphBitmap(cp, size, bold, mono);
   if (!g)
     return false;
   advance = g->advance;
@@ -559,9 +560,11 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
       }
       case DrawOp::Kind::Text: {
         // Same layout math as Painter::drawText (split on \n, line
-        // height 1.25em, baseline = y + line*lineH + fontSize, align
-        // within (x, w)) so GPU text lands on the same pixels.
-        float lineH = op.fontSize * 1.25f;
+        // height from the op (0 = the 1.25em legacy factor), baseline
+        // = y + line*lineH + fontSize, align within (x, w)) so GPU
+        // text lands on the same pixels.
+        float lineH =
+            op.lineHeight > 0 ? op.lineHeight : op.fontSize * 1.25f;
         size_t start = 0;
         size_t li = 0;
         for (size_t i = 0; i <= op.text.size(); i++) {
@@ -569,8 +572,10 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
             continue;
           std::string line = op.text.substr(start, i - start);
           start = i + 1;
-          float lw =
-              textSource.measureTextWidth(line, op.fontSize, op.fontBold);
+          float lw = textSource.measureTextWidth(line, op.fontSize,
+                                                 op.fontBold,
+                                                 op.letterSpacing,
+                                                 op.fontMono);
           float lx = op.x;
           if (op.align == 1)
             lx = op.x + (op.w - lw) / 2;
@@ -586,8 +591,8 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
             j += utf8DecodeLocal(line, j, cp);
             float u0 = 0, v0 = 0, u1 = 0, v1 = 0;
             int gw = 0, gh = 0, bl = 0, bt = 0, adv = 0;
-            if (!atlasGlyph(cp, op.fontSize, op.fontBold, textSource, u0,
-                            v0, u1, v1, gw, gh, bl, bt, adv))
+            if (!atlasGlyph(cp, op.fontSize, op.fontBold, op.fontMono,
+                            textSource, u0, v0, u1, v1, gw, gh, bl, bt, adv))
               continue;
             if (gw > 0 && gh > 0) {
               float gx = floorf(penX) + (float)bl;
@@ -612,7 +617,7 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
               glDisableVertexAttribArray((GLuint)texPos_);
               glDisableVertexAttribArray((GLuint)texUv_);
             }
-            penX += (float)adv;
+            penX += (float)adv + op.letterSpacing;
           }
           li++;
         }

@@ -250,10 +250,11 @@ function findHighlights() {
   return last.ops.filter((o) => o.type === "rect" && o.color === "#3b82f680");
 }
 // The note's match highlight is one rect on the match's row: match 1
-// sits on row 0, match 2 on row 1 (line height 15 * 1.25 = 18.75),
-// so the highlight's y tells the matches apart — the test asserts
-// the row, not the instance state (the bundle's renderer is its own
-// module copy, so the test cannot read instance fields).
+// sits on row 0, match 2 on row 1 (line height 15 x the 1.23 body
+// ratio = 18.45), so the highlight's y tells the matches apart —
+// the test asserts the row, not the instance state (the bundle's
+// renderer is its own module copy, so the test cannot read instance
+// fields).
 function highlightRowY() {
   const hs = findHighlights();
   assert.equal(hs.length, 1, "exactly one highlight rect");
@@ -303,13 +304,13 @@ check("notes find: Ctrl+F, type, Enter cycles, Shift+Enter, Esc", () => {
   pressEnter();
   texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
   assert.ok(texts.includes("2 of 2"), "count advanced");
-  assert.equal(highlightRowY(), row0 + 18.75, "second match selected, one row down");
+  assert.equal(highlightRowY(), row0 + 15 * 1.23, "second match selected, one row down");
   pressEnter();
   assert.equal(highlightRowY(), row0, "Enter wrapped to the first match");
 
   // Shift+Enter goes back to the previous match.
   pressShiftEnter();
-  assert.equal(highlightRowY(), row0 + 18.75, "Shift+Enter went back");
+  assert.equal(highlightRowY(), row0 + 15 * 1.23, "Shift+Enter went back");
 
   // A query with no match is reported honestly: the count says so
   // and the selection does not move.
@@ -317,7 +318,11 @@ check("notes find: Ctrl+F, type, Enter cycles, Shift+Enter, Esc", () => {
   type("zzz");
   texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
   assert.ok(texts.includes("No matches"), "no-match reported");
-  assert.equal(highlightRowY(), row0 + 18.75, "no match leaves the selection untouched");
+  assert.equal(
+    highlightRowY(),
+    row0 + 15 * 1.23,
+    "no match leaves the selection untouched",
+  );
 
   // An empty query clears the match: no highlight at all.
   pressCtrl(30); // Ctrl+A in the find field

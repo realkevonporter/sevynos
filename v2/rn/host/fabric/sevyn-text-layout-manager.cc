@@ -7,14 +7,20 @@
 #include <react/renderer/textlayoutmanager/TextMeasurementRounding.h>
 
 #include "common.h"
+#include "sevyn-typography.h"
 
 namespace sevyn::fabric {
 
 namespace {
 
-// RN's default font size (points) when a fragment names none.
-constexpr float kDefaultFontSize = 14.0f;
-// The painter's line-height factor (painter.cc measureTextHeight).
+// SevynOS system default font size (points) when a fragment names
+// none: the macOS body size (13pt). RN's own default is 14 —
+// SevynOS follows the macOS scale, not RN's.
+constexpr float kDefaultFontSize = 13.0f;
+// Line-height factor when a fragment names no explicit lineHeight:
+// the painter's legacy factor. It sits inside the macOS leading band
+// (1.18–1.33) and pins the B1b hello gate (a 20pt two-line Paragraph
+// measures 51px); explicit lineHeights from the style win over it.
 constexpr float kLineHeightFactor = 1.25f;
 // The painter has a regular and a bold face only; semibold and above
 // render bold (same threshold the reconciler's installTextMeasure
@@ -30,6 +36,25 @@ float fontSizeOf(const facebook::react::TextAttributes& attrs) {
   if (std::isnan(size) || size <= 0)
     size = kDefaultFontSize;
   return size;
+}
+
+// Explicit line height in points when the fragment names one, else
+// the factor above times the size.
+float lineHeightOf(const facebook::react::TextAttributes& attrs,
+                   float size) {
+  float lineHeight = attrs.lineHeight;
+  if (!std::isnan(lineHeight) && lineHeight > 0)
+    return lineHeight;
+  return size * kLineHeightFactor;
+}
+
+// Tracking in points: the fragment's explicit letterSpacing, else
+// the SF curve at the fragment's size.
+float trackingOf(const facebook::react::TextAttributes& attrs, float size) {
+  float tracking = attrs.letterSpacing;
+  if (!std::isnan(tracking))
+    return tracking;
+  return systemTrackingForSize(size);
 }
 
 } // namespace
@@ -48,24 +73,31 @@ std::vector<SevynTextLayoutManager::Line> SevynTextLayoutManager::wrapLines(
     int maxLines) const {
   std::vector<Line> lines;
   Line cur;
-  // The largest font size on the current line (drives its height).
+  // The largest font size on the current line (drives its height
+  // when no fragment names a lineHeight) and the largest line height
+  // on it (explicit lineHeights win over the factor).
   float curMaxFont = 0;
+  float curMaxLineHeight = 0;
 
   auto flushLine = [&]() {
-    cur.height = curMaxFont * kLineHeightFactor;
+    cur.height = curMaxLineHeight > 0
+        ? curMaxLineHeight
+        : curMaxFont * kLineHeightFactor;
     lines.push_back(cur);
     cur = Line{};
     curMaxFont = 0;
+    curMaxLineHeight = 0;
   };
 
   // Append one word to the current line, wrapping first when it does
   // not fit. A word wider than maxWidth on its own still goes on a
   // line by itself (it overflows, matching the painter's wrap).
-  auto addWord = [&](const std::string& word, float size, bool bold) {
-    float wordW = painter_->measureTextWidth(word, size, bold);
+  auto addWord = [&](const std::string& word, float size, bool bold,
+                     float lineHeight, float tracking, bool mono) {
+    float wordW = painter_->measureTextWidth(word, size, bold, tracking, mono);
     float spaceW = 0;
     if (!cur.text.empty())
-      spaceW = painter_->measureTextWidth(" ", size, bold);
+      spaceW = painter_->measureTextWidth(" ", size, bold, tracking, mono);
     bool noWrap = maxWidth <= 0 || std::isinf(maxWidth);
     if (!noWrap && !cur.text.empty() && cur.width + spaceW + wordW > maxWidth)
       flushLine();
@@ -77,6 +109,8 @@ std::vector<SevynTextLayoutManager::Line> SevynTextLayoutManager::wrapLines(
     cur.width += wordW;
     if (size > curMaxFont)
       curMaxFont = size;
+    if (lineHeight > curMaxLineHeight)
+      curMaxLineHeight = lineHeight;
   };
 
   for (const auto& fragment : attributedString.getFragments()) {
@@ -87,6 +121,9 @@ std::vector<SevynTextLayoutManager::Line> SevynTextLayoutManager::wrapLines(
     }
     float size = fontSizeOf(fragment.textAttributes);
     bool bold = isBold(fragment.textAttributes);
+    float lineHeight = lineHeightOf(fragment.textAttributes, size);
+    float tracking = trackingOf(fragment.textAttributes, size);
+    bool mono = isMonoFamily(fragment.textAttributes.fontFamily);
     const std::string& text = fragment.string;
     std::string word;
     for (size_t i = 0; i < text.size(); i++) {
@@ -95,13 +132,13 @@ std::vector<SevynTextLayoutManager::Line> SevynTextLayoutManager::wrapLines(
         // Explicit line break: flush the pending word, then the line
         // (even when empty — "a\n\nb" has an empty middle line).
         if (!word.empty()) {
-          addWord(word, size, bold);
+          addWord(word, size, bold, lineHeight, tracking, mono);
           word.clear();
         }
         flushLine();
       } else if (c == ' ') {
         if (!word.empty()) {
-          addWord(word, size, bold);
+          addWord(word, size, bold, lineHeight, tracking, mono);
           word.clear();
         }
         // Consecutive spaces collapse to one (the reconciler does not
@@ -111,7 +148,7 @@ std::vector<SevynTextLayoutManager::Line> SevynTextLayoutManager::wrapLines(
       }
     }
     if (!word.empty()) {
-      addWord(word, size, bold);
+      addWord(word, size, bold, lineHeight, tracking, mono);
       word.clear();
     }
   }

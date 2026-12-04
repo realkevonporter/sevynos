@@ -42,10 +42,15 @@ class Painter {
 
   // FreeType text metrics: width of a UTF-8 string at the given size,
   // wrapping at maxWidth (<= 0 means no wrap). Height is the line height
-  // for one line (or the wrapped height when wrapping).
-  float measureTextWidth(const std::string& text, float size, bool bold);
+  // for one line (or the wrapped height when wrapping). tracking is
+  // added to every glyph's advance (SF tracking); mono selects the
+  // monospaced face. lineHeight (px, 0 = the legacy 1.25 x size) is
+  // the per-line height used for wrapping and drawing.
+  float measureTextWidth(const std::string& text, float size, bool bold,
+                         float tracking = 0, bool mono = false);
   float measureTextHeight(const std::string& text, float size, bool bold,
-                          float maxWidth);
+                          float maxWidth, float lineHeight = 0,
+                          float tracking = 0, bool mono = false);
 
   // Genesis (M12): read-only access to the raster caches for the GPU
   // presenter. The returned pointers are valid only until the next
@@ -59,7 +64,8 @@ class Painter {
     int height = 0;
     const uint8_t* bitmap = nullptr; // width*height coverage bytes
   };
-  const GlyphBitmap* glyphBitmap(uint32_t cp, float size, bool bold);
+  const GlyphBitmap* glyphBitmap(uint32_t cp, float size, bool bold,
+                                 bool mono = false);
   struct ImagePixels {
     int w = 0, h = 0;
     const uint8_t* rgba = nullptr; // w*h*4 straight-alpha RGBA bytes
@@ -91,6 +97,13 @@ class Painter {
   void* ftLibrary_ = nullptr; // FT_Library (void* to keep freetype out of the header)
   void* ftFace_ = nullptr;    // FT_Face regular
   void* ftFaceBold_ = nullptr; // FT_Face bold
+  // Monospaced system face (SF Mono's stand-in): DejaVu Sans Mono is
+  // staged in the image by the same fonts-dejavu-core directory as
+  // the proportional face, so loading it costs no new package. Both
+  // are optional — when missing, mono text falls back to the
+  // proportional face rather than measuring 0 wide.
+  void* ftFaceMono_ = nullptr;     // FT_Face monospace regular
+  void* ftFaceMonoBold_ = nullptr; // FT_Face monospace bold
   bool fontReady_ = false;
 
   // Rasterized glyph cache, keyed by (face, pixel size, codepoint).
@@ -101,7 +114,7 @@ class Painter {
   // scrollback lines under TCG (PR #98: hundreds of ms native per
   // present at 100 lines, seconds under TCG, one present per
   // keystroke), which timed out the M7/M9 QEMU checks. Distinct
-  // glyphs are few (ASCII x 2 faces x a handful of sizes), so the
+  // glyphs are few (ASCII x 4 faces x a handful of sizes), so the
   // cache stays tiny.
   struct Glyph {
     int advance = 0;    // advance.x >> 6, pixels
@@ -116,11 +129,14 @@ class Painter {
   // when the size changes for that face.
   float glyphSizeRegular_ = -1;
   float glyphSizeBold_ = -1;
-  // Rasterized glyph for (codepoint, size, bold), loading it on first
-  // use. The returned pointer is valid only until the next glyphFor
-  // call (a cache insert may rehash); use it immediately.
+  float glyphSizeMono_ = -1;
+  float glyphSizeMonoBold_ = -1;
+  // Rasterized glyph for (codepoint, size, bold, mono), loading it on
+  // first use. The returned pointer is valid only until the next
+  // glyphFor call (a cache insert may rehash); use it immediately.
   // Returns nullptr only when no font is available.
-  const Glyph* glyphFor(uint32_t cp, float size, bool bold);
+  const Glyph* glyphFor(uint32_t cp, float size, bool bold,
+                        bool mono = false);
 
   // Genesis (M12) scratch for the glyphBitmap/imagePixels accessors:
   // filled per call, valid only until the next accessor call.

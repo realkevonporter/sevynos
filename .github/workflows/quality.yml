@@ -146,6 +146,11 @@ jobs:
       # B1c's gate, not this job's.
       - name: Headless Fabric hello-world probe (B1b gate)
         run: sh v2/rn/host/test-fabric-hello.sh /tmp/sevyn-rn-host v2/rn/host/deps
+      - name: Compile + run the typography-curve unit test (no Wayland, no Hermes)
+        run: >-
+          g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host
+          -o /tmp/test-typography-curve v2/rn/host/test-typography-curve.cc
+          && /tmp/test-typography-curve
       - name: Compile + run the key-modifier unit test (no Wayland, no Hermes)
         run: >-
           g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host

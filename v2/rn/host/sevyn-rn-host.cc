@@ -1008,8 +1008,13 @@ std::vector<DrawOp> RnHost::parseOps(jsi::Runtime& rt,
     }
     if (op.kind == DrawOp::Kind::Text) {
       op.text = jsString(rt, jsProp(rt, o, "text"));
-      op.fontSize = num("fontSize", 14);
+      op.fontSize = num("fontSize", 13);
       op.fontBold = jsBool(rt, jsProp(rt, o, "bold"), false);
+      // 0 = the legacy 1.25 x size factor (the painter's fallback);
+      // the renderer always sends the resolved line height.
+      op.lineHeight = num("lineHeight", 0);
+      op.letterSpacing = num("letterSpacing", 0);
+      op.fontMono = jsBool(rt, jsProp(rt, o, "mono"), false);
       std::string a = jsString(rt, jsProp(rt, o, "align"));
       op.align = a == "center" ? 1 : (a == "right" ? 2 : 0);
     }
@@ -1037,7 +1042,7 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
              logLine("JS %s", jsString(rt, args[0]).c_str());
            return jsi::Value::undefined();
          });
-  hostFn("measureText", 4,
+  hostFn("measureText", 7,
          [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
                 size_t count) {
            jsi::Object o(rt);
@@ -1047,18 +1052,31 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
              float size = (float)args[1].asNumber();
              bool bold = count >= 3 && jsBool(rt, args[2], false);
              float maxW = count >= 4 ? (float)args[3].asNumber() : 0;
+             // Optional: the caller's resolved line height (px, 0 =
+             // legacy factor), tracking (pt) and mono flag. Older
+             // callers pass 4 args and get the old behaviour.
+             float lineH = count >= 5 && args[4].isNumber()
+                 ? (float)args[4].asNumber()
+                 : 0;
+             float tracking = count >= 6 && args[5].isNumber()
+                 ? (float)args[5].asNumber()
+                 : 0;
+             bool mono = count >= 7 && jsBool(rt, args[6], false);
              if (headless_ || !wayland_) {
                // No painter without a surface: approximate with the
                // average glyph width the mock harness uses (0.6em).
                // Headless text is measured for layout, never drawn.
-               w = (float)text.size() * size * 0.6f;
+               // Tracking widens/narrows every glyph the same way
+               // the painter does.
+               w = (float)text.size() * (size * 0.6f + tracking);
                if (maxW > 0 && w > maxW)
                  w = maxW;
-               h = size * 1.2f;
+               h = lineH > 0 ? lineH : size * 1.2f;
              } else {
-               w = wayland_->painter().measureTextWidth(text, size, bold);
-               h = wayland_->painter().measureTextHeight(text, size, bold,
-                                                         maxW);
+               w = wayland_->painter().measureTextWidth(text, size, bold,
+                                                        tracking, mono);
+               h = wayland_->painter().measureTextHeight(
+                   text, size, bold, maxW, lineH, tracking, mono);
              }
            }
            o.setProperty(rt, "width", w);
@@ -2098,7 +2116,10 @@ void RnHost::dumpHeadlessOps(const std::vector<DrawOp>& ops, uint32_t bg) {
     }
     if (op.kind == DrawOp::Kind::Text) {
       j << ",\"text\":\"" << jsonEscape(op.text)
-        << "\",\"fontSize\":" << op.fontSize;
+        << "\",\"fontSize\":" << op.fontSize
+        << ",\"lineHeight\":" << op.lineHeight
+        << ",\"letterSpacing\":" << op.letterSpacing
+        << ",\"mono\":" << (op.fontMono ? "true" : "false");
     }
     if (op.kind == DrawOp::Kind::Image)
       j << ",\"asset\":\"" << jsonEscape(op.asset) << "\"";

@@ -488,7 +488,7 @@ check(
     assert.deepEqual(commandSelection(), { start: 9, end: 12, caret: 9 });
     assert.equal(highlights().length, 1, "one highlight rect for the range");
     const hit = hitRect(32, "#1f2937");
-    assert.equal(caret().x, hit.x + 9 * 8.8 + 1, "caret at the selection's focus end");
+    assert.equal(caret().x, hit.x + 9 * 8.49 + 1, "caret at the selection's focus end");
     key(106, true); // Shift+Right — shrink from the focus end
     assert.deepEqual(commandSelection(), { start: 10, end: 12, caret: 10 });
     key(14); // Backspace — deletes the "ef" selection
@@ -722,8 +722,9 @@ check("TextInput multiline: Tab reaches the note input", () => {
 });
 
 check("TextInput multiline: typing wraps, Up/Down move between rows", () => {
-  // "aaaa bbbb cccc dddd" at 8.8px/char in a 120px box: "aaaa bbbb"
-  // (79.2px) fits row 0, "cccc dddd" wraps to row 1.
+  // "aaaa bbbb cccc dddd" at 8.49px/char (16px, SF tracking -0.31)
+  // in a 120px box: "aaaa bbbb cccc" (118.86px) fits row 0,
+  // "dddd" wraps to row 1.
   const codes = [
     30, 30, 30, 30, 57, 48, 48, 48, 48, 57, 46, 46, 46, 46, 57, 32, 32, 32, 32,
   ];
@@ -733,12 +734,13 @@ check("TextInput multiline: typing wraps, Up/Down move between rows", () => {
     (o) => o.type === "rect" && o.h === 64 && o.color === "#312e81",
   );
   assert.ok(hit, "note hit rect exists");
-  // Caret is on row 1 (after "dddd"): y = input y + one line (20px) + 1.
-  assert.equal(caret().y, hit.y + 21, "caret on the wrapped second row");
+  // Caret is on row 1 (after "dddd"): y = input y + one line
+  // (16px x the 1.23 body ratio) + 1.
+  assert.equal(caret().y, hit.y + 16 * 1.23 + 1, "caret on the wrapped second row");
   key(103); // Up — same column (9) on row 0
   assert.equal(caret().y, hit.y + 1, "Up moves the caret to row 0");
   key(108); // Down — back to row 1
-  assert.equal(caret().y, hit.y + 21, "Down moves the caret back to row 1");
+  assert.equal(caret().y, hit.y + 16 * 1.23 + 1, "Down moves the caret back to row 1");
 });
 
 check("TextInput multiline: Enter inserts a newline instead of submitting", () => {
@@ -747,7 +749,7 @@ check("TextInput multiline: Enter inserts a newline instead of submitting", () =
   assert.equal(noteValue, "aaaa bbbb cccc dddd\n", "newline inserted at the caret");
   assert.equal(submitted.length, before, "Enter did not submit a multiline input");
   assert.ok(
-    lastTexts().some((t) => t.includes("cccc dddd\n")),
+    lastTexts().some((t) => t.includes("dddd\n")),
     "wrapped display shows the newline",
   );
 });
@@ -765,17 +767,18 @@ check("TextInput multiline clipboard: paste keeps newlines", () => {
 
 check("TextInput selection: drag-select across wrapped rows in a multiline input", () => {
   // Note value "aaaa bbbb cccc dddd\npasted\nline", wrapped at
-  // 120px: row 0 "aaaa bbbb" [0,9), row 1 "cccc dddd" [10,19),
-  // row 2 "pasted" [20,26), row 3 "line" [27,31). Line height 20px.
+  // 120px (8.49px/char): row 0 "aaaa bbbb cccc" [0,14), row 1
+  // "dddd" [15,19), row 2 "pasted" [20,26), row 3 "line" [27,31).
+  // Line height 16 x 1.23 = 19.68px.
   const hit = hitRect(64, "#312e81");
   const note = inputInstByPlaceholder("type a note");
   const noteSelection = () => selectionOf(note);
-  pressAt(hit.x + 2 * 8.8, hit.y + 10, 0x110, hit.nodeId);
+  pressAt(hit.x + 2 * 8.49, hit.y + 10, 0x110, hit.nodeId);
   assert.deepEqual(noteSelection(), { start: 2, end: 2, caret: 2 });
-  moveTo(hit.x + 3 * 8.8, hit.y + 30); // row 1, char 13
-  assert.deepEqual(noteSelection(), { start: 2, end: 13, caret: 13 });
-  releaseAt(hit.x + 3 * 8.8, hit.y + 30, 0x110);
-  assert.deepEqual(noteSelection(), { start: 2, end: 13, caret: 13 });
+  moveTo(hit.x + 2 * 8.49, hit.y + 30); // row 1, char 17
+  assert.deepEqual(noteSelection(), { start: 2, end: 17, caret: 17 });
+  releaseAt(hit.x + 2 * 8.49, hit.y + 30, 0x110);
+  assert.deepEqual(noteSelection(), { start: 2, end: 17, caret: 17 });
   assert.equal(highlights().length, 2, "one highlight rect per covered row");
 });
 
@@ -2229,26 +2232,27 @@ check("Text measure: exact width wraps the height, at-most wraps the width", () 
   const measure = Sevyn._nodes.get(inst.yogaId).measure;
   assert.equal(typeof measure, "function", "measure function installed");
   // Exactly 256 wide: the height must be the wrapped height (2 lines
-  // at 17.5px), not the single-line height — the old code returned
-  // 17.5 here while the painter drew 35px, spilling below the pill.
+  // at 17.22px — 14px x the 1.23 body ratio), not the single-line
+  // height — the old code returned 17.5 here while the painter drew
+  // 35px, spilling below the pill.
   const exact = measure(256, 1, 0, 0);
   assert.equal(exact.width, 256, "exact width wins");
-  assert.equal(exact.height, 35, "exact width wraps to two lines");
+  assert.equal(exact.height, 34.44, "exact width wraps to two lines");
   // At-most 256 wide: the width must be the longest wrapped line
-  // (215.6px), not the unwrapped single-line width (354.2px).
+  // (211.4px), not the unwrapped single-line width (347.3px).
   const atMost = measure(256, 2, 0, 0);
   assert.ok(
     atMost.width <= 256 && atMost.width > 200,
     "at-most width is the wrapped width, got " + atMost.width,
   );
-  assert.equal(atMost.height, 35, "at-most height is the wrapped height");
+  assert.equal(atMost.height, 34.44, "at-most height is the wrapped height");
   // Undefined: the full single-line size, as before.
   const undef = measure(0, 0, 0, 0);
   assert.ok(
-    Math.abs(undef.width - 354.2) < 0.01,
+    Math.abs(undef.width - 347.3) < 0.01,
     "undefined width is the full line, got " + undef.width,
   );
-  assert.equal(undef.height, 17.5, "undefined height is one line");
+  assert.equal(undef.height, 17.22, "undefined height is one line");
   renderer.update(h(App));
 });
 
@@ -2256,7 +2260,8 @@ check("Text measure: multi-paragraph prose measures its painted height", () => {
   // The AI rows (sidebar + full-screen): the prose carries \n
   // paragraph breaks. The old code measured one line (17.5px) while
   // the painter drew every paragraph, so rows printed on top of each
-  // other. The height must equal the painted lines at the exact width.
+  // other. The height must equal the painted lines at the exact width
+  // (4 lines at 14px x the 1.23 body ratio = 68.88px).
   const prose =
     "I can build that here — creating an app would need file writes.\nCommon permissions are cli.exec, camera, and status.read.";
   function ProseApp() {
@@ -2276,7 +2281,111 @@ check("Text measure: multi-paragraph prose measures its painted height", () => {
   const inst = [...renderer._instancesByYogaId.values()].find((i) => i.type === "Text");
   const layout = Sevyn.yogaGetLayout(inst.yogaId);
   assert.equal(layout.width, 256, "text node is the exact width");
-  assert.equal(layout.height, 70, "text node is four lines tall");
+  assert.equal(layout.height, 68.88, "text node is four lines tall");
+  renderer.update(h(App));
+});
+
+// --- System typography (macOS-look program, 2026-12-02) ---------------
+// The system type scale is Apple's macOS table (HIG Typography):
+// body 13pt, minimum 10pt, leading 16/13, SF tracking per size.
+// These checks pin the renderer's side of it: the default size,
+// the explicit lineHeight, the tracking curve, and the mono face.
+check("Typography: unstyled text uses the macOS body size (13pt)", () => {
+  function TypeApp() {
+    return h(
+      "View",
+      { style: { width: 400, height: 100 } },
+      h("Text", null, "0123456789"),
+    );
+  }
+  renderer.update(h(TypeApp));
+  const inst = [...renderer._instancesByYogaId.values()].find((i) => i.type === "Text");
+  const measure = Sevyn._nodes.get(inst.yogaId).measure;
+  // 10 chars at 13pt: 0.55 * 13 - 0.08 (SF tracking at 13pt) per char.
+  const m = measure(0, 0, 0, 0);
+  assert.ok(Math.abs(m.width - 70.7) < 0.01, "body width at 13pt, got " + m.width);
+  assert.ok(
+    Math.abs(m.height - 13 * 1.23) < 0.01,
+    "body height is the 16/13 leading, got " + m.height,
+  );
+  const op = lastPresent().ops.find((o) => o.type === "text");
+  assert.equal(op.fontSize, 13, "op carries the body size");
+  assert.ok(Math.abs(op.lineHeight - 13 * 1.23) < 0.01, "op carries the body leading");
+  assert.ok(Math.abs(op.letterSpacing - -0.08) < 0.01, "op carries SF tracking at 13pt");
+  assert.equal(op.mono, false, "proportional face by default");
+  renderer.update(h(App));
+});
+
+check("Typography: an explicit lineHeight wins over the token ratio", () => {
+  function TypeApp() {
+    return h(
+      "View",
+      { style: { width: 400, height: 100 } },
+      h("Text", { style: { fontSize: 14, lineHeight: 30 } }, "hello"),
+    );
+  }
+  renderer.update(h(TypeApp));
+  const inst = [...renderer._instancesByYogaId.values()].find((i) => i.type === "Text");
+  const measure = Sevyn._nodes.get(inst.yogaId).measure;
+  assert.equal(measure(0, 0, 0, 0).height, 30, "measure honours the style lineHeight");
+  const op = lastPresent().ops.find((o) => o.type === "text");
+  assert.equal(op.lineHeight, 30, "op carries the style lineHeight");
+  renderer.update(h(App));
+});
+
+check("Typography: tracking follows the SF curve by size", () => {
+  function TypeApp() {
+    return h(
+      "View",
+      { style: { width: 400, height: 100 } },
+      h("Text", { style: { fontSize: 17 } }, "title"),
+      h("Text", { style: { fontSize: 26 } }, "large"),
+    );
+  }
+  renderer.update(h(TypeApp));
+  const ops = lastPresent().ops.filter((o) => o.type === "text");
+  const at17 = ops.find((o) => o.text === "title");
+  const at26 = ops.find((o) => o.text === "large");
+  assert.ok(Math.abs(at17.letterSpacing - -0.43) < 0.01, "17pt tracks -0.43");
+  assert.ok(Math.abs(at26.letterSpacing - 0.22) < 0.01, "26pt tracks +0.22");
+  renderer.update(h(App));
+});
+
+check("Typography: fontFamily monospace selects the mono face", () => {
+  function TypeApp() {
+    return h(
+      "View",
+      { style: { width: 400, height: 100 } },
+      h("Text", { style: { fontSize: 14, fontFamily: "monospace" } }, "0123456789"),
+      h("Text", { style: { fontSize: 14 } }, "0123456789"),
+    );
+  }
+  renderer.update(h(TypeApp));
+  const ops = lastPresent().ops.filter((o) => o.type === "text");
+  const mono = ops.find((o) => o.mono === true);
+  const prop = ops.find((o) => o.mono === false);
+  assert.ok(mono, "mono op exists");
+  assert.ok(prop, "proportional op exists");
+  // Mono advances 0.6em/char vs 0.55em proportional (same tracking).
+  assert.ok(mono.w > prop.w, "mono measures wider than proportional");
+  renderer.update(h(App));
+});
+
+check("Typography: semibold and 600 render on the bold face", () => {
+  function TypeApp() {
+    return h(
+      "View",
+      { style: { width: 400, height: 100 } },
+      h("Text", { style: { fontSize: 14, fontWeight: "semibold" } }, "semi"),
+      h("Text", { style: { fontSize: 14, fontWeight: "600" } }, "six"),
+      h("Text", { style: { fontSize: 14, fontWeight: "medium" } }, "med"),
+    );
+  }
+  renderer.update(h(TypeApp));
+  const ops = lastPresent().ops.filter((o) => o.type === "text");
+  assert.equal(ops.find((o) => o.text === "semi").bold, true, "semibold is bold");
+  assert.equal(ops.find((o) => o.text === "six").bold, true, "600 is bold");
+  assert.equal(ops.find((o) => o.text === "med").bold, false, "medium stays regular");
   renderer.update(h(App));
 });
 
@@ -2345,7 +2454,7 @@ check("TextInput: long text scrolls inside the well and clips", () => {
 
 check("TextInput: click at the visible left edge lands mid-text", () => {
   // The value is 44 chars and the caret starts at the end, so the
-  // text is scrolled right (scrollX 155.8). A click just inside the
+  // text is scrolled right (scrollX 149.2). A click just inside the
   // content left edge must map through the scroll to the char under
   // it (offset 20) — with the old (unscrolled) math it would land
   // near offset 0 instead.
@@ -2366,7 +2475,7 @@ check("TextInput: click at the visible left edge lands mid-text", () => {
   const c = caret();
   assert.ok(c, "caret drawn after the click");
   assert.ok(
-    Math.abs(c.x - (input.x + 12 + 20 * 7.7 + 1)) < 0.01,
+    Math.abs(c.x - (input.x + 12 + 20 * 7.55 + 1)) < 0.01,
     "caret follows the click, got " + c.x,
   );
   renderer.update(h(App));
@@ -2411,7 +2520,7 @@ check("TextInput: short text starts at the content edge, no scroll", () => {
   const c = caret();
   assert.ok(c, "caret drawn");
   assert.ok(
-    Math.abs(c.x - (input.x + 12 + 2 * 7.7 + 1)) < 0.01,
+    Math.abs(c.x - (input.x + 12 + 2 * 7.55 + 1)) < 0.01,
     "caret follows the short text, got " + c.x,
   );
   renderer.update(h(App));
