@@ -777,6 +777,11 @@ let currentElement = null;
 let rootWidth = 1024;
 let rootHeight = 768;
 let backgroundColor = "#0b0b0f";
+// Last non-empty ops list, kept so a commit that empties the tree
+// re-presents the last good frame instead of blanking the window
+// (see presentRoot). Reset on mount/unmount so a fresh tree never
+// inherits a previous app's frame.
+let lastNonEmptyOps = null;
 
 function syncYogaChildren(inst) {
   // Text is a MEASURED LEAF in Yoga: its measure function reads the
@@ -809,6 +814,18 @@ function presentRoot() {
   Sevyn.yogaCalculateLayout(rootContainer.yogaId, rootWidth, rootHeight);
   const ops = [];
   for (const c of rootContainer.children) emitInstance(c, 0, 0, ops, false);
+  // An empty ops list means the tree is gone — a render error with
+  // no boundary unmounts the root (Music, 2026-12-04: the window
+  // went blank on play). No app root legitimately renders nothing,
+  // so re-present the last good frame instead of blanking the
+  // window; the error itself is still logged by onUncaughtError.
+  // (Unmount clears lastNonEmptyOps first, so closing an app still
+  // presents empty, as before.)
+  if (ops.length === 0) {
+    Sevyn.present(lastNonEmptyOps !== null ? lastNonEmptyOps : ops, backgroundColor);
+    return;
+  }
+  lastNonEmptyOps = ops;
   Sevyn.present(ops, backgroundColor);
 }
 
@@ -2658,6 +2675,7 @@ function render(element, options) {
   rootHeight = opts.height || 768;
   backgroundColor = opts.backgroundColor || "#0b0b0f";
   surfaceSizeSnapshot = { width: rootWidth, height: rootHeight };
+  lastNonEmptyOps = null;
 
   rootContainer = {
     type: "#root",
@@ -2734,6 +2752,21 @@ function render(element, options) {
         (error && error.stack ? "\n" + error.stack : ""),
     );
   };
+  // onCaughtError MUST be a function, not null: the reconciler calls
+  // it unconditionally when an error boundary catches (logCaughtError
+  // in react-reconciler), so a null here crashes the host the moment
+  // any boundary catches anything — the boundary would be worse
+  // than useless. Same for onRecoverableError, which the reconciler
+  // calls for recoverable errors. Both just log; the boundary itself
+  // renders the fallback.
+  const onCaughtError = (error, errorInfo) => {
+    Sevyn.log(
+      "render error (caught): " +
+        (error && error.message ? error.message : String(error)) +
+        (errorInfo && errorInfo.componentStack ? "\n" + errorInfo.componentStack : "") +
+        (error && error.stack ? "\n" + error.stack : ""),
+    );
+  };
   const root = SevynReconciler.createContainer(
     rootContainer,
     0,
@@ -2742,7 +2775,8 @@ function render(element, options) {
     null,
     "",
     onUncaughtError,
-    null,
+    onCaughtError,
+    onCaughtError,
   );
   currentRoot = root;
   currentElement = element;
@@ -2770,6 +2804,10 @@ function update(element) {
 // Unmount the tree (frees Yoga nodes via detachDeletedInstance).
 function unmount() {
   if (!currentRoot) return;
+  // Clear first: the unmount commit presents empty, and it must
+  // stay empty (closing an app blanks its surface, as before) —
+  // not re-present the last frame.
+  lastNonEmptyOps = null;
   SevynReconciler.updateContainerSync(null, currentRoot, null, null);
   SevynReconciler.flushSyncWork();
   focusedInstance = null;
