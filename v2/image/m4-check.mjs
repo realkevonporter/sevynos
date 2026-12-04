@@ -139,6 +139,18 @@ function countColor(img, r, g, b, tol = 10, box = null) {
 
 // Find an app window's header bar (a solid 40px band of the given
 // colour, 800px wide) and return its bounds.
+// S3 — frame-aware window finder. The band this returns is the
+// compositor FRAME title bar: 40px of the app's frame colour at
+// the window's top (Genesis FRAME_TITLE_BAR_HEIGHT), not a
+// client-drawn header — S2 removed the apps' own headers, so the
+// frame band is the only app-colour band a window has. The band is
+// CLAMPED to exactly 40 rows: the client body below the frame can
+// share the frame colour (Terminal body == frame colour), so the
+// scan's last matching row runs into the body — without the clamp
+// the rect is the window body's extent, not the frame. The frame's
+// top edge is `top − 1` (the 1px top border), its left edge
+// `left − 1` and right edge `right + 1` (the 1px side borders).
+const FRAME_TITLE_BAR_HEIGHT = 40;
 function findWindowHeader(img, r, g, b) {
   const { width: W, pixels } = img;
   let top = -1;
@@ -169,6 +181,7 @@ function findWindowHeader(img, r, g, b) {
     }
   }
   if (top < 0) return null;
+  bottom = top + FRAME_TITLE_BAR_HEIGHT - 1;
   return { top, bottom, left, right };
 }
 

@@ -279,6 +279,18 @@ function countColor(img, r, g, b, tol = 10, box = null) {
 // `top`/`bottom` are unchanged (first/last row over 700px);
 // `bottom` is still the band end, not the window's true bottom
 // edge (see refocusFirstAttemptSafe).
+// S3 — frame-aware window finder. The band this returns is the
+// compositor FRAME title bar: 40px of the app's frame colour at
+// the window's top (Genesis FRAME_TITLE_BAR_HEIGHT), not a
+// client-drawn header — S2 removed the apps' own headers, so the
+// frame band is the only app-colour band a window has. The band is
+// CLAMPED to exactly 40 rows: the client body below the frame can
+// share the frame colour (Terminal body == frame colour), so the
+// scan's last matching row runs into the body — without the clamp
+// the rect is the window body's extent, not the frame. The frame's
+// top edge is `top − 1` (the 1px top border), its left edge
+// `left − 1` and right edge `right + 1` (the 1px side borders).
+const FRAME_TITLE_BAR_HEIGHT = 40;
 function findWindowHeader(img, r, g, b) {
   const { width: W, pixels } = img;
   let top = -1;
@@ -336,13 +348,17 @@ function findWindowHeader(img, r, g, b) {
     });
   }
   if (top < 0) return null;
+  // The frame title bar is exactly FRAME_TITLE_BAR_HEIGHT rows:
+  // clamp the band so a same-colour body below the frame cannot
+  // extend it (see the header comment).
+  bottom = top + FRAME_TITLE_BAR_HEIGHT - 1;
   // Left/right start as the min/max over all matching pixels in
   // the header band — correct while no wallpaper colour shares
   // the window's range (a title in the header does not move it:
   // matching pixels still sit at the window's edges).
   let left = W;
   let right = -1;
-  for (let y = top; y <= Math.min(bottom, top + 43); y++) {
+  for (let y = top; y <= bottom; y++) {
     const row = rows[y - 48];
     if (row.n > 700) {
       if (row.left < left) left = row.left;
@@ -368,7 +384,7 @@ function findWindowHeader(img, r, g, b) {
   if (right - left > 1000) {
     const bandLefts = [];
     const bandRights = [];
-    for (let y = top; y <= Math.min(bottom, top + 43); y++) {
+    for (let y = top; y <= bottom; y++) {
       const row = rows[y - 48];
       if (row.n > 700) {
         bandLefts.push(row.runLeft);
@@ -388,7 +404,7 @@ function findWindowHeader(img, r, g, b) {
   return { top, bottom, left, right };
 }
 
-// Partial header band (round 8, shared with m13): a window whose
+// Partial frame band (round 8, shared with m13): a window whose
 // header is covered keeps a visible body fragment, but its rows
 // hold fewer than the 700px findWindowHeader requires — the
 // strict scan returns null even though the window is plainly on
@@ -399,7 +415,9 @@ function findWindowHeader(img, r, g, b) {
 // fragment raise point (see refocusFragmentRaisePointPartial),
 // never to gate a focus click: a fragment header must never
 // gate a focus click. Returns null when no band of >=10 rows
-// exists.
+// exists. S3: the band is the visible part of the frame title
+// bar, so it is clamped to FRAME_TITLE_BAR_HEIGHT rows — a taller
+// band means the same-colour body leaked in below the frame.
 function findWindowHeaderPartial(img, r, g, b) {
   const { width: W, pixels } = img;
   let best = null;
@@ -437,6 +455,7 @@ function findWindowHeaderPartial(img, r, g, b) {
   }
   close();
   if (!best || best.bottom - best.top + 1 < 10) return null;
+  best.bottom = Math.min(best.bottom, best.top + FRAME_TITLE_BAR_HEIGHT - 1);
   return best;
 }
 
