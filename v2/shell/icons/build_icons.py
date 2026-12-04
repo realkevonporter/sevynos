@@ -375,6 +375,29 @@ def s_control_center(d, w):
     d.ellipse([(10.5 * s, 10.5 * s), (17.5 * s, 17.5 * s)], fill=255)
 
 
+def s_god(d, w):
+    # Crown (god-mode mark): three spikes, the middle tallest, on a
+    # base band. Filled silhouette — reads at tray size. Drawn white;
+    # it sits inside the amber GOD pill (fixed colour in both modes),
+    # so no dark variant is needed (the dark variants exist for
+    # symbols that sit directly on the light bar).
+    s = SS
+    d.polygon(
+        [
+            (2 * s, 13 * s),
+            (2 * s, 8 * s),
+            (3.5 * s, 5 * s),
+            (5.5 * s, 9 * s),
+            (8 * s, 3 * s),
+            (10.5 * s, 9 * s),
+            (12.5 * s, 5 * s),
+            (14 * s, 8 * s),
+            (14 * s, 13 * s),
+        ],
+        fill=255,
+    )
+
+
 # Transport glyphs (Music app): drawn in the same 16x16 space as
 # close/plus, so the transport buttons read at the same weight.
 def s_play(d, w):
@@ -491,6 +514,7 @@ SYMBOLS = {
     "battery": (28, 14, s_battery),
     "volume": (20, 16, s_volume),
     "control-center": (20, 20, s_control_center),
+    "god": (16, 16, s_god),
     "play": (16, 16, s_play),
     "pause": (16, 16, s_pause),
     "previous": (16, 16, s_previous),
