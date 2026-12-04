@@ -320,6 +320,18 @@ async function main() {
         "bob to see the incoming call",
       );
       check("bob sees incoming video call", !!incoming, JSON.stringify(incoming));
+      // The invite's `version` must be the STRING "1" (MSC2746):
+      // commsd used to send the NUMBER 1, and Element X's Rust
+      // SDK (ruma) rejects any integer other than 0 with
+      // "invalid VoIP version ID: UInt value is not 0", so the
+      // invite showed as "Unsupported event" (2026-12-04). The
+      // M10 mock never validates the version type, so only this
+      // assertion on the received event catches it.
+      check(
+        'call invite carries version "1" as a string (MSC2746)',
+        incoming?.versions?.invite === "1",
+        `version=${JSON.stringify(incoming?.versions?.invite)}`,
+      );
       r = await bob.c.cmd(`ANSWER ${callId}`);
       check("bob answers", r.ok && r.state === "connected", JSON.stringify(r));
       const aliceConnected = await waitFor(
@@ -333,6 +345,11 @@ async function main() {
         "alice to see connected",
       );
       check("alice sees connected", !!aliceConnected, JSON.stringify(aliceConnected));
+      check(
+        'call answer carries version "1" as a string (MSC2746)',
+        aliceConnected?.versions?.answer === "1",
+        `version=${JSON.stringify(aliceConnected?.versions?.answer)}`,
+      );
 
       if (bridge === "chromium") {
         // Real media: both bridges must report frames flowing — unless
@@ -438,6 +455,34 @@ async function main() {
         "bob to see ended",
       );
       check("bob sees ended", !!bobEnded, JSON.stringify(bobEnded));
+      check(
+        'call hangup carries version "1" as a string (MSC2746)',
+        bobEnded?.versions?.hangup === "1",
+        `versions=${JSON.stringify(bobEnded?.versions)}`,
+      );
+      // Candidates only flow with the real Chromium bridge — the
+      // null bridge's takeCandidates() returns [], so no
+      // m.call.candidates event exists in this run. Assert the
+      // type only when one was received (in-guest, with Chromium,
+      // candidates do flow and this fires).
+      if (bobEnded?.versions?.candidates !== undefined) {
+        check(
+          'call candidates carry version "1" as a string (MSC2746)',
+          bobEnded.versions.candidates === "1",
+          `versions=${JSON.stringify(bobEnded.versions)}`,
+        );
+      }
+      {
+        const a = await alice.c.cmd("CALLS");
+        const ac = a.ok ? a.calls.find((x) => x.callId === callId) : null;
+        if (ac?.versions?.candidates !== undefined) {
+          check(
+            'alice received candidates with version "1" as a string (MSC2746)',
+            ac.versions.candidates === "1",
+            `versions=${JSON.stringify(ac.versions)}`,
+          );
+        }
+      }
 
       // -- call by user id (the app's call screen sends a user id) -----
       // The DM lookup must find the 2-member DM room — and the invite
