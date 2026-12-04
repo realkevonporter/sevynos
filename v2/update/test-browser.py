@@ -529,6 +529,11 @@ def main():
           not any(a.startswith("--window-size")
                   for a in json.loads(argv_lines[0])),
           str(argv_lines))
+    check("browser open: relaunch disables Chromium window decorations",
+          len(argv_lines) == 1 and
+          "--disable-features=WaylandWindowDecorations" in
+          json.loads(argv_lines[0]),
+          str(argv_lines))
     check("browser open: warm open closes the stale local tab",
           ("GET", "/json/close/" + "A" * 32) in REQUESTS,
           str(REQUESTS))

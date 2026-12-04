@@ -6758,6 +6758,17 @@ static int browser_launch_port(const char *url, int disable_gpu, int port,
         args[n++] = "--disable-component-update";
         args[n++] = "--no-first-run";
         args[n++] = "--ozone-platform=wayland";
+        /* --disable-features=WaylandWindowDecorations: Chromium must
+         * not draw its own window buttons (minimise/maximise/close).
+         * Genesis does not implement xdg-decoration, so it never asks
+         * Chromium for server-side decorations — and Chromium's
+         * WaylandWindowDecorations CSD feature then draws its own
+         * title-bar buttons, which appear inside the adopted content
+         * (above the page's Sign in button) as a second set of window
+         * controls next to the SevynOS traffic lights. Disabling the
+         * feature makes Chromium frameless; the SevynOS compositor
+         * frame (traffic lights) is the only chrome. */
+        args[n++] = "--disable-features=WaylandWindowDecorations";
         if (has_url) {
             snprintf(app, sizeof(app), "--app=%s", url);
             args[n++] = app;
