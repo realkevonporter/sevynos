@@ -3,9 +3,9 @@
 // media/audio adapters, PR #129).
 //
 // The host exposes audiod — the native audio daemon (v2/audio) — as
-// eight async functions on the Sevyn global (see v2/rn/README.md):
+// nine async functions on the Sevyn global (see v2/rn/README.md):
 // audioPlay / audioPause / audioResume / audioStop / audioSeek /
-// audioVolume / audioStatus / audioScan. Each returns a Promise that
+// audioVolume / audioMixerVolume / audioStatus / audioScan. Each returns a Promise that
 // resolves to ONE JSON line: the daemon's own reply, or a synthesized
 // {ok:false, code, error} line when the host's client rejected the
 // call before any I/O (bad argument) or the transport failed. This
@@ -101,6 +101,11 @@ function statusFromDaemon(reply) {
     currentPositionSec: typeof reply.positionSec === "number" ? reply.positionSec : 0,
     durationSec: typeof reply.durationSec === "number" ? reply.durationSec : 0,
     volume: typeof reply.volume === "number" ? reply.volume : 100,
+    // The hardware Master level — the one system volume. The daemon
+    // reports it on every status line; an old daemon (no
+    // mixerVolume field) reads as 100, the level it unmutes Master
+    // to at startup.
+    mixerVolume: typeof reply.mixerVolume === "number" ? reply.mixerVolume : 100,
     track,
     available: reply.available !== false,
   };
@@ -230,6 +235,22 @@ function setVolume(volume) {
   return statusCall("audioVolume", volume);
 }
 
+// The one system volume: the hardware Master level. Unlike
+// setVolume (audiod's software level, which only scales what audiod
+// itself plays), this scales Music AND Chromium — both go through
+// the same hardware mixer. This is what the Control Center slider
+// commits; Music's own volume buttons still use setVolume as a
+// per-app level on top of it.
+function setHardwareVolume(volume) {
+  if (typeof volume !== "number" || !Number.isFinite(volume))
+    return Promise.reject(
+      new AudiodError("bad-argument", "Mixer volume requires a finite number 0..100."),
+    );
+  // Same amixer-style clamp as setVolume; the reply's mixerVolume
+  // is the hardware level actually applied.
+  return statusCall("audioMixerVolume", volume);
+}
+
 function status() {
   return statusCall("audioStatus");
 }
@@ -283,6 +304,7 @@ const SevynAudio = Object.freeze({
   stop,
   seek,
   setVolume,
+  setHardwareVolume,
   status,
   scan,
   getOutputs,

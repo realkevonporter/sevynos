@@ -221,6 +221,27 @@ wayland-scanner private-code \
 gcc -O2 -Wall -o "$BUILD_TMP/sevyn-statusd" "$ROOT/services/statusd.c"
 gcc -O2 -Wall -o "$BUILD_TMP/sevyn-status-client" "$ROOT/services/status-client.c"
 
+# --- audiod (native audio service) --------------------------------------
+# The audio daemon (v2/audio): C + libasound, decodes local audio
+# files in-process (vendored minimp3/dr_flac/stb_vorbis + own WAV
+# parser) and plays PCM straight to the HDA device — no sound
+# server, no Chromium, no media-player subprocess. It owns
+# /run/sevyn-audio.sock; `sevyn music` (sevyn.c above) and the host
+# media adapter speak its line protocol — MIXERVOLUME drives the
+# hardware Master (the one system volume the Control Center slider
+# commits). Needs libasound2-dev on the build host (the CI apt lists
+# carry it); the header check fails loudly with an actionable
+# message instead of a bare gcc error. Staged below via copy-closure
+# (binary + libasound.so.2 closure, ~1 MB) plus the ALSA config tree
+# (see the staging section — the closure stages binaries + .so files
+# only, never /usr/share/alsa), and started by init after statusd.
+# Same block as build-m13-image.sh; the M9 check asserts audiod's
+# mixer lines in the serial log (the volume round-trip proof).
+[ -f "$SYSROOT/usr/include/alsa/asoundlib.h" ] || { echo "error: missing $SYSROOT/usr/include/alsa/asoundlib.h (install libasound2-dev)" >&2; exit 1; }
+gcc -O2 -Wall -Wextra -o "$BUILD_TMP/sevyn-audiod" \
+  "$ROOT/audio/audiod.c" "$ROOT/audio/audio-decode.c" \
+  "$ROOT/audio/third_party/stb_vorbis.c" -lasound -lm -lpthread
+
 # The loader + app daemon (M3): install/verify/uninstall .sevyn
 # bundles, own the registry, seed it from pristine at first boot, and
 # spawn one sandboxed host per running app. The loader links OpenSSL
@@ -528,9 +549,38 @@ python3 "$ROOT/image/copy-closure.py" "$SYSROOT" "$STAGE" \
   "$BUILD_TMP/sevyn-aid:/usr/local/bin/sevyn-aid" \
   "$BUILD_TMP/sevyn-updated:/usr/local/bin/sevyn-updated" \
   "$BUILD_TMP/sevyn:/usr/local/bin/sevyn" \
+  "$BUILD_TMP/sevyn-audiod:/usr/local/bin/sevyn-audiod" \
   "$BUILD_TMP/sevyn-rn-host:/usr/local/bin/sevyn-rn-host" \
   "$CODE_SERVER_DIR/lib/node:/usr/share/sevyn/code-server/lib/node" \
   "$CHROMIUM_DIR/chrome:/usr/share/sevyn/chromium/chrome"
+
+# ALSA config (audiod): libasound reads /usr/share/alsa/alsa.conf at
+# runtime — it defines the "default" PCM audiod probes at startup
+# (v2/audio/audiod.c probe_device: snd_pcm_open("default")). The
+# copy-closure above stages binaries + .so files only, so the config
+# tree (libasound2-data) never landed in the image; on the GF65 the
+# probe failed with "Unknown PCM default" and audiod reported
+# available:false, so no sound at all. Stage the whole tree —
+# alsa.conf pulls in cards/*.conf and pcm/*.conf — and fail loudly
+# if it is absent, same pattern as the asoundlib.h header check.
+# Same block as build-m13-image.sh.
+[ -f "$SYSROOT/usr/share/alsa/alsa.conf" ] || { echo "error: missing $SYSROOT/usr/share/alsa/alsa.conf (install libasound2-data)" >&2; exit 1; }
+cp -a "$SYSROOT/usr/share/alsa" "$STAGE/usr/share/alsa"
+[ -f "$STAGE/usr/share/alsa/alsa.conf" ] || { echo "error: ALSA config not staged in the image" >&2; exit 1; }
+
+# ALSA's default PCM requires the "audio" group (defaults.pcm.ipc_gid audio
+# in alsa.conf). The image stages no /etc/group, so getgrnam("audio") fails
+# and snd_pcm_open("default") returns EINVAL — audiod reports no device and
+# there is no sound at all (GF65: "The field ipc_gid must be a valid group
+# (create group audio)"). Create the group (GID 29, the Debian/Ubuntu
+# standard) in the image. Same block as build-m13-image.sh.
+mkdir -p "$STAGE/etc"
+if [ ! -f "$STAGE/etc/group" ]; then
+  printf 'root:x:0:\n' >"$STAGE/etc/group"
+fi
+if ! grep -q '^audio:' "$STAGE/etc/group"; then
+  printf 'audio:x:29:\n' >>"$STAGE/etc/group"
+fi
 
 cp "$BUILD_TMP/shell-dist/shell.hbc" "$STAGE/usr/share/sevyn/shell/shell.hbc"
 cp "$BUILD_TMP/shell-dist/lock.hbc" "$STAGE/usr/share/sevyn/shell/lock.hbc"
@@ -928,6 +978,18 @@ echo "M4 init: settle done @ $(cut -d" " -f1 /proc/uptime)s"
 ls -la /dev/input/ 2>/dev/null || echo "M4 init: no /dev/input (no input devices?)"
 # Status service first: the shell subscribes to it.
 /usr/local/bin/sevyn-statusd &
+# audiod (native audio service): owns /run/sevyn-audio.sock; the host
+# media adapter speaks its line protocol (MIXERVOLUME drives the
+# hardware Master — the one system volume). Starts after statusd so
+# the shell's boot sync (statusd volume -> hardware Master) can
+# reach it while the shell comes up. Started with NO redirect, so
+# its stderr lands on the console: the m9 check asserts audiod's
+# mixer lines in the serial log (the volume round-trip proof) — the
+# /data/logs redirect the M13 image uses would hide them from it.
+# The udev trigger + settle above already ran, so the HDA module
+# for the boot's intel-hda device is loaded before the probe.
+/usr/local/bin/sevyn-audiod &
+echo "audiod started @ $(cut -d" " -f1 /proc/uptime)s"
 # Tell statusd the link state (M5): `net announce` reads eth0's
 # operstate and SETs wifi on/off, so the shell's tray shows Wi-Fi
 # when the link is up. It runs AFTER statusd starts — the earlier

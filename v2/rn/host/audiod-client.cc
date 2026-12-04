@@ -118,6 +118,17 @@ std::string AudiodClient::setVolume(double volume) const {
   return roundtrip(std::string("VOLUME ") + buf);
 }
 
+std::string AudiodClient::setMixerVolume(double volume) const {
+  if (!std::isfinite(volume))
+    return errorJson("bad-argument",
+                     "Mixer volume requires a finite number 0..100.");
+  // Same amixer-style clamp as VOLUME: the daemon clamps and the
+  // reply reports the hardware Master level actually applied.
+  char buf[64];
+  snprintf(buf, sizeof(buf), "%.3f", volume);
+  return roundtrip(std::string("MIXERVOLUME ") + buf);
+}
+
 std::string AudiodClient::status() const { return roundtrip("STATUS"); }
 
 std::string AudiodClient::scan(const std::optional<std::string>& directory) const {

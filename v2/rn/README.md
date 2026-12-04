@@ -121,7 +121,7 @@ verify-code`, forked by the host with the code on a stdin pipe —
   `sevyn` CLI prompt, nothing more.
 - `Sevyn.audioPlay(path)` / `audioPause()` / `audioResume()` /
   `audioStop()` / `audioSeek(seconds)` / `audioVolume(volume)` /
-  `audioStatus()` / `audioScan(dir?)` — the RN audio module (port of
+  `audioMixerVolume(volume)` / `audioStatus()` / `audioScan(dir?)` — the RN audio module (port of
   PR #129): async audiod calls, off the JS thread (a dead daemon
   never blocks the UI). Each returns a `Promise<string>` resolving to
   ONE JSON line — the daemon's reply, or a synthesized

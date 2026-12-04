@@ -645,6 +645,7 @@ const Sevyn = {
     positionSec: 0,
     durationSec: 0,
     volume: 100,
+    mixerVolume: 100,
     track: null,
     calls: [],
   },
@@ -654,6 +655,7 @@ const Sevyn = {
     Sevyn._audio.positionSec = 0;
     Sevyn._audio.durationSec = 0;
     Sevyn._audio.volume = 100;
+    Sevyn._audio.mixerVolume = 100;
     Sevyn._audio.track = null;
     Sevyn._audio.calls.length = 0;
   },
@@ -667,6 +669,7 @@ const Sevyn = {
       positionSec: a.positionSec,
       durationSec: a.durationSec,
       volume: a.volume,
+      mixerVolume: a.mixerVolume,
       track: a.track,
     });
   },
@@ -741,6 +744,12 @@ const Sevyn = {
     const a = Sevyn._audio;
     a.calls.push("VOLUME " + volume);
     a.volume = Math.max(0, Math.min(100, Math.round(volume)));
+    return Promise.resolve(Sevyn._audioStatusLine());
+  },
+  audioMixerVolume(volume) {
+    const a = Sevyn._audio;
+    a.calls.push("MIXERVOLUME " + volume);
+    a.mixerVolume = Math.max(0, Math.min(100, Math.round(volume)));
     return Promise.resolve(Sevyn._audioStatusLine());
   },
   audioStatus() {

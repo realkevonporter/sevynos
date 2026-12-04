@@ -40,7 +40,13 @@ import {
   wallpaperVariantFor,
 } from "./wallpaper-variants";
 import { normalizeAccent } from "./icons";
-import { subscribeApps, getAppsSnapshot } from "../../rn/renderer/sevyn-renderer";
+import {
+  subscribeApps,
+  getAppsSnapshot,
+  subscribeStatus,
+  getStatusSnapshot,
+} from "../../rn/renderer/sevyn-renderer";
+import { SevynAudio } from "../../rn/renderer/sevyn-audio";
 import { tokens } from "../../rn/renderer/tokens";
 import type { ContextMenuEvent } from "../../rn/renderer/sevyn-renderer";
 import { ContextMenu } from "../../rn/renderer/context-menu";
@@ -146,6 +152,42 @@ export function Shell(): React.ReactElement {
       stopped = true;
       if (timer !== undefined) clearTimeout(timer);
     };
+  }, []);
+  // Boot volume sync (Fix 3): statusd is the single source of truth
+  // for the system volume, and the hardware Master is the level it
+  // names — push statusd's volume into the hardware Master once at
+  // boot, so the slider, the tray, and the speakers agree from the
+  // first frame. statusd defaults to 100 and audiod unmutes the
+  // hardware Master to 100, so on a fresh boot this is a no-op in
+  // effect; the sync is what keeps the invariant when the stored
+  // value ever differs (a persisted value, a restarted audiod).
+  // One-shot: later volume changes come from the Control Center
+  // slider, which already commits to hardware itself.
+  // The host's status subscriber fills the snapshot asynchronously,
+  // so if statusd hasn't answered yet at mount, sync on the first
+  // push that carries a volume, then stop listening. A failure is
+  // logged, never hidden — the slider keeps the statusd value.
+  const volumeSyncedRef = React.useRef(false);
+  React.useEffect(() => {
+    const push = (raw: string | undefined): boolean => {
+      if (volumeSyncedRef.current) return true;
+      const n = raw == null ? NaN : parseFloat(raw);
+      if (!Number.isFinite(n)) return false;
+      volumeSyncedRef.current = true;
+      const v = Math.max(0, Math.min(100, Math.round(n)));
+      void SevynAudio.setHardwareVolume(v).catch((e: { code?: string }) => {
+        Sevyn.log(
+          "shell: boot volume sync " + v + " failed (" + (e?.code ?? "unknown") + ")",
+        );
+      });
+      return true;
+    };
+    const snapshot = getStatusSnapshot() as { volume?: string };
+    if (push(snapshot.volume)) return;
+    const unsub = subscribeStatus(() => {
+      if (push((getStatusSnapshot() as { volume?: string }).volume)) unsub();
+    });
+    return unsub;
   }, []);
   const snap = React.useSyncExternalStore(subscribeApps, getAppsSnapshot);
   // appd's list is the source of truth; the built-in 12 are the

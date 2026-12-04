@@ -1606,6 +1606,21 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
              return client.setVolume(volume);
            });
          });
+  hostFn("audioMixerVolume", 1,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+                size_t count) {
+           if (count < 1 || !args[0].isNumber())
+             return makeAsyncPromise(rt, [] {
+               return AudiodClient::errorJson(
+                   "bad-argument",
+                   "Mixer volume requires a finite number 0..100.");
+             });
+           double volume = args[0].asNumber();
+           AudiodClient client = audiod_;
+           return makeAsyncPromise(rt, [client, volume] {
+             return client.setMixerVolume(volume);
+           });
+         });
   hostFn("audioStatus", 0,
          [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*,
                 size_t) {

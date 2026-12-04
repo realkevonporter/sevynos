@@ -151,7 +151,7 @@ struct value {
 static struct value values[] = {
     { "battery", "unknown" },
     { "wifi", "unknown" },
-    { "volume", "50" },
+    { "volume", "100" },
     { "ai.god_mode", "off" },
     { "ai.relay", "off" },
     { "ai.screen", "off" },

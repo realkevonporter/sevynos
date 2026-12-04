@@ -19,6 +19,9 @@ export interface AudiodStatus {
   currentPositionSec: number;
   durationSec: number;
   volume: number;
+  // The hardware Master level — the one system volume (100 when the
+  // daemon predates the MIXERVOLUME verb).
+  mixerVolume: number;
   track: AudiodTrack | null;
   available: boolean;
 }
@@ -37,6 +40,10 @@ export interface AudiodAdapter {
   stop(): Promise<AudiodStatus>;
   seek(seconds: number): Promise<AudiodStatus>;
   setVolume(volume: number): Promise<AudiodStatus>;
+  // The one system volume: the hardware Master level (MIXERVOLUME).
+  // Unlike setVolume (audiod's software level, Music only), this
+  // scales Chromium too.
+  setHardwareVolume(volume: number): Promise<AudiodStatus>;
   status(): Promise<AudiodStatus>;
   scan(directory?: string): Promise<AudiodTrack[]>;
   getOutputs(): Promise<AudiodOutput[]>;
