@@ -1,14 +1,14 @@
-// SevynOS v2 M10 — the comms apps: Messages, Video Calls, Voice Calls.
+// SevynOS v2 M10 — the comms apps: Messages and Calls.
 //
-// One bundle, three apps: the identity comes from Sevyn.appId at
+// One bundle, two apps: the identity comes from Sevyn.appId at
 // runtime (the same one-bundle-many-manifests pattern as the M3
 // template). The apps are thin UI over `sevyn comms` (commsd owns
 // the Matrix account, E2EE crypto, and call signaling). Names are
 // WORKING TITLES — Kevon picks the final names later.
 //
-//   messages    — the iMessage equivalent: rooms, threads, send.
-//   video-calls — the FaceTime equivalent: video calls.
-//   voice-calls — the FaceTime Audio equivalent: voice-only calls.
+//   messages — the iMessage equivalent: rooms, threads, send.
+//   calls    — the FaceTime equivalent: voice + video calls in one
+//              app, with a voice/video toggle (Kevon, 2026-12-04).
 //
 // The renderer is synchronous and the apps have no timers (the
 // established pattern): reads happen on mount and on explicit
@@ -164,6 +164,15 @@ const S = {
   } as const,
   ghostText: { color: "#111827", fontSize: 14, fontWeight: "600" } as const,
   danger: { backgroundColor: "#dc2626" } as const,
+  toggleRow: { flexDirection: "row", marginBottom: 10 } as const,
+  toggle: {
+    flex: 1,
+    borderRadius: 10,
+    padding: 12,
+    alignItems: "center",
+  } as const,
+  toggleOn: { backgroundColor: "#22c55e" } as const,
+  toggleOff: { backgroundColor: "#e5e7eb" } as const,
   error: { fontSize: 14, color: "#dc2626", marginTop: 8 } as const,
   note: { fontSize: 13, color: "#6b7280", marginTop: 12 } as const,
   bubbleMe: {
@@ -256,11 +265,12 @@ function LoginForm(props: {
 }
 
 export function Comms(): React.ReactElement {
-  const mode = Sevyn.appId; // messages | video-calls | voice-calls
-  const isCalls = mode === "video-calls" || mode === "voice-calls";
-  const wantVideo = mode === "video-calls";
-  const title =
-    mode === "messages" ? "Messages" : wantVideo ? "Video Calls" : "Voice Calls";
+  const mode = Sevyn.appId; // messages | calls
+  const isCalls = mode === "calls";
+  const title = mode === "messages" ? "Messages" : "Calls";
+  // Voice/video is a toggle inside the one Calls app (Kevon,
+  // 2026-12-04) — video is the default.
+  const [wantVideo, setWantVideo] = React.useState<boolean>(true);
   const [status, setStatus] = React.useState<Status | null>(() => {
     const st = readStatus();
     Sevyn.log("COMMS app=" + mode + " loggedIn=" + (st && st.loggedIn ? "yes" : "no"));
@@ -375,9 +385,7 @@ export function Comms(): React.ReactElement {
       <Text style={S.title}>{title}</Text>
       <Text style={S.sub}>
         {isCalls
-          ? wantVideo
-            ? "Video calls over Matrix — SevynOS to SevynOS."
-            : "Voice calls over Matrix — SevynOS to SevynOS."
+          ? "Calls over Matrix — SevynOS to SevynOS."
           : "Messages over Matrix — end-to-end encrypted."}
       </Text>
 
@@ -442,6 +450,28 @@ export function Comms(): React.ReactElement {
                 <View>
                   <Text style={S.section}>START A CALL</Text>
                   <View style={S.card}>
+                    <View style={S.toggleRow}>
+                      <Pressable
+                        style={[
+                          S.toggle,
+                          wantVideo ? S.toggleOn : S.toggleOff,
+                          { marginRight: 6 },
+                        ]}
+                        onPress={() => setWantVideo(true)}
+                      >
+                        <Text style={wantVideo ? S.buttonText : S.ghostText}>Video</Text>
+                      </Pressable>
+                      <Pressable
+                        style={[
+                          S.toggle,
+                          !wantVideo ? S.toggleOn : S.toggleOff,
+                          { marginLeft: 6 },
+                        ]}
+                        onPress={() => setWantVideo(false)}
+                      >
+                        <Text style={!wantVideo ? S.buttonText : S.ghostText}>Voice</Text>
+                      </Pressable>
+                    </View>
                     <TextInput
                       style={S.input}
                       placeholder="@friend:matrix.org or room ID"
