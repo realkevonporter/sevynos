@@ -17,8 +17,8 @@
 //      to nightly, verified the same way.
 //   5. Files: a directory + file are created from the Terminal
 //      (`files mkdir` / `files write`); the Files app is launched and
-//      lists the real /data directory; Tab to the new directory +
-//      Enter navigates into it and lists its one file.
+//      lists the real /data directory; clicking the new directory row
+//      navigates into it and lists its one file.
 //   6. Clean poweroff.
 //
 // Input is driven with QMP input-send-event (usb-tablet for absolute
@@ -1014,39 +1014,136 @@ async function main() {
     await click();
     await sleep(300);
   }
-  // Focus order: [—, ▢, X, Cut, Copy, Paste, Delete, Internal Drive,
-  // data, .., lost+found, m4-files-test, slot-state.json, slots,
-  // update-config.json] — /data always carries lost+found (ext4) and
-  // slots/, both directories, and the volumes verb reports the root
-  // mount plus the /dev/vda data disk, so the Devices sidebar has two
-  // rows. m4-files-test is the twelfth Tab from no-focus (files are
-  // pressable now, so the two .json files enter the order after it).
-  await key("tab");
-  await key("tab");
-  await key("tab");
-  await key("tab");
-  await key("tab");
-  await key("tab");
-  await key("tab");
-  await key("tab");
-  await key("tab");
-  await key("tab");
-  await key("tab");
-  await key("tab");
-  {
+  // Navigate by pointer, not by Tab. The old probe counted Tabs from
+  // an assumed no-focus position, but its only focus reset — clicking
+  // the header title — lands on a non-focusable node (nodeId -1) and
+  // never resets focus, so Tabs drifted through the chrome and
+  // eventually Entered the X button, closing Files (m4 job
+  // 142057787794). Pointer clicks do not depend on keyboard focus.
+  // List geometry (Files.tsx: LIST_TOP + LIST_PAD_TOP, ROW_HEIGHT
+  // 36, the ".." row takes the first row slot): the ".." row centre
+  // is header.bottom + 95 and entry `entry`'s centre is one row
+  // below it per entry — header.bottom + 131 + 36 * entry. The ".."
+  // click at (260, 134) in job 142057787794 and the icon-tile bands
+  // in m4-shot-files.ppm confirm the 36px pitch. A fresh screenshot
+  // is taken before every geometry-dependent click: the saved frame
+  // and the live frame disagreed once (stale QMP screendump), so no
+  // header from an earlier shot is ever reused. First click selects
+  // the row, second opens it (tap-to-select, tap-again-to-open —
+  // pressEntry's model); `FILES listed /data/<name> (...)` says
+  // which directory opened. A file row never navigates, so a short
+  // probe timeout means "file, move on". A wrong directory is left
+  // via the ".." row, clicked by geometry from a fresh shot. One
+  // re-click covers a single lost press (the m2 lost-press family);
+  // the probe is bounded: /data is a handful of entries.
+  const MAX_ENTRIES = 16;
+  let navigated = null;
+  let tried = 0;
+  let wrongCount = null;
+  let probeError = null;
+  for (
+    let entry = 0;
+    entry < MAX_ENTRIES && !navigated && !wrongCount && !probeError;
+    entry++
+  ) {
+    // Fresh frame for this row: fail fast if the Files window is
+    // gone instead of clicking the desktop for 13 more iterations.
+    const shotEntry = await shot(b.qmp, join(OUT, "m4-shot-files.ppm"));
+    const entryHeader = findWindowHeader(shotEntry, 59, 130, 246);
+    if (!entryHeader) {
+      probeError = "Files window closed during probe";
+      break;
+    }
+    tried++;
+    const rowY = entryHeader.bottom + 131 + 36 * entry;
     const before = logLines(b.logPath).length;
-    // First Enter selects the directory; the second opens it
+    // First click selects the row; the second opens it
     // (tap-to-select, tap-again-to-open — the #122 port's model).
-    await key("ret");
-    await key("ret");
-    const hit = await waitForLog(
+    await moveTo(entryHeader.left + 260, rowY, shotEntry.width, shotEntry.height);
+    await sleep(300);
+    await click();
+    await sleep(300);
+    await click();
+    await sleep(300);
+    let hit = await waitForLog(
       b.logPath,
-      /FILES listed \/data\/m4-files-test \(1\)/,
-      15000,
+      /FILES listed \/data\/([^ ]+) \((\d+)\)/,
+      8000,
       before,
     );
-    check("files: navigates into m4-files-test (1 entry)", !!hit, hit || "");
+    if (!hit) {
+      // No navigation: either a file row, or one press was lost.
+      // One re-click from a fresh shot tells them apart — a lost
+      // press opens the directory on the re-click, a file row never
+      // navigates.
+      const shotRetry = await shot(b.qmp, join(OUT, "m4-shot-files.ppm"));
+      const retryHeader = findWindowHeader(shotRetry, 59, 130, 246);
+      if (!retryHeader) {
+        probeError = "Files window closed during probe";
+        break;
+      }
+      await moveTo(
+        retryHeader.left + 260,
+        retryHeader.bottom + 131 + 36 * entry,
+        shotRetry.width,
+        shotRetry.height,
+      );
+      await sleep(300);
+      await click();
+      await sleep(300);
+      hit = await waitForLog(
+        b.logPath,
+        /FILES listed \/data\/([^ ]+) \((\d+)\)/,
+        8000,
+        before,
+      );
+    }
+    if (!hit) continue;
+    const [, name, count] = /FILES listed \/data\/([^ ]+) \((\d+)\)/.exec(hit);
+    if (name === "m4-files-test" && count === "1") {
+      navigated = hit;
+      break;
+    }
+    if (name === "m4-files-test") {
+      wrongCount = hit;
+      break;
+    }
+    // Wrong directory — go back up via the ".." row (first list row),
+    // clicked by geometry from a fresh shot, with one re-click for a
+    // lost press.
+    let back = null;
+    for (let upTry = 0; upTry < 2 && !back && !probeError; upTry++) {
+      const shotUp = await shot(b.qmp, join(OUT, "m4-shot-files-up.ppm"));
+      const upHeader = findWindowHeader(shotUp, 59, 130, 246);
+      if (!upHeader) {
+        probeError = "Files window closed during probe";
+        break;
+      }
+      const beforeUp = logLines(b.logPath).length;
+      await moveTo(
+        upHeader.left + 260,
+        upHeader.bottom + 95,
+        shotUp.width,
+        shotUp.height,
+      );
+      await sleep(300);
+      await click();
+      await sleep(300);
+      back = await waitForLog(b.logPath, /FILES listed \/data \(\d+\)/, 10000, beforeUp);
+    }
+    if (!back && !probeError) {
+      probeError = `could not return to /data from ${name}`;
+      break;
+    }
   }
+  check(
+    "files: navigates into m4-files-test (1 entry)",
+    !!navigated,
+    navigated ||
+      wrongCount ||
+      probeError ||
+      `probed ${tried} entr${tried === 1 ? "y" : "ies"} without opening m4-files-test`,
+  );
   {
     const closed = await appdCmd(b, "CLOSE files", /APPD CLOSE OK files/);
     check("files: CLOSE accepted", !!closed, closed || "");
