@@ -114,12 +114,13 @@ export function startFileDrag(paths: string[]): boolean;
 // audit #19). Same return contract as startFileDrag.
 export function startTextDrag(text: string): boolean;
 // Context-menu key handler (gap unit 9, audit #12). The open
-// ContextMenu (./context-menu.js) registers a handler that owns the
+// Control Center panel registers a handler that owns the
 // navigation keys while it is mounted; handleKey offers each pressed
 // key to it before the TextInput / focus keys. The handler receives
 // the raw key event ({key: <linux keycode>, pressed: bool, ...}) and
 // returns true when it consumed the key. Pass null (or a
-// non-function) to unregister.
+// non-function) to unregister. (Genesis menus own their own keys
+// since M6 — this slot is the Control Center's only.)
 export interface ContextMenuKeyEvent {
   key: number;
   pressed: boolean;

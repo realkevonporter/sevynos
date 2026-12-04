@@ -20,16 +20,17 @@
 //     act on the selection yet; the marquee is the primitive the
 //     later desktop units consume.
 //   - right-click on empty desktop space opens a context menu
-//     (gap unit 11, audit #14) with "New folder" / "New text file"
-//     — those actions used to be always-visible buttons at the top
-//     of the desktop (left 24/164, top 22) and moved into the menu
-//     here, per Kevon's direction (2026-11-26): create actions
-//     belong in the right-click popup, not on the surface. Both
-//     create through the existing `sevyn files mkdir` /
-//     `sevyn files write` verbs, with a numbered suffix when the
-//     name is taken. A right-click on a desktop icon does nothing
-//     yet (no icon actions exist — Open/Rename/Trash are later
-//     gap units) and never fires the icon's tap.
+//     (M6: a Genesis-drawn menu via Sevyn.openMenu) with
+//     "New folder" / "New text file" — those actions used to be
+//     always-visible buttons at the top of the desktop (left
+//     24/164, top 22) and moved into the menu here, per Kevon's
+//     direction (2026-11-26): create actions belong in the
+//     right-click popup, not on the surface. Both create through
+//     the existing `sevyn files mkdir` / `sevyn files write`
+//     verbs, with a numbered suffix when the name is taken. A
+//     right-click on a desktop icon does nothing yet (no icon
+//     actions exist — Open/Rename/Trash are later gap units) and
+//     never fires the icon's tap.
 //   - the listing is re-read on every shell render (app LAUNCHED /
 //     STOPPED events re-render the shell), so a change made from
 //     Files shows up the next time the shell re-renders — there is
@@ -59,7 +60,7 @@
 
 import * as React from "react";
 import { View, Text, Pressable, Image } from "./host";
-import { ContextMenu } from "../../rn/renderer/context-menu";
+import { openContextMenu } from "./context-menu";
 import { tokens } from "../../rn/renderer/tokens";
 import type {
   ContextMenuEvent,
@@ -326,8 +327,10 @@ export function DesktopIcons(props: DesktopIconsProps): React.ReactElement {
   // Re-render trigger only: the listing is read fresh on every
   // render, so bumping this after a create re-lists immediately.
   const [, setRefresh] = React.useState(0);
-  // Right-click menu anchor (gap unit 11): null when closed.
-  const [menu, setMenu] = React.useState<{ x: number; y: number } | null>(null);
+  // Right-click menu (M6): a Genesis menu is open, so the icon
+  // drag stays off until it settles (pick or dismiss — the
+  // context-menu module calls the onSettled below on both paths).
+  const [menuOpen, setMenuOpen] = React.useState(false);
   // .sevyn double-click install (Option B): the verified bundle
   // awaiting the user's Install/Cancel — null when no dialog is open.
   const [installDialog, setInstallDialog] = React.useState<{
@@ -372,7 +375,7 @@ export function DesktopIcons(props: DesktopIconsProps): React.ReactElement {
   // starts while the context menu is open. Single icon only (v1):
   // a pressed icon in a multi-selection moves alone — see NOTES.
   const reorder = useReorderDrag({
-    canDrag: () => menu === null,
+    canDrag: () => !menuOpen,
     insertionIndexAt: (x, y) => {
       const desktopY = y - DESKTOP_TOP;
       if (desktopY < 0) return null;
@@ -574,9 +577,28 @@ export function DesktopIcons(props: DesktopIconsProps): React.ReactElement {
       // does nothing, never launching Files, and a left-press on an
       // icon hits the icon's own onPress, never starting a marquee.
       onPress={marquee.begin}
-      onContextMenu={(ev: ContextMenuEvent) =>
-        setMenu({ x: ev.nativeEvent.x, y: ev.nativeEvent.y })
-      }
+      // Right-click on empty desktop space (M6): the menu is
+      // Genesis-drawn — openMenu with inline items, the pick
+      // routed back through Shell's onMenuPick (the context-menu
+      // module's pending slot). The desktop offers only the two
+      // create actions today — nothing is invented here.
+      onContextMenu={(ev: ContextMenuEvent) => {
+        const ok = openContextMenu(
+          "desktop",
+          ev.nativeEvent.x,
+          ev.nativeEvent.y,
+          [
+            { id: "new-folder", label: "New folder" },
+            { id: "new-text-file", label: "New text file" },
+          ],
+          (item) => {
+            if (item === "new-folder") newFolder();
+            else if (item === "new-text-file") newTextFile();
+          },
+          () => setMenuOpen(false),
+        );
+        if (ok) setMenuOpen(true);
+      }}
       style={{
         position: "absolute",
         left: 0,
@@ -637,7 +659,8 @@ export function DesktopIcons(props: DesktopIconsProps): React.ReactElement {
           coords. It is present only mid-drag, when all pointer
           handling is host-level (motion/release never hit-test), so
           it cannot swallow a press. Drawn above the icons, below
-          the context menu. */}
+          the Genesis menu (the compositor draws menus above
+          everything). */}
       {band ? (
         <View
           style={{
@@ -652,7 +675,7 @@ export function DesktopIcons(props: DesktopIconsProps): React.ReactElement {
       ) : null}
       {/* The drop hover (gap unit 15): the whole desktop surface
           lights while a file drag hovers it. Above the icons, below
-          the context menu; pointer-transparent in effect — a View
+          the Genesis menu; pointer-transparent in effect — a View
           with no handlers never wins a hit-test. */}
       {dropHover ? (
         <View
@@ -704,20 +727,11 @@ export function DesktopIcons(props: DesktopIconsProps): React.ReactElement {
             );
           })()
         : null}
-      {/* Context menu (gap unit 11): last child so it draws and
-          hit-tests above everything else. The desktop offers only
-          the two create actions today — nothing is invented here. */}
-      {menu ? (
-        <ContextMenu
-          x={menu.x}
-          y={menu.y}
-          items={[
-            { id: "new-folder", label: "New folder", onSelect: newFolder },
-            { id: "new-text-file", label: "New text file", onSelect: newTextFile },
-          ]}
-          onDismiss={() => setMenu(null)}
-        />
-      ) : null}
+      {/* The desktop's context menu is Genesis-drawn (M6) — no
+          shell popup is rendered here. The two create actions
+          open through Sevyn.openMenu (above); the pick runs
+          newFolder / newTextFile through the context-menu
+          module's pending slot. */}
       {/* .sevyn install confirm (Option B): the same dialog as
           Files — alert tokens, Cancel leading / Install trailing.
           The buttons exist only while it is open, so they never

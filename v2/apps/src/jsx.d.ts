@@ -40,7 +40,7 @@ declare global {
 
   // Menus (M4, Genesis menu program, design §2 + §6). The wire
   // model: one top-level menu per `menu-set` op. The JS side keeps
-  // the ContextMenuItem shape (plus `shortcut` / `checked` /
+  // the SevynMenuItem shape below (plus `shortcut` / `checked` /
   // `submenu`); the host translates it to the bridge JSON and the
   // pick dispatches by `id` — the JS that owns the menu maps the
   // id to its action. No `onSelect` here: Genesis reports the pick,

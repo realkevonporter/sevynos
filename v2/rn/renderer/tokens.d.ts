@@ -1,7 +1,7 @@
 // Type declarations for the design tokens (polish surface (a)).
 // The implementation is plain JS (./tokens.js); TSX consumers
 // (apps, shell) import from here — the same JS + .d.ts split as
-// context-menu.js / sevyn-renderer.js. Values are pinned to
+// sevyn-renderer.js. Values are pinned to
 // layout-manifest/tokens.json by test/tokens-test.js.
 
 export interface ModePair {

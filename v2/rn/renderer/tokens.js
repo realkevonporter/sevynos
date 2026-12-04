@@ -7,7 +7,7 @@
 // every value below to the manifest, so the two can never drift.
 //
 // Form: plain CommonJS, like the rest of this directory
-// (sevyn-renderer.js, context-menu.js). The mechanics force it:
+// (sevyn-renderer.js). The mechanics force it:
 //   - The renderer tests run under plain node
 //     (node test/renderer-test.js, require("../sevyn-renderer")) —
 //     a .ts source cannot be required there.
@@ -19,14 +19,14 @@
 //     (see v2/apps/build-app.mjs, v2/shell/build-shell.mjs), which
 //     bundle a CJS require("./tokens") with no change.
 // TS consumers import the shape from ./tokens.d.ts, the same
-// JS + .d.ts split context-menu.js / sevyn-renderer.js already use.
+// JS + .d.ts split sevyn-renderer.js already uses.
 //
 // The object is deep-frozen: one source, read-only, shared by the
 // renderer, the apps, and the shell. Later polish surfaces migrate
 // their own files' literals to reads from here; this PR wires only
-// the shared renderer layer itself (context-menu.js, sevyn-renderer.js)
+// the shared renderer layer itself (sevyn-renderer.js)
 // and changes NO values — where the manifest's value differs from
-// today's code (e.g. menu rowHeight 28 vs the current 32), the
+// today's code (e.g. menu rowHeight 28 vs the old popup's 32), the
 // literal stays until that surface's PR changes it.
 //
 //   const { tokens } = require("./tokens");

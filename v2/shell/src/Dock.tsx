@@ -14,12 +14,12 @@
 //   - no magnification: tiles stay flat at their resting size, even
 //     under the pointer — the hover grow effect was removed;
 //   - a white dot under each running app;
-//   - right-clicking a tile opens a context menu for that app (gap
-//     unit 12, audit #15): the menu itself lives in Shell.tsx — the
-//     dock only forwards the tile's onContextMenu event, because
-//     the menu must render as a last child of the shell's root view
-//     to draw (and hit-test) above everything else. A right-click
-//     never fires the tile's onPress, so it never launches.
+//   - right-clicking a tile opens a context menu for that app (M6:
+//     a Genesis-drawn menu): the menu itself lives in Shell.tsx —
+//     the dock only forwards the tile's onContextMenu event,
+//     because Genesis opens the menu from the shell's openMenu
+//     call. A right-click never fires the tile's onPress, so it
+//     never launches.
 //   - icons come from /usr/share/sevyn/shell/icons/<id>.png (the icons
 //     PR's contract), stacked over the monogram tile — a missing file
 //     draws nothing, so the monogram shows. The icon PNGs carry their

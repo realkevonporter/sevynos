@@ -368,13 +368,14 @@ const desktopNames = (ops) =>
     return names.length > 0 ? names[0].text : "?";
   });
 
-// Desktop right-click (gap unit 11, audit #14): drive a right-button
-// press (0x111) at a presented rect, and read the menu back from the
-// presented ops. The menu panel is the 220-wide #1F2937 rect
-// (tokens.color.dark.surface, canonical case — polish surface (a)); its
-// item rows are the smallest hit rects under their labels (the
-// full-surface click-away overlay is larger, so "smallest" picks the
-// row, not the overlay).
+// Desktop right-click (M6: Genesis-drawn menus): drive a
+// right-button press (0x111) at a presented rect, and read the
+// menu back from the mock's recorded openMenu call — the menu
+// itself is Genesis-drawn, so no panel is presented here (the
+// 220-wide #1F2937 rect below is the negative assertion: nothing
+// shell-drawn). A pick is fired through the mock's menuPick
+// handler (as the real host would on a bridge menu-picked event),
+// a dismiss through menuDismiss.
 // The desktop surface is the plain View behind the icons — its
 // transparent hit rect spans the surface width (1024). The mock
 // lays the main area out at height 0 (its flex quirk — see the
@@ -405,6 +406,25 @@ const rightClickRect = (rect, x, y) => {
 };
 const findMenuPanel = (ops) =>
   ops.find((o) => o.type === "rect" && o.color === "#1F2937" && o.w === 220);
+// The last Genesis menu open (the mock records every openMenu
+// call): {items, x, y} for an inline context menu, {menu, x, y}
+// for a registered menu (the system menu, M5).
+const lastOpenMenuCall = () => Sevyn._openMenuCalls[Sevyn._openMenuCalls.length - 1];
+// Fire a Genesis menu-picked / menu-dismissed event for an inline
+// context menu, as the real host would on a bridge event. The
+// caller awaits tick() after a pick whose action re-renders.
+const fireMenuPick = (item) => Sevyn._handlers.menuPick({ menu: "inline", item });
+const fireMenuDismiss = () => Sevyn._handlers.menuDismiss({ menu: "inline" });
+// A synchronous flush after a direct menuPick/menuDismiss fire:
+// those handlers are shell-registered (not the renderer's own), so
+// their React work only flushes on the next tick — an Esc key event
+// goes through the renderer's own handleKey, which flushes +
+// presents synchronously. Esc is a no-op here: no shell menu owns
+// keys any more (Genesis owns menu keys), and it only clears the
+// focus ring.
+const flushSync = () => {
+  Sevyn._handlers.key({ key: 1, pressed: true });
+};
 // Control Center (surface (i)): the panel is the 320-wide rect
 // in the top-bar glass edge colour (tokens.topbar.glass.edge:
 // #ffffff14 dark, #00000014 light) — the width alone also matches
@@ -504,20 +524,6 @@ const volumeTrack = (ops) => {
     rowY: track.y + track.h / 2,
   };
 };
-const menuTexts = (ops) => {
-  const panel = findMenuPanel(ops);
-  assert.ok(panel, "menu panel presented");
-  return ops
-    .filter(
-      (o) =>
-        o.type === "text" &&
-        o.x >= panel.x &&
-        o.x < panel.x + panel.w &&
-        o.y >= panel.y &&
-        o.y < panel.y + panel.h,
-    )
-    .map((o) => o.text);
-};
 const smallestRectAt = (ops, x, y) => {
   let best = null;
   for (const o of ops) {
@@ -527,24 +533,6 @@ const smallestRectAt = (ops, x, y) => {
   }
   assert.ok(best, `hit rect at (${x},${y}) found`);
   return best;
-};
-const tapMenuItem = (label) => {
-  const ops = lastPresent().ops;
-  const panel = findMenuPanel(ops);
-  assert.ok(panel, "menu panel presented");
-  const text = ops.find(
-    (o) =>
-      o.type === "text" &&
-      o.text === label &&
-      o.x >= panel.x &&
-      o.x < panel.x + panel.w &&
-      o.y >= panel.y &&
-      o.y < panel.y + panel.h,
-  );
-  assert.ok(text, `menu item ${JSON.stringify(label)} found`);
-  const cx = text.x + text.w / 2;
-  const cy = text.y + text.h / 2;
-  tap(smallestRectAt(lastPresent().ops, cx, cy));
 };
 
 vm.runInThisContext(bundle, { filename: "shell.js" });
@@ -874,25 +862,57 @@ check("desktop icons: tapping one launches Files", () => {
   Sevyn._handlers.appEvent("EVENT LAUNCHED files");
 });
 
-check("desktop right-click: empty space opens the menu; Esc dismisses", () => {
-  const last = lastPresent();
-  // (500, 300) is empty desktop: clear of the icons (top 22..114)
-  // and of the dock band at the bottom.
-  rightClickRect(desktopSurfaceRect(last.ops), 500, 300);
-  const after = lastPresent();
-  assert.deepEqual(
-    menuTexts(after.ops),
-    ["New folder", "New text file"],
-    "menu offers the two moved create actions",
-  );
-  Sevyn._handlers.key({ key: 1, pressed: true }); // Esc
-  assert.equal(findMenuPanel(lastPresent().ops), undefined, "menu dismissed by Esc");
-});
+check(
+  "desktop right-click: empty space opens the Genesis menu; dismiss clears it",
+  () => {
+    const last = lastPresent();
+    // (500, 300) is empty desktop: clear of the icons (top 22..114)
+    // and of the dock band at the bottom.
+    rightClickRect(desktopSurfaceRect(last.ops), 500, 300);
+    assert.deepEqual(
+      lastOpenMenuCall(),
+      {
+        items: [
+          { id: "new-folder", label: "New folder" },
+          { id: "new-text-file", label: "New text file" },
+        ],
+        x: 500,
+        y: 300,
+      },
+      "openMenu with the two create actions at the pointer",
+    );
+    assert.ok(
+      Sevyn._logs.some((l) => l === "MENU open desktop ok"),
+      "open attempt logged",
+    );
+    assert.equal(
+      findMenuPanel(lastPresent().ops),
+      undefined,
+      "no shell-drawn panel — the menu is Genesis-drawn",
+    );
+    // A dismiss clears the pending dispatch: a later pick for the
+    // dead menu runs nothing (Genesis owns Esc / click-away now,
+    // so the dismiss itself arrives as a menuDismissed event).
+    const mkdirBefore = Sevyn._logs.filter((l) =>
+      l.startsWith('EXEC sevyn files mkdir "'),
+    ).length;
+    fireMenuDismiss();
+    flushSync();
+    fireMenuPick("new-folder");
+    flushSync();
+    assert.equal(
+      Sevyn._logs.filter((l) => l.startsWith('EXEC sevyn files mkdir "')).length,
+      mkdirBefore,
+      "stale pick after dismiss runs nothing",
+    );
+  },
+);
 
-check("desktop right-click: New folder in the menu runs sevyn files mkdir", () => {
+check("desktop right-click: New folder pick runs sevyn files mkdir", () => {
   const last = lastPresent();
   rightClickRect(desktopSurfaceRect(last.ops), 500, 300);
-  tapMenuItem("New folder");
+  fireMenuPick("new-folder");
+  flushSync();
   assert.ok(
     Sevyn._logs.some((l) => l === 'EXEC sevyn files mkdir "/data/Desktop/New folder"'),
     "mkdir run, logs=" + JSON.stringify(Sevyn._logs),
@@ -900,7 +920,7 @@ check("desktop right-click: New folder in the menu runs sevyn files mkdir", () =
   assert.equal(
     findMenuPanel(lastPresent().ops),
     undefined,
-    "menu dismissed after selection",
+    "no shell-drawn panel after the pick",
   );
   // The create re-renders (and re-lists) the desktop.
   assert.ok(
@@ -909,10 +929,11 @@ check("desktop right-click: New folder in the menu runs sevyn files mkdir", () =
   );
 });
 
-check("desktop right-click: New text file in the menu runs sevyn files write", () => {
+check("desktop right-click: New text file pick runs sevyn files write", () => {
   const last = lastPresent();
   rightClickRect(desktopSurfaceRect(last.ops), 500, 300);
-  tapMenuItem("New text file");
+  fireMenuPick("new-text-file");
+  flushSync();
   assert.ok(
     Sevyn._logs.some(
       (l) => l === 'EXEC sevyn files write "/data/Desktop/New text file.txt" ""',
@@ -922,7 +943,7 @@ check("desktop right-click: New text file in the menu runs sevyn files write", (
   assert.equal(
     findMenuPanel(lastPresent().ops),
     undefined,
-    "menu dismissed after selection",
+    "no shell-drawn panel after the pick",
   );
 });
 
@@ -933,11 +954,12 @@ check(
     const items = desktopItems(last.ops);
     assert.equal(items.length, 2, "2 desktop icons");
     const before = Sevyn._logs.filter((l) => l === "LAUNCH files").length;
+    const opensBefore = Sevyn._openMenuCalls.length;
     const photos = items[0];
     rightClickRect(photos, photos.x + 2, photos.y + 2);
     assert.equal(
-      findMenuPanel(lastPresent().ops),
-      undefined,
+      Sevyn._openMenuCalls.length,
+      opensBefore,
       "no menu from an icon right-click",
     );
     assert.equal(
@@ -947,31 +969,6 @@ check(
     );
   },
 );
-
-check("desktop right-click: click-away dismisses the menu", () => {
-  const last = lastPresent();
-  rightClickRect(desktopSurfaceRect(last.ops), 500, 300);
-  assert.ok(findMenuPanel(lastPresent().ops), "menu open");
-  // The click-away overlay is the full-surface transparent
-  // Pressable (1024x768); the desktop surface rect is 1024x0 in
-  // the mock, so the height is what tells them apart.
-  const overlay = lastPresent().ops.find(
-    (o) =>
-      o.type === "rect" &&
-      o.color === "#00000000" &&
-      o.nodeId != null &&
-      o.nodeId >= 0 &&
-      o.w === 1024 &&
-      o.h === 768,
-  );
-  assert.ok(overlay, "click-away overlay presented");
-  tap(overlay);
-  assert.equal(
-    findMenuPanel(lastPresent().ops),
-    undefined,
-    "menu dismissed by click-away",
-  );
-});
 
 // Desktop marquee select (gap unit 14, audit #23): drag a rectangle
 // over empty desktop space to multi-select the icons it touches.
@@ -1135,7 +1132,7 @@ check(
 );
 
 check(
-  "dock right-click: a tile right-click opens the menu and launches nothing by itself",
+  "dock right-click: a tile right-click opens the Genesis menu and launches nothing by itself",
   () => {
     const last = lastPresent();
     // Files is running (multi-instance) at this point: LAUNCHED in
@@ -1143,24 +1140,43 @@ check(
     const filesTile = tiles(last.ops)[0];
     const before = Sevyn._logs.filter((l) => l === "LAUNCH files").length;
     rightClickRect(filesTile, filesTile.x + 2, filesTile.y + 2);
-    const after = lastPresent();
     assert.deepEqual(
-      menuTexts(after.ops),
-      ["Show Files", "Open New Window", "Close"],
+      lastOpenMenuCall(),
+      {
+        items: [
+          { id: "show", label: "Show Files" },
+          { id: "new-window", label: "Open New Window" },
+          { id: "close", label: "Close" },
+        ],
+        x: filesTile.x + 2,
+        y: filesTile.y + 2,
+      },
       "running multi-instance tile offers Show + Open New Window + Close",
+    );
+    assert.ok(
+      Sevyn._logs.some((l) => l === "MENU open dock ok"),
+      "open attempt logged",
     );
     assert.equal(
       Sevyn._logs.filter((l) => l === "LAUNCH files").length,
       before,
       "no launch from the right-click itself",
     );
-    const texts = after.ops.filter((o) => o.type === "text").map((o) => o.text);
+    const texts = lastPresent()
+      .ops.filter((o) => o.type === "text")
+      .map((o) => o.text);
     assert.ok(
       !texts.some((t) => t.includes("Starting Files")),
       "no Starting… from the right-click itself",
     );
-    Sevyn._handlers.key({ key: 1, pressed: true }); // Esc
-    assert.equal(findMenuPanel(lastPresent().ops), undefined, "menu dismissed by Esc");
+    assert.equal(
+      findMenuPanel(lastPresent().ops),
+      undefined,
+      "no shell-drawn panel — the menu is Genesis-drawn",
+    );
+    // Leave no menu pending for the next check.
+    fireMenuDismiss();
+    flushSync();
   },
 );
 
@@ -1169,7 +1185,8 @@ check("dock right-click: Show focuses a running multi-instance app", () => {
   const filesTile = tiles(last.ops)[0];
   const launchesBefore = Sevyn._logs.filter((l) => l === "LAUNCH files").length;
   rightClickRect(filesTile, filesTile.x + 2, filesTile.y + 2);
-  tapMenuItem("Show Files");
+  fireMenuPick("show");
+  flushSync();
   assert.ok(
     Sevyn._logs.some((l) => l === "FOCUS files"),
     "FOCUS files logged, logs=" + JSON.stringify(Sevyn._logs),
@@ -1182,7 +1199,7 @@ check("dock right-click: Show focuses a running multi-instance app", () => {
   assert.equal(
     findMenuPanel(lastPresent().ops),
     undefined,
-    "menu dismissed after selection",
+    "no shell-drawn panel after the pick",
   );
 });
 
@@ -1191,7 +1208,8 @@ check("dock right-click: Open New Window launches another instance", () => {
   const filesTile = tiles(last.ops)[0];
   const before = Sevyn._logs.filter((l) => l === "LAUNCH files").length;
   rightClickRect(filesTile, filesTile.x + 2, filesTile.y + 2);
-  tapMenuItem("Open New Window");
+  fireMenuPick("new-window");
+  flushSync();
   assert.equal(
     Sevyn._logs.filter((l) => l === "LAUNCH files").length,
     before + 1,
@@ -1200,7 +1218,7 @@ check("dock right-click: Open New Window launches another instance", () => {
   assert.equal(
     findMenuPanel(lastPresent().ops),
     undefined,
-    "menu dismissed after selection",
+    "no shell-drawn panel after the pick",
   );
   // Clear the launch again so later checks start clean.
   Sevyn._handlers.appEvent("EVENT LAUNCHED files");
@@ -1215,11 +1233,16 @@ check(
     const musicTile = tiles(last.ops)[4];
     rightClickRect(musicTile, musicTile.x + 2, musicTile.y + 2);
     assert.deepEqual(
-      menuTexts(lastPresent().ops),
-      ["Open Music"],
+      lastOpenMenuCall(),
+      {
+        items: [{ id: "open", label: "Open Music" }],
+        x: musicTile.x + 2,
+        y: musicTile.y + 2,
+      },
       "not-running tile offers Open only",
     );
-    tapMenuItem("Open Music");
+    fireMenuPick("open");
+    flushSync();
     assert.ok(
       Sevyn._logs.some((l) => l === "LAUNCH music"),
       "LAUNCH music logged, logs=" + JSON.stringify(Sevyn._logs),
@@ -1230,7 +1253,7 @@ check(
       texts.some((t) => t.includes("Starting Music")),
       "Starting… state shown",
     );
-    assert.equal(findMenuPanel(after.ops), undefined, "menu dismissed after selection");
+    assert.equal(findMenuPanel(after.ops), undefined, "no shell-drawn panel");
     Sevyn._handlers.appEvent("EVENT LAUNCHED music");
   },
 );
@@ -1250,11 +1273,19 @@ check("dock right-click: a running single-instance tile offers Show only", () =>
   const tile = tiles(lastPresent().ops)[3];
   rightClickRect(tile, tile.x + 2, tile.y + 2);
   assert.deepEqual(
-    menuTexts(lastPresent().ops),
-    ["Show Settings", "Close"],
+    lastOpenMenuCall(),
+    {
+      items: [
+        { id: "show", label: "Show Settings" },
+        { id: "close", label: "Close" },
+      ],
+      x: tile.x + 2,
+      y: tile.y + 2,
+    },
     "running single-instance tile offers Show + Close",
   );
-  tapMenuItem("Show Settings");
+  fireMenuPick("show");
+  flushSync();
   assert.ok(
     Sevyn._logs.some((l) => l === "FOCUS settings"),
     "FOCUS settings logged, logs=" + JSON.stringify(Sevyn._logs),
@@ -1267,7 +1298,7 @@ check("dock right-click: a running single-instance tile offers Show only", () =>
   assert.equal(
     findMenuPanel(lastPresent().ops),
     undefined,
-    "menu dismissed after selection",
+    "no shell-drawn panel after the pick",
   );
 });
 
@@ -1278,11 +1309,20 @@ check("dock right-click: Close stops a running app", () => {
   const dotsBefore = runningDots(last.ops).length;
   rightClickRect(filesTile, filesTile.x + 2, filesTile.y + 2);
   assert.deepEqual(
-    menuTexts(lastPresent().ops),
-    ["Show Files", "Open New Window", "Close"],
+    lastOpenMenuCall(),
+    {
+      items: [
+        { id: "show", label: "Show Files" },
+        { id: "new-window", label: "Open New Window" },
+        { id: "close", label: "Close" },
+      ],
+      x: filesTile.x + 2,
+      y: filesTile.y + 2,
+    },
     "running multi-instance tile offers Show + Open New Window + Close",
   );
-  tapMenuItem("Close");
+  fireMenuPick("close");
+  flushSync();
   assert.ok(
     Sevyn._logs.some((l) => l === "EXEC sevyn app close files"),
     "Close runs the verb, logs=" + JSON.stringify(Sevyn._logs),
@@ -1290,7 +1330,7 @@ check("dock right-click: Close stops a running app", () => {
   assert.equal(
     findMenuPanel(lastPresent().ops),
     undefined,
-    "menu dismissed after selection",
+    "no shell-drawn panel after the pick",
   );
   // The app stops when appd processes the close: the shell learns
   // via the STOPPED event and the running dot clears (the STOPPED
@@ -1303,30 +1343,6 @@ check("dock right-click: Close stops a running app", () => {
   );
   // Restore Files running so later checks start clean.
   Sevyn._handlers.appEvent("EVENT LAUNCHED files");
-});
-
-check("dock right-click: click-away dismisses the menu", () => {
-  const last = lastPresent();
-  // Music is running (single-instance) now, so its menu is Show + Close.
-  const musicTile = tiles(last.ops)[4];
-  rightClickRect(musicTile, musicTile.x + 2, musicTile.y + 2);
-  assert.ok(findMenuPanel(lastPresent().ops), "menu open");
-  const overlay = lastPresent().ops.find(
-    (o) =>
-      o.type === "rect" &&
-      o.color === "#00000000" &&
-      o.nodeId != null &&
-      o.nodeId >= 0 &&
-      o.w === 1024 &&
-      o.h === 768,
-  );
-  assert.ok(overlay, "click-away overlay presented");
-  tap(overlay);
-  assert.equal(
-    findMenuPanel(lastPresent().ops),
-    undefined,
-    "menu dismissed by click-away",
-  );
 });
 
 check("status push re-renders the tray", () => {

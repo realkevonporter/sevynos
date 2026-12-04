@@ -8,9 +8,9 @@
 //   dock: floating Liquid Glass pill, centered, sized to its apps
 //         (see Dock.tsx — macOS 27 style, no magnification)
 //   right-clicking a dock tile opens that app's context menu
-//         (gap unit 12, audit #15): Open / Show / Open New Window,
-//         each backed by a real appd verb — no Close (no such verb
-//         yet) and no pin/unpin (no pin concept).
+//         (M6: a Genesis-drawn menu via Sevyn.openMenu — Open /
+//         Show / Open New Window / Close, each backed by a real
+//         appd verb — no pin/unpin (no pin concept).
 //
 // The dock renders from appd's app list (the renderer's app store,
 // useSyncExternalStore): the installed stock apps, with a running dot
@@ -60,8 +60,12 @@ import {
 import { SevynAudio } from "../../rn/renderer/sevyn-audio";
 import { tokens } from "../../rn/renderer/tokens";
 import type { ContextMenuEvent } from "../../rn/renderer/sevyn-renderer";
-import { ContextMenu } from "../../rn/renderer/context-menu";
-import type { ContextMenuItem } from "../../rn/renderer/context-menu";
+import {
+  openContextMenu,
+  dispatchContextMenuPick,
+  dismissContextMenu,
+  INLINE_MENU_ID,
+} from "./context-menu";
 
 // One `sevyn settings get` field: the CLI prints `key=value` (the
 // same shape `sevyn update status` prints, read with parseField in
@@ -118,13 +122,12 @@ export function Shell(): React.ReactElement {
   // shell re-reads settings on every render, like the wallpaper
   // and accent above).
   const [, setModeTick] = React.useState(0);
-  // Dock right-click menu (gap unit 12, audit #15): which app's
-  // menu is open, and where the pointer was. Null when closed.
-  const [dockMenu, setDockMenu] = React.useState<{
-    app: ShellApp;
-    x: number;
-    y: number;
-  } | null>(null);
+  // Dock right-click menu (M6): a Genesis menu is open, so the
+  // dock drag stays off until it settles (pick or dismiss). The
+  // open menu's dispatch lives in the context-menu module's
+  // pending slot (Shell routes the pick there, below) — this flag
+  // is only the drag gate.
+  const [contextMenuOpen, setContextMenuOpen] = React.useState(false);
   // Dock order (gap unit 17): a re-render trigger only — bumping
   // this after a reorder re-reads the order file immediately (the
   // shell otherwise re-renders on app events).
@@ -258,12 +261,14 @@ export function Shell(): React.ReactElement {
     if (Sevyn.launchApp(appId)) setLaunching(appId);
   };
 
-  // Dock right-click menu (gap unit 12, audit #15): the items are
-  // only actions that exist today for the app, backed by real
-  // appd verbs (LAUNCH / FOCUS via Sevyn.launchApp / focusApp,
-  // CLOSE via `sevyn app close <id>`). There is no pin/unpin:
-  // the dock has no pin concept (every installed app is always in
-  // the dock).
+  // Dock right-click menu (M6): the items are only actions that
+  // exist today for the app, backed by real appd verbs (LAUNCH /
+  // FOCUS via Sevyn.launchApp / focusApp, CLOSE via
+  // `sevyn app close <id>`). There is no pin/unpin: the dock has
+  // no pin concept (every installed app is always in the dock).
+  // Genesis reports the pick by id — no onSelect here (the M4
+  // wire model) — so dispatchDockMenuPick maps the id back to
+  // the action.
   //   - not running: Open — launches it (same as a dock click).
   //   - running, single-instance: Show — focuses its window.
   //     (A dock click does the same; the menu names the verb.)
@@ -272,33 +277,26 @@ export function Shell(): React.ReactElement {
   //     — plus Open New Window, which launches another instance
   //     (the dock click's behaviour for a running multi-instance
   //     app, split out so both verbs are reachable) — plus Close.
-  function dockMenuItems(app: ShellApp): ContextMenuItem[] {
+  function dockMenuItems(app: ShellApp): SevynMenuItem[] {
     if (!running.has(app.id)) {
       return [
         {
           id: "open",
           label: "Open " + app.name,
-          onSelect: () => onLaunch(app.id),
         },
       ];
     }
-    const show: ContextMenuItem = {
+    const show: SevynMenuItem = {
       id: "show",
       label: "Show " + app.name,
-      onSelect: () => {
-        Sevyn.focusApp(app.id);
-      },
     };
     // Close stops every instance of the app through the CLI verb;
     // the shell learns it stopped from appd's STOPPED event, which
     // clears the running dot. (Sevyn.closeApp() closes the shell's
     // own app, not another app, so it cannot back this item.)
-    const close: ContextMenuItem = {
+    const close: SevynMenuItem = {
       id: "close",
       label: "Close",
-      onSelect: () => {
-        Sevyn.exec("sevyn app close " + app.id);
-      },
     };
     if (app.singleInstance) return [show, close];
     return [
@@ -306,17 +304,43 @@ export function Shell(): React.ReactElement {
       {
         id: "new-window",
         label: "Open New Window",
-        onSelect: () => onLaunch(app.id),
       },
       close,
     ];
+  }
+
+  // The dock menu's pick dispatch: the item id from the Genesis
+  // menu-picked event, for the app the menu was opened for.
+  function dispatchDockMenuPick(app: ShellApp, item: string): void {
+    switch (item) {
+      case "open":
+      case "new-window":
+        onLaunch(app.id);
+        break;
+      case "show":
+        Sevyn.focusApp(app.id);
+        break;
+      case "close":
+        Sevyn.exec("sevyn app close " + app.id);
+        break;
+      default:
+        break;
+    }
   }
 
   function onDockTileContextMenu(appId: string, ev: ContextMenuEvent): void {
     const app = apps.find((a) => a.id === appId);
     if (!app) return;
     setControlCenter(false);
-    setDockMenu({ app, x: ev.nativeEvent.x, y: ev.nativeEvent.y });
+    const ok = openContextMenu(
+      "dock",
+      ev.nativeEvent.x,
+      ev.nativeEvent.y,
+      dockMenuItems(app),
+      (item) => dispatchDockMenuPick(app, item),
+      () => setContextMenuOpen(false),
+    );
+    if (ok) setContextMenuOpen(true);
   }
 
   // Dock reorder (gap unit 17, audit #20): persist the new order
@@ -397,6 +421,16 @@ export function Shell(): React.ReactElement {
   // name is derived during render, so it never goes stale.
   React.useEffect(() => {
     Sevyn.onMenuPick((ev) => {
+      // Inline picks (M6): a Genesis context menu — dock or
+      // desktop — routes through the context-menu module's pending
+      // slot. A pick with nothing pending is stale (Genesis
+      // dismissed first) and is ignored.
+      if (ev.menu === INLINE_MENU_ID) {
+        if (dispatchContextMenuPick(ev.item)) {
+          Sevyn.log("MENU pick inline " + ev.item);
+        }
+        return;
+      }
       if (ev.menu !== SYSTEM_MENU_ID) return;
       Sevyn.log("MENU pick system " + ev.item);
       switch (ev.item) {
@@ -431,6 +465,13 @@ export function Shell(): React.ReactElement {
     });
     Sevyn.onFocusChanged((ev) => {
       setFocused({ appId: ev.appId, title: ev.title });
+    });
+    // A Genesis context menu dismissed without a pick
+    // (click-away, Esc, Tab): clear the pending dispatch so a
+    // later pick cannot run a dead menu's action.
+    Sevyn.onMenuDismiss((ev) => {
+      if (ev.menu !== INLINE_MENU_ID) return;
+      dismissContextMenu();
     });
     if (menuBarState.current !== "ok") {
       const ok = Sevyn.setMenuBar([SYSTEM_MENU]);
@@ -532,12 +573,15 @@ export function Shell(): React.ReactElement {
                 mode={mode}
                 onControlCenterPress={() => {
                   // The icon toggles the panel (manifest §4a: tapping
-                  // the icon again dismisses it). Opening closes the
-                  // dock menu.
+                  // the icon again dismisses it). Opening closes any
+                  // Genesis context menu (closeMenu asks the
+                  // compositor to dismiss it; dismissContextMenu
+                  // clears the pending dispatch).
                   if (controlCenter) {
                     setControlCenter(false);
                   } else {
-                    setDockMenu(null);
+                    dismissContextMenu();
+                    Sevyn.closeMenu();
                     setControlCenter(true);
                   }
                 }}
@@ -604,7 +648,7 @@ export function Shell(): React.ReactElement {
             onLaunch={onLaunch}
             onTileContextMenu={onDockTileContextMenu}
             onReorder={onDockReorder}
-            canDrag={() => dockMenu === null}
+            canDrag={() => !contextMenuOpen}
           />
           {/* Control Center (surface (i)): a panel, not a menu —
           it hangs off the control icon at the bar's right end.
@@ -628,18 +672,6 @@ export function Shell(): React.ReactElement {
             />
           )}
           {aiOpen ? <AiSidebar onClose={() => setAiOpen(false)} /> : null}
-          {/* Dock right-click menu (gap unit 12): last child, so it
-          draws (and hit-tests) above everything else. A right-click
-          on empty dock space offers nothing — only tiles forward
-          onContextMenu — so there is no empty-space menu here. */}
-          {dockMenu ? (
-            <ContextMenu
-              x={dockMenu.x}
-              y={dockMenu.y}
-              items={dockMenuItems(dockMenu.app)}
-              onDismiss={() => setDockMenu(null)}
-            />
-          ) : null}
           {/* About popup + Force Quit dialog (M5): last children,
           so they paint over the desktop. The system menu's About
           / Force Quit picks open them; the picks run through the
