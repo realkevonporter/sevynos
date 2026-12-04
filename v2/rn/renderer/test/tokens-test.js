@@ -56,7 +56,9 @@ check("spot values read back through the token paths", () => {
   assert.equal(tokens.menu.rowHeight, 28);
   assert.equal(tokens.color.dark.surface, "#1F2937");
   assert.equal(tokens.color.dark.textPrimary, "#FAFAFA");
-  assert.equal(tokens.type.body.size, 14);
+  assert.equal(tokens.type.body.size, 13);
+  assert.equal(tokens.type.minimum, 10);
+  assert.equal(tokens.type.largeTitle.size, 26);
   assert.equal(tokens.radii.window, 10);
   assert.equal(tokens.topbar.height, 32);
   assert.equal(tokens.accent.default, "violet");

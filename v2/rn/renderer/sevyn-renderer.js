@@ -219,27 +219,125 @@ function textContent(inst) {
   return s;
 }
 
+// SF tracking (letter spacing) by point size, from Apple's HIG
+// Typography tracking table (SF Pro; the same curve serves macOS):
+// tight through the teens (17pt: -0.43), neutral at 12pt, opening
+// again at small sizes (10pt: +0.12) and large ones (26pt: +0.22).
+// Linear interpolation between the table's integer sizes; clamped
+// outside it. The C++ twin lives in
+// v2/rn/host/fabric/sevyn-typography.h — keep the anchors identical.
+const SF_TRACKING_ANCHORS = [
+  [6, 0.24],
+  [10, 0.12],
+  [12, 0],
+  [13, -0.08],
+  [14, -0.15],
+  [15, -0.23],
+  [16, -0.31],
+  [17, -0.43],
+  [20, -0.45],
+  [22, -0.26],
+  [26, 0.22],
+  [28, 0.38],
+  [34, 0.4],
+];
+function trackingForSize(size) {
+  const pts = SF_TRACKING_ANCHORS;
+  if (size <= pts[0][0]) return pts[0][1];
+  for (let i = 1; i < pts.length; i++) {
+    if (size <= pts[i][0]) {
+      const [s0, t0] = pts[i - 1];
+      const [s1, t1] = pts[i];
+      return t0 + ((t1 - t0) * (size - s0)) / (s1 - s0);
+    }
+  }
+  return pts[pts.length - 1][1];
+}
+
+// Font families that select the monospaced system face (SF Mono's
+// stand-in: DejaVu Sans Mono, staged in the image). Anything else
+// uses the proportional system face.
+const MONO_FAMILIES = new Set([
+  "monospace",
+  "ui-monospace",
+  "sf mono",
+  "sfmono-regular",
+  "menlo",
+  "courier",
+  "courier new",
+  "dejavu sans mono",
+]);
+
 function fontOf(inst) {
   // Font for a text leaf: nearest ancestor Text (or View) style.
   let n = inst;
   while (n) {
     const st = flattenStyle(n.props && n.props.style);
-    if (st.fontSize != null || st.fontWeight != null || st.color != null) {
+    if (
+      st.fontSize != null ||
+      st.fontWeight != null ||
+      st.color != null ||
+      st.lineHeight != null ||
+      st.letterSpacing != null ||
+      st.fontFamily != null
+    ) {
+      const size = st.fontSize != null ? Number(st.fontSize) : tokens.type.body.size;
+      // Line height: an explicit style lineHeight is absolute points
+      // (RN semantics); otherwise the macOS body leading ratio
+      // (16/13) scaled to the text's size — so the token scale is
+      // real, not decorative. Tracking: an explicit letterSpacing
+      // wins, else the SF curve at the text's size.
+      // Weight: semibold (600) renders on the bold face — the stack
+      // has regular + bold only, no semibold face yet.
       return {
-        size: st.fontSize != null ? Number(st.fontSize) : tokens.type.body.size,
+        size,
         bold:
           st.fontWeight != null &&
-          (st.fontWeight === "bold" || Number(st.fontWeight) >= 600),
+          (st.fontWeight === "bold" ||
+            st.fontWeight === "semibold" ||
+            Number(st.fontWeight) >= 600),
         color: st.color || "#ffffff",
         align: st.textAlign || "left",
+        lineHeight:
+          st.lineHeight != null
+            ? Number(st.lineHeight)
+            : size * tokens.type.body.lineHeight,
+        tracking:
+          st.letterSpacing != null ? Number(st.letterSpacing) : trackingForSize(size),
+        mono:
+          st.fontFamily != null && MONO_FAMILIES.has(String(st.fontFamily).toLowerCase()),
       };
     }
     n = n.parent;
   }
-  // No font anywhere up the tree: the manifest body size (14). The
-  // #ffffff default stays — the manifest's dark textPrimary is
-  // #FAFAFA, a value change for a later surface, not this PR.
-  return { size: tokens.type.body.size, bold: false, color: "#ffffff", align: "left" };
+  // No font anywhere up the tree: the system body style (13pt,
+  // macOS body). The #ffffff default stays — the manifest's dark
+  // textPrimary is #FAFAFA, a value change for a later surface,
+  // not this PR.
+  return {
+    size: tokens.type.body.size,
+    bold: false,
+    color: "#ffffff",
+    align: "left",
+    lineHeight: tokens.type.body.size * tokens.type.body.lineHeight,
+    tracking: trackingForSize(tokens.type.body.size),
+    mono: false,
+  };
+}
+
+// One measure call for a resolved font: the host takes the font's
+// line height (px), tracking (pt) and mono flag so measure and paint
+// agree — the painter draws with exactly these values.
+function measureFont(text, font, maxW) {
+  return Sevyn.measureText(
+    text,
+    font.size,
+    font.bold,
+    maxW,
+    font.lineHeight,
+    font.tracking,
+    font.mono,
+  );
 }
 
 function applyStyleToNode(inst) {
@@ -266,16 +364,16 @@ function installTextMeasure(inst) {
     // when it wrapped, so a Text measured at-most sized to its full
     // single-line width and overflowed its parent horizontally.
     const maxW = wm === 2 || wm === 1 ? w : 0;
-    const m = Sevyn.measureText(text, font.size, font.bold, maxW);
+    const m = measureFont(text, font, maxW);
     // Wrapped width: the longest wrapped line (maxW > 0), else the
     // full width. Wrap here and measure each line — the painter draws
     // exactly this wrap, so measure and paint agree.
     let width = m.width;
     if (maxW > 0) {
-      const wrapped = wrapText(text, font.size, font.bold, maxW);
+      const wrapped = wrapText(text, font, maxW);
       width = 0;
       for (const line of wrapped.split("\n")) {
-        width = Math.max(width, Sevyn.measureText(line, font.size, font.bold, 0).width);
+        width = Math.max(width, measureFont(line, font, 0).width);
       }
     }
     // Exactly-constrained width wins; otherwise the measured width.
@@ -305,11 +403,9 @@ function installTextInputMeasure(inst) {
         : "");
     const multiline = !!(inst.props && inst.props.multiline);
     const maxW = wm === 2 || wm === 1 ? w : 0;
-    const wrapped = multiline
-      ? wrapMultiline(display, font.size, font.bold, maxW)
-      : display;
+    const wrapped = multiline ? wrapMultiline(display, font, maxW) : display;
     const lines = multiline ? wrapped.split("\n").length : 1;
-    const m = Sevyn.measureText(display, font.size, font.bold, 0);
+    const m = measureFont(display, font, 0);
     // A multiline input measured at-most sizes to its longest wrapped
     // line, not its unwrapped width — the same measure contract as
     // Text. A single-line input sizes to its full text, as before.
@@ -317,16 +413,16 @@ function installTextInputMeasure(inst) {
     if (multiline && maxW > 0) {
       width = 0;
       for (const line of wrapped.split("\n")) {
-        width = Math.max(width, Sevyn.measureText(line, font.size, font.bold, 0).width);
+        width = Math.max(width, measureFont(line, font, 0).width);
       }
     }
     if (wm === 1) width = w;
-    return { width, height: font.size * 1.25 * lines };
+    return { width, height: font.lineHeight * lines };
   });
 }
 
 // ------------------------------------------------------------ draw emission
-function wrapText(text, fontSize, bold, maxWidth) {
+function wrapText(text, font, maxWidth) {
   // Greedy word wrap into \n-separated lines; the painter draws one
   // line per \n. Returns the wrapped string. Each \n-separated
   // logical line wraps on its own: the old space-only split packed
@@ -338,18 +434,18 @@ function wrapText(text, fontSize, bold, maxWidth) {
   if (maxWidth <= 0) return text;
   return text
     .split("\n")
-    .map((line) => wrapLogicalLine(line, fontSize, bold, maxWidth))
+    .map((line) => wrapLogicalLine(line, font, maxWidth))
     .join("\n");
 }
 
 // Greedy word wrap of ONE logical (\n-free) line.
-function wrapLogicalLine(line, fontSize, bold, maxWidth) {
+function wrapLogicalLine(line, font, maxWidth) {
   const words = line.split(" ");
   const lines = [];
   let cur = "";
   for (const word of words) {
     const trial = cur ? cur + " " + word : word;
-    if (Sevyn.measureText(trial, fontSize, bold, 0).width <= maxWidth) {
+    if (measureFont(trial, font, 0).width <= maxWidth) {
       cur = trial;
     } else {
       if (cur) lines.push(cur);
@@ -364,8 +460,8 @@ function wrapLogicalLine(line, fontSize, bold, maxWidth) {
 // with wrapText, and the lines are re-joined — the painter draws one
 // line per \n, so explicit newlines survive the wrap. (wrapText is
 // \n-aware itself now; this stays as the multiline entry point.)
-function wrapMultiline(text, fontSize, bold, maxWidth) {
-  return wrapText(text, fontSize, bold, maxWidth);
+function wrapMultiline(text, font, maxWidth) {
+  return wrapText(text, font, maxWidth);
 }
 
 // Greedy wrap of ONE logical line, mirroring wrapText's splits exactly
@@ -373,7 +469,7 @@ function wrapMultiline(text, fontSize, bold, maxWidth) {
 // original line. The caret and Up/Down use these spans so the caret
 // row matches the rows the display actually draws. maxWidth <= 0
 // returns the whole line as one span (single-line inputs).
-function wrapLineSpans(line, fontSize, bold, maxWidth) {
+function wrapLineSpans(line, font, maxWidth) {
   if (maxWidth <= 0) return [{ text: line, start: 0, end: line.length }];
   const words = line.split(" ");
   const spans = [];
@@ -383,7 +479,7 @@ function wrapLineSpans(line, fontSize, bold, maxWidth) {
   for (const word of words) {
     const wordStart = pos;
     const trial = cur ? cur + " " + word : word;
-    if (Sevyn.measureText(trial, fontSize, bold, 0).width <= maxWidth) {
+    if (measureFont(trial, font, 0).width <= maxWidth) {
       if (!cur) curStart = wordStart;
       cur = trial;
     } else {
@@ -406,11 +502,11 @@ function wrapLineSpans(line, fontSize, bold, maxWidth) {
 // (an empty logical line is one empty visual line), and the wrap space
 // between two visual lines belongs to neither span — so a caret offset
 // always belongs to exactly one visual line.
-function visualLines(text, fontSize, bold, maxWidth) {
+function visualLines(text, font, maxWidth) {
   const out = [];
   let base = 0; // offset of the current logical line in `text`
   for (const logical of text.split("\n")) {
-    for (const s of wrapLineSpans(logical, fontSize, bold, maxWidth)) {
+    for (const s of wrapLineSpans(logical, font, maxWidth)) {
       out.push({ text: s.text, start: base + s.start, end: base + s.end });
     }
     base += logical.length + 1; // +1 for the \n
@@ -542,7 +638,7 @@ function emitInstance(inst, ox, oy, ops, clip) {
     const font = fontOf(inst);
     const raw = textContent(inst);
     if (raw) {
-      const text = wrapText(raw, font.size, font.bold, w);
+      const text = wrapText(raw, font, w);
       ops.push({
         type: "text",
         x,
@@ -552,6 +648,9 @@ function emitInstance(inst, ox, oy, ops, clip) {
         text,
         fontSize: font.size,
         bold: font.bold,
+        lineHeight: font.lineHeight,
+        letterSpacing: font.tracking,
+        mono: font.mono,
         color: font.color,
         align: font.align,
         nodeId,
@@ -584,9 +683,7 @@ function emitInstance(inst, ox, oy, ops, clip) {
     const contentX = x + padL;
     const contentW = Math.max(0, w - padL - padR);
     const scrollX = textInputScrollX(inst, contentW);
-    const display = multiline
-      ? wrapMultiline(drawn, font.size, font.bold, contentW)
-      : drawn;
+    const display = multiline ? wrapMultiline(drawn, font, contentW) : drawn;
     // Hit rect (background or transparent) so a click focuses the input.
     ops.push({
       type: "rect",
@@ -619,29 +716,14 @@ function emitInstance(inst, ox, oy, ops, clip) {
       const { start, end } = selectionRangeFor(inst);
       if (start !== end) {
         const hlText = textInputValueText(inst);
-        const hlLines = visualLines(
-          hlText,
-          font.size,
-          font.bold,
-          multiline ? contentW : 0,
-        );
-        const lineH = font.size * 1.25;
+        const hlLines = visualLines(hlText, font, multiline ? contentW : 0);
+        const lineH = font.lineHeight;
         hlLines.forEach((line, row) => {
           const s = Math.max(start, line.start);
           const e = Math.min(end, line.end);
           if (e <= s) return;
-          const x0 = Sevyn.measureText(
-            hlText.slice(line.start, s),
-            font.size,
-            font.bold,
-            0,
-          ).width;
-          const x1 = Sevyn.measureText(
-            hlText.slice(line.start, e),
-            font.size,
-            font.bold,
-            0,
-          ).width;
+          const x0 = measureFont(hlText.slice(line.start, s), font, 0).width;
+          const x1 = measureFont(hlText.slice(line.start, e), font, 0).width;
           ops.push({
             type: "rect",
             x: contentX + x0 - scrollX,
@@ -664,6 +746,9 @@ function emitInstance(inst, ox, oy, ops, clip) {
         text: display,
         fontSize: font.size,
         bold: font.bold,
+        lineHeight: font.lineHeight,
+        letterSpacing: font.tracking,
+        mono: font.mono,
         color: showingPlaceholder ? "#6b7280" : font.color,
         align: font.align,
         nodeId: -1,
@@ -675,20 +760,13 @@ function emitInstance(inst, ox, oy, ops, clip) {
     // and column come from the same wrapping the display uses.
     function caretRect(offset, color) {
       const caretText = textInputValueText(inst);
-      const lines = visualLines(
-        caretText,
-        font.size,
-        font.bold,
-        multiline ? contentW : 0,
-      );
+      const lines = visualLines(caretText, font, multiline ? contentW : 0);
       let line = lines.find((l) => offset >= l.start && offset <= l.end);
       if (!line) line = lines[lines.length - 1];
       const row = lines.indexOf(line);
       const colText = caretText.slice(line.start, offset);
-      const colW = colText
-        ? Sevyn.measureText(colText, font.size, font.bold, 0).width
-        : 0;
-      const lineH = font.size * 1.25;
+      const colW = colText ? measureFont(colText, font, 0).width : 0;
+      const lineH = font.lineHeight;
       return {
         type: "rect",
         x: contentX + colW - scrollX + 1,
@@ -1084,11 +1162,11 @@ function textInputScrollX(inst, contentW) {
   const font = fontOf(inst);
   const caretText = textInputValueText(inst);
   const offset = caretOffsetFor(inst);
-  const lines = visualLines(caretText, font.size, font.bold, 0);
+  const lines = visualLines(caretText, font, 0);
   let line = lines.find((l) => offset >= l.start && offset <= l.end);
   if (!line) line = lines[lines.length - 1];
   const colText = caretText.slice(line.start, offset);
-  const colW = colText ? Sevyn.measureText(colText, font.size, font.bold, 0).width : 0;
+  const colW = colText ? measureFont(colText, font, 0).width : 0;
   // +3 keeps the 2px caret (drawn at +1) inside the content box.
   return Math.max(0, colW + 3 - contentW);
 }
@@ -1107,8 +1185,8 @@ function offsetAtPoint(inst, px, py) {
   const text = textInputValueText(inst);
   const { padL, padR } = textInputPadding(inst);
   const contentW = Math.max(0, box.width - padL - padR);
-  const lines = visualLines(text, font.size, font.bold, multiline ? contentW : 0);
-  const lineH = font.size * 1.25;
+  const lines = visualLines(text, font, multiline ? contentW : 0);
+  const lineH = font.lineHeight;
   let row = Math.floor((py - box.y) / lineH);
   row = Math.max(0, Math.min(lines.length - 1, row));
   const line = lines[row];
@@ -1120,9 +1198,7 @@ function offsetAtPoint(inst, px, py) {
   let bestDist = Infinity;
   for (let i = line.start; i <= line.end; i++) {
     const w =
-      i === line.start
-        ? 0
-        : Sevyn.measureText(text.slice(line.start, i), font.size, font.bold, 0).width;
+      i === line.start ? 0 : measureFont(text.slice(line.start, i), font, 0).width;
     const d = Math.abs(localX - w);
     if (d < bestDist) {
       bestDist = d;
@@ -1518,12 +1594,7 @@ function handleTextInputKey(inst, ev) {
       if (multiline) {
         const font = fontOf(inst);
         const box = measureBox(inst);
-        const lines = visualLines(
-          textInputValueText(inst),
-          font.size,
-          font.bold,
-          box.width,
-        );
+        const lines = visualLines(textInputValueText(inst), font, box.width);
         let i = lines.findIndex((l) => offset >= l.start && offset <= l.end);
         if (i < 0) i = lines.length - 1;
         const col = offset - lines[i].start;

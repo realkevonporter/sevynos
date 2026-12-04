@@ -18,9 +18,15 @@ namespace sevyn {
 namespace {
 
 // DejaVu ships in the M1 image (fonts-dejavu-core, staged by
-// build-m1-image.sh). Same paths in the M2 image.
+// build-m1-image.sh). Same paths in the M2 image. The proportional
+// face is the system face (no SF-like face is staged — see the
+// tokens; sizing/weights/leading/tracking carry the macOS look until
+// one is). The mono face is DejaVu Sans Mono from the same package.
 const char* kFontRegular = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
 const char* kFontBold = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf";
+const char* kFontMono = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf";
+const char* kFontMonoBold =
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf";
 
 // Decode one UTF-8 codepoint. Returns bytes consumed (1 on bad input).
 size_t utf8Decode(const std::string& s, size_t i, uint32_t& cp) {
@@ -84,6 +90,12 @@ Painter::Painter(int width, int height) : width_(width), height_(height) {
     FT_Face bold = nullptr;
     if (FT_New_Face(lib, kFontBold, 0, &bold) == 0)
       ftFaceBold_ = bold;
+    FT_Face mono = nullptr;
+    if (FT_New_Face(lib, kFontMono, 0, &mono) == 0)
+      ftFaceMono_ = mono;
+    FT_Face monoBold = nullptr;
+    if (FT_New_Face(lib, kFontMonoBold, 0, &monoBold) == 0)
+      ftFaceMonoBold_ = monoBold;
     fontReady_ = ftFace_ != nullptr;
     if (!fontReady_)
       logLine("PAINTER no usable font (regular face failed to load)");
@@ -136,6 +148,10 @@ Painter::~Painter() {
     FT_Done_Face(static_cast<FT_Face>(ftFaceBold_));
   if (ftFace_)
     FT_Done_Face(static_cast<FT_Face>(ftFace_));
+  if (ftFaceMonoBold_)
+    FT_Done_Face(static_cast<FT_Face>(ftFaceMonoBold_));
+  if (ftFaceMono_)
+    FT_Done_Face(static_cast<FT_Face>(ftFaceMono_));
   if (ftLibrary_)
     FT_Done_FreeType(static_cast<FT_Library>(ftLibrary_));
   if (pixels_)
@@ -222,21 +238,37 @@ void Painter::beginFrame(uint32_t bg) {
 }
 
 const Painter::Glyph* Painter::glyphFor(uint32_t cp, float size,
-                                        bool bold) {
-  FT_Face face = static_cast<FT_Face>(bold ? ftFaceBold_ : ftFace_);
+                                        bool bold, bool mono) {
+  // Face selection: (mono, bold) picks one of four faces, falling
+  // back toward the proportional regular face when a face failed to
+  // load — mono text never measures 0 wide for a missing mono face.
+  FT_Face face = nullptr;
+  if (mono) {
+    face = static_cast<FT_Face>(bold ? ftFaceMonoBold_ : ftFaceMono_);
+    if (!face)
+      face = static_cast<FT_Face>(ftFaceMono_);
+  }
+  if (!face)
+    face = static_cast<FT_Face>(bold ? ftFaceBold_ : ftFace_);
   if (!face)
     face = static_cast<FT_Face>(ftFace_);
   if (!face)
     return nullptr;
-  const bool isBold = face == static_cast<FT_Face>(ftFaceBold_);
+  const bool isBold = face == static_cast<FT_Face>(ftFaceBold_) ||
+      face == static_cast<FT_Face>(ftFaceMonoBold_);
+  const bool isMono = face == static_cast<FT_Face>(ftFaceMono_) ||
+      face == static_cast<FT_Face>(ftFaceMonoBold_);
   float px = ceilf(size);
-  float& lastSize = isBold ? glyphSizeBold_ : glyphSizeRegular_;
+  float& lastSize = isMono
+      ? (isBold ? glyphSizeMonoBold_ : glyphSizeMono_)
+      : (isBold ? glyphSizeBold_ : glyphSizeRegular_);
   if (lastSize != px) {
     FT_Set_Pixel_Sizes(face, 0, (FT_UInt)px);
     lastSize = px;
   }
-  uint64_t key =
-      ((uint64_t)(isBold ? 1 : 0) << 56) | ((uint64_t)(uint32_t)px << 32) | cp;
+  uint64_t key = ((uint64_t)(isBold ? 1 : 0) << 56) |
+      ((uint64_t)(isMono ? 1 : 0) << 57) |
+      ((uint64_t)(uint32_t)px << 32) | cp;
   auto it = glyphCache_.find(key);
   if (it != glyphCache_.end())
     return &it->second;
@@ -269,8 +301,8 @@ const Painter::Glyph* Painter::glyphFor(uint32_t cp, float size,
 }
 
 const Painter::GlyphBitmap* Painter::glyphBitmap(uint32_t cp, float size,
-                                                 bool bold) {
-  const Glyph* g = glyphFor(cp, size, bold);
+                                                 bool bold, bool mono) {
+  const Glyph* g = glyphFor(cp, size, bold, mono);
   if (!g)
     return nullptr;
   glyphBitmapScratch_.advance = g->advance;
@@ -294,7 +326,7 @@ const Painter::ImagePixels* Painter::imagePixels(const std::string& path) {
 }
 
 float Painter::measureTextWidth(const std::string& text, float size,
-                                bool bold) {
+                                bool bold, float tracking, bool mono) {
   float w = 0;
   size_t i = 0;
   while (i < text.size()) {
@@ -302,17 +334,22 @@ float Painter::measureTextWidth(const std::string& text, float size,
     i += utf8Decode(text, i, cp);
     if (cp == '\n')
       break;
-    const Glyph* g = glyphFor(cp, size, bold);
+    const Glyph* g = glyphFor(cp, size, bold, mono);
     if (g)
-      w += (float)g->advance;
+      w += (float)g->advance + tracking;
   }
   return w;
 }
 
 float Painter::measureTextHeight(const std::string& text, float size,
-                                 bool bold, float maxWidth) {
+                                 bool bold, float maxWidth,
+                                 float lineHeight, float tracking,
+                                 bool mono) {
   // One line height, or the wrapped height when maxWidth wraps.
-  float lineH = size * 1.25f;
+  // lineHeight is the caller's per-line height (px); 0 keeps the
+  // legacy 1.25 x size factor the C++ paths used before the system
+  // type scale existed.
+  float lineH = lineHeight > 0 ? lineHeight : size * 1.25f;
   if (maxWidth <= 0)
     return lineH;
   // Greedy word wrap count.
@@ -321,7 +358,7 @@ float Painter::measureTextHeight(const std::string& text, float size,
   size_t i = 0;
   std::string word;
   auto flushWord = [&](bool last) {
-    float ww = measureTextWidth(word, size, bold);
+    float ww = measureTextWidth(word, size, bold, tracking, mono);
     if (w > 0 && w + ww > maxWidth) {
       lines++;
       w = ww;
@@ -343,7 +380,7 @@ float Painter::measureTextHeight(const std::string& text, float size,
     }
     if (cp == ' ') {
       flushWord(false);
-      w += measureTextWidth(" ", size, bold);
+      w += measureTextWidth(" ", size, bold, tracking, mono);
       i += n;
       continue;
     }
@@ -355,12 +392,9 @@ float Painter::measureTextHeight(const std::string& text, float size,
 }
 
 void Painter::drawText(const DrawOp& op) {
-  FT_Face face = static_cast<FT_Face>(op.fontBold ? ftFaceBold_ : ftFace_);
-  if (!face)
-    face = static_cast<FT_Face>(ftFace_);
-  if (!face || !pixels_)
+  if ((!ftFace_ && !ftFaceMono_) || !pixels_)
     return;
-  float lineH = op.fontSize * 1.25f;
+  float lineH = op.lineHeight > 0 ? op.lineHeight : op.fontSize * 1.25f;
   // Split into lines on \n.
   std::vector<std::string> lines;
   {
@@ -374,7 +408,8 @@ void Painter::drawText(const DrawOp& op) {
   }
   for (size_t li = 0; li < lines.size(); li++) {
     const std::string& line = lines[li];
-    float lw = measureTextWidth(line, op.fontSize, op.fontBold);
+    float lw = measureTextWidth(line, op.fontSize, op.fontBold,
+                                op.letterSpacing, op.fontMono);
     float lx = op.x;
     if (op.align == 1)
       lx = op.x + (op.w - lw) / 2;
@@ -388,7 +423,7 @@ void Painter::drawText(const DrawOp& op) {
       i += utf8Decode(line, i, cp);
       // Blit the cached rasterization: glyphFor loads + renders only
       // on first use of this (face, size, codepoint).
-      const Glyph* g = glyphFor(cp, op.fontSize, op.fontBold);
+      const Glyph* g = glyphFor(cp, op.fontSize, op.fontBold, op.fontMono);
       if (!g)
         continue;
       int gx = (int)floorf(penX) + g->bitmapLeft;
@@ -400,7 +435,7 @@ void Painter::drawText(const DrawOp& op) {
             blendPixel(gx + col, gy + row, op.color, cov);
         }
       }
-      penX += (float)g->advance;
+      penX += (float)g->advance + op.letterSpacing;
     }
   }
 }

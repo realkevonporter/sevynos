@@ -289,15 +289,35 @@ const tokens = {
     pillRadius: 6,
   },
   type: {
-    body: { lineHeight: 1.4, size: 14, weight: "normal" },
-    caption: { lineHeight: 1.4, size: 12, weight: "normal" },
-    dialogMessage: { size: 14, weight: "normal" },
-    dialogTitle: { size: 16, weight: "bold" },
-    menuLabel: { size: 14, weight: "normal" },
-    menuShortcut: { size: 13, weight: "normal" },
-    minimum: 11,
-    secondary: { lineHeight: 1.4, size: 13, weight: "normal" },
-    windowTitle: { lineHeight: 1.25, size: 16, weight: "bold" },
+    // macOS text styles (HIG Typography, verified 2026-12-02):
+    // size in pt (= px at 1x), lineHeight as leading/size, tracking
+    // in pt from Apple's SF tracking table, weight per the macOS
+    // column. body 13 / minimum 10 supersede the manifest's earlier
+    // deliberate 14/11 (see MANIFEST.md §2). The renderer turns these
+    // into real metrics (sevyn-renderer.js fontOf): a style's own
+    // lineHeight/letterSpacing wins, else the body ratio / the SF
+    // tracking curve at the text's size. "semibold"/"medium" render
+    // on the bold / regular face until a matching face is staged —
+    // the stack today is DejaVu regular + bold only.
+    body: { lineHeight: 1.23, size: 13, tracking: -0.08, weight: "regular" },
+    callout: { lineHeight: 1.25, size: 12, tracking: 0, weight: "regular" },
+    caption: { lineHeight: 1.3, size: 10, tracking: 0.12, weight: "regular" },
+    caption1: { lineHeight: 1.3, size: 10, tracking: 0.12, weight: "regular" },
+    caption2: { lineHeight: 1.3, size: 10, tracking: 0.12, weight: "medium" },
+    dialogMessage: { lineHeight: 1.23, size: 13, tracking: -0.08, weight: "regular" },
+    dialogTitle: { lineHeight: 1.23, size: 13, tracking: -0.08, weight: "bold" },
+    footnote: { lineHeight: 1.3, size: 10, tracking: 0.12, weight: "regular" },
+    headline: { lineHeight: 1.23, size: 13, tracking: -0.08, weight: "bold" },
+    largeTitle: { lineHeight: 1.23, size: 26, tracking: 0.22, weight: "regular" },
+    menuLabel: { lineHeight: 1.23, size: 13, tracking: -0.08, weight: "regular" },
+    menuShortcut: { lineHeight: 1.23, size: 13, tracking: -0.08, weight: "regular" },
+    minimum: 10,
+    secondary: { lineHeight: 1.25, size: 12, tracking: 0, weight: "regular" },
+    subhead: { lineHeight: 1.27, size: 11, tracking: 0.06, weight: "regular" },
+    title1: { lineHeight: 1.18, size: 22, tracking: -0.26, weight: "regular" },
+    title2: { lineHeight: 1.29, size: 17, tracking: -0.43, weight: "regular" },
+    title3: { lineHeight: 1.33, size: 15, tracking: -0.23, weight: "regular" },
+    windowTitle: { lineHeight: 1.23, size: 13, tracking: -0.08, weight: "semibold" },
   },
   wallpaper: {
     hoverPreview: true,

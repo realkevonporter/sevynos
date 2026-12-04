@@ -460,13 +460,16 @@ const Sevyn = {
     if (!n || !n.layout) return { x: 0, y: 0, width: 0, height: 0 };
     return n.layout;
   },
-  measureText(text, size, bold, maxWidth) {
-    // Deterministic stand-in: 0.55 * size per char, 1.25 * size per line.
-    // Mirrors the host's measureTextHeight: \n breaks lines, and each
-    // \n-separated segment wraps greedily at maxWidth.
-    const charW = size * 0.55;
+  measureText(text, size, bold, maxWidth, lineHeight, letterSpacing, mono) {
+    // Deterministic stand-in: 0.55 * size per char (0.6 for the mono
+    // face) plus tracking per char, 1.25 * size per line unless the
+    // caller passes its line height. Mirrors the host's
+    // measureTextHeight: \n breaks lines, and each \n-separated
+    // segment wraps greedily at maxWidth.
+    const charW = (mono ? 0.6 : 0.55) * size + (letterSpacing || 0);
+    const lineH = lineHeight || size * 1.25;
     if (!maxWidth || maxWidth <= 0) {
-      return { width: text.length * charW, height: size * 1.25 };
+      return { width: text.length * charW, height: lineH };
     }
     let lines = 0;
     for (const segment of text.split("\n")) {
@@ -486,7 +489,7 @@ const Sevyn = {
     }
     return {
       width: Math.min(text.length * charW, maxWidth),
-      height: lines * size * 1.25,
+      height: lines * lineH,
     };
   },
   present(ops, bg) {

@@ -210,18 +210,29 @@ export interface TopbarTokens {
 export interface TypeStyle {
   lineHeight?: number;
   size: number;
+  tracking?: number;
   weight: string;
 }
 
 export interface TypeTokens {
   body: TypeStyle;
+  callout: TypeStyle;
   caption: TypeStyle;
+  caption1: TypeStyle;
+  caption2: TypeStyle;
   dialogMessage: TypeStyle;
   dialogTitle: TypeStyle;
+  footnote: TypeStyle;
+  headline: TypeStyle;
+  largeTitle: TypeStyle;
   menuLabel: TypeStyle;
   menuShortcut: TypeStyle;
   minimum: number;
   secondary: TypeStyle;
+  subhead: TypeStyle;
+  title1: TypeStyle;
+  title2: TypeStyle;
+  title3: TypeStyle;
   windowTitle: TypeStyle;
 }
 

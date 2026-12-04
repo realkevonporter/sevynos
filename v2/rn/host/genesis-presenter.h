@@ -84,9 +84,10 @@ class GenesisPresenter {
   // Upload one glyph bitmap into the atlas; returns its UV rect, or
   // false when the atlas is full (the caller clears it and retries
   // once).
-  bool atlasGlyph(uint32_t cp, float size, bool bold, Painter& textSource,
-                  float& u0, float& v0, float& u1, float& v1, int& w, int& h,
-                  int& bitmapLeft, int& bitmapTop, int& advance);
+  bool atlasGlyph(uint32_t cp, float size, bool bold, bool mono,
+                  Painter& textSource, float& u0, float& v0, float& u1,
+                  float& v1, int& w, int& h, int& bitmapLeft, int& bitmapTop,
+                  int& advance);
   void clearAtlas();
   // GL texture for an image path (uploads on first use).
   uint32_t imageTexture(const std::string& path, Painter& textSource,
@@ -125,8 +126,8 @@ class GenesisPresenter {
     float u0, v0, u1, v1;
     int w, h, bitmapLeft, bitmapTop, advance;
   };
-  // Key: (bold << 56) | (ceil(size) << 32) | codepoint — same key
-  // shape as Painter::glyphFor, so the two caches agree.
+  // Key: (bold << 56) | (mono << 57) | (ceil(size) << 32) | codepoint
+  // — same key shape as Painter::glyphFor, so the two caches agree.
   std::vector<std::pair<uint64_t, AtlasEntry>> atlas_;
   // Image textures, keyed by absolute path.
   struct ImageTex {

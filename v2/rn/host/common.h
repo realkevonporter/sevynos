@@ -23,8 +23,18 @@ struct DrawOp {
   float radius = 0;
   // Text.
   std::string text;
-  float fontSize = 14;
+  // The system default is the macOS body size (13pt); the renderer
+  // always sends an explicit size, this is only the fallback.
+  float fontSize = 13;
   bool fontBold = false;
+  // Line height in px (0 = the legacy 1.25 x fontSize fallback the
+  // C++ paths use when no height is supplied — the JS renderer always
+  // sends one, from the style or the token body ratio). Letter
+  // spacing in pt (SF tracking; 0 = none). fontMono selects the
+  // monospaced system face (DejaVu Sans Mono, staged in the image).
+  float lineHeight = 0;
+  float letterSpacing = 0;
+  bool fontMono = false;
   // Text alignment within (x, y, w): 0 left, 1 centre, 2 right.
   int align = 0;
   // Image: absolute path in the image (assets are staged under /usr/share/sevyn/shell/).
