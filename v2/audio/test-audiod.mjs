@@ -327,6 +327,13 @@ async function main() {
     names.join(","),
   );
   check(
+    "scan: recurses into subdirectories (whole drive)",
+    scan.ok &&
+      names.includes("nested.wav") &&
+      (scan.tracks || []).some((t) => t.path.includes("/sub/nested.wav")),
+    names.join(","),
+  );
+  check(
     "scan: skips undecodable files, never fails",
     scan.ok && !names.includes("not-audio.wav") && !names.includes("truncated.wav"),
     names.join(","),
