@@ -174,6 +174,16 @@ declare global {
     // empty when no window is focused — the desktop). Only the
     // shell subscribes: its top bar shows the active app's name.
     onFocusChanged(fn: (ev: { appId: string; title: string }) => void): void;
+    // Displays (P5): the bridge display ops, for the Settings
+    // Displays section. getDisplayStatus returns the compositor's
+    // `display-status` reply JSON as a string (mode + outputs +
+    // modes); "" when the compositor cannot be reached.
+    // setDisplayMode(mode, side) arms mirror/extend; setDisplayOutput
+    // (output, w, h) sets a secondary output's mode. Both return
+    // false when the shape is bad or the bridge op fails.
+    getDisplayStatus(): string;
+    setDisplayMode(mode: string, side: string): boolean;
+    setDisplayOutput(output: string, w: number, h: number): boolean;
     closeApp(): boolean;
     // Window state (app windows only): minimize hides the window
     // (a dock click restores it through the focus path); maximize /

@@ -161,8 +161,9 @@ void CompositorBridge::dropLocked() {
   inboxCv_.notify_all();
 }
 
-bool CompositorBridge::sendOp(const std::string& op, const std::string& json,
-                              std::string& error) {
+bool CompositorBridge::sendOpReply(const std::string& op,
+                                   const std::string& json,
+                                   std::string& reply, std::string& error) {
   // Arm the waiter BEFORE writing: on loopback the reply can
   // arrive before this thread would otherwise set waitingOp_,
   // and the reader would discard it as a reply nobody waits for.
@@ -213,9 +214,17 @@ bool CompositorBridge::sendOp(const std::string& op, const std::string& json,
     error = stopping_ ? "compositor unavailable" : "compositor timeout";
     return false;
   }
-  std::string reply = pendingReply_;
+  reply = pendingReply_;
   pendingReply_.clear();
   lk.unlock();
+  return true;
+}
+
+bool CompositorBridge::sendOp(const std::string& op, const std::string& json,
+                              std::string& error) {
+  std::string reply;
+  if (!sendOpReply(op, json, reply, error))
+    return false;
   if (jsonOk(reply))
     return true;
   std::string err = jsonStringField(reply, "error");
@@ -407,6 +416,43 @@ bool CompositorBridge::menuClose(const std::string& session,
   std::string json =
       "{\"v\":1,\"op\":\"menu-close\",\"session\":\"" + session + "\"}";
   return sendOp("menu-close", json, error);
+}
+
+// Displays (P5, Genesis `display.rs`). The status reply carries
+// the mode + outputs + modes, so it returns the reply line itself
+// (the caller parses it); a non-ok reply is still a failure, with
+// the compositor's error. The mode/output ops only arm the change.
+bool CompositorBridge::displayStatus(std::string& statusJson,
+                                     std::string& error) {
+  std::string reply;
+  if (!sendOpReply("display-status", "{\"v\":1,\"op\":\"display-status\"}",
+                   reply, error))
+    return false;
+  if (jsonOk(reply)) {
+    statusJson = reply;
+    return true;
+  }
+  std::string err = jsonStringField(reply, "error");
+  error = err.empty() ? "compositor error: " + reply.substr(0, 128) : err;
+  return false;
+}
+
+bool CompositorBridge::displayMode(const std::string& mode,
+                                   const std::string& side,
+                                   std::string& error) {
+  std::string json = "{\"v\":1,\"op\":\"display-mode\",\"mode\":\"" + mode +
+                     "\",\"side\":\"" + side + "\"}";
+  return sendOp("display-mode", json, error);
+}
+
+bool CompositorBridge::displayOutput(const std::string& output, int w, int h,
+                                     std::string& error) {
+  char buf[256];
+  snprintf(buf, sizeof(buf),
+           "{\"v\":1,\"op\":\"display-output\",\"output\":\"%s\",\"w\":%d,"
+           "\"h\":%d}",
+           output.c_str(), w, h);
+  return sendOp("display-output", buf, error);
 }
 
 } // namespace sevyn

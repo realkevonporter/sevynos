@@ -961,17 +961,21 @@ check("settings: channel switch applies and logs", () => {
   // Timezone, Apply, echo-ai, plan-ai, key input, Save key, Clear key,
   // God toggle, login server, auth key, Join, Agent toggle, Forget,
   // Shut Down, Restart, Default, Solid, Cosmic, Minimal, macOS,
-  // macOS Light, Frost, Glow, neutral, violet, coral, teal, rose, sky] — 33:
+  // macOS Light, Frost, Glow, neutral, violet, coral, teal, rose, sky,
+  // Mirror, Extend, 1920x1080, 1280x720] — 37:
   // the accent swatches always render (after the wallpaper swatches,
   // which only show for the solid style), so they join the order here
-  // too. Stable -> Sync Now -> Timezone -> Apply -> echo-ai
+  // too, and the Displays section (HDMI P5) adds Mirror, Extend,
+  // and the secondary's two mode pills after them. Stable -> Sync Now
+  // -> Timezone -> Apply -> echo-ai
   // -> plan-ai -> key input -> Save key -> Clear key -> God toggle ->
   // login server -> auth key -> Join -> Agent toggle -> Forget ->
   // Shut Down -> Restart -> Default -> Solid -> Cosmic -> Minimal ->
   // macOS -> macOS Light -> Frost -> Glow -> neutral -> violet -> coral ->
-  // teal -> rose -> sky -> Scan -> Nightly. Stable
-  // is 3rd, Nightly 2nd, so 32 Tabs wrap back to Nightly.
-  pressTab(32);
+  // teal -> rose -> sky -> Mirror -> Extend -> 1920x1080 -> 1280x720
+  // -> Scan -> Nightly. Stable
+  // is 3rd, Nightly 2nd, so 36 Tabs wrap back to Nightly.
+  pressTab(36);
   pressEnter();
   assert.ok(Sevyn._logs.includes("SETTINGS channel=nightly"), "channel switched back");
   // Nightly -> Stable -> Sync Now -> Timezone -> Apply -> echo-ai ->
@@ -1136,6 +1140,107 @@ check("settings: wallpaper style + color apply and log", () => {
   assert.ok(
     texts.some((t) => t.includes("Applies when Settings closes.")),
     "applies-on-close note shown",
+  );
+});
+
+// Displays (HDMI P5): the section lists the arrangement buttons
+// (Mirror / Extend) and both outputs with their modes; tapping
+// Extend arms extend mode live and persists the pref, and tapping
+// a secondary's mode applies it live and remembers it. The mock's
+// display status starts mirrored with SEVYN-1 (built-in) and
+// SEVYN-2 (external, 1920x1080 + 1280x720).
+check("settings: displays mirror/extend + per-output mode", () => {
+  // Reset the mock's display status (the mock is shared across the
+  // file, so an earlier check could have left it extended).
+  const secondary = Sevyn._displayStatus.outputs.find((o) => o.name === "SEVYN-2");
+  Sevyn._displayStatus.mode = "mirror";
+  Sevyn._displayStatus.side = "right";
+  if (secondary) {
+    secondary.mode_w = 1920;
+    secondary.mode_h = 1080;
+  }
+  Sevyn._setDisplayModeCalls = [];
+  Sevyn._setDisplayOutputCalls = [];
+  let displayMode = "mirror";
+  let displaySide = "right";
+  let displayOutputs = "";
+  const handler = (cmd) => {
+    if (cmd === "sevyn update status") return "0\nversion=1 channel=nightly active=A\n";
+    if (cmd === "sevyn ai list") return "0\nselected=echo-ai backends=echo-ai,plan-ai\n";
+    if (cmd === "sevyn code status")
+      return "0\nrunning: yes\nserving: yes\nversion: 4.105.0\\nterminal-shell: /usr/local/bin/sevyn\\n";
+    if (cmd === "sevyn settings get displayMode")
+      return `0\ndisplayMode=${displayMode}\n`;
+    if (cmd === "sevyn settings get displaySide")
+      return `0\ndisplaySide=${displaySide}\n`;
+    if (cmd === "sevyn settings get displayOutputs")
+      return `0\ndisplayOutputs=${displayOutputs}\n`;
+    if (cmd.startsWith("sevyn settings set displayMode ")) {
+      displayMode = cmd.slice("sevyn settings set displayMode ".length);
+      return "0\n";
+    }
+    if (cmd.startsWith("sevyn settings set displaySide ")) {
+      displaySide = cmd.slice("sevyn settings set displaySide ".length);
+      return "0\n";
+    }
+    if (cmd.startsWith("sevyn settings set displayOutputs ")) {
+      displayOutputs = cmd.slice("sevyn settings set displayOutputs ".length);
+      return "0\n";
+    }
+    return "0\n";
+  };
+  loadAs(
+    {
+      id: "settings",
+      name: "Settings",
+      color: "#6b7280",
+      glyph: "S",
+      permissions: ["cli.exec"],
+    },
+    settingsBundle,
+    handler,
+  );
+  let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(texts.includes("Displays"), "displays section shown");
+  assert.ok(texts.includes("Mirror"), "mirror button shown");
+  assert.ok(texts.includes("Extend"), "extend button shown");
+  assert.ok(
+    texts.some((t) => t.includes("SEVYN-1")),
+    "primary output shown",
+  );
+  assert.ok(
+    texts.some((t) => t.includes("SEVYN-2")),
+    "secondary output shown",
+  );
+  assert.ok(texts.includes("1920x1080 ★"), "secondary preferred mode shown");
+  assert.ok(texts.includes("1280x720"), "secondary lower mode shown");
+  assert.ok(
+    texts.some((t) => t.includes("mode is fixed")),
+    "primary read-only note shown",
+  );
+  // Extend: the live mode flips, the pref persists, and the side
+  // picker appears.
+  tapText("Extend", 15);
+  assert.ok(
+    Sevyn._setDisplayModeCalls.some((c) => c[0] === "extend" && c[1] === "right"),
+    "extend applied live with the remembered side",
+  );
+  assert.strictEqual(displayMode, "extend", "extend pref persisted");
+  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(texts.includes("Left"), "side picker appears in extend");
+  assert.ok(texts.includes("Right"), "right side button shown");
+  // A secondary mode: applied live and remembered.
+  tapText("1280x720", 15);
+  assert.ok(
+    Sevyn._setDisplayOutputCalls.some(
+      (c) => c[0] === "SEVYN-2" && c[1] === 1280 && c[2] === 720,
+    ),
+    "1280x720 applied live to SEVYN-2",
+  );
+  assert.strictEqual(displayOutputs, "SEVYN-2=1280x720", "per-output mode remembered");
+  assert.ok(
+    Sevyn._logs.includes("SETTINGS displayOutput SEVYN-2=1280x720"),
+    "output apply logged",
   );
 });
 

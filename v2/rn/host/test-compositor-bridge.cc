@@ -184,6 +184,16 @@ class FakeCompositor {
     std::lock_guard<std::mutex> lk(mutex_);
     return openMenu_;
   }
+  // Displays (HDMI P5): the arrangement the fake is in and the
+  // raw display lines received.
+  std::string displayMode() {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return displayMode_;
+  }
+  std::vector<std::string> displayLines() {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return displayLines_;
+  }
 
  private:
   void closeConn() {
@@ -285,6 +295,60 @@ class FakeCompositor {
       openMenu_.clear();
       return ok;
     }
+    if (op == "display-status") {
+      displayLines_.push_back(line);
+      std::string reply =
+          "{\"v\":1,\"ok\":true,\"op\":\"display-status\",\"mode\":\"" +
+          displayMode_ + "\",\"side\":\"" + displaySide_ +
+          "\",\"outputs\":[{\"name\":\"SEVYN-1\",\"x\":0,\"y\":0,\"w\":1920,"
+          "\"h\":1080,\"primary\":true,\"mode_w\":1920,\"mode_h\":1080,"
+          "\"refresh\":60,\"scale\":1,\"modes\":[{\"w\":1920,\"h\":1080,"
+          "\"refresh\":60,\"preferred\":true}]},{\"name\":\"SEVYN-2\","
+          "\"x\":1920,\"y\":0,\"w\":1920,\"h\":1080,\"primary\":false,"
+          "\"mode_w\":" +
+          std::to_string(displayOutputW_) +
+          ",\"mode_h\":" + std::to_string(displayOutputH_) +
+          ",\"refresh\":60,\"scale\":1,\"modes\":[{\"w\":1920,\"h\":1080,"
+          "\"refresh\":60,\"preferred\":true},{\"w\":1280,\"h\":720,"
+          "\"refresh\":60,\"preferred\":false}]}]}";
+      return reply;
+    }
+    if (op == "display-mode") {
+      displayLines_.push_back(line);
+      std::string mode = field(line, "mode");
+      std::string side = field(line, "side");
+      if (mode != "mirror" && mode != "extend") {
+        snprintf(buf, sizeof(buf), err.c_str(), "unknown mode");
+        return buf;
+      }
+      if (side != "left" && side != "right") {
+        snprintf(buf, sizeof(buf), err.c_str(), "unknown side");
+        return buf;
+      }
+      displayMode_ = mode;
+      displaySide_ = side;
+      return ok;
+    }
+    if (op == "display-output") {
+      displayLines_.push_back(line);
+      std::string output = field(line, "output");
+      int w = fieldInt(line, "w");
+      int h = fieldInt(line, "h");
+      // The fake has one secondary (SEVYN-2) with two reported
+      // modes; the primary's mode is fixed, and an unreported
+      // size is refused — the same shape as the real compositor.
+      if (output != "SEVYN-2" || w <= 0 || h <= 0) {
+        snprintf(buf, sizeof(buf), err.c_str(), "unknown output");
+        return buf;
+      }
+      if (!((w == 1920 && h == 1080) || (w == 1280 && h == 720))) {
+        snprintf(buf, sizeof(buf), err.c_str(), "unknown mode");
+        return buf;
+      }
+      displayOutputW_ = w;
+      displayOutputH_ = h;
+      return ok;
+    }
     snprintf(buf, sizeof(buf), err.c_str(), "unknown op");
     return buf;
   }
@@ -358,6 +422,13 @@ class FakeCompositor {
   std::vector<std::string> menus_;
   std::vector<std::string> menuLines_;
   std::string openMenu_;
+  // Displays (HDMI P5): the arrangement the fake is in, the
+  // secondary's current mode, and the raw display lines received.
+  std::string displayMode_ = "mirror";
+  std::string displaySide_ = "right";
+  int displayOutputW_ = 1920;
+  int displayOutputH_ = 1080;
+  std::vector<std::string> displayLines_;
 };
 
 // --- one-shot control-socket client -----------------------------------
@@ -828,6 +899,86 @@ int main() {
                         error) &&
               error == "compositor unavailable",
           "menu-set without a compositor fails fast", error);
+    srv->stop();
+  }
+
+  // 9. Display ops (HDMI P5): the status reply carries the mode,
+  // the side, and both outputs with their modes; the mode op arms
+  // extend and the output op sets a secondary's mode. The fake
+  // compositor refuses a bad mode, the primary's mode, and an
+  // unreported size — the same shape as the real compositor.
+  {
+    Fixture f;
+    auto srv = makeServer(f, session);
+    std::string error;
+    std::string status;
+    check(srv->displayStatus(status, error), "display-status", error);
+    check(status.find("\"op\":\"display-status\"") != std::string::npos &&
+              status.find("\"mode\":\"mirror\"") != std::string::npos &&
+              status.find("\"side\":\"right\"") != std::string::npos &&
+              status.find("\"name\":\"SEVYN-1\"") != std::string::npos &&
+              status.find("\"primary\":true") != std::string::npos &&
+              status.find("\"name\":\"SEVYN-2\"") != std::string::npos &&
+              status.find("\"modes\":[") != std::string::npos,
+          "display-status carries mode + side + both outputs with modes",
+          status);
+    check(srv->displayMode("extend", "left", error), "display-mode extend",
+          error);
+    check(f.fake.displayMode() == "extend", "fake is in extend");
+    check(srv->displayStatus(status, error) &&
+              status.find("\"mode\":\"extend\"") != std::string::npos &&
+              status.find("\"side\":\"left\"") != std::string::npos,
+          "display-status follows the mode change", status);
+    check(!srv->displayMode("side-by-side", "left", error),
+          "a bad display mode is refused", error);
+    error.clear();
+    check(!srv->displayMode("extend", "up", error),
+          "a bad display side is refused", error);
+    error.clear();
+    check(srv->displayOutput("SEVYN-2", 1280, 720, error),
+          "display-output sets the secondary's mode", error);
+    check(srv->displayStatus(status, error) &&
+              status.find("\"name\":\"SEVYN-2\"") != std::string::npos &&
+              status.find("\"mode_w\":1280") != std::string::npos &&
+              status.find("\"mode_h\":720") != std::string::npos,
+          "display-status follows the output change", status);
+    check(!srv->displayOutput("SEVYN-1", 1920, 1080, error),
+          "the primary's mode is refused", error);
+    error.clear();
+    check(!srv->displayOutput("SEVYN-2", 800, 600, error),
+          "an unreported mode is refused", error);
+    error.clear();
+    check(!srv->displayOutput("SEVYN-9", 1920, 1080, error),
+          "an unknown output is refused", error);
+    error.clear();
+    std::vector<std::string> dlines = f.fake.displayLines();
+    check(dlines.size() >= 3 &&
+              dlines[0].find("\"op\":\"display-status\"") !=
+                  std::string::npos &&
+              dlines[1].find("\"op\":\"display-mode\"") !=
+                  std::string::npos &&
+              dlines[1].find("\"mode\":\"extend\"") != std::string::npos &&
+              dlines[1].find("\"side\":\"left\"") != std::string::npos,
+          "display lines are v1 ops with the mode + side");
+    srv->stop();
+  }
+
+  // 9b. No compositor: the display ops fail fast.
+  {
+    std::string dir = tmpDir();
+    std::string ctlSock = dir + "/runtime.sock";
+    auto srv = std::make_unique<RuntimeControlServer>(
+        "browser", ctlSock, session, dir + "/no-such-compositor.sock");
+    check(srv->start(), "control server starts without a compositor");
+    std::string error;
+    std::string status;
+    check(!srv->displayStatus(status, error) &&
+              error == "compositor unavailable",
+          "display-status without a compositor fails fast", error);
+    error.clear();
+    check(!srv->displayMode("extend", "left", error) &&
+              error == "compositor unavailable",
+          "display-mode without a compositor fails fast", error);
     srv->stop();
   }
 

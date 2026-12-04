@@ -1363,7 +1363,7 @@ def main():
           r.stdout.strip() == "wallpaperStyle=default", r.stdout + r.stderr)
 
     # --- settings: onboarding keys (first-boot setup) ---
-    # The eleven-key store: every new key round-trips, an invalid
+    # The fourteen-key store: every new key round-trips, an invalid
     # value is refused (exit 1, file untouched), and a set writes
     # one complete valid JSON file (atomic temp+rename — no .tmp
     # left behind, no torn half).
@@ -1377,6 +1377,9 @@ def main():
         ("mode", "light", "dark"),
         ("accent", "coral", "violet"),
         ("filesView", "grid", "list"),
+        ("displayMode", "extend", "mirror"),
+        ("displaySide", "left", "right"),
+        ("displayOutputs", "SEVYN-2=1920x1080", ""),
     ]
     for key, good, default in onboarding_cases:
         r = run_cli(binary, ["settings", "get", key], settings_env)
@@ -1403,6 +1406,11 @@ def main():
         ("mode", "blue"),
         ("accent", "orange"),
         ("filesView", "icons"),
+        ("displayMode", "side-by-side"),
+        ("displaySide", "up"),
+        ("displayOutputs", 'SEVYN-2="1920x1080"'),
+        ("displayOutputs", "SEVYN-2=1920"),
+        ("displayOutputs", "SEVYN-2=0x1080"),
     ]
     for key, bad in invalid_cases:
         before = Path(settings_path).read_text()
@@ -1411,13 +1419,14 @@ def main():
         check(f"settings set: refused {key} leaves the file alone",
               Path(settings_path).read_text() == before)
     # The file on disk is one complete valid JSON object with all
-    # eleven keys, and no temp file survives the write.
+    # fourteen keys, and no temp file survives the write.
     stored = json.loads(Path(settings_path).read_text())
-    check("settings file: valid JSON with all eleven keys",
+    check("settings file: valid JSON with all fourteen keys",
           set(stored) == {"wallpaperStyle", "wallpaperColor",
                           "onboardingCompleted", "onboardingStep",
                           "language", "region", "timezone",
-                          "sevynIdHandle", "mode", "accent", "filesView"},
+                          "sevynIdHandle", "mode", "accent", "filesView",
+                          "displayMode", "displaySide", "displayOutputs"},
           str(sorted(stored)))
     check("settings file: no .tmp left behind",
           not Path(settings_path + ".tmp").exists())

@@ -172,6 +172,17 @@ declare global {
     // empty when no window is focused — the desktop). Only the
     // shell subscribes: its top bar shows the active app's name.
     onFocusChanged(fn: (ev: { appId: string; title: string }) => void): void;
+    // Displays (P5): the bridge display ops. getDisplayStatus
+    // returns the compositor's `display-status` reply JSON as a
+    // string (mode + outputs + modes); "" when the compositor
+    // cannot be reached. setDisplayMode(mode, side) arms
+    // mirror/extend; setDisplayOutput(output, w, h) sets a
+    // secondary output's mode. Both return false when the shape is
+    // bad or the bridge op fails. The shell uses them to apply the
+    // remembered display prefs at startup (Settings owns the UI).
+    getDisplayStatus(): string;
+    setDisplayMode(mode: string, side: string): boolean;
+    setDisplayOutput(output: string, w: number, h: number): boolean;
     closeApp(): boolean;
     // Lock (P3, `sevyn-rn-host --lock` only): verify the entered
     // 6-digit code against the passcode record. Synchronous

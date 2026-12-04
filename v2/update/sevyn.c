@@ -1642,6 +1642,9 @@ static int cmd_files(int argc, char **argv)
 #define DEFAULT_MODE "dark"
 #define DEFAULT_ACCENT "violet"
 #define DEFAULT_FILESVIEW "list"
+#define DEFAULT_DISPLAY_MODE "mirror"
+#define DEFAULT_DISPLAY_SIDE "right"
+#define DEFAULT_DISPLAY_OUTPUTS ""
 
 static const char *settings_path(void)
 {
@@ -1757,6 +1760,64 @@ static int valid_files_view(const char *v)
     return strcmp(v, "list") == 0 || strcmp(v, "grid") == 0;
 }
 
+static int valid_display_mode(const char *v)
+{
+    /* The display arrangement (HDMI P5): mirror (one logical
+       output, the same scene everywhere) or extend (a wide desktop,
+       secondaries beside the primary). Picked in Settings →
+       Displays. */
+    return strcmp(v, "mirror") == 0 || strcmp(v, "extend") == 0;
+}
+
+static int valid_display_side(const char *v)
+{
+    /* The extend side (HDMI P5): which side of the primary a
+       secondary output sits on. Picked in Settings → Displays. */
+    return strcmp(v, "left") == 0 || strcmp(v, "right") == 0;
+}
+
+static int valid_display_outputs(const char *v)
+{
+    /* The per-output remembered modes (HDMI P5): a comma-separated
+       list of NAME=WxH pairs, e.g. "SEVYN-2=1920x1080" — one pair
+       per secondary output, applied when the output is present.
+       Empty means no mode remembered. The value carries no quotes
+       or spaces: write_settings writes values unescaped, so a
+       JSON object here would corrupt /data/settings.json. Each
+       name is an output name (letters, digits, '-' and '_'); each
+       size is two positive integers in a sane range. */
+    if (v[0] == '\0')
+        return 1;
+    const char *p = v;
+    for (;;) {
+        /* NAME= */
+        const char *eq = strchr(p, '=');
+        if (!eq || eq == p)
+            return 0;
+        for (const char *c = p; c < eq; c++) {
+            if (!((*c >= 'A' && *c <= 'Z') || (*c >= 'a' && *c <= 'z') ||
+                  (*c >= '0' && *c <= '9') || *c == '-' || *c == '_'))
+                return 0;
+        }
+        /* WxH */
+        char *end = NULL;
+        long w = strtol(eq + 1, &end, 10);
+        if (end == eq + 1 || w < 1 || w > 16384 || *end != 'x')
+            return 0;
+        const char *hstart = end + 1;
+        long h = strtol(hstart, &end, 10);
+        if (end == hstart || h < 1 || h > 16384)
+            return 0;
+        if (*end == '\0')
+            return 1;
+        if (*end != ',')
+            return 0;
+        p = end + 1;
+        if (*p == '\0')
+            return 0;
+    }
+}
+
 typedef int (*settings_validator)(const char *v);
 
 typedef struct {
@@ -1778,6 +1839,9 @@ static const settings_key_def SETTINGS_KEYS[] = {
     {"mode", DEFAULT_MODE, valid_mode},
     {"accent", DEFAULT_ACCENT, valid_accent},
     {"filesView", DEFAULT_FILESVIEW, valid_files_view},
+    {"displayMode", DEFAULT_DISPLAY_MODE, valid_display_mode},
+    {"displaySide", DEFAULT_DISPLAY_SIDE, valid_display_side},
+    {"displayOutputs", DEFAULT_DISPLAY_OUTPUTS, valid_display_outputs},
 };
 #define SETTINGS_NKEYS (sizeof(SETTINGS_KEYS) / sizeof(SETTINGS_KEYS[0]))
 

@@ -2003,6 +2003,66 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
            }
            return jsi::Value::undefined();
          });
+  // Displays (P5, design §6.1): the bridge display ops, for the
+  // Settings Displays section. getDisplayStatus returns the
+  // compositor's `display-status` reply JSON as a string (mode +
+  // outputs + modes); "" when the compositor cannot be reached.
+  // setDisplayMode(mode, side) arms mirror/extend (side "left" /
+  // "right", extend only); setDisplayOutput(output, w, h) sets a
+  // secondary output's mode. Both return false when the shape is
+  // bad or the bridge op fails ("unknown output", "primary output
+  // mode is fixed", "no mode at that size"). The ops only arm the
+  // change — the compositor applies it on its next round.
+  hostFn("getDisplayStatus", 0,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*,
+                size_t) {
+           if (!runtimeControl_)
+             return jsi::String::createFromUtf8(rt, "");
+           std::string statusJson;
+           std::string error;
+           if (!runtimeControl_->displayStatus(statusJson, error)) {
+             logLine("DISPLAY getDisplayStatus failed: %s", error.c_str());
+             return jsi::String::createFromUtf8(rt, "");
+           }
+           return jsi::String::createFromUtf8(rt, statusJson);
+         });
+  hostFn("setDisplayMode", 2,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+                size_t count) {
+           if (count < 2 || !args[0].isString() || !args[1].isString() ||
+               !runtimeControl_)
+             return jsi::Value(false);
+           std::string mode = jsString(rt, args[0]);
+           std::string side = jsString(rt, args[1]);
+           if (mode != "mirror" && mode != "extend")
+             return jsi::Value(false);
+           if (side != "left" && side != "right")
+             return jsi::Value(false);
+           std::string error;
+           if (!runtimeControl_->displayMode(mode, side, error)) {
+             logLine("DISPLAY setDisplayMode failed: %s", error.c_str());
+             return jsi::Value(false);
+           }
+           return jsi::Value(true);
+         });
+  hostFn("setDisplayOutput", 3,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+                size_t count) {
+           if (count < 3 || !args[0].isString() || !args[1].isNumber() ||
+               !args[2].isNumber() || !runtimeControl_)
+             return jsi::Value(false);
+           std::string output = jsString(rt, args[0]);
+           int w = (int)jsNumber(rt, args[1], 0);
+           int h = (int)jsNumber(rt, args[2], 0);
+           if (output.empty() || w <= 0 || h <= 0)
+             return jsi::Value(false);
+           std::string error;
+           if (!runtimeControl_->displayOutput(output, w, h, error)) {
+             logLine("DISPLAY setDisplayOutput failed: %s", error.c_str());
+             return jsi::Value(false);
+           }
+           return jsi::Value(true);
+         });
   hostFn("closeApp", 0,
          [this](jsi::Runtime&, const jsi::Value&, const jsi::Value*,
                 size_t) {
