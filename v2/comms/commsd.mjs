@@ -187,12 +187,21 @@ async function sevynidBegin() {
   const { verifier, challenge } = pkcePair();
   const state = b64u(randomBytes(16));
   sevynidPending = { verifier, state, createdAt: Date.now() };
+  // Scope (MSC2967): the token must carry the Matrix C-S API
+  // scope, not just `openid` — Synapse introspects the token and
+  // refuses the C-S API without it, so /whoami fails with 401
+  // "Token doesn't grant access to the Matrix C-S API" and the
+  // exchange fails even though MAS issued the token (the
+  // on-device "code was rejected" failure, 2026-12-04). The
+  // device scope is allocated by MAS for the session (it
+  // generates a device ID when the client doesn't pass one), so
+  // only the api:* scope needs requesting here.
   const authorizeUrl =
     `${masEndpoint("/authorize")}?` +
     new URLSearchParams({
       client_id: MAS_CLIENT_ID,
       response_type: "code",
-      scope: "openid",
+      scope: "openid urn:matrix:org.matrix.msc2967.client:api:*",
       redirect_uri: MAS_REDIRECT_URI,
       code_challenge: challenge,
       code_challenge_method: "S256",
