@@ -359,6 +359,11 @@ static void print_usage(FILE *f)
             "                              (default /data/camera/…)\n"
             "  sevyn camera decode <jpeg> <rgba> [maxPixels]\n"
             "                              JPEG -> RGBA + PNG sidecar\n"
+            "  sevyn camera stream start [w h]\n"
+            "                              live preview stream into shared\n"
+            "                              memory (~30 fps, JSON)\n"
+            "  sevyn camera stream status stream state + fps (JSON)\n"
+            "  sevyn camera stream stop   stop the live preview stream\n"
             "  sevyn music [--socket <path>] <verb>\n"
             "                              talk to an audiod other than the\n"
             "                              system one (the harness runs its\n"
@@ -7331,6 +7336,32 @@ static int cmd_camera(int argc, char **argv)
         else
             snprintf(cmd, sizeof(cmd), "DECODE %s %s", argv[3], argv[4]);
         return camera_roundtrip(cmd);
+    }
+    if (strcmp(verb, "stream") == 0) {
+        if (argc < 4)
+            return usage();
+        if (strcmp(argv[3], "start") == 0) {
+            if (argc != 4 && argc != 6)
+                return usage();
+            char cmd[128];
+            if (argc == 6)
+                snprintf(cmd, sizeof(cmd), "STREAM_START %s %s", argv[4],
+                         argv[5]);
+            else
+                snprintf(cmd, sizeof(cmd), "STREAM_START");
+            return camera_roundtrip(cmd);
+        }
+        if (strcmp(argv[3], "stop") == 0) {
+            if (argc != 4)
+                return usage();
+            return camera_roundtrip("STREAM_STOP");
+        }
+        if (strcmp(argv[3], "status") == 0) {
+            if (argc != 4)
+                return usage();
+            return camera_roundtrip("STREAM_STATUS");
+        }
+        return usage();
     }
     return usage();
 }

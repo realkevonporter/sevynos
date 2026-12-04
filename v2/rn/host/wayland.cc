@@ -1771,10 +1771,27 @@ void Wayland::tickGenesis() {
 void Wayland::present(const std::vector<DrawOp>& ops, uint32_t bg) {
   pendingOps_ = ops;
   pendingBg_ = bg;
+  liveImagePresent_ = false;
+  for (const auto& op : ops) {
+    if (op.kind == DrawOp::Kind::LiveImage) {
+      liveImagePresent_ = true;
+      break;
+    }
+  }
   if (!configured_) {
     havePending_ = true; // first configure will flush
     return;
   }
+  doPresent();
+}
+
+void Wayland::maybeRepaintLiveImage() {
+  if (!liveImagePresent_ || !configured_ || !surface_)
+    return;
+  uint64_t seq = painter().liveCameraSeq();
+  if (seq == 0 || seq == liveSeq_)
+    return;
+  liveSeq_ = seq;
   doPresent();
 }
 

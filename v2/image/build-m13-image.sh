@@ -404,7 +404,7 @@ gcc -O2 -Wall -Wextra -o "$BUILD_TMP/sevyn" \
 # below stages camd's library closure (libjpeg.so.8, libpng16)
 # into the image with the binary.
 gcc -O2 -Wall -Wextra -Werror -o "$BUILD_TMP/sevyn-camd" \
-  "$ROOT/camera/camd.c" -ljpeg -lpng -lz
+  "$ROOT/camera/camd.c" -pthread -ljpeg -lpng -lz
 # --- audiod (native audio service) --------------------------------------
 # The audio daemon (v2/audio): C + libasound, decodes local audio
 # files in-process (vendored minimp3/dr_flac/stb_vorbis + own WAV

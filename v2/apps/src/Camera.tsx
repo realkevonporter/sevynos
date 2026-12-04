@@ -6,13 +6,20 @@
 // real JPEG straight from the sensor, and the gallery reads the
 // same /data/photos store Photos counts (App.tsx countPhotos()).
 //
-//   camera view  — live preview (polls `sevyn camera preview`,
-//                  one frame a second — the shell has no push
-//                  channel for frames, so the app polls; the
-//                  interval is created in useEffect and cleared on
-//                  unmount/view change, the same pattern as the
-//                  video-frame pump in applications/camera),
-//                  shutter saves to /data/photos.
+//   camera view  — live preview: the app starts camd's stream
+//                  (`sevyn camera stream start`) and renders one
+//                  live image; the host paints the current frame
+//                  from camd's shared-memory framebuffer and
+//                  re-presents on every new frame (~30 fps), so no
+//                  per-frame re-render or PNG round-trip. A 2 s
+//                  status poll renews the stream's 5 s lease (and
+//                  restarts the stream if it died). If the stream
+//                  cannot start, the app falls back to polling
+//                  `sevyn camera preview` once a second (the old
+//                  path — the shell has no push channel for frames,
+//                  so the fallback polls; the interval is created
+//                  in useEffect and cleared on unmount/view change).
+//                  Shutter saves to /data/photos.
 //   gallery      — the photos in /data/photos, newest first.
 //   viewer       — one photo full-size (`sevyn camera decode`
 //                  renders the JPEG to a PNG the shell can draw).
@@ -39,6 +46,7 @@ const PHOTOS_DIR = "/data/photos";
 const CAMERA_DIR = "/data/camera";
 const CONSENT_FILE = ".consent";
 const PREVIEW_POLL_MS = 1000;
+const STREAM_RENEW_MS = 2000;
 
 type Photo = { name: string; path: string };
 type ViewMode = "camera" | "gallery" | "viewer";
@@ -182,6 +190,7 @@ export function Camera(): React.ReactElement {
   const [photos, setPhotos] = React.useState<Photo[]>(() => readPhotos());
   const [view, setView] = React.useState<ViewMode>("camera");
   const [previewPng, setPreviewPng] = React.useState<string | null>(null);
+  const [liveMode, setLiveMode] = React.useState<boolean>(false);
   const [previewError, setPreviewError] = React.useState<string>("");
   const [capturing, setCapturing] = React.useState<boolean>(false);
   const [saved, setSaved] = React.useState<string>("");
@@ -221,27 +230,106 @@ export function Camera(): React.ReactElement {
     }
   }
 
-  // Live preview: one frame a second while the camera view is up.
-  // (The shell has no push channel for frames, so the app polls —
-  // a self-rescheduling setTimeout, not setInterval: the host
-  // installs setTimeout / clearTimeout only — there is no setInterval
-  // in the app's runtime. The timeout is cleared on unmount/view
-  // change.)
+  // Live preview while the camera view is up. First choice is
+  // camd's stream: the app renders one live image and the host
+  // re-presents on every new frame (~30 fps). If the stream cannot
+  // start, the app falls back to polling `sevyn camera preview`
+  // once a second. Both paths use a self-rescheduling setTimeout,
+  // not setInterval: the host installs setTimeout / clearTimeout
+  // only — there is no setInterval in the app's runtime. The
+  // timers are cleared on unmount/view change, and the stream is
+  // stopped there too.
   React.useEffect(() => {
     if (view !== "camera" || !consent || !permitted || !status.available)
       return undefined;
-    void fetchPreview();
     let stopped = false;
+    let streamOn = false;
+    let renewFails = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let renewTimer: ReturnType<typeof setTimeout> | undefined;
+    // Fallback poll: one PNG frame a second (see fetchPreview).
     const tick = (): void => {
-      if (stopped) return;
+      if (stopped || streamOn) return;
       void fetchPreview();
-      if (!stopped) timer = setTimeout(tick, PREVIEW_POLL_MS);
+      if (!stopped && !streamOn) timer = setTimeout(tick, PREVIEW_POLL_MS);
     };
-    timer = setTimeout(tick, PREVIEW_POLL_MS);
+    const startPoll = (): void => {
+      if (stopped || streamOn) return;
+      setLiveMode(false);
+      void fetchPreview();
+      timer = setTimeout(tick, PREVIEW_POLL_MS);
+    };
+    const startStream = async (): Promise<void> => {
+      try {
+        const { code, out } = await runCliAsync("sevyn camera stream start");
+        if (stopped) {
+          // The view changed while starting: stop the stream we
+          // just started so it does not outlive the view (the
+          // lease would stop it in 5 s, but do not rely on that).
+          if (code === 0) {
+            const data = parseJson(out);
+            if (data !== null && data["streaming"] === true)
+              void runCliAsync("sevyn camera stream stop");
+          }
+          return;
+        }
+        const data = code === 0 ? parseJson(out) : null;
+        if (data !== null && data["streaming"] === true) {
+          streamOn = true;
+          renewFails = 0;
+          setLiveMode(true);
+          setPreviewError("");
+          renewTimer = setTimeout(renew, STREAM_RENEW_MS);
+          return;
+        }
+      } catch {
+        // A throw starting the stream falls through to the poll.
+      }
+      startPoll();
+    };
+    // Lease renewal: a status poll every 2 s keeps the stream's
+    // 5 s lease alive. If the stream died (lease expired, camd
+    // restarted), restart it; if the restart fails, fall back to
+    // the PNG poll instead of showing a frozen frame. One missed
+    // beat is survivable (the lease is 5 s, the beat is 2 s), so
+    // the stream is only restarted after two consecutive failures.
+    const renew = (): void => {
+      if (stopped || !streamOn) return;
+      void (async () => {
+        let alive = false;
+        try {
+          const { code, out } = await runCliAsync("sevyn camera stream status");
+          const data = code === 0 ? parseJson(out) : null;
+          alive = data !== null && data["streaming"] === true;
+        } catch {
+          alive = false;
+        }
+        if (stopped || !streamOn) return;
+        if (alive) {
+          renewFails = 0;
+          renewTimer = setTimeout(renew, STREAM_RENEW_MS);
+          return;
+        }
+        renewFails++;
+        if (renewFails < 2) {
+          renewTimer = setTimeout(renew, STREAM_RENEW_MS);
+          return;
+        }
+        streamOn = false;
+        setLiveMode(false);
+        void startStream();
+      })();
+    };
+    void startStream();
     return () => {
       stopped = true;
       if (timer !== undefined) clearTimeout(timer);
+      if (renewTimer !== undefined) clearTimeout(renewTimer);
+      if (streamOn) {
+        void runCliAsync("sevyn camera stream stop");
+        streamOn = false;
+      }
+      setLiveMode(false);
     };
     // fetchPreview is stable by construction (no deps); the effect
     // re-runs only when the view/consent/permission/status changes.
@@ -271,7 +359,9 @@ export function Camera(): React.ReactElement {
       Sevyn.log("CAMERA capture " + path);
       setPhotos(readPhotos());
       setSaved("Saved to Photos");
-      void fetchPreview();
+      // In live mode the stream already shows the next frame; a
+      // preview poll here would only spawn a redundant process.
+      if (!liveMode) void fetchPreview();
     } finally {
       setCapturing(false);
     }
@@ -551,7 +641,12 @@ export function Camera(): React.ReactElement {
     body = (
       <View style={{ flex: 1, backgroundColor: "#f9fafb" }}>
         <View style={{ flex: 1, paddingLeft: 16, paddingRight: 16, paddingTop: 12 }}>
-          {previewPng !== null ? (
+          {liveMode ? (
+            <Image
+              source="camera:live"
+              style={{ width: size.width, height: size.height, borderRadius: 12 }}
+            />
+          ) : previewPng !== null ? (
             <Image
               source={previewPng}
               style={{ width: size.width, height: size.height, borderRadius: 12 }}
