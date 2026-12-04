@@ -21,7 +21,7 @@
 // Protocol: aid-style line protocol over a unix socket (default
 // /run/sevyn-comms.sock). One line in, one line out:
 //   STATUS | LOGIN <user> <password> [homeserver] | LOGOUT | ROOMS |
-//   MESSAGES <roomId> [limit] | SEND <roomId> <text...> |
+//   MESSAGES <roomId> [limit] | SEND <roomId> <text...> | DM <userId> |
 //   CALL <roomId|userId> [--video|--audio] | ANSWER <callId> |
 //   HANGUP <callId> | CALLS | RCS STATUS | SHUTDOWN |
 //   SEVYNID BEGIN | SEVYNID EXCHANGE <code> <state> | SEVYNID REFRESH
@@ -1102,6 +1102,38 @@ async function handleLine(line) {
         if (!room) throw new Error(`no such room ${roomId}`);
         const events = room.getLiveTimeline().getEvents().slice(-limit);
         return { ok: true, roomId, messages: events.map(resolveMessage) };
+      }
+      case "DM": {
+        if (!client) throw new Error("not logged in");
+        const target = parts[1];
+        if (!target) throw new Error("usage: DM <userId>");
+        // A message target is a user id: find the 2-member DM room,
+        // or create one with an invite — the same resolution the
+        // CALL verb uses, inlined here (not a shared helper, so
+        // this change does not touch CALL; a follow-up can share
+        // it with the resolveCallRoom helper that landed in P5).
+        // A room id passes through unchanged, like CALL.
+        let roomId = target;
+        if (target.startsWith("@")) {
+          const dm = client.getRooms().find((r) => {
+            const members = r.getJoinedMembers().map((m) => m.userId);
+            return (
+              members.length === 2 &&
+              members.includes(target) &&
+              members.includes(account.userId)
+            );
+          });
+          if (dm) roomId = dm.roomId;
+          else {
+            const created = await client.createRoom({
+              invite: [target],
+              is_direct: true,
+            });
+            roomId = created.room_id;
+          }
+        }
+        log({ kind: "dm", userId: target, roomId });
+        return { ok: true, roomId };
       }
       case "SEND": {
         if (!client) throw new Error("not logged in");
