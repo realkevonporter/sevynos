@@ -13,6 +13,8 @@
 #include FT_FREETYPE_H
 #include <png.h>
 
+#include "../../camera/camera-frame.h"
+
 namespace sevyn {
 
 namespace {
@@ -144,6 +146,10 @@ bool Painter::resize(int width, int height) {
 }
 
 Painter::~Painter() {
+  if (liveFrame_.map)
+    munmap(liveFrame_.map, CAM_FRAME_SHM_SIZE);
+  if (liveFrame_.fd >= 0)
+    close(liveFrame_.fd);
   if (ftFaceBold_)
     FT_Done_Face(static_cast<FT_Face>(ftFaceBold_));
   if (ftFace_)
@@ -325,6 +331,98 @@ const Painter::ImagePixels* Painter::imagePixels(const std::string& path) {
   return &imagePixelsScratch_;
 }
 
+bool Painter::liveCameraOpen() {
+  if (liveFrame_.map != nullptr)
+    return true;
+  long long now = nowMs();
+  if (now < liveFrame_.nextRetryMs)
+    return false;
+  int fd = shm_open(CAM_FRAME_SHM_NAME, O_RDONLY, 0);
+  if (fd < 0) {
+    // No segment yet (stream not started): retry at most twice a
+    // second instead of on every present.
+    liveFrame_.nextRetryMs = now + 500;
+    return false;
+  }
+  void* map =
+      mmap(nullptr, CAM_FRAME_SHM_SIZE, PROT_READ, MAP_SHARED, fd, 0);
+  if (map == MAP_FAILED) {
+    close(fd);
+    liveFrame_.nextRetryMs = now + 500;
+    return false;
+  }
+  liveFrame_.fd = fd;
+  liveFrame_.map = map;
+  return true;
+}
+
+uint64_t Painter::liveCameraSeq() {
+  if (!liveCameraOpen())
+    return 0;
+  const cam_frame_header* h =
+      static_cast<const cam_frame_header*>(liveFrame_.map);
+  if (h->magic != CAM_FRAME_MAGIC)
+    return 0;
+  uint32_t seq = cam_frame_read_seq(h);
+  long long now = nowMs();
+  if (seq != liveSeqSeen_) {
+    liveSeqSeen_ = seq;
+    liveLastAdvanceMs_ = now;
+  } else if (liveLastAdvanceMs_ != 0 && now - liveLastAdvanceMs_ > 1000) {
+    // No new frame for a second: the segment may have been replaced
+    // (camd restart) while this mapping points at the old, unlinked
+    // one. Drop it and re-open on the next call; the cached frame
+    // stays usable until the new segment's first frame lands.
+    munmap(liveFrame_.map, CAM_FRAME_SHM_SIZE);
+    close(liveFrame_.fd);
+    liveFrame_.map = nullptr;
+    liveFrame_.fd = -1;
+    liveFrame_.nextRetryMs = now;
+    liveSeqSeen_ = 0;
+    liveLastAdvanceMs_ = 0;
+    liveSeq_ = 0;
+    liveCurrent_ = -1;
+    return 0;
+  }
+  return seq;
+}
+
+const Painter::ImagePixels* Painter::liveCameraPixels() {
+  if (!liveCameraOpen())
+    return liveCurrent_ >= 0 ? &liveImageScratch_ : nullptr;
+  const cam_frame_header* h =
+      static_cast<const cam_frame_header*>(liveFrame_.map);
+  uint32_t s1 = cam_frame_read_seq(h);
+  if ((s1 & 1u) != 0)
+    return liveCurrent_ >= 0 ? &liveImageScratch_ : nullptr;
+  if (s1 == liveSeq_ && liveCurrent_ >= 0)
+    return &liveImageScratch_;
+  if (h->magic != CAM_FRAME_MAGIC || s1 == 0)
+    return liveCurrent_ >= 0 ? &liveImageScratch_ : nullptr;
+  uint32_t w = h->width, hh = h->height;
+  if (w < 16 || hh < 16 || w > CAM_FRAME_MAX_W || hh > CAM_FRAME_MAX_H ||
+      (w % 2) != 0 || (hh % 2) != 0)
+    return liveCurrent_ >= 0 ? &liveImageScratch_ : nullptr;
+  // Copy into the non-current staging buffer: a torn read must
+  // never overwrite the last good frame.
+  int next = liveCurrent_ < 0 ? 0 : 1 - liveCurrent_;
+  Image& dst = liveImages_[next];
+  dst.w = (int)w;
+  dst.h = (int)hh;
+  dst.rgba.resize((size_t)w * hh * 4);
+  memcpy(dst.rgba.data(), cam_frame_pixels(h), (size_t)w * hh * 4);
+  __atomic_thread_fence(__ATOMIC_ACQUIRE);
+  uint32_t s2 = cam_frame_read_seq(h);
+  if (s1 != s2)
+    return liveCurrent_ >= 0 ? &liveImageScratch_ : nullptr;
+  liveCurrent_ = next;
+  liveSeq_ = s1;
+  liveImageScratch_.w = dst.w;
+  liveImageScratch_.h = dst.h;
+  liveImageScratch_.rgba = dst.rgba.data();
+  return &liveImageScratch_;
+}
+
 float Painter::measureTextWidth(const std::string& text, float size,
                                 bool bold, float tracking, bool mono) {
   float w = 0;
@@ -485,9 +583,9 @@ std::shared_ptr<Painter::Image> Painter::loadImage(const std::string& path) {
   return img;
 }
 
-void Painter::drawImage(const DrawOp& op) {
-  auto img = loadImage(op.asset);
-  if (!img || img->w <= 0 || img->h <= 0 || !pixels_)
+void Painter::blitRgba(const uint8_t* rgba, int iw, int ih,
+                       const DrawOp& op) {
+  if (!rgba || iw <= 0 || ih <= 0 || !pixels_)
     return;
   // Bilinear sampling (dock redesign: icons magnify, so icon art is
   // drawn at non-native sizes — nearest-neighbour would crunch it).
@@ -495,9 +593,9 @@ void Painter::drawImage(const DrawOp& op) {
   // At exactly 1:1 scale the sample lands on texel centres, so
   // unmagnified art reproduces the source pixels exactly.
   auto texel = [&](int ix, int iy) {
-    ix = std::min(std::max(ix, 0), img->w - 1);
-    iy = std::min(std::max(iy, 0), img->h - 1);
-    return img->rgba.data() + ((size_t)iy * img->w + ix) * 4;
+    ix = std::min(std::max(ix, 0), iw - 1);
+    iy = std::min(std::max(iy, 0), ih - 1);
+    return rgba + ((size_t)iy * iw + ix) * 4;
   };
   int x0 = std::max(0, (int)floorf(op.x));
   int y0 = std::max(0, (int)floorf(op.y));
@@ -505,8 +603,8 @@ void Painter::drawImage(const DrawOp& op) {
   int y1 = std::min(height_, (int)ceilf(op.y + op.h));
   for (int y = y0; y < y1; y++) {
     for (int x = x0; x < x1; x++) {
-      float sx = (x + 0.5f - op.x) / op.w * img->w - 0.5f;
-      float sy = (y + 0.5f - op.y) / op.h * img->h - 0.5f;
+      float sx = (x + 0.5f - op.x) / op.w * iw - 0.5f;
+      float sy = (y + 0.5f - op.y) / op.h * ih - 0.5f;
       int ix = (int)floorf(sx);
       int iy = (int)floorf(sy);
       float fx = sx - (float)ix;
@@ -536,6 +634,24 @@ void Painter::drawImage(const DrawOp& op) {
   }
 }
 
+void Painter::drawImage(const DrawOp& op) {
+  auto img = loadImage(op.asset);
+  if (!img || img->w <= 0 || img->h <= 0 || !pixels_)
+    return;
+  blitRgba(img->rgba.data(), img->w, img->h, op);
+}
+
+void Painter::drawLiveImage(const DrawOp& op) {
+  // No frame yet (stream not started, or the first frame has not
+  // landed): draw nothing — the app's placeholder behind it stays
+  // visible instead of a stale or half-written frame.
+  const ImagePixels* img = liveCameraPixels();
+  if (!img || img->w <= 0 || img->h <= 0 || img->rgba == nullptr ||
+      !pixels_)
+    return;
+  blitRgba(img->rgba, img->w, img->h, op);
+}
+
 void Painter::paint(const std::vector<DrawOp>& ops) {
   if (!pixels_)
     return;
@@ -549,6 +665,9 @@ void Painter::paint(const std::vector<DrawOp>& ops) {
         break;
       case DrawOp::Kind::Image:
         drawImage(op);
+        break;
+      case DrawOp::Kind::LiveImage:
+        drawLiveImage(op);
         break;
       case DrawOp::Kind::PushClip: {
         Clip c{op.x, op.y, op.w, op.h};

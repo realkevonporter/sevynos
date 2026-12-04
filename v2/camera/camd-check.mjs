@@ -126,6 +126,7 @@ await run(CC, [
   "-o",
   camdBin,
   CAMD_C,
+  "-pthread",
   "-ljpeg",
   "-lpng",
   "-lz",
@@ -191,6 +192,99 @@ try {
   check(
     "PREVIEW 1 files pruned after PREVIEW 2",
     !existsSync(p1.png) && !existsSync(p1.rgba),
+  );
+
+  // --- live stream (shared-memory framebuffer) -----------------------
+  const st1 = await client.send("STREAM_START");
+  check(
+    "STREAM_START: streaming + shm name + 640x360",
+    st1.ok === true &&
+      st1.streaming === true &&
+      st1.available === true &&
+      st1.width === 640 &&
+      st1.height === 360 &&
+      st1.shm === "/sevyn-camera-frame",
+    JSON.stringify(st1),
+  );
+  const shmPath = "/dev/shm/sevyn-camera-frame";
+  const readShmHeader = () => {
+    const b = readFileSync(shmPath);
+    return {
+      magic: b.readBigUInt64LE(0),
+      seq: b.readUInt32LE(8),
+      width: b.readUInt32LE(12),
+      height: b.readUInt32LE(16),
+      timestampMs: b.readBigUInt64LE(24),
+      frameNo: b.readBigUInt64LE(32),
+    };
+  };
+  check("stream SHM segment exists", existsSync(shmPath));
+  // The pump publishes the first frame a few ms after STREAM_START
+  // returns — poll until it lands (up to 2 s) before asserting on
+  // the header contents. Require an even seq too: a raw read can
+  // catch the writer mid-frame (odd seq), and the header is only
+  // complete once the writer closes it.
+  let h1 = null;
+  for (let i = 0; i < 40 && h1 === null; i++) {
+    const h = readShmHeader();
+    if (h.frameNo > 0n && h.seq % 2 === 0) h1 = h;
+    else await new Promise((r) => setTimeout(r, 50));
+  }
+  check(
+    "stream SHM header: magic + 640x360 + even seq",
+    h1 !== null &&
+      h1.magic === 0x5345565943414d46n &&
+      h1.width === 640 &&
+      h1.height === 360 &&
+      h1.seq % 2 === 0 &&
+      h1.frameNo > 0n,
+    h1 === null
+      ? "no complete frame published within 2 s"
+      : `magic=${h1.magic.toString(16)} seq=${h1.seq} ${h1.width}x${h1.height} frame=${h1.frameNo}`,
+  );
+  // Frame rate: the pump targets ~30 fps. Measure over 2 s; the
+  // floor is 20 fps (well above the old 1 fps poll cap, with
+  // headroom for a loaded CI runner).
+  await new Promise((r) => setTimeout(r, 2000));
+  const h2 = readShmHeader();
+  const streamFps = Number(h2.frameNo - h1.frameNo) / 2;
+  check(
+    "stream frame rate >= 20 fps over 2 s",
+    h2.frameNo > h1.frameNo && streamFps >= 20,
+    `frames ${h1.frameNo} -> ${h2.frameNo} (${streamFps} fps)`,
+  );
+  const stStatus = await client.send("STREAM_STATUS");
+  check(
+    "STREAM_STATUS: streaming + fps >= 20 + frame counter",
+    stStatus.ok === true &&
+      stStatus.streaming === true &&
+      stStatus.fps >= 20 &&
+      stStatus.frame >= Number(h2.frameNo),
+    JSON.stringify(stStatus),
+  );
+  const stAgain = await client.send("STREAM_START");
+  check(
+    "STREAM_START again: idempotent, still streaming",
+    stAgain.ok === true && stAgain.streaming === true,
+    JSON.stringify(stAgain),
+  );
+  const stStop = await client.send("STREAM_STOP");
+  check(
+    "STREAM_STOP: streaming:false",
+    stStop.ok === true && stStop.streaming === false,
+    JSON.stringify(stStop),
+  );
+  const stStop2 = await client.send("STREAM_STOP");
+  check(
+    "STREAM_STOP again: idempotent",
+    stStop2.ok === true && stStop2.streaming === false,
+    JSON.stringify(stStop2),
+  );
+  const stStatus2 = await client.send("STREAM_STATUS");
+  check(
+    "STREAM_STATUS after stop: streaming:false",
+    stStatus2.ok === true && stStatus2.streaming === false,
+    JSON.stringify(stStatus2),
   );
 
   const shot = join(dataDir, "shot.jpg");
@@ -291,6 +385,36 @@ if (process.env.SEVYN_CAMD_SKIP_CLI !== "1") {
       typeof pvParsed?.png === "string" &&
       existsSync(pvParsed.png),
     pv.out.trim().slice(0, 200),
+  );
+  const ss = await cli(["stream", "start"]);
+  let ssParsed = null;
+  try {
+    ssParsed = JSON.parse(ss.out.trim());
+  } catch {}
+  check(
+    "`sevyn camera stream start` exits 0, streaming",
+    ss.code === 0 && ssParsed?.streaming === true,
+    ss.out.trim().slice(0, 200),
+  );
+  const sst = await cli(["stream", "status"]);
+  let sstParsed = null;
+  try {
+    sstParsed = JSON.parse(sst.out.trim());
+  } catch {}
+  check(
+    "`sevyn camera stream status` exits 0, streaming",
+    sst.code === 0 && sstParsed?.streaming === true,
+    sst.out.trim().slice(0, 200),
+  );
+  const ssp = await cli(["stream", "stop"]);
+  let sspParsed = null;
+  try {
+    sspParsed = JSON.parse(ssp.out.trim());
+  } catch {}
+  check(
+    "`sevyn camera stream stop` exits 0, not streaming",
+    ssp.code === 0 && sspParsed?.streaming === false,
+    ssp.out.trim().slice(0, 200),
   );
   const shot2 = join(dataDir, "cli-shot.jpg");
   const cp = await cli(["capture", shot2]);

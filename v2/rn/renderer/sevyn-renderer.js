@@ -658,7 +658,23 @@ function emitInstance(inst, ox, oy, ops, clip) {
     }
   } else if (inst.type === "Image") {
     const src = inst.props && inst.props.source;
-    if (src) {
+    if (src === "camera:live") {
+      // Live camera preview: the host paints the current frame from
+      // camd's shared-memory framebuffer at present time and
+      // re-presents on every new frame — the app renders this once,
+      // no per-frame re-render or PNG round-trip. The asset is the
+      // SHM name (v2/camera/camera-frame.h); the painter opens the
+      // canonical name and ignores anything else.
+      ops.push({
+        type: "liveImage",
+        x,
+        y,
+        w,
+        h,
+        asset: "/sevyn-camera-frame",
+        nodeId,
+      });
+    } else if (src) {
       ops.push({ type: "image", x, y, w, h, asset: String(src), nodeId });
     }
   } else if (inst.type === "TextInput") {

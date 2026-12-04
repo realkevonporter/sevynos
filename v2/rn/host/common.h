@@ -13,7 +13,7 @@ namespace sevyn {
 
 // One draw operation. Coordinates are in shell pixels (1024x768 surface).
 struct DrawOp {
-  enum class Kind { Rect, Text, Image, PushClip, PopClip };
+  enum class Kind { Rect, Text, Image, PushClip, PopClip, LiveImage };
   Kind kind = Kind::Rect;
   // Rect / clip / image box.
   float x = 0, y = 0, w = 0, h = 0;
@@ -39,6 +39,14 @@ struct DrawOp {
   int align = 0;
   // Image: absolute path in the image (assets are staged under /usr/share/sevyn/shell/).
   std::string asset;
+  // LiveImage: the live camera frame from camd's shared-memory
+  // framebuffer (v2/camera/camera-frame.h). The painter reads the
+  // current frame at paint time from the segment — the asset is the
+  // SHM name, kept for debuggability; the painter always opens the
+  // canonical CAM_FRAME_SHM_NAME, so a stale asset cannot point it
+  // at a foreign segment. The host re-presents the last op list
+  // whenever a new frame lands, so the app renders the live image
+  // once and the frame moves without a JS re-render per frame.
   // Hit-test id: the renderer tags pressable rects/texts so a pointer
   // event can be routed back to the JS node. -1 = not pressable.
   int nodeId = -1;

@@ -327,6 +327,10 @@ void GenesisPresenter::shutdown() {
       progRect_ == 0 && progTex_ == 0)
     return;
   clearImageTextures();
+  if (liveTex_) {
+    glDeleteTextures(1, &liveTex_);
+    liveTex_ = 0;
+  }
   if (atlasTex_) {
     glDeleteTextures(1, &atlasTex_);
     atlasTex_ = 0;
@@ -642,6 +646,50 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
         glEnableVertexAttribArray((GLuint)texUv_);
         glVertexAttribPointer((GLuint)texUv_, 2, GL_FLOAT, GL_FALSE,
                               4 * sizeof(float), (void*)(2 * sizeof(float)));
+        drawQuad(op.x, op.y, op.x + op.w, op.y + op.h, 0, 0, 1, 1);
+        glDisableVertexAttribArray((GLuint)texPos_);
+        glDisableVertexAttribArray((GLuint)texUv_);
+        break;
+      }
+      case DrawOp::Kind::LiveImage: {
+        // Same quad as a static image, but the texture is the live
+        // camera frame, re-uploaded on every present: the frame
+        // changes, so it must never go through the path-keyed cache
+        // (and a static image's texture would show a stale frame).
+        // No frame yet: draw nothing, like the CPU painter.
+        const Painter::ImagePixels* img = textSource.liveCameraPixels();
+        if (!img || img->w <= 0 || img->h <= 0 || img->rgba == nullptr)
+          break;
+        if (!liveTex_) {
+          glGenTextures(1, &liveTex_);
+          glBindTexture(GL_TEXTURE_2D, liveTex_);
+          glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+          glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+          glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S,
+                          GL_CLAMP_TO_EDGE);
+          glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T,
+                          GL_CLAMP_TO_EDGE);
+        } else {
+          glBindTexture(GL_TEXTURE_2D, liveTex_);
+        }
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, img->w, img->h, 0, GL_RGBA,
+                     GL_UNSIGNED_BYTE, img->rgba);
+        glUseProgram(progTex_);
+        glUniformMatrix4fv(texProj_, 1, GL_FALSE, proj);
+        glUniform4f(texTint_, 1, 1, 1, 1);
+        glUniform1f(texMode_, 1.0f);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, liveTex_);
+        applyClip();
+        glBindBuffer(GL_ARRAY_BUFFER, vbo_);
+        glEnableVertexAttribArray((GLuint)texPos_);
+        glVertexAttribPointer((GLuint)texPos_, 2, GL_FLOAT, GL_FALSE,
+                              4 * sizeof(float), (void*)0);
+        glEnableVertexAttribArray((GLuint)texUv_);
+        glVertexAttribPointer((GLuint)texUv_, 2, GL_FLOAT, GL_FALSE,
+                              4 * sizeof(float),
+                              (void*)(2 * sizeof(float)));
         drawQuad(op.x, op.y, op.x + op.w, op.y + op.h, 0, 0, 1, 1);
         glDisableVertexAttribArray((GLuint)texPos_);
         glDisableVertexAttribArray((GLuint)texUv_);

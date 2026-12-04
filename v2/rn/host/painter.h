@@ -72,11 +72,30 @@ class Painter {
   };
   const ImagePixels* imagePixels(const std::string& path);
 
+  // Live camera frame (camd shared-memory framebuffer, see
+  // v2/camera/camera-frame.h): the sequence number of the latest
+  // complete frame (0 = no segment / no frame yet), and the current
+  // frame's pixels. liveCameraPixels() copies the frame under the
+  // seqlock into a scratch buffer (double-buffered, keyed by
+  // sequence) and returns nullptr when no complete frame has ever
+  // arrived — the caller draws nothing for that present. The
+  // returned pointer is valid only until the next liveCameraPixels()
+  // call for a newer frame; use immediately, never hold across
+  // presents (same contract as imagePixels()).
+  uint64_t liveCameraSeq();
+  const ImagePixels* liveCameraPixels();
+
  private:
   void fillRect(float x, float y, float w, float h, uint32_t color,
                 float radius);
   void drawText(const DrawOp& op);
   void drawImage(const DrawOp& op);
+  void drawLiveImage(const DrawOp& op);
+  // Bilinear blit of an in-memory RGBA buffer into the op's box
+  // (premultiplied-alpha interpolation, same as drawImage). Shared
+  // by the cached-image path and the live-frame path so the two
+  // never drift apart.
+  void blitRgba(const uint8_t* rgba, int iw, int ih, const DrawOp& op);
   // Blend one source pixel over the destination (both 0xAARRGGBB in
   // memory order B,G,R,A on little-endian — we store XRGB via SHM
   // format WL_SHM_FORMAT_XRGB8888, so alpha is ignored by the
@@ -150,6 +169,28 @@ class Painter {
   // Decoded image cache, keyed by absolute path.
   std::vector<std::pair<std::string, std::shared_ptr<Image>>> imageCache_;
   std::shared_ptr<Image> loadImage(const std::string& path);
+
+  // Live camera frame client (camd SHM segment, see
+  // v2/camera/camera-frame.h). The mapping is opened lazily and
+  // re-opened if the sequence has not advanced for a while — a camd
+  // restart replaces the segment under the same name, and a mapping
+  // to the old (unlinked) segment would otherwise freeze on the
+  // last frame forever. The two staging images hold the last good
+  // frame and the copy in flight, so a torn read never overwrites
+  // the good one; liveCurrent_ is -1 until the first good frame.
+  struct LiveFrame {
+    int fd = -1;
+    void* map = nullptr; // cam_frame_header* + pixels
+    long long nextRetryMs = 0;
+  };
+  LiveFrame liveFrame_;
+  Image liveImages_[2];
+  int liveCurrent_ = -1;
+  uint64_t liveSeq_ = 0;      // sequence of the last copied frame
+  uint64_t liveSeqSeen_ = 0;  // sequence last observed (stale check)
+  long long liveLastAdvanceMs_ = 0;
+  mutable ImagePixels liveImageScratch_;
+  bool liveCameraOpen();
 };
 
 } // namespace sevyn

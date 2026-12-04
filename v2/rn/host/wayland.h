@@ -169,6 +169,15 @@ class Wayland {
   // Genesis is not live.
   void tickGenesis();
 
+  // Live camera preview: re-present the last op list when camd has
+  // published a newer frame into the shared-memory framebuffer.
+  // Called from the host main-loop tick; a no-op when the last
+  // present held no live-image op, or when no newer frame exists.
+  // The re-present replays the last ops (the live op re-reads the
+  // frame at paint time), so the preview moves at the stream rate
+  // with no JS re-render per frame.
+  void maybeRepaintLiveImage();
+
   void setPointerHandler(PointerHandler h) { pointerHandler_ = h; }
   void setScrollHandler(ScrollHandler h) { scrollHandler_ = h; }
   void setKeyHandler(KeyHandler h) { keyHandler_ = h; }
@@ -584,6 +593,12 @@ class Wayland {
   bool havePending_ = false;
   std::vector<DrawOp> pendingOps_;
   uint32_t pendingBg_ = 0;
+  // Live camera preview: whether the last present held a
+  // live-image op, and the frame sequence it was painted with
+  // (0 = none yet). maybeRepaintLiveImage() re-presents only when
+  // a newer frame has landed.
+  bool liveImagePresent_ = false;
+  uint64_t liveSeq_ = 0;
 
   bool framePending_ = false;
   // The pending frame callback (owned here so remap() can destroy

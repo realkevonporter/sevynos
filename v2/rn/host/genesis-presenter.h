@@ -136,6 +136,11 @@ class GenesisPresenter {
     int w = 0, h = 0;
   };
   std::vector<ImageTex> images_;
+  // Live camera frame texture: one dedicated texture, re-uploaded
+  // on every present that draws a live frame (the frame changes, so
+  // it must never go through the path-keyed cache above). 0 = not
+  // created yet; deleted in shutdown().
+  uint32_t liveTex_ = 0;
 
   // Clip stack (surface pixels, y-down), intersected on push.
   struct Clip {

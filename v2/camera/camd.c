@@ -12,6 +12,9 @@
  *   CAPTURE [path]          -> {ok, path, width, height, bytes, timestamp}
  *   DECODE <jpeg> <rgba> [maxPixels]
  *                           -> {ok, available, width, height, path, png}
+ *   STREAM_START [w h]      -> {ok, streaming, available, width, height, shm, source}
+ *   STREAM_STATUS           -> {ok, streaming, available, width, height, frame, fps, shm}
+ *   STREAM_STOP             -> {ok, streaming:false}
  *   SHUTDOWN                -> {ok} then exits 0
  *
  * Replies are {"ok":true,...} or {"ok":false,"error":"..."}.
@@ -37,12 +40,25 @@
  * a capture. Synthetic mode is explicit only: without the flag and
  * without a device, camd stays up answering available:false.
  *
+ * Live stream: STREAM_START spawns one pump thread that produces a
+ * preview frame every ~33 ms and publishes it into the shared-memory
+ * framebuffer (camera-frame.h) — the RN host paints from it
+ * directly, so a frame costs one grab + one convert + one memcpy
+ * and the preview runs at ~30 fps instead of the 1 fps the PNG
+ * poll capped it at. The segment is created once and kept for the
+ * daemon's lifetime; a stop only stops the pump. The stream has a
+ * 5 s lease: a STREAM_STATUS poll (the app's 2 s heartbeat)
+ * refreshes it, and a dead consumer's stream stops itself instead
+ * of grabbing forever. PREVIEW / CAPTURE keep working while a
+ * stream runs (one frame at a time, same as before); the camera
+ * mutex serialises them against the pump.
+ *
  * Video recording is NOT here (v1 is stills only): recordStart /
  * recordStop stay unimplemented in the host adapter until a
  * follow-up wires an encoder. Nothing in this daemon pretends
  * otherwise.
  *
- * Build: gcc -O2 -Wall -Wextra -Werror camd.c -ljpeg -lpng -lz
+ * Build: gcc -O2 -Wall -Wextra -Werror camd.c -ljpeg -lpng -lz -pthread
  * (libjpeg-turbo8-dev + libpng-dev; the image build installs both).
  * Run as root from the guest init script; log to /data/logs/camd.log.
  */
@@ -51,6 +67,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -72,6 +89,8 @@
 #include <linux/videodev2.h>
 #include <png.h>
 
+#include "camera-frame.h"
+
 #define DEFAULT_SOCK "/run/sevyn-camera.sock"
 #define DEFAULT_DATA "/data/camera"
 #define MAX_LINE 4096
@@ -84,6 +103,8 @@
 #define JPEG_QUALITY 85
 #define DECODE_DEFAULT_MAX_PIXELS 1000000
 #define STREAM_IDLE_STOP_S 30
+#define STREAM_LEASE_MS 5000
+#define STREAM_PERIOD_MS 33
 #define NBUF 4
 
 static volatile sig_atomic_t g_stop = 0;
@@ -569,6 +590,14 @@ struct camera {
     uint32_t raw_fmt;
     int raw_w;
     int raw_h;
+    /* Guards produce_frame / camera_grab / camera_close_device: the
+     * stream pump thread and the client-handling thread both produce
+     * frames from the same device, and a grab frees + reallocates
+     * raw while a conversion reads it. Every produce_frame caller
+     * holds this for the whole produce + convert sequence; the
+     * helpers themselves do not lock (camera_close_device is called
+     * from inside camera_grab, so locking there would deadlock). */
+    pthread_mutex_t mu;
 };
 
 static void fourcc_str(uint32_t fmt, char out[5])
@@ -917,10 +946,43 @@ static void json_escape(FILE *f, const char *s)
     }
 }
 
+/* --- live stream (shared-memory framebuffer) ------------------------ */
+/* STREAM_START spawns one pump thread that produces a preview frame
+ * every ~33 ms and publishes it into the shared segment
+ * (camera-frame.h). The host paints from the segment directly, so a
+ * frame costs one grab + one convert + one memcpy — no PNG encode,
+ * no file write, no process spawn per frame. The segment is created
+ * once and kept for the daemon's lifetime (stop only stops the
+ * pump), so a reader's mapping never goes stale across stop/start.
+ *
+ * Lease: the stream only lives while something renews it. A status
+ * poll (the app's 2 s heartbeat) refreshes the deadline; if the
+ * consumer dies without stopping the stream, the pump notices the
+ * expired lease within one period and exits instead of grabbing
+ * frames forever into a segment nobody reads. */
+
+struct stream_state {
+    pthread_t thread;
+    bool thread_started;
+    bool running; /* pump alive (guarded by mu) */
+    bool stop;    /* ask the pump to exit (guarded by mu) */
+    pthread_mutex_t mu;
+    int shm_fd; /* -1 until the segment is created */
+    struct cam_frame_header *shm; /* mapped header, NULL until created */
+    int width, height;            /* stream size */
+    uint32_t seq;                 /* seqlock counter, +2 per frame */
+    uint64_t frame_no;            /* frames published (atomic-read) */
+    int64_t lease_deadline_ms;    /* atomic-read by the pump */
+    int64_t fps_window_start_ms;
+    uint32_t fps_window_frames;
+    uint32_t fps; /* last completed 1 s window's frame count */
+};
+
 /* --- daemon state ------------------------------------------------------ */
 
 struct daemon {
     struct camera cam;
+    struct stream_state stream;
     char data_dir[512];
     char sock_path[512];
     int quality;
@@ -1020,14 +1082,26 @@ static void handle_preview(struct daemon *d, FILE *out, int pw, int ph)
         }
     }
     struct frame fr;
-    if (produce_frame(cam, &fr) != 0) {
+    /* Produce + convert under the camera mutex (the stream pump
+     * produces from the same device; a grab frees + reallocates raw
+     * while a conversion reads it). The PNG encode + file writes
+     * below run without the mutex — the rgba buffer is already a
+     * private copy, so holding it through a ~100 ms encode would
+     * stall the pump for no reason. */
+    pthread_mutex_lock(&cam->mu);
+    bool produced = produce_frame(cam, &fr) == 0;
+    uint8_t *rgba = NULL;
+    bool converted = false;
+    if (produced)
+        converted = frame_preview_rgba(cam, &fr, pw, ph, &rgba) == 0;
+    if (fr.fmt == 0)
+        free(fr.raw);
+    pthread_mutex_unlock(&cam->mu);
+    if (!produced) {
         reply_err(out, "no frame from camera");
         return;
     }
-    uint8_t *rgba = NULL;
-    if (frame_preview_rgba(cam, &fr, pw, ph, &rgba) != 0) {
-        if (fr.fmt == 0)
-            free(fr.raw);
+    if (!converted) {
         reply_err(out, "preview conversion failed");
         return;
     }
@@ -1042,8 +1116,9 @@ static void handle_preview(struct daemon *d, FILE *out, int pw, int ph)
     if (rc == 0)
         rc = write_file(rgba_path, rgba, (size_t)pw * ph * 4);
     free(rgba);
-    if (fr.fmt == 0)
-        free(fr.raw);
+    /* fr.raw was already freed under the camera mutex above (the
+     * synthetic frame is a private malloc; a V4L2 frame is borrowed
+     * from cam->raw and must never be freed here). */
     if (rc != 0) {
         reply_err(out, "preview write failed");
         return;
@@ -1073,16 +1148,9 @@ static void handle_capture(struct daemon *d, FILE *out, const char *path_arg)
             return;
         }
     }
-    struct frame fr;
-    if (produce_frame(cam, &fr) != 0) {
-        reply_err(out, "capture failed: no frame from camera");
-        return;
-    }
     char path[1024];
     if (path_arg != NULL && path_arg[0] != '\0') {
         if (path_arg[0] != '/') {
-            if (fr.fmt == 0)
-                free(fr.raw);
             reply_err(out, "capture path must be absolute");
             return;
         }
@@ -1091,9 +1159,22 @@ static void handle_capture(struct daemon *d, FILE *out, const char *path_arg)
         snprintf(path, sizeof(path), "%s/camera-%lld.jpg", d->data_dir,
                  (long long)wall_ms());
     }
-    if (frame_capture_jpeg(&fr, path) != 0) {
-        if (fr.fmt == 0)
-            free(fr.raw);
+    /* Produce + encode under the camera mutex (see handle_preview).
+     * The path is validated first so a bad path never grabs a frame. */
+    pthread_mutex_lock(&cam->mu);
+    struct frame fr;
+    bool produced = produce_frame(cam, &fr) == 0;
+    bool captured = false;
+    if (produced)
+        captured = frame_capture_jpeg(&fr, path) == 0;
+    if (fr.fmt == 0)
+        free(fr.raw);
+    pthread_mutex_unlock(&cam->mu);
+    if (!produced) {
+        reply_err(out, "capture failed: no frame from camera");
+        return;
+    }
+    if (!captured) {
         reply_err(out, "capture failed: JPEG encode failed");
         return;
     }
@@ -1101,8 +1182,6 @@ static void handle_capture(struct daemon *d, FILE *out, const char *path_arg)
     long bytes = -1;
     if (stat(path, &st) == 0)
         bytes = (long)st.st_size;
-    if (fr.fmt == 0)
-        free(fr.raw);
     fprintf(out,
             "{\"ok\":true,\"path\":\"%s\",\"width\":%d,\"height\":%d,"
             "\"bytes\":%ld,\"timestamp\":%lld}\n",
@@ -1154,6 +1233,221 @@ static void handle_decode(struct daemon *d, FILE *out, const char *jpeg_path,
             "{\"ok\":true,\"available\":true,\"width\":%d,\"height\":%d,"
             "\"path\":\"%s\",\"png\":\"%s\",\"timestamp\":%lld}\n",
             w, h, rgba_path, png_path, (long long)wall_ms());
+}
+
+/* --- live stream ------------------------------------------------------- */
+
+static void publish_frame(struct stream_state *s, const uint8_t *rgba)
+{
+    struct cam_frame_header *h = s->shm;
+    if (h == NULL)
+        return;
+    uint32_t seq = s->seq + 1; /* odd while writing */
+    cam_frame_begin_write(h, seq);
+    h->width = (uint32_t)s->width;
+    h->height = (uint32_t)s->height;
+    h->timestamp_ms = (uint64_t)wall_ms();
+    h->frame_no = ++s->frame_no;
+    memcpy((uint8_t *)h + CAM_FRAME_HEADER_SIZE, rgba,
+           (size_t)s->width * s->height * 4);
+    cam_frame_end_write(h, seq + 1);
+    s->seq = seq + 1;
+    int64_t now = now_ms();
+    if (s->fps_window_start_ms == 0)
+        s->fps_window_start_ms = now;
+    if (now - s->fps_window_start_ms >= 1000) {
+        s->fps = s->fps_window_frames;
+        s->fps_window_frames = 0;
+        s->fps_window_start_ms = now;
+    }
+    s->fps_window_frames++;
+}
+
+static void *stream_pump(void *arg)
+{
+    struct daemon *d = arg;
+    struct stream_state *s = &d->stream;
+    for (;;) {
+        pthread_mutex_lock(&s->mu);
+        bool stop = s->stop;
+        pthread_mutex_unlock(&s->mu);
+        if (stop)
+            break;
+        if (now_ms() >
+            __atomic_load_n(&s->lease_deadline_ms, __ATOMIC_ACQUIRE)) {
+            log_msg("stream lease expired, stopping");
+            break;
+        }
+        int64_t t0 = now_ms();
+        pthread_mutex_lock(&d->cam.mu);
+        struct frame fr;
+        bool produced = produce_frame(&d->cam, &fr) == 0;
+        uint8_t *rgba = NULL;
+        bool converted = false;
+        if (produced)
+            converted =
+                frame_preview_rgba(&d->cam, &fr, s->width, s->height, &rgba) ==
+                0;
+        if (fr.fmt == 0)
+            free(fr.raw);
+        pthread_mutex_unlock(&d->cam.mu);
+        if (produced && converted && rgba != NULL) {
+            publish_frame(s, rgba);
+            free(rgba);
+        }
+        /* Pace to ~30 fps: sleep the remainder of the period. A
+         * produce slower than the period just runs flat out. */
+        int64_t sleep_ms = (int64_t)STREAM_PERIOD_MS - (now_ms() - t0);
+        if (sleep_ms > 0) {
+            struct timespec ts = {sleep_ms / 1000,
+                                  (sleep_ms % 1000) * 1000000};
+            nanosleep(&ts, NULL);
+        }
+    }
+    pthread_mutex_lock(&s->mu);
+    s->running = false;
+    pthread_mutex_unlock(&s->mu);
+    return NULL;
+}
+
+/* Ask the pump to exit and wait for it. Idempotent. */
+static void stream_stop_join(struct daemon *d)
+{
+    struct stream_state *s = &d->stream;
+    pthread_mutex_lock(&s->mu);
+    s->stop = true;
+    pthread_mutex_unlock(&s->mu);
+    if (s->thread_started) {
+        pthread_join(s->thread, NULL);
+        s->thread_started = false;
+    }
+    pthread_mutex_lock(&s->mu);
+    s->stop = false;
+    pthread_mutex_unlock(&s->mu);
+}
+
+static void handle_stream_start(struct daemon *d, FILE *out, int w, int h)
+{
+    struct camera *cam = &d->cam;
+    struct stream_state *s = &d->stream;
+    if (!cam->synthetic) {
+        char dev[64];
+        if (!find_device(dev, sizeof(dev))) {
+            fprintf(out,
+                    "{\"ok\":true,\"streaming\":false,\"available\":false,"
+                    "\"width\":%d,\"height\":%d}\n",
+                    w, h);
+            return;
+        }
+    }
+    pthread_mutex_lock(&s->mu);
+    if (s->running) {
+        if (s->width == w && s->height == h) {
+            /* Idempotent: same size just renews the lease. */
+            __atomic_store_n(&s->lease_deadline_ms,
+                             now_ms() + STREAM_LEASE_MS, __ATOMIC_RELEASE);
+            pthread_mutex_unlock(&s->mu);
+            fprintf(out,
+                    "{\"ok\":true,\"streaming\":true,\"available\":true,"
+                    "\"width\":%d,\"height\":%d,\"shm\":\"%s\",\"source\":\"%s\"}\n",
+                    w, h, CAM_FRAME_SHM_NAME,
+                    cam->synthetic ? "synthetic" : "v4l2");
+            return;
+        }
+        /* Different size: stop the running pump, then start fresh. */
+        s->stop = true;
+        pthread_mutex_unlock(&s->mu);
+        stream_stop_join(d);
+    } else {
+        pthread_mutex_unlock(&s->mu);
+    }
+    /* Create the segment once; it lives for the daemon's lifetime
+     * (a stop never unlinks it, so a reader's mapping never goes
+     * stale across stop/start). */
+    if (s->shm == NULL) {
+        int fd = shm_open(CAM_FRAME_SHM_NAME, O_CREAT | O_RDWR, 0600);
+        if (fd < 0) {
+            reply_err(out, "cannot create camera frame segment");
+            return;
+        }
+        if (ftruncate(fd, (off_t)CAM_FRAME_SHM_SIZE) != 0) {
+            close(fd);
+            reply_err(out, "cannot size camera frame segment");
+            return;
+        }
+        void *map = mmap(NULL, CAM_FRAME_SHM_SIZE, PROT_READ | PROT_WRITE,
+                         MAP_SHARED, fd, 0);
+        if (map == MAP_FAILED) {
+            close(fd);
+            reply_err(out, "cannot map camera frame segment");
+            return;
+        }
+        s->shm_fd = fd;
+        s->shm = map;
+        s->shm->magic = CAM_FRAME_MAGIC;
+        s->shm->seq = 0;
+        s->shm->width = 0;
+        s->shm->height = 0;
+    }
+    s->width = w;
+    s->height = h;
+    s->fps_window_start_ms = 0;
+    s->fps_window_frames = 0;
+    s->fps = 0;
+    __atomic_store_n(&s->lease_deadline_ms, now_ms() + STREAM_LEASE_MS,
+                     __ATOMIC_RELEASE);
+    pthread_mutex_lock(&s->mu);
+    s->stop = false;
+    s->running = true;
+    pthread_mutex_unlock(&s->mu);
+    if (pthread_create(&s->thread, NULL, stream_pump, d) != 0) {
+        pthread_mutex_lock(&s->mu);
+        s->running = false;
+        pthread_mutex_unlock(&s->mu);
+        reply_err(out, "cannot start camera stream thread");
+        return;
+    }
+    s->thread_started = true;
+    fprintf(out,
+            "{\"ok\":true,\"streaming\":true,\"available\":true,"
+            "\"width\":%d,\"height\":%d,\"shm\":\"%s\",\"source\":\"%s\"}\n",
+            w, h, CAM_FRAME_SHM_NAME, cam->synthetic ? "synthetic" : "v4l2");
+}
+
+static void handle_stream_stop(struct daemon *d, FILE *out)
+{
+    stream_stop_join(d);
+    fprintf(out, "{\"ok\":true,\"streaming\":false}\n");
+}
+
+static void handle_stream_status(struct daemon *d, FILE *out)
+{
+    struct camera *cam = &d->cam;
+    struct stream_state *s = &d->stream;
+    pthread_mutex_lock(&s->mu);
+    bool running = s->running;
+    int sw = s->width;
+    int sh = s->height;
+    pthread_mutex_unlock(&s->mu);
+    /* A status poll is the app's heartbeat: renew the lease while
+     * the stream is alive. */
+    if (running)
+        __atomic_store_n(&s->lease_deadline_ms, now_ms() + STREAM_LEASE_MS,
+                         __ATOMIC_RELEASE);
+    bool available = cam->synthetic;
+    if (!available) {
+        char dev[64];
+        available = find_device(dev, sizeof(dev));
+    }
+    uint64_t frame_no = __atomic_load_n(&s->frame_no, __ATOMIC_ACQUIRE);
+    uint32_t fps = __atomic_load_n(&s->fps, __ATOMIC_ACQUIRE);
+    fprintf(out,
+            "{\"ok\":true,\"streaming\":%s,\"available\":%s,"
+            "\"width\":%d,\"height\":%d,\"frame\":%llu,\"fps\":%u,"
+            "\"shm\":\"%s\"}\n",
+            running ? "true" : "false", available ? "true" : "false",
+            running ? sw : 0, running ? sh : 0,
+            (unsigned long long)frame_no, fps, CAM_FRAME_SHM_NAME);
 }
 
 /* One client connection: lines until EOF. Returns true on SHUTDOWN. */
@@ -1215,6 +1509,20 @@ static bool handle_client(struct daemon *d, int fd)
                     max_pixels = 1024;
                 handle_decode(d, out, jpeg, rgba, max_pixels);
             }
+        } else if (strcmp(verb, "STREAM_START") == 0) {
+            int w = PREVIEW_DEFAULT_W;
+            int h = PREVIEW_DEFAULT_H;
+            sscanf(line, "%*s %d %d", &w, &h);
+            if (w < 16 || h < 16 || w > 1280 || h > 720 || w % 2 != 0 ||
+                h % 2 != 0) {
+                reply_err(out, "stream size out of range");
+            } else {
+                handle_stream_start(d, out, w, h);
+            }
+        } else if (strcmp(verb, "STREAM_STOP") == 0) {
+            handle_stream_stop(d, out);
+        } else if (strcmp(verb, "STREAM_STATUS") == 0) {
+            handle_stream_status(d, out);
         } else if (strcmp(verb, "SHUTDOWN") == 0) {
             reply_ok(out);
             fflush(out);
@@ -1244,6 +1552,9 @@ int main(int argc, char **argv)
     struct daemon d;
     memset(&d, 0, sizeof(d));
     d.cam.fd = -1;
+    d.stream.shm_fd = -1;
+    pthread_mutex_init(&d.cam.mu, NULL);
+    pthread_mutex_init(&d.stream.mu, NULL);
     d.quality = JPEG_QUALITY;
     snprintf(d.sock_path, sizeof(d.sock_path), "%s", DEFAULT_SOCK);
     snprintf(d.data_dir, sizeof(d.data_dir), "%s", DEFAULT_DATA);
@@ -1269,6 +1580,10 @@ int main(int argc, char **argv)
         fprintf(stderr, "CAMD error: cannot create %s\n", d.data_dir);
         return 1;
     }
+    /* A previous daemon that died without unlinking leaves a stale
+     * segment under the same name; drop it so the first stream
+     * starts from a clean header instead of a dead frame. */
+    shm_unlink(CAM_FRAME_SHM_NAME);
     signal(SIGTERM, on_signal);
     signal(SIGINT, on_signal);
     signal(SIGPIPE, SIG_IGN);
@@ -1324,8 +1639,25 @@ int main(int argc, char **argv)
         shutdown = handle_client(&d, fd);
         close(fd);
     }
+    /* Stop the stream pump first (it holds the camera mutex while
+     * producing), then drop the segment so no reader keeps a stale
+     * mapping to a dead daemon's frames. */
+    stream_stop_join(&d);
+    if (d.stream.shm != NULL) {
+        munmap(d.stream.shm, CAM_FRAME_SHM_SIZE);
+        d.stream.shm = NULL;
+    }
+    if (d.stream.shm_fd >= 0) {
+        close(d.stream.shm_fd);
+        d.stream.shm_fd = -1;
+    }
+    shm_unlink(CAM_FRAME_SHM_NAME);
+    pthread_mutex_lock(&d.cam.mu);
     camera_close_device(&d.cam);
+    pthread_mutex_unlock(&d.cam.mu);
     free(d.cam.raw);
+    pthread_mutex_destroy(&d.cam.mu);
+    pthread_mutex_destroy(&d.stream.mu);
     close(srv);
     unlink(d.sock_path);
     log_msg("stopped");

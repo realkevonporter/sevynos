@@ -1114,6 +1114,8 @@ std::vector<DrawOp> RnHost::parseOps(jsi::Runtime& rt,
       op.kind = DrawOp::Kind::Text;
     } else if (type == "image") {
       op.kind = DrawOp::Kind::Image;
+    } else if (type == "liveImage") {
+      op.kind = DrawOp::Kind::LiveImage;
     } else if (type == "pushClip") {
       op.kind = DrawOp::Kind::PushClip;
     } else if (type == "popClip") {
@@ -1145,7 +1147,8 @@ std::vector<DrawOp> RnHost::parseOps(jsi::Runtime& rt,
       std::string a = jsString(rt, jsProp(rt, o, "align"));
       op.align = a == "center" ? 1 : (a == "right" ? 2 : 0);
     }
-    if (op.kind == DrawOp::Kind::Image)
+    if (op.kind == DrawOp::Kind::Image ||
+        op.kind == DrawOp::Kind::LiveImage)
       op.asset = jsString(rt, jsProp(rt, o, "asset"));
     ops.push_back(op);
   }
@@ -2984,6 +2987,10 @@ int RnHost::run() {
     // presents on state changes only, so without this an idle
     // desktop never logs a sample.
     wayland_->tickGenesis();
+    // Live camera preview: re-present when camd publishes a new
+    // frame into the shared-memory framebuffer (no-op without a
+    // live-image op in the last present, or without a newer frame).
+    wayland_->maybeRepaintLiveImage();
     // Same guard as the headless loop: a throwing microtask must not
     // kill the shell.
     try {
