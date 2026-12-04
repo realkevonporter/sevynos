@@ -960,7 +960,7 @@ static void handle_signal(int sig) {
 }
 
 /* ------------------------------------------------------------------ */
-/* hardware mixer (HDA Master/Speaker unmute at startup)               */
+/* hardware mixer (HDA Master/Speaker + Capture unmute at startup)     */
 /*                                                                     */
 /* The image stages the HDA kernel modules but no audio userspace:     */
 /* no PipeWire, no PulseAudio, no alsactl/amixer, no alsactl restore   */
@@ -973,9 +973,19 @@ static void handle_signal(int sig) {
 /* still ALSA-direct, still no sound server, no amixer dependency.    */
 /* Missing elements are skipped (not every codec has "Speaker"); a     */
 /* mixer failure never fails startup — it only logs.                   */
+/*                                                                     */
+/* The capture side has the same problem in reverse: the Capture /     */
+/* Mic switch powers up muted, and nothing ever unmutes it — so       */
+/* Chromium's getUserMedia opens the mic and captures silence (the     */
+/* call connects with an audio track that carries nothing). audiod     */
+/* unmutes the capture elements too, in the same function, same       */
+/* fail-soft pattern. Capture-only controls are touched here — never   */
+/* the "Mic" playback switch, which would route the mic to the        */
+/* speakers and risk feedback.                                         */
 /* ------------------------------------------------------------------ */
 
 #define MIXER_UNMUTE_LEVEL_PERCENT 90
+#define MIXER_CAPTURE_LEVEL_PERCENT 80
 
 static void unmute_mixer_element(snd_mixer_t *mixer, const char *name) {
   snd_mixer_selem_id_t *sid = NULL;
@@ -1009,6 +1019,45 @@ static void unmute_mixer_element(snd_mixer_t *mixer, const char *name) {
       else
         log_line("mixer: '%s' volume set to %d%% (%ld of %ld)", name,
                  MIXER_UNMUTE_LEVEL_PERCENT, value, max);
+    }
+  }
+}
+
+static void unmute_capture_element(snd_mixer_t *mixer, const char *name) {
+  snd_mixer_selem_id_t *sid = NULL;
+  snd_mixer_selem_id_alloca(&sid);
+  snd_mixer_selem_id_set_index(sid, 0);
+  snd_mixer_selem_id_set_name(sid, name);
+  snd_mixer_elem_t *elem = snd_mixer_find_selem(mixer, sid);
+  if (elem == NULL) {
+    log_line("mixer: no '%s' capture element, skipping", name);
+    return;
+  }
+  /* Capture switch/volume only — never the playback switch, so the mic
+   * is never routed to the speakers. */
+  if (snd_mixer_selem_has_capture_switch(elem)) {
+    int rc = snd_mixer_selem_set_capture_switch_all(elem, 1);
+    if (rc < 0)
+      log_line("mixer: cannot unmute '%s' capture: %s", name, snd_strerror(rc));
+    else
+      log_line("mixer: '%s' capture unmuted", name);
+  }
+  if (snd_mixer_selem_has_capture_volume(elem)) {
+    long min = 0, max = 0;
+    int rc = snd_mixer_selem_get_capture_volume_range(elem, &min, &max);
+    if (rc < 0) {
+      log_line("mixer: cannot read '%s' capture volume range: %s", name,
+               snd_strerror(rc));
+      return;
+    }
+    if (max > min) {
+      long value = min + (max - min) * MIXER_CAPTURE_LEVEL_PERCENT / 100;
+      rc = snd_mixer_selem_set_capture_volume_all(elem, value);
+      if (rc < 0)
+        log_line("mixer: cannot set '%s' capture volume: %s", name, snd_strerror(rc));
+      else
+        log_line("mixer: '%s' capture volume set to %d%% (%ld of %ld)", name,
+                 MIXER_CAPTURE_LEVEL_PERCENT, value, max);
     }
   }
 }
@@ -1051,6 +1100,14 @@ static void unmute_hardware_mixer(int card) {
   static const char *const elements[] = {"Master", "Speaker", "PCM", "Headphone"};
   for (size_t i = 0; i < sizeof(elements) / sizeof(elements[0]); i++)
     unmute_mixer_element(mixer, elements[i]);
+  /* Capture side (Layer 1 mic fix): the playback unmute above never
+   * touches these, and the image has no alsactl restore — so the HDA
+   * capture switch powers up muted and Chromium's getUserMedia captures
+   * silence. Same fail-soft pattern: missing elements are skipped. */
+  static const char *const capture_elements[] = {"Capture", "Mic", "Mic Boost",
+                                                 "Internal Mic"};
+  for (size_t i = 0; i < sizeof(capture_elements) / sizeof(capture_elements[0]); i++)
+    unmute_capture_element(mixer, capture_elements[i]);
   snd_mixer_close(mixer);
 }
 
