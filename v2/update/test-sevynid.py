@@ -221,13 +221,18 @@ def main():
           "sevyn id exchange" in r.stdout and
           "sevyn id signout" in r.stdout, r.stdout[:200])
 
-    # --- begin without a client ID ------------------------------------
+    # --- begin with no client ID in the env -> registered default --
+    # PR 2 wires the registered client as the build constant: an
+    # empty/unset SEVYN_ID_CLIENT_ID falls back to it (env_or), so
+    # begin succeeds and the URL carries the registered ID.
     env_no_client = dict(base_env)
     env_no_client["SEVYN_ID_CLIENT_ID"] = ""
     r = run(binary, ["id", "begin"], extra_env=env_no_client)
-    check("begin with no client ID: exit 1", r.returncode == 1)
-    check("begin with no client ID: loud message",
-          "SEVYN_ID_CLIENT_ID" in r.stderr, r.stderr)
+    check("begin with empty client env: exit 0", r.returncode == 0, r.stderr)
+    url = r.stdout.strip()[len("authorize_url="):]
+    q = parse_qs(urlparse(url).query)
+    check("begin with empty client env: registered default client",
+          q.get("client_id") == ["402176150371041283"], repr(r.stdout))
 
     # --- begin: URL shape + PKCE --------------------------------------
     r = run(binary, ["id", "begin", "--create"], extra_env=base_env)

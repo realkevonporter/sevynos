@@ -2596,10 +2596,10 @@ static int cmd_lock(int argc, char **argv)
  * Env overrides (the SEVYN_SETTINGS_PATH / SEVYN_LOCK_RECORD_PATH
  * pattern): SEVYN_ID_ISSUER (default https://auth.sevynid.com, no
  * trailing slash), SEVYN_ID_CA_BUNDLE (default
- * /etc/ssl/certs/ca-certificates.crt), SEVYN_ID_CLIENT_ID (no
- * default — the client is registered after the loopback probe, so
- * `begin` fails loudly until it is set), SEVYN_ID_RECORD_PATH,
- * SEVYN_ID_PENDING_PATH (tests).
+ * /etc/ssl/certs/ca-certificates.crt), SEVYN_ID_CLIENT_ID (default
+ * the registered SevynOS client — a public client ID, not a
+ * secret; the env override is the test hook),
+ * SEVYN_ID_RECORD_PATH, SEVYN_ID_PENDING_PATH (tests).
  *
  * Never log a secret: the verbs print handle=/verified=/
  * expires_in= only. The exchange takes the code as an argument and
@@ -2615,6 +2615,12 @@ static int ai_relay_b64_decode(const char *in, unsigned char *out,
 #define SEVYN_ID_PENDING_DEFAULT "/data/sevynid-pending"
 #define SEVYN_ID_ISSUER_DEFAULT "https://auth.sevynid.com"
 #define SEVYN_ID_CA_BUNDLE_DEFAULT "/etc/ssl/certs/ca-certificates.crt"
+/* The registered SevynOS client (Zitadel project "SevynOS ID",
+ * registered 2026-12-02, DESIGN.md §7.2). A public client ID is
+ * not a secret — it is the build constant `begin` builds its
+ * authorize URL with; the env override stays as the test hook
+ * (test-sevynid.py / the flow test use mock clients). */
+#define SEVYN_ID_CLIENT_ID_DEFAULT "402176150371041283"
 #define SEVYN_ID_REDIRECT_URI "http://127.0.0.1:8765/callback"
 #define SEVYN_ID_RECORD_VERSION 1
 #define SEVYN_ID_PENDING_TTL 600
@@ -2649,11 +2655,12 @@ static const char *sevyn_id_ca_bundle(void)
 
 static const char *sevyn_id_client_id(void)
 {
-    return env_or("SEVYN_ID_CLIENT_ID", "");
+    return env_or("SEVYN_ID_CLIENT_ID", SEVYN_ID_CLIENT_ID_DEFAULT);
 }
 
 /* The client ID, validated: non-empty and within the cap (Zitadel
- * IDs are ~18 digits). Returns NULL when unset or too long. */
+ * IDs are ~18 digits). Returns NULL when too long (the registered
+ * default keeps it non-empty). */
 static const char *sevyn_id_client_id_checked(void)
 {
     const char *id = sevyn_id_client_id();
@@ -3533,13 +3540,13 @@ static int cmd_id_begin(int argc, char **argv)
     }
     const char *client_id = sevyn_id_client_id_checked();
     if (!client_id) {
-        /* The client is registered after the loopback probe
-         * (DESIGN.md §7/§9) — until then there is no client ID
-         * to build an authorize URL with, and failing loudly
-         * beats printing a URL that can never work. */
+        /* The client ID comes from the registered default
+         * (DESIGN.md §7.2) unless the env override replaces it; an
+         * overlong effective ID still fails loudly rather than
+         * printing a URL that can never work. */
         fprintf(stderr,
-                "error: no Sevyn ID client registered yet "
-                "(SEVYN_ID_CLIENT_ID unset)\n");
+                "error: Sevyn ID client ID is invalid "
+                "(SEVYN_ID_CLIENT_ID overlong)\n");
         return 1;
     }
     unsigned char vbytes[32], sbytes[16];
