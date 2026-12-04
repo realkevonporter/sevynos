@@ -237,3 +237,27 @@ jobs:
           gcc libssl-dev openssl
       - name: Run the CLI Sevyn ID tests (temp records + mock IdP)
         run: python3 v2/update/test-sevynid.py
+
+  # Sevyn ID WebView flow (PR 2): the shell-side flow driver
+  # (v2/shell/src/sevyn-id-flow.ts) against a mock IdP — the real
+  # compiled `sevyn` binary for the `sevyn id` verbs, the real mock
+  # authorize redirect, and a fake browser for the tab listing +
+  # nav-state event + tab close. No QEMU, no Genesis, no live stack.
+  # The guest proof (real Chromium capture) is the m-onboarding ID
+  # walk (PR 5); this job is the gate for the driver.
+  sevyn-id-flow:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - name: Install build dependencies
+        run: >-
+          sudo apt-get update && sudo apt-get install --yes
+          gcc libssl-dev openssl
+      - name: Install the shell dependencies (esbuild)
+        run: cd v2/shell && npm ci --no-audit --no-fund
+      - name: Run the Sevyn ID flow tests (mock IdP)
+        run: node v2/shell/test/sevyn-id-flow-test.mjs
