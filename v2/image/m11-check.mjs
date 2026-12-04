@@ -170,13 +170,28 @@ function execAsync(cmd, args, opts = {}) {
     // 600s, not 300s: the Step-0 host gate (test-install.py) builds
     // ~17 GiB of mock-disk fixtures and takes just over 300s under
     // a loaded shared box (301s/307s on #234, killed twice). A
-    // timeout kill discards the child's partial stdout, so the
-    // failure surfaces as "no output" — the timeout, not the test,
-    // is the failure. The outer M11 timeout (12600s) still bounds
-    // the whole run.
+    // timeout kill used to surface as "no output": CPython
+    // block-buffers stdout under a pipe (the script prints only
+    // ~2-3 KB, inside the ~8 KB buffer, so nothing ever reached
+    // the pipe), and this function discarded stdout on error. The
+    // callers run python with -u so the output is in the pipe, and
+    // the error below carries the stdout/stderr tail, so a killed
+    // run shows what the script printed. The outer M11 timeout
+    // (12600s) still bounds the whole run.
     execFile(cmd, args, { timeout: 600000, ...opts }, (err, stdout, stderr) => {
-      if (err) reject(new Error(`${cmd} ${args.join(" ")}: ${stderr || err.message}`));
-      else resolve(stdout);
+      if (err) {
+        const tail = `${stdout || ""}${stderr || ""}`
+          .trim()
+          .split("\n")
+          .slice(-15)
+          .join("\n");
+        if (tail) console.error(`--- ${cmd} output tail ---\n${tail}`);
+        reject(
+          new Error(
+            `${cmd} ${args.join(" ")}: ${tail ? tail.slice(-250) : stderr || err.message}`,
+          ),
+        );
+      } else resolve(stdout);
     });
   });
 }
@@ -867,7 +882,7 @@ async function main() {
   // Step 0: host gate — the installer + updater host tests, before
   // any QEMU work.
   try {
-    await execAsync("python3", [join(ROOT, "update", "test-install.py")]);
+    await execAsync("python3", ["-u", join(ROOT, "update", "test-install.py")]);
     check("host: test-install.py passes", true);
   } catch (e) {
     check("host: test-install.py passes", false, e.message);
@@ -875,7 +890,7 @@ async function main() {
     return;
   }
   try {
-    await execAsync("python3", [join(ROOT, "update", "test-updated.py")]);
+    await execAsync("python3", ["-u", join(ROOT, "update", "test-updated.py")]);
     check("host: test-updated.py passes (all updater checks)", true);
   } catch (e) {
     check("host: test-updated.py passes (all updater checks)", false, e.message);
@@ -894,6 +909,7 @@ async function main() {
   }
   const versionV1 = readFileSync(join(OUT, "os-version"), "utf8").trim();
   await execAsync("python3", [
+    "-u",
     join(ROOT, "image", "make-data-disk.py"),
     "--kernel",
     join(OUT, "vmlinuz"),
@@ -936,6 +952,7 @@ async function main() {
   check("setup: mock bootmgfw.efi built (grub-mkimage)", existsSync(MOCK_EFI));
 
   await execAsync("python3", [
+    "-u",
     join(ROOT, "image", "make-mock-windows-disk.py"),
     "--out",
     TARGET1,
@@ -952,6 +969,7 @@ async function main() {
   ]);
   // The replace run must clear the 2016 MiB minimum: 1152 + 1024.
   await execAsync("python3", [
+    "-u",
     join(ROOT, "image", "make-mock-windows-disk.py"),
     "--out",
     TARGET2,
@@ -975,6 +993,7 @@ async function main() {
   // Installer v2 fixtures: a mock Linux disk, an empty disk (no
   // partition table), and a USB stick.
   await execAsync("python3", [
+    "-u",
     join(ROOT, "image", "make-mock-windows-disk.py"),
     "--out",
     TARGET3,
@@ -988,6 +1007,7 @@ async function main() {
     "3072",
   ]);
   await execAsync("python3", [
+    "-u",
     join(ROOT, "image", "make-mock-windows-disk.py"),
     "--out",
     USBSTICK,
@@ -999,6 +1019,7 @@ async function main() {
     "2200",
   ]);
   await execAsync("python3", [
+    "-u",
     join(ROOT, "image", "make-mock-windows-disk.py"),
     "--out",
     EMPTYDISK,
