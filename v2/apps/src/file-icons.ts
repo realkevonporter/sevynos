@@ -80,7 +80,7 @@ function tileKindFor(name: string, kind: "file" | "directory"): FileTileKind {
   if (["mp4", "mkv", "webm", "mov"].includes(ext)) return "video";
   if (["ts", "tsx", "js", "jsx", "json", "py", "rs", "cpp", "c", "h", "sh"].includes(ext))
     return "code";
-  if (["zip", "tar", "gz", "tgz"].includes(ext)) return "archive";
+  if (["zip", "tar", "gz", "tgz", "sevyn"].includes(ext)) return "archive";
   if (["txt", "md", "log", "pdf", "doc", "docx"].includes(ext)) return "document";
   return "file";
 }
