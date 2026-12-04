@@ -49,15 +49,25 @@
 // resolves collisions to `name (1)` and a cross-device move falls
 // back to copy + delete in the CLI. The Devices sidebar lists the
 // volumes from `sevyn files volumes` (internal drive first); a
-// removable volume offers Eject. Out of scope for this port: trash,
-// archive extract, search, grid/list toggle, back/forward,
-// breadcrumbs, Places.
+// removable volume offers Eject.
+//
+// Grid view (macOS-look program): the toolbar's List | Grid toggle
+// switches the listing to 96×108 icon cells (manifest §3b) — same
+// entries, same selection, same marquee/drag/context-menu behaviour,
+// the toggle is the only thing that changes the layout. The choice
+// persists as the global `filesView` setting (list default;
+// per-folder views are deferred). Out of scope for this port: trash,
+// archive extract, search, back/forward, breadcrumbs, Places.
 
 import * as React from "react";
 import { View, Text, Image, Pressable, ScrollView } from "./host";
 import { WindowButtons, useWindowActive } from "./window-buttons";
 import { tokens } from "../../rn/renderer/tokens";
 import { ContextMenu } from "../../rn/renderer/context-menu";
+import {
+  getSurfaceSizeSnapshot,
+  subscribeSurfaceSize,
+} from "../../rn/renderer/sevyn-renderer";
 import type {
   ContextMenuEvent,
   PressEvent,
@@ -107,6 +117,18 @@ import {
   type Volume,
 } from "./volumes";
 import { driveTile, fileTileForEntry, glyphForIcon } from "./file-icons";
+import {
+  accentTint,
+  filesGridCellRect,
+  filesGridColumns,
+  filesGridRows,
+  filesGridSlotAt,
+  filesGridWrapperHeight,
+  GRID_PAD_TOP,
+  GRID_PAD_X,
+  normalizeFilesView,
+  type FilesView,
+} from "./files-grid";
 import { appForPath, extensionOf } from "./file-associations";
 
 type Entry = { type: string; name: string };
@@ -115,6 +137,12 @@ type Entry = { type: string; name: string };
 function readAccent(): FileIconAccent {
   const { out } = runCli("sevyn settings get accent");
   return normalizeAccent(parseField(out, "accent"));
+}
+
+/** The Files view: the global `filesView` setting, list when unset or unreadable. */
+function readFilesView(): FilesView {
+  const { out } = runCli("sevyn settings get filesView");
+  return normalizeFilesView(parseField(out, "filesView"));
 }
 
 function listDir(path: string): { entries: Entry[]; error: string | null } {
@@ -178,6 +206,11 @@ const VOLUME_BLOCK_GAP = 8;
 const VOLUME_TILE_HEIGHT = 32;
 const EJECT_GAP = 2;
 const EJECT_HEIGHT = 24;
+// Grid (icon) view: the icon height and label size for the cells
+// (the cell geometry itself lives in files-grid.ts, shared by the
+// render and the hit-tests below).
+const GRID_ICON_HEIGHT = tokens.files.gridIcon;
+const GRID_LABEL_SIZE = tokens.files.gridLabelSize;
 
 /** The status line for a selection, in pressEntry's wording. */
 function statusForSelection(next: SelectionState): string {
@@ -199,12 +232,18 @@ function statusForSelection(next: SelectionState): string {
  * outside the content band intersects no row; rows scrolled below
  * the fold are still touched when the rect reaches them (the
  * marquee selects what it touches — it does not scroll).
+ * In grid view the bands are the icon cells (filesGridCellRect):
+ * the ".." cell takes slot 0 when the path is not the root — it
+ * is navigation, never selected — so the rects cover the entries
+ * only, offset by one slot.
  */
 function indicesInListRect(
   rect: MarqueeRect,
   entries: Entry[],
   path: string,
   list: ScrollViewInstance | null,
+  view: FilesView,
+  columns: number,
 ): number[] {
   const scrollY = list ? list.scrollY : 0;
   const contentRect: MarqueeRect = {
@@ -213,6 +252,13 @@ function indicesInListRect(
     width: rect.width,
     height: rect.height,
   };
+  if (view === "grid") {
+    const offset = path !== "/" ? 1 : 0;
+    const rects: MarqueeRect[] = entries.map((_, j) =>
+      filesGridCellRect(offset + j, columns),
+    );
+    return indicesInRect(rects, contentRect);
+  }
   const rows: MarqueeRect[] = entries.map((_, j) => ({
     x: 0,
     y: LIST_PAD_TOP + (path !== "/" ? ROW_HEIGHT : 0) + j * ROW_HEIGHT,
@@ -251,6 +297,9 @@ export function Files(): React.ReactElement {
   );
   const [status, setStatus] = React.useState<string | null>(null);
   const [error, setError] = React.useState<string | null>(null);
+  // Grid/list view (macOS-look program): the global filesView
+  // setting — list until the user picks grid in the toolbar.
+  const [view, setView] = React.useState<FilesView>(() => readFilesView());
   // Open context menu: {x, y} is the pointer position it anchors on;
   // target is the right-clicked entry, or null for empty list space.
   const [menu, setMenu] = React.useState<{
@@ -264,6 +313,24 @@ export function Files(): React.ReactElement {
   const pathRef = React.useRef(path);
   pathRef.current = path;
   const color = Sevyn.appColor;
+  // Grid columns follow the live surface width (the Dock's
+  // useSyncExternalStore pattern): the list is the surface minus
+  // the sidebar, and the grid re-flows when the window resizes.
+  const surfaceSize = React.useSyncExternalStore(
+    subscribeSurfaceSize,
+    getSurfaceSizeSnapshot,
+  );
+  const gridColumns = filesGridColumns(surfaceSize.width - SIDEBAR_WIDTH);
+  // Slots in the grid: the ".." cell first when the path is not
+  // the root, then one cell per entry.
+  const gridSlots = (path !== "/" ? 1 : 0) + entries.length;
+  // The grid's selection tint: the accent's light fill at the
+  // manifest's light alpha (Files is light-only; the list keeps
+  // its #dbeafe — the list view is unchanged by this PR).
+  const gridSelectionFill = accentTint(
+    tokens.accent.accents[accent].light,
+    tokens.files.selectionAlpha.light,
+  );
   // Polish surface (b): the title bar dims when the window loses
   // keyboard focus.
   const windowActive = useWindowActive();
@@ -291,6 +358,21 @@ export function Files(): React.ReactElement {
     setSelection(clearSelection());
     Sevyn.log("FILES listed " + next + " (" + r.entries.length + ")");
     refreshVolumes(next);
+  }
+
+  // The view toggle: the choice persists as the global filesView
+  // setting (manifest §3b — per-folder views are deferred), so it
+  // survives an app restart. The state only moves when the write
+  // lands; a failed write says so on the status line instead of
+  // switching to a view that would revert on the next launch.
+  function switchView(next: FilesView): void {
+    if (next === view) return;
+    const { code } = runCli("sevyn settings set filesView " + next);
+    if (code !== 0) {
+      setStatus("Could not save the view choice.");
+      return;
+    }
+    setView(next);
   }
 
   // A newly inserted stick must appear without reopening Files:
@@ -428,7 +510,8 @@ export function Files(): React.ReactElement {
       setStatus(statusForSelection(next));
     },
     names: namesOf(entries),
-    indicesForRect: (rect) => indicesInListRect(rect, entries, path, listRef.current),
+    indicesForRect: (rect) =>
+      indicesInListRect(rect, entries, path, listRef.current, view, gridColumns),
     onClick: () => pressEmptySpace(),
   });
 
@@ -469,6 +552,21 @@ export function Files(): React.ReactElement {
     }
     const scrollY = listRef.current ? listRef.current.scrollY : 0;
     const cy = y - LIST_TOP + scrollY;
+    if (view === "grid") {
+      // The cell under the pointer (content coords): the ".." cell
+      // is the parent, a folder cell its directory, anything else
+      // (a file cell, the pitch gutter, past the last cell) is no
+      // target at all.
+      const cx = x - SIDEBAR_WIDTH;
+      const slot = filesGridSlotAt(cx, cy, gridColumns, gridSlots);
+      if (slot === null) return null;
+      if (path !== "/" && slot === 0)
+        return { dir: parentOf(path), label: parentOf(path), kind: "folder" };
+      const e = entries[slot - (path !== "/" ? 1 : 0)];
+      if (e && e.type === "d")
+        return { dir: joinPath(path, e.name), label: e.name, kind: "folder" };
+      return null;
+    }
     if (path !== "/" && cy >= LIST_PAD_TOP && cy < LIST_PAD_TOP + ROW_HEIGHT)
       return { dir: parentOf(path), label: parentOf(path), kind: "folder" };
     const base = LIST_PAD_TOP + (path !== "/" ? ROW_HEIGHT : 0);
@@ -787,6 +885,99 @@ export function Files(): React.ReactElement {
     );
   }
 
+  // One half of the view toggle: the active segment is raised
+  // (white), the inactive one is flat; the drawn icon follows.
+  // List is three 16×2 bars; grid is 2×2 7×7 squares (mockup
+  // geometry — no glyph font exists, so both are drawn Views).
+  function viewToggleSegment(kind: FilesView) {
+    const active = view === kind;
+    const iconColor = active ? "#111827" : "#9ca3af";
+    return (
+      <View
+        style={{
+          width: 30,
+          height: 24,
+          borderRadius: 4,
+          backgroundColor: active ? "#ffffff" : "#00000000",
+          justifyContent: "center",
+          alignItems: "center",
+        }}
+      >
+        {kind === "list" ? (
+          <View style={{ flexDirection: "column", alignItems: "center" }}>
+            <View
+              style={{
+                width: 16,
+                height: 2,
+                borderRadius: 1,
+                backgroundColor: iconColor,
+                marginBottom: 3,
+              }}
+            />
+            <View
+              style={{
+                width: 16,
+                height: 2,
+                borderRadius: 1,
+                backgroundColor: iconColor,
+                marginBottom: 3,
+              }}
+            />
+            <View
+              style={{
+                width: 16,
+                height: 2,
+                borderRadius: 1,
+                backgroundColor: iconColor,
+              }}
+            />
+          </View>
+        ) : (
+          <View style={{ flexDirection: "column" }}>
+            <View style={{ flexDirection: "row", marginBottom: 2 }}>
+              <View
+                style={{
+                  width: 7,
+                  height: 7,
+                  borderRadius: 1,
+                  backgroundColor: iconColor,
+                  marginRight: 2,
+                }}
+              />
+              <View
+                style={{
+                  width: 7,
+                  height: 7,
+                  borderRadius: 1,
+                  backgroundColor: iconColor,
+                }}
+              />
+            </View>
+            <View style={{ flexDirection: "row" }}>
+              <View
+                style={{
+                  width: 7,
+                  height: 7,
+                  borderRadius: 1,
+                  backgroundColor: iconColor,
+                  marginRight: 2,
+                }}
+              />
+              <View
+                style={{
+                  width: 7,
+                  height: 7,
+                  borderRadius: 1,
+                  backgroundColor: iconColor,
+                }}
+              />
+            </View>
+          </View>
+        )}
+      </View>
+    );
+  }
+
   return (
     <View
       style={{
@@ -859,6 +1050,28 @@ export function Files(): React.ReactElement {
         {toolbarButton("Copy", () => cutOrCopy("copy"), selection.selected.length > 0)}
         {toolbarButton("Paste", paste, hasClipboard)}
         {toolbarButton("Delete", deleteSelected, selection.selected.length > 0)}
+        {/* View toggle (macOS-look program): one 64×28 segmented
+            control at the toolbar's right end — List | Grid, drawn
+            icons (no glyph font exists). One Pressable, so it is one
+            Tab stop; Enter flips the view. The choice persists as
+            the global filesView setting. */}
+        <View style={{ flex: 1, alignItems: "flex-end" }}>
+          <Pressable
+            onPress={() => switchView(view === "grid" ? "list" : "grid")}
+            style={{
+              width: tokens.files.toggleWidth,
+              height: tokens.files.toggleHeight,
+              borderRadius: 6,
+              backgroundColor: "#e5e7eb",
+              flexDirection: "row",
+              alignItems: "center",
+              padding: 2,
+            }}
+          >
+            {viewToggleSegment("list")}
+            {viewToggleSegment("grid")}
+          </Pressable>
+        </View>
       </View>
       <View style={{ flex: 1, flexDirection: "row" }}>
         <View
@@ -959,97 +1172,240 @@ export function Files(): React.ReactElement {
             paddingTop: LIST_PAD_TOP,
           }}
         >
-          {path !== "/" ? (
-            <Pressable
-              onPress={() => navigate(parentOf(path))}
-              style={{
-                height: ROW_HEIGHT,
-                justifyContent: "center",
-                backgroundColor:
-                  fileDrag.hoverTarget !== null &&
-                  fileDrag.hoverTarget.dir === parentOf(path)
-                    ? DRAG_HOVER_FILL
-                    : "#f9fafb",
-              }}
-            >
-              <View style={{ flexDirection: "row", alignItems: "center" }}>
-                <Image
-                  source={symbolPath("up")}
-                  style={{ width: 16, height: 16, marginRight: 4 }}
-                />
-                <Text style={{ fontSize: 14, color: "#111827" }}>..</Text>
-              </View>
-            </Pressable>
-          ) : null}
-          {entries.map((e) => {
-            const tile = fileTileForEntry(e.name, e.type === "d" ? "directory" : "file");
-            const isSelected = selection.selected.includes(e.name);
-            // Yaru icon (24px): the staged PNG over the type glyph —
-            // a missing file draws nothing, so the glyph shows (the
-            // Dock's contract). Folders and files share the height.
-            const iconHeight = 24;
-            const iconWidth = fileIconWidth(tile.kind, iconHeight);
-            return (
-              <Pressable
-                key={e.name}
-                onPress={(ev: PressEvent) => {
-                  // A drag start swallows the press — the click
-                  // runs at release time through the hook's onClick
-                  // instead, so dragging never selects-again-to-open.
-                  if (!fileDrag.beginDrag(ev, e.name)) pressEntry(e, ev);
-                }}
-                onContextMenu={(ev: ContextMenuEvent) => contextMenuForEntry(e, ev)}
-                style={{
-                  height: ROW_HEIGHT,
-                  justifyContent: "center",
-                  backgroundColor:
-                    fileDrag.hoverTarget !== null &&
-                    fileDrag.hoverTarget.kind === "folder" &&
-                    fileDrag.hoverTarget.dir === joinPath(path, e.name)
-                      ? DRAG_HOVER_FILL
-                      : isSelected
-                        ? "#dbeafe"
+          {view === "list" ? (
+            <React.Fragment>
+              {path !== "/" ? (
+                <Pressable
+                  onPress={() => navigate(parentOf(path))}
+                  style={{
+                    height: ROW_HEIGHT,
+                    justifyContent: "center",
+                    backgroundColor:
+                      fileDrag.hoverTarget !== null &&
+                      fileDrag.hoverTarget.dir === parentOf(path)
+                        ? DRAG_HOVER_FILL
                         : "#f9fafb",
-                  borderRadius: 6,
-                  paddingLeft: 4,
-                }}
-              >
-                <View style={{ flexDirection: "row", alignItems: "center" }}>
-                  <View
+                  }}
+                >
+                  <View style={{ flexDirection: "row", alignItems: "center" }}>
+                    <Image
+                      source={symbolPath("up")}
+                      style={{ width: 16, height: 16, marginRight: 4 }}
+                    />
+                    <Text style={{ fontSize: 14, color: "#111827" }}>..</Text>
+                  </View>
+                </Pressable>
+              ) : null}
+              {entries.map((e) => {
+                const tile = fileTileForEntry(
+                  e.name,
+                  e.type === "d" ? "directory" : "file",
+                );
+                const isSelected = selection.selected.includes(e.name);
+                // Yaru icon (24px): the staged PNG over the type glyph —
+                // a missing file draws nothing, so the glyph shows (the
+                // Dock's contract). Folders and files share the height.
+                const iconHeight = 24;
+                const iconWidth = fileIconWidth(tile.kind, iconHeight);
+                return (
+                  <Pressable
+                    key={e.name}
+                    onPress={(ev: PressEvent) => {
+                      // A drag start swallows the press — the click
+                      // runs at release time through the hook's onClick
+                      // instead, so dragging never selects-again-to-open.
+                      if (!fileDrag.beginDrag(ev, e.name)) pressEntry(e, ev);
+                    }}
+                    onContextMenu={(ev: ContextMenuEvent) => contextMenuForEntry(e, ev)}
                     style={{
-                      width: iconWidth,
-                      height: iconHeight,
+                      height: ROW_HEIGHT,
                       justifyContent: "center",
-                      alignItems: "center",
-                      marginRight: 8,
+                      backgroundColor:
+                        fileDrag.hoverTarget !== null &&
+                        fileDrag.hoverTarget.kind === "folder" &&
+                        fileDrag.hoverTarget.dir === joinPath(path, e.name)
+                          ? DRAG_HOVER_FILL
+                          : isSelected
+                            ? "#dbeafe"
+                            : "#f9fafb",
+                      borderRadius: 6,
+                      paddingLeft: 4,
                     }}
                   >
-                    <Text style={{ fontSize: 14, color: tile.tileColor }}>
-                      {glyphForIcon(tile.icon)}
-                    </Text>
-                    <Image
-                      source={fileIconPath(tile.kind, accent, "light", tile.special)}
-                      style={{
-                        position: "absolute",
-                        left: 0,
-                        top: 0,
-                        width: iconWidth,
-                        height: iconHeight,
-                      }}
-                    />
+                    <View style={{ flexDirection: "row", alignItems: "center" }}>
+                      <View
+                        style={{
+                          width: iconWidth,
+                          height: iconHeight,
+                          justifyContent: "center",
+                          alignItems: "center",
+                          marginRight: 8,
+                        }}
+                      >
+                        <Text style={{ fontSize: 14, color: tile.tileColor }}>
+                          {glyphForIcon(tile.icon)}
+                        </Text>
+                        <Image
+                          source={fileIconPath(tile.kind, accent, "light", tile.special)}
+                          style={{
+                            position: "absolute",
+                            left: 0,
+                            top: 0,
+                            width: iconWidth,
+                            height: iconHeight,
+                          }}
+                        />
+                      </View>
+                      <Text
+                        style={{
+                          fontSize: 14,
+                          color: e.type === "d" ? "#111827" : "#6b7280",
+                        }}
+                      >
+                        {e.name}
+                      </Text>
+                    </View>
+                  </Pressable>
+                );
+              })}
+            </React.Fragment>
+          ) : (
+            // Grid (icon) view: the cells are absolutely positioned
+            // in a wrapper whose explicit height carries the content
+            // height (rows × 120 − 12), so the list scrolls exactly
+            // like the list view. A cell's wrapper-local left/top is
+            // its filesGridCellRect minus the content pads — the
+            // rects themselves stay in ScrollView coords, the frame
+            // the marquee and drag hit-tests use.
+            <View
+              style={{
+                height: filesGridWrapperHeight(filesGridRows(gridSlots, gridColumns)),
+              }}
+            >
+              {path !== "/" ? (
+                <Pressable
+                  onPress={() => navigate(parentOf(path))}
+                  style={{
+                    position: "absolute",
+                    left: filesGridCellRect(0, gridColumns).x - GRID_PAD_X,
+                    top: filesGridCellRect(0, gridColumns).y - GRID_PAD_TOP,
+                    width: tokens.files.gridCellWidth,
+                    height: tokens.files.gridCellHeight,
+                    borderRadius: 8,
+                    backgroundColor:
+                      fileDrag.hoverTarget !== null &&
+                      fileDrag.hoverTarget.dir === parentOf(path)
+                        ? DRAG_HOVER_FILL
+                        : "#00000000",
+                    alignItems: "center",
+                    paddingTop: 8,
+                  }}
+                >
+                  <View
+                    style={{
+                      width: GRID_ICON_HEIGHT,
+                      height: GRID_ICON_HEIGHT,
+                      borderRadius: tokens.files.gridIconRadius,
+                      backgroundColor: "#e5e7eb",
+                      justifyContent: "center",
+                      alignItems: "center",
+                    }}
+                  >
+                    <Image source={symbolPath("up")} style={{ width: 32, height: 32 }} />
                   </View>
                   <Text
                     style={{
-                      fontSize: 14,
-                      color: e.type === "d" ? "#111827" : "#6b7280",
+                      fontSize: GRID_LABEL_SIZE,
+                      color: "#111827",
+                      textAlign: "center",
+                      marginTop: 6,
+                    }}
+                    numberOfLines={2}
+                  >
+                    ..
+                  </Text>
+                </Pressable>
+              ) : null}
+              {entries.map((e, j) => {
+                const tile = fileTileForEntry(
+                  e.name,
+                  e.type === "d" ? "directory" : "file",
+                );
+                const isSelected = selection.selected.includes(e.name);
+                // Yaru icon (64px): the staged PNG over the type
+                // glyph — a missing file draws nothing, so the glyph
+                // shows (the Dock's contract). Folders are wider
+                // than files at the same height.
+                const iconWidth = fileIconWidth(tile.kind, GRID_ICON_HEIGHT);
+                const rect = filesGridCellRect((path !== "/" ? 1 : 0) + j, gridColumns);
+                return (
+                  <Pressable
+                    key={e.name}
+                    onPress={(ev: PressEvent) => {
+                      // A drag start swallows the press — the click
+                      // runs at release time through the hook's
+                      // onClick instead, so dragging never
+                      // selects-again-to-open.
+                      if (!fileDrag.beginDrag(ev, e.name)) pressEntry(e, ev);
+                    }}
+                    onContextMenu={(ev: ContextMenuEvent) => contextMenuForEntry(e, ev)}
+                    style={{
+                      position: "absolute",
+                      left: rect.x - GRID_PAD_X,
+                      top: rect.y - GRID_PAD_TOP,
+                      width: tokens.files.gridCellWidth,
+                      height: tokens.files.gridCellHeight,
+                      borderRadius: 8,
+                      backgroundColor:
+                        fileDrag.hoverTarget !== null &&
+                        fileDrag.hoverTarget.kind === "folder" &&
+                        fileDrag.hoverTarget.dir === joinPath(path, e.name)
+                          ? DRAG_HOVER_FILL
+                          : isSelected
+                            ? gridSelectionFill
+                            : "#00000000",
+                      alignItems: "center",
+                      paddingTop: 8,
                     }}
                   >
-                    {e.name}
-                  </Text>
-                </View>
-              </Pressable>
-            );
-          })}
+                    <View
+                      style={{
+                        width: iconWidth,
+                        height: GRID_ICON_HEIGHT,
+                        justifyContent: "center",
+                        alignItems: "center",
+                      }}
+                    >
+                      <Text style={{ fontSize: 28, color: tile.tileColor }}>
+                        {glyphForIcon(tile.icon)}
+                      </Text>
+                      <Image
+                        source={fileIconPath(tile.kind, accent, "light", tile.special)}
+                        style={{
+                          position: "absolute",
+                          left: 0,
+                          top: 0,
+                          width: iconWidth,
+                          height: GRID_ICON_HEIGHT,
+                        }}
+                      />
+                    </View>
+                    <Text
+                      style={{
+                        fontSize: GRID_LABEL_SIZE,
+                        color: e.type === "d" ? "#111827" : "#6b7280",
+                        textAlign: "center",
+                        marginTop: 6,
+                      }}
+                      numberOfLines={2}
+                    >
+                      {e.name}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          )}
           {entries.length === 0 && !error ? (
             <Text style={{ fontSize: 14, color: "#6b7280", marginTop: 8 }}>
               Empty directory.

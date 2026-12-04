@@ -1294,13 +1294,13 @@ check("files: lists a real directory, navigates into it", () => {
   );
   assert.ok(texts.includes("slot-state.json"), "file entry shown");
   assert.ok(Sevyn._logs.includes("FILES listed /data (2)"), "initial listing logged");
-  // Focus order: [—, ▢, X, Cut, Copy, Paste, Delete, Internal Drive,
-  // .., m4-files-test, slot-state.json] — the toolbar and the Devices
-  // sidebar sit before the listing, so m4-files-test is the tenth Tab
-  // from no-focus (files are pressable now, so slot-state.json is
-  // eleventh). The first Enter selects the directory; the second
-  // opens it (tap-to-select, tap-again-to-open).
-  pressTab(10);
+  // Focus order: [—, ▢, X, Cut, Copy, Paste, Delete, View toggle,
+  // Internal Drive, .., m4-files-test, slot-state.json] — the toolbar
+  // and the Devices sidebar sit before the listing, so m4-files-test
+  // is the eleventh Tab from no-focus (files are pressable now, so
+  // slot-state.json is twelfth). The first Enter selects the
+  // directory; the second opens it (tap-to-select, tap-again-to-open).
+  pressTab(11);
   pressEnter();
   pressEnter();
   assert.ok(
@@ -1310,6 +1310,118 @@ check("files: lists a real directory, navigates into it", () => {
   texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
   assert.ok(texts.includes("/data/m4-files-test"), "path bar updated");
   assert.ok(texts.includes("hello.txt"), "file inside shown");
+});
+
+// The rect of a grid cell, found from its label text (the cell is
+// the smallest hit rect over the label's centre — the icon tile
+// sits above the label, the wrapper emits no rect).
+function gridCellRect(name) {
+  const present = Sevyn._presents[Sevyn._presents.length - 1];
+  const text = present.ops.find((o) => o.type === "text" && o.text === name);
+  assert.ok(text, `grid cell text ${JSON.stringify(name)} found`);
+  const cx = text.x + text.w / 2;
+  const cy = text.y + text.h / 2;
+  const rect = smallestRectAt(cx, cy);
+  return { rect, cx, cy };
+}
+
+// Files grid view (macOS-look program): the toolbar toggle flips
+// list → grid, the choice persists through `sevyn settings set
+// filesView`, and a fresh mount reads it back as grid — same entries
+// as 96×108 icon cells, the ".." cell first, same
+// select-again-to-open navigation, selection in the accent tint.
+check("files: grid toggle switches to icon cells and persists", () => {
+  let view = "list";
+  const sets = [];
+  const handler = (cmd) => {
+    if (cmd === "sevyn settings get filesView") return "0\nfilesView=" + view + "\n";
+    if (cmd === "sevyn settings get accent") return "0\naccent=violet\n";
+    if (cmd.startsWith("sevyn settings set filesView ")) {
+      view = cmd.slice("sevyn settings set filesView ".length);
+      sets.push(cmd);
+      return "0\nfilesView=" + view + "\n";
+    }
+    if (cmd === "sevyn files list /data")
+      return "0\nd m4-files-test\nf slot-state.json\n";
+    if (cmd === "sevyn files list /data/m4-files-test") return "0\nf hello.txt\n";
+    if (cmd === "sevyn files volumes")
+      return "0\n/\tInternal Drive\t0\t1000000\t500000\n";
+    if (cmd === "sevyn files clipboard") return "0\nempty\n";
+    return "1\nerror: no such directory\n";
+  };
+  const app = {
+    id: "files",
+    name: "Files",
+    color: "#3b82f6",
+    glyph: "F",
+    permissions: ["cli.exec"],
+  };
+  loadAs(app, filesBundle, handler);
+  // List first: rows are 36 tall.
+  let row = fileRowRect("m4-files-test");
+  assert.equal(row.rect.h, 36, "list row is 36 tall");
+  // The view toggle is the eighth Tab from no-focus
+  // (—, ▢, X, Cut, Copy, Paste, Delete, View toggle).
+  pressTab(8);
+  pressEnter(); // flip to grid
+  assert.deepEqual(
+    sets,
+    ["sevyn settings set filesView grid"],
+    "toggle persists the view, sets=" + JSON.stringify(sets),
+  );
+  // The same entries are icon cells now: 96×108, the ".." cell first.
+  let cell = gridCellRect("m4-files-test");
+  assert.equal(cell.rect.w, 96, "grid cell is 96 wide");
+  assert.equal(cell.rect.h, 108, "grid cell is 108 tall");
+  const parent = gridCellRect("..");
+  assert.equal(parent.rect.w, 96, "parent cell is 96 wide");
+  assert.equal(parent.rect.h, 108, "parent cell is 108 tall");
+  // The folder icon is the staged 64px Yaru PNG (folders are wider
+  // than files at the same height — the accent-coloured icon, not a
+  // coloured rect: the glyph underneath is only the fallback).
+  const present = Sevyn._presents[Sevyn._presents.length - 1];
+  const tile = present.ops.find(
+    (o) =>
+      o.type === "image" &&
+      typeof o.asset === "string" &&
+      o.asset.endsWith("/file-icons/folder-violet.png"),
+  );
+  assert.ok(tile, "folder icon presented");
+  assert.equal(tile.w, 76, "folder icon is 76 wide at 64 tall");
+  assert.equal(tile.h, 64, "folder icon is 64 tall");
+  // Focus stayed on the toggle across the switch; three Tabs on is
+  // the directory cell (Internal Drive, .., m4-files-test).
+  pressTab(3);
+  pressEnter(); // first tap selects the cell
+  cell = gridCellRect("m4-files-test");
+  assert.equal(
+    cell.rect.color,
+    "rgba(91, 91, 214, 0.12)",
+    "grid selection is the violet accent at 12%",
+  );
+  pressEnter(); // second tap opens it
+  assert.ok(
+    Sevyn._logs.includes("FILES listed /data/m4-files-test (1)"),
+    "grid navigation listing logged, logs=" + JSON.stringify(Sevyn._logs),
+  );
+  let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(texts.includes("/data/m4-files-test"), "path bar updated in grid");
+  assert.ok(texts.includes("hello.txt"), "file inside shown in grid");
+  // A fresh mount reads the persisted view back: grid from the start.
+  loadAs(app, filesBundle, handler);
+  cell = gridCellRect("m4-files-test");
+  assert.equal(cell.rect.w, 96, "reloaded in grid: cell is 96 wide");
+  assert.equal(cell.rect.h, 108, "reloaded in grid: cell is 108 tall");
+  // And back to list through the toggle.
+  pressTab(8);
+  pressEnter();
+  assert.deepEqual(
+    sets,
+    ["sevyn settings set filesView grid", "sevyn settings set filesView list"],
+    "toggle persists list, sets=" + JSON.stringify(sets),
+  );
+  row = fileRowRect("m4-files-test");
+  assert.equal(row.rect.h, 36, "back in list: row is 36 tall");
 });
 
 // --- Files multi-select (gap unit 13, audit #22) ------------------------
@@ -1394,10 +1506,13 @@ check("files: multi-select toggle, range, clear, multi-copy, multi-delete", () =
   }
   // Toolbar buttons are the 28px pressables wider than the 28px
   // title-bar buttons, left to right: Cut, Copy, Paste, Delete.
+  // The view toggle is the rightmost 64×28 pressable in the same
+  // row — not a toolbar action, so it is dropped here.
   function toolbarButtons() {
-    return lastOps()
+    const all = lastOps()
       .filter((o) => o.type === "rect" && o.h === 28 && o.w > 28 && o.nodeId >= 0)
       .sort((a, b) => a.x - b.x);
+    return all.slice(0, -1);
   }
 
   // Plain click on beta.txt selects exactly it.
@@ -1687,7 +1802,12 @@ check(
       ).length;
     }
     function chipPresent() {
-      return lastOps().some((o) => o.type === "rect" && o.color === "#111827");
+      // The drag chip is the #111827 pill at the pointer; the view
+      // toggle's active-segment bars are #111827 too, but only 2px
+      // tall (7px squares) — the chip is a full-height pill.
+      return lastOps().some(
+        (o) => o.type === "rect" && o.color === "#111827" && o.h > 10,
+      );
     }
     function pressRect(rect) {
       Sevyn._handlers.pointer({
@@ -1850,7 +1970,7 @@ check("files: select, copy, paste, delete via the toolbar", () => {
   assert.ok(texts.includes("Clipboard empty"), "empty clipboard in the status bar");
   assert.ok(texts.includes("Cut"), "Cut on the toolbar");
   assert.ok(texts.includes("Paste"), "Paste on the toolbar");
-  pressTab(10); // —, ▢, X, Cut, Copy, Paste, Delete, Internal Drive, .., m4-files-test
+  pressTab(11); // —, ▢, X, Cut, Copy, Paste, Delete, View toggle, Internal Drive, .., m4-files-test
   pressEnter(); // first tap selects the directory (second tap would open it)
   texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
   assert.ok(
@@ -1889,8 +2009,8 @@ check("files: select, copy, paste, delete via the toolbar", () => {
   );
   assert.ok(texts.includes("m4-files-test (1)"), "pasted entry listed");
   // Focus stayed on Paste across the listing refresh (the toolbar
-  // instance is reused); the pasted copy is five Tabs on.
-  pressTab(5); // Delete, Internal Drive, .., m4-files-test, m4-files-test (1)
+  // instance is reused); the pasted copy is six Tabs on.
+  pressTab(6); // Delete, View toggle, Internal Drive, .., m4-files-test, m4-files-test (1)
   pressEnter(); // select the pasted copy
   pressTab(8); // slot-state.json, —, ▢, X, Cut, Copy, Paste, Delete
   pressEnter(); // Delete

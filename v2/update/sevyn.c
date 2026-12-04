@@ -252,7 +252,8 @@ static void print_usage(FILE *f)
             "  sevyn settings get <key>    show a setting (wallpaperStyle,\n"
             "                              wallpaperColor, onboardingCompleted,\n"
             "                              onboardingStep, language, region,\n"
-            "                              timezone, sevynIdHandle, mode; the\n"
+            "                              timezone, sevynIdHandle, mode,\n"
+            "                              accent, filesView; the\n"
             "                              default when unset)\n"
             "  sevyn settings set <key> <value>\n"
             "                              set a setting (validated)\n"
@@ -1591,8 +1592,10 @@ static int cmd_files(int argc, char **argv)
  * "en" in v1), region (ISO country, "US"), timezone (IANA,
  * "UTC"), sevynIdHandle (display only — the OIDC tokens live in
  * the root-only account record, never here), mode ("dark" |
- * "light"). Every value validates to a charset with no '"' or
- * '\\', so the writer interpolates plain %s into the JSON. Writes
+ * "light"), filesView ("list" | "grid", the Files listing,
+ * picked in the Files toolbar). Every value validates to a
+ * charset with no '"' or '\\', so the writer interpolates plain
+ * %s into the JSON. Writes
  * are atomic (temp file + rename): a torn settings file used to
  * re-open onboarding on every boot — the same torn-write family
  * as the slot-state.json readState flake. */
@@ -1607,6 +1610,7 @@ static int cmd_files(int argc, char **argv)
 #define DEFAULT_SEVYN_ID_HANDLE ""
 #define DEFAULT_MODE "dark"
 #define DEFAULT_ACCENT "violet"
+#define DEFAULT_FILESVIEW "list"
 
 static const char *settings_path(void)
 {
@@ -1715,6 +1719,13 @@ static int valid_accent(const char *v)
            strcmp(v, "rose") == 0 || strcmp(v, "sky") == 0;
 }
 
+static int valid_files_view(const char *v)
+{
+    /* The Files listing: list rows or the grid (icon) view, picked
+       in the Files toolbar (layout manifest §3b). */
+    return strcmp(v, "list") == 0 || strcmp(v, "grid") == 0;
+}
+
 typedef int (*settings_validator)(const char *v);
 
 typedef struct {
@@ -1735,6 +1746,7 @@ static const settings_key_def SETTINGS_KEYS[] = {
     {"sevynIdHandle", DEFAULT_SEVYN_ID_HANDLE, valid_sevyn_id_handle},
     {"mode", DEFAULT_MODE, valid_mode},
     {"accent", DEFAULT_ACCENT, valid_accent},
+    {"filesView", DEFAULT_FILESVIEW, valid_files_view},
 };
 #define SETTINGS_NKEYS (sizeof(SETTINGS_KEYS) / sizeof(SETTINGS_KEYS[0]))
 
@@ -1885,6 +1897,8 @@ static int cmd_settings_set(const char *key, const char *value)
         } else if (strcmp(key, "accent") == 0) {
             fprintf(stderr,
                     "error: accent must be neutral|violet|coral|teal|rose|sky\n");
+        } else if (strcmp(key, "filesView") == 0) {
+            fprintf(stderr, "error: filesView must be list|grid\n");
         } else {
             fprintf(stderr, "error: invalid value for %s\n", key);
         }
