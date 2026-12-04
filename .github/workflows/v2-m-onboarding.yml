@@ -239,3 +239,14 @@ jobs:
             v2/image/build/m-onboarding-shot-*.ppm
             v2/image/build/m-onboarding-data.img
           if-no-files-found: warn
+
+      - name: Remove large build images
+        if: always()
+        run: |
+          # The build ran under sudo; hand the dir back first so the
+          # runner can delete it, then drop the multi-GiB images
+          # (already uploaded above). Logs + check JSON stay. The
+          # next job's checkout clean is the backstop for jobs
+          # killed before this step runs.
+          sudo chown -R "$USER" v2/image/build 2>/dev/null || true
+          sh v2/image/cleanup-build-images.sh

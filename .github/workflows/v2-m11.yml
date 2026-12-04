@@ -74,6 +74,10 @@ jobs:
     runs-on: [self-hosted, sevynos-kvm]
     env:
       SEVYN_V2_ACCEL: kvm
+      # Fixtures for the step-0 host gate (test-install.py, ~17 GiB)
+      # live in the job's build dir so they die with the job — see
+      # SEVYN_INSTALL_FIXTURE_PARENT in v2/update/test-install.py.
+      SEVYN_INSTALL_FIXTURE_PARENT: ${{ github.workspace }}/v2/image/build
     timeout-minutes: 300
     steps:
       - name: Reclaim workspace from a previous sudo build
@@ -231,16 +235,30 @@ jobs:
             v2/image/build/m11-empty.img
           if-no-files-found: warn
 
+      - name: Remove large build images
+        if: always()
+        run: |
+          # The build ran under sudo; hand the dir back first so the
+          # runner can delete it, then drop the multi-GiB images
+          # (already uploaded above). Logs + check JSON stay. The
+          # next job's checkout clean is the backstop for jobs
+          # killed before this step runs.
+          sudo chown -R "$USER" v2/image/build 2>/dev/null || true
+          sh v2/image/cleanup-build-images.sh
+
       - name: Remove installer-test temp dirs
         if: always()
         run: |
-          # test-install.py builds ~17 GiB of mock-disk fixtures per
-          # run under ~/workspace (mkdtemp tmp* dirs) and removes them
-          # on exit — but a killed run (cancel, timeout, runner
-          # shutdown) never reaches cleanup. Six orphaned dirs
-          # (104 GiB) filled this box's disk on 2026-11-27 and took
-          # all six runners offline. Sweep dirs older than two hours:
-          # a live test-install.py run is minutes old, and the dirs
-          # are shared across runners, so a bare rm -rf tmp* could
-          # delete a sibling job's live fixtures.
+          # Backstop for test-install.py fixture dirs orphaned under
+          # the OLD shared location (~/workspace): a killed run
+          # (cancel, timeout, runner shutdown) never reaches its own
+          # cleanup. Six orphaned dirs (104 GiB) filled this box's
+          # disk on 2026-11-27 and took all six runners offline.
+          # New runs place fixtures in the job's build dir (see
+          # SEVYN_INSTALL_FIXTURE_PARENT above) and the cleanup step
+          # removes them; this sweep only covers pre-change orphans.
+          # Sweep dirs older than two hours: a live test-install.py
+          # run is minutes old, and the dirs are shared across
+          # runners, so a bare rm -rf tmp* could delete a sibling
+          # job's live fixtures.
           find /home/runner/workspace -maxdepth 1 -name 'tmp*' -mmin +120 -print -exec rm -rf {} + || true
