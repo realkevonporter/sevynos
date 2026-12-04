@@ -212,8 +212,12 @@ jobs:
   # lock record (P2): the passcode record + `sevyn lock` verbs.
   # Compiles sevyn.c and drives the verbs against a temp record
   # path + a fake lock client — no QEMU, no Genesis. The guest
-  # end-to-end proof (real lock client, session lock) is the P7
-  # m-lock-check; this job is the gate for the record and verbs.
+  # end-to-end proof (real lock client, session lock) is the lock
+  # section of v2/image/genesis-check.mjs, run by v2-genesis.yml.
+  # The lock client (P3) node proof lives here too: the minimal
+  # lock bundle builds + typechecks, and its pad is driven against
+  # the mock host (dots fill, wrong code clears without unlock,
+  # pad disabled during retryAfter, correct code unlocks).
   lock-record:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -225,6 +229,18 @@ jobs:
           gcc libssl-dev
       - name: Run the CLI lock tests (temp record + fake client)
         run: python3 v2/update/test-lock.py
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - name: Build the shell + lock bundles (no hermesc here — the .hbc step is the image build's)
+        run: >-
+          npm ci --prefix v2/rn/renderer &&
+          npm ci --prefix v2/shell &&
+          node v2/shell/build-shell.mjs
+      - name: Typecheck the shell tree
+        run: npm run typecheck --prefix v2/shell
+      - name: Run the minimal lock bundle test (mock host)
+        run: node v2/shell/test/lock-minimal-test.js
 
   # Sevyn ID record (PR 1): the token record + `sevyn id` verbs.
   # Compiles sevyn.c (links -lssl -lcrypto for the TLS exchange)

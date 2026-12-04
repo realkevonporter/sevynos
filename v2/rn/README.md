@@ -91,6 +91,23 @@ CRASHED / INSTALLED / UNINSTALLED <id>` lines. The renderer keeps an
 - `Sevyn.closeApp()` — M3: apps only; the host exits 0 (appd reports
   STOPPED). The shell returns false (it is not closable; the
   compositor's close button does the same thing for apps).
+- `Sevyn.verifyPasscode(code)` / `Sevyn.unlock()` / `Sevyn.isLock` —
+  P3, lock mode only (`sevyn-rn-host --lock`): `verifyPasscode`
+  checks the entered 6-digit code against the passcode record
+  (P2) and returns `{ok, retryAfter}` — `retryAfter` is seconds to
+  wait before the next attempt is accepted (0 when a fresh attempt
+  is allowed); `error: "record"` when there is no/corrupt record
+  (fail closed, stays locked). The check runs in `sevyn lock
+verify-code`, forked by the host with the code on a stdin pipe —
+  the client never sees the salt or the hash, the code never
+  appears in argv or any log, and a wrong code is never logged.
+  The D-L3 escalating delay (1 s, 5 s, 15 s, 1 min, 5 min) is
+  enforced here, in the host: an attempt inside the window is
+  refused without forking `sevyn` at all (and logged as
+  `LOCK DELAY retry_after=Ns`). `unlock()` releases the session
+  lock and exits the client (false outside lock mode); `isLock`
+  is true for `--lock`, false for the shell/apps. The lock bundle
+  calls `verifyPasscode` at six digits and `unlock()` on ok.
 - `Sevyn.log(msg)` — to `/dev/console` and the host log.
 - `Sevyn.exec(cmdline)` — M4: one-shot fork/exec of
   `/usr/local/bin/sevyn` only (the first token must be `sevyn`; at most

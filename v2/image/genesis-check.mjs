@@ -76,6 +76,21 @@
 //   9. Clean exit: POWEROFF powers the guest off, QEMU exits, no
 //      SEVYN CRASH anywhere, no orphaned QEMU process.
 //
+//  10. Session lock (P3, runs last on boot 1, before the poweroff):
+//      the lock client (`sevyn-rn-host --lock`) engages the
+//      session lock — only the lock surface renders (no top bar,
+//      dock, or app window) and input goes to the lock surface
+//      only; a wrong passcode stays locked and the D-L3 escalating
+//      delay is observed behaviourally (the host logs the delay
+//      value, the pad ignores taps inside the window, no fresh
+//      verify is attempted); the correct passcode unlocks and the
+//      desktop returns; killing the lock client leaves the session
+//      locked (fail-closed: the compositor prunes the dead lock
+//      surface, the lock stays engaged, pointer focus is (none)).
+//      The passcode record is seeded into the data disk before
+//      boot 1 (step 0b); the lock is inert without a record, so
+//      the seed cannot affect any earlier section.
+//
 // The m12 regression does NOT run as a separate script on this
 // image: m12-check.mjs asserts the Weston stack (GENESIS weston
 // renderer=gl, host EGL init, GPU present path), which this image
@@ -142,6 +157,7 @@
 //      SEVYN_V2_QEMU (default qemu-system-x86_64),
 //      SEVYN_V2_ACCEL (default tcg; kvm on a box with /dev/kvm).
 import { spawn, execFile } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
 import { createWriteStream, existsSync, readFileSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { dirname, join } from "node:path";
@@ -186,6 +202,16 @@ const TERM_INPUT_RGB = [31, 41, 55];
 // wallpaper band keeps rows matching down to y=559). ±2 excludes
 // it (|5|>2, |7|>2) while the window itself is exactly #111827.
 const TERM_MATCH_TOL = 2;
+
+// Lock (P3): the minimal lock bundle's colours (LockMinimal.tsx).
+// The digit buttons are the only #1c2333 on screen — the pad finder
+// keys on them. The lock background is #0b0b0f.
+const LOCK_BUTTON_RGB = [28, 35, 51];
+const LOCK_BG_RGB = [11, 11, 15];
+// The seeded test passcode (never a real user's code — the check
+// image is thrown away after the run).
+const LOCK_CODE = "123456";
+const LOCK_WRONG_CODE = "000000";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const started = Date.now();
@@ -246,11 +272,19 @@ function logLines(path) {
   // the next poll. A marker assertion must only ever see whole lines.
   const lines = readLog(path).split("\n");
   if (lines.length > 0) lines.pop();
-  return lines;
+  // The serial console writes CRLF; strip the trailing \r so
+  // end-anchored patterns match (as m10/m11/m12/m13-check). Without
+  // this, /SEVYN LOCK$/ never matches "SEVYN SEVYN LOCK\r" — the
+  // lock(a) engagement check failed on every run while the lock
+  // itself worked (the client was up, SEVYNOS_LOCK_READY logged).
+  return lines.map((l) => (l.endsWith("\r") ? l.slice(0, -1) : l));
 }
 
 function logHas(path, pattern) {
-  return pattern.test(readLog(path));
+  // Per-line, like m13-check: a whole-text test lets a $-anchored
+  // pattern match only at the very end of the file, so a mid-file
+  // "SEVYN UNLOCK" would read as "still locked".
+  return logLines(path).some((l) => pattern.test(l));
 }
 
 function waitForLog(path, pattern, timeoutMs, sinceLines = 0) {
@@ -613,6 +647,46 @@ async function readState() {
   return JSON.parse(out);
 }
 
+// --- lock record seed (P3) ---
+// Write the passcode record the lock client verifies against into
+// the data disk before boot 1, with debugfs (the DISK is a plain
+// ext4 image, so no partition extract/write-back round trip as in
+// m9's dataWrite). The derivation mirrors P2 exactly (sevyn.c
+// lock_derive): d = SHA256(salt || code), then SHA-256(d) 49999 more
+// times (50000 total); the file is the exact text format
+// lock_write_record produces. e2fsck -fy first, as m9's dataWrite:
+// debugfs bypasses the journal and the guest's mount would replay
+// the old content over the write. The record is inert until the
+// lock is engaged, so seeding here cannot affect any earlier
+// section — and it must land before boot 1, because the lock
+// section runs on that boot.
+async function seedLockRecord() {
+  const salt = randomBytes(16);
+  let digest = createHash("sha256")
+    .update(Buffer.concat([salt, Buffer.from(LOCK_CODE, "utf8")]))
+    .digest();
+  for (let i = 1; i < 50000; i++) digest = createHash("sha256").update(digest).digest();
+  const record = [
+    "v=1",
+    "iterations=50000",
+    `salt=${salt.toString("hex")}`,
+    `hash=${digest.toString("hex")}`,
+    "",
+  ].join("\n");
+  const hostPath = join(OUT, "genesis-lock-record.txt");
+  writeFileSync(hostPath, record);
+  await execAsync("sh", ["-c", `e2fsck -fy ${DISK} || [ $? -le 1 ]`]);
+  await execAsync("debugfs", ["-w", "-R", "mkdir /lock", DISK]).catch(() => {});
+  await execAsync("debugfs", ["-w", "-R", "rm /lock/passcode", DISK]).catch(() => {});
+  await execAsync("debugfs", ["-w", "-R", `write ${hostPath} /lock/passcode`, DISK]);
+  const got = await execAsync("debugfs", ["-R", "cat /lock/passcode", DISK]);
+  if (got !== record) {
+    throw new Error(
+      `seedLockRecord: read-back mismatch (wanted ${JSON.stringify(record)}, got ${JSON.stringify(got)})`,
+    );
+  }
+}
+
 // --- one QEMU boot ---
 // `opts`: { qmp, ctl, appd, stdin } — which channels this boot
 // needs. The recovery boot needs only the serial console + stdin
@@ -906,6 +980,10 @@ async function main() {
     state0.active === "A" && state0.good === "A" && state0.attempts === 0,
     JSON.stringify(state0),
   );
+  // 0b. Lock record seed (P3): the passcode record for the lock
+  // section on boot 1. Inert until the lock engages.
+  await seedLockRecord();
+  check("setup: lock record seeded into the data disk", true);
 
   // 1. Standalone boot.
   const b = await boot("1", "");
@@ -1132,6 +1210,18 @@ async function main() {
   // a marker IS expected — never for the top-bar fall-through
   // click, which reaches no surface by design. The #203 restore
   // double-click should use this when it rebases onto main.
+  // The retry releases first: a press can reach the compositor
+  // while its marker lags in the serial log (the lock pad-tap
+  // crash on #242 — the enterCode "0" press was delivered and the
+  // lock client ran onPress, but no marker was observed in 10 s).
+  // The button is then still down, so a bare re-press is a no-op:
+  // the compositor logs a marker only on a state change, and the
+  // retry can never produce one. Releasing first resets the button
+  // so the retry is a genuine press that will log a marker; it is
+  // harmless when the first press was genuinely lost (the button
+  // is already up, so the release changes nothing). The single
+  // `before` is kept deliberately: a late first-press marker is
+  // still accepted during the retry's wait.
   const clickConfirmed = async () => {
     const before = logLines(b.logPath).length;
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -1148,8 +1238,10 @@ async function main() {
         return line;
       }
       console.log(
-        "genesis-check: click produced no POINTER BUTTON marker; re-sending once",
+        "genesis-check: click produced no POINTER BUTTON marker; releasing and re-sending once",
       );
+      await b.qmp.input([{ type: "btn", data: { button: "left", down: false } }]);
+      await sleep(200);
     }
     console.log("genesis-check: WARNING: click still unconfirmed after retry");
     await b.qmp.input([{ type: "btn", data: { button: "left", down: false } }]);
@@ -2279,6 +2371,550 @@ async function main() {
       countColor(frame, ...TOP_BAR_RGB, 10, { x0: 0, y0: 0, x1: W, y1: 32 }) > 10000;
   } catch {}
   check("close: Shell still paints after the Terminal closes", shellAlive);
+
+  // 1k. Session lock (P3 lock client). The Terminal was closed in
+  // §1j, so relaunch it, engage the lock from it, and prove the
+  // four cases: (a) lock engages, only the lock surface renders,
+  // input goes to the lock surface only; (c) wrong codes stay
+  // locked and the D-L3 delay is observed; (b) the correct code
+  // unlocks and the desktop returns; (d) killing the lock client
+  // leaves the session locked (fail-closed).
+  //
+  // Observation channels: the compositor markers (SEVYN LOCK /
+  // SEVYN UNLOCK / LOCK SURFACE DESTROYED / POINTER FOCUS /
+  // POINTER BUTTON) and the lock client's own logLine output
+  // (LOCK VERIFY / SEVYNOS_LOCK_READY) both reach the boot log —
+  // logLine writes to /dev/console directly, not to the exec pipe,
+  // so the lock client's lines land here even though it runs as
+  // the Terminal exec's grandchild. The delay is proved
+  // behaviourally: the host logs the delay value on each wrong
+  // verify, the pad ignores taps inside the window (no fresh
+  // LOCK VERIFY line, no unlock, dots stay empty), and the correct
+  // code works once the window expires. The host's LOCK DELAY line
+  // is NOT asserted: the bundle disables its own pad for exactly
+  // the window, so no verify is ever attempted inside it through
+  // the bundle — that branch is defence-in-depth for a client
+  // that ignores the pad state, not something this flow reaches.
+  //
+  // The engagement exec outlives its 10 s deadline by design:
+  // runSevyn SIGKILLs the direct child (`sevyn`) at 10 s and logs
+  // EXEC -> 124, while the lock client — the orphaned grandchild
+  // — keeps the lock engaged. The unlock therefore has no EXEC
+  // line (the exec already returned); SEVYN UNLOCK + the desktop
+  // returning is the unlock proof.
+  const lockLaunchLines = logLines(b.logPath).length;
+  const lockLaunched = await appdCmd(b, "LAUNCH terminal", /APPD LAUNCH OK terminal/);
+  check(
+    "lock: Terminal relaunched for the lock section",
+    !!lockLaunched,
+    lockLaunched || "",
+  );
+  let lockTermSurface = null;
+  let lockTermW = null;
+  let lockTermH = null;
+  if (lockLaunched) {
+    const createdLine = await waitForLog(
+      b.logPath,
+      /SEVYN SURFACE CREATED id=(\d+) session=(\S+) pid=(\d+)/,
+      60000,
+      lockLaunchLines,
+    );
+    if (createdLine) {
+      const cm = createdLine.match(/id=(\d+) session=(\S+)/);
+      lockTermSurface = Number(cm[1]);
+    }
+    check(
+      "lock: Terminal surface created",
+      lockTermSurface !== null,
+      createdLine || "no SURFACE CREATED after LAUNCH",
+    );
+    if (lockTermSurface !== null) {
+      const commitLine = await waitForLog(
+        b.logPath,
+        new RegExp(`SEVYN SURFACE COMMITTED id=${lockTermSurface} size=(\\d+)x(\\d+)`),
+        30000,
+        lockLaunchLines,
+      );
+      if (commitLine) {
+        const sm = commitLine.match(/size=(\d+)x(\d+)/);
+        lockTermW = Number(sm[1]);
+        lockTermH = Number(sm[2]);
+      }
+      check(
+        "lock: Terminal surface committed",
+        lockTermW !== null && lockTermH !== null,
+        commitLine ? `size=${lockTermW}x${lockTermH}` : "no COMMITTED",
+      );
+    }
+  }
+  const lockTermRect =
+    lockTermW !== null && lockTermH !== null
+      ? { left: 0, top: 0, right: lockTermW, bottom: lockTermH }
+      : null;
+  let lockTermOnScreen = false;
+  const lockTermDeadline = Date.now() + 30000;
+  while (!lockTermOnScreen && Date.now() < lockTermDeadline) {
+    try {
+      const frame = await shot(b.qmp, join(OUT, "genesis-shot-lock-terminal.ppm"));
+      lockTermOnScreen =
+        lockTermRect !== null &&
+        countColor(frame, ...TERM_HEADER_RGB, TERM_MATCH_TOL, {
+          x0: lockTermRect.left,
+          y0: lockTermRect.top,
+          x1: lockTermRect.right,
+          y1: lockTermRect.bottom,
+        }) >
+          (lockTermW * lockTermH) / 2;
+    } catch {
+      // No readable frame yet; keep polling.
+    }
+    if (!lockTermOnScreen) await sleep(1000);
+  }
+  check("lock: Terminal window on screen", lockTermOnScreen);
+  if (!lockTermOnScreen || lockTermSurface === null) {
+    console.error(readLog(b.logPath).slice(-3000));
+    closeBoot(b);
+    finish(false, { measurements });
+    return;
+  }
+
+  // Pad helpers. The pad is the only #1c2333 on screen, so its box
+  // comes from a pixel scan of the engagement frame (LockMinimal's
+  // buttons are a solid fill of exactly that colour, 96 px circles
+  // on a 3x4 grid with 24 px gaps). Digit d (1-9) is row (d-1)/3,
+  // col (d-1)%3; 0 is row 3, col 1; DEL is row 3, col 2. The dots
+  // live in the 20 px band directly above the pad (48 px margin
+  // between the dots row and the first button row) — the only white
+  // pixels there are filled dots (the label sits 32 px above the
+  // dots, the buttons below).
+  let padBox = null;
+  const findPadBox = (img) => {
+    const { width: w, height: h, pixels } = img;
+    let left = w;
+    let top = h;
+    let right = -1;
+    let bottom = -1;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = (y * w + x) * 3;
+        if (
+          Math.abs(pixels[i] - LOCK_BUTTON_RGB[0]) <= 2 &&
+          Math.abs(pixels[i + 1] - LOCK_BUTTON_RGB[1]) <= 2 &&
+          Math.abs(pixels[i + 2] - LOCK_BUTTON_RGB[2]) <= 2
+        ) {
+          if (x < left) left = x;
+          if (x > right) right = x;
+          if (y < top) top = y;
+          if (y > bottom) bottom = y;
+        }
+      }
+    }
+    return right < 0 ? null : { left, top, right, bottom };
+  };
+  const padPoint = (row, col) => {
+    const cellW = (padBox.right - padBox.left + 1) / 3;
+    const cellH = (padBox.bottom - padBox.top + 1) / 4;
+    return {
+      x: Math.round(padBox.left + (col + 0.5) * cellW),
+      y: Math.round(padBox.top + (row + 0.5) * cellH),
+    };
+  };
+  const digitPoint = (d) => {
+    if (d === "0") return padPoint(3, 1);
+    const n = Number(d);
+    return padPoint(Math.floor((n - 1) / 3), (n - 1) % 3);
+  };
+  // One pad tap: move, press, release — confirmed by a fresh
+  // POINTER BUTTON marker on the lock surface (clickConfirmed
+  // re-sends once if the press is lost, as in §1e).
+  const tapPad = async (pt) => {
+    await moveTo(pt.x, pt.y, W, H);
+    const line = await clickConfirmed();
+    if (!line || !line.includes("surface=lock")) {
+      throw new Error(
+        `lock: pad tap at (${pt.x},${pt.y}) not confirmed on the lock surface: ${line || "no marker"}`,
+      );
+    }
+  };
+  const tapPadDigit = async (d) => tapPad(digitPoint(d));
+  const enterCode = async (code) => {
+    for (const d of code) await tapPadDigit(d);
+  };
+  // Fast unconfirmed tap path, for the in-window entry ONLY (lock(c)):
+  // the confirmed path (clickConfirmed) can cost ~10 s per tap when
+  // the POINTER BUTTON marker lags, so a 6-digit entry takes ~44 s —
+  // longer than the 15 s delay window. Digits 1–2 land inside the
+  // window (ignored) and 3–6 after it (accepted), leaving 4 stale
+  // digits that corrupt the unlock (lock(b) reads 123412 → 60 s
+  // lockout). Inside the window the pad ignores taps by design, so
+  // per-tap confirmation is unnecessary: the checks after the entry
+  // (no fresh verify, no unlock, dots empty) are the proof. This
+  // path must never be used where a tap must land — wrong codes and
+  // the unlock keep the confirmed enterCode.
+  const tapPadFast = async (pt) => {
+    await moveTo(pt.x, pt.y, W, H);
+    await click(120);
+    await sleep(120);
+  };
+  const enterCodeFast = async (code) => {
+    for (const d of code) await tapPadFast(digitPoint(d));
+  };
+  const filledDotsPx = async () => {
+    const frame = await shot(b.qmp, join(OUT, "genesis-shot-lock-dots.ppm"));
+    return countColor(frame, 255, 255, 255, 2, {
+      x0: 0,
+      y0: padBox.top - 68,
+      x1: W,
+      y1: padBox.top - 48,
+    });
+  };
+  const verifyCount = () =>
+    logLines(b.logPath).filter((l) => l.includes("LOCK VERIFY")).length;
+
+  // Focus the Terminal (click its body centre) so typing lands there.
+  await moveTo(Math.floor(lockTermW / 2), Math.floor(lockTermH / 2), W, H);
+  const lockFocusLine = await clickConfirmed();
+  check(
+    "lock: Terminal focused before typing",
+    !!lockFocusLine && lockFocusLine.includes(`surface=${lockTermSurface}`),
+    lockFocusLine || "no POINTER BUTTON marker",
+  );
+
+  // The record exists and parses: status exits 0.
+  await typeText("lock status");
+  await key("ret");
+  const statusExec = await waitForLog(b.logPath, /EXEC sevyn lock status -> 0/, 30000);
+  check(
+    "lock: sevyn lock status exits 0 (record seeded + parses)",
+    !!statusExec,
+    statusExec ? "" : "no EXEC sevyn lock status -> 0",
+  );
+
+  // (a) Engage the lock.
+  const engageLines = logLines(b.logPath).length;
+  await typeText("lock");
+  await key("ret");
+  // The marker line is "SEVYN SEVYN LOCK" — P1's marker! call
+  // writes "SEVYN LOCK" and logging::marker prefixes "SEVYN "
+  // again. The $ anchor keeps "SEVYN LOCK CONFIRMED" out (it is a
+  // different marker: the confirmation, sent later).
+  const lockLine = await waitForLog(b.logPath, /SEVYN LOCK$/, 60000, engageLines);
+  check(
+    "lock(a): session lock engages (SEVYN LOCK)",
+    !!lockLine,
+    lockLine ? "" : "no SEVYN LOCK in 60 s",
+  );
+  const lockReady = await waitForLog(b.logPath, /SEVYNOS_LOCK_READY/, 60000, engageLines);
+  check(
+    "lock(a): lock client up (SEVYNOS_LOCK_READY)",
+    !!lockReady,
+    lockReady ? "" : "no SEVYNOS_LOCK_READY in 60 s",
+  );
+  const lockExec124 = await waitForLog(
+    b.logPath,
+    /EXEC sevyn lock -> 124/,
+    30000,
+    engageLines,
+  );
+  check(
+    "lock(a): engagement exec times out as designed (EXEC -> 124, client orphaned)",
+    !!lockExec124,
+    lockExec124 ? "" : "no EXEC sevyn lock -> 124",
+  );
+  const lockFrame = await shot(b.qmp, join(OUT, "genesis-shot-lock.ppm"));
+  padBox = findPadBox(lockFrame);
+  check(
+    "lock(a): pad found by button colour",
+    padBox !== null,
+    padBox
+      ? `box=${padBox.left},${padBox.top}-${padBox.right},${padBox.bottom}`
+      : "no #1c2333 pixels",
+  );
+  if (!padBox) {
+    console.error(readLog(b.logPath).slice(-3000));
+    closeBoot(b);
+    finish(false, { measurements });
+    return;
+  }
+  const lockTopBar = countColor(lockFrame, ...TOP_BAR_RGB, 2, {
+    x0: 0,
+    y0: 0,
+    x1: W,
+    y1: 48,
+  });
+  const lockDock = countColor(lockFrame, ...DOCK_RGB, 2, {
+    x0: 0,
+    y0: H - 96,
+    x1: W,
+    y1: H,
+  });
+  const lockTermHdr = countColor(lockFrame, ...TERM_HEADER_RGB, TERM_MATCH_TOL);
+  const lockButtons = countColor(lockFrame, ...LOCK_BUTTON_RGB, 2);
+  const lockBg = countColor(lockFrame, ...LOCK_BG_RGB, 2);
+  check(
+    "lock(a): only the lock surface renders (no top bar)",
+    lockTopBar < 100,
+    `top-bar px=${lockTopBar}`,
+  );
+  check(
+    "lock(a): only the lock surface renders (no dock)",
+    lockDock < 100,
+    `dock px=${lockDock}`,
+  );
+  check(
+    "lock(a): only the lock surface renders (no Terminal window)",
+    lockTermHdr < 100,
+    `terminal-header px=${lockTermHdr}`,
+  );
+  check(
+    "lock(a): pad renders (button colour present)",
+    lockButtons > 50000,
+    `button px=${lockButtons}`,
+  );
+  check(
+    "lock(a): plain dark background, no wallpaper",
+    lockBg > (W * H) / 2,
+    `bg px=${lockBg}`,
+  );
+  // Input goes to the lock surface only: the lock surface covers
+  // the whole output, so moving to empty space keeps focus on it
+  // (focus only changes on surface change — no (none) marker fires
+  // while the surface exists) and a click there lands on the lock
+  // surface with no Pressable behind it (nodeId -1), never through
+  // to the desktop. The old assertions had this backwards: they
+  // expected desktop-style fall-through, which a lock screen must
+  // never do.
+  const padCentre = digitPoint("5");
+  await moveTo(padCentre.x, padCentre.y, W, H);
+  const lockFocus = await waitForLog(
+    b.logPath,
+    /SEVYN POINTER FOCUS surface=lock/,
+    15000,
+    engageLines,
+  );
+  check(
+    "lock(a): pointer focus follows onto the lock surface",
+    !!lockFocus,
+    lockFocus ? "" : "no POINTER FOCUS surface=lock",
+  );
+  const beforeEmptyMove = logLines(b.logPath).length;
+  await moveTo(10, 10, W, H);
+  await sleep(3000);
+  const emptyMoveLines = logLines(b.logPath).slice(beforeEmptyMove);
+  check(
+    "lock(a): empty space keeps focus on the lock surface",
+    !emptyMoveLines.some(
+      (l) => l.includes("SEVYN POINTER FOCUS") && !l.includes("surface=lock"),
+    ),
+    "focus left the lock surface over empty space",
+  );
+  const beforeEmptyClick = logLines(b.logPath).length;
+  await click();
+  const emptyClickLine = await waitForLog(
+    b.logPath,
+    /SEVYN POINTER BUTTON button=272 state=pressed surface=lock/,
+    10000,
+    beforeEmptyClick,
+  );
+  check(
+    "lock(a): click on empty space reaches the lock surface only",
+    !!emptyClickLine,
+    emptyClickLine ? "" : "no POINTER BUTTON surface=lock for the empty-space click",
+  );
+  // The pad is live: one digit fills one dot, DEL clears it.
+  await tapPadDigit("0");
+  const dotsOne = await filledDotsPx();
+  check("lock(a): tapping a digit fills a dot", dotsOne > 100, `filled px=${dotsOne}`);
+  await tapPad(padPoint(3, 2)); // DEL
+  const dotsDel = await filledDotsPx();
+  check("lock(a): DEL clears the digit", dotsDel === 0, `filled px=${dotsDel}`);
+
+  // (c) Wrong codes stay locked and the D-L3 delay is observed.
+  // Three wrong codes arm 1 s, 5 s, 15 s; each attempt must wait
+  // out its window before the next (the pad ignores taps inside
+  // it). The correct code tapped inside the 15 s window is
+  // refused: no fresh verify, no unlock, dots stay empty.
+  const wrongDelays = [1, 5, 15];
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const wantDelay = wrongDelays[attempt];
+    await enterCode(LOCK_WRONG_CODE);
+    const wrongLine = await waitForLog(
+      b.logPath,
+      new RegExp(`LOCK VERIFY result=wrong delay=${wantDelay}`),
+      30000,
+    );
+    check(
+      `lock(c): wrong code ${attempt + 1}/3 refused (delay=${wantDelay}s)`,
+      !!wrongLine,
+      wrongLine ? "" : `no LOCK VERIFY result=wrong delay=${wantDelay}`,
+    );
+    const dotsAfterWrong = await filledDotsPx();
+    check(
+      `lock(c): dots clear after wrong code ${attempt + 1}/3`,
+      dotsAfterWrong === 0,
+      `filled px=${dotsAfterWrong}`,
+    );
+    check(
+      `lock(c): still locked after wrong code ${attempt + 1}/3`,
+      !logHas(b.logPath, /SEVYN UNLOCK$/),
+      "SEVYN UNLOCK appeared",
+    );
+    if (attempt < 2) await sleep((wantDelay + 1) * 1000);
+  }
+  const verifyBeforeRefused = verifyCount();
+  const refusedAt = Date.now();
+  await enterCodeFast(LOCK_CODE);
+  await sleep(1000);
+  check(
+    "lock(c): attempt inside the delay window is refused (no fresh verify)",
+    verifyCount() === verifyBeforeRefused,
+    `verify lines ${verifyBeforeRefused} -> ${verifyCount()}`,
+  );
+  check(
+    "lock(c): no unlock inside the delay window",
+    !logHas(b.logPath, /SEVYN UNLOCK$/),
+    "SEVYN UNLOCK appeared",
+  );
+  const dotsRefused = await filledDotsPx();
+  check(
+    "lock(c): pad ignores taps inside the window (dots stay empty)",
+    dotsRefused === 0,
+    `filled px=${dotsRefused}`,
+  );
+  const lockStillFrame = await shot(b.qmp, join(OUT, "genesis-shot-lock-still.ppm"));
+  check(
+    "lock(c): lock UI still present inside the window",
+    countColor(lockStillFrame, ...LOCK_BUTTON_RGB, 2) > 50000,
+    "pad gone inside the delay window",
+  );
+  // Wait out the 15 s window, then the correct code unlocks.
+  const remainMs = refusedAt + 16000 - Date.now();
+  if (remainMs > 0) await sleep(remainMs);
+
+  // (b) Correct passcode unlocks and the desktop returns.
+  await enterCode(LOCK_CODE);
+  const okLine = await waitForLog(b.logPath, /LOCK VERIFY result=ok/, 30000);
+  check(
+    "lock(b): correct code verifies",
+    !!okLine,
+    okLine ? "" : "no LOCK VERIFY result=ok",
+  );
+  const unlockLine = await waitForLog(b.logPath, /SEVYN UNLOCK$/, 30000);
+  check(
+    "lock(b): session unlocks (SEVYN UNLOCK)",
+    !!unlockLine,
+    unlockLine ? "" : "no SEVYN UNLOCK in 30 s",
+  );
+  const lockSettled = await screenSettled(b);
+  check(
+    "lock(b): desktop returns after unlock (top bar + dock)",
+    lockSettled !== null,
+    lockSettled ? "" : "no settled desktop in 120 s",
+  );
+
+  // (d) Killing the lock client leaves the session locked.
+  // Re-engage with the --die-after-ms test hook: the client exits
+  // 8 s after engaging without unlock_and_destroy — a true process
+  // death, exactly like SIGKILL. The Terminal prompt is back (the
+  // first exec returned 124 at its deadline), so click it to
+  // refocus and type the second lock.
+  await moveTo(Math.floor(lockTermW / 2), Math.floor(lockTermH / 2), W, H);
+  const lockFocusLine2 = await clickConfirmed();
+  check(
+    "lock(d): Terminal focused before the second lock",
+    !!lockFocusLine2 && lockFocusLine2.includes(`surface=${lockTermSurface}`),
+    lockFocusLine2 || "no POINTER BUTTON marker",
+  );
+  const dieLines = logLines(b.logPath).length;
+  await typeText("lock --die-after-ms 8000");
+  await key("ret");
+  const lockLine2 = await waitForLog(b.logPath, /SEVYN LOCK$/, 60000, dieLines);
+  check(
+    "lock(d): session lock re-engages (SEVYN LOCK)",
+    !!lockLine2,
+    lockLine2 ? "" : "no SEVYN LOCK in 60 s",
+  );
+  const lockReady2 = await waitForLog(b.logPath, /SEVYNOS_LOCK_READY/, 60000, dieLines);
+  check(
+    "lock(d): lock client up again (SEVYNOS_LOCK_READY)",
+    !!lockReady2,
+    lockReady2 ? "" : "no SEVYNOS_LOCK_READY in 60 s",
+  );
+  // Focus the pad while engaged (lock() clears the stored pointer
+  // focus, so a later move must change it back for the (none)
+  // marker below to fire).
+  await moveTo(padCentre.x, padCentre.y, W, H);
+  const lockFocus2 = await waitForLog(
+    b.logPath,
+    /SEVYN POINTER FOCUS surface=lock/,
+    15000,
+    dieLines,
+  );
+  check(
+    "lock(d): pointer focus is the lock surface while engaged",
+    !!lockFocus2,
+    lockFocus2 ? "" : "no POINTER FOCUS surface=lock",
+  );
+  const dieExec = await waitForLog(
+    b.logPath,
+    /EXEC sevyn lock --die-after-ms 8000 -> 1/,
+    30000,
+    dieLines,
+  );
+  check(
+    "lock(d): lock client dies on the hook (EXEC -> 1)",
+    !!dieExec,
+    dieExec ? "" : "no EXEC sevyn lock --die-after-ms 8000 -> 1 in 30 s",
+  );
+  const pruned = await waitForLog(
+    b.logPath,
+    /LOCK SURFACE DESTROYED count=1 locked=true live=0/,
+    15000,
+    dieLines,
+  );
+  check(
+    "lock(d): compositor prunes the dead lock surface, stays locked",
+    !!pruned,
+    pruned ? "" : "no LOCK SURFACE DESTROYED count=1 locked=true live=0",
+  );
+  const noUnlock = findLog(b.logPath, /SEVYN UNLOCK$/, dieLines);
+  check(
+    "lock(d): no unlock after the client dies",
+    noUnlock === null,
+    noUnlock ? `unexpected ${noUnlock}` : "",
+  );
+  const deadFrame = await shot(b.qmp, join(OUT, "genesis-shot-lock-dead.ppm"));
+  const deadTopBar = countColor(deadFrame, ...TOP_BAR_RGB, 2, {
+    x0: 0,
+    y0: 0,
+    x1: W,
+    y1: 48,
+  });
+  const deadDock = countColor(deadFrame, ...DOCK_RGB, 2, {
+    x0: 0,
+    y0: H - 96,
+    x1: W,
+    y1: H,
+  });
+  const deadHdr = countColor(deadFrame, ...TERM_HEADER_RGB, TERM_MATCH_TOL);
+  const deadButtons = countColor(deadFrame, ...LOCK_BUTTON_RGB, 2);
+  check(
+    "lock(d): nothing renders after the client dies (no top bar / dock / Terminal / pad)",
+    deadTopBar < 100 && deadDock < 100 && deadHdr < 100 && deadButtons < 100,
+    `top=${deadTopBar} dock=${deadDock} hdr=${deadHdr} buttons=${deadButtons}`,
+  );
+  await moveTo(Math.floor(W / 2), Math.floor(H / 2), W, H);
+  const noneFocus2 = await waitForLog(
+    b.logPath,
+    /SEVYN POINTER FOCUS surface=\(none\)/,
+    15000,
+    dieLines,
+  );
+  check(
+    "lock(d): pointer focus is (none) with no lock surface",
+    !!noneFocus2,
+    noneFocus2 ? "" : "no POINTER FOCUS surface=(none)",
+  );
 
   // 1j. Clean poweroff, no crash, no orphans.
   const exited1 = await poweroff(b);

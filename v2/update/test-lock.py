@@ -23,6 +23,11 @@ Coverage:
 - `sevyn lock` refuses with no record, fails cleanly with no client,
   and spawns the client with --lock when one exists (exit code
   propagated);
+- `sevyn lock verify-code` (P3): one code on stdin, exit 0 on match,
+  1 on mismatch or malformed input, 2 with no/corrupt record — and
+  the code appears in no output; `sevyn lock --die-after-ms <n>`
+  (P3 test hook) forwards the flag to the client and rejects bad
+  values with usage;
 - wrong-code timing: a small C harness #includes sevyn.c and times
   lock_verify_code on the right code vs a wrong one — both must run
   the full iteration count, so the costs must be close, and one
@@ -246,6 +251,70 @@ def main():
     r = run(binary, ["lock"], extra_env=env_client)
     check("lock propagates a failing client as exit 1",
           r.returncode == 1, f"rc={r.returncode}")
+
+    # --- `sevyn lock verify-code` (P3 client path) ----------------------
+    r = run(binary, ["lock", "verify-code"], inp="123456\n",
+            extra_env=base_env)
+    check("verify-code right code: exit 0", r.returncode == 0,
+          f"rc={r.returncode} out={r.stdout!r} err={r.stderr!r}")
+    check("verify-code prints nothing on match",
+          r.stdout == "" and r.stderr == "", repr(r.stdout + r.stderr))
+    r = run(binary, ["lock", "verify-code"], inp="000000\n",
+            extra_env=base_env)
+    check("verify-code wrong code: exit 1", r.returncode == 1,
+          f"rc={r.returncode}")
+    for name, inp in [
+            ("malformed (5 digits)", "12345\n"),
+            ("malformed (non-numeric)", "12ab56\n"),
+            ("malformed (empty)", "\n")]:
+        r = run(binary, ["lock", "verify-code"], inp=inp,
+                extra_env=base_env)
+        check(f"verify-code {name}: exit 1 (mismatch, never a match)",
+              r.returncode == 1, f"rc={r.returncode}")
+    r = run(binary, ["lock", "verify-code"], inp="123456\n",
+            extra_env=base_env)
+    check("verify-code output carries no secret material",
+          "123456" not in r.stdout and "123456" not in r.stderr)
+    r = run(binary, ["lock", "clear-passcode"], extra_env=base_env)
+    check("clear for the no-record verify test", r.returncode == 0)
+    r = run(binary, ["lock", "verify-code"], inp="123456\n",
+            extra_env=base_env)
+    check("verify-code with no record: exit 2 (fail closed)",
+          r.returncode == 2, f"rc={r.returncode}")
+    record.write_bytes(b"not a passcode record\n")
+    r = run(binary, ["lock", "verify-code"], inp="123456\n",
+            extra_env=base_env)
+    check("verify-code with a corrupt record: exit 2 (fail closed)",
+          r.returncode == 2, f"rc={r.returncode}")
+    r = run(binary, ["lock", "clear-passcode"], extra_env=base_env)
+    check("clear recovers from the corrupt record", r.returncode == 0)
+    r = run(binary, ["lock", "set-passcode"], inp="123456\n123456\n",
+            extra_env=base_env)
+    check("re-set after the verify tests", r.returncode == 0, r.stderr)
+
+    # --- `sevyn lock --die-after-ms` (P3 test hook) ---------------------
+    marker.unlink(missing_ok=True)
+    fake.write_text(
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"" + str(marker) + "\"\n"
+        "exit 0\n")
+    fake.chmod(0o755)
+    r = run(binary, ["lock", "--die-after-ms", "8000"],
+            extra_env=env_client)
+    check("lock --die-after-ms forwards the flag: exit 0",
+          r.returncode == 0, r.stderr)
+    check("lock --die-after-ms forwards --lock + the flag",
+          marker.exists() and
+          marker.read_text().strip() == "--lock\n--die-after-ms\n8000",
+          marker.read_text() if marker.exists() else "<missing>")
+    for name, args in [
+            ("non-numeric value", ["lock", "--die-after-ms", "soon"]),
+            ("zero value", ["lock", "--die-after-ms", "0"]),
+            ("over-cap value", ["lock", "--die-after-ms", "600001"]),
+            ("missing value", ["lock", "--die-after-ms"]),
+            ("unknown flag", ["lock", "--bogus"])]:
+        r = run(binary, args, extra_env=env_client)
+        check(f"lock {name}: usage (exit 1)",
+              r.returncode == 1, f"rc={r.returncode}")
 
     # --- REPL dispatch ---------------------------------------------------
     r = run(binary, [], inp="lock status\nexit\n", extra_env=base_env)

@@ -40,6 +40,9 @@ struct wl_data_device_manager;
 struct wl_data_device;
 struct wl_data_source;
 struct wl_data_offer;
+struct ext_session_lock_manager_v1;
+struct ext_session_lock_v1;
+struct ext_session_lock_surface_v1;
 
 namespace sevyn {
 
@@ -87,10 +90,23 @@ class Wayland {
   using SizeHandler = std::function<void(int width, int height)>;
 
   // fullscreen=false makes a windowed toplevel with the given title
-  // and app id instead of a fullscreen shell surface.
+  // and app id instead of a fullscreen shell surface. lockMode=true
+  // (P3, `sevyn-rn-host --lock`) makes a session-lock surface
+  // instead: the client asks the compositor to lock
+  // (ext-session-lock-v1), and once the compositor confirms with
+  // `locked` it creates one fullscreen lock surface for the output
+  // (namespace `sevyn-lock` — the capture S3 token; the surface
+  // itself carries no layer namespace, so the string is the lock
+  // client's log label, not a protocol field). The renderer stays
+  // single-root, unchanged: the lock bundle presents through the
+  // same present() path as the shell. A lockMode client with no
+  // session-lock global, or a lock refused by the compositor
+  // (`finished` — already locked), fails setup (ok() false) instead
+  // of running unlocked.
   Wayland(int width, int height, bool fullscreen = true,
           const std::string& title = "SevynOS Shell",
-          const std::string& appId = "sevyn-shell");
+          const std::string& appId = "sevyn-shell",
+          bool lockMode = false);
   ~Wayland();
 
   Wayland(const Wayland&) = delete;
@@ -101,6 +117,17 @@ class Wayland {
   int height() const { return height_; }
   // True for the fullscreen shell surface (false for app windows).
   bool isFullscreen() const { return fullscreen_; }
+  // True for the session-lock client (a lock surface, not a shell
+  // surface and not an app window).
+  bool isLockMode() const { return lockMode_; }
+
+  // Unlock the session (P3): release the lock and destroy it, then
+  // flush. The compositor restores the desktop and focus. A no-op
+  // without a live lock. The caller exits right after — a lock
+  // client that dies without unlocking leaves the session locked
+  // (the protocol's fail-closed property), so unlock() is the only
+  // way out.
+  void unlock();
 
   // Painter used for text measurement (fonts are shared by both buffers).
   Painter& painter() { return *painters_[0]; }
@@ -335,6 +362,23 @@ class Wayland {
                                       uint32_t height);
   static void onLayerSurfaceClosed(void* data,
                                    zwlr_layer_surface_v1* layerSurface);
+  // Session-lock events (lock client only): `locked` confirms the
+  // lock (the surface is created there); `finished` refuses it;
+  // the lock-surface configure carries the output size — ack it
+  // (attaching before the first ack_configure is a fatal protocol
+  // error), resize when it differs, and flush any pending present.
+  static void onLockLocked(void* data, ext_session_lock_v1* lock);
+  static void onLockFinished(void* data, ext_session_lock_v1* lock);
+  static void onLockSurfaceConfigure(
+      void* data, ext_session_lock_surface_v1* lockSurface, uint32_t serial,
+      uint32_t width, uint32_t height);
+  // Bounded wait for the compositor's `locked` / `finished` answer
+  // to the lock request (P1's test client waits the same way, 15 s):
+  // a compositor that never confirms the lock is a failure, not a
+  // hang. Dispatches Wayland events with a poll deadline, like the
+  // test client's lock_dispatch_for_ms. True when locked_ or
+  // lockFinished_ arrived.
+  bool waitForLockEvent(int timeoutMs);
   static void onBufferReleaseCb(void* data, wl_buffer* buffer);
   static void onFrameDoneCb(void* data, wl_callback* callback,
                             uint32_t time);
@@ -496,6 +540,23 @@ class Wayland {
   zwlr_layer_shell_v1* layerShell_ = nullptr;
   zwlr_layer_surface_v1* layerSurface_ = nullptr;
   bool layerMode_ = false;
+  // Session lock (P3 lock client only): the ext_session_lock_manager_v1
+  // global, the lock object, and its one fullscreen lock surface.
+  // lockMode_ is true while the surface is a lock surface (never
+  // for the shell or app windows); layerSurface_/xdgSurface_/
+  // xdgToplevel_ stay null then. locked_ is set by the compositor's
+  // `locked` event (only after a cleared frame was presented);
+  // lockFinished_ by `finished` (the lock was refused — a second
+  // lock attempt while locked lands here). lockFailed_ marks a
+  // lock that never engaged (no manager global, or `finished`),
+  // so the constructor can fail setup instead of running unlocked.
+  bool lockMode_ = false;
+  ext_session_lock_manager_v1* lockManager_ = nullptr;
+  ext_session_lock_v1* lock_ = nullptr;
+  ext_session_lock_surface_v1* lockSurface_ = nullptr;
+  bool locked_ = false;
+  bool lockFinished_ = false;
+  bool lockFailed_ = false;
   // Genesis (M12): the GPU present path. Created lazily on the first
   // present; null means "not attempted yet" (CPU painter in use) and
   // genesisDead_ means "attempted and unavailable — never retry".

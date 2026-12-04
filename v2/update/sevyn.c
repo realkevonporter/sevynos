@@ -36,6 +36,9 @@
  *   sevyn lock status          passcode set? device locked? (read-only,
  *                              no secret material in the output)
  *   sevyn lock                 lock now (spawn the lock client)
+ *   sevyn lock verify-code     check one code from stdin (the lock
+ *                              client's verify path; exit 0 match,
+ *                              1 mismatch, 2 no/corrupt record)
  *   sevyn lock clear-passcode  delete the passcode record (recovery)
  *   sevyn id begin [--create]  start a Sevyn ID sign-in: PKCE + state
  *                              into the pending record, print the
@@ -264,6 +267,9 @@ static void print_usage(FILE *f)
             "                              stdin)\n"
             "  sevyn lock status         passcode set? device locked?\n"
             "  sevyn lock                lock now (spawn the lock client)\n"
+            "  sevyn lock verify-code    check one code from stdin\n"
+            "                              (exit 0 match, 1 mismatch,\n"
+            "                              2 no/corrupt record)\n"
             "  sevyn lock clear-passcode delete the passcode record\n"
             "                              (recovery use)\n"
             "  sevyn id begin [--create] start a Sevyn ID sign-in\n"
@@ -1970,7 +1976,9 @@ static int cmd_settings(int argc, char **argv)
  * changing a passcode without knowing the old one is not possible
  * through this verb. `status` prints only `passcode:` + `locked:`
  * (no secret material). `lock` refuses when no record exists: the
- * lock cannot engage before setup creates a passcode. */
+ * lock cannot engage before setup creates a passcode. `verify-code`
+ * is the lock client's check (P3): one code on stdin, exit 0/1/2,
+ * so the client never sees the salt or the hash. */
 
 /* Forward declarations: the EVP helpers live further down in this
  * file (the AI relay section); the lock section uses them. */
@@ -2416,7 +2424,36 @@ static int cmd_lock_status(void)
     return 0;
 }
 
-static int cmd_lock_engage(void)
+/* Check one candidate code, read as a single line from stdin.
+ * The lock client's verify path (P3): the client holds the code
+ * the user typed and asks here, so the salt and the hash never
+ * leave this process and the code never appears in argv (ps) or
+ * any log. Exit 0 on match, 1 on mismatch (including a malformed
+ * code — a non-6-digit candidate cannot match), 2 when there is
+ * no record or it is unreadable/corrupt (fail closed). Nothing
+ * about the candidate is ever printed. */
+static int cmd_lock_verify_code(void)
+{
+    char code[64];
+    if (!fgets(code, (int)sizeof(code), stdin))
+        return 2;
+    size_t n = strlen(code);
+    while (n > 0 && (code[n - 1] == '\n' || code[n - 1] == '\r'))
+        code[--n] = '\0';
+    if (!valid_passcode(code)) {
+        lock_wipe(code, sizeof(code));
+        return 1;
+    }
+    int v = lock_verify_code(code);
+    lock_wipe(code, sizeof(code));
+    if (v == 1)
+        return 0;
+    if (v == 0)
+        return 1;
+    return 2;
+}
+
+static int cmd_lock_engage(const char *die_after_ms)
 {
     lock_record_t rec;
     int rc = lock_read_record(&rec);
@@ -2445,7 +2482,12 @@ static int cmd_lock_engage(void)
         return 1;
     }
     if (pid == 0) {
-        execl(client, client, "--lock", (char *)NULL);
+        if (die_after_ms) {
+            execl(client, client, "--lock", "--die-after-ms",
+                  die_after_ms, (char *)NULL);
+        } else {
+            execl(client, client, "--lock", (char *)NULL);
+        }
         _exit(127);
     }
     int status = 0;
@@ -2477,13 +2519,35 @@ static int cmd_lock_clear_passcode(void)
 static int cmd_lock(int argc, char **argv)
 {
     if (argc == 2)
-        return cmd_lock_engage();
+        return cmd_lock_engage(NULL);
     if (argc == 3 && strcmp(argv[2], "set-passcode") == 0)
         return cmd_lock_set_passcode();
     if (argc == 3 && strcmp(argv[2], "status") == 0)
         return cmd_lock_status();
+    if (argc == 3 && strcmp(argv[2], "verify-code") == 0)
+        return cmd_lock_verify_code();
     if (argc == 3 && strcmp(argv[2], "clear-passcode") == 0)
         return cmd_lock_clear_passcode();
+    if (argc == 4 && strcmp(argv[2], "--die-after-ms") == 0) {
+        /* Test hook (P3 lock check, case d): the client exits
+         * without unlocking this many ms after engaging, so the
+         * check can prove the session stays locked when the
+         * client dies. Inert unless passed; a dead client leaves
+         * the session locked by protocol design (see P1
+         * session_lock.rs — recovery is a reboot). The value is
+         * digits only, 1..600000 ms. */
+        const char *v = argv[3];
+        if (!*v)
+            return usage();
+        for (const char *p = v; *p; p++) {
+            if (*p < '0' || *p > '9')
+                return usage();
+        }
+        long ms = strtol(v, NULL, 10);
+        if (ms < 1 || ms > 600000)
+            return usage();
+        return cmd_lock_engage(v);
+    }
     return usage();
 }
 
