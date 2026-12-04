@@ -181,6 +181,25 @@ impl Agent {
     fn log_text(&self) -> String {
         self.lines.lock().unwrap().join("\n")
     }
+
+    /// Poll the captured stderr until `needle` appears or `timeout`
+    /// expires. The agent's stderr is drained by a background reader
+    /// thread, so a bare `log_text().contains(...)` right after the
+    /// event the line describes is a race: the socket close the test
+    /// observes is kernel-delivered at once, while the log line
+    /// still sits in the stderr pipe waiting for the reader thread
+    /// to be scheduled. Polling waits on the actual event (the line
+    /// arriving) instead of assuming it is already drained.
+    fn wait_for_log(&self, needle: &str, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if self.log_text().contains(needle) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        self.log_text().contains(needle)
+    }
 }
 
 impl Agent {
@@ -713,7 +732,7 @@ fn handshake_and_session_round_trip() {
     );
     client.send_bye();
     assert!(client.wait_closed(Duration::from_secs(5)));
-    assert!(agent.log_text().contains("session established"));
+    assert!(agent.wait_for_log("session established", Duration::from_secs(5)));
     let _ = keys;
 }
 
@@ -758,7 +777,7 @@ fn wrong_key_is_refused_and_pending_is_recorded() {
     );
     assert_eq!(pending["pairing_code"], expected_code);
     assert!(pending["first_seen"].as_str().unwrap().ends_with('Z'));
-    assert!(agent.log_text().contains("pairing pending"));
+    assert!(agent.wait_for_log("pairing pending", Duration::from_secs(5)));
 }
 
 #[test]
@@ -916,7 +935,7 @@ fn second_connection_is_refused_while_one_is_live() {
         Ok(0) => {} // refused: clean EOF
         other => panic!("second connection was not refused: {other:?}"),
     }
-    assert!(agent.log_text().contains("refusing second connection"));
+    assert!(agent.wait_for_log("refusing second connection", Duration::from_secs(5)));
 
     // Once the first session ends, the slot frees up.
     first.send_bye();
@@ -950,7 +969,7 @@ fn idle_timeout_drops_the_session() {
     // No task: the idle timer (checked on each 1 s heartbeat tick)
     // must drop the connection within a few seconds.
     assert!(client.wait_closed(Duration::from_secs(10)));
-    assert!(agent.log_text().contains("idle timeout"));
+    assert!(agent.wait_for_log("idle timeout", Duration::from_secs(5)));
 }
 
 #[test]
@@ -973,7 +992,7 @@ fn max_session_drops_an_active_session() {
     let client = Cloud::connect(agent.port, &cloud, true);
     // Pongs keep the heartbeat happy; the max-session timer still fires.
     assert!(client.wait_closed(Duration::from_secs(10)));
-    assert!(agent.log_text().contains("max session length"));
+    assert!(agent.wait_for_log("max session length", Duration::from_secs(5)));
 }
 
 #[test]
@@ -1018,7 +1037,7 @@ fn heartbeat_pong_keeps_session_alive_and_missed_pong_drops_it() {
     );
     let silent = Cloud::connect(agent2.port, &cloud, false);
     assert!(silent.wait_closed(Duration::from_secs(10)));
-    assert!(agent2.log_text().contains("heartbeat missed"));
+    assert!(agent2.wait_for_log("heartbeat missed", Duration::from_secs(5)));
 }
 
 #[test]
@@ -1139,7 +1158,7 @@ fn frame_request_round_trip_multi_chunk() {
     );
     assert!(!screen_state.exists());
     assert!(
-        agent.log_text().contains("ended frames=1 via=relay"),
+        agent.wait_for_log("ended frames=1 via=relay", Duration::from_secs(5)),
         "agent log: {}",
         agent.log_text()
     );
@@ -1173,7 +1192,7 @@ fn second_frame_updates_the_count_without_re_marking() {
     client.send_bye();
     assert!(client.wait_closed(Duration::from_secs(5)));
     assert!(
-        agent.log_text().contains("ended frames=2 via=relay"),
+        agent.wait_for_log("ended frames=2 via=relay", Duration::from_secs(5)),
         "agent log: {}",
         agent.log_text()
     );
@@ -1213,7 +1232,7 @@ fn frame_request_rate_limited_within_one_second() {
     client.send_bye();
     assert!(client.wait_closed(Duration::from_secs(5)));
     assert!(
-        agent.log_text().contains("ended frames=2 via=relay"),
+        agent.wait_for_log("ended frames=2 via=relay", Duration::from_secs(5)),
         "agent log: {}",
         agent.log_text()
     );
@@ -1264,7 +1283,7 @@ fn sensitive_refusal_sends_no_frame_and_no_stale_pixels() {
     assert!(!screen_state.exists());
     assert_eq!(fs::read(&bridge.png_path).unwrap(), TINY_PNG);
     assert!(
-        agent.log_text().contains("refused: sensitive surface"),
+        agent.wait_for_log("refused: sensitive surface", Duration::from_secs(5)),
         "agent log: {}",
         agent.log_text()
     );
@@ -1275,7 +1294,7 @@ fn sensitive_refusal_sends_no_frame_and_no_stale_pixels() {
     client.send_bye();
     assert!(client.wait_closed(Duration::from_secs(5)));
     assert!(
-        agent.log_text().contains("ended frames=0 via=relay"),
+        agent.wait_for_log("ended frames=0 via=relay", Duration::from_secs(5)),
         "agent log: {}",
         agent.log_text()
     );
