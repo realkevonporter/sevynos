@@ -223,16 +223,25 @@ export function Camera(): React.ReactElement {
 
   // Live preview: one frame a second while the camera view is up.
   // (The shell has no push channel for frames, so the app polls —
-  // the interval is cleared on unmount/view change.)
+  // a self-rescheduling setTimeout, not setInterval: the host
+  // installs setTimeout / clearTimeout only — there is no setInterval
+  // in the app's runtime. The timeout is cleared on unmount/view
+  // change.)
   React.useEffect(() => {
     if (view !== "camera" || !consent || !permitted || !status.available)
       return undefined;
     void fetchPreview();
-    const timer = setInterval(() => {
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const tick = (): void => {
+      if (stopped) return;
       void fetchPreview();
-    }, PREVIEW_POLL_MS);
+      if (!stopped) timer = setTimeout(tick, PREVIEW_POLL_MS);
+    };
+    timer = setTimeout(tick, PREVIEW_POLL_MS);
     return () => {
-      clearInterval(timer);
+      stopped = true;
+      if (timer !== undefined) clearTimeout(timer);
     };
     // fetchPreview is stable by construction (no deps); the effect
     // re-runs only when the view/consent/permission/status changes.
