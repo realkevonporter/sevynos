@@ -645,18 +645,43 @@ static int launch_app(const char *id, const char *path, int *opened,
         snprintf(err, errcap, "no app.hbc");
         return -1;
     }
+    /* Block the daemon's shutdown signals around fork: the child
+     * inherits the parent's SIGTERM/SIGINT handler (on_signal, which
+     * only sets g_stop) until it resets them below, so a CLOSE
+     * landing between fork and execv has its SIGTERM swallowed by
+     * the handler and the host runs on with no STOPPED ever — the
+     * section-9 flake (LAUNCH files then CLOSE with no READY wait;
+     * m11/m13: "files stopped after close saw []"). Blocking here
+     * makes the signal stay pending until the child has reset its
+     * dispositions to default, so it is fatal wherever it lands. */
+    sigset_t block, oldmask;
+    sigemptyset(&block);
+    sigaddset(&block, SIGTERM);
+    sigaddset(&block, SIGINT);
+    if (sigprocmask(SIG_BLOCK, &block, &oldmask) != 0) {
+        free(hbc);
+        snprintf(err, errcap, "sigprocmask failed: %s", strerror(errno));
+        return -1;
+    }
     pid_t pid = fork();
     if (pid < 0) {
+        sigprocmask(SIG_SETMASK, &oldmask, NULL);
         free(hbc);
         snprintf(err, errcap, "fork failed: %s", strerror(errno));
         return -1;
     }
     if (pid == 0) {
-        /* Child: its own session; stdio stays inherited (the console),
-         * so the host's logLine output reaches the serial log. The
-         * argument list is built, not hard-coded per branch, so the
-         * optional --open <path> (open-with) appends in one place.
-         * The order matches the old execl calls exactly. */
+        /* Child: default dispositions, then restore the mask — a
+         * SIGTERM pending from the blocked window is now fatal,
+         * before or after execv. Its own session; stdio stays
+         * inherited (the console), so the host's logLine output
+         * reaches the serial log. The argument list is built, not
+         * hard-coded per branch, so the optional --open <path>
+         * (open-with) appends in one place. The order matches the
+         * old execl calls exactly. */
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
+        sigprocmask(SIG_SETMASK, &oldmask, NULL);
         setsid();
         const char *argv[32];
         int ai = 0;
@@ -687,6 +712,9 @@ static int launch_app(const char *id, const char *path, int *opened,
         execv(g_host, (char *const *)argv);
         _exit(127);
     }
+    /* Parent: restore the mask at once — the block spans fork only,
+     * so a shutdown SIGTERM is never delayed past this point. */
+    sigprocmask(SIG_SETMASK, &oldmask, NULL);
     free(hbc);
     struct app_proc *a = &g_apps[g_napps++];
     snprintf(a->id, sizeof(a->id), "%s", id);

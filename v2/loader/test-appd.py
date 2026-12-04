@@ -508,6 +508,25 @@ def main():
             "notes pid files gone",
             lambda: not (run / "notes.pid").exists() and
             not list(run.glob("notes-*.pid"))))
+        # 10. Close-during-launch stress: a CLOSE that lands before
+        # the host has exec'd must still stop the app. The daemon
+        # used to swallow that SIGTERM in the forked child's
+        # inherited shutdown handler, so no STOPPED was ever emitted
+        # ("files stopped after close saw []" — #238 m11, #256 m11,
+        # #242 m13). Ten back-to-back LAUNCH -> CLOSE cycles with no
+        # READY wait hit the fork->exec window on purpose; the
+        # 5 s cap per cycle bounds a broken build well under the
+        # test's own 120 s timeout.
+        for _i in range(10):
+            c.send("LAUNCH files")
+            check("stress LAUNCH files ok",
+                  c.readline() == "OK launched files")
+            c.send("CLOSE files")
+            check("stress CLOSE files ok",
+                  c.readline() == "OK closed files")
+            _stopped, _seen = wait_stopped(sub, "files", 0, timeout=5.0)
+            check("stress files STOPPED after close-during-launch",
+                  _stopped != "", f"saw {_seen}")
         c.close()
         sub.close()
     finally:
