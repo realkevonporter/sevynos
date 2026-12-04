@@ -727,8 +727,10 @@ int main() {
     error.clear();
 
     // 8c. Events: picks and dismissals for this session reach the
-    // menu handler; a foreign session's pick and the broadcast
-    // focus-changed do not.
+    // menu handler; a foreign session's pick does not. The
+    // broadcast focus-changed DOES reach it (M5: the active-app
+    // feed — no session filter, the line carries the focused
+    // session, not this session's).
     std::mutex gotMutex;
     std::vector<std::string> got;
     srv->setMenuEventHandler([&](const std::string& line) {
@@ -766,19 +768,28 @@ int main() {
     f.fake.sendEvent(
         "{\"v\":1,\"event\":\"menu-picked\",\"session\":\"runtime:999999\","
         "\"menu\":\"file\",\"item\":\"quit\"}");
-    f.fake.sendEvent(
-        "{\"v\":1,\"event\":\"focus-changed\",\"session\":\"runtime:111111\","
-        "\"app_id\":\"files\",\"title\":\"Files\"}");
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
     {
       std::lock_guard<std::mutex> lk(gotMutex);
-      check(got.size() == 1,
-            "foreign pick + focus-changed are not forwarded");
+      check(got.size() == 1, "a foreign session's pick is not forwarded");
+    }
+    f.fake.sendEvent(
+        "{\"v\":1,\"event\":\"focus-changed\",\"session\":\"runtime:111111\","
+        "\"app_id\":\"files\",\"title\":\"Files\"}");
+    check(waitGot(2), "focus-changed reaches the handler (broadcast)");
+    {
+      std::lock_guard<std::mutex> lk(gotMutex);
+      check(got.size() == 2 &&
+                got[1].find("\"event\":\"focus-changed\"") !=
+                    std::string::npos &&
+                got[1].find("\"app_id\":\"files\"") != std::string::npos &&
+                got[1].find("\"title\":\"Files\"") != std::string::npos,
+            "focus-changed line carries app_id + title");
     }
     f.fake.sendEvent(
         "{\"v\":1,\"event\":\"menu-dismissed\",\"session\":\"" + session +
         "\",\"menu\":\"file\"}");
-    check(waitGot(2), "menu-dismissed reaches the handler");
+    check(waitGot(3), "menu-dismissed reaches the handler");
     srv->stop();
   }
 

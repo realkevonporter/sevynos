@@ -1,7 +1,9 @@
 // SevynOS v2 M3 — the shell.
 //
 // Layout (1024x768):
-//   top bar (32px): "SevynOS" wordmark + live status tray
+//   top bar (32px): SevynOS logo (pressable — opens the system
+//         menu, M5) + active-app name (bold, from the compositor's
+//         focus-changed feed, M5) + live status tray
 //   main area (flex 1): welcome view, or "Starting <app>…" after a launch
 //   dock: floating Liquid Glass pill, centered, sized to its apps
 //         (see Dock.tsx — macOS 27 style, no magnification)
@@ -41,6 +43,15 @@ import {
 } from "./wallpaper-variants";
 import { normalizeAccent } from "./icons";
 import {
+  SYSTEM_MENU,
+  SYSTEM_MENU_ANCHOR,
+  SYSTEM_MENU_ID,
+  SYSTEM_MENU_ITEMS,
+} from "./system-menu";
+import { readAboutInfo, type AboutInfo } from "./about";
+import { AboutDialog } from "./AboutDialog";
+import { ForceQuitDialog } from "./ForceQuitDialog";
+import {
   subscribeApps,
   getAppsSnapshot,
   subscribeStatus,
@@ -78,11 +89,29 @@ function readSkip(): boolean {
 
 export function Shell(): React.ReactElement {
   const [launching, setLaunching] = React.useState<string | null>(null);
-  const [powerMenu, setPowerMenu] = React.useState(false);
+  // Menu bar + system menu (M5): the focused window, from the
+  // compositor's broadcast focus-changed feed — null ids mean no
+  // window is focused (the desktop). The display name is derived
+  // during render (apps list lookup, else the window title), so
+  // the handler only stores the event (a stable setter — no stale
+  // closure over the apps list).
+  const [focused, setFocused] = React.useState<{
+    appId: string;
+    title: string;
+  } | null>(null);
+  // About popup (M5): the info read when the About item is picked
+  // (null = closed). Force Quit dialog (M5): open/closed.
+  const [about, setAbout] = React.useState<AboutInfo | null>(null);
+  const [forceQuit, setForceQuit] = React.useState(false);
+  // Menu-bar registration (M5): "ok" once the system menu is
+  // registered; a failed attempt retries on the next render (the
+  // compositor may not be up at the first mount) and logs only
+  // on a change, so a down compositor logs once, not per render.
+  const menuBarState = React.useRef<"pending" | "ok" | "failed">("pending");
   // Control Center (polish surface (i)): the panel that hangs off
-  // the control icon at the bar's right end. Opening it closes the
-  // power menu and the dock menu (and vice versa) — only one top
-  // panel is open at a time.
+  // the control icon at the bar's right end. Opening it closes
+  // the dock menu (and vice versa) — only one top panel is open
+  // at a time.
   const [controlCenter, setControlCenter] = React.useState(false);
   // Mode (surface (i)): a re-render trigger only — bumping this
   // after writing the mode setting re-reads it immediately (the
@@ -101,8 +130,8 @@ export function Shell(): React.ReactElement {
   // shell otherwise re-renders on app events).
   const [, setOrderTick] = React.useState(0);
   // AI sidebar (DESIGN.md §2.8, phase 1): the corner button opens
-  // it; the sidebar closes itself. Opening it closes the power
-  // menu — the two panels overlap in the top-right corner.
+  // it; the sidebar closes itself. Opening it closes the Control
+  // Center — the two panels overlap in the top-right corner.
   const [aiOpen, setAiOpen] = React.useState(false);
   // Onboarding gate (piece 2): the shell mounts the first-run
   // setup instead of the desktop until onboardingCompleted is "1"
@@ -347,6 +376,72 @@ export function Shell(): React.ReactElement {
     setModeTick((t) => t + 1);
   }
 
+  // Active-app name for the top bar (M5): the focused app's
+  // display name from the app list; the window title when the app
+  // id is not a known app; null on the desktop (no focused
+  // window — the wordmark alone stands for the shell).
+  const activeAppName =
+    focused && focused.appId !== ""
+      ? (apps.find((a) => a.id === focused.appId)?.name ??
+        (focused.title !== "" ? focused.title : null))
+      : null;
+
+  // Menu bar + system menu (M5): register the handlers and the
+  // system menu. The effect runs after every render (no deps):
+  // the pick handler closes over the current render's apps /
+  // running / onLaunch, so re-registering keeps it fresh —
+  // registration is a local function assignment, no bridge
+  // traffic. The menu BAR registration is bridge traffic, so it
+  // runs once (the ref above); a failed attempt retries on the
+  // next render. The focus handler only stores the event — the
+  // name is derived during render, so it never goes stale.
+  React.useEffect(() => {
+    Sevyn.onMenuPick((ev) => {
+      if (ev.menu !== SYSTEM_MENU_ID) return;
+      Sevyn.log("MENU pick system " + ev.item);
+      switch (ev.item) {
+        case SYSTEM_MENU_ITEMS.about:
+          // Read the system info when the item is picked — never
+          // on render (each read forks the CLI).
+          setAbout(readAboutInfo());
+          break;
+        case SYSTEM_MENU_ITEMS.settings:
+          onLaunch("settings");
+          break;
+        case SYSTEM_MENU_ITEMS.appStore:
+          onLaunch("store");
+          break;
+        case SYSTEM_MENU_ITEMS.forceQuit:
+          setForceQuit(true);
+          break;
+        case SYSTEM_MENU_ITEMS.restart:
+          Sevyn.exec("sevyn reboot");
+          break;
+        case SYSTEM_MENU_ITEMS.shutdown:
+          Sevyn.exec("sevyn poweroff");
+          break;
+        case SYSTEM_MENU_ITEMS.lock:
+          // Locks now; fails (exit 1) when no passcode is set —
+          // the lock screen requires one by design (P2).
+          Sevyn.exec("sevyn lock");
+          break;
+        default:
+          break;
+      }
+    });
+    Sevyn.onFocusChanged((ev) => {
+      setFocused({ appId: ev.appId, title: ev.title });
+    });
+    if (menuBarState.current !== "ok") {
+      const ok = Sevyn.setMenuBar([SYSTEM_MENU]);
+      const next = ok ? "ok" : "failed";
+      if (menuBarState.current !== next) {
+        menuBarState.current = next;
+        Sevyn.log("MENU register system " + next);
+      }
+    }
+  });
+
   return (
     <View
       style={{
@@ -358,7 +453,7 @@ export function Shell(): React.ReactElement {
       <Wallpaper style={wallpaperStyle} color={wallpaperColor} />
       {/* Onboarding gate (piece 2): the wallpaper stays outside the
           branch, so first-run setup paints over it; the top bar,
-          desktop, dock, power menu, and AI live only in the desktop
+          desktop, dock, and AI live only in the desktop
           branch. onComplete mounts the desktop in-session — no
           reboot, no host re-launch. */}
       {onboardingDone ? (
@@ -387,33 +482,64 @@ export function Shell(): React.ReactElement {
                 paddingRight: tokens.topbar.padX,
               }}
             >
-              <Text
+              {/* SevynOS mark (M5, manifest §4/§5a): a pressable
+                  now — tapping it opens the Genesis-drawn system
+                  menu at the mark's position (below the bar,
+                  left-aligned). The open attempt is logged (the
+                  m9 system-menu probe waits for it). */}
+              <Pressable
+                testID="topbar-logo"
+                onPress={() => {
+                  const ok = Sevyn.openMenu({
+                    menu: SYSTEM_MENU_ID,
+                    x: SYSTEM_MENU_ANCHOR.x,
+                    y: SYSTEM_MENU_ANCHOR.y,
+                  });
+                  Sevyn.log("MENU open system " + (ok ? "ok" : "failed"));
+                }}
                 style={{
-                  fontSize: 16,
-                  fontWeight: "bold",
-                  color: tokens.color[mode].textPrimary,
+                  height: tokens.topbar.height,
+                  justifyContent: "center",
                 }}
               >
-                SevynOS
-              </Text>
+                <Text
+                  style={{
+                    fontSize: 16,
+                    fontWeight: "bold",
+                    color: tokens.color[mode].textPrimary,
+                  }}
+                >
+                  SevynOS
+                </Text>
+              </Pressable>
+              {/* Active-app name (M5): the focused app, bold after
+                  the mark (the macOS model). Null on the desktop —
+                  the wordmark alone stands for the shell. */}
+              {activeAppName ? (
+                <Text
+                  style={{
+                    fontSize: 13,
+                    fontWeight: "bold",
+                    color: tokens.color[mode].textPrimary,
+                    marginLeft: tokens.topbar.itemGap,
+                  }}
+                >
+                  {activeAppName}
+                </Text>
+              ) : null}
               <View style={{ flex: 1 }} />
               <StatusTray
                 mode={mode}
                 onControlCenterPress={() => {
                   // The icon toggles the panel (manifest §4a: tapping
                   // the icon again dismisses it). Opening closes the
-                  // power menu and the dock menu.
+                  // dock menu.
                   if (controlCenter) {
                     setControlCenter(false);
                   } else {
-                    setPowerMenu(false);
                     setDockMenu(null);
                     setControlCenter(true);
                   }
-                }}
-                onPowerPress={() => {
-                  setControlCenter(false);
-                  setPowerMenu(true);
                 }}
               />
             </View>
@@ -480,73 +606,9 @@ export function Shell(): React.ReactElement {
             onReorder={onDockReorder}
             canDrag={() => dockMenu === null}
           />
-          {/* Power menu: last child, so it paints over the desktop. The
-          backdrop closes it on a tap outside; the rows run `sevyn
-          poweroff` / `sevyn reboot` through the shell's trusted exec
-          (the shell always has every permission). Positions are
-          deterministic at 1920x1080 — the m9-check taps them by
-          coordinate (button centre 1872,16; Shut Down 1804,54;
-          Restart 1804,98). */}
-          {powerMenu ? (
-            <React.Fragment>
-              <Pressable
-                testID="power-menu-backdrop"
-                onPress={() => setPowerMenu(false)}
-                style={{
-                  position: "absolute",
-                  left: 0,
-                  top: 0,
-                  right: 0,
-                  bottom: 0,
-                }}
-              />
-              <View
-                style={{
-                  position: "absolute",
-                  top: tokens.topbar.height,
-                  right: 16,
-                  width: 200,
-                  backgroundColor: "#1f2937",
-                  borderRadius: 12,
-                  paddingTop: 4,
-                  paddingBottom: 4,
-                }}
-              >
-                <Pressable
-                  testID="power-shutdown"
-                  onPress={() => {
-                    Sevyn.exec("sevyn poweroff");
-                    setPowerMenu(false);
-                  }}
-                  style={{
-                    height: 44,
-                    justifyContent: "center",
-                    paddingLeft: 16,
-                  }}
-                >
-                  <Text style={{ fontSize: 15, color: "#ffffff" }}>Shut Down</Text>
-                </Pressable>
-                <Pressable
-                  testID="power-restart"
-                  onPress={() => {
-                    Sevyn.exec("sevyn reboot");
-                    setPowerMenu(false);
-                  }}
-                  style={{
-                    height: 44,
-                    justifyContent: "center",
-                    paddingLeft: 16,
-                  }}
-                >
-                  <Text style={{ fontSize: 15, color: "#ffffff" }}>Restart</Text>
-                </Pressable>
-              </View>
-            </React.Fragment>
-          ) : null}
           {/* Control Center (surface (i)): a panel, not a menu —
           it hangs off the control icon at the bar's right end.
-          Last child, so it paints over the desktop (and over the
-          power menu, which it closes on open). */}
+          Last child, so it paints over the desktop. */}
           {controlCenter ? (
             <ControlCenter
               mode={mode}
@@ -556,12 +618,10 @@ export function Shell(): React.ReactElement {
             />
           ) : null}
           {/* AI button + sidebar: last children, so they paint over the
-          desktop (and over the power menu, which they close on
-          open). The button hides while the sidebar is open. */}
+          desktop. The button hides while the sidebar is open. */}
           {aiOpen ? null : (
             <AiButton
               onPress={() => {
-                setPowerMenu(false);
                 setControlCenter(false);
                 setAiOpen(true);
               }}
@@ -578,6 +638,30 @@ export function Shell(): React.ReactElement {
               y={dockMenu.y}
               items={dockMenuItems(dockMenu.app)}
               onDismiss={() => setDockMenu(null)}
+            />
+          ) : null}
+          {/* About popup + Force Quit dialog (M5): last children,
+          so they paint over the desktop. The system menu's About
+          / Force Quit picks open them; the picks run through the
+          menu dispatch above, not through these directly. */}
+          {about ? (
+            <AboutDialog
+              info={about}
+              onClose={() => setAbout(null)}
+              onMoreInfo={() => {
+                setAbout(null);
+                onLaunch("settings");
+              }}
+            />
+          ) : null}
+          {forceQuit ? (
+            <ForceQuitDialog
+              apps={apps.filter((a) => running.has(a.id))}
+              onQuit={(appId) => {
+                Sevyn.exec("sevyn app close " + appId);
+                setForceQuit(false);
+              }}
+              onClose={() => setForceQuit(false)}
             />
           ) : null}
         </React.Fragment>

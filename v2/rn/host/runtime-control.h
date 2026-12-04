@@ -39,15 +39,18 @@
 // Menus (M4, design §6): the same bridge connection carries the
 // menu ops (`menu-set` / `menu-clear` / `menu-open` / `menu-close`,
 // one menu per op — the bridge's 4 KB line cap) and the menu
-// events (`menu-picked` / `menu-dismissed`). The JS side reaches
-// them through the host's `Sevyn.setMenuBar` / `openMenu` /
-// `closeMenu` / `onMenuPick` functions (sevyn-rn-host.cc), which
-// call the menu methods below; picks and dismissals arrive on the
-// bridge reader thread and are handed to the menu event handler
-// the host registered, which queues them for the JS thread. The
-// connection is the owner: one host process per app, one bridge
-// connection each, so Genesis routes the pick back to the process
-// that registered the menu.
+// events (`menu-picked` / `menu-dismissed`), plus the broadcast
+// `focus-changed` event (M5: the active-app feed — every
+// connection receives it, and onBridgeEvent forwards it without
+// a session check). The JS side reaches them through the host's
+// `Sevyn.setMenuBar` / `openMenu` / `closeMenu` / `onMenuPick` /
+// `onFocusChanged` functions (sevyn-rn-host.cc), which call the
+// menu methods below; picks, dismissals, and focus changes
+// arrive on the bridge reader thread and are handed to the menu
+// event handler the host registered, which queues them for the
+// JS thread. The connection is the owner: one host process per
+// app, one bridge connection each, so Genesis routes the pick
+// back to the process that registered the menu.
 #pragma once
 
 #include <atomic>
@@ -95,12 +98,12 @@ class RuntimeControlServer {
 
   // Called (on the bridge reader thread, never holding the state
   // lock) for each menu event line the compositor sends for this
-  // session — `menu-picked` / `menu-dismissed` (design §5.5). The
-  // host (sevyn-rn-host.cc) registers a handler that queues the
-  // line for the JS thread, the same queue-and-drain pattern as
-  // appd's app events. `focus-changed` is broadcast to every
-  // connection and is NOT forwarded here: it is M5's active-app
-  // feed, and this arm drops it (see onBridgeEvent).
+  // session — `menu-picked` / `menu-dismissed` (design §5.5) — and
+  // for each broadcast `focus-changed` line (M5's active-app feed:
+  // no session filter, the line carries the focused session).
+  // The host (sevyn-rn-host.cc) registers a handler that queues
+  // the line for the JS thread, the same queue-and-drain pattern
+  // as appd's app events.
   using MenuEventHandler = std::function<void(const std::string& line)>;
   void setMenuEventHandler(MenuEventHandler h) {
     std::lock_guard<std::mutex> lk(stateMutex_);
