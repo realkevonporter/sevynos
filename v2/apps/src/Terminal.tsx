@@ -32,12 +32,9 @@
 // markers carry the parsed fields the harness asserts on.
 
 import * as React from "react";
-import { View, Text, Image, Pressable, ScrollView, TextInput } from "./host";
+import { View, Text, ScrollView, TextInput } from "./host";
 import { scrollTo } from "../../rn/renderer/sevyn-renderer";
-import { WindowButtons, useWindowActive } from "./window-buttons";
-import { tokens } from "../../rn/renderer/tokens";
 import { runCli, parseField } from "./cli";
-import { appIconTitlePath, symbolPath } from "./icons";
 
 const MAX_LINES = 500;
 
@@ -212,10 +209,6 @@ function logMarkers(cmd: string, out: string): void {
 export function Terminal(): React.ReactElement {
   const [lines, setLines] = React.useState<string[]>(HELP_LINES);
   const [input, setInput] = React.useState("");
-  const color = Sevyn.appColor;
-  // Polish surface (b): the title bar dims when the window loses
-  // keyboard focus.
-  const windowActive = useWindowActive();
   const scrollRef = React.useRef<any>(null);
 
   function append(more: string[]): void {
@@ -283,46 +276,6 @@ export function Terminal(): React.ReactElement {
         backgroundColor: "#111827",
       }}
     >
-      <View
-        style={{
-          flexDirection: "row",
-          height: tokens.window.titleBarHeight,
-          backgroundColor: color,
-          alignItems: "center",
-          paddingLeft: 16,
-          paddingRight: 12,
-        }}
-      >
-        <Image
-          source={appIconTitlePath("terminal")}
-          style={{ width: 20, height: 20, marginRight: 8 }}
-        />
-        <Text
-          style={{
-            fontSize: 16,
-            fontWeight: "bold",
-            color: windowActive ? "#ffffff" : tokens.color.dark.textSecondary,
-            flex: 1,
-          }}
-        >
-          Terminal
-        </Text>
-        <WindowButtons />
-        <Pressable
-          onPress={() => {
-            Sevyn.closeApp();
-          }}
-          style={{
-            width: 28,
-            height: 28,
-            borderRadius: 6,
-            justifyContent: "center",
-            alignItems: "center",
-          }}
-        >
-          <Image source={symbolPath("close")} style={{ width: 16, height: 16 }} />
-        </Pressable>
-      </View>
       {/* GF65 scroll fix: the scrollback renders in a ScrollView
           (was: only the last 21 lines, earlier output unreachable).
           Only the last RENDERED_LINES render (see the cap above) —

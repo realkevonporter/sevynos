@@ -61,7 +61,7 @@
 
 import * as React from "react";
 import { View, Text, Image, Pressable, ScrollView } from "./host";
-import { WindowButtons, useWindowActive } from "./window-buttons";
+import { useWindowActive } from "./window-buttons";
 import { tokens } from "../../rn/renderer/tokens";
 import { ContextMenu } from "../../rn/renderer/context-menu";
 import {
@@ -75,7 +75,6 @@ import type {
 } from "../../rn/renderer/sevyn-renderer";
 import { runCli, parseField } from "./cli";
 import {
-  appIconTitlePath,
   symbolPath,
   fileIconPath,
   fileIconWidth,
@@ -182,14 +181,13 @@ function parentOf(p: string): string {
 /**
  * The list layout, as the marquee math depends on it. The styles
  * below use these same constants, so the math and the render cannot
- * drift apart. The list sits under the title, the path bar and the
+ * drift apart. The list sits under the path bar and the
  * toolbar, next to the sidebar; rows are 36px tall in a list padded
  * 8px top, 12px sides; the status bar is 28px tall.
  */
-const TITLE_HEIGHT = tokens.window.titleBarHeight;
 const PATH_HEIGHT = 32;
 const TOOLBAR_HEIGHT = 36;
-const LIST_TOP = TITLE_HEIGHT + PATH_HEIGHT + TOOLBAR_HEIGHT;
+const LIST_TOP = PATH_HEIGHT + TOOLBAR_HEIGHT;
 const SIDEBAR_WIDTH = 168;
 const ROW_HEIGHT = 36;
 const LIST_PAD_TOP = 8;
@@ -312,7 +310,6 @@ export function Files(): React.ReactElement {
   // effect below can run once with an empty dep list (see Camera.tsx).
   const pathRef = React.useRef(path);
   pathRef.current = path;
-  const color = Sevyn.appColor;
   // Grid columns follow the live surface width (the Dock's
   // useSyncExternalStore pattern): the list is the surface minus
   // the sidebar, and the grid re-flows when the window resizes.
@@ -986,46 +983,6 @@ export function Files(): React.ReactElement {
         backgroundColor: "#f9fafb",
       }}
     >
-      <View
-        style={{
-          flexDirection: "row",
-          height: TITLE_HEIGHT,
-          backgroundColor: color,
-          alignItems: "center",
-          paddingLeft: 16,
-          paddingRight: 12,
-        }}
-      >
-        <Image
-          source={appIconTitlePath("files")}
-          style={{ width: 20, height: 20, marginRight: 8 }}
-        />
-        <Text
-          style={{
-            fontSize: 16,
-            fontWeight: "bold",
-            color: windowActive ? "#ffffff" : tokens.color.dark.textSecondary,
-            flex: 1,
-          }}
-        >
-          Files
-        </Text>
-        <WindowButtons />
-        <Pressable
-          onPress={() => {
-            Sevyn.closeApp();
-          }}
-          style={{
-            width: 28,
-            height: 28,
-            borderRadius: 6,
-            justifyContent: "center",
-            alignItems: "center",
-          }}
-        >
-          <Image source={symbolPath("close")} style={{ width: 16, height: 16 }} />
-        </Pressable>
-      </View>
       <View
         style={{
           height: PATH_HEIGHT,

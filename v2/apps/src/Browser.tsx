@@ -7,9 +7,10 @@
 // Wayland client (--ozone-platform=wayland); GPU is attempted first,
 // with a software fallback when CDP stays silent. Everything here
 // goes through `sevyn browser ...` (cli.exec permission) over CDP —
-// the app never touches Chromium directly. Closing the app runs
-// `sevyn browser quit` so Chromium dies with it. The app logs
-// markers the harness reads off the serial:
+// the app never touches Chromium directly. Closing the app kills
+// Chromium with it: appd's browser_quit_best_effort (M13) stops it
+// on every close path, now that the in-app X is gone (S2). The app
+// logs markers the harness reads off the serial:
 //   BROWSER tabs <n>                    (after every refresh)
 //   BROWSER open title=<t> url=<u>      (after `browser open` settles)
 //   BROWSER activate id=<id>            (after `browser activate`)
@@ -49,17 +50,19 @@
 // placeholder; on failure it shows the failure (not a blank area)
 // and the page stays drivable over CDP.
 //
-// Chrome (macOS Safari look, 2026-12-02): the title bar stays the
-// app colour and the tab strip + toolbar below it are one Safari
+// Chrome (macOS Safari look, 2026-12-02): the compositor frame
+// draws the title bar in the app colour (S2 removed the app's own
+// title bar); the tab strip + toolbar below it are one Safari
 // toolbar — back/forward left, a centred pill address field, share
 // + new-tab on the right; a blank tab shows the Safari Start Page
 // (Favorites, Suggestions, Privacy Report — see start-page.tsx).
 // Both modes exist (browser-palette.ts): the mode comes from `sevyn
 // settings get mode`, dark default. The geometry the harnesses pin
 // is NOT part of the look and must not move with it:
-//   - title bar 40px, background Sevyn.appColor (#0ea5e9): m5/m9/
-//     m13 find the Browser window by scanning for that colour
-//     (findWindowHeader), so the bar can never go neutral.
+//   - frame title bar 40px, background Sevyn.appColor (#0ea5e9):
+//     the compositor draws it (S2); m5/m9/m13 find the Browser
+//     window by scanning for that colour (findWindowHeader), so
+//     the bar can never go neutral.
 //   - tab strip 36px; tab close is 20x20 right of the 13px title
 //     (app-e2e tapTabClose); shortTitle truncates to 18 chars.
 //   - toolbar 44px; "+" is a 28x28 rect in that band (app-e2e
@@ -77,12 +80,9 @@
 // does not exist yet).
 
 import * as React from "react";
-import { View, Text, Image, Pressable, TextInput } from "./host";
-import { WindowButtons, useWindowActive } from "./window-buttons";
-import { tokens } from "../../rn/renderer/tokens";
+import { View, Text, Pressable, TextInput } from "./host";
 import { runCli, parseField } from "./cli";
 import { getOpenFile, subscribeOpenFile } from "./open-file";
-import { appIconTitlePath, symbolPath } from "./icons";
 import { WebView } from "../../rn/renderer/webview";
 import type {
   WebViewEmbedState,
@@ -177,7 +177,6 @@ export function Browser(): React.ReactElement {
   const [embedded, setEmbedded] = React.useState<string | null>(null);
   // The WebView's source: go() sets it, the component opens it.
   const [source, setSource] = React.useState<{ uri: string } | null>(null);
-  const color = Sevyn.appColor;
   // Safari chrome palette for the system mode (read once on mount;
   // a mode change in Settings applies on the next launch).
   const [mode] = React.useState(readBrowserMode);
@@ -186,9 +185,6 @@ export function Browser(): React.ReactElement {
   const [canGoForward, setCanGoForward] = React.useState(false);
   const [copied, setCopied] = React.useState(false);
   const webViewRef = React.useRef<WebViewHandle | null>(null);
-  // Polish surface (b): the title bar dims when the window loses
-  // keyboard focus.
-  const windowActive = useWindowActive();
   // The last embedded state, for the yes→no transition in
   // refresh() (Chromium died): state alone cannot tell a fresh
   // "no" from a death.
@@ -449,52 +445,6 @@ export function Browser(): React.ReactElement {
         backgroundColor: palette.page,
       }}
     >
-      <View
-        style={{
-          flexDirection: "row",
-          height: tokens.window.titleBarHeight,
-          // App colour — pinned: m5/m9/m13 find this window by
-          // scanning for #0ea5e9 (see the header comment). Never
-          // restyle this row neutral for the Safari look.
-          backgroundColor: color,
-          alignItems: "center",
-          paddingLeft: 16,
-          paddingRight: 12,
-        }}
-      >
-        <Image
-          source={appIconTitlePath("browser")}
-          style={{ width: 20, height: 20, marginRight: 8 }}
-        />
-        <Text
-          style={{
-            fontSize: 16,
-            fontWeight: "bold",
-            color: windowActive ? "#ffffff" : tokens.color.dark.textSecondary,
-            flex: 1,
-          }}
-        >
-          Browser
-        </Text>
-        <WindowButtons />
-        <Pressable
-          onPress={() => {
-            // Quit Chromium first; the result is ignored — the app
-            // closes regardless.
-            runCli("sevyn browser quit");
-            Sevyn.closeApp();
-          }}
-          style={{
-            width: 28,
-            height: 28,
-            borderRadius: 6,
-            justifyContent: "center",
-            alignItems: "center",
-          }}
-        >
-          <Image source={symbolPath("close")} style={{ width: 16, height: 16 }} />
-        </Pressable>
-      </View>
       <View
         style={{
           flexDirection: "row",

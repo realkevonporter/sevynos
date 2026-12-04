@@ -37,7 +37,6 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
-const { tokens } = require("../../rn/renderer/tokens");
 
 const Sevyn = require("../../rn/renderer/test/mock-sevyn");
 const renderer = require("../../rn/renderer/sevyn-renderer");
@@ -185,7 +184,6 @@ check("files (status.read): name, glyph, live status line", () => {
     permissions: ["status.read"],
   });
   const texts = textsOf(last);
-  assert.ok(texts.includes("Files"), "app name shown");
   assert.ok(texts.includes("F"), "glyph shown");
   assert.ok(
     texts.some((t) => t.includes("87%")),
@@ -195,11 +193,6 @@ check("files (status.read): name, glyph, live status line", () => {
     texts.some((t) => t.includes("Wi-Fi")),
     "live wifi in status line",
   );
-  const header = last.ops.find(
-    (o) =>
-      o.type === "rect" && o.color === "#3b82f6" && o.h === tokens.window.titleBarHeight,
-  );
-  assert.ok(header, "header uses the app colour");
 });
 
 // M9: the template apps have real screens now. The permission gate
@@ -214,7 +207,6 @@ check("notes: real notes screen, no status leak", () => {
     permissions: [],
   });
   const texts = textsOf(last);
-  assert.ok(texts.includes("Notes"), "app name shown");
   assert.ok(texts.includes("New note"), "new-note button shown");
   assert.ok(
     texts.some((t) => t.includes("No notes yet")),
@@ -424,7 +416,6 @@ check("music (no permission): status line says not permitted", () => {
     permissions: [],
   });
   const texts = textsOf(last);
-  assert.ok(texts.includes("Music"), "app name shown");
   assert.ok(
     texts.some((t) => t.includes("not permitted")),
     "status line says not permitted",
@@ -518,16 +509,15 @@ function tapImage(asset) {
 }
 
 // Press the Browser's "+" new-tab button: the 28x28 rect in the
-// toolbar band (below the 40px title bar + 36px tab strip). The
-// toolbar's back/forward/share buttons are the same size, so the
-// "+" is pinned as the RIGHTMOST 28x28 rect in the band — it sits
-// at the row's right end.
+// toolbar band (below the 36px tab strip — S2 removed the 40px
+// title bar, so the band moved up 40px). The toolbar's
+// back/forward/share buttons are the same size, so the "+" is
+// pinned as the RIGHTMOST 28x28 rect in the band — it sits at the
+// row's right end.
 function tapPlus() {
   const present = Sevyn._presents[Sevyn._presents.length - 1];
   const plus = present.ops
-    .filter(
-      (o) => o.type === "rect" && o.w === 28 && o.h === 28 && o.y >= 76 && o.y < 120,
-    )
+    .filter((o) => o.type === "rect" && o.w === 28 && o.h === 28 && o.y >= 36 && o.y < 80)
     .sort((a, b) => b.x - a.x)[0];
   assert.ok(plus, "the + button is rendered");
   Sevyn._handlers.pointer({
@@ -619,38 +609,6 @@ check("store: installed apps listed", () => {
   assert.ok(texts.includes("Installed apps"), "store title shown");
   assert.ok(texts.includes("Settings"), "settings in the list");
   assert.ok(texts.includes("Terminal"), "terminal in the list");
-});
-
-check("close X calls Sevyn.closeApp()", () => {
-  const last = loadAs({
-    id: "files",
-    name: "Files",
-    color: "#3b82f6",
-    glyph: "F",
-    permissions: ["status.read"],
-  });
-  // The title bar has three pressables (— / ▢ / ✕, each 28x28);
-  // the X is the rightmost.
-  const pressables = last.ops.filter(
-    (o) => o.nodeId != null && o.nodeId >= 0 && o.type === "rect",
-  );
-  assert.equal(pressables.length, 3, "three title-bar buttons (— ▢ ✕)");
-  for (const b of pressables) {
-    assert.equal(b.w, 28, "title-bar button is 28 wide");
-  }
-  const x = pressables.reduce((a, b) => (b.x > a.x ? b : a));
-  Sevyn._handlers.pointer({
-    type: "button",
-    x: x.x + 2,
-    y: x.y + 2,
-    button: 1,
-    pressed: true,
-    nodeId: x.nodeId,
-  });
-  assert.ok(
-    Sevyn._logs.includes("CLOSEAPP"),
-    "closeApp called, logs=" + JSON.stringify(Sevyn._logs),
-  );
 });
 
 check("crash bundle throws during evaluation", () => {
@@ -979,44 +937,15 @@ check("settings: channel switch applies and logs", () => {
   assert.ok(texts.includes("Restart"), "power restart button shown");
   assert.ok(texts.includes("Date & Time"), "date & time section shown");
   assert.ok(texts.includes("Sync Now"), "time sync button shown");
-  // M9: the Wi-Fi Scan button is the second focusable, so the order
-  // is [—, ▢, X, Scan, Nightly, Stable, echo-ai, plan-ai, Shut Down,
-  // Restart] (the two window buttons lead the title bar; the power
-  // buttons are the last two). #134's Date & Time section sits after
-  // the channel buttons, so it adds three focusables there (Sync Now,
-  // the timezone input, Apply): the order is now [—, ▢, X, Scan,
-  // Nightly, Stable, Sync Now, Timezone, Apply, echo-ai, plan-ai,
-  // Shut Down, Restart, Default, Solid, Cosmic, Minimal] — the
-  // Appearance section sits after Power, so it appends four
-  // focusables at the end (eight more swatches when Solid is picked).
-  // P0's Muse API key section adds three focusables in the AI
-  // section, after plan-ai and before Shut Down (the key input,
-  // Save key, Clear key), so the full order is [—, ▢, X, Scan,
-  // Nightly, Stable, Sync Now, Timezone, Apply, echo-ai, plan-ai,
-  // key input, Save key, Clear key, Shut Down, Restart, Default,
-  // Solid, Cosmic, Minimal, macOS, macOS Light] — 22 focusables.
-  // P2's god-mode toggle adds one more in the AI section, after
-  // Clear key and before Shut Down, so the order is [—, ▢, X, Scan,
-  // Nightly, Stable, Sync Now, Timezone, Apply, echo-ai, plan-ai,
-  // key input, Save key, Clear key, God toggle, Shut Down, Restart,
-  // Default, Solid, Cosmic, Minimal, macOS, macOS Light] — 23.
-  // 1b's relay section adds three more in the AI section, after
-  // the God toggle and before Shut Down (the login-server input,
-  // the auth-key input, Join), so the order is [—, ▢, X, Scan,
-  // Nightly, Stable, Sync Now, Timezone, Apply, echo-ai, plan-ai,
-  // key input, Save key, Clear key, God toggle, login server,
-  // auth key, Join, Shut Down, Restart, Default, Solid, Cosmic,
-  // Minimal, macOS, macOS Light] — 26.
-  // Phase 2's relay-agent block adds two more in the AI section,
-  // after Join and before Shut Down (the agent toggle, Forget this
-  // pairing), so the order is [—, ▢, X, Scan, Nightly, Stable,
-  // Sync Now, Timezone, Apply, echo-ai, plan-ai, key input, Save
-  // key, Clear key, God toggle, login server, auth key, Join,
-  // Agent toggle, Forget, Shut Down, Restart, Default, Solid,
-  // Cosmic, Minimal, macOS, macOS Light, Frost, Glow] — 30. (The enable,
-  // pairing, and revoke dialogs' buttons exist only while open, so
-  // they never shift the count.)
-  pressTab(6); // —, ▢, X, Scan, Nightly, Stable
+  // Focus order (S2 removed the three title-bar buttons —, ▢, X
+  // from the front, so every count here is 3 less than the pre-S2
+  // order): [Scan, Nightly, Stable, Sync Now, Timezone, Apply,
+  // echo-ai, plan-ai, key input, Save key, Clear key, God toggle,
+  // login server, auth key, Join, Agent toggle, Forget, Shut Down,
+  // Restart, Default, Solid, Cosmic, Minimal, macOS, macOS Light,
+  // Frost, Glow] — 27. (The enable, pairing, and revoke dialogs'
+  // buttons exist only while open, so they never shift the count.)
+  pressTab(3); // Scan, Nightly, Stable
   pressEnter();
   assert.ok(
     Sevyn._logs.includes("SETTINGS channel=stable"),
@@ -1028,11 +957,11 @@ check("settings: channel switch applies and logs", () => {
     texts.some((t) => t.includes("Channel set to stable.")),
     "confirmation shown",
   );
-  // Focus order is now [—, ▢, X, Scan, Nightly, Stable, Sync Now,
+  // Focus order is now [Scan, Nightly, Stable, Sync Now,
   // Timezone, Apply, echo-ai, plan-ai, key input, Save key, Clear key,
   // God toggle, login server, auth key, Join, Agent toggle, Forget,
   // Shut Down, Restart, Default, Solid, Cosmic, Minimal, macOS,
-  // macOS Light, Frost, Glow, neutral, violet, coral, teal, rose, sky] — 36:
+  // macOS Light, Frost, Glow, neutral, violet, coral, teal, rose, sky] — 33:
   // the accent swatches always render (after the wallpaper swatches,
   // which only show for the solid style), so they join the order here
   // too. Stable -> Sync Now -> Timezone -> Apply -> echo-ai
@@ -1040,9 +969,9 @@ check("settings: channel switch applies and logs", () => {
   // login server -> auth key -> Join -> Agent toggle -> Forget ->
   // Shut Down -> Restart -> Default -> Solid -> Cosmic -> Minimal ->
   // macOS -> macOS Light -> Frost -> Glow -> neutral -> violet -> coral ->
-  // teal -> rose -> sky -> — -> ▢ -> X -> Scan -> Nightly. Stable
-  // is 6th, Nightly 5th, so 35 Tabs wrap back to Nightly.
-  pressTab(35);
+  // teal -> rose -> sky -> Scan -> Nightly. Stable
+  // is 3rd, Nightly 2nd, so 32 Tabs wrap back to Nightly.
+  pressTab(32);
   pressEnter();
   assert.ok(Sevyn._logs.includes("SETTINGS channel=nightly"), "channel switched back");
   // Nightly -> Stable -> Sync Now -> Timezone -> Apply -> echo-ai ->
@@ -1093,8 +1022,8 @@ check("settings: paste a Muse API key with Ctrl+V, save it", () => {
   );
   Sevyn.clipboardWrite("sk-test-pasted-key-123");
   // Focus order (see the channel check above): the Muse API key
-  // input is the 12th focusable.
-  pressTab(12);
+  // input is the 9th focusable.
+  pressTab(9);
   Sevyn._handlers.key({ key: 47, pressed: true, ctrl: true }); // Ctrl+V
   let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
   assert.ok(
@@ -1169,15 +1098,15 @@ check("settings: wallpaper style + color apply and log", () => {
     texts.some((t) => t.includes("Uploading your own photo is not supported yet")),
     "no-custom-image note shown under the Appearance intro",
   );
-  // Focus order is [—, ▢, X, Scan, Nightly, Stable, Sync Now,
+  // Focus order is [Scan, Nightly, Stable, Sync Now,
   // Timezone, Apply, echo-ai, plan-ai, key input, Save key, Clear key,
   // God toggle, login server, auth key, Join, Agent toggle, Forget,
   // Shut Down, Restart, Default, Solid, Cosmic, Minimal, macOS,
   // macOS Light, Frost, Glow, neutral, violet, coral, teal, rose, sky]:
-  // Default is the 23rd focusable. (The accent swatches always
+  // Default is the 20th focusable. (The accent swatches always
   // render; the wallpaper colour swatches join only once solid is
   // picked, after Glow and before the accent swatches.)
-  pressTab(23);
+  pressTab(20);
   pressEnter();
   assert.ok(
     Sevyn._logs.includes("SETTINGS wallpaperStyle=default"),
@@ -1294,13 +1223,13 @@ check("files: lists a real directory, navigates into it", () => {
   );
   assert.ok(texts.includes("slot-state.json"), "file entry shown");
   assert.ok(Sevyn._logs.includes("FILES listed /data (2)"), "initial listing logged");
-  // Focus order: [—, ▢, X, Cut, Copy, Paste, Delete, View toggle,
+  // Focus order: [Cut, Copy, Paste, Delete, View toggle,
   // Internal Drive, .., m4-files-test, slot-state.json] — the toolbar
   // and the Devices sidebar sit before the listing, so m4-files-test
-  // is the eleventh Tab from no-focus (files are pressable now, so
-  // slot-state.json is twelfth). The first Enter selects the
+  // is the eighth Tab from no-focus (files are pressable now, so
+  // slot-state.json is ninth). The first Enter selects the
   // directory; the second opens it (tap-to-select, tap-again-to-open).
-  pressTab(11);
+  pressTab(8);
   pressEnter();
   pressEnter();
   assert.ok(
@@ -1360,9 +1289,9 @@ check("files: grid toggle switches to icon cells and persists", () => {
   // List first: rows are 36 tall.
   let row = fileRowRect("m4-files-test");
   assert.equal(row.rect.h, 36, "list row is 36 tall");
-  // The view toggle is the eighth Tab from no-focus
-  // (—, ▢, X, Cut, Copy, Paste, Delete, View toggle).
-  pressTab(8);
+  // The view toggle is the fifth Tab from no-focus
+  // (Cut, Copy, Paste, Delete, View toggle).
+  pressTab(5);
   pressEnter(); // flip to grid
   assert.deepEqual(
     sets,
@@ -1413,7 +1342,7 @@ check("files: grid toggle switches to icon cells and persists", () => {
   assert.equal(cell.rect.w, 96, "reloaded in grid: cell is 96 wide");
   assert.equal(cell.rect.h, 108, "reloaded in grid: cell is 108 tall");
   // And back to list through the toggle.
-  pressTab(8);
+  pressTab(5);
   pressEnter();
   assert.deepEqual(
     sets,
@@ -1504,8 +1433,8 @@ check("files: multi-select toggle, range, clear, multi-copy, multi-delete", () =
       nodeId: rect.nodeId,
     });
   }
-  // Toolbar buttons are the 28px pressables wider than the 28px
-  // title-bar buttons, left to right: Cut, Copy, Paste, Delete.
+  // Toolbar buttons are the 28px-tall pressables wider than 28px,
+  // left to right: Cut, Copy, Paste, Delete.
   // The view toggle is the rightmost 64×28 pressable in the same
   // row — not a toolbar action, so it is dropped here.
   function toolbarButtons() {
@@ -1970,14 +1899,14 @@ check("files: select, copy, paste, delete via the toolbar", () => {
   assert.ok(texts.includes("Clipboard empty"), "empty clipboard in the status bar");
   assert.ok(texts.includes("Cut"), "Cut on the toolbar");
   assert.ok(texts.includes("Paste"), "Paste on the toolbar");
-  pressTab(11); // —, ▢, X, Cut, Copy, Paste, Delete, View toggle, Internal Drive, .., m4-files-test
+  pressTab(8); // Cut, Copy, Paste, Delete, View toggle, Internal Drive, .., m4-files-test
   pressEnter(); // first tap selects the directory (second tap would open it)
   texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
   assert.ok(
     texts.some((t) => t.includes("Selected m4-files-test")),
     "selection shown in the status bar",
   );
-  pressTab(6); // slot-state.json, —, ▢, X, Cut, Copy
+  pressTab(3); // slot-state.json, Cut, Copy
   pressEnter(); // Copy
   assert.ok(
     Sevyn._logs.includes(
@@ -2012,7 +1941,7 @@ check("files: select, copy, paste, delete via the toolbar", () => {
   // instance is reused); the pasted copy is six Tabs on.
   pressTab(6); // Delete, View toggle, Internal Drive, .., m4-files-test, m4-files-test (1)
   pressEnter(); // select the pasted copy
-  pressTab(8); // slot-state.json, —, ▢, X, Cut, Copy, Paste, Delete
+  pressTab(5); // slot-state.json, Cut, Copy, Paste, Delete
   pressEnter(); // Delete
   assert.ok(
     Sevyn._logs.includes("EXEC sevyn files delete /data/m4-files-test (1)"),
@@ -2860,7 +2789,6 @@ check("camera (exec throws at mount): still paints, no blank window", () => {
   const present = Sevyn._presents[Sevyn._presents.length - 1];
   assert.ok(present.ops.length > 0, "mount still paints ops");
   const texts = textsOf(present);
-  assert.ok(texts.includes("Camera"), "header paints");
   assert.ok(
     texts.some((t) => t.includes("Allow Camera to use your camera?")),
     "consent screen shown (safe degradation), texts=" + JSON.stringify(texts),
