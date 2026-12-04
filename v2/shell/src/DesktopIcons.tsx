@@ -34,6 +34,15 @@
 //     STOPPED events re-render the shell), so a change made from
 //     Files shows up the next time the shell re-renders — there is
 //     no 1s live re-list in this port.
+//   - the folder itself is ensured here, on mount: nothing seeds
+//     /data/Desktop (the image builds only /slots + seed content;
+//     the installer builds the data partition itself), so without
+//     this the desktop shows nothing and New folder / New text file
+//     fail silently (GF65, 2026-11-30: `sevyn files list
+//     /data/Desktop` → "No such file or directory"). The ensure runs
+//     once per shell start, before the listing and the creates —
+//     the folder is empty when created, so there is nothing to
+//     show until a create or a drop lands in it.
 //   - the desktop is a drop target (gap unit 15, audit #18): a file
 //     drag from Files (or another app) hovering the desktop lights
 //     the whole surface with the violet hover tint, and a drop moves
@@ -460,6 +469,14 @@ export function DesktopIcons(props: DesktopIconsProps): React.ReactElement {
     }
     if (moved > 0) setRefresh((r) => r + 1);
   }
+  // The desktop owns /data/Desktop: ensure it exists once per shell
+  // start (see the header note). `sevyn files mkdir` on the folder
+  // itself succeeds whenever /data exists — the parent is the data
+  // partition root — so no recursive mkdir is needed here.
+  React.useEffect(() => {
+    Sevyn.exec("sevyn files mkdir " + q(DESKTOP_DIR));
+  }, []);
+
   React.useEffect(() => {
     return subscribeDragDrop((ev: DragDropEvent) => {
       if (ev.type === "enter") {

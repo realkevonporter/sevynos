@@ -2176,15 +2176,19 @@ async function main() {
   await termCmd(b, "files mkdir /data/notes");
   await termCmd(b, "files write /data/notes/hello.txt Hello M9");
   // File drag (gap unit 15): the drag source file and the desktop
-  // drop target. /data/Desktop is not seeded in this image, so the
-  // test creates it. drag-me.txt is one of TWO top-level files in
-  // /data — slot-state.json is the other (the rest up there are
-  // directories) — so its Yaru white document icon is NOT unique
-  // in the Files list column: slot-state.json's white code icon and
-  // the ".." row's white up-arrow share it. The headless probe
-  // below locates drag-me.txt's row by name instead; the pixel
-  // search in the drag section is band-scoped to that row.
-  await termCmd(b, "files mkdir /data/Desktop");
+  // drop target. /data/Desktop is not seeded in this image — the
+  // shell ensures it on mount (DesktopIcons), so the test must NOT
+  // create it here: listing it below proves the shell did (GF65,
+  // 2026-11-30: the folder was missing on a real install and the
+  // desktop creates failed silently). drag-me.txt is one of TWO
+  // top-level files in /data — slot-state.json is the other (the
+  // rest up there are directories) — so its Yaru white document
+  // icon is NOT unique in the Files list column: slot-state.json's
+  // white code icon and the ".." row's white up-arrow share it. The
+  // headless probe below locates drag-me.txt's row by name instead;
+  // the pixel search in the drag section is band-scoped to that row.
+  const desktopListed = await termCmd(b, "files list /data/Desktop", 60000);
+  check("m9: desktop folder exists (shell ensures /data/Desktop)", !!desktopListed);
   await termCmd(b, "files write /data/drag-me.txt Drag M9");
   // Headless probe for the file drag: run Files headless and read
   // drag-me.txt's row index from its ops texts. The host logs
@@ -2855,7 +2859,7 @@ async function main() {
   // File drag (gap unit 15): the moved file now has a desktop icon
   // — the shell re-renders on the app STOPPED event, so the icon
   // appears without a manual refresh. It is the only icon on the
-  // desktop (the drag created /data/Desktop), a 40x48 white
+  // desktop (the shell ensured /data/Desktop at boot), a 40x48 white
   // document (Yaru icon, document-violet.png) at the first grid
   // slot — the icon is centred in the 104px cell at (56,62). The
   // search region stops above the name text, which is white too.
