@@ -189,20 +189,18 @@ export function Shell(): React.ReactElement {
 
   // Dock right-click menu (gap unit 12, audit #15): the items are
   // only actions that exist today for the app, backed by real
-  // appd verbs (LAUNCH / FOCUS via Sevyn.launchApp / focusApp).
-  // There is no Close item: `sevyn app close <id>` does not exist
-  // yet as a CLI verb (queued separately after Stage 5), and the
-  // shell's Sevyn.closeApp() closes the shell itself, not another
-  // app — so nothing here can close an app. There is no pin/unpin
-  // either: the dock has no pin concept (every installed app is
-  // always in the dock).
+  // appd verbs (LAUNCH / FOCUS via Sevyn.launchApp / focusApp,
+  // CLOSE via `sevyn app close <id>`). There is no pin/unpin:
+  // the dock has no pin concept (every installed app is always in
+  // the dock).
   //   - not running: Open — launches it (same as a dock click).
   //   - running, single-instance: Show — focuses its window.
   //     (A dock click does the same; the menu names the verb.)
+  //     — plus Close, which stops the app.
   //   - running, multi-instance: Show — focuses the newest window
   //     — plus Open New Window, which launches another instance
   //     (the dock click's behaviour for a running multi-instance
-  //     app, split out so both verbs are reachable).
+  //     app, split out so both verbs are reachable) — plus Close.
   function dockMenuItems(app: ShellApp): ContextMenuItem[] {
     if (!running.has(app.id)) {
       return [
@@ -220,7 +218,18 @@ export function Shell(): React.ReactElement {
         Sevyn.focusApp(app.id);
       },
     };
-    if (app.singleInstance) return [show];
+    // Close stops every instance of the app through the CLI verb;
+    // the shell learns it stopped from appd's STOPPED event, which
+    // clears the running dot. (Sevyn.closeApp() closes the shell's
+    // own app, not another app, so it cannot back this item.)
+    const close: ContextMenuItem = {
+      id: "close",
+      label: "Close",
+      onSelect: () => {
+        Sevyn.exec("sevyn app close " + app.id);
+      },
+    };
+    if (app.singleInstance) return [show, close];
     return [
       show,
       {
@@ -228,6 +237,7 @@ export function Shell(): React.ReactElement {
         label: "Open New Window",
         onSelect: () => onLaunch(app.id),
       },
+      close,
     ];
   }
 

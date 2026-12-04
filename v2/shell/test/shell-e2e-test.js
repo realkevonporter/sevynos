@@ -1134,8 +1134,8 @@ check(
     const after = lastPresent();
     assert.deepEqual(
       menuTexts(after.ops),
-      ["Show Files", "Open New Window"],
-      "running multi-instance tile offers Show + Open New Window",
+      ["Show Files", "Open New Window", "Close"],
+      "running multi-instance tile offers Show + Open New Window + Close",
     );
     assert.equal(
       Sevyn._logs.filter((l) => l === "LAUNCH files").length,
@@ -1239,8 +1239,8 @@ check("dock right-click: a running single-instance tile offers Show only", () =>
   rightClickRect(tile, tile.x + 2, tile.y + 2);
   assert.deepEqual(
     menuTexts(lastPresent().ops),
-    ["Show Settings"],
-    "running single-instance tile offers Show only",
+    ["Show Settings", "Close"],
+    "running single-instance tile offers Show + Close",
   );
   tapMenuItem("Show Settings");
   assert.ok(
@@ -1259,9 +1259,43 @@ check("dock right-click: a running single-instance tile offers Show only", () =>
   );
 });
 
+check("dock right-click: Close stops a running app", () => {
+  const last = lastPresent();
+  // Files is running (multi-instance) at this point.
+  const filesTile = tiles(last.ops)[0];
+  const dotsBefore = runningDots(last.ops).length;
+  rightClickRect(filesTile, filesTile.x + 2, filesTile.y + 2);
+  assert.deepEqual(
+    menuTexts(lastPresent().ops),
+    ["Show Files", "Open New Window", "Close"],
+    "running multi-instance tile offers Show + Open New Window + Close",
+  );
+  tapMenuItem("Close");
+  assert.ok(
+    Sevyn._logs.some((l) => l === "EXEC sevyn app close files"),
+    "Close runs the verb, logs=" + JSON.stringify(Sevyn._logs),
+  );
+  assert.equal(
+    findMenuPanel(lastPresent().ops),
+    undefined,
+    "menu dismissed after selection",
+  );
+  // The app stops when appd processes the close: the shell learns
+  // via the STOPPED event and the running dot clears (the STOPPED
+  // handling itself is proven by the app-events check above).
+  Sevyn._handlers.appEvent("EVENT STOPPED files signal 15");
+  assert.equal(
+    runningDots(lastPresent().ops).length,
+    dotsBefore - 1,
+    "dot gone after STOPPED",
+  );
+  // Restore Files running so later checks start clean.
+  Sevyn._handlers.appEvent("EVENT LAUNCHED files");
+});
+
 check("dock right-click: click-away dismisses the menu", () => {
   const last = lastPresent();
-  // Music is running (single-instance) now, so its menu is one item.
+  // Music is running (single-instance) now, so its menu is Show + Close.
   const musicTile = tiles(last.ops)[4];
   rightClickRect(musicTile, musicTile.x + 2, musicTile.y + 2);
   assert.ok(findMenuPanel(lastPresent().ops), "menu open");
