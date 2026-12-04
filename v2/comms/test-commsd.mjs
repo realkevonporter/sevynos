@@ -24,6 +24,8 @@ const CHROME = process.env.SEVYN_M10_CHROME || "";
 const BRIDGE_PAGE = path.join(HERE, "bridge.html");
 const TMP = process.env.SEVYN_M10_TMP || "/tmp/sevyn-m10-test";
 const MATRIX_PORT = 7071;
+const MAS_PORT = 7072;
+const MAS_CLIENT_ID = "mock-mas-client";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failures = 0;
@@ -194,14 +196,18 @@ async function main() {
     procs.push(
       startProc("node", [path.join(HERE, "harness/mock-acs.js")], { MOCK_LOG: "0" }),
     );
+    procs.push(
+      startProc("node", [path.join(HERE, "harness/mock-mas.js")], { MOCK_LOG: "0" }),
+    );
     await waitForPort(MATRIX_PORT);
     await waitForPort(5060); // SIP (TCP) + MSRP 5061, both bound by mock-acs
+    await waitForPort(MAS_PORT); // mock MAS (OIDC provider for P3)
     console.log("mocks up");
 
     const bridge = CHROME ? "chromium" : "null";
     console.log(`bridge mode: ${bridge}${CHROME ? ` (${CHROME})` : ""}`);
 
-    async function spawnDaemon(name) {
+    async function spawnDaemon(name, extraArgs = []) {
       const data = path.join(TMP, name);
       const sock = path.join(TMP, `${name}.sock`);
       const args = [
@@ -214,6 +220,7 @@ async function main() {
         `http://127.0.0.1:${MATRIX_PORT}`,
         "--bridge",
         bridge,
+        ...extraArgs,
       ];
       if (CHROME)
         args.push("--chrome", CHROME, "--bridge-page", BRIDGE_PAGE, "--fake-media", "1");
@@ -539,6 +546,190 @@ async function main() {
       check("alice logout", r.ok === true);
       r = await alice.c.cmd("STATUS");
       check("alice logged out after logout", r.ok && r.loggedIn === false);
+
+      // -- Sevyn ID sign-in via MAS (P3) --------------------------------------
+      // A third daemon, pointed at the mock MAS (OIDC provider) and
+      // the mock Matrix homeserver. The mock MAS issues the tokens
+      // the mock Matrix pre-seeds for @alice, so the Sevyn ID login
+      // lands as Alice and the mock rooms/sync work against it.
+      const sevynid = await spawnDaemon("sevynid", [
+        "--mas-issuer",
+        `http://127.0.0.1:${MAS_PORT}`,
+        "--mas-client-id",
+        MAS_CLIENT_ID,
+        "--mas-homeserver",
+        `http://127.0.0.1:${MATRIX_PORT}`,
+      ]);
+      // Fetch helper for the mock MAS control/state endpoints.
+      async function masJson(method, pathname, body) {
+        const res = await fetch(`http://127.0.0.1:${MAS_PORT}${pathname}`, {
+          method,
+          headers: { "Content-Type": "application/json" },
+          body: body === undefined ? undefined : JSON.stringify(body),
+        });
+        return res.json();
+      }
+      // Follow the authorize URL the way a browser would: the mock
+      // MAS 302s to the loopback callback with the code + state.
+      async function fetchCallback(authorizeUrl) {
+        const res = await fetch(authorizeUrl, { redirect: "manual" });
+        const location = res.headers.get("location") || "";
+        const u = new URL(location);
+        return {
+          code: u.searchParams.get("code") || "",
+          state: u.searchParams.get("state") || "",
+        };
+      }
+      r = await sevynid.c.cmd("STATUS");
+      check("sevynid daemon starts logged out", r.ok && r.loggedIn === false);
+      const begin1 = await sevynid.c.cmd("SEVYNID BEGIN");
+      check(
+        "SEVYNID BEGIN returns a MAS authorize URL",
+        begin1.ok &&
+          typeof begin1.authorizeUrl === "string" &&
+          begin1.authorizeUrl.startsWith(`http://127.0.0.1:${MAS_PORT}/authorize?`) &&
+          begin1.authorizeUrl.includes(`client_id=${MAS_CLIENT_ID}`) &&
+          begin1.authorizeUrl.includes("code_challenge_method=S256") &&
+          begin1.authorizeUrl.includes("redirect_uri=") &&
+          begin1.state,
+        JSON.stringify(begin1).slice(0, 300),
+      );
+      // A second BEGIN overwrites the pending login (single pending).
+      const begin2 = await sevynid.c.cmd("SEVYNID BEGIN");
+      check(
+        "a second SEVYNID BEGIN issues a fresh state",
+        begin2.ok && begin2.state && begin2.state !== begin1.state,
+      );
+      const cb2 = await fetchCallback(begin2.authorizeUrl);
+      check(
+        "the authorize redirect carries the code + the second state",
+        cb2.code === "mock-mas-code" && cb2.state === begin2.state,
+        JSON.stringify(cb2),
+      );
+      r = await sevynid.c.cmd(`SEVYNID EXCHANGE ${cb2.code} ${begin1.state}`);
+      check(
+        "SEVYNID EXCHANGE with the stale state fails closed",
+        r.ok === false && String(r.error || "").includes("state mismatch"),
+        JSON.stringify(r),
+      );
+      // Token-endpoint failure: a fresh BEGIN (the stale-state
+      // attempt deleted the pending record), then the exchange
+      // reaches the token endpoint and the 400 comes back as the
+      // error — the user restarts the flow from a fresh BEGIN.
+      const begin3 = await sevynid.c.cmd("SEVYNID BEGIN");
+      const cb3 = await fetchCallback(begin3.authorizeUrl);
+      check(
+        "a fresh SEVYNID BEGIN after the stale-state failure issues a new state",
+        begin3.ok && begin3.state && begin3.state !== begin2.state,
+      );
+      await masJson("POST", "/__control", { mode: "token_400" });
+      r = await sevynid.c.cmd(`SEVYNID EXCHANGE ${cb3.code} ${cb3.state}`);
+      check(
+        "SEVYNID EXCHANGE fails when the token endpoint rejects the code",
+        r.ok === false && String(r.error || "").includes("MAS token endpoint 400"),
+        JSON.stringify(r),
+      );
+      await masJson("POST", "/__control", { mode: "ok", reset: true });
+      const begin4 = await sevynid.c.cmd("SEVYNID BEGIN");
+      const cb4 = await fetchCallback(begin4.authorizeUrl);
+      check(
+        "a fresh SEVYNID BEGIN after the failure issues a new state",
+        begin4.ok && begin4.state && begin4.state !== begin3.state,
+      );
+      r = await sevynid.c.cmd(`SEVYNID EXCHANGE ${cb4.code} ${cb4.state}`);
+      check(
+        "SEVYNID EXCHANGE logs in as Alice",
+        r.ok && r.userId === "@alice:test.local",
+        JSON.stringify(r),
+      );
+      const masState = await masJson("GET", "/__state");
+      check(
+        "the mock MAS saw a real PKCE exchange (S256 verifier matches the challenge)",
+        masState.tokenCalls >= 1 &&
+          masState.pkceOk === true &&
+          masState.lastTokenParams?.grant_type === "authorization_code" &&
+          masState.lastTokenParams?.client_id === MAS_CLIENT_ID,
+        JSON.stringify(masState).slice(0, 300),
+      );
+      r = await sevynid.c.cmd("STATUS");
+      check(
+        "STATUS reports the Sevyn ID session",
+        r.ok &&
+          r.loggedIn === true &&
+          r.userId === "@alice:test.local" &&
+          r.authMethod === "sevynid",
+        JSON.stringify(r).slice(0, 300),
+      );
+      await sleep(2000); // let the initial sync land
+      r = await sevynid.c.cmd("ROOMS");
+      check(
+        "the Sevyn ID session sees the mock rooms",
+        r.ok && r.rooms.length === 3,
+        r.ok ? r.rooms.map((x) => x.roomId).join(",") : JSON.stringify(r),
+      );
+      // Refresh: the MAS refresh_token grant rotates the access
+      // token, and the daemon restarts the client on it — the
+      // session stays live and the rooms still read.
+      r = await sevynid.c.cmd("SEVYNID REFRESH");
+      check(
+        "SEVYNID REFRESH succeeds",
+        r.ok && r.userId === "@alice:test.local",
+        JSON.stringify(r),
+      );
+      const masState2 = await masJson("GET", "/__state");
+      check(
+        "the refresh used the refresh_token grant",
+        masState2.lastTokenParams?.grant_type === "refresh_token",
+        JSON.stringify(masState2.lastTokenParams || {}),
+      );
+      r = await sevynid.c.cmd("STATUS");
+      check(
+        "STATUS still logged in after refresh",
+        r.ok && r.loggedIn === true && r.userId === "@alice:test.local",
+      );
+      // The refresh restarts the client, so the initial sync must
+      // land again before ROOMS reads — wait for it, the way the
+      // first login waits, instead of reading a 0-room snapshot.
+      const roomsAfterRefresh = await waitFor(
+        async () => {
+          const m = await sevynid.c.cmd("ROOMS");
+          return m.ok && m.rooms.length === 3 ? m.rooms : null;
+        },
+        10000,
+        "rooms to land after refresh",
+      );
+      check(
+        "rooms still read after refresh (rotated token accepted)",
+        !!roomsAfterRefresh,
+      );
+      // The refreshed session sends + receives like any other.
+      r = await sevynid.c.cmd("SEND !dm-plain:test.local hello from sevynid alice");
+      check("sevynid session sends plain", r.ok && !!r.eventId, JSON.stringify(r));
+      const viaSevynid = await waitFor(
+        async () => {
+          const m = await bob.c.cmd("MESSAGES !dm-plain:test.local 10");
+          return m.ok
+            ? m.messages.find((x) => x.body === "hello from sevynid alice")
+            : null;
+        },
+        10000,
+        "bob to receive the sevynid session's message",
+      );
+      check(
+        "bob receives the sevynid session's message",
+        !!viaSevynid,
+        JSON.stringify(viaSevynid),
+      );
+      r = await sevynid.c.cmd("LOGOUT");
+      check("sevynid logout", r.ok === true);
+      r = await sevynid.c.cmd("STATUS");
+      check("sevynid logged out after logout", r.ok && r.loggedIn === false);
+      try {
+        await sevynid.c.cmd("SHUTDOWN");
+      } catch {
+        /* already gone */
+      }
+      sevynid.c.close();
     } finally {
       try {
         await alice.c.cmd("SHUTDOWN");

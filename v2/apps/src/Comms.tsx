@@ -16,7 +16,12 @@
 // Incoming messages and calls appear on Refresh — a poll timer is
 // follow-up work, not M10.
 //
-// Login: Matrix ID + password + homeserver (default matrix.org).
+// Login: "Sign in with Sevyn ID" first (P3) — the app drives the
+// hosted MAS pages in a WebView (the same capture as `sevyn id`:
+// the code comes out of the tab URL, the daemon exchanges it at
+// MAS and stores the account with the MAS token as the Matrix
+// token). Raw Matrix ID + password + homeserver stays as the
+// fallback, with the default homeserver matrix.sevynid.com.
 // The password travels on the `sevyn comms login` command line
 // (root-only visibility, the same precedent as `sevyn files write`);
 // commsd stores the token at /data/comms/account.json (0600) and
@@ -30,6 +35,8 @@
 import * as React from "react";
 import { View, Text, Pressable, ScrollView, TextInput } from "./host";
 import { runCli, runCliAsync } from "./cli";
+import { WebView, type WebViewNavigationState } from "../../rn/renderer/webview";
+import { SevynIdFlow, type SevynIdFlowState } from "../../shell/src/sevyn-id-flow";
 
 // Double-quote one CLI argument (the host's tokenizer strips the
 // quotes and unescapes \" / \\, so values with spaces pass through
@@ -68,10 +75,14 @@ type Status = {
   userId: string | null;
   homeserver: string;
   deviceId: string | null;
+  authMethod: string | null;
+  sevynIdHandle: string | null;
   rooms: number;
   calls: Call[];
   bridge: string;
 };
+
+const SEVYNID_HOMESERVER = "https://matrix.sevynid.com";
 
 function cliJson<T>(cmd: string): T | null {
   const { code, out } = runCli(cmd);
@@ -196,13 +207,138 @@ const S = {
   sender: { fontSize: 12, color: "#6b7280", marginBottom: 2 } as const,
 };
 
+function SevynIdLogin(props: {
+  onLoggedIn: (userId: string) => void;
+  setError: (s: string) => void;
+}): React.ReactElement {
+  const flowRef = React.useRef<SevynIdFlow | null>(null);
+  const [flowState, setFlowState] = React.useState<SevynIdFlowState>("idle");
+  const [authorizeUrl, setAuthorizeUrl] = React.useState<string>("");
+
+  // The flow driver is the shell's `sevyn id` driver, pointed at
+  // the comms daemon's MAS verbs instead of the Zitadel verbs: the
+  // begin output is the daemon's JSON reply (not an
+  // `authorize_url=` line) and the exchange output is JSON too.
+  // The driver never sees a token — the code goes straight from
+  // the tab URL into the exchange argv, and the tokens stay in
+  // the daemon.
+  function getFlow(): SevynIdFlow {
+    if (!flowRef.current) {
+      flowRef.current = new SevynIdFlow({
+        beginCmd: "sevyn comms sevynid begin",
+        createFlag: "",
+        parseBegin: (out: string) => {
+          try {
+            const data = JSON.parse(out) as { authorizeUrl?: unknown };
+            return typeof data.authorizeUrl === "string" ? data.authorizeUrl : null;
+          } catch {
+            return null;
+          }
+        },
+        exchangeCmd: "sevyn comms sevynid exchange",
+        parseExchange: (out: string) => {
+          try {
+            const data = JSON.parse(out) as {
+              userId?: unknown;
+              sevynIdHandle?: unknown;
+            };
+            if (typeof data.userId !== "string" || !data.userId) return null;
+            return {
+              handle:
+                typeof data.sevynIdHandle === "string" && data.sevynIdHandle
+                  ? data.sevynIdHandle
+                  : data.userId,
+              verified: true,
+            };
+          } catch {
+            return null;
+          }
+        },
+        onState: (s) => {
+          setFlowState(s);
+          const f = flowRef.current;
+          if (!f) return;
+          if (s === "loading") setAuthorizeUrl(f.authorizeUrl);
+          if (s === "done") {
+            Sevyn.log("COMMS sevynid login=" + f.handle);
+            props.onLoggedIn(f.handle);
+          }
+          if (s === "error") props.setError(f.errorMessage);
+        },
+      });
+    }
+    return flowRef.current;
+  }
+
+  // Stop the tabs poll on unmount (the login screen goes away
+  // once the flow reaches "done" — a running poll would keep
+  // calling `sevyn browser tabs` behind the conversations list).
+  React.useEffect(() => {
+    return () => {
+      flowRef.current?.stop();
+    };
+  }, []);
+
+  function start(): void {
+    props.setError("");
+    getFlow().start(false);
+  }
+
+  function cancel(): void {
+    getFlow().stop();
+    setFlowState("idle");
+    setAuthorizeUrl("");
+  }
+
+  if (flowState === "loading" && authorizeUrl) {
+    return (
+      <View>
+        <Text style={S.section}>SIGN IN WITH SEVYN ID</Text>
+        <View style={S.card}>
+          <Text style={S.body}>
+            Signing in with your Sevyn ID — the sign-in page opens below. Use your Sevyn
+            ID email and password there; the app never sees them.
+          </Text>
+          <WebView
+            source={{ uri: authorizeUrl }}
+            style={{ height: 420 }}
+            onNavigationStateChange={(nav: WebViewNavigationState) =>
+              getFlow().onNavigationStateChange({ url: nav.url, tabId: nav.tabId })
+            }
+          />
+          <Pressable style={S.ghost} onPress={cancel}>
+            <Text style={S.ghostText}>Cancel sign-in</Text>
+          </Pressable>
+        </View>
+      </View>
+    );
+  }
+
+  return (
+    <View>
+      <Text style={S.section}>SIGN IN WITH SEVYN ID</Text>
+      <View style={S.card}>
+        <Pressable style={S.button} onPress={start}>
+          <Text style={S.buttonText}>
+            {flowState === "capturing" ? "Signing in…" : "Sign in with Sevyn ID"}
+          </Text>
+        </Pressable>
+        <Text style={S.note}>
+          Your Sevyn ID is your account for Messages and Calls — the same one you use in
+          Element X. No Matrix password needed.
+        </Text>
+      </View>
+    </View>
+  );
+}
+
 function LoginForm(props: {
   onLoggedIn: (userId: string) => void;
   setError: (s: string) => void;
 }): React.ReactElement {
   const [user, setUser] = React.useState<string>("");
   const [password, setPassword] = React.useState<string>("");
-  const [homeserver, setHomeserver] = React.useState<string>("https://matrix.org");
+  const [homeserver, setHomeserver] = React.useState<string>(SEVYNID_HOMESERVER);
   const [busy, setBusy] = React.useState<boolean>(false);
 
   async function login(): Promise<void> {
@@ -218,7 +354,7 @@ function LoginForm(props: {
       " " +
       q(password) +
       " " +
-      q(homeserver || "https://matrix.org");
+      q(homeserver || SEVYNID_HOMESERVER);
     const data = await cliJsonAsync<{ userId: string }>(cmd);
     setBusy(false);
     if (!data || !data.userId) {
@@ -231,11 +367,12 @@ function LoginForm(props: {
 
   return (
     <View>
-      <Text style={S.section}>LOG IN WITH MATRIX</Text>
+      <SevynIdLogin onLoggedIn={props.onLoggedIn} setError={props.setError} />
+      <Text style={S.section}>OR LOG IN WITH MATRIX</Text>
       <View style={S.card}>
         <TextInput
           style={S.input}
-          placeholder="@you:matrix.org"
+          placeholder="@you:sevynid.com"
           value={user}
           onChangeText={setUser}
         />
@@ -248,7 +385,7 @@ function LoginForm(props: {
         />
         <TextInput
           style={S.input}
-          placeholder="https://matrix.org"
+          placeholder={SEVYNID_HOMESERVER}
           value={homeserver}
           onChangeText={setHomeserver}
         />
@@ -394,7 +531,7 @@ export function Comms(): React.ReactElement {
       ) : (
         <View>
           <Text style={S.meta}>
-            Logged in as {status.userId} · {status.homeserver}
+            Logged in as {status.sevynIdHandle || status.userId} · {status.homeserver}
           </Text>
           <Pressable style={S.ghost} onPress={refresh}>
             <Text style={S.ghostText}>Refresh</Text>
@@ -474,7 +611,7 @@ export function Comms(): React.ReactElement {
                     </View>
                     <TextInput
                       style={S.input}
-                      placeholder="@friend:matrix.org or room ID"
+                      placeholder="@friend:sevynid.com or room ID"
                       value={target}
                       onChangeText={setTarget}
                     />
