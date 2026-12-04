@@ -1371,8 +1371,8 @@ async function main() {
   let callsTexts2 = [];
   for (let attempt = 1; attempt <= 3; attempt++) {
     callsOps2 = await appRun(
-      "video-calls",
-      "--name VideoCalls --color #7c3aed --glyph V --permissions cli.exec",
+      "calls",
+      "--name Calls --color #7c3aed --glyph V --permissions cli.exec",
     );
     callsTexts2 = opsTexts(callsOps2);
     if (callsTexts2.includes("START A CALL") || !callsOps2) break;
