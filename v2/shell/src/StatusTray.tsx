@@ -102,7 +102,6 @@ function labelStyleFor(mode: ShellMode) {
 export interface StatusTrayProps {
   mode: ShellMode;
   onControlCenterPress(): void;
-  onPowerPress(): void;
 }
 
 export function StatusTray(props: StatusTrayProps): React.ReactElement {
@@ -222,11 +221,11 @@ export function StatusTray(props: StatusTrayProps): React.ReactElement {
         </View>
       ) : null}
       {/* Control Center button (surface (i)): the two-slider
-          symbol, immediately LEFT of Power so Power stays pinned to
-          the right edge (the m9-check taps Power by coordinate).
-          Once surface (h) removes Power, this becomes rightmost
-          naturally. The 28x28 hit area matches tokens.controlCenter
-          (iconHitArea 28, iconSize 20, radius 6). */}
+          symbol, at the bar's right end (M5 removed Power — the
+          power actions live in the SevynOS-logo system menu now,
+          manifest §5a). The 28x28 hit area matches
+          tokens.controlCenter (iconHitArea 28, iconSize 20,
+          radius 6). */}
       <Pressable
         testID="tray-control-center"
         onPress={props.onControlCenterPress}
@@ -246,29 +245,6 @@ export function StatusTray(props: StatusTrayProps): React.ReactElement {
             height: tokens.controlCenter.iconSize,
           }}
         />
-      </Pressable>
-      {/* Power button: the tray's only pressable. A text label, not a
-          symbol — the tray font (DejaVu Sans) has no power glyph
-          (U+23FB), so a symbol would render as tofu. Fixed 64px wide
-          so its screen position is deterministic (right edge pinned
-          to the bar's 16px padding — the m9-check taps it by
-          coordinate). */}
-      <Pressable
-        testID="tray-power"
-        onPress={props.onPowerPress}
-        style={{
-          width: 64,
-          height: tokens.topbar.pillHeight,
-          marginLeft: 16,
-          borderRadius: tokens.topbar.pillRadius,
-          backgroundColor: mode === "dark" ? "#26262e" : "#e5e7eb",
-          justifyContent: "center",
-          alignItems: "center",
-        }}
-      >
-        <Text style={{ fontSize: 13, color: palette.textSecondary, textAlign: "center" }}>
-          Power
-        </Text>
       </Pressable>
     </React.Fragment>
   );

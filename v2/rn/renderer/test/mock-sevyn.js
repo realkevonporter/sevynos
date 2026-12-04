@@ -16,6 +16,9 @@ const handlers = {
   scroll: null,
   windowState: null,
   dragDrop: null,
+  menuPick: null,
+  menuDismiss: null,
+  focusChanged: null,
 };
 const presents = []; // {ops, bg} per Sevyn.present call
 const logs = [];
@@ -529,6 +532,37 @@ const Sevyn = {
   },
   onAppEvent(fn) {
     handlers.appEvent = fn;
+  },
+  // Menus (M4/M5): the host's menu bar + focus feed. The mock
+  // records the calls (tests assert the shell registers the
+  // system menu and opens it at the logo's anchor) and stores the
+  // handlers so tests can fire picks, dismissals, and focus
+  // changes through Sevyn._handlers, as the real host would on a
+  // bridge event. All three return true, as the real host does
+  // when the compositor accepts the op.
+  _setMenuBarCalls: [],
+  setMenuBar(menus) {
+    Sevyn._setMenuBarCalls.push(menus);
+    return true;
+  },
+  _openMenuCalls: [],
+  openMenu(opts) {
+    Sevyn._openMenuCalls.push(opts);
+    return true;
+  },
+  _closeMenuCalls: 0,
+  closeMenu() {
+    Sevyn._closeMenuCalls++;
+    return true;
+  },
+  onMenuPick(fn) {
+    handlers.menuPick = fn;
+  },
+  onMenuDismiss(fn) {
+    handlers.menuDismiss = fn;
+  },
+  onFocusChanged(fn) {
+    handlers.focusChanged = fn;
   },
   // Window state (polish surface (b)): the host reports the window
   // state triple (state + fullscreen + active) via onWindowState.

@@ -152,8 +152,10 @@ declare global {
     // Each returns false when the menu is invalid or the compositor
     // cannot be reached. onMenuPick receives {menu, item} when the
     // user picks an item; onMenuDismiss receives {menu} when the
-    // menu closes without a pick (click-away, Esc, Tab). No UI
-    // change lands with these — the menu bar + system menu are M5.
+    // menu closes without a pick (click-away, Esc, Tab). M5
+    // builds the UI on these: the shell's menu bar + system menu
+    // (the shell registers "system"; apps register their own bars
+    // when they grow one).
     setMenuBar(menus: SevynMenu[]): boolean;
     openMenu(opts: {
       menu?: string;
@@ -164,6 +166,12 @@ declare global {
     closeMenu(): boolean;
     onMenuPick(fn: (ev: { menu: string; item: string }) => void): void;
     onMenuDismiss(fn: (ev: { menu: string }) => void): void;
+    // Focus feed (M5, design §5.5): Genesis broadcasts
+    // `focus-changed` to every bridge connection; the host calls
+    // the handler with the focused window's app id + title (both
+    // empty when no window is focused — the desktop). Only the
+    // shell subscribes: its top bar shows the active app's name.
+    onFocusChanged(fn: (ev: { appId: string; title: string }) => void): void;
     closeApp(): boolean;
     // Lock (P3, `sevyn-rn-host --lock` only): verify the entered
     // 6-digit code against the passcode record. Synchronous

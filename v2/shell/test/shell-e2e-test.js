@@ -87,6 +87,23 @@ Sevyn._execHandler = (cmd) => {
     return "0\nonboardingCompleted=1\n";
   if (cmd === "sevyn onboarding skip") return "0\nskip=0\n";
   if (cmd === "sevyn files list /data/Desktop") return "0\nd Photos\nf Notes.txt\n";
+  // Menu bar + system menu (M5): canned About data — the GF65's
+  // shape, so the About popup's parsing is proven end to end
+  // (real DMI/proc files, read through `sevyn files cat`).
+  if (cmd === "sevyn files cat /proc/cpuinfo")
+    return "0\nprocessor\t: 0\nmodel name\t: Intel(R) Core(TM) i7-10750H CPU @ 2.60GHz\n";
+  if (cmd === "sevyn files cat /proc/meminfo")
+    return "0\nMemTotal:       16384000 kB\nMemFree:         123456 kB\n";
+  if (cmd === "sevyn files cat /sys/class/dmi/id/product_name")
+    return "0\nGF65 Thin 10UE\n";
+  if (cmd === "sevyn files cat /sys/class/dmi/id/product_version") return "0\nREV:1.0\n";
+  if (cmd === "sevyn files cat /sys/class/dmi/id/product_serial")
+    return "0\nK123456789\n";
+  if (cmd === "sevyn files cat /sys/class/drm/card0/device/vendor") return "0\n0x8086\n";
+  if (cmd === "sevyn files cat /sys/class/drm/card0/device/device") return "0\n0x9bc4\n";
+  if (cmd === "sevyn files volumes")
+    return "0\n/\tSevynOS\t0\t512110190592\t400000000000\n";
+  if (cmd === "sevyn files cat /usr/share/sevyn/os-version") return "0\n0.2.0\n";
   if (cmd.startsWith("sevyn files cat /data/.sevyn/")) {
     const p = cmd.slice("sevyn files cat ".length);
     return "0\n" + (p in orderFiles ? orderFiles[p] + "\n" : "");
@@ -141,9 +158,10 @@ const lastPresent = () => Sevyn._presents[Sevyn._presents.length - 1];
 // same bottom band as the dock tiles, so the tile filter excludes
 // that size — otherwise the button counts as a 15th tile.
 const AI_BUTTON_SIZE = 56;
-// Tile pressables, left to right. The tray power button (#100) is also a
-// rect with a nodeId, but it lives in the top tray (y < 32); the dock
-// tiles are below it, so the y filter keeps it out of the count.
+// Tile pressables, left to right. The tray's pressables (the
+// control icon, M5 — the Power button is gone) live in the top
+// tray (y < 32); the dock tiles are below it, so the y filter
+// keeps them out of the count.
 // Dock tiles are the only SQUARE pressables down here: the desktop
 // "New folder" / "New text file" actions are 132x34 and the desktop
 // icons are 104x92, so the square filter keeps them out too (and the
@@ -228,6 +246,11 @@ const click = (rect) => {
   tap(rect);
   release(rect);
 };
+// Let the reconciler flush: a direct handler fire (a shell-registered
+// onMenuPick/onFocusChanged, not one of the renderer's own handlers)
+// schedules React work that nothing flushes until the next tick —
+// the renderer's own handlers flush synchronously, these do not.
+const tick = () => new Promise((r) => setTimeout(r, 0));
 // A press at an exact point (the slider needs the press position —
 // the value comes from the x). The nodeId is the hit rect's, so the
 // renderer routes the press to it.
@@ -1598,6 +1621,226 @@ check("status push re-renders the tray", () => {
       afterTiles.every((t) => t.h === 64),
       "all tiles stay 64px",
     );
+  });
+
+  // Menu bar + system menu (M5): the shell registers the system
+  // menu at mount, the logo opens it at the mark's anchor, the
+  // top bar shows the active app's name, and each pick runs. The
+  // Genesis-drawn menu itself cannot paint in this harness (no
+  // compositor — the mock answers the ops); the open/pick wiring
+  // is what is proven here, and the menu on the GF65.
+  await checkAsync("menu bar: shell registers the system menu at mount", () => {
+    assert.equal(Sevyn._setMenuBarCalls.length, 1, "one registration");
+    const menus = Sevyn._setMenuBarCalls[0];
+    assert.equal(menus.length, 1, "the shell's bar is the system menu only");
+    const system = menus[0];
+    assert.equal(system.id, "system", "menu id is system");
+    assert.equal(system.title, "", "no text title — the logo is the trigger");
+    assert.deepEqual(
+      system.items.map((i) => (i.separator ? "---" : i.id)),
+      [
+        "about",
+        "settings",
+        "app-store",
+        "---",
+        "force-quit",
+        "---",
+        "restart",
+        "shutdown",
+        "---",
+        "lock",
+      ],
+      "decided items in macOS grouping",
+    );
+    assert.deepEqual(
+      system.items.filter((i) => !i.separator).map((i) => i.label),
+      [
+        "About This SevynOS",
+        "System Settings…",
+        "App Store…",
+        "Force Quit…",
+        "Restart",
+        "Shut Down",
+        "Lock Screen",
+      ],
+      "decided labels, no Sleep / Log Out / Recent Items",
+    );
+  });
+
+  await checkAsync("menu bar: Power button is gone from the tray", () => {
+    const last = lastPresent();
+    const texts = last.ops.filter((o) => o.type === "text").map((o) => o.text);
+    assert.ok(!texts.includes("Power"), "no Power label in the bar");
+    assert.ok(texts.includes("SevynOS"), "wordmark still present");
+    assert.ok(
+      texts.some((t) => t.includes("Wi-Fi")),
+      "tray intact without Power",
+    );
+  });
+
+  await checkAsync("menu bar: logo tap opens the system menu at the mark", () => {
+    const last = lastPresent();
+    tap(pressableAtText(last.ops, "SevynOS"));
+    assert.deepEqual(
+      Sevyn._openMenuCalls[Sevyn._openMenuCalls.length - 1],
+      { menu: "system", x: 16, y: 32 },
+      "openMenu at the mark's anchor (padX 16, bar bottom 32)",
+    );
+    assert.ok(
+      Sevyn._logs.some((l) => l === "MENU open system ok"),
+      "open attempt logged",
+    );
+  });
+
+  await checkAsync("menu bar: focus change shows the active app's name", async () => {
+    const allTexts = () =>
+      lastPresent()
+        .ops.filter((o) => o.type === "text")
+        .map((o) => o.text);
+    Sevyn._handlers.focusChanged({ appId: "files", title: "Files" });
+    await tick();
+    assert.ok(allTexts().includes("Files"), "Files in the bar");
+    assert.ok(allTexts().includes("SevynOS"), "wordmark stays");
+    // An unknown app id falls back to the window title.
+    Sevyn._handlers.focusChanged({ appId: "nope", title: "Odd Title" });
+    await tick();
+    assert.ok(allTexts().includes("Odd Title"), "title fallback");
+    // No focused window: the desktop — the name goes away.
+    Sevyn._handlers.focusChanged({ appId: "", title: "" });
+    await tick();
+    assert.ok(!allTexts().includes("Files"), "name clears on desktop");
+    assert.ok(!allTexts().includes("Odd Title"), "title clears too");
+  });
+
+  await checkAsync("system menu: About pick shows the machine's data", async () => {
+    Sevyn._handlers.menuPick({ menu: "system", item: "about" });
+    await tick();
+    const texts = lastPresent()
+      .ops.filter((o) => o.type === "text")
+      .map((o) => o.text);
+    for (const expected of [
+      "GF65 Thin 10UE",
+      "REV:1.0",
+      "Intel(R) Core(TM) i7-10750H CPU @ 2.60GHz",
+      "Intel Graphics (8086:9BC4)",
+      "16 GB",
+      "SevynOS (512 GB)",
+      "K123456789",
+      "0.2.0",
+      "© 2026 SevynOS. All rights reserved.",
+    ]) {
+      assert.ok(texts.includes(expected), "About shows " + expected);
+    }
+    assert.ok(texts.includes("More Info…"), "More Info button present");
+    assert.ok(texts.includes("Done"), "Done button present");
+    tap(pressableAtText(lastPresent().ops, "Done"));
+    assert.ok(
+      !lastPresent().ops.some((o) => o.type === "text" && o.text === "GF65 Thin 10UE"),
+      "About closes on Done",
+    );
+  });
+
+  await checkAsync("system menu: More Info opens Settings", async () => {
+    Sevyn._handlers.menuPick({ menu: "system", item: "about" });
+    await tick();
+    tap(pressableAtText(lastPresent().ops, "More Info…"));
+    assert.ok(
+      Sevyn._logs.some((l) => l === "LAUNCH settings"),
+      "Settings launched",
+    );
+    assert.ok(
+      !lastPresent().ops.some((o) => o.type === "text" && o.text === "GF65 Thin 10UE"),
+      "About closed by More Info",
+    );
+    Sevyn._handlers.appEvent("EVENT LAUNCHED settings");
+    Sevyn._handlers.appEvent("EVENT STOPPED settings signal 15");
+  });
+
+  await checkAsync("system menu: Settings and App Store picks launch", () => {
+    Sevyn._handlers.menuPick({ menu: "system", item: "settings" });
+    assert.ok(
+      Sevyn._logs.some((l) => l === "LAUNCH settings"),
+      "Settings launched",
+    );
+    Sevyn._handlers.appEvent("EVENT LAUNCHED settings");
+    Sevyn._handlers.menuPick({ menu: "system", item: "app-store" });
+    assert.ok(
+      Sevyn._logs.some((l) => l === "LAUNCH store"),
+      "Store launched",
+    );
+    Sevyn._handlers.appEvent("EVENT LAUNCHED store");
+    Sevyn._handlers.appEvent("EVENT STOPPED settings signal 15");
+    Sevyn._handlers.appEvent("EVENT STOPPED store signal 15");
+  });
+
+  await checkAsync("system menu: power picks run the power verbs", () => {
+    const execs = () => Sevyn._logs.filter((l) => l.startsWith("EXEC "));
+    const before = execs().length;
+    Sevyn._handlers.menuPick({ menu: "system", item: "shutdown" });
+    Sevyn._handlers.menuPick({ menu: "system", item: "restart" });
+    Sevyn._handlers.menuPick({ menu: "system", item: "lock" });
+    assert.deepEqual(
+      execs().slice(before),
+      ["EXEC sevyn poweroff", "EXEC sevyn reboot", "EXEC sevyn lock"],
+      "power verbs in pick order",
+    );
+  });
+
+  await checkAsync(
+    "system menu: Force Quit lists running apps and quits one",
+    async () => {
+      Sevyn._handlers.appEvent("EVENT LAUNCHED calculator");
+      Sevyn._handlers.menuPick({ menu: "system", item: "force-quit" });
+      await tick();
+      const texts = lastPresent()
+        .ops.filter((o) => o.type === "text")
+        .map((o) => o.text);
+      assert.ok(texts.includes("Force Quit"), "dialog title");
+      assert.ok(texts.includes("Calculator"), "running app listed");
+      tap(pressableAtText(lastPresent().ops, "Calculator"));
+      assert.ok(
+        Sevyn._logs.some((l) => l === "EXEC sevyn app close calculator"),
+        "force quit runs sevyn app close",
+      );
+      assert.ok(
+        !lastPresent().ops.some((o) => o.type === "text" && o.text === "Force Quit"),
+        "dialog closes after quit",
+      );
+      Sevyn._handlers.appEvent("EVENT STOPPED calculator signal 15");
+    },
+  );
+
+  await checkAsync(
+    "system menu: Force Quit Cancel dismisses without quitting",
+    async () => {
+      Sevyn._handlers.appEvent("EVENT LAUNCHED calculator");
+      Sevyn._handlers.menuPick({ menu: "system", item: "force-quit" });
+      await tick();
+      // Closing the dialog re-renders (and the shell re-reads its
+      // settings on render), so the assertion is on the app-close
+      // verb specifically — not on the total exec count. The logs
+      // accumulate across checks, so snapshot the count first.
+      const closesBefore = Sevyn._logs.filter((l) =>
+        l.startsWith("EXEC sevyn app close "),
+      ).length;
+      tap(pressableAtText(lastPresent().ops, "Cancel"));
+      assert.equal(
+        Sevyn._logs.filter((l) => l.startsWith("EXEC sevyn app close ")).length,
+        closesBefore,
+        "no app close on Cancel",
+      );
+      assert.ok(
+        !lastPresent().ops.some((o) => o.type === "text" && o.text === "Force Quit"),
+        "dialog closes on Cancel",
+      );
+      Sevyn._handlers.appEvent("EVENT STOPPED calculator signal 15");
+    },
+  );
+
+  await checkAsync("system menu: a pick for another menu is a no-op", () => {
+    const logsBefore = Sevyn._logs.length;
+    Sevyn._handlers.menuPick({ menu: "file", item: "open" });
+    assert.equal(Sevyn._logs.length, logsBefore, "no log or exec for a foreign menu");
   });
 
   // AI sidebar (phase 1): the corner button opens a 360px sidebar;

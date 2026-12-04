@@ -48,9 +48,14 @@
 //      Terminal tears the guest down cleanly (daemons stopped, /data
 //      unmounted) and the guest reboots (QEMU exits under
 //      -no-reboot); a second boot proves `sevyn poweroff` the same
-//      way; a third boot proves the tray power menu (tap Power, tap
-//      Shut Down). The Settings Power section is proved by the
-//      headless Settings run in step 1.
+//      way; a third boot proves the SevynOS-logo system menu (M5:
+//      tap the logo at the top-left, prove the shell attempts the
+//      Genesis menu-open — the menu itself is Genesis-drawn and
+//      this guest runs Weston, so no menu paints here and no Shut
+//      Down pick can be tapped; the pick dispatch is proven by the
+//      shell e2e test and the menu itself on the GF65). The
+//      Settings Power section is proved by the headless Settings
+//      run in step 1.
 //
 // Two modes for the UEFI boots (step 2-5), mirroring m8-check:
 //   Test-key mode (no anchor committed): the image trusts a fresh
@@ -3287,20 +3292,28 @@ async function main() {
   check("shutdown: guest powers off on sevyn poweroff", offExited);
   closeBoot(b2);
 
-  // Tray power menu: boot a third time, tap the Power button in the
-  // top bar (fixed 64px wide, right edge at 1920-16 — centre
-  // 1872,16; the button is 28 tall in the 32px bar), prove the menu
-  // paints, then tap Shut Down and prove the guest powers off
-  // through the tray path.
-  const b3 = await boot("power-tray");
+  // System menu (M5): boot a third time, tap the SevynOS logo at
+  // the top-left (the wordmark starts at padX 16 in the 32px bar
+  // — tap 32,16, inside the wordmark), prove the shell fires the
+  // logo pressable and attempts the Genesis menu-open, and prove
+  // the Power button is gone. The menu itself is Genesis-drawn,
+  // and this guest runs Weston, not Genesis (see the compositor
+  // proof above), so no menu paints here and no Shut Down pick
+  // can be tapped: the pick dispatch is proven by the shell e2e
+  // test (mock menuPick -> `sevyn poweroff`) and the menu itself
+  // on the GF65. The poweroff verb is proven by the Terminal
+  // probe above (b2), so this boot leaves the guest up.
+  const b3 = await boot("system-menu");
   await connectSockets(b3);
   const ready3 = await waitForLog(b3.logPath, /SEVYNOS_M5_READY/, 300000);
-  check("shutdown: guest boots for the tray probe", !!ready3);
+  check("shutdown: guest boots for the system-menu probe", !!ready3);
   const settled3 = await screenSettled(b3, 60000);
-  check("shutdown: shell settles for the tray probe", !!settled3);
-  let powerBtn = 0;
+  check("shutdown: shell settles for the system-menu probe", !!settled3);
+  // Power button gone: the old Power fill (#26262e) must not
+  // paint in the top-right tray rect any more.
+  let powerPx = 0;
   if (settled3) {
-    powerBtn = countColor(settled3, 38, 38, 46, 10, {
+    powerPx = countColor(settled3, 38, 38, 46, 10, {
       x0: 1840,
       y0: 2,
       x1: 1904,
@@ -3308,55 +3321,31 @@ async function main() {
     });
   }
   check(
-    "shutdown: tray Power button paints (#26262e)",
-    powerBtn > 500,
-    `btn=${powerBtn}`,
+    "shutdown: Power button is gone (#26262e absent top-right)",
+    powerPx < 50,
+    `px=${powerPx}`,
   );
-  await pointerDrag(b3.qmp, 1920, 1080, 1872, 16, 1872, 16);
-  const powerTap = await waitForLog(
+  await pointerDrag(b3.qmp, 1920, 1080, 32, 16, 32, 16);
+  const logoTap = await waitForLog(
     b3.logPath,
-    /POINTER nodeId \d+ inst Pressable onPress true testID tray-power/,
+    /POINTER nodeId \d+ inst Pressable onPress true testID topbar-logo/,
     30000,
   );
-  check("shutdown: tapping Power opens the menu (onPress tray-power)", !!powerTap);
-  await sleep(1000);
-  let menuPx = 0;
-  try {
-    const menuShot = await shot(b3.qmp, join(OUT, "m9-shot-power-menu.ppm"));
-    menuPx = countColor(menuShot, 31, 41, 55, 10, {
-      x0: 1704,
-      y0: 32,
-      x1: 1904,
-      y1: 120,
-    });
-  } catch {}
-  check("shutdown: power menu paints (#1f2937)", menuPx > 10000, `menu=${menuPx}`);
-  // The tap powers the guest off, so QEMU can die mid-drag and the
-  // QMP socket closes under the last steps — a rejected drag is the
-  // expected outcome here, not a failure. The tap itself is proven
-  // by the log + exit checks below, which still gate the probe.
-  try {
-    await pointerDrag(b3.qmp, 1920, 1080, 1804, 54, 1804, 54);
-  } catch (e) {
-    console.log(`note: tray shutdown drag ended with the guest: ${e.message}`);
-  }
-  const shutTap = await waitForLog(
-    b3.logPath,
-    /POINTER nodeId \d+ inst Pressable onPress true testID power-shutdown/,
-    30000,
-  );
-  check("shutdown: tapping Shut Down fires (onPress power-shutdown)", !!shutTap);
-  const trayOff = await waitForLog(b3.logPath, /STATUSD power poweroff requested/, 60000);
-  check("shutdown: tray Shut Down reaches statusd", !!trayOff);
-  const trayExited = await waitExit(b3, 60000);
-  check("shutdown: guest powers off from the tray menu", trayExited);
+  check("shutdown: tapping the logo fires (onPress topbar-logo)", !!logoTap);
+  // The shell logs the openMenu attempt (the Genesis open itself
+  // fails here — no compositor socket under Weston — so the line
+  // proves the attempt + the anchor, not the menu).
+  const menuOpen = await waitForLog(b3.logPath, /JS MENU open system/, 30000);
+  check("shutdown: logo tap attempts the system menu open", !!menuOpen);
   closeBoot(b3);
 
   // --- Control Center (polish surface (i)): the control icon, the
   // panel, the mode switch, and the volume slider. A fourth boot:
-  // the power-tray boot above powers the guest off. The control icon
-  // is immediately LEFT of Power (28px hit, centre 1810,16 at 1920);
-  // the panel is 320 wide, anchored top 40 right 16 (left 1584 at
+  // the system-menu boot above leaves the guest up (its Shut Down
+  // pick is Genesis-only); boot fresh for the control-center
+  // probe. The control icon is rightmost in the bar now (M5
+  // removed Power — 28px hit, centre 1890,16 at 1920); the panel
+  // is 320 wide, anchored top 40 right 16 (left 1584 at
   // 1920), surface #1f2937 dark / #ffffff light. The mode segments
   // are centred at (1671,69) Light / (1816,69) Dark. The volume
   // slider's knob range is x 1679..1833 at row centre y 121; a tap
@@ -3404,7 +3393,7 @@ async function main() {
     "control center: hardware Master at 100% at startup (AUDIOD mixer 'Master' 100%)",
     !!mixer100,
   );
-  await pointerDrag(b4.qmp, 1920, 1080, 1810, 16, 1810, 16);
+  await pointerDrag(b4.qmp, 1920, 1080, 1890, 16, 1890, 16);
   const ccTap = await waitForLog(
     b4.logPath,
     /POINTER nodeId \d+ inst Pressable onPress true testID tray-control-center/,
@@ -3559,7 +3548,7 @@ async function main() {
     `knob=${knob80}`,
   );
   // Dismiss: Esc closes the panel.
-  await pointerDrag(b4.qmp, 1920, 1080, 1810, 16, 1810, 16);
+  await pointerDrag(b4.qmp, 1920, 1080, 1890, 16, 1890, 16);
   const ccClose = await waitForLog(
     b4.logPath,
     /POINTER nodeId \d+ inst Pressable onPress true testID tray-control-center/,

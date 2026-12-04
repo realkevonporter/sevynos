@@ -773,6 +773,7 @@ class RnHost {
   std::optional<jsi::Function> appEventHandler_;
   std::optional<jsi::Function> menuPickHandler_;
   std::optional<jsi::Function> menuDismissHandler_;
+  std::optional<jsi::Function> focusChangedHandler_;
   std::optional<jsi::Function> scrollHandler_;
   std::optional<jsi::Function> sizeHandler_;
   std::optional<jsi::Function> windowStateHandler_;
@@ -783,6 +784,7 @@ class RnHost {
   bool hasAppEventHandler_ = false;
   bool hasMenuPickHandler_ = false;
   bool hasMenuDismissHandler_ = false;
+  bool hasFocusChangedHandler_ = false;
   bool hasScrollHandler_ = false;
   bool hasSizeHandler_ = false;
   bool hasWindowStateHandler_ = false;
@@ -1983,6 +1985,24 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
            }
            return jsi::Value::undefined();
          });
+  // Focus dispatch (M5, design §5.5): the host calls the handler
+  // with {appId, title} when Genesis reports a focus change. The
+  // event is broadcast to every bridge connection, so an app host
+  // receives it too — only the shell subscribes (its top bar
+  // shows the active app's name). Empty appId/title means no
+  // focused window (the desktop). The handler is called on the
+  // same drain as the menu picks above; a throwing handler is
+  // logged, not fatal.
+  hostFn("onFocusChanged", 1,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+                size_t count) {
+           if (count >= 1 && args[0].isObject()) {
+             focusChangedHandler_ =
+                 std::move(args[0].asObject(rt).asFunction(rt));
+             hasFocusChangedHandler_ = true;
+           }
+           return jsi::Value::undefined();
+         });
   hostFn("closeApp", 0,
          [this](jsi::Runtime&, const jsi::Value&, const jsi::Value*,
                 size_t) {
@@ -2536,13 +2556,16 @@ void RnHost::drainAppEventQueue() {
 }
 
 void RnHost::drainMenuEventQueue() {
-  // Menu picks and dismissals, queued by the bridge reader thread
-  // and delivered to the JS handlers (design §6.2). A pick carries
-  // {menu, item}; a dismissal carries {menu}. Lines for another
-  // event kind never reach this queue (RuntimeControlServer filters
-  // them), but a defensive check keeps a stray line from calling a
-  // handler with an empty menu. A throwing handler is logged, not
-  // fatal — the same guard as the app-event drain above.
+  // Menu picks and dismissals, plus the broadcast focus-changed
+  // feed, queued by the bridge reader thread and delivered to
+  // the JS handlers (design §6.2, M5). A pick carries {menu,
+  // item}; a dismissal carries {menu}; a focus change carries
+  // {appId, title} (empty when no window is focused). Lines for
+  // another event kind never reach this queue
+  // (RuntimeControlServer filters them), but a defensive check
+  // keeps a stray line from calling a handler with an empty menu.
+  // A throwing handler is logged, not fatal — the same guard as
+  // the app-event drain above.
   if (!runtime_)
     return;
   std::queue<std::string> q;
@@ -2558,6 +2581,17 @@ void RnHost::drainMenuEventQueue() {
       std::string line = q.front();
       q.pop();
       std::string event = menuEventField(line, "event");
+      if (event == "focus-changed") {
+        if (hasFocusChangedHandler_) {
+          jsi::Object ev(rt);
+          ev.setProperty(rt, "appId",
+                         menuEventField(line, "app_id").c_str());
+          ev.setProperty(rt, "title",
+                         menuEventField(line, "title").c_str());
+          focusChangedHandler_->call(rt, ev);
+        }
+        continue;
+      }
       std::string menu = menuEventField(line, "menu");
       if (menu.empty())
         continue;
