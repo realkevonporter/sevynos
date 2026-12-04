@@ -35,6 +35,19 @@
 // refresh. No Hermes/JS dependency: the unit test
 // (test-compositor-bridge.cc) drives this class against a fake
 // compositor with no host binary.
+//
+// Menus (M4, design §6): the same bridge connection carries the
+// menu ops (`menu-set` / `menu-clear` / `menu-open` / `menu-close`,
+// one menu per op — the bridge's 4 KB line cap) and the menu
+// events (`menu-picked` / `menu-dismissed`). The JS side reaches
+// them through the host's `Sevyn.setMenuBar` / `openMenu` /
+// `closeMenu` / `onMenuPick` functions (sevyn-rn-host.cc), which
+// call the menu methods below; picks and dismissals arrive on the
+// bridge reader thread and are handed to the menu event handler
+// the host registered, which queues them for the JS thread. The
+// connection is the owner: one host process per app, one bridge
+// connection each, so Genesis routes the pick back to the process
+// that registered the menu.
 #pragma once
 
 #include <atomic>
@@ -80,6 +93,35 @@ class RuntimeControlServer {
   void stop();
   bool listening() const { return listening_; }
 
+  // Called (on the bridge reader thread, never holding the state
+  // lock) for each menu event line the compositor sends for this
+  // session — `menu-picked` / `menu-dismissed` (design §5.5). The
+  // host (sevyn-rn-host.cc) registers a handler that queues the
+  // line for the JS thread, the same queue-and-drain pattern as
+  // appd's app events. `focus-changed` is broadcast to every
+  // connection and is NOT forwarded here: it is M5's active-app
+  // feed, and this arm drops it (see onBridgeEvent).
+  using MenuEventHandler = std::function<void(const std::string& line)>;
+  void setMenuEventHandler(MenuEventHandler h) {
+    std::lock_guard<std::mutex> lk(stateMutex_);
+    menuEventHandler_ = std::move(h);
+  }
+
+  // Menus (M4, design §6.1): the bridge menu ops, addressed to
+  // this host's session. `menuJson` / `itemsJson` are the documents
+  // the menu JSON writer (menu-json.h) builds. Same true/false +
+  // `error` contract as the bridge (see compositor-bridge.h).
+  // Serialised with the embed ops through bridgeMutex_: the bridge
+  // client has a single-slot reply waiter, and menu ops arrive on
+  // the JS thread while embed ops arrive on the accept thread.
+  bool menuSet(const std::string& menuJson, std::string& error);
+  bool menuClear(std::string& error);
+  bool menuOpenById(const std::string& menuId, int x, int y,
+                    std::string& error);
+  bool menuOpenInline(const std::string& itemsJson, int x, int y,
+                      std::string& error);
+  bool menuClose(std::string& error);
+
   // The current adopted state as one status line ("embedded: yes
   // <x>,<y>,<w>x<h>" / "embedded: no"). Thread-safe.
   std::string embeddedStatus();
@@ -104,8 +146,10 @@ class RuntimeControlServer {
   // Accept thread: one connection at a time, lines until EOF.
   void acceptLoop();
   // Bridge event callback (reader thread): chromium_died clears
-  // the adopted state. Bridge disconnect callback: the compositor
-  // is gone, so the adoption is gone with it.
+  // the adopted state; menu-picked / menu-dismissed go to the menu
+  // event handler (the host queues them for JS). Bridge disconnect
+  // callback: the compositor is gone, so the adoption is gone with
+  // it.
   void onBridgeEvent(const std::string& line);
   void onBridgeDisconnected();
 
@@ -113,6 +157,15 @@ class RuntimeControlServer {
   std::string socketPath_;
   std::string sessionId_;
   std::unique_ptr<CompositorBridge> bridge_;
+  MenuEventHandler menuEventHandler_;
+
+  // Serialises all bridge ops (embed + menu): the bridge client
+  // has a single-slot reply waiter, and menu ops arrive on the JS
+  // thread while embed ops arrive on the accept thread. Recursive:
+  // embedLocked calls adoptAndConfigureLocked and releaseLocked,
+  // which take it again. Lock order is always stateMutex_ (when
+  // held) -> bridgeMutex_, never the reverse.
+  std::recursive_mutex bridgeMutex_;
 
   std::atomic<int> listenFd_{-1};
   std::thread acceptThread_;

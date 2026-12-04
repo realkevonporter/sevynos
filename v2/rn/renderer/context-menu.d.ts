@@ -9,10 +9,17 @@ export interface ContextMenuItem {
   label: string;
   // Glyph rendered left of the label (e.g. an icon character).
   icon?: string;
+  // Right-aligned, muted (e.g. "⌘S"). Display only — Genesis never
+  // dispatches shortcuts (menus M4, design §6.2).
+  shortcut?: string;
+  // Checkmark in the icon slot, accent text color.
+  checked?: boolean;
   // Dimmed and never activates — keyboard navigation skips it.
   disabled?: boolean;
   // Renders a divider row instead of an action; `label` is ignored.
   separator?: boolean;
+  // Nested menu; rendered with a `›` arrow, opens on hover (M4).
+  submenu?: ContextMenuItem[];
   // Fired on left-click or Enter/Space on the highlighted row; the
   // menu dismisses right after. Required unless separator/disabled.
   onSelect?: () => void;

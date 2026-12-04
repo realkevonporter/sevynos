@@ -16,6 +16,11 @@
 //      a dropped bridge connection clears the state.
 //   6. bad embed arguments and unknown verbs are errors, never a
 //      hang or a crash.
+//   7. menus (M4): the JSON writer (escaping, nesting, validation,
+//      the 4 KB line cap) + the bridge menu ops (set / clear / open
+//      by id / open inline / close) + menu-picked / menu-dismissed
+//      delivery to the menu event handler (foreign sessions and
+//      focus-changed are not forwarded).
 //
 // Build: g++ -O2 -std=c++17 -Wall -Wextra -I. -o /tmp/test-stage5
 //        compositor-bridge.cc runtime-control.cc common.cc
@@ -40,6 +45,7 @@
 #include <vector>
 
 #include "compositor-bridge.h"
+#include "menu-json.h"
 #include "runtime-control.h"
 
 using namespace sevyn;
@@ -163,6 +169,21 @@ class FakeCompositor {
     std::lock_guard<std::mutex> lk(mutex_);
     return adopted_;
   }
+  // Menus (M4): the registered menu ids for the session, the raw
+  // menu lines received, and the id (or "inline") of the menu the
+  // last menu-open opened.
+  std::vector<std::string> menus() {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return menus_;
+  }
+  std::vector<std::string> menuLines() {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return menuLines_;
+  }
+  std::string openMenu() {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return openMenu_;
+  }
 
  private:
   void closeConn() {
@@ -215,6 +236,53 @@ class FakeCompositor {
         return buf;
       }
       adopted_ = false;
+      return ok;
+    }
+    if (op == "menu-set") {
+      // The menu object is the only "id" in the line (op and
+      // session carry no id field): the first "id" is the menu's.
+      std::string id = field(line, "id");
+      if (id.empty() || id == "inline") {
+        snprintf(buf, sizeof(buf), err.c_str(), "malformed request");
+        return buf;
+      }
+      menuLines_.push_back(line);
+      menus_.push_back(id);
+      return ok;
+    }
+    if (op == "menu-clear") {
+      menuLines_.push_back(line);
+      menus_.clear();
+      return ok;
+    }
+    if (op == "menu-open") {
+      menuLines_.push_back(line);
+      if (line.find("\"items\"") != std::string::npos) {
+        // Inline popup: the items must be a non-empty array.
+        if (line.find("\"items\":[]") != std::string::npos) {
+          snprintf(buf, sizeof(buf), err.c_str(), "malformed request");
+          return buf;
+        }
+        openMenu_ = "inline";
+        return ok;
+      }
+      std::string id = field(line, "menu");
+      if (id.empty()) {
+        snprintf(buf, sizeof(buf), err.c_str(), "malformed request");
+        return buf;
+      }
+      for (const std::string& m : menus_) {
+        if (m == id) {
+          openMenu_ = id;
+          return ok;
+        }
+      }
+      snprintf(buf, sizeof(buf), err.c_str(), "unknown menu");
+      return buf;
+    }
+    if (op == "menu-close") {
+      menuLines_.push_back(line);
+      openMenu_.clear();
       return ok;
     }
     snprintf(buf, sizeof(buf), err.c_str(), "unknown op");
@@ -286,6 +354,10 @@ class FakeCompositor {
   std::string session_;
   int pid_ = 0;
   ContentRect rect_;
+  // Menus (M4): registered ids, raw menu lines, last opened menu.
+  std::vector<std::string> menus_;
+  std::vector<std::string> menuLines_;
+  std::string openMenu_;
 };
 
 // --- one-shot control-socket client -----------------------------------
@@ -534,6 +606,218 @@ int main() {
                        std::string::npos,
           "garbage line gets a malformed reply");
     close(fd);
+  }
+
+  // 8. Menus (M4): the JSON writer, the bridge menu ops, and the
+  //    menu event delivery.
+  {
+    // 8a. The writer: fields, optional fields, nesting, escaping.
+    MenuItem openItem;
+    openItem.id = "open";
+    openItem.label = "Open";
+    openItem.shortcut = "⌘O";
+    openItem.hasShortcut = true;
+    MenuItem sepItem;
+    sepItem.separator = true;
+    MenuItem quitItem;
+    quitItem.id = "quit";
+    quitItem.label = "Quit";
+    quitItem.shortcut = "⌘Q";
+    quitItem.hasShortcut = true;
+    quitItem.disabled = true;
+    MenuItem zoomItem;
+    zoomItem.id = "zoom-in";
+    zoomItem.label = "Zoom In";
+    MenuItem viewItem;
+    viewItem.id = "view";
+    viewItem.label = "View";
+    viewItem.submenu.push_back(zoomItem);
+    viewItem.hasSubmenu = true;
+    Menu file;
+    file.id = "file";
+    file.title = "File";
+    file.width = 240;
+    file.hasWidth = true;
+    file.items = {openItem, sepItem, quitItem, viewItem};
+    std::string err;
+    check(validateMenu(file, err), "file menu validates", err);
+    check(menuJson(file) ==
+              "{\"id\":\"file\",\"title\":\"File\",\"items\":["
+              "{\"id\":\"open\",\"label\":\"Open\",\"shortcut\":\"⌘O\"},"
+              "{\"id\":\"\",\"label\":\"\",\"separator\":true},"
+              "{\"id\":\"quit\",\"label\":\"Quit\",\"shortcut\":\"⌘Q\","
+              "\"disabled\":true},"
+              "{\"id\":\"view\",\"label\":\"View\",\"submenu\":["
+              "{\"id\":\"zoom-in\",\"label\":\"Zoom In\"}]}"
+              "],\"width\":240}",
+          "menu JSON is the exact wire document", menuJson(file));
+    MenuItem tricky;
+    tricky.id = "say";
+    tricky.label = "Say \"hi\" \\ bye\nnext";
+    check(menuItemJson(tricky) ==
+              "{\"id\":\"say\",\"label\":\"Say \\\"hi\\\" \\\\ bye\\nnext\"}",
+          "labels escape quotes, backslashes and newlines",
+          menuItemJson(tricky));
+    Menu bad;
+    check(!validateMenu(bad, err), "empty menu id is invalid");
+    bad.id = "inline";
+    bad.items.push_back(openItem);
+    check(!validateMenu(bad, err), "\"inline\" id is reserved");
+    bad.id = "file";
+    bad.items.clear();
+    check(!validateMenu(bad, err), "empty items are invalid");
+    bad.items.push_back(openItem);
+    MenuItem noId;
+    noId.label = "No id";
+    bad.items.push_back(noId);
+    check(!validateMenu(bad, err), "item without an id is invalid");
+    bad.items.pop_back();
+    MenuItem parent;
+    parent.id = "parent";
+    parent.label = "Parent";
+    parent.submenu.push_back(noId);
+    parent.hasSubmenu = true;
+    bad.items.push_back(parent);
+    check(!validateMenu(bad, err), "invalid submenu item is invalid");
+    check(validateMenu(file, err), "valid menu still validates", err);
+    std::vector<MenuItem> noItems;
+    check(!validateMenuItems(noItems, err), "empty inline items invalid");
+    check(validateMenuItems(file.items, err), "inline items validate", err);
+
+    // 8b. The ops, against the fake compositor.
+    Fixture f;
+    auto srv = makeServer(f, session);
+    std::string error;
+    check(srv->menuSet(menuJson(file), error), "menu-set registers",
+          error);
+    std::vector<std::string> menus = f.fake.menus();
+    check(menus.size() == 1 && menus[0] == "file",
+          "fake holds the menu");
+    std::vector<std::string> lines = f.fake.menuLines();
+    check(lines.size() == 1 &&
+              lines[0].find("\"op\":\"menu-set\"") != std::string::npos &&
+              lines[0].find("\"session\":\"runtime:424242\"") !=
+                  std::string::npos &&
+              lines[0].find("\"title\":\"File\"") != std::string::npos &&
+              lines[0].find("⌘Q") != std::string::npos,
+          "menu-set line is one v1 op with the session and the menu");
+    check(srv->menuOpenById("file", 10, 32, error), "menu-open by id",
+          error);
+    check(f.fake.openMenu() == "file", "fake opened the file menu");
+    lines = f.fake.menuLines();
+    check(lines.back().find("\"menu\":\"file\"") != std::string::npos &&
+              lines.back().find("\"x\":10") != std::string::npos &&
+              lines.back().find("\"y\":32") != std::string::npos,
+          "menu-open line carries the id and the anchor");
+    check(!srv->menuOpenById("edit", 0, 0, error) &&
+              error == "unknown menu",
+          "open of an unregistered id is \"unknown menu\"", error);
+    error.clear();
+    std::vector<MenuItem> popup{openItem, quitItem};
+    check(srv->menuOpenInline(menuItemsJson(popup), 100, 200, error),
+          "menu-open inline", error);
+    check(f.fake.openMenu() == "inline", "fake opened the inline popup");
+    check(srv->menuClose(error), "menu-close", error);
+    check(f.fake.openMenu().empty(), "menu-close clears the open menu");
+    check(srv->menuClear(error), "menu-clear", error);
+    check(f.fake.menus().empty(), "menu-clear drops the registration");
+    check(!srv->menuOpenById("file", 0, 0, error) &&
+              error == "unknown menu",
+          "open after clear is \"unknown menu\"", error);
+    error.clear();
+
+    // 8c. Events: picks and dismissals for this session reach the
+    // menu handler; a foreign session's pick and the broadcast
+    // focus-changed do not.
+    std::mutex gotMutex;
+    std::vector<std::string> got;
+    srv->setMenuEventHandler([&](const std::string& line) {
+      std::lock_guard<std::mutex> lk(gotMutex);
+      got.push_back(line);
+    });
+    auto waitGot = [&](size_t n, int timeoutMs = 5000) {
+      auto deadline = std::chrono::steady_clock::now() +
+                      std::chrono::milliseconds(timeoutMs);
+      while (std::chrono::steady_clock::now() < deadline) {
+        {
+          std::lock_guard<std::mutex> lk(gotMutex);
+          if (got.size() >= n)
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      }
+      return false;
+    };
+    check(srv->menuSet(menuJson(file), error), "re-register for events",
+          error);
+    check(srv->menuOpenById("file", 10, 32, error), "re-open for events",
+          error);
+    f.fake.sendEvent(
+        "{\"v\":1,\"event\":\"menu-picked\",\"session\":\"" + session +
+        "\",\"menu\":\"file\",\"item\":\"quit\"}");
+    check(waitGot(1), "menu-picked reaches the handler");
+    {
+      std::lock_guard<std::mutex> lk(gotMutex);
+      check(got.size() == 1 &&
+                got[0].find("\"menu\":\"file\"") != std::string::npos &&
+                got[0].find("\"item\":\"quit\"") != std::string::npos,
+            "menu-picked line carries menu + item");
+    }
+    f.fake.sendEvent(
+        "{\"v\":1,\"event\":\"menu-picked\",\"session\":\"runtime:999999\","
+        "\"menu\":\"file\",\"item\":\"quit\"}");
+    f.fake.sendEvent(
+        "{\"v\":1,\"event\":\"focus-changed\",\"session\":\"runtime:111111\","
+        "\"app_id\":\"files\",\"title\":\"Files\"}");
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    {
+      std::lock_guard<std::mutex> lk(gotMutex);
+      check(got.size() == 1,
+            "foreign pick + focus-changed are not forwarded");
+    }
+    f.fake.sendEvent(
+        "{\"v\":1,\"event\":\"menu-dismissed\",\"session\":\"" + session +
+        "\",\"menu\":\"file\"}");
+    check(waitGot(2), "menu-dismissed reaches the handler");
+    srv->stop();
+  }
+
+  // 8d. A menu that would exceed the bridge's 4 KB line cap is
+  // refused client-side, never sent.
+  {
+    Fixture f;
+    auto srv = makeServer(f, session);
+    Menu big;
+    big.id = "big";
+    big.title = "Big";
+    MenuItem huge;
+    huge.id = "huge";
+    huge.label = std::string(5000, 'x');
+    big.items.push_back(huge);
+    std::string error;
+    size_t before = f.fake.menuLines().size();
+    check(!srv->menuSet(menuJson(big), error) &&
+              error == "menu exceeds bridge line cap",
+          "oversize menu is refused before sending", error);
+    check(f.fake.menuLines().size() == before,
+          "oversize menu sent no line");
+    srv->stop();
+  }
+
+  // 8e. No compositor: the menu ops fail fast, like the embed ops.
+  {
+    std::string dir = tmpDir();
+    std::string ctlSock = dir + "/runtime.sock";
+    auto srv = std::make_unique<RuntimeControlServer>(
+        "browser", ctlSock, session, dir + "/no-such-compositor.sock");
+    check(srv->start(), "control server starts without a compositor");
+    std::string error;
+    check(!srv->menuSet("{\"id\":\"file\",\"title\":\"File\",\"items\":["
+                        "{\"id\":\"open\",\"label\":\"Open\"}]}",
+                        error) &&
+              error == "compositor unavailable",
+          "menu-set without a compositor fails fast", error);
+    srv->stop();
   }
 
   if (failures == 0) {

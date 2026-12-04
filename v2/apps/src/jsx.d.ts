@@ -38,6 +38,33 @@ declare global {
     permissions: string[];
   }
 
+  // Menus (M4, Genesis menu program, design §2 + §6). The wire
+  // model: one top-level menu per `menu-set` op. The JS side keeps
+  // the ContextMenuItem shape (plus `shortcut` / `checked` /
+  // `submenu`); the host translates it to the bridge JSON and the
+  // pick dispatches by `id` — the JS that owns the menu maps the
+  // id to its action. No `onSelect` here: Genesis reports the pick,
+  // it never calls a JS closure.
+  interface SevynMenuItem {
+    id: string;
+    label: string;
+    icon?: string;
+    // Display only — Genesis never dispatches shortcuts.
+    shortcut?: string;
+    checked?: boolean;
+    disabled?: boolean;
+    separator?: boolean;
+    submenu?: SevynMenuItem[];
+  }
+
+  interface SevynMenu {
+    id: string;
+    title: string;
+    items: SevynMenuItem[];
+    // Width override in pixels; default 220, clamped to 200–320.
+    width?: number;
+  }
+
   const Sevyn: {
     yogaCreateNode(): number;
     yogaFreeNode(id: number): void;
@@ -119,6 +146,26 @@ declare global {
     // app): appd raises its window. False when it is not running.
     focusApp(appId: string): boolean;
     onAppEvent(fn: (line: string) => void): void;
+    // Menus (M4, design §6.1–§6.2): register the menu bar (one
+    // `menu-set` per menu, after a `menu-clear` — a re-registration
+    // replaces the whole bar), open a popup by registered id or
+    // with inline items (an ad-hoc context menu — the items are
+    // not registered), and dismiss the open menu without a pick.
+    // Each returns false when the menu is invalid or the compositor
+    // cannot be reached. onMenuPick receives {menu, item} when the
+    // user picks an item; onMenuDismiss receives {menu} when the
+    // menu closes without a pick (click-away, Esc, Tab). No UI
+    // change lands with these — the menu bar + system menu are M5.
+    setMenuBar(menus: SevynMenu[]): boolean;
+    openMenu(opts: {
+      menu?: string;
+      items?: SevynMenuItem[];
+      x: number;
+      y: number;
+    }): boolean;
+    closeMenu(): boolean;
+    onMenuPick(fn: (ev: { menu: string; item: string }) => void): void;
+    onMenuDismiss(fn: (ev: { menu: string }) => void): void;
     closeApp(): boolean;
     // Window state (app windows only): minimize hides the window
     // (a dock click restores it through the focus path); maximize /

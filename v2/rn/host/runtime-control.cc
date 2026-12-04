@@ -151,6 +151,7 @@ std::string RuntimeControlServer::embeddedStatus() {
 }
 
 void RuntimeControlServer::releaseLocked() {
+  std::lock_guard<std::recursive_mutex> bridgeLk(bridgeMutex_);
   if (!embedded_)
     return;
   embedded_ = false;
@@ -173,6 +174,7 @@ void RuntimeControlServer::releaseLocked() {
 bool RuntimeControlServer::adoptAndConfigureLocked(int chromiumPid,
                                                    const ContentRect& rect,
                                                    std::string& error) {
+  std::lock_guard<std::recursive_mutex> bridgeLk(bridgeMutex_);
   if (!bridge_->adopt(sessionId_, chromiumPid, rect, error))
     return false;
   // Genesis sends no size in its initial toplevel configure, so
@@ -193,6 +195,7 @@ bool RuntimeControlServer::adoptAndConfigureLocked(int chromiumPid,
 void RuntimeControlServer::embedLocked(int chromiumPid,
                                        const ContentRect& rect,
                                        std::string& reply) {
+  std::lock_guard<std::recursive_mutex> bridgeLk(bridgeMutex_);
   if (embedded_) {
     if (chromiumPid_ == chromiumPid) {
       std::string error;
@@ -248,6 +251,38 @@ void RuntimeControlServer::embedLocked(int chromiumPid,
   chromiumPid_ = chromiumPid;
   logLine("BROWSER embedded yes %s", rect_.str().c_str());
   reply = "embedded: yes " + rect_.str();
+}
+
+// Menus (M4, design §6.1): one bridge op each, addressed to this
+// host's session. Called from the JS thread (Sevyn.setMenuBar /
+// openMenu / closeMenu); the bridge mutex serialises them with
+// the accept thread's embed ops.
+bool RuntimeControlServer::menuSet(const std::string& menuJson,
+                                   std::string& error) {
+  std::lock_guard<std::recursive_mutex> bridgeLk(bridgeMutex_);
+  return bridge_->menuSet(sessionId_, menuJson, error);
+}
+
+bool RuntimeControlServer::menuClear(std::string& error) {
+  std::lock_guard<std::recursive_mutex> bridgeLk(bridgeMutex_);
+  return bridge_->menuClear(sessionId_, error);
+}
+
+bool RuntimeControlServer::menuOpenById(const std::string& menuId, int x,
+                                        int y, std::string& error) {
+  std::lock_guard<std::recursive_mutex> bridgeLk(bridgeMutex_);
+  return bridge_->menuOpenById(sessionId_, menuId, x, y, error);
+}
+
+bool RuntimeControlServer::menuOpenInline(const std::string& itemsJson, int x,
+                                          int y, std::string& error) {
+  std::lock_guard<std::recursive_mutex> bridgeLk(bridgeMutex_);
+  return bridge_->menuOpenInline(sessionId_, itemsJson, x, y, error);
+}
+
+bool RuntimeControlServer::menuClose(std::string& error) {
+  std::lock_guard<std::recursive_mutex> bridgeLk(bridgeMutex_);
+  return bridge_->menuClose(sessionId_, error);
 }
 
 std::string RuntimeControlServer::handleLine(const std::string& line) {
@@ -344,23 +379,42 @@ void RuntimeControlServer::acceptLoop() {
 }
 
 void RuntimeControlServer::onBridgeEvent(const std::string& line) {
-  // The only event the bridge sends today is chromium_died, with
-  // the session it belongs to. One host = one session, but check
-  // the session anyway: a foreign session's death is not ours.
+  // The bridge sends three event kinds today: chromium_died (ours
+  // only — the session check below), menu-picked / menu-dismissed
+  // (this session's menu, forwarded to the host's menu handler),
+  // and focus-changed (broadcast to every connection — M5's
+  // active-app feed; this arm drops it, no state change).
   size_t at = line.find("\"event\"");
   if (at == std::string::npos)
     return;
-  if (line.find("chromium_died", at) == std::string::npos)
+  // chromium_died: the adoption it belongs to is ours only when
+  // the line carries this session.
+  if (line.find("chromium_died", at) != std::string::npos) {
+    if (line.find(sessionId_) == std::string::npos)
+      return;
+    std::lock_guard<std::mutex> lk(stateMutex_);
+    if (!embedded_)
+      return;
+    embedded_ = false;
+    logLine("BROWSER embedded died (chromium_died, session %s)",
+            sessionId_.c_str());
     return;
-  size_t sess = line.find(sessionId_);
-  if (sess == std::string::npos)
-    return;
-  std::lock_guard<std::mutex> lk(stateMutex_);
-  if (!embedded_)
-    return;
-  embedded_ = false;
-  logLine("BROWSER embedded died (chromium_died, session %s)",
-          sessionId_.c_str());
+  }
+  bool isPick = line.find("menu-picked", at) != std::string::npos;
+  bool isDismiss = line.find("menu-dismissed", at) != std::string::npos;
+  if (!isPick && !isDismiss)
+    return; // focus-changed (or an unknown event): not ours to act on.
+  if (line.find(sessionId_) == std::string::npos)
+    return; // Another session's menu — one host = one session.
+  MenuEventHandler handler;
+  {
+    std::lock_guard<std::mutex> lk(stateMutex_);
+    handler = menuEventHandler_;
+  }
+  // Invoked without the state lock: the handler only queues the
+  // line for the JS thread, and must never block the reader.
+  if (handler)
+    handler(line);
 }
 
 void RuntimeControlServer::onBridgeDisconnected() {
