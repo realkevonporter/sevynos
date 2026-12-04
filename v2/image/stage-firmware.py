@@ -14,6 +14,12 @@ work without its firmware):
   iwlwifi-9000-pu-b0-jf-b0-34.ucode, -38, -46 (Intel Wireless-AC 9560,
   the GF65 Thin 9SD's wifi; the driver tries the highest API version
   first and falls back, so all three are staged).
+  nvidia/tu116/ + nvidia/tu117/ (whole directories — a trailing slash
+  stages the directory recursively, including symlinked files, so
+  either chip is covered; the GF65's HDMI port is wired to the
+  NVIDIA dGPU and nouveau needs the signed Falcon firmware to
+  initialize on Turing — without it the probe fails and there is no
+  second /dev/dri/card* at all).
 
 Optional (warn, do not fail — modesetting works without them, only
 GuC submission / HuC media offload / DMC power management are lost):
@@ -32,6 +38,11 @@ REQUIRED = [
     "iwlwifi-9000-pu-b0-jf-b0-34.ucode",
     "iwlwifi-9000-pu-b0-jf-b0-38.ucode",
     "iwlwifi-9000-pu-b0-jf-b0-46.ucode",
+    # Whole directories (trailing slash): the NVIDIA dGPU firmware
+    # nouveau needs on Turing (see docstring). Both chips are staged
+    # so the image works on either TU116 or TU117 GF65.
+    "nvidia/tu116/",
+    "nvidia/tu117/",
 ]
 
 OPTIONAL = [
@@ -70,6 +81,38 @@ def stage_one(fwroot, stage, rel):
     return True
 
 
+def stage_dir(fwroot, stage, reldir):
+    """Stage every file under <reldir>/ (recursive), following
+    directory symlinks so nvidia/tu117/gsp -> ../tu116/gsp is staged
+    at the tu117 path the driver requests. Symlinked files are staged
+    by content (a .zst target is decompressed to the requested path).
+    Returns the number of files staged, None if the directory does
+    not exist, or -1 on a staging error."""
+    srcdir = os.path.join(fwroot, reldir)
+    if not os.path.isdir(srcdir):
+        return None
+    seen = set()
+    staged = 0
+    for root, dirs, files in os.walk(srcdir, followlinks=True):
+        # Guard against symlink cycles: never descend twice into the
+        # same real directory.
+        real = os.path.realpath(root)
+        if real in seen:
+            dirs[:] = []
+            continue
+        seen.add(real)
+        for name in sorted(files):
+            rel = os.path.relpath(os.path.join(root, name), fwroot)
+            if rel.endswith(".zst"):
+                rel = rel[:-4]
+            if stage_one(fwroot, stage, rel):
+                staged += 1
+            else:
+                print(f"error: could not stage {rel}", file=sys.stderr)
+                return -1
+    return staged
+
+
 def main():
     if len(sys.argv) != 3:
         print(__doc__, file=sys.stderr)
@@ -84,7 +127,14 @@ def main():
     missing = []
     print("staging required firmware:")
     for rel in REQUIRED:
-        if not stage_one(fwroot, stage, rel):
+        if rel.endswith("/"):
+            # Whole directory: stage every file under it.
+            n = stage_dir(fwroot, stage, rel)
+            if n is None or n <= 0:
+                missing.append(rel)
+            else:
+                print(f"  staged {n} files under {rel}")
+        elif not stage_one(fwroot, stage, rel):
             missing.append(rel)
     if missing:
         for rel in missing:
