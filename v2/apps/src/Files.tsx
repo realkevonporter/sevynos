@@ -11,15 +11,18 @@
 // (<n>) after every successful listing, which is what the harness
 // asserts on.
 //
-// Right-click (gap unit 10, audit #13) opens the unit-9 context
-// menu on the hit row — Cut / Copy / Paste / Delete, the toolbar's
-// actions, operating on the right-clicked entry (it is selected
-// first when it isn't already); Paste is disabled with an empty
-// file clipboard. Right-click on empty list space offers Paste
-// alone when the clipboard holds an item, and nothing when it
-// doesn't. A right-click never fires the row's onPress, so it never
+// Right-click (M6) opens a Genesis-drawn context menu on the hit
+// row — Cut / Copy / Paste / Delete, the toolbar's actions,
+// operating on the right-clicked entry (it is selected first when
+// it isn't already); Paste is disabled with an empty file
+// clipboard. Right-click on empty list space offers Paste alone
+// when the clipboard holds an item, and nothing when it doesn't.
+// A right-click never fires the row's onPress, so it never
 // selects-again-to-open a directory or a file. No Rename / Trash —
-// those are later gap units.
+// those are later gap units. The menu is opened with
+// Sevyn.openMenu (inline items); Genesis reports the pick by id
+// and this app dispatches it — no shell-drawn popup any more
+// (the unit-9 ContextMenu primitive is deleted).
 //
 // Multi-select (gap unit 13, audit #22): plain click selects one
 // item; Ctrl/Cmd-click toggles one item in/out (the anchor moves to
@@ -63,7 +66,6 @@ import * as React from "react";
 import { View, Text, Image, Pressable, ScrollView } from "./host";
 import { useWindowActive } from "./window-buttons";
 import { tokens } from "../../rn/renderer/tokens";
-import { ContextMenu } from "../../rn/renderer/context-menu";
 import {
   getSurfaceSizeSnapshot,
   subscribeSurfaceSize,
@@ -272,6 +274,11 @@ function indicesInListRect(
   return indicesInRect(rows, contentRect);
 }
 
+// The Genesis id for an ad-hoc popup (menu-open with inline
+// items): the host refuses "inline" as a registered menu id, and
+// the pick/dismiss events for an inline popup carry it (M4).
+const INLINE_MENU_ID = "inline";
+
 export function Files(): React.ReactElement {
   const [path, setPath] = React.useState("/data");
   // Accent (folder/file icon colour): re-read on every render, so a
@@ -304,13 +311,57 @@ export function Files(): React.ReactElement {
   // Grid/list view (macOS-look program): the global filesView
   // setting — list until the user picks grid in the toolbar.
   const [view, setView] = React.useState<FilesView>(() => readFilesView());
-  // Open context menu: {x, y} is the pointer position it anchors on;
-  // target is the right-clicked entry, or null for empty list space.
-  const [menu, setMenu] = React.useState<{
-    x: number;
-    y: number;
-    target: string | null;
-  } | null>(null);
+  // Open context menu (M6): Genesis draws it, so the app keeps
+  // only an open-flag (the drag gate — no drag may start under a
+  // context menu) and the pending menu's install target in a ref.
+  // The pick itself dispatches through the CURRENT render's
+  // functions (the effect below re-registers after every render):
+  // the right-click selects the row in the same handler that opens
+  // the menu, so an open-time closure would still see the
+  // pre-click selection — the old render-time menuItems had the
+  // post-click selection, and the pick must too.
+  const [menuOpen, setMenuOpen] = React.useState(false);
+  const menuPendingRef = React.useRef<{ install: Entry | null } | null>(null);
+
+  // The Genesis menu pick/dismiss subscription (M6): one slot, so
+  // this effect re-registers after every render (no deps) — the
+  // handler always closes over the current render's selection /
+  // clipboard. A pick with nothing pending is stale (Genesis
+  // dismissed first) and is ignored; a dismiss clears the pending
+  // target so a later pick cannot run a dead menu's action.
+  React.useEffect(() => {
+    Sevyn.onMenuPick((ev) => {
+      if (ev.menu !== INLINE_MENU_ID) return;
+      const pending = menuPendingRef.current;
+      menuPendingRef.current = null;
+      if (!pending) return;
+      Sevyn.log("MENU pick inline " + ev.item);
+      dispatchFilesMenuPick(ev.item, pending.install);
+      setMenuOpen(false);
+    });
+    Sevyn.onMenuDismiss((ev) => {
+      if (ev.menu !== INLINE_MENU_ID) return;
+      menuPendingRef.current = null;
+      setMenuOpen(false);
+    });
+  });
+
+  // Open a Genesis inline context menu at (x, y). The open attempt
+  // is logged (the app e2e test asserts the call); on false the
+  // compositor refused the open and nothing is pending.
+  function openFilesMenu(
+    x: number,
+    y: number,
+    items: SevynMenuItem[],
+    pending: { install: Entry | null },
+  ): void {
+    const ok = Sevyn.openMenu({ items, x, y });
+    Sevyn.log("MENU open files " + (ok ? "ok" : "failed"));
+    if (ok) {
+      menuPendingRef.current = pending;
+      setMenuOpen(true);
+    }
+  }
   // .sevyn double-click install (Option B): the verified bundle
   // awaiting the user's Install/Cancel — null when no dialog is open.
   const [installDialog, setInstallDialog] = React.useState<{
@@ -717,7 +768,7 @@ export function Files(): React.ReactElement {
       if (dropped) setTimeout(() => navigate(path), 150);
     },
     // No drag may start under a context menu.
-    canDrag: () => menu === null,
+    canDrag: () => !menuOpen,
   });
 
   // Right-click on a row: when the entry is already in the
@@ -725,15 +776,30 @@ export function Files(): React.ReactElement {
   // all of it); when it isn't, it becomes the sole selection. This
   // never navigates: a right-click dispatches onContextMenu, not
   // onPress, so the select-again-to-open rule in pressEntry cannot
-  // fire.
+  // fire. The menu is Genesis-drawn (M6): the items are sent with
+  // the open, and the pick dispatches by id through the effect
+  // above (current render's functions). The effective selection is
+  // computed here, not read from render state below: setSelection
+  // only flushes on the next render, but the items (Install, the
+  // count suffix) must already reflect the post-click selection,
+  // like the old render-time menuItems did.
   function contextMenuForEntry(e: Entry, ev: ContextMenuEvent): void {
     const index = entries.findIndex((entry) => entry.name === e.name);
+    const effectiveSelected = selection.selected.includes(e.name)
+      ? selection.selected
+      : [e.name];
     if (!selection.selected.includes(e.name)) {
       const next = { selected: [e.name], anchor: index < 0 ? null : index };
       setSelection(next);
       setStatus("Selected " + e.name);
     }
-    setMenu({ x: ev.nativeEvent.x, y: ev.nativeEvent.y, target: e.name });
+    const install = installTargetFor(e.name, effectiveSelected);
+    openFilesMenu(
+      ev.nativeEvent.x,
+      ev.nativeEvent.y,
+      menuItemsForTarget(e.name, install, effectiveSelected),
+      { install },
+    );
   }
 
   // Right-click on empty list space: only Paste makes sense here, and
@@ -741,7 +807,34 @@ export function Files(): React.ReactElement {
   // clipboard there is nothing to offer, so no menu opens at all.
   function contextMenuForEmptySpace(ev: ContextMenuEvent): void {
     if (pasteEntries().length === 0) return;
-    setMenu({ x: ev.nativeEvent.x, y: ev.nativeEvent.y, target: null });
+    openFilesMenu(ev.nativeEvent.x, ev.nativeEvent.y, [{ id: "paste", label: "Paste" }], {
+      install: null,
+    });
+  }
+
+  // The pick dispatch for a row menu (M6): the item id from the
+  // Genesis menu-picked event, for the install target captured at
+  // open time (null unless the menu offered Install).
+  function dispatchFilesMenuPick(item: string, install: Entry | null): void {
+    switch (item) {
+      case "cut":
+        cutOrCopy("cut");
+        break;
+      case "copy":
+        cutOrCopy("copy");
+        break;
+      case "paste":
+        paste();
+        break;
+      case "delete":
+        deleteSelected();
+        break;
+      case "install":
+        if (install) startBundleInstall(joinPath(path, install.name));
+        break;
+      default:
+        break;
+    }
   }
 
   function cutOrCopy(kind: "cut" | "copy"): void {
@@ -884,62 +977,62 @@ export function Files(): React.ReactElement {
         ? "Clipboard: " + clipboard.kind + " " + clipboard.sourceName
         : "Clipboard empty";
 
-  // The open menu's items: the toolbar's actions on the selection
-  // (Paste disabled with an empty file clipboard), Paste alone on
-  // empty space. Labels count the selection when it holds more than
-  // one item. No Open / Rename / Trash — those are later gap units.
-  const selectionCount = selection.selected.length;
-  const countSuffix = selectionCount > 1 ? " (" + selectionCount + " items)" : "";
+  // The open menu's items (M6): the toolbar's actions on the
+  // selection (Paste disabled with an empty file clipboard), Paste
+  // alone on empty space. Labels count the selection when it holds
+  // more than one item. No Open / Rename / Trash — those are later
+  // gap units. Genesis reports the pick by id — no onSelect here
+  // (the M4 wire model) — so dispatchFilesMenuPick maps the id
+  // back to the action. `selected` is the post-click selection
+  // (see contextMenuForEntry): the items are built at open time,
+  // before the setSelection re-render lands.
   // The Install item: only when the selection is exactly one .sevyn
   // file (the menu's target). A directory named *.sevyn is not a
   // bundle, and multi-selections never offer Install.
-  const installTarget =
-    menu !== null &&
-    menu.target !== null &&
-    selection.selected.length === 1 &&
-    selection.selected[0] === menu.target
-      ? (entries.find(
-          (e) => e.name === menu.target && e.type !== "d" && isSevynBundle(e.name),
-        ) ?? null)
-      : null;
-  const menuItems =
-    menu === null
-      ? []
-      : menu.target !== null
+  function installTargetFor(target: string | null, selected: string[]): Entry | null {
+    if (target === null || selected.length !== 1 || selected[0] !== target) {
+      return null;
+    }
+    return (
+      entries.find((e) => e.name === target && e.type !== "d" && isSevynBundle(e.name)) ??
+      null
+    );
+  }
+  function menuItemsForTarget(
+    target: string | null,
+    install: Entry | null,
+    selected: string[],
+  ): SevynMenuItem[] {
+    if (target === null) return [{ id: "paste", label: "Paste" }];
+    const countSuffix = selected.length > 1 ? " (" + selected.length + " items)" : "";
+    return [
+      {
+        id: "cut",
+        label: "Cut" + countSuffix,
+      },
+      {
+        id: "copy",
+        label: "Copy" + countSuffix,
+      },
+      {
+        id: "paste",
+        label: "Paste",
+        disabled: !hasClipboard,
+      },
+      {
+        id: "delete",
+        label: "Delete" + countSuffix,
+      },
+      ...(install
         ? [
             {
-              id: "cut",
-              label: "Cut" + countSuffix,
-              onSelect: () => cutOrCopy("cut"),
+              id: "install",
+              label: "Install",
             },
-            {
-              id: "copy",
-              label: "Copy" + countSuffix,
-              onSelect: () => cutOrCopy("copy"),
-            },
-            {
-              id: "paste",
-              label: "Paste",
-              disabled: !hasClipboard,
-              onSelect: paste,
-            },
-            {
-              id: "delete",
-              label: "Delete" + countSuffix,
-              onSelect: deleteSelected,
-            },
-            ...(installTarget
-              ? [
-                  {
-                    id: "install",
-                    label: "Install",
-                    onSelect: () =>
-                      startBundleInstall(joinPath(path, installTarget.name)),
-                  },
-                ]
-              : []),
           ]
-        : [{ id: "paste", label: "Paste", onSelect: paste }];
+        : []),
+    ];
+  }
 
   function toolbarButton(label: string, onPress: () => void, active: boolean) {
     return (
@@ -1514,16 +1607,11 @@ export function Files(): React.ReactElement {
           </Text>
         </View>
       ) : null}
-      {/* Context menu (gap unit 10): last child so it draws and
-          hit-tests above everything else. */}
-      {menu ? (
-        <ContextMenu
-          x={menu.x}
-          y={menu.y}
-          items={menuItems}
-          onDismiss={() => setMenu(null)}
-        />
-      ) : null}
+      {/* The context menu is Genesis-drawn (M6) — no shell popup
+          is rendered here. Right-click opens it through
+          Sevyn.openMenu (contextMenuForEntry /
+          contextMenuForEmptySpace above); the pick dispatches
+          through the pending ref. */}
       {/* .sevyn install confirm (Option B): only while a verified
           bundle awaits Install/Cancel. Alert tokens (manifest):
           360 wide, radius 12, Cancel leading / Install trailing.

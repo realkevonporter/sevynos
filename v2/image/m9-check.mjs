@@ -958,6 +958,21 @@ async function pointerClick(qmp, W, H, x, y, logPath = null) {
   await sleep(500);
 }
 
+// Absolute-pointer right-click on the usb-tablet (axes 0..32767):
+// move, press right, release. The host translates a right-button
+// press on a hit view with onContextMenu into the context-menu
+// gesture (M6: the shell calls Sevyn.openMenu); a right-click on a
+// view without onContextMenu does nothing. Sent bare — the caller
+// judges it by the effect (the MENU open log line).
+async function pointerRightClick(qmp, W, H, x, y) {
+  await moveAbs(qmp, W, H, x, y);
+  await sleep(300);
+  await qmp.input([{ type: "btn", data: { down: true, button: "right" } }]);
+  await sleep(200);
+  await qmp.input([{ type: "btn", data: { down: false, button: "right" } }]);
+  await sleep(500);
+}
+
 // Two clicks with no pointer move between them: the host's
 // double-click window is 500ms. Sent blind and judged by the
 // effect — confirming each press in turn (pressConfirmed waits up
@@ -3337,6 +3352,16 @@ async function main() {
   // proves the attempt + the anchor, not the menu).
   const menuOpen = await waitForLog(b3.logPath, /JS MENU open system/, 30000);
   check("shutdown: logo tap attempts the system menu open", !!menuOpen);
+  // Context menu (M6): right-click empty desktop space (1700, 900
+  // — clear of the top-left icon grid, the centred dock pill, and
+  // the bottom-right AI button) and prove the shell attempts the
+  // Genesis context-menu open. Same Weston caveat as the system
+  // menu above: the line proves the attempt + the anchor, not the
+  // menu — the menu itself is proven by the shell e2e test (mock
+  // openMenu + menuPick) and on the GF65.
+  await pointerRightClick(b3.qmp, 1920, 1080, 1700, 900);
+  const ctxMenuOpen = await waitForLog(b3.logPath, /JS MENU open desktop/, 30000);
+  check("shutdown: desktop right-click attempts the Genesis context menu", !!ctxMenuOpen);
   closeBoot(b3);
 
   // --- Control Center (polish surface (i)): the control icon, the

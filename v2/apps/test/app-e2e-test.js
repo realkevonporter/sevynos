@@ -1954,13 +1954,14 @@ check("files: select, copy, paste, delete via the toolbar", () => {
   );
 });
 
-// Files right-click (gap unit 10, audit #13): drive a right-button
+// Files right-click (M6: Genesis-drawn menus): drive a right-button
 // press (0x111) at a presented rect, and read the menu back from
-// the presented ops. The menu panel is the 220-wide #1F2937 rect
-// (tokens.color.dark.surface, canonical case — polish surface (a));
-// its item rows are the smallest hit rects under their labels (the
-// full-surface click-away overlay is larger, so "smallest" picks
-// the row, not the overlay).
+// the mock's recorded openMenu call — the menu itself is
+// Genesis-drawn, so no panel is presented here (the 220-wide
+// #1F2937 rect below is the negative assertion: nothing
+// shell-drawn). A pick is fired through the mock's menuPick handler
+// (as the real host would on a bridge menu-picked event), a dismiss
+// through menuDismiss.
 function rightClickRect(rect, x, y) {
   Sevyn._handlers.pointer({
     type: "button",
@@ -2014,69 +2015,27 @@ function findMenuPanel() {
     (o) => o.type === "rect" && o.color === "#1F2937" && o.w === 220,
   );
 }
-function menuPanelRect() {
-  const panel = findMenuPanel();
-  assert.ok(panel, "menu panel presented");
-  return panel;
-}
-// Item labels inside the panel, in row order.
-function menuTexts() {
-  const panel = menuPanelRect();
-  const present = Sevyn._presents[Sevyn._presents.length - 1];
-  return present.ops
-    .filter(
-      (o) =>
-        o.type === "text" &&
-        o.x >= panel.x &&
-        o.x < panel.x + panel.w &&
-        o.y >= panel.y &&
-        o.y < panel.y + panel.h,
-    )
-    .map((o) => o.text);
-}
-function tapMenuItem(label) {
-  const panel = menuPanelRect();
-  const present = Sevyn._presents[Sevyn._presents.length - 1];
-  const text = present.ops.find(
-    (o) =>
-      o.type === "text" &&
-      o.text === label &&
-      o.x >= panel.x &&
-      o.x < panel.x + panel.w &&
-      o.y >= panel.y &&
-      o.y < panel.y + panel.h,
-  );
-  assert.ok(text, `menu item ${JSON.stringify(label)} found`);
-  const cx = text.x + text.w / 2;
-  const cy = text.y + text.h / 2;
-  const rect = smallestRectAt(cx, cy);
-  Sevyn._handlers.pointer({
-    type: "button",
-    x: cx,
-    y: cy,
-    button: 1,
-    pressed: true,
-    nodeId: rect.nodeId,
-  });
-}
-function menuItemColor(label) {
-  const panel = menuPanelRect();
-  const present = Sevyn._presents[Sevyn._presents.length - 1];
-  const text = present.ops.find(
-    (o) =>
-      o.type === "text" &&
-      o.text === label &&
-      o.x >= panel.x &&
-      o.x < panel.x + panel.w &&
-      o.y >= panel.y &&
-      o.y < panel.y + panel.h,
-  );
-  assert.ok(text, `menu item ${JSON.stringify(label)} found`);
-  return text.color;
-}
+// The last Genesis menu open (the mock records every openMenu call
+// across loadAs calls — _reset does not clear them — so the checks
+// assert the last call, not a count).
+const lastOpenMenuCall = () => Sevyn._openMenuCalls[Sevyn._openMenuCalls.length - 1];
+// Fire a Genesis menu-picked / menu-dismissed event for an inline
+// context menu, as the real host would on a bridge event.
+const fireMenuPick = (item) => Sevyn._handlers.menuPick({ menu: "inline", item });
+const fireMenuDismiss = () => Sevyn._handlers.menuDismiss({ menu: "inline" });
+// A synchronous flush after a direct menuPick/menuDismiss fire:
+// those handlers are app-registered (not the renderer's own), so
+// their React work only flushes on the next tick — an Esc key event
+// goes through the renderer's own handleKey, which flushes +
+// presents synchronously. Esc is a no-op here: no app menu owns
+// keys any more (Genesis owns menu keys), and it only clears the
+// focus ring.
+const flushSync = () => {
+  Sevyn._handlers.key({ key: 1, pressed: true });
+};
 
 check(
-  "files: right-click a row selects it and opens the menu; Copy and Delete act on it",
+  "files: right-click a row selects it and opens the Genesis menu; Copy and Delete act on it",
   () => {
     const handler = (cmd) => {
       if (cmd === "sevyn files list /data")
@@ -2118,19 +2077,27 @@ check(
       !Sevyn._logs.includes("FILES listed /data/m4-files-test (1)"),
       "right-click did not navigate into the directory",
     );
+    // The menu is Genesis-drawn: the open call carries the items
+    // (Paste disabled with an empty file clipboard), and no panel
+    // is presented here.
     assert.deepEqual(
-      menuTexts(),
-      ["Cut", "Copy", "Paste", "Delete"],
+      lastOpenMenuCall(),
+      {
+        items: [
+          { id: "cut", label: "Cut" },
+          { id: "copy", label: "Copy" },
+          { id: "paste", label: "Paste", disabled: true },
+          { id: "delete", label: "Delete" },
+        ],
+        x: dir.cx,
+        y: dir.cy,
+      },
       "menu offers the toolbar's actions",
     );
-    assert.equal(
-      menuItemColor("Paste"),
-      "#6b7280",
-      "Paste dimmed with an empty file clipboard",
-    );
-    // Keyboard: Down once highlights Copy, Enter copies the directory.
-    Sevyn._handlers.key({ key: 108, pressed: true }); // Down
-    Sevyn._handlers.key({ key: 28, pressed: true }); // Enter
+    assert.equal(findMenuPanel(), undefined, "no shell-drawn panel");
+    // A pick runs the action: Copy copies the directory.
+    fireMenuPick("copy");
+    flushSync();
     assert.ok(
       Sevyn._logs.includes(
         "EXEC sevyn files clipboard set copy /data/m4-files-test m4-files-test directory",
@@ -2142,28 +2109,42 @@ check(
       texts.some((t) => t.includes("Copied m4-files-test")),
       "copy status shown",
     );
-    assert.equal(findMenuPanel(), undefined, "menu dismissed after selection");
     // Reopen: Paste is enabled now that the clipboard holds the copy,
-    // and Esc dismisses the menu.
+    // and a dismiss clears the pending dispatch.
     const dir2 = fileRowRect("m4-files-test");
     rightClickRect(dir2.rect, dir2.cx, dir2.cy);
-    assert.deepEqual(menuTexts(), ["Cut", "Copy", "Paste", "Delete"], "menu reopened");
-    assert.equal(
-      menuItemColor("Paste"),
-      "#ffffff",
-      "Paste enabled once the clipboard holds an item",
+    assert.deepEqual(
+      lastOpenMenuCall().items,
+      [
+        { id: "cut", label: "Cut" },
+        { id: "copy", label: "Copy" },
+        { id: "paste", label: "Paste", disabled: false },
+        { id: "delete", label: "Delete" },
+      ],
+      "menu reopened with Paste enabled",
     );
-    Sevyn._handlers.key({ key: 1, pressed: true }); // Esc
-    assert.equal(findMenuPanel(), undefined, "Esc dismissed the menu");
-    // Right-click the file row, click Delete in the menu.
+    fireMenuDismiss();
+    flushSync();
+    const deletesBefore = Sevyn._logs.filter((l) =>
+      l.startsWith("EXEC sevyn files delete "),
+    ).length;
+    fireMenuPick("delete");
+    flushSync();
+    assert.equal(
+      Sevyn._logs.filter((l) => l.startsWith("EXEC sevyn files delete ")).length,
+      deletesBefore,
+      "stale pick after dismiss runs nothing",
+    );
+    // Right-click the file row, pick Delete in the menu.
     const file = fileRowRect("slot-state.json");
     rightClickRect(file.rect, file.cx, file.cy);
     assert.deepEqual(
-      menuTexts(),
-      ["Cut", "Copy", "Paste", "Delete"],
+      lastOpenMenuCall().items.map((i) => i.id),
+      ["cut", "copy", "paste", "delete"],
       "menu offers the actions for the file",
     );
-    tapMenuItem("Delete");
+    fireMenuPick("delete");
+    flushSync();
     assert.ok(
       Sevyn._logs.includes("EXEC sevyn files delete /data/slot-state.json"),
       "menu Delete deletes the right-clicked file, logs=" + JSON.stringify(Sevyn._logs),
@@ -2173,7 +2154,6 @@ check(
       texts.some((t) => t.includes("Deleted slot-state.json")),
       "delete status shown",
     );
-    assert.equal(findMenuPanel(), undefined, "menu dismissed after Delete");
   },
 );
 
@@ -2200,11 +2180,12 @@ check(
       handler,
     );
     const surface = listSurfaceRect();
+    const opensBefore = Sevyn._openMenuCalls.length;
     // Below the last row, inside the list surface.
     rightClickRect(surface, surface.x + 100, surface.y + surface.h - 20);
     assert.equal(
-      findMenuPanel(),
-      undefined,
+      Sevyn._openMenuCalls.length,
+      opensBefore,
       "no menu on empty space with an empty clipboard",
     );
   },
@@ -2242,9 +2223,17 @@ check("files: right-click on empty list space offers Paste alone and pastes", ()
     handler,
   );
   const surface = listSurfaceRect();
-  rightClickRect(surface, surface.x + 100, surface.y + surface.h - 20);
-  assert.deepEqual(menuTexts(), ["Paste"], "empty-space menu offers Paste alone");
-  tapMenuItem("Paste");
+  const x = surface.x + 100;
+  const y = surface.y + surface.h - 20;
+  rightClickRect(surface, x, y);
+  assert.deepEqual(
+    lastOpenMenuCall(),
+    { items: [{ id: "paste", label: "Paste" }], x, y },
+    "empty-space menu offers Paste alone",
+  );
+  assert.equal(findMenuPanel(), undefined, "no shell-drawn panel");
+  fireMenuPick("paste");
+  flushSync();
   assert.ok(
     Sevyn._logs.includes(
       "EXEC sevyn files copy /data/m4-files-test /data/m4-files-test (1)",
@@ -2258,7 +2247,6 @@ check("files: right-click on empty list space offers Paste alone and pastes", ()
     "paste status shown",
   );
   assert.ok(texts.includes("m4-files-test (1)"), "pasted entry listed");
-  assert.equal(findMenuPanel(), undefined, "menu dismissed after Paste");
 });
 
 check("browser: tabs on mount, address-bar navigation opens a page", () => {

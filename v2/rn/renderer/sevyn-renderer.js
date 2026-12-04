@@ -40,9 +40,13 @@
 //     plain View with onContextMenu is hit-testable the same way
 //     (unit 11, audit #14: the shell desktop surface, which has no
 //     background) — without one it still emits no hit rect.
-//     The reusable menu itself lives in ./context-menu.js
-//     (ContextMenu): an anchored, clamped popup with click-away /
-//     Esc / selection dismiss and arrow-key navigation, driven by
+//     Context menus themselves are Genesis-drawn since M6: a
+//     right-click calls Sevyn.openMenu with inline items and the
+//     compositor draws the popup, picks, and dismisses it — no
+//     shell-drawn popup exists any more (the old ContextMenu
+//     component is deleted). Esc / Tab / click-away dismissal and
+//     arrow-key navigation are the compositor's (M3), except the
+//     Control Center panel, which still owns those keys through
 //     the setContextMenuKeyHandler slot below.
 //   Sevyn.onKey(ev)      ev = {key: <linux keycode>, pressed: bool,
 //                               shift: bool, ctrl: bool, alt: bool,
@@ -1676,13 +1680,14 @@ function handleTextInputKey(inst, ev) {
 
 // Context-menu key handler (gap unit 9, audit #12): at most one
 // menu is open at a time, so this is a single slot, not a listener
-// set. The open ContextMenu component (./context-menu.js) registers
-// a handler that owns Up/Down/Left/Right, Enter/Space, Tab, and
-// Escape while it is mounted; handleKey offers the event to it
-// before the TextInput / focus keys, so arrows navigate the menu
-// instead of moving the caret or the focus ring. A handler returns
-// true when it consumed the key. Unregister with null (or a
-// non-function) on dismiss/unmount.
+// set. The open Control Center panel registers a handler that owns
+// Up/Down/Left/Right, Enter/Space, Tab, and Escape while it is
+// mounted; handleKey offers the event to it before the TextInput /
+// focus keys, so arrows navigate the panel instead of moving the
+// caret or the focus ring. A handler returns true when it consumed
+// the key. Unregister with null (or a non-function) on
+// dismiss/unmount. (Genesis menus own their own keys since M6 —
+// this slot is the Control Center's only.)
 let contextMenuKeyHandler = null;
 function setContextMenuKeyHandler(fn) {
   contextMenuKeyHandler = typeof fn === "function" ? fn : null;
