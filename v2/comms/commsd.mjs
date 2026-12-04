@@ -46,11 +46,16 @@
 // (startup expiry check, sync auth-error, SEVYNID REFRESH) — there
 // is no background timer in the daemon.
 //
-// Known limit (documented in M10_PLAN.md): the crypto store is
-// in-memory (the SDK's IndexedDB store does not exist in Node), so
-// the daemon's Olm identity regenerates on every restart — the daemon
-// re-uploads keys on start and peers see a new device until it is
-// re-verified. A durable SQLite crypto store is follow-up work.
+// P7 — durable crypto store: the Rust crypto (Olm identity +
+// Megolm sessions) persists in IndexedDB, polyfilled in Node by
+// node-indexeddb on a LevelDB directory at <DATA_DIR>/indexeddb
+// (0700, same posture as account.json — no passphrase; a key on
+// the same disk would add no real security). The identity no
+// longer regenerates on restart or token refresh, so peers keep
+// seeing the same verified device. The SYNC store stays
+// in-memory (rooms/timeline rebuild from sync each start); only
+// the CRYPTO store persists. (Was: in-memory crypto store,
+// identity regenerated on every restart — fixed by P7.)
 
 import * as sdk from "matrix-js-sdk";
 import net from "node:net";
@@ -339,6 +344,11 @@ function masTokenExpired(acc) {
 let client = null;
 let account = null; // { homeserver, userId, deviceId, accessToken, ... }
 let starting = false;
+// P7: the node-indexeddb polyfill is loaded once per process (its
+// LevelDB path is fixed to <cwd>/indexeddb at module load, and a
+// second loadCache() would clobber unflushed writes). A
+// token-refresh restart reuses the loaded polyfill.
+let cryptoStoreReady = false;
 
 async function loadAccount() {
   try {
@@ -365,7 +375,43 @@ async function startMatrix(acc) {
     accessToken: acc.accessToken,
     store: new sdk.MemoryStore(),
   });
-  await c.initRustCrypto({ useIndexedDB: false });
+  // P7 — durable crypto store. The SDK's Rust crypto persists its
+  // Olm identity + Megolm sessions in IndexedDB, which does not
+  // exist in Node, so polyfill it with node-indexeddb (LevelDB at
+  // <cwd>/indexeddb, hardcoded at module load): chdir into the
+  // 0700 DATA_DIR first, then dynamically import the polyfill — a
+  // static import would run before the chdir and capture the wrong
+  // cwd — and load its cache before initRustCrypto opens the
+  // store. The chdir is safe: no relative-path usage anywhere in
+  // commsd.mjs, bridge.mjs or rcs.mjs (everything is absolute via
+  // DATA_DIR/SOCK_PATH/etc., and ESM imports resolve relative to
+  // the module file, not cwd). Writes are durable on transaction
+  // commit (proven: identical identity keys across separate
+  // processes with no explicit flush), so no flush is needed.
+  // The store is scoped per deviceId: the wasm store holds ONE
+  // identity and initFromStore throws when the stored account
+  // doesn't match the deviceId ("the account in the store doesn't
+  // match the account in the constructor"), so a fixed prefix
+  // would break logout -> re-login (the server allocates a new
+  // deviceId, and the old store would reject it). One IndexedDB
+  // database per device keeps re-login working; an old device's
+  // database is left orphaned on disk (small — the crypto store
+  // is keys + sessions only) rather than deleted mid-process.
+  if (!cryptoStoreReady) {
+    await fs.mkdir(DATA_DIR, { recursive: true, mode: 0o700 });
+    const storeDir = path.join(DATA_DIR, "indexeddb");
+    await fs.mkdir(storeDir, { recursive: true, mode: 0o700 });
+    await fs.chmod(storeDir, 0o700).catch(() => {});
+    process.chdir(DATA_DIR);
+    const { default: dbManager } = await import("node-indexeddb/dbManager");
+    await dbManager.loadCache();
+    await import("node-indexeddb/auto");
+    cryptoStoreReady = true;
+  }
+  await c.initRustCrypto({
+    useIndexedDB: true,
+    cryptoDatabasePrefix: `sevyn-comms-${acc.deviceId}`,
+  });
   c.on(sdk.RoomEvent.Timeline, (ev, room) => onTimeline(ev, room));
   // MatrixRTC membership (P5): a peer's msc3401 membership state
   // event rings us / connects us / ends the call. The client
@@ -425,6 +471,21 @@ async function stopMatrix() {
       /* already stopped */
     }
     client = null;
+  }
+}
+
+// P7 — the own device Ed25519 fingerprint (PUBLIC key, base64 —
+// the same value Element X shows under Settings → Security →
+// Devices, so Kevon can compare). Never any private key material.
+async function ownDeviceEd25519() {
+  try {
+    if (!client) return null;
+    const crypto = client.getCrypto();
+    if (!crypto) return null;
+    const keys = await crypto.getOwnDeviceKeys();
+    return keys?.ed25519 || null;
+  } catch {
+    return null;
   }
 }
 
@@ -1422,6 +1483,7 @@ async function handleLine(line) {
           userId: account?.userId || null,
           homeserver: account?.homeserver || MOCK_MATRIX || HOMESERVER,
           deviceId: account?.deviceId || null,
+          deviceEd25519: await ownDeviceEd25519(),
           authMethod: account?.authMethod || null,
           sevynIdHandle:
             account?.authMethod === "sevynid"
