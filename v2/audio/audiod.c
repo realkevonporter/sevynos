@@ -77,6 +77,10 @@
 #define MAX_LINE 8192
 #define CHUNK_FRAMES 4096
 #define MAX_SCAN_TRACKS 512
+/* How deep the scan recurses below the scan root (covers
+ * /data/Music/Artist/Album/track.mp3 and deeper, without chasing a
+ * pathological tree). */
+#define MAX_SCAN_DEPTH 8
 
 static const char *g_sock_path = DEFAULT_SOCK;
 static const char *g_device = DEFAULT_DEVICE;
@@ -737,44 +741,73 @@ static int cmp_track(const void *a, const void *b) {
   return strcmp(sa, sb);
 }
 
+/* Recursively collect audio files under `dir` into `paths` (full paths,
+ * bounded by MAX_SCAN_TRACKS). Returns 0 when `dir` opened, -1 when it
+ * did not (only the top-level caller cares — an unreadable subdirectory
+ * is skipped, never fatal). Skips dotfiles/dotdirs, symlinks (never
+ * followed — a symlinked dir could loop), and non-regular files, and
+ * stops recursing past MAX_SCAN_DEPTH. */
+static int scan_dir_recursive(const char *dir, int depth,
+                              char (*paths)[1024], size_t *count) {
+  DIR *d = opendir(dir);
+  if (d == NULL)
+    return -1;
+  struct dirent *ent;
+  while ((ent = readdir(d)) != NULL) {
+    if (ent->d_name[0] == '.')
+      continue;
+    if (*count >= MAX_SCAN_TRACKS)
+      break;
+    char full[1024];
+    snprintf(full, sizeof(full), "%s/%s", dir, ent->d_name);
+    struct stat st;
+    if (lstat(full, &st) != 0)
+      continue;
+    if (S_ISLNK(st.st_mode))
+      continue; /* never follow a symlink */
+    if (S_ISDIR(st.st_mode)) {
+      if (depth < MAX_SCAN_DEPTH)
+        scan_dir_recursive(full, depth + 1, paths, count);
+      continue;
+    }
+    if (!S_ISREG(st.st_mode))
+      continue;
+    if (!audio_decoder_is_audio_path(ent->d_name))
+      continue;
+    snprintf(paths[*count], sizeof(paths[*count]), "%s", full);
+    (*count)++;
+  }
+  closedir(d);
+  return 0;
+}
+
 static void cmd_scan(const char *dir_arg, char *out, size_t cap) {
   const char *dir = (dir_arg != NULL && dir_arg[0] != '\0') ? dir_arg : DEFAULT_SCAN_DIR;
-  DIR *d = opendir(dir);
-  if (d == NULL) {
+  /* Collect full paths first (bounded), sort, then probe — so the reply
+   * order is stable and one bad file cannot reorder the library. The
+   * scan is recursive: a track in /data/Music, /data/Desktop or any
+   * subfolder is found, not just the top level of /data. */
+  char (*paths)[1024] = calloc(MAX_SCAN_TRACKS, sizeof(*paths));
+  if (paths == NULL) {
+    fail_json(out, cap, "decode-error", "out of memory");
+    return;
+  }
+  size_t count = 0;
+  if (scan_dir_recursive(dir, 0, paths, &count) != 0) {
+    free(paths);
     char msg[256];
     snprintf(msg, sizeof(msg), "cannot list %s: %s", dir, strerror(errno));
     fail_json(out, cap, "not-found", msg);
     return;
   }
-  /* Collect names first (bounded), sort, then probe — so the reply
-   * order is stable and one bad file cannot reorder the library. */
-  char (*names)[512] = calloc(MAX_SCAN_TRACKS, sizeof(*names));
-  if (names == NULL) {
-    closedir(d);
-    fail_json(out, cap, "decode-error", "out of memory");
-    return;
-  }
-  size_t count = 0;
-  struct dirent *ent;
-  while ((ent = readdir(d)) != NULL) {
-    if (ent->d_name[0] == '.')
-      continue;
-    if (!audio_decoder_is_audio_path(ent->d_name))
-      continue;
-    if (count >= MAX_SCAN_TRACKS)
-      break;
-    snprintf(names[count], sizeof(names[count]), "%s", ent->d_name);
-    count++;
-  }
-  closedir(d);
-  qsort(names, count, sizeof(*names), cmp_track);
+  qsort(paths, count, sizeof(*paths), cmp_track);
 
   size_t used = 0;
   used += (size_t)snprintf(out + used, cap - used, "{\"ok\":true,\"tracks\":[");
   bool first = true;
   for (size_t i = 0; i < count; i++) {
-    char full[1024];
-    snprintf(full, sizeof(full), "%s/%s", dir, names[i]);
+    /* paths[i] is already a full path (the scan is recursive). */
+    const char *full = paths[i];
     struct stat st;
     if (stat(full, &st) != 0 || !S_ISREG(st.st_mode))
       continue;
@@ -782,10 +815,13 @@ static void cmd_scan(const char *dir_arg, char *out, size_t cap) {
     char err[128];
     if (audio_decoder_probe(full, &info, err, sizeof(err)) != 0)
       continue; /* undecodable file: skipped, never fails the scan */
-    /* Title from the file name; "Artist - Title" splits like the
-     * host's media scan does. Metadata tags are a follow-up. */
+    /* Title from the file name (basename only — the path stays in the
+     * track's path/id); "Artist - Title" splits like the host's media
+     * scan does. Metadata tags are a follow-up. */
+    const char *base_name = strrchr(full, '/');
+    base_name = (base_name != NULL) ? base_name + 1 : full;
     char base[512];
-    snprintf(base, sizeof(base), "%s", names[i]);
+    snprintf(base, sizeof(base), "%s", base_name);
     char *dot = strrchr(base, '.');
     if (dot != NULL)
       *dot = '\0';
@@ -815,7 +851,7 @@ static void cmd_scan(const char *dir_arg, char *out, size_t cap) {
     if (used >= cap - 256)
       break; /* reply buffer guard: truncate the list, never overflow */
   }
-  free(names);
+  free(paths);
   snprintf(out + used, cap - used, "]}\n");
 }
 
