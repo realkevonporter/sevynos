@@ -90,6 +90,94 @@ function readAccent(): string {
   return parseField(out, "accent") ?? "violet";
 }
 
+// Displays (HDMI P5): the compositor's display-status reply — the
+// arrangement mode, the extend side, and every output's geometry,
+// current mode, scale, and reported modes. Null when the
+// compositor cannot be reached (the section degrades to
+// "unavailable"). The reply is the bridge JSON, parsed here.
+type DisplayModeInfo = {
+  w: number;
+  h: number;
+  refresh: number;
+  preferred: boolean;
+};
+
+type DisplayOutputInfo = {
+  name: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  primary: boolean;
+  mode_w: number;
+  mode_h: number;
+  refresh: number;
+  scale: number;
+  modes: DisplayModeInfo[];
+};
+
+type DisplayStatus = {
+  ok: boolean;
+  mode: string;
+  side?: string;
+  outputs: DisplayOutputInfo[];
+};
+
+function readDisplayStatus(): DisplayStatus | null {
+  const raw = Sevyn.getDisplayStatus();
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as DisplayStatus;
+    if (!parsed || parsed.ok !== true || !Array.isArray(parsed.outputs)) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+// The remembered display prefs, persisted through `sevyn settings
+// get/set` (backed by /data/settings.json). displayMode is
+// "mirror" | "extend"; displaySide is "left" | "right";
+// displayOutputs is a comma-separated list of NAME=WxH pairs
+// ("SEVYN-2=1920x1080") — one pair per secondary output. The value
+// carries no quotes or spaces: write_settings writes values
+// unescaped, so a JSON object here would corrupt the file.
+function readDisplayModePref(): string {
+  const { out } = runCli("sevyn settings get displayMode");
+  return parseField(out, "displayMode") ?? "mirror";
+}
+
+function readDisplaySidePref(): string {
+  const { out } = runCli("sevyn settings get displaySide");
+  return parseField(out, "displaySide") ?? "right";
+}
+
+function readDisplayOutputsPref(): Record<string, string> {
+  const { out } = runCli("sevyn settings get displayOutputs");
+  const raw = parseField(out, "displayOutputs") ?? "";
+  const map: Record<string, string> = {};
+  if (!raw) return map;
+  for (const pair of raw.split(",")) {
+    const eq = pair.indexOf("=");
+    if (eq <= 0) continue;
+    map[pair.slice(0, eq)] = pair.slice(eq + 1);
+  }
+  return map;
+}
+
+function writeDisplayOutputsPref(map: Record<string, string>): boolean {
+  const value = Object.keys(map)
+    .sort()
+    .map((k) => k + "=" + map[k])
+    .join(",");
+  // An empty map clears the pref: the value is the quoted empty
+  // string (the CLI tokenizer keeps "" as an empty token).
+  const { code } = runCli(
+    "sevyn settings set displayOutputs " + (value === "" ? '""' : value),
+  );
+  return code === 0;
+}
+
 function readChannel(): string {
   const { out } = runCli("sevyn update status");
   return parseField(out, "channel") ?? "unknown";
@@ -370,6 +458,25 @@ export function Settings(): React.ReactElement {
   const [wallpaperMessage, setWallpaperMessage] = React.useState<string>("");
   const [accent, setAccent] = React.useState<string>(() => readAccent());
   const [accentMessage, setAccentMessage] = React.useState<string>("");
+  // Displays (HDMI P5): the live status from the compositor plus
+  // the remembered prefs. The status is read once on mount; every
+  // apply re-reads it, so the section always shows the mode in
+  // effect. The prefs are the source of truth for what the shell
+  // applies at startup (Settings owns the UI, the shell owns the
+  // apply — see Shell.tsx).
+  const [displayStatus, setDisplayStatus] = React.useState<DisplayStatus | null>(() =>
+    readDisplayStatus(),
+  );
+  const [displayModePref, setDisplayModePref] = React.useState<string>(() =>
+    readDisplayModePref(),
+  );
+  const [displaySidePref, setDisplaySidePref] = React.useState<string>(() =>
+    readDisplaySidePref(),
+  );
+  const [displayOutputsPref, setDisplayOutputsPref] = React.useState<
+    Record<string, string>
+  >(() => readDisplayOutputsPref());
+  const [displayMessage, setDisplayMessage] = React.useState<string>("");
 
   function setChannelTo(next: string): void {
     const { code } = runCli("sevyn update channel " + next);
@@ -630,6 +737,74 @@ export function Settings(): React.ReactElement {
         : "Accent is " + current + ".",
     );
     Sevyn.log("SETTINGS accent=" + current);
+  }
+
+  // Displays (HDMI P5): the arrangement + per-output mode. Each
+  // apply persists the pref first (so the shell re-applies it at
+  // startup), then drives the compositor live, then re-reads the
+  // status so the section shows the mode in effect. A live apply
+  // that fails leaves the pref written — the shell re-applies it
+  // at startup, when the display may be present.
+  function setDisplayModeTo(next: string): void {
+    const { code } = runCli("sevyn settings set displayMode " + next);
+    if (code !== 0) {
+      setDisplayMessage("Could not set the display mode.");
+      return;
+    }
+    const pref = readDisplayModePref();
+    setDisplayModePref(pref);
+    const side = readDisplaySidePref();
+    if (!Sevyn.setDisplayMode(pref, side)) {
+      setDisplayMessage("Display mode saved, but the compositor refused it.");
+    } else {
+      setDisplayMessage(
+        pref === "extend"
+          ? "Extended desktop. Drag windows across the shared edge."
+          : "Mirrored. Every display shows the same scene.",
+      );
+    }
+    setDisplayStatus(readDisplayStatus());
+    Sevyn.log("SETTINGS displayMode=" + pref);
+  }
+
+  function setDisplaySideTo(next: string): void {
+    const { code } = runCli("sevyn settings set displaySide " + next);
+    if (code !== 0) {
+      setDisplayMessage("Could not set the display side.");
+      return;
+    }
+    const pref = readDisplaySidePref();
+    setDisplaySidePref(pref);
+    const mode = readDisplayModePref();
+    if (mode === "extend" && !Sevyn.setDisplayMode(mode, pref)) {
+      setDisplayMessage("Display side saved, but the compositor refused it.");
+    } else {
+      setDisplayMessage(
+        mode === "extend"
+          ? "Second display is on the " + pref + "."
+          : "Side saved — it applies when you extend the desktop.",
+      );
+    }
+    setDisplayStatus(readDisplayStatus());
+    Sevyn.log("SETTINGS displaySide=" + pref);
+  }
+
+  function setDisplayOutputTo(outputName: string, w: number, h: number): void {
+    if (!Sevyn.setDisplayOutput(outputName, w, h)) {
+      setDisplayMessage("Could not set that mode for " + outputName + ".");
+      return;
+    }
+    const next = { ...displayOutputsPref, [outputName]: w + "x" + h };
+    if (!writeDisplayOutputsPref(next)) {
+      setDisplayMessage("Mode applied, but the preference did not save.");
+    } else {
+      setDisplayMessage(
+        outputName + " is now " + w + "x" + h + ". It is remembered for next time.",
+      );
+    }
+    setDisplayOutputsPref(readDisplayOutputsPref());
+    setDisplayStatus(readDisplayStatus());
+    Sevyn.log("SETTINGS displayOutput " + outputName + "=" + w + "x" + h);
   }
 
   async function shutdownSystem(): Promise<void> {
@@ -1005,6 +1180,89 @@ export function Settings(): React.ReactElement {
           </Text>
         ) : null}
       </Pressable>
+    );
+  }
+
+  // Displays (HDMI P5): the arrangement buttons (Mirror / Extend)
+  // and the side buttons (Left / Right) use the same dark-active
+  // pill as the wallpaper styles. The per-output mode picker is a
+  // row of "WxH" pills per reported mode; the active one is the
+  // mode in effect, and the display's preferred (native) mode is
+  // marked. The primary output is read-only — its mode is fixed
+  // at startup — and its scale is shown read-only (live per-output
+  // scale is C2/C3 work).
+  function displayPill(
+    label: string,
+    active: boolean,
+    onPress: () => void,
+  ): React.ReactElement {
+    return (
+      <Pressable
+        onPress={onPress}
+        style={{
+          minWidth: 120,
+          height: 36,
+          borderRadius: 8,
+          backgroundColor: active ? "#111827" : "#e5e7eb",
+          justifyContent: "center",
+          alignItems: "center",
+          marginRight: 12,
+          marginTop: 8,
+          paddingLeft: 12,
+          paddingRight: 12,
+        }}
+      >
+        <Text
+          style={{
+            fontSize: 15,
+            fontWeight: active ? "bold" : "normal",
+            color: active ? "#ffffff" : "#111827",
+            textAlign: "center",
+          }}
+        >
+          {label}
+        </Text>
+      </Pressable>
+    );
+  }
+
+  function displayOutputSection(output: DisplayOutputInfo): React.ReactElement {
+    const current = output.mode_w + "x" + output.mode_h;
+    const remembered = displayOutputsPref[output.name];
+    return (
+      <View key={output.name} style={{ marginTop: 16 }}>
+        <Text style={{ fontSize: 15, fontWeight: "bold", color: "#111827" }}>
+          {output.name}
+          {output.primary ? " — built-in display" : ""}
+        </Text>
+        <Text style={{ fontSize: 14, color: "#374151", marginTop: 4 }}>
+          {current} @ {output.refresh} Hz · scale {output.scale}
+          {output.primary ? " · mode is fixed" : ""}
+          {!output.primary && remembered && remembered !== current
+            ? " · remembered " + remembered + " (applies on extend)"
+            : ""}
+        </Text>
+        {!output.primary && output.modes.length > 0 ? (
+          <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
+            {output.modes.map((m) => {
+              const label = m.w + "x" + m.h + (m.preferred ? " ★" : "");
+              const active = m.w === output.mode_w && m.h === output.mode_h;
+              return (
+                <View key={m.w + "x" + m.h + "@" + m.refresh}>
+                  {displayPill(label, active, () =>
+                    setDisplayOutputTo(output.name, m.w, m.h),
+                  )}
+                </View>
+              );
+            })}
+          </View>
+        ) : null}
+        {!output.primary && output.modes.length === 0 ? (
+          <Text style={{ fontSize: 14, color: "#6b7280", marginTop: 4 }}>
+            No modes reported for this display.
+          </Text>
+        ) : null}
+      </View>
     );
   }
 
@@ -2065,6 +2323,53 @@ export function Settings(): React.ReactElement {
           {accentMessage ? (
             <Text style={{ fontSize: 14, color: "#6b7280", marginTop: 8 }}>
               {accentMessage}
+            </Text>
+          ) : null}
+          <Text
+            style={{ fontSize: 16, fontWeight: "bold", color: "#111827", marginTop: 24 }}
+          >
+            Displays
+          </Text>
+          {displayStatus === null ? (
+            <Text style={{ fontSize: 14, color: "#374151", marginTop: 8 }}>
+              Display information is unavailable — the compositor could not be reached.
+            </Text>
+          ) : (
+            <View>
+              <Text style={{ fontSize: 14, color: "#374151", marginTop: 8 }}>
+                {displayStatus.mode === "extend"
+                  ? "Extended desktop — windows live across the displays."
+                  : "Mirrored — every display shows the same scene."}
+              </Text>
+              <View style={{ flexDirection: "row", marginTop: 12 }}>
+                {displayPill("Mirror", displayModePref === "mirror", () =>
+                  setDisplayModeTo("mirror"),
+                )}
+                {displayPill("Extend", displayModePref === "extend", () =>
+                  setDisplayModeTo("extend"),
+                )}
+              </View>
+              {displayModePref === "extend" ? (
+                <View>
+                  <Text style={{ fontSize: 14, color: "#374151", marginTop: 12 }}>
+                    Second display goes on the:
+                  </Text>
+                  <View style={{ flexDirection: "row" }}>
+                    {displayPill("Left", displaySidePref === "left", () =>
+                      setDisplaySideTo("left"),
+                    )}
+                    {displayPill("Right", displaySidePref === "right", () =>
+                      setDisplaySideTo("right"),
+                    )}
+                  </View>
+                </View>
+              ) : null}
+              {displayStatus.outputs.map((o) => displayOutputSection(o))}
+            </View>
+          )}
+          {displayMessage ? (
+            <Text style={{ fontSize: 14, color: "#6b7280", marginTop: 8 }}>
+              {displayMessage}
             </Text>
           ) : null}
         </View>

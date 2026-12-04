@@ -119,6 +119,25 @@ class CompositorBridge {
                       std::string& error);
   bool menuClose(const std::string& session, std::string& error);
 
+  // Displays (P5, Genesis `display.rs`): the mode the compositor
+  // is in, the extend side, and the per-output mode list. The
+  // status op is the only one that needs its reply line (the
+  // outputs + modes are in it), so it returns the reply JSON
+  // itself; the mode/output ops keep the true/false + `error`
+  // contract ("compositor unavailable" / "compositor timeout" /
+  // the compositor's own error: "malformed request", "unknown
+  // output", "primary output mode is fixed", "no mode at that
+  // size"). `mode` is "mirror" / "extend"; `side` is "left" /
+  // "right" (extend only, defaults to "right"). The mode/output
+  // ops only arm the change — the compositor applies it on its
+  // next round (extend applies it; mirror remembers it for
+  // extend).
+  bool displayStatus(std::string& statusJson, std::string& error);
+  bool displayMode(const std::string& mode, const std::string& side,
+                   std::string& error);
+  bool displayOutput(const std::string& output, int w, int h,
+                     std::string& error);
+
   // Close the connection and stop the reader thread. Idempotent.
   void stop();
 
@@ -141,6 +160,12 @@ class CompositorBridge {
   // `error` filled. The caller holds no lock.
   bool sendOp(const std::string& op, const std::string& json,
               std::string& error);
+  // Same as `sendOp`, but also returns the reply line itself in
+  // `reply` (empty on connect/timeout/write failure). The display
+  // status op needs the line — the outputs + modes are in it, not
+  // in the ok/error shape `sendOp` reduces to.
+  bool sendOpReply(const std::string& op, const std::string& json,
+                   std::string& reply, std::string& error);
   // Reader thread: split the stream into lines; replies go to the
   // inbox (waking sendOp), events go to the event handler.
   void readLoop();

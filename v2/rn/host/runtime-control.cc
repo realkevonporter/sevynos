@@ -285,6 +285,29 @@ bool RuntimeControlServer::menuClose(std::string& error) {
   return bridge_->menuClose(sessionId_, error);
 }
 
+// Displays (P5, design §6.1): one bridge op each. Called from the
+// JS thread (Sevyn.getDisplayStatus / setDisplayMode /
+// setDisplayOutput); the bridge mutex serialises them with the
+// accept thread's embed ops and the menu ops.
+bool RuntimeControlServer::displayStatus(std::string& statusJson,
+                                         std::string& error) {
+  std::lock_guard<std::recursive_mutex> bridgeLk(bridgeMutex_);
+  return bridge_->displayStatus(statusJson, error);
+}
+
+bool RuntimeControlServer::displayMode(const std::string& mode,
+                                       const std::string& side,
+                                       std::string& error) {
+  std::lock_guard<std::recursive_mutex> bridgeLk(bridgeMutex_);
+  return bridge_->displayMode(mode, side, error);
+}
+
+bool RuntimeControlServer::displayOutput(const std::string& output, int w,
+                                         int h, std::string& error) {
+  std::lock_guard<std::recursive_mutex> bridgeLk(bridgeMutex_);
+  return bridge_->displayOutput(output, w, h, error);
+}
+
 std::string RuntimeControlServer::handleLine(const std::string& line) {
   std::vector<std::string> parts = split(line);
   if (parts.empty())

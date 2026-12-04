@@ -564,6 +564,75 @@ const Sevyn = {
   onFocusChanged(fn) {
     handlers.focusChanged = fn;
   },
+  // Displays (HDMI P5): the compositor's display-status reply,
+  // as JSON, plus the mode/output setters. The mock holds a
+  // mutable status (tests rewrite _displayStatus to model a
+  // second display, then re-render) and records the setter calls
+  // so tests assert the UI drives the host with the right args.
+  // The setters validate like the real host (mirror/extend, a
+  // real secondary output) and apply to the stored status, so a
+  // tap is visible in the next read.
+  _displayStatus: {
+    v: 1,
+    ok: true,
+    op: "display-status",
+    mode: "mirror",
+    side: "right",
+    outputs: [
+      {
+        name: "SEVYN-1",
+        x: 0,
+        y: 0,
+        w: 1920,
+        h: 1080,
+        primary: true,
+        mode_w: 1920,
+        mode_h: 1080,
+        refresh: 60,
+        scale: 1,
+        modes: [{ w: 1920, h: 1080, refresh: 60, preferred: true }],
+      },
+      {
+        name: "SEVYN-2",
+        x: 1920,
+        y: 0,
+        w: 1920,
+        h: 1080,
+        primary: false,
+        mode_w: 1920,
+        mode_h: 1080,
+        refresh: 60,
+        scale: 1,
+        modes: [
+          { w: 1920, h: 1080, refresh: 60, preferred: true },
+          { w: 1280, h: 720, refresh: 60, preferred: false },
+        ],
+      },
+    ],
+  },
+  _setDisplayModeCalls: [],
+  _setDisplayOutputCalls: [],
+  getDisplayStatus() {
+    return JSON.stringify(Sevyn._displayStatus);
+  },
+  setDisplayMode(mode, side) {
+    if (mode !== "mirror" && mode !== "extend") return false;
+    if (side !== "left" && side !== "right") return false;
+    Sevyn._setDisplayModeCalls.push([mode, side]);
+    Sevyn._displayStatus.mode = mode;
+    Sevyn._displayStatus.side = side;
+    return true;
+  },
+  setDisplayOutput(output, w, h) {
+    if (!output || w <= 0 || h <= 0) return false;
+    const found = Sevyn._displayStatus.outputs.find((o) => o.name === output);
+    if (!found || found.primary) return false;
+    if (!found.modes.some((m) => m.w === w && m.h === h)) return false;
+    Sevyn._setDisplayOutputCalls.push([output, w, h]);
+    found.mode_w = w;
+    found.mode_h = h;
+    return true;
+  },
   // Window state (polish surface (b)): the host reports the window
   // state triple (state + fullscreen + active) via onWindowState.
   // The mock stores the handler so tests can fire events; windowState

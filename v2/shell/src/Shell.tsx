@@ -221,6 +221,46 @@ export function Shell(): React.ReactElement {
     });
     return unsub;
   }, []);
+  // Boot display apply (HDMI P5): the remembered display prefs
+  // are the source of truth for the arrangement — apply them once
+  // at startup so a re-plugged display comes back in the mode and
+  // position the user picked. The compositor may not be up at the
+  // first mount, so a failed apply retries on the next status
+  // push (the same shape as the boot volume sync above). A failure
+  // is logged, never hidden — the Settings → Displays section
+  // re-applies on the next tap.
+  const displayAppliedRef = React.useRef(false);
+  React.useEffect(() => {
+    const apply = (): boolean => {
+      if (displayAppliedRef.current) return true;
+      const mode = readSetting("displayMode") ?? "mirror";
+      const side = readSetting("displaySide") ?? "right";
+      if (!Sevyn.setDisplayMode(mode, side)) return false;
+      displayAppliedRef.current = true;
+      const outputs = readSetting("displayOutputs") ?? "";
+      if (outputs) {
+        for (const pair of outputs.split(",")) {
+          const eq = pair.indexOf("=");
+          if (eq <= 0) continue;
+          const x = pair.indexOf("x", eq + 1);
+          if (x < 0) continue;
+          const w = parseInt(pair.slice(eq + 1, x), 10);
+          const h = parseInt(pair.slice(x + 1), 10);
+          if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) {
+            if (!Sevyn.setDisplayOutput(pair.slice(0, eq), w, h)) {
+              Sevyn.log("shell: boot display apply " + pair.slice(0, eq) + " failed");
+            }
+          }
+        }
+      }
+      return true;
+    };
+    if (apply()) return;
+    const unsub = subscribeStatus(() => {
+      if (apply()) unsub();
+    });
+    return unsub;
+  }, []);
   const snap = React.useSyncExternalStore(subscribeApps, getAppsSnapshot);
   // appd's list is the source of truth; the built-in 12 are the
   // fallback when it is empty (appd down at first mount).

@@ -125,6 +125,18 @@ class RuntimeControlServer {
                       std::string& error);
   bool menuClose(std::string& error);
 
+  // Displays (P5, design §6.1): the bridge display ops. The
+  // status op returns the reply JSON itself (mode + outputs +
+  // modes); the mode/output ops keep the true/false + `error`
+  // contract. Serialised with the embed + menu ops through
+  // bridgeMutex_ (the bridge client has a single-slot reply
+  // waiter, and display ops arrive on the JS thread).
+  bool displayStatus(std::string& statusJson, std::string& error);
+  bool displayMode(const std::string& mode, const std::string& side,
+                   std::string& error);
+  bool displayOutput(const std::string& output, int w, int h,
+                     std::string& error);
+
   // The current adopted state as one status line ("embedded: yes
   // <x>,<y>,<w>x<h>" / "embedded: no"). Thread-safe.
   std::string embeddedStatus();
