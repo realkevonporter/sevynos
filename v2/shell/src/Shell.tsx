@@ -56,6 +56,7 @@ import {
   getAppsSnapshot,
   subscribeStatus,
   getStatusSnapshot,
+  getSurfaceSizeSnapshot,
 } from "../../rn/renderer/sevyn-renderer";
 import { SevynAudio } from "../../rn/renderer/sevyn-audio";
 import { tokens } from "../../rn/renderer/tokens";
@@ -66,6 +67,24 @@ import {
   dismissContextMenu,
   INLINE_MENU_ID,
 } from "./context-menu";
+import {
+  openWifiMenu,
+  dispatchWifiMenuPick,
+  dismissWifiMenu,
+  buildWifiMenuItems,
+  parseWifiScan,
+  parseWifiSaved,
+  parseWifiStatus,
+  wifiMenuAnchor,
+  execResult,
+  q,
+  WIFI_TOGGLE_ITEM,
+  WIFI_DISCONNECT_ITEM,
+  WIFI_SETTINGS_ITEM,
+  WIFI_NETWORK_PREFIX,
+  type WifiMenuNetwork,
+} from "./wifi-menu";
+import { WifiPasswordDialog } from "./WifiPasswordDialog";
 
 // One `sevyn settings get` field: the CLI prints `key=value` (the
 // same shape `sevyn update status` prints, read with parseField in
@@ -128,6 +147,21 @@ export function Shell(): React.ReactElement {
   // pending slot (Shell routes the pick there, below) — this flag
   // is only the drag gate.
   const [contextMenuOpen, setContextMenuOpen] = React.useState(false);
+  // WiFi dropdown (wifi-menu.ts): the top-bar WiFi icon opens a
+  // Genesis inline menu from a live scan. `wifiBusy` is the scan
+  // in progress (the tray label reads "Scanning…" while it runs);
+  // `wifiPasswordSsid` opens the password dialog for a secured
+  // network with no stored password ("" = closed). The menu's
+  // data lives in a ref — the pick handler reads it, and a pick
+  // arrives after the render that opened the menu.
+  const [wifiBusy, setWifiBusy] = React.useState(false);
+  const [wifiPasswordSsid, setWifiPasswordSsid] = React.useState("");
+  const [wifiConnecting, setWifiConnecting] = React.useState(false);
+  const [wifiMessage, setWifiMessage] = React.useState("");
+  const wifiMenuData = React.useRef<{
+    networks: WifiMenuNetwork[];
+    radioOn: boolean;
+  }>({ networks: [], radioOn: true });
   // Dock order (gap unit 17): a re-render trigger only — bumping
   // this after a reorder re-reads the order file immediately (the
   // shell otherwise re-renders on app events).
@@ -464,10 +498,16 @@ export function Shell(): React.ReactElement {
       // Inline picks (M6): a Genesis context menu — dock or
       // desktop — routes through the context-menu module's pending
       // slot. A pick with nothing pending is stale (Genesis
-      // dismissed first) and is ignored.
+      // dismissed first) and is ignored. The WiFi dropdown is the
+      // second inline menu (wifi-menu.ts): its dispatch is tried
+      // after the context menu's — only one inline menu can be
+      // open at a time (Genesis grabs input), so the two slots are
+      // never both populated.
       if (ev.menu === INLINE_MENU_ID) {
         if (dispatchContextMenuPick(ev.item)) {
           Sevyn.log("MENU pick inline " + ev.item);
+        } else if (dispatchWifiMenuPick(ev.item)) {
+          Sevyn.log("MENU pick wifi " + ev.item);
         }
         return;
       }
@@ -508,10 +548,12 @@ export function Shell(): React.ReactElement {
     });
     // A Genesis context menu dismissed without a pick
     // (click-away, Esc, Tab): clear the pending dispatch so a
-    // later pick cannot run a dead menu's action.
+    // later pick cannot run a dead menu's action. The WiFi
+    // dropdown's slot clears the same way.
     Sevyn.onMenuDismiss((ev) => {
       if (ev.menu !== INLINE_MENU_ID) return;
       dismissContextMenu();
+      dismissWifiMenu();
     });
     if (menuBarState.current !== "ok") {
       const ok = Sevyn.setMenuBar([SYSTEM_MENU]);
@@ -522,6 +564,96 @@ export function Shell(): React.ReactElement {
       }
     }
   });
+
+  // WiFi dropdown (wifi-menu.ts): the tray icon opens a Genesis
+  // inline menu from a live scan. The scan takes ~4 s; the tray
+  // label reads "Scanning…" while it runs (wifiBusy). The three
+  // reads run in parallel — the scan is the slow one.
+  async function openWifiDropdown(): Promise<void> {
+    if (wifiBusy) return;
+    dismissContextMenu();
+    dismissWifiMenu();
+    Sevyn.closeMenu();
+    setControlCenter(false);
+    setWifiBusy(true);
+    const [scanRaw, savedRaw, statusRaw] = await Promise.all([
+      Sevyn.execAsync("sevyn net wifi scan"),
+      Sevyn.execAsync("sevyn net wifi saved"),
+      Sevyn.execAsync("sevyn net wifi status"),
+    ]);
+    setWifiBusy(false);
+    const scan = execResult(scanRaw);
+    const networks = parseWifiScan(scanRaw);
+    const saved = parseWifiSaved(savedRaw);
+    const status = parseWifiStatus(statusRaw);
+    // The saved marks go on the networks the pick handler reads —
+    // a saved secured network connects on its stored credentials,
+    // an unsaved one opens the password dialog.
+    const marked = networks.map((n) => ({
+      ...n,
+      saved: saved.indexOf(n.ssid) >= 0,
+    }));
+    wifiMenuData.current = { networks: marked, radioOn: status.radioOn };
+    const items = buildWifiMenuItems(
+      marked,
+      saved,
+      status.currentSsid,
+      status.radioOn,
+      scan.code === 0,
+    );
+    const anchor = wifiMenuAnchor(getSurfaceSizeSnapshot().width);
+    openWifiMenu(anchor.x, anchor.y, items, handleWifiPick, () => {});
+  }
+
+  // A WiFi menu pick: toggle, disconnect, a network row, Settings.
+  // A secured network with no stored password opens the password
+  // dialog instead of connecting; a known network reconnects on
+  // its stored credentials (the CLI's stored-password path).
+  function handleWifiPick(item: string): void {
+    if (item === WIFI_TOGGLE_ITEM) {
+      const on = wifiMenuData.current.radioOn;
+      void Sevyn.execAsync("sevyn net wifi " + (on ? "off" : "on"));
+      return;
+    }
+    if (item === WIFI_DISCONNECT_ITEM) {
+      void Sevyn.execAsync("sevyn net wifi disconnect");
+      return;
+    }
+    if (item === WIFI_SETTINGS_ITEM) {
+      onLaunch("settings");
+      return;
+    }
+    if (item.startsWith(WIFI_NETWORK_PREFIX)) {
+      const ssid = item.slice(WIFI_NETWORK_PREFIX.length);
+      const net = wifiMenuData.current.networks.find((n) => n.ssid === ssid);
+      if (net && net.secured && !net.saved) {
+        setWifiMessage("");
+        setWifiPasswordSsid(ssid);
+        return;
+      }
+      void connectWifiFromMenu(ssid, "");
+    }
+  }
+
+  // Connect from the dropdown / password dialog. The password is
+  // only sent when the user typed one; a known network connects
+  // with no argument (stored credentials). Failures show the CLI's
+  // specific error (first line) in the dialog.
+  async function connectWifiFromMenu(ssid: string, password: string): Promise<void> {
+    if (wifiConnecting) return;
+    setWifiConnecting(true);
+    setWifiMessage("");
+    const cmd = "sevyn net wifi connect " + q(ssid) + (password ? " " + q(password) : "");
+    const { code, out } = execResult(await Sevyn.execAsync(cmd));
+    setWifiConnecting(false);
+    if (code !== 0) {
+      setWifiMessage(out.trim().split("\n")[0] || "Could not connect.");
+      return;
+    }
+    setWifiPasswordSsid("");
+    setWifiMessage("");
+    Sevyn.log("WIFI connected " + ssid);
+  }
 
   return (
     <View
@@ -611,6 +743,8 @@ export function Shell(): React.ReactElement {
               <View style={{ flex: 1 }} />
               <StatusTray
                 mode={mode}
+                onWifiPress={() => void openWifiDropdown()}
+                wifiBusy={wifiBusy}
                 onControlCenterPress={() => {
                   // The icon toggles the panel (manifest §4a: tapping
                   // the icon again dismisses it). Opening closes any
@@ -734,6 +868,20 @@ export function Shell(): React.ReactElement {
                 setForceQuit(false);
               }}
               onClose={() => setForceQuit(false)}
+            />
+          ) : null}
+          {wifiPasswordSsid ? (
+            <WifiPasswordDialog
+              ssid={wifiPasswordSsid}
+              connecting={wifiConnecting}
+              message={wifiMessage}
+              onConnect={(password) =>
+                void connectWifiFromMenu(wifiPasswordSsid, password)
+              }
+              onClose={() => {
+                setWifiPasswordSsid("");
+                setWifiMessage("");
+              }}
             />
           ) : null}
         </React.Fragment>

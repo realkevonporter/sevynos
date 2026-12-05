@@ -142,6 +142,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -392,10 +393,16 @@ static void print_usage(FILE *f)
             "  sevyn net wifi status       association state, SSID,\n"
             "                              address\n"
             "  sevyn net wifi connect <ssid> [password]\n"
-            "                              join a network (WPA2 PSK or\n"
-            "                              open); saves it for later\n"
+            "                              join a network (WPA2 PSK, WPA3\n"
+            "                              SAE, transitional, or open);\n"
+            "                              saves it for later; a saved\n"
+            "                              network reconnects on its\n"
+            "                              stored password when no\n"
+            "                              password is given\n"
             "  sevyn net wifi disconnect   drop the association\n"
             "  sevyn net wifi forget <ssid> remove a saved network\n"
+            "  sevyn net wifi saved        list saved networks\n"
+            "  sevyn net wifi on|off       turn the radio on or off\n"
             "  sevyn tailscale up --login-server <url>\n"
             "                              join a tailnet (--authkey <key> or\n"
             "                              --file <path> first; --confirm; the\n"
@@ -9233,6 +9240,28 @@ static int cmd_net_announce(void)
 #define WIFI_CTRL_DIR "/run/wpa_supplicant"
 #define WIFI_SCAN_MAX 32
 
+/* WiFi paths, with test-hook env overrides (the SEVYN_SYS_CLASS_NET
+ * pattern from first_up_iface): unset in the image, where the
+ * defaults below apply. The harness drives the real `sevyn net wifi`
+ * verbs against a mock wpa_cli in a user namespace by pointing these
+ * at a fake tree — see v2/update/test-wifi.mjs. */
+static const char *wifi_conf_path(void)
+{
+    return env_or("SEVYN_WIFI_CONF", WIFI_CONF_PATH);
+}
+static const char *wifi_ctrl_dir(void)
+{
+    return env_or("SEVYN_WIFI_CTRL_DIR", WIFI_CTRL_DIR);
+}
+static const char *wpa_cli_path(void)
+{
+    return env_or("SEVYN_WPA_CLI", "/usr/sbin/wpa_cli");
+}
+static const char *wpa_supplicant_path(void)
+{
+    return env_or("SEVYN_WPA_SUPPLICANT", "/usr/sbin/wpa_supplicant");
+}
+
 /* Run argv (NULL-terminated, no shell) and capture stdout. Returns
  * the exit code, or -1 when the spawn failed; *out gets a malloc'd
  * NUL-terminated stdout ("" when nothing was printed). Capped at
@@ -9344,7 +9373,7 @@ static int run_capture_quiet(char *const argv[], char **out)
 /* First wireless interface (wlan* / wlp*) in /sys/class/net, or 0. */
 static int wifi_iface(char *name, size_t cap)
 {
-    DIR *d = opendir("/sys/class/net");
+    DIR *d = opendir(env_or("SEVYN_SYS_CLASS_NET", "/sys/class/net"));
     if (!d)
         return 0;
     struct dirent *e;
@@ -9386,13 +9415,14 @@ static void wifi_escape(const char *in, char *out, size_t cap)
  * creates its socket at /run/wpa_supplicant (ctrl_interface in
  * /data/wifi/wpa_supplicant.conf) and /var/run does not exist in
  * the image, so every wpa_cli call failed to connect (ENOENT) even
- * though the daemon was healthy. Point at the real socket. */
+ * though the daemon was healthy. Point at the real socket.
+ * Paths come from the env overrides above (test hooks). */
 static int wpa_cli(const char *iface, char **out, const char **args)
 {
     char *argv[11];
-    argv[0] = "/usr/sbin/wpa_cli";
+    argv[0] = (char *)wpa_cli_path();
     argv[1] = "-p";
-    argv[2] = WIFI_CTRL_DIR;
+    argv[2] = (char *)wifi_ctrl_dir();
     argv[3] = "-i";
     argv[4] = (char *)iface;
     int n = 5;
@@ -9400,6 +9430,32 @@ static int wpa_cli(const char *iface, char **out, const char **args)
         argv[n++] = (char *)args[i];
     argv[n] = NULL;
     return run_capture(argv, out);
+}
+
+/* `wpa_cli` for a mutating command (set_network, enable_network,
+ * select_network, save_config, remove_network, disconnect, scan,
+ * terminate): success is exit 0 AND a reply starting with "OK".
+ *
+ * wpa_cli's exit code alone cannot be trusted — wpa_supplicant 2.10
+ * returns 0 whenever the ctrl request succeeds, even when the
+ * supplicant replies FAIL (the FAIL -> -1 mapping lives only in the
+ * specialized STA/P2P/BSS helpers, not the generic command path that
+ * set_network etc. use). Checking only the exit code let a failed
+ * set_network pass silently and the connect flow report only the
+ * generic "association timed out" 30 s later. Returns 0 on OK, 1
+ * otherwise, and prints "<what>: <reply>" on failure so the UI can
+ * show which step failed. */
+static int wpa_cli_ok(const char *iface, const char *what,
+                      const char **args)
+{
+    char *out = NULL;
+    int rc = wpa_cli(iface, &out, args);
+    int ok = rc == 0 && out && strncmp(out, "OK", 2) == 0;
+    if (!ok)
+        fprintf(stderr, "error: %s failed: %s\n", what,
+                out && out[0] ? out : "no reply");
+    free(out);
+    return ok ? 0 : 1;
 }
 
 /* Make sure wpa_supplicant is running for this interface: write the
@@ -9415,23 +9471,33 @@ static int wifi_ensure_supplicant(const char *iface)
     }
     free(out);
     out = NULL;
-    mkdir("/data/wifi", 0755);
-    mkdir(WIFI_CTRL_DIR, 0755);
-    FILE *f = fopen(WIFI_CONF_PATH, "a");
+    /* mkdir the config's parent (the default /data/wifi; the test
+     * hook points the conf at a fake tree, whose parent is made the
+     * same way) and the ctrl dir. */
+    char conf_parent[512];
+    snprintf(conf_parent, sizeof(conf_parent), "%s", wifi_conf_path());
+    char *slash = strrchr(conf_parent, '/');
+    if (slash)
+        *slash = '\0';
+    if (conf_parent[0])
+        mkdir(conf_parent, 0755);
+    mkdir(wifi_ctrl_dir(), 0755);
+    FILE *f = fopen(wifi_conf_path(), "a");
     if (f) {
         /* A fresh file gets the two lines the daemon needs; an
          * existing file (with saved networks) is left alone. */
         fseek(f, 0, SEEK_END);
         if (ftell(f) == 0)
             fprintf(f, "ctrl_interface=%s\nupdate_config=1\n",
-                    WIFI_CTRL_DIR);
+                    wifi_ctrl_dir());
         fclose(f);
-        chmod(WIFI_CONF_PATH, 0600);
+        chmod(wifi_conf_path(), 0600);
     }
     /* GF65 wifi fix: absolute path (see wpa_cli above) — init's
      * PATH has no /usr/sbin. */
-    char *sargv[] = {"/usr/sbin/wpa_supplicant", "-B", "-i", (char *)iface,
-                     "-c", WIFI_CONF_PATH, "-Dnl80211", NULL};
+    char *sargv[] = {(char *)wpa_supplicant_path(), "-B", "-i",
+                     (char *)iface, "-c", (char *)wifi_conf_path(),
+                     "-Dnl80211", NULL};
     char *discard = NULL;
     if (run_capture(sargv, &discard) != 0) {
         free(discard);
@@ -9458,13 +9524,176 @@ struct wifi_hit {
     char ssid[64];
     int signal;
     int secured;
+    char akm[16];
 };
+
+/* The AKM a scan's flags string implies: "wpa2" (WPA/WPA2-PSK),
+ * "wpa3" (SAE only), "transitional" (PSK + SAE), "wep", "open".
+ * The flags are the supplicant's scan_results field, e.g.
+ * "[WPA2-PSK-CCMP][ESS]", "[RSN-SAE-CCMP][ESS]",
+ * "[WPA2-PSK-CCMP][WPA3-SAE-CCMP][ESS]". */
+static void wifi_flags_akm(const char *flags, char *akm, size_t cap)
+{
+    /* PSK is the marker — not "WPA"/"RSN" (the RSN family string
+     * also appears in RSN-SAE-CCMP, which is WPA3-only, not PSK). */
+    int psk = strstr(flags, "PSK") != NULL;
+    int sae = strstr(flags, "SAE") != NULL;
+    const char *v;
+    if (sae && psk)
+        v = "transitional";
+    else if (sae)
+        v = "wpa3";
+    else if (psk)
+        v = "wpa2";
+    else if (strstr(flags, "WEP") != NULL)
+        v = "wep";
+    else
+        v = "open";
+    snprintf(akm, cap, "%s", v);
+}
+
+/* The AKM for one SSID, from a fresh scan (the connect path's
+ * authority — it does not trust the UI's possibly-stale scan).
+ * Returns 1 and fills akm when the SSID is in range, 0 otherwise. */
+static int wifi_scan_akm(const char *iface, const char *ssid, char *akm,
+                         size_t cap)
+{
+    char *out = NULL;
+    if (wpa_cli(iface, &out, (const char *[]){"scan", NULL}) != 0) {
+        free(out);
+        return 0;
+    }
+    free(out);
+    out = NULL;
+    sleep(3);
+    if (wpa_cli(iface, &out, (const char *[]){"scan_results", NULL}) != 0) {
+        free(out);
+        return 0;
+    }
+    int found = 0;
+    char *save = NULL;
+    char *line = strtok_r(out, "\n", &save);
+    while (line) {
+        if (strncmp(line, "bssid", 5) != 0) {
+            char *f1 = strchr(line, '\t');
+            char *f2 = f1 ? strchr(f1 + 1, '\t') : NULL;
+            char *f3 = f2 ? strchr(f2 + 1, '\t') : NULL;
+            char *f4 = f3 ? strchr(f3 + 1, '\t') : NULL;
+            if (f1 && f2 && f3 && f4 && f4[1] &&
+                strlen(f4 + 1) == strlen(ssid) &&
+                strncmp(f4 + 1, ssid, strlen(ssid)) == 0) {
+                char flags[256];
+                size_t flen = (size_t)(f4 - (f3 + 1));
+                if (flen >= sizeof(flags))
+                    flen = sizeof(flags) - 1;
+                memcpy(flags, f3 + 1, flen);
+                flags[flen] = '\0';
+                wifi_flags_akm(flags, akm, cap);
+                found = 1;
+                break;
+            }
+        }
+        line = strtok_r(NULL, "\n", &save);
+    }
+    free(out);
+    return found;
+}
+
+/* The interface's IFF_UP flag, via ioctl. Returns 1 when up, 0 when
+ * down, -1 on error (no such interface). The radio toggle (on/off)
+ * is the flag: off = supplicant terminated + iface down; on = iface
+ * up + supplicant ensured. The flag lives in the kernel, so no
+ * marker file is needed and a reboot starts with the iface up. */
+static int wifi_iface_up(const char *iface)
+{
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0)
+        return -1;
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
+    snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", iface);
+    int rc = ioctl(fd, SIOCGIFFLAGS, &ifr);
+    close(fd);
+    if (rc != 0)
+        return -1;
+    return (ifr.ifr_flags & IFF_UP) != 0;
+}
+
+static int wifi_iface_set_up(const char *iface, int up)
+{
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0)
+        return -1;
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
+    snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", iface);
+    if (ioctl(fd, SIOCGIFFLAGS, &ifr) != 0) {
+        close(fd);
+        return -1;
+    }
+    if (up)
+        ifr.ifr_flags |= IFF_UP;
+    else
+        ifr.ifr_flags &= (short)~IFF_UP;
+    int rc = ioctl(fd, SIOCSIFFLAGS, &ifr);
+    close(fd);
+    return rc;
+}
+
+/* The saved network id for an SSID, from `list_networks` output.
+ * The supplicant prints normal SSIDs BARE ("<id>\t<ssid>\t<bssid>\t
+ * <flags>") — printf_encode escapes " / \ / control chars inline
+ * and never adds surrounding quotes — so the matcher compares the
+ * bare SSID, with an escaped-form fallback for SSIDs containing "
+ * or \. The old forget matcher required a leading quote and could
+ * never match a normal SSID. Returns 1 and fills id when found. */
+static int wifi_find_network_id(const char *iface, const char *ssid,
+                                char *id, size_t cap)
+{
+    char *out = NULL;
+    if (wpa_cli(iface, &out, (const char *[]){"list_networks", NULL}) != 0) {
+        free(out);
+        return 0;
+    }
+    char esc[128];
+    wifi_escape(ssid, esc, sizeof(esc));
+    int found = 0;
+    char *save = NULL;
+    char *line = strtok_r(out, "\n", &save);
+    while (line) {
+        char *tab = strchr(line, '\t');
+        if (tab) {
+            char *end = strchr(tab + 1, '\t');
+            size_t slen = end ? (size_t)(end - (tab + 1))
+                              : strlen(tab + 1);
+            if ((slen == strlen(ssid) &&
+                 strncmp(tab + 1, ssid, slen) == 0) ||
+                (slen == strlen(esc) &&
+                 strncmp(tab + 1, esc, slen) == 0)) {
+                size_t idlen = (size_t)(tab - line);
+                if (idlen < cap) {
+                    memcpy(id, line, idlen);
+                    id[idlen] = '\0';
+                    found = 1;
+                }
+                break;
+            }
+        }
+        line = strtok_r(NULL, "\n", &save);
+    }
+    free(out);
+    return found;
+}
 
 static int cmd_net_wifi_scan(void)
 {
     char iface[IFNAMSIZ] = "";
     if (!wifi_iface(iface, sizeof(iface))) {
         printf("wifi: unavailable (no wireless interface)\n");
+        return 1;
+    }
+    if (wifi_iface_up(iface) == 0) {
+        fprintf(stderr, "error: wifi is off — run `sevyn net wifi on` first\n");
         return 1;
     }
     if (wifi_ensure_supplicant(iface) != 0)
@@ -9499,7 +9728,9 @@ static int cmd_net_wifi_scan(void)
                 snprintf(h->ssid, sizeof(h->ssid), "%s", f4 + 1);
                 h->signal = atoi(f2 + 1);
                 /* [WPA2-PSK-CCMP] / [WPA-PSK-...] / [RSN-...] mean
-                 * secured; bare [ESS] is an open network. */
+                 * secured; bare [ESS] is an open network. WEP is
+                 * secured too (it has a key) — it just isn't a
+                 * PSK/SAE network, and connect refuses it by name. */
                 char flags[256];
                 size_t flen = (size_t)(f4 - (f3 + 1));
                 if (flen >= sizeof(flags))
@@ -9507,7 +9738,9 @@ static int cmd_net_wifi_scan(void)
                 memcpy(flags, f3 + 1, flen);
                 flags[flen] = '\0';
                 h->secured = strstr(flags, "WPA") != NULL ||
-                             strstr(flags, "RSN") != NULL;
+                             strstr(flags, "RSN") != NULL ||
+                             strstr(flags, "WEP") != NULL;
+                wifi_flags_akm(flags, h->akm, sizeof(h->akm));
                 n++;
             }
         }
@@ -9523,32 +9756,37 @@ static int cmd_net_wifi_scan(void)
                 hits[j] = t;
             }
     for (int i = 0; i < n; i++)
-        printf("%s\t%d\t%s\n", hits[i].ssid, hits[i].signal,
-               hits[i].secured ? "secured" : "open");
+        printf("%s\t%d\t%s\t%s\n", hits[i].ssid, hits[i].signal,
+               hits[i].secured ? "secured" : "open", hits[i].akm);
     return 0;
 }
 
-/* `wpa_cli status` field, or NULL. */
-static const char *wpa_status_field(const char *out, const char *key)
+/* `wpa_cli status` field, into a caller-provided buffer. Returns 1
+ * when found, 0 otherwise. The old form returned a single static
+ * buffer shared by all three fields, so `sevyn net wifi status`
+ * printed the ip_address for state, ssid, AND address (the three
+ * returned pointers all aliased the same buffer after the third
+ * call). Callers pass a distinct buffer per field. */
+static int wpa_status_field_into(const char *out, const char *key,
+                                 char *buf, size_t cap)
 {
-    static char val[256];
     size_t klen = strlen(key);
     for (const char *p = out; *p; p++) {
         if (strncmp(p, key, klen) == 0 && p[klen] == '=') {
             const char *e = strchr(p + klen + 1, '\n');
             size_t len = e ? (size_t)(e - (p + klen + 1))
                            : strlen(p + klen + 1);
-            if (len >= sizeof(val))
-                len = sizeof(val) - 1;
-            memcpy(val, p + klen + 1, len);
-            val[len] = '\0';
-            return val;
+            if (len >= cap)
+                len = cap - 1;
+            memcpy(buf, p + klen + 1, len);
+            buf[len] = '\0';
+            return 1;
         }
         p = strchr(p, '\n');
         if (!p)
             break;
     }
-    return NULL;
+    return 0;
 }
 
 static int cmd_net_wifi_status(void)
@@ -9558,6 +9796,13 @@ static int cmd_net_wifi_status(void)
         printf("wifi: unavailable (no wireless interface)\n");
         return 1;
     }
+    /* Radio off: report it as a state, WITHOUT starting the
+     * supplicant — wifi_ensure_supplicant below would restart the
+     * daemon the user just turned off. */
+    if (wifi_iface_up(iface) == 0) {
+        printf("state: off\nssid: none\naddress: none\n");
+        return 0;
+    }
     if (wifi_ensure_supplicant(iface) != 0)
         return 1;
     char *out = NULL;
@@ -9566,14 +9811,28 @@ static int cmd_net_wifi_status(void)
         fprintf(stderr, "error: status failed\n");
         return 1;
     }
-    const char *state = wpa_status_field(out, "wpa_state");
-    const char *ssid = wpa_status_field(out, "ssid");
-    const char *addr = wpa_status_field(out, "ip_address");
-    printf("state: %s\n", state ? state : "unknown");
-    printf("ssid: %s\n", ssid ? ssid : "none");
-    printf("address: %s\n", addr ? addr : "none");
+    char state[64] = "", ssid[64] = "", addr[64] = "";
+    wpa_status_field_into(out, "wpa_state", state, sizeof(state));
+    wpa_status_field_into(out, "ssid", ssid, sizeof(ssid));
+    wpa_status_field_into(out, "ip_address", addr, sizeof(addr));
+    printf("state: %s\n", state[0] ? state : "unknown");
+    printf("ssid: %s\n", ssid[0] ? ssid : "none");
+    printf("address: %s\n", addr[0] ? addr : "none");
     free(out);
     return 0;
+}
+
+/* Does the saved network <id> already hold a PSK? `get_network <id>
+ * psk` prints the stored (quoted) psk, or FAIL when none is set. */
+static int wifi_network_has_psk(const char *iface, const char *id)
+{
+    char *out = NULL;
+    int rc = wpa_cli(iface, &out,
+                     (const char *[]){"get_network", id, "psk", NULL});
+    int has = rc == 0 && out && out[0] != '\0' &&
+              strncmp(out, "FAIL", 4) != 0;
+    free(out);
+    return has;
 }
 
 static int cmd_net_wifi_connect(int argc, char **argv)
@@ -9595,39 +9854,43 @@ static int cmd_net_wifi_connect(int argc, char **argv)
         printf("wifi: unavailable (no wireless interface)\n");
         return 1;
     }
+    if (wifi_iface_up(iface) == 0) {
+        fprintf(stderr, "error: wifi is off — run `sevyn net wifi on` first\n");
+        return 1;
+    }
     if (wifi_ensure_supplicant(iface) != 0)
         return 1;
-    char *out = NULL;
-    char id[16] = "";
-    /* Reuse the saved network when one exists for this SSID. */
-    if (wpa_cli(iface, &out,
-                (const char *[]){"list_networks", NULL}) == 0) {
-        char *save = NULL;
-        char *line = strtok_r(out, "\n", &save);
-        while (line) {
-            /* list_networks prints the SSID bare (no quotes):
-             * "<id>\t<ssid>\t<bssid>\t<flags>". */
-            char *tab = strchr(line, '\t');
-            if (tab) {
-                char *end = strchr(tab + 1, '\t');
-                size_t slen = end ? (size_t)(end - (tab + 1))
-                                  : strlen(tab + 1);
-                if (slen == strlen(ssid) &&
-                    strncmp(tab + 1, ssid, slen) == 0) {
-                    size_t idlen = (size_t)(tab - line);
-                    if (idlen < sizeof(id)) {
-                        memcpy(id, line, idlen);
-                        id[idlen] = '\0';
-                    }
-                    break;
-                }
-            }
-            line = strtok_r(NULL, "\n", &save);
-        }
+    /* The AKM, from a fresh scan (the authority — not the UI's
+     * possibly-stale scan). "unknown" when the SSID is not in range
+     * (hidden network, or out of range). */
+    char akm[16] = "";
+    int akm_known = wifi_scan_akm(iface, ssid, akm, sizeof(akm));
+    if (!akm_known)
+        snprintf(akm, sizeof(akm), "unknown");
+    int secured = strcmp(akm, "wpa2") == 0 ||
+                  strcmp(akm, "wpa3") == 0 ||
+                  strcmp(akm, "transitional") == 0 ||
+                  strcmp(akm, "wep") == 0;
+    if (strcmp(akm, "wep") == 0) {
+        fprintf(stderr, "error: WEP networks are not supported (%s)\n", ssid);
+        return 1;
     }
-    free(out);
-    out = NULL;
-    if (!id[0]) {
+    char id[16] = "";
+    int saved = wifi_find_network_id(iface, ssid, id, sizeof(id));
+    /* No password given: a saved entry with a stored PSK reconnects
+     * on its own credentials (the dropdown's known-network tap);
+     * without one, a secured network needs a password — refusing
+     * here is what closes the open-entry trap (the old code took
+     * the no-psk branch, set key_mgmt NONE, saved an OPEN entry for
+     * the secured SSID, and every later correct-password attempt
+     * reused that entry and timed out). */
+    int stored_psk = saved && wifi_network_has_psk(iface, id);
+    if (!psk && !stored_psk && secured) {
+        fprintf(stderr, "error: password required for %s\n", ssid);
+        return 1;
+    }
+    if (!saved) {
+        char *out = NULL;
         if (wpa_cli(iface, &out, (const char *[]){"add_network", NULL}) != 0) {
             free(out);
             fprintf(stderr, "error: add_network failed\n");
@@ -9644,7 +9907,6 @@ static int cmd_net_wifi_connect(int argc, char **argv)
         memcpy(id, out, idlen);
         id[idlen] = '\0';
         free(out);
-        out = NULL;
     }
     char esc[128], val[256];
     wifi_escape(ssid, esc, sizeof(esc));
@@ -9652,54 +9914,72 @@ static int cmd_net_wifi_connect(int argc, char **argv)
      * value). Passing "ssid \"...\"" as one element makes wpa_cli
      * reject the command before it ever reaches the supplicant. */
     snprintf(val, sizeof(val), "\"%s\"", esc);
-    if (wpa_cli(iface, &out,
-                (const char *[]){"set_network", id, "ssid", val, NULL}) != 0) {
-        free(out);
-        fprintf(stderr, "error: set ssid failed\n");
+    if (wpa_cli_ok(iface, "set ssid",
+                    (const char *[]){"set_network", id, "ssid", val,
+                                     NULL}) != 0)
         return 1;
+    /* key_mgmt is set EXPLICITLY on every connect — never inherited
+     * from the saved entry. That is the fix for the open-entry trap:
+     * a saved entry with key_mgmt=NONE (created by any password-less
+     * connect) used to make the supplicant ignore the PSK and do an
+     * open association the WPA2 AP rejects. The value follows the
+     * AP's AKM: WPA-PSK for WPA2, SAE for WPA3-only, WPA-PSK SAE for
+     * transitional, NONE only for a genuinely open network (or an
+     * unknown one with no password — a hidden open network). */
+    const char *key_mgmt;
+    if (psk || stored_psk) {
+        if (strcmp(akm, "wpa3") == 0)
+            key_mgmt = "SAE";
+        else if (strcmp(akm, "transitional") == 0)
+            key_mgmt = "WPA-PSK SAE";
+        else
+            key_mgmt = "WPA-PSK";
+    } else {
+        key_mgmt = "NONE";
     }
-    free(out);
-    out = NULL;
-    /* Same three-argument shape as the ssid call above. */
-    const char *key;
+    if (wpa_cli_ok(iface, "set key_mgmt",
+                    (const char *[]){"set_network", id, "key_mgmt",
+                                     key_mgmt, NULL}) != 0)
+        return 1;
+    /* Same three-argument shape as the ssid call above. Only when a
+     * password was given — a stored PSK is left in place. */
     if (psk) {
         wifi_escape(psk, esc, sizeof(esc));
         snprintf(val, sizeof(val), "\"%s\"", esc);
-        key = "psk";
-    } else {
-        snprintf(val, sizeof(val), "NONE");
-        key = "key_mgmt";
+        if (wpa_cli_ok(iface, "set key",
+                        (const char *[]){"set_network", id, "psk", val,
+                                         NULL}) != 0)
+            return 1;
     }
-    if (wpa_cli(iface, &out,
-                (const char *[]){"set_network", id, key, val, NULL}) != 0) {
-        free(out);
-        fprintf(stderr, "error: set key failed\n");
+    /* Every mutating step is checked (wpa_cli_ok: exit 0 AND an "OK"
+     * reply) and named on failure — the old code ignored the return
+     * of enable/save/select entirely and checked only the exit code
+     * of the set calls, so a failed step surfaced only as the
+     * generic "association timed out" 30 s later. */
+    if (wpa_cli_ok(iface, "enable_network",
+                    (const char *[]){"enable_network", id, NULL}) != 0)
         return 1;
-    }
-    free(out);
-    out = NULL;
-    wpa_cli(iface, &out, (const char *[]){"enable_network", id, NULL});
-    free(out);
-    out = NULL;
-    wpa_cli(iface, &out, (const char *[]){"save_config", NULL});
-    free(out);
-    out = NULL;
-    wpa_cli(iface, &out, (const char *[]){"select_network", id, NULL});
-    free(out);
-    out = NULL;
+    if (wpa_cli_ok(iface, "save_config",
+                    (const char *[]){"save_config", NULL}) != 0)
+        return 1;
+    if (wpa_cli_ok(iface, "select_network",
+                    (const char *[]){"select_network", id, NULL}) != 0)
+        return 1;
     /* Wait for association (up to ~30 s — the host gives connect a
      * 90 s exec deadline: 30 s here + DHCP + margin), then DHCP on
      * the wifi interface — association alone gives no address. */
     int associated = 0;
     for (int i = 0; i < 30; i++) {
         sleep(1);
+        char *out = NULL;
         if (wpa_cli(iface, &out, (const char *[]){"status", NULL}) != 0) {
             free(out);
             out = NULL;
             continue;
         }
-        const char *state = wpa_status_field(out, "wpa_state");
-        if (state && strcmp(state, "COMPLETED") == 0) {
+        char state[64] = "";
+        wpa_status_field_into(out, "wpa_state", state, sizeof(state));
+        if (strcmp(state, "COMPLETED") == 0) {
             associated = 1;
             free(out);
             out = NULL;
@@ -9743,15 +10023,15 @@ static int cmd_net_wifi_disconnect(void)
         printf("wifi: unavailable (no wireless interface)\n");
         return 1;
     }
+    if (wifi_iface_up(iface) == 0) {
+        printf("disconnected\n");
+        return 0;
+    }
     if (wifi_ensure_supplicant(iface) != 0)
         return 1;
-    char *out = NULL;
-    int rc = wpa_cli(iface, &out, (const char *[]){"disconnect", NULL});
-    free(out);
-    if (rc != 0) {
-        fprintf(stderr, "error: disconnect failed\n");
+    if (wpa_cli_ok(iface, "disconnect",
+                    (const char *[]){"disconnect", NULL}) != 0)
         return 1;
-    }
     cmd_net_announce();
     printf("disconnected\n");
     return 0;
@@ -9764,6 +10044,44 @@ static int cmd_net_wifi_forget(const char *ssid)
         printf("wifi: unavailable (no wireless interface)\n");
         return 1;
     }
+    if (wifi_iface_up(iface) == 0) {
+        fprintf(stderr, "error: wifi is off — run `sevyn net wifi on` first\n");
+        return 1;
+    }
+    if (wifi_ensure_supplicant(iface) != 0)
+        return 1;
+    /* The shared matcher (the old one required a leading quote in
+     * list_networks output and could never match a normal SSID —
+     * the supplicant prints SSIDs bare). */
+    char id[16] = "";
+    if (!wifi_find_network_id(iface, ssid, id, sizeof(id))) {
+        printf("error: no saved network %s\n", ssid);
+        return 1;
+    }
+    if (wpa_cli_ok(iface, "remove_network",
+                    (const char *[]){"remove_network", id, NULL}) != 0)
+        return 1;
+    if (wpa_cli_ok(iface, "save_config",
+                    (const char *[]){"save_config", NULL}) != 0)
+        return 1;
+    printf("forgotten: %s\n", ssid);
+    return 0;
+}
+
+/* `sevyn net wifi saved` — one saved SSID per line, from
+ * list_networks (the header line is skipped). The dropdown's
+ * "Known Networks" section and Settings' known marking read this. */
+static int cmd_net_wifi_saved(void)
+{
+    char iface[IFNAMSIZ] = "";
+    if (!wifi_iface(iface, sizeof(iface))) {
+        printf("wifi: unavailable (no wireless interface)\n");
+        return 1;
+    }
+    if (wifi_iface_up(iface) == 0) {
+        fprintf(stderr, "error: wifi is off — run `sevyn net wifi on` first\n");
+        return 1;
+    }
     if (wifi_ensure_supplicant(iface) != 0)
         return 1;
     char *out = NULL;
@@ -9773,37 +10091,82 @@ static int cmd_net_wifi_forget(const char *ssid)
         fprintf(stderr, "error: list_networks failed\n");
         return 1;
     }
-    char id[16] = "";
     char *save = NULL;
     char *line = strtok_r(out, "\n", &save);
     while (line) {
-        char *tab = strchr(line, '\t');
-        if (tab && tab[1] == '"') {
-            char *end = strchr(tab + 2, '"');
-            if (end && (size_t)(end - (tab + 2)) == strlen(ssid) &&
-                strncmp(tab + 2, ssid, strlen(ssid)) == 0) {
-                size_t idlen = (size_t)(tab - line);
-                if (idlen < sizeof(id)) {
-                    memcpy(id, line, idlen);
-                    id[idlen] = '\0';
-                }
-                break;
+        if (strncmp(line, "network id", 10) != 0) {
+            char *tab = strchr(line, '\t');
+            if (tab) {
+                char *end = strchr(tab + 1, '\t');
+                size_t slen = end ? (size_t)(end - (tab + 1))
+                                  : strlen(tab + 1);
+                if (slen > 0)
+                    printf("%.*s\n", (int)slen, tab + 1);
             }
         }
         line = strtok_r(NULL, "\n", &save);
     }
     free(out);
-    out = NULL;
-    if (!id[0]) {
-        printf("error: no saved network %s\n", ssid);
+    return 0;
+}
+
+/* `sevyn net wifi off` — terminate the supplicant and bring the
+ * interface down. `on` reverses it. The IFF_UP flag is the radio
+ * state (no marker file); status reports "off" while it is down and
+ * does not restart the supplicant. */
+static int cmd_net_wifi_off(void)
+{
+    char iface[IFNAMSIZ] = "";
+    if (!wifi_iface(iface, sizeof(iface))) {
+        printf("wifi: unavailable (no wireless interface)\n");
         return 1;
     }
-    wpa_cli(iface, &out, (const char *[]){"remove_network", id, NULL});
+    if (wifi_iface_up(iface) == 0) {
+        printf("wifi: off\n");
+        return 0;
+    }
+    /* terminate: the daemon replies OK, then exits — a lost reply
+     * is fine here, so the plain call (not wpa_cli_ok). The ping
+     * afterwards proves the daemon is gone. */
+    char *out = NULL;
+    wpa_cli(iface, &out, (const char *[]){"terminate", NULL});
     free(out);
     out = NULL;
-    wpa_cli(iface, &out, (const char *[]){"save_config", NULL});
+    if (wpa_cli(iface, &out, (const char *[]){"ping", NULL}) == 0 &&
+        out && strncmp(out, "PONG", 4) == 0) {
+        free(out);
+        fprintf(stderr, "error: wpa_supplicant did not stop\n");
+        return 1;
+    }
     free(out);
-    printf("forgotten: %s\n", ssid);
+    if (wifi_iface_set_up(iface, 0) != 0) {
+        fprintf(stderr, "error: could not bring %s down\n", iface);
+        return 1;
+    }
+    cmd_net_announce();
+    printf("wifi: off\n");
+    return 0;
+}
+
+static int cmd_net_wifi_on(void)
+{
+    char iface[IFNAMSIZ] = "";
+    if (!wifi_iface(iface, sizeof(iface))) {
+        printf("wifi: unavailable (no wireless interface)\n");
+        return 1;
+    }
+    if (wifi_iface_up(iface) == 1) {
+        printf("wifi: on\n");
+        return 0;
+    }
+    if (wifi_iface_set_up(iface, 1) != 0) {
+        fprintf(stderr, "error: could not bring %s up\n", iface);
+        return 1;
+    }
+    if (wifi_ensure_supplicant(iface) != 0)
+        return 1;
+    cmd_net_announce();
+    printf("wifi: on\n");
     return 0;
 }
 
@@ -9832,6 +10195,21 @@ static int cmd_net_wifi(int argc, char **argv)
         if (argc != 5)
             return usage();
         return cmd_net_wifi_forget(argv[4]);
+    }
+    if (strcmp(argv[3], "saved") == 0) {
+        if (argc != 4)
+            return usage();
+        return cmd_net_wifi_saved();
+    }
+    if (strcmp(argv[3], "on") == 0) {
+        if (argc != 4)
+            return usage();
+        return cmd_net_wifi_on();
+    }
+    if (strcmp(argv[3], "off") == 0) {
+        if (argc != 4)
+            return usage();
+        return cmd_net_wifi_off();
     }
     return usage();
 }
