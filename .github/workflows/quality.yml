@@ -88,6 +88,63 @@ jobs:
       - name: Run the JS audio adapter tests (mock host)
         run: node v2/rn/renderer/test/audio-test.js
 
+  # videod: the native video service (v2/video). Compiles the daemon
+  # against the runner's ffmpeg dev libs and proves it against the
+  # checked-in fixture (320x180 H.264 + AAC) — demux + decode, SHM
+  # frames, audio ring, pause/seek/stop — with no video hardware.
+  # Real painting + audible output are GF65-only.
+  videod:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - name: Install ffmpeg build dependencies
+        run: >-
+          sudo apt-get update && sudo apt-get install --yes
+          gcc libavcodec-dev libavformat-dev libswscale-dev
+          libswresample-dev libavutil-dev pkg-config
+      - name: Compile videod
+        run: >-
+          gcc -O2 -Wall -Wextra -o /tmp/sevyn-videod
+          v2/video/videod.c
+          $(pkg-config --cflags --libs libavformat libavcodec
+          libswscale libswresample libavutil)
+          -lm -lpthread
+      - name: Run videod harness (checked-in fixture)
+        run: SEVYN_VIDEOD_BIN=/tmp/sevyn-videod node v2/video/test-videod.mjs
+
+  # rn-video: the RN video module (v2/rn) — the painter's live-video
+  # surfaces plus the videod client the host speaks. The C++ tests
+  # drive both against fake SHM segments / a fake videod (no daemon,
+  # no hardware, no Hermes). The host compile itself is covered by
+  # the host-compile job below.
+  rn-video:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install painter test dependencies
+        run: >-
+          sudo apt-get update && sudo apt-get install --yes
+          g++ libfreetype-dev libpng-dev pkg-config
+      - name: Compile + run the painter live-video test (fake SHM)
+        run: >-
+          g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host
+          $(pkg-config --cflags freetype2 libpng)
+          -o /tmp/test-painter-live-video
+          v2/rn/host/painter.cc v2/rn/host/common.cc
+          v2/rn/host/test-painter-live-video.cc
+          $(pkg-config --libs freetype2 libpng) -lpthread &&
+          /tmp/test-painter-live-video
+      - name: Compile + run the videod client test (fake daemon)
+        run: >-
+          g++ -O2 -std=c++17 -Wall -Wextra -o /tmp/test-videod-client
+          v2/rn/host/videod-client.cc v2/rn/host/test-videod-client.cc
+          -lpthread && /tmp/test-videod-client
+
   # host-compile: the RN host (v2/rn/host) — the gate PR #158's
   # `namespace` issue proved was missing. The m2–m13 image builds were
   # the only compile gate for the host, so a host syntax error reached

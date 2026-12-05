@@ -20,6 +20,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include <wayland-client.h>
@@ -642,11 +643,15 @@ class Wayland {
   std::vector<DrawOp> pendingOps_;
   uint32_t pendingBg_ = 0;
   // Live camera preview: whether the last present held a
-  // live-image op, and the frame sequence it was painted with
-  // (0 = none yet). maybeRepaintLiveImage() re-presents only when
-  // a newer frame has landed.
+  // live-frame op (camera or video), and the frame sequence it was
+  // painted with (0 = none yet). maybeRepaintLiveImage() re-presents
+  // only when a newer frame has landed.
   bool liveImagePresent_ = false;
   uint64_t liveSeq_ = 0;
+  // Live video surfaces: the last sequence seen per SHM name (the
+  // camera has its own liveSeq_ above). maybeRepaintLiveImage()
+  // re-presents when any video surface advances, same as the camera.
+  std::unordered_map<std::string, uint64_t> liveVideoSeqs_;
 
   bool framePending_ = false;
   // The pending frame callback (owned here so remap() can destroy

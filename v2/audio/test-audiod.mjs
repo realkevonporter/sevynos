@@ -375,6 +375,9 @@ async function main() {
     frameSamples: 480,
     micMagic: 0x534556594e4d4943n, // "SEVYNMIC"
     remoteMagic: 0x534556594e524155n, // "SEVYNRAU"
+    videoMagic: 0x534556594e564155n, // "SEVYNVAU"
+    videoName: "/sevyn-video-audio",
+    shmSize: 64 + 128 * 964,
   };
   const micStart = await cmd("MICSTART");
   check(
@@ -578,6 +581,159 @@ async function main() {
   check("mic restart: ring reset, newest chunk seq complete", micReOk, micReDetail);
   const micStop2 = await cmd("MICSTOP");
   check("micstop (restart): ok", micStop2.ok && !micStop2.streaming);
+
+  // --- video audio: VIDEOSTART / VIDEOSTOP ---------------------------
+  // The video ring is videod-owned: audiod opens the existing
+  // segment, never creates it. So this section plays videod's part
+  // first (create the ring with the SEVYNVAU magic, the way videod
+  // does on OPEN), then drives VIDEOSTART/STOP and feeds sine
+  // chunks at the header's write_pos. The ring is test-owned here:
+  // audiod must NOT unlink it on stop (videod owns that), so the
+  // test removes it at the end.
+  const sVid0 = await cmd("STATUS");
+  check(
+    "status: video fields present, not streaming",
+    sVid0.ok &&
+      sVid0.videoStreaming === false &&
+      sVid0.videoFrames === 0 &&
+      sVid0.videoUnderruns === 0,
+    `videoStreaming ${sVid0.videoStreaming}, videoFrames ${sVid0.videoFrames}`,
+  );
+  const videoStopIdle = await cmd("VIDEOSTOP");
+  check(
+    "videostop while idle: ok, stays stopped",
+    videoStopIdle.ok && !videoStopIdle.streaming,
+  );
+  await fs.rm("/dev/shm/sevyn-video-audio", { force: true });
+  const videoStartNoRing = await cmd("VIDEOSTART");
+  check(
+    "videostart with no ring: clean failure, daemon alive",
+    !videoStartNoRing.ok && typeof videoStartNoRing.code === "string",
+    videoStartNoRing.code,
+  );
+  // Create the ring the way videod does.
+  const videoFd = await fs.open("/dev/shm/sevyn-video-audio", "w+");
+  await videoFd.truncate(SHM.shmSize);
+  const videoHead = Buffer.alloc(SHM.header);
+  videoHead.writeBigUInt64LE(SHM.videoMagic, 0);
+  videoHead.writeUInt32LE(48000, 8);
+  videoHead.writeUInt32LE(1, 12);
+  videoHead.writeUInt32LE(480, 16);
+  videoHead.writeUInt32LE(960, 20);
+  videoHead.writeUInt32LE(128, 24);
+  await videoFd.write(videoHead, 0, SHM.header, 0);
+  const videoStart = await cmd("VIDEOSTART");
+  check(
+    "videostart: ok, video ring",
+    videoStart.ok && videoStart.streaming && videoStart.shm === SHM.videoName,
+    JSON.stringify(videoStart).slice(0, 160),
+  );
+  const videoStartAgain = await cmd("VIDEOSTART");
+  check(
+    "videostart twice: idempotent, still streaming",
+    videoStartAgain.ok && videoStartAgain.streaming,
+  );
+  // Feed the video ring the way videod will: a 440 Hz sine, one
+  // 10 ms chunk per tick, at the header's write_pos with the
+  // seqlock discipline. videoFrames must advance; underruns must
+  // stay low while fed.
+  const writeVideoChunk = async () => {
+    const h = Buffer.alloc(8);
+    await videoFd.read(h, 0, 8, 32);
+    const n = Number(h.readBigUInt64LE(0));
+    const seq = (n + 1) * 2;
+    const b = sineChunk();
+    const off = SHM.header + (n % SHM.chunkCount) * SHM.chunk;
+    b.writeUInt32LE(seq | 1, 0);
+    await videoFd.write(b, 0, SHM.chunk, off);
+    b.writeUInt32LE(seq, 0);
+    await videoFd.write(b, 0, 4, off);
+    const wp = Buffer.alloc(8);
+    wp.writeBigUInt64LE(BigInt(n + 1), 0);
+    await videoFd.write(wp, 0, 8, 32);
+  };
+  const sVid1 = await cmd("STATUS");
+  const videoWriter = setInterval(() => void writeVideoChunk(), 10);
+  await sleep(1200);
+  clearInterval(videoWriter);
+  const sVid2 = await cmd("STATUS");
+  const videoDelta = sVid2.videoFrames - sVid1.videoFrames;
+  const videoUnderrunDelta = sVid2.videoUnderruns - sVid1.videoUnderruns;
+  check(
+    "video: consumes real ring chunks while fed",
+    sVid2.ok && sVid2.videoStreaming && videoDelta >= 15,
+    `videoFrames +${videoDelta} in ~1.2s`,
+  );
+  check(
+    "video: underruns stay low while fed",
+    videoUnderrunDelta <= 40,
+    `underruns +${videoUnderrunDelta} in ~1.2s`,
+  );
+  const videoStop = await cmd("VIDEOSTOP");
+  check("videostop: ok", videoStop.ok && !videoStop.streaming);
+  const sVid3 = await cmd("STATUS");
+  await sleep(300);
+  const sVid4 = await cmd("STATUS");
+  check(
+    "video stop: counters frozen, daemon alive",
+    sVid3.ok &&
+      !sVid3.videoStreaming &&
+      sVid4.videoFrames === sVid3.videoFrames &&
+      sVid4.videoUnderruns === sVid3.videoUnderruns,
+    `videoFrames ${sVid3.videoFrames}, videoUnderruns ${sVid3.videoUnderruns}`,
+  );
+  // Restart: the ring is still there (audiod never unlinks it),
+  // so a second VIDEOSTART must flow again without a restart.
+  const videoRestart = await cmd("VIDEOSTART");
+  check(
+    "video restart: ok after stop",
+    videoRestart.ok && videoRestart.streaming,
+    JSON.stringify(videoRestart).slice(0, 160),
+  );
+  const sVid5 = await cmd("STATUS");
+  const videoWriter2 = setInterval(() => void writeVideoChunk(), 10);
+  await sleep(800);
+  clearInterval(videoWriter2);
+  const sVid6 = await cmd("STATUS");
+  check(
+    "video restart: frames advance again",
+    sVid6.videoFrames > sVid5.videoFrames,
+    `videoFrames ${sVid5.videoFrames} -> ${sVid6.videoFrames}`,
+  );
+  const videoStop2 = await cmd("VIDEOSTOP");
+  check("videostop (restart): ok", videoStop2.ok && !videoStop2.streaming);
+  // Baseline the video counter AFTER the stop returns: VIDEOSTOP
+  // joins the consumer thread, so the counter is frozen from here
+  // on. The pre-stop sVid6 reading is not a valid baseline — the
+  // consumer was still running and could consume one more queued
+  // chunk before the stop took effect (CI lost that race:
+  // videoFrames 192 -> 193; sandbox reproduces it ~2/12 runs).
+  // Reading the baseline after the stop tests exactly the intent:
+  // LIVESTART must not disturb the video counters.
+  const sVidStop = await cmd("STATUS");
+  // The two live consumers are independent: LIVE still starts
+  // after video stops, and its counters are untouched by video.
+  const liveAfterVideo = await cmd("LIVESTART");
+  check(
+    "live starts independently after video stop",
+    liveAfterVideo.ok && liveAfterVideo.streaming,
+  );
+  const sBoth = await cmd("STATUS");
+  check(
+    "status: live + video counters independent",
+    sBoth.ok &&
+      sBoth.liveStreaming &&
+      !sBoth.videoStreaming &&
+      sBoth.videoFrames === sVidStop.videoFrames,
+    `liveFrames ${sBoth.liveFrames}, videoFrames ${sBoth.videoFrames}`,
+  );
+  const liveAfterVideoStop = await cmd("LIVESTOP");
+  check(
+    "livestop (after video): ok",
+    liveAfterVideoStop.ok && !liveAfterVideoStop.streaming,
+  );
+  await videoFd.close();
+  await fs.rm("/dev/shm/sevyn-video-audio", { force: true });
 
   // --- shutdown ----------------------------------------------------------
   const bye = await cmd("SHUTDOWN");

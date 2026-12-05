@@ -1920,7 +1920,8 @@ void Wayland::present(const std::vector<DrawOp>& ops, uint32_t bg) {
   pendingBg_ = bg;
   liveImagePresent_ = false;
   for (const auto& op : ops) {
-    if (op.kind == DrawOp::Kind::LiveImage) {
+    if (op.kind == DrawOp::Kind::LiveImage ||
+        op.kind == DrawOp::Kind::LiveVideoImage) {
       liveImagePresent_ = true;
       break;
     }
@@ -1935,10 +1936,25 @@ void Wayland::present(const std::vector<DrawOp>& ops, uint32_t bg) {
 void Wayland::maybeRepaintLiveImage() {
   if (!liveImagePresent_ || !configured_ || !surface_)
     return;
+  bool advanced = false;
   uint64_t seq = painter().liveCameraSeq();
-  if (seq == 0 || seq == liveSeq_)
+  if (seq != 0 && seq != liveSeq_) {
+    liveSeq_ = seq;
+    advanced = true;
+  }
+  // Every live video surface: any sequence advance re-presents.
+  // A surface that has not produced a frame yet reports 0, which
+  // never counts as an advance.
+  for (const auto& kv : painter().liveVideoSeqs()) {
+    auto it = liveVideoSeqs_.find(kv.first);
+    if (it == liveVideoSeqs_.end() || it->second != kv.second) {
+      liveVideoSeqs_[kv.first] = kv.second;
+      if (kv.second != 0)
+        advanced = true;
+    }
+  }
+  if (!advanced)
     return;
-  liveSeq_ = seq;
   doPresent();
 }
 

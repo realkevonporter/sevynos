@@ -37,6 +37,7 @@ jobs:
             g++ \
             cmake \
             ninja-build \
+            nasm \
             pkg-config \
             libwayland-dev \
             libxkbcommon-dev \

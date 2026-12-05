@@ -2952,5 +2952,59 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     },
   );
 
+  // --- Video live sources (videod + calls remote video) ------------------
+  // source="video:live:<id>" emits a liveVideoImage op on the
+  // /sevyn-video-<id> segment; source="video:remote" emits one on
+  // /sevyn-remote-video. Cover comes from resizeMode="cover", same
+  // as camera:live, which is untouched.
+  function VideoApp() {
+    return h(
+      "View",
+      { style: { width: 1024, height: 768 } },
+      h("Image", {
+        source: "video:live:2",
+        resizeMode: "cover",
+        style: { width: 800, height: 600 },
+      }),
+      h("Image", {
+        source: "video:remote",
+        style: { width: 400, height: 300 },
+      }),
+      h("Image", {
+        source: "camera:live",
+        resizeMode: "cover",
+        style: { width: 100, height: 100 },
+      }),
+    );
+  }
+
+  renderer.update(h(VideoApp));
+
+  check(
+    "Video live sources: video:live:<id> and video:remote emit liveVideoImage ops",
+    () => {
+      const ops = lastPresent().ops;
+      const video = ops.find(
+        (o) => o.type === "liveVideoImage" && o.asset === "/sevyn-video-2",
+      );
+      assert.ok(video, "live video op emitted for video:live:2");
+      assert.equal(video.cover, true, "cover video carries cover:true");
+      assert.equal(video.w, 800, "live video keeps the target box");
+      assert.equal(video.h, 600, "live video keeps the target box");
+      const remote = ops.find(
+        (o) => o.type === "liveVideoImage" && o.asset === "/sevyn-remote-video",
+      );
+      assert.ok(remote, "live video op emitted for video:remote");
+      assert.equal(remote.cover, false, "default remote video carries cover:false");
+      const liveImage = ops.find((o) => o.type === "liveImage");
+      assert.ok(liveImage, "camera:live still emits a liveImage op");
+      assert.equal(
+        liveImage.asset,
+        "/sevyn-camera-frame",
+        "camera:live still targets the camera segment",
+      );
+    },
+  );
+
   console.log(`\n${passed} renderer checks passed`);
 })();

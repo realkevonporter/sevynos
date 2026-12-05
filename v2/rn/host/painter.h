@@ -8,8 +8,10 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
+#include "../../camera/camera-frame.h"
 #include "common.h"
 
 namespace sevyn {
@@ -84,6 +86,19 @@ class Painter {
   // presents (same contract as imagePixels()).
   uint64_t liveCameraSeq();
   const ImagePixels* liveCameraPixels();
+  // Live video frames (videod shared-memory framebuffers, same
+  // 64-byte header + RGBA layout as the camera frame, magic
+  // SEVYNVID — see v2/video/video-frame.h): one surface per SHM
+  // name, at most 4. liveVideoSeq(name) / liveVideoPixels(name)
+  // mirror the camera pair for the named segment; an unknown name
+  // (anything but /sevyn-video-<id> with id 1..4, or
+  // /sevyn-remote-video) returns 0 / nullptr and opens nothing.
+  // liveVideoSeqs() reports the current sequence of every video
+  // surface opened so far, keyed by SHM name — the Wayland client
+  // polls it to re-present when any video frame advances.
+  uint64_t liveVideoSeq(const std::string& name);
+  const ImagePixels* liveVideoPixels(const std::string& name);
+  std::unordered_map<std::string, uint64_t> liveVideoSeqs();
 
  private:
   void fillRect(float x, float y, float w, float h, uint32_t color,
@@ -91,6 +106,7 @@ class Painter {
   void drawText(const DrawOp& op);
   void drawImage(const DrawOp& op);
   void drawLiveImage(const DrawOp& op);
+  void drawLiveVideoImage(const DrawOp& op);
   // Bilinear blit of an in-memory RGBA buffer into the op's box
   // (premultiplied-alpha interpolation, same as drawImage). Shared
   // by the cached-image path and the live-frame path so the two
@@ -170,27 +186,62 @@ class Painter {
   std::vector<std::pair<std::string, std::shared_ptr<Image>>> imageCache_;
   std::shared_ptr<Image> loadImage(const std::string& path);
 
-  // Live camera frame client (camd SHM segment, see
-  // v2/camera/camera-frame.h). The mapping is opened lazily and
-  // re-opened if the sequence has not advanced for a while — a camd
-  // restart replaces the segment under the same name, and a mapping
-  // to the old (unlinked) segment would otherwise freeze on the
-  // last frame forever. The two staging images hold the last good
-  // frame and the copy in flight, so a torn read never overwrites
-  // the good one; liveCurrent_ is -1 until the first good frame.
-  struct LiveFrame {
+  // Live-frame client: one per SHM segment (camd's camera frame,
+  // videod's per-video frames, the calls remote-video frame). The
+  // mapping is opened lazily and re-opened if the sequence has not
+  // advanced for a while — a daemon restart replaces the segment
+  // under the same name, and a mapping to the old (unlinked)
+  // segment would otherwise freeze on the last frame forever. The
+  // two staging images hold the last good frame and the copy in
+  // flight, so a torn read never overwrites the good one; current
+  // is -1 until the first good frame.
+  struct LiveSurface {
+    LiveSurface() = default;
+    LiveSurface(std::string name, uint64_t magic, int maxW, int maxH,
+                size_t shmSize)
+        : name(std::move(name)),
+          magic(magic),
+          maxW(maxW),
+          maxH(maxH),
+          shmSize(shmSize) {}
+    std::string name; // SHM name, e.g. "/sevyn-camera-frame"
+    uint64_t magic = 0;
+    int maxW = 0, maxH = 0;
+    size_t shmSize = 0;
     int fd = -1;
     void* map = nullptr; // cam_frame_header* + pixels
     long long nextRetryMs = 0;
+    Image staging[2];
+    int current = -1;
+    uint64_t seq = 0;      // sequence of the last copied frame
+    uint64_t seqSeen = 0;  // sequence last observed (stale check)
+    long long lastAdvanceMs = 0;
   };
-  LiveFrame liveFrame_;
-  Image liveImages_[2];
-  int liveCurrent_ = -1;
-  uint64_t liveSeq_ = 0;      // sequence of the last copied frame
-  uint64_t liveSeqSeen_ = 0;  // sequence last observed (stale check)
-  long long liveLastAdvanceMs_ = 0;
+  // The camera is one instance (behaviour unchanged from the old
+  // single LiveFrame client: same lazy open, same <=2/s retry,
+  // same 1 s stall re-open, same two-staging torn-read guard, same
+  // magic SEVYNCAMF, same 1280x720 max).
+  LiveSurface liveCamera_{CAM_FRAME_SHM_NAME, CAM_FRAME_MAGIC,
+                         CAM_FRAME_MAX_W, CAM_FRAME_MAX_H,
+                         CAM_FRAME_SHM_SIZE};
+  // Video surfaces, keyed by SHM name (at most 4 — videod serves
+  // ids 1..4 plus the calls remote-video segment; a 5th distinct
+  // name never opens).
+  std::unordered_map<std::string, LiveSurface> liveVideos_;
   mutable ImagePixels liveImageScratch_;
-  bool liveCameraOpen();
+  bool liveSurfaceOpen(LiveSurface& s);
+  void liveSurfaceClose(LiveSurface& s);
+  uint64_t liveSurfaceSeq(LiveSurface& s);
+  const ImagePixels* liveSurfacePixels(LiveSurface& s);
+  // Fill liveImageScratch_ from a surface's current staging image
+  // (the scratch is shared by the camera and video paths, so it is
+  // re-filled on every return, never assumed to still hold this
+  // surface's frame).
+  const ImagePixels* liveSurfaceScratch(LiveSurface& s);
+  // Look up a video surface by SHM name, creating it when the name
+  // is a legal video segment and the map has room; nullptr when the
+  // name is not a video segment or the map is full (max 4).
+  LiveSurface* liveVideoSurface(const std::string& name);
 };
 
 } // namespace sevyn

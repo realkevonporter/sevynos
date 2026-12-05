@@ -16,7 +16,12 @@
 //      in-guest). Then v2/comms/test-cli.mjs (the `sevyn comms`
 //      exit-code contract) and v2/comms/test-native-media.mjs
 //      (two rtc-node Rooms against a real livekit-server — audio
-//      + video frames, no Chromium). Exit 0 = full pass.
+//      + video frames, no Chromium). Then v2/image/video-check.mjs
+//      (first-party video: videod + the checked-in fixture on the
+//      host — OPEN/PLAY/PAUSE/SEEK/STOP + SHM seq + audio-ring
+//      advancement + error codes; it also runs
+//      v2/video/test-videod.mjs when that file exists). Exit 0 =
+//      full pass.
 //   1. Regression boot (-kernel/-initrd + the data disk, now
 //      LABEL=SEVYN_DATA) at 1920x1080 with sevyn.mockcomms=1: the M9
 //      polish still intact (full-screen shell at 1920x1080, the M7
@@ -861,6 +866,22 @@ async function nodeHarnessGate() {
       LIVEKIT_SERVER_CACHE: join(OUT, "livekit-server-cache"),
     },
   });
+  // First-party video (DESIGN.md, Video v1): v2/image/video-check.mjs
+  // starts videod on the host and drives the checked-in fixture
+  // through it (OPEN/PLAY/PAUSE/SEEK/STOP + SHM seq + audio-ring
+  // advancement + error codes), delegating the daemon's own cases to
+  // v2/video/test-videod.mjs when it exists. The minimal ffmpeg
+  // build the check needs is cached under the build dir; the gate
+  // allows 30 min for it — a minimal ffmpeg configure + make on a
+  // loaded 2-vCPU runner is slower than execAsync's 5 min default.
+  console.log("m10 step 0: video-check.mjs (videod + fixture, host gate)...");
+  await execAsync("node", [join(ROOT, "image", "video-check.mjs")], {
+    env: {
+      ...process.env,
+      SEVYN_VIDEO_FFMPEG_CACHE: join(OUT, "ffmpeg-host-cache"),
+    },
+    timeout: 1800000,
+  });
 }
 
 async function main() {
@@ -874,9 +895,16 @@ async function main() {
   // Step 0: the Node harness gate, before any QEMU work.
   try {
     await nodeHarnessGate();
-    check("harness: test-commsd.mjs + test-cli.mjs pass", true);
+    check(
+      "harness: test-commsd.mjs + test-cli.mjs + test-native-media.mjs + video-check.mjs pass",
+      true,
+    );
   } catch (e) {
-    check("harness: test-commsd.mjs + test-cli.mjs pass", false, e.message);
+    check(
+      "harness: test-commsd.mjs + test-cli.mjs + test-native-media.mjs + video-check.mjs pass",
+      false,
+      e.message,
+    );
     finish(false, { harness_error: String(e) });
     return;
   }
