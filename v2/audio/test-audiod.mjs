@@ -6,12 +6,20 @@
 //   status/plays all 7 test WAVs + mp3/flac/ogg fixtures, pause/resume
 //   freeze + resume position, seek (valid + out-of-range + garbage),
 //   volume (valid + clamped edges + garbage), bad calls while idle,
-//   SCAN with real probed durations, and a clean SHUTDOWN.
+//   SCAN with real probed durations, live mic capture (MICSTART —
+//   SHM ring seq discipline + real-time frame flow) and live
+//   remote-audio playout (LIVESTART — a JS writer feeds sine chunks
+//   into the ring the way commsd will, and the daemon consumes
+//   them), and a clean SHUTDOWN.
 // What it CAN prove: the daemon answers, decodes all four formats,
 // position is real (advances, freezes on pause, moves on seek),
 // every bad call returns a clean {ok:false, code} and the daemon
-// stays up. What it CANNOT prove: audible output on real hardware —
-// only the GF65 (HDA device "default") proves sound comes out.
+// stays up; the mic ring publishes complete 10 ms chunks at
+// ~real time and the live thread consumes real ring chunks
+// (liveFrames) instead of silence. What it CANNOT prove: audible
+// output on real hardware — only the GF65 (HDA device "default")
+// proves sound comes out, and only a real mic proves the capture
+// samples are non-zero (the null PCM returns silence).
 //
 // Usage:
 //   SEVYN_AUDIOD_BIN=/path/to/sevyn-audiod node test-audiod.mjs
@@ -357,6 +365,219 @@ async function main() {
       `found ${full.tracks?.length}`,
     );
   }
+
+  // --- live audio (calls): mic capture + remote playout --------------
+  // SHM ring layout, mirrored from v2/audio/audio-shm.h — keep in step.
+  const SHM = {
+    header: 64,
+    chunk: 964, // 4-byte seq + 960 bytes (480 s16 mono samples)
+    chunkCount: 128,
+    frameSamples: 480,
+    micMagic: 0x534556594e4d4943n, // "SEVYNMIC"
+    remoteMagic: 0x534556594e524155n, // "SEVYNRAU"
+  };
+  const micStart = await cmd("MICSTART");
+  check(
+    "micstart: ok, 48 kHz, mic ring",
+    micStart.ok &&
+      micStart.streaming &&
+      micStart.sampleRate === 48000 &&
+      micStart.shm === "/sevyn-mic-audio",
+    JSON.stringify(micStart).slice(0, 160),
+  );
+  const micStartAgain = await cmd("MICSTART");
+  check(
+    "micstart twice: idempotent, still streaming",
+    micStartAgain.ok && micStartAgain.streaming,
+  );
+  await sleep(1200);
+  const sMic1 = await cmd("STATUS");
+  await sleep(1000);
+  const sMic2 = await cmd("STATUS");
+  const micDelta = sMic2.micFrames - sMic1.micFrames;
+  check(
+    "mic: frames advance at ~real time",
+    sMic1.ok &&
+      sMic1.micStreaming &&
+      sMic2.micStreaming &&
+      micDelta >= 40 &&
+      micDelta <= 160,
+    `delta ${micDelta} in ~1s`,
+  );
+  // Read the mic ring directly: header magic + rate, and the newest
+  // chunk's seqlock discipline. (The null PCM returns silence, so
+  // samples are zeros here — seq + write_pos are the proof, not
+  // amplitude; a real mic proves non-zero samples on-device.)
+  let micRingOk = false;
+  let micRingDetail = "";
+  try {
+    const fd = await fs.open("/dev/shm/sevyn-mic-audio", "r");
+    const head = Buffer.alloc(SHM.header);
+    await fd.read(head, 0, SHM.header, 0);
+    const magic = head.readBigUInt64LE(0);
+    const rate = head.readUInt32LE(8);
+    const wpos = head.readBigUInt64LE(32);
+    const latest = Number(wpos - 1n);
+    const chunk = Buffer.alloc(SHM.chunk);
+    await fd.read(
+      chunk,
+      0,
+      SHM.chunk,
+      SHM.header + (latest % SHM.chunkCount) * SHM.chunk,
+    );
+    const seq = chunk.readUInt32LE(0);
+    micRingOk =
+      magic === SHM.micMagic && rate === 48000 && wpos > 100n && seq === (latest + 1) * 2;
+    micRingDetail = `magic ${magic === SHM.micMagic}, rate ${rate}, wpos ${wpos}, seq ${seq} want ${(latest + 1) * 2}`;
+    await fd.close();
+  } catch (e) {
+    micRingDetail = `read failed: ${e.message}`;
+  }
+  check("mic ring: header + newest chunk seq complete", micRingOk, micRingDetail);
+
+  const liveStart = await cmd("LIVESTART");
+  check(
+    "livestart: ok, remote ring",
+    liveStart.ok && liveStart.streaming && liveStart.shm === "/sevyn-remote-audio",
+    JSON.stringify(liveStart).slice(0, 160),
+  );
+  const liveStartAgain = await cmd("LIVESTART");
+  check(
+    "livestart twice: idempotent, still streaming",
+    liveStartAgain.ok && liveStartAgain.streaming,
+  );
+  // Feed the remote ring the way commsd will: a 440 Hz sine, one
+  // 10 ms chunk per tick, written at the header's write_pos with
+  // the seqlock discipline (odd while filling, even when complete).
+  // While the writer feeds, liveFrames must advance and underruns
+  // must (nearly) stop; when it stops, underruns resume (silence).
+  const remoteFd = await fs.open("/dev/shm/sevyn-remote-audio", "r+");
+  const remoteHead = Buffer.alloc(SHM.header);
+  await remoteFd.read(remoteHead, 0, SHM.header, 0);
+  check(
+    "remote ring: header magic from audiod",
+    remoteHead.readBigUInt64LE(0) === SHM.remoteMagic,
+  );
+  let phase = 0;
+  const sineChunk = () => {
+    const b = Buffer.alloc(SHM.chunk);
+    for (let i = 0; i < SHM.frameSamples; i++) {
+      b.writeInt16LE(
+        Math.round(12000 * Math.sin((2 * Math.PI * 440 * phase) / 48000)),
+        4 + i * 2,
+      );
+      phase++;
+    }
+    return b;
+  };
+  const writeRemoteChunk = async () => {
+    const h = Buffer.alloc(8);
+    await remoteFd.read(h, 0, 8, 32);
+    const n = Number(h.readBigUInt64LE(0));
+    const seq = (n + 1) * 2;
+    const b = sineChunk();
+    const off = SHM.header + (n % SHM.chunkCount) * SHM.chunk;
+    b.writeUInt32LE(seq | 1, 0);
+    await remoteFd.write(b, 0, SHM.chunk, off);
+    b.writeUInt32LE(seq, 0);
+    await remoteFd.write(b, 0, 4, off);
+    const wp = Buffer.alloc(8);
+    wp.writeBigUInt64LE(BigInt(n + 1), 0);
+    await remoteFd.write(wp, 0, 8, 32);
+  };
+  const sLive0 = await cmd("STATUS");
+  const writer = setInterval(() => void writeRemoteChunk(), 10);
+  await sleep(1200);
+  clearInterval(writer);
+  const sLive1 = await cmd("STATUS");
+  const liveDelta = sLive1.liveFrames - sLive0.liveFrames;
+  const underrunDelta = sLive1.liveUnderruns - sLive0.liveUnderruns;
+  check(
+    "live: consumes real ring chunks while fed",
+    sLive1.ok && sLive1.liveStreaming && liveDelta >= 30,
+    `liveFrames +${liveDelta} in ~1.2s`,
+  );
+  check(
+    "live: underruns stay low while fed",
+    underrunDelta <= 25,
+    `underruns +${underrunDelta} in ~1.2s`,
+  );
+  await sleep(600);
+  const sLive2 = await cmd("STATUS");
+  check(
+    "live: silence fallback resumes underruns when unfed",
+    sLive2.liveUnderruns > sLive1.liveUnderruns,
+    `underruns ${sLive1.liveUnderruns} -> ${sLive2.liveUnderruns}`,
+  );
+  await remoteFd.close();
+  const liveStop = await cmd("LIVESTOP");
+  check("livestop: ok", liveStop.ok && !liveStop.streaming);
+  const micStop = await cmd("MICSTOP");
+  check("micstop: ok", micStop.ok && !micStop.streaming);
+  const sAfter = await cmd("STATUS");
+  await sleep(300);
+  const sAfter2 = await cmd("STATUS");
+  check(
+    "live stop: counters frozen, daemon alive",
+    sAfter.ok &&
+      !sAfter.micStreaming &&
+      !sAfter.liveStreaming &&
+      sAfter2.micFrames === sAfter.micFrames &&
+      sAfter2.liveFrames === sAfter.liveFrames,
+    `micFrames ${sAfter.micFrames}, liveFrames ${sAfter.liveFrames}`,
+  );
+
+  // --- restart: a second run must flow immediately ----------------------
+  // The rings are reused across stop/start (camd's lifetime rule),
+  // so a restart must reset the positions: without the reset the
+  // writer starts at chunk 0 while the header still says write_pos
+  // N, and a reader opening at N waits until the writer laps N —
+  // the mic would stay dead for ~the first run's length on the
+  // second call. The proof call requires a second call to work
+  // without a daemon restart, so this is asserted, not assumed.
+  const micRestart = await cmd("MICSTART");
+  check(
+    "mic restart: ok after stop",
+    micRestart.ok && micRestart.streaming && micRestart.sampleRate === 48000,
+    JSON.stringify(micRestart).slice(0, 160),
+  );
+  await sleep(1200);
+  const sRe1 = await cmd("STATUS");
+  await sleep(1000);
+  const sRe2 = await cmd("STATUS");
+  const micReDelta = sRe2.micFrames - sRe1.micFrames;
+  check(
+    "mic restart: frames advance at ~real time",
+    sRe1.ok && sRe1.micStreaming && micReDelta >= 40 && micReDelta <= 160,
+    `delta ${micReDelta} in ~1s`,
+  );
+  let micReOk = false;
+  let micReDetail = "";
+  try {
+    const fd = await fs.open("/dev/shm/sevyn-mic-audio", "r");
+    const head = Buffer.alloc(SHM.header);
+    await fd.read(head, 0, SHM.header, 0);
+    const wpos = head.readBigUInt64LE(32);
+    const latest = Number(wpos - 1n);
+    const chunk = Buffer.alloc(SHM.chunk);
+    await fd.read(
+      chunk,
+      0,
+      SHM.chunk,
+      SHM.header + (latest % SHM.chunkCount) * SHM.chunk,
+    );
+    const seq = chunk.readUInt32LE(0);
+    // With the reset, wpos restarts near 0 (~120 after 1.2 s);
+    // without it, wpos would still carry the first run's ~400+.
+    micReOk = wpos < 300n && seq === (latest + 1) * 2;
+    micReDetail = `wpos ${wpos}, seq ${seq} want ${(latest + 1) * 2}`;
+    await fd.close();
+  } catch (e) {
+    micReDetail = `read failed: ${e.message}`;
+  }
+  check("mic restart: ring reset, newest chunk seq complete", micReOk, micReDetail);
+  const micStop2 = await cmd("MICSTOP");
+  check("micstop (restart): ok", micStop2.ok && !micStop2.streaming);
 
   // --- shutdown ----------------------------------------------------------
   const bye = await cmd("SHUTDOWN");

@@ -1077,6 +1077,107 @@ async function main() {
         );
       }
       await rtcControl({ mode: "ok", reset: true });
+      // -- native media mode (DESIGN.md §6–§7): MEDIA verb + native join -----
+      // The mock's LiveKit URL (wss://mock.livekit/ws) resolves
+      // nowhere, so a native RTCCALL can never connect here — it
+      // must fail closed exactly like the bridge one above, and the
+      // failure must prove WHICH path was attempted:
+      //   * null bridge: the native join is attempted and fails,
+      //     and there is no bridge to fall back to.
+      //   * Chromium bridge: the native join fails, the bridge is
+      //     tried once as the §7.2 fallback, and that fails too.
+      // The real media flow is proven by test-native-media.mjs
+      // (real server, real frames); this section proves the
+      // commsd wiring: the MEDIA verb, the mode switch, the
+      // fallback, and the fail-closed behaviour.
+      r = await alice.c.cmd("MEDIA");
+      check(
+        "MEDIA reports the default mode (chromium)",
+        r.ok && r.media === "chromium",
+        JSON.stringify(r),
+      );
+      r = await alice.c.cmd("MEDIA native");
+      check(
+        "MEDIA native switches the mode live",
+        r.ok && r.media === "native",
+        JSON.stringify(r),
+      );
+      r = await alice.c.cmd("STATUS");
+      check(
+        "STATUS reports media: native",
+        r.ok && r.media === "native",
+        `media=${r.media}`,
+      );
+      const nativeMembershipsBefore = membershipsFor(
+        (await matrixState()).stateEvents,
+        aliceStateKey,
+      ).length;
+      r = await alice.c.cmd("RTCCALL !call:test.local --video");
+      check(
+        "native RTCCALL fails closed (mock LiveKit URL is unreachable)",
+        r.ok === false &&
+          typeof r.error === "string" &&
+          r.error.includes("LiveKit join failed"),
+        JSON.stringify(r),
+      );
+      if (bridge === "chromium") {
+        check(
+          "native join failure falls back to the bridge once (§7.2)",
+          r.ok === false &&
+            r.error.includes("native join failed") &&
+            r.error.includes("bridge fallback failed") &&
+            !r.error.includes("no media engine"),
+          JSON.stringify(r),
+        );
+      } else {
+        // Null bridge: the fallback is the signals-only no-op,
+        // which reports ok:false ("no media engine") — it must
+        // NOT count as a join. The call fails closed with the
+        // combined error, not a silent ringing call with no media.
+        check(
+          "native join failure has no media engine to fall back to (null bridge)",
+          r.ok === false &&
+            r.error.includes("native LiveKit join failed") &&
+            r.error.includes("bridge fallback failed") &&
+            r.error.includes("no media engine"),
+          JSON.stringify(r),
+        );
+      }
+      {
+        const c = await alice.c.cmd("CALLS");
+        const live = c.ok
+          ? c.calls.find(
+              (x) =>
+                x.rtc === true && ["ringing", "incoming", "connected"].includes(x.state),
+            )
+          : { callId: "(CALLS failed)" };
+        check(
+          "a failed native RTCCALL leaves no live RTC call",
+          c.ok && !live,
+          JSON.stringify(live),
+        );
+        const after = membershipsFor((await matrixState()).stateEvents, aliceStateKey);
+        const last = after[after.length - 1];
+        check(
+          "a failed native RTCCALL retracts its membership (join + empty leave)",
+          after.length === nativeMembershipsBefore + 2 &&
+            last &&
+            Object.keys(last.content || {}).length === 0,
+          `before=${nativeMembershipsBefore} after=${after.length} last=${JSON.stringify(last?.content)}`,
+        );
+      }
+      r = await alice.c.cmd("MEDIA chromium");
+      check(
+        "MEDIA chromium restores the default mode",
+        r.ok && r.media === "chromium",
+        JSON.stringify(r),
+      );
+      r = await alice.c.cmd("STATUS");
+      check(
+        "STATUS reports media: chromium again",
+        r.ok && r.media === "chromium",
+        `media=${r.media}`,
+      );
       // -- RCS skeleton ---------------------------------------------------------
       r = await alice.c.cmd("RCS STATUS");
       check(

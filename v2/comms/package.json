@@ -8,6 +8,7 @@
     "test": "node test-commsd.mjs"
   },
   "dependencies": {
+    "@livekit/rtc-node": "1.2.3",
     "matrix-js-sdk": "45.0.0",
     "node-indexeddb": "^6.0.3"
   },

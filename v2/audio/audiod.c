@@ -23,6 +23,16 @@
  *                     through the same hardware mixer
  *   SCAN [dir]        list playable files in dir (default /data)
  *                       with REAL probed durations
+ *   MICSTART          start mic capture into the /sevyn-mic-audio
+ *                       SHM ring (48 kHz mono s16, 10 ms chunks;
+ *                       see audio-shm.h). The capture thread owns
+ *                       the ring; commsd reads it. Idempotent.
+ *   MICSTOP           stop mic capture (the ring stays mapped)
+ *   LIVESTART         start live playout from the
+ *                       /sevyn-remote-audio SHM ring (commsd writes
+ *                       peer PCM into it; audiod plays it through
+ *                       the same ALSA device Music uses). Idempotent.
+ *   LIVESTOP          stop live playout (the ring stays mapped)
  *   SHUTDOWN          clean exit (tests)
  *
  * Error codes are stable strings the RN layer switches on:
@@ -59,6 +69,7 @@
 #include <alsa/asoundlib.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
 #include <signal.h>
@@ -69,6 +80,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -76,6 +88,7 @@
 #include <unistd.h>
 
 #include "audio-decode.h"
+#include "audio-shm.h"
 
 #define DEFAULT_SOCK "/run/sevyn-audio.sock"
 #define DEFAULT_DEVICE "default"
@@ -139,6 +152,47 @@ typedef struct playback_state {
 } playback_state_t;
 
 static playback_state_t g_st;
+
+/* ------------------------------------------------------------------ */
+/* live audio (calls) — mic capture + remote-audio playout            */
+/*                                                                     */
+/* Two SHM rings (audio-shm.h) move live PCM between audiod and       */
+/* commsd without touching the line protocol: audiod WRITES the mic   */
+/* ring (ALSA capture -> ring) and READS the remote ring (ring ->     */
+/* ALSA playback); commsd does the opposite. The rings stay mapped   */
+/* for the daemon's lifetime once created (camd's rule): a stop only  */
+/* stops the pump thread, so a reader's mapping never goes stale.     */
+/* Each direction has one pump thread; start/stop are idempotent     */
+/* and guarded by g_live.mu. Counters are the STATUS evidence: the    */
+/* mic reader (commsd) counts its own gaps; audiod counts what it     */
+/* published and what the live thread consumed / underran.            */
+/* ------------------------------------------------------------------ */
+
+typedef struct live_state {
+  pthread_mutex_t mu;
+  /* Mic capture (audiod writes /sevyn-mic-audio). */
+  bool mic_running;
+  bool mic_thread_running;
+  pthread_t mic_thread;
+  volatile sig_atomic_t mic_stop;
+  snd_pcm_t *mic_pcm;      /* owned by the mic thread while running */
+  int mic_rate;            /* negotiated capture rate (48000 normally) */
+  uint8_t *mic_shm;        /* mapped segment, NULL until first MICSTART */
+  int mic_shm_fd;
+  uint64_t mic_frames;     /* chunks published */
+  /* Remote playout (audiod reads /sevyn-remote-audio). */
+  bool live_running;
+  bool live_thread_running;
+  pthread_t live_thread;
+  volatile sig_atomic_t live_stop;
+  snd_pcm_t *live_pcm;     /* owned by the live thread while running */
+  uint8_t *live_shm;       /* mapped segment, NULL until first LIVESTART */
+  int live_shm_fd;
+  uint64_t live_frames;    /* chunks consumed */
+  uint64_t live_underruns; /* chunks played as silence (ring empty) */
+} live_state_t;
+
+static live_state_t g_live;
 
 /* Must hold g_st.mu. */
 static double state_position_sec_locked(void) {
@@ -442,6 +496,524 @@ static void stop_playback_locked(void) {
 }
 
 /* ------------------------------------------------------------------ */
+/* live audio (calls) — mic capture ring + remote-audio playout       */
+/*                                                                     */
+/* Two SHM rings (audio-shm.h). audiod WRITES the mic ring (ALSA     */
+/* capture -> ring) and READS the remote ring (ring -> ALSA           */
+/* playback); commsd does the opposite. The rings are created on     */
+/* first use and kept mapped for the daemon's lifetime (camd's rule)  */
+/* — a stop only stops the pump thread. Start/stop are idempotent.    */
+/* The pump threads own their ALSA handles as locals; shared state    */
+/* transitions happen only in the start/stop handlers (under          */
+/* g_live.mu), so a stop racing a start cannot clobber a new          */
+/* thread's handle. A stop waits at most one pump period (~10 ms):    */
+/* the capture read returns each period and the playout loop sleeps   */
+/* at most one chunk — no snd_pcm_drop cross-thread tricks.           */
+/* ------------------------------------------------------------------ */
+
+/* Create (or re-open) a SHM ring segment and (re)initialize its
+ * header. The writer owns the header; re-init resets the positions
+ * (a reader resyncs on the sequence jump, per the reader
+ * contract). Returns 0 with the base and fd set, or -1 (logged). */
+static int shm_ring_create(const char *name, uint64_t magic,
+                           uint8_t **base_out, int *fd_out) {
+  int fd = shm_open(name, O_CREAT | O_RDWR, 0600);
+  if (fd < 0) {
+    log_line("live: cannot create SHM ring %s: %s", name, strerror(errno));
+    return -1;
+  }
+  if (ftruncate(fd, AUD_SHM_SIZE) != 0) {
+    log_line("live: cannot size SHM ring %s: %s", name, strerror(errno));
+    close(fd);
+    return -1;
+  }
+  uint8_t *base =
+      mmap(NULL, AUD_SHM_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  if (base == MAP_FAILED) {
+    log_line("live: cannot map SHM ring %s: %s", name, strerror(errno));
+    close(fd);
+    return -1;
+  }
+  struct aud_shm_header *h = (struct aud_shm_header *)base;
+  h->magic = magic;
+  h->sample_rate = AUD_SHM_SAMPLE_RATE;
+  h->channels = AUD_SHM_CHANNELS;
+  h->frame_samples = AUD_SHM_FRAME_SAMPLES;
+  h->chunk_bytes = AUD_SHM_CHUNK_BYTES;
+  h->chunk_count = AUD_SHM_CHUNK_COUNT;
+  h->reserved0 = 0;
+  memset(h->reserved, 0, sizeof(h->reserved));
+  __atomic_store_n(&h->write_pos, 0, __ATOMIC_RELEASE);
+  __atomic_store_n(&h->read_pos, 0, __ATOMIC_RELEASE);
+  *base_out = base;
+  *fd_out = fd;
+  return 0;
+}
+
+/* Reset a ring for a fresh run: positions back to zero and chunk
+ * seqs cleared, so a reader opening after START sees chunk 0 next.
+ * Without this, a restart reuses the previous run's tail: the
+ * writer starts at chunk 0 while the header still says write_pos
+ * N, so a reader opening at N waits until the writer laps N —
+ * the mic stays dead for ~the previous call's length on the
+ * second call (the §9 proof requires a second call to work
+ * without a daemon restart). Called under g_live.mu, before the
+ * pump thread starts (the old thread is joined by then, so no
+ * writer is active). */
+static void shm_ring_reset(uint8_t *base) {
+  struct aud_shm_header *h = (struct aud_shm_header *)base;
+  __atomic_store_n(&h->write_pos, 0, __ATOMIC_RELEASE);
+  __atomic_store_n(&h->read_pos, 0, __ATOMIC_RELEASE);
+  memset(base + AUD_SHM_HEADER_SIZE, 0,
+         AUD_SHM_SIZE - AUD_SHM_HEADER_SIZE);
+}
+
+/* Open the capture device. Tries "default" first, then
+ * "hw:<card>,0" (the probed card — "default" has no capture side
+ * on some HDA setups). Negotiates S16_LE, mono, 48 kHz (or the
+ * nearest rate — recorded in *rate_out; the reader resamples).
+ * Returns 0 with *out set, or -1 with err filled. */
+static int mic_open_capture(snd_pcm_t **out, int *rate_out, char *err,
+                            size_t err_cap) {
+  snd_pcm_t *pcm = NULL;
+  int rc = snd_pcm_open(&pcm, g_device, SND_PCM_STREAM_CAPTURE, 0);
+  if (rc < 0 && g_card >= 0) {
+    char hw[32];
+    snprintf(hw, sizeof(hw), "hw:%d,0", g_card);
+    rc = snd_pcm_open(&pcm, hw, SND_PCM_STREAM_CAPTURE, 0);
+  }
+  if (rc < 0) {
+    snprintf(err, err_cap, "cannot open capture device: %s",
+             snd_strerror(rc));
+    return -1;
+  }
+  snd_pcm_hw_params_t *params = NULL;
+  snd_pcm_hw_params_alloca(&params);
+  snd_pcm_hw_params_any(pcm, params);
+  snd_pcm_hw_params_set_access(pcm, params, SND_PCM_ACCESS_RW_INTERLEAVED);
+  snd_pcm_hw_params_set_format(pcm, params, SND_PCM_FORMAT_S16_LE);
+  snd_pcm_hw_params_set_channels(pcm, params, AUD_SHM_CHANNELS);
+  unsigned int rate = AUD_SHM_SAMPLE_RATE;
+  rc = snd_pcm_hw_params_set_rate_near(pcm, params, &rate, 0);
+  if (rc < 0) {
+    snprintf(err, err_cap, "cannot set capture rate: %s", snd_strerror(rc));
+    snd_pcm_close(pcm);
+    return -1;
+  }
+  snd_pcm_uframes_t period = AUD_SHM_FRAME_SAMPLES;
+  (void)snd_pcm_hw_params_set_period_size_near(pcm, params, &period, 0);
+  snd_pcm_uframes_t buffer = AUD_SHM_FRAME_SAMPLES * 4;
+  (void)snd_pcm_hw_params_set_buffer_size_near(pcm, params, &buffer);
+  rc = snd_pcm_hw_params(pcm, params);
+  if (rc < 0) {
+    snprintf(err, err_cap, "cannot configure capture device: %s",
+             snd_strerror(rc));
+    snd_pcm_close(pcm);
+    return -1;
+  }
+  *out = pcm;
+  *rate_out = (int)rate;
+  return 0;
+}
+
+/* Open the live-playback device: S16_LE, mono, exactly 48 kHz
+ * (the ring's contract — the writer resamples, never audiod).
+ * Returns 0 with *out set, or -1 with err filled. */
+static int live_open_playback(snd_pcm_t **out, char *err, size_t err_cap) {
+  snd_pcm_t *pcm = NULL;
+  int rc = snd_pcm_open(&pcm, g_device, SND_PCM_STREAM_PLAYBACK, 0);
+  if (rc < 0) {
+    snprintf(err, err_cap, "cannot open audio device %s: %s", g_device,
+             snd_strerror(rc));
+    return -1;
+  }
+  snd_pcm_hw_params_t *params = NULL;
+  snd_pcm_hw_params_alloca(&params);
+  snd_pcm_hw_params_any(pcm, params);
+  snd_pcm_hw_params_set_access(pcm, params, SND_PCM_ACCESS_RW_INTERLEAVED);
+  snd_pcm_hw_params_set_format(pcm, params, SND_PCM_FORMAT_S16_LE);
+  snd_pcm_hw_params_set_channels(pcm, params, AUD_SHM_CHANNELS);
+  unsigned int rate = AUD_SHM_SAMPLE_RATE;
+  rc = snd_pcm_hw_params_set_rate_near(pcm, params, &rate, 0);
+  if (rc < 0 || rate != AUD_SHM_SAMPLE_RATE) {
+    snprintf(err, err_cap, "audio device refuses sample rate %u",
+             AUD_SHM_SAMPLE_RATE);
+    snd_pcm_close(pcm);
+    return -1;
+  }
+  rc = snd_pcm_hw_params(pcm, params);
+  if (rc < 0) {
+    snprintf(err, err_cap, "cannot configure audio device: %s",
+             snd_strerror(rc));
+    snd_pcm_close(pcm);
+    return -1;
+  }
+  *out = pcm;
+  return 0;
+}
+
+static void timespec_add_ms(struct timespec *ts, long ms);
+
+static void *mic_thread_fn(void *arg) {
+  (void)arg;
+  snd_pcm_t *pcm;
+  uint8_t *shm;
+  pthread_mutex_lock(&g_live.mu);
+  pcm = g_live.mic_pcm;
+  shm = g_live.mic_shm;
+  pthread_mutex_unlock(&g_live.mu);
+  int16_t *buf = malloc(AUD_SHM_CHUNK_BYTES);
+  if (buf == NULL) {
+    log_line("live: mic thread cannot allocate chunk buffer");
+    snd_pcm_close(pcm);
+    return NULL;
+  }
+  uint64_t n = 0;
+  /* Real-time pacing: a capture device that returns faster than
+   * real time (the null PCM returns instantly; some virtual
+   * devices do the same) must not let this thread spin and flood
+   * the ring. On real hardware the read blocks a full period, so
+   * the deadline is already past and the sleep costs nothing. */
+  struct timespec deadline;
+  clock_gettime(CLOCK_MONOTONIC, &deadline);
+  while (!g_live.mic_stop) {
+    /* Fill exactly one chunk, tolerating short reads. A partial
+     * chunk at stop time is dropped, never published. */
+    size_t got = 0;
+    while (got < AUD_SHM_FRAME_SAMPLES && !g_live.mic_stop) {
+      snd_pcm_sframes_t r = snd_pcm_readi(
+          pcm, buf + got, AUD_SHM_FRAME_SAMPLES - got);
+      if (r == -EPIPE) {
+        snd_pcm_prepare(pcm);
+        continue;
+      }
+      if (r < 0) {
+        log_line("live: mic read error: %s", snd_strerror((int)r));
+        snd_pcm_prepare(pcm);
+        continue;
+      }
+      got += (size_t)r;
+    }
+    if (got < AUD_SHM_FRAME_SAMPLES)
+      break; /* stopping mid-chunk */
+    uint8_t *chunk = aud_shm_chunk(shm, n);
+    uint32_t seq = aud_shm_chunk_seq(n);
+    aud_shm_begin_write(chunk, seq);
+    memcpy(chunk + 4, buf, AUD_SHM_CHUNK_BYTES);
+    aud_shm_end_write(chunk, seq);
+    struct aud_shm_header *h = (struct aud_shm_header *)shm;
+    __atomic_store_n(&h->write_pos, n + 1, __ATOMIC_RELEASE);
+    pthread_mutex_lock(&g_live.mu);
+    g_live.mic_frames++;
+    pthread_mutex_unlock(&g_live.mu);
+    n++;
+    timespec_add_ms(&deadline, 10);
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    if (deadline.tv_sec < now.tv_sec ||
+        (deadline.tv_sec == now.tv_sec && deadline.tv_nsec <= now.tv_nsec)) {
+      deadline = now; /* behind schedule: reset, never catch up */
+    } else {
+      (void)clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &deadline, NULL);
+    }
+  }
+  free(buf);
+  snd_pcm_close(pcm);
+  return NULL;
+}
+
+/* Add `ms` milliseconds to a monotonic timespec. */
+static void timespec_add_ms(struct timespec *ts, long ms) {
+  ts->tv_sec += ms / 1000;
+  ts->tv_nsec += (ms % 1000) * 1000000L;
+  if (ts->tv_nsec >= 1000000000L) {
+    ts->tv_sec += 1;
+    ts->tv_nsec -= 1000000000L;
+  }
+}
+
+static void *live_thread_fn(void *arg) {
+  (void)arg;
+  snd_pcm_t *pcm;
+  uint8_t *shm;
+  pthread_mutex_lock(&g_live.mu);
+  pcm = g_live.live_pcm;
+  shm = g_live.live_shm;
+  pthread_mutex_unlock(&g_live.mu);
+  static const int16_t silence[AUD_SHM_FRAME_SAMPLES] = {0};
+  int16_t *buf = malloc(AUD_SHM_CHUNK_BYTES);
+  if (buf == NULL) {
+    log_line("live: live thread cannot allocate chunk buffer");
+    snd_pcm_close(pcm);
+    return NULL;
+  }
+  /* Real-time pacing: one chunk per 10 ms from a monotonic
+   * origin. A write that runs long (hardware buffer full) resets
+   * the origin instead of trying to catch up — the peer's stream
+   * is live, and late audio is worse than a gap. */
+  struct timespec deadline;
+  clock_gettime(CLOCK_MONOTONIC, &deadline);
+  uint64_t n = 0;
+  while (!g_live.live_stop) {
+    struct aud_shm_header *h = (struct aud_shm_header *)shm;
+    uint8_t *chunk = aud_shm_chunk(shm, n);
+    uint32_t seq = aud_shm_read_seq(chunk);
+    uint32_t want = aud_shm_chunk_seq(n);
+    const int16_t *samples = silence;
+    if (seq == want) {
+      memcpy(buf, chunk + 4, AUD_SHM_CHUNK_BYTES);
+      samples = buf;
+      n++;
+      pthread_mutex_lock(&g_live.mu);
+      g_live.live_frames++;
+      pthread_mutex_unlock(&g_live.mu);
+    } else if ((seq & ~1u) > want) {
+      /* Overrun: the writer lapped us by more than the ring
+       * (the slot holds a later chunk — complete, or mid-write
+       * with an even part ahead of ours). Jump to the freshest
+       * chunk and wait for it; the gap is logged once per jump
+       * (the counter in STATUS is the record). An odd seq whose
+       * even part IS ours means the writer is mid-chunk on our
+       * chunk — that waits below, it is not an overrun. */
+      uint64_t wpos =
+          __atomic_load_n(&h->write_pos, __ATOMIC_ACQUIRE);
+      log_line("live: playout overrun, jumping to chunk %llu",
+               (unsigned long long)wpos);
+      n = wpos;
+      pthread_mutex_lock(&g_live.mu);
+      g_live.live_underruns++;
+      pthread_mutex_unlock(&g_live.mu);
+    } else {
+      /* Ring empty (chunk not yet written, or the writer is
+       * mid-chunk on ours): silence. */
+      pthread_mutex_lock(&g_live.mu);
+      g_live.live_underruns++;
+      pthread_mutex_unlock(&g_live.mu);
+    }
+    __atomic_store_n(&h->read_pos, n, __ATOMIC_RELEASE);
+    /* Write the chunk, tolerating partial writes. */
+    size_t written = 0;
+    while (written < AUD_SHM_FRAME_SAMPLES && !g_live.live_stop) {
+      snd_pcm_sframes_t r = snd_pcm_writei(
+          pcm, samples + written, AUD_SHM_FRAME_SAMPLES - written);
+      if (r == -EPIPE) {
+        snd_pcm_prepare(pcm);
+        continue;
+      }
+      if (r < 0) {
+        log_line("live: playout write error: %s", snd_strerror((int)r));
+        snd_pcm_prepare(pcm);
+        continue;
+      }
+      written += (size_t)r;
+    }
+    if (g_live.live_stop)
+      break;
+    timespec_add_ms(&deadline, 10);
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    if (deadline.tv_sec < now.tv_sec ||
+        (deadline.tv_sec == now.tv_sec && deadline.tv_nsec <= now.tv_nsec)) {
+      deadline = now; /* behind schedule: reset, never catch up */
+    } else {
+      (void)clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &deadline, NULL);
+    }
+  }
+  free(buf);
+  snd_pcm_close(pcm);
+  return NULL;
+}
+
+/* Start/stop helpers: shared state transitions happen here, under
+ * g_live.mu; the threads own their ALSA handles as locals and
+ * never write shared state on exit. */
+static void fail_json(char *out, size_t cap, const char *code,
+                      const char *msg);
+static void cmd_micstart(char *out, size_t cap) {
+  pthread_mutex_lock(&g_live.mu);
+  if (g_live.mic_running) {
+    int rate = g_live.mic_rate;
+    pthread_mutex_unlock(&g_live.mu);
+    snprintf(out, cap,
+             "{\"ok\":true,\"streaming\":true,\"sampleRate\":%d,"
+             "\"channels\":1,\"shm\":\"%s\"}\n",
+             rate, AUD_SHM_MIC_NAME);
+    return;
+  }
+  if (g_live.mic_shm == NULL) {
+    if (shm_ring_create(AUD_SHM_MIC_NAME, AUD_SHM_MIC_MAGIC,
+                        &g_live.mic_shm, &g_live.mic_shm_fd) != 0) {
+      pthread_mutex_unlock(&g_live.mu);
+      fail_json(out, cap, "no-audio-device", "cannot create mic SHM ring");
+      return;
+    }
+  } else {
+    /* Reuse: reset the ring so the new run starts at chunk 0 (a
+     * stale write_pos would leave the mic dead until the writer
+     * laps the previous run's tail). */
+    shm_ring_reset(g_live.mic_shm);
+  }
+  char err[256];
+  snd_pcm_t *pcm = NULL;
+  int rate = 0;
+  if (mic_open_capture(&pcm, &rate, err, sizeof(err)) != 0) {
+    pthread_mutex_unlock(&g_live.mu);
+    fail_json(out, cap, "no-audio-device", err);
+    return;
+  }
+  struct aud_shm_header *h = (struct aud_shm_header *)g_live.mic_shm;
+  h->sample_rate = (uint32_t)rate;
+  g_live.mic_pcm = pcm;
+  g_live.mic_rate = rate;
+  g_live.mic_stop = 0;
+  g_live.mic_running = true;
+  g_live.mic_thread_running = true;
+  if (pthread_create(&g_live.mic_thread, NULL, mic_thread_fn, NULL) != 0) {
+    snd_pcm_close(pcm);
+    g_live.mic_pcm = NULL;
+    g_live.mic_running = false;
+    g_live.mic_thread_running = false;
+    pthread_mutex_unlock(&g_live.mu);
+    fail_json(out, cap, "no-audio-device", "cannot start mic thread");
+    return;
+  }
+  pthread_mutex_unlock(&g_live.mu);
+  log_line("live: mic capture started (%d Hz)", rate);
+  snprintf(out, cap,
+           "{\"ok\":true,\"streaming\":true,\"sampleRate\":%d,"
+           "\"channels\":1,\"shm\":\"%s\"}\n",
+           rate, AUD_SHM_MIC_NAME);
+}
+
+static void cmd_micstop(char *out, size_t cap) {
+  pthread_mutex_lock(&g_live.mu);
+  if (!g_live.mic_running) {
+    pthread_mutex_unlock(&g_live.mu);
+    snprintf(out, cap, "{\"ok\":true,\"streaming\":false}\n");
+    return;
+  }
+  g_live.mic_running = false;
+  g_live.mic_stop = 1;
+  pthread_t th = g_live.mic_thread;
+  pthread_mutex_unlock(&g_live.mu);
+  pthread_join(th, NULL);
+  pthread_mutex_lock(&g_live.mu);
+  g_live.mic_pcm = NULL;
+  g_live.mic_thread_running = false;
+  pthread_mutex_unlock(&g_live.mu);
+  log_line("live: mic capture stopped");
+  snprintf(out, cap, "{\"ok\":true,\"streaming\":false}\n");
+}
+
+static void cmd_livestart(char *out, size_t cap) {
+  pthread_mutex_lock(&g_live.mu);
+  if (g_live.live_running) {
+    pthread_mutex_unlock(&g_live.mu);
+    snprintf(out, cap, "{\"ok\":true,\"streaming\":true,\"shm\":\"%s\"}\n",
+             AUD_SHM_REMOTE_NAME);
+    return;
+  }
+  if (g_live.live_shm == NULL) {
+    if (shm_ring_create(AUD_SHM_REMOTE_NAME, AUD_SHM_REMOTE_MAGIC,
+                        &g_live.live_shm, &g_live.live_shm_fd) != 0) {
+      pthread_mutex_unlock(&g_live.mu);
+      fail_json(out, cap, "no-audio-device",
+                "cannot create remote-audio SHM ring");
+      return;
+    }
+  } else {
+    /* Reuse: reset the ring so the new run starts at chunk 0. */
+    shm_ring_reset(g_live.live_shm);
+  }
+  char err[256];
+  snd_pcm_t *pcm = NULL;
+  if (live_open_playback(&pcm, err, sizeof(err)) != 0) {
+    pthread_mutex_unlock(&g_live.mu);
+    fail_json(out, cap, "no-audio-device", err);
+    return;
+  }
+  g_live.live_pcm = pcm;
+  g_live.live_stop = 0;
+  g_live.live_running = true;
+  g_live.live_thread_running = true;
+  if (pthread_create(&g_live.live_thread, NULL, live_thread_fn, NULL) != 0) {
+    snd_pcm_close(pcm);
+    g_live.live_pcm = NULL;
+    g_live.live_running = false;
+    g_live.live_thread_running = false;
+    pthread_mutex_unlock(&g_live.mu);
+    fail_json(out, cap, "no-audio-device", "cannot start live thread");
+    return;
+  }
+  pthread_mutex_unlock(&g_live.mu);
+  log_line("live: remote-audio playout started");
+  snprintf(out, cap, "{\"ok\":true,\"streaming\":true,\"shm\":\"%s\"}\n",
+           AUD_SHM_REMOTE_NAME);
+}
+
+static void cmd_livestop(char *out, size_t cap) {
+  pthread_mutex_lock(&g_live.mu);
+  if (!g_live.live_running) {
+    pthread_mutex_unlock(&g_live.mu);
+    snprintf(out, cap, "{\"ok\":true,\"streaming\":false}\n");
+    return;
+  }
+  g_live.live_running = false;
+  g_live.live_stop = 1;
+  pthread_t th = g_live.live_thread;
+  pthread_mutex_unlock(&g_live.mu);
+  pthread_join(th, NULL);
+  pthread_mutex_lock(&g_live.mu);
+  g_live.live_pcm = NULL;
+  g_live.live_thread_running = false;
+  pthread_mutex_unlock(&g_live.mu);
+  log_line("live: remote-audio playout stopped");
+  snprintf(out, cap, "{\"ok\":true,\"streaming\":false}\n");
+}
+
+/* Stop both live directions (shutdown path). Called from main()
+ * after the accept loop exits; joins any running pump threads,
+ * then unmaps + unlinks the rings. */
+static void stop_live_all(void) {
+  pthread_mutex_lock(&g_live.mu);
+  pthread_t mic_th = 0, live_th = 0;
+  bool mic_run = g_live.mic_running, live_run = g_live.live_running;
+  if (mic_run) {
+    g_live.mic_running = false;
+    g_live.mic_stop = 1;
+    mic_th = g_live.mic_thread;
+  }
+  if (live_run) {
+    g_live.live_running = false;
+    g_live.live_stop = 1;
+    live_th = g_live.live_thread;
+  }
+  pthread_mutex_unlock(&g_live.mu);
+  if (mic_run)
+    pthread_join(mic_th, NULL);
+  if (live_run)
+    pthread_join(live_th, NULL);
+  pthread_mutex_lock(&g_live.mu);
+  g_live.mic_pcm = NULL;
+  g_live.mic_thread_running = false;
+  g_live.live_pcm = NULL;
+  g_live.live_thread_running = false;
+  if (g_live.mic_shm != NULL) {
+    munmap(g_live.mic_shm, AUD_SHM_SIZE);
+    close(g_live.mic_shm_fd);
+    shm_unlink(AUD_SHM_MIC_NAME);
+    g_live.mic_shm = NULL;
+  }
+  if (g_live.live_shm != NULL) {
+    munmap(g_live.live_shm, AUD_SHM_SIZE);
+    close(g_live.live_shm_fd);
+    shm_unlink(AUD_SHM_REMOTE_NAME);
+    g_live.live_shm = NULL;
+  }
+  pthread_mutex_unlock(&g_live.mu);
+}
+
+/* ------------------------------------------------------------------ */
 /* command handlers — each writes exactly one JSON line to `out`       */
 /* ------------------------------------------------------------------ */
 
@@ -475,25 +1047,48 @@ static void status_json_locked(char *out, size_t cap) {
     path_esc[0] = '\0';
   char err_esc[256];
   json_escape_into(err_esc, sizeof(err_esc), g_st.error);
+  /* Live-audio snapshot (lock order: g_st.mu, then g_live.mu). */
+  pthread_mutex_lock(&g_live.mu);
+  bool mic_streaming = g_live.mic_running;
+  int mic_rate = g_live.mic_rate;
+  uint64_t mic_frames = g_live.mic_frames;
+  bool live_streaming = g_live.live_running;
+  uint64_t live_frames = g_live.live_frames;
+  uint64_t live_underruns = g_live.live_underruns;
+  pthread_mutex_unlock(&g_live.mu);
   if (g_st.path != NULL) {
     snprintf(out, cap,
              "{\"ok\":true,\"available\":%s,\"playing\":%s,\"paused\":%s,"
              "\"positionSec\":%.3f,\"durationSec\":%.3f,\"volume\":%d,"
              "\"mixerVolume\":%d,"
              "\"track\":{\"path\":\"%s\",\"format\":\"%s\",\"durationSec\":%.3f},"
-             "\"error\":\"%s\"}\n",
+             "\"error\":\"%s\","
+             "\"micStreaming\":%s,\"micRate\":%d,\"micFrames\":%llu,"
+             "\"liveStreaming\":%s,\"liveFrames\":%llu,\"liveUnderruns\":%llu}\n",
              g_st.device_available ? "true" : "false",
              g_st.playing ? "true" : "false", g_st.paused ? "true" : "false",
              state_position_sec_locked(), state_duration_sec_locked(), g_st.volume,
              g_st.mixer_volume,
-             path_esc, g_st.info.format, g_st.info.duration_sec, err_esc);
+             path_esc, g_st.info.format, g_st.info.duration_sec, err_esc,
+             mic_streaming ? "true" : "false", mic_rate,
+             (unsigned long long)mic_frames,
+             live_streaming ? "true" : "false",
+             (unsigned long long)live_frames,
+             (unsigned long long)live_underruns);
   } else {
     snprintf(out, cap,
              "{\"ok\":true,\"available\":%s,\"playing\":false,\"paused\":false,"
              "\"positionSec\":0,\"durationSec\":0,\"volume\":%d,\"mixerVolume\":%d,"
-             "\"track\":null,\"error\":\"%s\"}\n",
+             "\"track\":null,\"error\":\"%s\","
+             "\"micStreaming\":%s,\"micRate\":%d,\"micFrames\":%llu,"
+             "\"liveStreaming\":%s,\"liveFrames\":%llu,\"liveUnderruns\":%llu}\n",
              g_st.device_available ? "true" : "false", g_st.volume,
-             g_st.mixer_volume, err_esc);
+             g_st.mixer_volume, err_esc,
+             mic_streaming ? "true" : "false", mic_rate,
+             (unsigned long long)mic_frames,
+             live_streaming ? "true" : "false",
+             (unsigned long long)live_frames,
+             (unsigned long long)live_underruns);
   }
 }
 
@@ -942,6 +1537,14 @@ static int dispatch_line(const char *line, char *out, size_t cap) {
     cmd_mixervolume(arg, out, cap);
   else if (strcmp(cmd, "SCAN") == 0)
     cmd_scan(arg, out, cap);
+  else if (strcmp(cmd, "MICSTART") == 0)
+    cmd_micstart(out, cap);
+  else if (strcmp(cmd, "MICSTOP") == 0)
+    cmd_micstop(out, cap);
+  else if (strcmp(cmd, "LIVESTART") == 0)
+    cmd_livestart(out, cap);
+  else if (strcmp(cmd, "LIVESTOP") == 0)
+    cmd_livestop(out, cap);
   else if (strcmp(cmd, "SHUTDOWN") == 0) {
     snprintf(out, cap, "{\"ok\":true}\n");
     return 1;
@@ -1276,6 +1879,8 @@ int main(int argc, char **argv) {
 
   memset(&g_st, 0, sizeof(g_st));
   pthread_mutex_init(&g_st.mu, NULL);
+  memset(&g_live, 0, sizeof(g_live));
+  pthread_mutex_init(&g_live.mu, NULL);
   /* Pacing waits on this condition with CLOCK_MONOTONIC deadlines
    * (see pace_wait_locked): the default condition clock is
    * CLOCK_REALTIME, which would interpret a monotonic deadline as a
@@ -1341,10 +1946,12 @@ int main(int argc, char **argv) {
     }
   }
 
-  /* Clean shutdown: stop playback, close the decoder + device. */
+  /* Clean shutdown: stop playback + live pumps, close the decoder
+   * + device, unmap + unlink the live-audio rings. */
   pthread_mutex_lock(&g_st.mu);
   stop_playback_locked();
   pthread_mutex_unlock(&g_st.mu);
+  stop_live_all();
   if (g_listen_fd >= 0)
     close(g_listen_fd);
   unlink(g_sock_path);

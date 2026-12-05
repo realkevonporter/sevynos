@@ -208,6 +208,36 @@ async function main() {
   await forwarded("rtcjoin", ["rtcjoin", "somecallid"]);
   await forwarded("rtcleave", ["rtcleave"]);
 
+  // Native media path (DESIGN.md §6–§7): `comms media` reports the
+  // RTC media path and `comms media native|chromium` switches it
+  // live. Unlike the verbs above, MEDIA needs no login — it just
+  // reports/sets the daemon's mode — so a successful forward is
+  // exit 0 with the daemon's JSON, not the "not logged in" error.
+  // (The in-guest m10 native section drives the mode through this
+  // forwarder; without it `comms media native` fell through to
+  // usage and the mode could not be switched from the Terminal.)
+  const mediaOk = async (name, args, want) => {
+    const res = await run(BIN, ["comms", ...args], env);
+    check(
+      name,
+      res.code === 0 && res.out.includes(`"media":"${want}"`),
+      `code=${res.code} out=${res.out.trim().slice(0, 80)}`,
+    );
+  };
+  await mediaOk("media reports the default mode (chromium)", ["media"], "chromium");
+  await mediaOk("media native switches the mode live", ["media", "native"], "native");
+  await mediaOk(
+    "media chromium restores the default mode",
+    ["media", "chromium"],
+    "chromium",
+  );
+  r = await run(BIN, ["comms", "media", "bogus"], env);
+  check(
+    "media with an unknown mode is a usage error",
+    r.code === 1 && r.out.trim() === "" && r.err.includes("sevyn comms"),
+    `code=${r.code} out=${r.out.trim().slice(0, 40)}`,
+  );
+
   // An unknown verb still falls through to usage: exit 1, empty
   // stdout, usage on stderr.
   r = await run(BIN, ["comms", "frobnicate"], env);

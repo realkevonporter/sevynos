@@ -13,7 +13,10 @@
 //      null bridge, once with the Chromium bridge (SEVYN_M10_CHROME
 //      points at the built Chromium; the frames assertion is
 //      skipped where the host blocks UDP, and media is then proven
-//      in-guest). Exit 0 = full pass.
+//      in-guest). Then v2/comms/test-cli.mjs (the `sevyn comms`
+//      exit-code contract) and v2/comms/test-native-media.mjs
+//      (two rtc-node Rooms against a real livekit-server — audio
+//      + video frames, no Chromium). Exit 0 = full pass.
 //   1. Regression boot (-kernel/-initrd + the data disk, now
 //      LABEL=SEVYN_DATA) at 1920x1080 with sevyn.mockcomms=1: the M9
 //      polish still intact (full-screen shell at 1920x1080, the M7
@@ -24,7 +27,11 @@
 //      daemon, alice logs in against the mock homeserver, Messages
 //      lists the mock rooms, alice sends + bob replies (plain and
 //      encrypted), a video call rings → answers → media connects
-//      (frames flowing on both bridges) → hangs up, and the RCS
+//      (frames flowing on both bridges) → hangs up, the native
+//      media path proves its lifecycle (MEDIA native → native
+//      RTCCALL fails closed against the mock LiveKit URL, the §7.2
+//      fallback to the Chromium bridge is logged, no orphan call
+//      is left, MEDIA chromium restores the default), and the RCS
 //      skeleton proves REGISTER + OPTIONS + INVITE + MSRP + BYE
 //      against the mock ACS.
 //   2. Real matrix.org (CI only, env-gated): SEVYN_V2_M10_MATRIX_REAL=1
@@ -839,6 +846,21 @@ async function nodeHarnessGate() {
   await execAsync("node", [join(ROOT, "comms", "test-cli.mjs")], {
     env: { ...process.env },
   });
+  // The native media path (DESIGN.md §9): two rtc-node Rooms
+  // against a real livekit-server — audio frames + video frames,
+  // no Chromium anywhere. The server binary is downloaded once
+  // (sha256-pinned, exact prod version) and cached under the
+  // build dir; the test skips the media legs with an explicit
+  // note where the host blocks UDP (sandbox) and proves the
+  // signal plane instead — the full media proof then runs on the
+  // CI host, where UDP works, and in-guest below.
+  console.log("m10 step 0: test-native-media.mjs (real livekit-server, no Chromium)...");
+  await execAsync("node", [join(ROOT, "comms", "test-native-media.mjs")], {
+    env: {
+      ...process.env,
+      LIVEKIT_SERVER_CACHE: join(OUT, "livekit-server-cache"),
+    },
+  });
 }
 
 async function main() {
@@ -1387,6 +1409,61 @@ async function main() {
         ? "hangup succeeded (app probe no ops under TCG)"
         : "no ops",
   );
+
+  // Native media path (DESIGN.md §9): the daemon starts in the
+  // default chromium mode. Switch to native, prove the switch
+  // landed (the daemon mirrors media-mode to the serial console),
+  // then RTCCALL against the mock backend. The mock's LiveKit URL
+  // (wss://mock.livekit/ws) resolves nowhere, so the native join
+  // must fail and the §7.2 fallback to the real Chromium bridge
+  // must fail too — the call fails closed (rtccall exits 1, the
+  // rtc-native-fallback line is on the serial console) and leaves
+  // no orphan (a no-arg hangup finds nothing to hang up). Media
+  // flow itself is proven on the host by test-native-media.mjs
+  // (step 0, real server, real frames); this section proves the
+  // in-guest lifecycle. Restore chromium before Step 2 so the
+  // rest of the run keeps the default mode.
+  const nativeBefore = logLines(b.logPath).length;
+  const mediaNativeOk = await termCmd(b, "comms media native");
+  check("comms: media native switches the mode (CLI forwarder)", !!mediaNativeOk);
+  const mediaModeNative = await waitForLog(
+    b.logPath,
+    /"kind":"media-mode","media":"native"/,
+    60000,
+    nativeBefore,
+  );
+  check(
+    "comms: daemon reports media-mode native on the serial console",
+    !!mediaModeNative,
+  );
+  const rtccallCode = await termCmdAny(
+    b,
+    "comms rtccall !call:test.local --video",
+    180000,
+  );
+  check(
+    "comms: native RTCCALL fails closed (mock LiveKit URL unreachable)",
+    rtccallCode !== null && rtccallCode !== 0,
+    `exit=${rtccallCode}`,
+  );
+  const fallbackLogged = await waitForLog(
+    b.logPath,
+    /"kind":"rtc-native-fallback"/,
+    60000,
+    nativeBefore,
+  );
+  check(
+    "comms: native join failure fell back to the bridge once (§7.2)",
+    !!fallbackLogged,
+  );
+  const hangupAfterNative = await termCmdAny(b, "comms hangup", 60000);
+  check(
+    "comms: no orphan call after the failed native RTCCALL (hangup finds nothing)",
+    hangupAfterNative !== null && hangupAfterNative !== 0,
+    `exit=${hangupAfterNative}`,
+  );
+  const mediaChromiumOk = await termCmd(b, "comms media chromium");
+  check("comms: media chromium restores the default mode", !!mediaChromiumOk);
 
   // Step 2: real matrix.org (env-gated, off by default). The mock
   // session logs out first (the daemon holds one account), then the
