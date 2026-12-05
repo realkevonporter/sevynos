@@ -2,7 +2,7 @@
 """Copy binaries plus their shared-library closure into a rootfs stage dir.
 
 Usage:
-  copy-closure.py <sysroot> <stage> <src:dst> [<src:dst> ...]
+  copy-closure.py [--extra-lib-dir <dir>]... <sysroot> <stage> <src:dst> [<src:dst> ...]
 
 Each <src:dst> pair names a binary on the build host (src) and where it
 belongs in the stage (dst, absolute, e.g. /usr/local/bin/sevyn-statusd).
@@ -10,6 +10,18 @@ Libraries are resolved with the sysroot's dynamic loader
 (<sysroot>/lib64/ld-linux-x86-64.so.2 --list) against the sysroot's lib
 dirs, then copied into the stage at their sysroot-relative paths, so the
 stage ends up with the same layout the loader expects.
+
+--extra-lib-dir <dir> (repeatable) adds a directory to the loader's
+search path when listing a binary's closure, for libraries that live
+outside the sysroot and are staged explicitly by the caller. The
+classic case is videod's ffmpeg libs: they live in the ffmpeg install
+prefix, not the sysroot, so without the prefix on the loader's path
+the listing fails hard ("cannot open shared object file") on any
+host whose own ld cache has no libavformat — the kvm-1 failure.
+Libraries resolved from an extra dir are NOT copied here (copy_into
+would stage them at their host path, which is wrong for a private
+prefix); the caller stages them explicitly at their image path.
+Any other missing library still fails loudly, exactly as before.
 
 Symlinks are preserved (and their targets copied too). The loader itself
 is copied as well. Run `ldconfig -r <stage>` afterwards to build the
@@ -64,7 +76,7 @@ def find_loader(sysroot):
     return None
 
 
-def loader_list(sysroot, binary):
+def loader_list(sysroot, binary, extra_dirs=()):
     loader = find_loader(sysroot)
     if loader is None:
         print("error: no dynamic loader found for sysroot", sysroot, file=sys.stderr)
@@ -73,7 +85,7 @@ def loader_list(sysroot, binary):
         loader,
         "--list",
         "--library-path",
-        ":".join(lib_dirs(sysroot)),
+        ":".join(lib_dirs(sysroot) + list(extra_dirs)),
         binary,
     ]
     r = subprocess.run(cmd, capture_output=True, text=True)
@@ -202,13 +214,34 @@ def main():
         else:
             print("dedupe: no duplicate libraries")
         return 0
-    if len(sys.argv) < 4:
+    # Leading --extra-lib-dir DIR options (repeatable): directories
+    # the loader searches when listing a binary's closure, for
+    # libraries that live outside the sysroot and are staged
+    # explicitly by the caller (see the module docstring). Parsed
+    # here so the plain positional invocations used by the m1–m13
+    # image scripts keep working unchanged. The len(args) < 3 check
+    # below (after flag parsing) is what rejects too-few arguments.
+    args = sys.argv[1:]
+    extra_dirs = []
+    while args and args[0].startswith("--extra-lib-dir"):
+        if args[0] == "--extra-lib-dir":
+            if len(args) < 2:
+                print("error: --extra-lib-dir needs a directory", file=sys.stderr)
+                return 2
+            extra_dirs.append(os.path.abspath(args[1]))
+            args = args[2:]
+        elif args[0].startswith("--extra-lib-dir="):
+            extra_dirs.append(os.path.abspath(args[0].split("=", 1)[1]))
+            args = args[1:]
+        else:
+            break
+    if len(args) < 3:
         print(__doc__, file=sys.stderr)
         return 2
-    sysroot = os.path.abspath(sys.argv[1])
-    stage = os.path.abspath(sys.argv[2])
+    sysroot = os.path.abspath(args[0])
+    stage = os.path.abspath(args[1])
     pairs = []
-    for arg in sys.argv[3:]:
+    for arg in args[2:]:
         src, _, dst = arg.partition(":")
         if not src or not dst:
             print(f"bad pair {arg!r}, expected src:dst", file=sys.stderr)
@@ -216,13 +249,26 @@ def main():
         pairs.append((src, dst))
 
     for src, dst in pairs:
-        libs = loader_list(sysroot, src)
+        libs = loader_list(sysroot, src, extra_dirs)
         # The binary itself goes to its stage path (not its host path).
         dest = os.path.join(stage, dst.lstrip("/"))
         os.makedirs(os.path.dirname(dest), exist_ok=True)
         shutil.copy2(src, dest)
         os.chmod(dest, 0o755)
         for lib in libs:
+            # A library resolved from an --extra-lib-dir is staged
+            # explicitly by the caller at its image path — copying it
+            # here would stage it at its host (private-prefix) path,
+            # which is wrong. Skip it; the caller's explicit staging
+            # is what lands it in the image.
+            if any(
+                os.path.abspath(lib).startswith(d + os.sep) for d in extra_dirs
+            ):
+                print(
+                    f"note: {lib} is staged explicitly by the caller "
+                    f"(under --extra-lib-dir), skipping"
+                )
+                continue
             copy_into(sysroot, stage, lib)
         # The loader, explicitly (it may not appear in --list output).
         # Copy it to its sysroot-relative path AND to the canonical
