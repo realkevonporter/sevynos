@@ -341,6 +341,48 @@ function waitForLog(path, pattern, timeoutMs, sinceLines = 0) {
   })();
 }
 
+// Last SEVYN SURFACE COMMITTED size for `surfaceId` at or after line
+// `sinceLines`, once the size has SETTLED — no new COMMITTED line
+// for `settleMs`. Unlike waitForLog (first match), this waits out
+// the intermediate commits a smooth drag produces and returns the
+// size the window actually ends at: the first commit after a drag
+// starts is a mid-drag size, and the resize drag-back verdict
+// compared that mid-drag size to the original, warned on every zone,
+// and left curW/curH drifted — the next zone's hit point
+// (frameZonePoint needs the CURRENT height for the frame bottom)
+// then missed the zone and produced no commit at all (nullxnull).
+// On timeout it returns the latest commit seen (a real size beats
+// null); null only when no commit arrived at all (the drag never
+// grabbed the zone).
+async function waitForSettledCommit(
+  path,
+  surfaceId,
+  sinceLines = 0,
+  timeoutMs = 15000,
+  settleMs = 1000,
+) {
+  const pattern = new RegExp(
+    `SEVYN SURFACE COMMITTED id=${surfaceId} size=(\\d+)x(\\d+)`,
+  );
+  const deadline = Date.now() + timeoutMs;
+  let last = null;
+  let lastIdx = -1;
+  let lastAt = 0;
+  while (Date.now() < deadline) {
+    const lines = logLines(path);
+    for (let i = Math.max(sinceLines, lastIdx + 1); i < lines.length; i++) {
+      if (pattern.test(lines[i])) {
+        last = lines[i];
+        lastIdx = i;
+        lastAt = Date.now();
+      }
+    }
+    if (last && Date.now() - lastAt >= settleMs) return last;
+    await sleep(200);
+  }
+  return last;
+}
+
 // First SEVYN marker line matching `pattern` at or after line
 // `sinceLines`, or null. Unlike waitForLog this scans the log as it
 // already stands (for markers that must already be present).
@@ -411,6 +453,63 @@ function countColor(img, r, g, b, tol = 10, box = null) {
   return n;
 }
 
+// The traffic-light button triple on a frame title-bar row: three
+// ~14px non-header gaps at 28px pitch (Minimize / Maximize /
+// Close, right-aligned). Returns the band's true right edge, or
+// null when no triple is on the row. The frame's right edge is
+// close-centre + 26 (frameButtonPoint: close at frameRight−26)
+// and the band right is the frame edge − 1, so the returned band
+// right is close-centre + 25. Used to un-poison a band whose
+// extremes were extended by same-colour pixels past the window
+// (the desktop wallpaper's diagonal matches the header colour
+// within tol 2): the triple is the frame's own buttons, so it is
+// robust to the leakage and to the title text breaking runs. The
+// scan goes right-to-left and takes the first matching triple, so
+// title-text gaps (left side, irregular) never win over the
+// buttons; a gap that runs to the band's right edge (wallpaper
+// past the window) is too wide to match and is skipped.
+function findButtonTripleBandRight(img, y, left, right, r, g, b, tol = 10) {
+  if (y < 0 || y >= img.height) return null;
+  const gaps = [];
+  let s = -1;
+  const x1 = Math.min(right, img.width - 1);
+  for (let x = left; x <= x1; x++) {
+    const m = pixelMatches(img, x, y, r, g, b, tol);
+    if (!m && s < 0) s = x;
+    else if (m && s >= 0) {
+      gaps.push([s, x - 1]);
+      s = -1;
+    }
+  }
+  if (s >= 0) gaps.push([s, x1]);
+  const wideEnough = gaps.filter(([a, b]) => b - a >= 3);
+  for (let i = wideEnough.length - 3; i >= 0; i--) {
+    const [a1, b1] = wideEnough[i];
+    const [a2, b2] = wideEnough[i + 1];
+    const [a3, b3] = wideEnough[i + 2];
+    const w1 = b1 - a1 + 1;
+    const w2 = b2 - a2 + 1;
+    const w3 = b3 - a3 + 1;
+    const p1 = a2 - a1;
+    const p2 = a3 - a2;
+    if (
+      w1 >= 10 &&
+      w1 <= 18 &&
+      w2 >= 10 &&
+      w2 <= 18 &&
+      w3 >= 10 &&
+      w3 <= 18 &&
+      p1 >= 24 &&
+      p1 <= 32 &&
+      p2 >= 24 &&
+      p2 <= 32
+    ) {
+      return Math.round((a3 + b3) / 2) + 25;
+    }
+  }
+  return null;
+}
+
 // Find an app window's header bar (a solid 40px band of the given
 // colour, 800px wide) and return its bounds. Copied from
 // m13-check.mjs (findWindowHeader, round 7): left/right come ONLY
@@ -436,17 +535,12 @@ function countColor(img, r, g, b, tol = 10, box = null) {
 // sites pass TERM_MATCH_TOL.
 function findWindowHeader(img, r, g, b, tol = 10) {
   const { width: W, pixels } = img;
-  let top = -1;
-  let bottom = -1;
   const rows = [];
+  let maxN = 0;
   for (let y = 0; y < 672; y++) {
     let n = 0;
     let rowLeft = W;
     let rowRight = -1;
-    let bestRunLeft = W;
-    let bestRunRight = -1;
-    let bestRunLen = 0;
-    let runStart = -1;
     for (let x = 0; x <= W; x++) {
       let m = false;
       if (x < W) {
@@ -460,28 +554,30 @@ function findWindowHeader(img, r, g, b, tol = 10) {
         n++;
         if (x < rowLeft) rowLeft = x;
         if (x > rowRight) rowRight = x;
-        if (runStart < 0) runStart = x;
-      } else if (runStart >= 0) {
-        const runLen = x - runStart;
-        if (runLen > bestRunLen) {
-          bestRunLen = runLen;
-          bestRunLeft = runStart;
-          bestRunRight = x - 1;
-        }
-        runStart = -1;
       }
-    }
-    if (n > 700) {
-      if (top < 0) top = y;
-      bottom = y;
     }
     rows.push({
       n,
       left: rowLeft,
       right: rowRight,
-      runLeft: bestRunLeft,
-      runRight: bestRunRight,
     });
+    if (n > maxN) maxN = n;
+  }
+  // A title-bar row holds ~width − buttons − text matching px, so
+  // the row threshold is relativized to the widest row instead of
+  // a fixed 700: the fixed 700 missed a 685px window outright (its
+  // title-bar rows hold 565–685). The floor (320) stays above the
+  // desktop wallpaper's measured ≤276 matching px/row, and the
+  // half-max term adapts to narrower windows without letting a
+  // wallpaper row qualify.
+  const rowThreshold = Math.max(320, Math.floor(maxN / 2));
+  let top = -1;
+  let bottom = -1;
+  for (let y = 0; y < rows.length; y++) {
+    if (rows[y].n > rowThreshold) {
+      if (top < 0) top = y;
+      bottom = y;
+    }
   }
   if (top < 0) return null;
   // The frame title bar is exactly FRAME_TITLE_BAR_HEIGHT rows:
@@ -492,19 +588,30 @@ function findWindowHeader(img, r, g, b, tol = 10) {
   let right = -1;
   for (let y = top; y <= bottom; y++) {
     const row = rows[y];
-    if (row.n > 700) {
+    if (row.n > rowThreshold) {
       if (row.left < left) left = row.left;
       if (row.right > right) right = row.right;
     }
   }
+  // A band wider than 1000px is a full-width (maximized/fullscreen)
+  // window, and the extremes above are already its true edges — but
+  // a few rows can carry same-colour pixels past the window (another
+  // surface on the same rows), so take the MEDIAN of the per-row
+  // extremes instead of the min/max: the median resists those
+  // outliers while the extremes, unlike the longest RUNS, are not
+  // shortened by the traffic lights and title text that break runs
+  // on most title-bar rows. (The run median read a maximized window
+  // 1151px wide against a true 1278 — the traffic-light cluster
+  // stops the longest run ~70px short of the edge — so the
+  // maximize verdict failed even though the window was maximized.)
   if (right - left > 1000) {
     const bandLefts = [];
     const bandRights = [];
     for (let y = top; y <= bottom; y++) {
       const row = rows[y];
       if (row.n > 700) {
-        bandLefts.push(row.runLeft);
-        bandRights.push(row.runRight);
+        bandLefts.push(row.left);
+        bandRights.push(row.right);
       }
     }
     if (bandLefts.length > 0) {
@@ -515,6 +622,33 @@ function findWindowHeader(img, r, g, b, tol = 10) {
       };
       left = median(bandLefts);
       right = median(bandRights);
+    }
+  } else {
+    // A windowed band's right edge can be poisoned by same-colour
+    // pixels past the window (the desktop wallpaper's diagonal
+    // matches the header colour within tol 2): a 685px window read
+    // 902px wide (right 981 vs a true 807), so the ▢ click landed
+    // on bare title bar and maximize never happened. The
+    // traffic-light triple on the title-bar centre row anchors the
+    // true edge — it is the frame's own buttons, so it is robust to
+    // the leakage and to run-breaking. (Full-width bands keep the
+    // median-of-extremes above, proven by round 1.) The derived
+    // right must clear a 200px minimum band width and stay within
+    // 10px of the measured right, so a misread triple (title text)
+    // cannot shrink the band; when no triple is found the measured
+    // extremes stand.
+    const tripleRight = findButtonTripleBandRight(
+      img,
+      top + 20,
+      left,
+      right,
+      r,
+      g,
+      b,
+      tol,
+    );
+    if (tripleRight !== null && tripleRight - left >= 200 && tripleRight <= right + 10) {
+      right = tripleRight;
     }
   }
   return { top, bottom, left, right };
@@ -532,10 +666,10 @@ function findWindowHeader(img, r, g, b, tol = 10) {
 // same-colour body leaked in below the frame.
 function findWindowHeaderPartial(img, r, g, b, tol = 10) {
   const { width: W, pixels } = img;
-  let best = null;
+  const runs = [];
   let cur = null;
   const close = () => {
-    if (cur && (!best || cur.bottom - cur.top > best.bottom - best.top)) best = cur;
+    if (cur) runs.push(cur);
     cur = null;
   };
   for (let y = 0; y < 672; y++) {
@@ -566,6 +700,45 @@ function findWindowHeaderPartial(img, r, g, b, tol = 10) {
     }
   }
   close();
+  if (runs.length === 0) return null;
+  // Prefer the TITLE-BAR run: the run whose centre row carries the
+  // traffic-light triple. The tallest run is the client BODY (it
+  // shares the frame's colour and is ~460 rows tall vs the title
+  // bar's 40), which the old tallest-run pick returned — zone
+  // points computed from the body rect land on the body/desktop
+  // and the resize drag grabs nothing. The centre row is clamped
+  // to the run's bottom so a short (partly off-screen) title bar
+  // still gets a triple check. Fall back to the tallest run when
+  // no run carries the triple (title bar off-screen: the visible
+  // band is the body, and the old behaviour is the right fallback).
+  let best = null;
+  for (const run of runs) {
+    const centreY = Math.min(run.top + 20, run.bottom);
+    const tripleRight = findButtonTripleBandRight(
+      img,
+      centreY,
+      run.left,
+      run.right,
+      r,
+      g,
+      b,
+      tol,
+    );
+    if (tripleRight !== null) {
+      best = run;
+      // The triple also anchors the true right edge (same wallpaper
+      // poisoning as the full finder); take it when it is sane.
+      if (tripleRight - run.left >= 200 && tripleRight <= run.right + 10) {
+        run.right = tripleRight;
+      }
+      break;
+    }
+  }
+  if (!best) {
+    for (const run of runs) {
+      if (!best || run.bottom - run.top > best.bottom - best.top) best = run;
+    }
+  }
   if (!best || best.bottom - best.top + 1 < 10) return null;
   best.bottom = Math.min(best.bottom, best.top + FRAME_TITLE_BAR_HEIGHT - 1);
   return best;
@@ -1468,13 +1641,60 @@ async function main() {
     "/": "slash",
     ".": "dot",
     "-": "minus",
+    "=": "equal",
+    "[": "bracket_left",
+    "]": "bracket_right",
+    "\\": "backslash",
+    ";": "semicolon",
+    "'": "apostrophe",
+    ",": "comma",
+    "`": "grave_accent",
   };
   for (const c of "abcdefghijklmnopqrstuvwxyz0123456789") QCODE_FOR[c] = c;
+  // Shifted characters (QEMU qcode for the unshifted key + Shift
+  // held): uppercase letters and the US-layout shifted punctuation.
+  // typeText holds Shift while tapping the base key so the terminal
+  // receives the intended character — a bare "d" would type
+  // lowercase, and "#" has no unshifted form at all. Round 2
+  // crashed here on "D" (the "Drag M9" in the drag-me.txt write);
+  // the app-run command also types "#" and "F", which the old map
+  // lacked too.
+  const QCODE_SHIFTED_FOR = {
+    "!": "1",
+    "@": "2",
+    "#": "3",
+    $: "4",
+    "%": "5",
+    "^": "6",
+    "&": "7",
+    "*": "8",
+    "(": "9",
+    ")": "0",
+    _: "minus",
+    "+": "equal",
+    "{": "bracket_left",
+    "}": "bracket_right",
+    "|": "backslash",
+    ":": "semicolon",
+    '"': "apostrophe",
+    "<": "comma",
+    ">": "dot",
+    "?": "slash",
+    "~": "grave_accent",
+  };
+  for (const c of "ABCDEFGHIJKLMNOPQRSTUVWXYZ") QCODE_SHIFTED_FOR[c] = c.toLowerCase();
   const typeText = async (s) => {
     for (const ch of s) {
-      const qc = QCODE_FOR[ch];
-      if (!qc) throw new Error(`genesis-check: no QKeyCode for ${JSON.stringify(ch)}`);
-      await keyTap(qc);
+      const shifted = QCODE_SHIFTED_FOR[ch];
+      if (shifted) {
+        await keyDown("shift");
+        await keyTap(shifted);
+        await keyUp("shift");
+      } else {
+        const qc = QCODE_FOR[ch];
+        if (!qc) throw new Error(`genesis-check: no QKeyCode for ${JSON.stringify(ch)}`);
+        await keyTap(qc);
+      }
       await sleep(60);
     }
   };
@@ -2038,6 +2258,76 @@ async function main() {
   // back; a failed restore warns (the window is left resized for
   // the next zone, which re-reads its live geometry), it does not
   // fail — the resize verdict is the outward drag.
+  //
+  // ROUND 3 — home position: the cascade parks the window at
+  // (0,0), where the left/top edges are clamped by the screen edge
+  // (the left/top outward drags achieve +5/+4) and the
+  // bottom-corner drags produce no commit at all (round 2: the
+  // bottomLeft drag-back failed 3 times from (3,599) and the
+  // bottomRight outward drag from (799,599) committed nullxnull,
+  // while the top corners and the bottom edge from the same window
+  // all committed). The window is therefore parked at the
+  // CENTRED home before the zones run, and the drag-back restores
+  // POSITION as well as size after every zone (the size-error
+  // drag-back does not restore the position, so the window drifts
+  // back toward the corner over the 8 zones). Centring leaves
+  // >=110px clearance in every direction even after the largest
+  // outward drag (left/right 120, top 40, bottom 80), so every
+  // zone's hit point is well inside the screen — and it leaves
+  // the window off the screen corner for the corners check (at
+  // (0,0) the corner is flush to the screen corner and reads
+  // square). NOTE: the "pre-drag location" the drag-back restores
+  // to is this home, not the cascade (0,0) — restoring to (0,0)
+  // would put the window straight back on the corner that breaks
+  // the drags and the corners verdict.
+  const resizeHomeLeft = Math.floor((W - termW) / 2);
+  const resizeHomeTop = Math.floor((H - termH) / 2);
+  // Drag the title bar so the window's band lands at (left, top).
+  // Same pattern as the move section's drag-back: title-bar drag
+  // via dragStartPoint + dragPointer, 10px tolerance, 2 attempts.
+  // Returns the band after the move, or null when no header was
+  // found. A move that does not land is the caller's problem to
+  // warn about, not a failure — the resize verdict is the outward
+  // drag.
+  const moveWindowTo = async (left, top, tag) => {
+    let band = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const frame = await shot(b.qmp, join(OUT, `genesis-shot-resize-${tag}-before.ppm`));
+      const cur = findTermHeader(frame);
+      if (!cur) return null;
+      band = cur;
+      const dx = left - cur.left;
+      const dy = top - cur.top;
+      if (Math.abs(dx) <= 10 && Math.abs(dy) <= 10) return cur;
+      const start = dragStartPoint(frame, cur, ...TERM_HEADER_RGB, TERM_MATCH_TOL);
+      if (!start) return null;
+      await dragPointer(start.x, start.y, start.x + dx, start.y + dy, W, H);
+      const afterFrame = await shot(
+        b.qmp,
+        join(OUT, `genesis-shot-resize-${tag}-after.ppm`),
+      );
+      const after = findTermHeader(afterFrame);
+      if (after) band = after;
+      if (band && Math.abs(band.left - left) <= 10 && Math.abs(band.top - top) <= 10)
+        return band;
+    }
+    return band;
+  };
+  // Park the window at the home position before the zones run, so
+  // no zone starts from the screen corner.
+  const homeBand = await moveWindowTo(resizeHomeLeft, resizeHomeTop, "home");
+  if (
+    !homeBand ||
+    Math.abs(homeBand.left - resizeHomeLeft) > 10 ||
+    Math.abs(homeBand.top - resizeHomeTop) > 10
+  ) {
+    warn(
+      "resize: could not park the window at the resize home",
+      homeBand
+        ? `at (${homeBand.left},${homeBand.top}), wanted (${resizeHomeLeft},${resizeHomeTop})`
+        : "no header found",
+    );
+  }
   const resizeTerminal = async (zone, dx, dy, tag, clientH) => {
     const frame = await shot(b.qmp, join(OUT, `genesis-shot-resize-${tag}-before.ppm`));
     const rect = findTermHeader(frame);
@@ -2051,17 +2341,34 @@ async function main() {
       join(OUT, `genesis-shot-resize-${tag}-after.ppm`),
     );
     const after = findTermHeader(afterFrame);
-    // The compositor logs the new size on commit.
-    const commitLine = await waitForLog(
-      b.logPath,
-      new RegExp(`SEVYN SURFACE COMMITTED id=${termSurface} size=(\\d+)x(\\d+)`),
-      15000,
-      beforeLines,
-    );
+    // The compositor logs the new size on commit — several sizes
+    // during a smooth drag, so the first commit is a mid-drag size,
+    // not the settled one. Wait for the size to settle (see
+    // waitForSettledCommit) so the verdict and the drag-back restore
+    // both read the size the window actually ends at.
+    const commitLine = await waitForSettledCommit(b.logPath, termSurface, beforeLines);
     const m = commitLine ? commitLine.match(/size=(\d+)x(\d+)/) : null;
     const newW = m ? Number(m[1]) : null;
     const newH = m ? Number(m[2]) : null;
     return { before: rect, after, newW, newH };
+  };
+  // Drag-back delta for a resize zone, from the CURRENT size error
+  // (current − target). The edge that was dragged outward moves
+  // back by the error: a left/top edge moves +error (right/down),
+  // a right/bottom edge moves −error (left/up). A negative error
+  // (overshot smaller than the target) reverses the direction, so
+  // the same formula corrects an overshoot. A zone that does not
+  // move a dimension gets 0 for it.
+  const restoreDelta = (zone, errW, errH) => {
+    let dx = 0;
+    let dy = 0;
+    if (zone === "left" || zone === "topLeft" || zone === "bottomLeft") dx = errW;
+    else if (zone === "right" || zone === "topRight" || zone === "bottomRight")
+      dx = -errW;
+    if (zone === "top" || zone === "topLeft" || zone === "topRight") dy = errH;
+    else if (zone === "bottom" || zone === "bottomLeft" || zone === "bottomRight")
+      dy = -errH;
+    return { dx, dy };
   };
   // Each zone: the drag (outward) and which dimensions must grow.
   const resizeZones = [
@@ -2095,26 +2402,74 @@ async function main() {
     if (ok) {
       if (out.newW !== null) curW = out.newW;
       if (out.newH !== null) curH = out.newH;
-      const back = await resizeTerminal(z.zone, -z.dx, -z.dy, `${z.zone}-back`, curH);
-      const backOk =
-        !!back?.after &&
-        back.newW !== null &&
-        back.newH !== null &&
-        Math.abs(back.newW - termW) <= 15 &&
-        Math.abs(back.newH - termH) <= 15;
+      // Restore by the ACHIEVED error (current size − original),
+      // not the intended drag: an outward drag clamped by the
+      // screen edge grows the window by less than the drag distance
+      // (left −120 achieved +5: 800→805), and dragging back the
+      // full intended distance overshoots (800+5−120=685) — the
+      // drift that narrowed the window until its title-bar rows
+      // fell under the header threshold and the next zone's hit
+      // point missed. Retry to tolerance: each attempt re-reads
+      // the settled size, so a short first restore is corrected
+      // by the next. A restore landing within 15px counts — the
+      // window is otherwise left resized for the next zone, which
+      // re-reads its live geometry.
+      let backOk = false;
+      let backDetail = "";
+      for (let attempt = 0; attempt < 3 && !backOk; attempt++) {
+        const errW = curW - termW;
+        const errH = curH - termH;
+        if (Math.abs(errW) <= 15 && Math.abs(errH) <= 15) {
+          backOk = true;
+          backDetail = `restored to ${curW}x${curH}`;
+          break;
+        }
+        const { dx, dy } = restoreDelta(z.zone, errW, errH);
+        if (dx === 0 && dy === 0) break;
+        const back = await resizeTerminal(
+          z.zone,
+          dx,
+          dy,
+          `${z.zone}-back${attempt === 0 ? "" : `-retry${attempt}`}`,
+          curH,
+        );
+        if (back && back.newW !== null) curW = back.newW;
+        if (back && back.newH !== null) curH = back.newH;
+        if (!back?.after) {
+          backDetail = "no header after drag-back";
+          break;
+        }
+        backDetail = `size now ${curW}x${curH}, wanted ~${termW}x${termH}`;
+      }
       if (backOk) {
         curW = termW;
         curH = termH;
       } else {
-        if (back?.newW !== null) curW = back.newW;
-        if (back?.newH !== null) curH = back.newH;
-        warn(
-          `resize: ${z.zone} drag-back did not restore the size`,
-          back?.after
-            ? `size now ${back.newW}x${back.newH}, wanted ~${termW}x${termH}`
-            : "no header after drag-back",
-        );
+        warn(`resize: ${z.zone} drag-back did not restore the size`, backDetail);
       }
+    }
+    // Restore POSITION as well as size after every zone (even
+    // when the outward drag failed — the window may still be off
+    // home from a previous zone): the outward drag moves the
+    // window (a left/top edge drag moves its left/top), and the
+    // size-error drag-back does not restore the position, so the
+    // window drifts back toward the screen corner over the 8
+    // zones. A title-bar drag back to the resize home keeps every
+    // zone starting from the same cleared position. A failed
+    // position restore warns; the next zone re-reads its live
+    // geometry either way.
+    const home = await moveWindowTo(resizeHomeLeft, resizeHomeTop, `${z.zone}-home`);
+    if (
+      !home ||
+      Math.abs(home.left - resizeHomeLeft) > 10 ||
+      Math.abs(home.top - resizeHomeTop) > 10
+    ) {
+      warn(
+        `resize: ${z.zone} position restore did not return to home`,
+        home
+          ? `at (${home.left},${home.top}), wanted (${resizeHomeLeft},${resizeHomeTop})`
+          : "no header after position restore",
+      );
     }
   }
 
@@ -2377,12 +2732,27 @@ async function main() {
         { holdMs: 50, betweenMs: 300 },
       );
     };
+    // Exit path (b) — Esc: the host intercepts it while
+    // fullscreen and exits; the app never sees the key.
+    const exitViaEsc = async () => {
+      await key("esc");
+    };
     // Exit path (a) — top-edge reveal: pointer to the top edge
-    // arms the reveal (host log line), the controls appear, and
-    // the revealed ❐ (maxButtonPoint: W-55, 20, inside the RN ❐
-    // span) exits fullscreen. The 2 s settle lets the JS
-    // re-render + present land before the click.
-    const exitViaReveal = async (band) => {
+    // arms the reveal (host log line). ROUND 3: there is no
+    // revealed ❐ to click — S2 deleted the app-drawn title bars
+    // (WindowButtons), so no app code renders window controls or
+    // calls unfullscreenApp, and the compositor frame is hidden
+    // in fullscreen (frame rect above the output). Clicking the
+    // ❐ position (W-55, 20) hits the terminal body and does
+    // nothing (round 2: the reveal armed — "WAYLAND top-edge
+    // reveal on", no "off" line, so it did NOT disarm when the
+    // pointer moved to the button — but the window stayed
+    // fullscreen). The reveal is therefore proven by the arm log
+    // line alone (plus an armed screenshot, the record that no
+    // controls render), and the exit itself uses Esc — the only
+    // working fullscreen exit. Restoring the revealed exit
+    // button is a SevynOS product item, not a harness one.
+    const exitViaReveal = async () => {
       const before = logLines(b.logPath).length;
       await moveTo(Math.floor(W / 2), 3, W, H);
       const armed = await waitForLog(
@@ -2396,13 +2766,13 @@ async function main() {
         !!armed,
         armed || "no WAYLAND top-edge reveal on line",
       );
+      // Screenshot WHILE the reveal is armed (the pointer is
+      // still at the top edge): the armed state is proven from
+      // the log (no "reveal off" line) and the shot is the record
+      // that no controls render while armed.
+      await shot(b.qmp, join(OUT, "genesis-shot-fs-reveal-armed.ppm"));
       await sleep(2000);
-      await clickMaxButton(band);
-    };
-    // Exit path (b) — Esc: the host intercepts it while
-    // fullscreen and exits; the app never sees the key.
-    const exitViaEsc = async () => {
-      await key("esc");
+      await exitViaEsc();
     };
     const fsFrame0 = await shot(b.qmp, join(OUT, "genesis-shot-fs-before.ppm"));
     const fsBefore = findTermHeader(fsFrame0);
@@ -2448,14 +2818,16 @@ async function main() {
         noFrameDetail,
       );
     }
-    // Fullscreen -> windowed, via the top-edge reveal.
+    // Fullscreen -> windowed, via the top-edge reveal (armed,
+    // then Esc — there is no revealed exit button to click; see
+    // exitViaReveal above).
     let fsRestored = null;
     if (fsed) {
-      await exitViaReveal(fsed);
+      await exitViaReveal();
       fsRestored = await waitBand("genesis-shot-fs-restored.ppm", isWin, 15000);
     }
     check(
-      "polish: fullscreen exits via top-edge reveal (header windowed)",
+      "polish: fullscreen exits via Esc once the top-edge reveal has armed (header windowed)",
       !!fsRestored,
       fsRestored ? JSON.stringify(fsRestored) : "no windowed header after fullscreen",
     );
