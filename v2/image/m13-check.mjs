@@ -928,67 +928,131 @@ function findWindowHeaderPartial(img, r, g, b) {
   return best;
 }
 
-// A drag's start point, VERIFIED to be a frame pixel (round 7,
-// m13 only). After Chromium is raised, part of the Browser header
-// is covered, so the usual start (left+200, top+20) can land
-// inside Chromium — dragging from there would move Chromium, not
-// the Browser window. Prefer the usual start — a point in the
-// frame's TitleBar zone (frame-relative x=201, y=21, inside the
-// 40px title bar and left of the 100px button zone); fall back to
-// the centre of the longest run of frame-colour pixels in the
-// frame band; refuse (null) when no run reaches 20px, so the
-// caller never drags blind.
-function dragStartPoint(frame, rect, r, g, b) {
-  const sx = rect.left + 200;
-  const sy = rect.top + 20;
-  if (pixelMatches(frame, sx, sy, r, g, b)) return { x: sx, y: sy };
-  let best = null;
-  for (let y = rect.top; y <= rect.bottom; y++) {
-    let s = -1;
-    for (let x = 0; x <= frame.width; x++) {
-      const m = x < frame.width && pixelMatches(frame, x, y, r, g, b);
-      if (m && s < 0) s = x;
-      if (!m && s >= 0) {
-        if (x - s >= 20 && (!best || x - s > best.len))
-          best = { x0: s, x1: x - 1, y, len: x - s };
-        s = -1;
+// Locate an app window by the pixels its content changed between
+// two frames (S2 harness fix — same primitive as m3/m9). S2
+// removed the apps' own 40px title bars and the Weston guest draws
+// no compositor frame, so there is no app-colour header band for
+// findWindowHeader to scan — it returns null even though the
+// window is on screen. The window is the bounding box of differing
+// pixels inside the main area (below the 32px top bar, above the
+// dock band). Returns {top, bottom, left, right, n} or null when
+// fewer than `minChanged` pixels changed.
+function diffWindowRect(before, after, minChanged = 2000) {
+  const { width: W, height: H, pixels: a } = before;
+  const { pixels: b } = after;
+  const y0 = 32;
+  const y1 = H - 96; // above the dock (its tile changes on launch)
+  let top = -1;
+  let bottom = -1;
+  let left = W;
+  let right = -1;
+  let n = 0;
+  for (let y = y0; y < y1; y++) {
+    for (let x = 0; x < W; x++) {
+      const i = (y * W + x) * 3;
+      const d =
+        Math.abs(a[i] - b[i]) +
+        Math.abs(a[i + 1] - b[i + 1]) +
+        Math.abs(a[i + 2] - b[i + 2]);
+      if (d > 30) {
+        n++;
+        if (top < 0) top = y;
+        bottom = y;
+        if (x < left) left = x;
+        if (x > right) right = x;
       }
     }
   }
-  if (!best) return null;
-  return { x: Math.round((best.x0 + best.x1) / 2), y: best.y };
+  if (n < minChanged) return null;
+  return { top, bottom, left, right, n };
 }
 
-// Do two window rects show the same window returned to the same
-// place (round 8: the drag-back verifier; round 10: partial-aware)?
-// Left/top always compare — they are the window's real edges in
-// both rects. Bottom/right compare ONLY when the two rects have
-// (near-)identical dimensions: a rect from findWindowHeaderPartial
-// is truncated on its covered or off-screen edges, so its bottom /
-// right is a coverage or screen boundary, not the window's edge —
-// the att2 drag-back compared the returned window's full 41px
-// header, screen-clipped at right 1279, against the 16px sliver
-// target (right 911) and failed on the right edge (368px) even
-// though the window had moved exactly to its target left. A null
-// rect never matches — an unverifiable position is not a returned
-// window.
-function rectsMatchReturn(a, b, tol) {
-  if (!a || !b) return false;
-  if (Math.abs(a.top - b.top) > tol || Math.abs(a.left - b.left) > tol) return false;
-  // Dimensions agree within 10px: neither rect is truncated
-  // relative to the other, so the edge is comparable.
-  const SAME_DIM_PX = 10;
-  if (
-    Math.abs(a.bottom - a.top - (b.bottom - b.top)) <= SAME_DIM_PX &&
-    Math.abs(a.bottom - b.bottom) > tol
-  )
-    return false;
-  if (
-    Math.abs(a.right - a.left - (b.right - b.left)) <= SAME_DIM_PX &&
-    Math.abs(a.right - b.right) > tol
-  )
-    return false;
-  return true;
+// Find Chromium's visible sliver above an app window (S2 harness
+// fix — the replacement for dragging the window aside). Weston
+// cascades windows down-right, so Chromium (opened first) sits
+// higher than the Browser window and its tab strip shows as a
+// solid band just above the Browser window's top (round 6 observed
+// its 766x7 sliver at y185..191, above the Browser window at
+// y193). The band is the longest run of near-identical pixels in
+// the rows above `winTop` that differs from BOTH the wallpaper
+// base (#06080F) and the Browser's toolbar grey (#111827, dark
+// sunken) — the wallpaper's solid dark areas match the run test
+// but not the differ test, its auras match neither, and the
+// Browser's own tab strip is excluded by the toolbar test (so the
+// scan still works when the diff rect's top sits a few rows inside
+// the window). The band closest to the window top wins, and the
+// click point is the band's MIDDLE row (not its bottom row, which
+// can be the Browser window's 1px top border). Returns
+// {x, y, len} (centre) or null.
+function findChromiumSliver(img, winTop) {
+  const { width: W, pixels } = img;
+  const y0 = Math.max(32, winTop - 40);
+  const y1 = winTop; // exclusive
+  // Per-row longest qualifying run (len >= 300).
+  const runs = new Map(); // y -> {x, len}
+  for (let y = y0; y < y1; y++) {
+    let runStart = -1;
+    let runR = 0;
+    let runG = 0;
+    let runB = 0;
+    let best = null;
+    // x === W is a sentinel that closes any open run.
+    for (let x = 0; x <= W; x++) {
+      let r = 0;
+      let g = 0;
+      let b = 0;
+      let differs = false;
+      if (x < W) {
+        const i = (y * W + x) * 3;
+        r = pixels[i];
+        g = pixels[i + 1];
+        b = pixels[i + 2];
+        const diffBase = Math.abs(r - 6) + Math.abs(g - 8) + Math.abs(b - 15);
+        const diffToolbar = Math.abs(r - 17) + Math.abs(g - 24) + Math.abs(b - 39);
+        differs = diffBase > 30 && diffToolbar > 30;
+      }
+      const matchesRun =
+        runStart >= 0 &&
+        Math.abs(r - runR) <= 10 &&
+        Math.abs(g - runG) <= 10 &&
+        Math.abs(b - runB) <= 10;
+      if (differs && matchesRun) {
+        // continue the run
+      } else {
+        if (runStart >= 0) {
+          const len = x - runStart;
+          if (len >= 300 && (!best || len > best.len)) {
+            best = { x: runStart + Math.floor(len / 2), len };
+          }
+          runStart = -1;
+        }
+        if (differs) {
+          runStart = x;
+          runR = r;
+          runG = g;
+          runB = b;
+        }
+      }
+    }
+    if (best) runs.set(y, best);
+  }
+  if (runs.size === 0) return null;
+  // The band closest to the window top: walk up from the lowest
+  // row with a run while the rows keep a run at a similar x (the
+  // tab strip spans the same x-range). The click point is the
+  // band's middle row.
+  const ys = [...runs.keys()].sort((a, b) => a - b);
+  const yBot = ys[ys.length - 1];
+  const xBot = runs.get(yBot).x;
+  let yTop = yBot;
+  for (let y = yBot - 1; y >= y0; y--) {
+    const r = runs.get(y);
+    if (!r || Math.abs(r.x - xBot) > 100) break;
+    yTop = y;
+  }
+  const yMid = Math.floor((yTop + yBot) / 2);
+  const mid = runs.get(yMid) ?? runs.get(yBot);
+  return { x: mid.x, y: yMid, len: mid.len };
 }
 
 // --- QMP client ---
@@ -1907,8 +1971,8 @@ function findTerminalDockIcon(img, known) {
 // works), and only when it fails does the guard scan the input row
 // across the known rect for the longest run of input-row pixels
 // and return its centre — still only verified Terminal-input
-// pixels, never a blind click (same pattern as dragStartPoint's
-// longest-run fallback). Minimum 20px, matching the fragment-raise
+// pixels, never a blind click (the same longest-run fallback the
+// deleted drag start used). Minimum 20px, matching the fragment-raise
 // minimum; ties go to the run nearest the fixed point.
 //
 // Stage 5: "input-row pixels" means the input-row colour OR the
@@ -3209,191 +3273,6 @@ async function main() {
     return { img: polled.img, count: polled.count };
   };
 
-  // Drag the Browser app window by its title bar (round 6).
-  // Returns { before, after } (findWindowHeader rects) or null
-  // when the window is not on screen or the drag did not move
-  // it. The drag start (left+200, top+20) is empty header space
-  // — the window controls sit at right-26 and must never be
-  // dragged. `tag` names the diagnostic shots. The caller passes
-  // the delta it wants; the window may move less (the pointer
-  // clamps at the screen edge, and the compositor may clamp the
-  // window to the screen) — what matters is the measured `after`
-  // rect, which the caller re-derives from, never the requested
-  // delta.
-  const dragBrowserWindow = async (dx, dy, tag) => {
-    const frame = await shot(b.qmp, join(OUT, `m13-shot-browser-drag-${tag}-before.ppm`));
-    // Round 8 (run 43715706248, head 0f82d7d9): strict first,
-    // partial fallback — the SAME fallback the after-frame
-    // already had. The drag-back's before-frame is taken AFTER
-    // Chromium was raised frontmost, so Chromium covers the
-    // Browser header (max 120 #0ea5e9 px/row in the crash run's
-    // back-before frame) and the strict scan returns null — the
-    // round-7 code returned null here and the drag-back never
-    // ran at all, leaving the window dragged aside over the
-    // Terminal. The partial rect is enough to drag from:
-    // dragStartPoint verifies its start pixel (in the crash
-    // frame it finds (60,453), a real header pixel).
-    const before =
-      findWindowHeader(frame, 14, 165, 233) ??
-      findWindowHeaderPartial(frame, 14, 165, 233);
-    if (!before) return null;
-    // Round 7: the drag starts on a VERIFIED header pixel — after
-    // Chromium is raised the header is partly covered and the
-    // usual start can land inside Chromium. Refuse when no header
-    // pixel is verifiable (never drag blind).
-    const start = dragStartPoint(frame, before, 14, 165, 233);
-    if (!start) return null;
-    await dragPointer(
-      start.x,
-      start.y,
-      start.x + dx,
-      start.y + dy,
-      frame.width,
-      frame.height,
-    );
-    const afterFrame = await shot(
-      b.qmp,
-      join(OUT, `m13-shot-browser-drag-${tag}-after.ppm`),
-    );
-    // Round 7: strict first, partial fallback for a window dragged
-    // partly off-screen (see findWindowHeaderPartial). A null
-    // `after` still means "unverifiable", not "no move" — the
-    // caller reports it as such.
-    const after =
-      findWindowHeader(afterFrame, 14, 165, 233) ??
-      findWindowHeaderPartial(afterFrame, 14, 165, 233);
-    if (!after) return { before, after: null };
-    const moved =
-      Math.abs(after.top - before.top) > 10 || Math.abs(after.left - before.left) > 10;
-    return moved ? { before, after } : null;
-  };
-
-  // Drag the Browser window BACK to where an earlier drag moved it
-  // from (round 8: the verified drag-back, extracted here in round
-  // 9 so steps 5–6 reuse the exact same loop). `aside` is the
-  // { before, after } record of the aside drag; the return is by
-  // the ACTUAL move — never the requested delta. The after rect's
-  // left edge is screen-clamped (0) when the window was dragged
-  // partly off-screen, so a left-edge delta understates the move
-  // (dbdda2ae: left 107->0 suggests -107, but the right edge
-  // 904->597 proves -307): use the right edge when the left is
-  // clamped at 0, else the left edge. Retried up to twice by the
-  // measured REMAINING delta, verified against the pre-drag
-  // position within REFOCUS_JUMP_PX. Returns { ok, detail,
-  // attempts }; a window that never returns is reported by the
-  // caller as its own failing check, never silently accepted.
-  const dragBrowserBack = async (aside, tagBase) => {
-    let backOk = false;
-    let backDetail = "";
-    let backAttempts = 0;
-    let backCur = aside.after;
-    // The aside drag leaves the Browser window behind the Terminal
-    // and the freshly raised Chromium, so only a sliver of its
-    // header is visible (<100 #0ea5e9 px/row, below
-    // findWindowHeaderPartial) and dragBrowserWindow's before-frame
-    // finds no header — the drag-back stops after attempt 1
-    // (runs 44231126511, 44246789402). Raise the window first: a
-    // single verified header pixel inside the aside rect is enough
-    // to click (same click-to-raise as refocusTerminal) — once
-    // raised, the full header is visible and the drag loop below
-    // finds it. Skipped when the header is already findable, so a
-    // working drag-back is untouched.
-    {
-      const probe = await shot(
-        b.qmp,
-        join(OUT, `m13-shot-browser-drag-${tagBase}-raise-before.ppm`),
-      );
-      const visible =
-        findWindowHeader(probe, 14, 165, 233) ??
-        findWindowHeaderPartial(probe, 14, 165, 233);
-      if (!visible) {
-        const headerBox = findColorBBox(probe, 14, 165, 233, 10, {
-          x0: aside.after.left,
-          y0: aside.after.top,
-          x1: aside.after.right,
-          y1: aside.after.bottom,
-        });
-        if (headerBox && headerBox.n > 0) {
-          const cx = Math.floor((headerBox.x0 + headerBox.x1) / 2);
-          const cy = Math.floor((headerBox.y0 + headerBox.y1) / 2);
-          await moveTo(cx, cy, probe.width, probe.height);
-          await sleep(300);
-          await click();
-          await sleep(500);
-        }
-      }
-    }
-    for (let attempt = 0; attempt < 3 && !backOk; attempt++) {
-      const dxLeft = aside.before.left - backCur.left;
-      const dxRight = aside.before.right - backCur.right;
-      const dxBack = backCur.left > 0 ? dxLeft : dxRight;
-      const dyBack = aside.before.top - backCur.top;
-      // Round 10: a zero remaining delta means the window is
-      // already at the target left/top — a zero-length drag is a
-      // no-op, so verify in place instead of dragging. (Att2:
-      // attempt 1 had already returned the window; attempt 2
-      // computed dx=0, dragged nowhere, and the null return was
-      // misreported as "no header in the before frame".)
-      if (dxBack === 0 && dyBack === 0) {
-        backAttempts++;
-        backOk = rectsMatchReturn(backCur, aside.before, REFOCUS_JUMP_PX);
-        backDetail =
-          `attempt ${backAttempts}: already at target left/top ` +
-          `(${JSON.stringify(backCur)} vs target ${JSON.stringify(aside.before)})` +
-          (backOk ? " — no drag needed" : " — rects do not match");
-        break;
-      }
-      const back = await dragBrowserWindow(
-        dxBack,
-        dyBack,
-        attempt === 0 ? tagBase : `${tagBase}-retry${attempt}`,
-      );
-      backAttempts++;
-      if (back?.after) {
-        backOk = rectsMatchReturn(back.after, aside.before, REFOCUS_JUMP_PX);
-        backDetail =
-          `attempt ${backAttempts}: ${JSON.stringify(backCur)} -> ` +
-          `${JSON.stringify(back.after)} (target ${JSON.stringify(aside.before)})`;
-        backCur = back.after;
-      } else if (back?.before) {
-        // The drag ran but its after-frame shows no header (still
-        // covered, or the drag had no effect): the window is where
-        // the before frame saw it — retry from there.
-        backDetail =
-          `attempt ${backAttempts}: no header in the after frame ` +
-          `(before ${JSON.stringify(back.before)})`;
-        backCur = back.before;
-      } else {
-        // dragBrowserWindow returns null both when no header is
-        // findable in the before frame AND when the drag ran but
-        // the window did not move — the old detail reported both
-        // as "no Browser header in the before frame". Disambiguate
-        // with a fresh shot: a header still present means the
-        // drag had no effect, and the found rect is a position to
-        // retry from.
-        const reShot = await shot(
-          b.qmp,
-          join(OUT, `m13-shot-browser-drag-${tagBase}-retry${attempt}-reshot.ppm`),
-        );
-        const reFound =
-          findWindowHeader(reShot, 14, 165, 233) ??
-          findWindowHeaderPartial(reShot, 14, 165, 233);
-        if (reFound) {
-          backDetail =
-            `attempt ${backAttempts}: drag had no effect ` +
-            `(header still at ${JSON.stringify(reFound)})`;
-          backCur = reFound;
-        } else {
-          // No header in the before frame either: no position to
-          // compute a retry delta from — stop.
-          backDetail = `attempt ${backAttempts}: no Browser header in the before frame`;
-          break;
-        }
-      }
-    }
-    return { ok: backOk, detail: backDetail, attempts: backAttempts };
-  };
-
   // Terminal launch (setup for step 2: every `browser ...` command
   // below is typed into it).
   {
@@ -4039,6 +3918,10 @@ async function main() {
   // launch it, type the second test page's URL into its address
   // bar, and the green page renders in Chromium. (m5 step 7,
   // verbatim apart from m13 names.)
+  // S2 harness fix: the no-Browser-window baseline for locating
+  // the window by content pixels — the #0ea5e9 title bar the old
+  // findWindowHeader scanned for no longer exists.
+  const beforeBrowser = await shot(b.qmp, join(OUT, "m13-shot-browser-before.ppm"));
   const browserLaunchBefore = logLines(b.logPath).length;
   {
     const launched = await appdCmd(b, "LAUNCH browser", /APPD LAUNCH OK browser/);
@@ -4051,24 +3934,31 @@ async function main() {
     check("browser-app: host ready in its own runtime", !!appReady);
   }
   // Same single-frame hazard as the Terminal header above (the
-  // browser header passed this run by only 1.1 s): poll up to 30 s.
+  // browser window passed this run by only 1.1 s): poll up to 30 s.
   let shotBrowser = await shot(b.qmp, join(OUT, "m13-shot-browser.ppm"));
-  let browserHeader = findWindowHeader(shotBrowser, 14, 165, 233);
-  const browserHeaderDeadline = Date.now() + 30000;
-  while (!browserHeader && Date.now() < browserHeaderDeadline) {
+  let browserRect = diffWindowRect(beforeBrowser, shotBrowser);
+  const browserRectDeadline = Date.now() + 30000;
+  while (!browserRect && Date.now() < browserRectDeadline) {
     await sleep(1000);
     shotBrowser = await shot(b.qmp, join(OUT, "m13-shot-browser.ppm"));
-    browserHeader = findWindowHeader(shotBrowser, 14, 165, 233);
+    browserRect = diffWindowRect(beforeBrowser, shotBrowser);
   }
-  // The Browser window header is its registered colour #0ea5e9.
-  check("browser-app: window on screen (header found)", !!browserHeader);
-  if (browserHeader) {
-    // Address input: header (40) + tab strip (36), input centred in
-    // its 44px row -> top + 40 + 36 + 22.
+  // S2 harness fix: the Browser window is located by the pixels
+  // its content changed since before launch — the #0ea5e9 header
+  // band findWindowHeader scanned for was the deleted title bar.
+  check(
+    "browser-app: window on screen (content pixels changed)",
+    !!browserRect,
+    browserRect ? `changed=${browserRect.n}` : "no window pixels changed in 30 s",
+  );
+  if (browserRect) {
+    // Address input: tab strip (36), input centred in its 44px
+    // row -> top + 36 + 22. (Was top + 98: the deleted 40px title
+    // bar sat above the tab strip.)
     const page2Url = `http://10.0.2.2:${HTTP_PORT}/m5-page2.html`;
     await moveTo(
-      browserHeader.left + 200,
-      browserHeader.top + 98,
+      browserRect.left + 200,
+      browserRect.top + 58,
       shotBrowser.width,
       shotBrowser.height,
     );
@@ -4126,12 +4016,12 @@ async function main() {
     let regoed = false;
     if (!appMarker) {
       const shotAgain = await shot(b.qmp, join(OUT, "m13-shot-browser-again.ppm"));
-      const headerAgain = findWindowHeader(shotAgain, 14, 165, 233);
-      if (headerAgain) {
+      const rectAgain = diffWindowRect(beforeBrowser, shotAgain);
+      if (rectAgain) {
         regoed = true;
         await moveTo(
-          headerAgain.left + 200,
-          headerAgain.top + 98,
+          rectAgain.left + 200,
+          rectAgain.top + 58,
           shotAgain.width,
           shotAgain.height,
         );
@@ -4151,121 +4041,62 @@ async function main() {
     let greenOk = !!raised && raised.count > 40000;
     let greenDetail = raised ? `green=${raised.count}px` : "no green on screen";
     if (!greenOk) {
-      // Round 6 (run 43705517505): no green pixel is on screen
-      // at all — NOT a load failure. The Chromium window sits at
-      // x~130..900, y~180..490 (its 766x7 tab-strip sliver shows
-      // above the Browser header at y185..191) and the Browser
-      // window (x107..904, y193..682) covers it entirely, so no
-      // green pixel exists to click — raiseChromium can never
-      // raise a fully covered window. The app-issued open DID run
-      // (EXEC 0, `JS BROWSER open` echoing the green URL); the
-      // "(untitled)" tab + URL still in the address bar are
-      // stale-app-state symptoms, not a failed navigation. So drag
-      // the Browser window aside by its title bar (the m9-proven
-      // move drag) to expose the Chromium window underneath,
-      // then raise again. The drag is diagonal (-400,+260).
-      // Round 7 (run 43709802164, dbdda2ae): the drag DID move
-      // the window — header (107,193)-(904,234) -> rows y453..494
-      // x0..597 (dx ~-309, dy +260; the pointer clamps at the
-      // screen edge, so the window moves less than the requested
-      // -400) — but the run still failed here, for TWO reasons
-      // the round-6 code did not see:
-      //   (a) The drag's own verification re-found the header
-      //   with the strict >700px scan, which returns null for a
-      //   partly off-screen header (~590px/row), so the code
-      //   reported "drag did not move it" and NEVER attempted the
-      //   raise — even though the after-frame already exposed
-      //   green. dragBrowserWindow now falls back to the partial
-      //   header scan (findWindowHeaderPartial) for the after
-      //   frame, so the raise runs.
-      //   (b) The exposed green is only a 14px strip (10,752px:
-      //   green bbox (129,272)-(896,285)) — NOT ~39k px as round
-      //   6 estimated. The Browser window is not the only cover:
-      //   the Terminal window (top y287) sits over Chromium below
-      //   y287, so dragging the Browser window aside can only
-      //   expose the strip between Chromium's top (y272) and the
-      //   Terminal's top (y287). The strip is the pre-raise
-      //   exposure, and the raise is what turns it into proof:
-      //   raiseChromium clicks the strip's 768px solid run and
-      //   brings Chromium frontmost, so the post-raise frame
-      //   shows the full viewport (~168k px). The after-drag gate
-      //   below therefore still measures the POST-raise frame at
-      //   count > 20000 AND width >= 400 — it is NOT lowered to
-      //   ~5,000 for the strip: a 14px strip passing on count
-      //   alone would certify the page without ever raising
-      //   Chromium, which is weaker proof than the full
-      //   viewport. Width >= 400 stays the anti-sliver guard (a
-      //   178px sliver fails it, as in step 3).
-      // The window is dragged back afterwards so the later steps
-      // see it in place (step 8 re-derives the header fresh, so a
-      // failed drag-back is noted, not fatal).
-      const aside = await dragBrowserWindow(-400, 260, "aside");
-      if (aside?.after) {
-        const raisedAside = await raiseChromium(0, 200, 83, "green-aside");
-        // After-drag gate: the drag exposes a strip of the page,
-        // not the full viewport — the 14px strip is 10,752 px —
-        // so the gate measures the POST-raise frame (the raise
-        // brings the full viewport frontmost, ~168k px), not the
-        // strip. Width >= 400 is the anti-sliver guard (a 178px
-        // sliver fails it, as in step 3); 20000 px of solid green
-        // across a full-window-wide strip is the render proof.
-        const asideBox = raisedAside ? findColorBBox(raisedAside.img, 0, 200, 83) : null;
-        const asideWide = !!asideBox && asideBox.x1 - asideBox.x0 + 1 >= RED_MIN_WIDTH_PX;
-        if (raisedAside && raisedAside.count > 20000 && asideWide) {
-          raised = raisedAside;
+      // S2 harness fix (round 6's geometry, new mechanism): no
+      // green pixel is on screen at all — NOT a load failure. The
+      // Chromium window sits at x~130..900, y~180..490 (its 766x7
+      // tab-strip sliver shows above the Browser window at
+      // y185..191) and the Browser window (x107..904, y193..682)
+      // covers it entirely, so no green pixel exists to click —
+      // raiseChromium can never raise a fully covered window. The
+      // old recovery — dragging the Browser window aside by its
+      // title bar — is impossible: S2 deleted the title bar and
+      // Weston draws no frame to grab (dragBrowserWindow returns
+      // null: no header to find, no verified drag start). Click
+      // Chromium's visible sliver instead (findChromiumSliver:
+      // the tab strip above the Browser window's top) to raise
+      // Chromium, then re-poll green. The window never moves, so
+      // there is no drag-back to verify.
+      const shotSliver = await shot(b.qmp, join(OUT, "m13-shot-browser-sliver.ppm"));
+      const sliver = findChromiumSliver(shotSliver, browserRect.top);
+      check(
+        "browser-app: Chromium sliver visible above the Browser window",
+        !!sliver,
+        sliver
+          ? `sliver centre=(${sliver.x},${sliver.y}) len=${sliver.len}`
+          : "no Chromium sliver above the Browser window (cannot raise it — no frame to drag)",
+      );
+      if (sliver) {
+        await moveTo(sliver.x, sliver.y, shotSliver.width, shotSliver.height);
+        await sleep(300);
+        await click();
+        await sleep(500);
+        const raisedSliver = await raiseChromium(0, 200, 83, "green-sliver");
+        // Post-raise gate (the round-7 gate, unchanged): the
+        // raise brings the full viewport frontmost (~168k px), so
+        // count > 20000 AND width >= 400 measures the full
+        // viewport, not the strip — a 14px strip passing on count
+        // alone would certify the page without ever raising
+        // Chromium. Width >= 400 stays the anti-sliver guard.
+        const sliverBox = raisedSliver
+          ? findColorBBox(raisedSliver.img, 0, 200, 83)
+          : null;
+        const sliverWide =
+          !!sliverBox && sliverBox.x1 - sliverBox.x0 + 1 >= RED_MIN_WIDTH_PX;
+        if (raisedSliver && raisedSliver.count > 20000 && sliverWide) {
+          raised = raisedSliver;
           greenOk = true;
           greenDetail =
-            `green=${raisedAside.count}px after dragging the Browser window aside ` +
-            `(${JSON.stringify(aside.before)} -> ${JSON.stringify(aside.after)}, ` +
-            `green bbox ${JSON.stringify(asideBox)})`;
+            `green=${raisedSliver.count}px after raising Chromium from its sliver ` +
+            `(sliver centre (${sliver.x},${sliver.y}), ` +
+            `green bbox ${JSON.stringify(sliverBox)})`;
         } else {
           greenDetail =
-            `no green on screen (Browser window dragged aside ` +
-            `${JSON.stringify(aside.before)} -> ${JSON.stringify(aside.after)}; ` +
-            `green after drag: ${raisedAside ? `${raisedAside.count}px` : "none"})`;
+            `no green on screen (Chromium raised from its sliver; ` +
+            `green after raise: ${raisedSliver ? `${raisedSliver.count}px` : "none"})`;
         }
-        // Drag the Browser window back to where it was, by the
-        // ACTUAL move (the drag may have been clamped) — never
-        // the requested delta. Round 7: the after rect's left
-        // edge is screen-clamped (0) when the window was dragged
-        // partly off-screen, so a left-edge delta understates the
-        // move (dbdda2ae: left 107->0 suggests -107, but the
-        // right edge 904->597 proves -307). Use the right edge
-        // when the left is clamped at 0, else the left edge.
-        // Round 8 (run 43715706248, head 0f82d7d9): VERIFY the
-        // drag-back — the round-7 code ran it once and only noted
-        // "(Browser window drag-back unverified)" on a passing
-        // green check, and the window in fact never moved back at
-        // all (see dragBrowserWindow: the strict-only before-scan
-        // returned null on the Chromium-covered header, so the
-        // drag never ran). The Browser window stayed dragged
-        // aside, covered the Terminal, and the next refocus
-        // crashed. So the return is verified against the pre-drag
-        // position, retried up to twice by the measured REMAINING
-        // delta (right edge when the left is screen-clamped at 0,
-        // else the left edge — the same rule as the first back
-        // delta), and recorded as its own check: a window that
-        // has not returned FAILS the drag-back step explicitly
-        // instead of the run proceeding to refocus with the
-        // Terminal covered and no record of why.
-        // Round 9: the verified drag-back loop lives in
-        // dragBrowserBack now (steps 5–6 reuse it) — same tags,
-        // same deltas, same detail strings as the round-8 inline
-        // loop it replaces.
-        const back = await dragBrowserBack(aside, "back");
-        const backOk = back.ok;
-        const backDetail = back.detail;
-        const backAttempts = back.attempts;
-        check(
-          "browser-app: Browser window dragged back to its place after the green raise",
-          backOk,
-          backOk
-            ? `${backDetail} — verified within ${REFOCUS_JUMP_PX}px`
-            : `${backDetail} after ${backAttempts} attempt(s) — the window did not return; the Terminal may still be covered`,
-        );
       } else {
         greenDetail =
-          "no green on screen (Browser window drag did not move it — no header, or the drag had no effect)";
+          "no green on screen (no Chromium sliver above the Browser window — cannot raise it)";
       }
     }
     check("browser-app: the green page renders in Chromium", greenOk, greenDetail);
@@ -4366,24 +4197,19 @@ async function main() {
   // this can be told apart from page A, which is red.
   let linkFrame = null;
   let linkClick = null;
-  // Round 9 (run 43720789358, head 242ad0ba): the Browser window's
-  // aside record for the steps 5–6 occlusion raise. After step 4's
-  // drag-back the Browser window is back on top and the refocus
+  // S2 harness fix (round 9's occlusion, new mechanism): after
+  // step 4 the Browser window is back on top and the refocus
   // raised the Terminal frontmost, so Chromium sits ENTIRELY
   // behind Browser + Terminal — the 242ad0ba link-before frame has
   // zero blue/red/green pixels in 60 s of polling, and the raise
   // helpers can only click a VISIBLE page pixel, so they can never
-  // raise it (chicken-and-egg). The fix reuses step 4's proven
-  // move: drag the Browser window aside again (same -400,+260
-  // drag) to expose Chromium's top strip — the Browser header is
-  // fully visible in the occluded frame (rows y193–234, x107–904),
-  // so the drag starts on a verified header pixel — then raise
-  // from the exposed strip. The window stays aside through step 6
-  // (its chromeless raise needs the same exposure) and is dragged
-  // back, verified, after the chromeless measurement, before step
-  // 7 — so step 8's close-button click still finds the window in
-  // place.
-  let aside5 = null;
+  // raise it (chicken-and-egg). The old fix — dragging the Browser
+  // window aside by its title bar — is impossible: S2 deleted the
+  // title bar and Weston draws no frame to grab. Click Chromium's
+  // visible sliver instead (its tab strip above the Browser
+  // window's top, located in step 4) to raise it, then raise from
+  // the exposed blue viewport. The window never moves, so step 6
+  // has no drag-back — steps 7–8 see it in place by construction.
   {
     await refocusTerminal();
     const { exec } = await termCmd(
@@ -4403,22 +4229,32 @@ async function main() {
     );
   }
   {
-    // Round 9: drag the Browser window aside FIRST — with Chromium
-    // fully occluded there is no visible blue pixel to raise from,
-    // and raiseChromiumCorner would poll 60 s and fail. The drag
-    // is the same one step 4 uses; if it cannot start (no header)
-    // the raise below still runs and fails explicitly, exactly as
-    // before — the drag is never a silent precondition.
-    aside5 = await dragBrowserWindow(-400, 260, "aside-link");
+    // S2 harness fix: raise Chromium from its sliver FIRST — with
+    // Chromium fully occluded there is no visible blue pixel to
+    // raise from, and raiseChromiumCorner would poll 60 s and
+    // fail. If the sliver is not found the raise below still runs
+    // and fails explicitly, exactly as before — the raise is never
+    // a silent precondition.
+    let sliver5 = null;
+    if (browserRect) {
+      const shotSliver5 = await shot(b.qmp, join(OUT, "m13-shot-link-sliver.ppm"));
+      sliver5 = findChromiumSliver(shotSliver5, browserRect.top);
+      if (sliver5) {
+        await moveTo(sliver5.x, sliver5.y, shotSliver5.width, shotSliver5.height);
+        await sleep(300);
+        await click();
+        await sleep(500);
+      }
+    }
     const raised = await raiseChromiumCorner(0, 0, 255, "link");
     check(
       "link-nav: the link page's blue viewport is on screen",
       !!raised && raised.count > 40000,
       raised
         ? `blue=${raised.count}px` +
-            (aside5?.after
-              ? ` (Browser window dragged aside ${JSON.stringify(aside5.before)} -> ${JSON.stringify(aside5.after)} to expose Chromium)`
-              : " (no aside drag — Browser window header not found)")
+            (sliver5
+              ? ` (Chromium raised from its sliver (${sliver5.x},${sliver5.y}))`
+              : " (no sliver raise — Chromium sliver not found)")
         : "no blue on screen",
     );
     if (raised) {
@@ -4635,36 +4471,11 @@ async function main() {
       ? `measured Chromium window ${chromeWidth}x${chromeHeight} aspect=${chromeAspect.toFixed(2)} (no --window-size since Stage 5; Weston cascades the size) ${JSON.stringify(chromeBox)}`
       : "no red bbox (page never rendered)",
   );
-  // Round 9: drag the Browser window back after the steps 5–6
-  // occlusion raise (same verified dragBrowserBack as step 4) —
-  // steps 7–8 need it in place, and step 8's close-button click
-  // re-derives its header fresh. A window that never returns
-  // FAILS this check explicitly instead of the run proceeding
-  // with the Terminal covered and no record of why. When no aside
-  // drag ran (Chromium was raisable without one) there is nothing
-  // to return; when the aside drag ran but its after-frame showed
-  // no header, there is no verified position to drag back from,
-  // and that fails explicitly too.
-  {
-    let back5Ok = true;
-    let back5Note = "no aside drag ran (Chromium was raisable without one)";
-    if (aside5?.after) {
-      const back5 = await dragBrowserBack(aside5, "back-link");
-      back5Ok = back5.ok;
-      back5Note = back5.ok
-        ? `${back5.detail} — verified within ${REFOCUS_JUMP_PX}px`
-        : `${back5.detail} after ${back5.attempts} attempt(s) — the window did not return; the Terminal may still be covered`;
-    } else if (aside5) {
-      back5Ok = false;
-      back5Note =
-        "aside drag ran but its after-frame showed no Browser header — no verified position to drag back from";
-    }
-    check(
-      "link-nav/chromeless: Browser window dragged back after the occlusion raise",
-      back5Ok,
-      back5Note,
-    );
-  }
+  // S2 harness fix: no drag ran in steps 4–5 (the sliver raise
+  // moves nothing), so there is no drag-back — the Browser window
+  // is still where step 4 left it, and steps 7–8 see it in place
+  // by construction. (The old drag-back check is deleted with the
+  // drag itself.)
 
   // 7. Close-tab (was: tab switching — CANNOT work under the
   // single-tab contract: the red tab from step 3 was closed when
