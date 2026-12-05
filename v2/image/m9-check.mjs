@@ -1045,6 +1045,47 @@ function colorBox(img, r, g, b, tol = 10, box = null) {
   return { x: minX, y: minY, w: maxX - minX + 1, h: maxY - minY + 1, n };
 }
 
+// Locate an app window by the pixels its content changed between
+// two frames (S2 harness fix — same primitive as m3/m13). S2
+// removed the apps' own 40px title bars and the Weston guest draws
+// no compositor frame, so there is no app-colour header band for a
+// colour scan to find — the Calculator, whose keys are #111827 /
+// #ffffff and whose display is white, has no violet anywhere, so
+// the #8b5cf6 colorBox scan could never find it. The window is
+// the bounding box of differing pixels inside the main area
+// (below the 32px top bar, above the dock band). Returns
+// {top, bottom, left, right, n} or null when fewer than
+// `minChanged` pixels changed.
+function diffWindowRect(before, after, minChanged = 2000) {
+  const { width: W, height: H, pixels: a } = before;
+  const { pixels: b } = after;
+  const y0 = 32;
+  const y1 = H - 96; // above the dock (its tile changes on launch)
+  let top = -1;
+  let bottom = -1;
+  let left = W;
+  let right = -1;
+  let n = 0;
+  for (let y = y0; y < y1; y++) {
+    for (let x = 0; x < W; x++) {
+      const i = (y * W + x) * 3;
+      const d =
+        Math.abs(a[i] - b[i]) +
+        Math.abs(a[i + 1] - b[i + 1]) +
+        Math.abs(a[i + 2] - b[i + 2]);
+      if (d > 30) {
+        n++;
+        if (top < 0) top = y;
+        bottom = y;
+        if (x < left) left = x;
+        if (x > right) right = x;
+      }
+    }
+  }
+  if (n < minChanged) return null;
+  return { top, bottom, left, right, n };
+}
+
 // The Terminal command-line inputs: solid #1f2937 strips, 28px high,
 // spanning most of their window's width. A plain bounding box of the
 // colour also catches the frost wallpaper's dark pixels (tol 12
@@ -2523,24 +2564,24 @@ async function main() {
     check("rn: Metro Tic Tac Toe tap marks X and passes the turn", false, "no cells");
   }
 
-  // M9: calculator launch + header-found (S1). The move / resize /
+  // M9: calculator launch + window-found (S1). The move / resize /
   // clamp drags that used to follow are DELETED: the host no longer
   // initiates move/resize grabs (the compositor frame owns them),
-  // so there is nothing on Weston to drag. Launch + header-found +
+  // so there is nothing on Weston to drag. Launch + window-found +
   // close stay; the windowing coverage lives in genesis-check now
   // (D3(a) first step — S3 migrates it properly).
+  const calcBefore = await shot(b.qmp, join(OUT, "m9-shot-calc-before.ppm"));
   const calcLaunch = await appdCmd(b, "LAUNCH calculator", /APPD LAUNCH OK calculator/);
   check("m9: calculator launches windowed", !!calcLaunch);
   await waitForLog(b.logPath, /HOST app running .* calculator/, 60000);
   await sleep(3000);
   const calcShot0 = await shot(b.qmp, join(OUT, "m9-shot-calc0.ppm"));
-  const header0 = colorBox(calcShot0, 139, 92, 246, 12, {
-    x0: 0,
-    y0: 32,
-    x1: calcShot0.width,
-    y1: calcShot0.height - 96, // above the dock (its icon is #8b5cf6 too)
-  });
-  check("m9: calculator window header found", !!header0, JSON.stringify(header0));
+  // S2 harness fix: locate the window by the pixels its content
+  // changed since before launch. The old colorBox scanned for
+  // #8b5cf6, which was only ever the deleted title bar — the
+  // Calculator UI has no violet anywhere.
+  const calcRect = diffWindowRect(calcBefore, calcShot0);
+  check("m9: calculator window found", !!calcRect, JSON.stringify(calcRect));
   const calcClose = await appdCmd(b, "CLOSE calculator", /APPD CLOSE OK calculator/);
   check("m9: calculator closes", !!calcClose);
 
@@ -3102,10 +3143,21 @@ async function main() {
                 join(OUT, "m9-shot-textdrag-after.ppm"),
               );
               const afterBars = findInputBars(afterShot);
+              // S2 harness fix: the target bar is re-found by its
+              // row (y within 40) plus horizontal overlap with the
+              // original bar — not by its x, which moves. Clicking
+              // the source input raises the source window over the
+              // target bar, so the target's visible run shrinks
+              // from the left (x801→x1010 in the base run, |dx|=209
+              // > the old ±40 tolerance) while its y and its
+              // overlap with the original bar stay. Matching by x
+              // alone could never find it.
               const dstBar2 =
                 afterBars.find(
                   (bar) =>
-                    Math.abs(bar.x - dstBar.x) < 40 && Math.abs(bar.y - dstBar.y) < 40,
+                    Math.abs(bar.y - dstBar.y) < 40 &&
+                    bar.x < dstBar.x + dstBar.w &&
+                    bar.x + bar.w > dstBar.x,
                 ) || null;
               const srcBar2 =
                 afterBars.find(
@@ -3120,7 +3172,12 @@ async function main() {
               const win1b = srcBar2 ? winBox(srcBar2) : null;
               const dstCX = dstBar2 ? dstBar2.x + Math.round(dstBar2.w / 2) : 0;
               const dstCY = dstBar2 ? dstBar2.y + Math.round(dstBar2.h / 2) : 0;
+              // S2 harness fix: check[2] must FAIL when the target
+              // was not re-found — the old code defaulted the drop
+              // to (0,0), which is trivially outside the source
+              // window and passed vacuously.
               const outside =
+                !!dstBar2 &&
                 !!win1b &&
                 (dstCX < win1b.x ||
                   dstCX > win1b.x + win1b.w ||

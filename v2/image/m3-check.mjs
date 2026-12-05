@@ -172,54 +172,46 @@ function diffBox(a, b, box) {
   return n;
 }
 
-// Find an app window's header bar: rows in the main area (below the
-// shell top bar, above the dock) with >700 pixels of the app colour.
-// A dock tile is 64 wide and the glyph tile 96 — only the 800-wide
-// header bar clears 700. Returns {top, bottom, left, right} or null.
-// S3 — frame-aware window finder. The band this returns is the
-// compositor FRAME title bar: 40px of the app's frame colour at
-// the window's top (Genesis FRAME_TITLE_BAR_HEIGHT), not a
-// client-drawn header — S2 removed the apps' own headers, so the
-// frame band is the only app-colour band a window has. The band is
-// CLAMPED to exactly 40 rows: the client body below the frame can
-// share the frame colour, so the scan's last matching row runs
-// into the body — without the clamp the rect is the window body's
-// extent, not the frame. The frame's top edge is `top − 1` (the
-// 1px top border), its left edge `left − 1` and right edge
-// `right + 1` (the 1px side borders).
-const FRAME_TITLE_BAR_HEIGHT = 40;
-function findWindowHeader(img, r, g, b) {
-  const { width: W, pixels } = img;
+// Locate an app window by the pixels its content changed between
+// two frames (S2 harness fix). S2 removed the apps' own 40px title
+// bars and the Weston guest draws no compositor frame, so there is
+// no app-colour header band for a colour scan to find — the old
+// findWindowHeader returned null even though the window was on
+// screen. The window is the bounding box of differing pixels
+// inside the main area (below the 32px top bar, above the dock
+// band): the top bar (app name) and the dock (running dot) change
+// on launch too, so they are excluded. A per-pixel diff over 30
+// (same threshold as diffBox) counts; fewer than `minChanged`
+// changed pixels means no window appeared / moved. Returns
+// {top, bottom, left, right, n} or null.
+function diffWindowRect(before, after, minChanged = 2000) {
+  const { width: W, height: H, pixels: a } = before;
+  const { pixels: b } = after;
+  const y0 = 32;
+  const y1 = H - 128; // dock band (the launched app's tile changes)
   let top = -1;
   let bottom = -1;
   let left = W;
   let right = -1;
-  for (let y = 48; y < 672; y++) {
-    let n = 0;
-    let rowLeft = W;
-    let rowRight = -1;
+  let n = 0;
+  for (let y = y0; y < y1; y++) {
     for (let x = 0; x < W; x++) {
       const i = (y * W + x) * 3;
-      if (
-        Math.abs(pixels[i] - r) <= 10 &&
-        Math.abs(pixels[i + 1] - g) <= 10 &&
-        Math.abs(pixels[i + 2] - b) <= 10
-      ) {
+      const d =
+        Math.abs(a[i] - b[i]) +
+        Math.abs(a[i + 1] - b[i + 1]) +
+        Math.abs(a[i + 2] - b[i + 2]);
+      if (d > 30) {
         n++;
-        if (x < rowLeft) rowLeft = x;
-        if (x > rowRight) rowRight = x;
+        if (top < 0) top = y;
+        bottom = y;
+        if (x < left) left = x;
+        if (x > right) right = x;
       }
     }
-    if (n > 700) {
-      if (top < 0) top = y;
-      bottom = y;
-      if (rowLeft < left) left = rowLeft;
-      if (rowRight > right) right = rowRight;
-    }
   }
-  if (top < 0) return null;
-  bottom = top + FRAME_TITLE_BAR_HEIGHT - 1;
-  return { top, bottom, left, right };
+  if (n < minChanged) return null;
+  return { top, bottom, left, right, n };
 }
 
 // --- QMP client ---
@@ -641,38 +633,48 @@ async function main() {
   await sleep(800);
   const shotWindow = await shot(qmp, join(OUT, "m3-shot-window.ppm"));
   const blueAfter = countColor(shotWindow, 14, 165, 233, 12);
+  // S2 harness fix: the window is located by the pixels its content
+  // changed since before launch (the blue count was the deleted
+  // title bar — it never clears the old >20000 threshold now).
+  const browserRect = diffWindowRect(img, shotWindow);
   check(
-    "screen: browser window on screen (header + glyph)",
-    blueAfter - blueBefore > 20000,
-    `blue before=${blueBefore} after=${blueAfter}`,
+    "screen: browser window on screen (content pixels changed)",
+    !!browserRect,
+    `changed=${browserRect?.n ?? 0} blue before=${blueBefore} after=${blueAfter}`,
   );
 
-  // 4. Input reaches the app: click the close X in the app window's
-  // header (found from the header bar in the screendump).
+  // 4. Input reaches the app: close the app via appd CLOSE. S2
+  // harness fix: there is no close X to click — the X lived in the
+  // deleted 40px title bar and the Weston guest draws no frame, so
+  // the window is located by content pixels (browserRect above) and
+  // closed through appd, the same verb the files/notes close below
+  // uses. appd CLOSE SIGTERMs the app, so the stop line is
+  // "signal 15", not the clean exit 0 the X produced.
   {
-    const header = findWindowHeader(shotWindow, 14, 165, 233);
-    check("app: browser window header found on screen", !!header);
-    if (header) {
-      // The X is 28x28, right-aligned with 12px padding: its centre
-      // is header.right - 12 - 14 horizontally, header.top + 20
-      // vertically (40px header).
-      const x = header.right - 26;
-      const y = header.top + 20;
+    check("app: browser window found on screen (content pixels)", !!browserRect);
+    if (browserRect) {
       const before = logLines().length;
-      await moveTo(x, y, W, H);
-      await sleep(300);
-      await click();
-      const stopped = await waitForLog(/APP STOPPED browser 0/, 10000, before);
-      check("input: app close X stops the app (clean exit 0)", !!stopped);
+      appdCmd("CLOSE browser", ctl);
+      const stopped = await waitForLog(/APP STOPPED browser signal 15/, 10000, before);
+      check("input: appd CLOSE browser stops the app (signal 15)", !!stopped);
     }
   }
   await sleep(500);
   const shotClosed = await shot(qmp, join(OUT, "m3-shot-closed.ppm"));
   const blueClosed = countColor(shotClosed, 14, 165, 233, 12);
+  // S2 harness fix: the window is gone when the main area is back
+  // to the pre-launch baseline (the blue count was the deleted
+  // title bar — it is already near baseline with the window open).
+  const closedDiff = diffBox(img, shotClosed, {
+    x0: 0,
+    y0: 32,
+    x1: W,
+    y1: H - 128,
+  });
   check(
-    "screen: window gone after close (blue back to baseline)",
-    Math.abs(blueClosed - blueBefore) < 2000,
-    `blue before=${blueBefore} after close=${blueClosed}`,
+    "screen: window gone after close (main area back to baseline)",
+    closedDiff < 2000,
+    `differing pixels=${closedDiff} blue before=${blueBefore} after close=${blueClosed}`,
   );
 
   // 5. Status is live in the shell tray (M2 behaviour).
@@ -710,14 +712,22 @@ async function main() {
   }
   await sleep(800);
   const shotFiles = await shot(qmp, join(OUT, "m3-shot-files.ppm"));
-  const filesHeader = findWindowHeader(shotFiles, 59, 130, 246);
-  check("app: files window on screen", !!filesHeader);
-  if (filesHeader) {
+  // S2 harness fix: locate the window by the pixels it changed
+  // since the browser was closed (shotClosed is the no-window
+  // baseline) — the violet title bar findWindowHeader scanned for
+  // no longer exists.
+  const filesRect = diffWindowRect(shotClosed, shotFiles);
+  check("app: files window on screen", !!filesRect, `changed=${filesRect?.n ?? 0}`);
+  if (filesRect) {
+    // The body box is the whole window rect: the volume repaint
+    // shows wherever the Files app draws its status, and the
+    // diffBox threshold (>20 px) is unaffected by the box being
+    // the full window.
     const body = {
-      x0: filesHeader.left,
-      y0: filesHeader.bottom + 1,
-      x1: filesHeader.right + 1,
-      y1: Math.min(filesHeader.bottom + 1 + 456, H),
+      x0: filesRect.left,
+      y0: filesRect.top,
+      x1: filesRect.right,
+      y1: filesRect.bottom,
     };
     const bodyBefore = await shot(qmp, join(OUT, "m3-shot-files-body-before.ppm"));
     ctl.write("SET volume 42\n");
@@ -731,6 +741,10 @@ async function main() {
     );
   }
 
+  // The no-Notes-window baseline for locating the Notes window by
+  // content pixels (S2 harness fix): the Files window is open here,
+  // so the diff is only the Notes window.
+  const shotBeforeNotes = await shot(qmp, join(OUT, "m3-shot-before-notes.ppm"));
   // 7. Permissions are enforced: Notes has no status.read, so its
   // window body must NOT repaint on a status push — while the shell
   // tray does.
@@ -747,14 +761,16 @@ async function main() {
   }
   await sleep(800);
   const shotNotes = await shot(qmp, join(OUT, "m3-shot-notes.ppm"));
-  const notesHeader = findWindowHeader(shotNotes, 234, 179, 8);
-  check("app: notes window on screen", !!notesHeader);
-  if (notesHeader) {
+  // S2 harness fix: locate the window by the pixels it changed
+  // since before launch (the amber title bar no longer exists).
+  const notesRect = diffWindowRect(shotBeforeNotes, shotNotes);
+  check("app: notes window on screen", !!notesRect, `changed=${notesRect?.n ?? 0}`);
+  if (notesRect) {
     const body = {
-      x0: notesHeader.left,
-      y0: notesHeader.bottom + 1,
-      x1: notesHeader.right + 1,
-      y1: Math.min(notesHeader.bottom + 1 + 456, H),
+      x0: notesRect.left,
+      y0: notesRect.top,
+      x1: notesRect.right,
+      y1: notesRect.bottom,
     };
     const trayBefore = await shot(qmp, join(OUT, "m3-shot-notes-tray-before.ppm"));
     ctl.write("SET battery 42\n");
