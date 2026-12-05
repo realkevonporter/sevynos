@@ -196,7 +196,8 @@ done
 for f in "$SYSROOT/usr/bin/weston" "$SYSROOT/usr/sbin/seatd" \
          "$SYSROOT/usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml" \
          "$SYSROOT/usr/share/wayland-protocols/stable/presentation-time/presentation-time.xml" \
-         "$SYSROOT/usr/share/wayland-protocols/staging/ext-session-lock/ext-session-lock-v1.xml"; do
+         "$SYSROOT/usr/share/wayland-protocols/staging/ext-session-lock/ext-session-lock-v1.xml" \
+         "$SYSROOT/usr/share/wayland-protocols/unstable/xdg-output/xdg-output-unstable-v1.xml"; do
   if [ ! -f "$f" ]; then
     echo "error: missing $f (install weston, seatd, wayland-protocols)" >&2
     exit 1
@@ -264,6 +265,16 @@ wayland-scanner client-header \
 wayland-scanner private-code \
   "$SYSROOT/usr/share/wayland-protocols/staging/ext-session-lock/ext-session-lock-v1.xml" \
   "$BUILD_TMP/ext-session-lock-v1-protocol.c"
+# xdg-output (HDMI P4: the host reads each output's name to find the
+# primary, `SEVYN-1`) ships in wayland-protocols unstable: generate it
+# alongside the other protocols so the host's #include resolves in
+# every image build, not just the build-host.sh ones (genesis, m13).
+wayland-scanner client-header \
+  "$SYSROOT/usr/share/wayland-protocols/unstable/xdg-output/xdg-output-unstable-v1.xml" \
+  "$BUILD_TMP/xdg-output-unstable-v1-client-protocol.h"
+wayland-scanner private-code \
+  "$SYSROOT/usr/share/wayland-protocols/unstable/xdg-output/xdg-output-unstable-v1.xml" \
+  "$BUILD_TMP/xdg-output-unstable-v1-protocol.c"
 
 gcc -O2 -Wall -o "$BUILD_TMP/sevyn-statusd" "$ROOT/services/statusd.c"
 gcc -O2 -Wall -o "$BUILD_TMP/sevyn-status-client" "$ROOT/services/status-client.c"
@@ -341,6 +352,10 @@ gcc -O2 -c $(pkg-config --cflags wayland-client) \
   -I"$BUILD_TMP" \
   -o "$BUILD_TMP/ext-session-lock-v1-protocol.o" \
   "$BUILD_TMP/ext-session-lock-v1-protocol.c"
+gcc -O2 -c $(pkg-config --cflags wayland-client) \
+  -I"$BUILD_TMP" \
+  -o "$BUILD_TMP/xdg-output-unstable-v1-protocol.o" \
+  "$BUILD_TMP/xdg-output-unstable-v1-protocol.c"
 
 # The RN host: Hermes embed + Yoga + Wayland + painter + status bridge.
 # Hermes's public headers (HermesExport.h, RuntimeConfig.h) are NOT
@@ -369,6 +384,7 @@ g++ -O2 -std=c++17 -Wall -Wextra \
   "$BUILD_TMP/xdg-shell-protocol.o" \
   "$BUILD_TMP/wlr-layer-shell-unstable-v1-protocol.o" \
   "$BUILD_TMP/ext-session-lock-v1-protocol.o" \
+  "$BUILD_TMP/xdg-output-unstable-v1-protocol.o" \
   -Wl,--start-group $HERMES_LIBS "$PREFIX/lib/libyogacore.a" -Wl,--end-group \
   $(pkg-config --libs wayland-client wayland-cursor freetype2 libpng) $(pkg-config --libs icu-uc icu-i18n) -lpthread -ldl
 
