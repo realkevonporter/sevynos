@@ -1,12 +1,14 @@
-// SevynOS v2 B1b — SchedulerDelegate implementation.
+// SevynOS v2 B1b/B1c — SchedulerDelegate implementation.
 //
 // The platform side of Fabric's commit pipeline. The Scheduler calls
 // this delegate once per committed shadow-tree revision, on the JS
-// thread. B1b's job is to OBSERVE and LOG the mount mutations (the
-// gate: the host logs them headless); applying them to a retained
-// mounted-view tree and presenting is B1c's job, and it lands in this
-// same class (schedulerShouldRenderTransactions gains the mount-apply
-// step there).
+// thread. B1b's job was to OBSERVE and LOG the mount mutations (the
+// gate: the host logs them headless); B1c adds the mount application:
+// the delegate owns a SevynMount (the retained mounted-view tree),
+// applies each pulled transaction to it, builds the DrawOp list, and
+// presents it through the host's present callback (the same present
+// path the reconciler's Sevyn.present uses — hits rebuild + headless
+// dump/log + Wayland present).
 //
 // Which method pulls the transaction (read before changing): the
 // Scheduler calls schedulerDidFinishTransaction FIRST (observation)
@@ -22,18 +24,32 @@
 // (all 12 pure virtuals; the two real methods return void).
 #pragma once
 
+#include <functional>
+#include <memory>
+#include <vector>
+
 #include <react/renderer/scheduler/SchedulerDelegate.h>
+
+#include "common.h"
+#include "sevyn-fabric.h"
+#include "sevyn-mount.h"
+#include "sevyn-text-layout-manager.h"
 
 namespace sevyn::fabric {
 
 class SevynSchedulerDelegate final : public facebook::react::SchedulerDelegate {
  public:
-  SevynSchedulerDelegate() = default;
+  explicit SevynSchedulerDelegate(
+      std::shared_ptr<SevynTextLayoutManager> textLayoutManager);
   ~SevynSchedulerDelegate() override = default;
 
   SevynSchedulerDelegate(const SevynSchedulerDelegate&) = delete;
   SevynSchedulerDelegate& operator=(const SevynSchedulerDelegate&) = delete;
 
+  // The host sets this after creating the Fabric runtime. The
+  // callback runs on the JS thread, synchronously inside
+  // schedulerShouldRenderTransactions.
+  void setPresentCallback(PresentCallback callback);
   // --- The two real methods (B1b) ---------------------------------------
   void schedulerDidFinishTransaction(
       const std::shared_ptr<const facebook::react::MountingCoordinator>& mountingCoordinator) override;
@@ -68,6 +84,13 @@ class SevynSchedulerDelegate final : public facebook::react::SchedulerDelegate {
       facebook::react::Tag targetTag,
       facebook::react::SurfaceId surfaceId) override;
   void schedulerDidClearPendingSnapshots() override;
+
+ private:
+  // The retained mounted-view tree (B1c). The TextLayoutManager is
+  // shared with the bootstrap (the Paragraph descriptor reads it from
+  // the ContextContainer; the mount uses it to measure text lines).
+  std::unique_ptr<SevynMount> mount_;
+  PresentCallback present_;
 };
 
 } // namespace sevyn::fabric

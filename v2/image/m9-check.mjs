@@ -820,9 +820,12 @@ function latestOps(b, sinceLines = 0) {
         return JSON.parse(m[1]);
       } catch {
         // The guest writes long ops lines in pieces; a line caught
-        // mid-flush is unparseable. Keep scanning back for the last
-        // complete one instead of giving up.
-        continue;
+        // mid-flush is unparseable. Do NOT fall back to an older
+        // complete line — it is a stale screen from a previous app
+        // (CI: the Store check read the Calendar's 44-text ops).
+        // Return null so the caller retries until THIS run's line
+        // finishes flushing.
+        return null;
       }
     }
   }
@@ -2138,15 +2141,31 @@ async function main() {
     }
     // The ops line is written in pieces; waitForLog matches its
     // prefix as soon as the first piece flushes, so the newest line
-    // may be unparseable mid-flush. latestOps then falls back to the
-    // last COMPLETE line — a stale screen from the previous app
-    // (CI: the Store check read the Calendar's 44-text ops because
-    // the Store line was mid-flush). Retry until a parseable ops
-    // line from THIS run appears; never accept a stale line.
+    // may be unparseable mid-flush. latestOps returns null then (it
+    // never falls back to an older complete line — a stale screen
+    // from the previous app; CI: the Store check read the Calendar's
+    // 44-text ops). Retry until a parseable ops line from THIS run
+    // appears; never accept a stale line.
+    //
+    // Anchor the read to THIS run: the host logs `HOST loading bundle
+    // /var/lib/sevyn/apps/<id>/app.hbc` when the run starts. Scoping
+    // latestOps to after that line (rather than only to `before`, a
+    // line count taken before the run started) means a stale ops line
+    // from a previous app can never be returned, even if `before` was
+    // measured before that line flushed. Falls back to `before` when
+    // the anchor is absent.
+    const bundleAnchor = (() => {
+      const lines = logLines(b.logPath);
+      const needle = `HOST loading bundle /var/lib/sevyn/apps/${id}/app.hbc`;
+      for (let i = lines.length - 1; i >= 0; i--) {
+        if (lines[i].includes(needle)) return i + 1;
+      }
+      return before;
+    })();
     const opsDeadline = Date.now() + 30000;
     let ops = null;
     while (Date.now() < opsDeadline) {
-      ops = latestOps(b, before);
+      ops = latestOps(b, bundleAnchor);
       if (ops) break;
       await sleep(1000);
     }
@@ -2562,6 +2581,120 @@ async function main() {
     );
   } else {
     check("rn: Metro Tic Tac Toe tap marks X and passes the turn", false, "no cells");
+  }
+
+  // B1c: the Fabric hello-world — the same bundle shape as the Metro
+  // case, but renderer "fabric": the host mounts it through Fabric
+  // (not the reconciler) and presents it through the same pipeline.
+  // The gate is B1's gate, headless half: mount (assertion 2) + tap
+  // (assertion 3). The marker check is the proof the mount went
+  // through Fabric — pixels alone cannot distinguish Fabric from the
+  // reconciler (the #237 vacuous-pass lesson).
+  const fabricInstall = await termCmd(
+    b,
+    "app install /usr/share/sevyn/test-bundles/rn-fabric-hello.sevyn",
+  );
+  check("fabric: install Fabric hello-world test bundle", !!fabricInstall);
+  const fabricBefore = logLines(b.logPath).length;
+  const fabricOps = await appRun(
+    "rn-fabric-hello",
+    "--name Fabric --color #5B5BD6 --glyph F",
+  );
+  const fabricTexts = opsTexts(fabricOps);
+  // The hello text wraps to two lines at the surface width: the two
+  // line ops join (with a space) to the full string, at different y.
+  // The tap counter is a separate text.
+  const fabricHello = (fabricOps?.texts || []).filter((t) => !t.t.startsWith("Taps:"));
+  const fabricHelloJoined = fabricHello.map((t) => t.t).join(" ");
+  check(
+    "fabric: hello-world mounts through Fabric (View + Text on screen)",
+    !!fabricOps &&
+      fabricHelloJoined === "Hello, SevynOS — Fabric is live" &&
+      fabricHello.length === 2 &&
+      fabricHello[0].y !== fabricHello[1].y &&
+      fabricTexts.includes("Taps: 0"),
+    fabricOps ? `${fabricTexts.length} texts` : "no ops",
+  );
+  // The Fabric-only marker, logged by the mount path after the
+  // present. The ops above prove the content; this proves the path.
+  const fabricMarker = await waitForLog(
+    b.logPath,
+    /FABRIC mount committed surface 1/,
+    60000,
+    fabricBefore,
+  );
+  check("fabric: Fabric-only mount marker logged", !!fabricMarker);
+  // One tap on the Pressable: same input-file pattern as the
+  // tictactoe tap (write the tap coordinates, relaunch with
+  // --input). The counter text must change.
+  const fabricTap = fabricOps ? textCenter(fabricOps, "Taps: 0") : null;
+  const fabricButton = fabricTap
+    ? pressableFor(fabricOps, fabricTap.x, fabricTap.y)
+    : null;
+  if (fabricButton) {
+    await termCmd(
+      b,
+      `files write /tmp/m9-in-fabric.txt 1000 tap ${Math.round(fabricButton.x)} ${Math.round(fabricButton.y)}`,
+    );
+    const fabricAfter = await appRun(
+      "rn-fabric-hello",
+      "--name Fabric --color #5B5BD6 --glyph F --input /tmp/m9-in-fabric.txt",
+      10,
+      true,
+    );
+    const fabricAfterTexts = opsTexts(fabricAfter);
+    check(
+      "fabric: Pressable tap changes the text",
+      !!fabricAfter && fabricAfterTexts.includes("Taps: 1"),
+      fabricAfter ? `${fabricAfterTexts.length} texts` : "no ops",
+    );
+  } else {
+    check("fabric: Pressable tap changes the text", false, "no Fabric button");
+  }
+  // Windowed screenshot: launch the app and prove the hello text's
+  // pixels are on screen through the real present path (Genesis /
+  // the compositor), not just in the headless ops dump. The button
+  // is #5B5BD6; the hello text is #111827 in the card above it.
+  // Closed right after, so the window cannot overlap later checks.
+  const fabricLaunch = await appdCmd(
+    b,
+    "LAUNCH rn-fabric-hello",
+    /APPD LAUNCH OK rn-fabric-hello/,
+  );
+  check("fabric: hello-world launches windowed", !!fabricLaunch);
+  if (fabricLaunch) {
+    await waitForLog(b.logPath, /HOST app running .* rn-fabric-hello/, 60000);
+    await sleep(3000);
+    const fabricShot = await shot(b.qmp, join(OUT, "m9-shot-fabric.ppm"));
+    const fabricBtnBox = colorBox(fabricShot, 91, 91, 214, 12, {
+      x0: 0,
+      y0: 32,
+      x1: fabricShot.width,
+      y1: fabricShot.height - 96, // above the dock (its icon is #5B5BD6 too)
+    });
+    const fabricBtnShape =
+      !!fabricBtnBox &&
+      fabricBtnBox.h >= 40 &&
+      fabricBtnBox.h <= 48 &&
+      fabricBtnBox.w > 300;
+    const fabricTextN = fabricBtnShape
+      ? countColor(fabricShot, 17, 24, 39, 12, {
+          x0: fabricBtnBox.x,
+          y0: Math.max(32, fabricBtnBox.y - 110),
+          x1: fabricBtnBox.x + fabricBtnBox.w,
+          y1: fabricBtnBox.y - 4,
+        })
+      : 0;
+    check(
+      "fabric: hello text pixels on screen (windowed)",
+      fabricBtnShape && fabricTextN > 50,
+      fabricBtnBox
+        ? `button=${JSON.stringify(fabricBtnBox)} textPixels=${fabricTextN}`
+        : "no button box",
+    );
+    await appdCmd(b, "CLOSE rn-fabric-hello", /APPD CLOSE OK rn-fabric-hello/);
+  } else {
+    check("fabric: hello text pixels on screen (windowed)", false, "no launch");
   }
 
   // M9: calculator launch + window-found (S1). The move / resize /

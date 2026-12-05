@@ -24,8 +24,12 @@
 // short-circuits before the weak destructor is invoked).
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <string>
+#include <vector>
+
+#include "common.h"
 
 // Forward-declare the Hermes JSI runtime. This MUST live in
 // `facebook::jsi`, not a top-level `jsi`: the real type is
@@ -41,13 +45,20 @@ class Runtime;
 
 namespace sevyn::fabric {
 
+// The host's present path, called per commit with the DrawOp list the
+// mount produced and the present background: the host rebuilds its
+// hit-test list from the ops, dumps/logs them headless, or presents
+// them on the Wayland surface — the same path the reconciler's
+// Sevyn.present uses.
+using PresentCallback = std::function<void(const std::vector<sevyn::DrawOp>&, uint32_t)>;
+
 // Owns one Fabric runtime: the Scheduler (+ its UIManager), the
 // SurfaceHandler for the single root surface, the RuntimeScheduler, the
 // ContextContainer (with the SevynOS TextLayoutManager registered), the
-// SchedulerDelegate, and the EventBeat. One app = one FabricRuntime =
-// one sevyn-rn-host process. Lives for the app's lifetime; destroy it
-// before the Hermes runtime (the Scheduler holds a RuntimeExecutor
-// that calls into the runtime).
+// SchedulerDelegate (with the SevynMount), and the EventBeat. One app =
+// one FabricRuntime = one sevyn-rn-host process. Lives for the app's
+// lifetime; destroy it before the Hermes runtime (the Scheduler holds
+// a RuntimeExecutor that calls into the runtime).
 class FabricRuntime {
  public:
   // Constructs the runtime (ContextContainer, RuntimeScheduler,
@@ -79,6 +90,27 @@ class FabricRuntime {
   // Induce one event beat (flush any queued Fabric events). Called by
   // the host's main loop each tick; a no-op when no beat was requested.
   __attribute__((weak)) void induceBeat();
+
+  // Set the present callback the SchedulerDelegate calls per commit
+  // with the mount's DrawOp list. Must be called after creation,
+  // before the first commit presents (the host sets it right after
+  // createFabricRuntime returns); until then the delegate applies the
+  // mount but presents nothing.
+  __attribute__((weak)) void setPresentCallback(PresentCallback callback);
+
+  // Feed one raw Genesis pointer event to Fabric (B1c, press only).
+  // `type` is the host's pointer type ("button" / "motion" from
+  // Wayland, "down" / "up" / "move" from a headless input file);
+  // `button` is the button number, `pressed` whether it is held.
+  // The target is resolved with Meta's own hit-testing
+  // (UIManager::findNodeAtPoint on the current shadow tree), then the
+  // event goes through PointerEventsProcessor (hover + pointer
+  // events) AND the target's TouchEventEmitter (topTouchStart/End —
+  // what the JS responder system, and Pressable's onPress, run on).
+  // "enter" / "leave" are ignored (press-only scope). Runs on the JS
+  // thread; throws nothing the host does not catch.
+  __attribute__((weak)) void dispatchPointer(
+      const std::string& type, double x, double y, uint32_t button, bool pressed);
 
  private:
   struct Impl;

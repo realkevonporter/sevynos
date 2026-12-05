@@ -1,4 +1,4 @@
-// SevynOS v2 B1b — SchedulerDelegate implementation (see the header
+// SevynOS v2 B1b/B1c — SchedulerDelegate implementation (see the header
 // for the pull discipline: only schedulerShouldRenderTransactions pulls).
 #include "sevyn-scheduler-delegate.h"
 
@@ -48,6 +48,14 @@ const facebook::react::ShadowView& mutationView(
 
 } // namespace
 
+SevynSchedulerDelegate::SevynSchedulerDelegate(
+    std::shared_ptr<SevynTextLayoutManager> textLayoutManager)
+    : mount_(std::make_unique<SevynMount>(std::move(textLayoutManager))) {}
+
+void SevynSchedulerDelegate::setPresentCallback(PresentCallback callback) {
+  present_ = std::move(callback);
+}
+
 void SevynSchedulerDelegate::schedulerDidFinishTransaction(
     const std::shared_ptr<const facebook::react::MountingCoordinator>& mountingCoordinator) {
   // Observation only — never pull here (see the header). The surface
@@ -58,9 +66,11 @@ void SevynSchedulerDelegate::schedulerDidFinishTransaction(
 
 void SevynSchedulerDelegate::schedulerShouldRenderTransactions(
     const std::shared_ptr<const facebook::react::MountingCoordinator>& mountingCoordinator) {
-  // The single pull point (see the header). B1b logs the mutations and
-  // discards them — there is no mounted tree and no present yet. B1c
-  // adds the mount-apply step here (same pull, same transaction).
+  // The single pull point (see the header). B1b logged the mutations
+  // and discarded them; B1c applies them to the retained mounted-view
+  // tree and presents the resulting DrawOp list through the host's
+  // present callback — the same pull, the same transaction, never
+  // double-pulled or eaten.
   auto transaction = mountingCoordinator->pullTransaction();
   if (!transaction.has_value()) {
     logLine("%s surface=%d txn-empty", kMarker, mountingCoordinator->getSurfaceId());
@@ -77,6 +87,37 @@ void SevynSchedulerDelegate::schedulerShouldRenderTransactions(
             mutation.parentTag, (double)frame.origin.x, (double)frame.origin.y,
             (double)frame.size.width, (double)frame.size.height);
   }
+  // B1c: mount-apply + present. The mount marker below (not just the
+  // per-mutation lines above) is what the m9 Fabric check asserts: it
+  // is emitted only by this mount path, after the present — a green
+  // check that can't distinguish Fabric from the reconciler proves
+  // nothing (the #237 vacuous-pass lesson).
+  mount_->apply(mutations);
+  if (present_) {
+    uint32_t bg = 0x0b0b0fff;
+    auto ops = mount_->buildOps(bg);
+    if (ops.empty()) {
+      // The teardown: the unmount transaction empties the tree (the
+      // root is deleted), so there is nothing to present — and
+      // presenting it would log an empty ops line that overwrites the
+      // real state. The host reads the LAST ops line, so the
+      // teardown's empty line made the tap check read 0 texts even
+      // though the mount (and the tap) had presented real ops. Skip
+      // the present; the surface is being destroyed, so the screen
+      // needs no re-present. The reconciler never presents a
+      // teardown either, which is why its tap checks read the real
+      // state.
+      logLine("FABRIC mount teardown surface %d (no present)",
+              transaction->getSurfaceId());
+      return;
+    }
+    present_(ops, bg);
+    logLine("FABRIC mount committed surface %d ops=%zu", transaction->getSurfaceId(),
+            ops.size());
+  } else {
+    logLine("FABRIC mount applied surface %d (no present callback)",
+            transaction->getSurfaceId());
+  }
 }
 
 void SevynSchedulerDelegate::schedulerShouldMergeReactRevision(
@@ -89,8 +130,9 @@ void SevynSchedulerDelegate::schedulerShouldMergeReactRevision(
 void SevynSchedulerDelegate::schedulerDidRequestPreliminaryViewAllocation(
     const facebook::react::ShadowNode& /*shadowNode*/) {
   // W3 (per-component): preliminary view allocation (pre-creating a
-  // native view before its props arrive). No native views exist in B1b
-  // (no present yet), so there is nothing to pre-allocate. No-op.
+  // native view before its props arrive). The mount keeps plain C++
+  // structs, not native views, so there is nothing to pre-allocate.
+  // No-op.
 }
 
 void SevynSchedulerDelegate::schedulerDidDispatchCommand(
@@ -98,8 +140,8 @@ void SevynSchedulerDelegate::schedulerDidDispatchCommand(
     const std::string& /*commandName*/,
     const folly::dynamic& /*args*/) {
   // W3 (per-component commands): a JS dispatchCommand (e.g. TextInput
-  // focus, ScrollView scrollTo) reaches the mounting layer here. No
-  // mounting layer exists in B1b. No-op.
+  // focus, ScrollView scrollTo) reaches the mounting layer here. The
+  // mount has no command handling yet. No-op.
 }
 
 void SevynSchedulerDelegate::schedulerDidSendAccessibilityEvent(
@@ -121,7 +163,8 @@ void SevynSchedulerDelegate::schedulerShouldSynchronouslyUpdateViewOnUIThread(
     facebook::react::Tag /*tag*/,
     const folly::dynamic& /*props*/) {
   // W3 (per-component): a synchronous native-props update on the UI
-  // thread (setNativeProps fast path). No mounting layer in B1b. No-op.
+  // thread (setNativeProps fast path). The mount applies props only
+  // through pulled transactions. No-op.
 }
 
 void SevynSchedulerDelegate::schedulerDidUpdateShadowTree(
