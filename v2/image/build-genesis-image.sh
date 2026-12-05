@@ -959,7 +959,16 @@ fi
 # libgbm/libdrm/libudev/libxkbcommon/libwayland-server/libpixman
 # libs come along); Weston is NOT staged — no weston binary, no
 # drm-backend, no desktop-shell, no weston-keyboard.
-python3 "$ROOT/image/copy-closure.py" "$SYSROOT" "$STAGE" \
+# videod's ffmpeg libs live in $FFMPEG_PREFIX, not the sysroot: pass
+# the prefix as an extra loader search dir so the closure listing
+# resolves them on ANY host (without it the loader fails hard with
+# "cannot open shared object file" on a host whose own ld cache has
+# no libavformat — the sevynos-kvm-1 failure that blocked #329's
+# genesis-check). copy-closure skips prefix-resolved libs at copy
+# time; they are staged explicitly below, not by copy-closure.
+python3 "$ROOT/image/copy-closure.py" \
+  --extra-lib-dir "$FFMPEG_PREFIX/usr/local/lib" \
+  "$SYSROOT" "$STAGE" \
   "$SYSROOT/usr/sbin/seatd:/usr/sbin/seatd" \
   "$SYSROOT/usr/lib/systemd/systemd-udevd:/usr/lib/systemd/systemd-udevd" \
   "$SYSROOT/usr/bin/udevadm:/usr/bin/udevadm" \
@@ -994,10 +1003,12 @@ python3 "$ROOT/image/copy-closure.py" "$SYSROOT" "$STAGE" \
   "$CHROMIUM_DIR/chrome:/usr/share/sevyn/chromium/chrome"
 
 # ffmpeg shared libraries (videod): the copy-closure above staged
-# videod's binary + its SYSTEM libs, but libavformat/libavcodec/
-# libswscale/libswresample/libavutil live in the ffmpeg prefix, not
-# the sysroot, so the closure cannot resolve them — stage them
-# explicitly (the Mesa pattern: explicit copy + an ldd pass that
+# videod's binary + its SYSTEM libs (the ffmpeg prefix was on the
+# loader's path via --extra-lib-dir, so the listing resolved on any
+# host — but copy-closure skips prefix-resolved libs at copy time),
+# and libavformat/libavcodec/libswscale/libswresample/libavutil live
+# in the ffmpeg prefix, not the sysroot, so they are staged
+# explicitly here (the Mesa pattern: explicit copy + an ldd pass that
 # closes the dependency set at build time). Destination is
 # /usr/local/lib in the stage: the image copies the sysroot's
 # ld.so.conf (which lists /usr/local/lib) and runs ldconfig -r, so
