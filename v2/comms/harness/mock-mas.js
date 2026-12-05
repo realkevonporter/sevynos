@@ -22,7 +22,10 @@
 //
 // Modes: ok (normal) | token_400 (the token endpoint 400s with
 // invalid_grant — proves the daemon fails closed on a rejected
-// code/refresh).
+// code/refresh) | no_refresh (the authorization_code grant omits
+// the refresh_token regardless of scope — proves the daemon fails
+// closed on a session with no refresh token, the 2026-12-05
+// shape).
 // The mock never points at mas.sevynid.com; no real account exists.
 
 import http from "node:http";
@@ -100,11 +103,14 @@ const server = http.createServer((req, res) => {
     // Record the PKCE challenge for the token call to verify.
     // Keyed by the code (the token request carries the code, not
     // the state — the state only rides the authorize request and
-    // the redirect). The mock issues one fixed code.
+    // the redirect). The mock issues one fixed code. The requested
+    // scope rides along: a refresh token is issued only when the
+    // authorize request asked for `offline_access`, like real MAS.
     if (params.code_challenge) {
       state.challenges.set("mock-mas-code", {
         challenge: params.code_challenge,
         method: params.code_challenge_method || "plain",
+        scope: params.scope || "",
       });
     }
     const location = `${redirectUri}?code=mock-mas-code&state=${encodeURIComponent(st)}`;
@@ -145,17 +151,35 @@ const server = http.createServer((req, res) => {
             return json(res, 400, { error: "invalid_grant" });
           }
         }
-        return json(res, 200, {
+        // A refresh token is issued ONLY when the authorize
+        // request asked for `offline_access` — like real MAS
+        // (ScopeToken::OfflineAccess). The old mock returned one
+        // unconditionally, which hid the missing-scope bug: every
+        // test login got a refresh token the real server would
+        // never have issued (2026-12-05). Mode `no_refresh`
+        // omits it regardless of scope, for the no-refresh-token
+        // session test.
+        const wantsOffline = (saved?.scope || "").split(/\s+/).includes("offline_access");
+        const tokenRes = {
           access_token: "mas-mock-token-alice",
-          refresh_token: "mas-mock-refresh-alice",
           id_token: fakeJwt(),
           expires_in: 3600,
           token_type: "Bearer",
-          scope: "openid",
-        });
+          scope: wantsOffline ? "openid offline_access" : "openid",
+        };
+        if (wantsOffline && state.mode !== "no_refresh") {
+          tokenRes.refresh_token = "mas-mock-refresh-alice";
+        }
+        return json(res, 200, tokenRes);
       }
       if (p.grant_type === "refresh_token") {
-        if (p.refresh_token !== "mas-mock-refresh-alice") {
+        // Accept the token the mock issued and the one it rotated
+        // to: a second refresh presents the rotated token, and
+        // real MAS accepts the current token in the chain.
+        if (
+          p.refresh_token !== "mas-mock-refresh-alice" &&
+          p.refresh_token !== "mas-mock-refresh-alice-2"
+        ) {
           return json(res, 400, { error: "invalid_grant" });
         }
         return json(res, 200, {

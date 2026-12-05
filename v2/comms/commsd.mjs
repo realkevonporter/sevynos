@@ -236,13 +236,22 @@ async function sevynidBegin() {
   // exchange throws "MAS login succeeded but the homeserver gave
   // no identity" — the second on-device "code was rejected"
   // failure, 2026-12-04 (MAS compat_sessions had 0 rows ever).
+  // `offline_access` is requested so MAS issues a refresh token:
+  // without it the token response carries no refresh_token, the
+  // account is saved with masRefreshToken null, and every refresh
+  // path fails — the 2026-12-05 incident (sync died 401
+  // M_UNKNOWN_TOKEN, "Unable to refresh token - no refresh token
+  // or OAuth2 client config", and only a re-sign-in could restore
+  // the session). The SevynOS client is allowed the scope — the
+  // live MAS authorize endpoint accepted it and created a grant
+  // (2026-12-05 probe) — so no MAS config change is needed.
   const authorizeUrl =
     `${masEndpoint("/authorize")}?` +
     new URLSearchParams({
       client_id: MAS_CLIENT_ID,
       response_type: "code",
       scope:
-        "openid urn:matrix:org.matrix.msc2967.client:api:* " +
+        "openid offline_access urn:matrix:org.matrix.msc2967.client:api:* " +
         `urn:matrix:org.matrix.msc2967.client:device:${deviceId}`,
       redirect_uri: MAS_REDIRECT_URI,
       code_challenge: challenge,
@@ -382,6 +391,43 @@ async function startMatrix(acc) {
     userId: acc.userId,
     deviceId: acc.deviceId,
     accessToken: acc.accessToken,
+    // Sevyn ID sessions self-heal through the SDK: on a 401
+    // (M_UNKNOWN_TOKEN) the SDK refreshes the MAS access token
+    // with the stored refresh token and retries the request, and
+    // onTokenRefresh persists the rotation so a restart resumes
+    // with the new tokens. Without these three the SDK logs
+    // "Unable to refresh token - no refresh token or OAuth2 client
+    // config" and returns Logout on every expiry (2026-12-05),
+    // leaving only commsd's own error path to recover. Raw
+    // password logins have no refresh token — omit the three, and
+    // the SDK never attempts a refresh (same as today).
+    ...(acc.authMethod === "sevynid" && acc.masRefreshToken
+      ? {
+          refreshToken: acc.masRefreshToken,
+          oauthClientId: acc.masClientId || MAS_CLIENT_ID,
+          onTokenRefresh: (newTokens) => {
+            // Fire-and-forget: the SDK already holds the new
+            // tokens in memory; this only makes the rotation
+            // survive a restart. Never log the tokens themselves.
+            void (async () => {
+              try {
+                acc.accessToken = newTokens.accessToken;
+                if (newTokens.refreshToken) acc.masRefreshToken = newTokens.refreshToken;
+                if (newTokens.expiry instanceof Date) {
+                  acc.masExpiresAt = Math.floor(newTokens.expiry.getTime() / 1000) - 60;
+                }
+                await saveAccount(acc);
+                log({ kind: "sevynid-sdk-refresh", user: acc.userId });
+              } catch (e) {
+                log({
+                  kind: "sevynid-sdk-refresh-persist-failed",
+                  error: String(e?.message || e),
+                });
+              }
+            })();
+          },
+        }
+      : {}),
     store: new sdk.MemoryStore(),
   });
   // P7 — durable crypto store. The SDK's Rust crypto persists its
@@ -1592,6 +1638,13 @@ async function handleLine(line) {
           deviceId: account?.deviceId || null,
           deviceEd25519: await ownDeviceEd25519(),
           authMethod: account?.authMethod || null,
+          // Presence only, never the token: a Sevyn ID session
+          // without a stored refresh token cannot renew, so the
+          // app can prompt a re-sign-in before the next expiry
+          // kills sync (2026-12-05).
+          hasMasRefreshToken:
+            account?.authMethod === "sevynid" ? !!account.masRefreshToken : null,
+          reSignInNeeded: account?.authMethod === "sevynid" && !account.masRefreshToken,
           sevynIdHandle:
             account?.authMethod === "sevynid"
               ? sevynIdHandleFromUserId(account.userId)
@@ -1947,6 +2000,19 @@ async function main() {
     }
     const acc = await loadAccount();
     if (acc) {
+      // A Sevyn ID account saved without a refresh token (logins
+      // before the offline_access fix, 2026-12-05) can never
+      // renew: the next true expiry kills sync and only a
+      // re-sign-in restores a durable session. Say so at startup
+      // instead of silently dying later — the user re-signs in
+      // from the app, which overwrites the account with one that
+      // carries a refresh token.
+      if (acc.authMethod === "sevynid" && !acc.masRefreshToken) {
+        log({
+          kind: "sevynid-no-refresh-token",
+          message: "re-sign-in needed for durable sessions",
+        });
+      }
       // A Sevyn ID account whose MAS token is already expired
       // refreshes before the client starts — otherwise the first
       // sync fails auth and the app shows a dead session until

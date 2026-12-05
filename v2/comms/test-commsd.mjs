@@ -17,6 +17,7 @@ import { spawn, execSync } from "node:child_process";
 import net from "node:net";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { createHash, randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -243,6 +244,17 @@ async function main() {
         args.push("--chrome", CHROME, "--bridge-page", BRIDGE_PAGE, "--fake-media", "1");
       const proc = startProc("node", args);
       procs.push(proc);
+      // Capture the daemon's output (in addition to startProc's
+      // echo) so tests can assert on log lines — e.g. that the
+      // SDK handled a 401 without commsd's fallback path running,
+      // or that the startup re-sign-in notice fired.
+      const logBuf = { text: "" };
+      proc.stdout.on("data", (d) => {
+        logBuf.text += d.toString("utf8");
+      });
+      proc.stderr.on("data", (d) => {
+        logBuf.text += d.toString("utf8");
+      });
       const deadline = Date.now() + 15000;
       while (Date.now() < deadline) {
         try {
@@ -254,7 +266,7 @@ async function main() {
       }
       const c = new Commsd(sock);
       await c.connect();
-      return { proc, c, sock };
+      return { proc, c, sock, logBuf };
     }
 
     // P7: stop a daemon cleanly (SHUTDOWN exits the process) and
@@ -1317,7 +1329,9 @@ async function main() {
       // the mock Matrix homeserver. The mock MAS issues the tokens
       // the mock Matrix pre-seeds for @alice, so the Sevyn ID login
       // lands as Alice and the mock rooms/sync work against it.
-      const sevynid = await spawnDaemon("sevynid", [
+      // `let`, not `const`: the SDK-refresh test below restarts
+      // this daemon on a corrupted access token and rebinds it.
+      let sevynid = await spawnDaemon("sevynid", [
         "--mas-issuer",
         `http://127.0.0.1:${MAS_PORT}`,
         "--mas-client-id",
@@ -1392,6 +1406,22 @@ async function main() {
           "SEVYNID BEGIN requests a device scope with a generated device ID",
           typeof deviceScope === "string" &&
             /^[A-Za-z0-9]{10}$/.test(deviceScope.split(":").pop() || ""),
+          scope,
+        );
+      }
+      // The authorize request must also ask for `offline_access`:
+      // MAS only issues a refresh token when it is requested, and
+      // without one the account is saved with masRefreshToken null
+      // and every refresh path fails — the 2026-12-05 incident
+      // (sync died 401 M_UNKNOWN_TOKEN, "Unable to refresh token -
+      // no refresh token or OAuth2 client config"). This is the
+      // assertion that would have caught it: it FAILS on the old
+      // scope string, which had no offline_access.
+      {
+        const scope = new URL(begin1.authorizeUrl).searchParams.get("scope") || "";
+        check(
+          "SEVYNID BEGIN requests offline_access so MAS issues a refresh token",
+          scope.split(" ").includes("offline_access"),
           scope,
         );
       }
@@ -1531,10 +1561,199 @@ async function main() {
         !!viaSevynid,
         JSON.stringify(viaSevynid),
       );
+      // SDK automatic refresh: the running client must self-heal
+      // on a 401 without commsd's fallback path. Corrupt the
+      // stored access token (the refresh token stays valid),
+      // restart the daemon on the same data dir, and watch the SDK
+      // refresh it from MAS and resume sync — no
+      // sevynid-refresh-restart in the log, and the rotated tokens
+      // persisted to the account file. If the SDK wiring were
+      // absent, the sync 401 would trip SyncState.Error and
+      // commsd's fallback would run (and log it) instead.
+      {
+        const sevynidDir = path.join(TMP, "sevynid");
+        const accPath = path.join(sevynidDir, "account.json");
+        const accBefore = JSON.parse(await fs.readFile(accPath, "utf8"));
+        check(
+          "the sevynid account carries a refresh token to heal with",
+          typeof accBefore.masRefreshToken === "string" &&
+            accBefore.masRefreshToken.length > 0,
+        );
+        await fs.writeFile(
+          accPath,
+          JSON.stringify({ ...accBefore, accessToken: "bogus-sdk-test-token" }),
+        );
+        await stopDaemon(sevynid);
+        sevynid = await spawnDaemon("sevynid", [
+          "--mas-issuer",
+          `http://127.0.0.1:${MAS_PORT}`,
+          "--mas-client-id",
+          MAS_CLIENT_ID,
+          "--mas-homeserver",
+          `http://127.0.0.1:${MATRIX_PORT}`,
+        ]);
+        const roomsAfterSdkRefresh = await waitFor(
+          async () => {
+            const m = await sevynid.c.cmd("ROOMS");
+            const seeded =
+              m.ok &&
+              ["!dm-plain:test.local", "!dm-enc:test.local", "!call:test.local"].every(
+                (id) => m.rooms.some((x) => x.roomId === id),
+              );
+            return seeded ? m.rooms : null;
+          },
+          15000,
+          "rooms to land after SDK refresh",
+        );
+        check(
+          "SDK automatic refresh recovers sync after a dead access token",
+          !!roomsAfterSdkRefresh,
+        );
+        const masState3 = await masJson("GET", "/__state");
+        check(
+          "the SDK recovery used the MAS refresh_token grant",
+          masState3.lastTokenParams?.grant_type === "refresh_token",
+          JSON.stringify(masState3.lastTokenParams || {}),
+        );
+        check(
+          "commsd's fallback refresh did not run (the SDK handled the 401)",
+          !sevynid.logBuf.text.includes("sevynid-refresh-restart") &&
+            !sevynid.logBuf.text.includes("sevynid-refresh-failed"),
+          sevynid.logBuf.text.slice(-400),
+        );
+        const accAfter = JSON.parse(await fs.readFile(accPath, "utf8"));
+        check(
+          "the SDK rotation persisted to the account file",
+          accAfter.accessToken === "mas-mock-token-alice-2" &&
+            accAfter.masRefreshToken === "mas-mock-refresh-alice-2",
+          JSON.stringify({
+            accessToken: accAfter.accessToken,
+            hasRefresh: !!accAfter.masRefreshToken,
+          }),
+        );
+      }
       r = await sevynid.c.cmd("LOGOUT");
       check("sevynid logout", r.ok === true);
       r = await sevynid.c.cmd("STATUS");
       check("sevynid logged out after logout", r.ok && r.loggedIn === false);
+      // The mock MAS must enforce the scope like real MAS: a code
+      // grant without offline_access in the requested scope gets NO
+      // refresh_token. The old mock returned one unconditionally
+      // and hid the missing-scope bug (2026-12-05) — these direct
+      // calls prove the mock can no longer be more generous than
+      // the real server.
+      {
+        const b64u = (buf) => Buffer.from(buf).toString("base64url");
+        async function mockTokenForScope(scope) {
+          const verifier = b64u(randomBytes(32));
+          const challenge = b64u(createHash("sha256").update(verifier, "ascii").digest());
+          const authRes = await fetch(
+            `http://127.0.0.1:${MAS_PORT}/authorize?` +
+              new URLSearchParams({
+                client_id: MAS_CLIENT_ID,
+                response_type: "code",
+                scope,
+                redirect_uri: "http://127.0.0.1:8765/callback",
+                code_challenge: challenge,
+                code_challenge_method: "S256",
+                state: "mock-scope-test",
+              }),
+            { redirect: "manual" },
+          );
+          const location = authRes.headers.get("location") || "";
+          const code = new URL(location).searchParams.get("code") || "";
+          const tokRes = await fetch(`http://127.0.0.1:${MAS_PORT}/oauth2/token`, {
+            method: "POST",
+            headers: { "Content-Type": "application/x-www-form-urlencoded" },
+            body: new URLSearchParams({
+              grant_type: "authorization_code",
+              code,
+              redirect_uri: "http://127.0.0.1:8765/callback",
+              client_id: MAS_CLIENT_ID,
+              code_verifier: verifier,
+            }).toString(),
+          });
+          return tokRes.json();
+        }
+        const noOffline = await mockTokenForScope(
+          "openid urn:matrix:org.matrix.msc2967.client:api:* urn:matrix:org.matrix.msc2967.client:device:TESTSCOPE01",
+        );
+        check(
+          "mock MAS issues no refresh token without offline_access",
+          !("refresh_token" in noOffline) && typeof noOffline.access_token === "string",
+          JSON.stringify(noOffline),
+        );
+        const withOffline = await mockTokenForScope(
+          "openid offline_access urn:matrix:org.matrix.msc2967.client:api:* urn:matrix:org.matrix.msc2967.client:device:TESTSCOPE02",
+        );
+        check(
+          "mock MAS issues a refresh token with offline_access",
+          withOffline.refresh_token === "mas-mock-refresh-alice",
+          JSON.stringify(withOffline),
+        );
+      }
+      // A login whose MAS grant carries no refresh token (the
+      // 2026-12-05 shape: the token was never issued) must fail
+      // refresh closed with "no Sevyn ID session to refresh" and
+      // surface the re-sign-in notice at startup — not spin, not
+      // silently die at the next expiry.
+      {
+        await masJson("POST", "/__control", { mode: "no_refresh", reset: true });
+        let norefresh = await spawnDaemon("sevynid-norefresh", [
+          "--mas-issuer",
+          `http://127.0.0.1:${MAS_PORT}`,
+          "--mas-client-id",
+          MAS_CLIENT_ID,
+          "--mas-homeserver",
+          `http://127.0.0.1:${MATRIX_PORT}`,
+        ]);
+        const nb = await norefresh.c.cmd("SEVYNID BEGIN");
+        const ncb = await fetchCallback(nb.authorizeUrl);
+        r = await norefresh.c.cmd(`SEVYNID EXCHANGE ${ncb.code} ${ncb.state}`);
+        check(
+          "SEVYNID EXCHANGE logs in even when MAS issues no refresh token",
+          r.ok && r.userId === "@alice:test.local",
+          JSON.stringify(r),
+        );
+        r = await norefresh.c.cmd("STATUS");
+        check(
+          "STATUS flags the session as needing re-sign-in (no refresh token)",
+          r.ok && r.reSignInNeeded === true && r.hasMasRefreshToken === false,
+          JSON.stringify(r),
+        );
+        r = await norefresh.c.cmd("SEVYNID REFRESH");
+        check(
+          "SEVYNID REFRESH fails closed with no refresh token",
+          r.ok === false &&
+            String(r.error || "").includes("no Sevyn ID session to refresh"),
+          JSON.stringify(r),
+        );
+        // Restart on the same data dir: the startup notice must
+        // surface in the daemon log.
+        await stopDaemon(norefresh);
+        norefresh = await spawnDaemon("sevynid-norefresh", [
+          "--mas-issuer",
+          `http://127.0.0.1:${MAS_PORT}`,
+          "--mas-client-id",
+          MAS_CLIENT_ID,
+          "--mas-homeserver",
+          `http://127.0.0.1:${MATRIX_PORT}`,
+        ]);
+        await sleep(2000); // let autostart log the notice
+        check(
+          "startup surfaces the re-sign-in notice for a tokenless session",
+          norefresh.logBuf.text.includes("sevynid-no-refresh-token") &&
+            norefresh.logBuf.text.includes("re-sign-in needed for durable sessions"),
+          norefresh.logBuf.text.slice(-400),
+        );
+        await masJson("POST", "/__control", { mode: "ok", reset: true });
+        try {
+          await norefresh.c.cmd("SHUTDOWN");
+        } catch {
+          /* already gone */
+        }
+        norefresh.c.close();
+      }
       try {
         await sevynid.c.cmd("SHUTDOWN");
       } catch {
