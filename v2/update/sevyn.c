@@ -344,6 +344,8 @@ static void print_usage(FILE *f)
             "                              start a 1:1 MatrixRTC call\n"
             "  sevyn comms rtcjoin <callId> join a MatrixRTC call\n"
             "  sevyn comms rtcleave [callId] leave a MatrixRTC call\n"
+            "  sevyn comms media [chromium|native]\n"
+            "                              report / switch the RTC media path\n"
             "  sevyn comms calls           list calls (JSON)\n"
             "  sevyn comms rcs status      RCS staging state\n"
             "  sevyn comms rcs probe       SIP/MSRP skeleton vs mock ACS\n"
@@ -6256,6 +6258,21 @@ static int cmd_comms(int argc, char **argv)
         else
             snprintf(cmd, sizeof(cmd), "RTCLEAVE");
         return comms_roundtrip(cmd);
+    }
+    /* Native media path (DESIGN.md §6–§7): `sevyn comms media`
+     * reports the RTC media path, `sevyn comms media native |
+     * chromium` switches it live for the NEXT RTC call (a call
+     * already in progress keeps the implementation it joined
+     * with). The daemon owns the mode; this CLI never sees media.
+     * An unknown mode is a usage error, like `frobnicate`. */
+    if (strcmp(verb, "media") == 0 && (argc == 3 || argc == 4)) {
+        if (argc == 3) return comms_roundtrip("MEDIA");
+        if (strcmp(argv[3], "chromium") == 0 || strcmp(argv[3], "native") == 0) {
+            char cmd[64];
+            snprintf(cmd, sizeof(cmd), "MEDIA %s", argv[3]);
+            return comms_roundtrip(cmd);
+        }
+        return usage();
     }
     /* New message flow (#295): `sevyn comms dm <userId>` resolves
      * (or creates) the DM room — same missing-forwarder gap as

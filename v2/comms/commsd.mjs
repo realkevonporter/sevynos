@@ -27,7 +27,7 @@
 //   CALL <roomId|userId> [--video|--audio] | ANSWER <callId> |
 //   HANGUP <callId> | CALLS | RTCCALL <roomId|userId> [--video|--audio] |
 //   RTCJOIN <callId> | RTCLEAVE <callId> | RCS STATUS | SHUTDOWN |
-//   SEVYNID BEGIN | SEVYNID EXCHANGE <code> <state> | SEVYNID REFRESH
+//   MEDIA [chromium|native] | SEVYNID BEGIN | SEVYNID EXCHANGE <code> <state> | SEVYNID REFRESH
 // Replies: one bare JSON line, `{ok:true, ...}` or `{ok:false, error}`
 // (the CLI prints it verbatim and exits 1 on ok:false).
 // The account (token + device) lives in <data>/account.json (0600).
@@ -64,6 +64,7 @@ import path from "node:path";
 import { createInterface } from "node:readline";
 import { randomBytes, createHash } from "node:crypto";
 import { ChromiumBridge, NullBridge } from "./bridge.mjs";
+import { NativeMedia } from "./native-media.mjs";
 import { rcsStatus, rcsProbe } from "./rcs.mjs";
 
 const args = process.argv.slice(2);
@@ -91,6 +92,14 @@ const MAS_CLIENT_ID = arg("--mas-client-id", "01M9089QFDV4KM25X0K7EAJR07");
 const MAS_REDIRECT_URI = arg("--mas-redirect-uri", "http://127.0.0.1:8765/callback");
 const MAS_HOMESERVER = arg("--mas-homeserver", "https://matrix.sevynid.com");
 const BRIDGE_MODE = arg("--bridge", "null"); // "chromium" | "null"
+// Native media path for RTC calls (MatrixRTC / LiveKit): "chromium"
+// runs calls through the Chromium bridge (bridge.mjs + bridge.html);
+// "native" runs them through @livekit/rtc-node + the system daemons
+// (native-media.mjs — audiod mic/remote-audio, camd camera). The
+// default stays chromium until the native path is proven on-device
+// (see the cutover rule in DESIGN.md); switch live with the MEDIA
+// verb. Legacy 1:1 SDP calls always use the bridge, either way.
+let MEDIA_MODE = arg("--media", "chromium"); // "chromium" | "native"
 const CHROME_BIN = arg("--chrome", "");
 // Fake media (synthetic camera/mic) is the safe default — the check
 // runs headless with no devices. Real hardware passes --fake-media 0
@@ -581,6 +590,108 @@ function getBridge() {
   return bridge;
 }
 
+// The RTC media implementation: the native module when --media
+// native, else the bridge. Only the RTC call sites use this —
+// legacy SDP call sites keep getBridge().
+let rtcMedia = null;
+function getRtcMedia() {
+  if (MEDIA_MODE === "native") {
+    if (!rtcMedia) rtcMedia = new NativeMedia({ log });
+    return rtcMedia;
+  }
+  return getBridge();
+}
+
+// The media implementation a call actually joined with. A call
+// pins the impl at join time (call.mediaImpl: "native" |
+// "chromium" | null) so leave + the media poll keep using it even
+// if MEDIA is flipped mid-call — a join/leave pair must stay on
+// one module.
+function callMediaImpl(call) {
+  if (call.mediaImpl === "native") {
+    if (!rtcMedia) rtcMedia = new NativeMedia({ log });
+    return rtcMedia;
+  }
+  return getBridge();
+}
+
+// Join the LiveKit room through the selected RTC media
+// implementation, with the §7 cutover fallback: a native join
+// failure falls back to the bridge join once (logged
+// "rtc-native-fallback") before the call fails, so a native
+// regression can never make a call worse than today. The bridge
+// is pre-warmed at boot whenever --bridge chromium (independent
+// of --media), so the fallback join has a warm bridge to land on.
+// Returns the implementation that joined (for mediaState), or
+// the selected implementation when it has no joinLiveKit
+// (NullBridge — signals only, media stays "none"). Throws on
+// failure; the call sites keep their existing failure handling.
+async function joinRtcMedia(call, { url, token, video }) {
+  const selected = getRtcMedia();
+  if (typeof selected.joinLiveKit !== "function") {
+    log({ kind: "rtc-no-livekit-bridge", callId: call.callId });
+    return selected;
+  }
+  const selectedName = MEDIA_MODE === "native" ? "native" : "chromium";
+  try {
+    await selected.joinLiveKit({ callId: call.callId, url, token, video });
+    call.mediaImpl = selectedName;
+    call.joinedLiveKit = true;
+    return selected;
+  } catch (e) {
+    if (selectedName !== "native") throw e;
+    const bridge = getBridge();
+    if (typeof bridge.joinLiveKit !== "function") throw e;
+    log({
+      kind: "rtc-native-fallback",
+      callId: call.callId,
+      error: String(e?.message || e),
+    });
+    // Mirror the fallback to the serial console: the in-guest m10
+    // native section proves the native join was attempted from
+    // this line (a failed RTCCALL logs nothing else the harness
+    // can see — the call is deleted and the membership retracted).
+    mirrorConsole({
+      kind: "rtc-native-fallback",
+      callId: call.callId,
+      error: String(e?.message || e),
+    });
+    try {
+      // A fallback that reports ok:false joined nothing: the
+      // NullBridge's joinLiveKit is a signals-only no-op ({ ok:
+      // false, media: "none" } — "no media engine", by design).
+      // Counting it as a successful fallback would ring a call
+      // with no media after the native join already failed — a
+      // silent failure, exactly the mode this path must never
+      // produce. Fail closed with the combined error instead.
+      const fb = await bridge.joinLiveKit({ callId: call.callId, url, token, video });
+      if (fb && fb.ok === false) {
+        throw new Error("no media engine (bridge reports ok:false)");
+      }
+    } catch (e2) {
+      throw new Error(
+        `native join failed: ${String(e?.message || e)}; ` +
+          `bridge fallback failed: ${String(e2?.message || e2)}`,
+      );
+    }
+    call.mediaImpl = "chromium";
+    call.joinedLiveKit = true;
+    return bridge;
+  }
+}
+
+// The media source for the background poll: the implementation
+// the live RTC calls actually joined with (pinned per call —
+// see callMediaImpl), else the bridge. (Mixed legacy + RTC
+// calls share one cache, as before.)
+function mediaSource() {
+  for (const c of calls.values()) {
+    if (c.rtc && ["connected", "ringing", "incoming"].includes(c.state))
+      return callMediaImpl(c);
+  }
+  return getBridge();
+}
+
 function newCallId() {
   return `sevyn-${b64(9)}`;
 }
@@ -643,13 +754,13 @@ function liveCall() {
   );
 }
 async function pollMediaOnce() {
-  if (mediaPollRunning || !bridge || calls.size === 0) return;
+  if (mediaPollRunning || calls.size === 0) return;
   mediaPollRunning = true;
   let statsTimer;
   try {
     // One getStats, not two: refreshMediaState() is the same call
     // plus the frames gate, so derive "connected" here directly —
-    // but keep the bridge's own mediaState() as the base: a null
+    // but keep the media source's own mediaState() as the base: a null
     // bridge reports "none" (never faked), never "connecting".
     // Bound at 30 s: pc.getStats() can hang on a mid-answer PC
     // under TCG, and a hung await leaves mediaPollRunning true
@@ -658,13 +769,14 @@ async function pollMediaOnce() {
     // mirrored "connected" twice, then nothing for 1000 s, while
     // frames were flowing). On timeout, report the stall and let
     // the next poll retry.
+    const src = mediaSource();
     const raw = await Promise.race([
-      bridge.rawMediaState(),
+      src.rawMediaState(),
       new Promise((resolve) => {
         statsTimer = setTimeout(() => resolve({ error: "getStats timeout" }), 30000);
       }),
     ]).catch((e) => ({ error: String(e?.message || e) }));
-    const base = bridge.mediaState();
+    const base = src.mediaState();
     const media =
       base === "none"
         ? "none"
@@ -685,7 +797,7 @@ async function pollMediaOnce() {
     }
     for (const c of calls.values()) {
       if (c.state === "connected" || c.state === "ringing" || c.state === "incoming") {
-        c.media = c.state === "connected" ? media : bridge.mediaState();
+        c.media = c.state === "connected" ? media : src.mediaState();
         c.rawMedia = raw;
       }
     }
@@ -722,11 +834,12 @@ function ensureMediaPoll() {
 // This only applies the background cache — it never awaits getStats,
 // so a STATUS/CALLS verb always answers inside the host exec budget.
 function refreshCallsMedia() {
-  if (!bridge || calls.size === 0) return;
+  if (calls.size === 0) return;
   ensureMediaPoll();
+  const src = mediaSource();
   for (const c of calls.values()) {
     if (c.state === "connected" || c.state === "ringing" || c.state === "incoming") {
-      c.media = c.state === "connected" ? mediaCache.media : bridge.mediaState();
+      c.media = c.state === "connected" ? mediaCache.media : src.mediaState();
       if (mediaCache.raw) c.rawMedia = mediaCache.raw;
     }
   }
@@ -1281,6 +1394,7 @@ async function startRtcCall(roomId, video) {
     livekitServiceUrl,
     membershipSent: false,
     joinedLiveKit: false,
+    mediaImpl: null, // "native" | "chromium" once joined (joinRtcMedia)
   };
   calls.set(callId, call);
   ensureMediaPoll();
@@ -1298,24 +1412,21 @@ async function startRtcCall(roomId, video) {
     if (call.state === "ringing") void rtcLeave(callId, "timeout");
   }, RTC_RING_TIMEOUT_MS);
   call.timer.unref?.();
-  // Media: the bridge joins the LiveKit room. A bridge without
-  // joinLiveKit (NullBridge, or the bridge half not landed yet)
-  // signals only — media stays "none", same as a legacy
-  // NullBridge call. A LiveKit join failure fails the call:
-  // leave the membership and remove the call.
-  const b = getBridge();
-  if (typeof b.joinLiveKit === "function") {
-    try {
-      await b.joinLiveKit({ callId, url, token: jwt, video });
-      call.joinedLiveKit = true;
-    } catch (e) {
-      clearRtcTimers(call);
-      calls.delete(callId);
-      if (client) void leaveRtc(roomId).catch(() => {});
-      throw new Error(`LiveKit join failed: ${String(e?.message || e)}`);
-    }
-  } else {
-    log({ kind: "rtc-no-livekit-bridge", callId });
+  // Media: the RTC media implementation (bridge or native, per
+  // --media) joins the LiveKit room — with the §7 fallback to the
+  // bridge when a native join fails (see joinRtcMedia). An
+  // implementation without joinLiveKit (NullBridge, or the bridge
+  // half not landed yet) signals only — media stays "none", same
+  // as a legacy NullBridge call. A LiveKit join failure fails the
+  // call: leave the membership and remove the call.
+  let b;
+  try {
+    b = await joinRtcMedia(call, { url, token: jwt, video });
+  } catch (e) {
+    clearRtcTimers(call);
+    calls.delete(callId);
+    if (client) void leaveRtc(roomId).catch(() => {});
+    throw new Error(`LiveKit join failed: ${String(e?.message || e)}`);
   }
   call.media = b.mediaState();
   log({ kind: "rtc-call-invite", callId, roomId, peer, video });
@@ -1336,26 +1447,21 @@ async function rtcJoin(callId) {
   await sendRtcMembership(call.roomId, call.video, livekitServiceUrl);
   call.membershipSent = true;
   startRtcMembershipRefresh(call);
-  const b = getBridge();
-  if (typeof b.joinLiveKit === "function") {
-    try {
-      await b.joinLiveKit({ callId, url, token: jwt, video: call.video });
-      call.joinedLiveKit = true;
-    } catch (e) {
-      // Leave the membership we just sent (we are not in the
-      // LiveKit room) but keep the call "incoming" — the peer's
-      // invitation still stands, so the user can retry. The ring
-      // timer is still armed (it is only cleared on success).
-      if (call.rtcRefreshTimer) {
-        clearInterval(call.rtcRefreshTimer);
-        call.rtcRefreshTimer = null;
-      }
-      call.membershipSent = false;
-      if (client) void leaveRtc(call.roomId).catch(() => {});
-      throw new Error(`LiveKit join failed: ${String(e?.message || e)}`);
+  let b;
+  try {
+    b = await joinRtcMedia(call, { url, token: jwt, video: call.video });
+  } catch (e) {
+    // Leave the membership we just sent (we are not in the
+    // LiveKit room) but keep the call "incoming" — the peer's
+    // invitation still stands, so the user can retry. The ring
+    // timer is still armed (it is only cleared on success).
+    if (call.rtcRefreshTimer) {
+      clearInterval(call.rtcRefreshTimer);
+      call.rtcRefreshTimer = null;
     }
-  } else {
-    log({ kind: "rtc-no-livekit-bridge", callId });
+    call.membershipSent = false;
+    if (client) void leaveRtc(call.roomId).catch(() => {});
+    throw new Error(`LiveKit join failed: ${String(e?.message || e)}`);
   }
   if (call.timer) clearTimeout(call.timer);
   call.state = "connected";
@@ -1379,10 +1485,10 @@ async function rtcLeave(callId, reason) {
   const ended = { kind: "rtc-call-ended", callId, reason: reason || "hangup" };
   log(ended);
   mirrorConsole(ended);
-  const b = getBridge();
+  const b = callMediaImpl(call);
   if (call.joinedLiveKit && typeof b.leaveLiveKit === "function") {
     void b.leaveLiveKit(callId).catch(() => {
-      /* bridge already closed */
+      /* media implementation already closed */
     });
   }
   // Clear our membership so the peer sees us leave — only if we
@@ -1425,7 +1531,7 @@ function onRtcMembership(ev) {
     if (existing.state === "ringing" && existing.direction === "outgoing") {
       if (existing.timer) clearTimeout(existing.timer);
       existing.state = "connected";
-      existing.media = getBridge().mediaState();
+      existing.media = callMediaImpl(existing).mediaState();
       const connected = { kind: "rtc-call-connected", callId: existing.callId };
       log(connected);
       mirrorConsole(connected);
@@ -1448,6 +1554,7 @@ function onRtcMembership(ev) {
     livekitServiceUrl: null,
     membershipSent: false,
     joinedLiveKit: false,
+    mediaImpl: null, // "native" | "chromium" once joined (joinRtcMedia)
   };
   calls.set(call.callId, call);
   ensureMediaPoll();
@@ -1492,6 +1599,7 @@ async function handleLine(line) {
           rooms: client ? client.getRooms().length : 0,
           calls: [...calls.values()].map(callView),
           bridge: BRIDGE_MODE,
+          media: MEDIA_MODE,
         };
       }
       case "LOGIN": {
@@ -1722,6 +1830,26 @@ async function handleLine(line) {
         }
         throw new Error("usage: RCS STATUS | RCS PROBE");
       }
+      case "MEDIA": {
+        // MEDIA — report the RTC media path.
+        // MEDIA <chromium|native> — switch it live. The switch
+        // takes effect for the NEXT RTC call; a call already in
+        // progress keeps the implementation it started with (its
+        // joinLiveKit/leaveLiveKit pair must stay on one module).
+        const mode = (parts[1] || "").toLowerCase();
+        if (!mode) return { ok: true, media: MEDIA_MODE };
+        if (mode !== "chromium" && mode !== "native") {
+          throw new Error("usage: MEDIA [chromium|native]");
+        }
+        MEDIA_MODE = mode;
+        log({ kind: "media-mode", media: MEDIA_MODE });
+        // Mirror the mode switch to the serial console: the
+        // in-guest m10 native section proves the switch landed
+        // from this line (the Terminal shows the reply, but the
+        // harness can only read the serial log).
+        mirrorConsole({ kind: "media-mode", media: MEDIA_MODE });
+        return { ok: true, media: MEDIA_MODE };
+      }
       case "SHUTDOWN": {
         // Proper shutdown (stop the Matrix client, close the bridge
         // and its Chromium group) — process.exit() alone would
@@ -1733,6 +1861,11 @@ async function handleLine(line) {
               await getBridge().close();
             } catch {
               /* no bridge */
+            }
+            try {
+              if (rtcMedia) await rtcMedia.close();
+            } catch {
+              /* no native media */
             }
             process.exit(0);
           })();
@@ -1782,7 +1915,13 @@ async function main() {
     socket.on("error", () => {});
   });
   server.listen(SOCK_PATH, async () => {
-    log({ kind: "listening", socket: SOCK_PATH, bridge: BRIDGE_MODE, data: DATA_DIR });
+    log({
+      kind: "listening",
+      socket: SOCK_PATH,
+      bridge: BRIDGE_MODE,
+      media: MEDIA_MODE,
+      data: DATA_DIR,
+    });
     // Eager bridge pre-warm (chromium mode only). The host kills any
     // `sevyn` exec after 10 s, and a cold Chromium launch takes
     // ~15-25 s — so the bridge must already be up before the first
@@ -1839,6 +1978,11 @@ async function main() {
       await getBridge().close();
     } catch {
       /* no bridge */
+    }
+    try {
+      if (rtcMedia) await rtcMedia.close();
+    } catch {
+      /* no native media */
     }
     process.exit(0);
   };
