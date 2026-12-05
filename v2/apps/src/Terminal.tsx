@@ -70,9 +70,58 @@ const HELP_LINES: string[] = [
   "  Ctrl+C                      cancel the line you are typing",
   "  Ctrl+Shift+V                paste from the clipboard",
   "  Ctrl+Shift+C                copy the input line",
+  "  Up/Down                     recall the previous/next command",
+  "",
+  "History is saved on disk and survives restarts.",
   "",
   "Type a command below and press Enter.",
 ];
+
+// P1 — command history, persisted on disk (Kevon, 2026-12-05).
+// The file lives under /data/terminal, the same persist-via-files
+// precedent as Camera's /data/camera/.consent and Notes' /data/notes
+// (all through `sevyn files write` / `sevyn files cat`).
+const HISTORY_FILE = "/data/terminal/.history";
+const HISTORY_DIR = "/data/terminal";
+const HISTORY_MAX = 100;
+// Unit separator: the history file is written by one `files write`
+// call, whose argv joins with spaces and appends one newline —
+// newlines cannot be the separator. Entries are joined by a byte
+// that is never whitespace (the host tokenizer splits on
+// space/tab/newline) and never appears in a command, so the whole
+// history is one token and survives the write/read round trip.
+const HISTORY_SEP = "\u001f";
+
+// Double-quote one argument for a `sevyn files` command line, so a
+// command with spaces stays one token (the host's exec honours
+// quotes) — the same escaping as quotePath in App.tsx.
+function quoteArg(arg: string): string {
+  return '"' + arg.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
+}
+
+// Read the history file. A missing file (first run) is an empty
+// history, not an error.
+function loadHistory(): string[] {
+  const { code, out } = runCli("sevyn files cat " + HISTORY_FILE);
+  if (code !== 0) return [];
+  // `files write` appends one trailing newline; strip it before
+  // splitting so the last entry does not carry it.
+  const body = out.endsWith("\n") ? out.slice(0, -1) : out;
+  if (body === "") return [];
+  return body.split(HISTORY_SEP).filter((e) => e !== "");
+}
+
+function saveHistory(entries: string[]): void {
+  const payload = entries.join(HISTORY_SEP);
+  const { code } = runCli("sevyn files write " + HISTORY_FILE + " " + quoteArg(payload));
+  if (code !== 0) {
+    // First run: the directory does not exist yet. Make it and
+    // retry once; a second failure is silent (history stays
+    // in-memory for the session).
+    runCli("sevyn files mkdir " + HISTORY_DIR);
+    runCli("sevyn files write " + HISTORY_FILE + " " + quoteArg(payload));
+  }
+}
 
 function logMarkers(cmd: string, out: string): void {
   if (cmd === "update status" || cmd.startsWith("update status ")) {
@@ -210,6 +259,59 @@ export function Terminal(): React.ReactElement {
   const [lines, setLines] = React.useState<string[]>(HELP_LINES);
   const [input, setInput] = React.useState("");
   const scrollRef = React.useRef<any>(null);
+  // History browsing: -1 = editing a fresh line (the input is the
+  // user's own text); >= 0 = recalling history[i]. The text being
+  // edited when browsing started is stashed so Down past the newest
+  // entry restores it. The history itself lives in a ref, not state
+  // — it is never rendered, and it is loaded lazily (see
+  // ensureHistory): the Terminal's mount performs no exec, so a
+  // cancelled line still runs nothing and the harness's EXEC log
+  // stays clean until a command actually runs.
+  const historyRef = React.useRef<string[] | null>(null);
+  const historyIndexRef = React.useRef(-1);
+  const draftRef = React.useRef("");
+
+  function ensureHistory(): string[] {
+    if (historyRef.current === null) {
+      historyRef.current = loadHistory();
+    }
+    return historyRef.current;
+  }
+
+  // Up — recall the previous command (older). The first Up stashes
+  // the line being edited; further Ups walk older, stopping at the
+  // oldest entry.
+  function recallPrev(): void {
+    const list = ensureHistory();
+    if (list.length === 0) return;
+    if (historyIndexRef.current === -1) {
+      draftRef.current = input;
+      historyIndexRef.current = list.length - 1;
+    } else if (historyIndexRef.current > 0) {
+      historyIndexRef.current -= 1;
+    }
+    setInput(list[historyIndexRef.current]);
+  }
+
+  // Down — recall the next command (newer). Past the newest entry
+  // the stashed line comes back and browsing ends.
+  function recallNext(): void {
+    if (historyIndexRef.current === -1) return;
+    const list = ensureHistory();
+    historyIndexRef.current += 1;
+    if (historyIndexRef.current >= list.length) {
+      historyIndexRef.current = -1;
+      setInput(draftRef.current);
+    } else {
+      setInput(list[historyIndexRef.current]);
+    }
+  }
+
+  // Typing abandons a recall: the line is the user's own text again.
+  function onInputChange(t: string): void {
+    historyIndexRef.current = -1;
+    setInput(t);
+  }
 
   function append(more: string[]): void {
     setLines((prev) => [...prev, ...more].slice(-MAX_LINES));
@@ -257,6 +359,9 @@ export function Terminal(): React.ReactElement {
   // only — so the Terminal finally has a copy chord for the shared
   // clipboard, and Ctrl+Shift+V pastes from it.
   function interrupt(): void {
+    // A cancelled line is not a recalled one: browsing ends here.
+    historyIndexRef.current = -1;
+    draftRef.current = "";
     append(["sevyn> " + input + "^C"]);
     setInput("");
     scrollToBottom();
@@ -265,7 +370,21 @@ export function Terminal(): React.ReactElement {
   function submit(): void {
     const cmd = input;
     setInput("");
+    // Submitting ends a recall: the next line is fresh.
+    historyIndexRef.current = -1;
+    draftRef.current = "";
     run(cmd);
+    // Record the command (empty lines are not history; a repeat of
+    // the last command is not recorded twice). The write is
+    // synchronous, so a restart right after a command still recalls
+    // it. The list is capped; the oldest entries drop first.
+    const trimmed = cmd.trim();
+    if (trimmed === "") return;
+    const list = ensureHistory();
+    if (trimmed === list[list.length - 1]) return;
+    const next = [...list, trimmed].slice(-HISTORY_MAX);
+    historyRef.current = next;
+    saveHistory(next);
   }
 
   return (
@@ -283,7 +402,13 @@ export function Terminal(): React.ReactElement {
           below it. */}
       <ScrollView
         ref={scrollRef}
-        style={{ flex: 1, paddingLeft: 8, paddingRight: 8, paddingTop: 8 }}
+        style={{
+          flex: 1,
+          paddingLeft: 12,
+          paddingRight: 12,
+          paddingTop: 12,
+          paddingBottom: 12,
+        }}
       >
         {lines.slice(-RENDERED_LINES).map((line, i) => (
           <Text key={i} style={{ fontSize: 14, color: "#e5e7eb" }}>
@@ -294,19 +419,22 @@ export function Terminal(): React.ReactElement {
       <View
         style={{
           flexDirection: "row",
-          height: 36,
+          height: 44,
           alignItems: "center",
-          paddingLeft: 8,
-          paddingRight: 8,
+          paddingLeft: 12,
+          paddingRight: 12,
+          paddingTop: 8,
           paddingBottom: 8,
         }}
       >
         <Text style={{ fontSize: 15, color: "#9ca3af" }}>sevyn&gt; </Text>
         <TextInput
           value={input}
-          onChangeText={setInput}
+          onChangeText={onInputChange}
           onSubmitEditing={submit}
           onInterruptRequest={interrupt}
+          onArrowUp={recallPrev}
+          onArrowDown={recallNext}
           placeholder="type a sevyn command"
           autoFocus
           style={{

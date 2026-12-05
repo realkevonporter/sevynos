@@ -1075,6 +1075,77 @@ check(
   },
 );
 
+check(
+  "Terminal history: Up/Down without the props are swallowed, value unchanged",
+  () => {
+    // State from the interrupt checks: the InterruptApp input is
+    // still focused with value "shell status" and no arrow props.
+    assert.ok(caret(), "interrupt input still focused");
+    key(103); // Up
+    key(108); // Down
+    assert.equal(
+      interruptValue,
+      "shell status",
+      "Up/Down typed nothing without the props",
+    );
+    assert.deepEqual(
+      interruptRequests,
+      ["interrupt", "interrupt", "interrupt"],
+      "Up/Down fired no interrupt",
+    );
+  },
+);
+
+// --- Terminal history arrows (P1) --------------------------------------
+// A single-line input with onArrowUp/onArrowDown: Up/Down call the
+// callbacks instead of being swallowed. Without the props the keys
+// are swallowed exactly as before (proven by the check above).
+const arrowCalls = [];
+let arrowValue = "";
+function ArrowApp() {
+  const [value, setValue] = React.useState("shell status");
+  arrowValue = value;
+  return h(
+    "View",
+    { style: { width: 800, height: 500, backgroundColor: "#111827" } },
+    h("TextInput", {
+      value,
+      onChangeText: setValue,
+      onArrowUp: () => arrowCalls.push("up"),
+      onArrowDown: () => arrowCalls.push("down"),
+      placeholder: "type a sevyn command",
+      autoFocus: true,
+      style: {
+        height: 32,
+        backgroundColor: "#1f2937",
+        fontSize: 16,
+        color: "#ffffff",
+      },
+    }),
+  );
+}
+
+renderer.update(h(ArrowApp));
+// Same present-after-mount dance as the find checks: the flush's
+// own present predates the commitMount focus.
+renderer._presentRoot();
+
+check(
+  "Terminal history: Up/Down call onArrowUp/onArrowDown on a single-line input",
+  () => {
+    assert.ok(caret(), "arrow input focused on mount (autoFocus)");
+    key(103); // Up
+    assert.deepEqual(arrowCalls, ["up"], "onArrowUp fired");
+    assert.equal(arrowValue, "shell status", "Up typed nothing");
+    key(108); // Down
+    assert.deepEqual(arrowCalls, ["up", "down"], "onArrowDown fired");
+    assert.equal(arrowValue, "shell status", "Down typed nothing");
+    key(103); // Up again — still recalls, still types nothing
+    assert.deepEqual(arrowCalls, ["up", "down", "up"], "a second Up fires again");
+    assert.equal(arrowValue, "shell status", "still nothing typed");
+  },
+);
+
 // --- Window state store (polish surface (b)) -------------------------
 // The host reports the window-state 4-tuple (state + fullscreen +
 // active + topEdge) via Sevyn.onWindowState; the store snapshot is

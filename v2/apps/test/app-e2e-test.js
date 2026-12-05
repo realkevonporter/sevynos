@@ -174,6 +174,12 @@ function pressCtrlShiftC() {
 function pressTab(n) {
   for (let i = 0; i < n; i++) Sevyn._handlers.key({ key: 15, pressed: true });
 }
+function pressUp() {
+  Sevyn._handlers.key({ key: 103, pressed: true });
+}
+function pressDown() {
+  Sevyn._handlers.key({ key: 108, pressed: true });
+}
 
 check("files (status.read): name, glyph, live status line", () => {
   const last = loadAs({
@@ -791,6 +797,89 @@ check("terminal: Ctrl+C cancels the typed line, empty-prompt Ctrl+C is harmless"
     Sevyn.clipboardRead(),
     "shell status",
     "empty-prompt Ctrl+C copied nothing (clipboard still holds the copy)",
+  );
+});
+
+check("terminal: Up/Down recall history, persisted on disk across a restart", () => {
+  // A fake /data filesystem for the history file: `files cat`
+  // answers with the stored content (or fails when missing),
+  // `files write` stores the payload, `files mkdir` always
+  // succeeds. The payload is one double-quoted token; unquote it
+  // the way the host's tokenizer does (\" -> ", \\ -> \).
+  const fs = {};
+  const handler = (cmd) => {
+    if (cmd === "sevyn files cat /data/terminal/.history") {
+      if (fs["/data/terminal/.history"] === undefined)
+        return "1\nerror: cannot read /data/terminal/.history: No such file or directory\n";
+      return "0\n" + fs["/data/terminal/.history"];
+    }
+    if (cmd === "sevyn files mkdir /data/terminal") return "0\ncreated /data/terminal\n";
+    if (cmd.startsWith("sevyn files write /data/terminal/.history ")) {
+      const quoted = cmd.slice("sevyn files write /data/terminal/.history ".length);
+      const inner = quoted.replace(/^"/, "").replace(/"$/, "");
+      fs["/data/terminal/.history"] =
+        inner.replace(/\\"/g, '"').replace(/\\\\/g, "\\") + "\n";
+      return "0\nwrote " + fs["/data/terminal/.history"].length + " bytes\n";
+    }
+    if (cmd === "sevyn shell status") return "0\nshell: running (pid 123)\n";
+    return "0\n";
+  };
+  const terminalApp = {
+    id: "terminal",
+    name: "Terminal",
+    color: "#111827",
+    glyph: ">",
+    permissions: ["cli.exec"],
+  };
+  loadAs(terminalApp, terminalBundle, handler);
+  // No history yet: Up does nothing, the prompt stays empty.
+  pressUp();
+  let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(!texts.includes("shell status"), "Up with no history recalls nothing");
+  // Two commands, then Up/Up/Down walks them.
+  type("shell status");
+  pressEnter();
+  type("update status");
+  pressEnter();
+  // Both saves reached the file, oldest first, separator-joined.
+  assert.equal(
+    fs["/data/terminal/.history"],
+    "shell status\u001fupdate status\n",
+    "history file holds both commands, oldest first",
+  );
+  pressUp();
+  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(texts.includes("update status"), "first Up recalls the newest command");
+  pressUp();
+  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(texts.includes("shell status"), "second Up recalls the older command");
+  pressUp(); // already at the oldest: stays
+  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(texts.includes("shell status"), "Up past the oldest stays there");
+  pressDown();
+  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(texts.includes("update status"), "Down moves back toward the newest");
+  pressDown(); // past the newest: the fresh line comes back (empty)
+  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(
+    !texts.includes("update status") && !texts.includes("shell status"),
+    "Down past the newest restores the fresh line",
+  );
+  // Submitting a recalled command keeps it in history (no duplicate).
+  pressUp();
+  pressEnter();
+  assert.equal(
+    fs["/data/terminal/.history"],
+    "shell status\u001fupdate status\n",
+    "re-submitting the recalled command adds no duplicate",
+  );
+  // Restart: a fresh mount loads the on-disk history, and Up recalls it.
+  loadAs(terminalApp, terminalBundle, handler);
+  pressUp();
+  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(
+    texts.includes("update status"),
+    "after a restart, Up recalls the saved history",
   );
 });
 
