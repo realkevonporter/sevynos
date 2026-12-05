@@ -685,6 +685,37 @@ function emitInstance(inst, ox, oy, ops, clip) {
         nodeId,
         cover,
       });
+    } else if (src === "video:remote") {
+      // Live remote-video frame (calls): the host paints the current
+      // frame from the /sevyn-remote-video shared-memory segment at
+      // present time and re-presents on every new frame — the same
+      // machinery as camera:live, magic SEVYNVID.
+      ops.push({
+        type: "liveVideoImage",
+        x,
+        y,
+        w,
+        h,
+        asset: "/sevyn-remote-video",
+        nodeId,
+        cover,
+      });
+    } else if (typeof src === "string" && src.startsWith("video:live:")) {
+      // Live video frame (videod): the id is the part after the
+      // prefix; the host paints the current frame from the
+      // /sevyn-video-<id> segment. The painter opens only
+      // /sevyn-video-<id> with id 1..4 (plus /sevyn-remote-video),
+      // so an id outside that range paints nothing.
+      ops.push({
+        type: "liveVideoImage",
+        x,
+        y,
+        w,
+        h,
+        asset: "/sevyn-video-" + src.slice("video:live:".length),
+        nodeId,
+        cover,
+      });
     } else if (src) {
       ops.push({
         type: "image",

@@ -14,10 +14,38 @@
 #include <png.h>
 
 #include "../../camera/camera-frame.h"
+// Video frame segments: the canonical constants live in
+// v2/video/video-frame.h (same header videod uses) — one home for
+// the segment names, magic and sizes, so the painter and the daemon
+// can never drift apart.
+#include "../../video/video-frame.h"
 
 namespace sevyn {
 
 namespace {
+
+// Video frame segments (v2/video/video-frame.h): same 64-byte
+// header + RGBA layout as the camera frame, magic SEVYNVID,
+// 1920x1080 max. Segment size 64 + 1920*1080*4 = 8,294,464.
+constexpr const char* kRemoteVideoShmName = "/sevyn-remote-video";
+
+// A legal video SHM name: /sevyn-video-<id> with id 1..4 (videod's
+// per-video segments), or /sevyn-remote-video (the calls
+// remote-video segment). Anything else is not a video surface —
+// the painter opens ONLY these names, plus the camera's canonical
+// name, so a stale or hostile asset can never point it at a
+// foreign segment.
+bool isLiveVideoName(const std::string& name) {
+  if (name == kRemoteVideoShmName)
+    return true;
+  const std::string prefix(VIDEO_SHM_PREFIX);
+  if (name.rfind(prefix, 0) != 0)
+    return false;
+  std::string id = name.substr(prefix.size());
+  if (id.size() != 1 || id[0] < '1' || id[0] > '4')
+    return false;
+  return true;
+}
 
 // DejaVu ships in the M1 image (fonts-dejavu-core, staged by
 // build-m1-image.sh). Same paths in the M2 image. The proportional
@@ -146,10 +174,9 @@ bool Painter::resize(int width, int height) {
 }
 
 Painter::~Painter() {
-  if (liveFrame_.map)
-    munmap(liveFrame_.map, CAM_FRAME_SHM_SIZE);
-  if (liveFrame_.fd >= 0)
-    close(liveFrame_.fd);
+  liveSurfaceClose(liveCamera_);
+  for (auto& kv : liveVideos_)
+    liveSurfaceClose(kv.second);
   if (ftFaceBold_)
     FT_Done_Face(static_cast<FT_Face>(ftFaceBold_));
   if (ftFace_)
@@ -331,82 +358,93 @@ const Painter::ImagePixels* Painter::imagePixels(const std::string& path) {
   return &imagePixelsScratch_;
 }
 
-bool Painter::liveCameraOpen() {
-  if (liveFrame_.map != nullptr)
+void Painter::liveSurfaceClose(LiveSurface& s) {
+  if (s.map)
+    munmap(s.map, s.shmSize);
+  if (s.fd >= 0)
+    close(s.fd);
+  s.map = nullptr;
+  s.fd = -1;
+}
+
+bool Painter::liveSurfaceOpen(LiveSurface& s) {
+  if (s.map != nullptr)
     return true;
   long long now = nowMs();
-  if (now < liveFrame_.nextRetryMs)
+  if (now < s.nextRetryMs)
     return false;
-  int fd = shm_open(CAM_FRAME_SHM_NAME, O_RDONLY, 0);
+  int fd = shm_open(s.name.c_str(), O_RDONLY, 0);
   if (fd < 0) {
     // No segment yet (stream not started): retry at most twice a
     // second instead of on every present.
-    liveFrame_.nextRetryMs = now + 500;
+    s.nextRetryMs = now + 500;
     return false;
   }
-  void* map =
-      mmap(nullptr, CAM_FRAME_SHM_SIZE, PROT_READ, MAP_SHARED, fd, 0);
+  void* map = mmap(nullptr, s.shmSize, PROT_READ, MAP_SHARED, fd, 0);
   if (map == MAP_FAILED) {
     close(fd);
-    liveFrame_.nextRetryMs = now + 500;
+    s.nextRetryMs = now + 500;
     return false;
   }
-  liveFrame_.fd = fd;
-  liveFrame_.map = map;
+  s.fd = fd;
+  s.map = map;
   return true;
 }
 
-uint64_t Painter::liveCameraSeq() {
-  if (!liveCameraOpen())
+uint64_t Painter::liveSurfaceSeq(LiveSurface& s) {
+  if (!liveSurfaceOpen(s))
     return 0;
-  const cam_frame_header* h =
-      static_cast<const cam_frame_header*>(liveFrame_.map);
-  if (h->magic != CAM_FRAME_MAGIC)
+  const cam_frame_header* h = static_cast<const cam_frame_header*>(s.map);
+  if (h->magic != s.magic)
     return 0;
   uint32_t seq = cam_frame_read_seq(h);
   long long now = nowMs();
-  if (seq != liveSeqSeen_) {
-    liveSeqSeen_ = seq;
-    liveLastAdvanceMs_ = now;
-  } else if (liveLastAdvanceMs_ != 0 && now - liveLastAdvanceMs_ > 1000) {
+  if (seq != s.seqSeen) {
+    s.seqSeen = seq;
+    s.lastAdvanceMs = now;
+  } else if (s.lastAdvanceMs != 0 && now - s.lastAdvanceMs > 1000) {
     // No new frame for a second: the segment may have been replaced
-    // (camd restart) while this mapping points at the old, unlinked
+    // (daemon restart) while this mapping points at the old, unlinked
     // one. Drop it and re-open on the next call; the cached frame
     // stays usable until the new segment's first frame lands.
-    munmap(liveFrame_.map, CAM_FRAME_SHM_SIZE);
-    close(liveFrame_.fd);
-    liveFrame_.map = nullptr;
-    liveFrame_.fd = -1;
-    liveFrame_.nextRetryMs = now;
-    liveSeqSeen_ = 0;
-    liveLastAdvanceMs_ = 0;
-    liveSeq_ = 0;
-    liveCurrent_ = -1;
+    liveSurfaceClose(s);
+    s.nextRetryMs = now;
+    s.seqSeen = 0;
+    s.lastAdvanceMs = 0;
+    s.seq = 0;
+    s.current = -1;
     return 0;
   }
   return seq;
 }
 
-const Painter::ImagePixels* Painter::liveCameraPixels() {
-  if (!liveCameraOpen())
-    return liveCurrent_ >= 0 ? &liveImageScratch_ : nullptr;
-  const cam_frame_header* h =
-      static_cast<const cam_frame_header*>(liveFrame_.map);
+const Painter::ImagePixels* Painter::liveSurfaceScratch(LiveSurface& s) {
+  Image& img = s.staging[s.current];
+  liveImageScratch_.w = img.w;
+  liveImageScratch_.h = img.h;
+  liveImageScratch_.rgba = img.rgba.data();
+  return &liveImageScratch_;
+}
+
+const Painter::ImagePixels* Painter::liveSurfacePixels(LiveSurface& s) {
+  if (!liveSurfaceOpen(s))
+    return s.current >= 0 ? liveSurfaceScratch(s) : nullptr;
+  const cam_frame_header* h = static_cast<const cam_frame_header*>(s.map);
   uint32_t s1 = cam_frame_read_seq(h);
   if ((s1 & 1u) != 0)
-    return liveCurrent_ >= 0 ? &liveImageScratch_ : nullptr;
-  if (s1 == liveSeq_ && liveCurrent_ >= 0)
-    return &liveImageScratch_;
-  if (h->magic != CAM_FRAME_MAGIC || s1 == 0)
-    return liveCurrent_ >= 0 ? &liveImageScratch_ : nullptr;
+    return s.current >= 0 ? liveSurfaceScratch(s) : nullptr;
+  if (s1 == s.seq && s.current >= 0)
+    return liveSurfaceScratch(s);
+  if (h->magic != s.magic || s1 == 0)
+    return s.current >= 0 ? liveSurfaceScratch(s) : nullptr;
   uint32_t w = h->width, hh = h->height;
-  if (w < 16 || hh < 16 || w > CAM_FRAME_MAX_W || hh > CAM_FRAME_MAX_H ||
+  if (w < 16 || hh < 16 || w > (uint32_t)s.maxW || hh > (uint32_t)s.maxH ||
       (w % 2) != 0 || (hh % 2) != 0)
-    return liveCurrent_ >= 0 ? &liveImageScratch_ : nullptr;
+    return s.current >= 0 ? liveSurfaceScratch(s) : nullptr;
   // Copy into the non-current staging buffer: a torn read must
   // never overwrite the last good frame.
-  int next = liveCurrent_ < 0 ? 0 : 1 - liveCurrent_;
-  Image& dst = liveImages_[next];
+  int next = s.current < 0 ? 0 : 1 - s.current;
+  Image& dst = s.staging[next];
   dst.w = (int)w;
   dst.h = (int)hh;
   dst.rgba.resize((size_t)w * hh * 4);
@@ -414,13 +452,52 @@ const Painter::ImagePixels* Painter::liveCameraPixels() {
   __atomic_thread_fence(__ATOMIC_ACQUIRE);
   uint32_t s2 = cam_frame_read_seq(h);
   if (s1 != s2)
-    return liveCurrent_ >= 0 ? &liveImageScratch_ : nullptr;
-  liveCurrent_ = next;
-  liveSeq_ = s1;
-  liveImageScratch_.w = dst.w;
-  liveImageScratch_.h = dst.h;
-  liveImageScratch_.rgba = dst.rgba.data();
-  return &liveImageScratch_;
+    return s.current >= 0 ? liveSurfaceScratch(s) : nullptr;
+  s.current = next;
+  s.seq = s1;
+  return liveSurfaceScratch(s);
+}
+
+uint64_t Painter::liveCameraSeq() { return liveSurfaceSeq(liveCamera_); }
+
+const Painter::ImagePixels* Painter::liveCameraPixels() {
+  return liveSurfacePixels(liveCamera_);
+}
+
+Painter::LiveSurface* Painter::liveVideoSurface(const std::string& name) {
+  auto it = liveVideos_.find(name);
+  if (it != liveVideos_.end())
+    return &it->second;
+  if (!isLiveVideoName(name))
+    return nullptr;
+  if (liveVideos_.size() >= VIDEO_MAX_VIDEOS)
+    return nullptr;
+  auto inserted = liveVideos_.emplace(
+      name, LiveSurface(name, VIDEO_FRAME_MAGIC, VIDEO_FRAME_MAX_W,
+                        VIDEO_FRAME_MAX_H, VIDEO_SHM_SIZE));
+  return &inserted.first->second;
+}
+
+uint64_t Painter::liveVideoSeq(const std::string& name) {
+  LiveSurface* s = liveVideoSurface(name);
+  if (!s)
+    return 0;
+  return liveSurfaceSeq(*s);
+}
+
+const Painter::ImagePixels* Painter::liveVideoPixels(
+    const std::string& name) {
+  LiveSurface* s = liveVideoSurface(name);
+  if (!s)
+    return nullptr;
+  return liveSurfacePixels(*s);
+}
+
+std::unordered_map<std::string, uint64_t> Painter::liveVideoSeqs() {
+  std::unordered_map<std::string, uint64_t> out;
+  for (auto& kv : liveVideos_)
+    out[kv.first] = liveSurfaceSeq(kv.second);
+  return out;
 }
 
 float Painter::measureTextWidth(const std::string& text, float size,
@@ -672,6 +749,20 @@ void Painter::drawLiveImage(const DrawOp& op) {
   blitRgba(img->rgba, img->w, img->h, op);
 }
 
+void Painter::drawLiveVideoImage(const DrawOp& op) {
+  // Same contract as drawLiveImage: no frame yet (video not opened,
+  // or the first frame has not landed) draws nothing — the app's
+  // placeholder behind it stays visible. An asset that is not a
+  // legal video segment name paints nothing: liveVideoPixels()
+  // returns nullptr for it, so a stale asset can never point the
+  // painter at a foreign segment.
+  const ImagePixels* img = liveVideoPixels(op.asset);
+  if (!img || img->w <= 0 || img->h <= 0 || img->rgba == nullptr ||
+      !pixels_)
+    return;
+  blitRgba(img->rgba, img->w, img->h, op);
+}
+
 void Painter::paint(const std::vector<DrawOp>& ops) {
   if (!pixels_)
     return;
@@ -688,6 +779,9 @@ void Painter::paint(const std::vector<DrawOp>& ops) {
         break;
       case DrawOp::Kind::LiveImage:
         drawLiveImage(op);
+        break;
+      case DrawOp::Kind::LiveVideoImage:
+        drawLiveVideoImage(op);
         break;
       case DrawOp::Kind::PushClip: {
         Clip c{op.x, op.y, op.w, op.h};

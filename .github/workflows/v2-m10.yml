@@ -90,6 +90,7 @@ jobs:
             g++ \
             cmake \
             ninja-build \
+            nasm \
             pkg-config \
             libwayland-dev \
             wayland-protocols \
@@ -218,6 +219,7 @@ jobs:
           path: |
             v2/image/build/m10-boot-*.log
             v2/image/build/m10-check.json
+            v2/image/build/video-check.json
             v2/image/build/m10-shot-*.ppm
             v2/image/build/m10-data.img
           if-no-files-found: warn

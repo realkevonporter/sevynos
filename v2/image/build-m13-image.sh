@@ -259,7 +259,7 @@ _cargo_home="$(dirname "$(dirname "$CARGO_BIN")")"
 _rustup_home="$(dirname "$_cargo_home")/.rustup"
 [ -d "$_rustup_home" ] && export RUSTUP_HOME="$_rustup_home"
 
-for tool in busybox cpio curl gcc g++ pkg-config wayland-scanner python3 zstd modinfo cmake node npm openssl unzip strip sgdisk mkfs.vfat mcopy mdir mmd mkfs.ext4 debugfs blkid efibootmgr cargo; do
+for tool in busybox cpio curl gcc g++ pkg-config wayland-scanner python3 zstd modinfo cmake node npm openssl unzip strip sgdisk mkfs.vfat mcopy mdir mmd mkfs.ext4 debugfs blkid efibootmgr cargo nasm; do
   command -v "$tool" >/dev/null 2>&1 || {
     echo "error: $tool not found" >&2
     exit 1
@@ -422,6 +422,113 @@ gcc -O2 -Wall -Wextra -Werror -o "$BUILD_TMP/sevyn-camd" \
 gcc -O2 -Wall -Wextra -o "$BUILD_TMP/sevyn-audiod" \
   "$ROOT/audio/audiod.c" "$ROOT/audio/audio-decode.c" \
   "$ROOT/audio/third_party/stb_vorbis.c" -lasound -lm -lpthread
+
+# --- ffmpeg 8.1.2 + videod (first-party video) ---------------------------
+# ffmpeg is LGPL 2.1+ in this configuration: --disable-gpl, no GPL
+# parts, no encoders/muxers/programs. The configure line below is the
+# audit record for that claim (DESIGN.md "ffmpeg pin": version 8.1.2,
+# tarball sha256 verified before extraction). Enabled decoders: h264
+# vp8 vp9 aac opus vorbis mp3. Demuxers: mp4 mov matroska webm hls.
+# Protocols: file http https tcp tls udp. Parsers: h264 vp8 vp9 aac opus
+# vorbis mpegaudio. Bitstream filters: aac_adtstoasc h264_mp4toannexb.
+# Plus swscale + swresample, and --enable-openssl for HTTPS/HLS
+# (OpenSSL is already in the image). Deliberately NOT enabled in v1:
+# dav1d (AV1), the HEVC decoder, the DASH demuxer — those are
+# follow-ups; enabling any of them is a scope change, not a fix.
+# `udp` is in the protocol list even though DESIGN.md lists only
+# file/http/https/tcp/tls: the TLS implementation (tls_openssl.c,
+# DTLS support) calls ff_udp_get_last_recv_addr /
+# ff_udp_set_remote_addr, which live in udp.c — with UDP disabled
+# those symbols are undefined in libavformat.so and videod does not
+# link at all. Enabling the UDP protocol is a few KB of transport
+# code, not a codec or demuxer; the alternative
+# (-Wl,--allow-shlib-undefined) hides a real link defect and dies
+# at runtime if any DTLS path ever executes.
+# The tarball downloads here (FFMPEG_TARBALL points at a local copy
+# instead, same pattern as Chromium / code-server / Tailscale).
+# nasm is required: ffmpeg 8.1.2's configure FAILS without it
+# ("nasm not found or too old ... use --disable-x86asm") — the tool
+# loop above fails loudly without it and the CI apt lists carry it.
+# The build installs to a prefix under $BUILD_TMP (never the host
+# sysroot); the staging section below copies only the shared
+# libraries into the image.
+FFMPEG_VERSION="8.1.2"
+FFMPEG_SHA256="464beb5e7bf0c311e68b45ae2f04e9cc2af88851abb4082231742a74d97b524c"
+FFMPEG_TARBALL="${FFMPEG_TARBALL:-}"
+if [ -z "$FFMPEG_TARBALL" ]; then
+  FFMPEG_TARBALL="$BUILD_TMP/ffmpeg.tar.xz"
+  curl -fsSL --retry 3 --retry-all-errors --retry-delay 5 -o "$FFMPEG_TARBALL" \
+    "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz" \
+    || { echo "error: ffmpeg download failed" >&2; exit 1; }
+fi
+[ -f "$FFMPEG_TARBALL" ] || { echo "error: ffmpeg tarball not found: $FFMPEG_TARBALL" >&2; exit 1; }
+echo "$FFMPEG_SHA256  $FFMPEG_TARBALL" | sha256sum -c - \
+  || { echo "error: ffmpeg tarball sha256 mismatch" >&2; exit 1; }
+mkdir -p "$BUILD_TMP/ffmpeg"
+tar xf "$FFMPEG_TARBALL" -C "$BUILD_TMP/ffmpeg"
+FFMPEG_SRC="$BUILD_TMP/ffmpeg/ffmpeg-${FFMPEG_VERSION}"
+[ -f "$FFMPEG_SRC/configure" ] || { echo "error: ffmpeg tarball has no configure ($FFMPEG_SRC)" >&2; exit 1; }
+# Build + install to a private prefix. Keep this configure line
+# identical in build-genesis-image.sh and in v2/image/video-check.mjs's
+# host build — the three copies are the same minimal list by
+# construction, and a drift in any one of them is a license/size
+# change, not a typo fix. --enable-shared is the one addition to
+# DESIGN.md's list: ffmpeg 8.1.2 defaults to static-only (configure
+# reports "shared no"), so without it the build produces .a files
+# only and there are no shared libraries to stage at all.
+FFMPEG_PREFIX="$BUILD_TMP/ffmpeg-install"
+(
+  cd "$FFMPEG_SRC" || { echo "error: cannot cd to $FFMPEG_SRC" >&2; exit 1; }
+  ./configure --disable-gpl --disable-encoders --disable-muxers \
+    --disable-programs --disable-doc --disable-avdevice \
+    --disable-everything \
+    --enable-decoder=h264,vp8,vp9,aac,opus,vorbis,mp3 \
+    --enable-demuxer=mp4,mov,matroska,webm,hls \
+    --enable-protocol=file,http,https,tcp,tls,udp \
+    --enable-parser=h264,vp8,vp9,aac,opus,vorbis,mpegaudio \
+    --enable-bsf=aac_adtstoasc,h264_mp4toannexb \
+    --enable-swscale --enable-swresample --enable-openssl \
+    --enable-shared \
+    --prefix=/usr/local \
+    || { echo "error: ffmpeg configure failed (nasm missing? install nasm)" >&2; exit 1; }
+  make -j"$(nproc)" \
+    || { echo "error: ffmpeg build failed" >&2; exit 1; }
+  make install DESTDIR="$FFMPEG_PREFIX" \
+    || { echo "error: ffmpeg install failed" >&2; exit 1; }
+)
+[ -f "$FFMPEG_PREFIX/usr/local/lib/libavformat.so" ] || { echo "error: ffmpeg install has no libavformat.so" >&2; exit 1; }
+echo "ffmpeg $FFMPEG_VERSION built (minimal configure; $(du -sh "$FFMPEG_PREFIX/usr/local/lib" | cut -f1) of shared libs)"
+
+# videod (first-party video daemon, v2/video): owns
+# /run/sevyn-video.sock; decodes with the ffmpeg libs above into the
+# /sevyn-video-<id> SHM segments + the /sevyn-video-audio ring
+# (DESIGN.md). Links the ffmpeg install prefix, not the sysroot: the
+# sysroot carries no libav* -dev headers. The include dirs are the
+# SHM layouts videod.c shares: v2/video (video-frame.h), v2/audio
+# (audio-shm.h, #331), v2/camera (camera-frame.h). Staged below via
+# copy-closure (binary + its system-lib closure); the ffmpeg .so
+# files are staged explicitly in the staging section — copy-closure
+# cannot resolve them (they live in the ffmpeg prefix, not the
+# sysroot).
+gcc -O2 -Wall -Wextra -o "$BUILD_TMP/sevyn-videod" \
+  "$ROOT/video/videod.c" \
+  -I"$ROOT/video" -I"$ROOT/audio" -I"$ROOT/camera" \
+  -I"$FFMPEG_PREFIX/usr/local/include" \
+  -L"$FFMPEG_PREFIX/usr/local/lib" \
+  -lavformat -lavcodec -lswscale -lswresample -lavutil \
+  -lm -lpthread \
+  || { echo "error: videod build failed" >&2; exit 1; }
+[ -x "$BUILD_TMP/sevyn-videod" ] || { echo "error: sevyn-videod binary not built" >&2; exit 1; }
+# Fail loudly on an INCOMPLETE closure: ldd with the ffmpeg prefix
+# on the path must show no "not found" lines — a missing libav* or
+# libssl would otherwise ship as a videod that dies at first exec
+# on the device.
+_VIDEOD_MISSING="$(LD_LIBRARY_PATH="$FFMPEG_PREFIX/usr/local/lib" ldd "$BUILD_TMP/sevyn-videod" 2>&1 | grep '=> not found' || true)"
+if [ -n "$_VIDEOD_MISSING" ]; then
+  echo "error: sevyn-videod has unresolved libraries (incomplete .so closure):" >&2
+  echo "$_VIDEOD_MISSING" >&2
+  exit 1
+fi
 
 # Update trust anchor (see the header): committed release anchor, or a
 # fresh per-image test keypair.
@@ -683,10 +790,53 @@ python3 "$ROOT/image/copy-closure.py" "$SYSROOT" "$STAGE" \
   "$BUILD_TMP/sevyn:/usr/local/bin/sevyn" \
   "$BUILD_TMP/sevyn-camd:/usr/local/bin/sevyn-camd" \
   "$BUILD_TMP/sevyn-audiod:/usr/local/bin/sevyn-audiod" \
+  "$BUILD_TMP/sevyn-videod:/usr/local/bin/sevyn-videod" \
   "$BUILD_TMP/sevyn-relay:/usr/local/bin/sevyn-relay" \
   "$BUILD_TMP/sevyn-rn-host:/usr/local/bin/sevyn-rn-host" \
   "$CODE_SERVER_DIR/lib/node:/usr/share/sevyn/code-server/lib/node" \
   "$CHROMIUM_DIR/chrome:/usr/share/sevyn/chromium/chrome"
+
+# ffmpeg shared libraries (videod): the copy-closure above staged
+# videod's binary + its SYSTEM libs, but libavformat/libavcodec/
+# libswscale/libswresample/libavutil live in the ffmpeg prefix, not
+# the sysroot, so the closure cannot resolve them — stage them
+# explicitly (the Mesa pattern: explicit copy + an ldd pass that
+# closes the dependency set at build time). Destination is
+# /usr/local/lib in the stage: the image copies the sysroot's
+# ld.so.conf (which lists /usr/local/lib) and runs ldconfig -r, so
+# the loader finds them at runtime. Only the versioned .so files
+# are staged (cp -a keeps the soname symlinks; the unversioned
+# .so dev links + headers + .pc files stay out).
+mkdir -p "$STAGE/usr/local/lib" "$STAGE/usr/lib/x86_64-linux-gnu"
+for _fflib in "$FFMPEG_PREFIX/usr/local/lib"/libavformat.so.[0-9]* \
+    "$FFMPEG_PREFIX/usr/local/lib"/libavcodec.so.[0-9]* \
+    "$FFMPEG_PREFIX/usr/local/lib"/libswscale.so.[0-9]* \
+    "$FFMPEG_PREFIX/usr/local/lib"/libswresample.so.[0-9]* \
+    "$FFMPEG_PREFIX/usr/local/lib"/libavutil.so.[0-9]*; do
+  [ -e "$_fflib" ] || { echo "error: ffmpeg lib missing from install: $_fflib" >&2; exit 1; }
+  cp -a "$_fflib" "$STAGE/usr/local/lib/"
+done
+# Close the ffmpeg libs' own dependency set (libssl/libcrypto for
+# --enable-openssl, libz, libm, ...): ldd each staged real lib with
+# the prefix on the path, copy each sysroot-resolved dep into the
+# stage lib dir if not already there, fail loudly on anything
+# unresolved. Deps that resolve into the ffmpeg prefix itself are
+# already staged above and skipped.
+FFMPEG_MISSING=""
+for _fflib in "$STAGE/usr/local/lib"/libav*.so.[0-9]*; do
+  [ -f "$_fflib" ] || continue
+  [ -L "$_fflib" ] && continue
+  for _dep in $(LD_LIBRARY_PATH="$FFMPEG_PREFIX/usr/local/lib" ldd "$_fflib" 2>/dev/null | awk '/=> not found/ {print "MISSING:"$1} /=> \// {print $3}'); do
+    case "$_dep" in
+      MISSING:*) FFMPEG_MISSING="$FFMPEG_MISSING ${_dep#MISSING:}" ;;
+      "$FFMPEG_PREFIX"/*) ;;
+      *) _target="$STAGE/usr/lib/x86_64-linux-gnu/$(basename "$_dep")"
+         [ -f "$_target" ] || cp "$_dep" "$_target" || { echo "error: cannot stage ffmpeg dep $_dep" >&2; exit 1; } ;;
+    esac
+  done
+done
+[ -z "$FFMPEG_MISSING" ] || { echo "error: ffmpeg deps not found in sysroot:$FFMPEG_MISSING" >&2; exit 1; }
+[ -n "$(ls "$STAGE/usr/local/lib"/libavformat.so.[0-9]* 2>/dev/null)" ] || { echo "error: no libavformat staged (ffmpeg lib staging failed)" >&2; exit 1; }
 
 # ALSA config (audiod): libasound reads /usr/share/alsa/alsa.conf at
 # runtime — it defines the "default" PCM audiod probes at startup
@@ -1157,6 +1307,51 @@ cp -a "$SYSROOT/etc/ld.so.conf.d/"*.conf "$STAGE/etc/ld.so.conf.d/" 2>/dev/null 
 python3 "$ROOT/image/copy-closure.py" --dedupe-only "$STAGE"
 ldconfig -r "$STAGE" 2>/dev/null || echo "warning: ldconfig -r failed (continuing)" >&2
 
+# videod: the in-stage closure proof (mirroring the Genesis
+# script's compositor check — its ffmpeg libs live in
+# /usr/local/lib in the stage, on the loader's path via ld.so.conf
+# + ldconfig; the --library-path below lists the stage lib dirs
+# explicitly, so a library the closure missed can only resolve to
+# a host path, which fails).
+_VIDEOD_STAGED_LIST="$("$STAGE/lib64/ld-linux-x86-64.so.2" --list --library-path "$STAGE/usr/lib/x86_64-linux-gnu:$STAGE/lib/x86_64-linux-gnu:$STAGE/usr/local/lib" "$STAGE/usr/local/bin/sevyn-videod" 2>&1)"
+_VIDEOD_STAGED_MISSING="$(printf '%s\n' "$_VIDEOD_STAGED_LIST" | grep '=> not found' || true)"
+if [ -n "$_VIDEOD_STAGED_MISSING" ]; then
+  echo "error: staged sevyn-videod has unresolved libraries inside the stage (incomplete closure):" >&2
+  echo "$_VIDEOD_STAGED_MISSING" >&2
+  exit 1
+fi
+_VIDEOD_STAGED_OUTSIDE="$(printf '%s\n' "$_VIDEOD_STAGED_LIST" | grep '=>' | grep -v "=> $STAGE/" || true)"
+if [ -n "$_VIDEOD_STAGED_OUTSIDE" ]; then
+  echo "error: staged sevyn-videod resolves libraries outside the stage (closure incomplete):" >&2
+  echo "$_VIDEOD_STAGED_OUTSIDE" >&2
+  exit 1
+fi
+echo "videod stage verified: sevyn-videod staged, closure resolves in-stage"
+# ffmpeg + videod size (first-party video): report the staged sizes
+# and trip on growth. Measured 2026-12-05 (ffmpeg 8.1.2 minimal
+# configure, sandbox build): ffmpeg libs 8,423,104 bytes
+# (libavcodec 4,599,832 + libavformat 726,656 + libavutil 1,010,520
+# + libswscale 1,948,432 + libswresample 137,664 — measured on the
+# final build with the udp protocol enabled; libavformat grew by
+# 12,472 bytes for udp.o vs the no-udp build), videod binary
+# unmeasured here (v2/video/videod.c is the videod piece's file —
+# this build has not compiled it yet). The 32 MiB tripwire is ~4x
+# the measured ffmpeg total — it catches a configure drift (an
+# encoder or decoder enabled by accident) long before the 2 GiB
+# release-asset cap can notice. This image has no .gz cap check of
+# its own (the nightly publishes the Genesis image, whose script
+# carries the cap check) — the tripwire is the per-component guard
+# here.
+FFMPEG_STAGED_BYTES="$(find "$STAGE/usr/local/lib" -name 'libav*.so*' -type f -exec stat -c %s {} \; | awk '{s+=$1} END {print s+0}')"
+VIDEOD_STAGED_BYTES="$(stat -c %s "$STAGE/usr/local/bin/sevyn-videod")"
+VIDEO_STAGED_BYTES=$((FFMPEG_STAGED_BYTES + VIDEOD_STAGED_BYTES))
+echo "video staged: ffmpeg libs $FFMPEG_STAGED_BYTES bytes + videod $VIDEOD_STAGED_BYTES bytes = $VIDEO_STAGED_BYTES bytes"
+VIDEO_STAGED_CAP=33554432
+if [ "$VIDEO_STAGED_BYTES" -gt "$VIDEO_STAGED_CAP" ]; then
+  echo "error: staged ffmpeg libs + videod are $VIDEO_STAGED_BYTES bytes, over the $VIDEO_STAGED_CAP tripwire — the minimal configure drifted (see the ffmpeg section above)" >&2
+  exit 1
+fi
+
 cp "$ROOT/image/weston.ini" "$STAGE/etc/xdg/weston/weston.ini"
 
 cat >"$STAGE/init" <<'EOF'
@@ -1432,6 +1627,18 @@ fi
 # commsd block above creates it.)
 /usr/local/bin/sevyn-audiod >/data/logs/audiod.log 2>&1 &
 echo "audiod started @ $(cut -d" " -f1 /proc/uptime)s"
+# videod (first-party video): owns /run/sevyn-video.sock (decodes
+# local + HLS video into the /sevyn-video-<id> SHM segments and the
+# /sevyn-video-audio ring). Starts after audiod — videod sends
+# VIDEOSTART/VIDEOSTOP to audiod around playback, so audiod must
+# already be listening. A missing audiod is best-effort for videod,
+# not fatal: the ring still advances, the host just hears nothing.
+# Its log goes to /data/logs/videod.log — /data is the persistent
+# data disk, so the log survives a reboot; the console only gets a
+# one-line start marker. (/data/logs already exists — the commsd
+# block above creates it.)
+/usr/local/bin/sevyn-videod >/data/logs/videod.log 2>&1 &
+echo "videod started @ $(cut -d" " -f1 /proc/uptime)s"
 # tailscaled (AI relay 1a): the Tailscale daemon for the mesh the
 # cloud agent reaches the device over. Starts after DHCP (it needs
 # the network to reach the control plane) and after sevyn-updated /

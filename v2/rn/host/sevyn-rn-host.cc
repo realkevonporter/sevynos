@@ -64,6 +64,7 @@
 #include "painter.h"
 #include "runtime-control.h"
 #include "status.h"
+#include "videod-client.h"
 #include "wayland.h"
 #include "yoga-bridge.h"
 
@@ -735,6 +736,11 @@ class RnHost {
   // connection per call). Copied — never shared — into the worker
   // threads that run the calls.
   AudiodClient audiod_;
+  // The videod client for the RN video module (Sevyn.video*): one
+  // client per host process, stateless (one short-lived socket
+  // connection per call). Copied — never shared — into the worker
+  // threads that run the calls.
+  VideodClient videod_;
   std::unique_ptr<jsi::Runtime> runtime_;
   // The Fabric runtime (B1b), for fabric-marked bundles. Declared
   // after runtime_ so it is destroyed BEFORE the runtime (the
@@ -1215,6 +1221,8 @@ std::vector<DrawOp> RnHost::parseOps(jsi::Runtime& rt,
       op.kind = DrawOp::Kind::Image;
     } else if (type == "liveImage") {
       op.kind = DrawOp::Kind::LiveImage;
+    } else if (type == "liveVideoImage") {
+      op.kind = DrawOp::Kind::LiveVideoImage;
     } else if (type == "pushClip") {
       op.kind = DrawOp::Kind::PushClip;
     } else if (type == "popClip") {
@@ -1247,7 +1255,8 @@ std::vector<DrawOp> RnHost::parseOps(jsi::Runtime& rt,
       op.align = a == "center" ? 1 : (a == "right" ? 2 : 0);
     }
     if (op.kind == DrawOp::Kind::Image ||
-        op.kind == DrawOp::Kind::LiveImage) {
+        op.kind == DrawOp::Kind::LiveImage ||
+        op.kind == DrawOp::Kind::LiveVideoImage) {
       op.asset = jsString(rt, jsProp(rt, o, "asset"));
       op.cover = jsBool(rt, jsProp(rt, o, "cover"), false);
     }
@@ -1740,6 +1749,111 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
            AudiodClient client = audiod_;
            return makeAsyncPromise(rt, [client, dir] {
              return client.scan(dir);
+           });
+         });
+  // Sevyn.video*: the RN video module — async videod calls, off the
+  // JS thread via makeAsyncPromise (same pattern as Sevyn.audio*:
+  // a socket roundtrip must never block the UI). Each returns a
+  // Promise<string> resolving to the daemon's JSON reply line (or a
+  // synthesized {ok:false,...} line on validation/transport
+  // failure); the JS adapter parses the line and rejects with an
+  // error carrying the stable code. videoOpen takes a URI (file,
+  // http(s), or HLS); the id verbs take the small integer id
+  // videoOpen returned. Argument shape is checked on the JS thread
+  // first (a non-number id or seek is a bad-argument reply, never a
+  // throw); the client validates values before any I/O.
+  // Video id from a JS arg: a finite integral number >= 1, else -1.
+  auto videoId = [](const jsi::Value* args, size_t count) {
+    if (count < 1 || !args[0].isNumber())
+      return -1;
+    double d = args[0].asNumber();
+    if (!std::isfinite(d) || d < 1 || std::floor(d) != d)
+      return -1;
+    return (int)d;
+  };
+  hostFn("videoOpen", 1,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+                size_t count) {
+           std::string uri = count >= 1 ? jsString(rt, args[0]) : "";
+           VideodClient client = videod_;
+           return makeAsyncPromise(rt, [client, uri] {
+             return client.open(uri);
+           });
+         });
+  hostFn("videoPlay", 1,
+         [this, videoId](jsi::Runtime& rt, const jsi::Value&,
+                         const jsi::Value* args, size_t count) {
+           int id = videoId(args, count);
+           if (id < 1)
+             return makeAsyncPromise(rt, [] {
+               return VideodClient::errorJson(
+                   "bad-argument", "Video play requires a video id.");
+             });
+           VideodClient client = videod_;
+           return makeAsyncPromise(rt, [client, id] {
+             return client.play(id);
+           });
+         });
+  hostFn("videoPause", 1,
+         [this, videoId](jsi::Runtime& rt, const jsi::Value&,
+                         const jsi::Value* args, size_t count) {
+           int id = videoId(args, count);
+           if (id < 1)
+             return makeAsyncPromise(rt, [] {
+               return VideodClient::errorJson(
+                   "bad-argument", "Video pause requires a video id.");
+             });
+           VideodClient client = videod_;
+           return makeAsyncPromise(rt, [client, id] {
+             return client.pause(id);
+           });
+         });
+  hostFn("videoSeek", 2,
+         [this, videoId](jsi::Runtime& rt, const jsi::Value&,
+                         const jsi::Value* args, size_t count) {
+           int id = videoId(args, count);
+           if (id < 1)
+             return makeAsyncPromise(rt, [] {
+               return VideodClient::errorJson(
+                   "bad-argument", "Video seek requires a video id.");
+             });
+           if (count < 2 || !args[1].isNumber())
+             return makeAsyncPromise(rt, [] {
+               return VideodClient::errorJson(
+                   "bad-argument", "Seek requires a number of seconds.");
+             });
+           double seconds = args[1].asNumber();
+           VideodClient client = videod_;
+           return makeAsyncPromise(rt, [client, id, seconds] {
+             return client.seek(id, seconds);
+           });
+         });
+  hostFn("videoStop", 1,
+         [this, videoId](jsi::Runtime& rt, const jsi::Value&,
+                         const jsi::Value* args, size_t count) {
+           int id = videoId(args, count);
+           if (id < 1)
+             return makeAsyncPromise(rt, [] {
+               return VideodClient::errorJson(
+                   "bad-argument", "Video stop requires a video id.");
+             });
+           VideodClient client = videod_;
+           return makeAsyncPromise(rt, [client, id] {
+             return client.stop(id);
+           });
+         });
+  hostFn("videoStatus", 1,
+         [this, videoId](jsi::Runtime& rt, const jsi::Value&,
+                         const jsi::Value* args, size_t count) {
+           int id = videoId(args, count);
+           if (id < 1)
+             return makeAsyncPromise(rt, [] {
+               return VideodClient::errorJson(
+                   "bad-argument", "Video status requires a video id.");
+             });
+           VideodClient client = videod_;
+           return makeAsyncPromise(rt, [client, id] {
+             return client.status(id);
            });
          });
   hostFn("listApps", 0,

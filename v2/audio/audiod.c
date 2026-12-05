@@ -33,6 +33,13 @@
  *                       peer PCM into it; audiod plays it through
  *                       the same ALSA device Music uses). Idempotent.
  *   LIVESTOP          stop live playout (the ring stays mapped)
+ *   VIDEOSTART        start video playout from the
+ *                       /sevyn-video-audio SHM ring (videod writes
+ *                       decoded video audio into it; audiod plays
+ *                       it through the same ALSA device). Idempotent.
+ *                       The ring is videod-owned: audiod opens the
+ *                       existing segment, never creates or unlinks it.
+ *   VIDEOSTOP         stop video playout (the ring stays mapped)
  *   SHUTDOWN          clean exit (tests)
  *
  * Error codes are stable strings the RN layer switches on:
@@ -89,6 +96,7 @@
 
 #include "audio-decode.h"
 #include "audio-shm.h"
+#include "../video/video-frame.h"
 
 #define DEFAULT_SOCK "/run/sevyn-audio.sock"
 #define DEFAULT_DEVICE "default"
@@ -190,6 +198,20 @@ typedef struct live_state {
   int live_shm_fd;
   uint64_t live_frames;    /* chunks consumed */
   uint64_t live_underruns; /* chunks played as silence (ring empty) */
+  /* Video playout (audiod reads /sevyn-video-audio). Same shape as
+   * the remote consumer — one helper, two threads (see
+   * live_playout_thread). videod OWNS the ring: audiod opens the
+   * existing segment on VIDEOSTART and never creates, resets or
+   * unlinks it (stop only unmaps). */
+  bool video_running;
+  bool video_thread_running;
+  pthread_t video_thread;
+  volatile sig_atomic_t video_stop;
+  snd_pcm_t *video_pcm;    /* owned by the video thread while running */
+  uint8_t *video_shm;      /* mapped segment, NULL until first VIDEOSTART */
+  int video_shm_fd;
+  uint64_t video_frames;    /* chunks consumed */
+  uint64_t video_underruns; /* chunks played as silence (ring empty) */
 } live_state_t;
 
 static live_state_t g_live;
@@ -732,29 +754,56 @@ static void timespec_add_ms(struct timespec *ts, long ms) {
   }
 }
 
-static void *live_thread_fn(void *arg) {
-  (void)arg;
-  snd_pcm_t *pcm;
-  uint8_t *shm;
-  pthread_mutex_lock(&g_live.mu);
-  pcm = g_live.live_pcm;
-  shm = g_live.live_shm;
-  pthread_mutex_unlock(&g_live.mu);
+/* --- generic live playout (ONE helper, two consumers) ---------------- */
+/* The remote-audio (calls) and video-audio consumers are the same
+ * loop: read 10 ms chunks from an aud_shm ring and write them to
+ * ALSA, paced to real time, silence on underrun, jump on overrun.
+ * The only differences are which ring, which counters, and where
+ * the reader starts: the remote ring is audiod-owned and reset on
+ * LIVESTART, so the reader starts at chunk 0; the video ring is
+ * videod-owned and already flowing when VIDEOSTART lands, so the
+ * reader starts at the header's write_pos (from_write_pos) instead
+ * of waiting for chunk 0 to lap around. The consumer struct is
+ * heap-owned by the thread (freed on exit); the stop flag and
+ * counters point into g_live (stable for the daemon's lifetime)
+ * and the ALSA handle is set before the thread starts and cleared
+ * only after the join, so the thread never races a stop. */
+
+typedef struct live_consumer {
+  volatile sig_atomic_t *stop; /* g_live.*_stop */
+  snd_pcm_t *pcm;              /* owned by the thread while running */
+  uint8_t *shm;                /* mapped ring */
+  uint64_t *frames;            /* chunks consumed (g_live counter) */
+  uint64_t *underruns;         /* chunks played as silence */
+  pthread_mutex_t *mu;         /* g_live.mu */
+  bool from_write_pos;         /* start at the ring's write_pos */
+  const char *label;           /* "live" | "video", for logs */
+} live_consumer_t;
+
+static void *live_playout_thread(void *arg) {
+  live_consumer_t *c = arg;
+  snd_pcm_t *pcm = c->pcm;
+  uint8_t *shm = c->shm;
   static const int16_t silence[AUD_SHM_FRAME_SAMPLES] = {0};
   int16_t *buf = malloc(AUD_SHM_CHUNK_BYTES);
   if (buf == NULL) {
-    log_line("live: live thread cannot allocate chunk buffer");
+    log_line("%s: playout thread cannot allocate chunk buffer", c->label);
     snd_pcm_close(pcm);
+    free(c);
     return NULL;
   }
   /* Real-time pacing: one chunk per 10 ms from a monotonic
    * origin. A write that runs long (hardware buffer full) resets
-   * the origin instead of trying to catch up — the peer's stream
+   * the origin instead of trying to catch up — the source stream
    * is live, and late audio is worse than a gap. */
   struct timespec deadline;
   clock_gettime(CLOCK_MONOTONIC, &deadline);
   uint64_t n = 0;
-  while (!g_live.live_stop) {
+  if (c->from_write_pos) {
+    struct aud_shm_header *h0 = (struct aud_shm_header *)shm;
+    n = __atomic_load_n(&h0->write_pos, __ATOMIC_ACQUIRE);
+  }
+  while (!*c->stop) {
     struct aud_shm_header *h = (struct aud_shm_header *)shm;
     uint8_t *chunk = aud_shm_chunk(shm, n);
     uint32_t seq = aud_shm_read_seq(chunk);
@@ -764,9 +813,9 @@ static void *live_thread_fn(void *arg) {
       memcpy(buf, chunk + 4, AUD_SHM_CHUNK_BYTES);
       samples = buf;
       n++;
-      pthread_mutex_lock(&g_live.mu);
-      g_live.live_frames++;
-      pthread_mutex_unlock(&g_live.mu);
+      pthread_mutex_lock(c->mu);
+      (*c->frames)++;
+      pthread_mutex_unlock(c->mu);
     } else if ((seq & ~1u) > want) {
       /* Overrun: the writer lapped us by more than the ring
        * (the slot holds a later chunk — complete, or mid-write
@@ -777,23 +826,23 @@ static void *live_thread_fn(void *arg) {
        * chunk — that waits below, it is not an overrun. */
       uint64_t wpos =
           __atomic_load_n(&h->write_pos, __ATOMIC_ACQUIRE);
-      log_line("live: playout overrun, jumping to chunk %llu",
+      log_line("%s: playout overrun, jumping to chunk %llu", c->label,
                (unsigned long long)wpos);
       n = wpos;
-      pthread_mutex_lock(&g_live.mu);
-      g_live.live_underruns++;
-      pthread_mutex_unlock(&g_live.mu);
+      pthread_mutex_lock(c->mu);
+      (*c->underruns)++;
+      pthread_mutex_unlock(c->mu);
     } else {
       /* Ring empty (chunk not yet written, or the writer is
        * mid-chunk on ours): silence. */
-      pthread_mutex_lock(&g_live.mu);
-      g_live.live_underruns++;
-      pthread_mutex_unlock(&g_live.mu);
+      pthread_mutex_lock(c->mu);
+      (*c->underruns)++;
+      pthread_mutex_unlock(c->mu);
     }
     __atomic_store_n(&h->read_pos, n, __ATOMIC_RELEASE);
     /* Write the chunk, tolerating partial writes. */
     size_t written = 0;
-    while (written < AUD_SHM_FRAME_SAMPLES && !g_live.live_stop) {
+    while (written < AUD_SHM_FRAME_SAMPLES && !*c->stop) {
       snd_pcm_sframes_t r = snd_pcm_writei(
           pcm, samples + written, AUD_SHM_FRAME_SAMPLES - written);
       if (r == -EPIPE) {
@@ -801,13 +850,14 @@ static void *live_thread_fn(void *arg) {
         continue;
       }
       if (r < 0) {
-        log_line("live: playout write error: %s", snd_strerror((int)r));
+        log_line("%s: playout write error: %s", c->label,
+                 snd_strerror((int)r));
         snd_pcm_prepare(pcm);
         continue;
       }
       written += (size_t)r;
     }
-    if (g_live.live_stop)
+    if (*c->stop)
       break;
     timespec_add_ms(&deadline, 10);
     struct timespec now;
@@ -821,6 +871,7 @@ static void *live_thread_fn(void *arg) {
   }
   free(buf);
   snd_pcm_close(pcm);
+  free(c);
   return NULL;
 }
 
@@ -936,7 +987,27 @@ static void cmd_livestart(char *out, size_t cap) {
   g_live.live_stop = 0;
   g_live.live_running = true;
   g_live.live_thread_running = true;
-  if (pthread_create(&g_live.live_thread, NULL, live_thread_fn, NULL) != 0) {
+  live_consumer_t *consumer = calloc(1, sizeof(*consumer));
+  if (consumer == NULL) {
+    snd_pcm_close(pcm);
+    g_live.live_pcm = NULL;
+    g_live.live_running = false;
+    g_live.live_thread_running = false;
+    pthread_mutex_unlock(&g_live.mu);
+    fail_json(out, cap, "no-audio-device", "out of memory");
+    return;
+  }
+  consumer->stop = &g_live.live_stop;
+  consumer->pcm = pcm;
+  consumer->shm = g_live.live_shm;
+  consumer->frames = &g_live.live_frames;
+  consumer->underruns = &g_live.live_underruns;
+  consumer->mu = &g_live.mu;
+  consumer->from_write_pos = false; /* ring was just reset: chunk 0 */
+  consumer->label = "live";
+  if (pthread_create(&g_live.live_thread, NULL, live_playout_thread,
+                     consumer) != 0) {
+    free(consumer);
     snd_pcm_close(pcm);
     g_live.live_pcm = NULL;
     g_live.live_running = false;
@@ -971,13 +1042,125 @@ static void cmd_livestop(char *out, size_t cap) {
   snprintf(out, cap, "{\"ok\":true,\"streaming\":false}\n");
 }
 
+/* Video playout (videod's audio). Same shape as cmd_livestart, one
+ * difference: the ring is videod-owned, so audiod OPENS the existing
+ * segment (never O_CREAT, never reset — videod is already writing
+ * into it and owns write_pos) and verifies its magic. The reader
+ * thread starts at the ring's write_pos (from_write_pos), so audio
+ * already buffered by videod is not replayed from chunk 0. */
+static void cmd_videostart(char *out, size_t cap) {
+  pthread_mutex_lock(&g_live.mu);
+  if (g_live.video_running) {
+    pthread_mutex_unlock(&g_live.mu);
+    snprintf(out, cap, "{\"ok\":true,\"streaming\":true,\"shm\":\"%s\"}\n",
+             VIDEO_AUDIO_SHM_NAME);
+    return;
+  }
+  if (g_live.video_shm == NULL) {
+    int fd = shm_open(VIDEO_AUDIO_SHM_NAME, O_RDWR, 0600);
+    if (fd < 0) {
+      pthread_mutex_unlock(&g_live.mu);
+      fail_json(out, cap, "no-audio-device",
+                "video audio ring not present (open a video first)");
+      return;
+    }
+    uint8_t *base =
+        mmap(NULL, AUD_SHM_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (base == MAP_FAILED) {
+      close(fd);
+      pthread_mutex_unlock(&g_live.mu);
+      fail_json(out, cap, "no-audio-device",
+                "cannot map video audio ring");
+      return;
+    }
+    struct aud_shm_header *h = (struct aud_shm_header *)base;
+    if (h->magic != VIDEO_AUDIO_SHM_MAGIC) {
+      munmap(base, AUD_SHM_SIZE);
+      close(fd);
+      pthread_mutex_unlock(&g_live.mu);
+      fail_json(out, cap, "no-audio-device",
+                "video audio ring has the wrong magic");
+      return;
+    }
+    g_live.video_shm = base;
+    g_live.video_shm_fd = fd;
+  }
+  char err[256];
+  snd_pcm_t *pcm = NULL;
+  if (live_open_playback(&pcm, err, sizeof(err)) != 0) {
+    pthread_mutex_unlock(&g_live.mu);
+    fail_json(out, cap, "no-audio-device", err);
+    return;
+  }
+  g_live.video_pcm = pcm;
+  g_live.video_stop = 0;
+  g_live.video_running = true;
+  g_live.video_thread_running = true;
+  live_consumer_t *consumer = calloc(1, sizeof(*consumer));
+  if (consumer == NULL) {
+    snd_pcm_close(pcm);
+    g_live.video_pcm = NULL;
+    g_live.video_running = false;
+    g_live.video_thread_running = false;
+    pthread_mutex_unlock(&g_live.mu);
+    fail_json(out, cap, "no-audio-device", "out of memory");
+    return;
+  }
+  consumer->stop = &g_live.video_stop;
+  consumer->pcm = pcm;
+  consumer->shm = g_live.video_shm;
+  consumer->frames = &g_live.video_frames;
+  consumer->underruns = &g_live.video_underruns;
+  consumer->mu = &g_live.mu;
+  consumer->from_write_pos = true; /* videod-owned ring, already flowing */
+  consumer->label = "video";
+  if (pthread_create(&g_live.video_thread, NULL, live_playout_thread,
+                     consumer) != 0) {
+    free(consumer);
+    snd_pcm_close(pcm);
+    g_live.video_pcm = NULL;
+    g_live.video_running = false;
+    g_live.video_thread_running = false;
+    pthread_mutex_unlock(&g_live.mu);
+    fail_json(out, cap, "no-audio-device", "cannot start video thread");
+    return;
+  }
+  pthread_mutex_unlock(&g_live.mu);
+  log_line("live: video-audio playout started");
+  snprintf(out, cap, "{\"ok\":true,\"streaming\":true,\"shm\":\"%s\"}\n",
+           VIDEO_AUDIO_SHM_NAME);
+}
+
+static void cmd_videostop(char *out, size_t cap) {
+  pthread_mutex_lock(&g_live.mu);
+  if (!g_live.video_running) {
+    pthread_mutex_unlock(&g_live.mu);
+    snprintf(out, cap, "{\"ok\":true,\"streaming\":false}\n");
+    return;
+  }
+  g_live.video_running = false;
+  g_live.video_stop = 1;
+  pthread_t th = g_live.video_thread;
+  pthread_mutex_unlock(&g_live.mu);
+  pthread_join(th, NULL);
+  pthread_mutex_lock(&g_live.mu);
+  g_live.video_pcm = NULL;
+  g_live.video_thread_running = false;
+  pthread_mutex_unlock(&g_live.mu);
+  log_line("live: video-audio playout stopped");
+  snprintf(out, cap, "{\"ok\":true,\"streaming\":false}\n");
+}
+
 /* Stop both live directions (shutdown path). Called from main()
  * after the accept loop exits; joins any running pump threads,
- * then unmaps + unlinks the rings. */
+ * then unmaps + unlinks the rings. The video ring is videod-owned:
+ * its thread is joined here but the segment is only unmapped, never
+ * unlinked — videod unlinks it on its own exit. */
 static void stop_live_all(void) {
   pthread_mutex_lock(&g_live.mu);
-  pthread_t mic_th = 0, live_th = 0;
+  pthread_t mic_th = 0, live_th = 0, video_th = 0;
   bool mic_run = g_live.mic_running, live_run = g_live.live_running;
+  bool video_run = g_live.video_running;
   if (mic_run) {
     g_live.mic_running = false;
     g_live.mic_stop = 1;
@@ -988,16 +1171,25 @@ static void stop_live_all(void) {
     g_live.live_stop = 1;
     live_th = g_live.live_thread;
   }
+  if (video_run) {
+    g_live.video_running = false;
+    g_live.video_stop = 1;
+    video_th = g_live.video_thread;
+  }
   pthread_mutex_unlock(&g_live.mu);
   if (mic_run)
     pthread_join(mic_th, NULL);
   if (live_run)
     pthread_join(live_th, NULL);
+  if (video_run)
+    pthread_join(video_th, NULL);
   pthread_mutex_lock(&g_live.mu);
   g_live.mic_pcm = NULL;
   g_live.mic_thread_running = false;
   g_live.live_pcm = NULL;
   g_live.live_thread_running = false;
+  g_live.video_pcm = NULL;
+  g_live.video_thread_running = false;
   if (g_live.mic_shm != NULL) {
     munmap(g_live.mic_shm, AUD_SHM_SIZE);
     close(g_live.mic_shm_fd);
@@ -1009,6 +1201,12 @@ static void stop_live_all(void) {
     close(g_live.live_shm_fd);
     shm_unlink(AUD_SHM_REMOTE_NAME);
     g_live.live_shm = NULL;
+  }
+  if (g_live.video_shm != NULL) {
+    /* Videod owns this segment: unmap only, never unlink. */
+    munmap(g_live.video_shm, AUD_SHM_SIZE);
+    close(g_live.video_shm_fd);
+    g_live.video_shm = NULL;
   }
   pthread_mutex_unlock(&g_live.mu);
 }
@@ -1055,6 +1253,9 @@ static void status_json_locked(char *out, size_t cap) {
   bool live_streaming = g_live.live_running;
   uint64_t live_frames = g_live.live_frames;
   uint64_t live_underruns = g_live.live_underruns;
+  bool video_streaming = g_live.video_running;
+  uint64_t video_frames = g_live.video_frames;
+  uint64_t video_underruns = g_live.video_underruns;
   pthread_mutex_unlock(&g_live.mu);
   if (g_st.path != NULL) {
     snprintf(out, cap,
@@ -1064,7 +1265,8 @@ static void status_json_locked(char *out, size_t cap) {
              "\"track\":{\"path\":\"%s\",\"format\":\"%s\",\"durationSec\":%.3f},"
              "\"error\":\"%s\","
              "\"micStreaming\":%s,\"micRate\":%d,\"micFrames\":%llu,"
-             "\"liveStreaming\":%s,\"liveFrames\":%llu,\"liveUnderruns\":%llu}\n",
+             "\"liveStreaming\":%s,\"liveFrames\":%llu,\"liveUnderruns\":%llu,"
+             "\"videoStreaming\":%s,\"videoFrames\":%llu,\"videoUnderruns\":%llu}\n",
              g_st.device_available ? "true" : "false",
              g_st.playing ? "true" : "false", g_st.paused ? "true" : "false",
              state_position_sec_locked(), state_duration_sec_locked(), g_st.volume,
@@ -1074,21 +1276,28 @@ static void status_json_locked(char *out, size_t cap) {
              (unsigned long long)mic_frames,
              live_streaming ? "true" : "false",
              (unsigned long long)live_frames,
-             (unsigned long long)live_underruns);
+             (unsigned long long)live_underruns,
+             video_streaming ? "true" : "false",
+             (unsigned long long)video_frames,
+             (unsigned long long)video_underruns);
   } else {
     snprintf(out, cap,
              "{\"ok\":true,\"available\":%s,\"playing\":false,\"paused\":false,"
              "\"positionSec\":0,\"durationSec\":0,\"volume\":%d,\"mixerVolume\":%d,"
              "\"track\":null,\"error\":\"%s\","
              "\"micStreaming\":%s,\"micRate\":%d,\"micFrames\":%llu,"
-             "\"liveStreaming\":%s,\"liveFrames\":%llu,\"liveUnderruns\":%llu}\n",
+             "\"liveStreaming\":%s,\"liveFrames\":%llu,\"liveUnderruns\":%llu,"
+             "\"videoStreaming\":%s,\"videoFrames\":%llu,\"videoUnderruns\":%llu}\n",
              g_st.device_available ? "true" : "false", g_st.volume,
              g_st.mixer_volume, err_esc,
              mic_streaming ? "true" : "false", mic_rate,
              (unsigned long long)mic_frames,
              live_streaming ? "true" : "false",
              (unsigned long long)live_frames,
-             (unsigned long long)live_underruns);
+             (unsigned long long)live_underruns,
+             video_streaming ? "true" : "false",
+             (unsigned long long)video_frames,
+             (unsigned long long)video_underruns);
   }
 }
 
@@ -1545,6 +1754,10 @@ static int dispatch_line(const char *line, char *out, size_t cap) {
     cmd_livestart(out, cap);
   else if (strcmp(cmd, "LIVESTOP") == 0)
     cmd_livestop(out, cap);
+  else if (strcmp(cmd, "VIDEOSTART") == 0)
+    cmd_videostart(out, cap);
+  else if (strcmp(cmd, "VIDEOSTOP") == 0)
+    cmd_videostop(out, cap);
   else if (strcmp(cmd, "SHUTDOWN") == 0) {
     snprintf(out, cap, "{\"ok\":true}\n");
     return 1;
