@@ -1888,15 +1888,25 @@ check("status push re-renders the tray", () => {
     assert.ok(!aiButtonRect(after.ops), "button hidden while sidebar open");
   });
 
-  await checkAsync("god mode push shows the GOD mark in the sidebar header", () => {
-    Sevyn._status["ai.god_mode"] = "on";
-    Sevyn._handlers.status({ key: "ai.god_mode", value: "on" });
-    const after = lastPresent();
-    const gods = after.ops.filter((o) => o.type === "text" && o.text === "GOD");
-    assert.equal(gods.length, 2, "GOD in tray + sidebar, got " + gods.length);
-    Sevyn._status["ai.god_mode"] = "off";
-    Sevyn._handlers.status({ key: "ai.god_mode", value: "off" });
-  });
+  await checkAsync(
+    "god mode push shows the crown in the tray and GOD in the sidebar header",
+    () => {
+      Sevyn._status["ai.god_mode"] = "on";
+      Sevyn._handlers.status({ key: "ai.god_mode", value: "on" });
+      const after = lastPresent();
+      // #297: the tray GOD pill is a drawn crown (symbols/god.png), not
+      // text — the sidebar header still shows the GOD text mark.
+      const gods = after.ops.filter((o) => o.type === "text" && o.text === "GOD");
+      assert.equal(gods.length, 1, "GOD text in sidebar header, got " + gods.length);
+      const images = after.ops.filter((o) => o.type === "image").map((o) => o.asset);
+      assert.ok(
+        images.some((a) => a.endsWith("symbols/god.png")),
+        "crown icon in tray, images=" + JSON.stringify(images),
+      );
+      Sevyn._status["ai.god_mode"] = "off";
+      Sevyn._handlers.status({ key: "ai.god_mode", value: "off" });
+    },
+  );
 
   // AI sidebar (phase 3): the first send opens a conversation
   // (CHAT NEW) and shows the model's prose + receipt; the second
