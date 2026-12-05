@@ -84,4 +84,15 @@ grep -q "SEVYN_FABRIC_MOUNT" "$LOG" || fail "no SEVYN_FABRIC_MOUNT (no mount tra
 # the TextLayoutManager measured + wrapped.
 grep -qE "SEVYN_FABRIC_MOUNT (Create|Update) Paragraph .* [0-9]+x51" "$LOG" || \
   fail "no Paragraph mutation with a two-line frame height (51)"
+# B1c: the mount presents through the host's present path — the
+# Fabric-only commit marker (emitted only by the mount path, after
+# the present) and the headless ops dump carrying the mounted text
+# (the hello line + the tap counter). Without these the probe would
+# prove the runtime boots and logs mutations, but not that anything
+# reaches the screen.
+grep -q "FABRIC mount committed surface 1" "$LOG" || \
+  fail "no FABRIC mount committed marker (mount did not present)"
+grep -q "HOST headless ops " "$LOG" || fail "no headless ops (mount did not present)"
+grep -q "Hello, SevynOS" "$LOG" || fail "no hello text in headless ops"
+grep -q "Taps: 0" "$LOG" || fail "no tap counter text in headless ops"
 echo "PASS: fabric hello mounted (bootstrap + mount log + two-line Paragraph)"

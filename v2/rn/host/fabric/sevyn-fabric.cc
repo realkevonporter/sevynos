@@ -40,13 +40,22 @@
 #include <react/renderer/components/text/ParagraphComponentDescriptor.h>
 #include <react/renderer/components/text/RawTextComponentDescriptor.h>
 #include <react/renderer/components/text/TextComponentDescriptor.h>
+#include <react/renderer/components/view/PointerEvent.h>
+#include <react/renderer/components/view/Touch.h>
+#include <react/renderer/components/view/TouchEvent.h>
+#include <react/renderer/components/view/TouchEventEmitter.h>
 #include <react/renderer/components/view/ViewComponentDescriptor.h>
 #include <react/renderer/core/EventDispatcher.h>
+#include <react/renderer/core/ReactEventPriority.h>
+#include <react/renderer/mounting/ShadowTree.h>
+#include <react/renderer/mounting/ShadowTreeRegistry.h>
 #include <react/renderer/runtimescheduler/RuntimeScheduler.h>
 #include <react/renderer/runtimescheduler/RuntimeSchedulerBinding.h>
 #include <react/renderer/scheduler/Scheduler.h>
 #include <react/renderer/scheduler/SchedulerToolbox.h>
 #include <react/renderer/scheduler/SurfaceHandler.h>
+#include <react/renderer/uimanager/PointerEventsProcessor.h>
+#include <react/renderer/uimanager/UIManager.h>
 #include <react/renderer/uimanager/UIManagerBinding.h>
 #include <react/utils/ContextContainer.h>
 
@@ -87,6 +96,36 @@ facebook::react::ComponentDescriptorRegistry::Shared makeRegistry(
   return providerRegistry.createComponentDescriptorRegistry(parameters);
 }
 
+// A text leaf (a Paragraph, or a raw-text node if one ever appears
+// as a hit target): layout-only, never a press target. The responder
+// system negotiates from the target, and a text leaf is not the
+// element that owns the press — its View ancestor is.
+bool isTextLeaf(const facebook::react::ShadowNode& node) {
+  auto name = node.getComponentName();
+  if (name == nullptr)
+    return false;
+  std::string componentName(name);
+  return componentName == "Paragraph" || componentName == "RCTRawText";
+}
+
+// The path from `node` down to the node with `tag`, as a stack from
+// the root to the target (inclusive). False when the tag is not under
+// `node` — the caller then keeps the hit node as-is.
+bool findPathToTag(
+    const std::shared_ptr<const facebook::react::ShadowNode>& node,
+    facebook::react::Tag tag,
+    std::vector<std::shared_ptr<const facebook::react::ShadowNode>>& path) {
+  path.push_back(node);
+  if (node->getTag() == tag)
+    return true;
+  for (const auto& child : node->getChildren()) {
+    if (findPathToTag(child, tag, path))
+      return true;
+  }
+  path.pop_back();
+  return false;
+}
+
 } // namespace
 
 struct FabricRuntime::Impl {
@@ -102,6 +141,11 @@ struct FabricRuntime::Impl {
   std::unique_ptr<SevynSchedulerDelegate> delegate;
   std::unique_ptr<facebook::react::Scheduler> scheduler;
   std::unique_ptr<facebook::react::SurfaceHandler> surfaceHandler;
+  // Meta's pointer-event processor (B1c): hover + pointer-event
+  // bookkeeping for the raw pointer feed. It keeps its own active-
+  // pointer state across down/move/up, so it lives here, not on the
+  // stack of one dispatch call.
+  facebook::react::PointerEventsProcessor pointerEvents_;
   // The beat the Scheduler created via the toolbox factory (owned by
   // the Scheduler; a non-owning pointer, valid while the Scheduler
   // lives).
@@ -116,8 +160,9 @@ struct FabricRuntime::Impl {
   // same map; its callFunctionOnModule reads it back). Nothing on
   // SevynOS reads it back yet — AppRegistryBinding::startSurface reads
   // global.RN$AppRegistry directly — so the map is write-only in B1b.
-  // A callFunctionOnModule accessor is B1c/B2 work, if event dispatch
-  // needs native -> JS calls.
+  // Event dispatch (B1c) does NOT need a callFunctionOnModule accessor:
+  // Fabric events flow through the EventDispatcher → EventQueue → the
+  // host-induced beat into JS, not through callable modules.
   std::unordered_map<std::string, facebook::jsi::Function> callableModules;
 };
 
@@ -161,7 +206,8 @@ FabricRuntime::FabricRuntime(
   };
   // commitHooks: empty. animationChoreographer: null
   // (useSharedAnimatedBackend() defaults false, so it is never used).
-  impl_->delegate = std::make_unique<SevynSchedulerDelegate>();
+  impl_->delegate =
+      std::make_unique<SevynSchedulerDelegate>(impl_->textLayoutManager);
   impl_->scheduler = std::make_unique<Scheduler>(toolbox, nullptr, impl_->delegate.get());
   UIManagerBinding::createAndInstallIfNeeded(runtime, impl_->scheduler->getUIManager());
 
@@ -217,7 +263,13 @@ FabricRuntime::FabricRuntime(
   // surface size, LTR, then registered + started.
   impl_->surfaceHandler = std::make_unique<SurfaceHandler>(moduleName, 1);
   LayoutConstraints constraints;
-  constraints.minimumSize = Size{.width = 0, .height = 0};
+  // The root IS the surface: pin its minimum to the surface size so
+  // Yoga measures it EXACTLY, not AT_MOST. With a zero minimum the
+  // root shrank to its content width (252px on an 800px surface —
+  // the card 220px + the root's 32px padding), so the flex:1
+  // Pressable stretched to only 220px and the m9 windowed check
+  // (button width > 300) failed even though the text rendered.
+  constraints.minimumSize = Size{.width = (Float)width, .height = (Float)height};
   constraints.maximumSize = Size{.width = (Float)width, .height = (Float)height};
   constraints.layoutDirection = LayoutDirection::LeftToRight;
   LayoutContext layoutContext;
@@ -254,6 +306,176 @@ FabricRuntime::~FabricRuntime() {
 void FabricRuntime::induceBeat() {
   if (impl_ && impl_->eventBeat != nullptr)
     impl_->eventBeat->induceBeat();
+}
+
+void FabricRuntime::setPresentCallback(PresentCallback callback) {
+  if (impl_ && impl_->delegate)
+    impl_->delegate->setPresentCallback(std::move(callback));
+}
+
+void FabricRuntime::dispatchPointer(
+    const std::string& type, double x, double y, uint32_t button, bool pressed) {
+  if (!impl_ || !impl_->scheduler)
+    return;
+  bool down = (type == "button" && pressed) || type == "down";
+  bool up = (type == "button" && !pressed) || type == "up";
+  bool move = type == "motion" || type == "move";
+  if (!down && !up && !move)
+    return; // "enter" / "leave": press-only scope (B1c).
+  auto uiManager = impl_->scheduler->getUIManager();
+  if (!uiManager)
+    return;
+  // The root of the app's single surface (SurfaceId 1).
+  std::shared_ptr<const facebook::react::ShadowNode> root;
+  uiManager->getShadowTreeRegistry().visit(
+      1, [&root](const facebook::react::ShadowTree& shadowTree) {
+        root = shadowTree.getCurrentRevision().rootShadowNode;
+      });
+  if (!root)
+    return;
+  // Meta's own hit-testing: the deepest touch target at the point.
+  // (The §8 open question, answered by the build: there is NO
+  // raw-position entry point into PointerEventsProcessor — its public
+  // feed takes a pre-resolved target. So the host resolves the target
+  // with Meta's findNodeAtPoint and the processor does the rest. The
+  // fallback — host hit-test + direct EventDispatcher dispatch — was
+  // NOT needed; the processor path below is the straight feed with
+  // the target resolved first.)
+  auto target = uiManager->findNodeAtPoint(
+      root, facebook::react::Point{(facebook::react::Float)x, (facebook::react::Float)y});
+  if (!target)
+    return;
+
+  // Resolve the hit to the nearest View: findNodeAtPoint returns the
+  // deepest node, which for a tap on a button label is the Paragraph
+  // inside the Pressable — and the responder system negotiates from
+  // the target, so a text leaf never claims the press and onPress
+  // never fires (the m9 tap ran: down/up dispatched to tag 12, no
+  // commit followed). A real platform hit-tests to the View, not the
+  // text leaf, so walk up to the nearest non-text ancestor (the
+  // Pressable) before dispatching.
+  {
+    std::vector<std::shared_ptr<const facebook::react::ShadowNode>> path;
+    if (findPathToTag(root, target->getTag(), path)) {
+      for (auto it = path.rbegin(); it != path.rend(); ++it) {
+        if (!isTextLeaf(**it)) {
+          target = *it;
+          break;
+        }
+      }
+    }
+  }
+
+  facebook::react::PointerEvent pointerEvent;
+  pointerEvent.pointerId = 1;
+  pointerEvent.pointerType = "mouse";
+  pointerEvent.pressure = down ? 1.0f : 0.0f;
+  pointerEvent.clientPoint =
+      facebook::react::Point{(facebook::react::Float)x, (facebook::react::Float)y};
+  pointerEvent.screenPoint = pointerEvent.clientPoint;
+  pointerEvent.offsetPoint = facebook::react::Point{0, 0};
+  pointerEvent.width = 1;
+  pointerEvent.height = 1;
+  pointerEvent.tiltX = 0;
+  pointerEvent.tiltY = 0;
+  pointerEvent.detail = down ? 1 : 0;
+  pointerEvent.buttons = down ? 1 : 0;
+  pointerEvent.tangentialPressure = 0;
+  pointerEvent.twist = 0;
+  pointerEvent.ctrlKey = false;
+  pointerEvent.shiftKey = false;
+  pointerEvent.altKey = false;
+  pointerEvent.metaKey = false;
+  pointerEvent.isPrimary = true;
+  pointerEvent.button = (int)button;
+  pointerEvent.timeStamp = facebook::react::HighResTimeStamp::now();
+
+  // The processor's dispatch callback routes each pointer event type
+  // to the target node's TouchEventEmitter, which is where the JS
+  // event system receives it.
+  auto dispatch = [](
+                      const facebook::react::ShadowNode& targetNode,
+                      const std::string& eventType,
+                      facebook::react::ReactEventPriority /*priority*/,
+                      const facebook::react::EventPayload& payload) {
+    auto emitter = std::dynamic_pointer_cast<const facebook::react::TouchEventEmitter>(
+        targetNode.getEventEmitter());
+    if (!emitter)
+      return;
+    const auto& event = static_cast<const facebook::react::PointerEvent&>(payload);
+    if (eventType == "topPointerDown")
+      emitter->onPointerDown(event);
+    else if (eventType == "topPointerUp")
+      emitter->onPointerUp(event);
+    else if (eventType == "topPointerMove")
+      emitter->onPointerMove(event);
+    else if (eventType == "topPointerEnter")
+      emitter->onPointerEnter(event);
+    else if (eventType == "topPointerLeave")
+      emitter->onPointerLeave(event);
+    else if (eventType == "topPointerOver")
+      emitter->onPointerOver(event);
+    else if (eventType == "topPointerOut")
+      emitter->onPointerOut(event);
+    else if (eventType == "topClick")
+      emitter->onClick(event);
+    else if (eventType == "topPointerCancel")
+      emitter->onPointerCancel(event);
+    // Unknown types are ignored: the processor only emits the types
+    // above.
+  };
+  impl_->pointerEvents_.interceptPointerEvent(
+      target, down ? "topPointerDown" : up ? "topPointerUp" : "topPointerMove",
+      down || up ? facebook::react::ReactEventPriority::Discrete
+                 : facebook::react::ReactEventPriority::Default,
+      pointerEvent, dispatch, *uiManager);
+
+  // Touch events: what the JS responder system runs on. A tap's
+  // topTouchStart asks the target chain for a responder
+  // (onStartShouldSetResponder — the Pressable claims it) and its
+  // topTouchEnd releases it, which is what fires onPress → setState
+  // → a new commit → a new mount → a new present. Pointer events
+  // alone do not drive the responder system, and touch events alone
+  // skip the processor's hover/responder bookkeeping — a real
+  // platform sends both, so B1c sends both.
+  auto touchEmitter = std::dynamic_pointer_cast<const facebook::react::TouchEventEmitter>(
+      target->getEventEmitter());
+  if (touchEmitter) {
+    facebook::react::Touch touch;
+    touch.pagePoint =
+        facebook::react::Point{(facebook::react::Float)x, (facebook::react::Float)y};
+    touch.offsetPoint = touch.pagePoint;
+    touch.screenPoint = touch.pagePoint;
+    touch.identifier = 1;
+    touch.target = target->getTag();
+    touch.timeStamp = facebook::react::HighResTimeStamp::now();
+    facebook::react::TouchEvent touchEvent;
+    // W3C Touch Events (and RN's own responder test): on touchend
+    // the ended touch leaves `touches` and `targetTouches` — only
+    // `changedTouches` carries it. The JS responder releases (and a
+    // Pressable fires onPress) only when `noResponderTouches` sees an
+    // empty `touches` list; sending the ended touch in `touches` made
+    // the release never fire, so the tap dispatched (FABRIC pointer
+    // down/up -> tag 14) but the counter never changed and no commit
+    // followed. On down/move the touch is still active, so all three
+    // lists carry it.
+    if (up) {
+      touchEvent.changedTouches = {touch};
+    } else {
+      touchEvent.touches = {touch};
+      touchEvent.changedTouches = {touch};
+      touchEvent.targetTouches = {touch};
+    }
+    if (down)
+      touchEmitter->onTouchStart(touchEvent);
+    else if (up)
+      touchEmitter->onTouchEnd(touchEvent);
+    else
+      touchEmitter->onTouchMove(touchEvent);
+  }
+  if (down || up)
+    logLine("FABRIC pointer %s (%.0f,%.0f) -> tag %d", down ? "down" : "up", x, y,
+            target->getTag());
 }
 
 void FabricRuntime::startSurface(facebook::jsi::Runtime& runtime) {
