@@ -45,6 +45,9 @@ const LOG = process.env.MOCK_LOG === "1";
 // advertises. Same port the host test spawns mock-rtc.js on.
 const RTC_PORT = Number(process.env.MOCK_RTC_PORT || 7073);
 const RTC_URL = `http://127.0.0.1:${RTC_PORT}`;
+// The mock MAS port: the /v1/auth_metadata endpoint (MSC3861)
+// advertises the delegated-auth endpoints from here.
+const MAS_PORT = Number(process.env.MOCK_MAS_PORT || 7072);
 
 const SERVER = "test.local";
 const PASSWORD = "testpass";
@@ -300,6 +303,24 @@ const server = http.createServer(async (req, res) => {
         "m.homeserver": { base_url: `http://127.0.0.1:${PORT}` },
       });
     }
+    if (req.method === "GET" && path === "/_matrix/client/v1/auth_metadata") {
+      // Delegated-auth metadata (MSC3861): the SDK discovers the
+      // MAS endpoints from here when it builds its token refresher
+      // for a Sevyn ID session. The shape is what
+      // isValidAuthMetadata requires (issuer + four endpoints +
+      // response_modes/types + grant_types + S256).
+      return send(res, 200, {
+        issuer: `http://127.0.0.1:${MAS_PORT}/`,
+        authorization_endpoint: `http://127.0.0.1:${MAS_PORT}/authorize`,
+        token_endpoint: `http://127.0.0.1:${MAS_PORT}/oauth2/token`,
+        revocation_endpoint: `http://127.0.0.1:${MAS_PORT}/oauth2/revoke`,
+        registration_endpoint: `http://127.0.0.1:${MAS_PORT}/oauth2/registration`,
+        response_modes_supported: ["query", "fragment"],
+        response_types_supported: ["code"],
+        grant_types_supported: ["authorization_code", "refresh_token"],
+        code_challenge_methods_supported: ["S256"],
+      });
+    }
     // Test introspection (P5): the recorded state events + the
     // transports/OpenID hit counts. Unauthenticated, loopback-only,
     // like the mock MAS /__state — the test asserts the RTC wire
@@ -334,10 +355,22 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, {});
     }
 
-    // Everything below needs a token.
+    // Everything below needs a token. Real Synapse distinguishes
+    // the two failures: no token at all is M_MISSING_TOKEN; a
+    // token it does not recognise is M_UNKNOWN_TOKEN — and the
+    // SDK only attempts its automatic refresh on M_UNKNOWN_TOKEN,
+    // so the mock must match (an expired access token is the
+    // 2026-12-05 shape).
     const me = auth(req);
     if (!me) {
-      return send(res, 401, { errcode: "M_MISSING_TOKEN", error: "missing token" });
+      const presented = !!(req.headers.authorization || "").match(/^Bearer\s+(.+)$/);
+      return send(
+        res,
+        401,
+        presented
+          ? { errcode: "M_UNKNOWN_TOKEN", error: "unknown token" }
+          : { errcode: "M_MISSING_TOKEN", error: "missing token" },
+      );
     }
 
     if (req.method === "GET" && path === "/_matrix/client/v3/capabilities") {
