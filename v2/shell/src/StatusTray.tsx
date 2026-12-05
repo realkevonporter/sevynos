@@ -102,6 +102,12 @@ function labelStyleFor(mode: ShellMode) {
 export interface StatusTrayProps {
   mode: ShellMode;
   onControlCenterPress(): void;
+  // The WiFi item is a control: tapping it opens the WiFi dropdown
+  // (wifi-menu.ts). `wifiBusy` is the scan/connect in progress —
+  // the label reads "Scanning…" while the menu's scan runs, so the
+  // ~4 s wait has feedback.
+  onWifiPress(): void;
+  wifiBusy?: boolean;
 }
 
 export function StatusTray(props: StatusTrayProps): React.ReactElement {
@@ -114,10 +120,12 @@ export function StatusTray(props: StatusTrayProps): React.ReactElement {
   ) as StatusSnapshot;
   return (
     <React.Fragment>
-      <View style={itemStyle}>
+      <Pressable testID="tray-wifi" onPress={props.onWifiPress} style={itemStyle}>
         <Image source={traySymbolPath("wifi", mode)} style={{ width: 20, height: 14 }} />
-        <Text style={labelStyle}>{wifiLabel(status.wifi)}</Text>
-      </View>
+        <Text style={labelStyle}>
+          {props.wifiBusy ? "Scanning…" : wifiLabel(status.wifi)}
+        </Text>
+      </Pressable>
       <View style={itemStyle}>
         <View style={{ width: BATTERY_W, height: BATTERY_H }}>
           <Image

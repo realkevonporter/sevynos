@@ -351,7 +351,7 @@ function readWifi(): WifiState {
   };
 }
 
-type WifiNetwork = { ssid: string; signal: number; secured: boolean };
+type WifiNetwork = { ssid: string; signal: number; secured: boolean; saved: boolean };
 
 type TimeState = {
   available: boolean;
@@ -834,6 +834,18 @@ export function Settings(): React.ReactElement {
       return;
     }
     const found: WifiNetwork[] = [];
+    // The saved list marks known networks: a saved secured network
+    // reconnects on tap without a password prompt (the CLI's
+    // stored-password path); an unsaved secured network prompts.
+    const savedRes = await runCliAsync("sevyn net wifi saved");
+    const saved = new Set(
+      savedRes.code === 0
+        ? savedRes.out
+            .split("\n")
+            .map((l) => l.trim())
+            .filter((l) => l)
+        : [],
+    );
     for (const line of out.split("\n")) {
       const parts = line.split("\t");
       if (parts.length >= 3 && parts[0]) {
@@ -841,6 +853,7 @@ export function Settings(): React.ReactElement {
           ssid: parts[0],
           signal: parseInt(parts[1], 10) || 0,
           secured: parts[2] === "secured",
+          saved: saved.has(parts[0]),
         });
       }
     }
@@ -950,10 +963,12 @@ export function Settings(): React.ReactElement {
         key={n.ssid}
         onPress={() => {
           if (isConnected) return;
-          if (n.secured) {
+          if (n.secured && !n.saved) {
             setSelected(n.ssid);
             setPassword("");
           } else {
+            // Open, or a saved secured network (stored password):
+            // connect without a prompt.
             void connectWifi(n.ssid, "");
           }
         }}
@@ -971,7 +986,7 @@ export function Settings(): React.ReactElement {
       >
         <Text style={{ fontSize: 15, color: "#111827", flex: 1 }}>
           {n.ssid}
-          {isConnected ? " · Connected" : ""}
+          {isConnected ? " · Connected" : n.saved ? " · Known" : ""}
         </Text>
         <Text style={{ fontSize: 13, color: "#6b7280", marginRight: 8 }}>
           {n.signal} dBm
@@ -1003,13 +1018,23 @@ export function Settings(): React.ReactElement {
             color: "#111827",
           }}
         />
+        <Text style={{ fontSize: 13, color: "#6b7280", marginTop: 8 }}>
+          The password is saved on this device, so the network reconnects without asking
+          again.
+        </Text>
+        {/* The Connect button stays disabled until a password is
+            typed: an empty password used to reach the CLI as a
+            password-less connect, which saved an OPEN entry for the
+            secured SSID and trapped every later attempt. */}
         <Pressable
-          onPress={() => void connectWifi(ssid, password)}
+          onPress={() => {
+            if (password.length > 0) void connectWifi(ssid, password);
+          }}
           style={{
             width: 120,
             height: 36,
             borderRadius: 8,
-            backgroundColor: connecting ? "#9ca3af" : "#111827",
+            backgroundColor: password.length === 0 || connecting ? "#9ca3af" : "#111827",
             justifyContent: "center",
             alignItems: "center",
             marginTop: 12,

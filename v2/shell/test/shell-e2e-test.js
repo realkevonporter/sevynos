@@ -63,6 +63,9 @@ const orderFiles = {};
 // the tray + panel re-render from it).
 let modeSetting = "dark";
 const volumeSets = [];
+// WiFi dropdown: the connect/disconnect/toggle commands the shell
+// ran (recorded by the canned wifi answers above).
+const wifiConnects = [];
 Sevyn._execHandler = (cmd) => {
   if (cmd === "sevyn settings get wallpaperStyle") return "0\nwallpaperStyle=default\n";
   if (cmd === "sevyn settings get wallpaperColor") return "0\nwallpaperColor=#090b11\n";
@@ -78,6 +81,29 @@ Sevyn._execHandler = (cmd) => {
     Sevyn._status.volume = n;
     Sevyn._handlers.status({ key: "volume", value: n });
     return "0\nvolume=" + n + "\n";
+  }
+  // WiFi dropdown: a live scan (Jamaica saved + connected, the
+  // 5GEXT unsaved, xfinitywifi open), the saved list, the status,
+  // and the connect/disconnect/toggle verbs. The connect calls are
+  // recorded so the picks can prove which command ran (a known
+  // network connects with no password argument; an unsaved secured
+  // network connects with the password from the dialog).
+  if (cmd === "sevyn net wifi scan")
+    return "0\nJamaica\t-45\tsecured\twpa2\nJamaica_5GEXT\t-52\tsecured\twpa2\nxfinitywifi\t-60\topen\topen\n";
+  if (cmd === "sevyn net wifi saved") return "0\nJamaica\n";
+  if (cmd === "sevyn net wifi status")
+    return "0\nstate: COMPLETED\nssid: Jamaica\naddress: 192.168.1.50\n";
+  if (cmd.startsWith("sevyn net wifi connect ")) {
+    wifiConnects.push(cmd);
+    return "0\nconnected\n";
+  }
+  if (cmd === "sevyn net wifi disconnect") {
+    wifiConnects.push(cmd);
+    return "0\ndisconnected\n";
+  }
+  if (cmd === "sevyn net wifi off" || cmd === "sevyn net wifi on") {
+    wifiConnects.push(cmd);
+    return "0\nwifi: " + cmd.slice("sevyn net wifi ".length) + "\n";
   }
   // Onboarding gate (piece 2): the shell mounts first-run setup
   // unless onboardingCompleted is "1" (or the skip flag is on).
@@ -466,6 +492,31 @@ const openControlCenter = () => {
   const after = lastPresent();
   assert.ok(findControlPanel(after.ops), "panel opens on icon tap");
   return after;
+};
+// The WiFi icon in the tray (20x14 symbol, in the wifi Pressable):
+// the smallest hit rect containing the symbol's centre is its
+// Pressable — the tray-wifi testID's rect. Tapping it runs the live
+// scan (execAsync) and opens the Genesis inline menu, so the open
+// needs a flush for the Promise.all + re-render to settle.
+const trayWifiRect = (ops) => {
+  const img = ops.find((o) => o.type === "image" && o.asset.endsWith("symbols/wifi.png"));
+  assert.ok(img, "wifi icon in tray");
+  const cx = img.x + img.w / 2;
+  const cy = img.y + img.h / 2;
+  return smallestRectAt(ops, cx, cy);
+};
+const openWifiDropdown = async () => {
+  const opensBefore = Sevyn._openMenuCalls.length;
+  click(trayWifiRect(lastPresent().ops));
+  await flush();
+  const call = Sevyn._openMenuCalls[Sevyn._openMenuCalls.length - 1];
+  assert.ok(call, "wifi menu opened");
+  assert.equal(
+    Sevyn._openMenuCalls.length,
+    opensBefore + 1,
+    "one openMenu call for the wifi tap",
+  );
+  return call;
 };
 // The segmented control's segments (surface (i)): find the segment
 // Pressable for a label. pressableAtText can't be used here — the
@@ -2183,6 +2234,141 @@ check("status push re-renders the tray", () => {
         findControlPanel(lastPresent().ops),
         undefined,
         "panel dismissed by icon toggle",
+      );
+    },
+  );
+
+  // WiFi dropdown (wifi-menu.ts): the tray icon opens a Genesis
+  // inline menu from a live scan — toggle, Known/Other Networks
+  // with signal + Secured marks, the current connection checked,
+  // Wi-Fi Settings. Picks connect (a known network with no
+  // password argument), open the password dialog (an unsaved
+  // secured network), launch Settings, or toggle the radio.
+  await checkAsync("wifi dropdown: tray icon opens the menu with the scan", async () => {
+    const call = await openWifiDropdown();
+    // Right-aligned under the tray icon: the 1024px mock surface
+    // minus the 16px padX minus the 280px menu width; below the
+    // 32px top bar.
+    assert.equal(call.x, 1024 - 16 - 280, "menu x");
+    assert.equal(call.y, 32, "menu y");
+    const byId = {};
+    for (const it of call.items) byId[it.id] = it;
+    assert.equal(byId["wifi-toggle"].label, "Wi-Fi", "toggle row");
+    assert.equal(byId["wifi-toggle"].checked, true, "toggle checked (on)");
+    assert.equal(
+      byId["wifi-disconnect"].label,
+      "Disconnect from Jamaica",
+      "disconnect row",
+    );
+    assert.equal(byId["wifi-section-known"].label, "Known Networks", "known section");
+    assert.equal(byId["wifi-section-known"].disabled, true, "header disabled");
+    assert.equal(byId["wifi-net:Jamaica"].label, "Jamaica", "Jamaica row");
+    assert.equal(byId["wifi-net:Jamaica"].checked, true, "current connection checked");
+    assert.equal(
+      byId["wifi-net:Jamaica"].shortcut,
+      "-45 dBm · Secured",
+      "Jamaica signal + Secured",
+    );
+    assert.equal(byId["wifi-section-other"].label, "Other Networks", "other section");
+    assert.equal(
+      byId["wifi-net:Jamaica_5GEXT"].shortcut,
+      "-52 dBm · Secured",
+      "5GEXT signal + Secured",
+    );
+    assert.equal(
+      byId["wifi-net:xfinitywifi"].shortcut,
+      "-60 dBm",
+      "open network has no Secured mark",
+    );
+    assert.equal(byId["wifi-settings"].label, "Wi-Fi Settings…", "settings row");
+    // Dismiss (click-away) so the next check starts clean.
+    fireMenuDismiss();
+    await flush();
+  });
+
+  await checkAsync(
+    "wifi dropdown: picking a known network connects without a password",
+    async () => {
+      await openWifiDropdown();
+      const before = wifiConnects.length;
+      fireMenuPick("wifi-net:Jamaica");
+      await flush();
+      assert.deepEqual(
+        wifiConnects.slice(before),
+        ['sevyn net wifi connect "Jamaica"'],
+        "known network connects on stored credentials",
+      );
+    },
+  );
+
+  await checkAsync(
+    "wifi dropdown: picking an unsaved secured network opens the password dialog",
+    async () => {
+      await openWifiDropdown();
+      fireMenuPick("wifi-net:Jamaica_5GEXT");
+      await flush();
+      const after = lastPresent();
+      const texts = after.ops.filter((o) => o.type === "text").map((o) => o.text);
+      assert.ok(
+        texts.some((t) => t.includes("Join Jamaica_5GEXT")),
+        "password dialog opens, texts=" + JSON.stringify(texts),
+      );
+      assert.ok(
+        texts.some((t) => t.includes("Password")),
+        "password field present",
+      );
+      // The Connect button is disabled until a password is typed —
+      // tapping it now must not run a connect.
+      const before = wifiConnects.length;
+      const connectBtn = pressableAtText(after.ops, "Connect");
+      click(connectBtn);
+      await flush();
+      assert.equal(wifiConnects.length, before, "no connect with an empty password");
+      // Type the password (letters only — the KEY_FOR map) and
+      // connect; the dialog closes on success. The input is
+      // autoFocus, but the disabled-Connect tap above moved focus
+      // off it, so tap the field first to focus it.
+      const passwordField = pressableAtText(lastPresent().ops, "Password");
+      click(passwordField);
+      await flush();
+      type("passcode");
+      await flush();
+      click(pressableAtText(lastPresent().ops, "Connect"));
+      await flush();
+      assert.deepEqual(
+        wifiConnects.slice(before),
+        ['sevyn net wifi connect "Jamaica_5GEXT" "passcode"'],
+        "dialog connects with the typed password",
+      );
+      assert.ok(
+        !lastPresent()
+          .ops.filter((o) => o.type === "text")
+          .map((o) => o.text)
+          .some((t) => t.includes("Join Jamaica_5GEXT")),
+        "dialog closes after a successful connect",
+      );
+    },
+  );
+
+  await checkAsync(
+    "wifi dropdown: picking Settings launches Settings, the toggle turns wifi off",
+    async () => {
+      await openWifiDropdown();
+      fireMenuPick("wifi-settings");
+      await flush();
+      assert.ok(
+        Sevyn._logs.some((l) => l === "LAUNCH settings"),
+        "Settings launched",
+      );
+      Sevyn._handlers.appEvent("EVENT STOPPED settings signal 15");
+      await openWifiDropdown();
+      const before = wifiConnects.length;
+      fireMenuPick("wifi-toggle");
+      await flush();
+      assert.deepEqual(
+        wifiConnects.slice(before),
+        ["sevyn net wifi off"],
+        "toggle turns the radio off",
       );
     },
   );
