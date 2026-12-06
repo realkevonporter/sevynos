@@ -119,6 +119,22 @@ verify-code`, forked by the host with the code on a stdin pipe —
   manifests grant it). This is the ONLY way an app runs a command:
   there is no shell, no bash, no escape hatch — the Terminal app is a
   `sevyn` CLI prompt, nothing more.
+- `Sevyn.subscribeComms(onEvent)` — P4 Messages: the true host push
+  API. `onEvent` is called on the JS thread with one object per
+  timeline message event as it arrives:
+  `{roomId, eventId, type, sender, body, ts}`. Returns an unsubscribe
+  function; calling it stops delivery. The host holds commsd's socket
+  open on a reader thread (the `SUBSCRIBE` verb — see
+  `v2/comms/commsd.mjs`); the socket read never blocks the JS thread,
+  and events are queued and drained on the main loop like the exec
+  completions. Gated by `cli.exec` (the same trust boundary as
+  `sevyn comms` — no new permission). A subscribe that cannot reach
+  commsd throws, so the app falls back to its Refresh poll; a socket
+  that drops after a successful subscribe reconnects and
+  re-subscribes in the background, but events sent while disconnected
+  are missed — the app re-fetches with `MESSAGES` on its next
+  Refresh. There is no WAIT verb and no polling loop in this path:
+  the app is told, it never asks.
 - `Sevyn.audioPlay(path)` / `audioPause()` / `audioResume()` /
   `audioStop()` / `audioSeek(seconds)` / `audioVolume(volume)` /
   `audioMixerVolume(volume)` / `audioStatus()` / `audioScan(dir?)` — the RN audio module (port of
