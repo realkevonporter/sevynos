@@ -58,6 +58,10 @@ on:
       - "v2/image/make-data-disk.py"
       - ".github/workflows/v2-m-onboarding.yml"
 
+concurrency:
+  group: v2-m-onboarding-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   m-onboarding-check:
     runs-on: [self-hosted, sevynos-kvm]

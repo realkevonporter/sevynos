@@ -16,6 +16,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: v2-image-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   empty-image:
     runs-on: [self-hosted, sevynos-kvm]

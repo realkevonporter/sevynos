@@ -19,6 +19,10 @@ on:
       - "v2/**"
       - ".github/workflows/v2-m1.yml"
 
+concurrency:
+  group: v2-m1-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   m1-check:
     runs-on: [self-hosted, sevynos-kvm]
