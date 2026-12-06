@@ -3194,11 +3194,14 @@ function loadMusicAs(handler, permissions) {
 }
 
 // The Music transport is icon-only (mockup): the staged symbol
-// assets the transport taps use. Previous / Next are the dark
-// variants (light bar); Play / Pause are white (violet button).
+// assets the transport taps use. The checks run in dark mode
+// (musicFilesHandler stages no mode, so readThemeMode defaults
+// to dark), so Previous / Next render the white symbols/ glyphs;
+// glyph() is mode-aware and returns symbols-dark/ only in light
+// mode. Play / Pause are white (violet button) in both modes.
 const MUSIC_ICON_DIR = "/usr/share/sevyn/shell/icons";
-const MUSIC_PREV = MUSIC_ICON_DIR + "/symbols-dark/previous.png";
-const MUSIC_NEXT = MUSIC_ICON_DIR + "/symbols-dark/next.png";
+const MUSIC_PREV = MUSIC_ICON_DIR + "/symbols/previous.png";
+const MUSIC_NEXT = MUSIC_ICON_DIR + "/symbols/next.png";
 const MUSIC_PAUSE = MUSIC_ICON_DIR + "/symbols/pause.png";
 const MUSIC_PLAY = MUSIC_ICON_DIR + "/symbols/play.png";
 
