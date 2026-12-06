@@ -37,11 +37,16 @@
 // modes (the mockup's violet monogram; the manifest's accent list
 // names the AI button, not the sidebar).
 //
-// The ask runs through Sevyn.execAsync (never sync: a muse-ai call
-// can take 300 s, and a sync exec would freeze the whole shell),
-// and through the host's 300 s carve-out for `ai ask` / `ai session`
+// The ask runs through Sevyn.execStream (P9b — never sync: a muse-ai call
+// can take 300 s, and a sync exec would freeze the whole shell), and
+// through the host's 300 s carve-out for `ai ask` / `ai session`
 // / `ai chat` (sevyn-rn-host.cc — the 10 s default would SIGKILL
-// slow turns).
+// slow turns). execStream delivers the CLI's stdout chunks as they
+// arrive, so the daemon's PART lines render while the model is still
+// answering; the promise still resolves with the full output, and
+// the final TEXT there replaces the streamed text. A host without
+// execStream (an older image) falls back to execAsync — the turn
+// still works, it just renders when it finishes.
 
 import * as React from "react";
 import { View, Text, Pressable, ScrollView, TextInput } from "./host";
@@ -68,7 +73,15 @@ const MAX_MESSAGES = 100;
 
 type ChatMessage =
   | { role: "user"; text: string }
-  | { role: "ai"; text: string | null; receipt: string | null };
+  | {
+      role: "ai";
+      text: string | null;
+      receipt: string | null;
+      // True only while the turn is still streaming: the message is
+      // the live one, filled in by PART lines until the final TEXT
+      // replaces it.
+      streaming?: boolean;
+    };
 
 interface AiStatusSnapshot {
   "ai.god_mode"?: string;
@@ -82,6 +95,56 @@ async function runCli(cmd: string): Promise<{ code: number; out: string }> {
   if (nl < 0) return { code: -1, out: raw };
   const code = parseInt(raw.slice(0, nl), 10);
   return { code: Number.isNaN(code) ? -1 : code, out: raw.slice(nl + 1) };
+}
+
+// A chat turn, streamed: the CLI prints the daemon's PART lines as
+// they arrive, and Sevyn.execStream delivers each stdout chunk to
+// onPart while the turn is still running. The promise still resolves
+// with the same "<code>\n<output>" shape as execAsync — the PART
+// lines are stripped before the final parse, so the counts and the
+// TEXT still come from the final line alone. A host without
+// execStream (an older image) falls back to execAsync: the turn
+// still works, it just renders when it finishes.
+async function runChatTurn(
+  cmd: string,
+  onPart: (text: string) => void,
+): Promise<{ code: number; out: string }> {
+  if (typeof Sevyn.execStream !== "function") {
+    return runCli(cmd);
+  }
+  // Chunks are raw pipe reads, not lines: reassemble them here, and
+  // unescape each complete PART line the same way parseText does.
+  let pending = "";
+  let raw: string;
+  try {
+    raw = await Sevyn.execStream(cmd, (chunk: string) => {
+      pending += chunk;
+      let nl = pending.indexOf("\n");
+      while (nl >= 0) {
+        const line = pending.slice(0, nl);
+        pending = pending.slice(nl + 1);
+        if (line.startsWith("PART ")) {
+          const part = unescapeText(line.slice(5));
+          if (part !== "") onPart(part);
+        }
+        nl = pending.indexOf("\n");
+      }
+    });
+  } catch (_e) {
+    return { code: -1, out: "" };
+  }
+  const nl = raw.indexOf("\n");
+  if (nl < 0) return { code: -1, out: raw };
+  const code = parseInt(raw.slice(0, nl), 10);
+  // Strip the PART lines: the final counts + TEXT parse must see
+  // the final line only — a PART's prose could contain "allowed="
+  // or "text=" and steal the match.
+  const out = raw
+    .slice(nl + 1)
+    .split("\n")
+    .filter((l) => !l.startsWith("PART "))
+    .join("\n");
+  return { code: Number.isNaN(code) ? -1 : code, out };
 }
 
 function parseCounts(out: string): {
@@ -220,6 +283,16 @@ export function AiSidebar(props: {
   const width = fullScreen ? size.width : AI_SIDEBAR_WIDTH;
   const godMode = status["ai.god_mode"] === "on";
 
+  // "Thinking…" shows only until the first PART lands: once the
+  // streaming message has text, the text itself is the indicator.
+  const lastMsg = messages[messages.length - 1];
+  const showThinking =
+    busy &&
+    lastMsg !== undefined &&
+    lastMsg.role === "ai" &&
+    lastMsg.streaming === true &&
+    (lastMsg.text === null || lastMsg.text === "");
+
   // Keep the tail visible (Terminal's GF65 scroll fix: the timer
   // fires on the next host tick, after the state flush + present).
   const scrollToBottom = (): void => {
@@ -263,14 +336,45 @@ export function AiSidebar(props: {
         return;
       }
       if (chatId === null) setChatId(id);
-      void runCli("sevyn ai chat " + id + " " + text).then(({ code, out }) => {
+      // The AI message lands now, empty and streaming: the first
+      // PART fills it in, and "Thinking…" shows only until then.
+      // The turn's end replaces it with the final text + receipt.
+      const streamingMsg: ChatMessage = {
+        role: "ai",
+        text: "",
+        receipt: null,
+        streaming: true,
+      };
+      setMessages((prev) => [...prev, streamingMsg].slice(-MAX_MESSAGES));
+      scrollToBottom();
+      void runChatTurn("sevyn ai chat " + id + " " + text, (part) => {
+        setMessages((prev) => {
+          const next = [...prev];
+          const last = next[next.length - 1];
+          if (!last || last.role !== "ai" || !last.streaming) return prev;
+          next[next.length - 1] = {
+            ...last,
+            text: (last.text ?? "") + part,
+          };
+          return next.slice(-MAX_MESSAGES);
+        });
+        scrollToBottom();
+      }).then(({ code, out }) => {
         const r = aiTurnFor(code, out);
         const aiMsg: ChatMessage = {
           role: "ai",
           text: r.text,
           receipt: r.receipt,
         };
-        setMessages((prev) => [...prev, aiMsg].slice(-MAX_MESSAGES));
+        setMessages((prev) => {
+          const next = [...prev];
+          const last = next[next.length - 1];
+          if (last && last.role === "ai" && last.streaming) {
+            next[next.length - 1] = aiMsg;
+            return next.slice(-MAX_MESSAGES);
+          }
+          return [...prev, aiMsg].slice(-MAX_MESSAGES);
+        });
         // Harness marker, mirroring Terminal's TERMINAL ai-ask line.
         if (code === 0) {
           Sevyn.log(
@@ -528,7 +632,7 @@ export function AiSidebar(props: {
             ),
           )
         )}
-        {busy ? (
+        {showThinking ? (
           <Text style={{ fontSize: tokens.type.body.size, color: C.textMuted }}>
             Thinking…
           </Text>

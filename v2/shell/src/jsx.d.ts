@@ -117,6 +117,13 @@ declare global {
     // for the hourly time resync (#134 follow-up) so an NTP round
     // trip never blocks the shell's JS thread.
     execAsync(cmdline: string): Promise<string>;
+    // Same run off the JS thread, with live output (P9b): onChunk is
+    // called with each stdout chunk as it arrives (raw pipe reads,
+    // not lines — the caller reassembles them), and the promise still
+    // resolves with the same "<exit-code>\n<output>" shape when the
+    // CLI exits. The AI sidebar uses it for chat turns so the
+    // model's tokens render as they arrive.
+    execStream(cmdline: string, onChunk: (chunk: string) => void): Promise<string>;
     // RN audio module (port of PR #129): async audiod calls. Each
     // returns a Promise of ONE JSON line — the daemon's reply, or a
     // synthesized {ok:false, code, error} line. The JS adapter

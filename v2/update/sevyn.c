@@ -6005,6 +6005,32 @@ static int cmd_ai(int argc, char **argv)
      * counts. ASK/SESSION replies stay short, but they share this
      * buffer. */
     char line[16384];
+    /* P9b: a CHAT turn streams — the daemon writes PART lines while
+     * the model is still answering, then the final OK line. Print
+     * each PART the moment it arrives (flushed, so a streaming host
+     * exec delivers it) and keep reading until the final line; the
+     * exit code still follows the final line. Every other verb
+     * (including CHAT NEW / END) gets exactly one reply line. */
+    int is_chat_turn = strcmp(verb, "chat") == 0 &&
+                       strcmp(argv[3], "new") != 0 &&
+                       strcmp(argv[3], "end") != 0;
+    if (is_chat_turn) {
+        for (;;) {
+            int n = read_line(fd, line, sizeof(line));
+            if (n <= 0) {
+                close(fd);
+                fprintf(stderr, "error: no reply from the AI daemon\n");
+                return 1;
+            }
+            if (strncmp(line, "PART ", 5) == 0) {
+                printf("%s\n", line);
+                fflush(stdout);
+                continue;
+            }
+            close(fd);
+            return print_reply(line);
+        }
+    }
     int n = read_line(fd, line, sizeof(line));
     close(fd);
     if (n <= 0) {

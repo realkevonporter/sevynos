@@ -214,6 +214,15 @@ def resp_text(content):
                      "finish_reason": "stop"}]}}
 
 
+def resp_sse(chunks, delay=0.05):
+    """A streamed reply (P9b): chunks is a list of delta dicts, e.g.
+    [{"content": "Hello "}, ...] — one SSE data: event per chunk,
+    then data: [DONE]. The fake API answers with
+    text/event-stream and no Content-Length, so the backend reads
+    until the connection closes, like a real SSE stream."""
+    return {"sse": chunks, "delay": delay}
+
+
 def resp_tool_calls(calls):
     """calls: [(id, name, args_dict)] -> one Chat Completions reply."""
     return {"status": 200, "body": {
@@ -252,6 +261,26 @@ class FakeMuseAPI:
                 if "sleep" in resp:
                     time.sleep(resp["sleep"])
                 status = resp.get("status", 200)
+                if "sse" in resp:
+                    # P9b: a streamed reply — one data: event per
+                    # chunk, dribbled out so the backend must read
+                    # incrementally, then [DONE]. No Content-Length:
+                    # the connection close ends the stream.
+                    self.send_response(status)
+                    self.send_header("Content-Type",
+                                     "text/event-stream")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.end_headers()
+                    for chunk in resp["sse"]:
+                        ev = {"choices": [{"delta": chunk,
+                                           "finish_reason": None}]}
+                        self.wfile.write(
+                            ("data: " + json.dumps(ev) + "\n\n").encode())
+                        self.wfile.flush()
+                        time.sleep(resp.get("delay", 0.05))
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                    return
                 payload = resp.get("body", {})
                 data = (payload if isinstance(payload, str)
                         else json.dumps(payload)).encode()
@@ -1779,6 +1808,83 @@ def main():
         c.send(f"CHAT END {chat_id}")
         check("CHAT END ok (muse-ai)",
               c.readline() == f"OK chat ended {chat_id}")
+
+        # 15u2. Streaming (P9b): the fake API answers with SSE, and
+        #      the daemon forwards the backend's PART lines to the
+        #      socket client as they arrive, before the final OK line
+        #      carrying the whole TEXT.
+        c.send("SELECT muse-ai")
+        check("SELECT muse-ai ok (stream)",
+              c.readline() == "OK selected muse-ai")
+        fake_api.set_scenario([
+            resp_sse([{"content": "Hello "},
+                      {"content": "streamed"},
+                      {"content": " world."}]),
+        ])
+        c.send("CHAT NEW")
+        chat_id = c.readline().split("chat=")[1].strip()
+        c.send(f"CHAT {chat_id} say hello")
+        parts = []
+        final = None
+        for _ in range(16):
+            line = c.readline()
+            if line.startswith("PART "):
+                parts.append(line)
+            else:
+                final = line
+                break
+        check("CHAT turn (SSE) -> PART lines stream first",
+              parts == ["PART Hello ", "PART streamed", "PART  world."],
+              str(parts))
+        check("CHAT turn (SSE) -> final OK carries the whole TEXT",
+              final == "OK backend=muse-ai allowed=0 denied=0 failed=0 "
+                       "text=Hello streamed world.",
+              str(final))
+        check("the streamed turn asked for stream:true",
+              fake_api.requests[0].get("stream") is True,
+              json.dumps(fake_api.requests[0]))
+        c.send(f"CHAT END {chat_id}")
+        check("CHAT END ok (stream)",
+              c.readline() == f"OK chat ended {chat_id}")
+
+        # 15u3. CLI streaming (P9b): `sevyn ai chat <id> <msg>`
+        #      prints the PART lines as they arrive, then the final
+        #      line (the "OK " prefix stripped, as usual).
+        c.send("SELECT muse-ai")
+        check("SELECT muse-ai ok (cli stream)",
+              c.readline() == "OK selected muse-ai")
+        fake_api.set_scenario([
+            resp_sse([{"content": "Hello "},
+                      {"content": "CLI."}]),
+        ])
+        cli_new = subprocess.run(
+            [str(sevyn_bin), "ai", "chat", "new"],
+            capture_output=True, text=True, env=cli_env, timeout=10)
+        check("sevyn ai chat new runs (cli stream)",
+              cli_new.returncode == 0 and "chat=chat-" in cli_new.stdout,
+              cli_new.stdout)
+        chat_id = cli_new.stdout.split("chat=")[1].split()[0]
+        cli_turn = subprocess.run(
+            [str(sevyn_bin), "ai", "chat", chat_id, "say", "hello"],
+            capture_output=True, text=True, env=cli_env, timeout=30)
+        turn_lines = cli_turn.stdout.splitlines()
+        check("sevyn ai chat turn streams PART lines first",
+              turn_lines[:2] == ["PART Hello ", "PART CLI."],
+              cli_turn.stdout)
+        check("sevyn ai chat turn ends with the final TEXT",
+              len(turn_lines) == 3 and
+              turn_lines[2] == "backend=muse-ai allowed=0 denied=0 "
+                               "failed=0 text=Hello CLI.",
+              cli_turn.stdout)
+        check("sevyn ai chat turn exits 0 (cli stream)",
+              cli_turn.returncode == 0, str(cli_turn.returncode))
+        cli_end = subprocess.run(
+            [str(sevyn_bin), "ai", "chat", "end", chat_id],
+            capture_output=True, text=True, env=cli_env, timeout=10)
+        check("sevyn ai chat end <id> runs (cli stream)",
+              cli_end.returncode == 0 and
+              f"chat ended {chat_id}" in cli_end.stdout,
+              cli_end.stdout)
 
         # 15v. CLI + control serial: `sevyn ai chat ...` speaks the
         #      same verbs, and CHAT NEW on the control serial logs

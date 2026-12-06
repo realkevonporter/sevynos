@@ -217,10 +217,15 @@ std::string menuEventField(const std::string& line, const char* key) {
 // "my pass"`). Unquoted input tokenizes exactly as before. Returns
 // "<exit-code>\n<output>" (output capped at 64 KiB). Logs EXEC
 // <cmdline> -> <code> to serial, which is what the M4 harness
-// asserts on.
+// asserts on. P9b: runSevynStreaming is the same run with live
+// output — each stdout read is handed to onChunk as it arrives, so
+// execStream can deliver tokens while the CLI is still running;
+// runSevyn is the accumulate-only wrapper, unchanged.
 constexpr const char* kSevynCli = "/usr/local/bin/sevyn";
 
-std::string runSevyn(const std::string& cmdline) {
+std::string runSevynStreaming(
+    const std::string& cmdline,
+    std::function<void(const std::string&)> onChunk) {
   std::vector<std::string> tokens;
   {
     std::string cur;
@@ -359,6 +364,11 @@ std::string runSevyn(const std::string& cmdline) {
     if (r == 0)
       break;
     out.append(buf, (size_t)r);
+    // P9b: live output — hand each read to the caller as it arrives
+    // (a raw pipe read, not a line). NULL keeps the old accumulate-
+    // only behaviour.
+    if (onChunk)
+      onChunk(std::string(buf, (size_t)r));
   }
   if (timedOut)
     kill(pid, SIGKILL);
@@ -374,6 +384,11 @@ std::string runSevyn(const std::string& cmdline) {
   }
   logLine("EXEC %s -> %d", cmdline.c_str(), code);
   return std::to_string(code) + "\n" + out;
+}
+
+// The one-shot run: the same CLI run with no live output.
+std::string runSevyn(const std::string& cmdline) {
+  return runSevynStreaming(cmdline, nullptr);
 }
 
 // --- Lock verification (P3): `sevyn lock verify-code` --------------------
@@ -487,8 +502,17 @@ constexpr int kLockDelaysSec[] = {1, 5, 15, 60, 300};
 // captures the RnHost — a detached thread must not dangle `this` if
 // the host exits while a command is still running.
 struct ExecCompletion {
-  jsi::Function resolve;
-  std::string result;
+  // P9b: one FIFO queue carries both event kinds, in order. A
+  // resolve event calls fn (the Promise resolve) with the final
+  // "<exit-code>\n<output>"; a chunk event calls fn (the
+  // execStream onChunk) with one stdout read. The worker pushes
+  // chunks in read order and the resolve last, so a chunk can never
+  // land after the resolve. The jsi::Function handles are only ever
+  // called on the JS thread, never on the worker — the worker only
+  // moves them into the queue.
+  jsi::Function fn;
+  std::string data;
+  bool isChunk = false;
 };
 std::mutex g_execMutex;
 std::queue<ExecCompletion> g_execCompletions;
@@ -1658,6 +1682,71 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
                    std::lock_guard<std::mutex> lk(g_execMutex);
                    g_execCompletions.push(
                        ExecCompletion{std::move(resolve), std::move(result)});
+                 }).detach();
+                 return jsi::Value::undefined();
+               });
+           // Construct (not call): Promise(...) without `new` throws
+           // "Promises must be constructed via new" in Hermes.
+           jsi::Value executorValue(std::move(executor));
+           return promiseCtor.callAsConstructor(rt, {std::move(executorValue)});
+         });
+  // Sevyn.execStream(cmdline, onChunk): execAsync with live output
+  // (P9b). The worker runs runSevynStreaming and pushes each stdout
+  // read to the completion queue as a chunk event, so the JS thread
+  // calls onChunk(chunk) while the CLI is still running; the promise
+  // still resolves with the same "<exit-code>\n<output>" shape when
+  // the CLI exits. Chunks are raw pipe reads (up to 4 KiB), not
+  // lines — the caller reassembles lines. Same permission gate and
+  // same timeouts as execAsync (runSevynStreaming shares runSevyn's
+  // carve-outs, including 300 s for `ai chat`); a missing onChunk
+  // rejects like a missing cmdline. The shell's AI sidebar uses it
+  // for chat turns so tokens render as they arrive; anything
+  // without a streaming need keeps execAsync.
+  hostFn("execStream", 2,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+                size_t count) {
+           auto promiseCtor =
+               rt.global().getPropertyAsFunction(rt, "Promise");
+           if (!hasPermission("cli.exec")) {
+             auto rejectFn = promiseCtor.getPropertyAsFunction(rt, "reject");
+             return rejectFn.call(
+                 rt, jsi::String::createFromUtf8(
+                         rt, "ERR permission denied: cli.exec"));
+           }
+           if (count < 2 || !args[1].isObject()) {
+             auto rejectFn = promiseCtor.getPropertyAsFunction(rt, "reject");
+             return rejectFn.call(
+                 rt, jsi::String::createFromUtf8(
+                         rt, "ERR usage: execStream(cmdline, onChunk)"));
+           }
+           std::string cmdline = jsString(rt, args[0]);
+           jsi::Function onChunk = args[1].asObject(rt).asFunction(rt);
+           auto executor = jsi::Function::createFromHostFunction(
+               rt, jsi::PropNameID::forAscii(rt, "sevynExecStreamExecutor"),
+               2,
+               [cmdline, onChunk = std::move(onChunk)](
+                   jsi::Runtime& rt2, const jsi::Value&,
+                   const jsi::Value* eargs, size_t ecount) mutable {
+                 if (ecount < 1)
+                   return jsi::Value::undefined();
+                 jsi::Function resolve =
+                     eargs[0].asObject(rt2).asFunction(rt2);
+                 // Detached worker: runSevynStreaming blocks up to
+                 // 300 s for an AI turn. It never touches the
+                 // runtime, and the completion queue is file-static,
+                 // so nothing here can dangle. Chunks push in read
+                 // order and the resolve pushes last.
+                 std::thread([cmdline, resolve = std::move(resolve),
+                              onChunk = std::move(onChunk)]() mutable {
+                   std::string result = runSevynStreaming(
+                       cmdline, [&onChunk](const std::string& chunk) {
+                         std::lock_guard<std::mutex> lk(g_execMutex);
+                         g_execCompletions.push(ExecCompletion{
+                             onChunk, chunk, true});
+                       });
+                   std::lock_guard<std::mutex> lk(g_execMutex);
+                   g_execCompletions.push(ExecCompletion{
+                       std::move(resolve), std::move(result), false});
                  }).detach();
                  return jsi::Value::undefined();
                });
@@ -2886,10 +2975,11 @@ void RnHost::drainExecCompletions(jsi::Runtime& rt) {
     ExecCompletion c = std::move(done.front());
     done.pop();
     try {
-      c.resolve.call(rt, jsi::String::createFromUtf8(rt, c.result));
+      c.fn.call(rt, jsi::String::createFromUtf8(rt, c.data));
       rt.drainMicrotasks();
     } catch (const jsi::JSError& e) {
-      logLine("HOST execAsync resolve failed: %s", e.getMessage().c_str());
+      logLine("HOST execAsync %s failed: %s",
+              c.isChunk ? "chunk" : "resolve", e.getMessage().c_str());
     }
   }
 }
