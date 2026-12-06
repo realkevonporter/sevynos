@@ -21,7 +21,7 @@
 //      there is no per-second tick — so two idle screendumps cannot
 //      prove liveness; the launch repaint is the proof.
 //   3. Memory: steady-state RSS of sevyn-compositor with Shell +
-//      Terminal up and idle, <= 200 MB (from the GENESIS RSS console
+//      Terminal up and idle, <= 300 MB (from the GENESIS RSS console
 //      line — see the builder contract below).
 //   4. Pointer/keyboard routing: the pointer focus token follows
 //      the pointer between the Shell and the Terminal window
@@ -187,9 +187,13 @@ const ACCEL = process.env.SEVYN_V2_ACCEL || "tcg";
 // ACCEPTANCE.md). A missed budget FAILS the check — a stage that
 // misses a budget does not ship until the budget is met or Kevon
 // explicitly re-scopes it.
+//   RSS re-scoped 2026-12-05 by Kevon's decision ("raise the budget
+//   to fit the actual usage"): 200 -> 300 MB. Observed RSS on the
+//   round-5 run: steady-state ~218-250 MB, peak ~261 MB, so the
+//   200 MB budget was genuinely over budget, not a harness artifact.
 const SOCKET_UP_BUDGET_MS = 2000;
 const FIRST_FRAME_BUDGET_MS = 3000;
-const RSS_BUDGET_MB = 200;
+const RSS_BUDGET_MB = 300;
 
 // Shell / Terminal colours (as m13-check; the same shell + apps).
 // Top bar glass (polish surface (c)): the bar is the dock's glass
