@@ -587,8 +587,9 @@ export function Shell(): React.ReactElement {
     const saved = parseWifiSaved(savedRaw);
     const status = parseWifiStatus(statusRaw);
     // The saved marks go on the networks the pick handler reads —
-    // a saved secured network connects on its stored credentials,
-    // an unsaved one opens the password dialog.
+    // a saved secured network tries its stored credentials and
+    // opens the password dialog if that fails, an unsaved one
+    // opens the password dialog.
     const marked = networks.map((n) => ({
       ...n,
       saved: saved.indexOf(n.ssid) >= 0,
@@ -607,9 +608,10 @@ export function Shell(): React.ReactElement {
 
   // A WiFi menu pick: toggle, disconnect, a network row, Settings.
   // A secured network with no stored password opens the password
-  // dialog instead of connecting; a known network reconnects on
-  // its stored credentials (the CLI's stored-password path).
-  function handleWifiPick(item: string): void {
+  // dialog instead of connecting; a known network tries its stored
+  // credentials first (the CLI's stored-password path) and opens
+  // the dialog if that fails, so a wrong/stale PSK can be re-typed.
+  async function handleWifiPick(item: string): Promise<void> {
     if (item === WIFI_TOGGLE_ITEM) {
       const on = wifiMenuData.current.radioOn;
       void Sevyn.execAsync("sevyn net wifi " + (on ? "off" : "on"));
@@ -631,16 +633,28 @@ export function Shell(): React.ReactElement {
         setWifiPasswordSsid(ssid);
         return;
       }
+      if (net && net.secured) {
+        // Saved secured network: try the stored password first. If
+        // that fails (wrong/stale PSK), open the password dialog
+        // so the password can be re-typed — a saved network used
+        // to fail forever with no way to re-enter it. The dialog
+        // shows the failure message.
+        const ok = await connectWifiFromMenu(ssid, "");
+        if (!ok) setWifiPasswordSsid(ssid);
+        return;
+      }
       void connectWifiFromMenu(ssid, "");
     }
   }
 
   // Connect from the dropdown / password dialog. The password is
   // only sent when the user typed one; a known network connects
-  // with no argument (stored credentials). Failures show the CLI's
-  // specific error (first line) in the dialog.
-  async function connectWifiFromMenu(ssid: string, password: string): Promise<void> {
-    if (wifiConnecting) return;
+  // with no argument (stored credentials). Returns whether the
+  // connect succeeded, so the pick handler can open the password
+  // dialog when a stored-credential connect fails. Failures show
+  // the CLI's specific error (first line) in the dialog.
+  async function connectWifiFromMenu(ssid: string, password: string): Promise<boolean> {
+    if (wifiConnecting) return true;
     setWifiConnecting(true);
     setWifiMessage("");
     const cmd = "sevyn net wifi connect " + q(ssid) + (password ? " " + q(password) : "");
@@ -648,11 +662,12 @@ export function Shell(): React.ReactElement {
     setWifiConnecting(false);
     if (code !== 0) {
       setWifiMessage(out.trim().split("\n")[0] || "Could not connect.");
-      return;
+      return false;
     }
     setWifiPasswordSsid("");
     setWifiMessage("");
     Sevyn.log("WIFI connected " + ssid);
+    return true;
   }
 
   return (

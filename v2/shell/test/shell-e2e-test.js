@@ -66,6 +66,9 @@ const volumeSets = [];
 // WiFi dropdown: the connect/disconnect/toggle commands the shell
 // ran (recorded by the canned wifi answers above).
 const wifiConnects = [];
+// When set, the next `sevyn net wifi connect` fails (a wrong/stale
+// stored PSK) so the stored-credential failure path can be tested.
+let wifiConnectFailNext = false;
 Sevyn._execHandler = (cmd) => {
   if (cmd === "sevyn settings get wallpaperStyle") return "0\nwallpaperStyle=default\n";
   if (cmd === "sevyn settings get wallpaperColor") return "0\nwallpaperColor=#090b11\n";
@@ -95,6 +98,10 @@ Sevyn._execHandler = (cmd) => {
     return "0\nstate: COMPLETED\nssid: Jamaica\naddress: 192.168.1.50\n";
   if (cmd.startsWith("sevyn net wifi connect ")) {
     wifiConnects.push(cmd);
+    if (wifiConnectFailNext) {
+      wifiConnectFailNext = false;
+      return "1\nerror: association timed out (Jamaica)\n";
+    }
     return "0\nconnected\n";
   }
   if (cmd === "sevyn net wifi disconnect") {
@@ -2298,6 +2305,33 @@ check("status push re-renders the tray", () => {
         ['sevyn net wifi connect "Jamaica"'],
         "known network connects on stored credentials",
       );
+    },
+  );
+
+  await checkAsync(
+    "wifi dropdown: a known network whose stored password fails opens the password dialog",
+    async () => {
+      await openWifiDropdown();
+      const preTexts = lastPresent()
+        .ops.filter((o) => o.type === "text")
+        .map((o) => o.text);
+      wifiConnectFailNext = true;
+      fireMenuPick("wifi-net:Jamaica");
+      await flush();
+      const after = lastPresent();
+      const texts = after.ops.filter((o) => o.type === "text").map((o) => o.text);
+      assert.ok(
+        texts.some((t) => t.includes("Join Jamaica")),
+        "password dialog opens after a failed stored connect, texts=" +
+          JSON.stringify(texts),
+      );
+      assert.ok(
+        texts.some((t) => t.includes("association timed out")),
+        "the failure message is shown in the dialog",
+      );
+      // Dismiss the dialog so the next check starts clean.
+      click(pressableAtText(after.ops, "Cancel"));
+      await flush();
     },
   );
 

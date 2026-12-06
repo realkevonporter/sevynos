@@ -9870,7 +9870,17 @@ static int cmd_net_wifi_connect(int argc, char **argv)
     int secured = strcmp(akm, "wpa2") == 0 ||
                   strcmp(akm, "wpa3") == 0 ||
                   strcmp(akm, "transitional") == 0 ||
-                  strcmp(akm, "wep") == 0;
+                  strcmp(akm, "wep") == 0 ||
+                  /* "unknown" counts as secured: the scan missed the
+                   * SSID, so the AKM is unproven. A password-less
+                   * connect must be refused unless the AKM is
+                   * positively "open" — otherwise a scan miss on a
+                   * secured SSID reopens the open-entry trap (the
+                   * connect saves an OPEN entry for it). The cost
+                   * is a hidden open network can no longer connect
+                   * password-less; hidden open networks are rare,
+                   * and the trap is the worse failure. */
+                  strcmp(akm, "unknown") == 0;
     if (strcmp(akm, "wep") == 0) {
         fprintf(stderr, "error: WEP networks are not supported (%s)\n", ssid);
         return 1;
@@ -9924,8 +9934,9 @@ static int cmd_net_wifi_connect(int argc, char **argv)
      * connect) used to make the supplicant ignore the PSK and do an
      * open association the WPA2 AP rejects. The value follows the
      * AP's AKM: WPA-PSK for WPA2, SAE for WPA3-only, WPA-PSK SAE for
-     * transitional, NONE only for a genuinely open network (or an
-     * unknown one with no password — a hidden open network). */
+     * transitional, NONE only for a genuinely open network — an
+     * unknown AKM with no password is refused above, so it never
+     * reaches this selection. */
     const char *key_mgmt;
     if (psk || stored_psk) {
         if (strcmp(akm, "wpa3") == 0)
