@@ -383,6 +383,31 @@ async function waitForSettledCommit(
   return last;
 }
 
+// A window's frame band, once it is actually on screen. A freshly
+// launched app creates its surface before it commits its first
+// frame, so a single screenshot right after LAUNCH can miss the
+// band entirely — the Calculator's band was absent at +1.0s after
+// LAUNCH and present by +2.2s (round 3: the minimize test shot at
+// +1.0s found no band, and the whole frame section cascaded from
+// that miss). Poll screenshots until the band appears instead of
+// failing on the first empty shot. Returns {band, frame} (the band
+// and the screenshot it was found in) or null on timeout.
+async function waitForWindowHeader(
+  b,
+  rgb,
+  timeoutMs = 30000,
+  shotName = "genesis-shot-wait-band.ppm",
+) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const frame = await shot(b.qmp, join(OUT, shotName));
+    const band = findWindowHeader(frame, ...rgb);
+    if (band) return { band, frame };
+    await sleep(500);
+  }
+  return null;
+}
+
 // First SEVYN marker line matching `pattern` at or after line
 // `sinceLines`, or null. Unlike waitForLog this scans the log as it
 // already stands (for markers that must already be present).
@@ -451,6 +476,44 @@ function countColor(img, r, g, b, tol = 10, box = null) {
     }
   }
   return n;
+}
+
+// Bounding box + count of the pixels matching (r,g,b) within `tol`
+// inside `box` (or the whole image). Returns null when no pixel
+// matches. The drag checks use it to size a document tile / desktop
+// icon ({x, y, w, h}) and to count the white pixels in a list column
+// before and after a drag ({n}). It was called by the drag section
+// but never defined, so the check crashed with a ReferenceError
+// once it reached the drag tests — define it here, beside countColor.
+function colorBox(img, r, g, b, tol = 10, box = null) {
+  const { width: W, height: H, pixels } = img;
+  const x0 = box?.x0 ?? 0;
+  const y0 = box?.y0 ?? 0;
+  const x1 = box?.x1 ?? W;
+  const y1 = box?.y1 ?? H;
+  let n = 0;
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -1;
+  let maxY = -1;
+  for (let y = y0; y < y1; y++) {
+    for (let x = x0; x < x1; x++) {
+      const i = (y * W + x) * 3;
+      if (
+        Math.abs(pixels[i] - r) <= tol &&
+        Math.abs(pixels[i + 1] - g) <= tol &&
+        Math.abs(pixels[i + 2] - b) <= tol
+      ) {
+        n++;
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+  if (n === 0) return null;
+  return { x: minX, y: minY, w: maxX - minX + 1, h: maxY - minY + 1, n };
 }
 
 // The traffic-light button triple on a frame title-bar row: three
@@ -3012,8 +3075,16 @@ async function main() {
     let minOk = false;
     let minDetail = "";
     if (calcSurface !== null) {
-      const calcFrame = await shot(b.qmp, join(OUT, "genesis-shot-frame-min-before.ppm"));
-      const calcBand = findWindowHeader(calcFrame, ...CALC_RGB);
+      // The Calculator creates its surface before it commits its
+      // first frame, so the band is not on screen the instant LAUNCH
+      // returns — wait for it instead of failing on the first shot.
+      const waited = await waitForWindowHeader(
+        b,
+        CALC_RGB,
+        30000,
+        "genesis-shot-frame-min-before.ppm",
+      );
+      const calcBand = waited?.band ?? null;
       if (calcBand) {
         const pt = frameButtonPoint(calcBand, "minimize", W);
         const beforeMin = logLines(b.logPath).length;
