@@ -3,7 +3,9 @@
 // the host evaluates in Hermes. hermesc then compiles it to shell.hbc.
 // The lock client (P3) builds the same way from src/lock-main.tsx
 // (the minimal LockMinimal bundle) into lock.hbc — same esbuild
-// settings, same Hermes-safe rewrite, same hermesc step.
+// settings, same Hermes-safe rewrite, same hermesc step. The AI
+// overlay client (P9a) builds the same way from
+// src/ai-overlay-main.tsx (the AiOverlay bundle) into ai-overlay.hbc.
 //
 // Usage: node build-shell.mjs [--hermesc <path>] [--out <dir>]
 //   --hermesc: path to hermesc (from the Hermes build in build-deps.sh).
@@ -28,10 +30,12 @@ const hermesc = getArg("--hermesc", "");
 
 mkdirSync(outDir, { recursive: true });
 
-// One entry: the shell (src/main.tsx -> shell.js/shell.hbc) and the
-// lock client (src/lock-main.tsx -> lock.js/lock.hbc). Both share the
-// renderer + React, so both need the single-React alias and the
-// Hermes-safe __copyProps rewrite below.
+// One entry: the shell (src/main.tsx -> shell.js/shell.hbc), the
+// lock client (src/lock-main.tsx -> lock.js/lock.hbc), and the AI
+// overlay client (src/ai-overlay-main.tsx -> ai-overlay.js /
+// ai-overlay.hbc). All three share the renderer + React, so all
+// need the single-React alias and the Hermes-safe __copyProps
+// rewrite below.
 async function buildEntry(entry, name) {
   const jsOut = join(outDir, name + ".js");
   await build({
@@ -108,3 +112,4 @@ async function buildEntry(entry, name) {
 
 await buildEntry("src/main.tsx", "shell");
 await buildEntry("src/lock-main.tsx", "lock");
+await buildEntry("src/ai-overlay-main.tsx", "ai-overlay");

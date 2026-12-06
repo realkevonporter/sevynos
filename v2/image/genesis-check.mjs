@@ -1984,9 +1984,12 @@ async function main() {
   };
   // The AI-button click opened the sidebar, and the pointer is
   // still over it — but the button hid, so the point is now over
-  // the sidebar's input row. Do not move or click again: keyboard
-  // focus is already the layer (the button press moved it), so
-  // type in place and read where the key lands.
+  // the sidebar's Send button. Do not move or click again:
+  // keyboard focus is already the Shell layer (the button press
+  // moved it there — the sidebar is a separate process since P9a,
+  // so its input takes keys only after a click focuses the overlay
+  // layer, which the overlay block below does), so type in place
+  // and read where the key lands.
   const keyAtFocus = async (qcode) => {
     const before = logLines(b.logPath).length;
     await key(qcode);
@@ -2004,10 +2007,80 @@ async function main() {
     shellKey === "(none)",
     `key focus=${shellKey}, expected (none) — layer focus has no registry id`,
   );
+  // P9a: the sidebar floats ABOVE the Terminal. The overlap point
+  // is inside both the Terminal rect and the sidebar rect — and on
+  // the sidebar's input well, the only interactive element that
+  // overlaps the Terminal (the header buttons sit past the
+  // Terminal's right edge, and the message area is not in the
+  // overlay's input region — Pressables + TextInputs only, the
+  // shell's #179 rule). The well spans the sidebar width minus
+  // the Send button, y H-56..H-16 (40px well + 16px bottom
+  // padding); the point sits 24px inside the Terminal's right
+  // edge and 8px above its bottom edge. If the Terminal does not
+  // reach the well, the overlay assertions cannot run — fail
+  // loudly instead of passing vacuously. The surface point is the
+  // bare message area (no messages have been sent), whose dark
+  // surface (31,41,55) reads against the Terminal body (17,24,39)
+  // — the well itself shares the Terminal's colour, so it cannot
+  // prove the paint order. The click moves keyboard focus to the
+  // overlay layer (the AI-button press left it on the Shell layer
+  // — the sidebar is a separate process now, so its input takes
+  // keys only after a click focuses the layer); the key then lands
+  // in the sidebar's input, not the Terminal.
+  const overlapPt = {
+    x: Math.min(W - 180, termRect.right - 24),
+    y: Math.min(H - 36, termRect.bottom - 8),
+  };
+  const surfacePt = { x: overlapPt.x, y: Math.floor(H / 2) };
+  check(
+    "overlay: Terminal overlaps the sidebar strip (fixture)",
+    termRect.right > W - 360 + 40 && termRect.bottom > H - 56,
+    `Terminal rect right=${termRect.right} bottom=${termRect.bottom}, sidebar strip starts x=${W - 360}, well ends y=${H - 16}`,
+  );
+  const overlapFocus = await focusAfterMove(overlapPt);
+  check(
+    "overlay: pointer over the sidebar well focuses the overlay layer (not the Terminal)",
+    overlapFocus === "layer=sevyn-ai-overlay",
+    overlapFocus === null ? "no POINTER FOCUS" : `surface=${overlapFocus}`,
+  );
+  // Capture the line count before this click: its press is the
+  // real keyboard-focus change (Shell layer -> overlay layer), and
+  // the focus assertion below reads the marker it fired.
+  const overlayBefore = logLines(b.logPath).length;
+  const overlapClick = await clickReaches(overlapPt);
+  check(
+    "overlay: click on the sidebar well reaches the overlay layer",
+    overlapClick === overlapFocus,
+    `button surface=${overlapClick}, expected ${overlapFocus}`,
+  );
+  const overlayKeyFocusLine = findLog(
+    b.logPath,
+    /SEVYN FOCUS KEYBOARD surface=layer=sevyn-ai-overlay/,
+    overlayBefore,
+  );
+  check(
+    "focus: clicking the sidebar well moves keyboard focus to the overlay layer",
+    !!overlayKeyFocusLine,
+    overlayKeyFocusLine ? "" : "no FOCUS KEYBOARD surface=layer=sevyn-ai-overlay",
+  );
+  const overlayKey = await keyAtFocus("c");
+  check(
+    "overlay: key 'c' in the sidebar input reaches the overlay layer (not the Terminal)",
+    overlayKey === "(none)",
+    `key focus=${overlayKey}, expected (none) — layer focus has no registry id`,
+  );
+  {
+    const overlayFrame = await shot(b.qmp, join(OUT, "genesis-shot-overlay.ppm"));
+    check(
+      "overlay: sidebar surface paints above the Terminal",
+      pixelMatches(overlayFrame, surfacePt.x, surfacePt.y, 31, 41, 55, TERM_MATCH_TOL),
+      `no (31,41,55) pixel at (${surfacePt.x}, ${surfacePt.y}) — the Terminal may paint over the sidebar`,
+    );
+  }
   // Close the sidebar to restore the desktop: its Close button is
   // the right-most item in the 48px header (right padding 12),
   // vertically centred — x W-28, y 72. The click is a press on
-  // the shell surface, so keyboard focus stays on the layer.
+  // the overlay surface, so keyboard focus stays on the layer.
   // Verify by the AI button's violet coming back at shellPt.
   {
     const closePt = { x: W - 28, y: 72 };

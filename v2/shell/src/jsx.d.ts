@@ -212,6 +212,19 @@ declare global {
     unlock(): boolean;
     // True for `sevyn-rn-host --lock`, false for the shell/apps.
     isLock: boolean;
+    // Status publish (P9a): SET one statusd key (fire-and-forget —
+    // statusd broadcasts the new value to every subscriber,
+    // including this process). The shell opens the AI overlay with
+    // setStatus("ai.overlay", "open") and the overlay closes itself
+    // with setStatus("ai.overlay", "closed"). False when statusd
+    // cannot be reached.
+    setStatus(key: string, value: string): boolean;
+    // Overlay (P9a, `sevyn-rn-host --overlay` only): show/hide the
+    // AI overlay surface (hiding detaches its buffer) and resize it
+    // between the 360px sidebar strip and the whole output (the
+    // sidebar's Full screen toggle). False outside overlay mode.
+    setOverlayVisible(visible: boolean): boolean;
+    setOverlayFullscreen(fullscreen: boolean): boolean;
     log(msg: string): void;
   };
 }

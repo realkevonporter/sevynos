@@ -29,6 +29,14 @@ class StatusClient {
   void start();
   void stop();
 
+  // Publish one statusd key (SET <key> <value> on
+  // /run/sevyn-status.sock, fire-and-forget — statusd sends no reply,
+  // it broadcasts the new value). The same line sevyn-aid's
+  // status_set() sends; any client may SET, the daemon is not
+  // special. False when statusd cannot be reached. Keys and values
+  // are single tokens by convention (statusd splits on spaces).
+  static bool setValue(const std::string& key, const std::string& value);
+
  private:
   void run();
 

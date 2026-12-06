@@ -23,7 +23,6 @@ import { View, Text, Pressable } from "./host";
 import { Dock } from "./Dock";
 import { Onboarding } from "./Onboarding";
 import { AiButton } from "./AiButton";
-import { AiSidebar } from "./AiSidebar";
 import { APPS, type ShellApp } from "./apps";
 import {
   applyOrder,
@@ -168,10 +167,17 @@ export function Shell(): React.ReactElement {
   // this after a reorder re-reads the order file immediately (the
   // shell otherwise re-renders on app events).
   const [, setOrderTick] = React.useState(0);
-  // AI sidebar (DESIGN.md §2.8, phase 1): the corner button opens
-  // it; the sidebar closes itself. Opening it closes the Control
-  // Center — the two panels overlap in the top-right corner.
-  const [aiOpen, setAiOpen] = React.useState(false);
+  // AI sidebar (DESIGN.md §2.8, P9a): the sidebar lives in the
+  // overlay process on its own Overlay layer surface — the shell
+  // no longer renders it. The corner button opens it by SETting
+  // the `ai.overlay` status key to "open"; the overlay SETs it back
+  // to "closed" when the sidebar closes. The button hides while
+  // the key reads "open". Opening it closes the Control Center —
+  // the two panels overlap in the top-right corner.
+  const aiStatus = React.useSyncExternalStore(subscribeStatus, getStatusSnapshot) as {
+    "ai.overlay"?: string;
+  };
+  const aiOpen = aiStatus["ai.overlay"] === "open";
   // Launcher (P3): the Spotlight panel / Launchpad grid. The
   // Launcher owns the query, the highlight, and the mode; the
   // shell owns open/closed (null = closed). Opening it closes the
@@ -184,7 +190,7 @@ export function Shell(): React.ReactElement {
     dismissContextMenu();
     Sevyn.closeMenu();
     setControlCenter(false);
-    setAiOpen(false);
+    Sevyn.setStatus("ai.overlay", "closed");
     setLauncher({ mode });
   }
   function closeLauncher(): void {
@@ -939,22 +945,22 @@ export function Shell(): React.ReactElement {
               onClose={() => setControlCenter(false)}
             />
           ) : null}
-          {/* AI button + sidebar: last children, so they paint over the
-          desktop. The button hides while the sidebar is open. */}
+          {/* AI button: last child, so it paints over the desktop.
+          The button hides while the sidebar is open — the sidebar
+          itself lives in the overlay process now (P9a). */}
           {aiOpen ? null : (
             <AiButton
               mode={mode}
               accent={accent}
               onPress={() => {
                 setControlCenter(false);
-                setAiOpen(true);
+                Sevyn.setStatus("ai.overlay", "open");
               }}
             />
           )}
-          {aiOpen ? <AiSidebar onClose={() => setAiOpen(false)} /> : null}
           {/* Launcher (P3): Spotlight + Launchpad grid. Last child,
-          so it paints over the desktop, like ControlCenter /
-          AiSidebar. Result activation reuses the existing paths:
+          so it paints over the desktop, like ControlCenter.
+          Result activation reuses the existing paths:
           apps through onLaunch, files through Files (openFile),
           settings through onLaunch("settings"), actions through
           the system-menu dispatch above. */}

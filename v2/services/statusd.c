@@ -147,7 +147,13 @@ struct value {
  * off when the session ends, and the tray reads it to show the
  * red SCREEN pill. The agent talks to statusd directly over the
  * socket (the same fire-and-forget SET the daemon uses); the
- * daemon itself never touches this key. */
+ * daemon itself never touches this key. `ai.overlay` is the AI
+ * sidebar mark (P9a): the shell's AI button SETs it "open" and the
+ * overlay process SETs it "closed" when the sidebar closes; the
+ * overlay reads it to know when to render, and the shell reads it
+ * to hide the AI button while the sidebar is open. Both writers
+ * talk to statusd directly over the socket (the host's
+ * Sevyn.setStatus); the daemon itself never touches this key. */
 static struct value values[] = {
     { "battery", "unknown" },
     { "wifi", "unknown" },
@@ -155,6 +161,7 @@ static struct value values[] = {
     { "ai.god_mode", "off" },
     { "ai.relay", "off" },
     { "ai.screen", "off" },
+    { "ai.overlay", "closed" },
 };
 #define NVALUES (sizeof(values) / sizeof(values[0]))
 

@@ -7,7 +7,14 @@
 // layer-shell global (e.g. Weston dev), the shell falls back to a
 // fullscreen xdg_toplevel. An app runs windowed (800x500) with its
 // own title and app id, and the compositor's close request ends the
-// app (the shell is not closable). M9: the toplevel configure is
+// app (the shell is not closable). P9a: the AI overlay
+// (`sevyn-rn-host --overlay`) is a layer-shell Overlay surface
+// (namespace "sevyn-ai-overlay") instead — one 360px strip above the
+// app windows, holding only the AI sidebar. It starts hidden and
+// detaches its buffer while hidden (see setOverlayVisible): the
+// painter is XRGB8888 (alpha ignored) and the GPU presenter clears
+// opaque, so a transparent closed frame is impossible — detaching
+// is the hide. M9: the toplevel configure is
 // honored — a resize drag or an output mode change resizes the
 // painters and fires the size handler; a left-button press in the
 // title bar (minus the close-X zone) starts an interactive move, and
@@ -106,11 +113,17 @@ class Wayland {
   // same present() path as the shell. A lockMode client with no
   // session-lock global, or a lock refused by the compositor
   // (`finished` — already locked), fails setup (ok() false) instead
-  // of running unlocked.
+  // of running unlocked. overlayMode=true (P9a,
+  // `sevyn-rn-host --overlay`) makes an Overlay layer surface
+  // instead (namespace "sevyn-ai-overlay", 360px wide, full height
+  // minus the 32px top bar): the AI sidebar floats above the app
+  // windows on it. A missing layer-shell global fails setup (ok()
+  // false) instead of falling back to a toplevel — a fullscreen
+  // toplevel would be the wrong surface for a 360px strip.
   Wayland(int width, int height, bool fullscreen = true,
           const std::string& title = "SevynOS Shell",
           const std::string& appId = "sevyn-shell",
-          bool lockMode = false);
+          bool lockMode = false, bool overlayMode = false);
   ~Wayland();
 
   Wayland(const Wayland&) = delete;
@@ -124,6 +137,25 @@ class Wayland {
   // True for the session-lock client (a lock surface, not a shell
   // surface and not an app window).
   bool isLockMode() const { return lockMode_; }
+  // True for the AI overlay client (an Overlay layer surface, not
+  // a shell surface and not an app window).
+  bool isOverlayMode() const { return overlayMode_; }
+
+  // Overlay visibility (P9a, overlay mode only): show the sidebar
+  // (the next present attaches a buffer) or hide it (detach the
+  // buffer at once, so the surface renders nothing and hit-tests
+  // to no leaf — clicks fall through to the windows below). A
+  // no-op outside overlay mode, and a no-op when the state is
+  // unchanged. The overlay starts hidden; the JS calls this when
+  // the `ai.overlay` status flips.
+  void setOverlayVisible(bool visible);
+  // Overlay fullscreen (P9a, overlay mode only): resize the layer
+  // surface between the 360px sidebar strip and the whole output
+  // (the sidebar's Full screen toggle). The compositor's configure
+  // that follows resizes the painters and re-lays out JS through
+  // the existing layer-configure path. A no-op outside overlay
+  // mode, and a no-op when the state is unchanged.
+  void setOverlayFullscreen(bool fullscreen);
 
   // Unlock the session (P3): release the lock and destroy it, then
   // flush. The compositor restores the desktop and focus. A no-op
@@ -310,8 +342,10 @@ class Wayland {
   // the constructor and by remap(). The fullscreen shell prefers a
   // layer-shell Background surface (namespace "sevyn-shell") when
   // the compositor offers zwlr_layer_shell_v1, and falls back to a
-  // fullscreen xdg_toplevel otherwise; app windows always use the
-  // toplevel path.
+  // fullscreen xdg_toplevel otherwise; the overlay prefers an
+  // Overlay layer surface (namespace "sevyn-ai-overlay") and fails
+  // setup without one (no toplevel fallback); app windows always
+  // use the toplevel path.
   void createSurface();
 
   // Input-region plumbing for setInputRegion (see above): applies
@@ -339,6 +373,17 @@ class Wayland {
   void onFrameDone();
   void onBufferRelease(int index);
   void doPresent();
+  // Overlay geometry (P9a): apply the current overlay size/anchor/
+  // margin to the layer surface — the 360px sidebar strip, or the
+  // whole output when overlayFullscreen_. Called by createSurface()
+  // and by setOverlayFullscreen(); the compositor's configure that
+  // follows resizes the painters. A no-op without a layer surface.
+  void applyOverlayGeometry();
+  // Overlay hide (P9a): detach the layer surface's buffer and clear
+  // its input region (an empty region, not NULL — NULL would restore
+  // the whole surface). Called by setOverlayVisible(false) and by
+  // the doPresent() gate while hidden.
+  void detachOverlay();
   // Genesis (M12): create the GPU presenter on first use (or return
   // false forever once it has failed / been disabled via
   // SEVYN_GENESIS=0). True means the GPU path is live.
@@ -615,6 +660,24 @@ class Wayland {
   bool locked_ = false;
   bool lockFinished_ = false;
   bool lockFailed_ = false;
+  // AI overlay (P9a): the Overlay layer surface the sidebar floats
+  // on. overlayMode_ is true while the surface is an Overlay layer
+  // surface (never for the shell, lock, or app windows);
+  // overlayVisible_ is false until JS shows it (the surface starts
+  // hidden and detached — see setOverlayVisible); overlayFullscreen_
+  // is the sidebar's Full screen state (whole output vs the 360px
+  // strip); overlayFullWidth_/overlayFullHeight_ are the output size
+  // the fullscreen geometry uses (the requested size when no output
+  // mode arrived). The sidebar strip is kOverlayWidth wide and
+  // kOverlayTopMargin below the top edge (the sidebar's own top is
+  // the top bar's height — see AiSidebar.tsx AI_SIDEBAR_WIDTH).
+  static constexpr int kOverlayWidth = 360;
+  static constexpr int kOverlayTopMargin = 32;
+  bool overlayMode_ = false;
+  bool overlayVisible_ = false;
+  bool overlayFullscreen_ = false;
+  int overlayFullWidth_ = 0;
+  int overlayFullHeight_ = 0;
   // Genesis (M12): the GPU present path. Created lazily on the first
   // present; null means "not attempted yet" (CPU painter in use) and
   // genesisDead_ means "attempted and unavailable — never retry".

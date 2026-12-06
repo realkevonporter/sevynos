@@ -37,6 +37,31 @@ void StatusClient::stop() {
     thread_.join();
 }
 
+bool StatusClient::setValue(const std::string& key, const std::string& value) {
+  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd < 0)
+    return false;
+  sockaddr_un addr{};
+  addr.sun_family = AF_UNIX;
+  snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", kSockPath);
+  if (connect(fd, (sockaddr*)&addr, sizeof(addr)) != 0) {
+    close(fd);
+    return false;
+  }
+  std::string line = "SET " + key + " " + value + "\n";
+  size_t off = 0;
+  while (off < line.size()) {
+    ssize_t n = write(fd, line.data() + off, line.size() - off);
+    if (n <= 0) {
+      close(fd);
+      return false;
+    }
+    off += (size_t)n;
+  }
+  close(fd);
+  return true;
+}
+
 void StatusClient::run() {
   while (!stopping_) {
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);

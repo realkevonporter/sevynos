@@ -3,9 +3,11 @@
 // Tap the corner button and the conversation opens as a right
 // sidebar: the desktop stays visible on the left, and the header
 // offers full screen. The sidebar is a shell surface, not an app
-// window — it paints under app windows (same limit as the power
-// menu today; the overlay surface that floats it above windows is
-// a phase-4 follow-up).
+// window — since P9a it renders into the AI overlay process
+// (`sevyn-rn-host --overlay`), on its own Overlay layer surface
+// (namespace "sevyn-ai-overlay"), so it floats ABOVE app windows
+// instead of painting under them as it did when it lived in the
+// shell's Background surface (the phase-4 follow-up is done).
 //
 // Phase 3 is a conversation: the first send opens one with
 // `sevyn ai chat new`, later sends reuse its id (`sevyn ai chat
@@ -196,7 +198,19 @@ function aiTurnFor(
   };
 }
 
-export function AiSidebar(props: { onClose(): void }): React.ReactElement {
+export function AiSidebar(props: {
+  onClose(): void;
+  // Top offset of the sidebar in its surface (default: the top-bar
+  // height — the sidebar sits below the top bar). The overlay
+  // passes 0: its surface already starts below the top bar (32px
+  // top margin), so the sidebar fills the surface exactly.
+  top?: number;
+  // Full-screen toggle hook (default: none — the width follows the
+  // surface size). The overlay passes the host's
+  // setOverlayFullscreen, which resizes the layer surface to the
+  // whole output (and back to the 360px strip).
+  onFullscreenChange?(fullscreen: boolean): void;
+}): React.ReactElement {
   const [fullScreen, setFullScreen] = React.useState(false);
   const [input, setInput] = React.useState("");
   const [messages, setMessages] = React.useState<ChatMessage[]>([]);
@@ -297,7 +311,7 @@ export function AiSidebar(props: { onClose(): void }): React.ReactElement {
       testID="ai-sidebar"
       style={{
         position: "absolute",
-        top: tokens.topbar.height,
+        top: props.top ?? tokens.topbar.height,
         right: 0,
         bottom: 0,
         width,
@@ -363,7 +377,11 @@ export function AiSidebar(props: { onClose(): void }): React.ReactElement {
         )}
         <Pressable
           testID="ai-sidebar-fullscreen"
-          onPress={() => setFullScreen(!fullScreen)}
+          onPress={() => {
+            const next = !fullScreen;
+            setFullScreen(next);
+            if (props.onFullscreenChange) props.onFullscreenChange(next);
+          }}
           style={{
             height: 32,
             marginRight: 16,

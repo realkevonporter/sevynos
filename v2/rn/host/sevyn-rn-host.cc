@@ -14,8 +14,10 @@
 //                      [--headless] [--headless-seconds <n>]
 //                      [--headless-out <path>] [--headless-input <path>]
 //                      [--lock [--die-after-ms <n>]]
+//                      [--overlay]
 //   bundle default: /usr/share/sevyn/shell/shell.hbc
 //   (lock default: /usr/share/sevyn/shell/lock.hbc)
+//   (overlay default: /usr/share/sevyn/shell/ai-overlay.hbc)
 //   size default: 1024x768 (the Weston output mode); apps use 800x500
 //   headless (M6): no Wayland surface — the bundle still runs and
 //   presents, but ops go to a JSON dump (--headless-out) and input
@@ -28,6 +30,11 @@
 //   --die-after-ms <n> (test hook only) exits without unlocking n
 //   ms after engaging, so the check can prove the session stays
 //   locked when the client dies.
+//   overlay (P9a): the AI sidebar client — renders the overlay
+//   bundle on one Overlay layer surface (namespace
+//   "sevyn-ai-overlay", 360px strip above the app windows) and
+//   shows/hides it on the `ai.overlay` status key. It starts
+//   hidden and detached; a dead overlay never blanks the desktop.
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -79,6 +86,9 @@ constexpr const char* kDefaultBundle = "/usr/share/sevyn/shell/shell.hbc";
 // The lock client's bundle (P3): the minimal proof bundle
 // (LockMinimal), not the P4 Lock.tsx — see v2/shell/src/lock-main.tsx.
 constexpr const char* kLockBundle = "/usr/share/sevyn/shell/lock.hbc";
+// The overlay client's bundle (P9a): the AI sidebar root — see
+// v2/shell/src/ai-overlay-main.tsx.
+constexpr const char* kOverlayBundle = "/usr/share/sevyn/shell/ai-overlay.hbc";
 
 // --- small JSI helpers ---
 std::string jsString(jsi::Runtime& rt, const jsi::Value& v) {
@@ -525,7 +535,7 @@ class RnHost {
          int headlessSeconds = 0, std::string headlessOut = "",
          std::string headlessInput = "", std::string openFile = "",
          std::string rendererOverride = "", bool lockMode = false,
-         int lockDieAfterMs = 0)
+         int lockDieAfterMs = 0, bool overlayMode = false)
       : width_(width),
         height_(height),
         bundle_(std::move(bundle)),
@@ -541,7 +551,8 @@ class RnHost {
         openFile_(std::move(openFile)),
         rendererOverride_(std::move(rendererOverride)),
         lockMode_(lockMode),
-        lockDieAfterMs_(lockDieAfterMs) {}
+        lockDieAfterMs_(lockDieAfterMs),
+        overlayMode_(overlayMode) {}
 
   // Stop the subscriber threads FIRST, while every member their
   // handlers touch (statusMutex_/statusQueue_/statusSnapshot_,
@@ -682,6 +693,10 @@ class RnHost {
   long long lockStartMs_ = 0;
   int wrongAttempts_ = 0;
   long long lockDelayUntilMs_ = 0;
+  // Overlay mode (P9a, `sevyn-rn-host --overlay`): the AI sidebar
+  // client, not a shell and not an app. The Wayland surface is an
+  // Overlay layer surface; the bundle renders only the sidebar.
+  bool overlayMode_ = false;
   // One timed input event from the headless input file. Events are
   // separated by ';' (the file is written through the Terminal's
   // single-line input, so it is one line):
@@ -2198,6 +2213,48 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
            }
            return jsi::Value(true);
          });
+  hostFn("setStatus", 2,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+                size_t count) {
+           // P9a: publish one statusd key (SET <key> <value>,
+           // fire-and-forget — statusd broadcasts the new value to
+           // every subscriber, including this process). The shell
+           // opens the AI overlay with setStatus("ai.overlay",
+           // "open") and the overlay closes itself with
+           // setStatus("ai.overlay", "closed"). False when a key or
+           // value is not a string, or when statusd cannot be
+           // reached.
+           if (count < 2 || !args[0].isString() || !args[1].isString())
+             return jsi::Value(false);
+           return jsi::Value(StatusClient::setValue(jsString(rt, args[0]),
+                                                    jsString(rt, args[1])));
+         });
+  hostFn("setOverlayVisible", 1,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+                size_t count) {
+           // P9a: show/hide the AI overlay surface (overlay mode
+           // only — a no-op that returns false anywhere else).
+           // Hiding detaches the buffer at once; showing lets the
+           // next present attach again.
+           if (count < 1 || !args[0].isBool() || !wayland_ ||
+               !wayland_->isOverlayMode())
+             return jsi::Value(false);
+           wayland_->setOverlayVisible(args[0].getBool());
+           return jsi::Value(true);
+         });
+  hostFn("setOverlayFullscreen", 1,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+                size_t count) {
+           // P9a: resize the AI overlay surface between the 360px
+           // sidebar strip and the whole output (the sidebar's Full
+           // screen toggle). Overlay mode only — a no-op that
+           // returns false anywhere else.
+           if (count < 1 || !args[0].isBool() || !wayland_ ||
+               !wayland_->isOverlayMode())
+             return jsi::Value(false);
+           wayland_->setOverlayFullscreen(args[0].getBool());
+           return jsi::Value(true);
+         });
   hostFn("closeApp", 0,
          [this](jsi::Runtime&, const jsi::Value&, const jsi::Value*,
                 size_t) {
@@ -3252,15 +3309,19 @@ void RnHost::induceFabricBeat() {
 }
 
 int RnHost::run() {
-  const bool isApp = !appId_.empty() && !lockMode_;
+  const bool isApp = !appId_.empty() && !lockMode_ && !overlayMode_;
   if (headless_) {
     logLine("HOST headless mode: no Wayland surface");
   } else {
   wayland_ = std::make_unique<Wayland>(
       width_, height_, /*fullscreen=*/!isApp,
-      lockMode_ ? "SevynOS Lock" : (isApp ? appName_ : "SevynOS Shell"),
-      lockMode_ ? "sevyn-lock" : (isApp ? appId_ : "sevyn-shell"),
-      lockMode_);
+      overlayMode_ ? "SevynOS AI Overlay"
+                   : (lockMode_ ? "SevynOS Lock"
+                                : (isApp ? appName_ : "SevynOS Shell")),
+      overlayMode_ ? "sevyn-ai-overlay"
+                   : (lockMode_ ? "sevyn-lock"
+                                : (isApp ? appId_ : "sevyn-shell")),
+      lockMode_, overlayMode_);
   if (!wayland_->ok()) {
     logLine("HOST Wayland setup failed");
     return 1;
@@ -3623,6 +3684,10 @@ int main(int argc, char** argv) {
   // off. An explicit --bundle wins over the lock default.
   bool lockMode = false;
   int lockDieAfterMs = 0;
+  // P9a overlay mode: the AI sidebar client (see the usage comment
+  // at the top of this file). An explicit --bundle wins over the
+  // overlay default.
+  bool overlayMode = false;
   for (int i = 1; i < argc; i++) {
     std::string a = argv[i];
     if (a == "--bundle" && i + 1 < argc) {
@@ -3656,6 +3721,8 @@ int main(int argc, char** argv) {
       openFile = argv[++i];
     else if (a == "--lock")
       lockMode = true;
+    else if (a == "--overlay")
+      overlayMode = true;
     else if (a == "--die-after-ms" && i + 1 < argc)
       lockDieAfterMs = atoi(argv[++i]);
     else if (a == "--help" || a == "-h") {
@@ -3666,12 +3733,14 @@ int main(int argc, char** argv) {
               "[--permissions <csv>] [--renderer <reconciler|fabric>] "
               "[--headless] "
               "[--headless-seconds <n>] [--headless-out <path>] "
-              "[--headless-input <path>] [--open <path>] [--lock [--die-after-ms <n>]]\n");
+              "[--headless-input <path>] [--open <path>] [--lock [--die-after-ms <n>]] [--overlay]\n");
       return 0;
     }
   }
   if (lockMode && !bundleGiven)
     bundle = kLockBundle;
+  if (overlayMode && !bundleGiven)
+    bundle = kOverlayBundle;
   if (lockDieAfterMs < 0)
     lockDieAfterMs = 0;
   std::set<std::string> permissions;
@@ -3691,14 +3760,17 @@ int main(int argc, char** argv) {
   // CLI checks liveness, not just the file. The lock client never
   // writes it either: it would clobber the live shell's pid while
   // the shell runs behind the lock, and `sevyn shell kill` would
-  // then kill the lock client instead of the shell.
-  if (appId.empty() && !lockMode) {
+  // then kill the lock client instead of the shell. The overlay
+  // client never writes it either, for the same reason (it runs
+  // alongside the shell for the whole session).
+  if (appId.empty() && !lockMode && !overlayMode) {
     std::ofstream pidFile("/run/sevyn-shell.pid");
     if (pidFile)
       pidFile << getpid() << "\n";
   }
   RnHost host(width, height, bundle, appId, appName, appColor, appGlyph,
               permissions, headless, headlessSeconds, headlessOut,
-              headlessInput, openFile, renderer, lockMode, lockDieAfterMs);
+              headlessInput, openFile, renderer, lockMode, lockDieAfterMs,
+              overlayMode);
   return host.run();
 }
