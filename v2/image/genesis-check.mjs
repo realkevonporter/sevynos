@@ -1840,16 +1840,25 @@ async function main() {
     y: termRect.top + Math.min(100, Math.max(50, termH - 50)),
   };
   // Guard: the AI button really is the violet disc at shellPt.
-  // The disc is #5B5BD6; the pixel 22px above the centre is
-  // inside the disc (radius 28) and clear of the white "AI"
-  // monogram. If the dock ever grows over the button, this fails
-  // loudly here instead of producing a confusing focus failure.
-  const AI_BUTTON_RGB = [91, 91, 214];
+  // The disc follows the accent + mode (P2: AiButton takes its fill
+  // from theme.resolveAccent, so the manifest's violet is #5B5BD6 in
+  // light mode and #8B8BFF in dark mode, the default). The pixel 22px
+  // above the centre is inside the disc (radius 28) and clear of the
+  // white "AI" monogram. If the dock ever grows over the button, this
+  // fails loudly here instead of producing a confusing focus failure.
+  // The check does not read the theme mode, so accept either
+  // mode-appropriate fill.
+  const AI_BUTTON_RGBS = [
+    [91, 91, 214], // light #5B5BD6
+    [139, 139, 255], // dark #8B8BFF
+  ];
+  const aiButtonVisible = (frame) =>
+    AI_BUTTON_RGBS.some((rgb) => pixelMatches(frame, shellPt.x, shellPt.y - 22, ...rgb));
   {
     const guardFrame = await shot(b.qmp, join(OUT, "genesis-shot-shell-point.ppm"));
     check(
       "input: AI button visible at the Shell point (violet disc)",
-      pixelMatches(guardFrame, shellPt.x, shellPt.y - 22, ...AI_BUTTON_RGB),
+      aiButtonVisible(guardFrame),
       `no violet pixel at (${shellPt.x}, ${shellPt.y - 22}) — the dock may cover the button`,
     );
   }
@@ -2009,7 +2018,7 @@ async function main() {
     const closedFrame = await shot(b.qmp, join(OUT, "genesis-shot-shell-closed.ppm"));
     check(
       "input: AI sidebar closes again (AI button back)",
-      pixelMatches(closedFrame, shellPt.x, shellPt.y - 22, ...AI_BUTTON_RGB),
+      aiButtonVisible(closedFrame),
       "no violet pixel after closing — the sidebar may still be open",
     );
   }
