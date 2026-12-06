@@ -1094,7 +1094,10 @@ check("settings: paste a Muse API key with Ctrl+V, save it", () => {
   const handler = (cmd) => {
     seen.push(cmd);
     if (cmd === "sevyn update status") return "0\nversion=1 channel=nightly active=A\n";
-    if (cmd === "sevyn ai list") return "0\nselected=echo-ai backends=echo-ai,plan-ai\n";
+    // muse-ai is installed here so its P9f key entry renders — the
+    // harness doubles echo-ai/plan-ai have no key entry.
+    if (cmd === "sevyn ai list")
+      return "0\nselected=echo-ai backends=echo-ai,plan-ai,muse-ai\n";
     if (cmd === "sevyn code status")
       return "0\nrunning: yes\nserving: yes\nversion: 4.105.0\nterminal-shell: /usr/local/bin/sevyn\n";
     if (cmd === "sevyn ai relay status")
@@ -1113,9 +1116,12 @@ check("settings: paste a Muse API key with Ctrl+V, save it", () => {
     handler,
   );
   Sevyn.clipboardWrite("sk-test-pasted-key-123");
-  // Focus order (see the channel check above): the Muse API key
-  // input is the 9th focusable.
-  pressTab(9);
+  // Tap the Muse key input by its placeholder (M4.5 — counting
+  // Tabs is fragile; P9f moved keys to one entry per provider
+  // backend, and the harness doubles have no key entry, so the old
+  // 9-Tab walk lands on the God toggle instead). The placeholder
+  // renders at body 13, the input's own size.
+  tapText("Muse API key", 13);
   Sevyn._handlers.key({ key: 47, pressed: true, ctrl: true }); // Ctrl+V
   let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
   assert.ok(
@@ -1129,8 +1135,8 @@ check("settings: paste a Muse API key with Ctrl+V, save it", () => {
     "pasted key written to the temp file, seen=" + JSON.stringify(seen),
   );
   assert.ok(
-    seen.includes("sevyn ai key --file /tmp/muse-key.tmp"),
-    "key handed to sevyn ai key --file",
+    seen.includes("sevyn ai key --backend muse --file /tmp/muse-key.tmp"),
+    "key handed to sevyn ai key --backend muse --file",
   );
   texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
   assert.ok(
