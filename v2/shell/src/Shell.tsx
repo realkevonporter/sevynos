@@ -583,6 +583,17 @@ export function Shell(): React.ReactElement {
       dismissContextMenu();
       dismissWifiMenu();
     });
+    // Global Cmd+Space (C10 follow-up, Genesis #64): the
+    // compositor swallows the chord wherever focus is and sends
+    // `launcher-requested` over the bridge. The toggle is the
+    // same as the shell-focused chord below — it closes over
+    // launcherRef, so it never goes stale. The chord effect below
+    // stays as the shell-focused path; this is the app-focused
+    // path.
+    Sevyn.onLauncherRequested(() => {
+      if (launcherRef.current) closeLauncher();
+      else openLauncher("spotlight");
+    });
     if (menuBarState.current !== "ok") {
       const ok = Sevyn.setMenuBar([SYSTEM_MENU]);
       const next = ok ? "ok" : "failed";
@@ -600,12 +611,13 @@ export function Shell(): React.ReactElement {
   // before parent effects, so the panel's mount registers first,
   // and when it unmounts its cleanup nulls the slot and this
   // effect re-runs (controlCenter changed) and re-registers.
-  // Known limitation (do NOT build a Genesis change): the chord
-  // fires only while the shell has keyboard focus (the desktop).
-  // When an app window is focused, Genesis routes keys to that
-  // app — a truly global chord needs Genesis to forward a
-  // shortcut event (C10 follow-up). The top-bar search icon is
-  // the always-available trigger.
+  // This is the shell-focused path: the chord fires only while
+  // the shell has keyboard focus (the desktop). The app-focused
+  // path is the `launcher-requested` bridge event (C10 follow-up,
+  // Genesis #64), registered in the menu-bar effect above — the
+  // compositor swallows Cmd+Space wherever focus is and forwards
+  // it, so the chord works from any app. The top-bar search icon
+  // is the always-available trigger.
   const controlCenterRef = React.useRef(controlCenter);
   controlCenterRef.current = controlCenter;
   const launcherRef = React.useRef(launcher);

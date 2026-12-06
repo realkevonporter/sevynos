@@ -172,6 +172,15 @@ declare global {
     // empty when no window is focused — the desktop). Only the
     // shell subscribes: its top bar shows the active app's name.
     onFocusChanged(fn: (ev: { appId: string; title: string }) => void): void;
+    // Launcher chord (C10 follow-up, Genesis #64): Genesis
+    // broadcasts `launcher-requested` to every bridge connection
+    // when the user presses Cmd+Space anywhere (the compositor
+    // swallows the chord, so the focused app never sees it). The
+    // host calls the handler with no argument. Only the shell
+    // subscribes: it toggles the Launcher. The shell's own
+    // Cmd+Space key handler (setContextMenuKeyHandler) is the
+    // shell-focused path; this is the app-focused path.
+    onLauncherRequested(fn: () => void): void;
     // Displays (P5): the bridge display ops. getDisplayStatus
     // returns the compositor's `display-status` reply JSON as a
     // string (mode + outputs + modes); "" when the compositor

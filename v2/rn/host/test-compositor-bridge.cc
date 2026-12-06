@@ -801,7 +801,10 @@ int main() {
     // menu handler; a foreign session's pick does not. The
     // broadcast focus-changed DOES reach it (M5: the active-app
     // feed — no session filter, the line carries the focused
-    // session, not this session's).
+    // session, not this session's). The broadcast
+    // launcher-requested DOES reach it too (the C10 global
+    // Cmd+Space chord — no session filter, the line carries no
+    // session at all).
     std::mutex gotMutex;
     std::vector<std::string> got;
     srv->setMenuEventHandler([&](const std::string& line) {
@@ -858,9 +861,19 @@ int main() {
             "focus-changed line carries app_id + title");
     }
     f.fake.sendEvent(
+        "{\"v\":1,\"event\":\"launcher-requested\"}");
+    check(waitGot(3), "launcher-requested reaches the handler (broadcast)");
+    {
+      std::lock_guard<std::mutex> lk(gotMutex);
+      check(got.size() == 3 &&
+                got[2].find("\"event\":\"launcher-requested\"") !=
+                    std::string::npos,
+            "launcher-requested line carries the event");
+    }
+    f.fake.sendEvent(
         "{\"v\":1,\"event\":\"menu-dismissed\",\"session\":\"" + session +
         "\",\"menu\":\"file\"}");
-    check(waitGot(3), "menu-dismissed reaches the handler");
+    check(waitGot(4), "menu-dismissed reaches the handler");
     srv->stop();
   }
 

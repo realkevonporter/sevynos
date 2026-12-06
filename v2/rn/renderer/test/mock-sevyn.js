@@ -19,6 +19,7 @@ const handlers = {
   menuPick: null,
   menuDismiss: null,
   focusChanged: null,
+  launcherRequested: null,
 };
 const presents = []; // {ops, bg} per Sevyn.present call
 const logs = [];
@@ -563,6 +564,14 @@ const Sevyn = {
   },
   onFocusChanged(fn) {
     handlers.focusChanged = fn;
+  },
+  // Launcher chord (C10 follow-up, Genesis #64): the host calls
+  // the handler when Genesis reports a launcher-requested event
+  // (the user pressed Cmd+Space anywhere). The event carries no
+  // payload; the handler takes no argument. Only the shell
+  // subscribes.
+  onLauncherRequested(fn) {
+    handlers.launcherRequested = fn;
   },
   // Displays (HDMI P5): the compositor's display-status reply,
   // as JSON, plus the mode/output setters. The mock holds a
