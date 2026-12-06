@@ -344,7 +344,7 @@ async function main() {
       { type: "abs", data: { axis: "y", value: toAbs(y, h) } },
     ]);
   };
-  const click = async () => {
+  const click = async (x, y, w, h) => {
     // A press is only proven delivered when the host logs it: the
     // host logs "HOST pointer down (x,y) -> nodeId N" for every
     // delivered button press. QMP accepts input-send-event even when
@@ -368,6 +368,21 @@ async function main() {
     // press, so Weston never sees it — the #243 retry sent down,
     // waited, sent down again, and the retry never reached the
     // guest (m2 on #234 rebased head: both attempts unconfirmed).
+    // Re-assert the pointer position before EVERY attempt (m9
+    // pressConfirmed): the lost-press mode on #336 is a motion that
+    // never landed — the pointer stays on the empty main area,
+    // which is outside the shell's Pressable-only input region, so
+    // Weston drops the button and the host never logs "HOST pointer
+    // down". A single motion before the loop is not enough under
+    // TCG; the retries pressed at the same unmoved position and all
+    // failed identically. Re-sending the motion per attempt puts the
+    // pointer on the tile (a Pressable) before each press.
+    // The starting line count is captured ONCE, before the first
+    // attempt (m9 pressConfirmed): a marker that lands after attempt
+    // 1's window expires but before the retry's capture would
+    // otherwise be excluded from the retry's search (waitForLog
+    // slices from `before`).
+    const before = logLines().length;
     const maxAttempts = 3;
     let confirmed = false;
     for (let attempt = 0; attempt < maxAttempts && !confirmed; attempt++) {
@@ -375,7 +390,8 @@ async function main() {
         await qmp.input([{ type: "btn", data: { button: "left", down: false } }]);
         await sleep(100);
       }
-      const before = logLines().length;
+      await moveTo(x, y, w, h);
+      await sleep(300);
       await qmp.input([{ type: "btn", data: { button: "left", down: true } }]);
       const hit = await waitForLog(/HOST pointer down/, 15000, before);
       if (hit) {
@@ -602,14 +618,13 @@ async function main() {
     }
     // Files tile centre, from the computed geometry (at 1280x800
     // that is (136, 743); the old hardcoded (116, 709) was 1024x768).
-    await moveTo(
+    // click() re-sends the motion to the tile before every attempt.
+    const confirmed = await click(
       Math.floor((tile0.x0 + tile0.x1) / 2),
       Math.floor((tile0.y0 + tile0.y1) / 2),
       W,
       H,
     );
-    await sleep(300);
-    const confirmed = await click();
     const hit = await waitForLog(/LAUNCH files/, 10000, before);
     check(
       "input: click Files tile logs LAUNCH files",
