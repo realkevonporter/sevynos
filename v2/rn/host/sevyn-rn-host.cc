@@ -509,8 +509,13 @@ struct ExecCompletion {
   // chunks in read order and the resolve last, so a chunk can never
   // land after the resolve. The jsi::Function handles are only ever
   // called on the JS thread, never on the worker — the worker only
-  // moves them into the queue.
-  jsi::Function fn;
+  // moves them into the queue. fn is shared, not owned: a
+  // jsi::Function is move-only, but one onChunk is called once
+  // per chunk, so it must survive across many queue entries —
+  // a shared_ptr is copied per event, never the function
+  // itself. (A resolve is moved in once, so it never shares.)
+  // Same pattern as measureFuncs_ below.
+  std::shared_ptr<jsi::Function> fn;
   std::string data;
   bool isChunk = false;
 };
@@ -541,7 +546,7 @@ jsi::Value makeAsyncPromise(jsi::Runtime& rt,
           std::string result = work();
           std::lock_guard<std::mutex> lk(g_execMutex);
           g_execCompletions.push(
-              ExecCompletion{std::move(resolve), std::move(result)});
+              ExecCompletion{std::make_shared<jsi::Function>(std::move(resolve)), std::move(result)});
         }).detach();
         return jsi::Value::undefined();
       });
@@ -1681,7 +1686,7 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
                    std::string result = runSevyn(cmdline);
                    std::lock_guard<std::mutex> lk(g_execMutex);
                    g_execCompletions.push(
-                       ExecCompletion{std::move(resolve), std::move(result)});
+                       ExecCompletion{std::make_shared<jsi::Function>(std::move(resolve)), std::move(result)});
                  }).detach();
                  return jsi::Value::undefined();
                });
@@ -1721,10 +1726,18 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
            }
            std::string cmdline = jsString(rt, args[0]);
            jsi::Function onChunk = args[1].asObject(rt).asFunction(rt);
+           // onChunk is a move-only jsi::Function, but the
+           // executor lambda must be CopyConstructible
+           // (createFromHostFunction stores it in a std::function)
+           // and one onChunk is called once per chunk — share it.
+           // The worker only copies the pointer; the function is
+           // only ever called on the JS thread (drainExecCompletions).
+           auto onChunkShared =
+               std::make_shared<jsi::Function>(std::move(onChunk));
            auto executor = jsi::Function::createFromHostFunction(
                rt, jsi::PropNameID::forAscii(rt, "sevynExecStreamExecutor"),
                2,
-               [cmdline, onChunk = std::move(onChunk)](
+               [cmdline, onChunkShared](
                    jsi::Runtime& rt2, const jsi::Value&,
                    const jsi::Value* eargs, size_t ecount) mutable {
                  if (ecount < 1)
@@ -1737,16 +1750,17 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
                  // so nothing here can dangle. Chunks push in read
                  // order and the resolve pushes last.
                  std::thread([cmdline, resolve = std::move(resolve),
-                              onChunk = std::move(onChunk)]() mutable {
+                              onChunkShared]() mutable {
                    std::string result = runSevynStreaming(
-                       cmdline, [&onChunk](const std::string& chunk) {
+                       cmdline, [onChunkShared](const std::string& chunk) {
                          std::lock_guard<std::mutex> lk(g_execMutex);
                          g_execCompletions.push(ExecCompletion{
-                             onChunk, chunk, true});
+                             onChunkShared, chunk, true});
                        });
                    std::lock_guard<std::mutex> lk(g_execMutex);
                    g_execCompletions.push(ExecCompletion{
-                       std::move(resolve), std::move(result), false});
+                       std::make_shared<jsi::Function>(std::move(resolve)),
+                       std::move(result), false});
                  }).detach();
                  return jsi::Value::undefined();
                });
@@ -2975,7 +2989,7 @@ void RnHost::drainExecCompletions(jsi::Runtime& rt) {
     ExecCompletion c = std::move(done.front());
     done.pop();
     try {
-      c.fn.call(rt, jsi::String::createFromUtf8(rt, c.data));
+      c.fn->call(rt, jsi::String::createFromUtf8(rt, c.data));
       rt.drainMicrotasks();
     } catch (const jsi::JSError& e) {
       logLine("HOST execAsync %s failed: %s",
