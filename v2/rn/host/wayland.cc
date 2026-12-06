@@ -1144,10 +1144,6 @@ void Wayland::onPointerMotion(void* data, wl_pointer* pointer, uint32_t time,
   (void)time;
   self->pointerX_ = wl_fixed_to_double(sx);
   self->pointerY_ = wl_fixed_to_double(sy);
-  // TEMPORARY DIAGNOSTIC (m2 lost-press, #336): log every motion so the
-  // m2 job log shows whether QMP motions reach the host. MUST be reverted
-  // before merging.
-  logLine("WAYLAND DIAG motion (%.0f,%.0f)", self->pointerX_, self->pointerY_);
   // Top-edge reveal (S1): evaluated here and on enter — see
   // updateTopEdgeReveal.
   self->updateTopEdgeReveal();
@@ -1172,13 +1168,6 @@ void Wayland::onPointerButton(void* data, wl_pointer* pointer, uint32_t serial,
   // Pressables (minimize / maximize / close) keep receiving clicks
   // until S2 deletes the title bar.
   (void)time;
-  // TEMPORARY DIAGNOSTIC (m2 lost-press, #336): log every button event
-  // Weston delivers, BEFORE pointerHandler_, so the m2 job log shows
-  // whether the button reaches the host even if the host drops it.
-  // MUST be reverted before merging.
-  logLine("WAYLAND DIAG button %u %s at (%.0f,%.0f)", button,
-          state == WL_POINTER_BUTTON_STATE_PRESSED ? "pressed" : "released",
-          self->pointerX_, self->pointerY_);
   if (self->pointerHandler_)
     self->pointerHandler_("button", self->pointerX_, self->pointerY_, button,
                           state == WL_POINTER_BUTTON_STATE_PRESSED,
@@ -1965,12 +1954,26 @@ bool Wayland::dispatch(int timeoutMs) {
             strerror(errno));
     return false;
   }
+  // TEMPORARY DIAGNOSTIC counter (m2 lost-press, #336): see the POLLIN
+  // branch below. MUST be reverted before merging.
+  static int diagPollIn = 0;
   if (pfd.revents & POLLIN) {
-    if (wl_display_dispatch(display_) < 0) {
+    int nd = wl_display_dispatch(display_);
+    if (nd < 0) {
       logLine("WAYLAND dispatch failed (display_error=%d errno=%d %s)",
               wl_display_get_error(display_), errno, strerror(errno));
       return false;
     }
+    // TEMPORARY DIAGNOSTIC (m2 lost-press, #336): log dispatch-loop
+    // activity so the m2 job log shows whether Wayland events arrive at
+    // the socket after the initial enter. wl_display_dispatch returns
+    // the number of events dispatched. Throttled (first + every 50th
+    // POLLIN) because frame callbacks make POLLIN frequent. MUST be
+    // reverted before merging.
+    ++diagPollIn;
+    if (diagPollIn == 1 || diagPollIn % 50 == 0)
+      logLine("WAYLAND DIAG dispatch poll POLLIN n=%d dispatched=%d",
+              diagPollIn, nd);
   }
   if (wl_display_dispatch_pending(display_) < 0) {
     logLine("WAYLAND dispatch_pending failed (display_error=%d errno=%d %s)",
