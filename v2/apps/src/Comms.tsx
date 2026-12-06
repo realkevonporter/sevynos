@@ -10,10 +10,11 @@
 //              thread with push updates (P4), bubbles with sender,
 //              time, and encrypted/sent state.
 //   calls    — the FaceTime equivalent: voice + video calls in one
-//              app, with a voice/video toggle (Kevon, 2026-12-04) and a
-//              legacy/MatrixRTC toggle for Element X users (P5). The
-//              live camera preview (P5, useCallsPreview) is the window
-//              background while the app is open and not on a call.
+//              app, with a voice/video call-button row (Kevon,
+//              2026-12-04) and a legacy/MatrixRTC toggle for Element
+//              X users (P5). The live camera preview (P5,
+//              useCallsPreview) is the window background while the
+//              app is open and not on a call.
 //
 // The apps have no timers (the established pattern): reads happen
 // on mount and on explicit Refresh, and after every action
@@ -370,9 +371,8 @@ function shortSender(sender: string): string {
 /** The style table for the three components below, built from
  * the theme: bodies from the palette, primary buttons + own-message
  * bubbles from the user's accent fill (with its onFill label).
- * The login flow, toggles and call layout are untouched. The
- * Messages two-pane styles live here too: the list pane is the
- * sunken sidebar (the Files sidebar precedent), the thread pane
+ * The login flow and toggles are untouched. The Messages two-pane
+ * styles live here too: the list pane is the sunken sidebar (the
  * the app body, the selected room the P2 active state (the accent
  * tint at the selection alpha — see theme.stateStyle), and the
  * avatars the accent fill only while selected. */
@@ -586,6 +586,162 @@ function commsStyles(
       paddingRight: 16,
       alignItems: "center",
     },
+    // P5 FaceTime UI — dark pills over the live preview (the Camera
+    // precedent: #111827, white text), so the idle screen stays
+    // legible when the camera is the background. Opaque cards need
+    // no pill; only bare text over video does.
+    pill: { backgroundColor: "#111827", borderRadius: 10, padding: 12 },
+    pillTitle: {
+      ...typeStyle("largeTitle"),
+      fontWeight: "700",
+      color: "#ffffff",
+    },
+    pillText: { ...typeStyle("body"), color: "#e5e7eb" },
+    pillMeta: { ...typeStyle("callout"), color: "#d1d5db", marginTop: 2 },
+    sectionPill: {
+      backgroundColor: "#111827",
+      borderRadius: 8,
+      paddingLeft: 10,
+      paddingRight: 10,
+      paddingTop: 6,
+      paddingBottom: 6,
+      alignSelf: "flex-start",
+      marginTop: 18,
+      marginBottom: 8,
+    },
+    sectionPillText: {
+      ...typeStyle("body"),
+      fontWeight: "700",
+      color: "#ffffff",
+    },
+    // Small per-row call buttons (favourites): the button/ghost
+    // fills with a compact padding; the text is callout, not title3.
+    mini: {
+      padding: 8,
+      paddingLeft: 12,
+      paddingRight: 12,
+      marginTop: 0,
+      borderRadius: 8,
+    },
+    miniButtonText: {
+      color: accentOnFill,
+      ...typeStyle("callout"),
+      fontWeight: "600",
+    },
+    miniGhostText: {
+      color: colors.textPrimary,
+      ...typeStyle("callout"),
+      fontWeight: "600",
+    },
+    // In-call + incoming (full-window, black — FaceTime on a Mac).
+    inCallRoot: { flex: 1, backgroundColor: "#000000" },
+    remotePlaceholder: {
+      flex: 1,
+      alignItems: "center",
+      justifyContent: "center",
+      padding: 24,
+    },
+    remoteName: {
+      ...typeStyle("title1"),
+      fontWeight: "700",
+      color: "#ffffff",
+      textAlign: "center",
+      marginTop: 16,
+    },
+    remoteState: {
+      ...typeStyle("body"),
+      color: "#d1d5db",
+      textAlign: "center",
+      marginTop: 6,
+    },
+    remoteNamePill: {
+      position: "absolute",
+      left: 16,
+      top: 16,
+      backgroundColor: "#111827",
+      borderRadius: 8,
+      paddingLeft: 10,
+      paddingRight: 10,
+      paddingTop: 6,
+      paddingBottom: 6,
+    },
+    avatarLarge: {
+      width: 96,
+      height: 96,
+      borderRadius: 48,
+      backgroundColor: accentFill,
+    },
+    avatarLargeText: {
+      ...typeStyle("title1"),
+      fontWeight: "700",
+      color: accentOnFill,
+    },
+    selfView: {
+      position: "absolute",
+      right: 16,
+      bottom: 96,
+      width: 160,
+      height: 120,
+      borderRadius: 12,
+      backgroundColor: "#111827",
+    },
+    selfPlaceholder: {
+      flex: 1,
+      alignItems: "center",
+      justifyContent: "center",
+    },
+    selfLabel: { ...typeStyle("body"), color: "#d1d5db" },
+    selfTag: {
+      position: "absolute",
+      left: 6,
+      bottom: 6,
+      backgroundColor: "#111827",
+      borderRadius: 6,
+      paddingLeft: 6,
+      paddingRight: 6,
+      paddingTop: 2,
+      paddingBottom: 2,
+    },
+    selfTagText: {
+      ...typeStyle("callout"),
+      fontWeight: "600",
+      color: "#ffffff",
+    },
+    inCallControls: {
+      position: "absolute",
+      left: 0,
+      right: 0,
+      bottom: 0,
+      flexDirection: "row",
+      justifyContent: "center",
+      paddingBottom: 24,
+    },
+    hangupButton: {
+      backgroundColor: danger,
+      borderRadius: 10,
+      padding: 12,
+      paddingLeft: 28,
+      paddingRight: 28,
+      alignItems: "center",
+    },
+    hangupText: {
+      color: "#ffffff",
+      ...typeStyle("title3"),
+      fontWeight: "600",
+    },
+    incomingRoot: {
+      flex: 1,
+      backgroundColor: "#000000",
+      alignItems: "center",
+      justifyContent: "center",
+      padding: 24,
+    },
+    incomingAppLabel: {
+      ...typeStyle("callout"),
+      color: "#9ca3af",
+      marginBottom: 24,
+    },
+    incomingButtons: { flexDirection: "row", marginTop: 32 },
   };
 }
 
@@ -1012,17 +1168,183 @@ function MessagesTwoPane(props: MessagesTwoPaneProps): React.ReactElement {
   );
 }
 
+/** Favourites, honestly derived: there is no favourites verb in
+ * commsd, so the favourites are the most-called peers from the
+ * call history (top 3 by count, ties broken by recency). The UI
+ * says so ("Your most-called contacts") — pinning a favourite
+ * needs a commsd verb and is a follow-up. */
+function favouritesFrom(
+  calls: Call[],
+  max: number,
+): { peer: string; count: number; lastIndex: number }[] {
+  const byPeer = new Map<string, { count: number; lastIndex: number }>();
+  calls.forEach((c, i) => {
+    if (!c.peer) return;
+    const cur = byPeer.get(c.peer) || { count: 0, lastIndex: i };
+    cur.count += 1;
+    cur.lastIndex = i;
+    byPeer.set(c.peer, cur);
+  });
+  return [...byPeer.entries()]
+    .map(([peer, v]) => ({ peer, count: v.count, lastIndex: v.lastIndex }))
+    .sort((a, b) => b.count - a.count || b.lastIndex - a.lastIndex)
+    .slice(0, max);
+}
+
+/** The incoming-call state, FaceTime-style: a full-window dark
+ * view with the caller's avatar + name, the call kind, and
+ * Accept / Decline — it replaces the in-list banner, so the
+ * incoming call takes over the window until it is answered or
+ * declined. */
+function IncomingCallView(props: {
+  call: Call;
+  onAnswer: () => void;
+  onDecline: () => void;
+}): React.ReactElement {
+  const S = useCommsStyles();
+  const peer = props.call.peer || "Unknown";
+  const initial = (peer || "?").charAt(0).toUpperCase();
+  return (
+    <View style={S.incomingRoot}>
+      <Text style={S.incomingAppLabel}>Calls</Text>
+      <View style={[S.avatar, S.avatarLarge]}>
+        <Text style={S.avatarLargeText}>{initial}</Text>
+      </View>
+      <Text style={S.remoteName}>{shortSender(peer)}</Text>
+      <Text style={S.remoteState}>
+        Incoming {props.call.video ? "video" : "voice"} call
+        {props.call.rtc ? " (MatrixRTC)" : ""}
+      </Text>
+      <View style={S.incomingButtons}>
+        <Pressable
+          style={[S.ghost, S.danger, { marginRight: 8 }]}
+          onPress={props.onDecline}
+        >
+          <Text style={[S.ghostText, { color: "#ffffff" }]}>Decline</Text>
+        </Pressable>
+        <Pressable style={[S.button, { marginLeft: 8 }]} onPress={props.onAnswer}>
+          <Text style={S.buttonText}>Answer</Text>
+        </Pressable>
+      </View>
+    </View>
+  );
+}
+
+/** The in-call layout, FaceTime-style: the remote view fills the
+ * window, the self-view is a picture-in-picture tile, the
+ * controls sit at the bottom.
+ *
+ * Both videos use image sources the renderer + host painter
+ * already provide — no new surface is built here:
+ * - Remote: `<Image source="video:remote">` — the native-media
+ *   SHM writer (#331) writes the peer's frames to
+ *   /sevyn-remote-video and the painter draws them
+ *   (drawLiveVideoImage); with no frame yet it draws nothing, so
+ *   the peer's placeholder (avatar + name + media state) stays
+ *   visible underneath — the view is honest about what it shows.
+ * - Self: `<Image source="camera:live">` in the PiP — the call's
+ *   own media path runs camd's stream into the same
+ *   /sevyn-camera-frame SHM the preview reads, so the tile is
+ *   live once media connects; before that the "You" placeholder
+ *   shows.
+ * Voice calls have no video tiles — just the peer + state. */
+function InCallView(props: {
+  call: Call;
+  surfaceSize: { width: number; height: number };
+  onHangup: () => void;
+}): React.ReactElement {
+  const S = useCommsStyles();
+  const peer = props.call.peer || "Unknown";
+  const initial = (peer || "?").charAt(0).toUpperCase();
+  const mediaLine =
+    props.call.media === "connected"
+      ? "Media connected"
+      : props.call.media === "connecting"
+        ? "Connecting media…"
+        : "No media yet";
+  const remoteLive = props.call.video && props.call.media === "connected";
+  const selfLive = props.call.video && props.call.media === "connected";
+  return (
+    <View style={S.inCallRoot}>
+      <View style={S.remotePlaceholder}>
+        <View style={[S.avatar, S.avatarLarge]}>
+          <Text style={S.avatarLargeText}>{initial}</Text>
+        </View>
+        <Text style={S.remoteName}>{shortSender(peer)}</Text>
+        <Text style={S.remoteState}>
+          {props.call.video ? "Video call" : "Voice call"}
+          {props.call.rtc ? " · MatrixRTC" : ""}
+        </Text>
+        <Text style={S.remoteState}>{mediaLine}</Text>
+        {props.call.video && !remoteLive ? (
+          <Text style={S.remoteState}>
+            Remote video appears here when media connects.
+          </Text>
+        ) : null}
+      </View>
+      {remoteLive ? (
+        <Image
+          source="video:remote"
+          resizeMode="cover"
+          style={{
+            position: "absolute",
+            left: 0,
+            top: 0,
+            width: props.surfaceSize.width,
+            height: props.surfaceSize.height,
+          }}
+        />
+      ) : null}
+      {remoteLive ? (
+        <View style={S.remoteNamePill}>
+          <Text style={S.pillText}>{shortSender(peer)}</Text>
+        </View>
+      ) : null}
+      {props.call.video ? (
+        <View style={S.selfView}>
+          <View style={S.selfPlaceholder}>
+            <Text style={S.selfLabel}>You</Text>
+          </View>
+          {selfLive ? (
+            <Image
+              source="camera:live"
+              resizeMode="cover"
+              style={{
+                position: "absolute",
+                left: 0,
+                top: 0,
+                width: 160,
+                height: 120,
+              }}
+            />
+          ) : null}
+          <View style={S.selfTag}>
+            <Text style={S.selfTagText}>You</Text>
+          </View>
+        </View>
+      ) : null}
+      <View style={S.inCallControls}>
+        <Pressable style={S.hangupButton} onPress={props.onHangup}>
+          <Text style={S.hangupText}>Hang up</Text>
+        </Pressable>
+      </View>
+    </View>
+  );
+}
+
 export function Comms(): React.ReactElement {
   const S = useCommsStyles();
   const mode = Sevyn.appId; // messages | calls
   const isCalls = mode === "calls";
   const title = mode === "messages" ? "Messages" : "Calls";
-  // Voice/video is a toggle inside the one Calls app (Kevon,
-  // 2026-12-04) — video is the default. MatrixRTC (P5) is a second
-  // toggle: legacy calls go to SevynOS users and Element Web/Desktop;
-  // MatrixRTC calls go to Element X users via LiveKit.
-  const [wantVideo, setWantVideo] = React.useState<boolean>(true);
+  // Voice/video is a call-button row inside the one Calls app
+  // (Kevon, 2026-12-04) — each button starts the call with its
+  // kind. MatrixRTC (P5) is a toggle: legacy calls go to SevynOS
+  // users and Element Web/Desktop; MatrixRTC calls go to Element X
+  // users via LiveKit.
   const [wantMatrixRtc, setWantMatrixRtc] = React.useState<boolean>(false);
+  // The Allow prompt's "Not now" dismisses it for this mount —
+  // the calls list still works, just with no live background.
   const [status, setStatus] = React.useState<Status | null>(() => {
     const st = readStatus();
     Sevyn.log("COMMS app=" + mode + " loggedIn=" + (st && st.loggedIn ? "yes" : "no"));
@@ -1038,6 +1360,7 @@ export function Comms(): React.ReactElement {
   const [query, setQuery] = React.useState<string>("");
   const [error, setError] = React.useState<string>("");
   const [rcs, setRcs] = React.useState(() => readRcs());
+  const [consentDismissed, setConsentDismissed] = React.useState<boolean>(false);
 
   // P5 preview: the live camera background while Calls is open and
   // not on a call. The surface size follows the live window (the
@@ -1134,7 +1457,7 @@ export function Comms(): React.ReactElement {
 
   // New message: resolve (or create) the DM room for a Matrix ID
   // and open it, so the composer appears even when the room list
-  // is empty. Mirrors startCall's target input, but for messages.
+  // is empty. Mirrors startCallWith's target input, but for messages.
   async function startDm(): Promise<void> {
     if (!dmTarget.trim()) {
       setError("Enter a Matrix ID to message.");
@@ -1154,16 +1477,21 @@ export function Comms(): React.ReactElement {
     openRoom(data.roomId);
   }
 
-  async function startCall(): Promise<void> {
-    if (!target.trim()) {
+  // Start a call to a target with a kind — the call-button row,
+  // the favourite buttons, and a recent row all funnel here, so
+  // the kind always comes from the pressed button, never from a
+  // toggle that can drift from it.
+  async function startCallWith(targetValue: string, video: boolean): Promise<void> {
+    const to = targetValue.trim();
+    if (!to) {
       setError("Enter a Matrix ID or room ID to call.");
       return;
     }
     setError("");
-    const flag = wantVideo ? "--video" : "--audio";
+    const flag = video ? "--video" : "--audio";
     const verb = wantMatrixRtc ? "rtccall" : "call";
     const data = await cliJsonAsync<Call>(
-      "sevyn comms " + verb + " " + q(target.trim()) + " " + flag,
+      "sevyn comms " + verb + " " + q(to) + " " + flag,
     );
     if (!data || !data.callId) {
       setError("Could not start the call.");
@@ -1195,6 +1523,38 @@ export function Comms(): React.ReactElement {
 
   const incoming = calls.find((c) => c.state === "incoming");
   const active = calls.find((c) => c.state === "connected" || c.state === "ringing");
+  // The idle screen's lists: favourites are the most-called
+  // peers; recents are every finished call, newest first.
+  const favourites = favouritesFrom(calls, 3);
+  const recents = [...calls]
+    .reverse()
+    .filter(
+      (c) => c.state !== "incoming" && c.state !== "ringing" && c.state !== "connected",
+    );
+
+  // The idle screen sits on the live preview when it is up, so
+  // bare text over the video rides in dark pills (the Camera
+  // precedent) instead of the P2 text styles — the pills read
+  // over any frame, the P2 styles read over the plain background.
+  const overPreview = preview.previewActive;
+  function sectionHeader(label: string): React.ReactElement {
+    return overPreview ? (
+      <View style={S.sectionPill}>
+        <Text style={S.sectionPillText}>{label}</Text>
+      </View>
+    ) : (
+      <Text style={S.section}>{label}</Text>
+    );
+  }
+  function metaLine(text: string): React.ReactElement {
+    return overPreview ? (
+      <View style={[S.sectionPill, { marginTop: 0, marginBottom: 10 }]}>
+        <Text style={S.pillText}>{text}</Text>
+      </View>
+    ) : (
+      <Text style={S.meta}>{text}</Text>
+    );
+  }
 
   // Logged-in Messages is the two-pane app (P4); the scroll view
   // below serves the login form and Calls only.
@@ -1222,6 +1582,29 @@ export function Comms(): React.ReactElement {
     );
   }
 
+  // P5 FaceTime UI: an incoming or active call takes over the
+  // window — the full-window incoming view, then the in-call
+  // layout (remote view + self-view PiP + hang up). The idle
+  // screen below only renders when no call is live.
+  if (isCalls && status && status.loggedIn && incoming) {
+    return (
+      <IncomingCallView
+        call={incoming}
+        onAnswer={() => void answer(incoming.callId)}
+        onDecline={() => void hangup(incoming.callId)}
+      />
+    );
+  }
+  if (isCalls && status && status.loggedIn && active && !incoming) {
+    return (
+      <InCallView
+        call={active}
+        surfaceSize={surfaceSize}
+        onHangup={() => void hangup(active.callId)}
+      />
+    );
+  }
+
   // P5 preview: when the stream is up, the live image is the
   // full-window background and the calls list sits on top of it —
   // FaceTime on a Mac. The page background goes transparent (the
@@ -1233,158 +1616,176 @@ export function Comms(): React.ReactElement {
     : S.page;
   const page = (
     <ScrollView style={pageStyle}>
-      <Text style={S.title}>{title}</Text>
-      <Text style={S.sub}>
-        {isCalls
-          ? "Calls over Matrix — SevynOS to SevynOS, Element X via MatrixRTC."
-          : "Messages — end-to-end encrypted."}
-      </Text>
+      {overPreview ? (
+        <View style={S.pill}>
+          <Text style={S.pillTitle}>{title}</Text>
+          <Text style={S.pillText}>
+            {isCalls
+              ? "Calls over Matrix — SevynOS to SevynOS, Element X via MatrixRTC."
+              : "Messages — end-to-end encrypted."}
+          </Text>
+          {isCalls && status && status.loggedIn ? (
+            <Text style={S.pillMeta}>
+              Logged in as {status.sevynIdHandle || status.userId}
+            </Text>
+          ) : null}
+        </View>
+      ) : (
+        <React.Fragment>
+          <Text style={S.title}>{title}</Text>
+          <Text style={S.sub}>
+            {isCalls
+              ? "Calls over Matrix — SevynOS to SevynOS, Element X via MatrixRTC."
+              : "Messages — end-to-end encrypted."}
+          </Text>
+        </React.Fragment>
+      )}
 
       {!status || !status.loggedIn ? (
         <LoginForm onLoggedIn={onLoggedIn} setError={setError} />
       ) : (
         <View>
-          <Text style={S.meta}>
-            Logged in as {status.sevynIdHandle || status.userId} · {status.homeserver}
-          </Text>
+          {overPreview ? null : (
+            <Text style={S.meta}>
+              Logged in as {status.sevynIdHandle || status.userId} · {status.homeserver}
+            </Text>
+          )}
           <Pressable style={S.ghost} onPress={refresh}>
             <Text style={S.ghostText}>Refresh</Text>
           </Pressable>
 
-          <View>
-            {incoming ? (
-              <View style={S.card}>
-                <Text style={S.name}>
-                  Incoming {incoming.video ? "video" : "voice"} call
-                  {incoming.rtc ? " (MatrixRTC)" : ""}
-                </Text>
-                <Text style={S.body}>From {incoming.peer || "unknown"}</Text>
-                <Pressable style={S.button} onPress={() => answer(incoming.callId)}>
-                  <Text style={S.buttonText}>Answer</Text>
-                </Pressable>
-                <Pressable
-                  style={[S.ghost, S.danger]}
-                  onPress={() => hangup(incoming.callId)}
-                >
-                  <Text style={[S.ghostText, { color: "#ffffff" }]}>Decline</Text>
-                </Pressable>
-              </View>
-            ) : null}
-            {active && !incoming ? (
-              <View style={S.card}>
-                <Text style={S.name}>
-                  {active.video ? "Video call" : "Voice call"} — {active.state}
-                  {active.rtc ? " (MatrixRTC)" : ""}
-                </Text>
-                <Text style={S.body}>With {active.peer || "unknown"}</Text>
-                <Text style={S.meta}>
-                  {active.media === "connected"
-                    ? "Media connected"
-                    : active.media === "connecting"
-                      ? "Connecting media…"
-                      : "No media yet"}
-                </Text>
-                {wantVideo ? (
-                  <Text style={S.note}>
-                    Video shows in the call window (Chromium) — this window holds the
-                    controls.
-                  </Text>
-                ) : null}
-                <Pressable
-                  style={[S.ghost, S.danger]}
-                  onPress={() => hangup(active.callId)}
-                >
-                  <Text style={[S.ghostText, { color: "#ffffff" }]}>Hang up</Text>
-                </Pressable>
-              </View>
-            ) : null}
-            {!incoming && !active ? (
-              <View>
-                <Text style={S.section}>START A CALL</Text>
-                <View style={S.card}>
-                  <View style={S.toggleRow}>
-                    <Pressable
-                      style={[
-                        S.toggle,
-                        wantVideo ? S.toggleOn : S.toggleOff,
-                        { marginRight: 6 },
-                      ]}
-                      onPress={() => setWantVideo(true)}
-                    >
-                      <Text style={wantVideo ? S.buttonText : S.ghostText}>Video</Text>
-                    </Pressable>
-                    <Pressable
-                      style={[
-                        S.toggle,
-                        !wantVideo ? S.toggleOn : S.toggleOff,
-                        { marginLeft: 6 },
-                      ]}
-                      onPress={() => setWantVideo(false)}
-                    >
-                      <Text style={!wantVideo ? S.buttonText : S.ghostText}>Voice</Text>
-                    </Pressable>
-                  </View>
-                  <View style={S.toggleRow}>
-                    <Pressable
-                      style={[
-                        S.toggle,
-                        !wantMatrixRtc ? S.toggleOn : S.toggleOff,
-                        { marginRight: 6 },
-                      ]}
-                      onPress={() => setWantMatrixRtc(false)}
-                    >
-                      <Text style={!wantMatrixRtc ? S.buttonText : S.ghostText}>
-                        Legacy
-                      </Text>
-                    </Pressable>
-                    <Pressable
-                      style={[
-                        S.toggle,
-                        wantMatrixRtc ? S.toggleOn : S.toggleOff,
-                        { marginLeft: 6 },
-                      ]}
-                      onPress={() => setWantMatrixRtc(true)}
-                    >
-                      <Text style={wantMatrixRtc ? S.buttonText : S.ghostText}>
-                        MatrixRTC
-                      </Text>
-                    </Pressable>
-                  </View>
-                  <TextInput
-                    style={S.input}
-                    placeholder="@friend:sevynid.com or room ID"
-                    value={target}
-                    onChangeText={setTarget}
-                  />
-                  <Pressable style={S.button} onPress={startCall}>
-                    <Text style={S.buttonText}>
-                      Call {wantVideo ? "(video)" : "(voice)"}
-                    </Text>
-                  </Pressable>
-                  <Text style={S.note}>
-                    Legacy calls go to SevynOS users and Element Web/Desktop. MatrixRTC
-                    calls go to Element X users, via LiveKit.
-                  </Text>
-                </View>
-                {calls.length > 0 ? (
-                  <View>
-                    <Text style={S.section}>RECENT CALLS</Text>
-                    {calls.slice(-5).map((c) => (
-                      <View key={c.callId} style={S.card}>
-                        <Text style={S.name}>
-                          {c.video ? "Video" : "Voice"} · {c.state}
-                          {c.rtc ? " · MatrixRTC" : ""}
-                        </Text>
+          {preview.cameraPermitted && !preview.consentGranted && !consentDismissed ? (
+            <View style={S.card}>
+              <Text style={S.name}>Allow Calls to use your camera?</Text>
+              <Text style={S.body}>
+                Your camera is the background of this screen while Calls is open — the
+                live preview behind your calls. Nothing is recorded or sent.
+              </Text>
+              <Pressable style={S.button} onPress={preview.grantConsent}>
+                <Text style={S.buttonText}>Allow camera</Text>
+              </Pressable>
+              <Pressable style={S.ghost} onPress={() => setConsentDismissed(true)}>
+                <Text style={S.ghostText}>Not now</Text>
+              </Pressable>
+            </View>
+          ) : null}
+
+          {sectionHeader("START A CALL")}
+          <View style={S.card}>
+            <View style={S.toggleRow}>
+              <Pressable
+                style={[S.button, { flex: 1, marginRight: 6 }]}
+                onPress={() => void startCallWith(target, true)}
+              >
+                <Text style={S.buttonText}>Video call</Text>
+              </Pressable>
+              <Pressable
+                style={[S.ghost, { flex: 1, marginLeft: 6 }]}
+                onPress={() => void startCallWith(target, false)}
+              >
+                <Text style={S.ghostText}>Voice call</Text>
+              </Pressable>
+            </View>
+            <View style={S.toggleRow}>
+              <Pressable
+                style={[
+                  S.toggle,
+                  !wantMatrixRtc ? S.toggleOn : S.toggleOff,
+                  { marginRight: 6 },
+                ]}
+                onPress={() => setWantMatrixRtc(false)}
+              >
+                <Text style={!wantMatrixRtc ? S.buttonText : S.ghostText}>Legacy</Text>
+              </Pressable>
+              <Pressable
+                style={[
+                  S.toggle,
+                  wantMatrixRtc ? S.toggleOn : S.toggleOff,
+                  { marginLeft: 6 },
+                ]}
+                onPress={() => setWantMatrixRtc(true)}
+              >
+                <Text style={wantMatrixRtc ? S.buttonText : S.ghostText}>MatrixRTC</Text>
+              </Pressable>
+            </View>
+            <TextInput
+              style={S.input}
+              placeholder="@friend:sevynid.com or room ID"
+              value={target}
+              onChangeText={setTarget}
+            />
+            <Text style={S.note}>
+              Legacy calls go to SevynOS users and Element Web/Desktop. MatrixRTC calls go
+              to Element X users, via LiveKit.
+            </Text>
+          </View>
+
+          {favourites.length > 0 ? (
+            <View>
+              {sectionHeader("FAVOURITES")}
+              {metaLine("Your most-called contacts.")}
+              {favourites.map((f) => {
+                const initial = (f.peer || "?").charAt(0).toUpperCase();
+                return (
+                  <View key={f.peer} style={S.card}>
+                    <View style={S.row}>
+                      <View style={[S.avatar, S.avatarPlain]}>
+                        <Text style={S.avatarText}>{initial}</Text>
+                      </View>
+                      <View style={{ flex: 1, marginLeft: 10 }}>
+                        <Text style={S.name}>{shortSender(f.peer)}</Text>
                         <Text style={S.meta}>
-                          {c.direction} · {c.peer || c.roomId}
+                          {f.count} {f.count === 1 ? "call" : "calls"}
                         </Text>
                       </View>
-                    ))}
+                      <Pressable
+                        style={[S.ghost, S.mini, { marginRight: 6 }]}
+                        onPress={() => void startCallWith(f.peer, false)}
+                      >
+                        <Text style={S.miniGhostText}>Voice</Text>
+                      </Pressable>
+                      <Pressable
+                        style={[S.button, S.mini]}
+                        onPress={() => void startCallWith(f.peer, true)}
+                      >
+                        <Text style={S.miniButtonText}>Video</Text>
+                      </Pressable>
+                    </View>
                   </View>
-                ) : null}
-              </View>
-            ) : null}
-          </View>
+                );
+              })}
+            </View>
+          ) : null}
+
+          {recents.length > 0 ? (
+            <View>
+              {sectionHeader("RECENT CALLS")}
+              {recents.map((c) => {
+                const peer = c.peer || c.roomId;
+                const initial = (peer || "?").charAt(0).toUpperCase();
+                return (
+                  <Pressable
+                    key={c.callId}
+                    style={S.card}
+                    onPress={() => void startCallWith(peer, c.video)}
+                  >
+                    <View style={S.row}>
+                      <View style={[S.avatar, S.avatarPlain]}>
+                        <Text style={S.avatarText}>{initial}</Text>
+                      </View>
+                      <View style={{ flex: 1, marginLeft: 10 }}>
+                        <Text style={S.name}>{shortSender(peer)}</Text>
+                        <Text style={S.meta}>
+                          {c.video ? "Video" : "Voice"} · {c.direction} · {c.state}
+                          {c.rtc ? " · MatrixRTC" : ""}
+                        </Text>
+                      </View>
+                    </View>
+                  </Pressable>
+                );
+              })}
+            </View>
+          ) : null}
 
           <Pressable style={S.ghost} onPress={logout}>
             <Text style={S.ghostText}>Log out</Text>
@@ -1392,10 +1793,19 @@ export function Comms(): React.ReactElement {
         </View>
       )}
       {error ? <Text style={S.error}>{error}</Text> : null}
-      <Text style={S.note}>
-        Working titles — Kevon picks the final app names. Calls to Element X use MatrixRTC
-        + LiveKit (P5).
-      </Text>
+      {overPreview ? (
+        <View style={[S.sectionPill, { marginTop: 12, marginBottom: 0 }]}>
+          <Text style={S.pillText}>
+            Working titles — Kevon picks the final app names. Calls to Element X use
+            MatrixRTC + LiveKit (P5).
+          </Text>
+        </View>
+      ) : (
+        <Text style={S.note}>
+          Working titles — Kevon picks the final app names. Calls to Element X use
+          MatrixRTC + LiveKit (P5).
+        </Text>
+      )}
     </ScrollView>
   );
   if (preview.previewActive) {
