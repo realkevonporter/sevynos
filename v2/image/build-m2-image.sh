@@ -324,6 +324,12 @@ ln -s busybox "$STAGE/bin/poweroff"
 # libgbm/libdrm/libudev/libxkbcommon/libwayland-server/libpixman
 # libs come along); Weston is NOT staged — no weston binary, no
 # drm-backend, no desktop-shell, no weston-keyboard.
+# EGL: Smithay's EGL backend dlopens libEGL.so.1 at runtime, so it is
+# NOT a DT_NEEDED link of sevyn-compositor and the closure misses it.
+# The m2 host is built CPU-only (no SEVYN_HAVE_EGL), so it does not
+# link EGL either — in the Genesis image these arrive through the
+# host's closure. Stage them explicitly here so their transitive deps
+# (libGLdispatch, ...) come along too.
 python3 "$ROOT/image/copy-closure.py" "$SYSROOT" "$STAGE" \
   "$SYSROOT/usr/sbin/seatd:/usr/sbin/seatd" \
   "$SYSROOT/usr/lib/systemd/systemd-udevd:/usr/lib/systemd/systemd-udevd" \
@@ -332,7 +338,10 @@ python3 "$ROOT/image/copy-closure.py" "$SYSROOT" "$STAGE" \
   "$BUILD_TMP/sevyn-statusd:/usr/local/bin/sevyn-statusd" \
   "$BUILD_TMP/sevyn-status-client:/usr/local/bin/sevyn-status-client" \
   "$BUILD_TMP/sevyn-rn-host:/usr/local/bin/sevyn-rn-host" \
-  "$BUILD_TMP/sevyn:/usr/local/bin/sevyn"
+  "$BUILD_TMP/sevyn:/usr/local/bin/sevyn" \
+  "$SYSROOT/usr/lib/x86_64-linux-gnu/libEGL.so.1:/usr/lib/x86_64-linux-gnu/libEGL.so.1" \
+  "$SYSROOT/usr/lib/x86_64-linux-gnu/libGLESv2.so.2:/usr/lib/x86_64-linux-gnu/libGLESv2.so.2" \
+  "$SYSROOT/usr/lib/x86_64-linux-gnu/libwayland-egl.so.1:/usr/lib/x86_64-linux-gnu/libwayland-egl.so.1"
 
 cp "$BUILD_TMP/shell-dist/shell.hbc" "$STAGE/usr/share/sevyn/shell/shell.hbc"
 cp "$BUILD_TMP/shell-dist/lock.hbc" "$STAGE/usr/share/sevyn/shell/lock.hbc"
@@ -428,8 +437,15 @@ ldconfig -r "$STAGE" 2>/dev/null || echo "warning: ldconfig -r failed (continuin
 #  3. the staged compositor's .so closure resolves INSIDE the stage
 #     (the staged loader + the stage lib dirs — the copy-closure
 #     silently skips "not found" libs, so re-prove it here).
+#  4. libEGL.so.1 / libGLESv2.so.2 / libwayland-egl.so.1 are staged
+#     (Smithay dlopens libEGL at runtime — it is NOT a DT_NEEDED of
+#     the compositor, so check 3 cannot see it; a missing libEGL
+#     crashes Genesis at startup, not at build time).
 [ -x "$STAGE/usr/local/bin/sevyn-compositor" ] || { echo "error: sevyn-compositor not staged at /usr/local/bin/sevyn-compositor" >&2; exit 1; }
 [ ! -e "$STAGE/usr/bin/weston" ] || { echo "error: Weston binary staged in the M2 image ($STAGE/usr/bin/weston) — this image ships Genesis only" >&2; exit 1; }
+[ -f "$STAGE/usr/lib/x86_64-linux-gnu/libEGL.so.1" ] || { echo "error: libEGL.so.1 not staged (Smithay dlopens it at runtime; install libegl1)" >&2; exit 1; }
+[ -f "$STAGE/usr/lib/x86_64-linux-gnu/libGLESv2.so.2" ] || { echo "error: libGLESv2.so.2 not staged (Smithay's GLES renderer needs it; install libgles2)" >&2; exit 1; }
+[ -f "$STAGE/usr/lib/x86_64-linux-gnu/libwayland-egl.so.1" ] || { echo "error: libwayland-egl.so.1 not staged (Smithay's Wayland EGL integration needs it; install libwayland-egl1)" >&2; exit 1; }
 _GENESIS_STAGED_LIST="$("$STAGE/lib64/ld-linux-x86-64.so.2" --list --library-path "$STAGE/usr/lib/x86_64-linux-gnu:$STAGE/lib/x86_64-linux-gnu" "$STAGE/usr/local/bin/sevyn-compositor" 2>&1)"
 _GENESIS_STAGED_MISSING="$(printf '%s\n' "$_GENESIS_STAGED_LIST" | grep '=> not found' || true)"
 if [ -n "$_GENESIS_STAGED_MISSING" ]; then
