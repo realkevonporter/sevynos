@@ -28,8 +28,9 @@
 //      LAUNCH files, and the main area does NOT change (no "Starting…"
 //      without a real launch — M3 behaviour, see note above). (S1
 //      deleted the host's setCursor, so there is no cursor log line
-//      to assert any more — Genesis draws its own cursor; on Weston
-//      the pointer is invisible to screendumps and the log.)
+//      to assert any more — Genesis draws its own cursor, and it IS
+//      visible in the screendumps (the click section moves it to a
+//      corner before the diff shots for exactly this reason).
 //   5. Status is live: SETs injected on the host control serial change
 //      the tray (pixel diff in the tray region).
 //   6. Keys reach the focused control: after clicking Files, Tab moves
@@ -258,7 +259,7 @@ async function main() {
       "-machine",
       `q35,accel=${ACCEL}`,
       "-m",
-      "512",
+      "2048",
       "-smp",
       "2",
       "-kernel",
@@ -309,7 +310,18 @@ async function main() {
   };
   process.on("exit", cleanup);
 
-  // 1. Boot + shell mounted.
+  // 1. Boot + compositor READY + shell mounted.
+  // Genesis is the compositor now (Weston removed 2026-12-06): wait
+  // for its SEVYN READY marker first, so a compositor failure fails
+  // here with the log tail instead of surfacing as a generic
+  // "shell never mounted".
+  const compositorReady = await waitForLog(/SEVYN READY/, 280000);
+  if (!check("boot: compositor READY (SEVYN READY)", !!compositorReady)) {
+    console.error(readLog().slice(-3000));
+    cleanup();
+    finish(false);
+    return;
+  }
   const ready = await waitForLog(/SEVYNOS_M2_READY/, 280000);
   if (!check("boot: shell mounted (SEVYNOS_M2_READY)", !!ready)) {
     console.error(readLog().slice(-3000));
@@ -365,18 +377,22 @@ async function main() {
     // A re-send must be a GENUINE re-press: send btn up (and sleep
     // ~100 ms) before each re-send. A duplicate down with no
     // intervening up is filtered by libinput as a no-transition
-    // press, so Weston never sees it — the #243 retry sent down,
+    // press, so libinput never sees it — the #243 retry sent down,
     // waited, sent down again, and the retry never reached the
     // guest (m2 on #234 rebased head: both attempts unconfirmed).
     // Re-assert the pointer position before EVERY attempt (m9
     // pressConfirmed): the lost-press mode on #336 is a motion that
     // never landed — the pointer stays on the empty main area,
     // which is outside the shell's Pressable-only input region, so
-    // Weston drops the button and the host never logs "HOST pointer
-    // down". A single motion before the loop is not enough under
-    // TCG; the retries pressed at the same unmoved position and all
-    // failed identically. Re-sending the motion per attempt puts the
-    // pointer on the tile (a Pressable) before each press.
+    // the compositor drops the button and the host never logs "HOST
+    // pointer down". A single motion before the loop is not enough
+    // under TCG; the retries pressed at the same unmoved position
+    // and all failed identically. Re-sending the motion per attempt
+    // puts the pointer on the tile (a Pressable) before each press.
+    // (The lost-press mode on #336 was Weston not forwarding
+    // motion/button at all — diagnosed twice, then the check moved
+    // to Genesis 2026-12-06. The per-attempt re-send stays as
+    // defence against the same class under TCG slowness.)
     // The starting line count is captured ONCE, before the first
     // attempt (m9 pressConfirmed): a marker that lands after attempt
     // 1's window expires but before the retry's capture would
@@ -559,6 +575,15 @@ async function main() {
   // in this image it returns false — so a click here logs LAUNCH
   // but shows no "Starting…".
   // (Real launching, with the "Starting…" state, is m3-check's job.)
+  // Move the pointer to the top-left corner before the before-shot:
+  // Genesis draws its own cursor and it IS in the screendump, so the
+  // before-shot and the after-shot must have the cursor in the same
+  // place — (0,0), outside the main-area diff region — or the cursor
+  // arrow alone (~147 px) fails the main-area-unchanged check below.
+  // (0,0) is outside the shell's Pressable-only input region, so
+  // this motion changes no focus.
+  await moveTo(0, 0, W, H);
+  await sleep(500);
   const shotBefore = await shot(qmp, join(OUT, "m2-shot-before-click.ppm"));
   {
     const before = logLines().length;

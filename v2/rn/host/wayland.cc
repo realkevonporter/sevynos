@@ -1954,26 +1954,12 @@ bool Wayland::dispatch(int timeoutMs) {
             strerror(errno));
     return false;
   }
-  // TEMPORARY DIAGNOSTIC counter (m2 lost-press, #336): see the POLLIN
-  // branch below. MUST be reverted before merging.
-  static int diagPollIn = 0;
   if (pfd.revents & POLLIN) {
-    int nd = wl_display_dispatch(display_);
-    if (nd < 0) {
+    if (wl_display_dispatch(display_) < 0) {
       logLine("WAYLAND dispatch failed (display_error=%d errno=%d %s)",
               wl_display_get_error(display_), errno, strerror(errno));
       return false;
     }
-    // TEMPORARY DIAGNOSTIC (m2 lost-press, #336): log dispatch-loop
-    // activity so the m2 job log shows whether Wayland events arrive at
-    // the socket after the initial enter. wl_display_dispatch returns
-    // the number of events dispatched. Throttled (first + every 50th
-    // POLLIN) because frame callbacks make POLLIN frequent. MUST be
-    // reverted before merging.
-    ++diagPollIn;
-    if (diagPollIn == 1 || diagPollIn % 50 == 0)
-      logLine("WAYLAND DIAG dispatch poll POLLIN n=%d dispatched=%d",
-              diagPollIn, nd);
   }
   if (wl_display_dispatch_pending(display_) < 0) {
     logLine("WAYLAND dispatch_pending failed (display_error=%d errno=%d %s)",

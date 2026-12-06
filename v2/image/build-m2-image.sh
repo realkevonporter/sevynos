@@ -1,5 +1,6 @@
 #!/bin/sh
-# Build the SevynOS v2 M2 image: kernel + initramfs with Weston, the
+# Build the SevynOS v2 M2 image: kernel + initramfs with Genesis
+# (sevyn-compositor, the one and only shipping compositor), the
 # status service, and the React Native shell host (Hermes + Yoga +
 # Wayland + CPU raster) running the shell bundle.
 #
@@ -12,11 +13,17 @@
 # focused control.
 #
 # Structure mirrors build-m1-image.sh (kernel selection, staging,
-# modules, weston.ini); the M1 test client is replaced by the RN host
+# modules); the M1 test client is replaced by the RN host
 # + shell bundle. The M1 image is untouched.
 #
 # Requirements (on top of the M1 list): cmake, node (for the shell
-# bundle build), libfreetype-dev, libpng-dev, libwayland-dev.
+# bundle build), libfreetype-dev, libpng-dev, libwayland-dev, plus
+# the Genesis compositor build: the Rust toolchain (build-deps.sh
+# installs rustup 1.100.0), curl/sha256sum/tar (fetch-genesis.sh),
+# and the compositor -dev packages (libwayland-dev, libxkbcommon-dev,
+# libudev-dev, libinput-dev, libgbm-dev, libseat-dev, libdrm-dev,
+# libpixman-1-dev, libegl-dev, libgles-dev — the workflow installs
+# them; this script verifies them before building).
 # The Hermes/Yoga deps are built by v2/rn/host/build-deps.sh into
 # v2/rn/host/deps (SEVYN_V2_DEPS_DIR); this script runs it if the
 # marker is absent. CI caches that dir (see .github/workflows/v2-m2.yml).
@@ -53,13 +60,13 @@ for tool in busybox cpio gcc g++ pkg-config wayland-scanner python3 zstd modinfo
     exit 1
   }
 done
-for f in "$SYSROOT/usr/bin/weston" "$SYSROOT/usr/sbin/seatd" \
+for f in "$SYSROOT/usr/sbin/seatd" \
          "$SYSROOT/usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml" \
          "$SYSROOT/usr/share/wayland-protocols/stable/presentation-time/presentation-time.xml" \
          "$SYSROOT/usr/share/wayland-protocols/staging/ext-session-lock/ext-session-lock-v1.xml" \
          "$SYSROOT/usr/share/wayland-protocols/unstable/xdg-output/xdg-output-unstable-v1.xml"; do
   if [ ! -f "$f" ]; then
-    echo "error: missing $f (install weston, seatd, wayland-protocols)" >&2
+    echo "error: missing $f (install seatd, wayland-protocols)" >&2
     exit 1
   fi
 done
@@ -87,6 +94,95 @@ fi
 HERMES_SRC="$(ls -d "$DEPS_DIR"/src/hermes-*/)"
 [ -x "$PREFIX/bin/hermesc" ] || { echo "error: $PREFIX/bin/hermesc missing" >&2; exit 1; }
 [ -f "$PREFIX/lib/libyogacore.a" ] || { echo "error: libyogacore.a missing" >&2; exit 1; }
+
+# --- Genesis compositor ---------------------------------------------------
+# Fetch the pinned Genesis tree (fetch-genesis.sh verifies the
+# tarball sha256 from v2/image/genesis-pin.txt before extracting;
+# SEVYN_GENESIS_SRC overrides with a local checkout, validated the
+# same way) and build sevyn-compositor from it — the documented
+# build is `cargo build --release --locked` in compositor/
+# (compositor/README.md; the plan's "Cargo in the image build + CI"
+# section prescribes exactly this, plus staging the binary with its
+# .so closure via copy-closure.py). The pin is NOT bumped here.
+# M2 runs under Genesis since 2026-12-06: Weston was removed from
+# this image — its input path drops pointer motion/button after the
+# first enter (the m2 lost-press), and the product never ships
+# Weston. The m2 check proves the shell against the compositor the
+# device actually runs.
+GENESIS_TREE="$(sh "$ROOT/image/fetch-genesis.sh" tree "$BUILD_TMP/genesis")" \
+  || { echo "error: Genesis fetch failed (see fetch-genesis.sh)" >&2; exit 1; }
+[ -f "$GENESIS_TREE/compositor/Cargo.toml" ] || { echo "error: fetched Genesis tree has no compositor/Cargo.toml ($GENESIS_TREE)" >&2; exit 1; }
+[ -f "$GENESIS_TREE/compositor/Cargo.lock" ] || { echo "error: fetched Genesis tree has no compositor/Cargo.lock ($GENESIS_TREE)" >&2; exit 1; }
+GENESIS_PIN="$(grep -v '^[[:space:]]*#' "$ROOT/image/genesis-pin.txt" | grep -v '^[[:space:]]*$' | head -n 1)"
+echo "Genesis pin: $GENESIS_PIN"
+# System -dev packages the compositor build needs (plan's list +
+# libdrm-dev + libpixman-1-dev, from the standalone check's guest
+# list): libseat-sys probes pkg-config libseat, drm-sys probes
+# libdrm, gbm/input/udev/xkbcommon/wayland link their unversioned
+# .so symlinks, pixman-sys links -lpixman-1. The workflow owns
+# installing them; this script only verifies.
+GENESIS_DEPS_MISSING=""
+for _pc in wayland-server wayland-client wayland-egl xkbcommon libudev libinput gbm libseat libdrm; do
+  if ! PKG_CONFIG_PATH="$SYSROOT/usr/lib/x86_64-linux-gnu/pkgconfig:$SYSROOT/usr/lib/pkgconfig:$SYSROOT/usr/share/pkgconfig" pkg-config --exists "$_pc" 2>/dev/null; then
+    GENESIS_DEPS_MISSING="$GENESIS_DEPS_MISSING $_pc"
+  fi
+done
+[ -e "$SYSROOT/usr/lib/x86_64-linux-gnu/libpixman-1.so" ] || GENESIS_DEPS_MISSING="$GENESIS_DEPS_MISSING libpixman-1.so"
+if [ -n "$GENESIS_DEPS_MISSING" ]; then
+  echo "error: Genesis build needs system dev packages not present in $SYSROOT (missing:$GENESIS_DEPS_MISSING)" >&2
+  echo "  install: sudo apt-get install -y libwayland-dev libxkbcommon-dev libudev-dev libinput-dev libgbm-dev libseat-dev libdrm-dev libpixman-1-dev" >&2
+  exit 1
+fi
+# Toolchain: the fetched tree's rust-toolchain.toml pins channel
+# "stable", but this image's Rust toolchain is 1.100.0
+# (build-deps.sh installs ONLY 1.100.0 — no `stable` toolchain is
+# present, so an unpinned build would make rustup download one
+# mid-build). Pin the build to the toolchain build-deps.sh
+# installed, read from the sevynos pin file.
+GENESIS_TOOLCHAIN="$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' "$ROOT/rn/host-rs/rust-toolchain.toml" 2>/dev/null | head -n 1)"
+if [ -n "$GENESIS_TOOLCHAIN" ] && command -v rustup >/dev/null 2>&1; then
+  if ! rustup toolchain list 2>/dev/null | grep -q "^$GENESIS_TOOLCHAIN"; then
+    echo "error: Rust toolchain $GENESIS_TOOLCHAIN not installed (run v2/rn/host/build-deps.sh as the runner user first — it installs rustup $GENESIS_TOOLCHAIN)" >&2
+    exit 1
+  fi
+  echo "Genesis build toolchain: $GENESIS_TOOLCHAIN (sevynos pin; genesis repo pins stable, not installed)"
+elif [ -n "$GENESIS_TOOLCHAIN" ]; then
+  echo "warning: rustup not on PATH — cannot pin the Genesis build to $GENESIS_TOOLCHAIN; cargo's own toolchain applies" >&2
+else
+  echo "warning: $ROOT/rn/host-rs/rust-toolchain.toml not found — Genesis build uses the fetched tree's own toolchain file" >&2
+fi
+# Scratch target dir under $BUILD_TMP, not the fetched tree's
+# target/: this script runs under sudo, so a shared target dir
+# would come back root-owned and break the next runner-user cargo
+# build. RUSTUP_TOOLCHAIN is exported only inside this subshell,
+# so no later step inherits it.
+(
+  [ -n "${GENESIS_TOOLCHAIN:-}" ] && command -v rustup >/dev/null 2>&1 && export RUSTUP_TOOLCHAIN="$GENESIS_TOOLCHAIN"
+  cd "$GENESIS_TREE/compositor" || { echo "error: cannot cd to $GENESIS_TREE/compositor" >&2; exit 1; }
+  CARGO_TARGET_DIR="$BUILD_TMP/cargo-target-genesis" \
+    cargo build --release --locked \
+    || { echo "error: sevyn-compositor cargo build failed" >&2; exit 1; }
+)
+cp "$BUILD_TMP/cargo-target-genesis/release/sevyn-compositor" "$BUILD_TMP/sevyn-compositor"
+[ -x "$BUILD_TMP/sevyn-compositor" ] || { echo "error: sevyn-compositor binary not built" >&2; exit 1; }
+# Fail loudly on an INCOMPLETE closure: the sysroot loader's
+# --list reports a missing library as "=> not found" but still
+# exits 0, and copy-closure.py silently skips those lines — so
+# check explicitly here, before anything is staged. A missing .so
+# must fail this build, never ship as a compositor that dies at
+# first exec on the device.
+_GENESIS_LOADER=""
+for _l in "$SYSROOT/lib64/ld-linux-x86-64.so.2" "$SYSROOT/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2" /lib64/ld-linux-x86-64.so.2; do
+  if [ -x "$_l" ]; then _GENESIS_LOADER="$_l"; break; fi
+done
+[ -n "$_GENESIS_LOADER" ] || { echo "error: no dynamic loader found for sysroot $SYSROOT" >&2; exit 1; }
+_GENESIS_MISSING="$("$_GENESIS_LOADER" --list --library-path "$SYSROOT/lib/x86_64-linux-gnu:$SYSROOT/usr/lib/x86_64-linux-gnu:$SYSROOT/lib:$SYSROOT/usr/lib" "$BUILD_TMP/sevyn-compositor" 2>&1 | grep '=> not found' || true)"
+if [ -n "$_GENESIS_MISSING" ]; then
+  echo "error: sevyn-compositor has unresolved libraries (incomplete .so closure):" >&2
+  echo "$_GENESIS_MISSING" >&2
+  exit 1
+fi
+echo "Genesis compositor built: $(ls -l "$BUILD_TMP/sevyn-compositor" | awk '{print $5}') bytes, closure complete"
 
 # --- compile the SevynOS programs -----------------------------------------
 wayland-scanner client-header \
@@ -207,7 +303,7 @@ fi
 
 # --- stage the rootfs ------------------------------------------------------
 mkdir -p "$STAGE/bin" "$STAGE/proc" "$STAGE/sys" "$STAGE/dev" "$STAGE/run" \
-         "$STAGE/tmp" "$STAGE/etc/xdg/weston" "$STAGE/usr/local/bin" \
+         "$STAGE/tmp" "$STAGE/usr/local/bin" \
          "$STAGE/usr/share/sevyn/shell"
 
 if [ -x "$SYSROOT/bin/busybox" ]; then
@@ -224,15 +320,15 @@ ln -s busybox "$STAGE/bin/poweroff"
 # Binaries + their shared-library closure (from the sysroot). The host
 # binary is included so its runtime libs (wayland-client, freetype,
 # libpng) are staged with it.
+# Genesis: sevyn-compositor joins the closure (its libseat/libinput/
+# libgbm/libdrm/libudev/libxkbcommon/libwayland-server/libpixman
+# libs come along); Weston is NOT staged — no weston binary, no
+# drm-backend, no desktop-shell, no weston-keyboard.
 python3 "$ROOT/image/copy-closure.py" "$SYSROOT" "$STAGE" \
-  "$SYSROOT/usr/bin/weston:/usr/bin/weston" \
   "$SYSROOT/usr/sbin/seatd:/usr/sbin/seatd" \
   "$SYSROOT/usr/lib/systemd/systemd-udevd:/usr/lib/systemd/systemd-udevd" \
   "$SYSROOT/usr/bin/udevadm:/usr/bin/udevadm" \
-  "$SYSROOT/usr/lib/x86_64-linux-gnu/libweston-13/drm-backend.so:/usr/lib/x86_64-linux-gnu/libweston-13/drm-backend.so" \
-  "$SYSROOT/usr/lib/x86_64-linux-gnu/weston/desktop-shell.so:/usr/lib/x86_64-linux-gnu/weston/desktop-shell.so" \
-  "$SYSROOT/usr/libexec/weston-desktop-shell:/usr/libexec/weston-desktop-shell" \
-  "$SYSROOT/usr/libexec/weston-keyboard:/usr/libexec/weston-keyboard" \
+  "$BUILD_TMP/sevyn-compositor:/usr/local/bin/sevyn-compositor" \
   "$BUILD_TMP/sevyn-statusd:/usr/local/bin/sevyn-statusd" \
   "$BUILD_TMP/sevyn-status-client:/usr/local/bin/sevyn-status-client" \
   "$BUILD_TMP/sevyn-rn-host:/usr/local/bin/sevyn-rn-host" \
@@ -241,13 +337,15 @@ python3 "$ROOT/image/copy-closure.py" "$SYSROOT" "$STAGE" \
 cp "$BUILD_TMP/shell-dist/shell.hbc" "$STAGE/usr/share/sevyn/shell/shell.hbc"
 cp "$BUILD_TMP/shell-dist/lock.hbc" "$STAGE/usr/share/sevyn/shell/lock.hbc"
 
-# Data Weston and its stack load with dlopen / by path (not via ldd).
+# Data Genesis and its stack load with dlopen / by path (not via ldd):
+# udev rules (device nodes + permissions for DRM/input), the libinput
+# quirks, the xkb keymaps, and the fonts. No Weston data dirs: the
+# weston lib dir and usr/share/weston belong to the removed
+# compositor.
 for d in \
-  "usr/lib/x86_64-linux-gnu/weston" \
   "usr/lib/x86_64-linux-gnu/gbm" \
   "usr/lib/x86_64-linux-gnu/dri" \
   "usr/lib/udev/rules.d" \
-  "usr/share/weston" \
   "usr/share/libinput" \
   "usr/share/X11/xkb" \
   "usr/share/fonts/truetype/dejavu" ; do
@@ -258,13 +356,51 @@ for d in \
     echo "warning: $SYSROOT/$d not found, skipping" >&2
   fi
 done
-for d in "$SYSROOT"/usr/lib/x86_64-linux-gnu/libweston-*; do
-  if [ -d "$d" ]; then
-    rel="usr/lib/x86_64-linux-gnu/$(basename "$d")"
-    mkdir -p "$STAGE/usr/lib/x86_64-linux-gnu"
-    cp -a "$d" "$STAGE/$rel"
-  fi
+# Genesis renders with its own GLES renderer (Smithay) or the Pixman
+# fallback, both linked into the sevyn-compositor binary; its only
+# loadable graphics deps are the Mesa DRI drivers + libgbm, staged
+# above. The Mesa EGL platform plugin (libEGL_mesa.so.0) is dlopened
+# by libEGL, so ldd never sees it and the copy-closure misses it —
+# copy it explicitly and fail loudly without it.
+[ -f "$SYSROOT/usr/lib/x86_64-linux-gnu/libEGL_mesa.so.0" ] || { echo "error: missing libEGL_mesa.so.0 (install libgl1-mesa-dri)" >&2; exit 1; }
+cp "$SYSROOT/usr/lib/x86_64-linux-gnu/libEGL_mesa.so.0" "$STAGE/usr/lib/x86_64-linux-gnu/libEGL_mesa.so.0"
+# libEGL.so.1 is libglvnd's dispatch library — it finds vendor EGL
+# implementations ONLY through /usr/share/glvnd/egl_vendor.d/*.json.
+# Stage the vendor dir and fail loudly without the Mesa entry.
+[ -f "$SYSROOT/usr/share/glvnd/egl_vendor.d/50_mesa.json" ] || { echo "error: missing glvnd EGL vendor config 50_mesa.json (install libegl-mesa0)" >&2; exit 1; }
+mkdir -p "$STAGE/usr/share/glvnd"
+cp -a "$SYSROOT/usr/share/glvnd/egl_vendor.d" "$STAGE/usr/share/glvnd/"
+# The DRI drivers link libgallium-*.so, which lives in the lib dir
+# (not dri/) and is likewise invisible to ldd — stage it (versioned
+# name — glob) and fail loudly without it.
+GALLIUM_LIB="$(ls "$SYSROOT"/usr/lib/x86_64-linux-gnu/libgallium-*.so 2>/dev/null | head -n 1)"
+[ -n "$GALLIUM_LIB" ] || { echo "error: no libgallium staged (install libgl1-mesa-dri)" >&2; exit 1; }
+cp "$GALLIUM_LIB" "$STAGE/usr/lib/x86_64-linux-gnu/$(basename "$GALLIUM_LIB")"
+# libgallium links libLLVM, which the copy-closure misses the same
+# way — close the whole Mesa dependency set at build time instead:
+# run ldd over every staged Mesa lib and copy each resolved
+# dependency out of the sysroot, then fail loudly if anything is
+# still unresolved.
+MESA_MISSING=""
+for _mesa_lib in "$STAGE/usr/lib/x86_64-linux-gnu/libEGL_mesa.so.0" \
+    "$STAGE/usr/lib/x86_64-linux-gnu"/libgallium-*.so \
+    "$STAGE/usr/lib/x86_64-linux-gnu/dri"/*.so; do
+  [ -f "$_mesa_lib" ] || continue
+  for _dep in $(ldd "$_mesa_lib" 2>/dev/null | awk '/=> not found/ {print "MISSING:"$1} /=> \// {print $3}'); do
+    case "$_dep" in
+      MISSING:*) MESA_MISSING="$MESA_MISSING ${_dep#MISSING:}" ;;
+      *) _target="$STAGE/usr/lib/x86_64-linux-gnu/$(basename "$_dep")"
+         [ -f "$_target" ] || cp "$_dep" "$_target" || { echo "error: cannot stage Mesa dep $_dep" >&2; exit 1; } ;;
+    esac
+  done
 done
+[ -z "$MESA_MISSING" ] || { echo "error: Mesa deps not found in sysroot:$MESA_MISSING" >&2; exit 1; }
+[ -d "$STAGE/usr/lib/x86_64-linux-gnu/dri" ] && [ -n "$(ls -A "$STAGE/usr/lib/x86_64-linux-gnu/dri" 2>/dev/null)" ] || { echo "error: no DRI drivers staged (install libgl1-mesa-dri)" >&2; exit 1; }
+# CPU-only software GL: the init forces llvmpipe with
+# LIBGL_ALWAYS_SOFTWARE, so swrast_dri.so must be staged — without it
+# no GL renderer can start in this image at all.
+[ -f "$STAGE/usr/lib/x86_64-linux-gnu/dri/swrast_dri.so" ] || { echo "error: no swrast DRI driver staged (CPU-only software GL needs llvmpipe; install libgl1-mesa-dri)" >&2; exit 1; }
+[ -d "$STAGE/usr/lib/x86_64-linux-gnu/gbm" ] || { echo "error: no libgbm staged (install libgbm1)" >&2; exit 1; }
 mkdir -p "$STAGE/usr/share/icons"
 if [ -d "$SYSROOT/usr/share/icons/Adwaita" ]; then
   mkdir -p "$STAGE/usr/share/icons/Adwaita"
@@ -284,7 +420,34 @@ cp -a "$SYSROOT/etc/ld.so.conf" "$STAGE/etc/" 2>/dev/null || true
 cp -a "$SYSROOT/etc/ld.so.conf.d/"*.conf "$STAGE/etc/ld.so.conf.d/" 2>/dev/null || true
 ldconfig -r "$STAGE" 2>/dev/null || echo "warning: ldconfig -r failed (continuing)" >&2
 
-cp "$ROOT/image/weston.ini" "$STAGE/etc/xdg/weston/weston.ini"
+# --- Genesis stage verification (fail loudly, before assembly) -------
+# The build must never produce an image that only fails on the
+# device. Each check is a hard failure with a clear message:
+#  1. the compositor binary is staged and executable;
+#  2. NO Weston binary is staged (this image ships Genesis only);
+#  3. the staged compositor's .so closure resolves INSIDE the stage
+#     (the staged loader + the stage lib dirs — the copy-closure
+#     silently skips "not found" libs, so re-prove it here).
+[ -x "$STAGE/usr/local/bin/sevyn-compositor" ] || { echo "error: sevyn-compositor not staged at /usr/local/bin/sevyn-compositor" >&2; exit 1; }
+[ ! -e "$STAGE/usr/bin/weston" ] || { echo "error: Weston binary staged in the M2 image ($STAGE/usr/bin/weston) — this image ships Genesis only" >&2; exit 1; }
+_GENESIS_STAGED_LIST="$("$STAGE/lib64/ld-linux-x86-64.so.2" --list --library-path "$STAGE/usr/lib/x86_64-linux-gnu:$STAGE/lib/x86_64-linux-gnu" "$STAGE/usr/local/bin/sevyn-compositor" 2>&1)"
+_GENESIS_STAGED_MISSING="$(printf '%s\n' "$_GENESIS_STAGED_LIST" | grep '=> not found' || true)"
+if [ -n "$_GENESIS_STAGED_MISSING" ]; then
+  echo "error: staged sevyn-compositor has unresolved libraries inside the stage (incomplete closure):" >&2
+  echo "$_GENESIS_STAGED_MISSING" >&2
+  exit 1
+fi
+# Strict: every resolved library must live INSIDE the stage. The
+# loader also consults the host's ld.so.cache / default dirs, so a
+# library the closure missed could still resolve — to a host path
+# that does not exist on the device. Any such line fails the build.
+_GENESIS_STAGED_OUTSIDE="$(printf '%s\n' "$_GENESIS_STAGED_LIST" | grep '=>' | grep -v "=> $STAGE/" || true)"
+if [ -n "$_GENESIS_STAGED_OUTSIDE" ]; then
+  echo "error: staged sevyn-compositor resolves libraries outside the stage (closure incomplete):" >&2
+  echo "$_GENESIS_STAGED_OUTSIDE" >&2
+  exit 1
+fi
+echo "Genesis stage verified: sevyn-compositor staged, closure resolves in-stage, no Weston"
 
 cat >"$STAGE/init" <<'EOF'
 #!/bin/busybox sh
@@ -293,7 +456,7 @@ cat >"$STAGE/init" <<'EOF'
 /bin/busybox mount -t devtmpfs devtmpfs /dev
 /bin/busybox mount -t tmpfs tmpfs /run
 mkdir -p /run /tmp
-echo "SevynOS v2 - M2 image (compositor + RN shell)"
+echo "SevynOS v2 - M2 image (Genesis compositor + RN shell)"
 export XDG_RUNTIME_DIR=/run
 export WAYLAND_DISPLAY=wayland-0
 echo "M2 init: modules start @ $(cut -d" " -f1 /proc/uptime)s"
@@ -314,35 +477,70 @@ echo "M2 init: settle done @ $(cut -d" " -f1 /proc/uptime)s"
 ls -la /dev/input/ 2>/dev/null || echo "M2 init: no /dev/input (no input devices?)"
 # Status service first: the shell subscribes to it.
 /usr/local/bin/sevyn-statusd &
-# Seat daemon: Weston (as root) opens DRM + input devices through it.
+# Seat daemon: Genesis (as root) opens DRM + input devices through
+# it (libseat session). Wait for its socket — without a seat the
+# compositor fails cleanly with exit 1, and init must power off,
+# not hang.
 /usr/sbin/seatd &
-echo "M2 init: starting weston @ $(cut -d" " -f1 /proc/uptime)s"
-# --socket=wayland-0 is REQUIRED, not cosmetic: without --socket Weston
-# ignores WAYLAND_DISPLAY and picks the first free wayland-N name starting
-# at wayland-1, so the socket would land at /run/wayland-1 while this init
-# and the shell host both wait on /run/wayland-0 (the M1 failure mode).
-/usr/bin/weston --backend=drm-backend.so --renderer=pixman --socket=wayland-0 \
-  --config=/etc/xdg/weston/weston.ini --log=/tmp/weston.log &
 i=0
-while [ ! -S /run/wayland-0 ] && [ "$i" -lt 1800 ]; do sleep 0.1; i=$((i + 1)); done
-if [ ! -S /run/wayland-0 ]; then
-  echo "M2 init: Wayland socket never appeared; weston log:"
-  cat /tmp/weston.log 2>/dev/null || echo "(no weston log)"
+while [ ! -S /run/seatd.sock ] && [ "$i" -lt 150 ]; do sleep 0.1; i=$((i + 1)); done
+if [ ! -S /run/seatd.sock ]; then
+  echo "M2 init: seatd socket never appeared; powering off"
   exec /bin/busybox poweroff -f
 fi
+# Start sevyn-compositor --standalone as the one and only
+# compositor. No Weston fallback, ever. The compositor's own
+# /tmp/genesis.log carries the SEVYN READY marker; its stdout goes
+# to /dev/console so the markers are in the serial log the check
+# reads, stderr to /tmp/genesis-stderr.log.
+# --socket=wayland-0 is REQUIRED, not cosmetic: without --socket the
+# compositor ignores WAYLAND_DISPLAY and picks the first free
+# wayland-N name starting at wayland-1, so the socket would land at
+# /run/wayland-1 while this init and the shell host both wait on
+# /run/wayland-0 (the M1 failure mode, same as Weston before it).
+echo "M2 init: starting sevyn-compositor @ $(cut -d" " -f1 /proc/uptime)s"
+( exec /usr/local/bin/sevyn-compositor --standalone --socket wayland-0 >/dev/console 2>/tmp/genesis-stderr.log ) &
+GENESIS_PID=$!
+i=0
+while [ "$i" -lt 150 ]; do
+  if ! kill -0 "$GENESIS_PID" 2>/dev/null; then break; fi
+  if [ -S /run/wayland-0 ] && grep -q "SEVYN READY" /tmp/genesis.log 2>/dev/null; then break; fi
+  sleep 0.1
+  i=$((i + 1))
+done
+if [ ! -S /run/wayland-0 ] || ! grep -q "SEVYN READY" /tmp/genesis.log 2>/dev/null; then
+  echo "M2 init: Genesis compositor never became ready; genesis log:"
+  cat /tmp/genesis.log 2>/dev/null || echo "(no genesis log)"
+  echo "--- genesis stderr ---"
+  cat /tmp/genesis-stderr.log 2>/dev/null || echo "(no genesis stderr)"
+  exec /bin/busybox poweroff -f
+fi
+echo "M2 init: $(grep 'SEVYN READY' /tmp/genesis.log 2>/dev/null | head -n 1)"
 # The shell host: Hermes + Yoga + Wayland + CPU raster. Its logLine
 # writes to /dev/console (the serial the harness reads) AND stderr, so
 # stderr is captured to a file for the READY wait while the serial keeps
 # the live stream (LAUNCH lines, errors).
-/usr/local/bin/sevyn-rn-host 2>/tmp/sevyn-host.log &
+# CPU-only software GL for the HOST only: this image has no
+# 3D-capable GPU — virtio-gpu exposes dumb scanout buffers only
+# (no virgl) — so the host's EGL presenter must render in software
+# (llvmpipe into the virtio-gpu dumb buffers). These exports are set
+# HERE, after the compositor is already running, so they cannot leak
+# into the compositor's environment (Genesis opens DRM through GBM
+# itself with no overrides). EGL_PLATFORM is never set: it forces
+# eglGetDisplay(wl_display) onto the GBM platform, so Mesa reads the
+# wl_display pointer as a gbm_device and eglInitialize fails
+# EGL_NOT_INITIALIZED (0x3001) — the M12 root cause #8 failure.
+export LIBGL_ALWAYS_SOFTWARE=1
+export MESA_LOADER_DRIVER_OVERRIDE=kms_swrast
+env -u EGL_PLATFORM /usr/local/bin/sevyn-rn-host 2>/tmp/sevyn-host.log &
 HOST_PID=$!
-# If the host dies, dump weston + host logs to the console (the serial
+# If the host dies, dump genesis + host logs to the console (the serial
 # the harness captures) so a blank screen is diagnosable from the
 # artifacts instead of a silent exit: libwayland prints the protocol
-# error to the host's stderr, Weston prints its side to weston.log.
+# error to the host's stderr, Genesis prints its side to genesis.log.
 (while kill -0 "$HOST_PID" 2>/dev/null; do sleep 0.5; done
- echo "--- sevyn-host died; weston.log ---"
- cat /tmp/weston.log 2>/dev/null || echo "(no weston log)"
+ echo "--- sevyn-host died; genesis.log ---"
+ cat /tmp/genesis.log 2>/dev/null || echo "(no genesis log)"
  echo "--- sevyn-host.log ---"
  cat /tmp/sevyn-host.log 2>/dev/null || echo "(no host log)") > /dev/console 2>&1 &
 # Wait for the shell to mount (the host logs SEVYNOS_M2_READY after the
