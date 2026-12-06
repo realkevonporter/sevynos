@@ -291,7 +291,10 @@ static void print_usage(FILE *f)
             "(read -> fix -> re-check)\n"
             "  sevyn ai chat new           open a new AI conversation\n"
             "  sevyn ai chat <id> <msg...> send a message in a conversation\n"
-            "  sevyn ai chat end <id>      close a conversation\n"
+            "  sevyn ai chat end <id>      close a conversation (kept on\n"
+            "                              disk for reopening)\n"
+            "  sevyn ai chat list          list the saved conversations\n"
+            "  sevyn ai chat open <id>     reopen a saved conversation\n"
             "  sevyn ai key [--file <path>|--clear]\n"
             "                              set/clear the Muse API key\n"
             "  sevyn ai reload             re-read the grant file\n"
@@ -5932,13 +5935,22 @@ static int cmd_ai(int argc, char **argv)
         argc < 4)
         return usage();
     /* `chat new` opens a conversation; `chat end <id>` closes one;
-     * `chat <id> <message...>` sends a turn. Anything else is
-     * usage — a bare `chat`, or a turn with no message. */
+     * `chat list` lists the saved conversations; `chat open <id>`
+     * reopens one; `chat <id> <message...>` sends a turn. Anything
+     * else is usage — a bare `chat`, or a turn with no message.
+     * P9c: END keeps the persisted file (the conversation survives
+     * for reopening); LIST / OPEN read it back. */
     if (strcmp(verb, "chat") == 0) {
         if (argc >= 4 && strcmp(argv[3], "new") == 0) {
             if (argc != 4)
                 return usage();
+        } else if (argc >= 4 && strcmp(argv[3], "list") == 0) {
+            if (argc != 4)
+                return usage();
         } else if (argc >= 4 && strcmp(argv[3], "end") == 0) {
+            if (argc != 5)
+                return usage();
+        } else if (argc >= 4 && strcmp(argv[3], "open") == 0) {
             if (argc != 5)
                 return usage();
         } else if (argc < 5) {
@@ -5982,8 +5994,13 @@ static int cmd_ai(int argc, char **argv)
         n += (size_t)snprintf(cmd + n, sizeof(cmd) - n, "CHAT");
         if (strcmp(argv[3], "new") == 0) {
             n += (size_t)snprintf(cmd + n, sizeof(cmd) - n, " NEW");
+        } else if (strcmp(argv[3], "list") == 0) {
+            n += (size_t)snprintf(cmd + n, sizeof(cmd) - n, " LIST");
         } else if (strcmp(argv[3], "end") == 0) {
             n += (size_t)snprintf(cmd + n, sizeof(cmd) - n, " END %s",
+                                  argv[4]);
+        } else if (strcmp(argv[3], "open") == 0) {
+            n += (size_t)snprintf(cmd + n, sizeof(cmd) - n, " OPEN %s",
                                   argv[4]);
         } else {
             for (int i = 3; i < argc && n < sizeof(cmd) - 1; i++)
@@ -6009,12 +6026,17 @@ static int cmd_ai(int argc, char **argv)
      * the model is still answering, then the final OK line. Print
      * each PART the moment it arrives (flushed, so a streaming host
      * exec delivers it) and keep reading until the final line; the
-     * exit code still follows the final line. Every other verb
-     * (including CHAT NEW / END) gets exactly one reply line. */
-    int is_chat_turn = strcmp(verb, "chat") == 0 &&
-                       strcmp(argv[3], "new") != 0 &&
-                       strcmp(argv[3], "end") != 0;
-    if (is_chat_turn) {
+     * exit code still follows the final line. P9c: `chat list` and
+     * `chat open` are multi-line the same way — the daemon writes
+     * one CHAT / HISTORY line per entry, then the final OK line —
+     * so they share the loop. Every other verb (including CHAT NEW
+     * / END) gets exactly one reply line. The final line is the one
+     * starting with "OK " or "ERR ": a data line never does (PART,
+     * CHAT, and HISTORY lines all carry their own prefix). */
+    int is_chat_multi = strcmp(verb, "chat") == 0 &&
+                        strcmp(argv[3], "new") != 0 &&
+                        strcmp(argv[3], "end") != 0;
+    if (is_chat_multi) {
         for (;;) {
             int n = read_line(fd, line, sizeof(line));
             if (n <= 0) {
@@ -6022,13 +6044,13 @@ static int cmd_ai(int argc, char **argv)
                 fprintf(stderr, "error: no reply from the AI daemon\n");
                 return 1;
             }
-            if (strncmp(line, "PART ", 5) == 0) {
-                printf("%s\n", line);
-                fflush(stdout);
-                continue;
+            if (strncmp(line, "OK ", 3) == 0 ||
+                strncmp(line, "ERR ", 4) == 0) {
+                close(fd);
+                return print_reply(line);
             }
-            close(fd);
-            return print_reply(line);
+            printf("%s\n", line);
+            fflush(stdout);
         }
     }
     int n = read_line(fd, line, sizeof(line));

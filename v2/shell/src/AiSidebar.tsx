@@ -18,6 +18,20 @@
 // reply. The sidebar shows the model's text turns and keeps the
 // action receipts (phase 1's one-shot `sevyn ai ask` is gone).
 //
+// P9c — history that survives: the daemon persists every
+// conversation on disk (one file per conversation), and CHAT END
+// frees the in-memory slot but keeps the file — closing the
+// sidebar ends the active conversation without deleting it. The
+// sidebar opens on the conversation list (`sevyn ai chat list`)
+// when there is anything to reopen, and a tap reopens one
+// (`sevyn ai chat open <id>` returns its turns, newest first, so
+// the sidebar reverses them for display). A reopened turn shows
+// its prose; the action receipt is a live-session summary and is
+// not stored, so reopened AI turns have none. "New conversation"
+// starts a fresh one, and the ‹ Chats header button ends the
+// current conversation (same END, same kept file) and goes back
+// to the list.
+//
 // Design: the layout-manifest AI chat mockup
 // (sevynos-layout-manifest/mockups/build_ai_chat_mockup.py —
 // "Perfect", Kevon 2026-11-28). 360px sidebar, top = top-bar
@@ -186,6 +200,70 @@ function parseText(out: string): string | null {
   return text === "" ? null : text;
 }
 
+// A saved conversation from `sevyn ai chat list`: one `CHAT <id>
+// <turns> <title>` line each, newest first, then the `chats=<n>`
+// trailer (print_reply strips the "OK " prefix). The title is the
+// first user message, truncated by the daemon and escaped to one
+// line, so it is unescaped back for display. Returns null when
+// the trailer is missing — the list is incomplete or the verb
+// failed (an older daemon answers CHAT LIST with a usage error).
+interface PastChat {
+  id: string;
+  turns: number;
+  title: string;
+}
+
+function parseChatList(out: string): PastChat[] | null {
+  const lines = out.split("\n");
+  if (!lines.some((l) => l.startsWith("chats="))) return null;
+  const chats: PastChat[] = [];
+  for (const line of lines) {
+    if (!line.startsWith("CHAT ")) continue;
+    const rest = line.slice(5);
+    const sp1 = rest.indexOf(" ");
+    if (sp1 < 0) continue;
+    const id = rest.slice(0, sp1);
+    const rest2 = rest.slice(sp1 + 1);
+    const sp2 = rest2.indexOf(" ");
+    const turns = sp2 < 0 ? parseInt(rest2, 10) : parseInt(rest2.slice(0, sp2), 10);
+    const title = sp2 < 0 ? "" : unescapeText(rest2.slice(sp2 + 1));
+    chats.push({
+      id,
+      turns: Number.isNaN(turns) ? 0 : turns,
+      title: title !== "" ? title : id,
+    });
+  }
+  return chats;
+}
+
+// A reopened conversation from `sevyn ai chat open <id>`: one
+// `HISTORY user|assistant <escaped>` line per turn, newest first
+// (the daemon budgets the reply under the host's 64 KiB exec cap,
+// so the oldest turns are the ones trimmed, never the newest),
+// then the `chat=<id> turns=<total> shown=<sent>` trailer.
+// Returns the turns oldest-first for display, or null when the
+// trailer is missing (the open failed or the output was cut).
+// Reopened AI turns carry prose only — the action receipts are
+// per-turn summaries from the live session, not stored history.
+function parseChatOpen(out: string): ChatMessage[] | null {
+  const lines = out.split("\n");
+  if (!lines.some((l) => l.startsWith("chat="))) return null;
+  const msgs: ChatMessage[] = [];
+  for (const line of lines) {
+    if (line.startsWith("HISTORY user ")) {
+      msgs.push({ role: "user", text: unescapeText(line.slice(13)) });
+    } else if (line.startsWith("HISTORY assistant ")) {
+      msgs.push({
+        role: "ai",
+        text: unescapeText(line.slice(18)),
+        receipt: null,
+      });
+    }
+  }
+  // The daemon sends newest first; display is oldest first.
+  return msgs.reverse();
+}
+
 // The AI turn for a finished chat turn: the model's prose (null when
 // it acted without answering) plus the receipt line (only when an
 // action ran — the mockup's third turn has prose and no receipt).
@@ -273,6 +351,16 @@ export function AiSidebar(props: {
   const [messages, setMessages] = React.useState<ChatMessage[]>([]);
   const [busy, setBusy] = React.useState(false);
   const [chatId, setChatId] = React.useState<string | null>(null);
+  // P9c: the saved conversations (null until the list loads) and
+  // which view is showing. The sidebar opens on the list when
+  // there is anything to reopen, and on the composer when there
+  // is not; picking a conversation reopens it, and "New
+  // conversation" starts a fresh one. startedRef marks that the
+  // user has begun something in this open, so a late list reply
+  // never yanks the composer away mid-conversation.
+  const [pastChats, setPastChats] = React.useState<PastChat[] | null>(null);
+  const [view, setView] = React.useState<"list" | "chat">("chat");
+  const startedRef = React.useRef(false);
   const size = React.useSyncExternalStore(subscribeSurfaceSize, getSurfaceSizeSnapshot);
   const status = React.useSyncExternalStore(
     subscribeStatus,
@@ -302,9 +390,88 @@ export function AiSidebar(props: {
     }, 0);
   };
 
+  // P9c: load the saved conversations. A non-zero exit (an older
+  // daemon with no CHAT LIST) or a missing trailer means history
+  // is unavailable, and the sidebar keeps the always-new
+  // conversation. The view flips to the list only before the user
+  // has started anything — backToList sets it directly, so a
+  // refresh there never flips it away.
+  const loadList = React.useCallback((): void => {
+    void runCli("sevyn ai chat list").then(({ code, out }) => {
+      if (code !== 0) {
+        setPastChats([]);
+        return;
+      }
+      const chats = parseChatList(out);
+      if (chats === null) {
+        setPastChats([]);
+        return;
+      }
+      setPastChats(chats);
+      if (!startedRef.current && chats.length > 0) setView("list");
+    });
+  }, []);
+
+  React.useEffect(() => {
+    loadList();
+  }, [loadList]);
+
+  // P9c: reopen a saved conversation — the daemon loads it into
+  // memory and returns its turns, and the composer continues it.
+  // A failure (the file vanished between list and open) leaves
+  // the list showing and logs, instead of opening an empty chat.
+  const openPastChat = (id: string): void => {
+    if (busy) return;
+    startedRef.current = true;
+    void runCli("sevyn ai chat open " + id).then(({ code, out }) => {
+      if (code !== 0) {
+        Sevyn.log("AI-SIDEBAR chat open failed id=" + id);
+        return;
+      }
+      const msgs = parseChatOpen(out);
+      if (msgs === null) {
+        Sevyn.log("AI-SIDEBAR chat open failed id=" + id);
+        return;
+      }
+      setChatId(id);
+      setMessages(msgs.slice(-MAX_MESSAGES));
+      setView("chat");
+      scrollToBottom();
+    });
+  };
+
+  // P9c: start a fresh conversation from the list. In list view
+  // no conversation is open (backToList ended it), so there is
+  // nothing to end first.
+  const newConversation = (): void => {
+    if (busy) return;
+    startedRef.current = true;
+    setChatId(null);
+    setMessages([]);
+    setView("chat");
+  };
+
+  // P9c: back to the list — end the active conversation first
+  // (fire-and-forget, like close: the file keeps it for
+  // reopening), then reload the list so the just-ended
+  // conversation shows with its latest turn count. Disabled while
+  // a turn is running: the streaming callbacks target the message
+  // list they appended to.
+  const backToList = (): void => {
+    if (busy) return;
+    if (chatId !== null) {
+      void runCli("sevyn ai chat end " + chatId);
+    }
+    setChatId(null);
+    setMessages([]);
+    setView("list");
+    loadList();
+  };
+
   const submit = (): void => {
     const text = input.trim();
     if (!text || busy) return;
+    startedRef.current = true;
     setInput("");
     setBusy(true);
     const userMsg: ChatMessage = { role: "user", text };
@@ -395,8 +562,9 @@ export function AiSidebar(props: {
   };
 
   // End the conversation first (fire-and-forget: the shell unmounts
-  // on close, so awaiting would never resolve) — the daemon drops
-  // the history. Then close.
+  // on close, so awaiting would never resolve) — the daemon frees
+  // the in-memory slot, but the persisted file keeps the
+  // conversation for reopening (P9c). Then close.
   const close = (): void => {
     if (chatId !== null) {
       void runCli("sevyn ai chat end " + chatId);
@@ -427,6 +595,31 @@ export function AiSidebar(props: {
           paddingRight: tokens.topbar.padX,
         }}
       >
+        {/* P9c: back to the conversation list — shown in a chat
+            view when there is a list behind it, and hidden while
+            a turn is running (the streaming callbacks target the
+            message list they appended to). */}
+        {view === "chat" && pastChats !== null && pastChats.length > 0 && !busy ? (
+          <Pressable
+            testID="ai-sidebar-back"
+            onPress={backToList}
+            style={{
+              height: tokens.chat.buttonHeight,
+              marginRight: tokens.spacing.buttonGap,
+              justifyContent: "center",
+              alignItems: "center",
+            }}
+          >
+            <Text
+              style={{
+                fontSize: tokens.type.secondary.size,
+                color: C.textSecondary,
+              }}
+            >
+              ‹ Chats
+            </Text>
+          </Pressable>
+        ) : null}
         <Text
           style={{
             fontSize: tokens.type.windowTitle.size,
@@ -525,7 +718,79 @@ export function AiSidebar(props: {
           paddingBottom: tokens.topbar.padX,
         }}
       >
-        {messages.length === 0 ? (
+        {view === "list" ? (
+          // P9c: the conversation list — a "New conversation" row
+          // plus one row per saved conversation (title + turn
+          // count), newest first as the daemon lists them. The
+          // list loads on open; a null list is still loading.
+          pastChats === null ? (
+            <Text style={{ fontSize: tokens.type.body.size, color: C.textMuted }}>
+              Loading conversations…
+            </Text>
+          ) : (
+            <View>
+              <Pressable
+                testID="ai-sidebar-new-chat"
+                onPress={newConversation}
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  marginBottom: tokens.topbar.padX,
+                  paddingTop: tokens.chat.bubblePadY,
+                  paddingBottom: tokens.chat.bubblePadY,
+                  paddingLeft: tokens.chat.bubblePadX,
+                  paddingRight: tokens.chat.bubblePadX,
+                  borderRadius: tokens.radii.card,
+                  backgroundColor: BUBBLE_TINT,
+                }}
+              >
+                <Text
+                  style={{
+                    fontSize: tokens.type.body.size,
+                    color: C.textPrimary,
+                    fontWeight: "bold",
+                  }}
+                >
+                  + New conversation
+                </Text>
+              </Pressable>
+              {pastChats.map((c) => (
+                <Pressable
+                  key={c.id}
+                  testID={"ai-sidebar-open-" + c.id}
+                  onPress={() => openPastChat(c.id)}
+                  style={{
+                    marginBottom: tokens.topbar.padX,
+                    paddingTop: tokens.chat.bubblePadY,
+                    paddingBottom: tokens.chat.bubblePadY,
+                    paddingLeft: tokens.chat.bubblePadX,
+                    paddingRight: tokens.chat.bubblePadX,
+                    borderRadius: tokens.radii.card,
+                    backgroundColor: C.sunken,
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontSize: tokens.type.body.size,
+                      color: C.textPrimary,
+                    }}
+                  >
+                    {c.title}
+                  </Text>
+                  <Text
+                    style={{
+                      fontSize: tokens.type.caption.size,
+                      color: C.textMuted,
+                      marginTop: tokens.chat.receiptGap,
+                    }}
+                  >
+                    {c.turns === 1 ? "1 turn" : c.turns + " turns"}
+                  </Text>
+                </Pressable>
+              ))}
+            </View>
+          )
+        ) : messages.length === 0 ? (
           <Text style={{ fontSize: tokens.type.body.size, color: C.textMuted }}>
             Ask the AI to do something — launch an app, change a setting, find a file.
           </Text>
@@ -638,59 +903,63 @@ export function AiSidebar(props: {
           </Text>
         ) : null}
       </ScrollView>
-      <View
-        style={{
-          flexDirection: "row",
-          alignItems: "center",
-          paddingLeft: tokens.topbar.padX,
-          paddingRight: tokens.topbar.padX,
-          paddingTop: tokens.spacing.buttonGap,
-          paddingBottom: tokens.topbar.padX,
-        }}
-      >
-        <TextInput
-          testID="ai-sidebar-input"
-          value={input}
-          onChangeText={(t: string) => setInput(t.slice(0, MAX_INPUT_CHARS))}
-          onSubmitEditing={submit}
-          placeholder="Ask the AI…"
-          autoFocus
+      {/* P9c: the composer belongs to the chat view — the list
+          view has no input, only the "New conversation" row. */}
+      {view === "chat" ? (
+        <View
           style={{
-            flex: 1,
-            height: tokens.chat.wellHeight,
-            backgroundColor: C.sunken,
-            borderRadius: tokens.radii.window,
-            fontSize: tokens.type.body.size,
-            color: C.textPrimary,
-            paddingLeft: tokens.spacing.buttonGap,
-            paddingRight: tokens.spacing.buttonGap,
-          }}
-        />
-        <Pressable
-          testID="ai-sidebar-send"
-          onPress={submit}
-          style={{
-            marginLeft: tokens.spacing.controlGap,
-            height: tokens.chat.sendHeight,
-            paddingLeft: tokens.chat.sendPadX,
-            paddingRight: tokens.chat.sendPadX,
-            borderRadius: tokens.radii.menu,
-            backgroundColor: ACCENT_FILL,
-            justifyContent: "center",
+            flexDirection: "row",
             alignItems: "center",
+            paddingLeft: tokens.topbar.padX,
+            paddingRight: tokens.topbar.padX,
+            paddingTop: tokens.spacing.buttonGap,
+            paddingBottom: tokens.topbar.padX,
           }}
         >
-          <Text
+          <TextInput
+            testID="ai-sidebar-input"
+            value={input}
+            onChangeText={(t: string) => setInput(t.slice(0, MAX_INPUT_CHARS))}
+            onSubmitEditing={submit}
+            placeholder="Ask the AI…"
+            autoFocus
             style={{
-              fontSize: tokens.type.secondary.size,
-              color: ACCENT_ON_FILL,
-              fontWeight: "bold",
+              flex: 1,
+              height: tokens.chat.wellHeight,
+              backgroundColor: C.sunken,
+              borderRadius: tokens.radii.window,
+              fontSize: tokens.type.body.size,
+              color: C.textPrimary,
+              paddingLeft: tokens.spacing.buttonGap,
+              paddingRight: tokens.spacing.buttonGap,
+            }}
+          />
+          <Pressable
+            testID="ai-sidebar-send"
+            onPress={submit}
+            style={{
+              marginLeft: tokens.spacing.controlGap,
+              height: tokens.chat.sendHeight,
+              paddingLeft: tokens.chat.sendPadX,
+              paddingRight: tokens.chat.sendPadX,
+              borderRadius: tokens.radii.menu,
+              backgroundColor: ACCENT_FILL,
+              justifyContent: "center",
+              alignItems: "center",
             }}
           >
-            Send
-          </Text>
-        </Pressable>
-      </View>
+            <Text
+              style={{
+                fontSize: tokens.type.secondary.size,
+                color: ACCENT_ON_FILL,
+                fontWeight: "bold",
+              }}
+            >
+              Send
+            </Text>
+          </Pressable>
+        </View>
+      ) : null}
     </View>
   );
 }

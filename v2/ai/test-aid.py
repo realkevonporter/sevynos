@@ -416,6 +416,9 @@ def main():
     shutil.copy(HERE / "grant-god.json", god_template)
     god_marker = tmp / "god-mode.json"
     audit_log = tmp / "ai-audit.log"
+    # P9c: the persisted-conversation directory (one file per
+    # conversation); the daemon creates it on first save.
+    chats_dir = tmp / "ai-chats"
     key_file = tmp / "muse-key"
     key_file.write_text("test-key-abc123\n")
     key_file.chmod(0o600)
@@ -567,6 +570,8 @@ def main():
         "SEVYN_AI_GOD_GRANT": str(god_grant),
         "SEVYN_AI_GOD_MARKER": str(god_marker),
         "SEVYN_AI_AUDIT_LOG": str(audit_log),
+        # P9c: the persisted-conversation directory.
+        "SEVYN_AI_CHATS_DIR": str(chats_dir),
     }
     aid_log = open(tmp / "aid.log", "w")
     aid = subprocess.Popen([str(aid_bin)], env=env, stdout=aid_log,
@@ -1958,6 +1963,239 @@ def main():
         check("SELECT echo-ai back after the CHAT tests",
               c.readline() == "OK selected echo-ai")
 
+        # 15w. History persistence (P9c): a turn saves the
+        #      conversation to disk (one file per conversation),
+        #      CHAT END keeps the file, CHAT LIST shows it, and
+        #      CHAT OPEN returns its turns — newest first, with
+        #      the final TEXT (never the streamed PARTs). The
+        #      disk holds at most 16 conversations: the 17th NEW
+        #      evicts the oldest closed file.
+        c.send("SELECT chat-ai")
+        check("SELECT chat-ai ok (persist)",
+              c.readline() == "OK selected chat-ai")
+        c.send("CHAT NEW")
+        persist_id = c.readline().split("chat=")[1].strip()
+        c.send(f"CHAT {persist_id} list the installed apps")
+        reply = c.readline()
+        check("persist turn -> allowed=1 + TEXT",
+              reply ==
+              "OK backend=chat-ai allowed=1 denied=0 failed=0 "
+              "text=got it - 15 apps listed.",
+              reply)
+        persist_file = chats_dir / f"{persist_id}.txt"
+        check("turn saved to disk (one file per conversation)",
+              persist_file.exists(),
+              str(sorted(p.name for p in chats_dir.iterdir()))
+              if chats_dir.exists() else "(no chats dir)")
+        saved = (persist_file.read_text()
+                 if persist_file.exists() else "")
+        check("saved file: header + user turn + final TEXT",
+              saved ==
+              f"CHAT {persist_id}\n"
+              "U list the installed apps\n"
+              "A got it - 15 apps listed.\n",
+              saved)
+        c.send("CHAT LIST")
+        list_lines = []
+        for _ in range(32):
+            line = c.readline()
+            list_lines.append(line)
+            if line.startswith("OK chats="):
+                break
+        check("CHAT LIST shows the saved conversation",
+              any(line == f"CHAT {persist_id} 2 list the installed apps"
+                  for line in list_lines),
+              str(list_lines))
+        check("CHAT LIST ends with the OK trailer",
+              list_lines and list_lines[-1].startswith("OK chats="),
+              str(list_lines))
+        c.send(f"CHAT END {persist_id}")
+        check("CHAT END ok (persist)",
+              c.readline() == f"OK chat ended {persist_id}")
+        check("CHAT END keeps the file on disk",
+              persist_file.exists())
+        c.send("CHAT LIST")
+        list_lines = []
+        for _ in range(32):
+            line = c.readline()
+            list_lines.append(line)
+            if line.startswith("OK chats="):
+                break
+        check("CHAT LIST still shows it after END",
+              any(line.startswith(f"CHAT {persist_id} ")
+                  for line in list_lines),
+              str(list_lines))
+        c.send(f"CHAT OPEN {persist_id}")
+        open_lines = []
+        for _ in range(32):
+            line = c.readline()
+            open_lines.append(line)
+            if line.startswith("OK chat="):
+                break
+        check("CHAT OPEN returns the turns, newest first",
+              open_lines[:2] == [
+                  "HISTORY assistant got it - 15 apps listed.",
+                  "HISTORY user list the installed apps"],
+              str(open_lines))
+        check("CHAT OPEN ends with turns/shown trailer",
+              open_lines and open_lines[-1] ==
+              f"OK chat={persist_id} turns=2 shown=2",
+              str(open_lines))
+        c.send("STATUS")
+        check("STATUS chats=1 while the reopened chat is open",
+              "chats=1" in c.readline())
+        c.send(f"CHAT END {persist_id}")
+        check("CHAT END ok (reopened)",
+              c.readline() == f"OK chat ended {persist_id}")
+        # CLI (P9c): `sevyn ai chat list` / `chat open` print
+        # the same lines the socket serves, from the disk path
+        # (the chat is ended, so OPEN loads the file).
+        cli_list = subprocess.run(
+            [str(sevyn_bin), "ai", "chat", "list"],
+            capture_output=True, text=True, env=cli_env, timeout=10)
+        check("sevyn ai chat list runs (exit 0, CHAT line + trailer)",
+              cli_list.returncode == 0 and
+              f"CHAT {persist_id} 2 list the installed apps"
+              in cli_list.stdout and
+              "chats=" in cli_list.stdout,
+              cli_list.stdout)
+        cli_open = subprocess.run(
+            [str(sevyn_bin), "ai", "chat", "open", persist_id],
+            capture_output=True, text=True, env=cli_env, timeout=10)
+        open_out = cli_open.stdout.splitlines()
+        check("sevyn ai chat open runs (HISTORY lines + trailer)",
+              cli_open.returncode == 0 and
+              open_out[:2] == [
+                  "HISTORY assistant got it - 15 apps listed.",
+                  "HISTORY user list the installed apps"] and
+              open_out[-1] ==
+              f"chat={persist_id} turns=2 shown=2",
+              cli_open.stdout)
+        cli_open_bogus = subprocess.run(
+            [str(sevyn_bin), "ai", "chat", "open", "bogus-id"],
+            capture_output=True, text=True, env=cli_env, timeout=10)
+        check("sevyn ai chat open bogus-id -> non-zero exit",
+              cli_open_bogus.returncode != 0)
+        # A turn in the reopened conversation continues it: the
+        # backend sees the restored history.
+        c.send(f"CHAT {persist_id} which ones can play music")
+        reply = c.readline()
+        check("reopened turn -> allowed=1 + TEXT",
+              reply ==
+              "OK backend=chat-ai allowed=1 denied=0 failed=0 "
+              "text=got it - 15 apps listed.",
+              reply)
+        payload3 = (chat_payload.read_text()
+                    if chat_payload.exists() else "")
+        check("reopened turn payload carries the restored history",
+              payload3 ==
+              "SESSION\n"
+              "HISTORY user list the installed apps\n"
+              "HISTORY assistant got it - 15 apps listed.\n"
+              "which ones can play music\n",
+              payload3)
+        c.send(f"CHAT END {persist_id}")
+        check("CHAT END ok (reopened turn)",
+              c.readline() == f"OK chat ended {persist_id}")
+        c.send("CHAT OPEN bogus-id")
+        check("CHAT OPEN unknown id -> unknown chat",
+              c.readline() == "ERR unknown chat bogus-id")
+        # Corrupt + stray files never break LIST / OPEN: the bad
+        # file is skipped (OPEN reports it unknown), the stray
+        # file is ignored.
+        (chats_dir / "chat-999.txt").write_text(
+            "this is not a conversation\nU nope\n")
+        (chats_dir / "notes.txt").write_text("stray file\n")
+        c.send("CHAT LIST")
+        list_lines = []
+        for _ in range(64):
+            line = c.readline()
+            list_lines.append(line)
+            if line.startswith("OK chats="):
+                break
+        check("CHAT LIST skips the corrupt + stray files",
+              not any("chat-999" in line or "notes" in line
+                      for line in list_lines),
+              str(list_lines))
+        c.send("CHAT OPEN chat-999")
+        check("CHAT OPEN corrupt file -> unknown chat",
+              c.readline() == "ERR unknown chat chat-999")
+        (chats_dir / "chat-999.txt").unlink()
+        (chats_dir / "notes.txt").unlink()
+        # Streaming (P9b) + persistence: the saved file holds
+        # the final authoritative TEXT, never the PARTs.
+        c.send("SELECT muse-ai")
+        check("SELECT muse-ai ok (persist stream)",
+              c.readline() == "OK selected muse-ai")
+        fake_api.set_scenario([
+            resp_sse([{"content": "Hello "},
+                      {"content": "streamed"},
+                      {"content": " world."}]),
+        ])
+        c.send("CHAT NEW")
+        stream_id = c.readline().split("chat=")[1].strip()
+        c.send(f"CHAT {stream_id} say hello")
+        parts = []
+        final = None
+        for _ in range(16):
+            line = c.readline()
+            if line.startswith("PART "):
+                parts.append(line)
+            else:
+                final = line
+                break
+        check("streamed turn streams PARTs (persist)",
+              parts == ["PART Hello ", "PART streamed", "PART  world."],
+              str(parts))
+        check("streamed turn final OK carries the whole TEXT",
+              final == "OK backend=muse-ai allowed=0 denied=0 failed=0 "
+                       "text=Hello streamed world.",
+              str(final))
+        stream_file = chats_dir / f"{stream_id}.txt"
+        stream_saved = (stream_file.read_text()
+                        if stream_file.exists() else "")
+        check("streamed turn saves the final TEXT, not the PARTs",
+              stream_saved ==
+              f"CHAT {stream_id}\n"
+              "U say hello\n"
+              "A Hello streamed world.\n",
+              stream_saved)
+        c.send(f"CHAT END {stream_id}")
+        check("CHAT END ok (stream persist)",
+              c.readline() == f"OK chat ended {stream_id}")
+        # The 16-file disk cap: 17 saved conversations leave 16
+        # files, the oldest closed ones evicted. Each chat is
+        # ended after its turn so the in-memory slots stay free.
+        c.send("SELECT chat-ai")
+        check("SELECT chat-ai ok (cap)",
+              c.readline() == "OK selected chat-ai")
+        files_before = sorted(p.name for p in chats_dir.glob("*.txt"))
+        cap_ids = []
+        for i in range(17):
+            c.send("CHAT NEW")
+            cid = c.readline().split("chat=")[1].strip()
+            c.send(f"CHAT {cid} cap question {i}")
+            c.readline()
+            c.send(f"CHAT END {cid}")
+            c.readline()
+            cap_ids.append(cid)
+        files_after = sorted(p.name for p in chats_dir.glob("*.txt"))
+        check("disk holds at most 16 conversations",
+              len(files_after) == 16, str(files_after))
+        check("newest cap conversation kept",
+              f"{cap_ids[-1]}.txt" in files_after, str(files_after))
+        check("oldest cap conversation evicted",
+              f"{cap_ids[0]}.txt" not in files_after, str(files_after))
+        check("all pre-existing conversations evicted first",
+              not any(p in files_after for p in files_before),
+              str(files_after))
+        c.send("SELECT echo-ai")
+        check("SELECT echo-ai back after the persistence tests",
+              c.readline() == "OK selected echo-ai")
+        # §12 (restart) proves the newest cap conversation
+        # survives a daemon restart; keep its id for that check.
+        persist_chat_id = cap_ids[-1]
+
         # 16. God mode (P2): the two-step confirm, the marker, the
         #     god grant, the audit log, and the INSTALL / UNINSTALL /
         #     REBOOT executors. §2 already proved STATUS reports
@@ -2218,6 +2456,34 @@ def main():
         c2.send("STATUS")
         check("restart STATUS god_mode=on",
               "god_mode=on" in c2.readline())
+        # P9c: the persisted conversations survive the restart
+        # too — the §15w cap test's newest conversation is still
+        # listed, and reopening it returns its turns.
+        c2.send("CHAT LIST")
+        restart_list = []
+        for _ in range(32):
+            line = c2.readline()
+            restart_list.append(line)
+            if line.startswith("OK chats="):
+                break
+        check("restart CHAT LIST still shows the saved conversation",
+              any(line == f"CHAT {persist_chat_id} 2 cap question 16"
+                  for line in restart_list),
+              str(restart_list))
+        c2.send(f"CHAT OPEN {persist_chat_id}")
+        restart_open = []
+        for _ in range(32):
+            line = c2.readline()
+            restart_open.append(line)
+            if line.startswith("OK chat="):
+                break
+        check("restart CHAT OPEN returns the saved turns",
+              restart_open[:2] == [
+                  "HISTORY assistant got it - 15 apps listed.",
+                  "HISTORY user cap question 16"] and
+              restart_open[-1] ==
+              f"OK chat={persist_chat_id} turns=2 shown=2",
+              str(restart_open))
         c2.close()
     finally:
         aid2.send_signal(signal.SIGTERM)
