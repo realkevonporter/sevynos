@@ -56,15 +56,34 @@ export function normalizeThemeMode(value: string | null | undefined): ThemeMode 
 
 /** The mode in effect, read from the `mode` setting (dark default). */
 export function readThemeMode(): ThemeMode {
-  const { code, out } = runCli("sevyn settings get mode");
-  if (code !== 0) return DEFAULT_THEME_MODE;
-  return normalizeThemeMode(parseField(out, "mode"));
+  try {
+    const { code, out } = runCli("sevyn settings get mode");
+    if (code !== 0) return DEFAULT_THEME_MODE;
+    return normalizeThemeMode(parseField(out, "mode"));
+  } catch (e) {
+    // A throw here used to blank the whole window: the reconciler
+    // swallows a first-render throw and mounts an empty tree (the same
+    // GF65 blank-Camera class — the Camera's own reads were protected
+    // but useTheme runs first, so this is the read that threw). Dark is
+    // the safe degradation, and the throw is logged.
+    Sevyn.log("THEME mode read failed: " + (e instanceof Error ? e.message : String(e)));
+    return DEFAULT_THEME_MODE;
+  }
 }
 
 /** The user's accent name, read from the `accent` setting. */
 export function readAccentSetting(): string | null {
-  const { out } = runCli("sevyn settings get accent");
-  return parseField(out, "accent");
+  try {
+    const { out } = runCli("sevyn settings get accent");
+    return parseField(out, "accent");
+  } catch (e) {
+    // See readThemeMode: a throw at mount used to blank the window.
+    // Null is the safe degradation — normalizeAccent(null) is violet.
+    Sevyn.log(
+      "THEME accent read failed: " + (e instanceof Error ? e.message : String(e)),
+    );
+    return null;
+  }
 }
 
 /** The colour pair for a mode (light/dark are both first-class). */
