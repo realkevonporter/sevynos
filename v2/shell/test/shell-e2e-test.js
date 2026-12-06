@@ -311,21 +311,31 @@ const flush = async (n = 3) => {
 // ("which ones can play music") needs, copied from app-e2e-test.js.
 const KEY_FOR = {
   a: [30, false],
+  b: [48, false],
   c: [46, false],
   d: [32, false],
   e: [18, false],
+  f: [33, false],
+  g: [34, false],
   h: [35, false],
   i: [23, false],
+  j: [36, false],
+  k: [37, false],
   l: [38, false],
   m: [50, false],
   n: [49, false],
   o: [24, false],
   p: [25, false],
+  q: [16, false],
+  r: [19, false],
   s: [31, false],
   t: [20, false],
   u: [22, false],
+  v: [47, false],
   w: [17, false],
+  x: [45, false],
   y: [21, false],
+  z: [44, false],
   " ": [57, false],
 };
 function type(text) {
@@ -591,6 +601,59 @@ const smallestRectAt = (ops, x, y) => {
   }
   assert.ok(best, `hit rect at (${x},${y}) found`);
   return best;
+};
+// Launcher (P3): the tray search icon (20x20 symbol, in the
+// tray-search Pressable next to WiFi, before the Control Center
+// button): the smallest hit rect containing the symbol's centre is
+// its Pressable. The input is found by its placeholder text (the
+// mock draws a TextInput's placeholder when empty, its value when
+// typed).
+const traySearchRect = (ops) => {
+  const img = ops.find((o) => o.type === "image" && o.asset.endsWith("search.png"));
+  assert.ok(img, "search icon in tray");
+  const cx = img.x + img.w / 2;
+  const cy = img.y + img.h / 2;
+  return smallestRectAt(ops, cx, cy);
+};
+const launcherTexts = (ops) => ops.filter((o) => o.type === "text").map((o) => o.text);
+const launcherOpen = (ops) =>
+  launcherTexts(ops).includes("Search apps, files, and more…");
+const openLauncherViaTray = () => {
+  click(traySearchRect(lastPresent().ops));
+  assert.ok(launcherOpen(lastPresent().ops), "launcher opens on tray search tap");
+};
+const pressCmdSpace = () => {
+  Sevyn._handlers.key({ key: 57, pressed: true, super: true });
+};
+// Click the launcher's search field to focus it: tapping another
+// Pressable (the tray icon, the mode toggle) moves keyboard focus
+// off the input, and only a tap on the field itself — or a fresh
+// mount's autoFocus — puts it back (the wifi password test does
+// the same re-tap). The field is found by its own hit rect (48
+// high, wider than 500): the placeholder text's centre is NOT a
+// safe click point in the mock — the dock tiles overlap the panel
+// band there and win the smallest-rect pick.
+const focusLauncherSearch = () => {
+  const ops = lastPresent().ops;
+  const input = ops.find(
+    (o) =>
+      o.type === "rect" && o.nodeId != null && o.nodeId >= 0 && o.h === 48 && o.w > 500,
+  );
+  assert.ok(input, "launcher search input hit rect present");
+  click(input);
+};
+const pressEsc = () => {
+  Sevyn._handlers.key({ key: 1, pressed: true });
+};
+const pressDown = () => {
+  Sevyn._handlers.key({ key: 108, pressed: true });
+};
+// Clear a "Starting …" state the way the real host would (the app's
+// STOPPED event), so a launch check leaves the desktop clean for
+// the next one.
+const stopApp = async (id) => {
+  Sevyn._handlers.appEvent("EVENT STOPPED " + id + " signal 15");
+  await flush();
 };
 
 vm.runInThisContext(bundle, { filename: "shell.js" });
@@ -2424,6 +2487,231 @@ check("status push re-renders the tray", () => {
         ["sevyn net wifi off"],
         "toggle turns the radio off",
       );
+    },
+  );
+
+  // Launcher (P3): tray search icon opens the Spotlight, typing
+  // filters to the matching app, Enter launches it, Esc / the
+  // backdrop / Cmd+Space close it, the grid toggle shows every
+  // mock app and a tile tap launches, action rows dispatch through
+  // the system-menu switch, and the async file walk finds a file.
+  await checkAsync(
+    "launcher: tray search icon opens the Spotlight with the hint",
+    async () => {
+      // Earlier checks leave Music running (LAUNCHED, never
+      // stopped): stop it and move lastEvent off it, so the launch
+      // checks below see a fresh LAUNCH + "Starting …" instead of
+      // a focus of the running app (the same move-lastEvent-off
+      // pattern the desktop-icon checks use).
+      Sevyn._handlers.appEvent("EVENT STOPPED music signal 15");
+      Sevyn._handlers.appEvent("EVENT STOPPED terminal signal 15");
+      await flush();
+      const ops = lastPresent().ops;
+      assert.ok(
+        ops.some((o) => o.type === "image" && o.asset.endsWith("search.png")),
+        "search icon in tray",
+      );
+      openLauncherViaTray();
+      const texts = launcherTexts(lastPresent().ops);
+      assert.ok(
+        texts.includes("Type to search apps, files, settings, and actions"),
+        "empty-query hint present",
+      );
+      pressEsc();
+      assert.ok(!launcherOpen(lastPresent().ops), "Esc closes the launcher");
+    },
+  );
+
+  await checkAsync(
+    "launcher: typing filters to the matching app; Enter launches it",
+    async () => {
+      openLauncherViaTray();
+      type("music");
+      const texts = launcherTexts(lastPresent().ops);
+      assert.ok(texts.includes("Music"), "Music result present");
+      assert.ok(texts.includes("Apps"), "Apps group header present");
+      assert.ok(!texts.includes("Terminal"), "non-matching app filtered out");
+      assert.ok(!texts.includes("Settings"), "non-matching app filtered out");
+      const before = Sevyn._logs.length;
+      pressEnter();
+      assert.ok(
+        Sevyn._logs.slice(before).includes("LAUNCH music"),
+        "Enter launches the highlighted app, logs=" +
+          JSON.stringify(Sevyn._logs.slice(before)),
+      );
+      assert.ok(
+        launcherTexts(lastPresent().ops).includes("Starting Music…"),
+        "Starting… shows after the launch",
+      );
+      assert.ok(!launcherOpen(lastPresent().ops), "launcher closes on activation");
+      await stopApp("music");
+    },
+  );
+
+  await checkAsync(
+    "launcher: Down moves the highlight; Esc and the backdrop dismiss",
+    async () => {
+      openLauncherViaTray();
+      // "s" matches several apps (Files, Browser, Settings, … in
+      // dock order — the reorder checks above may have moved them,
+      // so the check proves movement, not a fixed second app):
+      // Down once must move the accent highlight one row down
+      // (44px) and Enter must launch a DIFFERENT app than the top
+      // result, not the top result itself.
+      type("s");
+      const hlY = () =>
+        lastPresent()
+          .ops.filter((o) => o.type === "rect" && o.color === "#8B8BFF" && o.w === 574)
+          .map((r) => r.y);
+      const topBefore = hlY();
+      assert.equal(topBefore.length, 1, "one highlighted row");
+      const topRow = lastPresent().ops.find(
+        (o) =>
+          o.type === "text" &&
+          o.y >= topBefore[0] &&
+          o.y < topBefore[0] + 44 &&
+          o.text.length > 1 &&
+          o.text !== "App",
+      );
+      assert.ok(topRow, "top result row present");
+      const topTitle = topRow.text;
+      pressDown();
+      const moved = hlY();
+      assert.equal(moved.length, 1, "one highlighted row after Down");
+      assert.equal(
+        moved[0],
+        topBefore[0] + 44,
+        "highlight moves one row down, y=" + JSON.stringify(moved),
+      );
+      const before = Sevyn._logs.length;
+      pressEnter();
+      const launched = Sevyn._logs.slice(before).find((l) => l.startsWith("LAUNCH "));
+      assert.ok(launched, "Down + Enter launches an app");
+      assert.ok(
+        launched !== "LAUNCH " + topTitle.toLowerCase(),
+        "launched app is not the top result (" + topTitle + "), got " + launched,
+      );
+      const launchedId = launched.slice("LAUNCH ".length);
+      await stopApp(launchedId);
+      // Dismiss via Esc.
+      openLauncherViaTray();
+      pressEsc();
+      assert.ok(!launcherOpen(lastPresent().ops), "Esc closes the launcher");
+      // Dismiss via the backdrop: (100, 400) is empty desktop,
+      // clear of the panel (x 212..812) and the dock band.
+      openLauncherViaTray();
+      click(smallestRectAt(lastPresent().ops, 100, 400));
+      assert.ok(!launcherOpen(lastPresent().ops), "backdrop click closes the launcher");
+    },
+  );
+
+  await checkAsync("launcher: Cmd+Space toggles the Spotlight", async () => {
+    assert.ok(!launcherOpen(lastPresent().ops), "launcher starts closed");
+    pressCmdSpace();
+    assert.ok(launcherOpen(lastPresent().ops), "Cmd+Space opens the launcher");
+    pressCmdSpace();
+    assert.ok(!launcherOpen(lastPresent().ops), "Cmd+Space closes the launcher");
+  });
+
+  await checkAsync(
+    "launcher: grid toggle shows all mock apps; tapping a tile launches it",
+    async () => {
+      openLauncherViaTray();
+      click(pressableAtText(lastPresent().ops, "Grid"));
+      const texts = launcherTexts(lastPresent().ops);
+      for (const name of [
+        "Files",
+        "Terminal",
+        "Browser",
+        "Settings",
+        "Music",
+        "Photos",
+        "Calendar",
+        "Notes",
+        "Calculator",
+        "Camera",
+        "Messages",
+        "Calls",
+        "Store",
+      ]) {
+        assert.ok(texts.includes(name), "grid shows " + name);
+      }
+      // Typing filters the grid by app name — the toggle tap moved
+      // keyboard focus off the field, so tap it first to refocus.
+      focusLauncherSearch();
+      type("music");
+      const filtered = launcherTexts(lastPresent().ops);
+      assert.ok(filtered.includes("Music"), "grid keeps the match");
+      assert.ok(!filtered.includes("Terminal"), "grid filters out the rest");
+      const before = Sevyn._logs.length;
+      click(pressableAtText(lastPresent().ops, "Music"));
+      assert.ok(
+        Sevyn._logs.slice(before).includes("LAUNCH music"),
+        "grid tile tap launches, logs=" + JSON.stringify(Sevyn._logs.slice(before)),
+      );
+      assert.ok(!launcherOpen(lastPresent().ops), "launcher closes on tile tap");
+      await stopApp("music");
+    },
+  );
+
+  await checkAsync(
+    "launcher: tapping the Lock Screen action runs sevyn lock",
+    async () => {
+      openLauncherViaTray();
+      type("lock");
+      const texts = launcherTexts(lastPresent().ops);
+      assert.ok(texts.includes("Actions"), "Actions group header present");
+      assert.ok(texts.includes("Lock Screen"), "Lock Screen action present");
+      const before = Sevyn._logs.length;
+      click(pressableAtText(lastPresent().ops, "Lock Screen"));
+      assert.ok(
+        Sevyn._logs.slice(before).some((l) => l === "EXEC sevyn lock"),
+        "action dispatches through the system-menu switch, logs=" +
+          JSON.stringify(Sevyn._logs.slice(before)),
+      );
+      assert.ok(!launcherOpen(lastPresent().ops), "launcher closes on activation");
+    },
+  );
+
+  await checkAsync("launcher: a setting result opens Settings", async () => {
+    openLauncherViaTray();
+    type("appearance");
+    const texts = launcherTexts(lastPresent().ops);
+    assert.ok(texts.includes("Settings"), "Settings group header present");
+    const before = Sevyn._logs.length;
+    pressEnter();
+    assert.ok(
+      Sevyn._logs.slice(before).includes("LAUNCH settings"),
+      "Enter launches Settings for the setting result, logs=" +
+        JSON.stringify(Sevyn._logs.slice(before)),
+    );
+    await stopApp("settings");
+  });
+
+  await checkAsync(
+    "launcher: the async file walk finds Notes.txt and opens Files at it",
+    async () => {
+      openLauncherViaTray();
+      type("notes");
+      // The walk is debounced ~250 ms, then resolves off-thread.
+      await new Promise((r) => setTimeout(r, 500));
+      await flush();
+      const ops = lastPresent().ops;
+      // The desktop icon is also titled Notes.txt, at the left —
+      // the result row is inside the panel (x 212..812).
+      const fileRow = ops.find(
+        (o) => o.type === "text" && o.text === "Notes.txt" && o.x >= 212 && o.x < 812,
+      );
+      assert.ok(fileRow, "file result row in the panel");
+      assert.ok(launcherTexts(ops).includes("Files"), "Files group header present");
+      const before = Sevyn._logs.length;
+      click(smallestRectAt(ops, fileRow.x + fileRow.w / 2, fileRow.y + fileRow.h / 2));
+      assert.ok(
+        Sevyn._logs.slice(before).includes("LAUNCH files"),
+        "file result opens Files, logs=" + JSON.stringify(Sevyn._logs.slice(before)),
+      );
+      assert.ok(!launcherOpen(lastPresent().ops), "launcher closes on activation");
+      await stopApp("files");
     },
   );
 

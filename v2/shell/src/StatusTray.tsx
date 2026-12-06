@@ -108,6 +108,10 @@ export interface StatusTrayProps {
   // ~4 s wait has feedback.
   onWifiPress(): void;
   wifiBusy?: boolean;
+  // The search icon opens the Launcher (Spotlight). The top-bar
+  // icon is the always-available trigger — Cmd+Space only fires
+  // while the shell has keyboard focus (see Shell.tsx).
+  onSearchPress(): void;
 }
 
 export function StatusTray(props: StatusTrayProps): React.ReactElement {
@@ -240,6 +244,27 @@ export function StatusTray(props: StatusTrayProps): React.ReactElement {
           </Text>
         </View>
       ) : null}
+      {/* Search icon (P3 Launcher): the magnifying glass, next to
+          the WiFi item and BEFORE the Control Center button — the
+          right-end control stays last. The 28x28 hit area matches
+          the Control Center button's. */}
+      <Pressable
+        testID="tray-search"
+        onPress={props.onSearchPress}
+        style={{
+          width: tokens.controlCenter.iconHitArea,
+          height: tokens.controlCenter.iconHitArea,
+          marginLeft: tokens.topbar.itemGap,
+          borderRadius: tokens.radii.button,
+          justifyContent: "center",
+          alignItems: "center",
+        }}
+      >
+        <Image
+          source={traySymbolPath("search", mode)}
+          style={{ width: 20, height: 20 }}
+        />
+      </Pressable>
       {/* Control Center button (surface (i)): the two-slider
           symbol, at the bar's right end (M5 removed Power — the
           power actions live in the SevynOS-logo system menu now,

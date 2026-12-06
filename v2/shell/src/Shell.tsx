@@ -33,6 +33,7 @@ import {
   writeOrder,
 } from "./order-store";
 import { StatusTray } from "./StatusTray";
+import { Launcher } from "./Launcher";
 import { ControlCenter, normalizeMode, type ShellMode } from "./ControlCenter";
 import { Wallpaper } from "./Wallpaper";
 import { DesktopIcons } from "./DesktopIcons";
@@ -57,6 +58,7 @@ import {
   subscribeStatus,
   getStatusSnapshot,
   getSurfaceSizeSnapshot,
+  setContextMenuKeyHandler,
 } from "../../rn/renderer/sevyn-renderer";
 import { SevynAudio } from "../../rn/renderer/sevyn-audio";
 import { tokens } from "../../rn/renderer/tokens";
@@ -170,6 +172,24 @@ export function Shell(): React.ReactElement {
   // it; the sidebar closes itself. Opening it closes the Control
   // Center — the two panels overlap in the top-right corner.
   const [aiOpen, setAiOpen] = React.useState(false);
+  // Launcher (P3): the Spotlight panel / Launchpad grid. The
+  // Launcher owns the query, the highlight, and the mode; the
+  // shell owns open/closed (null = closed). Opening it closes the
+  // Control Center + AI sidebar + any Genesis menu — only one top
+  // panel is open at a time.
+  const [launcher, setLauncher] = React.useState<null | {
+    mode: "spotlight" | "grid";
+  }>(null);
+  function openLauncher(mode: "spotlight" | "grid"): void {
+    dismissContextMenu();
+    Sevyn.closeMenu();
+    setControlCenter(false);
+    setAiOpen(false);
+    setLauncher({ mode });
+  }
+  function closeLauncher(): void {
+    setLauncher(null);
+  }
   // Onboarding gate (piece 2): the shell mounts the first-run
   // setup instead of the desktop until onboardingCompleted is "1"
   // — or the check skip flag is on the cmdline (every m-check
@@ -484,6 +504,42 @@ export function Shell(): React.ReactElement {
         (focused.title !== "" ? focused.title : null))
       : null;
 
+  // System actions (M5 menu + P3 Launcher): the system-menu pick
+  // switch, factored out so the Launcher's action results dispatch
+  // through the SAME handlers as the logo menu — not a second copy.
+  // The action ids are the SYSTEM_MENU_ITEMS ids.
+  function dispatchSystemAction(item: string): void {
+    switch (item) {
+      case SYSTEM_MENU_ITEMS.about:
+        // Read the system info when the item is picked — never
+        // on render (each read forks the CLI).
+        setAbout(readAboutInfo());
+        break;
+      case SYSTEM_MENU_ITEMS.settings:
+        onLaunch("settings");
+        break;
+      case SYSTEM_MENU_ITEMS.appStore:
+        onLaunch("store");
+        break;
+      case SYSTEM_MENU_ITEMS.forceQuit:
+        setForceQuit(true);
+        break;
+      case SYSTEM_MENU_ITEMS.restart:
+        Sevyn.exec("sevyn reboot");
+        break;
+      case SYSTEM_MENU_ITEMS.shutdown:
+        Sevyn.exec("sevyn poweroff");
+        break;
+      case SYSTEM_MENU_ITEMS.lock:
+        // Locks now; fails (exit 1) when no passcode is set —
+        // the lock screen requires one by design (P2).
+        Sevyn.exec("sevyn lock");
+        break;
+      default:
+        break;
+    }
+  }
+
   // Menu bar + system menu (M5): register the handlers and the
   // system menu. The effect runs after every render (no deps):
   // the pick handler closes over the current render's apps /
@@ -513,35 +569,7 @@ export function Shell(): React.ReactElement {
       }
       if (ev.menu !== SYSTEM_MENU_ID) return;
       Sevyn.log("MENU pick system " + ev.item);
-      switch (ev.item) {
-        case SYSTEM_MENU_ITEMS.about:
-          // Read the system info when the item is picked — never
-          // on render (each read forks the CLI).
-          setAbout(readAboutInfo());
-          break;
-        case SYSTEM_MENU_ITEMS.settings:
-          onLaunch("settings");
-          break;
-        case SYSTEM_MENU_ITEMS.appStore:
-          onLaunch("store");
-          break;
-        case SYSTEM_MENU_ITEMS.forceQuit:
-          setForceQuit(true);
-          break;
-        case SYSTEM_MENU_ITEMS.restart:
-          Sevyn.exec("sevyn reboot");
-          break;
-        case SYSTEM_MENU_ITEMS.shutdown:
-          Sevyn.exec("sevyn poweroff");
-          break;
-        case SYSTEM_MENU_ITEMS.lock:
-          // Locks now; fails (exit 1) when no passcode is set —
-          // the lock screen requires one by design (P2).
-          Sevyn.exec("sevyn lock");
-          break;
-        default:
-          break;
-      }
+      dispatchSystemAction(ev.item);
     });
     Sevyn.onFocusChanged((ev) => {
       setFocused({ appId: ev.appId, title: ev.title });
@@ -564,6 +592,54 @@ export function Shell(): React.ReactElement {
       }
     }
   });
+
+  // Launcher chord (P3): Cmd+Space toggles the Spotlight. The
+  // renderer's key slot is single-owner (see ControlCenter): the
+  // Control Center owns it while open, so this effect registers
+  // only while the Control Center is closed — child effects run
+  // before parent effects, so the panel's mount registers first,
+  // and when it unmounts its cleanup nulls the slot and this
+  // effect re-runs (controlCenter changed) and re-registers.
+  // Known limitation (do NOT build a Genesis change): the chord
+  // fires only while the shell has keyboard focus (the desktop).
+  // When an app window is focused, Genesis routes keys to that
+  // app — a truly global chord needs Genesis to forward a
+  // shortcut event (C10 follow-up). The top-bar search icon is
+  // the always-available trigger.
+  const controlCenterRef = React.useRef(controlCenter);
+  controlCenterRef.current = controlCenter;
+  const launcherRef = React.useRef(launcher);
+  launcherRef.current = launcher;
+  React.useEffect(() => {
+    if (controlCenter) return;
+    const handler = (ev: { key: number; super?: boolean; meta?: boolean }): boolean => {
+      // Super/Meta+Space (key 57) toggles the launcher; Esc (key
+      // 1) closes an open one (the input's onEscape does the same
+      // when focused — the slot runs first, so this path also
+      // covers an unfocused launcher). Everything else is left
+      // alone — in particular a plain Space must reach the search
+      // input as a typed character.
+      if (ev.key === 57 && (ev.super || ev.meta)) {
+        if (launcherRef.current) closeLauncher();
+        else openLauncher("spotlight");
+        return true;
+      }
+      if (ev.key === 1 && launcherRef.current) {
+        closeLauncher();
+        return true;
+      }
+      return false;
+    };
+    setContextMenuKeyHandler(handler);
+    return () => {
+      // Null the slot only while the Control Center is closed: on
+      // the commit that opens it, the panel's layout effect has
+      // already claimed the slot, and this cleanup must not steal
+      // it — the ref reads the CURRENT render's state, so the
+      // guard holds whichever order the effects ran in.
+      if (!controlCenterRef.current) setContextMenuKeyHandler(null);
+    };
+  }, [controlCenter, launcher]);
 
   // WiFi dropdown (wifi-menu.ts): the tray icon opens a Genesis
   // inline menu from a live scan. The scan takes ~4 s; the tray
@@ -760,6 +836,7 @@ export function Shell(): React.ReactElement {
                 mode={mode}
                 onWifiPress={() => void openWifiDropdown()}
                 wifiBusy={wifiBusy}
+                onSearchPress={() => openLauncher("spotlight")}
                 onControlCenterPress={() => {
                   // The icon toggles the panel (manifest §4a: tapping
                   // the icon again dismisses it). Opening closes any
@@ -863,6 +940,26 @@ export function Shell(): React.ReactElement {
             />
           )}
           {aiOpen ? <AiSidebar onClose={() => setAiOpen(false)} /> : null}
+          {/* Launcher (P3): Spotlight + Launchpad grid. Last child,
+          so it paints over the desktop, like ControlCenter /
+          AiSidebar. Result activation reuses the existing paths:
+          apps through onLaunch, files through Files (openFile),
+          settings through onLaunch("settings"), actions through
+          the system-menu dispatch above. */}
+          {launcher ? (
+            <Launcher
+              mode={mode}
+              accent={accent}
+              apps={apps}
+              onLaunch={onLaunch}
+              onLaunchFile={(path) => {
+                Sevyn.launchApp("files", path);
+              }}
+              onAction={dispatchSystemAction}
+              onClose={closeLauncher}
+              initialMode={launcher.mode}
+            />
+          ) : null}
           {/* About popup + Force Quit dialog (M5): last children,
           so they paint over the desktop. The system menu's About
           / Force Quit picks open them; the picks run through the

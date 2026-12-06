@@ -130,6 +130,7 @@ import {
   type FilesView,
 } from "./files-grid";
 import { appForPath, extensionOf } from "./file-associations";
+import { getOpenFile } from "./open-file";
 import {
   accentFill,
   resolveAccent,
@@ -432,6 +433,21 @@ export function Files(): React.ReactElement {
     Sevyn.log("FILES listed " + next + " (" + r.entries.length + ")");
     refreshVolumes(next);
   }
+
+  // P3 Launcher: a file launch (Sevyn.openFile, the --open <path>
+  // the host passes) opens Files at the file's parent directory.
+  // Files is multi-instance, so a file launch always starts a fresh
+  // host — there is no EVENT OPEN handling here, the launch path is
+  // read once, on mount. A path with no parent (or "/data" itself)
+  // leaves the initial "/data".
+  React.useEffect(() => {
+    const open = getOpenFile();
+    if (open === null) return;
+    const slash = open.lastIndexOf("/");
+    if (slash <= 0) return;
+    navigate(open.slice(0, slash));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // The view toggle: the choice persists as the global filesView
   // setting (manifest §3b — per-folder views are deferred), so it
