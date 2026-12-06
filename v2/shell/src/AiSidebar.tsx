@@ -25,10 +25,17 @@
 // + Full screen + Close); user turns as right-aligned bubbles in
 // the accent tint; AI turns as rows with the violet AI monogram,
 // prose, and a receipt with a violet check when an action ran.
-// Values come from the shared tokens (v2/rn/renderer/tokens.js);
-// the mockup-only geometry with no token yet lives in named
-// constants below, citing the mockup builder, awaiting a `chat`
-// manifest section.
+// Geometry lives in the manifest's `chat` section
+// (layout-manifest/tokens.json, P9e): the mockup's 6/10/14 are
+// snapped up to the next 4pt step there (6→8, 10→12, 14→16).
+// Colours come from the mode pair (P9e): the sidebar reads the
+// `mode` prop the overlay passes (the `mode` setting, read fresh
+// on each render in AiOverlay.tsx — the shell owns the setting,
+// the sidebar never re-reads it), so it works in light AND dark,
+// full screen included (the full-screen view is this same
+// component at the output width). The accent stays violet in both
+// modes (the mockup's violet monogram; the manifest's accent list
+// names the AI button, not the sidebar).
 //
 // The ask runs through Sevyn.execAsync (never sync: a muse-ai call
 // can take 300 s, and a sync exec would freeze the whole shell),
@@ -39,6 +46,7 @@
 import * as React from "react";
 import { View, Text, Pressable, ScrollView, TextInput } from "./host";
 import { tokens } from "../../rn/renderer/tokens";
+import { colorsFor, resolveAccent, selectionTint, type ThemeMode } from "./theme";
 import {
   scrollTo,
   subscribeStatus,
@@ -47,28 +55,8 @@ import {
   getSurfaceSizeSnapshot,
 } from "../../rn/renderer/sevyn-renderer";
 
-// Dark-first: no light/dark mode state exists in code yet (no
-// appearance setting; Settings → Appearance is wallpaper-only
-// today), so the sidebar reads the dark tokens. One alias at the
-// top flips the whole sidebar when the mode switch lands.
-const C = tokens.color.dark;
-const ACCENT_FILL = tokens.accent.accents.violet.dark;
-const ACCENT_ON_FILL = tokens.accent.accents.violet.onFill.dark;
-
-// Append an alpha byte to a #RRGGBB token (the manifest's accent
-// tint). 0.20 * 255 = 51 = 0x33; 0.15 * 255 = 38 = 0x26.
-function withAlpha(hex: string, alpha: number): string {
-  const n = Math.round(alpha * 255);
-  return hex + n.toString(16).padStart(2, "0");
-}
-
-// The user bubble's accent tint: 15% light / 20% dark violet —
-// dark-first, so 20% here. 8-digit hex flows through the ops to
-// the painter end to end.
-const BUBBLE_TINT = withAlpha(ACCENT_FILL, 0.2);
-
 // Sidebar width (the sketch's panel is ~a quarter of the screen).
-export const AI_SIDEBAR_WIDTH = 360;
+export const AI_SIDEBAR_WIDTH = tokens.chat.width;
 // The host tokenizer caps a command at 64 tokens (`sevyn ai chat`
 // leaves ~60 words for the message), so the input caps first and
 // says so — a longer question's tail would otherwise be dropped
@@ -77,18 +65,6 @@ const MAX_INPUT_CHARS = 300;
 // Render cap, mirroring Terminal's RENDERED_LINES: the buffer keeps
 // 100 messages, only the last 100 render.
 const MAX_MESSAGES = 100;
-
-// Mockup-locked geometry with no token yet (build_ai_chat_mockup.py):
-// the manifest has no `chat` section; these become tokens when it
-// gains one. 6/10/14 are off the 4pt scale — the mockup uses them.
-const HEADER_HEIGHT = 48;
-const BUBBLE_MAX_WIDTH = 280;
-const WELL_HEIGHT = 40;
-const SEND_HEIGHT = 32;
-const BUBBLE_PAD_Y = 10;
-const SEND_PAD_X = 14;
-const RECEIPT_GAP = 6;
-const AI_GAP = 10;
 
 type ChatMessage =
   | { role: "user"; text: string }
@@ -200,6 +176,10 @@ function aiTurnFor(
 
 export function AiSidebar(props: {
   onClose(): void;
+  // The mode (light | dark), from the `mode` setting — the overlay
+  // reads it and passes it down. Required: the sidebar has no other
+  // caller, and a missing mode must not silently render dark.
+  mode: ThemeMode;
   // Top offset of the sidebar in its surface (default: the top-bar
   // height — the sidebar sits below the top bar). The overlay
   // passes 0: its surface already starts below the top bar (32px
@@ -211,6 +191,20 @@ export function AiSidebar(props: {
   // whole output (and back to the 360px strip).
   onFullscreenChange?(fullscreen: boolean): void;
 }): React.ReactElement {
+  // Colours for the mode (P9e): the whole sidebar flips on these —
+  // surface, text, the sunken input well, and the violet accent
+  // (violet.dark #8B8BFF / violet.light #5B5BD6). The user bubble
+  // is the accent tint at the mode's alpha (20% dark / 15% light,
+  // tokens.chat.bubbleTintAlpha).
+  const C = colorsFor(props.mode);
+  const accent = resolveAccent("violet", props.mode);
+  const ACCENT_FILL = accent.fill;
+  const ACCENT_ON_FILL = accent.onFill;
+  const BUBBLE_TINT = selectionTint(
+    "violet",
+    props.mode,
+    tokens.chat.bubbleTintAlpha[props.mode],
+  );
   const [fullScreen, setFullScreen] = React.useState(false);
   const [input, setInput] = React.useState("");
   const [messages, setMessages] = React.useState<ChatMessage[]>([]);
@@ -322,7 +316,7 @@ export function AiSidebar(props: {
       <View
         style={{
           flexDirection: "row",
-          height: HEADER_HEIGHT,
+          height: tokens.chat.headerHeight,
           backgroundColor: C.surface,
           alignItems: "center",
           paddingLeft: tokens.topbar.padX,
@@ -345,9 +339,9 @@ export function AiSidebar(props: {
         {godMode ? (
           <View
             style={{
-              height: 28,
-              marginRight: 12,
-              paddingHorizontal: 8,
+              height: tokens.chat.godPillHeight,
+              marginRight: tokens.spacing.buttonGap,
+              paddingHorizontal: tokens.chat.godPillPadX,
               borderRadius: tokens.radii.button,
               backgroundColor: tokens.color.fixed.godBackground,
               justifyContent: "center",
@@ -369,7 +363,7 @@ export function AiSidebar(props: {
             style={{
               fontSize: tokens.type.secondary.size,
               color: C.textSecondary,
-              marginLeft: 12,
+              marginLeft: tokens.spacing.buttonGap,
             }}
           >
             Standard
@@ -383,8 +377,8 @@ export function AiSidebar(props: {
             if (props.onFullscreenChange) props.onFullscreenChange(next);
           }}
           style={{
-            height: 32,
-            marginRight: 16,
+            height: tokens.chat.buttonHeight,
+            marginRight: tokens.topbar.padX,
             justifyContent: "center",
             alignItems: "center",
           }}
@@ -402,7 +396,7 @@ export function AiSidebar(props: {
           testID="ai-sidebar-close"
           onPress={close}
           style={{
-            height: 32,
+            height: tokens.chat.buttonHeight,
             justifyContent: "center",
             alignItems: "center",
           }}
@@ -444,13 +438,13 @@ export function AiSidebar(props: {
               >
                 <View
                   style={{
-                    maxWidth: BUBBLE_MAX_WIDTH,
+                    maxWidth: tokens.chat.bubbleMaxWidth,
                     backgroundColor: BUBBLE_TINT,
                     borderRadius: tokens.radii.card,
-                    paddingTop: BUBBLE_PAD_Y,
-                    paddingBottom: BUBBLE_PAD_Y,
-                    paddingLeft: 12,
-                    paddingRight: 12,
+                    paddingTop: tokens.chat.bubblePadY,
+                    paddingBottom: tokens.chat.bubblePadY,
+                    paddingLeft: tokens.chat.bubblePadX,
+                    paddingRight: tokens.chat.bubblePadX,
                   }}
                 >
                   <Text
@@ -473,13 +467,13 @@ export function AiSidebar(props: {
               >
                 <View
                   style={{
-                    width: 24,
-                    height: 24,
+                    width: tokens.chat.monogramSize,
+                    height: tokens.chat.monogramSize,
                     borderRadius: tokens.radii.button,
                     backgroundColor: ACCENT_FILL,
                     justifyContent: "center",
                     alignItems: "center",
-                    marginRight: AI_GAP,
+                    marginRight: tokens.chat.aiGap,
                   }}
                 >
                   <Text
@@ -507,7 +501,7 @@ export function AiSidebar(props: {
                     <View
                       style={{
                         flexDirection: "row",
-                        marginTop: RECEIPT_GAP,
+                        marginTop: tokens.chat.receiptGap,
                       }}
                     >
                       <Text
@@ -522,7 +516,7 @@ export function AiSidebar(props: {
                         style={{
                           fontSize: tokens.type.caption.size,
                           color: C.textMuted,
-                          marginLeft: 4,
+                          marginLeft: tokens.chat.receiptCheckGap,
                         }}
                       >
                         {m.receipt}
@@ -559,13 +553,13 @@ export function AiSidebar(props: {
           autoFocus
           style={{
             flex: 1,
-            height: WELL_HEIGHT,
+            height: tokens.chat.wellHeight,
             backgroundColor: C.sunken,
             borderRadius: tokens.radii.window,
             fontSize: tokens.type.body.size,
             color: C.textPrimary,
-            paddingLeft: 12,
-            paddingRight: 12,
+            paddingLeft: tokens.spacing.buttonGap,
+            paddingRight: tokens.spacing.buttonGap,
           }}
         />
         <Pressable
@@ -573,9 +567,9 @@ export function AiSidebar(props: {
           onPress={submit}
           style={{
             marginLeft: tokens.spacing.controlGap,
-            height: SEND_HEIGHT,
-            paddingLeft: SEND_PAD_X,
-            paddingRight: SEND_PAD_X,
+            height: tokens.chat.sendHeight,
+            paddingLeft: tokens.chat.sendPadX,
+            paddingRight: tokens.chat.sendPadX,
             borderRadius: tokens.radii.menu,
             backgroundColor: ACCENT_FILL,
             justifyContent: "center",

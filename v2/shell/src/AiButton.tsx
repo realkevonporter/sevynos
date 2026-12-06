@@ -10,10 +10,12 @@
 // appliesTo lists the AI button) with the onFill "AI" monogram (the
 // dock tiles use text monograms too, so no new icon asset is
 // needed). The fill + label come from theme.resolveAccent, so the
-// disc follows the accent and the mode.
+// disc follows the accent and the mode. Size + corner offset come
+// from the manifest's `chat` section (P9e).
 
 import * as React from "react";
 import { Text, Pressable } from "./host";
+import { tokens } from "../../rn/renderer/tokens";
 import { resolveAccent, type ThemeMode } from "./theme";
 
 export interface AiButtonProps {
@@ -23,9 +25,10 @@ export interface AiButtonProps {
   onPress(): void;
 }
 
-// 56px: distinct from the dock tiles (61px at 1024px, see
-// shell-e2e-test.js — the tile filter excludes this size).
-export const AI_BUTTON_SIZE = 56;
+// tokens.chat.buttonSize (56px): distinct from the dock tiles (61px
+// at 1024px, see shell-e2e-test.js — the tile filter excludes this
+// size).
+export const AI_BUTTON_SIZE = tokens.chat.buttonSize;
 
 export function AiButton(props: AiButtonProps): React.ReactElement {
   const accent = resolveAccent(props.accent, props.mode);
@@ -35,8 +38,8 @@ export function AiButton(props: AiButtonProps): React.ReactElement {
       onPress={props.onPress}
       style={{
         position: "absolute",
-        right: 16,
-        bottom: 16,
+        right: tokens.chat.buttonOffset,
+        bottom: tokens.chat.buttonOffset,
         width: AI_BUTTON_SIZE,
         height: AI_BUTTON_SIZE,
         borderRadius: AI_BUTTON_SIZE / 2,

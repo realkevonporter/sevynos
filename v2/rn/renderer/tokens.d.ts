@@ -59,6 +59,27 @@ export interface ColorTokens {
   light: ModeColors;
 }
 
+export interface ChatTokens {
+  aiGap: number;
+  bubbleMaxWidth: number;
+  bubblePadX: number;
+  bubblePadY: number;
+  bubbleTintAlpha: { dark: number; light: number };
+  buttonHeight: number;
+  buttonOffset: number;
+  buttonSize: number;
+  godPillHeight: number;
+  godPillPadX: number;
+  headerHeight: number;
+  monogramSize: number;
+  receiptCheckGap: number;
+  receiptGap: number;
+  sendHeight: number;
+  sendPadX: number;
+  wellHeight: number;
+  width: number;
+}
+
 export interface ControlCenterTokens {
   anchorRight: number;
   anchorTop: number;
@@ -288,6 +309,7 @@ export interface ZOrderTokens {
 export interface Tokens {
   accent: AccentTokens;
   color: ColorTokens;
+  chat: ChatTokens;
   controlCenter: ControlCenterTokens;
   desktopIcons: DesktopIconsTokens;
   dialog: DialogTokens;
