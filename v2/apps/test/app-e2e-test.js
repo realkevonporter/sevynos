@@ -1275,10 +1275,13 @@ check("settings: appearance mode switch writes the mode setting", () => {
   assert.ok(texts.includes("Mode: Dark"), "current mode shown");
   assert.ok(texts.includes("Light"), "Light pill shown");
   assert.ok(texts.includes("Dark"), "Dark pill shown");
-  // Focus order (see the channel check above): Light is the 20th
-  // focusable, Dark the 21st.
-  pressTab(20);
-  pressEnter();
+  // Focus order (see the channel check above): Light is the 17th
+  // focusable, Dark the 18th — P9f removed the key input, Save
+  // key and Clear key (echo-ai/plan-ai have no key entry), so the
+  // old 20-Tab wrap lands on Solid. Click Light directly instead
+  // (M4.5 robust locator): the pill label is title3 (15pt).
+  // The tap focuses Light, so the Tab below still reaches Dark.
+  tapText("Light", 15);
   assert.ok(
     Sevyn._logs.includes("SETTINGS mode=light"),
     "mode apply logged, logs=" + JSON.stringify(Sevyn._logs),
