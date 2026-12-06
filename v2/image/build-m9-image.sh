@@ -332,9 +332,21 @@ gcc -O2 -c $(pkg-config --cflags wayland-client) \
 # verified in CI run 42333389196) — link icui18n/icuuc/icudata. The host
 # binary is in the copy-closure list below, so the libicu*.so.74 runtime
 # closure is staged into the image with it.
+# B1c: this host links libfabric.a (the m9 Fabric check mounts a
+# fabric-marked bundle through it). The other inline image builds do
+# NOT link it — their hosts keep the weak Fabric symbols null, as
+# designed. The lib is built by build-fabric.sh (v2-m9.yml runs it,
+# cached, before this script — the same cache key as public-build.yml
+# and v2-fabric.yml). -DSEVYN_HAVE_FABRIC=1 makes the host reference
+# the strong fabricLinkAnchor, forcing ld to extract sevyn-fabric.cc.o
+# from the archive (a weak reference alone never triggers extraction).
+# -latomic: libfabric.a's ReactNativeFeatureFlagsAccessor uses 16-byte
+# atomics (host-compile failed on #248's head without it).
+FABRIC_DIR="${SEVYN_V2_FABRIC_DIR:-$ROOT/rn/host/fabric-build}"
+[ -f "$FABRIC_DIR/lib/libfabric.a" ] || { echo "error: $FABRIC_DIR/lib/libfabric.a missing (run build-fabric.sh first)" >&2; exit 1; }
 HERMES_LIBS="$(find "$HERMES_BUILD" -name '*.a' ! -name '*lean*' ! -path '*unittests*' ! -name '*Test*' | sort)"
 # shellcheck disable=SC2086
-g++ -O2 -std=c++17 -Wall -Wextra \
+g++ -O2 -std=c++17 -Wall -Wextra -DSEVYN_HAVE_FABRIC=1 \
   -I"$ROOT/rn/host" -I"$BUILD_TMP" \
   -I"$PREFIX/include" -I"$HERMES_SRC/public" \
   $(pkg-config --cflags wayland-client wayland-cursor freetype2 libpng) \
@@ -351,8 +363,8 @@ g++ -O2 -std=c++17 -Wall -Wextra \
   "$BUILD_TMP/wlr-layer-shell-unstable-v1-protocol.o" \
   "$BUILD_TMP/ext-session-lock-v1-protocol.o" \
   "$BUILD_TMP/xdg-output-unstable-v1-protocol.o" \
-  -Wl,--start-group $HERMES_LIBS "$PREFIX/lib/libyogacore.a" -Wl,--end-group \
-  $(pkg-config --libs wayland-client wayland-cursor freetype2 libpng) $(pkg-config --libs icu-uc icu-i18n) -lpthread -ldl
+  -Wl,--start-group $HERMES_LIBS "$PREFIX/lib/libyogacore.a" "$FABRIC_DIR/lib/libfabric.a" -Wl,--end-group \
+  $(pkg-config --libs wayland-client wayland-cursor freetype2 libpng) $(pkg-config --libs icu-uc icu-i18n) -lpthread -ldl -latomic
 
 # --- build the shell bundle ------------------------------------------------
 # npm ci (frozen lockfile) + esbuild bundle + hermesc bytecode. The
@@ -437,6 +449,11 @@ python3 "$APPS_DIR/make-bundles.py" \
 # bundle (tictactoe-rn-metro.sevyn, same app id, distinct file) is
 # built with --bundler metro and SEVYN_RN_VENDOR pointing at the
 # vendored tree — no 37 MB vendor copy into the build tmp dir.
+# B1c: the Fabric hello bundle (rn-fabric-hello.sevyn) is the fourth
+# test bundle, in parity — --bundler metro --renderer fabric, from
+# v2/apps/test/rn-fabric-hello (whose manifest names renderer
+# "fabric"). The m9 Fabric check installs it and proves the mount +
+# the tap through Fabric.
 RN_TOOLCHAIN="$BUILD_TMP/rn-toolchain"
 mkdir -p "$RN_TOOLCHAIN/stubs" "$RN_TOOLCHAIN/rn"
 cp "$ROOT/app-build/build-user-app.mjs" "$ROOT/app-build/react-native.js" "$RN_TOOLCHAIN/"
@@ -453,6 +470,8 @@ SEVYN_RN_VENDOR="$ROOT/rn/vendor/react-native-0.88" node "$RN_TOOLCHAIN/build-us
 [ -f "$BUILD_TMP/test-bundles/tictactoe-rn.sevyn" ] || { echo "error: tictactoe-rn.sevyn not built" >&2; exit 1; }
 [ -f "$BUILD_TMP/test-bundles/rn-stubs.sevyn" ] || { echo "error: rn-stubs.sevyn not built" >&2; exit 1; }
 [ -f "$BUILD_TMP/test-bundles/tictactoe-rn-metro.sevyn" ] || { echo "error: tictactoe-rn-metro.sevyn not built" >&2; exit 1; }
+SEVYN_RN_VENDOR="$ROOT/rn/vendor/react-native-0.88" node "$RN_TOOLCHAIN/build-user-app.mjs" --src "$ROOT/apps/test/rn-fabric-hello" --out "$BUILD_TMP/test-bundles/rn-fabric-hello.sevyn" --toolchain "$RN_TOOLCHAIN" --bundler metro --renderer fabric
+[ -f "$BUILD_TMP/test-bundles/rn-fabric-hello.sevyn" ] || { echo "error: rn-fabric-hello.sevyn not built" >&2; exit 1; }
 node "$RN_TOOLCHAIN/build-user-app.mjs" --src "$ROOT/apps/test/rn-tictactoe" --out "$BUILD_TMP/test-bundles" --toolchain "$RN_TOOLCHAIN"
 node "$RN_TOOLCHAIN/build-user-app.mjs" --src "$ROOT/apps/test/rn-stubs" --out "$BUILD_TMP/test-bundles" --toolchain "$RN_TOOLCHAIN"
 [ -f "$BUILD_TMP/test-bundles/tictactoe-rn.sevyn" ] || { echo "error: tictactoe-rn.sevyn not built" >&2; exit 1; }

@@ -177,6 +177,20 @@ jobs:
       - name: Build native deps
         run: sh v2/rn/host/build-deps.sh
 
+      # B1c: the M9 image build links the Fabric static lib (build-host.sh
+      # fails without libfabric.a), so build it first — same cache key
+      # as the v2-fabric.yml job, so a warm cache makes it ~a minute.
+      - name: Cache Fabric build (vendor + third-party + archives)
+        uses: actions/cache@v4
+        with:
+          path: v2/rn/host/fabric-build
+          key: sevyn-fabric-${{ hashFiles('v2/rn/host/build-fabric.sh', 'v2/rn/host/fabric/CMakeLists.txt') }}-rn-0.88.1
+          restore-keys: |
+            sevyn-fabric-
+
+      - name: Build the Fabric static lib (cached after first run)
+        run: sh v2/rn/host/build-fabric.sh
+
       - name: Renderer + shell + apps JS checks
         run: |
           cd v2/rn/renderer && npm ci --no-audit --no-fund && npm test
