@@ -7,7 +7,7 @@
 // rest before Tokrah loads.
 //
 // Transport: XHR/fetch go through the `sevyn net fetch` CLI verb
-// (busybox wget under the hood) via Sevyn.exec when running on the
+// (raw sockets + OpenSSL TLS in sevyn.c) via Sevyn.exec when running on the
 // real host — the ONLY network path an app has (cli.exec permission).
 // Under Node (the mock harness) the harness installs
 // globalThis.__sevynHttpRequest (Node http/https) before the bundle
