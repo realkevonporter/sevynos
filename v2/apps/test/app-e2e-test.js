@@ -1196,16 +1196,20 @@ check("settings: wallpaper style + color apply and log", () => {
     texts.some((t) => t.includes("Uploading your own photo is not supported yet")),
     "no-custom-image note shown under the Appearance intro",
   );
-  // Focus order is [Scan, Nightly, Stable, Sync Now,
-  // Timezone, Apply, echo-ai, plan-ai, key input, Save key, Clear key,
-  // God toggle, login server, auth key, Join, Agent toggle, Forget,
-  // Shut Down, Restart, Light, Dark, Default, Solid, Cosmic, Minimal, macOS,
+  // Focus order (harness, backends=echo-ai,plan-ai) is [Scan, Nightly,
+  // Stable, Sync Now, Timezone, Apply, echo-ai, plan-ai, God toggle,
+  // login server, auth key, Join, Agent toggle, Forget, Shut Down,
+  // Restart, Light, Dark, Default, Solid, Cosmic, Minimal, macOS,
   // macOS Light, Frost, Glow, neutral, violet, coral, teal, rose, sky]:
-  // Default is the 22nd focusable. (The accent swatches always
-  // render; the wallpaper colour swatches join only once solid is
-  // picked, after Glow and before the accent swatches.)
-  pressTab(22);
-  pressEnter();
+  // Default is the 19th focusable — P9f removed the key input, Save
+  // key and Clear key (echo-ai/plan-ai have no key entry), so the old
+  // 22-Tab wrap lands on Minimal. Click Default directly instead
+  // (M4.5 robust locator): the style button label is title3 (15pt).
+  // The tap focuses Default, so the Tab below still reaches Solid.
+  // (The accent swatches always render; the wallpaper colour swatches
+  // join only once solid is picked, after Glow and before the accent
+  // swatches.)
+  tapText("Default", 15);
   assert.ok(
     Sevyn._logs.includes("SETTINGS wallpaperStyle=default"),
     "style apply logged, logs=" + JSON.stringify(Sevyn._logs),
