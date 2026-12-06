@@ -400,7 +400,9 @@ void Wayland::setOverlayVisible(bool visible) {
 void Wayland::detachOverlay() {
   if (!surface_)
     return;
-  wl_surface_attach(surface_, nullptr);
+  // wl_surface_attach is (surface, buffer, x, y) — detach the
+  // buffer at the origin.
+  wl_surface_attach(surface_, nullptr, 0, 0);
   // Clear the input region outright: an empty region, not NULL
   // (NULL would restore the whole surface). A hidden surface with
   // a stale region and no buffer hit-tests to nothing anyway, but
