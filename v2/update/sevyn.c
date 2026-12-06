@@ -121,8 +121,9 @@
  * globbing anywhere in this CLI — the exec bridge splits on
  * whitespace and the CLI takes argv as-is.
  *
- * Build: gcc, libc + libcrypto (OpenSSL EVP for the relay agent's
- * Ed25519 keypair — the daemon links it too, for feed verification).
+ * Build: gcc, libc + libcrypto + libssl (OpenSSL EVP for the relay
+ * agent's Ed25519 keypair, OpenSSL TLS for net fetch/download —
+ * the daemon links it too, for feed verification).
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -139,6 +140,7 @@
 #include <openssl/ssl.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -440,9 +442,12 @@ static void print_usage(FILE *f)
             "                              on a USB stick (needs --yes)\n"
             "  sevyn install status        installed? dual-boot?\n"
             "  sevyn net fetch --method <m> <url> [--header <N:V>] [--data <b>]\n"
-            "                              one plain HTTP request; prints\n"
+            "                              one HTTP(S) request; prints\n"
             "                              status, headers JSON, body\n"
-            "                              (http only; the host fetch bridge)\n"
+            "                              (the host fetch bridge)\n"
+            "  sevyn net download --method GET <url> --out <path>\n"
+            "                              stream a body to a file;\n"
+            "                              prints a receipt\n"
             "  sevyn tokrah run [--seconds N] [--width W] [--height H]\n"
             "                   [--input <f>] [--out <f>]\n"
             "                              run Tokrah headless (M6 bring-up:\n"
@@ -2685,8 +2690,9 @@ static int cmd_lock(int argc, char **argv)
  * server answered (the code is spent either way).
  *
  * The exchange does not happen in JS: the shell has no fetch/XHR
- * and `sevyn net fetch` is HTTP-only, while Zitadel's token
- * endpoint is HTTPS-only. The verbs below own PKCE, the TLS POST,
+ * and `sevyn net fetch` now speaks HTTPS too (TLS transport,
+ * 2026-12-06), while Zitadel's token endpoint is HTTPS-only.
+ * The verbs below own PKCE, the TLS POST,
  * and the record. TLS is OpenSSL with CA + hostname verification
  * mandatory (SSL_set1_host — SNI alone does not verify the name);
  * there is no insecure mode. Plain http:// is the loopback mock
@@ -3603,7 +3609,10 @@ static int sevyn_id_post(const char *url, const char *body, char *resp,
     }
     /* Chunked transfer: the token endpoint (Zitadel, and the mock)
      * sends Content-Length; a chunked body is refused rather than
-     * mis-decoded (same honesty as net fetch's raw-chunked note).
+     * mis-decoded (net fetch now decodes chunked; this POST
+     * keeps refusing it — the token endpoint sends
+     * Content-Length, and the refusal is the honest shape
+     * for a fixed-shape token response).
      * The search is bounded to the headers (NUL at hdr_end, then
      * restored) so a "chunked" in the body cannot false-positive. */
     {
@@ -8974,22 +8983,30 @@ static int cmd_net_status(void)
 }
 
 /* ------------------------------------------------------------------ */
-/* net fetch — the host fetch bridge (M6).                              */
+/* net fetch / net download — the host fetch bridge (M6, TLS 2026-12-06). */
 /*                                                                      */
-/* `sevyn net fetch <method> <url> [body]` performs one plain HTTP/1.1 */
+/* `sevyn net fetch <method> <url> [body]` performs one HTTP/1.1       */
 /* request and prints:                                                  */
 /*   <status>\n<headers-json>\n<body>                                  */
 /* The JS shim (v2/tokrah/shim/env.js) calls this through Sevyn.exec   */
 /* whenever Tokrah code uses fetch/XHR, so Tokrah's real axios and     */
 /* socket.io-client run against an in-guest server (the M6 mock API)   */
-/* with no WebSocket and no TLS in the host.                            */
+/* with no WebSocket in the host.                                       */
 /*                                                                      */
-/* http:// only: the image has no TLS stack for a C client yet, so     */
-/* https:// fails loudly instead of silently. The M6 proof is http     */
-/* (mock API on 127.0.0.1); a TLS transport is a follow-up, not a      */
-/* silent fallback. Body + headers cap: 64 KB (the exec bridge cap).   */
-/* Exit 0 on any HTTP response (even 4xx/5xx — the caller decides);    */
-/* exit 1 on transport errors.                                          */
+/* http:// and https://: TLS is OpenSSL with the staged CA bundle +   */
+/* hostname verification (SSL_set1_host), fail-closed — the same model */
+/* as sevyn_id_post and the update daemon's fetch (see the transport  */
+/* header below). Redirects are followed (<= 5, no https->http        */
+/* downgrade), chunked bodies are decoded, and a body over the 64 KB  */
+/* exec-bridge cap fails loudly (exit 1) instead of truncating        */
+/* silently. Exit 0 on any HTTP response (even 4xx/5xx — the caller   */
+/* decides); exit 1 on transport errors.                               */
+/*                                                                      */
+/* `sevyn net download --method GET <url> --out <path>` streams a     */
+/* body to a file (temp + rename, unlink on failure) and prints only  */
+/* a small receipt: ok bytes=<n> sha256=<hex> path=<path>. A binary   */
+/* bundle can never pass through the 64 KB exec bridge, so downloads */
+/* go to a file; `sevyn app verify` stays the artifact check.         */
 /* ------------------------------------------------------------------ */
 
 static void json_escape_into(char *dst, size_t dstsz, const char *src)
@@ -9038,241 +9055,1034 @@ static void percent_decode(char *dst, size_t dstsz, const char *src)
     dst[o] = '\0';
 }
 
-static int cmd_net_fetch(int argc, char **argv)
+/* TLS transport for `sevyn net fetch` / `sevyn net download`.
+ *
+ * Ported from the update daemon's in-daemon fetch
+ * (v2/update/sevyn-updated.c: fetch core — URL parse,
+ * connect_with_timeout, tls_wrap, buffered stream, chunked decode,
+ * redirect loop, stream-to-file) and the Sevyn ID TLS pattern in
+ * this file (sevyn_id_post: explicit CA bundle + SSL_set1_host).
+ * Do NOT copy the muse-ai pattern (SNI without SSL_set1_host).
+ *
+ * Verification model (the existing model, applied consistently):
+ * SSL_VERIFY_PEER + SSL_CTX_load_verify_locations with the explicit
+ * staged bundle /etc/ssl/certs/ca-certificates.crt (OpenSSL's
+ * compiled-in default paths do not exist in the image) + SNI +
+ * SSL_set1_host, fail-closed, no insecure mode, no pinning.
+ * SEVYN_NET_CA_BUNDLE overrides the bundle path (test hook, same
+ * precedent as SEVYN_ID_CA_BUNDLE / SEVYN_UPDATE_CA_BUNDLE).
+ * TLS authenticates the transport; artifact trust stays with the
+ * loader (`sevyn app verify`), never with this verb.
+ *
+ * Redirects: followed up to NET_MAX_REDIRECTS (5, the daemon
+ * precedent); an https->http downgrade is refused fail-closed;
+ * 301/302/303 drop the body and switch to GET (browser behavior),
+ * 307/308 keep the method and body.
+ *
+ * Over-cap: a fetch body over 64 KB fails loudly (exit 1,
+ * "response over 64 KB (use sevyn net download)") instead of
+ * truncating silently into a half-parsed JSON — the
+ * sevyn_id_post fail-rather-than-truncate rule. This is a
+ * behavior change from the old silent truncation; see the PR. */
+
+#define NET_CA_BUNDLE_DEFAULT "/etc/ssl/certs/ca-certificates.crt"
+#define NET_MAX_REDIRECTS 5
+#define NET_FETCH_CAP 65536
+#define NET_TIMEOUT_S 8
+
+static char net_detail[512];
+
+static void net_set_detail(const char *fmt, ...)
 {
-    /* sevyn net fetch --method <m> <url> [--header <Name:value>]...
-     *   [--data <body>]
-     * The host exec bridge splits the command line on whitespace with
-     * no quoting, so the JS shim percent-encodes header values and the
-     * body (encodeURIComponent) before passing them; this verb decodes
-     * %XX sequences in --header values and --data. A plain body with
-     * no %XX sequences passes through unchanged, so the verb stays
-     * usable by hand. */
-    const char *method = NULL;
-    const char *url = NULL;
-    const char *data = NULL;
-    char headers[4096];
-    headers[0] = '\0';
-    size_t hlen = 0;
-    for (int i = 3; i < argc; i++) {
-        if (strcmp(argv[i], "--method") == 0 && i + 1 < argc) {
-            method = argv[++i];
-        } else if (strcmp(argv[i], "--header") == 0 && i + 1 < argc) {
-            const char *hv = argv[++i];
-            /* "Name:encoded-value" — decode the value after the colon. */
-            const char *colon = strchr(hv, ':');
-            if (!colon) {
-                fprintf(stderr, "error: net fetch: bad --header %s\n", hv);
-                return 1;
-            }
-            char dec[1024];
-            percent_decode(dec, sizeof(dec), colon + 1);
-            size_t nlen = (size_t)(colon - hv);
-            if (nlen >= 128 || hlen + nlen + strlen(dec) + 4 >= sizeof(headers)) {
-                fprintf(stderr, "error: net fetch: header too long\n");
-                return 1;
-            }
-            if (hlen > 0) {
-                /* CRLF, not bare LF: Node's HTTP parser 400s a
-                 * request whose headers are LF-separated (the login
-                 * POST carries two headers; single-header requests
-                 * never showed it). */
-                headers[hlen++] = '\r';
-                headers[hlen++] = '\n';
-            }
-            memcpy(headers + hlen, hv, nlen);
-            hlen += nlen;
-            headers[hlen++] = ':';
-            headers[hlen++] = ' ';
-            strcpy(headers + hlen, dec);
-            hlen += strlen(dec);
-            headers[hlen] = '\0';
-        } else if (strcmp(argv[i], "--data") == 0 && i + 1 < argc) {
-            data = argv[++i];
-        } else if (argv[i][0] != '-' && !url) {
-            url = argv[i];
-        } else {
-            return usage();
-        }
-    }
-    if (!method || !url) {
-        fprintf(stderr,
-                "error: usage: sevyn net fetch --method <m> <url> "
-                "[--header <Name:value>]... [--data <body>]\n");
-        return 1;
-    }
-    char body_dec[65536];
-    const char *body = "";
-    if (data) {
-        percent_decode(body_dec, sizeof(body_dec), data);
-        body = body_dec;
-    }
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(net_detail, sizeof(net_detail), fmt, ap);
+    va_end(ap);
+}
 
-    if (strncmp(url, "http://", 7) != 0) {
-        fprintf(stderr,
-                "error: net fetch supports http:// only (got %.16s); "
-                "https needs a TLS transport (not built yet)\n",
-                url);
-        return 1;
-    }
-    const char *rest = url + 7;
-    const char *slash = strchr(rest, '/');
-    char hostport[256];
-    const char *path = "/";
-    if (slash) {
-        size_t hlen = (size_t)(slash - rest);
-        if (hlen >= sizeof(hostport)) {
-            fprintf(stderr, "error: net fetch: host too long\n");
-            return 1;
-        }
-        memcpy(hostport, rest, hlen);
-        hostport[hlen] = '\0';
-        path = slash;
-    } else {
-        snprintf(hostport, sizeof(hostport), "%s", rest);
-    }
+static const char *net_ca_bundle(void)
+{
+    return env_or("SEVYN_NET_CA_BUNDLE", NET_CA_BUNDLE_DEFAULT);
+}
+
+struct net_url {
+    int tls; /* 1 = https, 0 = http */
     char host[256];
-    char portstr[16] = "80";
-    const char *colon = strrchr(hostport, ':');
-    if (colon && colon != hostport) {
-        size_t hlen = (size_t)(colon - hostport);
-        if (hlen >= sizeof(host)) {
-            fprintf(stderr, "error: net fetch: host too long\n");
-            return 1;
-        }
-        memcpy(host, hostport, hlen);
-        host[hlen] = '\0';
-        snprintf(portstr, sizeof(portstr), "%s", colon + 1);
-    } else {
-        snprintf(host, sizeof(host), "%s", hostport);
-    }
+    char port[8];
+    char path[2048];
+};
 
+/* Forward declaration: the exchange calls the redirect resolver,
+ * defined below it (same pattern as the lock section's
+ * ai_relay_sha256 forward declaration). */
+static int net_resolve_redirect(const struct net_url *u, const char *loc,
+                                char *out, size_t cap);
+
+/* Split scheme://host[:port][/path...]. IPv6 literals are refused
+ * (the daemon precedent; fetch URLs never use them). */
+static int net_parse_url(const char *url, struct net_url *out)
+{
+    const char *scheme_end = strstr(url, "://");
+    if (!scheme_end) {
+        net_set_detail("invalid URL (no scheme): %.200s", url);
+        return -1;
+    }
+    size_t scheme_len = (size_t)(scheme_end - url);
+    if (scheme_len == 5 && strncmp(url, "https", 5) == 0)
+        out->tls = 1;
+    else if (scheme_len == 4 && strncmp(url, "http", 4) == 0)
+        out->tls = 0;
+    else {
+        net_set_detail("unsupported URL scheme: %.200s", url);
+        return -1;
+    }
+    const char *rest = scheme_end + 3;
+    if (rest[0] == '[') {
+        net_set_detail("IPv6 URL literals are not supported: %.200s",
+                       url);
+        return -1;
+    }
+    const char *slash = strchr(rest, '/');
+    const char *host_end = slash ? slash : rest + strlen(rest);
+    const char *colon = memchr(rest, ':', (size_t)(host_end - rest));
+    const char *host_start = rest;
+    const char *host_stop = colon ? colon : host_end;
+    if (host_stop - host_start < 1 ||
+        host_stop - host_start >= (ptrdiff_t)sizeof(out->host)) {
+        net_set_detail("invalid URL host: %.200s", url);
+        return -1;
+    }
+    memcpy(out->host, host_start, (size_t)(host_stop - host_start));
+    out->host[host_stop - host_start] = '\0';
+    if (colon) {
+        const char *port_start = colon + 1;
+        if (port_start >= host_end ||
+            (size_t)(host_end - port_start) >= sizeof(out->port)) {
+            net_set_detail("invalid URL port: %.200s", url);
+            return -1;
+        }
+        memcpy(out->port, port_start, (size_t)(host_end - port_start));
+        out->port[host_end - port_start] = '\0';
+        for (const char *p = out->port; *p; p++)
+            if (*p < '0' || *p > '9') {
+                net_set_detail("invalid URL port: %.200s", url);
+                return -1;
+            }
+    } else {
+        snprintf(out->port, sizeof(out->port), "%d",
+                 out->tls ? 443 : 80);
+    }
+    if (slash) {
+        if (strlen(slash) >= sizeof(out->path)) {
+            net_set_detail("URL path too long: %.200s", url);
+            return -1;
+        }
+        snprintf(out->path, sizeof(out->path), "%s", slash);
+    } else {
+        snprintf(out->path, sizeof(out->path), "/");
+    }
+    return 0;
+}
+
+static int net_is_default_port(const struct net_url *u)
+{
+    return (u->tls && strcmp(u->port, "443") == 0) ||
+           (!u->tls && strcmp(u->port, "80") == 0);
+}
+
+/* "host[:port]" for the Host header (port omitted when default). */
+static void net_hostport(const struct net_url *u, char *out, size_t cap)
+{
+    snprintf(out, cap, "%s%s%s", u->host,
+             net_is_default_port(u) ? "" : ":",
+             net_is_default_port(u) ? "" : u->port);
+}
+
+/* "scheme://host[:port]" for building redirect targets. */
+static void net_origin(const struct net_url *u, char *out, size_t cap)
+{
+    snprintf(out, cap, "%s://%s%s%s", u->tls ? "https" : "http",
+             u->host, net_is_default_port(u) ? "" : ":",
+             net_is_default_port(u) ? "" : u->port);
+}
+
+static int net_connect_with_timeout(const char *host, const char *port,
+                                    int timeout_s)
+{
     struct addrinfo hints;
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
     struct addrinfo *res = NULL;
-    if (getaddrinfo(host, portstr, &hints, &res) != 0 || !res) {
-        fprintf(stderr, "error: net fetch: cannot resolve %s\n", host);
-        return 1;
+    int gai = getaddrinfo(host, port, &hints, &res);
+    if (gai != 0) {
+        net_set_detail("cannot resolve host %s: %s", host,
+                       gai_strerror(gai));
+        return -1;
     }
-    int fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-    if (fd < 0) {
-        freeaddrinfo(res);
-        fprintf(stderr, "error: net fetch: socket failed\n");
-        return 1;
-    }
-    struct timeval tv = { .tv_sec = 8, .tv_usec = 0 };
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-    if (connect(fd, res->ai_addr, res->ai_addrlen) != 0) {
-        fprintf(stderr, "error: net fetch: cannot connect to %s:%s\n",
-                host, portstr);
-        close(fd);
-        freeaddrinfo(res);
-        return 1;
-    }
-    freeaddrinfo(res);
-
-    char req[8192];
-    int reqlen = snprintf(
-        req, sizeof(req),
-        "%s %s HTTP/1.1\r\nHost: %s\r\n"
-        "%s%s"
-        "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
-        method, path, hostport,
-        headers[0] ? headers : "", headers[0] ? "\r\n" : "",
-        strlen(body), body);
-    if (reqlen < 0 || (size_t)reqlen >= sizeof(req)) {
-        fprintf(stderr, "error: net fetch: request too long\n");
-        close(fd);
-        return 1;
-    }
-    size_t sent = 0;
-    while (sent < (size_t)reqlen) {
-        ssize_t n = send(fd, req + sent, (size_t)reqlen - sent, 0);
-        if (n <= 0) {
-            fprintf(stderr, "error: net fetch: send failed\n");
+    int fd = -1;
+    int last_err = ECONNREFUSED;
+    for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (fd < 0)
+            continue;
+        int flags = fcntl(fd, F_GETFL, 0);
+        if (flags < 0) {
             close(fd);
-            return 1;
+            fd = -1;
+            continue;
         }
-        sent += (size_t)n;
-    }
-    /* 64 KB cap, matching the exec bridge. */
-    static char resp[65536 + 1];
-    size_t got = 0;
-    for (;;) {
-        if (got >= sizeof(resp) - 1)
-            break;
-        ssize_t n = recv(fd, resp + got, sizeof(resp) - 1 - got, 0);
-        if (n < 0) {
-            if (errno == EINTR)
-                continue;
-            break;
-        }
-        if (n == 0)
-            break;
-        got += (size_t)n;
-    }
-    close(fd);
-    resp[got] = '\0';
-
-    /* Split status line / headers / body. */
-    char *hdr_end = strstr(resp, "\r\n\r\n");
-    size_t hdr_len = hdr_end ? (size_t)(hdr_end - resp) : got;
-    char *body_start = hdr_end ? hdr_end + 4 : resp + got;
-    int status = 0;
-    sscanf(resp, "HTTP/%*d.%*d %d", &status);
-    if (status == 0)
-        sscanf(resp, "HTTP %d", &status);
-
-    /* Headers -> one JSON object (names lowercased, first wins). */
-    char headers_json[8192];
-    size_t hj = 0;
-    hj += (size_t)snprintf(headers_json + hj, sizeof(headers_json) - hj,
-                           "{");
-    int first_hdr = 1;
-    char *line = resp;
-    int is_first_line = 1;
-    while (line < resp + (ptrdiff_t)hdr_len) {
-        char *eol = strstr(line, "\r\n");
-        if (!eol)
-            eol = resp + (ptrdiff_t)hdr_len;
-        size_t llen = (size_t)(eol - line);
-        if (is_first_line) {
-            is_first_line = 0;
-        } else if (llen > 0) {
-            char *colon2 = memchr(line, ':', llen);
-            if (colon2) {
-                size_t nlen = (size_t)(colon2 - line);
-                const char *v = colon2 + 1;
-                while (v < line + (ptrdiff_t)llen && (*v == ' ' || *v == '\t'))
-                    v++;
-                size_t vlen = (size_t)(line + (ptrdiff_t)llen - v);
-                if (nlen < 128 && vlen < 1024 && hj + 2048 < sizeof(headers_json)) {
-                    char name[128], val[1024], esc[2048];
-                    memcpy(name, line, nlen);
-                    name[nlen] = '\0';
-                    for (size_t i = 0; name[i]; i++)
-                        if (name[i] >= 'A' && name[i] <= 'Z')
-                            name[i] = (char)(name[i] + 32);
-                    memcpy(val, v, vlen);
-                    val[vlen] = '\0';
-                    json_escape_into(esc, sizeof(esc), val);
-                    hj += (size_t)snprintf(
-                        headers_json + hj, sizeof(headers_json) - hj,
-                        "%s\"%s\":\"%s\"", first_hdr ? "" : ",", name, esc);
-                    first_hdr = 0;
+        fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+        int rc = connect(fd, ai->ai_addr, ai->ai_addrlen);
+        if (rc != 0 && errno == EINPROGRESS) {
+            struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+            int pr = poll(&pfd, 1, timeout_s * 1000);
+            if (pr > 0) {
+                int soerr = 0;
+                socklen_t sl = sizeof(soerr);
+                if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &sl) == 0 &&
+                    soerr == 0)
+                    rc = 0;
+                else {
+                    last_err = soerr ? soerr : ECONNREFUSED;
+                    close(fd);
+                    fd = -1;
+                    continue;
                 }
+            } else {
+                last_err = (pr == 0) ? ETIMEDOUT : errno;
+                close(fd);
+                fd = -1;
+                continue;
             }
         }
-        line = eol + 2;
+        if (rc != 0) {
+            last_err = errno;
+            close(fd);
+            fd = -1;
+            continue;
+        }
+        /* Connected: blocking again, with per-operation timeouts. */
+        fcntl(fd, F_SETFL, flags);
+        struct timeval tv;
+        tv.tv_sec = timeout_s;
+        tv.tv_usec = 0;
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        break;
     }
-    snprintf(headers_json + hj, sizeof(headers_json) - hj, "}");
+    freeaddrinfo(res);
+    if (fd < 0) {
+        if (last_err == ETIMEDOUT)
+            net_set_detail("connect to %s:%s timed out", host, port);
+        else
+            net_set_detail("connect to %s:%s failed: %s", host, port,
+                           strerror(last_err));
+    }
+    return fd;
+}
 
-    /* Chunked transfer: the mock API sends Content-Length, but be
-     * honest — a chunked body is printed raw rather than mis-decoded. */
-    printf("%d\n%s\n%s", status, headers_json, body_start);
+static int net_is_ip_literal(const char *host)
+{
+    struct in_addr a4;
+    struct in6_addr a6;
+    return inet_pton(AF_INET, host, &a4) == 1 ||
+           inet_pton(AF_INET6, host, &a6) == 1;
+}
+
+/* Wrap a connected socket in TLS, verifying the peer against the
+ * staged CA bundle and failing closed on any error. On success
+ * *ctx_out owns the context (free it after SSL_free). */
+static SSL *net_tls_wrap(int fd, const struct net_url *u, SSL_CTX **ctx_out)
+{
+    SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+    if (!ctx) {
+        net_set_detail("TLS setup failed");
+        return NULL;
+    }
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+    if (SSL_CTX_load_verify_locations(ctx, net_ca_bundle(), NULL) != 1) {
+        net_set_detail("cannot load CA bundle %s", net_ca_bundle());
+        SSL_CTX_free(ctx);
+        return NULL;
+    }
+    SSL *ssl = SSL_new(ctx);
+    if (!ssl) {
+        net_set_detail("TLS setup failed");
+        SSL_CTX_free(ctx);
+        return NULL;
+    }
+    SSL_set_fd(ssl, fd);
+    /* Hostname verification, fail closed: the handshake fails
+     * unless the certificate is valid for this host. No SNI for
+     * IP literals (the name is an address, not a hostname). */
+    if (SSL_set1_host(ssl, u->host) != 1) {
+        net_set_detail("TLS setup failed: hostname check");
+        SSL_free(ssl);
+        SSL_CTX_free(ctx);
+        return NULL;
+    }
+    if (!net_is_ip_literal(u->host) &&
+        SSL_set_tlsext_host_name(ssl, u->host) != 1) {
+        net_set_detail("TLS setup failed: SNI");
+        SSL_free(ssl);
+        SSL_CTX_free(ctx);
+        return NULL;
+    }
+    if (SSL_connect(ssl) != 1) {
+        /* A failed handshake can BE a verification failure: the
+         * verify result is set even when the handshake aborts on
+         * the cert, so report that precisely instead of the
+         * generic handshake error. */
+        long verify = SSL_get_verify_result(ssl);
+        if (verify != X509_V_OK) {
+            net_set_detail("TLS certificate verification failed: %s",
+                           X509_verify_cert_error_string(verify));
+        } else {
+            net_set_detail("TLS handshake failed");
+        }
+        SSL_free(ssl);
+        SSL_CTX_free(ctx);
+        return NULL;
+    }
+    long verify = SSL_get_verify_result(ssl);
+    if (verify != X509_V_OK) {
+        net_set_detail("TLS certificate verification failed: %s",
+                       X509_verify_cert_error_string(verify));
+        SSL_free(ssl);
+        SSL_CTX_free(ctx);
+        return NULL;
+    }
+    *ctx_out = ctx;
+    return ssl;
+}
+
+struct net_stream {
+    int fd;
+    SSL *ssl; /* NULL for plain HTTP */
+    unsigned char buf[8192];
+    size_t len;
+    size_t pos;
+};
+
+/* Fill the buffer; returns bytes available (>0), 0 on clean EOF,
+ * -1 on error. */
+static int net_stream_fill(struct net_stream *s)
+{
+    if (s->pos < s->len)
+        return (int)(s->len - s->pos);
+    ssize_t n;
+    if (s->ssl)
+        n = SSL_read(s->ssl, s->buf, (int)sizeof(s->buf));
+    else
+        n = recv(s->fd, s->buf, sizeof(s->buf), 0);
+    if (n <= 0)
+        return (int)n; /* 0 = EOF, <0 = error */
+    s->len = (size_t)n;
+    s->pos = 0;
+    return (int)n;
+}
+
+/* Read exactly n bytes into out (buffered). 0 = ok, -1 = EOF/error. */
+static int net_stream_read_exact(struct net_stream *s, void *out, size_t n)
+{
+    unsigned char *dst = out;
+    while (n > 0) {
+        if (s->pos >= s->len) {
+            if (net_stream_fill(s) <= 0)
+                return -1;
+        }
+        size_t avail = s->len - s->pos;
+        size_t take = avail < n ? avail : n;
+        memcpy(dst, s->buf + s->pos, take);
+        s->pos += take;
+        dst += take;
+        n -= take;
+    }
+    return 0;
+}
+
+/* Read one CRLF-terminated line (without the terminator).
+ * Returns 0 = ok, -1 = EOF/error, -2 = line too long. A too-long
+ * line is consumed through its newline (out holds its first cap-1
+ * bytes), so the stream is positioned at the next line and the
+ * caller can skip it instead of failing. */
+static int net_stream_read_line(struct net_stream *s, char *out, size_t cap)
+{
+    size_t n = 0;
+    int too_long = 0;
+    for (;;) {
+        if (s->pos >= s->len) {
+            if (net_stream_fill(s) <= 0)
+                return -1;
+        }
+        unsigned char c = s->buf[s->pos++];
+        if (c == '\n')
+            break;
+        if (c == '\r')
+            continue;
+        if (too_long)
+            continue;
+        if (n + 1 >= cap) {
+            too_long = 1;
+            continue;
+        }
+        out[n++] = (char)c;
+    }
+    out[n] = '\0';
+    return too_long ? -2 : 0;
+}
+
+/* Write all bytes (plain or TLS). 0 = ok, -1 = error. */
+static int net_stream_write_all(struct net_stream *s, const void *buf,
+                                size_t n)
+{
+    const unsigned char *p = buf;
+    while (n > 0) {
+        int w;
+        if (s->ssl)
+            w = SSL_write(s->ssl, p, (int)n);
+        else
+            w = (int)send(s->fd, p, n, 0);
+        if (w <= 0)
+            return -1;
+        p += (size_t)w;
+        n -= (size_t)w;
+    }
+    return 0;
+}
+
+/* Body sink: fetch accumulates into memory (capped), download
+ * streams to a file (hashing as it goes). A write returns -1 on
+ * failure and sets net_detail. */
+struct net_sink {
+    int (*write)(void *ctx, const void *buf, size_t n);
+    void *ctx;
+};
+
+struct net_mem_sink {
+    char *buf;
+    size_t len;
+    size_t cap;
+};
+
+static int net_mem_write(void *ctx, const void *buf, size_t n)
+{
+    struct net_mem_sink *m = ctx;
+    if (m->len + n > m->cap) {
+        net_set_detail("response over 64 KB (use sevyn net download)");
+        return -1;
+    }
+    memcpy(m->buf + m->len, buf, n);
+    m->len += n;
+    return 0;
+}
+
+struct net_file_sink {
+    FILE *f;
+    EVP_MD_CTX *md;
+    unsigned long long bytes;
+};
+
+static int net_file_write(void *ctx, const void *buf, size_t n)
+{
+    struct net_file_sink *s = ctx;
+    if (n > 0 && fwrite(buf, 1, n, s->f) != n) {
+        net_set_detail("write failed: %s", strerror(errno));
+        return -1;
+    }
+    if (EVP_DigestUpdate(s->md, buf, n) != 1) {
+        net_set_detail("sha256 failed");
+        return -1;
+    }
+    s->bytes += n;
+    return 0;
+}
+
+static int net_body_length(struct net_stream *st, struct net_sink *sink,
+                           unsigned long long remaining)
+{
+    unsigned char buf[8192];
+    while (remaining > 0) {
+        size_t want =
+            remaining < sizeof(buf) ? (size_t)remaining : sizeof(buf);
+        if (net_stream_read_exact(st, buf, want) != 0) {
+            net_set_detail("response truncated");
+            return -1;
+        }
+        if (sink->write(sink->ctx, buf, want) != 0)
+            return -1;
+        remaining -= want;
+    }
+    return 0;
+}
+
+static int net_body_eof(struct net_stream *st, struct net_sink *sink)
+{
+    for (;;) {
+        int n = net_stream_fill(st);
+        if (n < 0) {
+            net_set_detail("response truncated");
+            return -1;
+        }
+        if (n == 0)
+            return 0;
+        if (sink->write(sink->ctx, st->buf + st->pos, (size_t)n) != 0)
+            return -1;
+        st->pos += (size_t)n;
+    }
+}
+
+static int net_body_chunked(struct net_stream *st, struct net_sink *sink)
+{
+    char line[256];
+    for (;;) {
+        if (net_stream_read_line(st, line, sizeof(line)) != 0) {
+            net_set_detail("truncated chunked body");
+            return -1;
+        }
+        char *semi = strchr(line, ';');
+        if (semi)
+            *semi = '\0';
+        char *end = NULL;
+        unsigned long chunk = strtoul(line, &end, 16);
+        if (end == line) {
+            net_set_detail("bad chunk size: %.64s", line);
+            return -1;
+        }
+        if (chunk == 0) {
+            /* Trailers until an empty line. */
+            for (;;) {
+                if (net_stream_read_line(st, line, sizeof(line)) != 0) {
+                    net_set_detail("truncated chunked trailer");
+                    return -1;
+                }
+                if (line[0] == '\0')
+                    return 0;
+            }
+        }
+        if (net_body_length(st, sink, (unsigned long long)chunk) != 0)
+            return -1;
+        /* Chunk terminator CRLF. */
+        if (net_stream_read_line(st, line, sizeof(line)) != 0) {
+            net_set_detail("truncated chunked body");
+            return -1;
+        }
+    }
+}
+
+/* Case-insensitive header-name match ("Content-Length:" form). */
+static int net_header_is(const char *line, const char *name)
+{
+    while (*name) {
+        char a = *line++;
+        char b = *name++;
+        if (a >= 'A' && a <= 'Z')
+            a = (char)(a + 32);
+        if (b >= 'A' && b <= 'Z')
+            b = (char)(b + 32);
+        if (a != b)
+            return 0;
+    }
+    return 1;
+}
+
+/* Does value contain "chunked" (case-insensitive)? */
+static int net_value_has_chunked(const char *v)
+{
+    char lower[64];
+    size_t i = 0;
+    while (v[i] && i + 1 < sizeof(lower)) {
+        char c = v[i];
+        lower[i] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+        i++;
+    }
+    lower[i] = '\0';
+    return strstr(lower, "chunked") != NULL;
+}
+
+struct net_result {
+    int status;
+    char headers_json[8192];
+};
+
+/* One request/response exchange on an already-connected stream.
+ * Returns 0 = body delivered to sink (res->status set),
+ * 1 = redirect (next_url filled, res->status set, body unread —
+ * the connection is closed after), -1 = failed (net_detail set).
+ * A redirect without Location is a failure only when require_200
+ * (download); fetch returns it as a bare status, the caller
+ * decides — the old fetch contract. */
+static int net_exchange(struct net_stream *st, const struct net_url *u,
+                        const char *method, const char *req_headers,
+                        const char *req_body, struct net_sink *sink,
+                        int require_200, int want_headers_json,
+                        char *next_url, size_t next_cap,
+                        struct net_result *res)
+{
+    char hostport[264]; /* host(255) + ':' + port(7) + NUL */
+    net_hostport(u, hostport, sizeof(hostport));
+    char head[8192];
+    int n = snprintf(
+        head, sizeof(head),
+        "%s %s HTTP/1.1\r\nHost: %s\r\n"
+        "%s%s"
+        "Content-Length: %zu\r\nConnection: close\r\n\r\n",
+        method, u->path, hostport,
+        req_headers[0] ? req_headers : "",
+        req_headers[0] ? "\r\n" : "", strlen(req_body));
+    if (n < 0 || (size_t)n >= sizeof(head)) {
+        net_set_detail("request too long");
+        return -1;
+    }
+    if (net_stream_write_all(st, head, (size_t)n) != 0 ||
+        net_stream_write_all(st, req_body, strlen(req_body)) != 0) {
+        net_set_detail("request failed: %s",
+                       errno ? strerror(errno) : "connection closed");
+        return -1;
+    }
+    /* 16 KiB: GitHub's Content-Security-Policy header on a 302 is
+     * ~4.2 KiB, over a 4 KiB cap (the daemon's old failure). */
+    char line[16384];
+    int sr = net_stream_read_line(st, line, sizeof(line));
+    if (sr == -2) {
+        net_set_detail("HTTP response line too long");
+        return -1;
+    }
+    if (sr != 0) {
+        net_set_detail("no response from %s", u->host);
+        return -1;
+    }
+    int status = 0;
+    if (sscanf(line, "HTTP/%*d.%*d %d", &status) != 1 &&
+        sscanf(line, "HTTP %d", &status) != 1) {
+        net_set_detail("bad HTTP response: %.120s", line);
+        return -1;
+    }
+    res->status = status;
+    /* Headers. */
+    long content_length = -1;
+    int chunked = 0;
+    char location[2048] = "";
+    size_t header_bytes = 0;
+    size_t hj = 0;
+    if (want_headers_json)
+        hj += (size_t)snprintf(res->headers_json + hj,
+                               sizeof(res->headers_json) - hj, "{");
+    int first_hdr = 1;
+    for (;;) {
+        int hr = net_stream_read_line(st, line, sizeof(line));
+        if (hr == -1) {
+            net_set_detail("truncated HTTP headers");
+            return -1;
+        }
+        if (hr == -2) {
+            /* Overlong header line. Only Content-Length,
+             * Transfer-Encoding and Location matter here, so skip
+             * it and keep parsing. Count a full buffer against
+             * the total-headers cap so a flood of giant lines
+             * still trips it. */
+            header_bytes += sizeof(line);
+            if (header_bytes > 65536) {
+                net_set_detail("HTTP headers too large");
+                return -1;
+            }
+            continue;
+        }
+        header_bytes += strlen(line) + 2;
+        if (header_bytes > 65536) {
+            net_set_detail("HTTP headers too large");
+            return -1;
+        }
+        if (line[0] == '\0')
+            break;
+        char *colon = strchr(line, ':');
+        if (!colon)
+            continue;
+        if (net_header_is(line, "Content-Length:")) {
+            content_length = strtol(colon + 1, NULL, 10);
+            if (content_length < 0)
+                content_length = -1;
+        } else if (net_header_is(line, "Transfer-Encoding:")) {
+            if (net_value_has_chunked(colon + 1))
+                chunked = 1;
+        } else if (net_header_is(line, "Location:")) {
+            const char *v = colon + 1;
+            while (*v == ' ' || *v == '\t')
+                v++;
+            snprintf(location, sizeof(location), "%.2047s", v);
+        }
+        if (want_headers_json) {
+            size_t nlen = (size_t)(colon - line);
+            const char *v = colon + 1;
+            while (*v == ' ' || *v == '\t')
+                v++;
+            size_t vlen = strlen(v);
+            if (nlen < 128 && vlen < 1024 &&
+                hj + 2048 < sizeof(res->headers_json)) {
+                char name[128], val[1024], esc[2048];
+                memcpy(name, line, nlen);
+                name[nlen] = '\0';
+                for (size_t i = 0; name[i]; i++)
+                    if (name[i] >= 'A' && name[i] <= 'Z')
+                        name[i] = (char)(name[i] + 32);
+                memcpy(val, v, vlen);
+                val[vlen] = '\0';
+                json_escape_into(esc, sizeof(esc), val);
+                hj += (size_t)snprintf(
+                    res->headers_json + hj,
+                    sizeof(res->headers_json) - hj, "%s\"%s\":\"%s\"",
+                    first_hdr ? "" : ",", name, esc);
+                first_hdr = 0;
+            }
+        }
+    }
+    if (want_headers_json)
+        snprintf(res->headers_json + hj,
+                 sizeof(res->headers_json) - hj, "}");
+    if ((status == 301 || status == 302 || status == 303 ||
+         status == 307 || status == 308) &&
+        location[0]) {
+        if (net_resolve_redirect(u, location, next_url, next_cap) != 0)
+            return -1;
+        return 1;
+    }
+    if ((status == 301 || status == 302 || status == 303 ||
+         status == 307 || status == 308) &&
+        require_200) {
+        net_set_detail("redirect without Location (HTTP %d)", status);
+        return -1;
+    }
+    if (require_200 && status != 200) {
+        net_set_detail("HTTP %d", status);
+        return -1;
+    }
+    if (chunked)
+        return net_body_chunked(st, sink);
+    if (content_length >= 0)
+        return net_body_length(st, sink,
+                               (unsigned long long)content_length);
+    return net_body_eof(st, sink);
+}
+
+/* Resolve a Location value against the fetched URL (absolute URL,
+ * absolute path, or relative path). */
+static int net_resolve_redirect(const struct net_url *u, const char *loc,
+                                char *out, size_t cap)
+{
+    if (strncmp(loc, "http://", 7) == 0 ||
+        strncmp(loc, "https://", 8) == 0) {
+        if (snprintf(out, cap, "%s", loc) >= (int)cap) {
+            net_set_detail("redirect URL too long");
+            return -1;
+        }
+        return 0;
+    }
+    char origin[512];
+    net_origin(u, origin, sizeof(origin));
+    if (loc[0] == '/') {
+        if (snprintf(out, cap, "%s%s", origin, loc) >= (int)cap) {
+            net_set_detail("redirect URL too long");
+            return -1;
+        }
+        return 0;
+    }
+    /* Relative to the current path's directory. */
+    const char *last_slash = strrchr(u->path, '/');
+    size_t dir_len = last_slash ? (size_t)(last_slash - u->path) + 1 : 1;
+    if (snprintf(out, cap, "%s%.*s%s", origin, (int)dir_len, u->path,
+                 loc) >= (int)cap) {
+        net_set_detail("redirect URL too long");
+        return -1;
+    }
+    return 0;
+}
+
+/* One HTTP(S) request with redirect following (<= NET_MAX_REDIRECTS).
+ * Returns 0 with res filled (and the body delivered to sink), -1 on
+ * failure (net_detail set). */
+static int net_do_request(const char *method, const char *url,
+                          const char *req_headers, const char *req_body,
+                          struct net_sink *sink, int require_200,
+                          int want_headers_json, struct net_result *res)
+{
+    char cur[4096];
+    if (snprintf(cur, sizeof(cur), "%s", url) >= (int)sizeof(cur)) {
+        net_set_detail("URL too long: %.200s", url);
+        return -1;
+    }
+    const char *cur_method = method;
+    const char *cur_body = req_body;
+    res->status = 0;
+    for (int hop = 0; hop <= NET_MAX_REDIRECTS; hop++) {
+        struct net_url u;
+        if (net_parse_url(cur, &u) != 0)
+            return -1;
+        int fd = net_connect_with_timeout(u.host, u.port, NET_TIMEOUT_S);
+        if (fd < 0)
+            return -1;
+        SSL_CTX *ctx = NULL;
+        SSL *ssl = NULL;
+        if (u.tls) {
+            ssl = net_tls_wrap(fd, &u, &ctx);
+            if (!ssl) {
+                close(fd);
+                return -1;
+            }
+        }
+        struct net_stream st = { .fd = fd, .ssl = ssl, .len = 0,
+                                 .pos = 0 };
+        char next[4096] = "";
+        int rc = net_exchange(&st, &u, cur_method, req_headers, cur_body,
+                              sink, require_200, want_headers_json, next,
+                              sizeof(next), res);
+        int status = res->status;
+        if (ssl) {
+            SSL_free(ssl);
+            SSL_CTX_free(ctx);
+        }
+        close(fd);
+        if (rc == 0)
+            return 0;
+        if (rc == 1) {
+            /* Refuse an https->http downgrade, fail-closed. */
+            struct net_url nu;
+            if (net_parse_url(next, &nu) != 0)
+                return -1;
+            if (u.tls && !nu.tls) {
+                net_set_detail(
+                    "refusing https-to-http redirect to %.200s", next);
+                return -1;
+            }
+            if (status == 301 || status == 302 || status == 303) {
+                cur_method = "GET";
+                cur_body = "";
+            }
+            if (snprintf(cur, sizeof(cur), "%s", next) >=
+                (int)sizeof(cur)) {
+                net_set_detail("redirect URL too long");
+                return -1;
+            }
+            continue;
+        }
+        return -1;
+    }
+    net_set_detail("too many redirects (over %d)", NET_MAX_REDIRECTS);
+    return -1;
+}
+
+/* Shared argv parsing for the net fetch/download verbs.
+ *   sevyn net <verb> --method <m> <url> [--header <N:V>]...
+ *     [--data <body>] [--out <path>]
+ * The host exec bridge splits the command line on whitespace with
+ * no quoting, so callers percent-encode header values and the body
+ * (encodeURIComponent) before passing them; this decodes %XX
+ * sequences in --header values and --data. A plain body with no
+ * %XX sequences passes through unchanged, so the verbs stay usable
+ * by hand. --method defaults to GET for download (fetch requires
+ * it, as before); --out is required only for download. Returns 0
+ * or 1 (usage error already printed). */
+struct net_args {
+    const char *method;
+    const char *url;
+    const char *out;
+    char headers[4096];
+    char body_dec[65536];
+    const char *body;
+};
+
+static int net_parse_args(int argc, char **argv, const char *verb,
+                          int need_out, int require_method,
+                          struct net_args *a)
+{
+    a->method = NULL;
+    a->url = NULL;
+    a->out = NULL;
+    a->headers[0] = '\0';
+    a->body = "";
+    const char *data = NULL;
+    size_t hlen = 0;
+    for (int i = 3; i < argc; i++) {
+        if (strcmp(argv[i], "--method") == 0 && i + 1 < argc) {
+            a->method = argv[++i];
+        } else if (strcmp(argv[i], "--header") == 0 && i + 1 < argc) {
+            const char *hv = argv[++i];
+            /* "Name:encoded-value" — decode the value after the colon. */
+            const char *colon = strchr(hv, ':');
+            if (!colon) {
+                fprintf(stderr, "error: net %s: bad --header %s\n", verb,
+                        hv);
+                return 1;
+            }
+            char dec[1024];
+            percent_decode(dec, sizeof(dec), colon + 1);
+            size_t nlen = (size_t)(colon - hv);
+            if (nlen >= 128 ||
+                hlen + nlen + strlen(dec) + 4 >= sizeof(a->headers)) {
+                fprintf(stderr, "error: net %s: header too long\n", verb);
+                return 1;
+            }
+            if (hlen > 0) {
+                /* CRLF, not bare LF: Node's HTTP parser 400s a
+                 * request whose headers are LF-separated. */
+                a->headers[hlen++] = '\r';
+                a->headers[hlen++] = '\n';
+            }
+            memcpy(a->headers + hlen, hv, nlen);
+            hlen += nlen;
+            a->headers[hlen++] = ':';
+            a->headers[hlen++] = ' ';
+            strcpy(a->headers + hlen, dec);
+            hlen += strlen(dec);
+            a->headers[hlen] = '\0';
+        } else if (strcmp(argv[i], "--data") == 0 && i + 1 < argc) {
+            data = argv[++i];
+        } else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) {
+            if (!need_out)
+                return usage();
+            a->out = argv[++i];
+        } else if (argv[i][0] != '-' && !a->url) {
+            a->url = argv[i];
+        } else {
+            return usage();
+        }
+    }
+    if (!a->url || (need_out && !a->out) ||
+        (require_method && !a->method)) {
+        fprintf(stderr,
+                "error: usage: sevyn net %s --method <m> <url> "
+                "[--header <Name:value>]... [--data <body>]%s\n",
+                verb, need_out ? " --out <path>" : "");
+        return 1;
+    }
+    if (!a->method)
+        a->method = "GET";
+    if (data) {
+        percent_decode(a->body_dec, sizeof(a->body_dec), data);
+        a->body = a->body_dec;
+    }
+    return 0;
+}
+
+
+static int cmd_net_fetch(int argc, char **argv)
+{
+    /* sevyn net fetch --method <m> <url> [--header <Name:value>]...
+     *   [--data <body>]
+     * See net_parse_args for the argv contract. The reply shape is
+     * unchanged: "<status>\n<headers-json>\n<body>", exit 0 on any
+     * HTTP response (even 4xx/5xx — the caller decides), exit 1 on
+     * transport errors. */
+    struct net_args a;
+    if (net_parse_args(argc, argv, "fetch", 0, 1, &a) != 0)
+        return 1;
+    /* 64 KB body cap, matching the exec bridge. A body over the cap
+     * fails loudly instead of truncating silently into a
+     * half-parsed JSON (see the transport header comment). */
+    static char body_buf[NET_FETCH_CAP + 1];
+    struct net_mem_sink mem = { .buf = body_buf, .len = 0,
+                                .cap = NET_FETCH_CAP };
+    struct net_sink sink = { .write = net_mem_write, .ctx = &mem };
+    struct net_result res;
+    res.headers_json[0] = '\0';
+    if (net_do_request(a.method, a.url, a.headers, a.body, &sink, 0, 1,
+                       &res) != 0) {
+        fprintf(stderr, "error: net fetch: %s\n", net_detail);
+        return 1;
+    }
+    body_buf[mem.len] = '\0';
+    printf("%d\n%s\n%s", res.status, res.headers_json, body_buf);
+    return 0;
+}
+
+/* `sevyn net download --method GET <url> --out <path>` streams a
+ * response body to a file instead of stdout: a binary bundle can
+ * never pass through the 64 KB exec bridge. The file is written to
+ * a temp name in the same directory and renamed into place only
+ * on success; a failed fetch unlinks the partial. stdout carries
+ * only a small receipt ("ok bytes=<n> sha256=<hex> path=<path>"),
+ * exit 0; on failure exit 1 with the full reason on stderr.
+ * Verification stays with its owners: TLS in this verb (CA +
+ * hostname, fail-closed), the artifact with the existing
+ * `sevyn app verify` -> loader check before install. The sha256
+ * in the receipt is diagnostic (lets a caller compare against a
+ * catalog hash), not the trust anchor. */
+static int cmd_net_download(int argc, char **argv)
+{
+    struct net_args a;
+    if (net_parse_args(argc, argv, "download", 1, 0, &a) != 0)
+        return 1;
+    /* Parent directory: create it when missing (the Store's
+     * /data/store-downloads may not exist on first use). */
+    char out_copy[4096];
+    if (snprintf(out_copy, sizeof(out_copy), "%s", a.out) >=
+        (int)sizeof(out_copy)) {
+        fprintf(stderr, "error: net download: path too long\n");
+        return 1;
+    }
+    char *slash = strrchr(out_copy, '/');
+    if (slash && slash != out_copy) {
+        *slash = '\0';
+        if (ai_mkdir_p(out_copy) != 0) {
+            fprintf(stderr,
+                    "error: net download: cannot create %s: %s\n",
+                    out_copy, strerror(errno));
+            return 1;
+        }
+    }
+    char tmp_path[4096];
+    if (snprintf(tmp_path, sizeof(tmp_path), "%s.tmp-%d", a.out,
+                 (int)getpid()) >= (int)sizeof(tmp_path)) {
+        fprintf(stderr, "error: net download: path too long\n");
+        return 1;
+    }
+    FILE *f = fopen(tmp_path, "wb");
+    if (!f) {
+        fprintf(stderr, "error: net download: cannot write %s: %s\n",
+                tmp_path, strerror(errno));
+        return 1;
+    }
+    EVP_MD_CTX *md = EVP_MD_CTX_new();
+    if (!md) {
+        fclose(f);
+        unlink(tmp_path);
+        fprintf(stderr, "error: net download: sha256 setup failed\n");
+        return 1;
+    }
+    if (EVP_DigestInit_ex(md, EVP_sha256(), NULL) != 1) {
+        EVP_MD_CTX_free(md);
+        fclose(f);
+        unlink(tmp_path);
+        fprintf(stderr, "error: net download: sha256 setup failed\n");
+        return 1;
+    }
+    struct net_file_sink fsink = { .f = f, .md = md, .bytes = 0 };
+    struct net_sink sink = { .write = net_file_write, .ctx = &fsink };
+    struct net_result res;
+    int rc = net_do_request(a.method, a.url, a.headers, a.body, &sink,
+                            1, 0, &res);
+    unsigned char digest[32];
+    unsigned int digest_len = 0;
+    if (rc == 0 &&
+        EVP_DigestFinal_ex(md, digest, &digest_len) != 1)
+        rc = -1;
+    EVP_MD_CTX_free(md);
+    if (fclose(f) != 0)
+        rc = -1;
+    if (rc != 0) {
+        unlink(tmp_path);
+        fprintf(stderr, "error: net download: %s\n", net_detail);
+        return 1;
+    }
+    if (rename(tmp_path, a.out) != 0) {
+        unlink(tmp_path);
+        fprintf(stderr, "error: net download: cannot rename %s: %s\n",
+                tmp_path, strerror(errno));
+        return 1;
+    }
+    char hex[65];
+    ai_relay_hex(digest, digest_len, hex);
+    printf("ok bytes=%llu sha256=%s path=%s\n", fsink.bytes, hex, a.out);
     return 0;
 }
 
@@ -11047,6 +11857,9 @@ static int cmd_net(int argc, char **argv)
     }
     if (strcmp(argv[2], "fetch") == 0) {
         return cmd_net_fetch(argc, argv);
+    }
+    if (strcmp(argv[2], "download") == 0) {
+        return cmd_net_download(argc, argv);
     }
     if (strcmp(argv[2], "tcp") == 0) {
         /* net tcp <host> <port>: is anything listening? A plain TCP

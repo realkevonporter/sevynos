@@ -298,8 +298,16 @@ std::string runSevynStreaming(
   const bool isAi = tokens.size() >= 3 && tokens[1] == "ai" &&
                     (tokens[2] == "ask" || tokens[2] == "session" ||
                      tokens[2] == "chat");
+  // `sevyn net download` streams a bundle to a file — a multi-MB
+  // download over real Wi-Fi will not finish in the 10 s exec
+  // deadline, so the host would SIGKILL it with exit 124 and the
+  // download would never complete. Give the download verb a 90 s
+  // deadline (the wifi-connect precedent); the verb itself enforces
+  // 8 s per-operation socket timeouts.
+  const bool isNetDownload = tokens.size() >= 3 && tokens[1] == "net" &&
+                             tokens[2] == "download";
   const int execTimeoutSec =
-      isInstall ? 300 : (isAi ? 300 : (isWifiConnect ? 90 : 10));
+      isInstall ? 300 : (isAi ? 300 : (isWifiConnect ? 90 : (isNetDownload ? 90 : 10)));
   std::vector<char*> argv;
   for (auto& t : tokens)
     argv.push_back(t.data());

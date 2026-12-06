@@ -14,26 +14,28 @@
 // install dialog shows what `sevyn app verify` reports for the
 // actual bundle (the dialog is authoritative at install time).
 //
-// Catalog fetch: `sevyn net fetch` is HTTP-only — the image has no
-// TLS stack for a C client yet (sevyn.c: "https needs a TLS
-// transport (not built yet)"), so the on-device fetch uses the
-// http form of the catalog URL. The web store must serve the
-// catalog over plain HTTP too (no forced-HTTPS redirect) until a
-// TLS transport lands: a redirect body fails the JSON parse and
-// lands in the honest "couldn't reach the store" state below —
-// never a faked catalog, never silently stale data.
+// Catalog fetch: `sevyn net fetch` speaks HTTPS (TLS transport,
+// 2026-12-06: OpenSSL, staged CA bundle + hostname verification,
+// fail-closed), so the on-device fetch uses the https form of the
+// catalog URL. The fetch follows redirects (<= 5, no https->http
+// downgrade) and decodes chunked bodies; a body over the 64 KB
+// exec-bridge cap fails loudly instead of truncating into a
+// half-parsed catalog. A fetch failure lands in the honest
+// "couldn't reach the store" state below — never a faked catalog,
+// never silently stale data.
 //
 // v1 scope: the catalog lists the stock apps only (Kevon,
 // 2026-12-06), and every stock app ships in pristine
 // (/usr/share/sevyn/pristine/<id>.sevyn). Install therefore
 // installs from the pristine bundle: the Store cannot download a
-// bundle yet (no TLS, and the exec bridge caps a reply at 64 KB —
-// a binary bundle does not fit). A catalog entry with no bundle
+// bundle yet — the `sevyn net download` verb exists (TLS + stream
+// to a file, since a binary bundle does not fit the 64 KB exec
+// bridge), but wiring Get-from-URL is a follow-up gated on the
+// catalog contract (what CatalogApp.bundle contains is still an
+// open question for P8/server). A catalog entry with no bundle
 // on this device says so honestly instead of offering a Get that
-// cannot work; the download is a follow-up once a TLS transport
-// (or a downloader verb) exists. Update is the same verify ->
-// install flow on the pristine bundle (the loader's install
-// replaces an installed app).
+// cannot work. Update is the same verify -> install flow on the
+// pristine bundle (the loader's install replaces an installed app).
 
 import * as React from "react";
 import { View, Text, Image, Pressable, ScrollView, TextInput } from "./host";
@@ -47,9 +49,10 @@ import {
   type VerifyInfo,
 } from "../../rn/renderer/app-install";
 
-// The hosted catalog (P8 serves it). http, not https: see the
-// header — `sevyn net fetch` cannot do TLS yet.
-export const CATALOG_URL = "http://store.sevynOS.org/catalog.json";
+// The hosted catalog (P8 serves it). https: `sevyn net fetch`
+// speaks TLS now (see the header), and the store forces HTTPS
+// (plain http 301s to https).
+export const CATALOG_URL = "https://store.sevynOS.org/catalog.json";
 
 // The stock bundles staged in the image (make-bundles.py). A
 // catalog app installs from its pristine bundle in v1.
