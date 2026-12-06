@@ -100,6 +100,10 @@ export const APPS: ShellApp[] = [
     glyph: "V",
     singleInstance: true,
   },
+  // P7: a real app with its own signed store.hbc (make-bundles.py),
+  // not the template — the on-device App Store: featured / browse /
+  // search / app pages over the hosted catalog, Install / Update /
+  // Uninstall on the existing `sevyn app` path.
   { id: "store", name: "Store", color: "#f97316", glyph: "S", singleInstance: true },
   {
     id: "installer",

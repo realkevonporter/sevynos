@@ -1,14 +1,26 @@
 "use strict";
 // End-to-end Node test for the built app bundles (dist/app.js,
 // dist/terminal.js, dist/settings.js, dist/files.js, dist/browser.js,
-// dist/comms.js, dist/camera.js, dist/music.js, dist/mini-player.js)
+// dist/comms.js, dist/camera.js, dist/music.js, dist/mini-player.js,
+// dist/store.js)
 // (dist/crash.js). Loads the app bundle with the mock Sevyn host as
 // several apps — files (status.read granted, the fallback screen)
-// and notes/calculator/calendar/store (the M9 real screens) — and
-// drives the close X. The crash bundle
+// and notes/calculator/calendar (the M9 real screens; the store id
+// no longer runs the template — P7 gives it its own store.js, and
+// the template's Store screen is unreachable) — and drives the
+// close X. The crash bundle
 // must throw during evaluation. The M4 apps load with cli.exec and a
 // canned exec handler, and drive their real flows (terminal typing,
-// settings channel switch + AI selection, files navigation). The M5
+// settings channel switch + AI selection, files navigation). The Store
+// bundle (P7, dist/store.js) loads with cli.exec and a canned
+// `sevyn net fetch` handler answering the hosted catalog: featured /
+// browse / search, the app page with its verified badge, and the
+// install flow (verify dialog, then `sevyn app install`) and the
+// uninstall flow (`sevyn app uninstall` after confirm). The catalog
+// fetch is async (runCliAsync), so the Store checks live in the
+// async section at the end and wait for the fetch like the music
+// scan does. A failed fetch (or a malformed catalog) shows the
+// honest "couldn't reach the store" state and no catalog content.
 // Browser loads with cli.exec and a canned CDP-backed exec handler,
 // and drives its real flow (tabs on mount, address-bar navigation).
 // The M10 comms bundle loads as messages / calls
@@ -97,6 +109,10 @@ const musicBundle = fs.readFileSync(
 );
 const miniPlayerBundle = fs.readFileSync(
   path.join(__dirname, "..", "dist", "mini-player.js"),
+  "utf8",
+);
+const storeBundle = fs.readFileSync(
+  path.join(__dirname, "..", "dist", "store.js"),
   "utf8",
 );
 const crashBundle = fs.readFileSync(
@@ -636,19 +652,10 @@ check("calendar: current month shown", () => {
   );
 });
 
-check("store: installed apps listed", () => {
-  const last = loadAs({
-    id: "store",
-    name: "Store",
-    color: "#f97316",
-    glyph: "S",
-    permissions: [],
-  });
-  const texts = textsOf(last);
-  assert.ok(texts.includes("Installed apps"), "store title shown");
-  assert.ok(texts.includes("Settings"), "settings in the list");
-  assert.ok(texts.includes("Terminal"), "terminal in the list");
-});
+// The template's Store screen is unreachable since P7 (the store
+// id runs its own store.js); the installed-apps listing it used to
+// serve is covered by the async Store checks at the end of this
+// file, which drive the real Store against a canned catalog.
 
 check("crash bundle throws during evaluation", () => {
   assert.throws(
@@ -4658,6 +4665,309 @@ async function waitForMusicScan() {
       Sevyn.setStatus("music.miniplayer", "closed");
       texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
       assert.ok(texts.includes("Mini player"), "toggle flips back once the window stops");
+      renderer.unmount();
+      Sevyn._reset();
+    },
+  );
+
+  // --- P7 App Store ------------------------------------------------------
+  // The canned catalog: Music is featured + trusted + newer than the
+  // mock's installed 1.0.0 (so Update shows); Terminal is featured +
+  // self-signed + protected (so its page shows the badge and no
+  // Uninstall); Notes is unfeatured + unsigned.
+  const STORE_CATALOG = JSON.stringify({
+    version: 1,
+    updated: "2026-12-06T00:00:00Z",
+    apps: [
+      {
+        id: "music",
+        name: "Music",
+        version: "1.1.0",
+        description: "Listen to your music library.",
+        category: "Media",
+        icon: "/icons/music.png",
+        permissions: ["cli.exec"],
+        signature: "trusted",
+        bundle: "/bundles/music.sevyn",
+        featured: true,
+      },
+      {
+        id: "terminal",
+        name: "Terminal",
+        version: "1.0.0",
+        description: "Run sevyn commands.",
+        category: "Utilities",
+        icon: "/icons/terminal.png",
+        permissions: ["cli.exec"],
+        signature: "self-signed",
+        bundle: "/bundles/terminal.sevyn",
+        featured: true,
+      },
+      {
+        id: "notes",
+        name: "Notes",
+        version: "1.0.0",
+        description: "Jot notes down.",
+        category: "Productivity",
+        icon: "/icons/notes.png",
+        permissions: [],
+        signature: "none",
+        bundle: "/bundles/notes.sevyn",
+        featured: false,
+      },
+    ],
+  });
+
+  // The canned exec handler: theme reads, the pristine listing
+  // (music + store on this device), the catalog fetch, and the
+  // verify/install/uninstall verbs. `fetchMode` scripts the fetch:
+  // "ok" answers the catalog, "down" fails the transport, "bad"
+  // answers malformed JSON.
+  function storeHandler(fetchMode) {
+    return (cmdline) => {
+      if (cmdline === "sevyn settings get mode") return "0\nmode=dark\n";
+      if (cmdline === "sevyn settings get accent") return "0\naccent=violet\n";
+      if (cmdline === "sevyn files list /usr/share/sevyn/pristine")
+        return "0\nf music.sevyn\nf store.sevyn\n";
+      if (
+        cmdline === "sevyn net fetch --method GET http://store.sevynOS.org/catalog.json"
+      ) {
+        if (fetchMode === "down")
+          return "1\nerror: net fetch: cannot connect to store.sevynOS.org:80\n";
+        if (fetchMode === "bad") return "0\n200\n{}\nnot json\n";
+        return "0\n200\n{}\n" + STORE_CATALOG;
+      }
+      if (cmdline === 'sevyn app verify "/usr/share/sevyn/pristine/music.sevyn"')
+        return (
+          "0\nid=music\nname=Music\nversion=1.1.0\nsystem=0\n" +
+          "signature=trusted\npermissions=cli.exec\n"
+        );
+      if (cmdline === 'sevyn app install "/usr/share/sevyn/pristine/music.sevyn"')
+        return "0\ninstalled /usr/share/sevyn/pristine/music.sevyn\n";
+      if (cmdline === "sevyn app uninstall music") return "0\nuninstalled music\n";
+      return "1\nerror: unknown command\n";
+    };
+  }
+
+  function loadStoreAs(fetchMode) {
+    return loadAs(
+      {
+        id: "store",
+        name: "Store",
+        color: "#f97316",
+        glyph: "S",
+        permissions: ["cli.exec"],
+      },
+      storeBundle,
+      storeHandler(fetchMode),
+    );
+  }
+
+  // The catalog fetch is async (runCliAsync): give the passive
+  // effect a macrotask to fire, then flush the promise's microtasks
+  // (the music-scan pattern above).
+  async function waitForStoreCatalog() {
+    await new Promise((r) => setTimeout(r, 100));
+    await flush();
+    await flush();
+  }
+
+  function storeTexts() {
+    return textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  }
+
+  // Tap the LAST text op with the label: the confirm dialogs render
+  // after the page, so a dialog button shares its label with the
+  // page button behind it (Uninstall) — the last op is the dialog's.
+  function tapLastText(label, fontSize) {
+    const present = Sevyn._presents[Sevyn._presents.length - 1];
+    const matches = present.ops.filter(
+      (o) => o.type === "text" && o.text === label && o.fontSize === fontSize,
+    );
+    assert.ok(matches.length > 0, `text ${JSON.stringify(label)} found`);
+    const text = matches[matches.length - 1];
+    const cx = text.x + text.w / 2;
+    const cy = text.y + text.h / 2;
+    const rect = present.ops.find(
+      (o) =>
+        o.type === "rect" &&
+        o.nodeId != null &&
+        o.nodeId >= 0 &&
+        cx >= o.x &&
+        cx < o.x + o.w &&
+        cy >= o.y &&
+        cy < o.y + o.h,
+    );
+    assert.ok(rect, `pressable for ${JSON.stringify(label)} found`);
+    Sevyn._handlers.pointer({
+      type: "button",
+      x: cx,
+      y: cy,
+      button: 1,
+      pressed: true,
+      nodeId: rect.nodeId,
+    });
+  }
+
+  await checkAsync("store: featured/browse/search render from the catalog", async () => {
+    loadStoreAs("ok");
+    await waitForStoreCatalog();
+    let texts = storeTexts();
+    assert.ok(texts.includes("Store"), "store title shown");
+    assert.ok(texts.includes("Music"), "featured music shown");
+    assert.ok(texts.includes("Terminal"), "featured terminal shown");
+    assert.ok(!texts.includes("Notes"), "unfeatured notes hidden on Featured");
+    assert.ok(texts.includes("✓ Verified"), "trusted badge shown");
+    assert.ok(texts.includes("Self-signed"), "self-signed badge shown");
+    // Search: the input takes focus on mount, so typing filters.
+    type("term");
+    texts = storeTexts();
+    assert.ok(texts.includes("Terminal"), "search keeps the match");
+    assert.ok(!texts.includes("Music"), "search drops the rest");
+    // Clear the query, then Browse shows everything + categories.
+    pressBackspace();
+    pressBackspace();
+    pressBackspace();
+    pressBackspace();
+    texts = storeTexts();
+    assert.ok(texts.includes("Music"), "clearing the query restores the list");
+    tapText("Browse", 13);
+    texts = storeTexts();
+    assert.ok(texts.includes("Notes"), "browse shows the unfeatured app");
+    assert.ok(texts.includes("Media"), "category chips shown");
+    tapText("Media", 13);
+    texts = storeTexts();
+    assert.ok(texts.includes("Music"), "category filter keeps its apps");
+    assert.ok(!texts.includes("Terminal"), "category filter drops the rest");
+    assert.ok(!texts.includes("Notes"), "category filter drops the rest");
+    renderer.unmount();
+    Sevyn._reset();
+  });
+
+  await checkAsync("store: app page shows badge, permissions, update", async () => {
+    loadStoreAs("ok");
+    await waitForStoreCatalog();
+    tapText("Music", 13);
+    let texts = storeTexts();
+    assert.ok(
+      texts.includes("Listen to your music library."),
+      "app page shows the description",
+    );
+    assert.ok(texts.includes("✓ Verified"), "app page shows the badge");
+    assert.ok(texts.includes("Permissions"), "app page shows permissions");
+    assert.ok(
+      texts.some((t) => t.includes("cli.exec")),
+      "app page lists the permission",
+    );
+    assert.ok(texts.includes("Update"), "newer catalog version offers Update");
+    assert.ok(texts.includes("Uninstall"), "installed app offers Uninstall");
+    // Terminal: protected, so no Uninstall — and the page says so.
+    tapText("‹ All apps", 13);
+    tapText("Terminal", 13);
+    texts = storeTexts();
+    assert.ok(texts.includes("Self-signed"), "self-signed badge on the page");
+    assert.ok(!texts.includes("Uninstall"), "protected app offers no Uninstall");
+    assert.ok(
+      texts.includes("This app is protected and can't be uninstalled."),
+      "protected note shown",
+    );
+    renderer.unmount();
+    Sevyn._reset();
+  });
+
+  await checkAsync("store: update verifies, then installs from the dialog", async () => {
+    loadStoreAs("ok");
+    await waitForStoreCatalog();
+    tapText("Music", 13);
+    tapText("Update", 13);
+    let texts = storeTexts();
+    assert.ok(texts.includes("Install Music?"), "verify dialog opens");
+    assert.ok(texts.includes("Version 1.1.0"), "dialog shows the version");
+    assert.ok(
+      texts.includes("Signed with a trusted SevynOS key."),
+      "dialog shows the verify signature",
+    );
+    assert.ok(
+      Sevyn._logs.some((l) =>
+        l.startsWith('EXEC sevyn app verify "/usr/share/sevyn/pristine/music.sevyn"'),
+      ),
+      "verify CLI issued, logs=" + JSON.stringify(Sevyn._logs),
+    );
+    tapText("Install", 13);
+    texts = storeTexts();
+    assert.ok(
+      Sevyn._logs.some((l) =>
+        l.startsWith('EXEC sevyn app install "/usr/share/sevyn/pristine/music.sevyn"'),
+      ),
+      "install CLI issued, logs=" + JSON.stringify(Sevyn._logs),
+    );
+    assert.ok(texts.includes("Installed Music"), "install status shown");
+    renderer.unmount();
+    Sevyn._reset();
+  });
+
+  await checkAsync("store: get installs a not-installed stock app", async () => {
+    // The mock lists Music as installed; hide it so the Store sees
+    // a not-installed stock app with a pristine bundle (restored
+    // after — the audioScan stub precedent above).
+    const realListApps = Sevyn.listApps;
+    Sevyn.listApps = () => realListApps().filter((a) => a.id !== "music");
+    try {
+      loadStoreAs("ok");
+      await waitForStoreCatalog();
+      tapText("Music", 13);
+      let texts = storeTexts();
+      assert.ok(texts.includes("Get"), "not-installed stock app offers Get");
+      tapText("Get", 13);
+      texts = storeTexts();
+      assert.ok(texts.includes("Install Music?"), "verify dialog opens for Get");
+      tapText("Install", 13);
+      texts = storeTexts();
+      assert.ok(texts.includes("Installed Music"), "install status shown");
+    } finally {
+      Sevyn.listApps = realListApps;
+    }
+    renderer.unmount();
+    Sevyn._reset();
+  });
+
+  await checkAsync("store: uninstall asks, then runs sevyn app uninstall", async () => {
+    loadStoreAs("ok");
+    await waitForStoreCatalog();
+    tapText("Music", 13);
+    tapText("Uninstall", 13);
+    let texts = storeTexts();
+    assert.ok(texts.includes("Uninstall Music?"), "uninstall dialog opens");
+    tapLastText("Uninstall", 13);
+    texts = storeTexts();
+    assert.ok(
+      Sevyn._logs.some((l) => l === "EXEC sevyn app uninstall music"),
+      "uninstall CLI issued, logs=" + JSON.stringify(Sevyn._logs),
+    );
+    assert.ok(texts.includes("Uninstalled Music"), "uninstall status shown");
+    renderer.unmount();
+    Sevyn._reset();
+  });
+
+  await checkAsync(
+    "store: failed fetch shows the honest error, nothing faked",
+    async () => {
+      loadStoreAs("down");
+      await waitForStoreCatalog();
+      let texts = storeTexts();
+      assert.ok(texts.includes("Couldn't reach the store"), "honest error shown");
+      assert.ok(!texts.includes("Music"), "no catalog content rendered offline");
+      assert.ok(!texts.includes("Terminal"), "no catalog content rendered offline");
+      // A malformed catalog is the same honest state, not a partial store.
+      loadStoreAs("bad");
+      await waitForStoreCatalog();
+      texts = storeTexts();
+      assert.ok(texts.includes("Couldn't reach the store"), "honest error shown");
+      assert.ok(
+        texts.includes("the store catalog is not valid JSON"),
+        "malformed catalog reported",
+      );
+      assert.ok(!texts.includes("Music"), "no catalog content rendered");
       renderer.unmount();
       Sevyn._reset();
     },
