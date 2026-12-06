@@ -50,6 +50,18 @@
  * budget and the 60 s per-call timeout do not change: a gap between
  * SSE events longer than the per-call timeout still ends the call.
  *
+ * Build progress (P9d): in session mode (the sidebar's chat turns)
+ * the describe-it → AI-builds-it loop reports its steps as they
+ * happen, one `PROGRESS <stage> <detail>` line each — files written,
+ * bundle built, installed — plus the manifest's name, version, colour
+ * and glyph for the builder screen's preview, and a `failed` line
+ * when a loop step's RESULT is DENIED or FAILED. The daemon forwards
+ * PROGRESS lines to the CHAT client like PART lines; they are never
+ * actions, never grant-checked, and never counted. ASK mode emits
+ * none: its actions land at the end, with no live turn to report
+ * into. The god gate does not change: the loop's tools are god-only,
+ * so progress only ever reports a loop the user was allowed to run.
+ *
  * Bounds (P0): task line 16 KiB; per-read cap 64 KiB; per-ASK read
  * budget 256 KiB; at most 64 actions per ASK; at most 4 API rounds;
  * 60 s per API call (the daemon's 300 s per-backend timeout is the
@@ -595,23 +607,236 @@ static int write_path_allowed(const char *path)
  * directories under. Production: /data/ai/apps/. Under the
  * test-only write root it is <root>/ai/apps/ (same relative shape),
  * so the host tests can exercise it. */
-static int under_app_workspace(const char *path)
+static int app_workspace_prefix(char *buf, size_t cap)
 {
-    char prefix[192];
     const char *root = getenv("SEVYN_AI_WRITE_ROOT");
     int n;
     if (root && *root) {
         size_t rn = strlen(root);
         if (rn > 0 && root[rn - 1] == '/')
-            n = snprintf(prefix, sizeof(prefix), "%sai/apps/", root);
+            n = snprintf(buf, cap, "%sai/apps/", root);
         else
-            n = snprintf(prefix, sizeof(prefix), "%s/ai/apps/", root);
+            n = snprintf(buf, cap, "%s/ai/apps/", root);
     } else {
-        n = snprintf(prefix, sizeof(prefix), "/data/ai/apps/");
+        n = snprintf(buf, cap, "/data/ai/apps/");
     }
-    if (n < 0 || (size_t)n >= sizeof(prefix))
+    if (n < 0 || (size_t)n >= cap)
+        return -1;
+    return 0;
+}
+
+static int under_app_workspace(const char *path)
+{
+    char prefix[192];
+    if (app_workspace_prefix(prefix, sizeof(prefix)) != 0)
         return 0;
-    return strncmp(path, prefix, (size_t)n) == 0;
+    return strncmp(path, prefix, strlen(prefix)) == 0;
+}
+
+/* P9d — build progress (the app-builder screen). In session mode
+ * (the sidebar's chat turns) the loop's steps are reported as they
+ * happen, one PROGRESS line each, so the screen can show the build
+ * progressing instead of a silent wait:
+ *   PROGRESS writing <id> <relpath>   a file under the app dir
+ *   PROGRESS building <id>            `app build` sent
+ *   PROGRESS built <id>               the build's RESULT was OK
+ *   PROGRESS installing <id>          INSTALL sent
+ *   PROGRESS installed <id>           the install's RESULT was OK,
+ *     then appname / appversion / appcolor / appglyph, one line
+ *     each, carrying the manifest fields (below) for the preview
+ *   PROGRESS failed <reason>          a loop step's RESULT was
+ *     DENIED or FAILED (the reason is the RESULT's own detail)
+ * A PROGRESS line is not an action: the daemon forwards it to the
+ * CHAT client like a PART line (P9b's path) and never grant-checks
+ * or counts it. Only the loop's steps report — a WRITE elsewhere,
+ * a non-build EXEC, or an INSTALL of another bundle stays silent.
+ * ASK mode emits none: its actions land at the end, with no live
+ * turn to report into. A progress line is best-effort and never
+ * fatal: when a detail cannot be escaped the line is dropped and
+ * the action still runs. */
+
+/* Split a workspace file path into the app id and the path inside
+ * the app dir: "<prefix><id>/<rel>" -> id, rel. Returns 1 only for
+ * a file inside an app dir (a bare <id> with no file under it is
+ * not a loop step). The id is one path segment, so it never holds
+ * whitespace — the WRITE rule already forbids that. */
+static int app_build_file(const char *path, char *id, size_t idcap,
+                          const char **rel_out)
+{
+    char prefix[192];
+    if (app_workspace_prefix(prefix, sizeof(prefix)) != 0)
+        return 0;
+    size_t n = strlen(prefix);
+    if (strncmp(path, prefix, n) != 0)
+        return 0;
+    const char *rest = path + n; /* "<id>/<rel>" */
+    const char *slash = strchr(rest, '/');
+    if (!slash || slash == rest)
+        return 0;
+    size_t idlen = (size_t)(slash - rest);
+    if (idlen == 0 || idlen >= idcap || slash[1] == '\0')
+        return 0;
+    memcpy(id, rest, idlen);
+    id[idlen] = '\0';
+    *rel_out = slash + 1;
+    return 1;
+}
+
+/* The app dir itself: "<prefix><id>" (the `app build` source) ->
+ * id. Returns 1 only when the path is exactly one segment under
+ * the workspace. */
+static int app_dir_id(const char *path, char *id, size_t idcap)
+{
+    char prefix[192];
+    if (app_workspace_prefix(prefix, sizeof(prefix)) != 0)
+        return 0;
+    size_t n = strlen(prefix);
+    if (strncmp(path, prefix, n) != 0)
+        return 0;
+    const char *rest = path + n; /* "<id>" */
+    if (rest[0] == '\0' || strchr(rest, '/') != NULL)
+        return 0;
+    size_t idlen = strlen(rest);
+    if (idlen >= idcap)
+        return 0;
+    memcpy(id, rest, idlen + 1);
+    return 1;
+}
+
+/* An installed bundle: "<prefix><id>.sevyn" -> id. Returns 1 only
+ * for a bundle directly under the workspace. */
+static int app_bundle_id(const char *path, char *id, size_t idcap)
+{
+    char prefix[192];
+    if (app_workspace_prefix(prefix, sizeof(prefix)) != 0)
+        return 0;
+    size_t n = strlen(prefix);
+    if (strncmp(path, prefix, n) != 0)
+        return 0;
+    const char *rest = path + n; /* "<id>.sevyn" */
+    const char *dot = strrchr(rest, '.');
+    if (!dot || strcmp(dot, ".sevyn") != 0)
+        return 0;
+    if (strchr(rest, '/') != NULL)
+        return 0;
+    size_t idlen = (size_t)(dot - rest);
+    if (idlen == 0 || idlen >= idcap)
+        return 0;
+    memcpy(id, rest, idlen);
+    id[idlen] = '\0';
+    return 1;
+}
+
+/* The built app's preview (P9d): name, version, colour and glyph
+ * from the manifest.json the model writes — the loader's manifest
+ * has no description field (id, name, version, color, glyph,
+ * permissions, singleInstance, renderer), so the preview's
+ * description is the model's own closing prose (the turn's TEXT),
+ * not a manifest field. Kept for the install step, which reports
+ * them with the PROGRESS installed line. Bounded copies; a missing
+ * or malformed field stays empty and its line is skipped. */
+static char g_build_name[129];
+static char g_build_version[65];
+static char g_build_color[32];
+static char g_build_glyph[16];
+
+/* One JSON string field out of a manifest: `"key": "value"`, with
+ * \" and \\ escapes. Only a field at an object boundary counts
+ * (the match must follow '{', ',' or whitespace), so a `"name"`
+ * inside another value cannot match. Returns 1 when found. */
+static int manifest_field(const char *json, const char *key, char *out,
+                          size_t cap)
+{
+    char pat[32];
+    if (snprintf(pat, sizeof(pat), "\"%s\"", key) >= (int)sizeof(pat))
+        return 0;
+    const char *p = strstr(json, pat);
+    if (!p)
+        return 0;
+    if (p != json && p[-1] != '{' && p[-1] != ',' && p[-1] != ' ' &&
+        p[-1] != '\t' && p[-1] != '\n')
+        return 0;
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t')
+        p++;
+    if (*p != ':')
+        return 0;
+    p++;
+    while (*p == ' ' || *p == '\t')
+        p++;
+    if (*p != '"')
+        return 0;
+    p++;
+    size_t w = 0;
+    while (*p && *p != '"' && w + 1 < cap) {
+        if (*p == '\\' && p[1] == '"') {
+            out[w++] = '"';
+            p += 2;
+        } else if (*p == '\\' && p[1] == '\\') {
+            out[w++] = '\\';
+            p += 2;
+        } else if (*p == '\\' && p[1] == 'n') {
+            out[w++] = '\n';
+            p += 2;
+        } else if (*p == '\\' && p[1] == 't') {
+            out[w++] = '\t';
+            p += 2;
+        } else {
+            out[w++] = *p++;
+        }
+    }
+    out[w] = '\0';
+    return 1;
+}
+
+static void capture_manifest(const char *content)
+{
+    manifest_field(content, "name", g_build_name,
+                   sizeof(g_build_name));
+    manifest_field(content, "version", g_build_version,
+                   sizeof(g_build_version));
+    manifest_field(content, "color", g_build_color,
+                   sizeof(g_build_color));
+    manifest_field(content, "glyph", g_build_glyph,
+                   sizeof(g_build_glyph));
+}
+
+/* Emit one PROGRESS line, flushed at once (P9d). The detail is
+ * already escaped where it needs to be (free text — a reason, a
+ * name — goes through escape_write_content first, so a newline in
+ * it can never split the protocol line); ids and relpaths hold no
+ * whitespace by the WRITE rule, so they pass through plain. The
+ * line is capped at the daemon's action-line cap. */
+static void emit_progress(const char *stage, const char *detail)
+{
+    char buf[ACTION_LINE_CAP];
+    int n;
+    if (!detail || detail[0] == '\0')
+        n = snprintf(buf, sizeof(buf), "PROGRESS %s\n", stage);
+    else
+        n = snprintf(buf, sizeof(buf), "PROGRESS %s %s\n", stage,
+                     detail);
+    if (n > 0) {
+        fputs(buf, stdout);
+        fflush(stdout);
+    }
+}
+
+/* Report one captured manifest field with the install step: the
+ * field is escaped, then emitted as its own PROGRESS line. Skipped
+ * when the field is empty. (escape_write_content is defined below,
+ * with the other WRITE helpers.) */
+static char *escape_write_content(const char *content);
+
+static void emit_manifest_field(const char *stage, const char *value)
+{
+    if (!value || value[0] == '\0')
+        return;
+    char *esc = escape_write_content(value);
+    if (!esc)
+        return;
+    emit_progress(stage, esc);
+    free(esc);
 }
 
 /* mkdir -p for a directory path (0755): create every missing
@@ -2690,6 +2915,20 @@ int main(void)
                                     sb_append(&sb, esc);
                                     line = sb.data;
                                 }
+                                /* P9d: a manifest write carries the
+                                 * built app's preview — capture its
+                                 * fields now, so the install step
+                                 * can report them. */
+                                if (line) {
+                                    char bid[65];
+                                    const char *rel = NULL;
+                                    if (app_build_file(p, bid,
+                                                       sizeof(bid),
+                                                       &rel) &&
+                                        strcmp(rel, "manifest.json") ==
+                                            0)
+                                        capture_manifest(ct);
+                                }
                             }
                             free(esc);
                         }
@@ -2791,6 +3030,80 @@ int main(void)
             }
             free(tool_err);
             if (session_mode) {
+                /* P9d: the build loop's steps, as they happen. The
+                 * action line is classified before it is freed (the
+                 * RESULT is read after): a WRITE under the app
+                 * workspace, an `app build` EXEC, or a workspace
+                 * INSTALL. The "started" line goes out before the
+                 * action line, so the screen shows the step while
+                 * the daemon runs it; the outcome line follows the
+                 * RESULT — built / installed (+ the manifest fields
+                 * for the preview) on OK, failed with the RESULT's
+                 * own detail on DENIED / FAILED. A step that fails
+                 * ends the build there: the model re-plans on the
+                 * RESULT, and the screen shows the failure instead
+                 * of stalling. Non-loop actions report nothing. */
+                int prog_kind = 0; /* 1 writing, 2 building, 3 installing */
+                char prog_id[65];
+                char prog_rel[256];
+                prog_id[0] = '\0';
+                prog_rel[0] = '\0';
+                if (strncmp(line, "WRITE ", 6) == 0) {
+                    /* The path is the first token: the escaped
+                     * content follows it on the same line. */
+                    const char *ps = line + 6;
+                    const char *pe = ps;
+                    while (*pe && *pe != ' ')
+                        pe++;
+                    char wpath[256];
+                    size_t wl = (size_t)(pe - ps);
+                    if (wl > 0 && wl < sizeof(wpath)) {
+                        memcpy(wpath, ps, wl);
+                        wpath[wl] = '\0';
+                        const char *rel = NULL;
+                        if (app_build_file(wpath, prog_id,
+                                           sizeof(prog_id), &rel)) {
+                            prog_kind = 1;
+                            snprintf(prog_rel, sizeof(prog_rel),
+                                     "%s", rel);
+                        }
+                    }
+                } else if (strncmp(line, "EXEC app build ", 15) == 0) {
+                    /* The build's source dir: the token after
+                     * "app build ". */
+                    const char *src = line + 15;
+                    while (*src == ' ')
+                        src++;
+                    const char *end = src;
+                    while (*end && *end != ' ')
+                        end++;
+                    char dir[256];
+                    size_t dl = (size_t)(end - src);
+                    if (dl > 0 && dl < sizeof(dir)) {
+                        memcpy(dir, src, dl);
+                        dir[dl] = '\0';
+                        if (app_dir_id(dir, prog_id, sizeof(prog_id)))
+                            prog_kind = 2;
+                    }
+                } else if (strncmp(line, "INSTALL ", 8) == 0) {
+                    if (app_bundle_id(line + 8, prog_id,
+                                      sizeof(prog_id)))
+                        prog_kind = 3;
+                }
+                if (prog_kind == 1) {
+                    char *esc = escape_write_content(prog_rel);
+                    if (esc) {
+                        char detail[384];
+                        snprintf(detail, sizeof(detail), "%s %s",
+                                 prog_id, esc);
+                        emit_progress("writing", detail);
+                        free(esc);
+                    }
+                } else if (prog_kind == 2) {
+                    emit_progress("building", prog_id);
+                } else if (prog_kind == 3) {
+                    emit_progress("installing", prog_id);
+                }
                 /* Emit now, read the RESULT, feed it back — the
                  * model re-plans on the outcome instead of ending
                  * the session. */
@@ -2805,6 +3118,36 @@ int main(void)
                      * expired): end the session. */
                     session_over = 1;
                     break;
+                }
+                if (prog_kind != 0) {
+                    if (strncmp(result, "RESULT OK", 9) == 0) {
+                        if (prog_kind == 2)
+                            emit_progress("built", prog_id);
+                        else if (prog_kind == 3) {
+                            emit_progress("installed", prog_id);
+                            emit_manifest_field("appname",
+                                                g_build_name);
+                            emit_manifest_field("appversion",
+                                                g_build_version);
+                            emit_manifest_field("appcolor",
+                                                g_build_color);
+                            emit_manifest_field("appglyph",
+                                                g_build_glyph);
+                        }
+                    } else if (strncmp(result, "RESULT ", 7) == 0) {
+                        /* DENIED / FAILED: the reason is the
+                         * RESULT's own detail ("DENIED file.write",
+                         * "FAILED ..."), capped so the line stays
+                         * short. */
+                        char reason[224];
+                        snprintf(reason, sizeof(reason), "%.200s",
+                                 result + 7);
+                        char *esc = escape_write_content(reason);
+                        if (esc) {
+                            emit_progress("failed", esc);
+                            free(esc);
+                        }
+                    }
                 }
                 struct strbuf rm;
                 if (sb_init(&rm) == 0) {

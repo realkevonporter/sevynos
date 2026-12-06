@@ -6026,13 +6026,15 @@ static int cmd_ai(int argc, char **argv)
      * the model is still answering, then the final OK line. Print
      * each PART the moment it arrives (flushed, so a streaming host
      * exec delivers it) and keep reading until the final line; the
-     * exit code still follows the final line. P9c: `chat list` and
+     * exit code still follows the final line. P9d: the daemon writes
+     * PROGRESS lines the same way, while a build runs — they print
+     * the moment they arrive, exactly like PART lines. P9c: `chat list` and
      * `chat open` are multi-line the same way — the daemon writes
      * one CHAT / HISTORY line per entry, then the final OK line —
      * so they share the loop. Every other verb (including CHAT NEW
      * / END) gets exactly one reply line. The final line is the one
      * starting with "OK " or "ERR ": a data line never does (PART,
-     * CHAT, and HISTORY lines all carry their own prefix). */
+     * PROGRESS, CHAT, and HISTORY lines all carry their own prefix). */
     int is_chat_multi = strcmp(verb, "chat") == 0 &&
                         strcmp(argv[3], "new") != 0 &&
                         strcmp(argv[3], "end") != 0;

@@ -2331,8 +2331,10 @@ static int write_all_quiet(int fd, const char *buf, size_t len)
  * slice of the model's prose arriving mid-turn: it is not an
  * action, and on_part is called with it the moment it arrives (NULL
  * when the caller does not stream — a SESSION, or a CHAT turn with
- * no socket client — and the line is chatter there). The per-action
- * budget still bounds the turn: a PART line is one more line read
+ * no socket client — and the line is chatter there). A backend
+ * PROGRESS line (P9d) is a build-loop step arriving mid-turn, and
+ * on_part is called with it the same way. The per-action
+ * budget still bounds the turn: a PART or PROGRESS line is one more line read
  * under the same deadline, like an action line. */
 typedef void (*part_fn)(void *ctx, const char *line);
 
@@ -2438,8 +2440,12 @@ static int run_session(const char *backend_path, const char *task,
         /* P9b: a backend PART line is a slice of the model's prose
          * arriving mid-turn — not an action, so it never reaches
          * parse_action. The streaming caller forwards it at once;
-         * every other caller passes NULL and it is chatter. */
-        if (strncmp(line, "PART ", 5) == 0) {
+         * every other caller passes NULL and it is chatter.
+         * P9d: a backend PROGRESS line is a build-loop step arriving
+         * mid-turn — also not an action, forwarded the same way, so
+         * the builder screen can show the build progressing. */
+        if (strncmp(line, "PART ", 5) == 0 ||
+            strncmp(line, "PROGRESS ", 9) == 0) {
             if (on_part)
                 on_part(part_ctx, line);
             continue;
@@ -3041,7 +3047,9 @@ typedef void (*reply_fn)(void *ctx, const char *line);
  * the client's reply pair (reply fn + its ctx); the line is written
  * verbatim with its newline, so the CLI prints it the moment it
  * arrives. A dead peer fails silently inside reply — the turn still
- * completes, and the final OK line carries the whole TEXT. */
+ * completes, and the final OK line carries the whole TEXT. P9d: a
+ * PROGRESS line rides the same forwarder, verbatim, for the same
+ * reason. */
 struct part_fwd_ctx {
     reply_fn reply;
     void *ctx;
@@ -3672,7 +3680,12 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
          * moment the backend prints it; the final OK line still
          * carries the whole TEXT. A relay-driven turn gets no PARTs:
          * the relay reads one reply line, so a PART would read as
-         * the answer. The control serial has no reply at all. */
+         * the answer. The control serial has no reply at all.
+         * P9d: the same forwarder carries the backend's PROGRESS
+         * lines — a build-loop step, forwarded the moment it
+         * arrives, so the builder screen shows it live. A
+         * relay-driven turn gets no PROGRESS lines either, for the
+         * same one-reply-line reason. */
         struct part_fwd_ctx fwd = { reply, ctx };
         int ssrc = run_session(backend_path, payload, timeout_s,
                                max_actions, &allowed, &denied, &failed,
