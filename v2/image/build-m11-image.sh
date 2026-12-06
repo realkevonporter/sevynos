@@ -380,6 +380,7 @@ g++ -O2 -std=c++17 -Wall -Wextra \
   "$ROOT/rn/host/wayland.cc" "$ROOT/rn/host/status.cc" \
   "$ROOT/rn/host/appclient.cc" \
   "$ROOT/rn/host/audiod-client.cc" \
+  "$ROOT/rn/host/videod-client.cc" \
   "$ROOT/rn/host/yoga-bridge.cc" "$ROOT/rn/host/sevyn-rn-host.cc" \
   "$BUILD_TMP/xdg-shell-protocol.o" \
   "$BUILD_TMP/wlr-layer-shell-unstable-v1-protocol.o" \
@@ -640,6 +641,7 @@ if [ ! -d "$COMMS_DIR/node_modules" ]; then
 fi
 mkdir -p "$BUILD_TMP/comms" "$BUILD_TMP/comms-mock"
 cp "$COMMS_DIR/commsd.mjs" "$COMMS_DIR/bridge.mjs" "$COMMS_DIR/bridge.html" \
+   "$COMMS_DIR/native-media.mjs" \
    "$COMMS_DIR/rcs.mjs" "$BUILD_TMP/comms/"
 cp -r "$COMMS_DIR/node_modules" "$BUILD_TMP/comms/node_modules"
 cp "$COMMS_DIR/harness/mock-matrix.js" "$COMMS_DIR/harness/mock-acs.js" \
@@ -675,6 +677,7 @@ fi
 # node when it is >= 22, else the pinned standalone Node 24 binary
 # (with its library closure).
 cp "$BUILD_TMP/comms/commsd.mjs" "$BUILD_TMP/comms/bridge.mjs" \
+   "$BUILD_TMP/comms/native-media.mjs" \
    "$BUILD_TMP/comms/bridge.html" "$BUILD_TMP/comms/rcs.mjs" \
    "$STAGE/usr/share/sevyn/comms/"
 cp -r "$BUILD_TMP/comms/node_modules" "$STAGE/usr/share/sevyn/comms/node_modules"
