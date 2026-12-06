@@ -125,6 +125,24 @@
  * choice survives a reboot. Settings changes it through
  * `sevyn ai select` (same CLI the Terminal uses).
  *
+ * History (P9c): conversations persist on disk, one file per
+ * conversation under /data/ai/chats/ (<id>.txt — a `CHAT <id>`
+ * header line, then one `U <escaped>` / `A <escaped>` line per
+ * turn, the same WRITE escaping the backend protocol uses), so a
+ * daemon restart or a reboot does not lose them. The daemon saves
+ * a conversation at the end of every turn (and on a failed turn,
+ * so the question asked is kept); CHAT END frees the in-memory
+ * slot but keeps the file, and CHAT LIST / CHAT OPEN let the
+ * sidebar list past conversations and reopen one. The disk holds
+ * at most MAX_CHATS conversations: opening a 17th evicts the
+ * oldest closed file, and a conversation holds at most
+ * MAX_CHAT_TURNS turns (the in-memory drop-oldest-pair rule
+ * bounds the file too). Persistence is best-effort — a save that
+ * fails is logged and the turn still completes; a corrupt file is
+ * skipped at open, never fatal. The grant model, the audit log,
+ * and the god gate do not change: persistence stores only the
+ * conversation text.
+ *
  * Env overrides (host tests): SEVYN_AI_SOCK, SEVYN_AI_CTL,
  * SEVYN_AI_BACKENDS_DIR, SEVYN_AI_GRANT, SEVYN_AI_SELECTED,
  * SEVYN_AI_APPD_SOCK, SEVYN_AI_STATUS_SOCK, SEVYN_AI_CLI (the
@@ -134,6 +152,8 @@
  * (test-only: the one directory WRITE may touch, same replacement),
  * SEVYN_AI_GOD_GRANT, SEVYN_AI_GOD_MARKER, SEVYN_AI_AUDIT_LOG
  * (test-only: the god-mode grant, marker, and audit log paths),
+ * SEVYN_AI_CHATS_DIR (test-only: the persisted-conversation
+ * directory; default /data/ai/chats),
  * SEVYN_AI_RELAY_AGENT_MARKER (the relay agent-enable marker;
  * default /data/ai/relay-agent.json).
  *
@@ -183,8 +203,11 @@
 /* Conversations (phase 3, B1): at most this many open at once, this
  * many turns each. A stored turn must hold the largest TEXT the
  * backend can emit (TEXT_CAP) plus its NUL — a shorter slot would
- * drop the tail of a long answer from memory. The store is in-memory
- * only: it dies with the daemon, like sessions. */
+ * drop the tail of a long answer from memory. P9c: the store is
+ * persisted on disk (one file per conversation under
+ * DEFAULT_CHATS_DIR), so it survives the daemon; the in-memory
+ * slots are only the open conversations, and CHAT END frees a
+ * slot while the file stays for reopening. */
 #define MAX_CHATS 16
 #define MAX_CHAT_TURNS 32
 #define MAX_CHAT_MSG (TEXT_CAP + 1)
@@ -193,6 +216,18 @@
  * (actions are short by construction); only the task-carrying
  * buffers grow to TASK_CAP. */
 #define TASK_CAP 16384
+/* History persistence (P9c): conversations live on disk under
+ * this directory, one file per conversation (<id>.txt). The list
+ * reply truncates a conversation's title to this many bytes (a
+ * UTF-8-safe cut — never mid-sequence), and one OPEN reply carries
+ * at most this many HISTORY bytes, newest first, so the reply
+ * always fits the host exec's 64 KiB output cap with room to
+ * spare; the OK line reports turns=<total> shown=<sent> when the
+ * budget trims the oldest turns from the display (the daemon
+ * still holds the full history in memory for the next turn). */
+#define DEFAULT_CHATS_DIR "/data/ai/chats"
+#define CHAT_TITLE_LEN 80
+#define CHAT_OPEN_BUDGET (48 * 1024)
 #define MAX_CLIENTS 16
 #define MAX_BACKENDS 32
 #define MAX_ACTIONS 32
@@ -269,6 +304,10 @@ static const char *g_audit_path;
  * is live. */
 static const char *g_relay_agent_marker_path;
 static const char *g_relay = "off";
+/* History persistence (P9c): the directory holding one <id>.txt
+ * per conversation (env-overridable for the host tests; the
+ * production default is the /data path above). */
+static const char *g_chats_dir;
 /* 1 while the god grant is the live grant, 0 while the standard
  * grant governs. Set only by eval_god_mode(), never by a backend. */
 static int g_god_mode = 0;
@@ -2481,8 +2520,9 @@ static int run_session(const char *backend_path, const char *task,
 /* A conversation's stored turns. The user message is stored raw;
  * the assistant turn is stored exactly as the backend's TEXT line
  * carried it (WRITE-escaped, one line) so it can be written back
- * as a HISTORY line without re-escaping. History is in-memory
- * only: it dies with the daemon, like sessions. */
+ * as a HISTORY line without re-escaping. P9c: the turns persist
+ * on disk (one file per conversation), so the store survives the
+ * daemon; the in-memory slots hold only the open conversations. */
 struct chat_turn {
     char role; /* 'U' user, 'A' assistant */
     char text[MAX_CHAT_MSG];
@@ -2546,6 +2586,384 @@ static int chat_add_turn(struct chat *c, char role, const char *text)
     struct chat_turn *t = &c->turns[c->n_turns++];
     t->role = role;
     snprintf(t->text, sizeof(t->text), "%s", text);
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* history persistence (P9c)                                           */
+/* ------------------------------------------------------------------ */
+
+/* One file per conversation: <dir>/<id>.txt. The first line is the
+ * `CHAT <id>` header (the file names itself, so a stray file is
+ * recognisable); each turn is one `U <escaped>` / `A <escaped>`
+ * line, the same WRITE escaping the backend protocol uses — the
+ * user turn is escaped on write (it is stored raw), the assistant
+ * turn is already escaped. The file is written to <id>.txt.tmp
+ * and renamed, like write_file_atomic, so a crash mid-write never
+ * leaves a torn conversation. Best-effort throughout: a save that
+ * fails is logged and the turn still completes — persistence must
+ * never fail a conversation. */
+
+/* A persisted line: the role prefix plus the longest escaped turn
+ * (a TEXT_CAP raw turn, every byte an escape pair) plus the
+ * newline. fgets reads with this cap; a longer line is a corrupt
+ * file, never a split turn. */
+#define CHAT_FILE_LINE_CAP (2 * MAX_CHAT_MSG + 64)
+
+static void chat_file_path(const char *id, char *out, size_t cap)
+{
+    snprintf(out, cap, "%s/%s.txt", g_chats_dir, id);
+}
+
+/* The numeric suffix of a "chat-<n>" id, or -1 when the id is not
+ * one the daemon generated. */
+static long chat_id_num(const char *id)
+{
+    if (strncmp(id, "chat-", 5) != 0)
+        return -1;
+    char *end = NULL;
+    long n = strtol(id + 5, &end, 10);
+    if (end == id + 5 || *end != '\0' || n < 0)
+        return -1;
+    return n;
+}
+
+/* 1 when the filename is a persisted conversation (<id>.txt for a
+ * daemon-generated id); the id is copied out. */
+static int chat_file_id(const char *name, char *id, size_t cap)
+{
+    size_t n = strlen(name);
+    if (n <= 4 || strcmp(name + n - 4, ".txt") != 0)
+        return 0;
+    if (n - 4 >= cap)
+        return 0;
+    memcpy(id, name, n - 4);
+    id[n - 4] = '\0';
+    return chat_id_num(id) >= 0;
+}
+
+/* Write one turn's text escaped (\ -> \\, newline -> \n, tab ->
+ * \t), the same escaping payload_append applies. */
+static void fputs_escaped(FILE *f, const char *s)
+{
+    for (const char *p = s; *p; p++) {
+        if (*p == '\\')
+            fputs("\\\\", f);
+        else if (*p == '\n')
+            fputs("\\n", f);
+        else if (*p == '\t')
+            fputs("\\t", f);
+        else
+            fputc(*p, f);
+    }
+}
+
+/* Save one conversation to disk (mkdir -p first; a missing data
+ * disk is a logged failure, not a fatal one). Returns 0 on
+ * success, -1 on failure. A conversation with no turns has no
+ * file: there is nothing to reopen. */
+static int chat_save(struct chat *c)
+{
+    if (c->n_turns == 0)
+        return 0;
+    if (mkdir_p(g_chats_dir) != 0) {
+        log_line("AID CHAT SAVE FAIL chat=%s: cannot create %s",
+                 c->id, g_chats_dir);
+        return -1;
+    }
+    char path[4096];
+    char tmp[4096];
+    chat_file_path(c->id, path, sizeof(path));
+    size_t n = strlen(path);
+    if (n + 5 > sizeof(tmp))
+        return -1;
+    memcpy(tmp, path, n);
+    memcpy(tmp + n, ".tmp", 5);
+    FILE *f = fopen(tmp, "w");
+    if (!f) {
+        log_line("AID CHAT SAVE FAIL chat=%s: cannot write %s",
+                 c->id, tmp);
+        return -1;
+    }
+    fprintf(f, "CHAT %s\n", c->id);
+    for (size_t i = 0; i < c->n_turns; i++) {
+        struct chat_turn *t = &c->turns[i];
+        fprintf(f, "%c ", t->role);
+        /* The assistant turn is stored already escaped; the user
+         * turn is stored raw and escaped here. */
+        if (t->role == 'A')
+            fputs(t->text, f);
+        else
+            fputs_escaped(f, t->text);
+        fputc('\n', f);
+    }
+    if (fclose(f) != 0) {
+        unlink(tmp);
+        log_line("AID CHAT SAVE FAIL chat=%s: cannot close %s",
+                 c->id, tmp);
+        return -1;
+    }
+    if (rename(tmp, path) != 0) {
+        unlink(tmp);
+        log_line("AID CHAT SAVE FAIL chat=%s: cannot rename %s",
+                 c->id, tmp);
+        return -1;
+    }
+    return 0;
+}
+
+/* Truncate a title to cap bytes without splitting a UTF-8
+ * sequence: back off over continuation bytes, then drop a
+ * dangling lead byte. */
+static void truncate_utf8(char *s, size_t cap)
+{
+    size_t n = strlen(s);
+    if (n <= cap)
+        return;
+    n = cap;
+    while (n > 0 && (s[n - 1] & 0xC0) == 0x80)
+        n--;
+    if (n > 0 && (s[n - 1] & 0xC0) == 0xC0)
+        n--;
+    s[n] = '\0';
+}
+
+/* Load one persisted conversation into a free in-memory slot,
+ * keeping its id (a reopen, not a new conversation). Returns the
+ * slot, or NULL when there is no free slot, no file, or the file
+ * is corrupt (a wrong header, a line past the cap, a bad role).
+ * A corrupt file is skipped with a log line, never fatal — the
+ * conversation is lost, the daemon is not. */
+static struct chat *chat_load(const char *id)
+{
+    char path[4096];
+    chat_file_path(id, path, sizeof(path));
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return NULL;
+    char line[CHAT_FILE_LINE_CAP];
+    if (!fgets(line, sizeof(line), f)) {
+        fclose(f);
+        log_line("AID CHAT LOAD FAIL chat=%s: empty file", id);
+        return NULL;
+    }
+    /* A line past the cap does not end in a newline and is not
+     * EOF: the file is corrupt. */
+    size_t hlen = strlen(line);
+    if (hlen > 0 && line[hlen - 1] != '\n' && !feof(f)) {
+        fclose(f);
+        log_line("AID CHAT LOAD FAIL chat=%s: header too long", id);
+        return NULL;
+    }
+    if (line[hlen - 1] == '\n')
+        line[--hlen] = '\0';
+    char header[64];
+    snprintf(header, sizeof(header), "CHAT %s", id);
+    if (strcmp(line, header) != 0) {
+        fclose(f);
+        log_line("AID CHAT LOAD FAIL chat=%s: bad header", id);
+        return NULL;
+    }
+    struct chat *c = NULL;
+    for (int i = 0; i < MAX_CHATS; i++) {
+        if (g_chats[i].in_use)
+            continue;
+        c = &g_chats[i];
+        break;
+    }
+    if (!c) {
+        fclose(f);
+        return NULL;
+    }
+    memset(c, 0, sizeof(*c));
+    c->in_use = 1;
+    snprintf(c->id, sizeof(c->id), "%s", id);
+    while (fgets(line, sizeof(line), f)) {
+        size_t len = strlen(line);
+        if (len > 0 && line[len - 1] != '\n' && !feof(f)) {
+            /* A turn past the cap: the file is corrupt. Drop
+             * the half-loaded slot rather than serve a cut
+             * conversation. */
+            c->in_use = 0;
+            c->n_turns = 0;
+            fclose(f);
+            log_line("AID CHAT LOAD FAIL chat=%s: turn too long", id);
+            return NULL;
+        }
+        if (len > 0 && line[len - 1] == '\n')
+            line[--len] = '\0';
+        if (len < 3 || line[1] != ' ')
+            continue; /* a blank or malformed line: skip it */
+        char role = line[0];
+        if (role != 'U' && role != 'A')
+            continue;
+        const char *wire = line + 2;
+        if (role == 'U') {
+            /* Stored raw, so unescape the file form back. */
+            char *raw = unescape_write_content(wire);
+            if (!raw)
+                continue;
+            chat_add_turn(c, 'U', raw);
+            free(raw);
+        } else {
+            /* Stored already escaped: keep it as-is. */
+            chat_add_turn(c, 'A', wire);
+        }
+    }
+    fclose(f);
+    /* The loaded id must never collide with a future NEW: a
+     * file from a previous boot counts for the counter. */
+    long num = chat_id_num(id);
+    if (num >= 0 && (unsigned long)num >= g_chat_next)
+        g_chat_next = (unsigned)num + 1;
+    return c;
+}
+
+/* Scan the persisted directory for conversation files. The ids
+ * come back sorted oldest-first (ascending numeric id); at most
+ * cap ids are collected (the directory holds at most MAX_CHATS
+ * by construction, so a larger cap only bounds a hand-filled
+ * directory). Returns the count, or -1 when the directory cannot
+ * be read (first run: no directory yet is 0, not an error). */
+static int chats_scan(char ids[][32], int cap)
+{
+    DIR *d = opendir(g_chats_dir);
+    if (!d)
+        return 0;
+    int n = 0;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        char id[32];
+        if (!chat_file_id(ent->d_name, id, sizeof(id)))
+            continue;
+        if (n >= cap)
+            continue;
+        /* Insertion sort, ascending by numeric id. */
+        long num = chat_id_num(id);
+        int at = n;
+        while (at > 0 &&
+               chat_id_num(ids[at - 1]) > num) {
+            snprintf(ids[at], sizeof(ids[0]), "%s", ids[at - 1]);
+            at--;
+        }
+        snprintf(ids[at], sizeof(ids[0]), "%s", id);
+        n++;
+    }
+    closedir(d);
+    return n;
+}
+
+/* At startup: the persisted ids set the NEW counter above the
+ * highest file, so a fresh conversation never reuses an id whose
+ * file still exists (a reuse would overwrite that conversation
+ * on its first save). Missing directory is first run. */
+static void chats_init_next(void)
+{
+    char ids[64][32];
+    int n = chats_scan(ids, 64);
+    long max = -1;
+    for (int i = 0; i < n; i++) {
+        long num = chat_id_num(ids[i]);
+        if (num > max)
+            max = num;
+    }
+    if (max >= 0) {
+        g_chat_next = (unsigned)max + 1;
+        log_line("AID chats persisted=%d next=chat-%u", n, g_chat_next);
+    }
+}
+
+/* Evict persisted conversations down to the cap: while the
+ * directory holds MAX_CHATS or more files, delete the oldest
+ * file whose conversation is not open in memory (an open
+ * conversation's file is re-saved at its next turn end, so
+ * evicting it would not free the slot). Called on CHAT NEW, so
+ * the disk holds at most MAX_CHATS conversations. Stops when no
+ * closed file is left — with a free in-memory slot there is
+ * always one, so the loop is bounded. */
+static void chats_evict_to_cap(void)
+{
+    for (;;) {
+        char ids[64][32];
+        int n = chats_scan(ids, 64);
+        if (n < MAX_CHATS)
+            return;
+        int evicted = 0;
+        for (int i = 0; i < n; i++) {
+            if (chat_find(ids[i]))
+                continue;
+            char path[4096];
+            chat_file_path(ids[i], path, sizeof(path));
+            if (unlink(path) == 0) {
+                log_line("AID CHAT EVICT chat=%s", ids[i]);
+                evicted = 1;
+            }
+            break;
+        }
+        if (!evicted)
+            return;
+    }
+}
+
+/* Read one file's listing: the turn count and the title (the
+ * first user message, unescaped, truncated to CHAT_TITLE_LEN
+ * bytes, re-escaped to one line). Returns 0 on success, -1 when
+ * the file cannot be read. A corrupt file reports 0 turns and
+ * an empty title — LIST never fails on one bad file. */
+static int chat_read_meta(const char *id, int *turns, char *title,
+                          size_t title_cap)
+{
+    *turns = 0;
+    title[0] = '\0';
+    char path[4096];
+    chat_file_path(id, path, sizeof(path));
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return -1;
+    char line[CHAT_FILE_LINE_CAP];
+    /* The header line: a file without its `CHAT <id>` header is
+     * corrupt, and LIST skips it (like OPEN refuses it) rather
+     * than listing a conversation that is not one. */
+    if (!fgets(line, sizeof(line), f)) {
+        fclose(f);
+        return -1;
+    }
+    size_t hlen = strlen(line);
+    if (hlen > 0 && line[hlen - 1] != '\n' && !feof(f)) {
+        fclose(f);
+        return -1;
+    }
+    if (hlen > 0 && line[hlen - 1] == '\n')
+        line[--hlen] = '\0';
+    char header[64];
+    snprintf(header, sizeof(header), "CHAT %s", id);
+    if (strcmp(line, header) != 0) {
+        fclose(f);
+        return -1;
+    }
+    while (fgets(line, sizeof(line), f)) {
+        size_t len = strlen(line);
+        if (len > 0 && line[len - 1] != '\n' && !feof(f)) {
+            fclose(f);
+            return -1;
+        }
+        if (len > 0 && line[len - 1] == '\n')
+            line[--len] = '\0';
+        if (len < 3 || line[1] != ' ')
+            continue;
+        if (line[0] != 'U' && line[0] != 'A')
+            continue;
+        (*turns)++;
+        if (line[0] == 'U' && title[0] == '\0') {
+            char *raw = unescape_write_content(line + 2);
+            if (!raw)
+                continue;
+            snprintf(title, title_cap, "%s", raw);
+            free(raw);
+            truncate_utf8(title, CHAT_TITLE_LEN);
+        }
+    }
+    fclose(f);
     return 0;
 }
 
@@ -2932,17 +3350,28 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
         }
         return;
     }
-    /* CHAT (phase 3, B1): a daemon-held conversation. CHAT NEW opens
-     * one (the daemon returns its id); CHAT <id> <message> runs one
-     * turn (the daemon passes the stored history to the backend and
-     * stores the turn's TEXT as the assistant's reply); CHAT END
-     * <id> closes it. History is in-memory only and dies with the
-     * daemon, like sessions. Same per-backend limits as ASK/SESSION
-     * (D8: the timeout is a per-action budget), same grant checks at
-     * every step (run_one_action, via run_session). Works on the
-     * control serial too. P9b: a turn streams — the backend's PART
-     * lines are forwarded to the socket client as they arrive, and
-     * the final OK line still carries the whole TEXT. */
+    /* CHAT (phase 3, B1; P9c history): a daemon-held conversation.
+     * CHAT NEW opens one (the daemon returns its id); CHAT <id>
+     * <message> runs one turn (the daemon passes the stored history
+     * to the backend and stores the turn's TEXT as the assistant's
+     * reply); CHAT END <id> closes it — freeing the in-memory slot
+     * but keeping the persisted file, so the conversation survives
+     * for reopening. CHAT LIST lists the persisted conversations
+     * (one `CHAT <id> <turns> <title>` line each, newest first,
+     * then `OK chats=<n>`); CHAT OPEN <id> loads one back into
+     * memory and returns its turns as `HISTORY user|assistant`
+     * lines, newest first within a 48 KiB budget, then
+     * `OK chat=<id> turns=<total> shown=<sent>`. History persists
+     * on disk (one file per conversation under the chats dir) and
+     * is saved at the end of every turn, so a daemon restart or a
+     * reboot does not lose it. Same per-backend limits as
+     * ASK/SESSION (D8: the timeout is a per-action budget), same
+     * grant checks at every step (run_one_action, via run_session).
+     * Works on the control serial too (LIST / OPEN log a summary
+     * there; the turns have no reply channel). P9b: a turn streams
+     * — the backend's PART lines are forwarded to the socket client
+     * as they arrive, and the final OK line still carries the whole
+     * TEXT. */
     if (strcmp(line, "CHAT") == 0) {
         if (!arg) {
             if (from_ctl)
@@ -2950,7 +3379,7 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
             else if (reply)
                 reply(ctx,
                       "ERR usage: CHAT NEW | CHAT <id> <message> | "
-                      "CHAT END <id>\n");
+                      "CHAT END <id> | CHAT LIST | CHAT OPEN <id>\n");
             return;
         }
         if (strcmp(arg, "NEW") == 0) {
@@ -2962,12 +3391,135 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
                     reply(ctx, "ERR no free chat slots\n");
                 return;
             }
+            /* P9c: the disk holds at most MAX_CHATS
+             * conversations — opening a new one evicts the oldest
+             * closed file first. */
+            chats_evict_to_cap();
             log_line("AID CHAT NEW chat=%s", c->id);
             if (from_ctl)
                 log_line("AID CHAT NEW OK chat=%s", c->id);
             else if (reply) {
                 snprintf(out, sizeof(out), "OK chat=%s\n", c->id);
                 reply(ctx, out);
+            }
+            return;
+        }
+        if (strcmp(arg, "LIST") == 0) {
+            /* P9c: the persisted conversations, newest first.
+             * The title is the first user message (truncated,
+             * re-escaped to one line); a conversation with no
+             * turns has no file and is not listed. */
+            char ids[64][32];
+            int n = chats_scan(ids, 64);
+            int listed = 0;
+            for (int i = n - 1; i >= 0; i--) {
+                int turns = 0;
+                char title[CHAT_TITLE_LEN + 1];
+                char esc_title[2 * CHAT_TITLE_LEN + 1];
+                if (chat_read_meta(ids[i], &turns, title,
+                                   sizeof(title)) != 0)
+                    continue;
+                /* Escape the title for the one-line reply (the
+                 * unescape in chat_read_meta restored real
+                 * newlines/tabs). */
+                size_t pos = 0;
+                esc_title[0] = '\0';
+                if (payload_append(esc_title, &pos,
+                                   sizeof(esc_title), title, 1) != 0)
+                    esc_title[0] = '\0';
+                esc_title[pos] = '\0';
+                if (from_ctl) {
+                    log_line("AID CHAT LIST chat=%s turns=%d %s",
+                             ids[i], turns, esc_title);
+                } else if (reply) {
+                    char list_line[LINE_CAP];
+                    snprintf(list_line, sizeof(list_line),
+                             "CHAT %s %d %s\n", ids[i], turns,
+                             esc_title);
+                    reply(ctx, list_line);
+                }
+                listed++;
+            }
+            log_line("AID CHAT LIST chats=%d", listed);
+            if (from_ctl)
+                log_line("AID CHAT LIST OK chats=%d", listed);
+            else if (reply) {
+                snprintf(out, sizeof(out), "OK chats=%d\n", listed);
+                reply(ctx, out);
+            }
+            return;
+        }
+        if (strncmp(arg, "OPEN ", 5) == 0) {
+            /* P9c: reopen a persisted conversation — load it into
+             * a free slot (or reuse the slot when it is already
+             * open) and return its turns, newest first within the
+             * OPEN budget, then the OK line with the total and the
+             * shown counts. The sidebar reverses the lines for
+             * display; the oldest turns are the ones the budget
+             * trims, never the newest. */
+            const char *id = arg + 5;
+            struct chat *c = chat_find(id);
+            if (!c) {
+                c = chat_load(id);
+                if (!c) {
+                    if (from_ctl)
+                        log_line("AID CHAT FAIL unknown chat %s",
+                                 id);
+                    else if (reply) {
+                        snprintf(out, sizeof(out),
+                                 "ERR unknown chat %s\n", id);
+                        reply(ctx, out);
+                    }
+                    return;
+                }
+                log_line("AID CHAT OPEN chat=%s (loaded from disk)",
+                         id);
+            }
+            if (!from_ctl && reply) {
+                size_t sent = 0;
+                size_t shown = 0;
+                for (size_t ti = c->n_turns; ti > 0; ti--) {
+                    struct chat_turn *t = &c->turns[ti - 1];
+                    char hline[TASK_CAP];
+                    size_t pos = 0;
+                    if (payload_append(hline, &pos, sizeof(hline),
+                                       "HISTORY ", 0) != 0)
+                        break;
+                    if (payload_append(hline, &pos, sizeof(hline),
+                                       t->role == 'U' ? "user"
+                                                      : "assistant",
+                                       0) != 0)
+                        break;
+                    if (payload_append(hline, &pos, sizeof(hline),
+                                       " ", 0) != 0)
+                        break;
+                    /* The user turn is stored raw, so it is
+                     * escaped here; the assistant turn is stored
+                     * already escaped. */
+                    if (payload_append(hline, &pos, sizeof(hline),
+                                       t->text, t->role == 'U') != 0)
+                        break;
+                    hline[pos] = '\0';
+                    /* The budget counts the line plus its
+                     * newline; stop before passing it. */
+                    if (sent + pos + 1 > CHAT_OPEN_BUDGET)
+                        break;
+                    char hline_nl[TASK_CAP + 1];
+                    size_t hn = pos;
+                    memcpy(hline_nl, hline, hn);
+                    hline_nl[hn++] = '\n';
+                    hline_nl[hn] = '\0';
+                    reply(ctx, hline_nl);
+                    sent += hn;
+                    shown++;
+                }
+                snprintf(out, sizeof(out),
+                         "OK chat=%s turns=%zu shown=%zu\n", c->id,
+                         c->n_turns, shown);
+                reply(ctx, out);
+            } else {
+                log_line("AID CHAT OPEN OK chat=%s turns=%zu", c->id,
+                         c->n_turns);
             }
             return;
         }
@@ -2984,9 +3536,14 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
                 }
                 return;
             }
+            /* P9c: END frees the in-memory slot but keeps the
+             * persisted file — closing the sidebar ends the
+             * active conversation without deleting it, and the
+             * list still shows it for reopening. The file is
+             * already current: every turn saves at its end. */
             c->in_use = 0;
             c->n_turns = 0;
-            log_line("AID CHAT END chat=%s", id);
+            log_line("AID CHAT END chat=%s (kept on disk)", id);
             if (from_ctl)
                 log_line("AID CHAT END OK chat=%s", id);
             else if (reply) {
@@ -3003,7 +3560,7 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
             else if (reply)
                 reply(ctx,
                       "ERR usage: CHAT NEW | CHAT <id> <message> | "
-                      "CHAT END <id>\n");
+                      "CHAT END <id> | CHAT LIST | CHAT OPEN <id>\n");
             return;
         }
         *sp2 = '\0';
@@ -3017,7 +3574,7 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
             else if (reply)
                 reply(ctx,
                       "ERR usage: CHAT NEW | CHAT <id> <message> | "
-                      "CHAT END <id>\n");
+                      "CHAT END <id> | CHAT LIST | CHAT OPEN <id>\n");
             return;
         }
         struct chat *c = chat_find(id);
@@ -3129,6 +3686,10 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
         if (via_relay)
             relay_set_state("idle");
         if (ssrc != 0) {
+            /* P9c: the turn ended in failure, but the question
+             * was asked — save the user turn so a restart does
+             * not lose it. */
+            chat_save(c);
             if (from_ctl)
                 log_line("AID CHAT FAIL backend %s: %s", g_selected,
                          err);
@@ -3147,6 +3708,12 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
          * TEXT at TEXT_CAP.) */
         if (backend_text[0] != '\0')
             chat_add_turn(c, 'A', backend_text);
+        /* P9c: save at the end of every turn — the persisted file
+         * is the conversation, and the next turn (or a reopen
+         * after a restart) reads it back. Best-effort: a failed
+         * save is logged inside chat_save and the reply still
+         * goes out. */
+        chat_save(c);
         log_line("AID CHAT backend=%s%s chat=%s task=\"%s\" allowed=%d "
                  "denied=%d failed=%d",
                  g_selected, via_relay ? " via=relay" : "", c->id, msg,
@@ -3276,6 +3843,7 @@ int main(void)
     g_audit_path = env_or("SEVYN_AI_AUDIT_LOG", DEFAULT_AUDIT_LOG);
     g_relay_agent_marker_path =
         env_or("SEVYN_AI_RELAY_AGENT_MARKER", DEFAULT_RELAY_AGENT_MARKER);
+    g_chats_dir = env_or("SEVYN_AI_CHATS_DIR", DEFAULT_CHATS_DIR);
     const char *read_root = getenv("SEVYN_AI_READ_ROOT");
     g_read_root = (read_root && *read_root) ? read_root : NULL;
     const char *write_root = getenv("SEVYN_AI_WRITE_ROOT");
@@ -3313,6 +3881,13 @@ int main(void)
 
     scan_backends();
     load_selection();
+    /* P9c: persisted conversations set the NEW counter above the
+     * highest file, so a fresh conversation never reuses an id
+     * whose file still exists. The turns themselves load lazily
+     * on CHAT OPEN — loading all 16 at startup would fill every
+     * in-memory slot and refuse a new conversation after a
+     * restart. */
+    chats_init_next();
     if (backend_index(g_selected) < 0) {
         if (g_nbackends > 0) {
             log_line("AID selected backend %s not found; using %s",
