@@ -49,35 +49,55 @@
 //                Chill, Workout. The selected row is a violet pill
 //                (the accent at 15% with an accent label).
 //   main area  — a pill search bar ("Search albums, artists, or
-//                songs") filtering the active view client-side,
-//                then the album grid: large rounded-square covers
-//                with a bold title + artist beneath each, 3 across.
-//                Recently Added is the grid in reverse scan order;
-//                Albums is the same grid alphabetically. Artists is
-//                the track list grouped by artist; Songs is the
-//                flat track list with Title / Artist / Album / Time
-//                columns. Tapping an album tile plays its first
-//                track.
-//   album art  — the scan carries no artwork (no embedded-art
-//                channel in the adapter), so every tile is
-//                deterministic generated art: a vivid base colour
-//                with translucent abstract blobs, hashed from the
-//                album so an album always gets the same tile.
-//                Embedded art is a follow-up needing scan support.
+//                songs"). A query opens grouped results — matching
+//                Songs, Albums, and Artists in their own sections —
+//                instead of filtering the active view; clearing it
+//                returns to the view. Then the album grid: large
+//                rounded-square covers with a bold title + artist
+//                beneath each, 3 across. Recently Added is the grid
+//                in reverse scan order; Albums is the same grid
+//                alphabetically. Artists is the track list grouped
+//                by artist; Songs is the flat track list with Title
+//                / Artist / Album / Time columns. Up Next is the
+//                queue in play order (current track first, then the
+//                rest, wrapping to the top). Tapping an album tile
+//                plays its first track; tapping a track row plays it.
+//   album art  — generated blobs, NOT embedded art. The scan
+//                carries no artwork and there is no channel that
+//                could carry it: audiod reads no metadata tags
+//                (title/artist come from the filename, album is
+//                always "Local Library"), the adapter exposes no
+//                art field, the app has no binary file-read channel
+//                (`sevyn files cat` is text, capped at 64 KiB), and
+//                the host painter decodes PNG only, from a
+//                filesystem path — embedded JPEG art (the common
+//                case) could not be shown even if extracted.
+//                Embedded art therefore needs a scan field (audiod
+//                work) or an extract-to-PNG channel plus JPEG
+//                decode in the painter; both are follow-ups outside
+//                this piece (audiod is reuse-only here). Every tile
+//                stays deterministic generated art: a vivid base
+//                colour with translucent abstract blobs, hashed from
+//                the album so an album always gets the same tile.
 //   now playing — the bottom bar: album thumbnail + track title /
-//                artist · position / duration · state on the left;
-//                the transport centred (Previous / Play-Pause /
-//                Next as icons, the Play-Pause button a violet
-//                circle); seek ±10 s, Stop, and the volume cluster
-//                on the right with the AirPlay glyph (look only —
-//                AirPlay is not implemented), plus the Mini player
-//                button (P6): it opens the floating companion
-//                window (MiniPlayer.tsx), and reads "Hide mini
-//                player" while that window is open. The progress
-//                bar is the bar's bottom strip, with elapsed / total
-//                at its ends. It is a display, not a scrubber: the
-//                host has no slider/drag for it, so seek stays the
-//                ±10 s buttons.
+//                artist · album · state on the left (the position
+//                lives only in the progress row, not twice); the transport
+//                centred (Previous / Play-Pause / Next as icons, the
+//                Play-Pause button a violet circle); seek ±10 s,
+//                Stop, and the volume cluster on the right with the
+//                AirPlay glyph (look only — AirPlay is not
+//                implemented), plus the Mini player button (P6): it
+//                opens the floating companion window
+//                (MiniPlayer.tsx), and reads "Hide mini player" while
+//                that window is open. The progress bar is the bar's
+//                bottom strip, with elapsed / total at its ends. It is a
+//                display, not a scrubber: the host has no
+//                slider/drag for it, so seek stays the ±10 s
+//                buttons. Up Next is reached from the sidebar, not
+//                from a button in this bar: the centre cluster has
+//                no room for one at 800px without squishing the
+//                track title (Kevon's "don't squish" rule), and the
+//                right-hand cluster is the mini-player toggle's.
 //
 // "Recently Added" has no date to sort by — the scan carries no
 // added date — so it shows the albums in reverse scan order (most
@@ -89,8 +109,13 @@
 // states. Playlist creation is a follow-up.
 //
 // Deliberately out of v1 (follow-ups, see the PR): playlists,
-// shuffle/repeat, metadata tags/artwork, search backend (search
-// here is client-side filtering), auto-advance.
+// shuffle/repeat, metadata tags / embedded artwork (needs scan
+// support — see the album-art note above), a search backend
+// (search here is client-side, over the scanned library), and
+// auto-advance (when a track ends the app stops at "Finished", as
+// before — advancing into the queue changes playback behaviour
+// and needs Kevon's word; Next / Previous already step through
+// the queue order).
 //
 // The adapter needs no manifest permission — the host's Sevyn.audio*
 // functions are ungated — so there is no permission gate here.
@@ -161,6 +186,7 @@ type LibraryView =
   | "artists"
   | "albums"
   | "songs"
+  | "upnext"
   | "favorites"
   | "chill"
   | "workout";
@@ -282,6 +308,48 @@ function albumsOf(list: Track[]): Album[] {
     else albums.push({ key, title: t.album, artist: t.artist, rows: [t] });
   }
   return albums;
+}
+
+/** One track matches a lower-cased query on title, artist, or album. */
+function matchesQuery(track: Track, q: string): boolean {
+  return (
+    track.title.toLowerCase().includes(q) ||
+    track.artist.toLowerCase().includes(q) ||
+    track.album.toLowerCase().includes(q)
+  );
+}
+
+/** The queue in play order: the current track first, then the
+ * tracks after it in library order, wrapping to the top — the same
+ * order Next / Previous step through. Nothing playing, or the
+ * playing file outside the library: the library in order. */
+export function queueOf(list: Track[], currentPath: string | null): Track[] {
+  if (list.length === 0) return [];
+  const idx = list.findIndex((t) => t.path === currentPath);
+  if (idx < 0) return [...list];
+  return [...list.slice(idx), ...list.slice(0, idx)];
+}
+
+export type SearchGroups = {
+  tracks: Track[];
+  albums: Album[];
+  artists: { key: string; rows: Track[] }[];
+};
+
+/** Grouped search over the whole library (not the active view):
+ * matching songs, albums whose title or artist matches, and artists
+ * whose name matches. An empty query matches nothing — the caller
+ * shows the active view instead. */
+export function searchGroups(list: Track[], query: string): SearchGroups {
+  const q = query.trim().toLowerCase();
+  if (q === "") return { tracks: [], albums: [], artists: [] };
+  return {
+    tracks: list.filter((t) => matchesQuery(t, q)),
+    albums: albumsOf(list).filter(
+      (a) => a.title.toLowerCase().includes(q) || a.artist.toLowerCase().includes(q),
+    ),
+    artists: groupTracks(list, "artist").filter((g) => g.key.toLowerCase().includes(q)),
+  };
 }
 
 /** Deterministic hash: an album always gets the same art. */
@@ -435,15 +503,7 @@ export function Music(): React.ReactElement {
 
   // Client-side search: album, artist, or song, case-insensitive.
   const q = query.trim().toLowerCase();
-  const filteredTracks =
-    q === ""
-      ? tracks
-      : tracks.filter(
-          (t) =>
-            t.title.toLowerCase().includes(q) ||
-            t.artist.toLowerCase().includes(q) ||
-            t.album.toLowerCase().includes(q),
-        );
+  const filteredTracks = q === "" ? tracks : tracks.filter((t) => matchesQuery(t, q));
 
   // Grid geometry from the live window width (Sevyn.width updates
   // on resize and the renderer re-renders): 3 across, 2 when the
@@ -764,6 +824,7 @@ export function Music(): React.ReactElement {
         {sidebarItem("Artists", "mic", "artists")}
         {sidebarItem("Albums", "disc", "albums")}
         {sidebarItem("Songs", "note", "songs")}
+        {sidebarItem("Up Next", "play", "upnext")}
         <View
           style={{
             height: 1,
@@ -813,6 +874,32 @@ export function Music(): React.ReactElement {
           placeholder="Search albums, artists, or songs"
           style={{ flex: 1, height: 36, ...typeStyle("body"), color: colors.textPrimary }}
         />
+        {query !== "" ? (
+          <Pressable
+            onPress={() => {
+              setQuery("");
+            }}
+            style={{
+              marginLeft: 8,
+              height: 28,
+              paddingLeft: 8,
+              paddingRight: 8,
+              borderRadius: 6,
+              backgroundColor: colors.hover,
+              alignItems: "center",
+              justifyContent: "center",
+            }}
+          >
+            <Text
+              style={{
+                ...typeStyle("callout"),
+                color: resolveAccent(accent, mode).text,
+              }}
+            >
+              Clear
+            </Text>
+          </Pressable>
+        ) : null}
       </View>
     );
   }
@@ -961,14 +1048,64 @@ export function Music(): React.ReactElement {
     );
   }
 
-  // The album grid: one tile per album, 3 across (2 when narrow).
-  // Tapping a tile plays the album's first track.
-  function albumGrid(albums: Album[]): React.ReactElement {
-    if (albums.length === 0) return noResults();
+  // The album tiles, 3 across (2 when narrow): one tile per album.
+  // Tapping a tile plays the album's first track. The rows only, no
+  // scroll container — the grid wraps them in one, and the search
+  // results reuse them inside their own.
+  function albumTiles(albums: Album[]): React.ReactElement {
     const rows: Album[][] = [];
     for (let i = 0; i < albums.length; i += gridCols) {
       rows.push(albums.slice(i, i + gridCols));
     }
+    return (
+      <View>
+        {rows.map((row, ri) => (
+          <View key={ri} style={{ flexDirection: "row", marginBottom: 20 }}>
+            {row.map((album, ci) => (
+              <Pressable
+                key={album.key}
+                onPress={() => {
+                  const first = album.rows[0];
+                  if (first !== undefined) void playTrack(first);
+                }}
+                style={{
+                  width: tileSize,
+                  marginRight: ci < row.length - 1 ? GRID_GAP : 0,
+                }}
+              >
+                {albumArt(album.key, tileSize)}
+                <Text
+                  style={{
+                    ...typeStyle("title3"),
+                    fontWeight: "bold",
+                    color: colors.textPrimary,
+                    textAlign: "center",
+                    marginTop: 8,
+                  }}
+                >
+                  {album.title}
+                </Text>
+                <Text
+                  style={{
+                    ...typeStyle("body"),
+                    color: colors.textSecondary,
+                    textAlign: "center",
+                    marginTop: 2,
+                  }}
+                >
+                  {album.artist}
+                </Text>
+              </Pressable>
+            ))}
+          </View>
+        ))}
+      </View>
+    );
+  }
+
+  // The album grid: the tiles in a scroll view.
+  function albumGrid(albums: Album[]): React.ReactElement {
+    if (albums.length === 0) return noResults();
     return (
       <ScrollView style={{ flex: 1 }}>
         <View
@@ -979,46 +1116,7 @@ export function Music(): React.ReactElement {
             paddingBottom: 20,
           }}
         >
-          {rows.map((row, ri) => (
-            <View key={ri} style={{ flexDirection: "row", marginBottom: 20 }}>
-              {row.map((album, ci) => (
-                <Pressable
-                  key={album.key}
-                  onPress={() => {
-                    const first = album.rows[0];
-                    if (first !== undefined) void playTrack(first);
-                  }}
-                  style={{
-                    width: tileSize,
-                    marginRight: ci < row.length - 1 ? GRID_GAP : 0,
-                  }}
-                >
-                  {albumArt(album.key, tileSize)}
-                  <Text
-                    style={{
-                      ...typeStyle("title3"),
-                      fontWeight: "bold",
-                      color: colors.textPrimary,
-                      textAlign: "center",
-                      marginTop: 8,
-                    }}
-                  >
-                    {album.title}
-                  </Text>
-                  <Text
-                    style={{
-                      ...typeStyle("body"),
-                      color: colors.textSecondary,
-                      textAlign: "center",
-                      marginTop: 2,
-                    }}
-                  >
-                    {album.artist}
-                  </Text>
-                </Pressable>
-              ))}
-            </View>
-          ))}
+          {albumTiles(albums)}
         </View>
       </ScrollView>
     );
@@ -1085,6 +1183,179 @@ export function Music(): React.ReactElement {
     );
   }
 
+  /** A section header inside the search results: "Songs · 3". */
+  function sectionHeader(title: string, count: number): React.ReactElement {
+    return (
+      <Text
+        style={{
+          ...typeStyle("title3"),
+          fontWeight: "bold",
+          color: colors.textPrimary,
+          paddingLeft: 16,
+          paddingRight: 16,
+          paddingTop: 12,
+          paddingBottom: 4,
+        }}
+      >
+        {title + " · " + String(count)}
+      </Text>
+    );
+  }
+
+  /** One matching artist in the search results. Tapping it opens
+   * the Artists view (the query clears — a query would keep the
+   * results view on screen instead of the Artists list). */
+  function artistRow(group: { key: string; rows: Track[] }): React.ReactElement {
+    return (
+      <Pressable
+        key={group.key}
+        onPress={() => {
+          setQuery("");
+          setView("artists");
+        }}
+        style={{
+          height: ROW_HEIGHT,
+          flexDirection: "row",
+          alignItems: "center",
+          paddingLeft: 16,
+          paddingRight: 16,
+          marginLeft: 8,
+          marginRight: 8,
+          borderRadius: 6,
+          backgroundColor: colors.appBody,
+        }}
+      >
+        <Image source={glyph("mic")} style={{ width: 20, height: 20, marginRight: 8 }} />
+        <Text style={{ flex: 1, ...typeStyle("title3"), color: colors.textPrimary }}>
+          {group.key}
+        </Text>
+        <Text style={{ ...typeStyle("body"), color: colors.textSecondary }}>
+          {String(group.rows.length) + (group.rows.length === 1 ? " track" : " tracks")}
+        </Text>
+      </Pressable>
+    );
+  }
+
+  // Search results, grouped over the whole library: matching songs,
+  // then matching albums, then matching artists. A section shows
+  // only when it has matches; nothing matching anywhere is the
+  // no-results state. Song rows and album tiles play on tap, like
+  // their views; an artist row opens the Artists view.
+  function searchResults(): React.ReactElement {
+    const groups = searchGroups(tracks, query);
+    const total = groups.tracks.length + groups.albums.length + groups.artists.length;
+    if (total === 0) return noResults();
+    const parts: string[] = [];
+    if (groups.tracks.length > 0)
+      parts.push(
+        String(groups.tracks.length) + (groups.tracks.length === 1 ? " song" : " songs"),
+      );
+    if (groups.albums.length > 0)
+      parts.push(
+        String(groups.albums.length) +
+          (groups.albums.length === 1 ? " album" : " albums"),
+      );
+    if (groups.artists.length > 0)
+      parts.push(
+        String(groups.artists.length) +
+          (groups.artists.length === 1 ? " artist" : " artists"),
+      );
+    return (
+      <ScrollView style={{ flex: 1, paddingTop: 8, paddingBottom: 20 }}>
+        <View style={{ paddingLeft: GRID_PAD, paddingRight: GRID_PAD }}>
+          <Text
+            style={{
+              ...typeStyle("title2"),
+              fontWeight: "bold",
+              color: colors.textPrimary,
+            }}
+          >
+            {'Results for "' + query.trim() + '"'}
+          </Text>
+          <Text
+            style={{ ...typeStyle("body"), color: colors.textSecondary, marginTop: 4 }}
+          >
+            {parts.join(" · ")}
+          </Text>
+        </View>
+        {groups.tracks.length > 0 ? (
+          <View>
+            {sectionHeader("Songs", groups.tracks.length)}
+            {columnHeaders()}
+            {groups.tracks.map((track) => trackRow(track))}
+          </View>
+        ) : null}
+        {groups.albums.length > 0 ? (
+          <View>
+            {sectionHeader("Albums", groups.albums.length)}
+            <View
+              style={{
+                paddingLeft: GRID_PAD,
+                paddingRight: GRID_PAD,
+                paddingTop: 8,
+              }}
+            >
+              {albumTiles(groups.albums)}
+            </View>
+          </View>
+        ) : null}
+        {groups.artists.length > 0 ? (
+          <View>
+            {sectionHeader("Artists", groups.artists.length)}
+            {groups.artists.map((group) => artistRow(group))}
+          </View>
+        ) : null}
+      </ScrollView>
+    );
+  }
+
+  // Up Next: the queue in play order — the current track first,
+  // then the tracks after it, wrapping to the top. Tapping a row
+  // plays that track (and the queue re-roots on it). Nothing
+  // playing yet: the library in order, and the header says so; a
+  // playing file outside the library queues the library instead.
+  function upNextList(): React.ReactElement {
+    const queue = queueOf(tracks, currentPath);
+    if (queue.length === 0) return noResults();
+    return (
+      <View style={{ flex: 1 }}>
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            paddingLeft: 16,
+            paddingRight: 16,
+            paddingTop: 8,
+            paddingBottom: 4,
+          }}
+        >
+          <Text style={{ ...typeStyle("body"), color: colors.textSecondary }}>
+            {String(queue.length) +
+              (queue.length === 1 ? " track" : " tracks") +
+              " in the queue"}
+          </Text>
+          {current === null ? (
+            <Text
+              style={{ ...typeStyle("body"), color: colors.textSecondary, marginLeft: 8 }}
+            >
+              · nothing playing yet — tap a track to start
+            </Text>
+          ) : currentIndex < 0 ? (
+            <Text
+              style={{ ...typeStyle("body"), color: colors.textSecondary, marginLeft: 8 }}
+            >
+              · the playing file is outside the library
+            </Text>
+          ) : null}
+        </View>
+        {columnHeaders()}
+        <ScrollView style={{ flex: 1, paddingTop: 4, paddingBottom: 8 }}>
+          {queue.map((track) => trackRow(track))}
+        </ScrollView>
+      </View>
+    );
+  }
+
   function playlistEmpty(title: string, body: string): React.ReactElement {
     return (
       <View style={{ paddingLeft: GRID_PAD, paddingRight: GRID_PAD, paddingTop: 24 }}>
@@ -1105,6 +1376,9 @@ export function Music(): React.ReactElement {
   }
 
   function contentForView(): React.ReactElement {
+    // A query replaces the active view with grouped results;
+    // clearing it returns to the view.
+    if (q !== "") return searchResults();
     switch (view) {
       case "recent":
         // No added date in the scan, so Recently Added is the
@@ -1122,6 +1396,8 @@ export function Music(): React.ReactElement {
         return artistList();
       case "songs":
         return songList();
+      case "upnext":
+        return upNextList();
       case "favorites":
         return playlistEmpty("Favorites", "No favorites yet.");
       case "chill":
@@ -1130,11 +1406,6 @@ export function Music(): React.ReactElement {
         return playlistEmpty("Workout", "This playlist is empty.");
     }
   }
-
-  const positionText =
-    formatTime(status.positionSec) +
-    " / " +
-    (durationSec > 0 ? formatTime(durationSec) : "–:––");
 
   function nowPlayingBar(): React.ReactElement {
     const playIcon = status.paused || !status.playing ? "play" : "pause";
@@ -1187,7 +1458,7 @@ export function Music(): React.ReactElement {
                 }}
               >
                 {current !== null
-                  ? current.artist + " · " + positionText + " · " + stateLabel
+                  ? current.artist + " · " + current.album + " · " + stateLabel
                   : "Tap a track to play it."}
               </Text>
             </View>
