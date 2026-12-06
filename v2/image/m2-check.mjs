@@ -20,7 +20,7 @@
 //      default wallpaper's flat base #06080F (the auras do not
 //      reach the dock band). That glass,
 //      not the old #101014 bar, is the settled signal.
-//   3. The dock fits at 15 apps: the first tile is fully visible,
+//   3. The dock fits at 14 apps: the first tile is fully visible,
 //      the pill is floating and centred (no glass at the far edges
 //      of the bottom band), and there is no scroll chevron — the
 //      dock shrinks its tiles to fit instead of scrolling.
@@ -28,8 +28,9 @@
 //      LAUNCH files, and the main area does NOT change (no "Starting…"
 //      without a real launch — M3 behaviour, see note above). (S1
 //      deleted the host's setCursor, so there is no cursor log line
-//      to assert any more — Genesis draws its own cursor; on Weston
-//      the pointer is invisible to screendumps and the log.)
+//      to assert any more — Genesis draws its own cursor, and it IS
+//      visible in the screendumps (the click section moves it to a
+//      corner before the diff shots for exactly this reason).
 //   5. Status is live: SETs injected on the host control serial change
 //      the tray (pixel diff in the tray region).
 //   6. Keys reach the focused control: after clicking Files, Tab moves
@@ -258,7 +259,7 @@ async function main() {
       "-machine",
       `q35,accel=${ACCEL}`,
       "-m",
-      "512",
+      "2048",
       "-smp",
       "2",
       "-kernel",
@@ -309,7 +310,18 @@ async function main() {
   };
   process.on("exit", cleanup);
 
-  // 1. Boot + shell mounted.
+  // 1. Boot + compositor READY + shell mounted.
+  // Genesis is the compositor now (Weston removed 2026-12-06): wait
+  // for its SEVYN READY marker first, so a compositor failure fails
+  // here with the log tail instead of surfacing as a generic
+  // "shell never mounted".
+  const compositorReady = await waitForLog(/SEVYN READY/, 280000);
+  if (!check("boot: compositor READY (SEVYN READY)", !!compositorReady)) {
+    console.error(readLog().slice(-3000));
+    cleanup();
+    finish(false);
+    return;
+  }
   const ready = await waitForLog(/SEVYNOS_M2_READY/, 280000);
   if (!check("boot: shell mounted (SEVYNOS_M2_READY)", !!ready)) {
     console.error(readLog().slice(-3000));
@@ -344,7 +356,7 @@ async function main() {
       { type: "abs", data: { axis: "y", value: toAbs(y, h) } },
     ]);
   };
-  const click = async () => {
+  const click = async (x, y, w, h) => {
     // A press is only proven delivered when the host logs it: the
     // host logs "HOST pointer down (x,y) -> nodeId N" for every
     // delivered button press. QMP accepts input-send-event even when
@@ -365,9 +377,28 @@ async function main() {
     // A re-send must be a GENUINE re-press: send btn up (and sleep
     // ~100 ms) before each re-send. A duplicate down with no
     // intervening up is filtered by libinput as a no-transition
-    // press, so Weston never sees it — the #243 retry sent down,
+    // press, so libinput never sees it — the #243 retry sent down,
     // waited, sent down again, and the retry never reached the
     // guest (m2 on #234 rebased head: both attempts unconfirmed).
+    // Re-assert the pointer position before EVERY attempt (m9
+    // pressConfirmed): the lost-press mode on #336 is a motion that
+    // never landed — the pointer stays on the empty main area,
+    // which is outside the shell's Pressable-only input region, so
+    // the compositor drops the button and the host never logs "HOST
+    // pointer down". A single motion before the loop is not enough
+    // under TCG; the retries pressed at the same unmoved position
+    // and all failed identically. Re-sending the motion per attempt
+    // puts the pointer on the tile (a Pressable) before each press.
+    // (The lost-press mode on #336 was Weston not forwarding
+    // motion/button at all — diagnosed twice, then the check moved
+    // to Genesis 2026-12-06. The per-attempt re-send stays as
+    // defence against the same class under TCG slowness.)
+    // The starting line count is captured ONCE, before the first
+    // attempt (m9 pressConfirmed): a marker that lands after attempt
+    // 1's window expires but before the retry's capture would
+    // otherwise be excluded from the retry's search (waitForLog
+    // slices from `before`).
+    const before = logLines().length;
     const maxAttempts = 3;
     let confirmed = false;
     for (let attempt = 0; attempt < maxAttempts && !confirmed; attempt++) {
@@ -375,7 +406,8 @@ async function main() {
         await qmp.input([{ type: "btn", data: { button: "left", down: false } }]);
         await sleep(100);
       }
-      const before = logLines().length;
+      await moveTo(x, y, w, h);
+      await sleep(300);
       await qmp.input([{ type: "btn", data: { button: "left", down: true } }]);
       const hit = await waitForLog(/HOST pointer down/, 15000, before);
       if (hit) {
@@ -471,9 +503,9 @@ async function main() {
     return { tile, pillW, pillH, pillX, pillTop };
   };
   const dockBand = { x0: 0, y0: H - 128, x1: W, y1: H };
-  const g15 = dockGeom(15);
+  const g14 = dockGeom(14);
 
-  // 3. Dock fits at 15 apps: the first tile (Files, #3b82f6) is fully
+  // 3. Dock fits at 14 apps: the first tile (Files, #3b82f6) is fully
   // visible, the pill is floating and centred (no glass at the far
   // left/right of the bottom band), and there is no scroll chevron
   // (#1f2937) in the pill's padding strips. The chevron count is
@@ -482,38 +514,38 @@ async function main() {
   // wallpaper, which falls within tolerance 10 of the chevron colour
   // and reads ~915px across the full band — the shade, not a chevron.
   // Tile 0 sits at (pillX + 8, pillTop + 1 + 8); at 1280x800 that is
-  // x104..168, y711..775 (at 1024x768 it was x84..148, y677..743).
+  // x140..204, y711..775 (at 1024x768 it was x33..94, y682..743).
   const tile0 = {
-    x0: g15.pillX + 8,
-    y0: g15.pillTop + 1 + 8,
-    x1: g15.pillX + 8 + g15.tile,
-    y1: g15.pillTop + 1 + 8 + g15.tile,
+    x0: g14.pillX + 8,
+    y0: g14.pillTop + 1 + 8,
+    x1: g14.pillX + 8 + g14.tile,
+    y1: g14.pillTop + 1 + 8 + g14.tile,
   };
   const filesBlue = countColor(img, 59, 130, 246, 12, tile0);
   const glassLeft = countColor(img, 52, 54, 59, 10, {
     x0: 0,
     y0: dockBand.y0,
-    x1: Math.max(0, g15.pillX - 8),
+    x1: Math.max(0, g14.pillX - 8),
     y1: H,
   });
   const glassRight = countColor(img, 52, 54, 59, 10, {
-    x0: g15.pillX + g15.pillW + 8,
+    x0: g14.pillX + g14.pillW + 8,
     y0: dockBand.y0,
     x1: W,
     y1: H,
   });
   const chevron =
     countColor(img, 31, 41, 55, 10, {
-      x0: g15.pillX,
-      y0: g15.pillTop,
-      x1: g15.pillX + 8,
-      y1: g15.pillTop + g15.pillH,
+      x0: g14.pillX,
+      y0: g14.pillTop,
+      x1: g14.pillX + 8,
+      y1: g14.pillTop + g14.pillH,
     }) +
     countColor(img, 31, 41, 55, 10, {
-      x0: g15.pillX + g15.pillW - 8,
-      y0: g15.pillTop,
-      x1: g15.pillX + g15.pillW,
-      y1: g15.pillTop + g15.pillH,
+      x0: g14.pillX + g14.pillW - 8,
+      y0: g14.pillTop,
+      x1: g14.pillX + g14.pillW,
+      y1: g14.pillTop + g14.pillH,
     });
   check(
     "dock: first tile fully visible (Files blue)",
@@ -543,6 +575,15 @@ async function main() {
   // in this image it returns false — so a click here logs LAUNCH
   // but shows no "Starting…".
   // (Real launching, with the "Starting…" state, is m3-check's job.)
+  // Move the pointer to the top-left corner before the before-shot:
+  // Genesis draws its own cursor and it IS in the screendump, so the
+  // before-shot and the after-shot must have the cursor in the same
+  // place — (0,0), outside the main-area diff region — or the cursor
+  // arrow alone (~147 px) fails the main-area-unchanged check below.
+  // (0,0) is outside the shell's Pressable-only input region, so
+  // this motion changes no focus.
+  await moveTo(0, 0, W, H);
+  await sleep(500);
   const shotBefore = await shot(qmp, join(OUT, "m2-shot-before-click.ppm"));
   {
     const before = logLines().length;
@@ -601,15 +642,14 @@ async function main() {
       return;
     }
     // Files tile centre, from the computed geometry (at 1280x800
-    // that is (136, 743); the old hardcoded (116, 709) was 1024x768).
-    await moveTo(
+    // that is (172, 743); the old hardcoded (116, 709) was 1024x768).
+    // click() re-sends the motion to the tile before every attempt.
+    const confirmed = await click(
       Math.floor((tile0.x0 + tile0.x1) / 2),
       Math.floor((tile0.y0 + tile0.y1) / 2),
       W,
       H,
     );
-    await sleep(300);
-    const confirmed = await click();
     const hit = await waitForLog(/LAUNCH files/, 10000, before);
     check(
       "input: click Files tile logs LAUNCH files",
