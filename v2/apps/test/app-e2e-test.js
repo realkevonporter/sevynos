@@ -24,7 +24,10 @@
 // — Messages never starts one. Each preview check ends by stopping
 // the stream through a call starting, so no renew timer outlives
 // its check (unmount alone does not flush the effect cleanup in
-// this harness — see the P4 note below).
+// this harness — see the P4 note below). The FaceTime UI (P5)
+// checks load Calls without the camera permission (except the Allow
+// check) and drive favourites/recents redial, the incoming view,
+// and the in-call layout.
 // Camera bundle loads with cli.exec + the camera permission and a
 // canned `sevyn camera` handler: first-use Allow screen, no-device
 // state, and the live flow (preview image op, shutter, gallery,
@@ -2997,7 +3000,7 @@ check("comms messages (logged in): two-pane list + thread", () => {
   );
 });
 
-check("comms calls (logged in): start-call screen + voice/video toggle", () => {
+check("comms calls (logged in): start-call screen + voice/video call buttons", () => {
   loadCommsAs("calls", "Calls", true);
   let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
   assert.ok(texts.includes("Calls"), "app title shown");
@@ -3006,15 +3009,18 @@ check("comms calls (logged in): start-call screen + voice/video toggle", () => {
     texts.some((t) => t.includes("@friend:sevynid.com")),
     "call-target placeholder shown",
   );
-  assert.ok(texts.includes("Video"), "video toggle shown");
-  assert.ok(texts.includes("Voice"), "voice toggle shown");
-  assert.ok(texts.includes("Call (video)"), "video is the default call type");
-  tapText("Voice", 15);
+  assert.ok(texts.includes("Video call"), "video call button shown");
+  assert.ok(texts.includes("Voice call"), "voice call button shown");
+  assert.ok(texts.includes("Legacy"), "legacy toggle shown");
+  assert.ok(texts.includes("MatrixRTC"), "MatrixRTC toggle shown");
+  // Each button starts the call with its kind: with no target the
+  // voice button reports the missing target instead of dialling.
+  tapText("Voice call", 15);
   texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
-  assert.ok(texts.includes("Call (voice)"), "toggle switches to voice");
-  tapText("Video", 15);
-  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
-  assert.ok(texts.includes("Call (video)"), "toggle switches back to video");
+  assert.ok(
+    texts.includes("Enter a Matrix ID or room ID to call."),
+    "voice button needs a target first",
+  );
 });
 
 check("comms calls (logged in): incoming call banner", () => {
@@ -3509,14 +3515,20 @@ async function waitForMusicScan() {
         "stream stopped when the call started, seen=" + JSON.stringify(seen),
       );
       present = Sevyn._presents[Sevyn._presents.length - 1];
+      // The full-window background is gone — the in-call self-view
+      // PiP (a 160x120 liveImage in the FaceTime layout) is a
+      // different element, asserted in the FaceTime UI check below,
+      // so this scopes to the background's surface size.
       assert.ok(
         !present.ops.some(
           (o) =>
             o.type === "liveImage" &&
             o.asset === "/sevyn-camera-frame" &&
-            o.cover === true,
+            o.cover === true &&
+            o.w === 1024 &&
+            o.h === 768,
         ),
-        "live image gone once on a call",
+        "live background gone once on a call",
       );
       renderer.unmount();
       Sevyn._reset();
@@ -3592,6 +3604,419 @@ async function waitForMusicScan() {
     renderer.unmount();
     Sevyn._reset();
   });
+
+  // --- Calls FaceTime UI (P5) -------------------------------------------
+  // The FaceTime layout on top of the preview background: favourites
+  // (most-called peers), recents (tap to redial), the voice/video
+  // call-button row, the legacy/MatrixRTC toggle, the full-window
+  // incoming view, and the in-call layout (remote view + self-view
+  // PiP + hang up). These checks load Calls WITHOUT the camera
+  // permission (the preview hook stays off, so no stream verbs
+  // fire) except the Allow check, which loads WITH it and no
+  // consent. The dial checks await a flush: startCallWith reads
+  // through cliJsonAsync, which resolves on a microtask.
+  function callsUiHandler({ calls, seen }) {
+    const comms = commsHandler(true, calls);
+    return (cmd) => {
+      seen.push(cmd);
+      return comms(cmd);
+    };
+  }
+
+  function loadCallsUiAs({ calls, permissions }) {
+    const seen = [];
+    loadAs(
+      {
+        id: "calls",
+        name: "Calls",
+        color: "#7c3aed",
+        glyph: "V",
+        permissions: permissions || ["cli.exec"],
+      },
+      commsBundle,
+      callsUiHandler({ calls: calls || [], seen }),
+    );
+    return { seen };
+  }
+
+  function endedCall(id, peer, video, direction) {
+    return {
+      callId: id,
+      roomId: "!general:test.local",
+      peer,
+      video,
+      direction,
+      state: "ended",
+      media: "none",
+    };
+  }
+
+  // Oldest first (the fixture reads chronologically): erin and dave
+  // have one call each, so the recency tiebreak keeps dave in the
+  // top 3 and leaves erin recents-only.
+  const FACETIME_CALLS = [
+    endedCall("c-erin", "@erin:test.local", true, "incoming"),
+    endedCall("c-dave", "@dave:test.local", false, "outgoing"),
+    endedCall("c-carol1", "@carol:test.local", true, "incoming"),
+    endedCall("c-carol2", "@carol:test.local", false, "outgoing"),
+    endedCall("c-bob1", "@bob:test.local", true, "outgoing"),
+    endedCall("c-bob2", "@bob:test.local", false, "incoming"),
+    endedCall("c-bob3", "@bob:test.local", true, "outgoing"),
+  ];
+
+  await checkAsync(
+    "calls facetime: idle screen — favourites, recents, call buttons, legacy/MatrixRTC toggle",
+    async () => {
+      loadCallsUiAs({ calls: FACETIME_CALLS });
+      const texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+      assert.ok(texts.includes("Calls"), "app title shown");
+      assert.ok(texts.includes("START A CALL"), "start section shown");
+      assert.ok(texts.includes("Video call"), "video call button shown");
+      assert.ok(texts.includes("Voice call"), "voice call button shown");
+      assert.ok(texts.includes("Legacy"), "legacy toggle shown");
+      assert.ok(texts.includes("MatrixRTC"), "MatrixRTC toggle shown");
+      assert.ok(texts.includes("FAVOURITES"), "favourites section shown");
+      assert.ok(
+        texts.some((t) => t.includes("Your most-called contacts")),
+        "favourites derivation stated honestly",
+      );
+      assert.ok(texts.includes("bob"), "most-called peer is a favourite");
+      assert.ok(texts.includes("3 calls"), "favourite call count shown");
+      assert.ok(texts.includes("carol"), "second favourite shown");
+      assert.ok(texts.includes("dave"), "third favourite shown");
+      assert.ok(texts.includes("RECENT CALLS"), "recents section shown");
+      assert.ok(texts.includes("erin"), "fourth peer is recents-only");
+      assert.ok(
+        texts.some((t) => t.includes("Video · outgoing · ended")),
+        "recent row shows kind + direction + state",
+      );
+      renderer.unmount();
+      Sevyn._reset();
+    },
+  );
+
+  await checkAsync(
+    "calls facetime: favourite Video button dials that peer on video",
+    async () => {
+      const { seen } = loadCallsUiAs({ calls: FACETIME_CALLS });
+      tapText("Video", 12);
+      await flush();
+      await flush();
+      assert.ok(
+        seen.some((c) => c === 'sevyn comms call "@bob:test.local" --video'),
+        "favourite video button calls the top favourite on video, seen=" +
+          JSON.stringify(seen),
+      );
+      renderer.unmount();
+      Sevyn._reset();
+    },
+  );
+
+  await checkAsync(
+    "calls facetime: recent row tap redials that peer with that call's kind",
+    async () => {
+      const { seen } = loadCallsUiAs({ calls: FACETIME_CALLS });
+      tapText("erin", 17);
+      await flush();
+      await flush();
+      assert.ok(
+        seen.some((c) => c === 'sevyn comms call "@erin:test.local" --video'),
+        "recent row redials on video, seen=" + JSON.stringify(seen),
+      );
+      renderer.unmount();
+      Sevyn._reset();
+    },
+  );
+
+  await checkAsync(
+    "calls facetime: incoming call takes over the window — accept/decline",
+    async () => {
+      const { seen } = loadCallsUiAs({
+        calls: [
+          {
+            callId: "sevyn-incoming1",
+            roomId: "!general:test.local",
+            peer: "@bob:test.local",
+            video: false,
+            direction: "incoming",
+            state: "incoming",
+            media: "none",
+          },
+        ],
+      });
+      const texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+      assert.ok(texts.includes("Calls"), "app label shown");
+      assert.ok(texts.includes("bob"), "caller shown");
+      assert.ok(
+        texts.some((t) => t.includes("Incoming voice call")),
+        "incoming call shown",
+      );
+      assert.ok(texts.includes("Answer"), "answer button shown");
+      assert.ok(texts.includes("Decline"), "decline button shown");
+      assert.ok(
+        !texts.includes("START A CALL"),
+        "idle screen replaced by the incoming view",
+      );
+      tapText("Answer", 15);
+      await flush();
+      await flush();
+      assert.ok(
+        seen.some((c) => c === 'sevyn comms answer "sevyn-incoming1"'),
+        "answer calls the daemon, seen=" + JSON.stringify(seen),
+      );
+      tapText("Decline", 15);
+      await flush();
+      await flush();
+      assert.ok(
+        seen.some((c) => c === 'sevyn comms hangup "sevyn-incoming1"'),
+        "decline hangs up, seen=" + JSON.stringify(seen),
+      );
+      renderer.unmount();
+      Sevyn._reset();
+    },
+  );
+
+  await checkAsync(
+    "calls facetime: in-call layout — remote view, self-view, hang up",
+    async () => {
+      const { seen } = loadCallsUiAs({
+        calls: [
+          {
+            callId: "sevyn-live1",
+            roomId: "!general:test.local",
+            peer: "@bob:test.local",
+            video: true,
+            direction: "outgoing",
+            state: "connected",
+            media: "connected",
+          },
+        ],
+      });
+      const present = Sevyn._presents[Sevyn._presents.length - 1];
+      const texts = textsOf(present);
+      assert.ok(texts.includes("bob"), "peer shown");
+      assert.ok(texts.includes("Video call"), "video call kind shown");
+      assert.ok(texts.includes("Media connected"), "media state shown");
+      assert.ok(texts.includes("You"), "self-view labelled");
+      assert.ok(texts.includes("Hang up"), "hang-up button shown");
+      assert.ok(
+        !texts.includes("START A CALL"),
+        "idle screen replaced by the in-call view",
+      );
+      assert.ok(
+        present.ops.some(
+          (o) =>
+            o.type === "liveVideoImage" &&
+            o.asset === "/sevyn-remote-video" &&
+            o.cover === true,
+        ),
+        "remote video is the full-window view, ops=" +
+          JSON.stringify(
+            present.ops.map((o) => o.type + ":" + (o.asset || o.text || "")),
+          ),
+      );
+      assert.ok(
+        present.ops.some(
+          (o) =>
+            o.type === "liveImage" &&
+            o.asset === "/sevyn-camera-frame" &&
+            o.cover === true &&
+            o.w === 160 &&
+            o.h === 120,
+        ),
+        "self-view is the live camera PiP",
+      );
+      tapText("Hang up", 15);
+      await flush();
+      await flush();
+      assert.ok(
+        seen.some((c) => c === 'sevyn comms hangup "sevyn-live1"'),
+        "hang up calls the daemon, seen=" + JSON.stringify(seen),
+      );
+      renderer.unmount();
+      Sevyn._reset();
+    },
+  );
+
+  await checkAsync(
+    "calls facetime: in-call before media connects — honest placeholder, no video ops",
+    async () => {
+      loadCallsUiAs({
+        calls: [
+          {
+            callId: "sevyn-live2",
+            roomId: "!general:test.local",
+            peer: "@bob:test.local",
+            video: true,
+            direction: "outgoing",
+            state: "connected",
+            media: "connecting",
+          },
+        ],
+      });
+      const present = Sevyn._presents[Sevyn._presents.length - 1];
+      const texts = textsOf(present);
+      assert.ok(texts.includes("Connecting media…"), "media state shown");
+      assert.ok(
+        texts.some((t) => t.includes("Remote video appears here when media connects")),
+        "placeholder says what it shows",
+      );
+      assert.ok(
+        !present.ops.some((o) => o.type === "liveVideoImage"),
+        "no remote video before media connects",
+      );
+      assert.ok(
+        !present.ops.some((o) => o.type === "liveImage"),
+        "no self-view before media connects",
+      );
+      renderer.unmount();
+      Sevyn._reset();
+    },
+  );
+
+  await checkAsync(
+    "calls facetime: voice call — no video tiles, peer + state only",
+    async () => {
+      loadCallsUiAs({
+        calls: [
+          {
+            callId: "sevyn-live3",
+            roomId: "!general:test.local",
+            peer: "@bob:test.local",
+            video: false,
+            direction: "incoming",
+            state: "connected",
+            media: "connected",
+          },
+        ],
+      });
+      const present = Sevyn._presents[Sevyn._presents.length - 1];
+      const texts = textsOf(present);
+      assert.ok(texts.includes("Voice call"), "voice call kind shown");
+      assert.ok(texts.includes("Media connected"), "media state shown");
+      assert.ok(
+        !present.ops.some((o) => o.type === "liveVideoImage" || o.type === "liveImage"),
+        "no video tiles on a voice call",
+      );
+      renderer.unmount();
+      Sevyn._reset();
+    },
+  );
+
+  // The Allow prompt: no consent + the camera permission. The
+  // loader's consent cell flips when the grant is written, so
+  // Allow starts the stream the same way the preview check does;
+  // the check ends by stopping the stream through a call starting,
+  // so no renew timer outlives it.
+  function loadCallsAllowAs() {
+    const seen = [];
+    const cell = { calls: [], consent: false };
+    const comms = commsHandler(true, []);
+    loadAs(
+      {
+        id: "calls",
+        name: "Calls",
+        color: "#7c3aed",
+        glyph: "V",
+        permissions: ["camera", "cli.exec", "browser"],
+      },
+      commsBundle,
+      (cmd) => {
+        if (cmd === "sevyn files list /data/camera")
+          return cell.consent ? "0\nf .consent\n" : "0\n";
+        if (cmd === "sevyn files write /data/camera/.consent granted") {
+          seen.push("grant");
+          cell.consent = true;
+          return "0\n";
+        }
+        if (cmd === "sevyn camera stream start") {
+          seen.push("start");
+          return '0\n{"ok":true,"streaming":true,"shm":"/sevyn-camd-frame","width":640,"height":360}';
+        }
+        if (cmd === "sevyn camera stream status") {
+          seen.push("status");
+          return '0\n{"ok":true,"streaming":true,"fps":30,"frame":7}';
+        }
+        if (cmd === "sevyn camera stream stop") {
+          seen.push("stop");
+          return '0\n{"ok":true,"streaming":false}';
+        }
+        if (cmd === "sevyn comms calls")
+          return "0\n" + JSON.stringify({ calls: cell.calls });
+        return comms(cmd);
+      },
+    );
+    return { seen, cell };
+  }
+
+  await checkAsync(
+    "calls facetime: Allow prompt shows without consent; Allow starts the preview, Not now dismisses it",
+    async () => {
+      let t = loadCallsAllowAs();
+      await waitForPreviewEffect();
+      let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+      assert.ok(
+        texts.includes("Allow Calls to use your camera?"),
+        "Allow prompt shown without consent",
+      );
+      assert.ok(texts.includes("Allow camera"), "allow button shown");
+      assert.ok(texts.includes("Not now"), "decline button shown");
+      assert.ok(!t.seen.includes("start"), "no stream before the grant");
+      tapText("Not now", 15);
+      texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+      assert.ok(
+        !texts.includes("Allow Calls to use your camera?"),
+        "Not now dismisses the prompt",
+      );
+      renderer.unmount();
+      Sevyn._reset();
+      // Fresh mount: Allow records the grant and the preview starts.
+      t = loadCallsAllowAs();
+      await waitForPreviewEffect();
+      tapText("Allow camera", 15);
+      assert.ok(
+        t.seen.includes("grant"),
+        "grant recorded, seen=" + JSON.stringify(t.seen),
+      );
+      await waitForPreviewEffect();
+      assert.ok(
+        t.seen.includes("start"),
+        "stream started after the grant, seen=" + JSON.stringify(t.seen),
+      );
+      let present = Sevyn._presents[Sevyn._presents.length - 1];
+      assert.ok(
+        present.ops.some(
+          (o) =>
+            o.type === "liveImage" &&
+            o.asset === "/sevyn-camera-frame" &&
+            o.cover === true,
+        ),
+        "live background appears after the grant",
+      );
+      texts = textsOf(present);
+      assert.ok(
+        !texts.includes("Allow Calls to use your camera?"),
+        "prompt gone after the grant",
+      );
+      t.cell.calls.push({
+        callId: "sevyn-allow1",
+        roomId: "!general:test.local",
+        peer: "@bob:test.local",
+        video: true,
+        direction: "incoming",
+        state: "connected",
+        media: "connected",
+      });
+      tapText("Refresh", 15);
+      await waitForPreviewEffect();
+      assert.ok(
+        t.seen.includes("stop"),
+        "stream stopped when the call started, seen=" + JSON.stringify(t.seen),
+      );
+      renderer.unmount();
+      Sevyn._reset();
+    },
+  );
 
   await checkAsync(
     "camera: preview frame, shutter saves a photo, gallery + viewer",
