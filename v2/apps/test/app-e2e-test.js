@@ -4079,9 +4079,6 @@ async function waitForMusicScan() {
         "fixture photo listed in gallery",
       );
       assert.ok(texts.includes(capturedName), "captured photo listed in gallery");
-      // The gallery name is typeStyle("body") — 13, not 15 (the
-      // track-row size the check used to tap here). Pre-existing:
-      // the pristine main file fails this same tap at 15.
       tapText(capturedName, 15);
       await flush();
       await flush();
