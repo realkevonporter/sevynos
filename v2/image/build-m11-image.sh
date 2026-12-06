@@ -380,6 +380,7 @@ g++ -O2 -std=c++17 -Wall -Wextra \
   "$ROOT/rn/host/wayland.cc" "$ROOT/rn/host/status.cc" \
   "$ROOT/rn/host/appclient.cc" \
   "$ROOT/rn/host/audiod-client.cc" \
+  "$ROOT/rn/host/comms-client.cc" \
   "$ROOT/rn/host/videod-client.cc" \
   "$ROOT/rn/host/yoga-bridge.cc" "$ROOT/rn/host/sevyn-rn-host.cc" \
   "$BUILD_TMP/xdg-shell-protocol.o" \
