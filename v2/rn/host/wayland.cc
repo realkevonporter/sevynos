@@ -264,31 +264,6 @@ void Wayland::setInputRegion(const std::vector<InputRect>& rects) {
     return;
   if (rects == lastInputRects_)
     return;
-  // TEMPORARY DIAGNOSTIC (m2 lost-press): log the input region the host
-  // sets, so we can tell whether Genesis's surface=(none) at the Files
-  // tile is a host region-derivation bug (region excludes the dock) or
-  // a Genesis focus bug (region includes it). MUST be reverted before
-  // merging. Rects are in surface pixels; the shell surface is
-  // width_ x height_ at (0,0), so surface pixels == output coords.
-  // The click target is the Files tile centre (136,743).
-  {
-    static int diagRegionChanges = 0;
-    if (++diagRegionChanges <= 50) {
-      std::string s;
-      bool coversFilesTile = false;
-      for (const auto& r : rects) {
-        s += " (" + std::to_string(r.x) + "," + std::to_string(r.y) + "," +
-             std::to_string(r.w) + "x" + std::to_string(r.h) + ")";
-        if (136 >= r.x && 136 < r.x + r.w && 743 >= r.y && 743 < r.y + r.h)
-          coversFilesTile = true;
-      }
-      logLine("WAYLAND DIAG input region #%d surface=%dx%d n=%zu coversFilesTile(136,743)=%s rects:%s",
-              diagRegionChanges, width_, height_, rects.size(),
-              coversFilesTile ? "YES" : "NO", s.c_str());
-    } else if (diagRegionChanges == 51) {
-      logLine("WAYLAND DIAG input region: further changes suppressed");
-    }
-  }
   applyInputRegion(rects);
   lastInputRects_ = rects;
 }
@@ -304,13 +279,8 @@ void Wayland::applyInputRegion(const std::vector<InputRect>& rects) {
     int y = std::max(0, r.y);
     int w = std::min(r.w, width_ - x);
     int h = std::min(r.h, height_ - y);
-    if (w <= 0 || h <= 0) {
-      // TEMPORARY DIAGNOSTIC (m2 lost-press): a region rect was dropped
-      // by the surface-bounds clamp. MUST be reverted before merging.
-      logLine("WAYLAND DIAG input region rect DROPPED by clamp: orig=(%d,%d,%dx%d) surface=%dx%d",
-              r.x, r.y, r.w, r.h, width_, height_);
+    if (w <= 0 || h <= 0)
       continue;
-    }
     wl_region_add(region, x, y, w, h);
   }
   wl_surface_set_input_region(surface_, region);

@@ -20,7 +20,7 @@
 //      default wallpaper's flat base #06080F (the auras do not
 //      reach the dock band). That glass,
 //      not the old #101014 bar, is the settled signal.
-//   3. The dock fits at 15 apps: the first tile is fully visible,
+//   3. The dock fits at 14 apps: the first tile is fully visible,
 //      the pill is floating and centred (no glass at the far edges
 //      of the bottom band), and there is no scroll chevron — the
 //      dock shrinks its tiles to fit instead of scrolling.
@@ -503,9 +503,9 @@ async function main() {
     return { tile, pillW, pillH, pillX, pillTop };
   };
   const dockBand = { x0: 0, y0: H - 128, x1: W, y1: H };
-  const g15 = dockGeom(15);
+  const g14 = dockGeom(14);
 
-  // 3. Dock fits at 15 apps: the first tile (Files, #3b82f6) is fully
+  // 3. Dock fits at 14 apps: the first tile (Files, #3b82f6) is fully
   // visible, the pill is floating and centred (no glass at the far
   // left/right of the bottom band), and there is no scroll chevron
   // (#1f2937) in the pill's padding strips. The chevron count is
@@ -514,38 +514,38 @@ async function main() {
   // wallpaper, which falls within tolerance 10 of the chevron colour
   // and reads ~915px across the full band — the shade, not a chevron.
   // Tile 0 sits at (pillX + 8, pillTop + 1 + 8); at 1280x800 that is
-  // x104..168, y711..775 (at 1024x768 it was x84..148, y677..743).
+  // x140..204, y711..775 (at 1024x768 it was x33..94, y682..743).
   const tile0 = {
-    x0: g15.pillX + 8,
-    y0: g15.pillTop + 1 + 8,
-    x1: g15.pillX + 8 + g15.tile,
-    y1: g15.pillTop + 1 + 8 + g15.tile,
+    x0: g14.pillX + 8,
+    y0: g14.pillTop + 1 + 8,
+    x1: g14.pillX + 8 + g14.tile,
+    y1: g14.pillTop + 1 + 8 + g14.tile,
   };
   const filesBlue = countColor(img, 59, 130, 246, 12, tile0);
   const glassLeft = countColor(img, 52, 54, 59, 10, {
     x0: 0,
     y0: dockBand.y0,
-    x1: Math.max(0, g15.pillX - 8),
+    x1: Math.max(0, g14.pillX - 8),
     y1: H,
   });
   const glassRight = countColor(img, 52, 54, 59, 10, {
-    x0: g15.pillX + g15.pillW + 8,
+    x0: g14.pillX + g14.pillW + 8,
     y0: dockBand.y0,
     x1: W,
     y1: H,
   });
   const chevron =
     countColor(img, 31, 41, 55, 10, {
-      x0: g15.pillX,
-      y0: g15.pillTop,
-      x1: g15.pillX + 8,
-      y1: g15.pillTop + g15.pillH,
+      x0: g14.pillX,
+      y0: g14.pillTop,
+      x1: g14.pillX + 8,
+      y1: g14.pillTop + g14.pillH,
     }) +
     countColor(img, 31, 41, 55, 10, {
-      x0: g15.pillX + g15.pillW - 8,
-      y0: g15.pillTop,
-      x1: g15.pillX + g15.pillW,
-      y1: g15.pillTop + g15.pillH,
+      x0: g14.pillX + g14.pillW - 8,
+      y0: g14.pillTop,
+      x1: g14.pillX + g14.pillW,
+      y1: g14.pillTop + g14.pillH,
     });
   check(
     "dock: first tile fully visible (Files blue)",
@@ -642,7 +642,7 @@ async function main() {
       return;
     }
     // Files tile centre, from the computed geometry (at 1280x800
-    // that is (136, 743); the old hardcoded (116, 709) was 1024x768).
+    // that is (172, 743); the old hardcoded (116, 709) was 1024x768).
     // click() re-sends the motion to the tile before every attempt.
     const confirmed = await click(
       Math.floor((tile0.x0 + tile0.x1) / 2),
