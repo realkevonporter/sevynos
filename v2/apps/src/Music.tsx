@@ -99,6 +99,7 @@ import { tokens } from "../../rn/renderer/tokens";
 import { runCli } from "./cli";
 import { getOpenFile, subscribeOpenFile } from "./open-file";
 import { symbolDarkPath, symbolPath } from "./icons";
+import { resolveAccent, selectionTint, typeStyle, useTheme } from "./theme";
 import { AudiodError, SevynAudio } from "../../rn/renderer/sevyn-audio";
 import type { AudiodStatus, AudiodTrack } from "../../rn/renderer/sevyn-audio";
 
@@ -126,33 +127,10 @@ const ARTIST_COL_WIDTH = 140;
 const ALBUM_COL_WIDTH = 140;
 const TIME_COL_WIDTH = 48;
 
-// Light-mode tokens (the app body is light-only today, per the
-// manifest — dark app bodies are unbuilt). Accent is the signal:
-// selection tint, progress fill, primary button, state label, the
-// sidebar's selected pill.
-const L = tokens.color.light;
-const SELECTION_ALPHA = tokens.files.selectionAlpha.light;
-// The mockup's selected sidebar pill reads stronger than the 12%
-// list selection — 15% over white.
-const SIDEBAR_SELECTED_ALPHA = 0.15;
-
-/** The user's accent as a translucent tint (selection, sidebar). */
-function tintOf(hex: string, alpha: number): string {
-  const m = /^#([0-9a-fA-F]{6})$/.exec(hex);
-  if (m === null) return hex;
-  const n = parseInt(m[1], 16);
-  return (
-    "rgba(" +
-    ((n >> 16) & 255) +
-    "," +
-    ((n >> 8) & 255) +
-    "," +
-    (n & 255) +
-    "," +
-    alpha +
-    ")"
-  );
-}
+// P2 facelift: the palette + the user's accent come from the theme
+// module (useTheme, below). Accent is the signal: selection tint,
+// progress fill, primary button, state label, the sidebar's
+// selected pill — the app's registry colour is not the accent.
 
 type Track = AudiodTrack;
 
@@ -384,7 +362,11 @@ function albumArt(key: string, size: number): React.ReactElement {
 }
 
 export function Music(): React.ReactElement {
-  const color = Sevyn.appColor;
+  const { mode, colors, accent, accentFill } = useTheme();
+  // Transport / sidebar glyphs: dark on light surfaces, white on
+  // dark ones (the existing symbolDarkPath pattern, mode-aware).
+  const glyph = (icon: string): string =>
+    mode === "light" ? symbolDarkPath(icon) : symbolPath(icon);
   const [library, setLibrary] = React.useState<LibraryResult>(EMPTY_LIBRARY);
   const [loading, setLoading] = React.useState<boolean>(true);
   const [status, setStatus] = React.useState<PlaybackStatus>(IDLE_STATUS);
@@ -408,8 +390,12 @@ export function Music(): React.ReactElement {
       : currentPath !== null && status.positionSec >= durationSec && durationSec > 0
         ? "Finished"
         : "Stopped";
-  const selectionTint = tintOf(color, SELECTION_ALPHA);
-  const sidebarSelectedTint = tintOf(color, SIDEBAR_SELECTED_ALPHA);
+  const rowSelectionTint = selectionTint(accent, mode, tokens.files.selectionAlpha[mode]);
+  const sidebarSelectedTint = selectionTint(
+    accent,
+    mode,
+    tokens.desktopIcons.selectionAlpha[mode],
+  );
 
   // Client-side search: album, artist, or song, case-insensitive.
   const q = query.trim().toLowerCase();
@@ -645,7 +631,7 @@ export function Music(): React.ReactElement {
       <Pressable
         onPress={onPress}
         style={{
-          backgroundColor: primary ? color : "#e5e7eb",
+          backgroundColor: primary ? accentFill : colors.hover,
           borderRadius: 6,
           height: 28,
           paddingLeft: 12,
@@ -657,8 +643,8 @@ export function Music(): React.ReactElement {
       >
         <Text
           style={{
-            color: primary ? "#ffffff" : "#111827",
-            fontSize: 15,
+            color: primary ? resolveAccent(accent, mode).onFill : colors.textPrimary,
+            ...typeStyle("title3"),
             fontWeight: "600",
           }}
         >
@@ -681,7 +667,7 @@ export function Music(): React.ReactElement {
           alignItems: "center",
         }}
       >
-        <Image source={symbolDarkPath(icon)} style={{ width: 20, height: 20 }} />
+        <Image source={glyph(icon)} style={{ width: 20, height: 20 }} />
       </Pressable>
     );
   }
@@ -705,18 +691,15 @@ export function Music(): React.ReactElement {
           paddingLeft: 12,
           paddingRight: 12,
           marginTop: 4,
-          backgroundColor: selected ? sidebarSelectedTint : L.hover,
+          backgroundColor: selected ? sidebarSelectedTint : colors.hover,
         }}
       >
-        <Image
-          source={symbolDarkPath(icon)}
-          style={{ width: 20, height: 20, marginRight: 8 }}
-        />
+        <Image source={glyph(icon)} style={{ width: 20, height: 20, marginRight: 8 }} />
         <Text
           style={{
-            fontSize: 15,
+            ...typeStyle("title3"),
             fontWeight: selected ? "600" : "normal",
-            color: selected ? color : L.textPrimary,
+            color: selected ? resolveAccent(accent, mode).text : colors.textPrimary,
           }}
         >
           {label}
@@ -730,13 +713,15 @@ export function Music(): React.ReactElement {
       <View
         style={{
           width: SIDEBAR_WIDTH,
-          backgroundColor: L.hover,
+          backgroundColor: colors.hover,
           paddingLeft: 12,
           paddingRight: 8,
           paddingTop: 12,
         }}
       >
-        <Text style={{ fontSize: 13, color: L.textSecondary, paddingLeft: 12 }}>
+        <Text
+          style={{ ...typeStyle("body"), color: colors.textSecondary, paddingLeft: 12 }}
+        >
           Library
         </Text>
         {sidebarItem("Recently Added", "clock", "recent")}
@@ -746,14 +731,16 @@ export function Music(): React.ReactElement {
         <View
           style={{
             height: 1,
-            backgroundColor: L.border,
+            backgroundColor: colors.border,
             marginLeft: 12,
             marginRight: 8,
             marginTop: 12,
             marginBottom: 12,
           }}
         />
-        <Text style={{ fontSize: 13, color: L.textSecondary, paddingLeft: 12 }}>
+        <Text
+          style={{ ...typeStyle("body"), color: colors.textSecondary, paddingLeft: 12 }}
+        >
           Playlists
         </Text>
         {sidebarItem("Favorites", "heart", "favorites")}
@@ -769,7 +756,7 @@ export function Music(): React.ReactElement {
         style={{
           flexDirection: "row",
           alignItems: "center",
-          backgroundColor: L.sunken,
+          backgroundColor: colors.sunken,
           borderRadius: 18,
           height: 36,
           paddingLeft: 12,
@@ -781,14 +768,14 @@ export function Music(): React.ReactElement {
         }}
       >
         <Image
-          source={symbolDarkPath("search")}
+          source={glyph("search")}
           style={{ width: 16, height: 16, marginRight: 8 }}
         />
         <TextInput
           value={query}
           onChangeText={setQuery}
           placeholder="Search albums, artists, or songs"
-          style={{ flex: 1, height: 36, fontSize: 14, color: L.textPrimary }}
+          style={{ flex: 1, height: 36, ...typeStyle("body"), color: colors.textPrimary }}
         />
       </View>
     );
@@ -806,7 +793,7 @@ export function Music(): React.ReactElement {
           height: ROW_HEIGHT,
           flexDirection: "row",
           alignItems: "center",
-          backgroundColor: isCurrent ? selectionTint : L.appBody,
+          backgroundColor: isCurrent ? selectionTint : colors.appBody,
           borderRadius: 6,
           paddingLeft: 8,
           paddingRight: 8,
@@ -816,21 +803,43 @@ export function Music(): React.ReactElement {
       >
         {albumArt(track.album + "\n" + track.artist, ART_SIZE)}
         <View style={{ flex: 1, marginLeft: 8, justifyContent: "center" }}>
-          <Text style={{ fontSize: 15, color: L.textPrimary }}>{track.title}</Text>
+          <Text style={{ ...typeStyle("title3"), color: colors.textPrimary }}>
+            {track.title}
+          </Text>
           {isCurrent ? (
-            <Text style={{ fontSize: 12, color, marginTop: 2 }}>{stateLabel}</Text>
+            <Text
+              style={{
+                ...typeStyle("callout"),
+                color: resolveAccent(accent, mode).text,
+                marginTop: 2,
+              }}
+            >
+              {stateLabel}
+            </Text>
           ) : null}
         </View>
-        <Text style={{ fontSize: 13, color: L.textSecondary, width: ARTIST_COL_WIDTH }}>
+        <Text
+          style={{
+            ...typeStyle("body"),
+            color: colors.textSecondary,
+            width: ARTIST_COL_WIDTH,
+          }}
+        >
           {track.artist}
         </Text>
-        <Text style={{ fontSize: 13, color: L.textSecondary, width: ALBUM_COL_WIDTH }}>
+        <Text
+          style={{
+            ...typeStyle("body"),
+            color: colors.textSecondary,
+            width: ALBUM_COL_WIDTH,
+          }}
+        >
           {track.album}
         </Text>
         <Text
           style={{
-            fontSize: 13,
-            color: L.textSecondary,
+            ...typeStyle("body"),
+            color: colors.textSecondary,
             width: TIME_COL_WIDTH,
             textAlign: "right",
           }}
@@ -856,23 +865,35 @@ export function Music(): React.ReactElement {
           <Text
             style={{
               flex: 1,
-              fontSize: 12,
-              color: L.textSecondary,
+              ...typeStyle("callout"),
+              color: colors.textSecondary,
               marginLeft: ART_SIZE + 8,
             }}
           >
             Title
           </Text>
-          <Text style={{ fontSize: 12, color: L.textSecondary, width: ARTIST_COL_WIDTH }}>
+          <Text
+            style={{
+              ...typeStyle("callout"),
+              color: colors.textSecondary,
+              width: ARTIST_COL_WIDTH,
+            }}
+          >
             Artist
           </Text>
-          <Text style={{ fontSize: 12, color: L.textSecondary, width: ALBUM_COL_WIDTH }}>
+          <Text
+            style={{
+              ...typeStyle("callout"),
+              color: colors.textSecondary,
+              width: ALBUM_COL_WIDTH,
+            }}
+          >
             Album
           </Text>
           <Text
             style={{
-              fontSize: 12,
-              color: L.textSecondary,
+              ...typeStyle("callout"),
+              color: colors.textSecondary,
               width: TIME_COL_WIDTH,
               textAlign: "right",
             }}
@@ -880,7 +901,7 @@ export function Music(): React.ReactElement {
             Time
           </Text>
         </View>
-        <View style={{ height: 1, backgroundColor: L.border }} />
+        <View style={{ height: 1, backgroundColor: colors.border }} />
       </View>
     );
   }
@@ -888,10 +909,16 @@ export function Music(): React.ReactElement {
   function noResults(): React.ReactElement {
     return (
       <View style={{ paddingLeft: GRID_PAD, paddingRight: GRID_PAD, paddingTop: 24 }}>
-        <Text style={{ fontSize: 18, fontWeight: "bold", color: L.textPrimary }}>
+        <Text
+          style={{
+            ...typeStyle("title2"),
+            fontWeight: "bold",
+            color: colors.textPrimary,
+          }}
+        >
           No results
         </Text>
-        <Text style={{ fontSize: 14, color: L.textSecondary, marginTop: 8 }}>
+        <Text style={{ ...typeStyle("body"), color: colors.textSecondary, marginTop: 8 }}>
           {'No results for "' + query + '".'}
         </Text>
       </View>
@@ -933,9 +960,9 @@ export function Music(): React.ReactElement {
                   {albumArt(album.key, tileSize)}
                   <Text
                     style={{
-                      fontSize: 15,
+                      ...typeStyle("title3"),
                       fontWeight: "bold",
-                      color: L.textPrimary,
+                      color: colors.textPrimary,
                       textAlign: "center",
                       marginTop: 8,
                     }}
@@ -944,8 +971,8 @@ export function Music(): React.ReactElement {
                   </Text>
                   <Text
                     style={{
-                      fontSize: 13,
-                      color: L.textSecondary,
+                      ...typeStyle("body"),
+                      color: colors.textSecondary,
                       textAlign: "center",
                       marginTop: 2,
                     }}
@@ -975,12 +1002,14 @@ export function Music(): React.ReactElement {
             paddingBottom: 4,
           }}
         >
-          <Text style={{ fontSize: 13, color: L.textSecondary }}>
+          <Text style={{ ...typeStyle("body"), color: colors.textSecondary }}>
             {String(filteredTracks.length) +
               (filteredTracks.length === 1 ? " track" : " tracks")}
           </Text>
           {library.source === "files" ? (
-            <Text style={{ fontSize: 13, color: L.textSecondary, marginLeft: 8 }}>
+            <Text
+              style={{ ...typeStyle("body"), color: colors.textSecondary, marginLeft: 8 }}
+            >
               · durations unknown — audio service unreachable
             </Text>
           ) : null}
@@ -1002,9 +1031,9 @@ export function Music(): React.ReactElement {
           <View key={group.key}>
             <Text
               style={{
-                fontSize: 13,
+                ...typeStyle("title3"),
                 fontWeight: "bold",
-                color: "#374151",
+                color: colors.textPrimary,
                 paddingLeft: 16,
                 paddingRight: 16,
                 paddingTop: 8,
@@ -1023,10 +1052,18 @@ export function Music(): React.ReactElement {
   function playlistEmpty(title: string, body: string): React.ReactElement {
     return (
       <View style={{ paddingLeft: GRID_PAD, paddingRight: GRID_PAD, paddingTop: 24 }}>
-        <Text style={{ fontSize: 18, fontWeight: "bold", color: L.textPrimary }}>
+        <Text
+          style={{
+            ...typeStyle("title2"),
+            fontWeight: "bold",
+            color: colors.textPrimary,
+          }}
+        >
           {title}
         </Text>
-        <Text style={{ fontSize: 14, color: L.textSecondary, marginTop: 8 }}>{body}</Text>
+        <Text style={{ ...typeStyle("body"), color: colors.textSecondary, marginTop: 8 }}>
+          {body}
+        </Text>
       </View>
     );
   }
@@ -1068,8 +1105,8 @@ export function Music(): React.ReactElement {
     const progress = durationSec > 0 ? status.positionSec : 0;
     const remainder = Math.max(durationSec - status.positionSec, 0);
     return (
-      <View style={{ backgroundColor: L.surface }}>
-        <View style={{ height: 1, backgroundColor: L.border }} />
+      <View style={{ backgroundColor: colors.surface }}>
+        <View style={{ height: 1, backgroundColor: colors.border }} />
         <View
           style={{
             height: 56,
@@ -1088,22 +1125,31 @@ export function Music(): React.ReactElement {
                   width: NOW_PLAYING_ART,
                   height: NOW_PLAYING_ART,
                   borderRadius: 8,
-                  backgroundColor: "#e5e7eb",
+                  backgroundColor: colors.hover,
                   justifyContent: "center",
                   alignItems: "center",
                 }}
               >
-                <Image
-                  source={symbolDarkPath("note")}
-                  style={{ width: 24, height: 24 }}
-                />
+                <Image source={glyph("note")} style={{ width: 24, height: 24 }} />
               </View>
             )}
             <View style={{ flex: 1, marginLeft: 12, justifyContent: "center" }}>
-              <Text style={{ fontSize: 15, fontWeight: "bold", color: L.textPrimary }}>
+              <Text
+                style={{
+                  ...typeStyle("title3"),
+                  fontWeight: "bold",
+                  color: colors.textPrimary,
+                }}
+              >
                 {current !== null ? current.title : "Nothing playing"}
               </Text>
-              <Text style={{ fontSize: 12, color: L.textSecondary, marginTop: 2 }}>
+              <Text
+                style={{
+                  ...typeStyle("callout"),
+                  color: colors.textSecondary,
+                  marginTop: 2,
+                }}
+              >
                 {current !== null
                   ? current.artist + " · " + positionText + " · " + stateLabel
                   : "Tap a track to play it."}
@@ -1126,7 +1172,7 @@ export function Music(): React.ReactElement {
                   width: 40,
                   height: 40,
                   borderRadius: 20,
-                  backgroundColor: color,
+                  backgroundColor: accentFill,
                   justifyContent: "center",
                   alignItems: "center",
                 }}
@@ -1153,7 +1199,7 @@ export function Music(): React.ReactElement {
               })}
             </View>
             <Image
-              source={symbolDarkPath("volume")}
+              source={glyph("volume")}
               style={{ width: 20, height: 16, marginRight: 8 }}
             />
             <View style={{ marginRight: 8 }}>
@@ -1163,8 +1209,8 @@ export function Music(): React.ReactElement {
             </View>
             <Text
               style={{
-                fontSize: 15,
-                color: L.textPrimary,
+                ...typeStyle("title3"),
+                color: colors.textPrimary,
                 marginRight: 8,
               }}
             >
@@ -1175,7 +1221,7 @@ export function Music(): React.ReactElement {
                 void changeVolume(VOLUME_STEP);
               })}
             </View>
-            <Image source={symbolDarkPath("airplay")} style={{ width: 20, height: 20 }} />
+            <Image source={glyph("airplay")} style={{ width: 20, height: 20 }} />
           </View>
         </View>
         <View
@@ -1188,24 +1234,26 @@ export function Music(): React.ReactElement {
             paddingBottom: 8,
           }}
         >
-          <Text style={{ fontSize: 12, color: L.textSecondary }}>
+          <Text style={{ ...typeStyle("callout"), color: colors.textSecondary }}>
             {formatTime(status.positionSec)}
           </Text>
           <View
             style={{
               flex: 1,
               height: 4,
-              backgroundColor: L.border,
+              backgroundColor: colors.border,
               borderRadius: 2,
               flexDirection: "row",
               marginLeft: 8,
               marginRight: 8,
             }}
           >
-            <View style={{ flex: progress, backgroundColor: color, borderRadius: 2 }} />
+            <View
+              style={{ flex: progress, backgroundColor: accentFill, borderRadius: 2 }}
+            />
             <View style={{ flex: remainder }} />
           </View>
-          <Text style={{ fontSize: 12, color: L.textSecondary }}>
+          <Text style={{ ...typeStyle("callout"), color: colors.textSecondary }}>
             {durationSec > 0 ? formatTime(durationSec) : "–:––"}
           </Text>
         </View>
@@ -1214,7 +1262,7 @@ export function Music(): React.ReactElement {
   }
 
   return (
-    <View style={{ flex: 1, backgroundColor: L.appBody }}>
+    <View style={{ flex: 1, backgroundColor: colors.appBody }}>
       <View style={{ flex: 1, flexDirection: "row" }}>
         {sidebar()}
         <View style={{ flex: 1 }}>
@@ -1222,8 +1270,8 @@ export function Music(): React.ReactElement {
           {library.error !== "" ? (
             <Text
               style={{
-                fontSize: 14,
-                color: tokens.color.danger.light,
+                ...typeStyle("body"),
+                color: tokens.color.danger[mode],
                 paddingLeft: 16,
                 paddingRight: 16,
                 paddingTop: 8,
@@ -1234,16 +1282,34 @@ export function Music(): React.ReactElement {
           ) : null}
           {loading ? (
             <View style={{ paddingLeft: 16, paddingRight: 16, paddingTop: 24 }}>
-              <Text style={{ fontSize: 18, fontWeight: "bold", color: L.textPrimary }}>
+              <Text
+                style={{
+                  ...typeStyle("title2"),
+                  fontWeight: "bold",
+                  color: colors.textPrimary,
+                }}
+              >
                 Loading your music…
               </Text>
             </View>
           ) : tracks.length === 0 ? (
             <View style={{ paddingLeft: 16, paddingRight: 16, paddingTop: 24 }}>
-              <Text style={{ fontSize: 18, fontWeight: "bold", color: L.textPrimary }}>
+              <Text
+                style={{
+                  ...typeStyle("title2"),
+                  fontWeight: "bold",
+                  color: colors.textPrimary,
+                }}
+              >
                 No music yet
               </Text>
-              <Text style={{ fontSize: 14, color: L.textSecondary, marginTop: 8 }}>
+              <Text
+                style={{
+                  ...typeStyle("body"),
+                  color: colors.textSecondary,
+                  marginTop: 8,
+                }}
+              >
                 Audio files you add to this device will appear here.
               </Text>
               <View style={{ flexDirection: "row", marginTop: 20 }}>
@@ -1264,8 +1330,8 @@ export function Music(): React.ReactElement {
       {error !== "" ? (
         <Text
           style={{
-            fontSize: 13,
-            color: tokens.color.danger.textLight,
+            ...typeStyle("body"),
+            color: tokens.color.danger[mode === "light" ? "textLight" : "textDark"],
             paddingLeft: 16,
             paddingRight: 16,
             paddingTop: 8,

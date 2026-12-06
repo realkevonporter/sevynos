@@ -14,6 +14,7 @@
 
 import { runCli, parseField } from "./cli";
 import { tokens } from "../../rn/renderer/tokens";
+import { resolveAccent, selectionTint } from "./theme";
 
 export type BrowserMode = "light" | "dark";
 
@@ -51,7 +52,7 @@ export const lightPalette: BrowserPalette = {
   textPrimary: c.light.textPrimary,
   textSecondary: c.light.textSecondary,
   textMuted: c.light.textMuted,
-  statusText: "#374151",
+  statusText: c.light.textSecondary,
   accentText: tokens.accent.accents.violet.light,
   editBg: "#5B5BD61F",
   danger: c.danger.light,
@@ -83,6 +84,19 @@ export function readBrowserMode(): BrowserMode {
   return parseField(out, "mode") === "light" ? "light" : "dark";
 }
 
-export function paletteFor(mode: BrowserMode): BrowserPalette {
-  return mode === "light" ? lightPalette : darkPalette;
+/**
+ * The palette for the mode + the user's accent (violet default).
+ * The accent is signal only here (Edit pill, Privacy Report marks);
+ * the chrome itself is the neutral pair.
+ */
+export function paletteFor(
+  mode: BrowserMode,
+  accentName: string | null = "violet",
+): BrowserPalette {
+  const base = mode === "light" ? lightPalette : darkPalette;
+  return {
+    ...base,
+    accentText: resolveAccent(accentName, mode).fill,
+    editBg: selectionTint(accentName, mode, mode === "light" ? 0.12 : 0.2),
+  };
 }

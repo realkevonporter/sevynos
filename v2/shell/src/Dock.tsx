@@ -39,6 +39,8 @@ import {
   getSurfaceSizeSnapshot,
 } from "../../rn/renderer/sevyn-renderer";
 import { dockInsertionIndex, useReorderDrag } from "../../rn/renderer/icon-drag";
+import { tokens } from "../../rn/renderer/tokens";
+import { appIconSizeFor } from "./theme";
 
 export interface DockProps {
   apps: ShellApp[];
@@ -67,26 +69,30 @@ export const DOCK_BOTTOM_MARGIN = 8;
 export const DOCK_SIDE_MARGIN = 24;
 export const DOCK_DOT = 6;
 export const DOCK_DOT_GAP = 4;
-export const DOCK_RADIUS = 24;
+export const DOCK_RADIUS = tokens.radii.dock;
 
-// Glass: the pill's #ffffff1f fill composites over the desktop —
-// but the edge ring is a slightly larger View BEHIND the pill, so
-// its #ffffff14 fill paints under the pill too and tints the
-// interior a second time. The desktop under the dock is the default
-// wallpaper's flat base #06080F (6,8,15) — the auras, horizon, and
-// grain do not reach the dock band — so the interior reads
-// (52,54,59): ring 8% over #06080F is (25,27,33), then fill 12%
-// over that is (52,54,59). The ring edge alone reads (25,27,33);
-// the top highlight white at 25% over the interior reads
-// (102,104,108); the bottom shade black at 20% reads (41,43,47).
-// (Composites computed from the #0b0b0f-era measured values
-// (57,57,59) / (30,30,33) / (106,106,108) / (45,45,47) with the
-// same floor-truncating blend; the m-checks assert the (52,54,59)
-// interior.)
-export const DOCK_GLASS = "#ffffff1f";
-export const DOCK_GLASS_EDGE = "#ffffff14";
-export const DOCK_GLASS_HIGHLIGHT = "#ffffff40";
-export const DOCK_GLASS_SHADE = "#00000033";
+// Glass (P2: the token values, dark glass — the dock keeps its
+// dark glass in v1, like the shell's mode comment in Shell.tsx:
+// a light-mode dock glass is a follow-up, not this pass. The
+// values below are tokens.topbar.glass.dark, so the dock and the
+// top bar share one glass definition). The pill's #ffffff1f fill
+// composites over the desktop — but the edge ring is a slightly
+// larger View BEHIND the pill, so its #ffffff14 fill paints under
+// the pill too and tints the interior a second time. The desktop
+// under the dock is the default wallpaper's flat base #06080F
+// (6,8,15) — the auras, horizon, and grain do not reach the dock
+// band — so the interior reads (52,54,59): ring 8% over #06080F
+// is (25,27,33), then fill 12% over that is (52,54,59). The ring
+// edge alone reads (25,27,33); the top highlight white at 25%
+// over the interior reads (102,104,108); the bottom shade black
+// at 20% reads (41,43,47). (Composites computed from the
+// #0b0b0f-era measured values (57,57,59) / (30,30,33) /
+// (106,106,108) / (45,45,47) with the same floor-truncating
+// blend; the m-checks assert the (52,54,59) interior.)
+export const DOCK_GLASS = tokens.topbar.glass.fill.dark;
+export const DOCK_GLASS_EDGE = tokens.topbar.glass.edge.dark;
+export const DOCK_GLASS_HIGHLIGHT = tokens.topbar.glass.highlight.dark;
+export const DOCK_GLASS_SHADE = tokens.topbar.glass.shade.dark;
 
 export function iconPath(appId: string): string {
   return "/usr/share/sevyn/shell/icons/" + appId + ".png";
@@ -183,9 +189,14 @@ export function Dock(props: DockProps): React.ReactElement {
       : props.apps;
 
   // One tile's face (monogram + real icon), shared by the tile in
-  // the row and the floating tile mid-drag.
+  // the row and the floating tile mid-drag. The corner radius is
+  // the desktop-icon bucket's radius (theme.appIconSizeFor), so a
+  // 64px tile rounds like a large desktop icon (10), a 40px tile
+  // like a small one (6). The accent never colours the tile: the
+  // tile is the app's own flat colour (the fallback) under its
+  // real icon PNG.
   function tileFace(app: ShellApp, ts: number): React.ReactElement {
-    const radius = Math.max(8, Math.round(ts * 0.225));
+    const radius = appIconSizeFor(ts).iconRadius;
     return (
       <View
         style={{

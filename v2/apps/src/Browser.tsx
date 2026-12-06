@@ -89,7 +89,8 @@ import type {
   WebViewHandle,
   WebViewNavigationState,
 } from "../../rn/renderer/webview";
-import { paletteFor, readBrowserMode } from "./browser-palette";
+import { paletteFor } from "./browser-palette";
+import { typeStyle, useTheme } from "./theme";
 import { StartPage } from "./start-page";
 
 type Tab = { id: string; title: string; url: string };
@@ -177,10 +178,10 @@ export function Browser(): React.ReactElement {
   const [embedded, setEmbedded] = React.useState<string | null>(null);
   // The WebView's source: go() sets it, the component opens it.
   const [source, setSource] = React.useState<{ uri: string } | null>(null);
-  // Safari chrome palette for the system mode (read once on mount;
-  // a mode change in Settings applies on the next launch).
-  const [mode] = React.useState(readBrowserMode);
-  const palette = paletteFor(mode);
+  // Safari chrome palette for the system mode + accent (read once
+  // on mount; a mode change in Settings applies on the next launch).
+  const { mode, accent } = useTheme();
+  const palette = paletteFor(mode, accent);
   const [canGoBack, setCanGoBack] = React.useState(false);
   const [canGoForward, setCanGoForward] = React.useState(false);
   const [copied, setCopied] = React.useState(false);
@@ -477,7 +478,7 @@ export function Browser(): React.ReactElement {
           >
             <Text
               style={{
-                fontSize: 13,
+                ...typeStyle("body"),
                 color:
                   t.id === (active && active.id)
                     ? palette.textPrimary
@@ -501,7 +502,7 @@ export function Browser(): React.ReactElement {
                   vanish on this light chrome. */}
               <Text
                 style={{
-                  fontSize: 14,
+                  ...typeStyle("body"),
                   color: palette.textSecondary,
                   textAlign: "center",
                 }}
@@ -539,7 +540,7 @@ export function Browser(): React.ReactElement {
         >
           <Text
             style={{
-              fontSize: 20,
+              ...typeStyle("title1"),
               color: backEnabled ? palette.textPrimary : palette.textMuted,
               textAlign: "center",
             }}
@@ -560,7 +561,7 @@ export function Browser(): React.ReactElement {
         >
           <Text
             style={{
-              fontSize: 20,
+              ...typeStyle("title1"),
               color: forwardEnabled ? palette.textPrimary : palette.textMuted,
               textAlign: "center",
             }}
@@ -588,7 +589,7 @@ export function Browser(): React.ReactElement {
               height: 30,
               backgroundColor: palette.field,
               borderRadius: 8,
-              fontSize: 14,
+              ...typeStyle("body"),
               color: palette.textPrimary,
               paddingLeft: 12,
             }}
@@ -606,7 +607,7 @@ export function Browser(): React.ReactElement {
         >
           <Text
             style={{
-              fontSize: 16,
+              ...typeStyle("title2"),
               color: shareEnabled ? palette.textSecondary : palette.textMuted,
               textAlign: "center",
             }}
@@ -628,7 +629,7 @@ export function Browser(): React.ReactElement {
         >
           <Text
             style={{
-              fontSize: 20,
+              ...typeStyle("title1"),
               color: palette.textSecondary,
               textAlign: "center",
             }}
@@ -645,7 +646,7 @@ export function Browser(): React.ReactElement {
           paddingLeft: 12,
         }}
       >
-        <Text style={{ fontSize: 13, color: palette.statusText }}>
+        <Text style={{ ...typeStyle("body"), color: palette.statusText }}>
           {active ? active.url : "No tab open yet."}
           {version ? "  ·  " + version : ""}
           {gpu ? "  ·  gpu: " + gpu : ""}
@@ -665,7 +666,7 @@ export function Browser(): React.ReactElement {
               // into the freed space and re-embeds at the new rect.
               <Text
                 style={{
-                  fontSize: 15,
+                  ...typeStyle("body"),
                   color: palette.textPrimary,
                   paddingLeft: 16,
                   paddingRight: 16,
@@ -686,7 +687,7 @@ export function Browser(): React.ReactElement {
             {error ? (
               <Text
                 style={{
-                  fontSize: 14,
+                  ...typeStyle("body"),
                   color: palette.danger,
                   marginTop: 8,
                   paddingLeft: 16,

@@ -1800,6 +1800,14 @@ check("status push re-renders the tray", () => {
     }
     assert.ok(texts.includes("More Info…"), "More Info button present");
     assert.ok(texts.includes("Done"), "Done button present");
+    // P2 dark-mode proof: the dialog panel follows the shell's
+    // mode — dark surface while the mode is dark.
+    assert.ok(
+      lastPresent().ops.some(
+        (o) => o.type === "rect" && o.w === 360 && o.color === "#1F2937",
+      ),
+      "About panel uses the dark surface in dark mode",
+    );
     tap(pressableAtText(lastPresent().ops, "Done"));
     assert.ok(
       !lastPresent().ops.some((o) => o.type === "text" && o.text === "GF65 Thin 10UE"),
@@ -1918,7 +1926,11 @@ check("status push re-renders the tray", () => {
   // check above); placement is proven in QEMU (m9-check).
   await checkAsync("AI button present, 56px, with AI monogram", () => {
     const last = lastPresent();
-    assert.ok(aiButtonRect(last.ops), "AI button rect present");
+    const btn = aiButtonRect(last.ops);
+    assert.ok(btn, "AI button rect present");
+    // P2: the disc is the resolved accent fill for the mode
+    // (violet dark here), not a hardcoded violet.
+    assert.equal(btn.color, "#8B8BFF", "AI button uses the accent fill");
     const texts = last.ops.filter((o) => o.type === "text").map((o) => o.text);
     assert.ok(texts.includes("AI"), "AI monogram present");
   });
@@ -2094,6 +2106,14 @@ check("status push re-renders the tray", () => {
     assert.ok(
       texts.some((t) => t === "43%"),
       "volume % shows status volume",
+    );
+    // P2: the volume fill is the resolved accent hex for the mode
+    // (violet dark here) — never the accent name ("violet"), which
+    // the host painter cannot parse. The 4px height pins the
+    // track fill rather than the 56px AI button (same fill).
+    assert.ok(
+      after.ops.some((o) => o.type === "rect" && o.color === "#8B8BFF" && o.h === 4),
+      "volume fill is the resolved accent fill",
     );
   });
 

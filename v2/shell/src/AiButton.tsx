@@ -6,17 +6,29 @@
 // always reachable from any desktop state. It hides while the sidebar
 // is open — the sidebar has its own close button.
 //
-// Visual: a violet disc with a white "AI" monogram (the dock tiles
-// use text monograms too, so no new icon asset is needed).
+// Visual: a disc in the user's accent (the manifest's accent
+// appliesTo lists the AI button) with the onFill "AI" monogram (the
+// dock tiles use text monograms too, so no new icon asset is
+// needed). The fill + label come from theme.resolveAccent, so the
+// disc follows the accent and the mode.
 
 import * as React from "react";
 import { Text, Pressable } from "./host";
+import { resolveAccent, type ThemeMode } from "./theme";
+
+export interface AiButtonProps {
+  mode: ThemeMode;
+  /** The user's accent name — the disc takes its fill. */
+  accent: string;
+  onPress(): void;
+}
 
 // 56px: distinct from the dock tiles (61px at 1024px, see
 // shell-e2e-test.js — the tile filter excludes this size).
 export const AI_BUTTON_SIZE = 56;
 
-export function AiButton(props: { onPress(): void }): React.ReactElement {
+export function AiButton(props: AiButtonProps): React.ReactElement {
+  const accent = resolveAccent(props.accent, props.mode);
   return (
     <Pressable
       testID="ai-button"
@@ -28,7 +40,7 @@ export function AiButton(props: { onPress(): void }): React.ReactElement {
         width: AI_BUTTON_SIZE,
         height: AI_BUTTON_SIZE,
         borderRadius: AI_BUTTON_SIZE / 2,
-        backgroundColor: "#5B5BD6",
+        backgroundColor: accent.fill,
         justifyContent: "center",
         alignItems: "center",
       }}
@@ -37,7 +49,7 @@ export function AiButton(props: { onPress(): void }): React.ReactElement {
         style={{
           fontSize: 20,
           fontWeight: "bold",
-          color: "#ffffff",
+          color: accent.onFill,
           textAlign: "center",
         }}
       >

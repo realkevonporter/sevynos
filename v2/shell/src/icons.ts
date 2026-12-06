@@ -30,6 +30,86 @@ export function traySymbolPath(name: string, mode: "dark" | "light"): string {
   return symbolPath(name);
 }
 
+// 96x96 variant for the fallback screen tile (App.tsx).
+export function appIconHeroPath(appId: string): string {
+  return ICON_DIR + "/hero/" + appId + ".png";
+}
+
+// 72x72 variant for the EmptyState tile (App.tsx).
+export function appIconLargePath(appId: string): string {
+  return ICON_DIR + "/large/" + appId + ".png";
+}
+
+// 40x40 variant for the Store list row (App.tsx).
+export function appIconSmallPath(appId: string): string {
+  return ICON_DIR + "/small/" + appId + ".png";
+}
+
+// 20x20 glyph-only variant for window title bars.
+export function appIconTitlePath(appId: string): string {
+  return ICON_DIR + "/title/" + appId + ".png";
+}
+
+// Real app icons (P2 facelift foundation).
+//
+// The 14 stock apps each have a staged direction-C icon: a flat
+// glyph drawn on the app's flat colour, with rounded corners baked
+// into the PNG (v2/shell/icons/build_icons.py, g_* glyphs +
+// appicon()). One 80x80 master plus the hero (96), large (72),
+// small (40), and title (20) variants, staged by
+// v2/image/build-genesis-image.sh under /usr/share/sevyn/shell/
+// icons/ — the image build FAILS if any of the 14 is missing, so a
+// broken asset can never silently fall back to the monogram. The
+// host painter scales the one master to every display size
+// (36/48/64 desktop sizes, 40–64 dock tiles), so no per-size
+// artwork exists. App icons follow the same flat language as the
+// Yaru file/folder icons below; per the manifest the accent NEVER
+// colours app icons — each icon keeps its own flat colour in both
+// modes (the PNGs are mode-independent).
+//
+// The registry's colour + glyph survive as the fallback: a missing
+// staged file draws nothing and the monogram tile shows through
+// (the Dock's contract — third-party apps keep working with no
+// icon).
+
+export const APP_ICON_IDS: readonly string[] = [
+  "files",
+  "terminal",
+  "browser",
+  "settings",
+  "music",
+  "photos",
+  "calendar",
+  "notes",
+  "calculator",
+  "camera",
+  "messages",
+  "calls",
+  "store",
+  "installer",
+];
+
+/** Whether a stock direction-C icon is staged for this app id. */
+export function isStockAppIcon(appId: string): boolean {
+  return APP_ICON_IDS.includes(appId);
+}
+
+export type AppIconVariant = "hero" | "large" | "small" | "title";
+
+/** The staged path for an app icon variant (see the helpers above). */
+export function appIconVariantPath(appId: string, variant: AppIconVariant): string {
+  switch (variant) {
+    case "hero":
+      return appIconHeroPath(appId);
+    case "large":
+      return appIconLargePath(appId);
+    case "small":
+      return appIconSmallPath(appId);
+    case "title":
+      return appIconTitlePath(appId);
+  }
+}
+
 // File/folder icons (Yaru style, accent-coloured).
 //
 // Drawn by v2/shell/icons/build_icons.py (section "file/folder

@@ -36,6 +36,8 @@
 import * as React from "react";
 import { View, Text, Pressable, ScrollView, TextInput } from "./host";
 import { runCli, runCliAsync } from "./cli";
+import { resolveAccent, tokens, typeStyle, useTheme } from "./theme";
+import type { ModeColors } from "./theme";
 import { WebView, type WebViewNavigationState } from "../../rn/renderer/webview";
 import { SevynIdFlow, type SevynIdFlowState } from "../../shell/src/sevyn-id-flow";
 
@@ -131,88 +133,132 @@ function readRcs(): { staged: boolean; state: string; detail: string } | null {
   );
 }
 
-const S = {
-  page: { flex: 1, backgroundColor: "#f9fafb", padding: 20 } as const,
-  title: { fontSize: 26, fontWeight: "700", color: "#111827", marginBottom: 4 } as const,
-  sub: { fontSize: 14, color: "#6b7280", marginBottom: 16 } as const,
-  section: {
-    fontSize: 13,
-    fontWeight: "700",
-    color: "#374151",
-    marginTop: 18,
-    marginBottom: 8,
-  } as const,
-  card: {
-    backgroundColor: "#ffffff",
-    borderRadius: 12,
-    padding: 14,
-    marginBottom: 10,
-  } as const,
-  row: { flexDirection: "row", alignItems: "center" } as const,
-  name: { fontSize: 16, fontWeight: "600", color: "#111827" } as const,
-  body: { fontSize: 14, color: "#374151", marginTop: 2 } as const,
-  meta: { fontSize: 12, color: "#9ca3af", marginTop: 2 } as const,
-  input: {
-    backgroundColor: "#ffffff",
-    borderRadius: 10,
-    padding: 12,
-    fontSize: 15,
-    color: "#111827",
-    marginBottom: 10,
-  } as const,
-  button: {
-    backgroundColor: "#22c55e",
-    borderRadius: 10,
-    padding: 12,
-    alignItems: "center",
-    marginTop: 4,
-  } as const,
-  buttonText: { color: "#ffffff", fontSize: 15, fontWeight: "600" } as const,
-  ghost: {
-    backgroundColor: "#e5e7eb",
-    borderRadius: 10,
-    padding: 10,
-    alignItems: "center",
-    marginTop: 8,
-  } as const,
-  ghostText: { color: "#111827", fontSize: 14, fontWeight: "600" } as const,
-  danger: { backgroundColor: "#dc2626" } as const,
-  toggleRow: { flexDirection: "row", marginBottom: 10 } as const,
-  toggle: {
-    flex: 1,
-    borderRadius: 10,
-    padding: 12,
-    alignItems: "center",
-  } as const,
-  toggleOn: { backgroundColor: "#22c55e" } as const,
-  toggleOff: { backgroundColor: "#e5e7eb" } as const,
-  error: { fontSize: 14, color: "#dc2626", marginTop: 8 } as const,
-  note: { fontSize: 13, color: "#6b7280", marginTop: 12 } as const,
-  bubbleMe: {
-    backgroundColor: "#22c55e",
-    borderRadius: 12,
-    padding: 10,
-    marginBottom: 8,
-    alignSelf: "flex-end",
-    maxWidth: "85%",
-  } as const,
-  bubbleThem: {
-    backgroundColor: "#ffffff",
-    borderRadius: 12,
-    padding: 10,
-    marginBottom: 8,
-    alignSelf: "flex-start",
-    maxWidth: "85%",
-  } as const,
-  bubbleTextMe: { color: "#ffffff", fontSize: 15 } as const,
-  bubbleTextThem: { color: "#111827", fontSize: 15 } as const,
-  sender: { fontSize: 12, color: "#6b7280", marginBottom: 2 } as const,
-};
+/** The style table for the three components below, built from
+ * the theme: bodies from the palette, primary buttons + own-message
+ * bubbles from the user's accent fill (with its onFill label).
+ * The login flow, toggles and call layout are untouched. */
+function commsStyles(
+  colors: ModeColors,
+  accentFill: string,
+  accentOnFill: string,
+  danger: string,
+) {
+  return {
+    page: { flex: 1, backgroundColor: colors.appBody, padding: 20 },
+    title: {
+      ...typeStyle("largeTitle"),
+      fontWeight: "700",
+      color: colors.textPrimary,
+      marginBottom: 4,
+    },
+    sub: { ...typeStyle("body"), color: colors.textSecondary, marginBottom: 16 },
+    section: {
+      ...typeStyle("body"),
+      fontWeight: "700",
+      color: colors.textPrimary,
+      marginTop: 18,
+      marginBottom: 8,
+    },
+    card: {
+      backgroundColor: colors.elevated,
+      borderRadius: 12,
+      padding: 14,
+      marginBottom: 10,
+    },
+    row: { flexDirection: "row", alignItems: "center" },
+    name: {
+      ...typeStyle("title2"),
+      fontWeight: "600",
+      color: colors.textPrimary,
+    },
+    body: { ...typeStyle("body"), color: colors.textPrimary, marginTop: 2 },
+    meta: { ...typeStyle("callout"), color: colors.textMuted, marginTop: 2 },
+    input: {
+      backgroundColor: colors.elevated,
+      borderRadius: 10,
+      padding: 12,
+      ...typeStyle("title3"),
+      color: colors.textPrimary,
+      marginBottom: 10,
+    },
+    button: {
+      backgroundColor: accentFill,
+      borderRadius: 10,
+      padding: 12,
+      alignItems: "center",
+      marginTop: 4,
+    },
+    buttonText: {
+      color: accentOnFill,
+      ...typeStyle("title3"),
+      fontWeight: "600",
+    },
+    ghost: {
+      backgroundColor: colors.hover,
+      borderRadius: 10,
+      padding: 10,
+      alignItems: "center",
+      marginTop: 8,
+    },
+    ghostText: {
+      color: colors.textPrimary,
+      ...typeStyle("title3"),
+      fontWeight: "600",
+    },
+    danger: { backgroundColor: danger },
+    toggleRow: { flexDirection: "row", marginBottom: 10 },
+    toggle: {
+      flex: 1,
+      borderRadius: 10,
+      padding: 12,
+      alignItems: "center",
+    },
+    toggleOn: { backgroundColor: accentFill },
+    toggleOff: { backgroundColor: colors.hover },
+    error: { ...typeStyle("body"), color: danger, marginTop: 8 },
+    note: { ...typeStyle("body"), color: colors.textSecondary, marginTop: 12 },
+    bubbleMe: {
+      backgroundColor: accentFill,
+      borderRadius: 12,
+      padding: 10,
+      marginBottom: 8,
+      alignSelf: "flex-end",
+      maxWidth: "85%",
+    },
+    bubbleThem: {
+      backgroundColor: colors.surface,
+      borderRadius: 12,
+      padding: 10,
+      marginBottom: 8,
+      alignSelf: "flex-start",
+      maxWidth: "85%",
+    },
+    bubbleTextMe: { color: accentOnFill, ...typeStyle("body") },
+    bubbleTextThem: { color: colors.textPrimary, ...typeStyle("body") },
+    sender: {
+      ...typeStyle("callout"),
+      color: colors.textSecondary,
+      marginBottom: 2,
+    },
+  };
+}
+
+/** The style table for one component, from its theme. */
+function useCommsStyles() {
+  const { mode, colors, accent, accentFill } = useTheme();
+  return commsStyles(
+    colors,
+    accentFill,
+    resolveAccent(accent, mode).onFill,
+    tokens.color.danger[mode],
+  );
+}
 
 function SevynIdLogin(props: {
   onLoggedIn: (userId: string) => void;
   setError: (s: string) => void;
 }): React.ReactElement {
+  const S = useCommsStyles();
   const flowRef = React.useRef<SevynIdFlow | null>(null);
   const [flowState, setFlowState] = React.useState<SevynIdFlowState>("idle");
   const [authorizeUrl, setAuthorizeUrl] = React.useState<string>("");
@@ -338,6 +384,7 @@ function LoginForm(props: {
   onLoggedIn: (userId: string) => void;
   setError: (s: string) => void;
 }): React.ReactElement {
+  const S = useCommsStyles();
   const [user, setUser] = React.useState<string>("");
   const [password, setPassword] = React.useState<string>("");
   const [homeserver, setHomeserver] = React.useState<string>(SEVYNID_HOMESERVER);
@@ -404,6 +451,7 @@ function LoginForm(props: {
 }
 
 export function Comms(): React.ReactElement {
+  const S = useCommsStyles();
   const mode = Sevyn.appId; // messages | calls
   const isCalls = mode === "calls";
   const title = mode === "messages" ? "Messages" : "Calls";

@@ -2,11 +2,14 @@
 //
 // The dock renders from appd (Sevyn.listApps(), via the renderer's
 // app store): the installed stock apps, each a .sevyn bundle in
-// pristine. These 15 are the FALLBACK when appd's list is empty
+// pristine. These 14 are the FALLBACK when appd's list is empty
 // (appd down at first mount) — they match the pristine manifests, so
-// the dock looks identical either way. Icons are coloured tiles with
-// an initial (M3 has no staged image assets yet); real app icons land
-// with a later app-bundle pass.
+// the dock looks identical either way. Real app icons are staged
+// (P2 facelift foundation): each id below has a direction-C PNG in
+// v2/shell/icons/ (see icons.ts APP_ICON_IDS), rendered over the
+// tile by the Dock. The tile colour + glyph survive as the
+// fallback for a missing file (a missing file draws nothing, so
+// the monogram shows) — third-party apps keep working with no icon.
 
 export interface ShellApp {
   id: string;

@@ -35,6 +35,7 @@ import * as React from "react";
 import { View, Text, ScrollView, TextInput } from "./host";
 import { scrollTo } from "../../rn/renderer/sevyn-renderer";
 import { runCli, parseField } from "./cli";
+import { colorsFor, typeStyle } from "./theme";
 
 const MAX_LINES = 500;
 
@@ -256,6 +257,12 @@ function logMarkers(cmd: string, out: string): void {
 }
 
 export function Terminal(): React.ReactElement {
+  // The terminal stays dark in both modes (it is a terminal, not a
+  // light body) — the dark palette pair, read from the theme module
+  // rather than hardcoded. There is no monospace face in the stack
+  // (no fontFamily anywhere in apps/shell), so the type is body 13
+  // on the renderer's default face.
+  const dark = colorsFor("dark");
   const [lines, setLines] = React.useState<string[]>(HELP_LINES);
   const [input, setInput] = React.useState("");
   const scrollRef = React.useRef<any>(null);
@@ -392,7 +399,7 @@ export function Terminal(): React.ReactElement {
       style={{
         flex: 1,
         flexDirection: "column",
-        backgroundColor: "#111827",
+        backgroundColor: dark.appBody,
       }}
     >
       {/* GF65 scroll fix: the scrollback renders in a ScrollView
@@ -411,7 +418,7 @@ export function Terminal(): React.ReactElement {
         }}
       >
         {lines.slice(-RENDERED_LINES).map((line, i) => (
-          <Text key={i} style={{ fontSize: 14, color: "#e5e7eb" }}>
+          <Text key={i} style={{ ...typeStyle("body"), color: dark.textSecondary }}>
             {line || " "}
           </Text>
         ))}
@@ -427,7 +434,9 @@ export function Terminal(): React.ReactElement {
           paddingBottom: 8,
         }}
       >
-        <Text style={{ fontSize: 15, color: "#9ca3af" }}>sevyn&gt; </Text>
+        {/* The prompt and the input stay 15px: the e2e drag test
+            measures the input's character width at 15px. */}
+        <Text style={{ fontSize: 15, color: dark.textMuted }}>sevyn&gt; </Text>
         <TextInput
           value={input}
           onChangeText={onInputChange}
@@ -440,9 +449,9 @@ export function Terminal(): React.ReactElement {
           style={{
             flex: 1,
             height: 28,
-            backgroundColor: "#1f2937",
+            backgroundColor: dark.surface,
             fontSize: 15,
-            color: "#e5e7eb",
+            color: dark.textSecondary,
           }}
         />
       </View>

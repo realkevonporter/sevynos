@@ -40,6 +40,7 @@
 import * as React from "react";
 import { View, Text, Pressable } from "./host";
 import { tokens } from "../../rn/renderer/tokens";
+import { resolveAccent, typeStyle } from "./theme";
 import {
   subscribePointerMove,
   subscribePointerUp,
@@ -120,6 +121,12 @@ function valueFromX(x: number, trackLeft: number): number {
 export function ControlCenter(props: ControlCenterProps): React.ReactElement {
   const { mode, accent } = props;
   const palette = tokens.color[mode];
+  // The volume fill is the accent's resolved hex fill for the
+  // mode — never the accent NAME: the host painter only accepts
+  // #hex / rgb() / rgba() (v2/rn/host/common.cc parseColor), so
+  // the old `backgroundColor: accent` ("violet") painted nothing
+  // on-device. See theme.resolveAccent.
+  const accentFill = resolveAccent(accent, mode).fill;
   // The surface size (the shell's established source — AiSidebar,
   // DesktopIcons, Dock all read it this way; Sevyn.width is the
   // host's raw property and the mock does not set it).
@@ -301,13 +308,13 @@ export function ControlCenter(props: ControlCenterProps): React.ReactElement {
                     flex: 1,
                     justifyContent: "center",
                     alignItems: "center",
-                    borderRadius: 6,
+                    borderRadius: tokens.radii.button,
                     backgroundColor: active ? palette.elevated : "transparent",
                   }}
                 >
                   <Text
                     style={{
-                      fontSize: 13,
+                      ...typeStyle("body"),
                       color: active ? palette.textPrimary : palette.textSecondary,
                       fontWeight: active ? "bold" : "normal",
                     }}
@@ -331,7 +338,13 @@ export function ControlCenter(props: ControlCenterProps): React.ReactElement {
               height: CC.sliderRowHeight,
             }}
           >
-            <Text style={{ width: LABEL_W, fontSize: 14, color: palette.textPrimary }}>
+            <Text
+              style={{
+                width: LABEL_W,
+                ...typeStyle("body"),
+                color: palette.textPrimary,
+              }}
+            >
               Volume
             </Text>
             <Pressable
@@ -359,7 +372,7 @@ export function ControlCenter(props: ControlCenterProps): React.ReactElement {
                   width: fillWidth,
                   height: CC.sliderTrackHeight,
                   borderRadius: 2,
-                  backgroundColor: accent,
+                  backgroundColor: accentFill,
                 }}
               />
               <View
@@ -379,7 +392,7 @@ export function ControlCenter(props: ControlCenterProps): React.ReactElement {
               style={{
                 width: PCT_W,
                 marginLeft: ROW_GAP,
-                fontSize: 13,
+                ...typeStyle("body"),
                 color: palette.textSecondary,
                 textAlign: "right",
               }}
@@ -398,12 +411,12 @@ export function ControlCenter(props: ControlCenterProps): React.ReactElement {
               height: CC.toggleRowHeight,
             }}
           >
-            <Text style={{ flex: 1, fontSize: 14, color: palette.textPrimary }}>
+            <Text style={{ flex: 1, ...typeStyle("body"), color: palette.textPrimary }}>
               Wi-Fi
             </Text>
             <Text
               testID="cc-wifi-status"
-              style={{ fontSize: 13, color: palette.textSecondary }}
+              style={{ ...typeStyle("body"), color: palette.textSecondary }}
             >
               {wifiStatusLabel(status.wifi)}
             </Text>
@@ -420,7 +433,9 @@ export function ControlCenter(props: ControlCenterProps): React.ReactElement {
               height: CC.sliderRowHeight,
             }}
           >
-            <Text style={{ width: LABEL_W, fontSize: 14, color: palette.textMuted }}>
+            <Text
+              style={{ width: LABEL_W, ...typeStyle("body"), color: palette.textMuted }}
+            >
               Brightness
             </Text>
             <View
@@ -466,7 +481,7 @@ export function ControlCenter(props: ControlCenterProps): React.ReactElement {
               style={{
                 width: PCT_W,
                 marginLeft: ROW_GAP,
-                fontSize: 11,
+                ...typeStyle("subhead"),
                 color: palette.textMuted,
                 fontWeight: "bold",
                 textAlign: "right",
@@ -486,13 +501,13 @@ export function ControlCenter(props: ControlCenterProps): React.ReactElement {
               height: CC.toggleRowHeight,
             }}
           >
-            <Text style={{ flex: 1, fontSize: 14, color: palette.textMuted }}>
+            <Text style={{ flex: 1, ...typeStyle("body"), color: palette.textMuted }}>
               Bluetooth
             </Text>
             <Text
               testID="cc-bluetooth-soon"
               style={{
-                fontSize: 11,
+                ...typeStyle("subhead"),
                 color: palette.textMuted,
                 fontWeight: "bold",
                 marginRight: 8,
