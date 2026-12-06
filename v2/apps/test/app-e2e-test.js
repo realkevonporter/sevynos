@@ -2777,8 +2777,8 @@ function commsHandler(loggedIn, calls) {
   return (cmd) => {
     if (cmd === "sevyn comms status")
       return loggedIn
-        ? '0\n{"loggedIn":true,"userId":"@alice:test.local","homeserver":"https://matrix.org","deviceId":"SEVYNTEST","rooms":2,"calls":[],"bridge":"chromium"}'
-        : '0\n{"loggedIn":false,"userId":null,"homeserver":"https://matrix.org","deviceId":null,"rooms":0,"calls":[],"bridge":"chromium"}';
+        ? '0\n{"loggedIn":true,"userId":"@alice:test.local","homeserver":"https://matrix.sevynid.com","deviceId":"SEVYNTEST","rooms":2,"calls":[],"bridge":"chromium"}'
+        : '0\n{"loggedIn":false,"userId":null,"homeserver":"https://matrix.sevynid.com","deviceId":null,"rooms":0,"calls":[],"bridge":"chromium"}';
     if (cmd === "sevyn comms rooms")
       return loggedIn
         ? '0\n{"rooms":[{"roomId":"!general:test.local","name":"General","encrypted":true,"members":["@alice:test.local","@bob:test.local"],"lastMessage":{"sender":"@bob:test.local","body":"Hello from bob","ts":1794355200000}},{"roomId":"!plain:test.local","name":"Plain room","encrypted":false,"members":["@alice:test.local"],"lastMessage":null}]}'
@@ -2808,9 +2808,11 @@ check("comms messages (logged out): login form renders", () => {
   loadCommsAs("messages", "Messages", false);
   const texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
   assert.ok(texts.includes("Messages"), "app title shown");
-  assert.ok(texts.includes("LOG IN WITH MATRIX"), "login section shown");
+  assert.ok(texts.includes("SIGN IN WITH SEVYN ID"), "Sevyn ID sign-in section shown");
+  assert.ok(texts.includes("Sign in with Sevyn ID"), "Sevyn ID sign-in button shown");
+  assert.ok(texts.includes("OR LOG IN WITH MATRIX"), "Matrix fallback section shown");
   assert.ok(
-    texts.some((t) => t.includes("@you:matrix.org")),
+    texts.some((t) => t.includes("@you:sevynid.com")),
     "Matrix ID placeholder shown",
   );
   assert.ok(
@@ -2848,7 +2850,7 @@ check("comms calls (logged in): start-call screen + voice/video toggle", () => {
   assert.ok(texts.includes("Calls"), "app title shown");
   assert.ok(texts.includes("START A CALL"), "start section shown");
   assert.ok(
-    texts.some((t) => t.includes("@friend:matrix.org")),
+    texts.some((t) => t.includes("@friend:sevynid.com")),
     "call-target placeholder shown",
   );
   assert.ok(texts.includes("Video"), "video toggle shown");
@@ -3062,12 +3064,14 @@ async function waitForMusicScan() {
 (async () => {
   await checkAsync("comms messages: login flow reaches the room list", async () => {
     loadCommsAs("messages", "Messages", false);
-    // Focus order after the close X: user, password, homeserver, Log in.
-    pressTab(1);
+    // Focus order after the close X: Sevyn ID button, user, password,
+    // homeserver, Log in. The first Tab lands on the Sevyn ID button
+    // (P3), so two Tabs reach the user input.
+    pressTab(2);
     type("alice");
     pressTab(1);
     type("testpass");
-    pressTab(1); // homeserver (default https://matrix.org — leave it)
+    pressTab(1); // homeserver (default https://matrix.sevynid.com — leave it)
     pressTab(1); // Log in button
     pressEnter();
     await flush();
