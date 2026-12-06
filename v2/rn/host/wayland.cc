@@ -35,13 +35,14 @@ namespace sevyn {
 
 Wayland::Wayland(int width, int height, bool fullscreen,
                  const std::string& title, const std::string& appId,
-                 bool lockMode)
+                 bool lockMode, bool overlayMode)
     : width_(width),
       height_(height),
       fullscreen_(fullscreen),
       title_(title),
       appId_(appId),
-      lockMode_(lockMode) {
+      lockMode_(lockMode),
+      overlayMode_(overlayMode) {
   static const wl_registry_listener kRegistryListener = {
       &Wayland::onRegistryGlobal, &Wayland::onRegistryGlobalRemove};
   display_ = wl_display_connect(nullptr);
@@ -99,6 +100,15 @@ Wayland::Wayland(int width, int height, bool fullscreen,
     width_ = outputWidth_;
     height_ = outputHeight_;
   }
+  // P9a overlay: the fullscreen geometry is the output size (the
+  // requested size when no output mode arrived); the sidebar strip
+  // is 360px wide and full height minus the 32px top bar.
+  overlayFullWidth_ = width_;
+  overlayFullHeight_ = height_;
+  if (overlayMode_) {
+    width_ = kOverlayWidth;
+    height_ = std::max(1, overlayFullHeight_ - kOverlayTopMargin);
+  }
   painters_[0] = std::make_unique<Painter>(width_, height_);
   painters_[1] = std::make_unique<Painter>(width_, height_);
   if (painters_[0]->shmFd() < 0 || painters_[1]->shmFd() < 0) {
@@ -108,6 +118,10 @@ Wayland::Wayland(int width, int height, bool fullscreen,
   createSurface();
   if (lockMode_ && lockFailed_) {
     logLine("WAYLAND lock mode setup failed (no lock engaged)");
+    return;
+  }
+  if (overlayMode_ && !layerMode_) {
+    logLine("WAYLAND overlay mode setup failed (no overlay layer surface)");
     return;
   }
   ok_ = true;
@@ -180,6 +194,49 @@ void Wayland::createSurface() {
     wl_display_flush(display_);
     // Collect the initial configure before the caller presents.
     wl_display_roundtrip(display_);
+    applyInputRegion(lastInputRects_);
+    return;
+  }
+  // Overlay layer surface (P9a, `sevyn-rn-host --overlay` only):
+  // the AI sidebar floats above the app windows on its own Overlay
+  // layer surface (namespace "sevyn-ai-overlay"). TOP|RIGHT
+  // anchored, 360px wide, full height minus the 32px top bar
+  // (margin-top 32, via applyOverlayGeometry), exclusive zone 0
+  // (it floats; windows never shrink for it), keyboard EXCLUSIVE
+  // (the sidebar has a TextInput). No toplevel fallback: a
+  // fullscreen toplevel would be the wrong surface for a 360px
+  // strip, so a missing layer-shell global fails setup (the
+  // constructor checks layerMode_) instead of running surfaceless.
+  // Output null = the output the surface is on (one output in this
+  // guest).
+  if (overlayMode_) {
+    if (!layerShell_) {
+      logLine("WAYLAND overlay without layer-shell global");
+      return;
+    }
+    layerSurface_ = zwlr_layer_shell_v1_get_layer_surface(
+        layerShell_, surface_, nullptr,
+        ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "sevyn-ai-overlay");
+    if (!layerSurface_) {
+      logLine("WAYLAND overlay layer surface creation failed");
+      return;
+    }
+    layerMode_ = true;
+    zwlr_layer_surface_v1_add_listener(layerSurface_,
+                                       &kLayerSurfaceListener, this);
+    applyOverlayGeometry();
+    zwlr_layer_surface_v1_set_exclusive_zone(layerSurface_, 0);
+    zwlr_layer_surface_v1_set_keyboard_interactivity(
+        layerSurface_,
+        ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
+    logLine("WAYLAND overlay as layer-shell overlay (%dx%d)", width_,
+            height_);
+    wl_surface_commit(surface_);
+    // Collect the initial configure before the caller presents.
+    wl_display_roundtrip(display_);
+    // A recreated surface starts with the default (whole-surface)
+    // input region — restore the restricted one, if a present has
+    // already stored it (a no-op on first construction).
     applyInputRegion(lastInputRects_);
     return;
   }
@@ -285,6 +342,76 @@ void Wayland::applyInputRegion(const std::vector<InputRect>& rects) {
   }
   wl_surface_set_input_region(surface_, region);
   wl_region_destroy(region);
+}
+
+// P9a overlay geometry: the sidebar strip (360px, TOP|RIGHT, 32px
+// top margin) or the whole output (fullscreen). The compositor's
+// configure that follows resizes the painters and re-lays out JS
+// through the existing layer-configure path.
+void Wayland::applyOverlayGeometry() {
+  if (!layerSurface_)
+    return;
+  if (overlayFullscreen_) {
+    zwlr_layer_surface_v1_set_size(
+        layerSurface_, static_cast<uint32_t>(overlayFullWidth_),
+        static_cast<uint32_t>(overlayFullHeight_));
+    zwlr_layer_surface_v1_set_anchor(
+        layerSurface_, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP |
+                           ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
+                           ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
+                           ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+    zwlr_layer_surface_v1_set_margin(layerSurface_, 0, 0, 0, 0);
+  } else {
+    zwlr_layer_surface_v1_set_size(layerSurface_,
+                                   static_cast<uint32_t>(kOverlayWidth),
+                                   static_cast<uint32_t>(std::max(
+                                       1, overlayFullHeight_ -
+                                              kOverlayTopMargin)));
+    zwlr_layer_surface_v1_set_anchor(
+        layerSurface_, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP |
+                           ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+    zwlr_layer_surface_v1_set_margin(layerSurface_, kOverlayTopMargin, 0, 0,
+                                     0);
+  }
+}
+
+void Wayland::setOverlayFullscreen(bool fullscreen) {
+  if (!overlayMode_ || !layerSurface_)
+    return;
+  if (fullscreen == overlayFullscreen_)
+    return;
+  overlayFullscreen_ = fullscreen;
+  applyOverlayGeometry();
+  wl_surface_commit(surface_);
+  logLine("WAYLAND overlay fullscreen=%d", fullscreen ? 1 : 0);
+}
+
+void Wayland::setOverlayVisible(bool visible) {
+  if (!overlayMode_ || !surface_)
+    return;
+  if (visible == overlayVisible_)
+    return;
+  overlayVisible_ = visible;
+  if (!visible)
+    detachOverlay();
+  logLine("WAYLAND overlay visible=%d", visible ? 1 : 0);
+}
+
+void Wayland::detachOverlay() {
+  if (!surface_)
+    return;
+  wl_surface_attach(surface_, nullptr);
+  // Clear the input region outright: an empty region, not NULL
+  // (NULL would restore the whole surface). A hidden surface with
+  // a stale region and no buffer hit-tests to nothing anyway, but
+  // the empty region makes the hide airtight.
+  wl_region* region = wl_compositor_create_region(compositor_);
+  if (region) {
+    wl_surface_set_input_region(surface_, region);
+    wl_region_destroy(region);
+  }
+  wl_surface_commit(surface_);
+  lastInputRects_.clear();
 }
 
 void Wayland::remap() {
@@ -1820,6 +1947,15 @@ void Wayland::requestFrame() {
 void Wayland::doPresent() {
   if (!configured_ || !surface_)
     return;
+  // P9a overlay: while hidden the surface stays detached — a present
+  // must never re-attach an opaque buffer over the desktop. (The
+  // painter is XRGB8888 and the GPU presenter clears opaque, so a
+  // transparent closed frame is impossible; detaching is the hide.)
+  if (overlayMode_ && !overlayVisible_) {
+    detachOverlay();
+    havePending_ = false;
+    return;
+  }
   // A maximize/unmaximize is in flight: do NOT commit. The frame is
   // not lost — havePending_ replays it once the configure is
   // processed (resize()'s flushPending, or the surface configure's).

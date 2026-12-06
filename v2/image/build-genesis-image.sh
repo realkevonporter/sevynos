@@ -678,6 +678,7 @@ fi
 (cd "$SHELL_DIR" && node build-shell.mjs --hermesc "$PREFIX/bin/hermesc" --out "$BUILD_TMP/shell-dist")
 [ -f "$BUILD_TMP/shell-dist/shell.hbc" ] || { echo "error: shell.hbc not built" >&2; exit 1; }
 [ -f "$BUILD_TMP/shell-dist/lock.hbc" ] || { echo "error: lock.hbc not built" >&2; exit 1; }
+[ -f "$BUILD_TMP/shell-dist/ai-overlay.hbc" ] || { echo "error: ai-overlay.hbc not built" >&2; exit 1; }
 
 # --- build the app bundles (M4 + M5) --------------------------------------
 # Terminal, Settings, Files are real apps with their own .hbc (M4);
@@ -1089,6 +1090,7 @@ cp "$SYSROOT/usr/lib/grub/x86_64-efi/moddep.lst" "$STAGE/usr/share/sevyn/install
 
 cp "$BUILD_TMP/shell-dist/shell.hbc" "$STAGE/usr/share/sevyn/shell/shell.hbc"
 cp "$BUILD_TMP/shell-dist/lock.hbc" "$STAGE/usr/share/sevyn/shell/lock.hbc"
+cp "$BUILD_TMP/shell-dist/ai-overlay.hbc" "$STAGE/usr/share/sevyn/shell/ai-overlay.hbc"
 # App icons (direction C, v2/shell/icons/build_icons.py): the dock,
 # the Store, and the title bars reference them by absolute path, so
 # they are staged with the shell. All 15 dock icons must exist or
@@ -2279,6 +2281,18 @@ HOST_PID=$!
  cat /tmp/genesis.log 2>/dev/null || echo "(no genesis log)"
  echo "--- sevyn-host.log ---"
  cat /tmp/sevyn-host.log 2>/dev/null || echo "(no host log)") > /dev/console 2>&1 &
+# AI overlay client (P9a): the sidebar's own host process, on its
+# own Overlay layer surface. It starts hidden (the `ai.overlay`
+# status key reads "closed") and the shell's AI button opens it.
+# Best-effort: if it dies, the AI button stops working but the
+# desktop keeps running (the shell never renders the sidebar itself
+# since P9a). Log the death to the console so a missing sidebar is
+# diagnosable from the artifacts instead of a silent no-op.
+env -u EGL_PLATFORM /usr/local/bin/sevyn-rn-host --overlay 2>/tmp/sevyn-ai-overlay.log &
+OVERLAY_PID=$!
+(while kill -0 "$OVERLAY_PID" 2>/dev/null; do sleep 0.5; done
+ echo "--- sevyn-ai-overlay died; sevyn-ai-overlay.log ---"
+ cat /tmp/sevyn-ai-overlay.log 2>/dev/null || echo "(no overlay log)") > /dev/console 2>&1 &
 # Wait for the shell to mount (the host logs SEVYNOS_M2_READY after the
 # bundle evaluates). Exit the wait early if the host process died: a dead
 # shell can never become ready, and powering off promptly lets the
