@@ -868,8 +868,9 @@ export function Settings(): React.ReactElement {
     }
     const found: WifiNetwork[] = [];
     // The saved list marks known networks: a saved secured network
-    // reconnects on tap without a password prompt (the CLI's
-    // stored-password path); an unsaved secured network prompts.
+    // tries its stored password on tap (the CLI's stored-password
+    // path) and prompts only if that fails, so a wrong/stale PSK
+    // can be re-typed; an unsaved secured network prompts.
     const savedRes = await runCliAsync("sevyn net wifi saved");
     const saved = new Set(
       savedRes.code === 0
@@ -894,8 +895,8 @@ export function Settings(): React.ReactElement {
     setWifiMessage(found.length === 0 ? "No networks found." : "");
   }
 
-  async function connectWifi(ssid: string, psk: string): Promise<void> {
-    if (connecting) return;
+  async function connectWifi(ssid: string, psk: string): Promise<boolean> {
+    if (connecting) return true;
     setConnecting(ssid);
     setWifiMessage("");
     const cmd = "sevyn net wifi connect " + q(ssid) + (psk ? " " + q(psk) : "");
@@ -903,13 +904,14 @@ export function Settings(): React.ReactElement {
     setConnecting("");
     if (code !== 0) {
       setWifiMessage(out.trim().split("\n")[0] || "Could not connect.");
-      return;
+      return false;
     }
     setWifi(readWifi());
     setSelected("");
     setPassword("");
     setWifiMessage("Connected to " + ssid + ".");
     Sevyn.log("SETTINGS wifi=" + ssid);
+    return true;
   }
 
   async function disconnectWifi(): Promise<void> {
@@ -994,14 +996,24 @@ export function Settings(): React.ReactElement {
     return (
       <Pressable
         key={n.ssid}
-        onPress={() => {
+        onPress={async () => {
           if (isConnected) return;
           if (n.secured && !n.saved) {
             setSelected(n.ssid);
             setPassword("");
+          } else if (n.secured) {
+            // Saved secured network: try the stored password first.
+            // If that fails (wrong/stale PSK), offer the password
+            // prompt so the password can be re-typed — a saved
+            // network used to fail forever with no way to re-enter
+            // it.
+            const ok = await connectWifi(n.ssid, "");
+            if (!ok) {
+              setSelected(n.ssid);
+              setPassword("");
+            }
           } else {
-            // Open, or a saved secured network (stored password):
-            // connect without a prompt.
+            // Open network: connect without a prompt.
             void connectWifi(n.ssid, "");
           }
         }}
