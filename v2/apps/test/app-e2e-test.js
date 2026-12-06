@@ -1037,11 +1037,14 @@ check("settings: channel switch applies and logs", () => {
   // Focus order (S2 removed the three title-bar buttons —, ▢, X
   // from the front, so every count here is 3 less than the pre-S2
   // order): [Scan, Nightly, Stable, Sync Now, Timezone, Apply,
-  // echo-ai, plan-ai, key input, Save key, Clear key, God toggle,
-  // login server, auth key, Join, Agent toggle, Forget, Shut Down,
-  // Restart, Light, Dark, Default, Solid, Cosmic, Minimal, macOS, macOS Light,
-  // Frost, Glow] — 29. (The enable, pairing, and revoke dialogs'
-  // buttons exist only while open, so they never shift the count.)
+  // echo-ai, plan-ai, God toggle, login server, auth key, Join,
+  // Agent toggle, Forget, Shut Down, Restart, Light, Dark, Default,
+  // Solid, Cosmic, Minimal, macOS, macOS Light, Frost, Glow] — 26.
+  // (P9f moved API keys to one entry per provider backend, and the
+  // harness backends echo-ai/plan-ai have no key entry, so there is
+  // no key input, Save key, or Clear key here. The enable, pairing,
+  // and revoke dialogs' buttons exist only while open, so they never
+  // shift the count.)
   pressTab(3); // Scan, Nightly, Stable
   pressEnter();
   assert.ok(
@@ -1054,26 +1057,14 @@ check("settings: channel switch applies and logs", () => {
     texts.some((t) => t.includes("Channel set to stable.")),
     "confirmation shown",
   );
-  // Focus order is now [Scan, Nightly, Stable, Sync Now,
-  // Timezone, Apply, echo-ai, plan-ai, key input, Save key, Clear key,
-  // God toggle, login server, auth key, Join, Agent toggle, Forget,
-  // Shut Down, Restart, Light, Dark, Default, Solid, Cosmic, Minimal, macOS,
-  // macOS Light, Frost, Glow, neutral, violet, coral, teal, rose, sky,
-  // Mirror, Extend, 1920x1080, 1280x720] — 39:
-  // the accent swatches always render (after the wallpaper swatches,
-  // which only show for the solid style), so they join the order here
-  // too, and the Displays section (HDMI P5) adds Mirror, Extend,
-  // and the secondary's two mode pills after them. Stable -> Sync Now
-  // -> Timezone -> Apply -> echo-ai
-  // -> plan-ai -> key input -> Save key -> Clear key -> God toggle ->
-  // login server -> auth key -> Join -> Agent toggle -> Forget ->
-  // Shut Down -> Restart -> Light -> Dark -> Default -> Solid -> Cosmic -> Minimal ->
-  // macOS -> macOS Light -> Frost -> Glow -> neutral -> violet -> coral ->
-  // teal -> rose -> sky -> Mirror -> Extend -> 1920x1080 -> 1280x720
-  // -> Scan -> Nightly. Stable
-  // is 3rd, Nightly 2nd, so 38 Tabs wrap back to Nightly.
-  pressTab(38);
-  pressEnter();
+  // Back to Nightly: click the Nightly button directly instead of
+  // Tab-wrapping (M4.5 — counting Tabs across the wrap is fragile;
+  // P9f rewrote the Settings AI-key section and shifted the focus
+  // order, so the old 38-Tab wrap no longer lands on Nightly). The
+  // tap focuses Nightly, so the 6 Tabs below still reach plan-ai
+  // (Nightly -> Stable -> Sync Now -> Timezone -> Apply -> echo-ai
+  // -> plan-ai).
+  tapText("Nightly", 15);
   assert.ok(Sevyn._logs.includes("SETTINGS channel=nightly"), "channel switched back");
   // Nightly -> Stable -> Sync Now -> Timezone -> Apply -> echo-ai ->
   // plan-ai: swap the AI through the same Settings surface, no code
