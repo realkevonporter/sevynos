@@ -4265,8 +4265,11 @@ async function waitForMusicScan() {
       await flush();
       await flush();
       texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+      // The now-playing bar renders elapsed and total as separate
+      // texts (P6 polish: elapsed left, duration right, bar between),
+      // so assert both nodes rather than one combined string.
       assert.ok(
-        texts.some((t) => t.includes("0:05 / 0:21")),
+        texts.includes("0:05") && texts.includes("0:21"),
         "poll picked up the daemon position, texts=" + JSON.stringify(texts),
       );
       tapImage(MUSIC_PAUSE);
@@ -4278,7 +4281,7 @@ async function waitForMusicScan() {
       await flush();
       texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
       assert.ok(
-        texts.some((t) => t.includes("0:05 / 0:21")),
+        texts.includes("0:05") && texts.includes("0:21"),
         "position frozen while paused, texts=" + JSON.stringify(texts),
       );
       tapImage(MUSIC_PLAY);
@@ -4289,7 +4292,7 @@ async function waitForMusicScan() {
       await flush();
       texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
       assert.ok(
-        texts.some((t) => t.includes("0:15 / 0:21")),
+        texts.includes("0:15") && texts.includes("0:21"),
         "seek +10s to 0:15, texts=" + JSON.stringify(texts),
       );
       tapText("Volume −", 15);
