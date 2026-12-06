@@ -199,6 +199,41 @@ function readAi(): { selected: string; backends: string[]; godMode: boolean } {
   return { selected, backends: backends ? backends.split(",") : [], godMode };
 }
 
+// P9f: the built-in provider backends — their display names, the
+// short id `sevyn ai key --backend` takes, and where their key
+// comes from. The picker itself lists whatever backends are
+// installed (ai.backends, read above); this map only covers the
+// key entries, so a third-party backend shows in the picker with
+// no key field here — it reads its own key file, and Settings
+// cannot know its path. The picker label falls back to the raw id
+// for a backend with no entry.
+const PROVIDER_KEY_INFO: Record<string, { label: string; short: string; hint: string }> =
+  {
+    "muse-ai": {
+      label: "Muse",
+      short: "muse",
+      hint: "Muse API key — the muse-ai backend needs a Model API key (dev.meta.ai). It is stored on this device only.",
+    },
+    "openai-ai": {
+      label: "ChatGPT",
+      short: "openai",
+      hint: "ChatGPT API key — the openai-ai backend needs an OpenAI API key (platform.openai.com). It is stored on this device only.",
+    },
+    "gemini-ai": {
+      label: "Gemini",
+      short: "gemini",
+      hint: "Gemini API key — the gemini-ai backend needs a Google AI Studio API key (aistudio.google.com). It is stored on this device only.",
+    },
+  };
+
+function providerLabel(id: string): string {
+  return PROVIDER_KEY_INFO[id]?.label ?? id;
+}
+
+function providerShort(id: string): string {
+  return PROVIDER_KEY_INFO[id]?.short ?? id.replace(/-ai$/, "");
+}
+
 type RelayState = {
   status: string;
   relay: boolean;
@@ -431,12 +466,16 @@ export function Settings(): React.ReactElement {
   const [pairingDismissed, setPairingDismissed] = React.useState<string>("");
   const [agentMessage, setAgentMessage] = React.useState<string>("");
   const [auditLines, setAuditLines] = React.useState<string[]>(() => readAudit());
-  // Muse API key (P0): the muse-ai backend reads it from
-  // /data/ai/muse-key. It is typed here, written to a temp file, and
-  // handed to `sevyn ai key --file` (which unlinks the temp file) —
-  // the key itself never appears in a log or on screen.
-  const [museKey, setMuseKey] = React.useState<string>("");
-  const [museKeyMessage, setMuseKeyMessage] = React.useState<string>("");
+  // API keys, one per provider backend (P9f): the key is typed
+  // here, written to a temp file, and handed to
+  // `sevyn ai key --backend <id> --file` (which unlinks the temp
+  // file) — the key itself never appears in a log or on screen.
+  // Only the built-in providers have an entry; a third-party
+  // backend reads its own key file.
+  const [providerKey, setProviderKey] = React.useState<Record<string, string>>({});
+  const [providerKeyMessage, setProviderKeyMessage] = React.useState<
+    Record<string, string>
+  >({});
   const [codeInfo, setCodeInfo] = React.useState<string>(() =>
     runCli("sevyn code status").out.trim(),
   );
@@ -521,39 +560,64 @@ export function Settings(): React.ReactElement {
     Sevyn.log("SETTINGS ai=" + current.selected);
   }
 
-  // Save the Muse API key (P0): write it to a temp file, then let
-  // `sevyn ai key --file` move it into /data/ai/muse-key (0600) and
-  // unlink the temp file. The input is cleared on success so the
-  // key does not sit in the field.
-  function saveMuseKey(): void {
-    if (museKey.trim() === "") {
-      setMuseKeyMessage("Enter a Muse API key first.");
+  // Save one provider's API key (P9f): write it to a temp file,
+  // then let `sevyn ai key --backend <id> --file` move it into
+  // /data/ai/<id>-key (0600) and unlink the temp file. The input
+  // is cleared on success so the key does not sit in the field.
+  function saveProviderKey(id: string): void {
+    const short = providerShort(id);
+    const label = providerLabel(id);
+    const value = (providerKey[id] ?? "").trim();
+    if (value === "") {
+      setProviderKeyMessage({
+        ...providerKeyMessage,
+        [id]: "Enter a " + label + " API key first.",
+      });
       return;
     }
-    const { code } = runCli("sevyn files write /tmp/muse-key.tmp " + q(museKey.trim()));
+    const { code } = runCli("sevyn files write /tmp/" + short + "-key.tmp " + q(value));
     if (code !== 0) {
-      setMuseKeyMessage("Could not save the key.");
+      setProviderKeyMessage({
+        ...providerKeyMessage,
+        [id]: "Could not save the key.",
+      });
       return;
     }
-    const saved = runCli("sevyn ai key --file /tmp/muse-key.tmp");
+    const saved = runCli(
+      "sevyn ai key --backend " + short + " --file /tmp/" + short + "-key.tmp",
+    );
     if (saved.code !== 0) {
-      setMuseKeyMessage("Could not save the key.");
+      setProviderKeyMessage({
+        ...providerKeyMessage,
+        [id]: "Could not save the key.",
+      });
       return;
     }
-    setMuseKey("");
-    setMuseKeyMessage("Muse API key saved.");
-    Sevyn.log("SETTINGS muse-key=saved");
+    setProviderKey({ ...providerKey, [id]: "" });
+    setProviderKeyMessage({
+      ...providerKeyMessage,
+      [id]: label + " API key saved.",
+    });
+    Sevyn.log("SETTINGS " + short + "-key=saved");
   }
 
-  function clearMuseKey(): void {
-    const { code } = runCli("sevyn ai key --clear");
+  function clearProviderKey(id: string): void {
+    const short = providerShort(id);
+    const label = providerLabel(id);
+    const { code } = runCli("sevyn ai key --backend " + short + " --clear");
     if (code !== 0) {
-      setMuseKeyMessage("Could not clear the key.");
+      setProviderKeyMessage({
+        ...providerKeyMessage,
+        [id]: "Could not clear the key.",
+      });
       return;
     }
-    setMuseKey("");
-    setMuseKeyMessage("Muse API key cleared.");
-    Sevyn.log("SETTINGS muse-key=cleared");
+    setProviderKey({ ...providerKey, [id]: "" });
+    setProviderKeyMessage({
+      ...providerKeyMessage,
+      [id]: label + " API key cleared.",
+    });
+    Sevyn.log("SETTINGS " + short + "-key=cleared");
   }
 
   // God mode (P2, D1-D2): enable runs the two-step confirm — the
@@ -1620,85 +1684,106 @@ export function Settings(): React.ReactElement {
             AI: {ai.selected}
           </Text>
           <View style={{ flexDirection: "row", marginTop: 12 }}>
-            {ai.backends.map((id) => aiButton(id, id))}
+            {ai.backends.map((id) => aiButton(providerLabel(id), id))}
           </View>
-          <Text
-            style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 16 }}
-          >
-            Muse API key — the muse-ai backend needs a Model API key (dev.meta.ai). It is
-            stored on this device only.
-          </Text>
-          <TextInput
-            value={museKey}
-            onChangeText={setMuseKey}
-            placeholder="Muse API key"
-            secureTextEntry={true}
-            autoCapitalize="none"
-            autoCorrect={false}
-            style={{
-              height: 36,
-              backgroundColor: colors.elevated,
-              borderRadius: 8,
-              paddingLeft: 12,
-              paddingRight: 12,
-              marginTop: 8,
-              ...typeStyle("body"),
-              color: colors.textPrimary,
-            }}
-          />
-          <View style={{ flexDirection: "row", marginTop: 12 }}>
-            <Pressable
-              onPress={() => void saveMuseKey()}
-              style={{
-                width: 120,
-                height: 36,
-                borderRadius: 8,
-                backgroundColor: colors.textPrimary,
-                justifyContent: "center",
-                alignItems: "center",
-                marginRight: 12,
-              }}
-            >
-              <Text
-                style={{
-                  ...typeStyle("body"),
-                  fontWeight: "bold",
-                  color: colors.appBody,
-                  textAlign: "center",
-                }}
-              >
-                Save key
-              </Text>
-            </Pressable>
-            <Pressable
-              onPress={() => void clearMuseKey()}
-              style={{
-                width: 120,
-                height: 36,
-                borderRadius: 8,
-                backgroundColor: colors.hover,
-                justifyContent: "center",
-                alignItems: "center",
-              }}
-            >
-              <Text
-                style={{
-                  ...typeStyle("body"),
-                  color: colors.textPrimary,
-                  textAlign: "center",
-                }}
-              >
-                Clear key
-              </Text>
-            </Pressable>
-          </View>
-          {museKeyMessage ? (
-            <Text
-              style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 8 }}
-            >
-              {museKeyMessage}
-            </Text>
-          ) : null}
+          {/* API keys, one per provider backend (P9f): a key entry
+              for each installed backend that has one — the picker
+              above lists whatever is installed, and this list
+              follows it, so a new backend's key entry appears when
+              it is installed. A third-party backend has no entry
+              here; it reads its own key file. */}
+          {ai.backends
+            .filter((id) => PROVIDER_KEY_INFO[id])
+            .map((id) => (
+              <View key={id}>
+                <Text
+                  style={{
+                    ...typeStyle("body"),
+                    color: colors.textPrimary,
+                    marginTop: 16,
+                  }}
+                >
+                  {PROVIDER_KEY_INFO[id].hint}
+                </Text>
+                <TextInput
+                  value={providerKey[id] ?? ""}
+                  onChangeText={(v: string) =>
+                    setProviderKey({ ...providerKey, [id]: v })
+                  }
+                  placeholder={PROVIDER_KEY_INFO[id].label + " API key"}
+                  secureTextEntry={true}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  style={{
+                    height: 36,
+                    backgroundColor: colors.elevated,
+                    borderRadius: 8,
+                    paddingLeft: 12,
+                    paddingRight: 12,
+                    marginTop: 8,
+                    ...typeStyle("body"),
+                    color: colors.textPrimary,
+                  }}
+                />
+                <View style={{ flexDirection: "row", marginTop: 12 }}>
+                  <Pressable
+                    onPress={() => void saveProviderKey(id)}
+                    style={{
+                      width: 120,
+                      height: 36,
+                      borderRadius: 8,
+                      backgroundColor: colors.textPrimary,
+                      justifyContent: "center",
+                      alignItems: "center",
+                      marginRight: 12,
+                    }}
+                  >
+                    <Text
+                      style={{
+                        ...typeStyle("body"),
+                        fontWeight: "bold",
+                        color: colors.appBody,
+                        textAlign: "center",
+                      }}
+                    >
+                      Save key
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    onPress={() => void clearProviderKey(id)}
+                    style={{
+                      width: 120,
+                      height: 36,
+                      borderRadius: 8,
+                      backgroundColor: colors.hover,
+                      justifyContent: "center",
+                      alignItems: "center",
+                    }}
+                  >
+                    <Text
+                      style={{
+                        ...typeStyle("body"),
+                        color: colors.textPrimary,
+                        textAlign: "center",
+                      }}
+                    >
+                      Clear key
+                    </Text>
+                  </Pressable>
+                </View>
+                {providerKeyMessage[id] ? (
+                  <Text
+                    style={{
+                      ...typeStyle("body"),
+                      color: colors.textPrimary,
+                      marginTop: 8,
+                    }}
+                  >
+                    {providerKeyMessage[id]}
+                  </Text>
+                ) : null}
+              </View>
+            ))}
           {/* God mode (P2, D1): the toggle. The amber fill is a
               deliberate semantic colour (warning), not chrome.
               Pressing it while off

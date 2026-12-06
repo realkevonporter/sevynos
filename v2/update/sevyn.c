@@ -295,8 +295,9 @@ static void print_usage(FILE *f)
             "                              disk for reopening)\n"
             "  sevyn ai chat list          list the saved conversations\n"
             "  sevyn ai chat open <id>     reopen a saved conversation\n"
-            "  sevyn ai key [--file <path>|--clear]\n"
-            "                              set/clear the Muse API key\n"
+            "  sevyn ai key [--backend <id>] [--file <path>|--clear]\n"
+            "                              set/clear an AI provider key\n"
+            "                              (muse|openai|gemini; default muse)\n"
             "  sevyn ai reload             re-read the grant file\n"
             "  sevyn ai god on|off|status  god mode: full access for the\n"
             "                              AI (default off; `on` needs\n"
@@ -4347,28 +4348,49 @@ static int cmd_code(int argc, char **argv)
 /* Talk to sevyn-aid (the AI daemon). list/select/status/ask map
  * straight onto the daemon's socket verbs; ask joins the task words
  * with spaces (no quoting — same rule as the exec bridge). */
-/* The Muse API key file (P0): /data/ai/muse-key, mode 0600,
- * root-only. Env override SEVYN_AI_KEY_FILE for the host tests.
- * The key is never printed, never logged, never in the image. */
+/* The AI provider key files (P0, P9f): /data/ai/<backend>-key, mode
+ * 0600, root-only — one per backend (muse, openai, gemini). Env
+ * overrides SEVYN_AI_KEY_FILE / SEVYN_OPENAI_KEY_FILE /
+ * SEVYN_GEMINI_KEY_FILE for the host tests. The key is never
+ * printed, never logged, never in the image. */
 #define AI_KEY_FILE "/data/ai/muse-key"
+#define AI_KEY_FILE_OPENAI "/data/ai/openai-key"
+#define AI_KEY_FILE_GEMINI "/data/ai/gemini-key"
 #define AI_KEY_MAX 512
 
 /* Defined in the comms section below: read a file and unlink it
  * right after (the file must not linger). */
 static int read_password_file(const char *path, char *out, size_t cap);
 
-static const char *ai_key_path(void)
+/* The key file for one provider backend (P9f): "muse", "openai",
+ * or "gemini". Any other id is rejected by the caller before this
+ * is reached. */
+static const char *ai_key_path_for(const char *backend)
 {
+    if (strcmp(backend, "openai") == 0)
+        return env_or("SEVYN_OPENAI_KEY_FILE", AI_KEY_FILE_OPENAI);
+    if (strcmp(backend, "gemini") == 0)
+        return env_or("SEVYN_GEMINI_KEY_FILE", AI_KEY_FILE_GEMINI);
     return env_or("SEVYN_AI_KEY_FILE", AI_KEY_FILE);
+}
+
+/* The provider's display name, for the save/clear messages. */
+static const char *ai_key_label(const char *backend)
+{
+    if (strcmp(backend, "openai") == 0)
+        return "ChatGPT";
+    if (strcmp(backend, "gemini") == 0)
+        return "Gemini";
+    return "Muse";
 }
 
 /* Write the key atomically (tmp file in the same directory +
  * rename), mode 0600. Creates the key directory if needed. The
  * temp file is unlinked on any failure, so a half-written key never
  * lands. Returns 0 on success. */
-static int write_key_file(const char *key)
+static int write_key_file(const char *key, const char *backend)
 {
-    const char *path = ai_key_path();
+    const char *path = ai_key_path_for(backend);
     /* The directory is everything before the last '/'. It is capped
      * well below the temp-path buffer so the temp path below can
      * never truncate. */
@@ -4386,7 +4408,8 @@ static int write_key_file(const char *key)
     if (mkdir(dir, 0700) != 0 && errno != EEXIST)
         return -1;
     char tmp[4096];
-    snprintf(tmp, sizeof(tmp), "%s/.muse-key.tmp.%d", dir, getpid());
+    snprintf(tmp, sizeof(tmp), "%s/.%s-key.tmp.%d", dir, backend,
+             getpid());
     FILE *f = fopen(tmp, "w");
     if (!f)
         return -1;
@@ -4410,10 +4433,12 @@ static int write_key_file(const char *key)
     return 0;
 }
 
-/* `sevyn ai key`: set or clear the Muse API key (P0). A local file
- * operation — it does NOT go through the daemon socket, and no
- * daemon restart is needed: the backend is spawned per ASK and
- * reads the key fresh each time.
+/* `sevyn ai key`: set or clear one provider's API key (P0, P9f).
+ * A local file operation — it does NOT go through the daemon
+ * socket, and no daemon restart is needed: the backend is spawned
+ * per ASK and reads the key fresh each time.
+ *   sevyn ai key [--backend <muse|openai|gemini>]
+ *                                which provider's key (default muse)
  *   sevyn ai key                 read the key from stdin
  *   sevyn ai key --file <path>   read the key from a file (the file
  *                                is unlinked right after, like the
@@ -4422,25 +4447,42 @@ static int write_key_file(const char *key)
  * The key is never printed. */
 static int cmd_ai_key(int argc, char **argv)
 {
-    if (argc == 4 && strcmp(argv[3], "--clear") == 0) {
-        const char *path = ai_key_path();
-        if (unlink(path) != 0 && errno != ENOENT) {
-            fprintf(stderr, "error: cannot clear the Muse API key: %s\n",
-                    strerror(errno));
+    /* P9f: --backend <id> comes first, before --file / --clear /
+     * stdin. An unknown id is a usage error, not a silent muse. */
+    const char *backend = "muse";
+    int i = 3;
+    if (argc >= 5 && strcmp(argv[3], "--backend") == 0) {
+        backend = argv[4];
+        if (strcmp(backend, "muse") != 0 &&
+            strcmp(backend, "openai") != 0 &&
+            strcmp(backend, "gemini") != 0) {
+            fprintf(stderr,
+                    "error: unknown AI backend %s (want muse, openai, "
+                    "or gemini)\n",
+                    backend);
             return 1;
         }
-        printf("Muse API key cleared\n");
+        i = 5;
+    }
+    if (argc == i + 1 && strcmp(argv[i], "--clear") == 0) {
+        const char *path = ai_key_path_for(backend);
+        if (unlink(path) != 0 && errno != ENOENT) {
+            fprintf(stderr, "error: cannot clear the %s API key: %s\n",
+                    ai_key_label(backend), strerror(errno));
+            return 1;
+        }
+        printf("%s API key cleared\n", ai_key_label(backend));
         return 0;
     }
     char key[AI_KEY_MAX + 1];
-    if (argc == 5 && strcmp(argv[3], "--file") == 0) {
-        if (read_password_file(argv[4], key, sizeof(key)) != 0) {
+    if (argc == i + 2 && strcmp(argv[i], "--file") == 0) {
+        if (read_password_file(argv[i + 1], key, sizeof(key)) != 0) {
             fprintf(stderr,
-                    "error: cannot read the Muse API key from %s\n",
-                    argv[4]);
+                    "error: cannot read the %s API key from %s\n",
+                    ai_key_label(backend), argv[i + 1]);
             return 1;
         }
-    } else if (argc == 3) {
+    } else if (argc == i) {
         if (isatty(STDIN_FILENO)) {
             fprintf(stderr,
                     "error: pass the key via stdin or --file <path>\n");
@@ -4457,20 +4499,21 @@ static int cmd_ai_key(int argc, char **argv)
         if (p != key)
             memmove(key, p, strlen(p) + 1);
         if (key[0] == '\0') {
-            fprintf(stderr, "error: empty Muse API key\n");
+            fprintf(stderr, "error: empty %s API key\n",
+                    ai_key_label(backend));
             return 1;
         }
     } else {
         return usage();
     }
-    if (write_key_file(key) != 0) {
-        fprintf(stderr, "error: cannot save the Muse API key: %s\n",
-                strerror(errno));
+    if (write_key_file(key, backend) != 0) {
+        fprintf(stderr, "error: cannot save the %s API key: %s\n",
+                ai_key_label(backend), strerror(errno));
         return 1;
     }
     /* Scrub the key from this process's memory before returning. */
     memset(key, 0, sizeof(key));
-    printf("Muse API key saved\n");
+    printf("%s API key saved\n", ai_key_label(backend));
     return 0;
 }
 

@@ -394,6 +394,17 @@ gcc -O2 -Wall -Wextra -I"$ROOT/loader" -o "$BUILD_TMP/sevyn-aid" \
 gcc -O2 -Wall -Wextra -I"$ROOT/loader" -o "$BUILD_TMP/muse-ai" \
   "$ROOT/ai/muse-ai.c" "$ROOT/loader/json.c" -lssl -lcrypto
 
+# The openai-ai + gemini-ai backends (P9f): the same bridge for
+# ChatGPT (OpenAI Chat Completions) and Gemini (generateContent).
+# Same build as muse-ai (TLS + JSON + the agent loop); the keys
+# live in /data/ai/openai-key and /data/ai/gemini-key, entered per
+# device like the Muse key — never in the image. Their .limits
+# files ship with the backends directory copy below.
+gcc -O2 -Wall -Wextra -I"$ROOT/loader" -o "$BUILD_TMP/openai-ai" \
+  "$ROOT/ai/openai-ai.c" "$ROOT/loader/json.c" -lssl -lcrypto
+gcc -O2 -Wall -Wextra -I"$ROOT/loader" -o "$BUILD_TMP/gemini-ai" \
+  "$ROOT/ai/gemini-ai.c" "$ROOT/loader/json.c" -lssl -lcrypto
+
 # The relay agent (Phase 2): the Rust TCP agent that takes tasks
 # from the cloud agent and drives them through the daemon's SESSION
 # verb. Release + --locked (the workspace lockfile must cover the
@@ -993,6 +1004,8 @@ python3 "$ROOT/image/copy-closure.py" \
   "$BUILD_TMP/sevyn-mountd:/usr/local/bin/sevyn-mountd" \
   "$BUILD_TMP/sevyn-aid:/usr/local/bin/sevyn-aid" \
   "$BUILD_TMP/muse-ai:/usr/share/sevyn/ai/backends/muse-ai" \
+  "$BUILD_TMP/openai-ai:/usr/share/sevyn/ai/backends/openai-ai" \
+  "$BUILD_TMP/gemini-ai:/usr/share/sevyn/ai/backends/gemini-ai" \
   "$BUILD_TMP/sevyn-updated:/usr/local/bin/sevyn-updated" \
   "$BUILD_TMP/sevyn:/usr/local/bin/sevyn" \
   "$BUILD_TMP/sevyn-camd:/usr/local/bin/sevyn-camd" \
