@@ -3023,6 +3023,15 @@ async function main() {
         "no Terminal frame band",
       );
     }
+    // Save the Terminal's band from the active check. The Calculator
+    // covers part of the Terminal's title bar when it launches, so
+    // re-finding the band in the inactive shot is unreliable:
+    // findWindowHeader picks the dense body region over the
+    // partially-covered title bar (the title bar holds only
+    // ~321-381 header px/row vs the 399 threshold set by the body's
+    // 799). The Terminal does not move when the Calculator launches,
+    // so the active band is the right geometry for the dim check.
+    const activeBand = lBand;
     // Launch the Calculator: a second window, on top and focused,
     // so the Terminal goes inactive. Its band is found by its
     // frame colour (violet); the surface id comes from the
@@ -3070,7 +3079,11 @@ async function main() {
         }
       }
       lFrame = await shot(b.qmp, join(OUT, "genesis-shot-frame-inactive.ppm"));
-      lBand = findTermHeader(lFrame);
+      // Reuse the active band: re-finding here picks the Terminal's
+      // body (the title bar is partly covered by the Calculator, so
+      // its header count falls below findWindowHeader's threshold).
+      // Fall back to a fresh find only if there is no active band.
+      lBand = activeBand ?? findTermHeader(lFrame);
       if (lBand) {
         const c = buttonColours(lFrame, lBand, {
           close: TRAFFIC_INACTIVE_RGB,
@@ -3516,6 +3529,45 @@ async function main() {
           // grid slot.
           await appdCmd(b, "CLOSE files", /APPD CLOSE OK files/);
           await sleep(2000);
+          // The Terminal (relaunched for §1j, 800x500 at the
+          // top-left) covers the first desktop grid slot, so the
+          // dropped file's icon — rendered at that slot — is hidden
+          // behind it. Move the Terminal down 200px so the slot is
+          // visible before screenshotting the icon. (The shell does
+          // render the icon on the STOPPED re-list; it is only
+          // occluded here.) Two attempts, verified by the band moving.
+          let deskTermMoved = false;
+          for (let deskAttempt = 0; deskAttempt < 2 && !deskTermMoved; deskAttempt++) {
+            const deskTermShot = await shot(
+              b.qmp,
+              join(OUT, `genesis-shot-drag-desktop-term-${deskAttempt}.ppm`),
+            );
+            const deskTermBand = findTermHeader(deskTermShot);
+            if (!deskTermBand) break;
+            const deskTermStart = dragStartPoint(
+              deskTermShot,
+              deskTermBand,
+              ...TERM_HEADER_RGB,
+              TERM_MATCH_TOL,
+            );
+            if (!deskTermStart) break;
+            await dragPointer(
+              deskTermStart.x,
+              deskTermStart.y,
+              deskTermStart.x,
+              deskTermStart.y + 200,
+              W,
+              H,
+            );
+            await sleep(1000);
+            const deskAfterShot = await shot(
+              b.qmp,
+              join(OUT, `genesis-shot-drag-desktop-term-after-${deskAttempt}.ppm`),
+            );
+            const deskAfterBand = findTermHeader(deskAfterShot);
+            deskTermMoved =
+              !!deskAfterBand && deskAfterBand.top >= deskTermBand.top + 150;
+          }
           const deskShot = await shot(b.qmp, join(OUT, "genesis-shot-drag-desktop.ppm"));
           const deskIcon = colorBox(deskShot, 255, 255, 255, 12, {
             x0: 50,
