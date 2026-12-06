@@ -3758,7 +3758,9 @@ async function waitForMusicScan() {
   await checkAsync("music: search filters the grid", async () => {
     loadMusicAs(musicFilesHandler());
     await waitForMusicScan();
-    tapText("Search albums, artists, or songs", 14);
+    // The search placeholder renders at body 13, the input's own
+    // typeStyle("body") size — the 14 here went stale in the P2 facelift.
+    tapText("Search albums, artists, or songs", 13);
     type("zzz");
     await flush();
     let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
