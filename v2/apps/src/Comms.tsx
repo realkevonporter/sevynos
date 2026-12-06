@@ -6,16 +6,21 @@
 // the Matrix account, E2EE crypto, and call signaling). Names are
 // WORKING TITLES — Kevon picks the final names later.
 //
-//   messages — the iMessage equivalent: rooms, threads, send.
+//   messages — the iMessage equivalent: a two-pane room list +
+//              thread with push updates (P4), bubbles with sender,
+//              time, and encrypted/sent state.
 //   calls    — the FaceTime equivalent: voice + video calls in one
 //              app, with a voice/video toggle (Kevon, 2026-12-04) and a
 //              legacy/MatrixRTC toggle for Element X users (P5).
 //
-// The renderer is synchronous and the apps have no timers (the
-// established pattern): reads happen on mount and on explicit
-// Refresh, and after every action (login/send/answer/hangup).
-// Incoming messages and calls appear on Refresh — a poll timer is
-// follow-up work, not M10.
+// The apps have no timers (the established pattern): reads happen
+// on mount and on explicit Refresh, and after every action
+// (login/send/answer/hangup). Messages additionally subscribes to
+// the host push feed on mount (P4: Sevyn.subscribeComms, owned by
+// the socket piece) and re-reads only the changed room on each
+// event; without the host API it falls back to the mount + Refresh
+// reads. There is no polling loop. Typing is a follow-up (it needs
+// a typing-notify verb, not built here).
 //
 // Login: "Sign in with Sevyn ID" first (P3) — the app drives the
 // hosted MAS pages in a WebView (the same capture as `sevyn id`:
@@ -34,10 +39,11 @@
 // device (Kevon's call, see M10_PLAN.md §8).
 
 import * as React from "react";
-import { View, Text, Pressable, ScrollView, TextInput } from "./host";
+import { View, Text, Image, Pressable, ScrollView, TextInput } from "./host";
 import { runCli, runCliAsync } from "./cli";
-import { resolveAccent, tokens, typeStyle, useTheme } from "./theme";
+import { resolveAccent, stateStyle, tokens, typeStyle, useTheme } from "./theme";
 import type { ModeColors } from "./theme";
+import { symbolDarkPath, symbolPath } from "./icons";
 import { WebView, type WebViewNavigationState } from "../../rn/renderer/webview";
 import { SevynIdFlow, type SevynIdFlowState } from "../../shell/src/sevyn-id-flow";
 
@@ -133,15 +139,66 @@ function readRcs(): { staged: boolean; state: string; detail: string } | null {
   );
 }
 
+/** One timeline event from the host push feed (P4 socket piece). */
+type CommsTimelineEvent = {
+  roomId: string;
+  eventId: string;
+  type: string;
+  sender: string;
+  body: string | null;
+  ts: number;
+};
+
+/** The host side of the P4 push feed — optional until the socket
+ * piece lands: the UI guards with a typeof check and falls back to
+ * the mount + Refresh reads. */
+type CommsHost = {
+  subscribeComms?: (onEvent: (ev: CommsTimelineEvent) => void) => () => void;
+};
+
+/** A message time as HH:MM today, M/D HH:MM before that — manual
+ * padding, no locale calls (the host is Hermes). */
+function formatMessageTime(ts: number): string {
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return "";
+  const pad = (n: number): string => (n < 10 ? "0" + n : "" + n);
+  const hm = pad(d.getHours()) + ":" + pad(d.getMinutes());
+  const now = new Date();
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  if (sameDay) return hm;
+  return d.getMonth() + 1 + "/" + d.getDate() + " " + hm;
+}
+
+/** A sender id as the short handle shown on a bubble — the local
+ * part of a Sevyn ID ("@bob:sevynid.com" → "bob"). The full id
+ * stays the identity; this is display only. */
+function shortSender(sender: string): string {
+  if (sender.startsWith("@")) {
+    const bare = sender.slice(1);
+    const colon = bare.indexOf(":");
+    return colon >= 0 ? bare.slice(0, colon) : bare;
+  }
+  return sender;
+}
+
 /** The style table for the three components below, built from
  * the theme: bodies from the palette, primary buttons + own-message
  * bubbles from the user's accent fill (with its onFill label).
- * The login flow, toggles and call layout are untouched. */
+ * The login flow, toggles and call layout are untouched. The
+ * Messages two-pane styles live here too: the list pane is the
+ * sunken sidebar (the Files sidebar precedent), the thread pane
+ * the app body, the selected room the P2 active state (the accent
+ * tint at the selection alpha — see theme.stateStyle), and the
+ * avatars the accent fill only while selected. */
 function commsStyles(
   colors: ModeColors,
   accentFill: string,
   accentOnFill: string,
   danger: string,
+  selectedBg: string,
 ) {
   return {
     page: { flex: 1, backgroundColor: colors.appBody, padding: 20 },
@@ -240,6 +297,112 @@ function commsStyles(
       color: colors.textSecondary,
       marginBottom: 2,
     },
+    bubbleMetaMe: {
+      ...typeStyle("callout"),
+      color: accentOnFill,
+      marginTop: 4,
+      textAlign: "right",
+    },
+    bubbleMetaThem: {
+      ...typeStyle("callout"),
+      color: colors.textMuted,
+      marginTop: 4,
+    },
+    // Messages two-pane (P4): list left, thread right.
+    messagesRoot: {
+      flex: 1,
+      flexDirection: "row",
+      backgroundColor: colors.appBody,
+    },
+    listPane: {
+      width: 300,
+      backgroundColor: colors.sunken,
+      padding: 16,
+    },
+    threadPane: {
+      flex: 1,
+      backgroundColor: colors.appBody,
+      padding: 16,
+    },
+    listHeaderRow: {
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "space-between",
+    },
+    headerButton: {
+      backgroundColor: colors.hover,
+      borderRadius: 10,
+      padding: 10,
+      alignItems: "center",
+    },
+    searchRow: {
+      flexDirection: "row",
+      alignItems: "center",
+      backgroundColor: colors.elevated,
+      borderRadius: 10,
+      paddingLeft: 10,
+      paddingRight: 10,
+      marginBottom: 10,
+    },
+    searchInput: {
+      flex: 1,
+      padding: 10,
+      ...typeStyle("title3"),
+      color: colors.textPrimary,
+    },
+    listScroll: { flex: 1 },
+    threadScroll: { flex: 1 },
+    roomSelected: { backgroundColor: selectedBg },
+    roomRowInner: { flexDirection: "row", alignItems: "center" },
+    roomTextCol: { flex: 1, marginLeft: 10 },
+    roomNameRow: { flexDirection: "row", alignItems: "center" },
+    roomTime: {
+      ...typeStyle("callout"),
+      color: colors.textMuted,
+      marginLeft: 8,
+    },
+    avatar: {
+      width: 36,
+      height: 36,
+      borderRadius: 18,
+      alignItems: "center",
+      justifyContent: "center",
+    },
+    avatarPlain: { backgroundColor: colors.hover },
+    avatarSelected: { backgroundColor: accentFill },
+    avatarText: {
+      ...typeStyle("title3"),
+      fontWeight: "700",
+      color: colors.textPrimary,
+    },
+    avatarTextSelected: {
+      ...typeStyle("title3"),
+      fontWeight: "700",
+      color: accentOnFill,
+    },
+    buttonRow: {
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "center",
+    },
+    composerRow: { flexDirection: "row", alignItems: "center", marginTop: 12 },
+    composerInput: {
+      flex: 1,
+      backgroundColor: colors.elevated,
+      borderRadius: 10,
+      padding: 12,
+      ...typeStyle("title3"),
+      color: colors.textPrimary,
+      marginRight: 8,
+    },
+    sendButton: {
+      backgroundColor: accentFill,
+      borderRadius: 10,
+      padding: 12,
+      paddingLeft: 16,
+      paddingRight: 16,
+      alignItems: "center",
+    },
   };
 }
 
@@ -251,6 +414,7 @@ function useCommsStyles() {
     accentFill,
     resolveAccent(accent, mode).onFill,
     tokens.color.danger[mode],
+    stateStyle(mode, "active", accent).backgroundColor || colors.hover,
   );
 }
 
@@ -450,6 +614,221 @@ function LoginForm(props: {
   );
 }
 
+type MessagesTwoPaneProps = {
+  status: Status;
+  rooms: Room[];
+  roomId: string | null;
+  messages: Msg[];
+  draft: string;
+  dmTarget: string;
+  query: string;
+  error: string;
+  rcs: { staged: boolean; state: string; detail: string } | null;
+  onOpenRoom: (id: string) => void;
+  onRefresh: () => void;
+  onSend: () => void;
+  onStartDm: () => void;
+  onLogout: () => void;
+  setDraft: (s: string) => void;
+  setDmTarget: (s: string) => void;
+  setQuery: (s: string) => void;
+};
+
+/** Messages in the P2 design (P4): the room list on the left, the
+ * open thread on the right — both visible at once, so opening a
+ * room never leaves the list. The header keeps the one Refresh
+ * (the mount + Refresh reads stay the fallback when the host push
+ * feed is absent), the rows keep the room name + encrypted mark +
+ * last-message preview, and the bubbles carry sender + time +
+ * encrypted/sent state. No Matrix branding here: the signed-in
+ * line shows the Sevyn ID handle only, never the homeserver URL.
+ *
+ * Read state, honestly: `sevyn comms messages` carries no read
+ * receipts, so an own message shows "Sent" (it is on the server
+ * timeline — confirmed, not guessed) rather than a fabricated
+ * "Read". True read receipts need a receipt verb — follow-up. */
+function MessagesTwoPane(props: MessagesTwoPaneProps): React.ReactElement {
+  const S = useCommsStyles();
+  const { mode } = useTheme();
+  // Transport / search glyphs: dark on light surfaces, white on
+  // dark ones (the existing symbolDarkPath pattern, mode-aware —
+  // the same helper Music uses).
+  const glyph = (icon: string): string =>
+    mode === "light" ? symbolDarkPath(icon) : symbolPath(icon);
+  const selectedRoom = props.roomId
+    ? props.rooms.find((r) => r.roomId === props.roomId) || null
+    : null;
+  const needle = props.query.trim().toLowerCase();
+  const visibleRooms = needle
+    ? props.rooms.filter(
+        (r) =>
+          r.name.toLowerCase().includes(needle) ||
+          (r.lastMessage ? r.lastMessage.body.toLowerCase().includes(needle) : false),
+      )
+    : props.rooms;
+
+  return (
+    <View style={S.messagesRoot}>
+      <View style={S.listPane}>
+        <View style={S.listHeaderRow}>
+          <Text style={S.title}>Messages</Text>
+          <Pressable style={S.headerButton} onPress={props.onRefresh}>
+            <Text style={S.ghostText}>Refresh</Text>
+          </Pressable>
+        </View>
+        <Text style={S.meta}>
+          Logged in as {props.status.sevynIdHandle || props.status.userId}
+        </Text>
+        <Text style={S.sub}>End-to-end encrypted.</Text>
+        <View style={S.searchRow}>
+          <Image source={glyph("search")} style={{ width: 20, height: 20 }} />
+          <TextInput
+            style={S.searchInput}
+            placeholder="Search conversations"
+            value={props.query}
+            onChangeText={props.setQuery}
+          />
+        </View>
+        <TextInput
+          style={S.input}
+          placeholder="@friend:sevynid.com"
+          value={props.dmTarget}
+          onChangeText={props.setDmTarget}
+        />
+        <Pressable style={S.button} onPress={props.onStartDm}>
+          <View style={S.buttonRow}>
+            <Image
+              source={glyph("plus")}
+              style={{ width: 16, height: 16, marginRight: 6 }}
+            />
+            <Text style={S.buttonText}>New message</Text>
+          </View>
+        </Pressable>
+        <ScrollView style={S.listScroll}>
+          <Text style={S.section}>CONVERSATIONS</Text>
+          {visibleRooms.length === 0 ? (
+            <Text style={S.note}>
+              {needle
+                ? "No conversations match that search."
+                : "No conversations yet — they appear here after your first sync. Tap Refresh if you just logged in."}
+            </Text>
+          ) : (
+            visibleRooms.map((r) => {
+              const selected = r.roomId === props.roomId;
+              const initial = (r.name || "?").charAt(0).toUpperCase();
+              return (
+                <Pressable
+                  key={r.roomId}
+                  style={selected ? [S.card, S.roomSelected] : S.card}
+                  onPress={() => props.onOpenRoom(r.roomId)}
+                >
+                  <View style={S.roomRowInner}>
+                    <View style={[S.avatar, selected ? S.avatarSelected : S.avatarPlain]}>
+                      <Text style={selected ? S.avatarTextSelected : S.avatarText}>
+                        {initial}
+                      </Text>
+                    </View>
+                    <View style={S.roomTextCol}>
+                      <View style={S.roomNameRow}>
+                        <View style={{ flex: 1 }}>
+                          <Text style={S.name}>
+                            {r.name}
+                            {r.encrypted ? " · encrypted" : ""}
+                          </Text>
+                        </View>
+                        {r.lastMessage ? (
+                          <Text style={S.roomTime}>
+                            {formatMessageTime(r.lastMessage.ts)}
+                          </Text>
+                        ) : null}
+                      </View>
+                      {r.lastMessage ? (
+                        <Text style={S.body} numberOfLines={1}>
+                          {r.lastMessage.body}
+                        </Text>
+                      ) : (
+                        <Text style={S.meta}>No messages yet</Text>
+                      )}
+                    </View>
+                  </View>
+                </Pressable>
+              );
+            })
+          )}
+          {props.rcs ? (
+            <View>
+              <Text style={S.section}>TEXTING IPHONES (RCS)</Text>
+              <View style={S.card}>
+                <Text style={S.name}>RCS — carrier setup required</Text>
+                <Text style={S.body}>{props.rcs.detail}</Text>
+              </View>
+            </View>
+          ) : null}
+        </ScrollView>
+        {props.error ? <Text style={S.error}>{props.error}</Text> : null}
+        <Pressable style={S.ghost} onPress={props.onLogout}>
+          <Text style={S.ghostText}>Log out</Text>
+        </Pressable>
+      </View>
+      <View style={S.threadPane}>
+        {selectedRoom ? (
+          <React.Fragment>
+            <Text style={S.name}>{selectedRoom.name}</Text>
+            <Text style={S.meta}>
+              {selectedRoom.encrypted ? "End-to-end encrypted" : "Not encrypted"}
+              {" · "}
+              {selectedRoom.members.length}{" "}
+              {selectedRoom.members.length === 1 ? "member" : "members"}
+            </Text>
+            <ScrollView style={S.threadScroll}>
+              {props.messages.length === 0 ? (
+                <Text style={S.note}>No messages yet.</Text>
+              ) : (
+                props.messages.map((m) => {
+                  const mine = m.sender === props.status.userId;
+                  const meta =
+                    formatMessageTime(m.ts) +
+                    (m.encrypted ? " · Encrypted" : "") +
+                    (mine ? " · Sent" : "");
+                  return (
+                    <View key={m.eventId} style={mine ? S.bubbleMe : S.bubbleThem}>
+                      {!mine ? (
+                        <Text style={S.sender}>{shortSender(m.sender)}</Text>
+                      ) : null}
+                      <Text style={mine ? S.bubbleTextMe : S.bubbleTextThem}>
+                        {m.body ?? (m.encrypted ? "Encrypted — still decrypting…" : "")}
+                      </Text>
+                      <Text style={mine ? S.bubbleMetaMe : S.bubbleMetaThem}>{meta}</Text>
+                    </View>
+                  );
+                })
+              )}
+            </ScrollView>
+            <View style={S.composerRow}>
+              <TextInput
+                style={S.composerInput}
+                placeholder="Write a message…"
+                value={props.draft}
+                onChangeText={props.setDraft}
+              />
+              <Pressable style={S.sendButton} onPress={props.onSend}>
+                <Text style={S.buttonText}>Send</Text>
+              </Pressable>
+            </View>
+          </React.Fragment>
+        ) : (
+          <View>
+            <Text style={S.section}>Select a conversation</Text>
+            <Text style={S.note}>
+              Choose a conversation on the left to read it — or start a new message.
+            </Text>
+          </View>
+        )}
+      </View>
+    </View>
+  );
+}
+
 export function Comms(): React.ReactElement {
   const S = useCommsStyles();
   const mode = Sevyn.appId; // messages | calls
@@ -473,8 +852,36 @@ export function Comms(): React.ReactElement {
   const [draft, setDraft] = React.useState<string>("");
   const [target, setTarget] = React.useState<string>("");
   const [dmTarget, setDmTarget] = React.useState<string>("");
+  const [query, setQuery] = React.useState<string>("");
   const [error, setError] = React.useState<string>("");
   const [rcs, setRcs] = React.useState(() => readRcs());
+
+  // P4 push: subscribe to the host's comms timeline feed on mount
+  // (the socket piece owns the host API) and re-read only the
+  // changed room on each event — the room list entry via
+  // `sevyn comms rooms` (there is no per-room list read) and the
+  // open thread via `sevyn comms messages <room>` when the event's
+  // room is the open one. The ref carries the open room into the
+  // once-mounted callback; the cleanup unsubscribes on unmount.
+  // No polling loop: when the host API is absent the typeof guard
+  // leaves the mount + Refresh reads as the fallback.
+  const roomIdRef = React.useRef<string | null>(roomId);
+  roomIdRef.current = roomId;
+  React.useEffect(() => {
+    const host = Sevyn as unknown as CommsHost;
+    if (typeof host.subscribeComms !== "function") return undefined;
+    const unsub = host.subscribeComms((ev) => {
+      if (!ev || typeof ev.roomId !== "string" || !ev.roomId) return;
+      Sevyn.log("COMMS event room=" + ev.roomId + " type=" + (ev.type || "?"));
+      setRooms(readRooms());
+      if (roomIdRef.current === ev.roomId) {
+        setMessages(readMessages(ev.roomId));
+      }
+    });
+    return () => {
+      unsub();
+    };
+  }, []);
 
   function refresh(): void {
     const st = readStatus();
@@ -594,13 +1001,39 @@ export function Comms(): React.ReactElement {
   const incoming = calls.find((c) => c.state === "incoming");
   const active = calls.find((c) => c.state === "connected" || c.state === "ringing");
 
+  // Logged-in Messages is the two-pane app (P4); the scroll view
+  // below serves the login form and Calls only.
+  if (!isCalls && status && status.loggedIn) {
+    return (
+      <MessagesTwoPane
+        status={status}
+        rooms={rooms}
+        roomId={roomId}
+        messages={messages}
+        draft={draft}
+        dmTarget={dmTarget}
+        query={query}
+        error={error}
+        rcs={rcs}
+        onOpenRoom={openRoom}
+        onRefresh={refresh}
+        onSend={send}
+        onStartDm={startDm}
+        onLogout={logout}
+        setDraft={setDraft}
+        setDmTarget={setDmTarget}
+        setQuery={setQuery}
+      />
+    );
+  }
+
   return (
     <ScrollView style={S.page}>
       <Text style={S.title}>{title}</Text>
       <Text style={S.sub}>
         {isCalls
           ? "Calls over Matrix — SevynOS to SevynOS, Element X via MatrixRTC."
-          : "Messages over Matrix — end-to-end encrypted."}
+          : "Messages — end-to-end encrypted."}
       </Text>
 
       {!status || !status.loggedIn ? (
@@ -614,223 +1047,140 @@ export function Comms(): React.ReactElement {
             <Text style={S.ghostText}>Refresh</Text>
           </Pressable>
 
-          {isCalls ? (
-            <View>
-              {incoming ? (
+          <View>
+            {incoming ? (
+              <View style={S.card}>
+                <Text style={S.name}>
+                  Incoming {incoming.video ? "video" : "voice"} call
+                  {incoming.rtc ? " (MatrixRTC)" : ""}
+                </Text>
+                <Text style={S.body}>From {incoming.peer || "unknown"}</Text>
+                <Pressable style={S.button} onPress={() => answer(incoming.callId)}>
+                  <Text style={S.buttonText}>Answer</Text>
+                </Pressable>
+                <Pressable
+                  style={[S.ghost, S.danger]}
+                  onPress={() => hangup(incoming.callId)}
+                >
+                  <Text style={[S.ghostText, { color: "#ffffff" }]}>Decline</Text>
+                </Pressable>
+              </View>
+            ) : null}
+            {active && !incoming ? (
+              <View style={S.card}>
+                <Text style={S.name}>
+                  {active.video ? "Video call" : "Voice call"} — {active.state}
+                  {active.rtc ? " (MatrixRTC)" : ""}
+                </Text>
+                <Text style={S.body}>With {active.peer || "unknown"}</Text>
+                <Text style={S.meta}>
+                  {active.media === "connected"
+                    ? "Media connected"
+                    : active.media === "connecting"
+                      ? "Connecting media…"
+                      : "No media yet"}
+                </Text>
+                {wantVideo ? (
+                  <Text style={S.note}>
+                    Video shows in the call window (Chromium) — this window holds the
+                    controls.
+                  </Text>
+                ) : null}
+                <Pressable
+                  style={[S.ghost, S.danger]}
+                  onPress={() => hangup(active.callId)}
+                >
+                  <Text style={[S.ghostText, { color: "#ffffff" }]}>Hang up</Text>
+                </Pressable>
+              </View>
+            ) : null}
+            {!incoming && !active ? (
+              <View>
+                <Text style={S.section}>START A CALL</Text>
                 <View style={S.card}>
-                  <Text style={S.name}>
-                    Incoming {incoming.video ? "video" : "voice"} call
-                    {incoming.rtc ? " (MatrixRTC)" : ""}
-                  </Text>
-                  <Text style={S.body}>From {incoming.peer || "unknown"}</Text>
-                  <Pressable style={S.button} onPress={() => answer(incoming.callId)}>
-                    <Text style={S.buttonText}>Answer</Text>
-                  </Pressable>
-                  <Pressable
-                    style={[S.ghost, S.danger]}
-                    onPress={() => hangup(incoming.callId)}
-                  >
-                    <Text style={[S.ghostText, { color: "#ffffff" }]}>Decline</Text>
-                  </Pressable>
-                </View>
-              ) : null}
-              {active && !incoming ? (
-                <View style={S.card}>
-                  <Text style={S.name}>
-                    {active.video ? "Video call" : "Voice call"} — {active.state}
-                    {active.rtc ? " (MatrixRTC)" : ""}
-                  </Text>
-                  <Text style={S.body}>With {active.peer || "unknown"}</Text>
-                  <Text style={S.meta}>
-                    {active.media === "connected"
-                      ? "Media connected"
-                      : active.media === "connecting"
-                        ? "Connecting media…"
-                        : "No media yet"}
-                  </Text>
-                  {wantVideo ? (
-                    <Text style={S.note}>
-                      Video shows in the call window (Chromium) — this window holds the
-                      controls.
-                    </Text>
-                  ) : null}
-                  <Pressable
-                    style={[S.ghost, S.danger]}
-                    onPress={() => hangup(active.callId)}
-                  >
-                    <Text style={[S.ghostText, { color: "#ffffff" }]}>Hang up</Text>
-                  </Pressable>
-                </View>
-              ) : null}
-              {!incoming && !active ? (
-                <View>
-                  <Text style={S.section}>START A CALL</Text>
-                  <View style={S.card}>
-                    <View style={S.toggleRow}>
-                      <Pressable
-                        style={[
-                          S.toggle,
-                          wantVideo ? S.toggleOn : S.toggleOff,
-                          { marginRight: 6 },
-                        ]}
-                        onPress={() => setWantVideo(true)}
-                      >
-                        <Text style={wantVideo ? S.buttonText : S.ghostText}>Video</Text>
-                      </Pressable>
-                      <Pressable
-                        style={[
-                          S.toggle,
-                          !wantVideo ? S.toggleOn : S.toggleOff,
-                          { marginLeft: 6 },
-                        ]}
-                        onPress={() => setWantVideo(false)}
-                      >
-                        <Text style={!wantVideo ? S.buttonText : S.ghostText}>Voice</Text>
-                      </Pressable>
-                    </View>
-                    <View style={S.toggleRow}>
-                      <Pressable
-                        style={[
-                          S.toggle,
-                          !wantMatrixRtc ? S.toggleOn : S.toggleOff,
-                          { marginRight: 6 },
-                        ]}
-                        onPress={() => setWantMatrixRtc(false)}
-                      >
-                        <Text style={!wantMatrixRtc ? S.buttonText : S.ghostText}>
-                          Legacy
-                        </Text>
-                      </Pressable>
-                      <Pressable
-                        style={[
-                          S.toggle,
-                          wantMatrixRtc ? S.toggleOn : S.toggleOff,
-                          { marginLeft: 6 },
-                        ]}
-                        onPress={() => setWantMatrixRtc(true)}
-                      >
-                        <Text style={wantMatrixRtc ? S.buttonText : S.ghostText}>
-                          MatrixRTC
-                        </Text>
-                      </Pressable>
-                    </View>
-                    <TextInput
-                      style={S.input}
-                      placeholder="@friend:sevynid.com or room ID"
-                      value={target}
-                      onChangeText={setTarget}
-                    />
-                    <Pressable style={S.button} onPress={startCall}>
-                      <Text style={S.buttonText}>
-                        Call {wantVideo ? "(video)" : "(voice)"}
+                  <View style={S.toggleRow}>
+                    <Pressable
+                      style={[
+                        S.toggle,
+                        wantVideo ? S.toggleOn : S.toggleOff,
+                        { marginRight: 6 },
+                      ]}
+                      onPress={() => setWantVideo(true)}
+                    >
+                      <Text style={wantVideo ? S.buttonText : S.ghostText}>Video</Text>
+                    </Pressable>
+                    <Pressable
+                      style={[
+                        S.toggle,
+                        !wantVideo ? S.toggleOn : S.toggleOff,
+                        { marginLeft: 6 },
+                      ]}
+                      onPress={() => setWantVideo(false)}
+                    >
+                      <Text style={!wantVideo ? S.buttonText : S.ghostText}>Voice</Text>
+                    </Pressable>
+                  </View>
+                  <View style={S.toggleRow}>
+                    <Pressable
+                      style={[
+                        S.toggle,
+                        !wantMatrixRtc ? S.toggleOn : S.toggleOff,
+                        { marginRight: 6 },
+                      ]}
+                      onPress={() => setWantMatrixRtc(false)}
+                    >
+                      <Text style={!wantMatrixRtc ? S.buttonText : S.ghostText}>
+                        Legacy
                       </Text>
                     </Pressable>
-                    <Text style={S.note}>
-                      Legacy calls go to SevynOS users and Element Web/Desktop. MatrixRTC
-                      calls go to Element X users, via LiveKit.
-                    </Text>
+                    <Pressable
+                      style={[
+                        S.toggle,
+                        wantMatrixRtc ? S.toggleOn : S.toggleOff,
+                        { marginLeft: 6 },
+                      ]}
+                      onPress={() => setWantMatrixRtc(true)}
+                    >
+                      <Text style={wantMatrixRtc ? S.buttonText : S.ghostText}>
+                        MatrixRTC
+                      </Text>
+                    </Pressable>
                   </View>
-                  {calls.length > 0 ? (
-                    <View>
-                      <Text style={S.section}>RECENT CALLS</Text>
-                      {calls.slice(-5).map((c) => (
-                        <View key={c.callId} style={S.card}>
-                          <Text style={S.name}>
-                            {c.video ? "Video" : "Voice"} · {c.state}
-                            {c.rtc ? " · MatrixRTC" : ""}
-                          </Text>
-                          <Text style={S.meta}>
-                            {c.direction} · {c.peer || c.roomId}
-                          </Text>
-                        </View>
-                      ))}
-                    </View>
-                  ) : null}
-                </View>
-              ) : null}
-            </View>
-          ) : roomId ? (
-            <View>
-              <Pressable style={S.ghost} onPress={() => setRoomId(null)}>
-                <Text style={S.ghostText}>← All conversations</Text>
-              </Pressable>
-              <Text style={S.section}>
-                {(rooms.find((r) => r.roomId === roomId) || { name: roomId }).name}
-              </Text>
-              {messages.length === 0 ? (
-                <Text style={S.note}>No messages yet.</Text>
-              ) : (
-                messages.map((m) => {
-                  const mine = m.sender === status.userId;
-                  return (
-                    <View key={m.eventId} style={mine ? S.bubbleMe : S.bubbleThem}>
-                      {!mine ? <Text style={S.sender}>{m.sender}</Text> : null}
-                      <Text style={mine ? S.bubbleTextMe : S.bubbleTextThem}>
-                        {m.body ?? (m.encrypted ? "Encrypted — still decrypting…" : "")}
-                      </Text>
-                    </View>
-                  );
-                })
-              )}
-              <TextInput
-                style={S.input}
-                placeholder="Write a message…"
-                value={draft}
-                onChangeText={setDraft}
-              />
-              <Pressable style={S.button} onPress={send}>
-                <Text style={S.buttonText}>Send</Text>
-              </Pressable>
-            </View>
-          ) : (
-            <View>
-              <Text style={S.section}>CONVERSATIONS</Text>
-              <TextInput
-                style={S.input}
-                placeholder="@friend:sevynid.com"
-                value={dmTarget}
-                onChangeText={setDmTarget}
-              />
-              <Pressable style={S.button} onPress={startDm}>
-                <Text style={S.buttonText}>New message</Text>
-              </Pressable>
-              {rooms.length === 0 ? (
-                <Text style={S.note}>
-                  No conversations yet — they appear here after your first sync. Tap
-                  Refresh if you just logged in.
-                </Text>
-              ) : (
-                rooms.map((r) => (
-                  <Pressable
-                    key={r.roomId}
-                    style={S.card}
-                    onPress={() => openRoom(r.roomId)}
-                  >
-                    <Text style={S.name}>
-                      {r.name}
-                      {r.encrypted ? " · encrypted" : ""}
+                  <TextInput
+                    style={S.input}
+                    placeholder="@friend:sevynid.com or room ID"
+                    value={target}
+                    onChangeText={setTarget}
+                  />
+                  <Pressable style={S.button} onPress={startCall}>
+                    <Text style={S.buttonText}>
+                      Call {wantVideo ? "(video)" : "(voice)"}
                     </Text>
-                    {r.lastMessage ? (
-                      <Text style={S.body} numberOfLines={1}>
-                        {r.lastMessage.body}
-                      </Text>
-                    ) : (
-                      <Text style={S.meta}>No messages yet</Text>
-                    )}
                   </Pressable>
-                ))
-              )}
-              {rcs ? (
-                <View>
-                  <Text style={S.section}>TEXTING IPHONES (RCS)</Text>
-                  <View style={S.card}>
-                    <Text style={S.name}>RCS — carrier setup required</Text>
-                    <Text style={S.body}>{rcs.detail}</Text>
-                  </View>
+                  <Text style={S.note}>
+                    Legacy calls go to SevynOS users and Element Web/Desktop. MatrixRTC
+                    calls go to Element X users, via LiveKit.
+                  </Text>
                 </View>
-              ) : null}
-            </View>
-          )}
+                {calls.length > 0 ? (
+                  <View>
+                    <Text style={S.section}>RECENT CALLS</Text>
+                    {calls.slice(-5).map((c) => (
+                      <View key={c.callId} style={S.card}>
+                        <Text style={S.name}>
+                          {c.video ? "Video" : "Voice"} · {c.state}
+                          {c.rtc ? " · MatrixRTC" : ""}
+                        </Text>
+                        <Text style={S.meta}>
+                          {c.direction} · {c.peer || c.roomId}
+                        </Text>
+                      </View>
+                    ))}
+                  </View>
+                ) : null}
+              </View>
+            ) : null}
+          </View>
 
           <Pressable style={S.ghost} onPress={logout}>
             <Text style={S.ghostText}>Log out</Text>

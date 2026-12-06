@@ -2950,6 +2950,37 @@ check("comms messages (logged in): room list + staged RCS card", () => {
   );
 });
 
+// P4 two-pane: the thread opens beside the list instead of
+// replacing it, and the thread pane shows its empty state until a
+// room is picked.
+check("comms messages (logged in): two-pane list + thread", () => {
+  loadCommsAs("messages", "Messages", true);
+  let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(
+    texts.includes("Select a conversation"),
+    "thread empty state shown before a room is picked",
+  );
+  assert.ok(texts.includes("General · encrypted"), "room row shown");
+  tapText("General · encrypted", 17);
+  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(
+    texts.some((t) => t.includes("Hello from bob")),
+    "thread message shown",
+  );
+  assert.ok(
+    texts.includes("Plain room"),
+    "room list stays visible beside the open thread",
+  );
+  assert.ok(
+    texts.some((t) => t.includes("End-to-end encrypted")),
+    "thread encryption state shown",
+  );
+  assert.ok(
+    texts.some((t) => t.includes("Write a message")),
+    "composer shown beside the list",
+  );
+});
+
 check("comms calls (logged in): start-call screen + voice/video toggle", () => {
   loadCommsAs("calls", "Calls", true);
   let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
@@ -3223,6 +3254,122 @@ async function waitForMusicScan() {
       Sevyn._logs.includes("COMMS sent room=!general:test.local"),
       "send marker logged",
     );
+  });
+
+  // P4 push: the app subscribes on mount, re-reads only the changed
+  // room on an event, and unsubscribes on unmount — with no polling
+  // loop in between. The stub stands in for the socket piece's host
+  // API; the sync checks above prove the guard path (no host API, no
+  // crash).
+  await checkAsync("comms messages: push event re-reads only that room", async () => {
+    let listener = null;
+    let unsubscribed = false;
+    Sevyn.subscribeComms = (fn) => {
+      listener = fn;
+      return () => {
+        unsubscribed = true;
+      };
+    };
+    // The thread gains a third message only after the event fires.
+    const extra = [];
+    const handler = (cmd) => {
+      if (cmd.startsWith('sevyn comms messages "!general:test.local"')) {
+        const base = [
+          {
+            eventId: "$1",
+            sender: "@bob:test.local",
+            type: "m.room.message",
+            encrypted: true,
+            decrypted: true,
+            body: "Hello from bob",
+            ts: 1794355200000,
+          },
+          {
+            eventId: "$2",
+            sender: "@alice:test.local",
+            type: "m.room.message",
+            encrypted: true,
+            decrypted: true,
+            body: "Hi bob",
+            ts: 1794355201000,
+          },
+        ];
+        return "0\n" + JSON.stringify({ messages: base.concat(extra) });
+      }
+      return commsHandler(true)(cmd);
+    };
+    loadAs(
+      {
+        id: "messages",
+        name: "Messages",
+        color: "#22c55e",
+        glyph: "M",
+        permissions: ["cli.exec"],
+      },
+      commsBundle,
+      handler,
+    );
+    // The subscribe is a passive effect: give it a macrotask to fire
+    // (same pattern as the camera preview check below).
+    await new Promise((r) => setTimeout(r, 100));
+    assert.ok(listener, "subscribed on mount");
+    tapText("General · encrypted", 17);
+    const messageReads = () =>
+      Sevyn._logs.filter((l) =>
+        l.startsWith('EXEC sevyn comms messages "!general:test.local"'),
+      ).length;
+    const roomReads = () =>
+      Sevyn._logs.filter((l) => l.startsWith("EXEC sevyn comms rooms")).length;
+    assert.equal(messageReads(), 1, "thread read once on open");
+    // No polling loop: silence leaves the read counts alone.
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(messageReads(), 1, "no poll re-read without an event");
+    extra.push({
+      eventId: "$3",
+      sender: "@bob:test.local",
+      type: "m.room.message",
+      encrypted: true,
+      decrypted: true,
+      body: "Hello again",
+      ts: 1794355202000,
+    });
+    listener({
+      roomId: "!general:test.local",
+      eventId: "$3",
+      type: "m.room.message",
+      sender: "@bob:test.local",
+      body: "Hello again",
+      ts: 1794355202000,
+    });
+    await flush();
+    await flush();
+    assert.equal(messageReads(), 2, "open room re-read once on its event");
+    let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+    assert.ok(texts.includes("Hello again"), "pushed message renders");
+    // An event in another room re-reads the list, not this thread.
+    const roomsBefore = roomReads();
+    listener({
+      roomId: "!plain:test.local",
+      eventId: "$9",
+      type: "m.room.message",
+      sender: "@alice:test.local",
+      body: "Elsewhere",
+      ts: 1794355203000,
+    });
+    await flush();
+    await flush();
+    assert.equal(messageReads(), 2, "other room's event leaves this thread alone");
+    assert.equal(roomReads(), roomsBefore + 1, "list re-read on the event");
+    // Unsubscribe on unmount is NOT asserted here: unmount alone
+    // does not flush the effect cleanup in this harness (the
+    // bundle carries its own renderer copy — see the music check's
+    // note at the end of this file), so the destroy is unobservable
+    // from the test. The effect returns the host's unsubscribe
+    // verbatim (`return () => { unsub(); };`) and the renderer
+    // itself runs effect destroys synchronously on unmount (proven
+    // with a minimal probe against the same renderer).
+    renderer.unmount();
+    delete Sevyn.subscribeComms;
   });
 
   await checkAsync(
