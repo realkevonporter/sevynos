@@ -714,6 +714,7 @@ fi
 (cd "$APPS_DIR" && node build-app.mjs --entry installer --hermesc "$PREFIX/bin/hermesc" --out "$BUILD_TMP/app-dist")
 (cd "$APPS_DIR" && node build-app.mjs --entry camera --hermesc "$PREFIX/bin/hermesc" --out "$BUILD_TMP/app-dist")
 (cd "$APPS_DIR" && node build-app.mjs --entry music --hermesc "$PREFIX/bin/hermesc" --out "$BUILD_TMP/app-dist")
+(cd "$APPS_DIR" && node build-app.mjs --entry mini-player --hermesc "$PREFIX/bin/hermesc" --out "$BUILD_TMP/app-dist")
 (cd "$APPS_DIR" && node build-app.mjs --entry comms --hermesc "$PREFIX/bin/hermesc" --out "$BUILD_TMP/app-dist")
 [ -f "$BUILD_TMP/app-dist/app.hbc" ] || { echo "error: app.hbc not built" >&2; exit 1; }
 [ -f "$BUILD_TMP/app-dist/crash.hbc" ] || { echo "error: crash.hbc not built" >&2; exit 1; }
@@ -724,6 +725,7 @@ fi
 [ -f "$BUILD_TMP/app-dist/installer.hbc" ] || { echo "error: installer.hbc not built" >&2; exit 1; }
 [ -f "$BUILD_TMP/app-dist/camera.hbc" ] || { echo "error: camera.hbc not built" >&2; exit 1; }
 [ -f "$BUILD_TMP/app-dist/music.hbc" ] || { echo "error: music.hbc not built" >&2; exit 1; }
+[ -f "$BUILD_TMP/app-dist/mini-player.hbc" ] || { echo "error: mini-player.hbc not built" >&2; exit 1; }
 [ -f "$BUILD_TMP/app-dist/comms.hbc" ] || { echo "error: comms.hbc not built" >&2; exit 1; }
 python3 "$APPS_DIR/make-bundles.py" \
   --hbc "$BUILD_TMP/app-dist/app.hbc" \
@@ -735,6 +737,7 @@ python3 "$APPS_DIR/make-bundles.py" \
   --installer-hbc "$BUILD_TMP/app-dist/installer.hbc" \
   --camera-hbc "$BUILD_TMP/app-dist/camera.hbc" \
   --music-hbc "$BUILD_TMP/app-dist/music.hbc" \
+  --mini-player-hbc "$BUILD_TMP/app-dist/mini-player.hbc" \
   --comms-hbc "$BUILD_TMP/app-dist/comms.hbc" \
   --out "$BUILD_TMP/pristine" \
   --trusted-keys-dir "$BUILD_TMP/trusted-keys" \

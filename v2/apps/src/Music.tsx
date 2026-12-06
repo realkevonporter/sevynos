@@ -70,9 +70,12 @@
 //                Next as icons, the Play-Pause button a violet
 //                circle); seek ±10 s, Stop, and the volume cluster
 //                on the right with the AirPlay glyph (look only —
-//                AirPlay is not implemented). The progress bar is
-//                the bar's bottom strip, with elapsed / total at
-//                its ends. It is a display, not a scrubber: the
+//                AirPlay is not implemented), plus the Mini player
+//                button (P6): it opens the floating companion
+//                window (MiniPlayer.tsx), and reads "Hide mini
+//                player" while that window is open. The progress
+//                bar is the bar's bottom strip, with elapsed / total
+//                at its ends. It is a display, not a scrubber: the
 //                host has no slider/drag for it, so seek stays the
 //                ±10 s buttons.
 //
@@ -96,6 +99,7 @@
 import * as React from "react";
 import { View, Text, TextInput, Image, Pressable, ScrollView } from "./host";
 import { tokens } from "../../rn/renderer/tokens";
+import { subscribeStatus, getStatusSnapshot } from "../../rn/renderer/sevyn-renderer";
 import { runCli } from "./cli";
 import { getOpenFile, subscribeOpenFile } from "./open-file";
 import { symbolDarkPath, symbolPath } from "./icons";
@@ -153,7 +157,13 @@ type LibraryResult = {
 /** The sidebar's view: library views over the real tracks, plus
  * the three playlist rows (empty states — no playlist store yet). */
 type LibraryView =
-  "recent" | "artists" | "albums" | "songs" | "favorites" | "chill" | "workout";
+  | "recent"
+  | "artists"
+  | "albums"
+  | "songs"
+  | "favorites"
+  | "chill"
+  | "workout";
 
 type Album = {
   key: string;
@@ -230,7 +240,7 @@ async function loadLibrary(): Promise<LibraryResult> {
   return { tracks: [], source: "files", error: "Could not reach the audio service." };
 }
 
-function formatTime(sec: number): string {
+export function formatTime(sec: number): string {
   if (!Number.isFinite(sec) || sec < 0) return "–:––";
   const total = Math.floor(sec);
   return String(Math.floor(total / 60)) + ":" + String(total % 60).padStart(2, "0");
@@ -325,8 +335,10 @@ const BLOB_LAYOUTS: { d: number; x: number; y: number }[][] = [
   ],
 ];
 
-/** The generated art tile for an album (or any key). */
-function albumArt(key: string, size: number): React.ReactElement {
+/** The generated art tile for an album (or any key). Shared with
+ * the mini player (MiniPlayer.tsx) — one art language for both
+ * windows. */
+export function albumArt(key: string, size: number): React.ReactElement {
   const h = hashOf(key);
   const scheme = ART_SCHEMES[h % ART_SCHEMES.length] ?? ART_SCHEMES[0];
   const layout = BLOB_LAYOUTS[h % BLOB_LAYOUTS.length] ?? BLOB_LAYOUTS[0];
@@ -375,6 +387,30 @@ export function Music(): React.ReactElement {
   const [view, setView] = React.useState<LibraryView>("recent");
   const [query, setQuery] = React.useState<string>("");
   const pollRef = React.useRef<boolean>(false);
+
+  // Mini player (P6): the floating companion window is a real appd
+  // app (`music-mini-player`) — the shell publishes its state on
+  // the `music.miniplayer` status key ("open" / "closed"), and this
+  // toggle launches it or closes it (`sevyn app close`, through
+  // the cli.exec this app already holds). The key flips when the
+  // window stops — including when the user closes it from its own
+  // frame — so the label never goes stale.
+  const miniPlayerStatus = React.useSyncExternalStore(
+    subscribeStatus,
+    getStatusSnapshot,
+  ) as { "music.miniplayer"?: string };
+  const miniPlayerOpen = miniPlayerStatus["music.miniplayer"] === "open";
+
+  function toggleMiniPlayer(): void {
+    if (miniPlayerOpen) {
+      runCli("sevyn app close music-mini-player");
+      Sevyn.log("MUSIC mini player close");
+      return;
+    }
+    if (Sevyn.launchApp("music-mini-player")) {
+      Sevyn.log("MUSIC mini player open");
+    }
+  }
 
   const tracks = library.tracks;
   const currentIndex = tracks.findIndex((t) => t.path === currentPath);
@@ -1220,6 +1256,12 @@ export function Music(): React.ReactElement {
               {controlButton("Volume +", () => {
                 void changeVolume(VOLUME_STEP);
               })}
+            </View>
+            <View style={{ marginRight: 8 }}>
+              {controlButton(
+                miniPlayerOpen ? "Hide mini player" : "Mini player",
+                toggleMiniPlayer,
+              )}
             </View>
             <Image source={glyph("airplay")} style={{ width: 20, height: 20 }} />
           </View>

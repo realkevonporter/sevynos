@@ -455,4 +455,26 @@ bool CompositorBridge::displayOutput(const std::string& output, int w, int h,
   return sendOp("display-output", buf, error);
 }
 
+// Windows (P6, Genesis `window_ops.rs` + `always_on_top.rs`).
+// The session is the fixed "runtime:<pid>" token (no escaping
+// needed — the same fixed token the adopt op sends).
+bool CompositorBridge::windowAlwaysOnTop(const std::string& session,
+                                         bool alwaysOnTop,
+                                         std::string& error) {
+  std::string json = "{\"v\":1,\"op\":\"window-always-on-top\",\"session\":\"" +
+                     session + "\",\"always_on_top\":" +
+                     (alwaysOnTop ? "true" : "false") + "}";
+  return sendOp("window-always-on-top", json, error);
+}
+
+bool CompositorBridge::windowResize(const std::string& session, int w, int h,
+                                    std::string& error) {
+  char buf[256];
+  snprintf(buf, sizeof(buf),
+           "{\"v\":1,\"op\":\"window-resize\",\"session\":\"%s\",\"w\":%d,"
+           "\"h\":%d}",
+           session.c_str(), w, h);
+  return sendOp("window-resize", buf, error);
+}
+
 } // namespace sevyn

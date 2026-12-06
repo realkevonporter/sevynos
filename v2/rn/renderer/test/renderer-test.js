@@ -2452,7 +2452,9 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     Sevyn.listApps = realListApps;
     await sleep(1200);
     const refilled = renderer.getAppsSnapshot();
-    assert.equal(refilled.apps.length, 12, "retry refilled the snapshot");
+    // 13 stock apps: the 12 + the P6 mini player (a real appd app,
+    // filtered out of the dock by the shell, not out of the list).
+    assert.equal(refilled.apps.length, 13, "retry refilled the snapshot");
     assert.ok(
       refilled.apps.some((a) => a.id === "terminal"),
       "refilled list holds the stock apps",
@@ -2949,7 +2951,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     const afterUnknown = renderer2.getAppsSnapshot();
     assert.equal(
       afterUnknown.apps.length,
-      12,
+      13,
       "unknown event backstop refilled the snapshot",
     );
     // Unknown event kind with a full snapshot: no re-render, the
@@ -2962,7 +2964,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     );
     Sevyn._handlers.appEvent("EVENT LAUNCHED terminal");
     const afterEvent = renderer2.getAppsSnapshot();
-    assert.equal(afterEvent.apps.length, 12, "event backstop refilled the snapshot");
+    assert.equal(afterEvent.apps.length, 13, "event backstop refilled the snapshot");
     assert.ok(
       afterEvent.running.includes("terminal"),
       "the LAUNCHED event still processed normally",
