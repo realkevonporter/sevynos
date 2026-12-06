@@ -25,6 +25,10 @@ on:
       - "v2/**"
       - ".github/workflows/v2-fabric.yml"
 
+concurrency:
+  group: v2-fabric-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   fabric-build:
     runs-on: [self-hosted, sevynos-kvm]

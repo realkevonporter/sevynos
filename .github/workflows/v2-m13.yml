@@ -54,6 +54,10 @@ on:
       - "v2/**"
       - ".github/workflows/v2-m13.yml"
 
+concurrency:
+  group: v2-m13-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   m13-check:
     runs-on: [self-hosted, sevynos-kvm]

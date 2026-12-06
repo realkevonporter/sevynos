@@ -27,6 +27,10 @@ on:
       - "v2/**"
       - ".github/workflows/v2-m8.yml"
 
+concurrency:
+  group: v2-m8-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   m8-check:
     runs-on: [self-hosted, sevynos-kvm]
