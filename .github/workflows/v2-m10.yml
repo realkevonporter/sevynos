@@ -12,7 +12,8 @@
 # m10-check harness:
 #   0. the Node harness gate on the host: test-commsd.mjs (null bridge
 #      + Chromium bridge against the mock Matrix homeserver + mock
-#      ACS) and test-cli.mjs (the `sevyn comms` exit-code contract);
+#      ACS), test-cli.mjs (the `sevyn comms` exit-code contract), and
+#      test-comms-push.mjs (the P4 SUBSCRIBE push round-trip);
 #   1. the kernel boot (-kernel/-initrd + the M10 data disk,
 #      LABEL=SEVYN_DATA) at 1920x1080 with sevyn.mockcomms=1: the
 #      mock homeserver + mock ACS + a second commsd for bob start from

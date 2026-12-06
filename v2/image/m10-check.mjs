@@ -851,6 +851,13 @@ async function nodeHarnessGate() {
   await execAsync("node", [join(ROOT, "comms", "test-cli.mjs")], {
     env: { ...process.env },
   });
+  // P4 Messages host push (SUBSCRIBE): bob subscribes, alice sends,
+  // and the push line arrives with no MESSAGES poll anywhere — plain
+  // + encrypted (decrypted, exactly once) + unsubscribe on close.
+  console.log("m10 step 0: test-comms-push.mjs (SUBSCRIBE push)...");
+  await execAsync("node", [join(ROOT, "comms", "test-comms-push.mjs")], {
+    env: { ...process.env },
+  });
   // The native media path (DESIGN.md §9): two rtc-node Rooms
   // against a real livekit-server — audio frames + video frames,
   // no Chromium anywhere. The server binary is downloaded once
@@ -896,12 +903,12 @@ async function main() {
   try {
     await nodeHarnessGate();
     check(
-      "harness: test-commsd.mjs + test-cli.mjs + test-native-media.mjs + video-check.mjs pass",
+      "harness: test-commsd.mjs + test-cli.mjs + test-comms-push.mjs + test-native-media.mjs + video-check.mjs pass",
       true,
     );
   } catch (e) {
     check(
-      "harness: test-commsd.mjs + test-cli.mjs + test-native-media.mjs + video-check.mjs pass",
+      "harness: test-commsd.mjs + test-cli.mjs + test-comms-push.mjs + test-native-media.mjs + video-check.mjs pass",
       false,
       e.message,
     );

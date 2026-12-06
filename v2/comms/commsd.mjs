@@ -30,6 +30,16 @@
 //   MEDIA [chromium|native] | SEVYNID BEGIN | SEVYNID EXCHANGE <code> <state> | SEVYNID REFRESH
 // Replies: one bare JSON line, `{ok:true, ...}` or `{ok:false, error}`
 // (the CLI prints it verbatim and exits 1 on ok:false).
+// Push (P4 Messages): SUBSCRIBE is the one exception to one-line-in,
+// one-line-out. It answers once (`{ok:true, subscribed:true}`) and
+// the socket then stays open; commsd pushes one JSON line per
+// timeline message event as it arrives:
+//   {"kind":"comms-event","roomId":"...","eventId":"...","type":"m.room.message",
+//    "sender":"@...","body":"...","ts":123}
+// A subscribed socket may still send verbs and gets their replies,
+// interleaved with pushes — the client tells them apart by `kind`.
+// Disconnecting unsubscribes. There is no WAIT verb and no polling
+// loop anywhere in this path: the app is told, it never asks.
 // The account (token + device) lives in <data>/account.json (0600).
 //
 // Sevyn ID sign-in (P3): the app drives the hosted MAS pages in a
@@ -1097,7 +1107,56 @@ async function endCall(callId, reason) {
   return call;
 }
 
+// P4 Messages — host push (SUBSCRIBE): the app must be TOLD a
+// message arrived, not poll for it. A client that sends SUBSCRIBE
+// stays connected; commsd pushes one JSON line per timeline message
+// event as it arrives (see the protocol header). Fan-out happens
+// here, in onTimeline, BEFORE the m.call.* filter below: calls keep
+// their own signaling path and never produce a push. Only message
+// events with a body push: membership/state events have no body, and
+// an encrypted event still ciphertext at Timeline time has none
+// either — it pushes once, from the Decrypted re-fire, with the real
+// body. The seen set dedupes the Timeline + Decrypted double
+// delivery of an event that was already decrypted at Timeline time
+// (bounded: cleared past 2000 — a re-fire lands within milliseconds
+// of the first delivery, never 2000 events later). A failed write
+// drops that subscriber; it must never kill the daemon or the
+// fan-out for the others.
+const subscribers = new Set(); // net.Socket, one per SUBSCRIBE
+const pushedEventIds = new Set();
+function pushTimelineEvent(ev, room) {
+  if (subscribers.size === 0) return;
+  let resolved;
+  try {
+    resolved = resolveMessage(ev);
+  } catch {
+    return;
+  }
+  if (!resolved || resolved.body === null || resolved.body === undefined) return;
+  const eventId = resolved.eventId;
+  if (!eventId || pushedEventIds.has(eventId)) return;
+  pushedEventIds.add(eventId);
+  if (pushedEventIds.size > 2000) pushedEventIds.clear();
+  const line = JSON.stringify({
+    kind: "comms-event",
+    roomId: room.roomId,
+    eventId: resolved.eventId,
+    type: resolved.type,
+    sender: resolved.sender,
+    body: resolved.body,
+    ts: resolved.ts,
+  });
+  for (const sock of [...subscribers]) {
+    try {
+      sock.write(`${line}\n`);
+    } catch {
+      subscribers.delete(sock);
+    }
+  }
+}
+
 function onTimeline(ev, room) {
+  pushTimelineEvent(ev, room);
   // getType() is the decrypted type once decryption has run (and
   // "m.room.encrypted" before that, so a ciphertext Timeline event
   // is ignored here and picked up by the Decrypted listener above).
@@ -1651,6 +1710,11 @@ async function handleLine(line) {
               : null,
           rooms: client ? client.getRooms().length : 0,
           calls: [...calls.values()].map(callView),
+          // P4 push: how many sockets are currently subscribed for
+          // timeline pushes (SUBSCRIBE) — the host test reads it to
+          // prove a subscription registered, and an operator sees
+          // at a glance whether the app is listening or polling.
+          subscribers: subscribers.size,
           bridge: BRIDGE_MODE,
           media: MEDIA_MODE,
         };
@@ -1953,6 +2017,18 @@ async function main() {
     const rl = createInterface({ input: socket, crlfDelay: Infinity });
     rl.on("line", async (line) => {
       if (!line.trim()) return;
+      // P4 push: SUBSCRIBE registers this socket for timeline
+      // pushes and answers once; it is NOT a request/response verb
+      // (handleLine knows nothing about sockets), and the socket
+      // stays open afterwards. A second SUBSCRIBE on the same
+      // socket is a no-op success — the client is already
+      // subscribed. Disconnecting unsubscribes (close below).
+      const verb = (line.trim().split(/\s+/)[0] || "").toUpperCase();
+      if (verb === "SUBSCRIBE") {
+        subscribers.add(socket);
+        socket.write(`${JSON.stringify({ ok: true, subscribed: true })}\n`);
+        return;
+      }
       // Belt and braces: handleLine catches verb errors as
       // {ok:false}, but a bug that lets a rejection escape must
       // still answer the socket (never die on a bad verb — the
@@ -1966,6 +2042,7 @@ async function main() {
       socket.write(`${JSON.stringify(reply)}\n`);
     });
     socket.on("error", () => {});
+    socket.on("close", () => subscribers.delete(socket));
   });
   server.listen(SOCK_PATH, async () => {
     log({

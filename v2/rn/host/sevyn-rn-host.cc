@@ -64,6 +64,7 @@
 
 #include "appclient.h"
 #include "audiod-client.h"
+#include "comms-client.h"
 #include "common.h"
 #include "compositor-bridge.h"
 #include "fabric/sevyn-fabric.h"
@@ -522,6 +523,23 @@ struct ExecCompletion {
 std::mutex g_execMutex;
 std::queue<ExecCompletion> g_execCompletions;
 
+// --- Sevyn.subscribeComms: commsd push events, off the JS thread ----
+// Like the exec completion queue above: the CommsClient reader thread
+// only moves events into this queue (never touches the runtime); the
+// main loop drains it on the JS thread (drainCommsEvents) and calls
+// the subscriber's onEvent with one object per event. Each queue
+// entry carries its subscription's callback (shared_ptr — the
+// jsi::Function is move-only, the #364 execStream lesson) plus an
+// `active` flag the unsubscribe function clears, so events queued
+// before the unsubscribe never call a dead callback.
+struct CommsQueueEvent {
+  std::shared_ptr<jsi::Function> fn;
+  std::shared_ptr<std::atomic<bool>> active;
+  CommsEvent event;
+};
+std::mutex g_commsMutex;
+std::queue<CommsQueueEvent> g_commsQueue;
+
 // Build a Promise<string> whose executor runs `work` on a detached
 // thread and resolves with its result through the completion queue
 // above (drained on the JS thread by drainExecCompletions). Used by
@@ -591,6 +609,10 @@ class RnHost {
   // teardown — seen in CI as a segfault when a STATUS broadcast
   // arrived while the host was exiting.
   ~RnHost() {
+    // Stop the comms subscribers FIRST: their reader threads only
+    // queue events, but a queued event's callback must never fire
+    // into a destroyed runtime. Clearing joins every reader thread.
+    commsClients_.clear();
     if (runtimeControl_)
       runtimeControl_->stop();
     if (appClient_)
@@ -655,6 +677,7 @@ class RnHost {
   void drainAppEventQueue();
   void drainMenuEventQueue();
   void drainExecCompletions(jsi::Runtime& rt);
+  void drainCommsEvents(jsi::Runtime& rt);
   // Headless helpers: write the latest present's ops as JSON, log the
   // compact ops (texts + pressable rects) when the screen changes,
   // load the timed input file, fire the events whose time has come.
@@ -791,6 +814,13 @@ class RnHost {
   // Scheduler holds a RuntimeExecutor that calls into it). Null for
   // reconciler bundles (the default) and for the shell.
   std::unique_ptr<sevyn::fabric::FabricRuntime> fabric_;
+  // P4 Messages — live commsd subscriptions (Sevyn.subscribeComms):
+  // one CommsClient per subscribeComms call, each with its own
+  // socket + reader thread. Declared after fabric_ (destroyed before
+  // the Hermes runtime, like the other clients) — the destructor
+  // stops them explicitly first, so no reader thread can outlive
+  // the runtime its callbacks call into.
+  std::vector<std::unique_ptr<CommsClient>> commsClients_;
   std::unordered_map<std::string, std::string> statusSnapshot_;
   std::mutex statusMutex_;
   std::queue<std::pair<std::string, std::string>> statusQueue_;
@@ -1768,6 +1798,85 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
            // "Promises must be constructed via new" in Hermes.
            jsi::Value executorValue(std::move(executor));
            return promiseCtor.callAsConstructor(rt, {std::move(executorValue)});
+         });
+  // Sevyn.subscribeComms(onEvent): P4 Messages — the true host push
+  // API. commsd pushes timeline message events to subscribed clients
+  // as they arrive (SUBSCRIBE verb); this holds the commsd socket
+  // open on a reader thread and calls onEvent({roomId, eventId,
+  // type, sender, body, ts}) on the JS thread per event, via the
+  // comms queue the main loop drains — never on the reader thread,
+  // never blocking the JS thread (the socket read blocks in the
+  // reader thread only). Returns an unsubscribe function; calling
+  // it stops delivery (the client disconnects, queued events for
+  // it are dropped). Gated by cli.exec — the same trust boundary
+  // as `sevyn comms`: the app already reaches commsd through the
+  // CLI, and no new permission is introduced. A subscribe that
+  // cannot reach commsd throws (fail cleanly — the app falls back
+  // to its Refresh poll); a socket that drops AFTER a successful
+  // subscribe reconnects in the background (CommsClient) — events
+  // sent while disconnected are missed, and the app re-fetches
+  // with MESSAGES on its next Refresh. One subscription per call;
+  // each has its own socket. The callback is shared (shared_ptr),
+  // not copied — a jsi::Function is move-only (the #364 execStream
+  // lesson: never copy it into a std::function).
+  hostFn("subscribeComms", 1,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+                size_t count) {
+           if (!hasPermission("cli.exec"))
+             throw jsi::JSError(
+                 rt, "subscribeComms: permission denied: cli.exec");
+           if (count < 1 || !args[0].isObject())
+             throw jsi::JSError(rt, "ERR usage: subscribeComms(onEvent)");
+           jsi::Function onEvent = args[0].asObject(rt).asFunction(rt);
+           auto onEventShared =
+               std::make_shared<jsi::Function>(std::move(onEvent));
+           auto active = std::make_shared<std::atomic<bool>>(true);
+           auto client = std::make_unique<CommsClient>();
+           client->setHandler(
+               [onEventShared, active](const CommsEvent& ev) {
+                 std::lock_guard<std::mutex> lk(g_commsMutex);
+                 g_commsQueue.push(
+                     CommsQueueEvent{onEventShared, active, ev});
+               });
+           if (!client->start()) {
+             throw jsi::JSError(
+                 rt, "subscribeComms: cannot reach the comms daemon");
+           }
+           // Keep the client alive in the host; the unsubscribe
+           // function below finds it by pointer and stops it.
+           CommsClient* raw = client.get();
+           commsClients_.push_back(std::move(client));
+           // The unsubscribe function: a host function closing over
+           // the raw client pointer + the active flag. It must be
+           // CopyConstructible (createFromHostFunction stores it in
+           // a std::function), so it captures by value (pointers +
+           // shared_ptr), never the unique_ptr.
+           jsi::Function unsubscribe =
+               jsi::Function::createFromHostFunction(
+                   rt, jsi::PropNameID::forAscii(rt, "sevynCommsUnsubscribe"),
+                   0,
+                   [this, raw, active](jsi::Runtime&, const jsi::Value&,
+                                       const jsi::Value*, size_t) {
+                 active->store(false);
+                 // Erase + stop the client: stopping joins its
+                 // reader thread, so no event can be queued after
+                 // this returns. Erasing from the vector while the
+                 // main loop is NOT draining is safe — this runs
+                 // on the JS thread, and the drain runs on the
+                 // same thread.
+                 auto it = std::find_if(
+                     commsClients_.begin(), commsClients_.end(),
+                     [raw](const std::unique_ptr<CommsClient>& c) {
+                       return c.get() == raw;
+                     });
+                 if (it != commsClients_.end())
+                   commsClients_.erase(it);
+                 return jsi::Value::undefined();
+               });
+           // Construct the Value explicitly (the same wrap the
+           // Promise executor uses above) — a bare Function return
+           // does not convert implicitly.
+           return jsi::Value(std::move(unsubscribe));
          });
   // Sevyn.audio*: the RN audio module (port of PR #129) — async audiod
   // calls, off the JS thread via makeAsyncPromise (a dead daemon must
@@ -2998,6 +3107,36 @@ void RnHost::drainExecCompletions(jsi::Runtime& rt) {
   }
 }
 
+void RnHost::drainCommsEvents(jsi::Runtime& rt) {
+  std::queue<CommsQueueEvent> done;
+  {
+    std::lock_guard<std::mutex> lk(g_commsMutex);
+    done.swap(g_commsQueue);
+  }
+  while (!done.empty()) {
+    CommsQueueEvent c = std::move(done.front());
+    done.pop();
+    // Unsubscribed while this event was queued: drop it, never call
+    // a dead callback.
+    if (!c.active->load())
+      continue;
+    try {
+      jsi::Object ev(rt);
+      ev.setProperty(rt, "roomId", c.event.roomId.c_str());
+      ev.setProperty(rt, "eventId", c.event.eventId.c_str());
+      ev.setProperty(rt, "type", c.event.type.c_str());
+      ev.setProperty(rt, "sender", c.event.sender.c_str());
+      ev.setProperty(rt, "body", c.event.body.c_str());
+      ev.setProperty(rt, "ts", (double)c.event.ts);
+      c.fn->call(rt, ev);
+      rt.drainMicrotasks();
+    } catch (const jsi::JSError& e) {
+      logLine("HOST subscribeComms handler failed: %s",
+              e.getMessage().c_str());
+    }
+  }
+}
+
 static std::string jsonEscape(const std::string& s) {
   std::string out;
   for (char c : s) {
@@ -3678,6 +3817,7 @@ int RnHost::run() {
         drainAppEventQueue();
         drainMenuEventQueue();
         drainExecCompletions(rt);
+        drainCommsEvents(rt);
       } catch (const jsi::JSError& e) {
         logLine("HOST headless tick failed: %s", e.getMessage().c_str());
         logLine("HOST headless tick stack: %s", e.getStack().c_str());
@@ -3737,6 +3877,7 @@ int RnHost::run() {
       drainAppEventQueue();
       drainMenuEventQueue();
       drainExecCompletions(rt);
+      drainCommsEvents(rt);
     } catch (const jsi::JSError& e) {
       logLine("HOST tick failed: %s", e.getMessage().c_str());
       logLine("HOST tick stack: %s", e.getStack().c_str());

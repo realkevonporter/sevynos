@@ -233,6 +233,11 @@ jobs:
           g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host
           -o /tmp/test-output-primary v2/rn/host/test-output-primary.cc
           && /tmp/test-output-primary
+      - name: Compile + run the comms push client test (P4 Messages; no Wayland, no Hermes)
+        run: >-
+          g++ -O2 -std=c++17 -Wall -Wextra -o /tmp/test-comms-client
+          v2/rn/host/comms-client.cc v2/rn/host/test-comms-client.cc
+          -lpthread && /tmp/test-comms-client
       - name: Build the Rust workspace
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
