@@ -302,13 +302,21 @@ check("notes find: Ctrl+F, type, Enter cycles, Shift+Enter, Esc", () => {
   pressEnter();
   texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
   assert.ok(texts.includes("2 of 2"), "count advanced");
-  assert.equal(highlightRowY(), row0 + 15 * 1.23, "second match selected, one row down");
+  assert.equal(
+    Math.round(highlightRowY()),
+    Math.round(row0 + 13 * 1.23),
+    "second match selected, one row down",
+  );
   pressEnter();
   assert.equal(highlightRowY(), row0, "Enter wrapped to the first match");
 
   // Shift+Enter goes back to the previous match.
   pressShiftEnter();
-  assert.equal(highlightRowY(), row0 + 15 * 1.23, "Shift+Enter went back");
+  assert.equal(
+    Math.round(highlightRowY()),
+    Math.round(row0 + 13 * 1.23),
+    "Shift+Enter went back",
+  );
 
   // A query with no match is reported honestly: the count says so
   // and the selection does not move.
@@ -317,8 +325,8 @@ check("notes find: Ctrl+F, type, Enter cycles, Shift+Enter, Esc", () => {
   texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
   assert.ok(texts.includes("No matches"), "no-match reported");
   assert.equal(
-    highlightRowY(),
-    row0 + 15 * 1.23,
+    Math.round(highlightRowY()),
+    Math.round(row0 + 13 * 1.23),
     "no match leaves the selection untouched",
   );
 
@@ -908,7 +916,7 @@ check("terminal: dragging a selected word to the front of the prompt moves it", 
   }
   const present = Sevyn._presents[Sevyn._presents.length - 1];
   const hit = present.ops.find(
-    (o) => o.type === "rect" && o.color === "#1f2937" && o.h === 28,
+    (o) => o.type === "rect" && o.color === "#1F2937" && o.h === 28,
   );
   assert.ok(hit, "terminal input rect found");
   const midY = hit.y + 14;
@@ -1031,8 +1039,8 @@ check("settings: channel switch applies and logs", () => {
   // order): [Scan, Nightly, Stable, Sync Now, Timezone, Apply,
   // echo-ai, plan-ai, key input, Save key, Clear key, God toggle,
   // login server, auth key, Join, Agent toggle, Forget, Shut Down,
-  // Restart, Default, Solid, Cosmic, Minimal, macOS, macOS Light,
-  // Frost, Glow] — 27. (The enable, pairing, and revoke dialogs'
+  // Restart, Light, Dark, Default, Solid, Cosmic, Minimal, macOS, macOS Light,
+  // Frost, Glow] — 29. (The enable, pairing, and revoke dialogs'
   // buttons exist only while open, so they never shift the count.)
   pressTab(3); // Scan, Nightly, Stable
   pressEnter();
@@ -1049,9 +1057,9 @@ check("settings: channel switch applies and logs", () => {
   // Focus order is now [Scan, Nightly, Stable, Sync Now,
   // Timezone, Apply, echo-ai, plan-ai, key input, Save key, Clear key,
   // God toggle, login server, auth key, Join, Agent toggle, Forget,
-  // Shut Down, Restart, Default, Solid, Cosmic, Minimal, macOS,
+  // Shut Down, Restart, Light, Dark, Default, Solid, Cosmic, Minimal, macOS,
   // macOS Light, Frost, Glow, neutral, violet, coral, teal, rose, sky,
-  // Mirror, Extend, 1920x1080, 1280x720] — 37:
+  // Mirror, Extend, 1920x1080, 1280x720] — 39:
   // the accent swatches always render (after the wallpaper swatches,
   // which only show for the solid style), so they join the order here
   // too, and the Displays section (HDMI P5) adds Mirror, Extend,
@@ -1059,12 +1067,12 @@ check("settings: channel switch applies and logs", () => {
   // -> Timezone -> Apply -> echo-ai
   // -> plan-ai -> key input -> Save key -> Clear key -> God toggle ->
   // login server -> auth key -> Join -> Agent toggle -> Forget ->
-  // Shut Down -> Restart -> Default -> Solid -> Cosmic -> Minimal ->
+  // Shut Down -> Restart -> Light -> Dark -> Default -> Solid -> Cosmic -> Minimal ->
   // macOS -> macOS Light -> Frost -> Glow -> neutral -> violet -> coral ->
   // teal -> rose -> sky -> Mirror -> Extend -> 1920x1080 -> 1280x720
   // -> Scan -> Nightly. Stable
-  // is 3rd, Nightly 2nd, so 36 Tabs wrap back to Nightly.
-  pressTab(36);
+  // is 3rd, Nightly 2nd, so 38 Tabs wrap back to Nightly.
+  pressTab(38);
   pressEnter();
   assert.ok(Sevyn._logs.includes("SETTINGS channel=nightly"), "channel switched back");
   // Nightly -> Stable -> Sync Now -> Timezone -> Apply -> echo-ai ->
@@ -1194,12 +1202,12 @@ check("settings: wallpaper style + color apply and log", () => {
   // Focus order is [Scan, Nightly, Stable, Sync Now,
   // Timezone, Apply, echo-ai, plan-ai, key input, Save key, Clear key,
   // God toggle, login server, auth key, Join, Agent toggle, Forget,
-  // Shut Down, Restart, Default, Solid, Cosmic, Minimal, macOS,
+  // Shut Down, Restart, Light, Dark, Default, Solid, Cosmic, Minimal, macOS,
   // macOS Light, Frost, Glow, neutral, violet, coral, teal, rose, sky]:
-  // Default is the 20th focusable. (The accent swatches always
+  // Default is the 22nd focusable. (The accent swatches always
   // render; the wallpaper colour swatches join only once solid is
   // picked, after Glow and before the accent swatches.)
-  pressTab(20);
+  pressTab(22);
   pressEnter();
   assert.ok(
     Sevyn._logs.includes("SETTINGS wallpaperStyle=default"),
@@ -1229,6 +1237,62 @@ check("settings: wallpaper style + color apply and log", () => {
   assert.ok(
     texts.some((t) => t.includes("Applies when Settings closes.")),
     "applies-on-close note shown",
+  );
+});
+
+// P2 facelift foundation: Settings → Appearance has a Light/Dark
+// mode switch onto the one `mode` setting (the same setting the
+// shell reads and the Control Center writes). Tapping Light writes
+// `sevyn settings set mode light` and the section shows the mode
+// in effect; tapping Dark writes it back.
+check("settings: appearance mode switch writes the mode setting", () => {
+  let mode = "dark";
+  const handler = (cmd) => {
+    if (cmd === "sevyn update status") return "0\nversion=1 channel=nightly active=A\n";
+    if (cmd === "sevyn ai list") return "0\nselected=echo-ai backends=echo-ai,plan-ai\n";
+    if (cmd === "sevyn code status")
+      return "0\nrunning: yes\nserving: yes\nversion: 4.105.0\\nterminal-shell: /usr/local/bin/sevyn\\n";
+    if (cmd === "sevyn settings get mode") return `0\nmode=${mode}\n`;
+    if (cmd.startsWith("sevyn settings set mode ")) {
+      mode = cmd.slice("sevyn settings set mode ".length);
+      return "0\n";
+    }
+    return "0\n";
+  };
+  loadAs(
+    {
+      id: "settings",
+      name: "Settings",
+      color: "#6b7280",
+      glyph: "S",
+      permissions: ["cli.exec"],
+    },
+    settingsBundle,
+    handler,
+  );
+  let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(texts.includes("Mode: Dark"), "current mode shown");
+  assert.ok(texts.includes("Light"), "Light pill shown");
+  assert.ok(texts.includes("Dark"), "Dark pill shown");
+  // Focus order (see the channel check above): Light is the 20th
+  // focusable, Dark the 21st.
+  pressTab(20);
+  pressEnter();
+  assert.ok(
+    Sevyn._logs.includes("SETTINGS mode=light"),
+    "mode apply logged, logs=" + JSON.stringify(Sevyn._logs),
+  );
+  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(texts.includes("Mode: Light"), "new mode shown");
+  assert.ok(
+    texts.some((t) => t.includes("Mode set to light.")),
+    "confirmation shown",
+  );
+  pressTab(1); // Dark
+  pressEnter();
+  assert.ok(
+    Sevyn._logs.includes("SETTINGS mode=dark"),
+    "mode switched back, logs=" + JSON.stringify(Sevyn._logs),
   );
 });
 
@@ -1390,6 +1454,11 @@ check("settings: relay agent pairing dialog + remote audit badge", () => {
 
 check("files: lists a real directory, navigates into it", () => {
   const handler = (cmd) => {
+    // P2 facelift: Files reads the mode on mount — the checks
+    // stage light, so the light-mode pins below (body #f9fafb,
+    // selection tint) hold. Dark renders the same tree from the
+    // dark pair.
+    if (cmd === "sevyn settings get mode") return "0\nmode=light\n";
     if (cmd === "sevyn files list /data")
       return "0\nd m4-files-test\nf slot-state.json\n";
     if (cmd === "sevyn files list /data/m4-files-test") return "0\nf hello.txt\n";
@@ -1457,6 +1526,11 @@ check("files: grid toggle switches to icon cells and persists", () => {
   let view = "list";
   const sets = [];
   const handler = (cmd) => {
+    // P2 facelift: Files reads the mode on mount — the checks
+    // stage light, so the light-mode pins below (body #f9fafb,
+    // selection tint) hold. Dark renders the same tree from the
+    // dark pair.
+    if (cmd === "sevyn settings get mode") return "0\nmode=light\n";
     if (cmd === "sevyn settings get filesView") return "0\nfilesView=" + view + "\n";
     if (cmd === "sevyn settings get accent") return "0\naccent=violet\n";
     if (cmd.startsWith("sevyn settings set filesView ")) {
@@ -1519,7 +1593,7 @@ check("files: grid toggle switches to icon cells and persists", () => {
   cell = gridCellRect("m4-files-test");
   assert.equal(
     cell.rect.color,
-    "rgba(91, 91, 214, 0.12)",
+    "#5B5BD61F",
     "grid selection is the violet accent at 12%",
   );
   pressEnter(); // second tap opens it
@@ -1556,6 +1630,11 @@ check("files: multi-select toggle, range, clear, multi-copy, multi-delete", () =
   const deleted = [];
   const clipboardSets = [];
   const handler = (cmd) => {
+    // P2 facelift: Files reads the mode on mount — the checks
+    // stage light, so the light-mode pins below (body #f9fafb,
+    // selection tint) hold. Dark renders the same tree from the
+    // dark pair.
+    if (cmd === "sevyn settings get mode") return "0\nmode=light\n";
     if (cmd === "sevyn files list /data")
       return "0\nd alpha\nf beta.txt\nf gamma.txt\nf delta.txt\n";
     if (cmd === "sevyn files volumes")
@@ -1602,7 +1681,7 @@ check("files: multi-select toggle, range, clear, multi-copy, multi-delete", () =
   }
   function selectedRowCount() {
     return lastOps().filter(
-      (o) => o.type === "rect" && o.h === 36 && o.color === "#dbeafe",
+      (o) => o.type === "rect" && o.h === 36 && o.color === "#5B5BD61F",
     ).length;
   }
   // A row click commits at release time now (gap unit 15: a press
@@ -1656,7 +1735,7 @@ check("files: multi-select toggle, range, clear, multi-copy, multi-delete", () =
   // unit 14: a press on empty space may become a marquee, so the
   // click only commits when the press is released without dragging).
   const surface = lastOps().find(
-    (o) => o.type === "rect" && o.color === "#f9fafb" && o.h > 200 && o.nodeId >= 0,
+    (o) => o.type === "rect" && o.color === "#F9FAFB" && o.h > 200 && o.nodeId >= 0,
   );
   assert.ok(surface, "list surface hit rect exists");
   Sevyn._handlers.pointer({
@@ -1708,6 +1787,11 @@ check("files: multi-select toggle, range, clear, multi-copy, multi-delete", () =
 // clears — as before, at release time now.
 check("files: marquee select drags a rectangle, Shift adds, click still clears", () => {
   const handler = (cmd) => {
+    // P2 facelift: Files reads the mode on mount — the checks
+    // stage light, so the light-mode pins below (body #f9fafb,
+    // selection tint) hold. Dark renders the same tree from the
+    // dark pair.
+    if (cmd === "sevyn settings get mode") return "0\nmode=light\n";
     if (cmd === "sevyn files list /data")
       return "0\nd alpha\nf beta.txt\nf gamma.txt\nf delta.txt\n";
     if (cmd === "sevyn files volumes")
@@ -1746,12 +1830,12 @@ check("files: marquee select drags a rectangle, Shift adds, click still clears",
   }
   function selectedRowCount() {
     return lastOps().filter(
-      (o) => o.type === "rect" && o.h === 36 && o.color === "#dbeafe",
+      (o) => o.type === "rect" && o.h === 36 && o.color === "#5B5BD61F",
     ).length;
   }
   function surfaceRect() {
     const surface = lastOps().find(
-      (o) => o.type === "rect" && o.color === "#f9fafb" && o.h > 200 && o.nodeId >= 0,
+      (o) => o.type === "rect" && o.color === "#F9FAFB" && o.h > 200 && o.nodeId >= 0,
     );
     assert.ok(surface, "list surface hit rect exists");
     return surface;
@@ -1871,6 +1955,11 @@ check(
   () => {
     const moved = [];
     const handler = (cmd) => {
+      // P2 facelift: Files reads the mode on mount — the checks
+      // stage light, so the light-mode pins below (body #f9fafb,
+      // selection tint) hold. Dark renders the same tree from the
+      // dark pair.
+      if (cmd === "sevyn settings get mode") return "0\nmode=light\n";
       if (cmd === "sevyn files list /data")
         return "0\nd alpha\nf beta.txt\nf gamma.txt\nf delta.txt\n";
       if (cmd === "sevyn files list /data/alpha") return "0\n";
@@ -1925,11 +2014,11 @@ check(
       ).length;
     }
     function chipPresent() {
-      // The drag chip is the #111827 pill at the pointer; the view
-      // toggle's active-segment bars are #111827 too, but only 2px
+      // The drag chip is the #14141A pill at the pointer; the view
+      // toggle's active-segment bars are #14141A too, but only 2px
       // tall (7px squares) — the chip is a full-height pill.
       return lastOps().some(
-        (o) => o.type === "rect" && o.color === "#111827" && o.h > 10,
+        (o) => o.type === "rect" && o.color === "#14141A" && o.h > 10,
       );
     }
     function pressRect(rect) {
@@ -2051,6 +2140,11 @@ check("files: select, copy, paste, delete via the toolbar", () => {
   let pasted = false;
   let clipboard = null;
   const handler = (cmd) => {
+    // P2 facelift: Files reads the mode on mount — the checks
+    // stage light, so the light-mode pins below (body #f9fafb,
+    // selection tint) hold. Dark renders the same tree from the
+    // dark pair.
+    if (cmd === "sevyn settings get mode") return "0\nmode=light\n";
     if (cmd === "sevyn files volumes")
       return "0\n/\tInternal Drive\t0\t1000000\t500000\n";
     if (cmd === "sevyn files clipboard")
@@ -2197,7 +2291,7 @@ function listSurfaceRect() {
       o.type === "rect" &&
       o.nodeId != null &&
       o.nodeId >= 0 &&
-      o.color === "#f9fafb" &&
+      o.color === "#F9FAFB" &&
       o.h > 100,
   );
   assert.ok(rect, "list surface hit rect found");
@@ -2232,6 +2326,11 @@ check(
   "files: right-click a row selects it and opens the Genesis menu; Copy and Delete act on it",
   () => {
     const handler = (cmd) => {
+      // P2 facelift: Files reads the mode on mount — the checks
+      // stage light, so the light-mode pins below (body #f9fafb,
+      // selection tint) hold. Dark renders the same tree from the
+      // dark pair.
+      if (cmd === "sevyn settings get mode") return "0\nmode=light\n";
       if (cmd === "sevyn files list /data")
         return "0\nd m4-files-test\nf slot-state.json\n";
       if (cmd === "sevyn files volumes")
@@ -2355,6 +2454,11 @@ check(
   "files: right-click on empty list space opens nothing with an empty clipboard",
   () => {
     const handler = (cmd) => {
+      // P2 facelift: Files reads the mode on mount — the checks
+      // stage light, so the light-mode pins below (body #f9fafb,
+      // selection tint) hold. Dark renders the same tree from the
+      // dark pair.
+      if (cmd === "sevyn settings get mode") return "0\nmode=light\n";
       if (cmd === "sevyn files list /data")
         return "0\nd m4-files-test\nf slot-state.json\n";
       if (cmd === "sevyn files volumes")
@@ -2388,6 +2492,11 @@ check(
 check("files: right-click on empty list space offers Paste alone and pastes", () => {
   let pasted = false;
   const handler = (cmd) => {
+    // P2 facelift: Files reads the mode on mount — the checks
+    // stage light, so the light-mode pins below (body #f9fafb,
+    // selection tint) hold. Dark renders the same tree from the
+    // dark pair.
+    if (cmd === "sevyn settings get mode") return "0\nmode=light\n";
     if (cmd === "sevyn files list /data")
       return pasted
         ? "0\nd m4-files-test\nd m4-files-test (1)\nf slot-state.json\n"
@@ -2835,7 +2944,7 @@ check("comms messages (logged in): room list + staged RCS card", () => {
     texts.some((t) => t.includes("RCS — carrier setup required")),
     "RCS staged honestly, not as working",
   );
-  tapText("Refresh", 14);
+  tapText("Refresh", 15);
   assert.ok(
     Sevyn._logs.includes("COMMS rooms=2"),
     "rooms refresh logged, logs=" + JSON.stringify(Sevyn._logs),
@@ -2854,10 +2963,10 @@ check("comms calls (logged in): start-call screen + voice/video toggle", () => {
   assert.ok(texts.includes("Video"), "video toggle shown");
   assert.ok(texts.includes("Voice"), "voice toggle shown");
   assert.ok(texts.includes("Call (video)"), "video is the default call type");
-  tapText("Voice", 14);
+  tapText("Voice", 15);
   texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
   assert.ok(texts.includes("Call (voice)"), "toggle switches to voice");
-  tapText("Video", 14);
+  tapText("Video", 15);
   texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
   assert.ok(texts.includes("Call (video)"), "toggle switches back to video");
 });
@@ -3088,7 +3197,7 @@ async function waitForMusicScan() {
 
   await checkAsync("comms messages: open room shows thread, send works", async () => {
     loadCommsAs("messages", "Messages", true);
-    tapText("General · encrypted", 16);
+    tapText("General · encrypted", 17);
     let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
     assert.ok(
       texts.some((t) => t.includes("Hello from bob")),

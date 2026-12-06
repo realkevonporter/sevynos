@@ -27,6 +27,7 @@ import { View, Text, Pressable, ScrollView } from "./host";
 import { useWindowActive } from "./window-buttons";
 import { tokens } from "../../rn/renderer/tokens";
 import { runCliAsync, parseField } from "./cli";
+import { resolveAccent, typeStyle, useTheme } from "./theme";
 
 type DiskInfo = {
   path: string;
@@ -179,7 +180,12 @@ export function Installer(): React.ReactElement {
   const [planWipe, setPlanWipe] = React.useState<boolean>(false);
   const [message, setMessage] = React.useState<string>("");
   const [busy, setBusy] = React.useState<boolean>(false);
+  // The header keeps the app's registry colour (its title bar —
+  // the same rule as the Browser's #0ea5e9): the accent never
+  // colours window chrome. The body + buttons come from the theme.
   const color = Sevyn.appColor;
+  const { mode, colors, accent, accentFill } = useTheme();
+  const dangerText = tokens.color.danger[mode === "light" ? "textLight" : "textDark"];
   // Polish surface (b): the title bar dims when the window loses
   // keyboard focus.
   const windowActive = useWindowActive();
@@ -298,7 +304,7 @@ export function Installer(): React.ReactElement {
     >
       <Text
         style={{
-          fontSize: 16,
+          ...typeStyle("title2"),
           fontWeight: "bold",
           color: windowActive ? "#ffffff" : tokens.color.dark.textSecondary,
           flex: 1,
@@ -308,7 +314,7 @@ export function Installer(): React.ReactElement {
       </Text>
       <Text
         style={{
-          fontSize: 13,
+          ...typeStyle("body"),
           color: windowActive ? "#ffffff" : tokens.color.dark.textSecondary,
         }}
       >
@@ -351,26 +357,28 @@ export function Installer(): React.ReactElement {
         style={{
           marginBottom: 12,
           borderRadius: 8,
-          backgroundColor: disk.bootDisk ? "#f3f4f6" : "#ffffff",
+          backgroundColor: disk.bootDisk ? colors.sunken : colors.elevated,
           paddingLeft: 12,
           paddingRight: 12,
           paddingTop: 10,
           paddingBottom: 10,
         }}
       >
-        <Text style={{ fontSize: 15, fontWeight: "bold", color: "#111827" }}>
+        <Text
+          style={{ ...typeStyle("body"), fontWeight: "bold", color: colors.textPrimary }}
+        >
           {disk.path} · {formatSize(disk.sizeMb)}
         </Text>
-        <Text style={{ fontSize: 14, color: "#374151", marginTop: 2 }}>
+        <Text style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 2 }}>
           {disk.model && disk.model !== "-" ? disk.model + " · " : ""}
           {disk.transport}
           {disk.removable ? " · USB, removable" : ""}
         </Text>
-        <Text style={{ fontSize: 14, color: "#374151", marginTop: 2 }}>
+        <Text style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 2 }}>
           {osText} · {formatSize(disk.freeMb)} free
         </Text>
         {disk.bootDisk && (
-          <Text style={{ fontSize: 14, color: "#b91c1c", marginTop: 2 }}>
+          <Text style={{ ...typeStyle("body"), color: dangerText, marginTop: 2 }}>
             This is the disk you booted from — it can&apos;t be an install target.
           </Text>
         )}
@@ -413,18 +421,20 @@ export function Installer(): React.ReactElement {
   const body = (
     <ScrollView style={{ flex: 1, paddingLeft: 16, paddingRight: 16, paddingTop: 16 }}>
       {step === "detect" && (
-        <Text style={{ fontSize: 15, color: "#374151" }}>
+        <Text style={{ ...typeStyle("body"), color: colors.textPrimary }}>
           {busy ? "Looking for disks and existing installs…" : "Detecting disks…"}
         </Text>
       )}
       {step === "pick" && (
         <View style={{ flexDirection: "column" }}>
-          <Text style={{ fontSize: 15, color: "#111827", marginBottom: 12 }}>
+          <Text
+            style={{ ...typeStyle("body"), color: colors.textPrimary, marginBottom: 12 }}
+          >
             Choose the disk to install SevynOS on.
           </Text>
           {disks.map((d) => diskRow(d))}
           {disks.filter((d) => !d.bootDisk).length === 0 && (
-            <Text style={{ fontSize: 15, color: "#b91c1c" }}>
+            <Text style={{ ...typeStyle("body"), color: dangerText }}>
               No disk available to install onto.
             </Text>
           )}
@@ -434,18 +444,22 @@ export function Installer(): React.ReactElement {
               marginTop: 4,
               height: 36,
               borderRadius: 8,
-              backgroundColor: "#e5e7eb",
+              backgroundColor: colors.hover,
               justifyContent: "center",
               alignItems: "center",
             }}
           >
-            <Text style={{ fontSize: 15, color: "#111827" }}>Refresh</Text>
+            <Text style={{ ...typeStyle("body"), color: colors.textPrimary }}>
+              Refresh
+            </Text>
           </Pressable>
         </View>
       )}
       {step === "mode" && target && (
         <View style={{ flexDirection: "column" }}>
-          <Text style={{ fontSize: 15, color: "#111827", marginBottom: 12 }}>
+          <Text
+            style={{ ...typeStyle("body"), color: colors.textPrimary, marginBottom: 12 }}
+          >
             How should SevynOS install on {target.path}?
           </Text>
           {modesFor(target).map((m) => (
@@ -455,17 +469,25 @@ export function Installer(): React.ReactElement {
               style={{
                 marginBottom: 12,
                 borderRadius: 8,
-                backgroundColor: "#ffffff",
+                backgroundColor: colors.elevated,
                 paddingLeft: 12,
                 paddingRight: 12,
                 paddingTop: 10,
                 paddingBottom: 10,
               }}
             >
-              <Text style={{ fontSize: 15, fontWeight: "bold", color: "#111827" }}>
+              <Text
+                style={{
+                  ...typeStyle("body"),
+                  fontWeight: "bold",
+                  color: colors.textPrimary,
+                }}
+              >
                 {m.label}
               </Text>
-              <Text style={{ fontSize: 14, color: "#374151", marginTop: 2 }}>
+              <Text
+                style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 2 }}
+              >
                 {m.detail}
               </Text>
             </Pressable>
@@ -476,18 +498,22 @@ export function Installer(): React.ReactElement {
               marginTop: 4,
               height: 36,
               borderRadius: 8,
-              backgroundColor: "#e5e7eb",
+              backgroundColor: colors.hover,
               justifyContent: "center",
               alignItems: "center",
             }}
           >
-            <Text style={{ fontSize: 15, color: "#111827" }}>Back to disks</Text>
+            <Text style={{ ...typeStyle("body"), color: colors.textPrimary }}>
+              Back to disks
+            </Text>
           </Pressable>
         </View>
       )}
       {step === "confirm" && target && (
         <View style={{ flexDirection: "column" }}>
-          <Text style={{ fontSize: 15, color: "#111827", marginBottom: 8 }}>
+          <Text
+            style={{ ...typeStyle("body"), color: colors.textPrimary, marginBottom: 8 }}
+          >
             {modeSummary()}
             {planMode === "whole-disk" || planMode === "portable"
               ? ""
@@ -497,9 +523,9 @@ export function Installer(): React.ReactElement {
           </Text>
           <Text
             style={{
-              fontSize: 14,
-              color: "#111827",
-              backgroundColor: "#ffffff",
+              ...typeStyle("body"),
+              color: colors.textPrimary,
+              backgroundColor: colors.elevated,
               borderRadius: 8,
               paddingLeft: 12,
               paddingRight: 12,
@@ -518,12 +544,18 @@ export function Installer(): React.ReactElement {
               marginTop: 16,
               height: 44,
               borderRadius: 8,
-              backgroundColor: "#2563eb",
+              backgroundColor: accentFill,
               justifyContent: "center",
               alignItems: "center",
             }}
           >
-            <Text style={{ fontSize: 16, fontWeight: "bold", color: "#ffffff" }}>
+            <Text
+              style={{
+                ...typeStyle("body"),
+                fontWeight: "bold",
+                color: resolveAccent(accent, mode).onFill,
+              }}
+            >
               {installButtonLabel(planMode, target)}
             </Text>
           </Pressable>
@@ -533,12 +565,14 @@ export function Installer(): React.ReactElement {
               marginTop: 12,
               height: 36,
               borderRadius: 8,
-              backgroundColor: "#e5e7eb",
+              backgroundColor: colors.hover,
               justifyContent: "center",
               alignItems: "center",
             }}
           >
-            <Text style={{ fontSize: 15, color: "#111827" }}>Cancel</Text>
+            <Text style={{ ...typeStyle("body"), color: colors.textPrimary }}>
+              Cancel
+            </Text>
           </Pressable>
         </View>
       )}
@@ -546,22 +580,26 @@ export function Installer(): React.ReactElement {
         <View style={{ flexDirection: "column" }}>
           <Text
             style={{
-              fontSize: 17,
+              ...typeStyle("title2"),
               fontWeight: "bold",
-              color: "#b91c1c",
+              color: dangerText,
               marginBottom: 8,
             }}
           >
             Erase the entire disk?
           </Text>
-          <Text style={{ fontSize: 15, color: "#111827", marginBottom: 8 }}>
+          <Text
+            style={{ ...typeStyle("body"), color: colors.textPrimary, marginBottom: 8 }}
+          >
             This deletes EVERYTHING on {target.path}
             {destroyedList() && !destroyedList().startsWith("none")
               ? " — partitions " + destroyedList() + " will be destroyed"
               : ""}
             , including every operating system on it. This cannot be undone.
           </Text>
-          <Text style={{ fontSize: 15, color: "#111827", marginBottom: 8 }}>
+          <Text
+            style={{ ...typeStyle("body"), color: colors.textPrimary, marginBottom: 8 }}
+          >
             Make sure you have a backup of anything you need from this disk.
           </Text>
           <Pressable
@@ -570,12 +608,18 @@ export function Installer(): React.ReactElement {
               marginTop: 8,
               height: 44,
               borderRadius: 8,
-              backgroundColor: "#b91c1c",
+              backgroundColor: tokens.color.danger[mode],
               justifyContent: "center",
               alignItems: "center",
             }}
           >
-            <Text style={{ fontSize: 16, fontWeight: "bold", color: "#ffffff" }}>
+            <Text
+              style={{
+                ...typeStyle("body"),
+                fontWeight: "bold",
+                color: "#ffffff",
+              }}
+            >
               Yes, erase the entire disk
             </Text>
           </Pressable>
@@ -585,17 +629,19 @@ export function Installer(): React.ReactElement {
               marginTop: 12,
               height: 36,
               borderRadius: 8,
-              backgroundColor: "#e5e7eb",
+              backgroundColor: colors.hover,
               justifyContent: "center",
               alignItems: "center",
             }}
           >
-            <Text style={{ fontSize: 15, color: "#111827" }}>Go back</Text>
+            <Text style={{ ...typeStyle("body"), color: colors.textPrimary }}>
+              Go back
+            </Text>
           </Pressable>
         </View>
       )}
       {step === "installing" && (
-        <Text style={{ fontSize: 15, color: "#374151" }}>
+        <Text style={{ ...typeStyle("body"), color: colors.textPrimary }}>
           Installing SevynOS on {target ? target.path : "…"} — creating partitions,
           staging the bootloader, and verifying your other operating systems are
           untouched. Do not power off.
@@ -603,10 +649,16 @@ export function Installer(): React.ReactElement {
       )}
       {step === "done" && (
         <View style={{ flexDirection: "column" }}>
-          <Text style={{ fontSize: 17, fontWeight: "bold", color: "#111827" }}>
+          <Text
+            style={{
+              ...typeStyle("title2"),
+              fontWeight: "bold",
+              color: colors.textPrimary,
+            }}
+          >
             SevynOS is installed.
           </Text>
-          <Text style={{ fontSize: 15, color: "#374151", marginTop: 8 }}>
+          <Text style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 8 }}>
             {planMode === "portable"
               ? "Reboot from the USB stick on any machine and pick SevynOS from " +
                 "the boot menu. Nothing was written to this machine's disks."
@@ -619,19 +671,21 @@ export function Installer(): React.ReactElement {
       )}
       {step === "error" && (
         <View style={{ flexDirection: "column" }}>
-          <Text style={{ fontSize: 15, color: "#b91c1c" }}>{message}</Text>
+          <Text style={{ ...typeStyle("body"), color: dangerText }}>{message}</Text>
           <Pressable
             onPress={() => startOver()}
             style={{
               marginTop: 16,
               height: 36,
               borderRadius: 8,
-              backgroundColor: "#e5e7eb",
+              backgroundColor: colors.hover,
               justifyContent: "center",
               alignItems: "center",
             }}
           >
-            <Text style={{ fontSize: 15, color: "#111827" }}>Try again</Text>
+            <Text style={{ ...typeStyle("body"), color: colors.textPrimary }}>
+              Try again
+            </Text>
           </Pressable>
         </View>
       )}
@@ -643,7 +697,7 @@ export function Installer(): React.ReactElement {
       style={{
         flex: 1,
         flexDirection: "column",
-        backgroundColor: "#f9fafb",
+        backgroundColor: colors.appBody,
       }}
     >
       {header}

@@ -31,6 +31,7 @@ import {
 import { runCli } from "./cli";
 import { getOpenFile, subscribeOpenFile } from "./open-file";
 import { appIconHeroPath, appIconLargePath, appIconSmallPath } from "./icons";
+import { typeStyle, useTheme } from "./theme";
 
 function statusText(status: { [key: string]: string }): string {
   const battery = status.battery ?? "—";
@@ -39,14 +40,14 @@ function statusText(status: { [key: string]: string }): string {
   return `Status: ${wifi} · ${battery}% · Vol ${volume}`;
 }
 
-// Shared polish tokens (2026-09-28 directive): 16px outer padding,
-// 12px gaps, section titles 16 bold, body 14, muted #6b7280, cards
-// white with 12px radius on #f9fafb.
+// Shared card: the elevated surface on the app body (the old
+// light-only comment above is retired — the palette is the theme).
 function Card(props: { children: React.ReactNode }): React.ReactElement {
+  const { colors } = useTheme();
   return (
     <View
       style={{
-        backgroundColor: "#ffffff",
+        backgroundColor: colors.elevated,
         borderRadius: 12,
         paddingLeft: 16,
         paddingRight: 16,
@@ -66,6 +67,7 @@ function EmptyState(props: {
   body: string;
   footer?: string;
 }): React.ReactElement {
+  const { colors } = useTheme();
   return (
     <View
       style={{
@@ -109,21 +111,33 @@ function EmptyState(props: {
       </View>
       <Text
         style={{
-          fontSize: 18,
+          ...typeStyle("title2"),
           fontWeight: "bold",
-          color: "#111827",
+          color: colors.textPrimary,
           textAlign: "center",
           marginTop: 16,
         }}
       >
         {props.title}
       </Text>
-      <Text style={{ fontSize: 14, color: "#6b7280", textAlign: "center", marginTop: 8 }}>
+      <Text
+        style={{
+          ...typeStyle("body"),
+          color: colors.textSecondary,
+          textAlign: "center",
+          marginTop: 8,
+        }}
+      >
         {props.body}
       </Text>
       {props.footer ? (
         <Text
-          style={{ fontSize: 14, color: "#6b7280", textAlign: "center", marginTop: 16 }}
+          style={{
+            ...typeStyle("body"),
+            color: colors.textSecondary,
+            textAlign: "center",
+            marginTop: 16,
+          }}
         >
           {props.footer}
         </Text>
@@ -148,6 +162,7 @@ function formatNum(n: number): string {
 }
 
 function Calculator(): React.ReactElement {
+  const { colors } = useTheme();
   const [display, setDisplay] = React.useState<string>("0");
   const [acc, setAcc] = React.useState<number | null>(null);
   const [op, setOp] = React.useState<string | null>(null);
@@ -229,7 +244,7 @@ function Calculator(): React.ReactElement {
           flex,
           height: 52,
           borderRadius: 8,
-          backgroundColor: dark ? "#111827" : "#ffffff",
+          backgroundColor: dark ? colors.textPrimary : colors.elevated,
           justifyContent: "center",
           alignItems: "center",
           margin: 4,
@@ -237,8 +252,9 @@ function Calculator(): React.ReactElement {
       >
         <Text
           style={{
+            // Keys stay 20px: the e2e taps calculator keys by fontSize.
             fontSize: 20,
-            color: dark ? "#ffffff" : "#111827",
+            color: dark ? colors.appBody : colors.textPrimary,
             textAlign: "center",
           }}
         >
@@ -252,7 +268,7 @@ function Calculator(): React.ReactElement {
     <View style={{ flex: 1, padding: 16 }}>
       <View
         style={{
-          backgroundColor: "#ffffff",
+          backgroundColor: colors.elevated,
           borderRadius: 12,
           paddingLeft: 16,
           paddingRight: 16,
@@ -261,7 +277,8 @@ function Calculator(): React.ReactElement {
           alignItems: "flex-end",
         }}
       >
-        <Text style={{ fontSize: 32, color: "#111827", textAlign: "right" }}>
+        {/* The display stays 32px: the e2e asserts the result at 32px. */}
+        <Text style={{ fontSize: 32, color: colors.textPrimary, textAlign: "right" }}>
           {display}
         </Text>
       </View>
@@ -316,6 +333,7 @@ const MONTHS = [
 const WEEKDAYS = ["S", "M", "T", "W", "T", "F", "S"];
 
 function Calendar(): React.ReactElement {
+  const { colors } = useTheme();
   const now = new Date();
   const [cursor, setCursor] = React.useState({ y: now.getFullYear(), m: now.getMonth() });
   const first = new Date(cursor.y, cursor.m, 1);
@@ -350,20 +368,26 @@ function Calendar(): React.ReactElement {
             width: 36,
             height: 36,
             borderRadius: 8,
-            backgroundColor: "#ffffff",
+            backgroundColor: colors.elevated,
             justifyContent: "center",
             alignItems: "center",
           }}
         >
-          <Text style={{ fontSize: 18, color: "#111827", textAlign: "center" }}>
+          <Text
+            style={{
+              ...typeStyle("title2"),
+              color: colors.textPrimary,
+              textAlign: "center",
+            }}
+          >
             {"<"}
           </Text>
         </Pressable>
         <Text
           style={{
-            fontSize: 18,
+            ...typeStyle("title2"),
             fontWeight: "bold",
-            color: "#111827",
+            color: colors.textPrimary,
             flex: 1,
             textAlign: "center",
           }}
@@ -376,12 +400,18 @@ function Calendar(): React.ReactElement {
             width: 36,
             height: 36,
             borderRadius: 8,
-            backgroundColor: "#ffffff",
+            backgroundColor: colors.elevated,
             justifyContent: "center",
             alignItems: "center",
           }}
         >
-          <Text style={{ fontSize: 18, color: "#111827", textAlign: "center" }}>
+          <Text
+            style={{
+              ...typeStyle("title2"),
+              color: colors.textPrimary,
+              textAlign: "center",
+            }}
+          >
             {">"}
           </Text>
         </Pressable>
@@ -392,9 +422,9 @@ function Calendar(): React.ReactElement {
             key={i}
             style={{
               flex: 1,
-              fontSize: 13,
+              ...typeStyle("body"),
               fontWeight: "bold",
-              color: "#6b7280",
+              color: colors.textSecondary,
               textAlign: "center",
             }}
           >
@@ -414,16 +444,16 @@ function Calendar(): React.ReactElement {
                       width: 32,
                       height: 32,
                       borderRadius: 16,
-                      backgroundColor: isToday ? "#111827" : "#00000000",
+                      backgroundColor: isToday ? colors.textPrimary : "#00000000",
                       justifyContent: "center",
                       alignItems: "center",
                     }}
                   >
                     <Text
                       style={{
-                        fontSize: 15,
+                        ...typeStyle("body"),
                         fontWeight: isToday ? "bold" : "normal",
-                        color: isToday ? "#ffffff" : "#111827",
+                        color: isToday ? colors.appBody : colors.textPrimary,
                         textAlign: "center",
                       }}
                     >
@@ -488,6 +518,7 @@ function findMatches(text: string, query: string): Array<{ start: number; end: n
 }
 
 function Notes(): React.ReactElement {
+  const { colors } = useTheme();
   const [names, setNames] = React.useState<string[]>(() => listNotes());
   // The open file, as a FULL path ("/data/notes/Note 1" for a note
   // from the list, or any path Files opened — a .txt from anywhere
@@ -659,7 +690,7 @@ function Notes(): React.ReactElement {
             style={{
               height: 36,
               borderRadius: 8,
-              backgroundColor: "#e5e7eb",
+              backgroundColor: colors.hover,
               justifyContent: "center",
               alignItems: "center",
               paddingLeft: 12,
@@ -667,9 +698,18 @@ function Notes(): React.ReactElement {
               marginRight: 12,
             }}
           >
-            <Text style={{ fontSize: 15, color: "#111827" }}>{"< Notes"}</Text>
+            <Text style={{ ...typeStyle("title3"), color: colors.textPrimary }}>
+              {"< Notes"}
+            </Text>
           </Pressable>
-          <Text style={{ fontSize: 16, fontWeight: "bold", color: "#111827", flex: 1 }}>
+          <Text
+            style={{
+              ...typeStyle("title2"),
+              fontWeight: "bold",
+              color: colors.textPrimary,
+              flex: 1,
+            }}
+          >
             {baseName(open)}
           </Text>
           <Pressable
@@ -677,7 +717,7 @@ function Notes(): React.ReactElement {
             style={{
               height: 36,
               borderRadius: 8,
-              backgroundColor: "#e5e7eb",
+              backgroundColor: colors.hover,
               justifyContent: "center",
               alignItems: "center",
               paddingLeft: 16,
@@ -685,21 +725,29 @@ function Notes(): React.ReactElement {
               marginRight: 12,
             }}
           >
-            <Text style={{ fontSize: 15, color: "#111827" }}>Find</Text>
+            <Text style={{ ...typeStyle("title3"), color: colors.textPrimary }}>
+              Find
+            </Text>
           </Pressable>
           <Pressable
             onPress={saveNote}
             style={{
               height: 36,
               borderRadius: 8,
-              backgroundColor: "#111827",
+              backgroundColor: colors.textPrimary,
               justifyContent: "center",
               alignItems: "center",
               paddingLeft: 16,
               paddingRight: 16,
             }}
           >
-            <Text style={{ fontSize: 15, fontWeight: "bold", color: "#ffffff" }}>
+            <Text
+              style={{
+                ...typeStyle("title3"),
+                fontWeight: "bold",
+                color: colors.appBody,
+              }}
+            >
               Save
             </Text>
           </Pressable>
@@ -720,16 +768,22 @@ function Notes(): React.ReactElement {
               style={{
                 flex: 1,
                 height: 36,
-                backgroundColor: "#ffffff",
+                backgroundColor: colors.elevated,
                 borderRadius: 8,
                 paddingLeft: 12,
                 paddingRight: 12,
-                fontSize: 15,
-                color: "#111827",
+                ...typeStyle("body"),
+                color: colors.textPrimary,
               }}
             />
             {findCountText ? (
-              <Text style={{ fontSize: 14, color: "#6b7280", marginLeft: 8 }}>
+              <Text
+                style={{
+                  ...typeStyle("body"),
+                  color: colors.textSecondary,
+                  marginLeft: 8,
+                }}
+              >
                 {findCountText}
               </Text>
             ) : null}
@@ -739,13 +793,13 @@ function Notes(): React.ReactElement {
                 height: 36,
                 width: 36,
                 borderRadius: 8,
-                backgroundColor: "#e5e7eb",
+                backgroundColor: colors.hover,
                 justifyContent: "center",
                 alignItems: "center",
                 marginLeft: 8,
               }}
             >
-              <Text style={{ fontSize: 15, color: "#111827" }}>↑</Text>
+              <Text style={{ ...typeStyle("title3"), color: colors.textPrimary }}>↑</Text>
             </Pressable>
             <Pressable
               onPress={() => jumpFind(1)}
@@ -753,13 +807,13 @@ function Notes(): React.ReactElement {
                 height: 36,
                 width: 36,
                 borderRadius: 8,
-                backgroundColor: "#e5e7eb",
+                backgroundColor: colors.hover,
                 justifyContent: "center",
                 alignItems: "center",
                 marginLeft: 8,
               }}
             >
-              <Text style={{ fontSize: 15, color: "#111827" }}>↓</Text>
+              <Text style={{ ...typeStyle("title3"), color: colors.textPrimary }}>↓</Text>
             </Pressable>
             <Pressable
               onPress={resetFind}
@@ -767,13 +821,13 @@ function Notes(): React.ReactElement {
                 height: 36,
                 width: 36,
                 borderRadius: 8,
-                backgroundColor: "#e5e7eb",
+                backgroundColor: colors.hover,
                 justifyContent: "center",
                 alignItems: "center",
                 marginLeft: 8,
               }}
             >
-              <Text style={{ fontSize: 15, color: "#111827" }}>✕</Text>
+              <Text style={{ ...typeStyle("title3"), color: colors.textPrimary }}>✕</Text>
             </Pressable>
           </View>
         ) : null}
@@ -790,18 +844,26 @@ function Notes(): React.ReactElement {
           onEscape={findOpen ? resetFind : undefined}
           style={{
             flex: 1,
-            backgroundColor: "#ffffff",
+            backgroundColor: colors.elevated,
             borderRadius: 12,
             paddingLeft: 16,
             paddingRight: 16,
             paddingTop: 12,
             marginTop: 12,
-            fontSize: 15,
-            color: "#111827",
+            ...typeStyle("body"),
+            color: colors.textPrimary,
           }}
         />
         {saved ? (
-          <Text style={{ fontSize: 14, color: "#6b7280", marginTop: 8 }}>{saved}</Text>
+          <Text
+            style={{
+              ...typeStyle("body"),
+              color: colors.textSecondary,
+              marginTop: 8,
+            }}
+          >
+            {saved}
+          </Text>
         ) : null}
       </View>
     );
@@ -814,18 +876,29 @@ function Notes(): React.ReactElement {
         style={{
           height: 40,
           borderRadius: 8,
-          backgroundColor: "#111827",
+          backgroundColor: colors.textPrimary,
           justifyContent: "center",
           alignItems: "center",
         }}
       >
-        <Text style={{ fontSize: 15, fontWeight: "bold", color: "#ffffff" }}>
+        <Text
+          style={{
+            ...typeStyle("title3"),
+            fontWeight: "bold",
+            color: colors.appBody,
+          }}
+        >
           New note
         </Text>
       </Pressable>
       {names.length === 0 ? (
         <Text
-          style={{ fontSize: 14, color: "#6b7280", marginTop: 16, textAlign: "center" }}
+          style={{
+            ...typeStyle("body"),
+            color: colors.textSecondary,
+            marginTop: 16,
+            textAlign: "center",
+          }}
         >
           No notes yet. Tap New note to write one.
         </Text>
@@ -835,7 +908,7 @@ function Notes(): React.ReactElement {
             key={n}
             onPress={() => openNote(n)}
             style={{
-              backgroundColor: "#ffffff",
+              backgroundColor: colors.elevated,
               borderRadius: 8,
               paddingLeft: 12,
               paddingRight: 12,
@@ -844,7 +917,7 @@ function Notes(): React.ReactElement {
               marginTop: 8,
             }}
           >
-            <Text style={{ fontSize: 15, color: "#111827" }}>{n}</Text>
+            <Text style={{ ...typeStyle("title3"), color: colors.textPrimary }}>{n}</Text>
           </Pressable>
         ))
       )}
@@ -855,13 +928,20 @@ function Notes(): React.ReactElement {
 // --- Store: the actually installed apps, from the same source as
 // the dock (Sevyn.listApps via appd). -------------------------------
 function Store(): React.ReactElement {
+  const { colors } = useTheme();
   const snap = React.useSyncExternalStore(subscribeApps, getAppsSnapshot);
   return (
     <View style={{ flex: 1, padding: 16 }}>
-      <Text style={{ fontSize: 16, fontWeight: "bold", color: "#111827" }}>
+      <Text
+        style={{
+          ...typeStyle("title2"),
+          fontWeight: "bold",
+          color: colors.textPrimary,
+        }}
+      >
         Installed apps
       </Text>
-      <Text style={{ fontSize: 14, color: "#6b7280", marginTop: 4 }}>
+      <Text style={{ ...typeStyle("body"), color: colors.textSecondary, marginTop: 4 }}>
         {snap.apps.length} apps on this system
       </Text>
       {snap.apps.map((a) => (
@@ -870,7 +950,7 @@ function Store(): React.ReactElement {
           style={{
             flexDirection: "row",
             alignItems: "center",
-            backgroundColor: "#ffffff",
+            backgroundColor: colors.elevated,
             borderRadius: 8,
             paddingLeft: 12,
             paddingRight: 12,
@@ -892,7 +972,7 @@ function Store(): React.ReactElement {
           >
             <Text
               style={{
-                fontSize: 20,
+                ...typeStyle("title1"),
                 fontWeight: "bold",
                 color: "#ffffff",
                 textAlign: "center",
@@ -911,12 +991,20 @@ function Store(): React.ReactElement {
               }}
             />
           </View>
-          <Text style={{ fontSize: 15, color: "#111827", flex: 1 }}>{a.name}</Text>
-          <Text style={{ fontSize: 13, color: "#6b7280", marginRight: 8 }}>
+          <Text style={{ ...typeStyle("body"), color: colors.textPrimary, flex: 1 }}>
+            {a.name}
+          </Text>
+          <Text
+            style={{
+              ...typeStyle("body"),
+              color: colors.textSecondary,
+              marginRight: 8,
+            }}
+          >
             {a.version}
           </Text>
           {snap.running.includes(a.id) ? (
-            <Text style={{ fontSize: 13, color: "#059669" }}>Running</Text>
+            <Text style={{ ...typeStyle("body"), color: "#059669" }}>Running</Text>
           ) : null}
         </View>
       ))}
@@ -989,6 +1077,7 @@ function PhotosViewer(): React.ReactElement {
 }
 
 export function App(): React.ReactElement {
+  const { colors } = useTheme();
   const permitted = Sevyn.hasPermission("status.read");
   const status = React.useSyncExternalStore(subscribeStatus, getStatusSnapshot);
   const name = Sevyn.appName;
@@ -1022,7 +1111,7 @@ export function App(): React.ReactElement {
           flex: 1,
           justifyContent: "center",
           alignItems: "center",
-          backgroundColor: "#f9fafb",
+          backgroundColor: colors.appBody,
         }}
       >
         <View
@@ -1058,9 +1147,9 @@ export function App(): React.ReactElement {
         </View>
         <Text
           style={{
-            fontSize: 24,
+            ...typeStyle("title1"),
             fontWeight: "bold",
-            color: "#111827",
+            color: colors.textPrimary,
             textAlign: "center",
             marginTop: 16,
           }}
@@ -1068,12 +1157,22 @@ export function App(): React.ReactElement {
           {name}
         </Text>
         <Text
-          style={{ fontSize: 14, color: "#6b7280", textAlign: "center", marginTop: 8 }}
+          style={{
+            ...typeStyle("body"),
+            color: colors.textSecondary,
+            textAlign: "center",
+            marginTop: 8,
+          }}
         >
           Running sandboxed in its own window.
         </Text>
         <Text
-          style={{ fontSize: 14, color: "#6b7280", textAlign: "center", marginTop: 16 }}
+          style={{
+            ...typeStyle("body"),
+            color: colors.textSecondary,
+            textAlign: "center",
+            marginTop: 16,
+          }}
         >
           {permitted ? statusText(status) : "Status: not permitted"}
         </Text>
@@ -1086,7 +1185,7 @@ export function App(): React.ReactElement {
       style={{
         flex: 1,
         flexDirection: "column",
-        backgroundColor: "#f9fafb",
+        backgroundColor: colors.appBody,
       }}
     >
       {/* GF65 scroll fix: the stock-app body scrolls when its content

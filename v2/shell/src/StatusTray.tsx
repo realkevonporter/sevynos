@@ -84,7 +84,7 @@ function batteryFillWidth(v?: string): number {
 const itemStyle = {
   flexDirection: "row",
   alignItems: "center",
-  marginLeft: 16,
+  marginLeft: tokens.topbar.itemGap,
 } as const;
 
 // The tray labels + symbols follow the mode (surface (i)): in light
@@ -93,7 +93,7 @@ const itemStyle = {
 // pills are fixed colours and do not change.
 function labelStyleFor(mode: ShellMode) {
   return {
-    fontSize: 13,
+    fontSize: tokens.topbar.labelSize,
     color: tokens.color[mode].textSecondary,
     marginLeft: 6,
   } as const;
@@ -160,10 +160,10 @@ export function StatusTray(props: StatusTrayProps): React.ReactElement {
         <View
           style={{
             height: tokens.topbar.pillHeight,
-            marginLeft: 16,
+            marginLeft: tokens.topbar.itemGap,
             paddingHorizontal: 10,
             borderRadius: tokens.topbar.pillRadius,
-            backgroundColor: "#b45309",
+            backgroundColor: tokens.color.fixed.godBackground,
             justifyContent: "center",
             alignItems: "center",
           }}
@@ -189,15 +189,21 @@ export function StatusTray(props: StatusTrayProps): React.ReactElement {
         <View
           style={{
             height: tokens.topbar.pillHeight,
-            marginLeft: 16,
+            marginLeft: tokens.topbar.itemGap,
             paddingHorizontal: 10,
             borderRadius: tokens.topbar.pillRadius,
-            backgroundColor: "#1e40af",
+            backgroundColor: tokens.color.fixed.relayBackground,
             justifyContent: "center",
             alignItems: "center",
           }}
         >
-          <Text style={{ fontSize: 13, color: "#dbeafe", fontWeight: "bold" }}>
+          <Text
+            style={{
+              fontSize: 13,
+              color: tokens.color.fixed.relayText,
+              fontWeight: "bold",
+            }}
+          >
             RELAY
           </Text>
         </View>
@@ -215,15 +221,21 @@ export function StatusTray(props: StatusTrayProps): React.ReactElement {
         <View
           style={{
             height: tokens.topbar.pillHeight,
-            marginLeft: 16,
+            marginLeft: tokens.topbar.itemGap,
             paddingHorizontal: 10,
             borderRadius: tokens.topbar.pillRadius,
-            backgroundColor: "#991b1b",
+            backgroundColor: tokens.color.fixed.screenBackground,
             justifyContent: "center",
             alignItems: "center",
           }}
         >
-          <Text style={{ fontSize: 13, color: "#fee2e2", fontWeight: "bold" }}>
+          <Text
+            style={{
+              fontSize: 13,
+              color: tokens.color.fixed.screenText,
+              fontWeight: "bold",
+            }}
+          >
             SCREEN
           </Text>
         </View>
@@ -240,8 +252,8 @@ export function StatusTray(props: StatusTrayProps): React.ReactElement {
         style={{
           width: tokens.controlCenter.iconHitArea,
           height: tokens.controlCenter.iconHitArea,
-          marginLeft: 16,
-          borderRadius: 6,
+          marginLeft: tokens.topbar.itemGap,
+          borderRadius: tokens.radii.button,
           justifyContent: "center",
           alignItems: "center",
         }}

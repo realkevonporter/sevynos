@@ -41,6 +41,7 @@
 import * as React from "react";
 import { View, Text, Image, Pressable, ScrollView } from "./host";
 import { runCli, runCliAsync } from "./cli";
+import { resolveAccent, stateStyle, typeStyle, useTheme } from "./theme";
 import {
   getSurfaceSizeSnapshot,
   subscribeSurfaceSize,
@@ -182,7 +183,9 @@ function readConsent(): boolean {
 }
 
 export function Camera(): React.ReactElement {
-  const color = Sevyn.appColor;
+  // P2 facelift: the palette + the user's accent (the primary button
+  // is the accent fill, not the app's registry colour).
+  const { mode, colors, accent, accentFill } = useTheme();
   const permitted = Sevyn.hasPermission("camera");
   // The live stream and the viewer fill the window edge to edge, so
   // the box follows the live surface size (the Files.tsx
@@ -422,7 +425,8 @@ export function Camera(): React.ReactElement {
       <Pressable
         onPress={opts?.disabled ? undefined : onPress}
         style={{
-          backgroundColor: opts?.primary ? color : "#e5e7eb",
+          backgroundColor: opts?.primary ? accentFill : colors.hover,
+          ...(opts?.disabled ? stateStyle(mode, "disabled") : {}),
           borderRadius: 10,
           paddingLeft: 16,
           paddingRight: 16,
@@ -434,8 +438,10 @@ export function Camera(): React.ReactElement {
       >
         <Text
           style={{
-            color: opts?.primary ? "#ffffff" : "#111827",
-            fontSize: 15,
+            color: opts?.primary
+              ? resolveAccent(accent, mode).onFill
+              : colors.textPrimary,
+            ...typeStyle("title3"),
             fontWeight: "600",
           }}
         >
@@ -458,9 +464,9 @@ export function Camera(): React.ReactElement {
       >
         <Text
           style={{
-            fontSize: 18,
+            ...typeStyle("title2"),
             fontWeight: "bold",
-            color: "#111827",
+            color: colors.textPrimary,
             textAlign: "center",
           }}
         >
@@ -468,8 +474,8 @@ export function Camera(): React.ReactElement {
         </Text>
         <Text
           style={{
-            fontSize: 14,
-            color: "#6b7280",
+            ...typeStyle("body"),
+            color: colors.textSecondary,
             textAlign: "center",
             marginTop: 8,
           }}
@@ -483,7 +489,7 @@ export function Camera(): React.ReactElement {
   let body: React.ReactElement;
   if (!permitted) {
     body = (
-      <View style={{ flex: 1, backgroundColor: "#f9fafb" }}>
+      <View style={{ flex: 1, backgroundColor: colors.appBody }}>
         {centeredNote(
           "Camera permission is not granted",
           "This app needs the camera permission in its manifest to open the camera.",
@@ -492,7 +498,7 @@ export function Camera(): React.ReactElement {
     );
   } else if (!consent) {
     body = (
-      <View style={{ flex: 1, backgroundColor: "#f9fafb" }}>
+      <View style={{ flex: 1, backgroundColor: colors.appBody }}>
         <View
           style={{
             flex: 1,
@@ -501,10 +507,18 @@ export function Camera(): React.ReactElement {
             paddingRight: 24,
           }}
         >
-          <Text style={{ fontSize: 20, fontWeight: "bold", color: "#111827" }}>
+          <Text
+            style={{
+              ...typeStyle("title1"),
+              fontWeight: "bold",
+              color: colors.textPrimary,
+            }}
+          >
             Allow Camera to use your camera?
           </Text>
-          <Text style={{ fontSize: 14, color: "#6b7280", marginTop: 8 }}>
+          <Text
+            style={{ ...typeStyle("body"), color: colors.textSecondary, marginTop: 8 }}
+          >
             The preview and the shutter use this device&apos;s camera through the system
             camera service. Photos you take are saved on this device, in Photos.
           </Text>
@@ -519,12 +533,18 @@ export function Camera(): React.ReactElement {
     );
   } else if (view === "gallery") {
     body = (
-      <View style={{ flex: 1, backgroundColor: "#f9fafb" }}>
+      <View style={{ flex: 1, backgroundColor: colors.appBody }}>
         <ScrollView
           style={{ flex: 1, paddingLeft: 16, paddingRight: 16, paddingTop: 12 }}
         >
           {photos.length === 0 ? (
-            <Text style={{ fontSize: 14, color: "#6b7280", marginTop: 24 }}>
+            <Text
+              style={{
+                ...typeStyle("body"),
+                color: colors.textSecondary,
+                marginTop: 24,
+              }}
+            >
               No photos yet. Take one with the camera and it will appear here.
             </Text>
           ) : (
@@ -535,7 +555,7 @@ export function Camera(): React.ReactElement {
                   void openViewer(photo);
                 }}
                 style={{
-                  backgroundColor: "#ffffff",
+                  backgroundColor: colors.elevated,
                   borderRadius: 12,
                   paddingLeft: 16,
                   paddingRight: 16,
@@ -544,8 +564,16 @@ export function Camera(): React.ReactElement {
                   marginBottom: 8,
                 }}
               >
-                <Text style={{ fontSize: 15, color: "#111827" }}>{photo.name}</Text>
-                <Text style={{ fontSize: 12, color: "#6b7280", marginTop: 2 }}>
+                <Text style={{ ...typeStyle("body"), color: colors.textPrimary }}>
+                  {photo.name}
+                </Text>
+                <Text
+                  style={{
+                    ...typeStyle("callout"),
+                    color: colors.textSecondary,
+                    marginTop: 2,
+                  }}
+                >
                   {photo.path}
                 </Text>
               </Pressable>
@@ -582,7 +610,7 @@ export function Camera(): React.ReactElement {
               paddingRight: 24,
             }}
           >
-            <Text style={{ fontSize: 14, color: "#9ca3af", textAlign: "center" }}>
+            <Text style={{ ...typeStyle("body"), color: "#9ca3af", textAlign: "center" }}>
               {viewerState}
             </Text>
           </View>
@@ -596,6 +624,8 @@ export function Camera(): React.ReactElement {
             }}
           />
         ) : null}
+        {/* Dark pills over the photo — deliberate, not app
+            chrome: they stay dark so they read over any photo. */}
         <View
           style={{
             position: "absolute",
@@ -610,10 +640,10 @@ export function Camera(): React.ReactElement {
             paddingBottom: 8,
           }}
         >
-          <Text style={{ fontSize: 15, color: "#ffffff", fontWeight: "600" }}>
+          <Text style={{ ...typeStyle("body"), color: "#ffffff", fontWeight: "600" }}>
             {selected.name}
           </Text>
-          <Text style={{ fontSize: 12, color: "#d1d5db", marginTop: 2 }}>
+          <Text style={{ ...typeStyle("callout"), color: "#d1d5db", marginTop: 2 }}>
             {selected.path}
           </Text>
         </View>
@@ -634,7 +664,7 @@ export function Camera(): React.ReactElement {
     );
   } else if (!status.available) {
     body = (
-      <View style={{ flex: 1, backgroundColor: "#f9fafb" }}>
+      <View style={{ flex: 1, backgroundColor: colors.appBody }}>
         {centeredNote("No camera yet", status.message)}
         <View
           style={{
@@ -679,7 +709,13 @@ export function Camera(): React.ReactElement {
               alignItems: "center",
             }}
           >
-            <Text style={{ fontSize: 14, color: "#9ca3af", textAlign: "center" }}>
+            <Text
+              style={{
+                ...typeStyle("body"),
+                color: "#9ca3af",
+                textAlign: "center",
+              }}
+            >
               {previewError !== "" ? previewError : "Starting preview…"}
             </Text>
           </View>
@@ -706,7 +742,13 @@ export function Camera(): React.ReactElement {
                 marginBottom: 12,
               }}
             >
-              <Text style={{ fontSize: 14, color: "#059669", textAlign: "center" }}>
+              <Text
+                style={{
+                  ...typeStyle("body"),
+                  color: "#059669",
+                  textAlign: "center",
+                }}
+              >
                 {saved}
               </Text>
             </View>
@@ -723,7 +765,13 @@ export function Camera(): React.ReactElement {
                 marginBottom: 12,
               }}
             >
-              <Text style={{ fontSize: 13, color: "#f87171", textAlign: "center" }}>
+              <Text
+                style={{
+                  ...typeStyle("body"),
+                  color: "#f87171",
+                  textAlign: "center",
+                }}
+              >
                 {previewError}
               </Text>
             </View>

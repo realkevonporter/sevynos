@@ -8,13 +8,15 @@
 // from the shell (its running set), so an app that stops while
 // the dialog is open simply disappears on the next render.
 //
-// Same dialog system as About (alert 360 wide, radius 12,
-// light-only like the .sevyn install confirm; Apple button
-// order — Cancel leading).
+// The dialog shell is the shared P2 Dialog.tsx (alert 360 wide,
+// radius 12; Apple button order — Cancel leading). The panel
+// follows the shell's mode (the P2 dark-mode proof).
 
 import * as React from "react";
 import { View, Text, Pressable } from "./host";
 import { tokens } from "../../rn/renderer/tokens";
+import { typeStyle, type ThemeMode } from "./theme";
+import { DialogShell, DialogTitle, DialogMessage, DialogButtons } from "./Dialog";
 
 export interface ForceQuitApp {
   id: string;
@@ -22,80 +24,58 @@ export interface ForceQuitApp {
 }
 
 export interface ForceQuitDialogProps {
+  mode: ThemeMode;
+  accent: string;
   apps: ForceQuitApp[];
   onQuit(appId: string): void;
   onClose(): void;
 }
 
 export function ForceQuitDialog(props: ForceQuitDialogProps): React.ReactElement {
+  const { mode } = props;
+  const palette = tokens.color[mode];
   return (
-    <View
-      style={{
-        position: "absolute",
-        left: 0,
-        top: 0,
-        right: 0,
-        bottom: 0,
-        backgroundColor: "#00000066",
-        justifyContent: "center",
-        alignItems: "center",
-      }}
-    >
-      <View
-        style={{
-          width: tokens.dialog.alertWidth,
-          borderRadius: tokens.dialog.alertRadius,
-          backgroundColor: "#ffffff",
-          padding: tokens.dialog.alertPadding,
-        }}
-      >
-        <Text style={{ fontSize: 16, fontWeight: "bold", color: "#111827" }}>
-          Force Quit
-        </Text>
-        {props.apps.length === 0 ? (
-          <Text style={{ fontSize: 14, color: "#374151", marginTop: 8 }}>
-            No apps are running.
-          </Text>
-        ) : (
-          <React.Fragment>
-            <Text style={{ fontSize: 14, color: "#374151", marginTop: 8 }}>
-              Choose an app to force quit.
-            </Text>
-            {props.apps.map((app) => (
-              <Pressable
-                key={app.id}
-                testID={"force-quit-" + app.id}
-                onPress={() => props.onQuit(app.id)}
-                style={{
-                  height: 36,
-                  justifyContent: "center",
-                  marginTop: 4,
-                }}
-              >
-                <Text style={{ fontSize: 15, color: "#111827" }}>{app.name}</Text>
-              </Pressable>
-            ))}
-          </React.Fragment>
-        )}
-        <View style={{ flexDirection: "row", marginTop: 16 }}>
-          <Pressable
-            testID="force-quit-cancel"
-            onPress={props.onClose}
-            style={{
-              width: tokens.dialog.buttonMinWidth,
-              height: tokens.dialog.buttonHeight,
-              borderRadius: tokens.dialog.buttonRadius,
-              backgroundColor: "#e5e7eb",
-              justifyContent: "center",
-              alignItems: "center",
-            }}
-          >
-            <Text style={{ fontSize: 15, color: "#111827", textAlign: "center" }}>
-              Cancel
-            </Text>
-          </Pressable>
+    <DialogShell mode={mode}>
+      <DialogTitle mode={mode}>Force Quit</DialogTitle>
+      {props.apps.length === 0 ? (
+        <View style={{ marginTop: 8 }}>
+          <DialogMessage mode={mode}>No apps are running.</DialogMessage>
         </View>
-      </View>
-    </View>
+      ) : (
+        <React.Fragment>
+          <View style={{ marginTop: 8 }}>
+            <DialogMessage mode={mode}>Choose an app to force quit.</DialogMessage>
+          </View>
+          {props.apps.map((app) => (
+            <Pressable
+              key={app.id}
+              testID={"force-quit-" + app.id}
+              onPress={() => props.onQuit(app.id)}
+              style={{
+                height: 36,
+                justifyContent: "center",
+                marginTop: 4,
+              }}
+            >
+              <Text style={{ ...typeStyle("body"), color: palette.textPrimary }}>
+                {app.name}
+              </Text>
+            </Pressable>
+          ))}
+        </React.Fragment>
+      )}
+      <DialogButtons
+        mode={mode}
+        accent={props.accent}
+        buttons={[
+          {
+            label: "Cancel",
+            testID: "force-quit-cancel",
+            onPress: props.onClose,
+            kind: "cancel",
+          },
+        ]}
+      />
+    </DialogShell>
   );
 }

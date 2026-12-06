@@ -119,7 +119,6 @@ import {
 } from "./volumes";
 import { driveTile, fileTileForEntry, glyphForIcon } from "./file-icons";
 import {
-  accentTint,
   filesGridCellRect,
   filesGridColumns,
   filesGridRows,
@@ -131,6 +130,14 @@ import {
   type FilesView,
 } from "./files-grid";
 import { appForPath, extensionOf } from "./file-associations";
+import {
+  accentFill,
+  resolveAccent,
+  selectionTint,
+  stateStyle,
+  typeStyle,
+  useTheme,
+} from "./theme";
 import {
   installBundle,
   isSevynBundle,
@@ -216,7 +223,6 @@ const EJECT_HEIGHT = 24;
 // (the cell geometry itself lives in files-grid.ts, shared by the
 // render and the hit-tests below).
 const GRID_ICON_HEIGHT = tokens.files.gridIcon;
-const GRID_LABEL_SIZE = tokens.files.gridLabelSize;
 
 /** The status line for a selection, in pressEntry's wording. */
 function statusForSelection(next: SelectionState): string {
@@ -284,6 +290,10 @@ export function Files(): React.ReactElement {
   // Accent (folder/file icon colour): re-read on every render, so a
   // choice picked in Settings applies on the next navigation.
   const accent = readAccent();
+  // P2 facelift: the mode + palette, read once on mount — the bodies,
+  // rows and selection below all come from here, never a hardcoded
+  // light fill. A mode change applies on the app's next launch.
+  const { mode, colors } = useTheme();
   const [entries, setEntries] = React.useState<Entry[]>(() => {
     const r = listDir("/data");
     if (!r.error) Sevyn.log("FILES listed /data (" + r.entries.length + ")");
@@ -384,12 +394,12 @@ export function Files(): React.ReactElement {
   // Slots in the grid: the ".." cell first when the path is not
   // the root, then one cell per entry.
   const gridSlots = (path !== "/" ? 1 : 0) + entries.length;
-  // The grid's selection tint: the accent's light fill at the
-  // manifest's light alpha (Files is light-only; the list keeps
-  // its #dbeafe — the list view is unchanged by this PR).
-  const gridSelectionFill = accentTint(
-    tokens.accent.accents[accent].light,
-    tokens.files.selectionAlpha.light,
+  // The selection tint, list + grid: the accent fill at the
+  // manifest's files alpha for the mode (selectionTint, theme.ts).
+  const gridSelectionFill = selectionTint(
+    accent,
+    mode,
+    tokens.files.selectionAlpha[mode],
   );
   // Polish surface (b): the title bar dims when the window loses
   // keyboard focus.
@@ -1044,12 +1054,18 @@ export function Files(): React.ReactElement {
           paddingRight: 12,
           marginRight: 8,
           borderRadius: 6,
-          backgroundColor: active ? "#ffffff" : "#e5e7eb",
+          backgroundColor: active ? colors.elevated : colors.hover,
           justifyContent: "center",
           alignItems: "center",
+          ...(active ? {} : stateStyle(mode, "disabled")),
         }}
       >
-        <Text style={{ fontSize: 13, color: active ? "#111827" : "#9ca3af" }}>
+        <Text
+          style={{
+            ...typeStyle("body"),
+            color: active ? colors.textPrimary : colors.textMuted,
+          }}
+        >
           {label}
         </Text>
       </Pressable>
@@ -1062,14 +1078,14 @@ export function Files(): React.ReactElement {
   // geometry — no glyph font exists, so both are drawn Views).
   function viewToggleSegment(kind: FilesView) {
     const active = view === kind;
-    const iconColor = active ? "#111827" : "#9ca3af";
+    const iconColor = active ? colors.textPrimary : colors.textMuted;
     return (
       <View
         style={{
           width: 30,
           height: 24,
           borderRadius: 4,
-          backgroundColor: active ? "#ffffff" : "#00000000",
+          backgroundColor: active ? colors.elevated : "#00000000",
           justifyContent: "center",
           alignItems: "center",
         }}
@@ -1154,24 +1170,24 @@ export function Files(): React.ReactElement {
       style={{
         flex: 1,
         flexDirection: "column",
-        backgroundColor: "#f9fafb",
+        backgroundColor: colors.appBody,
       }}
     >
       <View
         style={{
           height: PATH_HEIGHT,
-          backgroundColor: "#e5e7eb",
+          backgroundColor: colors.sunken,
           justifyContent: "center",
           paddingLeft: 12,
         }}
       >
-        <Text style={{ fontSize: 14, color: "#374151" }}>{path}</Text>
+        <Text style={{ ...typeStyle("body"), color: colors.textPrimary }}>{path}</Text>
       </View>
       <View
         style={{
           flexDirection: "row",
           height: TOOLBAR_HEIGHT,
-          backgroundColor: "#f3f4f6",
+          backgroundColor: colors.sunken,
           alignItems: "center",
           paddingLeft: 12,
           paddingRight: 12,
@@ -1193,7 +1209,7 @@ export function Files(): React.ReactElement {
               width: tokens.files.toggleWidth,
               height: tokens.files.toggleHeight,
               borderRadius: 6,
-              backgroundColor: "#e5e7eb",
+              backgroundColor: colors.hover,
               flexDirection: "row",
               alignItems: "center",
               padding: 2,
@@ -1208,14 +1224,14 @@ export function Files(): React.ReactElement {
         <View
           style={{
             width: SIDEBAR_WIDTH,
-            backgroundColor: "#f3f4f6",
+            backgroundColor: colors.sunken,
             paddingLeft: 12,
             paddingRight: 8,
             paddingTop: SIDEBAR_PAD_TOP,
           }}
         >
           <View style={{ height: SIDEBAR_HEADER_HEIGHT, justifyContent: "center" }}>
-            <Text style={{ fontSize: 13, fontWeight: "bold", color: "#374151" }}>
+            <Text style={{ ...typeStyle("headline"), color: colors.textPrimary }}>
               Devices
             </Text>
           </View>
@@ -1235,8 +1251,8 @@ export function Files(): React.ReactElement {
                       fileDrag.hoverTarget.dir === v.mountPoint
                         ? DRAG_HOVER_FILL
                         : path === v.mountPoint
-                          ? "#dbeafe"
-                          : "#f3f4f6",
+                          ? gridSelectionFill
+                          : colors.sunken,
                     borderRadius: 6,
                     paddingTop: 4,
                     paddingBottom: 4,
@@ -1255,13 +1271,19 @@ export function Files(): React.ReactElement {
                       marginRight: 8,
                     }}
                   >
-                    <Text style={{ fontSize: 14, color: "#ffffff" }}>
+                    {/* White glyph on the drive's brand tile —
+                        a deliberate pictogram, not themed text. */}
+                    <Text style={{ ...typeStyle("body"), color: "#ffffff" }}>
                       {glyphForIcon(tile.icon)}
                     </Text>
                   </View>
                   <View style={{ flex: 1 }}>
-                    <Text style={{ fontSize: 13, color: "#111827" }}>{v.label}</Text>
-                    <Text style={{ fontSize: 11, color: "#6b7280" }}>
+                    <Text style={{ ...typeStyle("body"), color: colors.textPrimary }}>
+                      {v.label}
+                    </Text>
+                    <Text
+                      style={{ ...typeStyle("subhead"), color: colors.textSecondary }}
+                    >
                       {formatVolumeCapacity(v.sizeBytes, v.availableBytes, formatBytes)}
                     </Text>
                   </View>
@@ -1276,7 +1298,14 @@ export function Files(): React.ReactElement {
                       justifyContent: "center",
                     }}
                   >
-                    <Text style={{ fontSize: 12, color: "#2563eb" }}>Eject</Text>
+                    <Text
+                      style={{
+                        ...typeStyle("callout"),
+                        color: resolveAccent(accent, mode).text,
+                      }}
+                    >
+                      Eject
+                    </Text>
                   </Pressable>
                 ) : null}
               </View>
@@ -1297,7 +1326,7 @@ export function Files(): React.ReactElement {
           onContextMenu={(ev: ContextMenuEvent) => contextMenuForEmptySpace(ev)}
           style={{
             flex: 1,
-            backgroundColor: "#f9fafb",
+            backgroundColor: colors.appBody,
             paddingLeft: LIST_PAD_X,
             paddingRight: LIST_PAD_X,
             paddingTop: LIST_PAD_TOP,
@@ -1315,7 +1344,7 @@ export function Files(): React.ReactElement {
                       fileDrag.hoverTarget !== null &&
                       fileDrag.hoverTarget.dir === parentOf(path)
                         ? DRAG_HOVER_FILL
-                        : "#f9fafb",
+                        : colors.appBody,
                   }}
                 >
                   <View style={{ flexDirection: "row", alignItems: "center" }}>
@@ -1323,7 +1352,9 @@ export function Files(): React.ReactElement {
                       source={symbolPath("up")}
                       style={{ width: 16, height: 16, marginRight: 4 }}
                     />
-                    <Text style={{ fontSize: 14, color: "#111827" }}>..</Text>
+                    <Text style={{ ...typeStyle("body"), color: colors.textPrimary }}>
+                      ..
+                    </Text>
                   </View>
                 </Pressable>
               ) : null}
@@ -1357,8 +1388,8 @@ export function Files(): React.ReactElement {
                         fileDrag.hoverTarget.dir === joinPath(path, e.name)
                           ? DRAG_HOVER_FILL
                           : isSelected
-                            ? "#dbeafe"
-                            : "#f9fafb",
+                            ? gridSelectionFill
+                            : colors.appBody,
                       borderRadius: 6,
                       paddingLeft: 4,
                     }}
@@ -1373,11 +1404,13 @@ export function Files(): React.ReactElement {
                           marginRight: 8,
                         }}
                       >
-                        <Text style={{ fontSize: 14, color: tile.tileColor }}>
+                        {/* The type glyph under the staged PNG —
+                        a brand-colour pictogram, not themed text. */}
+                        <Text style={{ ...typeStyle("body"), color: tile.tileColor }}>
                           {glyphForIcon(tile.icon)}
                         </Text>
                         <Image
-                          source={fileIconPath(tile.kind, accent, "light", tile.special)}
+                          source={fileIconPath(tile.kind, accent, mode, tile.special)}
                           style={{
                             position: "absolute",
                             left: 0,
@@ -1389,8 +1422,9 @@ export function Files(): React.ReactElement {
                       </View>
                       <Text
                         style={{
-                          fontSize: 14,
-                          color: e.type === "d" ? "#111827" : "#6b7280",
+                          ...typeStyle("body"),
+                          color:
+                            e.type === "d" ? colors.textPrimary : colors.textSecondary,
                         }}
                       >
                         {e.name}
@@ -1437,7 +1471,7 @@ export function Files(): React.ReactElement {
                       width: GRID_ICON_HEIGHT,
                       height: GRID_ICON_HEIGHT,
                       borderRadius: tokens.files.gridIconRadius,
-                      backgroundColor: "#e5e7eb",
+                      backgroundColor: colors.hover,
                       justifyContent: "center",
                       alignItems: "center",
                     }}
@@ -1446,8 +1480,8 @@ export function Files(): React.ReactElement {
                   </View>
                   <Text
                     style={{
-                      fontSize: GRID_LABEL_SIZE,
-                      color: "#111827",
+                      ...typeStyle("body"),
+                      color: colors.textPrimary,
                       textAlign: "center",
                       marginTop: 6,
                     }}
@@ -1507,11 +1541,13 @@ export function Files(): React.ReactElement {
                         alignItems: "center",
                       }}
                     >
+                      {/* The type glyph under the staged PNG —
+                      a brand-colour pictogram, not themed text. */}
                       <Text style={{ fontSize: 28, color: tile.tileColor }}>
                         {glyphForIcon(tile.icon)}
                       </Text>
                       <Image
-                        source={fileIconPath(tile.kind, accent, "light", tile.special)}
+                        source={fileIconPath(tile.kind, accent, mode, tile.special)}
                         style={{
                           position: "absolute",
                           left: 0,
@@ -1523,8 +1559,8 @@ export function Files(): React.ReactElement {
                     </View>
                     <Text
                       style={{
-                        fontSize: GRID_LABEL_SIZE,
-                        color: e.type === "d" ? "#111827" : "#6b7280",
+                        ...typeStyle("body"),
+                        color: e.type === "d" ? colors.textPrimary : colors.textSecondary,
                         textAlign: "center",
                         marginTop: 6,
                       }}
@@ -1538,12 +1574,22 @@ export function Files(): React.ReactElement {
             </View>
           )}
           {entries.length === 0 && !error ? (
-            <Text style={{ fontSize: 14, color: "#6b7280", marginTop: 8 }}>
+            <Text
+              style={{ ...typeStyle("body"), color: colors.textSecondary, marginTop: 8 }}
+            >
               Empty directory.
             </Text>
           ) : null}
           {error ? (
-            <Text style={{ fontSize: 14, color: "#dc2626", marginTop: 8 }}>{error}</Text>
+            <Text
+              style={{
+                ...typeStyle("body"),
+                color: tokens.color.danger[mode],
+                marginTop: 8,
+              }}
+            >
+              {error}
+            </Text>
           ) : null}
           {/* The rubber band (gap unit 14): the drag rect in content
               coords — the ScrollView clips it to the list viewport
@@ -1567,13 +1613,13 @@ export function Files(): React.ReactElement {
       <View
         style={{
           height: STATUS_HEIGHT,
-          backgroundColor: "#e5e7eb",
+          backgroundColor: colors.sunken,
           justifyContent: "center",
           paddingLeft: 12,
           paddingRight: 12,
         }}
       >
-        <Text style={{ fontSize: 12, color: "#374151" }}>
+        <Text style={{ ...typeStyle("callout"), color: colors.textSecondary }}>
           {fileDrag.dragLabel
             ? fileDrag.hoverTarget
               ? "Drop to move " +
@@ -1594,7 +1640,7 @@ export function Files(): React.ReactElement {
             position: "absolute",
             left: fileDrag.dragChip.x + 12,
             top: fileDrag.dragChip.y + 12,
-            backgroundColor: "#111827",
+            backgroundColor: colors.textPrimary,
             borderRadius: 6,
             paddingLeft: 8,
             paddingRight: 8,
@@ -1602,7 +1648,7 @@ export function Files(): React.ReactElement {
             paddingBottom: 4,
           }}
         >
-          <Text style={{ fontSize: 12, color: "#ffffff" }}>
+          <Text style={{ ...typeStyle("callout"), color: colors.appBody }}>
             {fileDrag.dragChip.label}
           </Text>
         </View>
@@ -1634,33 +1680,56 @@ export function Files(): React.ReactElement {
             style={{
               width: tokens.dialog.alertWidth,
               borderRadius: tokens.dialog.alertRadius,
-              backgroundColor: "#ffffff",
+              backgroundColor: colors.elevated,
               padding: tokens.dialog.alertPadding,
             }}
           >
-            <Text style={{ fontSize: 16, fontWeight: "bold", color: "#111827" }}>
+            <Text style={{ ...typeStyle("dialogTitle"), color: colors.textPrimary }}>
               Install {installDialog.info.name}?
             </Text>
-            <Text style={{ fontSize: 14, color: "#374151", marginTop: 8 }}>
+            <Text
+              style={{ ...typeStyle("body"), color: colors.textSecondary, marginTop: 8 }}
+            >
               Version {installDialog.info.version}
             </Text>
             {installDialog.info.system ? (
-              <Text style={{ fontSize: 14, color: "#374151", marginTop: 4 }}>
+              <Text
+                style={{
+                  ...typeStyle("body"),
+                  color: colors.textSecondary,
+                  marginTop: 4,
+                }}
+              >
                 This is a system app.
               </Text>
             ) : null}
-            <Text style={{ fontSize: 14, color: "#374151", marginTop: 8 }}>
+            <Text
+              style={{ ...typeStyle("body"), color: colors.textSecondary, marginTop: 8 }}
+            >
               {installDialog.info.permissions.length === 0
                 ? "No permissions requested."
                 : "This app requests:"}
             </Text>
             {installDialog.info.permissions.map((p) => (
-              <Text key={p} style={{ fontSize: 14, color: "#374151", marginTop: 4 }}>
+              <Text
+                key={p}
+                style={{
+                  ...typeStyle("body"),
+                  color: colors.textSecondary,
+                  marginTop: 4,
+                }}
+              >
                 - {p}
               </Text>
             ))}
             {installDialog.info.signature === "self-signed" ? (
-              <Text style={{ fontSize: 14, color: "#374151", marginTop: 8 }}>
+              <Text
+                style={{
+                  ...typeStyle("body"),
+                  color: colors.textSecondary,
+                  marginTop: 8,
+                }}
+              >
                 This app is self-signed — it was not signed with a trusted SevynOS key.
               </Text>
             ) : null}
@@ -1671,13 +1740,19 @@ export function Files(): React.ReactElement {
                   width: tokens.dialog.buttonMinWidth,
                   height: tokens.dialog.buttonHeight,
                   borderRadius: tokens.dialog.buttonRadius,
-                  backgroundColor: "#e5e7eb",
+                  backgroundColor: colors.hover,
                   justifyContent: "center",
                   alignItems: "center",
                   marginRight: tokens.dialog.buttonGap,
                 }}
               >
-                <Text style={{ fontSize: 15, color: "#111827", textAlign: "center" }}>
+                <Text
+                  style={{
+                    ...typeStyle("body"),
+                    color: colors.textPrimary,
+                    textAlign: "center",
+                  }}
+                >
                   Cancel
                 </Text>
               </Pressable>
@@ -1687,16 +1762,16 @@ export function Files(): React.ReactElement {
                   width: tokens.dialog.buttonMinWidth,
                   height: tokens.dialog.buttonHeight,
                   borderRadius: tokens.dialog.buttonRadius,
-                  backgroundColor: "#5B5BD6",
+                  backgroundColor: accentFill(accent, mode),
                   justifyContent: "center",
                   alignItems: "center",
                 }}
               >
                 <Text
                   style={{
-                    fontSize: 15,
+                    ...typeStyle("body"),
                     fontWeight: "bold",
-                    color: "#ffffff",
+                    color: resolveAccent(accent, mode).onFill,
                     textAlign: "center",
                   }}
                 >

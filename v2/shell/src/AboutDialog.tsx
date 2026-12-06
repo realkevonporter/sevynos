@@ -8,20 +8,22 @@
 // machine (see about.ts) — the dialog only renders what it is
 // given; it reads nothing itself.
 //
-// The dialog system is the manifest's alert (360 wide, radius
-// 12, Apple button order — here More Info… leading, Done
-// trailing as the default). The shell's existing dialogs (the
-// .sevyn install confirm) are light-only, and this one follows
-// that precedent; a dark dialog is a follow-up, not M5.
-// "More Info..." opens Settings (the fuller System Settings >
-// About view does not exist yet — a follow-up, not a blocker).
+// The dialog shell is the shared P2 Dialog.tsx (alert 360 wide,
+// radius 12, Apple button order — here More Info… leading, Done
+// trailing as the default). The panel follows the shell's mode
+// (the P2 dark-mode proof); the drawn laptop pictogram keeps its
+// fixed colours in both modes.
 
 import * as React from "react";
-import { View, Text, Pressable } from "./host";
+import { View, Text } from "./host";
 import { tokens } from "../../rn/renderer/tokens";
+import { typeStyle, type ThemeMode } from "./theme";
+import { DialogShell, DialogTitle, DialogMessage, DialogButtons } from "./Dialog";
 import type { AboutInfo } from "./about";
 
 export interface AboutDialogProps {
+  mode: ThemeMode;
+  accent: string;
   info: AboutInfo;
   onClose(): void;
   onMoreInfo(): void;
@@ -29,143 +31,108 @@ export interface AboutDialogProps {
 
 // One row: label above value (stacked — the processor string is
 // long, and a right-aligned value would wrap inside 360px).
-function AboutRow(props: { label: string; value: string }): React.ReactElement {
+function AboutRow(props: {
+  mode: ThemeMode;
+  label: string;
+  value: string;
+}): React.ReactElement {
+  const palette = tokens.color[props.mode];
   return (
-    <View style={{ marginTop: 10 }}>
-      <Text style={{ fontSize: 13, color: "#6b7280" }}>{props.label}</Text>
-      <Text style={{ fontSize: 14, color: "#111827", marginTop: 2 }}>{props.value}</Text>
+    <View style={{ marginTop: 8 }}>
+      <Text style={{ ...typeStyle("body"), color: palette.textSecondary }}>
+        {props.label}
+      </Text>
+      <Text style={{ ...typeStyle("body"), color: palette.textPrimary, marginTop: 4 }}>
+        {props.value}
+      </Text>
     </View>
   );
 }
 
 export function AboutDialog(props: AboutDialogProps): React.ReactElement {
-  const { info } = props;
+  const { info, mode } = props;
+  const palette = tokens.color[mode];
   return (
-    <View
-      style={{
-        position: "absolute",
-        left: 0,
-        top: 0,
-        right: 0,
-        bottom: 0,
-        backgroundColor: "#00000066",
-        justifyContent: "center",
-        alignItems: "center",
-      }}
-    >
-      <View
-        style={{
-          width: tokens.dialog.alertWidth,
-          borderRadius: tokens.dialog.alertRadius,
-          backgroundColor: "#ffffff",
-          padding: tokens.dialog.alertPadding,
-        }}
-      >
-        {/* Device image: a drawn laptop (screen + base) — no staged
-            asset exists for the device, and the dialog must not
-            depend on one. */}
-        <View style={{ alignItems: "center" }}>
+    <DialogShell mode={mode}>
+      {/* Device image: a drawn laptop (screen + base) — no staged
+          asset exists for the device, and the dialog must not
+          depend on one. Fixed colours in both modes. */}
+      <View style={{ alignItems: "center" }}>
+        <View
+          style={{
+            width: 56,
+            height: 36,
+            borderRadius: 6,
+            backgroundColor: "#111827",
+            justifyContent: "center",
+            alignItems: "center",
+          }}
+        >
           <View
             style={{
-              width: 56,
-              height: 36,
-              borderRadius: 6,
-              backgroundColor: "#111827",
-              justifyContent: "center",
-              alignItems: "center",
-            }}
-          >
-            <View
-              style={{
-                width: 48,
-                height: 28,
-                borderRadius: 2,
-                backgroundColor: "#374151",
-              }}
-            />
-          </View>
-          <View
-            style={{
-              width: 64,
-              height: 5,
+              width: 48,
+              height: 28,
               borderRadius: 2,
-              backgroundColor: "#111827",
-              marginTop: 2,
+              backgroundColor: "#374151",
             }}
           />
         </View>
-        <Text
+        <View
           style={{
-            fontSize: 16,
-            fontWeight: "bold",
-            color: "#111827",
-            textAlign: "center",
-            marginTop: 12,
+            width: 64,
+            height: 5,
+            borderRadius: 2,
+            backgroundColor: "#111827",
+            marginTop: 2,
           }}
-        >
-          {info.deviceName}
-        </Text>
-        {info.deviceDescription !== null ? (
-          <Text
-            style={{ fontSize: 14, color: "#374151", textAlign: "center", marginTop: 4 }}
-          >
-            {info.deviceDescription}
-          </Text>
-        ) : null}
-        <AboutRow label="Processor" value={info.processor} />
-        <AboutRow label="Graphics" value={info.graphics} />
-        <AboutRow label="Memory" value={info.memory} />
-        <AboutRow label="Startup disk" value={info.startupDisk} />
-        <AboutRow label="Serial number" value={info.serial} />
-        <AboutRow label="SevynOS" value={info.osVersion} />
-        <View style={{ flexDirection: "row", marginTop: 16 }}>
-          <Pressable
-            testID="about-more-info"
-            onPress={props.onMoreInfo}
-            style={{
-              // Wider than buttonMinWidth: "More Info…" at 15px
-              // does not fit in 96px.
-              width: 120,
-              height: tokens.dialog.buttonHeight,
-              borderRadius: tokens.dialog.buttonRadius,
-              backgroundColor: "#e5e7eb",
-              justifyContent: "center",
-              alignItems: "center",
-              marginRight: tokens.dialog.buttonGap,
-            }}
-          >
-            <Text style={{ fontSize: 15, color: "#111827", textAlign: "center" }}>
-              More Info…
-            </Text>
-          </Pressable>
-          <Pressable
-            testID="about-done"
-            onPress={props.onClose}
-            style={{
-              width: tokens.dialog.buttonMinWidth,
-              height: tokens.dialog.buttonHeight,
-              borderRadius: tokens.dialog.buttonRadius,
-              backgroundColor: "#5B5BD6",
-              justifyContent: "center",
-              alignItems: "center",
-            }}
-          >
-            <Text style={{ fontSize: 15, color: "#ffffff", textAlign: "center" }}>
-              Done
-            </Text>
-          </Pressable>
-        </View>
-        <Text
-          style={{
-            fontSize: 12,
-            color: "#9ca3af",
-            textAlign: "center",
-            marginTop: 12,
-          }}
-        >
-          © 2026 SevynOS. All rights reserved.
-        </Text>
+        />
       </View>
-    </View>
+      <View style={{ marginTop: 12 }}>
+        <DialogTitle mode={mode} centered>
+          {info.deviceName}
+        </DialogTitle>
+      </View>
+      {info.deviceDescription !== null ? (
+        <View style={{ marginTop: 4 }}>
+          <DialogMessage mode={mode} centered>
+            {info.deviceDescription}
+          </DialogMessage>
+        </View>
+      ) : null}
+      <AboutRow mode={mode} label="Processor" value={info.processor} />
+      <AboutRow mode={mode} label="Graphics" value={info.graphics} />
+      <AboutRow mode={mode} label="Memory" value={info.memory} />
+      <AboutRow mode={mode} label="Startup disk" value={info.startupDisk} />
+      <AboutRow mode={mode} label="Serial number" value={info.serial} />
+      <AboutRow mode={mode} label="SevynOS" value={info.osVersion} />
+      <DialogButtons
+        mode={mode}
+        accent={props.accent}
+        buttons={[
+          {
+            label: "More Info…",
+            testID: "about-more-info",
+            onPress: props.onMoreInfo,
+            kind: "cancel",
+          },
+          {
+            label: "Done",
+            testID: "about-done",
+            onPress: props.onClose,
+            kind: "default",
+          },
+        ]}
+      />
+      <Text
+        style={{
+          ...typeStyle("callout"),
+          color: palette.textMuted,
+          textAlign: "center",
+          marginTop: 12,
+        }}
+      >
+        © 2026 SevynOS. All rights reserved.
+      </Text>
+    </DialogShell>
   );
 }

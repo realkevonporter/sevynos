@@ -18,6 +18,7 @@ import * as React from "react";
 import { View, Text, Image, Pressable, ScrollView } from "./host";
 import { appIconPath } from "./icons";
 import type { BrowserPalette } from "./browser-palette";
+import { typeStyle } from "./theme";
 
 type FavoriteTile =
   | { kind: "monogram"; label: string; bg: string }
@@ -164,8 +165,7 @@ export function StartPage(props: {
             <Thumbnail colors={colors} tint={s.tint} />
             <Text
               style={{
-                fontSize: 15,
-                fontWeight: "bold",
+                ...typeStyle("headline"),
                 color: colors.textPrimary,
                 textAlign: "center",
                 marginTop: 10,
@@ -175,7 +175,7 @@ export function StartPage(props: {
             </Text>
             <Text
               style={{
-                fontSize: 13,
+                ...typeStyle("body"),
                 color: colors.textSecondary,
                 textAlign: "center",
                 marginTop: 4,
@@ -200,7 +200,13 @@ export function StartPage(props: {
         }}
       >
         <View style={{ flexDirection: "row", alignItems: "center" }}>
-          <Text style={{ fontSize: 22, fontWeight: "bold", color: colors.textPrimary }}>
+          <Text
+            style={{
+              ...typeStyle("title1"),
+              fontWeight: "bold",
+              color: colors.textPrimary,
+            }}
+          >
             Favorites
           </Text>
           <View style={{ flex: 1 }} />
@@ -216,7 +222,13 @@ export function StartPage(props: {
               alignItems: "center",
             }}
           >
-            <Text style={{ fontSize: 14, fontWeight: "bold", color: colors.accentText }}>
+            <Text
+              style={{
+                ...typeStyle("body"),
+                fontWeight: "bold",
+                color: colors.accentText,
+              }}
+            >
               {editing ? "Done" : "Edit"}
             </Text>
           </Pressable>
@@ -249,7 +261,9 @@ export function StartPage(props: {
                   >
                     <Text
                       style={{
-                        fontSize: f.tile.kind === "word" ? 18 : 30,
+                        ...(f.tile.kind === "word"
+                          ? typeStyle("title2")
+                          : typeStyle("largeTitle")),
                         fontWeight: "bold",
                         color: "#ffffff",
                         textAlign: "center",
@@ -278,7 +292,7 @@ export function StartPage(props: {
                   >
                     <Text
                       style={{
-                        fontSize: 13,
+                        ...typeStyle("body"),
                         fontWeight: "bold",
                         color: "#ffffff",
                         textAlign: "center",
@@ -291,7 +305,7 @@ export function StartPage(props: {
               </View>
               <Text
                 style={{
-                  fontSize: 13,
+                  ...typeStyle("body"),
                   color: colors.textSecondary,
                   marginTop: 8,
                   textAlign: "center",
@@ -304,7 +318,7 @@ export function StartPage(props: {
         </View>
         <Text
           style={{
-            fontSize: 22,
+            ...typeStyle("title1"),
             fontWeight: "bold",
             color: colors.textPrimary,
             marginTop: 24,
@@ -336,7 +350,7 @@ export function StartPage(props: {
               >
                 <Text
                   style={{
-                    fontSize: 18,
+                    ...typeStyle("title2"),
                     fontWeight: "bold",
                     color: "#ffffff",
                     textAlign: "center",
@@ -347,7 +361,7 @@ export function StartPage(props: {
               </View>
               <Text
                 style={{
-                  fontSize: 18,
+                  ...typeStyle("title2"),
                   fontWeight: "bold",
                   color: colors.textPrimary,
                   marginLeft: 12,
@@ -370,7 +384,7 @@ export function StartPage(props: {
               >
                 <Text
                   style={{
-                    fontSize: 11,
+                    ...typeStyle("subhead"),
                     fontWeight: "bold",
                     color: "#ffffff",
                     textAlign: "center",
@@ -380,12 +394,12 @@ export function StartPage(props: {
                 </Text>
               </View>
               <View>
-                <Text style={{ fontSize: 12, color: colors.textSecondary }}>
+                <Text style={{ ...typeStyle("callout"), color: colors.textSecondary }}>
                   Trackers prevented
                 </Text>
                 <Text
                   style={{
-                    fontSize: 24,
+                    ...typeStyle("title1"),
                     fontWeight: "bold",
                     color: colors.textPrimary,
                   }}
@@ -430,12 +444,12 @@ export function StartPage(props: {
                 />
               </View>
               <View>
-                <Text style={{ fontSize: 12, color: colors.textSecondary }}>
+                <Text style={{ ...typeStyle("callout"), color: colors.textSecondary }}>
                   Websites that contacted
                 </Text>
                 <Text
                   style={{
-                    fontSize: 24,
+                    ...typeStyle("title1"),
                     fontWeight: "bold",
                     color: colors.textPrimary,
                   }}
@@ -448,7 +462,7 @@ export function StartPage(props: {
         </View>
         <Text
           style={{
-            fontSize: 13,
+            ...typeStyle("body"),
             color: colors.textSecondary,
             textAlign: "center",
             marginTop: 12,

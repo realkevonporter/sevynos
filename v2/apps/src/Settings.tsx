@@ -31,15 +31,19 @@
 // system through `sevyn poweroff` / `sevyn reboot` — the same verbs
 // the tray power menu runs.
 //
-// The Appearance section picks the desktop wallpaper (style +
-// solid color) through `sevyn settings get/set`, backed by
-// /data/settings.json. The shell re-reads the setting when
-// Settings closes, so the new wallpaper applies then — not while
-// Settings stays open.
+// The Appearance section picks the light/dark mode, the desktop
+// wallpaper (style + solid color), and the accent through `sevyn
+// settings get/set`, backed by /data/settings.json. The shell
+// re-reads the settings when Settings closes, so the new mode /
+// wallpaper / accent applies then — not while Settings stays open.
+// The mode is the SAME `mode` setting the shell reads and the
+// Control Center writes (dark default) — there is one appearance
+// source of truth, not a Settings-only one.
 
 import * as React from "react";
 import { View, Text, Pressable, ScrollView, TextInput } from "./host";
 import { runCli, runCliAsync, parseField } from "./cli";
+import { readThemeMode, stateStyle, typeStyle, useTheme } from "./theme";
 
 function readWallpaperStyle(): string {
   const { out } = runCli("sevyn settings get wallpaperStyle");
@@ -458,6 +462,15 @@ export function Settings(): React.ReactElement {
   const [wallpaperMessage, setWallpaperMessage] = React.useState<string>("");
   const [accent, setAccent] = React.useState<string>(() => readAccent());
   const [accentMessage, setAccentMessage] = React.useState<string>("");
+  // Mode (P2 facelift foundation): Light / Dark, the same `mode`
+  // setting the shell reads and the Control Center writes — the
+  // Settings door onto the one appearance source of truth.
+  const [themeMode, setThemeMode] = React.useState<string>(() => readThemeMode());
+  const [modeMessage, setModeMessage] = React.useState<string>("");
+  // P2 facelift: the palette for this app's bodies, rows and buttons
+  // (read once on mount; a mode change applies on the next launch).
+  // themeMode above stays the Appearance switch's own state.
+  const { mode, colors } = useTheme();
   // Displays (HDMI P5): the live status from the compositor plus
   // the remembered prefs. The status is read once on mount; every
   // apply re-reads it, so the section always shows the mode in
@@ -739,6 +752,26 @@ export function Settings(): React.ReactElement {
     Sevyn.log("SETTINGS accent=" + current);
   }
 
+  // Mode (light/dark): written the same way as the wallpaper —
+  // the shell and the apps pick it up when Settings closes. The
+  // switch itself is instant; the apps apply it on their next
+  // launch (theme.useTheme reads the mode once on mount).
+  function setThemeModeTo(next: string): void {
+    const { code } = runCli("sevyn settings set mode " + next);
+    if (code !== 0) {
+      setModeMessage("Could not set the mode.");
+      return;
+    }
+    const current = readThemeMode();
+    setThemeMode(current);
+    setModeMessage(
+      current === next
+        ? "Mode set to " + next + ". Applies when Settings closes."
+        : "Mode is " + current + ".",
+    );
+    Sevyn.log("SETTINGS mode=" + current);
+  }
+
   // Displays (HDMI P5): the arrangement + per-output mode. Each
   // apply persists the pref first (so the shell re-applies it at
   // startup), then drives the compositor live, then re-reads the
@@ -975,7 +1008,7 @@ export function Settings(): React.ReactElement {
         style={{
           flexDirection: "row",
           alignItems: "center",
-          backgroundColor: "#ffffff",
+          backgroundColor: colors.elevated,
           borderRadius: 8,
           paddingLeft: 12,
           paddingRight: 12,
@@ -984,14 +1017,16 @@ export function Settings(): React.ReactElement {
           marginTop: 8,
         }}
       >
-        <Text style={{ fontSize: 15, color: "#111827", flex: 1 }}>
+        <Text style={{ ...typeStyle("body"), color: colors.textPrimary, flex: 1 }}>
           {n.ssid}
           {isConnected ? " · Connected" : n.saved ? " · Known" : ""}
         </Text>
-        <Text style={{ fontSize: 13, color: "#6b7280", marginRight: 8 }}>
+        <Text
+          style={{ ...typeStyle("body"), color: colors.textSecondary, marginRight: 8 }}
+        >
           {n.signal} dBm
         </Text>
-        <Text style={{ fontSize: 13, color: "#6b7280" }}>
+        <Text style={{ ...typeStyle("body"), color: colors.textSecondary }}>
           {n.secured ? "Secured" : "Open"}
         </Text>
       </Pressable>
@@ -1001,7 +1036,9 @@ export function Settings(): React.ReactElement {
   function passwordPrompt(ssid: string): React.ReactElement {
     return (
       <View style={{ marginTop: 12 }}>
-        <Text style={{ fontSize: 14, color: "#374151" }}>Password for {ssid}</Text>
+        <Text style={{ ...typeStyle("body"), color: colors.textPrimary }}>
+          Password for {ssid}
+        </Text>
         <TextInput
           value={password}
           onChangeText={setPassword}
@@ -1009,16 +1046,16 @@ export function Settings(): React.ReactElement {
           secureTextEntry={true}
           style={{
             height: 36,
-            backgroundColor: "#ffffff",
+            backgroundColor: colors.elevated,
             borderRadius: 8,
             paddingLeft: 12,
             paddingRight: 12,
             marginTop: 8,
-            fontSize: 15,
-            color: "#111827",
+            ...typeStyle("body"),
+            color: colors.textPrimary,
           }}
         />
-        <Text style={{ fontSize: 13, color: "#6b7280", marginTop: 8 }}>
+        <Text style={{ ...typeStyle("body"), color: colors.textSecondary, marginTop: 8 }}>
           The password is saved on this device, so the network reconnects without asking
           again.
         </Text>
@@ -1034,7 +1071,9 @@ export function Settings(): React.ReactElement {
             width: 120,
             height: 36,
             borderRadius: 8,
-            backgroundColor: password.length === 0 || connecting ? "#9ca3af" : "#111827",
+            backgroundColor:
+              password.length === 0 || connecting ? colors.textMuted : colors.textPrimary,
+            ...(password.length === 0 || connecting ? stateStyle(mode, "disabled") : {}),
             justifyContent: "center",
             alignItems: "center",
             marginTop: 12,
@@ -1042,9 +1081,9 @@ export function Settings(): React.ReactElement {
         >
           <Text
             style={{
-              fontSize: 15,
+              ...typeStyle("body"),
               fontWeight: "bold",
-              color: "#ffffff",
+              color: colors.appBody,
               textAlign: "center",
             }}
           >
@@ -1064,7 +1103,7 @@ export function Settings(): React.ReactElement {
           width: 120,
           height: 36,
           borderRadius: 8,
-          backgroundColor: active ? "#111827" : "#e5e7eb",
+          backgroundColor: active ? colors.textPrimary : colors.hover,
           justifyContent: "center",
           alignItems: "center",
           marginRight: 12,
@@ -1072,9 +1111,9 @@ export function Settings(): React.ReactElement {
       >
         <Text
           style={{
-            fontSize: 15,
+            ...typeStyle("title3"),
             fontWeight: active ? "bold" : "normal",
-            color: active ? "#ffffff" : "#111827",
+            color: active ? colors.appBody : colors.textPrimary,
             textAlign: "center",
           }}
         >
@@ -1093,7 +1132,7 @@ export function Settings(): React.ReactElement {
           width: 120,
           height: 36,
           borderRadius: 8,
-          backgroundColor: active ? "#111827" : "#e5e7eb",
+          backgroundColor: active ? colors.textPrimary : colors.hover,
           justifyContent: "center",
           alignItems: "center",
           marginRight: 12,
@@ -1101,9 +1140,9 @@ export function Settings(): React.ReactElement {
       >
         <Text
           style={{
-            fontSize: 15,
+            ...typeStyle("title3"),
             fontWeight: active ? "bold" : "normal",
-            color: active ? "#ffffff" : "#111827",
+            color: active ? colors.appBody : colors.textPrimary,
             textAlign: "center",
           }}
         >
@@ -1122,7 +1161,7 @@ export function Settings(): React.ReactElement {
           width: 120,
           height: 36,
           borderRadius: 8,
-          backgroundColor: active ? "#111827" : "#e5e7eb",
+          backgroundColor: active ? colors.textPrimary : colors.hover,
           justifyContent: "center",
           alignItems: "center",
           marginRight: 12,
@@ -1130,9 +1169,9 @@ export function Settings(): React.ReactElement {
       >
         <Text
           style={{
-            fontSize: 15,
+            ...typeStyle("title3"),
             fontWeight: active ? "bold" : "normal",
-            color: active ? "#ffffff" : "#111827",
+            color: active ? colors.appBody : colors.textPrimary,
             textAlign: "center",
           }}
         >
@@ -1162,7 +1201,7 @@ export function Settings(): React.ReactElement {
         {active ? (
           <Text
             style={{
-              fontSize: 18,
+              ...typeStyle("title2"),
               fontWeight: "bold",
               color: "#ffffff",
               textAlign: "center",
@@ -1195,7 +1234,7 @@ export function Settings(): React.ReactElement {
         {active ? (
           <Text
             style={{
-              fontSize: 18,
+              ...typeStyle("title2"),
               fontWeight: "bold",
               color: "#ffffff",
               textAlign: "center",
@@ -1228,7 +1267,7 @@ export function Settings(): React.ReactElement {
           minWidth: 120,
           height: 36,
           borderRadius: 8,
-          backgroundColor: active ? "#111827" : "#e5e7eb",
+          backgroundColor: active ? colors.textPrimary : colors.hover,
           justifyContent: "center",
           alignItems: "center",
           marginRight: 12,
@@ -1239,9 +1278,9 @@ export function Settings(): React.ReactElement {
       >
         <Text
           style={{
-            fontSize: 15,
+            ...typeStyle("title3"),
             fontWeight: active ? "bold" : "normal",
-            color: active ? "#ffffff" : "#111827",
+            color: active ? colors.appBody : colors.textPrimary,
             textAlign: "center",
           }}
         >
@@ -1256,11 +1295,13 @@ export function Settings(): React.ReactElement {
     const remembered = displayOutputsPref[output.name];
     return (
       <View key={output.name} style={{ marginTop: 16 }}>
-        <Text style={{ fontSize: 15, fontWeight: "bold", color: "#111827" }}>
+        <Text
+          style={{ ...typeStyle("body"), fontWeight: "bold", color: colors.textPrimary }}
+        >
           {output.name}
           {output.primary ? " — built-in display" : ""}
         </Text>
-        <Text style={{ fontSize: 14, color: "#374151", marginTop: 4 }}>
+        <Text style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 4 }}>
           {current} @ {output.refresh} Hz · scale {output.scale}
           {output.primary ? " · mode is fixed" : ""}
           {!output.primary && remembered && remembered !== current
@@ -1283,7 +1324,9 @@ export function Settings(): React.ReactElement {
           </View>
         ) : null}
         {!output.primary && output.modes.length === 0 ? (
-          <Text style={{ fontSize: 14, color: "#6b7280", marginTop: 4 }}>
+          <Text
+            style={{ ...typeStyle("body"), color: colors.textSecondary, marginTop: 4 }}
+          >
             No modes reported for this display.
           </Text>
         ) : null}
@@ -1299,17 +1342,23 @@ export function Settings(): React.ReactElement {
       style={{
         flex: 1,
         flexDirection: "column",
-        backgroundColor: "#f9fafb",
+        backgroundColor: colors.appBody,
       }}
     >
       <ScrollView style={{ flex: 1 }}>
         <View
           style={{ paddingLeft: 16, paddingRight: 16, paddingTop: 16, paddingBottom: 24 }}
         >
-          <Text style={{ fontSize: 16, fontWeight: "bold", color: "#111827" }}>
+          <Text
+            style={{
+              ...typeStyle("title2"),
+              fontWeight: "bold",
+              color: colors.textPrimary,
+            }}
+          >
             Wi-Fi
           </Text>
-          <Text style={{ fontSize: 14, color: "#374151", marginTop: 8 }}>
+          <Text style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 8 }}>
             {wifiStatusLine()}
           </Text>
           <View style={{ flexDirection: "row", marginTop: 12 }}>
@@ -1319,7 +1368,8 @@ export function Settings(): React.ReactElement {
                 width: 120,
                 height: 36,
                 borderRadius: 8,
-                backgroundColor: scanning ? "#9ca3af" : "#111827",
+                backgroundColor: scanning ? colors.textMuted : colors.textPrimary,
+                ...(scanning ? stateStyle(mode, "disabled") : {}),
                 justifyContent: "center",
                 alignItems: "center",
                 marginRight: 12,
@@ -1327,9 +1377,9 @@ export function Settings(): React.ReactElement {
             >
               <Text
                 style={{
-                  fontSize: 15,
+                  ...typeStyle("body"),
                   fontWeight: "bold",
-                  color: "#ffffff",
+                  color: colors.appBody,
                   textAlign: "center",
                 }}
               >
@@ -1343,13 +1393,19 @@ export function Settings(): React.ReactElement {
                   width: 120,
                   height: 36,
                   borderRadius: 8,
-                  backgroundColor: "#e5e7eb",
+                  backgroundColor: colors.hover,
                   justifyContent: "center",
                   alignItems: "center",
                   marginRight: 12,
                 }}
               >
-                <Text style={{ fontSize: 15, color: "#111827", textAlign: "center" }}>
+                <Text
+                  style={{
+                    ...typeStyle("body"),
+                    color: colors.textPrimary,
+                    textAlign: "center",
+                  }}
+                >
                   Disconnect
                 </Text>
               </Pressable>
@@ -1361,12 +1417,18 @@ export function Settings(): React.ReactElement {
                   width: 120,
                   height: 36,
                   borderRadius: 8,
-                  backgroundColor: "#e5e7eb",
+                  backgroundColor: colors.hover,
                   justifyContent: "center",
                   alignItems: "center",
                 }}
               >
-                <Text style={{ fontSize: 15, color: "#111827", textAlign: "center" }}>
+                <Text
+                  style={{
+                    ...typeStyle("body"),
+                    color: colors.textPrimary,
+                    textAlign: "center",
+                  }}
+                >
                   Forget
                 </Text>
               </Pressable>
@@ -1379,16 +1441,23 @@ export function Settings(): React.ReactElement {
             </React.Fragment>
           ))}
           {wifiMessage ? (
-            <Text style={{ fontSize: 14, color: "#6b7280", marginTop: 8 }}>
+            <Text
+              style={{ ...typeStyle("body"), color: colors.textSecondary, marginTop: 8 }}
+            >
               {wifiMessage}
             </Text>
           ) : null}
           <Text
-            style={{ fontSize: 16, fontWeight: "bold", color: "#111827", marginTop: 24 }}
+            style={{
+              ...typeStyle("title2"),
+              fontWeight: "bold",
+              color: colors.textPrimary,
+              marginTop: 24,
+            }}
           >
             Update channel
           </Text>
-          <Text style={{ fontSize: 14, color: "#374151", marginTop: 8 }}>
+          <Text style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 8 }}>
             Channel: {channel}
           </Text>
           <View style={{ flexDirection: "row", marginTop: 12 }}>
@@ -1396,25 +1465,36 @@ export function Settings(): React.ReactElement {
             {channelButton("Stable", "stable")}
           </View>
           {message ? (
-            <Text style={{ fontSize: 14, color: "#6b7280", marginTop: 8 }}>
+            <Text
+              style={{ ...typeStyle("body"), color: colors.textSecondary, marginTop: 8 }}
+            >
               {message}
             </Text>
           ) : null}
           <Text
-            style={{ fontSize: 16, fontWeight: "bold", color: "#111827", marginTop: 24 }}
+            style={{
+              ...typeStyle("title2"),
+              fontWeight: "bold",
+              color: colors.textPrimary,
+              marginTop: 24,
+            }}
           >
             Date & Time
           </Text>
-          <Text style={{ fontSize: 14, color: "#374151", marginTop: 8 }}>
+          <Text style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 8 }}>
             {timeStatusLine()}
           </Text>
           {timeState.available ? (
-            <Text style={{ fontSize: 14, color: "#374151", marginTop: 4 }}>
+            <Text
+              style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 4 }}
+            >
               {timeSyncLine()}
             </Text>
           ) : null}
           {timeState.available && timeState.rtc !== "" ? (
-            <Text style={{ fontSize: 14, color: "#374151", marginTop: 4 }}>
+            <Text
+              style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 4 }}
+            >
               Hardware clock: {timeState.rtc}
             </Text>
           ) : null}
@@ -1425,7 +1505,8 @@ export function Settings(): React.ReactElement {
                 width: 120,
                 height: 36,
                 borderRadius: 8,
-                backgroundColor: syncing ? "#9ca3af" : "#111827",
+                backgroundColor: syncing ? colors.textMuted : colors.textPrimary,
+                ...(syncing ? stateStyle(mode, "disabled") : {}),
                 justifyContent: "center",
                 alignItems: "center",
                 marginRight: 12,
@@ -1433,9 +1514,9 @@ export function Settings(): React.ReactElement {
             >
               <Text
                 style={{
-                  fontSize: 15,
+                  ...typeStyle("body"),
                   fontWeight: "bold",
-                  color: "#ffffff",
+                  color: colors.appBody,
                   textAlign: "center",
                 }}
               >
@@ -1443,7 +1524,9 @@ export function Settings(): React.ReactElement {
               </Text>
             </Pressable>
           </View>
-          <Text style={{ fontSize: 14, color: "#374151", marginTop: 12 }}>
+          <Text
+            style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 12 }}
+          >
             Timezone (IANA name, e.g. America/New_York)
           </Text>
           <TextInput
@@ -1452,13 +1535,13 @@ export function Settings(): React.ReactElement {
             placeholder="America/New_York"
             style={{
               height: 36,
-              backgroundColor: "#ffffff",
+              backgroundColor: colors.elevated,
               borderRadius: 8,
               paddingLeft: 12,
               paddingRight: 12,
               marginTop: 8,
-              fontSize: 15,
-              color: "#111827",
+              ...typeStyle("body"),
+              color: colors.textPrimary,
             }}
           />
           <View style={{ flexDirection: "row", marginTop: 12 }}>
@@ -1468,7 +1551,7 @@ export function Settings(): React.ReactElement {
                 width: 120,
                 height: 36,
                 borderRadius: 8,
-                backgroundColor: "#111827",
+                backgroundColor: colors.textPrimary,
                 justifyContent: "center",
                 alignItems: "center",
                 marginRight: 12,
@@ -1476,9 +1559,9 @@ export function Settings(): React.ReactElement {
             >
               <Text
                 style={{
-                  fontSize: 15,
+                  ...typeStyle("body"),
                   fontWeight: "bold",
-                  color: "#ffffff",
+                  color: colors.appBody,
                   textAlign: "center",
                 }}
               >
@@ -1487,32 +1570,49 @@ export function Settings(): React.ReactElement {
             </Pressable>
           </View>
           {timeMessage ? (
-            <Text style={{ fontSize: 14, color: "#6b7280", marginTop: 8 }}>
+            <Text
+              style={{ ...typeStyle("body"), color: colors.textSecondary, marginTop: 8 }}
+            >
               {timeMessage}
             </Text>
           ) : null}
           <Text
-            style={{ fontSize: 16, fontWeight: "bold", color: "#111827", marginTop: 24 }}
+            style={{
+              ...typeStyle("title2"),
+              fontWeight: "bold",
+              color: colors.textPrimary,
+              marginTop: 24,
+            }}
           >
             Sevyn Code
           </Text>
           {codeInfo.split("\n").map((line, i) => (
-            <Text key={i} style={{ fontSize: 14, color: "#374151", marginTop: 4 }}>
+            <Text
+              key={i}
+              style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 4 }}
+            >
               {line || " "}
             </Text>
           ))}
           <Text
-            style={{ fontSize: 16, fontWeight: "bold", color: "#111827", marginTop: 24 }}
+            style={{
+              ...typeStyle("title2"),
+              fontWeight: "bold",
+              color: colors.textPrimary,
+              marginTop: 24,
+            }}
           >
             AI assistant
           </Text>
-          <Text style={{ fontSize: 14, color: "#374151", marginTop: 8 }}>
+          <Text style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 8 }}>
             AI: {ai.selected}
           </Text>
           <View style={{ flexDirection: "row", marginTop: 12 }}>
             {ai.backends.map((id) => aiButton(id, id))}
           </View>
-          <Text style={{ fontSize: 14, color: "#374151", marginTop: 16 }}>
+          <Text
+            style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 16 }}
+          >
             Muse API key — the muse-ai backend needs a Model API key (dev.meta.ai). It is
             stored on this device only.
           </Text>
@@ -1525,13 +1625,13 @@ export function Settings(): React.ReactElement {
             autoCorrect={false}
             style={{
               height: 36,
-              backgroundColor: "#ffffff",
+              backgroundColor: colors.elevated,
               borderRadius: 8,
               paddingLeft: 12,
               paddingRight: 12,
               marginTop: 8,
-              fontSize: 15,
-              color: "#111827",
+              ...typeStyle("body"),
+              color: colors.textPrimary,
             }}
           />
           <View style={{ flexDirection: "row", marginTop: 12 }}>
@@ -1541,7 +1641,7 @@ export function Settings(): React.ReactElement {
                 width: 120,
                 height: 36,
                 borderRadius: 8,
-                backgroundColor: "#111827",
+                backgroundColor: colors.textPrimary,
                 justifyContent: "center",
                 alignItems: "center",
                 marginRight: 12,
@@ -1549,9 +1649,9 @@ export function Settings(): React.ReactElement {
             >
               <Text
                 style={{
-                  fontSize: 15,
+                  ...typeStyle("body"),
                   fontWeight: "bold",
-                  color: "#ffffff",
+                  color: colors.appBody,
                   textAlign: "center",
                 }}
               >
@@ -1564,22 +1664,32 @@ export function Settings(): React.ReactElement {
                 width: 120,
                 height: 36,
                 borderRadius: 8,
-                backgroundColor: "#e5e7eb",
+                backgroundColor: colors.hover,
                 justifyContent: "center",
                 alignItems: "center",
               }}
             >
-              <Text style={{ fontSize: 15, color: "#111827", textAlign: "center" }}>
+              <Text
+                style={{
+                  ...typeStyle("body"),
+                  color: colors.textPrimary,
+                  textAlign: "center",
+                }}
+              >
                 Clear key
               </Text>
             </Pressable>
           </View>
           {museKeyMessage ? (
-            <Text style={{ fontSize: 14, color: "#374151", marginTop: 8 }}>
+            <Text
+              style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 8 }}
+            >
               {museKeyMessage}
             </Text>
           ) : null}
-          {/* God mode (P2, D1): the toggle. Pressing it while off
+          {/* God mode (P2, D1): the toggle. The amber fill is a
+              deliberate semantic colour (warning), not chrome.
+              Pressing it while off
               opens the confirm dialog below (which lists every
               power); pressing it while on turns god mode off
               immediately. One focusable, after Clear key. */}
@@ -1593,16 +1703,16 @@ export function Settings(): React.ReactElement {
                 width: 180,
                 height: 36,
                 borderRadius: 8,
-                backgroundColor: ai.godMode ? "#b45309" : "#e5e7eb",
+                backgroundColor: ai.godMode ? "#b45309" : colors.hover,
                 justifyContent: "center",
                 alignItems: "center",
               }}
             >
               <Text
                 style={{
-                  fontSize: 15,
+                  ...typeStyle("body"),
                   fontWeight: "bold",
-                  color: ai.godMode ? "#ffffff" : "#111827",
+                  color: ai.godMode ? "#ffffff" : colors.textPrimary,
                   textAlign: "center",
                 }}
               >
@@ -1612,11 +1722,12 @@ export function Settings(): React.ReactElement {
           </View>
           {/* Persistent banner while god mode is on (D1): the mode
               is never silent — the banner, the tray's GOD pill, and
-              the boot log line all say so. */}
+              the boot log line all say so. The amber chip is a
+              deliberate semantic colour; it reads in both modes. */}
           {ai.godMode ? (
             <Text
               style={{
-                fontSize: 14,
+                ...typeStyle("body"),
                 color: "#92400e",
                 backgroundColor: "#fef3c7",
                 marginTop: 12,
@@ -1633,25 +1744,37 @@ export function Settings(): React.ReactElement {
               open, so they never shift the focus order. */}
           {godConfirm ? (
             <View style={{ marginTop: 12 }}>
-              <Text style={{ fontSize: 14, color: "#374151" }}>
+              <Text style={{ ...typeStyle("body"), color: colors.textPrimary }}>
                 God mode gives the AI full access to this device:
               </Text>
-              <Text style={{ fontSize: 14, color: "#374151", marginTop: 4 }}>
+              <Text
+                style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 4 }}
+              >
                 - install and uninstall apps
               </Text>
-              <Text style={{ fontSize: 14, color: "#374151", marginTop: 4 }}>
+              <Text
+                style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 4 }}
+              >
                 - reboot the device
               </Text>
-              <Text style={{ fontSize: 14, color: "#374151", marginTop: 4 }}>
+              <Text
+                style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 4 }}
+              >
                 - apply system updates
               </Text>
-              <Text style={{ fontSize: 14, color: "#374151", marginTop: 4 }}>
+              <Text
+                style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 4 }}
+              >
                 - read and write your files
               </Text>
-              <Text style={{ fontSize: 14, color: "#374151", marginTop: 4 }}>
+              <Text
+                style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 4 }}
+              >
                 - run any sevyn command
               </Text>
-              <Text style={{ fontSize: 14, color: "#374151", marginTop: 4 }}>
+              <Text
+                style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 4 }}
+              >
                 Every action is logged to the AI audit log.
               </Text>
               <View style={{ flexDirection: "row", marginTop: 12 }}>
@@ -1672,9 +1795,9 @@ export function Settings(): React.ReactElement {
                 >
                   <Text
                     style={{
-                      fontSize: 15,
+                      ...typeStyle("body"),
                       fontWeight: "bold",
-                      color: "#ffffff",
+                      color: colors.appBody,
                       textAlign: "center",
                     }}
                   >
@@ -1687,12 +1810,18 @@ export function Settings(): React.ReactElement {
                     width: 120,
                     height: 36,
                     borderRadius: 8,
-                    backgroundColor: "#e5e7eb",
+                    backgroundColor: colors.hover,
                     justifyContent: "center",
                     alignItems: "center",
                   }}
                 >
-                  <Text style={{ fontSize: 15, color: "#111827", textAlign: "center" }}>
+                  <Text
+                    style={{
+                      ...typeStyle("body"),
+                      color: colors.textPrimary,
+                      textAlign: "center",
+                    }}
+                  >
                     Cancel
                   </Text>
                 </Pressable>
@@ -1707,16 +1836,21 @@ export function Settings(): React.ReactElement {
               focus order. The Join button validates the fields before
               opening the dialog. */}
           <Text
-            style={{ fontSize: 16, fontWeight: "bold", color: "#111827", marginTop: 24 }}
+            style={{
+              ...typeStyle("title2"),
+              fontWeight: "bold",
+              color: colors.textPrimary,
+              marginTop: 24,
+            }}
           >
             AI relay
           </Text>
-          <Text style={{ fontSize: 14, color: "#374151", marginTop: 8 }}>
+          <Text style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 8 }}>
             Let the cloud agent reach this device over its own tailnet (Tailscale). The
             device is addressable by its tailnet IP only; the tailnet's ACL decides which
             nodes may reach it.
           </Text>
-          <Text style={{ fontSize: 14, color: "#374151", marginTop: 8 }}>
+          <Text style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 8 }}>
             Relay:{" "}
             {relay.tailnet !== ""
               ? "on — " +
@@ -1734,16 +1868,16 @@ export function Settings(): React.ReactElement {
                   width: 180,
                   height: 36,
                   borderRadius: 8,
-                  backgroundColor: "#e5e7eb",
+                  backgroundColor: colors.hover,
                   justifyContent: "center",
                   alignItems: "center",
                 }}
               >
                 <Text
                   style={{
-                    fontSize: 15,
+                    ...typeStyle("body"),
                     fontWeight: "bold",
-                    color: "#111827",
+                    color: colors.textPrimary,
                     textAlign: "center",
                   }}
                 >
@@ -1761,13 +1895,13 @@ export function Settings(): React.ReactElement {
                 autoCorrect={false}
                 style={{
                   height: 36,
-                  backgroundColor: "#ffffff",
+                  backgroundColor: colors.elevated,
                   borderRadius: 8,
                   paddingLeft: 12,
                   paddingRight: 12,
                   marginTop: 8,
-                  fontSize: 15,
-                  color: "#111827",
+                  ...typeStyle("body"),
+                  color: colors.textPrimary,
                 }}
               />
               <TextInput
@@ -1779,13 +1913,13 @@ export function Settings(): React.ReactElement {
                 autoCorrect={false}
                 style={{
                   height: 36,
-                  backgroundColor: "#ffffff",
+                  backgroundColor: colors.elevated,
                   borderRadius: 8,
                   paddingLeft: 12,
                   paddingRight: 12,
                   marginTop: 8,
-                  fontSize: 15,
-                  color: "#111827",
+                  ...typeStyle("body"),
+                  color: colors.textPrimary,
                 }}
               />
               <View style={{ flexDirection: "row", marginTop: 12 }}>
@@ -1808,9 +1942,9 @@ export function Settings(): React.ReactElement {
                 >
                   <Text
                     style={{
-                      fontSize: 15,
+                      ...typeStyle("body"),
                       fontWeight: "bold",
-                      color: "#ffffff",
+                      color: colors.appBody,
                       textAlign: "center",
                     }}
                   >
@@ -1823,11 +1957,11 @@ export function Settings(): React.ReactElement {
           {/* Persistent banner while the relay is on (R6): the mode
               is never silent — the banner, the tray's RELAY pill,
               and the boot re-join all say so. Blue, distinct from
-              god mode's amber. */}
+              god mode's amber — a deliberate semantic chip. */}
           {relay.tailnet !== "" ? (
             <Text
               style={{
-                fontSize: 14,
+                ...typeStyle("body"),
                 color: "#1e40af",
                 backgroundColor: "#dbeafe",
                 marginTop: 12,
@@ -1843,12 +1977,16 @@ export function Settings(): React.ReactElement {
               login waits, the URL to approve is shown here — approve
               it on another device (your phone). */}
           {relay.authUrl !== "" ? (
-            <Text style={{ fontSize: 14, color: "#374151", marginTop: 12 }}>
+            <Text
+              style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 12 }}
+            >
               Approve the join on another device: {relay.authUrl}
             </Text>
           ) : null}
           {relayMessage ? (
-            <Text style={{ fontSize: 14, color: "#374151", marginTop: 8 }}>
+            <Text
+              style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 8 }}
+            >
               {relayMessage}
             </Text>
           ) : null}
@@ -1857,20 +1995,28 @@ export function Settings(): React.ReactElement {
               while it is open, so they never shift the focus order. */}
           {relayConfirm ? (
             <View style={{ marginTop: 12 }}>
-              <Text style={{ fontSize: 14, color: "#374151" }}>
+              <Text style={{ ...typeStyle("body"), color: colors.textPrimary }}>
                 Joining a tailnet makes this device reachable from it:
               </Text>
-              <Text style={{ fontSize: 14, color: "#374151", marginTop: 4 }}>
+              <Text
+                style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 4 }}
+              >
                 - any node the tailnet ACL allows can reach this device
               </Text>
-              <Text style={{ fontSize: 14, color: "#374151", marginTop: 4 }}>
+              <Text
+                style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 4 }}
+              >
                 - this device can reach the tailnet's nodes (per the ACL)
               </Text>
-              <Text style={{ fontSize: 14, color: "#374151", marginTop: 4 }}>
+              <Text
+                style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 4 }}
+              >
                 - the tailnet's control plane (the login server) sees this device's
                 tailnet address and connection state
               </Text>
-              <Text style={{ fontSize: 14, color: "#374151", marginTop: 4 }}>
+              <Text
+                style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 4 }}
+              >
                 The device stays joined across reboots until you leave.
               </Text>
               <View style={{ flexDirection: "row", marginTop: 12 }}>
@@ -1891,9 +2037,9 @@ export function Settings(): React.ReactElement {
                 >
                   <Text
                     style={{
-                      fontSize: 15,
+                      ...typeStyle("body"),
                       fontWeight: "bold",
-                      color: "#ffffff",
+                      color: colors.appBody,
                       textAlign: "center",
                     }}
                   >
@@ -1906,12 +2052,18 @@ export function Settings(): React.ReactElement {
                     width: 120,
                     height: 36,
                     borderRadius: 8,
-                    backgroundColor: "#e5e7eb",
+                    backgroundColor: colors.hover,
                     justifyContent: "center",
                     alignItems: "center",
                   }}
                 >
-                  <Text style={{ fontSize: 15, color: "#111827", textAlign: "center" }}>
+                  <Text
+                    style={{
+                      ...typeStyle("body"),
+                      color: colors.textPrimary,
+                      textAlign: "center",
+                    }}
+                  >
                     Cancel
                   </Text>
                 </Pressable>
@@ -1925,16 +2077,21 @@ export function Settings(): React.ReactElement {
               focus order. The pairing dialog opens whenever a pending
               pairing exists, unless this peer was dismissed. */}
           <Text
-            style={{ fontSize: 16, fontWeight: "bold", color: "#111827", marginTop: 24 }}
+            style={{
+              ...typeStyle("title2"),
+              fontWeight: "bold",
+              color: colors.textPrimary,
+              marginTop: 24,
+            }}
           >
             Relay agent
           </Text>
-          <Text style={{ fontSize: 14, color: "#374151", marginTop: 8 }}>
+          <Text style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 8 }}>
             Let the paired cloud agent run AI tasks on this device over the tailnet. It
             acts only with the AI permissions already granted here, and every action is
             logged.
           </Text>
-          <Text style={{ fontSize: 14, color: "#374151", marginTop: 8 }}>
+          <Text style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 8 }}>
             {agentStatusLine()}
           </Text>
           <View style={{ flexDirection: "row", marginTop: 12 }}>
@@ -1947,7 +2104,7 @@ export function Settings(): React.ReactElement {
                 width: 180,
                 height: 36,
                 borderRadius: 8,
-                backgroundColor: agent.enabled ? "#1e40af" : "#e5e7eb",
+                backgroundColor: agent.enabled ? "#1e40af" : colors.hover,
                 justifyContent: "center",
                 alignItems: "center",
                 marginRight: 12,
@@ -1955,9 +2112,9 @@ export function Settings(): React.ReactElement {
             >
               <Text
                 style={{
-                  fontSize: 15,
+                  ...typeStyle("body"),
                   fontWeight: "bold",
-                  color: agent.enabled ? "#ffffff" : "#111827",
+                  color: agent.enabled ? "#ffffff" : colors.textPrimary,
                   textAlign: "center",
                 }}
               >
@@ -1973,16 +2130,16 @@ export function Settings(): React.ReactElement {
                 width: 180,
                 height: 36,
                 borderRadius: 8,
-                backgroundColor: "#e5e7eb",
+                backgroundColor: colors.hover,
                 justifyContent: "center",
                 alignItems: "center",
               }}
             >
               <Text
                 style={{
-                  fontSize: 15,
+                  ...typeStyle("body"),
                   fontWeight: "bold",
-                  color: "#111827",
+                  color: colors.textPrimary,
                   textAlign: "center",
                 }}
               >
@@ -1996,7 +2153,7 @@ export function Settings(): React.ReactElement {
           {agent.enabled ? (
             <Text
               style={{
-                fontSize: 14,
+                ...typeStyle("body"),
                 color: "#1e40af",
                 backgroundColor: "#dbeafe",
                 marginTop: 12,
@@ -2016,11 +2173,12 @@ export function Settings(): React.ReactElement {
               the screen right now, not just that a remote session
               is live. It names the paired agent and the session
               start (S2), and states the view-only rule (S4). A Text,
-              not a Pressable, so it never shifts the focus order. */}
+              not a Pressable, so it never shifts the focus order.
+              The red chip is a deliberate semantic colour. */}
           {agent.enabled && agent.screenLive ? (
             <Text
               style={{
-                fontSize: 14,
+                ...typeStyle("body"),
                 color: "#991b1b",
                 backgroundColor: "#fee2e2",
                 marginTop: 12,
@@ -2036,7 +2194,9 @@ export function Settings(): React.ReactElement {
             </Text>
           ) : null}
           {agentMessage ? (
-            <Text style={{ fontSize: 14, color: "#374151", marginTop: 8 }}>
+            <Text
+              style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 8 }}
+            >
               {agentMessage}
             </Text>
           ) : null}
@@ -2045,26 +2205,36 @@ export function Settings(): React.ReactElement {
               while it is open, so they never shift the focus order. */}
           {agentConfirm ? (
             <View style={{ marginTop: 12 }}>
-              <Text style={{ fontSize: 14, color: "#374151" }}>
+              <Text style={{ ...typeStyle("body"), color: colors.textPrimary }}>
                 Turning the relay agent on lets the paired cloud agent run AI tasks on
                 this device:
               </Text>
-              <Text style={{ fontSize: 14, color: "#374151", marginTop: 4 }}>
+              <Text
+                style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 4 }}
+              >
                 - the cloud agent connects over the tailnet only (no tailnet, no
                 connection)
               </Text>
-              <Text style={{ fontSize: 14, color: "#374151", marginTop: 4 }}>
+              <Text
+                style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 4 }}
+              >
                 - it acts only with the AI permissions already granted on this device —
                 nothing more
               </Text>
-              <Text style={{ fontSize: 14, color: "#374151", marginTop: 4 }}>
+              <Text
+                style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 4 }}
+              >
                 - it can read and write your files and run sevyn commands the AI is
                 allowed to run
               </Text>
-              <Text style={{ fontSize: 14, color: "#374151", marginTop: 4 }}>
+              <Text
+                style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 4 }}
+              >
                 - every action is logged to the AI audit log
               </Text>
-              <Text style={{ fontSize: 14, color: "#374151", marginTop: 4 }}>
+              <Text
+                style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 4 }}
+              >
                 The agent stays on across reboots until you turn it off.
               </Text>
               <View style={{ flexDirection: "row", marginTop: 12 }}>
@@ -2085,9 +2255,9 @@ export function Settings(): React.ReactElement {
                 >
                   <Text
                     style={{
-                      fontSize: 15,
+                      ...typeStyle("body"),
                       fontWeight: "bold",
-                      color: "#ffffff",
+                      color: colors.appBody,
                       textAlign: "center",
                     }}
                   >
@@ -2100,12 +2270,18 @@ export function Settings(): React.ReactElement {
                     width: 120,
                     height: 36,
                     borderRadius: 8,
-                    backgroundColor: "#e5e7eb",
+                    backgroundColor: colors.hover,
                     justifyContent: "center",
                     alignItems: "center",
                   }}
                 >
-                  <Text style={{ fontSize: 15, color: "#111827", textAlign: "center" }}>
+                  <Text
+                    style={{
+                      ...typeStyle("body"),
+                      color: colors.textPrimary,
+                      textAlign: "center",
+                    }}
+                  >
                     Cancel
                   </Text>
                 </Pressable>
@@ -2119,16 +2295,22 @@ export function Settings(): React.ReactElement {
               they never shift the focus order. */}
           {agent.pendingPeer !== "" && pairingDismissed !== agent.pendingPeer ? (
             <View style={{ marginTop: 12 }}>
-              <Text style={{ fontSize: 14, color: "#374151" }}>
+              <Text style={{ ...typeStyle("body"), color: colors.textPrimary }}>
                 A cloud agent wants to pair with this device:
               </Text>
-              <Text style={{ fontSize: 14, color: "#374151", marginTop: 4 }}>
+              <Text
+                style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 4 }}
+              >
                 Peer: {agent.pendingPeer.slice(0, 16)}
               </Text>
-              <Text style={{ fontSize: 14, color: "#374151", marginTop: 4 }}>
+              <Text
+                style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 4 }}
+              >
                 Pairing code: {agent.pendingCode}
               </Text>
-              <Text style={{ fontSize: 14, color: "#374151", marginTop: 4 }}>
+              <Text
+                style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 4 }}
+              >
                 Compare the code with the one the cloud agent shows. Confirm only if they
                 match.
               </Text>
@@ -2147,9 +2329,9 @@ export function Settings(): React.ReactElement {
                 >
                   <Text
                     style={{
-                      fontSize: 15,
+                      ...typeStyle("body"),
                       fontWeight: "bold",
-                      color: "#ffffff",
+                      color: colors.appBody,
                       textAlign: "center",
                     }}
                   >
@@ -2162,12 +2344,18 @@ export function Settings(): React.ReactElement {
                     width: 120,
                     height: 36,
                     borderRadius: 8,
-                    backgroundColor: "#e5e7eb",
+                    backgroundColor: colors.hover,
                     justifyContent: "center",
                     alignItems: "center",
                   }}
                 >
-                  <Text style={{ fontSize: 15, color: "#111827", textAlign: "center" }}>
+                  <Text
+                    style={{
+                      ...typeStyle("body"),
+                      color: colors.textPrimary,
+                      textAlign: "center",
+                    }}
+                  >
                     Dismiss
                   </Text>
                 </Pressable>
@@ -2180,7 +2368,7 @@ export function Settings(): React.ReactElement {
               never shift the focus order. */}
           {revokeConfirm ? (
             <View style={{ marginTop: 12 }}>
-              <Text style={{ fontSize: 14, color: "#374151" }}>
+              <Text style={{ ...typeStyle("body"), color: colors.textPrimary }}>
                 Forgetting this pairing deletes the device keypair and the pinned
                 cloud-agent key. The cloud agent will have to pair again from scratch.
               </Text>
@@ -2202,9 +2390,9 @@ export function Settings(): React.ReactElement {
                 >
                   <Text
                     style={{
-                      fontSize: 15,
+                      ...typeStyle("body"),
                       fontWeight: "bold",
-                      color: "#ffffff",
+                      color: colors.appBody,
                       textAlign: "center",
                     }}
                   >
@@ -2217,12 +2405,18 @@ export function Settings(): React.ReactElement {
                     width: 120,
                     height: 36,
                     borderRadius: 8,
-                    backgroundColor: "#e5e7eb",
+                    backgroundColor: colors.hover,
                     justifyContent: "center",
                     alignItems: "center",
                   }}
                 >
-                  <Text style={{ fontSize: 15, color: "#111827", textAlign: "center" }}>
+                  <Text
+                    style={{
+                      ...typeStyle("body"),
+                      color: colors.textPrimary,
+                      textAlign: "center",
+                    }}
+                  >
                     Cancel
                   </Text>
                 </Pressable>
@@ -2231,12 +2425,21 @@ export function Settings(): React.ReactElement {
           ) : null}
           {/* AI activity (P2, §2.5): the last few audit log entries.
               Text lines, not focusable. */}
-          <Text style={{ fontSize: 14, color: "#374151", marginTop: 16 }}>
+          <Text
+            style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 16 }}
+          >
             AI activity
           </Text>
           {auditLines.length > 0 ? (
             auditLines.map((line, i) => (
-              <Text key={i} style={{ fontSize: 13, color: "#6b7280", marginTop: 4 }}>
+              <Text
+                key={i}
+                style={{
+                  ...typeStyle("body"),
+                  color: colors.textSecondary,
+                  marginTop: 4,
+                }}
+              >
                 {/* Phase 2: audit lines from a relay session carry
                     " via=relay" — they show a "remote" badge (the
                     lines render as plain Text, so the badge is a
@@ -2245,16 +2448,23 @@ export function Settings(): React.ReactElement {
               </Text>
             ))
           ) : (
-            <Text style={{ fontSize: 13, color: "#6b7280", marginTop: 4 }}>
+            <Text
+              style={{ ...typeStyle("body"), color: colors.textSecondary, marginTop: 4 }}
+            >
               No AI activity yet.
             </Text>
           )}
           <Text
-            style={{ fontSize: 16, fontWeight: "bold", color: "#111827", marginTop: 24 }}
+            style={{
+              ...typeStyle("title2"),
+              fontWeight: "bold",
+              color: colors.textPrimary,
+              marginTop: 24,
+            }}
           >
             Power
           </Text>
-          <Text style={{ fontSize: 14, color: "#374151", marginTop: 8 }}>
+          <Text style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 8 }}>
             Shut down or restart SevynOS.
           </Text>
           <View style={{ flexDirection: "row", marginTop: 12 }}>
@@ -2264,7 +2474,7 @@ export function Settings(): React.ReactElement {
                 width: 120,
                 height: 36,
                 borderRadius: 8,
-                backgroundColor: "#111827",
+                backgroundColor: colors.textPrimary,
                 justifyContent: "center",
                 alignItems: "center",
                 marginRight: 12,
@@ -2272,9 +2482,9 @@ export function Settings(): React.ReactElement {
             >
               <Text
                 style={{
-                  fontSize: 15,
+                  ...typeStyle("body"),
                   fontWeight: "bold",
-                  color: "#ffffff",
+                  color: colors.appBody,
                   textAlign: "center",
                 }}
               >
@@ -2287,31 +2497,64 @@ export function Settings(): React.ReactElement {
                 width: 120,
                 height: 36,
                 borderRadius: 8,
-                backgroundColor: "#e5e7eb",
+                backgroundColor: colors.hover,
                 justifyContent: "center",
                 alignItems: "center",
               }}
             >
-              <Text style={{ fontSize: 15, color: "#111827", textAlign: "center" }}>
+              <Text
+                style={{
+                  ...typeStyle("body"),
+                  color: colors.textPrimary,
+                  textAlign: "center",
+                }}
+              >
                 Restart
               </Text>
             </Pressable>
           </View>
           {powerMessage ? (
-            <Text style={{ fontSize: 14, color: "#6b7280", marginTop: 8 }}>
+            <Text
+              style={{ ...typeStyle("body"), color: colors.textSecondary, marginTop: 8 }}
+            >
               {powerMessage}
             </Text>
           ) : null}
           <Text
-            style={{ fontSize: 16, fontWeight: "bold", color: "#111827", marginTop: 24 }}
+            style={{
+              ...typeStyle("title2"),
+              fontWeight: "bold",
+              color: colors.textPrimary,
+              marginTop: 24,
+            }}
           >
             Appearance
           </Text>
-          <Text style={{ fontSize: 14, color: "#374151", marginTop: 8 }}>
+          <Text style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 8 }}>
+            Mode: {themeMode === "light" ? "Light" : "Dark"}
+          </Text>
+          <Text style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 8 }}>
+            Light or dark across the shell and the apps. It applies when Settings closes
+            and is kept across reboots.
+          </Text>
+          <View style={{ flexDirection: "row", marginTop: 12 }}>
+            {displayPill("Light", themeMode === "light", () => setThemeModeTo("light"))}
+            {displayPill("Dark", themeMode === "dark", () => setThemeModeTo("dark"))}
+          </View>
+          {modeMessage ? (
+            <Text
+              style={{ ...typeStyle("body"), color: colors.textSecondary, marginTop: 8 }}
+            >
+              {modeMessage}
+            </Text>
+          ) : null}
+          <Text
+            style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 16 }}
+          >
             Choose the desktop wallpaper. It applies when Settings closes and is kept
             across reboots.
           </Text>
-          <Text style={{ fontSize: 14, color: "#374151", marginTop: 8 }}>
+          <Text style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 8 }}>
             Uploading your own photo is not supported yet — pick one of the built-in
             styles below, including the Frost and Glow photos.
           </Text>
@@ -2320,7 +2563,9 @@ export function Settings(): React.ReactElement {
           </View>
           {wallpaperStyle === "solid" ? (
             <View>
-              <Text style={{ fontSize: 14, color: "#374151", marginTop: 12 }}>
+              <Text
+                style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 12 }}
+              >
                 Color:{" "}
                 {WALLPAPER_COLORS.find((c) => c.value === wallpaperColor)?.name ??
                   wallpaperColor}
@@ -2331,14 +2576,18 @@ export function Settings(): React.ReactElement {
             </View>
           ) : null}
           {wallpaperMessage ? (
-            <Text style={{ fontSize: 14, color: "#6b7280", marginTop: 8 }}>
+            <Text
+              style={{ ...typeStyle("body"), color: colors.textSecondary, marginTop: 8 }}
+            >
               {wallpaperMessage}
             </Text>
           ) : null}
-          <Text style={{ fontSize: 14, color: "#374151", marginTop: 16 }}>
+          <Text
+            style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 16 }}
+          >
             Accent: {ACCENTS.find((a) => a.value === accent)?.name ?? accent}
           </Text>
-          <Text style={{ fontSize: 14, color: "#374151", marginTop: 8 }}>
+          <Text style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 8 }}>
             The colour of folders and file icons, on the desktop and in Files. It applies
             when Settings closes.
           </Text>
@@ -2346,22 +2595,33 @@ export function Settings(): React.ReactElement {
             {ACCENTS.map((a) => accentSwatch(a.name, a.value, a.fill))}
           </View>
           {accentMessage ? (
-            <Text style={{ fontSize: 14, color: "#6b7280", marginTop: 8 }}>
+            <Text
+              style={{ ...typeStyle("body"), color: colors.textSecondary, marginTop: 8 }}
+            >
               {accentMessage}
             </Text>
           ) : null}
           <Text
-            style={{ fontSize: 16, fontWeight: "bold", color: "#111827", marginTop: 24 }}
+            style={{
+              ...typeStyle("title2"),
+              fontWeight: "bold",
+              color: colors.textPrimary,
+              marginTop: 24,
+            }}
           >
             Displays
           </Text>
           {displayStatus === null ? (
-            <Text style={{ fontSize: 14, color: "#374151", marginTop: 8 }}>
+            <Text
+              style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 8 }}
+            >
               Display information is unavailable — the compositor could not be reached.
             </Text>
           ) : (
             <View>
-              <Text style={{ fontSize: 14, color: "#374151", marginTop: 8 }}>
+              <Text
+                style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 8 }}
+              >
                 {displayStatus.mode === "extend"
                   ? "Extended desktop — windows live across the displays."
                   : "Mirrored — every display shows the same scene."}
@@ -2376,7 +2636,13 @@ export function Settings(): React.ReactElement {
               </View>
               {displayModePref === "extend" ? (
                 <View>
-                  <Text style={{ fontSize: 14, color: "#374151", marginTop: 12 }}>
+                  <Text
+                    style={{
+                      ...typeStyle("body"),
+                      color: colors.textPrimary,
+                      marginTop: 12,
+                    }}
+                  >
                     Second display goes on the:
                   </Text>
                   <View style={{ flexDirection: "row" }}>
@@ -2393,7 +2659,9 @@ export function Settings(): React.ReactElement {
             </View>
           )}
           {displayMessage ? (
-            <Text style={{ fontSize: 14, color: "#6b7280", marginTop: 8 }}>
+            <Text
+              style={{ ...typeStyle("body"), color: colors.textSecondary, marginTop: 8 }}
+            >
               {displayMessage}
             </Text>
           ) : null}

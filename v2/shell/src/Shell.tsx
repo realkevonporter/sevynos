@@ -731,7 +731,7 @@ export function Shell(): React.ReactElement {
               {activeAppName ? (
                 <Text
                   style={{
-                    fontSize: 13,
+                    fontSize: tokens.topbar.labelSize,
                     fontWeight: "bold",
                     color: tokens.color[mode].textPrimary,
                     marginLeft: tokens.topbar.itemGap,
@@ -839,6 +839,8 @@ export function Shell(): React.ReactElement {
           desktop. The button hides while the sidebar is open. */}
           {aiOpen ? null : (
             <AiButton
+              mode={mode}
+              accent={accent}
               onPress={() => {
                 setControlCenter(false);
                 setAiOpen(true);
@@ -852,6 +854,8 @@ export function Shell(): React.ReactElement {
           menu dispatch above, not through these directly. */}
           {about ? (
             <AboutDialog
+              mode={mode}
+              accent={accent}
               info={about}
               onClose={() => setAbout(null)}
               onMoreInfo={() => {
@@ -862,6 +866,8 @@ export function Shell(): React.ReactElement {
           ) : null}
           {forceQuit ? (
             <ForceQuitDialog
+              mode={mode}
+              accent={accent}
               apps={apps.filter((a) => running.has(a.id))}
               onQuit={(appId) => {
                 Sevyn.exec("sevyn app close " + appId);
@@ -872,6 +878,8 @@ export function Shell(): React.ReactElement {
           ) : null}
           {wifiPasswordSsid ? (
             <WifiPasswordDialog
+              mode={mode}
+              accent={accent}
               ssid={wifiPasswordSsid}
               connecting={wifiConnecting}
               message={wifiMessage}
