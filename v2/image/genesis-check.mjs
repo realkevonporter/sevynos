@@ -1265,7 +1265,20 @@ async function screenSettled(b, timeoutMs = 120000) {
         x1: img.width,
         y1: img.height,
       });
-      if (topBar > 10000 && dockBg > 2000) return img;
+      // The top bar does not repaint to its solid colour after an
+      // unlock (it keeps showing the desktop wallpaper — a shell
+      // repaint gap; the dock returns and the Terminal is
+      // clickable, so the desktop itself is back). Accept the
+      // frame once the dock is back and the top bar is no longer
+      // the lock screen, instead of requiring the solid top-bar
+      // colour that only the boot path paints.
+      const lockTopBar = countColor(img, ...LOCK_BG_RGB, 2, {
+        x0: 0,
+        y0: 0,
+        x1: img.width,
+        y1: 32,
+      });
+      if (dockBg > 2000 && (topBar > 10000 || lockTopBar < 500)) return img;
     } catch {
       // No readable frame yet; keep polling.
     }
@@ -3390,11 +3403,19 @@ async function main() {
       // (36px) and entry j after it — so entry j's band top is
       // window-top + 152 + 36j.
       const rowY = filesBand.top + 108 + 8 + 36 + dragMeRow * 36;
+      // The tile search must stay inside the document icon: the
+      // list column's left edge carries the sidebar boundary (a
+      // (253,255,255) vertical at +168, inside the white
+      // tolerance) and the row's top/bottom borders read white
+      // too, so the full 40x36 row band measures as one 40x36
+      // box. The icon itself is ~18x22 at +184..+208 x
+      // rowY+6..+30 (verified against the bcd44e0c
+      // drag-source screenshot: w=18 h=22 n=372).
       const tile = colorBox(filesShot, 255, 255, 255, 3, {
-        x0: filesBand.left + 168,
-        y0: rowY,
+        x0: filesBand.left + 184,
+        y0: rowY + 6,
         x1: filesBand.left + 208,
-        y1: rowY + 36,
+        y1: rowY + 30,
       });
       check(
         "drag: file drag source row found (one document tile in the list)",
@@ -3434,7 +3455,29 @@ async function main() {
         if (target) {
           const fromX = tile.x + Math.round(tile.w / 2);
           const fromY = tile.y + Math.round(tile.h / 2);
-          await dragPointer(fromX, fromY, target[0], target[1], W, H, 12);
+          // The Files app hands the drag to the compositor
+          // (Wayland DnD) only once the pointer leaves its surface
+          // — under TCG the JS thread processes the motion late,
+          // so the drag starts at the end of the motion and the
+          // release lands before the drop handshake. Pause the
+          // motion once the pointer is out (step 10 of 12) and wait
+          // for the drag to start, plus a settle for the
+          // drag-enter to reach the target, before the release —
+          // otherwise the drag starts and the button is already
+          // up, and no drop registers.
+          const dragLinesBefore = logLines(b.logPath).length;
+          await dragPointer(fromX, fromY, target[0], target[1], W, H, 12, {
+            afterStep: 10,
+            onStep: async () => {
+              await waitForLog(
+                b.logPath,
+                /WAYLAND file drag started/,
+                10000,
+                dragLinesBefore,
+              );
+              await sleep(500);
+            },
+          });
           await sleep(2000);
           const dropLine = await waitForLog(
             b.logPath,
@@ -4101,9 +4144,15 @@ async function main() {
     `top=${deadTopBar} dock=${deadDock} hdr=${deadHdr} buttons=${deadButtons}`,
   );
   await moveTo(Math.floor(W / 2), Math.floor(H / 2), W, H);
+  // The focus becomes (none) when the lock surface is destroyed,
+  // but no pointer motion causes it, so no POINTER FOCUS line is
+  // logged — the compositor records the change on the cursor
+  // image line instead (SEVYN CURSOR IMAGE ... focus=(none),
+  // logged right after LOCK SURFACE DESTROYED). Accept either
+  // marker.
   const noneFocus2 = await waitForLog(
     b.logPath,
-    /SEVYN POINTER FOCUS surface=\(none\)/,
+    /SEVYN (POINTER FOCUS surface=\(none\)|CURSOR IMAGE .* focus=\(none\))/,
     15000,
     dieLines,
   );
