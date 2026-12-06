@@ -1144,6 +1144,10 @@ void Wayland::onPointerMotion(void* data, wl_pointer* pointer, uint32_t time,
   (void)time;
   self->pointerX_ = wl_fixed_to_double(sx);
   self->pointerY_ = wl_fixed_to_double(sy);
+  // TEMPORARY DIAGNOSTIC (m2 lost-press, #336): log every motion so the
+  // m2 job log shows whether QMP motions reach the host. MUST be reverted
+  // before merging.
+  logLine("WAYLAND DIAG motion (%.0f,%.0f)", self->pointerX_, self->pointerY_);
   // Top-edge reveal (S1): evaluated here and on enter — see
   // updateTopEdgeReveal.
   self->updateTopEdgeReveal();
@@ -1168,6 +1172,13 @@ void Wayland::onPointerButton(void* data, wl_pointer* pointer, uint32_t serial,
   // Pressables (minimize / maximize / close) keep receiving clicks
   // until S2 deletes the title bar.
   (void)time;
+  // TEMPORARY DIAGNOSTIC (m2 lost-press, #336): log every button event
+  // Weston delivers, BEFORE pointerHandler_, so the m2 job log shows
+  // whether the button reaches the host even if the host drops it.
+  // MUST be reverted before merging.
+  logLine("WAYLAND DIAG button %u %s at (%.0f,%.0f)", button,
+          state == WL_POINTER_BUTTON_STATE_PRESSED ? "pressed" : "released",
+          self->pointerX_, self->pointerY_);
   if (self->pointerHandler_)
     self->pointerHandler_("button", self->pointerX_, self->pointerY_, button,
                           state == WL_POINTER_BUTTON_STATE_PRESSED,
