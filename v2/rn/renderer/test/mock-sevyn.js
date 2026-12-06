@@ -677,6 +677,28 @@ const Sevyn = {
     }
     return true;
   },
+  // Overlay visibility (P9a): the overlay host's setOverlayVisible /
+  // setOverlayFullscreen — the overlay root calls setOverlayVisible
+  // on every render (idempotent) and the sidebar calls
+  // setOverlayFullscreen when the full-screen toggle flips. The
+  // mock records the calls and stores the flag, mirroring the host
+  // (which detaches/attaches the layer surface). Without these the
+  // overlay root throws "not a function" on its first render, so
+  // the sidebar can never paint in the test.
+  _setOverlayVisibleCalls: [],
+  _overlayVisible: false,
+  setOverlayVisible(open) {
+    Sevyn._setOverlayVisibleCalls.push(open);
+    Sevyn._overlayVisible = open;
+    return true;
+  },
+  _setOverlayFullscreenCalls: [],
+  _overlayFullscreen: false,
+  setOverlayFullscreen(fullscreen) {
+    Sevyn._setOverlayFullscreenCalls.push(fullscreen);
+    Sevyn._overlayFullscreen = fullscreen;
+    return true;
+  },
   appId: "shell",
   appName: "SevynOS",
   appColor: "#111827",
@@ -944,6 +966,10 @@ const Sevyn = {
   _reset() {
     Sevyn._status = { battery: "87", wifi: "on", volume: "43" };
     Sevyn._setStatusCalls.length = 0;
+    Sevyn._setOverlayVisibleCalls.length = 0;
+    Sevyn._overlayVisible = false;
+    Sevyn._setOverlayFullscreenCalls.length = 0;
+    Sevyn._overlayFullscreen = false;
     Sevyn._execHandler = null;
     Sevyn._verifyCalls.length = 0;
     Sevyn._verifyHandler = null;
