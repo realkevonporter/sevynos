@@ -134,6 +134,30 @@ const tokens = {
       textSecondary: "#6B7280",
     },
   },
+  chat: {
+    // The AI sidebar + button (P9e): the mockup's 6/10/14 geometry,
+    // snapped up to the next 4pt step (6→8, 10→12, 14→16) — the
+    // manifest's 4pt scale has no 6/10/14. The rest is measured
+    // from AiSidebar.tsx / AiButton.tsx.
+    aiGap: 12,
+    bubbleMaxWidth: 280,
+    bubblePadX: 12,
+    bubblePadY: 12,
+    bubbleTintAlpha: { dark: 0.2, light: 0.15 },
+    buttonHeight: 32,
+    buttonOffset: 16,
+    buttonSize: 56,
+    godPillHeight: 28,
+    godPillPadX: 8,
+    headerHeight: 48,
+    monogramSize: 24,
+    receiptCheckGap: 4,
+    receiptGap: 8,
+    sendHeight: 32,
+    sendPadX: 16,
+    wellHeight: 40,
+    width: 360,
+  },
   controlCenter: {
     anchorRight: 16,
     anchorTop: 40,

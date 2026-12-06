@@ -62,6 +62,10 @@ check("spot values read back through the token paths", () => {
   assert.equal(tokens.radii.window, 10);
   assert.equal(tokens.topbar.height, 32);
   assert.equal(tokens.accent.default, "violet");
+  assert.equal(tokens.chat.width, 360);
+  assert.equal(tokens.chat.bubblePadY, 12);
+  assert.equal(tokens.chat.bubbleTintAlpha.light, 0.15);
+  assert.equal(tokens.chat.buttonSize, 56);
 });
 
 console.log("\n" + passed + " tokens checks passed");
