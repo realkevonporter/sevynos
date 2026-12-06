@@ -15,7 +15,16 @@
 // with a canned `sevyn comms` handler: login form, room list, thread
 // + send, and the call screens (the async login/send run in the
 // async section at the end — the mock's execAsync resolves on a
-// microtask, so those checks await a setImmediate flush). The
+// microtask, so those checks await a setImmediate flush). The Calls
+// preview (P5) loads with the camera permission and a canned
+// `sevyn camera` stream handler: the stream starts when Calls opens
+// (logged in, not on a call, consent granted) and stops when a call
+// starts, the 2 s lease beat renews while active, and no stream
+// starts without consent, while on a call, or without the permission
+// — Messages never starts one. Each preview check ends by stopping
+// the stream through a call starting, so no renew timer outlives
+// its check (unmount alone does not flush the effect cleanup in
+// this harness — see the P4 note below).
 // Camera bundle loads with cli.exec + the camera permission and a
 // canned `sevyn camera` handler: first-use Allow screen, no-device
 // state, and the live flow (preview image op, shutter, gallery,
@@ -3377,6 +3386,211 @@ async function waitForMusicScan() {
     // with a minimal probe against the same renderer).
     renderer.unmount();
     delete Sevyn.subscribeComms;
+  });
+
+  // --- Calls preview (P5) --------------------------------------------------
+  // Canned `sevyn camera` stream answers + the consent file, layered
+  // on the comms handler: `consent` flips the /data/camera listing,
+  // and `stream` is a mutable cell — a check flips `stream.calls` to
+  // a connected call and Refreshes into it, to prove the stream stops
+  // when a call starts. Every stream verb is recorded in `seen`, so
+  // the checks assert on the calls the app made. The stream verbs
+  // answer camd's real shapes (streaming:true/false); the app reads
+  // them through cliJsonAsync, the same as Camera's stream effect.
+  function callsPreviewHandler({ consent, stream, seen }) {
+    const comms = commsHandler(true, stream.calls);
+    return (cmd) => {
+      if (cmd === "sevyn files list /data/camera")
+        return consent ? "0\nf .consent\n" : "0\n";
+      if (cmd === "sevyn camera stream start") {
+        seen.push("start");
+        return stream.on
+          ? '0\n{"ok":true,"streaming":true,"shm":"/sevyn-camd-frame","width":640,"height":360}'
+          : '0\n{"ok":false,"error":"no camera"}';
+      }
+      if (cmd === "sevyn camera stream status") {
+        seen.push("status");
+        return stream.on
+          ? '0\n{"ok":true,"streaming":true,"fps":30,"frame":7}'
+          : '0\n{"ok":true,"streaming":false}';
+      }
+      if (cmd === "sevyn camera stream stop") {
+        seen.push("stop");
+        stream.on = false;
+        return '0\n{"ok":true,"streaming":false}';
+      }
+      return comms(cmd);
+    };
+  }
+
+  function loadCallsPreviewAs({ appId, consent, calls, permissions }) {
+    const stream = { on: true, calls: calls || [] };
+    const seen = [];
+    loadAs(
+      {
+        id: appId,
+        name: appId === "calls" ? "Calls" : "Messages",
+        color: "#7c3aed",
+        glyph: "V",
+        permissions: permissions || ["camera", "cli.exec", "browser"],
+      },
+      commsBundle,
+      callsPreviewHandler({ consent, stream, seen }),
+    );
+    return { stream, seen };
+  }
+
+  // The preview effect is passive: give it a macrotask to fire, then
+  // flush the async exec's microtasks (the camera check's pattern).
+  async function waitForPreviewEffect() {
+    await new Promise((r) => setTimeout(r, 100));
+    await flush();
+    await flush();
+  }
+
+  await checkAsync(
+    "calls preview: stream starts when open and not on a call, live image is the background, lease renews, stream stops when a call starts",
+    async () => {
+      const { stream, seen } = loadCallsPreviewAs({
+        appId: "calls",
+        consent: true,
+      });
+      await waitForPreviewEffect();
+      assert.ok(
+        seen.includes("start"),
+        "stream started on open, seen=" + JSON.stringify(seen),
+      );
+      let present = Sevyn._presents[Sevyn._presents.length - 1];
+      // The renderer translates <Image source="camera:live"> into a
+      // liveImage op on camd's SHM frame (asset /sevyn-camera-frame,
+      // cover-fit) — that op, first in the list, is the background.
+      assert.ok(
+        present.ops.some(
+          (o) =>
+            o.type === "liveImage" &&
+            o.asset === "/sevyn-camera-frame" &&
+            o.cover === true,
+        ),
+        "live image is the background, ops=" +
+          JSON.stringify(
+            present.ops.map((o) => o.type + ":" + (o.asset || o.text || "")),
+          ),
+      );
+      assert.ok(
+        Sevyn._logs.includes("CALLS preview stream started"),
+        "start logged, logs=" + JSON.stringify(Sevyn._logs),
+      );
+      // Lease renewal: the 2 s status beat fires while the preview
+      // is active (the 5 s lease never lapses).
+      await new Promise((r) => setTimeout(r, 2500));
+      await flush();
+      await flush();
+      assert.ok(
+        seen.includes("status"),
+        "lease renewed by a status poll, seen=" + JSON.stringify(seen),
+      );
+      // A call starting stops the preview: the call's own media
+      // path takes over, and the renew timer is cleared with it.
+      // This is also the check's cleanup — it leaves no renew
+      // timer behind for the next check.
+      stream.calls.push({
+        callId: "sevyn-live1",
+        roomId: "!general:test.local",
+        peer: "@bob:test.local",
+        video: true,
+        direction: "incoming",
+        state: "connected",
+        media: "connected",
+      });
+      tapText("Refresh", 15);
+      await waitForPreviewEffect();
+      assert.ok(
+        seen.includes("stop"),
+        "stream stopped when the call started, seen=" + JSON.stringify(seen),
+      );
+      present = Sevyn._presents[Sevyn._presents.length - 1];
+      assert.ok(
+        !present.ops.some(
+          (o) =>
+            o.type === "liveImage" &&
+            o.asset === "/sevyn-camera-frame" &&
+            o.cover === true,
+        ),
+        "live image gone once on a call",
+      );
+      renderer.unmount();
+      Sevyn._reset();
+    },
+  );
+
+  await checkAsync(
+    "calls preview: no stream without consent, while on a call, or without the camera permission",
+    async () => {
+      // No consent: the gate holds the stream off even with the
+      // permission and no call.
+      let t = loadCallsPreviewAs({ appId: "calls", consent: false });
+      await waitForPreviewEffect();
+      assert.ok(
+        !t.seen.includes("start"),
+        "no stream without consent, seen=" + JSON.stringify(t.seen),
+      );
+      let present = Sevyn._presents[Sevyn._presents.length - 1];
+      assert.ok(
+        !present.ops.some(
+          (o) =>
+            o.type === "liveImage" &&
+            o.asset === "/sevyn-camera-frame" &&
+            o.cover === true,
+        ),
+        "no live background without consent",
+      );
+      // Already on a call at mount: the call's media owns the camera.
+      t = loadCallsPreviewAs({
+        appId: "calls",
+        consent: true,
+        calls: [
+          {
+            callId: "sevyn-live2",
+            roomId: "!general:test.local",
+            peer: "@bob:test.local",
+            video: true,
+            direction: "outgoing",
+            state: "connected",
+            media: "connected",
+          },
+        ],
+      });
+      await waitForPreviewEffect();
+      assert.ok(
+        !t.seen.includes("start"),
+        "no stream while on a call, seen=" + JSON.stringify(t.seen),
+      );
+      // No camera permission in the bundle: the manifest gate holds
+      // (this is the make-bundles.py permission in test form).
+      t = loadCallsPreviewAs({
+        appId: "calls",
+        consent: true,
+        permissions: ["cli.exec", "browser"],
+      });
+      await waitForPreviewEffect();
+      assert.ok(
+        !t.seen.includes("start"),
+        "no stream without the camera permission, seen=" + JSON.stringify(t.seen),
+      );
+      renderer.unmount();
+      Sevyn._reset();
+    },
+  );
+
+  await checkAsync("calls preview: Messages never starts the stream", async () => {
+    const { seen } = loadCallsPreviewAs({ appId: "messages", consent: true });
+    await waitForPreviewEffect();
+    assert.ok(
+      !seen.includes("start"),
+      "Messages mounts without starting the stream, seen=" + JSON.stringify(seen),
+    );
+    renderer.unmount();
+    Sevyn._reset();
   });
 
   await checkAsync(
