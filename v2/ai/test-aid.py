@@ -312,6 +312,120 @@ class FakeMuseAPI:
             self.requests = []
 
 
+def resp_gemini_text(content):
+    """A prose-only generateContent reply: the model answers in
+    text and calls no tools (phase 3, B1 — this is the turn's
+    TEXT)."""
+    return {"status": 200, "body": {
+        "candidates": [{"content": {"parts": [{"text": content}]},
+                        "finishReason": "STOP"}]}}
+
+
+def resp_gemini_tool_calls(calls):
+    """calls: [(name, args_dict)] -> one generateContent reply.
+    Gemini returns no call ids, so there are none here — the
+    backend synthesises call_0, call_1, ... per round."""
+    return {"status": 200, "body": {
+        "candidates": [{"content": {"parts": [
+            {"functionCall": {"name": name, "args": args}}
+            for name, args in calls]},
+            "finishReason": "STOP"}]}}
+
+
+def resp_gemini_sse(parts, delay=0.05):
+    """A streamed :streamGenerateContent reply (P9b): parts is a
+    list of part dicts, e.g. [{"text": "Hello "}] — one SSE data:
+    event per part, then the connection closes (Gemini sends no
+    [DONE])."""
+    return {"gemini_sse": parts, "delay": delay}
+
+
+class FakeGeminiAPI:
+    """The Gemini API on loopback (P9f): generateContent-shaped
+    bodies + :streamGenerateContent SSE. Records the request path
+    (the model is in it) and the x-goog-api-key header, so the test
+    can prove the key never travels in the URL."""
+
+    def __init__(self):
+        self.responses = []
+        self.requests = []
+        self.lock = threading.Lock()
+        self.key_header = None
+        self.last_path = None
+        api = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(n)
+                try:
+                    body = json.loads(raw.decode())
+                except Exception:
+                    body = {"_raw": raw.decode(errors="replace")}
+                with api.lock:
+                    api.requests.append(body)
+                    resp = (api.responses.pop(0) if api.responses
+                            else resp_gemini_text("done"))
+                    api.key_header = self.headers.get("x-goog-api-key")
+                    api.last_path = self.path
+                if "sleep" in resp:
+                    time.sleep(resp["sleep"])
+                status = resp.get("status", 200)
+                if "gemini_sse" in resp:
+                    # A streamed reply — one data: event per part,
+                    # dribbled out so the backend must read
+                    # incrementally. No Content-Length: the
+                    # connection close ends the stream.
+                    self.send_response(status)
+                    self.send_header("Content-Type",
+                                     "text/event-stream")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.end_headers()
+                    for part in resp["gemini_sse"]:
+                        ev = {"candidates": [
+                            {"content": {"parts": [part]},
+                             "index": 0}]}
+                        self.wfile.write(
+                            ("data: " + json.dumps(ev) + "\n\n").encode())
+                        self.wfile.flush()
+                        time.sleep(resp.get("delay", 0.05))
+                    return
+                payload = resp.get("body", {})
+                data = (payload if isinstance(payload, str)
+                        else json.dumps(payload)).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever,
+                                       daemon=True)
+
+    @property
+    def url(self):
+        return f"http://127.0.0.1:{self.port}/v1beta"
+
+    def start(self):
+        self.thread.start()
+
+    def stop(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def set_scenario(self, responses):
+        with self.lock:
+            self.responses = list(responses)
+            self.requests = []
+            self.key_header = None
+            self.last_path = None
+
+
 def statusd_handler(line):
     # statusd sends no reply — fire and forget.
     return None
@@ -370,6 +484,29 @@ def main():
     shutil.copy(HERE / "backends" / "muse-ai.limits",
                 backends / "muse-ai.limits")
 
+    # openai-ai + gemini-ai (P9f): the same build as muse-ai, their
+    # own .limits files (300 s / 64, like muse-ai).
+    openai_bin = tmp / "openai-ai"
+    gemini_bin = tmp / "gemini-ai"
+    for name, bin_path in (("openai-ai", openai_bin),
+                           ("gemini-ai", gemini_bin)):
+        b = subprocess.run(
+            ["gcc", "-O2", "-Wall", "-Wextra", "-I", str(JSON_H_DIR),
+             "-o", str(bin_path), str(HERE / f"{name}.c"), str(JSON_C),
+             "-lssl", "-lcrypto"],
+            capture_output=True, text=True)
+        if b.returncode != 0:
+            print(f"FAIL: build of {name} failed")
+            print(b.stdout)
+            print(b.stderr)
+            return 1
+        print(f"  ok: {name} builds clean (-Wall -Wextra)")
+        dst = backends / name
+        shutil.copy(bin_path, dst)
+        dst.chmod(0o755)
+        shutil.copy(HERE / "backends" / f"{name}.limits",
+                    backends / f"{name}.limits")
+
     # sevyn CLI (P1 §15): build the real CLI so the test can drive
     # `ai session` / `ai status` against the test daemon.
     sevyn_bin = tmp / "sevyn"
@@ -422,8 +559,17 @@ def main():
     key_file = tmp / "muse-key"
     key_file.write_text("test-key-abc123\n")
     key_file.chmod(0o600)
+    # P9f: one key file per provider backend, same 0600 shape.
+    openai_key_file = tmp / "openai-key"
+    openai_key_file.write_text("test-key-openai\n")
+    openai_key_file.chmod(0o600)
+    gemini_key_file = tmp / "gemini-key"
+    gemini_key_file.write_text("test-key-gemini\n")
+    gemini_key_file.chmod(0o600)
     fake_api = FakeMuseAPI()
     fake_api.start()
+    fake_gemini = FakeGeminiAPI()
+    fake_gemini.start()
 
     # §15 fixtures (P1): the write root is the same directory as
     # the read root, so a file the backend reads it may also fix.
@@ -560,6 +706,12 @@ def main():
         # The fake API is on loopback; no real key or network is used.
         "SEVYN_AI_KEY_FILE": str(key_file),
         "MUSE_API_BASE": fake_api.url,
+        # openai-ai + gemini-ai (P9f §14n): their own key files +
+        # fake APIs, same inheritance.
+        "SEVYN_OPENAI_KEY_FILE": str(openai_key_file),
+        "OPENAI_API_BASE": fake_api.url,
+        "SEVYN_GEMINI_KEY_FILE": str(gemini_key_file),
+        "GEMINI_API_BASE": fake_gemini.url,
         "SEVYN_AI_READ_ROOT": str(read_root),
         "SEVYN_AI_WRITE_ROOT": str(read_root),
         "SEVYN_AI_CLI": str(fake_cli),
@@ -589,7 +741,7 @@ def main():
               "AID grant loaded (4 permissions)" in log_text())
         check("ready line names backends + selected",
               wait_for("ready line",
-                       lambda: "backends=chat-ai,chatty-ai,echo-ai,greedy-session-ai,muse-ai,one-action-ai,plan-ai,session-ai,slow-ai,slow-session-ai "
+                       lambda: "backends=chat-ai,chatty-ai,echo-ai,gemini-ai,greedy-session-ai,muse-ai,one-action-ai,openai-ai,plan-ai,session-ai,slow-ai,slow-session-ai "
                        "selected=echo-ai" in log_text()))
 
         c = SockClient(str(sock_path))
@@ -600,11 +752,11 @@ def main():
         c.send("LIST")
         check("LIST -> selected + backends",
               c.readline() ==
-              "OK selected=echo-ai backends=chat-ai,chatty-ai,echo-ai,greedy-session-ai,muse-ai,one-action-ai,plan-ai,session-ai,slow-ai,slow-session-ai")
+              "OK selected=echo-ai backends=chat-ai,chatty-ai,echo-ai,gemini-ai,greedy-session-ai,muse-ai,one-action-ai,openai-ai,plan-ai,session-ai,slow-ai,slow-session-ai")
         c.send("STATUS")
         check("STATUS -> grant csv",
               c.readline() ==
-              "OK selected=echo-ai backends=chat-ai,chatty-ai,echo-ai,greedy-session-ai,muse-ai,one-action-ai,plan-ai,session-ai,slow-ai,slow-session-ai "
+              "OK selected=echo-ai backends=chat-ai,chatty-ai,echo-ai,gemini-ai,greedy-session-ai,muse-ai,one-action-ai,openai-ai,plan-ai,session-ai,slow-ai,slow-session-ai "
               "grant=app.launch,app.close,app.list,status.set god_mode=off relay=off chats=0")
 
         # 3. SELECT: valid, unknown, usage.
@@ -1337,6 +1489,242 @@ def main():
         check("god off at the end of §14m", set_god(False))
         check("STATUS god_mode=off at the end of §14m",
               "god_mode=off" in god_status())
+
+        # 14n. The second + third AIs (P9f): ChatGPT (openai-ai)
+        #      and Gemini (gemini-ai) plug into the same connector
+        #      — the daemon discovers them from the backends
+        #      directory, the same grant + audit + god gate governs
+        #      them, and each reads its own key file. No key for a
+        #      provider means that provider fails closed, like
+        #      muse-ai does. The section leaves the selection at
+        #      echo-ai, as §15 expects.
+        c.send("SELECT openai-ai")
+        check("SELECT openai-ai ok",
+              c.readline() == "OK selected openai-ai")
+        fake_api.set_scenario([resp_tool_calls(
+            [("call_1", "launch", {"id": "files"})])])
+        c.send("ASK launch the files app")
+        check("ASK openai-ai launch -> allowed=1",
+              c.readline() ==
+              "OK backend=openai-ai allowed=1 denied=0 failed=0")
+        check("openai-ai launch reached appd",
+              "LAUNCH files" in fake_appd.recorded())
+        check("openai-ai sent model gpt-4o-mini + tools",
+              len(fake_api.requests) == 1 and
+              fake_api.requests[0].get("model") == "gpt-4o-mini" and
+              "tools" in fake_api.requests[0])
+
+        # 14n-a. No OpenAI key: fails closed, no API call.
+        openai_key_file.unlink()
+        fake_api.set_scenario([resp_tool_calls(
+            [("call_1", "launch", {"id": "files"})])])
+        c.send("ASK launch files")
+        check("ASK openai-ai no key -> allowed=0, error names cause",
+              c.readline() ==
+              "OK backend=openai-ai allowed=0 denied=0 failed=0 "
+              "error=no OpenAI API key configured")
+        check("openai-ai no key made no API call",
+              len(fake_api.requests) == 0)
+        openai_key_file.write_text("test-key-openai\n")
+        openai_key_file.chmod(0o600)
+
+        # 14n-b. Gemini: the same launch, through the
+        #      generateContent wire shape — contents +
+        #      functionDeclarations, not messages — and the key as
+        #      an x-goog-api-key header, never in the URL.
+        c.send("SELECT gemini-ai")
+        check("SELECT gemini-ai ok",
+              c.readline() == "OK selected gemini-ai")
+        fake_gemini.set_scenario([resp_gemini_tool_calls(
+            [("launch", {"id": "files"})])])
+        c.send("ASK launch the files app")
+        check("ASK gemini-ai launch -> allowed=1",
+              c.readline() ==
+              "OK backend=gemini-ai allowed=1 denied=0 failed=0")
+        check("gemini-ai launch reached appd",
+              "LAUNCH files" in fake_appd.recorded())
+        check("gemini-ai sent contents + functionDeclarations",
+              len(fake_gemini.requests) == 1 and
+              "contents" in fake_gemini.requests[0] and
+              "functionDeclarations" in
+              fake_gemini.requests[0].get("tools", [{}])[0] and
+              "messages" not in fake_gemini.requests[0])
+        check("gemini-ai posted to :streamGenerateContent",
+              ":streamGenerateContent" in (fake_gemini.last_path or ""),
+              str(fake_gemini.last_path))
+        check("gemini-ai key arrived as a header, not the URL",
+              fake_gemini.key_header == "test-key-gemini" and
+              "test-key-gemini" not in (fake_gemini.last_path or ""),
+              str(fake_gemini.last_path))
+
+        # 14n-c. Two rounds: read state, then act on it. The
+        #      backend feeds the read result back as a function
+        #      response the model can act on — the translation's
+        #      round-trip, not just its first request.
+        fake_gemini.set_scenario([
+            resp_gemini_tool_calls(
+                [("read", {"path": str(read_root / "settings.json")})]),
+            resp_gemini_tool_calls([("launch", {"id": "files"})]),
+        ])
+        c.send("ASK read the settings then launch files")
+        check("ASK gemini-ai read+launch -> allowed=2",
+              c.readline() ==
+              "OK backend=gemini-ai allowed=2 denied=0 failed=0")
+        check("gemini-ai made 2 API calls (read fed back)",
+              len(fake_gemini.requests) == 2)
+        check("round 2 carried the read as a function response",
+              len(fake_gemini.requests) == 2 and
+              "volume" in json.dumps(fake_gemini.requests[1]) and
+              any(p.get("functionResponse", {}).get("name") == "read"
+                  for content in
+                  fake_gemini.requests[1].get("contents", [])
+                  for p in content.get("parts", [])),
+              json.dumps(fake_gemini.requests[1]))
+
+        # 14n-d. No Gemini key: fails closed, no API call.
+        gemini_key_file.unlink()
+        fake_gemini.set_scenario([resp_gemini_tool_calls(
+            [("launch", {"id": "files"})])])
+        c.send("ASK launch files")
+        check("ASK gemini-ai no key -> allowed=0, error names cause",
+              c.readline() ==
+              "OK backend=gemini-ai allowed=0 denied=0 failed=0 "
+              "error=no Gemini API key configured")
+        check("gemini-ai no key made no API call",
+              len(fake_gemini.requests) == 0)
+        gemini_key_file.write_text("test-key-gemini\n")
+        gemini_key_file.chmod(0o600)
+
+        # 14n-e. Gemini streaming through the daemon: PART lines
+        #      forward to the socket client like muse-ai's do
+        #      (§15u2), and the final OK carries the whole TEXT.
+        fake_gemini.set_scenario([
+            resp_gemini_sse([{"text": "Hello "},
+                             {"text": "streamed"}]),
+        ])
+        c.send("CHAT NEW")
+        chat_id = c.readline().split("chat=")[1].strip()
+        c.send(f"CHAT {chat_id} say hello")
+        parts = []
+        final = None
+        for _ in range(16):
+            line = c.readline()
+            if line.startswith("PART "):
+                parts.append(line)
+            else:
+                final = line
+                break
+        check("CHAT gemini turn (SSE) -> PART lines stream first",
+              parts == ["PART Hello ", "PART streamed"], str(parts))
+        check("CHAT gemini turn (SSE) -> final OK carries the TEXT",
+              final == "OK backend=gemini-ai allowed=0 denied=0 failed=0 "
+                       "text=Hello streamed",
+              str(final))
+        c.send(f"CHAT END {chat_id}")
+        check("CHAT END ok (gemini stream)",
+              c.readline() == f"OK chat ended {chat_id}")
+
+        # 14n-f. Direct runs, no daemon: a prose reply becomes
+        #      TEXT + END for both new backends, and Gemini's SSE
+        #      text parts become PART lines before the TEXT.
+        fake_api.set_scenario([resp_text("hello back")])
+        direct_openai = subprocess.run(
+            [str(openai_bin)], input="hello\n", capture_output=True,
+            text=True,
+            env={**os.environ,
+                 "SEVYN_OPENAI_KEY_FILE": str(openai_key_file),
+                 "OPENAI_API_BASE": fake_api.url},
+            timeout=10)
+        check("openai-ai direct, prose reply -> TEXT + END",
+              "TEXT hello back" in direct_openai.stdout and
+              direct_openai.stdout.strip().endswith("END"),
+              direct_openai.stdout)
+        fake_gemini.set_scenario([resp_gemini_text("hello back")])
+        direct_gemini = subprocess.run(
+            [str(gemini_bin)], input="hello\n", capture_output=True,
+            text=True,
+            env={**os.environ,
+                 "SEVYN_GEMINI_KEY_FILE": str(gemini_key_file),
+                 "GEMINI_API_BASE": fake_gemini.url},
+            timeout=10)
+        check("gemini-ai direct, prose reply -> TEXT + END",
+              "TEXT hello back" in direct_gemini.stdout and
+              direct_gemini.stdout.strip().endswith("END"),
+              direct_gemini.stdout)
+        fake_gemini.set_scenario([
+            resp_gemini_sse([{"text": "Hello "},
+                             {"text": "Gemini."}]),
+        ])
+        direct_gemini_sse = subprocess.run(
+            [str(gemini_bin)], input="hello\n", capture_output=True,
+            text=True,
+            env={**os.environ,
+                 "SEVYN_GEMINI_KEY_FILE": str(gemini_key_file),
+                 "GEMINI_API_BASE": fake_gemini.url},
+            timeout=10)
+        check("gemini-ai direct, SSE -> PART lines then TEXT + END",
+              direct_gemini_sse.stdout.splitlines() == [
+                  "PART Hello ", "PART Gemini.", "TEXT Hello Gemini.",
+                  "END"],
+              direct_gemini_sse.stdout)
+        fake_gemini.set_scenario([resp_gemini_tool_calls(
+            [("launch", {"id": "files"})])])
+        direct_gemini_call = subprocess.run(
+            [str(gemini_bin)], input="hello\n", capture_output=True,
+            text=True,
+            env={**os.environ,
+                 "SEVYN_GEMINI_KEY_FILE": str(gemini_key_file),
+                 "GEMINI_API_BASE": fake_gemini.url},
+            timeout=10)
+        check("gemini-ai direct, functionCall -> LAUNCH + END",
+              direct_gemini_call.stdout.splitlines() == [
+                  "LAUNCH files", "END"],
+              direct_gemini_call.stdout)
+
+        # 14n-g. The CLI writes per-provider keys (P9f): --backend
+        #      picks the file, --clear revokes it, an unknown
+        #      backend is a usage error. The key env vars point at
+        #      the test files, so this writes tmp, not the device.
+        cli_env_keys = {**os.environ,
+                        "SEVYN_OPENAI_KEY_FILE": str(openai_key_file),
+                        "SEVYN_GEMINI_KEY_FILE": str(gemini_key_file)}
+        key_src = tmp / "cli-key-src.txt"
+        key_src.write_text("cli-key-123\n")
+        cli_key = subprocess.run(
+            [str(sevyn_bin), "ai", "key", "--backend", "openai",
+             "--file", str(key_src)],
+            capture_output=True, text=True, env=cli_env_keys,
+            timeout=10)
+        check("sevyn ai key --backend openai --file saves the key",
+              cli_key.returncode == 0 and
+              "ChatGPT API key saved" in cli_key.stdout and
+              openai_key_file.read_text().strip() == "cli-key-123" and
+              (openai_key_file.stat().st_mode & 0o777) == 0o600 and
+              not key_src.exists(),
+              cli_key.stdout + cli_key.stderr)
+        cli_clear = subprocess.run(
+            [str(sevyn_bin), "ai", "key", "--backend", "openai",
+             "--clear"],
+            capture_output=True, text=True, env=cli_env_keys,
+            timeout=10)
+        check("sevyn ai key --backend openai --clear revokes it",
+              cli_clear.returncode == 0 and
+              "ChatGPT API key cleared" in cli_clear.stdout and
+              not openai_key_file.exists(),
+              cli_clear.stdout + cli_clear.stderr)
+        cli_bogus_key = subprocess.run(
+            [str(sevyn_bin), "ai", "key", "--backend", "bogus",
+             "--clear"],
+            capture_output=True, text=True, env=cli_env_keys,
+            timeout=10)
+        check("sevyn ai key --backend bogus -> usage error",
+              cli_bogus_key.returncode != 0)
+        openai_key_file.write_text("test-key-openai\n")
+        openai_key_file.chmod(0o600)
+
+        c.send("SELECT echo-ai")
+        check("SELECT echo-ai back (leave for §15)",
+              c.readline() == "OK selected echo-ai")
 
         # 15. P1: WRITE (+ .sevyn-bak undo), UPDATE, session
         #     protocol. The widened grant names file.write +
@@ -2695,6 +3083,7 @@ def main():
     fake_appd.close()
     fake_statusd.close()
     fake_api.stop()
+    fake_gemini.stop()
 
     # 17. Relay 1a: `sevyn tailscale status` (read-only) + the
     #     first_up_iface tailscale0 exclusion. The CLI shells out

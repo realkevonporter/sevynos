@@ -11,10 +11,12 @@
  * AI. A backend speaks a tiny line protocol on stdin/stdout: it
  * reads one task line, prints action lines, ends with END. The
  * daemon spawns the selected backend per ASK, so swapping the AI is
- * a SELECT — no code change, no rebuild, no reboot. Two stub
- * backends ship in the image (echo-ai, plan-ai); they are simple
- * local scripts for the proof — the point is the swap works through
- * the same connector, not shipping a real model.
+ * a SELECT — no code change, no rebuild, no reboot. Three model
+ * backends ship in the image (muse-ai, openai-ai, gemini-ai — one
+ * per AI, each with its own API key file) alongside two stub
+ * backends (echo-ai, plan-ai); the stubs are simple local scripts
+ * for the proof — the point is the swap works through the same
+ * connector, not shipping a real model.
  *
  * Socket protocol (/run/sevyn-ai.sock, one line in, one line out):
  *   PING              -> OK pong
@@ -37,9 +39,10 @@
  *                        budget (D8) replaces the single-shot
  *                        timeout: each action gets the backend's
  *                        full timeout from its .limits file
- *                        (muse-ai 300 s, others 5 s), and the total
+ *                        (the model backends 300 s, others 5 s),
+ *                        and the total
  *                        actions are capped by its max_actions
- *                        (muse-ai 64, others 32). A timeout with
+ *                        (the model backends 64, others 32). A timeout with
  *                        partial progress replies OK with the counts
  *                        so far; a timeout with no progress is ERR.
  * The harness control serial (/dev/ttyS4) takes the same verbs; its
@@ -105,8 +108,9 @@
  * tray can show the mode mark.
  *
  * Per-backend limits (P0): a backend may ship a `<id>.limits` file
- * next to itself (timeout=<s>, max_actions=<n>); muse-ai ships
- * 300 s / 64. Every other backend keeps 5 s / 32. The ASK task line
+ * next to itself (timeout=<s>, max_actions=<n>); the model
+ * backends (muse-ai, openai-ai, gemini-ai) ship 300 s / 64. Every
+ * other backend keeps 5 s / 32. The ASK task line
  * is 16 KiB; backend action lines stay 2,048 bytes.
  *
  * Grant (/usr/share/sevyn/ai/grant.json):
@@ -191,11 +195,13 @@
 #define DEFAULT_STATUS_SOCK "/run/sevyn-status.sock"
 
 #define LINE_CAP 2048
-/* A backend ERR chatter line stashed for the reply (muse-ai's longest
- * is "Muse API unreachable: " plus a <=255-byte transport error).
+/* A backend ERR chatter line stashed for the reply (a model
+ * backend's longest is "OpenAI API unreachable: " plus a <=255-byte
+ * transport error).
  * The reply carries it as error=<text> so a 0/0/0 names its cause. */
 #define BACKEND_ERR_CAP 512
-/* The final prose answer (phase 3, B1): muse-ai emits its TEXT line
+/* The final prose answer (phase 3, B1): a model backend emits its
+ * TEXT line
  * capped at 8 KiB; the daemon stashes it in a TEXT_CAP+1 slot (the
  * backend's TEXT can be exactly TEXT_CAP, and a TEXT_CAP stash would
  * truncate its last char) and carries it in the CHAT reply. */
@@ -2049,7 +2055,8 @@ static int run_one_action(const struct action *a, char *detail,
 /* backends: spawn + run                                               */
 /* ------------------------------------------------------------------ */
 
-/* Stash the first backend ERR chatter line (muse-ai prints one, then
+/* Stash the first backend ERR chatter line (a model backend prints
+ * one, then
  * END, when the API call fails: no key, unreachable, HTTP status,
  * malformed). Only the first is kept — it is the root cause — and the
  * text is single-line by construction, so the reply stays one line.
@@ -2066,7 +2073,8 @@ static void stash_backend_err(char *backend_err, size_t backend_errcap,
     }
 }
 
-/* Stash the first backend TEXT line (muse-ai prints one, then END,
+/* Stash the first backend TEXT line (a model backend prints one,
+ * then END,
  * when the model answers in prose: the turn's final text). Only the
  * first is kept; the text is single-line by construction (the
  * backend escapes newlines), so the reply stays one line. A no-op
@@ -2312,9 +2320,10 @@ static int write_all_quiet(int fd, const char *buf, size_t len)
  * re-plan. The backend ends the session by printing END.
  *
  * Per-action budget (D8): each action read gets a fresh deadline
- * of the backend's own timeout (muse-ai 300 s, others 5 s) — the
- * single-shot timeout is replaced, not removed. Total actions are
- * capped by max_actions (muse-ai 64, others 32). A batch backend
+ * of the backend's own timeout (the model backends 300 s, others
+ * 5 s) — the single-shot timeout is replaced, not removed. Total
+ * actions are capped by max_actions (the model backends 64, others
+ * 32). A batch backend
  * that prints all its actions then END still works: the RESULT
  * writes to a dead pipe fail silently and the actions run in
  * order.
@@ -3209,8 +3218,9 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
         char backend_path[4096];
         snprintf(backend_path, sizeof(backend_path), "%s/%s",
                  g_backends_dir, g_backends[bi]);
-        /* Per-backend limits (P0): muse-ai gets 300 s / 64 actions
-         * from its .limits file; every other backend keeps 5 s / 32. */
+        /* Per-backend limits (P0): a model backend gets 300 s / 64
+         * actions from its .limits file; every other backend keeps
+         * 5 s / 32. */
         int timeout_s = BACKEND_TIMEOUT_S;
         size_t max_actions = MAX_ACTIONS;
         read_backend_limits(g_selected, &timeout_s, &max_actions);
