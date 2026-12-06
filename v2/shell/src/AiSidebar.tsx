@@ -32,6 +32,25 @@
 // current conversation (same END, same kept file) and goes back
 // to the list.
 //
+// P9d — the app-builder screen: the describe-it → AI-builds-it
+// loop, given a surface. "Build an app" (in the conversation list,
+// and in the empty chat view) opens the builder: the user describes
+// the app, the screen shows the build progressing — files written,
+// bundle built, installed — from the backend's PROGRESS lines
+// (muse-ai reports each loop step as it happens; the daemon
+// forwards them like PART lines, and runChatTurn below hands them
+// to the builder), then a preview of the built app (the manifest's
+// name + glyph tile + version, and the model's closing prose as the
+// description — the user-app manifest has no description field),
+// and an "Open it" state that launches it with Sevyn.launchApp,
+// the same launch path the shell uses. The loop still needs god
+// mode: the screen says so, and the Build button stays disabled,
+// when god mode is off — the gate itself does not change. A build
+// runs as its own conversation (CHAT NEW per build), so the chat
+// view's conversation is untouched. If the build fails — a denied
+// or failed loop step, or a turn that ends mid-build — the screen
+// shows the failure, never a silent stall.
+//
 // Design: the layout-manifest AI chat mockup
 // (sevynos-layout-manifest/mockups/build_ai_chat_mockup.py —
 // "Perfect", Kevon 2026-11-28). 360px sidebar, top = top-bar
@@ -118,10 +137,17 @@ async function runCli(cmd: string): Promise<{ code: number; out: string }> {
 // lines are stripped before the final parse, so the counts and the
 // TEXT still come from the final line alone. A host without
 // execStream (an older image) falls back to execAsync: the turn
-// still works, it just renders when it finishes.
+// still works, it just renders when it finishes. P9d: the daemon's
+// PROGRESS lines (a build-loop step, muse-ai) arrive the same way —
+// onProgress gets each one, and they are stripped from the final
+// output like PART lines, so a PROGRESS payload can never steal a
+// counts or TEXT match. A host without execStream loses both live
+// paths at once (the fallback turn still completes, and the final
+// TEXT still carries the answer).
 async function runChatTurn(
   cmd: string,
   onPart: (text: string) => void,
+  onProgress?: (line: string) => void,
 ): Promise<{ code: number; out: string }> {
   if (typeof Sevyn.execStream !== "function") {
     return runCli(cmd);
@@ -140,6 +166,8 @@ async function runChatTurn(
         if (line.startsWith("PART ")) {
           const part = unescapeText(line.slice(5));
           if (part !== "") onPart(part);
+        } else if (line.startsWith("PROGRESS ") && onProgress) {
+          onProgress(line);
         }
         nl = pending.indexOf("\n");
       }
@@ -150,13 +178,13 @@ async function runChatTurn(
   const nl = raw.indexOf("\n");
   if (nl < 0) return { code: -1, out: raw };
   const code = parseInt(raw.slice(0, nl), 10);
-  // Strip the PART lines: the final counts + TEXT parse must see
-  // the final line only — a PART's prose could contain "allowed="
-  // or "text=" and steal the match.
+  // Strip the PART and PROGRESS lines: the final counts + TEXT parse
+  // must see the final line only — a PART's prose, or a PROGRESS
+  // payload, could contain "allowed=" or "text=" and steal the match.
   const out = raw
     .slice(nl + 1)
     .split("\n")
-    .filter((l) => !l.startsWith("PART "))
+    .filter((l) => !l.startsWith("PART ") && !l.startsWith("PROGRESS "))
     .join("\n");
   return { code: Number.isNaN(code) ? -1 : code, out };
 }
@@ -315,6 +343,73 @@ function aiTurnFor(
   };
 }
 
+// P9d — one `PROGRESS <stage> <detail>` line (muse-ai, via the
+// daemon): the build loop's step as it happens. The stage is the
+// first token; the detail is the rest of the line. The `writing`
+// detail is "<id> <relpath>" (both hold no whitespace — the WRITE
+// rule forbids it); the `appname` / `appversion` / `appcolor` /
+// `appglyph` / `failed` details are one escaped value, unescaped
+// back by the caller. Returns null for anything that is not a
+// PROGRESS line.
+function parseProgress(line: string): {
+  stage: string;
+  detail: string;
+} | null {
+  if (!line.startsWith("PROGRESS ")) return null;
+  const rest = line.slice(9);
+  const sp = rest.indexOf(" ");
+  if (sp < 0) return { stage: rest, detail: "" };
+  return { stage: rest.slice(0, sp), detail: rest.slice(sp + 1) };
+}
+
+// P9d — the builder screen's state. The stage follows the PROGRESS
+// lines: writing → building → built → installing → ready, or failed
+// at any point. `description` is the model's closing prose (the
+// turn's TEXT) — the user-app manifest has no description field, so
+// the preview describes the app in the model's own words.
+// `launched` is set by "Open it"; `openError` is its failure note
+// (a launch failure never re-stages the build as failed — the app
+// is installed, only the opening failed).
+type BuildStage =
+  "idle" | "writing" | "building" | "built" | "installing" | "ready" | "failed";
+
+interface BuildState {
+  stage: BuildStage;
+  appId: string | null;
+  filesWritten: number;
+  currentFile: string | null;
+  name: string | null;
+  version: string | null;
+  color: string | null;
+  glyph: string | null;
+  error: string | null;
+  description: string | null;
+  launched: boolean;
+  openError: string | null;
+}
+
+const IDLE_BUILD: BuildState = {
+  stage: "idle",
+  appId: null,
+  filesWritten: 0,
+  currentFile: null,
+  name: null,
+  version: null,
+  color: null,
+  glyph: null,
+  error: null,
+  description: null,
+  launched: false,
+  openError: null,
+};
+
+// The manifest's colour rule (build-user-app.mjs validColor): a
+// 6-digit hex. Anything else is not a colour the loader would
+// accept, so the preview falls back to the violet accent tile.
+function isHexColor(s: string | null): s is string {
+  return s !== null && /^#[0-9a-fA-F]{6}$/.test(s);
+}
+
 export function AiSidebar(props: {
   onClose(): void;
   // The mode (light | dark), from the `mode` setting — the overlay
@@ -359,8 +454,24 @@ export function AiSidebar(props: {
   // user has begun something in this open, so a late list reply
   // never yanks the composer away mid-conversation.
   const [pastChats, setPastChats] = React.useState<PastChat[] | null>(null);
-  const [view, setView] = React.useState<"list" | "chat">("chat");
+  const [view, setView] = React.useState<"list" | "chat" | "builder">("chat");
   const startedRef = React.useRef(false);
+  // P9d: the builder screen — its own description input, its own
+  // build state, and its own conversation id (a build runs as a
+  // fresh CHAT NEW, so the chat view's conversation is untouched).
+  // buildRef mirrors the state for the turn-end callback, which
+  // reads the stage the PROGRESS lines left behind (a stale closure
+  // would see the stage at submit time, not at turn end).
+  const [buildDesc, setBuildDesc] = React.useState("");
+  const [build, setBuildState] = React.useState<BuildState | null>(null);
+  const buildRef = React.useRef<BuildState | null>(null);
+  const [buildRunning, setBuildRunning] = React.useState(false);
+  const buildChatIdRef = React.useRef<string | null>(null);
+  const updateBuild = React.useCallback((fn: (b: BuildState) => BuildState): void => {
+    const next = fn(buildRef.current ?? { ...IDLE_BUILD });
+    buildRef.current = next;
+    setBuildState(next);
+  }, []);
   const size = React.useSyncExternalStore(subscribeSurfaceSize, getSurfaceSizeSnapshot);
   const status = React.useSyncExternalStore(
     subscribeStatus,
@@ -468,6 +579,210 @@ export function AiSidebar(props: {
     loadList();
   };
 
+  // P9d: open the builder — a fresh build state, from the list or
+  // the empty chat view. Disabled while any turn is running: the
+  // streaming callbacks target the state they appended to.
+  const openBuilder = (): void => {
+    if (busy || buildRunning) return;
+    startedRef.current = true;
+    buildRef.current = { ...IDLE_BUILD };
+    setBuildState({ ...IDLE_BUILD });
+    setBuildDesc("");
+    setView("builder");
+  };
+
+  // P9d: back from the builder to the list — end the build's own
+  // conversation first (fire-and-forget, like close: the file keeps
+  // it for reopening), then reload the list. Disabled while a build
+  // turn is running: the PROGRESS callbacks target this screen's
+  // state. The chat view's conversation is untouched — the build
+  // ran on its own id.
+  const backFromBuilder = (): void => {
+    if (buildRunning) return;
+    if (buildChatIdRef.current !== null) {
+      void runCli("sevyn ai chat end " + buildChatIdRef.current);
+    }
+    buildChatIdRef.current = null;
+    buildRef.current = null;
+    setBuildState(null);
+    setView("list");
+    loadList();
+  };
+
+  // P9d: one PROGRESS line from the running build turn, applied to
+  // the builder state. `writing` counts the files and names the
+  // latest; `building` / `built` / `installing` / `installed` move
+  // the stage; the `app*` lines fill in the preview from the
+  // manifest; `failed` stages the failure with the step's own
+  // reason. An unknown stage is ignored — a newer backend must
+  // never break an older screen.
+  const applyProgress = (line: string): void => {
+    const p = parseProgress(line);
+    if (p === null) return;
+    if (p.stage === "writing") {
+      const sp = p.detail.indexOf(" ");
+      const id = sp < 0 ? p.detail : p.detail.slice(0, sp);
+      const rel = sp < 0 ? "" : p.detail.slice(sp + 1);
+      updateBuild((b) => ({
+        ...b,
+        stage: "writing",
+        appId: id !== "" ? id : b.appId,
+        filesWritten: b.filesWritten + 1,
+        currentFile: rel !== "" ? unescapeText(rel) : b.currentFile,
+      }));
+    } else if (p.stage === "building") {
+      updateBuild((b) => ({
+        ...b,
+        stage: "building",
+        appId: p.detail !== "" ? p.detail : b.appId,
+      }));
+    } else if (p.stage === "built") {
+      updateBuild((b) => ({
+        ...b,
+        stage: "built",
+        appId: p.detail !== "" ? p.detail : b.appId,
+      }));
+    } else if (p.stage === "installing") {
+      updateBuild((b) => ({
+        ...b,
+        stage: "installing",
+        appId: p.detail !== "" ? p.detail : b.appId,
+      }));
+    } else if (p.stage === "installed") {
+      updateBuild((b) => ({
+        ...b,
+        stage: "ready",
+        appId: p.detail !== "" ? p.detail : b.appId,
+      }));
+    } else if (p.stage === "appname") {
+      updateBuild((b) => ({ ...b, name: unescapeText(p.detail) }));
+    } else if (p.stage === "appversion") {
+      updateBuild((b) => ({ ...b, version: unescapeText(p.detail) }));
+    } else if (p.stage === "appcolor") {
+      updateBuild((b) => ({ ...b, color: unescapeText(p.detail) }));
+    } else if (p.stage === "appglyph") {
+      updateBuild((b) => ({ ...b, glyph: unescapeText(p.detail) }));
+    } else if (p.stage === "failed") {
+      updateBuild((b) => ({
+        ...b,
+        stage: "failed",
+        error: unescapeText(p.detail),
+      }));
+    }
+    scrollToBottom();
+  };
+
+  // P9d: start the build — a fresh conversation, then the turn
+  // "Build an app: <description>". The prose streams into the
+  // description only at the end (the final TEXT); the screen shows
+  // the PROGRESS lines live instead. The turn end settles the
+  // state: ready keeps the model's prose as the preview's
+  // description; a turn that ends mid-build, or errors, is a
+  // failure with the turn's own error — never a silent stall. A
+  // host without execStream still completes the turn (runChatTurn
+  // falls back), but the PROGRESS lines arrive only with the final
+  // output, so the screen jumps to the end state instead of
+  // showing the steps live.
+  const submitBuild = (): void => {
+    const text = buildDesc.trim();
+    if (!text || buildRunning || !godMode) return;
+    // A retry ends the previous build's conversation first (its
+    // file keeps it for reopening) — a build always runs on a
+    // fresh conversation. The description stays in the input, so a
+    // failed build can be retried as-is.
+    if (buildChatIdRef.current !== null) {
+      void runCli("sevyn ai chat end " + buildChatIdRef.current);
+      buildChatIdRef.current = null;
+    }
+    setBuildRunning(true);
+    updateBuild((b) => ({ ...b, stage: "idle", error: null }));
+    scrollToBottom();
+    void runCli("sevyn ai chat new").then(({ code, out }) => {
+      if (code !== 0) {
+        updateBuild((b) => ({
+          ...b,
+          stage: "failed",
+          error: "The AI could not be reached.",
+        }));
+        Sevyn.log("AI-SIDEBAR build failed: chat open failed");
+        setBuildRunning(false);
+        scrollToBottom();
+        return;
+      }
+      const m = out.match(/chat=([^\s\n]+)/);
+      const id = m ? m[1] : null;
+      if (id === null) {
+        updateBuild((b) => ({
+          ...b,
+          stage: "failed",
+          error: "The AI could not be reached.",
+        }));
+        Sevyn.log("AI-SIDEBAR build failed: chat open failed");
+        setBuildRunning(false);
+        scrollToBottom();
+        return;
+      }
+      buildChatIdRef.current = id;
+      void runChatTurn(
+        "sevyn ai chat " + id + " Build an app: " + text,
+        (_part: string) => {
+          // The prose is the preview's description, taken from the
+          // final TEXT at turn end — the live tokens have no
+          // surface on this screen.
+        },
+        applyProgress,
+      ).then(({ code: tcode, out: tout }) => {
+        const r = aiTurnFor(tcode, tout);
+        const cur = buildRef.current ?? { ...IDLE_BUILD };
+        if (cur.stage === "ready") {
+          updateBuild((b) => ({
+            ...b,
+            description: r.text,
+          }));
+          Sevyn.log("AI-SIDEBAR build ready id=" + (cur.appId ?? ""));
+        } else {
+          // The turn ended without an install: an error of its own
+          // (aiTurnFor carries it as the text), or the model stopped
+          // mid-build. Either way the screen says so — never a
+          // silent stall.
+          updateBuild((b) => ({
+            ...b,
+            stage: "failed",
+            error:
+              r.text ??
+              "The build didn't finish — the AI stopped before installing the app.",
+          }));
+          Sevyn.log(
+            "AI-SIDEBAR build failed id=" +
+              (cur.appId ?? "") +
+              (tcode !== 0 ? " error" : " incomplete"),
+          );
+        }
+        setBuildRunning(false);
+        scrollToBottom();
+      });
+    });
+  };
+
+  // P9d: "Open it" — the existing app-launch path (Sevyn.launchApp,
+  // the same call the shell's dock uses). A missing launch function
+  // (an older overlay host) or a false return is a note on the
+  // preview, not a build failure — the app is installed either way.
+  const openBuiltApp = (): void => {
+    const b = buildRef.current;
+    if (!b || !b.appId) return;
+    if (typeof Sevyn.launchApp === "function" && Sevyn.launchApp(b.appId)) {
+      updateBuild((prev) => ({ ...prev, launched: true, openError: null }));
+      Sevyn.log("AI-SIDEBAR build opened id=" + b.appId);
+    } else {
+      updateBuild((prev) => ({
+        ...prev,
+        openError: "Couldn't open it — launch it from the Launcher.",
+      }));
+      Sevyn.log("AI-SIDEBAR build open failed id=" + b.appId);
+    }
+  };
+
   const submit = (): void => {
     const text = input.trim();
     if (!text || busy) return;
@@ -564,10 +879,15 @@ export function AiSidebar(props: {
   // End the conversation first (fire-and-forget: the shell unmounts
   // on close, so awaiting would never resolve) — the daemon frees
   // the in-memory slot, but the persisted file keeps the
-  // conversation for reopening (P9c). Then close.
+  // conversation for reopening (P9c). Then close. P9d: the build's
+  // own conversation ends too — a build left running would keep
+  // its slot, and its PROGRESS callbacks target this screen.
   const close = (): void => {
     if (chatId !== null) {
       void runCli("sevyn ai chat end " + chatId);
+    }
+    if (buildChatIdRef.current !== null) {
+      void runCli("sevyn ai chat end " + buildChatIdRef.current);
     }
     props.onClose();
   };
@@ -598,11 +918,34 @@ export function AiSidebar(props: {
         {/* P9c: back to the conversation list — shown in a chat
             view when there is a list behind it, and hidden while
             a turn is running (the streaming callbacks target the
-            message list they appended to). */}
+            message list they appended to). P9d: the builder has
+            the same back button (it ends the build's own
+            conversation, never the chat's), hidden while a build
+            turn is running for the same reason. */}
         {view === "chat" && pastChats !== null && pastChats.length > 0 && !busy ? (
           <Pressable
             testID="ai-sidebar-back"
             onPress={backToList}
+            style={{
+              height: tokens.chat.buttonHeight,
+              marginRight: tokens.spacing.buttonGap,
+              justifyContent: "center",
+              alignItems: "center",
+            }}
+          >
+            <Text
+              style={{
+                fontSize: tokens.type.secondary.size,
+                color: C.textSecondary,
+              }}
+            >
+              ‹ Chats
+            </Text>
+          </Pressable>
+        ) : view === "builder" && !buildRunning ? (
+          <Pressable
+            testID="ai-builder-back"
+            onPress={backFromBuilder}
             style={{
               height: tokens.chat.buttonHeight,
               marginRight: tokens.spacing.buttonGap,
@@ -628,7 +971,7 @@ export function AiSidebar(props: {
             flex: 1,
           }}
         >
-          AI
+          {view === "builder" ? "Build an app" : "AI"}
         </Text>
         {/* Mode indicator (§2.8): the mode is always visible — the
             amber GOD mark when god mode is on, a plain Standard
@@ -718,7 +1061,416 @@ export function AiSidebar(props: {
           paddingBottom: tokens.topbar.padX,
         }}
       >
-        {view === "list" ? (
+        {view === "builder" ? (
+          // P9d: the builder screen — describe, then the build's
+          // progress, then the preview with "Open it". The describe
+          // card shows while idle; the steps show while the turn
+          // runs; the preview shows when installed; the failure
+          // card shows when the build did not finish.
+          <View>
+            {build !== null &&
+            build.stage !== "idle" &&
+            build.stage !== "ready" &&
+            build.stage !== "failed" ? (
+              <View>
+                {(() => {
+                  // Step order: writing < building < built <
+                  // installing < ready. A step is done when the
+                  // build has passed it, active when it is the
+                  // current one.
+                  const order: Record<BuildStage, number> = {
+                    idle: 0,
+                    writing: 1,
+                    building: 2,
+                    built: 3,
+                    installing: 4,
+                    ready: 5,
+                    failed: -1,
+                  };
+                  const at = order[build.stage];
+                  const step = (
+                    label: string,
+                    detail: string | null,
+                    stepAt: number,
+                  ): React.ReactElement => {
+                    const state =
+                      at > stepAt ? "done" : at === stepAt ? "active" : "pending";
+                    return (
+                      <View
+                        style={{
+                          flexDirection: "row",
+                          marginBottom: tokens.topbar.padX,
+                        }}
+                      >
+                        <View
+                          style={{
+                            width: tokens.chat.monogramSize,
+                            alignItems: "center",
+                            marginRight: tokens.chat.aiGap,
+                          }}
+                        >
+                          <Text
+                            style={{
+                              fontSize: tokens.type.body.size,
+                              color:
+                                state === "done"
+                                  ? ACCENT_FILL
+                                  : state === "active"
+                                    ? C.textPrimary
+                                    : C.textMuted,
+                              fontWeight: "bold",
+                            }}
+                          >
+                            {state === "done" ? "✓" : state === "active" ? "…" : "·"}
+                          </Text>
+                        </View>
+                        <View style={{ flex: 1 }}>
+                          <Text
+                            style={{
+                              fontSize: tokens.type.body.size,
+                              color: state === "pending" ? C.textMuted : C.textPrimary,
+                            }}
+                          >
+                            {label}
+                          </Text>
+                          {detail !== null ? (
+                            <Text
+                              style={{
+                                fontSize: tokens.type.caption.size,
+                                color: C.textMuted,
+                                marginTop: tokens.chat.receiptGap,
+                              }}
+                            >
+                              {detail}
+                            </Text>
+                          ) : null}
+                        </View>
+                      </View>
+                    );
+                  };
+                  return (
+                    <View>
+                      {step(
+                        "Writing files",
+                        build.filesWritten > 0
+                          ? build.filesWritten === 1
+                            ? "1 file" +
+                              (build.currentFile !== null
+                                ? " — " + build.currentFile
+                                : "")
+                            : build.filesWritten +
+                              " files" +
+                              (build.currentFile !== null
+                                ? " — " + build.currentFile
+                                : "")
+                          : null,
+                        1,
+                      )}
+                      {step("Building the bundle", null, 2)}
+                      {step("Installing", build.appId !== null ? build.appId : null, 4)}
+                    </View>
+                  );
+                })()}
+              </View>
+            ) : null}
+            {build !== null && build.stage === "idle" && buildRunning ? (
+              <Text style={{ fontSize: tokens.type.body.size, color: C.textMuted }}>
+                Asking the AI to build it…
+              </Text>
+            ) : null}
+            {(build === null || build.stage === "idle") && !buildRunning ? (
+              <View>
+                <Text
+                  style={{
+                    fontSize: tokens.type.body.size,
+                    color: C.textPrimary,
+                    marginBottom: tokens.topbar.padX,
+                  }}
+                >
+                  Describe the app you want — the AI writes it, builds the bundle, and
+                  installs it.
+                </Text>
+                {!godMode ? (
+                  <View
+                    style={{
+                      backgroundColor: C.sunken,
+                      borderRadius: tokens.radii.card,
+                      paddingTop: tokens.chat.bubblePadY,
+                      paddingBottom: tokens.chat.bubblePadY,
+                      paddingLeft: tokens.chat.bubblePadX,
+                      paddingRight: tokens.chat.bubblePadX,
+                      marginBottom: tokens.topbar.padX,
+                    }}
+                  >
+                    <Text
+                      style={{
+                        fontSize: tokens.type.body.size,
+                        color: C.textPrimary,
+                        fontWeight: "bold",
+                      }}
+                    >
+                      Building apps needs god mode
+                    </Text>
+                    <Text
+                      style={{
+                        fontSize: tokens.type.caption.size,
+                        color: C.textMuted,
+                        marginTop: tokens.chat.receiptGap,
+                      }}
+                    >
+                      Turn it on in Settings → AI, then come back — the AI can&apos;t
+                      enable it itself.
+                    </Text>
+                  </View>
+                ) : null}
+                <TextInput
+                  testID="ai-builder-input"
+                  value={buildDesc}
+                  onChangeText={(t: string) => setBuildDesc(t.slice(0, MAX_INPUT_CHARS))}
+                  onSubmitEditing={submitBuild}
+                  placeholder="Describe the app to build…"
+                  autoFocus
+                  style={{
+                    height: tokens.chat.wellHeight,
+                    backgroundColor: C.sunken,
+                    borderRadius: tokens.radii.window,
+                    fontSize: tokens.type.body.size,
+                    color: C.textPrimary,
+                    paddingLeft: tokens.spacing.buttonGap,
+                    paddingRight: tokens.spacing.buttonGap,
+                    marginBottom: tokens.topbar.padX,
+                  }}
+                />
+                <Pressable
+                  testID="ai-builder-build"
+                  onPress={submitBuild}
+                  style={{
+                    height: tokens.chat.sendHeight,
+                    paddingLeft: tokens.chat.sendPadX,
+                    paddingRight: tokens.chat.sendPadX,
+                    borderRadius: tokens.radii.menu,
+                    backgroundColor: godMode ? ACCENT_FILL : C.sunken,
+                    justifyContent: "center",
+                    alignItems: "center",
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontSize: tokens.type.secondary.size,
+                      color: godMode ? ACCENT_ON_FILL : C.textMuted,
+                      fontWeight: "bold",
+                    }}
+                  >
+                    Build it
+                  </Text>
+                </Pressable>
+              </View>
+            ) : null}
+            {build !== null && build.stage === "ready" ? (
+              // The preview: the manifest's glyph tile (the app's
+              // colour + glyph, the same tile the dock draws) +
+              // name + version, the model's closing prose as the
+              // description, and "Open it".
+              <View
+                style={{
+                  backgroundColor: C.sunken,
+                  borderRadius: tokens.radii.card,
+                  paddingTop: tokens.chat.bubblePadY,
+                  paddingBottom: tokens.chat.bubblePadY,
+                  paddingLeft: tokens.chat.bubblePadX,
+                  paddingRight: tokens.chat.bubblePadX,
+                }}
+              >
+                <View
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    marginBottom: tokens.topbar.padX,
+                  }}
+                >
+                  <View
+                    style={{
+                      width: tokens.chat.buttonSize,
+                      height: tokens.chat.buttonSize,
+                      borderRadius: tokens.radii.card,
+                      backgroundColor: isHexColor(build.color)
+                        ? build.color
+                        : ACCENT_FILL,
+                      justifyContent: "center",
+                      alignItems: "center",
+                      marginRight: tokens.chat.aiGap,
+                    }}
+                  >
+                    <Text
+                      style={{
+                        fontSize: tokens.type.title2.size,
+                        color: "#FFFFFF",
+                        fontWeight: "bold",
+                      }}
+                    >
+                      {build.glyph !== null && build.glyph !== ""
+                        ? build.glyph
+                        : (build.name ?? build.appId ?? "?").slice(0, 1)}
+                    </Text>
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <Text
+                      style={{
+                        fontSize: tokens.type.body.size,
+                        color: C.textPrimary,
+                        fontWeight: "bold",
+                      }}
+                    >
+                      {build.name ?? build.appId ?? "Your app"}
+                    </Text>
+                    <Text
+                      style={{
+                        fontSize: tokens.type.caption.size,
+                        color: C.textMuted,
+                        marginTop: tokens.chat.receiptGap,
+                      }}
+                    >
+                      {build.version !== null
+                        ? "Version " + build.version
+                        : (build.appId ?? "")}
+                    </Text>
+                  </View>
+                </View>
+                {build.description !== null ? (
+                  <Text
+                    style={{
+                      fontSize: tokens.type.body.size,
+                      color: C.textPrimary,
+                      marginBottom: tokens.topbar.padX,
+                    }}
+                  >
+                    {build.description}
+                  </Text>
+                ) : null}
+                <Pressable
+                  testID="ai-builder-open"
+                  onPress={openBuiltApp}
+                  style={{
+                    height: tokens.chat.sendHeight,
+                    paddingLeft: tokens.chat.sendPadX,
+                    paddingRight: tokens.chat.sendPadX,
+                    borderRadius: tokens.radii.menu,
+                    backgroundColor: ACCENT_FILL,
+                    justifyContent: "center",
+                    alignItems: "center",
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontSize: tokens.type.secondary.size,
+                      color: ACCENT_ON_FILL,
+                      fontWeight: "bold",
+                    }}
+                  >
+                    {build.launched ? "Opened ✓" : "Open it"}
+                  </Text>
+                </Pressable>
+                {build.openError !== null ? (
+                  <Text
+                    style={{
+                      fontSize: tokens.type.caption.size,
+                      color: C.textMuted,
+                      marginTop: tokens.chat.receiptGap,
+                    }}
+                  >
+                    {build.openError}
+                  </Text>
+                ) : null}
+                <Pressable
+                  testID="ai-builder-again"
+                  onPress={() => {
+                    if (buildChatIdRef.current !== null) {
+                      void runCli("sevyn ai chat end " + buildChatIdRef.current);
+                      buildChatIdRef.current = null;
+                    }
+                    buildRef.current = { ...IDLE_BUILD };
+                    setBuildState({ ...IDLE_BUILD });
+                    setBuildDesc("");
+                  }}
+                  style={{
+                    height: tokens.chat.sendHeight,
+                    marginTop: tokens.spacing.buttonGap,
+                    justifyContent: "center",
+                    alignItems: "center",
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontSize: tokens.type.secondary.size,
+                      color: C.textSecondary,
+                    }}
+                  >
+                    Build another
+                  </Text>
+                </Pressable>
+              </View>
+            ) : null}
+            {build !== null && build.stage === "failed" ? (
+              <View
+                style={{
+                  backgroundColor: C.sunken,
+                  borderRadius: tokens.radii.card,
+                  paddingTop: tokens.chat.bubblePadY,
+                  paddingBottom: tokens.chat.bubblePadY,
+                  paddingLeft: tokens.chat.bubblePadX,
+                  paddingRight: tokens.chat.bubblePadX,
+                }}
+              >
+                <Text
+                  style={{
+                    fontSize: tokens.type.body.size,
+                    color: C.textPrimary,
+                    fontWeight: "bold",
+                  }}
+                >
+                  The build didn&apos;t finish
+                </Text>
+                {build.error !== null ? (
+                  <Text
+                    style={{
+                      fontSize: tokens.type.body.size,
+                      color: C.textPrimary,
+                      marginTop: tokens.chat.receiptGap,
+                    }}
+                  >
+                    {build.error}
+                  </Text>
+                ) : null}
+                <Pressable
+                  testID="ai-builder-retry"
+                  onPress={() => {
+                    updateBuild(() => ({ ...IDLE_BUILD }));
+                  }}
+                  style={{
+                    height: tokens.chat.sendHeight,
+                    marginTop: tokens.topbar.padX,
+                    paddingLeft: tokens.chat.sendPadX,
+                    paddingRight: tokens.chat.sendPadX,
+                    borderRadius: tokens.radii.menu,
+                    backgroundColor: ACCENT_FILL,
+                    justifyContent: "center",
+                    alignItems: "center",
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontSize: tokens.type.secondary.size,
+                      color: ACCENT_ON_FILL,
+                      fontWeight: "bold",
+                    }}
+                  >
+                    Try again
+                  </Text>
+                </Pressable>
+              </View>
+            ) : null}
+          </View>
+        ) : view === "list" ? (
           // P9c: the conversation list — a "New conversation" row
           // plus one row per saved conversation (title + turn
           // count), newest first as the daemon lists them. The
@@ -752,6 +1504,43 @@ export function AiSidebar(props: {
                   }}
                 >
                   + New conversation
+                </Text>
+              </Pressable>
+              {/* P9d: the app-builder screen — describe the app,
+                  watch it build, open it when it is ready. God
+                  mode only: the caption says so when it is off. */}
+              <Pressable
+                testID="ai-sidebar-build-app"
+                onPress={openBuilder}
+                style={{
+                  marginBottom: tokens.topbar.padX,
+                  paddingTop: tokens.chat.bubblePadY,
+                  paddingBottom: tokens.chat.bubblePadY,
+                  paddingLeft: tokens.chat.bubblePadX,
+                  paddingRight: tokens.chat.bubblePadX,
+                  borderRadius: tokens.radii.card,
+                  backgroundColor: C.sunken,
+                }}
+              >
+                <Text
+                  style={{
+                    fontSize: tokens.type.body.size,
+                    color: C.textPrimary,
+                    fontWeight: "bold",
+                  }}
+                >
+                  Build an app
+                </Text>
+                <Text
+                  style={{
+                    fontSize: tokens.type.caption.size,
+                    color: C.textMuted,
+                    marginTop: tokens.chat.receiptGap,
+                  }}
+                >
+                  {godMode
+                    ? "Describe it — the AI builds and installs it"
+                    : "Needs god mode — turn it on in Settings → AI"}
                 </Text>
               </Pressable>
               {pastChats.map((c) => (
@@ -791,9 +1580,48 @@ export function AiSidebar(props: {
             </View>
           )
         ) : messages.length === 0 ? (
-          <Text style={{ fontSize: tokens.type.body.size, color: C.textMuted }}>
-            Ask the AI to do something — launch an app, change a setting, find a file.
-          </Text>
+          <View>
+            <Text style={{ fontSize: tokens.type.body.size, color: C.textMuted }}>
+              Ask the AI to do something — launch an app, change a setting, find a file.
+            </Text>
+            {/* P9d: the builder is reachable from a fresh chat too
+                — the list only shows when there is something to
+                reopen, so the empty chat carries its own entry. */}
+            <Pressable
+              testID="ai-sidebar-build-app"
+              onPress={openBuilder}
+              style={{
+                marginTop: tokens.topbar.padX,
+                paddingTop: tokens.chat.bubblePadY,
+                paddingBottom: tokens.chat.bubblePadY,
+                paddingLeft: tokens.chat.bubblePadX,
+                paddingRight: tokens.chat.bubblePadX,
+                borderRadius: tokens.radii.card,
+                backgroundColor: C.sunken,
+              }}
+            >
+              <Text
+                style={{
+                  fontSize: tokens.type.body.size,
+                  color: C.textPrimary,
+                  fontWeight: "bold",
+                }}
+              >
+                Build an app
+              </Text>
+              <Text
+                style={{
+                  fontSize: tokens.type.caption.size,
+                  color: C.textMuted,
+                  marginTop: tokens.chat.receiptGap,
+                }}
+              >
+                {godMode
+                  ? "Describe it — the AI builds and installs it"
+                  : "Needs god mode — turn it on in Settings → AI"}
+              </Text>
+            </Pressable>
+          </View>
         ) : (
           messages.slice(-MAX_MESSAGES).map((m, i) =>
             m.role === "user" ? (

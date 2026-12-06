@@ -1891,6 +1891,184 @@ def main():
               f"chat ended {chat_id}" in cli_end.stdout,
               cli_end.stdout)
 
+        # 15u4. Build progress (P9d): the scripted §14m build, run
+        #      as a CHAT turn — muse-ai reports each loop step as a
+        #      PROGRESS line while it happens (files written, bundle
+        #      built, installed, then the manifest fields for the
+        #      preview), and the daemon forwards them to the socket
+        #      client before the final OK line. The same turn over
+        #      the CLI prints the PROGRESS lines first, then the
+        #      final line. A PROGRESS line is never an action: the
+        #      counts are the loop's four, and the final TEXT is the
+        #      model's closing prose, not a progress line.
+        check("god on (§15u4)", set_god(True))
+        c.send("SELECT muse-ai")
+        check("SELECT muse-ai ok (progress)",
+              c.readline() == "OK selected muse-ai")
+        fake_api.set_scenario([
+            resp_tool_calls([("call_1", "write",
+                              {"path": manifest_path,
+                               "content": manifest})]),
+            resp_tool_calls([("call_2", "write",
+                              {"path": index_path,
+                               "content": index})]),
+            resp_tool_calls([("call_3", "exec",
+                              {"args": "app build " + str(ws) +
+                               " --out " + bundle_path})]),
+            resp_tool_calls([("call_4", "install",
+                              {"path": bundle_path})]),
+            resp_no_tools()])
+        if cli_calls.exists():
+            cli_calls.unlink()
+        c.send("CHAT NEW")
+        chat_id = c.readline().split("chat=")[1].strip()
+        c.send(f"CHAT {chat_id} build me a tic tac toe app")
+        progress = []
+        final = None
+        for _ in range(32):
+            line = c.readline()
+            if line.startswith("PROGRESS "):
+                progress.append(line)
+            else:
+                final = line
+                break
+        check("CHAT build -> PROGRESS lines in loop order",
+              progress == [
+                  "PROGRESS writing tictactoe manifest.json",
+                  "PROGRESS writing tictactoe index.tsx",
+                  "PROGRESS building tictactoe",
+                  "PROGRESS built tictactoe",
+                  "PROGRESS installing tictactoe",
+                  "PROGRESS installed tictactoe",
+                  "PROGRESS appname Tic Tac Toe",
+                  "PROGRESS appversion 1.0.0",
+                  "PROGRESS appcolor #5B5BD6",
+                  "PROGRESS appglyph X",
+              ],
+              str(progress))
+        check("CHAT build -> final OK allowed=4 + TEXT",
+              final == "OK backend=muse-ai allowed=4 denied=0 "
+                       "failed=0 text=done",
+              str(final))
+        check("CHAT build wrote the manifest + index",
+              (ws / "manifest.json").read_text() == manifest and
+              (ws / "index.tsx").read_text() == index)
+        check("CHAT build ran app build via the CLI",
+              cli_calls.exists() and
+              ("app build " + str(ws) + " --out " + bundle_path)
+              in cli_calls.read_text(),
+              cli_calls.read_text() if cli_calls.exists()
+              else "(none)")
+        check("CHAT build INSTALL reached appd",
+              wait_recorded(fake_appd, "INSTALL " + bundle_path))
+        c.send(f"CHAT END {chat_id}")
+        check("CHAT END ok (progress)",
+              c.readline() == f"OK chat ended {chat_id}")
+
+        # 15u4b. CLI build progress (P9d): the same scripted build
+        #      over `sevyn ai chat` — the CLI prints the PROGRESS
+        #      lines as they arrive, then the final line.
+        fake_api.set_scenario([
+            resp_tool_calls([("call_1", "write",
+                              {"path": manifest_path,
+                               "content": manifest})]),
+            resp_tool_calls([("call_2", "write",
+                              {"path": index_path,
+                               "content": index})]),
+            resp_tool_calls([("call_3", "exec",
+                              {"args": "app build " + str(ws) +
+                               " --out " + bundle_path})]),
+            resp_tool_calls([("call_4", "install",
+                              {"path": bundle_path})]),
+            resp_no_tools()])
+        if cli_calls.exists():
+            cli_calls.unlink()
+        cli_new = subprocess.run(
+            [str(sevyn_bin), "ai", "chat", "new"],
+            capture_output=True, text=True, env=cli_env, timeout=10)
+        check("sevyn ai chat new runs (cli progress)",
+              cli_new.returncode == 0 and "chat=chat-" in cli_new.stdout,
+              cli_new.stdout)
+        chat_id = cli_new.stdout.split("chat=")[1].split()[0]
+        cli_turn = subprocess.run(
+            [str(sevyn_bin), "ai", "chat", chat_id,
+             "build", "me", "a", "tic", "tac", "toe", "app"],
+            capture_output=True, text=True, env=cli_env, timeout=30)
+        turn_lines = cli_turn.stdout.splitlines()
+        check("sevyn ai chat build prints PROGRESS first",
+              turn_lines[:10] == [
+                  "PROGRESS writing tictactoe manifest.json",
+                  "PROGRESS writing tictactoe index.tsx",
+                  "PROGRESS building tictactoe",
+                  "PROGRESS built tictactoe",
+                  "PROGRESS installing tictactoe",
+                  "PROGRESS installed tictactoe",
+                  "PROGRESS appname Tic Tac Toe",
+                  "PROGRESS appversion 1.0.0",
+                  "PROGRESS appcolor #5B5BD6",
+                  "PROGRESS appglyph X",
+              ],
+              cli_turn.stdout)
+        check("sevyn ai chat build ends with the final TEXT",
+              len(turn_lines) == 11 and
+              turn_lines[10] == "backend=muse-ai allowed=4 denied=0 "
+                                "failed=0 text=done",
+              cli_turn.stdout)
+        check("sevyn ai chat build exits 0 (cli progress)",
+              cli_turn.returncode == 0, str(cli_turn.returncode))
+        cli_end = subprocess.run(
+            [str(sevyn_bin), "ai", "chat", "end", chat_id],
+            capture_output=True, text=True, env=cli_env, timeout=10)
+        check("sevyn ai chat end <id> runs (cli progress)",
+              cli_end.returncode == 0 and
+              f"chat ended {chat_id}" in cli_end.stdout,
+              cli_end.stdout)
+
+        # 15u5. Build failure (P9d): under the standard grant the
+        #      first WRITE is denied, and muse-ai reports the step
+        #      as failed with the RESULT's own detail — the screen
+        #      shows the failure instead of stalling on "writing".
+        #      No file is written, no build runs, no install.
+        check("god off (§15u5)", set_god(False))
+        check("RELOAD to the standard grant (progress fail)",
+              set_grant(HERE / "grant.json"))
+        c.send("SELECT muse-ai")
+        check("SELECT muse-ai ok (progress fail)",
+              c.readline() == "OK selected muse-ai")
+        fake_api.set_scenario([
+            resp_tool_calls([("call_1", "write",
+                              {"path": manifest_path,
+                               "content": manifest})]),
+            resp_no_tools()])
+        c.send("CHAT NEW")
+        chat_id = c.readline().split("chat=")[1].strip()
+        c.send(f"CHAT {chat_id} build me a tic tac toe app")
+        progress = []
+        final = None
+        for _ in range(32):
+            line = c.readline()
+            if line.startswith("PROGRESS "):
+                progress.append(line)
+            else:
+                final = line
+                break
+        check("denied WRITE -> writing then failed, nothing else",
+              progress == [
+                  "PROGRESS writing tictactoe manifest.json",
+                  "PROGRESS failed DENIED file.write",
+              ],
+              str(progress))
+        check("denied build -> final OK allowed=0 denied=1",
+              final == "OK backend=muse-ai allowed=0 denied=1 "
+                       "failed=0 text=done",
+              str(final))
+        c.send(f"CHAT END {chat_id}")
+        check("CHAT END ok (progress fail)",
+              c.readline() == f"OK chat ended {chat_id}")
+        check("RELOAD to the standard grant (after progress fail)",
+              set_grant(HERE / "grant.json"))
+        check("god off at the end of §15u5", set_god(False))
+
         # 15v. CLI + control serial: `sevyn ai chat ...` speaks the
         #      same verbs, and CHAT NEW on the control serial logs
         #      the console line the guest check greps.
