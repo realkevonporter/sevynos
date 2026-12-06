@@ -655,6 +655,28 @@ const Sevyn = {
   getStatus() {
     return Object.assign({}, Sevyn._status);
   },
+  // Status publish (P9a): the host's setStatus(key, value) — publish
+  // one statusd key, fire-and-forget. The mock mirrors the real
+  // host's contract: both args must be strings (anything else
+  // returns false), the value lands in the same store getStatus()
+  // returns (the real host's single statusSnapshot_), and the
+  // onStatus subscriber fires with {key, value} — the statusd
+  // broadcast back to this process — so the renderer's snapshot
+  // (subscribeStatus/getStatusSnapshot) updates and the shell's
+  // aiOpen flips. Without the broadcast the AI button's
+  // setStatus("ai.overlay", "open") would never reach the snapshot.
+  // Calls are recorded in _setStatusCalls so tests can assert the
+  // shell drives the host with the right args.
+  _setStatusCalls: [],
+  setStatus(key, value) {
+    if (typeof key !== "string" || typeof value !== "string") return false;
+    Sevyn._setStatusCalls.push([key, value]);
+    Sevyn._status[key] = value;
+    if (typeof handlers.status === "function") {
+      handlers.status({ key, value });
+    }
+    return true;
+  },
   appId: "shell",
   appName: "SevynOS",
   appColor: "#111827",
@@ -921,6 +943,7 @@ const Sevyn = {
   _logs: logs,
   _reset() {
     Sevyn._status = { battery: "87", wifi: "on", volume: "43" };
+    Sevyn._setStatusCalls.length = 0;
     Sevyn._execHandler = null;
     Sevyn._verifyCalls.length = 0;
     Sevyn._verifyHandler = null;
