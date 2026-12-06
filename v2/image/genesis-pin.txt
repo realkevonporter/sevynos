@@ -4,4 +4,4 @@
 # vendored copy: the builder fetches the tarball below, verifies the
 # sha256, and builds the compositor + test client from the fetched tree.
 # Format: <commit sha> <tarball sha256> (one line; comment lines start #).
-cd77aaaf0ef69a60853e1bfec9db6d72a01d3fec 250e87aad69c969a167ebcb7891f998df757fc1efb68de7e01cf0cd2ad9ddb40
+fdce84609a753c12ae813f4140dc801be324c560 9401825c40f09f4216fa517bfc5ea484e4db4b1cb28049b11514fce51323fbd9
