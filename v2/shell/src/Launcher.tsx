@@ -1,0 +1,575 @@
+// SevynOS v2 — P3 Launcher (Spotlight search + Launchpad grid).
+//
+// Two modes in one overlay, opened from the top-bar search icon or
+// Cmd+Space (Shell.tsx owns the open/closed state and the chord;
+// this component owns the query, the highlight, and the mode).
+//   - Spotlight: a centered panel at the top ~20% of the surface,
+//     600 wide, searching the whole system — apps, settings, files,
+//     actions — in that fixed group order. Enter activates the
+//     highlighted row (which starts at the top result); arrows move
+//     it; Esc or a click-away closes.
+//   - Grid: a full-screen overlay of app tiles (the Launchpad,
+//     and the tablet UI — the tablet auto-select waits on a
+//     form-factor signal that does not exist yet, so v1 ships both
+//     modes on desktop with Spotlight the default). Typing filters
+//     the grid by app name; tapping a tile launches it.
+//
+// Search: searchSync runs on every keystroke (synchronous — apps +
+// settings + actions, no I/O). The file walk is async and debounced
+// ~250 ms, with a generation guard so a stale reply for an older
+// query is discarded, never rendered. The shell has no setInterval —
+// the debounce is a self-rescheduling setTimeout (the same shape as
+// the shell's hourly time resync).
+
+import * as React from "react";
+import { View, Text, Pressable, Image, TextInput, ScrollView } from "./host";
+import { tokens } from "../../rn/renderer/tokens";
+import {
+  subscribeSurfaceSize,
+  getSurfaceSizeSnapshot,
+} from "../../rn/renderer/sevyn-renderer";
+import { resolveAccent, typeStyle, appIconSizeFor } from "./theme";
+import { iconPath } from "./Dock";
+import {
+  searchSync,
+  searchFiles,
+  type SearchResult,
+  type SearchGroups,
+} from "./launcher-search";
+import type { ShellApp } from "./apps";
+import type { ShellMode } from "./ControlCenter";
+
+export const LAUNCHER_WIDTH = 600;
+
+// The file walk debounce (ms). The shell has no setInterval, so this
+// is a plain setTimeout re-armed on every keystroke.
+const FILE_DEBOUNCE_MS = 250;
+// Spotlight results area: fixed height, scrolled — the caps (apps 5,
+// settings 4, files 8, actions 4) would otherwise run the panel off
+// the surface.
+const RESULTS_HEIGHT = 320;
+// Grid tiles mirror the Dock's resting tile (64, gap 8); the column
+// is wider than the tile so the name label fits under it.
+const GRID_TILE = 64;
+const GRID_GAP = 8;
+const GRID_COLUMN = 88;
+const GRID_SIDE_MARGIN = 48;
+
+export interface LauncherProps {
+  mode: ShellMode;
+  accent: string;
+  apps: ShellApp[];
+  onLaunch(appId: string): void;
+  onLaunchFile(path: string): void;
+  onAction(actionId: string): void;
+  onClose(): void;
+  initialMode: "spotlight" | "grid";
+}
+
+const EMPTY_GROUPS: SearchGroups = { apps: [], files: [], settings: [], actions: [] };
+
+// One tile's face (monogram + real icon), the Dock's tileFace
+// pattern: the app's flat colour under its staged icon PNG — a
+// missing file draws nothing, so the monogram shows. tileFace
+// itself lives in Dock.tsx (not exported); this mirrors it.
+function tileFace(app: ShellApp, ts: number): React.ReactElement {
+  const radius = appIconSizeFor(ts).iconRadius;
+  return (
+    <View
+      style={{
+        width: ts,
+        height: ts,
+        backgroundColor: app.color,
+        borderRadius: radius,
+        justifyContent: "center",
+        alignItems: "center",
+      }}
+    >
+      <Text
+        style={{
+          fontSize: Math.max(16, Math.round(ts * 0.44)),
+          fontWeight: "bold",
+          color: "#ffffff",
+          textAlign: "center",
+        }}
+      >
+        {app.glyph}
+      </Text>
+      <Image
+        source={iconPath(app.id)}
+        style={{
+          position: "absolute",
+          left: 0,
+          top: 0,
+          width: ts,
+          height: ts,
+        }}
+      />
+    </View>
+  );
+}
+
+export function Launcher(props: LauncherProps): React.ReactElement {
+  const { mode, accent, apps } = props;
+  const palette = tokens.color[mode];
+  // The highlighted row uses the accent FILL — never the accent
+  // NAME: the host painter only accepts #hex / rgb() / rgba()
+  // (theme.resolveAccent; the P2 Control Center volume-fill bug).
+  const accentFill = resolveAccent(accent, mode).fill;
+  const accentOnFill = resolveAccent(accent, mode).onFill;
+  const size = React.useSyncExternalStore(subscribeSurfaceSize, getSurfaceSizeSnapshot);
+
+  const [view, setView] = React.useState<"spotlight" | "grid">(props.initialMode);
+  const [query, setQuery] = React.useState("");
+  const [fileResults, setFileResults] = React.useState<SearchResult[]>([]);
+  const [highlight, setHighlight] = React.useState(0);
+  // The file-walk generation: only the latest query's reply may
+  // land. The timer is re-armed on every keystroke (debounce).
+  const generationRef = React.useRef(0);
+  const timerRef = React.useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const mountedRef = React.useRef(true);
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (timerRef.current !== undefined) clearTimeout(timerRef.current);
+    };
+  }, []);
+
+  // Synchronous search on every keystroke (apps + settings +
+  // actions); the file group comes from the debounced walk below.
+  const groups: SearchGroups = React.useMemo(() => {
+    if (query.trim() === "") return EMPTY_GROUPS;
+    const sync = searchSync(query, apps);
+    return { ...sync, files: fileResults };
+  }, [query, apps, fileResults]);
+  // Fixed group order: Apps, Settings, Files, Actions.
+  const flat: SearchResult[] = [
+    ...groups.apps,
+    ...groups.settings,
+    ...groups.files,
+    ...groups.actions,
+  ];
+  const flatRef = React.useRef(flat);
+  flatRef.current = flat;
+
+  // Debounced file walk: a stale reply (an older query's timer
+  // firing late, or its exec resolving after a newer query) is
+  // discarded by the generation check, never rendered.
+  React.useEffect(() => {
+    if (timerRef.current !== undefined) clearTimeout(timerRef.current);
+    if (query.trim() === "") {
+      setFileResults([]);
+      return;
+    }
+    const gen = ++generationRef.current;
+    timerRef.current = setTimeout(() => {
+      void searchFiles(query, (cmd) => Sevyn.execAsync(cmd))
+        .then((rows) => {
+          if (mountedRef.current && generationRef.current === gen) {
+            setFileResults(rows);
+          }
+        })
+        .catch(() => {
+          if (mountedRef.current && generationRef.current === gen) {
+            setFileResults([]);
+          }
+        });
+    }, FILE_DEBOUNCE_MS);
+    return () => {
+      if (timerRef.current !== undefined) clearTimeout(timerRef.current);
+    };
+  }, [query]);
+
+  // The highlight starts at the top result — reset whenever the
+  // query or the (async) file results change the list.
+  React.useEffect(() => {
+    setHighlight(0);
+  }, [query, fileResults]);
+
+  // The grid filters by app name (case-insensitive substring); an
+  // empty query shows every app.
+  const gridQuery = query.trim().toLowerCase();
+  const gridApps =
+    gridQuery === ""
+      ? apps
+      : apps.filter((a) => a.name.toLowerCase().includes(gridQuery));
+
+  function activate(r: SearchResult): void {
+    if (r.kind === "app") props.onLaunch(r.id);
+    else if (r.kind === "file") props.onLaunchFile(r.id);
+    else if (r.kind === "setting") props.onLaunch("settings");
+    else props.onAction(r.id);
+    props.onClose();
+  }
+
+  function activateHighlighted(): void {
+    const r = flatRef.current[highlight];
+    if (r) activate(r);
+  }
+
+  function moveHighlight(delta: number): void {
+    setHighlight((h) => {
+      const n = flatRef.current.length;
+      if (n === 0) return 0;
+      return Math.max(0, Math.min(n - 1, h + delta));
+    });
+  }
+
+  // The shared search field (both modes): the same TextInput, so
+  // focus survives the Spotlight ↔ Grid toggle. Arrows move the
+  // highlight (the P1 Terminal pattern), Enter activates the
+  // highlighted row, Esc closes.
+  const searchField = (
+    <View
+      style={{
+        flexDirection: "row",
+        height: 48,
+        borderRadius: 10,
+        backgroundColor: palette.sunken,
+        paddingLeft: 16,
+        paddingRight: 16,
+        alignItems: "center",
+      }}
+    >
+      <TextInput
+        testID="launcher-search-input"
+        value={query}
+        onChangeText={setQuery}
+        onSubmitEditing={activateHighlighted}
+        onArrowUp={() => moveHighlight(-1)}
+        onArrowDown={() => moveHighlight(1)}
+        onEscape={props.onClose}
+        placeholder="Search apps, files, and more…"
+        autoFocus
+        style={{
+          flex: 1,
+          height: 48,
+          fontSize: 17,
+          color: palette.textPrimary,
+        }}
+      />
+    </View>
+  );
+
+  // Segmented Spotlight ↔ Grid toggle (the Control Center's
+  // segmented shape: a sunken well, the active segment raised).
+  const modeToggle = (
+    <View
+      style={{
+        flexDirection: "row",
+        height: 32,
+        marginTop: 8,
+        borderRadius: 8,
+        backgroundColor: palette.sunken,
+        padding: 2,
+      }}
+    >
+      {(["spotlight", "grid"] as const).map((m) => {
+        const active = view === m;
+        return (
+          <Pressable
+            key={m}
+            testID={"launcher-toggle-" + m}
+            onPress={() => setView(m)}
+            style={{
+              flex: 1,
+              justifyContent: "center",
+              alignItems: "center",
+              borderRadius: tokens.radii.button,
+              backgroundColor: active ? palette.elevated : "transparent",
+            }}
+          >
+            <Text
+              style={{
+                ...typeStyle("body"),
+                color: active ? palette.textPrimary : palette.textSecondary,
+                fontWeight: active ? "bold" : "normal",
+              }}
+            >
+              {m === "spotlight" ? "Search" : "Grid"}
+            </Text>
+          </Pressable>
+        );
+      })}
+    </View>
+  );
+
+  function rowIcon(r: SearchResult): React.ReactElement {
+    if (r.kind === "app") {
+      const app = apps.find((a) => a.id === r.id);
+      if (app) return tileFace(app, 32);
+    }
+    // Non-app rows: a single-letter chip in the sunken well (no
+    // staged icon exists for settings/actions; files carry no icon
+    // beyond the folder/file kind in the result).
+    const letter = r.kind === "file" ? "F" : r.kind === "setting" ? "S" : "A";
+    return (
+      <View
+        style={{
+          width: 32,
+          height: 32,
+          borderRadius: 8,
+          backgroundColor: palette.sunken,
+          justifyContent: "center",
+          alignItems: "center",
+        }}
+      >
+        <Text
+          style={{
+            fontSize: 16,
+            fontWeight: "bold",
+            color: palette.textSecondary,
+            textAlign: "center",
+          }}
+        >
+          {letter}
+        </Text>
+      </View>
+    );
+  }
+
+  function resultGroup(
+    label: string,
+    rows: SearchResult[],
+    startIndex: number,
+  ): React.ReactElement | null {
+    if (rows.length === 0) return null;
+    return (
+      <View key={label}>
+        <View style={{ height: 28, justifyContent: "center" }}>
+          <Text
+            style={{
+              fontSize: 12,
+              fontWeight: "bold",
+              color: palette.textSecondary,
+            }}
+          >
+            {label}
+          </Text>
+        </View>
+        {rows.map((r, i) => {
+          const index = startIndex + i;
+          const active = index === highlight;
+          return (
+            <Pressable
+              key={r.kind + ":" + r.id}
+              testID={"launcher-result-" + r.kind + "-" + r.id}
+              onPress={() => activate(r)}
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                height: 44,
+                paddingLeft: 12,
+                paddingRight: 12,
+                borderRadius: 8,
+                backgroundColor: active ? accentFill : "transparent",
+              }}
+            >
+              {rowIcon(r)}
+              <View style={{ flex: 1, marginLeft: 12 }}>
+                <Text
+                  style={{
+                    ...typeStyle("body"),
+                    color: active ? accentOnFill : palette.textPrimary,
+                  }}
+                >
+                  {r.title}
+                </Text>
+                <Text
+                  style={{
+                    ...typeStyle("subhead"),
+                    color: active ? accentOnFill : palette.textSecondary,
+                  }}
+                >
+                  {r.subtitle}
+                </Text>
+              </View>
+            </Pressable>
+          );
+        })}
+      </View>
+    );
+  }
+
+  // Spotlight results: the four groups in fixed order. Empty query
+  // shows a hint (there are no recents to offer); a query with no
+  // matches says so.
+  const spotlightResults =
+    query.trim() === "" ? (
+      <Text
+        style={{
+          ...typeStyle("body"),
+          color: palette.textSecondary,
+          textAlign: "center",
+          marginTop: 16,
+        }}
+      >
+        Type to search apps, files, settings, and actions
+      </Text>
+    ) : flat.length === 0 ? (
+      <Text
+        style={{
+          ...typeStyle("body"),
+          color: palette.textSecondary,
+          textAlign: "center",
+          marginTop: 16,
+        }}
+      >
+        {"No results for “" + query.trim() + "”"}
+      </Text>
+    ) : (
+      <React.Fragment>
+        {resultGroup("Apps", groups.apps, 0)}
+        {resultGroup("Settings", groups.settings, groups.apps.length)}
+        {resultGroup("Files", groups.files, groups.apps.length + groups.settings.length)}
+        {resultGroup(
+          "Actions",
+          groups.actions,
+          groups.apps.length + groups.settings.length + groups.files.length,
+        )}
+      </React.Fragment>
+    );
+
+  // Grid rows: chunked manually (no flexWrap — the rows are
+  // deterministic, and the mock layout shares the shell's
+  // explicit-geometry style), each row centered.
+  const gridPerRow = Math.max(
+    1,
+    Math.floor((size.width - 2 * GRID_SIDE_MARGIN + GRID_GAP) / (GRID_COLUMN + GRID_GAP)),
+  );
+  const gridRows: ShellApp[][] = [];
+  for (let i = 0; i < gridApps.length; i += gridPerRow) {
+    gridRows.push(gridApps.slice(i, i + gridPerRow));
+  }
+
+  return (
+    <React.Fragment>
+      {/* Backdrop: click-away dismisses. The panel / grid content
+          is a sibling after this, so taps on it do not hit the
+          backdrop (plain Views emit no hit rect — only the panel's
+          no-op Pressable and the tiles/fields swallow taps). */}
+      <Pressable
+        testID="launcher-backdrop"
+        onPress={props.onClose}
+        style={{
+          position: "absolute",
+          left: 0,
+          top: 0,
+          width: size.width,
+          height: size.height,
+        }}
+      />
+      {view === "spotlight" ? (
+        <View
+          style={{
+            position: "absolute",
+            top: Math.round(size.height * 0.2),
+            left: (size.width - LAUNCHER_WIDTH) / 2,
+            width: LAUNCHER_WIDTH,
+            borderRadius: 12,
+            backgroundColor: tokens.topbar.glass.edge[mode],
+            padding: 1,
+          }}
+        >
+          {/* The inner container is a Pressable with a no-op
+              onPress (the Control Center pattern): a tap on the
+              panel's dead space is swallowed here instead of
+              falling through to the backdrop and dismissing it. */}
+          <Pressable
+            onPress={() => {}}
+            style={{
+              borderRadius: 11,
+              backgroundColor: palette.surface,
+              padding: 12,
+            }}
+          >
+            {searchField}
+            {modeToggle}
+            <ScrollView style={{ height: RESULTS_HEIGHT, marginTop: 8 }}>
+              {spotlightResults}
+            </ScrollView>
+          </Pressable>
+        </View>
+      ) : (
+        <View
+          testID="launcher-grid"
+          style={{
+            position: "absolute",
+            left: 0,
+            top: 0,
+            width: size.width,
+            height: size.height,
+            backgroundColor: palette.surface,
+          }}
+        >
+          {/* Explicit left/top (the Control Center pattern): the
+              e2e mock's layout only honours `left` for absolute
+              children — the real Yoga centres this the same way. */}
+          <View
+            style={{
+              position: "absolute",
+              top: 48,
+              left: (size.width - LAUNCHER_WIDTH) / 2,
+              width: LAUNCHER_WIDTH,
+            }}
+          >
+            {searchField}
+            {modeToggle}
+          </View>
+          {/* Rows start below the field + toggle (48 + 48 + 8 +
+              32 + 24 gap); each row is full-width with centred
+              tiles, so no row depends on the parent's alignment. */}
+          <View
+            style={{
+              position: "absolute",
+              top: 160,
+              left: 0,
+              width: size.width,
+            }}
+          >
+            {gridRows.map((row, ri) => (
+              <View
+                key={ri}
+                style={{
+                  flexDirection: "row",
+                  justifyContent: "center",
+                  marginTop: ri === 0 ? 0 : 24,
+                  width: size.width,
+                }}
+              >
+                {row.map((app, i) => (
+                  <Pressable
+                    key={app.id}
+                    testID={"launcher-grid-tile-" + app.id}
+                    onPress={() => {
+                      props.onLaunch(app.id);
+                      props.onClose();
+                    }}
+                    style={{
+                      width: GRID_COLUMN,
+                      marginLeft: i === 0 ? 0 : GRID_GAP,
+                      alignItems: "center",
+                    }}
+                  >
+                    {tileFace(app, GRID_TILE)}
+                    <Text
+                      style={{
+                        marginTop: 8,
+                        ...typeStyle("subhead"),
+                        color: palette.textPrimary,
+                        textAlign: "center",
+                      }}
+                    >
+                      {app.name}
+                    </Text>
+                  </Pressable>
+                ))}
+              </View>
+            ))}
+          </View>
+        </View>
+      )}
+    </React.Fragment>
+  );
+}
