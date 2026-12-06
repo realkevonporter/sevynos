@@ -199,6 +199,15 @@ declare global {
     getDisplayStatus(): string;
     setDisplayMode(mode: string, side: string): boolean;
     setDisplayOutput(output: string, w: number, h: number): boolean;
+    // Windows (P6, mini player): setWindowAlwaysOnTop(true) sets
+    // the C8 always-on-top flag on this window (stays above normal
+    // windows, below Top layer surfaces, without stealing focus);
+    // setWindowSize(w, h) sets this window's content size through
+    // the C5 window-resize op. Both act on this host's own window
+    // only, and return false when the shape is bad or the bridge
+    // op fails (no compositor is a false, never a throw).
+    setWindowAlwaysOnTop(alwaysOnTop: boolean): boolean;
+    setWindowSize(width: number, height: number): boolean;
     closeApp(): boolean;
     // Lock (P3, `sevyn-rn-host --lock` only): verify the entered
     // 6-digit code against the passcode record. Synchronous

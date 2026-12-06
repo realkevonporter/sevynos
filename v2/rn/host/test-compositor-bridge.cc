@@ -21,6 +21,10 @@
 //      by id / open inline / close) + menu-picked / menu-dismissed
 //      delivery to the menu event handler (foreign sessions and
 //      focus-changed are not forwarded).
+//   8. displays (HDMI P5): display-status / display-mode /
+//      display-output, including the fail-fast without a compositor.
+//   9. windows (P6, mini player): window-always-on-top /
+//      window-resize, including the fail-fast without a compositor.
 //
 // Build: g++ -O2 -std=c++17 -Wall -Wextra -I. -o /tmp/test-stage5
 //        compositor-bridge.cc runtime-control.cc common.cc
@@ -194,6 +198,24 @@ class FakeCompositor {
     std::lock_guard<std::mutex> lk(mutex_);
     return displayLines_;
   }
+  // Windows (P6): the always-on-top flag and the content size the
+  // fake is in, and the raw window lines received.
+  bool alwaysOnTop() {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return alwaysOnTop_;
+  }
+  int windowWidth() {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return windowW_;
+  }
+  int windowHeight() {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return windowH_;
+  }
+  std::vector<std::string> windowLines() {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return windowLines_;
+  }
 
  private:
   void closeConn() {
@@ -349,6 +371,33 @@ class FakeCompositor {
       displayOutputH_ = h;
       return ok;
     }
+    // Windows (P6, mini player): the flag is a JSON bool, not a
+    // string, so field() cannot read it — match the literal (the
+    // same shape the real compositor parses). A missing flag is
+    // "malformed request"; a zero size is too.
+    if (op == "window-always-on-top") {
+      windowLines_.push_back(line);
+      if (line.find("\"always_on_top\":true") == std::string::npos &&
+          line.find("\"always_on_top\":false") == std::string::npos) {
+        snprintf(buf, sizeof(buf), err.c_str(), "malformed request");
+        return buf;
+      }
+      alwaysOnTop_ =
+          line.find("\"always_on_top\":true") != std::string::npos;
+      return ok;
+    }
+    if (op == "window-resize") {
+      windowLines_.push_back(line);
+      int w = fieldInt(line, "w");
+      int h = fieldInt(line, "h");
+      if (w <= 0 || h <= 0) {
+        snprintf(buf, sizeof(buf), err.c_str(), "malformed request");
+        return buf;
+      }
+      windowW_ = w;
+      windowH_ = h;
+      return ok;
+    }
     snprintf(buf, sizeof(buf), err.c_str(), "unknown op");
     return buf;
   }
@@ -429,6 +478,12 @@ class FakeCompositor {
   int displayOutputW_ = 1920;
   int displayOutputH_ = 1080;
   std::vector<std::string> displayLines_;
+  // Windows (P6): the always-on-top flag, the content size, and
+  // the raw window lines received.
+  bool alwaysOnTop_ = false;
+  int windowW_ = 800;
+  int windowH_ = 500;
+  std::vector<std::string> windowLines_;
 };
 
 // --- one-shot control-socket client -----------------------------------
@@ -992,6 +1047,62 @@ int main() {
     check(!srv->displayMode("extend", "left", error) &&
               error == "compositor unavailable",
           "display-mode without a compositor fails fast", error);
+    srv->stop();
+  }
+
+  // 10. Window ops (P6, mini player): always-on-top + resize go
+  // out as v1 ops on this session, and a bad size is refused.
+  {
+    Fixture f;
+    auto srv = makeServer(f, session);
+    std::string error;
+    check(srv->windowAlwaysOnTop(true, error), "window-always-on-top on",
+          error);
+    check(f.fake.alwaysOnTop(), "fake flag is on");
+    check(srv->windowAlwaysOnTop(false, error), "window-always-on-top off",
+          error);
+    check(!f.fake.alwaysOnTop(), "fake flag is off");
+    check(srv->windowResize(420, 172, error), "window-resize to mini size",
+          error);
+    check(f.fake.windowWidth() == 420 && f.fake.windowHeight() == 172,
+          "fake window is the mini size");
+    check(!srv->windowResize(0, 172, error) && error == "malformed request",
+          "a zero width is refused", error);
+    error.clear();
+    check(!srv->windowResize(420, 0, error) && error == "malformed request",
+          "a zero height is refused", error);
+    error.clear();
+    // The fake records every window line, refused ones included:
+    // on, off, the good resize, then the two refused resizes.
+    std::vector<std::string> wlines = f.fake.windowLines();
+    check(wlines.size() == 5 &&
+              wlines[0].find("\"op\":\"window-always-on-top\"") !=
+                  std::string::npos &&
+              wlines[0].find("\"session\":\"runtime:424242\"") !=
+                  std::string::npos &&
+              wlines[0].find("\"always_on_top\":true") != std::string::npos &&
+              wlines[2].find("\"op\":\"window-resize\"") != std::string::npos &&
+              wlines[2].find("\"w\":420") != std::string::npos &&
+              wlines[2].find("\"h\":172") != std::string::npos,
+          "window lines are v1 ops with the session + flag + size");
+    srv->stop();
+  }
+
+  // 10b. No compositor: the window ops fail fast.
+  {
+    std::string dir = tmpDir();
+    std::string ctlSock = dir + "/runtime.sock";
+    auto srv = std::make_unique<RuntimeControlServer>(
+        "browser", ctlSock, session, dir + "/no-such-compositor.sock");
+    check(srv->start(), "control server starts without a compositor");
+    std::string error;
+    check(!srv->windowAlwaysOnTop(true, error) &&
+              error == "compositor unavailable",
+          "window-always-on-top without a compositor fails fast", error);
+    error.clear();
+    check(!srv->windowResize(420, 172, error) &&
+              error == "compositor unavailable",
+          "window-resize without a compositor fails fast", error);
     srv->stop();
   }
 

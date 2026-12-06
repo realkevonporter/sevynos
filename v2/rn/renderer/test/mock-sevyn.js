@@ -24,10 +24,12 @@ const handlers = {
 const presents = []; // {ops, bg} per Sevyn.present call
 const logs = [];
 
-// The 12 stock apps, as appd's LIST would return them (id|name|
-// version|color|glyph|...). The shell falls back to its built-in list
-// when listApps() is empty; the mock returns the full set so the
-// shell renders from the appd path. singleInstance follows
+// The 13 stock apps, as appd's LIST would return them (id|name|
+// version|color|glyph|...): the 12 stock apps + the P6 mini
+// player (a real appd app, filtered out of the dock by the shell).
+// The shell falls back to its built-in list when listApps() is
+// empty; the mock returns the full set so the shell renders from
+// the appd path. singleInstance follows
 // v2/shell/src/apps.ts (Kevon, 2026-11-10): Files, Terminal, Notes
 // and Browser are multi-instance; the rest single-instance.
 const MOCK_APPS = [
@@ -78,6 +80,17 @@ const MOCK_APPS = [
   {
     id: "music",
     name: "Music",
+    version: "1.0.0",
+    color: "#ec4899",
+    glyph: "M",
+    system: false,
+    protected: false,
+    singleInstance: true,
+    permissions: [],
+  },
+  {
+    id: "music-mini-player",
+    name: "Mini Player",
     version: "1.0.0",
     color: "#ec4899",
     glyph: "M",
@@ -699,6 +712,28 @@ const Sevyn = {
     Sevyn._overlayFullscreen = fullscreen;
     return true;
   },
+  // Window ops (P6): the mini-player host's setWindowAlwaysOnTop /
+  // setWindowSize — the mini player calls both on mount (the C8
+  // always-on-top flag + its compact size). The mock records the
+  // calls and stores the state, mirroring the host (which sends
+  // the bridge ops and returns false without a compositor). The
+  // calls are what the mount check asserts on.
+  _setWindowAlwaysOnTopCalls: [],
+  _windowAlwaysOnTop: false,
+  setWindowAlwaysOnTop(alwaysOnTop) {
+    Sevyn._setWindowAlwaysOnTopCalls.push(alwaysOnTop);
+    Sevyn._windowAlwaysOnTop = alwaysOnTop;
+    return true;
+  },
+  _setWindowSizeCalls: [],
+  _windowWidth: 800,
+  _windowHeight: 500,
+  setWindowSize(width, height) {
+    Sevyn._setWindowSizeCalls.push([width, height]);
+    Sevyn._windowWidth = width;
+    Sevyn._windowHeight = height;
+    return true;
+  },
   appId: "shell",
   appName: "SevynOS",
   appColor: "#111827",
@@ -970,6 +1005,11 @@ const Sevyn = {
     Sevyn._overlayVisible = false;
     Sevyn._setOverlayFullscreenCalls.length = 0;
     Sevyn._overlayFullscreen = false;
+    Sevyn._setWindowAlwaysOnTopCalls.length = 0;
+    Sevyn._windowAlwaysOnTop = false;
+    Sevyn._setWindowSizeCalls.length = 0;
+    Sevyn._windowWidth = 800;
+    Sevyn._windowHeight = 500;
     Sevyn._execHandler = null;
     Sevyn._verifyCalls.length = 0;
     Sevyn._verifyHandler = null;

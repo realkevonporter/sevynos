@@ -2425,6 +2425,45 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
            }
            return jsi::Value(true);
          });
+  // Windows (P6, mini player): setWindowAlwaysOnTop(true) sets
+  // the C8 always-on-top flag on this window (stays above normal
+  // windows, below Top layer surfaces, without stealing focus);
+  // setWindowSize(w, h) sets this window's content size through
+  // the C5 window-resize op. Both are addressed to this host's own
+  // bridge session (runtime:<pid>), so a window can only ever act
+  // on itself. Both return false when the shape is bad or the
+  // bridge op fails (no compositor — the Weston CI guests — is a
+  // false, never a throw; the caller renders at the default size
+  // instead).
+  hostFn("setWindowAlwaysOnTop", 1,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+                size_t count) {
+           if (count < 1 || !args[0].isBool() || !runtimeControl_)
+             return jsi::Value(false);
+           std::string error;
+           if (!runtimeControl_->windowAlwaysOnTop(args[0].getBool(), error)) {
+             logLine("WINDOW setWindowAlwaysOnTop failed: %s", error.c_str());
+             return jsi::Value(false);
+           }
+           return jsi::Value(true);
+         });
+  hostFn("setWindowSize", 2,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+                size_t count) {
+           if (count < 2 || !args[0].isNumber() || !args[1].isNumber() ||
+               !runtimeControl_)
+             return jsi::Value(false);
+           int w = (int)jsNumber(rt, args[0], 0);
+           int h = (int)jsNumber(rt, args[1], 0);
+           if (w <= 0 || h <= 0)
+             return jsi::Value(false);
+           std::string error;
+           if (!runtimeControl_->windowResize(w, h, error)) {
+             logLine("WINDOW setWindowSize failed: %s", error.c_str());
+             return jsi::Value(false);
+           }
+           return jsi::Value(true);
+         });
   hostFn("setStatus", 2,
          [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
                 size_t count) {

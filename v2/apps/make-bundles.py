@@ -186,6 +186,8 @@ def main():
                     help="camera app.hbc (defaults to the template)")
     ap.add_argument("--music-hbc", default=None,
                     help="music app.hbc (defaults to the template)")
+    ap.add_argument("--mini-player-hbc", default=None,
+                    help="music mini player app.hbc (defaults to the template)")
     ap.add_argument("--out", required=True, help="stock bundles dir")
     ap.add_argument("--trusted-keys-dir", required=True)
     ap.add_argument("--test-bundles-dir", default=None)
@@ -195,7 +197,8 @@ def main():
     crash_hbc = Path(args.crash_hbc).read_bytes()
     # M4 real apps ship their own bundles; M10's two comms apps
     # share one comms.hbc; Camera ships its own camera.hbc; Music ships
-    # its own music.hbc; anything without one falls back to the
+    # its own music.hbc; the P6 mini player ships its own
+    # mini-player.hbc; anything without one falls back to the
     # template (the other five stock apps).
     hbc_for = {
         "terminal": (Path(args.terminal_hbc).read_bytes()
@@ -216,6 +219,8 @@ def main():
                    if args.camera_hbc else hbc),
         "music": (Path(args.music_hbc).read_bytes()
                   if args.music_hbc else hbc),
+        "music-mini-player": (Path(args.mini_player_hbc).read_bytes()
+                              if args.mini_player_hbc else hbc),
     }
     out_dir = Path(args.out)
     trusted_dir = Path(args.trusted_keys_dir)

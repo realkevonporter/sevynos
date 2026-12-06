@@ -138,6 +138,22 @@ class CompositorBridge {
   bool displayOutput(const std::string& output, int w, int h,
                      std::string& error);
 
+  // Windows (P6, Genesis `window_ops.rs` + `always_on_top.rs`):
+  // the programmatic window ops, addressed by session (the first
+  // registry record for it — this host's own window, when the
+  // caller passes its own session). The reply carries the window's
+  // resulting state, so the caller needs no second roundtrip. Same
+  // true/false + `error` contract as the other ops ("compositor
+  // unavailable" / "compositor timeout" / the compositor's own
+  // error: "malformed request", "unknown window", "window
+  // maximized", "adopted surface"). windowResize sets the content
+  // size (w / h); a maximized / fullscreen window is refused
+  // (restore first).
+  bool windowAlwaysOnTop(const std::string& session, bool alwaysOnTop,
+                         std::string& error);
+  bool windowResize(const std::string& session, int w, int h,
+                    std::string& error);
+
   // Close the connection and stop the reader thread. Idempotent.
   void stop();
 

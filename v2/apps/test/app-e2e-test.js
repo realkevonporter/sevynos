@@ -1,7 +1,7 @@
 "use strict";
 // End-to-end Node test for the built app bundles (dist/app.js,
 // dist/terminal.js, dist/settings.js, dist/files.js, dist/browser.js,
-// dist/comms.js, dist/camera.js, dist/music.js) and the crash bundle
+// dist/comms.js, dist/camera.js, dist/music.js, dist/mini-player.js)
 // (dist/crash.js). Loads the app bundle with the mock Sevyn host as
 // several apps — files (status.read granted, the fallback screen)
 // and notes/calculator/calendar/store (the M9 real screens) — and
@@ -43,6 +43,15 @@
 // check (restored after), and the files-list fallback answers
 // through a canned `sevyn files` handler. The async music checks
 // unmount at the end so the interval cannot keep the process alive.
+// The Music mini player (P6, dist/mini-player.js) loads as its own
+// app id with no permissions: it polls the same fake audiod for its
+// now-playing state (the sharing proof is that a track the fake
+// plays shows here, and a play/pause/next/volume here drives the
+// fake), asks the host for always-on-top + its compact size on
+// mount, and re-opens Music on a title tap. Its 1 s poll is unref'd
+// and stops itself when the app id changes (the Files precedent —
+// unmount alone does not flush the effect cleanup in this harness),
+// so no check needs a Stop first.
 //
 // Run: node test/app-e2e-test.js   (from v2/apps, after npm run build)
 const assert = require("node:assert/strict");
@@ -84,6 +93,10 @@ const cameraBundle = fs.readFileSync(
 );
 const musicBundle = fs.readFileSync(
   path.join(__dirname, "..", "dist", "music.js"),
+  "utf8",
+);
+const miniPlayerBundle = fs.readFileSync(
+  path.join(__dirname, "..", "dist", "mini-player.js"),
   "utf8",
 );
 const crashBundle = fs.readFileSync(
@@ -3194,11 +3207,12 @@ function loadMusicAs(handler, permissions) {
 }
 
 // The Music transport is icon-only (mockup): the staged symbol
-// assets the transport taps use. The checks run in dark mode
-// (musicFilesHandler stages no mode, so readThemeMode defaults
-// to dark), so Previous / Next render the white symbols/ glyphs;
-// glyph() is mode-aware and returns symbols-dark/ only in light
-// mode. Play / Pause are white (violet button) in both modes.
+// assets the transport taps use. The transport glyphs are
+// mode-aware (the symbolDarkPath pattern): under musicFilesHandler
+// the mode read finds no `mode` setting, so the mode is the dark
+// default and every transport glyph renders the white variant —
+// Previous / Next on the bar, Play / Pause on the violet button
+// alike. (The dark variants apply only in light mode.)
 const MUSIC_ICON_DIR = "/usr/share/sevyn/shell/icons";
 const MUSIC_PREV = MUSIC_ICON_DIR + "/symbols/previous.png";
 const MUSIC_NEXT = MUSIC_ICON_DIR + "/symbols/next.png";
@@ -4430,6 +4444,220 @@ async function waitForMusicScan() {
       tapText("Stop", 15);
       await flush();
       await flush();
+      renderer.unmount();
+      Sevyn._reset();
+    },
+  );
+
+  // --- Music mini player (P6) -----------------------------------------
+  // The mini player is its own app id with no permissions: it
+  // polls the same fake audiod the full window drives, so the
+  // sharing proof is that a track the fake plays shows here, and
+  // a play / pause / next / volume here drives the fake. The
+  // toggle check drives the full window's button instead.
+  function loadMiniPlayerAs() {
+    return loadAs(
+      {
+        id: "music-mini-player",
+        name: "Mini Player",
+        color: "#ec4899",
+        glyph: "M",
+        permissions: [],
+      },
+      miniPlayerBundle,
+      musicFilesHandler(),
+    );
+  }
+
+  await checkAsync(
+    "mini player: compact size + always-on-top on mount, and the playing track shows from STATUS",
+    async () => {
+      loadMiniPlayerAs();
+      await waitForMusicScan();
+      // The mount effect asked the host for the C8 flag + the
+      // compact size (420x172 of content — the fixed rows added
+      // up, nothing squished to fit).
+      assert.deepEqual(
+        Sevyn._setWindowAlwaysOnTopCalls,
+        [true],
+        "always-on-top requested on mount",
+      );
+      assert.deepEqual(
+        Sevyn._setWindowSizeCalls,
+        [[420, 172]],
+        "compact size requested on mount",
+      );
+      // Nothing playing yet: the idle state, not a blank window.
+      let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+      assert.ok(texts.includes("Nothing playing"), "idle title shown");
+      assert.ok(texts.includes("Tap to open Music"), "way back hinted");
+      assert.ok(texts.includes("Volume 100%"), "volume shown");
+      // The full window (or any client) starts a track: the fake's
+      // state flips, and the 1 s poll picks it up — the mini player
+      // never polls the full window, only audiod STATUS.
+      Sevyn._audio.playing = true;
+      Sevyn._audio.paused = false;
+      Sevyn._audio.positionSec = 5;
+      Sevyn._audio.durationSec = 21.5;
+      Sevyn._audio.track = {
+        path: "/data/01-sunrise-acoustic.wav",
+        format: "wav",
+        durationSec: 21.5,
+      };
+      await new Promise((r) => setTimeout(r, 1200));
+      await flush();
+      await flush();
+      texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+      assert.ok(texts.includes("01-sunrise-acoustic"), "track title shown");
+      assert.ok(
+        texts.some((t) => t.includes("0:05 / 0:21")),
+        "poll picked up the daemon position, texts=" + JSON.stringify(texts),
+      );
+      assert.ok(
+        texts.some((t) => t.includes("Playing")),
+        "playing state shown, texts=" + JSON.stringify(texts),
+      );
+      assert.ok(
+        Sevyn._audio.calls.includes("STATUS"),
+        "STATUS polled, calls=" + JSON.stringify(Sevyn._audio.calls),
+      );
+      renderer.unmount();
+      Sevyn._reset();
+    },
+  );
+
+  await checkAsync(
+    "mini player: play/pause, next/prev wrap, volume drive the same audiod",
+    async () => {
+      loadMiniPlayerAs();
+      await waitForMusicScan();
+      tapImage(MUSIC_PLAY);
+      await flush();
+      await flush();
+      let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+      assert.ok(
+        texts.some((t) => t.includes("Playing")),
+        "play starts the first track, texts=" + JSON.stringify(texts),
+      );
+      assert.ok(
+        Sevyn._logs.includes("MINIPLAYER play /data/01-sunrise-acoustic.wav"),
+        "play marker logged, logs=" + JSON.stringify(Sevyn._logs),
+      );
+      assert.ok(Sevyn._audio.playing, "fake audiod is playing");
+      tapImage(MUSIC_PAUSE);
+      await flush();
+      await flush();
+      texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+      assert.ok(
+        texts.some((t) => t.includes("Paused")),
+        "paused state shown, texts=" + JSON.stringify(texts),
+      );
+      assert.ok(Sevyn._audio.paused, "fake audiod is paused");
+      tapImage(MUSIC_PLAY);
+      await flush();
+      await flush();
+      texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+      assert.ok(
+        texts.some((t) => t.includes("Playing")),
+        "resume plays again, texts=" + JSON.stringify(texts),
+      );
+      tapImage(MUSIC_NEXT);
+      await flush();
+      await flush();
+      assert.ok(
+        Sevyn._logs.includes("MINIPLAYER play /data/song.mp3"),
+        "next plays song.mp3, logs=" + JSON.stringify(Sevyn._logs),
+      );
+      tapImage(MUSIC_PREV);
+      await flush();
+      await flush();
+      assert.ok(
+        Sevyn._logs.includes("MINIPLAYER play /data/01-sunrise-acoustic.wav"),
+        "previous returns to track 01",
+      );
+      // Wrap: Next from the last track plays the first.
+      tapImage(MUSIC_NEXT);
+      await flush();
+      await flush();
+      tapImage(MUSIC_NEXT);
+      await flush();
+      await flush();
+      const playLogs = Sevyn._logs.filter((l) =>
+        l.startsWith("MINIPLAYER play /data/01-sunrise-acoustic.wav"),
+      );
+      assert.ok(playLogs.length >= 2, "next wraps to track 01");
+      tapText("Vol −", 15);
+      await flush();
+      await flush();
+      texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+      assert.ok(texts.includes("Volume 90%"), "volume down to 90%");
+      assert.ok(Sevyn._audio.volume === 90, "fake volume is 90");
+      tapText("Vol +", 15);
+      await flush();
+      await flush();
+      texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+      assert.ok(texts.includes("Volume 100%"), "volume back to 100%");
+      renderer.unmount();
+      Sevyn._reset();
+    },
+  );
+
+  await checkAsync(
+    "mini player: tapping the title re-opens Music and closes the window",
+    async () => {
+      loadMiniPlayerAs();
+      await waitForMusicScan();
+      tapImage(MUSIC_PLAY);
+      await flush();
+      await flush();
+      let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+      assert.ok(texts.includes("01-sunrise-acoustic"), "track title shown");
+      tapText("01-sunrise-acoustic", 15);
+      assert.ok(
+        Sevyn._logs.includes("LAUNCH music"),
+        "full window re-opened, logs=" + JSON.stringify(Sevyn._logs),
+      );
+      assert.ok(
+        Sevyn._logs.includes("CLOSEAPP"),
+        "mini player closed itself, logs=" + JSON.stringify(Sevyn._logs),
+      );
+      renderer.unmount();
+      Sevyn._reset();
+    },
+  );
+
+  await checkAsync(
+    "music: Mini player toggle launches the window and closes it",
+    async () => {
+      loadMusicAs(musicFilesHandler());
+      await waitForMusicScan();
+      tapText("Songs", 15);
+      let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+      assert.ok(texts.includes("Mini player"), "toggle shown in the now-playing bar");
+      tapText("Mini player", 15);
+      assert.ok(
+        Sevyn._logs.includes("LAUNCH music-mini-player"),
+        "toggle launches the mini player, logs=" + JSON.stringify(Sevyn._logs),
+      );
+      assert.ok(Sevyn._logs.includes("MUSIC mini player open"), "open marker logged");
+      // The shell publishes the window's state on the
+      // `music.miniplayer` key when appd reports it running; the
+      // toggle flips to the close label on the broadcast.
+      Sevyn.setStatus("music.miniplayer", "open");
+      texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+      assert.ok(
+        texts.includes("Hide mini player"),
+        "toggle flips while the window is open, texts=" + JSON.stringify(texts),
+      );
+      tapText("Hide mini player", 15);
+      assert.ok(
+        Sevyn._logs.some((l) => l === "EXEC sevyn app close music-mini-player"),
+        "toggle closes the mini player, logs=" + JSON.stringify(Sevyn._logs),
+      );
+      assert.ok(Sevyn._logs.includes("MUSIC mini player close"), "close marker logged");
+      Sevyn.setStatus("music.miniplayer", "closed");
+      texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+      assert.ok(texts.includes("Mini player"), "toggle flips back once the window stops");
       renderer.unmount();
       Sevyn._reset();
     },

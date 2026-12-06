@@ -2844,6 +2844,37 @@ check("status push re-renders the tray", () => {
     },
   );
 
+  await checkAsync(
+    "mini player: LAUNCHED/STOPPED publishes music.miniplayer, and the window gets no dock tile or dot",
+    async () => {
+      // The 13-tile check above already proves the filter (the
+      // mock's list carries the mini player, the dock still shows
+      // 13 tiles). Here the state key: the shell publishes it for
+      // the Music app's toggle when appd reports the window.
+      Sevyn._setStatusCalls.length = 0;
+      Sevyn._handlers.appEvent("EVENT LAUNCHED music-mini-player");
+      // The publish is a passive effect: give it a macrotask to
+      // fire, like the app-e2e mount effects.
+      await new Promise((r) => setTimeout(r, 100));
+      await flush();
+      assert.ok(
+        Sevyn._setStatusCalls.some(([k, v]) => k === "music.miniplayer" && v === "open"),
+        "open published, calls=" + JSON.stringify(Sevyn._setStatusCalls),
+      );
+      const after = lastPresent();
+      assert.equal(runningDots(after.ops).length, 0, "no dot for the mini player");
+      Sevyn._handlers.appEvent("EVENT STOPPED music-mini-player signal 15");
+      await new Promise((r) => setTimeout(r, 100));
+      await flush();
+      assert.ok(
+        Sevyn._setStatusCalls.some(
+          ([k, v]) => k === "music.miniplayer" && v === "closed",
+        ),
+        "closed published, calls=" + JSON.stringify(Sevyn._setStatusCalls),
+      );
+    },
+  );
+
   console.log(`\n${passed} shell e2e checks passed`);
 })().catch((e) => {
   console.error(e);

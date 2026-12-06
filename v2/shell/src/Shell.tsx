@@ -23,7 +23,7 @@ import { View, Text, Pressable } from "./host";
 import { Dock } from "./Dock";
 import { Onboarding } from "./Onboarding";
 import { AiButton } from "./AiButton";
-import { APPS, type ShellApp } from "./apps";
+import { APPS, MINI_PLAYER_APP_ID, type ShellApp } from "./apps";
 import {
   applyOrder,
   DOCK_ORDER_PATH,
@@ -335,13 +335,40 @@ export function Shell(): React.ReactElement {
           singleInstance: a.singleInstance !== false,
         }))
       : APPS;
+  // Mini player (P6): the `music-mini-player` window is a real
+  // appd app, but it is NOT a dock app — it is Music's floating
+  // companion window, launched from Music's now-playing bar. This
+  // filter is the one place that knows: everything the shell
+  // surfaces below (dock, Launcher, desktop icons, Force Quit,
+  // top-bar app name) reads `apps`, never `baseApps`, so the mini
+  // player never gets a tile, a search hit, or a running dot. Its
+  // window title ("Mini Player", from appd) is what the top bar
+  // falls back to while it is focused.
+  const dockApps = baseApps.filter((a) => a.id !== MINI_PLAYER_APP_ID);
   // Dock order (gap unit 17, audit #20): the persisted order, read
   // from the file on every render — the file is the source of truth,
   // so a reorder survives a relaunch; unknown ids append in default
   // order, stale ids drop. Same read-on-render pattern as the
   // wallpaper settings and the desktop re-list.
-  const apps: ShellApp[] = applyOrder(baseApps, readOrder(DOCK_ORDER_PATH), (a) => a.id);
+  const apps: ShellApp[] = applyOrder(dockApps, readOrder(DOCK_ORDER_PATH), (a) => a.id);
   const running = new Set(snap.running);
+
+  // Mini player (P6): publish the mini-player window's state for
+  // the Music app's toggle — "open" while the window is running,
+  // "closed" once it stops. The Music app reads it through the
+  // status snapshot (apps have no appd subscription); the
+  // last-published ref keeps a re-render from re-broadcasting the
+  // same value. The key flips when the window stops for any reason
+  // — frame X, expand-to-full, crash — so the toggle never goes
+  // stale.
+  const miniPlayerOpen = running.has(MINI_PLAYER_APP_ID);
+  const miniPlayerPublished = React.useRef<string | null>(null);
+  React.useEffect(() => {
+    const next = miniPlayerOpen ? "open" : "closed";
+    if (miniPlayerPublished.current === next) return;
+    miniPlayerPublished.current = next;
+    Sevyn.setStatus("music.miniplayer", next);
+  }, [miniPlayerOpen]);
 
   const onLaunch = (appId: string) => {
     const app = apps.find((a) => a.id === appId);

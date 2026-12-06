@@ -143,6 +143,17 @@ class RuntimeControlServer {
   bool displayOutput(const std::string& output, int w, int h,
                      std::string& error);
 
+  // Windows (P6, Genesis `window_ops.rs` + `always_on_top.rs`):
+  // the bridge window ops, addressed to this host's own session.
+  // windowAlwaysOnTop sets / clears the C8 always-on-top flag
+  // (the window stays above normal windows, below Top layer
+  // surfaces, without stealing focus); windowResize sets this
+  // window's content size. Same true/false + `error` contract as
+  // the display ops, serialised through bridgeMutex_ the same way.
+  // The mini player uses both on mount (AOT + its compact size).
+  bool windowAlwaysOnTop(bool alwaysOnTop, std::string& error);
+  bool windowResize(int w, int h, std::string& error);
+
   // The current adopted state as one status line ("embedded: yes
   // <x>,<y>,<w>x<h>" / "embedded: no"). Thread-safe.
   std::string embeddedStatus();
