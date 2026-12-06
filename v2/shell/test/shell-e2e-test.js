@@ -172,6 +172,88 @@ Sevyn._execHandler = (cmd) => {
   return "0\n";
 };
 
+// AI overlay (P9a): the sidebar lives in the overlay process, not
+// the shell — the shell bundle never renders it, so the sidebar
+// checks below drive the overlay bundle (dist/ai-overlay.js) in
+// its own vm context with its own Sevyn mock, the way the real
+// host runs it as a second process. The two mocks share the exec
+// handler (the AI chat answers are canned there) but have separate
+// presents, logs, and handlers; status is copied across by the
+// test (the real statusd broadcasts to both processes). The
+// overlay's async turns resolve through the same flush() timers
+// — a timer in this context drains the other context's
+// microtasks too. A fresh mock instance: require caches, so a
+// second require would return the shell's mock; the mock source
+// is evaluated in the new context instead (it has no requires,
+// only module.exports).
+const overlayMockSrc = fs.readFileSync(
+  path.join(__dirname, "..", "..", "rn", "renderer", "test", "mock-sevyn.js"),
+  "utf8",
+);
+const overlayBundleSrc = fs.readFileSync(
+  path.join(__dirname, "..", "dist", "ai-overlay.js"),
+  "utf8",
+);
+const overlaySandbox = {
+  module: { exports: {} },
+  console,
+  queueMicrotask: global.queueMicrotask,
+  setTimeout,
+  clearTimeout,
+  setInterval,
+  clearInterval,
+};
+vm.createContext(overlaySandbox);
+vm.runInContext(overlayMockSrc, overlaySandbox, { filename: "mock-sevyn.js" });
+const overlaySevyn = overlaySandbox.module.exports;
+// The overlay bundle reads the global Sevyn (its own mock).
+overlaySandbox.Sevyn = overlaySevyn;
+// The AI chat answers are canned in the shell's exec handler;
+// share it so the overlay's turns get the same answers. (The
+// handler only returns canned strings for the AI commands; the
+// EXEC log lands in the overlay mock's own _logs, which the AI
+// checks below assert on.)
+overlaySevyn._execHandler = Sevyn._execHandler;
+// The overlay's presents / logs / handlers (its own mock).
+const lastOverlayPresent = () =>
+  overlaySevyn._presents[overlaySevyn._presents.length - 1];
+const overlayTexts = (ops) => ops.filter((o) => o.type === "text").map((o) => o.text);
+// Copy a status key to the overlay and fire its broadcast, the
+// way statusd would. (The shell's setStatus only reaches the
+// shell's own subscribers; the overlay is a second process.)
+const setOverlayStatus = (key, value) => {
+  overlaySevyn._status[key] = value;
+  overlaySevyn._handlers.status({ key, value });
+};
+// Mirror a status key back to the shell (the overlay's Close SETs
+// ai.overlay=closed in its own process; the shell's button only
+// comes back when the shell's snapshot sees it).
+const setShellStatus = (key, value) => {
+  Sevyn._status[key] = value;
+  Sevyn._handlers.status({ key, value });
+};
+// Overlay pointer / key drivers (the sidebar's input is autoFocus
+// there, so key events go to the overlay's handler, not the shell's).
+const tapOverlay = (rect) => {
+  overlaySevyn._handlers.pointer({
+    type: "button",
+    x: rect.x + 2,
+    y: rect.y + 2,
+    button: 1,
+    pressed: true,
+    nodeId: rect.nodeId,
+  });
+};
+const typeOverlay = (text) => {
+  for (const ch of text) {
+    const [code, shift] = KEY_FOR[ch];
+    overlaySevyn._handlers.key({ key: code, pressed: true, shift });
+  }
+};
+const pressEnterOverlay = () => {
+  overlaySevyn._handlers.key({ key: 28, pressed: true });
+};
+
 const bundle = fs.readFileSync(path.join(__dirname, "..", "dist", "shell.js"), "utf8");
 
 let passed = 0;
@@ -665,6 +747,10 @@ const stopApp = async (id) => {
 };
 
 vm.runInThisContext(bundle, { filename: "shell.js" });
+// Load the overlay bundle in its own context (its own process on
+// the real host). AiOverlay mounts closed and renders null until
+// the shell's AI button sets ai.overlay=open (mirrored below).
+vm.runInContext(overlayBundleSrc, overlaySandbox, { filename: "ai-overlay.js" });
 
 check("shell mounts and presents the full frame", () => {
   assert.ok(Sevyn._presents.length >= 1, "at least one present");
@@ -2016,8 +2102,14 @@ check("status push re-renders the tray", () => {
   await checkAsync("tap the AI button opens the sidebar", () => {
     const last = lastPresent();
     tap(aiButtonRect(last.ops));
-    const after = lastPresent();
-    const texts = after.ops.filter((o) => o.type === "text").map((o) => o.text);
+    // The button SETs ai.overlay=open in the shell's process; the
+    // overlay is a second process, so statusd's broadcast has to
+    // reach it too — the test mirrors the key (see the overlay
+    // setup above). The sidebar paints in the overlay's present;
+    // the button hides in the shell's.
+    setOverlayStatus("ai.overlay", "open");
+    const after = lastOverlayPresent();
+    const texts = overlayTexts(after.ops);
     assert.ok(
       texts.some((t) => t.includes("Ask the AI to do something")),
       "sidebar empty state shown",
@@ -2026,26 +2118,32 @@ check("status push re-renders the tray", () => {
     assert.ok(texts.includes("Close"), "close shown");
     assert.ok(texts.includes("Standard"), "standard mode mark shown");
     assert.ok(sidebarRect(after.ops, 360), "360px sidebar panel present");
-    assert.ok(!aiButtonRect(after.ops), "button hidden while sidebar open");
+    assert.ok(!aiButtonRect(lastPresent().ops), "button hidden while sidebar open");
   });
 
   await checkAsync(
     "god mode push shows the crown in the tray and GOD in the sidebar header",
     () => {
+      // god_mode is read by both processes (the tray in the shell,
+      // the sidebar header in the overlay), so the push reaches both.
       Sevyn._status["ai.god_mode"] = "on";
       Sevyn._handlers.status({ key: "ai.god_mode", value: "on" });
-      const after = lastPresent();
+      setOverlayStatus("ai.god_mode", "on");
+      const after = lastOverlayPresent();
       // #297: the tray GOD pill is a drawn crown (symbols/god.png), not
       // text — the sidebar header still shows the GOD text mark.
       const gods = after.ops.filter((o) => o.type === "text" && o.text === "GOD");
       assert.equal(gods.length, 1, "GOD text in sidebar header, got " + gods.length);
-      const images = after.ops.filter((o) => o.type === "image").map((o) => o.asset);
+      const images = lastPresent()
+        .ops.filter((o) => o.type === "image")
+        .map((o) => o.asset);
       assert.ok(
         images.some((a) => a.endsWith("symbols/god.png")),
         "crown icon in tray, images=" + JSON.stringify(images),
       );
       Sevyn._status["ai.god_mode"] = "off";
       Sevyn._handlers.status({ key: "ai.god_mode", value: "off" });
+      setOverlayStatus("ai.god_mode", "off");
     },
   );
 
@@ -2056,22 +2154,23 @@ check("status push re-renders the tray", () => {
   await checkAsync(
     "first send opens a conversation and shows prose + receipt",
     async () => {
-      // The input is autoFocus, so key events go straight to it.
-      type("list the installed apps");
-      pressEnter();
+      // The input is autoFocus in the overlay, so key events go to
+      // the overlay's handler; the chat runs (and logs) there too.
+      typeOverlay("list the installed apps");
+      pressEnterOverlay();
       await flush();
       assert.ok(
-        Sevyn._logs.some((l) => l === "EXEC sevyn ai chat new"),
-        "chat new run, logs=" + JSON.stringify(Sevyn._logs),
+        overlaySevyn._logs.some((l) => l === "EXEC sevyn ai chat new"),
+        "chat new run, logs=" + JSON.stringify(overlaySevyn._logs),
       );
       assert.ok(
-        Sevyn._logs.some(
+        overlaySevyn._logs.some(
           (l) => l === "EXEC sevyn ai chat chat-1 list the installed apps",
         ),
-        "chat turn run, logs=" + JSON.stringify(Sevyn._logs),
+        "chat turn run, logs=" + JSON.stringify(overlaySevyn._logs),
       );
-      const after = lastPresent();
-      const texts = after.ops.filter((o) => o.type === "text").map((o) => o.text);
+      const after = lastOverlayPresent();
+      const texts = overlayTexts(after.ops);
       assert.ok(
         texts.some((t) => t.includes("list the installed apps")),
         "user bubble shown",
@@ -2086,7 +2185,9 @@ check("status push re-renders the tray", () => {
         "receipt shown, texts=" + JSON.stringify(texts),
       );
       assert.ok(
-        Sevyn._logs.some((l) => l === "AI-SIDEBAR chat allowed=1 denied=0 failed=0"),
+        overlaySevyn._logs.some(
+          (l) => l === "AI-SIDEBAR chat allowed=1 denied=0 failed=0",
+        ),
         "sidebar marker logged",
       );
     },
@@ -2095,21 +2196,21 @@ check("status push re-renders the tray", () => {
   await checkAsync(
     "second send reuses the conversation and answers from memory",
     async () => {
-      type("which ones can play music");
-      pressEnter();
+      typeOverlay("which ones can play music");
+      pressEnterOverlay();
       await flush();
       assert.ok(
-        Sevyn._logs.filter((l) => l === "EXEC sevyn ai chat new").length === 1,
-        "no second CHAT NEW, logs=" + JSON.stringify(Sevyn._logs),
+        overlaySevyn._logs.filter((l) => l === "EXEC sevyn ai chat new").length === 1,
+        "no second CHAT NEW, logs=" + JSON.stringify(overlaySevyn._logs),
       );
       assert.ok(
-        Sevyn._logs.some(
+        overlaySevyn._logs.some(
           (l) => l === "EXEC sevyn ai chat chat-1 which ones can play music",
         ),
-        "second turn run, logs=" + JSON.stringify(Sevyn._logs),
+        "second turn run, logs=" + JSON.stringify(overlaySevyn._logs),
       );
-      const after = lastPresent();
-      const texts = after.ops.filter((o) => o.type === "text").map((o) => o.text);
+      const after = lastOverlayPresent();
+      const texts = overlayTexts(after.ops);
       assert.ok(
         texts.some((t) => t.includes("Just Music")),
         "memory-aware prose shown, texts=" + JSON.stringify(texts),
@@ -2119,39 +2220,45 @@ check("status push re-renders the tray", () => {
         "no receipt when no actions ran",
       );
       assert.ok(
-        Sevyn._logs.some((l) => l === "AI-SIDEBAR chat allowed=0 denied=0 failed=0"),
+        overlaySevyn._logs.some(
+          (l) => l === "AI-SIDEBAR chat allowed=0 denied=0 failed=0",
+        ),
         "sidebar marker logged for the second turn",
       );
     },
   );
 
   await checkAsync("full-screen toggle grows the sidebar to the surface width", () => {
-    const last = lastPresent();
-    tap(pressableAtText(last.ops, "Full screen"));
-    const after = lastPresent();
-    const texts = after.ops.filter((o) => o.type === "text").map((o) => o.text);
+    const last = lastOverlayPresent();
+    tapOverlay(pressableAtText(last.ops, "Full screen"));
+    const after = lastOverlayPresent();
+    const texts = overlayTexts(after.ops);
     assert.ok(texts.includes("Exit full screen"), "toggle flips");
     assert.ok(sidebarRect(after.ops, 1024), "sidebar spans the 1024px surface");
     assert.ok(!sidebarRect(after.ops, 360), "no 360px panel while full-screen");
   });
 
   await checkAsync("close ends the conversation and returns to button-only", async () => {
-    const last = lastPresent();
-    tap(pressableAtText(last.ops, "Close"));
-    // The CHAT END is fire-and-forget (the shell unmounts on close),
+    const last = lastOverlayPresent();
+    tapOverlay(pressableAtText(last.ops, "Close"));
+    // Close SETs ai.overlay=closed in the overlay's process; mirror
+    // it to the shell so its button comes back (statusd broadcasts
+    // to both processes on the real host).
+    setShellStatus("ai.overlay", "closed");
+    // The CHAT END is fire-and-forget (the overlay unmounts on close),
     // so the EXEC lands on the next microtask, not the tap itself.
     await flush();
     assert.ok(
-      Sevyn._logs.some((l) => l === "EXEC sevyn ai chat end chat-1"),
-      "chat end run, logs=" + JSON.stringify(Sevyn._logs),
+      overlaySevyn._logs.some((l) => l === "EXEC sevyn ai chat end chat-1"),
+      "chat end run, logs=" + JSON.stringify(overlaySevyn._logs),
     );
-    const after = lastPresent();
-    const texts = after.ops.filter((o) => o.type === "text").map((o) => o.text);
+    const after = lastOverlayPresent();
+    const texts = overlayTexts(after.ops);
     assert.ok(
       !texts.some((t) => t.includes("Ask the AI to do something")),
       "sidebar gone",
     );
-    assert.ok(aiButtonRect(after.ops), "button back after close");
+    assert.ok(aiButtonRect(lastPresent().ops), "button back after close");
   });
 
   // Control Center (polish surface (i)): the panel hangs off the
