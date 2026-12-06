@@ -72,14 +72,17 @@
 // in gap unit 3, audit #9/#24): a controlled input, single-line by
 // default. Props: value, onChangeText, onSubmitEditing, placeholder,
 // autoFocus, multiline, secureTextEntry, onSelectionChange, selection,
-// onFindRequest, onSaveRequest, onInterruptRequest, onEscape. The focused input eats printable keys (US
+// onFindRequest, onSaveRequest, onInterruptRequest, onEscape,
+// onArrowUp, onArrowDown. The focused input eats printable keys (US
 // keycode map below, Shift-aware), Backspace, Delete, and Enter (submit
 // — or a newline when multiline); Tab moves focus, Escape blurs (or
 // calls onEscape when the input has one — the app owns Escape then).
 // The caret moves with
 // Left/Right/Home/End and, when multiline, Up/Down between wrapped
-// lines; it is drawn from the value (masked when secure), never the
-// placeholder. Selection: Shift+arrows/Home/End extend it from an
+// lines; Up/Down on a single-line input are swallowed unless the
+// input opts in with onArrowUp/onArrowDown (P1 — the Terminal recalls
+// command history); it is drawn from the value (masked when secure),
+// never the placeholder. Selection: Shift+arrows/Home/End extend it from an
 // anchor, Ctrl+arrows jump by word (Shift+Ctrl extends by word), and a
 // left-button drag selects the text under the pointer; the range is
 // drawn as a highlight and reported via onSelectionChange, and
@@ -1477,7 +1480,10 @@ const KEYMAP = {
 // props.onSaveRequest when the input has one (gap unit 6 — the app
 // saves); Ctrl+C calls props.onInterruptRequest when the input has
 // one (gap unit 8 — the Terminal owns Ctrl+C as interrupt, not copy);
-// any other Ctrl+printable is swallowed, never typed.
+// Up/Down on a single-line input call props.onArrowUp/onArrowDown
+// when the input has them (P1 — the Terminal recalls history),
+// otherwise they are swallowed exactly as before (the M4 behaviour,
+// kept); any other Ctrl+printable is swallowed, never typed.
 function handleTextInputKey(inst, ev) {
   const props = inst.props || {};
   const value = textInputValue(inst);
@@ -1675,6 +1681,18 @@ function handleTextInputKey(inst, ev) {
       return true;
     case 103: // Up
     case 108: // Down
+      if (!multiline) {
+        // P1 (Terminal history): a single-line input that opts in
+        // with onArrowUp/onArrowDown owns the arrow — the app
+        // recalls instead of the key being swallowed. Without the
+        // prop the key is swallowed exactly as before (the M4
+        // behaviour, kept).
+        const arrowCb = ev.key === 103 ? props.onArrowUp : props.onArrowDown;
+        if (typeof arrowCb === "function") {
+          arrowCb();
+          return true;
+        }
+      }
       if (multiline) {
         const font = fontOf(inst);
         const box = measureBox(inst);
