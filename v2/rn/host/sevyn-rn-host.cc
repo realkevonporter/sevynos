@@ -754,10 +754,10 @@ class RnHost {
   // thread and drained on the main loop like the status queue.
   std::mutex appEventMutex_;
   std::queue<std::string> appEventQueue_;
-  // Menu events (menu-picked / menu-dismissed lines from the
-  // compositor bridge), queued by the bridge reader thread via
-  // RuntimeControlServer and drained on the main loop like the app
-  // events (M4, design §6.2).
+  // Menu events (menu-picked / menu-dismissed / launcher-requested
+  // lines from the compositor bridge), queued by the bridge reader
+  // thread via RuntimeControlServer and drained on the main loop
+  // like the app events (M4, design §6.2).
   std::mutex menuEventMutex_;
   std::queue<std::string> menuEventQueue_;
   // Set by the window close handler / Sevyn.closeApp(): the main loop
@@ -780,6 +780,7 @@ class RnHost {
   std::optional<jsi::Function> menuPickHandler_;
   std::optional<jsi::Function> menuDismissHandler_;
   std::optional<jsi::Function> focusChangedHandler_;
+  std::optional<jsi::Function> launcherRequestedHandler_;
   std::optional<jsi::Function> scrollHandler_;
   std::optional<jsi::Function> sizeHandler_;
   std::optional<jsi::Function> windowStateHandler_;
@@ -791,6 +792,7 @@ class RnHost {
   bool hasMenuPickHandler_ = false;
   bool hasMenuDismissHandler_ = false;
   bool hasFocusChangedHandler_ = false;
+  bool hasLauncherRequestedHandler_ = false;
   bool hasScrollHandler_ = false;
   bool hasSizeHandler_ = false;
   bool hasWindowStateHandler_ = false;
@@ -2117,6 +2119,25 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
            }
            return jsi::Value::undefined();
          });
+  // Launcher dispatch (C10 follow-up, Genesis #64): the host calls
+  // the handler when Genesis reports a launcher-requested event —
+  // the user pressed Cmd+Space anywhere (the compositor swallows
+  // the chord, so the focused app never sees it). The event is
+  // broadcast to every bridge connection, so an app host receives
+  // it too — only the shell subscribes (it toggles the Launcher).
+  // The event carries no payload; the handler takes no argument.
+  // The handler is called on the same drain as the menu picks
+  // above; a throwing handler is logged, not fatal.
+  hostFn("onLauncherRequested", 1,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+                size_t count) {
+           if (count >= 1 && args[0].isObject()) {
+             launcherRequestedHandler_ =
+                 std::move(args[0].asObject(rt).asFunction(rt));
+             hasLauncherRequestedHandler_ = true;
+           }
+           return jsi::Value::undefined();
+         });
   // Displays (P5, design §6.1): the bridge display ops, for the
   // Settings Displays section. getDisplayStatus returns the
   // compositor's `display-status` reply JSON as a string (mode +
@@ -2731,10 +2752,13 @@ void RnHost::drainAppEventQueue() {
 
 void RnHost::drainMenuEventQueue() {
   // Menu picks and dismissals, plus the broadcast focus-changed
-  // feed, queued by the bridge reader thread and delivered to
-  // the JS handlers (design §6.2, M5). A pick carries {menu,
-  // item}; a dismissal carries {menu}; a focus change carries
-  // {appId, title} (empty when no window is focused). Lines for
+  // feed and the broadcast launcher-requested chord, queued by
+  // the bridge reader thread and delivered to the JS handlers
+  // (design §6.2, M5; launcher-requested is the C10 global
+  // Cmd+Space chord, Genesis #64). A pick carries {menu, item};
+  // a dismissal carries {menu}; a focus change carries {appId,
+  // title} (empty when no window is focused); a launcher request
+  // carries no payload (the handler takes no argument). Lines for
   // another event kind never reach this queue
   // (RuntimeControlServer filters them), but a defensive check
   // keeps a stray line from calling a handler with an empty menu.
@@ -2764,6 +2788,15 @@ void RnHost::drainMenuEventQueue() {
                          menuEventField(line, "title").c_str());
           focusChangedHandler_->call(rt, ev);
         }
+        continue;
+      }
+      if (event == "launcher-requested") {
+        // No payload (no menu, no session) — the handler takes no
+        // argument. A line that reaches here is always a genuine
+        // chord press: RuntimeControlServer forwards only the
+        // exact event name.
+        if (hasLauncherRequestedHandler_)
+          launcherRequestedHandler_->call(rt);
         continue;
       }
       std::string menu = menuEventField(line, "menu");
@@ -3297,9 +3330,10 @@ int RnHost::run() {
       rtAppId, RuntimeControlServer::defaultSocketPath(rtAppId),
       "runtime:" + std::to_string(getpid()));
   // Menus (M4, design §6.2): the control server forwards this
-  // session's menu-picked / menu-dismissed lines here; the queue
-  // is drained on the main loop into the JS handlers, the same
-  // pattern as the appd events above.
+  // session's menu-picked / menu-dismissed lines here, plus the
+  // broadcast focus-changed and launcher-requested lines; the
+  // queue is drained on the main loop into the JS handlers, the
+  // same pattern as the appd events above.
   runtimeControl_->setMenuEventHandler([this](const std::string& line) {
     std::lock_guard<std::mutex> lk(menuEventMutex_);
     menuEventQueue_.push(line);

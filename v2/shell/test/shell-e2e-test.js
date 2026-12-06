@@ -625,6 +625,14 @@ const openLauncherViaTray = () => {
 const pressCmdSpace = () => {
   Sevyn._handlers.key({ key: 57, pressed: true, super: true });
 };
+// Fire a Genesis launcher-requested event, as the real host would
+// on a bridge event (C10 follow-up, Genesis #64): the compositor
+// swallows Cmd+Space wherever focus is. The caller awaits flush()
+// after firing — the handler is shell-registered, so its React
+// work only flushes on the next tick (see flushSync above).
+const fireLauncherRequested = () => {
+  Sevyn._handlers.launcherRequested();
+};
 // Click the launcher's search field to focus it: tapping another
 // Pressable (the tray icon, the mode toggle) moves keyboard focus
 // off the input, and only a tap on the field itself — or a fresh
@@ -2611,6 +2619,20 @@ check("status push re-renders the tray", () => {
     assert.ok(launcherOpen(lastPresent().ops), "Cmd+Space opens the launcher");
     pressCmdSpace();
     assert.ok(!launcherOpen(lastPresent().ops), "Cmd+Space closes the launcher");
+  });
+
+  // Bridge event (C10 follow-up, Genesis #64): the compositor
+  // swallows Cmd+Space wherever focus is and sends
+  // `launcher-requested` — the shell-registered handler toggles
+  // the launcher the same way the shell-focused chord does.
+  await checkAsync("launcher: launcher-requested toggles the Spotlight", async () => {
+    assert.ok(!launcherOpen(lastPresent().ops), "launcher starts closed");
+    fireLauncherRequested();
+    await flush();
+    assert.ok(launcherOpen(lastPresent().ops), "launcher-requested opens the launcher");
+    fireLauncherRequested();
+    await flush();
+    assert.ok(!launcherOpen(lastPresent().ops), "launcher-requested closes the launcher");
   });
 
   await checkAsync(

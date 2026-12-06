@@ -402,12 +402,15 @@ void RuntimeControlServer::acceptLoop() {
 }
 
 void RuntimeControlServer::onBridgeEvent(const std::string& line) {
-  // The bridge sends four event kinds today: chromium_died (ours
+  // The bridge sends five event kinds today: chromium_died (ours
   // only — the session check below), menu-picked / menu-dismissed
   // (this session's menu, forwarded to the host's menu handler),
-  // and focus-changed (broadcast to every connection — M5's
+  // focus-changed (broadcast to every connection — M5's
   // active-app feed; forwarded without a session check, because
-  // the line carries the FOCUSED session, not this session's).
+  // the line carries the FOCUSED session, not this session's),
+  // and launcher-requested (broadcast — the C10 global Cmd+Space
+  // chord; forwarded without a session check, because the line
+  // carries no session at all. Only the shell subscribes).
   size_t at = line.find("\"event\"");
   if (at == std::string::npos)
     return;
@@ -431,6 +434,25 @@ void RuntimeControlServer::onBridgeEvent(const std::string& line) {
   // (sevyn-rn-host.cc) turns the line into the JS onFocusChanged
   // event, and an app host ignores it (only the shell subscribes).
   if (line.find("focus-changed", at) != std::string::npos) {
+    MenuEventHandler handler;
+    {
+      std::lock_guard<std::mutex> lk(stateMutex_);
+      handler = menuEventHandler_;
+    }
+    // Invoked without the state lock: the handler only queues the
+    // line for the JS thread, and must never block the reader.
+    if (handler)
+      handler(line);
+    return;
+  }
+  // launcher-requested is broadcast: Genesis queues it when the
+  // user presses Cmd+Space anywhere (the C10 global chord — the
+  // compositor swallows the key, so the focused app never sees
+  // it). No session filter here; the host's drain
+  // (sevyn-rn-host.cc) turns the line into the JS
+  // onLauncherRequested event, and an app host ignores it (only
+  // the shell subscribes).
+  if (line.find("launcher-requested", at) != std::string::npos) {
     MenuEventHandler handler;
     {
       std::lock_guard<std::mutex> lk(stateMutex_);
