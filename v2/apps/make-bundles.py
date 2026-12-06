@@ -83,8 +83,12 @@ OVERRIDES = {
     # P3: the comms apps mount a WebView for the Sevyn ID sign-in
     # (the MAS authorize pages), so they declare "browser" alongside
     # "cli.exec" — the WebView component gates on both.
+    # P5 preview: Calls starts camd's stream for the live background
+    # while open and not on a call, so it declares "camera" too —
+    # the same capability Camera declares, gated by the same
+    # first-use consent file. Messages does not use the camera.
     "messages": {"permissions": ["cli.exec", "browser"]},
-    "calls": {"permissions": ["cli.exec", "browser"]},
+    "calls": {"permissions": ["camera", "cli.exec", "browser"]},
     "installer": {"permissions": ["cli.exec"]},
 }
 

@@ -11,11 +11,16 @@
 //              time, and encrypted/sent state.
 //   calls    — the FaceTime equivalent: voice + video calls in one
 //              app, with a voice/video toggle (Kevon, 2026-12-04) and a
-//              legacy/MatrixRTC toggle for Element X users (P5).
+//              legacy/MatrixRTC toggle for Element X users (P5). The
+//              live camera preview (P5, useCallsPreview) is the window
+//              background while the app is open and not on a call.
 //
 // The apps have no timers (the established pattern): reads happen
 // on mount and on explicit Refresh, and after every action
-// (login/send/answer/hangup). Messages additionally subscribes to
+// (login/send/answer/hangup). The one exception is the Calls live
+// preview (P5): a self-rescheduling setTimeout renews camd's 5 s
+// stream lease every 2 s while the preview is active — the Camera
+// app's pattern, no setInterval anywhere. Messages additionally subscribes to
 // the host push feed on mount (P4: Sevyn.subscribeComms, owned by
 // the socket piece) and re-reads only the changed room on each
 // event; without the host API it falls back to the mount + Refresh
@@ -46,6 +51,10 @@ import type { ModeColors } from "./theme";
 import { symbolDarkPath, symbolPath } from "./icons";
 import { WebView, type WebViewNavigationState } from "../../rn/renderer/webview";
 import { SevynIdFlow, type SevynIdFlowState } from "../../shell/src/sevyn-id-flow";
+import {
+  getSurfaceSizeSnapshot,
+  subscribeSurfaceSize,
+} from "../../rn/renderer/sevyn-renderer";
 
 // Double-quote one CLI argument (the host's tokenizer strips the
 // quotes and unescapes \" / \\, so values with spaces pass through
@@ -137,6 +146,180 @@ function readRcs(): { staged: boolean; state: string; detail: string } | null {
   return cliJson<{ staged: boolean; state: string; detail: string }>(
     "sevyn comms rcs status",
   );
+}
+
+// P5 preview — the live camera background for Calls (FaceTime-style).
+//
+// Reuses the Camera app's proven mechanism (Camera.tsx): camd's SHM
+// stream (`sevyn camera stream start`, 5 s lease renewed every 2 s
+// via `sevyn camera stream status`) rendered as one live image
+// (`<Image source="camera:live" resizeMode="cover" />`, ~30 fps —
+// the host re-presents on every new frame). No new native code,
+// no camd change.
+//
+// Consent is the Camera app's gate, shared: the grant is the
+// /data/camera/.consent file (written by `sevyn files write`), so a
+// grant in either app counts for both, and the Calls bundle holds
+// the `camera` permission (make-bundles.py) the same way Camera's
+// does. No preview until both hold.
+//
+// Lifecycle: the stream runs while the Calls app is open, logged in,
+// and not on a call (`enabled`); it stops when the app closes or a
+// call starts (the call's own media path takes over), and the 5 s
+// lease ends the stream server-side even if the stop is missed.
+// Live-only: unlike Camera there is no PNG fallback — without a
+// stream the calls list simply has no live background.
+const CALLS_CAMERA_DIR = "/data/camera";
+const CALLS_CONSENT_FILE = ".consent";
+const CALLS_STREAM_RENEW_MS = 2000;
+
+/** The P5 preview contract for the UI piece: the hook owns the
+ * stream lifecycle + the consent gate; the UI piece only consumes
+ * these values and the background element in Comms below. */
+export type CallsPreview = {
+  /** True once camd's stream is up and the live image is the background. */
+  previewActive: boolean;
+  /** True once the user has granted camera permission (shared with the Camera app). */
+  consentGranted: boolean;
+  /** True when the Calls bundle holds the `camera` permission. */
+  cameraPermitted: boolean;
+  /** Record the grant (the same file the Camera app writes) — the UI
+   * piece's Allow prompt calls this. */
+  grantConsent: () => void;
+};
+
+function readCallsCameraConsent(): boolean {
+  let code: number;
+  let out: string;
+  try {
+    ({ code, out } = runCli("sevyn files list " + CALLS_CAMERA_DIR));
+  } catch (e) {
+    // See Camera.readConsent: a throw at mount used to blank the
+    // window. No consent is the safe degradation — the app shows
+    // the calls list with no live background instead of nothing.
+    Sevyn.log(
+      "CALLS consent read failed: " + (e instanceof Error ? e.message : String(e)),
+    );
+    return false;
+  }
+  if (code !== 0) return false;
+  for (const line of out.split("\n")) {
+    if (line === "f " + CALLS_CONSENT_FILE) return true;
+  }
+  return false;
+}
+
+/** Start camd's stream while the Calls app is open and not on a
+ * call, and report whether the live background is up. `enabled`
+ * is the "open and not on a call" condition — the caller passes
+ * `isCalls && loggedIn && !isOnCall`; the hook adds the consent
+ * and permission gates. */
+export function useCallsPreview(enabled: boolean): CallsPreview {
+  const cameraPermitted = Sevyn.hasPermission("camera");
+  const [consentGranted, setConsentGranted] = React.useState<boolean>(() =>
+    readCallsCameraConsent(),
+  );
+  const [previewActive, setPreviewActive] = React.useState<boolean>(false);
+
+  // The stream lifecycle, mirroring Camera.tsx's effect (live-only,
+  // no PNG fallback): start once, renew the 5 s lease every 2 s
+  // with a status poll, restart after two consecutive missed beats,
+  // stop on cleanup. Self-rescheduling setTimeout throughout — there
+  // is no setInterval in the app runtime.
+  React.useEffect(() => {
+    if (!enabled || !consentGranted || !cameraPermitted) return undefined;
+    let stopped = false;
+    let streamOn = false;
+    let renewFails = 0;
+    let renewTimer: ReturnType<typeof setTimeout> | undefined;
+    const startStream = async (): Promise<void> => {
+      try {
+        const data = await cliJsonAsync<{ streaming?: unknown }>(
+          "sevyn camera stream start",
+        );
+        if (stopped) {
+          // The call started (or the app closed) while starting:
+          // stop the stream just started so it does not outlive
+          // the preview (the lease would stop it in 5 s, but do
+          // not rely on that).
+          if (data !== null && data["streaming"] === true)
+            void runCliAsync("sevyn camera stream stop");
+          return;
+        }
+        if (data !== null && data["streaming"] === true) {
+          streamOn = true;
+          renewFails = 0;
+          setPreviewActive(true);
+          Sevyn.log("CALLS preview stream started");
+          renewTimer = setTimeout(renew, CALLS_STREAM_RENEW_MS);
+          return;
+        }
+      } catch {
+        // A throw starting the stream leaves the preview off; the
+        // calls list still works.
+      }
+      Sevyn.log("CALLS preview stream unavailable");
+    };
+    // Lease renewal: a status poll every 2 s keeps the stream's
+    // 5 s lease alive. If the stream died (lease expired, camd
+    // restarted), restart it; one missed beat is survivable (the
+    // lease is 5 s, the beat is 2 s), so the restart waits for two
+    // consecutive failures. A failed restart leaves the preview
+    // off until the effect re-runs (enabled / consent change).
+    const renew = (): void => {
+      if (stopped || !streamOn) return;
+      void (async () => {
+        let alive = false;
+        try {
+          const data = await cliJsonAsync<{ streaming?: unknown }>(
+            "sevyn camera stream status",
+          );
+          alive = data !== null && data["streaming"] === true;
+        } catch {
+          alive = false;
+        }
+        if (stopped || !streamOn) return;
+        if (alive) {
+          renewFails = 0;
+          renewTimer = setTimeout(renew, CALLS_STREAM_RENEW_MS);
+          return;
+        }
+        renewFails++;
+        if (renewFails < 2) {
+          renewTimer = setTimeout(renew, CALLS_STREAM_RENEW_MS);
+          return;
+        }
+        streamOn = false;
+        setPreviewActive(false);
+        void startStream();
+      })();
+    };
+    void startStream();
+    return () => {
+      stopped = true;
+      if (renewTimer !== undefined) clearTimeout(renewTimer);
+      if (streamOn) {
+        void runCliAsync("sevyn camera stream stop");
+        streamOn = false;
+      }
+      setPreviewActive(false);
+    };
+    // The effect re-runs only when the open / consent /
+    // permission gates change.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [enabled, consentGranted, cameraPermitted]);
+
+  function grantConsent(): void {
+    const { code } = runCli(
+      "sevyn files write " + CALLS_CAMERA_DIR + "/" + CALLS_CONSENT_FILE + " granted",
+    );
+    if (code === 0) {
+      setConsentGranted(true);
+      Sevyn.log("CALLS consent granted");
+    }
+  }
+
+  return { previewActive, consentGranted, cameraPermitted, grantConsent };
 }
 
 /** One timeline event from the host push feed (P4 socket piece). */
@@ -856,6 +1039,21 @@ export function Comms(): React.ReactElement {
   const [error, setError] = React.useState<string>("");
   const [rcs, setRcs] = React.useState(() => readRcs());
 
+  // P5 preview: the live camera background while Calls is open and
+  // not on a call. The surface size follows the live window (the
+  // Camera.tsx useSyncExternalStore pattern); the hook owns the
+  // stream lifecycle + the consent gate.
+  const surfaceSize = React.useSyncExternalStore(
+    subscribeSurfaceSize,
+    getSurfaceSizeSnapshot,
+  );
+  const live = calls.filter(
+    (c) => c.state === "incoming" || c.state === "ringing" || c.state === "connected",
+  );
+  const preview = useCallsPreview(
+    isCalls && Boolean(status && status.loggedIn) && live.length === 0,
+  );
+
   // P4 push: subscribe to the host's comms timeline feed on mount
   // (the socket piece owns the host API) and re-read only the
   // changed room on each event — the room list entry via
@@ -995,9 +1193,6 @@ export function Comms(): React.ReactElement {
     setCalls(readCalls());
   }
 
-  const live = calls.filter(
-    (c) => c.state === "incoming" || c.state === "ringing" || c.state === "connected",
-  );
   const incoming = calls.find((c) => c.state === "incoming");
   const active = calls.find((c) => c.state === "connected" || c.state === "ringing");
 
@@ -1027,8 +1222,17 @@ export function Comms(): React.ReactElement {
     );
   }
 
-  return (
-    <ScrollView style={S.page}>
+  // P5 preview: when the stream is up, the live image is the
+  // full-window background and the calls list sits on top of it —
+  // FaceTime on a Mac. The page background goes transparent (the
+  // renderer's own transparent, #00000000) so the image shows
+  // through the page margins; the cards stay opaque. The no-preview
+  // path renders exactly as before.
+  const pageStyle = preview.previewActive
+    ? [S.page, { backgroundColor: "#00000000" }]
+    : S.page;
+  const page = (
+    <ScrollView style={pageStyle}>
       <Text style={S.title}>{title}</Text>
       <Text style={S.sub}>
         {isCalls
@@ -1194,4 +1398,23 @@ export function Comms(): React.ReactElement {
       </Text>
     </ScrollView>
   );
+  if (preview.previewActive) {
+    return (
+      <View style={{ flex: 1, backgroundColor: "#000000" }}>
+        <Image
+          source="camera:live"
+          resizeMode="cover"
+          style={{
+            position: "absolute",
+            left: 0,
+            top: 0,
+            width: surfaceSize.width,
+            height: surfaceSize.height,
+          }}
+        />
+        {page}
+      </View>
+    );
+  }
+  return page;
 }
