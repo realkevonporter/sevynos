@@ -33,6 +33,23 @@
  * daemon reports allowed=0. The backend NEVER invents actions,
  * never falls back to a stub, never queues a task.
  *
+ * Streaming (P9b): every Chat Completions call asks for
+ * `"stream": true` and reads the response as server-sent events,
+ * so the model's prose reaches the user while it is still being
+ * written. Each `choices[0].delta.content` fragment is forwarded
+ * at once as a `PART <escaped>` line (same escaping as TEXT, split
+ * so no PART line passes 2048 bytes, and silent past TEXT_CAP —
+ * the final TEXT caps the answer anyway); the daemon carries the
+ * PARTs to the sidebar, which renders them as they arrive. Tool
+ * calls stream the same way (their `delta.tool_calls` fragments
+ * are concatenated), but no PART is ever an action: the actions
+ * still land at the end of the turn, after the model finishes, and
+ * the final TEXT line is still emitted exactly as before. A server
+ * that ignores `stream` and answers with one plain JSON body falls
+ * back to the old path — no PARTs, same parse. The 300 s daemon
+ * budget and the 60 s per-call timeout do not change: a gap between
+ * SSE events longer than the per-call timeout still ends the call.
+ *
  * Bounds (P0): task line 16 KiB; per-read cap 64 KiB; per-ASK read
  * budget 256 KiB; at most 64 actions per ASK; at most 4 API rounds;
  * 60 s per API call (the daemon's 300 s per-backend timeout is the
@@ -773,7 +790,15 @@ static char *cap_text(const char *esc)
  * and chunked bodies. The response body is capped at RESP_CAP;
  * anything larger is an error — fail-closed, never a partial parse.
  * The socket has a connect + read/write timeout (API_TIMEOUT_S), so
- * a hung API call cannot stall the backend past the daemon's limit. */
+ * a hung API call cannot stall the backend past the daemon's limit.
+ *
+ * The read is incremental, not read-to-EOF (P9b): headers are read
+ * first, then each decoded body byte-range is handed to a callback
+ * as it arrives, so a streamed (SSE) response reaches the caller
+ * while it is still flowing. http_post_stream passes the SSE feeder
+ * below; the reader still accumulates the whole body (capped at
+ * RESP_CAP) alongside it, so a server that answers with one plain
+ * JSON body instead of SSE parses exactly as before. */
 
 struct http_resp {
     int status; /* HTTP status, or -1 on transport error */
@@ -869,53 +894,19 @@ static int write_all_conn(SSL *ssl, int fd, const char *buf, size_t len)
     return 0;
 }
 
-/* Read until EOF or the cap. Returns malloc'd bytes (or NULL). */
-static char *read_all_conn(SSL *ssl, int fd, size_t cap, size_t *out_len)
+/* Read one chunk of bytes from the connection (plain socket or TLS).
+ * Returns the byte count, 0 on EOF, -1 on error (EINTR retried, like
+ * the old read_all_conn). A zero-length SSL_read is EOF; a negative
+ * one is a transport error. */
+static ssize_t read_conn_bytes(SSL *ssl, int fd, char *buf, size_t want)
 {
-    size_t len = 0, alloc = 65536;
-    char *buf = malloc(alloc + 1);
-    if (!buf)
-        return NULL;
     for (;;) {
-        if (len + 16384 > alloc) {
-            if (alloc >= cap) {
-                free(buf);
-                return NULL;
-            }
-            size_t nalloc = alloc * 2;
-            if (nalloc > cap)
-                nalloc = cap;
-            char *nb = realloc(buf, nalloc + 1);
-            if (!nb) {
-                free(buf);
-                return NULL;
-            }
-            buf = nb;
-            alloc = nalloc;
-        }
-        size_t want = alloc - len;
-        if (want > 16384)
-            want = 16384;
-        ssize_t n = ssl ? SSL_read(ssl, buf + len, (int)want)
-                        : recv(fd, buf + len, want, 0);
-        if (n < 0) {
-            if (errno == EINTR)
-                continue;
-            free(buf);
-            return NULL;
-        }
-        if (n == 0)
-            break;
-        len += (size_t)n;
-        if (len >= cap) {
-            /* The response is bigger than the cap: refuse it. */
-            free(buf);
-            return NULL;
-        }
+        ssize_t n = ssl ? SSL_read(ssl, buf, (int)want)
+                        : recv(fd, buf, want, 0);
+        if (n < 0 && errno == EINTR)
+            continue;
+        return n;
     }
-    buf[len] = '\0';
-    *out_len = len;
-    return buf;
 }
 
 /* Case-insensitive substring search (for header names). */
@@ -929,58 +920,125 @@ static const char *strcasestr_local(const char *hay, const char *needle)
     return NULL;
 }
 
-/* Decode a chunked body in place. Returns the decoded length, or
- * (size_t)-1 on a malformed body. */
-static size_t decode_chunked(char *body, size_t len)
+/* Incremental chunked decoder (P9b): the old decode_chunked worked
+ * on a complete body, but a streamed response must be decoded as it
+ * arrives. Feed raw body bytes in; each decoded byte-range is handed
+ * to emit() at once. Returns 0 when more bytes are wanted, 1 when
+ * the body is done (the zero-size chunk, or emit asked to stop),
+ * -1 on malformed framing or when emit reports an error — never a
+ * partial parse. A chunk-size line may carry extensions after ';';
+ * the CRLF after a chunk may be a bare LF. The trailers after the
+ * zero-size chunk are never read: the connection closes next. */
+struct dechunker {
+    int state; /* 0 = chunk-size line, 1 = chunk data, 2 = data CRLF */
+    int done;  /* 1 when the terminal zero-size chunk was seen */
+    char sizebuf[32];
+    size_t size_len;
+    size_t chunk_left;
+    int crlf_left; /* CRLF bytes still to skip after a chunk */
+};
+
+static int dechunk_feed(struct dechunker *d, const char *buf, size_t len,
+                        int (*emit)(const char *, size_t, void *),
+                        void *emit_ctx)
 {
-    size_t out = 0, pos = 0;
+    size_t pos = 0;
     while (pos < len) {
-        /* Chunk-size line (hex, up to CRLF). */
-        char *eol = memchr(body + pos, '\n', len - pos);
-        if (!eol)
-            return (size_t)-1;
-        char sizebuf[32];
-        size_t slen = (size_t)(eol - (body + pos));
-        if (slen >= sizeof(sizebuf))
-            return (size_t)-1;
-        memcpy(sizebuf, body + pos, slen);
-        sizebuf[slen] = '\0';
-        /* Strip a trailing CR and any chunk extensions. */
-        char *semi = strchr(sizebuf, ';');
-        if (semi)
-            *semi = '\0';
-        if (slen > 0 && sizebuf[slen - 1] == '\r')
-            sizebuf[slen - 1] = '\0';
-        char *endp = NULL;
-        long chunk = strtol(sizebuf, &endp, 16);
-        if (endp == sizebuf || chunk < 0)
-            return (size_t)-1;
-        pos = (size_t)(eol - body) + 1;
-        if (chunk == 0)
-            return out;
-        if (pos + (size_t)chunk > len)
-            return (size_t)-1;
-        memmove(body + out, body + pos, (size_t)chunk);
-        out += (size_t)chunk;
-        pos += (size_t)chunk;
-        /* Skip the CRLF after the chunk. */
-        if (pos + 1 < len && body[pos] == '\r' && body[pos + 1] == '\n')
-            pos += 2;
-        else if (pos < len && body[pos] == '\n')
-            pos += 1;
+        if (d->state == 0) {
+            /* Chunk-size line, one byte at a time until LF. */
+            char c = buf[pos++];
+            if (c == '\n') {
+                d->sizebuf[d->size_len] = '\0';
+                /* Strip a trailing CR and any chunk extensions. */
+                char *semi = strchr(d->sizebuf, ';');
+                if (semi)
+                    *semi = '\0';
+                size_t slen = strlen(d->sizebuf);
+                if (slen > 0 && d->sizebuf[slen - 1] == '\r')
+                    d->sizebuf[slen - 1] = '\0';
+                char *endp = NULL;
+                long chunk = strtol(d->sizebuf, &endp, 16);
+                if (endp == d->sizebuf || chunk < 0)
+                    return -1;
+                d->size_len = 0;
+                if (chunk == 0) {
+                    d->done = 1;
+                    return 1; /* end of body */
+                }
+                d->chunk_left = (size_t)chunk;
+                d->state = 1;
+            } else {
+                if (d->size_len + 1 >= sizeof(d->sizebuf))
+                    return -1;
+                d->sizebuf[d->size_len++] = c;
+            }
+        } else if (d->state == 1) {
+            size_t take = len - pos;
+            if (take > d->chunk_left)
+                take = d->chunk_left;
+            int er = emit(buf + pos, take, emit_ctx);
+            if (er != 0)
+                return er;
+            pos += take;
+            d->chunk_left -= take;
+            if (d->chunk_left == 0) {
+                d->state = 2;
+                d->crlf_left = 2;
+            }
+        } else {
+            /* Skip the CRLF after the chunk (a bare LF is enough). */
+            char c = buf[pos++];
+            if (d->crlf_left == 2 && c == '\r') {
+                d->crlf_left = 1;
+            } else if (c == '\n') {
+                d->crlf_left = 0;
+                d->state = 0;
+                d->size_len = 0;
+            } else {
+                return -1;
+            }
+        }
     }
-    return (size_t)-1;
+    return 0;
 }
 
-/* POST a JSON body to url (http:// or https://) with a Bearer key.
- * Fills resp (body is malloc'd, NUL-terminated). Returns 0 when a
- * complete HTTP response was read (check resp->status), -1 on a
- * transport error (resp->err says why). */
-static int http_post(const char *url, const char *body, const char *api_key,
-                     int timeout_s, struct http_resp *resp)
+/* A connection: the socket plus its TLS session, once the POST has
+ * been sent. http_conn_close shuts TLS down cleanly (the old
+ * http_post did the shutdown after the read). */
+struct http_conn {
+    int fd;
+    SSL *ssl;
+    SSL_CTX *ctx;
+};
+
+static void http_conn_close(struct http_conn *conn)
 {
-    memset(resp, 0, sizeof(*resp));
-    resp->status = -1;
+    if (conn->ssl) {
+        SSL_shutdown(conn->ssl);
+        SSL_free(conn->ssl);
+        conn->ssl = NULL;
+    }
+    if (conn->ctx) {
+        SSL_CTX_free(conn->ctx);
+        conn->ctx = NULL;
+    }
+    if (conn->fd >= 0) {
+        close(conn->fd);
+        conn->fd = -1;
+    }
+}
+
+/* Connect + TLS + send the POST. Returns 0 with conn filled in, -1
+ * with resp->err set (conn untouched — nothing to free). This is
+ * the old http_post's setup, unchanged: the URL parse, the
+ * connect-with-timeout, the explicit CA bundle (see the comment
+ * there — the image has no compiled-in default paths), and the
+ * request itself. */
+static int http_connect_and_send(const char *url, const char *body,
+                                 const char *api_key, int timeout_s,
+                                 struct http_conn *conn,
+                                 struct http_resp *resp)
+{
     int use_tls = 0;
     const char *p = NULL;
     if (strncmp(url, "https://", 8) == 0) {
@@ -1051,7 +1109,7 @@ static int http_post(const char *url, const char *body, const char *api_key,
          * SSL_CTX_set_default_verify_paths found no CA and every
          * handshake failed ("TLS handshake failed" on-device,
          * 2026-11-27). SEVYN_AI_CA_BUNDLE overrides the bundle
-         * path (tests). The backend sends a Bearer API key, so an
+         * path (tests). The backend sends a Bearer <redacted> key, so an
          * unverified connection would hand the key to whoever
          * answers. A verification failure aborts the handshake —
          * fail-closed, never an insecure transport. The loopback
@@ -1103,88 +1161,9 @@ static int http_post(const char *url, const char *body, const char *api_key,
         goto fail;
     }
     sb_free(&req);
-    size_t raw_len = 0;
-    char *raw = read_all_conn(ssl, fd, RESP_CAP + 65536, &raw_len);
-    if (ssl) {
-        SSL_shutdown(ssl);
-        SSL_free(ssl);
-        SSL_CTX_free(ctx);
-    }
-    close(fd);
-    if (!raw) {
-        snprintf(resp->err, sizeof(resp->err),
-                 "cannot read response (or response over the cap)");
-        return -1;
-    }
-    /* Status line. */
-    int status = 0;
-    if (sscanf(raw, "HTTP/%*s %d", &status) != 1) {
-        free(raw);
-        snprintf(resp->err, sizeof(resp->err),
-                 "malformed HTTP response");
-        return -1;
-    }
-    resp->status = status;
-    /* Split headers / body. */
-    char *split = strstr(raw, "\r\n\r\n");
-    size_t hdr_len = 0;
-    char *body_start = NULL;
-    if (split) {
-        hdr_len = (size_t)(split - raw);
-        body_start = split + 4;
-    } else {
-        split = strstr(raw, "\n\n");
-        if (split) {
-            hdr_len = (size_t)(split - raw);
-            body_start = split + 2;
-        }
-    }
-    if (!body_start) {
-        free(raw);
-        snprintf(resp->err, sizeof(resp->err),
-                 "malformed HTTP response (no header/body split)");
-        return -1;
-    }
-    size_t body_len = raw_len - (size_t)(body_start - raw);
-    /* Chunked? */
-    char *headers = malloc(hdr_len + 1);
-    if (!headers) {
-        free(raw);
-        snprintf(resp->err, sizeof(resp->err), "out of memory");
-        return -1;
-    }
-    memcpy(headers, raw, hdr_len);
-    headers[hdr_len] = '\0';
-    int chunked = strcasestr_local(headers, "transfer-encoding: chunked") != NULL;
-    free(headers);
-    char *body_buf = malloc(body_len + 1);
-    if (!body_buf) {
-        free(raw);
-        snprintf(resp->err, sizeof(resp->err), "out of memory");
-        return -1;
-    }
-    memcpy(body_buf, body_start, body_len);
-    body_buf[body_len] = '\0';
-    free(raw);
-    if (chunked) {
-        size_t decoded = decode_chunked(body_buf, body_len);
-        if (decoded == (size_t)-1) {
-            free(body_buf);
-            snprintf(resp->err, sizeof(resp->err),
-                     "malformed chunked response");
-            return -1;
-        }
-        body_len = decoded;
-        body_buf[body_len] = '\0';
-    }
-    if (body_len > RESP_CAP) {
-        free(body_buf);
-        snprintf(resp->err, sizeof(resp->err),
-                 "response body over the cap");
-        return -1;
-    }
-    resp->body = body_buf;
-    resp->body_len = body_len;
+    conn->fd = fd;
+    conn->ssl = ssl;
+    conn->ctx = ctx;
     return 0;
 
 fail:
@@ -1194,6 +1173,260 @@ fail:
     }
     close(fd);
     return -1;
+}
+
+/* Find the header/body split in buf[0..len): the blank line. Returns
+ * 1 with *hdr_len = the header bytes and *body_off = the first body
+ * byte, 0 when the split has not arrived yet. */
+static int find_header_split(const char *buf, size_t len, size_t *hdr_len,
+                             size_t *body_off)
+{
+    for (size_t i = 0; i + 3 < len; i++) {
+        if (buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' &&
+            buf[i + 3] == '\n') {
+            *hdr_len = i;
+            *body_off = i + 4;
+            return 1;
+        }
+    }
+    for (size_t i = 0; i + 1 < len; i++) {
+        if (buf[i] == '\n' && buf[i + 1] == '\n') {
+            *hdr_len = i;
+            *body_off = i + 2;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Header cap: far above any real response — the old read-to-EOF
+ * tolerated headers up to the whole raw cap, but a header block
+ * past this is malformed, not a body. */
+#define HEADER_CAP 65536
+
+/* Read the response headers: bytes arrive until the blank line, and
+ * any bytes past it are kept as the start of the body (malloc'd,
+ * the caller frees). Returns 0 with the status + chunked flag set,
+ * -1 with resp->err set. */
+static int http_read_headers(struct http_conn *conn, int *status_out,
+                             int *chunked_out, char **prefix_out,
+                             size_t *prefix_len_out,
+                             struct http_resp *resp)
+{
+    size_t len = 0;
+    char *raw = malloc(HEADER_CAP + 1);
+    if (!raw) {
+        snprintf(resp->err, sizeof(resp->err), "out of memory");
+        return -1;
+    }
+    for (;;) {
+        size_t hdr_len = 0, body_off = 0;
+        if (find_header_split(raw, len, &hdr_len, &body_off)) {
+            /* Status line. */
+            int status = 0;
+            char *tmp = malloc(hdr_len + 1);
+            if (!tmp) {
+                free(raw);
+                snprintf(resp->err, sizeof(resp->err), "out of memory");
+                return -1;
+            }
+            memcpy(tmp, raw, hdr_len);
+            tmp[hdr_len] = '\0';
+            if (sscanf(tmp, "HTTP/%*s %d", &status) != 1) {
+                free(tmp);
+                free(raw);
+                snprintf(resp->err, sizeof(resp->err),
+                         "malformed HTTP response");
+                return -1;
+            }
+            *status_out = status;
+            *chunked_out =
+                strcasestr_local(tmp, "transfer-encoding: chunked") != NULL;
+            free(tmp);
+            size_t plen = len - body_off;
+            char *prefix = malloc(plen + 1);
+            if (!prefix) {
+                free(raw);
+                snprintf(resp->err, sizeof(resp->err), "out of memory");
+                return -1;
+            }
+            memcpy(prefix, raw + body_off, plen);
+            prefix[plen] = '\0';
+            *prefix_out = prefix;
+            *prefix_len_out = plen;
+            free(raw);
+            return 0;
+        }
+        if (len >= HEADER_CAP) {
+            free(raw);
+            snprintf(resp->err, sizeof(resp->err),
+                     "malformed HTTP response (no header/body split)");
+            return -1;
+        }
+        ssize_t n = read_conn_bytes(conn->ssl, conn->fd, raw + len,
+                                    HEADER_CAP - len);
+        if (n < 0) {
+            free(raw);
+            snprintf(resp->err, sizeof(resp->err),
+                     "cannot read response (or response over the cap)");
+            return -1;
+        }
+        if (n == 0) {
+            free(raw);
+            snprintf(resp->err, sizeof(resp->err),
+                     "malformed HTTP response (no header/body split)");
+            return -1;
+        }
+        len += (size_t)n;
+    }
+}
+
+/* The body accumulator: every decoded body byte lands here (capped
+ * at RESP_CAP, like the old whole-body read) and, when a streaming
+ * callback is set, is also handed to it as it arrives. */
+struct body_acc {
+    char *buf;
+    size_t len;
+    int (*cb)(const char *bytes, size_t len, void *ctx);
+    void *cb_ctx;
+    int err;  /* 1 when the body passed RESP_CAP */
+    int stop; /* 1 when the callback asked to stop early */
+};
+
+static int body_emit(const char *bytes, size_t len, void *ctx)
+{
+    struct body_acc *a = ctx;
+    if (a->len + len > RESP_CAP) {
+        a->err = 1;
+        return -1;
+    }
+    memcpy(a->buf + a->len, bytes, len);
+    a->len += len;
+    if (a->cb) {
+        int r = a->cb(bytes, len, a->cb_ctx);
+        if (r != 0) {
+            a->stop = 1;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Read the response: headers first, then the body, delivering each
+ * decoded body byte-range to body_cb (NULL: accumulate only) as it
+ * arrives. Returns 0 with resp filled in (check resp->status), -1
+ * on a transport or framing error (resp->err says why). body_cb
+ * returns 0 to keep reading, 1 to stop early with success (the
+ * stream ended — [DONE] — and the trailing chunk + close carry
+ * nothing more). The body stays capped at RESP_CAP either way. */
+static int http_read_response(struct http_conn *conn,
+                              int (*body_cb)(const char *, size_t, void *),
+                              void *cb_ctx, struct http_resp *resp)
+{
+    int status = 0, chunked = 0;
+    char *prefix = NULL;
+    size_t prefix_len = 0;
+    if (http_read_headers(conn, &status, &chunked, &prefix, &prefix_len,
+                          resp) != 0)
+        return -1;
+    resp->status = status;
+    char *body_buf = malloc(RESP_CAP + 1);
+    if (!body_buf) {
+        free(prefix);
+        snprintf(resp->err, sizeof(resp->err), "out of memory");
+        return -1;
+    }
+    struct body_acc acc = { .buf = body_buf, .len = 0, .cb = body_cb,
+                            .cb_ctx = cb_ctx, .err = 0, .stop = 0 };
+    struct dechunker dc;
+    memset(&dc, 0, sizeof(dc));
+    int rc = 0;
+    int eof = 0;
+    /* The bytes already read past the header split go through the
+     * same path as the rest of the body. */
+    if (prefix_len > 0) {
+        int er;
+        if (chunked)
+            er = dechunk_feed(&dc, prefix, prefix_len, body_emit, &acc);
+        else
+            er = body_emit(prefix, prefix_len, &acc);
+        if (er != 0)
+            rc = er;
+    }
+    free(prefix);
+    char buf[16384];
+    while (rc == 0) {
+        ssize_t n = read_conn_bytes(conn->ssl, conn->fd, buf, sizeof(buf));
+        if (n < 0) {
+            snprintf(resp->err, sizeof(resp->err),
+                     "cannot read response (or response over the cap)");
+            rc = -1;
+            break;
+        }
+        if (n == 0) {
+            eof = 1;
+            break; /* EOF: the server closed the body */
+        }
+        int er;
+        if (chunked)
+            er = dechunk_feed(&dc, buf, (size_t)n, body_emit, &acc);
+        else
+            er = body_emit(buf, (size_t)n, &acc);
+        if (er != 0) {
+            rc = er;
+            break;
+        }
+    }
+    if (rc == 1) {
+        /* Done: the zero-size chunk, or the callback asked to stop.
+         * The rest of the response is framing. */
+        rc = 0;
+    }
+    if (rc == 0 && eof && chunked && !dc.done) {
+        /* The server closed a chunked body without its terminal
+         * chunk: truncated, not complete. The old whole-body decode
+         * refused this the same way. */
+        free(body_buf);
+        snprintf(resp->err, sizeof(resp->err),
+                 "malformed chunked response");
+        return -1;
+    }
+    if (rc != 0 || acc.err) {
+        free(body_buf);
+        if (acc.err)
+            snprintf(resp->err, sizeof(resp->err),
+                     "response body over the cap");
+        else if (rc == -1 && resp->err[0] == '\0')
+            snprintf(resp->err, sizeof(resp->err),
+                     "malformed chunked response");
+        return -1;
+    }
+    body_buf[acc.len] = '\0';
+    resp->body = body_buf;
+    resp->body_len = acc.len;
+    return 0;
+}
+
+
+/* POST with a streaming body callback (P9b): each decoded body
+ * byte-range reaches body_cb as it arrives, so an SSE response is
+ * consumed while it flows. body_cb returns 0 to keep reading, 1 to
+ * stop early with success. Otherwise identical to http_post — same
+ * setup, same caps, same errors. */
+static int http_post_stream(const char *url, const char *body,
+                            const char *api_key, int timeout_s,
+                            int (*body_cb)(const char *, size_t, void *),
+                            void *cb_ctx, struct http_resp *resp)
+{
+    memset(resp, 0, sizeof(*resp));
+    resp->status = -1;
+    struct http_conn conn = { .fd = -1, .ssl = NULL, .ctx = NULL };
+    if (http_connect_and_send(url, body, api_key, timeout_s, &conn,
+                              resp) != 0)
+        return -1;
+    int rc = http_read_response(&conn, body_cb, cb_ctx, resp);
+    http_conn_close(&conn);
+    return rc;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1367,7 +1600,11 @@ static char *build_request(const char *model, struct msg_list *ml)
     if (g_god_mode)
         sb_append(&sb, TOOLS_GOD_JSON);
     sb_append(&sb, "]");
-    sb_append(&sb, ",\"tool_choice\":\"auto\"}");
+    /* P9b: ask for a streamed response — the SSE feeder below turns
+     * the deltas into PART lines as they arrive. A server that
+     * ignores this answers with one plain JSON body, and the caller
+     * falls back to parsing that body whole. */
+    sb_append(&sb, ",\"tool_choice\":\"auto\",\"stream\":true}");
     return sb.data;
 }
 
@@ -1549,6 +1786,339 @@ static char *history_msg_json(const char *role, const char *content)
     sb_append(&sb, "\",\"content\":\"");
     sb_append_esc(&sb, content);
     sb_append(&sb, "\"}");
+    return sb.data;
+}
+
+/* ------------------------------------------------------------------ */
+/* Streaming (P9b): SSE feed + reconstruction                         */
+/* ------------------------------------------------------------------ */
+
+/* One PART line never passes this many bytes: the daemon's line
+ * buffer and the CLI's are both far larger, but a single huge PART
+ * would still be a valid line — this bound keeps the protocol
+ * readable and the daemon's per-line deadline cheap. */
+#define PART_LINE_CAP 2048
+
+/* One streamed tool call: the fragments of one delta.tool_calls
+ * entry, keyed by its index. The first chunk carries id +
+ * function.name; later chunks carry only further
+ * function.arguments bytes, concatenated here. */
+struct stream_tool_call {
+    int index;
+    char *id;   /* NULL until a chunk carries it */
+    char *name; /* NULL until a chunk carries it */
+    char *args; /* concatenated arguments fragments */
+    size_t args_len, args_cap;
+};
+
+struct stream_state {
+    /* Line reassembly: SSE events arrive split across TCP reads. */
+    char *line;
+    size_t line_len, line_cap;
+    int line_over; /* 1 when the current line overflowed and is dropped */
+    /* The model's prose so far (the raw content bytes — the JSON
+     * parser already unescaped them), rebuilt into the message JSON
+     * at the end so the existing parsers run unchanged. */
+    char *content;
+    size_t content_len, content_cap;
+    struct stream_tool_call *calls;
+    size_t n_calls, cap_calls;
+    int saw_sse; /* any data: line seen — the server is streaming */
+    int done;    /* data: [DONE] seen */
+    /* PART emission: escaped bytes sent so far. Once the streamed
+     * text would pass TEXT_CAP the final TEXT caps it anyway, so
+     * PARTs stop — the sidebar's final replace heals the cut. */
+    size_t streamed_esc;
+    int over_cap;
+};
+
+static void stream_free(struct stream_state *st)
+{
+    free(st->line);
+    free(st->content);
+    for (size_t i = 0; i < st->n_calls; i++) {
+        free(st->calls[i].id);
+        free(st->calls[i].name);
+        free(st->calls[i].args);
+    }
+    free(st->calls);
+    memset(st, 0, sizeof(*st));
+}
+
+static int stream_acc_bytes(char **dst, size_t *len, size_t *cap,
+                            const char *bytes, size_t n)
+{
+    if (*len + n + 1 > *cap) {
+        size_t ncap = *cap ? *cap * 2 : 4096;
+        while (ncap < *len + n + 1)
+            ncap *= 2;
+        char *nb = realloc(*dst, ncap);
+        if (!nb)
+            return -1;
+        *dst = nb;
+        *cap = ncap;
+    }
+    memcpy(*dst + *len, bytes, n);
+    *len += n;
+    (*dst)[*len] = '\0';
+    return 0;
+}
+
+/* Emit one content delta as PART lines, right now (flushed). The
+ * text is escaped the same way TEXT is, so the daemon and the
+ * sidebar unescape it with the same code. A delta is split into
+ * PART_LINE_CAP-byte pieces; a cut never splits an escape pair or
+ * a UTF-8 sequence, and never passes TEXT_CAP total — the final
+ * TEXT is capped there, so anything past it is cut there anyway.
+ * A lone byte that cannot stand alone (a backslash at the cap
+ * edge) is dropped; the final TEXT replaces the streamed text, so
+ * the display heals. */
+static void stream_emit_part(struct stream_state *st, const char *text)
+{
+    if (st->over_cap)
+        return;
+    char *esc = escape_write_content(text);
+    if (!esc)
+        return;
+    size_t n = strlen(esc);
+    size_t off = 0;
+    while (off < n) {
+        if (st->streamed_esc >= TEXT_CAP) {
+            st->over_cap = 1;
+            break;
+        }
+        size_t room = TEXT_CAP - st->streamed_esc;
+        size_t take = n - off;
+        if (take > PART_LINE_CAP)
+            take = PART_LINE_CAP;
+        if (take > room)
+            take = room;
+        /* Back off a cut inside an escape pair or a UTF-8
+         * sequence: the byte after the cut must not be a UTF-8
+         * continuation byte, and the byte before it must not be a
+         * backslash starting an escape whose partner is cut off. */
+        while (take > 0) {
+            unsigned char next =
+                off + take < n ? (unsigned char)esc[off + take] : 0;
+            int splits_utf8 = next >= 0x80 && next <= 0xBF;
+            int splits_escape = 0;
+            if (esc[off + take - 1] == '\\') {
+                size_t bs = 0;
+                while (take > bs && esc[off + take - 1 - bs] == '\\')
+                    bs++;
+                splits_escape = (bs % 2 == 1);
+            }
+            if (!splits_utf8 && !splits_escape)
+                break;
+            take--;
+        }
+        if (take == 0)
+            break;
+        printf("PART %.*s\n", (int)take, esc + off);
+        fflush(stdout);
+        st->streamed_esc += take;
+        off += take;
+    }
+    free(esc);
+}
+
+/* Accumulate one delta.tool_calls entry into its index slot. */
+static void stream_acc_tool_call(struct stream_state *st, const jval_t *c)
+{
+    if (!c || c->type != J_OBJ)
+        return;
+    const jval_t *idx = json_obj_get(c, "index");
+    int index = 0;
+    if (idx && idx->type == J_NUM && idx->numraw)
+        index = atoi(idx->numraw);
+    struct stream_tool_call *slot = NULL;
+    for (size_t i = 0; i < st->n_calls; i++) {
+        if (st->calls[i].index == index) {
+            slot = &st->calls[i];
+            break;
+        }
+    }
+    if (!slot) {
+        if (st->n_calls >= st->cap_calls) {
+            size_t ncap = st->cap_calls ? st->cap_calls * 2 : 4;
+            struct stream_tool_call *nc =
+                realloc(st->calls, ncap * sizeof(*nc));
+            if (!nc)
+                return;
+            st->calls = nc;
+            st->cap_calls = ncap;
+        }
+        slot = &st->calls[st->n_calls++];
+        memset(slot, 0, sizeof(*slot));
+        slot->index = index;
+    }
+    const char *id = json_str(json_obj_get(c, "id"));
+    if (id && !slot->id)
+        slot->id = strdup(id);
+    const jval_t *fn = json_obj_get(c, "function");
+    if (fn && fn->type == J_OBJ) {
+        const char *name = json_str(json_obj_get(fn, "name"));
+        if (name && !slot->name)
+            slot->name = strdup(name);
+        const char *args = json_str(json_obj_get(fn, "arguments"));
+        if (args && args[0] != '\0')
+            stream_acc_bytes(&slot->args, &slot->args_len, &slot->args_cap,
+                             args, strlen(args));
+    }
+}
+
+/* One complete SSE line. Anything but a data: line is a comment or
+ * a keep-alive — nothing to do. A malformed data: payload is
+ * skipped, never fatal: the turn continues on the next event, and
+ * the final parse fails closed if nothing usable arrived. */
+static void stream_feed_line(struct stream_state *st, const char *line)
+{
+    if (strncmp(line, "data:", 5) != 0)
+        return;
+    const char *payload = line + 5;
+    if (*payload == ' ')
+        payload++;
+    if (strcmp(payload, "[DONE]") == 0) {
+        st->done = 1;
+        return;
+    }
+    st->saw_sse = 1;
+    char err[256];
+    jval_t *root = json_parse(payload, err, sizeof(err));
+    if (!root)
+        return;
+    const jval_t *choices = json_obj_get(root, "choices");
+    const jval_t *choice =
+        (choices && choices->type == J_ARR && json_arr_len(choices) >= 1)
+            ? json_arr_get(choices, 0)
+            : NULL;
+    const jval_t *delta = choice ? json_obj_get(choice, "delta") : NULL;
+    if (delta && delta->type == J_OBJ) {
+        const char *content = json_str(json_obj_get(delta, "content"));
+        if (content && content[0] != '\0') {
+            stream_acc_bytes(&st->content, &st->content_len,
+                             &st->content_cap, content, strlen(content));
+            stream_emit_part(st, content);
+        }
+        const jval_t *calls = json_obj_get(delta, "tool_calls");
+        if (calls && calls->type == J_ARR) {
+            for (size_t i = 0; i < json_arr_len(calls); i++)
+                stream_acc_tool_call(st, json_arr_get(calls, i));
+        }
+    }
+    json_free(root);
+}
+
+/* Feed raw body bytes to the SSE parser. Returns 0 to keep reading,
+ * 1 to stop early with success (the [DONE] event arrived — the rest
+ * is framing). Lines are reassembled across reads; a line past
+ * 64 KiB is dropped whole, never parsed half. */
+static int sse_body_cb(const char *bytes, size_t len, void *ctx)
+{
+    struct stream_state *st = ctx;
+    for (size_t i = 0; i < len; i++) {
+        char ch = bytes[i];
+        if (st->line_over) {
+            if (ch == '\n')
+                st->line_over = 0;
+            continue;
+        }
+        if (ch == '\n') {
+            /* A bare newline with nothing buffered is a keep-alive
+             * (the line was never allocated) — nothing to feed. */
+            if (st->line) {
+                st->line[st->line_len] = '\0';
+                if (st->line_len > 0 &&
+                    st->line[st->line_len - 1] == '\r')
+                    st->line[--st->line_len] = '\0';
+                stream_feed_line(st, st->line);
+            }
+            st->line_len = 0;
+            if (st->done)
+                return 1;
+            continue;
+        }
+        if (st->line_len + 1 >= st->line_cap) {
+            size_t ncap = st->line_cap ? st->line_cap * 2 : 4096;
+            if (ncap > 65536) {
+                st->line_over = 1;
+                st->line_len = 0;
+                continue;
+            }
+            char *nb = realloc(st->line, ncap);
+            if (!nb) {
+                st->line_over = 1;
+                st->line_len = 0;
+                continue;
+            }
+            st->line = nb;
+            st->line_cap = ncap;
+        }
+        st->line[st->line_len++] = ch;
+    }
+    return 0;
+}
+
+/* A trailing partial line at EOF (no newline): the server closed
+ * without a final newline — still one last event. */
+static void stream_finish_line(struct stream_state *st)
+{
+    if (st->line_len == 0 || !st->line)
+        return;
+    st->line[st->line_len] = '\0';
+    if (st->line_len > 0 && st->line[st->line_len - 1] == '\r')
+        st->line[--st->line_len] = '\0';
+    stream_feed_line(st, st->line);
+    st->line_len = 0;
+}
+
+/* Rebuild the non-streaming message JSON from the streamed deltas,
+ * so the existing parsers run unchanged: the accumulated content
+ * plus the concatenated tool calls, in the shape parse_tool_calls
+ * and parse_message_content already read. Missing fields become
+ * empty strings, which the parsers skip the same way they skip a
+ * missing field in a plain response. Returns malloc'd JSON, or
+ * NULL on out-of-memory (the caller then fails closed on the raw
+ * body). */
+static char *stream_message_json(struct stream_state *st)
+{
+    struct strbuf sb;
+    if (sb_init(&sb) != 0)
+        return NULL;
+    sb_append(&sb, "{\"choices\":[{\"message\":{\"content\":");
+    if (st->content_len > 0) {
+        char *esc = json_escape(st->content);
+        if (!esc) {
+            sb_free(&sb);
+            return NULL;
+        }
+        sb_append(&sb, "\"");
+        sb_append(&sb, esc);
+        sb_append(&sb, "\"");
+        free(esc);
+    } else {
+        sb_append(&sb, "null");
+    }
+    sb_append(&sb, ",\"tool_calls\":[");
+    for (size_t i = 0; i < st->n_calls; i++) {
+        struct stream_tool_call *c = &st->calls[i];
+        if (i > 0)
+            sb_append(&sb, ",");
+        char *idesc = c->id ? json_escape(c->id) : NULL;
+        char *nesc = c->name ? json_escape(c->name) : NULL;
+        char *aesc = c->args ? json_escape(c->args) : NULL;
+        sb_append(&sb, "{\"id\":\"");
+        sb_append(&sb, idesc ? idesc : "");
+        sb_append(&sb, "\",\"type\":\"function\",\"function\":{\"name\":\"");
+        sb_append(&sb, nesc ? nesc : "");
+        sb_append(&sb, "\",\"arguments\":\"");
+        sb_append(&sb, aesc ? aesc : "");
+        sb_append(&sb, "\"}}");
+        free(idesc);
+        free(nesc);
+        free(aesc);
+    }
+    sb_append(&sb, "]}}]}");
     return sb.data;
 }
 
@@ -1862,29 +2432,53 @@ int main(void)
             break;
         }
         struct http_resp resp;
-        int rc = http_post(url.data, req, key, API_TIMEOUT_S, &resp);
+        /* P9b: stream the round — the SSE feeder prints PART lines
+         * as the deltas arrive and rebuilds the message for the
+         * parsers below. */
+        struct stream_state st;
+        memset(&st, 0, sizeof(st));
+        int rc = http_post_stream(url.data, req, key, API_TIMEOUT_S,
+                                  sse_body_cb, &st, &resp);
         free(req);
         if (rc != 0) {
             printf("ERR Muse API unreachable: %s\n", resp.err);
+            stream_free(&st);
             break;
         }
         if (resp.status != 200) {
             printf("ERR Muse API returned HTTP %d\n", resp.status);
             free(resp.body);
+            stream_free(&st);
             break;
         }
+        /* The response was SSE, or a plain body the server sent
+         * instead of streaming (the fallback): parse the
+         * reconstructed message when the server streamed, the raw
+         * body otherwise. */
+        char *msg_body = resp.body;
+        char *stream_json = NULL;
+        if (st.saw_sse) {
+            stream_finish_line(&st);
+            stream_json = stream_message_json(&st);
+            if (stream_json)
+                msg_body = stream_json;
+        }
         struct tool_calls tc;
-        if (parse_tool_calls(resp.body, &tc) != 0) {
+        if (parse_tool_calls(msg_body, &tc) != 0) {
             printf("ERR Muse API response malformed\n");
             free(resp.body);
+            free(stream_json);
+            stream_free(&st);
             break;
         }
         /* The model's prose answer (phase 3, B1): extracted before
          * the body is freed. Only a no-tool round has one. */
         char *content = NULL;
         if (tc.len == 0)
-            content = parse_message_content(resp.body);
+            content = parse_message_content(msg_body);
         free(resp.body);
+        free(stream_json);
+        stream_free(&st);
         if (tc.len == 0) {
             /* The model made no tool calls: done. Its prose answer
              * (if any) is the turn's TEXT, carried to the daemon
@@ -2258,3 +2852,5 @@ done:
     free(final_text);
     return 0;
 }
+
+

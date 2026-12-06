@@ -2288,13 +2288,22 @@ static int write_all_quiet(int fd, const char *buf, size_t len)
  * log; it changes the marking only, never the grant decision. A
  * backend TEXT line is stashed in backend_text (phase 3, B1; first
  * one only, NULL when the caller does not want it) so the caller
- * can carry the turn's prose answer. */
+ * can carry the turn's prose answer. A backend PART line (P9b) is a
+ * slice of the model's prose arriving mid-turn: it is not an
+ * action, and on_part is called with it the moment it arrives (NULL
+ * when the caller does not stream — a SESSION, or a CHAT turn with
+ * no socket client — and the line is chatter there). The per-action
+ * budget still bounds the turn: a PART line is one more line read
+ * under the same deadline, like an action line. */
+typedef void (*part_fn)(void *ctx, const char *line);
+
 static int run_session(const char *backend_path, const char *task,
                        int timeout_s, size_t max_actions, int *allowed,
                        int *denied, int *failed, char *err,
                        size_t errcap, int via_relay,
                        char *backend_err, size_t backend_errcap,
-                       char *backend_text, size_t backend_textcap)
+                       char *backend_text, size_t backend_textcap,
+                       part_fn on_part, void *part_ctx)
 {
     *allowed = *denied = *failed = 0;
     if (backend_err && backend_errcap > 0)
@@ -2387,6 +2396,15 @@ static int run_session(const char *backend_path, const char *task,
             break;
         if (line[0] == '\0')
             continue;
+        /* P9b: a backend PART line is a slice of the model's prose
+         * arriving mid-turn — not an action, so it never reaches
+         * parse_action. The streaming caller forwards it at once;
+         * every other caller passes NULL and it is chatter. */
+        if (strncmp(line, "PART ", 5) == 0) {
+            if (on_part)
+                on_part(part_ctx, line);
+            continue;
+        }
         struct action a;
         if (parse_action(line, &a) != 0) {
             if (strncmp(line, "ERR ", 4) == 0)
@@ -2600,6 +2618,29 @@ static int chat_payload(struct chat *c, const char *msg, char *buf,
  * for audit marking and, for SESSION, the ai.relay transitions.
  * The control-serial caller passes 0. */
 typedef void (*reply_fn)(void *ctx, const char *line);
+
+/* P9b: forward one backend PART line to the CHAT client. The ctx is
+ * the client's reply pair (reply fn + its ctx); the line is written
+ * verbatim with its newline, so the CLI prints it the moment it
+ * arrives. A dead peer fails silently inside reply — the turn still
+ * completes, and the final OK line carries the whole TEXT. */
+struct part_fwd_ctx {
+    reply_fn reply;
+    void *ctx;
+};
+
+static void forward_part_line(void *p, const char *line)
+{
+    struct part_fwd_ctx *fwd = p;
+    char out[TEXT_CAP + 32];
+    size_t n = strlen(line);
+    if (n >= sizeof(out) - 1)
+        return; /* cannot happen: the read buffer bounds it */
+    memcpy(out, line, n);
+    out[n++] = '\n';
+    out[n] = '\0';
+    fwd->reply(fwd->ctx, out);
+}
 
 static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
                      int from_ctl, int via_relay)
@@ -2848,9 +2889,13 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
                                &allowed, &denied, &failed, err,
                                sizeof(err), via_relay,
                                backend_err, sizeof(backend_err),
-                               NULL, 0); /* SESSION takes no TEXT: the
-                                            prose answer is the CHAT
-                                            turn's, not a session's. */
+                               NULL, 0, NULL,
+                               NULL); /* SESSION takes no TEXT: the
+                                         prose answer is the CHAT
+                                         turn's, not a session's — and
+                                         it takes no PARTs either: the
+                                         relay and the CLI both read
+                                         one reply line. */
         if (via_relay)
             relay_set_state("idle");
         if (ssrc != 0) {
@@ -2895,7 +2940,9 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
      * daemon, like sessions. Same per-backend limits as ASK/SESSION
      * (D8: the timeout is a per-action budget), same grant checks at
      * every step (run_one_action, via run_session). Works on the
-     * control serial too. */
+     * control serial too. P9b: a turn streams — the backend's PART
+     * lines are forwarded to the socket client as they arrive, and
+     * the final OK line still carries the whole TEXT. */
     if (strcmp(line, "CHAT") == 0) {
         if (!arg) {
             if (from_ctl)
@@ -3063,11 +3110,21 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
         snprintf(g_chat_id, sizeof(g_chat_id), "%s", c->id);
         int allowed = 0, denied = 0, failed = 0;
         char err[256];
+        /* P9b: stream the turn's prose to the client as it arrives.
+         * The forwarder writes each PART line to the socket the
+         * moment the backend prints it; the final OK line still
+         * carries the whole TEXT. A relay-driven turn gets no PARTs:
+         * the relay reads one reply line, so a PART would read as
+         * the answer. The control serial has no reply at all. */
+        struct part_fwd_ctx fwd = { reply, ctx };
         int ssrc = run_session(backend_path, payload, timeout_s,
                                max_actions, &allowed, &denied, &failed,
                                err, sizeof(err), via_relay,
                                backend_err, sizeof(backend_err),
-                               backend_text, sizeof(backend_text));
+                               backend_text, sizeof(backend_text),
+                               (reply && !via_relay) ? forward_part_line
+                                                     : NULL,
+                               &fwd);
         g_chat_id[0] = '\0';
         if (via_relay)
             relay_set_state("idle");
