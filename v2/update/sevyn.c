@@ -468,6 +468,10 @@ static void print_usage(FILE *f)
             "                              it to appd; the loader checks\n"
             "                              the manifest, bundleHash and\n"
             "                              signature policy)\n"
+            "  sevyn app uninstall <id>\n"
+            "                              uninstall an installed app (hands\n"
+            "                              it to appd; protected and running\n"
+            "                              apps are refused)\n"
             "  sevyn app verify <bundle>\n"
             "                              verify a .sevyn bundle without\n"
             "                              installing it (prints id, name,\n"
@@ -11272,6 +11276,42 @@ static int cmd_app_install(int argc, char **argv)
     return print_reply(line);
 }
 
+/* `sevyn app uninstall <id>` hands the id to appd's UNINSTALL
+ * (the mirror of cmd_app_install above — the Store's Uninstall
+ * button runs this through its cli.exec permission; appd already
+ * speaks UNINSTALL, only the CLI forwarder was missing). The
+ * loader refuses protected apps and running apps. */
+static int cmd_app_uninstall(int argc, char **argv)
+{
+    if (argc != 4)
+        return usage();
+    int fd = connect_sock("SEVYN_APPS_SOCK", DEFAULT_APPS_SOCK);
+    if (fd < 0) {
+        fprintf(stderr, "error: cannot connect to appd (%s)\n",
+                DEFAULT_APPS_SOCK);
+        return 1;
+    }
+    char line[16384];
+    if (snprintf(line, sizeof(line), "UNINSTALL %s", argv[3]) >=
+        (int)sizeof(line)) {
+        fprintf(stderr, "error: app id too long\n");
+        close(fd);
+        return 1;
+    }
+    if (send_line(fd, line) != 0) {
+        fprintf(stderr, "error: cannot send UNINSTALL to appd\n");
+        close(fd);
+        return 1;
+    }
+    if (read_line(fd, line, sizeof(line)) <= 0) {
+        fprintf(stderr, "error: no reply from appd\n");
+        close(fd);
+        return 1;
+    }
+    close(fd);
+    return print_reply(line);
+}
+
 /* `sevyn app verify <bundle>`: fork/exec the loader (`sevyn-loader
  * verify <bundle>`), forward its stdout verbatim to our own stdout,
  * and return the loader's exit code (0 valid, 2 bad bundle, 3 policy
@@ -11336,6 +11376,8 @@ static int cmd_app(int argc, char **argv)
         return cmd_app_build(argc, argv);
     if (strcmp(argv[2], "install") == 0)
         return cmd_app_install(argc, argv);
+    if (strcmp(argv[2], "uninstall") == 0)
+        return cmd_app_uninstall(argc, argv);
     if (strcmp(argv[2], "verify") == 0)
         return cmd_app_verify(argc, argv);
     if (strcmp(argv[2], "close") == 0)
