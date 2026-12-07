@@ -33,8 +33,11 @@
 //     a menu gesture, never a tap, so it never fires onPress and
 //     never starts a text drag-select. It still focuses the hit view
 //     (a right-click on a TextInput puts the caret at the end —
-//     pinned by the unit-3 test). Views without onContextMenu ignore
-//     it. A ScrollView with onContextMenu is hit-testable through its
+//     pinned by the unit-3 test). A view without onContextMenu
+//     ignores the gesture entirely — except a TextInput, which gets
+//     the renderer's default Cut/Copy/Paste menu (clipboard fix 4a)
+//     when the app declares no onContextMenu of its own. A
+//     ScrollView with onContextMenu is hit-testable through its
 //     background rect (emitInstance), so empty list space can open a
 //     menu — without one it emits no hit rect at all (unit 10). A
 //     plain View with onContextMenu is hit-testable the same way
@@ -89,9 +92,15 @@
 // Backspace/Delete/typing replace it. Copy/paste/cut (gap unit 2):
 // Ctrl+C/X/V through the host clipboard (Sevyn.clipboardRead/Write),
 // operating on the selection — a collapsed selection copies/cuts the
-// whole value. An input with onInterruptRequest owns Ctrl+C instead
-// (gap unit 8): the Terminal's prompt — Ctrl+C is interrupt there,
-// not copy, so the callback fires and nothing is copied or typed.
+// whole value. A right-click on the input opens the same three
+// actions as a Genesis menu (clipboard fix 4a) when the app declares
+// no onContextMenu of its own; the menu pick runs the same helpers
+// as the keys, so the two paths can never disagree. An input with
+// onInterruptRequest owns Ctrl+C instead (gap unit 8): the
+// Terminal's prompt — Ctrl+C is interrupt there, not copy, so the
+// callback fires and nothing is copied or typed. The menu is a
+// cursor gesture, not a key, so it never fires the interrupt — the
+// Terminal's menu Copy is the same action as its Ctrl+Shift+C.
 // A Ctrl+letter that is not C/X/V/A/Z/Y/F/S is swallowed,
 // never typed.
 //
@@ -1484,12 +1493,17 @@ const KEYMAP = {
 // when the input has them (P1 — the Terminal recalls history),
 // otherwise they are swallowed exactly as before (the M4 behaviour,
 // kept); any other Ctrl+printable is swallowed, never typed.
-function handleTextInputKey(inst, ev) {
+// The edit closure for a TextInput: records one undo step, calls
+// onChangeText, and collapses the selection to the new caret.
+// Hoisted out of handleTextInputKey so the text context menu's
+// Cut/Paste (clipboard fix 4a) edits through the exact same step —
+// the two paths can never drift apart. It reads nothing from the
+// key handler's scope (value/multiline are not used — the caller
+// passes the next value explicitly), so the move is behaviour-
+// preserving for every existing call site.
+function textInputChanger(inst) {
   const props = inst.props || {};
-  const value = textInputValue(inst);
-  const multiline = !!props.multiline;
-  const offset = caretOffsetFor(inst);
-  const change = (next, nextOffset) => {
+  return (next, nextOffset) => {
     const prev = selectionRangeFor(inst);
     // Record the pre-edit state first: every edit through here is
     // one undo step, and a new edit clears the redo stack.
@@ -1507,6 +1521,61 @@ function handleTextInputKey(inst, ev) {
     inst.selectionEnd = caret;
     notifySelectionChange(inst, prev, { start: caret, end: caret });
   };
+}
+
+// Copy/cut/paste for a TextInput (gap unit 2), shared by Ctrl+C/X/V
+// in handleTextInputKey and the default text context menu
+// (clipboard fix 4a). Copy/cut operate on the selection — the whole
+// value when it is collapsed (selectionTextFor). Paste replaces the
+// selection with the clipboard text; a single-line input strips
+// newlines, a multiline one keeps them.
+function copyTextInput(inst) {
+  clipboardWrite(selectionTextFor(inst));
+}
+
+function cutTextInput(inst) {
+  const value = textInputValue(inst);
+  clipboardWrite(selectionTextFor(inst));
+  const change = textInputChanger(inst);
+  const { start, end } = selectionRangeFor(inst);
+  if (start !== end) {
+    change(value.slice(0, start) + value.slice(end), start);
+  } else if (value !== "") {
+    change("", 0);
+  }
+}
+
+function pasteTextInput(inst) {
+  const props = inst.props || {};
+  const multiline = !!props.multiline;
+  const value = textInputValue(inst);
+  const text = clipboardRead();
+  if (text === "") {
+    // Diagnostic, never contents: the clipboard text is
+    // never logged (gap unit 2). On-device this line says
+    // the key reached the app but there was nothing to
+    // paste — its absence says the key never arrived.
+    Sevyn.log("paste: clipboard empty");
+  }
+  if (text !== "") {
+    const { start, end } = selectionRangeFor(inst);
+    // A single-line input cannot hold a newline: strip it (a
+    // pasted key never has one; a pasted paragraph stays one
+    // line). Multiline keeps newlines.
+    const insert = multiline ? text : text.replace(/[\r\n]+/g, "");
+    textInputChanger(inst)(
+      value.slice(0, start) + insert + value.slice(end),
+      start + insert.length,
+    );
+  }
+}
+
+function handleTextInputKey(inst, ev) {
+  const props = inst.props || {};
+  const value = textInputValue(inst);
+  const multiline = !!props.multiline;
+  const offset = caretOffsetFor(inst);
+  const change = textInputChanger(inst);
   // Copy/paste/cut (gap unit 2) and select-all / undo / redo
   // (gap unit 4): Ctrl+A/Z/Y, using the modifier state unit 1 puts
   // on the event. A Ctrl+letter that is not C/X/V/A/Z/Y/F/S is
@@ -1554,45 +1623,23 @@ function handleTextInputKey(inst, ev) {
         // work from it), and Shift is the standard modifier that
         // keeps Ctrl+C free, as in every terminal. Without the
         // prop it is copy (gap unit 2): the selection (whole value
-        // when collapsed).
+        // when collapsed). The context menu's Copy (fix 4a) is a
+        // cursor gesture, not a key, so it never fires the
+        // interrupt either.
         if (typeof props.onInterruptRequest === "function" && !ev.shift) {
           props.onInterruptRequest();
           return true;
         }
-        clipboardWrite(selectionTextFor(inst));
+        copyTextInput(inst);
         return true;
       case 45: {
         // X — cut: copy, then delete the selection (or the whole value).
-        clipboardWrite(selectionTextFor(inst));
-        const { start, end } = selectionRangeFor(inst);
-        if (start !== end) {
-          change(value.slice(0, start) + value.slice(end), start);
-        } else if (value !== "") {
-          change("", 0);
-        }
+        cutTextInput(inst);
         return true;
       }
       case 47: {
         // V — paste: replace the selection with the clipboard text.
-        const text = clipboardRead();
-        if (text === "") {
-          // Diagnostic, never contents: the clipboard text is
-          // never logged (gap unit 2). On-device this line says
-          // the key reached the app but there was nothing to
-          // paste — its absence says the key never arrived.
-          Sevyn.log("paste: clipboard empty");
-        }
-        if (text !== "") {
-          const { start, end } = selectionRangeFor(inst);
-          // A single-line input cannot hold a newline: strip it (a
-          // pasted key never has one; a pasted paragraph stays one
-          // line). Multiline keeps newlines.
-          const insert = multiline ? text : text.replace(/[\r\n]+/g, "");
-          change(
-            value.slice(0, start) + insert + value.slice(end),
-            start + insert.length,
-          );
-        }
+        pasteTextInput(inst);
         return true;
       }
       default:
@@ -1907,6 +1954,162 @@ function isRightButton(ev) {
   return ev.button === 0x111 || ev.button === 2;
 }
 
+// Default text context menu (clipboard fix 4a): a right-click on a
+// TextInput that declares no onContextMenu of its own opens a
+// Genesis inline menu with Cut / Copy / Paste — the cursor path the
+// keyboard chords (Ctrl+C/X/V) never had. The items mirror the
+// keyboard actions exactly (the same copy/cut/paste helpers, the
+// same whole-value fallback for a collapsed selection), so the menu
+// can never disagree with the keys. Cut/Copy disable when there is
+// nothing to copy (empty value); Paste disables when the clipboard
+// is empty. The menu is a cursor gesture, not a key: it never fires
+// onInterruptRequest — the Terminal keeps plain Ctrl+C as interrupt
+// (gap unit 8) and its menu Copy is the same action as its
+// Ctrl+Shift+C.
+//
+// The host holds ONE menu-pick slot (see installMenuPickChain
+// below): the pick arrives through the renderer's dispatcher, which
+// consumes it when this menu is pending and forwards everything
+// else to the app's own onMenuPick handler (Files / Shell), so the
+// text menu and the app's menus share the slot without clobbering
+// each other. A pick or a dismiss settles the pending menu; a
+// second open cannot happen through the UI while one is pending
+// (Genesis grabs input while a menu is open).
+const TEXT_MENU_ID = "inline"; // the Genesis id for an ad-hoc popup
+// (menu-json.h: the host refuses "inline" as a registered menu id,
+// and the pick/dismiss events for an inline popup carry it).
+let pendingTextMenu = null; // { inst } while the text menu is open
+
+function textMenuItems(inst) {
+  const hasText = selectionTextFor(inst) !== "";
+  return [
+    { id: "cut", label: "Cut", disabled: !hasText },
+    { id: "copy", label: "Copy", disabled: !hasText },
+    { id: "", label: "", separator: true },
+    { id: "paste", label: "Paste", disabled: clipboardRead() === "" },
+  ];
+}
+
+function openTextContextMenu(inst, x, y) {
+  if (typeof Sevyn.openMenu !== "function") return false;
+  const ok = Sevyn.openMenu({ items: textMenuItems(inst), x, y });
+  Sevyn.log("MENU open text " + (ok ? "ok" : "failed"));
+  if (ok) pendingTextMenu = { inst };
+  return ok;
+}
+
+// Run one text-menu pick. Returns true when the pick belonged to
+// the pending text menu (consumed — the app handler must not also
+// see it), false when no text menu was pending.
+function dispatchTextMenuPick(item) {
+  const pending = pendingTextMenu;
+  pendingTextMenu = null;
+  if (!pending) return false;
+  const inst = pending.inst;
+  // The input must still be the focused one: Genesis grabs input
+  // while the menu is open, so focus cannot have moved — if it did
+  // (an unmount mid-menu), the pick is stale and runs nothing, but
+  // it is still consumed: it was this menu's pick, not the app's.
+  if (inst === focusedInstance) {
+    switch (item) {
+      case "cut":
+        cutTextInput(inst);
+        break;
+      case "copy":
+        copyTextInput(inst);
+        break;
+      case "paste":
+        pasteTextInput(inst);
+        break;
+      default:
+        break;
+    }
+    SevynReconciler.flushSyncWork();
+    presentRoot();
+  }
+  return true;
+}
+
+// The menu-pick chain (clipboard fix 4a): the host's onMenuPick /
+// onMenuDismiss slots hold ONE handler each (sevyn-rn-host.cc), so a
+// second onMenuPick call overwrites the first — if the renderer
+// subscribed at boot and Files / Shell subscribed after, one of the
+// two would lose every pick. The renderer chains them instead: app
+// code still calls Sevyn.onMenuPick(fn) exactly as before, but the
+// call now stores fn as the app handler and installs the renderer's
+// dispatcher as the host handler. The dispatcher consumes picks for
+// the pending text menu and forwards everything else — system-menu
+// picks, dock/desktop picks, Files picks — to the app handler
+// untouched. Same shape for dismiss: the pending text menu clears,
+// then the app handler runs. A throwing app handler is logged, not
+// fatal — one app's menu bug must not take the dispatcher down.
+// Installed once (render() can run again on a re-mount; re-wrapping
+// would chain the wrapper onto itself). The install must run before
+// any app effect registers (render() runs at module boot, app
+// effects run after mount), so the boot install below is the first
+// registration the host ever sees.
+let appMenuPickHandler = null;
+let appMenuDismissHandler = null;
+let menuPickChainInstalled = false;
+
+function dispatchMenuPick(ev) {
+  if (pendingTextMenu) {
+    if (ev && ev.menu === TEXT_MENU_ID && typeof ev.item === "string") {
+      dispatchTextMenuPick(ev.item);
+      return;
+    }
+    // A pick for another menu while a text menu is pending: the
+    // text menu is gone without a dismiss (defensive — Genesis
+    // grabs input while a menu is open, so this should not
+    // happen). Drop the stale pending and forward the pick.
+    pendingTextMenu = null;
+  }
+  if (typeof appMenuPickHandler === "function") {
+    try {
+      appMenuPickHandler(ev);
+    } catch (e) {
+      Sevyn.log("menu pick handler failed: " + (e && e.message ? e.message : String(e)));
+    }
+  }
+}
+
+function dispatchMenuDismiss(ev) {
+  pendingTextMenu = null;
+  if (typeof appMenuDismissHandler === "function") {
+    try {
+      appMenuDismissHandler(ev);
+    } catch (e) {
+      Sevyn.log(
+        "menu dismiss handler failed: " + (e && e.message ? e.message : String(e)),
+      );
+    }
+  }
+}
+
+function installMenuPickChain() {
+  if (menuPickChainInstalled) return;
+  if (typeof Sevyn.onMenuPick !== "function") return;
+  menuPickChainInstalled = true;
+  const hostOnMenuPick = Sevyn.onMenuPick;
+  const hostOnMenuDismiss =
+    typeof Sevyn.onMenuDismiss === "function" ? Sevyn.onMenuDismiss : null;
+  Sevyn.onMenuPick = (fn) => {
+    appMenuPickHandler = typeof fn === "function" ? fn : null;
+    hostOnMenuPick(dispatchMenuPick);
+  };
+  if (hostOnMenuDismiss) {
+    Sevyn.onMenuDismiss = (fn) => {
+      appMenuDismissHandler = typeof fn === "function" ? fn : null;
+      hostOnMenuDismiss(dispatchMenuDismiss);
+    };
+  }
+  // Install the dispatcher now, so a text-menu pick is routed even
+  // when the app never registers its own handler (a plain app with
+  // a TextInput and no menus of its own).
+  hostOnMenuPick(dispatchMenuPick);
+  if (hostOnMenuDismiss) hostOnMenuDismiss(dispatchMenuDismiss);
+}
+
 function handlePointer(ev) {
   // Drag-select (gap unit 3): a left-button press on a TextInput
   // starts a drag; motion extends the selection from the press
@@ -2104,7 +2307,10 @@ function handlePointer(ev) {
     // on a TextInput puts the caret at the end) but it never starts
     // a text drag-select and never fires onPress. Before this, a
     // right-click acted as a left-click. A view without
-    // onContextMenu ignores the gesture entirely.
+    // onContextMenu ignores the gesture entirely — except a
+    // TextInput, which gets the default Cut/Copy/Paste menu
+    // (clipboard fix 4a) when the app declares no onContextMenu
+    // of its own.
     focusInstance(inst);
     textDrag = null;
     textDragSource = null;
@@ -2112,6 +2318,8 @@ function handlePointer(ev) {
       inst.props.onContextMenu({
         nativeEvent: { x: ev.x, y: ev.y, button: ev.button },
       });
+    } else if (inst.type === "TextInput") {
+      openTextContextMenu(inst, ev.x, ev.y);
     }
   } else {
     // The selection is read BEFORE focusInstance: focusing a
@@ -2857,6 +3065,10 @@ function render(element, options) {
   Sevyn.onPointer(handlePointer);
   Sevyn.onKey(handleKey);
   Sevyn.onStatus(handleStatus);
+  // Menu picks (clipboard fix 4a): chain the host's single
+  // onMenuPick / onMenuDismiss slots so the renderer's text menu
+  // and the app's own menus share them (installMenuPickChain).
+  installMenuPickChain();
   if (typeof Sevyn.onDragDrop === "function") Sevyn.onDragDrop(handleDragDrop);
   // The renderer's own text-drag listener joins the same fan-out
   // handleDragDrop runs (the host holds ONE drag-drop handler, so a

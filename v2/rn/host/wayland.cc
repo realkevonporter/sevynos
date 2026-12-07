@@ -1485,10 +1485,32 @@ void Wayland::maybeCreateDataDevice() {
   wl_data_device_add_listener(dataDevice_, &kDataDeviceListener, this);
 }
 
-void Wayland::setClipboardText(const std::string& text) {
+bool Wayland::setClipboardText(const std::string& text) {
   clipboard_.set(text);
-  if (!dataDevice_)
-    return; // No manager (or headless): the local cache is the clipboard.
+  if (!dataDevice_) {
+    // No data device (no manager, or headless): nothing was offered
+    // to any compositor, so the local cache is the whole clipboard
+    // and no other client can see the text. The caller reports this
+    // instead of claiming success — the old silent drop made a
+    // compositor-side failure invisible (clipboard fix 4b).
+    logLine("WAYLAND clipboard copy dropped: no data device");
+    return false;
+  }
+  if (!active_) {
+    // The compositor only lets the keyboard-focused client set the
+    // selection (Smithay enforces it): an unfocused offer is ignored
+    // server-side and the text stays in the local cache only. The
+    // offer is made anyway — the compositor decides — but the copy
+    // did not land, so this reports false.
+    logLine("WAYLAND clipboard copy offered while unfocused");
+  }
+  if (lastInputSerial_ == 0) {
+    // No input event has ever arrived, so the offer carries serial
+    // 0 — a compositor that validates the serial (Smithay) rejects
+    // it. The offer is made anyway; this line is the evidence when
+    // the paste side never sees it (clipboard fix 4b).
+    logLine("WAYLAND clipboard copy offered with no input serial yet");
+  }
   // Drop our previous offer first: destroying it clears the old
   // selection server-side, and the new offer below replaces it in
   // the same flush. Waiting for the compositor's `cancelled` event
@@ -1509,6 +1531,7 @@ void Wayland::setClipboardText(const std::string& text) {
   wl_data_source_offer(dataSource_, kClipboardTextMime);
   wl_data_device_set_selection(dataDevice_, dataSource_, lastInputSerial_);
   logLine("WAYLAND clipboard copy offered");
+  return active_;
 }
 
 bool Wayland::startFileDrag(const std::vector<std::string>& paths) {

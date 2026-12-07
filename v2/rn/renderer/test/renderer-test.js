@@ -1476,6 +1476,224 @@ check("context menu: right-click on a view without onContextMenu is a no-op", ()
   );
 });
 
+// --- Text context menu (clipboard fix 4a) ---------------------------
+// A right-click on a TextInput with no onContextMenu of its own
+// opens the renderer's default Cut/Copy/Paste menu (Sevyn.openMenu
+// with inline items); the pick dispatches through the renderer's
+// menu-pick chain, which consumes text-menu picks and forwards
+// everything else to the app's own onMenuPick handler (the Files /
+// Shell shape). The menu runs the same copy/cut/paste helpers as
+// Ctrl+C/X/V, so the two paths can never disagree.
+let textMenuValue = "";
+let termPromptValue = "";
+let textMenuInterrupt = 0;
+const textMenuEvents = [];
+function TextMenuApp() {
+  const [value, setValue] = React.useState("hello");
+  textMenuValue = value;
+  const [prompt, setPrompt] = React.useState("hello");
+  termPromptValue = prompt;
+  return h(
+    "View",
+    { style: { width: 1024, height: 768, backgroundColor: "#0b0b0f" } },
+    h("TextInput", {
+      value,
+      onChangeText: setValue,
+      placeholder: "type text",
+      style: {
+        width: 200,
+        height: 32,
+        backgroundColor: "#1f2937",
+        fontSize: 16,
+        color: "#ffffff",
+      },
+    }),
+    h("TextInput", {
+      value: prompt,
+      onChangeText: setPrompt,
+      placeholder: "terminal prompt",
+      onInterruptRequest: () => {
+        textMenuInterrupt++;
+      },
+      style: {
+        width: 200,
+        height: 32,
+        backgroundColor: "#312e81",
+        fontSize: 16,
+        color: "#ffffff",
+      },
+    }),
+    h("TextInput", {
+      value,
+      onChangeText: setValue,
+      placeholder: "custom menu",
+      onContextMenu: (ev) => {
+        textMenuEvents.push("custom:" + ev.nativeEvent.x + "," + ev.nativeEvent.y);
+      },
+      style: {
+        width: 200,
+        height: 32,
+        backgroundColor: "#111827",
+        fontSize: 16,
+        color: "#ffffff",
+      },
+    }),
+  );
+}
+
+function textMenuHit(color) {
+  const hit = lastPresent().ops.find(
+    (o) => o.type === "rect" && o.h === 32 && o.color === color,
+  );
+  assert.ok(hit, "text menu input hit rect exists (" + color + ")");
+  return hit;
+}
+function rightClickInput(color) {
+  const hit = textMenuHit(color);
+  Sevyn._openMenuCalls.length = 0;
+  pressButton(1, 1, 0x111, hit.nodeId);
+  return hit;
+}
+function fireMenuPick(item) {
+  Sevyn._handlers.menuPick({ menu: "inline", item });
+}
+function fireMenuDismiss() {
+  Sevyn._handlers.menuDismiss({ menu: "inline" });
+}
+
+renderer.update(h(TextMenuApp));
+
+check("text menu: right-click on a TextInput opens Cut/Copy/Paste", () => {
+  Sevyn.clipboardWrite("");
+  rightClickInput("#1f2937");
+  assert.equal(Sevyn._openMenuCalls.length, 1, "one menu opened");
+  const call = Sevyn._openMenuCalls[0];
+  assert.equal(call.x, 1, "menu anchored at the pointer x");
+  assert.equal(call.y, 1, "menu anchored at the pointer y");
+  const items = call.items;
+  assert.deepEqual(
+    items.map((i) => i.id),
+    ["cut", "copy", "", "paste"],
+    "Cut, Copy, separator, Paste",
+  );
+  assert.equal(items[0].disabled, false, "Cut enabled: the value is non-empty");
+  assert.equal(items[1].disabled, false, "Copy enabled: the value is non-empty");
+  assert.equal(items[2].separator, true, "separator between Copy and Paste");
+  assert.equal(items[3].disabled, true, "Paste disabled: the clipboard is empty");
+  // Settle the menu: a later check's "no text menu pending" pick
+  // must forward to the app, not be consumed by this menu.
+  fireMenuDismiss();
+});
+
+check("text menu: picks are chained — the app handler still gets non-text picks", () => {
+  const appPicks = [];
+  const appDismisses = [];
+  Sevyn.onMenuPick((ev) => appPicks.push(ev));
+  Sevyn.onMenuDismiss((ev) => appDismisses.push(ev));
+  // No text menu pending: an inline pick for another menu forwards.
+  fireMenuPick("files-copy");
+  assert.deepEqual(
+    appPicks.map((e) => e.item),
+    ["files-copy"],
+    "inline pick with no text menu pending forwarded to the app",
+  );
+  // A system-menu pick forwards too.
+  Sevyn._handlers.menuPick({ menu: "system", item: "about" });
+  assert.deepEqual(
+    appPicks.map((e) => e.item),
+    ["files-copy", "about"],
+    "system pick forwarded to the app",
+  );
+  // A text-menu pick is consumed by the renderer, not the app.
+  Sevyn.clipboardWrite("");
+  rightClickInput("#1f2937");
+  fireMenuPick("copy");
+  assert.equal(Sevyn.clipboardRead(), "hello", "menu Copy copied the value");
+  assert.deepEqual(
+    appPicks.map((e) => e.item),
+    ["files-copy", "about"],
+    "text-menu pick not forwarded to the app",
+  );
+  // A dismiss after the pick still reaches the app handler.
+  fireMenuDismiss();
+  assert.equal(appDismisses.length, 1, "dismiss forwarded to the app");
+});
+
+check("text menu: Copy copies, Paste pastes at the caret, Cut cuts", () => {
+  assert.equal(textMenuValue, "hello");
+  Sevyn.clipboardWrite("");
+  rightClickInput("#1f2937");
+  assert.equal(
+    Sevyn._openMenuCalls[0].items[3].disabled,
+    true,
+    "Paste disabled again with an empty clipboard",
+  );
+  fireMenuPick("copy");
+  assert.equal(Sevyn.clipboardRead(), "hello", "menu Copy wrote the whole value");
+  assert.equal(textMenuValue, "hello", "menu Copy did not change the value");
+  // The clipboard now holds text, so Paste enables on the next open.
+  rightClickInput("#1f2937");
+  assert.equal(
+    Sevyn._openMenuCalls[0].items[3].disabled,
+    false,
+    "Paste enabled once the clipboard holds text",
+  );
+  fireMenuPick("paste");
+  assert.equal(textMenuValue, "hellohello", "menu Paste appended at the caret");
+  rightClickInput("#1f2937");
+  fireMenuPick("cut");
+  assert.equal(Sevyn.clipboardRead(), "hellohello", "menu Cut copied before deleting");
+  assert.equal(textMenuValue, "", "menu Cut cleared the value");
+});
+
+check("text menu: empty value disables Cut/Copy, Paste restores", () => {
+  assert.equal(textMenuValue, "");
+  rightClickInput("#1f2937");
+  const items = Sevyn._openMenuCalls[0].items;
+  assert.equal(items[0].disabled, true, "Cut disabled: nothing to cut");
+  assert.equal(items[1].disabled, true, "Copy disabled: nothing to copy");
+  assert.equal(items[3].disabled, false, "Paste enabled: the clipboard holds text");
+  fireMenuPick("paste");
+  assert.equal(textMenuValue, "hellohello", "menu Paste restored the cut text");
+});
+
+check("text menu: a TextInput with onContextMenu keeps its own menu", () => {
+  textMenuEvents.length = 0;
+  rightClickInput("#111827");
+  assert.ok(textMenuEvents.includes("custom:1,1"), "the app's onContextMenu fired");
+  assert.equal(
+    Sevyn._openMenuCalls.length,
+    0,
+    "no default menu opened for the app-owned input",
+  );
+});
+
+check("text menu: Terminal input — menu Copy copies without interrupting", () => {
+  assert.equal(termPromptValue, "hello");
+  assert.equal(textMenuInterrupt, 0);
+  Sevyn.clipboardWrite("");
+  rightClickInput("#312e81");
+  fireMenuPick("copy");
+  assert.equal(Sevyn.clipboardRead(), "hello", "menu Copy copied the prompt");
+  assert.equal(termPromptValue, "hello", "menu Copy did not change the prompt");
+  assert.equal(textMenuInterrupt, 0, "menu Copy did not fire the interrupt");
+});
+
+check("text menu: dismiss clears the pending menu, a later pick forwards", () => {
+  const before = Sevyn.clipboardRead();
+  rightClickInput("#1f2937");
+  fireMenuDismiss();
+  fireMenuPick("copy");
+  assert.equal(
+    Sevyn.clipboardRead(),
+    before,
+    "pick after dismiss did not run the dead menu's Copy",
+  );
+});
+
+// Restore the shell tree for a clean end state.
+renderer.update(h(App));
+
 // --- Press modifiers (gap unit 13, audit #22) --------------------------
 // onPress receives the modifiers held at the moment of the press, so
 // a Ctrl/Cmd-click and a Shift-click are distinguishable from a plain
