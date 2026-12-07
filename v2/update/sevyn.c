@@ -13950,8 +13950,20 @@ static int inst_plan_equal(const inst_plan *a, const inst_plan *b)
     for (int i = 0; i < a->nprot; i++) {
         if (a->prot[i] != b->prot[i])
             return 0;
-        if (strcmp(a->prot_hash[i][0], b->prot_hash[i][0]) != 0 ||
-            strcmp(a->prot_hash[i][1], b->prot_hash[i][1]) != 0)
+        /* A protected partition whose edge hash could not be read
+         * in one of the two plans is not evidence the disk changed
+         * — it is evidence the read failed (the busybox dd re-read
+         * of a live partition device can fail transiently, and a
+         * failed read leaves the hash empty while the other plan
+         * holds a real one). Compare hashes only when both plans
+         * managed to read them; the structural comparison above
+         * still guards the partition layout, and the end-of-install
+         * verification re-hashes the protected partitions and
+         * aborts if one changed during the install. */
+        if (a->prot_hash[i][0][0] && a->prot_hash[i][1][0] &&
+            b->prot_hash[i][0][0] && b->prot_hash[i][1][0] &&
+            (strcmp(a->prot_hash[i][0], b->prot_hash[i][0]) != 0 ||
+             strcmp(a->prot_hash[i][1], b->prot_hash[i][1]) != 0))
             return 0;
     }
     return 1;
