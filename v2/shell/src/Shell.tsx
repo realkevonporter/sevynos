@@ -23,6 +23,7 @@ import { View, Text, Pressable } from "./host";
 import { Dock } from "./Dock";
 import { Onboarding } from "./Onboarding";
 import { AiButton } from "./AiButton";
+import { AiQuickAsk } from "./AiQuickAsk";
 import { APPS, MINI_PLAYER_APP_ID, type ShellApp } from "./apps";
 import {
   applyOrder,
@@ -178,6 +179,17 @@ export function Shell(): React.ReactElement {
     "ai.overlay"?: string;
   };
   const aiOpen = aiStatus["ai.overlay"] === "open";
+  // Quick Ask (redesign §8, fix #1): the transient popover above
+  // the AI disc. The shell owns open/closed — the popover lives in
+  // this process (the overlay only renders the sidebar) — and the
+  // handoff closes it as it opens the sidebar, so the two never
+  // overlap.
+  const [quickAsk, setQuickAsk] = React.useState(false);
+  function openSidebar() {
+    setQuickAsk(false);
+    setControlCenter(false);
+    Sevyn.setStatus("ai.overlay", "open");
+  }
   // Launcher (P3): the Spotlight panel / Launchpad grid. The
   // Launcher owns the query, the highlight, and the mode; the
   // shell owns open/closed (null = closed). Opening it closes the
@@ -974,7 +986,8 @@ export function Shell(): React.ReactElement {
           ) : null}
           {/* AI button: last child, so it paints over the desktop.
           The button hides while the sidebar is open — the sidebar
-          itself lives in the overlay process now (P9a). */}
+          itself lives in the overlay process now (P9a). A tap opens
+          the sidebar; a press-and-hold opens Quick Ask instead. */}
           {aiOpen ? null : (
             <AiButton
               mode={mode}
@@ -983,8 +996,23 @@ export function Shell(): React.ReactElement {
                 setControlCenter(false);
                 Sevyn.setStatus("ai.overlay", "open");
               }}
+              onQuickAsk={() => {
+                setControlCenter(false);
+                setQuickAsk(true);
+              }}
             />
           )}
+          {/* Quick Ask (redesign §8): the transient popover above
+          the disc. Last child, so its tap-outside underlay paints
+          over the desktop — and its own popover paints over that. */}
+          {quickAsk && !aiOpen ? (
+            <AiQuickAsk
+              mode={mode}
+              accent={accent}
+              onClose={() => setQuickAsk(false)}
+              onOpenSidebar={openSidebar}
+            />
+          ) : null}
           {/* Launcher (P3): Spotlight + Launchpad grid. Last child,
           so it paints over the desktop, like ControlCenter.
           Result activation reuses the existing paths:

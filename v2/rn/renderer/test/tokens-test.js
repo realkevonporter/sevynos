@@ -66,6 +66,18 @@ check("spot values read back through the token paths", () => {
   assert.equal(tokens.chat.bubblePadY, 12);
   assert.equal(tokens.chat.bubbleTintAlpha.light, 0.15);
   assert.equal(tokens.chat.buttonSize, 56);
+  // AI shell redesign (report §8): GOD pill 20px, full-screen
+  // centres a 680px column with bubbles capped at 520px, builder
+  // preview tile 48px, Quick Ask 320×160 on a 500ms hold.
+  assert.equal(tokens.chat.godPillHeight, 20);
+  assert.equal(tokens.chat.fullscreenColumnWidth, 680);
+  assert.equal(tokens.chat.fullscreenBubbleMaxWidth, 520);
+  assert.equal(tokens.chat.previewTileSize, 48);
+  assert.equal(tokens.chat.quickAskWidth, 320);
+  assert.equal(tokens.chat.quickAskHeight, 160);
+  assert.equal(tokens.chat.quickAskHoldMs, 500);
+  assert.equal(tokens.chat.quickAskBottom, 96);
+  assert.equal(tokens.chat.quickAskRight, 24);
 });
 
 console.log("\n" + passed + " tokens checks passed");
