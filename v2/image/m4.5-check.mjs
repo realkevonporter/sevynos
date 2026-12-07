@@ -154,51 +154,131 @@ function countColor(img, r, g, b, tol = 10, box = null) {
   return n;
 }
 
-// Find an app window's header bar (a solid 40px band of the given
-// colour, 800px wide) and return its bounds.
-// S3 — frame-aware window finder. The band this returns is the
-// compositor FRAME title bar: 40px of the app's frame colour at
-// the window's top (Genesis FRAME_TITLE_BAR_HEIGHT), not a
-// client-drawn header — S2 removed the apps' own headers, so the
-// frame band is the only app-colour band a window has. The band is
-// CLAMPED to exactly 40 rows: the client body below the frame can
-// share the frame colour (Terminal body == frame colour), so the
-// scan's last matching row runs into the body — without the clamp
-// the rect is the window body's extent, not the frame. The frame's
-// top edge is `top − 1` (the 1px top border), its left edge
-// `left − 1` and right edge `right + 1` (the 1px side borders).
+// Find an app window's top band (a solid 40px band of the window
+// body colour, 800px wide) and return its bounds.
+//
+// Weston guest, no Genesis frame: the m4/m4.5/m5 guests run Weston,
+// not Genesis (build-m4-image.sh starts `weston
+// --backend=drm-backend.so --renderer=pixman`, and the boot log
+// prints "GENESIS unavailable; using CPU painter"), so no compositor
+// frame is ever drawn. S2 removed the apps' own 40px headers and the
+// S3 band this used to scan for — 40px of the app's registered
+// colour, the Genesis frame title bar — does not exist in these
+// guests. The windows ARE on screen (Settings/Files/Browser all
+// paint, 800x500) but frameless: the client body starts at the
+// window's top edge. The only solid band a window has is its own
+// body, so the scan looks for that: every app's dark body is exactly
+// #111827 (tokens.color.dark.appBody). The band is still CLAMPED to
+// exactly 40 rows: the scan's last matching row runs into the body,
+// so without the clamp the rect is the window body's extent, not
+// its top band. The band is the geometry anchor the rest of the
+// check clicks from — `top` is the window's top edge and `bottom`
+// is top + 39 — so the offsets below are client offsets from the
+// window top, NOT frame offsets: the client starts at the window
+// top, 40px higher than the old frame model assumed.
+// The match is TIGHT (tol=2, not 10): the wallpaper's dark band
+// reads (17,24,42) — blue off by 3 — and at tol=10 it counts as
+// body pixels across the full screen width (the m5 wallpaper
+// pollution), so a loose match finds the wallpaper, not a window.
+// At tol=2 the bare desktop has no matching row at all (verified on
+// the failing runs' screenshots), while every window's top rows are
+// exactly #111827. The Terminal kept passing under the old code only
+// because its body IS #111827 — the old scan was matching its body,
+// not a frame; Settings (#6b7280), Files (#3b82f6) and Browser
+// (#0ea5e9) have no such band and could never match.
+// Left/right come from the band rows only, and from each row's
+// LONGEST body-colour run — not from the min/max over all matching
+// pixels. Two reasons: a single stray wallpaper pixel in the body
+// colour drags a min/max edge hundreds of px out (the Terminal's
+// band rows on the failing runs carry exactly one such pixel each,
+// e.g. x1132 on m4-shot-terminal.ppm), and text in the band splits
+// the run, so the longest run is the window on most rows while a
+// stray pixel never is. The min over rows of the longest run's left
+// edge is the window's left (blank rows anchor it); the max of the
+// longest run's right edge is its right. (The median of the longest
+// runs would misplace a text-heavy band — m4.5's Terminal band
+// medians to x343 instead of x103 — so min/max over the longest
+// runs, not the median, is the rule here.)
+// `before` (optional) is the frame from just before this app was
+// launched. When it is given, the band must hold new body pixels —
+// pixels that are body colour here but were not there — or the
+// finder returns null: without it, a launch that never happened
+// would still "match" the window already on screen (in m4.5 the
+// Terminal is up under every Files launch). A real launch puts
+// thousands of new body pixels in the band (measured 7640+ on the
+// failing runs' screenshots, ~30000 with a fresh before-frame); a
+// window that never launched puts ~0 there (a scrolling Terminal
+// puts ~1000 at most across a whole section). Call sites that only
+// ask "is the window still up" (the Terminal checks, the Files
+// probe loop, the nightly re-find) pass no `before`.
 const FRAME_TITLE_BAR_HEIGHT = 40;
-function findWindowHeader(img, r, g, b) {
+const WINDOW_BODY = [17, 24, 39];
+const WINDOW_BODY_TOL = 2;
+const NEW_WINDOW_MIN_NEW_BODY_PX = 3000;
+function isWindowBody(img, x, y) {
+  const i = (y * img.width + x) * 3;
+  return (
+    Math.abs(img.pixels[i] - WINDOW_BODY[0]) <= WINDOW_BODY_TOL &&
+    Math.abs(img.pixels[i + 1] - WINDOW_BODY[1]) <= WINDOW_BODY_TOL &&
+    Math.abs(img.pixels[i + 2] - WINDOW_BODY[2]) <= WINDOW_BODY_TOL
+  );
+}
+function findWindowHeader(img, before = null) {
   const { width: W, pixels } = img;
+  const rows = [];
   let top = -1;
-  let bottom = -1;
-  let left = W;
-  let right = -1;
   for (let y = 48; y < 672; y++) {
     let n = 0;
-    let rowLeft = W;
-    let rowRight = -1;
-    for (let x = 0; x < W; x++) {
-      const i = (y * W + x) * 3;
-      if (
-        Math.abs(pixels[i] - r) <= 10 &&
-        Math.abs(pixels[i + 1] - g) <= 10 &&
-        Math.abs(pixels[i + 2] - b) <= 10
-      ) {
+    let bestRunLeft = W;
+    let bestRunRight = -1;
+    let bestRunLen = 0;
+    let runStart = -1;
+    // x === W is a sentinel that closes any open run.
+    for (let x = 0; x <= W; x++) {
+      let m = false;
+      if (x < W) {
+        const i = (y * W + x) * 3;
+        m =
+          Math.abs(pixels[i] - WINDOW_BODY[0]) <= WINDOW_BODY_TOL &&
+          Math.abs(pixels[i + 1] - WINDOW_BODY[1]) <= WINDOW_BODY_TOL &&
+          Math.abs(pixels[i + 2] - WINDOW_BODY[2]) <= WINDOW_BODY_TOL;
+      }
+      if (m) {
         n++;
-        if (x < rowLeft) rowLeft = x;
-        if (x > rowRight) rowRight = x;
+        if (runStart < 0) runStart = x;
+      } else if (runStart >= 0) {
+        const runLen = x - runStart;
+        if (runLen > bestRunLen) {
+          bestRunLen = runLen;
+          bestRunLeft = runStart;
+          bestRunRight = x - 1;
+        }
+        runStart = -1;
       }
     }
-    if (n > 700) {
-      if (top < 0) top = y;
-      bottom = y;
-      if (rowLeft < left) left = rowLeft;
-      if (rowRight > right) right = rowRight;
-    }
+    rows.push({ n, runLeft: bestRunLeft, runRight: bestRunRight });
+    if (n > 700 && top < 0) top = y;
   }
   if (top < 0) return null;
-  bottom = top + FRAME_TITLE_BAR_HEIGHT - 1;
+  const bottom = top + FRAME_TITLE_BAR_HEIGHT - 1;
+  let left = W;
+  let right = -1;
+  for (let y = top; y <= bottom; y++) {
+    const row = rows[y - 48];
+    if (row.n > 700) {
+      if (row.runLeft < left) left = row.runLeft;
+      if (row.runRight > right) right = row.runRight;
+    }
+  }
+  if (before) {
+    let fresh = 0;
+    for (let y = top; y <= bottom; y++) {
+      for (let x = left; x <= right; x++) {
+        if (isWindowBody(img, x, y) && !isWindowBody(before, x, y)) fresh++;
+      }
+    }
+    if (fresh < NEW_WINDOW_MIN_NEW_BODY_PX) return null;
+  }
   return { top, bottom, left, right };
 }
 
@@ -775,7 +855,7 @@ async function main() {
   await sleep(800);
   const shotTerm = await shot(b.qmp, join(OUT, "m4.5-shot-terminal.ppm"));
   // The Terminal window header is #111827.
-  const termHeader = findWindowHeader(shotTerm, 17, 24, 39);
+  const termHeader = findWindowHeader(shotTerm);
   check("terminal: window on screen (header found)", !!termHeader);
   if (termHeader) {
     // Click the prompt input (bottom row of the 800x500 window).
@@ -816,6 +896,9 @@ async function main() {
       `changed=${repainted}px`,
     );
   }
+  // The before-frame is the finder's proof the Files window
+  // appeared for this launch (see findWindowHeader).
+  const shotBeforeFilesA = await shot(b.qmp, join(OUT, "m4.5-shot-before-files-a.ppm"));
   {
     // Capture `before` first: the launch wait must find THIS launch,
     // not the stale line from the earlier step (waitForLog defaults
@@ -852,8 +935,9 @@ async function main() {
   }
   await sleep(800);
   const shotFilesA = await shot(b.qmp, join(OUT, "m4.5-shot-files-a.ppm"));
-  // The Files window header is its registered colour #3b82f6.
-  const filesHeaderA = findWindowHeader(shotFilesA, 59, 130, 246);
+  // The Files window's top band is its body colour (see
+  // findWindowHeader — no frame is drawn in this guest).
+  const filesHeaderA = findWindowHeader(shotFilesA, shotBeforeFilesA);
   check("ai-a: Files window on screen after the AI launch", !!filesHeaderA);
   {
     const closed = await appdCmd(b, "CLOSE files", /APPD CLOSE OK files/);
@@ -866,7 +950,7 @@ async function main() {
   // typing straight after the CLOSE drops the first keystrokes (the
   // first run lost "ai " this way and executed a bare `ask`).
   const shotTermB = await shot(b.qmp, join(OUT, "m4.5-shot-terminal-b.ppm"));
-  const termHeaderB = findWindowHeader(shotTermB, 17, 24, 39);
+  const termHeaderB = findWindowHeader(shotTermB);
   check("boundary: Terminal window still up for the boundary step", !!termHeaderB);
   if (termHeaderB) {
     await moveTo(
@@ -923,6 +1007,12 @@ async function main() {
 
   // 4. Swap through the Settings UI: Tab x11 to plan-ai + Enter, then
   // read the new selection back over the aid control serial.
+  // The before-frame is the finder's proof the window appeared for
+  // this launch (see findWindowHeader).
+  const shotBeforeSettings = await shot(
+    b.qmp,
+    join(OUT, "m4.5-shot-before-settings.ppm"),
+  );
   {
     const launched = await appdCmd(b, "LAUNCH settings", /APPD LAUNCH OK settings/);
     check("settings: LAUNCH accepted", !!launched, launched || "");
@@ -935,9 +1025,10 @@ async function main() {
   }
   await sleep(800);
   const shotSettings = await shot(b.qmp, join(OUT, "m4.5-shot-settings.ppm"));
-  // The Settings window header is its registered colour #6b7280.
-  // Click the header title (left of the X) to activate the surface.
-  const settingsHeader = findWindowHeader(shotSettings, 107, 113, 128);
+  // The Settings window's top band is its body colour (see
+  // findWindowHeader — no frame is drawn in this guest).
+  // Click the window's top area to activate the surface.
+  const settingsHeader = findWindowHeader(shotSettings, shotBeforeSettings);
   check("settings: window on screen (header found)", !!settingsHeader);
   if (settingsHeader) {
     await moveTo(
@@ -992,7 +1083,7 @@ async function main() {
   // 5. Backend B (plan-ai) via the Terminal: same boot, no rebuild,
   // no code change — the same connector, a different AI.
   const shotTerm2 = await shot(b.qmp, join(OUT, "m4.5-shot-terminal-2.ppm"));
-  const termHeader2 = findWindowHeader(shotTerm2, 17, 24, 39);
+  const termHeader2 = findWindowHeader(shotTerm2);
   check("ai-b: Terminal window still up after the swap", !!termHeader2);
   if (termHeader2) {
     // Re-focus the Terminal input (Settings was on top).
@@ -1006,6 +1097,9 @@ async function main() {
     await click();
     await sleep(300);
   }
+  // The before-frame is the finder's proof the Files window
+  // appeared for this launch (see findWindowHeader).
+  const shotBeforeFilesB = await shot(b.qmp, join(OUT, "m4.5-shot-before-files-b.ppm"));
   {
     const beforeLaunch = logLines(b.logPath).length;
     const { exec, hit } = await termCmd(
@@ -1044,7 +1138,7 @@ async function main() {
   }
   await sleep(800);
   const shotFilesB = await shot(b.qmp, join(OUT, "m4.5-shot-files-b.ppm"));
-  const filesHeaderB = findWindowHeader(shotFilesB, 59, 130, 246);
+  const filesHeaderB = findWindowHeader(shotFilesB, shotBeforeFilesB);
   check("ai-b: Files window on screen after plan-ai's launch", !!filesHeaderB);
   {
     const closed = await appdCmd(b, "CLOSE files", /APPD CLOSE OK files/);
@@ -1060,7 +1154,7 @@ async function main() {
   //    key is a fake one — the mock never validates it; without any
   //    key the backend fails closed (no actions), which is the point.
   const shotTerm3 = await shot(b.qmp, join(OUT, "m4.5-shot-terminal-3.ppm"));
-  const termHeader3 = findWindowHeader(shotTerm3, 17, 24, 39);
+  const termHeader3 = findWindowHeader(shotTerm3);
   check("muse-ai: Terminal window still up", !!termHeader3);
   if (termHeader3) {
     // Re-focus the Terminal input (Files was on top).
@@ -1100,6 +1194,9 @@ async function main() {
     check("muse-ai: `ai status` runs (EXEC 0)", !!stExec, stExec || "");
     check("muse-ai: muse-ai is the selected backend", !!hit, hit || "");
   }
+  // The before-frame is the finder's proof the Files window
+  // appeared for this launch (see findWindowHeader).
+  const shotBeforeFilesC = await shot(b.qmp, join(OUT, "m4.5-shot-before-files-c.ppm"));
   {
     const beforeLaunch = logLines(b.logPath).length;
     const { exec, hit } = await termCmd(
@@ -1134,7 +1231,7 @@ async function main() {
   }
   await sleep(800);
   const shotFilesC = await shot(b.qmp, join(OUT, "m4.5-shot-files-c.ppm"));
-  const filesHeaderC = findWindowHeader(shotFilesC, 59, 130, 246);
+  const filesHeaderC = findWindowHeader(shotFilesC, shotBeforeFilesC);
   check("muse-ai: Files window on screen after muse-ai's launch", !!filesHeaderC);
   {
     const closed = await appdCmd(b, "CLOSE files", /APPD CLOSE OK files/);
@@ -1155,7 +1252,7 @@ async function main() {
     // the typed command goes nowhere — the session never starts
     // (M4.5 failed on the first round for exactly this).
     const shotTerm4 = await shot(b.qmp, join(OUT, "m4.5-shot-terminal-4.ppm"));
-    const termHeader4 = findWindowHeader(shotTerm4, 17, 24, 39);
+    const termHeader4 = findWindowHeader(shotTerm4);
     check("muse-ai session: Terminal window still up", !!termHeader4);
     if (termHeader4) {
       await moveTo(
@@ -1239,7 +1336,7 @@ async function main() {
     // Re-focus the Terminal input first (same as §7: a typed
     // command that goes nowhere fails silently).
     const shotTerm6 = await shot(b.qmp, join(OUT, "m4.5-shot-terminal-6.ppm"));
-    const termHeader6 = findWindowHeader(shotTerm6, 17, 24, 39);
+    const termHeader6 = findWindowHeader(shotTerm6);
     check("chat: Terminal window still up", !!termHeader6);
     if (termHeader6) {
       await moveTo(
@@ -1346,7 +1443,7 @@ async function main() {
     // Re-focus the Terminal input now that it is on top again
     // (same as §7: without this the typed command goes nowhere).
     const shotTerm7 = await shot(b.qmp, join(OUT, "m4.5-shot-terminal-7.ppm"));
-    const termHeader7 = findWindowHeader(shotTerm7, 17, 24, 39);
+    const termHeader7 = findWindowHeader(shotTerm7);
     check("chat: Terminal window still up after closing Music", !!termHeader7);
     if (termHeader7) {
       await moveTo(
@@ -1380,7 +1477,7 @@ async function main() {
     // Re-focus the Terminal input first (same as §7: a typed
     // command that goes nowhere fails silently).
     const shotTerm5 = await shot(b.qmp, join(OUT, "m4.5-shot-terminal-5.ppm"));
-    const termHeader5 = findWindowHeader(shotTerm5, 17, 24, 39);
+    const termHeader5 = findWindowHeader(shotTerm5);
     check("god mode: Terminal window still up", !!termHeader5);
     if (termHeader5) {
       await moveTo(
@@ -1592,7 +1689,7 @@ async function main() {
   {
     // Re-focus the Terminal input first (same as §7/§8).
     const shotTerm6 = await shot(b.qmp, join(OUT, "m4.5-shot-terminal-6.ppm"));
-    const termHeader6 = findWindowHeader(shotTerm6, 17, 24, 39);
+    const termHeader6 = findWindowHeader(shotTerm6);
     check("relay: Terminal window still up", !!termHeader6);
     if (termHeader6) {
       await moveTo(

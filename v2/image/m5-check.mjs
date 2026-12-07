@@ -279,19 +279,81 @@ function countColor(img, r, g, b, tol = 10, box = null) {
 // `top`/`bottom` are unchanged (first/last row over 700px);
 // `bottom` is still the band end, not the window's true bottom
 // edge (see refocusFirstAttemptSafe).
-// S3 — frame-aware window finder. The band this returns is the
-// compositor FRAME title bar: 40px of the app's frame colour at
-// the window's top (Genesis FRAME_TITLE_BAR_HEIGHT), not a
-// client-drawn header — S2 removed the apps' own headers, so the
-// frame band is the only app-colour band a window has. The band is
-// CLAMPED to exactly 40 rows: the client body below the frame can
-// share the frame colour (Terminal body == frame colour), so the
-// scan's last matching row runs into the body — without the clamp
-// the rect is the window body's extent, not the frame. The frame's
-// top edge is `top − 1` (the 1px top border), its left edge
-// `left − 1` and right edge `right + 1` (the 1px side borders).
+// Find an app window's top band (a solid 40px band of the window
+// body colour, 800px wide) and return its bounds.
+//
+// Weston guest, no Genesis frame: the m4/m4.5/m5 guests run Weston,
+// not Genesis (build-m4-image.sh starts `weston
+// --backend=drm-backend.so --renderer=pixman`, and the boot log
+// prints "GENESIS unavailable; using CPU painter"), so no compositor
+// frame is ever drawn. S2 removed the apps' own 40px headers and the
+// S3 band this used to scan for — 40px of the app's registered
+// colour, the Genesis frame title bar — does not exist in these
+// guests. The windows ARE on screen (Settings/Files/Browser all
+// paint, 800x500) but frameless: the client body starts at the
+// window's top edge. The only solid band a window has is its own
+// body, so the scan looks for that: every app's dark body is exactly
+// #111827 (tokens.color.dark.appBody). The band is still CLAMPED to
+// exactly 40 rows: the scan's last matching row runs into the body,
+// so without the clamp the rect is the window body's extent, not
+// its top band. The band is the geometry anchor the rest of the
+// check clicks from — `top` is the window's top edge and `bottom`
+// is top + 39 — so the offsets below are client offsets from the
+// window top, NOT frame offsets: the client starts at the window
+// top, 40px higher than the old frame model assumed.
+// The match is TIGHT (tol=2, not 10): the wallpaper's dark band
+// reads (17,24,42) — blue off by 3 — and at tol=10 it counts as
+// body pixels across the full screen width (the m5 wallpaper
+// pollution), so a loose match finds the wallpaper, not a window.
+// At tol=2 the bare desktop has no matching row at all (verified on
+// the failing runs' screenshots), while every window's top rows are
+// exactly #111827. The Terminal kept passing under the old code only
+// because its body IS #111827 — the old scan was matching its body,
+// not a frame; Settings (#6b7280), Files (#3b82f6) and Browser
+// (#0ea5e9) have no such band and could never match.
+// Left/right come from the band rows only, and from each row's
+// LONGEST body-colour run — not from the min/max over all matching
+// pixels. Two reasons: a single stray wallpaper pixel in the body
+// colour drags a min/max edge hundreds of px out (the Terminal's
+// band rows on the failing runs carry exactly one such pixel each,
+// e.g. x1132 on m4-shot-terminal.ppm), and text in the band splits
+// the run, so the longest run is the window on most rows while a
+// stray pixel never is. The min over rows of the longest run's left
+// edge is the window's left (blank rows anchor it); the max of the
+// longest run's right edge is its right. (The median of the longest
+// runs would misplace a text-heavy band — m4.5's Terminal band
+// medians to x343 instead of x103 — so min/max over the longest
+// runs, not the median, is the rule here.)
+// `before` (optional) is the frame from just before this app was
+// launched. When it is given, the band must hold new body pixels —
+// pixels that are body colour here but were not there — or the
+// finder returns null: without it, a launch that never happened
+// would still "match" the window already on screen (in m4.5 the
+// Terminal is up under every Files launch). A real launch puts
+// thousands of new body pixels in the band (measured 7640+ on the
+// failing runs' screenshots, ~30000 with a fresh before-frame); a
+// window that never launched puts ~0 there (a scrolling Terminal
+// puts ~1000 at most across a whole section). Call sites that only
+// ask "is the window still up" (the Terminal checks, the Files
+// probe loop, the nightly re-find) pass no `before`.
+// The per-row longest-run tracking and the >1000px median
+// fallback below are unchanged: they guard the band's left/right
+// against a second window's body in the band rows (the wallpaper
+// pollution they were built for is gone at tol=2, but the
+// same-colour-window case is not).
 const FRAME_TITLE_BAR_HEIGHT = 40;
-function findWindowHeader(img, r, g, b) {
+const WINDOW_BODY = [17, 24, 39];
+const WINDOW_BODY_TOL = 2;
+const NEW_WINDOW_MIN_NEW_BODY_PX = 3000;
+function isWindowBody(img, x, y) {
+  const i = (y * img.width + x) * 3;
+  return (
+    Math.abs(img.pixels[i] - WINDOW_BODY[0]) <= WINDOW_BODY_TOL &&
+    Math.abs(img.pixels[i + 1] - WINDOW_BODY[1]) <= WINDOW_BODY_TOL &&
+    Math.abs(img.pixels[i + 2] - WINDOW_BODY[2]) <= WINDOW_BODY_TOL
+  );
+}
+function findWindowHeader(img, before = null) {
   const { width: W, pixels } = img;
   let top = -1;
   let bottom = -1;
@@ -316,9 +378,9 @@ function findWindowHeader(img, r, g, b) {
       if (x < W) {
         const i = (y * W + x) * 3;
         m =
-          Math.abs(pixels[i] - r) <= 10 &&
-          Math.abs(pixels[i + 1] - g) <= 10 &&
-          Math.abs(pixels[i + 2] - b) <= 10;
+          Math.abs(pixels[i] - WINDOW_BODY[0]) <= WINDOW_BODY_TOL &&
+          Math.abs(pixels[i + 1] - WINDOW_BODY[1]) <= WINDOW_BODY_TOL &&
+          Math.abs(pixels[i + 2] - WINDOW_BODY[2]) <= WINDOW_BODY_TOL;
       }
       if (m) {
         n++;
@@ -348,39 +410,35 @@ function findWindowHeader(img, r, g, b) {
     });
   }
   if (top < 0) return null;
-  // The frame title bar is exactly FRAME_TITLE_BAR_HEIGHT rows:
-  // clamp the band so a same-colour body below the frame cannot
-  // extend it (see the header comment).
+  // The top band is exactly FRAME_TITLE_BAR_HEIGHT rows:
+  // clamp the band so the body below it cannot extend it
+  // (see the header comment).
   bottom = top + FRAME_TITLE_BAR_HEIGHT - 1;
-  // Left/right start as the min/max over all matching pixels in
-  // the header band — correct while no wallpaper colour shares
-  // the window's range (a title in the header does not move it:
-  // matching pixels still sit at the window's edges).
+  // Left/right start as the min/max over the band rows' longest
+  // runs — the window's edges, not the min/max over all matching
+  // pixels (see the header comment: a single stray wallpaper pixel
+  // in the body colour would drag a min/max edge hundreds of px
+  // out, and text in the band splits the run, so the longest run
+  // is the window on most rows).
   let left = W;
   let right = -1;
   for (let y = top; y <= bottom; y++) {
     const row = rows[y - 48];
     if (row.n > 700) {
-      if (row.left < left) left = row.left;
-      if (row.right > right) right = row.right;
+      if (row.runLeft < left) left = row.runLeft;
+      if (row.runRight > right) right = row.runRight;
     }
   }
-  // A wallpaper band in the window's colour range pollutes the
-  // min/max: the #146 default wallpaper's horizon band renders
-  // inside (17,24,39)±10 across the full screen width, so the
-  // min/max is the whole desktop (left 0, right ~1149), not the
-  // Terminal window — refocus clicks then land on bare desktop
-  // (which hides the windows) and on the dock (which launches
-  // Calculator), and the Terminal rect subtracts the whole
-  // Chromium viewport in M5. These app windows are ~800px wide,
-  // so a rect over 1000px wide is a wallpaper band, not a
-  // window: fall back to the median of the header band's
-  // per-row longest run, which is the window on most rows (the
-  // polluted rows are a minority of the band). The fallback runs
-  // ONLY for a polluted rect — an unpolluted window keeps its
-  // min/max rect exactly, because a longest-run median would
-  // misplace a header whose title splits the run (the Browser
-  // header's left edge reads 225/370 instead of 107).
+  // A rect over 1000px wide is two windows' bodies merged into
+  // one run on the band rows (a window under this one, contiguous
+  // in x with it), not a window — these app windows are ~800px
+  // wide: fall back to the median of the header band's per-row
+  // longest run, which is the window on most rows (the merged rows
+  // are a minority of the band). The fallback runs ONLY for a
+  // polluted rect — an unpolluted window keeps its min/max rect
+  // exactly, because a longest-run median would misplace a band
+  // whose text splits the run (the Terminal band medians to x343
+  // instead of x103 on m4.5-shot-terminal-b.ppm).
   if (right - left > 1000) {
     const bandLefts = [];
     const bandRights = [];
@@ -401,6 +459,15 @@ function findWindowHeader(img, r, g, b) {
       right = median(bandRights);
     }
   }
+  if (before) {
+    let fresh = 0;
+    for (let y = top; y <= bottom; y++) {
+      for (let x = left; x <= right; x++) {
+        if (isWindowBody(img, x, y) && !isWindowBody(before, x, y)) fresh++;
+      }
+    }
+    if (fresh < NEW_WINDOW_MIN_NEW_BODY_PX) return null;
+  }
   return { top, bottom, left, right };
 }
 
@@ -410,15 +477,15 @@ function findWindowHeader(img, r, g, b) {
 // strict scan returns null even though the window is plainly on
 // screen (m13 run 43715706248: the Terminal fragment holds
 // ~304px/row at x599-902). This scan takes the longest
-// consecutive run of rows holding >100 header-colour px as the
+// consecutive run of rows holding >100 body-colour px as the
 // band and returns its rect. It is used ONLY to derive a
 // fragment raise point (see refocusFragmentRaisePointPartial),
 // never to gate a focus click: a fragment header must never
 // gate a focus click. Returns null when no band of >=10 rows
-// exists. S3: the band is the visible part of the frame title
-// bar, so it is clamped to FRAME_TITLE_BAR_HEIGHT rows — a taller
-// band means the same-colour body leaked in below the frame.
-function findWindowHeaderPartial(img, r, g, b) {
+// exists. The band is the visible part of the window's top band,
+// so it is clamped to FRAME_TITLE_BAR_HEIGHT rows — a taller
+// band means the body leaked in below the top band.
+function findWindowHeaderPartial(img) {
   const { width: W, pixels } = img;
   let best = null;
   let cur = null;
@@ -433,9 +500,9 @@ function findWindowHeaderPartial(img, r, g, b) {
     for (let x = 0; x < W; x++) {
       const i = (y * W + x) * 3;
       if (
-        Math.abs(pixels[i] - r) <= 10 &&
-        Math.abs(pixels[i + 1] - g) <= 10 &&
-        Math.abs(pixels[i + 2] - b) <= 10
+        Math.abs(pixels[i] - WINDOW_BODY[0]) <= WINDOW_BODY_TOL &&
+        Math.abs(pixels[i + 1] - WINDOW_BODY[1]) <= WINDOW_BODY_TOL &&
+        Math.abs(pixels[i + 2] - WINDOW_BODY[2]) <= WINDOW_BODY_TOL
       ) {
         n++;
         if (x < rowLeft) rowLeft = x;
@@ -1755,8 +1822,8 @@ async function main() {
   //
   // ROUND 2 (m13 run 14150434065 — same helper, same failure mode):
   // findWindowHeader matches #111827, the Terminal's BODY colour
-  // as well as its header. Once Chromium covers the Terminal's
-  // header, the first visible #111827 row drops hundreds of px, so
+  // — the window's top band. Once Chromium covers the Terminal's
+  // top band, the first visible #111827 row drops hundreds of px, so
   // the title click lands mid-body and the input click lands
   // off-screen, and neither focuses the TextInput — while every
   // later refocus repeats the same broken geometry and no typed
@@ -1783,7 +1850,7 @@ async function main() {
     // no 365 MB artifact download to see which branch ran.
     const diag = (msg) => console.log(`refocus: ${msg}`);
     const shotNow = await shot(b.qmp, join(OUT, "m5-shot-refocus.ppm"));
-    const termFresh = findWindowHeader(shotNow, 17, 24, 39);
+    const termFresh = findWindowHeader(shotNow);
     if (termFresh) {
       if (!termPos) {
         termPos = termFresh;
@@ -1932,7 +1999,7 @@ async function main() {
       const deadline = Date.now() + timeoutMs;
       for (;;) {
         const frame = await shot(b.qmp, join(OUT, "m5-shot-refocus-fresh.ppm"));
-        const header = findWindowHeader(frame, 17, 24, 39);
+        const header = findWindowHeader(frame);
         if (header && refocusFirstAttemptSafe(header, null, frame.width, frame.height)) {
           termPos = header;
           return frame;
@@ -2104,7 +2171,7 @@ async function main() {
     // on rows y492+, with the header covered. The fragment is
     // derived from shotNow, the same frame the strict scan and
     // the dock-icon search use — never from a stale frame.
-    const termPartial = findWindowHeaderPartial(shotNow, 17, 24, 39);
+    const termPartial = findWindowHeaderPartial(shotNow);
     const raisePoint =
       refocusFragmentRaisePoint(termFresh, termPos, shotNow.width, shotNow.height) ??
       refocusFragmentRaisePointPartial(
@@ -2162,7 +2229,7 @@ async function main() {
     const tryRefocusAttempts = async () => {
       for (let attempt = 0; attempt < 2; attempt++) {
         const shotFresh = await shot(b.qmp, join(OUT, "m5-shot-refocus-fresh.ppm"));
-        const fresh2 = findWindowHeader(shotFresh, 17, 24, 39);
+        const fresh2 = findWindowHeader(shotFresh);
         if (fresh2) {
           const freshInputY = fresh2.top + 482;
           const consistent =
@@ -2245,7 +2312,7 @@ async function main() {
     // for readiness first.
     {
       const dockFrame = await shot(b.qmp, join(OUT, "m5-shot-refocus-dock.ppm"));
-      const dockFresh = findWindowHeader(dockFrame, 17, 24, 39);
+      const dockFresh = findWindowHeader(dockFrame);
       const dockGuarded = refocusInputPointSafe(
         termPos,
         dockFrame,
@@ -2343,7 +2410,7 @@ async function main() {
   await sleep(800);
   const shotTerm = await shot(b.qmp, join(OUT, "m5-shot-terminal.ppm"));
   // The Terminal window header is #111827.
-  const termHeader = findWindowHeader(shotTerm, 17, 24, 39);
+  const termHeader = findWindowHeader(shotTerm);
   check("terminal: window on screen (header found)", !!termHeader);
   if (termHeader) {
     termPos = termHeader;
@@ -2863,6 +2930,9 @@ async function main() {
   // 7. The Browser app (tabs + address bar) drives the browser:
   // launch it, type the second test page's URL into its address
   // bar, and the green page renders in Chromium.
+  // The before-frame is the finder's proof the window appeared for
+  // this launch (see findWindowHeader).
+  const shotBeforeBrowser = await shot(b.qmp, join(OUT, "m5-shot-before-browser.ppm"));
   {
     const launched = await appdCmd(b, "LAUNCH browser", /APPD LAUNCH OK browser/);
     check("browser-app: LAUNCH accepted", !!launched, launched || "");
@@ -2875,16 +2945,20 @@ async function main() {
   }
   await sleep(800);
   const shotBrowser = await shot(b.qmp, join(OUT, "m5-shot-browser.ppm"));
-  // The Browser window header is its registered colour #0ea5e9.
-  const browserHeader = findWindowHeader(shotBrowser, 14, 165, 233);
+  // The Browser window's top band is its body colour (see
+  // findWindowHeader — no frame is drawn in this guest).
+  const browserHeader = findWindowHeader(shotBrowser, shotBeforeBrowser);
   check("browser-app: window on screen (header found)", !!browserHeader);
   if (browserHeader) {
-    // Address input: header (40) + tab strip (36), input centred in
-    // its 44px row -> top + 40 + 36 + 22.
+    // Address input: tab strip (36), input centred in its 44px
+    // row -> top + 36 + 22. (No 40px frame above the client here —
+    // see findWindowHeader.) Measured on the failing run's
+    // m5-shot-browser.ppm: the input's yellow border is y162-195,
+    // centre window +58.
     const page2Url = `http://10.0.2.2:${HTTP_PORT}/m5-page2.html`;
     await moveTo(
       browserHeader.left + 200,
-      browserHeader.top + 98,
+      browserHeader.top + 58,
       shotBrowser.width,
       shotBrowser.height,
     );
@@ -2951,12 +3025,12 @@ async function main() {
     let regoed = false;
     if (!appMarker) {
       const shotAgain = await shot(b.qmp, join(OUT, "m5-shot-browser-again.ppm"));
-      const headerAgain = findWindowHeader(shotAgain, 14, 165, 233);
+      const headerAgain = findWindowHeader(shotAgain, shotBeforeBrowser);
       if (headerAgain) {
         regoed = true;
         await moveTo(
           headerAgain.left + 200,
-          headerAgain.top + 98,
+          headerAgain.top + 58,
           shotAgain.width,
           shotAgain.height,
         );
