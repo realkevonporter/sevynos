@@ -19,6 +19,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
+import { startLiveKitServer } from "./harness/livekit-server.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CHROME = process.env.SEVYN_M10_CHROME || "";
@@ -192,10 +193,26 @@ async function main() {
     process.exit(130);
   });
 
+  // MatrixRTC (P5): the real livekit-server for the Chromium
+  // run. The mock lk-jwt-service hands out wss://mock.livekit/ws,
+  // which resolves nowhere — the Chromium bridge dials it, the
+  // join fails, and the daemon fails the call closed (by design)
+  // and retracts the membership, so the peer never sees the call
+  // (m10: "timed out waiting for bob to see the incoming RTC
+  // call"). The null run keeps the fake values: its NullBridge
+  // never dials, and the native fail-closed section below needs
+  // the unreachable URL. Declared here so the outer finally can
+  // stop the server on every exit path.
+  let livekitServer = null;
+
   // Mock homeserver + mock ACS. Everything below is inside the
   // outer try/finally so a startup failure still kills the mocks
   // (a previous run leaked a mock-acs UDP socket this way).
   try {
+    if (CHROME) {
+      livekitServer = await startLiveKitServer();
+      console.log(`livekit-server up: ${livekitServer.url}`);
+    }
     procs.push(
       startProc("node", [path.join(HERE, "harness/mock-matrix.js")], {
         MOCK_LOG: "0",
@@ -212,6 +229,7 @@ async function main() {
       startProc("node", [path.join(HERE, "harness/mock-rtc.js")], {
         MOCK_LOG: "0",
         MOCK_RTC_PORT: String(RTC_PORT),
+        ...(livekitServer ? { MOCK_LIVEKIT_URL: livekitServer.url } : {}),
       }),
     );
     await waitForPort(MATRIX_PORT);
@@ -779,6 +797,20 @@ async function main() {
         Object.keys(o || {})
           .sort()
           .join(",");
+      // Chromium run: the bridge dials the LiveKit URL the mock
+      // hands out, so the mock must serve the real server URL + a
+      // real JWT for these legs (mode "real"). The token_500 leg
+      // below restores "ok", which the native fail-closed section
+      // needs (it asserts on the unreachable mock URL).
+      if (CHROME) await rtcControl({ mode: "real" });
+      // An RTC join engages the media engine: with the Chromium
+      // bridge + a real SFU the joined call reads "connecting"
+      // (or "connected" once frames flow), never "none". The null
+      // run stays "none" — its NullBridge never dials. A peer
+      // that has not joined yet still reads "none" in both runs
+      // (its bridge has no live LiveKit room).
+      const rtcJoinMediaOk = (m) =>
+        bridge === "chromium" ? m === "connecting" || m === "connected" : m === "none";
 
       r = await alice.c.cmd("RTCCALL !call:test.local --video");
       check(
@@ -787,7 +819,7 @@ async function main() {
           r.state === "ringing" &&
           r.rtc === true &&
           r.transport === "matrixrtc" &&
-          r.media === "none",
+          rtcJoinMediaOk(r.media),
         JSON.stringify(r),
       );
       const rtcCallId = r.callId;
@@ -889,7 +921,7 @@ async function main() {
       r = await bob.c.cmd(`RTCJOIN ${bobRtcCallId}`);
       check(
         "bob RTCJOINs (MatrixRTC)",
-        r.ok && r.state === "connected" && r.rtc === true && r.media === "none",
+        r.ok && r.state === "connected" && r.rtc === true && rtcJoinMediaOk(r.media),
         JSON.stringify(r),
       );
       const aliceRtcConnected = await waitFor(
@@ -1007,7 +1039,7 @@ async function main() {
       r = await alice.c.cmd(`ANSWER ${aliceIncoming2.callId}`);
       check(
         "alice ANSWERS the incoming RTC call (routes to RTCJOIN)",
-        r.ok && r.state === "connected" && r.rtc === true && r.media === "none",
+        r.ok && r.state === "connected" && r.rtc === true && rtcJoinMediaOk(r.media),
         JSON.stringify(r),
       );
       const bobConnected2 = await waitFor(
@@ -1780,6 +1812,11 @@ async function main() {
     console.log(failures === 0 ? "ALL PASS" : `${failures} FAILURES`);
     process.exit(failures === 0 ? 0 : 1);
   } finally {
+    if (livekitServer) {
+      await livekitServer.stop().catch(() => {
+        /* already gone */
+      });
+    }
     killAll();
   }
 }
@@ -1788,3 +1825,4 @@ main().catch((e) => {
   console.error(`TEST HARNESS ERROR: ${e?.stack || e}`);
   process.exit(2);
 });
+
