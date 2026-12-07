@@ -116,7 +116,9 @@ const COMPONENT_ADAPTERS = {
 // same no-op stand-ins as v2/tokrah/metro.config.js. These stay
 // substituted in BOTH renderers (InitializeCore's bridge setup,
 // the TurboModule registry, BatchedBridge — the TurboModule registry
-// is B2's work).
+// is B2's work, and its Clipboard module is now host-provided through
+// Sevyn.getTurboModule; the stub still substitutes the registry file
+// and consults the host for the modules it provides).
 const MACHINERY = {
   "Libraries/Core/InitializeCore.js": "stub-empty.js",
   "Libraries/TurboModule/TurboModuleRegistry.js": "stub-turbo-module-registry.js",

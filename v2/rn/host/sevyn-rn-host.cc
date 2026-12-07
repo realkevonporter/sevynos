@@ -1634,6 +1634,63 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
            headlessClipboard_ = text;
            return jsi::Value(true);
          });
+  // TurboModule registry (B2, clipboard fix 4c): the host side of
+  // react-native's TurboModuleRegistry. Metro substitutes the
+  // registry with stub-turbo-module-registry.js, which consults
+  // Sevyn.getTurboModule(name) and shapes the returned object into
+  // the vendored spec. Unknown names return undefined and the stub
+  // falls back to its no-op Proxy, so modules the host does not
+  // provide yet keep today's behaviour. The first (and for now only)
+  // module is Clipboard: getString/setString read/write the same
+  // TextClipboard / Wayland selection as clipboardRead/Write above,
+  // so the standard RN Clipboard API and the renderer's TextInput
+  // copy/paste share one clipboard. No permission gate, same as
+  // clipboardRead/Write; the text itself is never logged. The spec
+  // (NativeClipboard.js) is getString() => Promise<string>,
+  // setString(content) => void, getConstants() => {} — the Promise
+  // wrapping lives in the stub, because the host functions here are
+  // synchronous; the stub returns Promise.resolve(getString()).
+  hostFn("getTurboModule", 1,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+                size_t count) {
+           if (count < 1 || !args[0].isString())
+             return jsi::Value::undefined();
+           if (jsString(rt, args[0]) != "Clipboard")
+             return jsi::Value::undefined();
+           jsi::Object mod(rt);
+           auto modFn = [&](const char* name, unsigned params,
+                            jsi::HostFunctionType fn) {
+             mod.setProperty(
+                 rt, name,
+                 jsi::Function::createFromHostFunction(
+                     rt, jsi::PropNameID::forAscii(rt, name), params, fn));
+           };
+           modFn("getConstants", 0,
+                 [](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*,
+                    size_t) { return jsi::Object(rt); });
+           modFn("getString", 0,
+                 [this](jsi::Runtime& rt, const jsi::Value&,
+                        const jsi::Value*, size_t) {
+                   if (wayland_)
+                     return jsi::String::createFromUtf8(
+                         rt, wayland_->clipboardText());
+                   return jsi::String::createFromUtf8(rt,
+                                                      headlessClipboard_);
+                 });
+           modFn("setString", 1,
+                 [this](jsi::Runtime& rt, const jsi::Value&,
+                        const jsi::Value* args, size_t count) {
+                   if (count < 1 || !args[0].isString())
+                     return jsi::Value::undefined();
+                   const std::string text = jsString(rt, args[0]);
+                   if (wayland_)
+                     wayland_->setClipboardText(text);
+                   else
+                     headlessClipboard_ = text;
+                   return jsi::Value::undefined();
+                 });
+            return jsi::Value(rt, mod);
+         });
   // File drag (gap unit 15): start a Wayland DnD drag carrying the
   // given absolute paths. Returns false when there is no compositor
   // drag to start (headless mode, or no data device) — the caller

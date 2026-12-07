@@ -1,0 +1,144 @@
+"use strict";
+// Node test for stub-turbo-module-registry.js (clipboard fix 4c).
+// Run: node test-stub-turbo-module-registry.js   (from v2/app-build/stubs)
+// No dependencies: the stub is plain CommonJS, and the "host" here is a
+// fake Sevyn global backed by an in-memory string — the same shape as
+// the real host's Sevyn.getTurboModule("Clipboard")
+// (sevyn-rn-host.cc installSevyn), whose getString/setString read and
+// write the same TextClipboard / Wayland selection as
+// Sevyn.clipboardRead/Write. The vendored Clipboard.js is a
+// pass-through (getString() returns NativeClipboard.getString(),
+// setString(content) calls NativeClipboard.setString(content)), so
+// proving the stub module proves the standard RN Clipboard API up to
+// the host. The same file is copied to v2/tokrah/shim/ — this test
+// loads the app-build copy; the two must stay byte-identical.
+const assert = require("node:assert/strict");
+
+const registry = require("./stub-turbo-module-registry");
+
+let passed = 0;
+function check(name, fn) {
+  fn();
+  passed++;
+  console.log("ok - " + name);
+}
+async function checkAsync(name, fn) {
+  await fn();
+  passed++;
+  console.log("ok - " + name);
+}
+
+// Fake host: getTurboModule("Clipboard") returns a module whose
+// getString/setString share one in-memory string with
+// clipboardRead/clipboardWrite — exactly the sharing the real host
+// has (both read the same TextClipboard / Wayland selection).
+function makeFakeSevyn() {
+  const sevyn = {
+    _clipboard: "",
+    clipboardRead() {
+      return sevyn._clipboard;
+    },
+    clipboardWrite(text) {
+      sevyn._clipboard = typeof text === "string" ? text : "";
+      return true;
+    },
+    getTurboModule(name) {
+      if (name !== "Clipboard") return undefined;
+      return {
+        getConstants: () => ({}),
+        getString: () => sevyn._clipboard,
+        setString: (content) => {
+          sevyn._clipboard = content;
+        },
+      };
+    },
+  };
+  return sevyn;
+}
+
+async function main() {
+  // --- with a host -------------------------------------------------------
+  const sevyn = makeFakeSevyn();
+  globalThis.Sevyn = sevyn;
+  const Clipboard = registry.getEnforcing("Clipboard");
+
+  await checkAsync("Clipboard.setString/getString round-trips", async () => {
+    Clipboard.setString("hello clipboard");
+    assert.equal(await Clipboard.getString(), "hello clipboard");
+  });
+  await checkAsync("Clipboard round-trips unicode + newlines", async () => {
+    Clipboard.setString("héllo\nwörld 🌍");
+    assert.equal(await Clipboard.getString(), "héllo\nwörld 🌍");
+  });
+  await checkAsync("Clipboard round-trips the empty string", async () => {
+    Clipboard.setString("");
+    assert.equal(await Clipboard.getString(), "");
+  });
+  await checkAsync("Clipboard.getString returns a real Promise<string>", async () => {
+    const p = Clipboard.getString();
+    assert.ok(p instanceof Promise);
+    assert.equal(typeof (await p), "string");
+  });
+  check("Clipboard.getConstants returns {}", () => {
+    assert.deepEqual(Clipboard.getConstants(), {});
+  });
+  await checkAsync(
+    "Clipboard round-trips with Sevyn.clipboardWrite (TextInput path)",
+    async () => {
+      sevyn.clipboardWrite("written by the renderer path");
+      assert.equal(await Clipboard.getString(), "written by the renderer path");
+      Clipboard.setString("written by the Clipboard API");
+      assert.equal(sevyn.clipboardRead(), "written by the Clipboard API");
+    },
+  );
+  check("registry.get('Clipboard') returns the real module too", () => {
+    const viaGet = registry.get("Clipboard");
+    viaGet.setString("via get()");
+    assert.equal(sevyn.clipboardRead(), "via get()");
+  });
+
+  // --- without a host: the old no-op behaviour is preserved -------------
+  delete globalThis.Sevyn;
+  check("no host: getEnforcing('Clipboard') still resolves", () => {
+    const noHost = registry.getEnforcing("Clipboard");
+    assert.equal(noHost.getString(), undefined);
+    assert.doesNotThrow(() => noHost.setString("hello"));
+  });
+
+  // --- old host (no getTurboModule): falls back to the no-op Proxy ------
+  globalThis.Sevyn = {
+    clipboardRead: () => "",
+    clipboardWrite: () => true,
+  };
+  check("host without getTurboModule: falls back to the no-op Proxy", () => {
+    const oldHost = registry.getEnforcing("Clipboard");
+    assert.equal(oldHost.getString(), undefined);
+    assert.doesNotThrow(() => oldHost.setString("hello"));
+  });
+
+  // --- host that does not provide Clipboard: same fallback --------------
+  globalThis.Sevyn = { getTurboModule: () => undefined };
+  check("host without Clipboard: falls back to the no-op Proxy", () => {
+    const missing = registry.getEnforcing("Clipboard");
+    assert.equal(missing.getString(), undefined);
+  });
+
+  // --- other modules are untouched by the host lookup --------------------
+  globalThis.Sevyn = sevyn;
+  check("other modules still get the no-op Proxy", () => {
+    const deviceInfo = registry.getEnforcing("NativeDeviceInfo");
+    assert.equal(
+      deviceInfo.getConstants().Dimensions.window.width,
+      800,
+      "Dimensions getConstants answer unchanged",
+    );
+    assert.equal(registry.get("AnythingElse").foo(), undefined);
+  });
+
+  console.log(`\n${passed} passed`);
+}
+
+main().catch((e) => {
+  console.error("FAIL - " + (e && e.stack ? e.stack : e));
+  process.exit(1);
+});

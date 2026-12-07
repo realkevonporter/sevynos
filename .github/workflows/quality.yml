@@ -249,6 +249,8 @@ jobs:
           g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host
           -o /tmp/test-text-clipboard v2/rn/host/test-text-clipboard.cc
           && /tmp/test-text-clipboard
+      - name: Run the TurboModule-registry stub test (clipboard fix 4c; fake host, no Hermes)
+        run: node v2/app-build/stubs/test-stub-turbo-module-registry.js
       - name: Compile + run the file-drag unit test (no Wayland, no Hermes)
         run: >-
           g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host
