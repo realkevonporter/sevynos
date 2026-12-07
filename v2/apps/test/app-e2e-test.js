@@ -1650,9 +1650,9 @@ check("files: lists a real directory, navigates into it", () => {
     // selection tint) hold. Dark renders the same tree from the
     // dark pair.
     if (cmd === "sevyn settings get mode") return "0\nmode=light\n";
-    if (cmd === "sevyn files list /data")
+    if (cmd === 'sevyn files list "/data"')
       return "0\nd m4-files-test\nf slot-state.json\n";
-    if (cmd === "sevyn files list /data/m4-files-test") return "0\nf hello.txt\n";
+    if (cmd === 'sevyn files list "/data/m4-files-test"') return "0\nf hello.txt\n";
     if (cmd === "sevyn files volumes")
       return "0\n/\tInternal Drive\t0\t1000000\t500000\n";
     if (cmd === "sevyn files clipboard") return "0\nempty\n";
@@ -1731,9 +1731,9 @@ check("files: grid toggle switches to icon cells and persists", () => {
       sets.push(cmd);
       return "0\nfilesView=" + view + "\n";
     }
-    if (cmd === "sevyn files list /data")
+    if (cmd === 'sevyn files list "/data"')
       return "0\nd m4-files-test\nf slot-state.json\n";
-    if (cmd === "sevyn files list /data/m4-files-test") return "0\nf hello.txt\n";
+    if (cmd === 'sevyn files list "/data/m4-files-test"') return "0\nf hello.txt\n";
     if (cmd === "sevyn files volumes")
       return "0\n/\tInternal Drive\t0\t1000000\t500000\n";
     if (cmd === "sevyn files clipboard") return "0\nempty\n";
@@ -1828,7 +1828,7 @@ check("files: multi-select toggle, range, clear, multi-copy, multi-delete", () =
     // selection tint) hold. Dark renders the same tree from the
     // dark pair.
     if (cmd === "sevyn settings get mode") return "0\nmode=light\n";
-    if (cmd === "sevyn files list /data")
+    if (cmd === 'sevyn files list "/data"')
       return "0\nd alpha\nf beta.txt\nf gamma.txt\nf delta.txt\n";
     if (cmd === "sevyn files volumes")
       return "0\n/\tInternal Drive\t0\t1000000\t500000\n";
@@ -1946,8 +1946,8 @@ check("files: multi-select toggle, range, clear, multi-copy, multi-delete", () =
   pressRect(rowRects()[4], { ctrl: true });
   pressRect(actionButtonRect("Copy")); // Copy
   assert.deepEqual(clipboardSets, [
-    "sevyn files clipboard set copy /data/beta.txt beta.txt file",
-    "sevyn files clipboard set copy /data/delta.txt delta.txt file",
+    'sevyn files clipboard set copy "/data/beta.txt" "beta.txt" file',
+    'sevyn files clipboard set copy "/data/delta.txt" "delta.txt" file',
   ]);
   assert.ok(statusText().includes("Copied 2 items"), "multi-copy status");
   assert.ok(
@@ -1956,7 +1956,7 @@ check("files: multi-select toggle, range, clear, multi-copy, multi-delete", () =
   );
   // Multi-delete: Delete removes every selected file.
   pressRect(actionButtonRect("Delete")); // Delete
-  assert.deepEqual(deleted, ["/data/beta.txt", "/data/delta.txt"]);
+  assert.deepEqual(deleted, ['"/data/beta.txt"', '"/data/delta.txt"']);
   assert.ok(statusText().includes("Deleted 2 items"), "multi-delete status");
   assert.equal(selectedRowCount(), 0, "selection cleared after delete");
 });
@@ -1974,7 +1974,7 @@ check("files: marquee select drags a rectangle, Shift adds, click still clears",
     // selection tint) hold. Dark renders the same tree from the
     // dark pair.
     if (cmd === "sevyn settings get mode") return "0\nmode=light\n";
-    if (cmd === "sevyn files list /data")
+    if (cmd === 'sevyn files list "/data"')
       return "0\nd alpha\nf beta.txt\nf gamma.txt\nf delta.txt\n";
     if (cmd === "sevyn files volumes")
       return "0\n/\tInternal Drive\t0\t1000000\t500000\n";
@@ -2142,9 +2142,9 @@ check(
       // selection tint) hold. Dark renders the same tree from the
       // dark pair.
       if (cmd === "sevyn settings get mode") return "0\nmode=light\n";
-      if (cmd === "sevyn files list /data")
+      if (cmd === 'sevyn files list "/data"')
         return "0\nd alpha\nf beta.txt\nf gamma.txt\nf delta.txt\n";
-      if (cmd === "sevyn files list /data/alpha") return "0\n";
+      if (cmd === 'sevyn files list "/data/alpha"') return "0\n";
       if (cmd === "sevyn files volumes")
         return "0\n/\tInternal Drive\t0\t1000000\t500000\n";
       if (cmd === "sevyn files clipboard") return "0\nempty\n";
@@ -2237,7 +2237,7 @@ check(
     );
     releaseAt(alpha.x, alpha.y);
     assert.ok(!chipPresent(), "chip clears on release");
-    assert.deepEqual(moved, ["sevyn files move /data/beta.txt /data/alpha/beta.txt"]);
+    assert.deepEqual(moved, ['sevyn files move "/data/beta.txt" "/data/alpha/beta.txt"']);
     assert.ok(
       statusText().includes("Moved beta.txt"),
       "move status, got: " + statusText(),
@@ -2276,7 +2276,10 @@ check(
       paths: ["/data/other.txt"],
     });
     assert.equal(moved.length, before + 1, "incoming drop moves one file");
-    assert.equal(moved[before], "sevyn files move /data/other.txt /data/alpha/other.txt");
+    assert.equal(
+      moved[before],
+      'sevyn files move "/data/other.txt" "/data/alpha/other.txt"',
+    );
     assert.ok(statusText().includes("Moved other.txt"), "incoming move status");
     // An incoming drag offering no files is ignored entirely.
     Sevyn._handlers.dragDrop({
@@ -2327,23 +2330,24 @@ check("files: select, copy, paste, delete via the selection header", () => {
       return "0\n/\tInternal Drive\t0\t1000000\t500000\n";
     if (cmd === "sevyn files clipboard")
       return "0\n" + (clipboard === null ? "empty\n" : clipboard + "\n");
-    if (cmd === "sevyn files list /data")
+    if (cmd === 'sevyn files list "/data"')
       return pasted
         ? "0\nd m4-files-test\nd m4-files-test (1)\nf slot-state.json\n"
         : "0\nd m4-files-test\nf slot-state.json\n";
     if (
-      cmd === "sevyn files clipboard set copy /data/m4-files-test m4-files-test directory"
+      cmd ===
+      'sevyn files clipboard set copy "/data/m4-files-test" "m4-files-test" directory'
     ) {
       clipboard =
         '{"kind":"copy","sourcePath":"/data/m4-files-test",' +
         '"sourceName":"m4-files-test","sourceKind":"directory"}';
       return "0\nclipboard set: copy m4-files-test\n";
     }
-    if (cmd === "sevyn files copy /data/m4-files-test /data/m4-files-test (1)") {
+    if (cmd === 'sevyn files copy "/data/m4-files-test" "/data/m4-files-test (1)"') {
       pasted = true;
       return "0\ncopied /data/m4-files-test to /data/m4-files-test (1)\n";
     }
-    if (cmd === "sevyn files delete /data/m4-files-test (1)") {
+    if (cmd === 'sevyn files delete "/data/m4-files-test (1)"') {
       return "0\ndeleted /data/m4-files-test (1)\n";
     }
     return "1\nerror: no such directory\n";
@@ -2408,7 +2412,7 @@ check("files: select, copy, paste, delete via the selection header", () => {
   pressRect(actionButtonRect("Copy")); // Copy
   assert.ok(
     Sevyn._logs.includes(
-      "EXEC sevyn files clipboard set copy /data/m4-files-test m4-files-test directory",
+      'EXEC sevyn files clipboard set copy "/data/m4-files-test" "m4-files-test" directory',
     ),
     "copy sets the clipboard, logs=" + JSON.stringify(Sevyn._logs),
   );
@@ -2424,7 +2428,7 @@ check("files: select, copy, paste, delete via the selection header", () => {
   pressRect(actionButtonRect("Paste")); // Paste
   assert.ok(
     Sevyn._logs.includes(
-      "EXEC sevyn files copy /data/m4-files-test /data/m4-files-test (1)",
+      'EXEC sevyn files copy "/data/m4-files-test" "/data/m4-files-test (1)"',
     ),
     "paste copies with the collision suffix, logs=" + JSON.stringify(Sevyn._logs),
   );
@@ -2439,7 +2443,7 @@ check("files: select, copy, paste, delete via the selection header", () => {
   pressRect(fileRowRect("m4-files-test (1)").rect); // select the pasted copy
   pressRect(actionButtonRect("Delete")); // Delete
   assert.ok(
-    Sevyn._logs.includes("EXEC sevyn files delete /data/m4-files-test (1)"),
+    Sevyn._logs.includes('EXEC sevyn files delete "/data/m4-files-test (1)"'),
     "delete runs for the selected entry, logs=" + JSON.stringify(Sevyn._logs),
   );
   texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
@@ -2447,6 +2451,129 @@ check("files: select, copy, paste, delete via the selection header", () => {
     texts.some((t) => t.includes("Deleted m4-files-test (1)")),
     "delete status shown",
   );
+});
+
+// Spaced names (fix 2): a file whose name contains a space used to break
+// copy/paste — the unquoted `sevyn files copy` split into the wrong arg
+// count and the CLI fell through to usage(). Quoting keeps the name
+// intact: the copy carries exactly src + dst, spaces included. The
+// collision suffix goes before the extension ("my notes (1).txt").
+check("files: spaced names copy/paste sends quoted commands", () => {
+  const seen = [];
+  let pasted = false;
+  const handler = (cmd) => {
+    if (cmd === "sevyn settings get mode") return "0\nmode=light\n";
+    if (cmd === "sevyn settings get accent") return "0\naccent=violet\n";
+    if (cmd === "sevyn settings get filesView") return "0\nfilesView=list\n";
+    if (cmd === 'sevyn files list "/data"')
+      return pasted
+        ? "0\nd alpha\nf my notes.txt\nf my notes (1).txt\n"
+        : "0\nd alpha\nf my notes.txt\n";
+    if (cmd === "sevyn files volumes")
+      return "0\n/\tInternal Drive\t0\t1000000\t500000\n";
+    if (cmd === "sevyn files clipboard") return "0\nempty\n";
+    if (cmd.startsWith("sevyn files clipboard set ")) {
+      seen.push(cmd);
+      return "0\nclipboard set\n";
+    }
+    if (cmd.startsWith("sevyn files copy ")) {
+      seen.push(cmd);
+      // Quote-aware tokenize, like the host exec tokenizer: the copy
+      // takes exactly src + dst, so an unquoted spaced name (which
+      // splits into 8 args) fails here instead of silently passing.
+      const args = tokenize(cmd);
+      assert.equal(args.length, 5, "copy is sevyn/files/copy + src + dst");
+      assert.equal(args[3], "/data/my notes.txt", "copy src keeps its space");
+      assert.equal(args[4], "/data/my notes (1).txt", "copy dst keeps its space");
+      pasted = true;
+      return "0\ncopied\n";
+    }
+    return "1\nerror: no such directory\n";
+  };
+  loadAs(
+    {
+      id: "files",
+      name: "Files",
+      color: "#3b82f6",
+      glyph: "F",
+      permissions: ["cli.exec"],
+    },
+    filesBundle,
+    handler,
+  );
+  function lastOps() {
+    return Sevyn._presents[Sevyn._presents.length - 1].ops;
+  }
+  // Rows are the 36px pressables, top to bottom: "..", alpha, my notes.txt.
+  function rowRects() {
+    const rows = lastOps()
+      .filter((o) => o.type === "rect" && o.h === 36 && o.nodeId >= 0)
+      .sort((a, b) => a.y - b.y);
+    assert.equal(rows.length, 3, "three listing rows");
+    return rows;
+  }
+  function pressRect(rect) {
+    Sevyn._handlers.pointer({
+      type: "button",
+      x: rect.x + 2,
+      y: rect.y + 2,
+      button: 1,
+      pressed: true,
+      nodeId: rect.nodeId,
+    });
+    Sevyn._handlers.pointer({
+      type: "button",
+      x: rect.x + 2,
+      y: rect.y + 2,
+      button: 1,
+      pressed: false,
+      nodeId: rect.nodeId,
+    });
+  }
+  // Quote-aware tokenize, like the host exec tokenizer: double-quoted
+  // spans stay one arg, backslash escapes \" and \\.
+  function tokenize(cmd) {
+    const args = [];
+    let cur = "";
+    let inQuotes = false;
+    for (let i = 0; i < cmd.length; i++) {
+      const ch = cmd[i];
+      if (inQuotes) {
+        if (ch === "\\" && i + 1 < cmd.length) {
+          cur += cmd[i + 1];
+          i++;
+        } else if (ch === '"') {
+          inQuotes = false;
+        } else {
+          cur += ch;
+        }
+      } else if (ch === '"') {
+        inQuotes = true;
+      } else if (ch === " ") {
+        if (cur !== "") {
+          args.push(cur);
+          cur = "";
+        }
+      } else {
+        cur += ch;
+      }
+    }
+    if (cur !== "") args.push(cur);
+    return args;
+  }
+  pressRect(rowRects()[2]); // select "my notes.txt"
+  pressRect(actionButtonRect("Copy")); // Copy
+  pressRect(actionButtonRect("Paste")); // Paste (same dir → collision suffix)
+  assert.deepEqual(seen, [
+    'sevyn files clipboard set copy "/data/my notes.txt" "my notes.txt" file',
+    'sevyn files copy "/data/my notes.txt" "/data/my notes (1).txt"',
+  ]);
+  const texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(
+    texts.some((t) => t.includes("Pasted my notes (1).txt")),
+    "paste status shown",
+  );
+  assert.ok(texts.includes("my notes (1).txt"), "pasted entry listed");
 });
 
 // --- Files redesign (app-redesign program, REPORT.md §2) -----------------
@@ -2460,10 +2587,10 @@ check("files: redesign — breadcrumbs, search, empty state, info drawer", () =>
     if (cmd === "sevyn settings get mode") return "0\nmode=light\n";
     if (cmd === "sevyn settings get accent") return "0\naccent=violet\n";
     if (cmd === "sevyn settings get filesView") return "0\nfilesView=list\n";
-    if (cmd === "sevyn files list /data")
+    if (cmd === 'sevyn files list "/data"')
       return "0\nd alpha\nd empty\nf beta.txt\nf gamma.txt\n";
-    if (cmd === "sevyn files list /data/alpha") return "0\nf hello.txt\n";
-    if (cmd === "sevyn files list /data/empty") return "0\n";
+    if (cmd === 'sevyn files list "/data/alpha"') return "0\nf hello.txt\n";
+    if (cmd === 'sevyn files list "/data/empty"') return "0\n";
     if (cmd === "sevyn files volumes")
       return "0\n/\tInternal Drive\t0\t1000000\t500000\n";
     if (cmd === "sevyn files clipboard") return "0\nempty\n";
@@ -2711,17 +2838,17 @@ check(
       // selection tint) hold. Dark renders the same tree from the
       // dark pair.
       if (cmd === "sevyn settings get mode") return "0\nmode=light\n";
-      if (cmd === "sevyn files list /data")
+      if (cmd === 'sevyn files list "/data"')
         return "0\nd m4-files-test\nf slot-state.json\n";
       if (cmd === "sevyn files volumes")
         return "0\n/\tInternal Drive\t0\t1000000\t500000\n";
       if (cmd === "sevyn files clipboard") return "0\nempty\n";
       if (
         cmd ===
-        "sevyn files clipboard set copy /data/m4-files-test m4-files-test directory"
+        'sevyn files clipboard set copy "/data/m4-files-test" "m4-files-test" directory'
       )
         return "0\nclipboard set: copy m4-files-test\n";
-      if (cmd === "sevyn files delete /data/slot-state.json")
+      if (cmd === 'sevyn files delete "/data/slot-state.json"')
         return "0\ndeleted /data/slot-state.json\n";
       return "1\nerror: no such directory\n";
     };
@@ -2773,7 +2900,7 @@ check(
     flushSync();
     assert.ok(
       Sevyn._logs.includes(
-        "EXEC sevyn files clipboard set copy /data/m4-files-test m4-files-test directory",
+        'EXEC sevyn files clipboard set copy "/data/m4-files-test" "m4-files-test" directory',
       ),
       "menu Copy copies the right-clicked entry, logs=" + JSON.stringify(Sevyn._logs),
     );
@@ -2819,7 +2946,7 @@ check(
     fireMenuPick("delete");
     flushSync();
     assert.ok(
-      Sevyn._logs.includes("EXEC sevyn files delete /data/slot-state.json"),
+      Sevyn._logs.includes('EXEC sevyn files delete "/data/slot-state.json"'),
       "menu Delete deletes the right-clicked file, logs=" + JSON.stringify(Sevyn._logs),
     );
     texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
@@ -2839,7 +2966,7 @@ check(
       // selection tint) hold. Dark renders the same tree from the
       // dark pair.
       if (cmd === "sevyn settings get mode") return "0\nmode=light\n";
-      if (cmd === "sevyn files list /data")
+      if (cmd === 'sevyn files list "/data"')
         return "0\nd m4-files-test\nf slot-state.json\n";
       if (cmd === "sevyn files volumes")
         return "0\n/\tInternal Drive\t0\t1000000\t500000\n";
@@ -2877,7 +3004,7 @@ check("files: right-click on empty list space offers Paste alone and pastes", ()
     // selection tint) hold. Dark renders the same tree from the
     // dark pair.
     if (cmd === "sevyn settings get mode") return "0\nmode=light\n";
-    if (cmd === "sevyn files list /data")
+    if (cmd === 'sevyn files list "/data"')
       return pasted
         ? "0\nd m4-files-test\nd m4-files-test (1)\nf slot-state.json\n"
         : "0\nd m4-files-test\nf slot-state.json\n";
@@ -2888,7 +3015,7 @@ check("files: right-click on empty list space offers Paste alone and pastes", ()
         '0\n{"kind":"copy","sourcePath":"/data/m4-files-test",' +
         '"sourceName":"m4-files-test","sourceKind":"directory"}\n'
       );
-    if (cmd === "sevyn files copy /data/m4-files-test /data/m4-files-test (1)") {
+    if (cmd === 'sevyn files copy "/data/m4-files-test" "/data/m4-files-test (1)"') {
       pasted = true;
       return "0\ncopied /data/m4-files-test to /data/m4-files-test (1)\n";
     }
@@ -2919,7 +3046,7 @@ check("files: right-click on empty list space offers Paste alone and pastes", ()
   flushSync();
   assert.ok(
     Sevyn._logs.includes(
-      "EXEC sevyn files copy /data/m4-files-test /data/m4-files-test (1)",
+      'EXEC sevyn files copy "/data/m4-files-test" "/data/m4-files-test (1)"',
     ),
     "empty-space Paste pastes into the current directory, logs=" +
       JSON.stringify(Sevyn._logs),

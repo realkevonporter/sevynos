@@ -203,13 +203,13 @@ check("ACTION_TARGETS: ids match the system-menu ids", () => {
 function makeStub() {
   const calls = [];
   const replies = {
-    "sevyn files list /data/Desktop":
+    'sevyn files list "/data/Desktop"':
       "0\nd Projects\nf Report.pdf\nf .hidden.txt\nf notes.txt\n",
-    "sevyn files list /data/Documents": "1\nNo such file or directory\n",
-    "sevyn files list /data/Downloads": "garbage-without-newline",
-    "sevyn files list /data":
+    'sevyn files list "/data/Documents"': "1\nNo such file or directory\n",
+    'sevyn files list "/data/Downloads"': "garbage-without-newline",
+    'sevyn files list "/data"':
       "0\nd Desktop\nd Documents\nd Downloads\nd Photos\nd .sevyn\nf readme.txt\n",
-    "sevyn files list /data/Photos": "0\nf sunset.jpg\nf photo1.jpg\n",
+    'sevyn files list "/data/Photos"': "0\nf sunset.jpg\nf photo1.jpg\n",
   };
   const execAsync = async (cmd) => {
     calls.push(cmd);
@@ -262,15 +262,15 @@ checkAsync(
         ["/data/Photos/photo1.jpg", "file"],
       ],
     );
-    assert.ok(stub.calls.includes("sevyn files list /data/Photos"));
+    assert.ok(stub.calls.includes('sevyn files list "/data/Photos"'));
     // .sevyn is hidden, so it is never listed — no exec call for it.
-    assert.ok(!stub.calls.includes("sevyn files list /data/.sevyn"));
+    assert.ok(!stub.calls.includes('sevyn files list "/data/.sevyn"'));
   },
 );
 
 checkAsync("searchFiles: a rejecting execAsync never throws", async () => {
   const execAsync = async (cmd) => {
-    if (cmd === "sevyn files list /data/Documents") {
+    if (cmd === 'sevyn files list "/data/Documents"') {
       throw new Error("boom");
     }
     return "0\nf keeper.txt\n";
@@ -303,7 +303,7 @@ checkAsync("searchFiles: cap at 8 aborts the walk", async () => {
     Array.from({ length: 8 }, (_, i) => "/data/Desktop/alpha" + i + ".txt"),
   );
   // Aborted after the first dir: no further exec calls.
-  assert.deepEqual(calls, ["sevyn files list /data/Desktop"]);
+  assert.deepEqual(calls, ['sevyn files list "/data/Desktop"']);
 });
 
 console.log("launcher-search-test: " + passed + " checks passed");
