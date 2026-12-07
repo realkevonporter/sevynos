@@ -1,0 +1,123 @@
+// SevynOS v2 B1c — mount application: ShadowViewMutation → DrawOps.
+//
+// The platform side of Fabric's mount. The SchedulerDelegate pulls one
+// transaction per commit and hands its mutation list here; this class
+// keeps a retained "mounted view" tree (a plain C++ struct per mounted
+// node: tag, parent, props, layout rect, children), applies each
+// transaction to it, then walks it in paint order per commit and emits
+// the SAME DrawOp list the reconciler produces — through the host's
+// present path (GenesisPresenter::present + the painter). Only the
+// tree→ops translation is new; the pixels, fonts, images, surface
+// commit, and hit-test shape are the existing, proven code.
+//
+// Design rules (DESIGN.md §1.3), binding on this file:
+//   1. Component-agnostic. The mount does NOT special-case components.
+//      It reads each mounted view's props + layout and emits ops: a
+//      View is a rect (backgroundColor + border radius); a Paragraph
+//      is a text run per measured line; an Image is an image rect
+//      (bundle-local decode is B1d — B1c emits the rect only, so an
+//      Image renders its background, the reconciler's placeholder
+//      parity, not pixels). ScrollView / TextInput / Modal "work"
+//      structurally once their descriptors are registered — their
+//      BEHAVIOR is W3, not B1c.
+//   2. Present per commit. The delegate applies the transaction and
+//      presents immediately, the same cadence as the reconciler.
+//   3. No clips yet: overflow-hidden views are not clipped (no
+//      PushClip/PopClip ops). The hello bundle does not use them;
+//      clipping is owed with the next component that needs it.
+//   4. Text alignment is not honored yet (left only). The hello
+//      bundle is left-aligned; alignment is owed with the next
+//      component that needs it.
+//   5. Per-line font metrics come from the AttributedString fragments,
+//      NOT from LineMeasurement: wrapLines() never assigns
+//      Line.fontSize (a latent bug, separate PR), so the line's
+//      ascender/descender/capHeight are zero — but its text + frame
+//      are correct, and those are what the mount uses.
+//
+// Paragraph text (B1c fix, host-compile CI run 46877451391): the
+// text does NOT come from mounted Text/RawText children — those
+// nodes never appear in ShadowViewMutations (they are not views;
+// the first CI probe presented 3 rects and 0 text ops, and the
+// transaction's 11 mutations contain no Text/RawText at all). It
+// comes from the Paragraph view's own state: ShadowView carries
+// State::Shared, whose dynamic type is the public
+// ConcreteState<ParagraphState> — dynamic_cast to it and read
+// attributedString + paragraphAttributes (the same state
+// ParagraphShadowNode measured with). State::getDataPointer() is
+// protected, but the ConcreteState cast is the public read path.
+//
+// Frames (same fix): a ShadowView's frame origin is relative to
+// its MOUNTED parent (the Insert's parentTag) — Meta's Differentiator
+// flattens non-stacking-context views (a plain View with only a
+// background does not form one), re-parenting their children to the
+// nearest mounted ancestor and accumulating the flattened
+// ancestors' origins into the frame. The walk below therefore
+// accumulates ancestor offsets to absolute coordinates: the hello
+// bundle's counter Paragraph sits at 79,12 relative to its button
+// (16,107) — absolute 95,119 — while the hello Paragraph sits at
+// 28,28 under the root — absolute 28,28.
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <unordered_map>
+#include <vector>
+
+#include <react/renderer/attributedstring/AttributedString.h>
+#include <react/renderer/mounting/ShadowViewMutation.h>
+
+#include "common.h"
+#include "sevyn-text-layout-manager.h"
+
+namespace sevyn::fabric {
+
+class SevynMount {
+ public:
+  explicit SevynMount(std::shared_ptr<SevynTextLayoutManager> textLayoutManager);
+  ~SevynMount() = default;
+
+  SevynMount(const SevynMount&) = delete;
+  SevynMount& operator=(const SevynMount&) = delete;
+
+  // Apply one pulled transaction's mutation list to the retained
+  // mounted-view tree. Create stores the view, Delete drops it,
+  // Insert/Remove maintain the parent's child order, Update replaces
+  // the stored view (keeping its children).
+  void apply(const facebook::react::ShadowViewMutation::List& mutations);
+
+  // Walk the mounted tree in paint order and emit the DrawOp list.
+  // `bg` is set to the present background: the root View's
+  // backgroundColor when it names one, else the host default.
+  std::vector<sevyn::DrawOp> buildOps(uint32_t& bg) const;
+
+ private:
+  struct MountedView {
+    facebook::react::ShadowView view;
+    std::vector<facebook::react::Tag> children;
+  };
+
+  // Emit one node's own ops (background rect, text lines), then
+  // recurse into its children in order. The Root node emits nothing
+  // itself — only its children. `offsetX/Y` is the absolute origin
+  // of this node's mounted parent: a ShadowView's frame origin is
+  // relative to its mounted parent (see the header), so the walk
+  // accumulates ancestors' origins to absolute coordinates.
+  void emitNode(
+      facebook::react::Tag tag,
+      std::vector<sevyn::DrawOp>& ops,
+      float offsetX,
+      float offsetY) const;
+
+  // A view is pressable when its props carry any touch / responder /
+  // pointer listener bit (Pressable sets onStartShouldSetResponder +
+  // the responder bits on its View). Its rect op then carries
+  // nodeId=tag, so the host rebuilds its hit-test list from the ops
+  // exactly as the reconciler's presents do.
+  static bool isPressable(const facebook::react::ShadowView& view);
+
+  std::unordered_map<facebook::react::Tag, MountedView> views_;
+  facebook::react::Tag rootTag_ = 1;
+  std::shared_ptr<SevynTextLayoutManager> textLayoutManager_;
+};
+
+} // namespace sevyn::fabric
