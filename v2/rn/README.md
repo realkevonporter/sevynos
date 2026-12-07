@@ -68,6 +68,18 @@ super, meta}` — the modifiers are true while the corresponding keys
   gate (it is the user's own text), and the contents are never
   logged. Copy offers `text/plain`; paste reads the selection's
   `text/plain` (or `text/plain;...` variant).
+- `Sevyn.getTurboModule(name)` → `object` | `undefined` — the
+  host-side TurboModule registry (B2, clipboard fix 4c): the object
+  for a host-provided TurboModule, or `undefined` when the host does
+  not provide that name. The only module today is `Clipboard`
+  (`getString()` → `string`, `setString(text)` → `undefined`,
+  `getConstants()` → `{}`), reading/writing the same selection as
+  `clipboardRead`/`clipboardWrite` above. Metro substitutes
+  `TurboModuleRegistry` with `stub-turbo-module-registry.js`, which
+  consults this function and shapes the result into the vendored spec
+  (`getString()` → `Promise<string>`); unknown names fall back to the
+  stub's no-op Proxy, so modules the host does not provide yet keep
+  today's behaviour.
 - `Sevyn.getStatus()` — last known `{battery, wifi, volume}` snapshot.
   M3: gated by the `status.read` permission — an app without it gets
   `{}` and its status subscriber never starts (the shell always has it).
