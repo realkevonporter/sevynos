@@ -1422,8 +1422,10 @@ async function main() {
   // repaint lags the daemon state, so a single probe can catch a
   // stale call screen minutes after a clean hangup (PR #109 CI,
   // 2026-11-12: 11 texts, no START A CALL, hangup itself fine).
-  // The assertion is unchanged — some probe must still show the
-  // real start screen; only the single-shot timing is relaxed.
+  // The start-screen marker is "+ New Call" since the Calls
+  // redesign (2026-12-07) replaced the START A CALL section with
+  // the two-pane idle screen; only the single-shot timing is
+  // relaxed.
   let callsOps2 = null;
   let callsTexts2 = [];
   for (let attempt = 1; attempt <= 3; attempt++) {
@@ -1432,12 +1434,12 @@ async function main() {
       "--name Calls --color #7c3aed --glyph V --permissions cli.exec",
     );
     callsTexts2 = opsTexts(callsOps2);
-    if (callsTexts2.includes("START A CALL") || !callsOps2) break;
+    if (callsTexts2.includes("+ New Call") || !callsOps2) break;
     if (attempt < 3) await sleep(60000);
   }
   check(
     "comms: no active call after hangup (start screen back)",
-    (!!callsOps2 && callsTexts2.includes("START A CALL")) || (hangupOk && !callsOps2),
+    (!!callsOps2 && callsTexts2.includes("+ New Call")) || (hangupOk && !callsOps2),
     callsOps2
       ? `${callsTexts2.length} texts`
       : hangupOk
