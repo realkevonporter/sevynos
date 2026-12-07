@@ -11,8 +11,9 @@
 //   3. Shell recovery: `shell kill` from the Terminal drops the top
 //      bar + dock from the screen; `shell start` brings the shell
 //      back (top bar + dock settle again).
-//   4. Settings: launched via appd; Tab to Stable + Enter changes
-//      the update channel; the persisted value is read back over the
+//   4. Settings: launched via appd; the Update Channel pane is
+//      opened from the sidebar, then the Stable segment is clicked
+//      (found by colour); the persisted value is read back over the
 //      updater's control serial (STATUS), not just the UI. Then back
 //      to nightly, verified the same way.
 //   5. Files: a directory + file are created from the Terminal
@@ -267,74 +268,68 @@ function findWindowHeader(img, before = null) {
 
 // Find the leftmost inactive (#374151) channel button in the Settings
 // window, by scanning the screenshot for that colour in the button
-// row. The channel buttons are 120x36 with a 12px gap, in a row
-// below the "Channel:" text; their exact y shifts between images
-// (M4 vs M4.5 layout, ScrollView position), so a hardcoded offset
-// (+76, +135) can miss. Scanning for the colour finds the button
-// wherever it actually is. The inactive fill is colors.hover in
-// dark mode (#374151 — the old #e5e7eb was the light hover, and in
-// dark mode no button renders it, so the finder never matched);
-// the active fill is colors.textPrimary (#fafafa). Before Stable
-// applies, the leftmost inactive button is Stable (Nightly is
-// active); after Stable applies, it is Nightly (Stable is active).
-// Measured on the failing run's m4-shot-settings.ppm: the Stable
-// button is the only #374151 run in the band, y307-342 (window
-// +192..+227). Returns the button centre {x, y} or null.
+// The channel control is a segmented control in the Update Channel
+// pane: one hover-filled container (#374151 in dark mode, 244x32)
+// with the active pill (accent) over one half, so the inactive half
+// is the #374151 run beside the accent pill in the control's middle
+// row. The container's top strip is the first #374151 run in the
+// band (the status line above it is text; the sidebar's active row
+// is an accent tint); 16px below that top strip is the middle row,
+// where the accent pill splits the container and the #374151 run
+// there is exactly the inactive half. Before Stable applies, the
+// run is Stable (Nightly is active); after Stable applies, it is
+// Nightly. Measured on the mock render: container app y 126..158,
+// segments app y 128..156, Stable centre app (443, 142). Returns
+// the inactive half's centre {x, y} or null.
 function findInactiveChannelButton(img, header) {
   const { width: W, pixels } = img;
-  // The channel-buttons row sits below the Wi-Fi section +
-  // "Update channel" heading + "Channel:" line. Its exact y shifts
-  // between images (M4 vs M4.5 layout, ScrollView position, window
-  // size) — M4.5's extra AI section pushes it further down than M4's,
-  // so scan a generous band and take the TOPMOST button row: the
-  // channel buttons are always above the AI buttons. In QEMU no
-  // Wi-Fi is connected, so the Disconnect/Forget buttons (also
-  // #374151 in dark mode) do not render; the Scan button is white
-  // #fafafa when idle (textPrimary), so it never matches the
-  // inactive scan either.
   const y0 = header.top + 90;
   const y1 = header.top + 320;
   const x0 = header.left + 8;
-  const x1 = header.left + 300;
-  // Collect the x-range of #374151 pixels per row, then find the
-  // leftmost contiguous run wide enough to be a button (>= 60px).
-  let best = null;
-  for (let y = y0; y < y1; y++) {
+  const x1 = header.left + 700;
+  const isBtn = (x, y) => {
+    const i = (y * W + x) * 3;
+    return (
+      Math.abs(pixels[i] - 55) <= 10 &&
+      Math.abs(pixels[i + 1] - 65) <= 10 &&
+      Math.abs(pixels[i + 2] - 81) <= 10
+    );
+  };
+  // The container's top strip: the first row with a >=60px run.
+  let topRow = -1;
+  for (let y = y0; y < y1 && topRow < 0; y++) {
     let runStart = -1;
-    let runEnd = -1;
     for (let x = x0; x < x1; x++) {
-      const i = (y * W + x) * 3;
-      const isBtn =
-        Math.abs(pixels[i] - 55) <= 10 &&
-        Math.abs(pixels[i + 1] - 65) <= 10 &&
-        Math.abs(pixels[i + 2] - 81) <= 10;
-      if (isBtn) {
+      if (isBtn(x, y)) {
         if (runStart < 0) runStart = x;
-        runEnd = x;
       } else if (runStart >= 0) {
-        if (runEnd - runStart >= 60) {
-          const cx = Math.round((runStart + runEnd) / 2);
-          // Prefer the leftmost run; among rows, take the first hit
-          // (the topmost row of the button).
-          if (!best || cx < best.x) best = { x: cx, y };
-        }
+        if (x - runStart >= 60) topRow = y;
         runStart = -1;
-        runEnd = -1;
       }
     }
-    if (runStart >= 0 && runEnd - runStart >= 60) {
-      const cx = Math.round((runStart + runEnd) / 2);
-      if (!best || cx < best.x) best = { x: cx, y };
-    }
-    // Once we found a button row, the next rows are the same button;
-    // keep the topmost y (first row) for the centre — but the centre
-    // y should be mid-button, so add ~18 (half the 36px height).
-    if (best) {
-      best.y = y + 18;
-      return best;
+    if (runStart >= 0 && x1 - runStart >= 60) topRow = y;
+  }
+  if (topRow < 0) return null;
+  // The middle row: the accent pill covers the active half, so the
+  // #374151 run there is the inactive half.
+  const midY = topRow + 16;
+  if (midY >= y1) return null;
+  let runStart = -1;
+  let runEnd = -1;
+  for (let x = x0; x <= x1; x++) {
+    const on = x < x1 && isBtn(x, midY);
+    if (on) {
+      if (runStart < 0) runStart = x;
+      runEnd = x;
+    } else if (runStart >= 0) {
+      if (runEnd - runStart >= 60) {
+        return { x: Math.round((runStart + runEnd) / 2), y: midY };
+      }
+      runStart = -1;
+      runEnd = -1;
     }
   }
-  return best;
+  return null;
 }
 class QMP {
   constructor(path) {
@@ -978,20 +973,31 @@ async function main() {
     await click();
     await sleep(300);
   }
-  // M9: the Wi-Fi section comes first in Settings, so its Scan button
-  // is focusable before the channel buttons — the focus order is now
-  // [X, Scan, Nightly, Stable, Sync Now, Timezone, Apply, echo-ai,
-  // plan-ai] (#134's Date & Time section sits after the channel
-  // buttons, adding Sync Now, the timezone input, and Apply there),
-  // and Tab x5 lands on Nightly, not Stable. Click the Stable button
-  // directly: before
-  // Stable applies, the channel is nightly, so Stable is the inactive
-  // #374151 button and Nightly is the active #fafafa one — the
-  // leftmost inactive button IS Stable. Scan for it by colour (the
-  // row's exact y shifts between images), falling back to Tab x6 from
-  // no-focus.
+  // Two-pane redesign: the channel control lives in the Update
+  // Channel pane, not the default Wi-Fi pane — click its sidebar row
+  // first (row centre measured on the mock render: app (110, 164),
+  // i.e. 204px below the window top with the 40px title bar), then
+  // re-shoot so the finder scans the pane. There is NO Tab fallback:
+  // the focus order changed with the redesign (the sidebar search +
+  // 16 nav rows precede the content pane), and the nightly step below
+  // already fails honestly without one. Before Stable applies, the
+  // channel is nightly, so Stable is the inactive #374151 half and
+  // Nightly is the active accent one — scan for it by colour (the
+  // row's exact y shifts between images).
+  if (settingsHeader) {
+    await moveTo(
+      settingsHeader.left + 110,
+      settingsHeader.top + 204,
+      shotSettings.width,
+      shotSettings.height,
+    );
+    await sleep(300);
+    await click();
+    await sleep(300);
+    shotSettings = await shot(b.qmp, join(OUT, "m4-shot-settings.ppm"));
+    settingsHeader = findWindowHeader(shotSettings, shotBeforeSettings);
+  }
   const beforeStable = logLines(b.logPath).length;
-  let clickedStable = false;
   if (settingsHeader) {
     const btn = findInactiveChannelButton(shotSettings, settingsHeader);
     if (btn) {
@@ -999,18 +1005,7 @@ async function main() {
       await sleep(300);
       await click();
       await sleep(300);
-      clickedStable = true;
     }
-  }
-  if (!clickedStable) {
-    // Fallback: Tab x6 -> Stable (—, ▢, X, Scan, Nightly, Stable).
-    await key("tab");
-    await key("tab");
-    await key("tab");
-    await key("tab");
-    await key("tab");
-    await key("tab");
-    await key("ret");
   }
   {
     const hit = await waitForLog(
@@ -1023,15 +1018,15 @@ async function main() {
     const st = await updCmd(b, "STATUS", /UPDATE STATUS .* channel=stable /);
     check("settings: persisted channel reads back as stable", !!st, st || "");
   }
-  // Back to nightly — by CLICKING the Nightly button, not by counting
+  // Back to nightly — by CLICKING the Nightly segment, not by counting
   // Tabs across the wrap. The Tab path flaked in CI (PR #91's
   // standalone M4 run): one Tab was lost under TCG load, focus landed
   // on X, and Enter closed the window instead of applying nightly —
   // no SETTINGS line at all, and the CLOSE after it failed because
   // the window was already gone. A pointer click cannot land on the
-  // wrong button when it finds the button by colour: after Stable
-  // applies, Nightly is the inactive #374151 button and Stable is the
-  // active #fafafa one, so the leftmost inactive button IS Nightly.
+  // wrong segment when it finds the segment by colour: after Stable
+  // applies, Nightly is the inactive #374151 half and Stable is the
+  // active accent one, so the finder returns Nightly.
   // M9: scan for the button instead of a hardcoded offset (+76, +135)
   // — the offset missed on the M4.5 image (different layout), which
   // is why the M4 regression failed there while standalone M4 passed.
