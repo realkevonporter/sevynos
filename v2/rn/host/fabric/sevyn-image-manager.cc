@@ -149,9 +149,16 @@ facebook::react::ImageRequest SevynImageManager::requestImage(
   metadata->width = decoded->w;
   metadata->height = decoded->h;
   metadata->path = path;
+  // ImageResponse takes shared_ptr<void>; decoded is shared_ptr<const
+  // DecodedImage> and const T* does not convert to void*, so the const
+  // is cast off at this boundary — the image is never mutated through
+  // the void pointer (a future observer recovers it with
+  // static_pointer_cast<const DecodedImage>, per the header).
   coordinator->nativeImageResponseComplete(
-      facebook::react::ImageResponse{std::shared_ptr<void>(decoded),
-                                     std::shared_ptr<void>(metadata)});
+      facebook::react::ImageResponse{
+          std::shared_ptr<void>(
+              std::const_pointer_cast<sevyn::DecodedImage>(decoded)),
+          std::shared_ptr<void>(metadata)});
   logLine("SEVYN_IMAGE request uri=%s %dx%d", uri.c_str(), decoded->w,
           decoded->h);
   return request;
