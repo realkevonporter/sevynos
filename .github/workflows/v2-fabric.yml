@@ -55,6 +55,7 @@ jobs:
             cmake \
             ninja-build \
             pkg-config \
+            libpng-dev \
             curl \
             python3; then
               apt_ok=1

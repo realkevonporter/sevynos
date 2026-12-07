@@ -1,0 +1,8 @@
+{
+  "color": "#5B5BD6",
+  "glyph": "I",
+  "id": "rn-fabric-image",
+  "name": "Fabric Image",
+  "renderer": "fabric",
+  "version": "1.0.0"
+}

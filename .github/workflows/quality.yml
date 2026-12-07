@@ -139,6 +139,16 @@ jobs:
           v2/rn/host/test-painter-live-video.cc
           $(pkg-config --libs freetype2 libpng) -lpthread &&
           /tmp/test-painter-live-video
+      - name: Compile + run the image decode test (PNG + JPEG)
+        run: >-
+          g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host
+          $(pkg-config --cflags libpng)
+          -o /tmp/test-image-decode
+          v2/rn/host/test-image-decode.cc
+          $(pkg-config --libs libpng) -lpthread &&
+          /tmp/test-image-decode
+          v2/image/sample-media/photos/01-mountain-golden-hour.jpg
+          v2/shell/icons/camera.png
       - name: Compile + run the videod client test (fake daemon)
         run: >-
           g++ -O2 -std=c++17 -Wall -Wextra -o /tmp/test-videod-client
@@ -203,6 +213,13 @@ jobs:
       # B1c's gate, not this job's.
       - name: Headless Fabric hello-world probe (B1b gate)
         run: sh v2/rn/host/test-fabric-hello.sh /tmp/sevyn-rn-host v2/rn/host/deps
+      # B1d gate: the Fabric image probe — a fabric bundle with two
+      # <Image> nodes (a JPEG photo + a PNG icon, file:// URIs to
+      # repo files) proves the ImageManager decodes and the mount
+      # emits image ops. The m9 Fabric check (assertions 1-3) is
+      # B1c's gate, not this job's.
+      - name: Headless Fabric image probe (B1d gate)
+        run: sh v2/rn/host/test-fabric-image.sh /tmp/sevyn-rn-host v2/rn/host/deps
       - name: Compile + run the typography-curve unit test (no Wayland, no Hermes)
         run: >-
           g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host
