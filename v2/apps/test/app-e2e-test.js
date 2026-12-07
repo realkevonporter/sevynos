@@ -841,6 +841,105 @@ check("terminal: Ctrl+C cancels the typed line, empty-prompt Ctrl+C is harmless"
   );
 });
 
+check("terminal: scrollback line drag-selects and Ctrl+C copies it", () => {
+  loadAs(
+    {
+      id: "terminal",
+      name: "Terminal",
+      color: "#111827",
+      glyph: ">",
+      permissions: ["cli.exec"],
+    },
+    terminalBundle,
+    (cmd) => {
+      if (cmd === "sevyn shell status") return "0\nshell: running (pid 123)\n";
+      return "0\n";
+    },
+  );
+  type("shell status");
+  pressEnter();
+  // The output line renders as selectable Text (fix 4d): its hit
+  // rect is the transparent rect at the line's box. Char width comes
+  // from the mock's measure at the body face (13pt, -0.08 tracking).
+  const last = Sevyn._presents[Sevyn._presents.length - 1];
+  const lineOp = last.ops.find(
+    (o) => o.type === "text" && o.text === "shell: running (pid 123)",
+  );
+  assert.ok(lineOp, "output line rendered");
+  const hit = last.ops.find(
+    (o) =>
+      o.type === "rect" &&
+      o.color === "#00000000" &&
+      o.x === lineOp.x &&
+      o.y === lineOp.y,
+  );
+  assert.ok(hit, "scrollback line hit rect exists");
+  const charW = Sevyn.measureText("x", 13, false, 0, 16, -0.08, false).width;
+  const charX = (i) => lineOp.x + i * charW;
+  const midY = lineOp.y + 8;
+  // Drag over "running" ([7,14) of "shell: running (pid 123)").
+  Sevyn.clipboardWrite("");
+  Sevyn._handlers.pointer({
+    type: "button",
+    x: charX(7),
+    y: midY,
+    button: 0x110,
+    pressed: true,
+    nodeId: hit.nodeId,
+  });
+  Sevyn._handlers.pointer({ type: "motion", x: charX(14), y: midY, button: 0 });
+  Sevyn._handlers.pointer({
+    type: "button",
+    x: charX(14),
+    y: midY,
+    button: 0x110,
+    pressed: false,
+  });
+  const afterDrag = Sevyn._presents[Sevyn._presents.length - 1];
+  assert.equal(
+    afterDrag.ops.filter((o) => o.type === "rect" && o.color === "#3b82f680").length,
+    1,
+    "one highlight rect for the drag selection",
+  );
+  pressCtrlC();
+  assert.equal(Sevyn.clipboardRead(), "running", "Ctrl+C copied the selection");
+  // Right-click the same line outside the selection: whole-line
+  // select + Copy menu, and the pick copies the whole line through
+  // the renderer's menu chain.
+  const opensBefore = Sevyn._openMenuCalls.length;
+  Sevyn._handlers.pointer({
+    type: "button",
+    x: charX(20),
+    y: midY,
+    button: 0x111,
+    pressed: true,
+    nodeId: hit.nodeId,
+  });
+  assert.equal(Sevyn._openMenuCalls.length, opensBefore + 1, "Copy menu opened");
+  assert.deepEqual(Sevyn._openMenuCalls[Sevyn._openMenuCalls.length - 1].items, [
+    { id: "copy", label: "Copy" },
+  ]);
+  Sevyn.clipboardWrite("");
+  Sevyn._handlers.menuPick({ menu: "inline", item: "copy" });
+  assert.equal(
+    Sevyn.clipboardRead(),
+    "shell: running (pid 123)",
+    "menu Copy copied the whole line",
+  );
+  // The interrupt sentinel still holds with no selection: Tab back to
+  // the prompt (which also retires the selection), type, Ctrl+C.
+  pressTab(1);
+  type("shell status");
+  pressCtrlC();
+  const texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(texts.includes("sevyn> shell status^C"), "interrupted line echoed with ^C");
+  assert.equal(
+    Sevyn.clipboardRead(),
+    "shell: running (pid 123)",
+    "plain Ctrl+C with no selection copied nothing",
+  );
+});
+
 check("terminal: Up/Down recall history, persisted on disk across a restart", () => {
   // A fake /data filesystem for the history file: `files cat`
   // answers with the stored content (or fails when missing),

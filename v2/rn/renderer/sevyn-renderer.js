@@ -43,6 +43,9 @@
 //     plain View with onContextMenu is hit-testable the same way
 //     (unit 11, audit #14: the shell desktop surface, which has no
 //     background) — without one it still emits no hit rect.
+//     A selectable Text (fix 4d) is the exception to the focus rule:
+//     a right-click on it opens its Copy menu instead of focusing,
+//     and never dispatches onContextMenu.
 //     Context menus themselves are Genesis-drawn since M6: a
 //     right-click calls Sevyn.openMenu with inline items and the
 //     compositor draws the popup, picks, and dismisses it — no
@@ -103,6 +106,23 @@
 // Terminal's menu Copy is the same action as its Ctrl+Shift+C.
 // A Ctrl+letter that is not C/X/V/A/Z/Y/F/S is swallowed,
 // never typed.
+//
+// Read-only selection (fix 4d): a Text opts into selection with
+// the `selectable` prop. The unit-3 selection model (anchor +
+// caret, drag-select, highlight, Ctrl+C, onSelectionChange) is
+// shared by TextInput and selectable Text: a left-button drag
+// selects the text under the pointer, Ctrl+C copies the selection
+// (a collapsed caret falls through to the focused input's key
+// handling, so plain Ctrl+C in the Terminal stays interrupt when
+// nothing is selected), Ctrl+A selects the whole text, and a
+// right-click opens a Copy menu through Sevyn.openMenu (the
+// renderer-owned pending slot + onMenuPick chain below — the host
+// holds one onMenuPick slot, and the shell/apps register their own
+// handlers after boot, so the renderer chains instead of
+// registering). A selectable Text never takes keyboard focus; the
+// most recent selection gesture wins the Ctrl+C chord (a TextInput
+// selection change retires the read-only selection). Text is never
+// edited: Backspace/Delete/typing do not apply to it.
 //
 // Save (gap unit 6, audit #7): Ctrl+S on an input with
 // onSaveRequest calls it (the app saves — Notes writes the note to
@@ -653,6 +673,45 @@ function emitInstance(inst, ox, oy, ops, clip) {
   } else if (inst.type === "Text") {
     const font = fontOf(inst);
     const raw = textContent(inst);
+    // Read-only selection (fix 4d): a `selectable` Text is
+    // hit-testable — a transparent rect carrying its yogaId, the
+    // same pattern as a Pressable — so a press resolves to it, and
+    // a non-collapsed selection paints the unit-3 highlight over
+    // the wrapped lines, exactly like a TextInput's. Without the
+    // prop nothing changes: no hit rect, no highlight, and the text
+    // op below keeps nodeId -1 unless the Text has onPress.
+    if (inst.props && inst.props.selectable) {
+      ops.push({
+        type: "rect",
+        x,
+        y,
+        w,
+        h,
+        color: "#00000000",
+        nodeId: inst.yogaId,
+      });
+      const { start, end } = selectionRangeFor(inst);
+      if (raw && start !== end) {
+        const hlLines = visualLines(raw, font, w);
+        const lineH = font.lineHeight;
+        hlLines.forEach((line, row) => {
+          const s = Math.max(start, line.start);
+          const e = Math.min(end, line.end);
+          if (e <= s) return;
+          const x0 = measureFont(raw.slice(line.start, s), font, 0).width;
+          const x1 = measureFont(raw.slice(line.start, e), font, 0).width;
+          ops.push({
+            type: "rect",
+            x: x + x0,
+            y: y + row * lineH + 1,
+            w: Math.max(0, x1 - x0),
+            h: Math.max(1, lineH - 2),
+            color: "#3b82f680",
+            nodeId: -1,
+          });
+        });
+      }
+    }
     if (raw) {
       const text = wrapText(raw, font, w);
       ops.push({
@@ -1008,7 +1067,7 @@ function textInputValue(inst) {
 }
 
 function caretOffsetFor(inst) {
-  const value = textInputValue(inst);
+  const value = selectionTextValue(inst);
   const n = typeof inst.caretOffset === "number" ? inst.caretOffset : value.length;
   return Math.max(0, Math.min(value.length, n));
 }
@@ -1018,12 +1077,42 @@ function setCaretOffset(inst, n) {
   setSelectionState(inst, n, null);
 }
 
+// Read-only selection (fix 4d): the text a selection reads from —
+// a TextInput's value, or a selectable Text's concatenated
+// content. The selection model below (range, anchor,
+// onSelectionChange) is shared by both: a Text is a read-only
+// selection source, never edited.
+function selectionTextValue(inst) {
+  if (inst.type === "Text") return textContent(inst);
+  return textInputValue(inst);
+}
+
+// The active read-only selection (fix 4d): the selectable Text
+// whose selection owns the Ctrl+C / Ctrl+A chords, or null. One at
+// a time — a TextInput selection change retires it (see
+// setSelectionState), so the most recent selection gesture wins.
+let activeSelectableText = null;
+
+// Retire the read-only selection: collapse its range to the caret
+// and forget it. Direct field writes, not setSelectionState —
+// that would re-enter the bookkeeping below.
+function clearSelectableSelection() {
+  const inst = activeSelectableText;
+  activeSelectableText = null;
+  if (!inst) return;
+  const caret = caretOffsetFor(inst);
+  inst.caretOffset = caret;
+  inst.selectionAnchor = null;
+  inst.selectionStart = caret;
+  inst.selectionEnd = caret;
+}
+
 // Selection range for copy/cut/paste/delete (gap units 2 + 3):
 // [start, end) into the value, clamped, start <= end. The range lives
 // on the instance as [min(anchor, caret), max(anchor, caret)] and is
 // collapsed at the caret when there is no anchor.
 function selectionRangeFor(inst) {
-  const value = textInputValue(inst);
+  const value = selectionTextValue(inst);
   const caret = caretOffsetFor(inst);
   const start = typeof inst.selectionStart === "number" ? inst.selectionStart : caret;
   const end = typeof inst.selectionEnd === "number" ? inst.selectionEnd : caret;
@@ -1039,7 +1128,7 @@ function selectionRangeFor(inst) {
 // collapsed range moving with the caret counts, so a plain arrow key
 // reports it too.
 function setSelectionState(inst, caret, anchor) {
-  const value = textInputValue(inst);
+  const value = selectionTextValue(inst);
   const prev = selectionRangeFor(inst);
   const c = Math.max(0, Math.min(value.length, caret));
   const a = anchor == null ? null : Math.max(0, Math.min(value.length, anchor));
@@ -1047,6 +1136,17 @@ function setSelectionState(inst, caret, anchor) {
   inst.selectionAnchor = a;
   inst.selectionStart = a == null ? c : Math.min(a, c);
   inst.selectionEnd = a == null ? c : Math.max(a, c);
+  // Read-only selection bookkeeping (fix 4d): a selection change
+  // on a TextInput retires any read-only selection — the most
+  // recent selection gesture wins the Ctrl+C chord — while a change
+  // on a selectable Text makes it the active read-only selection.
+  // clearSelectableSelection writes the old instance's fields
+  // directly, so this never re-enters.
+  if (inst.type === "TextInput") {
+    if (activeSelectableText) clearSelectableSelection();
+  } else if (inst.type === "Text" && inst.props && inst.props.selectable) {
+    activeSelectableText = inst;
+  }
   notifySelectionChange(inst, prev);
 }
 
@@ -1277,9 +1377,13 @@ function textInputScrollX(inst, contentW) {
 function offsetAtPoint(inst, px, py) {
   const box = absoluteBox(inst);
   const font = fontOf(inst);
-  const multiline = !!(inst.props && inst.props.multiline);
-  const text = textInputValueText(inst);
-  const { padL, padR } = textInputPadding(inst);
+  // A Text always wraps at its box width (it has no single-line
+  // mode, no padding inset, no horizontal scroll); a TextInput
+  // wraps only when multiline and insets by its own padding.
+  const isText = inst.type === "Text";
+  const multiline = isText || !!(inst.props && inst.props.multiline);
+  const text = isText ? textContent(inst) : textInputValueText(inst);
+  const { padL, padR } = isText ? { padL: 0, padR: 0 } : textInputPadding(inst);
   const contentW = Math.max(0, box.width - padL - padR);
   const lines = visualLines(text, font, multiline ? contentW : 0);
   const lineH = font.lineHeight;
@@ -1287,8 +1391,9 @@ function offsetAtPoint(inst, px, py) {
   row = Math.max(0, Math.min(lines.length - 1, row));
   const line = lines[row];
   // The glyphs start at the content box's left edge, shifted by the
-  // single-line scroll — the same origin the paint path uses.
-  const scrollX = textInputScrollX(inst, contentW);
+  // single-line scroll — the same origin the paint path uses. A Text
+  // never scrolls.
+  const scrollX = isText ? 0 : textInputScrollX(inst, contentW);
   const localX = px - box.x - padL + scrollX;
   let best = line.start;
   let bestDist = Infinity;
@@ -1308,9 +1413,11 @@ function offsetAtPoint(inst, px, py) {
 // the selection is collapsed — with a selection model the range is
 // what gets copied; with no selection, copying the whole field is
 // the deliberate fallback (an API key field is copied whole, not
-// left empty, when nothing is selected).
+// left empty, when nothing is selected). The same fallback covers a
+// selectable Text: a right-click Copy with a collapsed caret copies
+// the whole line (fix 4d).
 function selectionTextFor(inst) {
-  const value = textInputValue(inst);
+  const value = selectionTextValue(inst);
   const { start, end } = selectionRangeFor(inst);
   if (start === end) return value;
   return value.slice(start, end);
@@ -1371,6 +1478,36 @@ function firstAutoFocusInput() {
     if (found || inst.hidden) return;
     if (inst.type === "TextInput" && inst.props && inst.props.autoFocus) {
       found = inst;
+      return;
+    }
+    for (const c of inst.children) walk(c);
+  }
+  if (rootContainer) for (const c of rootContainer.children) walk(c);
+  return found;
+}
+
+// A Text opts into read-only selection with the `selectable` prop
+// (fix 4d): drag-select + Ctrl+C + right-click Copy. Nested Text is
+// part of its parent's text, never a selection of its own.
+function isSelectableText(inst) {
+  return !!inst && inst.type === "Text" && !!(inst.props && inst.props.selectable);
+}
+
+// The topmost selectable Text containing the surface point (x, y),
+// or null. Tree order is paint order, so the last match wins — the
+// same walk textInputAtPoint uses. The walk does not descend into a
+// selectable Text: its descendants are its text, and a nested
+// selectable Text inside one is unreachable (its parent's hit rect
+// is emitted first, but the child ops come after — the parent still
+// wins here because the walk records the parent and stops).
+function selectableTextAtPoint(x, y) {
+  let found = null;
+  function walk(inst) {
+    if (!inst || inst.hidden) return;
+    if (isSelectableText(inst)) {
+      const box = absoluteBox(inst);
+      if (x >= box.x && x < box.x + box.width && y >= box.y && y < box.y + box.height)
+        found = inst;
       return;
     }
     for (const c of inst.children) walk(c);
@@ -1789,6 +1926,150 @@ function setContextMenuKeyHandler(fn) {
   contextMenuKeyHandler = typeof fn === "function" ? fn : null;
 }
 
+// Renderer-owned context menus (fix 4d): the host holds ONE
+// onMenuPick slot, and the shell (Shell.tsx) and Files register
+// their own handlers after the renderer boots — a renderer menu
+// (the selectable-Text Copy menu here; fix 4a's TextInput menu
+// after it) cannot register its own handler directly, because the
+// app's later registration would overwrite it. So the renderer
+// chains: installMenuPickChain wraps Sevyn.onMenuPick /
+// onMenuDismiss so later app registrations are captured as the
+// latest app handler (last-wins, matching the host's single-slot
+// semantics) while the single host slot dispatches to the
+// renderer's pending menu first, then the app handler. At most one
+// renderer menu is pending (Genesis grabs input while a menu is
+// open). A pick for a renderer menu is consumed here; anything
+// else falls through to the app handler, exactly as before.
+let rendererMenuPickInstalled = false;
+let appMenuPickHandler = null;
+let appMenuDismissHandler = null;
+let pendingRendererMenu = null;
+
+// Route a menu pick to the pending renderer menu. Returns true
+// when the pick was consumed. The Genesis id for an ad-hoc popup is
+// "inline" (menu-json.h refuses it as a registered menu id, so the
+// pick/dismiss events for an inline popup carry it). A pick for
+// another inline menu while
+// a renderer menu was pending means the renderer menu is gone
+// (dismissed/replaced) — the slot clears and the pick falls
+// through to the app handler.
+function dispatchRendererMenuPick(ev) {
+  const p = pendingRendererMenu;
+  if (!p) return false;
+  if (!ev || ev.menu !== "inline") return false;
+  pendingRendererMenu = null;
+  if (p.kind === "selectable-copy" && ev.item === "copy") {
+    clipboardWrite(selectionTextFor(p.inst));
+    return true;
+  }
+  if (p.kind === "text-input" && typeof ev.item === "string") {
+    dispatchTextMenuPick(p.inst, ev.item);
+    return true;
+  }
+  return false;
+}
+
+// A dismiss clears the pending renderer menu. Returns true when
+// there was one (the chained dispatcher still calls the app
+// handler after this — a dismiss is not exclusive).
+function dispatchRendererMenuDismiss(ev) {
+  if (!pendingRendererMenu) return false;
+  if (ev && ev.menu && ev.menu !== "inline") return false;
+  pendingRendererMenu = null;
+  return true;
+}
+
+// Install the onMenuPick / onMenuDismiss chain (called once from
+// render() boot). If the host object rejects the patch (frozen /
+// non-writable — strict mode throws, a silent failure is caught by
+// the identity check), the chain stays uninstalled and
+// openSelectableTextMenu refuses to open: a menu whose picks can
+// never arrive is worse than no menu. The failure is logged, and
+// boot continues — nothing else depends on the chain.
+function installMenuPickChain() {
+  if (rendererMenuPickInstalled) return;
+  if (typeof Sevyn.onMenuPick !== "function" || typeof Sevyn.openMenu !== "function") {
+    return;
+  }
+  try {
+    const origOnMenuPickFn = Sevyn.onMenuPick;
+    const origOnMenuPick = origOnMenuPickFn.bind(Sevyn);
+    const origOnMenuDismissFn =
+      typeof Sevyn.onMenuDismiss === "function" ? Sevyn.onMenuDismiss : null;
+    const origOnMenuDismiss = origOnMenuDismissFn
+      ? origOnMenuDismissFn.bind(Sevyn)
+      : null;
+    const pickWrapper = (fn) => {
+      if (typeof fn === "function") appMenuPickHandler = fn;
+    };
+    Sevyn.onMenuPick = pickWrapper;
+    if (Sevyn.onMenuPick !== pickWrapper) {
+      Sevyn.log("menu pick chain unavailable: host Sevyn object is not patchable");
+      return;
+    }
+    if (origOnMenuDismiss) {
+      const dismissWrapper = (fn) => {
+        if (typeof fn === "function") appMenuDismissHandler = fn;
+      };
+      Sevyn.onMenuDismiss = dismissWrapper;
+      if (Sevyn.onMenuDismiss !== dismissWrapper) {
+        Sevyn.log("menu dismiss chain unavailable: host Sevyn object is not patchable");
+        Sevyn.onMenuPick = origOnMenuPickFn;
+        return;
+      }
+    }
+    origOnMenuPick((ev) => {
+      if (dispatchRendererMenuPick(ev)) return;
+      if (appMenuPickHandler) {
+        try {
+          appMenuPickHandler(ev);
+        } catch (e) {
+          Sevyn.log(
+            "app menu pick handler failed: " + (e && e.message ? e.message : String(e)),
+          );
+        }
+      }
+    });
+    if (origOnMenuDismiss) {
+      origOnMenuDismiss((ev) => {
+        dispatchRendererMenuDismiss(ev);
+        if (appMenuDismissHandler) {
+          try {
+            appMenuDismissHandler(ev);
+          } catch (e) {
+            Sevyn.log(
+              "app menu dismiss handler failed: " +
+                (e && e.message ? e.message : String(e)),
+            );
+          }
+        }
+      });
+    }
+    rendererMenuPickInstalled = true;
+  } catch (e) {
+    Sevyn.log(
+      "menu pick chain install failed: " + (e && e.message ? e.message : String(e)),
+    );
+  }
+}
+
+// Open the Copy menu for a selectable Text at (x, y) (fix 4d).
+// Returns true when the compositor accepted the open; on false
+// (or when the pick chain is unavailable) nothing is pending and
+// the right-click degrades to whole-line select + Ctrl+C.
+function openSelectableTextMenu(inst, x, y) {
+  if (!rendererMenuPickInstalled) return false;
+  if (typeof Sevyn.openMenu !== "function") return false;
+  const ok = Sevyn.openMenu({
+    items: [{ id: "copy", label: "Copy" }],
+    x,
+    y,
+  });
+  Sevyn.log("MENU open selectable-copy " + (ok ? "ok" : "failed"));
+  if (ok) pendingRendererMenu = { kind: "selectable-copy", inst };
+  return ok;
+}
+
 // Linux keycodes (evdev): Enter 28, Space 57, Tab 15, Left 105,
 // Right 106, Up 103, Down 108, Escape 1, Home 102, End 107,
 // Delete 111.
@@ -1804,6 +2085,31 @@ function handleKey(ev) {
   }
   // Typing into the focused TextInput takes precedence over the
   // focus keys below (Space types a space here; Enter submits).
+  // Read-only selection (fix 4d) comes first, though: a
+  // non-collapsed selection on a selectable Text owns Ctrl+C (copy)
+  // and Ctrl+A (select all) even though the keyboard focus sits
+  // elsewhere — the Terminal prompt keeps focus while scrollback is
+  // selected, and its plain Ctrl+C is interrupt, so without this
+  // the scrollback selection could never be copied. A collapsed
+  // caret falls through to the TextInput path below, so plain
+  // Ctrl+C in the Terminal stays interrupt when nothing is
+  // selected (the unit-8 sentinel). The TextInput path clears the
+  // read-only selection whenever its own selection moves, so the
+  // two can never fight over the chord.
+  if (ev.ctrl && activeSelectableText) {
+    const { start, end } = selectionRangeFor(activeSelectableText);
+    if (start !== end && (ev.key === 46 || ev.key === 30)) {
+      if (ev.key === 46) {
+        clipboardWrite(selectionTextFor(activeSelectableText));
+      } else {
+        const len = selectionTextValue(activeSelectableText).length;
+        setSelectionState(activeSelectableText, len, 0);
+      }
+      SevynReconciler.flushSyncWork();
+      presentRoot();
+      return;
+    }
+  }
   if (focusedInstance && focusedInstance.type === "TextInput") {
     if (handleTextInputKey(focusedInstance, ev)) {
       SevynReconciler.flushSyncWork();
@@ -1826,6 +2132,10 @@ function handleKey(ev) {
       moveFocus(-1);
       break;
     case 1: // Escape
+      // Read-only selection (fix 4d): Escape clears it (and blurs,
+      // as before). A TextInput that owns Escape through onEscape
+      // never reaches this switch — its selection stays.
+      clearSelectableSelection();
       focusedInstance = null;
       break;
     default:
@@ -1975,10 +2285,6 @@ function isRightButton(ev) {
 // each other. A pick or a dismiss settles the pending menu; a
 // second open cannot happen through the UI while one is pending
 // (Genesis grabs input while a menu is open).
-const TEXT_MENU_ID = "inline"; // the Genesis id for an ad-hoc popup
-// (menu-json.h: the host refuses "inline" as a registered menu id,
-// and the pick/dismiss events for an inline popup carry it).
-let pendingTextMenu = null; // { inst } while the text menu is open
 
 function textMenuItems(inst) {
   const hasText = selectionTextFor(inst) !== "";
@@ -1991,25 +2297,23 @@ function textMenuItems(inst) {
 }
 
 function openTextContextMenu(inst, x, y) {
+  if (!rendererMenuPickInstalled) return false;
   if (typeof Sevyn.openMenu !== "function") return false;
   const ok = Sevyn.openMenu({ items: textMenuItems(inst), x, y });
   Sevyn.log("MENU open text " + (ok ? "ok" : "failed"));
-  if (ok) pendingTextMenu = { inst };
+  if (ok) pendingRendererMenu = { kind: "text-input", inst };
   return ok;
 }
 
-// Run one text-menu pick. Returns true when the pick belonged to
-// the pending text menu (consumed — the app handler must not also
-// see it), false when no text menu was pending.
-function dispatchTextMenuPick(item) {
-  const pending = pendingTextMenu;
-  pendingTextMenu = null;
-  if (!pending) return false;
-  const inst = pending.inst;
-  // The input must still be the focused one: Genesis grabs input
-  // while the menu is open, so focus cannot have moved — if it did
-  // (an unmount mid-menu), the pick is stale and runs nothing, but
-  // it is still consumed: it was this menu's pick, not the app's.
+// Run one text-menu pick for the pending text-input menu. The
+// dispatcher (dispatchRendererMenuPick) already cleared the pending
+// slot and verified kind === "text-input", so this always consumes
+// the pick (returns true). The input must still be the focused one:
+// Genesis grabs input while the menu is open, so focus cannot have
+// moved — if it did (an unmount mid-menu), the pick is stale and
+// runs nothing, but it is still consumed: it was this menu's pick,
+// not the app's.
+function dispatchTextMenuPick(inst, item) {
   if (inst === focusedInstance) {
     switch (item) {
       case "cut":
@@ -2028,86 +2332,6 @@ function dispatchTextMenuPick(item) {
     presentRoot();
   }
   return true;
-}
-
-// The menu-pick chain (clipboard fix 4a): the host's onMenuPick /
-// onMenuDismiss slots hold ONE handler each (sevyn-rn-host.cc), so a
-// second onMenuPick call overwrites the first — if the renderer
-// subscribed at boot and Files / Shell subscribed after, one of the
-// two would lose every pick. The renderer chains them instead: app
-// code still calls Sevyn.onMenuPick(fn) exactly as before, but the
-// call now stores fn as the app handler and installs the renderer's
-// dispatcher as the host handler. The dispatcher consumes picks for
-// the pending text menu and forwards everything else — system-menu
-// picks, dock/desktop picks, Files picks — to the app handler
-// untouched. Same shape for dismiss: the pending text menu clears,
-// then the app handler runs. A throwing app handler is logged, not
-// fatal — one app's menu bug must not take the dispatcher down.
-// Installed once (render() can run again on a re-mount; re-wrapping
-// would chain the wrapper onto itself). The install must run before
-// any app effect registers (render() runs at module boot, app
-// effects run after mount), so the boot install below is the first
-// registration the host ever sees.
-let appMenuPickHandler = null;
-let appMenuDismissHandler = null;
-let menuPickChainInstalled = false;
-
-function dispatchMenuPick(ev) {
-  if (pendingTextMenu) {
-    if (ev && ev.menu === TEXT_MENU_ID && typeof ev.item === "string") {
-      dispatchTextMenuPick(ev.item);
-      return;
-    }
-    // A pick for another menu while a text menu is pending: the
-    // text menu is gone without a dismiss (defensive — Genesis
-    // grabs input while a menu is open, so this should not
-    // happen). Drop the stale pending and forward the pick.
-    pendingTextMenu = null;
-  }
-  if (typeof appMenuPickHandler === "function") {
-    try {
-      appMenuPickHandler(ev);
-    } catch (e) {
-      Sevyn.log("menu pick handler failed: " + (e && e.message ? e.message : String(e)));
-    }
-  }
-}
-
-function dispatchMenuDismiss(ev) {
-  pendingTextMenu = null;
-  if (typeof appMenuDismissHandler === "function") {
-    try {
-      appMenuDismissHandler(ev);
-    } catch (e) {
-      Sevyn.log(
-        "menu dismiss handler failed: " + (e && e.message ? e.message : String(e)),
-      );
-    }
-  }
-}
-
-function installMenuPickChain() {
-  if (menuPickChainInstalled) return;
-  if (typeof Sevyn.onMenuPick !== "function") return;
-  menuPickChainInstalled = true;
-  const hostOnMenuPick = Sevyn.onMenuPick;
-  const hostOnMenuDismiss =
-    typeof Sevyn.onMenuDismiss === "function" ? Sevyn.onMenuDismiss : null;
-  Sevyn.onMenuPick = (fn) => {
-    appMenuPickHandler = typeof fn === "function" ? fn : null;
-    hostOnMenuPick(dispatchMenuPick);
-  };
-  if (hostOnMenuDismiss) {
-    Sevyn.onMenuDismiss = (fn) => {
-      appMenuDismissHandler = typeof fn === "function" ? fn : null;
-      hostOnMenuDismiss(dispatchMenuDismiss);
-    };
-  }
-  // Install the dispatcher now, so a text-menu pick is routed even
-  // when the app never registers its own handler (a plain app with
-  // a TextInput and no menus of its own).
-  hostOnMenuPick(dispatchMenuPick);
-  if (hostOnMenuDismiss) hostOnMenuDismiss(dispatchMenuDismiss);
 }
 
 function handlePointer(ev) {
@@ -2300,75 +2524,140 @@ function handlePointer(ev) {
     return;
   }
   if (isRightButton(ev)) {
-    // Right-click (gap unit 9, audit #12): dispatch the hit view's
-    // onContextMenu with the pointer position instead of firing
-    // onPress — the menu consumer anchors on (x, y). It still
-    // focuses the hit view (the unit-3 test pins this: a right-click
-    // on a TextInput puts the caret at the end) but it never starts
-    // a text drag-select and never fires onPress. Before this, a
-    // right-click acted as a left-click. A view without
-    // onContextMenu ignores the gesture entirely — except a
-    // TextInput, which gets the default Cut/Copy/Paste menu
-    // (clipboard fix 4a) when the app declares no onContextMenu
-    // of its own.
-    focusInstance(inst);
-    textDrag = null;
-    textDragSource = null;
-    if (inst.props && inst.props.onContextMenu) {
-      inst.props.onContextMenu({
-        nativeEvent: { x: ev.x, y: ev.y, button: ev.button },
-      });
-    } else if (inst.type === "TextInput") {
-      openTextContextMenu(inst, ev.x, ev.y);
+    // Read-only selection (fix 4d): a right-click on a selectable
+    // Text opens its Copy menu instead of focusing — the selection
+    // under the menu is the text being copied. A click inside an
+    // existing non-collapsed selection keeps it; anywhere else
+    // selects the whole line first, so Copy always has something
+    // to copy. Without a menu host (the pick chain uninstalled)
+    // the right-click just selects the line; Ctrl+C still copies
+    // it. The Text's own onContextMenu, if any, is superseded by
+    // the Copy menu — the app opts out by not marking it selectable.
+    // A TextInput hit or a view with its own onContextMenu wins
+    // over a selectable Text under it (mirrors the left-press
+    // guard below): the input still focuses, the view's menu still
+    // opens.
+    let selText = null;
+    if (isSelectableText(inst)) {
+      selText = inst;
+    } else if (inst.type !== "TextInput" && !(inst.props && inst.props.onContextMenu)) {
+      selText = selectableTextAtPoint(ev.x, ev.y);
+    }
+    if (selText) {
+      textDrag = null;
+      textDragSource = null;
+      const { start, end } = selectionRangeFor(selText);
+      const off = offsetAtPoint(selText, ev.x, ev.y);
+      if (!(start !== end && off >= start && off <= end)) {
+        if (activeSelectableText && activeSelectableText !== selText) {
+          clearSelectableSelection();
+        }
+        setSelectionState(selText, selectionTextValue(selText).length, 0);
+      }
+      openSelectableTextMenu(selText, ev.x, ev.y);
+    } else {
+      // Right-click (gap unit 9, audit #12): dispatch the hit view's
+      // onContextMenu with the pointer position instead of firing
+      // onPress — the menu consumer anchors on (x, y). It still
+      // focuses the hit view (the unit-3 test pins this: a right-click
+      // on a TextInput puts the caret at the end) but it never starts
+      // a text drag-select and never fires onPress. Before this, a
+      // right-click acted as a left-click. A view without
+      // onContextMenu ignores the gesture entirely — except a
+      // TextInput, which gets the default Cut/Copy/Paste menu
+      // (clipboard fix 4a) when the app declares no onContextMenu
+      // of its own.
+      focusInstance(inst);
+      textDrag = null;
+      textDragSource = null;
+      if (inst.props && inst.props.onContextMenu) {
+        inst.props.onContextMenu({
+          nativeEvent: { x: ev.x, y: ev.y, button: ev.button },
+        });
+      } else if (inst.type === "TextInput") {
+        openTextContextMenu(inst, ev.x, ev.y);
+      }
     }
   } else {
-    // The selection is read BEFORE focusInstance: focusing a
-    // TextInput puts the caret at the end with no selection, which
-    // would hide the range this press is supposed to drag.
-    const preRange = inst.type === "TextInput" ? selectionRangeFor(inst) : null;
-    const preCaret = inst.type === "TextInput" ? caretOffsetFor(inst) : 0;
-    focusInstance(inst);
-    if (inst.type === "TextInput" && isLeftButton(ev)) {
-      // Left press on a TextInput starts a drag-select: the anchor is
-      // the char under the pointer (click-to-place — a press with no
-      // motion leaves the caret there, replacing the old tap-focus
-      // behaviour that always put the caret at the end).
-      const off = offsetAtPoint(inst, ev.x, ev.y);
-      // Text drag (gap unit 16, audit #19): a press INSIDE a
-      // non-collapsed selection arms a drag of the selected text
-      // instead of collapsing it + drag-selecting. A secure (password)
-      // input never arms — its contents are not shown, let alone
-      // dragged (the clipboard rule, unit 2).
-      const range = preRange;
-      const secure = !!(inst.props && inst.props.secureTextEntry);
-      if (!secure && range.end > range.start && off >= range.start && off <= range.end) {
-        textDrag = null;
-        textDragSource = {
-          inst,
-          text: textInputValue(inst).slice(range.start, range.end),
-          start: range.start,
-          end: range.end,
-          pressX: ev.x,
-          pressY: ev.y,
-          dragging: false,
-          handedOff: false,
-        };
-        // focusInstance collapsed the selection to the end above;
-        // the dragged range stays highlighted while the drag is
-        // armed (a click without motion keeps it — the arming
-        // press must not collapse what it is about to drag).
-        setSelectionState(
-          inst,
-          preCaret,
-          preCaret === range.start ? range.end : range.start,
-        );
-      } else {
-        textDragSource = null;
-        textDrag = { inst, anchor: off };
-        setSelectionState(inst, off, off);
+    // Read-only selection (fix 4d): a press on a selectable Text
+    // starts a drag-select on it — the hit instance itself when it
+    // is one, else the topmost selectable Text under the point (the
+    // press may have resolved to a parent View). A Pressable or
+    // TextInput hit wins over a selectable Text under it, so a row
+    // tap still fires and an input still focuses. The press never
+    // takes keyboard focus (the Terminal prompt keeps it) and never
+    // arms a text drag — a press with no motion leaves a collapsed
+    // caret, a drag extends the range. The previous read-only
+    // selection (another Text) is retired first: one at a time. A
+    // selectable Text with onPress keeps its tap below.
+    let selText = null;
+    if (isSelectableText(inst)) {
+      selText = inst;
+    } else if (inst.type !== "TextInput" && !(inst.props && inst.props.onPress)) {
+      selText = selectableTextAtPoint(ev.x, ev.y);
+    }
+    if (selText && isLeftButton(ev)) {
+      if (activeSelectableText && activeSelectableText !== selText) {
+        clearSelectableSelection();
       }
+      const off = offsetAtPoint(selText, ev.x, ev.y);
+      textDragSource = null;
+      textDrag = { inst: selText, anchor: off };
+      setSelectionState(selText, off, off);
     } else {
-      textDrag = null;
+      // The selection is read BEFORE focusInstance: focusing a
+      // TextInput puts the caret at the end with no selection, which
+      // would hide the range this press is supposed to drag.
+      const preRange = inst.type === "TextInput" ? selectionRangeFor(inst) : null;
+      const preCaret = inst.type === "TextInput" ? caretOffsetFor(inst) : 0;
+      focusInstance(inst);
+      if (inst.type === "TextInput" && isLeftButton(ev)) {
+        // Left press on a TextInput starts a drag-select: the anchor is
+        // the char under the pointer (click-to-place — a press with no
+        // motion leaves the caret there, replacing the old tap-focus
+        // behaviour that always put the caret at the end).
+        const off = offsetAtPoint(inst, ev.x, ev.y);
+        // Text drag (gap unit 16, audit #19): a press INSIDE a
+        // non-collapsed selection arms a drag of the selected text
+        // instead of collapsing it + drag-selecting. A secure (password)
+        // input never arms — its contents are not shown, let alone
+        // dragged (the clipboard rule, unit 2).
+        const range = preRange;
+        const secure = !!(inst.props && inst.props.secureTextEntry);
+        if (
+          !secure &&
+          range.end > range.start &&
+          off >= range.start &&
+          off <= range.end
+        ) {
+          textDrag = null;
+          textDragSource = {
+            inst,
+            text: textInputValue(inst).slice(range.start, range.end),
+            start: range.start,
+            end: range.end,
+            pressX: ev.x,
+            pressY: ev.y,
+            dragging: false,
+            handedOff: false,
+          };
+          // focusInstance collapsed the selection to the end above;
+          // the dragged range stays highlighted while the drag is
+          // armed (a click without motion keeps it — the arming
+          // press must not collapse what it is about to drag).
+          setSelectionState(
+            inst,
+            preCaret,
+            preCaret === range.start ? range.end : range.start,
+          );
+        } else {
+          textDragSource = null;
+          textDrag = { inst, anchor: off };
+          setSelectionState(inst, off, off);
+        }
+      } else {
+        textDrag = null;
+      }
     }
     if (inst.props && inst.props.onPress) {
       // A press carries the modifiers held at the moment of the
@@ -3012,8 +3301,10 @@ const hostConfig = {
     }
     // A deleted node cannot stay focused — otherwise a tree swap
     // leaves focus pointing at a dead instance and autoFocus never
-    // engages for the new tree.
+    // engages for the new tree. The same for the active read-only
+    // selection (fix 4d): a deleted Text cannot own the Ctrl+C chord.
     if (focusedInstance === node) focusedInstance = null;
+    if (activeSelectableText === node) activeSelectableText = null;
   },
 
   scheduleTimeout(fn, delay) {
@@ -3068,6 +3359,11 @@ function render(element, options) {
   // Menu picks (clipboard fix 4a): chain the host's single
   // onMenuPick / onMenuDismiss slots so the renderer's text menu
   // and the app's own menus share them (installMenuPickChain).
+  // Renderer-owned menus (fix 4d): chain the single onMenuPick /
+  // onMenuDismiss slot so the selectable-Text Copy menu (and fix
+  // 4a's TextInput menu after it) routes picks without overwriting
+  // the shell/app handlers registered later. A failed install only
+  // disables the renderer menus — boot continues.
   installMenuPickChain();
   if (typeof Sevyn.onDragDrop === "function") Sevyn.onDragDrop(handleDragDrop);
   // The renderer's own text-drag listener joins the same fan-out
@@ -3180,6 +3476,7 @@ function unmount() {
   SevynReconciler.updateContainerSync(null, currentRoot, null, null);
   SevynReconciler.flushSyncWork();
   focusedInstance = null;
+  activeSelectableText = null;
   if (rootContainer && rootContainer.yogaId != null) {
     Sevyn.yogaFreeNode(rootContainer.yogaId);
     instancesByYogaId.delete(rootContainer.yogaId);
