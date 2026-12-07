@@ -95,4 +95,9 @@ grep -q "FABRIC mount committed surface 1" "$LOG" || \
 grep -q "HOST headless ops " "$LOG" || fail "no headless ops (mount did not present)"
 grep -q "Hello, SevynOS" "$LOG" || fail "no hello text in headless ops"
 grep -q "Taps: 0" "$LOG" || fail "no tap counter text in headless ops"
+# B1e: the present path ticks the frame clock — the first-frame marker
+# is emitted once per process by SevynFrameClock::onFramePresented, so
+# its presence proves the present-driven clock is live (not just wired).
+grep -q "SEVYN_FRAME_CLOCK first frame" "$LOG" || \
+  fail "no SEVYN_FRAME_CLOCK first frame (present path did not tick the clock)"
 echo "PASS: fabric hello mounted (bootstrap + mount log + two-line Paragraph)"

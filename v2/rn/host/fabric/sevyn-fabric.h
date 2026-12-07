@@ -91,6 +91,15 @@ class FabricRuntime {
   // the host's main loop each tick; a no-op when no beat was requested.
   __attribute__((weak)) void induceBeat();
 
+  // Tick the frame clock with one presented frame (B1e). Called by the
+  // host at the end of its present path (RnHost::doPresent), once per
+  // presented frame, with the present timestamp in steady-clock
+  // milliseconds (the host's nowMs()). The clock forwards the tick to
+  // the attached animation backend only while resumed, so a present
+  // with no animation running is a cheap timestamp record. A no-op
+  // when no backend is attached (until W5 wires one).
+  __attribute__((weak)) void onFramePresented(double timestampMs);
+
   // Set the present callback the SchedulerDelegate calls per commit
   // with the mount's DrawOp list. Must be called after creation,
   // before the first commit presents (the host sets it right after

@@ -566,10 +566,11 @@ target_link_libraries(fabric PUBLIC
   fast_float
 )
 
-# --- SevynOS platform layer (B1b/B1c) -------------------------------------
+# --- SevynOS platform layer (B1b/B1c/B1e) ----------------------------------
 # The Fabric bootstrap + SchedulerDelegate + TextLayoutManager +
 # EventBeat (B1b) + the mount application (B1c: ShadowViewMutation →
-# DrawOps, v2/rn/host/fabric/sevyn-*.cc). A STATIC target so its
+# DrawOps) + the frame clock (B1e: AnimationChoreographer driven from
+# the present path, v2/rn/host/fabric/sevyn-*.cc). A STATIC target so its
 # objects land in a libsevyn_fabric.a, which build-fabric.sh's glob
 # merges into libfabric.a alongside the `fabric` target's archive.
 # It links `fabric` (inheriting all Fabric include dirs + C++20) and
@@ -585,6 +586,7 @@ add_library(sevyn_fabric STATIC
   sevyn-scheduler-delegate.cc
   sevyn-text-layout-manager.cc
   sevyn-event-beat.cc
+  sevyn-frame-clock.cc
   sevyn-mount.cc
 )
 target_link_libraries(sevyn_fabric PUBLIC fabric)

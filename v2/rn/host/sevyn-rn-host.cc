@@ -1446,6 +1446,10 @@ void RnHost::doPresent(const std::vector<DrawOp>& ops, uint32_t bg) {
     }
     wayland_->setInputRegion(region);
   }
+  // B1e: the present timestamp — captured as the frame is handed to
+  // the surface, so the clock W5 drives on is the present time, not
+  // the time the (possibly slow) present returned.
+  double presentTimestampMs = nowMs();
   if (headless_) {
     // No surface: the ops go to the JSON dump for the
     // check harness instead of a window. Log only the
@@ -1459,6 +1463,18 @@ void RnHost::doPresent(const std::vector<DrawOp>& ops, uint32_t bg) {
   } else {
     wayland_->present(ops, bg);
   }
+  // B1e: tick the frame clock from the present path — one tick per
+  // presented frame, headless included (a headless present is a frame
+  // too, and W5's animations must advance under the check harness).
+  // NOT the EventBeat: the beat stays on the main loop's 16ms
+  // induction (induceFabricBeat) because event dispatch must flow
+  // even when nothing presents — a tap that produces no commit would
+  // never reach JS if the beat only fired on present (no present
+  // without a commit, no commit without JS handling the event). The
+  // clock is the animation cadence; the beat is event dispatch; they
+  // are different concerns, driven from different paths.
+  if (fabric_)
+    fabric_->onFramePresented(presentTimestampMs);
 }
 
 void RnHost::installSevyn(jsi::Runtime& rt) {
