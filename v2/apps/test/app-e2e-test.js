@@ -3418,26 +3418,26 @@ check("comms messages (logged in): redesign — bubbles group by sender", () => 
   );
 });
 
-check("comms calls (logged in): start-call screen + voice/video call buttons", () => {
+check("comms calls (logged in): start-call screen + audio/video call buttons", () => {
   loadCommsAs("calls", "Calls", true);
   let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
   assert.ok(texts.includes("Calls"), "app title shown");
-  assert.ok(texts.includes("START A CALL"), "start section shown");
+  assert.ok(texts.includes("+ New Call"), "new-call button shown");
   assert.ok(
-    texts.some((t) => t.includes("@friend:sevynid.com")),
+    texts.some((t) => t.includes("Enter Sevyn ID or handle")),
     "call-target placeholder shown",
   );
-  assert.ok(texts.includes("Video call"), "video call button shown");
-  assert.ok(texts.includes("Voice call"), "voice call button shown");
-  assert.ok(texts.includes("Legacy"), "legacy toggle shown");
-  assert.ok(texts.includes("MatrixRTC"), "MatrixRTC toggle shown");
+  assert.ok(texts.includes("Video Call"), "video call button shown");
+  assert.ok(texts.includes("Audio Call"), "audio call button shown");
+  assert.ok(!texts.includes("Legacy"), "no legacy toggle in the UI");
+  assert.ok(!texts.includes("MatrixRTC"), "no transport toggle in the UI");
   // Each button starts the call with its kind: with no target the
-  // voice button reports the missing target instead of dialling.
-  tapText("Voice call", 15);
+  // audio button reports the missing target instead of dialling.
+  tapText("Audio Call", 15);
   texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
   assert.ok(
     texts.includes("Enter a Matrix ID or room ID to call."),
-    "voice button needs a target first",
+    "audio button needs a target first",
   );
 });
 
@@ -3459,7 +3459,7 @@ check("comms calls (logged in): incoming call banner", () => {
     texts.some((t) => t.includes("Incoming voice call")),
     "incoming banner shown",
   );
-  assert.ok(texts.includes("Answer"), "answer button shown");
+  assert.ok(texts.includes("Accept"), "accept button shown");
   assert.ok(texts.includes("Decline"), "decline button shown");
 });
 
@@ -3990,7 +3990,7 @@ async function waitForMusicScan() {
   }
 
   await checkAsync(
-    "calls preview: stream starts when open and not on a call, live image is the background, lease renews, stream stops when a call starts",
+    "calls preview: stream starts when open and not on a call, live image is the framed preview card, lease renews, stream stops when a call starts",
     async () => {
       const { stream, seen } = loadCallsPreviewAs({
         appId: "calls",
@@ -4004,7 +4004,7 @@ async function waitForMusicScan() {
       let present = Sevyn._presents[Sevyn._presents.length - 1];
       // The renderer translates <Image source="camera:live"> into a
       // liveImage op on camd's SHM frame (asset /sevyn-camera-frame,
-      // cover-fit) — that op, first in the list, is the background.
+      // cover-fit) — that op is the framed preview card.
       assert.ok(
         present.ops.some(
           (o) =>
@@ -4012,7 +4012,7 @@ async function waitForMusicScan() {
             o.asset === "/sevyn-camera-frame" &&
             o.cover === true,
         ),
-        "live image is the background, ops=" +
+        "live image is the preview card, ops=" +
           JSON.stringify(
             present.ops.map((o) => o.type + ":" + (o.asset || o.text || "")),
           ),
@@ -4050,10 +4050,10 @@ async function waitForMusicScan() {
         "stream stopped when the call started, seen=" + JSON.stringify(seen),
       );
       present = Sevyn._presents[Sevyn._presents.length - 1];
-      // The full-window background is gone — the in-call self-view
-      // PiP (a 160x120 liveImage in the FaceTime layout) is a
+      // The framed preview card is gone — the in-call self-view
+      // PiP (a 180x135 liveImage in the FaceTime layout) is a
       // different element, asserted in the FaceTime UI check below,
-      // so this scopes to the background's surface size.
+      // so this scopes to the preview card's surface size.
       assert.ok(
         !present.ops.some(
           (o) =>
@@ -4063,7 +4063,7 @@ async function waitForMusicScan() {
             o.w === 1024 &&
             o.h === 768,
         ),
-        "live background gone once on a call",
+        "live preview gone once on a call",
       );
       renderer.unmount();
       Sevyn._reset();
@@ -4089,7 +4089,7 @@ async function waitForMusicScan() {
             o.asset === "/sevyn-camera-frame" &&
             o.cover === true,
         ),
-        "no live background without consent",
+        "no live preview without consent",
       );
       // Already on a call at mount: the call's media owns the camera.
       t = loadCallsPreviewAs({
@@ -4141,15 +4141,15 @@ async function waitForMusicScan() {
   });
 
   // --- Calls FaceTime UI (P5) -------------------------------------------
-  // The FaceTime layout on top of the preview background: favourites
-  // (most-called peers), recents (tap to redial), the voice/video
-  // call-button row, the legacy/MatrixRTC toggle, the full-window
-  // incoming view, and the in-call layout (remote view + self-view
-  // PiP + hang up). These checks load Calls WITHOUT the camera
-  // permission (the preview hook stays off, so no stream verbs
-  // fire) except the Allow check, which loads WITH it and no
-  // consent. The dial checks await a flush: startCallWith reads
-  // through cliJsonAsync, which resolves on a microtask.
+  // The FaceTime layout with the framed preview card: favourites
+  // (most-called peers), recents (tap to redial), the audio/video
+  // call-button row, the full-window incoming view, and the in-call
+  // layout (remote view + self-view PiP + control bar pill). These
+  // checks load Calls WITHOUT the camera permission (the preview
+  // hook stays off, so no stream verbs fire) except the Allow
+  // check, which loads WITH it and no consent. The dial checks
+  // await a flush: startCallWith reads through cliJsonAsync, which
+  // resolves on a microtask.
   function callsUiHandler({ calls, seen }) {
     const comms = commsHandler(true, calls);
     return (cmd) => {
@@ -4200,16 +4200,16 @@ async function waitForMusicScan() {
   ];
 
   await checkAsync(
-    "calls facetime: idle screen — favourites, recents, call buttons, legacy/MatrixRTC toggle",
+    "calls facetime: idle screen — favourites, recents, call buttons, no transport toggle",
     async () => {
       loadCallsUiAs({ calls: FACETIME_CALLS });
       const texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
       assert.ok(texts.includes("Calls"), "app title shown");
-      assert.ok(texts.includes("START A CALL"), "start section shown");
-      assert.ok(texts.includes("Video call"), "video call button shown");
-      assert.ok(texts.includes("Voice call"), "voice call button shown");
-      assert.ok(texts.includes("Legacy"), "legacy toggle shown");
-      assert.ok(texts.includes("MatrixRTC"), "MatrixRTC toggle shown");
+      assert.ok(texts.includes("+ New Call"), "new-call button shown");
+      assert.ok(texts.includes("Video Call"), "video call button shown");
+      assert.ok(texts.includes("Audio Call"), "audio call button shown");
+      assert.ok(!texts.includes("Legacy"), "no legacy toggle in the UI");
+      assert.ok(!texts.includes("MatrixRTC"), "no transport toggle in the UI");
       assert.ok(texts.includes("FAVOURITES"), "favourites section shown");
       assert.ok(
         texts.some((t) => t.includes("Your most-called contacts")),
@@ -4286,13 +4286,13 @@ async function waitForMusicScan() {
         texts.some((t) => t.includes("Incoming voice call")),
         "incoming call shown",
       );
-      assert.ok(texts.includes("Answer"), "answer button shown");
+      assert.ok(texts.includes("Accept"), "accept button shown");
       assert.ok(texts.includes("Decline"), "decline button shown");
       assert.ok(
-        !texts.includes("START A CALL"),
+        !texts.includes("+ New Call"),
         "idle screen replaced by the incoming view",
       );
-      tapText("Answer", 15);
+      tapText("Accept", 15);
       await flush();
       await flush();
       assert.ok(
@@ -4312,7 +4312,7 @@ async function waitForMusicScan() {
   );
 
   await checkAsync(
-    "calls facetime: in-call layout — remote view, self-view, hang up",
+    "calls facetime: in-call layout — remote view, self-view, control bar",
     async () => {
       const { seen } = loadCallsUiAs({
         calls: [
@@ -4333,9 +4333,12 @@ async function waitForMusicScan() {
       assert.ok(texts.includes("Video call"), "video call kind shown");
       assert.ok(texts.includes("Media connected"), "media state shown");
       assert.ok(texts.includes("You"), "self-view labelled");
+      assert.ok(texts.includes("Mute"), "mute control shown");
+      assert.ok(texts.includes("Camera off"), "camera control shown");
+      assert.ok(texts.includes("Audio device"), "audio device control shown");
       assert.ok(texts.includes("Hang up"), "hang-up button shown");
       assert.ok(
-        !texts.includes("START A CALL"),
+        !texts.includes("+ New Call"),
         "idle screen replaced by the in-call view",
       );
       assert.ok(
@@ -4356,8 +4359,8 @@ async function waitForMusicScan() {
             o.type === "liveImage" &&
             o.asset === "/sevyn-camera-frame" &&
             o.cover === true &&
-            o.w === 160 &&
-            o.h === 120,
+            o.w === 180 &&
+            o.h === 135,
         ),
         "self-view is the live camera PiP",
       );
@@ -4494,7 +4497,7 @@ async function waitForMusicScan() {
         texts.includes("Allow Calls to use your camera?"),
         "Allow prompt shown without consent",
       );
-      assert.ok(texts.includes("Allow camera"), "allow button shown");
+      assert.ok(texts.includes("Allow Camera"), "allow button shown");
       assert.ok(texts.includes("Not now"), "decline button shown");
       assert.ok(!t.seen.includes("start"), "no stream before the grant");
       tapText("Not now", 15);
@@ -4508,7 +4511,7 @@ async function waitForMusicScan() {
       // Fresh mount: Allow records the grant and the preview starts.
       t = loadCallsAllowAs();
       await waitForPreviewEffect();
-      tapText("Allow camera", 15);
+      tapText("Allow Camera", 15);
       assert.ok(
         t.seen.includes("grant"),
         "grant recorded, seen=" + JSON.stringify(t.seen),
@@ -4526,7 +4529,7 @@ async function waitForMusicScan() {
             o.asset === "/sevyn-camera-frame" &&
             o.cover === true,
         ),
-        "live background appears after the grant",
+        "live preview appears after the grant",
       );
       texts = textsOf(present);
       assert.ok(
