@@ -14502,24 +14502,52 @@ static int cmd_install_install(const char *disk_arg, const char *target,
         return 1;
     }
     /* Re-probe: the plan must be identical to the confirmed one —
-     * a disk that changed under us aborts the install. */
-    inst_disk d2;
-    if (inst_probe_disk(disk_arg, &d2) != 0) {
-        fprintf(stderr, "error: cannot re-read GPT on %s\n", disk_arg);
-        return 1;
-    }
-    if (inst_boot_disk(boot, sizeof(boot)) == 0 &&
-        strcmp(boot, disk_arg) == 0)
-        d2.is_boot_disk = 1;
+     * a disk that changed under us aborts the install. Live-device
+     * reads (blkid, the mount-based FAT probe, the dd edge hash,
+     * sysfs) can fail transiently on a real device — #389 already
+     * tolerates a one-sided hash-read failure, but the replace and
+     * portable plans also depend on those reads for their mode
+     * decision (the old-SevynOS classification, the removable
+     * flag), so a transient failure in the re-probe makes the
+     * re-computed plan disagree and aborts the install before
+     * anything writes. Retry the re-probe a few times; a disk that
+     * genuinely changed still fails every attempt. */
     inst_plan plan2;
-    if (inst_compute_plan(&d2, target, &plan2, err, sizeof(err)) != 0) {
-        fprintf(stderr, "error: disk changed: %s\n", err);
-        return 1;
+    int verified = 0;
+    int fail_kind = 0; /* 1 = re-probe, 2 = re-plan, 3 = mismatch */
+    char fail_err[1024] = "";
+    for (int attempt = 0; attempt < 3 && !verified; attempt++) {
+        inst_disk d2;
+        if (inst_probe_disk(disk_arg, &d2) != 0) {
+            fail_kind = 1;
+            continue;
+        }
+        if (inst_boot_disk(boot, sizeof(boot)) == 0 &&
+            strcmp(boot, disk_arg) == 0)
+            d2.is_boot_disk = 1;
+        char err2[1024];
+        if (inst_compute_plan(&d2, target, &plan2, err2,
+                              sizeof(err2)) != 0) {
+            fail_kind = 2;
+            snprintf(fail_err, sizeof(fail_err), "%s", err2);
+            continue;
+        }
+        if (inst_plan_equal(&plan, &plan2)) {
+            verified = 1;
+        } else {
+            fail_kind = 3;
+        }
     }
-    if (!inst_plan_equal(&plan, &plan2)) {
-        fprintf(stderr,
-                "error: disk changed since the plan was computed — "
-                "re-run `sevyn install plan` and confirm again\n");
+    if (!verified) {
+        if (fail_kind == 1) {
+            fprintf(stderr, "error: cannot re-read GPT on %s\n", disk_arg);
+        } else if (fail_kind == 2) {
+            fprintf(stderr, "error: disk changed: %s\n", fail_err);
+        } else {
+            fprintf(stderr,
+                    "error: disk changed since the plan was computed — "
+                    "re-run `sevyn install plan` and confirm again\n");
+        }
         return 1;
     }
     /* Pre-flight: bootloader files + live kernel must exist before
