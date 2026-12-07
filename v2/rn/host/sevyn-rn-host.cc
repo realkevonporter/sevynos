@@ -661,6 +661,12 @@ class RnHost {
   void applyEdge(jsi::Runtime& rt, int nodeId, const char* key,
                  const jsi::Value& v, bool isMargin);
   std::vector<DrawOp> parseOps(jsi::Runtime& rt, const jsi::Value& opsValue);
+  // Present one DrawOp list (B1c): rebuild the hit-test list from the
+  // ops, restrict the shell input region when fullscreen, then dump /
+  // log headless or present on Wayland. Shared by the reconciler's
+  // Sevyn.present host function and the Fabric mount's present
+  // callback — one present path for both renderers.
+  void doPresent(const std::vector<DrawOp>& ops, uint32_t bg);
   void dispatchPointer(const std::string& type, double x, double y,
                        uint32_t button, bool pressed,
                        const KeyModifiers& modifiers);
@@ -1349,6 +1355,112 @@ std::vector<DrawOp> RnHost::parseOps(jsi::Runtime& rt,
   return ops;
 }
 
+// Present one DrawOp list (B1c — extracted verbatim from the
+// Sevyn.present host function so the Fabric mount presents through
+// the same path; see the declaration for the contract).
+void RnHost::doPresent(const std::vector<DrawOp>& ops, uint32_t bg) {
+  // Rebuild the hit-test list from the ops (draw order).
+  hits_.clear();
+  struct Clip {
+    float x, y, w, h;
+    bool on = false;
+  };
+  std::vector<Clip> stack;
+  for (const auto& op : ops) {
+    if (op.kind == DrawOp::Kind::PushClip) {
+      Clip c{op.x, op.y, op.w, op.h, true};
+      if (!stack.empty() && stack.back().on) {
+        const Clip& t = stack.back();
+        float x0 = std::max(c.x, t.x), y0 = std::max(c.y, t.y);
+        float x1 = std::min(c.x + c.w, t.x + t.w);
+        float y1 = std::min(c.y + c.h, t.y + t.h);
+        c = {x0, y0, std::max(0.0f, x1 - x0), std::max(0.0f, y1 - y0), true};
+      }
+      stack.push_back(c);
+    } else if (op.kind == DrawOp::Kind::PopClip) {
+      if (!stack.empty())
+        stack.pop_back();
+    } else if (op.nodeId >= 0) {
+      Hit hit{op.nodeId, op.x, op.y, op.w, op.h, false, 0, 0, 0, 0};
+      if (!stack.empty() && stack.back().on) {
+        hit.hasClip = true;
+        hit.cx = stack.back().x;
+        hit.cy = stack.back().y;
+        hit.cw = stack.back().w;
+        hit.ch = stack.back().h;
+      }
+      hits_.push_back(hit);
+    }
+  }
+  // Shell input region (window-raise fix, #158 follow-up):
+  // with no layer-shell global (Weston 13) the shell is a
+  // fullscreen xdg_toplevel, so any pointer hit on it
+  // raises it above the app windows. Restrict its input
+  // region to the shell's own interactive rects — the
+  // hit-test list just rebuilt (every Pressable and
+  // TextInput; the renderer already marks exactly those
+  // with a nodeId, sevyn-renderer.js emitInstance) — and
+  // nothing else. The glass top bar (Shell.tsx, 32px)
+  // is NOT added as a whole: its only pressable, the
+  // tray Power button, is already in the hit list, and
+  // the bar's empty stretch is non-interactive chrome,
+  // so a click there falls through like a desktop click
+  // instead of raising the shell. (Adding the whole bar
+  // was the M9 top-bar failure: a click at (960,24)
+  // still reached the shell and raised it over the app
+  // window.) A click on empty
+  // desktop then falls through to the window below
+  // instead of raising the shell. App windows keep the
+  // default whole-surface region; headless runs have no
+  // surface. No commit here — the present below commits
+  // the surface in the same frame. The region is
+  // re-derived on every present, so the dock, the AI
+  // sidebar, the power-menu backdrop (a fullscreen
+  // Pressable while open) and the desktop icons are all
+  // covered as they appear and disappear; the region
+  // rects round outward so no pressable loses its edge
+  // pixel. Known gap, by design: clicks on the shell's
+  // non-interactive chrome (dock gaps, sidebar message
+  // area) still fall through to the app behind it — they
+  // can never raise or hide a window, only deliver a
+  // stray click to the app.
+  if (!headless_ && wayland_ && wayland_->isFullscreen()) {
+    std::vector<Wayland::InputRect> region;
+    for (const auto& hit : hits_) {
+      float x0 = hit.x, y0 = hit.y;
+      float x1 = hit.x + hit.w, y1 = hit.y + hit.h;
+      if (hit.hasClip) {
+        x0 = std::max(x0, hit.cx);
+        y0 = std::max(y0, hit.cy);
+        x1 = std::min(x1, hit.cx + hit.cw);
+        y1 = std::min(y1, hit.cy + hit.ch);
+      }
+      if (x1 <= x0 || y1 <= y0)
+        continue;
+      Wayland::InputRect r;
+      r.x = (int)std::floor(x0);
+      r.y = (int)std::floor(y0);
+      r.w = (int)std::ceil(x1) - r.x;
+      r.h = (int)std::ceil(y1) - r.y;
+      region.push_back(r);
+    }
+    wayland_->setInputRegion(region);
+  }
+  if (headless_) {
+    // No surface: the ops go to the JSON dump for the
+    // check harness instead of a window. Log only the
+    // first present (every commit would spam the console);
+    // the compact ops log below fires once per screen.
+    headlessPresents_++;
+    if (headlessPresents_ == 1)
+      logLine("HOST headless first present: %zu ops", ops.size());
+    dumpHeadlessOps(ops, bg);
+    logHeadlessOps(ops);
+  } else {
+    wayland_->present(ops, bg);
+  }
+}
+
 void RnHost::installSevyn(jsi::Runtime& rt) {
   jsi::Object sevyn(rt);
   installYoga(rt, sevyn);
@@ -1415,109 +1527,7 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
              uint32_t bg = 0x0b0b0fff;
              if (count >= 2)
                parseColor(jsString(rt, args[1]), bg);
-             // Rebuild the hit-test list from the ops (draw order).
-             hits_.clear();
-             struct Clip {
-               float x, y, w, h;
-               bool on = false;
-             };
-             std::vector<Clip> stack;
-             for (auto& op : ops) {
-               if (op.kind == DrawOp::Kind::PushClip) {
-                 Clip c{op.x, op.y, op.w, op.h, true};
-                 if (!stack.empty() && stack.back().on) {
-                   const Clip& t = stack.back();
-                   float x0 = std::max(c.x, t.x), y0 = std::max(c.y, t.y);
-                   float x1 = std::min(c.x + c.w, t.x + t.w);
-                   float y1 = std::min(c.y + c.h, t.y + t.h);
-                   c = {x0, y0, std::max(0.0f, x1 - x0),
-                        std::max(0.0f, y1 - y0), true};
-                 }
-                 stack.push_back(c);
-               } else if (op.kind == DrawOp::Kind::PopClip) {
-                 if (!stack.empty())
-                   stack.pop_back();
-               } else if (op.nodeId >= 0) {
-                 Hit hit{op.nodeId, op.x, op.y, op.w, op.h, false,
-                         0, 0, 0, 0};
-                 if (!stack.empty() && stack.back().on) {
-                   hit.hasClip = true;
-                   hit.cx = stack.back().x;
-                   hit.cy = stack.back().y;
-                   hit.cw = stack.back().w;
-                   hit.ch = stack.back().h;
-                 }
-                 hits_.push_back(hit);
-               }
-             }
-             // Shell input region (window-raise fix, #158 follow-up):
-             // with no layer-shell global (Weston 13) the shell is a
-             // fullscreen xdg_toplevel, so any pointer hit on it
-             // raises it above the app windows. Restrict its input
-             // region to the shell's own interactive rects — the
-             // hit-test list just rebuilt (every Pressable and
-             // TextInput; the renderer already marks exactly those
-             // with a nodeId, sevyn-renderer.js emitInstance) — and
-             // nothing else. The glass top bar (Shell.tsx, 32px)
-             // is NOT added as a whole: its only pressable, the
-             // tray Power button, is already in the hit list, and
-             // the bar's empty stretch is non-interactive chrome,
-             // so a click there falls through like a desktop click
-             // instead of raising the shell. (Adding the whole bar
-             // was the M9 top-bar failure: a click at (960,24)
-             // still reached the shell and raised it over the app
-             // window.) A click on empty
-             // desktop then falls through to the window below
-             // instead of raising the shell. App windows keep the
-             // default whole-surface region; headless runs have no
-             // surface. No commit here — the present below commits
-             // the surface in the same frame. The region is
-             // re-derived on every present, so the dock, the AI
-             // sidebar, the power-menu backdrop (a fullscreen
-             // Pressable while open) and the desktop icons are all
-             // covered as they appear and disappear; the region
-             // rects round outward so no pressable loses its edge
-             // pixel. Known gap, by design: clicks on the shell's
-             // non-interactive chrome (dock gaps, sidebar message
-             // area) still fall through to the app behind it — they
-             // can never raise or hide a window, only deliver a
-             // stray click to the app.
-             if (!headless_ && wayland_ && wayland_->isFullscreen()) {
-               std::vector<Wayland::InputRect> region;
-               for (const auto& hit : hits_) {
-                 float x0 = hit.x, y0 = hit.y;
-                 float x1 = hit.x + hit.w, y1 = hit.y + hit.h;
-                 if (hit.hasClip) {
-                   x0 = std::max(x0, hit.cx);
-                   y0 = std::max(y0, hit.cy);
-                   x1 = std::min(x1, hit.cx + hit.cw);
-                   y1 = std::min(y1, hit.cy + hit.ch);
-                 }
-                 if (x1 <= x0 || y1 <= y0)
-                   continue;
-                 Wayland::InputRect r;
-                 r.x = (int)std::floor(x0);
-                 r.y = (int)std::floor(y0);
-                 r.w = (int)std::ceil(x1) - r.x;
-                 r.h = (int)std::ceil(y1) - r.y;
-                 region.push_back(r);
-               }
-               wayland_->setInputRegion(region);
-             }
-             if (headless_) {
-               // No surface: the ops go to the JSON dump for the
-               // check harness instead of a window. Log only the
-               // first present (every commit would spam the console);
-               // the compact ops log below fires once per screen.
-               headlessPresents_++;
-               if (headlessPresents_ == 1)
-                 logLine("HOST headless first present: %zu ops",
-                         ops.size());
-               dumpHeadlessOps(ops, bg);
-               logHeadlessOps(ops);
-             } else {
-               wayland_->present(ops, bg);
-             }
+             doPresent(ops, bg);
            }
            return jsi::Value::undefined();
          });
@@ -2735,6 +2745,21 @@ void RnHost::fireDueTimers(jsi::Runtime& rt) {
 void RnHost::dispatchPointer(const std::string& type, double x, double y,
                              uint32_t button, bool pressed,
                              const KeyModifiers& modifiers) {
+  // B1c (Fabric): a fabric-marked bundle has no reconciler pointer
+  // handler — its input goes to Fabric's event dispatch instead
+  // (PointerEventsProcessor + the responder system via
+  // TouchEventEmitter), fed from the same Wayland / headless-input
+  // calls that reach this function. A Fabric dispatch failure is
+  // logged, never fatal: the app stays up and the next event can
+  // still land.
+  if (fabric_) {
+    try {
+      fabric_->dispatchPointer(type, x, y, button, pressed);
+    } catch (const std::exception& e) {
+      logLine("HOST Fabric pointer dispatch failed: %s", e.what());
+    }
+    return;
+  }
   if (!hasPointerHandler_ || !runtime_)
     return;
   jsi::Runtime& rt = *runtime_;
@@ -3776,6 +3801,12 @@ int RnHost::run() {
       logLine("HOST Fabric bootstrap failed: %s", e.what());
       return 1;
     }
+    // B1c: the mount presents through the host's present path
+    // (doPresent — the same path the reconciler's Sevyn.present
+    // uses), so a Fabric commit lands on the surface / in the
+    // headless ops dump exactly like a reconciler commit.
+    fabric_->setPresentCallback(
+        [this](const std::vector<DrawOp>& ops, uint32_t bg) { doPresent(ops, bg); });
   }
 
   // Load the bundle (Hermes bytecode). A throwing bundle fails here
