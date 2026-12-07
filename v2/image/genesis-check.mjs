@@ -818,12 +818,23 @@ function findWindowHeaderPartial(img, r, g, b, tol = 10) {
 // to the centre of the longest run of frame-colour pixels in the
 // frame band; refuse (null) when no run reaches 20px, so the
 // caller never drags blind.
+//
+// The fallback only scans rows at least 9px below the band top:
+// the title text is CENTRED, so the preferred point lands on a
+// glyph and the fallback runs — and the longest run otherwise sits
+// on a top row, inside the compositor's 8px top resize edge
+// (Genesis FRAME_HIT_EDGE), so the "drag" starts a resize grab
+// instead of a move grab: the window grows instead of moving back,
+// the stale committed size then breaks the app test's input-row
+// point, and the resize press steals the focus change from the
+// focus assertion below. A band row is the frame top + 1, so
+// top+9 is frame-relative 10 — 2px clear of the edge.
 function dragStartPoint(frame, rect, r, g, b, tol = 10) {
   const sx = rect.left + 200;
   const sy = rect.top + 20;
   if (pixelMatches(frame, sx, sy, r, g, b, tol)) return { x: sx, y: sy };
   let best = null;
-  for (let y = rect.top; y <= rect.bottom; y++) {
+  for (let y = rect.top + 9; y <= rect.bottom; y++) {
     let s = -1;
     for (let x = 0; x <= frame.width; x++) {
       const m = x < frame.width && pixelMatches(frame, x, y, r, g, b, tol);
@@ -2167,6 +2178,13 @@ async function main() {
   // Drag the Terminal back to its launch position: §1e's termPt
   // assertions below and §1f both read the launch rect, so the
   // window must be back at (0,0) before they run.
+  // Capture the line count before this drag: its title-bar press
+  // is itself a click-to-focus press (a frame press moves keyboard
+  // focus to the window), so the FOCUS KEYBOARD marker the focus
+  // assertion below reads fires HERE, not on the later click —
+  // by then focus is already the Terminal and the click logs
+  // nothing (set_keyboard_focus early-returns unchanged).
+  const focusBefore = logLines(b.logPath).length;
   const backBand = await dragWindowTo(termRect.left, termRect.top, "back");
   check(
     "overlay: Terminal returns to its launch position",
@@ -2183,10 +2201,6 @@ async function main() {
     termFocus !== null && termFocus !== shellFocus,
     `shell surface=${shellFocus}, terminal surface=${termFocus}`,
   );
-  // Capture the line count before this click: its press is the
-  // real keyboard-focus change (Shell layer -> Terminal), and
-  // the focus assertion below reads the marker it fired.
-  const termBefore = logLines(b.logPath).length;
   const termClick = await clickReaches(termPt);
   check(
     "input: click in the Terminal reaches the Terminal surface",
@@ -2194,18 +2208,21 @@ async function main() {
     `button surface=${termClick}, expected ${termFocus}`,
   );
   // Focus: clicking the Terminal moves keyboard focus to it.
-  // The press inside clickReaches(termPt) above IS the change:
-  // keyboard focus was on the Shell layer (the sidebar-close
-  // press kept it there), so the press moved it to the Terminal
-  // and Genesis logged FOCUS KEYBOARD surface=<termFocus> then.
-  // A second click here would be a non-change — set_keyboard_focus
-  // early-returns unchanged and no marker can fire — so assert
-  // the marker the clickReaches press already fired, since the
-  // line count captured before it (termBefore).
+  // The change already happened on the drag-back's title-bar
+  // press (see focusBefore above): keyboard focus was on the
+  // overlay layer, the press moved it to the Terminal and Genesis
+  // logged FOCUS KEYBOARD surface=<termFocus> then — so the
+  // clickReaches press above is a non-change (set_keyboard_focus
+  // early-returns unchanged and no marker can fire). Assert the
+  // marker the drag-back press fired, since the line count
+  // captured before it (focusBefore). When the drag-back is a
+  // no-op (the window is already home) no press happens there and
+  // the click itself fires the marker instead — still inside the
+  // same window, so the assertion holds either way.
   const focusLine = findLog(
     b.logPath,
     new RegExp(`SEVYN FOCUS KEYBOARD surface=${termFocus}`),
-    termBefore,
+    focusBefore,
   );
   check(
     "focus: clicking the Terminal moves keyboard focus to it",
