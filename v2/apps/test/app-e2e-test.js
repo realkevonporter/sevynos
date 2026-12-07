@@ -246,6 +246,10 @@ check("files (status.read): name, glyph, live status line", () => {
 // M9: the template apps have real screens now. The permission gate
 // is proven by the music empty state (which still shows the status
 // line) and the fallback screen; notes shows its real UI instead.
+// Redesign: the list is a persistent sidebar ("Notes" header, "+"
+// new-note button) and the empty state is the illustrated "No
+// Notes" card — the old full-screen "New note" button and "No
+// notes yet." line are gone.
 check("notes: real notes screen, no status leak", () => {
   const last = loadAs({
     id: "notes",
@@ -255,9 +259,10 @@ check("notes: real notes screen, no status leak", () => {
     permissions: [],
   });
   const texts = textsOf(last);
-  assert.ok(texts.includes("New note"), "new-note button shown");
+  assert.ok(texts.includes("Notes"), "sidebar header shown");
+  assert.ok(texts.includes("New Note"), "new-note button shown");
   assert.ok(
-    texts.some((t) => t.includes("No notes yet")),
+    texts.some((t) => t.includes("No Notes")),
     "empty notes state shown",
   );
   assert.ok(
@@ -321,7 +326,7 @@ check("notes find: Ctrl+F, type, Enter cycles, Shift+Enter, Esc", () => {
   );
   let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
   assert.ok(texts.includes("Shopping"), "seeded note listed");
-  tapText("Shopping", 15);
+  tapText("Shopping", 13);
   texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
   assert.ok(
     texts.some((t) => t.includes("buy milk and bread")),
@@ -390,17 +395,23 @@ check("notes find: Ctrl+F, type, Enter cycles, Shift+Enter, Esc", () => {
   );
 
   // The Find button reopens the bar.
-  tapText("Find", 15);
+  tapText("Find", 13);
   texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
   assert.ok(texts.includes("Find in note"), "Find button reopened the bar");
+
+  // Flush the pending autosave: typing "x" into the note scheduled
+  // one, and the harness does not run the unmount cleanup — an
+  // unflushed timer would fire into a later check's exec handler.
+  pressEscape();
+  pressCtrl(31); // Ctrl+S — flushes and cancels the autosave timer
 });
 
-// Save in note (gap unit 6, audit #7): Ctrl+S writes the current
-// note to its backing file and shows "Saved."; pressing it again
-// with no changes still reports saved (the same content is written
-// again — idempotent, no corruption); editing clears the "Saved."
-// line, and a save after the edit writes the new content.
-check("notes save: Ctrl+S writes, Saved shown, no-change save, edit then save", () => {
+// Save in note (gap unit 6, audit #7, now autosave): Ctrl+S flushes
+// the current note to its backing file immediately; the chip reads
+// "✓ Autosaved" while disk matches the screen and "● Unsaved" after
+// an edit, with a "Saved … ago · N words" caption. A no-change save
+// still rewrites (idempotent, no corruption).
+check("notes save: Ctrl+S writes, Autosaved chip, edit flips to Unsaved", () => {
   const writes = [];
   const handler = (cmd) => {
     if (cmd === "sevyn files list /data/notes") return "0\nf Shopping\n";
@@ -424,17 +435,26 @@ check("notes save: Ctrl+S writes, Saved shown, no-change save, edit then save", 
     appBundle,
     handler,
   );
-  tapText("Shopping", 15);
+  tapText("Shopping", 13);
   let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
   assert.ok(
     texts.some((t) => t.includes("buy milk and bread")),
     "note body loaded from /data/notes",
   );
+  assert.ok(texts.includes("✓ Autosaved"), "chip shows Autosaved on open");
+  assert.ok(
+    texts.some((t) => t.includes("7 words")),
+    "word count shown",
+  );
 
-  // Ctrl+S with no changes: writes the note, shows "Saved.".
+  // Ctrl+S with no changes: writes the note, chip stays Autosaved.
   pressCtrl(31); // Ctrl+S
   texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
-  assert.ok(texts.includes("Saved."), "Saved feedback shown");
+  assert.ok(texts.includes("✓ Autosaved"), "Autosaved chip shown");
+  assert.ok(
+    texts.some((t) => t.includes("Saved just now")),
+    "saved label shown",
+  );
   assert.equal(writes.length, 1, "one write for the first save");
   assert.ok(
     writes[0].includes("buy milk and bread"),
@@ -445,22 +465,167 @@ check("notes save: Ctrl+S writes, Saved shown, no-change save, edit then save", 
   // content rewritten — no crash, no duplicate-write corruption.
   pressCtrl(31); // Ctrl+S
   texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
-  assert.ok(texts.includes("Saved."), "no-change save still reports saved");
+  assert.ok(texts.includes("✓ Autosaved"), "no-change save still Autosaved");
   assert.equal(writes.length, 2, "no-change save rewrote the note");
   assert.equal(writes[1], writes[0], "no-change save wrote identical content");
 
-  // Editing clears the "Saved." line; a save after the edit writes
-  // the new content and shows "Saved." again.
+  // Editing flips the chip to Unsaved and updates the word count;
+  // a save after the edit writes the new content and flips back.
+  // The Ctrl+S also cancels the autosave the edit scheduled, so no
+  // timer outlives this check.
   pressCtrl(30); // Ctrl+A — select all, so the edit is caret-independent
   type("fresh words");
   texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
-  assert.ok(!texts.includes("Saved."), "editing cleared the Saved feedback");
+  assert.ok(texts.includes("● Unsaved"), "editing flipped the chip to Unsaved");
+  assert.ok(!texts.includes("✓ Autosaved"), "Autosaved chip cleared by the edit");
+  assert.ok(
+    texts.some((t) => t.includes("2 words")),
+    "word count follows the edit",
+  );
   pressCtrl(31); // Ctrl+S
   texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
-  assert.ok(texts.includes("Saved."), "Saved feedback shown after the edit");
+  assert.ok(texts.includes("✓ Autosaved"), "Autosaved chip shown after the edit");
   assert.equal(writes.length, 3, "save after edit wrote again");
   assert.ok(writes[2].includes("fresh words"), "save after edit wrote the new content");
   assert.ok(!writes[2].includes("buy milk"), "old content replaced, not appended");
+});
+
+// Redesign: a failed read is never an empty note — the editor shows
+// an explicit banner naming the file, with a Retry button, and
+// autosave stays off so the empty body can never be written back
+// over the unreadable file.
+check("notes redesign: failed read shows banner + Retry, never an empty note", () => {
+  let failCat = true;
+  const handler = (cmd) => {
+    if (cmd === "sevyn files list /data/notes") return "0\nf Shopping\n";
+    if (cmd === 'sevyn files cat "/data/notes/Shopping"')
+      return failCat ? "1\ncli.exec: permission denied" : "0\nbuy milk and bread\n";
+    return "0\n";
+  };
+  loadAs(
+    {
+      id: "notes",
+      name: "Notes",
+      color: "#eab308",
+      glyph: "N",
+      permissions: ["cli.exec"],
+    },
+    appBundle,
+    handler,
+  );
+  tapText("Shopping", 13);
+  let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(
+    texts.some((t) => t.includes("Could not read file stream")),
+    "read-failure banner shown",
+  );
+  assert.ok(
+    texts.some((t) => t.includes("could not be opened")),
+    "banner names the failure, not an empty note",
+  );
+  assert.ok(texts.includes("Retry"), "Retry button shown");
+  assert.ok(
+    !texts.includes("Start writing..."),
+    "no editor body while the read has failed",
+  );
+  assert.ok(
+    !texts.some((t) => t.includes("buy milk")),
+    "no content shown for the unreadable file",
+  );
+
+  // Retry after the failure clears: the note loads, the banner goes.
+  failCat = false;
+  tapText("Retry", 13);
+  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(
+    texts.some((t) => t.includes("buy milk and bread")),
+    "retry loads the note",
+  );
+  assert.ok(
+    !texts.some((t) => t.includes("Could not read file stream")),
+    "banner gone after a successful retry",
+  );
+  // No save was attempted while the read had failed: the empty body
+  // was never written back. Ctrl+S now flushes the loaded note.
+  pressCtrl(31); // Ctrl+S — flushes, cancels any pending autosave
+});
+
+// Redesign: the title field renames the note on save (a move under
+// the title), and a rename onto a taken name is refused — the note
+// keeps its name and the error is shown, never an overwrite.
+check("notes redesign: rename via the title field, collision refused", () => {
+  const names = ["Shopping", "Todo"];
+  const moves = [];
+  const writes = [];
+  const handler = (cmd) => {
+    if (cmd === "sevyn files list /data/notes")
+      return "0\n" + names.map((n) => "f " + n).join("\n") + "\n";
+    if (cmd === 'sevyn files cat "/data/notes/Shopping"')
+      return "0\nbuy milk and bread\n";
+    if (cmd === 'sevyn files cat "/data/notes/Todo"') return "0\ncall mom tomorrow\n";
+    if (cmd === 'sevyn files mkdir "/data/notes"') return "0\n";
+    if (cmd.startsWith("sevyn files move ")) {
+      moves.push(cmd);
+      const m = cmd.match(/^sevyn files move "([^"]+)" "([^"]+)"$/);
+      if (m) {
+        const from = m[1].slice("/data/notes/".length);
+        const to = m[2].slice("/data/notes/".length);
+        names.splice(names.indexOf(from), 1, to);
+      }
+      return "0\n";
+    }
+    if (cmd.startsWith('sevyn files write "/data/notes/')) {
+      writes.push(cmd);
+      return "0\n";
+    }
+    return "0\n";
+  };
+  loadAs(
+    {
+      id: "notes",
+      name: "Notes",
+      color: "#eab308",
+      glyph: "N",
+      permissions: ["cli.exec"],
+    },
+    appBundle,
+    handler,
+  );
+  tapText("Shopping", 13);
+  // Tap the title field (title1, 22), select all, retype.
+  tapText("Shopping", 22);
+  pressCtrl(30); // Ctrl+A
+  type("Groceries");
+  // The rename rides on save: the file is moved, then written.
+  // The Ctrl+S also cancels the autosave the retype scheduled.
+  pressCtrl(31); // Ctrl+S
+  assert.equal(moves.length, 1, "one move for the rename");
+  assert.ok(
+    moves[0] === 'sevyn files move "/data/notes/Shopping" "/data/notes/Groceries"',
+    "rename moved the file, moves=" + JSON.stringify(moves),
+  );
+  assert.ok(
+    writes.some((w) => w.includes('"/data/notes/Groceries"')),
+    "save wrote to the new path",
+  );
+  let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(texts.includes("Groceries"), "renamed note listed");
+  assert.ok(!texts.includes("Shopping"), "old name gone from the list");
+  assert.ok(texts.includes("✓ Autosaved"), "chip Autosaved after the rename");
+
+  // A rename onto a taken name is refused: no move, error shown,
+  // the title reverts to the note's real name.
+  tapText("Groceries", 22);
+  pressCtrl(30); // Ctrl+A
+  type("Todo");
+  pressCtrl(31); // Ctrl+S
+  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.equal(moves.length, 1, "no move for the refused rename");
+  assert.ok(
+    texts.some((t) => t.includes('A note named "Todo" already exists.')),
+    "collision reported",
+  );
+  assert.ok(texts.includes("Groceries"), "title reverted to the real name");
 });
 
 check("music (no permission): status line says not permitted", () => {
@@ -4148,6 +4313,160 @@ async function waitForMusicScan() {
 }
 
 (async () => {
+  // --- Notes redesign (async) ---------------------------------------
+  // Sidebar search filters by title AND body: the bodies come from
+  // the mount effect that cats every listed note, so this check
+  // gives the passive effect a macrotask first (the music scan's
+  // pattern). A new note gets a collision-free "Note YYYY-MM-DD-NN"
+  // name — the old names.length + 1 naming overwrote a note after
+  // a deletion.
+  await checkAsync(
+    "notes redesign: sidebar search across titles+bodies, dated new-note name",
+    async () => {
+      const d = new Date();
+      const pad = (n) => (n < 10 ? "0" + n : String(n));
+      const stem =
+        "Note " +
+        d.getFullYear() +
+        "-" +
+        pad(d.getMonth() + 1) +
+        "-" +
+        pad(d.getDate()) +
+        "-";
+      const handler = (cmd) => {
+        if (cmd === "sevyn files list /data/notes")
+          return "0\nf Shopping\nf Todo\nf " + stem + "01\n";
+        if (cmd === 'sevyn files cat "/data/notes/Shopping"')
+          return "0\nbuy milk and bread\n";
+        if (cmd === 'sevyn files cat "/data/notes/Todo"') return "0\ncall mom tomorrow\n";
+        if (cmd === 'sevyn files cat "/data/notes/' + stem + '01"')
+          return "0\nseeded dated note\n";
+        return "0\n";
+      };
+      loadAs(
+        {
+          id: "notes",
+          name: "Notes",
+          color: "#eab308",
+          glyph: "N",
+          permissions: ["cli.exec"],
+        },
+        appBundle,
+        handler,
+      );
+      // Let the mount effect cat the notes for snippets + search.
+      await new Promise((r) => setTimeout(r, 100));
+      await flush();
+      await flush();
+      let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+      assert.ok(texts.includes("Shopping"), "seeded note listed");
+      assert.ok(texts.includes("Todo"), "second note listed");
+
+      // Search by body text: "milk" matches Shopping only.
+      tapText("Search notes", 11);
+      type("milk");
+      texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+      assert.ok(texts.includes("Shopping"), "body match kept");
+      assert.ok(!texts.includes("Todo"), "body search hides the non-match");
+      assert.ok(!texts.includes(stem + "01"), "body search hides the other note");
+
+      // Search by title: "Todo" matches the title only.
+      pressCtrl(30); // Ctrl+A in the search field, then replace the query
+      type("Todo");
+      texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+      assert.ok(texts.includes("Todo"), "title match kept");
+      assert.ok(!texts.includes("Shopping"), "title search hides the non-match");
+
+      // No match reports honestly.
+      pressCtrl(30);
+      type("zzz");
+      texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+      assert.ok(
+        texts.some((t) => t.includes('No results for "zzz"')),
+        "no-results state shown",
+      );
+
+      // Esc clears the search; the full list returns.
+      pressEscape();
+      texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+      assert.ok(texts.includes("Shopping"), "clearing the search restores the list");
+      assert.ok(texts.includes("Todo"), "second note restored");
+
+      // New note: the dated name skips the taken -01 and lands on -02.
+      tapText("+", 20);
+      texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+      assert.ok(
+        texts.some((t) => t === stem + "02"),
+        "new note named " + stem + "02, texts=" + JSON.stringify(texts),
+      );
+      assert.ok(texts.includes("● Unsaved"), "new note opens unsaved");
+      renderer.unmount();
+      Sevyn._reset();
+    },
+  );
+
+  // Autosave: an edit flips the chip to Unsaved and schedules a
+  // 1000ms debounced write; the write lands once, the chip flips
+  // back to Autosaved, and nothing is written before the debounce
+  // fires.
+  await checkAsync(
+    "notes redesign: autosave writes after the 1s debounce, chip + word count",
+    async () => {
+      const writes = [];
+      const handler = (cmd) => {
+        if (cmd === "sevyn files list /data/notes") return "0\nf Shopping\n";
+        if (cmd === 'sevyn files cat "/data/notes/Shopping"')
+          return "0\nbuy milk and bread\nbuy milk again\n";
+        if (cmd === 'sevyn files mkdir "/data/notes"') return "0\n";
+        if (cmd.startsWith('sevyn files write "/data/notes/')) {
+          writes.push(cmd);
+          return "0\n";
+        }
+        return "0\n";
+      };
+      loadAs(
+        {
+          id: "notes",
+          name: "Notes",
+          color: "#eab308",
+          glyph: "N",
+          permissions: ["cli.exec"],
+        },
+        appBundle,
+        handler,
+      );
+      tapText("Shopping", 13);
+      let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+      assert.ok(texts.includes("✓ Autosaved"), "chip shows Autosaved on open");
+      assert.ok(
+        texts.some((t) => t.includes("7 words")),
+        "word count shown",
+      );
+
+      // Edit: Ctrl+A + type replaces the body.
+      pressCtrl(30);
+      type("fresh words");
+      texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+      assert.ok(texts.includes("● Unsaved"), "chip flips to Unsaved on edit");
+      assert.ok(
+        texts.some((t) => t.includes("2 words")),
+        "word count follows the edit",
+      );
+      assert.equal(writes.length, 0, "no write before the debounce fires");
+
+      // Past the 1000ms debounce the autosave fires exactly once.
+      await new Promise((r) => setTimeout(r, 1200));
+      await flush();
+      await flush();
+      texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+      assert.equal(writes.length, 1, "debounced autosave wrote once");
+      assert.ok(writes[0].includes("fresh words"), "autosave wrote the new content");
+      assert.ok(texts.includes("✓ Autosaved"), "chip back to Autosaved after the write");
+      renderer.unmount();
+      Sevyn._reset();
+    },
+  );
+
   await checkAsync("comms messages: login flow reaches the room list", async () => {
     loadCommsAs("messages", "Messages", false);
     // Focus order after the close X: Sevyn ID button, user, password,
