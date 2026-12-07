@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Host-side tests for the File Explorer port's `sevyn` CLI verbs
 (v2/update/sevyn.c, the #122 port): `files copy`, `files move`,
-`files delete`, `files volumes`, `files eject`, `files clipboard`.
+`files rename`, `files delete`, `files volumes`, `files eject`,
+`files clipboard`.
 
 Builds the CLI with the host gcc, then drives it against a temp
 directory. The clipboard path is overridden with
@@ -68,9 +69,9 @@ def main():
 
     # --- help lists the new verbs --------------------------------------
     r = run_cli(binary, ["help"])
-    for verb in ("sevyn files copy", "sevyn files move", "sevyn files delete",
-                 "sevyn files volumes", "sevyn files eject",
-                 "sevyn files clipboard"):
+    for verb in ("sevyn files copy", "sevyn files move", "sevyn files rename",
+                 "sevyn files delete", "sevyn files volumes",
+                 "sevyn files eject", "sevyn files clipboard"):
         check(f"help lists {verb}", verb in r.stdout, r.stdout)
 
     # --- copy: file, directory (recursive), missing source ------------
@@ -103,6 +104,51 @@ def main():
     # NOTE: the EXDEV copy+delete fallback cannot be forced on one
     # host filesystem; it is the same rename() error branch the guest
     # hits when moving between / and a USB volume.
+
+    # --- rename: same-directory, refuses bad names / existing targets --
+    r = run_cli(binary, ["files", "rename", str(root / "top.txt"),
+                         "renamed.txt"])
+    check("rename file: exit 0", r.returncode == 0, r.stderr)
+    check("rename file: source gone", not (root / "top.txt").exists())
+    check("rename file: destination has the contents",
+          (root / "renamed.txt").read_text() == "top")
+    check("rename file: says renamed", "renamed" in r.stdout, r.stdout)
+    r = run_cli(binary, ["files", "rename", str(root / "docs"),
+                         "docs-renamed"])
+    check("rename directory: exit 0", r.returncode == 0, r.stderr)
+    check("rename directory: source gone", not (root / "docs").exists())
+    check("rename directory: nested file moved",
+          (root / "docs-renamed" / "sub" / "note.txt").read_text() == "hello")
+    # Restore the docs dir for the later sections (clipboard uses it).
+    r = run_cli(binary, ["files", "rename", str(root / "docs-renamed"),
+                         "docs"])
+    check("rename directory back: exit 0", r.returncode == 0, r.stderr)
+    check("rename directory back: restored",
+          (root / "docs" / "sub" / "note.txt").read_text() == "hello")
+    r = run_cli(binary, ["files", "rename", str(root / "renamed.txt"),
+                         "moved.txt"])
+    check("rename to an existing target: exit 1", r.returncode == 1,
+          r.stderr)
+    check("rename to an existing target: says already exists",
+          "already exists" in r.stderr, r.stderr)
+    check("rename to an existing target: source untouched",
+          (root / "renamed.txt").read_text() == "top")
+    for bad_name in ("a/b", "", ".", ".."):
+        r = run_cli(binary, ["files", "rename", str(root / "renamed.txt"),
+                             bad_name])
+        check(f"rename to {bad_name!r}: exit 1", r.returncode == 1,
+              r.stderr)
+    check("rename to 'a/b': says must not contain '/'",
+          "must not contain" in
+          run_cli(binary, ["files", "rename", str(root / "renamed.txt"),
+                           "a/b"]).stderr)
+    for protected in ("/", "/data"):
+        r = run_cli(binary, ["files", "rename", protected, "renamed"])
+        check(f"rename {protected}: refused", r.returncode == 1, r.stderr)
+        check(f"rename {protected}: says refusing",
+              "refusing to rename" in r.stderr, r.stderr)
+    r = run_cli(binary, ["files", "rename", str(root / "nope"), "renamed"])
+    check("rename missing source: exit 1", r.returncode == 1, r.stderr)
 
     # --- delete: file, directory (recursive), protected paths ---------
     r = run_cli(binary, ["files", "delete", str(root / "moved.txt")])
