@@ -4733,10 +4733,10 @@ async function waitForMusicScan() {
       if (cmdline === "sevyn files list /usr/share/sevyn/pristine")
         return "0\nf music.sevyn\nf store.sevyn\n";
       if (
-        cmdline === "sevyn net fetch --method GET http://store.sevynOS.org/catalog.json"
+        cmdline === "sevyn net fetch --method GET https://store.sevynOS.org/catalog.json"
       ) {
         if (fetchMode === "down")
-          return "1\nerror: net fetch: cannot connect to store.sevynOS.org:80\n";
+          return "1\nerror: net fetch: cannot connect to store.sevynOS.org:443\n";
         if (fetchMode === "bad") return "0\n200\n{}\nnot json\n";
         return "0\n200\n{}\n" + STORE_CATALOG;
       }
