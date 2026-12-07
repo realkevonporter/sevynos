@@ -27,6 +27,38 @@ export interface VolumeLike {
   readonly mountPoint: string;
 }
 
+/**
+ * Parse the `sevyn files clipboard` output: the JSON object the CLI
+ * wrote, or null when the clipboard is empty (the CLI prints `empty`).
+ * A malformed stored object is treated as empty, never thrown.
+ *
+ * Moved here from v2/apps/src/volumes.ts (clipboard fix 3): the
+ * shell's desktop reads the same file clipboard, and the shell
+ * imports only from the shared renderer layer — so the parser lives
+ * here next to ClipboardEntry, and volumes.ts re-exports it.
+ */
+export function parseClipboardOutput(out: string): ClipboardEntry | null {
+  const text = out.trim();
+  if (!text || text === "empty") return null;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (typeof parsed !== "object" || parsed === null) return null;
+    const entry = parsed as Record<string, unknown>;
+    if (entry.kind !== "cut" && entry.kind !== "copy") return null;
+    if (typeof entry.sourcePath !== "string") return null;
+    if (typeof entry.sourceName !== "string") return null;
+    if (entry.sourceKind !== "file" && entry.sourceKind !== "directory") return null;
+    return {
+      kind: entry.kind,
+      sourcePath: entry.sourcePath,
+      sourceName: entry.sourceName,
+      sourceKind: entry.sourceKind,
+    };
+  } catch {
+    return null;
+  }
+}
+
 /** Join a directory path and a child name without producing `//`. */
 export function joinPath(directory: string, name: string): string {
   const base = directory === "/" ? "" : directory.replace(/\/+$/, "");

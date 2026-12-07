@@ -63,6 +63,14 @@ const orderFiles = {};
 // the tray + panel re-render from it).
 let modeSetting = "dark";
 const volumeSets = [];
+// File clipboard (clipboard fix 3): the `sevyn files clipboard`
+// store, stateful here the way /data/.files-clipboard.json is on
+// the device — `clipboard` reads it, `clipboard set …` writes one
+// entry (the quoted-arg shape the desktop and Files send),
+// `clipboard clear` empties it. The desktop re-reads it on every
+// render, so the canned value below is what a Cut/Copy staged in
+// another app looks like to it.
+let clipboardFile = "empty";
 // WiFi dropdown: the connect/disconnect/toggle commands the shell
 // ran (recorded by the canned wifi answers above).
 const wifiConnects = [];
@@ -120,6 +128,26 @@ Sevyn._execHandler = (cmd) => {
     return "0\nonboardingCompleted=1\n";
   if (cmd === "sevyn onboarding skip") return "0\nskip=0\n";
   if (cmd === "sevyn files list /data/Desktop") return "0\nd Photos\nf Notes.txt\n";
+  // File clipboard (clipboard fix 3): the stateful store above.
+  if (cmd === "sevyn files clipboard") return "0\n" + clipboardFile + "\n";
+  if (cmd.startsWith("sevyn files clipboard set ")) {
+    const m = cmd.match(
+      /^sevyn files clipboard set (cut|copy) "([^"]+)" "([^"]+)" (file|directory)$/,
+    );
+    if (m) {
+      clipboardFile = JSON.stringify({
+        kind: m[1],
+        sourcePath: m[2],
+        sourceName: m[3],
+        sourceKind: m[4],
+      });
+    }
+    return "0\nset\n";
+  }
+  if (cmd === "sevyn files clipboard clear") {
+    clipboardFile = "empty";
+    return "0\ncleared\n";
+  }
   // Menu bar + system menu (M5): canned About data — the GF65's
   // shape, so the About popup's parsing is proven end to end
   // (real DMI/proc files, read through `sevyn files cat`).
@@ -1088,13 +1116,15 @@ check(
       lastOpenMenuCall(),
       {
         items: [
+          { id: "paste", label: "Paste", disabled: true },
+          { id: "separator", label: "", separator: true },
           { id: "new-folder", label: "New folder" },
           { id: "new-text-file", label: "New text file" },
         ],
         x: 500,
         y: 300,
       },
-      "openMenu with the two create actions at the pointer",
+      "openMenu with Paste (disabled — empty clipboard) over the two create actions",
     );
     assert.ok(
       Sevyn._logs.some((l) => l === "MENU open desktop ok"),
@@ -1162,28 +1192,215 @@ check("desktop right-click: New text file pick runs sevyn files write", () => {
   );
 });
 
-check(
-  "desktop right-click: an icon right-click does nothing — no menu, no launch",
-  () => {
-    const last = lastPresent();
-    const items = desktopItems(last.ops);
-    assert.equal(items.length, 2, "2 desktop icons");
-    const before = Sevyn._logs.filter((l) => l === "LAUNCH files").length;
-    const opensBefore = Sevyn._openMenuCalls.length;
-    const photos = items[0];
-    rightClickRect(photos, photos.x + 2, photos.y + 2);
-    assert.equal(
-      Sevyn._openMenuCalls.length,
-      opensBefore,
-      "no menu from an icon right-click",
-    );
-    assert.equal(
-      Sevyn._logs.filter((l) => l === "LAUNCH files").length,
-      before,
-      "no launch from an icon right-click",
-    );
-  },
-);
+check("desktop right-click: an icon right-click opens the icon menu, no launch", () => {
+  const last = lastPresent();
+  const items = desktopItems(last.ops);
+  assert.equal(items.length, 2, "2 desktop icons");
+  const before = Sevyn._logs.filter((l) => l === "LAUNCH files").length;
+  const photos = items[0];
+  rightClickRect(photos, photos.x + 2, photos.y + 2);
+  assert.deepEqual(
+    lastOpenMenuCall(),
+    {
+      items: [
+        { id: "cut", label: "Cut" },
+        { id: "copy", label: "Copy" },
+        { id: "paste", label: "Paste", disabled: true },
+        { id: "separator", label: "", separator: true },
+        { id: "rename", label: "Rename" },
+        { id: "delete", label: "Delete" },
+      ],
+      x: photos.x + 2,
+      y: photos.y + 2,
+    },
+    "icon menu with cut/copy/paste/rename/delete at the pointer",
+  );
+  assert.ok(
+    Sevyn._logs.some((l) => l === "MENU open desktop-icon ok"),
+    "icon menu open logged",
+  );
+  assert.equal(
+    Sevyn._logs.filter((l) => l === "LAUNCH files").length,
+    before,
+    "no launch from an icon right-click",
+  );
+});
+
+// Desktop clipboard (clipboard fix 3): a cut staged in Files
+// (another folder) pastes onto the desktop with `sevyn files
+// move`, and the cut clipboard clears after the move. The file
+// clipboard is the stateful canned store above; the shell
+// re-renders (and re-reads it) on the app event.
+check("desktop paste: a cut from Files pastes onto the desktop with move", () => {
+  clipboardFile = JSON.stringify({
+    kind: "cut",
+    sourcePath: "/data/Documents/report.txt",
+    sourceName: "report.txt",
+    sourceKind: "file",
+  });
+  Sevyn._handlers.appEvent("EVENT LAUNCHED files");
+  flushSync();
+  const last = lastPresent();
+  rightClickRect(desktopSurfaceRect(last.ops), 500, 300);
+  assert.deepEqual(
+    lastOpenMenuCall(),
+    {
+      items: [
+        { id: "paste", label: "Paste" },
+        { id: "separator", label: "", separator: true },
+        { id: "new-folder", label: "New folder" },
+        { id: "new-text-file", label: "New text file" },
+      ],
+      x: 500,
+      y: 300,
+    },
+    "paste enabled with a cut waiting in the file clipboard",
+  );
+  fireMenuPick("paste");
+  flushSync();
+  assert.ok(
+    Sevyn._logs.includes(
+      'EXEC sevyn files move "/data/Documents/report.txt" "/data/Desktop/report.txt"',
+    ),
+    "move ran, logs=" + JSON.stringify(Sevyn._logs.slice(-8)),
+  );
+  assert.ok(
+    Sevyn._logs.includes("EXEC sevyn files clipboard clear"),
+    "cut clipboard cleared after the move",
+  );
+});
+
+check("desktop right-click: Copy pick runs sevyn files clipboard set", () => {
+  const last = lastPresent();
+  const items = desktopItems(last.ops);
+  const photos = items[0];
+  rightClickRect(photos, photos.x + 2, photos.y + 2);
+  fireMenuPick("copy");
+  flushSync();
+  assert.ok(
+    Sevyn._logs.includes(
+      'EXEC sevyn files clipboard set copy "/data/Desktop/Photos" "Photos" directory',
+    ),
+    "clipboard set ran, logs=" + JSON.stringify(Sevyn._logs.slice(-8)),
+  );
+});
+
+check("desktop right-click: Paste pick copies with a collision suffix", () => {
+  const last = lastPresent();
+  rightClickRect(desktopSurfaceRect(last.ops), 500, 300);
+  assert.deepEqual(
+    lastOpenMenuCall(),
+    {
+      items: [
+        { id: "paste", label: "Paste" },
+        { id: "separator", label: "", separator: true },
+        { id: "new-folder", label: "New folder" },
+        { id: "new-text-file", label: "New text file" },
+      ],
+      x: 500,
+      y: 300,
+    },
+    "paste enabled after the copy",
+  );
+  fireMenuPick("paste");
+  flushSync();
+  assert.ok(
+    Sevyn._logs.includes(
+      'EXEC sevyn files copy "/data/Desktop/Photos" "/data/Desktop/Photos (1)"',
+    ),
+    "copy ran with the suffixed target, logs=" + JSON.stringify(Sevyn._logs.slice(-8)),
+  );
+});
+
+check("desktop right-click: Delete pick runs sevyn files delete", () => {
+  const last = lastPresent();
+  const items = desktopItems(last.ops);
+  const notes = items[1];
+  rightClickRect(notes, notes.x + 2, notes.y + 2);
+  fireMenuPick("delete");
+  flushSync();
+  assert.ok(
+    Sevyn._logs.includes('EXEC sevyn files delete "/data/Desktop/Notes.txt"'),
+    "delete ran, logs=" + JSON.stringify(Sevyn._logs.slice(-8)),
+  );
+});
+
+// The rename dialog's name field: found by its value, not by
+// geometry — the dialog is centred in a 0-high mock overlay, so
+// the input's laid-out rect is not the 36x320 the styles suggest
+// (the 36-high / 320-wide finder found nothing in CI). The value
+// "Notes.txt" is drawn twice (the icon's own label and the input);
+// the input's copy is the one outside every icon rect (the
+// desktopNames containment shape). Its smallest containing
+// pressable is the TextInput itself (the pressableAtText shape,
+// scoped to the found text op).
+const renameFieldRect = (ops) => {
+  const icons = desktopItems(ops);
+  const t = ops.find(
+    (o) =>
+      o.type === "text" &&
+      o.text === "Notes.txt" &&
+      !icons.some(
+        (it) =>
+          o.x >= it.x &&
+          o.x + o.w <= it.x + it.w &&
+          o.y >= it.y &&
+          o.y + o.h <= it.y + it.h,
+      ),
+  );
+  assert.ok(t, "rename field value present");
+  const cx = t.x + t.w / 2;
+  const cy = t.y + t.h / 2;
+  const hit = ops
+    .filter(
+      (o) =>
+        o.type === "rect" &&
+        o.nodeId != null &&
+        o.nodeId >= 0 &&
+        cx >= o.x &&
+        cx < o.x + o.w &&
+        cy >= o.y &&
+        cy < o.y + o.h,
+    )
+    .sort((a, b) => a.w * a.h - b.w * b.h)[0];
+  assert.ok(hit, "pressable for the rename field");
+  return hit;
+};
+// End key (evdev 107): the renderer moves the caret to the end of
+// the line — after focusing the rename field, so typing appends
+// wherever the click placed the caret.
+const pressEnd = () => {
+  Sevyn._handlers.key({ key: 107, pressed: true });
+};
+
+check("desktop right-click: Rename pick renames through the dialog", () => {
+  const last = lastPresent();
+  const items = desktopItems(last.ops);
+  const notes = items[1];
+  rightClickRect(notes, notes.x + 2, notes.y + 2);
+  fireMenuPick("rename");
+  flushSync();
+  const after = lastPresent();
+  const texts = after.ops.filter((o) => o.type === "text").map((o) => o.text);
+  assert.ok(
+    texts.some((t) => t === "Rename Notes.txt"),
+    "rename dialog opens for the icon, texts=" + JSON.stringify(texts),
+  );
+  // The field is prefilled with the current name; click to focus,
+  // End to put the caret after it, then typing appends — the rename
+  // runs with the suffixed name.
+  click(renameFieldRect(after.ops));
+  pressEnd();
+  type("x");
+  click(pressableAtText(lastPresent().ops, "Rename"));
+  flushSync();
+  assert.ok(
+    Sevyn._logs.includes(
+      'EXEC sevyn files rename "/data/Desktop/Notes.txt" "Notes.txtx"',
+    ),
+    "rename ran, logs=" + JSON.stringify(Sevyn._logs.slice(-8)),
+  );
+});
 
 // Desktop marquee select (gap unit 14, audit #23): drag a rectangle
 // over empty desktop space to multi-select the icons it touches.

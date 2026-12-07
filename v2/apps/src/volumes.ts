@@ -61,36 +61,13 @@ export function parseVolumesOutput(out: string): Volume[] {
 }
 
 /**
- * Parse the `sevyn files clipboard` output: the JSON object the CLI
- * wrote, or null when the clipboard is empty (the CLI prints `empty`).
- * A malformed stored object is treated as empty, never thrown.
+ * Parse the `sevyn files clipboard` output — moved to the shared
+ * renderer layer (`v2/rn/renderer/file-ops.ts`, clipboard fix 3),
+ * where the shell's desktop reads the same file clipboard.
+ * Re-exported here so Files and its unit test keep their import;
+ * new code should import it from file-ops directly.
  */
-export function parseClipboardOutput(out: string): {
-  kind: "cut" | "copy";
-  sourcePath: string;
-  sourceName: string;
-  sourceKind: "file" | "directory";
-} | null {
-  const text = out.trim();
-  if (!text || text === "empty") return null;
-  try {
-    const parsed: unknown = JSON.parse(text);
-    if (typeof parsed !== "object" || parsed === null) return null;
-    const entry = parsed as Record<string, unknown>;
-    if (entry.kind !== "cut" && entry.kind !== "copy") return null;
-    if (typeof entry.sourcePath !== "string") return null;
-    if (typeof entry.sourceName !== "string") return null;
-    if (entry.sourceKind !== "file" && entry.sourceKind !== "directory") return null;
-    return {
-      kind: entry.kind,
-      sourcePath: entry.sourcePath,
-      sourceName: entry.sourceName,
-      sourceKind: entry.sourceKind,
-    };
-  } catch {
-    return null;
-  }
-}
+export { parseClipboardOutput } from "../../rn/renderer/file-ops";
 
 /** True when `path` is the volume's mount point or a folder inside it. */
 export function isPathOnVolume(path: string, mountPoint: string): boolean {
