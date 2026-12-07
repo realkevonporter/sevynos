@@ -32,8 +32,9 @@
 // clipboard. Right-click on empty list space offers Paste alone
 // when the clipboard holds an item, and nothing when it doesn't.
 // A right-click never fires the row's onPress, so it never
-// selects-again-to-open a directory or a file. No Rename / Trash —
-// those are later gap units. The menu is opened with
+// selects-again-to-open a directory or a file. Rename is in the
+// menu (single selection) and the action header; Trash is a later
+// gap unit. The menu is opened with
 // Sevyn.openMenu (inline items); Genesis reports the pick by id
 // and this app dispatches it — no shell-drawn popup any more
 // (the unit-9 ContextMenu primitive is deleted).
@@ -461,6 +462,14 @@ export function Files(): React.ReactElement {
     path: string;
     info: VerifyInfo;
   } | null>(null);
+  // Rename (fix 2): the entry awaiting the user's new name — null
+  // when no dialog is open. The dialog pre-fills the current name;
+  // Rename runs `sevyn files rename` on confirm.
+  const [renameDialog, setRenameDialog] = React.useState<{
+    path: string;
+    name: string;
+  } | null>(null);
+  const [renameName, setRenameName] = React.useState("");
   const seenMounts = React.useRef<Set<string>>(new Set(volumes.map((v) => v.mountPoint)));
   // The volume-refresh interval reads the path through a ref, so the
   // effect below can run once with an empty dep list (see Camera.tsx).
@@ -968,6 +977,9 @@ export function Files(): React.ReactElement {
       case "delete":
         deleteSelected();
         break;
+      case "rename":
+        startRename();
+        break;
       case "install":
         if (install) startBundleInstall(joinPath(path, install.name));
         break;
@@ -1103,6 +1115,43 @@ export function Files(): React.ReactElement {
     navigate(path);
   }
 
+  // Open the rename dialog for the single selected entry; a
+  // multi-selection (or none) has nothing to rename.
+  function startRename(): void {
+    const picked = selectedEntries();
+    if (picked.length !== 1) {
+      setStatus("Select one item to rename.");
+      return;
+    }
+    const e = picked[0];
+    setRenameName(e.name);
+    setRenameDialog({ path: joinPath(path, e.name), name: e.name });
+  }
+
+  // Confirm the rename dialog: `sevyn files rename <path> <new-name>`
+  // (the verb from fix 2, part 2). A no-op (same name) or an empty
+  // name just closes the dialog; the CLI refuses existing targets,
+  // bad names, and protected paths, and the refusal lands on the
+  // status line.
+  function confirmRename(): void {
+    if (!renameDialog) return;
+    const newName = renameName.trim();
+    if (newName === "" || newName === renameDialog.name) {
+      setRenameDialog(null);
+      return;
+    }
+    const { code, out } = runCli(
+      "sevyn files rename " + q(renameDialog.path) + " " + q(newName),
+    );
+    setRenameDialog(null);
+    if (code !== 0) {
+      setError(out.trim() || "could not rename");
+      return;
+    }
+    setStatus("Renamed " + renameDialog.name + " to " + newName);
+    navigate(path);
+  }
+
   function eject(mountPoint: string, label: string): void {
     const { code, out } = runCli("sevyn files eject " + q(mountPoint));
     if (code !== 0) {
@@ -1149,8 +1198,10 @@ export function Files(): React.ReactElement {
   // The open menu's items (M6): the selection header's actions
   // (Paste disabled with an empty file clipboard), Paste alone on
   // empty space. Labels count the selection when it holds
-  // more than one item. No Open / Rename / Trash — those are later
-  // gap units. Genesis reports the pick by id — no onSelect here
+  // more than one item. No Open / Trash — those are later
+  // gap units. Rename is offered for a single selection only
+  // (a multi-selection has no one name to rename to). Genesis
+  // reports the pick by id — no onSelect here
   // (the M4 wire model) — so dispatchFilesMenuPick maps the id
   // back to the action. `selected` is the post-click selection
   // (see contextMenuForEntry): the items are built at open time,
@@ -1192,6 +1243,14 @@ export function Files(): React.ReactElement {
         id: "delete",
         label: "Delete" + countSuffix,
       },
+      ...(selected.length === 1
+        ? [
+            {
+              id: "rename",
+              label: "Rename",
+            },
+          ]
+        : []),
       ...(install
         ? [
             {
@@ -1663,6 +1722,7 @@ export function Files(): React.ReactElement {
               {actionButton("Copy", () => cutOrCopy("copy"), true)}
               {actionButton("Paste", paste, hasClipboard)}
               {actionButton("Delete", deleteSelected, true)}
+              {actionButton("Rename", startRename, selection.selected.length === 1)}
             </View>
           ) : null}
           {/* GF65 scroll fix: the listing scrolls when it outgrows
@@ -2266,6 +2326,93 @@ export function Files(): React.ReactElement {
                   }}
                 >
                   Install
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+        </View>
+      ) : null}
+      {renameDialog ? (
+        <View
+          style={{
+            position: "absolute",
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+            backgroundColor: "#00000066",
+            justifyContent: "center",
+            alignItems: "center",
+          }}
+        >
+          <View
+            style={{
+              width: tokens.dialog.alertWidth,
+              borderRadius: tokens.dialog.alertRadius,
+              backgroundColor: colors.elevated,
+              padding: tokens.dialog.alertPadding,
+            }}
+          >
+            <Text style={{ ...typeStyle("dialogTitle"), color: colors.textPrimary }}>
+              Rename {renameDialog.name}
+            </Text>
+            <TextInput
+              style={{
+                height: BREADCRUMB_HEIGHT,
+                backgroundColor: colors.sunken,
+                borderRadius: 6,
+                paddingLeft: 10,
+                paddingRight: 10,
+                marginTop: 12,
+                color: colors.textPrimary,
+              }}
+              autoFocus
+              value={renameName}
+              onChangeText={setRenameName}
+            />
+            <View style={{ flexDirection: "row", marginTop: 12 }}>
+              <Pressable
+                onPress={() => setRenameDialog(null)}
+                style={{
+                  width: tokens.dialog.buttonMinWidth,
+                  height: tokens.dialog.buttonHeight,
+                  borderRadius: tokens.dialog.buttonRadius,
+                  backgroundColor: colors.hover,
+                  justifyContent: "center",
+                  alignItems: "center",
+                  marginRight: tokens.dialog.buttonGap,
+                }}
+              >
+                <Text
+                  style={{
+                    ...typeStyle("body"),
+                    color: colors.textPrimary,
+                    textAlign: "center",
+                  }}
+                >
+                  Cancel
+                </Text>
+              </Pressable>
+              <Pressable
+                onPress={confirmRename}
+                style={{
+                  width: tokens.dialog.buttonMinWidth,
+                  height: tokens.dialog.buttonHeight,
+                  borderRadius: tokens.dialog.buttonRadius,
+                  backgroundColor: accentFill(accent, mode),
+                  justifyContent: "center",
+                  alignItems: "center",
+                }}
+              >
+                <Text
+                  style={{
+                    ...typeStyle("body"),
+                    fontWeight: "bold",
+                    color: resolveAccent(accent, mode).onFill,
+                    textAlign: "center",
+                  }}
+                >
+                  Rename
                 </Text>
               </Pressable>
             </View>

@@ -20,6 +20,7 @@
  *   sevyn files write <path> <text...>  write text to a file (create/truncate)
  *   sevyn files copy <src> <dst>   copy a file or directory
  *   sevyn files move <src> <dst>   move (rename; copy+delete across devices)
+ *   sevyn files rename <path> <new-name>  rename in place (same folder)
  *   sevyn files delete <path>   delete a file or directory (never / or /data)
  *   sevyn files volumes         list mounted volumes (/proc/mounts + statvfs)
  *   sevyn files eject <mount>   unmount a removable volume
@@ -247,6 +248,8 @@ static void print_usage(FILE *f)
             "  sevyn files copy <src> <dst>  copy a file or directory\n"
             "  sevyn files move <src> <dst>  move (rename; copy+delete\n"
             "                              across devices)\n"
+            "  sevyn files rename <path> <new-name>\n"
+            "                              rename in place (same folder)\n"
             "  sevyn files delete <path>     delete a file or directory\n"
             "                              (never / or /data)\n"
             "  sevyn files volumes           list mounted volumes\n"
@@ -1167,6 +1170,63 @@ static int cmd_files_move(const char *src, const char *dst)
     return 0;
 }
 
+/* Rename one file or directory within its own folder: `sevyn files
+ * rename <path> <new-name>`. Same-directory only (no cross-folder
+ * move — that is `move`'s job), so the new name is a bare name, not a
+ * path: it must not be empty, "." or "..", and must not contain "/".
+ * Refuses an existing target and protected paths (the same / and
+ * /data guard as delete). The desktop Rename button (#398) calls
+ * this; until it landed, that button was a dead end. */
+static int cmd_files_rename(const char *path, const char *new_name)
+{
+    if (!new_name || new_name[0] == '\0') {
+        fprintf(stderr, "error: rename needs a new name\n");
+        return 1;
+    }
+    if (strcmp(new_name, ".") == 0 || strcmp(new_name, "..") == 0) {
+        fprintf(stderr, "error: %s is not a valid name\n", new_name);
+        return 1;
+    }
+    if (strchr(new_name, '/') != NULL) {
+        fprintf(stderr, "error: new name %s must not contain '/'\n",
+                new_name);
+        return 1;
+    }
+    if (is_protected_delete_path(path)) {
+        fprintf(stderr, "error: refusing to rename %s\n", path);
+        return 1;
+    }
+    /* Same-directory target: parent of <path> + "/" + <new-name>. */
+    char target[4096];
+    const char *slash = strrchr(path, '/');
+    if (!slash) {
+        snprintf(target, sizeof(target), "%s", new_name);
+    } else if (slash == path) {
+        /* Parent is "/": "/old" -> "/new". */
+        snprintf(target, sizeof(target), "/%s", new_name);
+    } else {
+        size_t parent_len = (size_t)(slash - path);
+        if (parent_len + 1 + strlen(new_name) + 1 > sizeof(target)) {
+            fprintf(stderr, "error: new name %s is too long\n", new_name);
+            return 1;
+        }
+        memcpy(target, path, parent_len);
+        target[parent_len] = '/';
+        strcpy(target + parent_len + 1, new_name);
+    }
+    if (access(target, F_OK) == 0) {
+        fprintf(stderr, "error: %s already exists\n", target);
+        return 1;
+    }
+    if (rename(path, target) != 0) {
+        fprintf(stderr, "error: cannot rename %s to %s: %s\n", path,
+                target, strerror(errno));
+        return 1;
+    }
+    printf("renamed %s to %s\n", path, target);
+    return 0;
+}
+
 /* ------------------------------------------------------------------ */
 /* files volumes/eject — /proc/mounts + statvfs                       */
 /* ------------------------------------------------------------------ */
@@ -1587,6 +1647,11 @@ static int cmd_files(int argc, char **argv)
         if (argc != 5)
             return usage();
         return cmd_files_move(argv[3], argv[4]);
+    }
+    if (strcmp(argv[2], "rename") == 0) {
+        if (argc != 5)
+            return usage();
+        return cmd_files_rename(argv[3], argv[4]);
     }
     if (strcmp(argv[2], "delete") == 0) {
         if (argc != 4)

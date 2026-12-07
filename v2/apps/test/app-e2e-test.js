@@ -2576,6 +2576,97 @@ check("files: spaced names copy/paste sends quoted commands", () => {
   assert.ok(texts.includes("my notes (1).txt"), "pasted entry listed");
 });
 
+// Rename (fix 2, part 2): the desktop Rename button from #398 was a
+// dead end until `sevyn files rename` landed. The menu offers Rename
+// for a single selection; the dialog pre-fills the current name and
+// its Rename button sends `sevyn files rename <path> <new-name>`.
+check("files: rename via the dialog sends `sevyn files rename`", () => {
+  const seen = [];
+  let renamed = false;
+  const handler = (cmd) => {
+    if (cmd === "sevyn settings get mode") return "0\nmode=light\n";
+    if (cmd === "sevyn settings get accent") return "0\naccent=violet\n";
+    if (cmd === "sevyn settings get filesView") return "0\nfilesView=list\n";
+    if (cmd === 'sevyn files list "/data"')
+      return renamed ? "0\nd alpha\nf renamed.txt\n" : "0\nd alpha\nf beta.txt\n";
+    if (cmd === "sevyn files volumes")
+      return "0\n/\tInternal Drive\t0\t1000000\t500000\n";
+    if (cmd === "sevyn files clipboard") return "0\nempty\n";
+    if (cmd.startsWith("sevyn files rename ")) {
+      seen.push(cmd);
+      renamed = true;
+      return "0\nrenamed /data/beta.txt to /data/renamed.txt\n";
+    }
+    return "1\nerror: no such directory\n";
+  };
+  loadAs(
+    {
+      id: "files",
+      name: "Files",
+      color: "#3b82f6",
+      glyph: "F",
+      permissions: ["cli.exec"],
+    },
+    filesBundle,
+    handler,
+  );
+  function lastOps() {
+    return Sevyn._presents[Sevyn._presents.length - 1].ops;
+  }
+  // Rows are the 36px pressables, top to bottom: "..", alpha, beta.txt.
+  function rowRects() {
+    const rows = lastOps()
+      .filter((o) => o.type === "rect" && o.h === 36 && o.nodeId >= 0)
+      .sort((a, b) => a.y - b.y);
+    assert.equal(rows.length, 3, "three listing rows");
+    return rows;
+  }
+  function pressRect(rect) {
+    Sevyn._handlers.pointer({
+      type: "button",
+      x: rect.x + 2,
+      y: rect.y + 2,
+      button: 1,
+      pressed: true,
+      nodeId: rect.nodeId,
+    });
+    Sevyn._handlers.pointer({
+      type: "button",
+      x: rect.x + 2,
+      y: rect.y + 2,
+      button: 1,
+      pressed: false,
+      nodeId: rect.nodeId,
+    });
+  }
+  // The dialog's Rename button is the LAST "Rename" text op — the
+  // header's Rename button renders first, the dialog's after it.
+  function lastActionButtonRect(label) {
+    const present = Sevyn._presents[Sevyn._presents.length - 1];
+    const matches = present.ops.filter((o) => o.type === "text" && o.text === label);
+    assert.ok(matches.length >= 2, `two ${JSON.stringify(label)} buttons present`);
+    const text = matches[matches.length - 1];
+    const cx = text.x + text.w / 2;
+    const cy = text.y + text.h / 2;
+    return smallestRectAt(cx, cy);
+  }
+  pressRect(rowRects()[2]); // select "beta.txt"
+  pressRect(actionButtonRect("Rename")); // open the rename dialog
+  let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(texts.includes("Rename beta.txt"), "dialog title shows the entry");
+  // The dialog pre-fills the current name: select all, type the new one.
+  pressCtrl(30); // Ctrl+A
+  type("renamed.txt");
+  pressRect(lastActionButtonRect("Rename")); // confirm in the dialog
+  assert.deepEqual(seen, ['sevyn files rename "/data/beta.txt" "renamed.txt"']);
+  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(
+    texts.some((t) => t.includes("Renamed beta.txt to renamed.txt")),
+    "rename status shown",
+  );
+  assert.ok(texts.includes("renamed.txt"), "renamed entry listed");
+});
+
 // --- Files redesign (app-redesign program, REPORT.md §2) -----------------
 // The 48px toolbar's breadcrumb pills navigate, the live search
 // filters the listing, an empty folder shows the illustrated empty
@@ -2888,6 +2979,7 @@ check(
           { id: "copy", label: "Copy" },
           { id: "paste", label: "Paste", disabled: true },
           { id: "delete", label: "Delete" },
+          { id: "rename", label: "Rename" },
         ],
         x: dir.cx,
         y: dir.cy,
@@ -2920,6 +3012,7 @@ check(
         { id: "copy", label: "Copy" },
         { id: "paste", label: "Paste", disabled: false },
         { id: "delete", label: "Delete" },
+        { id: "rename", label: "Rename" },
       ],
       "menu reopened with Paste enabled",
     );
@@ -2940,7 +3033,7 @@ check(
     rightClickRect(file.rect, file.cx, file.cy);
     assert.deepEqual(
       lastOpenMenuCall().items.map((i) => i.id),
-      ["cut", "copy", "paste", "delete"],
+      ["cut", "copy", "paste", "delete", "rename"],
       "menu offers the actions for the file",
     );
     fireMenuPick("delete");
