@@ -12214,7 +12214,7 @@ static int cmd_app(int argc, char **argv)
     const char *color = "#6b7280";
     const char *glyph = "?";
     const char *permissions = NULL;
-    const char *open = NULL;
+    const char *open_path = NULL;
     for (int i = 4; i < argc; i++) {
         if (strcmp(argv[i], "--seconds") == 0 && i + 1 < argc) {
             seconds = atoi(argv[++i]);
@@ -12235,7 +12235,7 @@ static int cmd_app(int argc, char **argv)
         } else if (strcmp(argv[i], "--permissions") == 0 && i + 1 < argc) {
             permissions = argv[++i];
         } else if (strcmp(argv[i], "--open") == 0 && i + 1 < argc) {
-            open = argv[++i];
+            open_path = argv[++i];
         } else {
             return usage();
         }
@@ -12277,9 +12277,9 @@ static int cmd_app(int argc, char **argv)
         args[n++] = "--permissions";
         args[n++] = permissions;
     }
-    if (open) {
+    if (open_path) {
         args[n++] = "--open";
-        args[n++] = open;
+        args[n++] = open_path;
     }
     args[n++] = "--headless";
     args[n++] = "--headless-seconds";
