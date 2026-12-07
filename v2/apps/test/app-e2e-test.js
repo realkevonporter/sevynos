@@ -1515,20 +1515,22 @@ check("files: lists a real directory, navigates into it", () => {
     handler,
   );
   let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
-  assert.ok(texts.includes("/data"), "path bar shows /data");
+  assert.ok(texts.includes("/"), "root breadcrumb shown");
+  assert.ok(texts.includes("data"), "current-folder breadcrumb shown");
   assert.ok(
     texts.some((t) => t.includes("m4-files-test")),
     "directory entry shown",
   );
   assert.ok(texts.includes("slot-state.json"), "file entry shown");
   assert.ok(Sevyn._logs.includes("FILES listed /data (2)"), "initial listing logged");
-  // Focus order: [Cut, Copy, Paste, Delete, View toggle,
-  // Internal Drive, .., m4-files-test, slot-state.json] — the toolbar
-  // and the Devices sidebar sit before the listing, so m4-files-test
-  // is the eighth Tab from no-focus (files are pressable now, so
-  // slot-state.json is ninth). The first Enter selects the
-  // directory; the second opens it (tap-to-select, tap-again-to-open).
-  pressTab(8);
+  // Focus order: [/, data, Search, View toggle, Info, Home,
+  // Internal Drive, .., m4-files-test, slot-state.json] — the
+  // breadcrumbs + search + toggles and the Favorites/Devices
+  // sidebar sit before the listing, so m4-files-test is the ninth
+  // Tab from no-focus (files are pressable now, so slot-state.json
+  // is tenth). The first Enter selects the directory; the second
+  // opens it (tap-to-select, tap-again-to-open).
+  pressTab(9);
   pressEnter();
   pressEnter();
   assert.ok(
@@ -1536,7 +1538,7 @@ check("files: lists a real directory, navigates into it", () => {
     "navigation listing logged, logs=" + JSON.stringify(Sevyn._logs),
   );
   texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
-  assert.ok(texts.includes("/data/m4-files-test"), "path bar updated");
+  assert.ok(texts.includes("m4-files-test"), "breadcrumb shows the current folder");
   assert.ok(texts.includes("hello.txt"), "file inside shown");
 });
 
@@ -1593,9 +1595,9 @@ check("files: grid toggle switches to icon cells and persists", () => {
   // List first: rows are 36 tall.
   let row = fileRowRect("m4-files-test");
   assert.equal(row.rect.h, 36, "list row is 36 tall");
-  // The view toggle is the fifth Tab from no-focus
-  // (Cut, Copy, Paste, Delete, View toggle).
-  pressTab(5);
+  // The view toggle is the fourth Tab from no-focus (two
+  // breadcrumb pills, Search, View toggle).
+  pressTab(4);
   pressEnter(); // flip to grid
   assert.deepEqual(
     sets,
@@ -1622,9 +1624,9 @@ check("files: grid toggle switches to icon cells and persists", () => {
   assert.ok(tile, "folder icon presented");
   assert.equal(tile.w, 76, "folder icon is 76 wide at 64 tall");
   assert.equal(tile.h, 64, "folder icon is 64 tall");
-  // Focus stayed on the toggle across the switch; three Tabs on is
-  // the directory cell (Internal Drive, .., m4-files-test).
-  pressTab(3);
+  // Focus stayed on the toggle across the switch; five Tabs on is
+  // the directory cell (Info, Home, Internal Drive, .., m4-files-test).
+  pressTab(5);
   pressEnter(); // first tap selects the cell
   cell = gridCellRect("m4-files-test");
   assert.equal(
@@ -1638,7 +1640,7 @@ check("files: grid toggle switches to icon cells and persists", () => {
     "grid navigation listing logged, logs=" + JSON.stringify(Sevyn._logs),
   );
   let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
-  assert.ok(texts.includes("/data/m4-files-test"), "path bar updated in grid");
+  assert.ok(texts.includes("m4-files-test"), "breadcrumb shows the folder in grid");
   assert.ok(texts.includes("hello.txt"), "file inside shown in grid");
   // A fresh mount reads the persisted view back: grid from the start.
   loadAs(app, filesBundle, handler);
@@ -1646,7 +1648,7 @@ check("files: grid toggle switches to icon cells and persists", () => {
   assert.equal(cell.rect.w, 96, "reloaded in grid: cell is 96 wide");
   assert.equal(cell.rect.h, 108, "reloaded in grid: cell is 108 tall");
   // And back to list through the toggle.
-  pressTab(5);
+  pressTab(4);
   pressEnter();
   assert.deepEqual(
     sets,
@@ -1659,8 +1661,8 @@ check("files: grid toggle switches to icon cells and persists", () => {
 
 // --- Files multi-select (gap unit 13, audit #22) ------------------------
 // Plain click selects one; Ctrl-click toggles; Shift-click ranges
-// from the anchor; clicking empty list space clears; the toolbar
-// Cut/Copy/Delete act on the whole selection (one `sevyn files`
+// from the anchor; clicking empty list space clears; the selection
+// header's Cut/Copy/Delete act on the whole selection (one `sevyn files`
 // command per file through the existing clipboard path).
 check("files: multi-select toggle, range, clear, multi-copy, multi-delete", () => {
   const deleted = [];
@@ -1700,9 +1702,11 @@ check("files: multi-select toggle, range, clear, multi-copy, multi-delete", () =
   function lastOps() {
     return Sevyn._presents[Sevyn._presents.length - 1].ops;
   }
+  // The status bar line: it always starts with "N items" (the
+  // redesign), then the selection / clipboard / status tail.
   function statusText() {
     const texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
-    const line = texts.find((t) => t.startsWith("Clipboard"));
+    const line = texts.find((t) => /^\d+ items?/.test(t));
     assert.ok(line, "status line present");
     return line;
   }
@@ -1742,17 +1746,6 @@ check("files: multi-select toggle, range, clear, multi-copy, multi-delete", () =
       nodeId: rect.nodeId,
     });
   }
-  // Toolbar buttons are the 28px-tall pressables wider than 28px,
-  // left to right: Cut, Copy, Paste, Delete.
-  // The view toggle is the rightmost 64×28 pressable in the same
-  // row — not a toolbar action, so it is dropped here.
-  function toolbarButtons() {
-    const all = lastOps()
-      .filter((o) => o.type === "rect" && o.h === 28 && o.w > 28 && o.nodeId >= 0)
-      .sort((a, b) => a.x - b.x);
-    return all.slice(0, -1);
-  }
-
   // Plain click on beta.txt selects exactly it.
   pressRect(rowRects()[2]);
   assert.ok(statusText().includes("Selected beta.txt"), "plain click selects one");
@@ -1796,20 +1789,18 @@ check("files: multi-select toggle, range, clear, multi-copy, multi-delete", () =
   // `clipboard set` per file through the existing protocol.
   pressRect(rowRects()[2]);
   pressRect(rowRects()[4], { ctrl: true });
-  const buttons = toolbarButtons();
-  assert.equal(buttons.length, 4, "four toolbar buttons");
-  pressRect(buttons[1]); // Copy
+  pressRect(actionButtonRect("Copy")); // Copy
   assert.deepEqual(clipboardSets, [
     "sevyn files clipboard set copy /data/beta.txt beta.txt file",
     "sevyn files clipboard set copy /data/delta.txt delta.txt file",
   ]);
   assert.ok(statusText().includes("Copied 2 items"), "multi-copy status");
   assert.ok(
-    statusText().startsWith("Clipboard: copy 2 items"),
+    statusText().includes("Clipboard: copy 2 items"),
     "clipboard label counts the items",
   );
   // Multi-delete: Delete removes every selected file.
-  pressRect(buttons[3]); // Delete
+  pressRect(actionButtonRect("Delete")); // Delete
   assert.deepEqual(deleted, ["/data/beta.txt", "/data/delta.txt"]);
   assert.ok(statusText().includes("Deleted 2 items"), "multi-delete status");
   assert.equal(selectedRowCount(), 0, "selection cleared after delete");
@@ -1851,7 +1842,7 @@ check("files: marquee select drags a rectangle, Shift adds, click still clears",
   }
   function statusText() {
     const texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
-    const line = texts.find((t) => t.startsWith("Clipboard"));
+    const line = texts.find((t) => /^\d+ items?/.test(t));
     assert.ok(line, "status line present");
     return line;
   }
@@ -1975,8 +1966,8 @@ check("files: marquee select drags a rectangle, Shift adds, click still clears",
   assert.equal(selectedRowCount(), 0, "no rows highlighted after clear");
 });
 
-// The #122 port: selection + Cut/Copy/Paste/Delete through the toolbar
-// (no right-click in v2). The handler is a fake filesystem: the paste
+// The #122 port: selection + Cut/Copy/Paste/Delete through the selection
+// header (no right-click in v2). The handler is a fake filesystem: the paste
 // lands on the collision-suffixed name and the listing grows.
 // --- Files file drag (gap unit 15, audit #18) ---------------------------
 // Drag a row onto a folder row to move it there (the renderer-local
@@ -2022,16 +2013,12 @@ check(
     function lastOps() {
       return Sevyn._presents[Sevyn._presents.length - 1].ops;
     }
-    // The status line reads "Clipboard …" at rest, "Dragging …" /
-    // "Drop to move …" while a drag is active.
+    // The status line always starts with "N items" (the redesign):
+    // "N items — Dragging …" / "N items — Drop to move …" while a
+    // drag is active, "N items …" at rest.
     function statusText() {
       const texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
-      const line = texts.find(
-        (t) =>
-          t.startsWith("Clipboard") ||
-          t.startsWith("Dragging") ||
-          t.startsWith("Drop to move"),
-      );
+      const line = texts.find((t) => /^\d+ items?/.test(t));
       assert.ok(line, "status line present, texts=" + JSON.stringify(texts));
       return line;
     }
@@ -2172,7 +2159,7 @@ check(
   },
 );
 
-check("files: select, copy, paste, delete via the toolbar", () => {
+check("files: select, copy, paste, delete via the selection header", () => {
   let pasted = false;
   let clipboard = null;
   const handler = (cmd) => {
@@ -2220,18 +2207,50 @@ check("files: select, copy, paste, delete via the toolbar", () => {
   let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
   assert.ok(texts.includes("Devices"), "Devices sidebar shown");
   assert.ok(texts.includes("Internal Drive"), "internal drive row shown");
-  assert.ok(texts.includes("Clipboard empty"), "empty clipboard in the status bar");
-  assert.ok(texts.includes("Cut"), "Cut on the toolbar");
-  assert.ok(texts.includes("Paste"), "Paste on the toolbar");
-  pressTab(8); // Cut, Copy, Paste, Delete, View toggle, Internal Drive, .., m4-files-test
+  assert.ok(
+    texts.some((t) => t.startsWith("2 items")),
+    "status bar counts the items",
+  );
+  assert.ok(texts.includes("data"), "breadcrumb shows the current folder");
+  // The redesign: Cut / Copy / Paste / Delete leave the persistent
+  // toolbar — with no selection there is no action header at all.
+  assert.ok(!texts.includes("Cut"), "no Cut without a selection");
+  assert.ok(!texts.includes("Copy"), "no Copy without a selection");
+  assert.ok(!texts.includes("Paste"), "no Paste without a selection");
+  assert.ok(!texts.includes("Delete"), "no Delete without a selection");
+  pressTab(9); // /, data, Search, View toggle, Info, Home, Internal Drive, .., m4-files-test
   pressEnter(); // first tap selects the directory (second tap would open it)
   texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
   assert.ok(
     texts.some((t) => t.includes("Selected m4-files-test")),
     "selection shown in the status bar",
   );
-  pressTab(3); // slot-state.json, Cut, Copy
-  pressEnter(); // Copy
+  // Selecting shows the action header with the four actions.
+  assert.ok(texts.includes("Cut"), "Cut in the selection header");
+  assert.ok(texts.includes("Copy"), "Copy in the selection header");
+  assert.ok(texts.includes("Paste"), "Paste in the selection header");
+  assert.ok(texts.includes("Delete"), "Delete in the selection header");
+  // A row click commits at release time (gap unit 15) — press +
+  // release on the header button's rect.
+  function pressRect(rect) {
+    Sevyn._handlers.pointer({
+      type: "button",
+      x: rect.x + 2,
+      y: rect.y + 2,
+      button: 1,
+      pressed: true,
+      nodeId: rect.nodeId,
+    });
+    Sevyn._handlers.pointer({
+      type: "button",
+      x: rect.x + 2,
+      y: rect.y + 2,
+      button: 1,
+      pressed: false,
+      nodeId: rect.nodeId,
+    });
+  }
+  pressRect(actionButtonRect("Copy")); // Copy
   assert.ok(
     Sevyn._logs.includes(
       "EXEC sevyn files clipboard set copy /data/m4-files-test m4-files-test directory",
@@ -2247,8 +2266,7 @@ check("files: select, copy, paste, delete via the toolbar", () => {
     texts.some((t) => t.includes("Clipboard: copy m4-files-test")),
     "clipboard indicator updated",
   );
-  pressTab(1); // Paste
-  pressEnter();
+  pressRect(actionButtonRect("Paste")); // Paste
   assert.ok(
     Sevyn._logs.includes(
       "EXEC sevyn files copy /data/m4-files-test /data/m4-files-test (1)",
@@ -2261,12 +2279,10 @@ check("files: select, copy, paste, delete via the toolbar", () => {
     "paste status shown",
   );
   assert.ok(texts.includes("m4-files-test (1)"), "pasted entry listed");
-  // Focus stayed on Paste across the listing refresh (the toolbar
-  // instance is reused); the pasted copy is six Tabs on.
-  pressTab(6); // Delete, View toggle, Internal Drive, .., m4-files-test, m4-files-test (1)
-  pressEnter(); // select the pasted copy
-  pressTab(5); // slot-state.json, Cut, Copy, Paste, Delete
-  pressEnter(); // Delete
+  // The paste cleared the selection (navigate refreshes); select
+  // the pasted copy, then Delete it from the header.
+  pressRect(fileRowRect("m4-files-test (1)").rect); // select the pasted copy
+  pressRect(actionButtonRect("Delete")); // Delete
   assert.ok(
     Sevyn._logs.includes("EXEC sevyn files delete /data/m4-files-test (1)"),
     "delete runs for the selected entry, logs=" + JSON.stringify(Sevyn._logs),
@@ -2276,6 +2292,168 @@ check("files: select, copy, paste, delete via the toolbar", () => {
     texts.some((t) => t.includes("Deleted m4-files-test (1)")),
     "delete status shown",
   );
+});
+
+// --- Files redesign (app-redesign program, REPORT.md §2) -----------------
+// The 48px toolbar's breadcrumb pills navigate, the live search
+// filters the listing, an empty folder shows the illustrated empty
+// state, and the info drawer toggle opens the details column.
+check("files: redesign — breadcrumbs, search, empty state, info drawer", () => {
+  const handler = (cmd) => {
+    // P2 facelift: Files reads the mode on mount — the checks
+    // stage light, so the light-mode pins below hold.
+    if (cmd === "sevyn settings get mode") return "0\nmode=light\n";
+    if (cmd === "sevyn settings get accent") return "0\naccent=violet\n";
+    if (cmd === "sevyn settings get filesView") return "0\nfilesView=list\n";
+    if (cmd === "sevyn files list /data")
+      return "0\nd alpha\nd empty\nf beta.txt\nf gamma.txt\n";
+    if (cmd === "sevyn files list /data/alpha") return "0\nf hello.txt\n";
+    if (cmd === "sevyn files list /data/empty") return "0\n";
+    if (cmd === "sevyn files volumes")
+      return "0\n/\tInternal Drive\t0\t1000000\t500000\n";
+    if (cmd === "sevyn files clipboard") return "0\nempty\n";
+    return "1\nerror: no such directory\n";
+  };
+  loadAs(
+    {
+      id: "files",
+      name: "Files",
+      color: "#3b82f6",
+      glyph: "F",
+      permissions: ["cli.exec"],
+    },
+    filesBundle,
+    handler,
+  );
+  // A click commits at release time (gap unit 15) — press +
+  // release on the given rect.
+  function pressRect(rect) {
+    Sevyn._handlers.pointer({
+      type: "button",
+      x: rect.x + 2,
+      y: rect.y + 2,
+      button: 1,
+      pressed: true,
+      nodeId: rect.nodeId,
+    });
+    Sevyn._handlers.pointer({
+      type: "button",
+      x: rect.x + 2,
+      y: rect.y + 2,
+      button: 1,
+      pressed: false,
+      nodeId: rect.nodeId,
+    });
+  }
+  // The rect of a breadcrumb pill, found from its label text.
+  function crumbRect(label) {
+    const present = Sevyn._presents[Sevyn._presents.length - 1];
+    const text = present.ops.find((o) => o.type === "text" && o.text === label);
+    assert.ok(text, `breadcrumb text ${JSON.stringify(label)} found`);
+    return smallestRectAt(text.x + text.w / 2, text.y + text.h / 2);
+  }
+  // The info drawer toggle: the only 28×28 rect on screen (the
+  // view toggle is 64×28, its segments 30×24, pills and search
+  // 32 tall, favorite rows 28 tall but sidebar-wide).
+  function infoToggleRect() {
+    const present = Sevyn._presents[Sevyn._presents.length - 1];
+    const rect = present.ops.find(
+      (o) => o.type === "rect" && o.h === 28 && o.w === 28 && o.nodeId >= 0,
+    );
+    assert.ok(rect, "info toggle rect found");
+    return rect;
+  }
+
+  // At rest: breadcrumbs, the three sidebar sections, the item
+  // count — and no action header without a selection.
+  let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(texts.includes("/"), "root breadcrumb shown");
+  assert.ok(texts.includes("data"), "current-folder breadcrumb shown");
+  assert.ok(texts.includes("Favorites"), "Favorites section shown");
+  assert.ok(texts.includes("Devices"), "Devices section shown");
+  assert.ok(texts.includes("Network"), "Network section shown");
+  assert.ok(texts.includes("No network locations"), "Network empty state shown");
+  assert.ok(
+    texts.some((t) => t.startsWith("4 items")),
+    "status bar counts the items",
+  );
+  assert.ok(!texts.includes("Cut"), "no Cut without a selection");
+  // Into alpha (ninth Tab: /, data, Search, View toggle, Info,
+  // Home, Internal Drive, .., alpha), then back via the "data"
+  // breadcrumb pill.
+  pressTab(9);
+  pressEnter(); // first tap selects the directory
+  pressEnter(); // second tap opens it
+  assert.ok(
+    Sevyn._logs.includes("FILES listed /data/alpha (1)"),
+    "breadcrumb navigation listing logged, logs=" + JSON.stringify(Sevyn._logs),
+  );
+  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(texts.includes("alpha"), "breadcrumb shows the current folder");
+  assert.ok(texts.includes("hello.txt"), "file inside shown");
+  pressRect(crumbRect("data"));
+  assert.ok(
+    Sevyn._logs.includes("FILES listed /data (4)"),
+    "breadcrumb pill navigates back, logs=" + JSON.stringify(Sevyn._logs),
+  );
+  // Live search: Tab to the field (Esc first — the crumb press may
+  // have left keyboard focus on the pill), type to filter, then
+  // clear with backspaces.
+  pressEscape();
+  pressTab(3); // /, data, Search
+  type("beta");
+  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(texts.includes("beta.txt"), "search shows the match");
+  assert.ok(!texts.includes("gamma.txt"), "search hides the non-match");
+  assert.ok(
+    texts.some((t) => t.startsWith("1 item")),
+    "status bar counts the filtered items",
+  );
+  pressBackspace();
+  pressBackspace();
+  pressBackspace();
+  pressBackspace();
+  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(texts.includes("gamma.txt"), "clearing the search restores the listing");
+  assert.ok(
+    texts.some((t) => t.startsWith("4 items")),
+    "count restored",
+  );
+  // Into the empty folder: the illustrated empty state, not the
+  // bare "Empty directory." string.
+  pressEscape();
+  pressTab(10); // /, data, Search, View toggle, Info, Home, Internal Drive, .., alpha, empty
+  pressEnter(); // first tap selects the directory
+  pressEnter(); // second tap opens it
+  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(texts.includes("This folder is empty"), "empty state title shown");
+  assert.ok(texts.includes("Drag files here or use Paste"), "empty state hint shown");
+  assert.ok(
+    texts.some((t) => t.startsWith("0 items")),
+    "empty folder counts zero",
+  );
+  const present = Sevyn._presents[Sevyn._presents.length - 1];
+  assert.ok(
+    present.ops.some(
+      (o) =>
+        o.type === "image" &&
+        typeof o.asset === "string" &&
+        o.asset.endsWith("/file-icons/folder-violet.png"),
+    ),
+    "empty state draws the folder illustration",
+  );
+  // The info drawer: opens on the toggle, shows the current folder,
+  // closes on the toggle again.
+  pressRect(infoToggleRect());
+  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(texts.includes("Info"), "info drawer opens");
+  assert.ok(
+    texts.some((t) => t.includes("/data/empty")),
+    "drawer shows the current folder",
+  );
+  pressRect(infoToggleRect());
+  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(!texts.includes("Info"), "info drawer closes");
 });
 
 // Files right-click (M6: Genesis-drawn menus): drive a right-button
@@ -2317,6 +2495,17 @@ function fileRowRect(name) {
   const rect = smallestRectAt(cx, cy);
   assert.equal(rect.h, 36, `row for ${name} is 36 tall`);
   return { rect, cx, cy };
+}
+// The rect of a selection-header action button, found from its label
+// text (Cut / Copy / Paste / Delete — the header only exists while a
+// selection is shown, so the label is unique on screen).
+function actionButtonRect(label) {
+  const present = Sevyn._presents[Sevyn._presents.length - 1];
+  const text = present.ops.find((o) => o.type === "text" && o.text === label);
+  assert.ok(text, `action button text ${JSON.stringify(label)} found`);
+  const cx = text.x + text.w / 2;
+  const cy = text.y + text.h / 2;
+  return smallestRectAt(cx, cy);
 }
 // The Files list surface (the ScrollView's background rect): the only
 // #f9fafb hit rect taller than a row.
@@ -2393,7 +2582,7 @@ check(
       handler,
     );
     // Right-click the directory row: selects it, opens the menu with
-    // the toolbar's actions — and does NOT navigate into it (no onPress
+    // the selection's actions — and does NOT navigate into it (no onPress
     // from a right-click, so the select-again-to-open rule cannot fire).
     const dir = fileRowRect("m4-files-test");
     rightClickRect(dir.rect, dir.cx, dir.cy);
@@ -2421,7 +2610,7 @@ check(
         x: dir.cx,
         y: dir.cy,
       },
-      "menu offers the toolbar's actions",
+      "menu offers the selection's actions",
     );
     assert.equal(findMenuPanel(), undefined, "no shell-drawn panel");
     // A pick runs the action: Copy copies the directory.

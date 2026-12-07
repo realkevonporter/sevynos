@@ -2329,6 +2329,10 @@ async function main() {
   const bundleRow = bundleCenter
     ? pressableFor(filesProbe, bundleCenter.x, bundleCenter.y)
     : null;
+  // The redesign's selection header: the first tap selects the row
+  // and the 40px header appears above the list, so the row sits
+  // 40px lower for the second (open) tap.
+  const bundleRowOpenY = bundleRow ? Math.round(bundleRow.y) + 40 : 0;
   check(
     "files: .sevyn bundle listed in Files (/data)",
     !!filesProbe && !!bundleRow,
@@ -2341,7 +2345,7 @@ async function main() {
   if (bundleRow) {
     await termCmd(
       b,
-      `files write /tmp/m9-in-files-dialog.txt 1000 tap ${Math.round(bundleRow.x)} ${Math.round(bundleRow.y)};2500 tap ${Math.round(bundleRow.x)} ${Math.round(bundleRow.y)}`,
+      `files write /tmp/m9-in-files-dialog.txt 1000 tap ${Math.round(bundleRow.x)} ${Math.round(bundleRow.y)};2500 tap ${Math.round(bundleRow.x)} ${bundleRowOpenY}`,
     );
     const filesDialogOps = await appRun(
       "files",
@@ -2377,7 +2381,7 @@ async function main() {
   if (installButton) {
     await termCmd(
       b,
-      `files write /tmp/m9-in-files-install.txt 1000 tap ${Math.round(bundleRow.x)} ${Math.round(bundleRow.y)};2500 tap ${Math.round(bundleRow.x)} ${Math.round(bundleRow.y)};4500 tap ${Math.round(installButton.x)} ${Math.round(installButton.y)}`,
+      `files write /tmp/m9-in-files-install.txt 1000 tap ${Math.round(bundleRow.x)} ${Math.round(bundleRow.y)};2500 tap ${Math.round(bundleRow.x)} ${bundleRowOpenY};4500 tap ${Math.round(installButton.x)} ${Math.round(installButton.y)}`,
     );
     const filesInstallOps = await appRun(
       "files",
