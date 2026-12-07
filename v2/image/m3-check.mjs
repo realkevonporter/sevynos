@@ -526,12 +526,15 @@ async function main() {
     return { tile, pillW, pillH, pillX, pillTop };
   };
   const dockBand = { x0: 0, y0: H - 128, x1: W, y1: H };
-  const g16 = dockGeom(16);
+  // 14 dock tiles: appd seeds 15 bundles, but music-mini-player is a
+  // real appd app, not a dock app (Shell.tsx filters it out of the
+  // dock), so the pill holds 15 - 1 = 14 tiles.
+  const g14 = dockGeom(14);
 
   // The dock is appd-driven now: registry order is the alphabetical
   // seed order, so the first tile is Browser (#0ea5e9 = 14,165,233).
   // Tile 0 sits at (pillX + 8, pillTop + 1 + 8); at 1280x800 that
-  // is x76..139, y712..775 (at 1024x768 it was x84..148, y677..743).
+  // is x140..204, y711..775 (at 1024x768 it was x84..148, y677..743).
   // The pill floats and centres (no glass at the far edges) and
   // there is no scroll chevron in the pill's padding strips. The
   // chevron count is scoped to the strips (like m9), NOT the whole
@@ -540,36 +543,36 @@ async function main() {
   // chevron colour and reads ~915px across the full band — the shade,
   // not a chevron.
   const tile0 = {
-    x0: g16.pillX + 8,
-    y0: g16.pillTop + 1 + 8,
-    x1: g16.pillX + 8 + g16.tile,
-    y1: g16.pillTop + 1 + 8 + g16.tile,
+    x0: g14.pillX + 8,
+    y0: g14.pillTop + 1 + 8,
+    x1: g14.pillX + 8 + g14.tile,
+    y1: g14.pillTop + 1 + 8 + g14.tile,
   };
   const browserBlue = countColor(img, 14, 165, 233, 12, tile0);
   const glassLeft = countColor(img, 52, 54, 59, 10, {
     x0: 0,
     y0: dockBand.y0,
-    x1: Math.max(0, g16.pillX - 8),
+    x1: Math.max(0, g14.pillX - 8),
     y1: H,
   });
   const glassRight = countColor(img, 52, 54, 59, 10, {
-    x0: g16.pillX + g16.pillW + 8,
+    x0: g14.pillX + g14.pillW + 8,
     y0: dockBand.y0,
     x1: W,
     y1: H,
   });
   const chevron =
     countColor(img, 31, 41, 55, 10, {
-      x0: g16.pillX,
-      y0: g16.pillTop,
-      x1: g16.pillX + 8,
-      y1: g16.pillTop + g16.pillH,
+      x0: g14.pillX,
+      y0: g14.pillTop,
+      x1: g14.pillX + 8,
+      y1: g14.pillTop + g14.pillH,
     }) +
     countColor(img, 31, 41, 55, 10, {
-      x0: g16.pillX + g16.pillW - 8,
-      y0: g16.pillTop,
-      x1: g16.pillX + g16.pillW,
-      y1: g16.pillTop + g16.pillH,
+      x0: g14.pillX + g14.pillW - 8,
+      y0: g14.pillTop,
+      x1: g14.pillX + g14.pillW,
+      y1: g14.pillTop + g14.pillH,
     });
   check(
     "dock: first tile fully visible (Browser blue)",
@@ -621,11 +624,15 @@ async function main() {
     await key("tab");
     await sleep(300);
     await key("ret");
-    const hit = await waitForLog(/LAUNCH browser ok/, 10000, before);
+    // First (cold) launch is slow under CI: on the 2026-12-07 run the
+    // browser window only appeared ~26s after Enter, past both the
+    // 10s launch wait and the 15s host-ready wait below. Same lines,
+    // same checks — just a budget the cold launch can actually meet.
+    const hit = await waitForLog(/LAUNCH browser ok/, 30000, before);
     check("input: Tab + Enter launches the first app (Browser)", !!hit);
     const appReady = await waitForLog(
       /HOST app running \(SEVYNOS_M3_APP_READY\) browser/,
-      15000,
+      30000,
       before,
     );
     check("app: browser host ready in its own runtime", !!appReady);
@@ -654,7 +661,7 @@ async function main() {
     check("app: browser window found on screen (content pixels)", !!browserRect);
     if (browserRect) {
       const before = logLines().length;
-      appdCmd("CLOSE browser", ctl);
+      await appdCmd("CLOSE browser", /APPD CLOSE OK browser/);
       const stopped = await waitForLog(/APP STOPPED browser signal 15/, 10000, before);
       check("input: appd CLOSE browser stops the app (signal 15)", !!stopped);
     }
