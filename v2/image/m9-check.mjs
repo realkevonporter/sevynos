@@ -2286,15 +2286,47 @@ async function main() {
   // the drag test itself.)
   const desktopListed = await termCmd(b, "files list /data/Desktop", 60000);
   check("m9: desktop folder exists (shell ensures /data/Desktop)", !!desktopListed);
-  const notesOps = await appRun(
-    "notes",
-    "--name Notes --color #eab308 --glyph N --permissions cli.exec",
+  // Notes shipped permissions: the GF65 bug was Notes' bundle manifest
+  // granting ZERO permissions, so Sevyn.exec refused its only
+  // content-read call and the editor opened blank. The old check
+  // hand-granted --permissions cli.exec, which hid the missing shipped
+  // grant. (1) Manifest proof: verify the pristine bundle and assert
+  // its permissions include cli.exec. (2) Runtime proof: launch Notes
+  // with exactly the verified permissions — no hand-grant — and assert
+  // the seeded note lists. (3) Open-path proof: launch with --open on
+  // the seeded file and assert its content text appears.
+  const verifyBefore = logLines(b.logPath).length;
+  const verifyOk = await termCmd(b, "app verify /usr/share/sevyn/pristine/notes.sevyn");
+  const permsLine = logLines(b.logPath)
+    .slice(verifyBefore)
+    .find((l) => l.includes("permissions="));
+  const notesPerms = permsLine ? permsLine.split("permissions=")[1].trim() : "";
+  check(
+    "m9: Notes shipped bundle grants cli.exec (sevyn app verify)",
+    !!verifyOk && notesPerms.split(",").includes("cli.exec"),
+    permsLine || "no permissions= line",
   );
+  const notesExtra =
+    "--name Notes --color #eab308 --glyph N" +
+    (notesPerms ? ` --permissions ${notesPerms}` : "");
+  const notesOps = await appRun("notes", notesExtra);
   const notesTexts = opsTexts(notesOps);
   check(
     "m9: Notes lists a real note from /data/notes",
     !!notesOps && notesTexts.some((t) => t.includes("hello")),
     notesOps ? `${notesTexts.length} texts` : "no ops",
+  );
+  const notesOpenOps = await appRun(
+    "notes",
+    `${notesExtra} --open /data/notes/hello.txt`,
+    8,
+    true,
+  );
+  const notesOpenTexts = opsTexts(notesOpenOps);
+  check(
+    "m9: Notes opens a seeded note and shows its content",
+    !!notesOpenOps && notesOpenTexts.some((t) => t.includes("Hello M9")),
+    notesOpenOps ? `${notesOpenTexts.length} texts` : "no ops",
   );
 
   // .sevyn double-click install (Option B): opening a bundle in

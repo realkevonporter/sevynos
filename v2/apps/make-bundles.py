@@ -81,7 +81,7 @@ OVERRIDES = {
     "music": {"permissions": ["cli.exec"]},
     # Notes is a template app (no own hbc) — multi-instance like
     # Files/Terminal/Browser, so it gets the flag here.
-    "notes": {"singleInstance": False},
+    "notes": {"permissions": ["cli.exec"], "singleInstance": False},
     # M10: one comms.hbc serves both (identity from Sevyn.appId).
     # P3: the comms apps mount a WebView for the Sevyn ID sign-in
     # (the MAS authorize pages), so they declare "browser" alongside
