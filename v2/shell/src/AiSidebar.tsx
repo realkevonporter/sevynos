@@ -84,6 +84,7 @@
 import * as React from "react";
 import { View, Text, Pressable, ScrollView, TextInput } from "./host";
 import { tokens } from "../../rn/renderer/tokens";
+import { aiTurnFor, unescapeText } from "./ai-reply";
 import { colorsFor, resolveAccent, selectionTint, type ThemeMode } from "./theme";
 import {
   scrollTo,
@@ -189,45 +190,6 @@ async function runChatTurn(
   return { code: Number.isNaN(code) ? -1 : code, out };
 }
 
-function parseCounts(out: string): {
-  allowed: number;
-  denied: number;
-  failed: number;
-  error: string | null;
-} {
-  const num = (key: string): number => {
-    const m = out.match(new RegExp(key + "=(\\d+)"));
-    return m ? parseInt(m[1], 10) : 0;
-  };
-  // [^\n]*, not (.*)$: the CLI output ends with a newline, and $ does
-  // not match before it — the phase-1 (.*)$ never matched, so the
-  // error never displayed. Same shape as parseText below.
-  const em = out.match(/error=([^\n]*)/);
-  return {
-    allowed: num("allowed"),
-    denied: num("denied"),
-    failed: num("failed"),
-    error: em ? em[1].trim() : null,
-  };
-}
-
-// The daemon's reply carries the TEXT escaped on one line (\n for a
-// newline, \\ for a backslash, \t for a tab — the WRITE escaping);
-// the sidebar shows the real characters. A lone trailing backslash
-// (which the backend never emits — it never splits an escape) stays.
-function unescapeText(s: string): string {
-  return s.replace(/\\(\\|n|t)/g, (_m, e: string) =>
-    e === "n" ? "\n" : e === "t" ? "\t" : "\\",
-  );
-}
-
-function parseText(out: string): string | null {
-  const m = out.match(/text=([^\n]*)/);
-  if (!m) return null;
-  const text = unescapeText(m[1].trim());
-  return text === "" ? null : text;
-}
-
 // A saved conversation from `sevyn ai chat list`: one `CHAT <id>
 // <turns> <title>` line each, newest first, then the `chats=<n>`
 // trailer (print_reply strips the "OK " prefix). The title is the
@@ -290,57 +252,6 @@ function parseChatOpen(out: string): ChatMessage[] | null {
   }
   // The daemon sends newest first; display is oldest first.
   return msgs.reverse();
-}
-
-// The AI turn for a finished chat turn: the model's prose (null when
-// it acted without answering) plus the receipt line (only when an
-// action ran — the mockup's third turn has prose and no receipt).
-// Code 124 is the host exec timeout (the carve-out makes it
-// unreachable for `ai chat` in practice — the daemon times out
-// first — but a hung CLI still reports it honestly).
-function aiTurnFor(
-  code: number,
-  out: string,
-): {
-  text: string | null;
-  receipt: string | null;
-  allowed: number;
-  denied: number;
-  failed: number;
-} {
-  if (code === 124)
-    return {
-      text: "The AI took too long — try a shorter task.",
-      receipt: null,
-      allowed: 0,
-      denied: 0,
-      failed: 0,
-    };
-  if (code !== 0) {
-    const first = out
-      .split("\n")
-      .map((l) => l.trim())
-      .find((l) => l !== "");
-    return {
-      text: first ? "Error: " + first : "The AI could not be reached.",
-      receipt: null,
-      allowed: 0,
-      denied: 0,
-      failed: 0,
-    };
-  }
-  const p = parseCounts(out);
-  if (p.error) return { text: "Error: " + p.error, receipt: null, ...p };
-  const prose = parseText(out);
-  const acted = p.allowed + p.denied + p.failed > 0;
-  if (!prose && !acted) return { text: "The AI took no actions.", receipt: null, ...p };
-  return {
-    text: prose,
-    receipt: acted
-      ? `Done — ${p.allowed} allowed, ${p.denied} denied, ${p.failed} failed.`
-      : null,
-    ...p,
-  };
 }
 
 // P9d — one `PROGRESS <stage> <detail>` line (muse-ai, via the
@@ -409,6 +320,95 @@ const IDLE_BUILD: BuildState = {
 function isHexColor(s: string | null): s is string {
   return s !== null && /^#[0-9a-fA-F]{6}$/.test(s);
 }
+
+// Redesign §8 — the depth tier for cards (conversation rows, the
+// builder's idle / preview / failure cards): the host has no
+// borderWidth, so the outline is the top-bar edge-ring idiom — a
+// 1px-larger View behind the fill (padding 1, the mode's border as
+// the edge, inner radius one less than the outer). The flat sunken
+// blocks this replaces all shared one fill with no edge at all.
+function CardInner(props: {
+  fill: string;
+  children: React.ReactNode;
+  minHeight?: number;
+}): React.ReactElement {
+  return (
+    <View
+      style={{
+        backgroundColor: props.fill,
+        borderRadius: tokens.radii.card - 1,
+        paddingTop: tokens.chat.bubblePadY,
+        paddingBottom: tokens.chat.bubblePadY,
+        paddingLeft: tokens.chat.bubblePadX,
+        paddingRight: tokens.chat.bubblePadX,
+        minHeight: props.minHeight,
+        justifyContent: "center",
+      }}
+    >
+      {props.children}
+    </View>
+  );
+}
+
+function FramedCard(props: {
+  fill: string;
+  edge: string;
+  children: React.ReactNode;
+  marginBottom?: number;
+  minHeight?: number;
+}): React.ReactElement {
+  return (
+    <View
+      style={{
+        backgroundColor: props.edge,
+        borderRadius: tokens.radii.card,
+        padding: 1,
+        marginBottom: props.marginBottom ?? 0,
+      }}
+    >
+      <CardInner fill={props.fill} minHeight={props.minHeight}>
+        {props.children}
+      </CardInner>
+    </View>
+  );
+}
+
+// The pressable twin: the outer ring is the Pressable itself, so
+// the row's hit rect is the whole framed card.
+function FramedPressable(props: {
+  fill: string;
+  edge: string;
+  testID: string;
+  onPress(): void;
+  children: React.ReactNode;
+  marginBottom?: number;
+  minHeight?: number;
+}): React.ReactElement {
+  return (
+    <Pressable
+      testID={props.testID}
+      onPress={props.onPress}
+      style={{
+        backgroundColor: props.edge,
+        borderRadius: tokens.radii.card,
+        padding: 1,
+        marginBottom: props.marginBottom ?? 0,
+      }}
+    >
+      <CardInner fill={props.fill} minHeight={props.minHeight}>
+        {props.children}
+      </CardInner>
+    </Pressable>
+  );
+}
+
+// Redesign §8 — the empty-chat quick prompt pills: tapping one
+// sends it as a chat turn at once.
+const QUICK_PROMPTS: { label: string; testID: string }[] = [
+  { label: "Launch Settings", testID: "ai-sidebar-pill-launch-settings" },
+  { label: "Find system logs", testID: "ai-sidebar-pill-find-system-logs" },
+  { label: "Build a timer app", testID: "ai-sidebar-pill-build-a-timer-app" },
+];
 
 export function AiSidebar(props: {
   onClose(): void;
@@ -481,6 +481,22 @@ export function AiSidebar(props: {
 
   const width = fullScreen ? size.width : AI_SIDEBAR_WIDTH;
   const godMode = status["ai.god_mode"] === "on";
+  // Redesign §8 — full-screen is a centred column, not a stretch:
+  // the header, message list, and composer all sit in a 680px
+  // column (undefined in sidebar mode, so they stretch to 360px),
+  // and user bubbles cap at 520px instead of 280px. The outer
+  // panel stays the full surface width.
+  const columnWidth = fullScreen ? tokens.chat.fullscreenColumnWidth : undefined;
+  const bubbleMax = fullScreen
+    ? tokens.chat.fullscreenBubbleMaxWidth
+    : tokens.chat.bubbleMaxWidth;
+
+  // Full-screen toggle + ESC exit share this: the overlay host
+  // call resizes the layer surface, so both paths must make it.
+  const setFullScreenMode = (next: boolean): void => {
+    setFullScreen(next);
+    if (props.onFullscreenChange) props.onFullscreenChange(next);
+  };
 
   // "Thinking…" shows only until the first PART lands: once the
   // streaming message has text, the text itself is the indicator.
@@ -783,13 +799,53 @@ export function AiSidebar(props: {
     }
   };
 
-  const submit = (): void => {
-    const text = input.trim();
-    if (!text || busy) return;
+  // Redesign §8 — the active builder step's ellipsis animates. A
+  // self-rescheduling setTimeout, not setInterval: the shell
+  // runtime installs setTimeout / clearTimeout only (Shell.tsx).
+  // The timer runs only while a build turn is live, and the
+  // guarded unref keeps a pending tick from holding the e2e
+  // harness process open (same shape as Shell.tsx's clock sync).
+  const buildActive =
+    build !== null &&
+    buildRunning &&
+    (build.stage === "writing" ||
+      build.stage === "building" ||
+      build.stage === "built" ||
+      build.stage === "installing");
+  const [ellipsisTick, setEllipsisTick] = React.useState(0);
+  React.useEffect(() => {
+    if (!buildActive) return;
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const unref = (t: ReturnType<typeof setTimeout> | undefined): void => {
+      if (typeof t === "object" && t !== null && "unref" in t) {
+        (t as { unref: () => void }).unref();
+      }
+    };
+    const arm = (): void => {
+      timer = setTimeout(tick, 450);
+      unref(timer);
+    };
+    const tick = (): void => {
+      if (stopped) return;
+      setEllipsisTick((t) => t + 1);
+      arm();
+    };
+    arm();
+    return () => {
+      stopped = true;
+      if (timer !== undefined) clearTimeout(timer);
+    };
+  }, [buildActive]);
+  const ellipsis = [".", "..", "..."][ellipsisTick % 3];
+
+  const submit = (text?: string): void => {
+    const trimmed = (text ?? input).trim();
+    if (!trimmed || busy) return;
     startedRef.current = true;
     setInput("");
     setBusy(true);
-    const userMsg: ChatMessage = { role: "user", text };
+    const userMsg: ChatMessage = { role: "user", text: trimmed };
     setMessages((prev) => [...prev, userMsg].slice(-MAX_MESSAGES));
     scrollToBottom();
     // The first send opens the conversation (CHAT NEW); later sends
@@ -829,7 +885,7 @@ export function AiSidebar(props: {
       };
       setMessages((prev) => [...prev, streamingMsg].slice(-MAX_MESSAGES));
       scrollToBottom();
-      void runChatTurn("sevyn ai chat " + id + " " + text, (part) => {
+      void runChatTurn("sevyn ai chat " + id + " " + trimmed, (part) => {
         setMessages((prev) => {
           const next = [...prev];
           const last = next[next.length - 1];
@@ -903,12 +959,17 @@ export function AiSidebar(props: {
         width,
         backgroundColor: C.surface,
         flexDirection: "column",
+        // Redesign §8: full-screen centres a 680px column — the
+        // header, list, and composer below all take columnWidth
+        // and this centres them. Sidebar mode stretches (default).
+        alignItems: fullScreen ? "center" : "stretch",
       }}
     >
       <View
         style={{
           flexDirection: "row",
           height: tokens.chat.headerHeight,
+          width: columnWidth,
           backgroundColor: C.surface,
           alignItems: "center",
           paddingLeft: tokens.topbar.padX,
@@ -1011,11 +1072,7 @@ export function AiSidebar(props: {
         )}
         <Pressable
           testID="ai-sidebar-fullscreen"
-          onPress={() => {
-            const next = !fullScreen;
-            setFullScreen(next);
-            if (props.onFullscreenChange) props.onFullscreenChange(next);
-          }}
+          onPress={() => setFullScreenMode(!fullScreen)}
           style={{
             height: tokens.chat.buttonHeight,
             marginRight: tokens.topbar.padX,
@@ -1051,10 +1108,20 @@ export function AiSidebar(props: {
           </Text>
         </Pressable>
       </View>
+      {/* Depth tier: a 1px hairline under the header, so the chrome
+          reads as a separate surface from the message list below. */}
+      <View
+        style={{
+          width: columnWidth,
+          height: 1,
+          backgroundColor: C.borderHairline,
+        }}
+      />
       <ScrollView
         ref={scrollRef}
         style={{
           flex: 1,
+          width: columnWidth,
           paddingLeft: tokens.topbar.padX,
           paddingRight: tokens.topbar.padX,
           paddingTop: tokens.topbar.padX,
@@ -1116,12 +1183,12 @@ export function AiSidebar(props: {
                                 state === "done"
                                   ? ACCENT_FILL
                                   : state === "active"
-                                    ? C.textPrimary
+                                    ? ACCENT_FILL
                                     : C.textMuted,
                               fontWeight: "bold",
                             }}
                           >
-                            {state === "done" ? "✓" : state === "active" ? "…" : "·"}
+                            {state === "done" ? "✓" : state === "active" ? ellipsis : "·"}
                           </Text>
                         </View>
                         <View style={{ flex: 1 }}>
@@ -1167,6 +1234,7 @@ export function AiSidebar(props: {
                         1,
                       )}
                       {step("Building the bundle", null, 2)}
+                      {step("Built", null, 3)}
                       {step("Installing", build.appId !== null ? build.appId : null, 4)}
                     </View>
                   );
@@ -1191,16 +1259,10 @@ export function AiSidebar(props: {
                   installs it.
                 </Text>
                 {!godMode ? (
-                  <View
-                    style={{
-                      backgroundColor: C.sunken,
-                      borderRadius: tokens.radii.card,
-                      paddingTop: tokens.chat.bubblePadY,
-                      paddingBottom: tokens.chat.bubblePadY,
-                      paddingLeft: tokens.chat.bubblePadX,
-                      paddingRight: tokens.chat.bubblePadX,
-                      marginBottom: tokens.topbar.padX,
-                    }}
+                  <FramedCard
+                    fill={C.sunken}
+                    edge={C.border}
+                    marginBottom={tokens.topbar.padX}
                   >
                     <Text
                       style={{
@@ -1221,13 +1283,14 @@ export function AiSidebar(props: {
                       Turn it on in Settings → AI, then come back — the AI can&apos;t
                       enable it itself.
                     </Text>
-                  </View>
+                  </FramedCard>
                 ) : null}
                 <TextInput
                   testID="ai-builder-input"
                   value={buildDesc}
                   onChangeText={(t: string) => setBuildDesc(t.slice(0, MAX_INPUT_CHARS))}
                   onSubmitEditing={submitBuild}
+                  onEscape={fullScreen ? () => setFullScreenMode(false) : undefined}
                   placeholder="Describe the app to build…"
                   autoFocus
                   style={{
@@ -1248,7 +1311,7 @@ export function AiSidebar(props: {
                     height: tokens.chat.sendHeight,
                     paddingLeft: tokens.chat.sendPadX,
                     paddingRight: tokens.chat.sendPadX,
-                    borderRadius: tokens.radii.menu,
+                    borderRadius: tokens.radii.button,
                     backgroundColor: godMode ? ACCENT_FILL : C.sunken,
                     justifyContent: "center",
                     alignItems: "center",
@@ -1270,17 +1333,10 @@ export function AiSidebar(props: {
               // The preview: the manifest's glyph tile (the app's
               // colour + glyph, the same tile the dock draws) +
               // name + version, the model's closing prose as the
-              // description, and "Open it".
-              <View
-                style={{
-                  backgroundColor: C.sunken,
-                  borderRadius: tokens.radii.card,
-                  paddingTop: tokens.chat.bubblePadY,
-                  paddingBottom: tokens.chat.bubblePadY,
-                  paddingLeft: tokens.chat.bubblePadX,
-                  paddingRight: tokens.chat.bubblePadX,
-                }}
-              >
+              // description, and "Open it". The preview is the
+              // raised tier: the panel's own fill, defined by the
+              // edge ring alone.
+              <FramedCard fill={C.elevated} edge={C.border}>
                 <View
                   style={{
                     flexDirection: "row",
@@ -1290,9 +1346,9 @@ export function AiSidebar(props: {
                 >
                   <View
                     style={{
-                      width: tokens.chat.buttonSize,
-                      height: tokens.chat.buttonSize,
-                      borderRadius: tokens.radii.card,
+                      width: tokens.chat.previewTileSize,
+                      height: tokens.chat.previewTileSize,
+                      borderRadius: tokens.radii.window,
                       backgroundColor: isHexColor(build.color)
                         ? build.color
                         : ACCENT_FILL,
@@ -1316,7 +1372,7 @@ export function AiSidebar(props: {
                   <View style={{ flex: 1 }}>
                     <Text
                       style={{
-                        fontSize: tokens.type.body.size,
+                        fontSize: tokens.type.windowTitle.size,
                         color: C.textPrimary,
                         fontWeight: "bold",
                       }}
@@ -1354,7 +1410,7 @@ export function AiSidebar(props: {
                     height: tokens.chat.sendHeight,
                     paddingLeft: tokens.chat.sendPadX,
                     paddingRight: tokens.chat.sendPadX,
-                    borderRadius: tokens.radii.menu,
+                    borderRadius: tokens.radii.button,
                     backgroundColor: ACCENT_FILL,
                     justifyContent: "center",
                     alignItems: "center",
@@ -1408,19 +1464,14 @@ export function AiSidebar(props: {
                     Build another
                   </Text>
                 </Pressable>
-              </View>
+              </FramedCard>
             ) : null}
             {build !== null && build.stage === "failed" ? (
-              <View
-                style={{
-                  backgroundColor: C.sunken,
-                  borderRadius: tokens.radii.card,
-                  paddingTop: tokens.chat.bubblePadY,
-                  paddingBottom: tokens.chat.bubblePadY,
-                  paddingLeft: tokens.chat.bubblePadX,
-                  paddingRight: tokens.chat.bubblePadX,
-                }}
-              >
+              // The failure card: a danger edge ring, so a failed
+              // build reads as a warning at a glance — never a
+              // silent stall, and never the same quiet card as a
+              // healthy state.
+              <FramedCard fill={C.sunken} edge={tokens.color.danger[props.mode]}>
                 <Text
                   style={{
                     fontSize: tokens.type.body.size,
@@ -1451,7 +1502,7 @@ export function AiSidebar(props: {
                     marginTop: tokens.topbar.padX,
                     paddingLeft: tokens.chat.sendPadX,
                     paddingRight: tokens.chat.sendPadX,
-                    borderRadius: tokens.radii.menu,
+                    borderRadius: tokens.radii.button,
                     backgroundColor: ACCENT_FILL,
                     justifyContent: "center",
                     alignItems: "center",
@@ -1467,7 +1518,7 @@ export function AiSidebar(props: {
                     Try again
                   </Text>
                 </Pressable>
-              </View>
+              </FramedCard>
             ) : null}
           </View>
         ) : view === "list" ? (
@@ -1509,18 +1560,13 @@ export function AiSidebar(props: {
               {/* P9d: the app-builder screen — describe the app,
                   watch it build, open it when it is ready. God
                   mode only: the caption says so when it is off. */}
-              <Pressable
+              <FramedPressable
                 testID="ai-sidebar-build-app"
                 onPress={openBuilder}
-                style={{
-                  marginBottom: tokens.topbar.padX,
-                  paddingTop: tokens.chat.bubblePadY,
-                  paddingBottom: tokens.chat.bubblePadY,
-                  paddingLeft: tokens.chat.bubblePadX,
-                  paddingRight: tokens.chat.bubblePadX,
-                  borderRadius: tokens.radii.card,
-                  backgroundColor: C.sunken,
-                }}
+                fill={C.sunken}
+                edge={C.border}
+                marginBottom={tokens.topbar.padX}
+                minHeight={44}
               >
                 <Text
                   style={{
@@ -1542,21 +1588,29 @@ export function AiSidebar(props: {
                     ? "Describe it — the AI builds and installs it"
                     : "Needs god mode — turn it on in Settings → AI"}
                 </Text>
-              </Pressable>
+              </FramedPressable>
+              {/* Redesign §8: section header over the saved chats. */}
+              {pastChats.length > 0 ? (
+                <Text
+                  style={{
+                    fontSize: tokens.type.body.size,
+                    fontWeight: "bold",
+                    color: C.textSecondary,
+                    marginBottom: tokens.spacing.buttonGap,
+                  }}
+                >
+                  Conversations
+                </Text>
+              ) : null}
               {pastChats.map((c) => (
-                <Pressable
+                <FramedPressable
                   key={c.id}
                   testID={"ai-sidebar-open-" + c.id}
                   onPress={() => openPastChat(c.id)}
-                  style={{
-                    marginBottom: tokens.topbar.padX,
-                    paddingTop: tokens.chat.bubblePadY,
-                    paddingBottom: tokens.chat.bubblePadY,
-                    paddingLeft: tokens.chat.bubblePadX,
-                    paddingRight: tokens.chat.bubblePadX,
-                    borderRadius: tokens.radii.card,
-                    backgroundColor: C.sunken,
-                  }}
+                  fill={C.sunken}
+                  edge={C.border}
+                  marginBottom={tokens.topbar.padX}
+                  minHeight={44}
                 >
                   <Text
                     style={{
@@ -1575,30 +1629,119 @@ export function AiSidebar(props: {
                   >
                     {c.turns === 1 ? "1 turn" : c.turns + " turns"}
                   </Text>
-                </Pressable>
+                </FramedPressable>
               ))}
             </View>
           )
         ) : messages.length === 0 ? (
           <View>
-            <Text style={{ fontSize: tokens.type.body.size, color: C.textMuted }}>
+            {/* Redesign §8 — first-run greeting: the Sevyn AI
+                monogram, the greeting, and quick prompt pills
+                that send at once. */}
+            <View
+              style={{
+                width: tokens.chat.previewTileSize,
+                height: tokens.chat.previewTileSize,
+                borderRadius: tokens.radii.window,
+                backgroundColor: ACCENT_FILL,
+                justifyContent: "center",
+                alignItems: "center",
+                marginBottom: tokens.topbar.padX,
+              }}
+            >
+              <Text
+                style={{
+                  fontSize: tokens.type.windowTitle.size,
+                  color: ACCENT_ON_FILL,
+                  fontWeight: "bold",
+                }}
+              >
+                AI
+              </Text>
+            </View>
+            <Text
+              style={{
+                fontSize: tokens.type.body.size,
+                color: C.textMuted,
+                marginBottom: tokens.topbar.padX,
+              }}
+            >
               Ask the AI to do something — launch an app, change a setting, find a file.
             </Text>
+            <View
+              style={{
+                flexDirection: "row",
+                marginBottom: tokens.spacing.buttonGap,
+              }}
+            >
+              {QUICK_PROMPTS.slice(0, 2).map((p, i) => (
+                <Pressable
+                  key={p.testID}
+                  testID={p.testID}
+                  onPress={() => submit(p.label)}
+                  style={{
+                    height: tokens.chat.buttonHeight,
+                    paddingLeft: tokens.spacing.buttonGap,
+                    paddingRight: tokens.spacing.buttonGap,
+                    marginRight: i === 0 ? tokens.spacing.buttonGap : 0,
+                    borderRadius: tokens.radii.pill,
+                    backgroundColor: BUBBLE_TINT,
+                    justifyContent: "center",
+                    alignItems: "center",
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontSize: tokens.type.body.size,
+                      color: C.textPrimary,
+                    }}
+                  >
+                    {p.label}
+                  </Text>
+                </Pressable>
+              ))}
+            </View>
+            <View
+              style={{
+                flexDirection: "row",
+                marginBottom: tokens.topbar.padX,
+              }}
+            >
+              {QUICK_PROMPTS.slice(2).map((p) => (
+                <Pressable
+                  key={p.testID}
+                  testID={p.testID}
+                  onPress={() => submit(p.label)}
+                  style={{
+                    height: tokens.chat.buttonHeight,
+                    paddingLeft: tokens.spacing.buttonGap,
+                    paddingRight: tokens.spacing.buttonGap,
+                    borderRadius: tokens.radii.pill,
+                    backgroundColor: BUBBLE_TINT,
+                    justifyContent: "center",
+                    alignItems: "center",
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontSize: tokens.type.body.size,
+                      color: C.textPrimary,
+                    }}
+                  >
+                    {p.label}
+                  </Text>
+                </Pressable>
+              ))}
+            </View>
             {/* P9d: the builder is reachable from a fresh chat too
                 — the list only shows when there is something to
                 reopen, so the empty chat carries its own entry. */}
-            <Pressable
+            <FramedPressable
               testID="ai-sidebar-build-app"
               onPress={openBuilder}
-              style={{
-                marginTop: tokens.topbar.padX,
-                paddingTop: tokens.chat.bubblePadY,
-                paddingBottom: tokens.chat.bubblePadY,
-                paddingLeft: tokens.chat.bubblePadX,
-                paddingRight: tokens.chat.bubblePadX,
-                borderRadius: tokens.radii.card,
-                backgroundColor: C.sunken,
-              }}
+              fill={C.sunken}
+              edge={C.border}
+              minHeight={44}
             >
               <Text
                 style={{
@@ -1620,7 +1763,7 @@ export function AiSidebar(props: {
                   ? "Describe it — the AI builds and installs it"
                   : "Needs god mode — turn it on in Settings → AI"}
               </Text>
-            </Pressable>
+            </FramedPressable>
           </View>
         ) : (
           messages.slice(-MAX_MESSAGES).map((m, i) =>
@@ -1635,9 +1778,9 @@ export function AiSidebar(props: {
               >
                 <View
                   style={{
-                    maxWidth: tokens.chat.bubbleMaxWidth,
+                    maxWidth: bubbleMax,
                     backgroundColor: BUBBLE_TINT,
-                    borderRadius: tokens.radii.card,
+                    borderRadius: tokens.radii.window,
                     paddingTop: tokens.chat.bubblePadY,
                     paddingBottom: tokens.chat.bubblePadY,
                     paddingLeft: tokens.chat.bubblePadX,
@@ -1695,6 +1838,10 @@ export function AiSidebar(props: {
                     </Text>
                   ) : null}
                   {m.receipt !== null ? (
+                    // The receipt sits in the AI text column
+                    // (monogram 24 + aiGap 12), aligned under the
+                    // prose — the redesign's 32px indent reads as
+                    // this column; see NOTES.md for the 4px variance.
                     <View
                       style={{
                         flexDirection: "row",
@@ -1736,56 +1883,75 @@ export function AiSidebar(props: {
       {view === "chat" ? (
         <View
           style={{
-            flexDirection: "row",
-            alignItems: "center",
-            paddingLeft: tokens.topbar.padX,
-            paddingRight: tokens.topbar.padX,
-            paddingTop: tokens.spacing.buttonGap,
-            paddingBottom: tokens.topbar.padX,
+            width: columnWidth,
+            flexDirection: "column",
           }}
         >
-          <TextInput
-            testID="ai-sidebar-input"
-            value={input}
-            onChangeText={(t: string) => setInput(t.slice(0, MAX_INPUT_CHARS))}
-            onSubmitEditing={submit}
-            placeholder="Ask the AI…"
-            autoFocus
+          {/* Depth tier: a 1px hairline above the composer, so the
+              input well reads as a separate surface from the list. */}
+          <View
             style={{
-              flex: 1,
-              height: tokens.chat.wellHeight,
-              backgroundColor: C.sunken,
-              borderRadius: tokens.radii.window,
-              fontSize: tokens.type.body.size,
-              color: C.textPrimary,
-              paddingLeft: tokens.spacing.buttonGap,
-              paddingRight: tokens.spacing.buttonGap,
+              height: 1,
+              backgroundColor: C.borderHairline,
             }}
           />
-          <Pressable
-            testID="ai-sidebar-send"
-            onPress={submit}
+          <View
             style={{
-              marginLeft: tokens.spacing.controlGap,
-              height: tokens.chat.sendHeight,
-              paddingLeft: tokens.chat.sendPadX,
-              paddingRight: tokens.chat.sendPadX,
-              borderRadius: tokens.radii.menu,
-              backgroundColor: ACCENT_FILL,
-              justifyContent: "center",
+              flexDirection: "row",
               alignItems: "center",
+              paddingLeft: tokens.topbar.padX,
+              paddingRight: tokens.topbar.padX,
+              paddingTop: tokens.spacing.buttonGap,
+              paddingBottom: tokens.topbar.padX,
             }}
           >
-            <Text
+            <TextInput
+              testID="ai-sidebar-input"
+              value={input}
+              onChangeText={(t: string) => setInput(t.slice(0, MAX_INPUT_CHARS))}
+              onSubmitEditing={() => submit()}
+              // Redesign §8: ESC exits full-screen. The callback
+              // replaces the blur, so it is only set while
+              // full-screen — otherwise ESC keeps its default blur.
+              onEscape={fullScreen ? () => setFullScreenMode(false) : undefined}
+              placeholder="Ask the AI…"
+              autoFocus
               style={{
-                fontSize: tokens.type.secondary.size,
-                color: ACCENT_ON_FILL,
-                fontWeight: "bold",
+                flex: 1,
+                height: tokens.chat.wellHeight,
+                backgroundColor: C.sunken,
+                borderRadius: tokens.radii.window,
+                fontSize: tokens.type.body.size,
+                color: C.textPrimary,
+                paddingLeft: tokens.spacing.buttonGap,
+                paddingRight: tokens.spacing.buttonGap,
+              }}
+            />
+            <Pressable
+              testID="ai-sidebar-send"
+              onPress={() => submit()}
+              style={{
+                marginLeft: tokens.spacing.controlGap,
+                height: tokens.chat.sendHeight,
+                paddingLeft: tokens.chat.sendPadX,
+                paddingRight: tokens.chat.sendPadX,
+                borderRadius: tokens.radii.button,
+                backgroundColor: ACCENT_FILL,
+                justifyContent: "center",
+                alignItems: "center",
               }}
             >
-              Send
-            </Text>
-          </Pressable>
+              <Text
+                style={{
+                  fontSize: tokens.type.secondary.size,
+                  color: ACCENT_ON_FILL,
+                  fontWeight: "bold",
+                }}
+              >
+                Send
+              </Text>
+            </Pressable>
+          </View>
         </View>
       ) : null}
     </View>

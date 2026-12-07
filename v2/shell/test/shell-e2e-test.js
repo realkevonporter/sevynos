@@ -185,6 +185,13 @@ Sevyn._execHandler = (cmd) => {
   // newlines in these answers, so nothing to unescape).
   if (cmd === "sevyn ai chat new") return "0\nOK chat=chat-1\n";
   if (cmd === "sevyn ai chat end chat-1") return "0\nOK chat ended chat-1\n";
+  // Quick Ask (redesign §8): the one-shot ask, same reply shape as
+  // a chat turn (counts + TEXT) — the popover shows the prose.
+  if (cmd === "sevyn ai ask list the installed apps")
+    return (
+      "0\nOK backend=muse-ai allowed=1 denied=0 failed=0 text=You have 15 " +
+      "apps installed — Terminal, Files, Music, and 12 more.\n"
+    );
   if (cmd.startsWith("sevyn ai chat chat-1 ")) {
     const msg = cmd.slice("sevyn ai chat chat-1 ".length);
     if (msg === "which ones can play music")
@@ -280,6 +287,51 @@ const typeOverlay = (text) => {
 };
 const pressEnterOverlay = () => {
   overlaySevyn._handlers.key({ key: 28, pressed: true });
+};
+// Shell-side key drivers (the Quick Ask input is autoFocus in the
+// shell, so key events go to the shell's handler, not the overlay's).
+const typeShell = (text) => {
+  for (const ch of text) {
+    const [code, shift] = KEY_FOR[ch];
+    Sevyn._handlers.key({ key: code, pressed: true, shift });
+  }
+};
+const pressEnterShell = () => {
+  Sevyn._handlers.key({ key: 28, pressed: true });
+};
+const pressEscapeShell = () => {
+  Sevyn._handlers.key({ key: 1, pressed: true });
+};
+const pressEscapeOverlay = () => {
+  overlaySevyn._handlers.key({ key: 1, pressed: true });
+};
+
+// Press-and-hold the AI button: the press arms the hold timer and
+// the release decides tap vs hold, so a hold is press + a 600ms
+// wait (past the 500ms threshold) with no release yet.
+const holdAiButton = async () => {
+  tap(aiButtonRect(lastPresent().ops));
+  await new Promise((r) => setTimeout(r, 600));
+  await flush();
+};
+// The Quick Ask popover rect (320x160, the edge-ring outer box).
+const quickAskRect = (ops) =>
+  ops.find((o) => o.type === "rect" && o.w === 320 && o.h === 160);
+// The tap-outside underlay: the only full-surface transparent hit
+// rect (the desktop surface paints a background; the underlay is
+// the #00000000 rect the renderer emits for a background-less
+// pressable).
+const quickAskUnderlayRect = (ops) => {
+  const hits = ops.filter(
+    (o) =>
+      o.type === "rect" &&
+      o.w === 1024 &&
+      o.h === 768 &&
+      o.color === "#00000000" &&
+      o.nodeId != null &&
+      o.nodeId >= 0,
+  );
+  return hits[hits.length - 1];
 };
 
 const bundle = fs.readFileSync(path.join(__dirname, "..", "dist", "shell.js"), "utf8");
@@ -2299,12 +2351,15 @@ check("status push re-renders the tray", () => {
     assert.equal(Sevyn._logs.length, logsBefore, "no log or exec for a foreign menu");
   });
 
-  // AI sidebar (phase 1): the corner button opens a 360px sidebar;
-  // a typed question runs `sevyn ai ask` and shows the receipt;
-  // the header toggles full screen and closes back to the button.
-  // Sizes, not positions, are what this test proves — the mock's
-  // vertical layout ignores auto-height siblings (see the hover
-  // check above); placement is proven in QEMU (m9-check).
+  // AI sidebar (phase 3 + redesign §8): the corner button opens a
+  // 360px sidebar; a typed question runs a chat turn and shows the
+  // prose + receipt; the header toggles full screen and closes back
+  // to the button. A click is press + release now (AiButton defers
+  // the tap to release so a press-and-hold never also opens the
+  // sidebar — see the Quick Ask checks below). Sizes, not positions,
+  // are what this test proves — the mock's vertical layout ignores
+  // auto-height siblings (see the hover check above); placement is
+  // proven in QEMU (m9-check).
   await checkAsync("AI button present, 56px, with AI monogram", () => {
     const last = lastPresent();
     const btn = aiButtonRect(last.ops);
@@ -2316,9 +2371,9 @@ check("status push re-renders the tray", () => {
     assert.ok(texts.includes("AI"), "AI monogram present");
   });
 
-  await checkAsync("tap the AI button opens the sidebar", () => {
+  await checkAsync("click the AI button opens the sidebar", () => {
     const last = lastPresent();
-    tap(aiButtonRect(last.ops));
+    click(aiButtonRect(last.ops));
     // The button SETs ai.overlay=open in the shell's process; the
     // overlay is a second process, so statusd's broadcast has to
     // reach it too — the test mirrors the key (see the overlay
@@ -2331,6 +2386,10 @@ check("status push re-renders the tray", () => {
       texts.some((t) => t.includes("Ask the AI to do something")),
       "sidebar empty state shown",
     );
+    // Redesign §8: the empty chat greets with quick prompt pills.
+    for (const pill of ["Launch Settings", "Find system logs", "Build a timer app"]) {
+      assert.ok(texts.includes(pill), "quick pill shown: " + pill);
+    }
     assert.ok(texts.includes("Full screen"), "full-screen toggle shown");
     assert.ok(texts.includes("Close"), "close shown");
     assert.ok(texts.includes("Standard"), "standard mode mark shown");
@@ -2351,6 +2410,11 @@ check("status push re-renders the tray", () => {
       // text — the sidebar header still shows the GOD text mark.
       const gods = after.ops.filter((o) => o.type === "text" && o.text === "GOD");
       assert.equal(gods.length, 1, "GOD text in sidebar header, got " + gods.length);
+      // Redesign §8: the GOD pill is 20px high (amber #B45309).
+      const godPill = after.ops.find((o) => o.type === "rect" && o.color === "#B45309");
+      assert.ok(godPill, "GOD pill rect present");
+      assert.equal(godPill.h, 20, "GOD pill 20px high, got " + godPill.h);
+      assert.equal(godPill.radius, 6, "GOD pill radius 6");
       const images = lastPresent()
         .ops.filter((o) => o.type === "image")
         .map((o) => o.asset);
@@ -2407,6 +2471,18 @@ check("status push re-renders the tray", () => {
         ),
         "sidebar marker logged",
       );
+      // Redesign §8: user bubbles cap at 280px with radius 10, and
+      // the input well is 40px with radius 10 (dark tint #8B8BFF33,
+      // sunken #111827).
+      const bubble = after.ops.find((o) => o.type === "rect" && o.color === "#8B8BFF33");
+      assert.ok(bubble, "user bubble rect present");
+      assert.ok(bubble.w <= 280, "bubble capped at 280, got " + bubble.w);
+      assert.equal(bubble.radius, 10, "bubble radius 10");
+      const well = after.ops.find(
+        (o) => o.type === "rect" && o.color === "#111827" && o.h === 40,
+      );
+      assert.ok(well, "input well rect present");
+      assert.equal(well.radius, 10, "well radius 10");
     },
   );
 
@@ -2453,6 +2529,23 @@ check("status push re-renders the tray", () => {
     assert.ok(texts.includes("Exit full screen"), "toggle flips");
     assert.ok(sidebarRect(after.ops, 1024), "sidebar spans the 1024px surface");
     assert.ok(!sidebarRect(after.ops, 360), "no 360px panel while full-screen");
+    // Redesign §8: full-screen is a centred 680px column, not a
+    // stretch — the header (the panel's own fill) is 680 wide.
+    assert.ok(sidebarRect(after.ops, 680), "centred 680px column present");
+  });
+
+  await checkAsync("ESC exits full-screen back to the 360px sidebar", () => {
+    // Two ESCs: the toggle tap left focus on the toggle, so the
+    // first ESC only blurs it (the next present re-focuses the
+    // autoFocus composer); the second reaches the composer's
+    // onEscape, which exits full-screen.
+    pressEscapeOverlay();
+    pressEscapeOverlay();
+    const after = lastOverlayPresent();
+    const texts = overlayTexts(after.ops);
+    assert.ok(texts.includes("Full screen"), "toggle flips back");
+    assert.ok(sidebarRect(after.ops, 360), "360px panel back after ESC");
+    assert.ok(!sidebarRect(after.ops, 1024), "no full-width panel after ESC");
   });
 
   await checkAsync("close ends the conversation and returns to button-only", async () => {
@@ -2476,6 +2569,126 @@ check("status push re-renders the tray", () => {
       "sidebar gone",
     );
     assert.ok(aiButtonRect(lastPresent().ops), "button back after close");
+  });
+
+  // AI builder (redesign §8): with god mode on, a build that ends
+  // without installing shows the failure card with "Try again" —
+  // never a silent stall. The mock has no execStream, so the turn
+  // completes without PROGRESS lines and the screen settles on the
+  // failure state, which is exactly the path this proves.
+  await checkAsync(
+    "builder: a build that ends mid-build shows the failure card",
+    async () => {
+      click(aiButtonRect(lastPresent().ops));
+      setOverlayStatus("ai.overlay", "open");
+      setOverlayStatus("ai.god_mode", "on");
+      await flush();
+      let after = lastOverlayPresent();
+      tapOverlay(pressableAtText(after.ops, "Build an app"));
+      await flush();
+      after = lastOverlayPresent();
+      assert.ok(overlayTexts(after.ops).includes("Build an app"), "builder screen shown");
+      typeOverlay("a timer app");
+      after = lastOverlayPresent();
+      tapOverlay(pressableAtText(after.ops, "Build it"));
+      await flush();
+      after = lastOverlayPresent();
+      const texts = overlayTexts(after.ops);
+      assert.ok(
+        texts.some((t) => t.includes("The build didn't finish")),
+        "failure card shown, texts=" + JSON.stringify(texts),
+      );
+      assert.ok(texts.includes("Try again"), "retry offered");
+      setOverlayStatus("ai.god_mode", "off");
+      tapOverlay(pressableAtText(after.ops, "Close"));
+      setShellStatus("ai.overlay", "closed");
+      await flush();
+      assert.ok(aiButtonRect(lastPresent().ops), "button back after close");
+    },
+  );
+
+  // Quick Ask (redesign §8, fix #1): press-and-hold the disc opens
+  // the 320x160 popover above it; a tap still opens the sidebar.
+  await checkAsync("quick ask: hold opens the popover, not the sidebar", async () => {
+    await holdAiButton();
+    const last = lastPresent();
+    const pop = quickAskRect(last.ops);
+    assert.ok(pop, "320x160 popover present");
+    // The popover's edge ring is the dark border (#4B5563) — this
+    // pins the rect as the popover, not another 320-wide panel.
+    // Its anchor (right 24 / bottom 96) is placement, which the
+    // mock does not resolve for absolute right/bottom (it only
+    // honours left/top) — placement is proven in QEMU, like the
+    // rest of the shell's absolute placement (see the note above
+    // the AI checks).
+    assert.equal(pop.color, "#4B5563", "popover edge ring");
+    const texts = last.ops.filter((o) => o.type === "text").map((o) => o.text);
+    assert.ok(texts.includes("Ask"), "Ask button shown");
+    assert.ok(aiButtonRect(last.ops), "disc stays visible under the popover");
+    assert.ok(
+      !overlayTexts(lastOverlayPresent().ops).some((t) =>
+        t.includes("Ask the AI to do something"),
+      ),
+      "sidebar did not open on hold",
+    );
+  });
+
+  await checkAsync("quick ask: a question answers inline", async () => {
+    typeShell("list the installed apps");
+    pressEnterShell();
+    await flush();
+    assert.ok(
+      Sevyn._logs.some((l) => l === "EXEC sevyn ai ask list the installed apps"),
+      "one-shot ask run, logs=" + JSON.stringify(Sevyn._logs),
+    );
+    const texts = lastPresent()
+      .ops.filter((o) => o.type === "text")
+      .map((o) => o.text);
+    assert.ok(
+      texts.some((t) => t.includes("You have 15 apps installed")),
+      "answer shown inline, texts=" + JSON.stringify(texts),
+    );
+    assert.ok(texts.includes("Open in Sidebar"), "handoff button shown");
+    assert.ok(
+      Sevyn._logs.some((l) => l.startsWith("AI-QUICKASK answered")),
+      "quick ask marker logged",
+    );
+  });
+
+  await checkAsync("quick ask: Open in Sidebar hands off to the sidebar", () => {
+    tap(pressableAtText(lastPresent().ops, "Open in Sidebar"));
+    const calls = Sevyn._setStatusCalls;
+    assert.ok(
+      calls.some(([k, v]) => k === "ai.overlay" && v === "open"),
+      "handoff SETs ai.overlay open",
+    );
+    assert.ok(!quickAskRect(lastPresent().ops), "popover closed on handoff");
+    // The overlay is a second process: mirror the key the way
+    // statusd would, and the sidebar paints there.
+    setOverlayStatus("ai.overlay", "open");
+    const after = lastOverlayPresent();
+    assert.ok(
+      overlayTexts(after.ops).some((t) => t.includes("Ask the AI to do something")),
+      "sidebar open after handoff",
+    );
+    // Back to button-only for the next checks.
+    tapOverlay(pressableAtText(after.ops, "Close"));
+    setShellStatus("ai.overlay", "closed");
+  });
+
+  await checkAsync("quick ask: ESC closes the popover", async () => {
+    await holdAiButton();
+    assert.ok(quickAskRect(lastPresent().ops), "popover open before ESC");
+    pressEscapeShell();
+    assert.ok(!quickAskRect(lastPresent().ops), "popover closed on ESC");
+  });
+
+  await checkAsync("quick ask: tap-outside closes the popover", async () => {
+    await holdAiButton();
+    const underlay = quickAskUnderlayRect(lastPresent().ops);
+    assert.ok(underlay, "underlay rect present");
+    tap(underlay);
+    assert.ok(!quickAskRect(lastPresent().ops), "popover closed on tap-outside");
   });
 
   // Control Center (polish surface (i)): the panel hangs off the

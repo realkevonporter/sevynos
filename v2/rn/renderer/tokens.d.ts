@@ -68,10 +68,18 @@ export interface ChatTokens {
   buttonHeight: number;
   buttonOffset: number;
   buttonSize: number;
+  fullscreenBubbleMaxWidth: number;
+  fullscreenColumnWidth: number;
   godPillHeight: number;
   godPillPadX: number;
   headerHeight: number;
   monogramSize: number;
+  previewTileSize: number;
+  quickAskBottom: number;
+  quickAskHeight: number;
+  quickAskHoldMs: number;
+  quickAskRight: number;
+  quickAskWidth: number;
   receiptCheckGap: number;
   receiptGap: number;
   sendHeight: number;

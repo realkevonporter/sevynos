@@ -138,7 +138,11 @@ const tokens = {
     // The AI sidebar + button (P9e): the mockup's 6/10/14 geometry,
     // snapped up to the next 4pt step (6→8, 10→12, 14→16) — the
     // manifest's 4pt scale has no 6/10/14. The rest is measured
-    // from AiSidebar.tsx / AiButton.tsx.
+    // from AiSidebar.tsx / AiButton.tsx. Redesign (app-redesign
+    // report §8): the GOD pill is 20px (the redesign's number, not
+    // a 4pt step); full-screen centres a 680px column with bubbles
+    // capped at 520px; the builder preview tile is 48px; Quick Ask
+    // is a 320×160 popover above the disc, opened by a 500ms hold.
     aiGap: 12,
     bubbleMaxWidth: 280,
     bubblePadX: 12,
@@ -147,10 +151,18 @@ const tokens = {
     buttonHeight: 32,
     buttonOffset: 16,
     buttonSize: 56,
-    godPillHeight: 28,
+    fullscreenBubbleMaxWidth: 520,
+    fullscreenColumnWidth: 680,
+    godPillHeight: 20,
     godPillPadX: 8,
     headerHeight: 48,
     monogramSize: 24,
+    previewTileSize: 48,
+    quickAskBottom: 96,
+    quickAskHeight: 160,
+    quickAskHoldMs: 500,
+    quickAskRight: 24,
+    quickAskWidth: 320,
     receiptCheckGap: 4,
     receiptGap: 8,
     sendHeight: 32,
