@@ -180,6 +180,7 @@ const KEY_FOR = {
   ".": [52, false],
   "-": [12, false],
   ":": [39, true],
+  "@": [3, true], // US keymap: Shift+2 (renderer keymap 3: ["2", "@"])
   _: [12, true],
   0: [11, false],
   1: [2, false],
@@ -3189,7 +3190,38 @@ check("comms messages (logged in): two-pane list + thread", () => {
     "thread empty state shown before a room is picked",
   );
   assert.ok(texts.includes("General · encrypted"), "room row shown");
-  tapText("General · encrypted", 17);
+  // Redesign: dense edge-to-edge 64px rows with hairline
+  // separators, and no permanent DM input — "New message" lives
+  // behind the plus button.
+  assert.ok(!texts.includes("CONVERSATIONS"), "no section heading over the rows");
+  assert.ok(
+    !texts.some((t) => t.includes("@friend:sevynid.com")),
+    "DM input hidden behind the plus on mount",
+  );
+  const ops = Sevyn._presents[Sevyn._presents.length - 1].ops;
+  const rowText = ops.find(
+    (o) => o.type === "text" && o.text === "General · encrypted" && o.fontSize === 13,
+  );
+  assert.ok(rowText, "room name at headline 13");
+  const rowRect = ops.find(
+    (o) =>
+      o.type === "rect" &&
+      o.nodeId != null &&
+      o.nodeId >= 0 &&
+      rowText.x + rowText.w / 2 >= o.x &&
+      rowText.x + rowText.w / 2 < o.x + o.w &&
+      rowText.y + rowText.h / 2 >= o.y &&
+      rowText.y + rowText.h / 2 < o.y + o.h,
+  );
+  assert.ok(rowRect, "room row hit rect found");
+  assert.equal(rowRect.h, 64, "row is 64px tall");
+  assert.equal(rowRect.w, 300, "row runs edge-to-edge across the 300px sidebar");
+  assert.ok(
+    ops.filter((o) => o.type === "rect" && o.h === 1 && o.color === "#FFFFFF14").length >=
+      2,
+    "hairline separators under the rows",
+  );
+  tapText("General · encrypted", 13);
   texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
   assert.ok(
     texts.some((t) => t.includes("Hello from bob")),
@@ -3206,6 +3238,84 @@ check("comms messages (logged in): two-pane list + thread", () => {
   assert.ok(
     texts.some((t) => t.includes("Write a message")),
     "composer shown beside the list",
+  );
+});
+
+// Redesign: consecutive messages from one sender group into one
+// cluster — the sender name and the meta render once per cluster,
+// not once per bubble.
+check("comms messages (logged in): redesign — bubbles group by sender", () => {
+  const handler = (cmd) => {
+    if (cmd.startsWith('sevyn comms messages "!general:test.local"'))
+      return (
+        "0\n" +
+        JSON.stringify({
+          messages: [
+            {
+              eventId: "$1",
+              sender: "@bob:test.local",
+              type: "m.room.message",
+              encrypted: true,
+              decrypted: true,
+              body: "First",
+              ts: 1794355200000,
+            },
+            {
+              eventId: "$2",
+              sender: "@bob:test.local",
+              type: "m.room.message",
+              encrypted: true,
+              decrypted: true,
+              body: "Second",
+              ts: 1794355201000,
+            },
+            {
+              eventId: "$3",
+              sender: "@alice:test.local",
+              type: "m.room.message",
+              encrypted: true,
+              decrypted: true,
+              body: "Reply",
+              ts: 1794355202000,
+            },
+          ],
+        })
+      );
+    return commsHandler(true)(cmd);
+  };
+  loadAs(
+    {
+      id: "messages",
+      name: "Messages",
+      color: "#22c55e",
+      glyph: "M",
+      permissions: ["cli.exec"],
+    },
+    commsBundle,
+    handler,
+  );
+  tapText("General · encrypted", 13);
+  const ops = Sevyn._presents[Sevyn._presents.length - 1].ops;
+  const texts = ops.filter((o) => o.type === "text").map((o) => o.text);
+  assert.ok(
+    texts.includes("First") && texts.includes("Second") && texts.includes("Reply"),
+    "all three grouped messages shown",
+  );
+  assert.equal(
+    texts.filter((t) => t === "bob").length,
+    1,
+    "sender name once per cluster",
+  );
+  const meta10 = ops.filter((o) => o.type === "text" && o.fontSize === 10);
+  assert.equal(
+    meta10.filter((o) => o.text.includes("Encrypted")).length,
+    1,
+    "one encrypted meta per cluster",
+  );
+  assert.equal(
+    meta10.filter((o) => o.text.includes("Sent")).length,
+    1,
+    "one sent meta per cluster",
   );
 });
 
@@ -3464,7 +3574,7 @@ async function waitForMusicScan() {
 
   await checkAsync("comms messages: open room shows thread, send works", async () => {
     loadCommsAs("messages", "Messages", true);
-    tapText("General · encrypted", 17);
+    tapText("General · encrypted", 13);
     let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
     assert.ok(
       texts.some((t) => t.includes("Hello from bob")),
@@ -3474,9 +3584,31 @@ async function waitForMusicScan() {
       texts.some((t) => t.includes("Write a message")),
       "composer shown",
     );
-    tapText("Write a message…", 15);
+    // Redesign: the composer bar is pinned to the thread bottom
+    // (60px, full thread width) and the two canned messages form
+    // two clusters — one sender label, one meta each.
+    const ops = Sevyn._presents[Sevyn._presents.length - 1].ops;
+    const composerBar = ops.find((o) => o.type === "rect" && o.h === 60 && o.x === 300);
+    assert.ok(composerBar, "60px composer bar pinned at the thread bottom");
+    assert.equal(
+      ops.filter((o) => o.type === "text" && o.text === "bob").length,
+      1,
+      "sender name once per cluster",
+    );
+    const meta10 = ops.filter((o) => o.type === "text" && o.fontSize === 10);
+    assert.equal(
+      meta10.filter((o) => o.text.includes("Encrypted")).length,
+      1,
+      "one encrypted meta per cluster",
+    );
+    assert.equal(
+      meta10.filter((o) => o.text.includes("Sent")).length,
+      1,
+      "one sent meta per cluster",
+    );
+    tapText("Write a message…", 13);
     type("hi there");
-    tapText("Send", 15);
+    tapText("Send", 13);
     await flush();
     await flush();
     assert.ok(
@@ -3548,7 +3680,7 @@ async function waitForMusicScan() {
     // (same pattern as the camera preview check below).
     await new Promise((r) => setTimeout(r, 100));
     assert.ok(listener, "subscribed on mount");
-    tapText("General · encrypted", 17);
+    tapText("General · encrypted", 13);
     const messageReads = () =>
       Sevyn._logs.filter((l) =>
         l.startsWith('EXEC sevyn comms messages "!general:test.local"'),
@@ -3606,6 +3738,97 @@ async function waitForMusicScan() {
     renderer.unmount();
     delete Sevyn.subscribeComms;
   });
+
+  // Redesign: "New message" lives behind the plus button — the
+  // DM input is absent on mount, the plus opens the popover, and
+  // starting the DM issues `sevyn comms dm`, opens the new room,
+  // and closes the popover.
+  await checkAsync(
+    "comms messages: redesign — new-message popover opens a DM",
+    async () => {
+      let dmRoom = null;
+      const handler = (cmd) => {
+        if (cmd.startsWith("sevyn comms dm ")) {
+          dmRoom = "!dm:test.local";
+          return '0\n{"roomId":"!dm:test.local"}';
+        }
+        if (cmd === "sevyn comms rooms") {
+          const rooms = [
+            {
+              roomId: "!general:test.local",
+              name: "General",
+              encrypted: true,
+              members: ["@alice:test.local", "@bob:test.local"],
+              lastMessage: {
+                sender: "@bob:test.local",
+                body: "Hello from bob",
+                ts: 1794355200000,
+              },
+            },
+            {
+              roomId: "!plain:test.local",
+              name: "Plain room",
+              encrypted: false,
+              members: ["@alice:test.local"],
+              lastMessage: null,
+            },
+          ];
+          if (dmRoom)
+            rooms.push({
+              roomId: "!dm:test.local",
+              name: "@bob:test.local",
+              encrypted: true,
+              members: ["@alice:test.local", "@bob:test.local"],
+              lastMessage: null,
+            });
+          return "0\n" + JSON.stringify({ rooms });
+        }
+        if (cmd.startsWith('sevyn comms messages "!dm:test.local"'))
+          return '0\n{"messages":[]}';
+        return commsHandler(true)(cmd);
+      };
+      loadAs(
+        {
+          id: "messages",
+          name: "Messages",
+          color: "#22c55e",
+          glyph: "M",
+          permissions: ["cli.exec"],
+        },
+        commsBundle,
+        handler,
+      );
+      let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+      assert.ok(
+        !texts.some((t) => t.includes("@friend:sevynid.com")),
+        "DM input behind the plus on mount",
+      );
+      assert.ok(!texts.includes("New message"), "no permanent New message button");
+      tapImage("/usr/share/sevyn/shell/icons/symbols/plus.png");
+      texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+      assert.ok(
+        texts.some((t) => t.includes("@friend:sevynid.com")),
+        "plus opens the new-message popover",
+      );
+      assert.ok(texts.includes("New message"), "popover start button shown");
+      tapText("@friend:sevynid.com", 13);
+      type("@bob:test.local");
+      tapText("New message", 13);
+      await flush();
+      await flush();
+      assert.ok(
+        Sevyn._logs.some((l) => l.startsWith('EXEC sevyn comms dm "@bob:test.local"')),
+        "dm CLI issued, logs=" + JSON.stringify(Sevyn._logs),
+      );
+      texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+      assert.ok(
+        !texts.some((t) => t.includes("@friend:sevynid.com")),
+        "popover closes on success",
+      );
+      assert.ok(texts.includes("@bob:test.local"), "DM room opens");
+      assert.ok(texts.includes("No messages yet."), "empty DM thread shown");
+    },
+  );
 
   // --- Calls preview (P5) --------------------------------------------------
   // Canned `sevyn camera` stream answers + the consent file, layered
