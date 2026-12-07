@@ -4086,7 +4086,9 @@ async function waitForMusicScan() {
         "fixture photo listed in gallery",
       );
       assert.ok(texts.includes(capturedName), "captured photo listed in gallery");
-      tapText(capturedName, 15);
+      // The gallery renders the photo name in body type (13pt), not the
+      // button title3 size (15) used for "Take photo" / "Photos (2)".
+      tapText(capturedName, 13);
       await flush();
       await flush();
       await flush();
