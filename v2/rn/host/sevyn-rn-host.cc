@@ -1669,7 +1669,7 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
                      headlessClipboard_ = text;
                    return jsi::Value::undefined();
                  });
-           return mod;
+            return jsi::Value(mod);
          });
   // File drag (gap unit 15): start a Wayland DnD drag carrying the
   // given absolute paths. Returns false when there is no compositor
