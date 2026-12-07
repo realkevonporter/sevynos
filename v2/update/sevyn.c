@@ -455,7 +455,7 @@ static void print_usage(FILE *f)
             "  sevyn app run <id> [--seconds N] [--width W] [--height H]\n"
             "                   [--input <f>] [--out <f>] [--name <n>]\n"
             "                   [--color <#hex>] [--glyph <g>]\n"
-            "                   [--permissions <csv>]\n"
+            "                   [--permissions <csv>] [--open <path>]\n"
             "                              run an installed app headless\n"
             "                              (M9: the check drives the app\n"
             "                              screens through it, as tokrah run\n"
@@ -11900,7 +11900,7 @@ static int cmd_net(int argc, char **argv)
 /*                                                                      */
 /* `sevyn app run <appId> [--seconds N] [--width W] [--height H]
  * [--input <path>] [--out <path>] [--name <n>] [--color <#hex>]
- * [--glyph <g>] [--permissions <csv>]` launches any installed
+ * [--glyph <g>] [--permissions <csv>] [--open <path>]` launches any installed
  * system app headless in the RN host (M9): no window, the bundle
  * still mounts and presents, ops go to --out as JSON and to the
  * console as compact ops lines, input arrives from --input. The
@@ -11911,7 +11911,8 @@ static int cmd_net(int argc, char **argv)
  * (/var/lib/sevyn/apps/<id>/app.hbc, seeded from pristine on first
  * boot); the identity flags default to the app id itself (the
  * template apps switch on Sevyn.appId, so name/color/glyph only
- * matter for the header). The host runs DETACHED, as in cmd_tokrah:
+ * matter for the header). --open <path> forwards to the host, which
+ * exposes it as Sevyn.openFile (the open-with delivery). The host runs DETACHED, as in cmd_tokrah:
  * a headless run outlasts the exec bridge's 10 s synchronous window.
  * ------------------------------------------------------------------ */
 
@@ -12213,6 +12214,7 @@ static int cmd_app(int argc, char **argv)
     const char *color = "#6b7280";
     const char *glyph = "?";
     const char *permissions = NULL;
+    const char *open_path = NULL;
     for (int i = 4; i < argc; i++) {
         if (strcmp(argv[i], "--seconds") == 0 && i + 1 < argc) {
             seconds = atoi(argv[++i]);
@@ -12232,6 +12234,8 @@ static int cmd_app(int argc, char **argv)
             glyph = argv[++i];
         } else if (strcmp(argv[i], "--permissions") == 0 && i + 1 < argc) {
             permissions = argv[++i];
+        } else if (strcmp(argv[i], "--open") == 0 && i + 1 < argc) {
+            open_path = argv[++i];
         } else {
             return usage();
         }
@@ -12272,6 +12276,10 @@ static int cmd_app(int argc, char **argv)
     if (permissions) {
         args[n++] = "--permissions";
         args[n++] = permissions;
+    }
+    if (open_path) {
+        args[n++] = "--open";
+        args[n++] = open_path;
     }
     args[n++] = "--headless";
     args[n++] = "--headless-seconds";

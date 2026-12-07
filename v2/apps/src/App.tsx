@@ -623,7 +623,10 @@ function Notes(): React.ReactElement {
     resetFind();
     setOpen(path);
     setBody(code === 0 ? out : "");
-    setSaved("");
+    // A failed read must not blank silently (GF65: a missing cli.exec
+    // grant showed an empty editor with no error). Surface it on the
+    // same status line saveNote uses.
+    setSaved(code === 0 ? "" : "Could not open file.");
   }
 
   function openNote(name: string): void {
