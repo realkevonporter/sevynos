@@ -3673,6 +3673,21 @@ async function main() {
                 10000,
                 dragLinesBefore,
               );
+              // The drop only lands when the target accepted the
+              // offer: the shell dispatches the data-device enter
+              // through its JS drag-drop handler, and under guest
+              // load that dispatch can lag the release by ~850ms
+              // (main 7fc840eb: DRAG DROPPED validated=false — the
+              // shell never accepted before the button came up).
+              // Wait for the accept, not just the drag start,
+              // before the release — otherwise the drag starts and
+              // the button is already up, and no drop registers.
+              await waitForLog(
+                b.logPath,
+                /WAYLAND drag offer accepted/,
+                10000,
+                dragLinesBefore,
+              );
               await sleep(500);
             },
           });

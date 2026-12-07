@@ -1768,6 +1768,13 @@ void Wayland::onDataDeviceEnter(void* data, wl_data_device* device,
     wl_data_offer_set_actions(
         offer, WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE,
         WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE);
+    // The accept is the drop's precondition, and the harness waits
+    // for this line before releasing a file drag (see
+    // genesis-check.mjs): under guest load the target's dispatch of
+    // the enter can lag the release, and an unaccepted offer is
+    // cancelled, not dropped. Only the MIME is logged, never the
+    // paths (the drag bytes are the user's file paths).
+    logLine("WAYLAND drag offer accepted mime=%s", mime.c_str());
   }
 }
 
