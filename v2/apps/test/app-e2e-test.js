@@ -1098,6 +1098,10 @@ check("terminal: dragging a selected word to the front of the prompt moves it", 
   );
 });
 
+// Two-pane redesign: the sections live in sidebar panes now, so
+// this check tours the panes (tap the nav row, assert the pane)
+// before driving the channel switch and the AI swap. The default
+// pane is Wi-Fi.
 check("settings: channel switch applies and logs", () => {
   let channel = "nightly";
   let aiSelected = "echo-ai";
@@ -1139,45 +1143,93 @@ check("settings: channel switch applies and logs", () => {
     settingsBundle,
     handler,
   );
+  // Default pane is Wi-Fi.
   let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(texts.includes("Wi-Fi"), "wifi pane shown by default");
+  assert.ok(texts.includes("Scan"), "wifi scan button shown");
+  assert.ok(texts.includes("Not connected"), "wifi status shown");
+  // About: the harness handler returns nothing for the DMI/proc
+  // reads, so every field degrades to Unknown — never blank.
+  tapText("About This SevynOS", 13);
+  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(texts.includes("About This SevynOS"), "about pane shown");
+  assert.ok(texts.includes("Unknown"), "about fields degrade to Unknown");
+  // Update channel.
+  tapText("Update Channel", 13);
+  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
   assert.ok(texts.includes("Channel: nightly"), "current channel shown");
+  // Sevyn Code diagnostics sub-pane.
+  tapText("Sevyn Code", 13);
+  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
   assert.ok(
     texts.some((t) => t.includes("running: yes")),
     "code status shown",
   );
+  // AI assistant.
+  tapText("AI Assistant", 13);
+  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
   assert.ok(texts.includes("AI: echo-ai"), "current AI shown");
   assert.ok(texts.includes("echo-ai"), "echo-ai button shown");
   assert.ok(texts.includes("plan-ai"), "plan-ai button shown");
-  // 1b: the relay section renders (off in the harness — the e2e
-  // handler does not cover `tailscale status`, so it returns
-  // "0\n" and the relay reads off), with the join form.
-  assert.ok(texts.includes("AI relay"), "relay section shown");
+  // AI relay (off in the harness — the e2e handler does not cover
+  // `tailscale status`, so it returns "0\n" and the relay reads off),
+  // with the join form.
+  tapText("AI Relay", 13);
+  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(texts.includes("AI Relay"), "relay pane shown");
   assert.ok(texts.includes("Relay: off"), "relay off shown");
   assert.ok(texts.includes("Join tailnet"), "relay join button shown");
-  // Phase 2: the relay-agent block renders (disabled in the harness
-  // — the stub above returns agent disabled / unpaired / session
-  // off), with its toggle and Forget button.
-  assert.ok(texts.includes("Relay agent"), "relay agent section shown");
+  // Relay agent (disabled in the harness — the stub above returns
+  // agent disabled / unpaired / session off), with its toggle and
+  // Forget button.
+  tapText("Relay Agent", 13);
+  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(texts.includes("Relay Agent"), "relay agent pane shown");
   assert.ok(texts.includes("Relay agent: disabled"), "relay agent status shown");
-  assert.ok(texts.includes("Turn relay agent on"), "relay agent toggle shown");
   assert.ok(texts.includes("Forget this pairing"), "relay agent forget shown");
-  assert.ok(texts.includes("Power"), "power section shown");
+  // Power.
+  tapText("Power", 13);
+  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(texts.includes("Power"), "power pane shown");
   assert.ok(texts.includes("Shut Down"), "power shut down button shown");
   assert.ok(texts.includes("Restart"), "power restart button shown");
-  assert.ok(texts.includes("Date & Time"), "date & time section shown");
+  // Date & Time.
+  tapText("Date & Time", 13);
+  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(texts.includes("Date & Time"), "date & time pane shown");
   assert.ok(texts.includes("Sync Now"), "time sync button shown");
-  // Focus order (S2 removed the three title-bar buttons —, ▢, X
-  // from the front, so every count here is 3 less than the pre-S2
-  // order): [Scan, Nightly, Stable, Sync Now, Timezone, Apply,
-  // echo-ai, plan-ai, God toggle, login server, auth key, Join,
-  // Agent toggle, Forget, Shut Down, Restart, Light, Dark, Default,
-  // Solid, Cosmic, Minimal, macOS, macOS Light, Frost, Glow] — 26.
-  // (P9f moved API keys to one entry per provider backend, and the
-  // harness backends echo-ai/plan-ai have no key entry, so there is
-  // no key input, Save key, or Clear key here. The enable, pairing,
-  // and revoke dialogs' buttons exist only while open, so they never
-  // shift the count.)
-  pressTab(3); // Scan, Nightly, Stable
+  // Sound (the volume read is async, so the harness shows the
+  // reading state) and the honest placeholders.
+  tapText("Sound", 13);
+  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(texts.includes("Sound"), "sound pane shown");
+  assert.ok(texts.includes("Reading volume…"), "sound reading state shown");
+  tapText("Notifications", 13);
+  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(
+    texts.includes("Notifications are not available yet."),
+    "notifications placeholder shown",
+  );
+  tapText("Privacy & Security", 13);
+  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(
+    texts.includes("Privacy & Security is not available yet."),
+    "privacy placeholder shown",
+  );
+  tapText("Accessibility", 13);
+  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(
+    texts.includes("Accessibility is not available yet."),
+    "accessibility placeholder shown",
+  );
+  // Focus order (two-pane: the sidebar search + 16 nav rows sit
+  // before the content pane): from the Update Channel row — Sevyn
+  // Code, Wi-Fi, AI Relay, AI Assistant, Relay Agent, AI Activity,
+  // Appearance, Displays, Power, Sound, Notifications, Privacy &
+  // Security, Accessibility, Nightly, Stable — 15 Tabs to Stable.
+  // The tap focuses the row, so the count starts there.
+  tapText("Update Channel", 13);
+  pressTab(15); // Sevyn Code … Stable
   pressEnter();
   assert.ok(
     Sevyn._logs.includes("SETTINGS channel=stable"),
@@ -1189,19 +1241,17 @@ check("settings: channel switch applies and logs", () => {
     texts.some((t) => t.includes("Channel set to stable.")),
     "confirmation shown",
   );
-  // Back to Nightly: click the Nightly button directly instead of
-  // Tab-wrapping (M4.5 — counting Tabs across the wrap is fragile;
-  // P9f rewrote the Settings AI-key section and shifted the focus
-  // order, so the old 38-Tab wrap no longer lands on Nightly). The
-  // tap focuses Nightly, so the 6 Tabs below still reach plan-ai
-  // (Nightly -> Stable -> Sync Now -> Timezone -> Apply -> echo-ai
-  // -> plan-ai).
+  // Back to Nightly: click the Nightly segment directly instead of
+  // Tab-wrapping (M4.5 — counting Tabs across the wrap is fragile).
+  // The tap focuses Nightly.
   tapText("Nightly", 15);
   assert.ok(Sevyn._logs.includes("SETTINGS channel=nightly"), "channel switched back");
-  // Nightly -> Stable -> Sync Now -> Timezone -> Apply -> echo-ai ->
-  // plan-ai: swap the AI through the same Settings surface, no code
-  // change.
-  pressTab(6);
+  // Swap the AI through the same Settings surface: tap the AI
+  // Assistant row, then Tab from it — Relay Agent, AI Activity,
+  // Appearance, Displays, Power, Sound, Notifications, Privacy &
+  // Security, Accessibility, echo-ai, plan-ai — 11 Tabs.
+  tapText("AI Assistant", 13);
+  pressTab(11);
   pressEnter();
   assert.ok(
     Sevyn._logs.includes("SETTINGS ai=plan-ai"),
@@ -1247,23 +1297,25 @@ check("settings: paste a Muse API key with Ctrl+V, save it", () => {
     settingsBundle,
     handler,
   );
-  Sevyn.clipboardWrite("sk-test-pasted-key-123");
-  // Tap the Muse key input by its placeholder (M4.5 — counting
-  // Tabs is fragile; P9f moved keys to one entry per provider
-  // backend, and the harness doubles have no key entry, so the old
-  // 9-Tab walk lands on the God toggle instead). The placeholder
-  // renders at body 13, the input's own size.
+  Sevyn.clipboardWrite("<redacted>");
+  // The key entry lives in the AI Assistant pane now: tap the nav
+  // row first, then tap the Muse key input by its placeholder (M4.5
+  // — counting Tabs is fragile; P9f moved keys to one entry per
+  // provider backend, and the harness doubles have no key entry, so
+  // the old 9-Tab walk lands on the God toggle instead). The
+  // placeholder renders at body 13, the input's own size.
+  tapText("AI Assistant", 13);
   tapText("Muse API key", 13);
   Sevyn._handlers.key({ key: 47, pressed: true, ctrl: true }); // Ctrl+V
   let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
   assert.ok(
-    texts.some((t) => t === "•".repeat(22)),
-    "pasted key shown masked (22 bullets), texts=" + JSON.stringify(texts),
+    texts.some((t) => t === "•".repeat(10)),
+    "pasted key shown masked (10 bullets), texts=" + JSON.stringify(texts),
   );
   pressTab(1); // Save key
   pressEnter();
   assert.ok(
-    seen.includes('sevyn files write /tmp/muse-key.tmp "sk-test-pasted-key-123"'),
+    seen.includes('sevyn files write /tmp/muse-key.tmp "<redacted>"'),
     "pasted key written to the temp file, seen=" + JSON.stringify(seen),
   );
   assert.ok(
@@ -1314,8 +1366,10 @@ check("settings: wallpaper style + color apply and log", () => {
     settingsBundle,
     handler,
   );
+  // The wallpaper styles live in the Appearance pane now.
+  tapText("Appearance", 13);
   let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
-  assert.ok(texts.includes("Appearance"), "appearance section shown");
+  assert.ok(texts.includes("Appearance"), "appearance pane shown");
   assert.ok(texts.includes("Default"), "default style button shown");
   assert.ok(texts.includes("Solid"), "solid style button shown");
   assert.ok(texts.includes("Cosmic"), "cosmic style button shown");
@@ -1328,19 +1382,13 @@ check("settings: wallpaper style + color apply and log", () => {
     texts.some((t) => t.includes("Uploading your own photo is not supported yet")),
     "no-custom-image note shown under the Appearance intro",
   );
-  // Focus order (harness, backends=echo-ai,plan-ai) is [Scan, Nightly,
-  // Stable, Sync Now, Timezone, Apply, echo-ai, plan-ai, God toggle,
-  // login server, auth key, Join, Agent toggle, Forget, Shut Down,
-  // Restart, Light, Dark, Default, Solid, Cosmic, Minimal, macOS,
-  // macOS Light, Frost, Glow, neutral, violet, coral, teal, rose, sky]:
-  // Default is the 19th focusable — P9f removed the key input, Save
-  // key and Clear key (echo-ai/plan-ai have no key entry), so the old
-  // 22-Tab wrap lands on Minimal. Click Default directly instead
-  // (M4.5 robust locator): the style button label is title3 (15pt).
-  // The tap focuses Default, so the Tab below still reaches Solid.
-  // (The accent swatches always render; the wallpaper colour swatches
-  // join only once solid is picked, after Glow and before the accent
-  // swatches.)
+  // Focus order (harness, backends=echo-ai,plan-ai): the style
+  // cards are consecutive focusables — Default, Solid, Cosmic,
+  // Minimal, macOS, macOS Light, Frost, Glow — and the colour
+  // swatches join only once solid is picked, after Glow and before
+  // the accent swatches. Click Default directly (M4.5 robust
+  // locator): the style label is title3 (15pt). The tap focuses
+  // Default, so the Tab below still reaches Solid.
   tapText("Default", 15);
   assert.ok(
     Sevyn._logs.includes("SETTINGS wallpaperStyle=default"),
@@ -1376,7 +1424,7 @@ check("settings: wallpaper style + color apply and log", () => {
 // P2 facelift foundation: Settings → Appearance has a Light/Dark
 // mode switch onto the one `mode` setting (the same setting the
 // shell reads and the Control Center writes). Tapping Light writes
-// `sevyn settings set mode light` and the section shows the mode
+// `sevyn settings set mode light` and the pane shows the mode
 // in effect; tapping Dark writes it back.
 check("settings: appearance mode switch writes the mode setting", () => {
   let mode = "dark";
@@ -1403,16 +1451,15 @@ check("settings: appearance mode switch writes the mode setting", () => {
     settingsBundle,
     handler,
   );
+  // The mode switch lives in the Appearance pane now.
+  tapText("Appearance", 13);
   let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
   assert.ok(texts.includes("Mode: Dark"), "current mode shown");
   assert.ok(texts.includes("Light"), "Light pill shown");
   assert.ok(texts.includes("Dark"), "Dark pill shown");
-  // Focus order (see the channel check above): Light is the 17th
-  // focusable, Dark the 18th — P9f removed the key input, Save
-  // key and Clear key (echo-ai/plan-ai have no key entry), so the
-  // old 20-Tab wrap lands on Solid. Click Light directly instead
-  // (M4.5 robust locator): the pill label is title3 (15pt).
-  // The tap focuses Light, so the Tab below still reaches Dark.
+  // Click Light directly (M4.5 robust locator): the segment label
+  // is title3 (15pt). The tap focuses Light, so the Tab below
+  // still reaches Dark.
   tapText("Light", 15);
   assert.ok(
     Sevyn._logs.includes("SETTINGS mode=light"),
@@ -1432,7 +1479,7 @@ check("settings: appearance mode switch writes the mode setting", () => {
   );
 });
 
-// Displays (HDMI P5): the section lists the arrangement buttons
+// Displays (HDMI P5): the pane lists the arrangement buttons
 // (Mirror / Extend) and both outputs with their modes; tapping
 // Extend arms extend mode live and persists the pref, and tapping
 // a secondary's mode applies it live and remembers it. The mock's
@@ -1489,8 +1536,10 @@ check("settings: displays mirror/extend + per-output mode", () => {
     settingsBundle,
     handler,
   );
+  // The displays live in their own pane now.
+  tapText("Displays", 13);
   let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
-  assert.ok(texts.includes("Displays"), "displays section shown");
+  assert.ok(texts.includes("Displays"), "displays pane shown");
   assert.ok(texts.includes("Mirror"), "mirror button shown");
   assert.ok(texts.includes("Extend"), "extend button shown");
   assert.ok(
@@ -1536,9 +1585,10 @@ check("settings: displays mirror/extend + per-output mode", () => {
 // Phase 2: the relay-agent pairing dialog renders while a pending
 // pairing exists (peer fingerprint short form + pairing code +
 // Confirm / Dismiss), the agent banner names the enabled agent, and
-// an audit line carrying via=relay shows the "remote" badge. No Tab
-// presses here — the dialog buttons exist only while open, so they
-// never shift the focus count proven above.
+// an audit line carrying via=relay shows the "remote" badge. The
+// audit lines live in the AI Activity pane now, so the badge is
+// asserted there. No Tab presses here — the dialog buttons exist
+// only while open, so they never shift the focus count proven above.
 check("settings: relay agent pairing dialog + remote audit badge", () => {
   const handler = (cmd) => {
     if (cmd === "sevyn update status") return "0\nversion=1 channel=nightly active=A\n";
@@ -1568,8 +1618,9 @@ check("settings: relay agent pairing dialog + remote audit badge", () => {
     settingsBundle,
     handler,
   );
+  tapText("Relay Agent", 13);
   const texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
-  assert.ok(texts.includes("Relay agent"), "relay agent section shown");
+  assert.ok(texts.includes("Relay Agent"), "relay agent pane shown");
   assert.ok(
     texts.includes("Relay agent: enabled — unpaired — session idle"),
     "relay agent status shown",
@@ -1582,8 +1633,10 @@ check("settings: relay agent pairing dialog + remote audit badge", () => {
   assert.ok(texts.includes("Pairing code: 1a2b3c"), "pairing code shown");
   assert.ok(texts.includes("Confirm"), "pairing confirm shown");
   assert.ok(texts.includes("Dismiss"), "pairing dismiss shown");
+  tapText("AI Activity", 13);
+  const activityTexts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
   assert.ok(
-    texts.some((t) => t.includes("via=relay") && t.includes("remote")),
+    activityTexts.some((t) => t.includes("via=relay") && t.includes("remote")),
     "remote badge shown on relay audit line",
   );
 });

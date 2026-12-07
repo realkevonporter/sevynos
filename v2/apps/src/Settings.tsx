@@ -1,5 +1,51 @@
 // SevynOS v2 M4 — the Settings system app.
 //
+// Redesign (2026-12-07, REPORT.md §5): macOS-style two-pane layout.
+// A 220px sidebar carries the grouped navigation (General, Network &
+// Internet, AI & Automations, Appearance & Display, System &
+// Hardware) with a search field on top; the content pane shows one
+// pane at a time in grouped cards (surface, border, radius 10).
+// Control geometry follows the tokens: radius 6, 32px compact /
+// 36px action heights, the accent as the only active signal (no
+// neutral-inverted active states). Wi-Fi shows 4-bar signal
+// indicators instead of the raw dBm readout. Transient inline
+// messages became one persistent status banner at the top of the
+// content pane, showing the active pane's last status.
+//
+// Every section's CLI/state logic is unchanged from the
+// single-column version — only the render moved into per-pane
+// components + sidebar nav + search. The harness-visible contracts
+// are preserved: `sevyn update channel` still logs
+// `SETTINGS channel=<c>` after every apply, `sevyn ai select`
+// still logs `SETTINGS ai=<id>`, and the pane titles keep the
+// strings the e2e checks assert on ("Channel: nightly", "AI:
+// echo-ai", "Relay: off", "Shut Down", "Restart", "Scan").
+//
+// SIDEBAR GEOMETRY — the e2e harness clicks nav rows by these
+// coordinates (window coords = app coords + 40px title bar):
+// search marginTop 8, height 32; group header height 24 with a
+// 12px gap above it; nav rows 32px, no gaps. Row centres (app
+// coords): About This SevynOS 92, Date & Time 124, Update Channel
+// 156, Sevyn Code 188, Wi-Fi 256, AI Relay 288, AI Assistant 356,
+// Relay Agent 388, AI Activity 420, Appearance 488, Displays 520,
+// Power 588, Sound 620, Notifications 652, Privacy & Security 684,
+// Accessibility 716. If these metrics move, update m4-check.mjs,
+// m4.5-check.mjs, m9-check.mjs and app-e2e-test.js in the same PR.
+//
+// NEW panes and their backing (honest-placeholder policy — a pane
+// shows a real control only where an underlying setting exists):
+// About This SevynOS reads the live machine through `sevyn files
+// cat` (port of v2/shell/src/about.ts: DMI, /proc/cpuinfo,
+// /proc/meminfo, DRM PCI ids, `sevyn files volumes`,
+// /usr/share/sevyn/os-version); unreadable fields read "Unknown",
+// never guessed. Sound drives the real system volume — `sevyn
+// volume set <n>` (statusd, the tray's source of truth) plus
+// SevynAudio.setHardwareVolume (audiod MIXERVOLUME) — read back
+// through SevynAudio.status(). Notifications, Privacy & Security
+// and Accessibility have no underlying setting yet (no Do Not
+// Disturb, per-app permission store, text-scale or high-contrast
+// verb exists), so they are honest placeholders, not fake controls.
+//
 // Changes a real, persisted system value: the update channel
 // (nightly vs stable), written to /data/update-config.json through
 // `sevyn update channel` and read back through `sevyn update
@@ -43,7 +89,15 @@
 import * as React from "react";
 import { View, Text, Pressable, ScrollView, TextInput } from "./host";
 import { runCli, runCliAsync, parseField } from "./cli";
-import { readThemeMode, stateStyle, typeStyle, useTheme } from "./theme";
+import {
+  readThemeMode,
+  resolveAccent,
+  selectionTint,
+  tokens,
+  typeStyle,
+  useTheme,
+} from "./theme";
+import { SevynAudio } from "../../rn/renderer/sevyn-audio";
 
 function readWallpaperStyle(): string {
   const { out } = runCli("sevyn settings get wallpaperStyle");
@@ -432,6 +486,222 @@ function q(s: string): string {
   return '"' + s.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
 }
 
+// About This SevynOS (port of v2/shell/src/about.ts — the same
+// parsers, read through runCli instead of Sevyn.exec). Every field
+// comes from the machine's ACTUAL data, read when the About pane
+// is first picked — never from a hardcoded spec. A field that
+// cannot be read is "Unknown" — never blank, never guessed.
+const ABOUT_UNKNOWN = "Unknown";
+
+type AboutInfo = {
+  deviceName: string;
+  deviceDescription: string | null;
+  processor: string;
+  graphics: string;
+  memory: string;
+  startupDisk: string;
+  serial: string;
+  osVersion: string;
+};
+
+// One `sevyn files cat` read: the file body, or null when the call
+// fails or the file is empty.
+function readExecFile(path: string): string | null {
+  const { code, out } = runCli("sevyn files cat " + path);
+  if (code !== 0) return null;
+  const body = out.trim();
+  return body === "" ? null : body;
+}
+
+// DMI placeholder strings: the firmware's "no value" markers.
+// Any of these (or an empty read) means the field is unknown.
+const DMI_PLACEHOLDERS = new Set([
+  "To be filled by O.E.M.",
+  "Default string",
+  "Not Applicable",
+  "Not Specified",
+  "None",
+  "Unknown",
+  "O.E.M.",
+]);
+
+function parseDmi(text: string | null): string | null {
+  if (text === null) return null;
+  const value = text.trim();
+  if (value === "" || DMI_PLACEHOLDERS.has(value)) return null;
+  return value;
+}
+
+// /proc/cpuinfo: the first "model name" line's value.
+function parseCpuModel(cpuinfo: string | null): string {
+  if (cpuinfo === null) return ABOUT_UNKNOWN;
+  for (const line of cpuinfo.split("\n")) {
+    const m = line.match(/^model name\s*:\s*(.+?)\s*$/);
+    if (m) return m[1];
+  }
+  return ABOUT_UNKNOWN;
+}
+
+// /proc/meminfo: "MemTotal:  16384000 kB" -> "16 GB" (whole GB,
+// the way macOS shows memory — no false precision).
+function parseMemTotal(meminfo: string | null): string {
+  if (meminfo === null) return ABOUT_UNKNOWN;
+  const m = meminfo.match(/^MemTotal:\s*(\d+)\s*kB/m);
+  if (!m) return ABOUT_UNKNOWN;
+  const gb = Math.round(parseInt(m[1], 10) / 1024 / 1024);
+  return gb + " GB";
+}
+
+// PCI vendor ids the OS runs on (from pci.ids, the same table
+// lspci uses — the id is hardware data, the name is its lookup).
+const PCI_VENDORS: { [id: string]: string } = {
+  "0x8086": "Intel",
+  "0x10de": "NVIDIA",
+  "0x1002": "AMD",
+};
+
+// The DRM render device: vendor name + hex device id. A device
+// whose id is not in the table still shows honestly ("Graphics
+// (1234:5678)") — the id is real data, not a guess.
+function parseGraphics(vendor: string | null, device: string | null): string {
+  if (vendor === null) return ABOUT_UNKNOWN;
+  const v = vendor.trim().toLowerCase();
+  const name = PCI_VENDORS[v];
+  const vendorHex = v.replace(/^0x/, "").toUpperCase();
+  if (device === null) {
+    return name !== undefined ? name + " Graphics" : "Graphics (" + vendorHex + ")";
+  }
+  const deviceHex = device.trim().toLowerCase().replace(/^0x/, "").toUpperCase();
+  if (name !== undefined) return name + " Graphics (" + vendorHex + ":" + deviceHex + ")";
+  return "Graphics (" + vendorHex + ":" + deviceHex + ")";
+}
+
+// `sevyn files volumes`: one "mount\tlabel\tremovable\tsize\tavail"
+// line per volume. The startup disk is the row mounted at / — its
+// label when it has one, else the mount point — plus its size.
+function parseStartupDisk(volumes: string | null): string {
+  if (volumes === null) return ABOUT_UNKNOWN;
+  for (const line of volumes.split("\n")) {
+    const fields = line.split("\t");
+    if (fields.length < 5 || fields[0] !== "/") continue;
+    const label = fields[1].trim();
+    const size = parseInt(fields[3], 10);
+    const name = label === "" ? "/" : label;
+    if (!Number.isFinite(size) || size <= 0) return name;
+    return name + " (" + Math.round(size / 1e9) + " GB)";
+  }
+  return ABOUT_UNKNOWN;
+}
+
+// The os-version file's content, trimmed; null when unreadable.
+function parseOsVersion(text: string | null): string {
+  if (text === null) return ABOUT_UNKNOWN;
+  const value = text.trim();
+  return value === "" ? ABOUT_UNKNOWN : value;
+}
+
+// Read every About field from the live machine. Called once,
+// when the About pane is first picked — never on render (each
+// read forks the CLI; eight forks on pane open is cheap, eight
+// per render is not).
+function readAboutInfo(): AboutInfo {
+  const name = parseDmi(readExecFile("/sys/class/dmi/id/product_name"));
+  const version = parseDmi(readExecFile("/sys/class/dmi/id/product_version"));
+  const serial = parseDmi(readExecFile("/sys/class/dmi/id/product_serial"));
+  const volumes = runCli("sevyn files volumes");
+  return {
+    deviceName: name ?? ABOUT_UNKNOWN,
+    deviceDescription: version,
+    processor: parseCpuModel(readExecFile("/proc/cpuinfo")),
+    graphics: parseGraphics(
+      readExecFile("/sys/class/drm/card0/device/vendor"),
+      readExecFile("/sys/class/drm/card0/device/device"),
+    ),
+    memory: parseMemTotal(readExecFile("/proc/meminfo")),
+    startupDisk: parseStartupDisk(
+      volumes.code === 0 && volumes.out.trim() !== "" ? volumes.out : null,
+    ),
+    serial: serial ?? ABOUT_UNKNOWN,
+    osVersion: parseOsVersion(readExecFile("/usr/share/sevyn/os-version")),
+  };
+}
+
+// Wi-Fi signal: the CLI reports dBm (negative); the rows show
+// 4-bar indicators instead. Thresholds are the usual ones:
+// -50 dBm or better is full strength, -80 dBm or worse is one
+// bar, below that is no usable signal.
+function signalBarsFor(signal: number): number {
+  if (signal >= -50) return 4;
+  if (signal >= -60) return 3;
+  if (signal >= -70) return 2;
+  if (signal >= -80) return 1;
+  return 0;
+}
+
+// The sidebar navigation: one pane per row, grouped macOS-style.
+// The label is both the nav row text and the pane title.
+type PaneId =
+  | "about"
+  | "datetime"
+  | "channel"
+  | "code"
+  | "wifi"
+  | "relay"
+  | "ai"
+  | "agent"
+  | "activity"
+  | "appearance"
+  | "displays"
+  | "power"
+  | "sound"
+  | "notifications"
+  | "privacy"
+  | "accessibility";
+
+const NAV_GROUPS: { title: string; items: { id: PaneId; label: string }[] }[] = [
+  {
+    title: "General",
+    items: [
+      { id: "about", label: "About This SevynOS" },
+      { id: "datetime", label: "Date & Time" },
+      { id: "channel", label: "Update Channel" },
+      { id: "code", label: "Sevyn Code" },
+    ],
+  },
+  {
+    title: "Network & Internet",
+    items: [
+      { id: "wifi", label: "Wi-Fi" },
+      { id: "relay", label: "AI Relay" },
+    ],
+  },
+  {
+    title: "AI & Automations",
+    items: [
+      { id: "ai", label: "AI Assistant" },
+      { id: "agent", label: "Relay Agent" },
+      { id: "activity", label: "AI Activity" },
+    ],
+  },
+  {
+    title: "Appearance & Display",
+    items: [
+      { id: "appearance", label: "Appearance" },
+      { id: "displays", label: "Displays" },
+    ],
+  },
+  {
+    title: "System & Hardware",
+    items: [
+      { id: "power", label: "Power" },
+      { id: "sound", label: "Sound" },
+      { id: "notifications", label: "Notifications" },
+      { id: "privacy", label: "Privacy & Security" },
+      { id: "accessibility", label: "Accessibility" },
+    ],
+  },
+];
+
 export function Settings(): React.ReactElement {
   // Lazy initializers: the reads run once, synchronously, on mount
   // (this renderer is sync; there is no effect flush to wait for).
@@ -509,7 +779,8 @@ export function Settings(): React.ReactElement {
   // P2 facelift: the palette for this app's bodies, rows and buttons
   // (read once on mount; a mode change applies on the next launch).
   // themeMode above stays the Appearance switch's own state.
-  const { mode, colors } = useTheme();
+  const { mode, colors, accent: themeAccent, accentFill } = useTheme();
+  const resolvedAccent = resolveAccent(themeAccent, mode);
   // Displays (HDMI P5): the live status from the compositor plus
   // the remembered prefs. The status is read once on mount; every
   // apply re-reads it, so the section always shows the mode in
@@ -529,6 +800,31 @@ export function Settings(): React.ReactElement {
     Record<string, string>
   >(() => readDisplayOutputsPref());
   const [displayMessage, setDisplayMessage] = React.useState<string>("");
+
+  // Redesign: the two-pane navigation. Wi-Fi is the default pane
+  // (it comes first, and the mockup shows it selected). About is
+  // read lazily on first pick (see selectPane), never on mount.
+  const [pane, setPane] = React.useState<PaneId>("wifi");
+  const [navSearch, setNavSearch] = React.useState<string>("");
+  const [about, setAbout] = React.useState<AboutInfo | null>(null);
+  // Sound: the hardware Master level, read back from audiod on
+  // mount (null until the read lands, so the pane never shows a
+  // level it did not read). Mute remembers the pre-mute level for
+  // the session; the level itself persists in audiod/statusd.
+  const [volumeError, setVolumeError] = React.useState<boolean>(false);
+  const [volume, setVolume] = React.useState<number | null>(() => {
+    try {
+      void SevynAudio.status()
+        .then((s) => setVolume(s.mixerVolume))
+        .catch(() => setVolumeError(true));
+    } catch {
+      setVolumeError(true);
+    }
+    return null;
+  });
+  const [muted, setMuted] = React.useState<boolean>(false);
+  const [preMuteVolume, setPreMuteVolume] = React.useState<number>(100);
+  const [soundMessage, setSoundMessage] = React.useState<string>("");
 
   function setChannelTo(next: string): void {
     const { code } = runCli("sevyn update channel " + next);
@@ -1055,6 +1351,524 @@ export function Settings(): React.ReactElement {
     Sevyn.log("SETTINGS timezone=" + tz);
   }
 
+  // Sound: the system volume is TWO writes on commit (the
+  // Control Center's rule — the two halves are separate daemons
+  // and neither updates the other): `sevyn volume set <n>` for
+  // statusd (the source of truth the tray reads) and
+  // SevynAudio.setHardwareVolume (audiod's MIXERVOLUME, the
+  // hardware Master level — the one system volume, so the level
+  // scales Music AND Chromium). Never setVolume (audiod's software
+  // level, Music only) — driving both would double-attenuate.
+  function setVolumeTo(next: number): void {
+    const n = Math.max(0, Math.min(100, Math.round(next)));
+    const { code } = runCli("sevyn volume set " + n);
+    if (code !== 0) {
+      setSoundMessage("Could not set the volume.");
+      return;
+    }
+    void SevynAudio.setHardwareVolume(n).catch(() => {
+      setSoundMessage("Volume saved, but the audio service did not apply it.");
+    });
+    setVolume(n);
+    setMuted(n === 0);
+    setSoundMessage("");
+    Sevyn.log("SETTINGS volume=" + n);
+  }
+
+  // Mute sets the Master to 0 and remembers the level, so
+  // unmuting restores it. The mute state itself is session-only;
+  // the level persists in audiod/statusd.
+  function toggleMute(): void {
+    if (muted) {
+      setVolumeTo(preMuteVolume);
+    } else {
+      setPreMuteVolume(volume ?? 100);
+      setVolumeTo(0);
+    }
+  }
+
+  // Pane navigation. The search clears on select so the full nav
+  // returns; About reads its fields on first pick (eight CLI
+  // forks — cheap once, not per render).
+  function selectPane(next: PaneId): void {
+    setPane(next);
+    setNavSearch("");
+    if (next === "about" && about === null) {
+      setAbout(readAboutInfo());
+    }
+  }
+
+  // The persistent status banner: the active pane's last status,
+  // replacing the old transient inline messages (which shifted
+  // layout and vanished). `message` is shared by the channel
+  // switch, the AI select and god mode, so the AI pane shows it
+  // too; the Appearance pane reports mode, then wallpaper, then
+  // accent, first non-empty wins.
+  function paneMessage(): string {
+    switch (pane) {
+      case "wifi":
+        return wifiMessage;
+      case "channel":
+        return message;
+      case "datetime":
+        return timeMessage;
+      case "ai": {
+        if (message !== "") return message;
+        for (const id of Object.keys(providerKeyMessage)) {
+          if (providerKeyMessage[id] !== "") return providerKeyMessage[id];
+        }
+        return "";
+      }
+      case "relay":
+        return relayMessage;
+      case "agent":
+        return agentMessage;
+      case "appearance":
+        if (modeMessage !== "") return modeMessage;
+        if (wallpaperMessage !== "") return wallpaperMessage;
+        return accentMessage;
+      case "displays":
+        return displayMessage;
+      case "power":
+        return powerMessage;
+      case "sound":
+        return soundMessage;
+      default:
+        return "";
+    }
+  }
+
+  // ---- Redesign render helpers (token geometry) ----
+  //
+  // Cards: the host painter draws filled rects, not border strokes
+  // (sevyn-renderer emits `rect` ops with colour + radius only), so
+  // a visible 1px edge is the ControlCenter/dock edge-ring pattern:
+  // the outer View is the edge colour with padding 1, the inner
+  // View the surface fill. `borderWidth`/`borderColor` styles are
+  // layout-only here and are never used for a painted edge.
+  function card(content: React.ReactElement): React.ReactElement {
+    return (
+      <View
+        style={{
+          backgroundColor: colors.border,
+          borderRadius: 10,
+          padding: 1,
+          marginTop: 12,
+        }}
+      >
+        <View
+          style={{
+            backgroundColor: colors.surface,
+            borderRadius: 9,
+            padding: 15,
+          }}
+        >
+          {content}
+        </View>
+      </View>
+    );
+  }
+
+  function dialogCard(content: React.ReactElement): React.ReactElement {
+    return (
+      <View
+        style={{
+          backgroundColor: colors.border,
+          borderRadius: 12,
+          padding: 1,
+          marginTop: 12,
+        }}
+      >
+        <View
+          style={{
+            backgroundColor: colors.surface,
+            borderRadius: 11,
+            padding: 15,
+          }}
+        >
+          {content}
+        </View>
+      </View>
+    );
+  }
+
+  function paneTitle(title: string, subhead?: string): React.ReactElement {
+    return (
+      <View>
+        <Text
+          style={{
+            ...typeStyle("title1"),
+            fontWeight: "bold",
+            color: colors.textPrimary,
+          }}
+        >
+          {title}
+        </Text>
+        {subhead ? (
+          <Text
+            style={{ ...typeStyle("body"), color: colors.textSecondary, marginTop: 4 }}
+          >
+            {subhead}
+          </Text>
+        ) : null}
+      </View>
+    );
+  }
+
+  // The persistent status banner: the active pane's last status
+  // (see paneMessage). A surface card with an edge ring, above the
+  // pane content — never an inline text that shifts layout.
+  function statusBanner(): React.ReactElement | null {
+    const text = paneMessage();
+    if (text === "") return null;
+    return (
+      <View
+        style={{
+          backgroundColor: colors.border,
+          borderRadius: 6,
+          padding: 1,
+          marginBottom: 12,
+        }}
+      >
+        <View
+          style={{
+            backgroundColor: colors.surface,
+            borderRadius: 5,
+            padding: 11,
+          }}
+        >
+          <Text style={{ ...typeStyle("body"), color: colors.textPrimary }}>{text}</Text>
+        </View>
+      </View>
+    );
+  }
+
+  // The standard 44x24 toggle (radius 12, 20px knob): a Pressable
+  // track, since the host has no Switch component. On = accent
+  // track, knob right; off = hover track, knob left.
+  function toggleSwitch(on: boolean, onPress: () => void): React.ReactElement {
+    return (
+      <Pressable
+        onPress={onPress}
+        style={{
+          width: 44,
+          height: 24,
+          borderRadius: 12,
+          backgroundColor: on ? accentFill : colors.hover,
+          justifyContent: "center",
+        }}
+      >
+        <View
+          style={{
+            width: 20,
+            height: 20,
+            borderRadius: 10,
+            backgroundColor: "#ffffff",
+            marginLeft: on ? 22 : 2,
+          }}
+        />
+      </Pressable>
+    );
+  }
+
+  // One dialog button (36px high, min width 96, gap 12 between
+  // buttons — the caller puts a 12px spacer View between them).
+  // Apple order: Cancel leading, Confirm trailing; the caller
+  // renders them in that order.
+  function dialogButton(
+    label: string,
+    primary: boolean,
+    fill: string,
+    onPress: () => void,
+  ): React.ReactElement {
+    return (
+      <Pressable
+        onPress={onPress}
+        style={{
+          minWidth: 96,
+          height: 36,
+          borderRadius: 6,
+          backgroundColor: primary ? fill : colors.hover,
+          justifyContent: "center",
+          alignItems: "center",
+          paddingLeft: 12,
+          paddingRight: 12,
+        }}
+      >
+        <Text
+          style={{
+            ...typeStyle("body"),
+            fontWeight: "bold",
+            color: primary ? "#ffffff" : colors.textPrimary,
+            textAlign: "center",
+          }}
+        >
+          {label}
+        </Text>
+      </Pressable>
+    );
+  }
+
+  // A primary action button (36px high, radius 6, accent fill) and
+  // a secondary button (36px high, radius 6, hover fill). Disabled
+  // is opacity 0.4 (redesign §4) — never a fill swap.
+  function primaryButton(
+    label: string,
+    onPress: () => void,
+    disabled?: boolean,
+  ): React.ReactElement {
+    return (
+      <Pressable
+        onPress={onPress}
+        style={{
+          width: 120,
+          height: 36,
+          borderRadius: 6,
+          backgroundColor: accentFill,
+          opacity: disabled ? 0.4 : 1,
+          justifyContent: "center",
+          alignItems: "center",
+          marginRight: 12,
+        }}
+      >
+        <Text
+          style={{
+            ...typeStyle("body"),
+            fontWeight: "bold",
+            color: resolvedAccent.onFill,
+            textAlign: "center",
+          }}
+        >
+          {label}
+        </Text>
+      </Pressable>
+    );
+  }
+
+  function secondaryButton(
+    label: string,
+    onPress: () => void,
+    last?: boolean,
+  ): React.ReactElement {
+    return (
+      <Pressable
+        onPress={onPress}
+        style={{
+          width: 120,
+          height: 36,
+          borderRadius: 6,
+          backgroundColor: colors.hover,
+          justifyContent: "center",
+          alignItems: "center",
+          marginRight: last ? 0 : 12,
+        }}
+      >
+        <Text
+          style={{ ...typeStyle("body"), color: colors.textPrimary, textAlign: "center" }}
+        >
+          {label}
+        </Text>
+      </Pressable>
+    );
+  }
+
+  // A segmented control (32px high, radius 6): the container is
+  // the hover fill and the active segment is the accent pill
+  // (28px high, radius 4). The width is explicit (120px per
+  // segment + 4px padding) so the m4 colour finder reads the
+  // inactive half as one run — see the header comment.
+  function segmentedControl(
+    options: { label: string; value: string }[],
+    current: string,
+    onSelect: (value: string) => void,
+  ): React.ReactElement {
+    return (
+      <View
+        style={{
+          flexDirection: "row",
+          width: options.length * 120 + 4,
+          backgroundColor: colors.hover,
+          borderRadius: 6,
+          padding: 2,
+        }}
+      >
+        {options.map((o) => {
+          const active = current === o.value;
+          return (
+            <Pressable
+              key={o.value}
+              onPress={() => onSelect(o.value)}
+              style={{
+                width: 120,
+                height: 28,
+                borderRadius: 4,
+                backgroundColor: active ? accentFill : "transparent",
+                justifyContent: "center",
+                alignItems: "center",
+              }}
+            >
+              <Text
+                style={{
+                  ...typeStyle("title3"),
+                  fontWeight: active ? "bold" : "normal",
+                  color: active ? resolvedAccent.onFill : colors.textPrimary,
+                  textAlign: "center",
+                }}
+              >
+                {o.label}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </View>
+    );
+  }
+
+  // A discrete option pill (32px high, radius 6, min width 120):
+  // the AI backends and the per-output display modes. Active is
+  // the accent fill; inactive is the hover fill — the m4.5 finder
+  // reads the inactive pills as #374151 runs.
+  function optionPill(
+    label: string,
+    active: boolean,
+    onPress: () => void,
+  ): React.ReactElement {
+    return (
+      <Pressable
+        onPress={onPress}
+        style={{
+          minWidth: 120,
+          height: 32,
+          borderRadius: 6,
+          backgroundColor: active ? accentFill : colors.hover,
+          justifyContent: "center",
+          alignItems: "center",
+          marginRight: 12,
+          paddingLeft: 12,
+          paddingRight: 12,
+        }}
+      >
+        <Text
+          style={{
+            ...typeStyle("title3"),
+            fontWeight: active ? "bold" : "normal",
+            color: active ? resolvedAccent.onFill : colors.textPrimary,
+            textAlign: "center",
+          }}
+        >
+          {label}
+        </Text>
+      </Pressable>
+    );
+  }
+
+  // The 4-bar Wi-Fi signal indicator (replaces the raw dBm
+  // readout): four bars of increasing height, accent for the bars
+  // in range, border colour for the rest.
+  function signalBars(bars: number): React.ReactElement {
+    const heights = [5, 8, 11, 14];
+    return (
+      <View style={{ flexDirection: "row", alignItems: "flex-end", height: 14 }}>
+        {heights.map((h, i) => (
+          <View
+            key={i}
+            style={{
+              width: 4,
+              height: h,
+              borderRadius: 1,
+              marginLeft: i === 0 ? 0 : 2,
+              backgroundColor: i < bars ? accentFill : colors.border,
+            }}
+          />
+        ))}
+      </View>
+    );
+  }
+
+  // One sidebar nav row (32px, radius 6): active is the accent
+  // tint at 15% with accent text, inactive is plain primary text.
+  function navRow(id: PaneId, label: string): React.ReactElement {
+    const active = pane === id;
+    return (
+      <Pressable
+        key={id}
+        onPress={() => selectPane(id)}
+        style={{
+          height: 32,
+          borderRadius: 6,
+          marginLeft: 8,
+          marginRight: 8,
+          paddingLeft: 12,
+          paddingRight: 12,
+          justifyContent: "center",
+          backgroundColor: active
+            ? selectionTint(themeAccent, mode, 0.15)
+            : "transparent",
+        }}
+      >
+        <Text
+          style={{
+            ...typeStyle("body"),
+            color: active ? resolvedAccent.text : colors.textPrimary,
+          }}
+        >
+          {label}
+        </Text>
+      </Pressable>
+    );
+  }
+
+  function aboutRow(label: string, value: string, first: boolean): React.ReactElement {
+    return (
+      <View style={{ flexDirection: "row", marginTop: first ? 0 : 8 }}>
+        <Text style={{ ...typeStyle("body"), color: colors.textSecondary, width: 120 }}>
+          {label}
+        </Text>
+        <Text style={{ ...typeStyle("body"), color: colors.textPrimary, flex: 1 }}>
+          {value}
+        </Text>
+      </View>
+    );
+  }
+
+  // An honest placeholder pane: a heading that says the setting is
+  // not available yet, and why — never a control with nothing
+  // behind it.
+  function placeholderPane(
+    title: string,
+    heading: string,
+    body: string,
+  ): React.ReactElement {
+    return (
+      <View>
+        {paneTitle(title)}
+        {card(
+          <>
+            <Text
+              style={{
+                ...typeStyle("body"),
+                fontWeight: "bold",
+                color: colors.textPrimary,
+              }}
+            >
+              {heading}
+            </Text>
+            <Text
+              style={{ ...typeStyle("body"), color: colors.textSecondary, marginTop: 4 }}
+            >
+              {body}
+            </Text>
+          </>,
+        )}
+      </View>
+    );
+  }
+
+  // Wi-Fi network row (44px, radius 6): SSID + Connected/Known
+  // suffix, 4-bar signal indicator, Secured/Open badge. The tap
+  // logic is unchanged — a saved secured network tries its stored
+  // password first and prompts only if that fails; an unsaved
+  // secured network prompts; an open network connects directly.
   function networkRow(n: WifiNetwork): React.ReactElement {
     const isConnected = wifi.available && wifi.ssid === n.ssid;
     return (
@@ -1085,11 +1899,10 @@ export function Settings(): React.ReactElement {
           flexDirection: "row",
           alignItems: "center",
           backgroundColor: colors.elevated,
-          borderRadius: 8,
+          borderRadius: 6,
+          height: 44,
           paddingLeft: 12,
           paddingRight: 12,
-          paddingTop: 10,
-          paddingBottom: 10,
           marginTop: 8,
         }}
       >
@@ -1097,18 +1910,21 @@ export function Settings(): React.ReactElement {
           {n.ssid}
           {isConnected ? " · Connected" : n.saved ? " · Known" : ""}
         </Text>
+        {signalBars(signalBarsFor(n.signal))}
         <Text
-          style={{ ...typeStyle("body"), color: colors.textSecondary, marginRight: 8 }}
+          style={{ ...typeStyle("body"), color: colors.textSecondary, marginLeft: 8 }}
         >
-          {n.signal} dBm
-        </Text>
-        <Text style={{ ...typeStyle("body"), color: colors.textSecondary }}>
           {n.secured ? "Secured" : "Open"}
         </Text>
       </Pressable>
     );
   }
 
+  // Inline password expansion below the selected network: 32px
+  // input, 32px Connect (accent; disabled at opacity 0.4 until a
+  // password is typed — an empty password used to reach the CLI as
+  // a password-less connect, which saved an OPEN entry for the
+  // secured SSID and trapped every later attempt).
   function passwordPrompt(ssid: string): React.ReactElement {
     return (
       <View style={{ marginTop: 12 }}>
@@ -1121,9 +1937,9 @@ export function Settings(): React.ReactElement {
           placeholder="Password"
           secureTextEntry={true}
           style={{
-            height: 36,
+            height: 32,
             backgroundColor: colors.elevated,
-            borderRadius: 8,
+            borderRadius: 6,
             paddingLeft: 12,
             paddingRight: 12,
             marginTop: 8,
@@ -1135,21 +1951,16 @@ export function Settings(): React.ReactElement {
           The password is saved on this device, so the network reconnects without asking
           again.
         </Text>
-        {/* The Connect button stays disabled until a password is
-            typed: an empty password used to reach the CLI as a
-            password-less connect, which saved an OPEN entry for the
-            secured SSID and trapped every later attempt. */}
         <Pressable
           onPress={() => {
             if (password.length > 0) void connectWifi(ssid, password);
           }}
           style={{
             width: 120,
-            height: 36,
-            borderRadius: 8,
-            backgroundColor:
-              password.length === 0 || connecting ? colors.textMuted : colors.textPrimary,
-            ...(password.length === 0 || connecting ? stateStyle(mode, "disabled") : {}),
+            height: 32,
+            borderRadius: 6,
+            backgroundColor: accentFill,
+            opacity: password.length === 0 || connecting ? 0.4 : 1,
             justifyContent: "center",
             alignItems: "center",
             marginTop: 12,
@@ -1159,7 +1970,7 @@ export function Settings(): React.ReactElement {
             style={{
               ...typeStyle("body"),
               fontWeight: "bold",
-              color: colors.appBody,
+              color: resolvedAccent.onFill,
               textAlign: "center",
             }}
           >
@@ -1170,93 +1981,53 @@ export function Settings(): React.ReactElement {
     );
   }
 
-  function aiButton(label: string, value: string): React.ReactElement {
-    const active = ai.selected === value;
-    return (
-      <Pressable
-        onPress={() => selectAi(value)}
-        style={{
-          width: 120,
-          height: 36,
-          borderRadius: 8,
-          backgroundColor: active ? colors.textPrimary : colors.hover,
-          justifyContent: "center",
-          alignItems: "center",
-          marginRight: 12,
-        }}
-      >
-        <Text
-          style={{
-            ...typeStyle("title3"),
-            fontWeight: active ? "bold" : "normal",
-            color: active ? colors.appBody : colors.textPrimary,
-            textAlign: "center",
-          }}
-        >
-          {label}
-        </Text>
-      </Pressable>
-    );
-  }
-
-  function channelButton(label: string, value: string): React.ReactElement {
-    const active = channel === value;
-    return (
-      <Pressable
-        onPress={() => setChannelTo(value)}
-        style={{
-          width: 120,
-          height: 36,
-          borderRadius: 8,
-          backgroundColor: active ? colors.textPrimary : colors.hover,
-          justifyContent: "center",
-          alignItems: "center",
-          marginRight: 12,
-        }}
-      >
-        <Text
-          style={{
-            ...typeStyle("title3"),
-            fontWeight: active ? "bold" : "normal",
-            color: active ? colors.appBody : colors.textPrimary,
-            textAlign: "center",
-          }}
-        >
-          {label}
-        </Text>
-      </Pressable>
-    );
-  }
-
-  function wallpaperStyleButton(label: string, value: string): React.ReactElement {
+  // A wallpaper style thumbnail (80x60, radius 8): the style name
+  // is the label — the styles have no preview pixels to show, so
+  // the card is honest about what it is. Active shows its name
+  // bold with an accent check below it.
+  function wallpaperStyleCard(label: string, value: string): React.ReactElement {
     const active = wallpaperStyle === value;
     return (
       <Pressable
+        key={value}
         onPress={() => setWallpaperStyleTo(value)}
         style={{
-          width: 120,
-          height: 36,
+          width: 80,
+          height: 60,
           borderRadius: 8,
-          backgroundColor: active ? colors.textPrimary : colors.hover,
+          backgroundColor: colors.elevated,
           justifyContent: "center",
           alignItems: "center",
-          marginRight: 12,
+          marginRight: 8,
+          marginTop: 8,
         }}
       >
         <Text
           style={{
             ...typeStyle("title3"),
             fontWeight: active ? "bold" : "normal",
-            color: active ? colors.appBody : colors.textPrimary,
+            color: colors.textPrimary,
             textAlign: "center",
           }}
         >
           {label}
         </Text>
+        <Text
+          style={{
+            ...typeStyle("body"),
+            fontWeight: "bold",
+            color: active ? resolvedAccent.text : colors.elevated,
+            textAlign: "center",
+          }}
+        >
+          {active ? "✓" : " "}
+        </Text>
       </Pressable>
     );
   }
 
+  // A solid-colour swatch (36x36, radius 6) with a white check
+  // when active.
   function wallpaperColorSwatch(name: string, value: string): React.ReactElement {
     const active = wallpaperColor === value;
     return (
@@ -1264,9 +2035,9 @@ export function Settings(): React.ReactElement {
         key={value}
         onPress={() => setWallpaperColorTo(value)}
         style={{
-          width: 44,
-          height: 44,
-          borderRadius: 8,
+          width: 36,
+          height: 36,
+          borderRadius: 6,
           backgroundColor: value,
           justifyContent: "center",
           alignItems: "center",
@@ -1290,6 +2061,8 @@ export function Settings(): React.ReactElement {
     );
   }
 
+  // An accent swatch (36x36, radius 6): the fill is the accent
+  // colour, with a white check when active.
   function accentSwatch(name: string, value: string, fill: string): React.ReactElement {
     const active = accent === value;
     return (
@@ -1297,9 +2070,9 @@ export function Settings(): React.ReactElement {
         key={value}
         onPress={() => setAccentTo(value)}
         style={{
-          width: 44,
-          height: 44,
-          borderRadius: 8,
+          width: 36,
+          height: 36,
+          borderRadius: 6,
           backgroundColor: fill,
           justifyContent: "center",
           alignItems: "center",
@@ -1323,401 +2096,298 @@ export function Settings(): React.ReactElement {
     );
   }
 
-  // Displays (HDMI P5): the arrangement buttons (Mirror / Extend)
-  // and the side buttons (Left / Right) use the same dark-active
-  // pill as the wallpaper styles. The per-output mode picker is a
-  // row of "WxH" pills per reported mode; the active one is the
-  // mode in effect, and the display's preferred (native) mode is
-  // marked. The primary output is read-only — its mode is fixed
-  // at startup — and its scale is shown read-only (live per-output
-  // scale is C2/C3 work).
-  function displayPill(
-    label: string,
-    active: boolean,
-    onPress: () => void,
-  ): React.ReactElement {
-    return (
-      <Pressable
-        onPress={onPress}
-        style={{
-          minWidth: 120,
-          height: 36,
-          borderRadius: 8,
-          backgroundColor: active ? colors.textPrimary : colors.hover,
-          justifyContent: "center",
-          alignItems: "center",
-          marginRight: 12,
-          marginTop: 8,
-          paddingLeft: 12,
-          paddingRight: 12,
-        }}
-      >
-        <Text
-          style={{
-            ...typeStyle("title3"),
-            fontWeight: active ? "bold" : "normal",
-            color: active ? colors.appBody : colors.textPrimary,
-            textAlign: "center",
-          }}
-        >
-          {label}
-        </Text>
-      </Pressable>
-    );
-  }
-
+  // Displays (HDMI P5): one card per output — the name, the mode
+  // in effect, and the mode pills. The primary output is
+  // read-only — its mode is fixed at startup — and its scale is
+  // shown read-only (live per-output scale is C2/C3 work).
   function displayOutputSection(output: DisplayOutputInfo): React.ReactElement {
     const current = output.mode_w + "x" + output.mode_h;
     const remembered = displayOutputsPref[output.name];
     return (
-      <View key={output.name} style={{ marginTop: 16 }}>
-        <Text
-          style={{ ...typeStyle("body"), fontWeight: "bold", color: colors.textPrimary }}
+      <View
+        key={output.name}
+        style={{
+          backgroundColor: colors.border,
+          borderRadius: 10,
+          padding: 1,
+          marginTop: 12,
+        }}
+      >
+        <View
+          style={{
+            backgroundColor: colors.surface,
+            borderRadius: 9,
+            padding: 15,
+          }}
         >
-          {output.name}
-          {output.primary ? " — built-in display" : ""}
-        </Text>
-        <Text style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 4 }}>
-          {current} @ {output.refresh} Hz · scale {output.scale}
-          {output.primary ? " · mode is fixed" : ""}
-          {!output.primary && remembered && remembered !== current
-            ? " · remembered " + remembered + " (applies on extend)"
-            : ""}
-        </Text>
-        {!output.primary && output.modes.length > 0 ? (
-          <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
-            {output.modes.map((m) => {
-              const label = m.w + "x" + m.h + (m.preferred ? " ★" : "");
-              const active = m.w === output.mode_w && m.h === output.mode_h;
-              return (
-                <View key={m.w + "x" + m.h + "@" + m.refresh}>
-                  {displayPill(label, active, () =>
-                    setDisplayOutputTo(output.name, m.w, m.h),
-                  )}
-                </View>
-              );
-            })}
-          </View>
-        ) : null}
-        {!output.primary && output.modes.length === 0 ? (
           <Text
-            style={{ ...typeStyle("body"), color: colors.textSecondary, marginTop: 4 }}
+            style={{
+              ...typeStyle("body"),
+              fontWeight: "bold",
+              color: colors.textPrimary,
+            }}
           >
-            No modes reported for this display.
+            {output.name}
+            {output.primary ? " — built-in display" : ""}
           </Text>
-        ) : null}
+          <Text style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 4 }}>
+            {current} @ {output.refresh} Hz · scale {output.scale}
+            {output.primary ? " · mode is fixed" : ""}
+            {!output.primary && remembered && remembered !== current
+              ? " · remembered " + remembered + " (applies on extend)"
+              : ""}
+          </Text>
+          {!output.primary && output.modes.length > 0 ? (
+            <View style={{ flexDirection: "row", flexWrap: "wrap", marginTop: 8 }}>
+              {output.modes.map((m) => {
+                const label = m.w + "x" + m.h + (m.preferred ? " ★" : "");
+                const active = m.w === output.mode_w && m.h === output.mode_h;
+                return (
+                  <View key={m.w + "x" + m.h + "@" + m.refresh}>
+                    {optionPill(label, active, () =>
+                      setDisplayOutputTo(output.name, m.w, m.h),
+                    )}
+                  </View>
+                );
+              })}
+            </View>
+          ) : null}
+          {!output.primary && output.modes.length === 0 ? (
+            <Text
+              style={{ ...typeStyle("body"), color: colors.textSecondary, marginTop: 4 }}
+            >
+              No modes reported for this display.
+            </Text>
+          ) : null}
+        </View>
       </View>
     );
   }
 
+  // ---- Panes ----
   const connectedSsid =
     wifi.available && wifi.ssid && wifi.ssid !== "none" ? wifi.ssid : "";
 
-  return (
-    <View
-      style={{
-        flex: 1,
-        flexDirection: "column",
-        backgroundColor: colors.appBody,
-      }}
-    >
-      <ScrollView style={{ flex: 1 }}>
-        <View
-          style={{ paddingLeft: 16, paddingRight: 16, paddingTop: 16, paddingBottom: 24 }}
-        >
-          <Text
-            style={{
-              ...typeStyle("title2"),
-              fontWeight: "bold",
-              color: colors.textPrimary,
-            }}
-          >
-            Wi-Fi
-          </Text>
-          <Text style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 8 }}>
-            {wifiStatusLine()}
-          </Text>
-          <View style={{ flexDirection: "row", marginTop: 12 }}>
-            <Pressable
-              onPress={() => void scanWifi()}
-              style={{
-                width: 120,
-                height: 36,
-                borderRadius: 8,
-                backgroundColor: scanning ? colors.textMuted : colors.textPrimary,
-                ...(scanning ? stateStyle(mode, "disabled") : {}),
-                justifyContent: "center",
-                alignItems: "center",
-                marginRight: 12,
-              }}
-            >
+  function renderAboutPane(): React.ReactElement {
+    return (
+      <View>
+        {paneTitle("About This SevynOS", about?.deviceDescription ?? undefined)}
+        {card(
+          <>
+            {aboutRow("Device", about?.deviceName ?? ABOUT_UNKNOWN, true)}
+            {aboutRow("OS version", about?.osVersion ?? ABOUT_UNKNOWN, false)}
+            {aboutRow("Processor", about?.processor ?? ABOUT_UNKNOWN, false)}
+            {aboutRow("Graphics", about?.graphics ?? ABOUT_UNKNOWN, false)}
+            {aboutRow("Memory", about?.memory ?? ABOUT_UNKNOWN, false)}
+            {aboutRow("Startup disk", about?.startupDisk ?? ABOUT_UNKNOWN, false)}
+            {aboutRow("Serial", about?.serial ?? ABOUT_UNKNOWN, false)}
+          </>,
+        )}
+      </View>
+    );
+  }
+
+  function renderWifiPane(): React.ReactElement {
+    return (
+      <View>
+        {paneTitle("Wi-Fi", wifiStatusLine())}
+        {card(
+          <>
+            <View style={{ flexDirection: "row" }}>
+              {primaryButton(
+                scanning ? "Scanning…" : "Scan",
+                () => void scanWifi(),
+                scanning,
+              )}
+              {connectedSsid
+                ? secondaryButton("Disconnect", () => void disconnectWifi())
+                : null}
+              {connectedSsid
+                ? secondaryButton("Forget", () => void forgetWifi(connectedSsid), true)
+                : null}
+            </View>
+            {networks.map((n) => (
+              <React.Fragment key={n.ssid}>
+                {networkRow(n)}
+                {n.ssid === selected ? passwordPrompt(n.ssid) : null}
+              </React.Fragment>
+            ))}
+            {networks.length === 0 && wifiMessage === "" ? (
               <Text
                 style={{
                   ...typeStyle("body"),
-                  fontWeight: "bold",
-                  color: colors.appBody,
-                  textAlign: "center",
+                  color: colors.textSecondary,
+                  marginTop: 12,
                 }}
               >
-                {scanning ? "Scanning…" : "Scan"}
+                No saved networks. Scan above to connect to nearby wireless networks.
               </Text>
-            </Pressable>
-            {connectedSsid ? (
-              <Pressable
-                onPress={() => void disconnectWifi()}
-                style={{
-                  width: 120,
-                  height: 36,
-                  borderRadius: 8,
-                  backgroundColor: colors.hover,
-                  justifyContent: "center",
-                  alignItems: "center",
-                  marginRight: 12,
-                }}
-              >
-                <Text
-                  style={{
-                    ...typeStyle("body"),
-                    color: colors.textPrimary,
-                    textAlign: "center",
-                  }}
-                >
-                  Disconnect
-                </Text>
-              </Pressable>
             ) : null}
-            {connectedSsid ? (
-              <Pressable
-                onPress={() => void forgetWifi(connectedSsid)}
-                style={{
-                  width: 120,
-                  height: 36,
-                  borderRadius: 8,
-                  backgroundColor: colors.hover,
-                  justifyContent: "center",
-                  alignItems: "center",
-                }}
-              >
-                <Text
-                  style={{
-                    ...typeStyle("body"),
-                    color: colors.textPrimary,
-                    textAlign: "center",
-                  }}
-                >
-                  Forget
-                </Text>
-              </Pressable>
+          </>,
+        )}
+      </View>
+    );
+  }
+
+  function renderChannelPane(): React.ReactElement {
+    return (
+      <View>
+        {paneTitle("Update Channel", "Choose which release track SevynOS follows.")}
+        {card(
+          <>
+            <Text style={{ ...typeStyle("body"), color: colors.textPrimary }}>
+              Channel: {channel}
+            </Text>
+            <View style={{ flexDirection: "row", marginTop: 12 }}>
+              {segmentedControl(
+                [
+                  { label: "Nightly", value: "nightly" },
+                  { label: "Stable", value: "stable" },
+                ],
+                channel,
+                (v) => setChannelTo(v),
+              )}
+            </View>
+          </>,
+        )}
+      </View>
+    );
+  }
+
+  function renderDateTimePane(): React.ReactElement {
+    return (
+      <View>
+        {paneTitle("Date & Time", timeStatusLine())}
+        {card(
+          <>
+            {timeState.available ? (
+              <Text style={{ ...typeStyle("body"), color: colors.textPrimary }}>
+                {timeSyncLine()}
+              </Text>
             ) : null}
-          </View>
-          {networks.map((n) => (
-            <React.Fragment key={n.ssid}>
-              {networkRow(n)}
-              {n.ssid === selected ? passwordPrompt(n.ssid) : null}
-            </React.Fragment>
-          ))}
-          {wifiMessage ? (
-            <Text
-              style={{ ...typeStyle("body"), color: colors.textSecondary, marginTop: 8 }}
-            >
-              {wifiMessage}
-            </Text>
-          ) : null}
-          <Text
-            style={{
-              ...typeStyle("title2"),
-              fontWeight: "bold",
-              color: colors.textPrimary,
-              marginTop: 24,
-            }}
-          >
-            Update channel
-          </Text>
-          <Text style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 8 }}>
-            Channel: {channel}
-          </Text>
-          <View style={{ flexDirection: "row", marginTop: 12 }}>
-            {channelButton("Nightly", "nightly")}
-            {channelButton("Stable", "stable")}
-          </View>
-          {message ? (
-            <Text
-              style={{ ...typeStyle("body"), color: colors.textSecondary, marginTop: 8 }}
-            >
-              {message}
-            </Text>
-          ) : null}
-          <Text
-            style={{
-              ...typeStyle("title2"),
-              fontWeight: "bold",
-              color: colors.textPrimary,
-              marginTop: 24,
-            }}
-          >
-            Date & Time
-          </Text>
-          <Text style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 8 }}>
-            {timeStatusLine()}
-          </Text>
-          {timeState.available ? (
-            <Text
-              style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 4 }}
-            >
-              {timeSyncLine()}
-            </Text>
-          ) : null}
-          {timeState.available && timeState.rtc !== "" ? (
-            <Text
-              style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 4 }}
-            >
-              Hardware clock: {timeState.rtc}
-            </Text>
-          ) : null}
-          <View style={{ flexDirection: "row", marginTop: 12 }}>
-            <Pressable
-              onPress={() => void syncTime()}
-              style={{
-                width: 120,
-                height: 36,
-                borderRadius: 8,
-                backgroundColor: syncing ? colors.textMuted : colors.textPrimary,
-                ...(syncing ? stateStyle(mode, "disabled") : {}),
-                justifyContent: "center",
-                alignItems: "center",
-                marginRight: 12,
-              }}
-            >
+            {timeState.available && timeState.rtc !== "" ? (
               <Text
+                style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 4 }}
+              >
+                Hardware clock: {timeState.rtc}
+              </Text>
+            ) : null}
+            <View style={{ flexDirection: "row", marginTop: 12 }}>
+              {primaryButton(
+                syncing ? "Syncing…" : "Sync Now",
+                () => void syncTime(),
+                syncing,
+              )}
+            </View>
+            <Text
+              style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 12 }}
+            >
+              Timezone (IANA name, e.g. America/New_York)
+            </Text>
+            <TextInput
+              value={timezoneInput}
+              onChangeText={setTimezoneInput}
+              placeholder="America/New_York"
+              style={{
+                height: 32,
+                backgroundColor: colors.elevated,
+                borderRadius: 6,
+                paddingLeft: 12,
+                paddingRight: 12,
+                marginTop: 8,
+                ...typeStyle("body"),
+                color: colors.textPrimary,
+              }}
+            />
+            <View style={{ flexDirection: "row", marginTop: 12 }}>
+              {primaryButton("Apply", () => void applyTimezone())}
+            </View>
+          </>,
+        )}
+      </View>
+    );
+  }
+
+  function renderCodePane(): React.ReactElement {
+    return (
+      <View>
+        {paneTitle(
+          "Sevyn Code",
+          "Diagnostics — read-only status from the Sevyn Code server.",
+        )}
+        {card(
+          <>
+            {codeInfo.split("\n").map((line, i) => (
+              <Text
+                key={i}
                 style={{
                   ...typeStyle("body"),
-                  fontWeight: "bold",
-                  color: colors.appBody,
-                  textAlign: "center",
+                  color: colors.textPrimary,
+                  marginTop: i === 0 ? 0 : 4,
                 }}
               >
-                {syncing ? "Syncing…" : "Sync Now"}
+                {line || " "}
               </Text>
-            </Pressable>
-          </View>
-          <Text
-            style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 12 }}
-          >
-            Timezone (IANA name, e.g. America/New_York)
-          </Text>
-          <TextInput
-            value={timezoneInput}
-            onChangeText={setTimezoneInput}
-            placeholder="America/New_York"
-            style={{
-              height: 36,
-              backgroundColor: colors.elevated,
-              borderRadius: 8,
-              paddingLeft: 12,
-              paddingRight: 12,
-              marginTop: 8,
-              ...typeStyle("body"),
-              color: colors.textPrimary,
-            }}
-          />
-          <View style={{ flexDirection: "row", marginTop: 12 }}>
-            <Pressable
-              onPress={() => void applyTimezone()}
-              style={{
-                width: 120,
-                height: 36,
-                borderRadius: 8,
-                backgroundColor: colors.textPrimary,
-                justifyContent: "center",
-                alignItems: "center",
-                marginRight: 12,
-              }}
-            >
-              <Text
-                style={{
-                  ...typeStyle("body"),
-                  fontWeight: "bold",
-                  color: colors.appBody,
-                  textAlign: "center",
-                }}
-              >
-                Apply
-              </Text>
-            </Pressable>
-          </View>
-          {timeMessage ? (
-            <Text
-              style={{ ...typeStyle("body"), color: colors.textSecondary, marginTop: 8 }}
-            >
-              {timeMessage}
+            ))}
+          </>,
+        )}
+      </View>
+    );
+  }
+
+  function renderRelayPane(): React.ReactElement {
+    return (
+      <View>
+        {paneTitle(
+          "AI Relay",
+          "Let the cloud agent reach this device over its own tailnet (Tailscale). The device is addressable by its tailnet IP only; the tailnet's ACL decides which nodes may reach it.",
+        )}
+        {card(
+          <>
+            <Text style={{ ...typeStyle("body"), color: colors.textPrimary }}>
+              Relay:{" "}
+              {relay.tailnet !== ""
+                ? "on — " +
+                  relay.tailnet +
+                  (relay.hostname ? " (" + relay.hostname + ")" : "")
+                : relay.relay
+                  ? "on, reconnecting…"
+                  : "off"}
             </Text>
-          ) : null}
-          <Text
-            style={{
-              ...typeStyle("title2"),
-              fontWeight: "bold",
-              color: colors.textPrimary,
-              marginTop: 24,
-            }}
-          >
-            Sevyn Code
-          </Text>
-          {codeInfo.split("\n").map((line, i) => (
-            <Text
-              key={i}
-              style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 4 }}
-            >
-              {line || " "}
-            </Text>
-          ))}
-          <Text
-            style={{
-              ...typeStyle("title2"),
-              fontWeight: "bold",
-              color: colors.textPrimary,
-              marginTop: 24,
-            }}
-          >
-            AI assistant
-          </Text>
-          <Text style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 8 }}>
-            AI: {ai.selected}
-          </Text>
-          <View style={{ flexDirection: "row", marginTop: 12 }}>
-            {ai.backends.map((id) => aiButton(providerLabel(id), id))}
-          </View>
-          {/* API keys, one per provider backend (P9f): a key entry
-              for each installed backend that has one — the picker
-              above lists whatever is installed, and this list
-              follows it, so a new backend's key entry appears when
-              it is installed. A third-party backend has no entry
-              here; it reads its own key file. */}
-          {ai.backends
-            .filter((id) => PROVIDER_KEY_INFO[id])
-            .map((id) => (
-              <View key={id}>
-                <Text
-                  style={{
-                    ...typeStyle("body"),
-                    color: colors.textPrimary,
-                    marginTop: 16,
-                  }}
-                >
-                  {PROVIDER_KEY_INFO[id].hint}
-                </Text>
+            {relay.relay ? (
+              <View style={{ flexDirection: "row", marginTop: 12 }}>
+                {secondaryButton("Leave tailnet", () => void leaveRelay(), true)}
+              </View>
+            ) : (
+              <View>
                 <TextInput
-                  value={providerKey[id] ?? ""}
-                  onChangeText={(v: string) =>
-                    setProviderKey({ ...providerKey, [id]: v })
-                  }
-                  placeholder={PROVIDER_KEY_INFO[id].label + " API key"}
+                  value={loginServer}
+                  onChangeText={setLoginServer}
+                  placeholder="https://headscale.sevynos.org"
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  style={{
+                    height: 32,
+                    backgroundColor: colors.elevated,
+                    borderRadius: 6,
+                    paddingLeft: 12,
+                    paddingRight: 12,
+                    marginTop: 12,
+                    ...typeStyle("body"),
+                    color: colors.textPrimary,
+                  }}
+                />
+                <TextInput
+                  value={relayKey}
+                  onChangeText={setRelayKey}
+                  placeholder="Auth key (from the tailnet admin)"
                   secureTextEntry={true}
                   autoCapitalize="none"
                   autoCorrect={false}
                   style={{
-                    height: 36,
+                    height: 32,
                     backgroundColor: colors.elevated,
-                    borderRadius: 8,
+                    borderRadius: 6,
                     paddingLeft: 12,
                     paddingRight: 12,
                     marginTop: 8,
@@ -1727,244 +2397,401 @@ export function Settings(): React.ReactElement {
                 />
                 <View style={{ flexDirection: "row", marginTop: 12 }}>
                   <Pressable
-                    onPress={() => void saveProviderKey(id)}
+                    onPress={() => {
+                      if (loginServer.trim() === "" || relayKey.trim() === "") {
+                        setRelayMessage("Enter a login server and an auth key first.");
+                        return;
+                      }
+                      setRelayConfirm(true);
+                    }}
                     style={{
-                      width: 120,
+                      width: 180,
                       height: 36,
-                      borderRadius: 8,
-                      backgroundColor: colors.textPrimary,
+                      borderRadius: 6,
+                      backgroundColor: tokens.color.fixed.relayBackground,
                       justifyContent: "center",
                       alignItems: "center",
-                      marginRight: 12,
                     }}
                   >
                     <Text
                       style={{
                         ...typeStyle("body"),
                         fontWeight: "bold",
-                        color: colors.appBody,
+                        color: "#ffffff",
                         textAlign: "center",
                       }}
                     >
-                      Save key
-                    </Text>
-                  </Pressable>
-                  <Pressable
-                    onPress={() => void clearProviderKey(id)}
-                    style={{
-                      width: 120,
-                      height: 36,
-                      borderRadius: 8,
-                      backgroundColor: colors.hover,
-                      justifyContent: "center",
-                      alignItems: "center",
-                    }}
-                  >
-                    <Text
-                      style={{
-                        ...typeStyle("body"),
-                        color: colors.textPrimary,
-                        textAlign: "center",
-                      }}
-                    >
-                      Clear key
+                      Join tailnet
                     </Text>
                   </Pressable>
                 </View>
-                {providerKeyMessage[id] ? (
-                  <Text
-                    style={{
-                      ...typeStyle("body"),
-                      color: colors.textPrimary,
-                      marginTop: 8,
-                    }}
-                  >
-                    {providerKeyMessage[id]}
-                  </Text>
-                ) : null}
               </View>
-            ))}
-          {/* God mode (P2, D1): the toggle. The amber fill is a
-              deliberate semantic colour (warning), not chrome.
-              Pressing it while off
-              opens the confirm dialog below (which lists every
-              power); pressing it while on turns god mode off
-              immediately. One focusable, after Clear key. */}
-          <View style={{ flexDirection: "row", marginTop: 16 }}>
-            <Pressable
-              onPress={() => {
-                if (ai.godMode) setGodMode(false);
-                else setGodConfirm(true);
-              }}
-              style={{
-                width: 180,
-                height: 36,
-                borderRadius: 8,
-                backgroundColor: ai.godMode ? "#b45309" : colors.hover,
-                justifyContent: "center",
-                alignItems: "center",
-              }}
-            >
+            )}
+            {relay.authUrl !== "" ? (
               <Text
                 style={{
                   ...typeStyle("body"),
-                  fontWeight: "bold",
-                  color: ai.godMode ? "#ffffff" : colors.textPrimary,
-                  textAlign: "center",
+                  color: colors.textPrimary,
+                  marginTop: 12,
                 }}
               >
-                {ai.godMode ? "Turn god mode off" : "Turn god mode on"}
+                Approve the join on another device: {relay.authUrl}
               </Text>
-            </Pressable>
-          </View>
-          {/* Persistent banner while god mode is on (D1): the mode
-              is never silent — the banner, the tray's GOD pill, and
-              the boot log line all say so. The amber chip is a
-              deliberate semantic colour; it reads in both modes. */}
-          {ai.godMode ? (
-            <Text
-              style={{
-                ...typeStyle("body"),
-                color: "#92400e",
-                backgroundColor: "#fef3c7",
-                marginTop: 12,
-                padding: 12,
-                borderRadius: 8,
-              }}
-            >
-              God mode is ON — the AI has full access to this device. Every action is
-              logged.
-            </Text>
-          ) : null}
-          {/* Two-step confirm (D1): the dialog lists every power in
-              plain language. Its buttons exist only while it is
-              open, so they never shift the focus order. */}
-          {godConfirm ? (
-            <View style={{ marginTop: 12 }}>
-              <Text style={{ ...typeStyle("body"), color: colors.textPrimary }}>
-                God mode gives the AI full access to this device:
-              </Text>
-              <Text
-                style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 4 }}
-              >
-                - install and uninstall apps
-              </Text>
-              <Text
-                style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 4 }}
-              >
-                - reboot the device
-              </Text>
-              <Text
-                style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 4 }}
-              >
-                - apply system updates
-              </Text>
-              <Text
-                style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 4 }}
-              >
-                - read and write your files
-              </Text>
-              <Text
-                style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 4 }}
-              >
-                - run any sevyn command
-              </Text>
-              <Text
-                style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 4 }}
-              >
-                Every action is logged to the AI audit log.
-              </Text>
-              <View style={{ flexDirection: "row", marginTop: 12 }}>
-                <Pressable
-                  onPress={() => {
-                    setGodConfirm(false);
-                    setGodMode(true);
-                  }}
+            ) : null}
+          </>,
+        )}
+        {/* Persistent banner while the relay is on (R6): the mode
+            is never silent — the banner, the tray's RELAY pill,
+            and the boot re-join all say so. Blue, distinct from
+            god mode's amber — a deliberate semantic chip. */}
+        {relay.tailnet !== "" ? (
+          <Text
+            style={{
+              ...typeStyle("body"),
+              color: "#1e40af",
+              backgroundColor: "#dbeafe",
+              marginTop: 12,
+              padding: 12,
+              borderRadius: 8,
+            }}
+          >
+            Relay is ON — this device is reachable from the tailnet at {relay.tailnet}. It
+            stays joined across reboots.
+          </Text>
+        ) : null}
+        {/* Two-step confirm (R1/R3): the dialog lists what joining
+            exposes, in plain language. Apple button order: Cancel
+            leading, Confirm trailing. */}
+        {relayConfirm
+          ? dialogCard(
+              <>
+                <Text style={{ ...typeStyle("body"), color: colors.textPrimary }}>
+                  Joining a tailnet makes this device reachable from it:
+                </Text>
+                <Text
                   style={{
-                    width: 120,
-                    height: 36,
-                    borderRadius: 8,
-                    backgroundColor: "#b45309",
-                    justifyContent: "center",
-                    alignItems: "center",
-                    marginRight: 12,
+                    ...typeStyle("body"),
+                    color: colors.textPrimary,
+                    marginTop: 4,
                   }}
                 >
-                  <Text
-                    style={{
-                      ...typeStyle("body"),
-                      fontWeight: "bold",
-                      color: colors.appBody,
-                      textAlign: "center",
-                    }}
-                  >
-                    Confirm
-                  </Text>
-                </Pressable>
-                <Pressable
-                  onPress={() => setGodConfirm(false)}
+                  - any node the tailnet ACL allows can reach this device
+                </Text>
+                <Text
                   style={{
-                    width: 120,
-                    height: 36,
-                    borderRadius: 8,
-                    backgroundColor: colors.hover,
-                    justifyContent: "center",
-                    alignItems: "center",
+                    ...typeStyle("body"),
+                    color: colors.textPrimary,
+                    marginTop: 4,
                   }}
                 >
+                  - this device can reach the tailnet's nodes (per the ACL)
+                </Text>
+                <Text
+                  style={{
+                    ...typeStyle("body"),
+                    color: colors.textPrimary,
+                    marginTop: 4,
+                  }}
+                >
+                  - the tailnet's control plane (the login server) sees this device's
+                  tailnet address and connection state
+                </Text>
+                <Text
+                  style={{
+                    ...typeStyle("body"),
+                    color: colors.textPrimary,
+                    marginTop: 4,
+                  }}
+                >
+                  The device stays joined across reboots until you leave.
+                </Text>
+                <View style={{ flexDirection: "row", marginTop: 12 }}>
+                  {dialogButton("Cancel", false, "", () => setRelayConfirm(false))}
+                  <View style={{ width: 12 }} />
+                  {dialogButton(
+                    "Confirm",
+                    true,
+                    tokens.color.fixed.relayBackground,
+                    () => {
+                      setRelayConfirm(false);
+                      joinRelay();
+                    },
+                  )}
+                </View>
+              </>,
+            )
+          : null}
+      </View>
+    );
+  }
+
+  function renderAiPane(): React.ReactElement {
+    return (
+      <View>
+        {paneTitle("AI Assistant", "AI: " + ai.selected)}
+        {card(
+          <View style={{ flexDirection: "row" }}>
+            {ai.backends.map((id) =>
+              optionPill(providerLabel(id), ai.selected === id, () => selectAi(id)),
+            )}
+          </View>,
+        )}
+        {/* API keys, one per provider backend (P9f): a key entry
+            for each installed backend that has one — the picker
+            above lists whatever is installed, and this list
+            follows it, so a new backend's key entry appears when
+            it is installed. A third-party backend has no entry
+            here; it reads its own key file. */}
+        {ai.backends
+          .filter((id) => PROVIDER_KEY_INFO[id])
+          .map((id) => (
+            <View key={id}>
+              {card(
+                <>
                   <Text
                     style={{
                       ...typeStyle("body"),
                       color: colors.textPrimary,
-                      textAlign: "center",
                     }}
                   >
-                    Cancel
+                    {PROVIDER_KEY_INFO[id].hint}
                   </Text>
-                </Pressable>
-              </View>
+                  <TextInput
+                    value={providerKey[id] ?? ""}
+                    onChangeText={(v: string) =>
+                      setProviderKey({ ...providerKey, [id]: v })
+                    }
+                    placeholder={PROVIDER_KEY_INFO[id].label + " API key"}
+                    secureTextEntry={true}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    style={{
+                      height: 32,
+                      backgroundColor: colors.elevated,
+                      borderRadius: 6,
+                      paddingLeft: 12,
+                      paddingRight: 12,
+                      marginTop: 8,
+                      ...typeStyle("body"),
+                      color: colors.textPrimary,
+                    }}
+                  />
+                  <View style={{ flexDirection: "row", marginTop: 12 }}>
+                    <Pressable
+                      onPress={() => void saveProviderKey(id)}
+                      style={{
+                        minWidth: 96,
+                        height: 32,
+                        borderRadius: 6,
+                        backgroundColor: accentFill,
+                        justifyContent: "center",
+                        alignItems: "center",
+                        marginRight: 12,
+                        paddingLeft: 12,
+                        paddingRight: 12,
+                      }}
+                    >
+                      <Text
+                        style={{
+                          ...typeStyle("body"),
+                          fontWeight: "bold",
+                          color: resolvedAccent.onFill,
+                          textAlign: "center",
+                        }}
+                      >
+                        Save key
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      onPress={() => void clearProviderKey(id)}
+                      style={{
+                        minWidth: 96,
+                        height: 32,
+                        borderRadius: 6,
+                        backgroundColor: colors.hover,
+                        justifyContent: "center",
+                        alignItems: "center",
+                        paddingLeft: 12,
+                        paddingRight: 12,
+                      }}
+                    >
+                      <Text
+                        style={{
+                          ...typeStyle("body"),
+                          color: colors.textPrimary,
+                          textAlign: "center",
+                        }}
+                      >
+                        Clear key
+                      </Text>
+                    </Pressable>
+                  </View>
+                </>,
+              )}
             </View>
-          ) : null}
-          {/* Relay (1b, R1-R6): the tailnet join. The join form is
-              only shown while the relay is off (login server, auth
-              key, Join — three focusables); the Leave button only
-              while it is on (one focusable). The dialog buttons exist
-              only while the dialog is open, so they never shift the
-              focus order. The Join button validates the fields before
-              opening the dialog. */}
-          <Text
-            style={{
-              ...typeStyle("title2"),
-              fontWeight: "bold",
-              color: colors.textPrimary,
-              marginTop: 24,
-            }}
-          >
-            AI relay
-          </Text>
-          <Text style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 8 }}>
-            Let the cloud agent reach this device over its own tailnet (Tailscale). The
-            device is addressable by its tailnet IP only; the tailnet's ACL decides which
-            nodes may reach it.
-          </Text>
-          <Text style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 8 }}>
-            Relay:{" "}
-            {relay.tailnet !== ""
-              ? "on — " +
-                relay.tailnet +
-                (relay.hostname ? " (" + relay.hostname + ")" : "")
-              : relay.relay
-                ? "on, reconnecting…"
-                : "off"}
-          </Text>
-          {relay.relay ? (
+          ))}
+        {card(
+          <>
+            {/* God mode (P2, D1): the 44x24 toggle. Pressing it
+                while off opens the confirm dialog below (which
+                lists every power); pressing it while on turns god
+                mode off immediately. */}
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+              }}
+            >
+              <Text style={{ ...typeStyle("body"), color: colors.textPrimary }}>
+                God mode
+              </Text>
+              {toggleSwitch(ai.godMode, () => {
+                if (ai.godMode) setGodMode(false);
+                else setGodConfirm(true);
+              })}
+            </View>
+            {/* Persistent banner while god mode is on (D1): the
+                mode is never silent — the banner, the tray's GOD
+                pill, and the boot log line all say so. The amber
+                chip is a deliberate semantic colour; it reads in
+                both modes. */}
+            {ai.godMode ? (
+              <Text
+                style={{
+                  ...typeStyle("body"),
+                  color: "#78350F",
+                  backgroundColor: "#FEF3C7",
+                  marginTop: 12,
+                  padding: 12,
+                  borderRadius: 8,
+                }}
+              >
+                God mode is ON — the AI has full access to this device. Every action is
+                logged.
+              </Text>
+            ) : null}
+          </>,
+        )}
+        {/* Two-step confirm (D1): the dialog lists every power in
+            plain language. Apple button order: Cancel leading,
+            Confirm trailing. */}
+        {godConfirm
+          ? dialogCard(
+              <>
+                <Text style={{ ...typeStyle("body"), color: colors.textPrimary }}>
+                  God mode gives the AI full access to this device:
+                </Text>
+                <Text
+                  style={{
+                    ...typeStyle("body"),
+                    color: colors.textPrimary,
+                    marginTop: 4,
+                  }}
+                >
+                  - install and uninstall apps
+                </Text>
+                <Text
+                  style={{
+                    ...typeStyle("body"),
+                    color: colors.textPrimary,
+                    marginTop: 4,
+                  }}
+                >
+                  - reboot the device
+                </Text>
+                <Text
+                  style={{
+                    ...typeStyle("body"),
+                    color: colors.textPrimary,
+                    marginTop: 4,
+                  }}
+                >
+                  - apply system updates
+                </Text>
+                <Text
+                  style={{
+                    ...typeStyle("body"),
+                    color: colors.textPrimary,
+                    marginTop: 4,
+                  }}
+                >
+                  - read and write your files
+                </Text>
+                <Text
+                  style={{
+                    ...typeStyle("body"),
+                    color: colors.textPrimary,
+                    marginTop: 4,
+                  }}
+                >
+                  - run any sevyn command
+                </Text>
+                <Text
+                  style={{
+                    ...typeStyle("body"),
+                    color: colors.textPrimary,
+                    marginTop: 4,
+                  }}
+                >
+                  Every action is logged to the AI audit log.
+                </Text>
+                <View style={{ flexDirection: "row", marginTop: 12 }}>
+                  {dialogButton("Cancel", false, "", () => setGodConfirm(false))}
+                  <View style={{ width: 12 }} />
+                  {dialogButton("Confirm", true, tokens.color.fixed.godBackground, () => {
+                    setGodConfirm(false);
+                    setGodMode(true);
+                  })}
+                </View>
+              </>,
+            )
+          : null}
+      </View>
+    );
+  }
+
+  function renderAgentPane(): React.ReactElement {
+    return (
+      <View>
+        {paneTitle(
+          "Relay Agent",
+          "Let the paired cloud agent run AI tasks on this device over the tailnet. It acts only with the AI permissions already granted here, and every action is logged.",
+        )}
+        {card(
+          <>
+            <Text style={{ ...typeStyle("body"), color: colors.textPrimary }}>
+              {agentStatusLine()}
+            </Text>
+            {/* Relay agent (Phase 2): the cloud-agent listener. The
+                toggle opens the confirm dialog when turning on; off
+                is immediate (revoking access needs no confirm). */}
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                marginTop: 12,
+              }}
+            >
+              <Text style={{ ...typeStyle("body"), color: colors.textPrimary }}>
+                Relay agent
+              </Text>
+              {toggleSwitch(agent.enabled, () => {
+                if (agent.enabled) disableAgent();
+                else setAgentConfirm(true);
+              })}
+            </View>
             <View style={{ flexDirection: "row", marginTop: 12 }}>
               <Pressable
-                onPress={() => void leaveRelay()}
+                onPress={() => {
+                  if (agent.paired !== "") setRevokeConfirm(true);
+                  else setAgentMessage("Nothing paired to forget.");
+                }}
                 style={{
                   width: 180,
                   height: 36,
-                  borderRadius: 8,
+                  borderRadius: 6,
                   backgroundColor: colors.hover,
                   justifyContent: "center",
                   alignItems: "center",
@@ -1978,600 +2805,427 @@ export function Settings(): React.ReactElement {
                     textAlign: "center",
                   }}
                 >
-                  Leave tailnet
+                  Forget this pairing
                 </Text>
               </Pressable>
             </View>
-          ) : (
-            <View>
-              <TextInput
-                value={loginServer}
-                onChangeText={setLoginServer}
-                placeholder="https://headscale.sevynos.org"
-                autoCapitalize="none"
-                autoCorrect={false}
-                style={{
-                  height: 36,
-                  backgroundColor: colors.elevated,
-                  borderRadius: 8,
-                  paddingLeft: 12,
-                  paddingRight: 12,
-                  marginTop: 8,
-                  ...typeStyle("body"),
-                  color: colors.textPrimary,
-                }}
-              />
-              <TextInput
-                value={relayKey}
-                onChangeText={setRelayKey}
-                placeholder="Auth key (from the tailnet admin)"
-                secureTextEntry={true}
-                autoCapitalize="none"
-                autoCorrect={false}
-                style={{
-                  height: 36,
-                  backgroundColor: colors.elevated,
-                  borderRadius: 8,
-                  paddingLeft: 12,
-                  paddingRight: 12,
-                  marginTop: 8,
-                  ...typeStyle("body"),
-                  color: colors.textPrimary,
-                }}
-              />
-              <View style={{ flexDirection: "row", marginTop: 12 }}>
-                <Pressable
-                  onPress={() => {
-                    if (loginServer.trim() === "" || relayKey.trim() === "") {
-                      setRelayMessage("Enter a login server and an auth key first.");
-                      return;
-                    }
-                    setRelayConfirm(true);
-                  }}
-                  style={{
-                    width: 180,
-                    height: 36,
-                    borderRadius: 8,
-                    backgroundColor: "#1e40af",
-                    justifyContent: "center",
-                    alignItems: "center",
-                  }}
-                >
-                  <Text
-                    style={{
-                      ...typeStyle("body"),
-                      fontWeight: "bold",
-                      color: colors.appBody,
-                      textAlign: "center",
-                    }}
-                  >
-                    Join tailnet
-                  </Text>
-                </Pressable>
-              </View>
-            </View>
-          )}
-          {/* Persistent banner while the relay is on (R6): the mode
-              is never silent — the banner, the tray's RELAY pill,
-              and the boot re-join all say so. Blue, distinct from
-              god mode's amber — a deliberate semantic chip. */}
-          {relay.tailnet !== "" ? (
-            <Text
-              style={{
-                ...typeStyle("body"),
-                color: "#1e40af",
-                backgroundColor: "#dbeafe",
-                marginTop: 12,
-                padding: 12,
-                borderRadius: 8,
-              }}
-            >
-              Relay is ON — this device is reachable from the tailnet at {relay.tailnet}.
-              It stays joined across reboots.
-            </Text>
-          ) : null}
-          {/* Auth-URL row (1b): while a Terminal-initiated interactive
-              login waits, the URL to approve is shown here — approve
-              it on another device (your phone). */}
-          {relay.authUrl !== "" ? (
-            <Text
-              style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 12 }}
-            >
-              Approve the join on another device: {relay.authUrl}
-            </Text>
-          ) : null}
-          {relayMessage ? (
-            <Text
-              style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 8 }}
-            >
-              {relayMessage}
-            </Text>
-          ) : null}
-          {/* Two-step confirm (R1/R3): the dialog lists what joining
-              exposes, in plain language. Its buttons exist only
-              while it is open, so they never shift the focus order. */}
-          {relayConfirm ? (
-            <View style={{ marginTop: 12 }}>
-              <Text style={{ ...typeStyle("body"), color: colors.textPrimary }}>
-                Joining a tailnet makes this device reachable from it:
-              </Text>
-              <Text
-                style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 4 }}
-              >
-                - any node the tailnet ACL allows can reach this device
-              </Text>
-              <Text
-                style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 4 }}
-              >
-                - this device can reach the tailnet's nodes (per the ACL)
-              </Text>
-              <Text
-                style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 4 }}
-              >
-                - the tailnet's control plane (the login server) sees this device's
-                tailnet address and connection state
-              </Text>
-              <Text
-                style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 4 }}
-              >
-                The device stays joined across reboots until you leave.
-              </Text>
-              <View style={{ flexDirection: "row", marginTop: 12 }}>
-                <Pressable
-                  onPress={() => {
-                    setRelayConfirm(false);
-                    joinRelay();
-                  }}
-                  style={{
-                    width: 120,
-                    height: 36,
-                    borderRadius: 8,
-                    backgroundColor: "#1e40af",
-                    justifyContent: "center",
-                    alignItems: "center",
-                    marginRight: 12,
-                  }}
-                >
-                  <Text
-                    style={{
-                      ...typeStyle("body"),
-                      fontWeight: "bold",
-                      color: colors.appBody,
-                      textAlign: "center",
-                    }}
-                  >
-                    Confirm
-                  </Text>
-                </Pressable>
-                <Pressable
-                  onPress={() => setRelayConfirm(false)}
-                  style={{
-                    width: 120,
-                    height: 36,
-                    borderRadius: 8,
-                    backgroundColor: colors.hover,
-                    justifyContent: "center",
-                    alignItems: "center",
-                  }}
-                >
-                  <Text
-                    style={{
-                      ...typeStyle("body"),
-                      color: colors.textPrimary,
-                      textAlign: "center",
-                    }}
-                  >
-                    Cancel
-                  </Text>
-                </Pressable>
-              </View>
-            </View>
-          ) : null}
-          {/* Relay agent (Phase 2): the cloud-agent listener, below
-              the tailnet join block. The toggle and Forget are always
-              present (two focusables); the dialogs' buttons exist
-              only while their dialog is open, so they never shift the
-              focus order. The pairing dialog opens whenever a pending
-              pairing exists, unless this peer was dismissed. */}
+          </>,
+        )}
+        {/* Persistent banner while the agent is enabled: blue like
+            the tailnet banner, but it names the paired agent (not
+            the tailnet address), so the two are never confused. */}
+        {agent.enabled ? (
           <Text
             style={{
-              ...typeStyle("title2"),
-              fontWeight: "bold",
-              color: colors.textPrimary,
-              marginTop: 24,
+              ...typeStyle("body"),
+              color: "#1e40af",
+              backgroundColor: "#dbeafe",
+              marginTop: 12,
+              padding: 12,
+              borderRadius: 8,
             }}
           >
-            Relay agent
+            Relay agent is ON —{" "}
+            {agent.paired !== ""
+              ? "paired to " + agent.paired.slice(0, 16)
+              : "waiting for the cloud agent to pair"}
+            {agent.session === "on" ? ". A remote session is live." : "."}
           </Text>
-          <Text style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 8 }}>
-            Let the paired cloud agent run AI tasks on this device over the tailnet. It
-            acts only with the AI permissions already granted here, and every action is
-            logged.
+        ) : null}
+        {/* SCREEN LIVE banner (relay frames, R8/S2): red, distinct
+            from the blue relay banner — it says someone can see
+            the screen right now, not just that a remote session
+            is live. It names the paired agent and the session
+            start (S2), and states the view-only rule (S4). A Text,
+            not a Pressable, so it never shifts the focus order.
+            The red chip is a deliberate semantic colour. */}
+        {agent.enabled && agent.screenLive ? (
+          <Text
+            style={{
+              ...typeStyle("body"),
+              color: "#991b1b",
+              backgroundColor: "#fee2e2",
+              marginTop: 12,
+              padding: 12,
+              borderRadius: 8,
+            }}
+          >
+            SCREEN LIVE —{" "}
+            {agent.paired !== ""
+              ? agent.paired.slice(0, 16) + " can see this screen"
+              : "the paired cloud agent can see this screen"}{" "}
+            since {agent.screenSince}. Frames are view-only and never saved.
           </Text>
-          <Text style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 8 }}>
-            {agentStatusLine()}
-          </Text>
-          <View style={{ flexDirection: "row", marginTop: 12 }}>
-            <Pressable
-              onPress={() => {
-                if (agent.enabled) disableAgent();
-                else setAgentConfirm(true);
-              }}
-              style={{
-                width: 180,
-                height: 36,
-                borderRadius: 8,
-                backgroundColor: agent.enabled ? "#1e40af" : colors.hover,
-                justifyContent: "center",
-                alignItems: "center",
-                marginRight: 12,
-              }}
-            >
+        ) : null}
+        {/* Two-step confirm (D1): the dialog lists what enabling
+            exposes, in plain language. Apple button order. */}
+        {agentConfirm
+          ? dialogCard(
+              <>
+                <Text style={{ ...typeStyle("body"), color: colors.textPrimary }}>
+                  Turning the relay agent on lets the paired cloud agent run AI tasks on
+                  this device:
+                </Text>
+                <Text
+                  style={{
+                    ...typeStyle("body"),
+                    color: colors.textPrimary,
+                    marginTop: 4,
+                  }}
+                >
+                  - the cloud agent connects over the tailnet only (no tailnet, no
+                  connection)
+                </Text>
+                <Text
+                  style={{
+                    ...typeStyle("body"),
+                    color: colors.textPrimary,
+                    marginTop: 4,
+                  }}
+                >
+                  - it acts only with the AI permissions already granted on this device —
+                  nothing more
+                </Text>
+                <Text
+                  style={{
+                    ...typeStyle("body"),
+                    color: colors.textPrimary,
+                    marginTop: 4,
+                  }}
+                >
+                  - it can read and write your files and run sevyn commands the AI is
+                  allowed to run
+                </Text>
+                <Text
+                  style={{
+                    ...typeStyle("body"),
+                    color: colors.textPrimary,
+                    marginTop: 4,
+                  }}
+                >
+                  - every action is logged to the AI audit log
+                </Text>
+                <Text
+                  style={{
+                    ...typeStyle("body"),
+                    color: colors.textPrimary,
+                    marginTop: 4,
+                  }}
+                >
+                  The agent stays on across reboots until you turn it off.
+                </Text>
+                <View style={{ flexDirection: "row", marginTop: 12 }}>
+                  {dialogButton("Cancel", false, "", () => setAgentConfirm(false))}
+                  <View style={{ width: 12 }} />
+                  {dialogButton(
+                    "Confirm",
+                    true,
+                    tokens.color.fixed.relayBackground,
+                    () => {
+                      setAgentConfirm(false);
+                      enableAgent();
+                    },
+                  )}
+                </View>
+              </>,
+            )
+          : null}
+        {/* Pairing dialog (Phase 2): shown while a pending pairing
+            exists. Confirm pins the peer key; Dismiss only hides
+            this dialog — the pending pairing stays until approved
+            or revoked. Apple order: Dismiss leading, Confirm
+            trailing. */}
+        {agent.pendingPeer !== "" && pairingDismissed !== agent.pendingPeer
+          ? dialogCard(
+              <>
+                <Text style={{ ...typeStyle("body"), color: colors.textPrimary }}>
+                  A cloud agent wants to pair with this device:
+                </Text>
+                <Text
+                  style={{
+                    ...typeStyle("body"),
+                    color: colors.textPrimary,
+                    marginTop: 4,
+                  }}
+                >
+                  Peer: {agent.pendingPeer.slice(0, 16)}
+                </Text>
+                <Text
+                  style={{
+                    ...typeStyle("body"),
+                    color: colors.textPrimary,
+                    marginTop: 4,
+                  }}
+                >
+                  Pairing code: {agent.pendingCode}
+                </Text>
+                <Text
+                  style={{
+                    ...typeStyle("body"),
+                    color: colors.textPrimary,
+                    marginTop: 4,
+                  }}
+                >
+                  Compare the code with the one the cloud agent shows. Confirm only if
+                  they match.
+                </Text>
+                <View style={{ flexDirection: "row", marginTop: 12 }}>
+                  {dialogButton("Dismiss", false, "", () =>
+                    setPairingDismissed(agent.pendingPeer),
+                  )}
+                  <View style={{ width: 12 }} />
+                  {dialogButton("Confirm", true, tokens.color.fixed.relayBackground, () =>
+                    pairAgent(),
+                  )}
+                </View>
+              </>,
+            )
+          : null}
+        {/* Two-step confirm for Forget: revoking deletes the device
+            keypair and the pinned peer key, so it needs the confirm
+            step. Apple order. */}
+        {revokeConfirm
+          ? dialogCard(
+              <>
+                <Text style={{ ...typeStyle("body"), color: colors.textPrimary }}>
+                  Forgetting this pairing deletes the device keypair and the pinned
+                  cloud-agent key. The cloud agent will have to pair again from scratch.
+                </Text>
+                <View style={{ flexDirection: "row", marginTop: 12 }}>
+                  {dialogButton("Cancel", false, "", () => setRevokeConfirm(false))}
+                  <View style={{ width: 12 }} />
+                  {dialogButton(
+                    "Confirm",
+                    true,
+                    tokens.color.fixed.relayBackground,
+                    () => {
+                      setRevokeConfirm(false);
+                      revokeAgent();
+                    },
+                  )}
+                </View>
+              </>,
+            )
+          : null}
+      </View>
+    );
+  }
+
+  function renderActivityPane(): React.ReactElement {
+    return (
+      <View>
+        {paneTitle("AI Activity")}
+        {card(
+          <>
+            {auditLines.length > 0 ? (
+              auditLines.map((line, i) => (
+                <Text
+                  key={i}
+                  style={{
+                    ...typeStyle("body"),
+                    color: colors.textSecondary,
+                    marginTop: i === 0 ? 0 : 4,
+                  }}
+                >
+                  {/* Phase 2: audit lines from a relay session carry
+                      " via=relay" — they show a "remote" badge (the
+                      lines render as plain Text, so the badge is a
+                      suffix, not a separate View). */}
+                  {line.includes("via=relay") ? line + " · remote" : line}
+                </Text>
+              ))
+            ) : (
               <Text
                 style={{
                   ...typeStyle("body"),
-                  fontWeight: "bold",
-                  color: agent.enabled ? "#ffffff" : colors.textPrimary,
+                  color: colors.textSecondary,
                   textAlign: "center",
                 }}
               >
-                {agent.enabled ? "Turn relay agent off" : "Turn relay agent on"}
+                No AI activity recorded yet. Actions taken by local or remote agents will
+                appear here.
               </Text>
-            </Pressable>
-            <Pressable
-              onPress={() => {
-                if (agent.paired !== "") setRevokeConfirm(true);
-                else setAgentMessage("Nothing paired to forget.");
-              }}
-              style={{
-                width: 180,
-                height: 36,
-                borderRadius: 8,
-                backgroundColor: colors.hover,
-                justifyContent: "center",
-                alignItems: "center",
-              }}
+            )}
+          </>,
+        )}
+      </View>
+    );
+  }
+
+  function renderAppearancePane(): React.ReactElement {
+    return (
+      <View>
+        {paneTitle("Appearance")}
+        {card(
+          <>
+            <Text style={{ ...typeStyle("body"), color: colors.textPrimary }}>
+              Mode: {themeMode === "light" ? "Light" : "Dark"}
+            </Text>
+            <Text
+              style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 8 }}
             >
+              Light or dark across the shell and the apps. It applies when Settings closes
+              and is kept across reboots.
+            </Text>
+            <View style={{ flexDirection: "row", marginTop: 12 }}>
+              {segmentedControl(
+                [
+                  { label: "Light", value: "light" },
+                  { label: "Dark", value: "dark" },
+                ],
+                themeMode,
+                (v) => setThemeModeTo(v),
+              )}
+            </View>
+          </>,
+        )}
+        {card(
+          <>
+            <Text style={{ ...typeStyle("body"), color: colors.textPrimary }}>
+              Choose the desktop wallpaper. It applies when Settings closes and is kept
+              across reboots.
+            </Text>
+            <Text
+              style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 8 }}
+            >
+              Uploading your own photo is not supported yet — pick one of the built-in
+              styles below, including the Frost and Glow photos.
+            </Text>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", marginTop: 12 }}>
+              {WALLPAPER_STYLES.map((s) => wallpaperStyleCard(s.label, s.value))}
+            </View>
+            {wallpaperStyle === "solid" ? (
+              <View>
+                <Text
+                  style={{
+                    ...typeStyle("body"),
+                    color: colors.textPrimary,
+                    marginTop: 12,
+                  }}
+                >
+                  Color:{" "}
+                  {WALLPAPER_COLORS.find((c) => c.value === wallpaperColor)?.name ??
+                    wallpaperColor}
+                </Text>
+                <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
+                  {WALLPAPER_COLORS.map((c) => wallpaperColorSwatch(c.name, c.value))}
+                </View>
+              </View>
+            ) : null}
+          </>,
+        )}
+        {card(
+          <>
+            <Text style={{ ...typeStyle("body"), color: colors.textPrimary }}>
+              Accent: {ACCENTS.find((a) => a.value === accent)?.name ?? accent}
+            </Text>
+            <Text
+              style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 8 }}
+            >
+              The colour of folders and file icons, on the desktop and in Files. It
+              applies when Settings closes.
+            </Text>
+            <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
+              {ACCENTS.map((a) => accentSwatch(a.name, a.value, a.fill))}
+            </View>
+          </>,
+        )}
+      </View>
+    );
+  }
+
+  function renderDisplaysPane(): React.ReactElement {
+    return (
+      <View>
+        {paneTitle("Displays")}
+        {displayStatus === null ? (
+          card(
+            <>
               <Text
                 style={{
                   ...typeStyle("body"),
                   fontWeight: "bold",
                   color: colors.textPrimary,
-                  textAlign: "center",
                 }}
               >
-                Forget this pairing
-              </Text>
-            </Pressable>
-          </View>
-          {/* Persistent banner while the agent is enabled: blue like
-              the tailnet banner, but it names the paired agent (not
-              the tailnet address), so the two are never confused. */}
-          {agent.enabled ? (
-            <Text
-              style={{
-                ...typeStyle("body"),
-                color: "#1e40af",
-                backgroundColor: "#dbeafe",
-                marginTop: 12,
-                padding: 12,
-                borderRadius: 8,
-              }}
-            >
-              Relay agent is ON —{" "}
-              {agent.paired !== ""
-                ? "paired to " + agent.paired.slice(0, 16)
-                : "waiting for the cloud agent to pair"}
-              {agent.session === "on" ? ". A remote session is live." : "."}
-            </Text>
-          ) : null}
-          {/* SCREEN LIVE banner (relay frames, R8/S2): red, distinct
-              from the blue relay banner — it says someone can see
-              the screen right now, not just that a remote session
-              is live. It names the paired agent and the session
-              start (S2), and states the view-only rule (S4). A Text,
-              not a Pressable, so it never shifts the focus order.
-              The red chip is a deliberate semantic colour. */}
-          {agent.enabled && agent.screenLive ? (
-            <Text
-              style={{
-                ...typeStyle("body"),
-                color: "#991b1b",
-                backgroundColor: "#fee2e2",
-                marginTop: 12,
-                padding: 12,
-                borderRadius: 8,
-              }}
-            >
-              SCREEN LIVE —{" "}
-              {agent.paired !== ""
-                ? agent.paired.slice(0, 16) + " can see this screen"
-                : "the paired cloud agent can see this screen"}{" "}
-              since {agent.screenSince}. Frames are view-only and never saved.
-            </Text>
-          ) : null}
-          {agentMessage ? (
-            <Text
-              style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 8 }}
-            >
-              {agentMessage}
-            </Text>
-          ) : null}
-          {/* Two-step confirm (D1): the dialog lists what enabling
-              exposes, in plain language. Its buttons exist only
-              while it is open, so they never shift the focus order. */}
-          {agentConfirm ? (
-            <View style={{ marginTop: 12 }}>
-              <Text style={{ ...typeStyle("body"), color: colors.textPrimary }}>
-                Turning the relay agent on lets the paired cloud agent run AI tasks on
-                this device:
+                Display Manager Unavailable
               </Text>
               <Text
-                style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 4 }}
-              >
-                - the cloud agent connects over the tailnet only (no tailnet, no
-                connection)
-              </Text>
-              <Text
-                style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 4 }}
-              >
-                - it acts only with the AI permissions already granted on this device —
-                nothing more
-              </Text>
-              <Text
-                style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 4 }}
-              >
-                - it can read and write your files and run sevyn commands the AI is
-                allowed to run
-              </Text>
-              <Text
-                style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 4 }}
-              >
-                - every action is logged to the AI audit log
-              </Text>
-              <Text
-                style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 4 }}
-              >
-                The agent stays on across reboots until you turn it off.
-              </Text>
-              <View style={{ flexDirection: "row", marginTop: 12 }}>
-                <Pressable
-                  onPress={() => {
-                    setAgentConfirm(false);
-                    enableAgent();
-                  }}
-                  style={{
-                    width: 120,
-                    height: 36,
-                    borderRadius: 8,
-                    backgroundColor: "#1e40af",
-                    justifyContent: "center",
-                    alignItems: "center",
-                    marginRight: 12,
-                  }}
-                >
-                  <Text
-                    style={{
-                      ...typeStyle("body"),
-                      fontWeight: "bold",
-                      color: colors.appBody,
-                      textAlign: "center",
-                    }}
-                  >
-                    Confirm
-                  </Text>
-                </Pressable>
-                <Pressable
-                  onPress={() => setAgentConfirm(false)}
-                  style={{
-                    width: 120,
-                    height: 36,
-                    borderRadius: 8,
-                    backgroundColor: colors.hover,
-                    justifyContent: "center",
-                    alignItems: "center",
-                  }}
-                >
-                  <Text
-                    style={{
-                      ...typeStyle("body"),
-                      color: colors.textPrimary,
-                      textAlign: "center",
-                    }}
-                  >
-                    Cancel
-                  </Text>
-                </Pressable>
-              </View>
-            </View>
-          ) : null}
-          {/* Pairing dialog (Phase 2): shown while a pending pairing
-              exists. Confirm pins the peer key; Dismiss only hides
-              this dialog — the pending pairing stays until approved
-              or revoked. Its buttons exist only while it is open, so
-              they never shift the focus order. */}
-          {agent.pendingPeer !== "" && pairingDismissed !== agent.pendingPeer ? (
-            <View style={{ marginTop: 12 }}>
-              <Text style={{ ...typeStyle("body"), color: colors.textPrimary }}>
-                A cloud agent wants to pair with this device:
-              </Text>
-              <Text
-                style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 4 }}
-              >
-                Peer: {agent.pendingPeer.slice(0, 16)}
-              </Text>
-              <Text
-                style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 4 }}
-              >
-                Pairing code: {agent.pendingCode}
-              </Text>
-              <Text
-                style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 4 }}
-              >
-                Compare the code with the one the cloud agent shows. Confirm only if they
-                match.
-              </Text>
-              <View style={{ flexDirection: "row", marginTop: 12 }}>
-                <Pressable
-                  onPress={() => pairAgent()}
-                  style={{
-                    width: 120,
-                    height: 36,
-                    borderRadius: 8,
-                    backgroundColor: "#1e40af",
-                    justifyContent: "center",
-                    alignItems: "center",
-                    marginRight: 12,
-                  }}
-                >
-                  <Text
-                    style={{
-                      ...typeStyle("body"),
-                      fontWeight: "bold",
-                      color: colors.appBody,
-                      textAlign: "center",
-                    }}
-                  >
-                    Confirm
-                  </Text>
-                </Pressable>
-                <Pressable
-                  onPress={() => setPairingDismissed(agent.pendingPeer)}
-                  style={{
-                    width: 120,
-                    height: 36,
-                    borderRadius: 8,
-                    backgroundColor: colors.hover,
-                    justifyContent: "center",
-                    alignItems: "center",
-                  }}
-                >
-                  <Text
-                    style={{
-                      ...typeStyle("body"),
-                      color: colors.textPrimary,
-                      textAlign: "center",
-                    }}
-                  >
-                    Dismiss
-                  </Text>
-                </Pressable>
-              </View>
-            </View>
-          ) : null}
-          {/* Two-step confirm for Forget: revoking deletes the device
-              keypair and the pinned peer key, so it needs the confirm
-              step. Its buttons exist only while it is open, so they
-              never shift the focus order. */}
-          {revokeConfirm ? (
-            <View style={{ marginTop: 12 }}>
-              <Text style={{ ...typeStyle("body"), color: colors.textPrimary }}>
-                Forgetting this pairing deletes the device keypair and the pinned
-                cloud-agent key. The cloud agent will have to pair again from scratch.
-              </Text>
-              <View style={{ flexDirection: "row", marginTop: 12 }}>
-                <Pressable
-                  onPress={() => {
-                    setRevokeConfirm(false);
-                    revokeAgent();
-                  }}
-                  style={{
-                    width: 120,
-                    height: 36,
-                    borderRadius: 8,
-                    backgroundColor: "#1e40af",
-                    justifyContent: "center",
-                    alignItems: "center",
-                    marginRight: 12,
-                  }}
-                >
-                  <Text
-                    style={{
-                      ...typeStyle("body"),
-                      fontWeight: "bold",
-                      color: colors.appBody,
-                      textAlign: "center",
-                    }}
-                  >
-                    Confirm
-                  </Text>
-                </Pressable>
-                <Pressable
-                  onPress={() => setRevokeConfirm(false)}
-                  style={{
-                    width: 120,
-                    height: 36,
-                    borderRadius: 8,
-                    backgroundColor: colors.hover,
-                    justifyContent: "center",
-                    alignItems: "center",
-                  }}
-                >
-                  <Text
-                    style={{
-                      ...typeStyle("body"),
-                      color: colors.textPrimary,
-                      textAlign: "center",
-                    }}
-                  >
-                    Cancel
-                  </Text>
-                </Pressable>
-              </View>
-            </View>
-          ) : null}
-          {/* AI activity (P2, §2.5): the last few audit log entries.
-              Text lines, not focusable. */}
-          <Text
-            style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 16 }}
-          >
-            AI activity
-          </Text>
-          {auditLines.length > 0 ? (
-            auditLines.map((line, i) => (
-              <Text
-                key={i}
                 style={{
                   ...typeStyle("body"),
                   color: colors.textSecondary,
                   marginTop: 4,
                 }}
               >
-                {/* Phase 2: audit lines from a relay session carry
-                    " via=relay" — they show a "remote" badge (the
-                    lines render as plain Text, so the badge is a
-                    suffix, not a separate View). */}
-                {line.includes("via=relay") ? line + " · remote" : line}
+                The display compositor could not be reached. Output configuration is
+                disabled.
               </Text>
-            ))
-          ) : (
-            <Text
-              style={{ ...typeStyle("body"), color: colors.textSecondary, marginTop: 4 }}
-            >
-              No AI activity yet.
-            </Text>
-          )}
-          <Text
-            style={{
-              ...typeStyle("title2"),
-              fontWeight: "bold",
-              color: colors.textPrimary,
-              marginTop: 24,
-            }}
-          >
-            Power
-          </Text>
-          <Text style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 8 }}>
-            Shut down or restart SevynOS.
-          </Text>
-          <View style={{ flexDirection: "row", marginTop: 12 }}>
+            </>,
+          )
+        ) : (
+          <View>
+            {card(
+              <>
+                <Text style={{ ...typeStyle("body"), color: colors.textPrimary }}>
+                  {displayStatus.mode === "extend"
+                    ? "Extended desktop — windows live across the displays."
+                    : "Mirrored — every display shows the same scene."}
+                </Text>
+                <View style={{ flexDirection: "row", marginTop: 12 }}>
+                  {segmentedControl(
+                    [
+                      { label: "Mirror", value: "mirror" },
+                      { label: "Extend", value: "extend" },
+                    ],
+                    displayModePref,
+                    (v) => setDisplayModeTo(v),
+                  )}
+                </View>
+                {displayModePref === "extend" ? (
+                  <View>
+                    <Text
+                      style={{
+                        ...typeStyle("body"),
+                        color: colors.textPrimary,
+                        marginTop: 12,
+                      }}
+                    >
+                      Second display goes on the:
+                    </Text>
+                    <View style={{ flexDirection: "row", marginTop: 12 }}>
+                      {segmentedControl(
+                        [
+                          { label: "Left", value: "left" },
+                          { label: "Right", value: "right" },
+                        ],
+                        displaySidePref,
+                        (v) => setDisplaySideTo(v),
+                      )}
+                    </View>
+                  </View>
+                ) : null}
+              </>,
+            )}
+            {displayStatus.outputs.map((o) => displayOutputSection(o))}
+          </View>
+        )}
+      </View>
+    );
+  }
+
+  function renderPowerPane(): React.ReactElement {
+    return (
+      <View>
+        {paneTitle("Power", "Shut down or restart SevynOS.")}
+        {card(
+          <View style={{ flexDirection: "row" }}>
             <Pressable
               onPress={() => void shutdownSystem()}
               style={{
                 width: 120,
                 height: 36,
-                borderRadius: 8,
-                backgroundColor: colors.textPrimary,
+                borderRadius: 6,
+                backgroundColor: tokens.color.danger[mode],
                 justifyContent: "center",
                 alignItems: "center",
                 marginRight: 12,
@@ -2581,187 +3235,278 @@ export function Settings(): React.ReactElement {
                 style={{
                   ...typeStyle("body"),
                   fontWeight: "bold",
-                  color: colors.appBody,
+                  color: "#ffffff",
                   textAlign: "center",
                 }}
               >
                 Shut Down
               </Text>
             </Pressable>
-            <Pressable
-              onPress={() => void restartSystem()}
-              style={{
-                width: 120,
-                height: 36,
-                borderRadius: 8,
-                backgroundColor: colors.hover,
-                justifyContent: "center",
-                alignItems: "center",
-              }}
-            >
-              <Text
-                style={{
-                  ...typeStyle("body"),
-                  color: colors.textPrimary,
-                  textAlign: "center",
-                }}
-              >
-                Restart
-              </Text>
-            </Pressable>
-          </View>
-          {powerMessage ? (
-            <Text
-              style={{ ...typeStyle("body"), color: colors.textSecondary, marginTop: 8 }}
-            >
-              {powerMessage}
-            </Text>
-          ) : null}
-          <Text
-            style={{
-              ...typeStyle("title2"),
-              fontWeight: "bold",
-              color: colors.textPrimary,
-              marginTop: 24,
-            }}
-          >
-            Appearance
-          </Text>
-          <Text style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 8 }}>
-            Mode: {themeMode === "light" ? "Light" : "Dark"}
-          </Text>
-          <Text style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 8 }}>
-            Light or dark across the shell and the apps. It applies when Settings closes
-            and is kept across reboots.
-          </Text>
-          <View style={{ flexDirection: "row", marginTop: 12 }}>
-            {displayPill("Light", themeMode === "light", () => setThemeModeTo("light"))}
-            {displayPill("Dark", themeMode === "dark", () => setThemeModeTo("dark"))}
-          </View>
-          {modeMessage ? (
-            <Text
-              style={{ ...typeStyle("body"), color: colors.textSecondary, marginTop: 8 }}
-            >
-              {modeMessage}
-            </Text>
-          ) : null}
-          <Text
-            style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 16 }}
-          >
-            Choose the desktop wallpaper. It applies when Settings closes and is kept
-            across reboots.
-          </Text>
-          <Text style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 8 }}>
-            Uploading your own photo is not supported yet — pick one of the built-in
-            styles below, including the Frost and Glow photos.
-          </Text>
-          <View style={{ flexDirection: "row", marginTop: 12 }}>
-            {WALLPAPER_STYLES.map((s) => wallpaperStyleButton(s.label, s.value))}
-          </View>
-          {wallpaperStyle === "solid" ? (
-            <View>
-              <Text
-                style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 12 }}
-              >
-                Color:{" "}
-                {WALLPAPER_COLORS.find((c) => c.value === wallpaperColor)?.name ??
-                  wallpaperColor}
-              </Text>
-              <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
-                {WALLPAPER_COLORS.map((c) => wallpaperColorSwatch(c.name, c.value))}
-              </View>
-            </View>
-          ) : null}
-          {wallpaperMessage ? (
-            <Text
-              style={{ ...typeStyle("body"), color: colors.textSecondary, marginTop: 8 }}
-            >
-              {wallpaperMessage}
-            </Text>
-          ) : null}
-          <Text
-            style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 16 }}
-          >
-            Accent: {ACCENTS.find((a) => a.value === accent)?.name ?? accent}
-          </Text>
-          <Text style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 8 }}>
-            The colour of folders and file icons, on the desktop and in Files. It applies
-            when Settings closes.
-          </Text>
-          <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
-            {ACCENTS.map((a) => accentSwatch(a.name, a.value, a.fill))}
-          </View>
-          {accentMessage ? (
-            <Text
-              style={{ ...typeStyle("body"), color: colors.textSecondary, marginTop: 8 }}
-            >
-              {accentMessage}
-            </Text>
-          ) : null}
-          <Text
-            style={{
-              ...typeStyle("title2"),
-              fontWeight: "bold",
-              color: colors.textPrimary,
-              marginTop: 24,
-            }}
-          >
-            Displays
-          </Text>
-          {displayStatus === null ? (
-            <Text
-              style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 8 }}
-            >
-              Display information is unavailable — the compositor could not be reached.
-            </Text>
-          ) : (
-            <View>
-              <Text
-                style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 8 }}
-              >
-                {displayStatus.mode === "extend"
-                  ? "Extended desktop — windows live across the displays."
-                  : "Mirrored — every display shows the same scene."}
-              </Text>
-              <View style={{ flexDirection: "row", marginTop: 12 }}>
-                {displayPill("Mirror", displayModePref === "mirror", () =>
-                  setDisplayModeTo("mirror"),
-                )}
-                {displayPill("Extend", displayModePref === "extend", () =>
-                  setDisplayModeTo("extend"),
-                )}
-              </View>
-              {displayModePref === "extend" ? (
-                <View>
-                  <Text
+            {secondaryButton("Restart", () => void restartSystem(), true)}
+          </View>,
+        )}
+      </View>
+    );
+  }
+
+  function renderSoundPane(): React.ReactElement {
+    return (
+      <View>
+        {paneTitle("Sound", "Output volume for this device.")}
+        {volumeError
+          ? card(
+              <>
+                <Text
+                  style={{
+                    ...typeStyle("body"),
+                    fontWeight: "bold",
+                    color: colors.textPrimary,
+                  }}
+                >
+                  Audio is unavailable
+                </Text>
+                <Text
+                  style={{
+                    ...typeStyle("body"),
+                    color: colors.textSecondary,
+                    marginTop: 4,
+                  }}
+                >
+                  The audio service could not be reached, so the volume cannot be read or
+                  changed here.
+                </Text>
+              </>,
+            )
+          : volume === null
+            ? card(
+                <Text style={{ ...typeStyle("body"), color: colors.textSecondary }}>
+                  Reading volume…
+                </Text>,
+              )
+            : card(
+                <>
+                  <View style={{ flexDirection: "row", alignItems: "center" }}>
+                    <Text
+                      style={{ ...typeStyle("body"), color: colors.textPrimary, flex: 1 }}
+                    >
+                      Output volume
+                    </Text>
+                    <Pressable
+                      onPress={() => {
+                        if (volume > 0) setVolumeTo(volume - 10);
+                      }}
+                      style={{
+                        width: 32,
+                        height: 32,
+                        borderRadius: 6,
+                        backgroundColor: colors.hover,
+                        opacity: volume === 0 ? 0.4 : 1,
+                        justifyContent: "center",
+                        alignItems: "center",
+                      }}
+                    >
+                      <Text
+                        style={{
+                          ...typeStyle("title2"),
+                          fontWeight: "bold",
+                          color: colors.textPrimary,
+                          textAlign: "center",
+                        }}
+                      >
+                        -
+                      </Text>
+                    </Pressable>
+                    <Text
+                      style={{
+                        ...typeStyle("body"),
+                        fontWeight: "bold",
+                        color: colors.textPrimary,
+                        width: 48,
+                        textAlign: "center",
+                      }}
+                    >
+                      {volume}%
+                    </Text>
+                    <Pressable
+                      onPress={() => {
+                        if (volume < 100) setVolumeTo(volume + 10);
+                      }}
+                      style={{
+                        width: 32,
+                        height: 32,
+                        borderRadius: 6,
+                        backgroundColor: colors.hover,
+                        opacity: volume === 100 ? 0.4 : 1,
+                        justifyContent: "center",
+                        alignItems: "center",
+                      }}
+                    >
+                      <Text
+                        style={{
+                          ...typeStyle("title2"),
+                          fontWeight: "bold",
+                          color: colors.textPrimary,
+                          textAlign: "center",
+                        }}
+                      >
+                        +
+                      </Text>
+                    </Pressable>
+                  </View>
+                  <View
                     style={{
-                      ...typeStyle("body"),
-                      color: colors.textPrimary,
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "space-between",
                       marginTop: 12,
                     }}
                   >
-                    Second display goes on the:
-                  </Text>
-                  <View style={{ flexDirection: "row" }}>
-                    {displayPill("Left", displaySidePref === "left", () =>
-                      setDisplaySideTo("left"),
-                    )}
-                    {displayPill("Right", displaySidePref === "right", () =>
-                      setDisplaySideTo("right"),
-                    )}
+                    <Text style={{ ...typeStyle("body"), color: colors.textPrimary }}>
+                      Mute
+                    </Text>
+                    {toggleSwitch(muted, () => toggleMute())}
                   </View>
+                  <Text
+                    style={{
+                      ...typeStyle("body"),
+                      color: colors.textSecondary,
+                      marginTop: 12,
+                    }}
+                  >
+                    Input volume is not adjustable from Settings yet — SevynOS exposes no
+                    system input-volume setting.
+                  </Text>
+                </>,
+              )}
+      </View>
+    );
+  }
+
+  function renderPane(): React.ReactElement {
+    switch (pane) {
+      case "about":
+        return renderAboutPane();
+      case "datetime":
+        return renderDateTimePane();
+      case "channel":
+        return renderChannelPane();
+      case "code":
+        return renderCodePane();
+      case "wifi":
+        return renderWifiPane();
+      case "relay":
+        return renderRelayPane();
+      case "ai":
+        return renderAiPane();
+      case "agent":
+        return renderAgentPane();
+      case "activity":
+        return renderActivityPane();
+      case "appearance":
+        return renderAppearancePane();
+      case "displays":
+        return renderDisplaysPane();
+      case "power":
+        return renderPowerPane();
+      case "sound":
+        return renderSoundPane();
+      case "notifications":
+        return placeholderPane(
+          "Notifications",
+          "Notifications are not available yet.",
+          "SevynOS does not expose a Do Not Disturb or banner setting yet, so there is nothing to configure here.",
+        );
+      case "privacy":
+        return placeholderPane(
+          "Privacy & Security",
+          "Privacy & Security is not available yet.",
+          "SevynOS does not expose a per-app permission store yet, so there is nothing to configure here. AI actions are logged in AI Activity.",
+        );
+      case "accessibility":
+        return placeholderPane(
+          "Accessibility",
+          "Accessibility is not available yet.",
+          "Text scaling and high contrast have no system setting behind them yet, so there is nothing to configure here.",
+        );
+    }
+  }
+
+  // The sidebar search filters rows by label (case-insensitive);
+  // a group with no matches hides its header too.
+  const query = navSearch.trim().toLowerCase();
+  const visibleGroups = NAV_GROUPS.map((g) => ({
+    title: g.title,
+    items: g.items.filter((it) => query === "" || it.label.toLowerCase().includes(query)),
+  })).filter((g) => g.items.length > 0);
+
+  return (
+    <View
+      style={{
+        flex: 1,
+        flexDirection: "row",
+        backgroundColor: colors.appBody,
+      }}
+    >
+      {/* Sidebar: 220px, search on top, grouped nav below. The
+          dark fill is the mockup's #1A2234 (REPORT.md §5) — there
+          is no sidebar token; light reuses the hover token. */}
+      <View
+        style={{
+          width: 220,
+          backgroundColor: mode === "light" ? "#F3F4F6" : "#1A2234",
+        }}
+      >
+        <TextInput
+          value={navSearch}
+          onChangeText={setNavSearch}
+          placeholder="Search"
+          autoCapitalize="none"
+          autoCorrect={false}
+          style={{
+            height: 32,
+            backgroundColor: colors.surface,
+            borderRadius: 6,
+            paddingLeft: 12,
+            paddingRight: 12,
+            margin: 8,
+            ...typeStyle("body"),
+            color: colors.textPrimary,
+          }}
+        />
+        <ScrollView style={{ flex: 1 }}>
+          <View style={{ paddingBottom: 12 }}>
+            {visibleGroups.map((g) => (
+              <View key={g.title}>
+                <View
+                  style={{
+                    height: 24,
+                    marginTop: 12,
+                    paddingLeft: 12,
+                    paddingRight: 8,
+                    justifyContent: "center",
+                  }}
+                >
+                  <Text
+                    style={{
+                      ...typeStyle("caption"),
+                      fontWeight: "bold",
+                      color: colors.textMuted,
+                    }}
+                  >
+                    {g.title.toUpperCase()}
+                  </Text>
                 </View>
-              ) : null}
-              {displayStatus.outputs.map((o) => displayOutputSection(o))}
-            </View>
-          )}
-          {displayMessage ? (
-            <Text
-              style={{ ...typeStyle("body"), color: colors.textSecondary, marginTop: 8 }}
-            >
-              {displayMessage}
-            </Text>
-          ) : null}
+                {g.items.map((it) => navRow(it.id, it.label))}
+              </View>
+            ))}
+          </View>
+        </ScrollView>
+      </View>
+      <View style={{ width: 1, backgroundColor: colors.border }} />
+      <ScrollView style={{ flex: 1 }}>
+        <View style={{ padding: 24 }}>
+          {statusBanner()}
+          {renderPane()}
         </View>
       </ScrollView>
     </View>

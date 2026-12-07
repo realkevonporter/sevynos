@@ -15,9 +15,10 @@
 //      is refused (allowed=0 denied=2, AID DENIED lines for
 //      app.uninstall + system.reboot), nothing reaches appd, and
 //      files is still installed.
-//   4. Swap through the Settings UI: Tab x11 to plan-ai + Enter, the
-//      SETTINGS ai=plan-ai log line, and the aid control serial
-//      reads the new selection back (STATUS).
+//   4. Swap through the Settings UI: the AI Assistant pane is opened
+//      from the sidebar, then the plan-ai pill is clicked (found by
+//      colour); the SETTINGS ai=plan-ai log line, and the aid control
+//      serial reads the new selection back (STATUS).
 //   5. Backend B (plan-ai) via the Terminal, same boot, no rebuild:
 //      `ai ask list open files and set the volume to 55` plans the goal
 //      differently (allowed=3: LIST + LAUNCH + SET) and drives it.
@@ -280,6 +281,56 @@ function findWindowHeader(img, before = null) {
     if (fresh < NEW_WINDOW_MIN_NEW_BODY_PX) return null;
   }
   return { top, bottom, left, right };
+}
+
+// Two-pane redesign: the AI backends live in the AI Assistant pane
+// as discrete option pills — 32px tall, the active pill
+// accent-filled, the inactive ones hover-filled (#374151 in dark
+// mode). The pills sit in one row: echo-ai (active), Muse, plan-ai.
+// Find the pills row (the topmost #374151 run in the band below the
+// pane title) and take its LAST run — plan-ai, the rightmost
+// inactive pill. The band is the content pane only (x from the
+// sidebar's right edge), so the sidebar's search input (also
+// #374151) never matches; the key-entry buttons below the pills sit
+// outside the band. Measured on the mock render: pills app y
+// 98..130, plan-ai app x 421..501, centre app (461, 114). Returns
+// the pill centre {x, y} or null.
+function findPlanAiButton(img, header) {
+  const { width: W, pixels } = img;
+  const y0 = header.top + 100;
+  const y1 = header.top + 260;
+  const x0 = header.left + 220;
+  const x1 = header.left + 700;
+  for (let y = y0; y < y1; y++) {
+    let lastRun = null;
+    let runStart = -1;
+    let runEnd = -1;
+    for (let x = x0; x <= x1; x++) {
+      let isBtn = false;
+      if (x < x1) {
+        const i = (y * W + x) * 3;
+        isBtn =
+          Math.abs(pixels[i] - 55) <= 10 &&
+          Math.abs(pixels[i + 1] - 65) <= 10 &&
+          Math.abs(pixels[i + 2] - 81) <= 10;
+      }
+      if (isBtn) {
+        if (runStart < 0) runStart = x;
+        runEnd = x;
+      } else if (runStart >= 0) {
+        if (runEnd - runStart >= 40) {
+          lastRun = { x: Math.round((runStart + runEnd) / 2), y };
+        }
+        runStart = -1;
+        runEnd = -1;
+      }
+    }
+    if (lastRun) {
+      lastRun.y = y + 16;
+      return lastRun;
+    }
+  }
+  return null;
 }
 
 // --- QMP client ---
@@ -1005,8 +1056,8 @@ async function main() {
     check("boundary: files is still installed", !!listed, listed || "");
   }
 
-  // 4. Swap through the Settings UI: Tab x11 to plan-ai + Enter, then
-  // read the new selection back over the aid control serial.
+  // 4. Swap through the Settings UI: click plan-ai in the AI Assistant
+  // pane, then read the new selection back over the aid control serial.
   // The before-frame is the finder's proof the window appeared for
   // this launch (see findWindowHeader).
   const shotBeforeSettings = await shot(
@@ -1041,31 +1092,39 @@ async function main() {
     await click();
     await sleep(300);
   }
-  // M9: the Wi-Fi section comes first in Settings, so its Scan button
-  // is focusable before the channel buttons — the focus order is now
-  // [—, ▢, X, Scan, Nightly, Stable, Sync Now, Timezone, Apply,
-  // echo-ai, muse-ai, plan-ai] (#134's Date & Time section sits after
-  // the channel buttons, adding Sync Now, the timezone input, and
-  // Apply there). Tab x12 -> plan-ai. (P0 added the muse-ai button
-  // between echo-ai and plan-ai; its key input + Save + Clear sit
-  // AFTER plan-ai, so they do not move the count. The wallpaper PR's
-  // Appearance section appends 4 style buttons AFTER plan-ai, so x12
-  // still holds — anything after plan-ai is unaffected.)
-  await key("tab");
-  await key("tab");
-  await key("tab");
-  await key("tab");
-  await key("tab");
-  await key("tab");
-  await key("tab");
-  await key("tab");
-  await key("tab");
-  await key("tab");
-  await key("tab");
-  await key("tab");
+  // Two-pane redesign: the AI backends live in the AI Assistant pane,
+  // not the default Wi-Fi pane — click its sidebar row first (row
+  // centre measured on the mock render: app (110, 364), i.e. 404px
+  // below the window top with the 40px title bar), then re-shoot and
+  // click the plan-ai pill found by colour. Click, don't Tab-count:
+  // M4's own comments document Tab-counting flaking under TCG load,
+  // and the focus order changed with the redesign (the sidebar search
+  // + 16 nav rows precede the content pane). If the finder misses the
+  // pill, the waitForLog below fails honestly — no Tab fallback.
+  if (settingsHeader) {
+    await moveTo(
+      settingsHeader.left + 110,
+      settingsHeader.top + 404,
+      shotSettings.width,
+      shotSettings.height,
+    );
+    await sleep(300);
+    await click();
+    await sleep(300);
+  }
   {
     const before = logLines(b.logPath).length;
-    await key("ret");
+    const shotAi = await shot(b.qmp, join(OUT, "m4.5-shot-settings-ai.ppm"));
+    const aiHeader = findWindowHeader(shotAi, shotBeforeSettings);
+    if (aiHeader) {
+      const btn = findPlanAiButton(shotAi, aiHeader);
+      if (btn) {
+        await moveTo(btn.x, btn.y, shotAi.width, shotAi.height);
+        await sleep(300);
+        await click();
+        await sleep(300);
+      }
+    }
     const hit = await waitForLog(b.logPath, /SETTINGS ai=plan-ai/, 15000, before);
     check("settings: plan-ai applies (SETTINGS ai=plan-ai)", !!hit, hit || "");
     const st = await aidCmd(

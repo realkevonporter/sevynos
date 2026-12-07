@@ -2124,11 +2124,11 @@ async function main() {
   // probed from the ops log, and a display digit cannot be proven
   // from pixels). Each run's ops land in the serial log; latestOps
   // reads the newest screen.
-  const appRun = async (id, extra, seconds = 8, waitComplete = false) => {
+  const appRun = async (id, extra, seconds = 8, waitComplete = false, height = 500) => {
     const before = logLines(b.logPath).length;
     const ok = await termCmd(
       b,
-      `app run ${id} --seconds ${seconds} --width 800 --height 500 --out /tmp/m9-ops-${id}.json ${extra}`,
+      `app run ${id} --seconds ${seconds} --width 800 --height ${height} --out /tmp/m9-ops-${id}.json ${extra}`,
     );
     if (!ok) return null;
     if (waitComplete) {
@@ -2172,9 +2172,19 @@ async function main() {
     return ops;
   };
   const opsTexts = (ops) => (ops?.texts || []).map((t) => t.t);
+  // Two-pane redesign: the sections live in sidebar panes — the
+  // default pane is Wi-Fi, and Update Channel / Power need a tap on
+  // their nav row. Three headless runs at height 800 (the whole
+  // ~744px sidebar fits, so no scrolling is needed to reach Power):
+  // run 1 is the default Wi-Fi pane; run 2 taps Update Channel and
+  // asserts the channel line; run 3 taps Power and asserts the
+  // power buttons. The no-✕ check stays on run 1.
   const settingsOps = await appRun(
     "settings",
     "--name Settings --color #6b7280 --glyph S --permissions cli.exec",
+    8,
+    false,
+    800,
   );
   const settingsTexts = opsTexts(settingsOps);
   check(
@@ -2191,16 +2201,58 @@ async function main() {
       ),
     settingsOps ? `${settingsTexts.length} texts` : "no ops",
   );
+  // Update Channel pane: tap the nav row (coords from run 1's ops),
+  // read the channel line off the final screen.
+  const channelCenter = settingsOps ? textCenter(settingsOps, "Update Channel") : null;
+  const channelTap = channelCenter
+    ? pressableFor(settingsOps, channelCenter.x, channelCenter.y)
+    : null;
+  let channelTexts = [];
+  if (channelTap) {
+    await termCmd(
+      b,
+      `files write /tmp/m9-in-settings-channel.txt 1000 tap ${Math.round(channelTap.x)} ${Math.round(channelTap.y)}`,
+    );
+    const channelOps = await appRun(
+      "settings",
+      "--name Settings --color #6b7280 --glyph S --permissions cli.exec --input /tmp/m9-in-settings-channel.txt",
+      10,
+      true,
+      800,
+    );
+    channelTexts = opsTexts(channelOps);
+  }
   check(
-    "m9: Settings still shows the update channel below Wi-Fi",
-    settingsTexts.some((t) => t.includes("Channel: nightly")),
+    "m9: Settings shows the update channel in its pane",
+    channelTexts.some((t) => t.includes("Channel: nightly")),
+    `${channelTexts.length} texts`,
   );
+  // Power pane: same tap-then-read pattern.
+  const powerCenter = settingsOps ? textCenter(settingsOps, "Power") : null;
+  const powerTap = powerCenter
+    ? pressableFor(settingsOps, powerCenter.x, powerCenter.y)
+    : null;
+  let powerTexts = [];
+  if (powerTap) {
+    await termCmd(
+      b,
+      `files write /tmp/m9-in-settings-power.txt 1000 tap ${Math.round(powerTap.x)} ${Math.round(powerTap.y)}`,
+    );
+    const powerOps = await appRun(
+      "settings",
+      "--name Settings --color #6b7280 --glyph S --permissions cli.exec --input /tmp/m9-in-settings-power.txt",
+      10,
+      true,
+      800,
+    );
+    powerTexts = opsTexts(powerOps);
+  }
   check(
     "shutdown: Settings shows the Power section (Shut Down + Restart)",
-    settingsTexts.includes("Power") &&
-      settingsTexts.includes("Shut Down") &&
-      settingsTexts.includes("Restart"),
-    `${settingsTexts.length} texts`,
+    powerTexts.includes("Power") &&
+      powerTexts.includes("Shut Down") &&
+      powerTexts.includes("Restart"),
+    `${powerTexts.length} texts`,
   );
   // Icons: the title-bar close is a drawn symbol now, not a ✕ text —
   // the headless ops carry no ✕ text anywhere in the Settings screen.
