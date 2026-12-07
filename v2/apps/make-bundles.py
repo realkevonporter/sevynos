@@ -12,11 +12,12 @@ it), then for each app writes <id>.sevyn (zip: manifest.json + app.hbc
     private key is kept in the build temp dir and never shipped.
   - store: signed with the same image keypair (a stock app, not a
     protected system app — the loader trusts it as stock).
-  - terminal, settings, files, browser, music, store: permission
-    cli.exec (they run the `sevyn` CLI through the host's Sevyn.exec
-    bridge) and each ships its OWN bundle (M4: terminal.hbc,
-    settings.hbc, files.hbc; M5: browser.hbc; music.hbc for the Music
-    app on native audiod; store.hbc for the P7 App Store).
+  - terminal, settings, files, browser, music, store, photos:
+    permission cli.exec (they run the `sevyn` CLI through the
+    host's Sevyn.exec bridge) and each ships its OWN bundle (M4:
+    terminal.hbc, settings.hbc, files.hbc; M5: browser.hbc;
+    music.hbc for the Music app on native audiod; store.hbc for
+    the P7 App Store; photos.hbc for the Photos redesign).
   - every other stock app: unsigned, no permissions, the template hbc.
 
 Also writes the harness fixtures to the test-bundles dir:
@@ -79,6 +80,11 @@ OVERRIDES = {
     # Music is a real app with its own hbc (native audiod via the
     # SevynAudio adapter): cli.exec for the files-list fallback only.
     "music": {"permissions": ["cli.exec"]},
+    # Photos is a real app with its own hbc (redesign, REPORT.md §7):
+    # Library / Albums / Memories + viewer over `sevyn files`, so it
+    # holds cli.exec. The store catalog's permissions update rides
+    # with the next P8 deploy, not this repo change.
+    "photos": {"permissions": ["cli.exec"]},
     # Notes is a template app (no own hbc) — multi-instance like
     # Files/Terminal/Browser, so it gets the flag here.
     "notes": {"permissions": ["cli.exec"], "singleInstance": False},
@@ -197,6 +203,8 @@ def main():
                     help="music app.hbc (defaults to the template)")
     ap.add_argument("--store-hbc", default=None,
                     help="store app.hbc (defaults to the template)")
+    ap.add_argument("--photos-hbc", default=None,
+                    help="photos app.hbc (defaults to the template)")
     ap.add_argument("--mini-player-hbc", default=None,
                     help="music mini player app.hbc (defaults to the template)")
     ap.add_argument("--out", required=True, help="stock bundles dir")
@@ -209,8 +217,9 @@ def main():
     # M4 real apps ship their own bundles; M10's two comms apps
     # share one comms.hbc; Camera ships its own camera.hbc; Music ships
     # its own music.hbc; the P6 mini player ships its own
-    # mini-player.hbc; the P7 Store ships its own store.hbc; anything
-    # without one falls back to the template (the other four stock apps).
+    # mini-player.hbc; the P7 Store ships its own store.hbc; Photos
+    # ships its own photos.hbc (redesign); anything without one falls
+    # back to the template (the other three stock apps).
     hbc_for = {
         "terminal": (Path(args.terminal_hbc).read_bytes()
                      if args.terminal_hbc else hbc),
@@ -234,6 +243,8 @@ def main():
                               if args.mini_player_hbc else hbc),
         "store": (Path(args.store_hbc).read_bytes()
                   if args.store_hbc else hbc),
+        "photos": (Path(args.photos_hbc).read_bytes()
+                   if args.photos_hbc else hbc),
     }
     out_dir = Path(args.out)
     trusted_dir = Path(args.trusted_keys_dir)

@@ -331,6 +331,30 @@ function layoutNode(
       childStretchW,
       childStretchH,
     );
+    if (abs) {
+      // Yoga parity: an absolute child with no top is placed by its
+      // bottom offset (and no left by its right offset) — real Yoga
+      // does this; the mock used to pin every absolute child to the
+      // parent's top-left, so a bottom-anchored bar (Photos' action
+      // bar, Camera's control strip, Calls' self-view) landed on the
+      // top bar instead. The child's size is only known after
+      // layout, so the adjustment happens here; the descendants'
+      // layouts are parent-relative, so shifting the child's own
+      // layout is enough. The layout is parent-relative, so the
+      // parent's origin cancels out of the placement.
+      const top = dim(cs.top, ph);
+      const bottom = dim(cs.bottom, ph);
+      if (top == null && bottom != null) {
+        const parentH = ph != null ? ph : h;
+        if (parentH != null) cl.y = parentH - bottom - cl.height;
+      }
+      const left = dim(cs.left, pw);
+      const right = dim(cs.right, pw);
+      if (left == null && right != null) {
+        const parentW = pw != null ? pw : w;
+        if (parentW != null) cl.x = parentW - right - cl.width;
+      }
+    }
     if (!abs) {
       if (row) cx += cl.width + mL + mR;
       else cy += cl.height + mT + mB;

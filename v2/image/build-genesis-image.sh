@@ -695,7 +695,8 @@ fi
 # Terminal, Settings, Files are real apps with their own .hbc (M4);
 # Browser is a real app with its own .hbc (M5); Camera is a real app
 # with its own .hbc (native camd); Music is a real app with its own
-# .hbc (native audiod); the other five stock apps share the one
+# .hbc (native audiod); Photos is a real app with its own .hbc
+# (redesign, REPORT.md §7); the other three stock apps share the one
 # template .hbc (identity comes from the host at runtime); the crash
 # .hbc is the harness's crash fixture.
 # make-bundles.py signs terminal with a fresh per-image Ed25519
@@ -717,6 +718,7 @@ fi
 (cd "$APPS_DIR" && node build-app.mjs --entry mini-player --hermesc "$PREFIX/bin/hermesc" --out "$BUILD_TMP/app-dist")
 (cd "$APPS_DIR" && node build-app.mjs --entry comms --hermesc "$PREFIX/bin/hermesc" --out "$BUILD_TMP/app-dist")
 (cd "$APPS_DIR" && node build-app.mjs --entry store --hermesc "$PREFIX/bin/hermesc" --out "$BUILD_TMP/app-dist")
+(cd "$APPS_DIR" && node build-app.mjs --entry photos --hermesc "$PREFIX/bin/hermesc" --out "$BUILD_TMP/app-dist")
 [ -f "$BUILD_TMP/app-dist/app.hbc" ] || { echo "error: app.hbc not built" >&2; exit 1; }
 [ -f "$BUILD_TMP/app-dist/crash.hbc" ] || { echo "error: crash.hbc not built" >&2; exit 1; }
 [ -f "$BUILD_TMP/app-dist/terminal.hbc" ] || { echo "error: terminal.hbc not built" >&2; exit 1; }
@@ -729,6 +731,7 @@ fi
 [ -f "$BUILD_TMP/app-dist/mini-player.hbc" ] || { echo "error: mini-player.hbc not built" >&2; exit 1; }
 [ -f "$BUILD_TMP/app-dist/comms.hbc" ] || { echo "error: comms.hbc not built" >&2; exit 1; }
 [ -f "$BUILD_TMP/app-dist/store.hbc" ] || { echo "error: store.hbc not built" >&2; exit 1; }
+[ -f "$BUILD_TMP/app-dist/photos.hbc" ] || { echo "error: photos.hbc not built" >&2; exit 1; }
 python3 "$APPS_DIR/make-bundles.py" \
   --hbc "$BUILD_TMP/app-dist/app.hbc" \
   --crash-hbc "$BUILD_TMP/app-dist/crash.hbc" \
@@ -742,6 +745,7 @@ python3 "$APPS_DIR/make-bundles.py" \
   --mini-player-hbc "$BUILD_TMP/app-dist/mini-player.hbc" \
   --comms-hbc "$BUILD_TMP/app-dist/comms.hbc" \
   --store-hbc "$BUILD_TMP/app-dist/store.hbc" \
+  --photos-hbc "$BUILD_TMP/app-dist/photos.hbc" \
   --out "$BUILD_TMP/pristine" \
   --trusted-keys-dir "$BUILD_TMP/trusted-keys" \
   --test-bundles-dir "$BUILD_TMP/test-bundles"
