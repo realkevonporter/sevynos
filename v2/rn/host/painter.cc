@@ -11,7 +11,10 @@
 
 #include <ft2build.h>
 #include FT_FREETYPE_H
-#include <png.h>
+// B1d: PNG + JPEG decoding lives in image-decode.h (libpng for PNG,
+// the vendored stb_image for JPEG) — shared with the RN ImageManager,
+// so the painter and the manager never drift apart on what decodes.
+#include "image-decode.h"
 
 #include "../../camera/camera-frame.h"
 // Video frame segments: the canonical constants live in
@@ -620,42 +623,16 @@ std::shared_ptr<Painter::Image> Painter::loadImage(const std::string& path) {
     if (e.first == path)
       return e.second;
   auto img = std::make_shared<Image>();
-  FILE* fp = fopen(path.c_str(), "rb");
-  if (!fp)
+  // B1d: PNG + JPEG through the shared decoder (image-decode.h) — the
+  // format is sniffed from the magic bytes, so the extension never
+  // matters. A file that is neither decodes to nullptr and the image
+  // op draws nothing, as before.
+  DecodedImage decoded;
+  if (!decodeImageFile(path, decoded))
     return nullptr;
-  png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr,
-                                           nullptr, nullptr);
-  if (!png) {
-    fclose(fp);
-    return nullptr;
-  }
-  png_infop info = png_create_info_struct(png);
-  if (!info) {
-    png_destroy_read_struct(&png, nullptr, nullptr);
-    fclose(fp);
-    return nullptr;
-  }
-  if (setjmp(png_jmpbuf(png))) {
-    png_destroy_read_struct(&png, &info, nullptr);
-    fclose(fp);
-    return nullptr;
-  }
-  png_init_io(png, fp);
-  png_read_info(png, info);
-  png_set_expand(png);
-  png_set_strip_16(png);
-  png_set_gray_to_rgb(png);
-  png_set_add_alpha(png, 0xff, PNG_FILLER_AFTER);
-  png_read_update_info(png, info);
-  img->w = (int)png_get_image_width(png, info);
-  img->h = (int)png_get_image_height(png, info);
-  img->rgba.resize((size_t)img->w * img->h * 4);
-  std::vector<png_bytep> rows(img->h);
-  for (int y = 0; y < img->h; y++)
-    rows[y] = img->rgba.data() + (size_t)y * img->w * 4;
-  png_read_image(png, rows.data());
-  png_destroy_read_struct(&png, &info, nullptr);
-  fclose(fp);
+  img->w = decoded.w;
+  img->h = decoded.h;
+  img->rgba = std::move(decoded.rgba);
   imageCache_.push_back({path, img});
   return img;
 }

@@ -6,12 +6,15 @@
 #include <cstring>
 
 #include <react/renderer/attributedstring/AttributedStringBox.h>
+#include <react/renderer/components/image/ImageProps.h>
+#include <react/renderer/components/image/ImageState.h>
 #include <react/renderer/components/text/ParagraphState.h>
 #include <react/renderer/components/view/BaseViewProps.h>
 #include <react/renderer/components/view/primitives.h>
 #include <react/renderer/core/ConcreteState.h>
 
 #include "common.h"
+#include "sevyn-image-manager.h"
 
 namespace sevyn::fabric {
 
@@ -172,7 +175,8 @@ void SevynMount::emitNode(
     auto* props = dynamic_cast<const facebook::react::BaseViewProps*>(view.props.get());
     if (props != nullptr && frame.size.width > 0 && frame.size.height > 0) {
       // Background rect (a View is a rect; an Image is an image rect
-      // whose pixels are B1d's — B1c emits the rect only).
+      // whose pixels the Image branch below emits — the rect is the
+      // background behind the image, as in CSS).
       if (props->backgroundColor) {
         uint32_t rgba = colorToRgba(*props->backgroundColor);
         if (((rgba >> 0) & 0xff) != 0) {
@@ -186,6 +190,83 @@ void SevynMount::emitNode(
           op.radius = props->resolveBorderMetrics(view.layoutMetrics)
                            .borderRadii.topLeft.horizontal;
           op.nodeId = isPressable(view) ? (int)view.tag : -1;
+          ops.push_back(op);
+        }
+      }
+    }
+
+    if (componentName == "Image" && frame.size.width > 0 &&
+        frame.size.height > 0) {
+      // B1d: an Image is an image rect — its pixels come from the
+      // ImageManager (file sources, decoded at layout) or the live
+      // SHM frames (live sources). The source lives in the node's
+      // ImageState (set at layout by
+      // ImageShadowNode::updateStateIfNeeded through the
+      // SevynImageManager); a node that was never laid out has no
+      // state, so fall back to the props' first source. A node with
+      // no source at all emits nothing (B1c's rect-only behaviour
+      // for a sourceless Image). The mapping mirrors the
+      // reconciler's (sevyn-renderer.js): camera:live /
+      // video:remote / video:live:N become the live ops, anything
+      // else that resolves to a local file becomes an image op, and
+      // a remote URI emits nothing (no fetcher yet).
+      facebook::react::ImageSource imageSource{};
+      bool haveSource = false;
+      auto* concreteState = dynamic_cast<
+          const facebook::react::ConcreteState<facebook::react::ImageState>*>(
+          view.state.get());
+      if (concreteState != nullptr) {
+        imageSource = concreteState->getData().getImageSource();
+        haveSource = true;
+      } else {
+        auto* imageProps =
+            dynamic_cast<const facebook::react::ImageProps*>(view.props.get());
+        if (imageProps != nullptr && !imageProps->sources.empty()) {
+          imageSource = imageProps->sources.front();
+          haveSource = true;
+        }
+      }
+      if (haveSource) {
+        auto* imageProps =
+            dynamic_cast<const facebook::react::ImageProps*>(view.props.get());
+        // Cover-fit (CSS object-fit: cover) — the painter crops the
+        // source to the target aspect. Any other resizeMode keeps
+        // the legacy stretch (contain/center/repeat are B2: the
+        // painter implements cover vs stretch only).
+        bool cover = imageProps != nullptr &&
+            imageProps->resizeMode ==
+                facebook::react::ImageResizeMode::Cover;
+        sevyn::DrawOp op;
+        op.x = absX;
+        op.y = absY;
+        op.w = (float)frame.size.width;
+        op.h = (float)frame.size.height;
+        op.cover = cover;
+        op.nodeId = isPressable(view) ? (int)view.tag : -1;
+        const std::string& uri = imageSource.uri;
+        const char* kindName = nullptr;
+        if (SevynImageManager::isLiveSource(uri)) {
+          // Live camera / video preview (Camera.tsx): the painter
+          // reads the current frame from the SHM segment at paint
+          // time and the host re-presents on every new frame.
+          bool camera = uri == "camera:live";
+          op.kind = camera ? sevyn::DrawOp::Kind::LiveImage
+                           : sevyn::DrawOp::Kind::LiveVideoImage;
+          op.asset = SevynImageManager::liveSourceAsset(uri);
+          kindName = camera ? "liveImage" : "liveVideoImage";
+        } else {
+          std::string path =
+              SevynImageManager::resolveLocalPath(imageSource);
+          if (!path.empty()) {
+            op.kind = sevyn::DrawOp::Kind::Image;
+            op.asset = std::move(path);
+            kindName = "image";
+          }
+        }
+        if (kindName != nullptr) {
+          logLine("FABRIC mount image tag=%d %s asset=%s %.0fx%.0f",
+                  (int)view.tag, kindName, op.asset.c_str(), (double)op.w,
+                  (double)op.h);
           ops.push_back(op);
         }
       }

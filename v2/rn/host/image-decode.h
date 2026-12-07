@@ -1,0 +1,212 @@
+// SevynOS v2 B1d — shared still-image decoding.
+//
+// One decode path for the two consumers that need pixels from a file:
+//   * the painter (v2/rn/host/painter.cc) — decodes by path at paint
+//     time, through its path-keyed cache;
+//   * the RN ImageManager (v2/rn/host/fabric/sevyn-image-manager.cc)
+//     — decodes by resolved source URI at Fabric layout time, through
+//     its URI-keyed cache.
+// PNG stays on libpng (the painter's existing decoder, behaviour
+// unchanged — same transforms, same RGBA output); JPEG is decoded by
+// the vendored stb_image (v2/rn/host/third_party/stb_image.h, v2.34,
+// public domain — the repo already vendors stb code in
+// v2/audio/third_party/). libjpeg-turbo is the future swap: it is
+// already in the image for camd, but wiring it into the host would
+// touch all 11 inline host builds in v2/image/build-m*-image.sh plus
+// their workflow apt lists — a follow-up for Kevon's call, not B1d.
+// The backend lives behind decodeImageFile/decodeImageBytes, so the
+// swap touches this file only. stb_image covers JPEG baseline +
+// progressive, 8-bit (12-bit/arithmetic JPEGs are not supported —
+// same as stock IJG lib per stb's own note).
+//
+// Header-only (all functions inline; stb_image is compiled static
+// per TU via STB_IMAGE_STATIC), so both the C++17 host target
+// (build-host.sh) and the C++20 Fabric target (fabric/CMakeLists.txt)
+// can include it without a shared object or duplicate symbols. The
+// stb include is wrapped in a diagnostic push/pop: stb_image.h is
+// not -Wall/-Wextra-clean and the Fabric target builds with -Werror.
+#pragma once
+
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include <png.h>
+
+// stb_image: static per TU (STB_IMAGE_STATIC) so every includer gets
+// its own copy — no duplicate symbols when both the host and the
+// Fabric target include this header. JPEG only (STBI_ONLY_JPEG):
+// PNG stays on libpng (see the header comment).
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wall"
+#pragma GCC diagnostic ignored "-Wextra"
+// stb_image.h declares/defines static helpers the JPEG-only build
+// never uses (GIF loader, zlib helpers, 16-bit probes) — -Wall's
+// -Wunused-function fires on them under -Werror, and the -Wall group
+// pragma above does not silence it, so ignore it by name.
+#pragma GCC diagnostic ignored "-Wunused-function"
+#define STB_IMAGE_STATIC
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_ONLY_JPEG
+#include "third_party/stb_image.h"
+#pragma GCC diagnostic pop
+
+namespace sevyn {
+
+// One decoded still image: straight-alpha RGBA, row-major, 4 bytes/px
+// (the painter's Image layout and the ImageManager's ImageResponse
+// payload — one struct so the two never drift apart).
+struct DecodedImage {
+  int w = 0;
+  int h = 0;
+  std::vector<uint8_t> rgba; // w*h*4 bytes
+};
+
+// Decode guard: a corrupt header can claim absurd dimensions — refuse
+// before allocating (the painter's old PNG path had no guard and
+// would try the allocation). 16K per side, 100M pixels total (400 MB
+// RGBA) covers every real photo with headroom.
+constexpr int kMaxImageDimension = 16384;
+constexpr long long kMaxImagePixels = 100000000LL;
+
+namespace detail {
+
+// PNG magic: 8 bytes. JPEG magic: SOI marker FF D8 FF.
+inline bool isPng(const uint8_t* data, size_t size) {
+  static const uint8_t kPngMagic[8] = {0x89, 'P', 'N', 'G',
+                                       0x0d, 0x0a, 0x1a, 0x0a};
+  return size >= 8 && std::memcmp(data, kPngMagic, 8) == 0;
+}
+inline bool isJpeg(const uint8_t* data, size_t size) {
+  return size >= 3 && data[0] == 0xff && data[1] == 0xd8 &&
+      data[2] == 0xff;
+}
+
+// libpng read callback over a memory buffer (one code path for file +
+// bytes: decodeImageFile slurps the file, then calls decodeImageBytes).
+struct PngMemoryReader {
+  const uint8_t* data = nullptr;
+  size_t size = 0;
+  size_t offset = 0;
+};
+inline void pngReadFromMemory(png_structp png, png_bytep out,
+                              png_size_t count) {
+  auto* reader = static_cast<PngMemoryReader*>(png_get_io_ptr(png));
+  if (reader->offset + count > reader->size)
+    png_error(png, "read past end of buffer");
+  std::memcpy(out, reader->data + reader->offset, count);
+  reader->offset += count;
+}
+
+// PNG via libpng — the painter's old transforms, verbatim (expand,
+// strip-16, gray-to-RGB, add opaque alpha), so PNG pixels are
+// byte-identical to before B1d.
+inline bool decodePngBytes(const uint8_t* data, size_t size,
+                           DecodedImage& out) {
+  png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr,
+                                           nullptr, nullptr);
+  if (!png)
+    return false;
+  png_infop info = png_create_info_struct(png);
+  if (!info) {
+    png_destroy_read_struct(&png, nullptr, nullptr);
+    return false;
+  }
+  if (setjmp(png_jmpbuf(png))) {
+    png_destroy_read_struct(&png, &info, nullptr);
+    return false;
+  }
+  PngMemoryReader reader{data, size, 0};
+  png_set_read_fn(png, &reader, pngReadFromMemory);
+  png_read_info(png, info);
+  png_set_expand(png);
+  png_set_strip_16(png);
+  png_set_gray_to_rgb(png);
+  png_set_add_alpha(png, 0xff, PNG_FILLER_AFTER);
+  png_read_update_info(png, info);
+  int w = (int)png_get_image_width(png, info);
+  int h = (int)png_get_image_height(png, info);
+  if (w <= 0 || h <= 0 || w > kMaxImageDimension ||
+      h > kMaxImageDimension || (long long)w * h > kMaxImagePixels) {
+    png_destroy_read_struct(&png, &info, nullptr);
+    return false;
+  }
+  out.w = w;
+  out.h = h;
+  out.rgba.resize((size_t)w * h * 4);
+  std::vector<png_bytep> rows((size_t)h);
+  for (int y = 0; y < h; y++)
+    rows[(size_t)y] = out.rgba.data() + (size_t)y * w * 4;
+  png_read_image(png, rows.data());
+  png_destroy_read_struct(&png, &info, nullptr);
+  return true;
+}
+
+// JPEG via stb_image. 4 channels requested: JPEG has no alpha, so stb
+// fills 255 — the same opaque-alpha RGBA the PNG path produces.
+inline bool decodeJpegBytes(const uint8_t* data, size_t size,
+                            DecodedImage& out) {
+  int w = 0, h = 0, channels = 0;
+  uint8_t* pixels = stbi_load_from_memory(data, (int)size, &w, &h,
+                                          &channels, 4);
+  if (!pixels)
+    return false;
+  bool ok = w > 0 && h > 0 && w <= kMaxImageDimension &&
+      h <= kMaxImageDimension &&
+      (long long)w * h <= kMaxImagePixels;
+  if (ok) {
+    out.w = w;
+    out.h = h;
+    out.rgba.assign(pixels, pixels + (size_t)w * h * 4);
+  }
+  stbi_image_free(pixels);
+  return ok;
+}
+
+} // namespace detail
+
+// Decode from memory, sniffing the format from the magic bytes — the
+// file extension never matters. False when the bytes are neither PNG
+// nor JPEG, or the image is corrupt / over the size guard.
+inline bool decodeImageBytes(const uint8_t* data, size_t size,
+                             DecodedImage& out) {
+  if (data == nullptr || size == 0 || size > 0x7fffffff)
+    return false;
+  if (detail::isPng(data, size))
+    return detail::decodePngBytes(data, size, out);
+  if (detail::isJpeg(data, size))
+    return detail::decodeJpegBytes(data, size, out);
+  return false;
+}
+
+// Decode from a filesystem path. The whole file is read first (a file
+// over 256 MB is refused outright — no image is that big, and the
+// slurp must stay bounded), then decoded from memory.
+inline bool decodeImageFile(const std::string& path, DecodedImage& out) {
+  FILE* fp = std::fopen(path.c_str(), "rb");
+  if (!fp)
+    return false;
+  constexpr long kMaxFileBytes = 256 * 1024 * 1024;
+  if (std::fseek(fp, 0, SEEK_END) != 0) {
+    std::fclose(fp);
+    return false;
+  }
+  long fileSize = std::ftell(fp);
+  if (fileSize < 0 || fileSize > kMaxFileBytes ||
+      std::fseek(fp, 0, SEEK_SET) != 0) {
+    std::fclose(fp);
+    return false;
+  }
+  std::vector<uint8_t> bytes;
+  bytes.reserve((size_t)fileSize);
+  uint8_t chunk[65536];
+  size_t n = 0;
+  while ((n = std::fread(chunk, 1, sizeof(chunk), fp)) > 0)
+    bytes.insert(bytes.end(), chunk, chunk + n);
+  std::fclose(fp);
+  return decodeImageBytes(bytes.data(), bytes.size(), out);
+}
+
+} // namespace sevyn

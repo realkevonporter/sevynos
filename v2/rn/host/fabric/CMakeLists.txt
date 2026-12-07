@@ -566,10 +566,19 @@ target_link_libraries(fabric PUBLIC
   fast_float
 )
 
-# --- SevynOS platform layer (B1b/B1c/B1e) ----------------------------------
+# B1d: the SevynOS ImageManager decodes PNG through libpng (the
+# painter's existing decoder, shared via image-decode.h) — the builder
+# needs the headers; the final host link resolves -lpng via
+# build-host.sh's pkg-config line. JPEG is the vendored stb_image (no
+# system lib). Fail at configure time, not 40 minutes into the build,
+# when the headers are missing.
+find_package(PNG REQUIRED)
+
+# --- SevynOS platform layer (B1b/B1c/B1d/B1e) ---------------------------------
 # The Fabric bootstrap + SchedulerDelegate + TextLayoutManager +
 # EventBeat (B1b) + the mount application (B1c: ShadowViewMutation →
-# DrawOps) + the frame clock (B1e: AnimationChoreographer driven from
+# DrawOps) + the ImageManager (B1d: PNG + JPEG decoding for <Image>) +
+# the frame clock (B1e: AnimationChoreographer driven from
 # the present path, v2/rn/host/fabric/sevyn-*.cc). A STATIC target so its
 # objects land in a libsevyn_fabric.a, which build-fabric.sh's glob
 # merges into libfabric.a alongside the `fabric` target's archive.
@@ -588,7 +597,8 @@ add_library(sevyn_fabric STATIC
   sevyn-event-beat.cc
   sevyn-frame-clock.cc
   sevyn-mount.cc
+  sevyn-image-manager.cc
 )
-target_link_libraries(sevyn_fabric PUBLIC fabric)
+target_link_libraries(sevyn_fabric PUBLIC fabric PRIVATE PNG::PNG)
 target_include_directories(sevyn_fabric PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
 target_compile_reactnative_options(sevyn_fabric PRIVATE)

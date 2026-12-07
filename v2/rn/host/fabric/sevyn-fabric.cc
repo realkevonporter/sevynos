@@ -5,7 +5,10 @@
 //   1. ContextContainer + the SevynOS TextLayoutManager (registered
 //      under "TextLayoutManager"; the Paragraph descriptor reads it
 //      from the container — if it is absent the Paragraph falls back
-//      to a stub that measures 0).
+//      to a stub that measures 0) + the SevynOS ImageManager (B1d,
+//      registered under ImageManagerKey; the Image descriptor reads
+//      it from the container — if it is absent the descriptor falls
+//      back to the vendored cxx stub, which never loads anything).
 //   2. RuntimeExecutor (immediate-invoke: all Fabric work happens on
 //      the host's JS thread) + RuntimeScheduler + its JS binding
 //      (UIManagerBinding's completeRoot calls
@@ -62,6 +65,7 @@
 #include "common.h"
 #include "sevyn-event-beat.h"
 #include "sevyn-frame-clock.h"
+#include "sevyn-image-manager.h"
 #include "sevyn-scheduler-delegate.h"
 #include "sevyn-text-layout-manager.h"
 
@@ -139,6 +143,10 @@ struct FabricRuntime::Impl {
   std::shared_ptr<facebook::react::RuntimeScheduler> runtimeScheduler;
   std::shared_ptr<facebook::react::RuntimeSchedulerBinding> runtimeSchedulerBinding;
   std::shared_ptr<SevynTextLayoutManager> textLayoutManager;
+  // B1d: the platform ImageManager (owned here so it lives as long as
+  // the runtime; the ContextContainer holds a second shared_ptr to
+  // it under ImageManagerKey).
+  std::shared_ptr<SevynImageManager> imageManager;
   std::unique_ptr<SevynSchedulerDelegate> delegate;
   std::unique_ptr<facebook::react::Scheduler> scheduler;
   std::unique_ptr<facebook::react::SurfaceHandler> surfaceHandler;
@@ -188,6 +196,17 @@ FabricRuntime::FabricRuntime(
   impl_->contextContainer->insert(
       "TextLayoutManager",
       std::shared_ptr<const TextLayoutManager>(impl_->textLayoutManager));
+
+  // 1b. ImageManager (B1d): the platform image loader for RN 0.88.
+  // Registered under ImageManagerKey so ImageComponentDescriptor::
+  // adopt wires it into every ImageShadowNode. The stored type must
+  // be shared_ptr<ImageManager> exactly: getManagerByName looks the
+  // key up as shared_ptr<ImageManager>, and a const-qualified stored
+  // type would be a different (wrong) type.
+  impl_->imageManager = std::make_shared<SevynImageManager>(impl_->contextContainer);
+  impl_->contextContainer->insert(
+      facebook::react::ImageManagerKey,
+      std::shared_ptr<facebook::react::ImageManager>(impl_->imageManager));
 
   // 2. RuntimeExecutor + RuntimeScheduler + its JS binding. The
   // executor is immediate-invoke: all Fabric work happens on the
