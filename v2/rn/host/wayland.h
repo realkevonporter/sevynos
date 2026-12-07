@@ -225,11 +225,15 @@ class Wayland {
   // selection, bridged to JS as Sevyn.clipboardRead/Write. Copy
   // offers the text as "text/plain"; paste reads the compositor's
   // current selection into the cache (see onDataDeviceSelection).
-  // False when the compositor advertises no data-device manager
-  // (Weston dev does; Genesis does since the clipboard build) —
-  // copy/paste then stay local to this process, never fail.
-  // Contents are never logged.
-  void setClipboardText(const std::string& text);
+  // Returns false when the copy did not land on the compositor
+  // selection — no data-device manager (Weston dev does; Genesis
+  // does since the clipboard build), or the surface is unfocused
+  // (the compositor only accepts a selection from the focused
+  // client) — instead of the old silent drop: the text stays in the
+  // local cache only, so a paste in this process still works but no
+  // other client can see it. A false return is logged with the
+  // reason (clipboard fix 4b). Contents are never logged.
+  bool setClipboardText(const std::string& text);
   std::string clipboardText() const { return clipboard_.get(); }
   bool clipboardAvailable() const { return dataDeviceManager_ != nullptr; }
 

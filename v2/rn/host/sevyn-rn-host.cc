@@ -1608,8 +1608,12 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
              return jsi::Value(false);
            const std::string text = jsString(rt, args[0]);
            if (wayland_) {
-             wayland_->setClipboardText(text);
-             return jsi::Value(true);
+             // The copy lands only when the compositor accepts the
+             // offer: setClipboardText reports false (and logs why)
+             // when there is no data device or the surface is
+             // unfocused, instead of the old unconditional true
+             // that made a dropped selection invisible (fix 4b).
+             return jsi::Value(wayland_->setClipboardText(text));
            }
            headlessClipboard_ = text;
            return jsi::Value(true);

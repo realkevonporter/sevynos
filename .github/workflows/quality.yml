@@ -168,7 +168,7 @@ jobs:
           sudo apt-get update && sudo apt-get install --yes
           gcc g++ cmake ninja-build pkg-config curl python3
           libwayland-dev libegl-dev libgles-dev wayland-protocols
-          libfreetype-dev libpng-dev libicu-dev fonts-dejavu-core
+          libfreetype-dev libpng-dev libicu-dev fonts-dejavu-core weston
       # B1b: fonts-dejavu-core is NOT cosmetic — the Fabric
       # TextLayoutManager measures with the DejaVu faces (its own
       # 1x1 Painter, headless-safe); without a font every word
@@ -196,6 +196,20 @@ jobs:
         run: >-
           sh v2/rn/host/build-host.sh v2/rn/host/deps
           /usr/share/wayland-protocols /tmp/sevyn-rn-host /tmp/sevyn-host-build
+      # Two-client clipboard round-trip (fix 4b): copy in client A,
+      # paste in client B through a real headless Weston — the test
+      # the in-memory mocks could never be. Non-blocking for now:
+      # the focus/serial behaviour under headless Weston (no input
+      # devices, so the offer carries serial 0) is unproven until
+      # this step's first run, and the step's own log names the link
+      # if it fails (focus, serial, offer delivery, or cache/read).
+      # Promote to a hard gate once it is green.
+      - name: Two-client clipboard round-trip under Weston (fix 4b)
+        continue-on-error: true
+        run: >-
+          node v2/rn/host/test-clipboard-roundtrip.mjs
+          --host /tmp/sevyn-rn-host
+          --hermesc v2/rn/host/deps/prefix/bin/hermesc
       # B1b gate: the Fabric hello-world loads headless and the host
       # logs the mount mutations (SEVYN_FABRIC_MOUNT) with a two-line
       # Paragraph frame — the proof the bootstrap + TextLayoutManager
