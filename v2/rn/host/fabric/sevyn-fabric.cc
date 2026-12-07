@@ -61,6 +61,7 @@
 
 #include "common.h"
 #include "sevyn-event-beat.h"
+#include "sevyn-frame-clock.h"
 #include "sevyn-scheduler-delegate.h"
 #include "sevyn-text-layout-manager.h"
 
@@ -150,6 +151,13 @@ struct FabricRuntime::Impl {
   // the Scheduler; a non-owning pointer, valid while the Scheduler
   // lives).
   SevynEventBeat* eventBeat = nullptr;
+  // B1e: the present-driven frame clock (owned here; handed to the
+  // Scheduler through the toolbox — see the constructor). The
+  // Scheduler only uses it when useSharedAnimatedBackend() is true,
+  // and the AnimationBackend (when W5 wires one) holds its own
+  // shared_ptr, so the clock outlives this Impl whenever a backend
+  // is attached.
+  std::shared_ptr<SevynFrameClock> frameClock;
   bool surfaceRegistered = false;
   bool surfaceStarted = false;
   int width = 0;
@@ -195,17 +203,25 @@ FabricRuntime::FabricRuntime(
       RuntimeSchedulerBinding::createAndInstallIfNeeded(runtime, impl_->runtimeScheduler);
 
   // 3. SchedulerToolbox + Scheduler + UIManagerBinding.
+  // B1e: the present-driven frame clock (SevynFrameClock). The
+  // Scheduler only USES it when useSharedAnimatedBackend() is true
+  // (false by default in RN 0.88.1) — until W5 flips that flag and
+  // wires the backend, the clock ticks into a null backend and
+  // changes nothing.
+  impl_->frameClock = std::make_shared<SevynFrameClock>();
   SchedulerToolbox toolbox;
   toolbox.contextContainer = impl_->contextContainer;
   toolbox.componentRegistryFactory = &makeRegistry;
   toolbox.runtimeExecutor = runtimeExecutor;
+  toolbox.animationChoreographer = impl_->frameClock;
   toolbox.eventBeatFactory = [impl = impl_.get()](std::shared_ptr<EventBeat::OwnerBox> ownerBox) {
     auto beat = std::make_unique<SevynEventBeat>(std::move(ownerBox), *impl->runtimeScheduler);
     impl->eventBeat = beat.get();
     return beat;
   };
-  // commitHooks: empty. animationChoreographer: null
-  // (useSharedAnimatedBackend() defaults false, so it is never used).
+  // commitHooks: empty. (The animationChoreographer is set above —
+  // B1e's frame clock; the Scheduler only uses it when
+  // useSharedAnimatedBackend() is true.)
   impl_->delegate =
       std::make_unique<SevynSchedulerDelegate>(impl_->textLayoutManager);
   impl_->scheduler = std::make_unique<Scheduler>(toolbox, nullptr, impl_->delegate.get());
@@ -306,6 +322,12 @@ FabricRuntime::~FabricRuntime() {
 void FabricRuntime::induceBeat() {
   if (impl_ && impl_->eventBeat != nullptr)
     impl_->eventBeat->induceBeat();
+}
+
+void FabricRuntime::onFramePresented(double timestampMs) {
+  if (impl_ && impl_->frameClock)
+    impl_->frameClock->onFramePresented(
+        facebook::react::AnimationTimestamp{timestampMs});
 }
 
 void FabricRuntime::setPresentCallback(PresentCallback callback) {
