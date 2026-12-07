@@ -1780,7 +1780,14 @@ function handleTextInputKey(inst, ev) {
         return true;
       }
       default:
-        if (KEYMAP[ev.key]) return true;
+        // An unhandled Ctrl+letter is NOT typed here — but it is
+        // not swallowed either: return false so handleKey offers
+        // it to the app key handler (Browser Ctrl+T/L/W). Without
+        // an app handler the key is a no-op, as before (handleKey's
+        // switch ignores it). A Ctrl+key with no letter in the
+        // keymap breaks to the switch below, unchanged (Ctrl+Tab
+        // still moves focus, Ctrl+Enter still submits).
+        if (KEYMAP[ev.key]) return false;
         break;
     }
   }
@@ -2070,6 +2077,25 @@ function openSelectableTextMenu(inst, x, y) {
   return ok;
 }
 
+// App key handler (Browser redesign, 2026-12-07): at most one app
+// registers at a time, so this is a single slot, not a listener
+// set — the same shape as the context-menu handler above. The app
+// owns its own shortcuts (Browser Ctrl+T new tab, Ctrl+L focus
+// address, Ctrl+W close tab, Ctrl+C copy URL); handleKey offers
+// each pressed key to it AFTER the focused TextInput had its
+// chance, so Ctrl+C/X/V/A/Z/Y keep their text meaning in an input
+// and the app only sees what the input did not consume (an
+// unhandled Ctrl+letter falls through from handleTextInputKey
+// instead of being swallowed). A handler returns true when it
+// consumed the key. Unregister with null (or a non-function) on
+// unmount. An app must NEVER call Sevyn.onKey itself: the host
+// holds ONE key handler (this renderer's), so a second onKey call
+// would replace it and break focus + TextInput keys.
+let appKeyHandler = null;
+function setAppKeyHandler(fn) {
+  appKeyHandler = typeof fn === "function" ? fn : null;
+}
+
 // Linux keycodes (evdev): Enter 28, Space 57, Tab 15, Left 105,
 // Right 106, Up 103, Down 108, Escape 1, Home 102, End 107,
 // Delete 111.
@@ -2116,6 +2142,15 @@ function handleKey(ev) {
       presentRoot();
       return;
     }
+  }
+  // App shortcuts (see setAppKeyHandler above): after the input,
+  // before the focus keys — so Ctrl+T/L/W work even with the
+  // address field focused, and Ctrl+C with nothing focused reaches
+  // the app instead of falling through to the switch below.
+  if (appKeyHandler && appKeyHandler(ev)) {
+    SevynReconciler.flushSyncWork();
+    presentRoot();
+    return;
   }
   switch (ev.key) {
     case 28: // Enter
@@ -3196,9 +3231,9 @@ const hostConfig = {
     // runs commitMount, which focuses the input. A find field
     // mounting while the note is focused takes focus this way; the
     // presentRoot branch still covers the nothing-focused case
-    // (Terminal prompt, Browser address bar — both mount once with
-    // their app and never remount mid-session, so nothing else
-    // steals focus through this).
+    // (Terminal prompt, Browser address bar — the bar remounts
+    // mid-session on Ctrl+L, so commitMount also applies its
+    // `selection` prop after focusing; see commitMount).
     return type === "TextInput" && !!(props && props.autoFocus);
   },
   // NOTE: react-reconciler 0.34 has NO prepareUpdate / updatePayload —
@@ -3259,6 +3294,20 @@ const hostConfig = {
     // fresh starts at the end.
     if (type === "TextInput" && props && props.autoFocus) {
       focusInstance(instance);
+      // A `selection` prop present at mount wins over that
+      // default: without this, a remount with a selection (the
+      // Browser address bar's Ctrl+L select-all, which remounts
+      // the field with {start: 0, end: value.length}) silently
+      // drops the selection — applySelectionProp only ran in
+      // commitUpdate, never on a fresh mount. The key is cleared
+      // first because the mount sequence already applied it once
+      // (commitUpdate in the mutation phase) and presentRoot's
+      // focus then collapsed it — the keyed dedup would make this
+      // re-apply a no-op. Clearing is mount-only: the key still
+      // guards later renders against dragging the caret back to a
+      // stale pair (see applySelectionProp).
+      instance.lastAppliedSelection = null;
+      applySelectionProp(instance);
     }
   },
   commitUpdate(instance, type, prevProps, nextProps, internalInstanceHandle) {
@@ -3620,6 +3669,7 @@ module.exports = {
   subscribeSurfaceSize,
   getSurfaceSizeSnapshot,
   setContextMenuKeyHandler,
+  setAppKeyHandler,
   // Exposed for tests: the live instance map and present pass.
   _instancesByYogaId: instancesByYogaId,
   _presentRoot: presentRoot,

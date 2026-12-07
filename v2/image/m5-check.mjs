@@ -2950,15 +2950,15 @@ async function main() {
   const browserHeader = findWindowHeader(shotBrowser, shotBeforeBrowser);
   check("browser-app: window on screen (header found)", !!browserHeader);
   if (browserHeader) {
-    // Address input: tab strip (36), input centred in its 44px
-    // row -> top + 36 + 22. (No 40px frame above the client here —
-    // see findWindowHeader.) Measured on the failing run's
-    // m5-shot-browser.ppm: the input's yellow border is y162-195,
-    // centre window +58.
+    // Address input: toolbar FIRST (44px), input centred in it
+    // -> top + 22. (No 40px frame above the client here — see
+    // findWindowHeader.) The 2026-12-07 redesign put the toolbar
+    // above the 36px tab strip; the old pin (top + 58) landed in
+    // the tab strip.
     const page2Url = `http://10.0.2.2:${HTTP_PORT}/m5-page2.html`;
     await moveTo(
       browserHeader.left + 200,
-      browserHeader.top + 58,
+      browserHeader.top + 22,
       shotBrowser.width,
       shotBrowser.height,
     );
@@ -3030,7 +3030,7 @@ async function main() {
         regoed = true;
         await moveTo(
           headerAgain.left + 200,
-          headerAgain.top + 58,
+          headerAgain.top + 22, // toolbar-first: address input centred at top + 22
           shotAgain.width,
           shotAgain.height,
         );

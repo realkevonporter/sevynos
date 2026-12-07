@@ -3952,13 +3952,15 @@ async function main() {
     browserRect ? `changed=${browserRect.n}` : "no window pixels changed in 30 s",
   );
   if (browserRect) {
-    // Address input: tab strip (36), input centred in its 44px
-    // row -> top + 36 + 22. (Was top + 98: the deleted 40px title
-    // bar sat above the tab strip.)
+    // Address input: toolbar FIRST (44px), input centred in it
+    // -> top + 22. (Was top + 98: the deleted 40px title bar sat
+    // above the tab strip; the 2026-12-07 redesign put the
+    // toolbar above the strip, so the old top + 58 pin landed in
+    // the tab strip.)
     const page2Url = `http://10.0.2.2:${HTTP_PORT}/m5-page2.html`;
     await moveTo(
       browserRect.left + 200,
-      browserRect.top + 58,
+      browserRect.top + 22,
       shotBrowser.width,
       shotBrowser.height,
     );
@@ -4021,7 +4023,7 @@ async function main() {
         regoed = true;
         await moveTo(
           rectAgain.left + 200,
-          rectAgain.top + 58,
+          rectAgain.top + 22, // toolbar-first: address input centred at top + 22
           shotAgain.width,
           shotAgain.height,
         );

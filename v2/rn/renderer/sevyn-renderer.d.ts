@@ -133,6 +133,17 @@ export interface ContextMenuKeyEvent {
 export function setContextMenuKeyHandler(
   fn: ((ev: ContextMenuKeyEvent) => boolean) | null,
 ): void;
+// App key handler (Browser redesign, 2026-12-07). The app owns its
+// own shortcuts (Browser Ctrl+T/L/W/C); handleKey offers each
+// pressed key to it after the focused TextInput had its chance.
+// The handler receives the raw key event ({key: <linux keycode>,
+// pressed: bool, ...}) and returns true when it consumed the key.
+// Pass null (or a non-function) to unregister. An app must never
+// call Sevyn.onKey itself — the host holds ONE key handler (the
+// renderer's), so a second onKey call would replace it and break
+// focus + TextInput keys.
+export type AppKeyEvent = ContextMenuKeyEvent;
+export function setAppKeyHandler(fn: ((ev: AppKeyEvent) => boolean) | null): void;
 // A view's press handler (gap unit 13, audit #22). The renderer
 // calls onPress with the modifier keys held at the moment of the
 // press — a plain click, Ctrl/Cmd-click and Shift-click all arrive

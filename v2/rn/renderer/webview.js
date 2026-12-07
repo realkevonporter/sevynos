@@ -13,7 +13,15 @@
 // and passes the active tab's id + URL down here. A tab switch is
 // an ADOPT (no `browser open` call — the CLI already did the work),
 // a same-tab source change is a NAVIGATION (the existing ensurePage
-// → `browser open`). The WebView NEVER calls `browser quit` — that
+// → `browser open`). Adopt wins over navigate once the tab exists:
+// the source-change effect adopts a listed tab whose id changed,
+// even when its listed URL lags behind the source (a stale settle
+// must never clobber the new tab — the seq guard covers the async
+// paths; the effect's adopt rule covers the sync fall-through).
+// The one exception is a BLANK tab with a real source (a navigation
+// from the Start Page): that is a navigate, seeded with the blank
+// tab's URL so Back returns to the Start Page on first navigation.
+// The WebView NEVER calls `browser quit` — that
 // kills every tab's instance for every app; on unmount it calls
 // `browser release-app` instead. Navigation is the existing CLI
 // surface: back/forward are `browser open` of the neighbouring URL,
@@ -24,6 +32,11 @@
 // component keeps one history stack, and a switch starts it over
 // at the new tab's page — the back-history for a tab that is still
 // starting may include the previous tab's URLs until it settles).
+// The one exception is a navigation FROM the Start Page: the
+// history is seeded with the start-page entry first, so Back
+// returns to it on first navigation (the Browser unmounts the
+// WebView while the Start Page shows, so without the seed the
+// session would start empty and there would be no back).
 //
 // Adoption is NOT assumed: the embed can fail (no compositor under
 // Weston: "compositor unavailable"; on-device app-path adoption is
@@ -137,6 +150,12 @@ function parseEmbedded(out) {
   return { state: m[1], rect: m[2] || "" };
 }
 
+// A blank-tab URL: the Start Page's tab (about:blank, which the
+// tab list reports as chrome://newtab/) or an empty source.
+function isBlankUrl(u) {
+  return u === "" || u === "about:blank" || u === "chrome://newtab/";
+}
+
 function findByUrl(tabs, url) {
   for (let i = 0; i < tabs.length; i++) {
     if (tabs[i].url === url) return tabs[i];
@@ -221,12 +240,21 @@ function WebViewInner(props, ref) {
   const [embedState, setEmbedState] = React.useState({
     embedded: null,
     error: null,
+    // True once a confirmed embed died (Chromium closed under us):
+    // the fallback children below render the structured
+    // crash-recovery state (icon + diagnostic + retry) instead of
+    // the plain failure text. Cleared on the next navigation or
+    // adopt. Reported to the app through onEmbedStateChange so the
+    // Browser can tell "died" from "never embedded" (its status
+    // bar is the diagnostic strip for exactly this).
+    crashed: false,
   });
 
   // Mutable session state — refs, never rendered: the history stack,
   // the last embedded rect, the live tab, the navigation sequence (a
   // stale settle must not clobber a newer navigation), the mounted
-  // flag, the last reported embed state (listeners fire on change).
+  // flag, the last reported embed state (listeners fire on change),
+  // and the crash flag (mirrored into embedState.crashed).
   const sessionRef = React.useRef(null);
   if (sessionRef.current === null) {
     sessionRef.current = {
@@ -239,6 +267,17 @@ function WebViewInner(props, ref) {
       seq: 0,
       mounted: true,
       lastReportedEmbed: null,
+      lastEmbed: null,
+      crashed: false,
+      // True once an embed was confirmed and until the adoption
+      // is released (or a new adopt starts): the death poll keeps
+      // watching while this is set, even after session.embedded
+      // flips false — that is exactly the died transition, and
+      // the poll (or the Browser's synchronous checkEmbedded)
+      // must still see it to raise the crash flag. Never set
+      // before a confirmation, so an embed that was never
+      // confirmed (Weston guest) never reports a crash.
+      watchDeath: false,
     };
   }
   const session = sessionRef.current;
@@ -271,17 +310,34 @@ function WebViewInner(props, ref) {
   }
 
   function reportEmbed(next) {
-    const key = (next.embedded || "") + "|" + (next.error || "");
+    const crashed = !!next.crashed;
+    const key =
+      (next.embedded || "") + "|" + (next.error || "") + "|" + (crashed ? "crashed" : "");
     if (session.lastReportedEmbed === key) return;
     session.lastReportedEmbed = key;
-    setEmbedState(next);
+    session.lastEmbed = { embedded: next.embedded, error: next.error };
+    session.crashed = crashed;
+    setEmbedState({ embedded: next.embedded, error: next.error, crashed: crashed });
     if (typeof onEmbedStateChange === "function") {
       try {
-        onEmbedStateChange(next);
+        onEmbedStateChange({
+          embedded: next.embedded,
+          error: next.error,
+          crashed: crashed,
+        });
       } catch (e) {
         logSafe("WebView embed listener failed: " + messageOf(e));
       }
     }
+  }
+
+  // Clear the crash flag on a fresh navigation or adopt, reporting
+  // the same embedded/error pair so the app sees the recovery
+  // without a spurious embed transition. No-op when not crashed.
+  function clearCrashed() {
+    if (!session.crashed) return;
+    const last = session.lastEmbed || { embedded: null, error: null };
+    reportEmbed({ embedded: last.embedded, error: last.error, crashed: false });
   }
 
   function navFlags() {
@@ -293,10 +349,13 @@ function WebViewInner(props, ref) {
 
   // Release the adoption (best effort): the host un-adopts Chromium
   // and it becomes a standalone window again. Never `browser quit`
-  // — that kills the shared Chromium for every app.
+  // — that kills the shared Chromium for every app. A release is
+  // not a death: stop watching, so a later poll cannot raise a
+  // crash flag for an adoption the app gave up on purpose.
   function releaseEmbed() {
     if (!session.embedded) return;
     session.embedded = false;
+    session.watchDeath = false;
     session.lastEmbeddedRect = null;
     runCli("sevyn browser release-app " + appId);
     reportEmbed({ embedded: "no", error: null });
@@ -345,6 +404,7 @@ function WebViewInner(props, ref) {
       const emb = parseEmbedded(res.out);
       if (res.code === 0 && emb && emb.state === "yes") {
         session.embedded = true;
+        session.watchDeath = true;
         session.lastEmbeddedRect = key;
         reportEmbed({ embedded: "yes " + emb.rect, error: null });
         return;
@@ -352,19 +412,28 @@ function WebViewInner(props, ref) {
       session.embedded = false;
       session.lastEmbeddedRect = null;
       const msg = res.out.trim() || "the embed was not confirmed";
-      reportEmbed({ embedded: "no", error: msg });
+      // Preserve a reported crash: a re-embed attempt after the
+      // death (the title re-appearing re-measures and re-embeds)
+      // must not clear the recovery state — only a successful
+      // embed (above) or a fresh navigation (clearCrashed) does.
+      reportEmbed({ embedded: "no", error: msg, crashed: session.crashed });
     } catch (e) {
       logSafe("WebView embed sync failed: " + messageOf(e));
     }
   }
 
-  // Death poll: when the adoption was confirmed, ask the host
-  // whether it is still alive. A dead Chromium flips the state to
+  // Death poll: when an adoption was confirmed, ask the host
+  // whether it is still alive. It keeps watching after the embed
+  // flips false (watchDeath) — a dead Chromium flips the state to
   // "no" (the Browser app's refresh path logs BROWSER embedded died
-  // off the same transition in `browser status`).
+  // off the same transition in `browser status`) AND raises the
+  // crash flag, so the fallback children render the structured
+  // recovery (icon + diagnostic + retry) instead of the plain
+  // failure text — a "no" before any confirmed embed is not a
+  // crash, and stays the plain placeholder.
   function pollEmbedded() {
     if (!permitted) return;
-    if (!session.embedded) return;
+    if (!session.watchDeath) return;
     const res = runCli("sevyn browser embedded-app " + appId);
     const emb = parseEmbedded(res.out);
     if (!emb) return;
@@ -374,6 +443,7 @@ function WebViewInner(props, ref) {
       reportEmbed({
         embedded: "no",
         error: "Chromium closed — the page is gone. Open a URL to start again.",
+        crashed: true,
       });
     }
   }
@@ -440,11 +510,18 @@ function WebViewInner(props, ref) {
 
   // Record a settled tab: track it, push it onto the component-side
   // history for a fresh navigation, report the loaded state, and
-  // embed the rect now that Chromium has mapped.
-  function finishNavigation(push, tab) {
+  // embed the rect now that Chromium has mapped. `seedUrl` (a
+  // navigation from the Start Page only) seeds the history with the
+  // start-page entry first, so Back returns to it — without the
+  // seed the session starts empty and there is no back.
+  function finishNavigation(push, tab, seedUrl) {
     session.tabId = tab.id;
     session.tabUrl = tab.url;
     if (push) {
+      if (seedUrl && session.history.length === 0) {
+        session.history = [seedUrl];
+        session.index = 0;
+      }
       // A fresh navigation truncates the forward history.
       session.history = session.history.slice(0, session.index + 1);
       session.history.push(tab.url);
@@ -469,9 +546,12 @@ function WebViewInner(props, ref) {
   // would avoid the restart — the v1 follow-up), then the tab is
   // settled by title. Reports loading states through
   // onNavigationStateChange; pushes the URL onto the component-side
-  // history unless `push` is false (back/forward/reload).
-  function ensurePage(url, push) {
+  // history unless `push` is false (back/forward/reload). A fresh
+  // navigation clears the crash flag: the retry (or the next
+  // navigation) is the recovery, not a second crash screen.
+  function ensurePage(url, push, seedUrl) {
     const seq = ++session.seq;
+    clearCrashed();
     const flags = navFlags();
     reportNav({
       url: url,
@@ -509,7 +589,7 @@ function WebViewInner(props, ref) {
     const first = settleOnce(url, matchId);
     if (first && first.title !== "") {
       // Fast path: the tab is already titled — settle synchronously.
-      finishNavigation(push, first);
+      finishNavigation(push, first, seedUrl);
       return Promise.resolve(first);
     }
     return settlePoll(url, seq, first || null, !!first, matchId).then(function (tab) {
@@ -528,7 +608,7 @@ function WebViewInner(props, ref) {
         });
         return null;
       }
-      finishNavigation(push, tab);
+      finishNavigation(push, tab, seedUrl);
       return tab;
     });
   }
@@ -565,6 +645,11 @@ function WebViewInner(props, ref) {
   // bound. The history resets to this tab (see finishAdopt).
   function adoptTab(id, url) {
     const seq = ++session.seq;
+    clearCrashed();
+    // A new adopt is a new adoption: stop watching the old one's
+    // death (its embed, if any, is superseded — the adopt's own
+    // syncEmbed re-arms the watch on confirmation).
+    session.watchDeath = false;
     // Track the tab before the settle, so a render in between
     // cannot embed a stale one.
     session.tabId = id;
@@ -613,6 +698,20 @@ function WebViewInner(props, ref) {
     });
   }
 
+  // Re-open the current URL (close first — a plain open is
+  // idempotent for the same URL on a live instance, so it cannot
+  // reload or revive a dead one). Shared by reload and the
+  // crash-recovery retry below.
+  function reopenCurrent() {
+    const url =
+      session.tabUrl || (session.index >= 0 ? session.history[session.index] : "");
+    if (url === "") return Promise.resolve(false);
+    if (session.tabId) runCli("sevyn browser close " + session.tabId);
+    return ensurePage(url, false).then(function (tab) {
+      return tab !== null;
+    });
+  }
+
   React.useImperativeHandle(ref, function () {
     return {
       goBack: function () {
@@ -633,15 +732,23 @@ function WebViewInner(props, ref) {
         });
       },
       reload: function () {
-        const url =
-          session.tabUrl || (session.index >= 0 ? session.history[session.index] : "");
-        if (url === "") return Promise.resolve(false);
-        // `browser open` is idempotent for the same URL, so a plain
-        // open cannot reload: close the tab first, then open it.
-        if (session.tabId) runCli("sevyn browser close " + session.tabId);
-        return ensurePage(url, false).then(function (tab) {
-          return tab !== null;
-        });
+        return reopenCurrent();
+      },
+      // Crash recovery, driven by the Browser's refresh path: run
+      // the death poll synchronously (the interval is only the
+      // backstop). The Browser calls this after `browser status`
+      // reports the died transition, so the fallback renders
+      // deterministically instead of waiting up to 2 s for the
+      // next poll tick.
+      checkEmbedded: function () {
+        pollEmbedded();
+      },
+      // Retry after a crash: re-open the dead tab's URL.
+      // ensurePage clears the crash flag synchronously, so the
+      // fallback hides as soon as the retry starts; the navigation
+      // re-embeds on settle.
+      retry: function () {
+        return reopenCurrent();
       },
     };
   });
@@ -665,6 +772,7 @@ function WebViewInner(props, ref) {
     return function () {
       session.mounted = false;
       session.seq += 1;
+      session.watchDeath = false;
       if (timer !== null && typeof clearInterval === "function") {
         clearInterval(timer);
       }
@@ -682,17 +790,20 @@ function WebViewInner(props, ref) {
   //
   // The tabId prop is what distinguishes the two. When it names a
   // DIFFERENT tab than the session holds, the Browser has switched
-  // tabs (activate / "+" new tab) — but the source URI alone does
-  // not say whether that tab's page IS the source (adopt) or the
-  // source is a new URL for it (navigate, e.g. a go() right after
-  // mount, when the session is still empty): the tab list is the
-  // arbiter — a tab whose listed URL matches the source is
-  // adopted, anything else is a navigation through ensurePage.
-  // When the tabId is the SAME tab and the URL already settled,
-  // the prop only caught up after handleNav (setActiveId) — do
-  // nothing, or the navigation would run twice. A null/empty
-  // source (no tabs left) clears the session so syncEmbed no-ops
-  // instead of embedding a dead tab.
+  // tabs (activate / "+" new tab) — and adopt WINS once the tab
+  // exists: the tab list is read fresh here, so its URL is the
+  // arbiter, not the source the Browser passed (that read can lag
+  // behind activate). Falling through to ensurePage on a lagging
+  // list would relaunch Chromium for a tab that already exists.
+  // The one exception is a BLANK tab with a real source — a
+  // navigation from the Start Page (the WebView mounts then, and
+  // the blank tab is being navigated, not switched to): that is a
+  // navigation through ensurePage, seeded with the blank tab's URL
+  // so Back returns to the Start Page. When the tabId is the SAME
+  // tab and the URL already settled, the prop only caught up after
+  // handleNav (setActiveId) — do nothing, or the navigation would
+  // run twice. A null/empty source (no tabs left) clears the
+  // session so syncEmbed no-ops instead of embedding a dead tab.
   React.useEffect(
     function () {
       if (!permitted) return undefined;
@@ -703,6 +814,7 @@ function WebViewInner(props, ref) {
           session.tabUrl = "";
           session.history = [];
           session.index = -1;
+          session.watchDeath = false;
         }
         return undefined;
       }
@@ -715,7 +827,13 @@ function WebViewInner(props, ref) {
         const res = runCli("sevyn browser tabs");
         const tabs = res.code === 0 ? parseTabs(res.out) : [];
         const tab = findById(tabs, tabId);
-        if (tab && urlsEqual(tab.url, url)) {
+        if (tab) {
+          if (isBlankUrl(tab.url) && !isBlankUrl(url)) {
+            // Navigation from the Start Page: seed the history
+            // with the blank tab's URL so Back returns to it.
+            ensurePage(url, true, tab.url);
+            return undefined;
+          }
           adoptTab(tabId, tab.url);
           return undefined;
         }
@@ -740,7 +858,10 @@ function WebViewInner(props, ref) {
   // The placeholder / failure text: the host WebView element's
   // children, painted by the renderer under the adopted surface
   // (covered by Chromium once adoption confirms — they stay as the
-  // fallback if adoption ever drops).
+  // fallback if adoption ever drops). A confirmed embed that DIED
+  // renders the structured crash-recovery fallback instead (icon +
+  // diagnostic + retry Pressable); a plain "no" before any embed
+  // stays the failure text.
   let message;
   if (!permitted) {
     message = permissionError;
@@ -772,6 +893,107 @@ function WebViewInner(props, ref) {
   const keys = Object.keys(style);
   for (let i = 0; i < keys.length; i++) hostStyle[keys[i]] = style[keys[i]];
 
+  if (embedState.crashed) {
+    // Structured crash recovery: the icon is a plain "!" in a
+    // circle (ASCII only — the stack has DejaVu regular + bold,
+    // no symbol font to rely on); the diagnostic names the dead
+    // URL; Retry re-opens it. Fixed literals like the message
+    // above — this component does not know the app's mode.
+    return React.createElement(
+      "WebView",
+      { style: hostStyle, ref: hostRef },
+      React.createElement(
+        "View",
+        { style: { flexDirection: "column", alignItems: "center", marginTop: 32 } },
+        React.createElement(
+          "View",
+          {
+            // The red ring is the nested-view border trick (the
+            // painter has no stroke op): outer 40x40 red circle,
+            // inner 36x36 white circle — the WebView host bg is
+            // #ffffff, so the inner disc blends with it.
+            style: {
+              width: 40,
+              height: 40,
+              borderRadius: 20,
+              backgroundColor: "#DC2626",
+              justifyContent: "center",
+              alignItems: "center",
+            },
+          },
+          React.createElement(
+            "View",
+            {
+              style: {
+                width: 36,
+                height: 36,
+                borderRadius: 18,
+                backgroundColor: "#ffffff",
+                justifyContent: "center",
+                alignItems: "center",
+              },
+            },
+            React.createElement(
+              "Text",
+              { style: { fontSize: 20, fontWeight: "bold", color: "#DC2626" } },
+              "!",
+            ),
+          ),
+        ),
+        React.createElement(
+          "Text",
+          {
+            style: {
+              fontSize: 14,
+              fontWeight: "bold",
+              color: "#14141A",
+              marginTop: 12,
+              textAlign: "center",
+            },
+          },
+          "The page closed unexpectedly",
+        ),
+        React.createElement(
+          "Text",
+          {
+            style: {
+              fontSize: 14,
+              color: "#475569",
+              marginTop: 8,
+              textAlign: "center",
+            },
+          },
+          "Chromium closed — " +
+            (session.tabUrl || uri) +
+            " is gone. The tab is still open.",
+        ),
+        React.createElement(
+          "Pressable",
+          {
+            onPress: function () {
+              void reopenCurrent();
+            },
+            style: {
+              marginTop: 16,
+              height: 32,
+              paddingLeft: 16,
+              paddingRight: 16,
+              borderRadius: 6,
+              backgroundColor: "#0EA5E9",
+              justifyContent: "center",
+              alignItems: "center",
+            },
+          },
+          React.createElement(
+            "Text",
+            { style: { fontSize: 13, fontWeight: "bold", color: "#ffffff" } },
+            "Retry",
+          ),
+        ),
+      ),
+    );
+  }
+
   return React.createElement(
     "WebView",
     { style: hostStyle, ref: hostRef },
@@ -796,5 +1018,6 @@ module.exports = {
   _visibleRect: visibleRect,
   _normalizeUrl: normalizeUrl,
   _urlsEqual: urlsEqual,
+  _isBlankUrl: isBlankUrl,
   _settleAttempts: SETTLE_ATTEMPTS,
 };

@@ -565,15 +565,17 @@ function tapImage(asset) {
 }
 
 // Press the Browser's "+" new-tab button: the 28x28 rect in the
-// toolbar band (below the 36px tab strip — S2 removed the 40px
-// title bar, so the band moved up 40px). The toolbar's
-// back/forward/share buttons are the same size, so the "+" is
-// pinned as the RIGHTMOST 28x28 rect in the band — it sits at the
-// row's right end.
+// toolbar band (the toolbar is the FIRST 44px row now — S2 removed
+// the 40px title bar, and the 2026-12-07 redesign put the toolbar
+// above the 36px tab strip, so the band is y 0..44 in e2e coords).
+// Scoped to the toolbar band ONLY: the tab strip has its own "+"
+// at the end (y ~48), and the toolbar's back/forward/share buttons
+// are the same size, so the "+" is pinned as the RIGHTMOST 28x28
+// rect in the band — it sits at the row's right end.
 function tapPlus() {
   const present = Sevyn._presents[Sevyn._presents.length - 1];
   const plus = present.ops
-    .filter((o) => o.type === "rect" && o.w === 28 && o.h === 28 && o.y >= 36 && o.y < 80)
+    .filter((o) => o.type === "rect" && o.w === 28 && o.h === 28 && o.y >= 0 && o.y < 44)
     .sort((a, b) => b.x - a.x)[0];
   assert.ok(plus, "the + button is rendered");
   Sevyn._handlers.pointer({
@@ -2879,7 +2881,9 @@ check("files: right-click on empty list space offers Paste alone and pastes", ()
 
 check("browser: tabs on mount, address-bar navigation opens a page", () => {
   let tabCalls = 0;
+  const seen = [];
   const handler = (cmd) => {
+    seen.push(cmd);
     if (cmd === "sevyn browser tabs") {
       tabCalls++;
       if (tabCalls === 1) {
@@ -2903,6 +2907,7 @@ check("browser: tabs on mount, address-bar navigation opens a page", () => {
         "tab: BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB\tSecond Page\t" +
         "http://10.0.2.2:18080/m5-page2.html\n"
       );
+    if (cmd.startsWith("sevyn browser embed")) return "0\nembedded: yes 0,96,800x376\n";
     return "0\n";
   };
   loadAs(
@@ -2938,6 +2943,21 @@ check("browser: tabs on mount, address-bar navigation opens a page", () => {
     "open marker logged, logs=" + JSON.stringify(Sevyn._logs),
   );
   assert.ok(Sevyn._logs.includes("BROWSER tabs 2"), "refresh after open logged");
+  // The first embed carries the WebView's measured rect: 0,96
+  // here — the tab was already active at mount, so its title IS
+  // showing above the WebView when it mounts (toolbar 44 + tab
+  // strip 36 + the 16px title block, status bar 28 below). The
+  // re-embed at the title-free rect (0,80,800x392) is async (it
+  // arrives with the settle poll ~500 ms later), so no
+  // synchronous check pins it — see the redirect test, where the
+  // title never renders in the embedding commit and the first
+  // embed is already 0,80,800x392.
+  const embedCmds = seen.filter((c) => c.startsWith("sevyn browser embed-app"));
+  assert.deepEqual(
+    embedCmds,
+    ["sevyn browser embed-app browser 0 96 800 376"],
+    "first embed measures 0,96,800x376 (title shown), saw=" + JSON.stringify(embedCmds),
+  );
 });
 
 check("browser: a redirected tab still triggers the embed", () => {
@@ -2968,7 +2988,7 @@ check("browser: a redirected tab still triggers the embed", () => {
         "\tGoogle\thttps://www.google.com/\n"
       );
     }
-    if (cmd.startsWith("sevyn browser embed")) return "0\nembedded: yes 0,152,800x348\n";
+    if (cmd.startsWith("sevyn browser embed")) return "0\nembedded: yes 0,96,800x376\n";
     return "0\n";
   };
   loadAs(
@@ -2993,8 +3013,25 @@ check("browser: a redirected tab still triggers the embed", () => {
     "the embed was attempted after a redirecting open, saw=" + JSON.stringify(seen),
   );
   assert.ok(
-    Sevyn._logs.includes("BROWSER embedded yes 0,152,800x348"),
+    Sevyn._logs.includes("BROWSER embedded yes 0,96,800x376"),
     "embed confirmation logged, logs=" + JSON.stringify(Sevyn._logs),
+  );
+  // The embed rect is MEASURED, not canned: the first embed-app
+  // call carries the WebView's own rect. It is 0,80,800x392 here —
+  // the title-free rect — because the title never renders in the
+  // commit that first embeds: the active tab lands (setActiveId
+  // in handleNav) only after the settle, by which time the embed
+  // has already confirmed and the title stays hidden. (With a tab
+  // already active at mount — the first browser test — the title
+  // IS showing when the WebView mounts and the first embed is
+  // 0,96,800x376.) The re-embed at the freed rect after the title
+  // hides is async (it arrives with the settle poll ~500 ms
+  // later), so no synchronous check pins it.
+  const embedCmds = seen.filter((c) => c.startsWith("sevyn browser embed-app"));
+  assert.deepEqual(
+    embedCmds,
+    ["sevyn browser embed-app browser 0 80 800 392"],
+    "first embed measures 0,80,800x392 (title-free), saw=" + JSON.stringify(embedCmds),
   );
 });
 
@@ -3040,8 +3077,7 @@ check(
         tabs = tabs.filter((t) => t.id !== idB);
         return "0\nclosed: " + idB + "\n";
       }
-      if (cmd.startsWith("sevyn browser embed"))
-        return "0\nembedded: yes 0,152,800x348\n";
+      if (cmd.startsWith("sevyn browser embed")) return "0\nembedded: yes 0,96,800x376\n";
       return "0\n";
     };
     loadAs(
@@ -3149,7 +3185,7 @@ check("browser: blank tab shows the start page, a favorite navigates", () => {
         "\tGoogle\thttps://www.google.com/\n"
       );
     }
-    if (cmd.startsWith("sevyn browser embed")) return "0\nembedded: yes 0,152,800x348\n";
+    if (cmd.startsWith("sevyn browser embed")) return "0\nembedded: yes 0,96,800x376\n";
     return "0\n";
   };
   loadAs(
@@ -3166,11 +3202,11 @@ check("browser: blank tab shows the start page, a favorite navigates", () => {
   // No tabs on mount: the start page shows, not a blank WebView.
   let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
   assert.ok(
-    texts.some((t) => t.includes("Favorites")),
+    texts.some((t) => t.includes("FAVORITES")),
     "Favorites heading shown",
   );
   assert.ok(
-    texts.some((t) => t.includes("Suggestions")),
+    texts.some((t) => t.includes("SUGGESTIONS")),
     "Suggestions heading shown",
   );
   assert.ok(
@@ -3189,7 +3225,7 @@ check("browser: blank tab shows the start page, a favorite navigates", () => {
     "the new tab is in the strip",
   );
   assert.ok(
-    texts.some((t) => t.includes("Favorites")),
+    texts.some((t) => t.includes("FAVORITES")),
     "start page still shown on a blank tab",
   );
   // Tapping the Google favorite navigates the tab to google.com.
@@ -3201,6 +3237,295 @@ check("browser: blank tab shows the start page, a favorite navigates", () => {
   assert.ok(
     Sevyn._logs.includes("BROWSER open title=Google url=https://www.google.com/"),
     "open marker logged, logs=" + JSON.stringify(Sevyn._logs),
+  );
+  // Seeded history is proven at the WebView level
+  // (renderer-test.js: "blank-tab navigation seeds history, Back
+  // returns to it") — a Back tap cannot run in this synchronous
+  // check: the canGoBack state lands on the next macrotask tick,
+  // so the tap would hit a stale closure with canGoBack=false and
+  // do nothing. The navigation above is the half this harness
+  // can prove synchronously.
+});
+
+// --- browser redesign (toolbar above the tab strip) --------------------
+// The toolbar is the FIRST 44px row and the tab strip sits below
+// it (36px); the address pill is centred in the toolbar band and
+// a second "+" sits at the end of the tab strip.
+check("browser: toolbar above the tab strip, pill centred, second + in the strip", () => {
+  const idA = "A".repeat(32);
+  const handler = (cmd) => {
+    if (cmd === "sevyn browser tabs")
+      return (
+        "0\nTAB " + idA + "\tSevynOS M5 Test Page\thttp://10.0.2.2:18080/m5-page.html\n"
+      );
+    if (cmd === "sevyn browser status")
+      return "0\nrunning: yes\ncdp: yes\ntabs: 1\nversion: Chrome/159.0.8150.0\n";
+    if (cmd.startsWith("sevyn browser embed")) return "0\nembedded: yes 0,96,800x376\n";
+    return "0\n";
+  };
+  loadAs(
+    {
+      id: "browser",
+      name: "Browser",
+      color: "#0ea5e9",
+      glyph: "B",
+      permissions: ["cli.exec", "browser"],
+    },
+    browserBundle,
+    handler,
+  );
+  const present = Sevyn._presents[Sevyn._presents.length - 1];
+  // The tab title sits in the strip BELOW the toolbar band.
+  const title = present.ops.find(
+    (o) => o.type === "text" && o.text === "SevynOS M5 Test P…" && o.fontSize === 13,
+  );
+  assert.ok(title, "tab title shown");
+  assert.ok(title.y >= 44, "tab strip is below the 44px toolbar, title y=" + title.y);
+  // A 28x28 control in the toolbar band (the toolbar "+") and one
+  // in the tab-strip band (the strip "+").
+  assert.ok(
+    present.ops.some(
+      (o) => o.type === "rect" && o.w === 28 && o.h === 28 && o.y >= 0 && o.y < 44,
+    ),
+    "toolbar band has a 28x28 control",
+  );
+  assert.ok(
+    present.ops.some(
+      (o) => o.type === "rect" && o.w === 28 && o.h === 28 && o.y >= 44 && o.y < 80,
+    ),
+    "tab strip has its own 28x28 +",
+  );
+});
+
+// --- browser keyboard shortcuts (Ctrl+T / Ctrl+L / Ctrl+W / Ctrl+C) -----
+// Shortcuts go through the renderer's app-key-handler slot (an app
+// calling Sevyn.onKey would replace the renderer's own key handler
+// and break focus + TextInput keys). Ctrl+C in the focused address
+// field copies the field's value — the URL after navigation —
+// through the input's own copy path; the app handler's Ctrl+C
+// branch is the fallback for when no input is focused.
+check(
+  "browser: Ctrl+T opens a tab, Ctrl+W closes it, Ctrl+L selects the address, Ctrl+C copies it",
+  () => {
+    const idA = "A".repeat(32);
+    const idB = "B".repeat(32);
+    let tabs = [
+      {
+        id: idA,
+        title: "SevynOS M5 Test Page",
+        url: "http://10.0.2.2:18080/m5-page.html",
+      },
+    ];
+    const seen = [];
+    const handler = (cmd) => {
+      seen.push(cmd);
+      if (cmd === "sevyn browser tabs") {
+        let out = "0\n";
+        for (const t of tabs) out += "TAB " + t.id + "\t" + t.title + "\t" + t.url + "\n";
+        return out;
+      }
+      if (cmd === "sevyn browser status")
+        return (
+          "0\nrunning: yes\ncdp: yes\ntabs: " +
+          tabs.length +
+          "\nversion: Chrome/159.0.8150.0\n"
+        );
+      if (cmd === "sevyn browser open-tab about:blank") {
+        tabs.push({ id: idB, title: "New Tab", url: "chrome://newtab/" });
+        return "0\nopened: about:blank\ntab: " + idB + "\tNew Tab\tchrome://newtab/\n";
+      }
+      if (cmd === "sevyn browser close " + idB) {
+        tabs = tabs.filter((t) => t.id !== idB);
+        return "0\nclosed: " + idB + "\n";
+      }
+      if (cmd === "sevyn browser open http://10.0.2.2:18080/m5-page2.html") {
+        tabs = [
+          {
+            id: idB,
+            title: "SevynOS M5 Test Page 2",
+            url: "http://10.0.2.2:18080/m5-page2.html",
+          },
+        ];
+        return (
+          "0\nopened: http://10.0.2.2:18080/m5-page2.html\ntab: " +
+          idB +
+          "\tSevynOS M5 Test Page 2\thttp://10.0.2.2:18080/m5-page2.html\n"
+        );
+      }
+      if (cmd.startsWith("sevyn browser embed")) return "0\nembedded: yes 0,96,800x376\n";
+      return "0\n";
+    };
+    loadAs(
+      {
+        id: "browser",
+        name: "Browser",
+        color: "#0ea5e9",
+        glyph: "B",
+        permissions: ["cli.exec", "browser"],
+      },
+      browserBundle,
+      handler,
+    );
+    // Ctrl+T opens a second tab.
+    Sevyn._handlers.key({ key: 20, pressed: true, ctrl: true });
+    assert.ok(
+      seen.some((c) => c === "sevyn browser open-tab about:blank"),
+      "Ctrl+T opens a tab, saw=" + JSON.stringify(seen),
+    );
+    // Ctrl+W closes it again.
+    Sevyn._handlers.key({ key: 17, pressed: true, ctrl: true });
+    assert.ok(
+      seen.some((c) => c === "sevyn browser close " + idB),
+      "Ctrl+W closes the tab, saw=" + JSON.stringify(seen),
+    );
+    // Navigate, so the address field holds the URL: Ctrl+L first
+    // (closing the tab re-activated the first tab and filled the
+    // address with its URL, caret at the start — typing without
+    // the select-all would prepend instead of replacing).
+    Sevyn._handlers.key({ key: 38, pressed: true, ctrl: true });
+    type("http://10.0.2.2:18080/m5-page2.html");
+    pressEnter();
+    assert.ok(
+      seen.some((c) => c === "sevyn browser open http://10.0.2.2:18080/m5-page2.html"),
+      "navigation ran, saw=" + JSON.stringify(seen),
+    );
+    // Ctrl+C in the focused address field copies the URL.
+    pressCtrlC();
+    assert.ok(
+      Sevyn._clipboard === "http://10.0.2.2:18080/m5-page2.html",
+      "Ctrl+C copies the address URL, clipboard=" + JSON.stringify(Sevyn._clipboard),
+    );
+    // Ctrl+L focuses the address and selects it all: typing
+    // replaces the whole address instead of appending.
+    Sevyn._handlers.key({ key: 38, pressed: true, ctrl: true });
+    type("z");
+    const inputTexts = Sevyn._presents[Sevyn._presents.length - 1].ops
+      .filter((o) => o.type === "text" && o.y < 44)
+      .map((o) => o.text);
+    assert.ok(
+      inputTexts.includes("z"),
+      "Ctrl+L + type replaces the address, input=" + JSON.stringify(inputTexts),
+    );
+    assert.ok(
+      !inputTexts.some((t) => t.includes("m5-page2")),
+      "the old address is gone after Ctrl+L select-all, input=" +
+        JSON.stringify(inputTexts),
+    );
+  },
+);
+
+// --- browser crash recovery --------------------------------------------
+// Chromium dies mid-session: the next status read reports
+// embedded:no, the refresh path logs BROWSER embedded died, and
+// the WebView raises the crash flag. Recovery runs through
+// Reload here (it shares reopenCurrent() with the fallback's
+// Retry — the fallback UI itself renders on the next macrotask
+// tick, so it is proven at the WebView level instead).
+check("browser: embed death logs the crash, Reload re-opens the page", () => {
+  const idA = "A".repeat(32);
+  const idB = "B".repeat(32);
+  const idC = "C".repeat(32);
+  const page2 = "http://10.0.2.2:18080/m5-page2.html";
+  const page3 = "http://10.0.2.2:18080/m5-page3.html";
+  let tabs = [
+    { id: idA, title: "SevynOS M5 Test Page", url: "http://10.0.2.2:18080/m5-page.html" },
+  ];
+  const seen = [];
+  let dead = false;
+  const handler = (cmd) => {
+    seen.push(cmd);
+    if (cmd === "sevyn browser tabs") {
+      let out = "0\n";
+      for (const t of tabs) out += "TAB " + t.id + "\t" + t.title + "\t" + t.url + "\n";
+      return out;
+    }
+    if (cmd === "sevyn browser status")
+      return dead
+        ? "0\nrunning: no\ncdp: no\ntabs: 1\nversion: Chrome/159.0.8150.0\nembedded: no\n"
+        : "0\nrunning: yes\ncdp: yes\ntabs: 1\nversion: Chrome/159.0.8150.0\nembedded: yes 0,96,800x376\n";
+    if (cmd === "sevyn browser embedded-app browser")
+      return dead ? "0\nembedded: no\n" : "0\nembedded: yes 0,96,800x376\n";
+    if (cmd.startsWith("sevyn browser embed-app "))
+      return dead ? "0\nembedded: no\n" : "0\nembedded: yes 0,96,800x376\n";
+    if (cmd === "sevyn browser open " + page2) {
+      tabs = [{ id: idB, title: "SevynOS M5 Test Page 2", url: page2 }];
+      return (
+        "0\nopened: " +
+        page2 +
+        "\ntab: " +
+        idB +
+        "\tSevynOS M5 Test Page 2\t" +
+        page2 +
+        "\n"
+      );
+    }
+    if (cmd === "sevyn browser open " + page3) {
+      tabs = [{ id: idC, title: "SevynOS M5 Test Page 3", url: page3 }];
+      return (
+        "0\nopened: " +
+        page3 +
+        "\ntab: " +
+        idC +
+        "\tSevynOS M5 Test Page 3\t" +
+        page3 +
+        "\n"
+      );
+    }
+    if (cmd === "sevyn browser close " + idC) return "0\nclosed: " + idC + "\n";
+    return "0\n";
+  };
+  loadAs(
+    {
+      id: "browser",
+      name: "Browser",
+      color: "#0ea5e9",
+      glyph: "B",
+      permissions: ["cli.exec", "browser"],
+    },
+    browserBundle,
+    handler,
+  );
+  // Navigate to page2 — embeds fine.
+  type(page2);
+  pressEnter();
+  assert.ok(
+    Sevyn._logs.includes("BROWSER embedded yes 0,96,800x376"),
+    "page2 embedded, logs=" + JSON.stringify(Sevyn._logs),
+  );
+  // Chromium dies: the next status read reports embedded:no. A
+  // second navigation drives refresh() through the died
+  // transition, and the synchronous death poll raises the crash.
+  // The died marker is the synchronously observable half: the
+  // fallback UI itself (icon + diagnostic + Retry) renders on
+  // the next macrotask tick, so it cannot be read in this
+  // synchronous check — it is proven at the WebView level
+  // (renderer-test.js: "embed death raises the crash fallback").
+  // Type the next URL while Chromium is still alive (typing
+  // while dead re-attempts the embed once per keystroke), then
+  // flip the death right before Enter so the navigation drives
+  // the died transition. Ctrl+L first: the address still holds
+  // the page2 URL, and typing without the select-all would
+  // append to it.
+  Sevyn._handlers.key({ key: 38, pressed: true, ctrl: true });
+  type(page3);
+  dead = true;
+  pressEnter();
+  assert.ok(
+    Sevyn._logs.some((l) => l.startsWith("BROWSER embedded died")),
+    "death logged, logs=" + JSON.stringify(Sevyn._logs),
+  );
+  // Recovery through Reload: it shares reopenCurrent() with the
+  // fallback's Retry (close first, then re-open the dead URL).
+  // Reload's gate (active !== null) was already true in the
+  // stale render, so the tap fires synchronously — unlike Retry,
+  // whose fallback text is not in the stale present yet.
+  // Chromium revives on the retry's relaunch.
+  dead = false;
+  tapText("↻", 22);
+  const opens = seen.filter((c) => c === "sevyn browser open " + page3);
+  assert.ok(
+    opens.length === 2,
+    "Reload re-opens the dead page, opens=" + JSON.stringify(opens),
   );
 });
 

@@ -26,6 +26,14 @@ export interface BrowserPalette {
   card: string; // start page card
   panel: string; // suggestion cards + privacy card, on the card
   statusBg: string;
+  // 3-tier elevation (redesign, 2026-12-07): page → toolbar
+  // surface → field, separated by explicit 1px borders — the tiers
+  // are the mockup's --m-page → --m-toolbar → --m-field, and the
+  // border is its --m-border. `hover` is the control/tab hover
+  // fill (tokens.color[mode].hover — the same fill pressed uses:
+  // there is no separate pressed token).
+  border: string;
+  hover: string;
   // Text.
   textPrimary: string;
   textSecondary: string;
@@ -49,6 +57,8 @@ export const lightPalette: BrowserPalette = {
   card: c.light.elevated,
   panel: c.light.sunken,
   statusBg: c.light.border,
+  border: c.light.border,
+  hover: c.light.hover,
   textPrimary: c.light.textPrimary,
   textSecondary: c.light.textSecondary,
   textMuted: c.light.textMuted,
@@ -67,6 +77,8 @@ export const darkPalette: BrowserPalette = {
   card: c.dark.surface,
   panel: c.dark.sunken,
   statusBg: c.dark.surface,
+  border: c.dark.border,
+  hover: c.dark.hover,
   textPrimary: c.dark.textPrimary,
   textSecondary: c.dark.textSecondary,
   textMuted: c.dark.textMuted,
