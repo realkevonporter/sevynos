@@ -137,64 +137,149 @@ function countColor(img, r, g, b, tol = 10, box = null) {
   return n;
 }
 
-// Find an app window's header bar (a solid 40px band of the given
-// colour, 800px wide) and return its bounds.
-// S3 — frame-aware window finder. The band this returns is the
-// compositor FRAME title bar: 40px of the app's frame colour at
-// the window's top (Genesis FRAME_TITLE_BAR_HEIGHT), not a
-// client-drawn header — S2 removed the apps' own headers, so the
-// frame band is the only app-colour band a window has. The band is
-// CLAMPED to exactly 40 rows: the client body below the frame can
-// share the frame colour (Terminal body == frame colour), so the
-// scan's last matching row runs into the body — without the clamp
-// the rect is the window body's extent, not the frame. The frame's
-// top edge is `top − 1` (the 1px top border), its left edge
-// `left − 1` and right edge `right + 1` (the 1px side borders).
+// Find an app window's top band (a solid 40px band of the window
+// body colour, 800px wide) and return its bounds.
+//
+// Weston guest, no Genesis frame: the m4/m4.5/m5 guests run Weston,
+// not Genesis (build-m4-image.sh starts `weston
+// --backend=drm-backend.so --renderer=pixman`, and the boot log
+// prints "GENESIS unavailable; using CPU painter"), so no compositor
+// frame is ever drawn. S2 removed the apps' own 40px headers and the
+// S3 band this used to scan for — 40px of the app's registered
+// colour, the Genesis frame title bar — does not exist in these
+// guests. The windows ARE on screen (Settings/Files/Browser all
+// paint, 800x500) but frameless: the client body starts at the
+// window's top edge. The only solid band a window has is its own
+// body, so the scan looks for that: every app's dark body is exactly
+// #111827 (tokens.color.dark.appBody). The band is still CLAMPED to
+// exactly 40 rows: the scan's last matching row runs into the body,
+// so without the clamp the rect is the window body's extent, not
+// its top band. The band is the geometry anchor the rest of the
+// check clicks from — `top` is the window's top edge and `bottom`
+// is top + 39 — so the offsets below are client offsets from the
+// window top, NOT frame offsets: the client starts at the window
+// top, 40px higher than the old frame model assumed.
+// The match is TIGHT (tol=2, not 10): the wallpaper's dark band
+// reads (17,24,42) — blue off by 3 — and at tol=10 it counts as
+// body pixels across the full screen width (the m5 wallpaper
+// pollution), so a loose match finds the wallpaper, not a window.
+// At tol=2 the bare desktop has no matching row at all (verified on
+// the failing runs' screenshots), while every window's top rows are
+// exactly #111827. The Terminal kept passing under the old code only
+// because its body IS #111827 — the old scan was matching its body,
+// not a frame; Settings (#6b7280), Files (#3b82f6) and Browser
+// (#0ea5e9) have no such band and could never match.
+// Left/right come from the band rows only, and from each row's
+// LONGEST body-colour run — not from the min/max over all matching
+// pixels. Two reasons: a single stray wallpaper pixel in the body
+// colour drags a min/max edge hundreds of px out (the Terminal's
+// band rows on the failing runs carry exactly one such pixel each,
+// e.g. x1132 on m4-shot-terminal.ppm), and text in the band splits
+// the run, so the longest run is the window on most rows while a
+// stray pixel never is. The min over rows of the longest run's left
+// edge is the window's left (blank rows anchor it); the max of the
+// longest run's right edge is its right. (The median of the longest
+// runs would misplace a text-heavy band — m4.5's Terminal band
+// medians to x343 instead of x103 — so min/max over the longest
+// runs, not the median, is the rule here.)
+// `before` (optional) is the frame from just before this app was
+// launched. When it is given, the band must hold new body pixels —
+// pixels that are body colour here but were not there — or the
+// finder returns null: without it, a launch that never happened
+// would still "match" the window already on screen (in m4.5 the
+// Terminal is up under every Files launch). A real launch puts
+// thousands of new body pixels in the band (measured 7640+ on the
+// failing runs' screenshots, ~30000 with a fresh before-frame); a
+// window that never launched puts ~0 there (a scrolling Terminal
+// puts ~1000 at most across a whole section). Call sites that only
+// ask "is the window still up" (the Terminal checks, the Files
+// probe loop, the nightly re-find) pass no `before`.
 const FRAME_TITLE_BAR_HEIGHT = 40;
-function findWindowHeader(img, r, g, b) {
+const WINDOW_BODY = [17, 24, 39];
+const WINDOW_BODY_TOL = 2;
+const NEW_WINDOW_MIN_NEW_BODY_PX = 3000;
+function isWindowBody(img, x, y) {
+  const i = (y * img.width + x) * 3;
+  return (
+    Math.abs(img.pixels[i] - WINDOW_BODY[0]) <= WINDOW_BODY_TOL &&
+    Math.abs(img.pixels[i + 1] - WINDOW_BODY[1]) <= WINDOW_BODY_TOL &&
+    Math.abs(img.pixels[i + 2] - WINDOW_BODY[2]) <= WINDOW_BODY_TOL
+  );
+}
+function findWindowHeader(img, before = null) {
   const { width: W, pixels } = img;
+  const rows = [];
   let top = -1;
-  let bottom = -1;
-  let left = W;
-  let right = -1;
   for (let y = 48; y < 672; y++) {
     let n = 0;
-    let rowLeft = W;
-    let rowRight = -1;
-    for (let x = 0; x < W; x++) {
-      const i = (y * W + x) * 3;
-      if (
-        Math.abs(pixels[i] - r) <= 10 &&
-        Math.abs(pixels[i + 1] - g) <= 10 &&
-        Math.abs(pixels[i + 2] - b) <= 10
-      ) {
+    let bestRunLeft = W;
+    let bestRunRight = -1;
+    let bestRunLen = 0;
+    let runStart = -1;
+    // x === W is a sentinel that closes any open run.
+    for (let x = 0; x <= W; x++) {
+      let m = false;
+      if (x < W) {
+        const i = (y * W + x) * 3;
+        m =
+          Math.abs(pixels[i] - WINDOW_BODY[0]) <= WINDOW_BODY_TOL &&
+          Math.abs(pixels[i + 1] - WINDOW_BODY[1]) <= WINDOW_BODY_TOL &&
+          Math.abs(pixels[i + 2] - WINDOW_BODY[2]) <= WINDOW_BODY_TOL;
+      }
+      if (m) {
         n++;
-        if (x < rowLeft) rowLeft = x;
-        if (x > rowRight) rowRight = x;
+        if (runStart < 0) runStart = x;
+      } else if (runStart >= 0) {
+        const runLen = x - runStart;
+        if (runLen > bestRunLen) {
+          bestRunLen = runLen;
+          bestRunLeft = runStart;
+          bestRunRight = x - 1;
+        }
+        runStart = -1;
       }
     }
-    if (n > 700) {
-      if (top < 0) top = y;
-      bottom = y;
-      if (rowLeft < left) left = rowLeft;
-      if (rowRight > right) right = rowRight;
-    }
+    rows.push({ n, runLeft: bestRunLeft, runRight: bestRunRight });
+    if (n > 700 && top < 0) top = y;
   }
   if (top < 0) return null;
-  bottom = top + FRAME_TITLE_BAR_HEIGHT - 1;
+  const bottom = top + FRAME_TITLE_BAR_HEIGHT - 1;
+  let left = W;
+  let right = -1;
+  for (let y = top; y <= bottom; y++) {
+    const row = rows[y - 48];
+    if (row.n > 700) {
+      if (row.runLeft < left) left = row.runLeft;
+      if (row.runRight > right) right = row.runRight;
+    }
+  }
+  if (before) {
+    let fresh = 0;
+    for (let y = top; y <= bottom; y++) {
+      for (let x = left; x <= right; x++) {
+        if (isWindowBody(img, x, y) && !isWindowBody(before, x, y)) fresh++;
+      }
+    }
+    if (fresh < NEW_WINDOW_MIN_NEW_BODY_PX) return null;
+  }
   return { top, bottom, left, right };
 }
 
-// Find the leftmost inactive (#e5e7eb) channel button in the Settings
+// Find the leftmost inactive (#374151) channel button in the Settings
 // window, by scanning the screenshot for that colour in the button
 // row. The channel buttons are 120x36 with a 12px gap, in a row
 // below the "Channel:" text; their exact y shifts between images
 // (M4 vs M4.5 layout, ScrollView position), so a hardcoded offset
 // (+76, +135) can miss. Scanning for the colour finds the button
-// wherever it actually is. Before Stable applies, the leftmost
-// inactive button is Stable (Nightly is active #111827); after
-// Stable applies, it is Nightly (Stable is active). Returns the
-// button centre {x, y} or null.
+// wherever it actually is. The inactive fill is colors.hover in
+// dark mode (#374151 — the old #e5e7eb was the light hover, and in
+// dark mode no button renders it, so the finder never matched);
+// the active fill is colors.textPrimary (#fafafa). Before Stable
+// applies, the leftmost inactive button is Stable (Nightly is
+// active); after Stable applies, it is Nightly (Stable is active).
+// Measured on the failing run's m4-shot-settings.ppm: the Stable
+// button is the only #374151 run in the band, y307-342 (window
+// +192..+227). Returns the button centre {x, y} or null.
 function findInactiveChannelButton(img, header) {
   const { width: W, pixels } = img;
   // The channel-buttons row sits below the Wi-Fi section +
@@ -204,12 +289,14 @@ function findInactiveChannelButton(img, header) {
   // so scan a generous band and take the TOPMOST button row: the
   // channel buttons are always above the AI buttons. In QEMU no
   // Wi-Fi is connected, so the Disconnect/Forget buttons (also
-  // #e5e7eb) do not render; the Scan button is dark #111827.
+  // #374151 in dark mode) do not render; the Scan button is white
+  // #fafafa when idle (textPrimary), so it never matches the
+  // inactive scan either.
   const y0 = header.top + 90;
   const y1 = header.top + 320;
   const x0 = header.left + 8;
   const x1 = header.left + 300;
-  // Collect the x-range of #e5e7eb pixels per row, then find the
+  // Collect the x-range of #374151 pixels per row, then find the
   // leftmost contiguous run wide enough to be a button (>= 60px).
   let best = null;
   for (let y = y0; y < y1; y++) {
@@ -218,9 +305,9 @@ function findInactiveChannelButton(img, header) {
     for (let x = x0; x < x1; x++) {
       const i = (y * W + x) * 3;
       const isBtn =
-        Math.abs(pixels[i] - 229) <= 10 &&
-        Math.abs(pixels[i + 1] - 231) <= 10 &&
-        Math.abs(pixels[i + 2] - 235) <= 10;
+        Math.abs(pixels[i] - 55) <= 10 &&
+        Math.abs(pixels[i + 1] - 65) <= 10 &&
+        Math.abs(pixels[i + 2] - 81) <= 10;
       if (isBtn) {
         if (runStart < 0) runStart = x;
         runEnd = x;
@@ -725,7 +812,7 @@ async function main() {
   await sleep(800);
   const shotTerm = await shot(b.qmp, join(OUT, "m4-shot-terminal.ppm"));
   // The Terminal window header is #111827.
-  const termHeader = findWindowHeader(shotTerm, 17, 24, 39);
+  const termHeader = findWindowHeader(shotTerm);
   check("terminal: window on screen (header found)", !!termHeader);
   if (termHeader) {
     // Click the prompt input (bottom row of the 800x500 window).
@@ -821,7 +908,7 @@ async function main() {
     // Re-focus the Terminal input (the surface stays up; the click
     // re-activates it after the shell died).
     const shotTerm2 = await shot(b.qmp, join(OUT, "m4-shot-terminal-2.ppm"));
-    const termHeader2 = findWindowHeader(shotTerm2, 17, 24, 39);
+    const termHeader2 = findWindowHeader(shotTerm2);
     check("recovery: Terminal window still up after kill", !!termHeader2);
     if (termHeader2) {
       await moveTo(
@@ -850,6 +937,9 @@ async function main() {
 
   // 4. Settings: launch, Tab to Stable + Enter, verify the persisted
   // channel over the updater's control serial; then back to nightly.
+  // The before-frame is the finder's proof the window appeared for
+  // this launch (see findWindowHeader).
+  const shotBeforeSettings = await shot(b.qmp, join(OUT, "m4-shot-before-settings.ppm"));
   {
     const launched = await appdCmd(b, "LAUNCH settings", /APPD LAUNCH OK settings/);
     check("settings: LAUNCH accepted", !!launched, launched || "");
@@ -860,8 +950,9 @@ async function main() {
     );
     check("settings: host ready in its own runtime", !!appReady);
   }
-  // The Settings window header is its registered colour #6b7280.
-  // Click the header title (left of the X) to activate the surface.
+  // The Settings window's top band is its body colour (see
+  // findWindowHeader — no frame is drawn in this guest).
+  // Click the window's top area to activate the surface.
   // The first frame can lag APP_READY by more than the old 800ms
   // sleep under TCG load (PR #98's M4 run: no window at all in the
   // first shot, then the Tab fallback below walked the dock and
@@ -873,7 +964,7 @@ async function main() {
     if (attempt > 0) await sleep(1000);
     else await sleep(800);
     shotSettings = await shot(b.qmp, join(OUT, "m4-shot-settings.ppm"));
-    settingsHeader = findWindowHeader(shotSettings, 107, 113, 128);
+    settingsHeader = findWindowHeader(shotSettings, shotBeforeSettings);
   }
   check("settings: window on screen (header found)", !!settingsHeader);
   if (settingsHeader) {
@@ -895,7 +986,7 @@ async function main() {
   // and Tab x5 lands on Nightly, not Stable. Click the Stable button
   // directly: before
   // Stable applies, the channel is nightly, so Stable is the inactive
-  // #e5e7eb button and Nightly is the active #111827 one — the
+  // #374151 button and Nightly is the active #fafafa one — the
   // leftmost inactive button IS Stable. Scan for it by colour (the
   // row's exact y shifts between images), falling back to Tab x6 from
   // no-focus.
@@ -939,8 +1030,8 @@ async function main() {
   // no SETTINGS line at all, and the CLOSE after it failed because
   // the window was already gone. A pointer click cannot land on the
   // wrong button when it finds the button by colour: after Stable
-  // applies, Nightly is the inactive #e5e7eb button and Stable is the
-  // active #111827 one, so the leftmost inactive button IS Nightly.
+  // applies, Nightly is the inactive #374151 button and Stable is the
+  // active #fafafa one, so the leftmost inactive button IS Nightly.
   // M9: scan for the button instead of a hardcoded offset (+76, +135)
   // — the offset missed on the M4.5 image (different layout), which
   // is why the M4 regression failed there while standalone M4 passed.
@@ -966,7 +1057,7 @@ async function main() {
   for (let attempt = 0; attempt < 3 && !nightlyHeader; attempt++) {
     if (attempt > 0) await sleep(1000);
     shotNightly = await shot(b.qmp, join(OUT, "m4-shot-settings-nightly.ppm"));
-    nightlyHeader = findWindowHeader(shotNightly, 107, 113, 128);
+    nightlyHeader = findWindowHeader(shotNightly);
   }
   if (nightlyHeader) {
     const btn = findInactiveChannelButton(shotNightly, nightlyHeader);
@@ -996,6 +1087,9 @@ async function main() {
 
   // 5. Files: launch, verify the real /data listing, navigate into
   // the directory the Terminal created.
+  // The before-frame is the finder's proof the window appeared for
+  // this launch (see findWindowHeader).
+  const shotBeforeFiles = await shot(b.qmp, join(OUT, "m4-shot-before-files.ppm"));
   {
     const launched = await appdCmd(b, "LAUNCH files", /APPD LAUNCH OK files/);
     check("files: LAUNCH accepted", !!launched, launched || "");
@@ -1012,9 +1106,10 @@ async function main() {
     check("files: lists the real /data directory", !!listed, listed || "");
   }
   const shotFiles = await shot(b.qmp, join(OUT, "m4-shot-files.ppm"));
-  // The Files window header is its registered colour #3b82f6.
-  // Click the header title (left of the X) to activate the surface.
-  const filesHeader = findWindowHeader(shotFiles, 59, 130, 246);
+  // The Files window's top band is its body colour (see
+  // findWindowHeader — no frame is drawn in this guest).
+  // Click the window's top area to activate the surface.
+  const filesHeader = findWindowHeader(shotFiles, shotBeforeFiles);
   check("files: window on screen (header found)", !!filesHeader);
   if (filesHeader) {
     await moveTo(
@@ -1035,8 +1130,15 @@ async function main() {
   // 142057787794). Pointer clicks do not depend on keyboard focus.
   // List geometry (Files.tsx: LIST_TOP + LIST_PAD_TOP, ROW_HEIGHT
   // 36, the ".." row takes the first row slot): the ".." row centre
-  // is header.bottom + 95 and entry `entry`'s centre is one row
-  // below it per entry — header.bottom + 131 + 36 * entry. The ".."
+  // is header.bottom + 55 and entry `entry`'s centre is one row
+  // below it per entry — header.bottom + 91 + 36 * entry. The
+  // offsets are 40 less than the old frame-model ones: the client
+  // starts at the window top here (no frame — see
+  // findWindowHeader), so LIST_TOP + LIST_PAD_TOP + ROW_HEIGHT / 2
+  // (= 68 + 8 + 18 = 94) below the window top is the ".." centre,
+  // i.e. header.bottom (top + 39) + 55. Measured on the failing
+  // run's m4-shot-files.ppm: ".." at window +94, entries at +130,
+  // +166, +202 (36px pitch). The ".."
   // click at (260, 134) in job 142057787794 and the icon-tile bands
   // in m4-shot-files.ppm confirm the 36px pitch. A fresh screenshot
   // is taken before every geometry-dependent click: the saved frame
@@ -1062,13 +1164,13 @@ async function main() {
     // Fresh frame for this row: fail fast if the Files window is
     // gone instead of clicking the desktop for 13 more iterations.
     const shotEntry = await shot(b.qmp, join(OUT, "m4-shot-files.ppm"));
-    const entryHeader = findWindowHeader(shotEntry, 59, 130, 246);
+    const entryHeader = findWindowHeader(shotEntry);
     if (!entryHeader) {
       probeError = "Files window closed during probe";
       break;
     }
     tried++;
-    const rowY = entryHeader.bottom + 131 + 36 * entry;
+    const rowY = entryHeader.bottom + 91 + 36 * entry;
     const before = logLines(b.logPath).length;
     // First click selects the row; the second opens it
     // (tap-to-select, tap-again-to-open — the #122 port's model).
@@ -1090,14 +1192,14 @@ async function main() {
       // press opens the directory on the re-click, a file row never
       // navigates.
       const shotRetry = await shot(b.qmp, join(OUT, "m4-shot-files.ppm"));
-      const retryHeader = findWindowHeader(shotRetry, 59, 130, 246);
+      const retryHeader = findWindowHeader(shotRetry);
       if (!retryHeader) {
         probeError = "Files window closed during probe";
         break;
       }
       await moveTo(
         retryHeader.left + 260,
-        retryHeader.bottom + 131 + 36 * entry,
+        retryHeader.bottom + 91 + 36 * entry,
         shotRetry.width,
         shotRetry.height,
       );
@@ -1127,7 +1229,7 @@ async function main() {
     let back = null;
     for (let upTry = 0; upTry < 2 && !back && !probeError; upTry++) {
       const shotUp = await shot(b.qmp, join(OUT, "m4-shot-files-up.ppm"));
-      const upHeader = findWindowHeader(shotUp, 59, 130, 246);
+      const upHeader = findWindowHeader(shotUp);
       if (!upHeader) {
         probeError = "Files window closed during probe";
         break;
@@ -1135,7 +1237,7 @@ async function main() {
       const beforeUp = logLines(b.logPath).length;
       await moveTo(
         upHeader.left + 260,
-        upHeader.bottom + 95,
+        upHeader.bottom + 55,
         shotUp.width,
         shotUp.height,
       );
