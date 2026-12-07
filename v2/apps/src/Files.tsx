@@ -174,8 +174,17 @@ function readFilesView(): FilesView {
   return normalizeFilesView(parseField(out, "filesView"));
 }
 
+// Double-quote one CLI argument (the host's tokenizer strips the
+// quotes and unescapes \" / \\, so names with spaces pass through
+// intact — same helper as DesktopIcons). Without it, a path with a
+// space (e.g. "Artist - Title.mp3") splits into the wrong arg count
+// and the CLI falls through to usage().
+function q(s: string): string {
+  return '"' + s.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
+}
+
 function listDir(path: string): { entries: Entry[]; error: string | null } {
-  const { code, out } = runCli("sevyn files list " + path);
+  const { code, out } = runCli("sevyn files list " + q(path));
   if (code !== 0) return { entries: [], error: out.trim() || "could not list " + path };
   const entries: Entry[] = [];
   for (const line of out.split("\n")) {
@@ -859,7 +868,7 @@ export function Files(): React.ReactElement {
     let moved = 0;
     for (const t of targets) {
       const { code, out } = runCli(
-        "sevyn files move " + t.entry.sourcePath + " " + t.targetPath,
+        "sevyn files move " + q(t.entry.sourcePath) + " " + q(t.targetPath),
       );
       if (code !== 0) {
         setError(out.trim() || "could not move " + t.entry.sourceName);
@@ -986,9 +995,9 @@ export function Files(): React.ReactElement {
         "sevyn files clipboard set " +
           kind +
           " " +
-          srcPath +
+          q(srcPath) +
           " " +
-          e.name +
+          q(e.name) +
           " " +
           srcKind,
       );
@@ -1043,7 +1052,12 @@ export function Files(): React.ReactElement {
     let pasted = 0;
     for (const target of targets) {
       const { code, out } = runCli(
-        "sevyn files " + verb + " " + target.entry.sourcePath + " " + target.targetPath,
+        "sevyn files " +
+          verb +
+          " " +
+          q(target.entry.sourcePath) +
+          " " +
+          q(target.targetPath),
       );
       if (code !== 0) {
         setError(out.trim() || "could not paste " + target.entry.sourceName);
@@ -1075,7 +1089,7 @@ export function Files(): React.ReactElement {
     let deleted = 0;
     for (const e of picked) {
       const target = joinPath(path, e.name);
-      const { code, out } = runCli("sevyn files delete " + target);
+      const { code, out } = runCli("sevyn files delete " + q(target));
       if (code !== 0) {
         setError(out.trim() || "could not delete " + e.name);
         if (deleted > 0)
@@ -1090,7 +1104,7 @@ export function Files(): React.ReactElement {
   }
 
   function eject(mountPoint: string, label: string): void {
-    const { code, out } = runCli("sevyn files eject " + mountPoint);
+    const { code, out } = runCli("sevyn files eject " + q(mountPoint));
     if (code !== 0) {
       setError(out.trim() || "could not eject " + label);
       return;

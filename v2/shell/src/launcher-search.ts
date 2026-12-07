@@ -163,6 +163,17 @@ export function searchSync(
 // are deduped out of that descent.
 const FILE_ROOTS = ["/data/Desktop", "/data/Documents", "/data/Downloads", "/data"];
 
+// Double-quote one CLI argument (the host's tokenizer strips the
+// quotes and unescapes \" / \\, so names with spaces pass through
+// intact — same helper as DesktopIcons). Without it, a spaced folder
+// under /data breaks the search descent: the list call splits into
+// the wrong arg count and the CLI falls through to usage(). Named
+// `quoteArg`, not `q`: `searchFiles` already has a local `q` (the
+// query string), which would shadow a module-level `q` at the call site.
+function quoteArg(s: string): string {
+  return '"' + s.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
+}
+
 // Parse one `sevyn files list` reply: "<exit-code>\n<output>".
 // The output lines are "d name" / "f name" (the DesktopIcons
 // parser's shape). A non-zero exit, a non-numeric code, or a reply
@@ -205,7 +216,7 @@ export async function searchFiles(
     listed.add(dir);
     let entries: Array<{ isDir: boolean; name: string }>;
     try {
-      entries = parseListReply(await execAsync("sevyn files list " + dir));
+      entries = parseListReply(await execAsync("sevyn files list " + quoteArg(dir)));
     } catch {
       return;
     }
