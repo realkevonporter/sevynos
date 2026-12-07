@@ -33,6 +33,12 @@ export interface WebViewEmbedState {
   // The embed failure to show (null when the embed succeeded, or
   // when nothing was attempted yet).
   error: string | null;
+  // True once a CONFIRMED embed died (Chromium closed under us):
+  // the WebView renders its structured crash-recovery fallback
+  // (icon + diagnostic + retry) instead of the plain failure text,
+  // and the app can tell "died" from "never embedded". False
+  // otherwise — a "no" before any confirmed embed is not a crash.
+  crashed: boolean;
 }
 
 export interface WebViewProps {
@@ -51,6 +57,13 @@ export interface WebViewHandle {
   goBack(): Promise<boolean>;
   goForward(): Promise<boolean>;
   reload(): Promise<boolean>;
+  // Run the embed-death poll synchronously (the interval is only
+  // the backstop): the Browser calls this from refresh() after
+  // `browser status` reports the died transition, so the crash
+  // fallback renders deterministically.
+  checkEmbedded(): void;
+  // Retry after a crash: re-open the dead tab's URL.
+  retry(): Promise<boolean>;
 }
 
 // The component is a forwardRef wrapper: pass a ref to reach

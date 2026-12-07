@@ -39,7 +39,7 @@
 // its own rect — the old 152 px chrome constant is gone as a
 // hardcoded rect. The settle / rect / embed lifecycle that used to
 // live in go() / reportEmbed() / settleOpenedTab() here now lives
-// in the component; this app keeps the tabs strip, the address bar,
+// in the component; this app keeps the tab strip, the address bar,
 // the status bar, and the BROWSER markers (logged from the
 // component's onNavigationStateChange / onEmbedStateChange and from
 // refresh(), with identical text and semantics). Stage 5 (embedding):
@@ -50,34 +50,94 @@
 // placeholder; on failure it shows the failure (not a blank area)
 // and the page stays drivable over CDP.
 //
-// Chrome (macOS Safari look, 2026-12-02): the compositor frame
-// draws the title bar in the app colour (S2 removed the app's own
-// title bar); the tab strip + toolbar below it are one Safari
-// toolbar — back/forward left, a centred pill address field, share
-// + new-tab on the right; a blank tab shows the Safari Start Page
+// Chrome (macOS Safari look, redesign 2026-12-07): the compositor
+// frame draws the title bar in the app colour (S2 removed the app's
+// own title bar); the toolbar sits ABOVE the tab strip (Kevon's
+// approved revision, 2026-12-07 15:26 EST — toolbar first, then the
+// tab strip below it); the status bar is LAST, at the bottom
+// (mockup order). A blank tab shows the Safari Start Page
 // (Favorites, Suggestions, Privacy Report — see start-page.tsx).
 // Both modes exist (browser-palette.ts): the mode comes from `sevyn
-// settings get mode`, dark default. The geometry the harnesses pin
+// settings get mode`, dark default. 3-tier elevation — page →
+// toolbar surface → field — with explicit 1px borders (the host
+// painter has no stroke op, so a border is an outer View in the
+// border colour around an inner View inset by 1px; see the tab /
+// pill / status-bar wrappers below). The geometry the harnesses pin
 // is NOT part of the look and must not move with it:
 //   - frame title bar 40px, background Sevyn.appColor (#0ea5e9):
 //     the compositor draws it (S2); m5/m9/m13 find the Browser
 //     window by scanning for that colour (findWindowHeader), so
 //     the bar can never go neutral.
-//   - tab strip 36px; tab close is 20x20 right of the 13px title
+//   - toolbar 44px FIRST; tab strip 36px below it; content;
+//     status bar 28px LAST. Total chrome 108px, unchanged — only
+//     its distribution around the content moved (the status bar
+//     used to sit third, above the content).
+//   - the address pill is centred, max 480 wide: at the 800px
+//     launch width it spans x160..640, so the m5/m13 click at
+//     header.left + 200 (header.top + 22, input centred in the
+//     first 44px row) lands in the field.
+//   - tab strip: pill tabs 28px / radius 8 / max 150px; the active
+//     tab is a field fill with a 1px border and headline-13-bold
+//     text, an inactive tab is transparent with body-13 secondary
+//     text; both take the hover fill. A tab's icon is a 14px
+//     favicon dot (radius 4), not an emoji. A second "+" sits at
+//     the end of the tab strip (y ~48 in e2e coords — inside the
+//     OLD tapPlus band, so tapPlus scopes to the toolbar band
+//     only). Tab close is 20x20 right of the 13px title
 //     (app-e2e tapTabClose); shortTitle truncates to 18 chars.
-//   - toolbar 44px; "+" is a 28x28 rect in that band (app-e2e
-//     tapPlus, rightmost). The address pill is centred, max 480
-//     wide: at the 800px launch width it spans x160..640, so the
-//     m5 click at header.left + 200 (header.top + 98 = 40 + 36 +
-//     22, input centred) still lands in the field.
+//   - the WebView's first-embed rect in the e2e harness (800x500,
+//     mock yoga) is 0,96,800x376 — toolbar 44 + tab strip 36 +
+//     the 16px title block above it, status bar 28 below; once the
+//     embed confirms the title hides and the rect becomes
+//     0,80,800x392 (app-e2e pins both embed-app commands). The
+//     mock measures the title block at 16px (it ignores a Text
+//     leaf's own paddingTop); on-device the title is 32px, so the
+//     device rect is ~0,112,800x360 — the harness pin is the mock
+//     value, not the device one.
 //   - status bar 28px keeps the active tab's URL as text
 //     (app-e2e asserts it on mount, when the address field is
-//     still empty).
-// Back/forward drive the WebView's own history (goBack/goForward
-// via ref); there is no back to the start page yet — a navigation
-// from the start page starts a fresh history (follow-up). Share
-// copies the current URL to the clipboard (Safari's share sheet
-// does not exist yet).
+//     still empty). It is DIAGNOSTIC ONLY (Kevon, 2026-12-07):
+//     kept to watch the embedded status, and REMOVED once the
+//     browser works as intended — nothing else is designed around
+//     it or depends on it. While it exists, a dead embed reads
+//     `embedded: died` there (see embedDied below), not `no`.
+// Back/forward/reload drive the WebView's own history (goBack/
+// goForward/reload via ref); the back button works on first
+// navigation from the Start Page — the WebView seeds its history
+// with the start-page entry when it mounts from one (see
+// webview.js), and a settled blank URL clears the pending source
+// so the Start Page shows again. Share copies the current URL to
+// the clipboard (Safari's share sheet does not exist yet).
+// Keyboard shortcuts (Ctrl+T new tab, Ctrl+L focus address, Ctrl+W
+// close tab, Ctrl+C copy URL) go through the renderer's app key
+// handler slot (setAppKeyHandler): the host holds ONE onKey
+// handler (the renderer's), so this app must NEVER call
+// Sevyn.onKey itself — that would replace the renderer's handler
+// and break focus + TextInput keys. The slot runs after the
+// focused TextInput had its chance, so Ctrl+C in the address field
+// still copies the selection; with nothing focused, Ctrl+C copies
+// the current URL. Ctrl+L refocuses the address field by remounting
+// it (key bump): unmounting the focused input clears the
+// renderer's focus and the autoFocus input takes it back on the
+// next present, with the whole address selected.
+// Hover feedback on the 28x28 controls + tabs: the renderer has
+// no hover state for Pressables, so the app tracks the pointer
+// itself (subscribePointerMove) and hit-tests the registered
+// control rects. Pressed uses the same fill (stateStyle: pressed
+// IS the hover fill — no separate pressed token exists), so a
+// control shows the fill while hovered, including during a click.
+// Embed death gets a structured crash-recovery state: the WebView
+// renders the fallback (icon + diagnostic + retry) and reports
+// `crashed` through onEmbedStateChange; this app keeps the died
+// URL (embedDied) for the status bar and drives the WebView's
+// synchronous death check from refresh(), so the fallback renders
+// deterministically instead of waiting for the 2 s poll tick.
+// There is no Home button in this toolbar (there never was one in
+// this code — the ⌂ was already gone) and the mockup has none
+// either; Home stays reachable via Start Page / new tab. The
+// Reload button is the mockup's (the WebView already exposed
+// reload()); the lock in the address pill is drawn from Views
+// (the stack has no lock glyph and the painter has no stroke op).
 
 import * as React from "react";
 import { View, Text, Pressable, TextInput } from "./host";
@@ -89,6 +149,11 @@ import type {
   WebViewHandle,
   WebViewNavigationState,
 } from "../../rn/renderer/webview";
+import {
+  setAppKeyHandler,
+  subscribePointerMove,
+  subscribePointerUp,
+} from "../../rn/renderer/sevyn-renderer";
 import { paletteFor } from "./browser-palette";
 import { typeStyle, useTheme } from "./theme";
 import { StartPage } from "./start-page";
@@ -145,6 +210,21 @@ function shortTitle(title: string): string {
   return title.length > 18 ? title.slice(0, 17) + "…" : title;
 }
 
+// The favicon dot's colour: a deterministic stand-in for the
+// site's favicon (there is no favicon fetch yet) — the hostname
+// hashes into six brand-ish colours; a blank tab takes the accent
+// fill, like the mockup's Start Page tab.
+const FAVICON_COLORS = ["#5B5BD6", "#0EA5E9", "#0EA5A5", "#FF6B4A", "#E84A7A", "#22C55E"];
+
+function faviconColor(url: string, accentFill: string): string {
+  if (url === "" || url === "about:blank" || url === "chrome://newtab/") {
+    return accentFill;
+  }
+  let h = 0;
+  for (let i = 0; i < url.length; i++) h = (h * 31 + url.charCodeAt(i)) >>> 0;
+  return FAVICON_COLORS[h % FAVICON_COLORS.length];
+}
+
 // Parse an `embedded:` line from `browser status` / `browser
 // embed` output: "embedded: yes 0,148,800x352" or "embedded: no".
 // Null when the output carries no embedded line at all (an old
@@ -176,6 +256,14 @@ export function Browser(): React.ReactElement {
   // itself lives in the WebView (it renders it as its children),
   // so there is no embedError state here any more.
   const [embedded, setEmbedded] = React.useState<string | null>(null);
+  // The URL whose embed died, once a confirmed embed is found
+  // dead (refresh()'s yes→no transition, or the WebView's crashed
+  // report): the status bar reads `embedded: died` while this is
+  // set, and it clears on the next confirmed embed or navigation.
+  // Structured crash-recovery state — the fallback UI itself lives
+  // in the WebView (icon + diagnostic + retry); this is the app's
+  // record of the death, for the diagnostic strip.
+  const [embedDied, setEmbedDied] = React.useState<string | null>(null);
   // The WebView's source: go() sets it, the component opens it.
   const [source, setSource] = React.useState<{ uri: string } | null>(null);
   // Safari chrome palette for the system mode + accent (read once
@@ -197,6 +285,19 @@ export function Browser(): React.ReactElement {
   // opened tab, then again from the settle when no tab line came
   // back — never twice for the same URL).
   const lastLoggedUrlRef = React.useRef<string | null>(null);
+  // Ctrl+L focus: bumping the address field's key remounts it
+  // (see the shortcuts effect below); addressSelectAll selects
+  // the whole address on that remount.
+  const [addressFocusKey, setAddressFocusKey] = React.useState(0);
+  const [addressSelectAll, setAddressSelectAll] = React.useState(false);
+  // Hover feedback: the id of the hovered chrome control, or null.
+  // The renderer has no hover state for Pressables, so the app
+  // tracks the pointer itself — see the pointer effect below.
+  const [hovered, setHovered] = React.useState<string | null>(null);
+  const hoveredRef = React.useRef<string | null>(null);
+  // Chrome control instances, by hover id, for hit-testing on
+  // pointer moves (measured through their measureInWindow).
+  const controlInstances = React.useRef(new Map<string, unknown>());
 
   function refresh(): Tab[] {
     const { code, out } = runCli("sevyn browser tabs");
@@ -226,7 +327,14 @@ export function Browser(): React.ReactElement {
         embeddedRef.current.startsWith("yes")
       ) {
         Sevyn.log("BROWSER embedded died");
+        setEmbedDied(found.find((t) => t.id === activeId)?.url ?? "");
+        // Drive the WebView's synchronous death check: its 2 s
+        // poll is only the backstop — this makes the structured
+        // crash fallback render deterministically, on this
+        // refresh, instead of on the next poll tick.
+        void webViewRef.current?.checkEmbedded?.();
       }
+      if (emb.state === "yes") setEmbedDied(null);
       setEmbedded(emb.state === "yes" ? "yes " + emb.rect : "no");
     }
     return found;
@@ -238,13 +346,23 @@ export function Browser(): React.ReactElement {
   // the settle path logged the settled one; the marker text and
   // once-per-navigation semantics are unchanged). An open failure
   // is shown by the WebView itself as its failure text, so it is
-  // not mirrored into the error line below.
+  // not mirrored into the error line below. A settled BLANK url
+  // clears the pending source: the tab is showing the blank page
+  // again (Back to the seeded start-page entry, or a fresh blank
+  // tab), so the Start Page shows instead of a stale address.
   function handleNav(state: WebViewNavigationState): void {
     if (state.loading) return;
     setCanGoBack(state.canGoBack);
     setCanGoForward(state.canGoForward);
     if (state.tabId) setActiveId(state.tabId);
     if (!state.url || state.error) return;
+    if (
+      state.url === "" ||
+      state.url === "about:blank" ||
+      state.url === "chrome://newtab/"
+    ) {
+      setSource(null);
+    }
     refresh();
     if (lastLoggedUrlRef.current !== state.url) {
       lastLoggedUrlRef.current = state.url;
@@ -254,15 +372,20 @@ export function Browser(): React.ReactElement {
 
   // The WebView's embed state changed: drive the status-bar segment
   // and log the embed markers (the old reportEmbed() logged them
-  // from the same transitions).
+  // from the same transitions). A crashed report records the died
+  // URL for the status bar; a confirmed embed clears it.
   function handleEmbed(state: WebViewEmbedState): void {
     if (state.embedded && state.embedded.startsWith("yes")) {
       setEmbedded(state.embedded);
+      setEmbedDied(null);
       Sevyn.log("BROWSER embedded yes " + state.embedded.slice(4));
       return;
     }
     if (state.embedded === "no") {
       setEmbedded("no");
+      if (state.crashed) {
+        setEmbedDied(active?.url ?? "");
+      }
       if (state.error) {
         Sevyn.log("BROWSER embed failed " + state.error);
       }
@@ -277,6 +400,7 @@ export function Browser(): React.ReactElement {
     const url = normalizeUrl(raw);
     if (url === "") return;
     setError(null);
+    setEmbedDied(null);
     setSource({ uri: url });
     setAddress(url);
   }
@@ -295,23 +419,31 @@ export function Browser(): React.ReactElement {
     void webViewRef.current?.goForward();
   }
 
+  function reload(): void {
+    if (showStartPage || active === null) return;
+    void webViewRef.current?.reload();
+  }
+
   // Share (Safari's share sheet does not exist yet): copy the
   // current page's URL to the clipboard. The clipboard entry point
   // is not on the app's Sevyn typing — reach it through a guarded
   // cast, the way the renderer does (Sevyn.clipboardWrite).
-  function share(): void {
+  // Returns true when a URL was copied (the Ctrl+C shortcut
+  // reports false when there is nothing to copy).
+  function share(): boolean {
     const url =
       active && active.url !== "about:blank" && active.url !== "chrome://newtab/"
         ? active.url
         : "";
-    if (url === "") return;
+    if (url === "") return false;
     const host = Sevyn as unknown as {
       clipboardWrite?: (text: string) => void;
     };
-    if (typeof host.clipboardWrite !== "function") return;
+    if (typeof host.clipboardWrite !== "function") return false;
     host.clipboardWrite(url);
     setCopied(true);
     setTimeout(() => setCopied(false), 1500);
+    return true;
   }
 
   // Open a local file (an image, a PDF, a page from Files) in
@@ -320,6 +452,7 @@ export function Browser(): React.ReactElement {
   function openPath(path: string): void {
     const url = fileUrl(path);
     setError(null);
+    setEmbedDied(null);
     setSource({ uri: url });
     setAddress(url);
   }
@@ -335,6 +468,7 @@ export function Browser(): React.ReactElement {
 
   function activate(tab: Tab): void {
     setError(null);
+    setEmbedDied(null);
     const { code } = runCli("sevyn browser activate " + tab.id);
     if (code !== 0) {
       setError("could not activate " + tab.title);
@@ -351,6 +485,7 @@ export function Browser(): React.ReactElement {
 
   function newTab(): void {
     setError(null);
+    setEmbedDied(null);
     // "+" opens a real new tab: a fresh --app instance (the CLI's
     // `browser open-tab`) that becomes the active tab. The WebView
     // adopts it from the tabId prop — no `browser open` call, so
@@ -437,6 +572,201 @@ export function Browser(): React.ReactElement {
   const backEnabled = !showStartPage && canGoBack;
   const forwardEnabled = !showStartPage && canGoForward;
   const shareEnabled = !showStartPage && active !== null && active.url !== "";
+  const reloadEnabled = !showStartPage && active !== null;
+
+  // App keyboard shortcuts (see the header comment): Ctrl+T new
+  // tab, Ctrl+L focus address, Ctrl+W close tab, Ctrl+C copy URL.
+  // Re-registered every render so the handler always closes over
+  // the current tabs/active tab. The slot runs after the focused
+  // TextInput had its chance — Ctrl+C in the address field still
+  // copies the selection; with nothing focused it copies the URL.
+  // Ctrl+L remounts the address field (key bump): unmounting the
+  // focused input clears the renderer's focus and the autoFocus
+  // input takes it back on the next present, with the whole
+  // address selected.
+  React.useEffect(() => {
+    setAppKeyHandler((ev) => {
+      if (!ev.pressed || !ev.ctrl || ev.shift || ev.alt || ev.super || ev.meta) {
+        return false;
+      }
+      switch (ev.key) {
+        case 20: // T — new tab.
+          newTab();
+          return true;
+        case 38: // L — focus the address bar.
+          setAddressSelectAll(true);
+          setAddressFocusKey((k) => k + 1);
+          return true;
+        case 17: // W — close the active tab.
+          if (!active) return false;
+          closeTab(active);
+          return true;
+        case 46: // C — copy the current URL (only reached when no
+          // TextInput is focused — the input owns Ctrl+C first).
+          return share();
+        default:
+          return false;
+      }
+    });
+    return () => setAppKeyHandler(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  });
+
+  // Hover feedback for the chrome controls (see the header
+  // comment): the pointer position is hit-tested against the
+  // registered control rects on every move; state only changes
+  // when the hovered control changes, so moves do not re-render
+  // every frame. A pointer-leave clears the hover.
+  React.useEffect(() => {
+    const unsubMove = subscribePointerMove((ev: { x: number; y: number }) => {
+      let found: string | null = null;
+      controlInstances.current.forEach((inst, id) => {
+        if (found !== null) return;
+        const measured = inst as unknown as {
+          measureInWindow?: (
+            cb: (x: number, y: number, w: number, h: number) => void,
+          ) => void;
+        };
+        if (!measured || typeof measured.measureInWindow !== "function") return;
+        // The hit test runs inside the callback: measureInWindow
+        // invokes it synchronously, and a box variable assigned
+        // there would not narrow for TypeScript (the outer `box`
+        // still reads as null after the call).
+        measured.measureInWindow((x, y, w, h) => {
+          if (ev.x >= x && ev.x < x + w && ev.y >= y && ev.y < y + h) {
+            found = id;
+          }
+        });
+      });
+      if (found !== hoveredRef.current) {
+        hoveredRef.current = found;
+        setHovered(found);
+        return true;
+      }
+      return false;
+    });
+    const unsubUp = subscribePointerUp((ev: { left?: boolean }) => {
+      if (!ev.left) return false;
+      if (hoveredRef.current === null) return false;
+      hoveredRef.current = null;
+      setHovered(null);
+      return true;
+    });
+    return () => {
+      unsubMove();
+      unsubUp();
+    };
+  }, []);
+
+  // Register a chrome control's host instance for hover
+  // hit-testing; the ref callback runs on mount/unmount. One
+  // stable callback per id (a fresh callback every render would
+  // detach + reattach every control on every render).
+  const hoverRefCallbacks = React.useRef(new Map<string, (inst: unknown) => void>());
+  function hoverRef(id: string): (inst: unknown) => void {
+    let cb = hoverRefCallbacks.current.get(id);
+    if (!cb) {
+      cb = (inst: unknown) => {
+        if (inst === null || inst === undefined) {
+          controlInstances.current.delete(id);
+        } else {
+          controlInstances.current.set(id, inst);
+        }
+      };
+      hoverRefCallbacks.current.set(id, cb);
+    }
+    return cb;
+  }
+
+  // The address pill's lock: drawn from Views (the stack has no
+  // lock glyph and the painter has no stroke op) — a shackle
+  // outline faked by a field-coloured hole punched in a solid
+  // arch, over a solid body. `field` is the pill's fill, so the
+  // hole blends into it.
+  function lockIcon(): React.ReactElement {
+    const lockColor = palette.textSecondary;
+    return (
+      <View
+        style={{
+          width: 14,
+          height: 14,
+          marginRight: 6,
+          justifyContent: "flex-end",
+          alignItems: "center",
+        }}
+      >
+        <View
+          style={{
+            position: "absolute",
+            left: 2,
+            top: 0,
+            width: 10,
+            height: 8,
+            borderRadius: 5,
+            backgroundColor: lockColor,
+          }}
+        />
+        <View
+          style={{
+            position: "absolute",
+            left: 4,
+            top: 2,
+            width: 6,
+            height: 6,
+            borderRadius: 3,
+            backgroundColor: palette.field,
+          }}
+        />
+        <View
+          style={{
+            width: 12,
+            height: 7,
+            borderRadius: 2,
+            backgroundColor: lockColor,
+          }}
+        />
+      </View>
+    );
+  }
+
+  // A 28x28 toolbar control (back / forward / reload / share /
+  // new-tab): a text glyph on the hover fill when hovered, muted
+  // when disabled. `glyphSize` is title1 (22pt) for the arrows and
+  // the plus, title2 (17pt) for the share arrow.
+  function toolbarControl(
+    id: string,
+    glyph: string,
+    glyphSize: "title1" | "title2",
+    enabled: boolean,
+    onPress: () => void,
+  ): React.ReactElement {
+    return (
+      <Pressable
+        ref={hoverRef(id)}
+        onPress={onPress}
+        style={{
+          width: 28,
+          height: 28,
+          borderRadius: 6,
+          backgroundColor: hovered === id ? palette.hover : "transparent",
+          justifyContent: "center",
+          alignItems: "center",
+        }}
+      >
+        <Text
+          style={{
+            ...typeStyle(glyphSize),
+            color: enabled ? palette.textPrimary : palette.textMuted,
+            textAlign: "center",
+          }}
+        >
+          {glyph}
+        </Text>
+      </Pressable>
+    );
+  }
+
+  const embedSegment = embedDied ? "died" : embedded;
 
   return (
     <View
@@ -446,73 +776,8 @@ export function Browser(): React.ReactElement {
         backgroundColor: palette.page,
       }}
     >
-      <View
-        style={{
-          flexDirection: "row",
-          height: 36,
-          backgroundColor: palette.toolbar,
-          alignItems: "center",
-          paddingLeft: 8,
-          paddingRight: 8,
-        }}
-      >
-        {tabs.map((t) => (
-          <Pressable
-            key={t.id}
-            onPress={() => activate(t)}
-            style={{
-              height: 28,
-              maxWidth: 150,
-              // Safari tab: the active tab is a rounded rect on the
-              // grey bar; an inactive tab is the bar itself (same
-              // fill as the strip, so it reads transparent).
-              backgroundColor:
-                t.id === (active && active.id) ? palette.field : palette.toolbar,
-              borderRadius: 8,
-              flexDirection: "row",
-              alignItems: "center",
-              paddingLeft: 8,
-              paddingRight: 4,
-              marginRight: 6,
-            }}
-          >
-            <Text
-              style={{
-                ...typeStyle("body"),
-                color:
-                  t.id === (active && active.id)
-                    ? palette.textPrimary
-                    : palette.textSecondary,
-              }}
-            >
-              {shortTitle(t.title)}
-            </Text>
-            <Pressable
-              onPress={() => closeTab(t)}
-              style={{
-                width: 20,
-                height: 20,
-                justifyContent: "center",
-                alignItems: "center",
-                marginLeft: 4,
-              }}
-            >
-              {/* Text, not the close symbol: the PNG symbols are
-                  white glyphs (see icons/build_icons.py) and would
-                  vanish on this light chrome. */}
-              <Text
-                style={{
-                  ...typeStyle("body"),
-                  color: palette.textSecondary,
-                  textAlign: "center",
-                }}
-              >
-                ×
-              </Text>
-            </Pressable>
-          </Pressable>
-        ))}
-      </View>
+      {/* Toolbar FIRST (44px): back / forward / reload, centred
+          address pill, share + new tab. */}
       <View
         style={{
           flexDirection: "row",
@@ -520,55 +785,19 @@ export function Browser(): React.ReactElement {
           alignItems: "center",
           paddingLeft: 8,
           paddingRight: 8,
-          // One continuous Safari toolbar with the tab strip above.
+          // One continuous Safari toolbar with the tab strip below.
           // The address field is a centred pill (max 480 — see the
-          // header comment for the m5 click pin); back/forward and
-          // share/new-tab are text glyphs, not the PNG symbols
-          // (white glyphs — see the tab close above).
+          // header comment for the m5/m13 click pin); back/forward
+          // and share/new-tab are text glyphs, not the PNG symbols
+          // (white glyphs — see the tab close below).
           backgroundColor: palette.toolbar,
         }}
       >
-        <Pressable
-          onPress={goBack}
-          style={{
-            width: 28,
-            height: 28,
-            borderRadius: 6,
-            justifyContent: "center",
-            alignItems: "center",
-          }}
-        >
-          <Text
-            style={{
-              ...typeStyle("title1"),
-              color: backEnabled ? palette.textPrimary : palette.textMuted,
-              textAlign: "center",
-            }}
-          >
-            ‹
-          </Text>
-        </Pressable>
-        <Pressable
-          onPress={goForward}
-          style={{
-            width: 28,
-            height: 28,
-            borderRadius: 6,
-            justifyContent: "center",
-            alignItems: "center",
-            marginLeft: 8,
-          }}
-        >
-          <Text
-            style={{
-              ...typeStyle("title1"),
-              color: forwardEnabled ? palette.textPrimary : palette.textMuted,
-              textAlign: "center",
-            }}
-          >
-            ›
-          </Text>
-        </Pressable>
+        {toolbarControl("back", "‹", "title1", backEnabled, goBack)}
+        <View style={{ width: 8 }} />
+        {toolbarControl("forward", "›", "title1", forwardEnabled, goForward)}
+        <View style={{ width: 8 }} />
+        {toolbarControl("reload", "↻", "title1", reloadEnabled, reload)}
         <View
           style={{
             flex: 1,
@@ -577,30 +806,67 @@ export function Browser(): React.ReactElement {
             marginRight: 8,
           }}
         >
-          <TextInput
-            value={address}
-            onChangeText={setAddress}
-            onSubmitEditing={go}
-            placeholder="Search or enter website name"
-            autoFocus
+          <View
             style={{
               width: "100%",
               maxWidth: 480,
               height: 30,
-              backgroundColor: palette.field,
-              borderRadius: 8,
-              ...typeStyle("body"),
-              color: palette.textPrimary,
-              paddingLeft: 12,
+              backgroundColor: palette.border,
+              borderRadius: 9,
             }}
-          />
+          >
+            <View
+              style={{
+                height: 28,
+                margin: 1,
+                backgroundColor: palette.field,
+                borderRadius: 8,
+                flexDirection: "row",
+                alignItems: "center",
+                paddingLeft: 12,
+                paddingRight: 8,
+              }}
+            >
+              {lockIcon()}
+              <TextInput
+                key={addressFocusKey}
+                value={address}
+                onChangeText={(v: string) => {
+                  setAddress(v);
+                  setAddressSelectAll(false);
+                }}
+                onSubmitEditing={go}
+                // The pill reads "Start Page" on the start page —
+                // as the placeholder, not the value: a forced value
+                // would swallow typing (onChangeText would set the
+                // address while the field kept showing "Start
+                // Page"), and the placeholder yields to typing.
+                placeholder={
+                  showStartPage ? "Start Page" : "Search or enter website name"
+                }
+                autoFocus
+                selection={
+                  addressSelectAll ? { start: 0, end: address.length } : undefined
+                }
+                style={{
+                  flex: 1,
+                  height: 28,
+                  backgroundColor: "transparent",
+                  ...typeStyle("body"),
+                  color: palette.textPrimary,
+                }}
+              />
+            </View>
+          </View>
         </View>
         <Pressable
+          ref={hoverRef("share")}
           onPress={share}
           style={{
             width: 28,
             height: 28,
             borderRadius: 6,
+            backgroundColor: hovered === "share" ? palette.hover : "transparent",
             justifyContent: "center",
             alignItems: "center",
           }}
@@ -615,16 +881,117 @@ export function Browser(): React.ReactElement {
             {copied ? "✓" : "↗"}
           </Text>
         </Pressable>
+        <View style={{ width: 8 }} />
+        {toolbarControl("newtab", "+", "title1", true, newTab)}
+      </View>
+      {/* Tab strip BELOW the toolbar (36px): pill tabs + "+" at the
+          end. The active tab's 1px border is the outer View in the
+          border colour around an inner View inset by 1px (the
+          painter has no stroke op); an inactive tab is transparent
+          and takes the hover fill. */}
+      <View
+        style={{
+          flexDirection: "row",
+          height: 36,
+          backgroundColor: palette.toolbar,
+          alignItems: "center",
+          paddingLeft: 8,
+          paddingRight: 8,
+        }}
+      >
+        {tabs.map((t) => {
+          const isActive = t.id === (active && active.id);
+          const isHovered = hovered === "tab:" + t.id;
+          return (
+            <View
+              key={t.id}
+              style={{
+                height: 28,
+                maxWidth: 150,
+                // Safari tab: the active tab is a rounded rect on the
+                // grey bar, ringed by the 1px border; an inactive tab
+                // is the bar itself (transparent) until hovered.
+                backgroundColor: isActive
+                  ? palette.border
+                  : isHovered
+                    ? palette.hover
+                    : "transparent",
+                borderRadius: 8,
+                marginRight: 6,
+              }}
+            >
+              <Pressable
+                ref={hoverRef("tab:" + t.id)}
+                onPress={() => activate(t)}
+                style={{
+                  height: 26,
+                  margin: 1,
+                  backgroundColor: isActive ? palette.field : "transparent",
+                  borderRadius: 7,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  paddingLeft: 7,
+                  paddingRight: 3,
+                }}
+              >
+                <View
+                  style={{
+                    width: 14,
+                    height: 14,
+                    borderRadius: 4,
+                    backgroundColor: faviconColor(t.url, palette.accentText),
+                  }}
+                />
+                <Text
+                  style={{
+                    ...(isActive ? typeStyle("headline") : typeStyle("body")),
+                    color: isActive ? palette.textPrimary : palette.textSecondary,
+                    marginLeft: 6,
+                  }}
+                >
+                  {shortTitle(t.title)}
+                </Text>
+                <Pressable
+                  ref={hoverRef("close:" + t.id)}
+                  onPress={() => closeTab(t)}
+                  style={{
+                    width: 20,
+                    height: 20,
+                    backgroundColor:
+                      hovered === "close:" + t.id ? palette.hover : "transparent",
+                    borderRadius: 5,
+                    justifyContent: "center",
+                    alignItems: "center",
+                    marginLeft: 4,
+                  }}
+                >
+                  {/* Text, not the close symbol: the PNG symbols are
+                      white glyphs (see icons/build_icons.py) and would
+                      vanish on this light chrome. */}
+                  <Text
+                    style={{
+                      ...typeStyle("body"),
+                      color: palette.textSecondary,
+                      textAlign: "center",
+                    }}
+                  >
+                    ×
+                  </Text>
+                </Pressable>
+              </Pressable>
+            </View>
+          );
+        })}
         <Pressable
+          ref={hoverRef("tabplus")}
           onPress={newTab}
           style={{
             width: 28,
             height: 28,
             borderRadius: 6,
-            backgroundColor: palette.toolbar,
+            backgroundColor: hovered === "tabplus" ? palette.hover : "transparent",
             justifyContent: "center",
             alignItems: "center",
-            marginLeft: 8,
           }}
         >
           <Text
@@ -637,21 +1004,6 @@ export function Browser(): React.ReactElement {
             +
           </Text>
         </Pressable>
-      </View>
-      <View
-        style={{
-          height: 28,
-          backgroundColor: palette.statusBg,
-          justifyContent: "center",
-          paddingLeft: 12,
-        }}
-      >
-        <Text style={{ ...typeStyle("body"), color: palette.statusText }}>
-          {active ? active.url : "No tab open yet."}
-          {version ? "  ·  " + version : ""}
-          {gpu ? "  ·  gpu: " + gpu : ""}
-          {embedded ? "  ·  embedded: " + embedded : ""}
-        </Text>
       </View>
       <View style={{ flex: 1 }}>
         {showStartPage ? (
@@ -699,6 +1051,32 @@ export function Browser(): React.ReactElement {
             ) : null}
           </View>
         )}
+      </View>
+      {/* Status bar LAST (28px, diagnostic only — see the header
+          comment): the 1px top border is the outer View in the
+          border colour with the bar inset by 1px below it. */}
+      <View
+        style={{
+          height: 28,
+          backgroundColor: palette.border,
+        }}
+      >
+        <View
+          style={{
+            height: 27,
+            marginTop: 1,
+            backgroundColor: palette.statusBg,
+            justifyContent: "center",
+            paddingLeft: 12,
+          }}
+        >
+          <Text style={{ ...typeStyle("footnote"), color: palette.statusText }}>
+            {active ? active.url : "No tab open yet."}
+            {version ? "  ·  " + version : ""}
+            {gpu ? "  ·  gpu: " + gpu : ""}
+            {embedSegment ? "  ·  embedded: " + embedSegment : ""}
+          </Text>
+        </View>
       </View>
     </View>
   );

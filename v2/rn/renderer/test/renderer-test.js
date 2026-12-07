@@ -401,7 +401,7 @@ check(
 );
 
 check(
-  "TextInput clipboard: Ctrl+C types no 'c', other Ctrl+letters are swallowed, empty paste is a no-op",
+  "TextInput clipboard: Ctrl+C types no 'c', other Ctrl+letters fall through to the app handler, empty paste is a no-op",
   () => {
     assert.equal(inputValue, "aA/aA/");
     keyCtrl(46); // Ctrl+C again — copy, not a typed 'c'
@@ -424,6 +424,89 @@ check("TextInput clipboard: paste strips newlines in a single-line input", () =>
   Sevyn.clipboardWrite("ab\ncd\r\nef");
   keyCtrl(47); // Ctrl+V
   assert.equal(inputValue, "aA/aA/abcdef", "newlines stripped on single-line paste");
+});
+
+// --- App key handler (Browser shortcuts) -------------------------------
+// An app cannot call Sevyn.onKey (it would replace the renderer's
+// own key handler and break focus + TextInput keys), so the
+// renderer offers a slot: setAppKeyHandler(fn) is consulted after
+// the focused TextInput branch, before the focus-key switch. The
+// handler claims a key by returning true. Unhandled Ctrl+letters
+// in a focused TextInput fall through to it instead of being
+// swallowed — Ctrl+C/X/V/A/Z/Y/F/S keep their input meaning, and
+// Ctrl+Tab still moves focus / Ctrl+Enter still submits.
+check(
+  "App key handler: claims an unhandled Ctrl+letter, unclaimed keys fall through, null unregisters",
+  () => {
+    const claimed = [];
+    renderer.setAppKeyHandler((ev) => {
+      claimed.push(ev.key);
+      return ev.key === 20; // claim only Ctrl+T
+    });
+    // The command input is focused with "aA/aA/abcdef".
+    const before = inputValue;
+    keyCtrl(20); // Ctrl+T — unhandled by the input, claimed by the app
+    assert.deepEqual(claimed, [20], "the app handler saw Ctrl+T");
+    assert.equal(inputValue, before, "Ctrl+T typed nothing");
+    keyCtrl(38); // Ctrl+L — unhandled by the input, NOT claimed
+    assert.deepEqual(claimed, [20, 38], "the app handler saw Ctrl+L too");
+    assert.equal(inputValue, before, "an unclaimed Ctrl+letter still types nothing");
+    keyCtrl(46); // Ctrl+C — handled by the input, never reaches the app
+    assert.deepEqual(claimed, [20, 38], "Ctrl+C stays in the input");
+    assert.equal(Sevyn.clipboardRead(), before, "Ctrl+C still copied");
+    renderer.setAppKeyHandler(null);
+    keyCtrl(20);
+    assert.deepEqual(claimed, [20, 38], "unregistered handler is no longer called");
+    assert.equal(inputValue, before, "Ctrl+T with no handler types nothing");
+  },
+);
+
+check("App key handler: Ctrl+Tab still moves focus, Ctrl+Enter still submits", () => {
+  // A non-keymap Ctrl key falls through the input to the app
+  // handler (which declines it), then to the focus switch below —
+  // the app is offered the key, but focus still moves.
+  const seen = [];
+  renderer.setAppKeyHandler((ev) => {
+    seen.push(ev.key);
+    return false;
+  });
+  keyCtrl(15); // Ctrl+Tab
+  assert.deepEqual(seen, [15], "Ctrl+Tab is offered to the app handler");
+  assert.equal(caret(), undefined, "Ctrl+Tab moved focus off the input");
+  // Click the input to focus it again, then Ctrl+Enter submits.
+  const hit = lastPresent().ops.find(
+    (o) =>
+      o.type === "rect" &&
+      o.nodeId != null &&
+      o.nodeId >= 0 &&
+      o.h === 32 &&
+      o.color === "#1f2937",
+  );
+  assert.ok(hit, "input hit rect exists");
+  Sevyn._handlers.pointer({
+    type: "button",
+    x: hit.x + 1,
+    y: hit.y + 1,
+    button: 1,
+    pressed: true,
+    nodeId: hit.nodeId,
+  });
+  assert.ok(caret(), "input focused again");
+  const submittedBefore = submitted.length;
+  keyCtrl(28); // Ctrl+Enter — consumed by the input's submit, never offered
+  assert.deepEqual(seen, [15], "Ctrl+Enter is consumed by the input, not the app");
+  assert.equal(submitted.length, submittedBefore + 1, "Ctrl+Enter submitted");
+  assert.equal(
+    submitted[submitted.length - 1],
+    inputValue,
+    "submitted the current value",
+  );
+  renderer.setAppKeyHandler(null);
+  // Restore the caret to the end: the selection tests below
+  // assume it there ("caret at the end from here on") — the
+  // click above left it at the start.
+  key(107); // End
+  assert.deepEqual(commandSelection(), { start: 12, end: 12, caret: 12 });
 });
 
 // --- TextInput selection (gap unit 3, audit #9/#24) -------------------
@@ -2859,6 +2942,46 @@ check("selectable Text: right-click inside a selection keeps it", () => {
   assert.equal(Sevyn.clipboardRead(), "llo ", "pick copied the kept selection");
 });
 
+check(
+  "TextInput selection: a selection prop present at mount is applied, typing replaces it",
+  () => {
+    // Regression: applySelectionProp only ran in commitUpdate, so a
+    // TextInput mounting with a selection (the Browser address bar
+    // remounting on Ctrl+L with {start: 0, end: value.length})
+    // silently dropped it and the caret landed at the end with no
+    // selection — typing appended instead of replacing.
+    const mountSelections = [];
+    let mountValue = "";
+    function MountSelectionApp() {
+      const [value, setValue] = React.useState("hello");
+      mountValue = value;
+      return h("TextInput", {
+        value,
+        onChangeText: setValue,
+        onSelectionChange: (e) => mountSelections.push(e.nativeEvent.selection),
+        autoFocus: true,
+        selection: { start: 0, end: 5 },
+        style: {
+          width: 120,
+          height: 32,
+          backgroundColor: "#1f2937",
+          fontSize: 16,
+          color: "#ffffff",
+        },
+      });
+    }
+    renderer.update(h(MountSelectionApp));
+    assert.deepEqual(
+      mountSelections[mountSelections.length - 1],
+      { start: 0, end: 5 },
+      "mount-time selection applied",
+    );
+    key(30); // a — replaces the whole selection
+    assert.equal(mountValue, "a", "typing replaces the mount-time selection");
+    renderer.update(h(App));
+  },
+);
+
 // --- App store: first-boot race (M9) -----------------------------------
 // appd seeds the registry before its socket listens, so the shell's
 // first listApps() can return [] while appd is still seeding. The
@@ -2907,10 +3030,12 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     tabs: [],
     embedded: {},
     nextTab: 1,
+    dead: false,
     reset() {
       this.tabs = [];
       this.embedded = {};
       this.nextTab = 1;
+      this.dead = false;
     },
     handle(cmdline) {
       const parts = cmdline.split(" ");
@@ -2945,11 +3070,16 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         return out;
       }
       if (verb === "embed-app") {
+        // A dead Chromium refuses the adoption: the re-embed
+        // attempt after a death must fail, or the crash state
+        // would clear itself on the next render.
+        if (this.dead) return "0\nembedded: no\n";
         const rect = parts[4] + "," + parts[5] + "," + parts[6] + "x" + parts[7];
         this.embedded[parts[3]] = rect;
         return "0\nembedded: yes " + rect + "\n";
       }
       if (verb === "embedded-app") {
+        if (this.dead) return "0\nembedded: no\n";
         const rect = this.embedded[parts[3]];
         return "0\n" + (rect ? "embedded: yes " + rect : "embedded: no") + "\n";
       }
@@ -3340,6 +3470,122 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   }
   passed++;
   console.log("ok - WebView: tabId switch adopts without a browser open, history resets");
+
+  // A navigation from a blank tab seeds the history with the
+  // blank tab's URL, so Back on the first navigation returns to
+  // the Start Page instead of having nowhere to go (the Browser
+  // app's fix 3). The e2e start-page test covers the navigation,
+  // but its Back tap cannot run in a synchronous check: the
+  // canGoBack state lands on the next macrotask tick, so the tap
+  // would hit a stale closure with canGoBack=false. The WebView
+  // session is synchronous, so the seed is proven here through
+  // the ref.
+  renderer.unmount();
+  webviewCli.reset();
+  const blankOut = webviewCli.handle("sevyn browser open-tab chrome://newtab/");
+  const blankId = _parseTabLine(blankOut).id;
+  assert.ok(blankId, "blank tab opened");
+  renderer.render(webviewEl({ uri: "https://example.com" }, blankId), {
+    width: 800,
+    height: 500,
+  });
+  await sleep(50);
+  {
+    const lastNav = navStates[navStates.length - 1];
+    assert.equal(lastNav.url, "https://example.com");
+    assert.equal(lastNav.canGoBack, true, "seeded history can go back");
+  }
+  assert.equal(await ref.current.goBack(), true);
+  await sleep(50);
+  {
+    const lastNav = navStates[navStates.length - 1];
+    assert.equal(
+      lastNav.url,
+      "chrome://newtab/",
+      "goBack reopens the seeded start-page entry",
+    );
+    assert.equal(lastNav.canGoBack, false);
+    assert.ok(
+      execLines().some((l) => l === "EXEC sevyn browser open chrome://newtab/"),
+      "goBack opens the seed URL",
+    );
+  }
+  passed++;
+  console.log("ok - WebView: blank-tab navigation seeds history, Back returns to it");
+
+  // Embed death raises the structured crash state: the embed
+  // state reports crashed:true, the fallback (icon + diagnostic
+  // + Retry) renders, and retry() re-opens the dead URL. The
+  // Browser app's refresh path drives checkEmbedded() off the
+  // `browser status` died transition; here the death is staged by
+  // setting the fake host's dead mode and calling the same
+  // synchronous check. The e2e crash test proves the same path
+  // through the Browser's refresh + Reload (the fallback UI
+  // itself cannot be read in a synchronous check — its render
+  // lands on the next macrotask tick).
+  renderer.unmount();
+  webviewCli.reset();
+  renderer.render(webviewEl({ uri: "https://example.com" }), {
+    width: 800,
+    height: 500,
+  });
+  await sleep(50);
+  assert.equal(
+    embedStates[embedStates.length - 1].embedded,
+    "yes 0,0,800x500",
+    "embedded before the death",
+  );
+  // Chromium dies: the host no longer reports the adoption, and
+  // a dead Chromium refuses a re-embed (so the post-crash
+  // re-embed attempt fails instead of clearing the crash).
+  webviewCli.dead = true;
+  ref.current.checkEmbedded();
+  await sleep(50);
+  {
+    const lastEmbed = embedStates[embedStates.length - 1];
+    assert.equal(lastEmbed.embedded, "no", "death reported as not-embedded");
+    assert.equal(lastEmbed.crashed, true, "death raises the crash flag");
+    const ops = lastPresent().ops;
+    assert.ok(
+      ops.some((o) => o.type === "text" && o.text === "The page closed unexpectedly"),
+      "crash title rendered",
+    );
+    assert.ok(
+      ops.some(
+        (o) =>
+          o.type === "text" &&
+          o.text.indexOf("https://example.com") >= 0 &&
+          o.text.indexOf("is gone") >= 0,
+      ),
+      "diagnostic names the dead URL",
+    );
+    assert.ok(
+      ops.some((o) => o.type === "text" && o.text === "Retry"),
+      "Retry rendered",
+    );
+  }
+  // Retry re-opens the dead URL (close first, then open).
+  // Chromium revives on the retry's relaunch.
+  webviewCli.dead = false;
+  const execsBeforeRetry = execLines().length;
+  assert.equal(await ref.current.retry(), true);
+  await sleep(50);
+  {
+    const fresh = execLines().slice(execsBeforeRetry);
+    const closeIdx = fresh.findIndex((l) => l.indexOf("sevyn browser close ") === 5);
+    const openIdx = fresh.findIndex(
+      (l, i) => i > closeIdx && l === "EXEC sevyn browser open https://example.com",
+    );
+    assert.ok(closeIdx >= 0, "retry closes the dead tab first: " + fresh.join(" | "));
+    assert.ok(openIdx > closeIdx, "retry reopens the dead URL after the close");
+    const lastEmbed = embedStates[embedStates.length - 1];
+    assert.equal(lastEmbed.crashed, false, "recovery clears the crash flag");
+    assert.equal(lastEmbed.embedded, "yes 0,0,800x500", "recovery re-embeds");
+  }
+  passed++;
+  console.log(
+    "ok - WebView: embed death raises the crash fallback, retry re-opens the page",
+  );
 
   // Unmount releases the adoption (never `browser quit`).
   const execsBeforeUnmount = execLines().length;
