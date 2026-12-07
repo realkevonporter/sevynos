@@ -2650,6 +2650,215 @@ check("TextInput: short text starts at the content edge, no scroll", () => {
 
 renderer.update(h(App));
 
+// --- Read-only text selection (fix 4d) ---------------------------------
+// A Text opts into selection with the `selectable` prop: drag-select
+// + Ctrl+C + right-click Copy, reusing the unit-3 selection model.
+// The mock measures 0.55 * size per char, so at fontSize 16 a char
+// boundary sits at hit.x + i * 8.8.
+let selectableValue = "";
+function SelectableApp() {
+  const [value, setValue] = React.useState("");
+  selectableValue = value;
+  return h(
+    "View",
+    { style: { width: 800, height: 500, backgroundColor: "#111827" } },
+    h(
+      "Text",
+      {
+        selectable: true,
+        style: { fontSize: 16, color: "#ffffff", width: 400, height: 32 },
+      },
+      "hello world",
+    ),
+    h(
+      "Text",
+      { style: { fontSize: 16, color: "#ffffff", width: 400, height: 32 } },
+      "plain text",
+    ),
+    h("TextInput", {
+      value,
+      onChangeText: setValue,
+      placeholder: "type here",
+      style: {
+        height: 32,
+        backgroundColor: "#1f2937",
+        fontSize: 16,
+        color: "#ffffff",
+      },
+    }),
+  );
+}
+function selectableInst() {
+  for (const inst of renderer._instancesByYogaId.values()) {
+    if (inst.type === "Text" && inst.props && inst.props.selectable) return inst;
+  }
+  return null;
+}
+function plainTextInst() {
+  for (const inst of renderer._instancesByYogaId.values()) {
+    if (inst.type === "Text" && inst.props && !inst.props.selectable) return inst;
+  }
+  return null;
+}
+function selectableSelection() {
+  const inst = selectableInst();
+  assert.ok(inst, "selectable Text instance exists");
+  return { start: inst.selectionStart, end: inst.selectionEnd };
+}
+function selectableHit() {
+  const inst = selectableInst();
+  assert.ok(inst, "selectable Text instance exists");
+  const hit = lastPresent().ops.find(
+    (o) => o.type === "rect" && o.color === "#00000000" && o.nodeId === inst.yogaId,
+  );
+  assert.ok(hit, "selectable Text hit rect exists");
+  return hit;
+}
+
+renderer.update(h(SelectableApp));
+
+check("selectable Text: emits a hit rect, plain Text does not", () => {
+  const sel = selectableInst();
+  assert.ok(sel, "selectable Text exists");
+  const hit = lastPresent().ops.find((o) => o.type === "rect" && o.nodeId === sel.yogaId);
+  assert.ok(hit, "selectable Text has a hit op");
+  assert.equal(hit.color, "#00000000", "hit rect is transparent");
+  const plain = plainTextInst();
+  assert.ok(plain, "plain Text exists");
+  const plainHit = lastPresent().ops.find(
+    (o) => o.nodeId != null && o.nodeId === plain.yogaId,
+  );
+  assert.equal(plainHit, undefined, "plain Text has no hit op");
+});
+
+check("selectable Text: pointer drag selects the range and paints a highlight", () => {
+  const hit = selectableHit();
+  const charX = (i) => hit.x + i * 8.8;
+  const midY = hit.y + 16;
+  pressAt(charX(2), midY, 0x110, hit.nodeId);
+  assert.deepEqual(selectableSelection(), { start: 2, end: 2 });
+  moveTo(charX(8), midY);
+  assert.deepEqual(selectableSelection(), { start: 2, end: 8 });
+  assert.equal(highlights().length, 1, "one highlight rect for the range");
+  moveTo(charX(5), midY);
+  assert.deepEqual(selectableSelection(), { start: 2, end: 5 });
+  releaseAt(charX(5), midY, 0x110);
+  assert.deepEqual(selectableSelection(), { start: 2, end: 5 });
+  moveTo(charX(10), midY); // motion after release selects nothing
+  assert.deepEqual(selectableSelection(), { start: 2, end: 5 });
+});
+
+check("selectable Text: Ctrl+C copies the drag selection", () => {
+  Sevyn.clipboardWrite("");
+  keyCtrl(46); // Ctrl+C
+  assert.equal(Sevyn.clipboardRead(), "llo", "copy wrote the drag selection");
+});
+
+check("selectable Text: Ctrl+A selects all, Escape clears", () => {
+  keyCtrl(30); // Ctrl+A — the non-collapsed selection owns the chord
+  assert.deepEqual(selectableSelection(), { start: 0, end: 11 });
+  assert.equal(highlights().length, 1, "whole line highlighted");
+  key(1); // Escape — clears the read-only selection
+  assert.deepEqual(selectableSelection(), { start: 11, end: 11 });
+  assert.equal(highlights().length, 0, "no highlight once cleared");
+});
+
+check("selectable Text: pressing the input retires the read-only selection", () => {
+  const hit = selectableHit();
+  const charX = (i) => hit.x + i * 8.8;
+  const midY = hit.y + 16;
+  pressAt(charX(2), midY, 0x110, hit.nodeId);
+  moveTo(charX(6), midY);
+  releaseAt(charX(6), midY, 0x110);
+  assert.deepEqual(selectableSelection(), { start: 2, end: 6 });
+  // Focus the input: its selection change retires the read-only one.
+  const input = lastPresent().ops.find((o) => o.type === "rect" && o.color === "#1f2937");
+  assert.ok(input, "input hit rect exists");
+  pressAt(input.x + 4, input.y + 16, 1, input.nodeId);
+  releaseAt(input.x + 4, input.y + 16, 1);
+  assert.deepEqual(selectableSelection(), { start: 6, end: 6 });
+  assert.equal(highlights().length, 0, "highlight gone with the selection");
+  // And Ctrl+C now falls through to the input (whole-value fallback).
+  key(35); // h
+  key(23); // i
+  assert.equal(selectableValue, "hi");
+  keyCtrl(46); // Ctrl+C — copies the input, not the retired selection
+  assert.equal(Sevyn.clipboardRead(), "hi");
+});
+
+check("selectable Text: collapsed caret falls through to the input's Ctrl+C", () => {
+  // A bare click on the Text leaves a collapsed caret; plain Ctrl+C
+  // in the Terminal must stay interrupt then — here it copies the
+  // focused input's value instead of the Text.
+  const hit = selectableHit();
+  const charX = (i) => hit.x + i * 8.8;
+  const midY = hit.y + 16;
+  pressAt(charX(4), midY, 1, hit.nodeId);
+  releaseAt(charX(4), midY, 1);
+  assert.deepEqual(selectableSelection(), { start: 4, end: 4 });
+  Sevyn.clipboardWrite("");
+  keyCtrl(46); // Ctrl+C — collapsed: falls through to the input
+  assert.equal(Sevyn.clipboardRead(), "hi", "input value copied, not the Text");
+});
+
+check("selectable Text: right-click opens the Copy menu and the pick copies", () => {
+  const hit = selectableHit();
+  const charX = (i) => hit.x + i * 8.8;
+  const midY = hit.y + 16;
+  // An app handler registered after boot must still receive picks
+  // the renderer does not consume (the onMenuPick chain).
+  const appPicks = [];
+  Sevyn.onMenuPick((ev) => appPicks.push(ev.item));
+  const opensBefore = Sevyn._openMenuCalls.length;
+  Sevyn.clipboardWrite("");
+  pressButton(charX(6), midY, 0x111, hit.nodeId);
+  assert.deepEqual(
+    selectableSelection(),
+    { start: 0, end: 11 },
+    "right-click selects the whole line",
+  );
+  assert.equal(Sevyn._openMenuCalls.length, opensBefore + 1, "one menu opened");
+  const opened = Sevyn._openMenuCalls[Sevyn._openMenuCalls.length - 1];
+  assert.deepEqual(opened.items, [{ id: "copy", label: "Copy" }]);
+  assert.equal(opened.x, charX(6), "menu opens at the pointer x");
+  assert.equal(opened.y, midY, "menu opens at the pointer y");
+  Sevyn._handlers.menuPick({ menu: "inline", item: "copy" });
+  assert.equal(Sevyn.clipboardRead(), "hello world", "pick copied the line");
+  assert.deepEqual(appPicks, [], "consumed pick never reached the app handler");
+  // A pick with nothing pending falls through to the app handler.
+  Sevyn._handlers.menuPick({ menu: "inline", item: "paste" });
+  assert.deepEqual(appPicks, ["paste"], "stale pick fell through to the app");
+  // A dismiss clears the pending menu: a later pick is not consumed.
+  pressButton(charX(6), midY, 0x111, hit.nodeId);
+  assert.equal(Sevyn._openMenuCalls.length, opensBefore + 2, "second menu opened");
+  Sevyn._handlers.menuDismiss({ menu: "inline" });
+  Sevyn.clipboardWrite("");
+  Sevyn._handlers.menuPick({ menu: "inline", item: "copy" });
+  assert.equal(Sevyn.clipboardRead(), "", "dismissed menu copied nothing");
+  assert.deepEqual(appPicks, ["paste", "copy"], "pick after dismiss fell through");
+});
+
+check("selectable Text: right-click inside a selection keeps it", () => {
+  const hit = selectableHit();
+  const charX = (i) => hit.x + i * 8.8;
+  const midY = hit.y + 16;
+  pressAt(charX(2), midY, 0x110, hit.nodeId);
+  moveTo(charX(6), midY);
+  releaseAt(charX(6), midY, 0x110);
+  assert.deepEqual(selectableSelection(), { start: 2, end: 6 });
+  const opensBefore = Sevyn._openMenuCalls.length;
+  pressButton(charX(4), midY, 0x111, hit.nodeId);
+  assert.deepEqual(
+    selectableSelection(),
+    { start: 2, end: 6 },
+    "right-click inside the selection keeps it",
+  );
+  assert.equal(Sevyn._openMenuCalls.length, opensBefore + 1, "menu still opened");
+  Sevyn.clipboardWrite("");
+  Sevyn._handlers.menuPick({ menu: "inline", item: "copy" });
+  assert.equal(Sevyn.clipboardRead(), "llo ", "pick copied the kept selection");
+});
+
 // --- App store: first-boot race (M9) -----------------------------------
 // appd seeds the registry before its socket listens, so the shell's
 // first listApps() can return [] while appd is still seeding. The

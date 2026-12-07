@@ -71,6 +71,7 @@ const HELP_LINES: string[] = [
   "  Ctrl+C                      cancel the line you are typing",
   "  Ctrl+Shift+V                paste from the clipboard",
   "  Ctrl+Shift+C                copy the input line",
+  "  Select scrollback           drag over text, Ctrl+C copies it",
   "  Up/Down                     recall the previous/next command",
   "",
   "History is saved on disk and survives restarts.",
@@ -364,7 +365,10 @@ export function Terminal(): React.ReactElement {
   // onInterruptRequest opt-in) and never a typed 'c'. Ctrl+Shift+C
   // copies instead — the renderer's interrupt fires on plain Ctrl+C
   // only — so the Terminal finally has a copy chord for the shared
-  // clipboard, and Ctrl+Shift+V pastes from it.
+  // clipboard, and Ctrl+Shift+V pastes from it. Scrollback lines
+  // are selectable Text (fix 4d): a drag over one selects it, and
+  // plain Ctrl+C copies that selection when one exists — the
+  // renderer's read-only-selection chord runs before the interrupt.
   function interrupt(): void {
     // A cancelled line is not a recalled one: browsing ends here.
     historyIndexRef.current = -1;
@@ -418,7 +422,16 @@ export function Terminal(): React.ReactElement {
         }}
       >
         {lines.slice(-RENDERED_LINES).map((line, i) => (
-          <Text key={i} style={{ ...typeStyle("body"), color: dark.textSecondary }}>
+          // Read-only selection (fix 4d): scrollback lines are
+          // selectable Text — drag over one to select it, Ctrl+C
+          // copies the selection (plain Ctrl+C stays interrupt
+          // when nothing is selected), right-click opens Copy.
+          // One line at a time: a drag never spans lines.
+          <Text
+            key={i}
+            selectable
+            style={{ ...typeStyle("body"), color: dark.textSecondary }}
+          >
             {line || " "}
           </Text>
         ))}
