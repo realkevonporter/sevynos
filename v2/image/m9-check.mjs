@@ -1602,7 +1602,7 @@ async function main() {
   // Diagnostic for the dock: ask appd for its LIST over the control
   // serial and count the apps it reports. The icons check below
   // proves what the DOCK shows; this proves what appd KNOWS — if
-  // appd lists 14 incl. messages but the dock shows fewer, the gap is
+  // appd lists 15 incl. messages but the dock shows fewer, the gap is
   // between appd and the dock (host/renderer/shell), not the
   // registry. The serial log duplicates lines, so ids are deduped.
   const listBefore = logLines(b.logPath).length;
@@ -1615,8 +1615,8 @@ async function main() {
     listIds.add(l.slice(idx + 10).split("|")[0]);
   }
   check(
-    "appd LIST returns 14 apps incl. messages",
-    !!listOk && listIds.size === 14 && listIds.has("messages"),
+    "appd LIST returns 15 apps incl. messages",
+    !!listOk && listIds.size === 15 && listIds.has("messages"),
     `${listIds.size} apps: ${[...listIds].sort().join(",")}`,
   );
 
