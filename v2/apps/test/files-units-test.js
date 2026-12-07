@@ -311,6 +311,27 @@ check("volumes: parseClipboardOutput reads the CLI JSON and treats empty as null
   );
 });
 
+// The parser lives in the shared renderer layer now (clipboard fix
+// 3 — moved from volumes.ts to file-ops.ts so the shell's desktop
+// can read the same file clipboard); volumes.ts only re-exports it,
+// so the moved copy must parse identically.
+check("clipboard: parseClipboardOutput (moved from volumes) parses the same", () => {
+  assert.equal(clipboard.parseClipboardOutput("empty\n"), null);
+  assert.equal(clipboard.parseClipboardOutput(""), null);
+  assert.deepEqual(
+    clipboard.parseClipboardOutput(
+      '{"kind":"cut","sourcePath":"/data/Docs","sourceName":"Docs","sourceKind":"directory"}\n',
+    ),
+    {
+      kind: "cut",
+      sourcePath: "/data/Docs",
+      sourceName: "Docs",
+      sourceKind: "directory",
+    },
+  );
+  assert.equal(clipboard.parseClipboardOutput("not json"), null);
+});
+
 check("volumes: formatBytes renders short human-readable sizes", () => {
   assert.equal(volumes.formatBytes(512), "512 B");
   assert.equal(volumes.formatBytes(2048), "2 KB");

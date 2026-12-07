@@ -16,25 +16,37 @@
 //     onPress starts the marquee, a press released without dragging
 //     does nothing, and selected icons get a white 16% tint. Shift
 //     adds, Ctrl/Cmd toggles, plain replaces — the Files selection
-//     model (v2/rn/renderer/selection.ts), shared. No operations
-//     act on the selection yet; the marquee is the primitive the
-//     later desktop units consume.
+//     model (v2/rn/renderer/selection.ts), shared. The icon menu
+//     (Cut / Copy / Delete, clipboard fix 3) acts on the selection;
+//     the marquee stays the primitive the later desktop units
+//     consume.
 //   - right-click on empty desktop space opens a context menu
 //     (M6: a Genesis-drawn menu via Sevyn.openMenu) with
-//     "New folder" / "New text file" — those actions used to be
-//     always-visible buttons at the top of the desktop (left
-//     24/164, top 22) and moved into the menu here, per Kevon's
-//     direction (2026-11-26): create actions belong in the
-//     right-click popup, not on the surface. Both create through
-//     the existing `sevyn files mkdir` / `sevyn files write`
-//     verbs, with a numbered suffix when the name is taken. A
-//     right-click on a desktop icon does nothing yet (no icon
-//     actions exist — Open/Rename/Trash are later gap units) and
-//     never fires the icon's tap.
-//   - the listing is re-read on every shell render (app LAUNCHED /
-//     STOPPED events re-render the shell), so a change made from
-//     Files shows up the next time the shell re-renders — there is
-//     no 1s live re-list in this port.
+//     "Paste" / "New folder" / "New text file" — the create
+//     actions used to be always-visible buttons at the top of the
+//     desktop (left 24/164, top 22) and moved into the menu here,
+//     per Kevon's direction (2026-11-26): create actions belong
+//     in the right-click popup, not on the surface. Both create
+//     through the existing `sevyn files mkdir` / `sevyn files
+//     write` verbs, with a numbered suffix when the name is
+//     taken. Paste is disabled with an empty file clipboard; it
+//     pastes whatever the file clipboard holds — a Cut/Copy
+//     staged in Files shows up here, because the clipboard is
+//     re-read on every render (see below).
+//   - right-click on a desktop icon opens its own menu (clipboard
+//     fix 3): Cut / Copy / Paste / Rename / Delete on the
+//     right-clicked icon's selection — the icon is selected first
+//     when it isn't already (the Files rule). Cut/Copy stage
+//     through the same `sevyn files clipboard set` verb Files
+//     uses; Rename opens a dialog and runs `sevyn files rename`;
+//     Delete runs `sevyn files delete` with no Trash, as in
+//     Files. A right-click never fires the icon's tap.
+//   - the listing AND the file clipboard are re-read on every
+//     shell render (app LAUNCHED / STOPPED events re-render the
+//     shell), so a change made from Files shows up the next time
+//     the shell re-renders — there is no 1s live re-list in this
+//     port. (The clipboard re-read is what makes a Cut/Copy
+//     staged in Files pasteable from the desktop.)
 //   - the folder itself is ensured here, on mount: nothing seeds
 //     /data/Desktop (the image builds only /slots + seed content;
 //     the installer builds the data partition itself), so without
@@ -55,11 +67,11 @@
 //     that change nothing — a re-render per motion would re-list
 //     the desktop (a CLI call) dozens of times a second.
 //
-// NOT in this port: rename / delete / cut / copy / paste (no CLI
-// verbs for them, and no icon menu trigger to hang them on).
+// NOT in this port: trash (delete is immediate, as in Files —
+// no Trash exists anywhere yet).
 
 import * as React from "react";
-import { View, Text, Pressable, Image } from "./host";
+import { View, Text, Pressable, Image, TextInput } from "./host";
 import { openContextMenu } from "./context-menu";
 import { tokens } from "../../rn/renderer/tokens";
 import type {
@@ -91,6 +103,7 @@ import {
   baseName,
   isCutPasteNoop,
   isPasteIntoSelfOrDescendant,
+  parseClipboardOutput,
   resolveMultiPasteTargets,
   type ClipboardEntry,
 } from "../../rn/renderer/file-ops";
@@ -304,6 +317,18 @@ function shellExec(cmdline: string): { code: number; out: string } {
   return { code: Number.isNaN(code) ? -1 : code, out: raw.slice(nl + 1) };
 }
 
+// Read the file clipboard (`sevyn files clipboard`): the single
+// file-backed entry, or null when empty / unreadable — Files'
+// loadClipboard, local here because the shell cannot import from
+// v2/apps/src. The component calls this on every render (see the
+// header note), so a Cut/Copy staged in Files is visible here
+// without a shell restart.
+function loadClipboard(): ClipboardEntry | null {
+  const { code, out } = shellExec("sevyn files clipboard");
+  if (code !== 0) return null;
+  return parseClipboardOutput(out);
+}
+
 // First unused name: "New folder", "New folder 2", ... (same for
 // "New text file.txt").
 function unusedName(taken: Set<string>, base: string, suffix: string): string {
@@ -337,8 +362,16 @@ export function DesktopIcons(props: DesktopIconsProps): React.ReactElement {
     path: string;
     info: VerifyInfo;
   } | null>(null);
+  // Rename dialog (clipboard fix 3): the entry being renamed, plus
+  // the editable name — null when the dialog is closed.
+  const [renameTarget, setRenameTarget] = React.useState<DesktopEntry | null>(null);
+  const [renameValue, setRenameValue] = React.useState("");
   const entries = listDesktopEntries();
   const taken = new Set(entries.map((e) => e.name));
+  // The file clipboard, re-read on every render (see the header
+  // note): a Cut/Copy staged in Files is pasteable from the
+  // desktop without a shell restart.
+  const clipboard = loadClipboard();
   const columns = desktopColumns(size.width);
   const iconTop = ICON_TOP;
 
@@ -355,11 +388,19 @@ export function DesktopIcons(props: DesktopIconsProps): React.ReactElement {
 
   // Multi-selection (gap unit 14, audit #23): the selected desktop
   // entries, in listing order, plus the anchor a Shift-marquee
-  // ranges from. No operations act on it yet — the marquee is the
-  // primitive the later desktop units (icon drag, icon actions)
-  // consume. A plain click on empty desktop space still does
-  // nothing (no onClick), and a tap on an icon still opens Files.
+  // ranges from. The icon menu's Cut / Copy / Delete act on it
+  // (clipboard fix 3); a plain click on empty desktop space still
+  // does nothing (no onClick), and a tap on an icon still opens
+  // Files.
   const [selection, setSelection] = React.useState<SelectionState>(EMPTY_SELECTION);
+  // The in-memory multi-file clipboard: every entry a multi
+  // cut/copy staged, in selection order. The file clipboard above
+  // holds only the last one (single-entry protocol — see
+  // cutOrCopy), so a paste after a shell restart falls back to
+  // that one entry. (Files' clipboardItems, ported.)
+  const [clipboardItems, setClipboardItems] = React.useState<ClipboardEntry[] | null>(
+    null,
+  );
   const marquee = useMarqueeSelection({
     selection,
     onSelection: setSelection,
@@ -491,6 +532,273 @@ export function DesktopIcons(props: DesktopIconsProps): React.ReactElement {
     setRefresh((r) => r + 1);
   }
 
+  // The desktop entries for a list of selected names, in listing
+  // order — the clipboard actions resolve the menu's captured
+  // selection through this, never through render state (the pick
+  // must act on the selection the menu was opened on — see
+  // Files' menu-effect comment).
+  function entriesForNames(names: string[]): DesktopEntry[] {
+    const picked = new Set(names);
+    return ordered.filter((e) => picked.has(e.name));
+  }
+
+  // The entries a paste draws on: the in-memory multi list when the
+  // cut/copy happened in this run, else the single file-backed entry.
+  function pasteEntries(): ClipboardEntry[] {
+    if (clipboardItems !== null) return clipboardItems;
+    return clipboard !== null ? [clipboard] : [];
+  }
+
+  // Cut / copy the picked desktop entries (Files' cutOrCopy,
+  // ported): one `sevyn files clipboard set` per entry — the file
+  // clipboard holds the last one, the full list lives in
+  // clipboardItems for a paste while the shell is still running.
+  // Every path/name arg is quoted with q() (spaced names pass
+  // through intact — the unquoted bug fix 2 fixes in Files).
+  function cutOrCopy(kind: "cut" | "copy", picked: DesktopEntry[]): void {
+    if (picked.length === 0) {
+      Sevyn.log("DESKTOP " + kind + " with nothing selected");
+      return;
+    }
+    const items: ClipboardEntry[] = [];
+    for (const e of picked) {
+      const srcPath = DESKTOP_DIR + "/" + e.name;
+      const { code, out } = shellExec(
+        "sevyn files clipboard set " +
+          kind +
+          " " +
+          q(srcPath) +
+          " " +
+          q(e.name) +
+          " " +
+          e.kind,
+      );
+      if (code !== 0) {
+        Sevyn.log("DESKTOP " + kind + " failed " + e.name + ": " + out.trim());
+        return;
+      }
+      items.push({
+        kind,
+        sourcePath: srcPath,
+        sourceName: e.name,
+        sourceKind: e.kind,
+      });
+    }
+    setClipboardItems(items);
+    Sevyn.log(
+      "DESKTOP " +
+        (kind === "cut" ? "cut " : "copied ") +
+        (items.length === 1 ? items[0].sourceName : items.length + " items"),
+    );
+  }
+
+  // Paste the file clipboard into /data/Desktop (Files' paste,
+  // ported; the destination is always DESKTOP_DIR): resolve every
+  // target before moving anything, then one `sevyn files copy` /
+  // `move` per target. A cut pasted back into its own folder is a
+  // no-op; a folder pasted into itself or a descendant is refused.
+  // The desktop has no status line, so outcomes go to the log.
+  function paste(): void {
+    const items = pasteEntries();
+    if (items.length === 0) {
+      Sevyn.log("DESKTOP paste with an empty clipboard");
+      return;
+    }
+    const kind = items[0].kind;
+    if (kind === "cut" && items.every((entry) => isCutPasteNoop(entry, DESKTOP_DIR))) {
+      Sevyn.log("DESKTOP paste already here");
+      return;
+    }
+    const existing = new Set(entries.map((e) => e.name));
+    const targets = resolveMultiPasteTargets(items, DESKTOP_DIR, existing);
+    if (!targets) {
+      const refused = items.find((entry) =>
+        isPasteIntoSelfOrDescendant(entry.sourcePath, DESKTOP_DIR),
+      );
+      Sevyn.log("DESKTOP paste refused " + (refused ? refused.sourceName : "here"));
+      return;
+    }
+    const verb = kind === "cut" ? "move" : "copy";
+    let pasted = 0;
+    for (const target of targets) {
+      const { code, out } = shellExec(
+        "sevyn files " +
+          verb +
+          " " +
+          q(target.entry.sourcePath) +
+          " " +
+          q(target.targetPath),
+      );
+      if (code !== 0) {
+        Sevyn.log("DESKTOP paste failed " + target.entry.sourceName + ": " + out.trim());
+        if (pasted > 0) setRefresh((r) => r + 1);
+        return;
+      }
+      pasted += 1;
+      Sevyn.log("DESKTOP pasted " + target.targetName + " to " + DESKTOP_DIR);
+    }
+    if (kind === "cut") {
+      shellExec("sevyn files clipboard clear");
+      setClipboardItems(null);
+    }
+    if (pasted > 0) setRefresh((r) => r + 1);
+  }
+
+  // Delete the picked desktop entries (Files' deleteSelected,
+  // ported): one `sevyn files delete` per entry, no Trash — the
+  // same no-confirm delete Files has.
+  function deleteSelected(picked: DesktopEntry[]): void {
+    if (picked.length === 0) {
+      Sevyn.log("DESKTOP delete with nothing selected");
+      return;
+    }
+    let deleted = 0;
+    for (const e of picked) {
+      const { code, out } = shellExec(
+        "sevyn files delete " + q(DESKTOP_DIR + "/" + e.name),
+      );
+      if (code !== 0) {
+        Sevyn.log("DESKTOP delete failed " + e.name + ": " + out.trim());
+        if (deleted > 0) setRefresh((r) => r + 1);
+        return;
+      }
+      deleted += 1;
+      Sevyn.log("DESKTOP deleted " + e.name);
+    }
+    if (deleted > 0) setRefresh((r) => r + 1);
+  }
+
+  // Rename the rename dialog's entry through the `sevyn files
+  // rename` verb. The verb lives with fix 2 (clipboard fix 2 owns
+  // it): until it lands the CLI reports usage, the failure is
+  // logged, and the dialog stays open so the name can be fixed.
+  // The name is quoted, so spaced names rename.
+  function commitRename(): void {
+    if (!renameTarget) return;
+    const newName = renameValue;
+    if (!newName || newName === renameTarget.name) return;
+    const oldPath = DESKTOP_DIR + "/" + renameTarget.name;
+    const { code, out } = shellExec(
+      "sevyn files rename " + q(oldPath) + " " + q(newName),
+    );
+    if (code !== 0) {
+      Sevyn.log("DESKTOP rename failed " + renameTarget.name + ": " + out.trim());
+      return;
+    }
+    Sevyn.log("DESKTOP renamed " + renameTarget.name + " to " + newName);
+    setRenameTarget(null);
+    setRefresh((r) => r + 1);
+  }
+
+  // The desktop's menus (M6): the empty-space menu is Paste
+  // (disabled with an empty file clipboard) over the two create
+  // actions; the icon menu is Cut / Copy / Paste / Rename / Delete
+  // on the right-clicked icon's selection (Files'
+  // menuItemsForTarget, ported). Labels count the selection when
+  // it holds more than one item; Rename needs exactly one. The
+  // Paste item carries the `disabled` key only when disabled —
+  // the e2e test asserts the items with strict deepEqual, and a
+  // `disabled: false` key would fail it.
+  function pasteMenuItem(): SevynMenuItem {
+    return pasteEntries().length > 0
+      ? { id: "paste", label: "Paste" }
+      : { id: "paste", label: "Paste", disabled: true };
+  }
+  function menuItemsForEmptySpace(): SevynMenuItem[] {
+    return [
+      pasteMenuItem(),
+      { id: "separator", label: "", separator: true },
+      { id: "new-folder", label: "New folder" },
+      { id: "new-text-file", label: "New text file" },
+    ];
+  }
+  function menuItemsForIcon(selected: string[]): SevynMenuItem[] {
+    const countSuffix = selected.length > 1 ? " (" + selected.length + " items)" : "";
+    const renameItem: SevynMenuItem =
+      selected.length === 1
+        ? { id: "rename", label: "Rename" }
+        : { id: "rename", label: "Rename", disabled: true };
+    return [
+      { id: "cut", label: "Cut" + countSuffix },
+      { id: "copy", label: "Copy" + countSuffix },
+      pasteMenuItem(),
+      { id: "separator", label: "", separator: true },
+      renameItem,
+      { id: "delete", label: "Delete" + countSuffix },
+    ];
+  }
+
+  // The pick dispatch for an icon menu, for the selection the menu
+  // was opened on (captured at open time — see entriesForNames).
+  function dispatchIconMenuPick(item: string, selected: string[]): void {
+    const picked = entriesForNames(selected);
+    switch (item) {
+      case "cut":
+        cutOrCopy("cut", picked);
+        break;
+      case "copy":
+        cutOrCopy("copy", picked);
+        break;
+      case "paste":
+        paste();
+        break;
+      case "rename":
+        if (picked.length === 1) {
+          setRenameTarget(picked[0]);
+          setRenameValue(picked[0].name);
+        }
+        break;
+      case "delete":
+        deleteSelected(picked);
+        break;
+      default:
+        break;
+    }
+  }
+
+  // Right-click on a desktop icon: when the icon is already in the
+  // selection the whole selection stays (the menu actions operate
+  // on all of it); when it isn't, it becomes the sole selection
+  // (Files' contextMenuForEntry, ported). A right-click never
+  // fires the icon's onPress, so it never opens Files.
+  function contextMenuForIcon(entry: DesktopEntry, ev: ContextMenuEvent): void {
+    const effectiveSelected = selection.selected.includes(entry.name)
+      ? selection.selected
+      : [entry.name];
+    if (!selection.selected.includes(entry.name)) {
+      const index = ordered.findIndex((e) => e.name === entry.name);
+      setSelection({ selected: [entry.name], anchor: index < 0 ? null : index });
+    }
+    const ok = openContextMenu(
+      "desktop-icon",
+      ev.nativeEvent.x,
+      ev.nativeEvent.y,
+      menuItemsForIcon(effectiveSelected),
+      (item) => dispatchIconMenuPick(item, effectiveSelected),
+      () => setMenuOpen(false),
+    );
+    if (ok) setMenuOpen(true);
+  }
+
+  // Right-click on empty desktop space: Paste over the two create
+  // actions (the pick dispatches by id through the context-menu
+  // module's pending slot).
+  function contextMenuForEmptySpace(ev: ContextMenuEvent): void {
+    const ok = openContextMenu(
+      "desktop",
+      ev.nativeEvent.x,
+      ev.nativeEvent.y,
+      menuItemsForEmptySpace(),
+      (item) => {
+        if (item === "new-folder") newFolder();
+        else if (item === "new-text-file") newTextFile();
+        else if (item === "paste") paste();
+      },
+      () => setMenuOpen(false),
+    );
+    if (ok) setMenuOpen(true);
+  }
+
   // Drop target (gap unit 15, audit #18): the whole desktop
   // surface accepts a file drag. Hover lights the surface; a drop
   // moves the files into /data/Desktop. The hover lives in a ref
@@ -573,32 +881,17 @@ export function DesktopIcons(props: DesktopIconsProps): React.ReactElement {
       // the same way, so a left-press on empty space starts the
       // marquee. Icons are emitted after the surface rect, so they
       // still win the hit-test where they overlap it — a right-click
-      // on an icon hits the icon (which has no onContextMenu) and
-      // does nothing, never launching Files, and a left-press on an
-      // icon hits the icon's own onPress, never starting a marquee.
+      // on an icon hits the icon's own onContextMenu (clipboard
+      // fix 3), never the surface menu and never launching Files,
+      // and a left-press on an icon hits the icon's own onPress,
+      // never starting a marquee.
       onPress={marquee.begin}
       // Right-click on empty desktop space (M6): the menu is
       // Genesis-drawn — openMenu with inline items, the pick
       // routed back through Shell's onMenuPick (the context-menu
-      // module's pending slot). The desktop offers only the two
-      // create actions today — nothing is invented here.
-      onContextMenu={(ev: ContextMenuEvent) => {
-        const ok = openContextMenu(
-          "desktop",
-          ev.nativeEvent.x,
-          ev.nativeEvent.y,
-          [
-            { id: "new-folder", label: "New folder" },
-            { id: "new-text-file", label: "New text file" },
-          ],
-          (item) => {
-            if (item === "new-folder") newFolder();
-            else if (item === "new-text-file") newTextFile();
-          },
-          () => setMenuOpen(false),
-        );
-        if (ok) setMenuOpen(true);
-      }}
+      // module's pending slot). Paste over the two create actions
+      // (contextMenuForEmptySpace, above).
+      onContextMenu={contextMenuForEmptySpace}
       style={{
         position: "absolute",
         left: 0,
@@ -628,6 +921,13 @@ export function DesktopIcons(props: DesktopIconsProps): React.ReactElement {
             onPress={(ev: PressEvent) => {
               pressedNameRef.current = entry.name;
               if (!reorder.beginDrag(ev, index)) openInFiles(entry);
+            }}
+            // Right-click on an icon (clipboard fix 3): the icon
+            // menu — Cut / Copy / Paste / Rename / Delete — via
+            // contextMenuForIcon, above. A right-click never fires
+            // the onPress above, so it never opens Files.
+            onContextMenu={(ev: ContextMenuEvent) => {
+              contextMenuForIcon(entry, ev);
             }}
             style={{
               position: "absolute",
@@ -727,11 +1027,12 @@ export function DesktopIcons(props: DesktopIconsProps): React.ReactElement {
             );
           })()
         : null}
-      {/* The desktop's context menu is Genesis-drawn (M6) — no
-          shell popup is rendered here. The two create actions
-          open through Sevyn.openMenu (above); the pick runs
-          newFolder / newTextFile through the context-menu
-          module's pending slot. */}
+      {/* The desktop's context menus are Genesis-drawn (M6) — no
+          shell popup is rendered here. The empty-space menu
+          (Paste + the two create actions) and the icon menu (Cut /
+          Copy / Paste / Rename / Delete) open through
+          Sevyn.openMenu (above); the pick runs through the
+          context-menu module's pending slot. */}
       {/* .sevyn install confirm (Option B): the same dialog as
           Files — alert tokens, Cancel leading / Install trailing.
           The buttons exist only while it is open, so they never
@@ -820,6 +1121,97 @@ export function DesktopIcons(props: DesktopIconsProps): React.ReactElement {
                   }}
                 >
                   Install
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+        </View>
+      ) : null}
+      {/* Rename dialog (clipboard fix 3): the same hand-rolled
+          alert as the install confirm above — 360 wide, Cancel
+          leading / Rename trailing. The name is prefilled; Rename
+          is a no-op until the name changes (an empty or unchanged
+          name must never reach the CLI). A failed rename leaves
+          the dialog open (commitRename, above). */}
+      {renameTarget ? (
+        <View
+          style={{
+            position: "absolute",
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+            backgroundColor: "#00000066",
+            justifyContent: "center",
+            alignItems: "center",
+          }}
+        >
+          <View
+            style={{
+              width: tokens.dialog.alertWidth,
+              borderRadius: tokens.dialog.alertRadius,
+              backgroundColor: "#ffffff",
+              padding: tokens.dialog.alertPadding,
+            }}
+          >
+            <Text style={{ fontSize: 16, fontWeight: "bold", color: "#111827" }}>
+              Rename {renameTarget.name}
+            </Text>
+            <TextInput
+              value={renameValue}
+              onChangeText={setRenameValue}
+              placeholder="Name"
+              autoFocus
+              style={{
+                height: 36,
+                backgroundColor: "#f3f4f6",
+                borderRadius: 6,
+                paddingLeft: 12,
+                paddingRight: 12,
+                marginTop: 12,
+                fontSize: 15,
+                color: "#111827",
+              }}
+            />
+            <View style={{ flexDirection: "row", marginTop: 12 }}>
+              <Pressable
+                onPress={() => setRenameTarget(null)}
+                style={{
+                  width: tokens.dialog.buttonMinWidth,
+                  height: tokens.dialog.buttonHeight,
+                  borderRadius: tokens.dialog.buttonRadius,
+                  backgroundColor: "#e5e7eb",
+                  justifyContent: "center",
+                  alignItems: "center",
+                  marginRight: tokens.dialog.buttonGap,
+                }}
+              >
+                <Text style={{ fontSize: 15, color: "#111827", textAlign: "center" }}>
+                  Cancel
+                </Text>
+              </Pressable>
+              <Pressable
+                onPress={() => {
+                  if (renameValue && renameValue !== renameTarget.name) commitRename();
+                }}
+                style={{
+                  width: tokens.dialog.buttonMinWidth,
+                  height: tokens.dialog.buttonHeight,
+                  borderRadius: tokens.dialog.buttonRadius,
+                  backgroundColor: "#5B5BD6",
+                  justifyContent: "center",
+                  alignItems: "center",
+                }}
+              >
+                <Text
+                  style={{
+                    fontSize: 15,
+                    fontWeight: "bold",
+                    color: "#ffffff",
+                    textAlign: "center",
+                  }}
+                >
+                  Rename
                 </Text>
               </Pressable>
             </View>
