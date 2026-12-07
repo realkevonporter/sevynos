@@ -2027,15 +2027,74 @@ async function main() {
   // — the sidebar is a separate process now, so its input takes
   // keys only after a click focuses the layer); the key then lands
   // in the sidebar's input, not the Terminal.
+  // The Terminal launches at (0,0) 800x500 and never reaches the
+  // sidebar strip (x W-360..W, well y H-56..H-16), so the overlap
+  // cannot be asserted at the launch geometry — the fixture failed
+  // loudly on every run instead of proving anything. Drag the
+  // Terminal under the sidebar first: (240,260) puts its right
+  // edge at 1040 (past the strip's W-320 inner edge) and its
+  // bottom at 760, so the overlap point lands on the input well
+  // (x 1016, y 752) and the surface point on the message area.
+  // The Terminal is dragged back to its launch position after the
+  // close step — §1e's termPt assertions below and §1f both read
+  // the launch rect.
+  const dragWindowTo = async (left, top, tag) => {
+    let band = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const frame = await shot(
+        b.qmp,
+        join(OUT, `genesis-shot-overlay-${tag}-before.ppm`),
+      );
+      const cur = findTermHeader(frame);
+      if (!cur) return null;
+      band = cur;
+      const dx = left + 1 - cur.left;
+      const dy = top + 1 - cur.top;
+      if (Math.abs(dx) <= 10 && Math.abs(dy) <= 10) return cur;
+      const start = dragStartPoint(frame, cur, ...TERM_HEADER_RGB, TERM_MATCH_TOL);
+      if (!start) return null;
+      await dragPointer(start.x, start.y, start.x + dx, start.y + dy, W, H);
+      const afterFrame = await shot(
+        b.qmp,
+        join(OUT, `genesis-shot-overlay-${tag}-after.ppm`),
+      );
+      const after = findTermHeader(afterFrame);
+      if (after) band = after;
+      if (
+        band &&
+        Math.abs(band.left - (left + 1)) <= 10 &&
+        Math.abs(band.top - (top + 1)) <= 10
+      )
+        return band;
+    }
+    return band;
+  };
+  const overlapBand = await dragWindowTo(240, 260, "move");
+  // The window rect from the live band + the COMMITTED size (the
+  // band is the 40px frame title bar, not the window).
+  const overlapRect =
+    overlapBand && termW !== null && termH !== null
+      ? {
+          left: overlapBand.left - 1,
+          top: overlapBand.top - 1,
+          right: overlapBand.left - 1 + termW,
+          bottom: overlapBand.top - 1 + termH,
+        }
+      : null;
+  const rectForPoints = overlapRect ?? termRect;
   const overlapPt = {
-    x: Math.min(W - 180, termRect.right - 24),
-    y: Math.min(H - 36, termRect.bottom - 8),
+    x: Math.min(W - 180, rectForPoints.right - 24),
+    y: Math.min(H - 36, rectForPoints.bottom - 8),
   };
   const surfacePt = { x: overlapPt.x, y: Math.floor(H / 2) };
   check(
     "overlay: Terminal overlaps the sidebar strip (fixture)",
-    termRect.right > W - 360 + 40 && termRect.bottom > H - 56,
-    `Terminal rect right=${termRect.right} bottom=${termRect.bottom}, sidebar strip starts x=${W - 360}, well ends y=${H - 16}`,
+    overlapRect !== null &&
+      overlapRect.right > W - 360 + 40 &&
+      overlapRect.bottom > H - 56,
+    overlapRect
+      ? `Terminal rect right=${overlapRect.right} bottom=${overlapRect.bottom}, sidebar strip starts x=${W - 360}, well ends y=${H - 16}`
+      : "Terminal could not be dragged under the sidebar strip",
   );
   const overlapFocus = await focusAfterMove(overlapPt);
   check(
@@ -2078,12 +2137,22 @@ async function main() {
     );
   }
   // Close the sidebar to restore the desktop: its Close button is
-  // the right-most item in the 48px header (right padding 12),
-  // vertically centred — x W-28, y 72. The click is a press on
-  // the overlay surface, so keyboard focus stays on the layer.
+  // the right-most item in the 48px header (right padding 16),
+  // vertically centred — x W-28, y 56. The header sits at the top
+  // of the overlay surface, which starts below the 32px top bar,
+  // so the header spans screen y 32..80 and its centre is 56 —
+  // NOT 72: the 32px Close pressable spans y 40..72, and 72 is
+  // its exclusive bottom edge (a Wayland input region is
+  // [y, y+h)), so the old click fell through to the shell layer,
+  // the sidebar never closed, and the open strip (x W-360..W)
+  // swallowed every right-side interaction after this block —
+  // the resize right edges, the right resize cursors, the
+  // maximize/close buttons, and the file-drag drop point. The
+  // click is a press on the overlay surface, so keyboard focus
+  // stays on the layer.
   // Verify by the AI button's violet coming back at shellPt.
   {
-    const closePt = { x: W - 28, y: 72 };
+    const closePt = { x: W - 28, y: 56 };
     await moveTo(closePt.x, closePt.y, W, H);
     await sleep(300);
     await click();
@@ -2095,6 +2164,19 @@ async function main() {
       "no violet pixel after closing — the sidebar may still be open",
     );
   }
+  // Drag the Terminal back to its launch position: §1e's termPt
+  // assertions below and §1f both read the launch rect, so the
+  // window must be back at (0,0) before they run.
+  const backBand = await dragWindowTo(termRect.left, termRect.top, "back");
+  check(
+    "overlay: Terminal returns to its launch position",
+    backBand !== null &&
+      Math.abs(backBand.left - (termRect.left + 1)) <= 10 &&
+      Math.abs(backBand.top - (termRect.top + 1)) <= 10,
+    backBand
+      ? `band at (${backBand.left},${backBand.top}), wanted (${termRect.left + 1},${termRect.top + 1})`
+      : "no header after drag-back",
+  );
   const termFocus = await focusAfterMove(termPt);
   check(
     "input: pointer over the Terminal focuses a different surface",
