@@ -84,6 +84,7 @@ import {
   type WifiMenuNetwork,
 } from "./wifi-menu";
 import { WifiPasswordDialog } from "./WifiPasswordDialog";
+import { NOTIFICATION_KEYS } from "./notifications";
 
 // One `sevyn settings get` field: the CLI prints `key=value` (the
 // same shape `sevyn update status` prints, read with parseField in
@@ -121,6 +122,11 @@ export function Shell(): React.ReactElement {
     appId: string;
     title: string;
   } | null>(null);
+  // Notification focus-restore: the last focused non-overlay app
+  // (the banner must not steal keyboard focus from it) and the
+  // pending deferred restore timer (see the onFocusChanged handler).
+  const lastAppFocusRef = React.useRef<string>("");
+  const focusRestoreTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   // Menu-bar registration (M5): "ok" once the system menu is
   // registered; a failed attempt retries on the next render (the
   // compositor may not be up at the first mount) and logs only
@@ -170,8 +176,24 @@ export function Shell(): React.ReactElement {
   // the two panels overlap in the top-right corner.
   const aiStatus = React.useSyncExternalStore(subscribeStatus, getStatusSnapshot) as {
     "ai.overlay"?: string;
+    "notifications.unread"?: string;
+    "notifications.center"?: string;
+    "notifications.focus"?: string;
+    "notifications.newestUnread"?: string;
+    "notifications.banner"?: string;
+    "notifications.bannerEngaged"?: string;
   };
   const aiOpen = aiStatus["ai.overlay"] === "open";
+  // Notifications (overlay-owned store): the unread total drives the
+  // Messages dock badge + the bell dot; the newest unread room is
+  // what a Messages dock click opens (mockup); Focus on shows the
+  // moon instead of the bell.
+  const unreadNotifications = Math.max(
+    0,
+    parseInt(aiStatus[NOTIFICATION_KEYS.unread] ?? "0", 10) || 0,
+  );
+  const notificationsFocusOn = aiStatus[NOTIFICATION_KEYS.focus] === "on";
+  const newestUnreadRoom = aiStatus[NOTIFICATION_KEYS.newestUnread] ?? "";
   // Quick Ask (redesign §8, fix #1): the transient popover above
   // the AI disc. The shell owns open/closed — the popover lives in
   // this process (the overlay only renders the sidebar) — and the
@@ -181,6 +203,10 @@ export function Shell(): React.ReactElement {
   function openSidebar() {
     setQuickAsk(false);
     setControlCenter(false);
+    // One panel at a time (the shell's rule): opening the sidebar
+    // closes the Notification Center, and the bell toggle closes the
+    // sidebar (see the StatusTray handler below).
+    Sevyn.setStatus(NOTIFICATION_KEYS.center, "closed");
     Sevyn.setStatus("ai.overlay", "open");
   }
   // Launcher (P3): the Spotlight panel / Launchpad grid. The
@@ -377,6 +403,12 @@ export function Shell(): React.ReactElement {
 
   const onLaunch = (appId: string) => {
     const app = apps.find((a) => a.id === appId);
+    // Notifications (mockup): tapping Messages with unread mail opens
+    // the newest unread thread — the room id rides the openRoom key
+    // and Messages consumes it on mount/change (see Comms.tsx).
+    if (appId === "messages" && newestUnreadRoom !== "") {
+      Sevyn.setStatus(NOTIFICATION_KEYS.openRoom, newestUnreadRoom);
+    }
     if (running.has(appId)) {
       // Already running: a single-instance app is focused (its
       // window is raised above the shell); a multi-instance app
@@ -616,6 +648,41 @@ export function Shell(): React.ReactElement {
     });
     Sevyn.onFocusChanged((ev) => {
       setFocused({ appId: ev.appId, title: ev.title });
+      // Publish the focused app for the overlay's banner suppression
+      // (no message banner while Messages is focused — the user sees
+      // the message live there). statusd dedupes identical values,
+      // so a repeated SET is a no-op broadcast.
+      Sevyn.setStatus(NOTIFICATION_KEYS.focusedApp, ev.appId);
+      if (ev.appId !== "" && ev.appId !== "sevyn-ai-overlay") {
+        lastAppFocusRef.current = ev.appId;
+      }
+      if (ev.appId === "sevyn-ai-overlay") {
+        // The overlay took keyboard focus. Correct while the sidebar
+        // or the Center is open (deliberate interaction) — but a
+        // banner appearing must not steal focus from the app the user
+        // is typing in. Restore the previous app after a short delay,
+        // and re-check at fire time: if the user has since pressed
+        // into the banner (replying), the engaged key is set and the
+        // restore is skipped so typing reaches the reply box.
+        if (focusRestoreTimerRef.current !== null) {
+          clearTimeout(focusRestoreTimerRef.current);
+        }
+        focusRestoreTimerRef.current = setTimeout(() => {
+          focusRestoreTimerRef.current = null;
+          const snap = getStatusSnapshot() as {
+            "ai.overlay"?: string;
+            "notifications.center"?: string;
+            "notifications.banner"?: string;
+            "notifications.bannerEngaged"?: string;
+          };
+          if (snap["ai.overlay"] === "open") return;
+          if (snap[NOTIFICATION_KEYS.center] === "open") return;
+          if (snap[NOTIFICATION_KEYS.banner] !== "1") return;
+          if (snap[NOTIFICATION_KEYS.bannerEngaged] === "1") return;
+          const prev = lastAppFocusRef.current;
+          if (prev) Sevyn.focusApp(prev);
+        }, 100);
+      }
     });
     // A Genesis context menu dismissed without a pick
     // (click-away, Esc, Tab): clear the pending dispatch so a
@@ -892,6 +959,25 @@ export function Shell(): React.ReactElement {
                 onWifiPress={() => void openWifiDropdown()}
                 wifiBusy={wifiBusy}
                 onSearchPress={() => openLauncher("spotlight")}
+                unreadCount={unreadNotifications}
+                focusOn={notificationsFocusOn}
+                onNotificationsPress={() => {
+                  // The bell/clock toggles the Center (mockup note 3).
+                  // Opening it closes the sidebar — only one top panel
+                  // at a time (the shell's rule).
+                  const isOpen = aiStatus[NOTIFICATION_KEYS.center] === "open";
+                  if (isOpen) {
+                    Sevyn.setStatus(NOTIFICATION_KEYS.center, "closed");
+                  } else {
+                    Sevyn.setStatus("ai.overlay", "closed");
+                    Sevyn.setStatus(NOTIFICATION_KEYS.center, "open");
+                  }
+                }}
+                onFocusOff={() => {
+                  // The moon is the Focus-off switch (mockup note 4);
+                  // the overlay adopts the key into the store file.
+                  Sevyn.setStatus(NOTIFICATION_KEYS.focus, "off");
+                }}
                 onControlCenterPress={() => {
                   // The icon toggles the panel (manifest §4a: tapping
                   // the icon again dismisses it). Opening closes any
@@ -966,6 +1052,7 @@ export function Shell(): React.ReactElement {
           <Dock
             apps={apps}
             running={running}
+            badges={{ messages: unreadNotifications }}
             onLaunch={onLaunch}
             onTileContextMenu={onDockTileContextMenu}
             onReorder={onDockReorder}
@@ -992,6 +1079,7 @@ export function Shell(): React.ReactElement {
               accent={accent}
               onPress={() => {
                 setControlCenter(false);
+                Sevyn.setStatus(NOTIFICATION_KEYS.center, "closed");
                 Sevyn.setStatus("ai.overlay", "open");
               }}
               onQuickAsk={() => {

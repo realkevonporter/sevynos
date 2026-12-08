@@ -19,6 +19,15 @@
 // disable here is UX, the enforcement is in the host). The "Try
 // again in N seconds" display is P4's UI, not this bundle's.
 //
+// Notifications addition (notifications program, SCOPE.md "Lock
+// screen"): a clock (date + large time) sits above the pad, with the
+// <LockNotifications /> stack under it — up to 4 most recent items,
+// read-only, rows are not pressable (tap = unlock first). A "Tap to
+// unlock" hint and a home bar sit at the bottom, absolutely positioned
+// so they never push the pad. This is the Kevon-ordered notifications
+// work, not the P4 redesign: P4 still owns the real lock UI, the
+// triggers, and the Settings section.
+//
 // Layout constants (exported): the genesis-check pad finder locates
 // the pad by the digit-button colour (LOCK_BUTTON_BG) in the
 // screendump — the grid is 3 columns x 4 rows, found as the bounding
@@ -26,6 +35,7 @@
 // fill of exactly this colour, and keep the grid regular.
 import * as React from "react";
 import { Pressable, Text, View } from "./host";
+import { LockNotifications, formatLockTime } from "./LockNotifications";
 
 // Plain dark fill (the shell's background). No wallpaper, no blur.
 export const LOCK_BG = "#0b0b0f";
@@ -40,6 +50,38 @@ export const LOCK_BUTTON_SIZE = 96;
 export const LOCK_BUTTON_GAP = 24;
 export const LOCK_DOT_SIZE = 20;
 export const LOCK_DOT_GAP = 28;
+export const LOCK_TEXT_MUTED = "#9aa0ae";
+export const LOCK_HOME_BAR_WIDTH = 134;
+export const LOCK_HOME_BAR_HEIGHT = 5;
+
+const WEEKDAYS = [
+  "Sunday",
+  "Monday",
+  "Tuesday",
+  "Wednesday",
+  "Thursday",
+  "Friday",
+  "Saturday",
+];
+const MONTHS = [
+  "January",
+  "February",
+  "March",
+  "April",
+  "May",
+  "June",
+  "July",
+  "August",
+  "September",
+  "October",
+  "November",
+  "December",
+];
+
+/** "Tuesday, December 8" — hand-rolled (no toLocale* — Hermes-safe). */
+function formatLockDate(d: Date): string {
+  return WEEKDAYS[d.getDay()] + ", " + MONTHS[d.getMonth()] + " " + d.getDate();
+}
 
 const PAD_ROWS: string[][] = [
   ["1", "2", "3"],
@@ -52,6 +94,24 @@ export function LockMinimal(): React.ReactElement {
   const [digits, setDigits] = React.useState("");
   const [lockedUntil, setLockedUntil] = React.useState(0);
   const lockedOut = lockedUntil > Date.now();
+  // Clock: re-reads the time on a self-rescheduling 30 s tick (the
+  // tray clock's pattern) — the date only changes at midnight, the
+  // minute hand is what the tick keeps fresh.
+  const [now, setNow] = React.useState(() => new Date());
+  React.useEffect(() => {
+    let alive = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const tick = () => {
+      if (!alive) return;
+      setNow(new Date());
+      timer = setTimeout(tick, 30000);
+    };
+    timer = setTimeout(tick, 30000);
+    return () => {
+      alive = false;
+      if (timer !== undefined) clearTimeout(timer);
+    };
+  }, []);
 
   const pressDigit = (d: string) => {
     if (lockedOut) return;
@@ -173,10 +233,32 @@ export function LockMinimal(): React.ReactElement {
     >
       <Text
         style={{
+          fontSize: 18,
+          color: LOCK_TEXT_MUTED,
+          textAlign: "center",
+          marginBottom: 2,
+        }}
+      >
+        {formatLockDate(now)}
+      </Text>
+      <Text
+        style={{
+          fontSize: 56,
+          fontWeight: "bold",
+          color: LOCK_TEXT,
+          textAlign: "center",
+          marginBottom: 12,
+        }}
+      >
+        {formatLockTime(now.getTime())}
+      </Text>
+      <LockNotifications />
+      <Text
+        style={{
           fontSize: 20,
           color: LOCK_TEXT,
           textAlign: "center",
-          marginBottom: 32,
+          marginBottom: 12,
         }}
       >
         Enter passcode
@@ -186,12 +268,45 @@ export function LockMinimal(): React.ReactElement {
           flexDirection: "row",
           justifyContent: "center",
           alignItems: "center",
-          marginBottom: 48,
+          marginBottom: 20,
         }}
       >
         {dots}
       </View>
       {rows}
+      {/* Bottom hint + home bar (mockup): absolutely positioned, out of
+          flow, so they never push the pad — and neither is a Pressable,
+          so tapping them does nothing here. P4 owns the real
+          tap-to-reveal-pad interaction. */}
+      <View
+        style={{
+          position: "absolute",
+          left: 0,
+          right: 0,
+          bottom: 28,
+          alignItems: "center",
+        }}
+      >
+        <Text style={{ fontSize: 14, color: LOCK_TEXT_MUTED }}>Tap to unlock</Text>
+      </View>
+      <View
+        style={{
+          position: "absolute",
+          left: 0,
+          right: 0,
+          bottom: 8,
+          alignItems: "center",
+        }}
+      >
+        <View
+          style={{
+            width: LOCK_HOME_BAR_WIDTH,
+            height: LOCK_HOME_BAR_HEIGHT,
+            borderRadius: LOCK_HOME_BAR_HEIGHT / 2,
+            backgroundColor: LOCK_TEXT,
+          }}
+        />
+      </View>
     </View>
   );
 }

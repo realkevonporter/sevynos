@@ -88,6 +88,12 @@ const filledDots = (ops) =>
     (o) => o.type === "rect" && o.color === "#ffffff" && o.w === 20 && o.h === 20,
   ).length;
 
+// The lock surface is the output's native mode (1920x1080 on the
+// GF65); the mock leaves Sevyn.height unset, which would fall back to
+// the 768px test surface and cap the notification stack at 1 row.
+// Model the real surface so the stack's 4-item cap is exercised.
+Sevyn.height = 1080;
+
 vm.runInThisContext(bundle, { filename: "lock.js" });
 
 check("lock mounts: label, 11 pad pressables (0-9 + DEL), 0 dots", () => {
@@ -154,5 +160,156 @@ check("wrong code clears the dots without unlocking", () => {
     assert.equal(Sevyn._unlockCalls, 1, "unlock called once");
   });
 
+  // --- Notification stack (notifications program, SCOPE.md) ---
+  // The lock reads /data/.sevyn/notifications.json through
+  // `sevyn files cat` (answered here via _execHandler) and re-reads
+  // when `notifications.unread` changes (fired here via setStatus,
+  // as the overlay would publish it).
+  const notifTexts = () =>
+    lastPresent()
+      .ops.filter((o) => o.type === "text")
+      .map((o) => o.text);
+  let notifFile = null;
+  Sevyn._execHandler = (cmd) => {
+    if (cmd === "sevyn files cat /data/.sevyn/notifications.json") {
+      return notifFile === null ? "1\nnot found" : "0\n" + notifFile;
+    }
+    return "0\n";
+  };
+  const mkItem = (id, kind, title, body, ts) => ({
+    id,
+    kind,
+    appId: kind === "call" ? "calls" : kind === "download" ? "store" : "messages",
+    title,
+    body,
+    ts,
+    read: false,
+    action:
+      kind === "download"
+        ? { type: "open-app", appId: "solitaire" }
+        : { type: "open-room", roomId: "!room:sevynid.com" },
+  });
+  const setNotifFile = (items) => {
+    notifFile = JSON.stringify({ v: 1, focus: false, items });
+  };
+
+  check("clock renders: date + large time, tap-to-unlock hint, home bar", () => {
+    const texts = notifTexts();
+    assert.ok(
+      texts.some((t) =>
+        /^(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), /.test(t),
+      ),
+      "date line present",
+    );
+    assert.ok(
+      texts.some((t) => /^\d{1,2}:\d{2} [AP]M$/.test(t)),
+      "large time present",
+    );
+    assert.ok(texts.includes("Tap to unlock"), "tap-to-unlock hint");
+    const bars = lastPresent().ops.filter(
+      (o) => o.type === "rect" && o.color === "#ffffff" && o.w === 134 && o.h === 5,
+    );
+    assert.equal(bars.length, 1, "one home bar");
+  });
+
+  check("stack hidden while the store file is missing", () => {
+    notifFile = null;
+    Sevyn.setStatus("notifications.unread", "0");
+    assert.ok(!notifTexts().includes("Jordan"), "no stack without a file");
+  });
+
+  check("stack shows the 4 most recent items, newest first, call tagged", () => {
+    setNotifFile([
+      mkItem("e5", "message", "Jordan", "Newest message", 1733680005000),
+      mkItem("c1", "call", "Shantell", "Incoming call", 1733680004000),
+      mkItem(
+        "d1",
+        "download",
+        "Sevyn Store",
+        "Solitaire finished downloading",
+        1733680003000,
+      ),
+      mkItem("e4", "message", "Jordan", "Fourth message", 1733680002000),
+      mkItem("e3", "message", "Jordan", "Oldest message", 1733680001000),
+    ]);
+    Sevyn.setStatus("notifications.unread", "5");
+    const texts = notifTexts();
+    for (const t of [
+      "Newest message",
+      "Incoming call",
+      "Solitaire finished downloading",
+      "Fourth message",
+    ]) {
+      assert.ok(texts.includes(t), "stack shows: " + t);
+    }
+    assert.ok(!texts.includes("Oldest message"), "5th (oldest) item not shown");
+    assert.ok(texts.includes("CALL"), "call item carries the CALL tag");
+    assert.ok(texts.includes("Jordan"), "sender title shown");
+  });
+
+  check("stack re-reads when notifications.unread changes", () => {
+    setNotifFile([
+      mkItem("e6", "message", "Jordan", "Just arrived", 1733680006000),
+      mkItem("e5", "message", "Jordan", "Newest message", 1733680005000),
+      mkItem("c1", "call", "Shantell", "Incoming call", 1733680004000),
+      mkItem(
+        "d1",
+        "download",
+        "Sevyn Store",
+        "Solitaire finished downloading",
+        1733680003000,
+      ),
+      mkItem("e4", "message", "Jordan", "Fourth message", 1733680002000),
+    ]);
+    Sevyn.setStatus("notifications.unread", "6");
+    const texts = notifTexts();
+    assert.ok(texts.includes("Just arrived"), "new item appears after the key change");
+    assert.ok(!texts.includes("Fourth message"), "still capped at 4");
+  });
+
+  check("stack rows are not pressable: tapping one opens/answers nothing", () => {
+    const ops = lastPresent().ops;
+    const t = ops.find((o) => o.type === "text" && o.text === "Just arrived");
+    assert.ok(t, "stack text present");
+    const cx = t.x + t.w / 2;
+    const cy = t.y + t.h / 2;
+    const hits = ops.filter(
+      (o) =>
+        o.type === "rect" &&
+        o.nodeId != null &&
+        o.nodeId >= 0 &&
+        cx >= o.x &&
+        cx < o.x + o.w &&
+        cy >= o.y &&
+        cy < o.y + o.h,
+    );
+    assert.equal(hits.length, 0, "no pressable contains the notification row");
+    assert.equal(Sevyn._unlockCalls, 1, "no unlock from the stack");
+  });
+
+  check("lock screen never writes: no store writes, no status publishes", () => {
+    setNotifFile([]);
+    Sevyn.setStatus("notifications.unread", "0");
+    assert.ok(!notifTexts().includes("Just arrived"), "stack clears on empty file");
+    const execs = Sevyn._logs.filter((l) => l.startsWith("EXEC "));
+    assert.ok(
+      execs.every((l) => !/files (write|mkdir)/.test(l)),
+      "only reads, no files write/mkdir: " + execs.join(" | "),
+    );
+    // The only setStatus calls are the test's own simulations above.
+    assert.deepEqual(Sevyn._setStatusCalls, [
+      ["notifications.unread", "0"],
+      ["notifications.unread", "5"],
+      ["notifications.unread", "6"],
+      ["notifications.unread", "0"],
+    ]);
+  });
+
   console.log(`${passed} checks passed`);
+  // The lock bundle holds a recurring 30 s clock timer (as the real
+  // lock surface would — the host process lives forever), so the
+  // Node event loop never drains on its own. Exit explicitly once
+  // every check has passed; a thrown assertion above still fails
+  // the run before this line is reached.
+  process.exit(0);
 })();

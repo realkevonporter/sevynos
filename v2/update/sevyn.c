@@ -47,7 +47,7 @@
  *                              client's verify path; exit 0 match,
  *                              1 mismatch, 2 no/corrupt record)
  *   sevyn lock clear-passcode  delete the passcode record (recovery)
- *   sevyn dialog about|force-quit
+ *   sevyn dialog about|force-quit|incall
  *                              open About This SevynOS / Force Quit
  *                              as a real toplevel window (its own
  *                              sevyn-rn-host process, detached;
@@ -290,8 +290,8 @@ static void print_usage(FILE *f)
             "                              2 no/corrupt record)\n"
             "  sevyn lock clear-passcode delete the passcode record\n"
             "                              (recovery use)\n"
-            "  sevyn dialog about|force-quit\n"
-            "                              open About This SevynOS / Force Quit\n"
+            "  sevyn dialog about|force-quit|incall\n"
+            "                              open About This SevynOS / Force Quit / In Call\n"
             "                              as a real toplevel window (its own\n"
             "                              host process, detached; a second\n"
             "                              pick while open is a no-op)\n"
@@ -470,6 +470,13 @@ static void print_usage(FILE *f)
             "  sevyn net download --method GET <url> --out <path>\n"
             "                              stream a body to a file;\n"
             "                              prints a receipt\n"
+            "  sevyn notify --title <t> --body <b> --app <id>\n"
+            "                   [--action open-app:<id>|open-url:<url>|\n"
+            "                    open-room:<room>] [--icon <path>]\n"
+            "                              post a notification as an\n"
+            "                              installed app (the app's\n"
+            "                              manifest must declare the\n"
+            "                              notifications permission)\n"
             "  sevyn tokrah run [--seconds N] [--width W] [--height H]\n"
             "                   [--input <f>] [--out <f>]\n"
             "                              run Tokrah headless (M6 bring-up:\n"
@@ -2824,26 +2831,29 @@ static int cmd_lock(int argc, char **argv)
 /* ------------------------------------------------------------------ */
 /* dialog — About / Force Quit as real toplevel windows (PR 6)        */
 /*                                                                    */
-/* `sevyn dialog about` / `sevyn dialog force-quit` opens the dialog */
-/* in its own sevyn-rn-host process: a windowed xdg-toplevel (--app  */
-/* sevyn-about / sevyn-force-quit, the dialog bundle), so Genesis    */
-/* raises it above the app windows like any app window — the         */
-/* in-shell popup it replaces sat in the shell's Background layer    */
-/* surface and could never rise above a focused app (Issue 5). No    */
-/* host change was needed: a host with --app is already a windowed   */
-/* toplevel (closeable, raisable, minimizable), and the dialog       */
-/* bundle branches on Sevyn.appId. The bundle is a shell bundle,     */
-/* staged with shell.hbc; the host gets cli.exec (About reads the    */
-/* machine through the CLI; Force Quit runs `sevyn app close`).      */
-/* The host runs DETACHED, as in cmd_tokrah: a dialog outlives the   */
-/* exec bridge's 10 s synchronous window, so the CLI forks and the   */
-/* parent returns at once. Single-instance per kind, by pidfile: a   */
-/* second pick while the window is open is a no-op (the window stays */
-/* where it is) instead of a second window. The parent owns the      */
-/* pidfile — the dialog host never learns it is a dialog (it is a    */
-/* plain --app host), so it writes no pidfile of its own. A stale    */
-/* pidfile (dead pid) counts as closed, like the shell pidfile.      */
-/* ------------------------------------------------------------------ */
+/* `sevyn dialog about` / `sevyn dialog force-quit` / `sevyn dialog incall`
+ * opens the dialog in its own sevyn-rn-host process: a windowed
+ * xdg-toplevel (--app sevyn-about / sevyn-force-quit / sevyn-incall,
+ * the dialog bundle), so Genesis raises it above the app windows like
+ * any app window — the in-shell popup it replaces sat in the shell's
+ * Background layer surface and could never rise above a focused app
+ * (Issue 5). No host change was needed: a host with --app is already
+ * a windowed toplevel (closeable, raisable, minimizable), and the
+ * dialog bundle branches on Sevyn.appId. The bundle is a shell bundle,
+ * staged with shell.hbc; the host gets cli.exec (About reads the
+ * machine through the CLI; Force Quit runs `sevyn app close`; the
+ * in-call dialog runs `sevyn comms hangup` and reads the call's
+ * room) — plus status.read for the incall kind, which reads the
+ * call id from the `calls.activeCall` status key (the host returns
+ * an empty status snapshot without it).
+ * The host runs DETACHED, as in cmd_tokrah: a dialog outlives the
+ * exec bridge's 10 s synchronous window, so the CLI forks and the
+ * parent returns at once. Single-instance per kind, by pidfile: a
+ * second pick while the window is open is a no-op (the window stays
+ * where it is) instead of a second window. The parent owns the
+ * pidfile — the dialog host never learns it is a dialog (it is a
+ * plain --app host), so it writes no pidfile of its own. A stale
+ * pidfile (dead pid) counts as closed, like the shell pidfile. */
 
 #define DIALOG_BUNDLE "/usr/share/sevyn/shell/dialog.hbc"
 
@@ -2879,6 +2889,7 @@ static int cmd_dialog(int argc, char **argv)
     const char *kind;
     const char *app_id;
     const char *name;
+    const char *permissions = "cli.exec";
     if (strcmp(argv[2], "about") == 0) {
         kind = "about";
         app_id = "sevyn-about";
@@ -2887,6 +2898,20 @@ static int cmd_dialog(int argc, char **argv)
         kind = "force-quit";
         app_id = "sevyn-force-quit";
         name = "Force Quit";
+    } else if (strcmp(argv[2], "incall") == 0) {
+        // Notifications: the centred in-call card. The dialog reads
+        // the call id from the `calls.activeCall` status key (read on
+        // mount, subscribed for changes), and the host gates status
+        // reads on `status.read` — without it the snapshot is empty,
+        // the call id is "", and every effect early-returns (no
+        // timer, no caller name, no call-ended handling). So the
+        // incall kind spawns with cli.exec,status.read; the other
+        // dialogs stay cli.exec only. The overlay answers before
+        // launching; End runs `sevyn comms hangup`.
+        kind = "incall";
+        app_id = "sevyn-incall";
+        name = "In Call";
+        permissions = "cli.exec,status.read";
     } else {
         return usage();
     }
@@ -2922,7 +2947,7 @@ static int cmd_dialog(int argc, char **argv)
               "--width", "400", "--height", "560",
               "--app", app_id,
               "--name", name,
-              "--permissions", "cli.exec",
+              "--permissions", permissions,
               (char *)NULL);
         _exit(127);
     }
@@ -5267,6 +5292,7 @@ static int tailscale_parse_peer(const char *line, char *ip, size_t ip_cap,
                                 char *host, size_t host_cap);
 static int statusd_set_relay(const char *value);
 static int statusd_set_screen(const char *value);
+static int statusd_set_key(const char *key, const char *value);
 
 /* ------------------------------------------------------------------ */
 /* `sevyn ai relay ...` — the relay agent (AI relay Phase 2,          */
@@ -10374,6 +10400,27 @@ static int cmd_net_download(int argc, char **argv)
     char hex[65];
     ai_relay_hex(digest, digest_len, hex);
     printf("ok bytes=%llu sha256=%s path=%s\n", fsink.bytes, hex, a.out);
+    /* Store downloads: when a download lands in the Store's
+     * directory, tell the overlay via `store.downloadComplete` so
+     * it can post the "ready to play" banner. Only this directory
+     * — never any other download target. Best-effort: a failed SET
+     * must not fail a download that already succeeded. The value
+     * is the app id (the basename without the .sevyn suffix). */
+    const char *store_dir = "/data/store-downloads/";
+    size_t store_len = strlen(store_dir);
+    if (strncmp(a.out, store_dir, store_len) == 0) {
+        const char *base = a.out + store_len;
+        size_t blen = strlen(base);
+        if (blen > 6 && strcmp(base + blen - 6, ".sevyn") == 0 &&
+            strchr(base, '/') == NULL) {
+            char app_id[256];
+            if (blen - 6 < sizeof(app_id)) {
+                memcpy(app_id, base, blen - 6);
+                app_id[blen - 6] = '\0';
+                statusd_set_key("store.downloadComplete", app_id);
+            }
+        }
+    }
     return 0;
 }
 
@@ -11671,6 +11718,29 @@ static int statusd_set_volume(int value)
     return rc;
 }
 
+/* Generic `SET <key> <value>` (notifications): the same connect +
+ * send_line pattern as the relay/screen/volume SETs above, for keys
+ * whose value is a short single token. statusd values are 64 chars
+ * and its broadcast truncates at a 128-char line — never put JSON
+ * here; keys carry only short ids/counts/flags and the payload
+ * lives in a file. Best-effort: -1 when statusd cannot be reached
+ * or the line does not fit. */
+static int statusd_set_key(const char *key, const char *value)
+{
+    int fd = connect_sock("SEVYN_STATUS_SOCK", STATUS_SOCK);
+    if (fd < 0)
+        return -1;
+    char cmd[128];
+    if (snprintf(cmd, sizeof(cmd), "SET %s %s", key, value) >=
+        (int)sizeof(cmd)) {
+        close(fd);
+        return -1;
+    }
+    int rc = send_line(fd, cmd) == 0 ? 0 : -1;
+    close(fd);
+    return rc;
+}
+
 /* `sevyn volume set <n>` — Control Center (surface (i)): write the
  * statusd `volume` key (0..100). Prints `volume=<n>`. */
 static int cmd_volume(int argc, char **argv)
@@ -12415,6 +12485,253 @@ static int cmd_app_uninstall(int argc, char **argv)
     }
     close(fd);
     return print_reply(line);
+}
+
+/* ------------------------------------------------------------------ */
+/* `sevyn notify` — developer push notifications (notification      */
+/* system). A local caller posts a notification as an installed app:  */
+/*                                                                    */
+/*   sevyn notify --title <t> --body <b> --app <id>                  */
+/*       [--action open-app:<id>|open-url:<url>|open-room:<room>]    */
+/*       [--icon <path>]                                             */
+/*                                                                    */
+/* --app is REQUIRED: attribution must be explicit, a script cannot  */
+/* post anonymously. The app must exist in the registry AND its      */
+/* manifest (/var/lib/sevyn/apps/<id>/manifest.json) must declare    */
+/* "notifications" in its permissions array — otherwise the verb     */
+/* refuses with a clear error, no banner, exit non-zero. A manifest  */
+/* that cannot be read is a refusal, never an allow. On allow the    */
+/* post JSON goes to the inbox file                                  */
+/* /data/.sevyn/notifications-inbox/<postId>.json (postId            */
+/* `n_<epochMs>_<4 hex>`, title truncated to 48 chars, body to 120)  */
+/* and `notifications.post` is SET to the post id via statusd — the  */
+/* same inbox + key the overlay drains for Sevyn.notify posts. Only  */
+/* the short post id goes in the status value (statusd values are 64 */
+/* chars; never JSON). If the SET fails the inbox file is removed    */
+/* again: the overlay only drains on the key change, so a file with  */
+/* no key would be a post that can never arrive. Spoofing note: a    */
+/* local CLI caller names its own --app, so nothing here can prove   */
+/* the caller IS that app — the overlay re-validates the app id +    */
+/* manifest permission on intake, and a spoofed post from an app     */
+/* without the permission is dropped + logged there.                 */
+/* ------------------------------------------------------------------ */
+
+#define NOTIFY_INBOX_DIR "/data/.sevyn/notifications-inbox"
+
+/* Does the installed app's manifest declare the "notifications"
+ * permission? The manifest is a JSON object whose "permissions" is
+ * an array of strings (build-user-app.mjs validates the same shape
+ * at build time). This is deliberately a small string check, not a
+ * JSON parser (this file has none): it finds the "permissions" key,
+ * then looks for the exact quoted string "\"notifications\""
+ * inside the array that follows it. Returns 1 when the permission
+ * is present, 0 when the app/manifest is missing, unreadable, or
+ * the permission is absent. */
+static int manifest_has_notifications(const char *app_id)
+{
+    char path[512];
+    if (snprintf(path, sizeof(path), "%s/%s/manifest.json", APPS_DIR,
+                 app_id) >= (int)sizeof(path))
+        return 0;
+    char *text = read_file_cap(path, 8192);
+    if (!text)
+        return 0;
+    int ok = 0;
+    const char *perms = strstr(text, "\"permissions\"");
+    if (perms) {
+        const char *open = strchr(perms, '[');
+        const char *close = open ? strchr(open, ']') : NULL;
+        if (open && close) {
+            const char *hit = strstr(open, "\"notifications\"");
+            ok = hit != NULL && hit < close;
+        }
+    }
+    free(text);
+    return ok;
+}
+
+/* Truncate a UTF-8 string to at most max bytes without splitting a
+ * multi-byte sequence (same rule as the host's truncateUtf8):
+ * when the byte at the cut is a continuation byte, the character
+ * starting before the cut runs past it, so back off to that
+ * character's lead byte and drop it. dst holds cap bytes incl. NUL. */
+static void notify_truncate_utf8(const char *src, char *dst, size_t cap,
+                                 size_t max)
+{
+    size_t n = strlen(src);
+    if (n > max)
+        n = max;
+    if (n >= cap)
+        n = cap - 1;
+    while (n > 0 && ((unsigned char)src[n] & 0xC0) == 0x80)
+        n--;
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+/* Build a post id `n_<epochMs>_<4 lowercase hex>` and return the
+ * epoch ms for the post's "ts" field. The hex tag mixes the low
+ * bits of the timestamp with the pid and a per-process counter so
+ * two posts in the same millisecond still differ. */
+static long long notify_post_id(char *out, size_t cap)
+{
+    struct timespec ts;
+    long long ms = 0;
+    if (clock_gettime(CLOCK_REALTIME, &ts) == 0)
+        ms = (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+    static unsigned counter = 0;
+    unsigned tag = (unsigned)((ms & 0xffff) ^ ((unsigned)getpid() << 4) ^
+                              counter++);
+    snprintf(out, cap, "n_%lld_%04x", ms, tag & 0xffff);
+    return ms;
+}
+
+static int cmd_notify(int argc, char **argv)
+{
+    const char *title = NULL;
+    const char *body = NULL;
+    const char *app = NULL;
+    const char *icon = NULL;
+    char action_type[4][16];
+    char action_target[4][1024];
+    int n_actions = 0;
+    for (int i = 2; i < argc; i++) {
+        if (strcmp(argv[i], "--title") == 0 && i + 1 < argc) {
+            title = argv[++i];
+        } else if (strcmp(argv[i], "--body") == 0 && i + 1 < argc) {
+            body = argv[++i];
+        } else if (strcmp(argv[i], "--app") == 0 && i + 1 < argc) {
+            app = argv[++i];
+        } else if (strcmp(argv[i], "--icon") == 0 && i + 1 < argc) {
+            icon = argv[++i];
+        } else if (strcmp(argv[i], "--action") == 0 && i + 1 < argc) {
+            const char *a = argv[++i];
+            const char *colon = strchr(a, ':');
+            if (!colon || colon == a || !colon[1])
+                return usage();
+            size_t tlen = (size_t)(colon - a);
+            if (tlen >= sizeof(action_type[0]))
+                return usage();
+            if (!((tlen == 8 && strncmp(a, "open-app", 8) == 0) ||
+                  (tlen == 8 && strncmp(a, "open-url", 8) == 0) ||
+                  (tlen == 9 && strncmp(a, "open-room", 9) == 0)))
+                return usage();
+            if (n_actions >= 4) {
+                fprintf(stderr, "error: notify: at most 4 --action flags\n");
+                return 1;
+            }
+            memcpy(action_type[n_actions], a, tlen);
+            action_type[n_actions][tlen] = '\0';
+            if (snprintf(action_target[n_actions],
+                         sizeof(action_target[0]), "%s",
+                         colon + 1) >= (int)sizeof(action_target[0])) {
+                fprintf(stderr, "error: notify: action target too long\n");
+                return 1;
+            }
+            n_actions++;
+        } else {
+            return usage();
+        }
+    }
+    if (!title || !*title || !body || !*body || !app || !*app)
+        return usage();
+    /* --app must be a registry directory name: anything else could
+     * walk out of APPS_DIR (the same validation as `app run` /
+     * `app close`). */
+    for (const char *p = app; *p; p++) {
+        if (!(isalnum((unsigned char)*p) || *p == '-' || *p == '_'))
+            return usage();
+    }
+    char app_dir[512];
+    struct stat st;
+    if (snprintf(app_dir, sizeof(app_dir), "%s/%s", APPS_DIR, app) >=
+        (int)sizeof(app_dir))
+        return usage();
+    if (stat(app_dir, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        fprintf(stderr, "error: notify: app '%s' is not installed\n", app);
+        return 1;
+    }
+    if (!manifest_has_notifications(app)) {
+        fprintf(stderr,
+                "error: notify: app '%s' does not declare the "
+                "\"notifications\" permission in its manifest "
+                "(%s/%s/manifest.json) — no notification posted\n",
+                app, APPS_DIR, app);
+        return 1;
+    }
+    char title_t[49];
+    char body_t[121];
+    notify_truncate_utf8(title, title_t, sizeof(title_t), 48);
+    notify_truncate_utf8(body, body_t, sizeof(body_t), 120);
+    char post_id[64];
+    long long epoch_ms = notify_post_id(post_id, sizeof(post_id));
+    if (ai_mkdir_p(NOTIFY_INBOX_DIR) != 0) {
+        fprintf(stderr, "error: notify: cannot create %s: %s\n",
+                NOTIFY_INBOX_DIR, strerror(errno));
+        return 1;
+    }
+    char path[512];
+    if (snprintf(path, sizeof(path), "%s/%s.json", NOTIFY_INBOX_DIR,
+                 post_id) >= (int)sizeof(path)) {
+        fprintf(stderr, "error: notify: inbox path too long\n");
+        return 1;
+    }
+    FILE *f = fopen(path, "w");
+    if (!f) {
+        fprintf(stderr, "error: notify: cannot write %s: %s\n", path,
+                strerror(errno));
+        return 1;
+    }
+    fputs("{\"v\":1,\"id\":\"", f);
+    fprint_json_escaped(f, post_id);
+    fputs("\",\"appId\":\"", f);
+    fprint_json_escaped(f, app);
+    fputs("\",\"title\":\"", f);
+    fprint_json_escaped(f, title_t);
+    fputs("\",\"body\":\"", f);
+    fprint_json_escaped(f, body_t);
+    fprintf(f, "\",\"ts\":%lld", epoch_ms);
+    if (icon && *icon) {
+        fputs(",\"icon\":\"", f);
+        fprint_json_escaped(f, icon);
+        fputc('"', f);
+    }
+    if (n_actions > 0) {
+        fputs(",\"actions\":[", f);
+        for (int i = 0; i < n_actions; i++) {
+            const char *key =
+                strcmp(action_type[i], "open-app") == 0
+                    ? "appId"
+                    : (strcmp(action_type[i], "open-url") == 0 ? "url"
+                                                               : "roomId");
+            if (i)
+                fputc(',', f);
+            fputs("{\"type\":\"", f);
+            fprint_json_escaped(f, action_type[i]);
+            fputs("\",\"", f);
+            fprint_json_escaped(f, key);
+            fputs("\":\"", f);
+            fprint_json_escaped(f, action_target[i]);
+            fputs("\"}", f);
+        }
+        fputc(']', f);
+    }
+    fputs("}\n", f);
+    if (fclose(f) != 0) {
+        unlink(path);
+        fprintf(stderr, "error: notify: cannot finish %s: %s\n", path,
+                strerror(errno));
+        return 1;
+    }
+    if (statusd_set_key("notifications.post", post_id) != 0) {
+        unlink(path);
+        fprintf(stderr,
+                "error: notify: statusd unreachable — no notification "
+                "posted\n");
+        return 1;
+    }
+    printf("ok id=%s app=%s\n", post_id, app);
+    return 0;
 }
 
 /* `sevyn app verify <bundle>`: fork/exec the loader (`sevyn-loader
@@ -15699,6 +16016,8 @@ static int dispatch(int argc, char **argv)
         return cmd_music(argc, argv);
     if (strcmp(argv[1], "net") == 0)
         return cmd_net(argc, argv);
+    if (strcmp(argv[1], "notify") == 0)
+        return cmd_notify(argc, argv);
     if (strcmp(argv[1], "tailscale") == 0)
         return cmd_tailscale(argc, argv);
     if (strcmp(argv[1], "time") == 0)

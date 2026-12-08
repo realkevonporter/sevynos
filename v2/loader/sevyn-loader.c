@@ -315,9 +315,13 @@ static int write_file_atomic(const char *path, const char *data, size_t len)
  * Browser: "browser" — embed web pages via the WebView component
  * (v2/rn/renderer/webview.js); the component gates on
  * Sevyn.hasPermission("browser") the same way, and also needs
- * cli.exec (it drives `sevyn browser ...` through Sevyn.exec). */
+ * cli.exec (it drives `sevyn browser ...` through Sevyn.exec).
+ * Notifications: "notifications" — post via Sevyn.notify / `sevyn
+ * notify`; the host gates notify on it, and the overlay only
+ * delivers posts from apps whose manifest declares it. */
 static const char *kKnownPermissions[] = { "status.read", "cli.exec",
-                                           "camera", "browser", NULL };
+                                           "camera", "browser",
+                                           "notifications", NULL };
 
 static int permission_known(const char *p)
 {

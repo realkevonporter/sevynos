@@ -1,5 +1,5 @@
-// SevynOS v2 — About / Force Quit dialog entry point (evaluated by
-// Hermes in the dialog client, `sevyn dialog about|force-quit`).
+// SevynOS v2 — About / Force Quit / In-call dialog entry point (evaluated by
+// Hermes in the dialog client, `sevyn dialog about|force-quit|incall`).
 //
 // The dialogs live in their own host process as a real toplevel
 // window — NOT in the shell: the shell's surface is a layer-shell
@@ -11,8 +11,9 @@
 //
 // The kind is the host's app id: `sevyn dialog about` spawns --app
 // sevyn-about, `sevyn dialog force-quit` spawns --app
-// sevyn-force-quit. An unknown id renders About (read-only) rather
-// than a blank window.
+// sevyn-force-quit, `sevyn dialog incall` spawns --app sevyn-incall
+// (notifications: the centred in-call card). An unknown id renders
+// About (read-only) rather than a blank window.
 //
 // The host sets Sevyn.width/height from the real surface size (the
 // dialog window: 400x560), falling back to 1024x768.
@@ -30,6 +31,7 @@ import { View } from "./host";
 import { tokens } from "../../rn/renderer/tokens";
 import { AboutDialog } from "./AboutDialog";
 import { ForceQuitDialog } from "./ForceQuitDialog";
+import { InCallDialog } from "./InCallDialog";
 import { readAboutInfo } from "./about";
 import { normalizeThemeMode, type ThemeMode } from "./theme";
 import { normalizeAccent } from "./icons";
@@ -55,7 +57,12 @@ function readAccent(): string {
 const startMode = readMode();
 
 function Dialog(): React.ReactElement {
-  const kind = Sevyn.appId === "sevyn-force-quit" ? "force-quit" : "about";
+  const kind =
+    Sevyn.appId === "sevyn-force-quit"
+      ? "force-quit"
+      : Sevyn.appId === "sevyn-incall"
+        ? "incall"
+        : "about";
   // Read once at mount, unconditionally: the hooks below must run
   // in the same order on every render. The About info is only read
   // for the About kind (eight CLI forks); the Force Quit kind never
@@ -91,6 +98,8 @@ function Dialog(): React.ReactElement {
           }}
           onClose={() => Sevyn.closeApp()}
         />
+      ) : kind === "incall" ? (
+        <InCallDialog mode={mode} accent={accent} onClose={() => Sevyn.closeApp()} />
       ) : about ? (
         <AboutDialog
           mode={mode}

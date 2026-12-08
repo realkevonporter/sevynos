@@ -153,7 +153,21 @@ struct value {
  * overlay reads it to know when to render, and the shell reads it
  * to hide the AI button while the sidebar is open. Both writers
  * talk to statusd directly over the socket (the host's
- * Sevyn.setStatus); the daemon itself never touches this key. */
+ * Sevyn.setStatus); the daemon itself never touches this key.
+ * `notifications.*` is the notification system (overlay-owned store):
+ * `unread` is the total unread count the shell reads for the dock
+ * badge + bell dot; `center` is "open"/"closed" for the Notification
+ * Center; `focus` is "on"/"off" for Focus mode; `post` carries a
+ * developer-post id (the payload lives in the inbox file, never in
+ * the value — values are 64 chars); `newestUnread` is the room id
+ * of the newest unread message; `banner`/`bannerEngaged` are the
+ * banner-visible / banner-engaged flags the shell's focus-restore
+ * reads. `messages.openRoom` is the room the overlay asks Messages
+ * to open; `shell.focusedApp` is the focused app id the shell
+ * publishes (the overlay suppresses message banners while Messages
+ * is focused); `store.downloadComplete` is the app id of a finished
+ * Store download; `calls.activeCall` is the active call id for the
+ * in-call dialog. */
 static struct value values[] = {
     { "battery", "unknown" },
     { "wifi", "unknown" },
@@ -162,6 +176,17 @@ static struct value values[] = {
     { "ai.relay", "off" },
     { "ai.screen", "off" },
     { "ai.overlay", "closed" },
+    { "notifications.unread", "0" },
+    { "notifications.center", "closed" },
+    { "notifications.focus", "off" },
+    { "notifications.post", "" },
+    { "notifications.newestUnread", "" },
+    { "notifications.banner", "0" },
+    { "notifications.bannerEngaged", "0" },
+    { "messages.openRoom", "" },
+    { "shell.focusedApp", "" },
+    { "store.downloadComplete", "" },
+    { "calls.activeCall", "" },
 };
 #define NVALUES (sizeof(values) / sizeof(values[0]))
 
