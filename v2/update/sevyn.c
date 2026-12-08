@@ -2756,7 +2756,10 @@ static int cmd_lock(int argc, char **argv)
  * dialog bundle branches on Sevyn.appId. The bundle is a shell bundle,
  * staged with shell.hbc; the host gets cli.exec (About reads the
  * machine through the CLI; Force Quit runs `sevyn app close`; the
- * in-call dialog runs `sevyn comms hangup` and reads the call's room).
+ * in-call dialog runs `sevyn comms hangup` and reads the call's
+ * room) — plus status.read for the incall kind, which reads the
+ * call id from the `calls.activeCall` status key (the host returns
+ * an empty status snapshot without it).
  * The host runs DETACHED, as in cmd_tokrah: a dialog outlives the
  * exec bridge's 10 s synchronous window, so the CLI forks and the
  * parent returns at once. Single-instance per kind, by pidfile: a
@@ -2800,6 +2803,7 @@ static int cmd_dialog(int argc, char **argv)
     const char *kind;
     const char *app_id;
     const char *name;
+    const char *permissions = "cli.exec";
     if (strcmp(argv[2], "about") == 0) {
         kind = "about";
         app_id = "sevyn-about";
@@ -2809,16 +2813,19 @@ static int cmd_dialog(int argc, char **argv)
         app_id = "sevyn-force-quit";
         name = "Force Quit";
     } else if (strcmp(argv[2], "incall") == 0) {
-        // Notifications: the centred in-call card. Same permissions
-        // as the other dialogs (cli.exec only) — the dialog reads
-        // the call via `sevyn comms calls`/`rooms`, answers nothing
-        // itself (the overlay answers before launching), and ends
-        // with `sevyn comms hangup`. The call id travels in the
-        // `calls.activeCall` status key, which the overlay SETs
-        // before launching.
+        // Notifications: the centred in-call card. The dialog reads
+        // the call id from the `calls.activeCall` status key (read on
+        // mount, subscribed for changes), and the host gates status
+        // reads on `status.read` — without it the snapshot is empty,
+        // the call id is "", and every effect early-returns (no
+        // timer, no caller name, no call-ended handling). So the
+        // incall kind spawns with cli.exec,status.read; the other
+        // dialogs stay cli.exec only. The overlay answers before
+        // launching; End runs `sevyn comms hangup`.
         kind = "incall";
         app_id = "sevyn-incall";
         name = "In Call";
+        permissions = "cli.exec,status.read";
     } else {
         return usage();
     }
@@ -2854,7 +2861,7 @@ static int cmd_dialog(int argc, char **argv)
               "--width", "400", "--height", "560",
               "--app", app_id,
               "--name", name,
-              "--permissions", "cli.exec",
+              "--permissions", permissions,
               (char *)NULL);
         _exit(127);
     }

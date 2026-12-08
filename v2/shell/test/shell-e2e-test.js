@@ -381,7 +381,7 @@ const dialogBundleSrc = fs.readFileSync(
   path.join(__dirname, "..", "dist", "dialog.js"),
   "utf8",
 );
-const makeDialogContext = (appId) => {
+const makeDialogContext = (appId, permissions) => {
   const sandbox = {
     module: { exports: {} },
     console,
@@ -400,6 +400,18 @@ const makeDialogContext = (appId) => {
   dialogSevyn.width = 400;
   dialogSevyn.height = 560;
   dialogSevyn._execHandler = Sevyn._execHandler;
+  // Model the real host's status gate (sevyn-rn-host.cc): without
+  // status.read, getStatus() returns {} and no status subscriber
+  // ever runs, so the dialog sees an empty snapshot. The spawn
+  // permissions below must match the `sevyn dialog` spawn in
+  // sevyn.c — the incall checks fail if the dialog is ever spawned
+  // without the permission it needs. That is exactly the bug the
+  // sevyn.c fix closes (the mock used to return the snapshot
+  // unconditionally, so the e2e was green while the device was not).
+  const dialogPermissions = permissions || ["cli.exec"];
+  const realGetStatus = dialogSevyn.getStatus.bind(dialogSevyn);
+  dialogSevyn.getStatus = () =>
+    dialogPermissions.includes("status.read") ? realGetStatus() : {};
   return { sevyn: dialogSevyn, sandbox };
 };
 const aboutDialog = makeDialogContext("sevyn-about");
@@ -416,7 +428,14 @@ const forceQuitSevyn = forceQuitDialog.sevyn;
 // its dialog, so the End-call check mounts a fresh one.
 const INCALL_CALL_ID = "call-incall-1";
 const makeInCallContext = () => {
-  const { sevyn, sandbox } = makeDialogContext("sevyn-incall");
+  // The spawn permissions must match `sevyn dialog incall` in
+  // sevyn.c (cli.exec,status.read): the dialog reads the call id
+  // from the calls.activeCall status key, and the host returns an
+  // empty snapshot without status.read.
+  const { sevyn, sandbox } = makeDialogContext("sevyn-incall", [
+    "cli.exec",
+    "status.read",
+  ]);
   sevyn._status["calls.activeCall"] = INCALL_CALL_ID;
   sevyn._commsHandler = null;
   sevyn.subscribeComms = (fn) => {
