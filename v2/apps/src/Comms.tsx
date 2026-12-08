@@ -101,6 +101,11 @@ type Status = {
   rooms: number;
   calls: Call[];
   bridge: string;
+  // Chromium bridge warm state ("ready" | "starting" | "failed"):
+  // the daemon reports it so the app can say "media engine not
+  // ready" instead of failing per tap. "ready" when there is no
+  // bridge to warm (NullBridge).
+  bridgeState: string;
 };
 
 const SEVYNID_HOMESERVER = "https://matrix.sevynid.com";
@@ -123,6 +128,31 @@ async function cliJsonAsync<T>(cmd: string): Promise<T | null> {
   } catch {
     return null;
   }
+}
+
+// Like cliJsonAsync, but returns the daemon's error text as well.
+// The CLI prints the daemon's {"ok":false,"error":...} JSON verbatim
+// on stdout and exits 1, so the reason survives — cliJsonAsync
+// throws it away and the UI can only ever say "Could not start
+// the call." A call site that needs the real reason ("media engine
+// still starting", "LiveKit join failed: ...") uses this instead —
+// re-running the verb to fetch the error would dial twice.
+async function cliJsonResult<T>(
+  cmd: string,
+): Promise<{ data: T | null; error: string | null }> {
+  const { code, out } = await runCliAsync(cmd);
+  let parsed: unknown = null;
+  try {
+    parsed = JSON.parse(out);
+  } catch {
+    /* not JSON (daemon unreachable, empty output) */
+  }
+  if (parsed && typeof parsed === "object") {
+    const p = parsed as { ok?: unknown; error?: unknown };
+    if (p.ok === true) return { data: parsed as T, error: null };
+    if (typeof p.error === "string" && p.error) return { data: null, error: p.error };
+  }
+  return { data: null, error: code === 0 ? null : "Command failed." };
 }
 
 function readStatus(): Status | null {
@@ -2099,7 +2129,7 @@ export function Comms(): React.ReactElement {
   // the kind always comes from the pressed button. The verb is
   // always `call`: the redesign removed the Legacy/MatrixRTC
   // toggle, so there is no per-call transport choice in the UI;
-  // the daemon owns routing.
+  // the daemon owns routing (MatrixRTC first, legacy fallback).
   async function startCallWith(targetValue: string, video: boolean): Promise<void> {
     const to = targetValue.trim();
     if (!to) {
@@ -2108,9 +2138,31 @@ export function Comms(): React.ReactElement {
     }
     setError("");
     const flag = video ? "--video" : "--audio";
-    const data = await cliJsonAsync<Call>("sevyn comms call " + q(to) + " " + flag);
+    const cmd = "sevyn comms call " + q(to) + " " + flag;
+    let data: Call | null;
+    let error: string | null;
+    try {
+      ({ data, error } = await cliJsonResult<Call>(cmd));
+      // A verb that lands while the Chromium bridge is still warming
+      // fails fast with "media engine still starting" — the boot
+      // warmup keeps running in the background, so retry once after
+      // a short wait instead of showing a dead button. (The timer
+      // is a plain setTimeout, not an effect — it fires in the app
+      // runtime like the camera-preview renew timers above.)
+      if (!data && error === "media engine still starting") {
+        await new Promise((r) => setTimeout(r, 3000));
+        ({ data, error } = await cliJsonResult<Call>(cmd));
+      }
+    } catch (e) {
+      // execAsync rejected (the host refused the exec) — without
+      // this the tap does literally nothing and the button looks
+      // dead. Show the refusal instead of swallowing it.
+      const msg = (e as { message?: unknown } | null)?.message;
+      setError(typeof msg === "string" && msg ? msg : "Could not start the call.");
+      return;
+    }
     if (!data || !data.callId) {
-      setError("Could not start the call.");
+      setError(error || "Could not start the call.");
       return;
     }
     Sevyn.log("COMMS call=" + data.callId + " state=" + data.state);

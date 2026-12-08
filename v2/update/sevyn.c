@@ -356,8 +356,10 @@ static void print_usage(FILE *f)
             "  sevyn comms send <room> <text...>\n"
             "                              send a message\n"
             "  sevyn comms dm <userId>     open (or create) a DM room\n"
-            "  sevyn comms call <room|user> [--video|--audio]\n"
-            "                              start a 1:1 call\n"
+            "  sevyn comms call <room|user> [--video|--audio] [--legacy]\n"
+            "                              start a 1:1 call (MatrixRTC first,\n"
+            "                              legacy invite on RTC failure;\n"
+            "                              --legacy skips MatrixRTC)\n"
             "  sevyn comms answer <callId> answer an incoming call\n"
             "  sevyn comms hangup <callId> end a call\n"
             "  sevyn comms rtccall <room|user> [--video|--audio]\n"
@@ -6502,16 +6504,25 @@ static int cmd_comms(int argc, char **argv)
         }
         return comms_roundtrip(cmd);
     }
-    if (strcmp(verb, "call") == 0 && (argc == 4 || argc == 5)) {
+    if (strcmp(verb, "call") == 0 && (argc >= 4 && argc <= 6)) {
+        /* RTC-first is the daemon default since 2026-12-08 (CALL
+         * tries MatrixRTC, then the legacy invite). --legacy rides
+         * last and skips RTC for a legacy-only peer:
+         * `call <target> --video|--audio [--legacy]`. */
         char cmd[512];
-        if (argc == 5 && strcmp(argv[4], "--video") == 0)
-            snprintf(cmd, sizeof(cmd), "CALL %s --video", argv[3]);
-        else if (argc == 5 && strcmp(argv[4], "--audio") == 0)
-            snprintf(cmd, sizeof(cmd), "CALL %s --audio", argv[3]);
-        else if (argc == 4)
-            snprintf(cmd, sizeof(cmd), "CALL %s --video", argv[3]);
-        else
-            return usage();
+        const char *flag = "--video";
+        int legacy = 0;
+        if (argc >= 5) {
+            if (strcmp(argv[4], "--video") == 0) flag = "--video";
+            else if (strcmp(argv[4], "--audio") == 0) flag = "--audio";
+            else return usage();
+        }
+        if (argc == 6) {
+            if (strcmp(argv[5], "--legacy") == 0) legacy = 1;
+            else return usage();
+        }
+        snprintf(cmd, sizeof(cmd), "CALL %s %s%s", argv[3], flag,
+                 legacy ? " --legacy" : "");
         return comms_roundtrip(cmd);
     }
     if (strcmp(verb, "answer") == 0 && (argc == 3 || argc == 4)) {

@@ -24,10 +24,14 @@
 // /run/sevyn-comms.sock). One line in, one line out:
 //   STATUS | LOGIN <user> <password> [homeserver] | LOGOUT | ROOMS |
 //   MESSAGES <roomId> [limit] | SEND <roomId> <text...> | DM <userId> |
-//   CALL <roomId|userId> [--video|--audio] | ANSWER <callId> |
+//   CALL <roomId|userId> [--video|--audio] [--legacy] | ANSWER <callId> |
 //   HANGUP <callId> | CALLS | RTCCALL <roomId|userId> [--video|--audio] |
 //   RTCJOIN <callId> | RTCLEAVE <callId> | RCS STATUS | SHUTDOWN |
 //   MEDIA [chromium|native] | SEVYNID BEGIN | SEVYNID EXCHANGE <code> <state> | SEVYNID REFRESH
+// CALL routes RTC-first (2026-12-08): it tries the MatrixRTC path,
+// which reaches Element X peers (no legacy VoIP stack), and falls
+// back to the legacy m.call.invite when RTC setup fails. --legacy
+// skips RTC (Terminal escape hatch for a legacy-only peer).
 // Replies: one bare JSON line, `{ok:true, ...}` or `{ok:false, error}`
 // (the CLI prints it verbatim and exits 1 on ok:false).
 // Push (P4 Messages): SUBSCRIBE is the one exception to one-line-in,
@@ -631,6 +635,25 @@ function roomInfo(room) {
 // ---------------------------------------------------------------------------
 const calls = new Map(); // callId -> call
 let bridge = null;
+// Whether the last Chromium bridge warmup failed — the STATUS
+// bridgeState read below. The boot pre-warm sets it; a later
+// verb's successful start is visible via bridge.started, so a
+// stale "failed" never survives a warm bridge.
+let bridgeWarmFailed = false;
+
+// Bridge warm state for STATUS ("ready" | "starting" | "failed"):
+// the app can say "media engine not ready" instead of failing
+// per tap. A NullBridge has no warmup, so it is always "ready";
+// a Chromium bridge is "ready" once started, "starting" while a
+// warm is in flight, and "failed" only when the last warm attempt
+// died and no start is running.
+function bridgeWarmState() {
+  if (BRIDGE_MODE !== "chromium") return "ready";
+  if (bridge && bridge.started) return "ready";
+  if (bridge && bridge.starting) return "starting";
+  if (bridgeWarmFailed) return "failed";
+  return "starting";
+}
 
 function getBridge() {
   if (bridge) return bridge;
@@ -1716,6 +1739,10 @@ async function handleLine(line) {
           // at a glance whether the app is listening or polling.
           subscribers: subscribers.size,
           bridge: BRIDGE_MODE,
+          // Bridge warm state ("ready" | "starting" | "failed"):
+          // the app can say "media engine not ready" instead of
+          // failing per tap. NullBridge has no warmup ("ready").
+          bridgeState: bridgeWarmState(),
           media: MEDIA_MODE,
         };
       }
@@ -1866,8 +1893,29 @@ async function handleLine(line) {
         if (!client) throw new Error("not logged in");
         let target = parts[1];
         const video = parts.includes("--video");
-        if (!target) throw new Error("usage: CALL <roomId|userId> [--video|--audio]");
+        // --legacy skips MatrixRTC (Terminal escape hatch for a
+        // legacy-only peer); the UI never passes it.
+        const legacy = parts.includes("--legacy");
+        if (!target)
+          throw new Error("usage: CALL <roomId|userId> [--video|--audio] [--legacy]");
         const roomId = await resolveCallRoom(target);
+        // RTC-first with legacy fallback (2026-12-08): MatrixRTC
+        // reaches Element X peers, which have no legacy VoIP stack
+        // — a legacy-only CALL rings into nothing for them. Try
+        // the RTC path first; startRtcCall is fail-closed (no call
+        // object, no membership left behind on throw), so falling
+        // back to the legacy invite on setup failure is safe. A
+        // legacy-only peer is NOT detected — the fallback fires on
+        // RTC *setup* failure only; an RTC call to a peer that
+        // never joins still rings 180 s and times out.
+        if (!legacy) {
+          try {
+            const call = await startRtcCall(roomId, video);
+            return { ok: true, ...callView(call) };
+          } catch (e) {
+            log({ kind: "rtc-fallback", roomId, error: String(e?.message || e) });
+          }
+        }
         const call = await startCall(roomId, video);
         return { ok: true, ...callView(call) };
       }
@@ -2070,10 +2118,14 @@ async function main() {
       // budget: DevTools 60 s + page 120 s + CDP overhead.
       void getBridge()
         .ensureStarted(300000)
-        .then(() => log({ kind: "bridge-warm" }))
-        .catch((e) =>
-          log({ kind: "bridge-warm-failed", error: String(e?.message || e) }),
-        );
+        .then(() => {
+          bridgeWarmFailed = false;
+          log({ kind: "bridge-warm" });
+        })
+        .catch((e) => {
+          bridgeWarmFailed = true;
+          log({ kind: "bridge-warm-failed", error: String(e?.message || e) });
+        });
     }
     const acc = await loadAccount();
     if (acc) {
