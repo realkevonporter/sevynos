@@ -1695,8 +1695,10 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
   // given absolute paths. Returns false when there is no compositor
   // drag to start (headless mode, or no data device) — the caller
   // then just ends its local drag session with no move. The paths
-  // themselves are never logged.
-  hostFn("startFileDrag", 1,
+  // themselves are never logged. The optional second argument is
+  // the drag's display name, painted on the drag-icon surface
+  // (PR 7).
+  hostFn("startFileDrag", 2,
          [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
                 size_t count) {
            if (count < 1 || !args[0].isObject())
@@ -1708,8 +1710,11 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
              if (v.isString())
                paths.push_back(jsString(rt, v));
            }
+           std::string label;
+           if (count >= 2 && args[1].isString())
+             label = jsString(rt, args[1]);
            if (wayland_)
-             return jsi::Value(wayland_->startFileDrag(paths));
+             return jsi::Value(wayland_->startFileDrag(paths, label));
            return jsi::Value(false);
          });
   // Text drag (gap unit 16): start a Wayland DnD drag carrying the

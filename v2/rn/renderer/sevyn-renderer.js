@@ -2979,11 +2979,13 @@ function handleDragDrop(ev) {
 // drag carrying the given absolute paths. The host returns false
 // when there is no compositor drag to start (headless runs, or no
 // data device); the caller then just ends its local drag session
-// with no move.
-function startFileDrag(paths) {
+// with no move. The optional label is the drag's display name
+// ("photo.png" / "3 items") — the host paints it on the drag-icon
+// surface, so the icon follows the cursor across windows.
+function startFileDrag(paths, label) {
   if (typeof Sevyn.startFileDrag === "function") {
     try {
-      return Sevyn.startFileDrag(paths) === true;
+      return Sevyn.startFileDrag(paths, label) === true;
     } catch (e) {
       Sevyn.log("startFileDrag failed: " + (e && e.message ? e.message : String(e)));
     }

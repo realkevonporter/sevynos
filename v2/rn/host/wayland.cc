@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <poll.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #include <cstring>
 
@@ -506,6 +507,10 @@ void Wayland::unsetFullscreen() {
 }
 
 Wayland::~Wayland() {
+  // The drag icon dies with the client, while the display is
+  // still connected — its surface hangs off the compositor, not
+  // off the main surface.
+  destroyDragIcon();
   // Genesis first: its wl_egl_window hangs off the surface, so the
   // EGL surface must die before wl_surface_destroy below.
   genesis_.reset();
@@ -1566,7 +1571,8 @@ bool Wayland::setClipboardText(const std::string& text) {
   return active_;
 }
 
-bool Wayland::startFileDrag(const std::vector<std::string>& paths) {
+bool Wayland::startFileDrag(const std::vector<std::string>& paths,
+                            const std::string& label) {
   if (!dataDevice_ || !surface_ || paths.empty())
     return false; // No manager (or headless): no compositor drag.
   // Drop a previous drag source first (a drag that never finished):
@@ -1577,6 +1583,7 @@ bool Wayland::startFileDrag(const std::vector<std::string>& paths) {
     wl_data_source_destroy(dragSource_);
     dragSource_ = nullptr;
   }
+  destroyDragIcon();
   static const wl_data_source_listener kDragSourceListener = {
       &Wayland::onDataSourceTarget, &Wayland::onDataSourceSend,
       &Wayland::onDataSourceCancelled,
@@ -1593,12 +1600,156 @@ bool Wayland::startFileDrag(const std::vector<std::string>& paths) {
   // lastInputSerial_ is the button-press serial (set in
   // onPointerButton): the compositor requires the serial of the
   // press that started the drag, so a stale or zero serial makes
-  // the drag fail silently. No icon in v1 — the drag is shown by
-  // the target's hover highlight and the source's drag chip.
-  wl_data_device_start_drag(dataDevice_, dragSource_, surface_, nullptr,
+  // the drag fail silently. The icon is the chip surface the host
+  // paints (PR 7): Genesis draws it at the drag position, so the
+  // drag stays visible across windows — without it the user sees
+  // only the cursor. A null icon (no compositor SHM, or the paint
+  // failed) still starts the drag, icon-less.
+  wl_surface* icon = createDragIcon(label);
+  wl_data_device_start_drag(dataDevice_, dragSource_, surface_, icon,
                             lastInputSerial_);
-  logLine("WAYLAND file drag started (%zu files)", paths.size());
+  logLine("WAYLAND file drag started (%zu files) icon=%s", paths.size(),
+          icon ? "yes" : "no");
   return true;
+}
+
+// Drag icon (PR 7): paint the chip (file-drag.h) into an SHM
+// buffer, blit the label over it with the main painter's glyphs,
+// and hand the surface to the drag. Any failure returns null —
+// the drag still starts, icon-less — and logs the reason, so a
+// missing icon is diagnosable instead of silent. The buffer's
+// pixels stay mapped until destroyDragIcon: the compositor reads
+// the SHM while the drag is active.
+wl_surface* Wayland::createDragIcon(const std::string& label) {
+  if (!compositor_ || !shm_)
+    return nullptr;
+  const std::string text = truncateDragLabel(label);
+  Painter* painter = painters_[0] ? painters_[0].get() : nullptr;
+  const bool haveFont = painter && painter->fontReady();
+  int textWidth = 0;
+  if (haveFont && !text.empty())
+    textWidth = static_cast<int>(
+        std::ceil(painter->measureTextWidth(text, kDragIconFontSize, false)));
+  const DragIconGeometry geom = dragIconGeometry(textWidth);
+  const int stride = geom.bufferWidth * 4;
+  const size_t size = static_cast<size_t>(stride) * geom.bufferHeight;
+  const int fd = memfd_create("sevyn-drag-icon", MFD_CLOEXEC);
+  if (fd < 0) {
+    logLine("WAYLAND drag icon memfd failed (%s)", strerror(errno));
+    return nullptr;
+  }
+  if (ftruncate(fd, static_cast<off_t>(size)) != 0) {
+    logLine("WAYLAND drag icon ftruncate failed (%s)", strerror(errno));
+    close(fd);
+    return nullptr;
+  }
+  void* pixels = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  if (pixels == MAP_FAILED) {
+    logLine("WAYLAND drag icon mmap failed (%s)", strerror(errno));
+    close(fd);
+    return nullptr;
+  }
+  paintDragIconChip(static_cast<uint32_t*>(pixels), geom.bufferWidth,
+                    geom.bufferHeight, geom);
+  // The label, white over the chip (the Painter's drawText
+  // convention: the baseline sits one font size below the line's
+  // top). The glyph bitmap is the painter's scratch — used
+  // immediately, never held across the next glyph call.
+  if (haveFont && !text.empty()) {
+    float penX = static_cast<float>(geom.textX);
+    size_t i = 0;
+    uint32_t cp = 0;
+    while (true) {
+      const size_t n = nextDragLabelCodepoint(text, i, cp);
+      if (n == 0)
+        break;
+      i += n;
+      const Painter::GlyphBitmap* g =
+          painter->glyphBitmap(cp, kDragIconFontSize, false);
+      if (!g || g->width <= 0 || g->height <= 0) {
+        if (g)
+          penX += static_cast<float>(g->advance);
+        continue;
+      }
+      const int gx = static_cast<int>(std::floor(penX)) + g->bitmapLeft;
+      const int gy = geom.textBaseline - g->bitmapTop;
+      for (int row = 0; row < g->height; ++row) {
+        for (int col = 0; col < g->width; ++col) {
+          const uint8_t cov = g->bitmap[(size_t)row * g->width + col];
+          if (cov == 0)
+            continue;
+          const int x = gx + col;
+          const int y = gy + row;
+          if (x < 0 || y < 0 || x >= geom.bufferWidth ||
+              y >= geom.bufferHeight)
+            continue;
+          uint32_t* dst = static_cast<uint32_t*>(pixels) +
+                          (size_t)y * geom.bufferWidth + x;
+          *dst = detail::blendSrcOver(*dst, 255, 255, 255, cov);
+        }
+      }
+      penX += static_cast<float>(g->advance);
+    }
+  }
+  wl_shm_pool* pool = wl_shm_create_pool(shm_, fd, static_cast<int32_t>(size));
+  if (!pool) {
+    logLine("WAYLAND drag icon pool failed");
+    munmap(pixels, size);
+    close(fd);
+    return nullptr;
+  }
+  wl_buffer* buffer = wl_shm_pool_create_buffer(
+      pool, 0, geom.bufferWidth, geom.bufferHeight, stride,
+      WL_SHM_FORMAT_ARGB8888);
+  wl_shm_pool_destroy(pool);
+  if (!buffer) {
+    logLine("WAYLAND drag icon buffer failed");
+    munmap(pixels, size);
+    close(fd);
+    return nullptr;
+  }
+  wl_surface* surface = wl_compositor_create_surface(compositor_);
+  if (!surface) {
+    logLine("WAYLAND drag icon surface failed");
+    wl_buffer_destroy(buffer);
+    munmap(pixels, size);
+    close(fd);
+    return nullptr;
+  }
+  // The icon never takes input: the drag grab owns the pointer.
+  wl_region* region = wl_compositor_create_region(compositor_);
+  if (region) {
+    wl_surface_set_input_region(surface, region);
+    wl_region_destroy(region);
+  }
+  wl_surface_attach(surface, buffer, 0, 0);
+  wl_surface_commit(surface);
+  dragIconSurface_ = surface;
+  dragIconBuffer_ = buffer;
+  dragIconFd_ = fd;
+  dragIconPixels_ = pixels;
+  dragIconSize_ = size;
+  return surface;
+}
+
+void Wayland::destroyDragIcon() {
+  if (dragIconSurface_) {
+    wl_surface_destroy(dragIconSurface_);
+    dragIconSurface_ = nullptr;
+  }
+  if (dragIconBuffer_) {
+    wl_buffer_destroy(dragIconBuffer_);
+    dragIconBuffer_ = nullptr;
+  }
+  if (dragIconPixels_) {
+    munmap(dragIconPixels_, dragIconSize_);
+    dragIconPixels_ = nullptr;
+  }
+  if (dragIconFd_ >= 0) {
+    close(dragIconFd_);
+    dragIconFd_ = -1;
+  }
+  dragIconSize_ = 0;
 }
 
 bool Wayland::startTextDrag(const std::string& text) {
@@ -1689,6 +1840,7 @@ void Wayland::onDataSourceCancelled(void* data, wl_data_source* source) {
     // ended without a drop. Tell JS so it clears its drag state.
     wl_data_source_destroy(source);
     self->dragSource_ = nullptr;
+    self->destroyDragIcon();
     if (self->dragHandler_) {
       DragEvent ev;
       ev.type = "dragend";
@@ -1718,6 +1870,7 @@ void Wayland::onDataSourceDndFinished(void* data, wl_data_source* source) {
   // copy and never deletes the source selection).
   wl_data_source_destroy(source);
   self->dragSource_ = nullptr;
+  self->destroyDragIcon();
   if (self->dragHandler_) {
     DragEvent ev;
     ev.type = "dragend";

@@ -2114,6 +2114,188 @@ check("status push re-renders the tray", () => {
     },
   );
 
+  // Desktop icon file drag (PR 4, root cause 1A): dragging an icon
+  // off the desktop hands off to the compositor — the pointer
+  // leaves the shell surface (a leave event, the Genesis path),
+  // startFileDrag carries the paths + label, the chip clears, and
+  // nothing reorders or launches. The dragend ends the session:
+  // a later tap still opens Files. The grid order here is
+  // [Notes.txt, Photos] (the reorder test above swapped them).
+  await checkAsync(
+    "desktop file drag: Photos dragged off the surface hands off with paths + label",
+    async () => {
+      const names = desktopNames(lastPresent().ops);
+      assert.deepEqual(names, ["Notes.txt", "Photos"], "grid starts Notes, Photos");
+      const photos = desktopItems(lastPresent().ops)[1];
+      const cx = photos.x + photos.w / 2;
+      const cy = photos.y + photos.h / 2;
+      function fullSurfaceTintPresent() {
+        return lastPresent().ops.some(
+          (o) =>
+            o.type === "rect" &&
+            o.color === "#5B5BD626" &&
+            o.w === 1024 &&
+            o.h === 680 &&
+            o.y === 32,
+        );
+      }
+      const callsBefore = Sevyn._startFileDragCalls.length;
+      const reordersBefore = Sevyn._logs.filter((l) =>
+        l.startsWith("DESKTOP reorder"),
+      ).length;
+      const launchesBefore = Sevyn._logs.filter((l) => l === "LAUNCH files").length;
+      Sevyn._handlers.pointer({
+        type: "button",
+        x: cx,
+        y: cy,
+        button: 1,
+        pressed: true,
+        nodeId: photos.nodeId,
+      });
+      moveTo(250, cy);
+      moveTo(250, cy);
+      await flush();
+      assert.equal(
+        desktopItems(lastPresent().ops).length,
+        1,
+        "dragged icon lifts out of the grid",
+      );
+      assert.ok(
+        !fullSurfaceTintPresent(),
+        "no drop tint while this desktop's own drag is local",
+      );
+      // The pointer leaves the shell surface (Genesis re-focuses
+      // onto the window under it): the drag hands off.
+      Sevyn._handlers.pointer({ type: "leave", x: 260, y: cy });
+      assert.equal(Sevyn._startFileDragCalls.length, callsBefore + 1, "one handoff");
+      assert.deepEqual(
+        Sevyn._startFileDragCalls[callsBefore],
+        ["/data/Desktop/Photos"],
+        "handoff carries the icon's path",
+      );
+      assert.equal(
+        Sevyn._startFileDragLabels[callsBefore],
+        "Photos",
+        "handoff carries the icon's label",
+      );
+      assert.equal(
+        desktopItems(lastPresent().ops).length,
+        2,
+        "chip clears on handoff, grid whole again",
+      );
+      assert.equal(
+        Sevyn._logs.filter((l) => l.startsWith("DESKTOP reorder")).length,
+        reordersBefore,
+        "a handoff never reorders",
+      );
+      assert.equal(
+        Sevyn._logs.filter((l) => l === "LAUNCH files").length,
+        launchesBefore,
+        "a drag never launches",
+      );
+      // The dragend ends the session (dropped: the target took
+      // it): the delayed refresh runs, and a later tap on Photos
+      // still opens Files.
+      Sevyn._handlers.dragDrop({ type: "dragend", dropped: true });
+      await new Promise((r) => setTimeout(r, 200));
+      const photosNow = desktopItems(lastPresent().ops)[1];
+      click(photosNow);
+      assert.equal(
+        Sevyn._logs.filter((l) => l === "LAUNCH files").length,
+        launchesBefore + 1,
+        "tap after dragend still opens Files",
+      );
+    },
+  );
+
+  // Desktop multi-select file drag (PR 4): a marquee-selected pair
+  // drags as one payload — both paths, "2 items" as the label.
+  await checkAsync(
+    "desktop file drag: marquee-selected pair hands off both paths",
+    async () => {
+      const surface = desktopSurfaceRect(lastPresent().ops);
+      Sevyn._handlers.pointer({
+        type: "button",
+        x: 10,
+        y: 200,
+        button: 1,
+        pressed: true,
+        nodeId: surface.nodeId,
+      });
+      Sevyn._handlers.pointer({ type: "move", x: 300, y: 80 });
+      Sevyn._handlers.pointer({
+        type: "button",
+        x: 300,
+        y: 80,
+        button: 1,
+        pressed: false,
+        nodeId: surface.nodeId,
+      });
+      const selected = desktopItems(lastPresent().ops).filter(
+        (o) => o.color === "#FFFFFF29",
+      ).length;
+      assert.equal(selected, 2, "both icons selected");
+      const photos = desktopItems(lastPresent().ops)[1];
+      const cx = photos.x + photos.w / 2;
+      const cy = photos.y + photos.h / 2;
+      const callsBefore = Sevyn._startFileDragCalls.length;
+      Sevyn._handlers.pointer({
+        type: "button",
+        x: cx,
+        y: cy,
+        button: 1,
+        pressed: true,
+        nodeId: photos.nodeId,
+      });
+      moveTo(250, cy);
+      Sevyn._handlers.pointer({ type: "leave", x: 260, y: cy });
+      assert.deepEqual(
+        Sevyn._startFileDragCalls[callsBefore],
+        ["/data/Desktop/Notes.txt", "/data/Desktop/Photos"],
+        "handoff carries both selected paths, listing order",
+      );
+      assert.equal(
+        Sevyn._startFileDragLabels[callsBefore],
+        "2 items",
+        "handoff labels the multi-drag",
+      );
+      Sevyn._handlers.dragDrop({ type: "dragend", dropped: false });
+    },
+  );
+
+  // Desktop drag over the top bar cancels (PR 4): the file drag's
+  // local path holds the last live cell while the pointer is over
+  // the bar, and the release there commits nothing — no reorder,
+  // no move, the grid unchanged.
+  await checkAsync("desktop file drag: release over the top bar cancels", async () => {
+    const photos = desktopItems(lastPresent().ops)[1];
+    const cx = photos.x + photos.w / 2;
+    const cy = photos.y + photos.h / 2;
+    const reordersBefore = Sevyn._logs.filter((l) =>
+      l.startsWith("DESKTOP reorder"),
+    ).length;
+    Sevyn._handlers.pointer({
+      type: "button",
+      x: cx,
+      y: cy,
+      button: 1,
+      pressed: true,
+      nodeId: photos.nodeId,
+    });
+    moveTo(cx, 10);
+    release(photos, cx, 10);
+    assert.equal(
+      Sevyn._logs.filter((l) => l.startsWith("DESKTOP reorder")).length,
+      reordersBefore,
+      "no reorder on a top-bar release",
+    );
+    assert.deepEqual(
+      desktopNames(lastPresent().ops),
+      ["Notes.txt", "Photos"],
+      "grid unchanged",
+    );
+  });
+
   // A dock tile dropped outside the dock cancels: no log, no write,
   // the row unchanged. Files is at index 2 after the reorder above.
   await checkAsync(

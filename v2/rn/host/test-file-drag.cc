@@ -132,6 +132,81 @@ int main() {
     check(selectDragMime({}).empty(), "drag mime: empty offer list -> empty");
   }
 
+  // 5. Drag icon (PR 4+7): label truncation, geometry, chip paint.
+  {
+    // Truncation: short labels pass through; a long one caps at
+    // 28 codepoints + "…"; multi-byte codepoints are never split.
+    check(truncateDragLabel("photo.png") == "photo.png",
+          "icon: short label kept");
+    check(truncateDragLabel("") == "", "icon: empty label kept");
+    check(truncateDragLabel(std::string(28, 'b')) == std::string(28, 'b'),
+          "icon: 28 codepoints need no ellipsis");
+    check(truncateDragLabel(std::string(40, 'a')) ==
+              std::string(28, 'a') + "\xE2\x80\xA6",
+          "icon: long label capped at 28 + ellipsis");
+    std::string utf8;
+    for (int i = 0; i < 30; ++i)
+      utf8 += "\xC3\xA9";
+    check(truncateDragLabel(utf8).size() == 28 * 2 + 3,
+          "icon: utf-8 truncation is codepoint-safe");
+    // Codepoint walk: ASCII, a 2-byte codepoint, a 4-byte emoji,
+    // and an invalid byte (U+FFFD, consumes 1).
+    uint32_t cp = 0;
+    const std::string mixed = "a\xC3\xA9\xF0\x9F\x98\x80\xFF";
+    check(nextDragLabelCodepoint(mixed, 0, cp) == 1 && cp == 'a',
+          "icon: walk ascii");
+    check(nextDragLabelCodepoint(mixed, 1, cp) == 2 && cp == 0xE9,
+          "icon: walk 2-byte");
+    check(nextDragLabelCodepoint(mixed, 3, cp) == 4 && cp == 0x1F600,
+          "icon: walk 4-byte");
+    check(nextDragLabelCodepoint(mixed, 7, cp) == 1 && cp == 0xFFFD,
+          "icon: walk invalid byte");
+    check(nextDragLabelCodepoint(mixed, 8, cp) == 0, "icon: walk ends");
+    // Geometry: the chip trails the pointer by the offset; the
+    // buffer holds chip + offset; no text means glyph only.
+    const DragIconGeometry g0 = dragIconGeometry(0);
+    check(g0.chipX == kDragIconOffset && g0.chipY == kDragIconOffset,
+          "icon: chip offset 12");
+    check(g0.bufferWidth == g0.chipX + g0.chipWidth &&
+              g0.bufferHeight == g0.chipY + g0.chipHeight,
+          "icon: buffer fits chip + offset");
+    check(g0.chipWidth == 12 + kDragIconGlyphWidth + 12,
+          "icon: glyph-only chip width");
+    const DragIconGeometry g1 = dragIconGeometry(100);
+    check(g1.chipWidth == 12 + kDragIconGlyphWidth + 8 + 100 + 14,
+          "icon: chip grows with text");
+    check(g1.textX == g1.glyphX + kDragIconGlyphWidth + 8,
+          "icon: text starts after glyph");
+    // Paint: corners transparent, chip centre translucent violet
+    // (premultiplied: 0x5B*235/255 = 83, 0xD6*235/255 = 197),
+    // the top rim white, the glyph white, the fold violet.
+    const DragIconGeometry g = dragIconGeometry(80);
+    std::vector<uint32_t> px((size_t)g.bufferWidth * g.bufferHeight,
+                             0xDEADBEEF);
+    paintDragIconChip(px.data(), g.bufferWidth, g.bufferHeight, g);
+    auto at = [&](int x, int y) {
+      return px[(size_t)y * g.bufferWidth + x];
+    };
+    check(at(0, 0) == 0, "icon: corner transparent");
+    check(at(g.bufferWidth - 1, g.bufferHeight - 1) == 0,
+          "icon: far corner transparent");
+    const uint32_t centre = at(g.chipX + g.chipWidth / 2,
+                               g.chipY + g.chipHeight / 2);
+    check(((centre >> 24) & 0xff) == 235 &&
+              ((centre >> 16) & 0xff) == 83 && ((centre >> 8) & 0xff) == 83 &&
+              (centre & 0xff) == 197,
+          "icon: chip centre translucent violet");
+    check(at(g.chipX + g.chipWidth / 2, g.chipY - 1) == 0xFFFFFFFF,
+          "icon: top rim white");
+    check(at(g.glyphX + 8, g.glyphY + 10) == 0xFFFFFFFF,
+          "icon: glyph white");
+    check(at(g.glyphX + kDragIconGlyphWidth - 1, g.glyphY) == 0xFF5B5BD6,
+          "icon: fold violet");
+    // Null pixels are a no-op, never a crash.
+    paintDragIconChip(nullptr, 10, 10, g);
+    check(true, "icon: null buffer tolerated");
+  }
+
   if (failures != 0) {
     printf("%d FAILURES\n", failures);
     return 1;
