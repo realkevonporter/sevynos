@@ -131,6 +131,10 @@ const photosBundle = fs.readFileSync(
   path.join(__dirname, "..", "dist", "photos.js"),
   "utf8",
 );
+const solitaireBundle = fs.readFileSync(
+  path.join(__dirname, "..", "dist", "solitaire.js"),
+  "utf8",
+);
 const crashBundle = fs.readFileSync(
   path.join(__dirname, "..", "dist", "crash.js"),
   "utf8",
@@ -812,6 +816,66 @@ check("calculator: 2 + 3 = 5", () => {
   assert.ok(
     last.ops.some((o) => o.type === "text" && o.text === "5" && o.fontSize === 32),
     "display reads 5",
+  );
+});
+
+check("solitaire: table renders", () => {
+  const last = loadAs(
+    {
+      id: "solitaire",
+      name: "Solitaire",
+      color: "#16a34a",
+      glyph: "S",
+      permissions: [],
+    },
+    solitaireBundle,
+  );
+  const texts = textsOf(last);
+  assert.ok(texts.includes("Solitaire"), "title shown");
+  assert.ok(texts.includes("New game"), "new game button shown");
+  assert.ok(texts.includes("Draw"), "stock draw shown");
+  assert.ok(texts.includes("Moves: 0"), "fresh game has 0 moves");
+  for (const suit of ["♠", "♥", "♦", "♣"]) {
+    assert.ok(texts.includes(suit), "foundation slot shows " + suit);
+  }
+});
+
+check("solitaire: draw from stock, select a card, new game resets", () => {
+  loadAs(
+    {
+      id: "solitaire",
+      name: "Solitaire",
+      color: "#16a34a",
+      glyph: "S",
+      permissions: [],
+    },
+    solitaireBundle,
+  );
+  const cardLabel = /^(A|K|Q|J|10|[2-9])[♠♥♦♣]$/;
+  const countCards = () =>
+    textsOf(Sevyn._presents[Sevyn._presents.length - 1]).filter((t) => cardLabel.test(t))
+      .length;
+  const before = countCards();
+  tapText("Draw", 13);
+  assert.equal(countCards(), before + 1, "one card appears in the waste");
+  // Tap a face-up tableau card by its label: the status line names
+  // the selection.
+  const present = Sevyn._presents[Sevyn._presents.length - 1];
+  const card = present.ops.find(
+    (o) => o.type === "text" && o.fontSize === 15 && cardLabel.test(o.text),
+  );
+  assert.ok(card, "a face-up card label is present");
+  tapText(card.text, 15);
+  const afterTap = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(
+    afterTap.some((t) => t.includes("Selected: " + card.text)),
+    "status names the selection",
+  );
+  tapText("New game", 15);
+  const afterReset = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(
+    afterReset.some((t) => t.includes("Moves: 0")),
+    "new game resets the move count",
   );
 });
 
