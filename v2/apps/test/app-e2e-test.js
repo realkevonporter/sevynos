@@ -2661,6 +2661,144 @@ check("files: select, copy, paste, delete via the selection header", () => {
   );
 });
 
+// Keyboard copy/cut/paste (2A): Ctrl+C / Ctrl+X / Ctrl+V go through
+// the renderer's app key handler slot — the same cutOrCopy / paste
+// the header buttons and the context menu call. With the search
+// field focused the TextInput owns the chord instead (text copy,
+// not file copy): the slot only runs after the input had its
+// chance.
+check("files: keyboard copy/cut/paste via Ctrl+C / Ctrl+X / Ctrl+V", () => {
+  let pasted = false;
+  let clipboard = null;
+  const handler = (cmd) => {
+    if (cmd === "sevyn settings get mode") return "0\nmode=light\n";
+    if (cmd === "sevyn files volumes")
+      return "0\n/\tInternal Drive\t0\t1000000\t500000\n";
+    if (cmd === "sevyn files clipboard")
+      return "0\n" + (clipboard === null ? "empty\n" : clipboard + "\n");
+    if (cmd === 'sevyn files list "/data"')
+      return pasted
+        ? "0\nd m4-files-test\nd m4-files-test (1)\nf slot-state.json\n"
+        : "0\nd m4-files-test\nf slot-state.json\n";
+    if (
+      cmd ===
+      'sevyn files clipboard set copy "/data/m4-files-test" "m4-files-test" directory'
+    ) {
+      clipboard =
+        '{"kind":"copy","sourcePath":"/data/m4-files-test",' +
+        '"sourceName":"m4-files-test","sourceKind":"directory"}';
+      return "0\nclipboard set: copy m4-files-test\n";
+    }
+    if (
+      cmd ===
+      'sevyn files clipboard set cut "/data/m4-files-test (1)" "m4-files-test (1)" directory'
+    ) {
+      clipboard =
+        '{"kind":"cut","sourcePath":"/data/m4-files-test (1)",' +
+        '"sourceName":"m4-files-test (1)","sourceKind":"directory"}';
+      return "0\nclipboard set: cut m4-files-test (1)\n";
+    }
+    if (cmd === 'sevyn files copy "/data/m4-files-test" "/data/m4-files-test (1)"') {
+      pasted = true;
+      return "0\ncopied /data/m4-files-test to /data/m4-files-test (1)\n";
+    }
+    return "1\nerror: no such directory\n";
+  };
+  const loadFiles = () =>
+    loadAs(
+      {
+        id: "files",
+        name: "Files",
+        color: "#3b82f6",
+        glyph: "F",
+        permissions: ["cli.exec"],
+      },
+      filesBundle,
+      handler,
+    );
+  // A row click commits at release time (gap unit 15) — press +
+  // release on the row's rect (same shape as the check above).
+  function pressRect(rect) {
+    Sevyn._handlers.pointer({
+      type: "button",
+      x: rect.x + 2,
+      y: rect.y + 2,
+      button: 1,
+      pressed: true,
+      nodeId: rect.nodeId,
+    });
+    Sevyn._handlers.pointer({
+      type: "button",
+      x: rect.x + 2,
+      y: rect.y + 2,
+      button: 1,
+      pressed: false,
+      nodeId: rect.nodeId,
+    });
+  }
+  // Routing first: with the search field focused, Ctrl+C copies the
+  // query text, not the file — the TextInput owns the chord.
+  loadFiles();
+  pressTab(3); // /, data, Search
+  type("m4");
+  pressCtrlC();
+  assert.equal(
+    Sevyn.clipboardRead(),
+    "m4",
+    "Ctrl+C in the search field copies the query text",
+  );
+  assert.ok(
+    !Sevyn._logs.some((l) => l.includes("sevyn files clipboard set")),
+    "Ctrl+C in the search field sets no file clipboard, logs=" +
+      JSON.stringify(Sevyn._logs),
+  );
+  // Then the file chords: select the directory, Ctrl+C copies it,
+  // Ctrl+V pastes it, Ctrl+X cuts the pasted copy.
+  loadFiles();
+  pressTab(9); // /, data, Search, View toggle, Info, Home, Internal Drive, .., m4-files-test
+  pressEnter(); // first tap selects the directory (second tap would open it)
+  pressCtrlC();
+  assert.ok(
+    Sevyn._logs.includes(
+      'EXEC sevyn files clipboard set copy "/data/m4-files-test" "m4-files-test" directory',
+    ),
+    "Ctrl+C sets the file clipboard, logs=" + JSON.stringify(Sevyn._logs),
+  );
+  let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(
+    texts.some((t) => t.includes("Copied m4-files-test")),
+    "Ctrl+C copy status shown",
+  );
+  pressCtrl(47); // Ctrl+V — paste into the current folder.
+  assert.ok(
+    Sevyn._logs.includes(
+      'EXEC sevyn files copy "/data/m4-files-test" "/data/m4-files-test (1)"',
+    ),
+    "Ctrl+V pastes with the collision suffix, logs=" + JSON.stringify(Sevyn._logs),
+  );
+  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(
+    texts.some((t) => t.includes("Pasted m4-files-test (1)")),
+    "Ctrl+V paste status shown",
+  );
+  assert.ok(texts.includes("m4-files-test (1)"), "pasted entry listed");
+  // The paste cleared the selection (navigate refreshes); select the
+  // pasted copy and Ctrl+X cuts it.
+  pressRect(fileRowRect("m4-files-test (1)").rect); // select the pasted copy
+  pressCtrl(45); // Ctrl+X — cut.
+  assert.ok(
+    Sevyn._logs.includes(
+      'EXEC sevyn files clipboard set cut "/data/m4-files-test (1)" "m4-files-test (1)" directory',
+    ),
+    "Ctrl+X sets the file clipboard to cut, logs=" + JSON.stringify(Sevyn._logs),
+  );
+  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(
+    texts.some((t) => t.includes("Cut m4-files-test (1)")),
+    "Ctrl+X cut status shown",
+  );
+});
+
 // Spaced names (fix 2): a file whose name contains a space used to break
 // copy/paste — the unquoted `sevyn files copy` split into the wrong arg
 // count and the CLI fell through to usage(). Quoting keeps the name

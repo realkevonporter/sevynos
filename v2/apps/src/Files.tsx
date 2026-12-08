@@ -10,8 +10,15 @@
 // leave the persistent toolbar: they live on the selection-only
 // action header (above the list, only while a selection exists),
 // on keyboard shortcuts and on the context menus, wired to the
-// existing cutOrCopy / paste / deleteSelected functions. Empty
-// folders get a centered illustrated state instead of the bare
+// existing cutOrCopy / paste / deleteSelected functions.
+// Keyboard shortcuts (Ctrl+C copy, Ctrl+X cut, Ctrl+V paste) go
+// through the renderer's app key handler slot (setAppKeyHandler):
+// the host holds ONE onKey handler (the renderer's), so this app
+// must NEVER call Sevyn.onKey itself. The slot runs after the
+// focused TextInput had its chance, so Ctrl+C/X/V in the search
+// field (or the rename field) still copy/cut/paste text; with no
+// input focused they act on the selection / clipboard instead.
+// Empty folders get a centered illustrated state instead of the bare
 // "Empty directory." string.
 //
 // Opens a real directory: every listing comes from `sevyn files
@@ -83,6 +90,7 @@ import { useWindowActive } from "./window-buttons";
 import { tokens } from "../../rn/renderer/tokens";
 import {
   getSurfaceSizeSnapshot,
+  setAppKeyHandler,
   subscribeSurfaceSize,
 } from "../../rn/renderer/sevyn-renderer";
 import type {
@@ -454,6 +462,35 @@ export function Files(): React.ReactElement {
       menuPendingRef.current = null;
       setMenuOpen(false);
     });
+  });
+
+  // Keyboard copy/cut/paste (2A): Ctrl+C / Ctrl+X / Ctrl+V through
+  // the renderer's app key handler slot (see the header comment).
+  // Re-registered after every render (no deps), like the menu
+  // subscription above — the handler always closes over the
+  // current render's selection / clipboard. Plain chords only: a
+  // shifted or alt-modified chord is not a Files shortcut and
+  // falls through to the focus keys below.
+  React.useEffect(() => {
+    setAppKeyHandler((ev) => {
+      if (!ev.pressed || !ev.ctrl || ev.shift || ev.alt || ev.super || ev.meta) {
+        return false;
+      }
+      switch (ev.key) {
+        case 45: // X — cut the selection.
+          cutOrCopy("cut");
+          return true;
+        case 46: // C — copy the selection.
+          cutOrCopy("copy");
+          return true;
+        case 47: // V — paste into the current folder.
+          paste();
+          return true;
+        default:
+          return false;
+      }
+    });
+    return () => setAppKeyHandler(null);
   });
 
   // Open a Genesis inline context menu at (x, y). The open attempt
