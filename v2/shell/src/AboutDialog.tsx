@@ -27,6 +27,11 @@ export interface AboutDialogProps {
   info: AboutInfo;
   onClose(): void;
   onMoreInfo(): void;
+  /**
+   * A real toplevel window (the dialog client): no scrim — see
+   * DialogShell's `bare`.
+   */
+  bare?: boolean;
 }
 
 // One row: label above value (stacked — the processor string is
@@ -53,7 +58,7 @@ export function AboutDialog(props: AboutDialogProps): React.ReactElement {
   const { info, mode } = props;
   const palette = tokens.color[mode];
   return (
-    <DialogShell mode={mode}>
+    <DialogShell mode={mode} bare={props.bare}>
       {/* Device image: a drawn laptop (screen + base) — no staged
           asset exists for the device, and the dialog must not
           depend on one. Fixed colours in both modes. */}

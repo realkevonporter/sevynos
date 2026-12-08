@@ -6,6 +6,8 @@
 // settings, same Hermes-safe rewrite, same hermesc step. The AI
 // overlay client (P9a) builds the same way from
 // src/ai-overlay-main.tsx (the AiOverlay bundle) into ai-overlay.hbc.
+// The dialog client (PR 6) builds the same way from
+// src/dialog-main.tsx (the About / Force Quit bundle) into dialog.hbc.
 //
 // Usage: node build-shell.mjs [--hermesc <path>] [--out <dir>]
 //   --hermesc: path to hermesc (from the Hermes build in build-deps.sh).
@@ -31,9 +33,10 @@ const hermesc = getArg("--hermesc", "");
 mkdirSync(outDir, { recursive: true });
 
 // One entry: the shell (src/main.tsx -> shell.js/shell.hbc), the
-// lock client (src/lock-main.tsx -> lock.js/lock.hbc), and the AI
+// lock client (src/lock-main.tsx -> lock.js/lock.hbc), the AI
 // overlay client (src/ai-overlay-main.tsx -> ai-overlay.js /
-// ai-overlay.hbc). All three share the renderer + React, so all
+// ai-overlay.hbc), and the dialog client (src/dialog-main.tsx ->
+// dialog.js/dialog.hbc). All four share the renderer + React, so all
 // need the single-React alias and the Hermes-safe __copyProps
 // rewrite below.
 async function buildEntry(entry, name) {
@@ -113,3 +116,4 @@ async function buildEntry(entry, name) {
 await buildEntry("src/main.tsx", "shell");
 await buildEntry("src/lock-main.tsx", "lock");
 await buildEntry("src/ai-overlay-main.tsx", "ai-overlay");
+await buildEntry("src/dialog-main.tsx", "dialog");

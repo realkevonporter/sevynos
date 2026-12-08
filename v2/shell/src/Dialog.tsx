@@ -24,11 +24,31 @@ import { resolveAccent, stateStyle, typeStyle, type ThemeMode } from "./theme";
 export interface DialogShellProps {
   mode: ThemeMode;
   children: React.ReactNode;
+  /**
+   * A real toplevel window (the dialog client, `sevyn dialog`):
+   * no scrim — the compositor's frame is the chrome, and the
+   * caller centers the panel. False (the default) is the overlay
+   * scrim + centred panel the shell's in-surface popups use.
+   */
+  bare?: boolean;
 }
 
-/** The overlay scrim + centred alert panel. */
+/** The overlay scrim + centred alert panel (or the bare panel, when `bare`). */
 export function DialogShell(props: DialogShellProps): React.ReactElement {
   const palette = tokens.color[props.mode];
+  const panel = (
+    <View
+      style={{
+        width: tokens.dialog.alertWidth,
+        borderRadius: tokens.dialog.alertRadius,
+        backgroundColor: palette.elevated,
+        padding: tokens.dialog.alertPadding,
+      }}
+    >
+      {props.children}
+    </View>
+  );
+  if (props.bare) return panel;
   return (
     <View
       style={{
@@ -42,16 +62,7 @@ export function DialogShell(props: DialogShellProps): React.ReactElement {
         alignItems: "center",
       }}
     >
-      <View
-        style={{
-          width: tokens.dialog.alertWidth,
-          borderRadius: tokens.dialog.alertRadius,
-          backgroundColor: palette.elevated,
-          padding: tokens.dialog.alertPadding,
-        }}
-      >
-        {props.children}
-      </View>
+      {panel}
     </View>
   );
 }

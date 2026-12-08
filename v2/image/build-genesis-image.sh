@@ -701,6 +701,7 @@ fi
 [ -f "$BUILD_TMP/shell-dist/shell.hbc" ] || { echo "error: shell.hbc not built" >&2; exit 1; }
 [ -f "$BUILD_TMP/shell-dist/lock.hbc" ] || { echo "error: lock.hbc not built" >&2; exit 1; }
 [ -f "$BUILD_TMP/shell-dist/ai-overlay.hbc" ] || { echo "error: ai-overlay.hbc not built" >&2; exit 1; }
+[ -f "$BUILD_TMP/shell-dist/dialog.hbc" ] || { echo "error: dialog.hbc not built" >&2; exit 1; }
 
 # --- build the app bundles (M4 + M5) --------------------------------------
 # Terminal, Settings, Files are real apps with their own .hbc (M4);
@@ -1127,6 +1128,7 @@ cp "$SYSROOT/usr/lib/grub/x86_64-efi/moddep.lst" "$STAGE/usr/share/sevyn/install
 cp "$BUILD_TMP/shell-dist/shell.hbc" "$STAGE/usr/share/sevyn/shell/shell.hbc"
 cp "$BUILD_TMP/shell-dist/lock.hbc" "$STAGE/usr/share/sevyn/shell/lock.hbc"
 cp "$BUILD_TMP/shell-dist/ai-overlay.hbc" "$STAGE/usr/share/sevyn/shell/ai-overlay.hbc"
+cp "$BUILD_TMP/shell-dist/dialog.hbc" "$STAGE/usr/share/sevyn/shell/dialog.hbc"
 # App icons (direction C, v2/shell/icons/build_icons.py): the dock,
 # the Store, and the title bars reference them by absolute path, so
 # they are staged with the shell. All 15 dock icons must exist or
