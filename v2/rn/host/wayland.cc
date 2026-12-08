@@ -902,10 +902,18 @@ void Wayland::onLayerSurfaceConfigure(void* data,
   // corrected size follows the first commit. Honor whatever size
   // arrives — resize() is a no-op for the current size, and a
   // corrected configure later re-lays out at the right size.
+  // Resize-lag fix (Option A): record the size, do not resize
+  // inline — a configure storm (output mode changes) would
+  // otherwise pay a full re-layout + blocking present per
+  // configure, inside dispatch. The tick applies the latest size
+  // once (flushPendingResize); the gate holds old-size commits
+  // until then.
   if (width > 0 && height > 0 &&
       (static_cast<int>(width) != self->width_ ||
        static_cast<int>(height) != self->height_)) {
-    self->resize(static_cast<int>(width), static_cast<int>(height));
+    self->resizeCoalescer_.record(static_cast<int>(width),
+                                  static_cast<int>(height));
+    self->sizeChangePending_ = true;
   }
   // The compositor is ready for content; present anything pending.
   self->flushPending();
@@ -956,11 +964,17 @@ void Wayland::onLockSurfaceConfigure(
   // honor whatever size arrives — resize() is a no-op for the
   // current size, and the painters are already at the output mode
   // the constructor read (1920x1080 in QEMU), so this normally
-  // changes nothing.
+  // changes nothing. Resize-lag fix (Option A): record the size,
+  // do not resize inline — same inline-flush shape as the
+  // toplevel path would bite on a mode-change storm. The tick
+  // applies the latest size once (flushPendingResize); the gate
+  // holds old-size commits until then.
   if (width > 0 && height > 0 &&
       (static_cast<int>(width) != self->width_ ||
        static_cast<int>(height) != self->height_)) {
-    self->resize(static_cast<int>(width), static_cast<int>(height));
+    self->resizeCoalescer_.record(static_cast<int>(width),
+                                  static_cast<int>(height));
+    self->sizeChangePending_ = true;
   }
   // The compositor is ready for content; present anything pending.
   self->flushPending();
@@ -1016,11 +1030,13 @@ void Wayland::onXdgToplevelConfigure(void* data, xdg_toplevel* toplevel,
   Wayland* self = static_cast<Wayland*>(data);
   // The configure answers a fullscreen-exit request (Esc, or the
   // top-edge reveal's exit button) or a compositor-initiated state
-  // change (frame ▢ / frame double-click); either way the
-  // size-change window is over — presents may flow again. resize()
-  // below (or the surface configure's flushPending) replays any
-  // deferred present.
-  self->sizeChangePending_ = false;
+  // change (frame ▢ / frame double-click). The size-change window
+  // ends when the size it carries is applied — by
+  // flushPendingResize on the next tick — or, when it carries no
+  // new size and no resize is pending, right here (see the early
+  // returns below). A deferred present replays once the resize
+  // runs (the tick's flushPendingResize + flushPresent) or on the
+  // surface configure's flushPending, once the gate lifts.
   // Track the maximized + fullscreen flags from the states array
   // (frame actions, or the host's unsetFullscreen). The flags can
   // change in a configure that carries no size, so parse them before
@@ -1057,15 +1073,19 @@ void Wayland::onXdgToplevelConfigure(void* data, xdg_toplevel* toplevel,
       logLine("WAYLAND top-edge reveal off (fullscreen exit)");
     }
   }
-  // Notify the JS window-state handler AFTER any resize below: the
-  // handler re-renders the title bar, which presents a frame. If it
-  // runs before the resize, that present is at the OLD size — and a
-  // stale old-size commit followed back-to-back by the new-size
-  // commit leaves a maximized window at its cascade position (the
+  // Notify the JS window-state handler. It re-renders the title
+  // bar, which presents a frame — but that present runs BEFORE the
+  // recorded resize is applied, at the OLD size. That is safe now:
+  // the size-change gate is set before notifyState runs (below),
+  // so doPresent defers the frame instead of committing it, and
+  // the deferred frame replays at the new size after the tick
+  // applies the resize. (Before the resize-lag fix the notify ran
+  // AFTER resize() for exactly this reason — a stale old-size
+  // commit followed back-to-back by the new-size commit leaves a
+  // maximized window at its cascade position, because the
   // compositor applies the maximized position on the first
   // post-configure commit only; verified against Weston 13 with a
-  // minimal client). Resizing first makes every post-configure
-  // commit the new size.
+  // minimal client.)
   auto notifyState = [&]() {
     if (flagChanged && !self->suppressWindowState_) {
       logLine("WAYLAND toplevel %s%s", maximized ? "maximized" : "restored",
@@ -1084,17 +1104,36 @@ void Wayland::onXdgToplevelConfigure(void* data, xdg_toplevel* toplevel,
   // compositor repositions on the ack. There is no minimum clamp
   // here anymore — the compositor owns the minimum (G4 follow-up
   // on 320x200 vs 480x320 is owed separately, not S1).
+  //
+  // Resize-lag fix (Option A): do NOT resize here. A resize drag
+  // sends one configure per pointer motion, and resize() answers
+  // each with a full re-layout + a vsync-blocking present inline
+  // in dispatch — the configure queue grows and the window trails
+  // the pointer. Record only the latest size; the main-loop tick
+  // applies it once (flushPendingResize) with the freshest size.
+  // While it waits, the size-change gate holds: no commit lands
+  // at the old size. A configure that carries no new size ends
+  // the size-change window — but only when no resize is pending:
+  // a sizeless configure arriving behind a recorded resize must
+  // not lift the gate before the resize runs.
   if (width <= 0 || height <= 0) {
+    if (!self->resizeCoalescer_.pending())
+      self->sizeChangePending_ = false;
     notifyState();
     return;
   }
   int w = width;
   int h = height;
   if (w == self->width_ && h == self->height_) {
+    if (!self->resizeCoalescer_.pending())
+      self->sizeChangePending_ = false;
     notifyState();
     return;
   }
-  self->resize(w, h);
+  self->resizeCoalescer_.record(w, h);
+  self->sizeChangePending_ = true;
+  logLine("WAYLAND resize pending %dx%d -> %dx%d", self->width_,
+          self->height_, w, h);
   notifyState();
 }
 
@@ -1134,20 +1173,39 @@ void Wayland::resize(int width, int height) {
   // The size handler re-lays out JS and presents at the new size.
   // If it does not present synchronously (the usual case under TCG —
   // the JS re-layout takes seconds), force a present of the last
-  // frame at the new size now: the compositor repositions a maximized
+  // frame at the new size: the compositor repositions a maximized
   // window on the first commit at the new size, so without this the
   // window sits at its old (cascade) position until JS catches up
   // (M9 CI: the maximized calculator stayed at (169,521) for 4+ s
   // because the first new-size commit waited on the JS re-layout).
   // The forced frame repaints the old layout in the top-left of the
   // new buffer; the JS present replaces it.
+  //
+  // Resize-lag fix (Option A): the forced frame is NOT presented
+  // here. resize() runs only from flushPendingResize on the
+  // main-loop tick, and the tick's flushPresent() — called right
+  // after — presents it in the same tick, so the first new-size
+  // commit still lands promptly (M9). Presenting here would put
+  // the vsync-blocking swap back inline in the resize path; the
+  // drag-stream case is exactly that present per configure.
+  // flushPending() stays for the buffer-release / frame-done
+  // paths that pace it.
   int committedBefore = lastCommitted_;
   if (sizeHandler_)
     sizeHandler_(width, height);
   if (lastCommitted_ == committedBefore)
     havePending_ = true;
-  if (havePending_)
-    flushPending();
+}
+
+void Wayland::flushPendingResize() {
+  int w = 0, h = 0;
+  if (!resizeCoalescer_.take(w, h))
+    return;
+  // The size-change window ends here: the resize below commits at
+  // the new size, so the gate must lift before it — doPresent
+  // defers while it is set, and the forced frame must land.
+  sizeChangePending_ = false;
+  resize(w, h);
 }
 
 void Wayland::onXdgToplevelClose(void* data, xdg_toplevel* toplevel) {
@@ -2175,7 +2233,8 @@ void Wayland::doPresent() {
   }
   // A maximize/unmaximize is in flight: do NOT commit. The frame is
   // not lost — havePending_ replays it once the configure is
-  // processed (resize()'s flushPending, or the surface configure's).
+  // processed (the tick's flushPendingResize + flushPresent, or
+  // the surface configure's flushPending once the gate lifts).
   if (sizeChangePending_) {
     logLine("WAYLAND present deferred (size change pending)");
     havePending_ = true;

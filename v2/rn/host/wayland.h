@@ -38,6 +38,7 @@
 #include "key-modifiers.h"
 #include "output-primary.h"
 #include "painter.h"
+#include "resize-coalescer.h"
 #include "text-clipboard.h"
 
 struct xdg_wm_base;
@@ -187,6 +188,19 @@ class Wayland {
   // compositor is ready for it is not held for a whole tick.
   void flushPresent();
 
+  // Resize-lag fix (Option A): apply the latest recorded configure
+  // size, once. Called once per host main-loop tick, right before
+  // flushPresent() — the tick's one resize at the freshest size,
+  // then the tick's one present. A one-off configure (maximize,
+  // output mode change) lands on the next tick, promptly, never
+  // behind a timer or a drag stream, so the first new-size commit
+  // still repositions the window (M9). A no-op when no configure
+  // arrived since the last tick. Never called from the dispatch
+  // path: applying a resize inside dispatch is what made the
+  // configure queue grow (a full re-layout + vsync-blocking
+  // present per configure, inline).
+  void flushPendingResize();
+
   // One input-region rect, in surface pixels.
   struct InputRect {
     int x, y, w, h;
@@ -303,6 +317,11 @@ class Wayland {
   // (doPresent recreates them at the new size), resize both
   // painters, and fire the size handler. A no-op for the current
   // size. The output mode is the shell's size — see outputWidth().
+  // Never called from a configure handler: the handlers record the
+  // size in resizeCoalescer_ and the main-loop tick applies it once
+  // via flushPendingResize (the resize-lag fix, Option A). This
+  // function itself never presents — the tick's flushPresent()
+  // presents the frame it forces (see below).
   void resize(int width, int height);
   // Remap (window-focus fix): destroy the wl_surface/xdg_toplevel
   // and create a fresh one (same title/app id/size). Weston's
@@ -812,7 +831,15 @@ class Wayland {
   // 2ms after set_maximized breaks it; a second new-size commit
   // 250ms later is harmless). The button-press release re-render
   // presents exactly such an old-size frame, so the gate has to live
-  // here, not in the JS. Cleared by onXdgToplevelConfigure.
+  // here, not in the JS.
+  //
+  // The same gate covers a recorded-but-unapplied resize (the
+  // resize-lag fix, Option A): the configure handlers set it when
+  // they record a new size, so no commit lands at the old size
+  // while the resize waits for the tick. Cleared by
+  // flushPendingResize when the resize runs, or by
+  // onXdgToplevelConfigure when the configure carries no new size
+  // and no resize is pending.
   bool sizeChangePending_ = false;
   // Restore sizes are the compositor's job now (S1): on unmaximize /
   // unfullscreen the compositor sends the restored size (or a
@@ -858,6 +885,16 @@ class Wayland {
   // math still sees the latest position. Same shape as the axis
   // accumulation above (axisPending_ / onPointerFrame).
   bool motionPending_ = false;
+  // Resize-lag fix (Option A): configure coalescing. The
+  // configure handlers record only the latest target size here;
+  // flushPendingResize() (once per main-loop tick, before the
+  // tick's present) applies it once with the freshest size.
+  // Intermediate sizes are never applied — a resize drag's
+  // configure storm costs one re-layout + one present per tick
+  // instead of one per configure, inline in dispatch. While a
+  // resize is pending, sizeChangePending_ (below) is set, so no
+  // commit lands at the old size before the resize runs.
+  ResizeCoalescer resizeCoalescer_;
   // One wheel click moves this many pixels. A click is a coarse
   // gesture — the raw ~10 axis units per click would crawl.
   static constexpr double kWheelStepPx = 48;
