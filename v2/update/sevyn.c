@@ -30,10 +30,16 @@
  *                               survives an app restart
  *   sevyn code status           Sevyn Code: running, serving, version,
  *                               terminal shell
- *   sevyn lock set-passcode    set the device passcode (6 digits,
- *                              entry + confirm on stdin; when a
- *                              passcode already exists the current
- *                              one is asked for first)
+ *   sevyn lock set-passcode    set the device passcode (6 digits).
+ *                              No args: entry + confirm on stdin;
+ *                              when a passcode already exists the
+ *                              current one is asked for first.
+ *                              With args (Terminal app, Settings —
+ *                              their stdin is /dev/null, so no
+ *                              prompt can be read there):
+ *                              lock set-passcode <new> <confirm>
+ *                              lock set-passcode <current> <new>
+ *                                <confirm>   (record exists)
  *   sevyn lock status          passcode set? device locked? (read-only,
  *                              no secret material in the output)
  *   sevyn lock                 lock now (spawn the lock client)
@@ -274,8 +280,9 @@ static void print_usage(FILE *f)
             "  sevyn volume set <n>      set the system volume (0..100;\n"
             "                              writes the statusd volume key)\n"
             "  sevyn lock set-passcode   set the device passcode (6\n"
-            "                              digits, entry + confirm on\n"
-            "                              stdin)\n"
+            "                              digits; prompts on stdin,\n"
+            "                              or <new> <confirm> / <current>\n"
+            "                              <new> <confirm> as args)\n"
             "  sevyn lock status         passcode set? device locked?\n"
             "  sevyn lock                lock now (spawn the lock client)\n"
             "  sevyn lock verify-code    check one code from stdin\n"
@@ -2499,8 +2506,71 @@ static int lock_read_secret(const char *prompt, char *buf, size_t cap)
     return 0;
 }
 
-static int cmd_lock_set_passcode(void)
+/* Shared tail of set-passcode: validate the two codes, derive and
+ * write the record, read it back. Returns 0 after printing
+ * "passcode set", 1 with the plain error already printed. The
+ * caller owns wiping its buffers. */
+static int lock_set_passcode_write(const char *entry, const char *confirm)
 {
+    if (!valid_passcode(entry) || !valid_passcode(confirm)) {
+        fprintf(stderr,
+                "error: passcode must be exactly 6 digits\n");
+        return 1;
+    }
+    if (strcmp(entry, confirm) != 0) {
+        fprintf(stderr, "error: passcodes do not match\n");
+        return 1;
+    }
+    lock_record_t rec;
+    rec.version = LOCK_RECORD_VERSION;
+    rec.iterations = LOCK_ITERATIONS;
+    if (lock_random_salt(rec.salt) != 0) {
+        fprintf(stderr, "error: cannot generate a salt\n");
+        return 1;
+    }
+    if (lock_derive(rec.salt, entry, rec.iterations, rec.hash) != 0) {
+        fprintf(stderr, "error: cannot hash the passcode\n");
+        lock_wipe(&rec, sizeof(rec));
+        return 1;
+    }
+    if (lock_write_record(&rec) != 0) {
+        lock_wipe(&rec, sizeof(rec));
+        return 1;
+    }
+    /* Read-back: the freshly written record must verify against
+     * the code just entered, or the write did not land. */
+    int v = lock_verify_code(entry);
+    lock_wipe(&rec, sizeof(rec));
+    if (v != 1) {
+        fprintf(stderr,
+                "error: passcode record did not verify after writing\n");
+        return 1;
+    }
+    printf("passcode set\n");
+    return 0;
+}
+
+/* set-passcode — one backend, three frontends:
+ *
+ *   stdin form (real terminals, scripts, code-server REPL):
+ *     lock set-passcode
+ *   argv form (Terminal app, Settings — the host's exec bridge
+ *     gives the child stdin /dev/null, so no prompt can be read
+ *     there; the Terminal app drives the prompts itself and the
+ *     Settings screen calls this form):
+ *     lock set-passcode <new> <confirm>
+ *     lock set-passcode <current> <new> <confirm>   (record exists)
+ *
+ * The argv strings are copied into locals and wiped at once, so
+ * the codes never linger in argv (ps) — and the host redacts
+ * `lock set-passcode` from its EXEC log, the Terminal excludes
+ * it from history, and neither frontend ever prints a code. */
+static int cmd_lock_set_passcode(int argc, char **argv)
+{
+    if (argc != 3 && argc != 5 && argc != 6) {
+        usage();
+        return 1;
+    }
     lock_record_t existing;
     int read_rc = lock_read_record(&existing);
     if (read_rc == -1) {
@@ -2509,6 +2579,52 @@ static int cmd_lock_set_passcode(void)
                 "the recovery console first\n");
         return 1;
     }
+    if (argc == 5 || argc == 6) {
+        /* argv form: <new> <confirm>, or <current> <new>
+         * <confirm> when a record exists. */
+        const char *current = argc == 6 ? argv[3] : NULL;
+        const char *entry_arg = argc == 6 ? argv[4] : argv[3];
+        const char *confirm_arg = argc == 6 ? argv[5] : argv[4];
+        char cur[64] = "", ent[64] = "", con[64] = "";
+        if (current) {
+            snprintf(cur, sizeof(cur), "%s", current);
+            lock_wipe((void *)current, strlen(current));
+        }
+        snprintf(ent, sizeof(ent), "%s", entry_arg);
+        lock_wipe((void *)entry_arg, strlen(entry_arg));
+        snprintf(con, sizeof(con), "%s", confirm_arg);
+        lock_wipe((void *)confirm_arg, strlen(confirm_arg));
+        if (read_rc == 0 && argc == 5) {
+            /* A record exists and no current code was given. */
+            fprintf(stderr,
+                    "error: a passcode is already set — pass the "
+                    "current code: lock set-passcode <current> "
+                    "<6-digit code> <confirm>\n");
+            lock_wipe(cur, sizeof(cur));
+            lock_wipe(ent, sizeof(ent));
+            lock_wipe(con, sizeof(con));
+            return 1;
+        }
+        if (read_rc == 0 && argc == 6) {
+            int v = lock_verify_code(cur);
+            lock_wipe(&existing, sizeof(existing));
+            if (v != 1) {
+                fprintf(stderr,
+                        "error: current passcode is incorrect\n");
+                lock_wipe(cur, sizeof(cur));
+                lock_wipe(ent, sizeof(ent));
+                lock_wipe(con, sizeof(con));
+                return 1;
+            }
+        }
+        /* No record: a third arg is ignored (the stdin form never
+         * asks for the current code then either). */
+        lock_wipe(cur, sizeof(cur));
+        int rc = lock_set_passcode_write(ent, con);
+        lock_wipe(ent, sizeof(ent));
+        lock_wipe(con, sizeof(con));
+        return rc;
+    }
     if (read_rc == 0) {
         /* A record exists: the current passcode must verify first.
          * Changing a passcode without knowing the old one is not
@@ -2516,7 +2632,17 @@ static int cmd_lock_set_passcode(void)
         char current[64];
         if (lock_read_secret("Enter current passcode: ", current,
                              sizeof(current)) != 0) {
-            fprintf(stderr, "error: could not read passcode\n");
+            /* The Terminal app's exec bridge gives the child
+             * stdin /dev/null, so the prompt can never be read
+             * there — name the working alternatives instead of
+             * the bare failure. */
+            fprintf(stderr,
+                    "error: could not read the current passcode — "
+                    "use: lock set-passcode <current> <6-digit "
+                    "code> <confirm>, or Settings > Privacy & "
+                    "Security\n");
+            lock_wipe(current, sizeof(current));
+            lock_wipe(&existing, sizeof(existing));
             return 1;
         }
         int v = lock_verify_code(current);
@@ -2532,59 +2658,18 @@ static int cmd_lock_set_passcode(void)
                          sizeof(entry)) != 0 ||
         lock_read_secret("Confirm new passcode: ", confirm,
                          sizeof(confirm)) != 0) {
-        fprintf(stderr, "error: could not read passcode\n");
-        lock_wipe(entry, sizeof(entry));
-        lock_wipe(confirm, sizeof(confirm));
-        return 1;
-    }
-    if (!valid_passcode(entry) || !valid_passcode(confirm)) {
         fprintf(stderr,
-                "error: passcode must be exactly 6 digits\n");
+                "error: could not read passcode — use: lock "
+                "set-passcode <6-digit code> <confirm>, or "
+                "Settings > Privacy & Security\n");
         lock_wipe(entry, sizeof(entry));
         lock_wipe(confirm, sizeof(confirm));
         return 1;
     }
-    if (strcmp(entry, confirm) != 0) {
-        fprintf(stderr, "error: passcodes do not match\n");
-        lock_wipe(entry, sizeof(entry));
-        lock_wipe(confirm, sizeof(confirm));
-        return 1;
-    }
-    lock_record_t rec;
-    rec.version = LOCK_RECORD_VERSION;
-    rec.iterations = LOCK_ITERATIONS;
-    if (lock_random_salt(rec.salt) != 0) {
-        fprintf(stderr, "error: cannot generate a salt\n");
-        lock_wipe(entry, sizeof(entry));
-        lock_wipe(confirm, sizeof(confirm));
-        return 1;
-    }
-    if (lock_derive(rec.salt, entry, rec.iterations, rec.hash) != 0) {
-        fprintf(stderr, "error: cannot hash the passcode\n");
-        lock_wipe(entry, sizeof(entry));
-        lock_wipe(confirm, sizeof(confirm));
-        lock_wipe(&rec, sizeof(rec));
-        return 1;
-    }
-    if (lock_write_record(&rec) != 0) {
-        lock_wipe(entry, sizeof(entry));
-        lock_wipe(confirm, sizeof(confirm));
-        lock_wipe(&rec, sizeof(rec));
-        return 1;
-    }
-    /* Read-back: the freshly written record must verify against
-     * the code just entered, or the write did not land. */
-    int v = lock_verify_code(entry);
+    int rc = lock_set_passcode_write(entry, confirm);
     lock_wipe(entry, sizeof(entry));
     lock_wipe(confirm, sizeof(confirm));
-    lock_wipe(&rec, sizeof(rec));
-    if (v != 1) {
-        fprintf(stderr,
-                "error: passcode record did not verify after writing\n");
-        return 1;
-    }
-    printf("passcode set\n");
-    return 0;
+    return rc;
 }
 
 static int cmd_lock_status(void)
@@ -2704,8 +2789,9 @@ static int cmd_lock(int argc, char **argv)
 {
     if (argc == 2)
         return cmd_lock_engage(NULL);
-    if (argc == 3 && strcmp(argv[2], "set-passcode") == 0)
-        return cmd_lock_set_passcode();
+    if ((argc == 3 || argc == 5 || argc == 6) &&
+        strcmp(argv[2], "set-passcode") == 0)
+        return cmd_lock_set_passcode(argc, argv);
     if (argc == 3 && strcmp(argv[2], "status") == 0)
         return cmd_lock_status();
     if (argc == 3 && strcmp(argv[2], "verify-code") == 0)

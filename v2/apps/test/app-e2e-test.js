@@ -1088,6 +1088,147 @@ check("terminal: Ctrl+C cancels the typed line, empty-prompt Ctrl+C is harmless"
   );
 });
 
+// Passcode prompt (P4): `lock set-passcode` with no args cannot
+// prompt through the exec bridge (stdin is /dev/null), so the
+// Terminal drives the prompts itself — the CLI's prompts, the
+// typed lines as secret input, then the argv form. The codes are
+// fake test strings; they must never appear in the scrollback or
+// the history file.
+check("terminal: lock set-passcode prompts for the code, never echoes it", () => {
+  let passcodeSet = false;
+  const seen = [];
+  const handler = (cmd) => {
+    seen.push(cmd);
+    if (cmd === "sevyn shell status") return "0\nshell: running (pid 123)\n";
+    if (cmd === "sevyn lock status")
+      return passcodeSet
+        ? "0\npasscode: yes\nlocked: no\n"
+        : "0\npasscode: no\nlocked: no\n";
+    if (cmd.startsWith("sevyn lock set-passcode")) {
+      passcodeSet = true;
+      return "0\npasscode set\n";
+    }
+    if (cmd === "sevyn lock clear-passcode") {
+      passcodeSet = false;
+      return "0\npasscode cleared\n";
+    }
+    return "0\n";
+  };
+  loadAs(
+    {
+      id: "terminal",
+      name: "Terminal",
+      color: "#111827",
+      glyph: ">",
+      permissions: ["cli.exec"],
+    },
+    terminalBundle,
+    handler,
+  );
+  // Fresh set: new + confirm, no current asked.
+  type("lock set-passcode");
+  pressEnter();
+  let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(texts.includes("sevyn> lock set-passcode"), "command echoed");
+  assert.ok(
+    texts.some((t) => t.includes("Enter new passcode:")),
+    "new-code prompt shown, texts=" + JSON.stringify(texts),
+  );
+  type("123456");
+  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(
+    texts.some((t) => t === "•".repeat(6)),
+    "typed code masked in the input, texts=" + JSON.stringify(texts),
+  );
+  assert.ok(!texts.some((t) => t.includes("123456")), "typed code never echoed");
+  pressEnter();
+  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(
+    texts.some((t) => t.includes("Confirm new passcode:")),
+    "confirm prompt shown, texts=" + JSON.stringify(texts),
+  );
+  assert.ok(
+    !texts.some((t) => t.includes("123456")),
+    "typed code never echoed at confirm",
+  );
+  type("123456");
+  pressEnter();
+  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(texts.includes("passcode set"), "passcode set shown");
+  assert.ok(
+    seen.includes('sevyn lock set-passcode "123456" "123456"'),
+    "prompt flow calls the argv form, seen=" + JSON.stringify(seen),
+  );
+  assert.ok(
+    !seen.some((c) => c.startsWith("sevyn files write /data/terminal/.history")),
+    "prompt flow leaves no history trace, seen=" + JSON.stringify(seen),
+  );
+  // Change: the current code is asked first, then new + confirm.
+  type("lock set-passcode");
+  pressEnter();
+  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(
+    texts.some((t) => t.includes("Enter current passcode:")),
+    "current-code prompt shown once set, texts=" + JSON.stringify(texts),
+  );
+  type("123456");
+  pressEnter();
+  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(
+    texts.some((t) => t.includes("Enter new passcode:")),
+    "new-code prompt follows the current code",
+  );
+  type("654321");
+  pressEnter();
+  type("654321");
+  pressEnter();
+  assert.ok(
+    seen.includes('sevyn lock set-passcode "123456" "654321" "654321"'),
+    "change calls the 3-arg form, seen=" + JSON.stringify(seen),
+  );
+  assert.ok(
+    !Sevyn._presents
+      .flatMap((p) => textsOf(p))
+      .some((t) => t.includes("123456") || t.includes("654321")),
+    "no code in any scrollback",
+  );
+  // Ctrl+C aborts the prompt: the partial code is dropped, never
+  // echoed, and the next line is a command again.
+  type("lock set-passcode");
+  pressEnter();
+  type("999999");
+  pressCtrlC();
+  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(texts.includes("sevyn> ^C"), "aborted prompt echoed as ^C");
+  assert.ok(!texts.some((t) => t.includes("999999")), "aborted code never echoed");
+  type("shell status");
+  pressEnter();
+  assert.ok(
+    Sevyn._logs.includes("EXEC sevyn shell status"),
+    "fresh command runs after the aborted prompt",
+  );
+  // The argv form typed directly runs — and is never history.
+  type("lock set-passcode 111111 111111");
+  pressEnter();
+  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(texts.includes("passcode set"), "direct argv form runs");
+  const historyWrites = seen.filter((c) =>
+    c.startsWith("sevyn files write /data/terminal/.history"),
+  );
+  assert.ok(
+    historyWrites.length > 0,
+    "history written for the plain command, seen=" + JSON.stringify(seen),
+  );
+  assert.ok(
+    historyWrites.every((c) => !c.includes("111111") && !c.includes("123456")),
+    "no code in the history file, writes=" + JSON.stringify(historyWrites),
+  );
+  assert.ok(
+    historyWrites.some((c) => c.includes("shell status")),
+    "the plain command is history, writes=" + JSON.stringify(historyWrites),
+  );
+});
+
 check("terminal: scrollback line drag-selects and Ctrl+C copies it", () => {
   loadAs(
     {
@@ -1459,10 +1600,10 @@ check("settings: channel switch applies and logs", () => {
   );
   tapText("Privacy & Security", 13);
   texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
-  assert.ok(
-    texts.includes("Privacy & Security is not available yet."),
-    "privacy placeholder shown",
-  );
+  // P4 passcode: the pane has backing now (the stub answers
+  // nothing for `sevyn lock status`, so the state reads unknown).
+  assert.ok(texts.includes("Passcode: could not be read"), "passcode pane shown");
+  assert.ok(texts.includes("Set passcode"), "set passcode button shown");
   tapText("Accessibility", 13);
   texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
   assert.ok(
@@ -1573,6 +1714,136 @@ check("settings: paste a Muse API key with Ctrl+V, save it", () => {
   assert.ok(
     texts.some((t) => t.includes("Muse API key saved.")),
     "save confirmed",
+  );
+});
+
+// Passcode (P4): set, change and clear through the argv form —
+// the same backend the Terminal app calls. The codes are fake
+// test strings; the pane never shows them (secureTextEntry) and
+// the audit line carries only set/changed/cleared.
+check("settings: passcode set, change and clear through the argv form", () => {
+  let passcodeSet = false;
+  const seen = [];
+  const handler = (cmd) => {
+    seen.push(cmd);
+    if (cmd === "sevyn update status") return "0\nversion=1 channel=nightly active=A\n";
+    if (cmd === "sevyn ai list")
+      return "0\nselected=echo-ai backends=echo-ai,plan-ai,muse-ai\n";
+    if (cmd === "sevyn code status")
+      return "0\nrunning: yes\nserving: yes\nversion: 4.105.0\nterminal-shell: /usr/local/bin/sevyn\n";
+    if (cmd === "sevyn ai relay status")
+      return "0\nrelay agent: disabled\nagent: not running\npaired: unpaired\ndaemon relay: off\n";
+    if (cmd === "sevyn lock status")
+      return passcodeSet
+        ? "0\npasscode: yes\nlocked: no\n"
+        : "0\npasscode: no\nlocked: no\n";
+    if (cmd.startsWith("sevyn lock set-passcode")) {
+      passcodeSet = true;
+      return "0\npasscode set\n";
+    }
+    if (cmd === "sevyn lock clear-passcode") {
+      passcodeSet = false;
+      return "0\npasscode cleared\n";
+    }
+    return "0\n";
+  };
+  loadAs(
+    {
+      id: "settings",
+      name: "Settings",
+      color: "#6b7280",
+      glyph: "S",
+      permissions: ["cli.exec"],
+    },
+    settingsBundle,
+    handler,
+  );
+  tapText("Privacy & Security", 13);
+  let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(texts.includes("Passcode: not set"), "unset status shown");
+  // Mismatch first: the local check catches it before any exec.
+  tapText("New passcode", 13);
+  type("123456");
+  tapText("Confirm passcode", 13);
+  type("654321");
+  tapText("Set passcode", 13);
+  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(
+    texts.some((t) => t.includes("The new passcodes do not match.")),
+    "mismatch error shown, texts=" + JSON.stringify(texts),
+  );
+  assert.ok(
+    !seen.some((c) => c.includes("lock set-passcode")),
+    "mismatch never reaches the CLI, seen=" + JSON.stringify(seen),
+  );
+  // The real set: masked in the field, argv form on the wire.
+  tapText("New passcode", 13);
+  type("123456");
+  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(
+    texts.some((t) => t === "•".repeat(6)),
+    "typed code shown masked, texts=" + JSON.stringify(texts),
+  );
+  tapText("Confirm passcode", 13);
+  type("123456");
+  tapText("Set passcode", 13);
+  assert.ok(
+    seen.includes('sevyn lock set-passcode "123456" "123456"'),
+    "set calls the argv form, seen=" + JSON.stringify(seen),
+  );
+  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(
+    texts.some((t) => t.includes("Passcode set.")),
+    "set confirmed, texts=" + JSON.stringify(texts),
+  );
+  assert.ok(texts.includes("Passcode: set"), "status re-read after set");
+  assert.ok(
+    Sevyn._logs.includes("SETTINGS passcode=set"),
+    "set logged without the code, logs=" + JSON.stringify(Sevyn._logs),
+  );
+  // Change flow: the current field appears once a code is set.
+  assert.ok(texts.includes("Current passcode"), "current field shown once set");
+  tapText("Current passcode", 13);
+  type("123456");
+  tapText("New passcode", 13);
+  type("654321");
+  tapText("Confirm passcode", 13);
+  type("654321");
+  tapText("Change passcode", 13);
+  assert.ok(
+    seen.includes('sevyn lock set-passcode "123456" "654321" "654321"'),
+    "change calls the 3-arg form, seen=" + JSON.stringify(seen),
+  );
+  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(
+    texts.some((t) => t.includes("Passcode changed.")),
+    "change confirmed, texts=" + JSON.stringify(texts),
+  );
+  assert.ok(
+    Sevyn._logs.includes("SETTINGS passcode=changed"),
+    "change logged without the code",
+  );
+  // Clear flow: two-step confirm, then the record is gone.
+  tapText("Turn Off Passcode", 13);
+  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(
+    texts.some((t) => t.includes("Turning off the passcode means")),
+    "clear confirm dialog shown, texts=" + JSON.stringify(texts),
+  );
+  tapText("Turn Off", 13);
+  assert.ok(
+    seen.includes("sevyn lock clear-passcode"),
+    "clear called, seen=" + JSON.stringify(seen),
+  );
+  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(
+    texts.some((t) => t.includes("Passcode turned off.")),
+    "clear confirmed, texts=" + JSON.stringify(texts),
+  );
+  assert.ok(texts.includes("Passcode: not set"), "status re-read after clear");
+  assert.ok(
+    Sevyn._logs.includes("SETTINGS passcode=cleared"),
+    "clear logged without the code",
   );
 });
 

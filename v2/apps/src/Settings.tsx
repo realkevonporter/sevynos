@@ -41,10 +41,12 @@
 // never guessed. Sound drives the real system volume — `sevyn
 // volume set <n>` (statusd, the tray's source of truth) plus
 // SevynAudio.setHardwareVolume (audiod MIXERVOLUME) — read back
-// through SevynAudio.status(). Notifications, Privacy & Security
-// and Accessibility have no underlying setting yet (no Do Not
-// Disturb, per-app permission store, text-scale or high-contrast
-// verb exists), so they are honest placeholders, not fake controls.
+// through SevynAudio.status(). Notifications and Accessibility
+// have no underlying setting yet (no Do Not Disturb, text-scale or
+// high-contrast verb exists), so they are honest placeholders, not
+// fake controls. Privacy & Security has backing now: the passcode
+// section drives `sevyn lock` (see readPasscodeStatus) — there is
+// no per-app permission store yet, so that part stays out.
 //
 // Changes a real, persisted system value: the update channel
 // (nightly vs stable), written to /data/update-config.json through
@@ -239,6 +241,28 @@ function writeDisplayOutputsPref(map: Record<string, string>): boolean {
 function readChannel(): string {
   const { out } = runCli("sevyn update status");
   return parseField(out, "channel") ?? "unknown";
+}
+
+// Passcode (P4): the lock screen's gate. `sevyn lock status`
+// prints only `passcode:` + `locked:` — no secret material in the
+// output — so the pane can read it on mount like every other
+// reader here. "unknown" when the read itself fails (the harness
+// stub answers nothing for unhandled commands); the pane renders
+// the set form anyway and says the state could not be read.
+type PasscodeState = "set" | "unset" | "corrupt" | "unknown";
+function readPasscodeStatus(): PasscodeState {
+  const { code, out } = runCli("sevyn lock status");
+  if (code !== 0) return "unknown";
+  switch (parseField(out, "passcode")) {
+    case "yes":
+      return "set";
+    case "no":
+      return "unset";
+    case "corrupt":
+      return "corrupt";
+    default:
+      return "unknown";
+  }
 }
 
 function readAi(): { selected: string; backends: string[]; godMode: boolean } {
@@ -825,6 +849,22 @@ export function Settings(): React.ReactElement {
   const [muted, setMuted] = React.useState<boolean>(false);
   const [preMuteVolume, setPreMuteVolume] = React.useState<number>(100);
   const [soundMessage, setSoundMessage] = React.useState<string>("");
+  // Passcode (P4): the device lock code. The fields hold the codes
+  // only until the attempt returns, then they are cleared — the
+  // code is never left sitting in state, never logged (the audit
+  // line carries only set/changed/cleared), and never echoed (the
+  // inputs are secureTextEntry). The apply calls the argv form of
+  // `sevyn lock set-passcode` — the same verb the Terminal app
+  // calls, one backend — because the exec bridge gives the child
+  // stdin /dev/null and no prompt can be read there.
+  const [passcodeState, setPasscodeState] = React.useState<PasscodeState>(() =>
+    readPasscodeStatus(),
+  );
+  const [passcodeCurrent, setPasscodeCurrent] = React.useState<string>("");
+  const [passcodeNew, setPasscodeNew] = React.useState<string>("");
+  const [passcodeConfirm, setPasscodeConfirm] = React.useState<string>("");
+  const [passcodeClearConfirm, setPasscodeClearConfirm] = React.useState<boolean>(false);
+  const [passcodeMessage, setPasscodeMessage] = React.useState<string>("");
 
   function setChannelTo(next: string): void {
     const { code } = runCli("sevyn update channel " + next);
@@ -1433,6 +1473,8 @@ export function Settings(): React.ReactElement {
         return powerMessage;
       case "sound":
         return soundMessage;
+      case "privacy":
+        return passcodeMessage;
       default:
         return "";
     }
@@ -2751,6 +2793,203 @@ export function Settings(): React.ReactElement {
     );
   }
 
+  // Passcode (P4): map the CLI's first output line to the pane's
+  // honest error. Anything unrecognized falls back to the raw line
+  // (never a guessed message, never the code — the CLI never
+  // prints one).
+  function passcodeErrorMessage(out: string): string {
+    const first = out.split("\n").find((l) => l.trim() !== "") ?? "";
+    if (first.includes("passcodes do not match"))
+      return "The new passcodes do not match.";
+    if (first.includes("exactly 6 digits")) return "Passcode must be exactly 6 digits.";
+    if (first.includes("current passcode is incorrect"))
+      return "The current passcode is incorrect.";
+    if (first.includes("already set"))
+      return "A passcode is already set — enter the current one first.";
+    if (first.includes("unreadable"))
+      return "The passcode record is unreadable. Turn it off below, then set a new one.";
+    if (first !== "") return first;
+    return "Could not set the passcode.";
+  }
+
+  function refreshPasscodeState(): void {
+    setPasscodeState(readPasscodeStatus());
+  }
+
+  function applyPasscode(): void {
+    // Local check first: the confirm must match before anything
+    // reaches the CLI, so a typo costs a retype, not a failed
+    // write. The CLI re-checks (same texts) — the backend stays
+    // the authority.
+    if (passcodeNew !== passcodeConfirm) {
+      setPasscodeMessage("The new passcodes do not match.");
+      setPasscodeNew("");
+      setPasscodeConfirm("");
+      return;
+    }
+    const cmd =
+      passcodeState === "set"
+        ? "sevyn lock set-passcode " +
+          q(passcodeCurrent) +
+          " " +
+          q(passcodeNew) +
+          " " +
+          q(passcodeConfirm)
+        : "sevyn lock set-passcode " + q(passcodeNew) + " " + q(passcodeConfirm);
+    const { code, out } = runCli(cmd);
+    const wasSet = passcodeState === "set";
+    setPasscodeCurrent("");
+    setPasscodeNew("");
+    setPasscodeConfirm("");
+    if (code === 0) {
+      setPasscodeMessage(wasSet ? "Passcode changed." : "Passcode set.");
+      Sevyn.log("SETTINGS passcode=" + (wasSet ? "changed" : "set"));
+      refreshPasscodeState();
+    } else {
+      setPasscodeMessage(passcodeErrorMessage(out));
+    }
+  }
+
+  function clearPasscode(): void {
+    const { code, out } = runCli("sevyn lock clear-passcode");
+    setPasscodeClearConfirm(false);
+    if (code === 0) {
+      setPasscodeMessage("Passcode turned off.");
+      Sevyn.log("SETTINGS passcode=cleared");
+      refreshPasscodeState();
+    } else {
+      setPasscodeMessage(passcodeErrorMessage(out));
+    }
+  }
+
+  function renderPrivacyPane(): React.ReactElement {
+    const isSet = passcodeState === "set";
+    const digitsOnly = (s: string): string => s.replace(/[^0-9]/g, "").slice(0, 6);
+    const canApply =
+      passcodeNew.length === 6 &&
+      passcodeConfirm.length === 6 &&
+      (passcodeState !== "set" || passcodeCurrent.length === 6);
+    const inputStyle = {
+      height: 32,
+      backgroundColor: colors.elevated,
+      borderRadius: 6,
+      paddingLeft: 12,
+      paddingRight: 12,
+      marginTop: 8,
+      ...typeStyle("body"),
+      color: colors.textPrimary,
+    };
+    return (
+      <View>
+        {paneTitle(
+          "Privacy & Security",
+          "The passcode unlocks this device on the lock screen. There is no per-app permission store yet.",
+        )}
+        {card(
+          <>
+            <Text style={{ ...typeStyle("body"), color: colors.textPrimary }}>
+              {passcodeState === "set"
+                ? "Passcode: set"
+                : passcodeState === "unset"
+                  ? "Passcode: not set"
+                  : passcodeState === "corrupt"
+                    ? "Passcode: record unreadable"
+                    : "Passcode: could not be read"}
+            </Text>
+            <Text
+              style={{ ...typeStyle("body"), color: colors.textSecondary, marginTop: 4 }}
+            >
+              {passcodeState === "corrupt"
+                ? "The record cannot be read. Turn it off below to clear it, then set a new one."
+                : "The lock screen asks for this code. It is stored salted and hashed, and never shown here."}
+            </Text>
+          </>,
+        )}
+        {passcodeState === "corrupt"
+          ? null
+          : card(
+              <>
+                {isSet ? (
+                  <>
+                    <Text style={{ ...typeStyle("body"), color: colors.textPrimary }}>
+                      Current passcode:
+                    </Text>
+                    <TextInput
+                      value={passcodeCurrent}
+                      onChangeText={(t: string) => setPasscodeCurrent(digitsOnly(t))}
+                      placeholder="Current passcode"
+                      secureTextEntry={true}
+                      style={inputStyle}
+                    />
+                  </>
+                ) : null}
+                <Text
+                  style={{
+                    ...typeStyle("body"),
+                    color: colors.textPrimary,
+                    marginTop: isSet ? 12 : 0,
+                  }}
+                >
+                  New passcode:
+                </Text>
+                <TextInput
+                  value={passcodeNew}
+                  onChangeText={(t: string) => setPasscodeNew(digitsOnly(t))}
+                  placeholder="New passcode"
+                  secureTextEntry={true}
+                  style={inputStyle}
+                />
+                <Text
+                  style={{
+                    ...typeStyle("body"),
+                    color: colors.textPrimary,
+                    marginTop: 12,
+                  }}
+                >
+                  Confirm passcode:
+                </Text>
+                <TextInput
+                  value={passcodeConfirm}
+                  onChangeText={(t: string) => setPasscodeConfirm(digitsOnly(t))}
+                  placeholder="Confirm passcode"
+                  secureTextEntry={true}
+                  style={inputStyle}
+                />
+                <View style={{ flexDirection: "row", marginTop: 12 }}>
+                  {primaryButton(
+                    isSet ? "Change passcode" : "Set passcode",
+                    applyPasscode,
+                    !canApply,
+                  )}
+                </View>
+              </>,
+            )}
+        {isSet || passcodeState === "corrupt" ? (
+          <View style={{ marginTop: 12 }}>
+            {secondaryButton("Turn Off Passcode", () => setPasscodeClearConfirm(true))}
+          </View>
+        ) : null}
+        {passcodeClearConfirm
+          ? dialogCard(
+              <>
+                <Text style={{ ...typeStyle("body"), color: colors.textPrimary }}>
+                  Turning off the passcode means the lock screen will not ask for one. The
+                  device will lock without a code.
+                </Text>
+                <View style={{ flexDirection: "row", marginTop: 12 }}>
+                  {dialogButton("Cancel", false, "", () =>
+                    setPasscodeClearConfirm(false),
+                  )}
+                  <View style={{ width: 12 }} />
+                  {dialogButton("Turn Off", true, accentFill, () => clearPasscode())}
+                </View>
+              </>,
+            )
+          : null}
+      </View>
+    );
+  }
+
   function renderAgentPane(): React.ReactElement {
     return (
       <View>
@@ -3417,11 +3656,7 @@ export function Settings(): React.ReactElement {
           "SevynOS does not expose a Do Not Disturb or banner setting yet, so there is nothing to configure here.",
         );
       case "privacy":
-        return placeholderPane(
-          "Privacy & Security",
-          "Privacy & Security is not available yet.",
-          "SevynOS does not expose a per-app permission store yet, so there is nothing to configure here. AI actions are logged in AI Activity.",
-        );
+        return renderPrivacyPane();
       case "accessibility":
         return placeholderPane(
           "Accessibility",
