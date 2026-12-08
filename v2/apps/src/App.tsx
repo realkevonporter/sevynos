@@ -11,7 +11,7 @@
 // glyph tile: a working calculator, a real month calendar, notes
 // backed by /data/notes via `sevyn files`, the store listing the
 // actually installed apps, and honest designed states (no fake
-// content) for photos, camera, and messages. Music is a real app
+// content) for camera and messages. Music is a real app
 // with its own bundle (src/Music.tsx) — it no longer renders here.
 //
 // The close X calls Sevyn.closeApp(): the host exits 0 and appd
@@ -25,8 +25,6 @@ import {
   getStatusSnapshot,
   subscribeApps,
   getAppsSnapshot,
-  subscribeSurfaceSize,
-  getSurfaceSizeSnapshot,
 } from "../../rn/renderer/sevyn-renderer";
 import { runCli } from "./cli";
 import { getOpenFile, subscribeOpenFile } from "./open-file";
@@ -1846,70 +1844,6 @@ function Store(): React.ReactElement {
   );
 }
 
-function countPhotos(): number {
-  const { code, out } = runCli("sevyn files list /data");
-  if (code !== 0) return 0;
-  let n = 0;
-  for (const line of out.split("\n")) {
-    if (!line.startsWith("f ")) continue;
-    const name = line.slice(2).toLowerCase();
-    if (
-      name.endsWith(".png") ||
-      name.endsWith(".jpg") ||
-      name.endsWith(".jpeg") ||
-      name.endsWith(".webp")
-    )
-      n++;
-  }
-  return n;
-}
-
-// --- Photos: the image an open-with delivery named, or the honest
-// empty state. The host Image loads a PNG from any path, so a .png
-// opened from Files displays here. JPEGs open in the Browser (the
-// host has no JPEG decoder yet), so this viewer only ever receives
-// PNGs through the association. The image fills the window edge to
-// edge with cover-fit (the painter crops the source to the window
-// aspect, so the photo keeps its aspect instead of stretching), and
-// the box follows the live surface size (the Files.tsx
-// useSyncExternalStore pattern) so a resize re-renders it.
-function PhotosViewer(): React.ReactElement {
-  const [open, setOpen] = React.useState<string | null>(() => getOpenFile());
-  const surfaceSize = React.useSyncExternalStore(
-    subscribeSurfaceSize,
-    getSurfaceSizeSnapshot,
-  );
-  React.useEffect(() => {
-    subscribeOpenFile((p) => setOpen(p));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-  if (open === null) {
-    const n = countPhotos();
-    return (
-      <EmptyState
-        glyph={Sevyn.appGlyph}
-        color={Sevyn.appColor}
-        title={n === 0 ? "No photos yet" : n + (n === 1 ? " photo" : " photos")}
-        body={
-          n === 0
-            ? "Photos saved on this device will appear here."
-            : "Photos found on this device."
-        }
-      />
-    );
-  }
-  return (
-    <Image
-      source={open}
-      resizeMode="cover"
-      style={{
-        width: surfaceSize.width,
-        height: surfaceSize.height,
-      }}
-    />
-  );
-}
-
 export function App(): React.ReactElement {
   const { colors } = useTheme();
   const permitted = Sevyn.hasPermission("status.read");
@@ -1927,8 +1861,6 @@ export function App(): React.ReactElement {
     body = <Notes />;
   } else if (id === "store") {
     body = <Store />;
-  } else if (id === "photos") {
-    body = <PhotosViewer />;
   } else if (id === "messages") {
     body = (
       <EmptyState

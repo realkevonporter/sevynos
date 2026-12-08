@@ -6,12 +6,12 @@
 // appColor/appGlyph), so make-bundles.py packages the same app.hbc
 // under twelve different manifests.
 //
-// Usage: node build-app.mjs [--entry app|crash|terminal|settings|files|browser|comms|installer|camera|music|mini-player|store]
+// Usage: node build-app.mjs [--entry app|crash|terminal|settings|files|browser|comms|installer|camera|music|mini-player|store|photos]
 //                            [--hermesc <path>] [--out <dir>]
 //   --entry: app (default) builds src/main.tsx -> app.hbc;
 //            crash builds src/crash-main.tsx -> crash.hbc;
-//            terminal|settings|files|browser|comms|installer|camera|music|mini-player|store build
-//            src/<entry>-main.tsx -> <entry>.hbc.
+//            terminal|settings|files|browser|comms|installer|camera|music|mini-player|store|photos
+//            build src/<entry>-main.tsx -> <entry>.hbc.
 //   --hermesc: path to hermesc (from the Hermes build in build-deps.sh).
 //              Without it, only the .js is produced (hermesc runs in CI).
 //   --out: output dir (default: dist).
@@ -44,6 +44,7 @@ const ENTRIES = [
   "music",
   "mini-player",
   "store",
+  "photos",
 ];
 if (!ENTRIES.includes(entry)) {
   console.error("--entry must be one of " + ENTRIES.join("|") + ", got " + entry);

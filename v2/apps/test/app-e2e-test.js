@@ -2,7 +2,7 @@
 // End-to-end Node test for the built app bundles (dist/app.js,
 // dist/terminal.js, dist/settings.js, dist/files.js, dist/browser.js,
 // dist/comms.js, dist/camera.js, dist/music.js, dist/mini-player.js,
-// dist/store.js)
+// dist/store.js, dist/photos.js)
 // (dist/crash.js). Loads the app bundle with the mock Sevyn host as
 // several apps — files (status.read granted, the fallback screen)
 // and notes/calculator/calendar (the M9 real screens; the store id
@@ -65,6 +65,18 @@
 // unmount alone does not flush the effect cleanup in this harness),
 // so no check needs a Stop first.
 //
+// The Photos bundle (redesign, REPORT.md §7) loads with cli.exec and
+// a canned `sevyn files` handler: the mount scan lists /data/photos
+// (recursive) plus /data top-level files, favourites + user albums
+// persist in /data/photos/.photos-library.json, and the checks drive
+// the library grid, Albums, the viewer (tap + Right/Esc keys),
+// search filtering, selection + delete, and favourite/share. The
+// viewer keyboard goes through the renderer's setAppKeyHandler slot
+// (the Browser's app-shortcut slot, offered after the focused
+// TextInput — in the viewer no input is focused, so the handler owns
+// every key; the pointer flush after the tap runs the registering
+// effect before the key is fired, like every other effect in this
+// harness).
 // Run: node test/app-e2e-test.js   (from v2/apps, after npm run build)
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -113,6 +125,10 @@ const miniPlayerBundle = fs.readFileSync(
 );
 const storeBundle = fs.readFileSync(
   path.join(__dirname, "..", "dist", "store.js"),
+  "utf8",
+);
+const photosBundle = fs.readFileSync(
+  path.join(__dirname, "..", "dist", "photos.js"),
   "utf8",
 );
 const crashBundle = fs.readFileSync(
@@ -1867,7 +1883,14 @@ check("files: lists a real directory, navigates into it", () => {
 // sits above the label, the wrapper emits no rect).
 function gridCellRect(name) {
   const present = Sevyn._presents[Sevyn._presents.length - 1];
-  const text = present.ops.find((o) => o.type === "text" && o.text === name);
+  // The selection header titles the selection with the same name and
+  // renders before the grid, so the bare find() returned the header
+  // title (no hit rect there) once a cell was selected — the cell
+  // label is the last match (the rename dialog's button below uses
+  // the same last-match rule for duplicate labels). Pre-existing
+  // failure on main.
+  const matches = present.ops.filter((o) => o.type === "text" && o.text === name);
+  const text = matches[matches.length - 1];
   assert.ok(text, `grid cell text ${JSON.stringify(name)} found`);
   const cx = text.x + text.w / 2;
   const cy = text.y + text.h / 2;
@@ -1935,11 +1958,16 @@ check("files: grid toggle switches to icon cells and persists", () => {
   // than files at the same height — the accent-coloured icon, not a
   // coloured rect: the glyph underneath is only the fallback).
   const present = Sevyn._presents[Sevyn._presents.length - 1];
+  // The sidebar's Home favorite draws the same folder PNG at 24px
+  // and comes first in op order, so the bare find() returned it (29
+  // wide) instead of the grid cell's staged 64px icon — restrict the
+  // find to the 64px-tall icon (pre-existing failure on main).
   const tile = present.ops.find(
     (o) =>
       o.type === "image" &&
       typeof o.asset === "string" &&
-      o.asset.endsWith("/file-icons/folder-violet.png"),
+      o.asset.endsWith("/file-icons/folder-violet.png") &&
+      o.h === 64,
   );
   assert.ok(tile, "folder icon presented");
   assert.equal(tile.w, 76, "folder icon is 76 wide at 64 tall");
@@ -2276,12 +2304,19 @@ check("files: marquee select drags a rectangle, Shift adds, click still clears",
   // same band with Shift held — alpha stays selected.
   pressRect(rows[1]);
   assert.ok(statusText().includes("Selected alpha"), "plain click selects alpha");
-  drag(x, yStart, x, yEnd, { shift: true });
+  // The selection header shifts the list down 40px, so the band
+  // coordinates cached above are stale — re-read the rows (the
+  // first drag's band was right only because no header was up yet).
+  // Pre-existing failure on main.
+  const rows2 = rowRects();
+  const yStart2 = rows2[4].y + rows2[4].h + 40;
+  const yEnd2 = rows2[3].y + 10;
+  drag(x, yStart2, x, yEnd2, { shift: true });
   assert.ok(statusText().includes("Selected 3 items"), "Shift-marquee adds");
   assert.equal(selectedRowCount(), 3, "alpha + gamma + delta highlighted");
   // A press released without dragging is a click on empty space and
   // clears the selection.
-  drag(x, yStart, x, yStart + 2);
+  drag(x, yStart2, x, yStart2 + 2);
   assert.ok(statusText().includes("Selection cleared."), "click without drag clears");
   assert.equal(selectedRowCount(), 0, "no rows highlighted after clear");
 });
@@ -2426,18 +2461,26 @@ check(
     );
     // An incoming drop from another client lands on alpha through the
     // same commit: the paths arrive with the drop event.
+    // The click above selected gamma, so the selection header shifted
+    // the list down 40px — the alpha centre cached at the top now
+    // points at the ".." row (a drop there lands in /data, where the
+    // file already lives, so nothing moved). Re-read the rows for the
+    // incoming drop; the drop's navigate clears the selection, so the
+    // cached rows are valid again for the handoff steps below.
+    // Pre-existing failure on main.
+    const alphaNow = centre(rowRects()[1]);
     const before = moved.length;
     Sevyn._handlers.dragDrop({
       type: "enter",
-      x: alpha.x,
-      y: alpha.y,
+      x: alphaNow.x,
+      y: alphaNow.y,
       mimes: ["text/uri-list"],
     });
     assert.equal(hoverRowCount(), 1, "incoming drag highlights alpha");
     Sevyn._handlers.dragDrop({
       type: "drop",
-      x: alpha.x,
-      y: alpha.y,
+      x: alphaNow.x,
+      y: alphaNow.y,
       paths: ["/data/other.txt"],
     });
     assert.equal(moved.length, before + 1, "incoming drop moves one file");
@@ -3026,7 +3069,12 @@ function smallestRectAt(x, y) {
 // The rect of a file row, found from its name text.
 function fileRowRect(name) {
   const present = Sevyn._presents[Sevyn._presents.length - 1];
-  const text = present.ops.find((o) => o.type === "text" && o.text === name);
+  // Same selection-header duplication as gridCellRect above: the
+  // header titles the selection with the same name and renders before
+  // the rows, so take the last match (the row label). Pre-existing
+  // failure on main.
+  const matches = present.ops.filter((o) => o.type === "text" && o.text === name);
+  const text = matches[matches.length - 1];
   assert.ok(text, `file row text ${JSON.stringify(name)} found`);
   const cx = text.x + text.w / 2;
   const cy = text.y + text.h / 2;
@@ -4330,6 +4378,237 @@ check("camera (exec throws at mount): still paints, no blank window", () => {
   assert.ok(
     Sevyn._logs.some((l) => l.startsWith("CAMERA status read failed")),
     "throw logged, logs=" + JSON.stringify(Sevyn._logs),
+  );
+});
+
+// --- Photos (redesign, REPORT.md §7) ------------------------------------
+// The mount scan reads /data/photos (recursive to depth 3) plus /data
+// top-level files; dates come from file names, so the fixture mixes
+// dated and dateless names. The library JSON is absent by default
+// (the cat answers 1), so favourites + albums start empty.
+const PHOTOS_FILES = {
+  "/data/photos": [
+    "IMG_20261207_b.png",
+    "IMG_20261207_a.jpg",
+    "IMG_20261201_a.jpg",
+    "holiday.png",
+    "clip.mp4",
+  ],
+  "/data": ["IMG_20261205_top.jpg"],
+};
+
+function photosHandler(opts) {
+  const library = (opts && opts.library) || null;
+  const writes = (opts && opts.writes) || [];
+  const deletes = (opts && opts.deletes) || [];
+  return (cmd) => {
+    if (cmd === "sevyn settings get mode") return "0\nmode=light\n";
+    if (cmd === "sevyn settings get accent") return "0\naccent=violet\n";
+    if (cmd === "sevyn files list /data/photos")
+      return "0\n" + PHOTOS_FILES["/data/photos"].map((f) => "f " + f + "\n").join("");
+    if (cmd === "sevyn files list /data")
+      return "0\n" + PHOTOS_FILES["/data"].map((f) => "f " + f + "\n").join("");
+    if (cmd === 'sevyn files cat "/data/photos/.photos-library.json"')
+      return library === null ? "1\n" : "0\n" + library;
+    if (cmd === "sevyn files mkdir /data/photos") return "0\n";
+    if (cmd.startsWith('sevyn files write "/data/photos/.photos-library.json" ')) {
+      writes.push(cmd);
+      return "0\n";
+    }
+    if (cmd.startsWith("sevyn files delete ")) {
+      deletes.push(cmd);
+      return "0\n";
+    }
+    if (cmd.startsWith("sevyn files clipboard set copy ")) return "0\n";
+    return "0\n";
+  };
+}
+
+function loadPhotosAs(handler) {
+  return loadAs(
+    {
+      id: "photos",
+      name: "Photos",
+      color: "#f59e0b",
+      glyph: "P",
+      permissions: ["cli.exec"],
+    },
+    photosBundle,
+    handler,
+  );
+}
+
+// Tap a library cell by its file-name label: the cell is the
+// smallest hit rect containing the label centre (the ScrollView
+// behind it owns onPress too, so tapText's first-rect search would
+// hit the ScrollView instead).
+function tapPhotoCell(name) {
+  const present = Sevyn._presents[Sevyn._presents.length - 1];
+  const text = present.ops.find((o) => o.type === "text" && o.text === name);
+  assert.ok(text, `photo cell text ${JSON.stringify(name)} found`);
+  const rect = smallestRectAt(text.x + text.w / 2, text.y + text.h / 2);
+  Sevyn._handlers.pointer({
+    type: "button",
+    x: text.x + text.w / 2,
+    y: text.y + text.h / 2,
+    button: 1,
+    pressed: true,
+    nodeId: rect.nodeId,
+  });
+}
+
+// Tap a viewer control by its label: the viewer canvas is a
+// whole-window Pressable emitted before the toolbar, so tapText's
+// first-rect search would hit the canvas — use the smallest hit
+// rect containing the label centre, like tapPhotoCell.
+function tapViewerText(label, fontSize) {
+  const present = Sevyn._presents[Sevyn._presents.length - 1];
+  const text = present.ops.find(
+    (o) => o.type === "text" && o.text === label && o.fontSize === fontSize,
+  );
+  assert.ok(text, `viewer text ${JSON.stringify(label)} found`);
+  const rect = smallestRectAt(text.x + text.w / 2, text.y + text.h / 2);
+  Sevyn._handlers.pointer({
+    type: "button",
+    x: text.x + text.w / 2,
+    y: text.y + text.h / 2,
+    button: 1,
+    pressed: true,
+    nodeId: rect.nodeId,
+  });
+}
+
+check("photos: library groups by day, PNG paints, JPG is an honest tile", () => {
+  loadPhotosAs(photosHandler());
+  const texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(texts.includes("December 7, 2026"), "Dec 7 group shown");
+  assert.ok(texts.includes("2 photos"), "Dec 7 count shown");
+  assert.ok(texts.includes("December 5, 2026"), "top-level /data photo grouped");
+  assert.ok(texts.includes("December 1, 2026"), "Dec 1 group shown");
+  assert.ok(texts.includes("Undated"), "dateless group shown");
+  assert.ok(texts.includes("Library"), "Library segment shown");
+  assert.ok(texts.includes("Albums"), "Albums segment shown");
+  assert.ok(texts.includes("Memories"), "Memories segment shown");
+  assert.ok(texts.includes("6 photos"), "status bar counts the library");
+  // The PNG is a real image op; the JPG has no decoder yet, so it
+  // renders its honest type tile instead of a fake thumbnail.
+  const present = Sevyn._presents[Sevyn._presents.length - 1];
+  const png = present.ops.find(
+    (o) => o.type === "image" && o.asset === "/data/photos/IMG_20261207_b.png",
+  );
+  assert.ok(png, "PNG tile is a real image op");
+  assert.ok(texts.includes("JPG"), "JPG tile says JPG");
+});
+
+check("photos: empty library shows the honest empty state", () => {
+  const emptyHandler = (cmd) => {
+    if (cmd === "sevyn settings get mode") return "0\nmode=light\n";
+    if (cmd === "sevyn settings get accent") return "0\naccent=violet\n";
+    if (cmd === "sevyn files list /data/photos") return "0\n";
+    if (cmd === "sevyn files list /data") return "0\n";
+    if (cmd === 'sevyn files cat "/data/photos/.photos-library.json"') return "1\n";
+    return "0\n";
+  };
+  loadPhotosAs(emptyHandler);
+  const texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(texts.includes("No photos yet"), "empty title shown");
+  assert.ok(texts.includes("Import from Files…"), "import action shown");
+  tapText("Import from Files…", 13);
+  assert.ok(
+    Sevyn._logs.includes("LAUNCH files"),
+    "import launches Files, logs=" + JSON.stringify(Sevyn._logs),
+  );
+});
+
+check("photos: Albums shows smart albums; Videos opens its detail", () => {
+  loadPhotosAs(photosHandler());
+  tapText("Albums", 13);
+  let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(texts.includes("Smart Albums"), "smart shelf shown");
+  assert.ok(texts.includes("Favourites"), "Favourites smart album shown");
+  assert.ok(texts.includes("Recents"), "Recents smart album shown");
+  assert.ok(texts.includes("Screenshots"), "Screenshots smart album shown");
+  assert.ok(texts.includes("Videos"), "Videos smart album shown");
+  assert.ok(texts.includes("Your Albums"), "user albums section shown");
+  assert.ok(
+    texts.includes("No albums yet — tap + New Album to make one."),
+    "no user albums yet",
+  );
+  tapText("Videos", 13);
+  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(texts.includes("clip.mp4"), "Videos detail lists the clip");
+  assert.ok(!texts.includes("IMG_20261207_a.jpg"), "Videos detail excludes photos");
+});
+
+check("photos: viewer opens on tap, Right steps, Esc closes", () => {
+  loadPhotosAs(photosHandler());
+  tapPhotoCell("IMG_20261207_b.png");
+  let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(texts.includes("‹ Library"), "viewer top bar shown");
+  assert.ok(texts.includes("Info"), "viewer Info button shown");
+  assert.ok(texts.includes("Edit"), "viewer toolbar shown");
+  // Newest first: b.png, then a.jpg.
+  Sevyn._handlers.key({ key: 106, pressed: true }); // Right
+  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(texts.includes("IMG_20261207_a.jpg"), "Right steps to the next photo");
+  assert.ok(!texts.includes("IMG_20261207_b.png"), "previous photo left the viewer");
+  pressEscape();
+  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(texts.includes("December 7, 2026"), "Esc closes back to the library");
+});
+
+check("photos: search Media Types filter narrows to videos", () => {
+  loadPhotosAs(photosHandler());
+  tapText("Search", 13);
+  let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(texts.includes("6 results"), "all photos match an empty query");
+  tapText("Media Types", 13);
+  tapText("Videos", 13);
+  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(texts.includes("1 result"), "one video in the fixture");
+  assert.ok(texts.includes("clip.mp4"), "the video is shown");
+  assert.ok(!texts.includes("IMG_20261207_a.jpg"), "photos are filtered out");
+});
+
+check("photos: Select mode + Delete asks, then deletes one photo", () => {
+  const deletes = [];
+  loadPhotosAs(photosHandler({ deletes }));
+  tapText("Select", 13);
+  tapPhotoCell("IMG_20261207_b.png");
+  let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(texts.includes("1 selected"), "selection counted");
+  assert.ok(texts.includes("Add to Album"), "floating bar shown");
+  assert.ok(texts.includes("Share"), "Share action shown");
+  tapText("Delete", 13);
+  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(texts.includes("Delete 1?"), "delete confirm shown");
+  tapText("Delete", 13);
+  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(!texts.includes("IMG_20261207_b.png"), "deleted photo left the library");
+  assert.ok(texts.includes("Deleted 1 photo."), "delete status shown");
+  assert.ok(
+    deletes.some((c) => c === 'sevyn files delete "/data/photos/IMG_20261207_b.png"'),
+    "delete CLI issued, deletes=" + JSON.stringify(deletes),
+  );
+});
+
+check("photos: viewer Favourite persists, Share stages the clipboard", () => {
+  const writes = [];
+  loadPhotosAs(photosHandler({ writes }));
+  tapPhotoCell("IMG_20261207_b.png");
+  tapViewerText("♥", 20);
+  assert.ok(
+    writes.some((c) =>
+      c.startsWith('sevyn files write "/data/photos/.photos-library.json" '),
+    ),
+    "favourite persisted, writes=" + JSON.stringify(writes),
+  );
+  tapViewerText("Share", 13);
+  assert.ok(
+    Sevyn._logs.includes(
+      'EXEC sevyn files clipboard set copy "/data/photos" "IMG_20261207_b.png" file',
+    ),
+    "share staged the clipboard, logs=" + JSON.stringify(Sevyn._logs),
   );
 });
 
