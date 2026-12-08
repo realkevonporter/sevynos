@@ -214,17 +214,22 @@ def main():
 
     def make_bundle(out_path, *, app_id, name, version="1.0.0",
                     system=False, protected=False, permissions=None,
-                    sign=False, single_instance=True):
+                    sign=False, single_instance=True, native=False,
+                    binary=None):
         import hashlib
         entry = b"FAKE-HBC-" + app_id.encode()
         manifest = {
             "id": app_id, "name": name, "version": version,
-            "entry": "app.hbc", "color": "#3b82f6", "glyph": "F",
+            "entry": "native" if native else "app.hbc",
+            "color": "#3b82f6", "glyph": "F",
             "system": system, "protected": protected,
             "permissions": permissions or [],
             "bundleHash": hashlib.sha256(entry).hexdigest(),
             "singleInstance": single_instance,
         }
+        if native:
+            manifest["native"] = True
+            manifest["binary"] = binary
         if sign:
             signed = (f"sevyn-bundle-v1\n{app_id}\n{version}\n"
                       f"{manifest['bundleHash']}\n").encode()
@@ -264,6 +269,7 @@ def main():
         "SEVYN_PRISTINE_DIR": str(pristine),
         "SEVYN_TRUSTED_KEYS_DIR": str(trusted),
         "SEVYN_RUN_DIR": str(run),
+        "SEVYN_NATIVE_BIN_DIR": str(tmp / "bin"),
         "SEVYN_LOADER": str(loader_bin),
         "SEVYN_HOST": str(fake_host),
         "SEVYN_APPS_SOCK": str(sock_path),
@@ -527,6 +533,83 @@ def main():
             _stopped, _seen = wait_stopped(sub, "files", 0, timeout=5.0)
             check("stress files STOPPED after close-during-launch",
                   _stopped != "", f"saw {_seen}")
+
+        # 11. Native app launch (PR 2): the browser bundle is native,
+        # so appd execs the stock binary directly instead of the RN
+        # host — and falls back to the RN host when the binary is
+        # missing. The binary lives under SEVYN_NATIVE_BIN_DIR.
+        native_bin = tmp / "bin" / "sevyn-browser"
+        native_bin.parent.mkdir(exist_ok=True)
+        native_log = tmp / "fake-native.log"
+        native_bin.write_text(
+            "#!/bin/sh\n"
+            f"echo \"FAKE-NATIVE args: $@\" >> \"{native_log}\"\n"
+            "echo \"NATIVE app running (SEVYNOS_M3_APP_READY) $@\"\n"
+            "exec sleep \"${FAKE_HOST_SLEEP:-300}\"\n")
+        native_bin.chmod(0o755)
+        browser_bundle = tmp / "browser.sevyn"
+        make_bundle(browser_bundle, app_id="browser", name="Browser",
+                    permissions=["cli.exec"], sign=True, native=True,
+                    binary=str(native_bin))
+        c.send(f"INSTALL {browser_bundle}")
+        check("socket INSTALL native browser ok",
+              c.readline() == f"OK installed {browser_bundle}")
+        check("EVENT INSTALLED browser",
+              sub.read_until("EVENT INSTALLED") == "EVENT INSTALLED browser")
+        c.send("LIST")
+        got = [c.readline() for _ in range(5)]
+        browser_line = next(
+            (l for l in got if l.startswith("APP browser|")), "")
+        check("LIST carries native= for the browser",
+              f"|native={native_bin}" in browser_line, browser_line)
+        # LAUNCH browser with an open path: the native binary gets it
+        # as its single positional argument; the RN host is not used.
+        # (The socket protocol requires an absolute path, so a URL
+        # cannot ride LAUNCH — the dock click sends no path.)
+        host_log_before = (fake_host_log.read_text()
+                           if fake_host_log.exists() else "")
+        c.send("LAUNCH browser /data/start.html")
+        check("LAUNCH browser ok",
+              c.readline() == "OK launched browser")
+        check("EVENT LAUNCHED browser",
+              sub.read_until("EVENT LAUNCHED") == "EVENT LAUNCHED browser")
+        check("native binary got the open path as its argument",
+              wait_for(
+                  "native args",
+                  lambda: native_log.exists() and
+                  native_log.read_text().strip().endswith(
+                      "/data/start.html")))
+        check("native launch did not touch the RN host",
+              (fake_host_log.read_text()
+               if fake_host_log.exists() else "") == host_log_before)
+        check("native launch logged", wait_for(
+            "native log",
+            lambda: f"APPD launched browser (native {native_bin}" in
+            log_text()))
+        check("browser pid file written", (run / "browser.pid").exists())
+        c.send("CLOSE browser")
+        check("CLOSE browser ok", c.readline() == "OK closed browser")
+        _stopped, _seen = wait_stopped(sub, "browser", 0)
+        check("browser stopped after close", _stopped != "", f"saw {_seen}")
+        # Fallback: the binary is gone, so the next launch goes
+        # through the RN host with the bundle's app.hbc.
+        native_bin.unlink()
+        c.send("LAUNCH browser")
+        check("LAUNCH browser ok (fallback)",
+              c.readline() == "OK launched browser")
+        check("fallback launch used the RN host", wait_for(
+            "fallback host args",
+            lambda: fake_host_log.exists() and
+            "--app browser" in fake_host_log.read_text()))
+        check("fallback logged", wait_for(
+            "fallback log",
+            lambda: "falling back to RN host" in log_text()))
+        c.send("CLOSE browser")
+        check("CLOSE browser ok (fallback)",
+              c.readline() == "OK closed browser")
+        _stopped, _seen = wait_stopped(sub, "browser", 0)
+        check("browser stopped after fallback close",
+              _stopped != "", f"saw {_seen}")
         c.close()
         sub.close()
     finally:
@@ -556,3 +639,4 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
+

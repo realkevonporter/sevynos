@@ -3,7 +3,8 @@
 
 Builds the loader with the host gcc, then drives the CLI against a
 scratch tree (SEVYN_APPS_DIR / SEVYN_PRISTINE_DIR /
-SEVYN_TRUSTED_KEYS_DIR / SEVYN_RUN_DIR all under a temp dir). Bundles
+SEVYN_TRUSTED_KEYS_DIR / SEVYN_RUN_DIR / SEVYN_NATIVE_BIN_DIR all
+under a temp dir). Bundles
 are built with the stdlib zipfile module; Ed25519 keys come from
 openssl. No QEMU, no Hermes — the CI harness (m3-check) covers the
 guest end to end.
@@ -62,7 +63,8 @@ def make_bundle(out_path, *, app_id="files", name="Files",
                 permissions=None, entry=b"FAKE-HBC", color="#3b82f6",
                 glyph="F", sign_key=None, sign_key_id=None,
                 tamper_hash=False, bad_signature=False,
-                bundle_hash=None, extra_manifest=None):
+                bundle_hash=None, extra_manifest=None, native=False,
+                binary=None):
     """Build a .sevyn zip. sign_key is a dict with 'pub' (32 bytes raw)
     and 'priv' (path to the PEM private key)."""
     if permissions is None:
@@ -75,7 +77,7 @@ def make_bundle(out_path, *, app_id="files", name="Files",
         "id": app_id,
         "name": name,
         "version": version,
-        "entry": "app.hbc",
+        "entry": "native" if native else "app.hbc",
         "color": color,
         "glyph": glyph,
         "system": system,
@@ -83,6 +85,9 @@ def make_bundle(out_path, *, app_id="files", name="Files",
         "permissions": permissions,
         "bundleHash": bundle_hash,
     }
+    if native:
+        manifest["native"] = True
+        manifest["binary"] = binary
     if sign_key is not None:
         key_id = sign_key_id or sha256_hex(sign_key["pub"])[:16]
         signed = f"sevyn-bundle-v1\n{app_id}\n{version}\n{bundle_hash}\n".encode()
@@ -155,13 +160,15 @@ def main():
     pristine = tmp / "pristine"
     trusted = tmp / "trusted"
     run = tmp / "run"
-    for d in (apps, pristine, trusted, run):
+    bin_dir = tmp / "bin"
+    for d in (apps, pristine, trusted, run, bin_dir):
         d.mkdir()
     env = {
         "SEVYN_APPS_DIR": str(apps),
         "SEVYN_PRISTINE_DIR": str(pristine),
         "SEVYN_TRUSTED_KEYS_DIR": str(trusted),
         "SEVYN_RUN_DIR": str(run),
+        "SEVYN_NATIVE_BIN_DIR": str(bin_dir),
     }
 
     trusted_key = gen_keypair(tmp, "trusted")
@@ -333,6 +340,83 @@ def main():
     ids = {line.split("|")[0] for line in out.strip().splitlines()}
     check("registry persists", ids == {"files", "self", "terminal", "perm2", "perm3", "perm4"}, out)
 
+    # 21. native browser (PR 2): signed with a trusted key, binary
+    # present + executable under the native bin dir — installs, and
+    # the registry + list + verify all carry the native fields.
+    fake_browser = bin_dir / "sevyn-browser"
+    fake_browser.write_text("#!/bin/sh\nexit 0\n")
+    fake_browser.chmod(0o755)
+    b13 = tmp / "browser.sevyn"
+    make_bundle(b13, app_id="browser", name="Browser",
+                permissions=["cli.exec"], sign_key=trusted_key,
+                native=True, binary=str(fake_browser))
+    rc, out = run_loader(env, "install", str(b13))
+    check("trusted native browser installs", rc == 0, out)
+    reg = json.loads((apps / "registry.json").read_text())
+    brow = [a for a in reg["apps"] if a["id"] == "browser"][0]
+    check("browser is native in registry", brow.get("native") is True)
+    check("browser binary recorded",
+          brow.get("binary") == str(fake_browser))
+    rc, out = run_loader(env, "list")
+    brow_line = next((l for l in out.splitlines()
+                      if l.startswith("browser|")), "")
+    check("list carries native= for the browser",
+          f"|native={fake_browser}" in brow_line, brow_line)
+    files_line = next((l for l in out.splitlines()
+                       if l.startswith("files|")), "")
+    check("non-native list lines carry no native field",
+          "|native=" not in files_line, files_line)
+    rc, out = run_loader(env, "verify", str(b13))
+    check("verify reports native=1 + binary",
+          rc == 0 and "native=1" in out and
+          f"binary={fake_browser}" in out, out)
+    # The bundle still carries app.hbc (the RN fallback).
+    check("native bundle still carries app.hbc",
+          (apps / "browser" / "app.hbc").exists())
+
+    # 22. native app without a trusted signature is refused (rc 3).
+    b14 = tmp / "browser-self.sevyn"
+    make_bundle(b14, app_id="browser-self", name="Browser",
+                sign_key=other_key, native=True,
+                binary=str(fake_browser))
+    rc, out = run_loader(env, "install", str(b14))
+    check("unsigned native app refused",
+          rc == 3 and "without a valid trusted signature" in out, out)
+
+    # 23. native binary outside the bin dir is refused at parse time.
+    b15 = tmp / "browser-outside.sevyn"
+    make_bundle(b15, app_id="browser-outside", name="Browser",
+                sign_key=trusted_key, native=True,
+                binary="/etc/sevyn-browser")
+    rc, out = run_loader(env, "install", str(b15))
+    check("native binary outside bin dir refused",
+          rc == 2 and "binary must be a file under" in out, out)
+
+    # 24. native binary missing at install time is refused.
+    b16 = tmp / "browser-missing.sevyn"
+    make_bundle(b16, app_id="browser-missing", name="Browser",
+                sign_key=trusted_key, native=True,
+                binary=str(bin_dir / "sevyn-missing"))
+    rc, out = run_loader(env, "install", str(b16))
+    check("native binary missing at install refused",
+          rc == 2 and "native binary missing" in out, out)
+
+    # 25. entry must match the native flag, both ways.
+    b17 = tmp / "browser-badentry.sevyn"
+    make_bundle(b17, app_id="browser-badentry", name="Browser",
+                sign_key=trusted_key, native=True,
+                binary=str(fake_browser),
+                extra_manifest={"entry": "app.hbc"})
+    rc, out = run_loader(env, "install", str(b17))
+    check("native app with entry app.hbc refused",
+          rc == 2 and "native entry must be 'native'" in out, out)
+    b18 = tmp / "badentry2.sevyn"
+    make_bundle(b18, app_id="badentry2", name="Bad",
+                extra_manifest={"entry": "native"})
+    rc, out = run_loader(env, "install", str(b18))
+    check("non-native app with entry native refused",
+          rc == 2 and "entry must be 'app.hbc'" in out, out)
+
     print()
     if FAILURES:
         print(f"{len(FAILURES)} FAILURES: {FAILURES}")
@@ -345,3 +429,4 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
+

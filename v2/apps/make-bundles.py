@@ -19,6 +19,13 @@ it), then for each app writes <id>.sevyn (zip: manifest.json + app.hbc
     music.hbc for the Music app on native audiod; store.hbc for
     the P7 App Store; photos.hbc for the Photos redesign).
   - every other stock app: unsigned, no permissions, the template hbc.
+  - with --browser-native, the browser bundle is a native app: its
+    manifest carries native:true + binary:/usr/local/bin/sevyn-browser
+    and it is signed with the image keypair, so the dock launches the
+    stock native binary (PR 2). The bundle still carries browser.hbc
+    (the RN fallback). Only the nightly (genesis) image passes this
+    flag — the other images keep the RN browser, so their checks are
+    unaffected.
 
 Also writes the harness fixtures to the test-bundles dir:
   - crash.sevyn: the crash bundle (unsigned; throws at startup),
@@ -32,6 +39,7 @@ Usage:
   python3 make-bundles.py --hbc <app.hbc> --crash-hbc <crash.hbc>
       [--terminal-hbc <terminal.hbc>] [--settings-hbc <settings.hbc>]
       [--files-hbc <files.hbc>] [--browser-hbc <browser.hbc>]
+      [--browser-native]
       --out <bundles-dir> --trusted-keys-dir <dir>
       [--test-bundles-dir <dir>]
 
@@ -193,6 +201,10 @@ def main():
                     help="files app.hbc (defaults to the template)")
     ap.add_argument("--browser-hbc", default=None,
                     help="browser app.hbc (defaults to the template)")
+    ap.add_argument("--browser-native", action="store_true",
+                    help="ship the browser as a native app (dock "
+                    "launches /usr/local/bin/sevyn-browser; the "
+                    "bundle is signed with the image key)")
     ap.add_argument("--comms-hbc", default=None,
                     help="comms app.hbc (defaults to the template)")
     ap.add_argument("--installer-hbc", default=None,
@@ -211,6 +223,18 @@ def main():
     ap.add_argument("--trusted-keys-dir", required=True)
     ap.add_argument("--test-bundles-dir", default=None)
     args = ap.parse_args()
+
+    if args.browser_native:
+        # Native browser (PR 2): the dock launches the stock native
+        # binary; the bundle is signed with the image key so the
+        # loader's trusted-signature rule for native apps passes.
+        # Only the nightly (genesis) image passes this flag.
+        OVERRIDES["browser"] = {
+            **OVERRIDES["browser"],
+            "native": True,
+            "binary": "/usr/local/bin/sevyn-browser",
+            "sign": True,
+        }
 
     hbc = Path(args.hbc).read_bytes()
     crash_hbc = Path(args.crash_hbc).read_bytes()
@@ -270,7 +294,7 @@ def main():
                 "id": app["id"],
                 "name": app["name"],
                 "version": "1.0.0",
-                "entry": "app.hbc",
+                "entry": "native" if ov.get("native") else "app.hbc",
                 "color": app["color"],
                 "glyph": app["glyph"],
                 "system": ov.get("system", False),
@@ -280,14 +304,21 @@ def main():
                 "permissions": ov.get("permissions", []),
                 "bundleHash": sha256_hex(app_hbc),
             }
+            if ov.get("native"):
+                # Native app (PR 2): appd execs the stock binary; the
+                # bundle still carries app.hbc (the RN fallback).
+                manifest["native"] = True
+                manifest["binary"] = ov["binary"]
             if ov.get("sign"):
                 manifest["signature"] = sign_bundle(
                     sign_bin, priv, pub, manifest)
             write_bundle(out_dir / f"{app['id']}.sevyn", manifest, app_hbc)
             signed = "signed" if ov.get("sign") else "unsigned"
+            native = (f", native={manifest['binary']}"
+                      if ov.get("native") else "")
             print(f"  {app['id']}.sevyn ({signed}, "
                   f"system={manifest['system']}, "
-                  f"perms={manifest['permissions']})")
+                  f"perms={manifest['permissions']}{native})")
 
         if test_dir:
             # Crash fixture: the crash bytecode under its own manifest.
@@ -332,3 +363,4 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
+

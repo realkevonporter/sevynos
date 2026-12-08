@@ -679,6 +679,17 @@ sh "$ROOT/rn/host/build-host.sh" "$DEPS_DIR" \
   "$SYSROOT/usr/share/wayland-protocols" \
   "$BUILD_TMP/sevyn-rn-host" "$BUILD_TMP"
 
+# The native browser, built by its own shared script
+# (v2/rn/host/build-browser.sh) — the same script the quality.yml
+# host-compile gate runs, so the gate and the image can never drift
+# apart. No Hermes/Yoga/Fabric deps: the browser links the Wayland +
+# Painter + CompositorBridge subset only. (PR 2: the browser bundle is
+# native, so the dock launches this binary; the RN Browser stays in
+# the bundle as the fallback.)
+sh "$ROOT/rn/host/build-browser.sh" \
+  "$SYSROOT/usr/share/wayland-protocols" \
+  "$BUILD_TMP/sevyn-browser" "$BUILD_TMP"
+
 # --- build the shell bundle ------------------------------------------------
 # npm ci (frozen lockfile) + esbuild bundle + hermesc bytecode. The
 # bundle is the only JS in the image; there is no Node at runtime.
@@ -739,6 +750,7 @@ python3 "$APPS_DIR/make-bundles.py" \
   --settings-hbc "$BUILD_TMP/app-dist/settings.hbc" \
   --files-hbc "$BUILD_TMP/app-dist/files.hbc" \
   --browser-hbc "$BUILD_TMP/app-dist/browser.hbc" \
+  --browser-native \
   --installer-hbc "$BUILD_TMP/app-dist/installer.hbc" \
   --camera-hbc "$BUILD_TMP/app-dist/camera.hbc" \
   --music-hbc "$BUILD_TMP/app-dist/music.hbc" \
@@ -1023,6 +1035,7 @@ python3 "$ROOT/image/copy-closure.py" \
   "$BUILD_TMP/sevyn-videod:/usr/local/bin/sevyn-videod" \
   "$BUILD_TMP/sevyn-relay:/usr/local/bin/sevyn-relay" \
   "$BUILD_TMP/sevyn-rn-host:/usr/local/bin/sevyn-rn-host" \
+  "$BUILD_TMP/sevyn-browser:/usr/local/bin/sevyn-browser" \
   "$CODE_SERVER_DIR/lib/node:/usr/share/sevyn/code-server/lib/node" \
   "$CHROMIUM_DIR/chrome:/usr/share/sevyn/chromium/chrome"
 
@@ -2479,3 +2492,4 @@ fi
 
 echo "Built Genesis image in $OUT (kernel $kernel_version, OS version $os_version)"
 ls -l "$OUT"
+
