@@ -7,6 +7,14 @@
 // the shell from here and start it again from here — that is the M4
 // done-when, proven in CI.
 //
+// Passcode prompt (P4): `lock set-passcode` with no args cannot
+// prompt through the bridge (the child gets stdin /dev/null, so
+// the CLI's read fails instantly). The Terminal drives the prompt
+// itself — it prints the CLI's prompts, takes the next lines as
+// secret input (masked, never echoed, never history), and hands
+// them to the argv form. The CLI's stdin form is unchanged for
+// real terminals.
+//
 // The app also logs markers the harness reads off the serial:
 //   TERMINAL update-status channel=<c>   (after `update status`)
 //   TERMINAL code-status running=<y/n> serving=<y/n>
@@ -68,6 +76,8 @@ const HELP_LINES: string[] = [
   "  sevyn browser status        Chromium + CDP + tab count",
   "  sevyn net status            link, address, gateway, DNS",
   "  sevyn net dns <host>        resolve a name",
+  "  sevyn lock set-passcode   set the device passcode (prompts,",
+  "                            or <code> <confirm> as args)",
   "  Ctrl+C                      cancel the line you are typing",
   "  Ctrl+Shift+V                paste from the clipboard",
   "  Ctrl+Shift+C                copy the input line",
@@ -93,6 +103,16 @@ const HISTORY_MAX = 100;
 // space/tab/newline) and never appears in a command, so the whole
 // history is one token and survives the write/read round trip.
 const HISTORY_SEP = "\u001f";
+
+// Passcode prompt (P4): one pending `lock set-passcode` flow.
+// `step` is which line the prompt is waiting for; `current` and
+// `entry` hold the codes typed so far, and are dropped — never
+// echoed, never history — when the flow completes or aborts.
+type PasscodePrompt = {
+  step: "current" | "entry" | "confirm";
+  current: string;
+  entry: string;
+};
 
 // Double-quote one argument for a `sevyn files` command line, so a
 // command with spaces stays one token (the host's exec honours
@@ -278,6 +298,8 @@ export function Terminal(): React.ReactElement {
   const historyRef = React.useRef<string[] | null>(null);
   const historyIndexRef = React.useRef(-1);
   const draftRef = React.useRef("");
+  // Pending passcode prompt (null when no prompt is active).
+  const [passcodePrompt, setPasscodePrompt] = React.useState<PasscodePrompt | null>(null);
 
   function ensureHistory(): string[] {
     if (historyRef.current === null) {
@@ -290,6 +312,9 @@ export function Terminal(): React.ReactElement {
   // the line being edited; further Ups walk older, stopping at the
   // oldest entry.
   function recallPrev(): void {
+    // A pending passcode prompt owns the input: recalling a
+    // command into a secret field would leak it into the code.
+    if (passcodePrompt) return;
     const list = ensureHistory();
     if (list.length === 0) return;
     if (historyIndexRef.current === -1) {
@@ -304,6 +329,8 @@ export function Terminal(): React.ReactElement {
   // Down — recall the next command (newer). Past the newest entry
   // the stashed line comes back and browsing ends.
   function recallNext(): void {
+    // A pending passcode prompt owns the input (see recallPrev).
+    if (passcodePrompt) return;
     if (historyIndexRef.current === -1) return;
     const list = ensureHistory();
     historyIndexRef.current += 1;
@@ -325,6 +352,69 @@ export function Terminal(): React.ReactElement {
     setLines((prev) => [...prev, ...more].slice(-MAX_LINES));
   }
 
+  function appendOutput(out: string): void {
+    const outLines = out.split("\n");
+    // Drop the single trailing "" from a trailing newline.
+    if (outLines.length > 0 && outLines[outLines.length - 1] === "") outLines.pop();
+    append(outLines);
+  }
+
+  // Start the passcode prompt: `lock status` first, so the flow
+  // asks for the current code exactly when a record exists (the
+  // CLI's contract). The prompt lines are the CLI's own prompts,
+  // printed here because the bridge cannot deliver them.
+  function startPasscodePrompt(): void {
+    const { code, out } = runCli("sevyn lock status");
+    const state = code === 0 ? parseField(out, "passcode") : null;
+    if (state === "corrupt") {
+      append([
+        "The passcode record is unreadable. Clear it from the recovery console, then set a new one.",
+      ]);
+      return;
+    }
+    if (state === "yes") {
+      setPasscodePrompt({ step: "current", current: "", entry: "" });
+      append(["Enter current passcode: "]);
+    } else if (state === "no") {
+      setPasscodePrompt({ step: "entry", current: "", entry: "" });
+      append(["Enter new passcode: "]);
+    } else {
+      append(["Could not read the passcode state."]);
+    }
+  }
+
+  // A line typed while a passcode prompt is pending: it is a
+  // secret, not a command. It is never echoed to the scrollback,
+  // never recorded in history, and the stored codes are dropped
+  // the moment the flow ends. The final line runs the argv form —
+  // the same backend the Settings screen calls.
+  function consumePasscodeLine(line: string): void {
+    const p = passcodePrompt;
+    if (!p) return;
+    if (p.step === "current") {
+      setPasscodePrompt({ step: "entry", current: line, entry: "" });
+      append(["Enter new passcode: "]);
+      return;
+    }
+    if (p.step === "entry") {
+      setPasscodePrompt({ step: "confirm", current: p.current, entry: line });
+      append(["Confirm new passcode: "]);
+      return;
+    }
+    const cmd =
+      p.current !== ""
+        ? "sevyn lock set-passcode " +
+          quoteArg(p.current) +
+          " " +
+          quoteArg(p.entry) +
+          " " +
+          quoteArg(line)
+        : "sevyn lock set-passcode " + quoteArg(p.entry) + " " + quoteArg(line);
+    setPasscodePrompt(null);
+    const { out } = runCli(cmd);
+    appendOutput(out);
+  }
+
   function run(cmd: string): void {
     const trimmed = cmd.trim();
     append(["sevyn> " + trimmed]);
@@ -336,6 +426,13 @@ export function Terminal(): React.ReactElement {
     // even an empty command (echo only) scrolls.
     scrollToBottom();
     if (!trimmed) return;
+    // Bare `lock set-passcode` starts the prompt flow (the CLI
+    // itself cannot prompt through this bridge — see the header
+    // comment). With args it is the argv form, run as-is.
+    if (trimmed === "lock set-passcode") {
+      startPasscodePrompt();
+      return;
+    }
     const { out } = runCli("sevyn " + trimmed);
     const outLines = out.split("\n");
     // Drop the single trailing "" from a trailing newline.
@@ -373,6 +470,17 @@ export function Terminal(): React.ReactElement {
     // A cancelled line is not a recalled one: browsing ends here.
     historyIndexRef.current = -1;
     draftRef.current = "";
+    // A pending passcode prompt is aborted, like Ctrl+C in a real
+    // terminal — the partial codes are dropped with the state. The
+    // partial line is NOT echoed: it is a secret, and the input
+    // must never reach the scrollback.
+    if (passcodePrompt) {
+      setPasscodePrompt(null);
+      append(["sevyn> ^C"]);
+      setInput("");
+      scrollToBottom();
+      return;
+    }
     append(["sevyn> " + input + "^C"]);
     setInput("");
     scrollToBottom();
@@ -384,13 +492,25 @@ export function Terminal(): React.ReactElement {
     // Submitting ends a recall: the next line is fresh.
     historyIndexRef.current = -1;
     draftRef.current = "";
+    // A pending passcode prompt owns the next lines: the line is
+    // a secret, not a command — it is never echoed, never history,
+    // and never parsed as a command.
+    if (passcodePrompt) {
+      consumePasscodeLine(cmd.trim());
+      return;
+    }
     run(cmd);
     // Record the command (empty lines are not history; a repeat of
     // the last command is not recorded twice). The write is
     // synchronous, so a restart right after a command still recalls
     // it. The list is capped; the oldest entries drop first.
+    // `lock set-passcode` lines are never history: the argv form
+    // carries the codes on the line, and they must never reach the
+    // history file (or Up-recall).
     const trimmed = cmd.trim();
     if (trimmed === "") return;
+    if (trimmed === "lock set-passcode" || trimmed.startsWith("lock set-passcode "))
+      return;
     const list = ensureHistory();
     if (trimmed === list[list.length - 1]) return;
     const next = [...list, trimmed].slice(-HISTORY_MAX);
@@ -459,6 +579,7 @@ export function Terminal(): React.ReactElement {
           onArrowDown={recallNext}
           placeholder="type a sevyn command"
           autoFocus
+          secureTextEntry={passcodePrompt !== null}
           style={{
             flex: 1,
             height: 28,

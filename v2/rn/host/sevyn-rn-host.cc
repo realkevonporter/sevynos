@@ -391,7 +391,21 @@ std::string runSevynStreaming(
     else if (WIFSIGNALED(status))
       code = 128 + WTERMSIG(status);
   }
-  logLine("EXEC %s -> %d", cmdline.c_str(), code);
+  // P4 passcode: the argv form of `lock set-passcode` carries the
+  // codes on the command line (the Terminal app and Settings call
+  // it because the child gets stdin /dev/null and no prompt can be
+  // read there). The lock contract forbids the codes ever reaching
+  // a log, and this EXEC line is the host log — so redact the
+  // arguments here. The line shape is unchanged, so the harness's
+  // EXEC assertions keep matching; only this verb is redacted
+  // (other secrets-in-argv — Wi-Fi PSK, comms password — predate
+  // this and still appear in the log). The child wipes its own
+  // argv copy as well, so `ps` never shows the codes either.
+  std::string logCmdline = cmdline;
+  if (tokens.size() >= 3 && tokens[1] == "lock" &&
+      tokens[2] == "set-passcode")
+    logCmdline = "sevyn lock set-passcode <redacted>";
+  logLine("EXEC %s -> %d", logCmdline.c_str(), code);
   return std::to_string(code) + "\n" + out;
 }
 

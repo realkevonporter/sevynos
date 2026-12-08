@@ -184,6 +184,94 @@ def main():
     check("second change rewrites the record again",
           record.read_bytes() != after_change)
 
+    # --- argv form: the Terminal app + Settings path -------------------
+    # Same backend as the stdin form (one backend, two frontends):
+    # the exec bridge gives the child stdin /dev/null, so the
+    # prompt cannot be read there. The codes travel on argv and are
+    # wiped at once; they must never appear in any output.
+    r = run(binary, ["lock", "clear-passcode"], extra_env=base_env)
+    check("argv tests start clean: clear exit 0", r.returncode == 0,
+          r.stderr)
+    r = run(binary, ["lock", "set-passcode", "123456", "123456"],
+            extra_env=base_env)
+    check("argv fresh set: exit 0", r.returncode == 0, r.stderr)
+    check("argv fresh set: stdout is just the confirmation",
+          r.stdout == "passcode set\n", repr(r.stdout))
+    check("argv fresh set: codes in no output",
+          "123456" not in r.stdout and "123456" not in r.stderr)
+    r = run(binary, ["lock", "status"], extra_env=base_env)
+    check("argv set is visible to status",
+          r.stdout == "passcode: yes\nlocked: no\n", repr(r.stdout))
+    before_argv = record.read_bytes()
+    r = run(binary, ["lock", "set-passcode", "654321", "654321"],
+            extra_env=base_env)
+    check("argv set with a record: exit 1", r.returncode == 1, r.stderr)
+    check("argv set with a record: names the 3-arg form",
+          "lock set-passcode <current>" in r.stderr, r.stderr)
+    check("argv set with a record: record unchanged",
+          record.read_bytes() == before_argv)
+    r = run(binary, ["lock", "set-passcode", "000000", "654321", "654321"],
+            extra_env=base_env)
+    check("argv change wrong current: exit 1", r.returncode == 1, r.stderr)
+    check("argv change wrong current: plain message",
+          "incorrect" in r.stderr, r.stderr)
+    check("argv change wrong current: record unchanged",
+          record.read_bytes() == before_argv)
+    r = run(binary, ["lock", "set-passcode", "123456", "654321", "111111"],
+            extra_env=base_env)
+    check("argv change mismatched confirm: exit 1", r.returncode == 1,
+          r.stderr)
+    check("argv change mismatched confirm: plain message",
+          "do not match" in r.stderr, r.stderr)
+    check("argv change mismatched confirm: record unchanged",
+          record.read_bytes() == before_argv)
+    r = run(binary, ["lock", "set-passcode", "123456", "654321", "654321"],
+            extra_env=base_env)
+    check("argv change right current: exit 0", r.returncode == 0, r.stderr)
+    check("argv change right current: codes in no output",
+          "123456" not in r.stdout and "123456" not in r.stderr and
+          "654321" not in r.stdout and "654321" not in r.stderr)
+    check("argv change rewrites the record",
+          record.read_bytes() != before_argv)
+    before_bad = record.read_bytes()
+    r = run(binary, ["lock", "set-passcode", "654321", "12345", "12345"],
+            extra_env=base_env)
+    check("argv 5-digit codes: exit 1", r.returncode == 1, r.stderr)
+    check("argv 5-digit codes: plain message",
+          "exactly 6 digits" in r.stderr, r.stderr)
+    check("argv 5-digit codes: record unchanged",
+          record.read_bytes() == before_bad)
+    r = run(binary, ["lock", "set-passcode", "123456"],
+            extra_env=base_env)
+    check("argv one code: usage (exit 1)", r.returncode == 1, r.stderr)
+    check("argv one code: usage names the forms",
+          "set-passcode" in r.stderr, r.stderr[:200])
+    r = run(binary, ["help"], extra_env=base_env)
+    check("help names the argv forms",
+          "<new> <confirm>" in r.stdout, r.stdout[:400])
+    # The stdin failure now names the argv form (the Terminal app's
+    # stdin is /dev/null, so the prompt can never be read there).
+    # With a record present the current-code read fails first.
+    r = run(binary, ["lock", "set-passcode"], inp="",
+            extra_env=base_env)
+    check("stdin EOF with record: exit 1", r.returncode == 1, r.stderr)
+    check("stdin EOF with record: names the argv form",
+          "lock set-passcode <current>" in r.stderr, r.stderr)
+    check("stdin EOF with record: names Settings",
+          "Settings" in r.stderr, r.stderr)
+    r = run(binary, ["lock", "clear-passcode"], extra_env=base_env)
+    check("stdin EOF test: clear exit 0", r.returncode == 0, r.stderr)
+    r = run(binary, ["lock", "set-passcode"], inp="",
+            extra_env=base_env)
+    check("stdin EOF with no record: exit 1", r.returncode == 1, r.stderr)
+    check("stdin EOF with no record: names the argv form",
+          "lock set-passcode <6-digit code>" in r.stderr, r.stderr)
+    check("stdin EOF with no record: names Settings",
+          "Settings" in r.stderr, r.stderr)
+    r = run(binary, ["lock", "set-passcode", "123456", "123456"],
+            extra_env=base_env)
+    check("argv tests end with a record set", r.returncode == 0, r.stderr)
+
     # --- torn-write: stale temp, truncated, garbage, bad version ------
     stale = record.parent / ".passcode.tmp.99999"
     stale.write_text("v=1\niterations=50000\nsalt=00\nhash=00\n")
