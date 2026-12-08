@@ -297,6 +297,11 @@ jobs:
           g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host
           -o /tmp/test-file-drag v2/rn/host/test-file-drag.cc
           && /tmp/test-file-drag
+      - name: Compile + run the resize-coalescer unit test (no Wayland, no Hermes)
+        run: >-
+          g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host
+          -o /tmp/test-resize-coalescer v2/rn/host/test-resize-coalescer.cc
+          && /tmp/test-resize-coalescer
       - name: Compile + run the quit-shortcut unit test (no Wayland, no Hermes)
         run: >-
           g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host

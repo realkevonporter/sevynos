@@ -4042,6 +4042,13 @@ int RnHost::run() {
       logLine("HOST tick failed: %s", e.getMessage().c_str());
       logLine("HOST tick stack: %s", e.getStack().c_str());
     }
+    // Resize-lag fix (Option A): a resize drag records only the
+    // latest configure size during dispatch — apply it once here,
+    // with the freshest size, before the tick's present. A one-off
+    // configure (maximize, output mode change) lands on the next
+    // tick, promptly, never behind a timer or a drag stream, so
+    // the first new-size commit still repositions the window (M9).
+    wayland_->flushPendingResize();
     // Drag-lag fix: Wayland::present() only stashes the latest
     // frame — present it once per tick, here, after every commit
     // source in this tick (dispatch, timers, drains) has run. A
