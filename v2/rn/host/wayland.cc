@@ -1243,6 +1243,10 @@ void Wayland::onPointerEnter(void* data, wl_pointer* pointer, uint32_t serial,
   // motion — otherwise a pointer coming from the compositor frame
   // straight to the top edge never arms it.
   self->updateTopEdgeReveal();
+  // A motion pending from a previous frame group (no frame event
+  // arrived) is delivered before the enter, so the enter never
+  // overtakes the motion it follows.
+  self->flushPendingMotion();
   if (self->pointerHandler_)
     self->pointerHandler_("enter", self->pointerX_, self->pointerY_, 0, false,
                           self->modifiers_);
@@ -1261,6 +1265,9 @@ void Wayland::onPointerLeave(void* data, wl_pointer* pointer, uint32_t serial,
     logLine("WAYLAND top-edge reveal off (pointer leave)");
     self->notifyWindowState();
   }
+  // The motion that preceded the leave is delivered first, so the
+  // leave never overtakes it.
+  self->flushPendingMotion();
   if (self->pointerHandler_)
     self->pointerHandler_("leave", self->pointerX_, self->pointerY_, 0, false,
                           self->modifiers_);
@@ -1274,11 +1281,27 @@ void Wayland::onPointerMotion(void* data, wl_pointer* pointer, uint32_t time,
   self->pointerX_ = wl_fixed_to_double(sx);
   self->pointerY_ = wl_fixed_to_double(sy);
   // Top-edge reveal (S1): evaluated here and on enter — see
-  // updateTopEdgeReveal.
+  // updateTopEdgeReveal. Position tracking stays live per motion;
+  // only the JS delivery is coalesced (below).
   self->updateTopEdgeReveal();
-  if (self->pointerHandler_)
-    self->pointerHandler_("motion", self->pointerX_, self->pointerY_, 0,
-                          false, self->modifiers_);
+  // Drag-lag fix: do NOT forward every motion to JS. Motion arrives
+  // faster (~125 Hz) than a present completes (~60 Hz max), and each
+  // forwarded motion commits + presents inline, so the dispatch
+  // falls behind by the queue depth and the dragged item trails the
+  // pointer for the whole drag. Record only the latest position;
+  // flushPendingMotion() delivers one motion per pointer frame (or
+  // per dispatch, as a backstop), with the freshest position. The
+  // wl_pointer.frame event groups one gesture's motions — the same
+  // grouping the axis accumulation below already relies on.
+  self->motionPending_ = true;
+}
+
+void Wayland::flushPendingMotion() {
+  if (!motionPending_)
+    return;
+  motionPending_ = false;
+  if (pointerHandler_)
+    pointerHandler_("motion", pointerX_, pointerY_, 0, false, modifiers_);
 }
 
 void Wayland::onPointerButton(void* data, wl_pointer* pointer, uint32_t serial,
@@ -1297,6 +1320,10 @@ void Wayland::onPointerButton(void* data, wl_pointer* pointer, uint32_t serial,
   // Pressables (minimize / maximize / close) keep receiving clicks
   // until S2 deletes the title bar.
   (void)time;
+  // The press (or release) must see the latest motion first: a
+  // drag's up handler commits the latest recorded position, and
+  // delivering the button first would drop at a stale one.
+  self->flushPendingMotion();
   if (self->pointerHandler_)
     self->pointerHandler_("button", self->pointerX_, self->pointerY_, button,
                           state == WL_POINTER_BUTTON_STATE_PRESSED,
@@ -1324,6 +1351,11 @@ void Wayland::onPointerAxis(void* data, wl_pointer* pointer, uint32_t time,
 void Wayland::onPointerFrame(void* data, wl_pointer* pointer) {
   Wayland* self = static_cast<Wayland*>(data);
   (void)pointer;
+  // One motion per frame group, with the latest position — the
+  // coalesced delivery (see onPointerMotion). Before the scroll,
+  // so a motion that precedes a scroll in the same group is
+  // delivered first.
+  self->flushPendingMotion();
   if (!self->axisPending_)
     return;
   // A frame with discrete wheel steps scrolls by clicks, not by the
@@ -2094,11 +2126,20 @@ void Wayland::present(const std::vector<DrawOp>& ops, uint32_t bg) {
       break;
     }
   }
-  if (!configured_) {
-    havePending_ = true; // first configure will flush
-    return;
-  }
-  doPresent();
+  // Drag-lag fix: never present inline. A commit's present ends in
+  // a vsync-blocking eglSwapBuffers, so presenting here stalls the
+  // dispatch thread for up to a frame per commit — and a burst of
+  // commits (one per motion) stalls it for the whole burst while
+  // new motions queue behind it. Stash the latest ops; the host
+  // main loop presents once per tick (flushPresent), and the frame
+  // callback / buffer release flush earlier when one is pending.
+  // A present requested before the first configure is still
+  // remembered and replayed by the configure, as before.
+  havePending_ = true;
+}
+
+void Wayland::flushPresent() {
+  flushPending();
 }
 
 void Wayland::maybeRepaintLiveImage() {
@@ -2150,6 +2191,11 @@ bool Wayland::dispatch(int timeoutMs) {
             wl_display_get_error(display_), errno, strerror(errno));
     return false;
   }
+  // Backstop for the motion coalescing: a compositor that batches
+  // motions without a wl_pointer.frame still gets one delivery per
+  // dispatch round, with the latest position — a motion is never
+  // held past the dispatch that received it.
+  flushPendingMotion();
   wl_display_flush(display_);
   return true;
 }
