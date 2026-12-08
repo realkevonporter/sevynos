@@ -171,7 +171,21 @@ class Wayland {
   // Paint ops into a free back buffer and present it. If both buffers
   // are busy, the frame is remembered and presented on the next frame
   // callback or buffer release instead.
+  //
+  // Drag-lag fix: present() only stashes the latest ops — it never
+  // presents inline. The host main loop flushes once per tick
+  // (flushPresent, below), so a burst of commits in one tick costs
+  // one vsync-blocking swap instead of one per commit. A present
+  // requested before the first configure is still remembered and
+  // replayed by the configure, as before.
   void present(const std::vector<DrawOp>& ops, uint32_t bg);
+
+  // Present the latest stashed frame, if any. Called once per host
+  // main-loop tick (the backstop) and never from the dispatch path —
+  // the frame callback and buffer release still flush earlier
+  // through flushPending(), so a frame that lands while the
+  // compositor is ready for it is not held for a whole tick.
+  void flushPresent();
 
   // One input-region rect, in surface pixels.
   struct InputRect {
@@ -485,6 +499,13 @@ class Wayland {
   static void onPointerAxis(void* data, wl_pointer* pointer, uint32_t time,
                             uint32_t axis, wl_fixed_t value);
   static void onPointerFrame(void* data, wl_pointer* pointer);
+  // Deliver the latest coalesced pointer motion, if one is pending
+  // (see motionPending_). Called at the pointer frame, before any
+  // button/leave/enter event in the same frame group, and at the
+  // end of dispatch() — so a motion is delivered at most once per
+  // frame group, with the freshest position, and never after the
+  // button it precedes.
+  void flushPendingMotion();
   static void onPointerAxisSource(void* data, wl_pointer* pointer,
                                   uint32_t axis_source);
   static void onPointerAxisStop(void* data, wl_pointer* pointer,
@@ -811,6 +832,14 @@ class Wayland {
   double axisAccumX_ = 0, axisAccumY_ = 0;
   int axisDiscreteX_ = 0, axisDiscreteY_ = 0;
   bool axisPending_ = false;
+  // Drag-lag fix: motion coalescing. onPointerMotion records only
+  // the latest position (pointerX_/pointerY_) and sets this flag;
+  // flushPendingMotion() delivers one motion event with that
+  // position. Intermediate positions are never delivered — the
+  // shell never draws the pointer path, and the drag threshold
+  // math still sees the latest position. Same shape as the axis
+  // accumulation above (axisPending_ / onPointerFrame).
+  bool motionPending_ = false;
   // One wheel click moves this many pixels. A click is a coarse
   // gesture — the raw ~10 axis units per click would crawl.
   static constexpr double kWheelStepPx = 48;

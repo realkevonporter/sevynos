@@ -4037,6 +4037,17 @@ int RnHost::run() {
       logLine("HOST tick failed: %s", e.getMessage().c_str());
       logLine("HOST tick stack: %s", e.getStack().c_str());
     }
+    // Drag-lag fix: Wayland::present() only stashes the latest
+    // frame — present it once per tick, here, after every commit
+    // source in this tick (dispatch, timers, drains) has run. A
+    // burst of commits in one tick therefore costs one
+    // vsync-blocking swap instead of one per commit, and the
+    // dispatch thread is never stalled inside a swap while new
+    // motions queue behind it. The frame callback flushes a
+    // pending frame earlier when one is outstanding, so this is
+    // the backstop for compositors that stop sending callbacks
+    // (Weston) as well as the once-per-tick bound.
+    wayland_->flushPresent();
   }
   return 0;
 }
