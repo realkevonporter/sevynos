@@ -215,6 +215,38 @@ jobs:
         run: >-
           sh v2/rn/host/build-host.sh v2/rn/host/deps
           /usr/share/wayland-protocols /tmp/sevyn-rn-host /tmp/sevyn-host-build
+      # Native browser (Edge-style rebuild, PR 1): the same
+      # build-browser.sh the m13 image build uses, so the gate and
+      # the image can never drift apart. No Hermes/Yoga/Fabric deps
+      # — the browser links the Wayland + Painter + CompositorBridge
+      # subset only, so this step needs no deps cache.
+      - name: Build the native browser (same script as the shipping image)
+        run: >-
+          sh v2/rn/host/build-browser.sh
+          /usr/share/wayland-protocols /tmp/sevyn-browser /tmp/sevyn-browser-build
+      # Native browser model unit test (no Wayland, no Chromium, no
+      # CLI): URL normalization, tab parsing, per-tab history, the
+      # tab-list merge, chrome geometry, Start Page layout + data,
+      # the keycode table, the palette, crash-recovery state.
+      - name: Compile + run the native browser model unit test (no Wayland, no Chromium)
+        run: >-
+          g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host
+          -o /tmp/test-sevyn-browser v2/rn/host/test-sevyn-browser.cc
+          v2/rn/host/common.cc && /tmp/test-sevyn-browser
+      # Native browser smoke test: the real binary under a headless
+      # Weston, driven through --headless-input against a fake
+      # bridge + the stub `sevyn` CLI — chrome paints, the CLI opens
+      # a tab, the bridge adopts into 0,80,800x392, tabs open/switch/
+      # close, Back returns to the Start Page, close quits Chromium.
+      # Non-blocking for now: the headless-input drive under CI
+      # Weston (no input devices, focus behaviour) is unproven until
+      # this step's first run, and the step's own log names the link
+      # if it fails. Promote to a hard gate once it is green.
+      - name: Native browser smoke test under Weston (fake bridge + stub CLI)
+        continue-on-error: true
+        run: >-
+          node v2/rn/host/test-sevyn-browser.mjs
+          --browser /tmp/sevyn-browser
       # Two-client clipboard round-trip (fix 4b): copy in client A,
       # paste in client B through a real headless Weston — the test
       # the in-memory mocks could never be. Non-blocking for now:
