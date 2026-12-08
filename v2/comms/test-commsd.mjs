@@ -408,10 +408,14 @@ async function main() {
       // that lands mid-warmup fails fast with "media engine still
       // starting" (the host's 10 s exec timeout forbids hanging for
       // a cold Chromium) — retry once after the warmup lands.
-      r = await alice.c.cmd("CALL !call:test.local --video");
+      // --legacy: CALL is RTC-first since 2026-12-08, and this
+      // section proves the legacy signaling path (invite version,
+      // answer, connected) — the RTC-first routing is proven by
+      // its own checks below.
+      r = await alice.c.cmd("CALL !call:test.local --video --legacy");
       if (!r.ok && String(r.error || "").includes("still starting")) {
         await sleep(8000);
-        r = await alice.c.cmd("CALL !call:test.local --video");
+        r = await alice.c.cmd("CALL !call:test.local --video --legacy");
       }
       check(
         "alice calls (video)",
@@ -600,7 +604,7 @@ async function main() {
       // Decrypted listener routes the decrypted invite to the call
       // state machine; without it, encrypted-room invites are dropped
       // as ciphertext at Timeline time).
-      r = await alice.c.cmd("CALL @bob:test.local --audio");
+      r = await alice.c.cmd("CALL @bob:test.local --audio --legacy");
       check(
         "alice calls by user id (audio)",
         r.ok &&
@@ -641,7 +645,7 @@ async function main() {
       // The invite is Megolm-encrypted; bob's Timeline sees ciphertext
       // (ignored) and the Decrypted listener must route the decrypted
       // invite to the call state machine — without it this never rings.
-      r = await alice.c.cmd("CALL !dm-enc:test.local --video");
+      r = await alice.c.cmd("CALL !dm-enc:test.local --video --legacy");
       check(
         "alice calls in the encrypted room",
         r.ok && r.state === "ringing",
@@ -708,7 +712,7 @@ async function main() {
       );
       // RTCJOIN/RTCLEAVE must refuse a legacy call — the routing
       // guards, not a silent no-op.
-      r = await alice.c.cmd("CALL !call:test.local --audio");
+      r = await alice.c.cmd("CALL !call:test.local --audio --legacy");
       check(
         "legacy call up for the RTC guard checks",
         r.ok && r.state === "ringing" && r.rtc === false,
@@ -1081,6 +1085,71 @@ async function main() {
         JSON.stringify(aliceEnded2),
       );
 
+      // -- CALL routes RTC-first (2026-12-08) -------------------------
+      // The app calls `call`, never `rtccall` — the daemon must
+      // route it to MatrixRTC (Element X peers have no legacy
+      // stack). The room is shared with the RTCCALL lifecycle
+      // above (the mock only knows !call:test.local), but every
+      // call there has ended (RTCLEAVE); hang up right after the
+      // assertion so no live RTC call lingers into the
+      // fail-closed checks below. This sits after the
+      // return-direction section on purpose: an RTC call here
+      // leaves a membership + leave that a following RTCCALL
+      // would race with through the sync long-poll (runs 3/6).
+      const rtcFirstMembershipsBefore = membershipsFor(
+        (await matrixState()).stateEvents,
+        aliceStateKey,
+      ).length;
+      r = await alice.c.cmd("CALL !call:test.local --video");
+      check(
+        "CALL routes to MatrixRTC first (rtc, matrixrtc, ringing)",
+        r.ok && r.rtc === true && r.transport === "matrixrtc" && r.state === "ringing",
+        JSON.stringify(r),
+      );
+      const rtcFirstCallId = r.callId;
+      r = await alice.c.cmd(`HANGUP ${rtcFirstCallId}`);
+      check(
+        "RTC-first call hangs up cleanly",
+        r.ok && r.state === "ended",
+        JSON.stringify(r),
+      );
+      {
+        // rtcLeave clears the membership in the background — the
+        // verb can return before the PUT lands. Poll until the
+        // mock records the empty leave, like the RTCLEAVE check
+        // above does.
+        const aliceLeave = await waitFor(
+          async () => {
+            const m = await matrixState();
+            const mine = membershipsFor(m.stateEvents, aliceStateKey);
+            const last = mine[mine.length - 1];
+            return mine.length >= rtcFirstMembershipsBefore + 2 &&
+              last &&
+              Object.keys(last.content).length === 0
+              ? last
+              : null;
+          },
+          10000,
+          "the mock to record alice's empty-content leave",
+        );
+        check(
+          "RTC-first hangup clears the membership (empty-content state event)",
+          !!aliceLeave,
+          JSON.stringify(aliceLeave),
+        );
+        // The leave has landed in the mock's state, but the
+        // daemons learn memberships through the sync long-poll
+        // (~2s cycle) — a sync already in flight can still
+        // deliver the pre-leave snapshot, so a peer calling back
+        // immediately would briefly see [peer, alice]
+        // (connected) and then [peer] when the leave arrives
+        // (peer left), ending its call before anyone answers —
+        // exactly the run-3/run-6 failure. Two sync cycles for
+        // every daemon's sync to see the leave. Same idiom as
+        // the "let the sync land" sleeps elsewhere in this file.
+        await sleep(4000);
+      }
+
       // -- fail-closed: the token service is down ----------------------
       // The old "no RTC backend" check assumed the mock had none;
       // the mock HAS one now, so the fail-closed proof moves to
@@ -1120,7 +1189,41 @@ async function main() {
           `before=${aliceMembershipsBefore} after=${after}`,
         );
       }
+      // CALL with the token service down falls back to the legacy
+      // invite instead of failing the call (RTC-first routing,
+      // 2026-12-08): the RTC setup throws before any call object
+      // or membership exists, and the legacy path rings. Hang up
+      // right after — the token_500 mode stays on until the
+      // restore below, so this must not need RTC to succeed.
+      r = await alice.c.cmd("CALL !call:test.local --video");
+      check(
+        "CALL falls back to legacy when RTC setup fails",
+        r.ok && r.rtc === false && r.transport === "legacy" && r.state === "ringing",
+        JSON.stringify(r),
+      );
+      const rtcFallbackCallId = r.callId;
+      r = await alice.c.cmd(`HANGUP ${rtcFallbackCallId}`);
+      check(
+        "fallback legacy call hangs up cleanly",
+        r.ok && r.state === "ended",
+        JSON.stringify(r),
+      );
       await rtcControl({ mode: "ok", reset: true });
+      // CALL --legacy skips MatrixRTC even when it works: the
+      // escape hatch for a legacy-only peer.
+      r = await alice.c.cmd("CALL !call:test.local --video --legacy");
+      check(
+        "CALL --legacy skips MatrixRTC (legacy invite)",
+        r.ok && r.rtc === false && r.transport === "legacy" && r.state === "ringing",
+        JSON.stringify(r),
+      );
+      const legacyFlagCallId = r.callId;
+      r = await alice.c.cmd(`HANGUP ${legacyFlagCallId}`);
+      check(
+        "legacy-flag call hangs up cleanly",
+        r.ok && r.state === "ended",
+        JSON.stringify(r),
+      );
       // -- native media mode (DESIGN.md §6–§7): MEDIA verb + native join -----
       // The mock's LiveKit URL (wss://mock.livekit/ws) resolves
       // nowhere, so a native RTCCALL can never connect here — it
@@ -1221,6 +1324,18 @@ async function main() {
         "STATUS reports media: chromium again",
         r.ok && r.media === "chromium",
         `media=${r.media}`,
+      );
+      // bridgeState ("ready" | "starting" | "failed"): "ready" on
+      // the null bridge (no warmup); the chromium bridge is warm
+      // by now, but the assertion stays loose — the field's
+      // contract is the value set, not the warm timing.
+      check(
+        "STATUS reports bridgeState",
+        r.ok &&
+          (bridge === "chromium"
+            ? ["ready", "starting", "failed"].includes(r.bridgeState)
+            : r.bridgeState === "ready"),
+        `bridgeState=${r.bridgeState}`,
       );
       // -- RCS skeleton ---------------------------------------------------------
       r = await alice.c.cmd("RCS STATUS");

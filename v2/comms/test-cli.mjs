@@ -208,6 +208,20 @@ async function main() {
   await forwarded("rtcjoin", ["rtcjoin", "somecallid"]);
   await forwarded("rtcleave", ["rtcleave"]);
 
+  // `call` forwarding (2026-12-08): the daemon routes CALL
+  // RTC-first with legacy fallback, and --legacy skips RTC. The
+  // CLI must forward the flag, not fall through to usage() —
+  // the "not logged in" JSON is the proof the verb reached the
+  // daemon, same as rtccall above.
+  await forwarded("call --video", ["call", "@alice:test.local", "--video"]);
+  await forwarded("call --audio", ["call", "@alice:test.local", "--audio"]);
+  await forwarded("call --video --legacy", [
+    "call",
+    "@alice:test.local",
+    "--video",
+    "--legacy",
+  ]);
+
   // Native media path (DESIGN.md §6–§7): `comms media` reports the
   // RTC media path and `comms media native|chromium` switches it
   // live. Unlike the verbs above, MEDIA needs no login — it just

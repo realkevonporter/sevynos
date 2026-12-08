@@ -1238,10 +1238,13 @@ fi
 # the mock homeserver + mock ACS (started by init only with
 # sevyn.mockcomms=1). The node binary: a symlink to code-server's
 # node when it is >= 22, else the pinned standalone Node 24 binary
-# (with its library closure).
+# (with its library closure). livekit-client.umd.js rides along:
+# bridge.html loads it relatively, and without it every MatrixRTC
+# join fails on-device with "UMD not loaded" (2026-12-08).
 cp "$BUILD_TMP/comms/commsd.mjs" "$BUILD_TMP/comms/bridge.mjs" \
    "$BUILD_TMP/comms/native-media.mjs" \
    "$BUILD_TMP/comms/bridge.html" "$BUILD_TMP/comms/rcs.mjs" \
+   "$BUILD_TMP/comms/livekit-client.umd.js" \
    "$STAGE/usr/share/sevyn/comms/"
 cp -r "$BUILD_TMP/comms/node_modules" "$STAGE/usr/share/sevyn/comms/node_modules"
 cp "$BUILD_TMP/comms-mock/mock-matrix.js" "$BUILD_TMP/comms-mock/mock-acs.js" \

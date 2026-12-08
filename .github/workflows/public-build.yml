@@ -122,6 +122,7 @@ jobs:
         run: |
           zcat v2/image/build/initramfs.cpio.gz | cpio -t 2>/dev/null > /tmp/initramfs-list.txt
           grep -qx "usr/share/sevyn/comms/commsd.mjs" /tmp/initramfs-list.txt || { echo "error: missing commsd usr/share/sevyn/comms/commsd.mjs in initramfs" >&2; exit 1; }
+          grep -qx "usr/share/sevyn/comms/livekit-client.umd.js" /tmp/initramfs-list.txt || { echo "error: missing LiveKit UMD usr/share/sevyn/comms/livekit-client.umd.js in initramfs" >&2; exit 1; }
           grep -qx "usr/share/sevyn/comms-mock/mock-matrix.js" /tmp/initramfs-list.txt || { echo "error: missing mock homeserver usr/share/sevyn/comms-mock/mock-matrix.js in initramfs" >&2; exit 1; }
           grep -qx "usr/share/sevyn/comms-mock/mock-acs.js" /tmp/initramfs-list.txt || { echo "error: missing mock ACS usr/share/sevyn/comms-mock/mock-acs.js in initramfs" >&2; exit 1; }
       - name: Prepare v2 nightly artifacts
