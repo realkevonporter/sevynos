@@ -53,6 +53,7 @@ APPS = {
     "camera": "#14b8a6",
     "messages": "#22c55e",
     "store": "#f97316",
+    "solitaire": "#16a34a",
     "calls": "#7c3aed",
     "installer": "#2563eb",
     "tokrah": "#E52B42",
@@ -233,6 +234,16 @@ def g_installer(d, w):
     d.rectangle([(12 * s, 54 * s), (52 * s, 58 * s)], fill=255)
 
 
+def g_solitaire(d, w):
+    # spade: two lobes + inverted triangle + stem
+    s = SS
+    d.ellipse([(12 * s, 24 * s), (32 * s, 42 * s)], fill=255)
+    d.ellipse([(32 * s, 24 * s), (52 * s, 42 * s)], fill=255)
+    d.polygon([(14 * s, 38 * s), (50 * s, 38 * s), (32 * s, 10 * s)],
+              fill=255)
+    d.rectangle([(29 * s, 40 * s), (35 * s, 54 * s)], fill=255)
+
+
 def g_tokrah(d, w):
     # bold "T" monogram
     s = SS
@@ -252,6 +263,7 @@ GLYPHS = {
     "music": g_music,
     "photos": g_photos,
     "store": g_store,
+    "solitaire": g_solitaire,
     "calendar": g_calendar,
     "notes": g_notes,
     "installer": g_installer,

@@ -5,6 +5,12 @@ Reads the stock app list from v2/shell/src/apps.ts (the single source
 of truth for id/name/color/glyph — the shell's fallback list must match
 it), then for each app writes <id>.sevyn (zip: manifest.json + app.hbc
 + assets/) with:
+
+Standalone Store apps (Kevon, 2026-12-08): Solitaire is NOT a stock
+app — it is downloaded from the App Store after install, so it is not
+in apps.ts and the image build does not pass --solitaire-hbc. Passing
+--solitaire-hbc here builds solitaire.sevyn as a standalone bundle
+with the same manifest fields; that is how the Store bundle is built.
   - bundleHash = sha256(app.hbc),
   - terminal: system + protected, signed with a fresh Ed25519 keypair
     generated for this image build; the public key lands in the
@@ -217,6 +223,8 @@ def main():
                     help="store app.hbc (defaults to the template)")
     ap.add_argument("--photos-hbc", default=None,
                     help="photos app.hbc (defaults to the template)")
+    ap.add_argument("--solitaire-hbc", default=None,
+                    help="solitaire app.hbc (defaults to the template)")
     ap.add_argument("--mini-player-hbc", default=None,
                     help="music mini player app.hbc (defaults to the template)")
     ap.add_argument("--out", required=True, help="stock bundles dir")
@@ -269,6 +277,8 @@ def main():
                   if args.store_hbc else hbc),
         "photos": (Path(args.photos_hbc).read_bytes()
                    if args.photos_hbc else hbc),
+        "solitaire": (Path(args.solitaire_hbc).read_bytes()
+                      if args.solitaire_hbc else hbc),
     }
     out_dir = Path(args.out)
     trusted_dir = Path(args.trusted_keys_dir)
@@ -319,6 +329,31 @@ def main():
             print(f"  {app['id']}.sevyn ({signed}, "
                   f"system={manifest['system']}, "
                   f"perms={manifest['permissions']}{native})")
+
+        if args.solitaire_hbc:
+            # Standalone Store app (Kevon, 2026-12-08): Solitaire is
+            # not in apps.ts, so the stock loop above skips it. Build
+            # its bundle here when --solitaire-hbc is passed — the
+            # image build never passes it, so no solitaire bundle is
+            # baked into the image. Manifest fields mirror the stock
+            # fields; colour/glyph must match the Store listing.
+            manifest = {
+                "id": "solitaire",
+                "name": "Solitaire",
+                "version": "1.0.0",
+                "entry": "app.hbc",
+                "color": "#16a34a",
+                "glyph": "S",
+                "system": False,
+                "protected": False,
+                "singleInstance": True,
+                "permissions": [],
+                "bundleHash": sha256_hex(hbc_for["solitaire"]),
+            }
+            write_bundle(out_dir / "solitaire.sevyn", manifest,
+                         hbc_for["solitaire"])
+            print("  solitaire.sevyn (standalone Store app, unsigned, "
+                  "system=False, perms=[])")
 
         if test_dir:
             # Crash fixture: the crash bytecode under its own manifest.
