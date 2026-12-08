@@ -16,7 +16,13 @@
  *     broadcasts EVENT LAUNCHED / STOPPED / CRASHED / FOCUS /
  *     INSTALLED / UNINSTALLED to subscribers. The host is launched
  *     with --app <id> --name <name> --color <#rrggbb> --glyph <letter>
- *     [--permissions <csv>] from the registry entry.
+ *     [--permissions <csv>] from the registry entry. A native app
+ *     (registry native=true, PR 2) is exec'd directly as its stock
+ *     binary instead — argv is just the binary plus the open path,
+ *     when one was given. When the native binary is missing at
+ *     launch time, appd falls back to the RN host with the bundle's
+ *     app.hbc, so an image without the binary still launches the
+ *     app the old way.
  *
  * Single-instance is a per-app property (manifest/registry
  * singleInstance, default true): a single-instance app refuses a
@@ -585,6 +591,24 @@ static int list_line_single(const char *line)
     return p[8] != '0';
 }
 
+/* The native= field (stock binary path) from a list line. Empty
+ * string when the app is not native — the field is absent on old
+ * lines and on every non-native entry. */
+static void list_line_native(const char *line, char *out, size_t outcap)
+{
+    out[0] = '\0';
+    const char *p = strstr(line, "|native=");
+    if (!p)
+        return;
+    p += 8;
+    const char *e = strchr(p, '|');
+    size_t n = e ? (size_t)(e - p) : strlen(p);
+    if (n >= outcap)
+        n = outcap - 1;
+    memcpy(out, p, n);
+    out[n] = '\0';
+}
+
 /* --- app lifecycle --- */
 
 /* Launch an app. On success returns 0 and the pid is recorded; on
@@ -617,6 +641,8 @@ static int launch_app(const char *id, const char *path, int *opened,
     int first = find_app(id) == NULL;
     char perms[512];
     list_line_perms(line, perms, sizeof(perms));
+    char native_bin[1024];
+    list_line_native(line, native_bin, sizeof(native_bin));
     char app_name[65], app_color[16], app_glyph[8];
     list_line_field(line, 1, app_name, sizeof(app_name));
     list_line_field(line, 3, app_color, sizeof(app_color));
@@ -626,24 +652,38 @@ static int launch_app(const char *id, const char *path, int *opened,
         snprintf(err, errcap, "too-many-apps");
         return -1;
     }
-    char *bundle = path_join(g_apps_dir, id);
-    if (!bundle) {
-        snprintf(err, errcap, "out of memory");
-        return -1;
+    /* Native app (PR 2): exec the stock binary directly. When it is
+     * missing at launch time, fall back to the RN host with the
+     * bundle's app.hbc, so an image without the binary still launches
+     * the app the old way. */
+    int use_native = native_bin[0] != '\0';
+    if (use_native && !file_exists(native_bin)) {
+        log_line("APPD native binary missing for %s (%s), falling back "
+                 "to RN host",
+                 id, native_bin);
+        use_native = 0;
     }
-    size_t n = strlen(bundle) + 9;
-    char *hbc = (char *)malloc(n + 1);
-    if (!hbc) {
+    char *hbc = NULL;
+    if (!use_native) {
+        char *bundle = path_join(g_apps_dir, id);
+        if (!bundle) {
+            snprintf(err, errcap, "out of memory");
+            return -1;
+        }
+        size_t n = strlen(bundle) + 9;
+        hbc = (char *)malloc(n + 1);
+        if (!hbc) {
+            free(bundle);
+            snprintf(err, errcap, "out of memory");
+            return -1;
+        }
+        snprintf(hbc, n + 1, "%s/app.hbc", bundle);
         free(bundle);
-        snprintf(err, errcap, "out of memory");
-        return -1;
-    }
-    snprintf(hbc, n + 1, "%s/app.hbc", bundle);
-    free(bundle);
-    if (!file_exists(hbc)) {
-        free(hbc);
-        snprintf(err, errcap, "no app.hbc");
-        return -1;
+        if (!file_exists(hbc)) {
+            free(hbc);
+            snprintf(err, errcap, "no app.hbc");
+            return -1;
+        }
     }
     /* Block the daemon's shutdown signals around fork: the child
      * inherits the parent's SIGTERM/SIGINT handler (on_signal, which
@@ -685,31 +725,43 @@ static int launch_app(const char *id, const char *path, int *opened,
         setsid();
         const char *argv[32];
         int ai = 0;
-        argv[ai++] = g_host;
-        argv[ai++] = "--bundle";
-        argv[ai++] = hbc;
-        argv[ai++] = "--width";
-        argv[ai++] = "800";
-        argv[ai++] = "--height";
-        argv[ai++] = "500";
-        argv[ai++] = "--app";
-        argv[ai++] = id;
-        argv[ai++] = "--name";
-        argv[ai++] = app_name;
-        argv[ai++] = "--color";
-        argv[ai++] = app_color;
-        argv[ai++] = "--glyph";
-        argv[ai++] = app_glyph;
-        if (perms[0]) {
-            argv[ai++] = "--permissions";
-            argv[ai++] = perms;
+        if (use_native) {
+            /* Native app: just the binary plus the open path as its
+             * single positional argument (sevyn-browser treats it as
+             * a URL). No RN-host flags: the binary does not take
+             * them. */
+            argv[ai++] = native_bin;
+            if (path && path[0])
+                argv[ai++] = path;
+            argv[ai] = NULL;
+            execv(native_bin, (char *const *)argv);
+        } else {
+            argv[ai++] = g_host;
+            argv[ai++] = "--bundle";
+            argv[ai++] = hbc;
+            argv[ai++] = "--width";
+            argv[ai++] = "800";
+            argv[ai++] = "--height";
+            argv[ai++] = "500";
+            argv[ai++] = "--app";
+            argv[ai++] = id;
+            argv[ai++] = "--name";
+            argv[ai++] = app_name;
+            argv[ai++] = "--color";
+            argv[ai++] = app_color;
+            argv[ai++] = "--glyph";
+            argv[ai++] = app_glyph;
+            if (perms[0]) {
+                argv[ai++] = "--permissions";
+                argv[ai++] = perms;
+            }
+            if (path && path[0]) {
+                argv[ai++] = "--open";
+                argv[ai++] = path;
+            }
+            argv[ai] = NULL;
+            execv(g_host, (char *const *)argv);
         }
-        if (path && path[0]) {
-            argv[ai++] = "--open";
-            argv[ai++] = path;
-        }
-        argv[ai] = NULL;
-        execv(g_host, (char *const *)argv);
         _exit(127);
     }
     /* Parent: restore the mask at once — the block spans fork only,
@@ -730,7 +782,11 @@ static int launch_app(const char *id, const char *path, int *opened,
     } else {
         a->pidfile[0] = '\0';
     }
-    log_line("APPD launched %s (pid %ld)", id, (long)pid);
+    if (use_native)
+        log_line("APPD launched %s (native %s, pid %ld)", id, native_bin,
+                 (long)pid);
+    else
+        log_line("APPD launched %s (pid %ld)", id, (long)pid);
     broadcast_event("EVENT LAUNCHED %s\n", id);
     return 0;
 }
@@ -1391,3 +1447,4 @@ int main(int argc, char **argv)
         close(ctl_fd);
     return 0;
 }
+

@@ -26,7 +26,20 @@
  *   id            "files" — ^[a-z][a-z0-9_-]{0,63}$; "shell" is reserved
  *   name          display name, 1-64 chars, no control chars
  *   version       "1.2.3"
- *   entry         must be "app.hbc"
+ *   entry         must be "app.hbc" — or "native" for a native app
+ *                 (see below)
+ *   native        bool, default false — a native app is launched by
+ *                 appd as a stock system binary instead of through
+ *                 the RN host. Its manifest carries "binary", the
+ *                 absolute path of that binary, and its bundle still
+ *                 carries app.hbc (the RN fallback, verified by
+ *                 bundleHash as usual). Native exec is privileged:
+ *                 a native bundle must carry a valid trusted
+ *                 signature (enforced at install/verify), and the
+ *                 binary must be a bare filename directly under the
+ *                 stock system-binary dir (SEVYN_NATIVE_BIN_DIR,
+ *                 default /usr/local/bin) and exist + be executable
+ *                 at install time.
  *   color         "#rrggbb" tile colour; glyph: 1-4 byte tile letter
  *   system        bool, default false
  *   protected     bool, default false — honoured ONLY for system apps
@@ -53,6 +66,9 @@
  *     whose public key is in the trusted-keys dir.
  *   - replacing an installed system app requires the new bundle to
  *     carry a valid trusted signature (even if it claims system:false).
+ *   - claiming native:true requires a valid trusted signature
+ *     (native exec runs a stock binary outside the RN sandbox, so
+ *     only bundles the image build signed may claim it).
  *   - reinstalling a protected app from pristine is allowed (it is the
  *     recovery path); the pristine bundle goes through the same checks.
  * Uninstall refuses protected apps and running apps (a live pid file
@@ -63,6 +79,8 @@
  *   SEVYN_PRISTINE_DIR (default /usr/share/sevyn/pristine)
  *   SEVYN_TRUSTED_KEYS_DIR (default /usr/share/sevyn/trusted-keys)
  *   SEVYN_RUN_DIR (default /run/sevyn/apps)
+ *   SEVYN_NATIVE_BIN_DIR (default /usr/local/bin — the stock
+ *     system-binary dir a native manifest's `binary` must live under)
  *
  * Build: gcc, libc + libcrypto (SHA-256 + Ed25519 verify).
  * Unzip is done by forking busybox unzip (fallback: unzip on PATH).
@@ -93,12 +111,14 @@
 #define DEFAULT_PRISTINE_DIR "/usr/share/sevyn/pristine"
 #define DEFAULT_TRUSTED_KEYS_DIR "/usr/share/sevyn/trusted-keys"
 #define DEFAULT_RUN_DIR "/run/sevyn/apps"
+#define DEFAULT_NATIVE_BIN_DIR "/usr/local/bin"
 #define REGISTRY_NAME "registry.json"
 
 static const char *g_apps_dir;
 static const char *g_pristine_dir;
 static const char *g_trusted_dir;
 static const char *g_run_dir;
+static const char *g_native_bin_dir;
 static int g_console_fd = -1;
 
 /* Retrying console writer (same pattern as statusd): the guest console
@@ -312,6 +332,10 @@ struct manifest {
     char *name;
     char *version;
     char *entry;
+    /* Native app (PR 2): entry is "native" and `binary` names the
+     * stock system binary appd execs. NULL when not native. */
+    int native_;
+    char *binary;
     char *color;
     char *glyph;
     int system;
@@ -339,6 +363,7 @@ static void manifest_free(struct manifest *m)
     free(m->name);
     free(m->version);
     free(m->entry);
+    free(m->binary);
     free(m->color);
     free(m->glyph);
     for (size_t i = 0; i < m->npermissions; i++)
@@ -422,6 +447,31 @@ static const char *req_str(const jval_t *obj, const char *key, char *err,
     return s;
 }
 
+/* A native binary path must name a bare filename directly under the
+ * stock system-binary dir (default /usr/local/bin; SEVYN_NATIVE_BIN_DIR
+ * redirects it for the host-side tests). A trailing slash on the dir
+ * is tolerated. This keeps a bundle from pointing native exec at an
+ * arbitrary path: only binaries the image installed can be a native
+ * app's entry point. */
+static int native_binary_path_ok(const char *p)
+{
+    size_t dlen = strlen(g_native_bin_dir);
+    while (dlen > 1 && g_native_bin_dir[dlen - 1] == '/')
+        dlen--;
+    if (strncmp(p, g_native_bin_dir, dlen) != 0)
+        return 0;
+    if (p[dlen] != '/')
+        return 0;
+    const char *name = p + dlen + 1;
+    if (!*name)
+        return 0;
+    if (strchr(name, '/') != NULL)
+        return 0;
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+        return 0;
+    return 1;
+}
+
 /* Parse + validate a manifest object. On error returns -1 with err set.
  * `sig_ok` is set to 1 when a signature is present AND valid, 0 when
  * absent; a present-but-invalid signature is an error (-1). */
@@ -435,6 +485,7 @@ static int parse_manifest(const jval_t *obj, struct manifest *m, char *err,
         return -1;
     }
     const char *s;
+    const jval_t *v;
     if (!(s = req_str(obj, "id", err, errcap)))
         return -1;
     if (!valid_id(s)) {
@@ -457,13 +508,32 @@ static int parse_manifest(const jval_t *obj, struct manifest *m, char *err,
         goto fail;
     }
     m->version = strdup(s);
+    /* Native app (PR 2): read first, the entry rule depends on it. */
+    v = json_obj_get(obj, "native");
+    m->native_ = v ? json_bool(v, 0) : 0;
     if (!(s = req_str(obj, "entry", err, errcap)))
         goto fail;
-    if (strcmp(s, "app.hbc") != 0) {
+    if (m->native_) {
+        if (strcmp(s, "native") != 0) {
+            snprintf(err, errcap, "manifest: native entry must be 'native'");
+            goto fail;
+        }
+    } else if (strcmp(s, "app.hbc") != 0) {
         snprintf(err, errcap, "manifest: entry must be 'app.hbc'");
         goto fail;
     }
     m->entry = strdup(s);
+    if (m->native_) {
+        if (!(s = req_str(obj, "binary", err, errcap)))
+            goto fail;
+        if (!native_binary_path_ok(s)) {
+            snprintf(err, errcap,
+                     "manifest: binary must be a file under %s",
+                     g_native_bin_dir);
+            goto fail;
+        }
+        m->binary = strdup(s);
+    }
     if (!(s = req_str(obj, "color", err, errcap)))
         goto fail;
     if (!valid_color(s)) {
@@ -478,7 +548,7 @@ static int parse_manifest(const jval_t *obj, struct manifest *m, char *err,
         goto fail;
     }
     m->glyph = strdup(s);
-    const jval_t *v = json_obj_get(obj, "system");
+    v = json_obj_get(obj, "system");
     m->system = v ? json_bool(v, 0) : 0;
     v = json_obj_get(obj, "protected");
     m->protected_ = v ? json_bool(v, 0) : 0;
@@ -647,6 +717,8 @@ struct reg_entry {
     char *path;
     char *color; /* "#rrggbb" tile colour (default #6b7280) */
     char *glyph; /* 1-4 byte tile letter (default "?") */
+    int native_; /* appd execs `binary` instead of the RN host */
+    char *binary; /* stock binary path; NULL when not native */
     int system;
     int protected_;
     int single_instance; /* default true when the field is absent */
@@ -670,6 +742,7 @@ static void registry_free(struct registry *r)
         free(e->path);
         free(e->color);
         free(e->glyph);
+        free(e->binary);
         for (size_t j = 0; j < e->npermissions; j++)
             free(e->permissions[j]);
         free(e->permissions);
@@ -698,6 +771,7 @@ static int registry_remove(struct registry *r, const char *id)
             free(e->path);
             free(e->color);
             free(e->glyph);
+            free(e->binary);
             for (size_t j = 0; j < e->npermissions; j++)
                 free(e->permissions[j]);
             free(e->permissions);
@@ -775,6 +849,9 @@ static int registry_load(struct registry *r, char *err, size_t errcap)
         e->color = strdup(color ? color : "#6b7280");
         const char *glyph = json_str(json_obj_get(o, "glyph"));
         e->glyph = strdup(glyph ? glyph : "?");
+        e->native_ = json_bool(json_obj_get(o, "native"), 0);
+        const char *binary = json_str(json_obj_get(o, "binary"));
+        e->binary = binary ? strdup(binary) : NULL;
         e->system = json_bool(json_obj_get(o, "system"), 0);
         e->protected_ = json_bool(json_obj_get(o, "protected"), 0);
         e->single_instance = json_bool(json_obj_get(o, "singleInstance"), 1);
@@ -835,23 +912,32 @@ static int registry_save(struct registry *r, char *err, size_t errcap)
         char *epath = json_escape(e->path);
         char *ecolor = json_escape(e->color);
         char *eglyph = json_escape(e->glyph);
-        if (!eid || !ename || !ever || !epath || !ecolor || !eglyph) {
+        char *ebin = e->binary ? json_escape(e->binary) : NULL;
+        if (!eid || !ename || !ever || !epath || !ecolor || !eglyph ||
+            (e->binary && !ebin)) {
             free(eid);
             free(ename);
             free(ever);
             free(epath);
             free(ecolor);
             free(eglyph);
+            free(ebin);
             free(buf);
             snprintf(err, errcap, "out of memory");
             return -1;
         }
         REG_APPEND("%s{\"id\":\"%s\",\"name\":\"%s\",\"version\":\"%s\","
                    "\"path\":\"%s\",\"color\":\"%s\",\"glyph\":\"%s\","
-                   "\"system\":%s,\"protected\":%s,"
+                   "\"native\":%s,",
+                   i ? "," : "", eid, ename, ever, epath, ecolor, eglyph,
+                   e->native_ ? "true" : "false");
+        if (ebin)
+            REG_APPEND("\"binary\":\"%s\",", ebin);
+        else
+            REG_APPEND("\"binary\":null,");
+        REG_APPEND("\"system\":%s,\"protected\":%s,"
                    "\"singleInstance\":%s,"
                    "\"permissions\":[",
-                   i ? "," : "", eid, ename, ever, epath, ecolor, eglyph,
                    e->system ? "true" : "false",
                    e->protected_ ? "true" : "false",
                    e->single_instance ? "true" : "false");
@@ -861,6 +947,7 @@ static int registry_save(struct registry *r, char *err, size_t errcap)
         free(epath);
         free(ecolor);
         free(eglyph);
+        free(ebin);
         for (size_t j = 0; j < e->npermissions; j++) {
             char *ep = json_escape(e->permissions[j]);
             if (!ep) {
@@ -1094,6 +1181,26 @@ static int cmd_install(const char *bundle_path)
             rc = 3;
             goto out;
         }
+        /* Native apps (PR 2): native exec runs a stock binary outside
+         * the RN sandbox, so only a bundle signed with a trusted key
+         * may claim it — and the binary it names must exist and be
+         * executable at install time. The bundle still carries
+         * app.hbc (the RN fallback, hash-verified above). */
+        if (m.native_) {
+            if (!trusted) {
+                log_line("LOADER install refused: %s claims native "
+                         "without a valid trusted signature",
+                         m.id);
+                rc = 3;
+                goto out;
+            }
+            if (access(m.binary, X_OK) != 0) {
+                log_line("LOADER install failed: native binary missing "
+                         "or not executable: %s",
+                         m.binary);
+                goto out;
+            }
+        }
         struct registry reg;
         if (registry_load(&reg, err, sizeof(err)) != 0) {
             log_line("LOADER install failed: %s", err);
@@ -1188,6 +1295,9 @@ static int cmd_install(const char *bundle_path)
         e->system = m.system;
         /* protected is honoured only for trusted system apps. */
         e->protected_ = (m.protected_ && m.system && trusted) ? 1 : 0;
+        e->native_ = m.native_;
+        if (m.binary)
+            e->binary = strdup(m.binary);
         e->single_instance = m.single_instance;
         e->npermissions = m.npermissions;
         e->permissions = (char **)calloc(m.npermissions ? m.npermissions : 1,
@@ -1316,7 +1426,10 @@ static int cmd_list(void)
                e->protected_, e->single_instance);
         for (size_t j = 0; j < e->npermissions; j++)
             printf("%s%s", j ? "," : "", e->permissions[j]);
-        printf("|key=%s\n", e->sig_key_id ? e->sig_key_id : "-");
+        printf("|key=%s", e->sig_key_id ? e->sig_key_id : "-");
+        if (e->native_)
+            printf("|native=%s", e->binary);
+        printf("\n");
     }
     registry_free(&reg);
     return 0;
@@ -1412,6 +1525,33 @@ static int verify_bundle(const char *bundle_path, const char *tmp_dir)
         free(hbc_path);
         return 3;
     }
+    /* Native (PR 2): same rules as install — a trusted signature and
+     * an existing, executable binary. */
+    if (m.native_) {
+        if (!trusted) {
+            log_line("LOADER verify failed: %s claims native without a "
+                     "valid trusted signature",
+                     m.id);
+            verify_error("%s claims native without a valid trusted "
+                         "signature",
+                         m.id);
+            manifest_free(&m);
+            free(manifest_path);
+            free(hbc_path);
+            return 3;
+        }
+        if (access(m.binary, X_OK) != 0) {
+            log_line("LOADER verify failed: native binary missing or "
+                     "not executable: %s",
+                     m.binary);
+            verify_error("native binary missing or not executable: %s",
+                         m.binary);
+            manifest_free(&m);
+            free(manifest_path);
+            free(hbc_path);
+            return 2;
+        }
+    }
     /* Mirror the install's replace-system policy so verify is truthful:
      * replacing an installed system app needs a valid trusted signature,
      * otherwise the dialog would offer Install and install would refuse. */
@@ -1452,6 +1592,8 @@ static int verify_bundle(const char *bundle_path, const char *tmp_dir)
     printf("version=%s\n", m.version);
     printf("system=%d\n", m.system);
     printf("signature=%s\n", sig);
+    printf("native=%d\n", m.native_);
+    printf("binary=%s\n", m.native_ ? m.binary : "");
     printf("permissions=");
     for (size_t i = 0; i < m.npermissions; i++)
         printf("%s%s", i ? "," : "", m.permissions[i]);
@@ -1502,6 +1644,9 @@ int main(int argc, char **argv)
     g_run_dir = getenv("SEVYN_RUN_DIR");
     if (!g_run_dir || !*g_run_dir)
         g_run_dir = DEFAULT_RUN_DIR;
+    g_native_bin_dir = getenv("SEVYN_NATIVE_BIN_DIR");
+    if (!g_native_bin_dir || !*g_native_bin_dir)
+        g_native_bin_dir = DEFAULT_NATIVE_BIN_DIR;
 
     g_console_fd = open("/dev/console", O_WRONLY | O_NONBLOCK);
     signal(SIGPIPE, SIG_IGN);
@@ -1551,3 +1696,4 @@ int main(int argc, char **argv)
     fprintf(stderr, "sevyn-loader: unknown command '%s'\n", cmd);
     return 1;
 }
+
