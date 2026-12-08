@@ -8,8 +8,9 @@
 // the folder under the pointer. When the pointer leaves the source
 // window mid-drag, the session hands off to a Wayland DnD drag
 // owned by the compositor (Sevyn.startFileDrag, text/uri-list,
-// MOVE|COPY, no icon in v1) and the target client performs the
-// move. The target performs the move in both paths; the source
+// MOVE|COPY — the host paints a drag-icon surface carrying the
+// dragged label, so the icon follows the cursor across windows)
+// and the target client performs the move. The target performs the move in both paths; the source
 // never deletes — on drag end it just refreshes.
 //
 // The handoff trigger is the bounds crossing in the move handler,
@@ -94,6 +95,13 @@ export interface FileDragOptions {
   // A drag this client started ended: dropped is true when it
   // landed on an accepting target. The source just refreshes.
   onDragEnd?: (dropped: boolean) => void;
+  // The drag handed off to the compositor (Wayland DnD): the
+  // source stops owning the gesture. The caller clears its
+  // local-drag state (e.g. a desktop suppresses its drop tint
+  // while its own drag is local, and shows it again once the
+  // drag is the compositor's — a handed-off drag re-entering
+  // this window is an incoming drop like any other).
+  onHandOff?: () => void;
   // Whether a drag may start at all (false while a menu is open).
   canDrag?: () => boolean;
 }
@@ -140,6 +148,15 @@ function displayNameFor(entries: FileDragEntry[]): string {
   return entries.length === 1 ? entries[0].name : entries.length + " items";
 }
 
+/** Same drop target by value (dir + label + kind): targetAt
+ *  builds a fresh object per call, so reference equality would
+ *  report a change on every motion over the same folder. */
+function sameTarget(a: FileDragTarget | null, b: FileDragTarget | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.dir === b.dir && a.label === b.label && a.kind === b.kind;
+}
+
 function pathsFor(entries: FileDragEntry[]): string[] {
   return entries.map((e) => joinPath(e.sourceDir, e.name));
 }
@@ -164,6 +181,11 @@ export function useFileDrag(options: FileDragOptions): FileDragHandle {
   const [hover, setHover] = React.useState<FileDragTarget | null>(null);
   const [label, setLabel] = React.useState<string | null>(null);
   const sessionRef = React.useRef<DragSession | null>(null);
+  // The hover target, mirrored in a ref so the drag-drop listener
+  // can report whether the hover actually changed (the listener
+  // contract: true only when state changed — a motion over the same
+  // folder must not re-present).
+  const hoverRef = React.useRef<FileDragTarget | null>(null);
   const optionsRef = React.useRef(options);
   optionsRef.current = options;
 
@@ -172,6 +194,7 @@ export function useFileDrag(options: FileDragOptions): FileDragHandle {
   function clearVisuals(): void {
     setChip(null);
     setHover(null);
+    hoverRef.current = null;
   }
 
   function endSession(): void {
@@ -184,11 +207,14 @@ export function useFileDrag(options: FileDragOptions): FileDragHandle {
   // source stops owning the gesture, the chip clears, and the
   // dragend event ends the session (the source just refreshes).
   // False from startFileDrag (headless, no data device) ends the
-  // session at once — there is no drag to finish.
+  // session at once — there is no drag to finish. The display
+  // label rides along so the host can paint the drag icon (PR 7):
+  // without it the compositor renders no icon at all.
   function handOff(s: DragSession): void {
-    const started = startFileDrag(pathsFor(s.entries));
+    const started = startFileDrag(pathsFor(s.entries), displayNameFor(s.entries));
     s.handedOff = true;
     clearVisuals();
+    if (optionsRef.current.onHandOff) optionsRef.current.onHandOff();
     if (!started) endSession();
   }
 
@@ -279,19 +305,29 @@ export function useFileDrag(options: FileDragOptions): FileDragHandle {
       // Our own handed-off drag re-entering this window: the
       // drop commits through the same onDrop as a local drag.
       // Any other client's drag hovers here the same way.
+      // Enter always consumes (the host accepts the offer on a
+      // true return, even over a non-target position — the drop
+      // itself is what needs a target); motion consumes only
+      // when the hover target changed, so a motion over the same
+      // folder costs no present.
       if (ev.type === "enter" || ev.type === "motion") {
         if (ev.type === "enter" && ev.mimes && !ev.mimes.includes(FILE_DRAG_MIME))
           return false;
         const target = opts.targetAt(ev.x, ev.y);
-        setHover(target);
-        return true;
+        const changed = !sameTarget(target, hoverRef.current);
+        hoverRef.current = target;
+        if (changed) setHover(target);
+        return ev.type === "enter" ? true : changed;
       }
       if (ev.type === "leave") {
+        const changed = hoverRef.current !== null;
+        hoverRef.current = null;
         setHover(null);
-        return true;
+        return changed;
       }
       if (ev.type === "drop") {
         const paths = ev.paths ?? [];
+        hoverRef.current = null;
         setHover(null);
         if (paths.length === 0) return true;
         const target = opts.targetAt(ev.x, ev.y);

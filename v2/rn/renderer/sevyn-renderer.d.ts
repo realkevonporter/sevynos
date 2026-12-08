@@ -108,8 +108,10 @@ export interface DragDropEvent {
 export function subscribeDragDrop(fn: (ev: DragDropEvent) => boolean | void): () => void;
 // Start a Wayland DnD drag carrying the given absolute paths (gap
 // unit 15, audit #18). Returns false when there is no compositor
-// drag to start (headless runs, or no data device).
-export function startFileDrag(paths: string[]): boolean;
+// drag to start (headless runs, or no data device). The optional
+// label is the drag's display name — the host paints it on the
+// drag-icon surface (PR 7).
+export function startFileDrag(paths: string[], label?: string): boolean;
 // Start a Wayland DnD drag carrying the given text (gap unit 16,
 // audit #19). Same return contract as startFileDrag.
 export function startTextDrag(text: string): boolean;

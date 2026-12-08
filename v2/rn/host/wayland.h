@@ -284,9 +284,13 @@ class Wayland {
   // there is no compositor drag to start (no data device, no
   // surface, or an empty list) — the caller then just ends its
   // local drag session with no move. The drag offers text/uri-list
-  // with MOVE|COPY actions and no icon (v1); the target performs
-  // the move, this client only serves the URI list.
-  bool startFileDrag(const std::vector<std::string>& paths);
+  // with MOVE|COPY actions and a drag-icon surface (PR 7): the
+  // host paints a chip with the label ("" for no label) and
+  // Genesis draws it at the drag position, so the drag stays
+  // visible across windows. The target performs the move, this
+  // client only serves the URI list.
+  bool startFileDrag(const std::vector<std::string>& paths,
+                     const std::string& label = "");
   // Start a text drag carrying this text (gap unit 16, audit #19).
   // Same return contract as startFileDrag. The drag offers
   // "text/plain" with MOVE|COPY actions and no icon (v1); the
@@ -643,6 +647,20 @@ class Wayland {
   // chose for a drag of ours ("move" | "copy", empty until the
   // compositor reports it — the source deletes its selection only
   // on "move").
+  //
+  // Drag icon (PR 7): dragIconSurface_ is the chip surface handed
+  // to start_drag (null when the drag has no icon), dragIconBuffer_
+  // its SHM buffer, dragIconFd_/dragIconPixels_/dragIconSize_ the
+  // mapping that backs it. All die with the drag (finished,
+  // cancelled, or the next startFileDrag) — never while the drag
+  // is still active.
+  wl_surface* dragIconSurface_ = nullptr;
+  wl_buffer* dragIconBuffer_ = nullptr;
+  int dragIconFd_ = -1;
+  void* dragIconPixels_ = nullptr;
+  size_t dragIconSize_ = 0;
+  wl_surface* createDragIcon(const std::string& label);
+  void destroyDragIcon();
   DragHandler dragHandler_;
   wl_data_source* dragSource_ = nullptr;
   std::string dragUris_;

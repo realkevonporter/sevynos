@@ -93,9 +93,11 @@ declare global {
     // Drag-and-drop (gap unit 15, audit #18): the renderer
     // subscribes in render(); startFileDrag starts a Wayland DnD
     // drag carrying the given absolute paths, false when there is
-    // no compositor drag to start (headless runs).
+    // no compositor drag to start (headless runs). The optional
+    // label is the drag's display name, painted on the drag-icon
+    // surface (PR 7).
     onDragDrop(fn: (ev: any) => boolean | void): void;
-    startFileDrag(paths: string[]): boolean;
+    startFileDrag(paths: string[], label?: string): boolean;
     onKey(fn: (ev: any) => void): void;
     onStatus(fn: (ev: any) => void): void;
     getStatus(): { [key: string]: string };

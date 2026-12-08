@@ -543,13 +543,17 @@ const Sevyn = {
   // its handler here; tests drive cross-client drops by calling
   // Sevyn._handlers.dragDrop(ev) directly. startFileDrag records its
   // calls (the leave-handoff test asserts on them) and returns true,
-  // as the real host does when a compositor drag starts.
+  // as the real host does when a compositor drag starts. The label
+  // rides in the parallel _startFileDragLabels list (same order as
+  // the calls) — the paths list keeps its established shape.
   onDragDrop(fn) {
     handlers.dragDrop = fn;
   },
   _startFileDragCalls: [],
-  startFileDrag(paths) {
+  _startFileDragLabels: [],
+  startFileDrag(paths, label) {
     Sevyn._startFileDragCalls.push(paths.slice());
+    Sevyn._startFileDragLabels.push(typeof label === "string" ? label : "");
     return true;
   },
   // Text drag (gap unit 16, audit #19): the same recording contract
@@ -1060,6 +1064,7 @@ const Sevyn = {
     handlers.scroll = null;
     handlers.dragDrop = null;
     Sevyn._startFileDragCalls.length = 0;
+    Sevyn._startFileDragLabels.length = 0;
     Sevyn._startTextDragCalls.length = 0;
   },
 };

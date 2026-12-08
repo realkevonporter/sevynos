@@ -73,6 +73,20 @@
 //     render, so the drop handler returns false on motion events
 //     that change nothing — a re-render per motion would re-list
 //     the desktop (a CLI call) dozens of times a second.
+//   - the desktop is a drag source too (PR 4, root cause 1A): an
+//     icon press arms the file drag (useFileDrag, the Files hook),
+//     so a desktop icon drags across windows — over the Files
+//     window the pointer leaves the shell surface, the drag hands
+//     off to the compositor, and Genesis draws the drag icon the
+//     host paints (PR 7) at the pointer. A drag released back on
+//     the desktop reorders the icons instead of moving (the old
+//     gap-unit-17 reorder, re-expressed through the file drag's
+//     local path: the chip position is the live cell, the release
+//     cell is the commit). A multi-selection drags every selected
+//     entry; a multi-drag released on the desktop moves nothing
+//     (reorder stays single-icon). The file-drag hook owns the
+//     incoming side as well (the old subscribeDragDrop effect is
+//     gone — one listener, no double move).
 //
 // NOT in this port: trash (delete is immediate, as in Files —
 // no Trash exists anywhere yet).
@@ -81,16 +95,8 @@ import * as React from "react";
 import { View, Text, Pressable, Image, TextInput } from "./host";
 import { openContextMenu } from "./context-menu";
 import { tokens } from "../../rn/renderer/tokens";
-import type {
-  ContextMenuEvent,
-  DragDropEvent,
-  PressEvent,
-} from "../../rn/renderer/sevyn-renderer";
-import {
-  desktopTargetIndex,
-  moveItem,
-  useReorderDrag,
-} from "../../rn/renderer/icon-drag";
+import type { ContextMenuEvent, PressEvent } from "../../rn/renderer/sevyn-renderer";
+import { desktopTargetIndex, moveItem } from "../../rn/renderer/icon-drag";
 import { applyOrder, DESKTOP_ORDER_PATH, readOrder, writeOrder } from "./order-store";
 import {
   fileIconPath,
@@ -102,12 +108,16 @@ import {
 import {
   subscribeApps,
   getAppsSnapshot,
-  subscribeDragDrop,
   subscribeSurfaceSize,
   getSurfaceSizeSnapshot,
 } from "../../rn/renderer/sevyn-renderer";
 import { EMPTY_SELECTION, type SelectionState } from "../../rn/renderer/selection";
-import { DRAG_HOVER_FILL, FILE_DRAG_MIME } from "../../rn/renderer/drag";
+import {
+  DRAG_HOVER_FILL,
+  useFileDrag,
+  type FileDragEntry,
+  type FileDragTarget,
+} from "../../rn/renderer/drag";
 import {
   baseName,
   isCutPasteNoop,
@@ -130,6 +140,16 @@ import {
 } from "../../rn/renderer/app-install";
 
 export const DESKTOP_DIR = "/data/Desktop";
+
+// The desktop as a drop target: the whole surface drops into
+// /data/Desktop. One shared object — the hook compares targets by
+// value, and a stable reference keeps a motion over the desktop
+// from re-rendering.
+const DESKTOP_TARGET: FileDragTarget = {
+  dir: DESKTOP_DIR,
+  label: "Desktop",
+  kind: "folder",
+};
 
 const ITEM_WIDTH = 104;
 const ITEM_HEIGHT = 92;
@@ -470,28 +490,73 @@ export function DesktopIcons(props: DesktopIconsProps): React.ReactElement {
     indicesForRect: (rect) => indicesInDesktopRect(rect, ordered, columns),
   });
 
-  // Icon drag (gap unit 17, audit #20): the icon follows the
-  // pointer, the others reflow to the preview order. The target is
-  // the grid cell under the pointer (desktop coords — the pointer
-  // is in window coords, the desktop starts DESKTOP_TOP below the
-  // window top); a release over the top bar cancels. A drag never
-  // starts while the context menu is open. Single icon only (v1):
-  // a pressed icon in a multi-selection moves alone — see NOTES.
-  const reorder = useReorderDrag({
-    canDrag: () => !menuOpen,
-    insertionIndexAt: (x, y) => {
-      const desktopY = y - DESKTOP_TOP;
-      if (desktopY < 0) return null;
-      return desktopTargetIndex(x, desktopY, columns, ordered.length, {
+  // Icon drag (gap unit 17 as reorder, PR 4 as file drag): the
+  // icon press arms the file drag (useFileDrag, the Files hook).
+  // While the pointer stays on the desktop the chip position is
+  // the live reorder cell — the icon follows the pointer, the
+  // others reflow to the preview order, and a release back on the
+  // desktop reorders (the old gap-unit-17 behaviour, re-expressed
+  // through the file drag's local path). When the pointer leaves
+  // the shell surface mid-drag — Genesis re-focuses onto the
+  // window under the pointer and the source gets wl_pointer.leave
+  // — the hook hands the drag to the compositor, which draws the
+  // host-painted drag icon (PR 7) at the pointer until the drop.
+  // A drag never starts while the context menu is open. A
+  // multi-selection drags every selected entry; a multi-drag
+  // released on the desktop moves nothing (reorder stays
+  // single-icon).
+  //
+  // Two flags track the drag's ownership, with different
+  // lifetimes: localFileDrag (state) is true only while the drag
+  // is local — the drop tint stays off then, and shows again once
+  // the drag is the compositor's (a handed-off drag re-entering
+  // the desktop is an incoming drop like any other). ownDragRef
+  // stays true until the session fully ends (drop, click, or
+  // dragend) — it routes the drop: a desktop-originated drop
+  // reorders, anything else moves through moveDropped.
+  const [localFileDrag, setLocalFileDrag] = React.useState(false);
+  const ownDragRef = React.useRef(false);
+  // The release position of the last targetAt call (window
+  // coords): the hook calls targetAt with the release position
+  // just before onDrop, so the reorder commit reads the cell
+  // from here — onDrop itself receives no position.
+  const lastDropPosRef = React.useRef<{ x: number; y: number } | null>(null);
+
+  // The whole desktop surface is one drop target (the Desktop
+  // folder itself) — for incoming drops and for drops back onto
+  // it. One shared object: the hook compares targets by value,
+  // and a stable reference also keeps a motion over the desktop
+  // from re-rendering.
+  function desktopTargetAt(x: number, y: number): FileDragTarget {
+    lastDropPosRef.current = { x, y };
+    return DESKTOP_TARGET;
+  }
+
+  // Commit a drop: a desktop-originated drop reorders (or is a
+  // no-op when the cell did not change); anything else moves
+  // into /data/Desktop through moveDropped.
+  function commitFileDrop(entries: FileDragEntry[]): void {
+    const ours = ownDragRef.current;
+    ownDragRef.current = false;
+    setLocalFileDrag(false);
+    if (entries.length === 0) return;
+    if (ours && entries.every((e) => e.sourceDir === DESKTOP_DIR)) {
+      // Ours — but only a single icon reorders; a multi-drag
+      // released on the desktop moves nothing (reorder stays
+      // single-icon), and a release over the top bar cancels.
+      const pos = lastDropPosRef.current;
+      if (!pos || entries.length !== 1) return;
+      const desktopY = pos.y - DESKTOP_TOP;
+      if (desktopY < 0) return;
+      const from = ordered.findIndex((e) => e.name === entries[0].name);
+      if (from < 0) return;
+      const to = desktopTargetIndex(pos.x, desktopY, columns, ordered.length, {
         left: ICON_LEFT,
         top: ICON_TOP,
         cellWidth: ITEM_WIDTH + HORIZONTAL_GAP,
         cellHeight: ITEM_HEIGHT + VERTICAL_GAP,
       });
-    },
-    onDrop: (from, to) => {
-      const name = pressedNameRef.current;
-      if (!name || from === to) return;
+      if (from === to) return;
       const next = moveItem(
         ordered.map((e) => e.name),
         from,
@@ -499,22 +564,94 @@ export function DesktopIcons(props: DesktopIconsProps): React.ReactElement {
       );
       writeOrder(DESKTOP_ORDER_PATH, next);
       // The m9-check assertion line: one per reorder.
-      Sevyn.log("DESKTOP reorder " + name + " to " + to);
+      Sevyn.log("DESKTOP reorder " + entries[0].name + " to " + to);
       refreshDesktop();
+      return;
+    }
+    moveDropped(entries.map((e) => e.sourceDir + "/" + e.name));
+  }
+
+  const fileDrag = useFileDrag({
+    // The payload for the pressed icon: the selection when the
+    // pressed icon is in it (Files' rule), else the pressed icon
+    // alone. Null when the icon is gone (a re-list mid-press).
+    payloadForPress: (name) => {
+      const picked = selection.selected.includes(name)
+        ? ordered.filter((e) => selection.selected.includes(e.name))
+        : ordered.filter((e) => e.name === name);
+      if (picked.length === 0) return null;
+      return picked.map((e) => ({
+        name: e.name,
+        kind: e.kind,
+        sourceDir: DESKTOP_DIR,
+      }));
     },
-    onClick: () => {
-      const name = pressedNameRef.current;
+    targetAt: desktopTargetAt,
+    onDrop: (dragEntries) => commitFileDrop(dragEntries),
+    // The press turned out to be a click (released without
+    // dragging): open the icon, at release time, as before.
+    onClick: (_ev, name) => {
+      ownDragRef.current = false;
+      setLocalFileDrag(false);
       const entry = ordered.find((e) => e.name === name);
       if (entry) openInFiles(entry);
     },
+    // A drag this desktop started ended on an accepting target:
+    // the target performed the move, this side just refreshes.
+    // The 150 ms delay is the race window — the dragend arrives
+    // when the target finishes the transfer, which is before its
+    // JS runs the moves, so a refresh at once can re-list before
+    // the files land (Files' onDragEnd, same reason).
+    onDragEnd: (dropped) => {
+      ownDragRef.current = false;
+      setLocalFileDrag(false);
+      if (dropped) setTimeout(() => refreshDesktop(), 150);
+    },
+    // The drag handed off to the compositor: the local phase is
+    // over, so the drop tint shows again if the drag re-enters
+    // the desktop — but the session is still ours until dragend.
+    onHandOff: () => {
+      setLocalFileDrag(false);
+    },
+    // No drag may start under a context menu.
+    canDrag: () => !menuOpen,
   });
-  const dragging = reorder.dragging;
-  const dragFrom = reorder.dragFrom;
-  const liveIndex =
-    dragging && dragFrom !== null ? (reorder.liveIndex ?? dragFrom) : null;
+  // The live drag, from the file drag's chip (null until the
+  // pointer crosses the threshold, null again after the handoff
+  // — the compositor owns the drag then). The chip position is
+  // the live reorder cell: the grid renders from the preview
+  // order, with the dragged icon's cell left empty — the icon
+  // itself floats at the pointer. A drag over the top bar holds
+  // the last live cell (the old reorder hook's rule); the commit
+  // still cancels there.
+  const dragChip = fileDrag.dragChip;
+  const dragFrom =
+    dragChip !== null && pressedNameRef.current
+      ? ordered.findIndex((e) => e.name === pressedNameRef.current)
+      : null;
+  const lastLiveCellRef = React.useRef<{ from: number; index: number } | null>(null);
+  let liveIndex: number | null = null;
+  if (dragChip !== null && dragFrom !== null && dragFrom >= 0) {
+    const desktopY = dragChip.y - DESKTOP_TOP;
+    if (desktopY >= 0) {
+      liveIndex = desktopTargetIndex(dragChip.x, desktopY, columns, ordered.length, {
+        left: ICON_LEFT,
+        top: ICON_TOP,
+        cellWidth: ITEM_WIDTH + HORIZONTAL_GAP,
+        cellHeight: ITEM_HEIGHT + VERTICAL_GAP,
+      });
+      lastLiveCellRef.current = { from: dragFrom, index: liveIndex };
+    } else if (
+      lastLiveCellRef.current !== null &&
+      lastLiveCellRef.current.from === dragFrom
+    ) {
+      liveIndex = lastLiveCellRef.current.index;
+    } else {
+      liveIndex = dragFrom;
+    }
+  }
+  const dragging = dragChip !== null;
   // The preview order: the dragged icon moved to the live cell.
-  // The grid renders from it, with the dragged icon's cell left
-  // empty — the icon itself floats at the pointer.
   const preview =
     liveIndex !== null && dragFrom !== null
       ? moveItem(ordered, dragFrom, liveIndex)
@@ -878,21 +1015,15 @@ export function DesktopIcons(props: DesktopIconsProps): React.ReactElement {
   }
 
   // Drop target (gap unit 15, audit #18): the whole desktop
-  // surface accepts a file drag. Hover lights the surface; a drop
-  // moves the files into /data/Desktop. The hover lives in a ref
-  // as well as state — the handler returns false on motion events
-  // that change nothing, so a drag over the desktop re-renders
-  // only on hover changes (the listing itself is cached now —
-  // see readDesktop — but a pointless re-render per motion is
-  // still worth skipping), and the move runs only on a real drop.
-  const [dropHover, setDropHover] = React.useState(false);
-  const dropHoverRef = React.useRef(false);
-  function setHover(next: boolean): boolean {
-    if (dropHoverRef.current === next) return false;
-    dropHoverRef.current = next;
-    setDropHover(next);
-    return true;
-  }
+  // surface accepts a file drag. The file-drag hook owns the
+  // incoming side (its hoverTarget lights the surface; its onDrop
+  // commits through commitFileDrop, above) — the old
+  // subscribeDragDrop effect is gone, so a drop can never run
+  // twice. The tint shows only for an incoming drag: while this
+  // desktop's own drag is local, its hover target is the desktop
+  // itself, and lighting the whole surface under the dragged icon
+  // would be noise.
+  const showDropHover = fileDrag.hoverTarget !== null && !localFileDrag;
   function moveDropped(paths: string[]): void {
     const items: ClipboardEntry[] = paths.map((p) => ({
       kind: "cut",
@@ -931,25 +1062,6 @@ export function DesktopIcons(props: DesktopIconsProps): React.ReactElement {
   // partition root — so no recursive mkdir is needed here.
   React.useEffect(() => {
     Sevyn.exec("sevyn files mkdir " + q(DESKTOP_DIR));
-  }, []);
-
-  React.useEffect(() => {
-    return subscribeDragDrop((ev: DragDropEvent) => {
-      if (ev.type === "enter") {
-        if (!ev.mimes || !ev.mimes.includes(FILE_DRAG_MIME)) return false;
-        return setHover(true);
-      }
-      if (ev.type === "motion") return setHover(true);
-      if (ev.type === "leave") return setHover(false);
-      if (ev.type === "drop") {
-        setHover(false);
-        const paths = ev.paths ?? [];
-        if (paths.length === 0) return true;
-        moveDropped(paths);
-        return true;
-      }
-      return false;
-    });
   }, []);
 
   return (
@@ -994,13 +1106,19 @@ export function DesktopIcons(props: DesktopIconsProps): React.ReactElement {
         return (
           <Pressable
             key={entry.name}
-            // A press arms the icon drag (gap unit 17): a drag
-            // follows the pointer, a plain press opens Files at
+            // A press arms the file drag (PR 4): a drag follows
+            // the pointer (and hands off to the compositor when it
+            // leaves the surface), a plain press opens Files at
             // release time through the hook's onClick, and a
             // keyboard press (no position) opens at once.
             onPress={(ev: PressEvent) => {
               pressedNameRef.current = entry.name;
-              if (!reorder.beginDrag(ev, index)) openInFiles(entry);
+              if (fileDrag.beginDrag(ev, entry.name)) {
+                ownDragRef.current = true;
+                setLocalFileDrag(true);
+              } else {
+                openInFiles(entry);
+              }
             }}
             // Right-click on an icon (clipboard fix 3): the icon
             // menu — Cut / Copy / Paste / Rename / Delete — via
@@ -1057,7 +1175,7 @@ export function DesktopIcons(props: DesktopIconsProps): React.ReactElement {
           lights while a file drag hovers it. Above the icons, below
           the Genesis menu; pointer-transparent in effect — a View
           with no handlers never wins a hit-test. */}
-      {dropHover ? (
+      {showDropHover ? (
         <View
           style={{
             position: "absolute",
@@ -1070,12 +1188,12 @@ export function DesktopIcons(props: DesktopIconsProps): React.ReactElement {
         />
       ) : null}
       {/* The dragged icon, floating at the pointer mid-drag (gap
-          unit 17): a plain View, never a Pressable, so it cannot
+          unit 17, PR 4): a plain View, never a Pressable, so it cannot
           swallow a press — and mid-drag all pointer handling is
           host-level anyway, like the marquee band. Positioned in
           desktop coords (the pointer is in window coords, the
           desktop starts DESKTOP_TOP below the window top). */}
-      {dragging && reorder.dragPoint && pressedNameRef.current
+      {dragging && dragChip && pressedNameRef.current
         ? (() => {
             const dragged = ordered.find((e) => e.name === pressedNameRef.current);
             if (!dragged) return null;
@@ -1083,8 +1201,8 @@ export function DesktopIcons(props: DesktopIconsProps): React.ReactElement {
               <View
                 style={{
                   position: "absolute",
-                  left: reorder.dragPoint.x - ITEM_WIDTH / 2,
-                  top: reorder.dragPoint.y - DESKTOP_TOP - ITEM_HEIGHT / 2,
+                  left: dragChip.x - ITEM_WIDTH / 2,
+                  top: dragChip.y - DESKTOP_TOP - ITEM_HEIGHT / 2,
                   width: ITEM_WIDTH,
                   height: ITEM_HEIGHT,
                   borderRadius: 8,
