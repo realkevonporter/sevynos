@@ -5083,6 +5083,19 @@ check("photos: viewer Favourite persists, Share stages the clipboard", () => {
     ),
     "share staged the clipboard, logs=" + JSON.stringify(Sevyn._logs),
   );
+  // Close the viewer so the chrome auto-hide timer (Photos.tsx,
+  // CHROME_HIDE_MS) does not outlive this check: unmount alone
+  // does not flush effect cleanup in this harness, so a pending
+  // timer would fire during a later check, re-present the stale
+  // Photos tree, and clobber that check's present (the calls
+  // preview's Refresh tap). Esc runs closeViewer, which clears
+  // the timer.
+  pressEscape();
+  const texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(
+    texts.includes("December 7, 2026"),
+    "Esc closes back to the library, viewer timer cleared",
+  );
 });
 
 // --- Music ---------------------------------------------------------------
