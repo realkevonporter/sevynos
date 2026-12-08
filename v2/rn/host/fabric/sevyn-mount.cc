@@ -209,7 +209,10 @@ void SevynMount::emitNode(
       // reconciler's (sevyn-renderer.js): camera:live /
       // video:remote / video:live:N become the live ops, anything
       // else that resolves to a local file becomes an image op, and
-      // a remote URI emits nothing (no fetcher yet).
+      // a remote URI becomes an image op on its disk cache path
+      // (B2: the manager fetches the bytes there; the painter draws
+      // nothing until the file lands, then paints it on the next
+      // present — no re-mount is needed).
       facebook::react::ImageSource imageSource{};
       bool haveSource = false;
       auto* concreteState = dynamic_cast<
@@ -261,6 +264,20 @@ void SevynMount::emitNode(
             op.kind = sevyn::DrawOp::Kind::Image;
             op.asset = std::move(path);
             kindName = "image";
+          } else if (SevynImageManager::isRemoteSource(uri)) {
+            // B2: the manager fetches the bytes to the disk cache
+            // file; the op carries that path from the first mount
+            // (the painter draws nothing until the file lands — its
+            // loadImage never caches a miss — then paints it on the
+            // next present). A failed fetch never lands a file, so
+            // the op keeps drawing nothing.
+            std::string cachePath =
+                SevynImageManager::remoteCachePath(uri);
+            if (!cachePath.empty()) {
+              op.kind = sevyn::DrawOp::Kind::Image;
+              op.asset = std::move(cachePath);
+              kindName = "image";
+            }
           }
         }
         if (kindName != nullptr) {

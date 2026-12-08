@@ -182,8 +182,18 @@ class Painter {
     int w = 0, h = 0;
     std::vector<uint8_t> rgba; // 4 bytes/px
   };
-  // Decoded image cache, keyed by absolute path.
-  std::vector<std::pair<std::string, std::shared_ptr<Image>>> imageCache_;
+  // Decoded image cache, keyed by absolute path. The mtime/size let
+  // loadImage revalidate: a remote re-fetch (Reload) rewrites the
+  // cache file under the same path, and the painter must serve the
+  // new bytes, not the stale decode.
+  struct CachedImage {
+    std::string path;
+    std::shared_ptr<Image> image;
+    long long mtimeSec = 0;
+    long long mtimeNsec = 0;
+    long long size = 0;
+  };
+  std::vector<CachedImage> imageCache_;
   std::shared_ptr<Image> loadImage(const std::string& path);
 
   // Live-frame client: one per SHM segment (camd's camera frame,

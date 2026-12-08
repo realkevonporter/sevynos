@@ -129,7 +129,7 @@ jobs:
       - name: Install painter test dependencies
         run: >-
           sudo apt-get update && sudo apt-get install --yes
-          g++ libfreetype-dev libpng-dev pkg-config
+          g++ libfreetype-dev libpng-dev libssl-dev pkg-config
       - name: Compile + run the painter live-video test (fake SHM)
         run: >-
           g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host
@@ -154,6 +154,15 @@ jobs:
           g++ -O2 -std=c++17 -Wall -Wextra -o /tmp/test-videod-client
           v2/rn/host/videod-client.cc v2/rn/host/test-videod-client.cc
           -lpthread && /tmp/test-videod-client
+      - name: Compile + run the remote image fetch test (loopback HTTP + TLS)
+        run: >-
+          g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host
+          $(pkg-config --cflags libpng openssl)
+          -o /tmp/test-http-fetch
+          v2/rn/host/fabric/sevyn-http-fetch.cc
+          v2/rn/host/test-http-fetch.cc
+          $(pkg-config --libs libpng openssl) -lpthread &&
+          /tmp/test-http-fetch v2/shell/icons/camera.png
 
   # host-compile: the RN host (v2/rn/host) — the gate PR #158's
   # `namespace` issue proved was missing. The m2–m13 image builds were
@@ -178,7 +187,7 @@ jobs:
           sudo apt-get update && sudo apt-get install --yes
           gcc g++ cmake ninja-build pkg-config curl python3
           libwayland-dev libegl-dev libgles-dev wayland-protocols
-          libfreetype-dev libpng-dev libicu-dev fonts-dejavu-core weston
+          libfreetype-dev libpng-dev libssl-dev libicu-dev fonts-dejavu-core weston
       # B1b: fonts-dejavu-core is NOT cosmetic — the Fabric
       # TextLayoutManager measures with the DejaVu faces (its own
       # 1x1 Painter, headless-safe); without a font every word
