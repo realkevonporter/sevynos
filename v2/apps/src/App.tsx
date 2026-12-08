@@ -25,6 +25,8 @@ import {
   getStatusSnapshot,
   subscribeApps,
   getAppsSnapshot,
+  subscribeSurfaceSize,
+  getSurfaceSizeSnapshot,
 } from "../../rn/renderer/sevyn-renderer";
 import { runCli } from "./cli";
 import { getOpenFile, subscribeOpenFile } from "./open-file";
