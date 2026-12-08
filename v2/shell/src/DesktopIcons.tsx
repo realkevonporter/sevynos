@@ -41,12 +41,19 @@
 //     uses; Rename opens a dialog and runs `sevyn files rename`;
 //     Delete runs `sevyn files delete` with no Trash, as in
 //     Files. A right-click never fires the icon's tap.
-//   - the listing AND the file clipboard are re-read on every
-//     shell render (app LAUNCHED / STOPPED events re-render the
-//     shell), so a change made from Files shows up the next time
-//     the shell re-renders — there is no 1s live re-list in this
-//     port. (The clipboard re-read is what makes a Cut/Copy
-//     staged in Files pasteable from the desktop.)
+//   - the listing AND the file clipboard are cached across
+//     renders and re-read on explicit change (readDesktop /
+//     refreshDesktop below — mutations here, a context menu
+//     opening, and app LAUNCHED / STOPPED events, the shell's
+//     re-render trigger), so a change made from Files shows up
+//     the next time the shell re-renders — there is no 1s live
+//     re-list in this port. (The clipboard re-read is what makes
+//     a Cut/Copy staged in Files pasteable from the desktop.)
+//     Re-reading them on EVERY render used to cost 3 synchronous
+//     CLI spawns per render — a drag/marquee commit re-renders
+//     per motion, so every motion paid 3 spawns on top of the
+//     present: the drag-lag amplifier. The cache keeps the
+//     freshness contract and drops the per-motion cost to zero.
 //   - the folder itself is ensured here, on mount: nothing seeds
 //     /data/Desktop (the image builds only /slots + seed content;
 //     the installer builds the data partition itself), so without
@@ -93,6 +100,8 @@ import {
   type SpecialFolder,
 } from "./icons";
 import {
+  subscribeApps,
+  getAppsSnapshot,
   subscribeDragDrop,
   subscribeSurfaceSize,
   getSurfaceSizeSnapshot,
@@ -320,9 +329,8 @@ function shellExec(cmdline: string): { code: number; out: string } {
 // Read the file clipboard (`sevyn files clipboard`): the single
 // file-backed entry, or null when empty / unreadable — Files'
 // loadClipboard, local here because the shell cannot import from
-// v2/apps/src. The component calls this on every render (see the
-// header note), so a Cut/Copy staged in Files is visible here
-// without a shell restart.
+// v2/apps/src. Read through the snapshot cache (readDesktop),
+// not per render — see the header note.
 function loadClipboard(): ClipboardEntry | null {
   const { code, out } = shellExec("sevyn files clipboard");
   if (code !== 0) return null;
@@ -341,6 +349,18 @@ function unusedName(taken: Set<string>, base: string, suffix: string): string {
   return name;
 }
 
+// The cached desktop snapshot (see readDesktop in the
+// component): the listing, the file clipboard, the persisted
+// order, and the order applied to the listing. All three reads
+// are synchronous CLI spawns, so they are cached, not re-run
+// per render.
+interface DesktopSnapshot {
+  entries: DesktopEntry[];
+  clipboard: ClipboardEntry | null;
+  order: readonly string[] | null;
+  ordered: DesktopEntry[];
+}
+
 export interface DesktopIconsProps {
   onLaunch(appId: string): void;
   /** The user's accent (Settings → Appearance), read by the shell. */
@@ -349,9 +369,55 @@ export interface DesktopIconsProps {
 
 export function DesktopIcons(props: DesktopIconsProps): React.ReactElement {
   const size = React.useSyncExternalStore(subscribeSurfaceSize, getSurfaceSizeSnapshot);
-  // Re-render trigger only: the listing is read fresh on every
-  // render, so bumping this after a create re-lists immediately.
+  // The desktop snapshot — listing, file clipboard, persisted
+  // order — cached across renders (readDesktop, below) and
+  // re-read only on explicit change (refreshDesktop): a
+  // drag/marquee commit re-renders per motion, and these three
+  // synchronous CLI reads per render are the drag-lag amplifier.
+  // The cache is invalidated on every mutation below, when a
+  // context menu opens (the pick acts on fresh data), and when
+  // the app set changes (the shell's re-render trigger — a change
+  // made from Files shows up the next time the shell re-renders,
+  // as before, just not mid-drag).
+  const snapshotRef = React.useRef<DesktopSnapshot | null>(null);
   const [, setRefresh] = React.useState(0);
+
+  // Read the desktop snapshot, cached: the first read after an
+  // invalidation runs the 3 CLI reads; later renders reuse it.
+  // Always correct — a null cache re-reads synchronously — so
+  // menu picks and drops can call this at use time and get fresh
+  // data even when no re-render has run since the invalidation.
+  function readDesktop(): DesktopSnapshot {
+    if (!snapshotRef.current) {
+      const entries = listDesktopEntries();
+      const order = readOrder(DESKTOP_ORDER_PATH);
+      snapshotRef.current = {
+        entries,
+        clipboard: loadClipboard(),
+        order,
+        ordered: applyOrder(entries, order, (e) => e.name),
+      };
+    }
+    return snapshotRef.current;
+  }
+  // Invalidate the snapshot and re-render: the next render
+  // re-reads. Call after every mutation below (create, paste,
+  // delete, rename, drop, install, reorder).
+  function refreshDesktop(): void {
+    snapshotRef.current = null;
+    setRefresh((r) => r + 1);
+  }
+  // Cross-app freshness: refresh when the app set changes
+  // (LAUNCHED / STOPPED / INSTALLED / UNINSTALLED) — the same
+  // trigger that re-renders the shell. Skipped on mount (the
+  // initial render already read).
+  const appsSnap = React.useSyncExternalStore(subscribeApps, getAppsSnapshot);
+  const appsSeqRef = React.useRef(appsSnap.seq);
+  React.useEffect(() => {
+    if (appsSeqRef.current === appsSnap.seq) return;
+    appsSeqRef.current = appsSnap.seq;
+    refreshDesktop();
+  }, [appsSnap.seq]);
   // Right-click menu (M6): a Genesis menu is open, so the icon
   // drag stays off until it settles (pick or dismiss — the
   // context-menu module calls the onSettled below on both paths).
@@ -366,21 +432,17 @@ export function DesktopIcons(props: DesktopIconsProps): React.ReactElement {
   // the editable name — null when the dialog is closed.
   const [renameTarget, setRenameTarget] = React.useState<DesktopEntry | null>(null);
   const [renameValue, setRenameValue] = React.useState("");
-  const entries = listDesktopEntries();
-  const taken = new Set(entries.map((e) => e.name));
-  // The file clipboard, re-read on every render (see the header
-  // note): a Cut/Copy staged in Files is pasteable from the
-  // desktop without a shell restart.
-  const clipboard = loadClipboard();
+  // The listing, file clipboard and persisted order, cached across
+  // renders (readDesktop above): a drag/marquee commit re-renders
+  // per motion, and these three synchronous CLI reads per render
+  // are the drag-lag amplifier. The file is still the source of
+  // truth for the order — it is re-read on every refresh, so a
+  // reorder survives a relaunch; new entries append in listing
+  // order, stale names drop. The grid, the marquee, and the drag
+  // all run off this ordered list, so they cannot drift apart.
+  const { ordered } = readDesktop();
   const columns = desktopColumns(size.width);
   const iconTop = ICON_TOP;
-
-  // Icon order (gap unit 17, audit #20): the persisted order, read
-  // from the file on every render — the file is the source of truth,
-  // so a reorder survives a relaunch; new entries append in listing
-  // order, stale names drop. The grid, the marquee, and the drag all
-  // run off this ordered list, so they cannot drift apart.
-  const ordered = applyOrder(entries, readOrder(DESKTOP_ORDER_PATH), (e) => e.name);
   // The pressed icon's name, captured at press time: the click and
   // the drop resolve through it, never through a possibly stale
   // index (the listing can only change on a re-list mid-drag).
@@ -438,7 +500,7 @@ export function DesktopIcons(props: DesktopIconsProps): React.ReactElement {
       writeOrder(DESKTOP_ORDER_PATH, next);
       // The m9-check assertion line: one per reorder.
       Sevyn.log("DESKTOP reorder " + name + " to " + to);
-      setRefresh((r) => r + 1);
+      refreshDesktop();
     },
     onClick: () => {
       const name = pressedNameRef.current;
@@ -513,39 +575,48 @@ export function DesktopIcons(props: DesktopIconsProps): React.ReactElement {
       return;
     }
     Sevyn.log("DESKTOP installed " + info.id);
-    // The listing is re-read on every render, so this re-lists the
-    // desktop at once (appd broadcasts EVENT INSTALLED, but an
-    // install launches nothing, so no LAUNCHED event re-renders
-    // the shell on its own).
-    setRefresh((r) => r + 1);
+    // refreshDesktop re-lists the desktop at once (appd broadcasts
+    // EVENT INSTALLED, but an install launches nothing, so no
+    // LAUNCHED event re-renders the shell on its own).
+    refreshDesktop();
   }
 
   function newFolder(): void {
+    // Fresh names at use time (see readDesktop): the menu pick runs
+    // after the open-time invalidation, so the cache holds the
+    // current listing.
+    const taken = new Set(readDesktop().entries.map((e) => e.name));
     const name = unusedName(taken, "New folder", "");
     Sevyn.exec("sevyn files mkdir " + q(DESKTOP_DIR + "/" + name));
-    setRefresh((r) => r + 1);
+    refreshDesktop();
   }
 
   function newTextFile(): void {
+    const taken = new Set(readDesktop().entries.map((e) => e.name));
     const name = unusedName(taken, "New text file", ".txt");
     Sevyn.exec("sevyn files write " + q(DESKTOP_DIR + "/" + name) + ' ""');
-    setRefresh((r) => r + 1);
+    refreshDesktop();
   }
 
   // The desktop entries for a list of selected names, in listing
   // order — the clipboard actions resolve the menu's captured
   // selection through this, never through render state (the pick
   // must act on the selection the menu was opened on — see
-  // Files' menu-effect comment).
+  // Files' menu-effect comment). The listing is read at use time
+  // (readDesktop), so a pick after the open-time invalidation
+  // resolves against the fresh listing.
   function entriesForNames(names: string[]): DesktopEntry[] {
     const picked = new Set(names);
-    return ordered.filter((e) => picked.has(e.name));
+    return readDesktop().ordered.filter((e) => picked.has(e.name));
   }
 
   // The entries a paste draws on: the in-memory multi list when the
   // cut/copy happened in this run, else the single file-backed entry.
+  // The file clipboard is read at use time (readDesktop), so a
+  // Cut/Copy staged in Files is visible to a menu opened after it.
   function pasteEntries(): ClipboardEntry[] {
     if (clipboardItems !== null) return clipboardItems;
+    const clipboard = readDesktop().clipboard;
     return clipboard !== null ? [clipboard] : [];
   }
 
@@ -609,7 +680,7 @@ export function DesktopIcons(props: DesktopIconsProps): React.ReactElement {
       Sevyn.log("DESKTOP paste already here");
       return;
     }
-    const existing = new Set(entries.map((e) => e.name));
+    const existing = new Set(readDesktop().entries.map((e) => e.name));
     const targets = resolveMultiPasteTargets(items, DESKTOP_DIR, existing);
     if (!targets) {
       const refused = items.find((entry) =>
@@ -631,7 +702,7 @@ export function DesktopIcons(props: DesktopIconsProps): React.ReactElement {
       );
       if (code !== 0) {
         Sevyn.log("DESKTOP paste failed " + target.entry.sourceName + ": " + out.trim());
-        if (pasted > 0) setRefresh((r) => r + 1);
+        if (pasted > 0) refreshDesktop();
         return;
       }
       pasted += 1;
@@ -641,7 +712,7 @@ export function DesktopIcons(props: DesktopIconsProps): React.ReactElement {
       shellExec("sevyn files clipboard clear");
       setClipboardItems(null);
     }
-    if (pasted > 0) setRefresh((r) => r + 1);
+    if (pasted > 0) refreshDesktop();
   }
 
   // Delete the picked desktop entries (Files' deleteSelected,
@@ -659,13 +730,13 @@ export function DesktopIcons(props: DesktopIconsProps): React.ReactElement {
       );
       if (code !== 0) {
         Sevyn.log("DESKTOP delete failed " + e.name + ": " + out.trim());
-        if (deleted > 0) setRefresh((r) => r + 1);
+        if (deleted > 0) refreshDesktop();
         return;
       }
       deleted += 1;
       Sevyn.log("DESKTOP deleted " + e.name);
     }
-    if (deleted > 0) setRefresh((r) => r + 1);
+    if (deleted > 0) refreshDesktop();
   }
 
   // Rename the rename dialog's entry through the `sevyn files
@@ -687,7 +758,7 @@ export function DesktopIcons(props: DesktopIconsProps): React.ReactElement {
     }
     Sevyn.log("DESKTOP renamed " + renameTarget.name + " to " + newName);
     setRenameTarget(null);
-    setRefresh((r) => r + 1);
+    refreshDesktop();
   }
 
   // The desktop's menus (M6): the empty-space menu is Paste
@@ -762,11 +833,16 @@ export function DesktopIcons(props: DesktopIconsProps): React.ReactElement {
   // (Files' contextMenuForEntry, ported). A right-click never
   // fires the icon's onPress, so it never opens Files.
   function contextMenuForIcon(entry: DesktopEntry, ev: ContextMenuEvent): void {
+    // Fresh data for the menu: the clipboard/listing may have
+    // changed since the last render (e.g. a Cut staged in Files) —
+    // invalidate so the items below (and the pick) read current
+    // values. One sync re-read per menu open, never per motion.
+    snapshotRef.current = null;
     const effectiveSelected = selection.selected.includes(entry.name)
       ? selection.selected
       : [entry.name];
     if (!selection.selected.includes(entry.name)) {
-      const index = ordered.findIndex((e) => e.name === entry.name);
+      const index = readDesktop().ordered.findIndex((e) => e.name === entry.name);
       setSelection({ selected: [entry.name], anchor: index < 0 ? null : index });
     }
     const ok = openContextMenu(
@@ -784,6 +860,8 @@ export function DesktopIcons(props: DesktopIconsProps): React.ReactElement {
   // actions (the pick dispatches by id through the context-menu
   // module's pending slot).
   function contextMenuForEmptySpace(ev: ContextMenuEvent): void {
+    // Fresh data for the menu — see contextMenuForIcon.
+    snapshotRef.current = null;
     const ok = openContextMenu(
       "desktop",
       ev.nativeEvent.x,
@@ -802,9 +880,11 @@ export function DesktopIcons(props: DesktopIconsProps): React.ReactElement {
   // Drop target (gap unit 15, audit #18): the whole desktop
   // surface accepts a file drag. Hover lights the surface; a drop
   // moves the files into /data/Desktop. The hover lives in a ref
-  // as well as state — the shell re-lists on every render (a CLI
-  // call), so the handler returns false on motion events that
-  // change nothing, and the move runs only on a real drop.
+  // as well as state — the handler returns false on motion events
+  // that change nothing, so a drag over the desktop re-renders
+  // only on hover changes (the listing itself is cached now —
+  // see readDesktop — but a pointless re-render per motion is
+  // still worth skipping), and the move runs only on a real drop.
   const [dropHover, setDropHover] = React.useState(false);
   const dropHoverRef = React.useRef(false);
   function setHover(next: boolean): boolean {
@@ -836,14 +916,14 @@ export function DesktopIcons(props: DesktopIconsProps): React.ReactElement {
       );
       const nl = raw.indexOf("\n");
       if (nl < 0 || parseInt(raw.slice(0, nl), 10) !== 0) {
-        setRefresh((r) => r + 1);
+        refreshDesktop();
         return;
       }
       moved += 1;
       // The m9-check assertion line: one per moved file.
       Sevyn.log("DESKTOP drop moved " + t.entry.sourceName + " to " + DESKTOP_DIR);
     }
-    if (moved > 0) setRefresh((r) => r + 1);
+    if (moved > 0) refreshDesktop();
   }
   // The desktop owns /data/Desktop: ensure it exists once per shell
   // start (see the header note). `sevyn files mkdir` on the folder

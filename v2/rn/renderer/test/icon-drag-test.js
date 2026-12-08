@@ -1,14 +1,17 @@
 "use strict";
-// Node test for the useReorderDrag tail flush (dock-drag throttle,
+// Node test for the useReorderDrag throttle (dock-drag throttle,
 // m9 dock-drag failure: calendar x=undefined).
 //
 // The throttle renders at most one motion per ~16ms; a throttled
-// motion must still render (via the tail flush) instead of freezing
-// the drag visual at the last committed motion. The bug: the final
-// motion(s) of a burst were recorded in latestRef but never
-// committed — no timer, no frame flush, no flush on release — so the
-// float sat one step behind the pointer, the live index stayed one
-// behind, and the neighbour under the float read as undefined.
+// motion is recorded, not committed. There is deliberately NO timer
+// tail flush: the old setTimeout flush rode the async timer leg
+// that #237 proved never presents on the real host, and the host
+// now coalesces pointer motion (wayland.cc) so the latest position
+// is always delivered. A throttled tail renders on the next motion
+// past the window, or on release — the up handler commits the
+// latest recorded position synchronously before the drop — so the
+// float can never sit a step behind at drop time, and the live
+// index is never stale there.
 //
 // Run: node test/icon-drag-test.js   (from v2/rn/renderer, after the
 // icon-drag bundle is built — see package.json "test")
@@ -23,9 +26,8 @@ const { createElement: h } = React;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // Fake clock for the throttle: Date.now() is the throttle's clock,
-// so stubbing it makes burst timing deterministic. The flush timer
-// itself is real (its delay is computed from the stubbed clock),
-// and the sleep below lets it fire in real time.
+// so stubbing it makes burst timing deterministic. The sleep below
+// only proves no timer fires — there is no flush timer anymore.
 const realNow = Date.now;
 let nowMs = 100000;
 Date.now = () => nowMs;
@@ -97,26 +99,23 @@ function presents() {
     );
     assert.equal(handle.liveIndex, 0, "live index still at last commit");
     passed++;
-    console.log("ok - tail flush: burst tail is recorded, not committed");
+    console.log("ok - throttle tail: burst tail is recorded, not committed");
 
-    // The tail flush fires ~one frame after the window opens (real
-    // timer, ~11ms from the first throttled motion) and commits the
-    // LATEST recorded position — not the last committed one.
+    // No timer flush: after a real wait the tail is STILL
+    // uncommitted — nothing fires in the background. The tail
+    // renders on the next motion past the window, or on release.
     const presentsBefore = presents();
     await sleep(50);
-    assert.deepEqual(
-      handle.dragPoint,
-      { x: 612, y: 1021 },
-      "flush commits the latest position",
-    );
-    assert.equal(handle.liveIndex, 2, "flush advances the live index");
-    assert.ok(presents() > presentsBefore, "flush presents the final position");
+    assert.deepEqual(handle.dragPoint, { x: 500, y: 1021 }, "no timer commits the tail");
+    assert.equal(handle.liveIndex, 0, "live index still at last commit");
+    assert.equal(presents(), presentsBefore, "no present from a timer");
     passed++;
-    console.log("ok - tail flush: timer commits the latest position and presents it");
+    console.log("ok - throttle tail: no timer flush, tail stays recorded");
 
-    // A motion past the window commits synchronously and drops the
-    // pending flush (no stale timer re-commits). x=700 is past the
-    // last tile center (672), so the live index is 3.
+    // A motion past the window commits synchronously with the
+    // LATEST recorded position — not the last committed one.
+    // x=700 is past the last tile center (672), so the live index
+    // is 3.
     nowMs += 20;
     moveTo(700, 1021); // index 3
     assert.deepEqual(handle.dragPoint, { x: 700, y: 1021 });
@@ -125,10 +124,10 @@ function presents() {
     assert.deepEqual(
       handle.dragPoint,
       { x: 700, y: 1021 },
-      "no stale flush after sync commit",
+      "nothing fires after sync commit",
     );
     passed++;
-    console.log("ok - tail flush: past-window motion commits sync, no stale flush");
+    console.log("ok - throttle tail: past-window motion commits sync, no stale flush");
 
     // Release: the drop uses the live release coordinates, the drag
     // ends, and no pending flush fires afterwards.
@@ -141,7 +140,7 @@ function presents() {
     assert.equal(handle.dragPoint, null, "no flush after release");
     assert.deepEqual(drops, [[0, 2]], "no second drop from a stale flush");
     passed++;
-    console.log("ok - tail flush: release drops at live coords, no flush after");
+    console.log("ok - throttle tail: release drops at live coords, no flush after");
 
     console.log(`\n${passed} icon-drag checks passed`);
   } finally {
