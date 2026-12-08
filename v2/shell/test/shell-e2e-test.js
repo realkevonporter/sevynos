@@ -127,7 +127,14 @@ Sevyn._execHandler = (cmd) => {
   if (cmd === "sevyn settings get onboardingCompleted")
     return "0\nonboardingCompleted=1\n";
   if (cmd === "sevyn onboarding skip") return "0\nskip=0\n";
-  if (cmd === "sevyn files list /data/Desktop") return "0\nd Photos\nf Notes.txt\n";
+  // The desktop lists unquoted (fixed root); the Spotlight walk
+  // quotes via quoteArg (#407) — the mock must answer both forms,
+  // or the walk sees an empty dir and finds no file rows.
+  if (
+    cmd === "sevyn files list /data/Desktop" ||
+    cmd === 'sevyn files list "/data/Desktop"'
+  )
+    return "0\nd Photos\nf Notes.txt\n";
   // File clipboard (clipboard fix 3): the stateful store above.
   if (cmd === "sevyn files clipboard") return "0\n" + clipboardFile + "\n";
   if (cmd.startsWith("sevyn files clipboard set ")) {
