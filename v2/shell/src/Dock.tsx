@@ -56,6 +56,11 @@ export interface DockProps {
   // Whether a drag may start at all (false while the shell's dock
   // menu is open — a drag must not start under a menu).
   canDrag?: () => boolean;
+  // Notification badges (mockup): per-app unread counts, rendered
+  // as a red count circle on the tile's top-right (cap "99+").
+  // The shell passes { messages: unread } from the overlay-owned
+  // store's `notifications.unread` key.
+  badges?: Record<string, number>;
 }
 
 // --- geometry (pure; exercised by the shell e2e test) ---
@@ -144,6 +149,28 @@ export function Dock(props: DockProps): React.ReactElement {
   // drop resolve through it, never through a possibly stale index
   // (the app list can only change on an app event mid-drag).
   const pressedIdRef = React.useRef<string | null>(null);
+  // Notification badge pop (mockup): a two-step size bump when a
+  // count increases — the shell renderer has no animation framework,
+  // so a brief larger render is the honest approximation.
+  const prevBadgesRef = React.useRef<Record<string, number>>({});
+  const [popApp, setPopApp] = React.useState<string | null>(null);
+  const popTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  React.useEffect(() => {
+    const badges = props.badges ?? {};
+    for (const id of Object.keys(badges)) {
+      const prev = prevBadgesRef.current[id] ?? 0;
+      if (badges[id] > prev) {
+        setPopApp(id);
+        if (popTimerRef.current !== null) clearTimeout(popTimerRef.current);
+        popTimerRef.current = setTimeout(() => {
+          popTimerRef.current = null;
+          setPopApp(null);
+        }, 180);
+        break;
+      }
+    }
+    prevBadgesRef.current = { ...badges };
+  }, [props.badges]);
 
   // Drag reorder (gap unit 17): the tile follows the pointer, the
   // others slide to the live insertion slot. The commit zone is the
@@ -286,6 +313,12 @@ export function Dock(props: DockProps): React.ReactElement {
             // outside a drag, and findIndex keeps it right for a
             // tile pressed mid-drag too.
             const appIndex = props.apps.findIndex((a) => a.id === app.id);
+            // Notification badge (mockup): the red count circle at
+            // the tile's top-right. It sits inside the tile's
+            // Pressable, so tapping it launches the app — the badge
+            // is the tile's, not a separate control.
+            const badgeCount = props.badges?.[app.id] ?? 0;
+            const badgeSize = popApp === app.id ? 22 : 18;
             return (
               <View
                 key={app.id}
@@ -317,6 +350,34 @@ export function Dock(props: DockProps): React.ReactElement {
                   }}
                 >
                   {tileFace(app, ts)}
+                  {badgeCount > 0 ? (
+                    <View
+                      style={{
+                        position: "absolute",
+                        right: -3,
+                        top: -3,
+                        minWidth: badgeSize,
+                        height: badgeSize,
+                        borderRadius: badgeSize / 2,
+                        backgroundColor: "#ff3b30",
+                        justifyContent: "center",
+                        alignItems: "center",
+                        paddingLeft: 4,
+                        paddingRight: 4,
+                      }}
+                    >
+                      <Text
+                        style={{
+                          fontSize: badgeSize === 22 ? 13 : 11,
+                          fontWeight: "bold",
+                          color: "#ffffff",
+                          textAlign: "center",
+                        }}
+                      >
+                        {badgeCount > 99 ? "99+" : String(badgeCount)}
+                      </Text>
+                    </View>
+                  ) : null}
                 </Pressable>
                 {/* The dot spacer keeps every column the same height
                     so tiles stay aligned whether or not the app is

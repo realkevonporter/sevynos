@@ -20,6 +20,7 @@ const handlers = {
   menuDismiss: null,
   focusChanged: null,
   launcherRequested: null,
+  comms: null,
 };
 const presents = []; // {ops, bg} per Sevyn.present call
 const logs = [];
@@ -613,6 +614,17 @@ const Sevyn = {
   // subscribes.
   onLauncherRequested(fn) {
     handlers.launcherRequested = fn;
+  },
+  // commsd push feed (P4 Messages + notifications): the host calls
+  // the handler with a comms event ({kind:"comms-event", ...} or a
+  // call-state event). The mock stores the handler so tests can fire
+  // events through Sevyn._handlers.comms(ev), as the real host would
+  // on a timeline push. Returns an unsubscribe that clears it.
+  subscribeComms(fn) {
+    handlers.comms = fn;
+    return () => {
+      if (handlers.comms === fn) handlers.comms = null;
+    };
   },
   // Displays (HDMI P5): the compositor's display-status reply,
   // as JSON, plus the mode/output setters. The mock holds a

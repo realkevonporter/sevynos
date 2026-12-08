@@ -54,7 +54,9 @@ import { symbolDarkPath, symbolPath } from "./icons";
 import { WebView, type WebViewNavigationState } from "../../rn/renderer/webview";
 import { SevynIdFlow, type SevynIdFlowState } from "../../shell/src/sevyn-id-flow";
 import {
+  getStatusSnapshot,
   getSurfaceSizeSnapshot,
+  subscribeStatus,
   subscribeSurfaceSize,
 } from "../../rn/renderer/sevyn-renderer";
 
@@ -2050,6 +2052,24 @@ export function Comms(): React.ReactElement {
       unsub();
     };
   }, []);
+
+  // Notification open-room (notification system): the overlay sets
+  // `messages.openRoom` when the user taps a banner / Center entry /
+  // the Messages dock tile with unread mail. Select the room via the
+  // existing openRoom() and clear the key so it fires once. If the
+  // room is not in the loaded list yet (login still loading), leave
+  // the key — the effect re-runs when rooms load.
+  const statusSnapshot = React.useSyncExternalStore(
+    subscribeStatus,
+    getStatusSnapshot,
+  ) as { "messages.openRoom"?: string };
+  React.useEffect(() => {
+    const openRoomId = statusSnapshot["messages.openRoom"];
+    if (!openRoomId) return;
+    if (!rooms.some((r) => r.roomId === openRoomId)) return;
+    openRoom(openRoomId);
+    Sevyn.setStatus("messages.openRoom", "");
+  }, [statusSnapshot, rooms]);
 
   function refresh(): void {
     const st = readStatus();

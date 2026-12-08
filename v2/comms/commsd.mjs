@@ -1087,6 +1087,7 @@ async function answerCall(callId) {
   const answered = { kind: "call-answered", callId, roomId: call.roomId };
   log(answered);
   mirrorConsole(answered);
+  pushSubscriberEvent({ kind: "call-answered", callId });
   return call;
 }
 
@@ -1108,6 +1109,7 @@ async function endCall(callId, reason) {
   const ended = { kind: "call-ended", callId, reason: reason || "hangup" };
   log(ended);
   mirrorConsole(ended);
+  pushSubscriberEvent(ended);
   // Dedupe the event: endCall can race (local hangup + a remote
   // hangup arriving on the timeline), and a second hangup event
   // is noise. The bridge teardown stays idempotent per callId.
@@ -1147,6 +1149,23 @@ async function endCall(callId, reason) {
 // fan-out for the others.
 const subscribers = new Set(); // net.Socket, one per SUBSCRIBE
 const pushedEventIds = new Set();
+// Call fan-out (notifications): call state is not a timeline
+// message, so pushTimelineEvent's body/dedupe filter must not
+// apply — fan a call event object out to every SUBSCRIBE socket
+// verbatim, with the same write-and-drop-a-dead-subscriber loop.
+// A failed write drops that subscriber; it must never kill the
+// daemon or the fan-out for the others.
+function pushSubscriberEvent(ev) {
+  if (subscribers.size === 0) return;
+  const line = JSON.stringify(ev);
+  for (const sock of [...subscribers]) {
+    try {
+      sock.write(`${line}\n`);
+    } catch {
+      subscribers.delete(sock);
+    }
+  }
+}
 function pushTimelineEvent(ev, room) {
   if (subscribers.size === 0) return;
   let resolved;
@@ -1222,6 +1241,7 @@ function onTimeline(ev, room) {
     };
     log(incoming);
     mirrorConsole(incoming);
+    pushSubscriberEvent(incoming);
     // Pre-build the answer SDP so ANSWER is fast; it is only SENT on answer.
     (async () => {
       try {
@@ -1330,6 +1350,10 @@ function onTimeline(ev, room) {
     const endedRemote = { kind: "call-ended", callId, reason: type };
     log(endedRemote);
     mirrorConsole(endedRemote);
+    // The peer hung up: same fan-out as endCall — a subscriber
+    // (the in-call dialog) must learn the call ended even though
+    // no local endCall ran here.
+    pushSubscriberEvent(endedRemote);
   }
 }
 

@@ -217,6 +217,26 @@ Sevyn._execHandler = (cmd) => {
       "apps installed — Terminal, Files, Music, and 12 more.\n"
     );
   }
+  // In-call dialog (notifications): the call + room reads the
+  // dialog uses to resolve the caller name for the canned call.
+  if (cmd === "sevyn comms calls")
+    return (
+      '0\n{"ok":true,"calls":[{"callId":"call-incall-1",' +
+      '"roomId":"!dm-call:test.local","peer":"@jordan:sevynid.com",' +
+      '"video":false,"direction":"incoming","state":"connected",' +
+      '"media":"none"}]}\n'
+    );
+  if (cmd === "sevyn comms rooms")
+    return (
+      '0\n{"rooms":[{"roomId":"!dm-call:test.local","name":"Jordan",' +
+      '"encrypted":false,"members":["@jordan:sevynid.com"],' +
+      '"lastMessage":null}]}\n'
+    );
+  // Notifications: the intake-side manifest check for the developer
+  // post test — Messages declares the notifications permission here
+  // (Notes does not, so a post from it is dropped).
+  if (cmd === "sevyn files cat /var/lib/sevyn/apps/messages/manifest.json")
+    return '0\n{"id":"messages","permissions":["notifications"]}\n';
   return "0\n";
 };
 
@@ -386,6 +406,29 @@ const aboutDialog = makeDialogContext("sevyn-about");
 const forceQuitDialog = makeDialogContext("sevyn-force-quit");
 const aboutSevyn = aboutDialog.sevyn;
 const forceQuitSevyn = forceQuitDialog.sevyn;
+// In-call dialog (notifications): the same dialog bundle, appId
+// sevyn-incall. The mock has no subscribeComms (the CORE agent
+// owns that mock addition), so the test stubs it on this instance
+// — the dialog typeof-guards it, and the stub lets the call-ended
+// auto-close be driven here. The status key is preset before the
+// bundle mounts, the way the overlay SETs it before launching the
+// dialog. A factory, not one context: the call-ended check closes
+// its dialog, so the End-call check mounts a fresh one.
+const INCALL_CALL_ID = "call-incall-1";
+const makeInCallContext = () => {
+  const { sevyn, sandbox } = makeDialogContext("sevyn-incall");
+  sevyn._status["calls.activeCall"] = INCALL_CALL_ID;
+  sevyn._commsHandler = null;
+  sevyn.subscribeComms = (fn) => {
+    sevyn._commsHandler = fn;
+    return () => {
+      sevyn._commsHandler = null;
+    };
+  };
+  return { sevyn, sandbox };
+};
+const incallDialog = makeInCallContext();
+const incallSevyn = incallDialog.sevyn;
 const lastDialogPresent = (dialogSevyn) =>
   dialogSevyn._presents[dialogSevyn._presents.length - 1];
 const dialogTexts = (ops) => ops.filter((o) => o.type === "text").map((o) => o.text);
@@ -905,6 +948,9 @@ vm.runInContext(overlayBundleSrc, overlaySandbox, { filename: "ai-overlay.js" })
 // (none yet — the checks below launch one first).
 vm.runInContext(dialogBundleSrc, aboutDialog.sandbox, { filename: "dialog.js" });
 vm.runInContext(dialogBundleSrc, forceQuitDialog.sandbox, {
+  filename: "dialog.js",
+});
+vm.runInContext(dialogBundleSrc, incallDialog.sandbox, {
   filename: "dialog.js",
 });
 
@@ -2647,11 +2693,435 @@ check("status push re-renders the tray", () => {
     },
   );
 
+  // In-call dialog (notifications): the sevyn-incall kind renders
+  // the caller (resolved from the call's room), a live timer from
+  // 0:00, and a red End call; a call-ended push for its call closes
+  // it, and End runs `sevyn comms hangup` + clears the key.
+  await checkAsync("dialog window: In-call shows the caller and 0:00", async () => {
+    // flush(), not a single tick: the dialog mounts async and the
+    // mount render occasionally lands after one macrotask.
+    await flush();
+    const texts = dialogTexts(lastDialogPresent(incallSevyn).ops);
+    assert.ok(texts.includes("Jordan"), "caller name from the call's room");
+    assert.ok(texts.includes("0:00"), "timer starts at 0:00");
+    assert.ok(texts.includes("End call"), "End call button present");
+  });
+
+  await checkAsync("dialog window: In-call timer ticks each second", async () => {
+    await new Promise((r) => setTimeout(r, 1100));
+    await tick();
+    const texts = dialogTexts(lastDialogPresent(incallSevyn).ops);
+    assert.ok(
+      texts.includes("0:01"),
+      "timer reads 0:01 after one second, got " + JSON.stringify(texts),
+    );
+  });
+
+  await checkAsync(
+    "dialog window: In-call ignores call-ended for another call",
+    async () => {
+      const closesBefore = incallSevyn._logs.filter((l) => l === "CLOSEAPP").length;
+      incallSevyn._commsHandler({ kind: "call-ended", callId: "call-someone-else" });
+      await tick();
+      assert.equal(
+        incallSevyn._logs.filter((l) => l === "CLOSEAPP").length,
+        closesBefore,
+        "no close for another call",
+      );
+    },
+  );
+
+  await checkAsync(
+    "dialog window: In-call closes on call-ended for its call",
+    async () => {
+      const closesBefore = incallSevyn._logs.filter((l) => l === "CLOSEAPP").length;
+      incallSevyn._commsHandler({ kind: "call-ended", callId: INCALL_CALL_ID });
+      await tick();
+      assert.equal(
+        incallSevyn._logs.filter((l) => l === "CLOSEAPP").length,
+        closesBefore + 1,
+        "call-ended closes the dialog window",
+      );
+      assert.ok(
+        incallSevyn._setStatusCalls.some(
+          ([k, v]) => k === "calls.activeCall" && v === "",
+        ),
+        "call-ended clears the active-call key",
+      );
+    },
+  );
+
+  await checkAsync("dialog window: In-call End call hangs up and closes", async () => {
+    // A fresh dialog: the first one already closed on call-ended.
+    const fresh = makeInCallContext();
+    vm.runInContext(dialogBundleSrc, fresh.sandbox, { filename: "dialog.js" });
+    await tick();
+    const freshSevyn = fresh.sevyn;
+    assert.ok(
+      dialogTexts(lastDialogPresent(freshSevyn).ops).includes("0:00"),
+      "fresh dialog starts at 0:00",
+    );
+    tapDialog(freshSevyn, pressableAtText(lastDialogPresent(freshSevyn).ops, "End call"));
+    await tick();
+    assert.ok(
+      freshSevyn._logs.some((l) => l === "EXEC sevyn comms hangup " + INCALL_CALL_ID),
+      "End runs sevyn comms hangup",
+    );
+    assert.ok(
+      freshSevyn._setStatusCalls.some(([k, v]) => k === "calls.activeCall" && v === ""),
+      "End clears the active-call key",
+    );
+    assert.ok(
+      freshSevyn._logs.some((l) => l === "CLOSEAPP"),
+      "End closes the dialog window",
+    );
+  });
+
   await checkAsync("system menu: a pick for another menu is a no-op", () => {
     const logsBefore = Sevyn._logs.length;
     Sevyn._handlers.menuPick({ menu: "file", item: "open" });
     assert.equal(Sevyn._logs.length, logsBefore, "no log or exec for a foreign menu");
   });
+
+  // Notifications (mockup as spec): the overlay owns the store
+  // (/data/.sevyn/notifications.json, through the same canned
+  // orderFiles answers as the order store) and the banner/Center;
+  // the shell owns the bell/clock + dock badge, driven by the
+  // `notifications.unread` key the overlay publishes. Status is
+  // copied across processes by the test, the way statusd would
+  // broadcast it. The comms feed is the mock's subscribeComms
+  // (handlers.comms), the way the host delivers a timeline push.
+  const NOTIF_ROOM = "!dm-call:test.local";
+  const fireComms = (ev) => overlaySevyn._handlers.comms(ev);
+  const overlayStore = () => {
+    const raw = orderFiles["/data/.sevyn/notifications.json"];
+    if (!raw) return { v: 1, focus: false, items: [] };
+    return JSON.parse(raw);
+  };
+  const overlayPublished = (key, value) =>
+    overlaySevyn._setStatusCalls.some(([k, v]) => k === key && v === value);
+  // The bell in the tray (28x28 hit area, 20x20 symbol): the
+  // smallest hit rect containing the symbol's centre is its
+  // Pressable — the trayControlRect pattern.
+  const trayBellRect = (ops) => {
+    const img = ops.find((o) => o.type === "image" && o.asset.endsWith("bell.png"));
+    assert.ok(img, "bell icon in tray");
+    const cx = img.x + img.w / 2;
+    const cy = img.y + img.h / 2;
+    return smallestRectAt(ops, cx, cy);
+  };
+  const redRects = (ops) => ops.filter((o) => o.type === "rect" && o.color === "#ff3b30");
+  // The overlay hides itself when it has nothing to show
+  // (setOverlayVisible(false) during render). The mock's
+  // presentRoot re-presents the last non-empty frame when the tree
+  // goes empty — the "never blank the window" guard, written for
+  // apps — so a dismissed banner cannot be asserted from the
+  // present ops; the hide call is the observable. On the device
+  // the hide lands before the stale present, so the surface is
+  // hidden and the stale frame is never composited.
+  const overlayHidden = () =>
+    overlaySevyn._setOverlayVisibleCalls[
+      overlaySevyn._setOverlayVisibleCalls.length - 1
+    ] === false;
+
+  await checkAsync("notifications: message arrival shows the banner", async () => {
+    fireComms({
+      kind: "comms-event",
+      roomId: NOTIF_ROOM,
+      eventId: "evt-1",
+      type: "m.room.message",
+      sender: "@jordan:sevynid.com",
+      body: "Are we still on for tonight?",
+      ts: Date.now(),
+    });
+    await tick();
+    const texts = overlayTexts(lastOverlayPresent().ops);
+    assert.ok(texts.includes("Jordan"), "banner shows the sender short name");
+    assert.ok(texts.includes("Are we still on for tonight?"), "banner shows the preview");
+    assert.ok(texts.includes("Reply"), "banner offers Reply");
+    assert.ok(texts.includes("Open"), "banner offers Open");
+    assert.ok(
+      overlayPublished("notifications.unread", "1"),
+      "overlay publishes unread=1",
+    );
+    assert.equal(overlayStore().items.length, 1, "message stored, not only shown");
+    assert.equal(overlayStore().items[0].read, false, "stored unread");
+  });
+
+  await checkAsync("notifications: banner Reply sends without marking read", async () => {
+    tapOverlay(pressableAtText(lastOverlayPresent().ops, "Reply"));
+    await tick();
+    typeOverlay("on my way");
+    pressEnterOverlay();
+    await tick();
+    assert.ok(
+      overlaySevyn._logs.some(
+        (l) => l === 'EXEC sevyn comms send "' + NOTIF_ROOM + '" "on my way"',
+      ),
+      "Reply runs sevyn comms send, logs=" + JSON.stringify(overlaySevyn._logs),
+    );
+    assert.equal(overlayStore().items[0].read, false, "Reply does not mark read");
+    assert.ok(overlayHidden(), "banner dismisses after Reply (overlay hides itself)");
+  });
+
+  await checkAsync(
+    "notifications: tapping the banner opens the thread and marks it read",
+    async () => {
+      fireComms({
+        kind: "comms-event",
+        roomId: NOTIF_ROOM,
+        eventId: "evt-2",
+        type: "m.room.message",
+        sender: "@jordan:sevynid.com",
+        body: "See you at 7",
+        ts: Date.now(),
+      });
+      await tick();
+      tapOverlay(pressableAtText(lastOverlayPresent().ops, "See you at 7"));
+      await tick();
+      assert.ok(
+        overlayPublished("messages.openRoom", NOTIF_ROOM),
+        "banner tap sets messages.openRoom",
+      );
+      const items = overlayStore().items;
+      assert.equal(
+        items.find((n) => n.id === "evt-2").read,
+        true,
+        "opened thread marked read",
+      );
+      // Note 2: opening the thread clears the whole thread — the
+      // replied-to message in the same room clears too.
+      assert.equal(
+        items.find((n) => n.id === "evt-1").read,
+        true,
+        "opening the room clears the thread's earlier message too",
+      );
+      assert.ok(overlayPublished("notifications.unread", "0"), "unread back to 0");
+      assert.ok(
+        overlayHidden(),
+        "banner dismisses after the open tap (overlay hides itself)",
+      );
+    },
+  );
+
+  await checkAsync("notifications: bell dot + dock badge count the unread", async () => {
+    setShellStatus("notifications.unread", "1");
+    await tick();
+    const ops = lastPresent().ops;
+    assert.equal(
+      redRects(ops).length,
+      2,
+      "bell dot + dock badge, got " + JSON.stringify(redRects(ops)),
+    );
+    const badge = ops.find((o) => o.type === "text" && o.text === "1");
+    assert.ok(badge, "dock badge shows the count");
+  });
+
+  await checkAsync(
+    "notifications: bell opens the Center; Clear All empties it",
+    async () => {
+      click(trayBellRect(lastPresent().ops));
+      await tick();
+      assert.ok(
+        Sevyn._setStatusCalls.some(
+          ([k, v]) => k === "notifications.center" && v === "open",
+        ),
+        "bell tap sets notifications.center=open",
+      );
+      setOverlayStatus("notifications.center", "open");
+      await tick();
+      const texts = overlayTexts(lastOverlayPresent().ops);
+      assert.ok(texts.includes("Notification Center"), "Center header");
+      assert.ok(texts.includes("Clear All"), "Clear All present");
+      assert.ok(
+        texts.includes("Are we still on for tonight?"),
+        "Center lists the missed message",
+      );
+      tapOverlay(pressableAtText(lastOverlayPresent().ops, "Clear All"));
+      await tick();
+      assert.equal(overlayStore().items.length, 0, "Clear All empties the store");
+      assert.ok(
+        overlayPublished("notifications.unread", "0"),
+        "Clear All resets the badge",
+      );
+      assert.ok(
+        overlayTexts(lastOverlayPresent().ops).includes(
+          "No notifications. New messages will collect here.",
+        ),
+        "Center empty state",
+      );
+      setShellStatus("notifications.unread", "0");
+      await tick();
+      assert.equal(
+        redRects(lastPresent().ops).length,
+        0,
+        "bell dot + dock badge clear with the store",
+      );
+    },
+  );
+
+  await checkAsync(
+    "notifications: Focus suppresses the banner but keeps the badge",
+    async () => {
+      // Close the Center first: with it open the new item would
+      // list there, and the check could not tell a banner from the
+      // Center's list.
+      setOverlayStatus("notifications.center", "closed");
+      await tick();
+      setOverlayStatus("notifications.focus", "on");
+      setShellStatus("notifications.focus", "on");
+      await tick();
+      fireComms({
+        kind: "comms-event",
+        roomId: NOTIF_ROOM,
+        eventId: "evt-3",
+        type: "m.room.message",
+        sender: "@jordan:sevynid.com",
+        body: "Quiet one",
+        ts: Date.now(),
+      });
+      await tick();
+      assert.ok(
+        !overlayTexts(lastOverlayPresent().ops).includes("Reply"),
+        "no banner while Focus is on",
+      );
+      assert.ok(overlayHidden(), "overlay stays hidden — no banner to show");
+      assert.equal(overlayStore().items.length, 1, "Focus still collects");
+      assert.ok(
+        overlayPublished("notifications.unread", "1"),
+        "badge still counts under Focus",
+      );
+      const ops = lastPresent().ops;
+      assert.ok(
+        ops.some((o) => o.type === "image" && o.asset.endsWith("moon.png")),
+        "moon replaces the bell while Focus is on",
+      );
+      assert.ok(
+        !ops.some((o) => o.type === "image" && o.asset.endsWith("bell.png")),
+        "no bell while Focus is on",
+      );
+      setOverlayStatus("notifications.focus", "off");
+      setShellStatus("notifications.focus", "off");
+      await tick();
+    },
+  );
+
+  await checkAsync(
+    "notifications: incoming call banner Declines to a Missed call",
+    async () => {
+      fireComms({
+        kind: "call-incoming",
+        callId: "call-e2e-1",
+        roomId: NOTIF_ROOM,
+        peer: "@jordan:sevynid.com",
+        video: true,
+      });
+      await tick();
+      const texts = overlayTexts(lastOverlayPresent().ops);
+      assert.ok(texts.includes("Incoming video call…"), "call banner body");
+      assert.ok(texts.includes("Accept"), "call banner offers Accept");
+      assert.ok(texts.includes("Decline"), "call banner offers Decline");
+      tapOverlay(pressableAtText(lastOverlayPresent().ops, "Decline"));
+      await tick();
+      assert.ok(
+        overlaySevyn._logs.some((l) => l === "EXEC sevyn comms hangup call-e2e-1"),
+        "Decline hangs up",
+      );
+      const missed = overlayStore().items.find((n) => n.id === "call-e2e-1");
+      assert.ok(missed, "declined call kept in the store");
+      assert.equal(missed.body, "Missed call", "declined call becomes Missed call");
+      assert.equal(missed.read, false, "missed call stays unread");
+    },
+  );
+
+  await checkAsync(
+    "notifications: incoming call banner Accept answers + opens the in-call card",
+    async () => {
+      fireComms({
+        kind: "call-incoming",
+        callId: "call-e2e-2",
+        roomId: NOTIF_ROOM,
+        peer: "@jordan:sevynid.com",
+        video: false,
+      });
+      await tick();
+      tapOverlay(pressableAtText(lastOverlayPresent().ops, "Accept"));
+      await tick();
+      assert.ok(
+        overlaySevyn._logs.some((l) => l === "EXEC sevyn comms answer call-e2e-2"),
+        "Accept answers the call",
+      );
+      assert.ok(
+        overlayPublished("calls.activeCall", "call-e2e-2"),
+        "Accept sets calls.activeCall",
+      );
+      assert.ok(
+        overlaySevyn._logs.some((l) => l === "EXEC sevyn dialog incall"),
+        "Accept launches the in-call dialog",
+      );
+      assert.equal(
+        overlayStore().items.find((n) => n.id === "call-e2e-2").read,
+        true,
+        "answered call marked read",
+      );
+    },
+  );
+
+  await checkAsync("notifications: Store download banner", async () => {
+    setOverlayStatus("store.downloadComplete", "solitaire");
+    await tick();
+    assert.ok(
+      overlayTexts(lastOverlayPresent().ops).includes(
+        "solitaire finished downloading and is ready to play",
+      ),
+      "download banner body",
+    );
+    tapOverlay(pressableAtText(lastOverlayPresent().ops, "Open solitaire"));
+    await tick();
+    const dl = overlayStore().items.find((n) => n.kind === "download");
+    assert.ok(dl, "download item stored");
+    assert.equal(dl.read, true, "opening the download marks it read");
+  });
+
+  await checkAsync(
+    "notifications: developer post arrives through the inbox",
+    async () => {
+      orderFiles["/data/.sevyn/notifications-inbox/n_e2e_1.json"] = JSON.stringify({
+        v: 1,
+        id: "n_e2e_1",
+        appId: "messages",
+        title: "Messages",
+        body: "A developer post",
+        ts: Date.now(),
+        actions: [{ type: "open-app", appId: "messages" }],
+      });
+      setOverlayStatus("notifications.post", "n_e2e_1");
+      await tick();
+      assert.ok(
+        overlayTexts(lastOverlayPresent().ops).includes("A developer post"),
+        "permitted post banners",
+      );
+      orderFiles["/data/.sevyn/notifications-inbox/n_e2e_2.json"] = JSON.stringify({
+        v: 1,
+        id: "n_e2e_2",
+        appId: "notes",
+        title: "Notes",
+        body: "A spoofed post",
+        ts: Date.now(),
+        actions: [{ type: "open-app", appId: "notes" }],
+      });
+      setOverlayStatus("notifications.post", "n_e2e_2");
+      await tick();
+      assert.ok(
+        !overlayTexts(lastOverlayPresent().ops).includes("A spoofed post"),
+        "post without the permission never banners",
+      );
+      assert.ok(
+        overlaySevyn._logs.some((l) => l.includes("NOTIFY drop post=n_e2e_2")),
+        "dropped post is logged",
+      );
+    },
+  );
 
   // AI sidebar (phase 3 + redesign §8): the corner button opens a
   // 360px sidebar; a typed question runs a chat turn and shows the
@@ -3608,6 +4078,11 @@ check("status push re-renders the tray", () => {
   );
 
   console.log(`\n${passed} shell e2e checks passed`);
+  // The tray clock holds a recurring 30 s timer (as the real shell
+  // would — the host process lives forever), so the Node event loop
+  // never drains on its own. Exit explicitly once every check has
+  // passed; a thrown assertion above still fails the run first.
+  process.exit(0);
 })().catch((e) => {
   console.error(e);
   process.exit(1);

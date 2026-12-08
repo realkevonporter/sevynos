@@ -338,6 +338,59 @@ async function main() {
         `${secretCopies.length} copies`,
       );
 
+      // -- call state fans out to SUBSCRIBE sockets ----------------------
+      // The same subscriber that gets message pushes also gets the
+      // call events: alice calls, bob's socket sees call-incoming;
+      // bob answers, the socket sees call-answered; alice hangs up,
+      // the socket sees call-ended (via bob's remote-hangup path —
+      // no local endCall runs on bob's side for a peer hangup).
+      r = await alice.c.cmd("CALL !call:test.local --video");
+      if (!r.ok && String(r.error || "").includes("still starting")) {
+        await sleep(8000);
+        r = await alice.c.cmd("CALL !call:test.local --video");
+      }
+      check("alice calls (video)", r.ok && r.state === "ringing", JSON.stringify(r));
+      const pushCallId = r.callId;
+      const incomingPush = await waitForPush(
+        sub,
+        (p) => p.kind === "call-incoming" && p.callId === pushCallId,
+        20000,
+        "call-incoming push",
+      );
+      check(
+        "bob's subscriber receives call-incoming",
+        incomingPush.roomId === "!call:test.local" &&
+          incomingPush.peer === "@alice:test.local" &&
+          incomingPush.video === true,
+        JSON.stringify(incomingPush),
+      );
+      r = await bob.c.cmd(`ANSWER ${pushCallId}`);
+      check("bob answers", r.ok && r.state === "connected", JSON.stringify(r));
+      const answeredPush = await waitForPush(
+        sub,
+        (p) => p.kind === "call-answered" && p.callId === pushCallId,
+        20000,
+        "call-answered push",
+      );
+      check(
+        "bob's subscriber receives call-answered",
+        answeredPush.callId === pushCallId,
+        JSON.stringify(answeredPush),
+      );
+      r = await alice.c.cmd(`HANGUP ${pushCallId}`);
+      check("alice hangs up", r.ok && r.state === "ended", JSON.stringify(r));
+      const endedPush = await waitForPush(
+        sub,
+        (p) => p.kind === "call-ended" && p.callId === pushCallId,
+        20000,
+        "call-ended push",
+      );
+      check(
+        "bob's subscriber receives call-ended for the peer hangup",
+        endedPush.callId === pushCallId && typeof endedPush.reason === "string",
+        JSON.stringify(endedPush),
+      );
+
       // -- closing the socket unsubscribes --------------------------------
       sub.close();
       await sleep(1000);

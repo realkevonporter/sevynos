@@ -147,6 +147,12 @@ declare global {
     // Focus a running app (dock click on a running single-instance
     // app): appd raises its window. False when it is not running.
     focusApp(appId: string): boolean;
+    // Status publish (P9a): SET one statusd key (fire-and-forget).
+    // Messages clears the `messages.openRoom` key after consuming
+    // it (the notification overlay sets it when the user taps a
+    // banner / Center entry / the Messages dock tile with unread
+    // mail). False when statusd cannot be reached.
+    setStatus(key: string, value: string): boolean;
     onAppEvent(fn: (line: string) => void): void;
     // Menus (M4, design §6.1–§6.2): register the menu bar (one
     // `menu-set` per menu, after a `menu-clear` — a re-registration

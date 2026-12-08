@@ -112,6 +112,14 @@ export interface StatusTrayProps {
   // icon is the always-available trigger — Cmd+Space only fires
   // while the shell has keyboard focus (see Shell.tsx).
   onSearchPress(): void;
+  // Notifications (mockup notes 3–4): the bell opens the
+  // Notification Center; the red dot shows while anything is unread.
+  // The clock opens the Center too. While Focus is on, the bell is
+  // replaced by the moon — tapping the moon turns Focus off.
+  unreadCount?: number;
+  focusOn?: boolean;
+  onNotificationsPress(): void;
+  onFocusOff(): void;
 }
 
 export function StatusTray(props: StatusTrayProps): React.ReactElement {
@@ -122,6 +130,24 @@ export function StatusTray(props: StatusTrayProps): React.ReactElement {
     subscribeStatus,
     getStatusSnapshot,
   ) as StatusSnapshot;
+  // Clock (mockup): the menu-bar clock opens the Center too. It
+  // ticks every 30 s from Date on a self-rescheduling timeout (no
+  // setInterval anywhere) — the time-service resync in Shell.tsx
+  // keeps the clock itself right; this only re-renders the label.
+  const [clockTick, setClockTick] = React.useState(0);
+  React.useEffect(() => {
+    const timer = setTimeout(() => setClockTick((t) => t + 1), 30 * 1000);
+    return () => clearTimeout(timer);
+  }, [clockTick]);
+  const clockLabel = (() => {
+    const d = new Date();
+    let hours = d.getHours();
+    const minutes = String(d.getMinutes()).padStart(2, "0");
+    const ampm = hours >= 12 ? "PM" : "AM";
+    hours = hours % 12;
+    if (hours === 0) hours = 12;
+    return hours + ":" + minutes + " " + ampm;
+  })();
   return (
     <React.Fragment>
       <Pressable testID="tray-wifi" onPress={props.onWifiPress} style={itemStyle}>
@@ -264,6 +290,76 @@ export function StatusTray(props: StatusTrayProps): React.ReactElement {
           source={traySymbolPath("search", mode)}
           style={{ width: 20, height: 20 }}
         />
+      </Pressable>
+      {/* Notifications bell (mockup note 3): opens the Center. The
+          red dot shows while anything is unread. While Focus is on
+          (note 4) the bell is replaced by the moon — tapping the
+          moon turns Focus off; the clock stays the Center opener. */}
+      {props.focusOn ? (
+        <Pressable
+          testID="tray-focus"
+          onPress={props.onFocusOff}
+          style={{
+            width: tokens.controlCenter.iconHitArea,
+            height: tokens.controlCenter.iconHitArea,
+            marginLeft: tokens.topbar.itemGap,
+            borderRadius: tokens.radii.button,
+            justifyContent: "center",
+            alignItems: "center",
+          }}
+        >
+          <Image
+            source={traySymbolPath("moon", mode)}
+            style={{ width: 20, height: 20 }}
+          />
+        </Pressable>
+      ) : (
+        <Pressable
+          testID="tray-notifications"
+          onPress={props.onNotificationsPress}
+          style={{
+            width: tokens.controlCenter.iconHitArea,
+            height: tokens.controlCenter.iconHitArea,
+            marginLeft: tokens.topbar.itemGap,
+            borderRadius: tokens.radii.button,
+            justifyContent: "center",
+            alignItems: "center",
+          }}
+        >
+          <Image
+            source={traySymbolPath("bell", mode)}
+            style={{ width: 20, height: 20 }}
+          />
+          {props.unreadCount != null && props.unreadCount > 0 ? (
+            <View
+              style={{
+                position: "absolute",
+                right: 2,
+                top: 2,
+                width: 8,
+                height: 8,
+                borderRadius: 4,
+                backgroundColor: "#ff3b30",
+              }}
+            />
+          ) : null}
+        </Pressable>
+      )}
+      {/* Clock (mockup): the menu-bar clock opens the Center too. */}
+      <Pressable
+        testID="tray-clock"
+        onPress={props.onNotificationsPress}
+        style={{
+          height: tokens.controlCenter.iconHitArea,
+          marginLeft: tokens.topbar.itemGap,
+          borderRadius: tokens.radii.button,
+          justifyContent: "center",
+          alignItems: "center",
+          paddingLeft: 6,
+          paddingRight: 6,
+        }}
+      >
+        <Text style={labelStyle}>{clockLabel}</Text>
       </Pressable>
       {/* Control Center button (surface (i)): the two-slider
           symbol, at the bar's right end (M5 removed Power — the

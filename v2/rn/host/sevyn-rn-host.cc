@@ -37,6 +37,7 @@
 //   hidden and detached; a dead overlay never blanks the desktop.
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <csignal>
@@ -52,6 +53,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <thread>
@@ -119,6 +121,23 @@ jsi::Value jsProp(jsi::Runtime& rt, const jsi::Object& obj, const char* name) {
 bool hasProp(jsi::Runtime& rt, const jsi::Object& obj, const char* name) {
   jsi::Value v = obj.getProperty(rt, name);
   return !v.isUndefined() && !v.isNull();
+}
+
+// Forward declaration: defined with the other JSON helpers near the
+// bottom of the file (used by Sevyn.notify below).
+static std::string jsonEscape(const std::string& s);
+
+// Truncate a UTF-8 string to at most maxBytes bytes without
+// splitting a multi-byte sequence: when the byte at the cut is a
+// continuation byte, the character starting before the cut runs
+// past it, so back off to that character's lead byte and drop it.
+std::string truncateUtf8(const std::string& s, size_t maxBytes) {
+  if (s.size() <= maxBytes)
+    return s;
+  size_t n = maxBytes;
+  while (n > 0 && ((unsigned char)s[n] & 0xC0) == 0x80)
+    n--;
+  return s.substr(0, n);
 }
 
 // --- Menus (M4, design §6.1): JS menu objects -> the wire structs -
@@ -2579,6 +2598,158 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
              return jsi::Value(false);
            return jsi::Value(StatusClient::setValue(jsString(rt, args[0]),
                                                     jsString(rt, args[1])));
+         });
+  // Sevyn.notify(payload): developer push notifications — the app
+  // posts a notification through the same pipeline the overlay
+  // drains (inbox file + `notifications.post` status key; see
+  // NOTIFICATIONS.md). Payload: {title, body, appId?, icon?,
+  // actions?} where actions is an array of {type: "open-app",
+  // appId} / {type: "open-url", url} / {type: "open-room", roomId}
+  // (open-app covers "open a deep link" via the app's own link
+  // handling). Gated by the "notifications" manifest permission
+  // (appd passes --permissions from the registry; the shell and
+  // overlay hosts have an empty appId_ so they always pass). No
+  // permission -> false + a NOTIFY denied log line, no banner, no
+  // crash. On allow: the title is truncated to 48 chars, the body
+  // to 120, the post JSON is written to
+  // /data/.sevyn/notifications-inbox/<postId>.json (postId
+  // `n_<epochMs>_<4 hex>`), then `notifications.post` is SET to
+  // the post id via the same statusd client Sevyn.setStatus uses.
+  // Only the short post id ever goes in a status value — the
+  // 64-char statusd value buffer must never carry JSON; the
+  // payload lives in the inbox file. The sender is always the
+  // caller's own app id for app hosts (a payload appId is
+  // ignored there); the shell/overlay hosts must name the appId
+  // in the payload, and a post with no attributable app is
+  // dropped. Returns true when the post was written and the key
+  // SET; false on any failure (bad payload, denied, unwritable
+  // inbox, unreachable statusd).
+  hostFn("notify", 1,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+                size_t count) {
+           if (count < 1 || !args[0].isObject())
+             return jsi::Value(false);
+           if (!hasPermission("notifications")) {
+             logLine("NOTIFY denied: app %s lacks the notifications "
+                     "permission",
+                     appId_.empty() ? "shell" : appId_.c_str());
+             return jsi::Value(false);
+           }
+           jsi::Object payload = args[0].asObject(rt);
+           std::string title = truncateUtf8(
+               jsString(rt, jsProp(rt, payload, "title")), 48);
+           std::string body = truncateUtf8(
+               jsString(rt, jsProp(rt, payload, "body")), 120);
+           if (title.empty() || body.empty()) {
+             logLine("NOTIFY dropped: app %s posted without title/body",
+                     appId_.empty() ? "shell" : appId_.c_str());
+             return jsi::Value(false);
+           }
+           std::string senderAppId;
+           if (!appId_.empty()) {
+             senderAppId = appId_;
+           } else {
+             senderAppId = jsString(rt, jsProp(rt, payload, "appId"));
+           }
+           if (senderAppId.empty()) {
+             logLine("NOTIFY dropped: no appId to attribute the post to");
+             return jsi::Value(false);
+           }
+           std::string icon = jsString(rt, jsProp(rt, payload, "icon"));
+           // Actions: keep only well-formed entries (a known type
+           // with its target field present); unknown or incomplete
+           // entries are dropped, never delivered.
+           std::string actionsJson;
+           jsi::Value av = jsProp(rt, payload, "actions");
+           if (av.isObject()) {
+             jsi::Array arr = av.asObject(rt).asArray(rt);
+             std::ostringstream aj;
+             aj << "[";
+             bool first = true;
+             for (size_t i = 0; i < arr.size(rt); ++i) {
+               jsi::Value ev = arr.getValueAtIndex(rt, i);
+               if (!ev.isObject())
+                 continue;
+               jsi::Object eo = ev.asObject(rt);
+               std::string type = jsString(rt, jsProp(rt, eo, "type"));
+               std::string key;
+               std::string target;
+               if (type == "open-app") {
+                 key = "appId";
+                 target = jsString(rt, jsProp(rt, eo, "appId"));
+               } else if (type == "open-url") {
+                 key = "url";
+                 target = jsString(rt, jsProp(rt, eo, "url"));
+               } else if (type == "open-room") {
+                 key = "roomId";
+                 target = jsString(rt, jsProp(rt, eo, "roomId"));
+               } else {
+                 continue;
+               }
+               if (target.empty())
+                 continue;
+               if (!first)
+                 aj << ",";
+               first = false;
+               aj << "{\"type\":\"" << type << "\",\"" << key << "\":\""
+                  << jsonEscape(target) << "\"}";
+             }
+             aj << "]";
+             if (!first)
+               actionsJson = aj.str();
+           }
+           using namespace std::chrono;
+           const long long epochMs =
+               duration_cast<milliseconds>(system_clock::now()
+                                               .time_since_epoch())
+                   .count();
+           static std::atomic<unsigned> postCounter{0};
+           const unsigned tag =
+               (unsigned)((epochMs & 0xffff) ^ ((unsigned)getpid() << 4) ^
+                          postCounter.fetch_add(1));
+           char postId[64];
+           snprintf(postId, sizeof(postId), "n_%lld_%04x", epochMs,
+                    tag & 0xffff);
+           // Best-effort mkdir -p of the inbox (the parent may not
+           // exist on first use); the file open below is the real
+           // check.
+           mkdir("/data/.sevyn", 0755);
+           mkdir("/data/.sevyn/notifications-inbox", 0755);
+           const std::string path =
+               std::string("/data/.sevyn/notifications-inbox/") + postId +
+               ".json";
+           std::ofstream out(path, std::ios::trunc);
+           if (!out) {
+             logLine("NOTIFY failed: cannot write inbox file %s: %s",
+                     path.c_str(), strerror(errno));
+             return jsi::Value(false);
+           }
+           out << "{\"v\":1,\"id\":\"" << postId << "\",\"appId\":\""
+               << jsonEscape(senderAppId) << "\",\"title\":\""
+               << jsonEscape(title) << "\",\"body\":\"" << jsonEscape(body)
+               << "\",\"ts\":" << epochMs;
+           if (!icon.empty())
+             out << ",\"icon\":\"" << jsonEscape(icon) << "\"";
+           if (!actionsJson.empty())
+             out << ",\"actions\":" << actionsJson;
+           out << "}\n";
+           out.flush();
+           if (!out) {
+             logLine("NOTIFY failed: cannot finish inbox file %s",
+                     path.c_str());
+             return jsi::Value(false);
+           }
+           out.close();
+           if (!StatusClient::setValue("notifications.post", postId)) {
+             // The file is written but the overlay will never see
+             // it (it drains on the key change) — remove the orphan
+             // rather than leaving a post that can never arrive.
+             unlink(path.c_str());
+             logLine("NOTIFY failed: statusd unreachable for post %s",
+                     postId);
+             return jsi::Value(false);
+           }
+           return jsi::Value(true);
          });
   hostFn("setOverlayVisible", 1,
          [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,

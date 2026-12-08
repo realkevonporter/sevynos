@@ -101,6 +101,29 @@ declare global {
     onKey(fn: (ev: any) => void): void;
     onStatus(fn: (ev: any) => void): void;
     getStatus(): { [key: string]: string };
+    // commsd push feed (P4 Messages + notifications): subscribe to
+    // the host's comms timeline feed — message events
+    // ({kind:"comms-event", roomId, eventId, type, sender, body, ts})
+    // and call-state events ({kind:"call-incoming"|"call-ended"|
+    // "call-answered", callId, ...}). Gated by cli.exec; the
+    // returned function unsubscribes. The overlay subscribes on
+    // mount for the banner + Center; Messages subscribes for its
+    // live thread updates (Comms.tsx).
+    subscribeComms(
+      fn: (ev: {
+        kind?: string;
+        roomId?: string;
+        eventId?: string;
+        type?: string;
+        sender?: string;
+        body?: string;
+        ts?: number;
+        callId?: string;
+        peer?: string;
+        video?: boolean;
+        reason?: string;
+      }) => void,
+    ): () => void;
     // App identity (set by the host; the shell reads "shell" here).
     // Window size in pixels (set by the host from the real surface;
     // for the shell, the output's preferred mode — M9).

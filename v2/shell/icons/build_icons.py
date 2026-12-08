@@ -507,6 +507,26 @@ def s_search(d, w):
     d.line([(12 * s, 12 * s), (17 * s, 17 * s)], fill=255, width=3 * s)
 
 
+def s_bell(d, w):
+    # Bell (notifications): dome + flared skirt + clapper dot.
+    # The dome is the top half of an ellipse; the skirt flares
+    # wider than the dome's base; the clapper hangs below it.
+    s = SS
+    d.ellipse([(9 * s, 1 * s), (11 * s, 3 * s)], fill=255)
+    d.pieslice([(4 * s, 3 * s), (16 * s, 15 * s)], 180, 360, fill=255)
+    d.rectangle([(3 * s, 9 * s), (17 * s, 13 * s)], fill=255)
+    d.ellipse([(9 * s, 14 * s), (11 * s, 16 * s)], fill=255)
+
+
+def s_moon(d, w):
+    # Crescent moon (Focus mode): a filled disc with an offset disc
+    # erased from it — the mask is monochrome, so fill=0 cuts the
+    # crescent out of the disc.
+    s = SS
+    d.ellipse([(4 * s, 2 * s), (16 * s, 18 * s)], fill=255)
+    d.ellipse([(8 * s, 0 * s), (20 * s, 14 * s)], fill=0)
+
+
 def s_airplay(d, w):
     # Triangle over a screen (AirPlay glyph).
     s = SS
@@ -539,13 +559,15 @@ SYMBOLS = {
     "bolt": (20, 20, s_bolt),
     "search": (20, 20, s_search),
     "airplay": (20, 20, s_airplay),
+    "bell": (20, 20, s_bell),
+    "moon": (20, 20, s_moon),
 }
 
 # Tray symbols that also appear on the light top bar (surface (i)):
 # the white glyphs would be invisible on light glass, so a dark
 # variant (tokens.text.primary, #14141A) is generated into
 # symbols-dark/ and picked by traySymbolPath() in icons.ts.
-DARK_TRAY_SYMBOLS = ("wifi", "battery", "volume", "control-center")
+DARK_TRAY_SYMBOLS = ("wifi", "battery", "volume", "control-center", "bell", "moon")
 DARK_GLYPH = (20, 20, 26, 255)  # #14141A
 
 # Transport glyphs for the Music app's light surfaces (same dark
