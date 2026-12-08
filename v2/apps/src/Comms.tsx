@@ -440,6 +440,9 @@ function commsStyles(
       ...typeStyle("title3"),
       fontWeight: "600",
     },
+    // Icon + label row inside a button (e.g. "+ New Call"): a row,
+    // vertically centred, content centred in the button.
+    buttonRow: { flexDirection: "row", alignItems: "center", justifyContent: "center" },
     ghost: {
       backgroundColor: colors.hover,
       borderRadius: 10,
@@ -1701,7 +1704,7 @@ function CallsTwoPane(props: CallsTwoPaneProps): React.ReactElement {
             style={S.dialerInput}
             placeholder="Enter Sevyn ID or handle…"
             value={props.target}
-            onChangeText={(v) => {
+            onChangeText={(v: string) => {
               setDialerHighlighted(false);
               props.setTarget(v);
             }}
