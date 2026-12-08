@@ -2,12 +2,13 @@
 # SevynOS v2 B1d — headless Fabric image probe (CI gate).
 #
 # Builds the rn-fabric-image bundle (--bundler metro --renderer
-# fabric), runs the built host headless, and asserts the B1d gate:
-# the ImageManager decodes the bundle's two <Image> nodes (a JPEG
-# photo + a PNG icon, file:// URIs to repo files) and the Fabric
-# mount emits image ops for them. Fails loudly if any assertion is
-# absent — a missing marker is a failure, not a skip (the m9
-# false-green lesson: a green check only proves what it asserts).
+# fabric), runs the built host headless, and asserts the B1d/B2 gate:
+# the ImageManager decodes the bundle's three <Image> nodes (a JPEG
+# photo + a PNG icon, file:// URIs to repo files, and a remote PNG
+# over a loopback http:// URL) and the Fabric mount emits image ops
+# for them. Fails loudly if any assertion is absent — a missing marker
+# is a failure, not a skip (the m9 false-green lesson: a green check
+# only proves what it asserts).
 #
 # Usage (from the repo root, after build-deps.sh + build-fabric.sh +
 # build-host.sh — the host-compile job in quality.yml):
@@ -60,9 +61,39 @@ JPEG_PATH="$ROOT/image/sample-media/photos/01-mountain-golden-hour.jpg"
 PNG_PATH="$ROOT/shell/icons/camera.png"
 [ -f "$JPEG_PATH" ] || { echo "error: sample JPEG not found: $JPEG_PATH" >&2; exit 1; }
 [ -f "$PNG_PATH" ] || { echo "error: sample PNG not found: $PNG_PATH" >&2; exit 1; }
+# --- Loopback HTTP server for the remote <Image> (B2) ---
+# Serves remote.png (a copy of the PNG icon) on a free loopback
+# port. The bundle's third <Image> points at it, so the probe
+# exercises the real fetch path without touching the network. The
+# server binds port 0 and writes its port to a file; the probe reads
+# it before building the bundle (the URL is substituted into the
+# bundle like the file:// tokens below).
+REMOTE_DIR="$WORK/remote"
+mkdir -p "$REMOTE_DIR"
+cp "$PNG_PATH" "$REMOTE_DIR/remote.png"
+REMOTE_PORT_FILE="$WORK/remote.port"
+python3 - "$REMOTE_DIR" "$REMOTE_PORT_FILE" <<'PYEOF' &
+import http.server, os, socketserver, sys
+class H(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, *a): pass
+os.chdir(sys.argv[1])
+with socketserver.TCPServer(("127.0.0.1", 0), H) as srv:
+    open(sys.argv[2], "w").write(str(srv.server_address[1]))
+    srv.serve_forever()
+PYEOF
+REMOTE_SERVER_PID=$!
+trap 'kill $REMOTE_SERVER_PID 2>/dev/null; rm -rf "$WORK"' EXIT INT TERM
+for _ in $(seq 1 50); do
+  [ -s "$REMOTE_PORT_FILE" ] && break
+  sleep 0.1
+done
+REMOTE_PORT="$(cat "$REMOTE_PORT_FILE" 2>/dev/null || true)"
+[ -n "$REMOTE_PORT" ] || { echo "error: loopback HTTP server did not start" >&2; exit 1; }
+REMOTE_URL="http://127.0.0.1:$REMOTE_PORT/remote.png"
+
 SRC_COPY="$WORK/rn-fabric-image"
 cp -r "$ROOT/apps/test/rn-fabric-image" "$SRC_COPY"
-sed -i "s|__SEVYN_IMAGE_JPEG__|file://$JPEG_PATH|g; s|__SEVYN_IMAGE_PNG__|file://$PNG_PATH|g" "$SRC_COPY/index.tsx"
+sed -i "s|__SEVYN_IMAGE_JPEG__|file://$JPEG_PATH|g; s|__SEVYN_IMAGE_PNG__|file://$PNG_PATH|g; s|__SEVYN_IMAGE_REMOTE__|$REMOTE_URL|g" "$SRC_COPY/index.tsx"
 if grep -q "__SEVYN_IMAGE_" "$SRC_COPY/index.tsx"; then
   echo "error: image tokens not substituted" >&2; exit 1
 fi
@@ -80,8 +111,11 @@ grep -q '"renderer": *"fabric"' "$WORK/bundle/manifest.json" || {
   echo "error: output manifest does not name renderer fabric" >&2; exit 1; }
 
 # --- Run the host headless ---
+# The remote image's disk cache goes to a $WORK dir (the default
+# /data/.sevyn-image-cache is not writable on a CI runner).
 LOG="$WORK/host.log"
-"$HOST" --bundle "$WORK/bundle/app.hbc" --width 800 --height 500 \
+SEVYN_IMAGE_CACHE_DIR="$WORK/imgcache" \
+  "$HOST" --bundle "$WORK/bundle/app.hbc" --width 800 --height 500 \
   --app rn-fabric-image --name "Fabric Image" --color "#5B5BD6" --glyph I \
   --headless --headless-seconds 8 >"$LOG" 2>&1 || {
   echo "error: host exited non-zero; log:" >&2; cat "$LOG" >&2; exit 1; }
@@ -105,6 +139,16 @@ grep -q "FABRIC mount image .*01-mountain-golden-hour.jpg" "$LOG" || \
   fail "no FABRIC mount image line for the JPEG (mount did not emit it)"
 grep -q "FABRIC mount image .*camera.png" "$LOG" || \
   fail "no FABRIC mount image line for the PNG (mount did not emit it)"
+# B2: the ImageManager fetched + decoded the remote image (the
+# request line carries the http URI), and the mount emitted an image
+# op on the deterministic disk cache path (SHA-256 of the URL) — the
+# op is emitted from the first mount and the painter paints it once
+# the fetch lands the file.
+grep -qF "SEVYN_IMAGE request uri=$REMOTE_URL" "$LOG" || \
+  fail "no SEVYN_IMAGE decode line for the remote image (fetch did not complete)"
+REMOTE_SHA="$(printf '%s' "$REMOTE_URL" | sha256sum | cut -d' ' -f1)"
+grep -q "FABRIC mount image .*${REMOTE_SHA}\\.img" "$LOG" || \
+  fail "no FABRIC mount image line for the remote cache path (mount did not emit it)"
 grep -q "FABRIC mount committed surface 1" "$LOG" || \
   fail "no FABRIC mount committed marker (mount did not present)"
 echo "PASS: fabric image mounted (ImageManager decoded JPEG + PNG, mount emitted image ops)"

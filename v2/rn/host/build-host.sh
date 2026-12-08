@@ -183,6 +183,6 @@ g++ -O2 -std=c++17 -Wall -Wextra -DSEVYN_HAVE_EGL=1 -DSEVYN_HAVE_FABRIC=1 \
   "$BUILD_TMP/ext-session-lock-v1-protocol.o" \
   "$BUILD_TMP/xdg-output-unstable-v1-protocol.o" \
   -Wl,--start-group $HERMES_LIBS "$PREFIX/lib/libyogacore.a" "$FABRIC_DIR/lib/libfabric.a" -Wl,--end-group \
-  $(pkg-config --libs wayland-client wayland-cursor freetype2 libpng egl glesv2 wayland-egl) $(pkg-config --libs icu-uc icu-i18n) -lpthread -ldl -latomic
+  $(pkg-config --libs wayland-client wayland-cursor freetype2 libpng egl glesv2 wayland-egl) $(pkg-config --libs icu-uc icu-i18n) -lpthread -ldl -latomic -lssl -lcrypto
 
 echo "host built: $OUT"

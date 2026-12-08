@@ -574,14 +574,24 @@ target_link_libraries(fabric PUBLIC
 # when the headers are missing.
 find_package(PNG REQUIRED)
 
-# --- SevynOS platform layer (B1b/B1c/B1d/B1e) ---------------------------------
+# B2: the remote image fetch (sevyn-http-fetch.cc) speaks HTTPS
+# through OpenSSL — same verified transport model as `sevyn net
+# fetch` (explicit CA bundle + SSL_set1_host, fail-closed). The
+# builder needs the headers; the final host link resolves -lssl
+# -lcrypto via build-host.sh. Fail at configure time when the
+# headers are missing.
+find_package(OpenSSL REQUIRED)
+
+# --- SevynOS platform layer (B1b/B1c/B1d/B1e/B2) -------------------------------
 # The Fabric bootstrap + SchedulerDelegate + TextLayoutManager +
 # EventBeat (B1b) + the mount application (B1c: ShadowViewMutation →
-# DrawOps) + the ImageManager (B1d: PNG + JPEG decoding for <Image>) +
-# the frame clock (B1e: AnimationChoreographer driven from
-# the present path, v2/rn/host/fabric/sevyn-*.cc). A STATIC target so its
-# objects land in a libsevyn_fabric.a, which build-fabric.sh's glob
-# merges into libfabric.a alongside the `fabric` target's archive.
+# DrawOps) + the ImageManager (B1d: PNG + JPEG decoding for <Image>)
+# + the frame clock (B1e: AnimationChoreographer driven from
+# the present path, v2/rn/host/fabric/sevyn-*.cc) + the remote image
+# fetch (B2: HTTPS GET for <Image source={{uri: 'https://...'}}>,
+# sevyn-http-fetch.cc). A STATIC target so its objects land in a
+# libsevyn_fabric.a, which build-fabric.sh's glob merges into
+# libfabric.a alongside the `fabric` target's archive.
 # It links `fabric` (inheriting all Fabric include dirs + C++20) and
 # the host dir (for painter.h / common.h — the TextLayoutManager
 # re-expresses the painter's FreeType measurement, and the delegate
@@ -598,7 +608,8 @@ add_library(sevyn_fabric STATIC
   sevyn-frame-clock.cc
   sevyn-mount.cc
   sevyn-image-manager.cc
+  sevyn-http-fetch.cc
 )
-target_link_libraries(sevyn_fabric PUBLIC fabric PRIVATE PNG::PNG)
+target_link_libraries(sevyn_fabric PUBLIC fabric PRIVATE PNG::PNG OpenSSL::SSL OpenSSL::Crypto)
 target_include_directories(sevyn_fabric PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
 target_compile_reactnative_options(sevyn_fabric PRIVATE)

@@ -619,9 +619,26 @@ void Painter::drawText(const DrawOp& op) {
 }
 
 std::shared_ptr<Painter::Image> Painter::loadImage(const std::string& path) {
-  for (auto& e : imageCache_)
-    if (e.first == path)
-      return e.second;
+  // Revalidate a cached entry against the file: a remote re-fetch
+  // (Reload) rewrites the cache file under the same path, so the
+  // painter must serve the new bytes, not the stale decode. A
+  // deleted file drops the entry (paints nothing). A miss is never
+  // cached, so a file that lands after the mount (the fetch
+  // completing) is picked up on the next paint.
+  struct stat st {};
+  bool haveStat = ::stat(path.c_str(), &st) == 0;
+  for (auto it = imageCache_.begin(); it != imageCache_.end(); ++it) {
+    if (it->path != path)
+      continue;
+    if (!haveStat ||
+        it->mtimeSec != static_cast<long long>(st.st_mtim.tv_sec) ||
+        it->mtimeNsec != static_cast<long long>(st.st_mtim.tv_nsec) ||
+        it->size != static_cast<long long>(st.st_size)) {
+      imageCache_.erase(it);
+      break;
+    }
+    return it->image;
+  }
   auto img = std::make_shared<Image>();
   // B1d: PNG + JPEG through the shared decoder (image-decode.h) — the
   // format is sniffed from the magic bytes, so the extension never
@@ -633,7 +650,15 @@ std::shared_ptr<Painter::Image> Painter::loadImage(const std::string& path) {
   img->w = decoded.w;
   img->h = decoded.h;
   img->rgba = std::move(decoded.rgba);
-  imageCache_.push_back({path, img});
+  CachedImage entry;
+  entry.path = path;
+  entry.image = img;
+  if (haveStat) {
+    entry.mtimeSec = static_cast<long long>(st.st_mtim.tv_sec);
+    entry.mtimeNsec = static_cast<long long>(st.st_mtim.tv_nsec);
+    entry.size = static_cast<long long>(st.st_size);
+  }
+  imageCache_.push_back(std::move(entry));
   return img;
 }
 
