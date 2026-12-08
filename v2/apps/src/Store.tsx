@@ -27,15 +27,17 @@
 // v1 scope: the catalog lists the stock apps only (Kevon,
 // 2026-12-06), and every stock app ships in pristine
 // (/usr/share/sevyn/pristine/<id>.sevyn). Install therefore
-// installs from the pristine bundle: the Store cannot download a
-// bundle yet — the `sevyn net download` verb exists (TLS + stream
-// to a file, since a binary bundle does not fit the 64 KB exec
-// bridge), but wiring Get-from-URL is a follow-up gated on the
-// catalog contract (what CatalogApp.bundle contains is still an
-// open question for P8/server). A catalog entry with no bundle
-// on this device says so honestly instead of offering a Get that
-// cannot work. Update is the same verify -> install flow on the
-// pristine bundle (the loader's install replaces an installed app).
+// installs from the pristine bundle when one is on the device.
+// A catalog app with no bundle on the device is downloaded
+// instead: the bundle path resolves against the catalog origin
+// and `sevyn net download` streams it to /data/store-downloads,
+// then the same verify -> install flow runs on the downloaded
+// file (store-download.ts). Catalog icons for non-stock apps
+// download the same way into /data/store-icons and paint from
+// the cached file; a failed icon keeps the monogram fallback.
+// Update is the same verify -> install flow, from pristine when
+// the bundle is there, from a fresh download when it is not
+// (the loader's install replaces an installed app).
 
 import * as React from "react";
 import { View, Text, Image, Pressable, ScrollView, TextInput } from "./host";
@@ -48,6 +50,14 @@ import {
   verifyBundle,
   type VerifyInfo,
 } from "../../rn/renderer/app-install";
+import {
+  downloadAndVerify,
+  downloadCommand,
+  readCachedIconIds,
+  resolveCatalogUrl,
+  iconCachePath,
+  isSafeAppId,
+} from "./store-download";
 
 // The hosted catalog (P8 serves it). https: `sevyn net fetch`
 // speaks TLS now (see the header), and the store forces HTTPS
@@ -280,6 +290,18 @@ export function Store(): React.ReactElement {
   const [uninstallDialog, setUninstallDialog] = React.useState<CatalogApp | null>(null);
   const [status, setStatus] = React.useState<string | null>(null);
   const [error, setError] = React.useState<string | null>(null);
+  // The app id whose bundle is downloading, or null. One download
+  // at a time: the button shows Downloading… until the download
+  // resolves into the install dialog or an error.
+  const [downloading, setDownloading] = React.useState<string | null>(null);
+  // Cached catalog icons (app id -> local file path), from the icon
+  // cache dir at mount plus downloads that finish while the window
+  // lives. A catalog app with no cached icon renders the monogram.
+  const [iconPaths, setIconPaths] = React.useState<Map<string, string>>(() => {
+    const paths = new Map<string, string>();
+    for (const id of readCachedIconIds(runCli)) paths.set(id, iconCachePath(id));
+    return paths;
+  });
 
   // The catalog fetch, async: a network round-trip must not freeze
   // the UI (runCliAsync, the M9 wifi-scan precedent). The mounted
@@ -298,6 +320,7 @@ export function Store(): React.ReactElement {
       if (result.ok) {
         setCatalog(result.catalog);
         setCatalogError(null);
+        void fetchMissingIcons(result.catalog);
       } else {
         setCatalog(null);
         setCatalogError(result.error);
@@ -347,16 +370,15 @@ export function Store(): React.ReactElement {
   // Install (the Files flow, unchanged): verify the pristine bundle
   // first — a failed verify says so and offers nothing; a verified
   // bundle opens the confirm dialog, and Install runs only from
-  // there. A catalog app with no bundle on this device cannot be
-  // installed yet (see the header): say so instead of offering Get.
+  // there. Only called when the pristine bundle is on the device
+  // (see actionFor); the guard stays as a safety net.
   function startInstall(app: CatalogApp): void {
     setError(null);
     if (!pristine.has(app.id)) {
-      setError(
-        app.name +
-          " isn't on this device yet — the Store can't download apps yet, so " +
-          "only apps already on the device can be installed.",
-      );
+      // Unreachable through the UI (actionFor only calls this when
+      // the bundle is in pristine); the bundle vanished between
+      // render and tap — a retry re-reads pristine.
+      setError(app.name + " is no longer on this device — try again.");
       return;
     }
     const path = pristinePath(app.id);
@@ -366,6 +388,79 @@ export function Store(): React.ReactElement {
       return;
     }
     setInstallDialog({ path, info: result });
+  }
+
+  // Download (the non-pristine path): resolve the catalog bundle
+  // against the catalog origin, stream it to /data/store-downloads,
+  // verify it with `sevyn app verify`, and open the same install
+  // dialog the pristine flow uses — the signature and permissions
+  // shown are what verify reported for the downloaded bundle. Any
+  // failure says so and offers nothing; the downloaded file stays
+  // in place for a retry (the verb is atomic, so a failed fetch
+  // never leaves a partial bundle behind).
+  async function startDownload(app: CatalogApp): Promise<void> {
+    if (downloading !== null) return;
+    setError(null);
+    setStatus("Downloading " + app.name + "…");
+    setDownloading(app.id);
+    try {
+      const result = await downloadAndVerify(runCliAsync, runCli, CATALOG_URL, app);
+      if (!mountedRef.current) return;
+      if (!result.ok) {
+        setStatus(null);
+        setError(result.error);
+        return;
+      }
+      setStatus(null);
+      setInstallDialog({ path: result.path, info: result.info });
+    } catch (e) {
+      if (!mountedRef.current) return;
+      setStatus(null);
+      setError("Could not download " + app.name + ".");
+      Sevyn.log("STORE download failed: " + (e instanceof Error ? e.message : String(e)));
+    } finally {
+      if (mountedRef.current) setDownloading(null);
+    }
+  }
+
+  // Download the catalog icons the cache is missing, one at a
+  // time, in the background: stock apps already have staged icons
+  // and never hit the network. A failed icon download keeps the
+  // monogram — icons are decorative, so failures log and move on
+  // instead of surfacing an error for the whole listing. The
+  // cache is re-read on every catalog fetch, so a Refresh picks
+  // up icons cached by an earlier run without re-downloading.
+  async function fetchMissingIcons(catalog: Catalog): Promise<void> {
+    const cached = readCachedIconIds(runCli);
+    for (const app of catalog.apps) {
+      if (isStockAppIcon(app.id)) continue;
+      if (cached.has(app.id) || iconPaths.has(app.id)) continue;
+      if (!isSafeAppId(app.id)) continue;
+      const url = resolveCatalogUrl(CATALOG_URL, app.icon);
+      if (url === "") continue;
+      const path = iconCachePath(app.id);
+      try {
+        const { code } = await runCliAsync(downloadCommand(url, path));
+        if (!mountedRef.current) return;
+        if (code !== 0) {
+          Sevyn.log("STORE icon download failed for " + app.id);
+          continue;
+        }
+        setIconPaths((prev) => {
+          const next = new Map(prev);
+          next.set(app.id, path);
+          return next;
+        });
+      } catch (e) {
+        if (!mountedRef.current) return;
+        Sevyn.log(
+          "STORE icon download failed for " +
+            app.id +
+            ": " +
+            (e instanceof Error ? e.message : String(e)),
+        );
+      }
+    }
   }
 
   function confirmInstall(): void {
@@ -486,10 +581,14 @@ export function Store(): React.ReactElement {
   }
 
   // The app's tile: the staged direction-C icon over the monogram
-  // (the App.tsx template pattern) for stock apps; a neutral
-  // monogram for catalog apps with no staged icon.
+  // (the App.tsx template pattern) for stock apps; a cached
+  // catalog icon for the rest (downloaded into /data/store-icons
+  // on catalog load — the painter decodes it from disk exactly
+  // like a staged icon); a neutral monogram for catalog apps with
+  // no staged or cached icon.
   function appTile(app: CatalogApp, size: number): React.ReactElement {
     const stock = isStockAppIcon(app.id);
+    const remote = !stock ? iconPaths.get(app.id) : undefined;
     const color = stock ? tileColorFor(app.id) : "#6b7280";
     return (
       <View
@@ -518,6 +617,11 @@ export function Store(): React.ReactElement {
             source={size >= 64 ? appIconHeroPath(app.id) : appIconSmallPath(app.id)}
             style={{ width: size, height: size, position: "absolute", left: 0, top: 0 }}
           />
+        ) : remote !== undefined ? (
+          <Image
+            source={remote}
+            style={{ width: size, height: size, position: "absolute", left: 0, top: 0 }}
+          />
         ) : null}
       </View>
     );
@@ -527,18 +631,35 @@ export function Store(): React.ReactElement {
     const found = installedFor(app);
     if (found !== undefined) {
       if (updateAvailable(app)) {
-        return primaryButton("Update", () => startInstall(app));
+        // Update: from pristine when the bundle is on the device,
+        // from a fresh download when it is not.
+        return primaryButton("Update", () => {
+          if (pristine.has(app.id)) startInstall(app);
+          else void startDownload(app);
+        });
       }
       return secondaryButton("Open", () => openApp(app));
     }
-    if (!pristine.has(app.id)) {
+    if (pristine.has(app.id)) {
+      return primaryButton("Get", () => startInstall(app));
+    }
+    if (app.bundle === "") {
+      // A catalog entry with no bundle to fetch is genuinely
+      // unavailable — no Download button that cannot work.
       return (
         <Text style={{ ...typeStyle("body"), color: colors.textSecondary }}>
           Not available yet
         </Text>
       );
     }
-    return primaryButton("Get", () => startInstall(app));
+    if (downloading === app.id) {
+      return (
+        <Text style={{ ...typeStyle("body"), color: colors.textSecondary }}>
+          Downloading…
+        </Text>
+      );
+    }
+    return primaryButton("Download", () => void startDownload(app));
   }
 
   function primaryButton(label: string, onPress: () => void): React.ReactElement {
@@ -767,14 +888,6 @@ export function Store(): React.ReactElement {
             style={{ ...typeStyle("body"), color: colors.textSecondary, marginTop: 12 }}
           >
             The Store is running, so it can&apos;t uninstall itself.
-          </Text>
-        ) : null}
-        {found === undefined && !pristine.has(app.id) ? (
-          <Text
-            style={{ ...typeStyle("body"), color: colors.textSecondary, marginTop: 12 }}
-          >
-            This app isn&apos;t on this device yet — the Store can&apos;t download apps
-            yet, so it can only install apps already on the device.
           </Text>
         ) : null}
       </ScrollView>

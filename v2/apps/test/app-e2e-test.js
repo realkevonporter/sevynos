@@ -6632,20 +6632,67 @@ async function waitForMusicScan() {
         bundle: "/bundles/notes.sevyn",
         featured: false,
       },
+      {
+        id: "solitaire",
+        name: "Solitaire",
+        version: "1.0.0",
+        description: "Play Klondike Solitaire.",
+        category: "Games",
+        icon: "/icons/solitaire.png",
+        permissions: [],
+        signature: "none",
+        bundle: "/bundles/solitaire.sevyn",
+        featured: true,
+      },
     ],
   });
+
+  // The canned download receipt hash (any 64 hex chars — the
+  // receipt is diagnostic; the loader's verify is the check).
+  const SOLITAIRE_SHA =
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
   // The canned exec handler: theme reads, the pristine listing
   // (music + store on this device), the catalog fetch, and the
   // verify/install/uninstall verbs. `fetchMode` scripts the fetch:
   // "ok" answers the catalog, "down" fails the transport, "bad"
-  // answers malformed JSON.
+  // answers malformed JSON, "dl-down" answers the catalog but
+  // fails the solitaire bundle download.
   function storeHandler(fetchMode) {
     return (cmdline) => {
       if (cmdline === "sevyn settings get mode") return "0\nmode=dark\n";
       if (cmdline === "sevyn settings get accent") return "0\naccent=violet\n";
       if (cmdline === "sevyn files list /usr/share/sevyn/pristine")
         return "0\nf music.sevyn\nf store.sevyn\n";
+      if (cmdline === "sevyn files list /data/store-icons") return "0\n";
+      if (
+        cmdline ===
+        'sevyn net download --method GET "https://store.sevynOS.org/icons/solitaire.png" --out "/data/store-icons/solitaire.png"'
+      )
+        return (
+          "0\nok bytes=2896 sha256=" +
+          SOLITAIRE_SHA +
+          " path=/data/store-icons/solitaire.png\n"
+        );
+      if (
+        cmdline ===
+        'sevyn net download --method GET "https://store.sevynOS.org/bundles/solitaire.sevyn" --out "/data/store-downloads/solitaire.sevyn"'
+      ) {
+        if (fetchMode === "dl-down")
+          return "1\nerror: net download: cannot connect to store.sevynOS.org:443\n";
+        return (
+          "0\nok bytes=180733 sha256=" +
+          SOLITAIRE_SHA +
+          " path=/data/store-downloads/solitaire.sevyn\n"
+        );
+      }
+      if (cmdline === 'sevyn app verify "/data/store-downloads/solitaire.sevyn"')
+        return (
+          "0\nid=solitaire\nname=Solitaire\nversion=1.0.0\nsystem=0\n" +
+          "signature=none\npermissions=\n"
+        );
+      if (cmdline === 'sevyn app install "/data/store-downloads/solitaire.sevyn"')
+        return "0\ninstalled /data/store-downloads/solitaire.sevyn\n";
       if (
         cmdline === "sevyn net fetch --method GET https://store.sevynOS.org/catalog.json"
       ) {
@@ -6844,6 +6891,85 @@ async function waitForMusicScan() {
     } finally {
       Sevyn.listApps = realListApps;
     }
+    renderer.unmount();
+    Sevyn._reset();
+  });
+
+  await checkAsync(
+    "store: download installs a not-pristine app from the catalog",
+    async () => {
+      loadStoreAs("ok");
+      await waitForStoreCatalog();
+      // The icon download is a second async hop after the catalog
+      // lands — give it a macrotask to settle before asserting the tile.
+      await new Promise((r) => setTimeout(r, 100));
+      await flush();
+      await flush();
+      let texts = storeTexts();
+      assert.ok(texts.includes("Solitaire"), "solitaire listed from the catalog");
+      const present = Sevyn._presents[Sevyn._presents.length - 1];
+      assert.ok(
+        present.ops.some(
+          (o) => o.type === "image" && o.asset === "/data/store-icons/solitaire.png",
+        ),
+        "cached catalog icon paints on the tile",
+      );
+      tapText("Solitaire", 13);
+      texts = storeTexts();
+      assert.ok(texts.includes("Download"), "not-pristine app offers Download");
+      assert.ok(!texts.includes("Not available yet"), "no stale not-available note");
+      tapText("Download", 13);
+      await new Promise((r) => setTimeout(r, 100));
+      await flush();
+      await flush();
+      texts = storeTexts();
+      assert.ok(
+        texts.includes("Install Solitaire?"),
+        "verify dialog opens for the download",
+      );
+      assert.ok(texts.includes("Version 1.0.0"), "dialog shows the version");
+      assert.ok(
+        Sevyn._logs.some((l) =>
+          l.startsWith(
+            'EXEC sevyn net download --method GET "https://store.sevynOS.org/bundles/solitaire.sevyn"',
+          ),
+        ),
+        "download CLI issued, logs=" + JSON.stringify(Sevyn._logs),
+      );
+      assert.ok(
+        Sevyn._logs.some((l) =>
+          l.startsWith('EXEC sevyn app verify "/data/store-downloads/solitaire.sevyn"'),
+        ),
+        "verify CLI issued for the downloaded bundle",
+      );
+      tapText("Install", 13);
+      texts = storeTexts();
+      assert.ok(
+        Sevyn._logs.some((l) =>
+          l.startsWith('EXEC sevyn app install "/data/store-downloads/solitaire.sevyn"'),
+        ),
+        "install CLI issued for the downloaded bundle",
+      );
+      assert.ok(texts.includes("Installed Solitaire"), "install status shown");
+      renderer.unmount();
+      Sevyn._reset();
+    },
+  );
+
+  await checkAsync("store: failed download shows the honest error", async () => {
+    loadStoreAs("dl-down");
+    await waitForStoreCatalog();
+    tapText("Solitaire", 13);
+    tapText("Download", 13);
+    await new Promise((r) => setTimeout(r, 100));
+    await flush();
+    await flush();
+    const texts = storeTexts();
+    assert.ok(
+      texts.some((t) => t.includes("cannot connect")),
+      "download error shown, texts=" + JSON.stringify(texts),
+    );
+    assert.ok(!texts.includes("Install Solitaire?"), "no dialog on failed download");
     renderer.unmount();
     Sevyn._reset();
   });
