@@ -117,6 +117,7 @@ import {
 } from "../../rn/renderer/drag";
 import { resolveMultiPasteTargets } from "../../rn/renderer/file-ops";
 import {
+  baseName,
   isCrossVolumeMove,
   isCutPasteNoop,
   isPasteIntoSelfOrDescendant,
@@ -761,11 +762,13 @@ export function Files(): React.ReactElement {
   });
 
   // File drag (gap unit 15, audit #18): drag a row (or a
-  // selection) onto a folder row, the ".." row, or a sidebar volume
-  // to move it there. The payload is the selection when the pressed
-  // row is in it, else the pressed row alone. The target performs
-  // the move in both paths (local and Wayland handoff) — this side
-  // only resolves the target and runs the moves.
+  // selection) onto a folder row, the ".." row, a sidebar volume,
+  // or the list's empty space — the empty space is the open folder
+  // itself — to move it there. The payload is the selection when
+  // the pressed row is in it, else the pressed row alone. The
+  // target performs the move in both paths (local and Wayland
+  // handoff) — this side only resolves the target and runs the
+  // moves.
   function payloadForPress(name: string): FileDragEntry[] | null {
     const picked = selection.selected.includes(name)
       ? selectedEntries()
@@ -781,7 +784,8 @@ export function Files(): React.ReactElement {
   // Where a drop at window position (x, y) would land. Sidebar
   // volumes first (x inside the sidebar column), then the list
   // rows — content coords, the same mapping as indicesInListRect.
-  // Only folders are targets: a file row is never a drop target.
+  // Only folders are targets: a file row is never a drop target,
+  // and the list's empty space is the open folder itself.
   function targetAt(x: number, y: number): FileDragTarget | null {
     if (x < SIDEBAR_WIDTH) {
       // Sidebar content coords (the sidebar never shifts with the
@@ -809,12 +813,20 @@ export function Files(): React.ReactElement {
     const cy = y - listTop + scrollY;
     if (view === "grid") {
       // The cell under the pointer (content coords): the ".." cell
-      // is the parent, a folder cell its directory, anything else
-      // (a file cell, the pitch gutter, past the last cell) is no
-      // target at all.
+      // is the parent, a folder cell its directory, a file cell is
+      // no target, and the pitch gutter / past the last cell is the
+      // open folder itself.
       const cx = x - SIDEBAR_WIDTH;
       const slot = filesGridSlotAt(cx, cy, gridColumns, gridSlots);
-      if (slot === null) return null;
+      if (slot === null) {
+        // Empty grid space — a gutter between cells or past the
+        // last cell — is the open folder itself. The pointer must
+        // be over the list (at or below listTop), not the toolbar
+        // or the selection header above it.
+        if (y >= listTop)
+          return { dir: path, label: baseName(path) || path, kind: "folder" };
+        return null;
+      }
       if (path !== "/" && slot === 0)
         return { dir: parentOf(path), label: parentOf(path), kind: "folder" };
       const e = shown[slot - (path !== "/" ? 1 : 0)];
@@ -830,7 +842,14 @@ export function Files(): React.ReactElement {
       const e = shown[j];
       if (e.type === "d")
         return { dir: joinPath(path, e.name), label: e.name, kind: "folder" };
+      // A file row is never a drop target.
+      return null;
     }
+    // Empty list space — the top padding or below the last row —
+    // is the open folder itself. The pointer must be over the list
+    // (at or below listTop), not the toolbar or the selection
+    // header above it.
+    if (y >= listTop) return { dir: path, label: baseName(path) || path, kind: "folder" };
     return null;
   }
 
@@ -1740,7 +1759,17 @@ export function Files(): React.ReactElement {
             onContextMenu={(ev: ContextMenuEvent) => contextMenuForEmptySpace(ev)}
             style={{
               flex: 1,
-              backgroundColor: colors.appBody,
+              // The open folder is a drop target: while a drag
+              // hovers its empty space, tint the list background
+              // so the target is visible. Rows paint their own
+              // hover fill, so the tint shows through the empty
+              // space — which is the target here.
+              backgroundColor:
+                fileDrag.hoverTarget !== null &&
+                fileDrag.hoverTarget.kind === "folder" &&
+                fileDrag.hoverTarget.dir === path
+                  ? DRAG_HOVER_FILL
+                  : colors.appBody,
               paddingLeft: LIST_PAD_X,
               paddingRight: LIST_PAD_X,
               paddingTop: LIST_PAD_TOP,
