@@ -213,6 +213,21 @@ function loadClipboard(): ClipboardEntry | null {
   return parseClipboardOutput(out);
 }
 
+// Same clipboard entry, field by field: the per-open refresh below
+// compares the freshly read file clipboard against what this
+// window remembers, so a copy in another window invalidates the
+// in-memory multi list. Null matches null — an empty clipboard
+// equals an empty clipboard.
+function sameClipboardEntry(a: ClipboardEntry | null, b: ClipboardEntry | null): boolean {
+  if (a === null || b === null) return a === b;
+  return (
+    a.kind === b.kind &&
+    a.sourcePath === b.sourcePath &&
+    a.sourceName === b.sourceName &&
+    a.sourceKind === b.sourceKind
+  );
+}
+
 function parentOf(p: string): string {
   if (p === "/") return "/";
   const i = p.lastIndexOf("/");
@@ -961,10 +976,14 @@ export function Files(): React.ReactElement {
       setStatus("Selected " + e.name);
     }
     const install = installTargetFor(e.name, effectiveSelected);
+    // Fresh clipboard for the menu: a cut/copy in another window
+    // since this one opened must show up in Paste now, not on the
+    // next launch — see refreshClipboard.
+    const freshEntries = refreshClipboard();
     openFilesMenu(
       ev.nativeEvent.x,
       ev.nativeEvent.y,
-      menuItemsForTarget(e.name, install, effectiveSelected),
+      menuItemsForTarget(e.name, install, effectiveSelected, freshEntries.length > 0),
       { install },
     );
   }
@@ -973,7 +992,7 @@ export function Files(): React.ReactElement {
   // only when the file clipboard holds an item. With an empty
   // clipboard there is nothing to offer, so no menu opens at all.
   function contextMenuForEmptySpace(ev: ContextMenuEvent): void {
-    if (pasteEntries().length === 0) return;
+    if (refreshClipboard().length === 0) return;
     openFilesMenu(ev.nativeEvent.x, ev.nativeEvent.y, [{ id: "paste", label: "Paste" }], {
       install: null,
     });
@@ -1052,6 +1071,30 @@ export function Files(): React.ReactElement {
   function pasteEntries(): ClipboardEntry[] {
     if (clipboardItems !== null) return clipboardItems;
     return clipboard !== null ? [clipboard] : [];
+  }
+
+  // Per-open clipboard refresh (2B): the file clipboard is shared
+  // across windows, but this window's state was read once at mount.
+  // Re-read it when a context menu opens, so Paste reflects a
+  // cut/copy made in another window since this one opened — the
+  // desktop does the same on every menu open (DesktopIcons
+  // snapshotRef invalidation). The in-memory multi list survives
+  // only while its last entry still matches the file clipboard;
+  // another window's copy (or a clear) replaces it with the single
+  // file-backed entry, or nothing. Returns the entries a paste
+  // would draw on right now.
+  function refreshClipboard(): ClipboardEntry[] {
+    const fresh = loadClipboard();
+    const last =
+      clipboardItems !== null && clipboardItems.length > 0
+        ? clipboardItems[clipboardItems.length - 1]
+        : clipboard;
+    if (!sameClipboardEntry(fresh, last)) {
+      setClipboard(fresh);
+      setClipboardItems(null);
+      return fresh !== null ? [fresh] : [];
+    }
+    return pasteEntries();
   }
 
   function paste(): void {
@@ -1241,6 +1284,7 @@ export function Files(): React.ReactElement {
     target: string | null,
     install: Entry | null,
     selected: string[],
+    canPaste: boolean,
   ): SevynMenuItem[] {
     if (target === null) return [{ id: "paste", label: "Paste" }];
     const countSuffix = selected.length > 1 ? " (" + selected.length + " items)" : "";
@@ -1256,7 +1300,7 @@ export function Files(): React.ReactElement {
       {
         id: "paste",
         label: "Paste",
-        disabled: !hasClipboard,
+        disabled: !canPaste,
       },
       {
         id: "delete",
