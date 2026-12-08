@@ -49,9 +49,6 @@ import {
   SYSTEM_MENU_ID,
   SYSTEM_MENU_ITEMS,
 } from "./system-menu";
-import { readAboutInfo, type AboutInfo } from "./about";
-import { AboutDialog } from "./AboutDialog";
-import { ForceQuitDialog } from "./ForceQuitDialog";
 import {
   subscribeApps,
   getAppsSnapshot,
@@ -124,10 +121,6 @@ export function Shell(): React.ReactElement {
     appId: string;
     title: string;
   } | null>(null);
-  // About popup (M5): the info read when the About item is picked
-  // (null = closed). Force Quit dialog (M5): open/closed.
-  const [about, setAbout] = React.useState<AboutInfo | null>(null);
-  const [forceQuit, setForceQuit] = React.useState(false);
   // Menu-bar registration (M5): "ok" once the system menu is
   // registered; a failed attempt retries on the next render (the
   // compositor may not be up at the first mount) and logs only
@@ -556,9 +549,13 @@ export function Shell(): React.ReactElement {
   function dispatchSystemAction(item: string): void {
     switch (item) {
       case SYSTEM_MENU_ITEMS.about:
-        // Read the system info when the item is picked — never
-        // on render (each read forks the CLI).
-        setAbout(readAboutInfo());
+        // A real toplevel window in its own host process (`sevyn
+        // dialog about`): the dialog can no longer live in the
+        // shell — the shell's Background layer surface is never
+        // raisable, so an in-shell About stayed beneath every app
+        // window (Issue 5). The verb detaches, so the exec returns
+        // at once; the dialog closes itself.
+        Sevyn.exec("sevyn dialog about");
         break;
       case SYSTEM_MENU_ITEMS.settings:
         onLaunch("settings");
@@ -567,7 +564,8 @@ export function Shell(): React.ReactElement {
         onLaunch("store");
         break;
       case SYSTEM_MENU_ITEMS.forceQuit:
-        setForceQuit(true);
+        // Same toplevel-window path as About above.
+        Sevyn.exec("sevyn dialog force-quit");
         break;
       case SYSTEM_MENU_ITEMS.restart:
         Sevyn.exec("sevyn reboot");
@@ -1033,34 +1031,10 @@ export function Shell(): React.ReactElement {
               initialMode={launcher.mode}
             />
           ) : null}
-          {/* About popup + Force Quit dialog (M5): last children,
-          so they paint over the desktop. The system menu's About
-          / Force Quit picks open them; the picks run through the
-          menu dispatch above, not through these directly. */}
-          {about ? (
-            <AboutDialog
-              mode={mode}
-              accent={accent}
-              info={about}
-              onClose={() => setAbout(null)}
-              onMoreInfo={() => {
-                setAbout(null);
-                onLaunch("settings");
-              }}
-            />
-          ) : null}
-          {forceQuit ? (
-            <ForceQuitDialog
-              mode={mode}
-              accent={accent}
-              apps={apps.filter((a) => running.has(a.id))}
-              onQuit={(appId) => {
-                Sevyn.exec("sevyn app close " + appId);
-                setForceQuit(false);
-              }}
-              onClose={() => setForceQuit(false)}
-            />
-          ) : null}
+          {/* About + Force Quit (M5) used to render here as last
+          children; they now open as real toplevel windows through
+          `sevyn dialog` (dispatch above) — the shell's Background
+          layer surface could never raise them above an app. */}
           {wifiPasswordSsid ? (
             <WifiPasswordDialog
               mode={mode}

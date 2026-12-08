@@ -41,6 +41,11 @@
  *                              client's verify path; exit 0 match,
  *                              1 mismatch, 2 no/corrupt record)
  *   sevyn lock clear-passcode  delete the passcode record (recovery)
+ *   sevyn dialog about|force-quit
+ *                              open About This SevynOS / Force Quit
+ *                              as a real toplevel window (its own
+ *                              sevyn-rn-host process, detached;
+ *                              a second pick while open is a no-op)
  *   sevyn id begin [--create]  start a Sevyn ID sign-in: PKCE + state
  *                              into the pending record, print the
  *                              authorize URL (nothing secret)
@@ -278,6 +283,11 @@ static void print_usage(FILE *f)
             "                              2 no/corrupt record)\n"
             "  sevyn lock clear-passcode delete the passcode record\n"
             "                              (recovery use)\n"
+            "  sevyn dialog about|force-quit\n"
+            "                              open About This SevynOS / Force Quit\n"
+            "                              as a real toplevel window (its own\n"
+            "                              host process, detached; a second\n"
+            "                              pick while open is a no-op)\n"
             "  sevyn id begin [--create] start a Sevyn ID sign-in\n"
             "                              (prints the authorize URL)\n"
             "  sevyn id exchange <code> <state>\n"
@@ -2721,6 +2731,125 @@ static int cmd_lock(int argc, char **argv)
         return cmd_lock_engage(v);
     }
     return usage();
+}
+
+/* ------------------------------------------------------------------ */
+/* dialog — About / Force Quit as real toplevel windows (PR 6)        */
+/*                                                                    */
+/* `sevyn dialog about` / `sevyn dialog force-quit` opens the dialog */
+/* in its own sevyn-rn-host process: a windowed xdg-toplevel (--app  */
+/* sevyn-about / sevyn-force-quit, the dialog bundle), so Genesis    */
+/* raises it above the app windows like any app window — the         */
+/* in-shell popup it replaces sat in the shell's Background layer    */
+/* surface and could never rise above a focused app (Issue 5). No    */
+/* host change was needed: a host with --app is already a windowed   */
+/* toplevel (closeable, raisable, minimizable), and the dialog       */
+/* bundle branches on Sevyn.appId. The bundle is a shell bundle,     */
+/* staged with shell.hbc; the host gets cli.exec (About reads the    */
+/* machine through the CLI; Force Quit runs `sevyn app close`).      */
+/* The host runs DETACHED, as in cmd_tokrah: a dialog outlives the   */
+/* exec bridge's 10 s synchronous window, so the CLI forks and the   */
+/* parent returns at once. Single-instance per kind, by pidfile: a   */
+/* second pick while the window is open is a no-op (the window stays */
+/* where it is) instead of a second window. The parent owns the      */
+/* pidfile — the dialog host never learns it is a dialog (it is a    */
+/* plain --app host), so it writes no pidfile of its own. A stale    */
+/* pidfile (dead pid) counts as closed, like the shell pidfile.      */
+/* ------------------------------------------------------------------ */
+
+#define DIALOG_BUNDLE "/usr/share/sevyn/shell/dialog.hbc"
+
+static int dialog_pid_file(const char *kind, char *out, size_t out_size)
+{
+    if (snprintf(out, out_size, "/run/sevyn-dialog-%s.pid", kind) >=
+        (int)out_size)
+        return -1;
+    return 0;
+}
+
+static pid_t dialog_pid(const char *kind)
+{
+    char path[64];
+    if (dialog_pid_file(kind, path, sizeof(path)) != 0)
+        return -1;
+    char *text = read_file_cap(path, 64);
+    if (!text)
+        return -1;
+    pid_t pid = (pid_t)atoi(text);
+    free(text);
+    if (pid <= 0)
+        return -1;
+    if (kill(pid, 0) != 0)
+        return -1;
+    return pid;
+}
+
+static int cmd_dialog(int argc, char **argv)
+{
+    if (argc != 3)
+        return usage();
+    const char *kind;
+    const char *app_id;
+    const char *name;
+    if (strcmp(argv[2], "about") == 0) {
+        kind = "about";
+        app_id = "sevyn-about";
+        name = "About This SevynOS";
+    } else if (strcmp(argv[2], "force-quit") == 0) {
+        kind = "force-quit";
+        app_id = "sevyn-force-quit";
+        name = "Force Quit";
+    } else {
+        return usage();
+    }
+    if (access(DIALOG_BUNDLE, R_OK) != 0) {
+        fprintf(stderr,
+                "error: dialog bundle not installed (%s)\n",
+                DIALOG_BUNDLE);
+        return 1;
+    }
+    pid_t pid = dialog_pid(kind);
+    if (pid >= 0) {
+        printf("dialog already open (pid %d)\n", (int)pid);
+        return 0;
+    }
+    pid_t child = fork();
+    if (child < 0) {
+        fprintf(stderr, "error: cannot fork for the dialog host: %s\n",
+                strerror(errno));
+        return 1;
+    }
+    if (child == 0) {
+        setsid();
+        int nullfd = open("/dev/null", O_RDONLY);
+        if (nullfd >= 0)
+            dup2(nullfd, STDIN_FILENO);
+        int consolefd = open("/dev/console", O_WRONLY);
+        if (consolefd >= 0) {
+            dup2(consolefd, STDOUT_FILENO);
+            dup2(consolefd, STDERR_FILENO);
+        }
+        execl(SHELL_BIN, SHELL_BIN,
+              "--bundle", DIALOG_BUNDLE,
+              "--width", "400", "--height", "560",
+              "--app", app_id,
+              "--name", name,
+              "--permissions", "cli.exec",
+              (char *)NULL);
+        _exit(127);
+    }
+    {
+        char path[64];
+        if (dialog_pid_file(kind, path, sizeof(path)) == 0) {
+            FILE *f = fopen(path, "w");
+            if (f) {
+                fprintf(f, "%d\n", (int)child);
+                fclose(f);
+            }
+        }
+    }
+    printf("dialog %s started (pid %d, detached)\n", kind, (int)child);
+    return 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -15455,6 +15584,8 @@ static int dispatch(int argc, char **argv)
         return cmd_volume(argc, argv);
     if (strcmp(argv[1], "lock") == 0)
         return cmd_lock(argc, argv);
+    if (strcmp(argv[1], "dialog") == 0)
+        return cmd_dialog(argc, argv);
     if (strcmp(argv[1], "id") == 0)
         return cmd_id(argc, argv);
     if (strcmp(argv[1], "onboarding") == 0)

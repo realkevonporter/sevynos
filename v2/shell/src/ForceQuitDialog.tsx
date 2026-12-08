@@ -13,7 +13,7 @@
 // follows the shell's mode (the P2 dark-mode proof).
 
 import * as React from "react";
-import { View, Text, Pressable } from "./host";
+import { View, Text, Pressable, ScrollView } from "./host";
 import { tokens } from "../../rn/renderer/tokens";
 import { typeStyle, type ThemeMode } from "./theme";
 import { DialogShell, DialogTitle, DialogMessage, DialogButtons } from "./Dialog";
@@ -29,13 +29,18 @@ export interface ForceQuitDialogProps {
   apps: ForceQuitApp[];
   onQuit(appId: string): void;
   onClose(): void;
+  /**
+   * A real toplevel window (the dialog client): no scrim — see
+   * DialogShell's `bare`.
+   */
+  bare?: boolean;
 }
 
 export function ForceQuitDialog(props: ForceQuitDialogProps): React.ReactElement {
   const { mode } = props;
   const palette = tokens.color[mode];
   return (
-    <DialogShell mode={mode}>
+    <DialogShell mode={mode} bare={props.bare}>
       <DialogTitle mode={mode}>Force Quit</DialogTitle>
       {props.apps.length === 0 ? (
         <View style={{ marginTop: 8 }}>
@@ -46,22 +51,26 @@ export function ForceQuitDialog(props: ForceQuitDialogProps): React.ReactElement
           <View style={{ marginTop: 8 }}>
             <DialogMessage mode={mode}>Choose an app to force quit.</DialogMessage>
           </View>
-          {props.apps.map((app) => (
-            <Pressable
-              key={app.id}
-              testID={"force-quit-" + app.id}
-              onPress={() => props.onQuit(app.id)}
-              style={{
-                height: 36,
-                justifyContent: "center",
-                marginTop: 4,
-              }}
-            >
-              <Text style={{ ...typeStyle("body"), color: palette.textPrimary }}>
-                {app.name}
-              </Text>
-            </Pressable>
-          ))}
+          {/* The window is a fixed height: a long running list
+              scrolls instead of pushing Cancel off the panel. */}
+          <ScrollView style={{ maxHeight: 320 }}>
+            {props.apps.map((app) => (
+              <Pressable
+                key={app.id}
+                testID={"force-quit-" + app.id}
+                onPress={() => props.onQuit(app.id)}
+                style={{
+                  height: 36,
+                  justifyContent: "center",
+                  marginTop: 4,
+                }}
+              >
+                <Text style={{ ...typeStyle("body"), color: palette.textPrimary }}>
+                  {app.name}
+                </Text>
+              </Pressable>
+            ))}
+          </ScrollView>
         </React.Fragment>
       )}
       <DialogButtons

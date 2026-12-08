@@ -18,6 +18,12 @@
 // surface 13 tiles fit at the 64px max, so no shrink-to-fit happens.
 //
 // Run: node test/shell-e2e-test.js   (from v2/shell, after npm run build)
+//
+// About / Force Quit (PR 6) run in their own dialog bundle
+// (dist/dialog.js), driven in separate vm contexts below — one per
+// kind, the way the real host runs one process per dialog window.
+// The shell checks prove the picks run `sevyn dialog`; the dialog
+// checks prove the dialogs' content and buttons.
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -339,6 +345,61 @@ const quickAskUnderlayRect = (ops) => {
       o.nodeId >= 0,
   );
   return hits[hits.length - 1];
+};
+
+// Dialog client (PR 6): About / Force Quit live in their own host
+// process as a real toplevel window, not in the shell — so the
+// dialog checks below drive the dialog bundle (dist/dialog.js) in
+// its own vm context per kind, the way the overlay checks drive
+// ai-overlay.js. One context per kind (the real host runs one
+// process per dialog open): appId sevyn-about renders About,
+// sevyn-force-quit renders Force Quit. The contexts are created
+// with the dialog window's size (400x560) and the shell's exec
+// handler (the canned GF65 About data); they mount at eval time,
+// before any check mutates the mode setting (dark at startup).
+const dialogBundleSrc = fs.readFileSync(
+  path.join(__dirname, "..", "dist", "dialog.js"),
+  "utf8",
+);
+const makeDialogContext = (appId) => {
+  const sandbox = {
+    module: { exports: {} },
+    console,
+    queueMicrotask: global.queueMicrotask,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(overlayMockSrc, sandbox, { filename: "mock-sevyn.js" });
+  const dialogSevyn = sandbox.module.exports;
+  // The dialog bundle reads the global Sevyn (its own mock).
+  sandbox.Sevyn = dialogSevyn;
+  dialogSevyn.appId = appId;
+  dialogSevyn.width = 400;
+  dialogSevyn.height = 560;
+  dialogSevyn._execHandler = Sevyn._execHandler;
+  return { sevyn: dialogSevyn, sandbox };
+};
+const aboutDialog = makeDialogContext("sevyn-about");
+const forceQuitDialog = makeDialogContext("sevyn-force-quit");
+const aboutSevyn = aboutDialog.sevyn;
+const forceQuitSevyn = forceQuitDialog.sevyn;
+const lastDialogPresent = (dialogSevyn) =>
+  dialogSevyn._presents[dialogSevyn._presents.length - 1];
+const dialogTexts = (ops) => ops.filter((o) => o.type === "text").map((o) => o.text);
+// Dialog pointer driver (the button press; dialogs have no
+// release-time actions, so press alone is the tap).
+const tapDialog = (dialogSevyn, rect) => {
+  dialogSevyn._handlers.pointer({
+    type: "button",
+    x: rect.x + 2,
+    y: rect.y + 2,
+    button: 1,
+    pressed: true,
+    nodeId: rect.nodeId,
+  });
 };
 
 const bundle = fs.readFileSync(path.join(__dirname, "..", "dist", "shell.js"), "utf8");
@@ -838,6 +899,14 @@ vm.runInThisContext(bundle, { filename: "shell.js" });
 // the real host). AiOverlay mounts closed and renders null until
 // the shell's AI button sets ai.overlay=open (mirrored below).
 vm.runInContext(overlayBundleSrc, overlaySandbox, { filename: "ai-overlay.js" });
+// Load the dialog bundles in their own contexts (one process per
+// dialog on the real host). Both mount with content at eval: About
+// reads the machine's data, Force Quit lists the running apps
+// (none yet — the checks below launch one first).
+vm.runInContext(dialogBundleSrc, aboutDialog.sandbox, { filename: "dialog.js" });
+vm.runInContext(dialogBundleSrc, forceQuitDialog.sandbox, {
+  filename: "dialog.js",
+});
 
 check("shell mounts and presents the full frame", () => {
   assert.ok(Sevyn._presents.length >= 1, "at least one present");
@@ -2219,12 +2288,32 @@ check("status push re-renders the tray", () => {
     assert.ok(!allTexts().includes("Odd Title"), "title clears too");
   });
 
-  await checkAsync("system menu: About pick shows the machine's data", async () => {
+  // About + Force Quit (PR 6) no longer render in the shell: the
+  // picks spawn them as real toplevel windows through `sevyn
+  // dialog`, and the dialogs themselves run in their own contexts
+  // (aboutSevyn / forceQuitSevyn) below. The shell proves the pick
+  // runs the verb and renders nothing; the dialog contexts prove
+  // the dialogs' content and buttons.
+  await checkAsync("system menu: About pick opens the dialog window", async () => {
+    const execsBefore = Sevyn._logs.filter((l) =>
+      l.startsWith("EXEC sevyn dialog "),
+    ).length;
     Sevyn._handlers.menuPick({ menu: "system", item: "about" });
     await tick();
-    const texts = lastPresent()
-      .ops.filter((o) => o.type === "text")
-      .map((o) => o.text);
+    assert.deepEqual(
+      Sevyn._logs.filter((l) => l.startsWith("EXEC sevyn dialog ")).slice(execsBefore),
+      ["EXEC sevyn dialog about"],
+      "About pick runs the dialog verb",
+    );
+    assert.ok(
+      !lastPresent().ops.some((o) => o.type === "text" && o.text === "GF65 Thin 10UE"),
+      "no About panel in the shell any more",
+    );
+  });
+
+  await checkAsync("dialog window: About shows the machine's data", async () => {
+    await tick();
+    const texts = dialogTexts(lastDialogPresent(aboutSevyn).ops);
     for (const expected of [
       "GF65 Thin 10UE",
       "REV:1.0",
@@ -2240,35 +2329,40 @@ check("status push re-renders the tray", () => {
     }
     assert.ok(texts.includes("More Info…"), "More Info button present");
     assert.ok(texts.includes("Done"), "Done button present");
-    // P2 dark-mode proof: the dialog panel follows the shell's
-    // mode — dark surface while the mode is dark.
+    // P2 dark-mode proof: the dialog panel follows the mode — dark
+    // surface while the mode is dark.
     assert.ok(
-      lastPresent().ops.some(
+      lastDialogPresent(aboutSevyn).ops.some(
         (o) => o.type === "rect" && o.w === 360 && o.color === "#1F2937",
       ),
       "About panel uses the dark surface in dark mode",
     );
-    tap(pressableAtText(lastPresent().ops, "Done"));
-    assert.ok(
-      !lastPresent().ops.some((o) => o.type === "text" && o.text === "GF65 Thin 10UE"),
-      "About closes on Done",
+  });
+
+  await checkAsync("dialog window: About Done closes the window", async () => {
+    const closesBefore = aboutSevyn._logs.filter((l) => l === "CLOSEAPP").length;
+    tapDialog(aboutSevyn, pressableAtText(lastDialogPresent(aboutSevyn).ops, "Done"));
+    await tick();
+    assert.equal(
+      aboutSevyn._logs.filter((l) => l === "CLOSEAPP").length,
+      closesBefore + 1,
+      "Done closes the dialog window",
     );
   });
 
-  await checkAsync("system menu: More Info opens Settings", async () => {
-    Sevyn._handlers.menuPick({ menu: "system", item: "about" });
-    await tick();
-    tap(pressableAtText(lastPresent().ops, "More Info…"));
+  await checkAsync("dialog window: About More Info opens Settings", async () => {
+    tapDialog(
+      aboutSevyn,
+      pressableAtText(lastDialogPresent(aboutSevyn).ops, "More Info…"),
+    );
     assert.ok(
-      Sevyn._logs.some((l) => l === "LAUNCH settings"),
+      aboutSevyn._logs.some((l) => l === "LAUNCH settings"),
       "Settings launched",
     );
     assert.ok(
-      !lastPresent().ops.some((o) => o.type === "text" && o.text === "GF65 Thin 10UE"),
-      "About closed by More Info",
+      aboutSevyn._logs.some((l) => l === "CLOSEAPP"),
+      "About window closes after More Info",
     );
-    Sevyn._handlers.appEvent("EVENT LAUNCHED settings");
-    Sevyn._handlers.appEvent("EVENT STOPPED settings signal 15");
   });
 
   await checkAsync("system menu: Settings and App Store picks launch", () => {
@@ -2301,54 +2395,73 @@ check("status push re-renders the tray", () => {
     );
   });
 
+  await checkAsync("system menu: Force Quit pick opens the dialog window", async () => {
+    const execsBefore = Sevyn._logs.filter((l) =>
+      l.startsWith("EXEC sevyn dialog "),
+    ).length;
+    Sevyn._handlers.menuPick({ menu: "system", item: "force-quit" });
+    await tick();
+    assert.deepEqual(
+      Sevyn._logs.filter((l) => l.startsWith("EXEC sevyn dialog ")).slice(execsBefore),
+      ["EXEC sevyn dialog force-quit"],
+      "Force Quit pick runs the dialog verb",
+    );
+    assert.ok(
+      !lastPresent().ops.some((o) => o.type === "text" && o.text === "Force Quit"),
+      "no Force Quit panel in the shell any more",
+    );
+  });
+
   await checkAsync(
-    "system menu: Force Quit lists running apps and quits one",
+    "dialog window: Force Quit lists running apps and quits one",
     async () => {
-      Sevyn._handlers.appEvent("EVENT LAUNCHED calculator");
-      Sevyn._handlers.menuPick({ menu: "system", item: "force-quit" });
+      forceQuitSevyn._handlers.appEvent("EVENT LAUNCHED calculator");
       await tick();
-      const texts = lastPresent()
-        .ops.filter((o) => o.type === "text")
-        .map((o) => o.text);
+      const texts = dialogTexts(lastDialogPresent(forceQuitSevyn).ops);
       assert.ok(texts.includes("Force Quit"), "dialog title");
       assert.ok(texts.includes("Calculator"), "running app listed");
-      tap(pressableAtText(lastPresent().ops, "Calculator"));
+      tapDialog(
+        forceQuitSevyn,
+        pressableAtText(lastDialogPresent(forceQuitSevyn).ops, "Calculator"),
+      );
       assert.ok(
-        Sevyn._logs.some((l) => l === "EXEC sevyn app close calculator"),
+        forceQuitSevyn._logs.some((l) => l === "EXEC sevyn app close calculator"),
         "force quit runs sevyn app close",
       );
       assert.ok(
-        !lastPresent().ops.some((o) => o.type === "text" && o.text === "Force Quit"),
-        "dialog closes after quit",
+        forceQuitSevyn._logs.some((l) => l === "CLOSEAPP"),
+        "dialog window closes after quit",
       );
-      Sevyn._handlers.appEvent("EVENT STOPPED calculator signal 15");
+      forceQuitSevyn._handlers.appEvent("EVENT STOPPED calculator signal 15");
     },
   );
 
   await checkAsync(
-    "system menu: Force Quit Cancel dismisses without quitting",
+    "dialog window: Force Quit Cancel dismisses without quitting",
     async () => {
-      Sevyn._handlers.appEvent("EVENT LAUNCHED calculator");
-      Sevyn._handlers.menuPick({ menu: "system", item: "force-quit" });
+      forceQuitSevyn._handlers.appEvent("EVENT LAUNCHED calculator");
       await tick();
-      // Closing the dialog re-renders (and the shell re-reads its
-      // settings on render), so the assertion is on the app-close
-      // verb specifically — not on the total exec count. The logs
-      // accumulate across checks, so snapshot the count first.
-      const closesBefore = Sevyn._logs.filter((l) =>
+      // The dialog re-renders on the app event, so the assertion is
+      // on the app-close verb specifically — not on the total exec
+      // count. The logs accumulate across checks, so snapshot the
+      // count first.
+      const closesBefore = forceQuitSevyn._logs.filter((l) =>
         l.startsWith("EXEC sevyn app close "),
       ).length;
-      tap(pressableAtText(lastPresent().ops, "Cancel"));
+      tapDialog(
+        forceQuitSevyn,
+        pressableAtText(lastDialogPresent(forceQuitSevyn).ops, "Cancel"),
+      );
       assert.equal(
-        Sevyn._logs.filter((l) => l.startsWith("EXEC sevyn app close ")).length,
+        forceQuitSevyn._logs.filter((l) => l.startsWith("EXEC sevyn app close ")).length,
         closesBefore,
         "no app close on Cancel",
       );
       assert.ok(
-        !lastPresent().ops.some((o) => o.type === "text" && o.text === "Force Quit"),
-        "dialog closes on Cancel",
+        forceQuitSevyn._logs.some((l) => l === "CLOSEAPP"),
+        "dialog window closes on Cancel",
       );
-      Sevyn._handlers.appEvent("EVENT STOPPED calculator signal 15");
+      forceQuitSevyn._handlers.appEvent("EVENT STOPPED calculator signal 15");
     },
   );
 
