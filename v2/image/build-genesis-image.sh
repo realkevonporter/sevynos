@@ -775,8 +775,9 @@ fi
 # --- Tokrah (W6: Fabric-mode bundle, re-staged into pristine) -------------
 # Tokrah runs as a registry .sevyn app through Fabric. Bundled from
 # TOKRAH_SRC (the Tokrah repo root — the CI workflow clones the private
-# repo with TOKRAH_READ_TOKEN; without it the build fails loudly with
-# instructions). Metro bundles in Fabric mode (SEVYN_RENDERER=fabric),
+# repo with TOKRAH_READ_TOKEN; without it the bundle is SKIPPED with a
+# warning and Tokrah is left out of the image — install it from the
+# Store instead). Metro bundles in Fabric mode (SEVYN_RENDERER=fabric),
 # hermesc compiles to bytecode, make-tokrah-bundle.py packages
 # tokrah.sevyn into pristine, and the raw hbc is staged at
 # /usr/share/sevyn/tokrah/tokrah.hbc (what `sevyn tokrah run` falls
@@ -784,24 +785,27 @@ fi
 # the nightly serves the real prod API; the app's own default is https://prod.tokrah.app, read from
 # EXPO_PUBLIC_API_URL at bundle time).
 TOKRAH_SRC="${TOKRAH_SRC:-}"
-[ -n "$TOKRAH_SRC" ] || { echo "error: TOKRAH_SRC is not set — the Tokrah bundle needs a checkout of the private realkevonporter/tokrah repo (CI: the workflow clones it with TOKRAH_READ_TOKEN); set TOKRAH_SRC to the repo root" >&2; exit 1; }
-[ -d "$TOKRAH_SRC/tokrah" ] || { echo "error: TOKRAH_SRC does not look like the Tokrah repo root (no tokrah/ under it): $TOKRAH_SRC" >&2; exit 1; }
-TOKRAH_APP="$TOKRAH_SRC/tokrah"
-TOKRAH_API_URL="${TOKRAH_API_URL:-https://prod.tokrah.app}"
-# Tokrah's node_modules (Metro + the app's deps). Tokrah uses yarn, so
-# there is no package-lock.json — npm install --legacy-peer-deps is
-# the same install the OTA ship uses.
-if [ ! -d "$TOKRAH_APP/node_modules" ]; then
-  (cd "$TOKRAH_APP" && npm install --legacy-peer-deps --no-audit --no-fund)
+if [ -z "$TOKRAH_SRC" ]; then
+  echo "warning: TOKRAH_SRC is not set — skipping the Tokrah bundle (tokrah.sevyn will not be in pristine; install Tokrah from the Store instead)" >&2
+else
+  [ -d "$TOKRAH_SRC/tokrah" ] || { echo "error: TOKRAH_SRC does not look like the Tokrah repo root (no tokrah/ under it): $TOKRAH_SRC" >&2; exit 1; }
+  TOKRAH_APP="$TOKRAH_SRC/tokrah"
+  TOKRAH_API_URL="${TOKRAH_API_URL:-https://prod.tokrah.app}"
+  # Tokrah's node_modules (Metro + the app's deps). Tokrah uses yarn, so
+  # there is no package-lock.json — npm install --legacy-peer-deps is
+  # the same install the OTA ship uses.
+  if [ ! -d "$TOKRAH_APP/node_modules" ]; then
+    (cd "$TOKRAH_APP" && npm install --legacy-peer-deps --no-audit --no-fund)
+  fi
+  mkdir -p "$BUILD_TMP/tokrah"
+  TOKRAH_VERSION="$(node -p "require('$TOKRAH_APP/package.json').version")"
+  EXPO_PUBLIC_API_URL="$TOKRAH_API_URL" TOKRAH_SRC="$TOKRAH_SRC" node "$ROOT/tokrah/build-tokrah.mjs" --renderer fabric "$ROOT/tokrah/entry-tokrah.js" "$BUILD_TMP/tokrah/app.js"
+  [ -f "$BUILD_TMP/tokrah/app.js" ] || { echo "error: tokrah bundle not built" >&2; exit 1; }
+  "$PREFIX/bin/hermesc" -emit-binary -out "$BUILD_TMP/tokrah/app.hbc" "$BUILD_TMP/tokrah/app.js"
+  [ -f "$BUILD_TMP/tokrah/app.hbc" ] || { echo "error: tokrah hbc not compiled" >&2; exit 1; }
+  python3 "$ROOT/tokrah/make-tokrah-bundle.py" --hbc "$BUILD_TMP/tokrah/app.hbc" --version "$TOKRAH_VERSION" --renderer fabric --out "$BUILD_TMP/pristine" --staged-hbc "$BUILD_TMP/tokrah-staged/tokrah.hbc"
+  [ -f "$BUILD_TMP/pristine/tokrah.sevyn" ] || { echo "error: tokrah.sevyn not packaged" >&2; exit 1; }
 fi
-mkdir -p "$BUILD_TMP/tokrah"
-TOKRAH_VERSION="$(node -p "require('$TOKRAH_APP/package.json').version")"
-EXPO_PUBLIC_API_URL="$TOKRAH_API_URL" TOKRAH_SRC="$TOKRAH_SRC" node "$ROOT/tokrah/build-tokrah.mjs" --renderer fabric "$ROOT/tokrah/entry-tokrah.js" "$BUILD_TMP/tokrah/app.js"
-[ -f "$BUILD_TMP/tokrah/app.js" ] || { echo "error: tokrah bundle not built" >&2; exit 1; }
-"$PREFIX/bin/hermesc" -emit-binary -out "$BUILD_TMP/tokrah/app.hbc" "$BUILD_TMP/tokrah/app.js"
-[ -f "$BUILD_TMP/tokrah/app.hbc" ] || { echo "error: tokrah hbc not compiled" >&2; exit 1; }
-python3 "$ROOT/tokrah/make-tokrah-bundle.py" --hbc "$BUILD_TMP/tokrah/app.hbc" --version "$TOKRAH_VERSION" --renderer fabric --out "$BUILD_TMP/pristine" --staged-hbc "$BUILD_TMP/tokrah-staged/tokrah.hbc"
-[ -f "$BUILD_TMP/pristine/tokrah.sevyn" ] || { echo "error: tokrah.sevyn not packaged" >&2; exit 1; }
 
 # --- App build toolchain (on-device app authoring) -------------------------
 # `sevyn app build` runs on the device, so the image stages the
@@ -1294,7 +1298,12 @@ else
   ln -s ../code-server/lib/node "$STAGE/usr/share/sevyn/comms/node"
 fi
 cp "$BUILD_TMP/pristine/"*.sevyn "$STAGE/usr/share/sevyn/pristine/"
-cp "$BUILD_TMP/tokrah-staged/tokrah.hbc" "$STAGE/usr/share/sevyn/tokrah/tokrah.hbc"
+# The staged Tokrah hbc exists only when the Tokrah bundle ran
+# (TOKRAH_SRC set); without it the dir stays empty and Tokrah
+# comes from the Store instead.
+if [ -f "$BUILD_TMP/tokrah-staged/tokrah.hbc" ]; then
+  cp "$BUILD_TMP/tokrah-staged/tokrah.hbc" "$STAGE/usr/share/sevyn/tokrah/tokrah.hbc"
+fi
 # Test bundles are NOT staged into the genesis image: genesis-check
 # never references /usr/share/sevyn/test-bundles, and the m3/m9
 # checks boot their own images, whose scripts build + stage their
