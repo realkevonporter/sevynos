@@ -40,8 +40,10 @@
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <csignal>
 #include <cstring>
+#include <execinfo.h>
 #include <fcntl.h>
 #include <fstream>
 #include <functional>
@@ -3238,6 +3240,21 @@ void RnHost::dispatchKey(uint32_t key, bool pressed,
     }
     return;
   }
+  // W6 (Fabric TextInput): a fabric-marked bundle has no reconciler
+  // key handler — its input goes to Fabric instead (the focused
+  // TextInput consumes the key; with no field focused it is a
+  // no-op). Mirrors the dispatchPointer fabric branch above. A
+  // Fabric dispatch failure is logged, never fatal.
+  if (fabric_) {
+    try {
+      fabric_->dispatchKey(
+          key, pressed, modifiers.shift(), modifiers.ctrl(), modifiers.alt(),
+          modifiers.meta() || modifiers.super());
+    } catch (const std::exception& e) {
+      logLine("HOST Fabric key dispatch failed: %s", e.what());
+    }
+    return;
+  }
   if (!hasKeyHandler_ || !runtime_)
     return;
   jsi::Runtime& rt = *runtime_;
@@ -4251,6 +4268,56 @@ int RnHost::run() {
 
 } // namespace
 
+// Crash diagnostics (W6 TextInput segfault): a native crash in the host
+// leaves only "Segmentation fault (core dumped)" in the CI log and the
+// core is discarded, so the faulting site is unknowable from the log.
+// Print the signal, the faulting address and a backtrace to stderr,
+// then re-raise so the process still dies on the same signal (CI sees
+// the same failure mode). Best-effort on a dying process: backtrace +
+// backtrace_symbols_fd write straight to the fd. The host links with
+// -rdynamic (build-host.sh) so the frames resolve to function names.
+namespace {
+void crashHandler(int sig, siginfo_t* info, void*) {
+  const char* name = "???";
+  if (sig == SIGSEGV)
+    name = "SIGSEGV";
+  else if (sig == SIGABRT)
+    name = "SIGABRT";
+  else if (sig == SIGBUS)
+    name = "SIGBUS";
+  else if (sig == SIGFPE)
+    name = "SIGFPE";
+  else if (sig == SIGILL)
+    name = "SIGILL";
+  char header[128];
+  int len = snprintf(header, sizeof(header), "HOST CRASH %s fault-addr=%p\n",
+                     name, info ? info->si_addr : nullptr);
+  if (len > 0) {
+    // Best-effort: the process is dying; a short/failed write is fine.
+    if (write(STDERR_FILENO, header, (size_t)len) < 0) {
+    }
+  }
+  void* frames[64];
+  int count = backtrace(frames, 64);
+  backtrace_symbols_fd(frames, count, STDERR_FILENO);
+  // Die on the same signal (same exit status CI already sees).
+  signal(sig, SIG_DFL);
+  raise(sig);
+}
+
+void installCrashHandlers() {
+  struct sigaction sa {};
+  sa.sa_sigaction = crashHandler;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = SA_SIGINFO | SA_RESETHAND;
+  sigaction(SIGSEGV, &sa, nullptr);
+  sigaction(SIGABRT, &sa, nullptr);
+  sigaction(SIGBUS, &sa, nullptr);
+  sigaction(SIGFPE, &sa, nullptr);
+  sigaction(SIGILL, &sa, nullptr);
+}
+} // namespace
+
 int main(int argc, char** argv) {
   // A peer closing a socket must never kill the shell (or an app):
   // socket writes then fail with EPIPE and the client's retry /
@@ -4259,6 +4326,9 @@ int main(int argc, char** argv) {
   // during first contact could kill the shell silently (SIGPIPE
   // leaves no kernel log). See v2-m3 CI run 42360955143.
   signal(SIGPIPE, SIG_IGN);
+  // Crash diagnostics (see crashHandler above): install before any
+  // host work so a native fault prints its address + backtrace.
+  installCrashHandlers();
   // M9: logLine writes every line to stderr as well as /dev/console.
   // For the shell host stderr is a regular file (never blocks), but
   // for a detached headless host stderr is /dev/console — a tty

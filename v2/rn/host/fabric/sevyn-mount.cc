@@ -4,17 +4,20 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 
 #include <react/renderer/attributedstring/AttributedStringBox.h>
 #include <react/renderer/components/image/ImageProps.h>
 #include <react/renderer/components/image/ImageState.h>
 #include <react/renderer/components/text/ParagraphState.h>
+#include <react/renderer/components/textinput/TextInputState.h>
 #include <react/renderer/components/view/BaseViewProps.h>
 #include <react/renderer/components/view/primitives.h>
 #include <react/renderer/core/ConcreteState.h>
 
 #include "common.h"
 #include "sevyn-image-manager.h"
+#include "sevyn-text-input.h"
 
 namespace sevyn::fabric {
 
@@ -60,8 +63,11 @@ bool nameIs(facebook::react::ComponentName name, const char* expected) {
 
 } // namespace
 
-SevynMount::SevynMount(std::shared_ptr<SevynTextLayoutManager> textLayoutManager)
-    : textLayoutManager_(std::move(textLayoutManager)) {}
+SevynMount::SevynMount(
+    std::shared_ptr<SevynTextLayoutManager> textLayoutManager,
+    std::shared_ptr<SevynTextInputSessions> textInputSessions)
+    : textLayoutManager_(std::move(textLayoutManager)),
+      textInputSessions_(std::move(textInputSessions)) {}
 
 void SevynMount::apply(const facebook::react::ShadowViewMutation::List& mutations) {
   using Type = facebook::react::ShadowViewMutation::Type;
@@ -72,9 +78,24 @@ void SevynMount::apply(const facebook::react::ShadowViewMutation::List& mutation
         views_[view.tag] = MountedView{view, {}};
         if (nameIs(view.componentName, "Root"))
           rootTag_ = view.tag;
+        // W6: a TextInput Create also syncs its editing session from
+        // the new props (controlled inputs: a JS value that arrived
+        // before the field was ever focused).
+        if (isTextInputComponentName(view.componentName) &&
+            textInputSessions_ != nullptr) {
+          auto* props = dynamic_cast<const facebook::react::BaseTextInputProps*>(
+              view.props.get());
+          if (props != nullptr)
+            textInputSessions_->syncFromProps(
+                view.tag, props->text, props->mostRecentEventCount);
+        }
         break;
       }
       case Type::Delete: {
+        // W6: drop the field's editing session (and clear focus when
+        // the dropped field was focused). No-op for other components.
+        if (textInputSessions_ != nullptr)
+          textInputSessions_->eraseSession(mutation.oldChildShadowView.tag);
         views_.erase(mutation.oldChildShadowView.tag);
         break;
       }
@@ -98,11 +119,24 @@ void SevynMount::apply(const facebook::react::ShadowViewMutation::List& mutation
         break;
       }
       case Type::Update: {
-        auto it = views_.find(mutation.newChildShadowView.tag);
+        const auto& view = mutation.newChildShadowView;
+        auto it = views_.find(view.tag);
         if (it != views_.end())
-          it->second.view = mutation.newChildShadowView;
+          it->second.view = view;
         else
-          views_[mutation.newChildShadowView.tag] = MountedView{mutation.newChildShadowView, {}};
+          views_[view.tag] = MountedView{view, {}};
+        // W6: a TextInput Update syncs its editing session from the
+        // new props (controlled inputs: a JS clear / reset / set
+        // lands; a stale props update never clobbers newer native
+        // text — the guard lives in syncFromProps).
+        if (isTextInputComponentName(view.componentName) &&
+            textInputSessions_ != nullptr) {
+          auto* props = dynamic_cast<const facebook::react::BaseTextInputProps*>(
+              view.props.get());
+          if (props != nullptr)
+            textInputSessions_->syncFromProps(
+                view.tag, props->text, props->mostRecentEventCount);
+        }
         break;
       }
     }
@@ -145,6 +179,179 @@ std::vector<sevyn::DrawOp> SevynMount::buildOps(uint32_t& bg) const {
   for (auto child : root->second.children)
     emitNode(child, ops, 0, 0);
   return ops;
+}
+
+float SevynMount::measureTextWidth(const std::string& text, float fontSize, bool bold) const {
+  if (textLayoutManager_ == nullptr || text.empty())
+    return 0;
+  return textLayoutManager_->measureTextWidth(text, fontSize, bold);
+}
+
+void SevynMount::emitTextInput(
+    const facebook::react::ShadowView& view,
+    float absX,
+    float absY,
+    std::vector<sevyn::DrawOp>& ops) const {
+  auto* textProps =
+      dynamic_cast<const facebook::react::BaseTextInputProps*>(view.props.get());
+  if (textProps == nullptr)
+    return;
+  const auto& frame = view.layoutMetrics.frame;
+  if (frame.size.width <= 0 || frame.size.height <= 0)
+    return;
+
+  // Text + font: the shadow state's attributed string (built from
+  // props.text at layout) is the JS-side text; fall back to the props
+  // when the node was never laid out (no state yet).
+  std::string stateText;
+  float fontSize = kDefaultFontSize;
+  bool bold = false;
+  uint32_t color = 0x000000ff;
+  auto* concreteState = dynamic_cast<
+      const facebook::react::ConcreteState<facebook::react::TextInputState>*>(
+      view.state.get());
+  if (concreteState != nullptr &&
+      concreteState->getData().attributedStringBox.getMode() ==
+          facebook::react::AttributedStringBox::Mode::Value) {
+    for (const auto& fragment :
+         concreteState->getData().attributedStringBox.getValue().getFragments()) {
+      stateText += fragment.string;
+      fontSize = std::max(fontSize, fontSizeOf(fragment.textAttributes));
+      bold = bold || isBold(fragment.textAttributes);
+      if (fragment.textAttributes.foregroundColor) {
+        color = colorToRgba(*fragment.textAttributes.foregroundColor);
+        break;
+      }
+    }
+  }
+  if (stateText.empty())
+    stateText = textProps->text;
+
+  // The session is the source of truth once the field has been
+  // focused/edited (an uncontrolled input's props never change, so
+  // its state text is forever the defaultValue).
+  const TextInputSession* session = nullptr;
+  if (textInputSessions_ != nullptr)
+    session = textInputSessions_->sessionFor(view.tag);
+  std::string realText = session != nullptr ? session->text : stateText;
+
+  // Secure entry: bullets, one per code point (the caret math below
+  // runs in code-point space, so bullet indices transfer directly).
+  auto* sevynProps = dynamic_cast<const SevynTextInputProps*>(view.props.get());
+  bool secure = sevynProps != nullptr && sevynProps->secureTextEntry;
+  bool caretHidden = sevynProps != nullptr && sevynProps->caretHidden;
+  std::string shownText = realText;
+  if (secure) {
+    shownText.clear();
+    for (size_t i = 0, n = utf8CodePointCount(realText); i < n; ++i)
+      shownText += "\xE2\x80\xA2"; // U+2022 BULLET
+  }
+
+  // Placeholder (no caret, no selection) when the field is empty.
+  bool showingPlaceholder = false;
+  if (shownText.empty() && !textProps->placeholder.empty()) {
+    shownText = textProps->placeholder;
+    color = textProps->placeholderTextColor
+        ? colorToRgba(*textProps->placeholderTextColor)
+        : 0x8e8e93ff; // iOS system gray
+    showingPlaceholder = true;
+  }
+
+  // Geometry: single-line text is vertically centred in the content
+  // frame (border + padding excluded).
+  const auto contentFrame = view.layoutMetrics.getContentFrame();
+  float lineHeight = fontSize * 1.25f;
+  float textX = absX + (float)contentFrame.origin.x;
+  float textY = absY + (float)contentFrame.origin.y +
+      ((float)contentFrame.size.height - lineHeight) / 2;
+  float contentW = (float)contentFrame.size.width;
+
+  // Caret / selection in code-point space of the shown text. The
+  // session stores byte offsets; the shown text is the same code
+  // points (bullets for secure), so the indices transfer.
+  bool focused = session != nullptr && textInputSessions_ != nullptr &&
+      textInputSessions_->isFocused(view.tag) && !showingPlaceholder;
+  size_t cursorCp = 0;
+  size_t anchorCp = 0;
+  if (focused) {
+    cursorCp = utf8CodePointIndexForByteOffset(realText, session->cursor);
+    anchorCp = utf8CodePointIndexForByteOffset(realText, session->anchor);
+  }
+  auto prefixWidth = [&](size_t cpCount) {
+    if (cpCount == 0)
+      return 0.0f;
+    return measureTextWidth(
+        shownText.substr(0, utf8ByteOffsetForCodePoint(shownText, cpCount)),
+        fontSize, bold);
+  };
+  float cursorPrefixW = focused ? prefixWidth(cursorCp) : 0;
+  // Horizontal scroll: the caret stays visible; the text shifts left
+  // just far enough (recomputed per present — no stored scroll state).
+  float scrollOffset = 0;
+  if (focused && cursorPrefixW > contentW)
+    scrollOffset = cursorPrefixW - contentW;
+
+  // Clip the field's own content to its frame (a long line must not
+  // paint outside the field). The painter implements PushClip/PopClip.
+  sevyn::DrawOp clip;
+  clip.kind = sevyn::DrawOp::Kind::PushClip;
+  clip.x = absX;
+  clip.y = absY;
+  clip.w = (float)frame.size.width;
+  clip.h = (float)frame.size.height;
+  ops.push_back(clip);
+
+  // Selection highlight (behind the text).
+  if (focused && anchorCp != cursorCp) {
+    size_t lo = std::min(anchorCp, cursorCp);
+    size_t hi = std::max(anchorCp, cursorCp);
+    sevyn::DrawOp op;
+    op.kind = sevyn::DrawOp::Kind::Rect;
+    op.x = textX - scrollOffset + prefixWidth(lo);
+    op.y = textY;
+    op.w = prefixWidth(hi) - prefixWidth(lo);
+    op.h = lineHeight;
+    op.color = textProps->selectionColor
+        ? colorToRgba(*textProps->selectionColor)
+        : 0x007aff55; // iOS selection blue, translucent (the painter blends it)
+    op.nodeId = -1;
+    ops.push_back(op);
+  }
+
+  // The text itself.
+  if (!shownText.empty()) {
+    sevyn::DrawOp op;
+    op.kind = sevyn::DrawOp::Kind::Text;
+    op.x = textX - scrollOffset;
+    op.y = textY;
+    op.w = measureTextWidth(shownText, fontSize, bold);
+    op.h = lineHeight;
+    op.text = shownText;
+    op.fontSize = fontSize;
+    op.fontBold = bold;
+    op.color = color;
+    op.align = 0;
+    op.nodeId = -1;
+    ops.push_back(op);
+  }
+
+  // Caret (2px, full line height).
+  if (focused && !caretHidden) {
+    sevyn::DrawOp op;
+    op.kind = sevyn::DrawOp::Kind::Rect;
+    op.x = textX - scrollOffset + cursorPrefixW - 1;
+    op.y = textY;
+    op.w = 2;
+    op.h = lineHeight;
+    op.color = textProps->cursorColor ? colorToRgba(*textProps->cursorColor)
+                                      : 0x007affff; // iOS caret blue
+    op.nodeId = -1;
+    ops.push_back(op);
+  }
+
+  sevyn::DrawOp pop;
+  pop.kind = sevyn::DrawOp::Kind::PopClip;
+  ops.push_back(pop);
 }
 
 void SevynMount::emitNode(
@@ -349,6 +556,13 @@ void SevynMount::emitNode(
         }
       }
     }
+
+    // W6: a TextInput is a text field — background rect above (from
+    // BaseViewProps, as for a View), text + caret + selection here.
+    // A TextInput is a leaf Yoga node, so the recursion below is a
+    // no-op for it.
+    if (isTextInputComponentName(view.componentName))
+      emitTextInput(view, absX, absY, ops);
   }
 
   for (auto child : it->second.children)

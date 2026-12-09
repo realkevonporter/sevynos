@@ -121,8 +121,26 @@ class FabricRuntime {
   __attribute__((weak)) void dispatchPointer(
       const std::string& type, double x, double y, uint32_t button, bool pressed);
 
- private:
+  // Feed one raw Genesis keyboard event to Fabric (W6 TextInput).
+  // `key` is the Linux evdev keycode (linux/input-event-codes.h);
+  // `pressed` is key-down (key-up carries no text and is ignored);
+  // the booleans are the modifier state at the event. Only the
+  // focused TextInput consumes the key (typing, Backspace/Delete,
+  // arrows/Home/End, Enter to submit); with no field focused the
+  // call is a no-op. Ctrl/Alt/Meta suppress typing (shortcuts are
+  // a gap — see sevyn-text-input.h). Runs on the JS thread; throws
+  // nothing the host does not catch.
+  __attribute__((weak)) void dispatchKey(
+      uint32_t key, bool pressed, bool shift, bool ctrl, bool alt, bool meta);
+
+  // W6 TextInput: the anonymous-namespace helpers in sevyn-fabric.cc
+  // take Impl& (focus/blur/key/command). The forward declaration must
+  // be public for them to name the type. The pimpl is preserved:
+  // impl_ stays private, and Impl is only ever defined in the .cc, so
+  // no Fabric type leaks through this header.
   struct Impl;
+
+ private:
   std::unique_ptr<Impl> impl_;
 };
 

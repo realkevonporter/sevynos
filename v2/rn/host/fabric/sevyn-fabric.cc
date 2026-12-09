@@ -31,6 +31,7 @@
 
 #include <unordered_map>
 
+#include <folly/dynamic.h>
 #include <jsi/jsi.h>
 #include <react/renderer/componentregistry/ComponentDescriptorProvider.h>
 #include <react/renderer/componentregistry/ComponentDescriptorProviderRegistry.h>
@@ -67,6 +68,7 @@
 #include "sevyn-frame-clock.h"
 #include "sevyn-image-manager.h"
 #include "sevyn-scheduler-delegate.h"
+#include "sevyn-text-input.h"
 #include "sevyn-text-layout-manager.h"
 
 namespace sevyn::fabric {
@@ -74,16 +76,31 @@ namespace sevyn::fabric {
 namespace {
 
 // The component registry factory: Meta's ConcreteComponentDescriptors,
-// as-is (DESIGN.md §1.4). TextInput is DELIBERATELY absent: RN 0.88.1
-// has no cross-platform TextInput descriptor (only AndroidTextInput
-// and iOS TextInput exist) — a SevynOS TextInput descriptor (or a
-// platform-variant decision) is owed. The hello-world bundle does not
-// use TextInput, so the gate is unaffected. Recorded in the PR.
+// as-is (DESIGN.md §1.4) — plus the SevynOS TextInput descriptor
+// (W6). RN 0.88.1 has no cross-platform TextInput descriptor (only
+// AndroidTextInput and iOS TextInput exist, and neither ports
+// cleanly — see sevyn-text-input.h), so SevynOS registers its own
+// under the unified name "TextInput" — the name
+// ComponentDescriptorRegistry::at() looks up after
+// componentNameByReactViewName() maps both JS uiViewClassNames
+// (RCTSinglelineTextInputView / RCTMultilineTextInputView, because
+// Metro builds Fabric bundles with platform "ios") to it, exactly
+// like Meta's iOS TextInputComponentName.
 facebook::react::ComponentDescriptorRegistry::Shared makeRegistry(
     const facebook::react::EventDispatcher::Weak& eventDispatcher,
     const std::shared_ptr<const facebook::react::ContextContainer>& contextContainer) {
   using namespace facebook::react;
-  ComponentDescriptorProviderRegistry providerRegistry;
+  // The provider registry MUST outlive this factory call: the
+  // ComponentDescriptorRegistry it creates holds providerRegistry_ as
+  // a reference to this object, and any later at() miss calls
+  // request() on it. A stack local is destroyed at return, so the
+  // first miss segfaulted inside request() (the #418 crash — the
+  // lookup missed on the TextInput name, and request() ran on the
+  // destroyed local). A function-local static lives for the process;
+  // add() is idempotent (it early-returns for an already-registered
+  // handle), so a second factory call re-adding the same providers
+  // is a no-op.
+  static ComponentDescriptorProviderRegistry providerRegistry;
   providerRegistry.add(concreteComponentDescriptorProvider<RootComponentDescriptor>());
   providerRegistry.add(concreteComponentDescriptorProvider<ViewComponentDescriptor>());
   providerRegistry.add(concreteComponentDescriptorProvider<ScrollViewComponentDescriptor>());
@@ -93,6 +110,7 @@ facebook::react::ComponentDescriptorRegistry::Shared makeRegistry(
   providerRegistry.add(concreteComponentDescriptorProvider<ImageComponentDescriptor>());
   providerRegistry.add(concreteComponentDescriptorProvider<ModalHostViewComponentDescriptor>());
   providerRegistry.add(concreteComponentDescriptorProvider<SafeAreaViewComponentDescriptor>());
+  providerRegistry.add(concreteComponentDescriptorProvider<SevynTextInputComponentDescriptor>());
   ComponentDescriptorParameters parameters{
       .eventDispatcher = eventDispatcher,
       .contextContainer = contextContainer,
@@ -147,6 +165,10 @@ struct FabricRuntime::Impl {
   // the runtime; the ContextContainer holds a second shared_ptr to
   // it under ImageManagerKey).
   std::shared_ptr<SevynImageManager> imageManager;
+  // W6: the TextInput editing sessions (owned here; the delegate's
+  // mount holds a second shared_ptr so it can render from them, and
+  // the delegate's command handler routes JS commands back here).
+  std::shared_ptr<SevynTextInputSessions> textInputSessions;
   std::unique_ptr<SevynSchedulerDelegate> delegate;
   std::unique_ptr<facebook::react::Scheduler> scheduler;
   std::unique_ptr<facebook::react::SurfaceHandler> surfaceHandler;
@@ -182,6 +204,405 @@ struct FabricRuntime::Impl {
   std::unordered_map<std::string, facebook::jsi::Function> callableModules;
 };
 
+// --- W6 TextInput: host-side editing ------------------------------------
+// All of these run on the JS thread, synchronously inside a dispatch
+// (pointer / key / command). The sessions own the edited text; the
+// shadow tree is read-only here — a keystroke's onChange round-trips
+// through JS and comes back as a commit, which is what updates the
+// props/state. The mount re-presents from the sessions immediately,
+// so the field shows the typed character before the JS round-trip
+// lands (the same reason a platform shows the keystroke at once).
+namespace {
+
+// The current root of the app's single surface (SurfaceId 1), or
+// nullptr when nothing is mounted yet.
+std::shared_ptr<const facebook::react::ShadowNode> currentRoot(
+    facebook::react::UIManager* uiManager) {
+  if (!uiManager)
+    return nullptr;
+  std::shared_ptr<const facebook::react::ShadowNode> root;
+  uiManager->getShadowTreeRegistry().visit(
+      1, [&root](const facebook::react::ShadowTree& shadowTree) {
+        root = shadowTree.getCurrentRevision().rootShadowNode;
+      });
+  return root;
+}
+
+// The node with `tag` under `node` (depth-first), or nullptr.
+std::shared_ptr<const facebook::react::ShadowNode> findNodeByTag(
+    const std::shared_ptr<const facebook::react::ShadowNode>& node,
+    facebook::react::Tag tag) {
+  if (!node)
+    return nullptr;
+  if (node->getTag() == tag)
+    return node;
+  for (const auto& child : node->getChildren()) {
+    if (auto found = findNodeByTag(child, tag))
+      return found;
+  }
+  return nullptr;
+}
+
+std::shared_ptr<const facebook::react::TextInputEventEmitter> textInputEmitterOf(
+    const facebook::react::ShadowNode& node) {
+  return std::dynamic_pointer_cast<const facebook::react::TextInputEventEmitter>(
+      node.getEventEmitter());
+}
+
+// Fire one TextInput event on `node`'s own emitter, with the JS
+// contract's metrics (text, selection in UTF-16 units, eventCount,
+// target). layoutMeasurement / contentSize stay 0: a ShadowNode
+// carries no layout metrics (only a ShadowView does), and the JS
+// payloads for these events do not use them — the scroll payload
+// does, and this runtime never fires onScroll.
+void fireTextInputEvent(
+    const facebook::react::ShadowNode& node,
+    const TextInputSession& session,
+    const std::string& text,
+    void (facebook::react::TextInputEventEmitter::*method)(
+        const facebook::react::TextInputEventEmitter::Metrics&) const) {
+  auto emitter = textInputEmitterOf(node);
+  if (!emitter)
+    return;
+  facebook::react::TextInputEventEmitter::Metrics metrics;
+  metrics.text = text;
+  size_t lo = std::min(session.anchor, session.cursor);
+  size_t hi = std::max(session.anchor, session.cursor);
+  metrics.selectionRange.location = (int)utf8Utf16IndexForByteOffset(text, lo);
+  metrics.selectionRange.length =
+      (int)(utf8Utf16IndexForByteOffset(text, hi) - utf8Utf16IndexForByteOffset(text, lo));
+  metrics.eventCount = session.eventCount;
+  metrics.target = node.getTag();
+  metrics.containerSize = metrics.layoutMeasurement;
+  metrics.zoomScale = 1;
+  (emitter.get()->*method)(metrics);
+}
+
+// Fire onKeyPress. `text` is the pressed key as a string: the JS
+// payload maps "" to "Backspace" and "\n" to "Enter" (see
+// keyPressMetricsPayload in TextInputEventEmitter.cpp).
+void fireKeyPress(
+    const facebook::react::ShadowNode& node,
+    const std::string& text,
+    int eventCount) {
+  auto emitter = textInputEmitterOf(node);
+  if (!emitter)
+    return;
+  facebook::react::TextInputEventEmitter::KeyPressMetrics metrics;
+  metrics.text = text;
+  metrics.eventCount = eventCount;
+  emitter->onKeyPress(metrics);
+}
+
+// The props of a TextInput node, or nullptr when the node is not a
+// TextInput at all (its props are some other type).
+const SevynTextInputProps* textInputPropsOf(
+    const facebook::react::ShadowNode& node) {
+  if (!isTextInputComponentName(node.getComponentName()))
+    return nullptr;
+  return dynamic_cast<const SevynTextInputProps*>(node.getProps().get());
+}
+
+void focusTextInput(FabricRuntime::Impl& impl, facebook::react::Tag tag) {
+  auto root = currentRoot(impl.scheduler->getUIManager().get());
+  auto node = findNodeByTag(root, tag);
+  const SevynTextInputProps* props = node ? textInputPropsOf(*node) : nullptr;
+  if (props == nullptr || !props->editable || props->readOnly)
+    return;
+  auto sessions = impl.textInputSessions;
+  if (sessions->isFocused(tag))
+    return;
+  // Blur the previously focused field first (onBlur + onEndEditing,
+  // in that order — the JS blur path runs both).
+  if (auto prev = sessions->focusedTag()) {
+    if (auto prevNode = findNodeByTag(root, *prev)) {
+      if (auto* prevSession = sessions->sessionFor(*prev)) {
+        fireTextInputEvent(
+            *prevNode, *prevSession, prevSession->text,
+            &facebook::react::TextInputEventEmitter::onBlur);
+        fireTextInputEvent(
+            *prevNode, *prevSession, prevSession->text,
+            &facebook::react::TextInputEventEmitter::onEndEditing);
+      }
+    }
+    sessions->clearFocus();
+  }
+  auto& session =
+      sessions->ensureSession(tag, props->text, props->mostRecentEventCount);
+  sessions->setFocusedTag(tag);
+  fireTextInputEvent(
+      *node, session, session.text,
+      &facebook::react::TextInputEventEmitter::onFocus);
+  logLine("SEVYN_TEXTINPUT focus tag=%d", (int)tag);
+  if (impl.delegate)
+    impl.delegate->represent();
+}
+
+void blurTextInput(FabricRuntime::Impl& impl, facebook::react::Tag tag) {
+  auto sessions = impl.textInputSessions;
+  if (!sessions->isFocused(tag))
+    return;
+  if (auto node = findNodeByTag(currentRoot(impl.scheduler->getUIManager().get()), tag)) {
+    if (auto* session = sessions->sessionFor(tag)) {
+      fireTextInputEvent(
+          *node, *session, session->text,
+          &facebook::react::TextInputEventEmitter::onBlur);
+      fireTextInputEvent(
+          *node, *session, session->text,
+          &facebook::react::TextInputEventEmitter::onEndEditing);
+    }
+  }
+  sessions->clearFocus();
+  logLine("SEVYN_TEXTINPUT blur tag=%d", (int)tag);
+  if (impl.delegate)
+    impl.delegate->represent();
+}
+
+void blurFocusedTextInput(FabricRuntime::Impl& impl) {
+  if (auto tag = impl.textInputSessions->focusedTag())
+    blurTextInput(impl, *tag);
+}
+
+// A folly::dynamic number as an int: JS numbers arrive as int64 or
+// double depending on the conversion path, and asInt() throws on a
+// double — accept both.
+int dynamicAsInt(const folly::dynamic& value, int fallback) {
+  if (value.isInt())
+    return (int)value.asInt();
+  if (value.isDouble())
+    return (int)value.asDouble();
+  return fallback;
+}
+
+void handleTextInputKey(
+    FabricRuntime::Impl& impl,
+    uint32_t key,
+    bool pressed,
+    bool shift,
+    bool ctrl,
+    bool alt,
+    bool meta) {
+  if (!pressed)
+    return; // key-up carries no text
+  auto sessions = impl.textInputSessions;
+  auto focused = sessions->focusedTag();
+  if (!focused)
+    return;
+  auto node = findNodeByTag(currentRoot(impl.scheduler->getUIManager().get()), *focused);
+  const SevynTextInputProps* props = node ? textInputPropsOf(*node) : nullptr;
+  if (props == nullptr) {
+    // The focused node is gone (unmounted without a blur) — drop the
+    // focus rather than typing into a stale tag.
+    sessions->clearFocus();
+    return;
+  }
+  if (!props->editable || props->readOnly)
+    return;
+  auto* session = sessions->sessionFor(*focused);
+  if (session == nullptr)
+    return;
+  // evdev codes (linux/input-event-codes.h): Enter 28, Backspace 14,
+  // Delete 111, Left 105, Right 106, Home 102, End 107. Tab (15) is
+  // not a text key and falls through to the no-op below (focus
+  // traversal is a gap — see sevyn-text-input.h).
+  if (key == 28) {
+    // Enter: submit. The submit behavior comes from the props (the
+    // same getNonDefaultSubmitBehavior the JS submitBehavior prop
+    // feeds): blurAndSubmit blurs after the event, submit keeps the
+    // focus, newline is treated as submit (the field renders
+    // single-line — multiline layout is a gap).
+    fireTextInputEvent(
+        *node, *session, session->text,
+        &facebook::react::TextInputEventEmitter::onSubmitEditing);
+    logLine("SEVYN_TEXTINPUT submit tag=%d len=%zu", (int)*focused, session->text.size());
+    if (props->getNonDefaultSubmitBehavior() ==
+        facebook::react::SubmitBehavior::BlurAndSubmit) {
+      blurTextInput(impl, *focused);
+    } else if (impl.delegate) {
+      impl.delegate->represent();
+    }
+    return;
+  }
+  if (ctrl || alt || meta)
+    return; // shortcuts (Ctrl+A/C/V/...) are a gap
+  bool modified = false;
+  bool caretMoved = false;
+  if (key == 14) { // Backspace
+    size_t lo = std::min(session->anchor, session->cursor);
+    size_t hi = std::max(session->anchor, session->cursor);
+    if (lo != hi) {
+      session->text.erase(lo, hi - lo);
+      session->cursor = lo;
+      session->anchor = lo;
+    } else if (session->cursor > 0) {
+      size_t prev = utf8PrevCodePoint(session->text, session->cursor);
+      session->text.erase(prev, session->cursor - prev);
+      session->cursor = prev;
+      session->anchor = prev;
+    } else {
+      return; // nothing to delete
+    }
+    session->eventCount++;
+    fireKeyPress(*node, "", session->eventCount);
+    fireTextInputEvent(
+        *node, *session, session->text,
+        &facebook::react::TextInputEventEmitter::onChange);
+    modified = true;
+  } else if (key == 111) { // Delete (forward)
+    size_t lo = std::min(session->anchor, session->cursor);
+    size_t hi = std::max(session->anchor, session->cursor);
+    if (lo != hi) {
+      session->text.erase(lo, hi - lo);
+      session->cursor = lo;
+      session->anchor = lo;
+    } else if (session->cursor < session->text.size()) {
+      size_t next = utf8NextCodePoint(session->text, session->cursor);
+      session->text.erase(session->cursor, next - session->cursor);
+    } else {
+      return; // nothing to delete
+    }
+    session->eventCount++;
+    // No onKeyPress: the JS key-name mapping has no forward-delete
+    // ("" maps to "Backspace"), so a Delete that reported Backspace
+    // would lie.
+    fireTextInputEvent(
+        *node, *session, session->text,
+        &facebook::react::TextInputEventEmitter::onChange);
+    modified = true;
+  } else if (key == 105) { // Left
+    if (session->cursor > 0) {
+      session->cursor = utf8PrevCodePoint(session->text, session->cursor);
+      session->anchor = session->cursor;
+      caretMoved = true;
+    }
+  } else if (key == 106) { // Right
+    if (session->cursor < session->text.size()) {
+      session->cursor = utf8NextCodePoint(session->text, session->cursor);
+      session->anchor = session->cursor;
+      caretMoved = true;
+    }
+  } else if (key == 102) { // Home
+    if (session->cursor != 0 || session->anchor != 0) {
+      session->cursor = 0;
+      session->anchor = 0;
+      caretMoved = true;
+    }
+  } else if (key == 107) { // End
+    if (session->cursor != session->text.size() ||
+        session->anchor != session->text.size()) {
+      session->cursor = session->text.size();
+      session->anchor = session->text.size();
+      caretMoved = true;
+    }
+  } else {
+    char c = 0;
+    if (!evdevKeyToChar(key, shift, c))
+      return; // not a text key (Tab, Esc, F-keys, ...)
+    // Replace the selection first, then insert at the caret.
+    if (session->anchor != session->cursor) {
+      size_t lo = std::min(session->anchor, session->cursor);
+      size_t hi = std::max(session->anchor, session->cursor);
+      session->text.erase(lo, hi - lo);
+      session->cursor = lo;
+      session->anchor = lo;
+    }
+    // maxLength counts UTF-16 units in JS and UTF-8 code points
+    // here — identical for BMP text, one apart per astral character
+    // (documented in sevyn-text-input.h).
+    if ((int)utf8CodePointCount(session->text) >= props->maxLength)
+      return;
+    session->text.insert(session->cursor, 1, c);
+    session->cursor += 1;
+    session->anchor = session->cursor;
+    session->eventCount++;
+    fireKeyPress(*node, std::string(1, c), session->eventCount);
+    fireTextInputEvent(
+        *node, *session, session->text,
+        &facebook::react::TextInputEventEmitter::onChange);
+    modified = true;
+  }
+  if (modified) {
+    logLine(
+        "SEVYN_TEXTINPUT change tag=%d len=%zu eventCount=%d", (int)*focused,
+        session->text.size(), session->eventCount);
+    if (impl.delegate)
+      impl.delegate->represent();
+  } else if (caretMoved) {
+    fireTextInputEvent(
+        *node, *session, session->text,
+        &facebook::react::TextInputEventEmitter::onSelectionChange);
+    if (impl.delegate)
+      impl.delegate->represent();
+  }
+}
+
+void handleTextInputCommand(
+    FabricRuntime::Impl& impl,
+    facebook::react::Tag tag,
+    const std::string& command,
+    const folly::dynamic& args) {
+  auto node = findNodeByTag(currentRoot(impl.scheduler->getUIManager().get()), tag);
+  const SevynTextInputProps* props = node ? textInputPropsOf(*node) : nullptr;
+  if (props == nullptr)
+    return; // not a TextInput (or gone) — nothing to command
+  if (command == "focus") {
+    focusTextInput(impl, tag);
+    return;
+  }
+  if (command == "blur") {
+    blurTextInput(impl, tag);
+    return;
+  }
+  if (command == "setTextAndSelection") {
+    // args: [mostRecentEventCount, value (?string), start, end].
+    // start/end are UTF-16 indices; -1 means "keep the selection"
+    // (the JS only sends it when the value is null — see
+    // useTextInputStateSynchronization).
+    if (!args.isArray() || args.size() < 4)
+      return;
+    int eventCount = dynamicAsInt(args[0], -1);
+    if (eventCount < 0)
+      return;
+    auto sessions = impl.textInputSessions;
+    auto* session = sessions->sessionFor(tag);
+    if (session == nullptr) {
+      // No session yet (never focused): seed one from the props so
+      // the command's value has somewhere to land.
+      session = &sessions->ensureSession(tag, props->text, props->mostRecentEventCount);
+    }
+    // The Android guard: a command older than the last native event
+    // is stale — ignore it.
+    if (eventCount < session->eventCount)
+      return;
+    if (!args[1].isNull() && args[1].isString()) {
+      session->text = args[1].asString();
+      session->eventCount = eventCount;
+    }
+    int start = dynamicAsInt(args[2], -1);
+    int end = dynamicAsInt(args[3], -1);
+    if (start >= 0 && end >= 0) {
+      session->cursor =
+          utf8ByteOffsetForUtf16Index(session->text, (size_t)end);
+      session->anchor =
+          utf8ByteOffsetForUtf16Index(session->text, (size_t)start);
+    } else {
+      // No selection given: caret to the end (the iOS behaviour when
+      // the text is replaced).
+      session->cursor = session->text.size();
+      session->anchor = session->text.size();
+    }
+    logLine(
+        "SEVYN_TEXTINPUT setTextAndSelection tag=%d len=%zu eventCount=%d",
+        (int)tag, session->text.size(), session->eventCount);
+    if (impl.delegate)
+      impl.delegate->represent();
+    return;
+  }
+  // Unknown command (a future one): ignore, never throw.
+}
+
+} // namespace
+
 FabricRuntime::FabricRuntime(
     facebook::jsi::Runtime& runtime, int width, int height, const std::string& moduleName)
     : impl_(std::make_unique<Impl>()) {
@@ -207,6 +628,12 @@ FabricRuntime::FabricRuntime(
   impl_->contextContainer->insert(
       facebook::react::ImageManagerKey,
       std::shared_ptr<facebook::react::ImageManager>(impl_->imageManager));
+
+  // 1c. TextInput sessions (W6): created before the delegate, which
+  // hands them to the mount (render + prop sync) and routes JS
+  // TextInput commands back to the runtime through the handler set
+  // below.
+  impl_->textInputSessions = std::make_shared<SevynTextInputSessions>();
 
   // 2. RuntimeExecutor + RuntimeScheduler + its JS binding. The
   // executor is immediate-invoke: all Fabric work happens on the
@@ -241,9 +668,28 @@ FabricRuntime::FabricRuntime(
   // commitHooks: empty. (The animationChoreographer is set above —
   // B1e's frame clock; the Scheduler only uses it when
   // useSharedAnimatedBackend() is true.)
-  impl_->delegate =
-      std::make_unique<SevynSchedulerDelegate>(impl_->textLayoutManager);
+  impl_->delegate = std::make_unique<SevynSchedulerDelegate>(
+      impl_->textLayoutManager, impl_->textInputSessions);
   impl_->scheduler = std::make_unique<Scheduler>(toolbox, nullptr, impl_->delegate.get());
+  // W6: JS TextInput commands (focus / blur / setTextAndSelection)
+  // arrive at the delegate, which forwards them here. The lambda
+  // captures the raw Impl pointer (the eventBeatFactory precedent):
+  // the host destroys the FabricRuntime before the Hermes runtime
+  // and never evaluates JS afterwards, so no command can arrive
+  // with a dead Impl. The try/catch keeps a malformed command from
+  // escaping into the Scheduler (whose dispatch path is noexcept).
+  impl_->delegate->setCommandHandler(
+      [impl = impl_.get()](
+          facebook::react::Tag tag, const std::string& command,
+          const folly::dynamic& args) {
+        try {
+          handleTextInputCommand(*impl, tag, command, args);
+        } catch (const std::exception& e) {
+          logLine("SEVYN_TEXTINPUT command failed: %s", e.what());
+        } catch (...) {
+          logLine("SEVYN_TEXTINPUT command failed: unknown error");
+        }
+      });
   UIManagerBinding::createAndInstallIfNeeded(runtime, impl_->scheduler->getUIManager());
 
   // 3.5. Callable-module registry (ReactInstance parity). Meta's
@@ -407,6 +853,21 @@ void FabricRuntime::dispatchPointer(
     }
   }
 
+  // W6 (TextInput focus): a tap on a TextInput focuses it; a tap
+  // anywhere else blurs the focused field. The responder system
+  // below still runs (so an onPress on the same tap fires), and the
+  // focus/blur events fire before it — matching a platform, where
+  // the field is focused when the touch lands, not when the press
+  // is released. Only a down focuses (a move/up over the field does
+  // not re-focus it).
+  if (down) {
+    if (isTextInputComponentName(target->getComponentName())) {
+      focusTextInput(*impl_, target->getTag());
+    } else {
+      blurFocusedTextInput(*impl_);
+    }
+  }
+
   facebook::react::PointerEvent pointerEvent;
   pointerEvent.pointerId = 1;
   pointerEvent.pointerType = "mouse";
@@ -517,6 +978,13 @@ void FabricRuntime::dispatchPointer(
   if (down || up)
     logLine("FABRIC pointer %s (%.0f,%.0f) -> tag %d", down ? "down" : "up", x, y,
             target->getTag());
+}
+
+void FabricRuntime::dispatchKey(
+    uint32_t key, bool pressed, bool shift, bool ctrl, bool alt, bool meta) {
+  if (!impl_ || !impl_->scheduler)
+    return;
+  handleTextInputKey(*impl_, key, pressed, shift, ctrl, alt, meta);
 }
 
 void FabricRuntime::startSurface(facebook::jsi::Runtime& runtime) {
