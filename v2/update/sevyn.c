@@ -11195,25 +11195,24 @@ static int cmd_net_wifi_connect(int argc, char **argv)
      * from the saved entry. That is the fix for the open-entry trap:
      * a saved entry with key_mgmt=NONE (created by any password-less
      * connect) used to make the supplicant ignore the PSK and do an
-     * open association the WPA2 AP rejects. The value follows the
-     * AP's AKM only when the scan positively identified it: WPA-PSK
-     * for WPA2, SAE for WPA3-only. For transitional, unknown, and
-     * open-with-a-password AKMs the value is the permissive
-     * "WPA-PSK SAE" and the supplicant negotiates the AKM against
-     * the AP's beacons — forcing WPA-PSK on an unknown AKM (the scan
-     * missed the SSID, so its security is unproven) made a
-     * WPA3/transitional AP reject the handshake and the connect time
-     * out. NONE only for a genuinely open network with no password
-     * — an unknown AKM with no password is refused above, so it
-     * never reaches this selection. */
+     * open association the WPA2 AP rejects. The value follows v1's
+     * rule: SAE only when the scan positively identified a WPA3-only
+     * AP; every other password network — WPA2, transitional, unknown
+     * (scan missed the SSID), open-with-a-password — gets plain
+     * "WPA-PSK". v1 proved the AP accepts a no-PMF PSK association
+     * (v1 offered no PMF anywhere and connected fine), while the
+     * permissive "WPA-PSK SAE" lets the AP select SAE — and SAE
+     * mandates PMF, so a client that does not advertise it has its
+     * Association Request rejected before any handshake (the generic
+     * timeout with no attempted handshake). NONE only for a genuinely
+     * open network with no password — an unknown AKM with no password
+     * is refused above, so it never reaches this selection. */
     const char *key_mgmt;
     if (psk || stored_psk) {
-        if (strcmp(akm, "wpa2") == 0)
-            key_mgmt = "WPA-PSK";
-        else if (strcmp(akm, "wpa3") == 0)
+        if (strcmp(akm, "wpa3") == 0)
             key_mgmt = "SAE";
         else
-            key_mgmt = "WPA-PSK SAE";
+            key_mgmt = "WPA-PSK";
     } else {
         key_mgmt = "NONE";
     }
