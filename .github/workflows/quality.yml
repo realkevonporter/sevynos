@@ -298,6 +298,14 @@ jobs:
       # the client; this proves the JSI binding.
       - name: Headless Fabric WebSocket probe (WebSocket gate)
         run: sh v2/rn/host/test-fabric-websocket.sh /tmp/sevyn-rn-host v2/rn/host/deps
+      # W5 gate: the Fabric Animated probe — a fabric bundle with one
+      # Animated.View (width 100→300 + backgroundColor #5B5BD6→
+      # #E52B42 over 2s, useNativeDriver) proves the native Animated
+      # backend runs, driven by B1e's frame clock through the host
+      # main loop's drain: the mount logs the width at each frame and
+      # the sync-update path logs the colour per frame.
+      - name: Headless Fabric Animated probe (W5 gate)
+        run: sh v2/rn/host/test-fabric-animated.sh /tmp/sevyn-rn-host v2/rn/host/deps
       - name: Compile + run the typography-curve unit test (no Wayland, no Hermes)
         run: >-
           g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host

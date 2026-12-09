@@ -32,9 +32,16 @@ async function checkAsync(name, fn) {
 // getString/setString share one in-memory string with
 // clipboardRead/clipboardWrite — exactly the sharing the real host
 // has (both read the same TextClipboard / Wayland selection).
+// W5: getTurboModule("NativeAnimatedModule") returns a fake
+// AnimatedModule whose methods record their calls (the real host
+// returns Meta's AnimatedModule HostObject; the stub passes it
+// through as-is), and
+// getTurboModule("NativeReactNativeFeatureFlagsCxx") returns a fake
+// flags object with the two W5 flags true.
 function makeFakeSevyn() {
   const sevyn = {
     _clipboard: "",
+    _animatedCalls: [],
     clipboardRead() {
       return sevyn._clipboard;
     },
@@ -43,14 +50,35 @@ function makeFakeSevyn() {
       return true;
     },
     getTurboModule(name) {
-      if (name !== "Clipboard") return undefined;
-      return {
-        getConstants: () => ({}),
-        getString: () => sevyn._clipboard,
-        setString: (content) => {
-          sevyn._clipboard = content;
-        },
-      };
+      if (name === "Clipboard") {
+        return {
+          getConstants: () => ({}),
+          getString: () => sevyn._clipboard,
+          setString: (content) => {
+            sevyn._clipboard = content;
+          },
+        };
+      }
+      if (name === "NativeAnimatedModule") {
+        return {
+          createAnimatedNode: (...args) => {
+            sevyn._animatedCalls.push(["createAnimatedNode", ...args]);
+          },
+          startAnimatingNode: (...args) => {
+            sevyn._animatedCalls.push(["startAnimatingNode", ...args]);
+          },
+          finishOperationBatch: () => {
+            sevyn._animatedCalls.push(["finishOperationBatch"]);
+          },
+        };
+      }
+      if (name === "NativeReactNativeFeatureFlagsCxx") {
+        return {
+          cxxNativeAnimatedEnabled: () => true,
+          useSharedAnimatedBackend: () => true,
+        };
+      }
+      return undefined;
     },
   };
   return sevyn;
@@ -95,6 +123,29 @@ async function main() {
     const viaGet = registry.get("Clipboard");
     viaGet.setString("via get()");
     assert.equal(sevyn.clipboardRead(), "via get()");
+  });
+
+  // --- W5: native Animated pass-through ----------------------------------
+  check("NativeAnimatedModule passes through as-is", () => {
+    const animated = registry.getEnforcing("NativeAnimatedModule");
+    assert.equal(typeof animated.createAnimatedNode, "function");
+    assert.equal(typeof animated.startAnimatingNode, "function");
+    assert.equal(typeof animated.finishOperationBatch, "function");
+    animated.createAnimatedNode(1, { type: "value", value: 0 });
+    animated.startAnimatingNode(1, 1, { type: "timing" }, () => {});
+    animated.finishOperationBatch();
+    assert.deepEqual(sevyn._animatedCalls[0][0], "createAnimatedNode");
+    assert.deepEqual(sevyn._animatedCalls[1][0], "startAnimatingNode");
+    assert.deepEqual(sevyn._animatedCalls[2][0], "finishOperationBatch");
+  });
+  check("NativeAnimatedModule resolves via get() too", () => {
+    const animated = registry.get("NativeAnimatedModule");
+    assert.equal(typeof animated.createAnimatedNode, "function");
+  });
+  check("NativeReactNativeFeatureFlagsCxx passes through as-is", () => {
+    const flags = registry.getEnforcing("NativeReactNativeFeatureFlagsCxx");
+    assert.equal(flags.cxxNativeAnimatedEnabled(), true);
+    assert.equal(flags.useSharedAnimatedBackend(), true);
   });
 
   // --- without a host: the old no-op behaviour is preserved -------------

@@ -1090,8 +1090,13 @@ class RnHost {
   // manifest is read with a minimal string scan (no JSON parser in
   // the host). induceFabricBeat forwards one beat to the Fabric
   // runtime (a no-op when there is none); called each main-loop tick.
+  // drainAnimationFrames forwards one pending animation frame to the
+  // native Animated backend (W5 — the present path records frames,
+  // the main loop drains them outside any present); also a no-op
+  // when there is no fabric runtime.
   std::string readRenderer() const;
   void induceFabricBeat();
+  void drainAnimationFrames();
   bool hasPermission(const std::string& name) const {
     // The shell is trusted: it always has every permission. An app
     // has only what its manifest granted (passed on the command line
@@ -2023,23 +2028,27 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
   // Sevyn.getTurboModule(name) and shapes the returned object into
   // the vendored spec. Unknown names return undefined and the stub
   // falls back to its no-op Proxy, so modules the host does not
-  // provide yet keep today's behaviour. The first (and for now only)
-  // module is Clipboard: getString/setString read/write the same
-  // TextClipboard / Wayland selection as clipboardRead/Write above,
-  // so the standard RN Clipboard API and the renderer's TextInput
-  // copy/paste share one clipboard. No permission gate, same as
-  // clipboardRead/Write; the text itself is never logged. The spec
-  // (NativeClipboard.js) is getString() => Promise<string>,
-  // setString(content) => void, getConstants() => {} — the Promise
-  // wrapping lives in the stub, because the host functions here are
-  // synchronous; the stub returns Promise.resolve(getString()).
+  // provide yet keep today's behaviour. Clipboard is served here
+  // (C++17 host); the Fabric native modules (W5: NativeAnimatedModule
+  // + NativeReactNativeFeatureFlagsCxx) are served by the
+  // FabricRuntime below, which owns the C++20 Fabric types.
   hostFn("getTurboModule", 1,
          [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
                 size_t count) {
            if (count < 1 || !args[0].isString())
              return jsi::Value::undefined();
-           if (jsString(rt, args[0]) != "Clipboard")
+           const std::string name = jsString(rt, args[0]);
+           if (name != "Clipboard") {
+             // W5: the Fabric runtime serves the native TurboModules
+             // (NativeAnimatedModule + NativeReactNativeFeatureFlagsCxx).
+             // The host is C++17 and cannot instantiate them itself —
+             // the FabricRuntime (C++20) owns them. Unknown names still
+             // return undefined and the stub falls back to its no-op
+             // Proxy.
+             if (fabric_)
+               return fabric_->getTurboModule(rt, name);
              return jsi::Value::undefined();
+           }
            jsi::Object mod(rt);
            auto modFn = [&](const char* name, unsigned params,
                             jsi::HostFunctionType fn) {
@@ -4376,6 +4385,16 @@ void RnHost::induceFabricBeat() {
     fabric_->induceBeat();
 }
 
+// W5: drain one pending animation frame to the native Animated
+// backend. The present path records frames (B1e clock); the drain
+// delivers them outside any present, on the main-loop tick — next to
+// induceFabricBeat in both loops below. A no-op with no fabric
+// runtime (reconciler apps never touch the clock).
+void RnHost::drainAnimationFrames() {
+  if (fabric_)
+    fabric_->drainAnimationFrames();
+}
+
 int RnHost::run() {
   const bool isApp = !appId_.empty() && !lockMode_ && !overlayMode_;
   if (headless_) {
@@ -4657,6 +4676,7 @@ int RnHost::run() {
         if (fabric_)
           fabric_->drainExecutorQueue(rt);
         induceFabricBeat();
+        drainAnimationFrames();
         drainStatusQueue();
         drainAppEventQueue();
         drainMenuEventQueue();
@@ -4722,6 +4742,7 @@ int RnHost::run() {
       if (fabric_)
         fabric_->drainExecutorQueue(rt);
       induceFabricBeat();
+      drainAnimationFrames();
       drainStatusQueue();
       drainAppEventQueue();
       drainMenuEventQueue();

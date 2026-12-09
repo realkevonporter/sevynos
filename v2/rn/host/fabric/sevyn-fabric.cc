@@ -35,6 +35,10 @@
 
 #include <folly/dynamic.h>
 #include <jsi/jsi.h>
+#include <react/featureflags/ReactNativeFeatureFlags.h>
+#include <react/featureflags/ReactNativeFeatureFlagsDefaults.h>
+#include <react/renderer/animated/AnimatedModule.h>
+#include <react/renderer/animated/NativeAnimatedNodesManagerProvider.h>
 #include <react/renderer/componentregistry/ComponentDescriptorProvider.h>
 #include <react/renderer/componentregistry/ComponentDescriptorProviderRegistry.h>
 #include <react/renderer/componentregistry/ComponentDescriptorRegistry.h>
@@ -64,6 +68,8 @@
 #include <react/renderer/uimanager/UIManager.h>
 #include <react/renderer/uimanager/UIManagerBinding.h>
 #include <react/utils/ContextContainer.h>
+#include <ReactCommon/CallInvoker.h>
+#include <ReactCommon/TurboModuleWithJSIBindings.h>
 
 #include "common.h"
 #include "sevyn-event-beat.h"
@@ -132,6 +138,83 @@ bool isTextLeaf(const facebook::react::ShadowNode& node) {
   std::string componentName(name);
   return componentName == "Paragraph" || componentName == "RCTRawText";
 }
+
+// W5: the feature-flag override that turns the native Animated backend
+// on. Extends the defaults and flips exactly three flags —
+// cxxNativeAnimatedEnabled (the JS Animated implementation takes the
+// native path), useSharedAnimatedBackend (the Scheduler builds the
+// AnimationBackend and hands it the B1e frame clock), and
+// enableBridgelessArchitecture (SevynOS is a bridgeless/Fabric host;
+// the RuntimeScheduler reads it in its constructor to pick the Modern
+// implementation). Installed via ReactNativeFeatureFlags::override as
+// the FIRST statement of the FabricRuntime constructor — it MUST run
+// before the RuntimeScheduler is constructed, because the Scheduler's
+// constructor reads enableBridgelessArchitecture and any flag read
+// before override() makes override() throw ("Feature flags were
+// accessed before being overridden"). Process-global; one runtime per
+// process, so no reset.
+class SevynFeatureFlagsProvider final
+    : public facebook::react::ReactNativeFeatureFlagsDefaults {
+ public:
+  bool cxxNativeAnimatedEnabled() override {
+    return true;
+  }
+  bool useSharedAnimatedBackend() override {
+    return true;
+  }
+  bool enableBridgelessArchitecture() override {
+    return true;
+  }
+};
+
+// W5: the CallInvoker the AnimatedModule needs. RuntimeScheduler is
+// NOT a CallInvoker in 0.88, and RuntimeSchedulerCallInvoker is
+// deprecated in favour of ReactInstance::createJSCallInvoker() —
+// which needs a ReactInstance the host does not use (it builds the
+// Scheduler directly). This tiny adapter posts through the same
+// RuntimeScheduler that drives all other JS work, so async calls are
+// ordered against the host's JS execution. The backend uses the
+// invoker only in requestAsyncFlushForSurfaces (an empty commit on
+// the JS thread, to push updated shadow nodes to React).
+class SevynCallInvoker final : public facebook::react::CallInvoker {
+ public:
+  explicit SevynCallInvoker(
+      std::weak_ptr<facebook::react::RuntimeScheduler> runtimeScheduler)
+      : runtimeScheduler_(std::move(runtimeScheduler)) {}
+
+  void invokeAsync(facebook::react::CallFunc&& func) noexcept override {
+    if (auto runtimeScheduler = runtimeScheduler_.lock()) {
+      runtimeScheduler->scheduleWork(
+          [func = std::move(func)](facebook::jsi::Runtime& rt) mutable {
+            func(rt);
+          });
+    }
+  }
+
+  void invokeSync(facebook::react::CallFunc&& func) override {
+    if (auto runtimeScheduler = runtimeScheduler_.lock()) {
+      runtimeScheduler->executeNowOnTheSameThread(
+          [func = std::move(func)](facebook::jsi::Runtime& rt) mutable {
+            func(rt);
+          });
+    }
+  }
+
+  void invokeAsync(
+      facebook::react::SchedulerPriority priority,
+      facebook::react::CallFunc&& func) noexcept override {
+    if (auto runtimeScheduler = runtimeScheduler_.lock()) {
+      runtimeScheduler->scheduleTask(
+          priority,
+          [func = std::move(func)](facebook::jsi::Runtime& rt) mutable {
+            func(rt);
+          });
+    }
+  }
+
+ private:
+  std::weak_ptr<facebook::react::RuntimeScheduler> runtimeScheduler_;
+};
 
 // The path from `node` down to the node with `tag`, as a stack from
 // the root to the target (inclusive). False when the tag is not under
@@ -203,6 +286,12 @@ struct FabricRuntime::Impl {
   // (see SevynEventBeat::induceBeat).
   std::shared_ptr<std::atomic<int>> executorSyncDepth =
       std::make_shared<std::atomic<int>>(0);
+  // W5: the real AnimatedModule (created lazily on the first
+  // Sevyn.getTurboModule("NativeAnimatedModule"); one per runtime).
+  // The module owns its nodes manager (shared-backend path) through
+  // the provider; the backend holds the clock + a weak UIManager, so
+  // the module is safe to destroy with the runtime.
+  std::shared_ptr<facebook::react::AnimatedModule> animatedModule;
   bool surfaceRegistered = false;
   bool surfaceStarted = false;
   int width = 0;
@@ -622,6 +711,17 @@ FabricRuntime::FabricRuntime(
     facebook::jsi::Runtime& runtime, int width, int height, const std::string& moduleName)
     : impl_(std::make_unique<Impl>()) {
   using namespace facebook::react;
+  // W5: install the feature-flag override FIRST, before anything
+  // else in this constructor. The RuntimeScheduler (step 2) reads
+  // enableBridgelessArchitecture() in its constructor, and the
+  // feature-flags accessor throws from override() if ANY flag was
+  // read before it ("Feature flags were accessed before being
+  // overridden"). Installing here — before the ContextContainer,
+  // ImageManager, and RuntimeScheduler are built — keeps the
+  // override ahead of the first flag read. The override is
+  // process-global and the host runs one runtime per process.
+  facebook::react::ReactNativeFeatureFlags::override(
+      std::make_unique<SevynFeatureFlagsProvider>());
   impl_->width = width;
   impl_->height = height;
   impl_->moduleName = moduleName;
@@ -681,6 +781,11 @@ FabricRuntime::FabricRuntime(
       RuntimeSchedulerBinding::createAndInstallIfNeeded(runtime, impl_->runtimeScheduler);
 
   // 3. SchedulerToolbox + Scheduler + UIManagerBinding.
+  // (The W5 feature-flag override was installed at the top of this
+  // constructor, before the RuntimeScheduler — the Scheduler reads
+  // useSharedAnimatedBackend() in its constructor and builds the
+  // AnimationBackend (driven by the B1e frame clock) only when it is
+  // true.)
   // B1e: the present-driven frame clock (SevynFrameClock). The
   // Scheduler only USES it when useSharedAnimatedBackend() is true
   // (false by default in RN 0.88.1) — until W5 flips that flag and
@@ -836,6 +941,68 @@ void FabricRuntime::onFramePresented(double timestampMs) {
   if (impl_ && impl_->frameClock)
     impl_->frameClock->onFramePresented(
         facebook::react::AnimationTimestamp{timestampMs});
+}
+
+void FabricRuntime::drainAnimationFrames() {
+  if (impl_ && impl_->frameClock)
+    impl_->frameClock->drainPendingFrames();
+}
+
+facebook::jsi::Value FabricRuntime::getTurboModule(
+    facebook::jsi::Runtime& runtime, const std::string& name) {
+  using namespace facebook::react;
+  if (!impl_)
+    return facebook::jsi::Value::undefined();
+  if (name == "NativeAnimatedModule") {
+    // Meta's real AnimatedModule, created lazily on first use (the
+    // JS Animated implementation asks for it only when an animation
+    // runs with useNativeDriver). installJSIBindings creates the
+    // nodes manager through the provider — the shared-backend path,
+    // because the Scheduler already set the AnimationBackend on the
+    // UIManager (the flag flip in the constructor). One module per
+    // runtime: a second manager would split the animation state.
+    if (!impl_->animatedModule) {
+      auto jsInvoker = std::make_shared<SevynCallInvoker>(impl_->runtimeScheduler);
+      impl_->animatedModule = std::make_shared<AnimatedModule>(
+          jsInvoker,
+          std::make_shared<NativeAnimatedNodesManagerProvider>());
+      TurboModuleWithJSIBindings::installJSIBindings(impl_->animatedModule, runtime);
+      logLine("SEVYN_FABRIC AnimatedModule created (shared backend)");
+    }
+    return facebook::jsi::Object::createFromHostObject(runtime, impl_->animatedModule);
+  }
+  if (name == "NativeReactNativeFeatureFlagsCxx") {
+    // A plain JSI object, not the generated spec class: the JS flag
+    // getters (createNativeFlagGetter) call
+    // NativeReactNativeFeatureFlags?.[configName]?.() lazily and fall
+    // back to the JS default for any missing method — so only the two
+    // flags W5 flips need methods, and they read the live C++ values.
+    facebook::jsi::Object flags(runtime);
+    flags.setProperty(
+        runtime, "cxxNativeAnimatedEnabled",
+        facebook::jsi::Function::createFromHostFunction(
+            runtime,
+            facebook::jsi::PropNameID::forAscii(runtime, "cxxNativeAnimatedEnabled"),
+            0,
+            [](facebook::jsi::Runtime&, const facebook::jsi::Value&,
+               const facebook::jsi::Value*, size_t) {
+              return facebook::jsi::Value(
+                  ReactNativeFeatureFlags::cxxNativeAnimatedEnabled());
+            }));
+    flags.setProperty(
+        runtime, "useSharedAnimatedBackend",
+        facebook::jsi::Function::createFromHostFunction(
+            runtime,
+            facebook::jsi::PropNameID::forAscii(runtime, "useSharedAnimatedBackend"),
+            0,
+            [](facebook::jsi::Runtime&, const facebook::jsi::Value&,
+               const facebook::jsi::Value*, size_t) {
+              return facebook::jsi::Value(
+                  ReactNativeFeatureFlags::useSharedAnimatedBackend());
+            }));
+    return facebook::jsi::Value(runtime, std::move(flags));
+  }
+  return facebook::jsi::Value::undefined();
 }
 
 void FabricRuntime::setPresentCallback(PresentCallback callback) {

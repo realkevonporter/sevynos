@@ -436,6 +436,23 @@ add_subdirectory(${REACT_COMMON_DIR}/react/renderer/animated react_renderer_anim
 add_subdirectory(${REACT_COMMON_DIR}/react/renderer/animations react_renderer_animations) # react_renderer_animations
 add_subdirectory(${REACT_COMMON_DIR}/react/renderer/element react_renderer_element) # react_renderer_element
 add_subdirectory(${REACT_COMMON_DIR}/react/bridging react_bridging) # react_bridging
+# W5: react_nativemodule_core — the TurboModule base (TurboModule.cpp
+# + TurboModuleWithJSIBindings.cpp). The fabric CMakeLists anticipated
+# this ("B1 must add it if the host instantiates the JSI specs"): W5
+# instantiates Meta's real AnimatedModule, so the base must be in the
+# closure. OBJECT target (vendored CMakeLists); its objects join the
+# `fabric` aggregate below. Placed after react_bridging (a link dep)
+# and after the other ReactCommon targets it links.
+add_subdirectory(${REACT_COMMON_DIR}/react/nativemodule/core react_nativemodule_core) # react_nativemodule_core
+# Host accommodation: the vendored TurboModuleBinding.cpp uses the
+# deprecated TurboModuleProviderFunctionType (TurboModule.h:151) in its
+# own implementation, so -Wdeprecated-declarations fires on every use.
+# Downgrade just that diagnostic for this target. -Werror is the
+# target's own option (vendored target_compile_reactnative_options),
+# not a link-interface flag, so a PRIVATE -Wno-error sorts after it
+# and wins — the same shape as react_cxxreact above.
+target_compile_options(react_nativemodule_core PRIVATE
+  -Wno-error=deprecated-declarations)
 add_subdirectory(${REACT_COMMON_DIR}/react/renderer/observers/intersection react_renderer_observers_intersection) # react_renderer_observers_intersection
 add_subdirectory(${REACT_COMMON_DIR}/react/renderer/observers/mutation react_renderer_observers_mutation) # react_renderer_observers_mutation
 add_subdirectory(${REACT_COMMON_DIR}/react/renderer/observers/resize react_renderer_observers_resize) # react_renderer_observers_resize
@@ -540,6 +557,7 @@ add_library(fabric STATIC
   $<TARGET_OBJECTS:react_renderer_animated>
   $<TARGET_OBJECTS:react_renderer_element>
   $<TARGET_OBJECTS:react_bridging>
+  $<TARGET_OBJECTS:react_nativemodule_core>
   $<TARGET_OBJECTS:react_renderer_observers_intersection>
   $<TARGET_OBJECTS:react_renderer_observers_mutation>
   $<TARGET_OBJECTS:react_renderer_observers_resize>

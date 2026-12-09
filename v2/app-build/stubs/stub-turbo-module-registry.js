@@ -23,6 +23,19 @@
 // the old behaviour — instead of throwing at import time. The lookup
 // happens on every get/getEnforcing call, not at module load, so the
 // host only needs to exist by the time the app asks for the module.
+//
+// W5 — native Animated (NativeAnimatedModule + the feature-flags
+// module): the host returns Meta's real AnimatedModule as a JSI
+// HostObject (its methodMap_ IS the generated spec's method set, so
+// no shaping is needed — the object passes through as-is), and a
+// plain JSI object for NativeReactNativeFeatureFlagsCxx whose two
+// methods read the live C++ flags (every other flag falls back to its
+// JS default per createNativeFlagGetter). The AnimatedModule is
+// created lazily by the host on first use, after the Fabric runtime
+// exists; the flags module must exist by the time the bundle first
+// reads a flag (the JS getters cache on first read), which the host
+// guarantees because the Fabric runtime is created before the bundle
+// evaluates.
 function hostModule(name) {
   try {
     const sevyn = globalThis.Sevyn;
@@ -46,6 +59,31 @@ function hostModule(name) {
           mod.setString(content);
         },
       };
+    }
+    if (name === "NativeAnimatedModule") {
+      // W5: Meta's real AnimatedModule, passed through as-is — its
+      // JSI HostObject methods are the generated spec's method set.
+      // Validate the shape (the spec's core entry points) so a
+      // half-built host falls back to the no-op Proxy instead of
+      // throwing at animation start.
+      if (
+        typeof mod.createAnimatedNode !== "function" ||
+        typeof mod.startAnimatingNode !== "function" ||
+        typeof mod.finishOperationBatch !== "function"
+      )
+        return null;
+      return mod;
+    }
+    if (name === "NativeReactNativeFeatureFlagsCxx") {
+      // W5: the flags object, passed through as-is — the two methods
+      // W5 flips must be functions; every other flag falls back to
+      // its JS default when absent.
+      if (
+        typeof mod.cxxNativeAnimatedEnabled !== "function" ||
+        typeof mod.useSharedAnimatedBackend !== "function"
+      )
+        return null;
+      return mod;
     }
     return null;
   } catch {

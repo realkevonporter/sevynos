@@ -25,6 +25,10 @@
 #pragma once
 
 #include <functional>
+// jsi.h is a Hermes header, not a Fabric header: getTurboModule
+// returns jsi::Value by value, so the header needs the complete
+// type. The host already includes jsi.h, so no new include dir.
+#include <jsi/jsi.h>
 #include <memory>
 #include <string>
 #include <vector>
@@ -101,11 +105,41 @@ class FabricRuntime {
   // Tick the frame clock with one presented frame (B1e). Called by the
   // host at the end of its present path (RnHost::doPresent), once per
   // presented frame, with the present timestamp in steady-clock
-  // milliseconds (the host's nowMs()). The clock forwards the tick to
-  // the attached animation backend only while resumed, so a present
-  // with no animation running is a cheap timestamp record. A no-op
-  // when no backend is attached (until W5 wires one).
+  // milliseconds (the host's nowMs()). W5: the clock RECORDS the frame
+  // only — it forwards nothing synchronously (a commit fired from
+  // inside the present call would recurse the commit path; see
+  // sevyn-frame-clock.h). The recorded frames are delivered by
+  // drainAnimationFrames below. A no-op when no backend is attached.
   __attribute__((weak)) void onFramePresented(double timestampMs);
+
+  // Deliver one pending animation frame to the backend (W5). Called
+  // by the host's main loop each tick, next to induceBeat(). Pops the
+  // oldest frame the present path recorded and forwards it to the
+  // backend — outside any present, so a commit the frame causes runs
+  // on the main-loop tick, not nested inside the outer present. When
+  // no frame is pending and the choreographer is resumed, delivers one
+  // seed frame with a fresh timestamp (cold-start: an animation
+  // started while the app is static records no present to drain).
+  __attribute__((weak)) void drainAnimationFrames();
+
+  // The host side of react-native's TurboModuleRegistry (W5). Returns
+  // the JSI object for a TurboModule the host provides natively, or
+  // undefined when the host provides no module by that name. Called by
+  // Sevyn.getTurboModule (sevyn-rn-host.cc) when the name is not one
+  // the C++17 host serves itself (Clipboard). "NativeAnimatedModule"
+  // is Meta's real AnimatedModule (created lazily on first call, with
+  // a RuntimeScheduler-backed CallInvoker; the nodes manager is
+  // created through the provider — the shared-backend path, since the
+  // Scheduler already set the backend on the UIManager).
+  // "NativeReactNativeFeatureFlagsCxx" is a plain JSI object whose
+  // cxxNativeAnimatedEnabled / useSharedAnimatedBackend methods
+  // return the live C++ flag values (the JS flag getters fall back to
+  // their defaults for every other flag). Must be called on the JS
+  // thread; the returned object is owned by the runtime's JS heap
+  // (the AnimatedModule itself is cached in the Impl and lives as
+  // long as the runtime).
+  __attribute__((weak)) facebook::jsi::Value getTurboModule(
+      facebook::jsi::Runtime& runtime, const std::string& name);
 
   // Set the present callback the SchedulerDelegate calls per commit
   // with the mount's DrawOp list. Must be called after creation,

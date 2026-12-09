@@ -69,6 +69,15 @@ SevynMount::SevynMount(
     : textLayoutManager_(std::move(textLayoutManager)),
       textInputSessions_(std::move(textInputSessions)) {}
 
+void SevynMount::setAnimatedOverride(
+    facebook::react::Tag tag, const AnimatedOverride& override) {
+  animatedOverrides_[tag] = override;
+}
+
+void SevynMount::clearAnimatedOverride(facebook::react::Tag tag) {
+  animatedOverrides_.erase(tag);
+}
+
 void SevynMount::apply(const facebook::react::ShadowViewMutation::List& mutations) {
   using Type = facebook::react::ShadowViewMutation::Type;
   for (const auto& mutation : mutations) {
@@ -97,6 +106,8 @@ void SevynMount::apply(const facebook::react::ShadowViewMutation::List& mutation
         if (textInputSessions_ != nullptr)
           textInputSessions_->eraseSession(mutation.oldChildShadowView.tag);
         views_.erase(mutation.oldChildShadowView.tag);
+        // W5: a deleted view's animated override dies with it.
+        animatedOverrides_.erase(mutation.oldChildShadowView.tag);
         break;
       }
       case Type::Insert: {
@@ -125,6 +136,9 @@ void SevynMount::apply(const facebook::react::ShadowViewMutation::List& mutation
           it->second.view = view;
         else
           views_[view.tag] = MountedView{view, {}};
+        // W5: the new props win over any animated override (the
+        // commit hook re-applies animated values on React commits).
+        animatedOverrides_.erase(view.tag);
         // W6: a TextInput Update syncs its editing session from the
         // new props (controlled inputs: a JS clear / reset / set
         // lands; a stale props update never clobbers newer native
@@ -383,22 +397,47 @@ void SevynMount::emitNode(
     if (props != nullptr && frame.size.width > 0 && frame.size.height > 0) {
       // Background rect (a View is a rect; an Image is an image rect
       // whose pixels the Image branch below emits — the rect is the
-      // background behind the image, as in CSS).
-      if (props->backgroundColor) {
-        uint32_t rgba = colorToRgba(*props->backgroundColor);
-        if (((rgba >> 0) & 0xff) != 0) {
-          sevyn::DrawOp op;
-          op.kind = sevyn::DrawOp::Kind::Rect;
-          op.x = absX;
-          op.y = absY;
-          op.w = (float)frame.size.width;
-          op.h = (float)frame.size.height;
-          op.color = rgba;
-          op.radius = props->resolveBorderMetrics(view.layoutMetrics)
-                           .borderRadii.topLeft.horizontal;
-          op.nodeId = isPressable(view) ? (int)view.tag : -1;
-          ops.push_back(op);
+      // background behind the image, as in CSS). W5: an animated
+      // override (backgroundColor / borderRadius from the native
+      // Animated backend's sync-update path) wins over the stored
+      // props — and an override can add a backgroundColor to a view
+      // that had none in style, so the rect is emitted whenever an
+      // effective colour exists.
+      bool hasColor = false;
+      uint32_t rgba = 0;
+      float radius = props->resolveBorderMetrics(view.layoutMetrics)
+                         .borderRadii.topLeft.horizontal;
+      auto overrideIt = animatedOverrides_.find(view.tag);
+      if (overrideIt != animatedOverrides_.end()) {
+        if (overrideIt->second.hasBackgroundColor) {
+          hasColor = true;
+          rgba = overrideIt->second.backgroundColor;
         }
+        if (overrideIt->second.hasBorderRadius)
+          radius = overrideIt->second.borderRadius;
+      }
+      if (props->backgroundColor) {
+        uint32_t propsRgba = colorToRgba(*props->backgroundColor);
+        if (((propsRgba >> 0) & 0xff) != 0) {
+          hasColor = true;
+          // The stored props win only when no override set a colour:
+          // the override above already set hasColor + rgba.
+          if (overrideIt == animatedOverrides_.end() ||
+              !overrideIt->second.hasBackgroundColor)
+            rgba = propsRgba;
+        }
+      }
+      if (hasColor && ((rgba >> 0) & 0xff) != 0) {
+        sevyn::DrawOp op;
+        op.kind = sevyn::DrawOp::Kind::Rect;
+        op.x = absX;
+        op.y = absY;
+        op.w = (float)frame.size.width;
+        op.h = (float)frame.size.height;
+        op.color = rgba;
+        op.radius = radius;
+        op.nodeId = isPressable(view) ? (int)view.tag : -1;
+        ops.push_back(op);
       }
     }
 
