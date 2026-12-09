@@ -56,10 +56,7 @@ import * as React from "react";
 import { Pressable, Text, View } from "./host";
 import { LockNotifications, formatLockTime } from "./LockNotifications";
 import { Wallpaper } from "./Wallpaper";
-import {
-  normalizeWallpaperStyle,
-  normalizeWallpaperColor,
-} from "./wallpaper-variants";
+import { normalizeWallpaperStyle, normalizeWallpaperColor } from "./wallpaper-variants";
 import { tokens } from "../../rn/renderer/tokens";
 
 // Plain dark fill behind the wallpaper (the shell's background) —
@@ -168,9 +165,7 @@ const PAD_ROWS: string[][] = [
 function formatDelay(seconds: number): string {
   if (seconds >= 60) {
     const minutes = Math.round(seconds / 60);
-    return (
-      "Try again in " + minutes + " minute" + (minutes === 1 ? "" : "s")
-    );
+    return "Try again in " + minutes + " minute" + (minutes === 1 ? "" : "s");
   }
   return "Try again in " + seconds + " second" + (seconds === 1 ? "" : "s");
 }
@@ -240,8 +235,7 @@ export function Lock(): React.ReactElement {
       retryAfter: 0,
     };
     try {
-      if (typeof Sevyn.verifyPasscode === "function")
-        res = Sevyn.verifyPasscode(next);
+      if (typeof Sevyn.verifyPasscode === "function") res = Sevyn.verifyPasscode(next);
     } catch {
       res = { ok: false, retryAfter: 0, error: "verify" };
     }
@@ -487,17 +481,12 @@ export function Lock(): React.ReactElement {
             onPress={openRecovery}
             style={{ marginTop: 16 }}
           >
-            <Text style={{ fontSize: 14, color: LOCK_TEXT_MUTED }}>
-              Forgot passcode?
-            </Text>
+            <Text style={{ fontSize: 14, color: LOCK_TEXT_MUTED }}>Forgot passcode?</Text>
           </Pressable>
         </React.Fragment>
       ) : null}
       {padShown && view === "recovery" ? (
-        <View
-          testID="lock-recovery"
-          style={{ width: 480, alignItems: "center" }}
-        >
+        <View testID="lock-recovery" style={{ width: 480, alignItems: "center" }}>
           <Text
             style={{
               fontSize: 20,
@@ -516,9 +505,9 @@ export function Lock(): React.ReactElement {
               marginBottom: 8,
             }}
           >
-            Resetting the passcode needs a fresh Sevyn ID sign-in — and
-            sign-in opens in the browser, which can&apos;t open while the
-            device is locked. The reset can&apos;t finish here.
+            Resetting the passcode needs a fresh Sevyn ID sign-in — and sign-in opens in
+            the browser, which can&apos;t open while the device is locked. The reset
+            can&apos;t finish here.
           </Text>
           <Text
             style={{
@@ -548,9 +537,8 @@ export function Lock(): React.ReactElement {
               marginBottom: 16,
             }}
           >
-            The way back today: reboot with the recovery flag
-            (sevyn.recovery=1) and run `sevyn lock clear-passcode`,
-            then set a new passcode in Settings.
+            The way back today: reboot with the recovery flag (sevyn.recovery=1) and run
+            `sevyn lock clear-passcode`, then set a new passcode in Settings.
           </Text>
           <Pressable
             testID="lock-recovery-back"
