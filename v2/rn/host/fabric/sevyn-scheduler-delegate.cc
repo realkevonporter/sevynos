@@ -2,6 +2,8 @@
 // for the pull discipline: only schedulerShouldRenderTransactions pulls).
 #include "sevyn-scheduler-delegate.h"
 
+#include <cstdio>
+
 #include <react/renderer/mounting/MountingCoordinator.h>
 #include <react/renderer/mounting/MountingTransaction.h>
 #include <react/renderer/mounting/ShadowViewMutation.h>
@@ -185,11 +187,76 @@ void SevynSchedulerDelegate::schedulerDidSetIsJSResponder(
 }
 
 void SevynSchedulerDelegate::schedulerShouldSynchronouslyUpdateViewOnUIThread(
-    facebook::react::Tag /*tag*/,
-    const folly::dynamic& /*props*/) {
-  // W3 (per-component): a synchronous native-props update on the UI
-  // thread (setNativeProps fast path). The mount applies props only
-  // through pulled transactions. No-op.
+    facebook::react::Tag tag,
+    const folly::dynamic& props) {
+  // W5: the native Animated backend's sync-update path. The backend
+  // packs non-layout animated props (packAnimatedProps) and the
+  // UIManager forwards them here via the Scheduler — the shadow tree
+  // never sees them, so they land as per-tag overrides in the mount
+  // and the mount re-presents immediately. Expressible in the current
+  // DrawOp vocabulary: backgroundColor (packed int32 ARGB) and
+  // borderRadius (packed double; per-corner keys fall back to the
+  // top-left corner, the only radius the mount's rect op carries).
+  // NOT expressible: opacity and transform — DrawOp has no opacity or
+  // transform field, so those props are dropped here (a painter +
+  // DrawOp follow-up) and the log line names them so a dropped prop
+  // is visible, not silent.
+  if (!mount_ || !present_)
+    return;
+  SevynMount::AnimatedOverride override;
+  bool haveOverride = false;
+  bool dropped = false;
+  if (props.isObject()) {
+    for (const auto& entry : props.items()) {
+      const std::string key = entry.first.asString();
+      const folly::dynamic& value = entry.second;
+      if (key == "backgroundColor" && value.isInt()) {
+        // Meta's Color is int32 ARGB (hostPlatformColorFromRGBA);
+        // the mount stores DrawOp colours as 0xRRGGBBAA.
+        uint32_t argb = static_cast<uint32_t>(value.asInt());
+        uint32_t a = (argb >> 24) & 0xff;
+        uint32_t r = (argb >> 16) & 0xff;
+        uint32_t g = (argb >> 8) & 0xff;
+        uint32_t b = argb & 0xff;
+        override.hasBackgroundColor = true;
+        override.backgroundColor = (r << 24) | (g << 16) | (b << 8) | a;
+        haveOverride = true;
+      } else if (
+          (key == "borderRadius" || key == "borderTopLeftRadius") &&
+          value.isNumber()) {
+        // borderRadius wins when both are packed (it is the `all`
+        // value); a lone corner key is the fallback.
+        if (key == "borderRadius" || !override.hasBorderRadius) {
+          override.hasBorderRadius = true;
+          override.borderRadius = (float)value.asDouble();
+          haveOverride = true;
+        }
+      } else if (key == "opacity" || key == "transform") {
+        dropped = true;
+      }
+    }
+  }
+  if (!haveOverride)
+    return;
+  mount_->setAnimatedOverride(tag, override);
+  uint32_t bg = 0x0b0b0fff;
+  auto ops = mount_->buildOps(bg);
+  if (ops.empty())
+    return;
+  present_(ops, bg);
+  char colorBuf[16] = "";
+  if (override.hasBackgroundColor) {
+    snprintf(
+        colorBuf, sizeof(colorBuf), "#%02x%02x%02x",
+        (override.backgroundColor >> 24) & 0xff,
+        (override.backgroundColor >> 16) & 0xff,
+        (override.backgroundColor >> 8) & 0xff);
+  }
+  logLine(
+      "SEVYN_FABRIC_SYNC_UPDATE tag=%d color=%s radius=%.1f%s", (int)tag,
+      override.hasBackgroundColor ? colorBuf : "-",
+      override.hasBorderRadius ? (double)override.borderRadius : -1.0,
+      dropped ? " dropped=opacity/transform" : "");
 }
 
 void SevynSchedulerDelegate::schedulerDidUpdateShadowTree(

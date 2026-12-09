@@ -1,0 +1,8 @@
+{
+  "color": "#5B5BD6",
+  "glyph": "A",
+  "id": "rn-fabric-animated",
+  "name": "Fabric Animated",
+  "renderer": "fabric",
+  "version": "1.0.0"
+}

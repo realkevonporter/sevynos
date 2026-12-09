@@ -106,6 +106,28 @@ class SevynMount {
   // inputs); a Delete drops the session.
   void apply(const facebook::react::ShadowViewMutation::List& mutations);
 
+  // W5: an animated override for one mounted view — the values the
+  // native Animated backend delivers through the sync-update path
+  // (schedulerShouldSynchronouslyUpdateViewOnUIThread), which the
+  // shadow tree never sees. backgroundColor is the packed int32 ARGB
+  // from packAnimatedProps (Meta's Color); borderRadius is the packed
+  // double. Either may be absent (only the animated props are
+  // overridden). emitNode applies the override on top of the stored
+  // props when it emits the background rect — so an animation can
+  // also add a backgroundColor to a view that had none in style.
+  // Update/Delete in apply() clear the override for that tag (the new
+  // props win; the commit hook re-applies animated values on React
+  // commits).
+  struct AnimatedOverride {
+    bool hasBackgroundColor = false;
+    uint32_t backgroundColor = 0; // 0xRRGGBBAA (DrawOp colour)
+    bool hasBorderRadius = false;
+    float borderRadius = 0;
+  };
+  void setAnimatedOverride(
+      facebook::react::Tag tag, const AnimatedOverride& override);
+  void clearAnimatedOverride(facebook::react::Tag tag);
+
   // Walk the mounted tree in paint order and emit the DrawOp list.
   // `bg` is set to the present background: the root View's
   // backgroundColor when it names one, else the host default.
@@ -154,6 +176,10 @@ class SevynMount {
   static bool isPressable(const facebook::react::ShadowView& view);
 
   std::unordered_map<facebook::react::Tag, MountedView> views_;
+  // W5: per-tag animated overrides (see setAnimatedOverride). Applied
+  // in emitNode on top of the stored props; cleared by apply() on
+  // Update/Delete for the tag.
+  std::unordered_map<facebook::react::Tag, AnimatedOverride> animatedOverrides_;
   facebook::react::Tag rootTag_ = 1;
   std::shared_ptr<SevynTextLayoutManager> textLayoutManager_;
   // The host editing sessions (W6): the mount reads them to render

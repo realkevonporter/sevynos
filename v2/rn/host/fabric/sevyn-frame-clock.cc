@@ -40,17 +40,41 @@ void SevynFrameClock::onFramePresented(
     // the clock (the m9 headless log is what the check asserts on).
     logLine("SEVYN_FRAME_CLOCK first frame ts=%.3f", timestamp.count());
   }
-  if (resumed_) {
-    // Forwards to the attached backend (a no-op while W5 has wired
-    // none — the base holds it as a weak_ptr). Runs synchronously on
-    // the presenting thread, after the mount is applied and the frame
-    // is handed to the surface. A backend commit from here starts a
-    // fresh transaction — W5 must confirm its commit path tolerates
-    // firing from inside the present call (the outer mount has
-    // applied, but schedulerShouldRenderTransactions has not yet
-    // returned).
-    onAnimationFrame(timestamp);
+  // W5: RECORD only. Forwarding to the backend here would fire the
+  // next frame's commit synchronously inside the outer present (the
+  // backend's layout path commits with mountSynchronously=true, so
+  // the Scheduler calls the delegate synchronously, the delegate
+  // pulls, mounts, and presents — and this tick is the last thing in
+  // doPresent). That recurses one nested present per frame at burst
+  // speed instead of frame cadence. The drain below delivers the
+  // recorded frames outside any present.
+  pendingFrames_.push_back(timestamp);
+}
+
+void SevynFrameClock::drainPendingFrames() {
+  if (!pendingFrames_.empty()) {
+    auto timestamp = pendingFrames_.front();
+    pendingFrames_.pop_front();
+    if (resumed_) {
+      onAnimationFrame(timestamp);
+    }
+    return;
   }
+  if (!resumed_) {
+    return;
+  }
+  // Cold-start seed: the choreographer is resumed (an animation
+  // registered a frame callback) but no present has been recorded
+  // since the last drain — a static app whose animation just started.
+  // Deliver one frame with a FRESH timestamp (not now(), which would
+  // return the last present's timestamp once frames exist): the seed
+  // kicks the backend, whose commit presents, which records a frame
+  // for the next drain — steady state from here on. The duration
+  // converts (steady_clock ticks → milliseconds) through the
+  // AnimationTimestamp constructor — never pass live.count(), which
+  // is the raw nanosecond count and would read as milliseconds.
+  auto live = std::chrono::steady_clock::now().time_since_epoch();
+  onAnimationFrame(facebook::react::AnimationTimestamp{live});
 }
 
 } // namespace sevyn::fabric
