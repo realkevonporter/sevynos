@@ -828,6 +828,22 @@
     };
   }
 
+  // XMLHttpRequest must survive setUpXHR (sign-in hang, 2026-12-09):
+  // same trap as v2/tokrah/shim/env.js — a configurable
+  // XMLHttpRequest is replaced with the vendored XHR class, whose
+  // send() goes through the native RCTNetworking module (a no-op
+  // stub here), so axios requests vanish silently. Lock SevynXHR
+  // in as a non-configurable writable data property; setUpXHR's
+  // polyfillObjectProperty skips non-configurable properties.
+  if (typeof globalThis.XMLHttpRequest === "function") {
+    Object.defineProperty(globalThis, "XMLHttpRequest", {
+      value: globalThis.XMLHttpRequest,
+      writable: true,
+      enumerable: true,
+      configurable: false,
+    });
+  }
+
   // FormData / Blob: only the constructor + append surface the mount
   // path touches (axios multipart uploads are out of M6 scope).
   if (typeof FormData === "undefined") {
