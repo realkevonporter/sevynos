@@ -4,10 +4,13 @@
 // plus the installer (in-place updates on bare metal via the ESP
 // sync).
 //
-//   0. (Removed while Tokrah is out of the build — Kevon,
-//      2026-11-25: the Node harness gate built the Tokrah bundle
-//      and ran drive-live.js against the mock API. It comes back
-//      with Tokrah; v2/tokrah/ stays in the tree, dormant.)
+//   0. Tokrah through Fabric (W6, 2026-12-08): the image stages
+//      tokrah.sevyn into pristine; the gate installs it, drives
+//      login -> feed -> go-live -> host -> end live against the
+//      mock API (in-process on 127.0.0.1:7070), then launches it
+//      windowed and screenshots. (The Node harness gate that built
+//      the Tokrah bundle and ran drive-live.js is the M6
+//      predecessor; this gate is the Fabric in-guest equivalent.)
 //   1. Regression boot (-kernel/-initrd + the data disk, now
 //      LABEL=SEVYN_DATA) at 1920x1080: the M6 stack still intact
 //      (SEVYNOS_M5_READY etc.), the M7 init changes proved — DHCP
@@ -106,10 +109,13 @@ import {
 } from "node:fs";
 import http from "node:http";
 import net from "node:net";
+import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+// The mock API is CommonJS; the check is ESM.
+const requireCjs = createRequire(import.meta.url);
 const OUT = process.env.SEVYN_V2_BUILD_DIR || join(ROOT, "image", "build");
 const DISK = join(OUT, "m9-data.img");
 const IMAGE = join(OUT, "sevynos.img");
@@ -1867,8 +1873,18 @@ async function main() {
         : "terminal tile not found",
     );
     const chevron =
-      countColor(settled, 31, 41, 55, 10, { x0: 452, y0: 982, x1: 460, y1: 1072 }) +
-      countColor(settled, 31, 41, 55, 10, { x0: 1460, y0: 982, x1: 1468, y1: 1072 });
+      countColor(settled, 31, 41, 55, 10, {
+        x0: 452,
+        y0: 982,
+        x1: 460,
+        y1: 1072,
+      }) +
+      countColor(settled, 31, 41, 55, 10, {
+        x0: 1460,
+        y0: 982,
+        x1: 1468,
+        y1: 1072,
+      });
     check(
       "dock: no scroll chevron in the dock band",
       chevron < 100,
@@ -2784,6 +2800,422 @@ async function main() {
   } else {
     check("fabric: hello text pixels on screen (windowed)", false, "no launch");
   }
+
+  // W6: Tokrah through Fabric — the done-line gate. Installs tokrah.sevyn
+  // from pristine, drives login -> feed -> go-live -> host -> end live
+  // against the mock API (started in-process on 127.0.0.1:7070, reachable
+  // from the guest at 10.0.2.2:7070 — the slirp host address), then
+  // launches windowed and screenshots. Depends on the TextInput PR
+  // (login typing — the email/password fields are Fabric TextInputs)
+  // and W5 #415 (Animated — Tokrah's UI animates). WebSocket #417 is
+  // NOT required: Live works over XHR polling (proven M6).
+  //
+  // Each stage is a separate headless run (the app restarts per run, so
+  // login is re-driven each time); the mock is reset between runs that
+  // start a live, so a still-LIVE session never shifts the next run.
+  // The mock's events array is the wire proof — each stage records its
+  // length first and asserts only on the events after it.
+  const mockApi = requireCjs("../tokrah/harness/mock-api.js");
+  await mockApi.start();
+  const mockPost = (path) =>
+    new Promise((resolve, reject) => {
+      const req = http.request(
+        { host: "127.0.0.1", port: 7070, path, method: "POST" },
+        (res) => {
+          res.resume();
+          res.on("end", () => resolve(res.statusCode));
+        },
+      );
+      req.on("error", reject);
+      req.end();
+    });
+  const mockHas = (evts, method, path) =>
+    evts.some((e) => e.kind === "http" && e.method === method && e.path === path);
+  const mockSocketHas = (evts, event) =>
+    evts.some((e) => e.kind === "socket" && e.event === event);
+  // Centre of the LOWEST text matching `text` (the login screen has two
+  // "Sign In" texts — the title and the submit button; the submit is the
+  // lowest). Returns null when the text is absent.
+  const lowestTextCenter = (ops, text) => {
+    const hits = (ops?.texts || []).filter((t) => t.t === text);
+    if (!hits.length) return null;
+    const t = hits.reduce((a, b) => (b.y > a.y ? b : a));
+    return { x: t.x + t.w / 2, y: t.y + t.h / 2 };
+  };
+  // Tap the widest strip of a button's label that no other pressable
+  // covers at the label's height. The (tabs) pager mounts the Live and
+  // Feed pages at the same layout origin, Feed drawn after (on top of)
+  // Live — so pressableFor's smallest-containing centre for "Start a
+  // Live Stream" can land on the Feed page's "Create Post" button
+  // instead. The button is the pressable overlapping the label rect
+  // most; the tap is the widest horizontal gap inside it at the
+  // label's height that no other pressable covers. Returns null when
+  // no usable strip exists, so the caller fails loudly instead of
+  // tapping the wrong button.
+  const uncoveredTap = (ops, text) => {
+    const label = (ops?.texts || []).find((t) => t.t === text);
+    if (!label) return null;
+    const cy = label.y + label.h / 2;
+    let button = null;
+    let bestOverlap = 0;
+    for (const p of ops?.press || []) {
+      if (cy < p.y || cy > p.y + p.h) continue;
+      const ox = Math.max(
+        0,
+        Math.min(label.x + label.w, p.x + p.w) - Math.max(label.x, p.x),
+      );
+      if (ox > bestOverlap) {
+        bestOverlap = ox;
+        button = p;
+      }
+    }
+    if (!button || bestOverlap <= 0) return null;
+    // Covered intervals inside the button at the label's height.
+    const covered = [];
+    for (const p of ops?.press || []) {
+      if (p === button) continue;
+      if (cy < p.y || cy > p.y + p.h) continue;
+      const x0 = Math.max(button.x, p.x);
+      const x1 = Math.min(button.x + button.w, p.x + p.w);
+      if (x1 > x0) covered.push([x0, x1]);
+    }
+    covered.sort((a, b) => a[0] - b[0]);
+    let best = null;
+    let cur = button.x;
+    for (const [x0, x1] of covered) {
+      if (x0 - cur > (best ? best[1] - best[0] : 0)) best = [cur, x0];
+      cur = Math.max(cur, x1);
+    }
+    if (button.x + button.w - cur > (best ? best[1] - best[0] : 0)) {
+      best = [cur, button.x + button.w];
+    }
+    if (!best || best[1] - best[0] < 8) return null;
+    return { x: Math.round((best[0] + best[1]) / 2), y: Math.round(cy) };
+  };
+  // Write a timed input file into the guest (one line, `;`-separated
+  // events — the host's input format) and return its guest path.
+  const writeGuestInput = async (name, events) => {
+    const content = events.join(";");
+    const guestPath = `/tmp/${name}.txt`;
+    await termCmd(b, `files write ${guestPath} '${content}'`);
+    return guestPath;
+  };
+  // The login keystrokes, as input events timed from a run's start.
+  // `coords` is { email, password, signIn } (centres from the probe
+  // run). Typing is 30ms/char, so the next event is spaced after the
+  // text lands.
+  const loginEvents = (coords, at = 0) => [
+    `${at + 2000} tap ${Math.round(coords.email.x)} ${Math.round(coords.email.y)}`,
+    `${at + 3000} type m6@sevynos.test`,
+    `${at + 4500} tap ${Math.round(coords.password.x)} ${Math.round(coords.password.y)}`,
+    `${at + 5500} type M6pass123!`,
+    `${at + 6500} tap ${Math.round(coords.signIn.x)} ${Math.round(coords.signIn.y)}`,
+  ];
+
+  const tokrahInstall = await termCmd(
+    b,
+    "app install /usr/share/sevyn/pristine/tokrah.sevyn",
+  );
+  check("tokrah: install tokrah.sevyn from pristine", !!tokrahInstall);
+  // Probe the login screen for the field/button coordinates.
+  const tokrahProbe = await appRun("tokrah", "", 10, false);
+  const tokrahProbeTexts = opsTexts(tokrahProbe);
+  const tokrahEmail = tokrahProbe ? textCenter(tokrahProbe, "you@example.com") : null;
+  const tokrahPassword = tokrahProbe
+    ? textCenter(tokrahProbe, "Enter your password")
+    : null;
+  const tokrahSignIn = tokrahProbe ? lowestTextCenter(tokrahProbe, "Sign In") : null;
+  check(
+    "tokrah: login screen mounts (Sign In to Tokrah + fields)",
+    !!tokrahProbe &&
+      tokrahProbeTexts.includes("Sign In to Tokrah") &&
+      !!tokrahEmail &&
+      !!tokrahPassword &&
+      !!tokrahSignIn,
+    tokrahProbe ? `${tokrahProbeTexts.length} texts` : "no ops",
+  );
+  if (tokrahEmail && tokrahPassword && tokrahSignIn) {
+    const tokrahCoords = {
+      email: tokrahEmail,
+      password: tokrahPassword,
+      signIn: tokrahSignIn,
+    };
+    // Login: the Live tab renders after sign-in, the auth POST fires,
+    // and the feed fetches (the feed mounts behind the Live tab).
+    // Post-login taps wait 12s (not 9s): the app fires auth + user +
+    // filter + profile + feed + live-active after sign-in, and a tap
+    // that lands before the Live tab renders misses.
+    const tokrahLoginInput = await writeGuestInput(
+      "m9-in-tokrah-login",
+      loginEvents(tokrahCoords),
+    );
+    const tokrahLoginMark = mockApi.events.length;
+    const tokrahLoginOps = await appRun(
+      "tokrah",
+      `--input ${tokrahLoginInput}`,
+      30,
+      true,
+    );
+    const tokrahLoginTexts = opsTexts(tokrahLoginOps);
+    const tokrahLoginEvts = mockApi.events.slice(tokrahLoginMark);
+    check(
+      "tokrah: login signs in (Live tab renders)",
+      !!tokrahLoginOps && tokrahLoginTexts.includes("Start a Live Stream"),
+      tokrahLoginOps ? `${tokrahLoginTexts.length} texts` : "no ops",
+    );
+    check(
+      "tokrah: POST /v1/auth/login fired",
+      mockHas(tokrahLoginEvts, "POST", "/v1/auth/login"),
+    );
+    check(
+      "tokrah: POST /v1/post/feed fired (feed fetched)",
+      mockHas(tokrahLoginEvts, "POST", "/v1/post/feed"),
+    );
+    // Feed: the home tab is the leftmost pressable in the bottom tab
+    // bar. Tap it and assert the mock post text renders — the feed
+    // renders with items, and its remote images go through B2's
+    // Image fetch (the mock serves them at /mock/*.png).
+    const tokrahTabBar = (tokrahLoginOps?.press || []).filter(
+      (p) => p.y > 440 && p.h < 80,
+    );
+    const tokrahHomeTab =
+      tokrahTabBar.length > 0 ? tokrahTabBar.reduce((a, b) => (b.x < a.x ? b : a)) : null;
+    if (tokrahHomeTab) {
+      const tokrahFeedInput = await writeGuestInput("m9-in-tokrah-feed", [
+        ...loginEvents(tokrahCoords),
+        `12000 tap ${Math.round(tokrahHomeTab.x + tokrahHomeTab.w / 2)} ${Math.round(tokrahHomeTab.y + tokrahHomeTab.h / 2)}`,
+      ]);
+      const tokrahFeedOps = await appRun(
+        "tokrah",
+        `--input ${tokrahFeedInput}`,
+        30,
+        true,
+      );
+      const tokrahFeedTexts = opsTexts(tokrahFeedOps);
+      check(
+        "tokrah: feed renders with items (mock post text on screen)",
+        !!tokrahFeedOps && tokrahFeedTexts.includes("M6 test post - Fabric feed proof"),
+        tokrahFeedOps ? `${tokrahFeedTexts.length} texts` : "no ops",
+      );
+    } else {
+      check(
+        "tokrah: feed renders with items (mock post text on screen)",
+        false,
+        "no tab-bar pressable in the login ops",
+      );
+    }
+    // Go-live: from the Live tab, tap "Start a Live Stream" (the
+    // uncovered-strip tap — the Feed page's "Create Post" overlaps
+    // it) and assert the go-live screen.
+    const tokrahGoLiveTap = tokrahLoginOps
+      ? uncoveredTap(tokrahLoginOps, "Start a Live Stream")
+      : null;
+    if (tokrahGoLiveTap) {
+      const tokrahGoLiveInput = await writeGuestInput("m9-in-tokrah-golive", [
+        ...loginEvents(tokrahCoords),
+        `12000 tap ${tokrahGoLiveTap.x} ${tokrahGoLiveTap.y}`,
+      ]);
+      const tokrahGoLiveOps = await appRun(
+        "tokrah",
+        `--input ${tokrahGoLiveInput}`,
+        30,
+        true,
+      );
+      const tokrahGoLiveTexts = opsTexts(tokrahGoLiveOps);
+      check(
+        "tokrah: go-live screen renders (Go Live + Start Live)",
+        !!tokrahGoLiveOps &&
+          tokrahGoLiveTexts.includes("Go Live") &&
+          tokrahGoLiveTexts.includes("Start Live"),
+        tokrahGoLiveOps ? `${tokrahGoLiveTexts.length} texts` : "no ops",
+      );
+      // Start live: fill the title, confirm 18+, tap Start Live.
+      // The host screen renders and the wire fires (POST /v1/live +
+      // socket live:join).
+      const tokrahTitle = tokrahGoLiveOps
+        ? textCenter(tokrahGoLiveOps, "What’s happening?")
+        : null;
+      const tokrahAge = tokrahGoLiveOps
+        ? textCenter(tokrahGoLiveOps, "I confirm I’m at least 18 years old.")
+        : null;
+      const tokrahStartLive = tokrahGoLiveOps
+        ? lowestTextCenter(tokrahGoLiveOps, "Start Live")
+        : null;
+      // The go-live screen's outer scroller (content ~1387px) puts the
+      // Start Live button below the fold in the 800x500 window, so the
+      // start/end/confirm runs scroll it into view before tapping.
+      // scrollBy adds dy to scrollY (positive dy = content moves up =
+      // below-fold content revealed), clamped at the content edge.
+      // The scroll happens after the title + age taps (which use the
+      // unscrolled coordinates), and the Start Live tap uses the
+      // post-scroll coordinate. When the button is already visible
+      // (y < 440) no scroll is needed.
+      const tokrahStartLiveY = tokrahStartLive ? tokrahStartLive.y : 0;
+      const tokrahScrollDy = Math.max(0, Math.round(tokrahStartLiveY - 300));
+      const tokrahStartTapY = Math.round(tokrahStartLiveY - tokrahScrollDy);
+      // The go-live + start keystrokes shared by the start, end and
+      // confirm runs: login, enter go-live, fill the title, confirm
+      // 18+, scroll Start Live into view, tap it.
+      const goLiveStartEvents = (coords) => [
+        ...loginEvents(coords),
+        `12000 tap ${tokrahGoLiveTap.x} ${tokrahGoLiveTap.y}`,
+        `15000 tap ${Math.round(tokrahTitle.x)} ${Math.round(tokrahTitle.y)}`,
+        `16000 type M6 test live`,
+        `17500 tap ${Math.round(tokrahAge.x)} ${Math.round(tokrahAge.y)}`,
+        ...(tokrahScrollDy > 0 ? [`19000 scroll 400 250 0 ${tokrahScrollDy}`] : []),
+        `${tokrahScrollDy > 0 ? 20500 : 18500} tap ${Math.round(tokrahStartLive.x)} ${tokrahStartTapY}`,
+      ];
+      if (tokrahTitle && tokrahAge && tokrahStartLive) {
+        await mockPost("/v1/live/reset");
+        const tokrahStartMark = mockApi.events.length;
+        const tokrahStartInput = await writeGuestInput(
+          "m9-in-tokrah-start",
+          goLiveStartEvents(tokrahCoords),
+        );
+        const tokrahStartOps = await appRun(
+          "tokrah",
+          `--input ${tokrahStartInput}`,
+          40,
+          true,
+        );
+        const tokrahStartTexts = opsTexts(tokrahStartOps);
+        const tokrahStartEvts = mockApi.events.slice(tokrahStartMark);
+        check(
+          "tokrah: host screen renders after Start Live (End)",
+          !!tokrahStartOps && tokrahStartTexts.includes("End"),
+          tokrahStartOps ? `${tokrahStartTexts.length} texts` : "no ops",
+        );
+        check(
+          "tokrah: POST /v1/live fired",
+          mockHas(tokrahStartEvts, "POST", "/v1/live"),
+        );
+        check(
+          "tokrah: socket live:join fired",
+          mockSocketHas(tokrahStartEvts, "live:join"),
+        );
+        // End live: tap End, confirm "End live", and assert the
+        // wire (POST /v1/live/:id/end) and the mock's live ENDED.
+        const tokrahEnd = tokrahStartOps ? lowestTextCenter(tokrahStartOps, "End") : null;
+        if (tokrahEnd) {
+          const tokrahEndInput = await writeGuestInput("m9-in-tokrah-end", [
+            ...goLiveStartEvents(tokrahCoords),
+            `23000 tap ${Math.round(tokrahEnd.x)} ${Math.round(tokrahEnd.y)}`,
+          ]);
+          // The confirm modal's "End live" button needs its own
+          // coordinates — the end run's final ops carry the modal.
+          const tokrahEndOps = await appRun(
+            "tokrah",
+            `--input ${tokrahEndInput}`,
+            40,
+            true,
+          );
+          const tokrahEndLive = tokrahEndOps
+            ? lowestTextCenter(tokrahEndOps, "End live")
+            : null;
+          if (tokrahEndLive) {
+            const tokrahConfirmInput = await writeGuestInput("m9-in-tokrah-confirm", [
+              ...goLiveStartEvents(tokrahCoords),
+              `23000 tap ${Math.round(tokrahEnd.x)} ${Math.round(tokrahEnd.y)}`,
+              `26000 tap ${Math.round(tokrahEndLive.x)} ${Math.round(tokrahEndLive.y)}`,
+            ]);
+            const tokrahConfirmMark = mockApi.events.length;
+            await appRun("tokrah", `--input ${tokrahConfirmInput}`, 40, true);
+            const tokrahConfirmEvts = mockApi.events.slice(tokrahConfirmMark);
+            const tokrahEndPost = tokrahConfirmEvts.some(
+              (e) =>
+                e.kind === "http" &&
+                e.method === "POST" &&
+                /^\/v1\/live\/[^/]+\/end$/.test(e.path),
+            );
+            check("tokrah: POST /v1/live/:id/end fired", tokrahEndPost);
+            check(
+              "tokrah: live ENDED on the mock",
+              mockApi.live === null || (mockApi.live && mockApi.live.status === "ENDED"),
+            );
+          } else {
+            check(
+              "tokrah: POST /v1/live/:id/end fired",
+              false,
+              "no End live confirm in the end-run ops",
+            );
+            check("tokrah: live ENDED on the mock", false, "no confirm tap");
+          }
+        } else {
+          check("tokrah: POST /v1/live/:id/end fired", false, "no End button");
+          check("tokrah: live ENDED on the mock", false, "no End button");
+        }
+      } else {
+        check(
+          "tokrah: host screen renders after Start Live (End)",
+          false,
+          "no title/age/Start Live in the go-live ops",
+        );
+        check("tokrah: POST /v1/live fired", false, "no go-live coords");
+        check("tokrah: socket live:join fired", false, "no go-live coords");
+        check("tokrah: POST /v1/live/:id/end fired", false, "no go-live coords");
+        check("tokrah: live ENDED on the mock", false, "no go-live coords");
+      }
+    } else {
+      check(
+        "tokrah: go-live screen renders (Go Live + Start Live)",
+        false,
+        "no uncovered tap strip for Start a Live Stream",
+      );
+      check("tokrah: host screen renders after Start Live (End)", false, "no go-live");
+      check("tokrah: POST /v1/live fired", false, "no go-live");
+      check("tokrah: socket live:join fired", false, "no go-live");
+      check("tokrah: POST /v1/live/:id/end fired", false, "no go-live");
+      check("tokrah: live ENDED on the mock", false, "no go-live");
+    }
+    // Windowed screenshot: launch Tokrah and prove the window is on
+    // screen through the real present path, then close it so the
+    // window cannot overlap later checks.
+    const tokrahLaunch = await appdCmd(b, "LAUNCH tokrah", /APPD LAUNCH OK tokrah/);
+    check("tokrah: launches windowed", !!tokrahLaunch);
+    if (tokrahLaunch) {
+      await waitForLog(b.logPath, /HOST app running .* tokrah/, 60000);
+      await sleep(3000);
+      const tokrahShot = await shot(b.qmp, join(OUT, "m9-shot-tokrah.ppm"));
+      // The login screen is a light surface; the window is present
+      // when the shot has a large non-black region above the dock.
+      const tokrahPixels = countColor(tokrahShot, 255, 255, 255, 12, {
+        x0: 0,
+        y0: 32,
+        x1: tokrahShot.width,
+        y1: tokrahShot.height - 96,
+      });
+      check(
+        "tokrah: window pixels on screen (windowed)",
+        tokrahPixels > 10000,
+        `whitePixels=${tokrahPixels}`,
+      );
+      await appdCmd(b, "CLOSE tokrah", /APPD CLOSE OK tokrah/);
+    } else {
+      check("tokrah: window pixels on screen (windowed)", false, "no launch");
+    }
+  } else {
+    check("tokrah: login signs in (Live tab renders)", false, "no login coords");
+    check("tokrah: POST /v1/auth/login fired", false, "no login coords");
+    check("tokrah: POST /v1/post/feed fired (feed fetched)", false, "no login coords");
+    check(
+      "tokrah: feed renders with items (mock post text on screen)",
+      false,
+      "no login coords",
+    );
+    check(
+      "tokrah: go-live screen renders (Go Live + Start Live)",
+      false,
+      "no login coords",
+    );
+    check("tokrah: host screen renders after Start Live (End)", false, "no login coords");
+    check("tokrah: POST /v1/live fired", false, "no login coords");
+    check("tokrah: socket live:join fired", false, "no login coords");
+    check("tokrah: POST /v1/live/:id/end fired", false, "no login coords");
+    check("tokrah: live ENDED on the mock", false, "no login coords");
+    check("tokrah: launches windowed", false, "no login coords");
+    check("tokrah: window pixels on screen (windowed)", false, "no login coords");
+  }
+  await mockApi.stop();
 
   // M9: calculator launch + window-found (S1). The move / resize /
   // clamp drags that used to follow are DELETED: the host no longer

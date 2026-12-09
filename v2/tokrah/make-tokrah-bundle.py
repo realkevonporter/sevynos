@@ -45,6 +45,12 @@ def main():
                     help="also copy the raw hbc here "
                          "(/usr/share/sevyn/tokrah/tokrah.hbc — "
                          "what `sevyn tokrah run` falls back to)")
+    # W6: --renderer fabric writes "renderer": "fabric" into the
+    # manifest, so the loader mounts the bundle through Fabric.
+    # Reconciler bundles omit the field (the loader's default).
+    ap.add_argument("--renderer", default="reconciler",
+                    choices=["reconciler", "fabric"],
+                    help="renderer the bundle was built for")
     args = ap.parse_args()
 
     hbc = Path(args.hbc).read_bytes()
@@ -60,6 +66,8 @@ def main():
         "permissions": ["cli.exec"],
         "bundleHash": sha256_hex(hbc),
     }
+    if args.renderer == "fabric":
+        manifest["renderer"] = "fabric"
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / "tokrah.sevyn"

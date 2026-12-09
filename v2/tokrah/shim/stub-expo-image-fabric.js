@@ -1,0 +1,53 @@
+// SevynOS W6 — expo-image stub, Fabric mode only.
+//
+// In Fabric mode the real RN Image renders remote URIs (B2 #413 —
+// remote image fetch through the host), so expo-image delegates to it
+// instead of rendering the M6 tinted placeholder. The real expo-image
+// package cannot be used: it needs a native ExpoImage module that does
+// not exist on SevynOS.
+//
+// Adapter: expo-image's `contentFit` maps onto RN Image's `resizeMode`
+// (cover -> cover, contain -> contain, fill -> stretch, none -> center,
+// scale-down -> contain — the closest RN mode; there is no scale-down
+// in RN). `contentPosition` has no RN equivalent and is dropped.
+// `transition`, `cachePolicy`, `priority`, `placeholder`, `recyclingKey`
+// and the blurhash props are accepted and ignored — the host has no
+// transition or cache-policy surface. All other props (source, style,
+// onLoad, onError, onLoadStart, onLoadEnd, accessibilityLabel, …) pass
+// through to the real Image unchanged, so Tokrah's feed avatars and
+// post images render through the same path as a plain RN Image.
+//
+// Static methods: prefetch delegates to Image.prefetch (the host
+// fetch + decode path); the cache-clearing methods are no-ops (the
+// host's two-level image cache has no app-visible clear verb yet).
+const React = require("react");
+const { Image } = require("react-native");
+
+const CONTENT_FIT_TO_RESIZE_MODE = {
+  cover: "cover",
+  contain: "contain",
+  fill: "stretch",
+  none: "center",
+  "scale-down": "contain",
+};
+
+function ExpoImage(props) {
+  const { contentFit, contentPosition, ...rest } = props || {};
+  const resizeMode =
+    (contentFit && CONTENT_FIT_TO_RESIZE_MODE[contentFit]) || rest.resizeMode;
+  const imageProps = { ...rest };
+  if (resizeMode !== undefined) imageProps.resizeMode = resizeMode;
+  return React.createElement(Image, imageProps);
+}
+
+ExpoImage.prefetch = (source) =>
+  typeof Image.prefetch === "function" ? Image.prefetch(source) : Promise.resolve(true);
+ExpoImage.clearMemoryCache = () => Promise.resolve(true);
+ExpoImage.clearDiskCache = () => Promise.resolve(true);
+ExpoImage.loadAsync = () => Promise.resolve();
+module.exports = { Image: ExpoImage, default: ExpoImage };
+
+// Mark as an ES module (the real package is ESM with a default
+// export): without this, Babel wraps the stub as { default: exports }
+// and `X.default` resolves to the exports object, not the default.
+Object.defineProperty(module.exports, "__esModule", { value: true });

@@ -114,6 +114,53 @@ is http; a TLS transport is a follow-up); icon glyphs (the font isn't
 loaded on the host — they render as text ops in the mock and as
 missing-glyph boxes on the real host).
 
+## Fabric mode (W6)
+
+`SEVYN_RENDERER=fabric` (or `node build-tokrah.mjs --renderer fabric`)
+bundles Tokrah against the vendored real React Native 0.88.1
+(`v2/rn/vendor/react-native-0.88`) so it mounts through Fabric — the
+same renderer the test apps use. `react-native` and bare
+`react-native/<sub>` specifiers resolve to the vendored tree (via its
+`exports` map); `react-reconciler` resolves to the pinned 0.34.0
+matching 0.88.1; the deep machinery files (RendererProxy, ReactFabric,
+setup-env) resolve for real. Everything else is unchanged: `shim/env.js`
+globals still load (renderer-agnostic), the native-module stubs stay in
+place in both modes (Fabric provides the host components, not the
+Expo/native packages), and InitializeCore / TurboModuleRegistry /
+BatchedBridge are still substituted in both modes (the host provides
+the registry through `Sevyn.getTurboModule`, not a TurboModuleBinding).
+
+Seams that change in Fabric mode:
+
+- `expo-image` delegates to the real RN `Image` (remote URIs work via
+  B2 #413) with a `contentFit` -> `resizeMode` adapter
+  (`shim/stub-expo-image-fabric.js`). Reconciler mode keeps the M6
+  tinted placeholder.
+- `expo-clipboard` delegates to the host Clipboard TurboModule (#397)
+  when one is present, falling back to inert when there is none — in
+  both renderers.
+- `@legendapp/list` is unchanged (it renders eagerly inside a
+  `ScrollView` via a string host type, which resolves through the
+  registered ScrollView descriptor in Fabric too). No virtualization
+  in either mode.
+- The engine.io WebSocket stub stays in both modes — Live works over
+  XHR polling (proven M6). Switching Tokrah Live to the real WebSocket
+  (#417) is a follow-up, not W6 PR 1.
+- `make-tokrah-bundle.py --renderer fabric` writes `"renderer":
+"fabric"` into the manifest, so the loader mounts it through Fabric.
+  Reconciler bundles omit the field (the loader's default).
+
+The manifest's API base is `EXPO_PUBLIC_API_URL` at bundle time
+(Tokrah reads it in `constants/endpoints.ts`, defaulting to
+`https://prod.tokrah.app`). The m9 image sets it to the mock API
+(`http://10.0.2.2:7070`); the nightly sets it to prod.
+
+Dependencies: the Fabric bundle needs W5 #415 (Animated) and the
+TextInput PR merged — Tokrah's UI animates and its login/composer use
+TextInput. The m9 check (`v2/image/m9-check.mjs`, the Tokrah gate)
+drives login -> feed -> go-live -> host -> end live against the mock
+API and launches Tokrah windowed.
+
 ## Building the image
 
 `v2/image/build-m6-image.sh` (extends the M5 script): bundles Tokrah

@@ -16,6 +16,27 @@ if (!TOKRAH_SRC) {
   console.error("build-tokrah.mjs needs TOKRAH_SRC (Tokrah repo root)");
   process.exit(1);
 }
+// W6: --renderer <reconciler|fabric> (also SEVYN_RENDERER): which
+// renderer the bundle targets. `reconciler` (default) resolves
+// react-native to the v2 compat shim (the M6 path). `fabric` resolves
+// react-native to the vendored real 0.88.1 so the bundle mounts
+// through Fabric. Passed through to metro.config.js via the
+// SEVYN_RENDERER env var.
+const _argv = process.argv.slice(2).filter((a) => a !== "--");
+let RENDERER = process.env.SEVYN_RENDERER || "reconciler";
+const _rendererIdx = _argv.indexOf("--renderer");
+if (_rendererIdx !== -1) {
+  RENDERER = _argv[_rendererIdx + 1];
+  _argv.splice(_rendererIdx, 2);
+}
+if (RENDERER !== "reconciler" && RENDERER !== "fabric") {
+  console.error(
+    `--renderer must be "reconciler" or "fabric", got ${JSON.stringify(RENDERER)}`,
+  );
+  process.exit(1);
+}
+process.env.SEVYN_RENDERER = RENDERER;
+
 const TOKRAH_ROOT = path.join(TOKRAH_SRC, "tokrah");
 const requireTokrah = createRequire(path.join(TOKRAH_ROOT, "package.json"));
 const Metro = requireTokrah("@expo/metro/metro/index.js");
@@ -29,9 +50,9 @@ if (!process.env.EXPO_ROUTER_APP_ROOT) {
   process.env.EXPO_ROUTER_APP_ROOT = TOKRAH_ROOT;
 }
 
-const entry = process.argv[2] ? path.resolve(process.argv[2]) : "";
-const out = process.argv[3] ? path.resolve(process.argv[3]) : "";
-const platform = process.argv[4] || "ios";
+const entry = _argv[0] ? path.resolve(_argv[0]) : "";
+const out = _argv[1] ? path.resolve(_argv[1]) : "";
+const platform = _argv[2] || "ios";
 // NOTE: platform 'ios', not a custom 'sevyn': native packages ship
 // .ios/.android files with no .native fallback, so a custom platform
 // fails to resolve them (react-native-screens TabsHost). The shim is
@@ -39,7 +60,9 @@ const platform = process.argv[4] || "ios";
 // nothing about the SevynOS surface — it only picks the iOS variant
 // of platform files, which is the closest to real RN behaviour.
 if (!entry || !out) {
-  console.error("usage: node build-tokrah.mjs <entry.js> <out.js> [platform]");
+  console.error(
+    "usage: node build-tokrah.mjs [--renderer reconciler|fabric] <entry.js> <out.js> [platform]",
+  );
   process.exit(1);
 }
 const t0 = Date.now();
@@ -80,4 +103,6 @@ await Metro.runBuild(config, {
   sourceMapUrl: "bundle.js.map",
   sourceMapOut: out + ".map",
 });
-console.log(`bundled ${entry} -> ${out} in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
+console.log(
+  `bundled ${entry} -> ${out} (renderer=${RENDERER}) in ${((Date.now() - t0) / 1000).toFixed(1)}s`,
+);
