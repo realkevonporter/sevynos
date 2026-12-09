@@ -547,7 +547,14 @@ export function Shell(): React.ReactElement {
   // no renderer settings store is in scope for this port.
   const wallpaperStyle = normalizeWallpaperStyle(readSetting("wallpaperStyle"));
   const wallpaperColor = normalizeWallpaperColor(readSetting("wallpaperColor"));
-  const variant = wallpaperVariantFor(wallpaperStyle, wallpaperColor);
+  // Onboarding (OB-1): first-run setup always paints over the
+  // frost wallpaper (the mockup's forest scene,
+  // wallpaper-variants.ts), not the stored style — the stored
+  // style applies once setup completes and the desktop mounts.
+  // The wallpaper stays outside the gate either way, so the
+  // onboarding panel tints over it.
+  const wallpaperStyleForPaint = onboardingDone ? wallpaperStyle : "frost";
+  const variant = wallpaperVariantFor(wallpaperStyleForPaint, wallpaperColor);
   // Accent (folder/file icon colour): re-read on every render, so
   // a choice picked in Settings applies when Settings closes, the
   // same as the wallpaper above.
@@ -876,7 +883,7 @@ export function Shell(): React.ReactElement {
         backgroundColor: variant.background,
       }}
     >
-      <Wallpaper style={wallpaperStyle} color={wallpaperColor} />
+      <Wallpaper style={wallpaperStyleForPaint} color={wallpaperColor} />
       {/* Onboarding gate (piece 2): the wallpaper stays outside the
           branch, so first-run setup paints over it; the top bar,
           desktop, dock, and AI live only in the desktop
@@ -1141,7 +1148,11 @@ export function Shell(): React.ReactElement {
           ) : null}
         </React.Fragment>
       ) : (
-        <Onboarding onComplete={() => setOnboardingDone(true)} />
+        <Onboarding
+          onComplete={() => setOnboardingDone(true)}
+          mode={mode}
+          accent={accent}
+        />
       )}
     </View>
   );

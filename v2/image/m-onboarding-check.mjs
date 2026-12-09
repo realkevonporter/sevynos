@@ -1,4 +1,4 @@
-// SevynOS v2 onboarding — walking-skeleton check (piece 2).
+// SevynOS v2 onboarding — walking-skeleton check (piece 2 + P6 + OB-1 frame).
 //
 // Boots the M9 image with a fresh UNSEEDED data disk (no --seed-dir:
 // the seed would mask the Hello assertion) and NO sevyn.onboarding=0
@@ -6,12 +6,15 @@
 // so this is the one boot that must show first-run setup.
 //
 // Four kernel boots, all at 1920x1080:
-//   1. hello: Hello appears (Continue violet, no top bar, no dock);
+//   1. hello: Hello appears (Get Started violet 52px, no top bar, no dock);
 //      power off on Hello, flag never written.
-//   2. resume-hello: Hello again (the no-write resume); tap Continue
-//      -> "You're ready" appears; power off on Ready.
-//   3. resume-ready: "You're ready" again (the furthest-step
-//      resume); tap Start -> the desktop mounts; power off.
+//   2. resume-hello: Hello again (the no-write resume); tap Get Started
+//      -> the passcode pad appears (P6); enter 123456 twice (entry
+//      + confirm) -> the passcode is set (`EXEC sevyn lock
+//      set-passcode` in the serial log) -> "You are Ready" appears;
+//      power off on Ready.
+//   3. resume-ready: "You are Ready" again (the furthest-step
+//      resume); tap Get Started -> the desktop mounts; power off.
 //   4. desktop: the desktop directly, no Hello.
 // After the last poweroff the flags are read back from
 // /data/settings.json via debugfs (when the runner has it —
@@ -21,13 +24,16 @@
 // Screen identity is proven by pixels, not ops: the shell runs
 // windowed under Weston and the host logs compact ops ONLY in
 // headless mode, so there is no ops text to read here. The button
-// is the violet box (found by pixel scan); the screen is the title
-// glyphs above it (Hello "SevynOS" vs Ready "You're ready" count
-// differently); and each click is proven by the settings write it
-// produces (`EXEC sevyn settings set onboardingStep 1` after
-// Continue, `... onboardingCompleted 1` after Start) in the serial
-// log. A click on the wrong screen writes the wrong key, so the
-// EXEC line retroactively proves which screen was showing.
+// is the violet box (found by pixel scan); the screen is the white
+// content above it (Hello's giant "Hello" vs Ready's summary rows
+// count differently); the passcode screen is the pad (its digit
+// buttons are a solid #1c2333, found by pixel scan); and each click
+// is proven by the settings write it produces (`EXEC sevyn settings
+// set onboardingStep passcode` after Get Started, `EXEC sevyn lock
+// set-passcode` after the pad, `... onboardingCompleted 1` after
+// Get Started on Ready) in the serial log. A click on the wrong
+// screen writes the wrong key, so the EXEC line retroactively proves
+// which screen was showing.
 //
 // This is the check-harness path, not the shippable flow: it reaches
 // the desktop without the Terms step (mandatory per scope D4), which
@@ -579,21 +585,23 @@ async function screenSettled(b, timeoutMs = 30000) {
 // --headless` — m9-check.mjs:1857). The shell never emits ops, so a
 // check that locates the onboarding buttons by ops text waits
 // forever: the first run of this check failed exactly that way
-// (zero ops lines in all four boot logs, while the violet Continue
+// (zero ops lines in all four boot logs, while the violet Get Started
 // button painted at the exact expected geometry). The m-checks'
 // established pattern for shell UI is pixels (m2/m9 locate the
 // desktop by pixel counts), and the flow-advancement proof is the
 // guest's own serial log: every settings write is a Sevyn.exec,
 // which the host logs as `EXEC sevyn settings set <key> <value>`.
 // So: the button is the violet box (found by pixel scan, clicked
-// at its centre, press confirmed by the host's "HOST pointer down"
-// marker), and the screen is identified by the title glyphs above
-// it — Hello's title is "SevynOS", Ready's is "You're ready", and
-// their white-pixel counts in the title band differ — plus the
-// EXEC write the click produces (onboardingStep after Continue,
-// onboardingCompleted after Start). A click on the wrong screen
-// writes the wrong key, so the EXEC line retroactively proves
-// which screen was showing.
+// at its right end — the primary button is the rightmost violet
+// element; the footer's current-step dot is violet too and sits
+// left of it, so the box centre can miss the button), and the
+// screen is identified by the white content above it — Hello's
+// giant "Hello" vs Ready's summary rows, whose white-pixel counts
+// in the title band differ — plus the EXEC write the click produces
+// (onboardingStep after Get Started, onboardingCompleted after Get
+// Started on Ready). A click on the wrong screen writes the wrong
+// key, so the EXEC line retroactively proves which screen was
+// showing.
 
 // --- Pointer input (as m9-check) ---
 async function moveAbs(qmp, W, H, x, y) {
@@ -647,12 +655,16 @@ async function pointerClick(qmp, W, H, x, y, logPath = null) {
 }
 
 // --- Onboarding assertions ---
-// The violet accent (#5B5BD6) is the Continue / Start button fill.
-// The default wallpaper's auras composite far from it (the violet
-// aura reads ~(33,38,63) over the #06080F base), so a full-frame
-// violet box is the button. The search is bounded to the central
-// card region anyway.
-const VIOLET = [91, 91, 214];
+// The violet accent is the Get Started button fill: the OS dark
+// violet #8B8BFF (tokens.js — the button follows accentFill() for
+// the live mode + accent; onboarding runs dark by default). The
+// frost photo has no pixel near it (verified: 0 matches at tol 10
+// in the button region), so a full-frame violet box is the button
+// plus the footer's current-step dot (same fill, left of the
+// button — the box spans both, which is why clicks aim at its
+// right end). The search is bounded to the central card region
+// anyway.
+const VIOLET = [139, 139, 255];
 async function violetButton(b) {
   const shotPath = join(OUT, `m-onboarding-shot-${b.tag}.ppm`);
   const img = await shot(b.qmp, shotPath);
@@ -680,15 +692,80 @@ async function waitForViolet(b, timeoutMs = 120000) {
   }
   return null;
 }
-// White title glyphs above the button (Onboarding.tsx: 16px bold
-// #ffffff title, 14px #9ca3af body below it). The title sits in the
-// band [box.y-95, box.y-50]: Hello's title is at box.y-74..-54 and
-// Ready's at box.y-90..-70 (Ready's two-line body pushes the card
-// taller), so the band covers both. Only near-white pixels count —
-// the #9ca3af body (156,163,175) and the #1f2937 card fall below the
-// threshold, so the count is the title glyphs alone. "SevynOS" (7
-// glyphs) and "You're ready" (11 non-space glyphs) count
-// differently, so the number identifies the screen.
+// --- Passcode pad (P6, Onboarding.tsx) ---
+// The pad's digit buttons are a solid #1c2333 (the lock screen's
+// LOCK_BUTTON_BG — the same finder colour, the same 3x4 grid). The
+// tolerance MUST be exact (0): the panel is now a translucent
+// tint (rgba(15,20,34,.68)) over the frost photo, and the tinted
+// photo matches the pad colour at tol 3 on 108 pixels inside the
+// panel (first at 921,696) — a tol-3 bounding box would span the
+// panel, not the pad. At tol 0 the tint never matches exactly
+// (verified: 0 exact matches over the whole panel rect) while the
+// pad buttons' opaque interiors are exactly #1c2333.
+const PAD_COLOR = [28, 35, 51];
+async function padButton(b) {
+  const shotPath = join(OUT, `m-onboarding-shot-${b.tag}.ppm`);
+  const img = await shot(b.qmp, shotPath);
+  const box = colorBox(img, PAD_COLOR[0], PAD_COLOR[1], PAD_COLOR[2], 0, {
+    x0: 600,
+    y0: 100,
+    x1: 1320,
+    y1: 980,
+  });
+  return { img, box };
+}
+async function waitForPad(b, timeoutMs = 120000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const r = await padButton(b);
+      if (r.box) return r;
+    } catch {
+      // No readable frame yet; keep polling.
+    }
+    await sleep(1000);
+  }
+  return null;
+}
+// The pad grid (Onboarding.tsx PAD_ROWS): 1-9 in reading order,
+// then an empty cell, 0, DEL. A cell's centre, from the pad box:
+// each button is 96px with a 12px margin inside a 120px cell, so
+// the grid origin sits 12px above-left of the colour box and a
+// cell is (box.w + 24) / 3 wide, (box.h + 24) / 4 high.
+const PAD_GRID = {
+  1: [0, 0],
+  2: [0, 1],
+  3: [0, 2],
+  4: [1, 0],
+  5: [1, 1],
+  6: [1, 2],
+  7: [2, 0],
+  8: [2, 1],
+  9: [2, 2],
+  0: [3, 1],
+};
+function padCell(box, digit) {
+  const [row, col] = PAD_GRID[digit];
+  const cellW = (box.w + 24) / 3;
+  const cellH = (box.h + 24) / 4;
+  return {
+    x: box.x - 12 + (col + 0.5) * cellW,
+    y: box.y - 12 + (row + 0.5) * cellH,
+  };
+}
+// White content above the button (Onboarding.tsx: Hello's giant
+// 110px solid-white "Hello", Ready's 32px title + summary rows
+// with white values). The band [box.y-95, box.y-50] catches the
+// lower part of "Hello" on Hello (the button sits 24px + sub below
+// it) and the bottom summary rows on Ready (the rows sit between
+// the sub and the footer) — the two screens count very
+// differently, so the number identifies the screen. Only
+// near-white pixels count — the #9ca3af sub (156,163,175) and the
+// tinted panel fall below the threshold, so the count is the white
+// content alone. The tinted frost behind the panel is a constant
+// offset in both counts (same wallpaper, same panel position), so
+// the Hello-vs-Ready difference and the Hello boot1/boot2
+// equality below still hold.
 function titlePixels(img, box) {
   const { width: W, pixels } = img;
   let n = 0;
@@ -839,10 +916,10 @@ async function main() {
   await bootReady(b);
   const helloShot = await waitForViolet(b);
   check(
-    "boot1 hello: Continue button paints violet (44px high)",
+    "boot1 hello: Get Started button paints violet (52px high)",
     !!helloShot?.box &&
-      helloShot.box.h >= 40 &&
-      helloShot.box.h <= 48 &&
+      helloShot.box.h >= 48 &&
+      helloShot.box.h <= 56 &&
       helloShot.box.w >= 300,
     helloShot?.box
       ? `${helloShot.box.w}x${helloShot.box.h} at ${helloShot.box.x},${helloShot.box.y}`
@@ -863,18 +940,18 @@ async function main() {
   );
   const helloTitlePx = helloShot?.box ? titlePixels(helloShot.img, helloShot.box) : -1;
   check(
-    "boot1 hello: title glyphs above the button",
+    "boot1 hello: white content above the button",
     helloTitlePx > 0,
     `${helloTitlePx}`,
   );
   check(
-    "boot1 hello: no settings write before Continue",
+    "boot1 hello: no settings write before Get Started",
     !logHas(b, /EXEC sevyn settings set /),
   );
   const off1 = await powerOff(b);
   check("boot1 hello: guest powers off on Hello", off1);
 
-  // --- Boot 2: Hello again (no-write resume); Continue -> Ready. ---
+  // --- Boot 2: Hello again (no-write resume); Get Started -> passcode -> Ready. ---
   b = await boot("resume-hello");
   await connectSockets(b);
   await bootReady(b);
@@ -917,23 +994,68 @@ async function main() {
     );
     const stepWrite = await waitForExec(
       b,
-      /EXEC sevyn settings set onboardingStep 1/,
+      /EXEC sevyn settings set onboardingStep passcode/,
       60000,
       before,
     );
-    check("boot2 ready: Continue wrote onboardingStep 1", !!stepWrite);
+    check("boot2 ready: Get Started wrote onboardingStep passcode", !!stepWrite);
   } else {
-    check("boot2 ready: Continue wrote onboardingStep 1", false, "no button to click");
+    check(
+      "boot2 ready: Get Started wrote onboardingStep passcode",
+      false,
+      "no button to click",
+    );
+  }
+  // --- P6: the passcode step sits between Hello and Ready. ---
+  // Get Started shows the pad (no violet button on this screen — the
+  // pad auto-submits at six confirm digits, the lock screen's
+  // auto-verify shape). Drive 123456 twice (entry + confirm) and
+  // prove the set by the EXEC line it produces.
+  const padShot = await waitForPad(b);
+  check(
+    "boot2 passcode: pad paints after Get Started (3x4 grid of #1c2333)",
+    !!padShot?.box &&
+      padShot.box.w >= 300 &&
+      padShot.box.w <= 380 &&
+      padShot.box.h >= 420 &&
+      padShot.box.h <= 500,
+    padShot?.box
+      ? `${padShot.box.w}x${padShot.box.h} at ${padShot.box.x},${padShot.box.y}`
+      : "no pad box",
+  );
+  if (padShot?.box) {
+    const beforePad = logLines(b.logPath).length;
+    for (const d of "123456123456") {
+      const cell = padCell(padShot.box, d);
+      await pointerClick(b.qmp, 1920, 1080, cell.x, cell.y, b.logPath);
+    }
+    const setWrite = await waitForExec(
+      b,
+      /EXEC sevyn lock set-passcode/,
+      60000,
+      beforePad,
+    );
+    check("boot2 passcode: entry + confirm ran set-passcode", !!setWrite);
+    const step2Write = await waitForExec(
+      b,
+      /EXEC sevyn settings set onboardingStep ready/,
+      60000,
+      beforePad,
+    );
+    check("boot2 passcode: set wrote onboardingStep ready", !!step2Write);
+  } else {
+    check("boot2 passcode: entry + confirm ran set-passcode", false, "no pad to tap");
+    check("boot2 passcode: set wrote onboardingStep ready", false, "no pad to tap");
   }
   const readyShot = await waitForViolet(b);
   const readyTitlePx = readyShot?.box ? titlePixels(readyShot.img, readyShot.box) : -1;
   check(
-    "boot2 ready: 'You're ready' after Continue (title changed)",
+    "boot2 ready: 'You are Ready' after Get Started (content changed)",
     readyShot?.box && readyTitlePx > 0 && readyTitlePx !== helloTitlePx,
     `ready=${readyTitlePx} hello=${helloTitlePx}`,
   );
   check(
-    "boot2 ready: Start button paints violet (44px high)",
+    "boot2 ready: Get Started button paints violet (44px high)",
     !!readyShot?.box &&
       readyShot.box.h >= 40 &&
       readyShot.box.h <= 48 &&
@@ -943,13 +1065,13 @@ async function main() {
       : "no violet box",
   );
   // The step flag must be on disk before the poweroff below: the
-  // guest wrote it when Continue landed, but ext4 may still hold it
+  // guest wrote it when Get Started landed, but ext4 may still hold it
   // in the page cache (5 s commit interval).
   await sleep(10000);
   const off2 = await powerOff(b);
   check("boot2 ready: guest powers off on Ready", off2);
 
-  // --- Boot 3: Ready again (furthest-step resume); Start -> desktop. ---
+  // --- Boot 3: Ready again (furthest-step resume); Get Started -> desktop. ---
   b = await boot("resume-ready");
   await connectSockets(b);
   await bootReady(b);
@@ -958,7 +1080,7 @@ async function main() {
     ? titlePixels(readyAgainShot.img, readyAgainShot.box)
     : -1;
   check(
-    "boot3 resume: 'You're ready' again after poweroff on Ready",
+    "boot3 resume: 'You are Ready' again after poweroff on Ready",
     !!readyAgainShot?.box && readyAgainTitlePx > 0,
     readyAgainShot?.box ? `titlePx=${readyAgainTitlePx}` : "no violet box",
   );
@@ -969,11 +1091,14 @@ async function main() {
   );
   if (readyAgainShot?.box) {
     const before = logLines(b.logPath).length;
+    // Click the RIGHT end of the violet box: the box spans the
+    // footer's current-step dot (left) + the Get Started button
+    // (right), so the centre misses the button.
     await pointerClick(
       b.qmp,
       1920,
       1080,
-      readyAgainShot.box.x + readyAgainShot.box.w / 2,
+      readyAgainShot.box.x + readyAgainShot.box.w - 20,
       readyAgainShot.box.y + readyAgainShot.box.h / 2,
       b.logPath,
     );
@@ -983,16 +1108,16 @@ async function main() {
       60000,
       before,
     );
-    check("boot3 desktop: Start wrote onboardingCompleted 1", !!doneWrite);
+    check("boot3 desktop: Get Started wrote onboardingCompleted 1", !!doneWrite);
   } else {
     check(
-      "boot3 desktop: Start wrote onboardingCompleted 1",
+      "boot3 desktop: Get Started wrote onboardingCompleted 1",
       false,
       "no button to click",
     );
   }
   const settled3 = await screenSettled(b, 60000);
-  check("boot3 desktop: top bar + dock settle after Start", !!settled3);
+  check("boot3 desktop: top bar + dock settle after Get Started", !!settled3);
   check(
     "boot3 desktop: desktop is full screen at 1920x1080",
     !!settled3 && settled3.width === 1920 && settled3.height === 1080,
@@ -1028,8 +1153,8 @@ async function main() {
       JSON.stringify(settings),
     );
     check(
-      "flags: onboardingStep is 1 on disk",
-      settings.onboardingStep === "1",
+      "flags: onboardingStep is ready on disk",
+      settings.onboardingStep === "ready",
       JSON.stringify(settings),
     );
   } else {

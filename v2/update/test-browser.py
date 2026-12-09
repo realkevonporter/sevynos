@@ -1369,7 +1369,7 @@ def main():
     # left behind, no torn half).
     onboarding_cases = [
         ("onboardingCompleted", "1", "0"),
-        ("onboardingStep", "4", "0"),
+        ("onboardingStep", "passcode", "hello"),
         ("language", "en-US", "en"),
         ("region", "GB", "US"),
         ("timezone", "Europe/London", "UTC"),
@@ -1395,6 +1395,17 @@ def main():
               r.returncode == 0
               and r.stdout.strip() == f"{key}={good}",
               r.stdout + r.stderr)
+    # Legacy digits still round-trip: a device mid-flow when the
+    # step IDs landed keeps its step (the shell maps the digit to
+    # its step on read). They are readable, never written again.
+    r = run_cli(binary, ["settings", "set", "onboardingStep", "1"],
+                settings_env)
+    check("settings set: legacy onboardingStep=1 still exits 0",
+          r.returncode == 0, r.stdout + r.stderr)
+    r = run_cli(binary, ["settings", "get", "onboardingStep"], settings_env)
+    check("settings get: legacy onboardingStep=1 reads back",
+          r.returncode == 0 and r.stdout.strip() == "onboardingStep=1",
+          r.stdout + r.stderr)
     # Invalid values are refused and leave the stored value alone.
     invalid_cases = [
         ("onboardingCompleted", "2"),
