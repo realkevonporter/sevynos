@@ -1,4 +1,4 @@
-// SevynOS v2 onboarding — walking-skeleton check (piece 2).
+// SevynOS v2 onboarding — walking-skeleton check (piece 2 + P6).
 //
 // Boots the M9 image with a fresh UNSEEDED data disk (no --seed-dir:
 // the seed would mask the Hello assertion) and NO sevyn.onboarding=0
@@ -9,7 +9,10 @@
 //   1. hello: Hello appears (Continue violet, no top bar, no dock);
 //      power off on Hello, flag never written.
 //   2. resume-hello: Hello again (the no-write resume); tap Continue
-//      -> "You're ready" appears; power off on Ready.
+//      -> the passcode pad appears (P6); enter 123456 twice (entry
+//      + confirm) -> the passcode is set (`EXEC sevyn lock
+//      set-passcode` in the serial log) -> "You're ready" appears;
+//      power off on Ready.
 //   3. resume-ready: "You're ready" again (the furthest-step
 //      resume); tap Start -> the desktop mounts; power off.
 //   4. desktop: the desktop directly, no Hello.
@@ -23,11 +26,14 @@
 // headless mode, so there is no ops text to read here. The button
 // is the violet box (found by pixel scan); the screen is the title
 // glyphs above it (Hello "SevynOS" vs Ready "You're ready" count
-// differently); and each click is proven by the settings write it
-// produces (`EXEC sevyn settings set onboardingStep 1` after
-// Continue, `... onboardingCompleted 1` after Start) in the serial
-// log. A click on the wrong screen writes the wrong key, so the
-// EXEC line retroactively proves which screen was showing.
+// differently); the passcode screen is the pad (its digit buttons
+// are a solid #1c2333, found by pixel scan); and each click is
+// proven by the settings write it produces (`EXEC sevyn settings
+// set onboardingStep 1` after Continue, `EXEC sevyn lock
+// set-passcode` after the pad, `... onboardingCompleted 1` after
+// Start) in the serial log. A click on the wrong screen writes the
+// wrong key, so the EXEC line retroactively proves which screen was
+// showing.
 //
 // This is the check-harness path, not the shippable flow: it reaches
 // the desktop without the Terms step (mandatory per scope D4), which
@@ -680,6 +686,65 @@ async function waitForViolet(b, timeoutMs = 120000) {
   }
   return null;
 }
+// --- Passcode pad (P6, Onboarding.tsx) ---
+// The pad's digit buttons are a solid #1c2333 (the lock screen's
+// LOCK_BUTTON_BG — the same finder colour, the same 3x4 grid). The
+// tolerance MUST stay tight (3): the card surface is #1f2937
+// (31,41,55), whose channels sit 3/6/4 from the pad colour — a
+// tol of 6 would match the whole card and return the card's box,
+// not the pad's. At tol 3 the card fails on green, and the pad's
+// opaque interior still matches exactly.
+const PAD_COLOR = [28, 35, 51];
+async function padButton(b) {
+  const shotPath = join(OUT, `m-onboarding-shot-${b.tag}.ppm`);
+  const img = await shot(b.qmp, shotPath);
+  const box = colorBox(img, PAD_COLOR[0], PAD_COLOR[1], PAD_COLOR[2], 3, {
+    x0: 600,
+    y0: 100,
+    x1: 1320,
+    y1: 980,
+  });
+  return { img, box };
+}
+async function waitForPad(b, timeoutMs = 120000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const r = await padButton(b);
+      if (r.box) return r;
+    } catch {
+      // No readable frame yet; keep polling.
+    }
+    await sleep(1000);
+  }
+  return null;
+}
+// The pad grid (Onboarding.tsx PAD_ROWS): 1-9 in reading order,
+// then an empty cell, 0, DEL. A cell's centre, from the pad box:
+// each button is 96px with a 12px margin inside a 120px cell, so
+// the grid origin sits 12px above-left of the colour box and a
+// cell is (box.w + 24) / 3 wide, (box.h + 24) / 4 high.
+const PAD_GRID = {
+  1: [0, 0],
+  2: [0, 1],
+  3: [0, 2],
+  4: [1, 0],
+  5: [1, 1],
+  6: [1, 2],
+  7: [2, 0],
+  8: [2, 1],
+  9: [2, 2],
+  0: [3, 1],
+};
+function padCell(box, digit) {
+  const [row, col] = PAD_GRID[digit];
+  const cellW = (box.w + 24) / 3;
+  const cellH = (box.h + 24) / 4;
+  return {
+    x: box.x - 12 + (col + 0.5) * cellW,
+    y: box.y - 12 + (row + 0.5) * cellH,
+  };
+}
 // White title glyphs above the button (Onboarding.tsx: 16px bold
 // #ffffff title, 14px #9ca3af body below it). The title sits in the
 // band [box.y-95, box.y-50]: Hello's title is at box.y-74..-54 and
@@ -874,7 +939,7 @@ async function main() {
   const off1 = await powerOff(b);
   check("boot1 hello: guest powers off on Hello", off1);
 
-  // --- Boot 2: Hello again (no-write resume); Continue -> Ready. ---
+  // --- Boot 2: Hello again (no-write resume); Continue -> passcode -> Ready. ---
   b = await boot("resume-hello");
   await connectSockets(b);
   await bootReady(b);
@@ -924,6 +989,47 @@ async function main() {
     check("boot2 ready: Continue wrote onboardingStep 1", !!stepWrite);
   } else {
     check("boot2 ready: Continue wrote onboardingStep 1", false, "no button to click");
+  }
+  // --- P6: the passcode step sits between Hello and Ready. ---
+  // Continue shows the pad (no violet button on this screen — the
+  // pad auto-submits at six confirm digits, the lock screen's
+  // auto-verify shape). Drive 123456 twice (entry + confirm) and
+  // prove the set by the EXEC line it produces.
+  const padShot = await waitForPad(b);
+  check(
+    "boot2 passcode: pad paints after Continue (3x4 grid of #1c2333)",
+    !!padShot?.box &&
+      padShot.box.w >= 300 &&
+      padShot.box.w <= 380 &&
+      padShot.box.h >= 420 &&
+      padShot.box.h <= 500,
+    padShot?.box
+      ? `${padShot.box.w}x${padShot.box.h} at ${padShot.box.x},${padShot.box.y}`
+      : "no pad box",
+  );
+  if (padShot?.box) {
+    const beforePad = logLines(b.logPath).length;
+    for (const d of "123456123456") {
+      const cell = padCell(padShot.box, d);
+      await pointerClick(b.qmp, 1920, 1080, cell.x, cell.y, b.logPath);
+    }
+    const setWrite = await waitForExec(
+      b,
+      /EXEC sevyn lock set-passcode/,
+      60000,
+      beforePad,
+    );
+    check("boot2 passcode: entry + confirm ran set-passcode", !!setWrite);
+    const step2Write = await waitForExec(
+      b,
+      /EXEC sevyn settings set onboardingStep 2/,
+      60000,
+      beforePad,
+    );
+    check("boot2 passcode: set wrote onboardingStep 2", !!step2Write);
+  } else {
+    check("boot2 passcode: entry + confirm ran set-passcode", false, "no pad to tap");
+    check("boot2 passcode: set wrote onboardingStep 2", false, "no pad to tap");
   }
   const readyShot = await waitForViolet(b);
   const readyTitlePx = readyShot?.box ? titlePixels(readyShot.img, readyShot.box) : -1;
@@ -1028,8 +1134,8 @@ async function main() {
       JSON.stringify(settings),
     );
     check(
-      "flags: onboardingStep is 1 on disk",
-      settings.onboardingStep === "1",
+      "flags: onboardingStep is 2 on disk",
+      settings.onboardingStep === "2",
       JSON.stringify(settings),
     );
   } else {

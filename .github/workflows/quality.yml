@@ -387,6 +387,8 @@ jobs:
         run: npm run typecheck --prefix v2/shell
       - name: Run the minimal lock bundle test (mock host)
         run: node v2/shell/test/lock-minimal-test.js
+      - name: Run the onboarding passcode step test (mock host)
+        run: node v2/shell/test/onboarding-passcode-test.js
 
   # Sevyn ID record (PR 1): the token record + `sevyn id` verbs.
   # Compiles sevyn.c (links -lssl -lcrypto for the TLS exchange)
