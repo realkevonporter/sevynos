@@ -606,7 +606,9 @@ find_package(OpenSSL REQUIRED)
 # --- SevynOS platform layer (B1b/B1c/B1d/B1e/B2) -------------------------------
 # The Fabric bootstrap + SchedulerDelegate + TextLayoutManager +
 # EventBeat (B1b) + the mount application (B1c: ShadowViewMutation →
-# DrawOps) + the ImageManager (B1d: PNG + JPEG decoding for <Image>)
+# DrawOps) + the ImageManager (B1d: PNG + JPEG decoding for <Image>;
+# M2: + WebP via vendored webpdec.h — still images plus the first
+# frame of an animated WebP)
 # + the frame clock (B1e: AnimationChoreographer driven from
 # the present path, v2/rn/host/fabric/sevyn-*.cc) + the remote image
 # fetch (B2: HTTPS GET for <Image source={{uri: 'https://...'}}>,
@@ -630,8 +632,14 @@ add_library(sevyn_fabric STATIC
   sevyn-frame-clock.cc
   sevyn-mount.cc
   sevyn-image-manager.cc
+  ../third_party/webpdec-impl.cc
   sevyn-http-fetch.cc
 )
 target_link_libraries(sevyn_fabric PUBLIC fabric PRIVATE PNG::PNG OpenSSL::SSL OpenSSL::Crypto)
 target_include_directories(sevyn_fabric PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
+# SEVYN_HAVE_WEBP=1: image-decode.h decodes WebP; the implementation TU
+# (webpdec-impl.cc, above) is compiled into this target, so the host
+# resolves its WebP calls from libfabric.a. The inline image builds
+# never define it and never compile the TU, so they build without WebP.
+target_compile_definitions(sevyn_fabric PRIVATE SEVYN_HAVE_WEBP=1)
 target_compile_reactnative_options(sevyn_fabric PRIVATE)

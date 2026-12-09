@@ -14,6 +14,26 @@
 // already in the image for camd, but wiring it into the host would
 // touch all 11 inline host builds in v2/image/build-m*-image.sh plus
 // their workflow apt lists — a follow-up for Kevon's call, not B1d.
+// WebP is decoded by the vendored webpdec.h (M2: libwebp 1.6.0's
+// decode + demux path, amalgamated into one header — see
+// v2/rn/host/third_party/README.md). It is vendored as one header for
+// the same reason as stb_image: a system libwebp would need -lwebp in
+// the host link of all 11 inline builds plus their workflow apt lists,
+// and libavcodec is not an option (ffmpeg is built from source only
+// in the m13 image build, so CI's host-compile has no libavcodec to
+// link). Still WebP decodes via the simple API; an animated WebP is
+// refused by the simple API, so it falls back to the demux/anim API
+// for the first frame only (same v1 rule as GIF in M3 — no animation
+// playback).
+// The WebP branch is active only when SEVYN_HAVE_WEBP is defined
+// (build-host.sh, the Fabric CMake target, and the unit-test compile
+// define it; the 11 inline image builds do not — they build without
+// WebP). webpdec.h is written for exactly one implementation TU (its
+// public API has external linkage, including the VP8GetCPUInfo dispatch
+// variable, so it cannot live in this header, which is included by
+// several TUs): the one implementation TU is
+// v2/rn/host/third_party/webpdec-impl.cc, compiled into libfabric.a,
+// and the host binary resolves its WebP calls from the archive.
 // The backend lives behind decodeImageFile/decodeImageBytes, so the
 // swap touches this file only. stb_image covers JPEG baseline +
 // progressive, 8-bit (12-bit/arithmetic JPEGs are not supported —
@@ -52,6 +72,22 @@
 #define STBI_ONLY_JPEG
 #include "third_party/stb_image.h"
 #pragma GCC diagnostic pop
+
+// webpdec.h: the vendored WebP decoder (libwebp 1.6.0, see
+// v2/rn/host/third_party/README.md). Declarations only here — the
+// implementation lives in third_party/webpdec-impl.cc (the one
+// implementation TU; see the header comment). The diagnostic pragmas
+// mirror the stb include (the declarations are -Wall-clean, but the
+// Fabric target builds with -Werror and the header is large — fail
+// loud here, not 40 minutes into a build, if that ever changes).
+#ifdef SEVYN_HAVE_WEBP
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wall"
+#pragma GCC diagnostic ignored "-Wextra"
+#pragma GCC diagnostic ignored "-Wunused-function"
+#include "third_party/webpdec.h"
+#pragma GCC diagnostic pop
+#endif
 
 namespace sevyn {
 
@@ -165,11 +201,74 @@ inline bool decodeJpegBytes(const uint8_t* data, size_t size,
   return ok;
 }
 
+#ifdef SEVYN_HAVE_WEBP
+// WebP magic: a RIFF container with "WEBP" at offset 8 (lossy VP8,
+// lossless VP8L and the VP8X extended container all share it).
+inline bool isWebp(const uint8_t* data, size_t size) {
+  return size >= 12 && std::memcmp(data, "RIFF", 4) == 0 &&
+      std::memcmp(data + 8, "WEBP", 4) == 0;
+}
+
+// WebP via vendored webpdec.h (libwebp 1.6.0). WebPGetFeatures reads
+// the dims first so the size guard runs before any pixel allocation.
+// Still WebP decodes with the simple API (WebPDecodeRGBA allocates
+// the w*h*4 buffer, freed with WebPFree). Animated WebP is refused
+// by the simple API (verified: it returns NULL on has_animation
+// files, while the anim API succeeds) — so an animated file falls
+// back to the demux/anim API for the first frame only (same v1 rule
+// as GIF in M3; the frame buffer is owned by the decoder, so it is
+// copied out before the decoder is deleted).
+inline bool decodeWebpBytes(const uint8_t* data, size_t size,
+                            DecodedImage& out) {
+  WebPBitstreamFeatures features;
+  if (WebPGetFeatures(data, size, &features) != VP8_STATUS_OK)
+    return false;
+  int w = features.width;
+  int h = features.height;
+  if (w <= 0 || h <= 0 || w > kMaxImageDimension ||
+      h > kMaxImageDimension ||
+      (long long)w * h > kMaxImagePixels)
+    return false;
+  uint8_t* pixels = WebPDecodeRGBA(data, size, &w, &h);
+  if (pixels) {
+    out.w = w;
+    out.h = h;
+    out.rgba.assign(pixels, pixels + (size_t)w * h * 4);
+    WebPFree(pixels);
+    return true;
+  }
+  if (!features.has_animation)
+    return false;
+  WebPData wd{data, size};
+  WebPAnimDecoderOptions opts;
+  WebPAnimDecoderOptionsInit(&opts);
+  opts.color_mode = MODE_RGBA;
+  WebPAnimDecoder* dec = WebPAnimDecoderNew(&wd, &opts);
+  if (!dec)
+    return false;
+  WebPAnimInfo info;
+  uint8_t* frame = nullptr;
+  int timestamp = 0;
+  bool ok = false;
+  if (WebPAnimDecoderGetInfo(dec, &info) &&
+      info.canvas_width == (uint32_t)w &&
+      info.canvas_height == (uint32_t)h &&
+      WebPAnimDecoderGetNext(dec, &frame, &timestamp) && frame) {
+    out.w = w;
+    out.h = h;
+    out.rgba.assign(frame, frame + (size_t)w * h * 4);
+    ok = true;
+  }
+  WebPAnimDecoderDelete(dec);
+  return ok;
+}
+#endif
+
 } // namespace detail
 
 // Decode from memory, sniffing the format from the magic bytes — the
-// file extension never matters. False when the bytes are neither PNG
-// nor JPEG, or the image is corrupt / over the size guard.
+// file extension never matters. False when the bytes are neither PNG,
+// JPEG nor WebP, or the image is corrupt / over the size guard.
 inline bool decodeImageBytes(const uint8_t* data, size_t size,
                              DecodedImage& out) {
   if (data == nullptr || size == 0 || size > 0x7fffffff)
@@ -178,6 +277,10 @@ inline bool decodeImageBytes(const uint8_t* data, size_t size,
     return detail::decodePngBytes(data, size, out);
   if (detail::isJpeg(data, size))
     return detail::decodeJpegBytes(data, size, out);
+#ifdef SEVYN_HAVE_WEBP
+  if (detail::isWebp(data, size))
+    return detail::decodeWebpBytes(data, size, out);
+#endif
   return false;
 }
 

@@ -114,10 +114,10 @@ export function isVideoName(name: string): boolean {
   return VIDEO_EXTS.indexOf(extensionOf(name)) >= 0;
 }
 
-/** PNG + JPEG decode via the shared image-decode.h (B1d #392: PNG via libpng, JPEG via vendored stb_image). WebP/GIF still have no decoder (M2/M3). */
+/** PNG + JPEG + WebP decode via the shared image-decode.h (B1d #392: PNG via libpng, JPEG via vendored stb_image; M2: WebP via vendored webpdec.h — still images plus the first frame of an animated WebP). GIF still has no decoder (M3). */
 export function isDecodableName(name: string): boolean {
   const ext = extensionOf(name);
-  return ext === "png" || ext === "jpg" || ext === "jpeg";
+  return ext === "png" || ext === "jpg" || ext === "jpeg" || ext === "webp";
 }
 
 function validDate(year: number, month: number, day: number): PhotoDate | null {

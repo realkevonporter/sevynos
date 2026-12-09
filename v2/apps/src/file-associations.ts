@@ -10,11 +10,11 @@
 //   - audio goes to Music, for the formats audiod decodes
 //     (.mp3/.wav/.flac/.ogg — .m4a is NOT decoded, so it is
 //     unmapped on purpose; see the gap note in the PR body);
-//   - .png/.jpg/.jpeg go to Photos: the shared image-decode.h
-//     (B1d #392) decodes PNG (libpng) and JPEG (vendored
-//     stb_image) in the host Image. .webp/.gif go to the Browser
-//     instead — Chromium renders them, and the host has no
-//     WebP/GIF decoder yet; when those land, the two lines move
+//   - .png/.jpg/.jpeg/.webp go to Photos: the shared image-decode.h
+//     (B1d #392 + M2) decodes PNG (libpng), JPEG (vendored
+//     stb_image) and WebP (vendored webpdec.h) in the host Image.
+//     .gif goes to the Browser instead — Chromium renders it, and
+//     the host has no GIF decoder yet; when it lands, the line moves
 //     to "photos" here and nothing else changes;
 //   - .html/.htm, .pdf and video (.mp4/.webm/.mov) go to the
 //     Browser: Chromium renders pages, its built-in PDF viewer
@@ -35,13 +35,13 @@ export const ASSOCIATIONS: Readonly<Record<string, string>> = {
   wav: "music",
   flac: "music",
   ogg: "music",
-  // Images: PNG/JPEG -> Photos (the host Image decodes both, B1d #392);
-  // WebP/GIF -> Browser (Chromium renders them; the host has no
-  // decoder for those yet).
+  // Images: PNG/JPEG/WebP -> Photos (the host Image decodes all three,
+  // B1d #392 + M2); GIF -> Browser (Chromium renders it; the host has no
+  // decoder for it yet).
   png: "photos",
   jpg: "photos",
   jpeg: "photos",
-  webp: "browser",
+  webp: "photos",
   gif: "browser",
   // Web pages, PDF, video -> Browser (Chromium renders and plays them).
   html: "browser",

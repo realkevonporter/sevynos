@@ -164,7 +164,10 @@ fi
 # reference to createFabricRuntime alone never triggers extraction).
 # Inline image builds do not define it, so their hosts keep the weak
 # symbols null as designed.
-g++ -O2 -std=c++17 -Wall -Wextra -rdynamic -DSEVYN_HAVE_EGL=1 -DSEVYN_HAVE_FABRIC=1 \
+# SEVYN_HAVE_WEBP=1: the host's image-decode.h decodes WebP; the
+# implementation TU lives in libfabric.a (sevyn_fabric target), so the
+# host links it without compiling webpdec.h itself.
+g++ -O2 -std=c++17 -Wall -Wextra -rdynamic -DSEVYN_HAVE_EGL=1 -DSEVYN_HAVE_FABRIC=1 -DSEVYN_HAVE_WEBP=1 \
   -I"$HOST_DIR" -I"$BUILD_TMP" \
   -I"$PREFIX/include" -I"$HERMES_SRC/public" \
   $(pkg-config --cflags wayland-client wayland-cursor freetype2 libpng egl glesv2 wayland-egl) \
