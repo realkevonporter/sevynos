@@ -6,10 +6,10 @@
 // Photos are sovereign local files in /data — no cloud sync silo.
 //
 // What this build does NOT do (honest gaps, see NOTES.md):
-//   - The shared image-decode.h (B1d #392) decodes PNG + JPEG, so
-//     PNG/JPEG tiles and viewer frames render the photo. WebP/GIF
-//     still have no decoder, so those tiles and viewer frames
-//     render as honest type tiles until M2/M3 land.
+//   - The shared image-decode.h (B1d #392 + M2) decodes PNG + JPEG
+//     + WebP, so PNG/JPEG/WebP tiles and viewer frames render the
+//     photo. GIF still has no decoder, so those tiles and viewer
+//     frames render as honest type tiles until M3 lands.
 //   - Dates come from file NAMES (`sevyn files list` prints no
 //     mtime); dateless photos group under "Undated", never faked.
 //   - Date headers scroll with the content: the renderer exposes
@@ -675,7 +675,7 @@ export function Photos(): React.ReactElement {
         />
       );
     }
-    // No decoder for this format yet (WebP/GIF still lack one) —
+    // No decoder for this format yet (GIF still lacks one) —
     // an honest type tile, never a fake thumbnail.
     return (
       <View
@@ -1916,7 +1916,7 @@ export function Photos(): React.ReactElement {
             >
               {isVideo
                 ? "Video playback isn't in Photos yet."
-                : "This format has no decoder yet (WebP/GIF) — it opens in the Browser for now."}
+                : "This format has no decoder yet (GIF) — it opens in the Browser for now."}
             </Text>
             <Pressable
               onPress={() => {

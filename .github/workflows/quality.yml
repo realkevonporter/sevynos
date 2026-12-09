@@ -139,16 +139,20 @@ jobs:
           v2/rn/host/test-painter-live-video.cc
           $(pkg-config --libs freetype2 libpng) -lpthread &&
           /tmp/test-painter-live-video
-      - name: Compile + run the image decode test (PNG + JPEG)
+      - name: Compile + run the image decode test (PNG + JPEG + WebP)
         run: >-
           g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host
           $(pkg-config --cflags libpng)
+          -DSEVYN_HAVE_WEBP=1
           -o /tmp/test-image-decode
           v2/rn/host/test-image-decode.cc
+          v2/rn/host/third_party/webpdec-impl.cc
           $(pkg-config --libs libpng) -lpthread &&
           /tmp/test-image-decode
           v2/image/sample-media/photos/01-mountain-golden-hour.jpg
           v2/shell/icons/camera.png
+          v2/image/sample-media/photos/01-mountain-golden-hour.webp
+          v2/image/sample-media/photos/anim-two-frame.webp
       - name: Compile + run the videod client test (fake daemon)
         run: >-
           g++ -O2 -std=c++17 -Wall -Wextra -o /tmp/test-videod-client

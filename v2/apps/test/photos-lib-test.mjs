@@ -68,13 +68,17 @@ check("isVideoName covers mp4/mov/webm only", () => {
   assert.equal(isVideoName("clip.png"), false);
 });
 
-check("isDecodableName covers png/jpg/jpeg (shared image-decode.h, B1d #392)", () => {
-  assert.equal(isDecodableName("a.png"), true);
-  assert.equal(isDecodableName("a.jpg"), true);
-  assert.equal(isDecodableName("a.JPEG"), true);
-  assert.equal(isDecodableName("a.webp"), false);
-  assert.equal(isDecodableName("a.gif"), false);
-});
+check(
+  "isDecodableName covers png/jpg/jpeg/webp (shared image-decode.h, B1d #392 + M2)",
+  () => {
+    assert.equal(isDecodableName("a.png"), true);
+    assert.equal(isDecodableName("a.jpg"), true);
+    assert.equal(isDecodableName("a.JPEG"), true);
+    assert.equal(isDecodableName("a.webp"), true);
+    assert.equal(isDecodableName("a.WEBP"), true);
+    assert.equal(isDecodableName("a.gif"), false);
+  },
+);
 
 check("parsePhotoDate reads camera-<ms> names", () => {
   // Noon UTC: the same calendar day from UTC-12 through UTC+11,

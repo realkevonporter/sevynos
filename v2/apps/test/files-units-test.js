@@ -784,12 +784,12 @@ check("associations: mp3/wav/flac/ogg open in Music", () => {
 });
 
 check(
-  "associations: png/jpg/jpeg open in Photos; webp/gif/pdf/html/mp4 open in the browser",
+  "associations: png/jpg/jpeg/webp open in Photos; gif/pdf/html/mp4 open in the browser",
   () => {
     assert.equal(fileAssociations.appForPath("/data/photo.png"), "photos");
     assert.equal(fileAssociations.appForPath("/data/photo.jpg"), "photos");
     assert.equal(fileAssociations.appForPath("/data/photo.jpeg"), "photos");
-    assert.equal(fileAssociations.appForPath("/data/anim.webp"), "browser");
+    assert.equal(fileAssociations.appForPath("/data/anim.webp"), "photos");
     assert.equal(fileAssociations.appForPath("/data/anim.gif"), "browser");
     assert.equal(fileAssociations.appForPath("/data/doc.pdf"), "browser");
     assert.equal(fileAssociations.appForPath("/data/page.html"), "browser");
