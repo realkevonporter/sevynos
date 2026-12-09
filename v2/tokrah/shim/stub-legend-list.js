@@ -3,6 +3,16 @@
 // virtualization on the SevynOS host — the renderer has no recycling
 // cells). Correct for the mount proof; large feeds are slower, not
 // broken.
+//
+// Layout props are passed through to the ScrollView: `horizontal`
+// (the Live category pills are a horizontal list — dropping it stacked
+// them vertically at full width, 618px instead of ~60px) and
+// `contentContainerStyle` (the feed list's `paddingTop: safe.top + 76`
+// keeps content below the absolute header — dropping it let the feed
+// start underneath the header). Both are honored by the vendored
+// ScrollView via Yoga, so no host change is needed. `onScroll`,
+// `refreshControl`, `onViewableItemsChanged` and `onEndReached` stay
+// dropped for v1.
 const React = require("react");
 
 // Fabric (Tokrah launch, throw #10): render the vendored component,
@@ -62,7 +72,11 @@ function LegendList(props) {
       : null;
   return React.createElement(
     ScrollView,
-    { style: props && props.style },
+    {
+      style: props && props.style,
+      horizontal: !!(props && props.horizontal),
+      contentContainerStyle: props && props.contentContainerStyle,
+    },
     header,
     items,
     empty,

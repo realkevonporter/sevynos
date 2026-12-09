@@ -162,6 +162,10 @@ const DEDICATED = {
   "react-native-reanimated": "stub-reanimated.js",
   "react-native-gesture-handler": "stub-gesture-handler.js",
   "react-native-safe-area-context": "stub-safe-area.js",
+  // The tab navigator drives the pager for real (initialPage, the
+  // controlled page prop, setPage on the ref): the generic stub
+  // rendered all seven pages at once, stacked and overlapping.
+  "react-native-pager-view": "stub-pager-view.js",
   "expo-image": "stub-expo-image.js",
   "@gorhom/bottom-sheet": "stub-bottom-sheet.js",
   "@legendapp/list": "stub-legend-list.js",
@@ -229,7 +233,6 @@ const GENERIC_PKGS = [
   "react-native-wallet-manager",
   "react-native-view-shot",
   "react-native-sortables",
-  "react-native-pager-view",
   "react-native-image-viewing",
   "react-native-svg",
   "@ptomasroos/react-native-multi-slider",
