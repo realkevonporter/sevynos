@@ -107,7 +107,21 @@ function makeModule() {
             },
           });
         if (prop === "then") return undefined;
-        return () => undefined;
+        // expo-modules-core enumerates a native module's exportedMethods
+        // (and modulesConstants) at load via Object.keys — e.g.
+        // NativeModulesProxy.native.ts does
+        // Object.keys(NativeUnimoduleProxy.exportedMethods). That access
+        // lands on the function this trap returns for the module name,
+        // not on this Proxy, so the function itself must carry the two
+        // records (non-enumerable, so Object.keys() on the stub stays []
+        // like the reconciler shim's marker). A bare function has
+        // neither, so Object.keys(undefined) throws and the bundle dies
+        // at load.
+        if (prop === "exportedMethods" || prop === "modulesConstants") return {};
+        const fn = () => undefined;
+        Object.defineProperty(fn, "exportedMethods", { value: {}, enumerable: false });
+        Object.defineProperty(fn, "modulesConstants", { value: {}, enumerable: false });
+        return fn;
       },
     },
   );
