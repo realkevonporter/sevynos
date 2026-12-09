@@ -4,8 +4,8 @@
 // host in a fresh vm context per flow — the gate is open
 // (onboardingCompleted=0), so Onboarding mounts instead of the
 // desktop — and drives the machine the way the real host does:
-// Hello -> passcode -> Ready, with Back, resume, and the Ready
-// summary read live from the shared state object.
+// Hello -> Language -> passcode -> Ready, with Back, resume, and
+// the Ready summary read live from the shared state object.
 //
 // The canned exec answers model the real verbs: `sevyn settings
 // get/set` is stateful (the step + completed flags round-trip the
@@ -220,16 +220,30 @@ function makeCtx(initial) {
     assert.equal(p.color, "rgba(15,20,34,0.68)", "dark tint");
   });
   c.tapText("Get Started");
-  check("hello -> passcode: footer appears (Back + 3 dots, no Continue)", () => {
-    assert.ok(c.texts().includes("Create a passcode"), "passcode title");
+  check("hello -> language: footer appears (Back + 4 dots + Continue)", () => {
+    assert.ok(c.texts().includes("Language"), "language title");
     assert.ok(c.texts().includes("Back"), "Back in the footer");
-    assert.ok(!c.texts().includes("Continue"), "no Continue on the pad step");
-    assert.equal(c.dots().length, 3, "3 dots at this head");
+    assert.ok(c.texts().includes("Continue"), "Continue in the footer");
+    assert.equal(c.dots().length, 4, "4 dots at this head");
     const cur = c.dots().filter((d) => d.w === 20);
     assert.equal(cur.length, 1, "one current dot");
     assert.equal(cur[0].color, "#8B8BFF", "current dot is the accent pill");
   });
-  check("back on passcode returns to Hello and writes onboardingStep hello", () => {
+  c.tapText("Continue");
+  check("language -> passcode: no Continue on the pad step", () => {
+    assert.ok(c.texts().includes("Create a passcode"), "passcode title");
+    assert.ok(!c.texts().includes("Continue"), "no Continue on the pad step");
+  });
+  check("back on passcode returns to Language and writes onboardingStep language", () => {
+    c.tapText("Back");
+    assert.ok(
+      c.settingsWrites.includes("sevyn settings set onboardingStep language"),
+      "language written",
+    );
+    assert.equal(c.settings.onboardingStep, "language", "step flag is language");
+    assert.ok(c.texts().includes("Language"), "Language again");
+  });
+  check("back on Language returns to Hello and writes onboardingStep hello", () => {
     c.tapText("Back");
     assert.ok(
       c.settingsWrites.includes("sevyn settings set onboardingStep hello"),
@@ -245,6 +259,7 @@ function makeCtx(initial) {
 {
   const c = makeCtx({});
   c.tapText("Get Started");
+  c.tapText("Continue");
   c.enterCode("123456");
   c.enterCode("123456");
   check("ready: title, sub, all six summary rows, defaults honest", () => {
@@ -280,11 +295,11 @@ function makeCtx(initial) {
     );
     assert.ok(c.texts().includes("Dark - Violet accent"), "appearance default");
   });
-  check("ready: footer Continue is Get Started (44px), dots show step 3", () => {
+  check("ready: footer Continue is Get Started (44px), dots show step 4", () => {
     const btn = c.pressableAtText("Get Started");
     assert.equal(btn.h, 44, "footer button is 44px high");
     assert.equal(btn.color, "#8B8BFF", "dark violet fill");
-    assert.equal(c.dots().length, 3, "3 dots on Ready");
+    assert.equal(c.dots().length, 4, "4 dots on Ready");
     const cur = c.dots().filter((d) => d.w === 20);
     assert.equal(cur.length, 1, "one current dot");
   });
@@ -303,6 +318,7 @@ function makeCtx(initial) {
 {
   const c = makeCtx({});
   c.tapText("Get Started");
+  c.tapText("Continue");
   c.tapText("Set up later");
   check("ready after skip: Passcode reads 'Set up later', not 'Set'", () => {
     assert.ok(c.texts().includes("You are Ready"), "ready title");
@@ -351,6 +367,7 @@ function makeCtx(initial) {
 {
   const c = makeCtx({ language: "en-GB", region: "JM" });
   c.tapText("Get Started");
+  c.tapText("Continue");
   c.tapText("Set up later");
   check("ready: stored en-GB + JM render as English (UK) + Jamaica", () => {
     assert.ok(c.texts().includes("English (UK)"), "language from settings");
@@ -369,6 +386,7 @@ function makeCtx(initial) {
     assert.equal(btn.color, "#FF6B4A", "coral light fill (OS token)");
   });
   c.tapText("Get Started");
+  c.tapText("Continue");
   c.tapText("Set up later");
   check("ready: appearance reads 'Light - Coral accent'", () => {
     assert.ok(c.texts().includes("Light - Coral accent"), "appearance row");
