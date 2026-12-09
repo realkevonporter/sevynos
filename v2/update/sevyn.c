@@ -11196,18 +11196,24 @@ static int cmd_net_wifi_connect(int argc, char **argv)
      * a saved entry with key_mgmt=NONE (created by any password-less
      * connect) used to make the supplicant ignore the PSK and do an
      * open association the WPA2 AP rejects. The value follows the
-     * AP's AKM: WPA-PSK for WPA2, SAE for WPA3-only, WPA-PSK SAE for
-     * transitional, NONE only for a genuinely open network — an
-     * unknown AKM with no password is refused above, so it never
-     * reaches this selection. */
+     * AP's AKM only when the scan positively identified it: WPA-PSK
+     * for WPA2, SAE for WPA3-only. For transitional, unknown, and
+     * open-with-a-password AKMs the value is the permissive
+     * "WPA-PSK SAE" and the supplicant negotiates the AKM against
+     * the AP's beacons — forcing WPA-PSK on an unknown AKM (the scan
+     * missed the SSID, so its security is unproven) made a
+     * WPA3/transitional AP reject the handshake and the connect time
+     * out. NONE only for a genuinely open network with no password
+     * — an unknown AKM with no password is refused above, so it
+     * never reaches this selection. */
     const char *key_mgmt;
     if (psk || stored_psk) {
-        if (strcmp(akm, "wpa3") == 0)
-            key_mgmt = "SAE";
-        else if (strcmp(akm, "transitional") == 0)
-            key_mgmt = "WPA-PSK SAE";
-        else
+        if (strcmp(akm, "wpa2") == 0)
             key_mgmt = "WPA-PSK";
+        else if (strcmp(akm, "wpa3") == 0)
+            key_mgmt = "SAE";
+        else
+            key_mgmt = "WPA-PSK SAE";
     } else {
         key_mgmt = "NONE";
     }
@@ -11241,8 +11247,22 @@ static int cmd_net_wifi_connect(int argc, char **argv)
         return 1;
     /* Wait for association (up to ~30 s — the host gives connect a
      * 90 s exec deadline: 30 s here + DHCP + margin), then DHCP on
-     * the wifi interface — association alone gives no address. */
+     * the wifi interface — association alone gives no address.
+     * Fail fast on a DISCONNECTED state that follows an attempted
+     * handshake: the supplicant tried (AUTHENTICATING / ASSOCIATING
+     * / 4WAY_HANDSHAKE / GROUP_HANDSHAKE) and the AP ended it, so
+     * waiting out the 30 s only repeats the generic timeout.
+     * `wpa_cli status` exposes no disconnect reason (the reason
+     * only appears in the ctrl event stream, which this CLI does not
+     * read), so the DISCONNECTED transition after an attempt is the
+     * signal — it is usually a wrong password or a rejected security
+     * handshake, and the poll cannot prove which, so the error names
+     * both. A DISCONNECTED before any attempt is not a failure (the
+     * supplicant may not have started yet), and the loop still waits
+     * the full 30 s while the supplicant is in a still-trying
+     * state. */
     int associated = 0;
+    int attempted = 0;
     for (int i = 0; i < 30; i++) {
         sleep(1);
         char *out = NULL;
@@ -11258,6 +11278,17 @@ static int cmd_net_wifi_connect(int argc, char **argv)
             free(out);
             out = NULL;
             break;
+        }
+        if (strcmp(state, "AUTHENTICATING") == 0 ||
+            strcmp(state, "ASSOCIATING") == 0 ||
+            strcmp(state, "4WAY_HANDSHAKE") == 0 ||
+            strcmp(state, "GROUP_HANDSHAKE") == 0)
+            attempted = 1;
+        if (attempted && strcmp(state, "DISCONNECTED") == 0) {
+            free(out);
+            out = NULL;
+            printf("error: association rejected for %s — the handshake was refused (wrong password, or the access point rejected the security handshake)\n", ssid);
+            return 1;
         }
         free(out);
         out = NULL;
