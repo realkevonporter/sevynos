@@ -114,9 +114,10 @@ export function isVideoName(name: string): boolean {
   return VIDEO_EXTS.indexOf(extensionOf(name)) >= 0;
 }
 
-/** The painter decodes PNG only (Painter::loadImage, libpng). */
+/** PNG + JPEG decode via the shared image-decode.h (B1d #392: PNG via libpng, JPEG via vendored stb_image). WebP/GIF still have no decoder (M2/M3). */
 export function isDecodableName(name: string): boolean {
-  return extensionOf(name) === "png";
+  const ext = extensionOf(name);
+  return ext === "png" || ext === "jpg" || ext === "jpeg";
 }
 
 function validDate(year: number, month: number, day: number): PhotoDate | null {

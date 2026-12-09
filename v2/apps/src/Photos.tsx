@@ -6,12 +6,10 @@
 // Photos are sovereign local files in /data — no cloud sync silo.
 //
 // What this build does NOT do (honest gaps, see NOTES.md):
-//   - The painter decodes PNG only (Painter::loadImage, libpng),
-//     so JPEG/WebP/GIF tiles and viewer frames render as honest
-//     type tiles until the B1d ImageManager (PR #392) lands. The
-//     file-associations table already says those four lines move
-//     to "photos" when the decoder lands — this PR does not move
-//     them early.
+//   - The shared image-decode.h (B1d #392) decodes PNG + JPEG, so
+//     PNG/JPEG tiles and viewer frames render the photo. WebP/GIF
+//     still have no decoder, so those tiles and viewer frames
+//     render as honest type tiles until M2/M3 land.
 //   - Dates come from file NAMES (`sevyn files list` prints no
 //     mtime); dateless photos group under "Undated", never faked.
 //   - Date headers scroll with the content: the renderer exposes
@@ -677,8 +675,8 @@ export function Photos(): React.ReactElement {
         />
       );
     }
-    // No decoder for this format yet (JPEG/WebP/GIF need B1d) — an
-    // honest type tile, never a fake thumbnail.
+    // No decoder for this format yet (WebP/GIF still lack one) —
+    // an honest type tile, never a fake thumbnail.
     return (
       <View
         style={{
@@ -1918,7 +1916,7 @@ export function Photos(): React.ReactElement {
             >
               {isVideo
                 ? "Video playback isn't in Photos yet."
-                : "This format needs the JPEG decoder (B1d) — it opens in the Browser for now."}
+                : "This format has no decoder yet (WebP/GIF) — it opens in the Browser for now."}
             </Text>
             <Pressable
               onPress={() => {
