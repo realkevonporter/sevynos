@@ -893,7 +893,14 @@
   // by whatwg-fetch and the lock does not apply (they do not exist
   // yet here), so the device side of that trap stays open as a
   // follow-up if an API call ever reads them first.
-  for (const name of ["fetch", "Headers", "Request", "Response"]) {
+  // Same lock for XMLHttpRequest (sign-in hang, 2026-12-09):
+  // setUpXHR also replaces a configurable XMLHttpRequest with the
+  // vendored XHR class, whose send() goes through the native
+  // RCTNetworking module — a no-op stub here — so axios requests
+  // vanish silently (no event, no error, no timeout) and the
+  // caller waits forever. Locking SevynXHR in keeps the
+  // `sevyn net fetch` transport in place.
+  for (const name of ["fetch", "Headers", "Request", "Response", "XMLHttpRequest"]) {
     if (typeof globalThis[name] === "function") {
       Object.defineProperty(globalThis, name, {
         value: globalThis[name],
