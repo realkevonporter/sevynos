@@ -908,9 +908,14 @@ void Wayland::onLayerSurfaceConfigure(void* data,
   // configure, inside dispatch. The tick applies the latest size
   // once (flushPendingResize); the gate holds old-size commits
   // until then.
-  if (width > 0 && height > 0 &&
-      (static_cast<int>(width) != self->width_ ||
-       static_cast<int>(height) != self->height_)) {
+  // Record EVERY non-zero configure, even one equal to the
+  // current size: the coalescer is latest-wins, and the corrected
+  // configure after a fallback is often exactly the current size
+  // (the constructor took the output mode). Dropping it left the
+  // stale fallback pending and the tick applied it — the shell
+  // rendered at half size forever (quarter desktop). A same-size
+  // record costs nothing: resize() no-ops for the current size.
+  if (width > 0 && height > 0) {
     self->resizeCoalescer_.record(static_cast<int>(width),
                                   static_cast<int>(height));
     self->sizeChangePending_ = true;
@@ -1112,10 +1117,10 @@ void Wayland::onXdgToplevelConfigure(void* data, xdg_toplevel* toplevel,
   // the pointer. Record only the latest size; the main-loop tick
   // applies it once (flushPendingResize) with the freshest size.
   // While it waits, the size-change gate holds: no commit lands
-  // at the old size. A configure that carries no new size ends
-  // the size-change window — but only when no resize is pending:
-  // a sizeless configure arriving behind a recorded resize must
-  // not lift the gate before the resize runs.
+  // at the old size. A sizeless configure ends the size-change
+  // window — but only when no resize is pending: a sizeless
+  // configure arriving behind a recorded resize must not lift
+  // the gate before the resize runs.
   if (width <= 0 || height <= 0) {
     if (!self->resizeCoalescer_.pending())
       self->sizeChangePending_ = false;
@@ -1124,12 +1129,14 @@ void Wayland::onXdgToplevelConfigure(void* data, xdg_toplevel* toplevel,
   }
   int w = width;
   int h = height;
-  if (w == self->width_ && h == self->height_) {
-    if (!self->resizeCoalescer_.pending())
-      self->sizeChangePending_ = false;
-    notifyState();
-    return;
-  }
+  // Record every non-zero configure, even one equal to the current
+  // size: the coalescer is latest-wins, and a corrected configure
+  // after a stale pending size is often exactly the current size.
+  // Dropping it would leave the stale size pending and the tick
+  // would apply it (the layer-surface form of this bug rendered
+  // the shell at half size forever). A same-size record costs
+  // nothing: resize() no-ops for the current size, and the tick
+  // drains it promptly.
   self->resizeCoalescer_.record(w, h);
   self->sizeChangePending_ = true;
   logLine("WAYLAND resize pending %dx%d -> %dx%d", self->width_,
