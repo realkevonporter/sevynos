@@ -1731,8 +1731,13 @@ static int cmd_files(int argc, char **argv)
  * so the verbs are testable off-device.
  *
  * Onboarding keys (first-boot setup): onboardingCompleted ("1"
- * when the user finished setup), onboardingStep (furthest
- * completed step, 0-9, for mid-flow resume), language (BCP 47,
+ * when the user finished setup), onboardingStep (the step the user
+ * is on — a step ID from the locked 11-step order: hello,
+ * language, region, accessibility, wifi, terms, sevynid,
+ * passcode, appearance, privacy, ready — for mid-flow resume;
+ * the legacy single digits 0-9 stay valid on read so a device
+ * mid-flow when the IDs landed does not restart setup, and the
+ * shell maps them to their step), language (BCP 47,
  * "en" in v1), region (ISO country, "US"), timezone (IANA,
  * "UTC"), sevynIdHandle (display only — the OIDC tokens live in
  * the root-only account record, never here), mode ("dark" |
@@ -1747,7 +1752,7 @@ static int cmd_files(int argc, char **argv)
 #define DEFAULT_WALLPAPER_STYLE "default"
 #define DEFAULT_WALLPAPER_COLOR "#090b11"
 #define DEFAULT_ONBOARDING_COMPLETED "0"
-#define DEFAULT_ONBOARDING_STEP "0"
+#define DEFAULT_ONBOARDING_STEP "hello"
 #define DEFAULT_LANGUAGE "en"
 #define DEFAULT_REGION "US"
 #define DEFAULT_TIMEZONE "UTC"
@@ -1792,7 +1797,20 @@ static int valid_onboarding_completed(const char *v)
 
 static int valid_onboarding_step(const char *v)
 {
-    return strlen(v) == 1 && v[0] >= '0' && v[0] <= '9';
+    /* Step IDs (the locked 11-step order, SPEC.md). The legacy
+     * single digits stay valid: read_settings repairs anything
+     * the validator rejects to the default, so rejecting the
+     * digits would restart a device that was mid-flow when the
+     * IDs landed. The shell maps the digits to their step on
+     * read and never writes them. */
+    if (strlen(v) == 1 && v[0] >= '0' && v[0] <= '9')
+        return 1;
+    return strcmp(v, "hello") == 0 || strcmp(v, "language") == 0 ||
+           strcmp(v, "region") == 0 || strcmp(v, "accessibility") == 0 ||
+           strcmp(v, "wifi") == 0 || strcmp(v, "terms") == 0 ||
+           strcmp(v, "sevynid") == 0 || strcmp(v, "passcode") == 0 ||
+           strcmp(v, "appearance") == 0 || strcmp(v, "privacy") == 0 ||
+           strcmp(v, "ready") == 0;
 }
 
 static int valid_language(const char *v)
