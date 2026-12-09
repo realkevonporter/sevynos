@@ -211,11 +211,28 @@ jobs:
       - name: Mount daemon checks
         run: python3 v2/loader/test-mountd.py
 
+      - name: Clone Tokrah (private repo)
+        env:
+          TOKRAH_READ_TOKEN: ${{ secrets.TOKRAH_READ_TOKEN }}
+        run: |
+          # Tokrah is a private repo (realkevonporter/tokrah); the image
+          # build bundles it from TOKRAH_SRC into pristine (the nightly
+          # serves the real prod API). Without the secret the build fails
+          # loudly with instructions — Sevyn cannot create repo secrets.
+          if [ -z "$TOKRAH_READ_TOKEN" ]; then
+            echo "error: TOKRAH_READ_TOKEN secret is not set — cannot clone the private Tokrah repo (realkevonporter/tokrah). Add a read-only, repo-scoped PAT as the TOKRAH_READ_TOKEN secret." >&2
+            exit 1
+          fi
+          git clone --depth 1 "https://x-access-token:${TOKRAH_READ_TOKEN}@github.com/realkevonporter/tokrah.git" tokrah-src
+          echo "TOKRAH_SRC=$GITHUB_WORKSPACE/tokrah-src" >> "$GITHUB_ENV"
+
       - name: Build the Genesis image
+        env:
+          TOKRAH_SRC: ${{ env.TOKRAH_SRC }}
         run: |
           # The harness boots the built image as version genesis-test-1,
           # so the image and the check agree on the version string.
-          sudo env SEVYN_V2_VERSION=genesis-test-1 sh v2/image/build-genesis-image.sh
+          sudo env SEVYN_V2_VERSION=genesis-test-1 TOKRAH_SRC="$TOKRAH_SRC" sh v2/image/build-genesis-image.sh
 
       - name: Run the Genesis check in QEMU
         run: |

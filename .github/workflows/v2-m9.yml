@@ -29,10 +29,10 @@
 # as artifacts. sevynos.img itself is NOT uploaded here (1.5 GiB) —
 # the nightly (public-build.yml) publishes it on merge.
 #
-# Tokrah is TEMPORARILY OUT of the build (Kevon, 2026-11-25) — this
-# job no longer clones the private Tokrah repo and no longer needs
-# the TOKRAH_READ_TOKEN secret. v2/tokrah/ stays in the tree,
-# dormant; re-inclusion restores the clone step and the bundle.
+# Tokrah is back in the build (W6, 2026-12-08): this job clones the
+# private Tokrah repo (TOKRAH_READ_TOKEN secret), bundles it in Fabric
+# mode into pristine, and the m9 check runs the full Tokrah live flow
+# (login -> feed -> go-live -> host -> end live) against the mock API.
 name: SevynOS v2 M9
 
 on:
@@ -195,11 +195,36 @@ jobs:
           python3 v2/update/test-updated.py
           python3 v2/update/test-browser.py
 
+      - name: Clone Tokrah (private repo)
+        env:
+          TOKRAH_READ_TOKEN: ${{ secrets.TOKRAH_READ_TOKEN }}
+        run: |
+          # Tokrah is a private repo (realkevonporter/tokrah); the image
+          # build bundles it from TOKRAH_SRC and the m9 check runs the
+          # mock API against it. Without the secret the build fails
+          # loudly with instructions — Sevyn cannot create repo secrets.
+          if [ -z "$TOKRAH_READ_TOKEN" ]; then
+            echo "error: TOKRAH_READ_TOKEN secret is not set — cannot clone the private Tokrah repo (realkevonporter/tokrah). Add a read-only, repo-scoped PAT as the TOKRAH_READ_TOKEN secret." >&2
+            exit 1
+          fi
+          git clone --depth 1 "https://x-access-token:${TOKRAH_READ_TOKEN}@github.com/realkevonporter/tokrah.git" tokrah-src
+          echo "TOKRAH_SRC=$GITHUB_WORKSPACE/tokrah-src" >> "$GITHUB_ENV"
+          # The mock API's Socket.IO server: the m9 check requires
+          # mock-api.js, which resolves socket.io from its own
+          # node_modules first. Install the version matching the Tokrah
+          # API's ^4.8.3.
+          npm install --no-save --prefix v2/tokrah/harness socket.io@4.8.3
+
       - name: Build the M9 image
+        env:
+          TOKRAH_SRC: ${{ env.TOKRAH_SRC }}
+          TOKRAH_API_URL: http://10.0.2.2:7070
         run: |
           # The harness boots the built image as version m9-test-1,
           # so the image and the check agree on the version string.
-          sudo env SEVYN_V2_VERSION=m9-test-1 sh v2/image/build-m9-image.sh
+          # TOKRAH_API_URL is the mock API the guest reaches at
+          # 10.0.2.2:7070 (slirp); the nightly uses prod instead.
+          sudo env SEVYN_V2_VERSION=m9-test-1 TOKRAH_SRC="$TOKRAH_SRC" TOKRAH_API_URL="$TOKRAH_API_URL" sh v2/image/build-m9-image.sh
 
       - name: Run the M9 check in QEMU
         run: |

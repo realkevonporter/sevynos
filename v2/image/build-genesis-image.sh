@@ -176,12 +176,10 @@
 #   metal the bootloader loads the ESP kernel, so an update that
 #   only lands in a slot would never boot. M7 proves the boot path.
 #
-# Tokrah is TEMPORARILY OUT of the build (Kevon, 2026-11-25 — to cut
-# CI time while SevynOS and Tokrah move in parallel; it comes back
-# when Hermes + Yoga are fine-tuned and the RN libraries are built).
-# v2/tokrah/ stays in the tree, dormant; re-inclusion restores the
-# Metro bundle + Hermes compile + pristine staging + mock API staging
-# (the "Tokrah (M6)" section below) and the check steps that drive it.
+# Tokrah is back in the build (W6, 2026-12-08): the "Tokrah (W6)"
+# section below bundles it in Fabric mode from TOKRAH_SRC (the CI
+# workflow clones the private repo with TOKRAH_READ_TOKEN) and stages
+# tokrah.sevyn into pristine.
 #
 # Structure mirrors build-m6-image.sh; the M6 image is untouched.
 # Networking: the guest uses QEMU user networking (virtio-net,
@@ -763,9 +761,47 @@ python3 "$APPS_DIR/make-bundles.py" \
   --trusted-keys-dir "$BUILD_TMP/trusted-keys" \
   --test-bundles-dir "$BUILD_TMP/test-bundles"
 
-# Tokrah staging lived here (Metro bundle + Hermes compile + pristine
-# .sevyn packaging + mock API staging). Removed while Tokrah is out of
-# the build (Kevon, 2026-11-25); v2/tokrah/ stays in the tree, dormant.
+# App-build toolchain deps BEFORE the Tokrah bundle (W6): the
+# Fabric-mode Metro bundle resolves the vendored RN 0.88.1 runtime
+# deps (@react-native/asset-utils, ...) from v2/app-build/node_modules
+# (see v2/tokrah/metro.config.js), so install it before the bundle
+# step below — the toolchain-staging block further down installs it
+# too late (after the Tokrah bundle).
+APP_BUILD_DIR="$ROOT/app-build"
+if [ ! -d "$APP_BUILD_DIR/node_modules" ]; then
+  (cd "$APP_BUILD_DIR" && npm ci --no-audit --no-fund)
+fi
+
+# --- Tokrah (W6: Fabric-mode bundle, re-staged into pristine) -------------
+# Tokrah runs as a registry .sevyn app through Fabric. Bundled from
+# TOKRAH_SRC (the Tokrah repo root — the CI workflow clones the private
+# repo with TOKRAH_READ_TOKEN; without it the build fails loudly with
+# instructions). Metro bundles in Fabric mode (SEVYN_RENDERER=fabric),
+# hermesc compiles to bytecode, make-tokrah-bundle.py packages
+# tokrah.sevyn into pristine, and the raw hbc is staged at
+# /usr/share/sevyn/tokrah/tokrah.hbc (what `sevyn tokrah run` falls
+# back to). The bundle's API base is TOKRAH_API_URL (default https://prod.tokrah.app —
+# the nightly serves the real prod API; the app's own default is https://prod.tokrah.app, read from
+# EXPO_PUBLIC_API_URL at bundle time).
+TOKRAH_SRC="${TOKRAH_SRC:-}"
+[ -n "$TOKRAH_SRC" ] || { echo "error: TOKRAH_SRC is not set — the Tokrah bundle needs a checkout of the private realkevonporter/tokrah repo (CI: the workflow clones it with TOKRAH_READ_TOKEN); set TOKRAH_SRC to the repo root" >&2; exit 1; }
+[ -d "$TOKRAH_SRC/tokrah" ] || { echo "error: TOKRAH_SRC does not look like the Tokrah repo root (no tokrah/ under it): $TOKRAH_SRC" >&2; exit 1; }
+TOKRAH_APP="$TOKRAH_SRC/tokrah"
+TOKRAH_API_URL="${TOKRAH_API_URL:-https://prod.tokrah.app}"
+# Tokrah's node_modules (Metro + the app's deps). Tokrah uses yarn, so
+# there is no package-lock.json — npm install --legacy-peer-deps is
+# the same install the OTA ship uses.
+if [ ! -d "$TOKRAH_APP/node_modules" ]; then
+  (cd "$TOKRAH_APP" && npm install --legacy-peer-deps --no-audit --no-fund)
+fi
+mkdir -p "$BUILD_TMP/tokrah"
+TOKRAH_VERSION="$(node -p "require('$TOKRAH_APP/package.json').version")"
+EXPO_PUBLIC_API_URL="$TOKRAH_API_URL" TOKRAH_SRC="$TOKRAH_SRC" node "$ROOT/tokrah/build-tokrah.mjs" --renderer fabric "$ROOT/tokrah/entry-tokrah.js" "$BUILD_TMP/tokrah/app.js"
+[ -f "$BUILD_TMP/tokrah/app.js" ] || { echo "error: tokrah bundle not built" >&2; exit 1; }
+"$PREFIX/bin/hermesc" -emit-binary -out "$BUILD_TMP/tokrah/app.hbc" "$BUILD_TMP/tokrah/app.js"
+[ -f "$BUILD_TMP/tokrah/app.hbc" ] || { echo "error: tokrah hbc not compiled" >&2; exit 1; }
+python3 "$ROOT/tokrah/make-tokrah-bundle.py" --hbc "$BUILD_TMP/tokrah/app.hbc" --version "$TOKRAH_VERSION" --renderer fabric --out "$BUILD_TMP/pristine" --staged-hbc "$BUILD_TMP/tokrah-staged/tokrah.hbc"
+[ -f "$BUILD_TMP/pristine/tokrah.sevyn" ] || { echo "error: tokrah.sevyn not packaged" >&2; exit 1; }
 
 # --- App build toolchain (on-device app authoring) -------------------------
 # `sevyn app build` runs on the device, so the image stages the
@@ -954,6 +990,7 @@ mkdir -p "$STAGE/bin" "$STAGE/proc" "$STAGE/sys" "$STAGE/dev" "$STAGE/run" \
          "$STAGE/tmp" "$STAGE/data" "$STAGE/root/.local/share/code-server/User" \
          "$STAGE/usr/local/bin" \
          "$STAGE/usr/share/sevyn/shell" "$STAGE/usr/share/sevyn/pristine" \
+         "$STAGE/usr/share/sevyn/tokrah" \
          "$STAGE/usr/share/sevyn/code-server" \
          "$STAGE/usr/share/sevyn/chromium" \
          "$STAGE/usr/share/sevyn/ai/backends" \
@@ -1257,6 +1294,7 @@ else
   ln -s ../code-server/lib/node "$STAGE/usr/share/sevyn/comms/node"
 fi
 cp "$BUILD_TMP/pristine/"*.sevyn "$STAGE/usr/share/sevyn/pristine/"
+cp "$BUILD_TMP/tokrah-staged/tokrah.hbc" "$STAGE/usr/share/sevyn/tokrah/tokrah.hbc"
 # Test bundles are NOT staged into the genesis image: genesis-check
 # never references /usr/share/sevyn/test-bundles, and the m3/m9
 # checks boot their own images, whose scripts build + stage their

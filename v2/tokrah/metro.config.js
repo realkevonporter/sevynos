@@ -1,4 +1,4 @@
-// SevynOS M6 — Metro config for bundling Tokrah.
+// SevynOS M6 — Metro config for bundling Tokrah. (W6 adds Fabric mode.)
 //
 // Tokrah is consumed as-is from its own repo (never copied into this
 // one): TOKRAH_SRC is the Tokrah repo root (the dir holding tokrah/ +
@@ -7,6 +7,27 @@
 // compat shim and native modules to stubs where the host has no
 // adapter (see v2/tokrah/README.md for the full list and the rules
 // for adding one).
+//
+// Two renderers (W6, 2026-12-08):
+//   * SEVYN_RENDERER=reconciler (default): react-native resolves to
+//     the v2 compat shim (string host components — the renderer that
+//     proved the M6 live flow).
+//   * SEVYN_RENDERER=fabric: react-native resolves to the vendored
+//     real 0.88.1 (v2/rn/vendor/react-native-0.88), so the bundle
+//     mounts through Fabric — the same renderer the test apps use
+//     (see v2/app-build/metro.config.js, the Fabric-mode template
+//     this mirrors). The shim's env.js globals still load (they are
+//     renderer-agnostic), and the native-module stubs stay in place
+//     in both modes — Fabric provides the host components, not the
+//     Expo/native packages. Only the seams Fabric now provides
+//     change: react-native itself, the deep machinery files
+//     (RendererProxy / ReactFabric / setup-env — real in Fabric
+//     mode), and expo-image (delegates to the real RN Image in
+//     Fabric mode). InitializeCore / TurboModuleRegistry /
+//     BatchedBridge are still substituted in both modes (the host
+//     provides the registry through Sevyn.getTurboModule, not a
+//     TurboModuleBinding), and the engine.io WebSocket stub stays
+//     (Live works over XHR polling — proven M6).
 //
 // Dogfooding rule: Metro resolves against Tokrah's own node_modules
 // plus the v2 renderer's react copies — nothing is hoisted into this
@@ -39,6 +60,102 @@ const SHIM = path.join(SHIM_DIR, "react-native.js");
 const REACT = path.join(V2_DIR, "apps/node_modules/react");
 const RECONCILER = path.join(V2_DIR, "apps/node_modules/react-reconciler");
 const GENERIC = path.join(SHIM_DIR, "stub-generic.js");
+
+// W6: the renderer. "reconciler" is the M6 shim path (default — the
+// m9 image and the nightly only switch to "fabric" once the W5/WebSocket
+// PRs have merged and the TextInput PR is in). "fabric" resolves
+// react-native to the vendored real 0.88.1 and lets the deep machinery
+// files resolve for real.
+const RENDERER = process.env.SEVYN_RENDERER || "reconciler";
+if (RENDERER !== "reconciler" && RENDERER !== "fabric") {
+  throw new Error(
+    `SEVYN_RENDERER must be "reconciler" or "fabric", got ${JSON.stringify(RENDERER)}`,
+  );
+}
+const IS_FABRIC = RENDERER === "fabric";
+// The vendored real React Native 0.88.1 (Fabric mode only).
+const RN_VENDOR = path.join(SEVYNOS_ROOT, "v2", "rn", "vendor", "react-native-0.88");
+// The vendored package's exports map (Fabric mode only): bare
+// `react-native/<sub>` specifiers resolve against it, so a Tokrah or
+// @expo file importing `react-native/Libraries/...` gets the vendored
+// 0.88.1 file and not Tokrah's own 0.86.2. Mirrors the app-build
+// config's resolveVendorSubpath. Read lazily — reconciler mode never
+// touches the vendor tree.
+let vendorExports = null;
+function getVendorExports() {
+  if (vendorExports === null) {
+    const pkg = JSON.parse(
+      require("fs").readFileSync(path.join(RN_VENDOR, "package.json"), "utf8"),
+    );
+    vendorExports = pkg.exports || {};
+  }
+  return vendorExports;
+}
+// Resolve a bare `react-native/<sub>` specifier against the vendored
+// package's exports map. Returns an absolute file path, or null when
+// the exports map has no entry for it (the caller then falls through
+// to default resolution + the post-resolution substitution).
+// Resolve a bare `react-native/<sub>` specifier against the vendored
+// package's exports map. Returns an absolute file path, or null when
+// the exports map has no entry for it (the caller then falls through
+// to default resolution + the post-resolution substitution).
+// The exports values are conditional objects ({"types": null,
+// "default": "./Libraries/*.js"}) as often as plain strings, so the
+// "default" condition is the resolution — the same condition Metro
+// uses for a plain require.
+function resolveVendorTarget(target) {
+  if (typeof target === "string") return target;
+  if (target && typeof target === "object") {
+    if (typeof target.default === "string") return target.default;
+  }
+  return null;
+}
+function resolveVendorSubpath(subpath) {
+  const exportsMap = getVendorExports();
+  const key = "./" + subpath;
+  // Exact key, e.g. "./asset-registry" or "./setup-env".
+  const exact = resolveVendorTarget(exportsMap[key]);
+  if (exact) {
+    return path.join(RN_VENDOR, exact);
+  }
+  // Wildcard keys, e.g. "./Libraries/*" -> "./Libraries/*.js".
+  for (const [pattern, target] of Object.entries(exportsMap)) {
+    if (!pattern.includes("*")) continue;
+    const resolved = resolveVendorTarget(target);
+    if (!resolved) continue;
+    const [prefix, suffix] = pattern.split("*");
+    if (!key.startsWith(prefix)) continue;
+    if (suffix && !key.endsWith(suffix)) continue;
+    const middle = key.slice(prefix.length, suffix ? -suffix.length : undefined);
+    return path.join(RN_VENDOR, resolved.replace("*", middle));
+  }
+  return null;
+}
+// Deep react-native machinery substituted in BOTH renderers (the host
+// provides the registry through Sevyn.getTurboModule, not a
+// TurboModuleBinding): these bare specifiers must NOT resolve through
+// the vendored exports map — they fall through to default resolution
+// + the post-resolution substitution, which returns the stub.
+function isBothModesMachinery(moduleName) {
+  const tail = moduleName.split("/").slice(-2).join("/");
+  return (
+    tail === "Libraries/Core/InitializeCore" ||
+    tail === "Libraries/TurboModule/TurboModuleRegistry" ||
+    tail === "Libraries/BatchedBridge/BatchedBridge" ||
+    tail === "Libraries/BatchedBridge/NativeModules" ||
+    tail === "Libraries/BatchedBridge/MessageQueue"
+  );
+}
+// expo-image: reconciler mode keeps the M6 placeholder (the shim's
+// Image renders remote URIs as a tinted placeholder, so a View is the
+// same visual result). Fabric mode delegates to the real RN Image —
+// remote URIs work via B2 #413 — with a contentFit -> resizeMode
+// adapter (see shim/stub-expo-image-fabric.js). The real expo-image
+// package cannot be used (it needs a native ExpoImage module that
+// does not exist on SevynOS).
+function expoImageStub() {
+  return IS_FABRIC ? "stub-expo-image-fabric.js" : "stub-expo-image.js";
+}
 
 // Dedicated stubs (the mount path calls these for real).
 const DEDICATED = {
@@ -152,6 +269,15 @@ config.resolver.platforms = ["sevyn", "native"];
 config.resolver.nodeModulesPaths = [
   path.join(TOKRAH_ROOT, "node_modules"),
   path.join(V2_DIR, "apps/node_modules"),
+  // W6 (Fabric mode only): the vendored RN 0.88.1 tree's JS requires
+  // the 0.88.1 runtime deps (@react-native/asset-utils, ...), which
+  // live in the app-build toolchain's node_modules
+  // (v2/app-build/package.json declares exactly that set). Tokrah's
+  // own node_modules (RN 0.86.2) lacks @react-native/asset-utils
+  // (0.86.2 depends on @react-native/assets-registry instead).
+  // Appended last so Tokrah's own deps take precedence and nothing
+  // that currently resolves changes.
+  ...(IS_FABRIC ? [path.join(V2_DIR, "app-build", "node_modules")] : []),
 ];
 const defaultResolve = config.resolver.resolveRequest;
 config.resolver.resolveRequest = (context, moduleName, platform) => {
@@ -168,6 +294,14 @@ config.resolver.resolveRequest = (context, moduleName, platform) => {
     return resolved;
   }
   if (moduleName === "react-native") {
+    // W6 (Fabric mode): react-native resolves to the vendored real
+    // 0.88.1. In reconciler mode it resolves to the shim (unchanged).
+    if (IS_FABRIC) {
+      return {
+        type: "sourceFile",
+        filePath: path.join(RN_VENDOR, "index.js"),
+      };
+    }
     return { type: "sourceFile", filePath: SHIM };
   }
   if (moduleName === "react" || moduleName === "react/jsx-runtime") {
@@ -192,10 +326,40 @@ config.resolver.resolveRequest = (context, moduleName, platform) => {
   // specifiers, so the substitution happens AFTER resolution below —
   // this bare-name check is only the fast path.
   if (moduleName === "react-native/Libraries/Core/InitializeCore") {
-    return { type: "sourceFile", filePath: path.join(SHIM_DIR, "stub-empty.js") };
+    return {
+      type: "sourceFile",
+      filePath: path.join(SHIM_DIR, "stub-empty.js"),
+    };
+  }
+  // W6 (Fabric mode): bare `react-native/<sub>` specifiers resolve
+  // against the vendored package's exports map, so they land in
+  // 0.88.1 and not in Tokrah's own 0.86.2. The both-modes machinery
+  // (InitializeCore / TurboModuleRegistry / BatchedBridge) is
+  // excluded — it falls through to default resolution + the
+  // post-resolution substitution, which returns the stub.
+  if (IS_FABRIC && moduleName.startsWith("react-native/")) {
+    if (!isBothModesMachinery(moduleName)) {
+      const vendored = resolveVendorSubpath(moduleName.slice("react-native/".length));
+      if (vendored) {
+        return { type: "sourceFile", filePath: vendored };
+      }
+    }
+  }
+  // expo-image is renderer-dependent (Fabric delegates to the real RN
+  // Image; reconciler keeps the M6 placeholder). Checked before
+  // DEDICATED, whose expo-image entry is only the deep-subpath
+  // fallback.
+  if (moduleName === "expo-image") {
+    return {
+      type: "sourceFile",
+      filePath: path.join(SHIM_DIR, expoImageStub()),
+    };
   }
   if (DEDICATED[moduleName]) {
-    return { type: "sourceFile", filePath: path.join(SHIM_DIR, DEDICATED[moduleName]) };
+    return {
+      type: "sourceFile",
+      filePath: path.join(SHIM_DIR, DEDICATED[moduleName]),
+    };
   }
   if (GENERIC_PKGS.includes(moduleName)) {
     return { type: "sourceFile", filePath: GENERIC };
@@ -211,9 +375,23 @@ config.resolver.resolveRequest = (context, moduleName, platform) => {
     : context.resolveRequest(context, moduleName, platform);
   const fp = resolved && resolved.filePath ? resolved.filePath : "";
   const rn = "/node_modules/react-native/";
-  const tail = fp.includes(rn) ? fp.slice(fp.indexOf(rn) + rn.length) : "";
+  // W6: the vendored tree is a second react-native root — a relative
+  // import from inside it (e.g. TurboModuleRegistry's
+  // require('../BatchedBridge/NativeModules')) resolves under
+  // v2/rn/vendor/react-native-0.88/, not node_modules. Compute the
+  // tail from either root so the machinery substitution below applies
+  // to vendored files too.
+  const vendorPrefix = RN_VENDOR + "/";
+  const tail = fp.includes(rn)
+    ? fp.slice(fp.indexOf(rn) + rn.length)
+    : fp.startsWith(vendorPrefix)
+      ? fp.slice(vendorPrefix.length)
+      : "";
   if (tail === "Libraries/Core/InitializeCore.js") {
-    return { type: "sourceFile", filePath: path.join(SHIM_DIR, "stub-empty.js") };
+    return {
+      type: "sourceFile",
+      filePath: path.join(SHIM_DIR, "stub-empty.js"),
+    };
   }
   if (tail === "Libraries/TurboModule/TurboModuleRegistry.js") {
     return {
@@ -225,22 +403,38 @@ config.resolver.resolveRequest = (context, moduleName, platform) => {
   // `nativeFabricUIManager` global at load, which does not exist on
   // the SevynOS host (the v2 renderer is the only renderer). Any
   // real-RN module that reaches for it gets a no-op stand-in.
-  if (
-    tail === "Libraries/ReactNative/RendererProxy.js" ||
-    tail === "Libraries/ReactNative/RendererImplementation.js" ||
-    tail === "Libraries/Renderer/shims/ReactFabric.js"
-  ) {
-    return {
-      type: "sourceFile",
-      filePath: path.join(SHIM_DIR, "stub-renderer-proxy.js"),
-    };
+  // W6: in Fabric mode these resolve for real (the vendored files
+  // are the Fabric renderer), so the substitution only applies in
+  // reconciler mode. setup-env is the same shape: substituted with
+  // the empty stub in reconciler mode (it registers the bridge and
+  // throws in bridgeless mode), real (vendored) in Fabric mode.
+  if (!IS_FABRIC) {
+    if (
+      tail === "Libraries/ReactNative/RendererProxy.js" ||
+      tail === "Libraries/ReactNative/RendererImplementation.js" ||
+      tail === "Libraries/Renderer/shims/ReactFabric.js"
+    ) {
+      return {
+        type: "sourceFile",
+        filePath: path.join(SHIM_DIR, "stub-renderer-proxy.js"),
+      };
+    }
+    if (tail === "src/setup-env.js" || tail === "setup-env.js") {
+      return {
+        type: "sourceFile",
+        filePath: path.join(SHIM_DIR, "stub-empty.js"),
+      };
+    }
   }
   if (
     tail === "Libraries/BatchedBridge/NativeModules.js" ||
     tail === "Libraries/BatchedBridge/BatchedBridge.js" ||
     tail === "Libraries/BatchedBridge/MessageQueue.js"
   ) {
-    return { type: "sourceFile", filePath: path.join(SHIM_DIR, "stub-native-module.js") };
+    return {
+      type: "sourceFile",
+      filePath: path.join(SHIM_DIR, "stub-native-module.js"),
+    };
   }
   // engine.io-client WebSocket transport: the host provides
   // a real `WebSocket` global (sevyn-rn-host.cc, host

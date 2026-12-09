@@ -45,6 +45,94 @@ const MOCK_USER = {
   updatedAt: new Date().toISOString(),
 };
 
+// W6: the home feed returns two fixed posts (the CI gate asserts the
+// feed renders with items). The image URLs point at this mock server
+// through the guest-side address (10.0.2.2 is the slirp host address
+// from the guest — the same base as EXPO_PUBLIC_API_URL in the m9
+// image), so B2's remote Image fetch is exercised at the app level:
+// the feed avatar and the post image both go through the host's
+// fetch + decode + mount path. The Node harness never fetches these
+// (it does not decode images), so the guest address is safe there.
+const GUEST_BASE = "http://10.0.2.2:7070";
+// A 64x64 solid violet PNG (the SevynOS accent), served for every
+// mock image URL.
+const MOCK_PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAAlklEQVR4nO3QMREAIAzAwPqsb+yAjB/I8Hsus3vuz0YHaA3QAVoDdIDWAB2gNUAHaA3QAVoDdIDWAB2gNUAHaA3QAVoDdIDWAB2gNUAHaA3QAVoDdIDWAB2gNUAHaA3QAVoDdIDWAB2gNUAHaA3QAVoDdIDWAB2gNUAHaA3QAVoDdIDWAB2gNUAHaA3QAVoDdIDWAB2gPaHhslmKsqFwAAAAAElFTkSuQmCC",
+  "base64",
+);
+const feedPosts = [
+  {
+    id: "mock-post-1",
+    text: "M6 test post - Fabric feed proof",
+    medias: [
+      {
+        id: "mock-media-1",
+        type: "IMAGE",
+        url: GUEST_BASE + "/mock/post1.png",
+        purpose: "POST",
+        status: "READY",
+      },
+    ],
+    privacy: "PUBLIC",
+    format: "POST",
+    author: {
+      id: MOCK_USER.id,
+      name: MOCK_USER.name,
+      username: MOCK_USER.username,
+      gender: MOCK_USER.gender,
+      medias: [
+        {
+          id: "mock-avatar-1",
+          type: "IMAGE",
+          url: GUEST_BASE + "/mock/avatar.png",
+          purpose: "PROFILE_PICTURE",
+          status: "READY",
+        },
+      ],
+      verified: MOCK_USER.verified,
+    },
+    createdAt: "2026-12-08T00:00:00.000Z",
+    likes: 3,
+    comments: 1,
+    shares: 0,
+  },
+  {
+    id: "mock-post-2",
+    text: "Second mock post - feed renders two items",
+    medias: [
+      {
+        id: "mock-media-2",
+        type: "IMAGE",
+        url: GUEST_BASE + "/mock/post2.png",
+        purpose: "POST",
+        status: "READY",
+      },
+    ],
+    privacy: "PUBLIC",
+    format: "POST",
+    author: {
+      id: MOCK_USER.id,
+      name: MOCK_USER.name,
+      username: MOCK_USER.username,
+      gender: MOCK_USER.gender,
+      medias: [
+        {
+          id: "mock-avatar-1",
+          type: "IMAGE",
+          url: GUEST_BASE + "/mock/avatar.png",
+          purpose: "PROFILE_PICTURE",
+          status: "READY",
+        },
+      ],
+      verified: MOCK_USER.verified,
+    },
+    createdAt: "2026-12-08T00:00:00.000Z",
+    likes: 1,
+    comments: 0,
+    shares: 0,
+  },
+];
+
 const events = []; // {kind, ...} — request + socket log, in order
 // MOCK_LOG=1 (the in-guest check) also prints every event to stdout
 // as `MOCK <json>` so the harness can grep the serial log for the wire.
@@ -70,7 +158,11 @@ function liveSession(overrides) {
     viewerCount: 0,
     audience: {
       hostId: MOCK_USER.id,
-      host: { id: MOCK_USER.id, username: MOCK_USER.username, name: MOCK_USER.name },
+      host: {
+        id: MOCK_USER.id,
+        username: MOCK_USER.username,
+        name: MOCK_USER.name,
+      },
       viewerCount: 0,
     },
     hostAway: null,
@@ -80,7 +172,11 @@ function liveSession(overrides) {
       audio: { hostMutedForAudience: false, cohostMutedForAudience: false },
     },
     battle: null,
-    host: { id: MOCK_USER.id, username: MOCK_USER.username, name: MOCK_USER.name },
+    host: {
+      id: MOCK_USER.id,
+      username: MOCK_USER.username,
+      name: MOCK_USER.name,
+    },
     ...overrides,
   };
 }
@@ -182,14 +278,26 @@ const server = http.createServer(async (req, res) => {
     });
   }
 
-  // --- feed (empty, so the home tab renders) ---
+  // --- feed (W6: two fixed posts, so the gate asserts the feed
+  // renders with items — the post texts and their remote images are
+  // the proof the feed data path + B2 Image fetch work at app level) ---
   if (req.method === "POST" && path === "/v1/post/feed") {
     return send(res, 200, {
-      posts: [],
+      posts: feedPosts,
       nextCursor: null,
       hasMore: false,
       sessionId: "m6",
     });
+  }
+
+  // --- mock images (W6): the same small PNG for every /mock/*.png
+  // URL (post images, avatars). Served as binary, not JSON. ---
+  if (req.method === "GET" && path.startsWith("/mock/") && path.endsWith(".png")) {
+    res.writeHead(200, {
+      "Content-Type": "image/png",
+      "Content-Length": MOCK_PNG.length,
+    });
+    return res.end(MOCK_PNG);
   }
 
   // --- live ---
@@ -211,7 +319,9 @@ const server = http.createServer(async (req, res) => {
     return send(res, 201, credentials(live, "host"));
   }
   if (req.method === "GET" && path === "/v1/live/active") {
-    return send(res, 200, { lives: live && live.status === "LIVE" ? [live] : [] });
+    return send(res, 200, {
+      lives: live && live.status === "LIVE" ? [live] : [],
+    });
   }
   const liveIdMatch = path.match(/^\/v1\/live\/([^/]+)(\/.*)?$/);
   if (liveIdMatch) {
@@ -232,7 +342,10 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "GET" && rest === "/battles/current")
       return send(res, 200, { battle: null });
     if (req.method === "GET" && rest === "/cohost") {
-      return send(res, 200, { participation: live.participation, invitation: null });
+      return send(res, 200, {
+        participation: live.participation,
+        invitation: null,
+      });
     }
     if (req.method === "GET" && rest === "/trivia/templates")
       return send(res, 200, { templates: [] });
