@@ -10721,11 +10721,69 @@ static int wpa_cli_ok(const char *iface, const char *what,
     return ok ? 0 : 1;
 }
 
-/* Make sure wpa_supplicant is running for this interface: write the
- * minimal config (0600) when missing, start the daemon when a ping
- * fails. Returns 0 when a ping answers, 1 otherwise. */
+/* Ensure /data/wifi/wpa_supplicant.conf carries `country=US`.
+ * v1's config set it; the v2 rewrite dropped it, and without a
+ * regulatory domain the kernel may refuse to TRANSMIT on 5 GHz
+ * channels — scan (receive-only) sees the AP while association
+ * fails. A fresh file gets all three lines; an existing file
+ * without a country= line gets the line appended (an explicit
+ * country= setting is left alone). The running supplicant reads
+ * the file at (re)start; the M9 init does the same ensure at boot
+ * before starting it. */
+static void wifi_ensure_country(void)
+{
+    const char *path = wifi_conf_path();
+    /* mkdir the config's parent (the default /data/wifi; the test
+     * hook points the conf at a fake tree, whose parent is made the
+     * same way) and the ctrl dir. */
+    char conf_parent[512];
+    snprintf(conf_parent, sizeof(conf_parent), "%s", path);
+    char *slash = strrchr(conf_parent, '/');
+    if (slash)
+        *slash = '\0';
+    if (conf_parent[0])
+        mkdir(conf_parent, 0755);
+    mkdir(wifi_ctrl_dir(), 0755);
+    /* Does the file already carry a country= line? */
+    int has_country = 0;
+    long size = 0;
+    FILE *f = fopen(path, "r");
+    if (f) {
+        char line[256];
+        while (fgets(line, sizeof(line), f)) {
+            if (strncmp(line, "country=", 8) == 0) {
+                has_country = 1;
+                break;
+            }
+        }
+        if (!has_country) {
+            fseek(f, 0, SEEK_END);
+            size = ftell(f);
+        }
+        fclose(f);
+    }
+    if (has_country)
+        return;
+    f = fopen(path, "a");
+    if (!f)
+        return;
+    if (size == 0)
+        fprintf(f, "ctrl_interface=%s\nupdate_config=1\ncountry=US\n",
+                wifi_ctrl_dir());
+    else
+        fprintf(f, "country=US\n");
+    fclose(f);
+    chmod(path, 0600);
+}
+
+/* Make sure wpa_supplicant is running for this interface: start the
+ * daemon when a ping fails. The config is ensured first (see
+ * wifi_ensure_country) so an existing install's file is repaired
+ * even while the daemon is alive. Returns 0 when a ping answers,
+ * 1 otherwise. */
 static int wifi_ensure_supplicant(const char *iface)
 {
+    wifi_ensure_country();
     char *out = NULL;
     if (wpa_cli(iface, &out, (const char *[]){"ping", NULL}) == 0 &&
         out && strncmp(out, "PONG", 4) == 0) {
@@ -10734,28 +10792,6 @@ static int wifi_ensure_supplicant(const char *iface)
     }
     free(out);
     out = NULL;
-    /* mkdir the config's parent (the default /data/wifi; the test
-     * hook points the conf at a fake tree, whose parent is made the
-     * same way) and the ctrl dir. */
-    char conf_parent[512];
-    snprintf(conf_parent, sizeof(conf_parent), "%s", wifi_conf_path());
-    char *slash = strrchr(conf_parent, '/');
-    if (slash)
-        *slash = '\0';
-    if (conf_parent[0])
-        mkdir(conf_parent, 0755);
-    mkdir(wifi_ctrl_dir(), 0755);
-    FILE *f = fopen(wifi_conf_path(), "a");
-    if (f) {
-        /* A fresh file gets the two lines the daemon needs; an
-         * existing file (with saved networks) is left alone. */
-        fseek(f, 0, SEEK_END);
-        if (ftell(f) == 0)
-            fprintf(f, "ctrl_interface=%s\nupdate_config=1\n",
-                    wifi_ctrl_dir());
-        fclose(f);
-        chmod(wifi_conf_path(), 0600);
-    }
     /* GF65 wifi fix: absolute path (see wpa_cli above) — init's
      * PATH has no /usr/sbin. */
     char *sargv[] = {(char *)wpa_supplicant_path(), "-B", "-i",
