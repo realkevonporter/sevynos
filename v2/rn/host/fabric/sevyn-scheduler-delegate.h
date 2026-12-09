@@ -40,7 +40,8 @@ namespace sevyn::fabric {
 class SevynSchedulerDelegate final : public facebook::react::SchedulerDelegate {
  public:
   explicit SevynSchedulerDelegate(
-      std::shared_ptr<SevynTextLayoutManager> textLayoutManager);
+      std::shared_ptr<SevynTextLayoutManager> textLayoutManager,
+      std::shared_ptr<SevynTextInputSessions> textInputSessions);
   ~SevynSchedulerDelegate() override = default;
 
   SevynSchedulerDelegate(const SevynSchedulerDelegate&) = delete;
@@ -50,6 +51,27 @@ class SevynSchedulerDelegate final : public facebook::react::SchedulerDelegate {
   // callback runs on the JS thread, synchronously inside
   // schedulerShouldRenderTransactions.
   void setPresentCallback(PresentCallback callback);
+
+  // The host sets this after creating the Fabric runtime (W6
+  // TextInput): a JS dispatchCommand (e.g. TextInput focus / blur /
+  // setTextAndSelection) is forwarded here with the target tag, the
+  // command name and its args. Runs on the JS thread, inside
+  // schedulerDidDispatchCommand (which the Scheduler schedules as a
+  // rendering update).
+  void setCommandHandler(
+      std::function<void(
+          facebook::react::Tag, const std::string&, const folly::dynamic&)>
+          handler);
+
+  // Re-present the current mounted tree (W6 TextInput): after a
+  // host-side text change that produces no commit (a keystroke's
+  // onChange round-trips through JS and commits, but
+  // setTextAndSelection and the cursor move do not), the mount's ops
+  // are rebuilt from the retained tree + sessions and presented
+  // again. A no-op until the present callback is set; an empty tree
+  // presents nothing (same teardown guard as the commit path).
+  void represent();
+
   // --- The two real methods (B1b) ---------------------------------------
   void schedulerDidFinishTransaction(
       const std::shared_ptr<const facebook::react::MountingCoordinator>& mountingCoordinator) override;
@@ -57,6 +79,8 @@ class SevynSchedulerDelegate final : public facebook::react::SchedulerDelegate {
       const std::shared_ptr<const facebook::react::MountingCoordinator>& mountingCoordinator) override;
 
   // --- No-ops (each names the workstream that will fill it in) ---------
+  // (schedulerDidDispatchCommand is real since W6 TextInput — it
+  // forwards to the runtime's command handler, set above.)
   void schedulerShouldMergeReactRevision(facebook::react::SurfaceId surfaceId) override;
   void schedulerDidRequestPreliminaryViewAllocation(
       const facebook::react::ShadowNode& shadowNode) override;
@@ -89,8 +113,16 @@ class SevynSchedulerDelegate final : public facebook::react::SchedulerDelegate {
   // The retained mounted-view tree (B1c). The TextLayoutManager is
   // shared with the bootstrap (the Paragraph descriptor reads it from
   // the ContextContainer; the mount uses it to measure text lines).
+  // The editing sessions are shared with the runtime (W6 TextInput):
+  // the mount renders from them and syncs them from props, the
+  // runtime mutates them on keys, taps and commands.
   std::unique_ptr<SevynMount> mount_;
   PresentCallback present_;
+  // The TextInput command handler (W6), set by the runtime; empty
+  // until then (commands are dropped, not queued).
+  std::function<void(
+      facebook::react::Tag, const std::string&, const folly::dynamic&)>
+      commandHandler_;
 };
 
 } // namespace sevyn::fabric

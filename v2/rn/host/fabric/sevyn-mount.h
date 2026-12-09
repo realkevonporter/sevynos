@@ -17,21 +17,27 @@
 //      is a text run per measured line; an Image is an image rect
 //      (bundle-local decode is B1d — B1c emits the rect only, so an
 //      Image renders its background, the reconciler's placeholder
-//      parity, not pixels). ScrollView / TextInput / Modal "work"
-//      structurally once their descriptors are registered — their
-//      BEHAVIOR is W3, not B1c.
+//      parity, not pixels). ScrollView / Modal "work" structurally
+//      once their descriptors are registered — their BEHAVIOR is W3,
+//      not B1c. TextInput is the one exception to the rule: it IS
+//      special-cased (W6) — its text comes from the host editing
+//      session, not the shadow state, and it renders a caret +
+//      selection, which no generic rule covers.
 //   2. Present per commit. The delegate applies the transaction and
 //      presents immediately, the same cadence as the reconciler.
 //   3. No clips yet: overflow-hidden views are not clipped (no
 //      PushClip/PopClip ops). The hello bundle does not use them;
-//      clipping is owed with the next component that needs it.
+//      clipping is owed with the next component that needs it. (A
+//      TextInput DOES clip its own content to its frame — the painter
+//      implements PushClip/PopClip, and a long line must not paint
+//      outside the field.)
 //   4. Text alignment is not honored yet (left only). The hello
 //      bundle is left-aligned; alignment is owed with the next
 //      component that needs it.
 //   5. Per-line font metrics come from the AttributedString fragments,
 //      NOT from LineMeasurement: wrapLines() never assigns
 //      Line.fontSize (a latent bug, separate PR), so the line's
-//      ascender/descender/capHeight are zero — but its text + frame
+//      ascender / descender / capHeight are zero — but its text + frame
 //      are correct, and those are what the mount uses.
 //
 // Paragraph text (B1c fix, host-compile CI run 46877451391): the
@@ -45,6 +51,15 @@
 // attributedString + paragraphAttributes (the same state
 // ParagraphShadowNode measured with). State::getDataPointer() is
 // protected, but the ConcreteState cast is the public read path.
+//
+// TextInput text (W6): the same state read gives the JS-side text
+// (props.text at layout), but the HOST editing session is the source
+// of truth once the field has been focused/edited — an uncontrolled
+// input's props never change, so its state text is forever the
+// defaultValue. The mount renders the session text when a session
+// exists for the tag, and syncs the session from props on every
+// Create/Update (controlled inputs: props win when their event count
+// is at least the session's — the Android updateStateIfNeeded guard).
 //
 // Frames (same fix): a ShadowView's frame origin is relative to
 // its MOUNTED parent (the Insert's parentTag) — Meta's Differentiator
@@ -60,6 +75,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -67,13 +83,16 @@
 #include <react/renderer/mounting/ShadowViewMutation.h>
 
 #include "common.h"
+#include "sevyn-text-input.h"
 #include "sevyn-text-layout-manager.h"
 
 namespace sevyn::fabric {
 
 class SevynMount {
  public:
-  explicit SevynMount(std::shared_ptr<SevynTextLayoutManager> textLayoutManager);
+  explicit SevynMount(
+      std::shared_ptr<SevynTextLayoutManager> textLayoutManager,
+      std::shared_ptr<SevynTextInputSessions> textInputSessions);
   ~SevynMount() = default;
 
   SevynMount(const SevynMount&) = delete;
@@ -82,7 +101,9 @@ class SevynMount {
   // Apply one pulled transaction's mutation list to the retained
   // mounted-view tree. Create stores the view, Delete drops it,
   // Insert/Remove maintain the parent's child order, Update replaces
-  // the stored view (keeping its children).
+  // the stored view (keeping its children). A TextInput Create/Update
+  // also syncs its editing session from the new props (controlled
+  // inputs); a Delete drops the session.
   void apply(const facebook::react::ShadowViewMutation::List& mutations);
 
   // Walk the mounted tree in paint order and emit the DrawOp list.
@@ -108,6 +129,23 @@ class SevynMount {
       float offsetX,
       float offsetY) const;
 
+  // Emit a TextInput's own ops (W6): the text (session text when a
+  // session exists, else the shadow state's text), the placeholder
+  // when empty, the selection highlight + the caret when focused —
+  // all clipped to the field's frame. Single-line only; the text is
+  // vertically centred in the content frame and scrolls horizontally
+  // so the caret stays visible.
+  void emitTextInput(
+      const facebook::react::ShadowView& view,
+      float absX,
+      float absY,
+      std::vector<sevyn::DrawOp>& ops) const;
+
+  // Exact width of one unwrapped string (the TextLayoutManager's
+  // painter width — NOT measure(), whose word-wrap collapses runs of
+  // spaces). Used for the caret / selection x positions.
+  float measureTextWidth(const std::string& text, float fontSize, bool bold) const;
+
   // A view is pressable when its props carry any touch / responder /
   // pointer listener bit (Pressable sets onStartShouldSetResponder +
   // the responder bits on its View). Its rect op then carries
@@ -118,6 +156,12 @@ class SevynMount {
   std::unordered_map<facebook::react::Tag, MountedView> views_;
   facebook::react::Tag rootTag_ = 1;
   std::shared_ptr<SevynTextLayoutManager> textLayoutManager_;
+  // The host editing sessions (W6): the mount reads them to render
+  // a field's current text / caret / selection, and writes them in
+  // apply() (props sync on Create/Update, drop on Delete). Shared
+  // with the Fabric runtime, which mutates them on keys, taps and
+  // commands; every access runs on the host's JS thread.
+  std::shared_ptr<SevynTextInputSessions> textInputSessions_;
 };
 
 } // namespace sevyn::fabric

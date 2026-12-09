@@ -63,6 +63,14 @@ class SevynTextLayoutManager final : public facebook::react::TextLayoutManager {
       const facebook::react::ParagraphAttributes& paragraphAttributes,
       const facebook::react::Size& size) const;
 
+  // Direct text-width measurement (W6 TextInput cursor/selection):
+  // the painter's exact width for one unwrapped string — no
+  // word-wrap, so runs of spaces measure exactly (measure() goes
+  // through wrapLines, which collapses them).
+  float measureTextWidth(const std::string& text, float size, bool bold) const {
+    return painter_->measureTextWidth(text, size, bold);
+  }
+
  private:
   // One wrapped line: its text, its measured width, its line height,
   // and the largest font size on it (for the line metrics).

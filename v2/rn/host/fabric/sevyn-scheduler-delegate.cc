@@ -49,11 +49,31 @@ const facebook::react::ShadowView& mutationView(
 } // namespace
 
 SevynSchedulerDelegate::SevynSchedulerDelegate(
-    std::shared_ptr<SevynTextLayoutManager> textLayoutManager)
-    : mount_(std::make_unique<SevynMount>(std::move(textLayoutManager))) {}
+    std::shared_ptr<SevynTextLayoutManager> textLayoutManager,
+    std::shared_ptr<SevynTextInputSessions> textInputSessions)
+    : mount_(std::make_unique<SevynMount>(
+          std::move(textLayoutManager), std::move(textInputSessions))) {}
 
 void SevynSchedulerDelegate::setPresentCallback(PresentCallback callback) {
   present_ = std::move(callback);
+}
+
+void SevynSchedulerDelegate::setCommandHandler(
+    std::function<void(
+        facebook::react::Tag, const std::string&, const folly::dynamic&)>
+        handler) {
+  commandHandler_ = std::move(handler);
+}
+
+void SevynSchedulerDelegate::represent() {
+  if (!present_)
+    return;
+  uint32_t bg = 0x0b0b0fff;
+  auto ops = mount_->buildOps(bg);
+  if (ops.empty())
+    return; // teardown guard, same as the commit path below
+  present_(ops, bg);
+  logLine("FABRIC mount represent ops=%zu", ops.size());
 }
 
 void SevynSchedulerDelegate::schedulerDidFinishTransaction(
@@ -136,12 +156,17 @@ void SevynSchedulerDelegate::schedulerDidRequestPreliminaryViewAllocation(
 }
 
 void SevynSchedulerDelegate::schedulerDidDispatchCommand(
-    const facebook::react::ShadowView& /*shadowView*/,
-    const std::string& /*commandName*/,
-    const folly::dynamic& /*args*/) {
-  // W3 (per-component commands): a JS dispatchCommand (e.g. TextInput
-  // focus, ScrollView scrollTo) reaches the mounting layer here. The
-  // mount has no command handling yet. No-op.
+    const facebook::react::ShadowView& shadowView,
+    const std::string& commandName,
+    const folly::dynamic& args) {
+  // W6 (TextInput commands): a JS dispatchCommand (focus / blur /
+  // setTextAndSelection) reaches the mounting layer here. The
+  // delegate owns no input state — it forwards to the runtime's
+  // command handler, which owns the editing sessions + the shadow
+  // tree. Anything without a handler (or for a component the
+  // runtime does not handle) is dropped, never queued.
+  if (commandHandler_)
+    commandHandler_(shadowView.tag, commandName, args);
 }
 
 void SevynSchedulerDelegate::schedulerDidSendAccessibilityEvent(

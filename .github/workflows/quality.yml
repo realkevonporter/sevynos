@@ -275,6 +275,16 @@ jobs:
       # B1c's gate, not this job's.
       - name: Headless Fabric image probe (B1d gate)
         run: sh v2/rn/host/test-fabric-image.sh /tmp/sevyn-rn-host v2/rn/host/deps
+      # W6 gate: the Fabric TextInput probe — a fabric bundle with two
+      # controlled TextInputs (email + secureTextEntry password) proves
+      # the SevynOS TextInput descriptor mounts, a tap focuses a
+      # field, typed text commits through onChangeText, Enter fires
+      # onSubmitEditing, and the password masks with bullets. The W6
+      # done-line (Tokrah runs as a .sevyn app on the GF65 through
+      # Fabric) needs it: Tokrah cannot sign in without a working
+      # TextInput.
+      - name: Headless Fabric TextInput probe (W6 gate)
+        run: sh v2/rn/host/test-fabric-textinput.sh /tmp/sevyn-rn-host v2/rn/host/deps
       - name: Compile + run the typography-curve unit test (no Wayland, no Hermes)
         run: >-
           g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host

@@ -21,7 +21,8 @@
 #   base-class virtuals that only exist under ANDROID and call
 #   Android-only helpers); only the platform-independent sources
 #   compile, so the AndroidTextInput component itself is absent on the
-#   host until B1 provides a host text-input component.
+#   host — W6 provides the SevynOS host text-input component instead
+#   (sevyn-text-input.{h,cc}, registered in sevyn-fabric.cc).
 # - The Android-only link deps are empty INTERFACE stubs
 #   (log, fbjni, mapbufferjni, reactnativejni): a static archive
 #   carries undefined symbols, so the gate is that every target
@@ -444,10 +445,12 @@ add_subdirectory(${REACT_COMMON_DIR}/react/renderer/components/image rrc_image) 
 # sources — they override base-class virtuals that only exist under
 # ANDROID and call Android-only helpers like toAndroidRepr). The host
 # build compiles only the platform-independent sources; the
-# AndroidTextInput component itself is absent on the host until B1
-# provides a host text-input component. The only references to it
-# elsewhere are a comment (BaseParagraphProps.cpp) and a component-name
-# string (DOM.cpp), so nothing else breaks.
+# AndroidTextInput component itself is absent on the host — W6
+# provides the SevynOS host text-input component instead
+# (sevyn-text-input.{h,cc}, registered in sevyn-fabric.cc). The only
+# references to it elsewhere are a comment
+# (BaseParagraphProps.cpp) and a component-name string (DOM.cpp), so
+# nothing else breaks.
 file(GLOB rrc_textinput_SRC CONFIGURE_DEPENDS ${REACT_COMMON_DIR}/react/renderer/components/textinput/*.cpp)
 add_library(rrc_textinput OBJECT ${rrc_textinput_SRC})
 target_include_directories(rrc_textinput PUBLIC ${REACT_COMMON_DIR}/react/renderer/components/textinput ${REACT_COMMON_DIR})
@@ -604,6 +607,7 @@ add_library(sevyn_fabric STATIC
   sevyn-fabric.cc
   sevyn-scheduler-delegate.cc
   sevyn-text-layout-manager.cc
+  sevyn-text-input.cc
   sevyn-event-beat.cc
   sevyn-frame-clock.cc
   sevyn-mount.cc
