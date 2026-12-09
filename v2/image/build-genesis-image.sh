@@ -1936,8 +1936,15 @@ for iface in $(ls /sys/class/net/ 2>/dev/null | grep -v '^lo$'); do
   case "$iface" in wlan*|wlp*)
     mkdir -p /data/wifi /run/wpa_supplicant
     if [ ! -f /data/wifi/wpa_supplicant.conf ]; then
-      printf 'ctrl_interface=/run/wpa_supplicant\nupdate_config=1\n' > /data/wifi/wpa_supplicant.conf
+      # v1 parity: the regulatory domain — without country=US the
+      # kernel may refuse 5 GHz transmit (scan sees the AP,
+      # association fails).
+      printf 'ctrl_interface=/run/wpa_supplicant\nupdate_config=1\ncountry=US\n' > /data/wifi/wpa_supplicant.conf
       chmod 0600 /data/wifi/wpa_supplicant.conf
+    elif ! grep -q '^country=' /data/wifi/wpa_supplicant.conf; then
+      # Existing install predating the fix: repair the file before
+      # starting the supplicant so it picks the domain up at boot.
+      printf 'country=US\n' >> /data/wifi/wpa_supplicant.conf
     fi
     /usr/sbin/wpa_supplicant -B -i "$iface" -c /data/wifi/wpa_supplicant.conf -Dnl80211 2>/dev/null && echo "M9 init: wpa_supplicant started on $iface" || echo "M9 init: wpa_supplicant failed on $iface (continuing)"
     ;;
