@@ -68,10 +68,12 @@ check("isVideoName covers mp4/mov/webm only", () => {
   assert.equal(isVideoName("clip.png"), false);
 });
 
-check("isDecodableName is PNG only (painter is libpng-only)", () => {
+check("isDecodableName covers png/jpg/jpeg (shared image-decode.h, B1d #392)", () => {
   assert.equal(isDecodableName("a.png"), true);
-  assert.equal(isDecodableName("a.jpg"), false);
+  assert.equal(isDecodableName("a.jpg"), true);
+  assert.equal(isDecodableName("a.JPEG"), true);
   assert.equal(isDecodableName("a.webp"), false);
+  assert.equal(isDecodableName("a.gif"), false);
 });
 
 check("parsePhotoDate reads camera-<ms> names", () => {
