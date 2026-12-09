@@ -34,9 +34,11 @@ decompilable.
   - `env.js` — globals glue: console → Sevyn.log, timers,
     TextEncoder/Decoder, crypto.getRandomValues, XHR + fetch over
     `sevyn net fetch` (host) or `__sevynHttpRequest` (Node harness).
-    **WebSocket is deliberately absent** so engine.io-client falls
-    back to XHR polling, which works over the exec bridge. A real
-    WebSocket needs a host adapter (a later milestone, not M6).
+    **WebSocket is provided by the host** (`WebSocket` global
+    in sevyn-rn-host.cc): engine.io-client starts on XHR
+    polling and upgrades to the real WebSocket transport when
+    the server supports it; when it does not, it stays on
+    polling.
   - `react-native.js` — host components as string tags (the v2
     renderer's surface) + StyleSheet/Platform/Dimensions/AppRegistry/
     Animated/FlatList/etc.

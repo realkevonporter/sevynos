@@ -154,6 +154,12 @@ jobs:
           g++ -O2 -std=c++17 -Wall -Wextra -o /tmp/test-videod-client
           v2/rn/host/videod-client.cc v2/rn/host/test-videod-client.cc
           -lpthread && /tmp/test-videod-client
+      - name: Compile + run the WebSocket client test (loopback server)
+        run: >-
+          g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host
+          -o /tmp/test-websocket
+          v2/rn/host/sevyn-websocket.cc v2/rn/host/test-websocket.cc
+          -lssl -lcrypto -lpthread && /tmp/test-websocket
       - name: Compile + run the remote image fetch test (loopback HTTP + TLS)
         run: >-
           g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host
@@ -285,6 +291,13 @@ jobs:
       # TextInput.
       - name: Headless Fabric TextInput probe (W6 gate)
         run: sh v2/rn/host/test-fabric-textinput.sh /tmp/sevyn-rn-host v2/rn/host/deps
+      # WebSocket gate: the Fabric websocket probe — a fabric
+      # bundle that opens `new WebSocket` to a loopback echo
+      # server proves the host global works from JS (open +
+      # text echo). The C++ test-websocket (rn-video) proves
+      # the client; this proves the JSI binding.
+      - name: Headless Fabric WebSocket probe (WebSocket gate)
+        run: sh v2/rn/host/test-fabric-websocket.sh /tmp/sevyn-rn-host v2/rn/host/deps
       - name: Compile + run the typography-curve unit test (no Wayland, no Hermes)
         run: >-
           g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host

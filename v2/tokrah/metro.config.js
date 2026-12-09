@@ -242,25 +242,15 @@ config.resolver.resolveRequest = (context, moduleName, platform) => {
   ) {
     return { type: "sourceFile", filePath: path.join(SHIM_DIR, "stub-native-module.js") };
   }
-  // engine.io-client WebSocket transport: the host has no WebSocket
-  // (a real host adapter is a later milestone, not M6). engine.io
-  // uses transports[0] for the initial connect and never falls back
-  // to the next transport when it fails — a present-but-broken WS
-  // class makes the socket retry WebSocket forever and never try
-  // polling. The stub exports no WS class, so the Socket's filter
-  // drops "websocket" and polling (the shim's XHR) is the initial
-  // transport. Must run before the .node.js remap below (the
-  // transport is required as websocket.node.js and remapped to
-  // websocket.js).
-  if (
-    fp.includes("engine.io-client/") &&
-    /\/transports\/websocket(\.node)?\.js$/.test(fp)
-  ) {
-    return {
-      type: "sourceFile",
-      filePath: path.join(SHIM_DIR, "stub-engineio-websocket.js"),
-    };
-  }
+  // engine.io-client WebSocket transport: the host provides
+  // a real `WebSocket` global (sevyn-rn-host.cc, host
+  // WebSocket client), so the browser transport
+  // (websocket.js, which uses the global) is bundled as-is
+  // — the .node.js remap below maps websocket.node.js ->
+  // websocket.js. engine.io starts on polling (the shim's
+  // XHR) and upgrades to WebSocket when the server supports
+  // it; when it does not, it stays on polling, which is the
+  // pre-WebSocket behaviour.
   // Browser-field remap for Node-variant files: packages that ship a
   // `.node.js` file (engine.io-client's polling-xhr.node.js,
   // websocket.node.js, globals.node.js) declare the browser sibling

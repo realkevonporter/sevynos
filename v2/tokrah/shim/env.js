@@ -12,9 +12,12 @@
 // Under Node (the mock harness) the harness installs
 // globalThis.__sevynHttpRequest (Node http/https) before the bundle
 // loads; this file never references Node builtins, so Metro can bundle
-// it for Hermes. WebSocket is deliberately ABSENT: engine.io-client
-// then falls back to XHR polling, which works over the exec bridge; a
-// real WebSocket needs a host adapter (a later milestone, not M6).
+// it for Hermes. WebSocket is provided by the host: the
+// `WebSocket` global in sevyn-rn-host.cc (host WebSocket
+// client, wss:// via the verified TLS transport).
+// engine.io-client starts on XHR polling and upgrades to
+// the real WebSocket transport when the server supports
+// it; when it does not, it stays on polling.
 (function () {
   const isNode =
     typeof process !== "undefined" && process.versions && process.versions.node;

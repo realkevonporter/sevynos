@@ -75,6 +75,7 @@
 #include "menu-json.h"
 #include "painter.h"
 #include "runtime-control.h"
+#include "sevyn-websocket.h"
 #include "status.h"
 #include "videod-client.h"
 #include "wayland.h"
@@ -583,6 +584,352 @@ struct CommsQueueEvent {
 std::mutex g_commsMutex;
 std::queue<CommsQueueEvent> g_commsQueue;
 
+// SevynOS v2 — the JS `WebSocket` global for the RN runtime.
+//
+// Inserted into v2/rn/host/sevyn-rn-host.cc (anonymous namespace,
+// after the comms queue) by the websocket PR. The host WebSocket
+// client (sevyn-websocket.{h,cc}) does the network on its own reader
+// thread and pushes WsEvents into g_wsQueue; the main loop drains
+// them on the JS thread (RnHost::drainWsEvents, next to
+// drainCommsEvents) and calls the socket's on* handler. The reader
+// thread never touches the JS runtime — the same rule as the comms
+// queue.
+//
+// Mirrors React Native's WebSocket API (the shape socket.io-client
+// and livekit-client use): new WebSocket(url[, protocols]), send,
+// close, onopen/onmessage/onerror/onclose, readyState, binaryType,
+// addEventListener/removeEventListener. The readyState constants
+// (CONNECTING 0, OPEN 1, CLOSING 2, CLOSED 3) are set on the
+// constructor, as in browsers / RN.
+//
+// GC note (same alias pattern as the comms/exec queues): the on*
+// handlers are stored as jsi::Value in the C++ state, and the JS
+// side (socket.io-client / the app) holds the real reference — the
+// C++ copy is only an alias, read on the JS thread at drain time.
+// The JS WebSocket object itself is likewise an alias (jsObject),
+// rooted by the user's `ws` variable. When the JS object is
+// collected, the HostObject is destroyed, which aborts the socket
+// and drops any queued events (the drain's weak_ptr has expired).
+
+// One WebSocket's JS-side state. Only ever touched on the JS thread
+// (set, the methods, the drain) — the reader thread's
+// callback only captures a weak_ptr to it and pushes to g_wsQueue.
+struct WsJsState {
+  std::weak_ptr<WsClient> client;
+  // Alias to the JS WebSocket object (rooted by the user's `ws`).
+  // Used for the event objects' `target`. A Value, not an Object:
+  // jsi::Object has no default ctor, so an Object member would make
+  // WsJsState non-default-constructible — and the state must be
+  // make_shared before the JS object exists.
+  jsi::Value jsObject;
+  std::string url;
+  std::string protocol;  // the accepted subprotocol ("" until open)
+  std::string binaryType = "arraybuffer";
+  int readyState = 0;  // 0 CONNECTING, 1 OPEN, 2 CLOSING, 3 CLOSED
+  jsi::Value onopen = jsi::Value::undefined();
+  jsi::Value onmessage = jsi::Value::undefined();
+  jsi::Value onerror = jsi::Value::undefined();
+  jsi::Value onclose = jsi::Value::undefined();
+};
+
+// The pending events for all WebSockets, queued by the reader
+// threads and drained on the JS thread (same shape as g_commsQueue).
+struct WsQueueEvent {
+  std::weak_ptr<WsJsState> state;
+  WsEvent event;
+};
+std::mutex g_wsMutex;
+std::queue<WsQueueEvent> g_wsQueue;
+
+// An ArrayBuffer's backing store for a received binary message
+// (jsi::ArrayBuffer only takes a MutableBuffer).
+class WsArrayBuffer : public jsi::MutableBuffer {
+ public:
+  explicit WsArrayBuffer(std::vector<uint8_t> data)
+      : data_(std::move(data)) {}
+  size_t size() const override { return data_.size(); }
+  uint8_t* data() override { return data_.data(); }
+
+ private:
+  std::vector<uint8_t> data_;
+};
+
+// The HostObject behind one JS WebSocket. get returns the
+// live values (url/protocol/binaryType/readyState/on*) and a fresh
+// host function for each method; set stores the on*
+// handlers and binaryType. Anything else is ignored (a HostObject
+// has no property bag).
+class WsHostObject : public jsi::HostObject {
+ public:
+  explicit WsHostObject(std::shared_ptr<WsJsState> state)
+      : state_(std::move(state)) {}
+
+  ~WsHostObject() override {
+    // The socket is closed when the JS object is collected: the
+    // client aborts (hard close, no events — the drain's weak_ptr
+    // has expired by then, so nothing would be delivered anyway).
+    if (auto client = state_->client.lock())
+      client->abort();
+  }
+
+  std::vector<jsi::PropNameID> getPropertyNames(
+      jsi::Runtime& rt) override {
+    std::vector<jsi::PropNameID> names;
+    for (const char* n :
+         {"url", "protocol", "binaryType", "readyState", "onopen",
+          "onmessage", "onerror", "onclose", "send", "close",
+          "addEventListener", "removeEventListener"})
+      names.push_back(jsi::PropNameID::forAscii(rt, n));
+    return names;
+  }
+
+  jsi::Value get(jsi::Runtime& rt,
+                 const jsi::PropNameID& name) override {
+    std::string n = name.utf8(rt);
+    if (n == "url")
+      return jsi::String::createFromUtf8(rt, state_->url);
+    if (n == "protocol")
+      return jsi::String::createFromUtf8(rt, state_->protocol);
+    if (n == "binaryType")
+      return jsi::String::createFromUtf8(rt, state_->binaryType);
+    if (n == "readyState")
+      return jsi::Value(state_->readyState);
+    if (n == "onopen")
+      return jsi::Value(rt, state_->onopen);
+    if (n == "onmessage")
+      return jsi::Value(rt, state_->onmessage);
+    if (n == "onerror")
+      return jsi::Value(rt, state_->onerror);
+    if (n == "onclose")
+      return jsi::Value(rt, state_->onclose);
+    if (n == "send")
+      return makeSend(rt);
+    if (n == "close")
+      return makeClose(rt);
+    if (n == "addEventListener")
+      return makeAddEventListener(rt);
+    if (n == "removeEventListener")
+      return makeRemoveEventListener(rt);
+    return jsi::Value::undefined();
+  }
+
+  void set(jsi::Runtime& rt, const jsi::PropNameID& name,
+           const jsi::Value& value) override {
+    std::string n = name.utf8(rt);
+    if (n == "onopen")
+      state_->onopen = jsi::Value(rt, value);
+    else if (n == "onmessage")
+      state_->onmessage = jsi::Value(rt, value);
+    else if (n == "onerror")
+      state_->onerror = jsi::Value(rt, value);
+    else if (n == "onclose")
+      state_->onclose = jsi::Value(rt, value);
+    else if (n == "binaryType" && value.isString()) {
+      std::string t = value.asString(rt).utf8(rt);
+      if (t == "arraybuffer" || t == "blob")
+        state_->binaryType = t;
+    }
+  }
+
+ private:
+  // send(data): string → text frame; ArrayBuffer → binary frame.
+  // Throws InvalidStateError before open (RN's behaviour); a send
+  // after close is a no-op. Blob / TypedArray are follow-ups (see
+  // NOTES.md) — they are silently ignored, never a crash.
+  jsi::Function makeSend(jsi::Runtime& rt) {
+    std::weak_ptr<WsJsState> weakState = state_;
+    return jsi::Function::createFromHostFunction(
+        rt, jsi::PropNameID::forAscii(rt, "send"), 1,
+        [weakState](jsi::Runtime& rt2, const jsi::Value&,
+                    const jsi::Value* args, size_t count) {
+          auto state = weakState.lock();
+          if (!state)
+            return jsi::Value::undefined();
+          auto client = state->client.lock();
+          if (!client || count < 1)
+            return jsi::Value::undefined();
+          if (state->readyState == 0)
+            throw jsi::JSError(rt2, "WebSocket is not open");
+          if (state->readyState != 1)
+            return jsi::Value::undefined();
+          if (args[0].isString()) {
+            client->sendText(args[0].asString(rt2).utf8(rt2));
+          } else if (args[0].isObject()) {
+            jsi::Object obj = args[0].asObject(rt2);
+            if (obj.isArrayBuffer(rt2)) {
+              jsi::ArrayBuffer buf = obj.getArrayBuffer(rt2);
+              client->sendBinary(buf.data(rt2), buf.size(rt2));
+            }
+          }
+          return jsi::Value::undefined();
+        });
+  }
+
+  // close(code, reason): starts the close handshake and moves to
+  // CLOSING; the Close event moves to CLOSED. A second close() is a
+  // no-op (the client guards it too).
+  jsi::Function makeClose(jsi::Runtime& rt) {
+    std::weak_ptr<WsJsState> weakState = state_;
+    return jsi::Function::createFromHostFunction(
+        rt, jsi::PropNameID::forAscii(rt, "close"), 2,
+        [weakState](jsi::Runtime& rt2, const jsi::Value&,
+                    const jsi::Value* args, size_t count) {
+          auto state = weakState.lock();
+          if (!state)
+            return jsi::Value::undefined();
+          auto client = state->client.lock();
+          if (!client || state->readyState == 3)
+            return jsi::Value::undefined();
+          uint16_t code = 1000;
+          std::string reason;
+          if (count >= 1 && args[0].isNumber())
+            code = static_cast<uint16_t>(args[0].asNumber());
+          if (count >= 2 && args[1].isString())
+            reason = args[1].asString(rt2).utf8(rt2);
+          state->readyState = 2;  // CLOSING
+          client->close(code, reason);
+          return jsi::Value::undefined();
+        });
+  }
+
+  // addEventListener(type, listener): sets the on* property for the
+  // type. One handler per type — the DOM multi-listener model is a
+  // follow-up (socket.io-client and livekit-client use the on*
+  // properties, so this is a bonus, not the critical path).
+  jsi::Function makeAddEventListener(jsi::Runtime& rt) {
+    std::weak_ptr<WsJsState> weakState = state_;
+    return jsi::Function::createFromHostFunction(
+        rt, jsi::PropNameID::forAscii(rt, "addEventListener"), 2,
+        [weakState](jsi::Runtime& rt2, const jsi::Value&,
+                    const jsi::Value* args, size_t count) {
+          auto state = weakState.lock();
+          if (!state || count < 2 || !args[0].isString())
+            return jsi::Value::undefined();
+          std::string type = args[0].asString(rt2).utf8(rt2);
+          if (type == "open")
+            state->onopen = jsi::Value(rt2, args[1]);
+          else if (type == "message")
+            state->onmessage = jsi::Value(rt2, args[1]);
+          else if (type == "error")
+            state->onerror = jsi::Value(rt2, args[1]);
+          else if (type == "close")
+            state->onclose = jsi::Value(rt2, args[1]);
+          return jsi::Value::undefined();
+        });
+  }
+
+  // removeEventListener(type, listener): clears the on* property
+  // only when the stored handler is strictly equal to `listener`.
+  jsi::Function makeRemoveEventListener(jsi::Runtime& rt) {
+    std::weak_ptr<WsJsState> weakState = state_;
+    return jsi::Function::createFromHostFunction(
+        rt, jsi::PropNameID::forAscii(rt, "removeEventListener"), 2,
+        [weakState](jsi::Runtime& rt2, const jsi::Value&,
+                    const jsi::Value* args, size_t count) {
+          auto state = weakState.lock();
+          if (!state || count < 2 || !args[0].isString())
+            return jsi::Value::undefined();
+          std::string type = args[0].asString(rt2).utf8(rt2);
+          jsi::Value* slot = nullptr;
+          if (type == "open")
+            slot = &state->onopen;
+          else if (type == "message")
+            slot = &state->onmessage;
+          else if (type == "error")
+            slot = &state->onerror;
+          else if (type == "close")
+            slot = &state->onclose;
+          if (slot != nullptr &&
+              jsi::Value::strictEquals(rt2, *slot, args[1]))
+            *slot = jsi::Value::undefined();
+          return jsi::Value::undefined();
+        });
+  }
+
+  std::shared_ptr<WsJsState> state_;
+};
+
+// Install the `WebSocket` global on the runtime. The constructor
+// takes (url[, protocols]) — protocols as a string or an array of
+// strings. A bad URL does not throw here: the client fails
+// asynchronously (Error + Close 1006), so the socket is born
+// CONNECTING and the app sees the failure through onerror/onclose,
+// like the browser. The Origin header is the platform's
+// ("https://sevynos.local") — socket.io and LiveKit servers accept
+// any Origin by default; a server that validates Origin sees a
+// SevynOS client, not a missing header.
+void installWebSocketApi(jsi::Runtime& rt) {
+  auto websocketCtor = jsi::Function::createFromHostFunction(
+      rt, jsi::PropNameID::forAscii(rt, "WebSocket"), 1,
+      [](jsi::Runtime& rt2, const jsi::Value& thisValue,
+         const jsi::Value* args, size_t count) {
+        if (count < 1 || !args[0].isString())
+          throw jsi::JSError(
+              rt2, "WebSocket constructor requires a URL string");
+        std::string url = args[0].asString(rt2).utf8(rt2);
+        std::vector<std::string> protocols;
+        if (count >= 2) {
+          if (args[1].isString()) {
+            protocols.push_back(args[1].asString(rt2).utf8(rt2));
+          } else if (args[1].isObject() &&
+                     args[1].asObject(rt2).isArray(rt2)) {
+            jsi::Array arr = args[1].asObject(rt2).asArray(rt2);
+            for (size_t i = 0; i < arr.size(rt2); i++) {
+              jsi::Value v = arr.getValueAtIndex(rt2, i);
+              if (v.isString())
+                protocols.push_back(v.asString(rt2).utf8(rt2));
+            }
+          }
+        }
+        auto state = std::make_shared<WsJsState>();
+        state->url = url;
+        auto hostObj = std::make_shared<WsHostObject>(state);
+        jsi::Object jsObj =
+            jsi::Object::createFromHostObject(rt2, hostObj);
+        // `new` gives a fresh `this` whose prototype is
+        // WebSocket.prototype — transfer it to the HostObject-backed
+        // object so `ws instanceof WebSocket` is true (without this,
+        // the object has Object.prototype). Called without `new`,
+        // `this` is not an object (strict mode) and the wiring is
+        // skipped.
+        if (thisValue.isObject()) {
+          jsi::Object objectCtor =
+              rt2.global().getPropertyAsObject(rt2, "Object");
+          jsi::Function getProto = objectCtor.getPropertyAsFunction(
+              rt2, "getPrototypeOf");
+          jsi::Function setProto = objectCtor.getPropertyAsFunction(
+              rt2, "setPrototypeOf");
+          jsi::Value proto = getProto.call(rt2, thisValue);
+          setProto.call(rt2, jsObj, proto);
+        }
+        state->jsObject = std::move(jsObj);
+        std::vector<std::pair<std::string, std::string>> headers;
+        headers.push_back({"Origin", "https://sevynos.local"});
+        std::weak_ptr<WsJsState> weakState = state;
+        auto client = WsClient::connect(
+            url, protocols, headers, [weakState](WsEvent event) {
+              std::lock_guard<std::mutex> lk(g_wsMutex);
+              g_wsQueue.push(
+                  WsQueueEvent{weakState, std::move(event)});
+            });
+        state->client = client;
+        // #417 probe observability: the host constructor is the only
+        // WebSocket constructor that logs here — if this line never
+        // appears, `new WebSocket` never reached the host client.
+        // (RN's class would throw on require instead and fail the
+        // mount loudly, so a silent run with no line here means the
+        // render never constructed a socket at all.)
+        logLine("HOST WebSocket created url=%s", url.c_str());
+        return jsi::Value(rt2, state->jsObject);
+      });
+  // readyState constants on the constructor, as in browsers / RN.
+  websocketCtor.setProperty(rt, "CONNECTING", jsi::Value(0));
+  websocketCtor.setProperty(rt, "OPEN", jsi::Value(1));
+  websocketCtor.setProperty(rt, "CLOSING", jsi::Value(2));
+  websocketCtor.setProperty(rt, "CLOSED", jsi::Value(3));
+  rt.global().setProperty(rt, "WebSocket", websocketCtor);
+}
+
 // Build a Promise<string> whose executor runs `work` on a detached
 // thread and resolves with its result through the completion queue
 // above (drained on the JS thread by drainExecCompletions). Used by
@@ -727,6 +1074,7 @@ class RnHost {
   void drainMenuEventQueue();
   void drainExecCompletions(jsi::Runtime& rt);
   void drainCommsEvents(jsi::Runtime& rt);
+  void drainWsEvents(jsi::Runtime& rt);
   // Headless helpers: write the latest present's ops as JSON, log the
   // compact ops (texts + pressable rects) when the screen changes,
   // load the timed input file, fire the events whose time has come.
@@ -1726,6 +2074,14 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
                  });
             return jsi::Value(rt, mod);
          });
+  // WebSocket (host global): the `WebSocket` constructor
+  // and the drain live in installWebSocketApi /
+  // drainWsEvents (above); the global is installed here
+  // so every bundle (shell, app, lock, overlay) sees it.
+  // Nothing in a bundle shadows it — the InitializeCore
+  // stub is empty and the Tokrah shim only documents
+  // the absence (now updated: the host provides it).
+  installWebSocketApi(rt);
   // File drag (gap unit 15): start a Wayland DnD drag carrying the
   // given absolute paths. Returns false when there is no compositor
   // drag to start (headless mode, or no data device) — the caller
@@ -3493,6 +3849,119 @@ void RnHost::drainCommsEvents(jsi::Runtime& rt) {
   }
 }
 
+// Build one WebSocket event object ({type, target, ...}) for a
+// queued event. `target` is the JS WebSocket object (the jsObject
+// alias in the state).
+jsi::Object makeWsEvent(jsi::Runtime& rt, const char* type,
+                        const std::shared_ptr<WsJsState>& state) {
+  jsi::Object ev(rt);
+  ev.setProperty(rt, "type", jsi::String::createFromUtf8(rt, type));
+  ev.setProperty(rt, "target", state->jsObject);
+  return ev;
+}
+
+// Call one on* handler with an event object. A throwing handler
+// must not break the drain (or the host): log it and keep draining
+// (same rule as the comms drain).
+void callWsHandler(jsi::Runtime& rt, const jsi::Value& handler,
+                   jsi::Object& event) {
+  // #417 probe observability: a missing handler is a silent drop
+  // (the drain delivers the event and nothing happens) — log it so
+  // the next CI run shows whether the probe's on* assignment landed.
+  if (!handler.isObject()) {
+    logLine("HOST WebSocket handler missing (not an object)");
+    return;
+  }
+  jsi::Object obj = handler.asObject(rt);
+  if (!obj.isFunction(rt)) {
+    logLine("HOST WebSocket handler missing (not a function)");
+    return;
+  }
+  jsi::Function fn = obj.asFunction(rt);
+  try {
+    fn.call(rt, event);
+  } catch (const jsi::JSError& e) {
+    logLine("HOST WebSocket handler failed: %s", e.getMessage().c_str());
+  }
+}
+
+// Drain queued WebSocket events on the JS thread (called from the
+// main loop, next to drainCommsEvents). A drain that finds the
+// socket already CLOSING drops the Open event — close() was called
+// before the handshake finished, so the app must never see onopen,
+// only the Close that follows (the WebSocket spec's rule).
+void RnHost::drainWsEvents(jsi::Runtime& rt) {
+  std::queue<WsQueueEvent> done;
+  {
+    std::lock_guard<std::mutex> lk(g_wsMutex);
+    done.swap(g_wsQueue);
+  }
+  // #417 probe observability: the drain is the only delivery path
+  // from the reader thread to JS — log when events arrive so the
+  // next CI run shows whether the socket opened / errored / closed
+  // at all, and whether the JS state was still alive to receive it.
+  if (!done.empty())
+    logLine("HOST WebSocket drain: %zu queued", done.size());
+  while (!done.empty()) {
+    WsQueueEvent qe = std::move(done.front());
+    done.pop();
+    // The JS object was collected while this event was queued:
+    // drop it, never call a dead handler.
+    auto state = qe.state.lock();
+    if (!state) {
+      logLine("HOST WebSocket drain: dropped event (state gone)");
+      continue;
+    }
+    switch (qe.event.type) {
+      case WsEvent::Type::Open: {
+        if (state->readyState == 2)
+          break;  // close() already called — no onopen
+        state->readyState = 1;
+        state->protocol = qe.event.protocol;
+        jsi::Object ev = makeWsEvent(rt, "open", state);
+        callWsHandler(rt, state->onopen, ev);
+        break;
+      }
+      case WsEvent::Type::MessageText: {
+        jsi::Object ev = makeWsEvent(rt, "message", state);
+        ev.setProperty(rt, "data",
+                       jsi::String::createFromUtf8(rt, qe.event.text));
+        callWsHandler(rt, state->onmessage, ev);
+        break;
+      }
+      case WsEvent::Type::MessageBinary: {
+        jsi::Object ev = makeWsEvent(rt, "message", state);
+        // binaryType "blob": no Blob global exists in this runtime
+        // — deliver the bytes as an ArrayBuffer (the documented
+        // fallback; socket.io uses arraybuffer).
+        jsi::ArrayBuffer buf(
+            rt, std::make_shared<WsArrayBuffer>(
+                    std::move(qe.event.data)));
+        ev.setProperty(rt, "data", buf);
+        callWsHandler(rt, state->onmessage, ev);
+        break;
+      }
+      case WsEvent::Type::Error: {
+        jsi::Object ev = makeWsEvent(rt, "error", state);
+        ev.setProperty(rt, "message",
+                       jsi::String::createFromUtf8(rt, qe.event.text));
+        callWsHandler(rt, state->onerror, ev);
+        break;
+      }
+      case WsEvent::Type::Close: {
+        state->readyState = 3;
+        jsi::Object ev = makeWsEvent(rt, "close", state);
+        ev.setProperty(rt, "code", jsi::Value(qe.event.code));
+        ev.setProperty(rt, "reason",
+                       jsi::String::createFromUtf8(rt, qe.event.text));
+        ev.setProperty(rt, "wasClean", jsi::Value(qe.event.wasClean));
+        callWsHandler(rt, state->onclose, ev);
+        break;
+      }
+    }
+  }
+}
+
 static std::string jsonEscape(const std::string& s) {
   std::string out;
   for (char c : s) {
@@ -4117,6 +4586,17 @@ int RnHost::run() {
     return 1;
   }
 
+  // Re-install the WebSocket global: the bundle's react-native
+  // InitializeCore (setUpXHR) replaces global.WebSocket with RN's
+  // own WebSocket class via polyfillGlobal — and RN's class needs
+  // the native WebSocketModule TurboModule, which SevynOS does not
+  // provide (no __turboModuleProxy), so `new WebSocket` would throw
+  // instead of reaching the host client. Re-installing here restores
+  // the host constructor before the app runs. Nothing accesses
+  // WebSocket during bundle eval (setUpXHR only defines the lazy
+  // getter), so the re-install lands before any app code reads it.
+  installWebSocketApi(rt);
+
   // Fabric surface start: after the bundle evaluates, so the
   // RN$AppRegistry global exists. This invokes the bundle's
   // runApplication (the native side owns it — the bundle entry only
@@ -4182,6 +4662,7 @@ int RnHost::run() {
         drainMenuEventQueue();
         drainExecCompletions(rt);
         drainCommsEvents(rt);
+        drainWsEvents(rt);
         if (fabric_)
           fabric_->drainExecutorQueue(rt);
       } catch (const jsi::JSError& e) {
@@ -4246,6 +4727,7 @@ int RnHost::run() {
       drainMenuEventQueue();
       drainExecCompletions(rt);
       drainCommsEvents(rt);
+      drainWsEvents(rt);
       if (fabric_)
         fabric_->drainExecutorQueue(rt);
     } catch (const jsi::JSError& e) {

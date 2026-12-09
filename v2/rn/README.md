@@ -80,6 +80,18 @@ super, meta}` — the modifiers are true while the corresponding keys
   (`getString()` → `Promise<string>`); unknown names fall back to the
   stub's no-op Proxy, so modules the host does not provide yet keep
   today's behaviour.
+- `WebSocket` (global) — the host WebSocket client
+  (sevyn-websocket.{h,cc}): `new WebSocket(url[, protocols])`,
+  `send` / `close`, `onopen` / `onmessage` / `onerror` /
+  `onclose`, `readyState`, `binaryType` (`"arraybuffer"`
+  default; `"blob"` delivers an ArrayBuffer — no Blob global
+  exists yet). Text and binary messages both ways; ping is
+  answered, the close handshake is honoured. wss:// uses the
+  verified TLS transport (staged CA bundle, SNI,
+  fail-closed). engine.io-client and livekit-client use this
+  global (their transports are no longer stubbed), starting
+  on XHR polling and upgrading to WebSocket when the server
+  supports it.
 - `Sevyn.getStatus()` — last known `{battery, wifi, volume}` snapshot.
   M3: gated by the `status.read` permission — an app without it gets
   `{}` and its status subscriber never starts (the shell always has it).
