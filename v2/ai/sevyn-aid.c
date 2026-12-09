@@ -147,6 +147,21 @@
  * and the god gate do not change: persistence stores only the
  * conversation text.
  *
+ * Lock gate (P5, lock-screen program): while the device is
+ * locked, every socket verb refuses with "ERR device locked"
+ * (run_verb checks first), and an ASK / SESSION / CHAT turn
+ * whose device locks mid-run fails its next action the same way
+ * (run_one_action checks before every action, returning -3; the
+ * callers abort with "ERR device locked" and never retry or
+ * queue the action for after unlock). The locked state lives in
+ * Genesis (P1): the daemon asks the compositor over the bridge
+ * socket (`lock-status` op, `lock_is_locked()`). A query that
+ * cannot be answered (no compositor socket, no reply) is NOT
+ * locked — there is no session lock without a live compositor —
+ * so the AI keeps working on headless runs and in host tests.
+ * The AI cannot unlock the device: there is no verb for it; the
+ * passcode is human-entered on the pad only.
+ *
  * Env overrides (host tests): SEVYN_AI_SOCK, SEVYN_AI_CTL,
  * SEVYN_AI_BACKENDS_DIR, SEVYN_AI_GRANT, SEVYN_AI_SELECTED,
  * SEVYN_AI_APPD_SOCK, SEVYN_AI_STATUS_SOCK, SEVYN_AI_CLI (the
@@ -159,7 +174,10 @@
  * SEVYN_AI_CHATS_DIR (test-only: the persisted-conversation
  * directory; default /data/ai/chats),
  * SEVYN_AI_RELAY_AGENT_MARKER (the relay agent-enable marker;
- * default /data/ai/relay-agent.json).
+ * default /data/ai/relay-agent.json),
+ * SEVYN_COMPOSITOR_SOCK (test-only: the compositor bridge socket
+ * the lock gate queries; default $XDG_RUNTIME_DIR/
+ * sevyn-compositor.sock, /run/sevyn-compositor.sock when unset).
  *
  * Build: gcc, libc only (+ the M3 JSON parser for the grant).
  */
@@ -1965,7 +1983,8 @@ static int execute_action(const struct action *a, char *err,
 /* Run one action: the permission boundary lives here and nowhere
  * else — a grant-check and an executor call, with the log. Returns
  * 1 when the action ran (allowed), 0 when it was refused by the
- * grant (denied), -1 when the executor failed. The detail (the
+ * grant (denied), -1 when the executor failed, -3 when the device
+ * is locked (P5: the action never runs). The detail (the
  * executor's result, or the refusal reason) lands in `detail` so
  * a session backend can see what happened and re-plan. READ is the
  * exception: reads change nothing, so they need no grant (§1.4.1)
@@ -1977,7 +1996,11 @@ static int execute_action(const struct action *a, char *err,
  * (fail-closed). An executor policy refusal (-2, the protected-apps
  * guard) counts as a denial with its own log line, not a failure.
  * via_relay (Phase 2) marks relay-driven actions in the audit log
- * — it changes the marking only, never the grant decision. */
+ * — it changes the marking only, never the grant decision. A lock
+ * refusal (P5) returns -3 with detail "device locked": the action
+ * never runs, and the callers abort the turn on it. */
+static int lock_is_locked(void);
+
 static int run_one_action(const struct action *a, char *detail,
                           size_t detail_cap, int via_relay)
 {
@@ -1995,6 +2018,23 @@ static int run_one_action(const struct action *a, char *detail,
                  a->arg1);
     else
         snprintf(action_line, sizeof(action_line), "%s", a->verb);
+    /* Lock gate (P5): an action never runs while the device is
+     * locked — checked before the grant and before the audit
+     * probe, so a locked device always reports "device locked"
+     * (never a grant denial or an audit failure). Returns -3
+     * with detail "device locked": the callers abort the turn
+     * on it, they never retry or queue the action for after
+     * unlock. The refusal is audited as a denial (best-effort:
+     * a broken audit log must not block a refusal). */
+    if (lock_is_locked() == 1) {
+        log_line("AID LOCKED %s %s refused: device locked",
+                 g_selected, action_line);
+        if (audit_probe() == 0)
+            audit_append(g_selected, action_line, "DENIED",
+                         "device locked", via_relay);
+        snprintf(detail, detail_cap, "device locked");
+        return -3;
+    }
     /* Fail-closed audit (§2.5): the action does not run — and a
      * denial is not even decided — unless the audit log is
      * writable. The probe opens (and creates) the log without
@@ -2331,7 +2371,10 @@ static int write_all_quiet(int fd, const char *buf, size_t len)
  * Returns 0 with the counts filled in, -1 with reason in err when
  * the session cannot start or nothing ran (a timeout with partial
  * progress is a 0 with the counts so far — the work already done
- * is real and the reply says so). via_relay (Phase 2) is threaded
+ * is real and the reply says so), -2 with err "device locked"
+ * when the device locked mid-session (P5: the backend already got
+ * RESULT FAILED device locked for the refused action; the caller
+ * replies a plain lock error). via_relay (Phase 2) is threaded
  * to run_one_action so relay-driven actions are marked in the audit
  * log; it changes the marking only, never the grant decision. A
  * backend TEXT line is stashed in backend_text (phase 3, B1; first
@@ -2491,6 +2534,18 @@ static int run_session(const char *backend_path, const char *task,
         /* A dead pipe (batch backend) is not an error: the actions
          * still ran, and the next read returns EOF. */
         (void)!write_all_quiet(in_pipe[1], result, strlen(result));
+        if (outcome == -3) {
+            /* Lock abort (P5): the device locked mid-session.
+             * The backend already got its RESULT (FAILED device
+             * locked) above, so it knows its next verb failed on
+             * the lock; the session ends here with rc -2 and
+             * err "device locked" — the caller replies a plain
+             * lock error, never a backend failure, and the
+             * backend must not retry or queue the action. */
+            snprintf(err, errcap, "device locked");
+            rc = -2;
+            break;
+        }
     }
     close(in_pipe[1]);
     close(out_pipe[0]);
@@ -3040,6 +3095,147 @@ static int chat_payload(struct chat *c, const char *msg, char *buf,
 }
 
 /* ------------------------------------------------------------------ */
+/* lock gate (P5, lock-screen program)                                 */
+/* ------------------------------------------------------------------ */
+
+/* The compositor bridge socket: $XDG_RUNTIME_DIR/
+ * sevyn-compositor.sock, /run/sevyn-compositor.sock when the var
+ * is unset (init exports XDG_RUNTIME_DIR=/run in the image; the
+ * same rule the host's compositor-bridge and the relay's capture
+ * client use). SEVYN_COMPOSITOR_SOCK overrides the whole path
+ * (host tests point it at a fake bridge). */
+#define LOCK_BRIDGE_SOCK_NAME "sevyn-compositor.sock"
+#define LOCK_STATUS_TIMEOUT_MS 2000
+
+static const char *compositor_sock_path(void)
+{
+    const char *override = getenv("SEVYN_COMPOSITOR_SOCK");
+    if (override && *override)
+        return override;
+    static char path[4096];
+    const char *runtime = getenv("XDG_RUNTIME_DIR");
+    if (runtime && *runtime)
+        snprintf(path, sizeof(path), "%s/%s", runtime,
+                 LOCK_BRIDGE_SOCK_NAME);
+    else
+        snprintf(path, sizeof(path), "/run/%s",
+                 LOCK_BRIDGE_SOCK_NAME);
+    return path;
+}
+
+/* Parse the locked bit out of a lock-status reply line:
+ * `{"ok":true,"op":"lock-status","locked":<bool>}`. Returns 1 /
+ * 0, or -1 when the line carries no locked bit. */
+static int lock_reply_locked(const char *line)
+{
+    const char *p = strstr(line, "\"locked\"");
+    if (!p)
+        return -1;
+    p += 8;
+    while (*p == ' ' || *p == '\t' || *p == ':')
+        p++;
+    if (strncmp(p, "true", 4) == 0)
+        return 1;
+    if (strncmp(p, "false", 5) == 0)
+        return 0;
+    return -1;
+}
+
+/* Query the compositor's lock-status op (Genesis P1):
+ * `{"v":1,"op":"lock-status"}` replies
+ * `{"ok":true,"op":"lock-status","locked":<bool>}`. Returns 1
+ * when the session is locked, 0 when it is not, -1 when the
+ * state cannot be determined (no compositor socket, no reply,
+ * malformed reply). -1 is NOT locked: there is no session lock
+ * without a live compositor — the fail-closed property (a dead
+ * lock client leaves the session locked) lives in Genesis, and
+ * a compositor that is down has no session at all. Callers
+ * treat -1 as "not locked", so the AI keeps working when the
+ * compositor is absent (host tests, headless runs) and a lock
+ * is only ever asserted on a positive reply. */
+static int lock_is_locked(void)
+{
+    const char *path = compositor_sock_path();
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0)
+        return -1;
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    if (strlen(path) >= sizeof(addr.sun_path)) {
+        close(fd);
+        return -1;
+    }
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return -1;
+    }
+    static const char req[] = "{\"v\":1,\"op\":\"lock-status\"}\n";
+    size_t off = 0;
+    while (off < sizeof(req) - 1) {
+        ssize_t w = write(fd, req + off, sizeof(req) - 1 - off);
+        if (w <= 0) {
+            close(fd);
+            return -1;
+        }
+        off += (size_t)w;
+    }
+    /* Read lines until the lock-status reply arrives (other
+     * lines on this connection, if any, are not lock-status
+     * replies and are skipped — the same shape as the relay's
+     * capture client). Bounded by one deadline, not per read:
+     * a compositor that dribbles lines forever must not wedge
+     * the daemon's poll loop. */
+    struct timespec deadline;
+    clock_gettime(CLOCK_MONOTONIC, &deadline);
+    deadline.tv_sec += LOCK_STATUS_TIMEOUT_MS / 1000;
+    char buf[4096];
+    size_t len = 0;
+    for (;;) {
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        long remain_ms =
+            (long)(deadline.tv_sec - now.tv_sec) * 1000 +
+            (long)(deadline.tv_nsec - now.tv_nsec) / 1000000;
+        if (remain_ms <= 0) {
+            close(fd);
+            return -1;
+        }
+        struct pollfd pfd = { .fd = fd, .events = POLLIN };
+        int pr = poll(&pfd, 1, (int)remain_ms);
+        if (pr <= 0) {
+            close(fd);
+            return -1;
+        }
+        if (len >= sizeof(buf) - 1) {
+            close(fd);
+            return -1;
+        }
+        ssize_t n = read(fd, buf + len, sizeof(buf) - 1 - len);
+        if (n <= 0) {
+            close(fd);
+            return -1;
+        }
+        len += (size_t)n;
+        buf[len] = '\0';
+        char *nl;
+        while ((nl = strchr(buf, '\n')) != NULL) {
+            *nl = '\0';
+            if (strstr(buf, "\"lock-status\"") != NULL) {
+                int locked = lock_reply_locked(buf);
+                close(fd);
+                return locked;
+            }
+            size_t rest = len - (size_t)(nl - buf) - 1;
+            memmove(buf, nl + 1, rest);
+            len = rest;
+            buf[len] = '\0';
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
 /* command handling                                                    */
 /* ------------------------------------------------------------------ */
 
@@ -3093,6 +3289,21 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
             arg++;
         if (!*arg)
             arg = NULL;
+    }
+    /* Lock gate (P5): while the device is locked, every verb
+     * refuses with a plain "device locked" — never a generic
+     * error, so the caller can tell a lock from a crash (a crash
+     * answers nothing at all). There is no exempt verb here: the
+     * `lock status` / `unlock` exceptions live in `sevyn lock`,
+     * not in this daemon, and the AI cannot unlock the device.
+     * The control serial takes the same gate (same run_verb). */
+    if (lock_is_locked() == 1) {
+        log_line("AID LOCKED %s refused: device locked", line);
+        if (from_ctl)
+            log_line("AID %s FAIL device locked", line);
+        else if (reply)
+            reply(ctx, "ERR device locked\n");
+        return;
     }
     char out[LINE_CAP];
     char backends[4096];
@@ -3251,10 +3462,18 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
             return;
         }
         int allowed = 0, denied = 0, failed = 0;
+        int locked = 0;
         for (size_t i = 0; i < n_actions; i++) {
             char detail[256];
             int rc = run_one_action(&actions[i], detail,
                                     sizeof(detail), via_relay);
+            if (rc == -3) {
+                /* Lock abort (P5): the device locked mid-ASK —
+                 * stop here; nothing further runs, nothing is
+                 * queued for after unlock. */
+                locked = 1;
+                break;
+            }
             if (rc == 1)
                 allowed++;
             else if (rc == 0)
@@ -3263,6 +3482,12 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
                 failed++;
         }
         free(actions);
+        if (locked) {
+            log_line("AID ASK FAIL device locked");
+            if (!from_ctl && reply)
+                reply(ctx, "ERR device locked\n");
+            return;
+        }
         log_line("AID ASK backend=%s task=\"%s\" allowed=%d denied=%d "
                  "failed=%d",
                  g_selected, arg, allowed, denied, failed);
@@ -3334,6 +3559,15 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
                                          one reply line. */
         if (via_relay)
             relay_set_state("idle");
+        if (ssrc == -2) {
+            /* Lock abort (P5): the device locked mid-session —
+             * a plain lock error, not a backend failure, so the
+             * caller can tell a lock from a crash. */
+            log_line("AID SESSION FAIL device locked");
+            if (!from_ctl && reply)
+                reply(ctx, "ERR device locked\n");
+            return;
+        }
         if (ssrc != 0) {
             if (from_ctl)
                 log_line("AID SESSION FAIL backend %s: %s", g_selected,
@@ -3708,6 +3942,17 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
         g_chat_id[0] = '\0';
         if (via_relay)
             relay_set_state("idle");
+        if (ssrc == -2) {
+            /* Lock abort (P5): the device locked mid-turn — the
+             * question was still asked, so save the user turn
+             * like any other failed turn, then reply the plain
+             * lock error, not a backend failure. */
+            chat_save(c);
+            log_line("AID CHAT FAIL device locked");
+            if (!from_ctl && reply)
+                reply(ctx, "ERR device locked\n");
+            return;
+        }
         if (ssrc != 0) {
             /* P9c: the turn ended in failure, but the question
              * was asked — save the user turn so a restart does

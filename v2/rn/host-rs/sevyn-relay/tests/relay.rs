@@ -21,7 +21,7 @@ use std::net::TcpStream;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -567,6 +567,20 @@ impl FakeBridge {
             format!("{{\"v\":1,\"ok\":false,\"op\":\"capture\",\"error\":\"{error}\"}}\n")
         })
     }
+
+    /// A lock-status bridge: answers `lock-status` with the
+    /// current value of `locked` (flippable by the test, so one
+    /// test proves refusal while locked AND success after
+    /// unlock). No capture replies — a task-only test never asks
+    /// for a frame.
+    fn lock_status(dir: &PathBuf, locked: Arc<AtomicBool>) -> Self {
+        Self::new(dir, move |_| {
+            format!(
+                "{{\"v\":1,\"ok\":true,\"op\":\"lock-status\",\"locked\":{}}}\n",
+                locked.load(Ordering::SeqCst)
+            )
+        })
+    }
 }
 
 /// A fake statusd socket: records every `SET ...` line the agent
@@ -890,6 +904,55 @@ fn overlong_task_is_refused_and_session_survives() {
     let end = client.next_frame(Duration::from_secs(10));
     assert_eq!(end["type"], "session-end");
     assert_eq!(end["id"], "ok-task");
+    client.send_bye();
+    assert!(client.wait_closed(Duration::from_secs(5)));
+}
+
+#[test]
+fn task_is_refused_while_locked_and_runs_after_unlock() {
+    // P5 lock gate: while the device is locked, a task is
+    // refused with a plain "device locked" error — no SESSION
+    // reaches the daemon, nothing is retried or queued. After
+    // unlock the same session runs a new task normally.
+    let cloud = cloud_keypair();
+    let keys = KeyDir::new(Some(cloud.verifying_key().to_bytes()));
+    let daemon = FakeDaemon::new(&keys.dir);
+    let dir = tmp_dir("locked");
+    let locked = Arc::new(AtomicBool::new(true));
+    let bridge = FakeBridge::lock_status(&dir, Arc::clone(&locked));
+    let statusd = FakeStatusd::new(&dir);
+    let screen_state = dir.join("relay-screen.json");
+    let agent = Agent::spawn_frames(
+        &keys.dir,
+        &daemon.path,
+        &bridge.sock,
+        &statusd.path,
+        &screen_state,
+        &[],
+    );
+    let client = Cloud::connect(agent.port, &cloud, true);
+
+    client.send_task("locked-task", "read a log");
+    let err = client.next_frame(Duration::from_secs(10));
+    assert_eq!(err["type"], "error");
+    assert_eq!(err["id"], "locked-task");
+    assert_eq!(err["message"], "device locked");
+    // Nothing was forwarded to the daemon — and nothing is
+    // queued: the refused task never arrives later.
+    assert!(daemon.received.lock().unwrap().is_empty());
+    assert!(agent.wait_for_log("device locked", Duration::from_secs(5)));
+
+    // Unlock: a new task in the same session runs normally, and
+    // the daemon receives ONLY the new task.
+    locked.store(false, Ordering::SeqCst);
+    client.send_task("ok-task", "hello");
+    let end = client.next_frame(Duration::from_secs(10));
+    assert_eq!(end["type"], "session-end");
+    assert_eq!(end["id"], "ok-task");
+    assert_eq!(
+        daemon.received.lock().unwrap().as_slice(),
+        ["SESSION hello"]
+    );
     client.send_bye();
     assert!(client.wait_closed(Duration::from_secs(5)));
 }

@@ -24,6 +24,11 @@ pidfile, pairing approve/malformed) and the daemon's via=relay
 marking + ai.relay on/idle transitions + the grant boundary over
 the relay, driven by a fake `sevyn-relay` binary against a second
 daemon instance booted with the agent marker present.
+§20 covers the lock gate (P5, lock-screen program): every daemon
+verb refuses with "device locked" while the fake bridge reports
+locked, an in-flight SESSION/ASK aborts on its next action, the
+same verbs succeed after unlock, and `sevyn ai god on --confirm`
+refuses while locked.
 
 Run: python3 v2/ai/test-aid.py
 Exit 0 = all checks pass.
@@ -164,6 +169,88 @@ class FakeDaemon(threading.Thread):
     def recorded(self):
         with self.lock:
             return list(self.commands)
+
+    def close(self):
+        self.stop = True
+        self.server.close()
+        if os.path.exists(self.sock_path):
+            os.unlink(self.sock_path)
+
+
+class FakeBridge(threading.Thread):
+    """A fake compositor bridge socket: answers the `lock-status`
+    op with the test's current locked flag (P5 §20). Modes:
+    "locked" / "unlocked" (sticky), or "flip-after-N" — the next
+    N queries answer unlocked, then locked — arming an in-flight
+    test where the device locks under a running SESSION/ASK.
+    daemon=True so the process can exit even if the thread is
+    stuck in accept()."""
+
+    def __init__(self, sock_path):
+        super().__init__(daemon=True)
+        self.sock_path = sock_path
+        self.lock = threading.Lock()
+        self.mode = "unlocked"
+        self.flip_n = 0
+        self.queries = 0
+        self.requests = []
+        self.stop = False
+        self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        if os.path.exists(sock_path):
+            os.unlink(sock_path)
+        self.server.bind(sock_path)
+        self.server.listen(8)
+        self.server.settimeout(0.5)
+
+    def set_locked(self, locked):
+        with self.lock:
+            self.mode = "locked" if locked else "unlocked"
+
+    def arm_flip_after(self, n):
+        """The next n queries answer unlocked, then locked."""
+        with self.lock:
+            self.mode = "flip"
+            self.flip_n = n
+            self.queries = 0
+
+    def query_count(self):
+        with self.lock:
+            return self.queries
+
+    def run(self):
+        while not self.stop:
+            try:
+                conn, _ = self.server.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            conn.settimeout(5)
+            try:
+                data = b""
+                while b"\n" not in data:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+                line = data.decode(errors="replace").strip()
+                with self.lock:
+                    self.queries += 1
+                    if line:
+                        self.requests.append(line)
+                    if self.mode == "locked":
+                        locked = True
+                    elif self.mode == "flip":
+                        locked = self.queries > self.flip_n
+                    else:
+                        locked = False
+                reply = ('{"v":1,"ok":true,"op":"lock-status",'
+                         '"locked":%s}\n' % ("true" if locked else "false"))
+                conn.sendall(reply.encode())
+            except OSError:
+                pass
+            finally:
+                conn.close()
 
     def close(self):
         self.stop = True
@@ -693,6 +780,15 @@ def main():
     fake_appd.start()
     fake_statusd.start()
 
+    # P5 §20 fixtures: a fake compositor bridge socket answering
+    # `lock-status` (unlocked by default — every earlier section
+    # runs against it, proving the gate stays out of the way when
+    # the device is unlocked; §20 flips it to locked). The daemon
+    # queries it on every verb through SEVYN_COMPOSITOR_SOCK.
+    bridge_sock = tmp / "compositor.sock"
+    fake_bridge = FakeBridge(str(bridge_sock))
+    fake_bridge.start()
+
     env = {
         **os.environ,
         "SEVYN_AI_SOCK": str(sock_path),
@@ -702,6 +798,7 @@ def main():
         "SEVYN_AI_SELECTED": str(selected_path),
         "SEVYN_AI_APPD_SOCK": str(appd_sock),
         "SEVYN_AI_STATUS_SOCK": str(status_sock),
+        "SEVYN_COMPOSITOR_SOCK": str(bridge_sock),
         # muse-ai (P0 §14): the backend inherits the daemon's env.
         # The fake API is on loopback; no real key or network is used.
         "SEVYN_AI_KEY_FILE": str(key_file),
@@ -4048,6 +4145,233 @@ def main():
           "paired: unpaired" in out.stdout,
           out.stdout + out.stderr)
     s19_statusd.close()
+
+    # 20. Lock gate (P5, lock-screen program): while the device is
+    #     locked, every daemon verb refuses with a plain "device
+    #     locked" (never a generic error — the caller can tell a
+    #     lock from a crash); a task in flight when the device
+    #     locks fails its next verb the same way, is not retried,
+    #     and is not queued; after unlock the same verbs succeed.
+    #     God-mode enablement refuses while locked, and no confirm
+    #     is ever queued. The fake bridge has answered every verb
+    #     so far (unlocked), so the gate was live for the whole
+    #     file — these checks flip it and prove both sides. This
+    #     section runs its own daemon instance: the §11 daemon was
+    #     killed in §12, and §19's daemon was a separate (relay)
+    #     instance, also killed.
+    s20 = tmp / "s20"
+    s20.mkdir()
+    s20_sock = s20 / "aid.sock"
+    s20_ctl = s20 / "ctl"
+    os.mkfifo(s20_ctl)
+    s20_appd_sock = s20 / "appd.sock"
+    s20_status_sock = s20 / "status.sock"
+    s20_appd = FakeDaemon(str(s20_appd_sock), appd_handler)
+    s20_statusd = FakeDaemon(str(s20_status_sock), statusd_handler)
+    s20_appd.start()
+    s20_statusd.start()
+    s20_env = {**env,
+               "SEVYN_AI_SOCK": str(s20_sock),
+               "SEVYN_AI_CTL": str(s20_ctl),
+               "SEVYN_AI_APPD_SOCK": str(s20_appd_sock),
+               "SEVYN_AI_STATUS_SOCK": str(s20_status_sock)}
+    s20_log = open(s20 / "aid.log", "w")
+    aid20 = subprocess.Popen([str(aid_bin)], env=s20_env,
+                             stdout=s20_log, stderr=subprocess.STDOUT)
+
+    def log20():
+        s20_log.flush()
+        return (s20 / "aid.log").read_text(errors="replace")
+
+    try:
+        check("§20 daemon starts", wait_for(
+            "s20 ready", lambda: "AID ready" in log20()))
+        c = SockClient(str(s20_sock))
+        ctl20_w = open(s20_ctl, "w")
+
+        check("bridge answered lock-status queries all along",
+              fake_bridge.query_count() > 0 and
+              all('"op":"lock-status"' in r
+                  for r in fake_bridge.requests),
+              f"queries={fake_bridge.query_count()}")
+        check("bridge answered unlocked until now",
+              fake_bridge.mode == "unlocked")
+
+        # 20a. Verb-entry refusal: PING / STATUS / LIST / SELECT /
+        #      ASK / SESSION / CHAT NEW all fail with "device
+        #      locked" while locked, and nothing reaches appd.
+        fake_bridge.set_locked(True)
+        appd_before = s20_appd.recorded()
+        for verb, name in [
+                ("PING", "PING"),
+                ("STATUS", "STATUS"),
+                ("LIST", "LIST"),
+                ("SELECT echo-ai", "SELECT"),
+                ("ASK launch files", "ASK"),
+                ("SESSION fix the session target", "SESSION"),
+                ("CHAT NEW", "CHAT NEW")]:
+            c.send(verb)
+            check(f"locked: {name} -> ERR device locked",
+                  c.readline() == "ERR device locked")
+        check("locked: nothing reached appd",
+              s20_appd.recorded() == appd_before)
+        check("locked: refusal logged",
+              "AID LOCKED" in log20() and
+              "device locked" in log20())
+
+        # 20b. The control serial takes the same gate.
+        ctl20_w.write("PING\n")
+        ctl20_w.flush()
+        check("locked: ctl PING -> AID PING FAIL device locked",
+              wait_for("ctl locked PING",
+                       lambda: "AID PING FAIL device locked" in log20()))
+
+        # 20c. Unlock: the same verbs succeed again.
+        fake_bridge.set_locked(False)
+        c.send("PING")
+        check("unlocked: PING -> OK pong", c.readline() == "OK pong")
+        c.send("SELECT echo-ai")
+        check("unlocked: SELECT echo-ai ok",
+              c.readline() == "OK selected echo-ai")
+        c.send("ASK launch files")
+        check("unlocked: ASK launch files -> allowed=1",
+              c.readline() ==
+              "OK backend=echo-ai allowed=1 denied=0 failed=0")
+        check("unlocked: fake appd saw LAUNCH files",
+              "LAUNCH files" in s20_appd.recorded())
+
+        # 20d. In-flight SESSION: the device locks under a running
+        #      session — the next action fails with "device locked",
+        #      the session aborts with a plain lock error, nothing
+        #      runs, nothing is queued, and the daemon survives.
+        #      The backend records each RESULT to its own file the
+        #      moment it arrives (a dedicated backend: the shared
+        #      session-ai only writes its results file at the end,
+        #      and the abort closes its pipes first, so a SIGPIPE
+        #      would lose the record).
+        lock_results = tmp / "lock-session-results.log"
+        write_backend("lock-session-ai",
+                      "#!/usr/bin/env python3\n"
+                      "import sys\n"
+                      f"RESULTS = {str(lock_results)!r}\n"
+                      f"READ_PATH = {str(read_root / 'settings.json')!r}\n"
+                      "first = sys.stdin.readline().strip()\n"
+                      "task = sys.stdin.readline().strip()\n"
+                      "if first != 'SESSION':\n"
+                      "    print('END')\n"
+                      "    sys.exit(0)\n"
+                      "try:\n"
+                      "    print(f'READ {READ_PATH}', flush=True)\n"
+                      "    res = sys.stdin.readline().strip()\n"
+                      "    open(RESULTS, 'w').write(res + '\\n')\n"
+                      "    print('LIST', flush=True)\n"
+                      "    sys.stdin.readline()\n"
+                      "    print('END', flush=True)\n"
+                      "except BrokenPipeError:\n"
+                      "    pass\n")
+        c.send("SELECT lock-session-ai")
+        check("SELECT lock-session-ai ok (in-flight)",
+              c.readline() == "OK selected lock-session-ai")
+        if lock_results.exists():
+            lock_results.unlink()
+        session_target_before = \
+            (read_root / "session-target.txt").read_text()
+        appd_before = s20_appd.recorded()
+        fake_bridge.arm_flip_after(1)
+        c.send("SESSION fix the session target")
+        reply = c.readline()
+        check("in-flight SESSION -> ERR device locked",
+              reply == "ERR device locked", reply)
+        check("in-flight: backend saw RESULT FAILED device locked",
+              lock_results.exists() and
+              lock_results.read_text().strip() ==
+              "RESULT FAILED device locked",
+              lock_results.read_text() if lock_results.exists()
+              else "(no results file)")
+        check("in-flight: no action reached appd",
+              s20_appd.recorded() == appd_before)
+        check("in-flight: session target untouched",
+              (read_root / "session-target.txt").read_text() ==
+              session_target_before)
+        check("in-flight: SESSION FAIL device locked logged",
+              "AID SESSION FAIL device locked" in log20())
+        check("in-flight: refusal audited as DENIED device locked",
+              "device locked" in audit_log.read_text())
+        fake_bridge.set_locked(False)
+        c.send("PING")
+        check("daemon still answers PING after lock abort",
+              c.readline() == "OK pong")
+
+        # 20e. In-flight ASK: same abort on the ASK path — the
+        #      backend already ran, but its action never executes.
+        one_action_file.write_text("LIST\n")
+        c.send("SELECT one-action-ai")
+        check("SELECT one-action-ai ok (in-flight ASK)",
+              c.readline() == "OK selected one-action-ai")
+        appd_before = s20_appd.recorded()
+        fake_bridge.arm_flip_after(1)
+        c.send("ASK list apps")
+        reply = c.readline()
+        check("in-flight ASK -> ERR device locked",
+              reply == "ERR device locked", reply)
+        check("in-flight ASK: LIST never reached appd",
+              s20_appd.recorded() == appd_before)
+        fake_bridge.set_locked(False)
+        c.send("PING")
+        check("daemon still answers PING after ASK abort",
+              c.readline() == "OK pong")
+
+        # 20f. God-mode enablement refuses while locked — no
+        #      confirm is ever queued or completed — and works
+        #      after unlock. (The Settings toggle is a shell
+        #      surface, behind the lock by protocol; this is the
+        #      CLI confirm path.) The god env must point at the
+        #      §20 daemon for the RELOAD at the end of enable.
+        god_env = {**cli_god,
+                   "SEVYN_AI_SOCK": str(s20_sock),
+                   "SEVYN_COMPOSITOR_SOCK": str(bridge_sock)}
+        marker_before = god_marker.read_bytes() \
+            if god_marker.exists() else None
+        fake_bridge.set_locked(True)
+        out = subprocess.run(
+            [str(sevyn_bin), "ai", "god", "on", "--confirm"],
+            capture_output=True, text=True, env=god_env, timeout=10)
+        check("locked: `god on --confirm` refuses (exit 1)",
+              out.returncode != 0 and
+              "device locked" in out.stderr,
+              out.stdout + out.stderr)
+        check("locked: `god on --confirm` left the marker untouched",
+              (god_marker.read_bytes()
+               if god_marker.exists() else None) == marker_before)
+        fake_bridge.set_locked(False)
+        out = subprocess.run(
+            [str(sevyn_bin), "ai", "god", "on", "--confirm"],
+            capture_output=True, text=True, env=god_env, timeout=10)
+        check("unlocked: `god on --confirm` succeeds",
+              out.returncode == 0 and "God mode on" in out.stdout,
+              out.stdout + out.stderr)
+        check("unlocked: god marker written",
+              god_marker.exists())
+        out = subprocess.run(
+            [str(sevyn_bin), "ai", "god", "off"],
+            capture_output=True, text=True, env=god_env, timeout=10)
+        check("god off revokes (leaves god mode OFF)",
+              out.returncode == 0 and not god_marker.exists(),
+              out.stdout + out.stderr)
+        c.close()
+        ctl20_w.close()
+    finally:
+        aid20.send_signal(signal.SIGTERM)
+        try:
+            aid20.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            aid20.kill()
+            aid20.wait()
+        s20_log.close()
+        s20_appd.close()
+        s20_statusd.close()
+    fake_bridge.close()
+
 
     print()
     if FAILURES:
