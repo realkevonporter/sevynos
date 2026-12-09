@@ -926,9 +926,19 @@ int main() {
             "launcher-requested line carries the event");
     }
     f.fake.sendEvent(
+        "{\"v\":1,\"event\":\"lock-requested\"}");
+    check(waitGot(4), "lock-requested reaches the handler (broadcast)");
+    {
+      std::lock_guard<std::mutex> lk(gotMutex);
+      check(got.size() == 4 &&
+                got[3].find("\"event\":\"lock-requested\"") !=
+                    std::string::npos,
+            "lock-requested line carries the event");
+    }
+    f.fake.sendEvent(
         "{\"v\":1,\"event\":\"menu-dismissed\",\"session\":\"" + session +
         "\",\"menu\":\"file\"}");
-    check(waitGot(4), "menu-dismissed reaches the handler");
+    check(waitGot(5), "menu-dismissed reaches the handler");
     srv->stop();
   }
 

@@ -413,14 +413,17 @@ void RuntimeControlServer::acceptLoop() {
 }
 
 void RuntimeControlServer::onBridgeEvent(const std::string& line) {
-  // The bridge sends five event kinds today: chromium_died (ours
+  // The bridge sends six event kinds today: chromium_died (ours
   // only — the session check below), menu-picked / menu-dismissed
   // (this session's menu, forwarded to the host's menu handler),
   // focus-changed (broadcast to every connection — M5's
   // active-app feed; forwarded without a session check, because
   // the line carries the FOCUSED session, not this session's),
-  // and launcher-requested (broadcast — the C10 global Cmd+Space
+  // launcher-requested (broadcast — the C10 global Cmd+Space
   // chord; forwarded without a session check, because the line
+  // carries no session at all. Only the shell subscribes), and
+  // lock-requested (broadcast — the C10 lock keys Ctrl-Cmd-Q /
+  // Super+L; forwarded without a session check, because the line
   // carries no session at all. Only the shell subscribes).
   size_t at = line.find("\"event\"");
   if (at == std::string::npos)
@@ -464,6 +467,26 @@ void RuntimeControlServer::onBridgeEvent(const std::string& line) {
   // onLauncherRequested event, and an app host ignores it (only
   // the shell subscribes).
   if (line.find("launcher-requested", at) != std::string::npos) {
+    MenuEventHandler handler;
+    {
+      std::lock_guard<std::mutex> lk(stateMutex_);
+      handler = menuEventHandler_;
+    }
+    // Invoked without the state lock: the handler only queues the
+    // line for the JS thread, and must never block the reader.
+    if (handler)
+      handler(line);
+    return;
+  }
+  // lock-requested is broadcast: Genesis queues it when the user
+  // presses a lock key (Ctrl-Cmd-Q or Super+L) anywhere (the C10
+  // lock keys — the compositor swallows the chord, so the
+  // focused app never sees it). No session filter here; the
+  // host's drain (sevyn-rn-host.cc) turns the line into the JS
+  // onLockRequested event, and an app host ignores it (only the
+  // shell subscribes — it engages the lock, which stays inert
+  // when no passcode is set).
+  if (line.find("lock-requested", at) != std::string::npos) {
     MenuEventHandler handler;
     {
       std::lock_guard<std::mutex> lk(stateMutex_);

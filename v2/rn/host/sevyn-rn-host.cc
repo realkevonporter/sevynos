@@ -876,9 +876,9 @@ class RnHost {
   std::mutex appEventMutex_;
   std::queue<std::string> appEventQueue_;
   // Menu events (menu-picked / menu-dismissed / launcher-requested
-  // lines from the compositor bridge), queued by the bridge reader
-  // thread via RuntimeControlServer and drained on the main loop
-  // like the app events (M4, design §6.2).
+  // / lock-requested lines from the compositor bridge), queued by
+  // the bridge reader thread via RuntimeControlServer and drained
+  // on the main loop like the app events (M4, design §6.2).
   std::mutex menuEventMutex_;
   std::queue<std::string> menuEventQueue_;
   // Set by the window close handler / Sevyn.closeApp(): the main loop
@@ -902,6 +902,7 @@ class RnHost {
   std::optional<jsi::Function> menuDismissHandler_;
   std::optional<jsi::Function> focusChangedHandler_;
   std::optional<jsi::Function> launcherRequestedHandler_;
+  std::optional<jsi::Function> lockRequestedHandler_;
   std::optional<jsi::Function> scrollHandler_;
   std::optional<jsi::Function> sizeHandler_;
   std::optional<jsi::Function> windowStateHandler_;
@@ -914,6 +915,7 @@ class RnHost {
   bool hasMenuDismissHandler_ = false;
   bool hasFocusChangedHandler_ = false;
   bool hasLauncherRequestedHandler_ = false;
+  bool hasLockRequestedHandler_ = false;
   bool hasScrollHandler_ = false;
   bool hasSizeHandler_ = false;
   bool hasWindowStateHandler_ = false;
@@ -2498,6 +2500,26 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
            }
            return jsi::Value::undefined();
          });
+  // Lock dispatch (lock-screen follow-up, Genesis C10): the host
+  // calls the handler when Genesis reports a lock-requested event
+  // — the user pressed a lock key (Ctrl-Cmd-Q or Super+L) anywhere
+  // (the compositor swallows the chord, so the focused app never
+  // sees it). The event is broadcast to every bridge connection,
+  // so an app host receives it too — only the shell subscribes
+  // (it engages the lock). The event carries no payload; the
+  // handler takes no argument. The handler is called on the same
+  // drain as the menu picks above; a throwing handler is logged,
+  // not fatal.
+  hostFn("onLockRequested", 1,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+                size_t count) {
+           if (count >= 1 && args[0].isObject()) {
+             lockRequestedHandler_ =
+                 std::move(args[0].asObject(rt).asFunction(rt));
+             hasLockRequestedHandler_ = true;
+           }
+           return jsi::Value::undefined();
+         });
   // Displays (P5, design §6.1): the bridge display ops, for the
   // Settings Displays section. getDisplayStatus returns the
   // compositor's `display-status` reply JSON as a string (mode +
@@ -3360,18 +3382,20 @@ void RnHost::drainAppEventQueue() {
 
 void RnHost::drainMenuEventQueue() {
   // Menu picks and dismissals, plus the broadcast focus-changed
-  // feed and the broadcast launcher-requested chord, queued by
-  // the bridge reader thread and delivered to the JS handlers
-  // (design §6.2, M5; launcher-requested is the C10 global
-  // Cmd+Space chord, Genesis #64). A pick carries {menu, item};
-  // a dismissal carries {menu}; a focus change carries {appId,
-  // title} (empty when no window is focused); a launcher request
-  // carries no payload (the handler takes no argument). Lines for
-  // another event kind never reach this queue
-  // (RuntimeControlServer filters them), but a defensive check
-  // keeps a stray line from calling a handler with an empty menu.
-  // A throwing handler is logged, not fatal — the same guard as
-  // the app-event drain above.
+  // feed, the broadcast launcher-requested chord, and the
+  // broadcast lock-requested chord, queued by the bridge reader
+  // thread and delivered to the JS handlers (design §6.2, M5;
+  // launcher-requested is the C10 global Cmd+Space chord,
+  // Genesis #64; lock-requested is the C10 lock keys Ctrl-Cmd-Q
+  // / Super+L). A pick carries {menu, item}; a dismissal carries
+  // {menu}; a focus change carries {appId, title} (empty when no
+  // window is focused); a launcher or lock request carries no
+  // payload (the handler takes no argument). Lines for another
+  // event kind never reach this queue (RuntimeControlServer
+  // filters them), but a defensive check keeps a stray line from
+  // calling a handler with an empty menu. A throwing handler is
+  // logged, not fatal — the same guard as the app-event drain
+  // above.
   if (!runtime_)
     return;
   std::queue<std::string> q;
@@ -3405,6 +3429,15 @@ void RnHost::drainMenuEventQueue() {
         // exact event name.
         if (hasLauncherRequestedHandler_)
           launcherRequestedHandler_->call(rt);
+        continue;
+      }
+      if (event == "lock-requested") {
+        // No payload (no menu, no session) — the handler takes no
+        // argument. A line that reaches here is always a genuine
+        // lock-key press: RuntimeControlServer forwards only the
+        // exact event name.
+        if (hasLockRequestedHandler_)
+          lockRequestedHandler_->call(rt);
         continue;
       }
       std::string menu = menuEventField(line, "menu");

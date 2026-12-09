@@ -213,6 +213,15 @@ declare global {
     // Cmd+Space key handler (setContextMenuKeyHandler) is the
     // shell-focused path; this is the app-focused path.
     onLauncherRequested(fn: () => void): void;
+    // Lock keys (lock-screen follow-up, Genesis C10): Genesis
+    // broadcasts `lock-requested` to every bridge connection
+    // when the user presses Ctrl-Cmd-Q or Super+L anywhere (the
+    // compositor swallows the chord, so the focused app never
+    // sees it). The host calls the handler with no argument.
+    // Only the shell subscribes: it engages the lock (which
+    // stays inert when no passcode is set — `sevyn lock` exits
+    // 1 with no record, P2 contract).
+    onLockRequested(fn: () => void): void;
     // Displays (P5): the bridge display ops. getDisplayStatus
     // returns the compositor's `display-status` reply JSON as a
     // string (mode + outputs + modes); "" when the compositor

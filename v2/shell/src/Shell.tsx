@@ -704,6 +704,16 @@ export function Shell(): React.ReactElement {
       if (launcherRef.current) closeLauncher();
       else openLauncher("spotlight");
     });
+    // Lock keys (lock-screen follow-up, Genesis C10): the
+    // compositor swallows Ctrl-Cmd-Q / Super+L wherever focus is
+    // and sends `lock-requested` over the bridge. Engaging is the
+    // same verb the system menu's Lock item runs: `sevyn lock`
+    // engages only when a passcode is set and exits 1 with no
+    // record (P2 contract), so a press with no passcode set does
+    // nothing — no crash, no dead screen.
+    Sevyn.onLockRequested(() => {
+      Sevyn.exec("sevyn lock");
+    });
     if (menuBarState.current !== "ok") {
       const ok = Sevyn.setMenuBar([SYSTEM_MENU]);
       const next = ok ? "ok" : "failed";

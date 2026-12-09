@@ -20,6 +20,7 @@ const handlers = {
   menuDismiss: null,
   focusChanged: null,
   launcherRequested: null,
+  lockRequested: null,
   comms: null,
 };
 const presents = []; // {ops, bg} per Sevyn.present call
@@ -614,6 +615,14 @@ const Sevyn = {
   // subscribes.
   onLauncherRequested(fn) {
     handlers.launcherRequested = fn;
+  },
+  // Lock keys (lock-screen follow-up, Genesis C10): the host calls
+  // the handler when Genesis reports a lock-requested event (the
+  // user pressed Ctrl-Cmd-Q or Super+L anywhere). The event
+  // carries no payload; the handler takes no argument. Only the
+  // shell subscribes.
+  onLockRequested(fn) {
+    handlers.lockRequested = fn;
   },
   // commsd push feed (P4 Messages + notifications): the host calls
   // the handler with a comms event ({kind:"comms-event", ...} or a
