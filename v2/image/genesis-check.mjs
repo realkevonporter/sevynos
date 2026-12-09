@@ -247,7 +247,7 @@ const TRAFFIC_MINIMIZE_RGB = [0xfe, 0xbc, 0x2e];
 const TRAFFIC_MAXIMIZE_RGB = [0x28, 0xc8, 0x40];
 const TRAFFIC_INACTIVE_RGB = [0xd6, 0xd6, 0xd6];
 
-// Lock (P3): the minimal lock bundle's colours (LockMinimal.tsx).
+// Lock (P4): the full lock bundle's colours (Lock.tsx).
 // The digit buttons are the only #1c2333 on screen — the pad finder
 // keys on them. The lock background is #0b0b0f.
 const LOCK_BUTTON_RGB = [28, 35, 51];
@@ -3971,14 +3971,17 @@ async function main() {
   }
 
   // Pad helpers. The pad is the only #1c2333 on screen, so its box
-  // comes from a pixel scan of the engagement frame (LockMinimal's
+  // comes from a pixel scan of the engagement frame (Lock's
   // buttons are a solid fill of exactly that colour, 96 px circles
   // on a 3x4 grid with 24 px gaps). Digit d (1-9) is row (d-1)/3,
   // col (d-1)%3; 0 is row 3, col 1; DEL is row 3, col 2. The dots
   // live in the 20 px band directly above the pad (48 px margin
   // between the dots row and the first button row) — the only white
-  // pixels there are filled dots (the label sits 32 px above the
-  // dots, the buttons below).
+  // pixels there are filled dots (the label sits 12 px above the
+  // dots, the buttons below). The pad starts hidden (P4): the
+  // clock view shows first and a tap anywhere reveals it, so the
+  // engagement frame must be taken AFTER the reveal click below —
+  // findPadBox on the clock view finds no #1c2333 at all.
   let padBox = null;
   const findPadBox = (img) => {
     const { width: w, height: h, pixels } = img;
@@ -4113,6 +4116,15 @@ async function main() {
     !!lockExec124,
     lockExec124 ? "" : "no EXEC sevyn lock -> 124",
   );
+  // P4: the pad starts hidden behind the clock view — a tap
+  // anywhere reveals it. Reveal before the engagement frame, or
+  // findPadBox finds no #1c2333 at all. The tap lands on the
+  // full-screen reveal pressable (nodeId >= 0), never through to
+  // the desktop; the empty-space checks below still run against
+  // the revealed pad (10,10 is outside it).
+  await moveTo(10, 10, W, H);
+  await click();
+  await sleep(1000);
   const lockFrame = await shot(b.qmp, join(OUT, "genesis-shot-lock.ppm"));
   padBox = findPadBox(lockFrame);
   check(
@@ -4164,8 +4176,8 @@ async function main() {
     `button px=${lockButtons}`,
   );
   check(
-    "lock(a): plain dark background, no wallpaper",
-    lockBg > (W * H) / 2,
+    "lock(a): wallpaper paints over the plain background (bg no longer dominant)",
+    lockBg < (W * H) / 2,
     `bg px=${lockBg}`,
   );
   // Input goes to the lock surface only: the lock surface covers

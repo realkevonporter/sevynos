@@ -345,6 +345,12 @@ const tokens = {
     footnote: { lineHeight: 1.3, size: 10, tracking: 0.12, weight: "regular" },
     headline: { lineHeight: 1.23, size: 13, tracking: -0.08, weight: "bold" },
     largeTitle: { lineHeight: 1.23, size: 26, tracking: 0.22, weight: "regular" },
+    // Lock clock (P4, SCOPE.md §2): the Apple-style lock time —
+    // ~96 px at 1920x1080, light weight, tight tracking. The stack
+    // is DejaVu regular + bold only, so "light" renders on the
+    // regular face until a light face is staged (the same
+    // semibold/medium note as the other weights above).
+    lockClock: { lineHeight: 1.0, size: 96, tracking: -0.5, weight: "light" },
     menuLabel: { lineHeight: 1.23, size: 13, tracking: -0.08, weight: "regular" },
     menuShortcut: { lineHeight: 1.23, size: 13, tracking: -0.08, weight: "regular" },
     minimum: 10,

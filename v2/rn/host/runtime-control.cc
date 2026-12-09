@@ -295,6 +295,19 @@ bool RuntimeControlServer::displayStatus(std::string& statusJson,
   return bridge_->displayStatus(statusJson, error);
 }
 
+// Lock (P4): the idle + locked-state queries, same shape as the
+// display ops above (JS thread -> bridge, serialised by the bridge
+// mutex).
+bool RuntimeControlServer::idleSecs(long long& secs, std::string& error) {
+  std::lock_guard<std::recursive_mutex> bridgeLk(bridgeMutex_);
+  return bridge_->idleSecs(secs, error);
+}
+
+bool RuntimeControlServer::lockStatus(bool& locked, std::string& error) {
+  std::lock_guard<std::recursive_mutex> bridgeLk(bridgeMutex_);
+  return bridge_->lockStatus(locked, error);
+}
+
 bool RuntimeControlServer::displayMode(const std::string& mode,
                                        const std::string& side,
                                        std::string& error) {

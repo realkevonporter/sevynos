@@ -143,6 +143,11 @@ class RuntimeControlServer {
   bool displayOutput(const std::string& output, int w, int h,
                      std::string& error);
 
+  // Lock (P4): the idle + locked-state queries (see
+  // CompositorBridge::idleSecs / lockStatus).
+  bool idleSecs(long long& secs, std::string& error);
+  bool lockStatus(bool& locked, std::string& error);
+
   // Windows (P6, Genesis `window_ops.rs` + `always_on_top.rs`):
   // the bridge window ops, addressed to this host's own session.
   // windowAlwaysOnTop sets / clears the C8 always-on-top flag

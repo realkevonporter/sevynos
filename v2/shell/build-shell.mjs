@@ -1,8 +1,8 @@
 // SevynOS v2 M2 — shell bundle build.
 // esbuild bundles src/main.tsx (+ renderer + react) into one IIFE file
 // the host evaluates in Hermes. hermesc then compiles it to shell.hbc.
-// The lock client (P3) builds the same way from src/lock-main.tsx
-// (the minimal LockMinimal bundle) into lock.hbc — same esbuild
+// The lock client (P4) builds the same way from src/lock-main.tsx
+// (the full Lock bundle) into lock.hbc — same esbuild
 // settings, same Hermes-safe rewrite, same hermesc step. The AI
 // overlay client (P9a) builds the same way from
 // src/ai-overlay-main.tsx (the AiOverlay bundle) into ai-overlay.hbc.

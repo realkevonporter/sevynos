@@ -409,6 +409,56 @@ def main():
     check("REPL dispatches lock status",
           r.returncode == 0 and "passcode: yes" in r.stdout, repr(r.stdout))
 
+    # --- lock settings (P4: lockTimeout + lockAtBoot) --------------------
+    # The idle auto-lock delay and the boot-lock toggle live in the
+    # settings store (SEVYN_SETTINGS_PATH override, like the record
+    # path above): defaults 7 min / on, validated on write, unknown
+    # keys and out-of-range values rejected with no file change.
+    settings = tmp / "settings.json"
+    settings_env = dict(base_env)
+    settings_env["SEVYN_SETTINGS_PATH"] = str(settings)
+    r = run(binary, ["settings", "get", "lockTimeout"],
+            extra_env=settings_env)
+    check("lockTimeout defaults to 7",
+          r.returncode == 0 and r.stdout == "lockTimeout=7\n", repr(r.stdout))
+    r = run(binary, ["settings", "get", "lockAtBoot"],
+            extra_env=settings_env)
+    check("lockAtBoot defaults to 1",
+          r.returncode == 0 and r.stdout == "lockAtBoot=1\n", repr(r.stdout))
+    r = run(binary, ["settings", "set", "lockTimeout", "15"],
+            extra_env=settings_env)
+    check("lockTimeout set 15: exit 0", r.returncode == 0, r.stderr)
+    r = run(binary, ["settings", "get", "lockTimeout"],
+            extra_env=settings_env)
+    check("lockTimeout reads back 15",
+          r.stdout == "lockTimeout=15\n", repr(r.stdout))
+    r = run(binary, ["settings", "set", "lockTimeout", "0"],
+            extra_env=settings_env)
+    check("lockTimeout 0 (never) is valid", r.returncode == 0, r.stderr)
+    r = run(binary, ["settings", "set", "lockAtBoot", "0"],
+            extra_env=settings_env)
+    check("lockAtBoot set 0: exit 0", r.returncode == 0, r.stderr)
+    r = run(binary, ["settings", "get", "lockAtBoot"],
+            extra_env=settings_env)
+    check("lockAtBoot reads back 0",
+          r.stdout == "lockAtBoot=0\n", repr(r.stdout))
+    before = settings.read_text() if settings.exists() else ""
+    for name, args in [
+            ("lockTimeout 121 over cap",
+             ["settings", "set", "lockTimeout", "121"]),
+            ("lockTimeout negative",
+             ["settings", "set", "lockTimeout", "-1"]),
+            ("lockTimeout non-numeric",
+             ["settings", "set", "lockTimeout", "soon"]),
+            ("lockAtBoot 2",
+             ["settings", "set", "lockAtBoot", "2"])]:
+        r = run(binary, args, extra_env=settings_env)
+        check(f"{name}: rejected (exit 1)",
+              r.returncode == 1, f"rc={r.returncode}")
+    after = settings.read_text() if settings.exists() else ""
+    check("rejected lock settings leave the file unchanged",
+          before == after)
+
     # --- wrong-code timing (C harness over the real verify path) -------
     # The harness #includes sevyn.c (renaming its main) and calls the
     # static lock_verify_code directly, so the timing covers exactly

@@ -85,6 +85,7 @@ import {
 } from "./wifi-menu";
 import { WifiPasswordDialog } from "./WifiPasswordDialog";
 import { NOTIFICATION_KEYS } from "./notifications";
+import { createLockTriggers, type LockTriggers } from "./lock-triggers";
 
 // One `sevyn settings get` field: the CLI prints `key=value` (the
 // same shape `sevyn update status` prints, read with parseField in
@@ -236,6 +237,39 @@ export function Shell(): React.ReactElement {
   const [onboardingDone, setOnboardingDone] = React.useState(
     () => readSetting("onboardingCompleted") === "1" || readSkip(),
   );
+  // Lock screen (P4): the triggers (lock-triggers.ts) — lock at
+  // boot (D-L1) + idle auto-lock (D-L2). The module owns the
+  // decisions; the shell wires the real host deps once at mount.
+  // The boot check reads the MOUNT-time onboarding value (the []
+  // effect's closure): an in-session onboarding completion
+  // (onComplete below) must never lock — the user just typed the
+  // passcode in setup, and the desktop mounts unlocked. The idle
+  // poll reads the LIVE value through the ref: it stays quiet while
+  // onboarding is showing, and starts once the desktop mounts.
+  const onboardingDoneRef = React.useRef(onboardingDone);
+  onboardingDoneRef.current = onboardingDone;
+  const lockTriggersRef = React.useRef<LockTriggers | null>(null);
+  if (lockTriggersRef.current === null) {
+    lockTriggersRef.current = createLockTriggers({
+      exec: (cmd) => Sevyn.exec(cmd),
+      execAsync: (cmd) => Sevyn.execAsync(cmd),
+      getIdleSecs: () =>
+        typeof Sevyn.getIdleSecs === "function" ? Sevyn.getIdleSecs() : -1,
+      isLocked: () => (typeof Sevyn.isLocked === "function" ? Sevyn.isLocked() : false),
+      setTimeoutFn: (fn, ms) => setTimeout(fn, ms),
+      clearTimeoutFn: (t) => clearTimeout(t as ReturnType<typeof setTimeout>),
+      log: (m) => Sevyn.log(m),
+      nowMs: () => Date.now(),
+    });
+  }
+  React.useEffect(() => {
+    lockTriggersRef.current?.checkBootLock(onboardingDone);
+    const stop = lockTriggersRef.current?.startIdlePoll(() => onboardingDoneRef.current);
+    return () => stop?.();
+    // Mount-once by design: the boot check must see the mount-time
+    // onboarding value, and the poll arms once (its ticks re-read
+    // the live state themselves).
+  }, []);
   // Hourly time resync (#134 follow-up): the old time service
   // re-synced every hour (DEFAULT_RESYNC_INTERVAL_MS); the v2
   // image init only syncs once at boot, so the shell owns the

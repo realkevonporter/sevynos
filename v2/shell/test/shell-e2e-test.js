@@ -418,6 +418,47 @@ const aboutDialog = makeDialogContext("sevyn-about");
 const forceQuitDialog = makeDialogContext("sevyn-force-quit");
 const aboutSevyn = aboutDialog.sevyn;
 const forceQuitSevyn = forceQuitDialog.sevyn;
+// Boot lock (P4, D-L1): a fresh shell mount in its own vm context
+// (one process per mount on the real host), with the passcode +
+// lockAtBoot answers canned. The mock's execAsync resolves via
+// exec and records nothing, so the wrapper records the engages
+// the mount fires. The idle poll arms a 30 s timer in the context
+// (unref'd by the triggers module, like the tray clock) — it never
+// fires inside this test.
+const makeBootLockContext = (passcode, lockAtBoot) => {
+  const sandbox = {
+    module: { exports: {} },
+    console,
+    queueMicrotask: global.queueMicrotask,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(overlayMockSrc, sandbox, { filename: "mock-sevyn.js" });
+  const bootSevyn = sandbox.module.exports;
+  sandbox.Sevyn = bootSevyn;
+  bootSevyn.width = 1920;
+  bootSevyn.height = 1080;
+  bootSevyn._execHandler = (cmd) => {
+    if (cmd === "sevyn lock status") return "0\npasscode: " + passcode + "\n";
+    if (cmd === "sevyn settings get lockAtBoot")
+      return "0\nlockAtBoot=" + lockAtBoot + "\n";
+    if (cmd === "sevyn settings get onboardingCompleted")
+      return "0\nonboardingCompleted=1\n";
+    if (cmd === "sevyn onboarding skip") return "0\nskip=0\n";
+    return "0\n";
+  };
+  bootSevyn.execAsyncCalls = [];
+  const realExecAsync = bootSevyn.execAsync.bind(bootSevyn);
+  bootSevyn.execAsync = (cmd) => {
+    bootSevyn.execAsyncCalls.push(cmd);
+    return realExecAsync(cmd);
+  };
+  vm.runInContext(bundle, sandbox, { filename: "shell.js" });
+  return bootSevyn;
+};
 // In-call dialog (notifications): the same dialog bundle, appId
 // sevyn-incall. The mock has no subscribeComms (the CORE agent
 // owns that mock addition), so the test stubs it on this instance
@@ -4095,6 +4136,35 @@ check("status push re-renders the tray", () => {
       );
     },
   );
+
+  // Lock at boot (P4, D-L1): a fresh shell mount in its own
+  // context, the way the dialog checks mount their bundles. With a
+  // passcode set and lockAtBoot on, the mount engages the lock
+  // (execAsync "sevyn lock" — never the synchronous exec, which
+  // would block the mount on the lock client); with no passcode
+  // the same mount stays quiet. The main mount above already
+  // proves the quiet case for the default canned answers
+  // (unhandled commands return "0\n", so no passcode) — these
+  // two contexts prove the passcode branch both ways.
+  await checkAsync(
+    "boot lock: engages when a passcode is set and lockAtBoot is on",
+    async () => {
+      const bootSevyn = makeBootLockContext("yes", "1");
+      await flush();
+      assert.ok(
+        bootSevyn.execAsyncCalls.includes("sevyn lock"),
+        "sevyn lock engaged at mount, calls=" + JSON.stringify(bootSevyn.execAsyncCalls),
+      );
+    },
+  );
+  await checkAsync("boot lock: stays quiet with no passcode", async () => {
+    const bootSevyn = makeBootLockContext("no", "1");
+    await flush();
+    assert.ok(
+      !bootSevyn.execAsyncCalls.includes("sevyn lock"),
+      "no engage without a passcode, calls=" + JSON.stringify(bootSevyn.execAsyncCalls),
+    );
+  });
 
   console.log(`\n${passed} shell e2e checks passed`);
   // The tray clock holds a recurring 30 s timer (as the real shell
