@@ -135,6 +135,7 @@ const solitaireBundle = fs.readFileSync(
   path.join(__dirname, "..", "dist", "solitaire.js"),
   "utf8",
 );
+const mapsBundle = fs.readFileSync(path.join(__dirname, "..", "dist", "maps.js"), "utf8");
 const crashBundle = fs.readFileSync(
   path.join(__dirname, "..", "dist", "crash.js"),
   "utf8",
@@ -4488,6 +4489,102 @@ check("browser: embed death logs the crash, Reload re-opens the page", () => {
   );
 });
 
+// --- maps ----------------------------------------------------------------
+// The Maps shell renders the title + Reload over a <WebView> pointed
+// at the hosted map page. The mount effect opens the page (the
+// source is set at mount, so the open only runs once the harness
+// flushes — flushSync() fires the no-op key the renderer's
+// handleKey flushes + presents on). MAP_URL must match
+// buildMapUrl({}) (pinned by test/maps-test.js).
+const MAP_URL = "https://store.sevynOS.org/maps/index.html?center=0,0&zoom=2";
+
+function mapsHandler(seen) {
+  const id = "M".repeat(32);
+  let opened = false;
+  return (cmd) => {
+    seen.push(cmd);
+    if (cmd === "sevyn browser tabs") {
+      if (!opened) return "0\n";
+      return "0\nTAB " + id + "\tSevynOS Maps\t" + MAP_URL + "\n";
+    }
+    if (cmd === "sevyn browser open " + MAP_URL) {
+      opened = true;
+      return (
+        "0\nopened: " + MAP_URL + "\ntab: " + id + "\tSevynOS Maps\t" + MAP_URL + "\n"
+      );
+    }
+    if (cmd.startsWith("sevyn browser embed")) return "0\nembedded: yes 0,44,800x428\n";
+    return "0\n";
+  };
+}
+
+function loadMapsAs(seen) {
+  return loadAs(
+    {
+      id: "maps",
+      name: "Maps",
+      color: "#15803d",
+      glyph: "M",
+      // The Maps manifest (v2/apps/make-bundles.py standalone
+      // block) declares cli.exec + browser; the WebView gates on
+      // the browser permission, so the harness must impersonate
+      // both — with cli.exec alone the source-change effect never
+      // opens.
+      permissions: ["cli.exec", "browser"],
+    },
+    mapsBundle,
+    mapsHandler(seen),
+  );
+}
+
+check("maps: shell renders, WebView opens the map page", () => {
+  const seen = [];
+  loadMapsAs(seen);
+  flushSync();
+  const texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(texts.includes("Maps"), "title shown");
+  assert.ok(texts.includes("Reload"), "reload button shown");
+  // The settled status-bar text is NOT asserted here: the mount
+  // effect opens + settles synchronously (the logs below prove it),
+  // but the re-render from the settle-driven state update presents
+  // on the next tick — the async maps check at the end of this file
+  // pins the settled status text after a macrotask flush (same
+  // pattern as the music scan / store catalog waits).
+  assert.ok(
+    seen.some((c) => c === "sevyn browser open " + MAP_URL),
+    "the map page was opened, saw=" + JSON.stringify(seen),
+  );
+  assert.ok(
+    Sevyn._logs.includes("MAPS open title=SevynOS Maps url=" + MAP_URL),
+    "open marker logged, logs=" + JSON.stringify(Sevyn._logs),
+  );
+  assert.ok(
+    Sevyn._logs.includes("MAPS embedded yes 0,44,800x428"),
+    "embed confirmation logged, logs=" + JSON.stringify(Sevyn._logs),
+  );
+  // The embed rect is MEASURED, not canned: header 44 + status
+  // bar 28 at 800x500 leaves the WebView 0,44,800x428 (the mock
+  // value — on-device the same chrome gives the same arithmetic).
+  const embedCmds = seen.filter((c) => c.startsWith("sevyn browser embed-app"));
+  assert.deepEqual(
+    embedCmds,
+    ["sevyn browser embed-app maps 0 44 800 428"],
+    "first embed measures 0,44,800x428, saw=" + JSON.stringify(embedCmds),
+  );
+});
+
+check("maps: reload re-opens the map page", () => {
+  const seen = [];
+  loadMapsAs(seen);
+  flushSync();
+  tapText("Reload", 14);
+  const opens = seen.filter((c) => c === "sevyn browser open " + MAP_URL);
+  assert.ok(
+    opens.length === 2,
+    "Reload re-opens the map page, opens=" + JSON.stringify(opens),
+  );
+});
+
 // --- M10 comms -----------------------------------------------------------
 // Canned `sevyn comms` answers. `loggedIn` flips the mount between
 // the login form and the room/call screens.
@@ -5171,6 +5268,34 @@ async function waitForMusicScan() {
 }
 
 (async () => {
+  // --- maps (async) ------------------------------------------------------
+  // The settled status-bar text lands only after a macrotask flush:
+  // the mount effect opens + settles synchronously (the sync maps
+  // check pins the mount, open, embed, and reload from the logs),
+  // but the re-render from the settle-driven state update presents
+  // on the next tick (same pattern as the music scan / store
+  // catalog waits below). Only the settled URL is pinned here: the
+  // "embedded: yes …" suffix depends on the mock's visible-rect
+  // measurement, which flips to "no" when a re-render measures
+  // before the window size lands — the embed itself is pinned
+  // synchronously by the logs + exec calls in the sync check, and
+  // the URL text is what proves the settle re-render presented.
+  await checkAsync("maps: settled status bar shows the map URL", async () => {
+    const seen = [];
+    loadMapsAs(seen);
+    flushSync();
+    await new Promise((r) => setTimeout(r, 100));
+    await flush();
+    await flush();
+    const texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+    assert.ok(
+      texts.some((t) => t.includes(MAP_URL)),
+      "status bar shows the map URL",
+    );
+    renderer.unmount();
+    Sevyn._reset();
+  });
+
   // --- Notes redesign (async) ---------------------------------------
   // Sidebar search filters by title AND body: the bodies come from
   // the mount effect that cats every listed note, so this check

@@ -54,6 +54,11 @@ APPS = {
     "messages": "#22c55e",
     "store": "#f97316",
     "solitaire": "#16a34a",
+    # Maps is a standalone Store app like solitaire (not in
+    # apps.ts), but its icon is staged now so the dock shows it
+    # the moment the app installs. Green-700: darker than
+    # solitaire #16a34a / messages #22c55e.
+    "maps": "#15803d",
     "calls": "#7c3aed",
     "installer": "#2563eb",
     "tokrah": "#E52B42",
@@ -244,6 +249,15 @@ def g_solitaire(d, w):
     d.rectangle([(29 * s, 40 * s), (35 * s, 54 * s)], fill=255)
 
 
+def g_maps(d, w):
+    # Map pin: disc + pointer triangle + erased centre hole (the
+    # hole lets the tile gradient show through).
+    s = SS
+    d.ellipse([(14 * s, 10 * s), (50 * s, 46 * s)], fill=255)
+    d.polygon([(20 * s, 36 * s), (44 * s, 36 * s), (32 * s, 58 * s)], fill=255)
+    d.ellipse([(24 * s, 20 * s), (40 * s, 36 * s)], fill=0)
+
+
 def g_tokrah(d, w):
     # bold "T" monogram
     s = SS
@@ -264,6 +278,7 @@ GLYPHS = {
     "photos": g_photos,
     "store": g_store,
     "solitaire": g_solitaire,
+    "maps": g_maps,
     "calendar": g_calendar,
     "notes": g_notes,
     "installer": g_installer,
@@ -624,8 +639,9 @@ def main():
         draw_symbol(name, dark=True).save(
             os.path.join(OUT, "symbols-dark", name + ".png"))
 
-    # Preview sheet: all 16 dock icons in a row on the dock bg.
-    sheet = Image.new("RGBA", (16 * 80 + 15 * 8 + 16, 96), (16, 16, 20, 255))
+    # Preview sheet: all dock icons in a row on the dock bg.
+    n = len(APPS)
+    sheet = Image.new("RGBA", (n * 80 + (n - 1) * 8 + 16, 96), (16, 16, 20, 255))
     for i, app in enumerate(APPS):
         tile = Image.open(os.path.join(OUT, app + ".png"))
         sheet.alpha_composite(tile, (8 + i * 88, 8))

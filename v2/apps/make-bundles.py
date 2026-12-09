@@ -11,6 +11,10 @@ app — it is downloaded from the App Store after install, so it is not
 in apps.ts and the image build does not pass --solitaire-hbc. Passing
 --solitaire-hbc here builds solitaire.sevyn as a standalone bundle
 with the same manifest fields; that is how the Store bundle is built.
+Maps is the second standalone Store app (same pattern): not in
+apps.ts, built only when --maps-hbc is passed, permissions
+["cli.exec", "browser"] for the WebView. The image build never
+passes --maps-hbc, so no maps bundle is baked into the image.
   - bundleHash = sha256(app.hbc),
   - terminal: system + protected, signed with a fresh Ed25519 keypair
     generated for this image build; the public key lands in the
@@ -225,6 +229,8 @@ def main():
                     help="photos app.hbc (defaults to the template)")
     ap.add_argument("--solitaire-hbc", default=None,
                     help="solitaire app.hbc (defaults to the template)")
+    ap.add_argument("--maps-hbc", default=None,
+                    help="maps app.hbc (defaults to the template)")
     ap.add_argument("--mini-player-hbc", default=None,
                     help="music mini player app.hbc (defaults to the template)")
     ap.add_argument("--out", required=True, help="stock bundles dir")
@@ -279,6 +285,8 @@ def main():
                    if args.photos_hbc else hbc),
         "solitaire": (Path(args.solitaire_hbc).read_bytes()
                       if args.solitaire_hbc else hbc),
+        "maps": (Path(args.maps_hbc).read_bytes()
+                 if args.maps_hbc else hbc),
     }
     out_dir = Path(args.out)
     trusted_dir = Path(args.trusted_keys_dir)
@@ -354,6 +362,31 @@ def main():
                          hbc_for["solitaire"])
             print("  solitaire.sevyn (standalone Store app, unsigned, "
                   "system=False, perms=[])")
+
+        if args.maps_hbc:
+            # Standalone Store app (Kevon, 2026-12-08): Maps is
+            # not in apps.ts, so the stock loop above skips it. Build
+            # its bundle here when --maps-hbc is passed — the
+            # image build never passes it, so no maps bundle is
+            # baked into the image. Manifest fields mirror the stock
+            # fields; colour/glyph must match the Store listing.
+            manifest = {
+                "id": "maps",
+                "name": "Maps",
+                "version": "1.0.0",
+                "entry": "app.hbc",
+                "color": "#15803d",
+                "glyph": "M",
+                "system": False,
+                "protected": False,
+                "singleInstance": True,
+                "permissions": ["cli.exec", "browser"],
+                "bundleHash": sha256_hex(hbc_for["maps"]),
+            }
+            write_bundle(out_dir / "maps.sevyn", manifest,
+                         hbc_for["maps"])
+            print("  maps.sevyn (standalone Store app, unsigned, "
+                  "system=False, perms=['cli.exec', 'browser'])")
 
         if test_dir:
             # Crash fixture: the crash bytecode under its own manifest.
