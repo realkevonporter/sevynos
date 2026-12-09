@@ -29,6 +29,8 @@
 //      it).
 #include "sevyn-fabric.h"
 
+#include <atomic>
+#include <queue>
 #include <unordered_map>
 
 #include <folly/dynamic.h>
@@ -188,6 +190,19 @@ struct FabricRuntime::Impl {
   // shared_ptr, so the clock outlives this Impl whenever a backend
   // is attached.
   std::shared_ptr<SevynFrameClock> frameClock;
+  // Deferred RuntimeExecutor queue (Fabric async-commit fix): the
+  // executor posts event-loop callbacks here instead of invoking
+  // them immediately; the host drains them on its tick (see the
+  // executor below). Deferring is what keeps the reconciler's
+  // scheduling ordering correct.
+  std::queue<std::function<void(facebook::jsi::Runtime&)>> deferredExecutorQueue;
+  // Guard shared with SevynEventBeat: > 0 while a synchronous
+  // beat is being induced. executeNowOnTheSameThread blocks
+  // until the executor invokes its capture block, so during a
+  // sync beat the executor must run inline, not deferred
+  // (see SevynEventBeat::induceBeat).
+  std::shared_ptr<std::atomic<int>> executorSyncDepth =
+      std::make_shared<std::atomic<int>>(0);
   bool surfaceRegistered = false;
   bool surfaceStarted = false;
   int width = 0;
@@ -636,12 +651,29 @@ FabricRuntime::FabricRuntime(
   impl_->textInputSessions = std::make_shared<SevynTextInputSessions>();
 
   // 2. RuntimeExecutor + RuntimeScheduler + its JS binding. The
-  // executor is immediate-invoke: all Fabric work happens on the
-  // host's JS thread (the host runs JS on its own thread), so there
-  // is no queue and no cross-thread hop.
-  RuntimeExecutor runtimeExecutor = [&runtime](std::function<void(facebook::jsi::Runtime&)>&& callback) {
-    callback(runtime);
-  };
+  // executor is DEFERRED: it posts the event-loop callback to a
+  // queue the host drains on its tick, instead of invoking it
+  // immediately. Immediate-invoke lets the scheduled task run
+  // synchronously inside the scheduling call, which corrupts the
+  // reconciler's callback tracking — the async branch's tail
+  // re-sets callbackNode / callbackPriority after the commit
+  // cleared them, so every later async setState (timer,
+  // WebSocket drain, scheduler callback) hits the early return
+  // in scheduleTaskForRootDuringMicrotask and never renders.
+  // Deferring restores the order the reconciler expects:
+  // schedule returns, the tail runs, then the task runs on
+  // the host tick. (The one exception is a synchronous beat:
+  // SevynEventBeat raises executorSyncDepth while inducing
+  // one, so the capture block executeNowOnTheSameThread
+  // waits on runs inline instead of deadlocking the tick.)
+  RuntimeExecutor runtimeExecutor =
+      [impl = impl_.get(), &runtime](std::function<void(facebook::jsi::Runtime&)>&& callback) {
+        if (*impl->executorSyncDepth > 0) {
+          callback(runtime);
+          return;
+        }
+        impl->deferredExecutorQueue.push(std::move(callback));
+      };
   impl_->runtimeScheduler = std::make_shared<RuntimeScheduler>(runtimeExecutor);
   impl_->contextContainer->insert(
       RuntimeSchedulerKey, std::weak_ptr<RuntimeScheduler>(impl_->runtimeScheduler));
@@ -661,7 +693,8 @@ FabricRuntime::FabricRuntime(
   toolbox.runtimeExecutor = runtimeExecutor;
   toolbox.animationChoreographer = impl_->frameClock;
   toolbox.eventBeatFactory = [impl = impl_.get()](std::shared_ptr<EventBeat::OwnerBox> ownerBox) {
-    auto beat = std::make_unique<SevynEventBeat>(std::move(ownerBox), *impl->runtimeScheduler);
+    auto beat = std::make_unique<SevynEventBeat>(
+        std::move(ownerBox), *impl->runtimeScheduler, impl->executorSyncDepth);
     impl->eventBeat = beat.get();
     return beat;
   };
@@ -787,6 +820,16 @@ FabricRuntime::~FabricRuntime() {
 void FabricRuntime::induceBeat() {
   if (impl_ && impl_->eventBeat != nullptr)
     impl_->eventBeat->induceBeat();
+}
+
+void FabricRuntime::drainExecutorQueue(facebook::jsi::Runtime& runtime) {
+  // Bound the drain so a task that keeps scheduling work can't starve
+  // the host tick; the remainder runs on the next tick.
+  for (int i = 0; i < 100 && impl_ && !impl_->deferredExecutorQueue.empty(); ++i) {
+    auto callback = std::move(impl_->deferredExecutorQueue.front());
+    impl_->deferredExecutorQueue.pop();
+    callback(runtime);
+  }
 }
 
 void FabricRuntime::onFramePresented(double timestampMs) {

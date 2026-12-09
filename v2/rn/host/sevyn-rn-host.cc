@@ -4174,12 +4174,16 @@ int RnHost::run() {
         fireDueHeadlessInput();
         fireDueTimers(rt);
         rt.drainMicrotasks();
+        if (fabric_)
+          fabric_->drainExecutorQueue(rt);
         induceFabricBeat();
         drainStatusQueue();
         drainAppEventQueue();
         drainMenuEventQueue();
         drainExecCompletions(rt);
         drainCommsEvents(rt);
+        if (fabric_)
+          fabric_->drainExecutorQueue(rt);
       } catch (const jsi::JSError& e) {
         logLine("HOST headless tick failed: %s", e.getMessage().c_str());
         logLine("HOST headless tick stack: %s", e.getStack().c_str());
@@ -4234,12 +4238,16 @@ int RnHost::run() {
     try {
       fireDueTimers(rt);
       rt.drainMicrotasks();
+      if (fabric_)
+        fabric_->drainExecutorQueue(rt);
       induceFabricBeat();
       drainStatusQueue();
       drainAppEventQueue();
       drainMenuEventQueue();
       drainExecCompletions(rt);
       drainCommsEvents(rt);
+      if (fabric_)
+        fabric_->drainExecutorQueue(rt);
     } catch (const jsi::JSError& e) {
       logLine("HOST tick failed: %s", e.getMessage().c_str());
       logLine("HOST tick stack: %s", e.getStack().c_str());

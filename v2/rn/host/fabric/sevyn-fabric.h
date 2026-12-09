@@ -91,6 +91,13 @@ class FabricRuntime {
   // the host's main loop each tick; a no-op when no beat was requested.
   __attribute__((weak)) void induceBeat();
 
+  // Drain the deferred RuntimeExecutor queue: run every event-loop
+  // callback the executor posted since the last drain. Called by
+  // the host's main loop each tick; a no-op when the queue is
+  // empty. See the executor in sevyn-fabric.cc for why the
+  // executor defers instead of invoking immediately.
+  __attribute__((weak)) void drainExecutorQueue(facebook::jsi::Runtime& runtime);
+
   // Tick the frame clock with one presented frame (B1e). Called by the
   // host at the end of its present path (RnHost::doPresent), once per
   // presented frame, with the present timestamp in steady-clock
