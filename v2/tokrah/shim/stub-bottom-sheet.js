@@ -4,10 +4,19 @@
 // variant the same. Hooks are no-ops.
 const React = require("react");
 
+// Fabric (Tokrah launch, throw #10): render the vendored component,
+// not a raw host string — the Fabric view-config registry only
+// knows RCTView/RCTText/... (registered by the vendored
+// NativeComponents), so createElement("View") throws "View config
+// getter callback for component `View` must be a function".
+// Bare "react-native" resolves per-mode (vendored 0.88.1 in Fabric,
+// the shim in reconciler mode), so this stays correct in both.
+const { View, ScrollView, TextInput } = require("react-native");
+
 function BottomSheet(props) {
   if (props && props.index != null && props.index < 0) return null;
   return React.createElement(
-    "View",
+    View,
     { style: props && props.style },
     props && props.children,
   );
@@ -21,14 +30,14 @@ function BottomSheetProvider(props) {
 }
 function BottomSheetView(props) {
   return React.createElement(
-    "View",
+    View,
     { style: props && props.style },
     props && props.children,
   );
 }
 function BottomSheetScrollView(props) {
   return React.createElement(
-    "ScrollView",
+    ScrollView,
     { style: props && props.style },
     props && props.children,
   );
@@ -41,17 +50,17 @@ function BottomSheetFlatList(props) {
         React.createElement(React.Fragment, { key: index }, renderItem({ item, index })),
       )
     : null;
-  return React.createElement("ScrollView", { style: props && props.style }, items);
+  return React.createElement(ScrollView, { style: props && props.style }, items);
 }
 function BottomSheetTextInput(props) {
-  return React.createElement("TextInput", props);
+  return React.createElement(TextInput, props);
 }
 function BottomSheetBackdrop() {
   return null;
 }
 function BottomSheetFooter(props) {
   return React.createElement(
-    "View",
+    View,
     { style: props && props.style },
     props && props.children,
   );

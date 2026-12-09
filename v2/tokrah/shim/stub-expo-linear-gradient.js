@@ -1,10 +1,19 @@
 const React = require("react");
+
+// Fabric (Tokrah launch, throw #10): render the vendored component,
+// not a raw host string — the Fabric view-config registry only
+// knows RCTView/RCTText/... (registered by the vendored
+// NativeComponents), so createElement("View") throws "View config
+// getter callback for component `View` must be a function".
+// Bare "react-native" resolves per-mode (vendored 0.88.1 in Fabric,
+// the shim in reconciler mode), so this stays correct in both.
+const { View } = require("react-native");
 // SevynOS M6 — expo-linear-gradient stub. Gradients are their first
 // color as a solid fill (no gradient in the CPU painter).
 function LinearGradient(props) {
   const colors = (props && props.colors) || ["#000000"];
   return React.createElement(
-    "View",
+    View,
     { style: [{ backgroundColor: colors[0] }, props && props.style] },
     props && props.children,
   );

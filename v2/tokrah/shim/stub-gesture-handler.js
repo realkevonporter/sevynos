@@ -4,9 +4,18 @@
 // taps still work through the host's Pressable hit-testing.
 const React = require("react");
 
+// Fabric (Tokrah launch, throw #10): render the vendored component,
+// not a raw host string — the Fabric view-config registry only
+// knows RCTView/RCTText/... (registered by the vendored
+// NativeComponents), so createElement("View") throws "View config
+// getter callback for component `View` must be a function".
+// Bare "react-native" resolves per-mode (vendored 0.88.1 in Fabric,
+// the shim in reconciler mode), so this stays correct in both.
+const { View, ScrollView: RNScrollView } = require("react-native");
+
 function GestureHandlerRootView(props) {
   return React.createElement(
-    "View",
+    View,
     { style: props && props.style },
     props && props.children,
   );
@@ -58,13 +67,13 @@ const Gesture = {
 };
 function Swipeable(props) {
   return React.createElement(
-    "View",
+    View,
     { style: props && props.style },
     props && props.children,
   );
 }
 function ScrollView(props) {
-  return React.createElement("ScrollView", props, props && props.children);
+  return React.createElement(RNScrollView, props, props && props.children);
 }
 module.exports = {
   Gesture,

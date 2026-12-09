@@ -5,6 +5,15 @@
 // broken.
 const React = require("react");
 
+// Fabric (Tokrah launch, throw #10): render the vendored component,
+// not a raw host string — the Fabric view-config registry only
+// knows RCTView/RCTText/... (registered by the vendored
+// NativeComponents), so createElement("View") throws "View config
+// getter callback for component `View` must be a function".
+// Bare "react-native" resolves per-mode (vendored 0.88.1 in Fabric,
+// the shim in reconciler mode), so this stays correct in both.
+const { ScrollView } = require("react-native");
+
 // ListHeader/Footer/EmptyComponent may be a component type OR an
 // already-created element (FlatList accepts both): an element must be
 // rendered as-is — createElement() on it makes the element the TYPE,
@@ -52,7 +61,7 @@ function LegendList(props) {
         )
       : null;
   return React.createElement(
-    "ScrollView",
+    ScrollView,
     { style: props && props.style },
     header,
     items,

@@ -76,8 +76,8 @@ function hostModule(name) {
     }
     if (name === "NativeReactNativeFeatureFlagsCxx") {
       // W5: the flags object, passed through as-is — the two methods
-      // W5 flips must be functions; every other flag falls back to
-      // its JS default when absent.
+      // W5 flips must be functions; every other flag falls back to its
+      // JS default when absent.
       if (
         typeof mod.cxxNativeAnimatedEnabled !== "function" ||
         typeof mod.useSharedAnimatedBackend !== "function"
@@ -89,6 +89,106 @@ function hostModule(name) {
   } catch {
     return null;
   }
+}
+
+// Microtask / idle-callback specs (Tokrah launch, throw #6): in
+// bridgeless mode setUpTimers polyfills the globals from the native
+// specs — `queueMicrotask` from NativeMicrotasksCxx.queueMicrotask
+// and `setImmediate` from immediateShim, which itself delegates to
+// global.queueMicrotask — and the scheduler captures that setImmediate
+// at load. The SevynOS host provides NO native microtask queue, so the
+// generic no-op Proxy below resolves queueMicrotask to a bare function
+// that silently drops its callback: the scheduler's scheduled work
+// never flushes, the reconciler never creates a host node, and the
+// bundle loads clean but presents nothing (presents: 0, createNode: 0
+// — proven by probe, 2026-12-09). These two modules therefore get a
+// REAL implementation here, in JS, instead of the no-op Proxy:
+//   - queueMicrotask is a setTimeout(0) fallback — NOT the vendored
+//     promise-based polyfill. The bundle's global Promise is the
+//     `promise/setimmediate` polyfill (vendored Libraries/Promise.js),
+//     which schedules its own `.then` callbacks through the SHIMMED
+//     setImmediate; a promise-based queueMicrotask therefore recurses
+//     synchronously (queueMicrotask -> Promise.then -> setImmediate ->
+//     queueMicrotask -> ...) to a stack overflow — proven by build6.
+//     setTimeout is the one timer setUpTimers never replaces in
+//     bridgeless mode, so it is the safe async boundary on both
+//     Hermes and Node. A macrotask instead of a microtask demotes
+//     React's microtask batching (RN$enableMicrotasksInReact) by one
+//     tick — correct, just later. A throwing callback is re-reported
+//     via a second setTimeout so it is never swallowed.
+//   - requestIdleCallback/cancelIdleCallback (NativeIdleCallbacksCxx)
+//     are the same class of silent drop — setUpTimers polyfills the
+//     globals from this spec too — so they get a setTimeout-based
+//     fallback with the spec's IdleDeadline shape instead of a bare
+//     no-op. The scheduler does not use them; this only stops a
+//     future caller from silently never firing.
+function realQueueMicrotask(callback) {
+  if (typeof callback !== "function") {
+    throw new TypeError("The argument to queueMicrotask must be a function.");
+  }
+  setTimeout(() => {
+    try {
+      callback();
+    } catch (error) {
+      // Report the exception until the next tick.
+      setTimeout(() => {
+        throw error;
+      }, 0);
+    }
+  }, 0);
+}
+
+function specialModule(name) {
+  if (name === "NativeMicrotasksCxx") {
+    const mod = { queueMicrotask: realQueueMicrotask };
+    Object.defineProperty(mod, "exportedMethods", { value: {}, enumerable: false });
+    Object.defineProperty(mod, "modulesConstants", { value: {}, enumerable: false });
+    return mod;
+  }
+  if (name === "AppState") {
+    // AppState (Tokrah launch, throw #12): the app gates startup on
+    // it — ads.init's waitForActiveApp awaits AppState.currentState
+    // === "active" (or a "change" event to it) before finishStartup
+    // sets isReady, and RootContent renders null until isReady. The
+    // vendored AppState reads initialAppState from
+    // getConstants() and refreshes it via getCurrentAppState, but
+    // the generic no-op Proxy answers getConstants with the
+    // Dimensions record (no initialAppState) and never calls the
+    // getCurrentAppState callback, so currentState stays undefined
+    // and no change event ever fires: the app commits an empty root
+    // and waits forever. A SevynOS app runs in its own foreground
+    // window from launch, so the state is "active" — no host event
+    // stream exists in M6 to change it.
+    const mod = {
+      getConstants: () => ({ initialAppState: "active" }),
+      getCurrentAppState: (success) => {
+        if (typeof success === "function") success({ app_state: "active" });
+      },
+      addListener: () => {},
+      removeListeners: () => {},
+    };
+    Object.defineProperty(mod, "exportedMethods", { value: {}, enumerable: false });
+    Object.defineProperty(mod, "modulesConstants", { value: {}, enumerable: false });
+    return mod;
+  }
+  if (name === "NativeIdleCallbacksCxx") {
+    const mod = {
+      requestIdleCallback: (callback, options) => {
+        const timeout =
+          options && typeof options.timeout === "number" ? options.timeout : 50;
+        return setTimeout(
+          () =>
+            callback({ didTimeout: false, timeRemaining: () => Math.max(0, timeout) }),
+          0,
+        );
+      },
+      cancelIdleCallback: (handle) => clearTimeout(handle),
+    };
+    Object.defineProperty(mod, "exportedMethods", { value: {}, enumerable: false });
+    Object.defineProperty(mod, "modulesConstants", { value: {}, enumerable: false });
+    return mod;
+  }
+  return null;
 }
 
 function makeModule() {
@@ -107,13 +207,27 @@ function makeModule() {
             },
           });
         if (prop === "then") return undefined;
-        return () => undefined;
+        // expo-modules-core enumerates a native module's exportedMethods
+        // (and modulesConstants) at load via Object.keys — e.g.
+        // NativeModulesProxy.native.ts does
+        // Object.keys(NativeUnimoduleProxy.exportedMethods). That access
+        // lands on the function this trap returns for the module name,
+        // not on this Proxy, so the function itself must carry the two
+        // records (non-enumerable, so Object.keys() on the stub stays []
+        // like the reconciler shim's marker). A bare function has
+        // neither, so Object.keys(undefined) throws and the bundle dies
+        // at load.
+        if (prop === "exportedMethods" || prop === "modulesConstants") return {};
+        const fn = () => undefined;
+        Object.defineProperty(fn, "exportedMethods", { value: {}, enumerable: false });
+        Object.defineProperty(fn, "modulesConstants", { value: {}, enumerable: false });
+        return fn;
       },
     },
   );
 }
 
 module.exports = {
-  get: (name) => hostModule(name) || makeModule(),
-  getEnforcing: (name) => hostModule(name) || makeModule(),
+  get: (name) => hostModule(name) || specialModule(name) || makeModule(),
+  getEnforcing: (name) => hostModule(name) || specialModule(name) || makeModule(),
 };

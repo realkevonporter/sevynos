@@ -171,6 +171,85 @@ const presents = [];
 const logs = [];
 const handlers = {};
 
+// Pre-install ErrorUtils before the bundle loads (env.js skips its
+// install when one exists). The vendored setUpErrorHandling replaces
+// the handler with ExceptionsManager's, whose fatal path reports to a
+// native module that is stubbed here — so a module-load error would
+// otherwise be swallowed by Metro's guardedLoadModule (it calls
+// reportFatalError and returns undefined) and surface only as the
+// misleading "main has not been registered" invariant. The dispatcher
+// records every fatal error in the host logs and rethrows it, so the
+// harness fails with the real error. Non-fatal reports just run the
+// installed handler. Shape mirrors the error-guard polyfill
+// (setGlobalHandler / getGlobalHandler / reportError /
+// reportFatalError / applyWithGuard / applyWithGuardIfNeeded /
+// inGuard / guard); the default handler throws only when fatal.
+if (!globalThis.ErrorUtils) {
+  let _inGuard = 0;
+  let _rawHandler = null;
+  const _defaultHandler = (e, isFatal) => {
+    if (isFatal) {
+      throw e;
+    }
+  };
+  const _dispatch = (error, isFatal) => {
+    const fun = _rawHandler || _defaultHandler;
+    if (isFatal) {
+      logs.push("[fatal] " + (error && error.stack ? error.stack : String(error)));
+    }
+    const result = fun(error, isFatal);
+    if (isFatal) {
+      throw error;
+    }
+    return result;
+  };
+  const ErrorUtils = {
+    setGlobalHandler(fun) {
+      _rawHandler = fun;
+    },
+    getGlobalHandler() {
+      return _rawHandler || _defaultHandler;
+    },
+    reportError(error) {
+      _dispatch(error, false);
+    },
+    reportFatalError(error) {
+      _dispatch(error, true);
+    },
+    applyWithGuard(fun, context, args) {
+      try {
+        _inGuard++;
+        return fun.apply(context, args);
+      } catch (e) {
+        ErrorUtils.reportError(e);
+      } finally {
+        _inGuard--;
+      }
+      return null;
+    },
+    applyWithGuardIfNeeded(fun, context, args) {
+      if (ErrorUtils.inGuard()) {
+        return fun.apply(context, args);
+      }
+      return ErrorUtils.applyWithGuard(fun, context, args);
+    },
+    inGuard() {
+      return !!_inGuard;
+    },
+    guard(fun, name, context) {
+      if (typeof fun !== "function") {
+        return null;
+      }
+      const guardName = name || fun.name || "<generated guard>";
+      function guarded(...args) {
+        return ErrorUtils.applyWithGuard(fun, context || this, args, null, guardName);
+      }
+      return guarded;
+    },
+  };
+  globalThis.ErrorUtils = ErrorUtils;
+}
+
 global.Sevyn = {
   yogaCreateNode() {
     const id = nextId++;
@@ -254,6 +333,187 @@ global.Sevyn = {
   appName: "Tokrah",
   appColor: "#111827",
   appGlyph: "T",
+};
+
+// Mock of the real host's UIManagerBinding global. On the device,
+// sevyn-fabric.cc step 3 installs global.nativeFabricUIManager (via
+// UIManagerBinding) before the bundle runs; the vendored JS Fabric
+// renderer (ReactFabric-prod.js) dereferences it at load
+// (fabricUIManager.createViewTransitionInstance, createNode, ...) and
+// calls it to build/commit the shadow tree. The Node harness has no
+// C++ host, so this stands in: it keeps a node tree and, on
+// completeRoot, walks it into the same draw ops the v2 renderer emits
+// (rect/text/image) so run-bundle.js can read the presented screen.
+// Method surface + signatures mirror Libraries/ReactNative/
+// FabricUIManager.js (Spec + CACHED_PROPERTIES) plus the three
+// view-transition methods and registerEventHandler /
+// suspendOnActiveViewTransition that ReactFabric-prod.js reads at
+// load. Event priorities mirror ReactEventPriority.h
+// (Default 0, Discrete 1, Continuous 2, Idle 3). Layout is not
+// computed — ops carry 0 positions; the harness proves the mount
+// (which texts present), not geometry.
+const fabricNodes = new Map(); // reactTag -> node
+function flattenFabricStyle(style) {
+  if (style == null) return {};
+  if (Array.isArray(style)) {
+    const out = {};
+    for (const s of style) Object.assign(out, flattenFabricStyle(s));
+    return out;
+  }
+  if (typeof style === "object") return style;
+  return {};
+}
+function fabricNode(tag, name, props) {
+  return { tag, name, props: props || {}, children: [] };
+}
+function fabricClone(node, newProps, newChildren) {
+  return {
+    tag: node.tag,
+    name: node.name,
+    props: newProps != null ? newProps : node.props,
+    children: newChildren != null ? newChildren : [...node.children],
+  };
+}
+function fabricTextOp(text, st) {
+  return {
+    type: "text",
+    x: 0,
+    y: 0,
+    w: 0,
+    h: 0,
+    text,
+    fontSize: typeof st.fontSize === "number" ? st.fontSize : 16,
+    bold:
+      st.fontWeight === "bold" ||
+      (typeof st.fontWeight === "number" && st.fontWeight >= 600),
+    lineHeight: typeof st.lineHeight === "number" ? st.lineHeight : 20,
+    letterSpacing: st.letterSpacing || 0,
+    mono: false,
+    color: st.color || "#000000",
+    align: st.textAlign || "left",
+    nodeId: -1,
+  };
+}
+function fabricWalk(node, ops) {
+  const props = node.props || {};
+  const st = flattenFabricStyle(props.style);
+  if (st.backgroundColor) {
+    ops.push({
+      type: "rect",
+      x: 0,
+      y: 0,
+      w: 0,
+      h: 0,
+      color: st.backgroundColor,
+      radius: st.borderRadius || 0,
+      nodeId: -1,
+    });
+  }
+  // Raw text leaves carry the string in props.text (ReactFabric
+  // createTextInstance: "RCTRawText", {text}); fall back to a string
+  // props.children for good measure.
+  if (typeof props.text === "string" && props.text.length > 0) {
+    ops.push(fabricTextOp(props.text, st));
+  } else if (typeof props.children === "string" && props.children.length > 0) {
+    ops.push(fabricTextOp(props.children, st));
+  }
+  if (props.source) {
+    const src = props.source;
+    ops.push({
+      type: "image",
+      x: 0,
+      y: 0,
+      w: 0,
+      h: 0,
+      asset: String(typeof src === "string" ? src : src.uri || ""),
+      nodeId: -1,
+      cover: false,
+    });
+  }
+  for (const c of node.children) fabricWalk(c, ops);
+}
+
+global.nativeFabricUIManager = {
+  createNode(reactTag, viewName, _rootTag, props, _instanceHandle) {
+    const node = fabricNode(reactTag, viewName, props);
+    fabricNodes.set(reactTag, node);
+    return node;
+  },
+  cloneNode(node) {
+    return fabricClone(node);
+  },
+  cloneNodeWithNewChildren(node) {
+    return fabricClone(node, null, []);
+  },
+  cloneNodeWithNewProps(node, newProps) {
+    return fabricClone(node, newProps);
+  },
+  cloneNodeWithNewChildrenAndProps(node, newProps) {
+    return fabricClone(node, newProps, []);
+  },
+  createChildSet(_rootTag) {
+    return [];
+  },
+  appendChild(parentNode, childNode) {
+    parentNode.children.push(childNode);
+  },
+  appendChildToSet(childSet, childNode) {
+    childSet.push(childNode);
+  },
+  completeRoot(_rootTag, childSet) {
+    const ops = [];
+    for (const c of childSet) fabricWalk(c, ops);
+    presents.push({ ops, backgroundColor: null });
+  },
+  measure(_node, callback) {
+    if (typeof callback === "function") callback(0, 0, 0, 0, 0, 0);
+  },
+  measureInWindow(_node, callback) {
+    if (typeof callback === "function") callback(0, 0, 0, 0);
+  },
+  measureLayout(_node, _relativeNode, onFail, onSuccess) {
+    if (typeof onSuccess === "function") onSuccess(0, 0, 0, 0);
+    else if (typeof onFail === "function") onFail();
+  },
+  configureNextLayoutAnimation(_config, callback, _errorCallback) {
+    if (typeof callback === "function") callback();
+  },
+  sendAccessibilityEvent() {},
+  findShadowNodeByTag_DEPRECATED(reactTag) {
+    return fabricNodes.get(reactTag) || null;
+  },
+  setNativeProps(node, newProps) {
+    if (node) node.props = { ...(node.props || {}), ...(newProps || {}) };
+  },
+  dispatchCommand() {},
+  findNodeAtPoint(_node, _x, _y, callback) {
+    if (typeof callback === "function") callback(null);
+  },
+  compareDocumentPosition() {
+    return 0;
+  },
+  getBoundingClientRect() {
+    return [0, 0, 0, 0];
+  },
+  setIsJSResponder() {},
+  registerEventHandler(fn) {
+    handlers.fabricEvent = fn;
+  },
+  suspendOnActiveViewTransition() {
+    return false;
+  },
+  createViewTransitionInstance(name) {
+    return { name };
+  },
+  startViewTransition() {},
+  startViewTransitionReadyFinished() {},
+  unstable_DefaultEventPriority: 0,
+  unstable_DiscreteEventPriority: 1,
+  unstable_ContinuousEventPriority: 2,
+  unstable_IdleEventPriority: 3,
+  unstable_getCurrentEventPriority() {
+    return 0;
+  },
 };
 
 module.exports = { presents, logs, handlers, nodes };

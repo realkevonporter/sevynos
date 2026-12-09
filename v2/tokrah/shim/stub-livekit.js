@@ -1,4 +1,13 @@
 const React = require("react");
+
+// Fabric (Tokrah launch, throw #10): render the vendored component,
+// not a raw host string — the Fabric view-config registry only
+// knows RCTView/RCTText/... (registered by the vendored
+// NativeComponents), so createElement("View") throws "View config
+// getter callback for component `View` must be a function".
+// Bare "react-native" resolves per-mode (vendored 0.88.1 in Fabric,
+// the shim in reconciler mode), so this stays correct in both.
+const { View } = require("react-native");
 // SevynOS M6 — @livekit/react-native stub. Rooms never connect on
 // the host (no WebRTC adapter yet); the room renders its children
 // and hooks return inert state. The live session proof drives the
@@ -7,7 +16,7 @@ function LiveKitRoom(props) {
   return React.createElement(React.Fragment, null, props && props.children);
 }
 function VideoTrack() {
-  return React.createElement("View", { style: { backgroundColor: "#000000" } });
+  return React.createElement(View, { style: { backgroundColor: "#000000" } });
 }
 // Fake local participant: no media tracks publish on the host (no
 // camera/mic adapter yet), so getTrackPublication returns undefined
