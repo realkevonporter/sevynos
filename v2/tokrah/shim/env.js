@@ -24,6 +24,36 @@
   const hasSevyn =
     typeof Sevyn !== "undefined" && Sevyn && typeof Sevyn.exec === "function";
 
+  // B1b: SevynOS IS bridgeless — there is no BatchedBridge, no
+  // native-module queue. The real registerCallableModule calls
+  // global.RN$registerCallableModule whenever this is true, and
+  // setUpTimers keeps the host's timers instead of replacing them
+  // with JSTimers (whose NativeTiming never fires here — without
+  // this flag every setTimeout in the bundle is dead and the app
+  // never mounts). Same block as v2/app-build/env.js; the Fabric
+  // host (sevyn-fabric.cc) assumes env.js sets it.
+  globalThis.RN$Bridgeless = true;
+
+  // B1b: the bridgeless contract — the real registerCallableModule
+  // calls global.RN$registerCallableModule whenever RN$Bridgeless
+  // is true, and AppRegistry calls it at load, so EVERY Metro
+  // bundle needs the global to exist. The Fabric runtime installs
+  // a native one before the bundle evaluates; this fallback only
+  // applies when no native one exists (the harness), and stores
+  // the factories in a JS-side registry. Without this, the bundle
+  // throws "undefined is not a function" at AppRegistry load.
+  if (typeof globalThis.RN$registerCallableModule !== "function") {
+    const sevynCallableModules = {};
+    globalThis.RN$registerCallableModule = (name, factory) => {
+      if (typeof name !== "string" || typeof factory !== "function") {
+        throw new Error(
+          "registerCallableModule requires a string name and a function factory",
+        );
+      }
+      sevynCallableModules[name] = factory;
+    };
+  }
+
   // The Expo native runtime installs `globalThis.expo` (modules
   // registry + the native EventEmitter base class). expo-modules-core
   // reads it at load (`globalThis.expo.EventEmitter`). On the SevynOS
@@ -100,13 +130,7 @@
         }
         const guardName = name || fun.name || "<generated guard>";
         function guarded(...args) {
-          return ErrorUtils.applyWithGuard(
-            fun,
-            context || this,
-            args,
-            null,
-            guardName,
-          );
+          return ErrorUtils.applyWithGuard(fun, context || this, args, null, guardName);
         }
         return guarded;
       },
@@ -207,7 +231,15 @@
   // WHATWG surface the bundle touches (parse + origin/hostname/path/
   // searchParams + the params get/set/append/entries) — not a full
   // implementation.
-  if (typeof URLSearchParams === "undefined") {
+  // Install Sevyn's URL classes unconditionally (not only when the
+  // globals are absent) and non-configurably: the vendored setUpXHR
+  // polyfills global URL/URLSearchParams from Libraries/Blob/URL.js,
+  // whose URL.validateBaseUrl only accepts http(s)/ftp bases, so
+  // `new URL(href, 'file:')` (expo-router's route parser) throws
+  // "Invalid base URL: file:". SevynURL handles the file: base.
+  // Non-configurable stops setUpXHR's polyfillObjectProperty from
+  // overwriting it (it skips non-configurable properties).
+  {
     class SevynURLSearchParams {
       constructor(init) {
         this._pairs = [];
@@ -295,9 +327,14 @@
     }
     SevynURLSearchParams.prototype[Symbol.iterator] =
       SevynURLSearchParams.prototype.entries;
-    globalThis.URLSearchParams = SevynURLSearchParams;
+    Object.defineProperty(globalThis, "URLSearchParams", {
+      value: SevynURLSearchParams,
+      writable: true,
+      enumerable: true,
+      configurable: false,
+    });
   }
-  if (typeof URL === "undefined") {
+  {
     class SevynURL {
       constructor(url, base) {
         let input = String(url);
@@ -353,7 +390,12 @@
         return this.href;
       }
     }
-    globalThis.URL = SevynURL;
+    Object.defineProperty(globalThis, "URL", {
+      value: SevynURL,
+      writable: true,
+      enumerable: true,
+      configurable: false,
+    });
   }
 
   // DOMException: Hermes has none; livekit-client subclasses it at
@@ -832,6 +874,34 @@
         json: () => Promise.resolve(JSON.parse(r.body)),
       }));
     };
+  }
+
+  // Fetch must survive setUpXHR (Tokrah launch, throw #11): the
+  // vendored setUpXHR lazy-installs global fetch from
+  // Libraries/Network/fetch.js, whose `var fetch = global.fetch`
+  // reads the getter re-entrantly and resolves to undefined (the
+  // lazy valueSet guard + Metro's partial-module cache), so the
+  // first read of fetch caches undefined and expo-router's
+  // install.native throws wrapping it. Lock the real fetch in as a
+  // non-configurable WRITABLE data property: setUpXHR's
+  // polyfillObjectProperty skips non-configurable properties, while
+  // install.native's Object.defineProperty({value: wrapped}) still
+  // succeeds (a value change on a writable non-configurable property
+  // is allowed). Same lock for Headers/Request/Response, which
+  // setUpXHR lazy-installs from the same module (same trap) — in the
+  // harness these are Node's; on the device they are installed later
+  // by whatwg-fetch and the lock does not apply (they do not exist
+  // yet here), so the device side of that trap stays open as a
+  // follow-up if an API call ever reads them first.
+  for (const name of ["fetch", "Headers", "Request", "Response"]) {
+    if (typeof globalThis[name] === "function") {
+      Object.defineProperty(globalThis, name, {
+        value: globalThis[name],
+        writable: true,
+        enumerable: true,
+        configurable: false,
+      });
+    }
   }
 
   // FormData / Blob: only the constructor + append surface the mount

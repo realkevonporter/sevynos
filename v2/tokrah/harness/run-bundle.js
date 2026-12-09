@@ -37,6 +37,22 @@ if (process.env.DEBUG_ELEMENTS) {
 const t0 = Date.now();
 try {
   require(bundle);
+  // Fabric-mode bundles: the native side owns runApplication — the
+  // host's startSurface invokes it for rootTag 1 after the bundle
+  // evaluates (AppRegistryBinding::startSurface, moduleName = the
+  // manifest id). The harness has no host, so emulate it: if the
+  // bundle installed the RN$AppRegistry global (the vendored
+  // AppRegistry does; the shim's does not), run the app the way the
+  // host would. Reconciler-mode bundles already ran themselves in the
+  // entry; RN$AppRegistry is absent there and this is skipped.
+  if (global.RN$AppRegistry) {
+    const appId = (typeof Sevyn !== "undefined" && Sevyn.appId) || "main";
+    global.RN$AppRegistry.runApplication(appId, {
+      rootTag: 1,
+      initialProps: {},
+      fabric: true,
+    });
+  }
 } catch (e) {
   console.error("BUNDLE THREW AT LOAD:");
   console.error(e && e.stack ? e.stack : String(e));
