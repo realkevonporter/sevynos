@@ -68,6 +68,50 @@ std::string jsonStringField(const std::string& line, const char* key) {
   return line.substr(q1 + 1, q2 - q1 - 1);
 }
 
+// The bool value of "key":true/false in a flat JSON line, or false
+// when absent or not a bool literal. (The lock-status reply's
+// "locked" field.)
+bool jsonBoolField(const std::string& line, const char* key) {
+  std::string pat = std::string("\"") + key + "\"";
+  size_t at = line.find(pat);
+  if (at == std::string::npos)
+    return false;
+  size_t colon = line.find(':', at + pat.size());
+  if (colon == std::string::npos)
+    return false;
+  size_t p = colon + 1;
+  while (p < line.size() && (line[p] == ' ' || line[p] == '\t'))
+    p++;
+  return line.compare(p, 4, "true") == 0;
+}
+
+// The largest value of every "key":<number> in a JSON line, or -1
+// when the key never appears with a number. (The idle-state reply
+// carries one "idle_secs" per output; the lock trigger wants the
+// longest-idle output — one active output must not mask an idle
+// one.)
+long long jsonMaxNumberField(const std::string& line, const char* key) {
+  std::string pat = std::string("\"") + key + "\":";
+  long long best = -1;
+  size_t at = 0;
+  while ((at = line.find(pat, at)) != std::string::npos) {
+    size_t p = at + pat.size();
+    while (p < line.size() && (line[p] == ' ' || line[p] == '\t'))
+      p++;
+    if (p < line.size() && line[p] >= '0' && line[p] <= '9') {
+      long long v = 0;
+      while (p < line.size() && line[p] >= '0' && line[p] <= '9') {
+        v = v * 10 + (line[p] - '0');
+        p++;
+      }
+      if (v > best)
+        best = v;
+    }
+    at = p;
+  }
+  return best;
+}
+
 std::string rectJson(const ContentRect& r) {
   char buf[128];
   snprintf(buf, sizeof(buf), "{\"x\":%d,\"y\":%d,\"w\":%d,\"h\":%d}", r.x, r.y,
@@ -435,6 +479,42 @@ bool CompositorBridge::displayStatus(std::string& statusJson,
   std::string err = jsonStringField(reply, "error");
   error = err.empty() ? "compositor error: " + reply.substr(0, 128) : err;
   return false;
+}
+
+// Lock (P4, Genesis `idle.rs` + `session_lock.rs`): the idle-state
+// reply carries one "idle_secs" per output (the compositor's
+// last-activity clock, all input included); the longest-idle output
+// is the trigger's clock. The lock-status reply carries the live
+// locked state ("locked":true/false) — the `sevyn lock status`
+// verb cannot answer that (it only reads the passcode record), so
+// the shell's triggers ask the bridge instead. Both fail the same
+// way as displayStatus when the compositor cannot be reached.
+bool CompositorBridge::idleSecs(long long& secs, std::string& error) {
+  std::string reply;
+  if (!sendOpReply("idle-state", "{\"v\":1,\"op\":\"idle-state\"}", reply,
+                   error))
+    return false;
+  if (!jsonOk(reply)) {
+    std::string err = jsonStringField(reply, "error");
+    error = err.empty() ? "compositor error: " + reply.substr(0, 128) : err;
+    return false;
+  }
+  secs = jsonMaxNumberField(reply, "idle_secs");
+  return true;
+}
+
+bool CompositorBridge::lockStatus(bool& locked, std::string& error) {
+  std::string reply;
+  if (!sendOpReply("lock-status", "{\"v\":1,\"op\":\"lock-status\"}", reply,
+                   error))
+    return false;
+  if (!jsonOk(reply)) {
+    std::string err = jsonStringField(reply, "error");
+    error = err.empty() ? "compositor error: " + reply.substr(0, 128) : err;
+    return false;
+  }
+  locked = jsonBoolField(reply, "locked");
+  return true;
 }
 
 bool CompositorBridge::displayMode(const std::string& mode,

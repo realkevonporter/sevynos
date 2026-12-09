@@ -273,7 +273,9 @@ static void print_usage(FILE *f)
             "                              wallpaperColor, onboardingCompleted,\n"
             "                              onboardingStep, language, region,\n"
             "                              timezone, sevynIdHandle, mode,\n"
-            "                              accent, filesView; the\n"
+            "                              accent, filesView, displayMode,\n"
+            "                              displaySide, displayOutputs,\n"
+            "                              lockTimeout, lockAtBoot; the\n"
             "                              default when unset)\n"
             "  sevyn settings set <key> <value>\n"
             "                              set a setting (validated)\n"
@@ -1758,6 +1760,11 @@ static int cmd_files(int argc, char **argv)
 #define DEFAULT_DISPLAY_MODE "mirror"
 #define DEFAULT_DISPLAY_SIDE "right"
 #define DEFAULT_DISPLAY_OUTPUTS ""
+/* Lock screen (P4, D-L1/D-L2): lockTimeout is the idle auto-lock
+ * delay in minutes (0 = never auto-lock); lockAtBoot is whether a
+ * passcode, once set, locks the device at every boot. */
+#define DEFAULT_LOCK_TIMEOUT "7"
+#define DEFAULT_LOCK_AT_BOOT "1"
 
 static const char *settings_path(void)
 {
@@ -1889,6 +1896,27 @@ static int valid_display_side(const char *v)
     return strcmp(v, "left") == 0 || strcmp(v, "right") == 0;
 }
 
+static int valid_lock_timeout(const char *v)
+{
+    /* Lock screen (P4, D-L2): the idle auto-lock delay in whole
+     * minutes, 0..120 — 0 means never auto-lock. Digits only, no
+     * sign, no spaces: the writer interpolates plain %s. */
+    if (v[0] == '\0')
+        return 0;
+    char *end = NULL;
+    long n = strtol(v, &end, 10);
+    if (end == v || *end != '\0')
+        return 0;
+    return n >= 0 && n <= 120;
+}
+
+static int valid_lock_at_boot(const char *v)
+{
+    /* Lock screen (P4, D-L1): "1" locks at every boot when a
+     * passcode exists, "0" boots straight to the desktop. */
+    return strcmp(v, "0") == 0 || strcmp(v, "1") == 0;
+}
+
 static int valid_display_outputs(const char *v)
 {
     /* The per-output remembered modes (HDMI P5): a comma-separated
@@ -1955,6 +1983,8 @@ static const settings_key_def SETTINGS_KEYS[] = {
     {"displayMode", DEFAULT_DISPLAY_MODE, valid_display_mode},
     {"displaySide", DEFAULT_DISPLAY_SIDE, valid_display_side},
     {"displayOutputs", DEFAULT_DISPLAY_OUTPUTS, valid_display_outputs},
+    {"lockTimeout", DEFAULT_LOCK_TIMEOUT, valid_lock_timeout},
+    {"lockAtBoot", DEFAULT_LOCK_AT_BOOT, valid_lock_at_boot},
 };
 #define SETTINGS_NKEYS (sizeof(SETTINGS_KEYS) / sizeof(SETTINGS_KEYS[0]))
 

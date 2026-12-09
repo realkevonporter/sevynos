@@ -2558,6 +2558,42 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
            }
            return jsi::Value(true);
          });
+  // Lock (P4): the idle auto-lock trigger's clock and its guard.
+  // getIdleSecs returns the longest idle time across outputs, in
+  // seconds (the compositor's last-activity clock — every pointer,
+  // key, and touch input resets it, so typing in an app counts as
+  // activity). -1 when the compositor cannot be reached: the caller
+  // treats that as "unknown", never as idle. isLocked returns the
+  // live session-locked state from the bridge lock-status op —
+  // `sevyn lock status` cannot answer it (it only reads the
+  // passcode record). False when unreachable: the caller treats
+  // that as "unknown" and does not engage on a guess.
+  hostFn("getIdleSecs", 0,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*,
+                size_t) {
+           if (!runtimeControl_)
+             return jsi::Value(-1.0);
+           long long secs = -1;
+           std::string error;
+           if (!runtimeControl_->idleSecs(secs, error)) {
+             logLine("LOCK getIdleSecs failed: %s", error.c_str());
+             return jsi::Value(-1.0);
+           }
+           return jsi::Value((double)secs);
+         });
+  hostFn("isLocked", 0,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*,
+                size_t) {
+           if (!runtimeControl_)
+             return jsi::Value(false);
+           bool locked = false;
+           std::string error;
+           if (!runtimeControl_->lockStatus(locked, error)) {
+             logLine("LOCK isLocked failed: %s", error.c_str());
+             return jsi::Value(false);
+           }
+           return jsi::Value(locked);
+         });
   // Windows (P6, mini player): setWindowAlwaysOnTop(true) sets
   // the C8 always-on-top flag on this window (stays above normal
   // windows, below Top layer surfaces, without stealing focus);

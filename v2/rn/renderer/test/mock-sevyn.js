@@ -695,6 +695,18 @@ const Sevyn = {
     found.mode_h = h;
     return true;
   },
+  // Lock (P4): the idle clock + locked-state guard. Tests drive
+  // both through the underscore fields (_idleSecs, _locked); the
+  // defaults are "unknown" (-1) and unlocked, so a test that never
+  // touches them sees the trigger stay quiet.
+  _idleSecs: -1,
+  _locked: false,
+  getIdleSecs() {
+    return Sevyn._idleSecs;
+  },
+  isLocked() {
+    return Sevyn._locked;
+  },
   // Window state (polish surface (b)): the host reports the window
   // state triple (state + fullscreen + active) via onWindowState.
   // The mock stores the handler so tests can fire events; windowState

@@ -250,6 +250,16 @@ function readChannel(): string {
 // stub answers nothing for unhandled commands); the pane renders
 // the set form anyway and says the state could not be read.
 type PasscodeState = "set" | "unset" | "corrupt" | "unknown";
+/** Idle auto-lock delays offered in the Privacy & Security pane (P4, D-L2); 0 = never. */
+const LOCK_TIMEOUTS = [
+  { label: "1 min", value: 1 },
+  { label: "5 min", value: 5 },
+  { label: "7 min", value: 7 },
+  { label: "15 min", value: 15 },
+  { label: "30 min", value: 30 },
+  { label: "Never", value: 0 },
+] as const;
+
 function readPasscodeStatus(): PasscodeState {
   const { code, out } = runCli("sevyn lock status");
   if (code !== 0) return "unknown";
@@ -263,6 +273,19 @@ function readPasscodeStatus(): PasscodeState {
     default:
       return "unknown";
   }
+}
+
+/** The idle auto-lock delay in minutes (lockTimeout, default 7; 0 = never). */
+function readLockTimeout(): number {
+  const { out } = runCli("sevyn settings get lockTimeout");
+  const n = parseInt(parseField(out, "lockTimeout") ?? "", 10);
+  return Number.isFinite(n) && n >= 0 ? n : 7;
+}
+
+/** Lock at boot (lockAtBoot, default on). */
+function readLockAtBoot(): boolean {
+  const { out } = runCli("sevyn settings get lockAtBoot");
+  return parseField(out, "lockAtBoot") !== "0";
 }
 
 function readAi(): { selected: string; backends: string[]; godMode: boolean } {
@@ -865,6 +888,30 @@ export function Settings(): React.ReactElement {
   const [passcodeConfirm, setPasscodeConfirm] = React.useState<string>("");
   const [passcodeClearConfirm, setPasscodeClearConfirm] = React.useState<boolean>(false);
   const [passcodeMessage, setPasscodeMessage] = React.useState<string>("");
+
+  // Lock screen (P4, D-L2): the idle auto-lock delay and the
+  // lock-at-boot toggle. Read once at mount; each write goes
+  // straight to the settings store (the shell's idle poll re-reads
+  // the timeout on every tick, so a change here takes effect
+  // without a restart).
+  const [lockTimeout, setLockTimeout] = React.useState<number>(() => readLockTimeout());
+  const [lockAtBoot, setLockAtBoot] = React.useState<boolean>(() => readLockAtBoot());
+  function setLockTimeoutTo(next: number): void {
+    const { code } = runCli("sevyn settings set lockTimeout " + String(next));
+    if (code !== 0) {
+      setMessage("Could not set the lock timeout.");
+      return;
+    }
+    setLockTimeout(next);
+  }
+  function setLockAtBootTo(next: boolean): void {
+    const { code } = runCli("sevyn settings set lockAtBoot " + (next ? "1" : "0"));
+    if (code !== 0) {
+      setMessage("Could not set lock at boot.");
+      return;
+    }
+    setLockAtBoot(next);
+  }
 
   function setChannelTo(next: string): void {
     const { code } = runCli("sevyn update channel " + next);
@@ -2974,7 +3021,7 @@ export function Settings(): React.ReactElement {
               <>
                 <Text style={{ ...typeStyle("body"), color: colors.textPrimary }}>
                   Turning off the passcode means the lock screen will not ask for one. The
-                  device will lock without a code.
+                  device will not lock until a new passcode is set.
                 </Text>
                 <View style={{ flexDirection: "row", marginTop: 12 }}>
                   {dialogButton("Cancel", false, "", () =>
@@ -2986,6 +3033,71 @@ export function Settings(): React.ReactElement {
               </>,
             )
           : null}
+        {card(
+          <>
+            <Text style={{ ...typeStyle("title3"), color: colors.textPrimary }}>
+              Lock screen
+            </Text>
+            <Text
+              style={{ ...typeStyle("body"), color: colors.textSecondary, marginTop: 4 }}
+            >
+              Lock automatically when the device has been idle for:
+            </Text>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", marginTop: 8 }}>
+              {LOCK_TIMEOUTS.map((t) => (
+                <Pressable
+                  key={String(t.value)}
+                  onPress={() => setLockTimeoutTo(t.value)}
+                  style={{
+                    paddingHorizontal: 14,
+                    paddingVertical: 8,
+                    borderRadius: 8,
+                    backgroundColor: colors.elevated,
+                    marginRight: 8,
+                    marginTop: 8,
+                  }}
+                >
+                  <Text
+                    style={{
+                      ...typeStyle("body"),
+                      fontWeight: lockTimeout === t.value ? "bold" : "normal",
+                      color:
+                        lockTimeout === t.value
+                          ? resolvedAccent.text
+                          : colors.textPrimary,
+                    }}
+                  >
+                    {t.label}
+                  </Text>
+                </Pressable>
+              ))}
+            </View>
+            <Text
+              style={{ ...typeStyle("body"), color: colors.textSecondary, marginTop: 12 }}
+            >
+              The idle lock is separate from the display turning off: the screen still
+              dims after 5 minutes.
+            </Text>
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                marginTop: 12,
+              }}
+            >
+              <View>
+                <Text style={{ ...typeStyle("body"), color: colors.textPrimary }}>
+                  Lock at boot
+                </Text>
+                <Text style={{ ...typeStyle("body"), color: colors.textSecondary }}>
+                  Require the passcode every time the device starts.
+                </Text>
+              </View>
+              {toggleSwitch(lockAtBoot, () => setLockAtBootTo(!lockAtBoot))}
+            </View>
+          </>,
+        )}
       </View>
     );
   }

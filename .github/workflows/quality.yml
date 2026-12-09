@@ -360,10 +360,12 @@ jobs:
   # path + a fake lock client — no QEMU, no Genesis. The guest
   # end-to-end proof (real lock client, session lock) is the lock
   # section of v2/image/genesis-check.mjs, run by v2-genesis.yml.
-  # The lock client (P3) node proof lives here too: the minimal
-  # lock bundle builds + typechecks, and its pad is driven against
-  # the mock host (dots fill, wrong code clears without unlock,
-  # pad disabled during retryAfter, correct code unlocks).
+  # The lock client (P3) node proof lives here too: the full lock
+  # bundle builds + typechecks, and its clock view, reveal, pad,
+  # recovery view and dots geometry are driven against the mock
+  # host (dots fill, wrong code clears without unlock, pad disabled
+  # during retryAfter, correct code unlocks). The triggers (P4:
+  # boot lock + idle poll) are unit-tested against a fake host.
   lock-record:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -385,8 +387,10 @@ jobs:
           node v2/shell/build-shell.mjs
       - name: Typecheck the shell tree
         run: npm run typecheck --prefix v2/shell
-      - name: Run the minimal lock bundle test (mock host)
-        run: node v2/shell/test/lock-minimal-test.js
+      - name: Run the lock bundle + trigger tests (mock host)
+        run: >-
+          node v2/shell/test/lock-test.js &&
+          node v2/shell/test/lock-triggers-test.js
 
   # Sevyn ID record (PR 1): the token record + `sevyn id` verbs.
   # Compiles sevyn.c (links -lssl -lcrypto for the TLS exchange)
