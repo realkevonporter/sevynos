@@ -33,10 +33,9 @@
 // No geolocation anywhere: nothing in this module or the app calls
 // navigator.geolocation (there is no location service behind it).
 
-// The hosted map page (Cloudflare Pages project `sevynos-store`,
-// same estate as the Store). Staged in the workspace site copy in
-// PR 1; the live deploy is a separate coordinator step.
-export const MAP_PAGE_URL = "https://store.sevynOS.org/maps/index.html";
+// The hosted map page (Cloudflare Pages project `sevynos-maps`,
+// maps.sevynos.org). Deployed and verified rendering.
+export const MAP_PAGE_URL = "https://maps.sevynos.org/";
 
 // Default tiles: OpenFreeMap public instance, Liberty style —
 // production-usable, no key, no registration, no request limits

@@ -45,7 +45,7 @@ const PAGE = maps.MAP_PAGE_URL;
 const STYLE = maps.DEFAULT_STYLE_URL;
 
 check("config: page URL, default style, MapLibre pin", () => {
-  assert.equal(PAGE, "https://store.sevynOS.org/maps/index.html");
+  assert.equal(PAGE, "https://maps.sevynos.org/");
   assert.equal(STYLE, "https://tiles.openfreemap.org/styles/liberty");
   // v5.24.1 is the last UMD line (v6 is ESM-only, WebGL2-only).
   assert.equal(maps.MAPLIBRE_VERSION, "5.24.1");

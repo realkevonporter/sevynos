@@ -4496,7 +4496,7 @@ check("browser: embed death logs the crash, Reload re-opens the page", () => {
 // flushes — flushSync() fires the no-op key the renderer's
 // handleKey flushes + presents on). MAP_URL must match
 // buildMapUrl({}) (pinned by test/maps-test.js).
-const MAP_URL = "https://store.sevynOS.org/maps/index.html?center=0,0&zoom=2";
+const MAP_URL = "https://maps.sevynos.org/?center=0,0&zoom=2";
 
 function mapsHandler(seen) {
   const id = "M".repeat(32);
