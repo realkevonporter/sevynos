@@ -46,6 +46,74 @@
     globalThis.expo = { modules: {}, EventEmitter: SevynExpoEventEmitter };
   }
 
+  // ErrorUtils: React Native's error-guard polyfill
+  // (@react-native/js-polyfills/error-guard.js) installs a global
+  // `ErrorUtils` before any module loads; the vendored
+  // Libraries/vendor/core/ErrorUtils.js just re-exports that global
+  // (`export default global.ErrorUtils`). Nothing installs it on the
+  // SevynOS host, so setUpErrorHandling.js throws at load
+  // (`ErrorUtils.setGlobalHandler` on undefined). Install the same
+  // shape here: the default handler rethrows, setGlobalHandler
+  // replaces it (setUpErrorHandling wires ExceptionsManager in), and
+  // the guard helpers mirror the polyfill.
+  if (!globalThis.ErrorUtils) {
+    let _inGuard = 0;
+    let _globalHandler = (e) => {
+      throw e;
+    };
+    const ErrorUtils = {
+      setGlobalHandler(fun) {
+        _globalHandler = fun;
+      },
+      getGlobalHandler() {
+        return _globalHandler;
+      },
+      reportError(error) {
+        if (_globalHandler) _globalHandler(error, false);
+      },
+      reportFatalError(error) {
+        if (_globalHandler) _globalHandler(error, true);
+      },
+      applyWithGuard(fun, context, args) {
+        try {
+          _inGuard++;
+          return fun.apply(context, args);
+        } catch (e) {
+          ErrorUtils.reportError(e);
+        } finally {
+          _inGuard--;
+        }
+        return null;
+      },
+      applyWithGuardIfNeeded(fun, context, args) {
+        if (ErrorUtils.inGuard()) {
+          return fun.apply(context, args);
+        }
+        return ErrorUtils.applyWithGuard(fun, context, args);
+      },
+      inGuard() {
+        return !!_inGuard;
+      },
+      guard(fun, name, context) {
+        if (typeof fun !== "function") {
+          return null;
+        }
+        const guardName = name || fun.name || "<generated guard>";
+        function guarded(...args) {
+          return ErrorUtils.applyWithGuard(
+            fun,
+            context || this,
+            args,
+            null,
+            guardName,
+          );
+        }
+        return guarded;
+      },
+    };
+    globalThis.ErrorUtils = ErrorUtils;
+  }
+
   // console: the host's console (if any) writes to the serial; fall
   // back to Sevyn.log so Tokrah's logging never throws.
   if (typeof console === "undefined" || !console.log) {
