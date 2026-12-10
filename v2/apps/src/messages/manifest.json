@@ -6,5 +6,5 @@
   "permissions": ["cli.exec", "browser"],
   "renderer": "fabric",
   "singleInstance": true,
-  "version": "1.0.0"
+  "version": "1.1.0"
 }

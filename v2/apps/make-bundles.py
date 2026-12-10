@@ -15,6 +15,11 @@ Maps is the second standalone Store app (same pattern): not in
 apps.ts, built only when --maps-hbc is passed, permissions
 ["cli.exec", "browser"] for the WebView. The image build never
 passes --maps-hbc, so no maps bundle is baked into the image.
+Messages is the third standalone Store app (same pattern): not in
+apps.ts, built only when --messages-hbc is passed, permissions
+["cli.exec", "browser"], renderer "fabric" for the Fabric port. The
+image build never passes --messages-hbc, so no messages bundle is
+baked into the image.
   - bundleHash = sha256(app.hbc),
   - terminal: system + protected, signed with a fresh Ed25519 keypair
     generated for this image build; the public key lands in the
@@ -106,15 +111,18 @@ OVERRIDES = {
     # Notes is a template app (no own hbc) — multi-instance like
     # Files/Terminal/Browser, so it gets the flag here.
     "notes": {"permissions": ["cli.exec"], "singleInstance": False},
-    # M10: one comms.hbc serves both (identity from Sevyn.appId).
-    # P3: the comms apps mount a WebView for the Sevyn ID sign-in
-    # (the MAS authorize pages), so they declare "browser" alongside
+    # M10: comms.hbc serves Calls only (identity from Sevyn.appId).
+    # Messages split out into its own Fabric app (Phase 1 rebuild,
+    # 2026-12-10) and is a standalone Store app now — it no longer
+    # uses comms.hbc or the stock loop. Messages does not use the
+    # camera; Calls declares camera + cli.exec + browser.
+    # P3: Calls mounts a WebView for the Sevyn ID sign-in (the MAS
+    # authorize pages), so it declares "browser" alongside
     # "cli.exec" — the WebView component gates on both.
     # P5 preview: Calls starts camd's stream for the live background
     # while open and not on a call, so it declares "camera" too —
     # the same capability Camera declares, gated by the same
-    # first-use consent file. Messages does not use the camera.
-    "messages": {"permissions": ["cli.exec", "browser"]},
+    # first-use consent file.
     "calls": {"permissions": ["camera", "cli.exec", "browser"]},
     "installer": {"permissions": ["cli.exec"]},
     # P7 App Store: a real app with its own hbc. It runs `sevyn app
@@ -231,6 +239,8 @@ def main():
                     help="solitaire app.hbc (defaults to the template)")
     ap.add_argument("--maps-hbc", default=None,
                     help="maps app.hbc (defaults to the template)")
+    ap.add_argument("--messages-hbc", default=None,
+                    help="messages app.hbc (defaults to the template)")
     ap.add_argument("--mini-player-hbc", default=None,
                     help="music mini player app.hbc (defaults to the template)")
     ap.add_argument("--out", required=True, help="stock bundles dir")
@@ -252,8 +262,8 @@ def main():
 
     hbc = Path(args.hbc).read_bytes()
     crash_hbc = Path(args.crash_hbc).read_bytes()
-    # M4 real apps ship their own bundles; M10's two comms apps
-    # share one comms.hbc; Camera ships its own camera.hbc; Music ships
+    # M4 real apps ship their own bundles; Calls ships its own
+    # comms.hbc; Camera ships its own camera.hbc; Music ships
     # its own music.hbc; the P6 mini player ships its own
     # mini-player.hbc; the P7 Store ships its own store.hbc; Photos
     # ships its own photos.hbc (redesign); anything without one falls
@@ -267,8 +277,8 @@ def main():
                   if args.files_hbc else hbc),
         "browser": (Path(args.browser_hbc).read_bytes()
                     if args.browser_hbc else hbc),
-        "messages": (Path(args.comms_hbc).read_bytes()
-                     if args.comms_hbc else hbc),
+        "messages": (Path(args.messages_hbc).read_bytes()
+                     if args.messages_hbc else hbc),
         "calls": (Path(args.comms_hbc).read_bytes()
                   if args.comms_hbc else hbc),
         "installer": (Path(args.installer_hbc).read_bytes()
@@ -387,6 +397,35 @@ def main():
                          hbc_for["maps"])
             print("  maps.sevyn (standalone Store app, unsigned, "
                   "system=False, perms=['cli.exec', 'browser'])")
+
+        if args.messages_hbc:
+            # Standalone Store app (Kevon, 2026-12-08): Messages is
+            # not in apps.ts, so the stock loop above skips it. Build
+            # its bundle here when --messages-hbc is passed — the
+            # image build never passes it, so no messages bundle is
+            # baked into the image. Manifest fields mirror the stock
+            # fields; colour/glyph must match the Store listing.
+            # renderer "fabric": the Phase 1 Fabric port — the loader
+            # mounts renderer:fabric manifests through Fabric.
+            manifest = {
+                "id": "messages",
+                "name": "Messages",
+                "version": "1.1.0",
+                "entry": "app.hbc",
+                "color": "#22c55e",
+                "glyph": "M",
+                "system": False,
+                "protected": False,
+                "singleInstance": True,
+                "permissions": ["cli.exec", "browser"],
+                "renderer": "fabric",
+                "bundleHash": sha256_hex(hbc_for["messages"]),
+            }
+            write_bundle(out_dir / "messages.sevyn", manifest,
+                         hbc_for["messages"])
+            print("  messages.sevyn (standalone Store app, unsigned, "
+                  "system=False, perms=['cli.exec', 'browser'], "
+                  "renderer=fabric)")
 
         if test_dir:
             # Crash fixture: the crash bytecode under its own manifest.
