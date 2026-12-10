@@ -453,6 +453,17 @@ add_subdirectory(${REACT_COMMON_DIR}/react/nativemodule/core react_nativemodule_
 # and wins — the same shape as react_cxxreact above.
 target_compile_options(react_nativemodule_core PRIVATE
   -Wno-error=deprecated-declarations)
+# Fix 2: react_nativemodule_dom — Meta's real NativeDOM TurboModule.
+# The new event pipeline's responder negotiation walks the tap
+# target's ancestors through NativeDOM.getParentNode; without this
+# target the host cannot instantiate the module and a Pressable
+# tapped on a child View never fires onPress. OBJECT target
+# (vendored CMakeLists); its objects join the `fabric` aggregate
+# below. Placed after react_nativemodule_core (its sibling) — all
+# its link deps (react_cxxstableapi, rrc_root, react_codegen_rncore,
+# react_cxxreact, react_renderer_bridging, react_renderer_dom,
+# react_renderer_uimanager) already exist by here.
+add_subdirectory(${REACT_COMMON_DIR}/react/nativemodule/dom react_nativemodule_dom) # react_nativemodule_dom
 add_subdirectory(${REACT_COMMON_DIR}/react/renderer/observers/intersection react_renderer_observers_intersection) # react_renderer_observers_intersection
 add_subdirectory(${REACT_COMMON_DIR}/react/renderer/observers/mutation react_renderer_observers_mutation) # react_renderer_observers_mutation
 add_subdirectory(${REACT_COMMON_DIR}/react/renderer/observers/resize react_renderer_observers_resize) # react_renderer_observers_resize
@@ -558,6 +569,7 @@ add_library(fabric STATIC
   $<TARGET_OBJECTS:react_renderer_element>
   $<TARGET_OBJECTS:react_bridging>
   $<TARGET_OBJECTS:react_nativemodule_core>
+  $<TARGET_OBJECTS:react_nativemodule_dom>
   $<TARGET_OBJECTS:react_renderer_observers_intersection>
   $<TARGET_OBJECTS:react_renderer_observers_mutation>
   $<TARGET_OBJECTS:react_renderer_observers_resize>
