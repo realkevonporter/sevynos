@@ -1922,10 +1922,41 @@ while [ -z "$DATA_DEV" ] && [ "$i" -lt 100 ]; do
   sleep 0.1
   i=$((i + 1))
 done
+DATA_MOUNTED=""
 if [ -n "$DATA_DEV" ]; then
-  /bin/busybox mount -t ext4 "$DATA_DEV" /data 2>/dev/null && echo "M7 init: data disk mounted ($DATA_DEV)" || echo "M7 init: data disk mount failed ($DATA_DEV, continuing without it)"
+  if /bin/busybox mount -t ext4 "$DATA_DEV" /data 2>/dev/null; then
+    DATA_MOUNTED=1
+    echo "M7 init: data disk mounted ($DATA_DEV)"
+  else
+    echo "M7 init: data disk mount failed ($DATA_DEV, continuing without it)"
+  fi
 else
   echo "M7 init: no data disk (no /dev/vda, no SEVYN_DATA label)"
+fi
+# Apps dir (M3): installed apps must survive a reboot. The rootfs is
+# the initramfs - unpacked fresh on every boot - so /var/lib/sevyn/apps
+# lives in RAM unless it is bound to the persistent data disk. Bind
+# /data/sevyn/apps onto it before appd starts; on first boot appd seeds
+# pristine into the persistent dir, on later boots it finds the
+# registry and skips seeding, so a deleted stock app stays deleted.
+# If the data disk did not mount, fall back to the initramfs dir and
+# say so loudly: installs there are lost on reboot, and the loader
+# refuses them (marker /run/sevyn-apps-volatile) instead of silently
+# losing them.
+APPS_VOLATILE=1
+if [ -n "$DATA_MOUNTED" ]; then
+  mkdir -p /data/sevyn/apps /var/lib/sevyn/apps
+  if /bin/busybox mount -o bind /data/sevyn/apps /var/lib/sevyn/apps 2>/dev/null; then
+    APPS_VOLATILE=0
+    echo "M7 init: apps dir persistent (/data/sevyn/apps)"
+  else
+    echo "M7 init: WARNING apps dir bind-mount failed - installed apps will NOT survive a reboot"
+  fi
+else
+  echo "M7 init: WARNING no data disk - apps dir is volatile, installed apps will NOT survive a reboot"
+fi
+if [ "$APPS_VOLATILE" = "1" ]; then
+  : > /run/sevyn-apps-volatile 2>/dev/null || echo "M7 init: WARNING could not write /run/sevyn-apps-volatile"
 fi
 # Wi-Fi (M9): start wpa_supplicant when a wireless interface
 # exists, so a saved network associates and the DHCP loop below can

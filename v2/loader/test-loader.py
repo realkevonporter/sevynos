@@ -428,6 +428,28 @@ def main():
     check("non-native app with entry native refused",
           rc == 2 and "entry must be 'app.hbc'" in out, out)
 
+    # 26. volatile apps dir: init's marker refuses installs (rc 3)
+    # instead of silently losing them on the next reboot; the seed
+    # bypass (SEVYN_ALLOW_VOLATILE_INSTALL) still installs.
+    marker = tmp / "apps-volatile"
+    marker.write_text("")
+    vol_env = {**env, "SEVYN_VOLATILE_MARKER": str(marker)}
+    b19 = tmp / "volatile.sevyn"
+    make_bundle(b19, app_id="volatile")
+    rc, out = run_loader(vol_env, "install", str(b19))
+    check("volatile apps dir install refused",
+          rc == 3 and "apps dir is volatile" in out, out)
+    check("volatile app not in registry",
+          not (apps / "volatile").exists())
+    rc, out = run_loader({**vol_env,
+                          "SEVYN_ALLOW_VOLATILE_INSTALL": "1"},
+                         "install", str(b19))
+    check("seed bypass installs while volatile", rc == 0, out)
+    check("bypassed app installed", (apps / "volatile" / "app.hbc").exists())
+    marker.unlink()
+    rc, out = run_loader(env, "install", str(b19))
+    check("install works once marker is gone", rc == 0, out)
+
     print()
     if FAILURES:
         print(f"{len(FAILURES)} FAILURES: {FAILURES}")

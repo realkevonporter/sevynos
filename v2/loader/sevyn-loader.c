@@ -19,7 +19,7 @@
  *
  * Exit codes: 0 ok; 1 usage error; 2 operation failed (bad bundle,
  * missing file, I/O); 3 policy refusal (protected app, system-app
- * signature rule, app is running).
+ * signature rule, app is running, volatile apps dir).
  *
  * Manifest (all fields are validated; unknown top-level fields are
  * ignored for forward compatibility):
@@ -113,6 +113,21 @@
 #define DEFAULT_RUN_DIR "/run/sevyn/apps"
 #define DEFAULT_NATIVE_BIN_DIR "/usr/local/bin"
 #define REGISTRY_NAME "registry.json"
+
+/* Written by init when the apps dir could not be bound to the
+ * persistent data disk: installs there are lost on the next reboot,
+ * so the loader refuses them instead of silently losing them.
+ * appd's pristine seed bypasses the refusal with
+ * SEVYN_ALLOW_VOLATILE_INSTALL (stock apps re-seed every boot
+ * anyway); user installs stay refused. The marker path is
+ * overridable for the host-side unit tests. */
+#define VOLATILE_MARKER_DEFAULT "/run/sevyn-apps-volatile"
+
+static const char *volatile_marker(void)
+{
+    const char *m = getenv("SEVYN_VOLATILE_MARKER");
+    return (m && *m) ? m : VOLATILE_MARKER_DEFAULT;
+}
 
 static const char *g_apps_dir;
 static const char *g_pristine_dir;
@@ -1105,6 +1120,12 @@ static int cmd_install(const char *bundle_path)
     if (!file_exists(bundle_path)) {
         log_line("LOADER install failed: bundle not found: %s", bundle_path);
         return 2;
+    }
+    if (file_exists(volatile_marker()) &&
+        !getenv("SEVYN_ALLOW_VOLATILE_INSTALL")) {
+        log_line("LOADER install refused: apps dir is volatile (data disk "
+                 "not mounted) - installed apps would not survive a reboot");
+        return 3;
     }
     if (mkdir_p(g_apps_dir) != 0) {
         log_line("LOADER install failed: cannot create %s: %s", g_apps_dir,
