@@ -464,6 +464,13 @@ target_compile_options(react_nativemodule_core PRIVATE
 # react_cxxreact, react_renderer_bridging, react_renderer_dom,
 # react_renderer_uimanager) already exist by here.
 add_subdirectory(${REACT_COMMON_DIR}/react/nativemodule/dom react_nativemodule_dom) # react_nativemodule_dom
+# Host accommodation: react/bridging/Convert.h:57 does
+# `return std::move(value)` in a conversion operator (missed NRVO
+# only, not a correctness issue). The header is instantiated by this
+# target's NativeDOM.cpp (via FBReactNativeSpecJSI.h); downgrade just
+# that diagnostic here — the same shape as rrc_native below.
+target_compile_options(react_nativemodule_dom PRIVATE
+  -Wno-error=pessimizing-move)
 add_subdirectory(${REACT_COMMON_DIR}/react/renderer/observers/intersection react_renderer_observers_intersection) # react_renderer_observers_intersection
 add_subdirectory(${REACT_COMMON_DIR}/react/renderer/observers/mutation react_renderer_observers_mutation) # react_renderer_observers_mutation
 add_subdirectory(${REACT_COMMON_DIR}/react/renderer/observers/resize react_renderer_observers_resize) # react_renderer_observers_resize
