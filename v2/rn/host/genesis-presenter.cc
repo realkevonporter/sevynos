@@ -446,7 +446,8 @@ void GenesisPresenter::clearAtlas() {
 }
 
 bool GenesisPresenter::atlasGlyph(uint32_t cp, float size, bool bold,
-                                 bool mono, Painter& textSource, float& u0,
+                                 bool mono, const std::string& family,
+                                 Painter& textSource, float& u0,
                                  float& v0, float& u1, float& v1, int& w,
                                  int& h, int& bitmapLeft, int& bitmapTop,
                                  int& advance, bool& color) {
@@ -454,7 +455,7 @@ bool GenesisPresenter::atlasGlyph(uint32_t cp, float size, bool bold,
       ((uint64_t)(mono ? 1 : 0) << 57) |
       ((uint64_t)(uint32_t)ceilf(size) << 32) | cp;
   for (auto& e : atlas_) {
-    if (e.first == key) {
+    if (e.first == key && e.second.family == family) {
       const AtlasEntry& a = e.second;
       u0 = a.u0;
       v0 = a.v0;
@@ -469,7 +470,8 @@ bool GenesisPresenter::atlasGlyph(uint32_t cp, float size, bool bold,
       return true;
     }
   }
-  const Painter::GlyphBitmap* g = textSource.glyphBitmap(cp, size, bold, mono);
+  const Painter::GlyphBitmap* g =
+      textSource.glyphBitmap(cp, size, bold, mono, family);
   if (!g)
     return false;
   advance = g->advance;
@@ -535,6 +537,7 @@ bool GenesisPresenter::atlasGlyph(uint32_t cp, float size, bool bold,
   a.bitmapTop = bitmapTop;
   a.advance = advance;
   a.color = color;
+  a.family = family;
   atlas_.push_back({key, a});
   u0 = a.u0;
   v0 = a.v0;
@@ -656,10 +659,9 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
             continue;
           std::string line = op.text.substr(start, i - start);
           start = i + 1;
-          float lw = textSource.measureTextWidth(line, op.fontSize,
-                                                 op.fontBold,
-                                                 op.letterSpacing,
-                                                 op.fontMono);
+          float lw = textSource.measureTextWidth(
+              line, op.fontSize, op.fontBold, op.letterSpacing,
+              op.fontMono, op.fontFamily);
           float lx = op.x;
           if (op.align == 1)
             lx = op.x + (op.w - lw) / 2;
@@ -677,8 +679,8 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
             int gw = 0, gh = 0, bl = 0, bt = 0, adv = 0;
             bool colorGlyph = false;
             if (!atlasGlyph(cp, op.fontSize, op.fontBold, op.fontMono,
-                            textSource, u0, v0, u1, v1, gw, gh, bl, bt, adv,
-                            colorGlyph))
+                            op.fontFamily, textSource, u0, v0, u1, v1, gw,
+                            gh, bl, bt, adv, colorGlyph))
               continue;
             if (gw > 0 && gh > 0) {
               float gx = floorf(penX) + (float)bl;
