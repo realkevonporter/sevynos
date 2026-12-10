@@ -590,10 +590,49 @@ async function maybeRefreshAfterSyncError(data) {
 // ---------------------------------------------------------------------------
 // Messages
 // ---------------------------------------------------------------------------
+// Decryption-failure readout (Phase 2 Step 1): log each failed event
+// once — resolveMessage runs on every MESSAGES / ROOMS read, so without
+// the set the daemon would log the same failure forever. The log
+// carries the failure reason + key identifiers only: never message
+// plaintext or key material (session_id / sender_key identify a
+// Megolm session; they are not the key).
+const loggedDecryptionFailures = new Set();
+function logDecryptionFailureOnce(ev, reason, wire) {
+  const eventId = ev.getId();
+  if (!eventId || loggedDecryptionFailures.has(eventId)) return;
+  loggedDecryptionFailures.add(eventId);
+  if (loggedDecryptionFailures.size > 2000) loggedDecryptionFailures.clear();
+  log({
+    kind: "decryption-failed",
+    eventId,
+    roomId: ev.getRoomId(),
+    sender: ev.getSender(),
+    reason,
+    session_id: wire?.session_id ?? null,
+    sender_key: wire?.sender_key ?? null,
+    ts: ev.getTs(),
+  });
+}
+
 function resolveMessage(ev) {
   const type = ev.getWireType();
   const encrypted = type === "m.room.encrypted";
   const failed = ev.isDecryptionFailure();
+  // Phase 2 Step 1 — name the failure instead of collapsing pending
+  // and permanently-failed into the same body:null / decrypted:false.
+  // The existing wire shape (body / decrypted / encrypted) is
+  // unchanged; these fields are purely additive.
+  const failureReason = encrypted ? (ev.decryptionFailureReason ?? null) : null;
+  const beingDecrypted =
+    encrypted && typeof ev.isBeingDecrypted === "function"
+      ? !!ev.isBeingDecrypted()
+      : false;
+  const wire =
+    encrypted && typeof ev.getWireContent === "function" ? ev.getWireContent() : null;
+  const sessionId = wire?.session_id ?? null;
+  const senderKey = wire?.sender_key ?? null;
+  if (encrypted && failed && failureReason)
+    logDecryptionFailureOnce(ev, failureReason, wire);
   let body = null;
   if (!encrypted) {
     const content = ev.getContent();
@@ -611,6 +650,10 @@ function resolveMessage(ev) {
     type: encrypted ? "m.room.message" : type,
     encrypted,
     decrypted: encrypted ? !failed && body !== null : true,
+    decryptionFailureReason: failureReason,
+    isBeingDecrypted: beingDecrypted,
+    session_id: sessionId,
+    sender_key: senderKey,
     body,
     ts: ev.getTs(),
   };

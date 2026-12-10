@@ -1471,6 +1471,81 @@ async function main() {
       );
       await sleep(2000); // let the re-logged-in sync land
 
+      // -- Phase 2 Step 1: decryption-failure readout -------------------
+      // The re-logged-in alice is a NEW device: the pre-relogin
+      // encrypted "secret hello" was sent under a Megolm session her
+      // old device held, and the SDK disables room key requests and
+      // no key backup is configured, so no path can rescue it for
+      // her now. What Step 1 must prove is that MESSAGES now NAMES
+      // the failure instead of collapsing it into the same
+      // body:null / decrypted:false as a still-pending decryption.
+      const undecryptable = await waitFor(
+        async () => {
+          const m = await alice.c.cmd("MESSAGES !dm-enc:test.local 10");
+          if (!m.ok) return null;
+          const failed = m.messages.filter(
+            (x) =>
+              x.encrypted &&
+              !x.decrypted &&
+              typeof x.decryptionFailureReason === "string" &&
+              x.decryptionFailureReason.length > 0,
+          );
+          return failed.length ? failed : null;
+        },
+        20000,
+        "re-logged-in alice to report a decryption failure reason for the pre-relogin message",
+      );
+      check(
+        "MESSAGES names the decryption failure reason for the pre-relogin encrypted message",
+        Array.isArray(undecryptable) && undecryptable.length > 0,
+        JSON.stringify(undecryptable?.[0]),
+      );
+      const failedMsg = undecryptable[0];
+      check(
+        "failed message reports isBeingDecrypted=false (permanent, not pending)",
+        failedMsg.isBeingDecrypted === false,
+        JSON.stringify(failedMsg),
+      );
+      check(
+        "failed message reports its Megolm session_id + sender_key",
+        typeof failedMsg.session_id === "string" &&
+          failedMsg.session_id.length > 0 &&
+          typeof failedMsg.sender_key === "string" &&
+          failedMsg.sender_key.length > 0,
+        JSON.stringify(failedMsg),
+      );
+      check(
+        "failed message keeps the old wire shape (body null, decrypted false)",
+        failedMsg.body === null && failedMsg.decrypted === false,
+        JSON.stringify(failedMsg),
+      );
+      check(
+        "commsd logs the decryption failure (reason + session identifiers, no plaintext)",
+        alice.logBuf.text.includes('"kind":"decryption-failed"') &&
+          alice.logBuf.text.includes(failedMsg.decryptionFailureReason),
+        `reason=${failedMsg.decryptionFailureReason}`,
+      );
+      // Happy-path control: bob still holds the session, so the same
+      // message decrypts for him — and the new fields ride along
+      // with no failure reason.
+      const bobMsgs = await bob.c.cmd("MESSAGES !dm-enc:test.local 10");
+      const secretForBob = bobMsgs.ok
+        ? bobMsgs.messages.find(
+            (x) => x.body === "secret hello" && x.encrypted && x.decrypted,
+          )
+        : null;
+      check(
+        "a decryptable message reports no failure reason and still exposes session_id/sender_key",
+        !!secretForBob &&
+          secretForBob.decryptionFailureReason === null &&
+          secretForBob.isBeingDecrypted === false &&
+          typeof secretForBob.session_id === "string" &&
+          secretForBob.session_id.length > 0 &&
+          typeof secretForBob.sender_key === "string" &&
+          secretForBob.sender_key.length > 0,
+        JSON.stringify(secretForBob),
+      );
+
       // -- Sevyn ID sign-in via MAS (P3) --------------------------------------
       // A third daemon, pointed at the mock MAS (OIDC provider) and
       // the mock Matrix homeserver. The mock MAS issues the tokens
