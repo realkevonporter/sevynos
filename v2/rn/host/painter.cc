@@ -56,6 +56,15 @@ bool isLiveVideoName(const std::string& name) {
 // face is the system face (no SF-like face is staged — see the
 // tokens; sizing/weights/leading/tracking carry the macOS look until
 // one is). The mono face is DejaVu Sans Mono from the same package.
+//
+// L1 text polish: coverage glyphs (DejaVu + bundled icon faces)
+// render with the autohinter + TARGET_NORMAL — the only candidate
+// the L0 experiments found that makes 13 px stems solid (P1 100%,
+// P2 100%; see ~/workspace/sevynos-text-polish/L0-EXPERIMENTS.md).
+// The flags are a named constant so the glyph-cache key in glyphFor
+// can encode the rasterization mode from the same value.
+constexpr FT_Int32 kCoverageLoadFlags =
+    FT_LOAD_RENDER | FT_LOAD_FORCE_AUTOHINT | FT_LOAD_TARGET_NORMAL;
 const char* kFontRegular = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
 const char* kFontBold = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf";
 const char* kFontMono = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf";
@@ -617,13 +626,18 @@ const Painter::Glyph* Painter::glyphFor(uint32_t cp, float size,
   // carry PUA codepoints, which DejaVu lacks, so the family branch is
   // what renders them.
   const bool fromFamily = famFace != nullptr && !fromEmoji;
-  // Cache key: (bold, mono, fromEmoji) in bits 56-58, the family id
-  // in bits 48-55, px in bits 32-47, cp in bits 0-31. px is ceilf(size)
-  // — a font size — so it never reaches bit 48; the family id never
-  // collides with it.
+  // Cache key: (bold, mono, fromEmoji) in bits 56-58, the raster
+  // mode (load target in bits 59-61, FORCE_AUTOHINT in bit 62) in
+  // bits 59-62, the family id in bits 48-55, px in bits 32-47, cp in
+  // bits 0-31. px is ceilf(size) — a font size — so it never reaches
+  // bit 48; the family id never collides with it. The raster-mode
+  // bits mean a load-flag change cannot serve stale glyphs.
   uint64_t key = ((uint64_t)(isBold ? 1 : 0) << 56) |
       ((uint64_t)(isMono ? 1 : 0) << 57) |
       ((uint64_t)(fromEmoji ? 1 : 0) << 58) |
+      ((uint64_t)((kCoverageLoadFlags >> 16) & 0x7) << 59) |
+      ((uint64_t)((kCoverageLoadFlags & FT_LOAD_FORCE_AUTOHINT) ? 1 : 0)
+       << 62) |
       ((uint64_t)famId << 48) | ((uint64_t)(uint32_t)px << 32) | cp;
   auto it = glyphCache_.find(key);
   if (it != glyphCache_.end())
@@ -658,7 +672,7 @@ Painter::Glyph Painter::loadCoverageGlyph(void* facePtr, uint32_t cp,
     FT_Set_Pixel_Sizes(face, 0, (FT_UInt)px);
     lastSize = px;
   }
-  if (FT_Load_Char(face, cp, FT_LOAD_RENDER) == 0) {
+  if (FT_Load_Char(face, cp, kCoverageLoadFlags) == 0) {
     FT_GlyphSlot s = face->glyph;
     g.advance = (int)(s->advance.x >> 6);
     g.bitmapLeft = s->bitmap_left;
