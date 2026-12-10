@@ -1987,7 +1987,15 @@ for iface in $(ls /sys/class/net/ 2>/dev/null | grep -v '^lo$'); do
       # starting the supplicant so it picks the domain up at boot.
       printf 'country=US\n' >> /data/wifi/wpa_supplicant.conf
     fi
-    /usr/sbin/wpa_supplicant -B -i "$iface" -c /data/wifi/wpa_supplicant.conf -Dnl80211 2>/dev/null && echo "M9 init: wpa_supplicant started on $iface" || echo "M9 init: wpa_supplicant failed on $iface (continuing)"
+    # Debug logging (Jamaica diagnosis): the supplicant's -dd
+    # log is the only thing that distinguishes a config fault
+    # from a BSS selection miss from a driver fault, and the
+    # daemon used to discard its stderr. Truncate per boot
+    # (0600, root-only, next to the conf) and log with -dd -f
+    # -t; no -K, so no keys or passwords ever land in the file.
+    : > /data/wifi/wpa_supplicant.log
+    chmod 0600 /data/wifi/wpa_supplicant.log
+    /usr/sbin/wpa_supplicant -B -i "$iface" -c /data/wifi/wpa_supplicant.conf -Dnl80211 -dd -f /data/wifi/wpa_supplicant.log -t && echo "M9 init: wpa_supplicant started on $iface" || echo "M9 init: wpa_supplicant failed on $iface (continuing)"
     ;;
   esac
 done
