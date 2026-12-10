@@ -10,6 +10,7 @@ function App(): React.ReactElement {
   const [nested, setNested] = React.useState(0);
   const [responderLog, setResponderLog] = React.useState("responder: -");
   const [scrollY, setScrollY] = React.useState(0);
+  const [inScroll, setInScroll] = React.useState(0);
 
   return (
     <View style={{ flex: 1, padding: 16, backgroundColor: "#f9fafb" }}>
@@ -79,6 +80,19 @@ function App(): React.ReactElement {
         scrollEventThrottle={16}
         style={{ marginTop: 16, height: 200, backgroundColor: "#ff0000" }}
       >
+        <Pressable
+          onPress={() => setInScroll(inScroll + 1)}
+          style={{
+            height: 44,
+            backgroundColor: "#7c3aed",
+            justifyContent: "center",
+            alignItems: "center",
+          }}
+        >
+          <Text style={{ fontSize: 15, fontWeight: "bold", color: "#ffffff" }}>
+            InScroll: {inScroll}
+          </Text>
+        </Pressable>
         {Array.from({ length: 20 }, (_, i) => (
           <View
             key={i}
