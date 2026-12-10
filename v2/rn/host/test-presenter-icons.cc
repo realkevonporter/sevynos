@@ -347,8 +347,12 @@ std::vector<GlyphBox> expectedBoxes(Painter& p, const DrawOp& op) {
   else if (op.align == 2)
     lx = op.x + op.w - lw;
   // Single-line ops: baseline = y + fontSize, as in present().
+  // L3: the pen is 26.6 fixed point and the LCD phase comes from
+  // its fractional part (mirrors Painter::drawText); the box width
+  // is the pixel width, not the LCD byte width (3x).
   float baseline = op.y + op.fontSize;
-  float penX = lx;
+  int pen26 = (int)lroundf(lx * 64.0f);
+  const int tracking26 = (int)lroundf(op.letterSpacing * 64.0f);
   size_t i = 0;
   uint32_t cp = 0;
   while (true) {
@@ -356,17 +360,24 @@ std::vector<GlyphBox> expectedBoxes(Painter& p, const DrawOp& op) {
     if (n == 0)
       break;
     i += n;
+    int penInt = pen26 >> 6;
+    int phase = (int)(((pen26 & 63) * 3 + 32) >> 6);
+    if (phase == 3) {
+      phase = 0;
+      penInt += 1;
+    }
     const Painter::GlyphBitmap* g = p.glyphBitmap(
-        cp, op.fontSize, op.fontBold, op.fontMono, op.fontFamily);
+        cp, op.fontSize, op.fontBold, op.fontMono, op.fontFamily, phase);
     if (!g)
       continue;
-    if (g->width > 0 && g->height > 0) {
-      int gx = (int)floorf(penX) + g->bitmapLeft;
+    int gw = g->isLcd ? g->pixelWidth : g->width;
+    if (gw > 0 && g->height > 0) {
+      int gx = penInt + g->bitmapLeft;
       int gy = (int)floorf(baseline) - g->bitmapTop;
       out.push_back(
-          {gx, gy, gx + g->width, gy + g->height, cp});
+          {gx, gy, gx + gw, gy + g->height, cp});
     }
-    penX += (float)g->advance + op.letterSpacing;
+    pen26 += g->advance26 + tracking26;
   }
   return out;
 }
@@ -516,9 +527,17 @@ int main(int argc, char** argv) {
         snprintf(name, sizeof(name),
                  "[%s] filled glyph pixels U+%04X", round, box.cp);
         check(nonBg > 50, name);
+        // L3: the icon is a monochrome coverage glyph (not a color
+        // glyph) — the old pixel proxy (zero pixels with R!=G!=B)
+        // is invalid under LCD, where subpixel coverage makes text
+        // edges colored by design. `colored` is still printed above
+        // for the record. The glyph kind is read from the painter
+        // for this row's family.
+        const Painter::GlyphBitmap* gb = painter.glyphBitmap(
+            box.cp, kSize, false, false, row->fontFamily);
         snprintf(name, sizeof(name),
                  "[%s] monochrome in text color U+%04X", round, box.cp);
-        check(colored == 0, name);
+        check(gb != nullptr && !gb->isColor, name);
       }
     }
     // Emoji: color, not a tinted silhouette.

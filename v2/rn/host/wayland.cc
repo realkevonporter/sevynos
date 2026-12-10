@@ -1731,6 +1731,12 @@ wl_surface* Wayland::createDragIcon(const std::string& label) {
     float penX = static_cast<float>(geom.textX);
     size_t i = 0;
     uint32_t cp = 0;
+    // L3: an LCD glyph's bitmap is 3 bytes per pixel column (one
+    // per subpixel channel), so it cannot blit as grayscale
+    // directly — downsample it to a grayscale scratch (mean of the
+    // three channels) first. The drag label keeps its pre-L3 look
+    // (it was grayscale before); only the text paths get LCD.
+    std::vector<uint8_t> lcdScratch;
     while (true) {
       const size_t n = nextDragLabelCodepoint(text, i, cp);
       if (n == 0)
@@ -1740,7 +1746,7 @@ wl_surface* Wayland::createDragIcon(const std::string& label) {
           painter->glyphBitmap(cp, kDragIconFontSize, false);
       if (!g || g->width <= 0 || g->height <= 0) {
         if (g)
-          penX += static_cast<float>(g->advance);
+          penX += static_cast<float>(g->advance26) / 64.0f;
         continue;
       }
       const int gx = static_cast<int>(std::floor(penX)) + g->bitmapLeft;
@@ -1749,11 +1755,25 @@ wl_surface* Wayland::createDragIcon(const std::string& label) {
       // own colors; monochrome glyphs blit white by coverage — the
       // helper branches, so a color glyph is never read as coverage
       // (a white silhouette) here.
+      const uint8_t* bitmap = g->bitmap;
+      int gw = g->width;
+      if (g->isLcd && !g->isColor) {
+        gw = g->pixelWidth;
+        lcdScratch.resize((size_t)gw * (size_t)g->height);
+        for (int row = 0; row < g->height; ++row) {
+          for (int col = 0; col < gw; ++col) {
+            const uint8_t* px3 =
+                g->bitmap + (size_t)row * g->width + (size_t)col * 3;
+            lcdScratch[(size_t)row * gw + col] =
+                (uint8_t)(((int)px3[0] + (int)px3[1] + (int)px3[2]) / 3);
+          }
+        }
+        bitmap = lcdScratch.data();
+      }
       detail::blitDragLabelGlyph(static_cast<uint32_t*>(pixels),
                                  geom.bufferWidth, geom.bufferHeight,
-                                 g->bitmap, g->width, g->height, g->isColor,
-                                 gx, gy);
-      penX += static_cast<float>(g->advance);
+                                 bitmap, gw, g->height, g->isColor, gx, gy);
+      penX += static_cast<float>(g->advance26) / 64.0f;
     }
   }
   wl_shm_pool* pool = wl_shm_create_pool(shm_, fd, static_cast<int32_t>(size));

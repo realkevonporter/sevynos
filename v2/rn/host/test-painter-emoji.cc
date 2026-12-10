@@ -273,27 +273,34 @@ int main(int argc, char** argv) {
       if (!g)
         continue;
       // Copy fields immediately: the pointer is only valid until the
-      // next glyphFor call.
+      // next glyphFor call. The box width is the pixel width, not
+      // the LCD byte width (L3).
       const int adv = g->advance;
       const int bl = g->bitmapLeft;
       const int bt = g->bitmapTop;
-      const int gw = g->width;
+      const int gw = g->isLcd ? g->pixelWidth : g->width;
       const int gh = g->height;
       const bool hasGlyph = gw > 0 && gh > 0;
       if (expectNoEmoji) {
         // Without the emoji face, an emoji DejaVu also covers (U+1F600)
         // still renders as DejaVu's monochrome outline — the old
-        // behavior — while the rest are blank. Either way there must
-        // be zero colored pixels.
+        // behavior — while the rest are blank. Either way the glyph
+        // must not be a color glyph. L3: the rendered-pixel proxy
+        // (zero pixels with R!=G!=B) is invalid under LCD —
+        // subpixel coverage makes text edges colored by design —
+        // so the assertion is on the glyph's own kind (isColor,
+        // in the main header since the emoji PR merged).
         if (hasGlyph) {
+          check(!g->isColor,
+                (std::string("no-emoji: not color ") + e.name).c_str());
           p.beginFrame(kWhite);
           p.paint({textOp(e.utf8, 10, 8, kSize, kBlack)});
           const float baseline = 8 + kSize;
           const int gx = 10 + bl;
           const int gy = (int)floorf(baseline) - bt;
-          check(countColored(p.pixels(), p.stride(), gx, gy, gx + gw,
-                             gy + gh, W, H) == 0,
-                (std::string("no-emoji: 0 colored ") + e.name).c_str());
+          check(countNonWhite(p.pixels(), p.stride(), gx, gy, gx + gw,
+                              gy + gh, W, H) > 0,
+                (std::string("no-emoji: renders ") + e.name).c_str());
         } else {
           check(true, (std::string("no-emoji: blank ") + e.name).c_str());
         }
@@ -368,21 +375,28 @@ int main(int argc, char** argv) {
     const Painter::GlyphBitmap* heart = p.glyphBitmap(0x2764, kSize, false);
     check(heart != nullptr, "glyphBitmap U+2764");
     // U+2764 defaults to text presentation (v1): it must render as a
-    // monochrome DejaVu heart, not color — proven by zero colored
-    // pixels in its box.
+    // monochrome DejaVu heart, not color — proven by the glyph NOT
+    // coming from the color emoji face (isColor false). L3: the
+    // rendered-pixel proxy (zero pixels with R!=G!=B) is invalid
+    // under LCD — subpixel coverage makes text edges colored by
+    // design — so the assertion is on the glyph's own kind, not
+    // the pixels.
     if (heart && !expectNoEmoji) {
+      check(!heart->isColor,
+            "U+2764 is DejaVu text in v1 (not a color glyph)");
       // Copy geometry first: the pointer dies at the next glyphFor.
+      // The box width is the pixel width, not the LCD byte width.
       const int hbl = heart->bitmapLeft;
       const int hbt = heart->bitmapTop;
-      const int hw = heart->width;
+      const int hw = heart->isLcd ? heart->pixelWidth : heart->width;
       const int hh = heart->height;
       p.beginFrame(kWhite);
       p.paint({textOp("\xE2\x9D\xA4", 10, 8, kSize, kBlack)});
       const int hx = 10 + hbl;
       const int hy = (int)floorf(8 + kSize) - hbt;
-      check(countColored(p.pixels(), p.stride(), hx, hy, hx + hw, hy + hh,
-                         W, H) == 0,
-            "U+2764 is DejaVu text in v1 (0 colored pixels)");
+      check(countNonWhite(p.pixels(), p.stride(), hx, hy, hx + hw,
+                          hy + hh, W, H) > 0,
+            "U+2764 renders non-blank");
     }
     const float wHeart = p.measureTextWidth("\xE2\x9D\xA4", kSize, false);
     const float wHeartVs =
@@ -395,21 +409,26 @@ int main(int argc, char** argv) {
                                          48, W, H);
       check(nonWhite > 50, "heart + VS16 renders non-blank");
     }
-    // U+00A9 stays DejaVu text: monochrome, zero colored pixels.
+    // U+00A9 stays DejaVu text: monochrome, not a color glyph.
+    // L3: the rendered-pixel proxy (zero pixels with R!=G!=B) is
+    // invalid under LCD — subpixel coverage makes text edges
+    // colored by design — so the assertion is on the glyph's own
+    // kind (isColor false), plus that it renders non-blank.
     const Painter::GlyphBitmap* copy = p.glyphBitmap(0x00A9, kSize, false);
     check(copy != nullptr, "glyphBitmap U+00A9");
     if (copy && !expectNoEmoji) {
+      check(!copy->isColor, "U+00A9 is DejaVu text (not a color glyph)");
       const int cbl = copy->bitmapLeft;
       const int cbt = copy->bitmapTop;
-      const int cw = copy->width;
+      const int cw = copy->isLcd ? copy->pixelWidth : copy->width;
       const int ch = copy->height;
       p.beginFrame(kWhite);
       p.paint({textOp("\xC2\xA9", 10, 8, kSize, kBlack)});
       const int cx = 10 + cbl;
       const int cy = (int)floorf(8 + kSize) - cbt;
-      check(countColored(p.pixels(), p.stride(), cx, cy, cx + cw, cy + ch,
-                         W, H) == 0,
-            "U+00A9 is DejaVu text (0 colored pixels)");
+      check(countNonWhite(p.pixels(), p.stride(), cx, cy, cx + cw,
+                          cy + ch, W, H) > 0,
+            "U+00A9 renders non-blank");
     }
   }
 
