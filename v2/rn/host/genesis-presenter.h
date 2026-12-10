@@ -82,6 +82,14 @@ class GenesisPresenter {
 
  private:
   bool initGl();
+  // L2 gamma target: compile the blit program + allocate the linear
+  // offscreen FBO (init), rebuild the FBO texture at a new size
+  // (resize), tear the target down (shutdown). allocGammaTarget
+  // returns false when the target cannot be built (extension/format
+  // missing, incomplete FBO) and clears gammaFboOk_ itself.
+  bool initGammaTarget();
+  bool allocGammaTarget();
+  void destroyGammaTarget();
   // Log the fps sample for the current window and start a fresh one.
   void logFpsSample(long long now);
   // Upload one glyph bitmap into its atlas; returns its UV rect, or
@@ -134,6 +142,20 @@ class GenesisPresenter {
   int rectPos_ = -1;
   int texProj_ = -1, texTint_ = -1, texMode_ = -1;
   int texPos_ = -1, texUv_ = -1;
+  int rectLinear_ = -1, texLinear_ = -1;
+  // L2 gamma: linear-light offscreen target + encode blit. Text (and
+  // rects/images) blend in linear light in the FBO, then one blit
+  // encodes the frame back to sRGB for the window surface — the only
+  // way to blend gamma-correctly in ES 2.0, where the fragment
+  // shader cannot read the destination pixel and no sRGB framebuffer
+  // exists. When the target cannot be built, gammaFboOk_ stays false
+  // and present() uses the legacy direct path (u_linear = 0).
+  uint32_t progBlit_ = 0;
+  int blitProj_ = -1, blitTex_ = -1;
+  int blitPos_ = -1, blitUv_ = -1;
+  uint32_t gammaFbo_ = 0, gammaTex_ = 0;
+  bool gammaFboOk_ = false;
+  bool gammaFboHalfFloat_ = false;
 
   // Glyph atlases. One texture cannot hold both formats, so the
   // two pack independently and the entry records which atlas holds
