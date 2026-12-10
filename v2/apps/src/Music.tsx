@@ -137,7 +137,7 @@ const STATUS_POLL_MS = 1000;
 const VOLUME_STEP = 10;
 const SEEK_STEP = 10;
 
-const AUDIO_EXTENSIONS = new Set([".wav", ".mp3", ".flac", ".ogg"]);
+const AUDIO_EXTENSIONS = new Set([".wav", ".mp3", ".flac", ".ogg", ".m4a", ".aac"]);
 
 // Mockup geometry, on the manifest's 4pt scale. The sidebar is
 // 200px (the mockup's ~21% of the window); the grid is 3 across

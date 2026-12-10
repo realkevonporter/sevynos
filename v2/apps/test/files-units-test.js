@@ -344,6 +344,8 @@ check("file-icons: getFileIcon keeps the extension mapping", () => {
   assert.equal(icons.getFileIcon("Photos", "directory"), "folder");
   assert.equal(icons.getFileIcon("photo.png", "file"), "image");
   assert.equal(icons.getFileIcon("song.mp3", "file"), "music-note");
+  assert.equal(icons.getFileIcon("voice.m4a", "file"), "music-note");
+  assert.equal(icons.getFileIcon("voice.aac", "file"), "music-note");
   assert.equal(icons.getFileIcon("clip.mp4", "file"), "film");
   assert.equal(icons.getFileIcon("app.ts", "file"), "gear");
   assert.equal(icons.getFileIcon("notes.txt", "file"), "file-text");
@@ -360,6 +362,7 @@ check("file-icons: fileTileForEntry varies the tile color by type", () => {
   assert.equal(icons.fileTileForEntry("photo.png", "file").kind, "image");
   assert.equal(icons.fileTileForEntry("clip.mp4", "file").kind, "video");
   assert.equal(icons.fileTileForEntry("song.mp3", "file").kind, "audio");
+  assert.equal(icons.fileTileForEntry("voice.m4a", "file").kind, "audio");
   assert.equal(icons.fileTileForEntry("app.ts", "file").kind, "code");
   assert.equal(icons.fileTileForEntry("notes.txt", "file").kind, "document");
   assert.equal(icons.fileTileForEntry("backup.zip", "file").kind, "archive");
@@ -776,11 +779,14 @@ check("associations: txt/md/log/csv/json open in Notes (the notepad)", () => {
   assert.equal(fileAssociations.appForPath("/data/cfg.json"), "notes");
 });
 
-check("associations: mp3/wav/flac/ogg open in Music", () => {
+check("associations: mp3/wav/flac/ogg/m4a/aac open in Music", () => {
   assert.equal(fileAssociations.appForPath("/data/song.mp3"), "music");
   assert.equal(fileAssociations.appForPath("/data/song.WAV"), "music");
   assert.equal(fileAssociations.appForPath("/data/song.flac"), "music");
   assert.equal(fileAssociations.appForPath("/data/song.ogg"), "music");
+  assert.equal(fileAssociations.appForPath("/data/song.m4a"), "music");
+  assert.equal(fileAssociations.appForPath("/data/song.M4A"), "music");
+  assert.equal(fileAssociations.appForPath("/data/song.aac"), "music");
 });
 
 check(
@@ -806,9 +812,8 @@ check("associations: extension lookup is case-insensitive and dot-prefixed", () 
 });
 
 check(
-  "associations: unmapped types (m4a, zip, exe) and extensionless files return null",
+  "associations: unmapped types (zip, exe) and extensionless files return null",
   () => {
-    assert.equal(fileAssociations.appForPath("/data/song.m4a"), null);
     assert.equal(fileAssociations.appForPath("/data/archive.zip"), null);
     assert.equal(fileAssociations.appForPath("/data/setup.exe"), null);
     assert.equal(fileAssociations.appForPath("/data/Makefile"), null);
