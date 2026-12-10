@@ -110,6 +110,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "json.h"
+
 #define DEFAULT_APPS_DIR "/var/lib/sevyn/apps"
 #define DEFAULT_PRISTINE_DIR "/usr/share/sevyn/pristine"
 #define DEFAULT_RUN_DIR "/run/sevyn/apps"
@@ -611,6 +613,62 @@ static void list_line_native(const char *line, char *out, size_t outcap)
 
 /* --- app lifecycle --- */
 
+/* Optional per-app launch window from the bundle manifest ("window":
+ * {"width": <n>, "height": <n>}). Returns 1 and fills *w and *h when the
+ * manifest carries a usable window; 0 otherwise, leaving the 800x500
+ * default in place. The manifest on disk is the one the loader
+ * validated at install, but the range check here stands on its own so
+ * a hand-edited manifest can never launch a 0px or absurd window.
+ * Missing file, bad JSON, missing/non-object window, or an
+ * out-of-range dimension all fall back silently to the default. */
+static int manifest_window(const char *id, int *w, int *h)
+{
+    char *dir = path_join(g_apps_dir, id);
+    if (!dir)
+        return 0;
+    size_t n = strlen(dir) + 16;
+    char *path = (char *)malloc(n + 1);
+    if (!path) {
+        free(dir);
+        return 0;
+    }
+    snprintf(path, n + 1, "%s/manifest.json", dir);
+    free(dir);
+    FILE *f = fopen(path, "r");
+    free(path);
+    if (!f)
+        return 0;
+    /* Manifests are a few KB; cap the read so a bloated file cannot
+     * grow the daemon's heap. A truncated read fails the parse below
+     * and falls back to the default. */
+    char text[65536];
+    size_t len = fread(text, 1, sizeof(text) - 1, f);
+    fclose(f);
+    text[len] = '\0';
+    char err[128];
+    jval_t *root = json_parse(text, err, sizeof(err));
+    if (!root)
+        return 0;
+    int ok = 0;
+    const jval_t *win = json_obj_get(root, "window");
+    if (win && win->type == J_OBJ) {
+        const jval_t *jw = json_obj_get(win, "width");
+        const jval_t *jh = json_obj_get(win, "height");
+        if (jw && jw->type == J_NUM && jh && jh->type == J_NUM) {
+            int width = (int)jw->number;
+            int height = (int)jh->number;
+            if (width >= 100 && width <= 4096 && height >= 100 &&
+                height <= 4096) {
+                *w = width;
+                *h = height;
+                ok = 1;
+            }
+        }
+    }
+    json_free(root);
+    return ok;
+}
+
 /* Launch an app. On success returns 0 and the pid is recorded; on
  * failure returns -1 with err set. A single-instance app refuses a
  * second launch; a multi-instance app may launch again. With a
@@ -685,6 +743,15 @@ static int launch_app(const char *id, const char *path, int *opened,
             return -1;
         }
     }
+    /* Per-app launch window (manifest "window", else 800x500):
+     * Tokrah declares 480x800 (portrait); every other app keeps the
+     * default. Read here, before fork, so the child only formats. */
+    int winw = 800, winh = 500;
+    char winw_buf[16], winh_buf[16];
+    if (!use_native)
+        manifest_window(id, &winw, &winh);
+    snprintf(winw_buf, sizeof(winw_buf), "%d", winw);
+    snprintf(winh_buf, sizeof(winh_buf), "%d", winh);
     /* Block the daemon's shutdown signals around fork: the child
      * inherits the parent's SIGTERM/SIGINT handler (on_signal, which
      * only sets g_stop) until it resets them below, so a CLOSE
@@ -740,9 +807,9 @@ static int launch_app(const char *id, const char *path, int *opened,
             argv[ai++] = "--bundle";
             argv[ai++] = hbc;
             argv[ai++] = "--width";
-            argv[ai++] = "800";
+            argv[ai++] = winw_buf;
             argv[ai++] = "--height";
-            argv[ai++] = "500";
+            argv[ai++] = winh_buf;
             argv[ai++] = "--app";
             argv[ai++] = id;
             argv[ai++] = "--name";

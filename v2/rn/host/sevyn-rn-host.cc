@@ -1062,6 +1062,11 @@ class RnHost {
   // M9 surface resize: update the host size, Sevyn.width/height,
   // and the JS size handler (the renderer re-lays out + presents).
   void dispatchSize(int width, int height);
+  // Dimensions update path (resize fix): emit the vendored Dimensions
+  // module's 'didUpdateDimensions' device event so useWindowDimensions
+  // subscribers re-render at the new size. A no-op when the emitter
+  // global is absent (bundle not evaluated yet).
+  void emitDimensionsUpdate(jsi::Runtime& rt, int width, int height);
   // Window-state change: update windowState_, the Sevyn.windowState
   // property, and the JS onWindowState handler (the renderer's
   // window-state store re-renders the title bar). emitWindowStateEvent
@@ -1158,6 +1163,8 @@ class RnHost {
   //   <ms> tap <x> <y> [shift|ctrl|meta|alt ...]  (down + up 120 ms apart)
   //   <ms> key <evdev-code> <down|up> <shift 0|1>
   //   <ms> type <text>   (expands to key down/up pairs, 30 ms/char)
+  //   <ms> size <width> <height>  (resize the window — drives dispatchSize,
+  //     the headless stand-in for a Wayland configure)
   // The trailing modifier tokens on pointer/tap lines (gap unit 13)
   // are optional and backward compatible: a bare `tap x y` is a
   // plain click, `tap x y ctrl` a Ctrl-click, `tap x y shift` a
@@ -1166,6 +1173,7 @@ class RnHost {
     long long atMs = 0;
     bool isPointer = true;
     bool isScroll = false;
+    bool isSize = false;  // size event (resize)
     std::string type;  // down/up/move (pointer) — key uses pressed
     double x = 0, y = 0;
     double dx = 0, dy = 0;  // scroll delta (scroll events)
@@ -3495,8 +3503,20 @@ bool RnHost::dispatchDragDrop(const Wayland::DragEvent& ev) {
 void RnHost::dispatchSize(int width, int height) {
   if (!runtime_)
     return;
+  // A resize that changes nothing must not re-emit Dimensions (the
+  // vendored module fires 'change' on every set after init, even for
+  // identical values); the Fabric re-layout is idempotent on its own
+  // (constraintLayout early-returns on identical constraints).
+  bool changed = (width != width_ || height != height_);
   width_ = width;
   height_ = height;
+  // Fabric resize path: re-constrain the root surface so Yoga re-lays
+  // out at the new size. The pre-fix host never touched fabric_ here,
+  // so the app stayed frozen at its launch size. This rides the
+  // existing once-per-tick coalescing — never inline in the configure
+  // handler, which would reintroduce the drag lag Option A fixed.
+  if (fabric_)
+    fabric_->resizeSurface(width, height);
   jsi::Runtime& rt = *runtime_;
   try {
     if (!sevynValue_.isUndefined()) {
@@ -3504,6 +3524,8 @@ void RnHost::dispatchSize(int width, int height) {
       sevyn.setProperty(rt, "width", (double)width);
       sevyn.setProperty(rt, "height", (double)height);
     }
+    if (changed)
+      emitDimensionsUpdate(rt, width, height);
     if (hasSizeHandler_) {
       jsi::Object ev(rt);
       ev.setProperty(rt, "width", (double)width);
@@ -3513,6 +3535,47 @@ void RnHost::dispatchSize(int width, int height) {
     }
   } catch (const jsi::JSError& e) {
     logLine("JS size handler failed: %s", e.getMessage().c_str());
+  }
+}
+
+void RnHost::emitDimensionsUpdate(jsi::Runtime& rt, int width, int height) {
+  // `useWindowDimensions` subscribers re-render only when the vendored
+  // Dimensions module emits 'change', which it does when native code
+  // sends the 'didUpdateDimensions' device event (Dimensions.set's own
+  // doc comment says so). The host never sent one, so every Dimensions
+  // value was frozen at the stub's hardcoded 800x500 — wrong at a
+  // portrait launch and stale after any resize. RCTDeviceEventEmitter
+  // is exposed as global.__rctDeviceEventEmitter by the vendored
+  // module; when it is absent (bundle not evaluated yet) there is
+  // nothing to update. The emit is synchronous; the setState it
+  // schedules commits through the normal async-commit path.
+  try {
+    jsi::Value emitter = rt.global().getProperty(rt, "__rctDeviceEventEmitter");
+    if (emitter.isUndefined() || emitter.isNull())
+      return;
+    jsi::Object emitterObj = emitter.asObject(rt);
+    // emit() reads this.#registry, so `this` must be the emitter —
+    // callWithThis, not a bare call.
+    jsi::Function emitFn = emitterObj.getPropertyAsFunction(rt, "emit");
+    jsi::Object window(rt);
+    window.setProperty(rt, "width", (double)width);
+    window.setProperty(rt, "height", (double)height);
+    window.setProperty(rt, "scale", 1.0);
+    window.setProperty(rt, "fontScale", 1.0);
+    jsi::Object screen(rt);
+    screen.setProperty(rt, "width", (double)width);
+    screen.setProperty(rt, "height", (double)height);
+    screen.setProperty(rt, "scale", 1.0);
+    screen.setProperty(rt, "fontScale", 1.0);
+    jsi::Object dims(rt);
+    dims.setProperty(rt, "window", window);
+    dims.setProperty(rt, "screen", screen);
+    emitFn.callWithThis(
+        rt, emitterObj,
+        jsi::String::createFromUtf8(rt, "didUpdateDimensions"), dims);
+    rt.drainMicrotasks();
+  } catch (const jsi::JSError& e) {
+    logLine("JS didUpdateDimensions emit failed: %s", e.getMessage().c_str());
   }
 }
 
@@ -4274,6 +4337,15 @@ void RnHost::loadHeadlessInput() {
       hev.isPointer = false;
       hev.isScroll = true;
       headlessEvents_.push_back(hev);
+    } else if (kind == "size") {
+      // Resize the window: drives RnHost::dispatchSize with the new
+      // size, the headless stand-in for a Wayland configure (there is
+      // no compositor in headless mode). Width/height are logical px.
+      if (!(es >> hev.x >> hev.y))
+        continue;
+      hev.isPointer = false;
+      hev.isSize = true;
+      headlessEvents_.push_back(hev);
     } else if (kind == "key") {
       std::string action;
       int shift = 0;
@@ -4330,7 +4402,9 @@ void RnHost::fireDueHeadlessInput() {
   while (headlessEventIdx_ < headlessEvents_.size() &&
          headlessEvents_[headlessEventIdx_].atMs <= elapsed) {
     const HeadlessEvent& ev = headlessEvents_[headlessEventIdx_++];
-    if (ev.isScroll) {
+    if (ev.isSize) {
+      dispatchSize((int)ev.x, (int)ev.y);
+    } else if (ev.isScroll) {
       dispatchScroll(ev.x, ev.y, ev.dx, ev.dy);
     } else if (ev.isPointer) {
       // A tap is a down + an up; the file carries both lines. The

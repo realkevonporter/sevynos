@@ -173,7 +173,7 @@ def main():
     appd_bin = tmp / "sevyn-appd"
     sign_bin = tmp / "ed25519-sign"
     for src, out in (([LOADER_C, JSON_C, HERE / "verify.c"], loader_bin),
-                     ([APPD_C], appd_bin),
+                     ([APPD_C, JSON_C], appd_bin),
                      ([SIGN_C], sign_bin)):
         build = subprocess.run(
             ["gcc", "-O2", "-Wall", "-Wextra", "-o", str(out),
@@ -215,7 +215,7 @@ def main():
     def make_bundle(out_path, *, app_id, name, version="1.0.0",
                     system=False, protected=False, permissions=None,
                     sign=False, single_instance=True, native=False,
-                    binary=None):
+                    binary=None, window=None):
         import hashlib
         entry = b"FAKE-HBC-" + app_id.encode()
         manifest = {
@@ -230,6 +230,8 @@ def main():
         if native:
             manifest["native"] = True
             manifest["binary"] = binary
+        if window is not None:
+            manifest["window"] = window
         if sign:
             signed = (f"sevyn-bundle-v1\n{app_id}\n{version}\n"
                       f"{manifest['bundleHash']}\n").encode()
@@ -609,6 +611,51 @@ def main():
               c.readline() == "OK closed browser")
         _stopped, _seen = wait_stopped(sub, "browser", 0)
         check("browser stopped after fallback close",
+              _stopped != "", f"saw {_seen}")
+        # 12. Per-app launch window (resize fix): a manifest "window"
+        # field sizes the host launch; without it the 800x500 default
+        # stands. The fake host logs its argv, so the size is read off
+        # the log line for that launch.
+        portrait_bundle = tmp / "portrait.sevyn"
+        make_bundle(portrait_bundle, app_id="portrait", name="Portrait",
+                    window={"width": 480, "height": 800})
+        c.send(f"INSTALL {portrait_bundle}")
+        check("socket INSTALL portrait ok",
+              c.readline() == f"OK installed {portrait_bundle}")
+        c.send("LAUNCH portrait")
+        check("LAUNCH portrait ok",
+              c.readline() == "OK launched portrait")
+        check("manifest window sizes the host launch",
+              wait_for(
+                  "portrait host args",
+                  lambda: fake_host_log.exists() and
+                  "--app portrait" in fake_host_log.read_text() and
+                  "--width 480 --height 800" in fake_host_log.read_text()))
+        c.send("CLOSE portrait")
+        check("CLOSE portrait ok", c.readline() == "OK closed portrait")
+        _stopped, _seen = wait_stopped(sub, "portrait", 0)
+        check("portrait stopped after close",
+              _stopped != "", f"saw {_seen}")
+        # No window field: the default 800x500. Only the lines logged
+        # after this launch count — earlier launches already used it.
+        host_log_before = (fake_host_log.read_text()
+                           if fake_host_log.exists() else "")
+        c.send("LAUNCH files")
+        check("LAUNCH files ok (default window)",
+              c.readline() == "OK launched files")
+        check("no window field keeps the 800x500 default",
+              wait_for(
+                  "files host args",
+                  lambda: fake_host_log.exists() and
+                  "--width 800 --height 500" in
+                  fake_host_log.read_text()[len(host_log_before):] and
+                  "--app files" in
+                  fake_host_log.read_text()[len(host_log_before):]))
+        c.send("CLOSE files")
+        check("CLOSE files ok (default window)",
+              c.readline() == "OK closed files")
+        _stopped, _seen = wait_stopped(sub, "files", 0)
+        check("files stopped after close (default window)",
               _stopped != "", f"saw {_seen}")
         c.close()
         sub.close()
