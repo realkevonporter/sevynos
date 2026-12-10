@@ -123,6 +123,19 @@
 #define MAX_CLIENTS 16
 #define LINE_CAP 2048
 
+/* Written by init when the apps dir could not be bound to the
+ * persistent data disk (see sevyn-loader.c): installs there are lost
+ * on the next reboot. The seed bypasses the loader's refusal with
+ * SEVYN_ALLOW_VOLATILE_INSTALL; user installs stay refused. The
+ * marker path is overridable for the host-side unit tests. */
+#define VOLATILE_MARKER_DEFAULT "/run/sevyn-apps-volatile"
+
+static const char *volatile_marker(void)
+{
+    const char *m = getenv("SEVYN_VOLATILE_MARKER");
+    return (m && *m) ? m : VOLATILE_MARKER_DEFAULT;
+}
+
 static const char *g_apps_dir;
 static const char *g_pristine_dir;
 static const char *g_run_dir;
@@ -1287,6 +1300,11 @@ static void seed_from_pristine(void)
     }
     closedir(d);
     qsort(names, n, sizeof(char *), cmp_str);
+    /* The seed runs the loader's install, which refuses while the
+     * apps dir is volatile - but seeding pristine stock apps into a
+     * volatile dir is harmless (they re-seed every boot anyway), so
+     * allow it for the seed only. User installs stay refused. */
+    setenv("SEVYN_ALLOW_VOLATILE_INSTALL", "1", 1);
     for (size_t i = 0; i < n; i++) {
         char *bundle = path_join(g_pristine_dir, names[i]);
         char *argv[] = { (char *)g_loader, "install", bundle, NULL };
@@ -1298,6 +1316,7 @@ static void seed_from_pristine(void)
         free(bundle);
         free(names[i]);
     }
+    unsetenv("SEVYN_ALLOW_VOLATILE_INSTALL");
     log_line("APPD seed complete (%zu bundles)", n);
 }
 
@@ -1338,6 +1357,10 @@ int main(int argc, char **argv)
         log_line("APPD cannot create dirs: %s", strerror(errno));
         return 1;
     }
+
+    if (file_exists(volatile_marker()))
+        log_line("APPD WARNING: apps dir is volatile (data disk not "
+                 "mounted) - installed apps will NOT survive a reboot");
 
     seed_from_pristine();
 
