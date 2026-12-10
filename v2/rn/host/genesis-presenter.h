@@ -94,10 +94,17 @@ class GenesisPresenter {
   // shader path and monochrome glyphs through mode 0 (tinted
   // coverage) — uploading BGRA bytes as GL_ALPHA coverage would
   // render the emoji as a tinted silhouette.
+  // `family` names the registered face the glyph comes from (an
+  // icon font such as "ionicons"); "" is the system faces. It is
+  // part of the cache identity: the same codepoint in different
+  // families is a different glyph, and dropping it here is what
+  // blanked the Tokrah tab-bar icons — a PUA codepoint with no
+  // family resolves to the painter's empty glyph, never tofu.
   bool atlasGlyph(uint32_t cp, float size, bool bold, bool mono,
-                  Painter& textSource, float& u0, float& v0, float& u1,
-                  float& v1, int& w, int& h, int& bitmapLeft, int& bitmapTop,
-                  int& advance, bool& color);
+                  const std::string& family, Painter& textSource,
+                  float& u0, float& v0, float& u1, float& v1, int& w,
+                  int& h, int& bitmapLeft, int& bitmapTop, int& advance,
+                  bool& color);
   void clearAtlas();
   // GL texture for an image path (uploads on first use).
   uint32_t imageTexture(const std::string& path, Painter& textSource,
@@ -142,9 +149,17 @@ class GenesisPresenter {
     float u0, v0, u1, v1;
     int w, h, bitmapLeft, bitmapTop, advance;
     bool color = false;
+    // The registered family the glyph was rasterized from ("" =
+    // the system faces). Part of the cache identity alongside the
+    // key below: the same codepoint in "ionicons" and in "material"
+    // is two different glyphs and must never share an entry.
+    std::string family;
   };
   // Key: (bold << 56) | (mono << 57) | (ceil(size) << 32) | codepoint
   // — same key shape as Painter::glyphFor, so the two caches agree.
+  // The family is NOT folded into the key: it is matched on the
+  // entry (AtlasEntry::family) so no hash collision can alias two
+  // families' glyphs.
   std::vector<std::pair<uint64_t, AtlasEntry>> atlas_;
   // Image textures, keyed by absolute path.
   struct ImageTex {
