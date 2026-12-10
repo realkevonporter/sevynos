@@ -8,8 +8,7 @@
 // The mapping follows what each app can actually do today:
 //   - text goes to Notes, the v2 notepad (it edits plain text);
 //   - audio goes to Music, for the formats audiod decodes
-//     (.mp3/.wav/.flac/.ogg — .m4a is NOT decoded, so it is
-//     unmapped on purpose; see the gap note in the PR body);
+//     (.mp3/.wav/.flac/.ogg/.m4a/.aac — AAC via libavcodec, M4);
 //   - .png/.jpg/.jpeg/.webp go to Photos: the shared image-decode.h
 //     (B1d #392 + M2) decodes PNG (libpng), JPEG (vendored
 //     stb_image) and WebP (vendored webpdec.h) in the host Image.
@@ -35,6 +34,8 @@ export const ASSOCIATIONS: Readonly<Record<string, string>> = {
   wav: "music",
   flac: "music",
   ogg: "music",
+  m4a: "music",
+  aac: "music",
   // Images: PNG/JPEG/WebP -> Photos (the host Image decodes all three,
   // B1d #392 + M2); GIF -> Browser (Chromium renders it; the host has no
   // decoder for it yet).

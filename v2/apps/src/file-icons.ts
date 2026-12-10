@@ -64,7 +64,7 @@ export function getFileIcon(name: string, kind: "file" | "directory"): FileIconN
   if (kind === "directory") return "folder";
   const ext = name.split(".").pop()?.toLowerCase() ?? "";
   if (["png", "jpg", "jpeg", "svg", "bmp", "webp"].includes(ext)) return "image";
-  if (["mp3", "wav", "flac", "ogg"].includes(ext)) return "music-note";
+  if (["mp3", "wav", "flac", "ogg", "m4a", "aac"].includes(ext)) return "music-note";
   if (["mp4", "mkv", "webm", "mov"].includes(ext)) return "film";
   if (["ts", "tsx", "js", "json", "py", "rs", "cpp", "c", "sh"].includes(ext))
     return "gear";
@@ -76,7 +76,7 @@ function tileKindFor(name: string, kind: "file" | "directory"): FileTileKind {
   if (kind === "directory") return "folder";
   const ext = name.split(".").pop()?.toLowerCase() ?? "";
   if (["png", "jpg", "jpeg", "svg", "bmp", "webp", "gif"].includes(ext)) return "image";
-  if (["mp3", "wav", "flac", "ogg"].includes(ext)) return "audio";
+  if (["mp3", "wav", "flac", "ogg", "m4a", "aac"].includes(ext)) return "audio";
   if (["mp4", "mkv", "webm", "mov"].includes(ext)) return "video";
   if (["ts", "tsx", "js", "jsx", "json", "py", "rs", "cpp", "c", "h", "sh"].includes(ext))
     return "code";

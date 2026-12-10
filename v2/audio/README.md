@@ -13,7 +13,7 @@ Terminal.
 | --------------- | ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Output          | ALSA-direct (`libasound`)                        | The image stages the HDA kernel modules but **no audio userspace** — no PipeWire, no PulseAudio. A sound server would be a whole new subsystem (daemon + config + policy) for a single-user OS whose only writer is audiod. ALSA-direct owns the device exclusively, is the leanest path to sound, and the volume surface is in-process PCM scaling plus the hardware Master via the same libasound handle (no `amixer` dependency, no process restart on volume change). |
 | Daemon language | C                                                | It owns a real-time-ish write loop, ALSA hw params, and decoder state. A Node daemon would still need a native helper for ALSA (Hermes/Node have no ALSA binding) and would add a ~30 MB runtime to a 236 KB job. C also matches the other system daemons (`statusd`, `appd`, `sevyn-aid` are all C; only `commsd` is Node, because the Matrix SDK needs it).                                                                                                             |
-| Decode          | Vendored single-header decoders + own WAV parser | The runner has **no `-dev` headers** for mpg123/FLAC/Vorbis/Opus, and staging their runtime closures would couple the image to whatever the sysroot happens to ship. Vendored decoders are deterministic, ~100 KB total, and need nothing from the sysroot beyond `libasound.so.2`. See `third_party/README.md` for provenance.                                                                                                                                           |
+| Decode          | Vendored single-header decoders + WAV + AAC (M4) | The runner has **no `-dev` headers** for mpg123/FLAC/Vorbis/Opus, and staging their runtime closures would couple the image to whatever the sysroot happens to ship. Vendored decoders are deterministic, ~100 KB total, and need nothing from the sysroot beyond `libasound.so.2`. See `third_party/README.md` for provenance. AAC is the exception (M4): libavcodec from the image's ffmpeg prefix (videod's, staged) — no new sysroot dependency, no new library.      |
 | Position        | Frames written − `snd_pcm_delay()`               | Real, not wall-clock. Pause freezes it, seek moves it, end-of-track reports `playing:false` at exactly `duration`. The old Music rebuild faked position from a clock; that failure mode is gone by construction.                                                                                                                                                                                                                                                          |
 | Pacing          | Real-time wait per chunk                         | The ALSA null device (CI) accepts writes instantly, so without pacing a track would "play" in milliseconds. The playback thread waits until the written frames' play time has elapsed; on real hardware the ALSA write blocks anyway and the wait is ~0.                                                                                                                                                                                                                  |
 
@@ -25,13 +25,19 @@ Terminal.
 | MP3                                  | minimp3 (`minimp3_ex.h`)           | exact when a Xing/LAME header exists, else scanned |
 | FLAC                                 | dr_flac                            | exact, from STREAMINFO                             |
 | Ogg Vorbis                           | stb_vorbis                         | exact, from stream length                          |
+| M4A (AAC in MP4)                     | libavcodec (ffmpeg 8.1.2, M4)      | exact, from stream duration                        |
+| AAC (raw ADTS)                       | libavcodec (ffmpeg 8.1.2, M4)      | estimated from bitrate (ADTS carries no duration)  |
 
-Anything else — m4a/AAC, Opus, WMA — is refused with a clean
+Anything else — Opus, WMA — is refused with a clean
 `unsupported-format`. That is deliberate, not a TODO left vague:
-decoding AAC needs libavcodec (~19 MB + deps against the 2 GiB
-image cap) and deserves its own size justification; Opus needs
-libopusfile headers the runner lacks. Both are follow-ups, listed
-below.
+Opus needs libopusfile headers the runner lacks. AAC used to be
+on that list too; M4 took it off it — the ffmpeg 8.1.2 libs
+(libavformat/libavcodec/libswresample/libavutil) already ship in
+the image for videod, so AAC adds no new staged library (see the
+image build's ffmpeg block; the audiod build links the same
+private prefix). Builds without ffmpeg (the M9 image) compile
+the AAC branch out via `SEVYN_HAVE_FFMPEG` and keep refusing
+.m4a/.aac exactly as before.
 
 A truncated file is refused, not half-played: the WAV parser
 rejects a data chunk that promises more bytes than are on disk
@@ -144,8 +150,8 @@ happens.
 
 ## Deliberately left out (follow-ups)
 
-- m4a/AAC + Opus decode (needs libavcodec / libopusfile + a size
-  justification against the 2 GiB cap).
+- Opus decode (needs libopusfile + a size justification against
+  the 2 GiB cap).
 - Metadata tags (ID3/Vorbis comments) — titles come from file
   names today (`Artist - Title` split); real tags need a tag
   reader in the decode layer.

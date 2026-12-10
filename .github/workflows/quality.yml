@@ -44,23 +44,27 @@ jobs:
 
   # audiod: the native audio service (v2/audio). Compiles the daemon
   # against the runner's libasound headers and proves it against the
-  # ALSA null PCM device — decodes all four formats, real-time
-  # position, guarded bad calls — with no audio hardware. Real
-  # audible output is GF65-only (see v2/audio/README.md).
+  # ALSA null PCM device — decodes all six formats (wav/mp3/flac/ogg
+  # + m4a/aac via the runner's ffmpeg 6.1 -dev packages, the same
+  # libav* decode API the image build's ffmpeg 8.1.2 prefix
+  # provides), real-time position, guarded bad calls — with no audio
+  # hardware. Real audible output is GF65-only (see v2/audio/README.md).
   audiod:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
-      - name: Install ALSA build dependencies
+      - name: Install ALSA + ffmpeg build dependencies
         run: >-
           sudo apt-get update && sudo apt-get install --yes
-          gcc libasound2-dev
+          gcc libasound2-dev libavcodec-dev libavformat-dev
+          libavutil-dev libswresample-dev
       - name: Compile audiod
         run: >-
-          gcc -O2 -Wall -Wextra -o /tmp/sevyn-audiod
+          gcc -O2 -Wall -Wextra -DSEVYN_HAVE_FFMPEG -o /tmp/sevyn-audiod
           v2/audio/audiod.c v2/audio/audio-decode.c
-          v2/audio/third_party/stb_vorbis.c -lasound -lm -lpthread
+          v2/audio/third_party/stb_vorbis.c -lasound -lavformat -lavcodec
+          -lswresample -lavutil -lm -lpthread
       - name: Generate test media (7 WAVs, exact durations)
         run: python3 v2/audio/gen-test-media.py /tmp/sevyn-test-media/audio
       - name: Run audiod harness (null device, 7 test WAVs + fixtures)

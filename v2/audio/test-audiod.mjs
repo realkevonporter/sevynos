@@ -3,7 +3,7 @@
 // Spawns sevyn-audiod against the ALSA null PCM device (no sound card
 // needed — playback is paced to real time, so position advances at 1x)
 // and drives it over its Unix socket:
-//   status/plays all 7 test WAVs + mp3/flac/ogg fixtures, pause/resume
+//   status/plays all 7 test WAVs + mp3/flac/ogg/m4a/aac fixtures, pause/resume
 //   freeze + resume position, seek (valid + out-of-range + garbage),
 //   volume (valid + clamped edges + garbage), bad calls while idle,
 //   SCAN with real probed durations, live mic capture (MICSTART —
@@ -11,7 +11,7 @@
 //   remote-audio playout (LIVESTART — a JS writer feeds sine chunks
 //   into the ring the way commsd will, and the daemon consumes
 //   them), and a clean SHUTDOWN.
-// What it CAN prove: the daemon answers, decodes all four formats,
+// What it CAN prove: the daemon answers, decodes all six formats,
 // position is real (advances, freezes on pause, moves on seek),
 // every bad call returns a clean {ok:false, code} and the daemon
 // stays up; the mic ring publishes complete 10 ms chunks at
@@ -295,11 +295,13 @@ async function main() {
   s = await cmd("STATUS");
   check("stop: back to idle", s.ok && !s.playing && s.track === null);
 
-  // --- mp3 / flac / ogg fixtures --------------------------------------
+  // --- mp3 / flac / ogg / m4a / aac fixtures ---------------------------
   for (const [file, fmt] of [
     ["clip.mp3", "mp3"],
     ["clip.flac", "flac"],
     ["clip.ogg", "ogg"],
+    ["clip.m4a", "m4a"],
+    ["clip.aac", "aac"],
   ]) {
     r = await cmd(`PLAY ${path.join(FIXTURES, file)}`);
     check(
@@ -321,6 +323,24 @@ async function main() {
     }
   }
 
+  // --- m4a seek: the AAC decoder must seek, not just play from 0 ------
+  // (a seek that silently restarts at 0 would still "play", so check
+  // the position lands at the seek target and advances from there).
+  r = await cmd(`PLAY ${path.join(FIXTURES, "clip.m4a")}`);
+  check("seek m4a: play ok before seek", r.ok && r.track?.format === "m4a");
+  if (r.ok) {
+    const seeked = await cmd("SEEK 1");
+    check("seek m4a: SEEK 1 ok", seeked.ok);
+    await sleep(500);
+    s = await cmd("STATUS");
+    check(
+      "seek m4a: position lands at ~1s and advances",
+      s.playing && s.positionSec >= 1.0 && s.positionSec < 1.9,
+      `pos ${s.positionSec}`,
+    );
+    await cmd("STOP");
+  }
+
   // --- SCAN -------------------------------------------------------------
   const scanDir = FIXTURES;
   const scan = await cmd(`SCAN ${scanDir}`);
@@ -331,7 +351,9 @@ async function main() {
       names.includes("clip.mp3") &&
       names.includes("clip.flac") &&
       names.includes("clip.ogg") &&
-      names.includes("clip.wav"),
+      names.includes("clip.wav") &&
+      names.includes("clip.m4a") &&
+      names.includes("clip.aac"),
     names.join(","),
   );
   check(
@@ -351,6 +373,12 @@ async function main() {
     "scan: real probed duration (not hardcoded)",
     clipTrack && Math.abs(clipTrack.durationSec - 2) < 0.15,
     `dur ${clipTrack?.durationSec}`,
+  );
+  const m4aTrack = (scan.tracks || []).find((t) => t.path.endsWith("clip.m4a"));
+  check(
+    "scan: m4a probed duration is real (~2s)",
+    m4aTrack && Math.abs(m4aTrack.durationSec - 2) < 0.15,
+    `dur ${m4aTrack?.durationSec}`,
   );
   const scanMissing = await cmd("SCAN /data/does-not-exist-dir");
   check(

@@ -33,7 +33,7 @@
 // terms. Both names below are the SAME frozen object, backed by the
 // one audiod client in the host.
 
-const AUDIO_EXTENSIONS = new Set([".wav", ".mp3", ".flac", ".ogg"]);
+const AUDIO_EXTENSIONS = new Set([".wav", ".mp3", ".flac", ".ogg", ".m4a", ".aac"]);
 
 /**
  * A rejected audio call. `code` is stable — callers switch on it.

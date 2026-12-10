@@ -405,23 +405,9 @@ gcc -O2 -Wall -Wextra -o "$BUILD_TMP/sevyn" \
 # into the image with the binary.
 gcc -O2 -Wall -Wextra -Werror -o "$BUILD_TMP/sevyn-camd" \
   "$ROOT/camera/camd.c" -pthread -ljpeg -lpng -lz
-# --- audiod (native audio service) --------------------------------------
-# The audio daemon (v2/audio): C + libasound, decodes local audio
-# files in-process (vendored minimp3/dr_flac/stb_vorbis + own WAV
-# parser) and plays PCM straight to the HDA device — no sound
-# server, no Chromium, no media-player subprocess. It owns
-# /run/sevyn-audio.sock; `sevyn music` (sevyn.c above) and the host
-# media adapter speak its line protocol. Needs libasound2-dev on the
-# build host (the CI apt lists carry it); the header check fails
-# loudly with an actionable message instead of a bare gcc error.
-# Staged below via copy-closure (binary + libasound.so.2 closure,
-# ~1 MB) plus the ALSA config tree (see the staging section — the
-# closure stages binaries + .so files only, never /usr/share/alsa),
-# and started by init after commsd.
-[ -f "$SYSROOT/usr/include/alsa/asoundlib.h" ] || { echo "error: missing $SYSROOT/usr/include/alsa/asoundlib.h (install libasound2-dev)" >&2; exit 1; }
-gcc -O2 -Wall -Wextra -o "$BUILD_TMP/sevyn-audiod" \
-  "$ROOT/audio/audiod.c" "$ROOT/audio/audio-decode.c" \
-  "$ROOT/audio/third_party/stb_vorbis.c" -lasound -lm -lpthread
+# audiod is built after the ffmpeg block below (M4: it links the
+# ffmpeg install prefix for AAC decode — see the audiod block
+# after videod).
 
 # --- ffmpeg 8.1.2 + videod (first-party video) ---------------------------
 # ffmpeg is LGPL 2.1+ in this configuration: --disable-gpl, no GPL
@@ -527,6 +513,47 @@ _VIDEOD_MISSING="$(LD_LIBRARY_PATH="$FFMPEG_PREFIX/usr/local/lib" ldd "$BUILD_TM
 if [ -n "$_VIDEOD_MISSING" ]; then
   echo "error: sevyn-videod has unresolved libraries (incomplete .so closure):" >&2
   echo "$_VIDEOD_MISSING" >&2
+  exit 1
+fi
+
+# --- audiod (native audio service) --------------------------------------
+# The audio daemon (v2/audio): C + libasound, decodes local audio
+# files in-process (vendored minimp3/dr_flac/stb_vorbis + own WAV
+# parser, plus AAC via libavcodec — M4) and plays PCM straight to
+# the HDA device — no sound server, no Chromium, no media-player
+# subprocess. It owns /run/sevyn-audio.sock; `sevyn music`
+# (sevyn.c above) and the host media adapter speak its line
+# protocol. Needs libasound2-dev on the build host (the CI apt
+# lists carry it); the header check fails loudly with an actionable
+# message instead of a bare gcc error.
+# Built AFTER the ffmpeg block above (not in its old spot before
+# it): the AAC branch links the ffmpeg install prefix, like videod
+# — -DSEVYN_HAVE_FFMPEG, the prefix include/lib dirs, and
+# -lavformat -lavcodec -lswresample -lavutil. No new staged libs:
+# the ffmpeg .so files are already staged explicitly for videod in
+# the staging section below, and copy-closure resolves audiod's
+# ffmpeg deps through the same --extra-lib-dir. The ldd check below
+# fails loudly if any of them is unresolved.
+# Staged below via copy-closure (binary + libasound.so.2 closure,
+# ~1 MB) plus the ALSA config tree (see the staging section — the
+# closure stages binaries + .so files only, never /usr/share/alsa),
+# and started by init after commsd.
+[ -f "$SYSROOT/usr/include/alsa/asoundlib.h" ] || { echo "error: missing $SYSROOT/usr/include/alsa/asoundlib.h (install libasound2-dev)" >&2; exit 1; }
+gcc -O2 -Wall -Wextra -DSEVYN_HAVE_FFMPEG -o "$BUILD_TMP/sevyn-audiod" \
+  "$ROOT/audio/audiod.c" "$ROOT/audio/audio-decode.c" \
+  "$ROOT/audio/third_party/stb_vorbis.c" \
+  -I"$FFMPEG_PREFIX/usr/local/include" \
+  -L"$FFMPEG_PREFIX/usr/local/lib" \
+  -lasound -lavformat -lavcodec -lswresample -lavutil -lm -lpthread \
+  || { echo "error: audiod build failed" >&2; exit 1; }
+[ -x "$BUILD_TMP/sevyn-audiod" ] || { echo "error: sevyn-audiod binary not built" >&2; exit 1; }
+# Fail loudly on an INCOMPLETE closure: ldd with the ffmpeg prefix
+# on the path must show no "not found" lines — a missing libav*
+# would otherwise ship as an audiod that dies at first exec.
+_AUDIOD_MISSING="$(LD_LIBRARY_PATH="$FFMPEG_PREFIX/usr/local/lib" ldd "$BUILD_TMP/sevyn-audiod" 2>&1 | grep '=> not found' || true)"
+if [ -n "$_AUDIOD_MISSING" ]; then
+  echo "error: sevyn-audiod has unresolved libraries (incomplete .so closure):" >&2
+  echo "$_AUDIOD_MISSING" >&2
   exit 1
 fi
 

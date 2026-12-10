@@ -7,12 +7,18 @@
  * rejects fails PLAY with a clean `unsupported-sample-format`).
  *
  * Formats (chosen in v2/audio/README.md — no system -dev headers are
- * needed, so the image build cannot fail on a missing sysroot package):
+ * needed for the four vendored formats, so the image build cannot
+ * fail on a missing sysroot package):
  *   wav  — own RIFF parser below (PCM 8/16/24/32-bit + IEEE float).
  *   mp3  — minimp3 (third_party/minimp3.h, CC0).
  *   flac — dr_flac (third_party/dr_flac.h, public domain / MIT-0).
  *   ogg  — stb_vorbis (third_party/stb_vorbis.c, public domain / MIT).
- * Anything else (m4a/AAC, opus, ...) is refused with
+ *   m4a/aac — AAC via libavcodec, ONLY when the build defines
+ *     SEVYN_HAVE_FFMPEG: the headers + libs come from the image
+ *     build's own ffmpeg 8.1.2 prefix (the one videod already
+ *     links), never the sysroot. Builds without the define (the M9
+ *     image) keep the four formats above and refuse .m4a/.aac.
+ * Anything else (opus, ...) is refused with
  * `unsupported-format` — never guessed at, never half-played.
  *
  * Every function fails cleanly: open() returns NULL with a human
@@ -34,7 +40,8 @@ extern "C" {
 typedef struct audio_decoder audio_decoder_t;
 
 typedef struct audio_format_info {
-  /* "wav" | "mp3" | "flac" | "ogg". */
+  /* "wav" | "mp3" | "flac" | "ogg" | "m4a" | "aac" ("m4a"/"aac" only
+   * in SEVYN_HAVE_FFMPEG builds). */
   char format[8];
   uint32_t sample_rate;
   uint16_t channels;
@@ -72,7 +79,8 @@ int audio_decoder_probe(const char *path, audio_format_info_t *info, char *err,
                         size_t err_cap);
 
 /* True when `path` names a file audiod even attempts to decode
- * (extension allow-list: wav/mp3/flac/ogg). The probe is what decides;
+ * (extension allow-list: wav/mp3/flac/ogg, plus m4a/aac in
+ * SEVYN_HAVE_FFMPEG builds). The probe is what decides;
  * this only keeps SCAN from opening every file on disk. */
 int audio_decoder_is_audio_path(const char *path);
 
