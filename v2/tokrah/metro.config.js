@@ -166,6 +166,13 @@ const DEDICATED = {
   // controlled page prop, setPage on the ref): the generic stub
   // rendered all seven pages at once, stacked and overlapping.
   "react-native-pager-view": "stub-pager-view.js",
+  // The native-stack's presentation lives in react-native-screens:
+  // the generic stub rendered every route as a Fragment, dropping
+  // absoluteFill/activityState/stackPresentation, so all screens
+  // stacked as in-flow flex siblings (Tokrah Kickbacks panel +
+  // Create composer on the GF65, build18). The dedicated stub gives
+  // each screen a full-screen overlay and hides the ones below.
+  "react-native-screens": "stub-screens.js",
   "expo-image": "stub-expo-image.js",
   "@gorhom/bottom-sheet": "stub-bottom-sheet.js",
   "@legendapp/list": "stub-legend-list.js",
@@ -240,11 +247,6 @@ const GENERIC_PKGS = [
   "react-native-ar-effects",
   "@react-native-firebase/app",
   "@bsky.app/expo-image-crop-tool",
-  // react-native-screens ships .ios/.android files with no .native
-  // fallback and native view configs the shim cannot serve; expo-router
-  // only needs its Screen/ScreenContainer wrappers (children pass
-  // through the generic stub).
-  "react-native-screens",
 ];
 
 const config = getDefaultConfig(WORKSPACE_ROOT);
