@@ -162,6 +162,15 @@ class FabricRuntime {
   __attribute__((weak)) void dispatchPointer(
       const std::string& type, double x, double y, uint32_t button, bool pressed);
 
+  // Feed one scroll event to Fabric (Fix 1): a wheel/trackpad axis
+  // event, or a headless `scroll` input line. Scrolls the ScrollView
+  // under (x, y) by (dx, dy) — the Fabric equivalent of the
+  // reconciler's scrollAt — and re-presents when an offset changed.
+  // (dx, dy) are content-offset deltas: dy > 0 scrolls down, dx > 0
+  // scrolls right. Runs on the JS thread; throws nothing the host
+  // does not catch.
+  __attribute__((weak)) void dispatchScroll(double x, double y, double dx, double dy);
+
   // Feed one raw Genesis keyboard event to Fabric (W6 TextInput).
   // `key` is the Linux evdev keycode (linux/input-event-codes.h);
   // `pressed` is key-down (key-up carries no text and is ignored);

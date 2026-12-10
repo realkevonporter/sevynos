@@ -3640,6 +3640,18 @@ void RnHost::dispatchKey(uint32_t key, bool pressed,
 }
 
 void RnHost::dispatchScroll(double x, double y, double dx, double dy) {
+  // Fix 1 (Fabric): the ScrollView scrolls natively — the
+  // reconciler's JS scrollHandler_ is never registered in Fabric
+  // mode, so without this branch wheel/trackpad/headless-scroll
+  // events went nowhere. Mirrors the dispatchPointer fabric branch.
+  if (fabric_) {
+    try {
+      fabric_->dispatchScroll(x, y, dx, dy);
+    } catch (const std::exception& e) {
+      logLine("HOST Fabric scroll dispatch failed: %s", e.what());
+    }
+    return;
+  }
   if (!hasScrollHandler_ || !runtime_)
     return;
   jsi::Runtime& rt = *runtime_;

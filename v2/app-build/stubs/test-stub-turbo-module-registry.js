@@ -38,10 +38,14 @@ async function checkAsync(name, fn) {
 // through as-is), and
 // getTurboModule("NativeReactNativeFeatureFlagsCxx") returns a fake
 // flags object with the two W5 flags true.
+// Fix 2: getTurboModule("NativeDOMCxx") returns a fake NativeDOM
+// whose getParentNode records its calls (the real host returns
+// Meta's NativeDOM HostObject; the stub passes it through as-is).
 function makeFakeSevyn() {
   const sevyn = {
     _clipboard: "",
     _animatedCalls: [],
+    _domCalls: [],
     clipboardRead() {
       return sevyn._clipboard;
     },
@@ -76,6 +80,14 @@ function makeFakeSevyn() {
         return {
           cxxNativeAnimatedEnabled: () => true,
           useSharedAnimatedBackend: () => true,
+        };
+      }
+      if (name === "NativeDOMCxx") {
+        return {
+          getParentNode: (node) => {
+            sevyn._domCalls.push(["getParentNode", node]);
+            return node && node.parent ? node.parent : null;
+          },
         };
       }
       return undefined;
@@ -146,6 +158,19 @@ async function main() {
     const flags = registry.getEnforcing("NativeReactNativeFeatureFlagsCxx");
     assert.equal(flags.cxxNativeAnimatedEnabled(), true);
     assert.equal(flags.useSharedAnimatedBackend(), true);
+  });
+
+  // --- Fix 2: real NativeDOM pass-through -------------------------------
+  check("NativeDOMCxx passes through as-is", () => {
+    const dom = registry.getEnforcing("NativeDOMCxx");
+    assert.equal(typeof dom.getParentNode, "function");
+    const child = { parent: { tag: 7 } };
+    assert.equal(dom.getParentNode(child).tag, 7);
+    assert.deepEqual(sevyn._domCalls[0][0], "getParentNode");
+  });
+  check("NativeDOMCxx resolves via get() too", () => {
+    const dom = registry.get("NativeDOMCxx");
+    assert.equal(typeof dom.getParentNode, "function");
   });
 
   // --- without a host: the old no-op behaviour is preserved -------------

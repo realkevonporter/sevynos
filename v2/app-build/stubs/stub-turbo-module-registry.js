@@ -74,6 +74,16 @@ function hostModule(name) {
         return null;
       return mod;
     }
+    if (name === "NativeDOMCxx") {
+      // Fix 2: Meta's real NativeDOM TurboModule, passed through
+      // as-is — its JSI HostObject methods are the generated spec's
+      // method set (getParentNode, getChildNodes, ...), so no
+      // shaping is needed. Validate the shape (the responder
+      // negotiation's entry point) so a half-built host falls back
+      // to the no-op Proxy instead of throwing at tap time.
+      if (typeof mod.getParentNode !== "function") return null;
+      return mod;
+    }
     if (name === "NativeReactNativeFeatureFlagsCxx") {
       // W5: the flags object, passed through as-is — the two methods
       // W5 flips must be functions; every other flag falls back to

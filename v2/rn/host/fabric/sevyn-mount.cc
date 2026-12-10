@@ -2,6 +2,7 @@
 #include "sevyn-mount.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -9,6 +10,8 @@
 #include <react/renderer/attributedstring/AttributedStringBox.h>
 #include <react/renderer/components/image/ImageProps.h>
 #include <react/renderer/components/image/ImageState.h>
+#include <react/renderer/components/scrollview/ScrollViewEventEmitter.h>
+#include <react/renderer/components/scrollview/ScrollViewProps.h>
 #include <react/renderer/components/text/ParagraphState.h>
 #include <react/renderer/components/textinput/TextInputState.h>
 #include <react/renderer/components/view/BaseViewProps.h>
@@ -106,6 +109,9 @@ void SevynMount::apply(const facebook::react::ShadowViewMutation::List& mutation
         if (textInputSessions_ != nullptr)
           textInputSessions_->eraseSession(mutation.oldChildShadowView.tag);
         views_.erase(mutation.oldChildShadowView.tag);
+        // Fix 1: a deleted view's scroll offset dies with it (a
+        // remounted ScrollView starts at the top).
+        scrollOffsets_.erase(mutation.oldChildShadowView.tag);
         // W5: a deleted view's animated override dies with it.
         animatedOverrides_.erase(mutation.oldChildShadowView.tag);
         break;
@@ -199,6 +205,139 @@ float SevynMount::measureTextWidth(const std::string& text, float fontSize, bool
   if (textLayoutManager_ == nullptr || text.empty())
     return 0;
   return textLayoutManager_->measureTextWidth(text, fontSize, bold);
+}
+
+// Fix 1 — ScrollView in Fabric (see sevyn-mount.h). The offset lives
+// host-side in scrollOffsets_; emitNode reads it when it paints a
+// ScrollView's children, scrollAt/scrollByTag write it on a gesture.
+facebook::react::Point SevynMount::scrollOffsetFor(facebook::react::Tag tag) const {
+  auto it = scrollOffsets_.find(tag);
+  if (it == scrollOffsets_.end())
+    return facebook::react::Point{0, 0};
+  return it->second;
+}
+
+void SevynMount::accumulateContentSize(
+    facebook::react::Tag tag,
+    float originX,
+    float originY,
+    float& maxX,
+    float& maxY) const {
+  auto it = views_.find(tag);
+  if (it == views_.end())
+    return;
+  for (auto childTag : it->second.children) {
+    auto child = views_.find(childTag);
+    if (child == views_.end())
+      continue;
+    const auto& frame = child->second.view.layoutMetrics.frame;
+    float childX = originX + (float)frame.origin.x;
+    float childY = originY + (float)frame.origin.y;
+    maxX = std::max(maxX, childX + (float)frame.size.width);
+    maxY = std::max(maxY, childY + (float)frame.size.height);
+    // A nested ScrollView bounds its own content (see the header),
+    // so its subtree does not extend the outer content size.
+    if (!nameIs(child->second.view.componentName, "ScrollView"))
+      accumulateContentSize(childTag, childX, childY, maxX, maxY);
+  }
+}
+
+facebook::react::Size SevynMount::contentSizeFor(facebook::react::Tag tag) const {
+  float maxX = 0, maxY = 0;
+  accumulateContentSize(tag, 0, 0, maxX, maxY);
+  return facebook::react::Size{maxX, maxY};
+}
+
+bool SevynMount::scrollByTag(facebook::react::Tag tag, float dx, float dy) {
+  auto it = views_.find(tag);
+  if (it == views_.end())
+    return false;
+  const auto& view = it->second.view;
+  if (!nameIs(view.componentName, "ScrollView"))
+    return false;
+  const auto& frame = view.layoutMetrics.frame;
+  // The horizontal prop decides the axis (see the header): a
+  // vertical ScrollView ignores dx, a horizontal one ignores dy —
+  // so a wheel gesture over a vertical list never scrolls it
+  // sideways, and scrollAt can fall through to an outer scroller.
+  auto* props =
+      dynamic_cast<const facebook::react::BaseScrollViewProps*>(view.props.get());
+  bool horizontal = props != nullptr && props->horizontal;
+  float dX = horizontal ? dx : 0;
+  float dY = horizontal ? 0 : dy;
+  if (dX == 0 && dY == 0)
+    return false;
+  auto content = contentSizeFor(tag);
+  float maxX = std::max(0.0f, (float)content.width - (float)frame.size.width);
+  float maxY = std::max(0.0f, (float)content.height - (float)frame.size.height);
+  auto offset = scrollOffsetFor(tag);
+  float newX = std::clamp(offset.x + dX, 0.0f, maxX);
+  float newY = std::clamp(offset.y + dY, 0.0f, maxY);
+  if (newX == offset.x && newY == offset.y)
+    return false;
+  scrollOffsets_[tag] = facebook::react::Point{newX, newY};
+  // onScroll, with the same metrics a platform sends:
+  // contentOffset + contentSize + layoutMeasurement (containerSize)
+  // + zoomScale. The emitter is the mounted view's own — dispatching
+  // it puts the event on the EventQueue the host's beat flushes into
+  // JS, the same path the TextInput emitters use from dispatchPointer.
+  auto* emitter = dynamic_cast<const facebook::react::ScrollViewEventEmitter*>(
+      view.eventEmitter.get());
+  if (emitter != nullptr) {
+    facebook::react::ScrollEvent metrics;
+    metrics.contentSize = content;
+    metrics.contentOffset = facebook::react::Point{newX, newY};
+    metrics.containerSize =
+        facebook::react::Size{(float)frame.size.width, (float)frame.size.height};
+    metrics.zoomScale = 1;
+    metrics.timestamp = (float)std::chrono::duration<double>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    emitter->onScroll(metrics);
+  }
+  logLine("FABRIC scroll tag=%d offset=%.0f,%.0f content=%.0fx%.0f", (int)tag,
+          (double)newX, (double)newY, (double)content.width, (double)content.height);
+  return true;
+}
+
+void SevynMount::collectScrollViewsAtPoint(
+    facebook::react::Tag tag,
+    float x,
+    float y,
+    float offsetX,
+    float offsetY,
+    std::vector<facebook::react::Tag>& chain) const {
+  auto it = views_.find(tag);
+  if (it == views_.end())
+    return;
+  const auto& view = it->second.view;
+  const auto& frame = view.layoutMetrics.frame;
+  float absX = offsetX + (float)frame.origin.x;
+  float absY = offsetY + (float)frame.origin.y;
+  if (nameIs(view.componentName, "ScrollView")) {
+    // Outside the frame the clipped children cannot be hit, so this
+    // subtree is skipped.
+    if (x < absX || y < absY || x >= absX + (float)frame.size.width ||
+        y >= absY + (float)frame.size.height)
+      return;
+    chain.push_back(tag);
+    auto offset = scrollOffsetFor(tag);
+    for (auto child : it->second.children)
+      collectScrollViewsAtPoint(child, x, y, absX - offset.x, absY - offset.y, chain);
+    return;
+  }
+  for (auto child : it->second.children)
+    collectScrollViewsAtPoint(child, x, y, absX, absY, chain);
+}
+
+bool SevynMount::scrollAt(float x, float y, float dx, float dy) {
+  std::vector<facebook::react::Tag> chain;
+  collectScrollViewsAtPoint(rootTag_, x, y, 0, 0, chain);
+  // Innermost first (see the header).
+  for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+    if (scrollByTag(*it, dx, dy))
+      return true;
+  }
+  return false;
 }
 
 void SevynMount::emitTextInput(
@@ -602,6 +741,29 @@ void SevynMount::emitNode(
     // no-op for it.
     if (isTextInputComponentName(view.componentName))
       emitTextInput(view, absX, absY, ops);
+  }
+
+  // Fix 1 — a ScrollView clips its children to its frame and shifts
+  // them by its content offset (see scrollOffsetFor): without this
+  // the list paints at full height past the frame and past the tab
+  // bar (the build16 Tokrah photo). PushClip nests — the painter
+  // intersects with the current clip — so a ScrollView inside a
+  // clipped parent composes.
+  if (componentName == "ScrollView") {
+    sevyn::DrawOp clip;
+    clip.kind = sevyn::DrawOp::Kind::PushClip;
+    clip.x = absX;
+    clip.y = absY;
+    clip.w = (float)frame.size.width;
+    clip.h = (float)frame.size.height;
+    ops.push_back(clip);
+    auto offset = scrollOffsetFor(view.tag);
+    for (auto child : it->second.children)
+      emitNode(child, ops, absX - offset.x, absY - offset.y);
+    sevyn::DrawOp pop;
+    pop.kind = sevyn::DrawOp::Kind::PopClip;
+    ops.push_back(pop);
+    return;
   }
 
   for (auto child : it->second.children)

@@ -80,6 +80,8 @@
 #include <vector>
 
 #include <react/renderer/attributedstring/AttributedString.h>
+#include <react/renderer/graphics/Point.h>
+#include <react/renderer/graphics/Size.h>
 #include <react/renderer/mounting/ShadowViewMutation.h>
 
 #include "common.h"
@@ -133,6 +135,26 @@ class SevynMount {
   // backgroundColor when it names one, else the host default.
   std::vector<sevyn::DrawOp> buildOps(uint32_t& bg) const;
 
+  // Fix 1 — ScrollView in Fabric. Scroll the ScrollView under (x, y)
+  // by (dx, dy) — the Fabric equivalent of the reconciler's scrollAt
+  // (v2/rn/renderer/sevyn-renderer.js:3577), same semantics: the
+  // innermost ScrollView containing the point that can scroll in the
+  // requested direction wins; one that cannot move in that direction
+  // (at its edge, or the wrong axis) is skipped and the next outer
+  // one is tried. (dx, dy) are content-offset deltas: dy > 0 scrolls
+  // down, dx > 0 scrolls right (a horizontal ScrollView only).
+  // Returns true when an offset changed — the caller re-presents.
+  // The offset is clamped to the content (see contentSizeFor); a
+  // ScrollView whose content fits its frame never scrolls. Fires the
+  // ScrollView's onScroll with the new metrics, like a platform.
+  bool scrollAt(float x, float y, float dx, float dy);
+
+  // Scroll one ScrollView (by tag) by (dx, dy), clamped to its
+  // content. Returns true when the offset changed. The horizontal
+  // prop decides the axis: a horizontal ScrollView takes dx only,
+  // a vertical one dy only.
+  bool scrollByTag(facebook::react::Tag tag, float dx, float dy);
+
  private:
   struct MountedView {
     facebook::react::ShadowView view;
@@ -174,6 +196,47 @@ class SevynMount {
   // nodeId=tag, so the host rebuilds its hit-test list from the ops
   // exactly as the reconciler's presents do.
   static bool isPressable(const facebook::react::ShadowView& view);
+
+  // Fix 1 — ScrollView state. The scroll offset for one ScrollView
+  // tag (0,0 when never scrolled). It lives host-side, outside the
+  // shadow tree: the shadow ScrollViewState's contentOffset comes
+  // from props only (a JS scrollTo), and a gesture scroll never
+  // commits — the same split the reconciler keeps (its scroll state
+  // lives in the JS renderer). A JS contentOffset prop therefore
+  // does not move the host offset, and vice versa; programmatic
+  // scrollTo / scrollToEnd via native commands is a follow-up, not
+  // this fix. `mutable` because emitNode (const) reads it while
+  // scrollAt/scrollByTag (non-const) write it.
+  mutable std::unordered_map<facebook::react::Tag, facebook::react::Point> scrollOffsets_;
+  facebook::react::Point scrollOffsetFor(facebook::react::Tag tag) const;
+
+  // The scrollable content size of a ScrollView: the max extent of
+  // its mounted descendants, relative to the ScrollView's own
+  // origin. A nested ScrollView counts as its own frame only — its
+  // overflow is clipped by its own frame, so it must not inflate
+  // the outer content size.
+  facebook::react::Size contentSizeFor(facebook::react::Tag tag) const;
+  void accumulateContentSize(
+      facebook::react::Tag tag,
+      float originX,
+      float originY,
+      float& maxX,
+      float& maxY) const;
+
+  // Collect the chain of ScrollViews containing (x, y), outermost
+  // first — for scrollAt. `offsetX/Y` is the absolute origin of
+  // `tag`'s mounted parent, including ancestor ScrollViews' offsets
+  // (the same accumulation emitNode does). A point outside a
+  // ScrollView's frame cannot hit its children (they are clipped),
+  // so that subtree is skipped; a plain View does not clip, so its
+  // subtree is always walked.
+  void collectScrollViewsAtPoint(
+      facebook::react::Tag tag,
+      float x,
+      float y,
+      float offsetX,
+      float offsetY,
+      std::vector<facebook::react::Tag>& chain) const;
 
   std::unordered_map<facebook::react::Tag, MountedView> views_;
   // W5: per-tag animated overrides (see setAnimatedOverride). Applied

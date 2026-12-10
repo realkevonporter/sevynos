@@ -72,6 +72,13 @@ class SevynSchedulerDelegate final : public facebook::react::SchedulerDelegate {
   // presents nothing (same teardown guard as the commit path).
   void represent();
 
+  // Fix 1 — scroll the ScrollView under (x, y) by (dx, dy) (the
+  // mount's scrollAt, the Fabric equivalent of the reconciler's
+  // scrollAt) and re-present when an offset changed. Runs on the JS
+  // thread, inside a pointer-drag or wheel dispatch. Returns true
+  // when an offset changed.
+  bool scrollAt(float x, float y, float dx, float dy);
+
   // --- The two real methods (B1b) ---------------------------------------
   void schedulerDidFinishTransaction(
       const std::shared_ptr<const facebook::react::MountingCoordinator>& mountingCoordinator) override;

@@ -37,6 +37,7 @@
 #include <jsi/jsi.h>
 #include <react/featureflags/ReactNativeFeatureFlags.h>
 #include <react/featureflags/ReactNativeFeatureFlagsDefaults.h>
+#include <react/nativemodule/dom/NativeDOM.h>
 #include <react/renderer/animated/AnimatedModule.h>
 #include <react/renderer/animated/NativeAnimatedNodesManagerProvider.h>
 #include <react/renderer/componentregistry/ComponentDescriptorProvider.h>
@@ -262,6 +263,15 @@ struct FabricRuntime::Impl {
   // pointer state across down/move/up, so it lives here, not on the
   // stack of one dispatch call.
   facebook::react::PointerEventsProcessor pointerEvents_;
+  // Fix 1 — drag-scroll state: a pointer drag that moves past the
+  // threshold scrolls the ScrollView under the pointer (content
+  // follows the finger); below the threshold it is a tap. The
+  // processor above keeps its own state; this is the host's gesture
+  // bookkeeping for the same drag.
+  bool dragActive = false;
+  bool dragScrolling = false;
+  double dragAnchorX = 0, dragAnchorY = 0;
+  double dragLastX = 0, dragLastY = 0;
   // The beat the Scheduler created via the toolbox factory (owned by
   // the Scheduler; a non-owning pointer, valid while the Scheduler
   // lives).
@@ -292,6 +302,13 @@ struct FabricRuntime::Impl {
   // the provider; the backend holds the clock + a weak UIManager, so
   // the module is safe to destroy with the runtime.
   std::shared_ptr<facebook::react::AnimatedModule> animatedModule;
+  // Fix 2: Meta's real NativeDOM TurboModule (created lazily on the
+  // first Sevyn.getTurboModule("NativeDOMCxx"); one per runtime).
+  // The new event pipeline's responder negotiation walks the tap
+  // target's ancestors through NativeDOM.getParentNode — without
+  // this module the stub registry answered with a no-op Proxy and a
+  // Pressable tapped on a child View never fired onPress.
+  std::shared_ptr<facebook::react::NativeDOM> nativeDOM;
   bool surfaceRegistered = false;
   bool surfaceStarted = false;
   int width = 0;
@@ -971,6 +988,27 @@ facebook::jsi::Value FabricRuntime::getTurboModule(
     }
     return facebook::jsi::Object::createFromHostObject(runtime, impl_->animatedModule);
   }
+  if (name == "NativeDOMCxx") {
+    // Fix 2: Meta's real NativeDOM TurboModule. The new event
+    // pipeline (enableNativeEventTargetEventDispatching, on by
+    // default) negotiates the touch responder by walking the tap
+    // target's ancestors through NativeDOM.getParentNode — a native
+    // call into the UIManagerBinding. Without a host module the stub
+    // registry answered it with a no-op Proxy, so getParentNode
+    // returned undefined, the ancestor path was [target] only, and a
+    // Pressable was never consulted when the tap landed on a child
+    // View or text — its onPress never fired (the Tokrah tab bar,
+    // the Go Live button, the password eye toggle). Created lazily
+    // on first use, like the AnimatedModule; installJSIBindings
+    // installs the generated spec's methods. One module per runtime.
+    if (!impl_->nativeDOM) {
+      auto jsInvoker = std::make_shared<SevynCallInvoker>(impl_->runtimeScheduler);
+      impl_->nativeDOM = std::make_shared<NativeDOM>(jsInvoker);
+      TurboModuleWithJSIBindings::installJSIBindings(impl_->nativeDOM, runtime);
+      logLine("SEVYN_FABRIC NativeDOM created");
+    }
+    return facebook::jsi::Object::createFromHostObject(runtime, impl_->nativeDOM);
+  }
   if (name == "NativeReactNativeFeatureFlagsCxx") {
     // A plain JSI object, not the generated spec class: the JS flag
     // getters (createNativeFlagGetter) call
@@ -1076,6 +1114,37 @@ void FabricRuntime::dispatchPointer(
     } else {
       blurFocusedTextInput(*impl_);
     }
+  }
+
+  // Fix 1 — pointer-drag scrolling: a drag past the threshold
+  // scrolls the ScrollView under the pointer, content following
+  // the finger (so the scroll delta is the negated pointer delta).
+  // Below the threshold the gesture is a tap and nothing scrolls,
+  // so a tap that wiggles a few pixels never jitters the list. The
+  // touch events below still reach JS — Pressability deactivates
+  // the press on a large move, so no spurious onPress fires.
+  if (down) {
+    impl_->dragActive = true;
+    impl_->dragScrolling = false;
+    impl_->dragAnchorX = impl_->dragLastX = x;
+    impl_->dragAnchorY = impl_->dragLastY = y;
+  } else if (move && impl_->dragActive) {
+    double stepX = x - impl_->dragLastX;
+    double stepY = y - impl_->dragLastY;
+    impl_->dragLastX = x;
+    impl_->dragLastY = y;
+    if (!impl_->dragScrolling) {
+      double movedX = x - impl_->dragAnchorX;
+      double movedY = y - impl_->dragAnchorY;
+      if (movedX * movedX + movedY * movedY > 100.0) // 10px
+        impl_->dragScrolling = true;
+    }
+    if (impl_->dragScrolling && impl_->delegate)
+      impl_->delegate->scrollAt(
+          (float)x, (float)y, (float)-stepX, (float)-stepY);
+  } else if (up) {
+    impl_->dragActive = false;
+    impl_->dragScrolling = false;
   }
 
   facebook::react::PointerEvent pointerEvent;
@@ -1188,6 +1257,13 @@ void FabricRuntime::dispatchPointer(
   if (down || up)
     logLine("FABRIC pointer %s (%.0f,%.0f) -> tag %d", down ? "down" : "up", x, y,
             target->getTag());
+}
+
+void FabricRuntime::dispatchScroll(double x, double y, double dx, double dy) {
+  if (!impl_ || !impl_->delegate)
+    return;
+  if (impl_->delegate->scrollAt((float)x, (float)y, (float)dx, (float)dy))
+    logLine("FABRIC scroll (%.0f,%.0f) d(%.0f,%.0f)", x, y, dx, dy);
 }
 
 void FabricRuntime::dispatchKey(

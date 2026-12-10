@@ -78,6 +78,13 @@ void SevynSchedulerDelegate::represent() {
   logLine("FABRIC mount represent ops=%zu", ops.size());
 }
 
+bool SevynSchedulerDelegate::scrollAt(float x, float y, float dx, float dy) {
+  if (!mount_ || !mount_->scrollAt(x, y, dx, dy))
+    return false;
+  represent();
+  return true;
+}
+
 void SevynSchedulerDelegate::schedulerDidFinishTransaction(
     const std::shared_ptr<const facebook::react::MountingCoordinator>& mountingCoordinator) {
   // Observation only — never pull here (see the header). The surface
