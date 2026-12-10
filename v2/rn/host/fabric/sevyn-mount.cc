@@ -109,6 +109,9 @@ void SevynMount::apply(const facebook::react::ShadowViewMutation::List& mutation
         if (textInputSessions_ != nullptr)
           textInputSessions_->eraseSession(mutation.oldChildShadowView.tag);
         views_.erase(mutation.oldChildShadowView.tag);
+        // Fix 1: a deleted view's scroll offset dies with it (a
+        // remounted ScrollView starts at the top).
+        scrollOffsets_.erase(mutation.oldChildShadowView.tag);
         // W5: a deleted view's animated override dies with it.
         animatedOverrides_.erase(mutation.oldChildShadowView.tag);
         break;
