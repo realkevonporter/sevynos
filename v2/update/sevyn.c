@@ -431,6 +431,9 @@ static void print_usage(FILE *f)
             "  sevyn net wifi forget <ssid> remove a saved network\n"
             "  sevyn net wifi saved        list saved networks\n"
             "  sevyn net wifi on|off       turn the radio on or off\n"
+            "  sevyn net wifi log [n]      show the last n lines\n"
+            "                              (default 200) of the\n"
+            "                              supplicant debug log\n"
             "  sevyn tailscale up --login-server <url>\n"
             "                              join a tailnet (--authkey <key> or\n"
             "                              --file <path> first; --confirm; the\n"
@@ -10501,6 +10504,7 @@ static int cmd_net_announce(void)
 
 #define WIFI_CONF_PATH "/data/wifi/wpa_supplicant.conf"
 #define WIFI_CTRL_DIR "/run/wpa_supplicant"
+#define WIFI_LOG_PATH "/data/wifi/wpa_supplicant.log"
 #define WIFI_SCAN_MAX 32
 
 /* WiFi paths, with test-hook env overrides (the SEVYN_SYS_CLASS_NET
@@ -10515,6 +10519,10 @@ static const char *wifi_conf_path(void)
 static const char *wifi_ctrl_dir(void)
 {
     return env_or("SEVYN_WIFI_CTRL_DIR", WIFI_CTRL_DIR);
+}
+static const char *wifi_log_path(void)
+{
+    return env_or("SEVYN_WIFI_LOG", WIFI_LOG_PATH);
 }
 static const char *wpa_cli_path(void)
 {
@@ -10794,9 +10802,45 @@ static int wifi_ensure_supplicant(const char *iface)
     out = NULL;
     /* GF65 wifi fix: absolute path (see wpa_cli above) — init's
      * PATH has no /usr/sbin. */
-    char *sargv[] = {(char *)wpa_supplicant_path(), "-B", "-i",
-                     (char *)iface, "-c", (char *)wifi_conf_path(),
-                     "-Dnl80211", NULL};
+    /* Debug logging (Jamaica diagnosis): the supplicant's own
+     * log is the only thing that distinguishes "no PSK stored"
+     * from "no suitable BSS" from "driver never sent the
+     * frame", and the daemon used to discard its stderr, so
+     * every failure was a black box. Run it with -dd -f <log>
+     * -t (timestamps; no -K, so keys and passwords are never
+     * written to the log) and truncate the log on each fresh
+     * start so one boot's worth is bounded. The file lives on
+     * the data partition next to the conf (0600, root-only)
+     * and survives reboots; `sevyn net wifi log` prints it.
+     * If the log cannot be opened, warn and start without
+     * logging rather than breaking wifi. */
+    int log_ok = 0;
+    {
+        FILE *lf = fopen(wifi_log_path(), "w");
+        if (lf) {
+            fclose(lf);
+            log_ok = chmod(wifi_log_path(), 0600) == 0;
+        }
+    }
+    if (!log_ok)
+        fprintf(stderr, "warning: cannot open %s for supplicant logging — continuing without it\n",
+                wifi_log_path());
+    char *sargv[16];
+    int n = 0;
+    sargv[n++] = (char *)wpa_supplicant_path();
+    sargv[n++] = "-B";
+    sargv[n++] = "-i";
+    sargv[n++] = (char *)iface;
+    sargv[n++] = "-c";
+    sargv[n++] = (char *)wifi_conf_path();
+    sargv[n++] = "-Dnl80211";
+    if (log_ok) {
+        sargv[n++] = "-dd";
+        sargv[n++] = "-f";
+        sargv[n++] = (char *)wifi_log_path();
+        sargv[n++] = "-t";
+    }
+    sargv[n] = NULL;
     char *discard = NULL;
     if (run_capture(sargv, &discard) != 0) {
         free(discard);
@@ -11559,6 +11603,64 @@ static int cmd_net_wifi_on(void)
     return 0;
 }
 
+/* `sevyn net wifi log [n]` — print the last n lines (default
+ * 200, 1..1000) of the supplicant debug log. Read-only: the
+ * log is the -dd output of the running daemon (no -K, so no
+ * keys or passwords). Exit 1 when there is no log file yet —
+ * the daemon has never been started with logging (an image
+ * predating this change, or a start that fell back without
+ * it). */
+static int cmd_net_wifi_log(int argc, char **argv)
+{
+    long n = 200;
+    if (argc == 5) {
+        char *end = NULL;
+        n = strtol(argv[4], &end, 10);
+        if (!end || *end || n < 1 || n > 1000) {
+            fprintf(stderr, "error: log lines must be 1-1000\n");
+            return 1;
+        }
+    } else if (argc != 4) {
+        return usage();
+    }
+    FILE *f = fopen(wifi_log_path(), "r");
+    if (!f) {
+        fprintf(stderr, "error: no supplicant log at %s yet — run a wifi verb once, then retry\n",
+                wifi_log_path());
+        return 1;
+    }
+    /* Ring of the last n lines; each line capped so one
+     * pathological line cannot grow memory without bound. */
+    char **ring = calloc((size_t)n, sizeof *ring);
+    if (!ring) {
+        fclose(f);
+        fprintf(stderr, "error: out of memory\n");
+        return 1;
+    }
+    char buf[2048];
+    long idx = 0, count = 0;
+    while (fgets(buf, sizeof(buf), f)) {
+        free(ring[idx]);
+        ring[idx] = strdup(buf);
+        if (!ring[idx])
+            break;
+        idx = (idx + 1) % n;
+        count++;
+    }
+    fclose(f);
+    long total = count < n ? count : n;
+    long start = count < n ? 0 : idx;
+    for (long i = 0; i < total; i++) {
+        const char *line = ring[(start + i) % n];
+        if (line)
+            fputs(line, stdout);
+    }
+    for (long i = 0; i < n; i++)
+        free(ring[i]);
+    free(ring);
+    return 0;
+}
+
 static int cmd_net_wifi(int argc, char **argv)
 {
     if (argc < 4)
@@ -11600,6 +11702,8 @@ static int cmd_net_wifi(int argc, char **argv)
             return usage();
         return cmd_net_wifi_off();
     }
+    if (strcmp(argv[3], "log") == 0)
+        return cmd_net_wifi_log(argc, argv);
     return usage();
 }
 
