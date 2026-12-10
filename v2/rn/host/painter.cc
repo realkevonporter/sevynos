@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -60,6 +61,234 @@ const char* kFontBold = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf";
 const char* kFontMono = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf";
 const char* kFontMonoBold =
     "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf";
+
+// Default install location of the emoji face in the image. Overridable
+// for development / verification: SEVYN_EMOJI_FONT=<path>.
+const char* kFontEmoji =
+    "/usr/share/fonts/truetype/emoji/FluentEmoji3D.ttf";
+
+// Codepoints that default to emoji presentation (Unicode
+// emoji-data.txt, Emoji_Presentation=Yes, Unicode 17). The painter
+// consults the emoji face first for exactly these codepoints: the
+// system face (DejaVu) also carries monochrome glyphs for some of
+// them (the whole U+1F600 smiley block, U+1F601, ...), and rendering
+// those instead of the color emoji would be wrong. Every other
+// codepoint goes to the system face first, so text symbols the emoji
+// font also covers (U+00A9, U+2600, U+2605, ...) keep rendering as
+// text; they only reach the emoji face when the system face has no
+// glyph for them. Codepoints omitted here default to text
+// presentation.
+struct CodepointRange {
+  uint32_t lo, hi;
+};
+constexpr CodepointRange kEmojiPresentation[] = {
+    {0x231A, 0x231B},
+    {0x23E9, 0x23EC},
+    {0x23F0, 0x23F0},
+    {0x23F3, 0x23F3},
+    {0x25FD, 0x25FE},
+    {0x2614, 0x2615},
+    {0x2648, 0x2653},
+    {0x267F, 0x267F},
+    {0x2693, 0x2693},
+    {0x26A1, 0x26A1},
+    {0x26AA, 0x26AB},
+    {0x26BD, 0x26BE},
+    {0x26C4, 0x26C5},
+    {0x26CE, 0x26CE},
+    {0x26D4, 0x26D4},
+    {0x26EA, 0x26EA},
+    {0x26F2, 0x26F3},
+    {0x26F5, 0x26F5},
+    {0x26FA, 0x26FA},
+    {0x26FD, 0x26FD},
+    {0x2705, 0x2705},
+    {0x270A, 0x270B},
+    {0x2728, 0x2728},
+    {0x274C, 0x274C},
+    {0x274E, 0x274E},
+    {0x2753, 0x2755},
+    {0x2757, 0x2757},
+    {0x2795, 0x2797},
+    {0x27B0, 0x27B0},
+    {0x27BF, 0x27BF},
+    {0x2B1B, 0x2B1C},
+    {0x2B50, 0x2B50},
+    {0x2B55, 0x2B55},
+    {0x1F004, 0x1F004},
+    {0x1F0CF, 0x1F0CF},
+    {0x1F18E, 0x1F18E},
+    {0x1F191, 0x1F19A},
+    {0x1F1E6, 0x1F1FF},
+    {0x1F201, 0x1F201},
+    {0x1F21A, 0x1F21A},
+    {0x1F22F, 0x1F22F},
+    {0x1F232, 0x1F236},
+    {0x1F238, 0x1F23A},
+    {0x1F250, 0x1F251},
+    {0x1F300, 0x1F320},
+    {0x1F32D, 0x1F335},
+    {0x1F337, 0x1F37C},
+    {0x1F37E, 0x1F393},
+    {0x1F3A0, 0x1F3CA},
+    {0x1F3CF, 0x1F3D3},
+    {0x1F3E0, 0x1F3F0},
+    {0x1F3F4, 0x1F3F4},
+    {0x1F3F8, 0x1F43E},
+    {0x1F440, 0x1F440},
+    {0x1F442, 0x1F4FC},
+    {0x1F4FF, 0x1F53D},
+    {0x1F54B, 0x1F54E},
+    {0x1F550, 0x1F567},
+    {0x1F57A, 0x1F57A},
+    {0x1F595, 0x1F596},
+    {0x1F5A4, 0x1F5A4},
+    {0x1F5FB, 0x1F64F},
+    {0x1F680, 0x1F6C5},
+    {0x1F6CC, 0x1F6CC},
+    {0x1F6D0, 0x1F6D2},
+    {0x1F6D5, 0x1F6D9},
+    {0x1F6DC, 0x1F6DF},
+    {0x1F6EB, 0x1F6EC},
+    {0x1F6F4, 0x1F6FC},
+    {0x1F7E0, 0x1F7EB},
+    {0x1F7F0, 0x1F7F0},
+    {0x1F90C, 0x1F93A},
+    {0x1F93C, 0x1F945},
+    {0x1F947, 0x1F9FF},
+    {0x1FA70, 0x1FA7C},
+    {0x1FA80, 0x1FAC6},
+    {0x1FAC8, 0x1FAC8},
+    {0x1FACC, 0x1FADD},
+    {0x1FADF, 0x1FAEB},
+    {0x1FAEF, 0x1FAFA},
+};
+
+// Binary search: true when cp defaults to emoji presentation.
+bool isEmojiPresentation(uint32_t cp) {
+  int lo = 0;
+  int hi = (int)(sizeof(kEmojiPresentation) /
+                 sizeof(kEmojiPresentation[0])) -
+           1;
+  while (lo <= hi) {
+    int mid = (lo + hi) / 2;
+    if (cp < kEmojiPresentation[mid].lo)
+      hi = mid - 1;
+    else if (cp > kEmojiPresentation[mid].hi)
+      lo = mid + 1;
+    else
+      return true;
+  }
+  return false;
+}
+
+// Scale a bitmap by `factor` (target dims = round(src * factor)).
+// channels is 1 (coverage) or 4 (BGRA, channel 3 = alpha). Downscale
+// uses a box average (alpha-weighted for BGRA so translucent edges
+// stay clean); upscale uses bilinear on premultiplied values. The
+// source pitch is in bytes. Returns false when the target would be
+// empty.
+bool scaleBitmap(const uint8_t* src, int sw, int sh, int srcPitch,
+                 int channels, float factor, std::vector<uint8_t>& dst,
+                 int& dw, int& dh) {
+  dw = (int)lroundf((float)sw * factor);
+  dh = (int)lroundf((float)sh * factor);
+  if (dw <= 0 || dh <= 0 || !src)
+    return false;
+  dst.assign((size_t)dw * (size_t)dh * (size_t)channels, 0);
+  if (factor == 1.0f) {
+    for (int r = 0; r < dh; r++)
+      memcpy(dst.data() + (size_t)r * dw * channels,
+             src + (size_t)r * srcPitch, (size_t)dw * channels);
+    return true;
+  }
+  if (factor < 1.0f) {
+    // Box average: each target pixel covers a (1/factor) x (1/factor)
+    // source box. BGRA channels are averaged premultiplied by alpha,
+    // then unpremultiplied by the averaged alpha.
+    for (int y = 0; y < dh; y++) {
+      const int y0 = (int)floorf((float)y / factor);
+      const int y1 = std::min(sh, (int)ceilf((float)(y + 1) / factor));
+      for (int x = 0; x < dw; x++) {
+        const int x0 = (int)floorf((float)x / factor);
+        const int x1 = std::min(sw, (int)ceilf((float)(x + 1) / factor));
+        float sum[4] = {0, 0, 0, 0};
+        float sumA = 0;
+        const float n = (float)((y1 - y0) * (x1 - x0));
+        for (int sy = y0; sy < y1; sy++) {
+          for (int sx = x0; sx < x1; sx++) {
+            const uint8_t* p =
+                src + (size_t)sy * srcPitch + (size_t)sx * channels;
+            const float a =
+                channels == 4 ? (float)p[3] / 255.0f : 1.0f;
+            for (int c = 0; c < channels; c++)
+              sum[c] += (float)p[c] * (channels == 4 && c < 3 ? a : 1.0f);
+            sumA += a;
+          }
+        }
+        uint8_t* d = dst.data() + ((size_t)y * dw + x) * channels;
+        if (channels == 4) {
+          const float aAvg = n > 0 ? sumA / n : 0;
+          d[3] = (uint8_t)lroundf(aAvg * 255.0f);
+          for (int c = 0; c < 3; c++)
+            d[c] = (uint8_t)(aAvg > 0
+                                 ? lroundf((sum[c] / n) / aAvg)
+                                 : 0);
+        } else {
+          d[0] = (uint8_t)lroundf(n > 0 ? sum[0] / n : 0);
+        }
+      }
+    }
+    return true;
+  }
+  // Upscale: bilinear on premultiplied values.
+  for (int y = 0; y < dh; y++) {
+    const float sy = ((float)y + 0.5f) / factor - 0.5f;
+    const int y0 = std::max(0, (int)floorf(sy));
+    const int y1 = std::min(sh - 1, y0 + 1);
+    const float fy = std::min(1.0f, std::max(0.0f, sy - (float)y0));
+    for (int x = 0; x < dw; x++) {
+      const float sx = ((float)x + 0.5f) / factor - 0.5f;
+      const int x0 = std::max(0, (int)floorf(sx));
+      const int x1 = std::min(sw - 1, x0 + 1);
+      const float fx = std::min(1.0f, std::max(0.0f, sx - (float)x0));
+      float v[2][2][4] = {};
+      for (int j = 0; j < 2; j++) {
+        for (int i = 0; i < 2; i++) {
+          const uint8_t* p = src + (size_t)(j ? y1 : y0) * srcPitch +
+                             (size_t)(i ? x1 : x0) * channels;
+          const float a =
+              channels == 4 ? (float)p[3] / 255.0f : 1.0f;
+          for (int c = 0; c < channels; c++)
+            v[j][i][c] =
+                (float)p[c] * (channels == 4 && c < 3 ? a : 1.0f);
+          v[j][i][3] = channels == 4 ? a : v[j][i][3];
+        }
+      }
+      // Interpolated alpha (0..1) first; RGB values are
+      // premultiplied, so unpremultiply by it.
+      const float aTop = channels == 4
+                             ? v[0][0][3] * (1 - fx) + v[0][1][3] * fx
+                             : 1.0f;
+      const float aBot = channels == 4
+                             ? v[1][0][3] * (1 - fx) + v[1][1][3] * fx
+                             : 1.0f;
+      const float aAvg = aTop * (1 - fy) + aBot * fy;
+      uint8_t* d = dst.data() + ((size_t)y * dw + x) * channels;
+      for (int c = 0; c < channels; c++) {
+        const float top = v[0][0][c] * (1 - fx) + v[0][1][c] * fx;
+        const float bot = v[1][0][c] * (1 - fx) + v[1][1][c] * fx;
+        float val = top * (1 - fy) + bot * fy;
+        if (channels == 4 && c < 3)
+          val = aAvg > 0 ? val / aAvg : 0;
+        if (channels == 4 && c == 3)
+          val *= 255.0f;
+        d[c] = (uint8_t)lroundf(std::min(255.0f, std::max(0.0f, val)));
+      }
+    }
+  }
+  return true;
+}
 
 // Decode one UTF-8 codepoint. Returns bytes consumed (1 on bad input).
 size_t utf8Decode(const std::string& s, size_t i, uint32_t& cp) {
@@ -129,6 +358,20 @@ Painter::Painter(int width, int height) : width_(width), height_(height) {
     FT_Face monoBold = nullptr;
     if (FT_New_Face(lib, kFontMonoBold, 0, &monoBold) == 0)
       ftFaceMonoBold_ = monoBold;
+    // Shared font registry (emoji + bundled app fonts): created on
+    // the library the Painter owns. The emoji face loads through it
+    // — optional, as before: its absence must not clear fontReady_
+    // and must not fail the painter. The font file is staged by the
+    // image build; until then (or when the override points at a
+    // missing file) emoji codepoints render as today.
+    registry_ = std::make_unique<FontRegistry>();
+    registry_->init(lib);
+    const char* emojiEnv = getenv("SEVYN_EMOJI_FONT");
+    const char* emojiPath =
+        (emojiEnv && *emojiEnv) ? emojiEnv : kFontEmoji;
+    if (!registry_->loadFile(emojiPath, /*isEmoji=*/true))
+      logLine("PAINTER no emoji face at %s (emoji render as blank)",
+              emojiPath);
     fontReady_ = ftFace_ != nullptr;
     if (!fontReady_)
       logLine("PAINTER no usable font (regular face failed to load)");
@@ -188,12 +431,23 @@ Painter::~Painter() {
     FT_Done_Face(static_cast<FT_Face>(ftFaceMonoBold_));
   if (ftFaceMono_)
     FT_Done_Face(static_cast<FT_Face>(ftFaceMono_));
+  // The registry frees its faces first, while the library is alive.
+  registry_.reset();
   if (ftLibrary_)
     FT_Done_FreeType(static_cast<FT_Library>(ftLibrary_));
   if (pixels_)
     munmap(pixels_, size_);
   if (shmFd_ >= 0)
     close(shmFd_);
+}
+
+void Painter::loadBundledFonts(const std::string& bundleDir) {
+  if (!registry_ || bundleDir.empty())
+    return;
+  int n = registry_->loadDir(bundleDir + "/assets/fonts");
+  if (n > 0)
+    logLine("PAINTER loaded %d bundled font(s) from %s/assets/fonts", n,
+            bundleDir.c_str());
 }
 
 void Painter::blendPixel(int px, int py, uint32_t color, uint8_t coverage) {
@@ -225,6 +479,32 @@ void Painter::blendPixel(int px, int py, uint32_t color, uint8_t coverage) {
   uint8_t g = (uint8_t)((sg * eff + dg * (255 - eff)) / 255);
   uint8_t b = (uint8_t)((sb * eff + db * (255 - eff)) / 255);
   *dst = ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
+}
+
+void Painter::blendPixelRgba(int px, int py, uint8_t r, uint8_t g,
+                             uint8_t b, uint8_t a) {
+  if (px < 0 || py < 0 || px >= width_ || py >= height_ || !pixels_ ||
+      a == 0)
+    return;
+  if (!clips_.empty()) {
+    const Clip& c = clips_.back();
+    if (px < c.x || py < c.y || px >= c.x + c.w || py >= c.y + c.h)
+      return;
+  }
+  uint32_t* dst = reinterpret_cast<uint32_t*>(pixels_ + (size_t)py * stride() +
+                                               (size_t)px * 4);
+  if (a == 255) {
+    *dst = ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
+    return;
+  }
+  uint32_t cur = *dst;
+  uint8_t dr = (uint8_t)((cur >> 16) & 0xff);
+  uint8_t dg = (uint8_t)((cur >> 8) & 0xff);
+  uint8_t db = (uint8_t)(cur & 0xff);
+  uint8_t nr = (uint8_t)((r * a + dr * (255 - a)) / 255);
+  uint8_t ng = (uint8_t)((g * a + dg * (255 - a)) / 255);
+  uint8_t nb = (uint8_t)((b * a + db * (255 - a)) / 255);
+  *dst = ((uint32_t)nr << 16) | ((uint32_t)ng << 8) | nb;
 }
 
 void Painter::fillRect(float fx, float fy, float fw, float fh, uint32_t color,
@@ -274,7 +554,8 @@ void Painter::beginFrame(uint32_t bg) {
 }
 
 const Painter::Glyph* Painter::glyphFor(uint32_t cp, float size,
-                                        bool bold, bool mono) {
+                                        bool bold, bool mono,
+                                        const std::string& family) {
   // Face selection: (mono, bold) picks one of four faces, falling
   // back toward the proportional regular face when a face failed to
   // load — mono text never measures 0 wide for a missing mono face.
@@ -295,16 +576,55 @@ const Painter::Glyph* Painter::glyphFor(uint32_t cp, float size,
   const bool isMono = face == static_cast<FT_Face>(ftFaceMono_) ||
       face == static_cast<FT_Face>(ftFaceMonoBold_);
   float px = ceilf(size);
-  float& lastSize = isMono
-      ? (isBold ? glyphSizeMonoBold_ : glyphSizeMono_)
-      : (isBold ? glyphSizeBold_ : glyphSizeRegular_);
-  if (lastSize != px) {
-    FT_Set_Pixel_Sizes(face, 0, (FT_UInt)px);
-    lastSize = px;
+  // Registered-family face (icon fonts): chosen when the family names
+  // a loaded face that covers the codepoint. Icon glyphs are
+  // monochrome PUA glyphs in the text color (the coverage path), so
+  // the face needs no color handling — and a family face that lacks
+  // the codepoint falls through to the system faces below instead of
+  // rendering DejaVu's .notdef box.
+  FT_Face famFace = nullptr;
+  uint8_t famId = 0;
+  if (!family.empty() && registry_) {
+    famFace = static_cast<FT_Face>(registry_->find(family));
+    if (famFace && FT_Get_Char_Index(famFace, cp) == 0)
+      famFace = nullptr;
+    else if (famFace)
+      famId = registry_->familyId(family);
   }
+  // Emoji face choice. DejaVu carries monochrome glyphs for a
+  // surprising number of emoji codepoints (the whole U+1F600 smiley
+  // block, U+2764, ... — ~180 of the Fluent set), so "system face
+  // first, emoji on miss" would render those as monochrome outlines
+  // instead of color emoji. The rule is the platform one: a
+  // codepoint that defaults to emoji presentation (Unicode
+  // Emoji_Presentation) goes to the emoji face first when the face
+  // has it; everything else goes to the system face first, and only
+  // falls back to the emoji face when the system face has no glyph —
+  // so text symbols the emoji font also covers (U+00A9, U+2600,
+  // U+2605, ...) keep rendering as text. A codepoint neither face
+  // has renders as the old empty glyph instead of DejaVu's .notdef
+  // box.
+  FT_Face emojiFace =
+      registry_ ? static_cast<FT_Face>(registry_->emojiFace()) : nullptr;
+  const bool emojiHas =
+      emojiFace != nullptr && FT_Get_Char_Index(emojiFace, cp) != 0;
+  const bool dejaVuHas = FT_Get_Char_Index(face, cp) != 0;
+  const bool fromEmoji =
+      (emojiHas && isEmojiPresentation(cp)) || (!dejaVuHas && emojiHas);
+  // The emoji rule wins over the family face: an icon family naming
+  // an emoji-presentation codepoint is a data error, and the emoji
+  // face is the platform rule. In practice icon families only ever
+  // carry PUA codepoints, which DejaVu lacks, so the family branch is
+  // what renders them.
+  const bool fromFamily = famFace != nullptr && !fromEmoji;
+  // Cache key: (bold, mono, fromEmoji) in bits 56-58, the family id
+  // in bits 48-55, px in bits 32-47, cp in bits 0-31. px is ceilf(size)
+  // — a font size — so it never reaches bit 48; the family id never
+  // collides with it.
   uint64_t key = ((uint64_t)(isBold ? 1 : 0) << 56) |
       ((uint64_t)(isMono ? 1 : 0) << 57) |
-      ((uint64_t)(uint32_t)px << 32) | cp;
+      ((uint64_t)(fromEmoji ? 1 : 0) << 58) |
+      ((uint64_t)famId << 48) | ((uint64_t)(uint32_t)px << 32) | cp;
   auto it = glyphCache_.find(key);
   if (it != glyphCache_.end())
     return &it->second;
@@ -314,6 +634,30 @@ const Painter::Glyph* Painter::glyphFor(uint32_t cp, float size,
   if (glyphCache_.size() >= 8192)
     glyphCache_.clear();
   Glyph g;
+  if (fromEmoji) {
+    g = loadEmojiGlyph(cp, px);
+  } else if (fromFamily) {
+    g = loadCoverageGlyph(famFace, cp, px);
+  } else if (dejaVuHas) {
+    g = loadCoverageGlyph(face, cp, px);
+  }
+  // A failed load caches as an empty zero-advance glyph, so a missing
+  // codepoint is not re-loaded on every present.
+  auto inserted = glyphCache_.emplace(key, std::move(g));
+  return &inserted.first->second;
+}
+
+Painter::Glyph Painter::loadCoverageGlyph(void* facePtr, uint32_t cp,
+                                         float px) {
+  Glyph g;
+  FT_Face face = static_cast<FT_Face>(facePtr);
+  if (!face)
+    return g;
+  float& lastSize = glyphSizeFaces_[facePtr];
+  if (lastSize != px) {
+    FT_Set_Pixel_Sizes(face, 0, (FT_UInt)px);
+    lastSize = px;
+  }
   if (FT_Load_Char(face, cp, FT_LOAD_RENDER) == 0) {
     FT_GlyphSlot s = face->glyph;
     g.advance = (int)(s->advance.x >> 6);
@@ -330,15 +674,59 @@ const Painter::Glyph* Painter::glyphFor(uint32_t cp, float size,
                src + (size_t)r * s->bitmap.pitch, (size_t)g.width);
     }
   }
-  // A failed load caches as an empty zero-advance glyph, so a missing
-  // codepoint is not re-loaded on every present.
-  auto inserted = glyphCache_.emplace(key, std::move(g));
-  return &inserted.first->second;
+  return g;
+}
+
+Painter::Glyph Painter::loadEmojiGlyph(uint32_t cp, float px) {
+  Glyph g;
+  FT_Face emoji =
+      registry_ ? static_cast<FT_Face>(registry_->emojiFace()) : nullptr;
+  if (!emoji)
+    return g;
+  const int emojiStrikePpem_ =
+      registry_ ? registry_->emojiStrikePpem() : 0;
+  if (emojiStrikePpem_ > 0) {
+    // Bitmap face: only the strike size renders. Set it once, then
+    // scale the strike bitmap to the requested size.
+    if (glyphSizeEmoji_ != (float)emojiStrikePpem_) {
+      FT_Set_Pixel_Sizes(emoji, 0, (FT_UInt)emojiStrikePpem_);
+      glyphSizeEmoji_ = (float)emojiStrikePpem_;
+    }
+  } else if (glyphSizeEmoji_ != px) {
+    // Outline face: render at the requested size directly.
+    FT_Set_Pixel_Sizes(emoji, 0, (FT_UInt)px);
+    glyphSizeEmoji_ = px;
+  }
+  if (FT_Load_Char(emoji, cp, FT_LOAD_RENDER | FT_LOAD_COLOR) != 0)
+    return g;
+  FT_GlyphSlot s = emoji->glyph;
+  const float factor =
+      emojiStrikePpem_ > 0 ? px / (float)emojiStrikePpem_ : 1.0f;
+  const int srcW = (int)s->bitmap.width;
+  const int srcH = (int)s->bitmap.rows;
+  if (srcW <= 0 || srcH <= 0 || !s->bitmap.buffer)
+    return g;
+  const bool isBgra = s->bitmap.pixel_mode == FT_PIXEL_MODE_BGRA;
+  const int channels = isBgra ? 4 : 1;
+  int dw = 0, dh = 0;
+  std::vector<uint8_t> scaled;
+  if (!scaleBitmap(s->bitmap.buffer, srcW, srcH, (int)s->bitmap.pitch,
+                   channels, factor, scaled, dw, dh))
+    return g;
+  g.advance = (int)lroundf((float)(s->advance.x >> 6) * factor);
+  g.bitmapLeft = (int)lroundf((float)s->bitmap_left * factor);
+  g.bitmapTop = (int)lroundf((float)s->bitmap_top * factor);
+  g.width = dw;
+  g.height = dh;
+  g.bitmap = std::move(scaled);
+  g.isColor = isBgra;
+  return g;
 }
 
 const Painter::GlyphBitmap* Painter::glyphBitmap(uint32_t cp, float size,
-                                                 bool bold, bool mono) {
-  const Glyph* g = glyphFor(cp, size, bold, mono);
+                                                 bool bold, bool mono,
+                                                 const std::string& family) {
+  const Glyph* g = glyphFor(cp, size, bold, mono, family);
   if (!g)
     return nullptr;
   glyphBitmapScratch_.advance = g->advance;
@@ -348,6 +736,7 @@ const Painter::GlyphBitmap* Painter::glyphBitmap(uint32_t cp, float size,
   glyphBitmapScratch_.height = g->height;
   glyphBitmapScratch_.bitmap =
       g->bitmap.empty() ? nullptr : g->bitmap.data();
+  glyphBitmapScratch_.isColor = g->isColor;
   return &glyphBitmapScratch_;
 }
 
@@ -504,7 +893,8 @@ std::unordered_map<std::string, uint64_t> Painter::liveVideoSeqs() {
 }
 
 float Painter::measureTextWidth(const std::string& text, float size,
-                                bool bold, float tracking, bool mono) {
+                                bool bold, float tracking, bool mono,
+                                const std::string& family) {
   float w = 0;
   size_t i = 0;
   while (i < text.size()) {
@@ -512,7 +902,7 @@ float Painter::measureTextWidth(const std::string& text, float size,
     i += utf8Decode(text, i, cp);
     if (cp == '\n')
       break;
-    const Glyph* g = glyphFor(cp, size, bold, mono);
+    const Glyph* g = glyphFor(cp, size, bold, mono, family);
     if (g)
       w += (float)g->advance + tracking;
   }
@@ -522,7 +912,7 @@ float Painter::measureTextWidth(const std::string& text, float size,
 float Painter::measureTextHeight(const std::string& text, float size,
                                  bool bold, float maxWidth,
                                  float lineHeight, float tracking,
-                                 bool mono) {
+                                 bool mono, const std::string& family) {
   // One line height, or the wrapped height when maxWidth wraps.
   // lineHeight is the caller's per-line height (px); 0 keeps the
   // legacy 1.25 x size factor the C++ paths used before the system
@@ -536,7 +926,7 @@ float Painter::measureTextHeight(const std::string& text, float size,
   size_t i = 0;
   std::string word;
   auto flushWord = [&](bool last) {
-    float ww = measureTextWidth(word, size, bold, tracking, mono);
+    float ww = measureTextWidth(word, size, bold, tracking, mono, family);
     if (w > 0 && w + ww > maxWidth) {
       lines++;
       w = ww;
@@ -558,7 +948,7 @@ float Painter::measureTextHeight(const std::string& text, float size,
     }
     if (cp == ' ') {
       flushWord(false);
-      w += measureTextWidth(" ", size, bold, tracking, mono);
+      w += measureTextWidth(" ", size, bold, tracking, mono, family);
       i += n;
       continue;
     }
@@ -587,7 +977,8 @@ void Painter::drawText(const DrawOp& op) {
   for (size_t li = 0; li < lines.size(); li++) {
     const std::string& line = lines[li];
     float lw = measureTextWidth(line, op.fontSize, op.fontBold,
-                                op.letterSpacing, op.fontMono);
+                                op.letterSpacing, op.fontMono,
+                                op.fontFamily);
     float lx = op.x;
     if (op.align == 1)
       lx = op.x + (op.w - lw) / 2;
@@ -601,16 +992,32 @@ void Painter::drawText(const DrawOp& op) {
       i += utf8Decode(line, i, cp);
       // Blit the cached rasterization: glyphFor loads + renders only
       // on first use of this (face, size, codepoint).
-      const Glyph* g = glyphFor(cp, op.fontSize, op.fontBold, op.fontMono);
+      const Glyph* g =
+          glyphFor(cp, op.fontSize, op.fontBold, op.fontMono, op.fontFamily);
       if (!g)
         continue;
       int gx = (int)floorf(penX) + g->bitmapLeft;
       int gy = (int)floorf(baseline) - g->bitmapTop;
-      for (int row = 0; row < g->height; row++) {
-        for (int col = 0; col < g->width; col++) {
-          uint8_t cov = g->bitmap[(size_t)row * g->width + col];
-          if (cov)
-            blendPixel(gx + col, gy + row, op.color, cov);
+      if (g->isColor) {
+        // Color glyph: blit the stored BGRA bytes directly with no
+        // text-color tint — the bitmap's own colors are the output.
+        // BGRA byte order: [B, G, R, A].
+        for (int row = 0; row < g->height; row++) {
+          for (int col = 0; col < g->width; col++) {
+            const uint8_t* px4 =
+                g->bitmap.data() + ((size_t)row * g->width + col) * 4;
+            if (px4[3])
+              blendPixelRgba(gx + col, gy + row, px4[2], px4[1], px4[0],
+                             px4[3]);
+          }
+        }
+      } else {
+        for (int row = 0; row < g->height; row++) {
+          for (int col = 0; col < g->width; col++) {
+            uint8_t cov = g->bitmap[(size_t)row * g->width + col];
+            if (cov)
+              blendPixel(gx + col, gy + row, op.color, cov);
+          }
         }
       }
       penX += (float)g->advance + op.letterSpacing;

@@ -1100,6 +1100,10 @@ class RnHost {
   // the main loop drains them outside any present); also a no-op
   // when there is no fabric runtime.
   std::string readRenderer() const;
+  // The bundle's dir (dirname of the .hbc path — the loader extracts
+  // the whole bundle tree into the app dir, so the manifest and the
+  // bundled fonts live here). "" when the bundle path has no slash.
+  std::string bundleDir() const;
   void induceFabricBeat();
   void drainAnimationFrames();
   bool hasPermission(const std::string& name) const {
@@ -1737,6 +1741,7 @@ std::vector<DrawOp> RnHost::parseOps(jsi::Runtime& rt,
       op.lineHeight = num("lineHeight", 0);
       op.letterSpacing = num("letterSpacing", 0);
       op.fontMono = jsBool(rt, jsProp(rt, o, "mono"), false);
+      op.fontFamily = jsString(rt, jsProp(rt, o, "family"));
       std::string a = jsString(rt, jsProp(rt, o, "align"));
       op.align = a == "center" ? 1 : (a == "right" ? 2 : 0);
     }
@@ -1890,7 +1895,7 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
              logLine("JS %s", jsString(rt, args[0]).c_str());
            return jsi::Value::undefined();
          });
-  hostFn("measureText", 7,
+  hostFn("measureText", 8,
          [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
                 size_t count) {
            jsi::Object o(rt);
@@ -1910,6 +1915,9 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
                  ? (float)args[5].asNumber()
                  : 0;
              bool mono = count >= 7 && jsBool(rt, args[6], false);
+             // Optional: the resolved fontFamily ("": system faces).
+             std::string family =
+                 count >= 8 && args[7].isString() ? jsString(rt, args[7]) : "";
              if (headless_ || !wayland_) {
                // No painter without a surface: approximate with the
                // average glyph width the mock harness uses (0.6em).
@@ -1922,9 +1930,9 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
                h = lineH > 0 ? lineH : size * 1.2f;
              } else {
                w = wayland_->painter().measureTextWidth(text, size, bold,
-                                                        tracking, mono);
+                                                        tracking, mono, family);
                h = wayland_->painter().measureTextHeight(
-                   text, size, bold, maxW, lineH, tracking, mono);
+                   text, size, bold, maxW, lineH, tracking, mono, family);
              }
            }
            o.setProperty(rt, "width", w);
@@ -4104,7 +4112,8 @@ void RnHost::dumpHeadlessOps(const std::vector<DrawOp>& ops, uint32_t bg) {
         << "\",\"fontSize\":" << op.fontSize
         << ",\"lineHeight\":" << op.lineHeight
         << ",\"letterSpacing\":" << op.letterSpacing
-        << ",\"mono\":" << (op.fontMono ? "true" : "false");
+        << ",\"mono\":" << (op.fontMono ? "true" : "false")
+        << ",\"family\":\"" << jsonEscape(op.fontFamily) << "\"";
     }
     if (op.kind == DrawOp::Kind::Image)
       j << ",\"asset\":\"" << jsonEscape(op.asset) << "\"";
@@ -4426,6 +4435,12 @@ void RnHost::fireDueHeadlessInput() {
   }
 }
 
+std::string RnHost::bundleDir() const {
+  size_t slash = bundle_.find_last_of('/');
+  return slash == std::string::npos ? std::string()
+                                    : bundle_.substr(0, slash);
+}
+
 std::string RnHost::readRenderer() const {
   if (!rendererOverride_.empty()) {
     if (rendererOverride_ == "reconciler" || rendererOverride_ == "fabric")
@@ -4510,6 +4525,13 @@ int RnHost::run() {
   width_ = wayland_->width();
   height_ = wayland_->height();
   }
+  // Bundled fonts: the Wayland painters (both buffers) load the
+  // bundle's assets/fonts/*.ttf into their registries now, before
+  // any measure or paint — so the first commit already renders
+  // icon glyphs instead of blank. Headless has no Wayland; the
+  // Fabric measurement painter loads the same dir below.
+  if (wayland_)
+    wayland_->loadBundledFonts(bundleDir());
   // P3: the lock is engaged by now (the Wayland constructor waits
   // for the compositor's `locked`) — the --die-after-ms test hook
   // counts from here.
@@ -4665,6 +4687,12 @@ int RnHost::run() {
     // headless ops dump exactly like a reconciler commit.
     fabric_->setPresentCallback(
         [this](const std::vector<DrawOp>& ops, uint32_t bg) { doPresent(ops, bg); });
+    // Bundled fonts for the Fabric measurement painter (the Wayland
+    // painters loaded the same dir above, or — headless — there are
+    // no Wayland painters and this is the only load). Before the
+    // bundle evaluates, so the first measure already resolves icon
+    // families.
+    fabric_->loadBundledFonts(bundleDir());
   }
 
   // Load the bundle (Hermes bytecode). A throwing bundle fails here

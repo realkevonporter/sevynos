@@ -965,6 +965,11 @@ void FabricRuntime::drainAnimationFrames() {
     impl_->frameClock->drainPendingFrames();
 }
 
+void FabricRuntime::loadBundledFonts(const std::string& bundleDir) {
+  if (impl_ && impl_->textLayoutManager)
+    impl_->textLayoutManager->loadBundledFonts(bundleDir);
+}
+
 facebook::jsi::Value FabricRuntime::getTurboModule(
     facebook::jsi::Runtime& runtime, const std::string& name) {
   using namespace facebook::react;

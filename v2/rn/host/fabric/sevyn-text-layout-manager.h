@@ -19,7 +19,8 @@
 // HEADLESS: the host has no Wayland and no Painter in headless mode,
 // so this class owns its OWN measurement Painter (1x1 — memfd + mmap
 // work headless, no Wayland needed; the font faces load from the
-// DejaVu paths). It is never presented; it exists only to measure.
+// DejaVu paths, plus any bundled fonts the host loads with
+// loadBundledFonts). It is never presented; it exists only to measure.
 // The font MUST be present for a real wrap: without a font,
 // measureTextWidth returns 0 for every word, so nothing wraps and the
 // height is one line. (fonts-dejavu-core is installed in the
@@ -66,9 +67,21 @@ class SevynTextLayoutManager final : public facebook::react::TextLayoutManager {
   // Direct text-width measurement (W6 TextInput cursor/selection):
   // the painter's exact width for one unwrapped string — no
   // word-wrap, so runs of spaces measure exactly (measure() goes
-  // through wrapLines, which collapses them).
-  float measureTextWidth(const std::string& text, float size, bool bold) const {
-    return painter_->measureTextWidth(text, size, bold);
+  // through wrapLines, which collapses them). family names a
+  // registered face (see Painter::measureTextWidth); "" is the
+  // system faces.
+  float measureTextWidth(const std::string& text, float size, bool bold,
+                         const std::string& family = "") const {
+    return painter_->measureTextWidth(text, size, bold, 0, false, family);
+  }
+
+  // Load the bundle's fonts into the measurement painter's registry
+  // (see Painter::loadBundledFonts). The host calls this once per
+  // bundle, before it evaluates, so measure and paint agree on every
+  // family.
+  void loadBundledFonts(const std::string& bundleDir) {
+    if (painter_)
+      painter_->loadBundledFonts(bundleDir);
   }
 
  private:

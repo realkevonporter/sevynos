@@ -201,10 +201,12 @@ std::vector<sevyn::DrawOp> SevynMount::buildOps(uint32_t& bg) const {
   return ops;
 }
 
-float SevynMount::measureTextWidth(const std::string& text, float fontSize, bool bold) const {
+float SevynMount::measureTextWidth(const std::string& text, float fontSize,
+                                   bool bold,
+                                   const std::string& family) const {
   if (textLayoutManager_ == nullptr || text.empty())
     return 0;
-  return textLayoutManager_->measureTextWidth(text, fontSize, bold);
+  return textLayoutManager_->measureTextWidth(text, fontSize, bold, family);
 }
 
 // Fix 1 — ScrollView in Fabric (see sevyn-mount.h). The offset lives
@@ -359,6 +361,7 @@ void SevynMount::emitTextInput(
   std::string stateText;
   float fontSize = kDefaultFontSize;
   bool bold = false;
+  std::string family;
   uint32_t color = 0x000000ff;
   auto* concreteState = dynamic_cast<
       const facebook::react::ConcreteState<facebook::react::TextInputState>*>(
@@ -371,6 +374,8 @@ void SevynMount::emitTextInput(
       stateText += fragment.string;
       fontSize = std::max(fontSize, fontSizeOf(fragment.textAttributes));
       bold = bold || isBold(fragment.textAttributes);
+      if (family.empty())
+        family = fragment.textAttributes.fontFamily;
       if (fragment.textAttributes.foregroundColor) {
         color = colorToRgba(*fragment.textAttributes.foregroundColor);
         break;
@@ -435,7 +440,7 @@ void SevynMount::emitTextInput(
       return 0.0f;
     return measureTextWidth(
         shownText.substr(0, utf8ByteOffsetForCodePoint(shownText, cpCount)),
-        fontSize, bold);
+        fontSize, bold, family);
   };
   float cursorPrefixW = focused ? prefixWidth(cursorCp) : 0;
   // Horizontal scroll: the caret stays visible; the text shifts left
@@ -477,11 +482,12 @@ void SevynMount::emitTextInput(
     op.kind = sevyn::DrawOp::Kind::Text;
     op.x = textX - scrollOffset;
     op.y = textY;
-    op.w = measureTextWidth(shownText, fontSize, bold);
+    op.w = measureTextWidth(shownText, fontSize, bold, family);
     op.h = lineHeight;
     op.text = shownText;
     op.fontSize = fontSize;
     op.fontBold = bold;
+    op.fontFamily = family;
     op.color = color;
     op.align = 0;
     op.nodeId = -1;
@@ -706,10 +712,13 @@ void SevynMount::emitNode(
         // correct, and those are what the mount uses.
         float fontSize = kDefaultFontSize;
         bool bold = false;
+        std::string family;
         uint32_t color = 0x000000ff;
         for (const auto& fragment : attributedString.getFragments()) {
           fontSize = std::max(fontSize, fontSizeOf(fragment.textAttributes));
           bold = bold || isBold(fragment.textAttributes);
+          if (family.empty())
+            family = fragment.textAttributes.fontFamily;
           if (fragment.textAttributes.foregroundColor) {
             color = colorToRgba(*fragment.textAttributes.foregroundColor);
             break;
@@ -727,6 +736,7 @@ void SevynMount::emitNode(
           op.text = line.text;
           op.fontSize = fontSize;
           op.fontBold = bold;
+          op.fontFamily = family;
           op.color = color;
           op.align = 0;
           op.nodeId = -1;

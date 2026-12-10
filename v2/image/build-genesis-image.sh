@@ -803,7 +803,7 @@ else
   [ -f "$BUILD_TMP/tokrah/app.js" ] || { echo "error: tokrah bundle not built" >&2; exit 1; }
   "$PREFIX/bin/hermesc" -emit-binary -out "$BUILD_TMP/tokrah/app.hbc" "$BUILD_TMP/tokrah/app.js"
   [ -f "$BUILD_TMP/tokrah/app.hbc" ] || { echo "error: tokrah hbc not compiled" >&2; exit 1; }
-  python3 "$ROOT/tokrah/make-tokrah-bundle.py" --hbc "$BUILD_TMP/tokrah/app.hbc" --version "$TOKRAH_VERSION" --renderer fabric --out "$BUILD_TMP/pristine" --staged-hbc "$BUILD_TMP/tokrah-staged/tokrah.hbc"
+  python3 "$ROOT/tokrah/make-tokrah-bundle.py" --hbc "$BUILD_TMP/tokrah/app.hbc" --version "$TOKRAH_VERSION" --renderer fabric --out "$BUILD_TMP/pristine" --staged-hbc "$BUILD_TMP/tokrah-staged/tokrah.hbc" --fonts-dir "$TOKRAH_APP/node_modules/@expo/vector-icons/build/vendor/react-native-vector-icons/Fonts"
   [ -f "$BUILD_TMP/pristine/tokrah.sevyn" ] || { echo "error: tokrah.sevyn not packaged" >&2; exit 1; }
 fi
 
@@ -1538,6 +1538,16 @@ for d in \
     echo "warning: $SYSROOT/$d not found, skipping" >&2
   fi
 done
+# Emoji font (SevynOS-owned, MIT — Microsoft fluentui-emoji; license
+# in v2/image/fonts/LICENSE-FLUENT.txt): SevynEmoji.ttf is committed
+# in the repo (18,441,064 bytes, 1,372 glyphs, CBDT 128 ppem strike —
+# Kevon decided to keep the full size 2026-12-10). It is not a Debian
+# package, so it cannot come from the sysroot like DejaVu; it is
+# staged like the repo-owned wallpapers (cp $ROOT/..., fail loudly).
+# The host painter loads it by default at this path.
+[ -f "$ROOT/image/fonts/SevynEmoji.ttf" ] || { echo "error: missing emoji font $ROOT/image/fonts/SevynEmoji.ttf" >&2; exit 1; }
+mkdir -p "$STAGE/usr/share/fonts/truetype/emoji"
+cp "$ROOT/image/fonts/SevynEmoji.ttf" "$STAGE/usr/share/fonts/truetype/emoji/FluentEmoji3D.ttf"
 # M12 Genesis: the Mesa EGL platform plugin (libEGL_mesa.so.0) is
 # dlopened by libEGL, so ldd never sees it and the copy-closure
 # misses it — copy it explicitly and fail loudly without it. The

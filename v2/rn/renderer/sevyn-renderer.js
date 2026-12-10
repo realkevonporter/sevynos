@@ -342,6 +342,11 @@ function fontOf(inst) {
           st.letterSpacing != null ? Number(st.letterSpacing) : trackingForSize(size),
         mono:
           st.fontFamily != null && MONO_FAMILIES.has(String(st.fontFamily).toLowerCase()),
+        // Raw family, passed through to the host: the painter's
+        // registry resolves it to a face (bundled icon fonts);
+        // "" is the system faces. mono above stays the only thing
+        // the layout path collapses the family to.
+        family: st.fontFamily != null ? String(st.fontFamily) : "",
       };
     }
     n = n.parent;
@@ -358,6 +363,7 @@ function fontOf(inst) {
     lineHeight: tokens.type.body.size * tokens.type.body.lineHeight,
     tracking: trackingForSize(tokens.type.body.size),
     mono: false,
+    family: "",
   };
 }
 
@@ -373,6 +379,7 @@ function measureFont(text, font, maxW) {
     font.lineHeight,
     font.tracking,
     font.mono,
+    font.family,
   );
 }
 
@@ -726,6 +733,7 @@ function emitInstance(inst, ox, oy, ops, clip) {
         lineHeight: font.lineHeight,
         letterSpacing: font.tracking,
         mono: font.mono,
+        family: font.family,
         color: font.color,
         align: font.align,
         nodeId,

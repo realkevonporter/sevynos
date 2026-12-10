@@ -43,6 +43,14 @@ struct DrawOp {
   float lineHeight = 0;
   float letterSpacing = 0;
   bool fontMono = false;
+  // RN fontFamily for this text ("" = the system faces). When it
+  // names a face the host registry loaded — a bundled app font such
+  // as "ionicons" — glyphs come from that face (coverage-checked, so
+  // an unknown family or a codepoint the face lacks falls back to
+  // the system faces, never tofu). The emoji face is NOT selected
+  // this way: emoji codepoints are routed by the painter's
+  // emoji-presentation rule, not by fontFamily.
+  std::string fontFamily;
   // Text alignment within (x, y, w): 0 left, 1 centre, 2 right.
   int align = 0;
   // Image: absolute path in the image (assets are staged under /usr/share/sevyn/shell/).

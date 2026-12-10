@@ -130,6 +130,7 @@ jobs:
         run: >-
           sudo apt-get update && sudo apt-get install --yes
           g++ libfreetype-dev libpng-dev libssl-dev pkg-config
+          fonts-dejavu-core
       - name: Compile + run the painter live-video test (fake SHM)
         run: >-
           g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host
@@ -139,6 +140,29 @@ jobs:
           v2/rn/host/test-painter-live-video.cc
           $(pkg-config --libs freetype2 libpng) -lpthread &&
           /tmp/test-painter-live-video
+      # Emoji: the painter's color-glyph path, driven against the
+      # packaged font (v2/image/fonts/SevynEmoji.ttf — the same file
+      # the image stages) and the committed text-rows baseline
+      # (v2/rn/host/testdata/text-rows.raw, captured from
+      # the unpatched tree — text-only rows must stay byte-identical).
+      # The missing-font run proves the graceful fallback. The icon
+      # driver (test-painter-icons.cc) is NOT run here: its fonts
+      # live in Tokrah's node_modules, which this repo cannot see —
+      # it is verified on the KVM box with the real fonts instead.
+      - name: Compile + run the painter emoji test (packaged font)
+        run: >-
+          g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host
+          $(pkg-config --cflags freetype2 libpng)
+          -o /tmp/test-painter-emoji
+          v2/rn/host/painter.cc v2/rn/host/common.cc
+          v2/rn/host/test-painter-emoji.cc
+          $(pkg-config --libs freetype2 libpng) -lpthread &&
+          SEVYN_EMOJI_FONT=v2/image/fonts/SevynEmoji.ttf
+          /tmp/test-painter-emoji /tmp/emoji-test
+          --baseline=v2/rn/host/testdata &&
+          SEVYN_EMOJI_FONT=/nonexistent.ttf
+          /tmp/test-painter-emoji /tmp/emoji-test-no-font
+          --expect-no-emoji --baseline=v2/rn/host/testdata
       - name: Compile + run the image decode test (PNG + JPEG + WebP)
         run: >-
           g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host
