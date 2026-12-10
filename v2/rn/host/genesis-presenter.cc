@@ -97,8 +97,16 @@ const char* kRectFragmentShader =
     "  gl_FragColor = vec4(rgb, u_color.a * a);\n"
     "}\n";
 
-// Textured quad: mode 0 = glyph coverage (GL_ALPHA atlas, tinted),
-// mode 1 = RGBA image.
+// Textured quad: mode 0 = glyph coverage (GL_RGB atlas holding
+// triplicated grayscale, tinted), mode 1 = RGBA image, mode 2/3 =
+// LCD subpixel coverage (L3, two passes — see present()): mode 2
+// cuts the destination by (1 - cov) per channel, mode 3 adds the
+// tint times cov per channel. The two passes compose to the
+// per-channel gamma-correct blend, in plain ES 2.0 with no
+// extensions. Coverage is a linear quantity here (FreeType LCD
+// coverage), so mode 3 decodes the tint to linear when u_linear is
+// set and multiplies by the raw coverage — exactly like mode 0's
+// single pass, but per channel.
 const char* kTexFragmentShader =
     "precision mediump float;\n"
     "varying vec2 v_uv;\n"
@@ -114,13 +122,20 @@ const char* kTexFragmentShader =
     "}\n"
     "void main() {\n"
     "  if (u_mode < 0.5) {\n"
-    "    float cov = texture2D(u_tex, v_uv).a;\n"
+    "    vec3 cov = texture2D(u_tex, v_uv).rgb;\n"
     "    vec3 rgb = u_linear > 0.5 ? srgbToLin(u_tint.rgb) : u_tint.rgb;\n"
-    "    gl_FragColor = vec4(rgb, u_tint.a * cov);\n"
-    "  } else {\n"
+    "    gl_FragColor = vec4(rgb, u_tint.a * cov.r);\n"
+    "  } else if (u_mode < 1.5) {\n"
     "    vec4 tex = texture2D(u_tex, v_uv);\n"
     "    vec3 rgb = u_linear > 0.5 ? srgbToLin(tex.rgb) : tex.rgb;\n"
     "    gl_FragColor = vec4(rgb, tex.a);\n"
+    "  } else if (u_mode < 2.5) {\n"
+    "    vec3 cov = texture2D(u_tex, v_uv).rgb;\n"
+    "    gl_FragColor = vec4(cov, 1.0);\n"
+    "  } else {\n"
+    "    vec3 cov = texture2D(u_tex, v_uv).rgb;\n"
+    "    vec3 rgb = u_linear > 0.5 ? srgbToLin(u_tint.rgb) : u_tint.rgb;\n"
+    "    gl_FragColor = vec4(rgb * cov, 1.0);\n"
     "  }\n"
     "}\n";
 
@@ -385,15 +400,18 @@ bool GenesisPresenter::initGl() {
   blitPos_ = glGetAttribLocation(progBlit_, "a_pos");
   blitUv_ = glGetAttribLocation(progBlit_, "a_uv");
   glGenBuffers(1, &vbo_);
-  // Glyph atlas: one GL_ALPHA texture, coverage bytes.
+  // Glyph atlas: one GL_RGB texture (L3). An LCD glyph's texel is
+  // one subpixel column (R,G,B = the three subpixel coverages of
+  // one pixel); a grayscale glyph is uploaded with its bytes
+  // triplicated, so mode 0 can read .r as the coverage.
   glGenTextures(1, &atlasTex_);
   glBindTexture(GL_TEXTURE_2D, atlasTex_);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-  glTexImage2D(GL_TEXTURE_2D, 0, GL_ALPHA, kAtlasSize, kAtlasSize, 0,
-               GL_ALPHA, GL_UNSIGNED_BYTE, nullptr);
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, kAtlasSize, kAtlasSize, 0,
+               GL_RGB, GL_UNSIGNED_BYTE, nullptr);
   glBindTexture(GL_TEXTURE_2D, 0);
   // Color-glyph atlas: one GL_RGBA texture. Color emoji bitmaps are
   // BGRA bytes; they are swizzled to RGBA on upload (atlasGlyph),
@@ -584,8 +602,8 @@ void GenesisPresenter::clearAtlas() {
   atlasColorY_ = 0;
   atlasColorRowH_ = 0;
   glBindTexture(GL_TEXTURE_2D, atlasTex_);
-  glTexImage2D(GL_TEXTURE_2D, 0, GL_ALPHA, kAtlasSize, kAtlasSize, 0,
-               GL_ALPHA, GL_UNSIGNED_BYTE, nullptr);
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, kAtlasSize, kAtlasSize, 0,
+               GL_RGB, GL_UNSIGNED_BYTE, nullptr);
   glBindTexture(GL_TEXTURE_2D, atlasColorTex_);
   glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, kAtlasSize, kAtlasSize, 0,
                GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
@@ -594,12 +612,14 @@ void GenesisPresenter::clearAtlas() {
 
 bool GenesisPresenter::atlasGlyph(uint32_t cp, float size, bool bold,
                                  bool mono, const std::string& family,
-                                 Painter& textSource, float& u0,
-                                 float& v0, float& u1, float& v1, int& w,
-                                 int& h, int& bitmapLeft, int& bitmapTop,
-                                 int& advance, bool& color) {
+                                 int phase, Painter& textSource,
+                                 float& u0, float& v0, float& u1,
+                                 float& v1, int& w, int& h,
+                                 int& bitmapLeft, int& bitmapTop,
+                                 int& advance26, bool& color, bool& lcd) {
   uint64_t key = ((uint64_t)(bold ? 1 : 0) << 56) |
       ((uint64_t)(mono ? 1 : 0) << 57) |
+      ((uint64_t)(phase & 0x3) << 58) |
       ((uint64_t)(uint32_t)ceilf(size) << 32) | cp;
   for (auto& e : atlas_) {
     if (e.first == key && e.second.family == family) {
@@ -612,21 +632,28 @@ bool GenesisPresenter::atlasGlyph(uint32_t cp, float size, bool bold,
       h = a.h;
       bitmapLeft = a.bitmapLeft;
       bitmapTop = a.bitmapTop;
-      advance = a.advance;
+      advance26 = a.advance26;
       color = a.color;
+      lcd = a.lcd;
       return true;
     }
   }
   const Painter::GlyphBitmap* g =
-      textSource.glyphBitmap(cp, size, bold, mono, family);
+      textSource.glyphBitmap(cp, size, bold, mono, family, phase);
   if (!g)
     return false;
-  advance = g->advance;
+  advance26 = g->advance26;
   bitmapLeft = g->bitmapLeft;
   bitmapTop = g->bitmapTop;
-  w = g->width;
+  // L3: the atlas texel width is the PIXEL width — an LCD glyph's
+  // bitmap is 3 bytes per pixel column (one per subpixel channel),
+  // so w is pixelWidth, not the byte width. A grayscale glyph
+  // (isLcd false — defensive only; the painter renders LCD now)
+  // uploads with its bytes triplicated to RGB.
+  w = g->isLcd ? g->pixelWidth : g->width;
   h = g->height;
   color = g->isColor;
+  lcd = g->isLcd && !color;
   if (w <= 0 || h <= 0) {
     // Space / empty glyph: no pixels, but the advance still applies.
     u0 = v0 = u1 = v1 = 0;
@@ -668,9 +695,25 @@ bool GenesisPresenter::atlasGlyph(uint32_t cp, float size, bool bold,
     }
     glTexSubImage2D(GL_TEXTURE_2D, 0, packX, packY, w, h, GL_RGBA,
                     GL_UNSIGNED_BYTE, rgba.data());
-  } else {
-    glTexSubImage2D(GL_TEXTURE_2D, 0, packX, packY, w, h, GL_ALPHA,
+  } else if (lcd) {
+    // LCD glyph: the bitmap is 3 bytes per pixel column (one per
+    // subpixel channel, R,G,B) and the atlas is GL_RGB, so the
+    // bytes upload directly — one texel per pixel column, no
+    // expansion. Rows are contiguous (row stride = 3*w bytes).
+    glTexSubImage2D(GL_TEXTURE_2D, 0, packX, packY, w, h, GL_RGB,
                     GL_UNSIGNED_BYTE, g->bitmap);
+  } else {
+    // Grayscale glyph (defensive path — the painter renders LCD
+    // now): expand the single coverage byte per pixel to RGB by
+    // triplicating, so mode 0 can read .r as the coverage.
+    std::vector<uint8_t> rgb((size_t)w * h * 3);
+    for (size_t i = 0; i < (size_t)w * h; ++i) {
+      rgb[i * 3 + 0] = g->bitmap[i];
+      rgb[i * 3 + 1] = g->bitmap[i];
+      rgb[i * 3 + 2] = g->bitmap[i];
+    }
+    glTexSubImage2D(GL_TEXTURE_2D, 0, packX, packY, w, h, GL_RGB,
+                    GL_UNSIGNED_BYTE, rgb.data());
   }
   glBindTexture(GL_TEXTURE_2D, 0);
   AtlasEntry a;
@@ -682,8 +725,9 @@ bool GenesisPresenter::atlasGlyph(uint32_t cp, float size, bool bold,
   a.h = h;
   a.bitmapLeft = bitmapLeft;
   a.bitmapTop = bitmapTop;
-  a.advance = advance;
+  a.advance26 = advance26;
   a.color = color;
+  a.lcd = lcd;
   a.family = family;
   atlas_.push_back({key, a});
   u0 = a.u0;
@@ -833,22 +877,44 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
           else if (op.align == 2)
             lx = op.x + op.w - lw;
           float baseline = op.y + (float)li * lineH + op.fontSize;
-          float penX = lx;
+          // L3: the pen is 26.6 fixed point, seeded from the same
+          // measured line origin as Painter::drawText, so the two
+          // paths place glyphs identically (P8). The fractional
+          // part selects the LCD subpixel phase (0..2, one third of
+          // a pixel each); phase 3 wraps to phase 0 of the next
+          // pixel. LCD glyphs draw in two passes, cut then add
+          // (modes 2/3 — ES 2.0 has no dual-source blending): the
+          // cut multiplies the destination by (1 - cov) per
+          // channel, the add adds tint*cov per channel, which
+          // composes to the per-channel gamma-correct blend.
+          // The blend func is restored to the standard
+          // SRC_ALPHA/ONE_MINUS_SRC_ALPHA after each LCD glyph so
+          // the next op draws normally.
+          int pen26 = (int)lroundf(lx * 64.0f);
+          const int tracking26 = (int)lroundf(op.letterSpacing * 64.0f);
           float cr = 0, cg = 0, cb = 0, ca = 0;
           rgba01(op.color, cr, cg, cb, ca);
           size_t j = 0;
           while (j < line.size()) {
             uint32_t cp = 0;
             j += utf8DecodeLocal(line, j, cp);
+            int penInt = pen26 >> 6;
+            int phase = (int)(((pen26 & 63) * 3 + 32) >> 6);
+            if (phase == 3) {
+              phase = 0;
+              penInt += 1;
+            }
             float u0 = 0, v0 = 0, u1 = 0, v1 = 0;
-            int gw = 0, gh = 0, bl = 0, bt = 0, adv = 0;
+            int gw = 0, gh = 0, bl = 0, bt = 0, adv26 = 0;
             bool colorGlyph = false;
+            bool lcdGlyph = false;
             if (!atlasGlyph(cp, op.fontSize, op.fontBold, op.fontMono,
-                            op.fontFamily, textSource, u0, v0, u1, v1, gw,
-                            gh, bl, bt, adv, colorGlyph))
+                            op.fontFamily, phase, textSource, u0, v0, u1,
+                            v1, gw, gh, bl, bt, adv26, colorGlyph,
+                            lcdGlyph))
               continue;
             if (gw > 0 && gh > 0) {
-              float gx = floorf(penX) + (float)bl;
+              float gx = (float)penInt + (float)bl;
               float gy = floorf(baseline) - (float)bt;
               glUseProgram(progTex_);
               glUniformMatrix4fv(texProj_, 1, GL_FALSE, proj);
@@ -856,9 +922,9 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
               // Color glyphs draw from the RGBA atlas through the
               // mode-1 (untinted RGBA) path — the glyph's own
               // colors, never the text tint — exactly like a static
-              // image. Monochrome glyphs keep the coverage atlas
-              // and the tinted mode-0 path.
-              glUniform1f(texMode_, colorGlyph ? 1.0f : 0.0f);
+              // image. Monochrome glyphs keep the coverage atlas:
+              // LCD glyphs take the two-pass mode-2/3 path,
+              // grayscale glyphs the tinted mode-0 path.
               glActiveTexture(GL_TEXTURE0);
               glBindTexture(GL_TEXTURE_2D,
                             colorGlyph ? atlasColorTex_ : atlasTex_);
@@ -871,12 +937,26 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
               glVertexAttribPointer((GLuint)texUv_, 2, GL_FLOAT, GL_FALSE,
                                     4 * sizeof(float),
                                     (void*)(2 * sizeof(float)));
-              drawQuad(gx, gy, gx + (float)gw, gy + (float)gh, u0, v0, u1,
-                       v1);
+              if (lcdGlyph) {
+                glUniform1f(texMode_, 2.0f);
+                glBlendFuncSeparate(GL_ZERO, GL_ONE_MINUS_SRC_COLOR,
+                                    GL_ZERO, GL_ONE);
+                drawQuad(gx, gy, gx + (float)gw, gy + (float)gh, u0, v0,
+                         u1, v1);
+                glUniform1f(texMode_, 3.0f);
+                glBlendFuncSeparate(GL_ONE, GL_ONE, GL_ZERO, GL_ONE);
+                drawQuad(gx, gy, gx + (float)gw, gy + (float)gh, u0, v0,
+                         u1, v1);
+                glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+              } else {
+                glUniform1f(texMode_, colorGlyph ? 1.0f : 0.0f);
+                drawQuad(gx, gy, gx + (float)gw, gy + (float)gh, u0, v0,
+                         u1, v1);
+              }
               glDisableVertexAttribArray((GLuint)texPos_);
               glDisableVertexAttribArray((GLuint)texUv_);
             }
-            penX += (float)adv + op.letterSpacing;
+            pen26 += adv26 + tracking26;
           }
           li++;
         }

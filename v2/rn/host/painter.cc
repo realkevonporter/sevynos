@@ -12,6 +12,8 @@
 
 #include <ft2build.h>
 #include FT_FREETYPE_H
+#include <freetype/ftlcdfil.h>
+#include <freetype/ftoutln.h>
 // B1d: PNG + JPEG decoding lives in image-decode.h (libpng for PNG,
 // the vendored stb_image for JPEG) — shared with the RN ImageManager,
 // so the painter and the manager never drift apart on what decodes.
@@ -113,14 +115,22 @@ bool isLiveVideoName(const std::string& name) {
 // tokens; sizing/weights/leading/tracking carry the macOS look until
 // one is). The mono face is DejaVu Sans Mono from the same package.
 //
-// L1 text polish: coverage glyphs (DejaVu + bundled icon faces)
-// render with the autohinter + TARGET_NORMAL — the only candidate
-// the L0 experiments found that makes 13 px stems solid (P1 100%,
-// P2 100%; see ~/workspace/sevynos-text-polish/L0-EXPERIMENTS.md).
-// The flags are a named constant so the glyph-cache key in glyphFor
-// can encode the rasterization mode from the same value.
+// L3 text polish: subpixel LCD rendering. Coverage glyphs (DejaVu
+// + bundled icon faces) render with the autohinter + TARGET_LCD:
+// the bitmap is per-channel subpixel coverage (3 bytes per pixel
+// column) instead of grayscale, which triples horizontal resolution
+// at 13 px — the Apple-polished look. The LCD filter (default,
+// library-wide, set in the ctor) low-passes the subpixel data so
+// edges do not fringe. The load is two-step on purpose:
+// FT_Load_Char loads + hints the outline WITHOUT rendering, then
+// the caller translates the outline by the LCD phase
+// (FT_Outline_Translate, see loadCoverageGlyph) and renders
+// FT_RENDER_MODE_LCD — the phase is what makes fractional pen
+// positions render at the right subpixel offset. The flags are a
+// named constant so the glyph-cache key in glyphFor can encode the
+// rasterization mode from the same value.
 constexpr FT_Int32 kCoverageLoadFlags =
-    FT_LOAD_RENDER | FT_LOAD_FORCE_AUTOHINT | FT_LOAD_TARGET_NORMAL;
+    FT_LOAD_FORCE_AUTOHINT | FT_LOAD_TARGET_LCD;
 const char* kFontRegular = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
 const char* kFontBold = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf";
 const char* kFontMono = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf";
@@ -411,6 +421,10 @@ Painter::Painter(int width, int height) : width_(width), height_(height) {
   FT_Library lib = nullptr;
   if (FT_Init_FreeType(&lib) == 0) {
     ftLibrary_ = lib;
+    // L3: the default LCD filter, library-wide — it low-passes the
+    // subpixel coverage so LCD edges do not color-fringe. Without
+    // it FreeType renders unfiltered LCD (harsh fringes).
+    FT_Library_SetLcdFilter(lib, FT_LCD_FILTER_DEFAULT);
     FT_Face face = nullptr;
     if (FT_New_Face(lib, kFontRegular, 0, &face) == 0)
       ftFace_ = face;
@@ -578,6 +592,43 @@ void Painter::blendPixelRgba(int px, int py, uint8_t r, uint8_t g,
   *dst = ((uint32_t)nr << 16) | ((uint32_t)ng << 8) | nb;
 }
 
+void Painter::blendPixelLcd(int px, int py, uint32_t color, uint8_t covR,
+                            uint8_t covG, uint8_t covB) {
+  if (px < 0 || py < 0 || px >= width_ || py >= height_ || !pixels_)
+    return;
+  if (!clips_.empty()) {
+    const Clip& c = clips_.back();
+    if (px < c.x || py < c.y || px >= c.x + c.w || py >= c.y + c.h)
+      return;
+  }
+  uint8_t ca = (uint8_t)(color & 0xff);
+  uint32_t effR = (uint32_t)ca * covR / 255;
+  uint32_t effG = (uint32_t)ca * covG / 255;
+  uint32_t effB = (uint32_t)ca * covB / 255;
+  if (effR == 0 && effG == 0 && effB == 0)
+    return;
+  uint32_t* dst = reinterpret_cast<uint32_t*>(pixels_ + (size_t)py * stride() +
+                                               (size_t)px * 4);
+  uint8_t sr = (uint8_t)((color >> 24) & 0xff);
+  uint8_t sg = (uint8_t)((color >> 16) & 0xff);
+  uint8_t sb = (uint8_t)((color >> 8) & 0xff);
+  if (effR == 255 && effG == 255 && effB == 255) {
+    *dst = ((uint32_t)sr << 16) | ((uint32_t)sg << 8) | sb;
+    return;
+  }
+  uint32_t cur = *dst;
+  uint8_t dr = (uint8_t)((cur >> 16) & 0xff);
+  uint8_t dg = (uint8_t)((cur >> 8) & 0xff);
+  uint8_t db = (uint8_t)(cur & 0xff);
+  // L2: blend in linear light, not in encoded bytes — per channel
+  // here, each with its own subpixel coverage weight.
+  initGammaTables();
+  uint8_t r = gammaBlendChannel(sr, dr, (float)effR / 255.0f);
+  uint8_t g = gammaBlendChannel(sg, dg, (float)effG / 255.0f);
+  uint8_t b = gammaBlendChannel(sb, db, (float)effB / 255.0f);
+  *dst = ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
+}
+
 void Painter::fillRect(float fx, float fy, float fw, float fh, uint32_t color,
                        float radius) {
   if (fw <= 0 || fh <= 0 || !pixels_)
@@ -626,7 +677,8 @@ void Painter::beginFrame(uint32_t bg) {
 
 const Painter::Glyph* Painter::glyphFor(uint32_t cp, float size,
                                         bool bold, bool mono,
-                                        const std::string& family) {
+                                        const std::string& family,
+                                        int phase) {
   // Face selection: (mono, bold) picks one of four faces, falling
   // back toward the proportional regular face when a face failed to
   // load — mono text never measures 0 wide for a missing mono face.
@@ -690,17 +742,21 @@ const Painter::Glyph* Painter::glyphFor(uint32_t cp, float size,
   const bool fromFamily = famFace != nullptr && !fromEmoji;
   // Cache key: (bold, mono, fromEmoji) in bits 56-58, the raster
   // mode (load target in bits 59-61, FORCE_AUTOHINT in bit 62) in
-  // bits 59-62, the family id in bits 48-55, px in bits 32-47, cp in
-  // bits 0-31. px is ceilf(size) — a font size — so it never reaches
-  // bit 48; the family id never collides with it. The raster-mode
-  // bits mean a load-flag change cannot serve stale glyphs.
+  // bits 59-62, the LCD phase (L3, 0..2) in bits 46-47, the family
+  // id in bits 48-55, px in bits 32-45 (a font size, never ≥ 16384),
+  // cp in bits 0-31. The raster-mode bits mean a load-flag change
+  // cannot serve stale glyphs; the phase bits mean a glyph rendered
+  // at one subpixel offset cannot serve another — the rasterization
+  // depends on the phase (loadCoverageGlyph translates the outline
+  // by it), while the fractional advance does not.
   uint64_t key = ((uint64_t)(isBold ? 1 : 0) << 56) |
       ((uint64_t)(isMono ? 1 : 0) << 57) |
       ((uint64_t)(fromEmoji ? 1 : 0) << 58) |
       ((uint64_t)((kCoverageLoadFlags >> 16) & 0x7) << 59) |
       ((uint64_t)((kCoverageLoadFlags & FT_LOAD_FORCE_AUTOHINT) ? 1 : 0)
        << 62) |
-      ((uint64_t)famId << 48) | ((uint64_t)(uint32_t)px << 32) | cp;
+      ((uint64_t)(phase & 0x3) << 46) | ((uint64_t)famId << 48) |
+      ((uint64_t)((uint32_t)px & 0x3FFF) << 32) | cp;
   auto it = glyphCache_.find(key);
   if (it != glyphCache_.end())
     return &it->second;
@@ -713,9 +769,9 @@ const Painter::Glyph* Painter::glyphFor(uint32_t cp, float size,
   if (fromEmoji) {
     g = loadEmojiGlyph(cp, px);
   } else if (fromFamily) {
-    g = loadCoverageGlyph(famFace, cp, px);
+    g = loadCoverageGlyph(famFace, cp, px, phase);
   } else if (dejaVuHas) {
-    g = loadCoverageGlyph(face, cp, px);
+    g = loadCoverageGlyph(face, cp, px, phase);
   }
   // A failed load caches as an empty zero-advance glyph, so a missing
   // codepoint is not re-loaded on every present.
@@ -724,7 +780,7 @@ const Painter::Glyph* Painter::glyphFor(uint32_t cp, float size,
 }
 
 Painter::Glyph Painter::loadCoverageGlyph(void* facePtr, uint32_t cp,
-                                         float px) {
+                                         float px, int phase) {
   Glyph g;
   FT_Face face = static_cast<FT_Face>(facePtr);
   if (!face)
@@ -734,21 +790,45 @@ Painter::Glyph Painter::loadCoverageGlyph(void* facePtr, uint32_t cp,
     FT_Set_Pixel_Sizes(face, 0, (FT_UInt)px);
     lastSize = px;
   }
-  if (FT_Load_Char(face, cp, kCoverageLoadFlags) == 0) {
-    FT_GlyphSlot s = face->glyph;
-    g.advance = (int)(s->advance.x >> 6);
-    g.bitmapLeft = s->bitmap_left;
-    g.bitmapTop = s->bitmap_top;
-    g.width = (int)s->bitmap.width;
-    g.height = (int)s->bitmap.rows;
-    // Copy the bitmap now: the glyph slot is reused by the next load.
-    const uint8_t* src = s->bitmap.buffer;
-    if (src && g.width > 0 && g.height > 0) {
-      g.bitmap.resize((size_t)g.width * (size_t)g.height);
-      for (int r = 0; r < g.height; r++)
-        memcpy(g.bitmap.data() + (size_t)r * g.width,
-               src + (size_t)r * s->bitmap.pitch, (size_t)g.width);
-    }
+  // L3: two-step load. FT_Load_Char loads + hints the outline
+  // WITHOUT rendering (no FT_LOAD_RENDER in the flags); the outline
+  // is then translated by the LCD phase — the pen's fractional
+  // position quantized to 1/3 px, in 26.6 units (phase 1 = 21 =
+  // 0.328 px, phase 2 = 43 = 0.672 px) — and rendered
+  // FT_RENDER_MODE_LCD. This is the FreeType fractional-positioning
+  // recipe (freetype.h, FT_GlyphSlotRec docs): the translate is what
+  // puts the glyph at the right subpixel offset, and the
+  // lsb_delta/rsb_delta below are what keep the pen advancing
+  // fractionally. The translate is undone by the next load (each
+  // load replaces the outline), so no state leaks between glyphs.
+  if (FT_Load_Char(face, cp, kCoverageLoadFlags) != 0)
+    return g;
+  FT_GlyphSlot s = face->glyph;
+  if (phase != 0)
+    FT_Outline_Translate(&s->outline, (FT_Pos)(phase * 64 / 3), 0);
+  if (FT_Render_Glyph(s, FT_RENDER_MODE_LCD) != 0)
+    return g;
+  // Fractional advance (26.6): the hinted advance plus the
+  // left/right side-bearing deltas. With strong auto-hinting the
+  // deltas are what keep inter-glyph spacing from ballooning at
+  // small sizes (freetype.h: "If you use strong auto-hinting, you
+  // MUST apply these delta values!"). The deltas are computed at
+  // load, before the translate, so they do not depend on the phase.
+  g.advance26 = (int)(s->advance.x + s->lsb_delta - s->rsb_delta);
+  g.advance = g.advance26 >> 6;
+  g.bitmapLeft = s->bitmap_left;
+  g.bitmapTop = s->bitmap_top;
+  g.width = (int)s->bitmap.width;
+  g.height = (int)s->bitmap.rows;
+  g.isLcd = s->bitmap.pixel_mode == FT_PIXEL_MODE_LCD;
+  g.pixelWidth = g.isLcd ? g.width / 3 : g.width;
+  // Copy the bitmap now: the glyph slot is reused by the next load.
+  const uint8_t* src = s->bitmap.buffer;
+  if (src && g.width > 0 && g.height > 0) {
+    g.bitmap.resize((size_t)g.width * (size_t)g.height);
+    for (int r = 0; r < g.height; r++)
+      memcpy(g.bitmap.data() + (size_t)r * g.width,
+             src + (size_t)r * s->bitmap.pitch, (size_t)g.width);
   }
   return g;
 }
@@ -789,7 +869,9 @@ Painter::Glyph Painter::loadEmojiGlyph(uint32_t cp, float px) {
   if (!scaleBitmap(s->bitmap.buffer, srcW, srcH, (int)s->bitmap.pitch,
                    channels, factor, scaled, dw, dh))
     return g;
-  g.advance = (int)lroundf((float)(s->advance.x >> 6) * factor);
+  g.advance26 = (int)lroundf((float)s->advance.x * factor);
+  g.advance = g.advance26 >> 6;
+  g.pixelWidth = dw;
   g.bitmapLeft = (int)lroundf((float)s->bitmap_left * factor);
   g.bitmapTop = (int)lroundf((float)s->bitmap_top * factor);
   g.width = dw;
@@ -801,11 +883,13 @@ Painter::Glyph Painter::loadEmojiGlyph(uint32_t cp, float px) {
 
 const Painter::GlyphBitmap* Painter::glyphBitmap(uint32_t cp, float size,
                                                  bool bold, bool mono,
-                                                 const std::string& family) {
-  const Glyph* g = glyphFor(cp, size, bold, mono, family);
+                                                 const std::string& family,
+                                                 int phase) {
+  const Glyph* g = glyphFor(cp, size, bold, mono, family, phase);
   if (!g)
     return nullptr;
   glyphBitmapScratch_.advance = g->advance;
+  glyphBitmapScratch_.advance26 = g->advance26;
   glyphBitmapScratch_.bitmapLeft = g->bitmapLeft;
   glyphBitmapScratch_.bitmapTop = g->bitmapTop;
   glyphBitmapScratch_.width = g->width;
@@ -813,6 +897,8 @@ const Painter::GlyphBitmap* Painter::glyphBitmap(uint32_t cp, float size,
   glyphBitmapScratch_.bitmap =
       g->bitmap.empty() ? nullptr : g->bitmap.data();
   glyphBitmapScratch_.isColor = g->isColor;
+  glyphBitmapScratch_.isLcd = g->isLcd;
+  glyphBitmapScratch_.pixelWidth = g->pixelWidth;
   return &glyphBitmapScratch_;
 }
 
@@ -978,9 +1064,12 @@ float Painter::measureTextWidth(const std::string& text, float size,
     i += utf8Decode(text, i, cp);
     if (cp == '\n')
       break;
-    const Glyph* g = glyphFor(cp, size, bold, mono, family);
+    // L3: fractional advances (26.6) — the pen accumulates
+    // advance26, so spacing is subpixel. Phase 0 here: the
+    // fractional advance does not depend on the LCD phase.
+    const Glyph* g = glyphFor(cp, size, bold, mono, family, 0);
     if (g)
-      w += (float)g->advance + tracking;
+      w += (float)g->advance26 / 64.0f + tracking;
   }
   return w;
 }
@@ -1061,18 +1150,34 @@ void Painter::drawText(const DrawOp& op) {
     else if (op.align == 2)
       lx = op.x + op.w - lw;
     float baseline = op.y + li * lineH + op.fontSize; // approx ascent
-    float penX = lx;
+    // L3: the pen is 26.6 fixed point (1/64 px), seeded from the
+    // measured line origin — the same seed the presenter uses, so
+    // the two paths place glyphs identically (P8). The fractional
+    // part of the pen selects the LCD subpixel phase (0..2, one
+    // third of a pixel each); a glyph whose pen sits at 2/3 px
+    // renders its outline shifted 2/3 px right, so the text no
+    // longer snaps to whole-pixel columns.
+    FT_Pos pen26 = (FT_Pos)lroundf(lx * 64.0f);
+    const FT_Pos tracking26 = (FT_Pos)lroundf(op.letterSpacing * 64.0f);
     size_t i = 0;
     while (i < line.size()) {
       uint32_t cp = 0;
       i += utf8Decode(line, i, cp);
+      // LCD phase from the pen's fractional part, rounded to the
+      // nearest third: phase 3 wraps to phase 0 of the next pixel.
+      FT_Pos penInt = pen26 >> 6;
+      int phase = (int)(((pen26 & 63) * 3 + 32) >> 6);
+      if (phase == 3) {
+        phase = 0;
+        penInt += 1;
+      }
       // Blit the cached rasterization: glyphFor loads + renders only
-      // on first use of this (face, size, codepoint).
-      const Glyph* g =
-          glyphFor(cp, op.fontSize, op.fontBold, op.fontMono, op.fontFamily);
+      // on first use of this (face, size, codepoint, phase).
+      const Glyph* g = glyphFor(cp, op.fontSize, op.fontBold, op.fontMono,
+                                op.fontFamily, phase);
       if (!g)
         continue;
-      int gx = (int)floorf(penX) + g->bitmapLeft;
+      int gx = (int)penInt + g->bitmapLeft;
       int gy = (int)floorf(baseline) - g->bitmapTop;
       if (g->isColor) {
         // Color glyph: blit the stored BGRA bytes directly with no
@@ -1087,6 +1192,21 @@ void Painter::drawText(const DrawOp& op) {
                              px4[3]);
           }
         }
+      } else if (g->isLcd) {
+        // LCD glyph: the bitmap is width = 3*pixelWidth bytes per
+        // row, one per subpixel channel (R,G,B per pixel column).
+        // Blend each channel with its own coverage, gamma-correct
+        // per L2 — this is what makes the stem solid without
+        // color fringing.
+        for (int row = 0; row < g->height; row++) {
+          for (int col = 0; col < g->pixelWidth; col++) {
+            const uint8_t* px3 =
+                g->bitmap.data() + (size_t)row * g->width + col * 3;
+            if (px3[0] || px3[1] || px3[2])
+              blendPixelLcd(gx + col, gy + row, op.color, px3[0], px3[1],
+                            px3[2]);
+          }
+        }
       } else {
         for (int row = 0; row < g->height; row++) {
           for (int col = 0; col < g->width; col++) {
@@ -1096,7 +1216,7 @@ void Painter::drawText(const DrawOp& op) {
           }
         }
       }
-      penX += (float)g->advance + op.letterSpacing;
+      pen26 += g->advance26 + tracking26;
     }
   }
 }

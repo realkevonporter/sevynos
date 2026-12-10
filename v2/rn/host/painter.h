@@ -84,17 +84,34 @@ class Painter {
     int height = 0;
     const uint8_t* bitmap = nullptr; // width*height coverage bytes,
                                      // or width*height*4 BGRA bytes
-                                     // when isColor is set
+                                     // when isColor is set. For an LCD
+                                     // glyph (isLcd) the bitmap holds
+                                     // width(= 3*pixelWidth)*height
+                                     // bytes, one per subpixel channel
+                                     // (R,G,B per pixel column).
     // True when bitmap holds BGRA color bytes (an emoji glyph).
     // Callers that tint coverage (the Genesis presenter atlas) must
     // branch on this — treating BGRA bytes as coverage renders a
     // tinted silhouette. The CPU drawText path handles color glyphs
     // itself.
     bool isColor = false;
+    // True when bitmap holds per-channel LCD coverage (L3): width is
+    // 3*pixelWidth bytes per row, one byte per subpixel channel.
+    // Callers must use pixelWidth (not width) for the glyph's pixel
+    // extent and blend each channel separately — treating the bytes
+    // as grayscale renders the glyph 3x too wide.
+    bool isLcd = false;
+    int pixelWidth = 0; // glyph width in pixels (width/3 when isLcd)
+    // Fractional advance in 26.6 fixed point (advance.x +
+    // lsb_delta - rsb_delta, L3): inter-glyph spacing accumulates
+    // fractionally instead of quantizing to whole pixels. advance
+    // (above) is advance26 >> 6, kept for integer callers.
+    int advance26 = 0;
   };
   const GlyphBitmap* glyphBitmap(uint32_t cp, float size, bool bold,
                                  bool mono = false,
-                                 const std::string& family = "");
+                                 const std::string& family = "",
+                                 int phase = 0);
   struct ImagePixels {
     int w = 0, h = 0;
     const uint8_t* rgba = nullptr; // w*h*4 straight-alpha RGBA bytes
@@ -144,6 +161,12 @@ class Painter {
   // format WL_SHM_FORMAT_XRGB8888, so alpha is ignored by the
   // compositor; we pre-multiply coverage into the colour channels).
   void blendPixel(int px, int py, uint32_t color, uint8_t coverage);
+  // Per-channel blend for LCD glyphs (L3): each channel blends with
+  // its own subpixel coverage, still gamma-correct per L2 (the color
+  // alpha applies to all three channels equally). Same clip/bounds
+  // checks as blendPixel.
+  void blendPixelLcd(int px, int py, uint32_t color, uint8_t covR,
+                     uint8_t covG, uint8_t covB);
   // Source-over blend of one straight-alpha RGB pixel over the
   // destination (same clip/bounds checks as blendPixel). Used by the
   // color-glyph branch of drawText; color glyphs are never tinted
@@ -200,9 +223,18 @@ class Painter {
     int height = 0;     // bitmap.rows
     // Bitmap bytes, row-major. Grayscale glyphs hold width*height
     // coverage bytes; color glyphs (isColor) hold width*height*4
-    // BGRA bytes.
+    // BGRA bytes; LCD glyphs (isLcd, L3) hold width*height bytes
+    // where width = 3*pixelWidth — one byte per subpixel channel
+    // (R,G,B per pixel column), pixelWidth = width/3.
     std::vector<uint8_t> bitmap;
     bool isColor = false; // true when bitmap holds BGRA color bytes
+    bool isLcd = false;   // true when bitmap holds LCD subpixel bytes
+    int pixelWidth = 0;   // glyph width in pixels (width/3 when isLcd)
+    // Fractional advance in 26.6 fixed point (advance.x +
+    // lsb_delta - rsb_delta, L3): the pen accumulates this, so
+    // inter-glyph spacing stops quantizing to whole pixels. advance
+    // (above) is advance26 >> 6.
+    int advance26 = 0;
   };
   std::unordered_map<uint64_t, Glyph> glyphCache_;
   // Pixel size last set on each outline face (keyed by FT_Face);
@@ -220,15 +252,22 @@ class Painter {
   // loading it on first use. The returned pointer is valid only until
   // the next glyphFor call (a cache insert may rehash); use it
   // immediately. Returns nullptr only when no font is available.
+  // phase is the LCD subpixel phase (L3, 0..2 = the pen's fractional
+  // position quantized to 1/3 px); the rasterization depends on it,
+  // so it is part of the cache key. measureTextWidth callers pass
+  // phase 0 — the fractional advance does not depend on phase.
   const Glyph* glyphFor(uint32_t cp, float size, bool bold,
                         bool mono = false,
-                        const std::string& family = "");
+                        const std::string& family = "", int phase = 0);
   // Load one glyph from an outline face as a coverage (monochrome)
   // glyph, setting the face's pixel size when it changed. Shared by
   // the DejaVu branch and the registered-family (icon) branch — icon
   // glyphs are monochrome PUA glyphs in the text color, never color.
+  // L3: loads the outline, translates it by the LCD phase
+  // (phase*64/3 in 26.6 units), then renders FT_RENDER_MODE_LCD —
+  // the bitmap is per-channel subpixel coverage, not grayscale.
   // Returns an empty glyph when the load fails.
-  Glyph loadCoverageGlyph(void* face, uint32_t cp, float px);
+  Glyph loadCoverageGlyph(void* face, uint32_t cp, float px, int phase);
   // Load one glyph from the emoji face at the requested pixel size,
   // scaling the strike bitmap when the face is a bitmap (CBDT) face.
   // Returns an empty glyph when the load fails.

@@ -308,8 +308,11 @@ int main(int argc, char** argv) {
       const int adv = g->advance;
       const int bl = g->bitmapLeft;
       const int bt = g->bitmapTop;
-      const int gw = g->width;
+      // The box width is the pixel width, not the LCD byte width (L3).
+      const int gw = g->isLcd ? g->pixelWidth : g->width;
       const int gh = g->height;
+      // Copy isColor now: the pointer dies at the next glyphFor call.
+      const bool isColor = g->isColor;
       check(gw > 0 && gh > 0 && adv > 0,
             (std::string("has glyph + advance ") + icon.name).c_str());
       // Without the family the same codepoint is empty — unless
@@ -343,7 +346,11 @@ int main(int argc, char** argv) {
              icon.name, gw, gh, gx, gy, nonWhite, colored);
       check(nonWhite > 50,
             (std::string("filled glyph pixels ") + icon.name).c_str());
-      check(colored == 0,
+      // L3: the glyph is monochrome coverage (not a color glyph) —
+      // the old pixel proxy (zero pixels with R!=G!=B) is invalid
+      // under LCD, where subpixel coverage makes text edges colored
+      // by design. `colored` is still printed above for the record.
+      check(!isColor,
             (std::string("monochrome in text color ") + icon.name).c_str());
       // measureTextWidth agrees with the glyph advance.
       const float wWith =

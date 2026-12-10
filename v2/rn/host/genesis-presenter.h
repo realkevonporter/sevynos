@@ -8,7 +8,8 @@
 // presenter uploads each glyph bitmap to a texture atlas and draws
 // textured quads, so font rendering stays pixel-identical and only the
 // compositing moves to the GPU. Monochrome glyphs go to a coverage
-// (GL_ALPHA) atlas and draw tinted; color emoji glyphs
+// (GL_RGB, L3 — one texel per subpixel column) atlas and draw tinted;
+// color emoji glyphs
 // (Painter::GlyphBitmap::isColor) go to an RGBA atlas and draw
 // untinted, so the emoji's own colors reach the screen. Images upload
 // once per path to GL textures. Rounded rects are a signed-distance
@@ -109,10 +110,11 @@ class GenesisPresenter {
   // blanked the Tokrah tab-bar icons — a PUA codepoint with no
   // family resolves to the painter's empty glyph, never tofu.
   bool atlasGlyph(uint32_t cp, float size, bool bold, bool mono,
-                  const std::string& family, Painter& textSource,
-                  float& u0, float& v0, float& u1, float& v1, int& w,
-                  int& h, int& bitmapLeft, int& bitmapTop, int& advance,
-                  bool& color);
+                  const std::string& family, int phase,
+                  Painter& textSource, float& u0, float& v0, float& u1,
+                  float& v1, int& w, int& h, int& bitmapLeft,
+                  int& bitmapTop, int& advance26, bool& color,
+                  bool& lcd);
   void clearAtlas();
   // GL texture for an image path (uploads on first use).
   uint32_t imageTexture(const std::string& path, Painter& textSource,
@@ -159,9 +161,10 @@ class GenesisPresenter {
 
   // Glyph atlases. One texture cannot hold both formats, so the
   // two pack independently and the entry records which atlas holds
-  // the glyph: the coverage atlas (GL_ALPHA, one byte per texel)
-  // for monochrome glyphs, and the color atlas (GL_RGBA) for color
-  // emoji glyphs, whose BGRA bitmap is swizzled to RGBA on upload.
+  // the glyph: the coverage atlas (GL_RGB, one texel per subpixel
+  // column — L3) for monochrome glyphs, and the color atlas
+  // (GL_RGBA) for color emoji glyphs, whose BGRA bitmap is swizzled
+  // to RGBA on upload.
   static constexpr int kAtlasSize = 1024;
   uint32_t atlasTex_ = 0;
   int atlasX_ = 0, atlasY_ = 0, atlasRowH_ = 0;
@@ -169,18 +172,23 @@ class GenesisPresenter {
   int atlasColorX_ = 0, atlasColorY_ = 0, atlasColorRowH_ = 0;
   struct AtlasEntry {
     float u0, v0, u1, v1;
-    int w, h, bitmapLeft, bitmapTop, advance;
+    int w, h, bitmapLeft, bitmapTop, advance26;
     bool color = false;
+    // True when the atlas holds per-channel LCD coverage (L3): w
+    // is the pixel width and each texel is one subpixel column
+    // (R,G,B = the three subpixel coverages of that pixel).
+    bool lcd = false;
     // The registered family the glyph was rasterized from ("" =
     // the system faces). Part of the cache identity alongside the
     // key below: the same codepoint in "ionicons" and in "material"
     // is two different glyphs and must never share an entry.
     std::string family;
   };
-  // Key: (bold << 56) | (mono << 57) | (ceil(size) << 32) | codepoint
-  // — same key shape as Painter::glyphFor, so the two caches agree.
-  // The family is NOT folded into the key: it is matched on the
-  // entry (AtlasEntry::family) so no hash collision can alias two
+  // Key: (bold << 56) | (mono << 57) | (phase << 58) |
+  // (ceil(size) << 32) | codepoint — same key shape as
+  // Painter::glyphFor, so the two caches agree. The family is NOT
+  // folded into the key: it is matched on the entry
+  // (AtlasEntry::family) so no hash collision can alias two
   // families' glyphs.
   std::vector<std::pair<uint64_t, AtlasEntry>> atlas_;
   // Image textures, keyed by absolute path.
