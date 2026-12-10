@@ -10853,7 +10853,15 @@ static void wifi_flags_akm(const char *flags, char *akm, size_t cap)
 
 /* The AKM for one SSID, from a fresh scan (the connect path's
  * authority — it does not trust the UI's possibly-stale scan).
- * Returns 1 and fills akm when the SSID is in range, 0 otherwise. */
+ * Returns 1 and fills akm when the SSID is in range, 0 otherwise.
+ *
+ * v1's rule (linux-wireless-network-service.ts): scan() waited
+ * 1.5 s + 4 s (5.5 s total — "Real hardware needs time to scan
+ * across all channels") and parseScanResults deduped by SSID
+ * keeping the STRONGEST-signal BSSID, whose flags drove the AKM
+ * decision. The v2 rewrite shortened the wait to 3 s and took the
+ * first matching row, so a short scan can miss the SSID (AKM
+ * "unknown") or read the weaker BSSID's flags. */
 static int wifi_scan_akm(const char *iface, const char *ssid, char *akm,
                          size_t cap)
 {
@@ -10864,12 +10872,19 @@ static int wifi_scan_akm(const char *iface, const char *ssid, char *akm,
     }
     free(out);
     out = NULL;
-    sleep(3);
+    sleep(5);
+    usleep(500000);
     if (wpa_cli(iface, &out, (const char *[]){"scan_results", NULL}) != 0) {
         free(out);
         return 0;
     }
+    /* Strongest matching BSSID wins — not the first row. Signal is
+     * dBm (negative; closer to 0 is stronger). A row whose signal
+     * doesn't parse counts as weakest, so it can only win when it
+     * is the only match. */
     int found = 0;
+    long best_signal = -10000;
+    char best_flags[256] = "";
     char *save = NULL;
     char *line = strtok_r(out, "\n", &save);
     while (line) {
@@ -10887,14 +10902,28 @@ static int wifi_scan_akm(const char *iface, const char *ssid, char *akm,
                     flen = sizeof(flags) - 1;
                 memcpy(flags, f3 + 1, flen);
                 flags[flen] = '\0';
-                wifi_flags_akm(flags, akm, cap);
-                found = 1;
-                break;
+                char sig[16];
+                size_t slen = (size_t)(f3 - (f2 + 1));
+                if (slen >= sizeof(sig))
+                    slen = sizeof(sig) - 1;
+                memcpy(sig, f2 + 1, slen);
+                sig[slen] = '\0';
+                char *end = NULL;
+                long signal = strtol(sig, &end, 10);
+                if (end == sig || *end != '\0')
+                    signal = -10000;
+                if (!found || signal > best_signal) {
+                    best_signal = signal;
+                    snprintf(best_flags, sizeof(best_flags), "%s", flags);
+                    found = 1;
+                }
             }
         }
         line = strtok_r(NULL, "\n", &save);
     }
     free(out);
+    if (found)
+        wifi_flags_akm(best_flags, akm, cap);
     return found;
 }
 
