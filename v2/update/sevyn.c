@@ -11285,24 +11285,24 @@ static int cmd_net_wifi_connect(int argc, char **argv)
                     (const char *[]){"set_network", id, "key_mgmt",
                                      key_mgmt, NULL}) != 0)
         return 1;
-    /* PMF (protected management frames): a WPA2/WPA3-transitional
-     * or WPA3-only AP is a WPA3 AP, and WPA3 mandates PMF for SAE.
-     * Real-world transitional APs commonly require it (MFPR=1), so
-     * a client that never offers PMF has its Association Request
-     * rejected before any handshake — the supplicant never attempts
-     * and the connect burns the full 30 s on the generic timeout
-     * (the #457 fail-fast is gated on an attempted handshake, so it
-     * cannot fire here either). ieee80211w=1 (optional) makes the
-     * client advertise MFPC and negotiate PMF for SAE; PSK keeps
-     * working. Only for transitional/wpa3 AKMs, only when a password
-     * is in play — pure WPA2 and open networks never get it.
-     * ieee80211w=2 (required) is never used: it would break
-     * WPA2-only APs that do not do PMF. */
-    if ((psk || stored_psk) &&
-        (strcmp(akm, "transitional") == 0 || strcmp(akm, "wpa3") == 0)) {
+    /* PMF (protected management frames): v1 never set ieee80211w
+     * anywhere and connected to this AP with plain WPA-PSK — and
+     * #460's ieee80211w=1 offer is still written on the
+     * transitional path, so #463's plain-PSK test never tested
+     * v1's configuration at all (plain WPA-PSK *plus PMF-off*).
+     * The offer's mechanism is unproven — the GF65 driver/firmware
+     * BIP capability is unknown — but the code delta is proven,
+     * and removing the offer is the v1-exact test. Write 0
+     * explicitly rather than not setting it: a reused saved entry
+     * can still carry a stale 1 from a #460-era attempt, and only
+     * an explicit write clears it. SAE (WPA3-only) keeps 1: SAE
+     * mandates PMF. ieee80211w=2 (required) is never used: it
+     * would break WPA2-only APs that do not do PMF. */
+    if (psk || stored_psk) {
+        const char *pmf = (strcmp(akm, "wpa3") == 0) ? "1" : "0";
         if (wpa_cli_ok(iface, "set pmf",
                         (const char *[]){"set_network", id, "ieee80211w",
-                                         "1", NULL}) != 0)
+                                         pmf, NULL}) != 0)
             return 1;
     }
     /* Same three-argument shape as the ssid call above. Only when a
