@@ -28,6 +28,62 @@ namespace sevyn {
 
 namespace {
 
+// L2 text polish: gamma-correct blending. FreeType coverage is a
+// linear quantity, but the framebuffer stores sRGB-encoded bytes, so
+// blending coverage in encoded space (the old code) lands
+// mid-coverage edge pixels far too dark: a 50%-coverage black-on-
+// white edge renders at sRGB 127 instead of the gamma-correct ~187,
+// which is the thin/washed half of the choppy look. The fix
+// linearizes both sides with the exact sRGB transfer function,
+// blends in linear light, and re-encodes. The tables are built once
+// on first use; the per-pixel cost is two LUT lookups + a lerp per
+// channel. The GPU presenter does the identical math in its shaders
+// (linear offscreen target + encode blit), so the two paths stay
+// pixel-identical (P8).
+float gGammaSrgbToLin[256];
+uint8_t gGammaLinToSrgb[4096];
+bool gGammaTablesReady = false;
+
+float gammaDecodeByte(int v) {
+  float c = (float)v / 255.0f;
+  return c <= 0.04045f ? c / 12.92f : powf((c + 0.055f) / 1.055f, 2.4f);
+}
+
+uint8_t gammaEncodeLin(float lin) {
+  if (lin <= 0.0f)
+    return 0;
+  if (lin >= 1.0f)
+    return 255;
+  float c = lin <= 0.0031308f
+                ? lin * 12.92f
+                : 1.055f * powf(lin, 1.0f / 2.4f) - 0.055f;
+  return (uint8_t)lroundf(c * 255.0f);
+}
+
+void initGammaTables() {
+  if (gGammaTablesReady)
+    return;
+  for (int i = 0; i < 256; i++)
+    gGammaSrgbToLin[i] = gammaDecodeByte(i);
+  for (int i = 0; i < 4096; i++)
+    gGammaLinToSrgb[i] = gammaEncodeLin((float)i / 4095.0f);
+  gGammaTablesReady = true;
+}
+
+// Blend one channel: src over dst with weight w in [0, 1]
+// (w = effective alpha / 255), computed in linear light.
+inline uint8_t gammaBlendChannel(uint8_t src, uint8_t dst, float w) {
+  float lin =
+      gGammaSrgbToLin[dst] + (gGammaSrgbToLin[src] - gGammaSrgbToLin[dst]) * w;
+  int idx = (int)(lin * 4095.0f + 0.5f);
+  if (idx < 0)
+    idx = 0;
+  if (idx > 4095)
+    idx = 4095;
+  return gGammaLinToSrgb[idx];
+}
+
+
 // Video frame segments (v2/video/video-frame.h): same 64-byte
 // header + RGBA layout as the camera frame, magic SEVYNVID,
 // 1920x1080 max. Segment size 64 + 1920*1080*4 = 8,294,464.
@@ -484,9 +540,12 @@ void Painter::blendPixel(int px, int py, uint32_t color, uint8_t coverage) {
   uint8_t dr = (uint8_t)((cur >> 16) & 0xff);
   uint8_t dg = (uint8_t)((cur >> 8) & 0xff);
   uint8_t db = (uint8_t)(cur & 0xff);
-  uint8_t r = (uint8_t)((sr * eff + dr * (255 - eff)) / 255);
-  uint8_t g = (uint8_t)((sg * eff + dg * (255 - eff)) / 255);
-  uint8_t b = (uint8_t)((sb * eff + db * (255 - eff)) / 255);
+  // L2: blend in linear light, not in encoded bytes.
+  initGammaTables();
+  float w = (float)eff / 255.0f;
+  uint8_t r = gammaBlendChannel(sr, dr, w);
+  uint8_t g = gammaBlendChannel(sg, dg, w);
+  uint8_t b = gammaBlendChannel(sb, db, w);
   *dst = ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
 }
 
@@ -510,9 +569,12 @@ void Painter::blendPixelRgba(int px, int py, uint8_t r, uint8_t g,
   uint8_t dr = (uint8_t)((cur >> 16) & 0xff);
   uint8_t dg = (uint8_t)((cur >> 8) & 0xff);
   uint8_t db = (uint8_t)(cur & 0xff);
-  uint8_t nr = (uint8_t)((r * a + dr * (255 - a)) / 255);
-  uint8_t ng = (uint8_t)((g * a + dg * (255 - a)) / 255);
-  uint8_t nb = (uint8_t)((b * a + db * (255 - a)) / 255);
+  // L2: blend in linear light, not in encoded bytes.
+  initGammaTables();
+  float w = (float)a / 255.0f;
+  uint8_t nr = gammaBlendChannel(r, dr, w);
+  uint8_t ng = gammaBlendChannel(g, dg, w);
+  uint8_t nb = gammaBlendChannel(b, db, w);
   *dst = ((uint32_t)nr << 16) | ((uint32_t)ng << 8) | nb;
 }
 

@@ -82,12 +82,19 @@ const char* kRectFragmentShader =
     "uniform vec4 u_color;\n"
     "uniform vec4 u_rect;\n"
     "uniform float u_radius;\n"
+    "uniform float u_linear;\n"
+    "vec3 srgbToLin(vec3 c) {\n"
+    "  vec3 lo = c / 12.92;\n"
+    "  vec3 hi = pow((c + 0.055) / 1.055, vec3(2.4));\n"
+    "  return mix(lo, hi, step(vec3(0.04045), c));\n"
+    "}\n"
     "void main() {\n"
     "  vec2 c = u_rect.xy + u_rect.zw * 0.5;\n"
     "  vec2 q = abs(v_pos - c) - (u_rect.zw * 0.5 - vec2(u_radius));\n"
     "  float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - u_radius;\n"
     "  float a = 1.0 - smoothstep(-0.75, 0.75, d);\n"
-    "  gl_FragColor = vec4(u_color.rgb, u_color.a * a);\n"
+    "  vec3 rgb = u_linear > 0.5 ? srgbToLin(u_color.rgb) : u_color.rgb;\n"
+    "  gl_FragColor = vec4(rgb, u_color.a * a);\n"
     "}\n";
 
 // Textured quad: mode 0 = glyph coverage (GL_ALPHA atlas, tinted),
@@ -99,14 +106,39 @@ const char* kTexFragmentShader =
     "uniform sampler2D u_tex;\n"
     "uniform vec4 u_tint;\n"
     "uniform float u_mode;\n"
+    "uniform float u_linear;\n"
+    "vec3 srgbToLin(vec3 c) {\n"
+    "  vec3 lo = c / 12.92;\n"
+    "  vec3 hi = pow((c + 0.055) / 1.055, vec3(2.4));\n"
+    "  return mix(lo, hi, step(vec3(0.04045), c));\n"
+    "}\n"
     "void main() {\n"
     "  if (u_mode < 0.5) {\n"
     "    float cov = texture2D(u_tex, v_uv).a;\n"
-    "    gl_FragColor = vec4(u_tint.rgb, u_tint.a * cov);\n"
+    "    vec3 rgb = u_linear > 0.5 ? srgbToLin(u_tint.rgb) : u_tint.rgb;\n"
+    "    gl_FragColor = vec4(rgb, u_tint.a * cov);\n"
     "  } else {\n"
     "    vec4 tex = texture2D(u_tex, v_uv);\n"
-    "    gl_FragColor = vec4(tex.rgb, tex.a);\n"
+    "    vec3 rgb = u_linear > 0.5 ? srgbToLin(tex.rgb) : tex.rgb;\n"
+    "    gl_FragColor = vec4(rgb, tex.a);\n"
     "  }\n"
+    "}\n";
+
+// Blit: encode the linear-light offscreen target back to sRGB for
+// the window surface. One fullscreen quad, 1:1 texels, NEAREST
+// sampling — no filtering, no blur. (L2 gamma.)
+const char* kBlitFragmentShader =
+    "precision mediump float;\n"
+    "varying vec2 v_uv;\n"
+    "uniform sampler2D u_tex;\n"
+    "vec3 linToSrgb(vec3 c) {\n"
+    "  vec3 lo = c * 12.92;\n"
+    "  vec3 hi = 1.055 * pow(max(c, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055;\n"
+    "  return mix(lo, hi, step(vec3(0.0031308), c));\n"
+    "}\n"
+    "void main() {\n"
+    "  vec4 tex = texture2D(u_tex, v_uv);\n"
+    "  gl_FragColor = vec4(linToSrgb(tex.rgb), 1.0);\n"
     "}\n";
 
 GLuint compileShader(GLenum type, const char* src, const char* what) {
@@ -168,6 +200,13 @@ void rgba01(uint32_t c, float& r, float& g, float& b, float& a) {
   g = ((c >> 16) & 0xFF) / 255.0f;
   b = ((c >> 8) & 0xFF) / 255.0f;
   a = (c & 0xFF) / 255.0f;
+}
+
+// Exact sRGB decode of one 0..1 channel (same transfer function the
+// CPU LUT and the shaders use). L2 gamma: the FBO clear color is the
+// linearized background.
+float srgbToLin01(float c) {
+  return c <= 0.04045f ? c / 12.92f : powf((c + 0.055f) / 1.055f, 2.4f);
 }
 
 // Cover-fit UVs (CSS object-fit: cover): crop the source to the
@@ -315,23 +354,36 @@ bool GenesisPresenter::initGl() {
     glDeleteShader(fsRect);
     return false;
   }
+  GLuint fsBlit =
+      compileShader(GL_FRAGMENT_SHADER, kBlitFragmentShader, "blit");
   progRect_ = linkProgram(vs, fsRect, "rect");
   progTex_ = linkProgram(vs, fsTex, "tex");
+  // The blit program is L2-only: its failure must not lose the GPU
+  // path — present() falls back to legacy direct blending instead.
+  progBlit_ = fsBlit ? linkProgram(vs, fsBlit, "blit") : 0;
   glDeleteShader(vs);
   glDeleteShader(fsRect);
   glDeleteShader(fsTex);
+  if (fsBlit)
+    glDeleteShader(fsBlit);
   if (!progRect_ || !progTex_)
     return false;
   rectProj_ = glGetUniformLocation(progRect_, "u_proj");
   rectColor_ = glGetUniformLocation(progRect_, "u_color");
   rectRect_ = glGetUniformLocation(progRect_, "u_rect");
   rectRadius_ = glGetUniformLocation(progRect_, "u_radius");
+  rectLinear_ = glGetUniformLocation(progRect_, "u_linear");
   rectPos_ = glGetAttribLocation(progRect_, "a_pos");
   texProj_ = glGetUniformLocation(progTex_, "u_proj");
   texTint_ = glGetUniformLocation(progTex_, "u_tint");
   texMode_ = glGetUniformLocation(progTex_, "u_mode");
+  texLinear_ = glGetUniformLocation(progTex_, "u_linear");
   texPos_ = glGetAttribLocation(progTex_, "a_pos");
   texUv_ = glGetAttribLocation(progTex_, "a_uv");
+  blitProj_ = glGetUniformLocation(progBlit_, "u_proj");
+  blitTex_ = glGetUniformLocation(progBlit_, "u_tex");
+  blitPos_ = glGetAttribLocation(progBlit_, "a_pos");
+  blitUv_ = glGetAttribLocation(progBlit_, "a_uv");
   glGenBuffers(1, &vbo_);
   // Glyph atlas: one GL_ALPHA texture, coverage bytes.
   glGenTextures(1, &atlasTex_);
@@ -360,14 +412,106 @@ bool GenesisPresenter::initGl() {
   glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
   glDisable(GL_SCISSOR_TEST);
   glViewport(0, 0, width_, height_);
+  // L2 gamma: linear offscreen target + encode blit. Failure here is
+  // non-fatal — present() falls back to the legacy direct path.
+  if (progBlit_ && !initGammaTarget())
+    logLine("GENESIS gamma target unavailable, legacy blending");
   return glGetError() == GL_NO_ERROR;
+}
+
+// L2 gamma: linear-light offscreen target. The fragment shader
+// cannot read the destination pixel (ES 2.0, no framebuffer fetch),
+// and there is no sRGB framebuffer in ES 2.0 — so gamma-correct
+// blending happens by rendering the whole frame into a linear-light
+// FBO (shaders decode sRGB -> linear, fixed-function blending then
+// operates in linear space, which is correct) and encoding the
+// result back to sRGB in one fullscreen blit. Half-float storage
+// when the extensions are present (exact in the dark tones), RGBA8
+// otherwise (slight dark banding, still far closer than encoded
+// blending).
+bool GenesisPresenter::allocGammaTarget() {
+  if (width_ <= 0 || height_ <= 0)
+    return false;
+  if (gammaTex_) {
+    glDeleteTextures(1, &gammaTex_);
+    gammaTex_ = 0;
+  }
+  if (gammaFbo_) {
+    glDeleteFramebuffers(1, &gammaFbo_);
+    gammaFbo_ = 0;
+  }
+  gammaFboOk_ = false;
+  const char* ext = (const char*)glGetString(GL_EXTENSIONS);
+  bool halfFloat = ext && strstr(ext, "GL_OES_texture_half_float") &&
+                   strstr(ext, "GL_EXT_color_buffer_half_float");
+  // Try half-float first, then RGBA8: an incomplete FBO (some
+  // drivers refuse half-float color buffers) falls through to the
+  // 8-bit target rather than losing gamma entirely.
+  for (int attempt = 0; attempt < 2; attempt++) {
+    bool useHalf = halfFloat && attempt == 0;
+    GLenum type = useHalf ? 0x8D61 /* GL_HALF_FLOAT_OES */ : GL_UNSIGNED_BYTE;
+    glGenTextures(1, &gammaTex_);
+    glBindTexture(GL_TEXTURE_2D, gammaTex_);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width_, height_, 0, GL_RGBA,
+                 type, nullptr);
+    glGenFramebuffers(1, &gammaFbo_);
+    glBindFramebuffer(GL_FRAMEBUFFER, gammaFbo_);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                           GL_TEXTURE_2D, gammaTex_, 0);
+    bool ok = glCheckFramebufferStatus(GL_FRAMEBUFFER) ==
+              GL_FRAMEBUFFER_COMPLETE;
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    if (ok) {
+      gammaFboHalfFloat_ = useHalf;
+      gammaFboOk_ = true;
+      return true;
+    }
+    glDeleteTextures(1, &gammaTex_);
+    gammaTex_ = 0;
+    glDeleteFramebuffers(1, &gammaFbo_);
+    gammaFbo_ = 0;
+    if (!halfFloat)
+      break;
+  }
+  logLine("GENESIS gamma FBO incomplete");
+  return false;
+}
+
+bool GenesisPresenter::initGammaTarget() {
+  if (!progBlit_)
+    return false;
+  return allocGammaTarget();
+}
+
+void GenesisPresenter::destroyGammaTarget() {
+  if (gammaFbo_) {
+    glDeleteFramebuffers(1, &gammaFbo_);
+    gammaFbo_ = 0;
+  }
+  if (gammaTex_) {
+    glDeleteTextures(1, &gammaTex_);
+    gammaTex_ = 0;
+  }
+  if (progBlit_) {
+    glDeleteProgram(progBlit_);
+    progBlit_ = 0;
+  }
+  gammaFboOk_ = false;
+  gammaFboHalfFloat_ = false;
 }
 
 void GenesisPresenter::shutdown() {
   if (!eglDisplay_ && !eglSurface_ && !eglContext_ && !eglWindow_ &&
-      progRect_ == 0 && progTex_ == 0)
+      progRect_ == 0 && progTex_ == 0 && progBlit_ == 0 && gammaFbo_ == 0 &&
+      gammaTex_ == 0)
     return;
   clearImageTextures();
+  destroyGammaTarget();
   if (liveTex_) {
     glDeleteTextures(1, &liveTex_);
     liveTex_ = 0;
@@ -423,6 +567,9 @@ void GenesisPresenter::resize(int width, int height) {
   height_ = height;
   wl_egl_window_resize((wl_egl_window*)eglWindow_, width, height, 0, 0);
   glViewport(0, 0, width_, height_);
+  // L2 gamma: the offscreen target is sized to the surface.
+  if (gammaFboOk_ && !allocGammaTarget())
+    logLine("GENESIS gamma target lost on resize, legacy blending");
 }
 
 void GenesisPresenter::clearAtlas() {
@@ -619,13 +766,31 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
     return false;
   float r = 0, g = 0, b = 0, a = 0;
   rgba01(bg, r, g, b, a);
-  glViewport(0, 0, width_, height_);
-  glClearColor(r, g, b, 1.0f);
+  // L2 gamma: render into the linear-light FBO when it is up (the
+  // shaders decode sRGB -> linear, so fixed-function blending is
+  // gamma-correct); otherwise the legacy direct path.
+  bool linear = gammaFboOk_;
+  if (linear) {
+    glBindFramebuffer(GL_FRAMEBUFFER, gammaFbo_);
+    glViewport(0, 0, width_, height_);
+    glClearColor(srgbToLin01(r), srgbToLin01(g), srgbToLin01(b), 1.0f);
+  } else {
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, width_, height_);
+    glClearColor(r, g, b, 1.0f);
+  }
   glClear(GL_COLOR_BUFFER_BIT);
   float proj[16];
   ortho((float)width_, (float)height_, proj);
   clips_.clear();
   applyClip();
+  // Tell both programs whether their outputs are linear (FBO) or
+  // encoded (legacy direct). Uniforms are per-program state, so one
+  // set here covers the whole op loop.
+  glUseProgram(progRect_);
+  glUniform1f(rectLinear_, linear ? 1.0f : 0.0f);
+  glUseProgram(progTex_);
+  glUniform1f(texLinear_, linear ? 1.0f : 0.0f);
   for (const DrawOp& op : ops) {
     switch (op.kind) {
       case DrawOp::Kind::Rect: {
@@ -866,6 +1031,33 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
   glUseProgram(0);
   glBindTexture(GL_TEXTURE_2D, 0);
   glBindBuffer(GL_ARRAY_BUFFER, 0);
+  // L2 gamma: encode the linear frame back to sRGB for the window
+  // surface. The blit is a 1:1 fullscreen quad with NEAREST sampling
+  // (no filtering) and flipped V (the FBO's row 0 is the bottom of
+  // the frame; the quad's top edge samples v=1).
+  if (linear) {
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, width_, height_);
+    glDisable(GL_SCISSOR_TEST);
+    glUseProgram(progBlit_);
+    glUniformMatrix4fv(blitProj_, 1, GL_FALSE, proj);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, gammaTex_);
+    glUniform1i(blitTex_, 0);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo_);
+    glEnableVertexAttribArray((GLuint)blitPos_);
+    glVertexAttribPointer((GLuint)blitPos_, 2, GL_FLOAT, GL_FALSE,
+                          4 * sizeof(float), (void*)0);
+    glEnableVertexAttribArray((GLuint)blitUv_);
+    glVertexAttribPointer((GLuint)blitUv_, 2, GL_FLOAT, GL_FALSE,
+                          4 * sizeof(float), (void*)(2 * sizeof(float)));
+    drawQuad(0, 0, (float)width_, (float)height_, 0, 1, 1, 0);
+    glDisableVertexAttribArray((GLuint)blitPos_);
+    glDisableVertexAttribArray((GLuint)blitUv_);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glUseProgram(0);
+  }
   EGLDisplay dpy = (EGLDisplay)eglDisplay_;
   EGLSurface surf = (EGLSurface)eglSurface_;
   if (!eglSwapBuffers(dpy, surf)) {
