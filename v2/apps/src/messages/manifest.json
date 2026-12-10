@@ -1,0 +1,10 @@
+{
+  "color": "#22c55e",
+  "glyph": "M",
+  "id": "messages",
+  "name": "Messages",
+  "permissions": ["cli.exec", "browser"],
+  "renderer": "fabric",
+  "singleInstance": true,
+  "version": "1.0.0"
+}

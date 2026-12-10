@@ -23,11 +23,10 @@
 // honest "couldn't reach the store" state and no catalog content.
 // Browser loads with cli.exec and a canned CDP-backed exec handler,
 // and drives its real flow (tabs on mount, address-bar navigation).
-// The M10 comms bundle loads as messages / calls
-// with a canned `sevyn comms` handler: login form, room list, thread
-// + send, and the call screens (the async login/send run in the
-// async section at the end — the mock's execAsync resolves on a
-// microtask, so those checks await a setImmediate flush). The Calls
+// The M10 comms bundle loads as calls (and as messages for the
+// transitional note + login form — Messages moved to its own Fabric
+// app in Phase 1 of the rebuild) with a canned `sevyn comms`
+// handler: login form and the call screens. The Calls
 // preview (P5) loads with the camera permission and a canned
 // `sevyn camera` stream handler: the stream starts when Calls opens
 // (logged in, not on a call, consent granted) and stops when a call
@@ -4619,184 +4618,39 @@ function loadCommsAs(appId, name, loggedIn, calls) {
   );
 }
 
-check("comms messages (logged out): login form renders", () => {
-  loadCommsAs("messages", "Messages", false);
-  const texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+// Messages moved out of this bundle (Phase 1 of the Messages
+// rebuild, 2026-12-10): the Fabric app at v2/apps/src/messages/ is
+// Messages now. The trimmed bundle still serves the login form when
+// logged out, but a logged-in launch as "messages" shows only the
+// transitional note — no room list, no thread, no RCS card — until
+// Phase 3 removes the Messages entry from the image build. The
+// room-list / two-pane / bubble-grouping assertions moved to the
+// Fabric headless verification (see
+// ~/workspace/sevynos-messages-rebuild/phase1-fabric-port/VERIFICATION.md);
+// the RCS-card assertion is gone by design (D1).
+check("comms messages (logged in): transitional note, Messages moved out", () => {
+  loadCommsAs("messages", "Messages", true);
+  let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
   assert.ok(texts.includes("Messages"), "app title shown");
-  assert.ok(texts.includes("SIGN IN WITH SEVYN ID"), "Sevyn ID sign-in section shown");
-  assert.ok(texts.includes("Sign in with Sevyn ID"), "Sevyn ID sign-in button shown");
-  assert.ok(texts.includes("OR LOG IN WITH MATRIX"), "Matrix fallback section shown");
   assert.ok(
-    texts.some((t) => t.includes("@you:sevynid.com")),
-    "Matrix ID placeholder shown",
+    texts.some((t) => t.includes("Messages has moved to its own app")),
+    "transitional note shown",
   );
+  assert.ok(!texts.includes("General"), "no room list in the trimmed bundle");
+  assert.ok(!texts.includes("Plain room"), "no second room either");
   assert.ok(
-    Sevyn._logs.includes("COMMS app=messages loggedIn=no"),
-    "mount logged, logs=" + JSON.stringify(Sevyn._logs),
-  );
-});
-
-check("comms messages (logged in): room list + staged RCS card", () => {
-  loadCommsAs("messages", "Messages", true);
-  let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
-  assert.ok(
-    texts.some((t) => t.includes("General")),
-    "room name shown",
-  );
-  assert.ok(texts.includes("Plain room"), "second room shown");
-  assert.ok(
-    texts.some((t) => t.includes("Hello from bob")),
-    "last message shown",
+    !texts.some((t) => t.includes("RCS")),
+    "no RCS text anywhere in the trimmed bundle",
   );
   assert.ok(
-    texts.some((t) => t.includes("RCS — carrier setup required")),
-    "RCS staged honestly, not as working",
+    !texts.some((t) => t.includes("End-to-end encrypted")),
+    "no thread in the trimmed bundle",
   );
-  tapText("Refresh", 15);
-  assert.ok(
-    Sevyn._logs.includes("COMMS rooms=2"),
-    "rooms refresh logged, logs=" + JSON.stringify(Sevyn._logs),
-  );
-});
-
-// P4 two-pane: the thread opens beside the list instead of
-// replacing it, and the thread pane shows its empty state until a
-// room is picked.
-check("comms messages (logged in): two-pane list + thread", () => {
-  loadCommsAs("messages", "Messages", true);
-  let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
-  assert.ok(
-    texts.includes("Select a conversation"),
-    "thread empty state shown before a room is picked",
-  );
-  assert.ok(texts.includes("General · encrypted"), "room row shown");
-  // Redesign: dense edge-to-edge 64px rows with hairline
-  // separators, and no permanent DM input — "New message" lives
-  // behind the plus button.
-  assert.ok(!texts.includes("CONVERSATIONS"), "no section heading over the rows");
-  assert.ok(
-    !texts.some((t) => t.includes("@friend:sevynid.com")),
-    "DM input hidden behind the plus on mount",
-  );
-  const ops = Sevyn._presents[Sevyn._presents.length - 1].ops;
-  const rowText = ops.find(
-    (o) => o.type === "text" && o.text === "General · encrypted" && o.fontSize === 13,
-  );
-  assert.ok(rowText, "room name at headline 13");
-  const rowRect = ops.find(
-    (o) =>
-      o.type === "rect" &&
-      o.nodeId != null &&
-      o.nodeId >= 0 &&
-      rowText.x + rowText.w / 2 >= o.x &&
-      rowText.x + rowText.w / 2 < o.x + o.w &&
-      rowText.y + rowText.h / 2 >= o.y &&
-      rowText.y + rowText.h / 2 < o.y + o.h,
-  );
-  assert.ok(rowRect, "room row hit rect found");
-  assert.equal(rowRect.h, 64, "row is 64px tall");
-  assert.equal(rowRect.w, 300, "row runs edge-to-edge across the 300px sidebar");
-  assert.ok(
-    ops.filter((o) => o.type === "rect" && o.h === 1 && o.color === "#FFFFFF14").length >=
-      2,
-    "hairline separators under the rows",
-  );
-  tapText("General · encrypted", 13);
+  // Logged out, the login form is unchanged — it still renders.
+  loadCommsAs("messages", "Messages", false);
   texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
-  assert.ok(
-    texts.some((t) => t.includes("Hello from bob")),
-    "thread message shown",
-  );
-  assert.ok(
-    texts.includes("Plain room"),
-    "room list stays visible beside the open thread",
-  );
-  assert.ok(
-    texts.some((t) => t.includes("End-to-end encrypted")),
-    "thread encryption state shown",
-  );
-  assert.ok(
-    texts.some((t) => t.includes("Write a message")),
-    "composer shown beside the list",
-  );
-});
-
-// Redesign: consecutive messages from one sender group into one
-// cluster — the sender name and the meta render once per cluster,
-// not once per bubble.
-check("comms messages (logged in): redesign — bubbles group by sender", () => {
-  const handler = (cmd) => {
-    if (cmd.startsWith('sevyn comms messages "!general:test.local"'))
-      return (
-        "0\n" +
-        JSON.stringify({
-          messages: [
-            {
-              eventId: "$1",
-              sender: "@bob:test.local",
-              type: "m.room.message",
-              encrypted: true,
-              decrypted: true,
-              body: "First",
-              ts: 1794355200000,
-            },
-            {
-              eventId: "$2",
-              sender: "@bob:test.local",
-              type: "m.room.message",
-              encrypted: true,
-              decrypted: true,
-              body: "Second",
-              ts: 1794355201000,
-            },
-            {
-              eventId: "$3",
-              sender: "@alice:test.local",
-              type: "m.room.message",
-              encrypted: true,
-              decrypted: true,
-              body: "Reply",
-              ts: 1794355202000,
-            },
-          ],
-        })
-      );
-    return commsHandler(true)(cmd);
-  };
-  loadAs(
-    {
-      id: "messages",
-      name: "Messages",
-      color: "#22c55e",
-      glyph: "M",
-      permissions: ["cli.exec"],
-    },
-    commsBundle,
-    handler,
-  );
-  tapText("General · encrypted", 13);
-  const ops = Sevyn._presents[Sevyn._presents.length - 1].ops;
-  const texts = ops.filter((o) => o.type === "text").map((o) => o.text);
-  assert.ok(
-    texts.includes("First") && texts.includes("Second") && texts.includes("Reply"),
-    "all three grouped messages shown",
-  );
-  assert.equal(
-    texts.filter((t) => t === "bob").length,
-    1,
-    "sender name once per cluster",
-  );
-  const meta10 = ops.filter((o) => o.type === "text" && o.fontSize === 10);
-  assert.equal(
-    meta10.filter((o) => o.text.includes("Encrypted")).length,
-    1,
-    "one encrypted meta per cluster",
-  );
-  assert.equal(
-    meta10.filter((o) => o.text.includes("Sent")).length,
-    1,
-    "one sent meta per cluster",
-  );
+  assert.ok(texts.includes("SIGN IN WITH SEVYN ID"), "Sevyn ID sign-in section shown");
+  assert.ok(texts.includes("OR LOG IN WITH MATRIX"), "Matrix fallback section shown");
 });
 
 check("comms calls (logged in): start-call screen + audio/video call buttons", () => {
@@ -5447,292 +5301,6 @@ async function waitForMusicScan() {
       assert.ok(texts.includes("✓ Autosaved"), "chip back to Autosaved after the write");
       renderer.unmount();
       Sevyn._reset();
-    },
-  );
-
-  await checkAsync("comms messages: login flow reaches the room list", async () => {
-    loadCommsAs("messages", "Messages", false);
-    // Focus order after the close X: Sevyn ID button, user, password,
-    // homeserver, Log in. The first Tab lands on the Sevyn ID button
-    // (P3), so two Tabs reach the user input.
-    pressTab(2);
-    type("alice");
-    pressTab(1);
-    type("testpass");
-    pressTab(1); // homeserver (default https://matrix.sevynid.com — leave it)
-    pressTab(1); // Log in button
-    pressEnter();
-    await flush();
-    await flush();
-    assert.ok(
-      Sevyn._logs.some((l) => l.startsWith("EXEC sevyn comms login")),
-      "login CLI issued, logs=" + JSON.stringify(Sevyn._logs),
-    );
-    assert.ok(
-      Sevyn._logs.includes("COMMS login=@alice:test.local"),
-      "login marker logged",
-    );
-    // The canned handler answers logged-out status on mount, so the
-    // post-login refresh re-reads status — the login marker is the
-    // flow proof; the room list renders from the logged-in mount
-    // (proven by the sync check above).
-  });
-
-  await checkAsync("comms messages: open room shows thread, send works", async () => {
-    loadCommsAs("messages", "Messages", true);
-    tapText("General · encrypted", 13);
-    let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
-    assert.ok(
-      texts.some((t) => t.includes("Hello from bob")),
-      "thread message shown",
-    );
-    assert.ok(
-      texts.some((t) => t.includes("Write a message")),
-      "composer shown",
-    );
-    // Redesign: the composer bar is pinned to the thread bottom
-    // (60px, full thread width) and the two canned messages form
-    // two clusters — one sender label, one meta each.
-    const ops = Sevyn._presents[Sevyn._presents.length - 1].ops;
-    const composerBar = ops.find((o) => o.type === "rect" && o.h === 60 && o.x === 300);
-    assert.ok(composerBar, "60px composer bar pinned at the thread bottom");
-    assert.equal(
-      ops.filter((o) => o.type === "text" && o.text === "bob").length,
-      1,
-      "sender name once per cluster",
-    );
-    const meta10 = ops.filter((o) => o.type === "text" && o.fontSize === 10);
-    assert.equal(
-      meta10.filter((o) => o.text.includes("Encrypted")).length,
-      1,
-      "one encrypted meta per cluster",
-    );
-    assert.equal(
-      meta10.filter((o) => o.text.includes("Sent")).length,
-      1,
-      "one sent meta per cluster",
-    );
-    tapText("Write a message…", 13);
-    type("hi there");
-    tapText("Send", 13);
-    await flush();
-    await flush();
-    assert.ok(
-      Sevyn._logs.some((l) =>
-        l.startsWith('EXEC sevyn comms send "!general:test.local" "hi there"'),
-      ),
-      "send CLI issued, logs=" + JSON.stringify(Sevyn._logs),
-    );
-    assert.ok(
-      Sevyn._logs.includes("COMMS sent room=!general:test.local"),
-      "send marker logged",
-    );
-  });
-
-  // P4 push: the app subscribes on mount, re-reads only the changed
-  // room on an event, and unsubscribes on unmount — with no polling
-  // loop in between. The stub stands in for the socket piece's host
-  // API; the sync checks above prove the guard path (no host API, no
-  // crash).
-  await checkAsync("comms messages: push event re-reads only that room", async () => {
-    let listener = null;
-    let unsubscribed = false;
-    Sevyn.subscribeComms = (fn) => {
-      listener = fn;
-      return () => {
-        unsubscribed = true;
-      };
-    };
-    // The thread gains a third message only after the event fires.
-    const extra = [];
-    const handler = (cmd) => {
-      if (cmd.startsWith('sevyn comms messages "!general:test.local"')) {
-        const base = [
-          {
-            eventId: "$1",
-            sender: "@bob:test.local",
-            type: "m.room.message",
-            encrypted: true,
-            decrypted: true,
-            body: "Hello from bob",
-            ts: 1794355200000,
-          },
-          {
-            eventId: "$2",
-            sender: "@alice:test.local",
-            type: "m.room.message",
-            encrypted: true,
-            decrypted: true,
-            body: "Hi bob",
-            ts: 1794355201000,
-          },
-        ];
-        return "0\n" + JSON.stringify({ messages: base.concat(extra) });
-      }
-      return commsHandler(true)(cmd);
-    };
-    loadAs(
-      {
-        id: "messages",
-        name: "Messages",
-        color: "#22c55e",
-        glyph: "M",
-        permissions: ["cli.exec"],
-      },
-      commsBundle,
-      handler,
-    );
-    // The subscribe is a passive effect: give it a macrotask to fire
-    // (same pattern as the camera preview check below).
-    await new Promise((r) => setTimeout(r, 100));
-    assert.ok(listener, "subscribed on mount");
-    tapText("General · encrypted", 13);
-    const messageReads = () =>
-      Sevyn._logs.filter((l) =>
-        l.startsWith('EXEC sevyn comms messages "!general:test.local"'),
-      ).length;
-    const roomReads = () =>
-      Sevyn._logs.filter((l) => l.startsWith("EXEC sevyn comms rooms")).length;
-    assert.equal(messageReads(), 1, "thread read once on open");
-    // No polling loop: silence leaves the read counts alone.
-    await new Promise((r) => setTimeout(r, 100));
-    assert.equal(messageReads(), 1, "no poll re-read without an event");
-    extra.push({
-      eventId: "$3",
-      sender: "@bob:test.local",
-      type: "m.room.message",
-      encrypted: true,
-      decrypted: true,
-      body: "Hello again",
-      ts: 1794355202000,
-    });
-    listener({
-      roomId: "!general:test.local",
-      eventId: "$3",
-      type: "m.room.message",
-      sender: "@bob:test.local",
-      body: "Hello again",
-      ts: 1794355202000,
-    });
-    await flush();
-    await flush();
-    assert.equal(messageReads(), 2, "open room re-read once on its event");
-    let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
-    assert.ok(texts.includes("Hello again"), "pushed message renders");
-    // An event in another room re-reads the list, not this thread.
-    const roomsBefore = roomReads();
-    listener({
-      roomId: "!plain:test.local",
-      eventId: "$9",
-      type: "m.room.message",
-      sender: "@alice:test.local",
-      body: "Elsewhere",
-      ts: 1794355203000,
-    });
-    await flush();
-    await flush();
-    assert.equal(messageReads(), 2, "other room's event leaves this thread alone");
-    assert.equal(roomReads(), roomsBefore + 1, "list re-read on the event");
-    // Unsubscribe on unmount is NOT asserted here: unmount alone
-    // does not flush the effect cleanup in this harness (the
-    // bundle carries its own renderer copy — see the music check's
-    // note at the end of this file), so the destroy is unobservable
-    // from the test. The effect returns the host's unsubscribe
-    // verbatim (`return () => { unsub(); };`) and the renderer
-    // itself runs effect destroys synchronously on unmount (proven
-    // with a minimal probe against the same renderer).
-    renderer.unmount();
-    delete Sevyn.subscribeComms;
-  });
-
-  // Redesign: "New message" lives behind the plus button — the
-  // DM input is absent on mount, the plus opens the popover, and
-  // starting the DM issues `sevyn comms dm`, opens the new room,
-  // and closes the popover.
-  await checkAsync(
-    "comms messages: redesign — new-message popover opens a DM",
-    async () => {
-      let dmRoom = null;
-      const handler = (cmd) => {
-        if (cmd.startsWith("sevyn comms dm ")) {
-          dmRoom = "!dm:test.local";
-          return '0\n{"roomId":"!dm:test.local"}';
-        }
-        if (cmd === "sevyn comms rooms") {
-          const rooms = [
-            {
-              roomId: "!general:test.local",
-              name: "General",
-              encrypted: true,
-              members: ["@alice:test.local", "@bob:test.local"],
-              lastMessage: {
-                sender: "@bob:test.local",
-                body: "Hello from bob",
-                ts: 1794355200000,
-              },
-            },
-            {
-              roomId: "!plain:test.local",
-              name: "Plain room",
-              encrypted: false,
-              members: ["@alice:test.local"],
-              lastMessage: null,
-            },
-          ];
-          if (dmRoom)
-            rooms.push({
-              roomId: "!dm:test.local",
-              name: "@bob:test.local",
-              encrypted: true,
-              members: ["@alice:test.local", "@bob:test.local"],
-              lastMessage: null,
-            });
-          return "0\n" + JSON.stringify({ rooms });
-        }
-        if (cmd.startsWith('sevyn comms messages "!dm:test.local"'))
-          return '0\n{"messages":[]}';
-        return commsHandler(true)(cmd);
-      };
-      loadAs(
-        {
-          id: "messages",
-          name: "Messages",
-          color: "#22c55e",
-          glyph: "M",
-          permissions: ["cli.exec"],
-        },
-        commsBundle,
-        handler,
-      );
-      let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
-      assert.ok(
-        !texts.some((t) => t.includes("@friend:sevynid.com")),
-        "DM input behind the plus on mount",
-      );
-      assert.ok(!texts.includes("New message"), "no permanent New message button");
-      tapImage("/usr/share/sevyn/shell/icons/symbols/plus.png");
-      texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
-      assert.ok(
-        texts.some((t) => t.includes("@friend:sevynid.com")),
-        "plus opens the new-message popover",
-      );
-      assert.ok(texts.includes("New message"), "popover start button shown");
-      tapText("@friend:sevynid.com", 13);
-      type("@bob:test.local");
-      tapText("New message", 13);
-      await flush();
-      await flush();
-      assert.ok(
-        Sevyn._logs.some((l) => l.startsWith('EXEC sevyn comms dm "@bob:test.local"')),
-        "dm CLI issued, logs=" + JSON.stringify(Sevyn._logs),
-      );
-      texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
-      assert.ok(
-        !texts.some((t) => t.includes("@friend:sevynid.com")),
-        "popover closes on success",
-      );
-      assert.ok(texts.includes("@bob:test.local"), "DM room opens");
-      assert.ok(texts.includes("No messages yet."), "empty DM thread shown");
     },
   );
 

@@ -1,32 +1,28 @@
-// SevynOS v2 M10 — the comms apps: Messages and Calls.
+// SevynOS v2 M10 — the Calls app (Messages split out 2026-12-10).
 //
-// One bundle, two apps: the identity comes from Sevyn.appId at
-// runtime (the same one-bundle-many-manifests pattern as the M3
-// template). The apps are thin UI over `sevyn comms` (commsd owns
-// the Matrix account, E2EE crypto, and call signaling). Names are
-// WORKING TITLES — Kevon picks the final names later.
+// This bundle used to carry Messages and Calls as one bundle, two
+// apps (identity from Sevyn.appId at runtime). Messages now lives
+// in its own Fabric app — v2/apps/src/messages/ (Phase 1 of the
+// Messages rebuild) — and this file is Calls-only. When the image
+// still launches this bundle as appId "messages", Comms() renders
+// a short transitional note instead of the old Messages UI; Phase 3
+// of the rebuild removes the Messages entry from the image build
+// (make-bundles.py) entirely, and this note goes with it.
 //
-//   messages — the iMessage equivalent: a two-pane room list +
-//              thread with push updates (P4), bubbles with sender,
-//              time, and encrypted/sent state.
-//   calls    — the FaceTime equivalent: voice + video calls in one
-//              app, with a voice/video call-button row (Kevon,
-//              2026-12-04). Transport is automatic underneath —
-//              there is no transport toggle in the UI (redesign
-//              2026-12-07). The live camera preview (P5,
-//              useCallsPreview) is a framed 16:10 card in the right
-//              pane while the app is open and not on a call.
+//   calls — the FaceTime equivalent: voice + video calls in one
+//           app, with a voice/video call-button row (Kevon,
+//           2026-12-04). Transport is automatic underneath —
+//           there is no transport toggle in the UI (redesign
+//           2026-12-07). The live camera preview (P5,
+//           useCallsPreview) is a framed 16:10 card in the right
+//           pane while the app is open and not on a call.
 //
 // The apps have no timers (the established pattern): reads happen
 // on mount and on explicit Refresh, and after every action
-// (login/send/answer/hangup). The one exception is the Calls live
+// (login/answer/hangup). The one exception is the Calls live
 // preview (P5): a self-rescheduling setTimeout renews camd's 5 s
 // stream lease every 2 s while the preview is active — the Camera
-// app's pattern, no setInterval anywhere. Messages additionally subscribes to
-// the host push feed on mount (P4: Sevyn.subscribeComms, owned by
-// the socket piece) and re-reads only the changed room on each
-// event; without the host API it falls back to the mount + Refresh
-// reads. There is no polling loop. Typing is a follow-up (it needs
+// app's pattern, no setInterval anywhere. Typing is a follow-up (it needs
 // a typing-notify verb, not built here).
 //
 // Login: "Sign in with Sevyn ID" first (P3) — the app drives the
@@ -41,22 +37,17 @@
 // never logs it. Passwords may contain spaces — the daemon parses
 // LOGIN as <user> <password...> [homeserver-url].
 //
-// RCS: Messages shows the staged state honestly ("carrier setup
-// required") — real RCS needs a carrier deal + a SIM-bearing mobile
-// device (Kevon's call, see M10_PLAN.md §8).
 
 import * as React from "react";
 import { View, Text, Image, Pressable, ScrollView, TextInput } from "./host";
 import { runCli, runCliAsync } from "./cli";
-import { resolveAccent, stateStyle, tokens, typeStyle, useTheme } from "./theme";
+import { resolveAccent, tokens, typeStyle, useTheme } from "./theme";
 import type { ModeColors } from "./theme";
 import { symbolDarkPath, symbolPath } from "./icons";
 import { WebView, type WebViewNavigationState } from "../../rn/renderer/webview";
 import { SevynIdFlow, type SevynIdFlowState } from "../../shell/src/sevyn-id-flow";
 import {
-  getStatusSnapshot,
   getSurfaceSizeSnapshot,
-  subscribeStatus,
   subscribeSurfaceSize,
 } from "../../rn/renderer/sevyn-renderer";
 
@@ -67,22 +58,6 @@ function q(s: string): string {
   return '"' + s.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
 }
 
-type Room = {
-  roomId: string;
-  name: string;
-  encrypted: boolean;
-  members: string[];
-  lastMessage: { sender: string; body: string; ts: number } | null;
-};
-type Msg = {
-  eventId: string;
-  sender: string;
-  type: string;
-  encrypted: boolean;
-  decrypted: boolean;
-  body: string | null;
-  ts: number;
-};
 type Call = {
   callId: string;
   roomId: string;
@@ -161,25 +136,9 @@ function readStatus(): Status | null {
   return cliJson<Status>("sevyn comms status");
 }
 
-function readRooms(): Room[] {
-  const data = cliJson<{ rooms: Room[] }>("sevyn comms rooms");
-  return data ? data.rooms : [];
-}
-
 function readCalls(): Call[] {
   const data = cliJson<{ calls: Call[] }>("sevyn comms calls");
   return data ? data.calls : [];
-}
-
-function readMessages(roomId: string): Msg[] {
-  const data = cliJson<{ messages: Msg[] }>("sevyn comms messages " + q(roomId) + " 20");
-  return data ? data.messages : [];
-}
-
-function readRcs(): { staged: boolean; state: string; detail: string } | null {
-  return cliJson<{ staged: boolean; state: string; detail: string }>(
-    "sevyn comms rcs status",
-  );
 }
 
 // P5 preview — the live camera feed for Calls, framed as a 16:10
@@ -358,39 +317,6 @@ export function useCallsPreview(enabled: boolean): CallsPreview {
   return { previewActive, consentGranted, cameraPermitted, grantConsent };
 }
 
-/** One timeline event from the host push feed (P4 socket piece). */
-type CommsTimelineEvent = {
-  roomId: string;
-  eventId: string;
-  type: string;
-  sender: string;
-  body: string | null;
-  ts: number;
-};
-
-/** The host side of the P4 push feed — optional until the socket
- * piece lands: the UI guards with a typeof check and falls back to
- * the mount + Refresh reads. */
-type CommsHost = {
-  subscribeComms?: (onEvent: (ev: CommsTimelineEvent) => void) => () => void;
-};
-
-/** A message time as HH:MM today, M/D HH:MM before that — manual
- * padding, no locale calls (the host is Hermes). */
-function formatMessageTime(ts: number): string {
-  const d = new Date(ts);
-  if (Number.isNaN(d.getTime())) return "";
-  const pad = (n: number): string => (n < 10 ? "0" + n : "" + n);
-  const hm = pad(d.getHours()) + ":" + pad(d.getMinutes());
-  const now = new Date();
-  const sameDay =
-    d.getFullYear() === now.getFullYear() &&
-    d.getMonth() === now.getMonth() &&
-    d.getDate() === now.getDate();
-  if (sameDay) return hm;
-  return d.getMonth() + 1 + "/" + d.getDate() + " " + hm;
-}
-
 /** A sender id as the short handle shown on a bubble — the local
  * part of a Sevyn ID ("@bob:sevynid.com" → "bob"). The full id
  * stays the identity; this is display only. */
@@ -406,21 +332,15 @@ function shortSender(sender: string): string {
 /** The style table for the three components below, built from
  * the theme: bodies from the palette, primary buttons + own-message
  * bubbles from the user's accent fill (with its onFill label).
- * The login flow and toggles are untouched. The Messages two-pane
- * styles live here too (redesign, REPORT §3): the list pane is the
- * sunken sidebar with edge-to-edge 64px rows (hover tint is not
- * available — the host delivers no hover to Pressable — but the
- * selected row keeps the accent tint at the selection alpha, see
- * theme.stateStyle) separated by hairlines, and the avatars the
- * accent fill only while selected. The thread pane pins a 52px
- * header and a 60px composer bar around the timeline; bubbles
- * group into clusters (sender + meta once per cluster). */
+ * The login flow and toggles are untouched. The Calls
+ * two-pane reuses the shared list-pane styles (the 300px sunken
+ * sidebar, avatars, header row) — the Messages two-pane styles
+ * moved out with Messages (v2/apps/src/messages/Messages.tsx). */
 function commsStyles(
   colors: ModeColors,
   accentFill: string,
   accentOnFill: string,
   danger: string,
-  selectedBg: string,
 ) {
   return {
     page: { flex: 1, backgroundColor: colors.appBody, padding: 20 },
@@ -452,14 +372,6 @@ function commsStyles(
     },
     body: { ...typeStyle("body"), color: colors.textPrimary, marginTop: 2 },
     meta: { ...typeStyle("callout"), color: colors.textMuted, marginTop: 2 },
-    input: {
-      backgroundColor: colors.elevated,
-      borderRadius: 10,
-      padding: 12,
-      ...typeStyle("title3"),
-      color: colors.textPrimary,
-      marginBottom: 10,
-    },
     button: {
       backgroundColor: accentFill,
       borderRadius: 10,
@@ -490,63 +402,9 @@ function commsStyles(
     danger: { backgroundColor: danger },
     error: { ...typeStyle("body"), color: danger, marginTop: 8 },
     note: { ...typeStyle("body"), color: colors.textSecondary, marginTop: 12 },
-    bubbleMe: {
-      backgroundColor: accentFill,
-      borderRadius: 12,
-      padding: 10,
-      marginBottom: 4,
-      alignSelf: "flex-end",
-      maxWidth: "85%",
-    },
-    bubbleThem: {
-      backgroundColor: colors.surface,
-      borderRadius: 12,
-      padding: 10,
-      marginBottom: 4,
-      alignSelf: "flex-start",
-      maxWidth: "85%",
-    },
-    bubbleTextMe: { color: accentOnFill, ...typeStyle("body") },
-    bubbleTextThem: { color: colors.textPrimary, ...typeStyle("body") },
-    sender: {
-      ...typeStyle("callout"),
-      color: colors.textSecondary,
-      marginBottom: 2,
-    },
-    bubbleMetaMe: {
-      ...typeStyle("footnote"),
-      color: accentOnFill,
-      marginTop: 4,
-      textAlign: "right",
-    },
-    bubbleMetaThem: {
-      ...typeStyle("footnote"),
-      color: colors.textMuted,
-      marginTop: 4,
-    },
-    // Messages two-pane (redesign, REPORT §3): list left, thread
-    // right. The list pane has no padding — the 64px rows run
-    // edge-to-edge and only the header block is inset. The thread
-    // pane has no padding either — the 52px header, the timeline,
-    // and the pinned 60px composer bar own their insets.
-    messagesRoot: {
-      flex: 1,
-      flexDirection: "row",
-      backgroundColor: colors.appBody,
-    },
     listPane: {
       width: 300,
       backgroundColor: colors.sunken,
-    },
-    listHeader: {
-      paddingLeft: 16,
-      paddingRight: 16,
-      paddingTop: 16,
-      paddingBottom: 12,
-    },
-    threadPane: {
-      flex: 1,
-      backgroundColor: colors.appBody,
     },
     listHeaderRow: {
       flexDirection: "row",
@@ -559,146 +417,7 @@ function commsStyles(
       padding: 10,
       alignItems: "center",
     },
-    headerRefreshButton: {
-      backgroundColor: colors.hover,
-      borderRadius: 6,
-      paddingTop: 4,
-      paddingBottom: 4,
-      paddingLeft: 10,
-      paddingRight: 10,
-      alignItems: "center",
-      justifyContent: "center",
-    },
-    loginLine: {
-      ...typeStyle("subhead"),
-      color: colors.textSecondary,
-      marginBottom: 8,
-    },
-    searchWrap: {
-      flexDirection: "row",
-      alignItems: "center",
-    },
-    searchRow: {
-      flex: 1,
-      flexDirection: "row",
-      alignItems: "center",
-      backgroundColor: colors.elevated,
-      borderRadius: 8,
-      paddingLeft: 10,
-      paddingRight: 10,
-      height: 32,
-    },
-    searchInput: {
-      flex: 1,
-      paddingLeft: 6,
-      paddingRight: 6,
-      ...typeStyle("body"),
-      color: colors.textPrimary,
-    },
-    plusButton: {
-      width: 32,
-      height: 32,
-      borderRadius: 8,
-      backgroundColor: colors.hover,
-      alignItems: "center",
-      justifyContent: "center",
-      marginLeft: 8,
-    },
-    newMsgPopover: {
-      backgroundColor: colors.elevated,
-      borderRadius: 12,
-      padding: 12,
-      marginTop: 8,
-    },
-    newMsgInput: {
-      backgroundColor: colors.sunken,
-      borderRadius: 6,
-      height: 32,
-      paddingLeft: 10,
-      paddingRight: 10,
-      ...typeStyle("body"),
-      color: colors.textPrimary,
-      marginBottom: 8,
-    },
-    newMsgButtons: { flexDirection: "row" },
-    newMsgPrimary: {
-      flex: 1,
-      marginRight: 6,
-      backgroundColor: accentFill,
-      borderRadius: 6,
-      height: 36,
-      alignItems: "center",
-      justifyContent: "center",
-    },
-    newMsgPrimaryText: {
-      ...typeStyle("headline"),
-      color: accentOnFill,
-    },
-    newMsgCancel: {
-      flex: 1,
-      marginLeft: 6,
-      backgroundColor: colors.hover,
-      borderRadius: 6,
-      height: 36,
-      alignItems: "center",
-      justifyContent: "center",
-    },
-    newMsgCancelText: {
-      ...typeStyle("headline"),
-      color: colors.textPrimary,
-    },
     listScroll: { flex: 1 },
-    listEmpty: { padding: 16 },
-    listSectionPad: {
-      paddingLeft: 16,
-      paddingRight: 16,
-      paddingBottom: 16,
-    },
-    listFooter: {
-      paddingLeft: 16,
-      paddingRight: 16,
-      paddingBottom: 16,
-      paddingTop: 8,
-    },
-    threadScroll: { flex: 1 },
-    threadHeader: {
-      height: 52,
-      paddingLeft: 16,
-      paddingRight: 16,
-      justifyContent: "center",
-    },
-    threadContent: { padding: 16 },
-    threadEmpty: {
-      flex: 1,
-      alignItems: "center",
-      justifyContent: "center",
-      padding: 24,
-    },
-    cluster: { marginBottom: 12 },
-    hairline: { height: 1, backgroundColor: colors.borderHairline },
-    roomSelected: { backgroundColor: selectedBg },
-    roomRow: {
-      height: 64,
-      flexDirection: "row",
-      alignItems: "center",
-      paddingLeft: 12,
-      paddingRight: 12,
-    },
-    roomTextCol: { flex: 1, marginLeft: 10 },
-    roomNameRow: { flexDirection: "row", alignItems: "center" },
-    roomName: {
-      ...typeStyle("headline"),
-      color: colors.textPrimary,
-    },
-    roomPreview: {
-      ...typeStyle("body"),
-      color: colors.textSecondary,
-    },
-    roomTime: {
-      ...typeStyle("footnote"),
-      color: colors.textMuted,
-      marginLeft: 8,
-    },
     avatar: {
       width: 36,
       height: 36,
@@ -707,48 +426,10 @@ function commsStyles(
       justifyContent: "center",
     },
     avatarPlain: { backgroundColor: colors.hover },
-    avatarSelected: { backgroundColor: accentFill },
     avatarText: {
       ...typeStyle("title3"),
       fontWeight: "700",
       color: colors.textPrimary,
-    },
-    avatarTextSelected: {
-      ...typeStyle("title3"),
-      fontWeight: "700",
-      color: accentOnFill,
-    },
-    composerBar: {
-      height: 60,
-      flexDirection: "row",
-      alignItems: "center",
-      backgroundColor: colors.surface,
-      paddingLeft: 12,
-      paddingRight: 12,
-    },
-    composerInput: {
-      flex: 1,
-      height: 36,
-      backgroundColor: colors.sunken,
-      borderRadius: 6,
-      paddingLeft: 10,
-      paddingRight: 10,
-      ...typeStyle("body"),
-      color: colors.textPrimary,
-      marginRight: 8,
-    },
-    sendButton: {
-      backgroundColor: accentFill,
-      borderRadius: 6,
-      height: 36,
-      paddingLeft: 14,
-      paddingRight: 14,
-      alignItems: "center",
-      justifyContent: "center",
-    },
-    sendText: {
-      ...typeStyle("headline"),
-      color: accentOnFill,
     },
     // Sign-in (redesign, REPORT §3): the Sevyn ID card is a
     // centered card capped at 420px; the Matrix fallback keeps its
@@ -1069,7 +750,6 @@ function useCommsStyles() {
     accentFill,
     resolveAccent(accent, mode).onFill,
     tokens.color.danger[mode],
-    stateStyle(mode, "active", accent).backgroundColor || colors.hover,
   );
 }
 
@@ -1264,313 +944,6 @@ function LoginForm(props: {
           Your own Matrix account — messages are end-to-end encrypted. The account stays
           on this device until you log out.
         </Text>
-      </View>
-    </View>
-  );
-}
-
-type MessagesTwoPaneProps = {
-  status: Status;
-  rooms: Room[];
-  roomId: string | null;
-  messages: Msg[];
-  draft: string;
-  dmTarget: string;
-  query: string;
-  error: string;
-  rcs: { staged: boolean; state: string; detail: string } | null;
-  onOpenRoom: (id: string) => void;
-  onRefresh: () => void;
-  onSend: () => void;
-  onStartDm: () => void;
-  onLogout: () => void;
-  setDraft: (s: string) => void;
-  setDmTarget: (s: string) => void;
-  setQuery: (s: string) => void;
-};
-
-/** Messages in the redesign (REPORT §3): the room list on the
- * left, the open thread on the right — both visible at once, so
- * opening a room never leaves the list. The sidebar is dense
- * edge-to-edge 64px rows (avatar, name, preview, timestamp) with
- * hairline separators instead of padded cards; "New message" lives
- * behind the plus button as a popover; the thread groups bubbles
- * into clusters (sender name + meta once per cluster) and pins the
- * composer to the thread bottom. The header keeps the one Refresh
- * (the mount + Refresh reads stay the fallback when the host push
- * feed is absent). No Matrix branding here: the signed-in line
- * shows the Sevyn ID handle only, never the homeserver URL.
- *
- * Read state, honestly: `sevyn comms messages` carries no read
- * receipts, so an own message shows "Sent" (it is on the server
- * timeline — confirmed, not guessed) rather than a fabricated
- * "Read". True read receipts need a receipt verb — follow-up.
- *
- * Hover tint is not implemented: the host renderer delivers no
- * pointer-hover events to Pressable, so a row cannot tint on
- * hover; the accent-tint selection is the live state. */
-function MessagesTwoPane(props: MessagesTwoPaneProps): React.ReactElement {
-  const S = useCommsStyles();
-  const { mode } = useTheme();
-  // Transport / search glyphs: dark on light surfaces, white on
-  // dark ones (the existing symbolDarkPath pattern, mode-aware —
-  // the same helper Music uses).
-  const glyph = (icon: string): string =>
-    mode === "light" ? symbolDarkPath(icon) : symbolPath(icon);
-  const selectedRoom = props.roomId
-    ? props.rooms.find((r) => r.roomId === props.roomId) || null
-    : null;
-  const needle = props.query.trim().toLowerCase();
-  const visibleRooms = needle
-    ? props.rooms.filter(
-        (r) =>
-          r.name.toLowerCase().includes(needle) ||
-          (r.lastMessage ? r.lastMessage.body.toLowerCase().includes(needle) : false),
-      )
-    : props.rooms;
-  // New message lives behind the plus button: the popover opens
-  // on plus, and closes when the DM succeeds — the pending ref
-  // watches the DM target clear (startDm clears it only on
-  // success), so a failed start leaves the popover open with the
-  // error in the sidebar footer. Cancel closes without sending.
-  const [newMsgOpen, setNewMsgOpen] = React.useState<boolean>(false);
-  const dmPendingRef = React.useRef<boolean>(false);
-  React.useEffect(() => {
-    if (dmPendingRef.current && props.dmTarget === "") {
-      dmPendingRef.current = false;
-      setNewMsgOpen(false);
-    }
-  }, [props.dmTarget]);
-  // Group consecutive messages from one sender into a cluster:
-  // the sender name + meta render once per cluster, not per
-  // bubble.
-  type Cluster = { sender: string; mine: boolean; items: Msg[] };
-  const clusters: Cluster[] = [];
-  for (const m of props.messages) {
-    const mine = m.sender === props.status.userId;
-    const last = clusters[clusters.length - 1];
-    if (last && last.sender === m.sender && last.mine === mine) {
-      last.items.push(m);
-    } else {
-      clusters.push({ sender: m.sender, mine, items: [m] });
-    }
-  }
-
-  return (
-    <View style={S.messagesRoot}>
-      <View style={S.listPane}>
-        <View style={S.listHeader}>
-          <View style={S.listHeaderRow}>
-            <Text style={S.title}>Messages</Text>
-            <Pressable style={S.headerRefreshButton} onPress={props.onRefresh}>
-              <Text style={S.ghostText}>Refresh</Text>
-            </Pressable>
-          </View>
-          <Text style={S.loginLine} numberOfLines={1}>
-            Logged in as {props.status.sevynIdHandle || props.status.userId}
-          </Text>
-          <View style={S.searchWrap}>
-            <View style={S.searchRow}>
-              <Image source={glyph("search")} style={{ width: 16, height: 16 }} />
-              <TextInput
-                style={S.searchInput}
-                placeholder="Search conversations"
-                value={props.query}
-                onChangeText={props.setQuery}
-              />
-            </View>
-            <Pressable style={S.plusButton} onPress={() => setNewMsgOpen((o) => !o)}>
-              <Image source={glyph("plus")} style={{ width: 16, height: 16 }} />
-            </Pressable>
-          </View>
-          {newMsgOpen ? (
-            <View style={S.newMsgPopover}>
-              <TextInput
-                style={S.newMsgInput}
-                placeholder="@friend:sevynid.com"
-                value={props.dmTarget}
-                onChangeText={props.setDmTarget}
-              />
-              <View style={S.newMsgButtons}>
-                <Pressable
-                  style={S.newMsgPrimary}
-                  onPress={() => {
-                    if (!props.dmTarget.trim()) {
-                      props.onStartDm();
-                      return;
-                    }
-                    dmPendingRef.current = true;
-                    props.onStartDm();
-                  }}
-                >
-                  <Text style={S.newMsgPrimaryText}>New message</Text>
-                </Pressable>
-                <Pressable
-                  style={S.newMsgCancel}
-                  onPress={() => {
-                    dmPendingRef.current = false;
-                    props.setDmTarget("");
-                    setNewMsgOpen(false);
-                  }}
-                >
-                  <Text style={S.newMsgCancelText}>Cancel</Text>
-                </Pressable>
-              </View>
-            </View>
-          ) : null}
-        </View>
-        <ScrollView style={S.listScroll}>
-          {visibleRooms.length === 0 ? (
-            <View style={S.listEmpty}>
-              <Text style={S.note}>
-                {needle
-                  ? "No conversations match that search."
-                  : "No conversations yet — they appear here after your first sync. Tap Refresh if you just logged in."}
-              </Text>
-            </View>
-          ) : (
-            visibleRooms.map((r) => {
-              const selected = r.roomId === props.roomId;
-              const initial = (r.name || "?").charAt(0).toUpperCase();
-              return (
-                <View key={r.roomId}>
-                  <Pressable
-                    style={selected ? [S.roomRow, S.roomSelected] : S.roomRow}
-                    onPress={() => props.onOpenRoom(r.roomId)}
-                  >
-                    <View style={[S.avatar, selected ? S.avatarSelected : S.avatarPlain]}>
-                      <Text style={selected ? S.avatarTextSelected : S.avatarText}>
-                        {initial}
-                      </Text>
-                    </View>
-                    <View style={S.roomTextCol}>
-                      <View style={S.roomNameRow}>
-                        <View style={{ flex: 1 }}>
-                          <Text style={S.roomName} numberOfLines={1}>
-                            {r.name}
-                            {r.encrypted ? " · encrypted" : ""}
-                          </Text>
-                        </View>
-                        {r.lastMessage ? (
-                          <Text style={S.roomTime}>
-                            {formatMessageTime(r.lastMessage.ts)}
-                          </Text>
-                        ) : null}
-                      </View>
-                      {r.lastMessage ? (
-                        <Text style={S.roomPreview} numberOfLines={1}>
-                          {r.lastMessage.body}
-                        </Text>
-                      ) : (
-                        <Text style={S.roomPreview}>No messages yet</Text>
-                      )}
-                    </View>
-                  </Pressable>
-                  <View style={S.hairline} />
-                </View>
-              );
-            })
-          )}
-          {props.rcs ? (
-            <View style={S.listSectionPad}>
-              <Text style={S.section}>TEXTING IPHONES (RCS)</Text>
-              <View style={S.card}>
-                <Text style={S.name}>RCS — carrier setup required</Text>
-                <Text style={S.body}>{props.rcs.detail}</Text>
-              </View>
-            </View>
-          ) : null}
-        </ScrollView>
-        <View style={S.listFooter}>
-          {props.error ? <Text style={S.error}>{props.error}</Text> : null}
-          <Pressable style={S.ghost} onPress={props.onLogout}>
-            <Text style={S.ghostText}>Log out</Text>
-          </Pressable>
-        </View>
-      </View>
-      <View style={S.threadPane}>
-        {selectedRoom ? (
-          <React.Fragment>
-            <View style={S.threadHeader}>
-              <Text style={S.name} numberOfLines={1}>
-                {selectedRoom.name}
-              </Text>
-              <Text style={S.meta}>
-                {selectedRoom.encrypted ? "End-to-end encrypted" : "Not encrypted"}
-                {" · "}
-                {selectedRoom.members.length}{" "}
-                {selectedRoom.members.length === 1 ? "member" : "members"}
-              </Text>
-            </View>
-            <View style={S.hairline} />
-            <ScrollView style={S.threadScroll}>
-              <View style={S.threadContent}>
-                {clusters.length === 0 ? (
-                  <Text style={S.note}>No messages yet.</Text>
-                ) : (
-                  clusters.map((c) => {
-                    const first = c.items[0];
-                    return (
-                      <View key={first.eventId} style={S.cluster}>
-                        {!c.mine ? (
-                          <Text style={S.sender}>{shortSender(c.sender)}</Text>
-                        ) : null}
-                        {c.items.map((m, i) => {
-                          const lastInCluster = i === c.items.length - 1;
-                          const meta =
-                            formatMessageTime(m.ts) +
-                            (c.mine ? " · Sent" : m.encrypted ? " · Encrypted" : "");
-                          return (
-                            <View
-                              key={m.eventId}
-                              style={c.mine ? S.bubbleMe : S.bubbleThem}
-                            >
-                              {/* Read-only selection (fix 4d): the bubble
-                                  body is selectable Text — drag over it to
-                                  select, Ctrl+C copies, right-click opens
-                                  Copy. One bubble at a time. */}
-                              <Text
-                                selectable
-                                style={c.mine ? S.bubbleTextMe : S.bubbleTextThem}
-                              >
-                                {m.body ??
-                                  (m.encrypted ? "Encrypted — still decrypting…" : "")}
-                              </Text>
-                              {lastInCluster ? (
-                                <Text style={c.mine ? S.bubbleMetaMe : S.bubbleMetaThem}>
-                                  {meta}
-                                </Text>
-                              ) : null}
-                            </View>
-                          );
-                        })}
-                      </View>
-                    );
-                  })
-                )}
-              </View>
-            </ScrollView>
-            <View style={S.hairline} />
-            <View style={S.composerBar}>
-              <TextInput
-                style={S.composerInput}
-                placeholder="Write a message…"
-                value={props.draft}
-                onChangeText={props.setDraft}
-              />
-              <Pressable style={S.sendButton} onPress={props.onSend}>
-                <Text style={S.sendText}>Send</Text>
-              </Pressable>
-            </View>
-          </React.Fragment>
-        ) : (
-          <View style={S.threadEmpty}>
-            <Text style={[S.name, { textAlign: "center" }]}>Select a conversation</Text>
-            <Text style={[S.note, { textAlign: "center" }]}>
-              Choose a conversation on the left to read it — or start a new message.
-            </Text>
-          </View>
-        )}
       </View>
     </View>
   );
@@ -1999,16 +1372,9 @@ export function Comms(): React.ReactElement {
     Sevyn.log("COMMS app=" + mode + " loggedIn=" + (st && st.loggedIn ? "yes" : "no"));
     return st;
   });
-  const [rooms, setRooms] = React.useState<Room[]>(() => readRooms());
   const [calls, setCalls] = React.useState<Call[]>(() => readCalls());
-  const [roomId, setRoomId] = React.useState<string | null>(null);
-  const [messages, setMessages] = React.useState<Msg[]>([]);
-  const [draft, setDraft] = React.useState<string>("");
   const [target, setTarget] = React.useState<string>("");
-  const [dmTarget, setDmTarget] = React.useState<string>("");
-  const [query, setQuery] = React.useState<string>("");
   const [error, setError] = React.useState<string>("");
-  const [rcs, setRcs] = React.useState(() => readRcs());
   const [consentDismissed, setConsentDismissed] = React.useState<boolean>(false);
 
   // P5 preview: the live camera background while Calls is open and
@@ -2026,122 +1392,24 @@ export function Comms(): React.ReactElement {
     isCalls && Boolean(status && status.loggedIn) && live.length === 0,
   );
 
-  // P4 push: subscribe to the host's comms timeline feed on mount
-  // (the socket piece owns the host API) and re-read only the
-  // changed room on each event — the room list entry via
-  // `sevyn comms rooms` (there is no per-room list read) and the
-  // open thread via `sevyn comms messages <room>` when the event's
-  // room is the open one. The ref carries the open room into the
-  // once-mounted callback; the cleanup unsubscribes on unmount.
-  // No polling loop: when the host API is absent the typeof guard
-  // leaves the mount + Refresh reads as the fallback.
-  const roomIdRef = React.useRef<string | null>(roomId);
-  roomIdRef.current = roomId;
-  React.useEffect(() => {
-    const host = Sevyn as unknown as CommsHost;
-    if (typeof host.subscribeComms !== "function") return undefined;
-    const unsub = host.subscribeComms((ev) => {
-      if (!ev || typeof ev.roomId !== "string" || !ev.roomId) return;
-      Sevyn.log("COMMS event room=" + ev.roomId + " type=" + (ev.type || "?"));
-      setRooms(readRooms());
-      if (roomIdRef.current === ev.roomId) {
-        setMessages(readMessages(ev.roomId));
-      }
-    });
-    return () => {
-      unsub();
-    };
-  }, []);
-
-  // Notification open-room (notification system): the overlay sets
-  // `messages.openRoom` when the user taps a banner / Center entry /
-  // the Messages dock tile with unread mail. Select the room via the
-  // existing openRoom() and clear the key so it fires once. If the
-  // room is not in the loaded list yet (login still loading), leave
-  // the key — the effect re-runs when rooms load.
-  const statusSnapshot = React.useSyncExternalStore(
-    subscribeStatus,
-    getStatusSnapshot,
-  ) as { "messages.openRoom"?: string };
-  React.useEffect(() => {
-    const openRoomId = statusSnapshot["messages.openRoom"];
-    if (!openRoomId) return;
-    if (!rooms.some((r) => r.roomId === openRoomId)) return;
-    openRoom(openRoomId);
-    Sevyn.setStatus("messages.openRoom", "");
-  }, [statusSnapshot, rooms]);
-
   function refresh(): void {
     const st = readStatus();
     setStatus(st);
     if (st && st.loggedIn) {
-      const rs = readRooms();
-      setRooms(rs);
-      Sevyn.log("COMMS rooms=" + rs.length);
       setCalls(readCalls());
-      if (roomId) setMessages(readMessages(roomId));
     }
   }
 
   function onLoggedIn(userId: string): void {
     setStatus(readStatus());
-    const rs = readRooms();
-    setRooms(rs);
-    Sevyn.log("COMMS rooms=" + rs.length);
     setCalls(readCalls());
   }
 
   async function logout(): Promise<void> {
     await runCliAsync("sevyn comms logout");
     setStatus(readStatus());
-    setRooms([]);
     setCalls([]);
-    setRoomId(null);
-    setMessages([]);
     Sevyn.log("COMMS logout");
-  }
-
-  function openRoom(id: string): void {
-    setRoomId(id);
-    setMessages(readMessages(id));
-  }
-
-  async function send(): Promise<void> {
-    if (!roomId || !draft.trim()) return;
-    const text = draft;
-    setDraft("");
-    const data = await cliJsonAsync<{ eventId: string }>(
-      "sevyn comms send " + q(roomId) + " " + q(text),
-    );
-    if (!data || !data.eventId) {
-      setError("Could not send — try Refresh, then send again.");
-      setDraft(text);
-      return;
-    }
-    Sevyn.log("COMMS sent room=" + roomId);
-    setMessages(readMessages(roomId));
-  }
-
-  // New message: resolve (or create) the DM room for a Matrix ID
-  // and open it, so the composer appears even when the room list
-  // is empty. Mirrors startCallWith's target input, but for messages.
-  async function startDm(): Promise<void> {
-    if (!dmTarget.trim()) {
-      setError("Enter a Matrix ID to message.");
-      return;
-    }
-    setError("");
-    const data = await cliJsonAsync<{ roomId: string }>(
-      "sevyn comms dm " + q(dmTarget.trim()),
-    );
-    if (!data || !data.roomId) {
-      setError("Could not start the conversation.");
-      return;
-    }
-    Sevyn.log("COMMS dm=" + data.roomId);
-    setDmTarget("");
-    setRooms(readRooms());
-    openRoom(data.roomId);
   }
 
   // Start a call to a target with a kind — the call-button row,
@@ -2220,29 +1488,26 @@ export function Comms(): React.ReactElement {
       (c) => c.state !== "incoming" && c.state !== "ringing" && c.state !== "connected",
     );
 
-  // Logged-in Messages is the two-pane app (P4); the scroll view
-  // below serves the login form only.
+  // Messages moved out of this bundle (Phase 1 of the Messages
+  // rebuild, 2026-12-10): the Fabric app at v2/apps/src/messages/
+  // is Messages now. Between this change and Phase 3 (which removes
+  // the Messages entry from the image build), a logged-in launch
+  // as "messages" shows this note instead of the old two-pane UI —
+  // honest, not a blank window, and it goes away with Phase 3.
   if (!isCalls && status && status.loggedIn) {
     return (
-      <MessagesTwoPane
-        status={status}
-        rooms={rooms}
-        roomId={roomId}
-        messages={messages}
-        draft={draft}
-        dmTarget={dmTarget}
-        query={query}
-        error={error}
-        rcs={rcs}
-        onOpenRoom={openRoom}
-        onRefresh={refresh}
-        onSend={send}
-        onStartDm={startDm}
-        onLogout={logout}
-        setDraft={setDraft}
-        setDmTarget={setDmTarget}
-        setQuery={setQuery}
-      />
+      <ScrollView style={S.page}>
+        <Text style={S.title}>Messages</Text>
+        <Text style={S.sub}>
+          Messages has moved to its own app — open it from the Store to keep chatting.
+          This copy stays here only until the image stops shipping it.
+        </Text>
+        <Pressable style={S.ghost} onPress={() => void logout()}>
+          <Text style={S.ghostText}>Log out</Text>
+        </Pressable>
+        {error ? <Text style={S.error}>{error}</Text> : null}
+        <Text style={S.note}>Working titles — Kevon picks the final app names.</Text>
+      </ScrollView>
     );
   }
 
@@ -2293,9 +1558,9 @@ export function Comms(): React.ReactElement {
   }
 
   // The page below now serves the login form only: logged-in
-  // Messages returns its two-pane above, logged-in Calls returns
-  // CallsTwoPane above. The full-window live background is gone
-  // (redesign 2026-12-07) — the preview lives in the framed card.
+  // Messages returns the transitional note above, logged-in Calls
+  // returns CallsTwoPane above. The full-window live background is
+  // gone (redesign 2026-12-07) — the preview lives in the framed card.
   return (
     <ScrollView style={S.page}>
       <Text style={S.title}>{title}</Text>
