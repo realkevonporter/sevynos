@@ -14,14 +14,24 @@ function makeModule() {
       get(_target, prop) {
         // Real RN's Dimensions module calls
         // NativeDeviceInfo.getConstants().Dimensions at load; the
-        // host window is 800x500, so answer with that.
+        // host window is 800x500 by default, but an app may launch
+        // at another size (a manifest "window" field) — read the
+        // live size off the Sevyn host object when it is there.
+        // The host installs Sevyn (with width/height) before the
+        // bundle evaluates, so this is the true launch size.
         if (prop === "getConstants")
-          return () => ({
-            Dimensions: {
-              window: { width: 800, height: 500, scale: 1, fontScale: 1 },
-              screen: { width: 800, height: 500, scale: 1, fontScale: 1 },
-            },
-          });
+          return () => {
+            const sevyn =
+              typeof globalThis !== "undefined" ? globalThis.Sevyn : undefined;
+            const w = sevyn && typeof sevyn.width === "number" ? sevyn.width : 800;
+            const h = sevyn && typeof sevyn.height === "number" ? sevyn.height : 500;
+            return {
+              Dimensions: {
+                window: { width: w, height: h, scale: 1, fontScale: 1 },
+                screen: { width: w, height: h, scale: 1, fontScale: 1 },
+              },
+            };
+          };
         if (prop === "then") return undefined;
         return () => undefined;
       },

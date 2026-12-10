@@ -1266,6 +1266,31 @@ void FabricRuntime::dispatchScroll(double x, double y, double dx, double dy) {
     logLine("FABRIC scroll (%.0f,%.0f) d(%.0f,%.0f)", x, y, dx, dy);
 }
 
+void FabricRuntime::resizeSurface(int width, int height) {
+  using namespace facebook::react;
+  if (!impl_ || !impl_->surfaceHandler)
+    return;
+  try {
+    // Same constraints the constructor applies once: the root IS the
+    // surface, so pin its minimum to the surface size so Yoga measures
+    // it EXACTLY, not AT_MOST (a zero minimum shrank the root to its
+    // content width). On a surface that is not Running yet this only
+    // stores the constraints, which start() then uses; on a Running
+    // surface it commits a cloned root and Yoga re-lays out.
+    LayoutConstraints constraints;
+    constraints.minimumSize = Size{.width = (Float)width, .height = (Float)height};
+    constraints.maximumSize = Size{.width = (Float)width, .height = (Float)height};
+    constraints.layoutDirection = LayoutDirection::LeftToRight;
+    LayoutContext layoutContext;
+    layoutContext.pointScaleFactor = 1.0;
+    impl_->surfaceHandler->constraintLayout(constraints, layoutContext);
+  } catch (...) {
+    // A failed re-layout must not take the host down: the old layout
+    // stays painted (the pre-fix behaviour) and the failure is logged.
+    logLine("HOST Fabric resizeSurface %dx%d failed", width, height);
+  }
+}
+
 void FabricRuntime::dispatchKey(
     uint32_t key, bool pressed, bool shift, bool ctrl, bool alt, bool meta) {
   if (!impl_ || !impl_->scheduler)

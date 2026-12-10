@@ -171,6 +171,17 @@ class FabricRuntime {
   // does not catch.
   __attribute__((weak)) void dispatchScroll(double x, double y, double dx, double dy);
 
+  // Re-constrain the single root surface to a new size (resize fix):
+  // rebuilds the LayoutConstraints with minimumSize == maximumSize ==
+  // (width, height) and re-calls SurfaceHandler::constraintLayout —
+  // the same call the constructor makes once. On a Running surface
+  // the SurfaceHandler commits a cloned root with the new constraints,
+  // so Yoga re-lays out and the next commit presents the new layout;
+  // start/stop are NOT re-run (the surface stays started). Must be
+  // called on the JS thread; throws nothing the host does not catch
+  // (a failed re-layout is logged and the old layout stays).
+  __attribute__((weak)) void resizeSurface(int width, int height);
+
   // Feed one raw Genesis keyboard event to Fabric (W6 TextInput).
   // `key` is the Linux evdev keycode (linux/input-event-codes.h);
   // `pressed` is key-down (key-up carries no text and is ignored);
