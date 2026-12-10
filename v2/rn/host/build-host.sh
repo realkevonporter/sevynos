@@ -173,6 +173,7 @@ g++ -O2 -std=c++17 -Wall -Wextra -rdynamic -DSEVYN_HAVE_EGL=1 -DSEVYN_HAVE_FABRI
   $(pkg-config --cflags wayland-client wayland-cursor freetype2 libpng egl glesv2 wayland-egl) \
   -o "$OUT" \
   "$HOST_DIR/common.cc" "$HOST_DIR/painter.cc" \
+  "$HOST_DIR/font-registry.cc" \
   "$HOST_DIR/genesis-presenter.cc" \
   "$HOST_DIR/compositor-bridge.cc" "$HOST_DIR/runtime-control.cc" \
   "$HOST_DIR/wayland.cc" "$HOST_DIR/status.cc" \

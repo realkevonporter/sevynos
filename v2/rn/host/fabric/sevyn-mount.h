@@ -187,8 +187,10 @@ class SevynMount {
 
   // Exact width of one unwrapped string (the TextLayoutManager's
   // painter width — NOT measure(), whose word-wrap collapses runs of
-  // spaces). Used for the caret / selection x positions.
-  float measureTextWidth(const std::string& text, float fontSize, bool bold) const;
+  // spaces). Used for the caret / selection x positions. family names
+  // a registered face ("" is the system faces).
+  float measureTextWidth(const std::string& text, float fontSize, bool bold,
+                         const std::string& family = "") const;
 
   // A view is pressable when its props carry any touch / responder /
   // pointer listener bit (Pressable sets onStartShouldSetResponder +

@@ -93,11 +93,14 @@ std::vector<SevynTextLayoutManager::Line> SevynTextLayoutManager::wrapLines(
   // not fit. A word wider than maxWidth on its own still goes on a
   // line by itself (it overflows, matching the painter's wrap).
   auto addWord = [&](const std::string& word, float size, bool bold,
-                     float lineHeight, float tracking, bool mono) {
-    float wordW = painter_->measureTextWidth(word, size, bold, tracking, mono);
+                     float lineHeight, float tracking, bool mono,
+                     const std::string& family) {
+    float wordW =
+        painter_->measureTextWidth(word, size, bold, tracking, mono, family);
     float spaceW = 0;
     if (!cur.text.empty())
-      spaceW = painter_->measureTextWidth(" ", size, bold, tracking, mono);
+      spaceW =
+          painter_->measureTextWidth(" ", size, bold, tracking, mono, family);
     bool noWrap = maxWidth <= 0 || std::isinf(maxWidth);
     if (!noWrap && !cur.text.empty() && cur.width + spaceW + wordW > maxWidth)
       flushLine();
@@ -124,6 +127,7 @@ std::vector<SevynTextLayoutManager::Line> SevynTextLayoutManager::wrapLines(
     float lineHeight = lineHeightOf(fragment.textAttributes, size);
     float tracking = trackingOf(fragment.textAttributes, size);
     bool mono = isMonoFamily(fragment.textAttributes.fontFamily);
+    const std::string& family = fragment.textAttributes.fontFamily;
     const std::string& text = fragment.string;
     std::string word;
     for (size_t i = 0; i < text.size(); i++) {
@@ -132,13 +136,13 @@ std::vector<SevynTextLayoutManager::Line> SevynTextLayoutManager::wrapLines(
         // Explicit line break: flush the pending word, then the line
         // (even when empty — "a\n\nb" has an empty middle line).
         if (!word.empty()) {
-          addWord(word, size, bold, lineHeight, tracking, mono);
+          addWord(word, size, bold, lineHeight, tracking, mono, family);
           word.clear();
         }
         flushLine();
       } else if (c == ' ') {
         if (!word.empty()) {
-          addWord(word, size, bold, lineHeight, tracking, mono);
+          addWord(word, size, bold, lineHeight, tracking, mono, family);
           word.clear();
         }
         // Consecutive spaces collapse to one (the reconciler does not
@@ -148,7 +152,7 @@ std::vector<SevynTextLayoutManager::Line> SevynTextLayoutManager::wrapLines(
       }
     }
     if (!word.empty()) {
-      addWord(word, size, bold, lineHeight, tracking, mono);
+      addWord(word, size, bold, lineHeight, tracking, mono, family);
       word.clear();
     }
   }

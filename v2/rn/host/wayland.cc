@@ -128,6 +128,13 @@ Wayland::Wayland(int width, int height, bool fullscreen,
   ok_ = true;
 }
 
+void Wayland::loadBundledFonts(const std::string& bundleDir) {
+  for (auto& painter : painters_) {
+    if (painter)
+      painter->loadBundledFonts(bundleDir);
+  }
+}
+
 void Wayland::createSurface() {
   static const xdg_surface_listener kXdgSurfaceListener = {
       &Wayland::onXdgSurfaceConfigure};

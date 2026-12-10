@@ -120,6 +120,7 @@ g++ -O2 -std=c++17 -Wall -Wextra \
   $(pkg-config --cflags wayland-client freetype2 libpng) \
   -o "$OUT" \
   "$HOST_DIR/common.cc" "$HOST_DIR/painter.cc" \
+  "$HOST_DIR/font-registry.cc" \
   "$HOST_DIR/genesis-presenter.cc" \
   "$HOST_DIR/compositor-bridge.cc" \
   "$HOST_DIR/wayland.cc" "$HOST_DIR/sevyn-browser.cc" \

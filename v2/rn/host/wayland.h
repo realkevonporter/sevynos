@@ -169,6 +169,11 @@ class Wayland {
   // Painter used for text measurement (fonts are shared by both buffers).
   Painter& painter() { return *painters_[0]; }
 
+  // Load the bundle's fonts into both painters' registries (see
+  // Painter::loadBundledFonts). The host calls this once per bundle,
+  // before it evaluates, so measure and paint agree on every family.
+  void loadBundledFonts(const std::string& bundleDir);
+
   // Paint ops into a free back buffer and present it. If both buffers
   // are busy, the frame is remembered and presented on the next frame
   // callback or buffer release instead.

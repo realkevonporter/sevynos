@@ -210,7 +210,13 @@ const DEDICATED = {
   "expo-web-browser": "stub-expo-web-browser.js",
   "expo-screen-capture": "stub-expo-screen-capture.js",
   "expo-keep-awake": "stub-expo-keep-awake.js",
-  "@expo/vector-icons": "stub-vector-icons.js",
+  // NOTE (emoji + tab-icons integration): "@expo/vector-icons" is
+  // deliberately NOT stubbed. The real createIconSet runs and renders
+  // font glyphs; the icon .ttfs ride in the .sevyn
+  // (assets/fonts/, packed by make-tokrah-bundle.py --fonts-dir) and
+  // the host font registry loads them at app start. The stub used to
+  // render each icon name's first letter; un-stubbing it before the
+  // fonts were bundled would have turned the letters into tofu boxes.
   "@expo/ui": "stub-expo-ui.js",
   "@expo/ui/swift-ui": "stub-expo-ui.js",
   "@expo/ui/swift-ui/modifiers": "stub-expo-ui.js",

@@ -13,6 +13,7 @@
 
 #include "../../camera/camera-frame.h"
 #include "common.h"
+#include "font-registry.h"
 
 namespace sevyn {
 
@@ -37,6 +38,19 @@ class Painter {
 
   bool fontReady() const { return fontReady_; }
 
+  // Load the bundle's fonts (assets/fonts/*.ttf in the bundle's dir)
+  // into the shared registry, so text naming those families renders
+  // from them. A no-op when the dir has no fonts (most bundles).
+  // Called by the host once per bundle, before it evaluates — the
+  // Wayland painters (both buffers) and the Fabric TextLayoutManager's
+  // measurement painter each load the same dir, so measure and paint
+  // agree on every family.
+  void loadBundledFonts(const std::string& bundleDir);
+  // Faces in the registry (emoji face included when loaded).
+  size_t registeredFontCount() const {
+    return registry_ ? registry_->count() : 0;
+  }
+
   // Fill the whole buffer with a background colour, reset the clip stack.
   void beginFrame(uint32_t bg);
   // Execute a draw-op list (see common.h).
@@ -46,13 +60,17 @@ class Painter {
   // wrapping at maxWidth (<= 0 means no wrap). Height is the line height
   // for one line (or the wrapped height when wrapping). tracking is
   // added to every glyph's advance (SF tracking); mono selects the
-  // monospaced face. lineHeight (px, 0 = the legacy 1.25 x size) is
+  // monospaced face. family names a registered face (see
+  // FontRegistry::find — e.g. "Ionicons"); empty means the system
+  // faces. lineHeight (px, 0 = the legacy 1.25 x size) is
   // the per-line height used for wrapping and drawing.
   float measureTextWidth(const std::string& text, float size, bool bold,
-                         float tracking = 0, bool mono = false);
+                         float tracking = 0, bool mono = false,
+                         const std::string& family = "");
   float measureTextHeight(const std::string& text, float size, bool bold,
                           float maxWidth, float lineHeight = 0,
-                          float tracking = 0, bool mono = false);
+                          float tracking = 0, bool mono = false,
+                          const std::string& family = "");
 
   // Genesis (M12): read-only access to the raster caches for the GPU
   // presenter. The returned pointers are valid only until the next
@@ -64,10 +82,19 @@ class Painter {
     int bitmapTop = 0;
     int width = 0;
     int height = 0;
-    const uint8_t* bitmap = nullptr; // width*height coverage bytes
+    const uint8_t* bitmap = nullptr; // width*height coverage bytes,
+                                     // or width*height*4 BGRA bytes
+                                     // when isColor is set
+    // True when bitmap holds BGRA color bytes (an emoji glyph).
+    // Callers that tint coverage (the Genesis presenter atlas) must
+    // branch on this — treating BGRA bytes as coverage renders a
+    // tinted silhouette. The CPU drawText path handles color glyphs
+    // itself.
+    bool isColor = false;
   };
   const GlyphBitmap* glyphBitmap(uint32_t cp, float size, bool bold,
-                                 bool mono = false);
+                                 bool mono = false,
+                                 const std::string& family = "");
   struct ImagePixels {
     int w = 0, h = 0;
     const uint8_t* rgba = nullptr; // w*h*4 straight-alpha RGBA bytes
@@ -117,6 +144,12 @@ class Painter {
   // format WL_SHM_FORMAT_XRGB8888, so alpha is ignored by the
   // compositor; we pre-multiply coverage into the colour channels).
   void blendPixel(int px, int py, uint32_t color, uint8_t coverage);
+  // Source-over blend of one straight-alpha RGB pixel over the
+  // destination (same clip/bounds checks as blendPixel). Used by the
+  // color-glyph branch of drawText; color glyphs are never tinted
+  // with the text color.
+  void blendPixelRgba(int px, int py, uint8_t r, uint8_t g, uint8_t b,
+                      uint8_t a);
 
   int width_, height_;
   int shmFd_ = -1;
@@ -139,6 +172,14 @@ class Painter {
   // proportional face rather than measuring 0 wide.
   void* ftFaceMono_ = nullptr;     // FT_Face monospace regular
   void* ftFaceMonoBold_ = nullptr; // FT_Face monospace bold
+  // Shared font registry: owns the optional color emoji face (loaded
+  // from its image path in the ctor, overridable for verification:
+  // SEVYN_EMOJI_FONT=<path>) and every bundled app font
+  // (loadBundledFonts). The emoji face is resolved through the
+  // registry, never loaded directly — one font-loading mechanism for
+  // emoji and icon fonts. Reset in the dtor before the FreeType
+  // library is freed (the registry frees its faces first).
+  std::unique_ptr<FontRegistry> registry_;
   bool fontReady_ = false;
 
   // Rasterized glyph cache, keyed by (face, pixel size, codepoint).
@@ -157,21 +198,41 @@ class Painter {
     int bitmapTop = 0;  // bitmap_top
     int width = 0;      // bitmap.width
     int height = 0;     // bitmap.rows
-    std::vector<uint8_t> bitmap; // width*height coverage bytes, row-major
+    // Bitmap bytes, row-major. Grayscale glyphs hold width*height
+    // coverage bytes; color glyphs (isColor) hold width*height*4
+    // BGRA bytes.
+    std::vector<uint8_t> bitmap;
+    bool isColor = false; // true when bitmap holds BGRA color bytes
   };
   std::unordered_map<uint64_t, Glyph> glyphCache_;
-  // Pixel size last set on each face; FT_Set_Pixel_Sizes runs only
-  // when the size changes for that face.
-  float glyphSizeRegular_ = -1;
-  float glyphSizeBold_ = -1;
-  float glyphSizeMono_ = -1;
-  float glyphSizeMonoBold_ = -1;
-  // Rasterized glyph for (codepoint, size, bold, mono), loading it on
-  // first use. The returned pointer is valid only until the next
-  // glyphFor call (a cache insert may rehash); use it immediately.
-  // Returns nullptr only when no font is available.
+  // Pixel size last set on each outline face (keyed by FT_Face);
+  // FT_Set_Pixel_Sizes runs only when the size changes for that face.
+  // 0 means never set. One map serves the DejaVu faces and every
+  // registered face, so the icon path sets sizes exactly like text.
+  std::unordered_map<void*, float> glyphSizeFaces_;
+  // Pixel size last set on the emoji face. For a bitmap (CBDT) face
+  // this is the strike size (the registry's emojiStrikePpem_), not
+  // the requested size — the strike bitmap is scaled to the requested
+  // size in glyphFor. For an outline (COLR) face it tracks the
+  // requested size like the other faces.
+  float glyphSizeEmoji_ = -1;
+  // Rasterized glyph for (codepoint, size, bold, mono, family),
+  // loading it on first use. The returned pointer is valid only until
+  // the next glyphFor call (a cache insert may rehash); use it
+  // immediately. Returns nullptr only when no font is available.
   const Glyph* glyphFor(uint32_t cp, float size, bool bold,
-                        bool mono = false);
+                        bool mono = false,
+                        const std::string& family = "");
+  // Load one glyph from an outline face as a coverage (monochrome)
+  // glyph, setting the face's pixel size when it changed. Shared by
+  // the DejaVu branch and the registered-family (icon) branch — icon
+  // glyphs are monochrome PUA glyphs in the text color, never color.
+  // Returns an empty glyph when the load fails.
+  Glyph loadCoverageGlyph(void* face, uint32_t cp, float px);
+  // Load one glyph from the emoji face at the requested pixel size,
+  // scaling the strike bitmap when the face is a bitmap (CBDT) face.
+  // Returns an empty glyph when the load fails.
+  Glyph loadEmojiGlyph(uint32_t cp, float px);
 
   // Genesis (M12) scratch for the glyphBitmap/imagePixels accessors:
   // filled per call, valid only until the next accessor call.
