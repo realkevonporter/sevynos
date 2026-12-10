@@ -207,6 +207,56 @@ int main() {
     check(true, "icon: null buffer tolerated");
   }
 
+  // 6. Drag-label glyph blit: a color emoji glyph (BGRA bytes)
+  // lands in its own colors, never as a white silhouette; a
+  // monochrome glyph still blits white by coverage.
+  {
+    // 2x2 color glyph: opaque red, half-alpha green, transparent,
+    // opaque blue — BGRA byte order, as Painter::GlyphBitmap
+    // carries it for isColor glyphs.
+    const uint8_t colorGlyph[16] = {
+        0, 0, 255, 255,  // red, opaque
+        0, 255, 0, 128,  // green, half alpha
+        0, 0, 0, 0,      // transparent: untouched
+        255, 0, 0, 255,  // blue, opaque
+    };
+    std::vector<uint32_t> px(4 * 4, 0);
+    detail::blitDragLabelGlyph(px.data(), 4, 4, colorGlyph, 2, 2, true, 1,
+                               1);
+    // Opaque source-over onto transparent black keeps the source.
+    check(px[1 * 4 + 1] == 0xFFFF0000, "blit: color glyph red opaque");
+    // Half-alpha green over transparent black: 0, 128, 0 at alpha 128.
+    check(px[1 * 4 + 2] == 0x80008000, "blit: color glyph green half");
+    check(px[2 * 4 + 1] == 0, "blit: color glyph transparent untouched");
+    check(px[2 * 4 + 2] == 0xFF0000FF, "blit: color glyph blue opaque");
+    check(px[0] == 0, "blit: color glyph outside untouched");
+    // The old bug read the blue channel as white coverage: a red
+    // pixel (blue byte 0) would vanish and a blue pixel (blue byte
+    // 255) would come out white. Neither happens here.
+    check(px[1 * 4 + 1] != 0 && px[2 * 4 + 2] != 0xFFFFFFFF,
+          "blit: color glyph is not a white silhouette");
+    // Monochrome glyph: coverage bytes blit white.
+    const uint8_t monoGlyph[4] = {255, 128, 0, 255};
+    std::vector<uint32_t> mq(4 * 4, 0);
+    detail::blitDragLabelGlyph(mq.data(), 4, 4, monoGlyph, 2, 2, false, 1,
+                               1);
+    check(mq[1 * 4 + 1] == 0xFFFFFFFF, "blit: mono glyph full white");
+    check(mq[1 * 4 + 2] == 0x80808080, "blit: mono glyph half white");
+    check(mq[2 * 4 + 1] == 0, "blit: mono glyph zero untouched");
+    check(mq[2 * 4 + 2] == 0xFFFFFFFF, "blit: mono glyph full white 2");
+    // Clipping: a glyph half off the buffer's top-left only paints
+    // the in-bounds pixels; null/empty inputs are no-ops.
+    std::vector<uint32_t> cq(2 * 2, 0);
+    detail::blitDragLabelGlyph(cq.data(), 2, 2, monoGlyph, 2, 2, false, -1,
+                               -1);
+    check(cq[0] == 0xFFFFFFFF && cq[1] == 0 && cq[2] == 0 && cq[3] == 0,
+          "blit: clipped to bounds");
+    detail::blitDragLabelGlyph(nullptr, 2, 2, monoGlyph, 2, 2, false, 0, 0);
+    detail::blitDragLabelGlyph(cq.data(), 2, 2, nullptr, 2, 2, false, 0, 0);
+    detail::blitDragLabelGlyph(cq.data(), 2, 2, monoGlyph, 0, 0, false, 0, 0);
+    check(true, "blit: null/empty tolerated");
+  }
+
   if (failures != 0) {
     printf("%d FAILURES\n", failures);
     return 1;

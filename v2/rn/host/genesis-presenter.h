@@ -7,10 +7,13 @@
 // on the CPU (FreeType, once, into the painter's glyph cache); the
 // presenter uploads each glyph bitmap to a texture atlas and draws
 // textured quads, so font rendering stays pixel-identical and only the
-// compositing moves to the GPU. Images upload once per path to GL
-// textures. Rounded rects are a signed-distance function in the rect
-// shader. Clips become glScissor rects, intersected the same way the
-// CPU painter intersects them.
+// compositing moves to the GPU. Monochrome glyphs go to a coverage
+// (GL_ALPHA) atlas and draw tinted; color emoji glyphs
+// (Painter::GlyphBitmap::isColor) go to an RGBA atlas and draw
+// untinted, so the emoji's own colors reach the screen. Images upload
+// once per path to GL textures. Rounded rects are a signed-distance
+// function in the rect shader. Clips become glScissor rects,
+// intersected the same way the CPU painter intersects them.
 //
 // Compiled only when SEVYN_HAVE_EGL is defined (the image builder
 // defines it when pkg-config finds egl + glesv2 + wayland-egl). Without
@@ -81,13 +84,20 @@ class GenesisPresenter {
   bool initGl();
   // Log the fps sample for the current window and start a fresh one.
   void logFpsSample(long long now);
-  // Upload one glyph bitmap into the atlas; returns its UV rect, or
+  // Upload one glyph bitmap into its atlas; returns its UV rect, or
   // false when the atlas is full (the caller clears it and retries
-  // once).
+  // once). `color` reports which atlas the glyph landed in: a color
+  // emoji glyph (Painter::GlyphBitmap::isColor — the bitmap is
+  // width*height*4 BGRA bytes) goes to the RGBA atlas, swizzled to
+  // RGBA on upload; a monochrome glyph goes to the coverage atlas.
+  // The caller draws color glyphs through the mode-1 (untinted RGBA)
+  // shader path and monochrome glyphs through mode 0 (tinted
+  // coverage) — uploading BGRA bytes as GL_ALPHA coverage would
+  // render the emoji as a tinted silhouette.
   bool atlasGlyph(uint32_t cp, float size, bool bold, bool mono,
                   Painter& textSource, float& u0, float& v0, float& u1,
                   float& v1, int& w, int& h, int& bitmapLeft, int& bitmapTop,
-                  int& advance);
+                  int& advance, bool& color);
   void clearAtlas();
   // GL texture for an image path (uploads on first use).
   uint32_t imageTexture(const std::string& path, Painter& textSource,
@@ -118,13 +128,20 @@ class GenesisPresenter {
   int texProj_ = -1, texTint_ = -1, texMode_ = -1;
   int texPos_ = -1, texUv_ = -1;
 
-  // Glyph atlas (GL_ALPHA, one byte per texel = coverage).
+  // Glyph atlases. One texture cannot hold both formats, so the
+  // two pack independently and the entry records which atlas holds
+  // the glyph: the coverage atlas (GL_ALPHA, one byte per texel)
+  // for monochrome glyphs, and the color atlas (GL_RGBA) for color
+  // emoji glyphs, whose BGRA bitmap is swizzled to RGBA on upload.
   static constexpr int kAtlasSize = 1024;
   uint32_t atlasTex_ = 0;
   int atlasX_ = 0, atlasY_ = 0, atlasRowH_ = 0;
+  uint32_t atlasColorTex_ = 0;
+  int atlasColorX_ = 0, atlasColorY_ = 0, atlasColorRowH_ = 0;
   struct AtlasEntry {
     float u0, v0, u1, v1;
     int w, h, bitmapLeft, bitmapTop, advance;
+    bool color = false;
   };
   // Key: (bold << 56) | (mono << 57) | (ceil(size) << 32) | codepoint
   // — same key shape as Painter::glyphFor, so the two caches agree.

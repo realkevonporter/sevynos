@@ -318,6 +318,46 @@ inline uint32_t blendSrcOver(uint32_t dst, uint8_t sr, uint8_t sg, uint8_t sb,
          (static_cast<uint32_t>(g) << 8) | b;
 }
 
+// Blit one drag-label glyph over the icon buffer (premultiplied
+// ARGB8888, row-major). Monochrome glyphs are coverage bytes:
+// white at the given coverage, the Painter's drawText convention.
+// Color glyphs (isColor — Painter::GlyphBitmap::isColor) are
+// width*height*4 BGRA bytes: each pixel blends source-over in its
+// own color, with no white tint — the same branch the Painter's
+// drawText takes, so an emoji in a dragged file's name renders in
+// color, not as a white silhouette. Reading the BGRA bytes as
+// coverage (the old inline loop) would paint the blue channel as
+// white coverage. Out-of-bounds pixels are skipped; a null bitmap
+// or empty glyph is a no-op, never a crash.
+inline void blitDragLabelGlyph(uint32_t* pixels, int width, int height,
+                               const uint8_t* bitmap, int gw, int gh,
+                               bool isColor, int gx, int gy) {
+  if (!pixels || !bitmap || gw <= 0 || gh <= 0)
+    return;
+  for (int row = 0; row < gh; ++row) {
+    for (int col = 0; col < gw; ++col) {
+      const int x = gx + col;
+      const int y = gy + row;
+      if (x < 0 || y < 0 || x >= width || y >= height)
+        continue;
+      uint32_t& dst = pixels[(size_t)y * width + x];
+      if (isColor) {
+        const uint8_t* px = bitmap + ((size_t)row * gw + col) * 4;
+        // BGRA byte order (FreeType CBDT).
+        const uint8_t b = px[0], g = px[1], r = px[2], a = px[3];
+        if (a == 0)
+          continue;
+        dst = blendSrcOver(dst, r, g, b, a);
+      } else {
+        const uint8_t cov = bitmap[(size_t)row * gw + col];
+        if (cov == 0)
+          continue;
+        dst = blendSrcOver(dst, 255, 255, 255, cov);
+      }
+    }
+  }
+}
+
 // Coverage of a pixel centre against a rounded rect (the
 // Painter's fillRect SDF): 255 inside, 0 outside, feathered
 // across the 1px edge.

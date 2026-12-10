@@ -1745,21 +1745,14 @@ wl_surface* Wayland::createDragIcon(const std::string& label) {
       }
       const int gx = static_cast<int>(std::floor(penX)) + g->bitmapLeft;
       const int gy = geom.textBaseline - g->bitmapTop;
-      for (int row = 0; row < g->height; ++row) {
-        for (int col = 0; col < g->width; ++col) {
-          const uint8_t cov = g->bitmap[(size_t)row * g->width + col];
-          if (cov == 0)
-            continue;
-          const int x = gx + col;
-          const int y = gy + row;
-          if (x < 0 || y < 0 || x >= geom.bufferWidth ||
-              y >= geom.bufferHeight)
-            continue;
-          uint32_t* dst = static_cast<uint32_t*>(pixels) +
-                          (size_t)y * geom.bufferWidth + x;
-          *dst = detail::blendSrcOver(*dst, 255, 255, 255, cov);
-        }
-      }
+      // Color emoji glyphs (g->isColor, BGRA bytes) blit in their
+      // own colors; monochrome glyphs blit white by coverage — the
+      // helper branches, so a color glyph is never read as coverage
+      // (a white silhouette) here.
+      detail::blitDragLabelGlyph(static_cast<uint32_t*>(pixels),
+                                 geom.bufferWidth, geom.bufferHeight,
+                                 g->bitmap, g->width, g->height, g->isColor,
+                                 gx, gy);
       penX += static_cast<float>(g->advance);
     }
   }

@@ -343,6 +343,19 @@ bool GenesisPresenter::initGl() {
   glTexImage2D(GL_TEXTURE_2D, 0, GL_ALPHA, kAtlasSize, kAtlasSize, 0,
                GL_ALPHA, GL_UNSIGNED_BYTE, nullptr);
   glBindTexture(GL_TEXTURE_2D, 0);
+  // Color-glyph atlas: one GL_RGBA texture. Color emoji bitmaps are
+  // BGRA bytes; they are swizzled to RGBA on upload (atlasGlyph),
+  // so this atlas draws through the existing mode-1 (untinted RGBA)
+  // shader path, exactly like a static image — no shader change.
+  glGenTextures(1, &atlasColorTex_);
+  glBindTexture(GL_TEXTURE_2D, atlasColorTex_);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, kAtlasSize, kAtlasSize, 0,
+               GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+  glBindTexture(GL_TEXTURE_2D, 0);
   glEnable(GL_BLEND);
   glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
   glDisable(GL_SCISSOR_TEST);
@@ -362,6 +375,10 @@ void GenesisPresenter::shutdown() {
   if (atlasTex_) {
     glDeleteTextures(1, &atlasTex_);
     atlasTex_ = 0;
+  }
+  if (atlasColorTex_) {
+    glDeleteTextures(1, &atlasColorTex_);
+    atlasColorTex_ = 0;
   }
   atlas_.clear();
   if (vbo_) {
@@ -409,13 +426,22 @@ void GenesisPresenter::resize(int width, int height) {
 }
 
 void GenesisPresenter::clearAtlas() {
+  // Both atlases share one entry list (the entry records which atlas
+  // holds the glyph), so one clear resets both packers and both
+  // textures.
   atlas_.clear();
   atlasX_ = 0;
   atlasY_ = 0;
   atlasRowH_ = 0;
+  atlasColorX_ = 0;
+  atlasColorY_ = 0;
+  atlasColorRowH_ = 0;
   glBindTexture(GL_TEXTURE_2D, atlasTex_);
   glTexImage2D(GL_TEXTURE_2D, 0, GL_ALPHA, kAtlasSize, kAtlasSize, 0,
                GL_ALPHA, GL_UNSIGNED_BYTE, nullptr);
+  glBindTexture(GL_TEXTURE_2D, atlasColorTex_);
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, kAtlasSize, kAtlasSize, 0,
+               GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
   glBindTexture(GL_TEXTURE_2D, 0);
 }
 
@@ -423,7 +449,7 @@ bool GenesisPresenter::atlasGlyph(uint32_t cp, float size, bool bold,
                                  bool mono, Painter& textSource, float& u0,
                                  float& v0, float& u1, float& v1, int& w,
                                  int& h, int& bitmapLeft, int& bitmapTop,
-                                 int& advance) {
+                                 int& advance, bool& color) {
   uint64_t key = ((uint64_t)(bold ? 1 : 0) << 56) |
       ((uint64_t)(mono ? 1 : 0) << 57) |
       ((uint64_t)(uint32_t)ceilf(size) << 32) | cp;
@@ -439,6 +465,7 @@ bool GenesisPresenter::atlasGlyph(uint32_t cp, float size, bool bold,
       bitmapLeft = a.bitmapLeft;
       bitmapTop = a.bitmapTop;
       advance = a.advance;
+      color = a.color;
       return true;
     }
   }
@@ -450,6 +477,7 @@ bool GenesisPresenter::atlasGlyph(uint32_t cp, float size, bool bold,
   bitmapTop = g->bitmapTop;
   w = g->width;
   h = g->height;
+  color = g->isColor;
   if (w <= 0 || h <= 0) {
     // Space / empty glyph: no pixels, but the advance still applies.
     u0 = v0 = u1 = v1 = 0;
@@ -457,39 +485,63 @@ bool GenesisPresenter::atlasGlyph(uint32_t cp, float size, bool bold,
   }
   if (w + 1 > kAtlasSize || h + 1 > kAtlasSize)
     return false; // Absurdly large glyph; skip it.
-  if (atlasX_ + w + 1 > kAtlasSize) {
-    atlasX_ = 0;
-    atlasY_ += atlasRowH_ + 1;
-    atlasRowH_ = 0;
+  // The two atlases pack independently: a color glyph never shares
+  // the coverage atlas's cursor (and vice versa).
+  int& packX = color ? atlasColorX_ : atlasX_;
+  int& packY = color ? atlasColorY_ : atlasY_;
+  int& packRowH = color ? atlasColorRowH_ : atlasRowH_;
+  uint32_t packTex = color ? atlasColorTex_ : atlasTex_;
+  if (packX + w + 1 > kAtlasSize) {
+    packX = 0;
+    packY += packRowH + 1;
+    packRowH = 0;
   }
-  if (atlasY_ + h + 1 > kAtlasSize) {
+  if (packY + h + 1 > kAtlasSize) {
     // Atlas full: clear and retry once from the top.
     clearAtlas();
-    if (atlasX_ + w + 1 > kAtlasSize || atlasY_ + h + 1 > kAtlasSize)
+    if (packX + w + 1 > kAtlasSize || packY + h + 1 > kAtlasSize)
       return false;
   }
   glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-  glBindTexture(GL_TEXTURE_2D, atlasTex_);
-  glTexSubImage2D(GL_TEXTURE_2D, 0, atlasX_, atlasY_, w, h, GL_ALPHA,
-                  GL_UNSIGNED_BYTE, g->bitmap);
+  glBindTexture(GL_TEXTURE_2D, packTex);
+  if (color) {
+    // BGRA bytes (FreeType CBDT) -> RGBA: swizzle once per glyph;
+    // the atlas caches the result, so the cost is one pass per
+    // distinct glyph/size, never per present. Uploading the BGRA
+    // bytes as GL_ALPHA coverage (the old path) would render the
+    // emoji as a tinted silhouette.
+    std::vector<uint8_t> rgba((size_t)w * h * 4);
+    for (size_t i = 0; i < (size_t)w * h; ++i) {
+      rgba[i * 4 + 0] = g->bitmap[i * 4 + 2];
+      rgba[i * 4 + 1] = g->bitmap[i * 4 + 1];
+      rgba[i * 4 + 2] = g->bitmap[i * 4 + 0];
+      rgba[i * 4 + 3] = g->bitmap[i * 4 + 3];
+    }
+    glTexSubImage2D(GL_TEXTURE_2D, 0, packX, packY, w, h, GL_RGBA,
+                    GL_UNSIGNED_BYTE, rgba.data());
+  } else {
+    glTexSubImage2D(GL_TEXTURE_2D, 0, packX, packY, w, h, GL_ALPHA,
+                    GL_UNSIGNED_BYTE, g->bitmap);
+  }
   glBindTexture(GL_TEXTURE_2D, 0);
   AtlasEntry a;
-  a.u0 = (float)atlasX_ / kAtlasSize;
-  a.v0 = (float)atlasY_ / kAtlasSize;
-  a.u1 = (float)(atlasX_ + w) / kAtlasSize;
-  a.v1 = (float)(atlasY_ + h) / kAtlasSize;
+  a.u0 = (float)packX / kAtlasSize;
+  a.v0 = (float)packY / kAtlasSize;
+  a.u1 = (float)(packX + w) / kAtlasSize;
+  a.v1 = (float)(packY + h) / kAtlasSize;
   a.w = w;
   a.h = h;
   a.bitmapLeft = bitmapLeft;
   a.bitmapTop = bitmapTop;
   a.advance = advance;
+  a.color = color;
   atlas_.push_back({key, a});
   u0 = a.u0;
   v0 = a.v0;
   u1 = a.u1;
   v1 = a.v1;
-  atlasX_ += w + 1;
-  atlasRowH_ = std::max(atlasRowH_, h);
+  packX += w + 1;
+  packRowH = std::max(packRowH, h);
   return true;
 }
 
@@ -623,8 +675,10 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
             j += utf8DecodeLocal(line, j, cp);
             float u0 = 0, v0 = 0, u1 = 0, v1 = 0;
             int gw = 0, gh = 0, bl = 0, bt = 0, adv = 0;
+            bool colorGlyph = false;
             if (!atlasGlyph(cp, op.fontSize, op.fontBold, op.fontMono,
-                            textSource, u0, v0, u1, v1, gw, gh, bl, bt, adv))
+                            textSource, u0, v0, u1, v1, gw, gh, bl, bt, adv,
+                            colorGlyph))
               continue;
             if (gw > 0 && gh > 0) {
               float gx = floorf(penX) + (float)bl;
@@ -632,9 +686,15 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
               glUseProgram(progTex_);
               glUniformMatrix4fv(texProj_, 1, GL_FALSE, proj);
               glUniform4f(texTint_, cr, cg, cb, ca);
-              glUniform1f(texMode_, 0.0f);
+              // Color glyphs draw from the RGBA atlas through the
+              // mode-1 (untinted RGBA) path — the glyph's own
+              // colors, never the text tint — exactly like a static
+              // image. Monochrome glyphs keep the coverage atlas
+              // and the tinted mode-0 path.
+              glUniform1f(texMode_, colorGlyph ? 1.0f : 0.0f);
               glActiveTexture(GL_TEXTURE0);
-              glBindTexture(GL_TEXTURE_2D, atlasTex_);
+              glBindTexture(GL_TEXTURE_2D,
+                            colorGlyph ? atlasColorTex_ : atlasTex_);
               applyClip();
               glBindBuffer(GL_ARRAY_BUFFER, vbo_);
               glEnableVertexAttribArray((GLuint)texPos_);
