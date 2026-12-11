@@ -180,6 +180,15 @@ class SevynMount {
   // findNodeAtPoint).
   facebook::react::Tag hitTest(float x, float y) const;
 
+  // Sevyn Maps S5 — the painted frame rect of one mounted view in
+  // surface coordinates (the same accumulation hitTest/emitNode
+  // walk: ancestor origins plus enclosing ScrollViews' host-side
+  // offsets). The map gesture owner converts a surface point to
+  // map-local pixels with it. False when the tag is not mounted.
+  bool frameRectFor(
+      facebook::react::Tag tag, float* x, float* y, float* width,
+      float* height) const;
+
  private:
   struct MountedView {
     facebook::react::ShadowView view;
@@ -276,6 +285,15 @@ class SevynMount {
   // not clip, so its children are tried whenever the point is
   // inside its overflow frame (a child may overflow its parent —
   // the vendored findNodeAtPoint rule). Returns the hit tag or 0.
+  bool frameRectNode(
+      facebook::react::Tag wanted,
+      facebook::react::Tag tag,
+      float offsetX,
+      float offsetY,
+      float* x,
+      float* y,
+      float* width,
+      float* height) const;
   facebook::react::Tag hitTestNode(
       facebook::react::Tag tag,
       float x,

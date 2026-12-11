@@ -449,6 +449,7 @@ if (bundler === "metro") {
       "@expo/vector-icons": join(toolchain, "stubs", "stub-vector-icons.js"),
       "sevyn-renderer": join(rendererDir, "sevyn-renderer.js"),
       "sevyn-host": hostModule,
+      "sevyn-map-view": join(rendererDir, "sevyn-map-view.tsx"),
     },
     nodePaths: [nodeModules],
     format: "iife",

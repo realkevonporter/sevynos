@@ -168,8 +168,19 @@ class FabricRuntime {
   // what the JS responder system, and Pressable's onPress, run on).
   // "enter" / "leave" are ignored (press-only scope). Runs on the JS
   // thread; throws nothing the host does not catch.
+  // Sevyn Maps S5: the modifier snapshot rides along — a map drag
+  // is pan, Ctrl/Cmd-drag is rotate, Alt-drag is tilt (the desktop
+  // gesture set; touch pinch arrives with wl_touch). The map tag
+  // owns its pointer stream host-side (see sevyn-fabric.cc).
   __attribute__((weak)) void dispatchPointer(
-      const std::string& type, double x, double y, uint32_t button, bool pressed);
+      const std::string& type, double x, double y, uint32_t button, bool pressed,
+      bool shift, bool ctrl, bool alt, bool meta);
+
+  // Sevyn Maps S5: render dirty map sessions (gesture frames) and
+  // re-present when one published. Called by the host's main loop
+  // each tick, next to drainAnimationFrames(). A no-op when no map
+  // is dirty.
+  __attribute__((weak)) void tickMaps();
 
   // Feed one scroll event to Fabric (Fix 1): a wheel/trackpad axis
   // event, or a headless `scroll` input line. Scrolls the ScrollView

@@ -22,7 +22,11 @@
 #include <mln/map/map_observer.hpp>
 #include <mln/map/map_options.hpp>
 #include <mln/storage/resource_options.hpp>
+#include <mln/style/layers/circle_layer.hpp>
+#include <mln/style/sources/geojson_source.hpp>
 #include <mln/style/style.hpp>
+#include <mln/util/color.hpp>
+#include <mln/util/geojson.hpp>
 #include <mln/util/image.hpp>
 #include <mln/util/run_loop.hpp>
 
@@ -95,6 +99,13 @@ struct SevynMapBackend::Impl {
   SevynMapBackendOptions options;
   std::string shmName;
   bool started = false;
+  // S5 markers: the app's set, re-applied to the style whenever
+  // it changes or the style (re)loads. appliedMarkerIds names the
+  // source/layer pairs currently in the style so a re-apply
+  // removes exactly what it added.
+  std::vector<SevynMapMarker> markers;
+  bool markersDirty = false;
+  std::vector<std::string> appliedMarkerIds;
   uint64_t frameNo = 0;
   uint32_t seq = 0;
 
@@ -201,10 +212,149 @@ void SevynMapBackend::setCamera(double latitude, double longitude, double zoom,
   }
 }
 
+// --- S5 gesture transforms (see the header) ----------------------
+// MapLibre's moveBy/scaleBy/rotateBy/pitchBy with a zero-duration
+// AnimationOptions: the camera lands immediately, so a stream of
+// pointer moves is a stream of exact camera states and the tick
+// render publishes the latest. (An animated ease would fight the
+// pointer — the map would lag the finger by the ease duration.)
+
+void SevynMapBackend::panBy(double dx, double dy) {
+  Impl& impl = *impl_;
+  if (!impl.map) return;
+  // Content follows the pointer: dragging right (+dx) reveals what
+  // is west, so the centre moves west. MapLibre's moveBy takes the
+  // pointer delta as-is for that (proven by the S5 gate: the
+  // negated delta panned the centre east, content fleeing the
+  // pointer).
+  impl.map->moveBy(mln::ScreenCoordinate{dx, dy}, mln::AnimationOptions{});
+}
+
+void SevynMapBackend::zoomBy(double scale, double anchorX, double anchorY) {
+  Impl& impl = *impl_;
+  if (!impl.map || scale <= 0.0) return;
+  impl.map->scaleBy(scale, mln::ScreenCoordinate{anchorX, anchorY},
+                    mln::AnimationOptions{});
+}
+
+void SevynMapBackend::rotateBy(double prevX, double prevY, double x, double y) {
+  Impl& impl = *impl_;
+  if (!impl.map) return;
+  impl.map->rotateBy(mln::ScreenCoordinate{prevX, prevY},
+                     mln::ScreenCoordinate{x, y}, mln::AnimationOptions{});
+}
+
+void SevynMapBackend::pitchBy(double deltaDegrees) {
+  Impl& impl = *impl_;
+  if (!impl.map) return;
+  // MapLibre's pitchBy SUBTRACTS its argument (pitchBy(d) eases to
+  // current - d — the iOS two-finger-drag sign). Negate so this
+  // API's positive means "more tilt", the name's plain reading.
+  impl.map->pitchBy(-deltaDegrees, mln::AnimationOptions{});
+}
+
+bool SevynMapBackend::camera(double* latitude, double* longitude,
+                             double* zoom, double* bearing,
+                             double* pitch) const {
+  const Impl& impl = *impl_;
+  if (!impl.map) return false;
+  const mln::CameraOptions options = impl.map->getCameraOptions();
+  if (latitude && options.center) *latitude = options.center->latitude();
+  if (longitude && options.center) *longitude = options.center->longitude();
+  if (zoom && options.zoom) *zoom = *options.zoom;
+  if (bearing && options.bearing) *bearing = *options.bearing;
+  if (pitch && options.pitch) *pitch = *options.pitch;
+  return true;
+}
+
+bool SevynMapBackend::coordinateForPoint(double x, double y,
+                                         double* latitude,
+                                         double* longitude) const {
+  const Impl& impl = *impl_;
+  if (!impl.map) return false;
+  const mln::LatLng latLng =
+      impl.map->latLngForPixel(mln::ScreenCoordinate{x, y});
+  if (latitude) *latitude = latLng.latitude();
+  if (longitude) *longitude = latLng.longitude();
+  return true;
+}
+
+bool SevynMapBackend::pointForCoordinate(double latitude, double longitude,
+                                         double* x, double* y) const {
+  const Impl& impl = *impl_;
+  if (!impl.map) return false;
+  const mln::ScreenCoordinate point =
+      impl.map->pixelForLatLng(mln::LatLng{latitude, longitude});
+  if (x) *x = point.x;
+  if (y) *y = point.y;
+  return true;
+}
+
+void SevynMapBackend::setMarkers(std::vector<SevynMapMarker> markers) {
+  impl_->markers = std::move(markers);
+  impl_->markersDirty = true;
+}
+
+// Apply the marker set to the loaded style: one GeoJSON source +
+// circle layer per distinct pin colour (a circle layer has one
+// colour; grouping keeps per-marker colours exact without a
+// data-driven expression). A white stroke ring makes the pin read
+// on any basemap, the Apple/Google pin shape. No-op until the
+// style has loaded — renderFrame retries on the next frame, and
+// the first render waits for the style anyway.
+void SevynMapBackend::applyMarkers() {
+  Impl& impl = *impl_;
+  if (!impl.markersDirty || !impl.map) return;
+  mln::style::Style& style = impl.map->getStyle();
+  if (!style.isLoaded()) return;
+  for (const std::string& id : impl.appliedMarkerIds) {
+    if (style.getLayer(id)) style.removeLayer(id);
+    if (style.getSource(id)) style.removeSource(id);
+  }
+  impl.appliedMarkerIds.clear();
+  // Group by colour, preserving first-seen order.
+  std::vector<uint32_t> colors;
+  for (const SevynMapMarker& marker : impl.markers) {
+    const uint32_t color = marker.color != 0 ? marker.color : 0xe52b42ffu;
+    if (std::find(colors.begin(), colors.end(), color) == colors.end())
+      colors.push_back(color);
+  }
+  for (size_t i = 0; i < colors.size(); ++i) {
+    const uint32_t color = colors[i];
+    mln::FeatureCollection features;
+    for (const SevynMapMarker& marker : impl.markers) {
+      const uint32_t markerColor =
+          marker.color != 0 ? marker.color : 0xe52b42ffu;
+      if (markerColor != color) continue;
+      mapbox::geojson::feature feature;
+      feature.geometry =
+          mapbox::geojson::point{marker.longitude, marker.latitude};
+      feature.properties["id"] = marker.id;
+      if (!marker.title.empty()) feature.properties["title"] = marker.title;
+      features.push_back(std::move(feature));
+    }
+    const std::string id = "sevyn-markers-" + std::to_string(i);
+    auto source = std::make_unique<mln::style::GeoJSONSource>(id);
+    source->setGeoJSON(mln::GeoJSON{features});
+    style.addSource(std::move(source));
+    auto layer = std::make_unique<mln::style::CircleLayer>(id, id);
+    layer->setCircleRadius(9.0f);
+    layer->setCircleColor(mln::Color{
+        ((color >> 24) & 0xff) / 255.0f, ((color >> 16) & 0xff) / 255.0f,
+        ((color >> 8) & 0xff) / 255.0f, (color & 0xff) / 255.0f});
+    layer->setCircleStrokeWidth(3.0f);
+    layer->setCircleStrokeColor(mln::Color::white());
+    style.addLayer(std::move(layer));
+    impl.appliedMarkerIds.push_back(id);
+  }
+  impl.markersDirty = false;
+}
+
 bool SevynMapBackend::renderFrame(int timeoutMs, std::string* error) {
   Impl& impl = *impl_;
   if (!impl.started) return fail(error, "backend not started");
   impl.observer->failure.clear();
+  applyMarkers();
 
   // The HeadlessFrontend::render() pump, with a deadline: renderStill
   // calls back once all resources are loaded and a complete render

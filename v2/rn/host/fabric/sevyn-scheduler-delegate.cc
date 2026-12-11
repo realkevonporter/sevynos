@@ -93,6 +93,14 @@ facebook::react::Tag SevynSchedulerDelegate::hitTest(float x, float y) const {
   return mount_->hitTest(x, y);
 }
 
+bool SevynSchedulerDelegate::frameRectFor(
+    facebook::react::Tag tag, float* x, float* y, float* width,
+    float* height) const {
+  if (!mount_)
+    return false;
+  return mount_->frameRectFor(tag, x, y, width, height);
+}
+
 void SevynSchedulerDelegate::schedulerDidFinishTransaction(
     const std::shared_ptr<const facebook::react::MountingCoordinator>& mountingCoordinator) {
   // Observation only — never pull here (see the header). The surface

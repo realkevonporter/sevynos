@@ -247,6 +247,15 @@ config.resolver.resolveRequest = (context, moduleName, platform) => {
   if (moduleName === "sevyn-host") {
     return { type: "sourceFile", filePath: path.join(TOOLCHAIN, "host.ts") };
   }
+  if (moduleName === "sevyn-map-view") {
+    // Sevyn Maps S5: the typed MapView wrapper over the host's
+    // native SevynMapView component (renderer/ rides in the
+    // toolchain staging, like sevyn-renderer).
+    return {
+      type: "sourceFile",
+      filePath: path.join(TOOLCHAIN, "renderer", "sevyn-map-view.tsx"),
+    };
+  }
   if (DEDICATED[moduleName]) {
     return {
       type: "sourceFile",

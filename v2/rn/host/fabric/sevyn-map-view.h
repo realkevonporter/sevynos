@@ -51,6 +51,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include <react/renderer/components/view/ConcreteViewShadowNode.h>
 #include <react/renderer/components/view/ViewEventEmitter.h>
@@ -174,9 +175,24 @@ struct SevynMapSession {
   int width = 0;
   int height = 0;
   std::string styleUrl;
+  // The LIVE camera: gestures and commands move it; props only
+  // move it when the controlled prop value itself changes (see
+  // lastPropsCamera) — a re-render with unchanged props must never
+  // snap a gestured map back.
   SevynMapCamera camera;
+  SevynMapCamera lastPropsCamera;
+  bool hasPropsCamera = false;
   // True once a frame has been published (onMapLoaded fired).
   bool loaded = false;
+  // S5 tick rendering: a gesture/command marks the session dirty;
+  // the host tick renders it (coalescing a burst of pointer moves
+  // into one frame) and fires onRegionChange when regionDirty.
+  bool dirty = false;
+  bool regionDirty = false;
+  std::vector<SevynMapMarker> markers;
+  // The node's emitter, refreshed on every props sync so gesture
+  // and tick events fire on the current node.
+  std::shared_ptr<const SevynMapEventEmitter> emitter;
   std::unique_ptr<SevynMapBackend> backend;
 
   SevynMapSession();
@@ -223,6 +239,47 @@ class SevynMapSessions {
       const SevynMapCamera& camera,
       const std::shared_ptr<const SevynMapEventEmitter>& emitter);
 
+  // The setMarkers command / TurboModule call: replace `tag`'s
+  // marker set and re-render. False when no session exists (the
+  // set is still kept when the backend has not started yet, so a
+  // markers-before-load app still gets its pins).
+  bool setMarkers(
+      facebook::react::Tag tag,
+      std::vector<SevynMapMarker> markers,
+      const std::shared_ptr<const SevynMapEventEmitter>& emitter);
+
+  // --- S5 host-side gesture ownership ----------------------------
+  // The runtime feeds the map tag's pointer stream here (the map
+  // owns its gestures, like a TextInput session owns editing).
+  // Each transform moves the live camera immediately, marks the
+  // session dirty for the tick render, and arms onRegionChange.
+  // Coordinates are map-local pixels. False when no backend.
+  bool gesturePan(facebook::react::Tag tag, double dx, double dy);
+  bool gestureZoom(
+      facebook::react::Tag tag, double scale, double anchorX, double anchorY);
+  bool gestureRotate(
+      facebook::react::Tag tag, double prevX, double prevY, double x, double y);
+  bool gesturePitch(facebook::react::Tag tag, double deltaDegrees);
+  // A tap at map-local (x, y): converts to a coordinate and fires
+  // onPress. False when no backend.
+  bool pressAt(facebook::react::Tag tag, double x, double y);
+
+  // Live camera / coordinate conversion for the TurboModule.
+  bool cameraFor(facebook::react::Tag tag, SevynMapCamera* camera) const;
+  bool coordinateForPoint(
+      facebook::react::Tag tag, double x, double y, double* latitude,
+      double* longitude) const;
+  bool pointForCoordinate(
+      facebook::react::Tag tag, double latitude, double longitude, double* x,
+      double* y) const;
+
+  // Render every dirty session (the host tick, next to
+  // induceBeat/drainAnimationFrames): one frame per dirty map,
+  // onRegionChange fired after a successful gesture frame.
+  // Returns true when a frame published (the caller re-presents;
+  // S4's seq-advance repaint also picks it up on Wayland).
+  bool tick();
+
   // Drop the session for `tag` (unmount): destroys the backend
   // (unlinking its SHM segment) and frees the frame id.
   void eraseSession(facebook::react::Tag tag);
@@ -233,11 +290,16 @@ class SevynMapSessions {
   // segment). Fires onMapLoaded / onRegionChange as appropriate.
   // `cameraMoved` distinguishes a region change from a first load
   // or a resize/style re-render at the same camera.
-  void renderSession(
+  // Returns true when a frame published. `gestureFrame` renders
+  // with the short tick budget and skips the distinct-colour
+  // readback (a per-frame full-frame scan is proof machinery, not
+  // gesture machinery).
+  bool renderSession(
       facebook::react::Tag tag,
       SevynMapSession& session,
       bool cameraMoved,
-      const std::shared_ptr<const SevynMapEventEmitter>& emitter);
+      const std::shared_ptr<const SevynMapEventEmitter>& emitter,
+      bool gestureFrame = false);
 
   std::unordered_map<facebook::react::Tag, SevynMapSession> sessions_;
 };

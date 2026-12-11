@@ -1110,6 +1110,9 @@ class RnHost {
   std::string bundleDir() const;
   void induceFabricBeat();
   void drainAnimationFrames();
+  // Sevyn Maps S5: render dirty map sessions on the tick (gesture
+  // frames), next to drainAnimationFrames in both loops.
+  void tickFabricMaps();
   bool hasPermission(const std::string& name) const {
     // The shell is trusted: it always has every permission. An app
     // has only what its manifest granted (passed on the command line
@@ -3707,7 +3710,9 @@ void RnHost::dispatchPointer(const std::string& type, double x, double y,
   // still land.
   if (fabric_) {
     try {
-      fabric_->dispatchPointer(type, x, y, button, pressed);
+      fabric_->dispatchPointer(
+          type, x, y, button, pressed, modifiers.shift(), modifiers.ctrl(),
+          modifiers.alt(), modifiers.meta() || modifiers.super());
     } catch (const std::exception& e) {
       logLine("HOST Fabric pointer dispatch failed: %s", e.what());
     }
@@ -4816,6 +4821,11 @@ void RnHost::drainAnimationFrames() {
     fabric_->drainAnimationFrames();
 }
 
+void RnHost::tickFabricMaps() {
+  if (fabric_)
+    fabric_->tickMaps();
+}
+
 int RnHost::run() {
   const bool isApp = !appId_.empty() && !lockMode_ && !overlayMode_;
   if (headless_) {
@@ -5111,6 +5121,7 @@ int RnHost::run() {
           fabric_->drainExecutorQueue(rt);
         induceFabricBeat();
         drainAnimationFrames();
+        tickFabricMaps();
         drainStatusQueue();
         drainAppEventQueue();
         drainMenuEventQueue();
@@ -5177,6 +5188,7 @@ int RnHost::run() {
         fabric_->drainExecutorQueue(rt);
       induceFabricBeat();
       drainAnimationFrames();
+      tickFabricMaps();
       drainStatusQueue();
       drainAppEventQueue();
       drainMenuEventQueue();

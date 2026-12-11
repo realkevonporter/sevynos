@@ -395,6 +395,50 @@ facebook::react::Tag SevynMount::hitTest(float x, float y) const {
   return hitTestNode(rootTag_, x, y, 0, 0);
 }
 
+bool SevynMount::frameRectFor(
+    facebook::react::Tag tag, float* x, float* y, float* width,
+    float* height) const {
+  return frameRectNode(tag, rootTag_, 0, 0, x, y, width, height);
+}
+
+bool SevynMount::frameRectNode(
+    facebook::react::Tag wanted,
+    facebook::react::Tag tag,
+    float offsetX,
+    float offsetY,
+    float* x,
+    float* y,
+    float* width,
+    float* height) const {
+  auto it = views_.find(tag);
+  if (it == views_.end())
+    return false;
+  const auto& view = it->second.view;
+  const auto& frame = view.layoutMetrics.frame;
+  const float absX = offsetX + (float)frame.origin.x;
+  const float absY = offsetY + (float)frame.origin.y;
+  if (tag == wanted) {
+    if (x) *x = absX;
+    if (y) *y = absY;
+    if (width) *width = (float)frame.size.width;
+    if (height) *height = (float)frame.size.height;
+    return true;
+  }
+  float childOffsetX = absX;
+  float childOffsetY = absY;
+  if (nameIs(view.componentName, "ScrollView")) {
+    auto offset = scrollOffsetFor(tag);
+    childOffsetX -= offset.x;
+    childOffsetY -= offset.y;
+  }
+  for (auto child : it->second.children) {
+    if (frameRectNode(wanted, child, childOffsetX, childOffsetY, x, y, width,
+                      height))
+      return true;
+  }
+  return false;
+}
+
 facebook::react::Tag SevynMount::hitTestNode(
     facebook::react::Tag tag,
     float x,
