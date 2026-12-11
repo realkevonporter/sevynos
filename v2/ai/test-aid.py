@@ -1681,6 +1681,85 @@ def main():
                   "LAUNCH files", "END"],
               direct_gemini_call.stdout)
 
+        # 14n-h. The request contract (2026-12-11 GF65 HTTP 400):
+        #      the default model is a current one (gemini-2.5-flash
+        #      is deprecated/routed and was 404 for new keys), no
+        #      declaration carries an OBJECT schema with empty
+        #      properties (Gemini rejects those with HTTP 400 —
+        #      parameterless tools omit `parameters` instead), and
+        #      no declaration carries an empty `required`.
+        decls = (fake_gemini.requests[0].get("tools", [{}])[0]
+                 .get("functionDeclarations", []))
+        check("gemini-ai default model is gemini-3.5-flash-lite",
+              "gemini-3.5-flash-lite:streamGenerateContent" in
+              (fake_gemini.last_path or ""),
+              str(fake_gemini.last_path))
+        check("gemini-ai tools: no empty-properties OBJECT schema",
+              decls != [] and all(
+                  d.get("parameters", {}).get("properties") != {}
+                  for d in decls),
+              json.dumps(decls))
+        check("gemini-ai tools: parameterless list omits parameters",
+              any(d.get("name") == "list" and "parameters" not in d
+                  for d in decls),
+              json.dumps(decls))
+        check("gemini-ai tools: no empty required list",
+              all(d.get("parameters", {}).get("required") != []
+                  for d in decls),
+              json.dumps(decls))
+        # 14n-i. A non-200 surfaces Google's own error message, not
+        #      a bare status: the GF65 failure was an opaque
+        #      "HTTP 400" because the body was discarded.
+        fake_gemini.set_scenario([{"status": 400, "body": {"error": {
+            "code": 400,
+            "message": "API key not valid. Please pass a valid "
+                       "API key.",
+            "status": "INVALID_ARGUMENT"}}}])
+        direct_gemini_err = subprocess.run(
+            [str(gemini_bin)], input="hello\n", capture_output=True,
+            text=True,
+            env={**os.environ,
+                 "SEVYN_GEMINI_KEY_FILE": str(gemini_key_file),
+                 "GEMINI_API_BASE": fake_gemini.url},
+            timeout=10)
+        check("gemini-ai HTTP 400 -> ERR carries Google's message",
+              "ERR Gemini API returned HTTP 400: API key not valid. "
+              "Please pass a valid API key. (INVALID_ARGUMENT)"
+              in direct_gemini_err.stdout and
+              direct_gemini_err.stdout.strip().endswith("END"),
+              direct_gemini_err.stdout)
+        # 14n-j. God mode: the god declarations join the same
+        #      functionDeclarations array (the fragment used to
+        #      land after the array's closing ']', so every
+        #      god-mode request was invalid JSON -> HTTP 400).
+        #      The fake parses the body, so a malformed request
+        #      shows up as a missing/raw body here.
+        god_marker_direct = tmp / "god-mode-direct.json"
+        god_marker_direct.write_text(json.dumps({"god_mode": True}))
+        god_grant_direct = tmp / "grant-god-direct.json"
+        god_grant_direct.write_text(
+            json.dumps({"permissions": ["app.launch"]}))
+        fake_gemini.set_scenario([resp_gemini_text("god hello")])
+        direct_gemini_god = subprocess.run(
+            [str(gemini_bin)], input="hello\n", capture_output=True,
+            text=True,
+            env={**os.environ,
+                 "SEVYN_GEMINI_KEY_FILE": str(gemini_key_file),
+                 "GEMINI_API_BASE": fake_gemini.url,
+                 "SEVYN_AI_GOD_MARKER": str(god_marker_direct),
+                 "SEVYN_AI_GOD_GRANT": str(god_grant_direct)},
+            timeout=10)
+        god_decls = (fake_gemini.requests[0].get("tools", [{}])[0]
+                     .get("functionDeclarations", [])
+                     if fake_gemini.requests else [])
+        check("gemini-ai god mode -> valid JSON, god tools present",
+              "TEXT god hello" in direct_gemini_god.stdout and
+              [d.get("name") for d in god_decls][-3:] ==
+              ["install", "uninstall", "reboot"] and
+              all(d.get("parameters", {}).get("properties") != {}
+                  for d in god_decls),
+              direct_gemini_god.stdout + json.dumps(god_decls))
+
         # 14n-g. The CLI writes per-provider keys (P9f): --backend
         #      picks the file, --clear revokes it, an unknown
         #      backend is a usage error. The key env vars point at
