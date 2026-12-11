@@ -3,9 +3,11 @@
 
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -38,12 +40,22 @@ constexpr int kRenderTimeoutMs = 30000;
 // the session dirty and retries (see tick()).
 constexpr int kGestureRenderTimeoutMs = 2000;
 
-// Tile-cache path for a frame id. SEVYN_MAP_CACHE_DIR overrides the
-// directory (the S6 app will point it at its data dir); the default
-// is /tmp, where the S2 test cache also lives.
+// Tile-cache path for a frame id (S6: app data). The default is
+// /data/maps-cache — tiles survive reboots and app relaunches, the
+// way a maps app's cache must — created on first use. When /data
+// is unavailable (headless probes, CI) it falls back to /tmp,
+// where the S2 test cache also lives. SEVYN_MAP_CACHE_DIR
+// overrides the directory outright (tests).
 std::string cachePathFor(int frameId) {
   const char* dir = std::getenv("SEVYN_MAP_CACHE_DIR");
-  std::string base = (dir != nullptr && dir[0] != '\0') ? dir : "/tmp";
+  std::string base;
+  if (dir != nullptr && dir[0] != '\0') {
+    base = dir;
+  } else if (mkdir("/data/maps-cache", 0755) == 0 || errno == EEXIST) {
+    base = "/data/maps-cache";
+  } else {
+    base = "/tmp";
+  }
   return base + "/sevyn-map-" + std::to_string(frameId) + "-cache.sqlite";
 }
 
@@ -338,6 +350,9 @@ void SevynMapSessions::syncFromProps(
     // recreate) ride into the new backend.
     if (!session.markers.empty())
       session.backend->setMarkers(session.markers);
+    if (session.route.size() >= 2)
+      session.backend->setRoute(session.route, session.routeColor,
+                                session.routeWidth);
     std::string error;
     if (!session.backend->start(&error)) {
       logLine(
@@ -401,6 +416,31 @@ bool SevynMapSessions::setMarkers(
   if (session.backend == nullptr)
     return true; // kept for the backend start (syncFromProps)
   session.backend->setMarkers(std::move(markers));
+  renderSession(tag, session, /*cameraMoved=*/false, session.emitter);
+  return true;
+}
+
+bool SevynMapSessions::setRoute(
+    facebook::react::Tag tag,
+    std::vector<SevynMapRoutePoint> points,
+    uint32_t color,
+    float width,
+    const std::shared_ptr<const SevynMapEventEmitter>& emitter) {
+  auto it = sessions_.find(tag);
+  if (it == sessions_.end())
+    return false;
+  SevynMapSession& session = it->second;
+  if (emitter != nullptr)
+    session.emitter = emitter;
+  logLine(
+      "SEVYN_MAP command setRoute tag=%d id=%d points=%zu", (int)tag,
+      session.frameId, points.size());
+  session.route = points;
+  session.routeColor = color;
+  session.routeWidth = width;
+  if (session.backend == nullptr)
+    return true; // kept for the backend start (syncFromProps)
+  session.backend->setRoute(std::move(points), color, width);
   renderSession(tag, session, /*cameraMoved=*/false, session.emitter);
   return true;
 }

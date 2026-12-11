@@ -23,6 +23,7 @@
 #include <mln/map/map_options.hpp>
 #include <mln/storage/resource_options.hpp>
 #include <mln/style/layers/circle_layer.hpp>
+#include <mln/style/layers/line_layer.hpp>
 #include <mln/style/sources/geojson_source.hpp>
 #include <mln/style/style.hpp>
 #include <mln/util/color.hpp>
@@ -106,6 +107,12 @@ struct SevynMapBackend::Impl {
   std::vector<SevynMapMarker> markers;
   bool markersDirty = false;
   std::vector<std::string> appliedMarkerIds;
+  // S6 route polyline: same re-apply discipline as the markers.
+  std::vector<SevynMapRoutePoint> route;
+  uint32_t routeColor = 0;
+  float routeWidth = 6.0f;
+  bool routeDirty = false;
+  std::vector<std::string> appliedRouteIds;
   uint64_t frameNo = 0;
   uint32_t seq = 0;
 
@@ -350,10 +357,77 @@ void SevynMapBackend::applyMarkers() {
   impl.markersDirty = false;
 }
 
+void SevynMapBackend::setRoute(std::vector<SevynMapRoutePoint> points,
+                               uint32_t color, float width) {
+  impl_->route = std::move(points);
+  impl_->routeColor = color;
+  impl_->routeWidth = width > 0.0f ? width : 6.0f;
+  impl_->routeDirty = true;
+}
+
+// Apply the route polyline to the loaded style: one GeoJSON
+// LineString source, a white casing line under the coloured line
+// (the Apple/Google route shape — the casing keeps the route
+// readable over roads of a similar colour). No-op until the style
+// has loaded, like applyMarkers. After applying, the markers are
+// re-applied so pins stay above the route.
+void SevynMapBackend::applyRoute() {
+  Impl& impl = *impl_;
+  if (!impl.routeDirty || !impl.map) return;
+  mln::style::Style& style = impl.map->getStyle();
+  if (!style.isLoaded()) return;
+  for (const std::string& id : impl.appliedRouteIds) {
+    if (style.getLayer(id)) style.removeLayer(id);
+    if (style.getSource(id)) style.removeSource(id);
+  }
+  impl.appliedRouteIds.clear();
+  if (impl.route.size() >= 2) {
+    mapbox::geojson::line_string line;
+    line.reserve(impl.route.size());
+    for (const SevynMapRoutePoint& point : impl.route)
+      line.push_back(
+          mapbox::geojson::point{point.longitude, point.latitude});
+    mapbox::geojson::feature feature;
+    feature.geometry = std::move(line);
+    mln::FeatureCollection features;
+    features.push_back(std::move(feature));
+    const uint32_t color =
+        impl.routeColor != 0 ? impl.routeColor : 0x0a84ffffu;
+    const mln::Color lineColor{
+        ((color >> 24) & 0xff) / 255.0f, ((color >> 16) & 0xff) / 255.0f,
+        ((color >> 8) & 0xff) / 255.0f, (color & 0xff) / 255.0f};
+    // Casing first (wider, white), then the route line above it.
+    const struct {
+      const char* id;
+      float width;
+      mln::Color color;
+    } layers[2] = {
+        {"sevyn-route-casing", impl.routeWidth + 4.0f, mln::Color::white()},
+        {"sevyn-route", impl.routeWidth, lineColor},
+    };
+    for (const auto& spec : layers) {
+      auto source = std::make_unique<mln::style::GeoJSONSource>(spec.id);
+      source->setGeoJSON(mln::GeoJSON{features});
+      style.addSource(std::move(source));
+      auto layer = std::make_unique<mln::style::LineLayer>(spec.id, spec.id);
+      layer->setLineWidth(spec.width);
+      layer->setLineColor(spec.color);
+      layer->setLineCap(mln::style::LineCapType::Round);
+      layer->setLineJoin(mln::style::LineJoinType::Round);
+      style.addLayer(std::move(layer));
+      impl.appliedRouteIds.push_back(spec.id);
+    }
+  }
+  impl.routeDirty = false;
+  // Pins above the route: force the marker re-apply this frame.
+  if (!impl.markers.empty()) impl.markersDirty = true;
+}
+
 bool SevynMapBackend::renderFrame(int timeoutMs, std::string* error) {
   Impl& impl = *impl_;
   if (!impl.started) return fail(error, "backend not started");
   impl.observer->failure.clear();
+  applyRoute();
   applyMarkers();
 
   // The HeadlessFrontend::render() pump, with a deadline: renderStill

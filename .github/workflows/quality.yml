@@ -555,6 +555,12 @@ jobs:
       # and auto-advance through the queue asserted in the log.
       - name: Headless Fabric Music probe (Music RN rebuild gate)
         run: sh v2/rn/host/test-fabric-music.sh /tmp/sevyn-rn-host v2/rn/host/deps
+      # Maps S6 gate: the Fabric Maps app (src/maps/) mounts
+      # headless over the native MapLibre surface — real frame,
+      # chrome + attribution, tap-to-pin, zoom, search typing.
+      # Needs network for Liberty tiles, like the MapView probe.
+      - name: Headless Fabric Maps probe (Maps S6 gate)
+        run: sh v2/rn/host/test-fabric-maps.sh /tmp/sevyn-rn-host v2/rn/host/deps
       - name: Compile + run the typography-curve unit test (no Wayland, no Hermes)
         run: >-
           g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host

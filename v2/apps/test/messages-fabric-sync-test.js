@@ -1,6 +1,7 @@
-// SevynOS v2 — Fabric apps sync test (Messages + Music).
+// SevynOS v2 — Fabric apps sync test (Messages + Music + Maps).
 //
-// v2/apps/src/messages/ and v2/apps/src/music/ are self-contained
+// v2/apps/src/messages/, v2/apps/src/music/, and
+// v2/apps/src/maps/ are self-contained
 // (Metro's watchFolders are [SRC_DIR, TOOLCHAIN, VENDOR], so a
 // Fabric app cannot import shared modules from elsewhere in the
 // repo tree). They therefore carry local copies of the small shared
@@ -37,6 +38,7 @@ function assertEqual(actual, expected, what) {
 
 const msg = path.join(apps, "messages");
 const music = path.join(apps, "music");
+const maps = path.join(apps, "maps");
 
 const byteIdentical = [
   [msg, "cli.ts", path.join(apps, "cli.ts")],
@@ -53,6 +55,11 @@ const byteIdentical = [
   [music, "sevyn-audio.d.ts", path.join(repo, "rn", "renderer", "sevyn-audio.d.ts")],
   [music, "tokens.js", path.join(repo, "rn", "renderer", "tokens.js")],
   [music, "tokens.d.ts", path.join(repo, "rn", "renderer", "tokens.d.ts")],
+  // Maps (Fabric rebuild S6, 2026-12-11): same pattern.
+  [maps, "cli.ts", path.join(apps, "cli.ts")],
+  [maps, "icons.ts", path.join(apps, "icons.ts")],
+  [maps, "tokens.js", path.join(repo, "rn", "renderer", "tokens.js")],
+  [maps, "tokens.d.ts", path.join(repo, "rn", "renderer", "tokens.d.ts")],
 ];
 
 for (const [dir, copyName, canonical] of byteIdentical) {
@@ -84,6 +91,11 @@ assertEqual(
   normaliseTheme(read(path.join(music, "theme.ts"))),
   normaliseTheme(read(path.join(apps, "theme.ts"))),
   "music/theme.ts",
+);
+assertEqual(
+  normaliseTheme(read(path.join(maps, "theme.ts"))),
+  normaliseTheme(read(path.join(apps, "theme.ts"))),
+  "maps/theme.ts",
 );
 
 console.log("fabric sync: all copies match their canonicals");

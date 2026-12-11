@@ -105,6 +105,10 @@ function makeFakeSevyn() {
             sevyn._mapCalls.push(["setMarkers", tag, markers.length]);
             return true;
           },
+          setRoute: (tag, points, color, width) => {
+            sevyn._mapCalls.push(["setRoute", tag, points.length, color, width]);
+            return true;
+          },
           getCamera: (tag) => {
             sevyn._mapCalls.push(["getCamera", tag]);
             return sevyn._mapCamera || null;
@@ -199,7 +203,7 @@ async function main() {
     assert.equal(typeof dom.getParentNode, "function");
   });
 
-  // --- Sevyn Maps S5: SevynMaps pass-through -----------------------------
+  // --- Sevyn Maps S5/S6: SevynMaps pass-through -----------------------------
   check("SevynMaps passes through with the full shape", () => {
     const maps = registry.getEnforcing("SevynMaps");
     assert.equal(typeof maps.setCamera, "function");
@@ -207,6 +211,7 @@ async function main() {
     assert.equal(typeof maps.getCamera, "function");
     assert.equal(maps.setCamera(7, 17.98, -76.79, 12, 0, 0), true);
     assert.equal(maps.setMarkers(7, [{ id: "a" }, { id: "b" }]), true);
+    assert.equal(maps.setRoute(7, [{ latitude: 1, longitude: 2 }], 0x0a84ffff, 6), true);
     assert.deepEqual(maps.getCamera(7), {
       latitude: 17.98,
       longitude: -76.79,

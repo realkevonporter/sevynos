@@ -66,6 +66,16 @@ export interface MapMarker {
   color?: string | number;
 }
 
+/** A route polyline (S6 directions): native GeoJSON line layer
+ * with a white casing, drawn under the markers. */
+export interface MapRoute {
+  points: Array<{ latitude: number; longitude: number }>;
+  /** Line colour: "#rrggbb" / "#rrggbbaa" or 0xRRGGBBAA. */
+  color?: string | number;
+  /** Line width in device pixels (default 6). */
+  width?: number;
+}
+
 export interface MapPressEvent {
   latitude: number;
   longitude: number;
@@ -83,6 +93,8 @@ export interface MapViewProps {
   /** Controlled camera: a new value moves the map. */
   camera?: MapCamera;
   markers?: MapMarker[];
+  /** Route polyline; null / fewer than 2 points clears it. */
+  route?: MapRoute | null;
   onMapLoaded?: (camera: Required<MapCamera>) => void;
   onRegionChange?: (camera: Required<MapCamera>) => void;
   onPress?: (event: MapPressEvent) => void;
@@ -93,6 +105,7 @@ export interface MapViewProps {
 export interface MapViewHandle {
   setCamera(camera: MapCamera): void;
   setMarkers(markers: MapMarker[]): void;
+  setRoute(route: MapRoute | null): void;
   /** The live camera (gestures included), or null before mount. */
   getCamera(): Required<MapCamera> | null;
   coordinateForPoint(
@@ -116,6 +129,12 @@ export interface SevynMapsModule {
     pitch: number,
   ): boolean;
   setMarkers(tag: number, markers: NativeMarker[]): boolean;
+  setRoute(
+    tag: number,
+    points: Array<{ latitude: number; longitude: number }>,
+    color: number,
+    width: number,
+  ): boolean;
   getCamera(tag: number): Required<MapCamera> | null;
   coordinateForPoint(
     tag: number,
@@ -155,7 +174,7 @@ const NativeMapView: any = NativeComponentRegistry.get("SevynMapView", () => ({
 }));
 
 const Commands: any = codegenNativeCommands({
-  supportedCommands: ["setCamera", "setMarkers"],
+  supportedCommands: ["setCamera", "setMarkers", "setRoute"],
 });
 
 let cachedModule: SevynMapsModule | null | undefined;
@@ -225,6 +244,9 @@ export const MapView = React.forwardRef<MapViewHandle, MapViewProps>(
     const markers = props.markers ?? [];
     const markersKey = JSON.stringify(markers);
     const sentMarkersKey = React.useRef<string | null>(null);
+    const route = props.route ?? null;
+    const routeKey = JSON.stringify(route);
+    const sentRouteKey = React.useRef<string | null>(null);
 
     const sendMarkers = React.useCallback(() => {
       if (nativeRef.current == null) return;
@@ -240,6 +262,23 @@ export const MapView = React.forwardRef<MapViewHandle, MapViewProps>(
     React.useEffect(() => {
       if (sentMarkersKey.current !== markersKey) sendMarkers();
     }, [markersKey, sendMarkers]);
+
+    // The route rides a command like the markers (S6).
+    const sendRoute = React.useCallback(() => {
+      if (nativeRef.current == null) return;
+      Commands.setRoute(
+        nativeRef.current,
+        route?.points ?? [],
+        markerColorToNative(route?.color),
+        route?.width ?? 6,
+      );
+      sentRouteKey.current = routeKey;
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [routeKey]);
+
+    React.useEffect(() => {
+      if (sentRouteKey.current !== routeKey) sendRoute();
+    }, [routeKey, sendRoute]);
 
     React.useImperativeHandle(ref, () => ({
       setCamera(next: MapCamera) {
@@ -258,6 +297,16 @@ export const MapView = React.forwardRef<MapViewHandle, MapViewProps>(
         if (nativeRef.current == null) return;
         Commands.setMarkers(nativeRef.current, toNativeMarkers(next));
         sentMarkersKey.current = JSON.stringify(next);
+      },
+      setRoute(next: MapRoute | null) {
+        if (nativeRef.current == null) return;
+        Commands.setRoute(
+          nativeRef.current,
+          next?.points ?? [],
+          markerColorToNative(next?.color),
+          next?.width ?? 6,
+        );
+        sentRouteKey.current = JSON.stringify(next);
       },
       getCamera() {
         const mod = getSevynMapsModule();

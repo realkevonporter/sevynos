@@ -81,6 +81,16 @@ function App(): React.ReactElement {
                 color: "#0a84ff",
               },
             ]);
+            // S6: the native route polyline (setRoute command).
+            mapRef.current.setRoute({
+              points: [
+                { latitude: 17.997, longitude: -76.797 },
+                { latitude: 18.003, longitude: -76.797 },
+                { latitude: 18.01, longitude: -76.797 },
+              ],
+              color: "#0a84ff",
+              width: 6,
+            });
           }
         }}
         onRegionChange={(camera) => {

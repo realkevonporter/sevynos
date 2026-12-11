@@ -148,6 +148,9 @@ grep -q "Region: 17.980,-76.790 z12.00" "$LOG" || \
 # Markers: the prop set (1) and the command set (2) both landed.
 grep -q "SEVYN_MAP command setMarkers .*count=2" "$LOG" || \
   fail "no setMarkers count=2 (markers command did not dispatch)"
+# S6 route polyline: the setRoute command landed with 3 points.
+grep -q "SEVYN_MAP command setRoute .*points=3" "$LOG" || \
+  fail "no setRoute points=3 (route command did not dispatch)"
 # The SevynMaps TurboModule answered getCamera with the commanded
 # camera (the wrapper read it back through the module).
 grep -q "Turbo: module camera 17.980,-76.790 z12" "$LOG" || \
