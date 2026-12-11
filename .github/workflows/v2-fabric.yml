@@ -43,6 +43,9 @@ jobs:
 
       - uses: actions/checkout@v4
 
+      # MapLibre deps: ccache is required - the linux-opengl preset sets
+      # CMAKE_CXX_COMPILER_LAUNCHER="ccache"; without it the build dies
+      # at [41/496] with "ccache: not found" (exit 127).
       - name: Install Fabric build dependencies
         run: |
           # Several self-hosted runners share this box, so concurrent
@@ -58,7 +61,18 @@ jobs:
             libpng-dev \
             libssl-dev \
             curl \
-            python3; then
+            python3 \
+            libcurl4-openssl-dev \
+            libuv1-dev \
+            libwebp-dev \
+            libegl1-mesa-dev \
+            libsqlite3-dev \
+            libglfw3-dev \
+            ccache \
+            zlib1g-dev \
+            libgles-dev \
+            libjpeg-turbo8-dev \
+            libicu-dev; then
               apt_ok=1
               break
             fi
@@ -84,6 +98,7 @@ jobs:
           nm -C v2/rn/host/fabric-build/lib/libfabric.a 2>/dev/null | grep -q "facebook::react::ShadowNode" && echo "fabric: ShadowNode present"
           nm -C v2/rn/host/fabric-build/lib/libfabric.a 2>/dev/null | grep -q "YGNodeNew" && echo "fabric: Yoga present"
           nm -C v2/rn/host/fabric-build/lib/libfabric.a 2>/dev/null | grep -q "facebook::jsi::Value" && echo "fabric: JSI present"
+          nm -C v2/rn/host/fabric-build/lib/libfabric.a 2>/dev/null | grep -q "mln::Map" && echo "fabric: MapLibre Map present"
           cat v2/rn/host/fabric-build/.sevyn-fabric
           echo "FABRIC BUILD PASSED"
 

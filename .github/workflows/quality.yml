@@ -226,6 +226,7 @@ jobs:
           gcc g++ cmake ninja-build pkg-config curl python3
           libwayland-dev libegl-dev libgles-dev wayland-protocols
           libfreetype-dev libpng-dev libssl-dev libicu-dev fonts-dejavu-core weston
+          libcurl4-openssl-dev libuv1-dev libwebp-dev libegl1-mesa-dev libsqlite3-dev libglfw3-dev xvfb zlib1g-dev libjpeg-turbo8-dev ccache
       # B1b: fonts-dejavu-core is NOT cosmetic — the Fabric
       # TextLayoutManager measures with the DejaVu faces (its own
       # 1x1 Painter, headless-safe); without a font every word
@@ -253,6 +254,71 @@ jobs:
         run: >-
           sh v2/rn/host/build-host.sh v2/rn/host/deps
           /usr/share/wayland-protocols /tmp/sevyn-rn-host /tmp/sevyn-host-build
+      # Sevyn Maps S1: the MapLibre core proof — constructs a Map object
+      # (no rendering) against the core archive built above. Runs under
+      # xvfb-run: HeadlessFrontend creates a GL backend at construction,
+      # and upstream documents that mbgl-render needs an X display
+      # headless ("Failed to open X display"). Links the core plus its
+      # vendored siblings (harfbuzz, freetype, csscolorparser,
+      # nunicode, parsedate, mlt-cpp, fastpfor) — the core's undefined
+      # symbols prove them needed; the vendored sqlite is NOT linked
+      # (system libsqlite3 provides the same symbols). The system libs
+      # are the core's remaining closure, all proven by the link
+      # itself: EGL/GLESv2 (the headless backend), ICU (number
+      # formatting), libjpeg (the core's JPEG reader), zlib
+      # (compression). The S0 spike's GO in rn-rebuild/S0-RESULT.md
+      # confirms the SDK pin, not this link set.
+      # Include dirs are the mbgl-core target's own compile include
+      # set, read from its build.ninja edge: the public headers reach
+      # deep into the vendored tree (mapbox/std, variant, geometry,
+      # rapidjson, ...), so the minimal 3-dir set fails at the first
+      # transitive include. Keep this list in sync with the preset's
+      # core target if the SDK's vendor layout changes.
+      - name: Compile + run the MapLibre core unit test (no rendering)
+        run: |
+          MAPLIBRE_SDK="v2/rn/host/fabric-build/maplibre-native"
+          MAPLIBRE_BUILD_DIR="$MAPLIBRE_SDK/build-linux-opengl"
+          MAPLIBRE_LIBS="$(find "$MAPLIBRE_BUILD_DIR" \( -name 'libmbgl-core.a' -o -name 'libmbgl-harfbuzz.a' -o -name 'libmbgl-freetype.a' -o -name 'libmbgl-vendor-csscolorparser.a' -o -name 'libmbgl-vendor-nunicode.a' -o -name 'libmbgl-vendor-parsedate.a' -o -name 'libmlt-cpp.a' -o -name 'libfastpfor-lib.a' \) ! -path '*/CMakeFiles/*' | sort)"
+          [ "$(printf '%s\n' "$MAPLIBRE_LIBS" | wc -l)" -eq 8 ] || { echo "error: expected 8 MapLibre archives, found: $MAPLIBRE_LIBS" >&2; exit 1; }
+          echo "linking MapLibre archives: $MAPLIBRE_LIBS"
+          MAPLIBRE_INCS=""
+          for d in include platform/default/include platform/linux/include src \
+                   vendor/freetype/include vendor/harfbuzz/src vendor/kdbush.hpp/include \
+                   vendor/maplibre-native-base/deps/shelf-pack-cpp/include \
+                   vendor/maplibre-native-base/deps/geojson-vt-cpp/include \
+                   vendor/maplibre-native-base/deps/cheap-ruler-cpp/include \
+                   vendor/boost/include vendor/earcut.hpp/include vendor/eternal/include \
+                   vendor/parsedate vendor/PMTiles/cpp vendor/polylabel/include \
+                   vendor/protozero/include vendor/supercluster/include vendor/unique_resource \
+                   vendor/vector-tile/include vendor/wagyu/include \
+                   vendor/maplibre-tile-spec/cpp/include \
+                   vendor/maplibre-tile-spec/cpp/vendor/fastpfor vendor/csscolorparser \
+                   vendor/maplibre-native-base/include \
+                   vendor/maplibre-native-base/deps/geojson.hpp/include \
+                   vendor/maplibre-native-base/deps/geometry.hpp/include \
+                   vendor/maplibre-native-base/deps/jni.hpp/include \
+                   vendor/maplibre-native-base/deps/pixelmatch-cpp/include \
+                   vendor/maplibre-native-base/deps/variant/include \
+                   vendor/expected-lite/include vendor/rapidjson/include \
+                   vendor/unordered_dense/include vendor/nunicode/include \
+                   vendor/sqlite/include; do
+            MAPLIBRE_INCS="$MAPLIBRE_INCS -I$MAPLIBRE_SDK/$d"
+          done
+          # The MapLibre archives are wrapped in --start-group: the
+          # link is order-sensitive (libmlt-cpp.a references FastPFor
+          # symbols but sorts after libfastpfor-lib.a), and the group
+          # makes the linker re-scan until nothing new resolves —
+          # the same pattern build-host.sh already uses around
+          # Hermes/Yoga/Fabric.
+          g++ -O2 -std=c++20 \
+            $MAPLIBRE_INCS \
+            $(pkg-config --cflags libcurl libuv sqlite3 libwebp libpng) \
+            -o /tmp/test-maplibre-core v2/rn/host/test-maplibre-core.cc \
+            -Wl,--start-group $MAPLIBRE_LIBS -Wl,--end-group \
+            $(pkg-config --libs libcurl libuv sqlite3 libwebp libpng zlib) \
+            $(pkg-config --libs egl glesv2 icu-uc icu-i18n libjpeg) \
+            -lpthread -ldl
+          xvfb-run -a /tmp/test-maplibre-core
       # Native browser (Edge-style rebuild, PR 1): the same
       # build-browser.sh the m13 image build uses, so the gate and
       # the image can never drift apart. No Hermes/Yoga/Fabric deps
