@@ -226,7 +226,7 @@ jobs:
           gcc g++ cmake ninja-build pkg-config curl python3
           libwayland-dev libegl-dev libgles-dev wayland-protocols
           libfreetype-dev libpng-dev libssl-dev libicu-dev fonts-dejavu-core weston
-          libcurl4-openssl-dev libuv1-dev libwebp-dev libegl1-mesa-dev libsqlite3-dev libglfw3-dev xvfb zlib1g-dev libjpeg-turbo8-dev
+          libcurl4-openssl-dev libuv1-dev libwebp-dev libegl1-mesa-dev libsqlite3-dev libglfw3-dev xvfb zlib1g-dev libjpeg-turbo8-dev ccache
       # B1b: fonts-dejavu-core is NOT cosmetic — the Fabric
       # TextLayoutManager measures with the DejaVu faces (its own
       # 1x1 Painter, headless-safe); without a font every word
