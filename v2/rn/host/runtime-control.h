@@ -178,8 +178,9 @@ class RuntimeControlServer {
   // Accept thread: one connection at a time, lines until EOF.
   void acceptLoop();
   // Bridge event callback (reader thread): chromium_died clears
-  // the adopted state; menu-picked / menu-dismissed go to the menu
-  // event handler (the host queues them for JS). Bridge disconnect
+  // the adopted state; menu-picked / menu-dismissed, focus-changed,
+  // launcher-requested, and lock-requested go to the menu event
+  // handler (the host queues them for JS). Bridge disconnect
   // callback: the compositor is gone, so the adoption is gone with
   // it.
   void onBridgeEvent(const std::string& line);

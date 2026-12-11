@@ -80,10 +80,20 @@ let clipboardFile = "empty";
 // WiFi dropdown: the connect/disconnect/toggle commands the shell
 // ran (recorded by the canned wifi answers above).
 const wifiConnects = [];
+// Lock keys (lock-screen follow-up): the `sevyn lock` engagements
+// the shell ran (recorded so the lock-requested check can prove the
+// chord engaged the lock). The mock answers success; the real
+// no-passcode inertness (exit 1) is the sevyn.c verb's contract,
+// proved by test-lock.py.
+const lockExecs = [];
 // When set, the next `sevyn net wifi connect` fails (a wrong/stale
 // stored PSK) so the stored-credential failure path can be tested.
 let wifiConnectFailNext = false;
 Sevyn._execHandler = (cmd) => {
+  if (cmd === "sevyn lock") {
+    lockExecs.push(cmd);
+    return "0\n";
+  }
   if (cmd === "sevyn settings get wallpaperStyle") return "0\nwallpaperStyle=default\n";
   if (cmd === "sevyn settings get wallpaperColor") return "0\nwallpaperColor=#090b11\n";
   if (cmd === "sevyn settings get accent") return "0\naccent=violet\n";
@@ -924,6 +934,12 @@ const pressCmdSpace = () => {
 // work only flushes on the next tick (see flushSync above).
 const fireLauncherRequested = () => {
   Sevyn._handlers.launcherRequested();
+};
+// Fire a Genesis lock-requested event, as the real host would on a
+// bridge event (lock-screen follow-up, Genesis C10): the compositor
+// swallows Ctrl-Cmd-Q / Super+L wherever focus is.
+const fireLockRequested = () => {
+  Sevyn._handlers.lockRequested();
 };
 // Click the launcher's search field to focus it: tapping another
 // Pressable (the tray icon, the mode toggle) moves keyboard focus
@@ -3961,6 +3977,26 @@ check("status push re-renders the tray", () => {
     fireLauncherRequested();
     await flush();
     assert.ok(!launcherOpen(lastPresent().ops), "launcher-requested closes the launcher");
+  });
+
+  // Bridge event (lock-screen follow-up, Genesis C10): the
+  // compositor swallows Ctrl-Cmd-Q / Super+L wherever focus is
+  // and sends `lock-requested` — the shell-registered handler
+  // engages the lock with the same verb the system menu's Lock
+  // item runs.
+  await checkAsync("lock: lock-requested engages the lock", async () => {
+    // The system-menu check above already ran `sevyn lock` once
+    // (its Lock Screen action), so assert the delta, not the
+    // absolute contents.
+    const before = lockExecs.length;
+    fireLockRequested();
+    await flush();
+    assert.equal(lockExecs.length, before + 1, "lock-requested runs sevyn lock once");
+    assert.equal(
+      lockExecs[lockExecs.length - 1],
+      "sevyn lock",
+      "lock-requested runs sevyn lock",
+    );
   });
 
   await checkAsync(
