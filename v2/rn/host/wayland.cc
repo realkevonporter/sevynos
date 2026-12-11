@@ -2360,7 +2360,8 @@ void Wayland::present(const std::vector<DrawOp>& ops, uint32_t bg) {
   liveImagePresent_ = false;
   for (const auto& op : ops) {
     if (op.kind == DrawOp::Kind::LiveImage ||
-        op.kind == DrawOp::Kind::LiveVideoImage) {
+        op.kind == DrawOp::Kind::LiveVideoImage ||
+        op.kind == DrawOp::Kind::MapFrame) {
       liveImagePresent_ = true;
       break;
     }
@@ -2397,6 +2398,17 @@ void Wayland::maybeRepaintLiveImage() {
     auto it = liveVideoSeqs_.find(kv.first);
     if (it == liveVideoSeqs_.end() || it->second != kv.second) {
       liveVideoSeqs_[kv.first] = kv.second;
+      if (kv.second != 0)
+        advanced = true;
+    }
+  }
+  // Every live map surface: any sequence advance re-presents (a
+  // camera move or a tile load landing a sharper frame). A map
+  // that has not rendered yet reports 0, which never counts.
+  for (const auto& kv : painter().liveMapSeqs()) {
+    auto it = liveMapSeqs_.find(kv.first);
+    if (it == liveMapSeqs_.end() || it->second != kv.second) {
+      liveMapSeqs_[kv.first] = kv.second;
       if (kv.second != 0)
         advanced = true;
     }

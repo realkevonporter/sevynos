@@ -126,6 +126,14 @@ class GenesisPresenter {
   void drawQuad(float x0, float y0, float x1, float y1, float u0, float v0,
                 float u1, float v1);
   void applyClip();
+  // One live-frame quad (camera / video / map): re-uploads the
+  // frame into the shared live texture and draws it into the op's
+  // box with the tex shader's rounded-rect mask. The frame changes
+  // between presents, so it never goes through the path-keyed
+  // image cache; re-uploading right before each quad means several
+  // live ops in one present each show their own frame.
+  void drawLiveQuad(const DrawOp& op, const Painter::ImagePixels* img,
+                    const float* proj);
 
   bool ok_ = false;
   wl_display* display_ = nullptr;

@@ -782,6 +782,12 @@ class Wayland {
   // camera has its own liveSeq_ above). maybeRepaintLiveImage()
   // re-presents when any video surface advances, same as the camera.
   std::unordered_map<std::string, uint64_t> liveVideoSeqs_;
+  // Live map surfaces (Sevyn Maps S4): the last sequence seen per
+  // SHM name. maybeRepaintLiveImage() re-presents when any map
+  // frame advances (camera move, tile load), same as video. A
+  // still map never advances, so it costs one seq read per tick
+  // and no repaints.
+  std::unordered_map<std::string, uint64_t> liveMapSeqs_;
 
   bool framePending_ = false;
   // The pending frame callback (owned here so remap() can destroy

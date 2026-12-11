@@ -114,11 +114,13 @@ struct DrawOp {
   // canonical-name rule: a stale or hostile asset can never point
   // the painter at a foreign segment.
   // MapFrame: the same again for a native map frame (Sevyn Maps
-  // S3) — the asset is the SHM name /sevyn-map-<id> (id 1..4,
+  // S3/S4) — the asset is the SHM name /sevyn-map-<id> (id 1..4,
   // v2/map/map-frame.h, magic SEVYNMAP), published by the MapLibre
   // backend the Fabric MapView session owns. The mount emits the
-  // op; the painter/presenter read the segment at paint time (S4 —
-  // until then the op is emitted and logged, not yet painted).
+  // op; the painter/presenter open ONLY /sevyn-map-<id> with id
+  // 1..4 and read the segment at paint time, radius masking the
+  // corners. The host re-presents whenever a map frame advances,
+  // so tile loads and camera moves land without a JS re-render.
   // Hit-test id: the renderer tags pressable rects/texts so a pointer
   // event can be routed back to the JS node. -1 = not pressable.
   int nodeId = -1;
