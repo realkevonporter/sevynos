@@ -50,7 +50,7 @@ import { symbolDarkPath, symbolPath } from "./icons";
 import { resolveAccent, typeStyle, useTheme } from "./theme";
 import { AudiodError, SevynAudio } from "../../rn/renderer/sevyn-audio";
 import type { AudiodStatus, AudiodTrack } from "../../rn/renderer/sevyn-audio";
-import { albumArt, formatTime } from "./Music";
+import { albumArt, formatTime } from "./music-art";
 
 const MUSIC_DIR = "/data";
 const STATUS_POLL_MS = 1000;

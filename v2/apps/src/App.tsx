@@ -12,7 +12,7 @@
 // backed by /data/notes via `sevyn files`, the store listing the
 // actually installed apps, and honest designed states (no fake
 // content) for camera and messages. Music is a real app
-// with its own bundle (src/Music.tsx) — it no longer renders here.
+// with its own Fabric bundle (src/music/) — it no longer renders here.
 //
 // The close X calls Sevyn.closeApp(): the host exits 0 and appd
 // reports STOPPED. (The compositor's window close button does the

@@ -1,0 +1,10 @@
+{
+  "color": "#ec4899",
+  "glyph": "M",
+  "id": "music",
+  "name": "Music",
+  "permissions": ["cli.exec", "status.read"],
+  "renderer": "fabric",
+  "singleInstance": true,
+  "version": "2.0.0"
+}
