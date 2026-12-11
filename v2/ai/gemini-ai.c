@@ -15,9 +15,9 @@
  *
  * Endpoint (resolved in P9f): Gemini API, base URL
  * https://generativelanguage.googleapis.com/v1beta, auth
- * `x-goog-api-key: <key>`, model gemini-2.5-flash (the free-tier
- * Flash model; GEMINI_MODEL overrides it — model ids rotate, so
- * the id is config, not code). The backend talks to exactly ONE
+ * `x-goog-api-key: <key>`, model gemini-3.5-flash-lite (the
+ * free-tier Flash-Lite model; GEMINI_MODEL overrides it — model
+ * ids rotate, so the id is config, not code). The backend talks to exactly ONE
  * host (generativelanguage.googleapis.com) — the endpoint
  * allow-list rule (§1.2). The base URL comes from GEMINI_API_BASE
  * (default the Gemini API); the host tests point it at a fake API
@@ -146,7 +146,7 @@
 #define PRISTINE_PREFIX "/usr/share/sevyn/pristine/"
 
 #define DEFAULT_API_BASE "https://generativelanguage.googleapis.com/v1beta"
-#define DEFAULT_MODEL "gemini-2.5-flash"
+#define DEFAULT_MODEL "gemini-3.5-flash-lite"
 #define DEFAULT_KEY_FILE "/data/ai/gemini-key"
 #define DEFAULT_CA_BUNDLE "/etc/ssl/certs/ca-certificates.crt"
 #define DEFAULT_GRANT "/usr/share/sevyn/ai/grant.json"
@@ -1676,6 +1676,63 @@ static int http_post_stream(const char *url, const char *body,
 /* generateContent request (tools + contents)                         */
 /* ------------------------------------------------------------------ */
 
+
+/* Extract Google's own error message from a non-200 response body
+ * ({"error":{"code":400,"message":"...","status":"..."}}) so the
+ * ERR line names the cause instead of a bare HTTP status — the
+ * 2026-12-11 GF65 failure was an opaque "HTTP 400" on every turn
+ * because this body was discarded. The message is flattened to
+ * one printable line and capped; the API key is never in it (it
+ * travels in a header, and Google does not echo it). Returns a
+ * malloc'd string, or NULL when the body carries no message. */
+static char *gemini_error_detail(const char *body)
+{
+    if (!body || body[0] == '\0')
+        return NULL;
+    char err[128];
+    jval_t *root = json_parse(body, err, sizeof(err));
+    if (!root)
+        return NULL;
+    const jval_t *error = json_obj_get(root, "error");
+    const char *message =
+        error ? json_str(json_obj_get(error, "message")) : NULL;
+    const char *status =
+        error ? json_str(json_obj_get(error, "status")) : NULL;
+    char *out = NULL;
+    if (message && message[0] != '\0') {
+        struct strbuf sb;
+        if (sb_init(&sb) == 0) {
+            int last_space = 1;
+            for (const char *p = message; *p && sb.len < 300; p++) {
+                unsigned char c = (unsigned char)*p;
+                if (c < 0x20 || c == 0x7f) {
+                    if (!last_space) {
+                        sb_append(&sb, " ");
+                        last_space = 1;
+                    }
+                    continue;
+                }
+                char one[2] = {(char)c, '\0'};
+                sb_append(&sb, one);
+                last_space = (c == ' ');
+            }
+            while (sb.len > 0 && sb.data[sb.len - 1] == ' ')
+                sb.data[--sb.len] = '\0';
+            if (status && status[0] != '\0' && sb.len > 0 &&
+                sb.len < 280) {
+                sb_append(&sb, " (");
+                sb_append(&sb, status);
+                sb_append(&sb, ")");
+            }
+            out = sb.len > 0 ? sb.data : NULL;
+            if (!out)
+                sb_free(&sb);
+        }
+    }
+    json_free(root);
+    return out;
+}
+
 /* The tools the model may call, Gemini functionDeclarations
  * format (no type/function wrapper — a declaration is just a name,
  * a description, and a parameters schema). READ is executed here
@@ -1698,8 +1755,7 @@ static const char *TOOLS_BASE_JSON =
     "{\"id\":{\"type\":\"string\",\"description\":\"The app id to close.\"}},"
     "\"required\":[\"id\"]}},"
     "{\"name\":\"list\","
-    "\"description\":\"List the running apps.\","
-    "\"parameters\":{\"type\":\"object\",\"properties\":{}}},"
+    "\"description\":\"List the running apps.\"},"
     "{\"name\":\"set\","
     "\"description\":\"Set a status key to a value.\","
     "\"parameters\":{\"type\":\"object\",\"properties\":"
@@ -1736,8 +1792,8 @@ static const char *TOOLS_BASE_JSON =
     "apply one (\\\"apply\\\" — the device reboots when it lands). "
     "Apply is god-mode-only; under the standard grant it is refused.\","
     "\"parameters\":{\"type\":\"object\",\"properties\":"
-    "{\"action\":{\"type\":\"string\",\"description\":\"\\\"check\\\" or \\\"apply\\\" (default \\\"check\\\").\"}},"
-    "\"required\":[]}}]";
+    "{\"action\":{\"type\":\"string\",\"description\":\"\\\"check\\\" or \\\"apply\\\" (default \\\"check\\\").\"}}"
+    "}}";
 
 /* God-mode-only tools (P2): offered to the model only when god mode
  * is on — a standard session never sees them, so the model cannot
@@ -1763,8 +1819,7 @@ static const char *TOOLS_GOD_JSON =
     "{\"name\":\"reboot\","
     "\"description\":\"Reboot the device. God-mode-only. The device "
     "goes down right after — only call it when the user asked for a "
-    "reboot.\","
-    "\"parameters\":{\"type\":\"object\",\"properties\":{}}}";
+    "reboot.\"}";
 
 /* A list of JSON message objects (each a full {"role":...} object). */
 struct msg_list {
@@ -2108,7 +2163,7 @@ static char *build_request(const char *model, struct msg_list *ml)
         sb_append(&sb, TOOLS_BASE_JSON);
         if (g_god_mode)
             sb_append(&sb, TOOLS_GOD_JSON);
-        sb_append(&sb, "}]}");
+        sb_append(&sb, "]}]}");
         out = sb.data;
     }
 fail:
@@ -3070,7 +3125,15 @@ int main(void)
             break;
         }
         if (resp.status != 200) {
-            printf("ERR Gemini API returned HTTP %d\n", resp.status);
+            char *detail = gemini_error_detail(resp.body);
+            if (detail) {
+                printf("ERR Gemini API returned HTTP %d: %s\n",
+                       resp.status, detail);
+                free(detail);
+            } else {
+                printf("ERR Gemini API returned HTTP %d\n",
+                       resp.status);
+            }
             free(resp.body);
             stream_free(&st);
             break;
