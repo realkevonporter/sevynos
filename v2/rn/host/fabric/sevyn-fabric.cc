@@ -1073,16 +1073,39 @@ void FabricRuntime::dispatchPointer(
       });
   if (!root)
     return;
-  // Meta's own hit-testing: the deepest touch target at the point.
-  // (The §8 open question, answered by the build: there is NO
-  // raw-position entry point into PointerEventsProcessor — its public
-  // feed takes a pre-resolved target. So the host resolves the target
-  // with Meta's findNodeAtPoint and the processor does the rest. The
-  // fallback — host hit-test + direct EventDispatcher dispatch — was
-  // NOT needed; the processor path below is the straight feed with
-  // the target resolved first.)
-  auto target = uiManager->findNodeAtPoint(
-      root, facebook::react::Point{(facebook::react::Float)x, (facebook::react::Float)y});
+  // Resolve the deepest touch target at the point. (The §8 open
+  // question, answered by the build: there is NO raw-position entry
+  // point into PointerEventsProcessor — its public feed takes a
+  // pre-resolved target, so the host resolves the target and the
+  // processor does the rest.)
+  //
+  // Pressables hit-test fix: the target is resolved by the mount's
+  // own hit-test first, NOT Meta's findNodeAtPoint. The scroll
+  // offset lives host-side (SevynMount::scrollOffsets_) and a
+  // gesture scroll never commits it into the shadow ScrollViewState
+  // (Fix 1's deliberate split), so findNodeAtPoint — which subtracts
+  // the shadow state's contentOffset, still 0 — hit-tests against
+  // the UNSCROLLED layout while paint subtracts the host offset.
+  // After any scroll, a tap on a pressable that scrolled into view
+  // landed on whatever sits at that screen position unscrolled
+  // (the Tokrah feed's like/comment/share/author row hit the post
+  // photo). The mount walk resolves in painted coordinates instead:
+  // reverse paint order, each enclosing ScrollView's host-side
+  // offset subtracted, its clip frame honoured. findNodeAtPoint
+  // stays as the fallback for a point the mounted tree does not
+  // cover (nothing mounted yet, or a node the Differentiator
+  // flattened out of the mount).
+  std::shared_ptr<const facebook::react::ShadowNode> target;
+  if (impl_->delegate) {
+    facebook::react::Tag hitTag = impl_->delegate->hitTest((float)x, (float)y);
+    if (hitTag != 0)
+      target = findNodeByTag(root, hitTag);
+  }
+  if (!target) {
+    target = uiManager->findNodeAtPoint(
+        root,
+        facebook::react::Point{(facebook::react::Float)x, (facebook::react::Float)y});
+  }
   if (!target)
     return;
 

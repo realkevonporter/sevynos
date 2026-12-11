@@ -79,6 +79,13 @@ class SevynSchedulerDelegate final : public facebook::react::SchedulerDelegate {
   // when an offset changed.
   bool scrollAt(float x, float y, float dx, float dy);
 
+  // Pressables hit-test fix — the mounted view under (x, y) in
+  // painted coordinates (the mount's hitTest: host-side scroll
+  // offsets subtracted, ScrollView clip honoured), or 0 when
+  // nothing is hit. Runs on the JS thread, inside a pointer
+  // dispatch.
+  facebook::react::Tag hitTest(float x, float y) const;
+
   // --- The two real methods (B1b) ---------------------------------------
   void schedulerDidFinishTransaction(
       const std::shared_ptr<const facebook::react::MountingCoordinator>& mountingCoordinator) override;

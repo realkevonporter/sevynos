@@ -342,6 +342,101 @@ bool SevynMount::scrollAt(float x, float y, float dx, float dy) {
   return false;
 }
 
+// Pressables hit-test fix (see sevyn-mount.h). The walk mirrors
+// emitNode's paint accumulation exactly — same absolute origins, same
+// ScrollView clip + offset subtraction — so the view a tap resolves
+// to is the view painted under the point. The pointerEvents /
+// overflow rules mirror the vendored LayoutableShadowNode::
+// findNodeAtPoint (canBeTouchTarget / canChildrenBeTouchTarget and
+// the overflow-frame recursion), and the self rect is expanded by
+// hitSlop, which the vendored walk leaves to the platform.
+facebook::react::Tag SevynMount::hitTest(float x, float y) const {
+  return hitTestNode(rootTag_, x, y, 0, 0);
+}
+
+facebook::react::Tag SevynMount::hitTestNode(
+    facebook::react::Tag tag,
+    float x,
+    float y,
+    float offsetX,
+    float offsetY) const {
+  auto it = views_.find(tag);
+  if (it == views_.end())
+    return 0;
+  const auto& view = it->second.view;
+  if (view.layoutMetrics.displayType == facebook::react::DisplayType::None)
+    return 0;
+  const auto& frame = view.layoutMetrics.frame;
+  const float absX = offsetX + (float)frame.origin.x;
+  const float absY = offsetY + (float)frame.origin.y;
+  const float width = (float)frame.size.width;
+  const float height = (float)frame.size.height;
+  const bool isRoot = nameIs(view.componentName, "Root");
+  const bool isScrollView = nameIs(view.componentName, "ScrollView");
+
+  auto* props =
+      dynamic_cast<const facebook::react::BaseViewProps*>(view.props.get());
+  using PointerEventsMode = facebook::react::PointerEventsMode;
+  const PointerEventsMode pointerEvents =
+      props != nullptr ? props->pointerEvents : PointerEventsMode::Auto;
+  if (!isRoot && pointerEvents == PointerEventsMode::None)
+    return 0;
+  const facebook::react::EdgeInsets hitSlop =
+      props != nullptr ? props->hitSlop : facebook::react::EdgeInsets{0};
+  const bool insideFrame =
+      x >= absX && x < absX + width && y >= absY && y < absY + height;
+  const bool insideSelf = x >= absX - (float)hitSlop.left &&
+      x < absX + width + (float)hitSlop.right &&
+      y >= absY - (float)hitSlop.top &&
+      y < absY + height + (float)hitSlop.bottom;
+  // The overflow frame: the frame expanded by however far children
+  // overflow it (overflowInset is negative on an overflowing side —
+  // LayoutMetrics::getOverflowFrame's arithmetic). Outside both the
+  // self rect and the overflow frame, nothing in this subtree can
+  // be under the point.
+  const auto& overflow = view.layoutMetrics.overflowInset;
+  const bool insideOverflow =
+      x >= absX + std::min(0.0f, (float)overflow.left) &&
+      x < absX + width - std::min(0.0f, (float)overflow.right) &&
+      y >= absY + std::min(0.0f, (float)overflow.top) &&
+      y < absY + height - std::min(0.0f, (float)overflow.bottom);
+  if (!isRoot && !insideSelf && !insideOverflow)
+    return 0;
+
+  const bool canChildrenBeTarget = isRoot ||
+      pointerEvents == PointerEventsMode::Auto ||
+      pointerEvents == PointerEventsMode::BoxNone;
+  // A ScrollView clips its children to its frame in paint, so a
+  // point outside the frame cannot hit them even though the
+  // overflow frame (the full scrolled content) contains it.
+  if (canChildrenBeTarget && (!isScrollView || insideFrame)) {
+    float childOffsetX = absX;
+    float childOffsetY = absY;
+    if (isScrollView) {
+      auto offset = scrollOffsetFor(tag);
+      childOffsetX -= offset.x;
+      childOffsetY -= offset.y;
+    }
+    const auto& children = it->second.children;
+    for (auto child = children.rbegin(); child != children.rend(); ++child) {
+      facebook::react::Tag hit =
+          hitTestNode(*child, x, y, childOffsetX, childOffsetY);
+      if (hit != 0)
+        return hit;
+    }
+  }
+
+  // The Root and text leaves are never the target themselves (the
+  // caller resolves a Paragraph hit up to its nearest View ancestor,
+  // as it did for findNodeAtPoint hits).
+  const bool canBeTarget = !isRoot &&
+      !nameIs(view.componentName, "Text") &&
+      !nameIs(view.componentName, "RawText") &&
+      (pointerEvents == PointerEventsMode::Auto ||
+       pointerEvents == PointerEventsMode::BoxOnly);
+  return canBeTarget && insideSelf ? tag : 0;
+}
+
 void SevynMount::emitTextInput(
     const facebook::react::ShadowView& view,
     float absX,
