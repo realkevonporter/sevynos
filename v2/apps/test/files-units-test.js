@@ -23,8 +23,9 @@ function check(name, fn) {
   console.log("ok - " + name);
 }
 
-const entry = path.join(os.tmpdir(), "sevyn-files-units-entry.mjs");
-const bundle = path.join(os.tmpdir(), "sevyn-files-units-bundle.cjs");
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "sevyn-files-units-test-"));
+const entry = path.join(tmpDir, "entry.mjs");
+const bundle = path.join(tmpDir, "bundle.cjs");
 fs.writeFileSync(
   entry,
   "export * as clipboard from " +
