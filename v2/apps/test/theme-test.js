@@ -28,8 +28,9 @@ function check(name, fn) {
   console.log("ok - " + name);
 }
 
-const entry = path.join(os.tmpdir(), "sevyn-theme-test-entry.mjs");
-const bundle = path.join(os.tmpdir(), "sevyn-theme-test-bundle.cjs");
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "sevyn-theme-test-"));
+const entry = path.join(tmpDir, "entry.mjs");
+const bundle = path.join(tmpDir, "bundle.cjs");
 fs.writeFileSync(
   entry,
   "export * as theme from " +
