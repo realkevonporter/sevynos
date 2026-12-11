@@ -6,11 +6,11 @@
 // appColor/appGlyph), so make-bundles.py packages the same app.hbc
 // under twelve different manifests.
 //
-// Usage: node build-app.mjs [--entry app|crash|terminal|settings|files|browser|comms|installer|camera|music|mini-player|store|photos|video|solitaire|maps]
+// Usage: node build-app.mjs [--entry app|crash|terminal|settings|files|browser|comms|installer|camera|mini-player|store|photos|video|solitaire|maps]
 //                            [--hermesc <path>] [--out <dir>]
 //   --entry: app (default) builds src/main.tsx -> app.hbc;
 //            crash builds src/crash-main.tsx -> crash.hbc;
-//            terminal|settings|files|browser|comms|installer|camera|music|mini-player|store|photos|video|solitaire|maps
+//            terminal|settings|files|browser|comms|installer|camera|mini-player|store|photos|video|solitaire|maps
 //            build src/<entry>-main.tsx -> <entry>.hbc.
 //   --hermesc: path to hermesc (from the Hermes build in build-deps.sh).
 //              Without it, only the .js is produced (hermesc runs in CI).
@@ -31,6 +31,9 @@ const getArg = (name, dflt) => {
 const outDir = getArg("--out", join(root, "dist"));
 const hermesc = getArg("--hermesc", "");
 const entry = getArg("--entry", "app");
+// Music is NOT an esbuild entry any more: it was rebuilt on React
+// Native (Fabric, src/music/) and the image builds bundle it with
+// Metro (build-user-app.mjs --bundler metro --renderer fabric).
 const ENTRIES = [
   "app",
   "crash",
@@ -41,7 +44,6 @@ const ENTRIES = [
   "comms",
   "installer",
   "camera",
-  "music",
   "mini-player",
   "store",
   "photos",

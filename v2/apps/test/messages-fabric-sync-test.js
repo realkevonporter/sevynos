@@ -1,11 +1,12 @@
-// SevynOS v2 — Messages Fabric sync test.
+// SevynOS v2 — Fabric apps sync test (Messages + Music).
 //
-// v2/apps/src/messages/ is self-contained (Metro's watchFolders are
-// [SRC_DIR, TOOLCHAIN, VENDOR], so a Fabric app cannot import shared
-// modules from elsewhere in the repo tree). It therefore carries
-// local copies of the small shared modules it needs. This test pins
-// each copy to its canonical file and fails loudly on drift —
-// edit the canonical, then re-sync the copy, never the reverse.
+// v2/apps/src/messages/ and v2/apps/src/music/ are self-contained
+// (Metro's watchFolders are [SRC_DIR, TOOLCHAIN, VENDOR], so a
+// Fabric app cannot import shared modules from elsewhere in the
+// repo tree). They therefore carry local copies of the small shared
+// modules they need. This test pins each copy to its canonical file
+// and fails loudly on drift — edit the canonical, then re-sync the
+// copy, never the reverse.
 //
 // theme.ts is the one deliberate exception: its two tokens import
 // lines point at ./tokens (the local copy) instead of
@@ -25,27 +26,41 @@ function read(p) {
 function assertEqual(actual, expected, what) {
   if (actual !== expected) {
     throw new Error(
-      "messages-fabric sync: " +
+      "fabric sync: " +
         what +
         " drifted from its canonical " +
-        "— edit the canonical file and re-sync the copy in " +
-        "v2/apps/src/messages/ (see src/README.md).",
+        "— edit the canonical file and re-sync the copy (see the " +
+        "app dir's README.md).",
     );
   }
 }
 
 const msg = path.join(apps, "messages");
+const music = path.join(apps, "music");
 
 const byteIdentical = [
-  ["cli.ts", path.join(apps, "cli.ts")],
-  ["icons.ts", path.join(apps, "icons.ts")],
-  ["tokens.js", path.join(repo, "rn", "renderer", "tokens.js")],
-  ["tokens.d.ts", path.join(repo, "rn", "renderer", "tokens.d.ts")],
-  ["sevyn-id-flow.ts", path.join(repo, "shell", "src", "sevyn-id-flow.ts")],
+  [msg, "cli.ts", path.join(apps, "cli.ts")],
+  [msg, "icons.ts", path.join(apps, "icons.ts")],
+  [msg, "tokens.js", path.join(repo, "rn", "renderer", "tokens.js")],
+  [msg, "tokens.d.ts", path.join(repo, "rn", "renderer", "tokens.d.ts")],
+  [msg, "sevyn-id-flow.ts", path.join(repo, "shell", "src", "sevyn-id-flow.ts")],
+  // Music (Fabric rebuild, 2026-12-11): same pattern, plus the
+  // open-file helper and the audiod adapter it plays through.
+  [music, "cli.ts", path.join(apps, "cli.ts")],
+  [music, "icons.ts", path.join(apps, "icons.ts")],
+  [music, "open-file.ts", path.join(apps, "open-file.ts")],
+  [music, "sevyn-audio.js", path.join(repo, "rn", "renderer", "sevyn-audio.js")],
+  [music, "sevyn-audio.d.ts", path.join(repo, "rn", "renderer", "sevyn-audio.d.ts")],
+  [music, "tokens.js", path.join(repo, "rn", "renderer", "tokens.js")],
+  [music, "tokens.d.ts", path.join(repo, "rn", "renderer", "tokens.d.ts")],
 ];
 
-for (const [copyName, canonical] of byteIdentical) {
-  assertEqual(read(path.join(msg, copyName)), read(canonical), copyName);
+for (const [dir, copyName, canonical] of byteIdentical) {
+  assertEqual(
+    read(path.join(dir, copyName)),
+    read(canonical),
+    path.basename(dir) + "/" + copyName,
+  );
 }
 
 // theme.ts: identical except the two tokens import lines and the
@@ -53,7 +68,7 @@ for (const [copyName, canonical] of byteIdentical) {
 // this file as a copy, up to the first blank line).
 function normaliseTheme(s) {
   const lines = s.split("\n");
-  if (lines[0] && lines[0].startsWith("// FABRIC MESSAGES COPY")) {
+  if (lines[0] && lines[0].startsWith("// FABRIC ")) {
     let i = 0;
     while (i < lines.length && lines[i].trim() !== "") i++;
     s = lines.slice(i + 1).join("\n");
@@ -63,7 +78,12 @@ function normaliseTheme(s) {
 assertEqual(
   normaliseTheme(read(path.join(msg, "theme.ts"))),
   normaliseTheme(read(path.join(apps, "theme.ts"))),
-  "theme.ts",
+  "messages/theme.ts",
+);
+assertEqual(
+  normaliseTheme(read(path.join(music, "theme.ts"))),
+  normaliseTheme(read(path.join(apps, "theme.ts"))),
+  "music/theme.ts",
 );
 
-console.log("messages-fabric sync: all copies match their canonicals");
+console.log("fabric sync: all copies match their canonicals");

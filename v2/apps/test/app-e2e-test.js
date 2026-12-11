@@ -1,7 +1,7 @@
 "use strict";
 // End-to-end Node test for the built app bundles (dist/app.js,
 // dist/terminal.js, dist/settings.js, dist/files.js, dist/browser.js,
-// dist/comms.js, dist/camera.js, dist/music.js, dist/mini-player.js,
+// dist/comms.js, dist/camera.js, dist/mini-player.js,
 // dist/store.js, dist/photos.js, dist/video.js)
 // (dist/crash.js). Loads the app bundle with the mock Sevyn host as
 // several apps — files (status.read granted, the fallback screen)
@@ -18,8 +18,7 @@
 // install flow (verify dialog, then `sevyn app install`) and the
 // uninstall flow (`sevyn app uninstall` after confirm). The catalog
 // fetch is async (runCliAsync), so the Store checks live in the
-// async section at the end and wait for the fetch like the music
-// scan does. A failed fetch (or a malformed catalog) shows the
+// async section at the end and wait for the fetch. A failed fetch (or a malformed catalog) shows the
 // honest "couldn't reach the store" state and no catalog content.
 // Browser loads with cli.exec and a canned CDP-backed exec handler,
 // and drives its real flow (tabs on mount, address-bar navigation).
@@ -45,15 +44,11 @@
 // viewer decode). The camera preview polls on a 1s interval — the
 // async camera check unmounts at the end so the interval cannot
 // keep the process alive; the sync camera checks never start it
-// (no consent, or no device). The Music bundle loads with cli.exec
-// and talks to the mock's fake in-memory audiod (Sevyn._audio)
-// through the SevynAudio adapter — no `sevyn music` CLI anywhere:
-// the scan lists the fake's 2 tracks, play/pause/resume/stop/seek/
-// volume drive the fake's state, and the 1 s position poll reads it
-// back. A scan failure is scripted by stubbing Sevyn.audioScan per
-// check (restored after), and the files-list fallback answers
-// through a canned `sevyn files` handler. The async music checks
-// unmount at the end so the interval cannot keep the process alive.
+// (no consent, or no device). Music itself is a Fabric app now
+// (src/music/, 2026-12-11) — no dist/music.js exists for this
+// harness to load. Its playback decisions are unit-tested in
+// music-lib-test.mjs and the mounted app is proven headlessly
+// against a real audiod by v2/rn/host/test-fabric-music.sh.
 // The Music mini player (P6, dist/mini-player.js) loads as its own
 // app id with no permissions: it polls the same fake audiod for its
 // now-playing state (the sharing proof is that a track the fake
@@ -112,10 +107,6 @@ const commsBundle = fs.readFileSync(
 );
 const cameraBundle = fs.readFileSync(
   path.join(__dirname, "..", "dist", "camera.js"),
-  "utf8",
-);
-const musicBundle = fs.readFileSync(
-  path.join(__dirname, "..", "dist", "music.js"),
   "utf8",
 );
 const miniPlayerBundle = fs.readFileSync(
@@ -5116,14 +5107,11 @@ check("photos: viewer Favourite persists, Share stages the clipboard", () => {
   );
 });
 
-// --- Music ---------------------------------------------------------------
-// The library comes from the mock's fake audiod (Sevyn._audio): the
-// scan returns 2 tracks (01-sunrise-acoustic.wav 21.5 s, song.mp3
-// 200 s). The files-list fallback answers through the exec handler
-// below; MUSIC_TRACKS is the /data fixture it lists. Stubbing
-// Sevyn.audioScan per check scripts a scan failure (fallback) or an
-// extra track (failed play) — the stub is restored at the end of
-// the check, because loadAs/_reset does not restore host functions.
+// --- Music mini player fixtures ------------------------------------------
+// Music is Fabric (see the header); the mini player still loads here.
+// Its now-playing state comes from the mock's fake audiod
+// (Sevyn._audio); MUSIC_TRACKS is the /data fixture the canned
+// files-list handler lists.
 const MUSIC_TRACKS = [
   "01-sunrise-acoustic.wav",
   "02-midnight-jazz.wav",
@@ -5143,27 +5131,12 @@ function musicFilesHandler(files) {
   };
 }
 
-function loadMusicAs(handler, permissions) {
-  return loadAs(
-    {
-      id: "music",
-      name: "Music",
-      color: "#ec4899",
-      glyph: "M",
-      permissions: permissions || ["cli.exec"],
-    },
-    musicBundle,
-    handler,
-  );
-}
-
-// The Music transport is icon-only (mockup): the staged symbol
-// assets the transport taps use. The transport glyphs are
-// mode-aware (the symbolDarkPath pattern): under musicFilesHandler
-// the mode read finds no `mode` setting, so the mode is the dark
-// default and every transport glyph renders the white variant —
-// Previous / Next on the bar, Play / Pause on the violet button
-// alike. (The dark variants apply only in light mode.)
+// The mini-player transport is icon-only (mockup): the staged
+// symbol assets the transport taps use. The glyphs are mode-aware
+// (the symbolDarkPath pattern): under musicFilesHandler the mode
+// read finds no `mode` setting, so the mode is the dark default and
+// every transport glyph renders the white variant. (The dark
+// variants apply only in light mode.)
 const MUSIC_ICON_DIR = "/usr/share/sevyn/shell/icons";
 const MUSIC_PREV = MUSIC_ICON_DIR + "/symbols/previous.png";
 const MUSIC_NEXT = MUSIC_ICON_DIR + "/symbols/next.png";
@@ -6065,364 +6038,13 @@ async function waitForMusicScan() {
     },
   );
 
-  await checkAsync("music: library lists the 2 scanned tracks", async () => {
-    loadMusicAs(musicFilesHandler());
-    await waitForMusicScan();
-    // Default view is the Recently Added album grid (mockup).
-    let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
-    assert.ok(texts.includes("Local Library"), "album tile shown");
-    assert.ok(texts.includes("Unknown Artist"), "album artist shown");
-    assert.ok(texts.includes("Recently Added"), "sidebar default shown");
-    assert.ok(texts.includes("Tap a track to play it."), "now-playing idle line shown");
-    assert.ok(texts.includes("Volume 100%"), "volume shown");
-    // Tapping the album tile plays its first track.
-    tapText("Local Library", 15);
-    await flush();
-    await flush();
-    texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
-    assert.ok(
-      texts.some((t) => t.includes("Playing")),
-      "album tile plays the first track, texts=" + JSON.stringify(texts),
-    );
-    assert.ok(
-      Sevyn._logs.includes("MUSIC play /data/01-sunrise-acoustic.wav"),
-      "first track played, logs=" + JSON.stringify(Sevyn._logs),
-    );
-    // Stop so the 1 s position poll clears before the next check.
-    tapText("Stop", 15);
-    await flush();
-    await flush();
-    // Songs view: the flat track list.
-    tapText("Songs", 15);
-    texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
-    assert.ok(texts.includes("2 tracks"), "count shown");
-    assert.ok(texts.includes("01-sunrise-acoustic"), "track 01 listed");
-    assert.ok(texts.includes("song"), "mp3 track listed");
-    assert.ok(
-      texts.some((t) => t.includes("0:21")),
-      "01 duration shown",
-    );
-    assert.ok(
-      texts.some((t) => t.includes("3:20")),
-      "song duration shown",
-    );
-    assert.ok(
-      !texts.some((t) => t.includes("durations unknown")),
-      "scan source, not the fallback",
-    );
-    assert.ok(
-      Sevyn._audio.calls.includes("SCAN /data"),
-      "scan reached the host adapter, calls=" + JSON.stringify(Sevyn._audio.calls),
-    );
-    // Artists + Albums views navigate over the same tracks.
-    tapText("Artists", 15);
-    texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
-    assert.ok(texts.includes("Unknown Artist"), "artist group shown");
-    assert.ok(texts.includes("01-sunrise-acoustic"), "artist's track shown");
-    tapText("Albums", 15);
-    texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
-    assert.ok(texts.includes("Local Library"), "album grid shown");
-    tapText("Recently Added", 15);
-    texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
-    assert.ok(texts.includes("Local Library"), "back to the recent grid");
-  });
-
-  await checkAsync("music: adapter needs no permission", async () => {
-    loadMusicAs(musicFilesHandler(), []);
-    await waitForMusicScan();
-    tapText("Songs", 15);
-    const texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
-    assert.ok(texts.includes("2 tracks"), "library lists without cli.exec");
-    assert.ok(!texts.some((t) => t.includes("permission")), "no permission gate shown");
-  });
-
-  await checkAsync("music: scan failure falls back to the files list", async () => {
-    const realScan = Sevyn.audioScan;
-    Sevyn.audioScan = () =>
-      Promise.resolve(
-        JSON.stringify({ ok: false, error: "cannot list /data", code: "not-found" }),
-      );
-    loadMusicAs(musicFilesHandler());
-    await waitForMusicScan();
-    tapText("Songs", 15);
-    const texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
-    assert.ok(
-      texts.some((t) => t.includes("7 tracks")),
-      "count shown",
-    );
-    assert.ok(
-      texts.some((t) => t.includes("durations unknown")),
-      "fallback note shown",
-    );
-    assert.ok(texts.includes("01-sunrise-acoustic"), "track listed");
-    assert.ok(
-      !texts.some((t) => t.includes("0:21")),
-      "no fake durations in the fallback",
-    );
-    Sevyn.audioScan = realScan;
-  });
-
-  await checkAsync("music: search filters the grid", async () => {
-    loadMusicAs(musicFilesHandler());
-    await waitForMusicScan();
-    // The search placeholder renders at body 13, the input's own
-    // typeStyle("body") size — the 14 here went stale in the P2 facelift.
-    tapText("Search albums, artists, or songs", 13);
-    type("zzz");
-    await flush();
-    let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
-    assert.ok(
-      texts.some((t) => t.includes('No results for "zzz"')),
-      "no-results state shown, texts=" + JSON.stringify(texts),
-    );
-    assert.ok(!texts.includes("Local Library"), "non-matching album filtered out");
-    renderer.unmount();
-    Sevyn._reset();
-  });
-
-  await checkAsync("music: empty library + Retry re-scans", async () => {
-    const realScan = Sevyn.audioScan;
-    Sevyn.audioScan = () =>
-      Promise.resolve(
-        JSON.stringify({ ok: false, error: "cannot list /data", code: "not-found" }),
-      );
-    loadMusicAs(musicFilesHandler([]));
-    await waitForMusicScan();
-    const texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
-    assert.ok(texts.includes("No music yet"), "empty state shown");
-    assert.ok(texts.includes("Retry"), "retry button shown");
-    tapText("Retry", 15);
-    assert.ok(
-      Sevyn._logs.includes("MUSIC rescan"),
-      "retry re-scans, logs=" + JSON.stringify(Sevyn._logs),
-    );
-    // Let the re-scan settle before the next check loads.
-    await waitForMusicScan();
-    Sevyn.audioScan = realScan;
-  });
-
-  await checkAsync(
-    "music: play, position poll, pause/resume, seek, volume, next/prev wrap, stop",
-    async () => {
-      loadMusicAs(musicFilesHandler());
-      await waitForMusicScan();
-      tapText("Songs", 15);
-      tapText("01-sunrise-acoustic", 15);
-      await flush();
-      await flush();
-      let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
-      assert.ok(texts.includes("Playing"), "playing state shown");
-      assert.ok(
-        Sevyn._logs.includes("MUSIC play /data/01-sunrise-acoustic.wav"),
-        "play marker logged, logs=" + JSON.stringify(Sevyn._logs),
-      );
-      // The 1 s position poll fires STATUS; the fake holds the
-      // position the test sets, so the poll is observable.
-      Sevyn._audio.positionSec = 5;
-      await new Promise((r) => setTimeout(r, 1200));
-      await flush();
-      await flush();
-      texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
-      // The now-playing bar renders elapsed and total as separate
-      // texts (P6 polish: elapsed left, duration right, bar between),
-      // so assert both nodes rather than one combined string.
-      assert.ok(
-        texts.includes("0:05") && texts.includes("0:21"),
-        "poll picked up the daemon position, texts=" + JSON.stringify(texts),
-      );
-      tapImage(MUSIC_PAUSE);
-      await flush();
-      await flush();
-      texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
-      assert.ok(texts.includes("Paused"), "paused state shown");
-      await new Promise((r) => setTimeout(r, 1200));
-      await flush();
-      texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
-      assert.ok(
-        texts.includes("0:05") && texts.includes("0:21"),
-        "position frozen while paused, texts=" + JSON.stringify(texts),
-      );
-      tapImage(MUSIC_PLAY);
-      await flush();
-      await flush();
-      tapText("+10s", 15);
-      await flush();
-      await flush();
-      texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
-      assert.ok(
-        texts.includes("0:15") && texts.includes("0:21"),
-        "seek +10s to 0:15, texts=" + JSON.stringify(texts),
-      );
-      tapText("Volume −", 15);
-      await flush();
-      await flush();
-      texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
-      assert.ok(texts.includes("Volume 90%"), "volume down to 90%");
-      tapImage(MUSIC_NEXT);
-      await flush();
-      await flush();
-      assert.ok(
-        Sevyn._logs.includes("MUSIC play /data/song.mp3"),
-        "next plays song.mp3, logs=" + JSON.stringify(Sevyn._logs),
-      );
-      tapImage(MUSIC_PREV);
-      await flush();
-      await flush();
-      assert.ok(
-        Sevyn._logs.includes("MUSIC play /data/01-sunrise-acoustic.wav"),
-        "previous returns to track 01",
-      );
-      // Wrap: Next from the last track plays the first.
-      tapText("song", 15);
-      await flush();
-      await flush();
-      tapImage(MUSIC_NEXT);
-      await flush();
-      await flush();
-      const playLogs = Sevyn._logs.filter((l) =>
-        l.startsWith("MUSIC play /data/01-sunrise-acoustic.wav"),
-      );
-      assert.ok(playLogs.length >= 2, "next wraps to track 01");
-      tapText("Stop", 15);
-      await flush();
-      await flush();
-      texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
-      assert.ok(texts.includes("Stopped"), "stopped state shown");
-      // Unmount: clears the 1 s status interval so the process exits.
-      renderer.unmount();
-      Sevyn._reset();
-    },
-  );
-
-  await checkAsync(
-    "music: failed play surfaces a clean error and the app recovers",
-    async () => {
-      const realScan = Sevyn.audioScan;
-      Sevyn.audioScan = () =>
-        Promise.resolve(
-          JSON.stringify({
-            ok: true,
-            tracks: [
-              {
-                id: "/data/01-sunrise-acoustic.wav",
-                title: "01-sunrise-acoustic",
-                artist: "Unknown Artist",
-                album: "Local Library",
-                durationSec: 21.5,
-                path: "/data/01-sunrise-acoustic.wav",
-                format: "wav",
-              },
-              {
-                id: "/data/boom.wav",
-                title: "boom",
-                artist: "Unknown Artist",
-                album: "Local Library",
-                durationSec: 10,
-                path: "/data/boom.wav",
-                format: "wav",
-              },
-            ],
-          }),
-        );
-      loadMusicAs(musicFilesHandler());
-      await waitForMusicScan();
-      tapText("Songs", 15);
-      tapText("boom", 15);
-      await flush();
-      await flush();
-      let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
-      assert.ok(
-        texts.some((t) => t.includes("not a decodable MP3 file")),
-        "daemon error shown, texts=" + JSON.stringify(texts),
-      );
-      assert.ok(
-        texts.some((t) => t.includes("decode-error")),
-        "stable error code shown",
-      );
-      assert.ok(
-        texts.includes("01-sunrise-acoustic"),
-        "library still listed after the bad call",
-      );
-      tapText("01-sunrise-acoustic", 15);
-      await flush();
-      await flush();
-      texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
-      assert.ok(texts.includes("Playing"), "a good track plays after the error");
-      assert.ok(
-        !texts.some((t) => t.includes("not a decodable MP3 file")),
-        "error cleared by the next success",
-      );
-      // Stop first: the 1 s status interval is cleared by the
-      // playing->stopped state change (unmount alone does not flush
-      // the effect cleanup in this harness, so an active interval
-      // would keep the process alive).
-      tapText("Stop", 15);
-      await flush();
-      await flush();
-      renderer.unmount();
-      Sevyn._reset();
-      Sevyn.audioScan = realScan;
-    },
-  );
-
-  await checkAsync(
-    "music: volume with the daemon down surfaces an error, never throws",
-    async () => {
-      loadMusicAs(musicFilesHandler());
-      await waitForMusicScan();
-      tapText("Songs", 15);
-      tapText("01-sunrise-acoustic", 15);
-      await flush();
-      await flush();
-      const realVolume = Sevyn.audioVolume;
-      Sevyn.audioVolume = () =>
-        Promise.resolve(
-          JSON.stringify({
-            ok: false,
-            error: "Could not reach the audio service.",
-            code: "audio-unavailable",
-          }),
-        );
-      tapText("Volume +", 15);
-      await flush();
-      await flush();
-      let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
-      assert.ok(
-        texts.some((t) => t.includes("Could not reach the audio service")),
-        "daemon-down error shown, texts=" + JSON.stringify(texts),
-      );
-      assert.ok(
-        texts.includes("Playing"),
-        "app still alive after the failed volume call",
-      );
-      Sevyn.audioVolume = realVolume;
-      tapText("Volume −", 15);
-      await flush();
-      await flush();
-      texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
-      assert.ok(texts.includes("Volume 90%"), "volume recovers when the daemon does");
-      assert.ok(
-        !texts.some((t) => t.includes("Could not reach the audio service")),
-        "error cleared by the next success",
-      );
-      // Stop first: the 1 s status interval is cleared by the
-      // playing->stopped state change (unmount alone does not flush
-      // the effect cleanup in this harness, so an active interval
-      // would keep the process alive).
-      tapText("Stop", 15);
-      await flush();
-      await flush();
-      renderer.unmount();
-      Sevyn._reset();
-    },
-  );
-
   // --- Music mini player (P6) -----------------------------------------
   // The mini player is its own app id with no permissions: it
   // polls the same fake audiod the full window drives, so the
   // sharing proof is that a track the fake plays shows here, and
-  // a play / pause / next / volume here drives the fake. The
-  // toggle check drives the full window's button instead.
+  // a play / pause / next / volume here drives the fake. (The full
+  // window's toggle is Fabric now — asserted in
+  // test-fabric-music.sh, not here.)
   function loadMiniPlayerAs() {
     return loadAs(
       {
@@ -6589,43 +6211,6 @@ async function waitForMusicScan() {
         Sevyn._logs.includes("CLOSEAPP"),
         "mini player closed itself, logs=" + JSON.stringify(Sevyn._logs),
       );
-      renderer.unmount();
-      Sevyn._reset();
-    },
-  );
-
-  await checkAsync(
-    "music: Mini player toggle launches the window and closes it",
-    async () => {
-      loadMusicAs(musicFilesHandler());
-      await waitForMusicScan();
-      tapText("Songs", 15);
-      let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
-      assert.ok(texts.includes("Mini player"), "toggle shown in the now-playing bar");
-      tapText("Mini player", 15);
-      assert.ok(
-        Sevyn._logs.includes("LAUNCH music-mini-player"),
-        "toggle launches the mini player, logs=" + JSON.stringify(Sevyn._logs),
-      );
-      assert.ok(Sevyn._logs.includes("MUSIC mini player open"), "open marker logged");
-      // The shell publishes the window's state on the
-      // `music.miniplayer` key when appd reports it running; the
-      // toggle flips to the close label on the broadcast.
-      Sevyn.setStatus("music.miniplayer", "open");
-      texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
-      assert.ok(
-        texts.includes("Hide mini player"),
-        "toggle flips while the window is open, texts=" + JSON.stringify(texts),
-      );
-      tapText("Hide mini player", 15);
-      assert.ok(
-        Sevyn._logs.some((l) => l === "EXEC sevyn app close music-mini-player"),
-        "toggle closes the mini player, logs=" + JSON.stringify(Sevyn._logs),
-      );
-      assert.ok(Sevyn._logs.includes("MUSIC mini player close"), "close marker logged");
-      Sevyn.setStatus("music.miniplayer", "closed");
-      texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
-      assert.ok(texts.includes("Mini player"), "toggle flips back once the window stops");
       renderer.unmount();
       Sevyn._reset();
     },

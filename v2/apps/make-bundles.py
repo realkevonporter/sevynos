@@ -31,7 +31,8 @@ baked into the image.
     video: permission cli.exec (they run the `sevyn` CLI through
     the host's Sevyn.exec bridge) and each ships its OWN bundle
     (M4: terminal.hbc, settings.hbc, files.hbc; M5: browser.hbc;
-    music.hbc for the Music app on native audiod; store.hbc for
+    music.hbc for the Music app on native audiod (Fabric/Metro
+    bundle, renderer "fabric", v2.0.0); store.hbc for
     the P7 App Store; photos.hbc for the Photos redesign;
     video.hbc for the M5 native Video player on videod).
   - every other stock app: unsigned, no permissions, the template hbc.
@@ -106,8 +107,18 @@ OVERRIDES = {
     # capability the app checks on launch (first-use consent screen).
     "camera": {"permissions": ["camera", "cli.exec"]},
     # Music is a real app with its own hbc (native audiod via the
-    # SevynAudio adapter): cli.exec for the files-list fallback only.
-    "music": {"permissions": ["cli.exec"]},
+    # SevynAudio adapter), rebuilt on React Native (Fabric,
+    # 2026-12-11, v2/apps/src/music/): the image builds bundle it
+    # with Metro and pass the extracted app.hbc as --music-hbc.
+    # cli.exec for the files-list fallback, the state file, and the
+    # mini-player close; status.read so the music.miniplayer key
+    # arrives (the reconciler manifest lacked it and the toggle
+    # label could go stale).
+    "music": {
+        "permissions": ["cli.exec", "status.read"],
+        "renderer": "fabric",
+        "version": "2.0.0",
+    },
     # Photos is a real app with its own hbc (redesign, REPORT.md §7):
     # Library / Albums / Memories + viewer over `sevyn files`, so it
     # holds cli.exec. The store catalog's permissions update rides
@@ -334,7 +345,7 @@ def main():
             manifest = {
                 "id": app["id"],
                 "name": app["name"],
-                "version": "1.0.0",
+                "version": ov.get("version", "1.0.0"),
                 "entry": "native" if ov.get("native") else "app.hbc",
                 "color": app["color"],
                 "glyph": app["glyph"],
@@ -345,6 +356,10 @@ def main():
                 "permissions": ov.get("permissions", []),
                 "bundleHash": sha256_hex(app_hbc),
             }
+            if ov.get("renderer"):
+                # Fabric stock app (Music): the loader/host mount
+                # renderer:"fabric" manifests through Fabric.
+                manifest["renderer"] = ov["renderer"]
             if ov.get("native"):
                 # Native app (PR 2): appd execs the stock binary; the
                 # bundle still carries app.hbc (the RN fallback).
@@ -357,9 +372,11 @@ def main():
             signed = "signed" if ov.get("sign") else "unsigned"
             native = (f", native={manifest['binary']}"
                       if ov.get("native") else "")
+            renderer = (f", renderer={manifest['renderer']}"
+                        if ov.get("renderer") else "")
             print(f"  {app['id']}.sevyn ({signed}, "
                   f"system={manifest['system']}, "
-                  f"perms={manifest['permissions']}{native})")
+                  f"perms={manifest['permissions']}{native}{renderer})")
 
         if args.solitaire_hbc:
             # Standalone Store app (Kevon, 2026-12-08): Solitaire is

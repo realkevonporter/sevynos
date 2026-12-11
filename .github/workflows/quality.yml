@@ -287,7 +287,7 @@ jobs:
           gcc g++ cmake ninja-build pkg-config curl python3
           libwayland-dev libegl-dev libgles-dev wayland-protocols
           libfreetype-dev libpng-dev libssl-dev libicu-dev fonts-dejavu-core weston
-          libcurl4-openssl-dev libuv1-dev libwebp-dev libegl1-mesa-dev libsqlite3-dev libglfw3-dev xvfb zlib1g-dev libjpeg-turbo8-dev ccache
+          libcurl4-openssl-dev libuv1-dev libwebp-dev libegl1-mesa-dev libsqlite3-dev libglfw3-dev xvfb zlib1g-dev libjpeg-turbo8-dev ccache libasound2-dev
       # B1b: fonts-dejavu-core is NOT cosmetic — the Fabric
       # TextLayoutManager measures with the DejaVu faces (its own
       # 1x1 Painter, headless-safe); without a font every word
@@ -532,6 +532,12 @@ jobs:
       # the sync-update path logs the colour per frame.
       - name: Headless Fabric Animated probe (W5 gate)
         run: sh v2/rn/host/test-fabric-animated.sh /tmp/sevyn-rn-host v2/rn/host/deps
+      # Music gate: the Fabric Music app (src/music/) mounts
+      # headless against a real audiod on the null device with
+      # fixture tracks under /data — library scan, now-playing,
+      # and auto-advance through the queue asserted in the log.
+      - name: Headless Fabric Music probe (Music RN rebuild gate)
+        run: sh v2/rn/host/test-fabric-music.sh /tmp/sevyn-rn-host v2/rn/host/deps
       - name: Compile + run the typography-curve unit test (no Wayland, no Hermes)
         run: >-
           g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host

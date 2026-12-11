@@ -602,8 +602,8 @@ fi
 # --- build the app bundles (M4 + M5) --------------------------------------
 # Terminal, Settings, Files are real apps with their own .hbc (M4);
 # Browser is a real app with its own .hbc (M5); Camera is a real app
-# with its own .hbc (native camd); Music is a real app with its own
-# .hbc (native audiod); the other five stock apps share the one
+# with its own .hbc (native camd); Music is a Fabric (React Native)
+# app bundled with Metro below (native audiod); the other five stock apps share the one
 # template .hbc (identity comes from the host at runtime); the crash
 # .hbc is the harness's crash fixture.
 # make-bundles.py signs terminal with a fresh per-image Ed25519
@@ -621,7 +621,34 @@ fi
 (cd "$APPS_DIR" && node build-app.mjs --entry browser --hermesc "$PREFIX/bin/hermesc" --out "$BUILD_TMP/app-dist")
 (cd "$APPS_DIR" && node build-app.mjs --entry installer --hermesc "$PREFIX/bin/hermesc" --out "$BUILD_TMP/app-dist")
 (cd "$APPS_DIR" && node build-app.mjs --entry camera --hermesc "$PREFIX/bin/hermesc" --out "$BUILD_TMP/app-dist")
-(cd "$APPS_DIR" && node build-app.mjs --entry music --hermesc "$PREFIX/bin/hermesc" --out "$BUILD_TMP/app-dist")
+# Music is a Fabric (React Native) app (2026-12-11, src/music/):
+# Metro bundles it through the app-build toolchain (staged the way
+# test-fabric-hello.sh stages it — real node_modules copy, never a
+# symlink, or Metro's haste map misses @babel/runtime), hermesc
+# compiles it, and the extracted app.hbc feeds make-bundles.py
+# --music-hbc below, whose music override carries renderer:"fabric"
+# + version 2.0.0 + cli.exec/status.read. The toolchain dir is
+# reused by the RN test-apps block further down.
+APP_BUILD_DIR="$ROOT/app-build"
+if [ ! -d "$APP_BUILD_DIR/node_modules" ]; then
+  (cd "$APP_BUILD_DIR" && npm ci --no-audit --no-fund)
+fi
+RN_TOOLCHAIN="$BUILD_TMP/rn-toolchain"
+mkdir -p "$RN_TOOLCHAIN/stubs" "$RN_TOOLCHAIN/rn"
+cp "$ROOT/app-build/build-user-app.mjs" "$ROOT/app-build/react-native.js" "$RN_TOOLCHAIN/"
+cp "$ROOT/app-build/build-metro.mjs" "$ROOT/app-build/metro.config.js" "$ROOT/app-build/babel.config.js" "$ROOT/app-build/env.js" "$RN_TOOLCHAIN/"
+cp "$ROOT/app-build/stubs/"*.js "$RN_TOOLCHAIN/stubs/"
+cp "$ROOT/app-build/rn/"*.js "$RN_TOOLCHAIN/rn/"
+cp -a "$APP_BUILD_DIR/node_modules" "$RN_TOOLCHAIN/node_modules"
+cp -a "$ROOT/rn/renderer" "$RN_TOOLCHAIN/renderer"
+cp "$ROOT/apps/src/host.ts" "$RN_TOOLCHAIN/host.ts"
+ln -s "$PREFIX/bin/hermesc" "$RN_TOOLCHAIN/hermesc"
+SEVYN_RN_VENDOR="$ROOT/rn/vendor/react-native-0.88" node "$RN_TOOLCHAIN/build-user-app.mjs" --src "$ROOT/apps/src/music" --out "$BUILD_TMP/music-fabric.sevyn" --toolchain "$RN_TOOLCHAIN" --bundler metro --renderer fabric
+[ -f "$BUILD_TMP/music-fabric.sevyn" ] || { echo "error: music-fabric.sevyn not built" >&2; exit 1; }
+mkdir -p "$BUILD_TMP/music-fabric"
+python3 -c "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "$BUILD_TMP/music-fabric.sevyn" "$BUILD_TMP/music-fabric"
+grep -q '"renderer": *"fabric"' "$BUILD_TMP/music-fabric/manifest.json" || { echo "error: music manifest does not name renderer fabric" >&2; exit 1; }
+cp "$BUILD_TMP/music-fabric/app.hbc" "$BUILD_TMP/app-dist/music.hbc"
 [ -f "$BUILD_TMP/app-dist/app.hbc" ] || { echo "error: app.hbc not built" >&2; exit 1; }
 [ -f "$BUILD_TMP/app-dist/crash.hbc" ] || { echo "error: crash.hbc not built" >&2; exit 1; }
 [ -f "$BUILD_TMP/app-dist/terminal.hbc" ] || { echo "error: terminal.hbc not built" >&2; exit 1; }
