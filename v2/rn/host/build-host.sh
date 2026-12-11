@@ -149,6 +149,11 @@ gcc -O2 -c $(pkg-config --cflags wayland-client) \
 # libatomic: libfabric.a's ReactNativeFeatureFlagsAccessor uses 16-byte
 # atomics (__atomic_load_16/__atomic_store_16); x86_64 needs -latomic
 # for them (host-compile failed on #248's head without it).
+# Sevyn Maps S1: MapLibre core (merged into libfabric.a) needs its
+# system libs — libcurl (HTTP), libuv (run loop), sqlite3 (tile cache),
+# libwebp (image decode). The exact set is the S0 spike's mbgl-render
+# link line; this is the documented set. They come after libfabric.a
+# so the core's undefined symbols resolve against them.
 HERMES_LIBS="$(find "$HERMES_BUILD" -name '*.a' ! -name '*lean*' ! -path '*unittests*' ! -name '*Test*' | sort)"
 # M12 Genesis: the GPU present path needs EGL + GLES2 + wayland-egl
 # headers. Fail loudly without them — a silent CPU-only M12 image is
@@ -188,6 +193,6 @@ g++ -O2 -std=c++17 -Wall -Wextra -rdynamic -DSEVYN_HAVE_EGL=1 -DSEVYN_HAVE_FABRI
   "$BUILD_TMP/ext-session-lock-v1-protocol.o" \
   "$BUILD_TMP/xdg-output-unstable-v1-protocol.o" \
   -Wl,--start-group $HERMES_LIBS "$PREFIX/lib/libyogacore.a" "$FABRIC_DIR/lib/libfabric.a" -Wl,--end-group \
-  $(pkg-config --libs wayland-client wayland-cursor freetype2 libpng egl glesv2 wayland-egl) $(pkg-config --libs icu-uc icu-i18n) -lpthread -ldl -latomic -lssl -lcrypto
+  $(pkg-config --libs wayland-client wayland-cursor freetype2 libpng egl glesv2 wayland-egl) $(pkg-config --libs icu-uc icu-i18n) $(pkg-config --libs libcurl libuv sqlite3 libwebp zlib libjpeg) -lpthread -ldl -latomic -lssl -lcrypto
 
 echo "host built: $OUT"

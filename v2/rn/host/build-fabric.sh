@@ -77,6 +77,21 @@ FF_URL="https://github.com/fastfloat/fast_float/archive/v${FF_VERSION}.tar.gz"
 NPM_SHA256="092228927de1b20001001f3bf1f494bd4bac5fff60da83f796655dc7b784489a"
 NPM_URL="https://registry.npmjs.org/react-native/-/react-native-${RN_VERSION}.tgz"
 
+# MapLibre Native (Sevyn Maps S1): the native map SDK, fetched by git
+# (not a tarball — the submodule list is long and version-coupled, and
+# `clone --recurse-submodules` is what upstream documents and the S0
+# spike uses). Pin: main HEAD c7a04219 (2026-12-10), confirmed by the
+# S0 spike's GO in rn-rebuild/S0-RESULT.md (2026-12-10 ~23:28 EST) —
+# the spike built mbgl-render 498/498 at exactly this commit and
+# rendered real Liberty frames from surfaceless EGL.
+MAPLIBRE_VERSION="c7a04219e7f3466fa2e8c7537f47974c446a4d75"
+MAPLIBRE_URL="https://github.com/maplibre/maplibre-native.git"
+MAPLIBRE_DIR="$FABRIC_DIR/maplibre-native"
+# The preset's own build dir (docs: `cmake --build build-linux-opengl`).
+# It lives under $FABRIC_DIR so the CI caches capture it. Do NOT pass
+# -B to the preset — the spike configures with the preset's default dir.
+MAPLIBRE_BUILD_DIR="$MAPLIBRE_DIR/build-linux-opengl"
+
 # The SevynOS Fabric sources (v2/rn/host/fabric/sevyn-*.cc/.h) are
 # compiled into libfabric.a by the sevyn_fabric CMake target. Their
 # content is part of the marker: a change to any of them must rebuild
@@ -89,7 +104,13 @@ NPM_URL="https://registry.npmjs.org/react-native/-/react-native-${RN_VERSION}.tg
 # libfabric.a still defines the old createFabricRuntime symbol.)
 SEVYN_FABRIC_HASH="$(sha256sum "$HOST_DIR"/fabric/sevyn-*.cc "$HOST_DIR"/fabric/sevyn-*.h | sha256sum | awk '{print $1}')"
 
-MARKER_CONTENT="rn=${RN_VERSION} folly=${FOLLY_VERSION} glog=${GLOG_VERSION} dc=${DC_VERSION} fmt=${FMT_VERSION} boost=${BOOST_VERSION} ff=${FF_VERSION} sevyn=${SEVYN_FABRIC_HASH}"
+# The script itself is part of the marker: a change to the merge glob
+# or any other step must rebuild the lib, not silently reuse a stale
+# archive from an older script (found when the MapLibre glob grew
+# from 6 to 8 archives and the marker still matched).
+SCRIPT_HASH="$(sha256sum "$0" | awk '{print $1}')"
+
+MARKER_CONTENT="rn=${RN_VERSION} folly=${FOLLY_VERSION} glog=${GLOG_VERSION} dc=${DC_VERSION} fmt=${FMT_VERSION} boost=${BOOST_VERSION} ff=${FF_VERSION} sevyn=${SEVYN_FABRIC_HASH} maplibre=${MAPLIBRE_VERSION} script=${SCRIPT_HASH}"
 
 [ -d "$VENDOR_DIR/ReactCommon" ] || {
   echo "error: vendored react-native not found at $VENDOR_DIR" >&2
@@ -102,7 +123,7 @@ if [ -f "$MARKER" ] && [ "$(cat "$MARKER")" = "$MARKER_CONTENT" ] \
   exit 0
 fi
 
-for tool in curl sha256sum cmake g++ python3; do
+for tool in curl sha256sum cmake g++ python3 git ninja; do
   command -v "$tool" >/dev/null 2>&1 || {
     echo "error: $tool not found" >&2
     exit 1
@@ -141,6 +162,29 @@ fetch "$FMT_URL" "$FMT_SHA256" "$SRC_DIR/fmt-${FMT_VERSION}.tar.gz"
 fetch "$BOOST_URL" "$BOOST_SHA256" "$SRC_DIR/boost_${BOOST_VERSION}.tar.gz"
 fetch "$FF_URL" "$FF_SHA256" "$SRC_DIR/fast_float-${FF_VERSION}.tar.gz"
 fetch "$NPM_URL" "$NPM_SHA256" "$SRC_DIR/react-native-${RN_VERSION}.tgz"
+
+# --- MapLibre Native fetch (Sevyn Maps S1) ---------------------------------
+# Clone by git (see the pin block above for why not a tarball). The
+# checkout must be exactly the pinned commit; a cached tree from an
+# older pin is fetched forward to the pin instead of failing, so a pin
+# change never needs a manual cache clear.
+if [ ! -d "$MAPLIBRE_DIR/.git" ]; then
+  echo "cloning maplibre-native $MAPLIBRE_VERSION"
+  git clone --recurse-submodules "$MAPLIBRE_URL" "$MAPLIBRE_DIR"
+fi
+MAPLIBRE_HEAD="$(git -C "$MAPLIBRE_DIR" rev-parse HEAD)"
+if [ "$MAPLIBRE_HEAD" != "$MAPLIBRE_VERSION" ]; then
+  echo "maplibre-native at $MAPLIBRE_HEAD, checking out pinned $MAPLIBRE_VERSION"
+  git -C "$MAPLIBRE_DIR" fetch --depth 1 origin "$MAPLIBRE_VERSION" \
+    || git -C "$MAPLIBRE_DIR" fetch origin
+  git -C "$MAPLIBRE_DIR" checkout "$MAPLIBRE_VERSION"
+  git -C "$MAPLIBRE_DIR" submodule update --init --recursive
+  MAPLIBRE_HEAD="$(git -C "$MAPLIBRE_DIR" rev-parse HEAD)"
+fi
+[ "$MAPLIBRE_HEAD" = "$MAPLIBRE_VERSION" ] || {
+  echo "error: maplibre-native HEAD $MAPLIBRE_HEAD != pinned $MAPLIBRE_VERSION" >&2
+  exit 1
+}
 
 # --- prepare third-party layouts (Gradle prepare-task layout) --------------
 # folly: sources only — the wrapper CMakeLists defines folly_runtime
@@ -340,6 +384,22 @@ cmake -S "$HOST_DIR/fabric" -B "$BUILD_DIR" \
   -DANDROID_ABI="$ABI"
 cmake --build "$BUILD_DIR" --target fabric sevyn_fabric --parallel "$JOBS"
 
+# --- MapLibre Native build (Sevyn Maps S1) ----------------------------------
+# The SDK builds with its own CMake (linux-opengl preset), external to
+# the Fabric CMake — MapLibre's CMake sets global options that could
+# fight the Fabric build. Only the core target is built here (mbgl-core);
+# mbgl-render and the tests are the S0 spike's, not the image's. The
+# build dir is under $FABRIC_DIR so the CI caches capture it.
+# Compiler: system GCC first (the S0 spike decides; clang only if GCC
+# fails). -D cache variables, not CC/CXX env — the preset may pin its
+# own compilers, and env does not override preset cache variables.
+# Invocation shape is the spike's proven one (cd into the source, plain
+# --preset, no -S/-B overrides).
+(cd "$MAPLIBRE_DIR" && \
+  cmake --preset linux-opengl \
+    -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++)
+cmake --build "$MAPLIBRE_BUILD_DIR" --target mbgl-core --parallel "$JOBS"
+
 # --- verify + merge into a single libfabric.a ------------------------------
 # The `fabric` target already archives every OBJECT target. The STATIC
 # targets (yogacore, rrc_scrollview, scheduler, animations, jsi, glog,
@@ -363,27 +423,61 @@ trap 'rm -rf "$MERGE_TMP"' EXIT INT TERM
 # merged in; the C and C++ ones even conflict on foo.c.o/foo.cpp.o).
 ALL_LIBS="$(find "$BUILD_DIR" -name '*.a' ! -name '*lean*' ! -path '*/CMakeFiles/*' | sort)"
 [ -n "$ALL_LIBS" ] || { echo "error: no static libs found in $BUILD_DIR" >&2; exit 1; }
+# MapLibre core (Sevyn Maps S1): the core archive built above, merged
+# into libfabric.a alongside the Fabric targets — plus the vendored
+# sibling archives the core needs at link time, verified from the
+# core archive's undefined symbols: 26 hb_* (harfbuzz), 9 FT_*
+# (freetype), CSSColorParser::parse (csscolorparser). nunicode and
+# parsedate are merged too (small, same closure — the link decides
+# whether they are pulled). The tile-spec archives (libmlt-cpp.a,
+# libfastpfor-lib.a) are merged too: the core references
+# mlt::Decoder/Feature/Layer (maplibre-tile-spec), which in turn
+# uses FastPFor. libmbgl-vendor-sqlite.a is deliberately
+# NOT merged: the system libsqlite3 (already in the host link line)
+# provides the same sqlite3_* symbols, and merging the vendored copy
+# would put two sqlite builds in the host binary.
+MAPLIBRE_LIBS="$(find "$MAPLIBRE_BUILD_DIR" \( -name 'libmbgl-core.a' -o -name 'libmbgl-harfbuzz.a' -o -name 'libmbgl-freetype.a' -o -name 'libmbgl-vendor-csscolorparser.a' -o -name 'libmbgl-vendor-nunicode.a' -o -name 'libmbgl-vendor-parsedate.a' -o -name 'libmlt-cpp.a' -o -name 'libfastpfor-lib.a' \) ! -path '*/CMakeFiles/*' | sort)"
+[ "$(printf '%s\n' "$MAPLIBRE_LIBS" | wc -l)" -eq 8 ] || {
+  echo "error: expected 8 MapLibre archives, found: $MAPLIBRE_LIBS" >&2
+  exit 1
+}
+ALL_LIBS="$(printf '%s\n%s\n' "$ALL_LIBS" "$MAPLIBRE_LIBS" | sort)"
 echo "merging static archives into libfabric.a:"
 echo "$ALL_LIBS"
-# Within-archive guard: `ar` allows duplicate member names in one
+# Within-archive duplicates: `ar` allows duplicate member names in one
 # archive, and `ar x` silently keeps only one of them — so a basename
 # collision inside a single archive would drop objects without the
-# cross-archive dedupe below ever seeing both copies. (This caught
-# the codegen Props.cpp.o vs core Props.cpp.o collision in
-# libreact_codegen_rncore.a; the rename above is the fix.) Fail
-# loudly if any single archive contains a duplicate basename.
-for a in $ALL_LIBS; do
-  DUPES="$(ar t "$a" | sort | uniq -d)"
-  if [ -n "$DUPES" ]; then
-    echo "error: duplicate object basenames inside $a: $DUPES" >&2
-    exit 1
-  fi
-done
+# cross-archive dedupe below ever seeing both copies. libmbgl-core.a
+# has 20 such collisions (same TU basename in different source dirs,
+# e.g. src/mln/gfx/attribute.cpp vs src/mln/gl/attribute.cpp) — all
+# different objects, so dedupe-by-basename cannot resolve them.
+# Partial-link the offending archive into a single relocatable object
+# with `ld -r --whole-archive` (its objects link together cleanly —
+# the S0 spike built mbgl-render from them, and a trial `ld -r` of the
+# archive exited 0), then merge that one object. The member name in
+# the final archive is unique, and no object is dropped.
+# Tradeoff, recorded for S3/S4: the linker pulls this member wholesale
+# once any mln symbol is referenced (no per-object granularity for the
+# core); MapLibre's core is highly interdependent, so most of it would
+# be pulled anyway. (The old guard failed loudly here instead; the
+# codegen Props.cpp.o vs core Props.cpp.o collision it once caught is
+# still caught by the cross-archive dedupe below.)
 i=0
 for a in $ALL_LIBS; do
   i=$((i + 1))
   mkdir -p "$MERGE_TMP/$i"
-  (cd "$MERGE_TMP/$i" && ar x "$a")
+  DUPES="$(ar t "$a" | sort | uniq -d)"
+  if [ -n "$DUPES" ]; then
+    echo "note: $a has duplicate object basenames — partial-linking with ld -r:"
+    printf '%s\n' "$DUPES" | tr '\n' ' '
+    echo
+    ld -r -o "$MERGE_TMP/$i/$(basename "$a" .a).o" --whole-archive "$a" || {
+      echo "error: ld -r failed on $a" >&2
+      exit 1
+    }
+  else
+    (cd "$MERGE_TMP/$i" && ar x "$a")
+  fi
 done
 DEDUP_DIR="$MERGE_TMP/dedup"
 mkdir -p "$DEDUP_DIR"
@@ -415,7 +509,11 @@ echo "libfabric.a objects: $OBJ_COUNT"
 [ "$OBJ_COUNT" -gt 100 ] || { echo "error: too few objects in libfabric.a — build incomplete?" >&2; exit 1; }
 # A known Fabric symbol must be present (ShadowNode vtable), plus Yoga
 # (YGNodeNew) and JSI (jsi::Value) — proving the three layers landed.
-for sym in "facebook::react::ShadowNode" "YGNodeNew" "facebook::jsi::Value"; do
+# mln::Map is the MapLibre core (Sevyn Maps S1): the Map class, proving
+# the core archive merged in. Namespace is `mln`, not `mbgl` — the
+# mbgl -> mln rename landed 2026-08-14 (PR #4487) and the S1 pin is
+# Dec 2026, post-rename.
+for sym in "facebook::react::ShadowNode" "YGNodeNew" "facebook::jsi::Value" "mln::Map"; do
   nm -C "$FABRIC_A" 2>/dev/null | grep -q "$sym" || {
     echo "error: expected symbol $sym not found in libfabric.a" >&2
     exit 1
