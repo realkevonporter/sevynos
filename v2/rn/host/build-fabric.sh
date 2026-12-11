@@ -381,6 +381,7 @@ cmake -S "$HOST_DIR/fabric" -B "$BUILD_DIR" \
   -DREACT_NATIVE_DIR="$VENDOR_DIR" \
   -DTHIRD_PARTY_DIR="$TP_DIR" \
   -DCODEGEN_DIR="$CODEGEN_DIR" \
+  -DMAPLIBRE_DIR="$MAPLIBRE_DIR" \
   -DANDROID_ABI="$ABI"
 cmake --build "$BUILD_DIR" --target fabric sevyn_fabric --parallel "$JOBS"
 

@@ -319,6 +319,56 @@ jobs:
             $(pkg-config --libs egl glesv2 icu-uc icu-i18n libjpeg) \
             -lpthread -ldl
           xvfb-run -a /tmp/test-maplibre-core
+      # Sevyn Maps S2: the platform backend + SHM frame proof. Drives
+      # SevynMapBackend directly: renders downtown Kingston in the
+      # OpenFreeMap Liberty style (style URL is config;
+      # SEVYN_MAP_STYLE_URL overrides) through its own surfaceless
+      # EGL context, publishes into /sevyn-map-1 SHM, and the test
+      # reads the frame back the way the S4 painter will, verifying
+      # real map pixels + a camera-move second frame. Deliberately
+      # NO xvfb and DISPLAY unset: the backend selects the
+      # surfaceless EGL platform itself (the S0 shape), and this
+      # step proves it in CI. Needs network for style + tiles.
+      - name: Compile + run the MapLibre backend unit test (SHM frame)
+        run: |
+          MAPLIBRE_SDK="v2/rn/host/fabric-build/maplibre-native"
+          MAPLIBRE_BUILD_DIR="$MAPLIBRE_SDK/build-linux-opengl"
+          MAPLIBRE_LIBS="$(find "$MAPLIBRE_BUILD_DIR" \( -name 'libmbgl-core.a' -o -name 'libmbgl-harfbuzz.a' -o -name 'libmbgl-freetype.a' -o -name 'libmbgl-vendor-csscolorparser.a' -o -name 'libmbgl-vendor-nunicode.a' -o -name 'libmbgl-vendor-parsedate.a' -o -name 'libmlt-cpp.a' -o -name 'libfastpfor-lib.a' \) ! -path '*/CMakeFiles/*' | sort)"
+          [ "$(printf '%s\n' "$MAPLIBRE_LIBS" | wc -l)" -eq 8 ] || { echo "error: expected 8 MapLibre archives, found: $MAPLIBRE_LIBS" >&2; exit 1; }
+          MAPLIBRE_INCS=""
+          for d in include platform/default/include platform/linux/include src \
+                   vendor/freetype/include vendor/harfbuzz/src vendor/kdbush.hpp/include \
+                   vendor/maplibre-native-base/deps/shelf-pack-cpp/include \
+                   vendor/maplibre-native-base/deps/geojson-vt-cpp/include \
+                   vendor/maplibre-native-base/deps/cheap-ruler-cpp/include \
+                   vendor/boost/include vendor/earcut.hpp/include vendor/eternal/include \
+                   vendor/parsedate vendor/PMTiles/cpp vendor/polylabel/include \
+                   vendor/protozero/include vendor/supercluster/include vendor/unique_resource \
+                   vendor/vector-tile/include vendor/wagyu/include \
+                   vendor/maplibre-tile-spec/cpp/include \
+                   vendor/maplibre-tile-spec/cpp/vendor/fastpfor vendor/csscolorparser \
+                   vendor/maplibre-native-base/include \
+                   vendor/maplibre-native-base/deps/geojson.hpp/include \
+                   vendor/maplibre-native-base/deps/geometry.hpp/include \
+                   vendor/maplibre-native-base/deps/jni.hpp/include \
+                   vendor/maplibre-native-base/deps/pixelmatch-cpp/include \
+                   vendor/maplibre-native-base/deps/variant/include \
+                   vendor/expected-lite/include vendor/rapidjson/include \
+                   vendor/unordered_dense/include vendor/nunicode/include \
+                   vendor/sqlite/include; do
+            MAPLIBRE_INCS="$MAPLIBRE_INCS -I$MAPLIBRE_SDK/$d"
+          done
+          g++ -O2 -std=c++20 \
+            $MAPLIBRE_INCS \
+            $(pkg-config --cflags libcurl libuv sqlite3 libwebp libpng) \
+            -o /tmp/test-maplibre-backend \
+            v2/rn/host/test-maplibre-backend.cc \
+            v2/rn/host/fabric/sevyn-map-backend.cc \
+            -Wl,--start-group $MAPLIBRE_LIBS -Wl,--end-group \
+            $(pkg-config --libs libcurl libuv sqlite3 libwebp libpng zlib) \
+            $(pkg-config --libs egl glesv2 icu-uc icu-i18n libjpeg) \
+            -lpthread -ldl -lrt
+          env -u DISPLAY /tmp/test-maplibre-backend
       # Native browser (Edge-style rebuild, PR 1): the same
       # build-browser.sh the m13 image build uses, so the gate and
       # the image can never drift apart. No Hermes/Yoga/Fabric deps
