@@ -141,7 +141,8 @@ jobs:
           g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host
           $(pkg-config --cflags freetype2 libpng)
           -o /tmp/test-painter-live-video
-          v2/rn/host/painter.cc v2/rn/host/common.cc
+          v2/rn/host/painter.cc v2/rn/host/font-registry.cc
+          v2/rn/host/common.cc
           v2/rn/host/test-painter-live-video.cc
           $(pkg-config --libs freetype2 libpng) -lpthread &&
           /tmp/test-painter-live-video
@@ -159,7 +160,8 @@ jobs:
           g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host
           $(pkg-config --cflags freetype2 libpng)
           -o /tmp/test-painter-emoji
-          v2/rn/host/painter.cc v2/rn/host/common.cc
+          v2/rn/host/painter.cc v2/rn/host/font-registry.cc
+          v2/rn/host/common.cc
           v2/rn/host/test-painter-emoji.cc
           $(pkg-config --libs freetype2 libpng) -lpthread &&
           SEVYN_EMOJI_FONT=v2/image/fonts/SevynEmoji.ttf
