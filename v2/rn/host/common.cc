@@ -150,4 +150,95 @@ bool parseColor(const std::string& s, uint32_t& out) {
   return false;
 }
 
+std::vector<DrawOp::GradientStop> resolveGradientStops(
+    std::vector<DrawOp::GradientStop> stops) {
+  if (stops.size() < 2)
+    return stops;
+  const size_t n = stops.size();
+  auto unspecified = [](float pos) { return pos != pos; }; // NaN
+  if (unspecified(stops.front().position))
+    stops.front().position = 0;
+  if (unspecified(stops.back().position))
+    stops.back().position = 1;
+  // Distribute each run of unspecified stops evenly between the
+  // specified stops bracketing it.
+  for (size_t i = 0; i < n;) {
+    if (!unspecified(stops[i].position)) {
+      i++;
+      continue;
+    }
+    size_t j = i;
+    while (j < n && unspecified(stops[j].position))
+      j++;
+    // stops[i-1] and stops[j] are specified (front/back anchored).
+    float from = stops[i - 1].position;
+    float to = stops[j].position;
+    for (size_t k = i; k < j; k++)
+      stops[k].position =
+          from + (to - from) * (float)(k - i + 1) / (float)(j - i + 1);
+    i = j;
+  }
+  // CSS: positions are non-decreasing — a stop never sits before
+  // the one ahead of it (this is what makes hard stops work).
+  for (size_t i = 1; i < n; i++)
+    if (stops[i].position < stops[i - 1].position)
+      stops[i].position = stops[i - 1].position;
+  if (n <= DrawOp::kMaxGradientStops)
+    return stops;
+  // Resample to the fixed shader array size: evenly spaced samples
+  // of the original gradient (smooth gradients survive intact; a
+  // hard stop softens over one resample interval).
+  std::vector<DrawOp::GradientStop> out;
+  out.reserve(DrawOp::kMaxGradientStops);
+  for (size_t i = 0; i < DrawOp::kMaxGradientStops; i++) {
+    float t = (float)i / (float)(DrawOp::kMaxGradientStops - 1);
+    out.push_back({sampleGradient(stops, t), t});
+  }
+  return out;
+}
+
+uint32_t sampleGradient(const std::vector<DrawOp::GradientStop>& stops,
+                        float t) {
+  if (stops.empty())
+    return 0x00000000;
+  if (t < 0)
+    t = 0;
+  if (t > 1)
+    t = 1;
+  if (stops.size() == 1 || t <= stops.front().position)
+    return stops.front().color;
+  if (t >= stops.back().position)
+    return stops.back().color;
+  size_t i = 1;
+  while (i < stops.size() && stops[i].position < t)
+    i++;
+  const auto& a = stops[i - 1];
+  const auto& b = stops[i];
+  float span = b.position - a.position;
+  float f = span > 0 ? (t - a.position) / span : 1.0f;
+  // Premultiplied sRGB interpolation: channels scale by their own
+  // alpha before mixing, then un-premultiply — a fade to transparent
+  // keeps the hue instead of greying through black.
+  auto chan = [](uint32_t c, int shift) {
+    return (float)((c >> shift) & 0xff);
+  };
+  float a0 = chan(a.color, 0) / 255.0f;
+  float a1 = chan(b.color, 0) / 255.0f;
+  float alpha = a0 + (a1 - a0) * f;
+  if (alpha <= 0)
+    return 0x00000000;
+  auto mix = [&](int shift) {
+    float v0 = chan(a.color, shift) * a0;
+    float v1 = chan(b.color, shift) * a1;
+    float v = (v0 + (v1 - v0) * f) / alpha;
+    if (v < 0)
+      v = 0;
+    if (v > 255)
+      v = 255;
+    return (uint32_t)(v + 0.5f);
+  };
+  return (mix(24) << 24) | (mix(16) << 16) | (mix(8) << 8) |
+      (uint32_t)(alpha * 255.0f + 0.5f);
+}
+
 } // namespace sevyn

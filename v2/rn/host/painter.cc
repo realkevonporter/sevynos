@@ -694,6 +694,41 @@ void Painter::fillRect(float fx, float fy, float fw, float fh, uint32_t color,
   }
 }
 
+void Painter::fillGradientRect(const DrawOp& op) {
+  if (op.w <= 0 || op.h <= 0 || !pixels_ || op.gradientStops.empty())
+    return;
+  // CSS gradient line: direction (sin, -cos) in y-down pixels for
+  // an angle measured clockwise from "to top"; the line through the
+  // centre with length |w*sin| + |h*cos| makes t = 0 / 1 land on
+  // the two supporting lines tangent to the rect's corners.
+  const float rad = op.gradientAngleDeg * 3.14159265358979f / 180.0f;
+  const float dx = sinf(rad), dy = -cosf(rad);
+  const float len = fabsf(op.w * dx) + fabsf(op.h * dy);
+  if (len <= 0)
+    return;
+  const float cx = op.x + op.w / 2, cy = op.y + op.h / 2;
+  int x0 = std::max(0, (int)floorf(op.x));
+  int y0 = std::max(0, (int)floorf(op.y));
+  int x1 = std::min(width_, (int)ceilf(op.x + op.w));
+  int y1 = std::min(height_, (int)ceilf(op.y + op.h));
+  for (int y = y0; y < y1; y++) {
+    for (int x = x0; x < x1; x++) {
+      float px = x + 0.5f, py = y + 0.5f;
+      // Same corner coverage as fillRect (roundedRectCoverage);
+      // blendPixel applies the rounded-clip stack on top.
+      float cov = op.radius > 0
+                      ? roundedRectCoverage(px, py, op.x, op.y, op.w, op.h,
+                                            op.radius)
+                      : 1.0f;
+      if (cov <= 0.0f)
+        continue;
+      float t = 0.5f + ((px - cx) * dx + (py - cy) * dy) / len;
+      blendPixel(x, y, sampleGradient(op.gradientStops, t),
+                 (uint8_t)(cov * 255.0f));
+    }
+  }
+}
+
 void Painter::beginFrame(uint32_t bg) {
   clips_.clear();
   if (!pixels_)
@@ -1421,7 +1456,10 @@ void Painter::paint(const std::vector<DrawOp>& ops) {
   for (const auto& op : ops) {
     switch (op.kind) {
       case DrawOp::Kind::Rect:
-        fillRect(op.x, op.y, op.w, op.h, op.color, op.radius);
+        if (!op.gradientStops.empty())
+          fillGradientRect(op);
+        else
+          fillRect(op.x, op.y, op.w, op.h, op.color, op.radius);
         break;
       case DrawOp::Kind::Text:
         drawText(op);

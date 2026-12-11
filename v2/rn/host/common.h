@@ -39,6 +39,29 @@ struct DrawOp {
   // Per-corner radii are not carried yet: the mount collapses to
   // the top-left corner (see sevyn-mount.cc).
   float radius = 0;
+  // Rect linear-gradient fill (backgroundImage / expo-linear-
+  // gradient): when gradientStops is non-empty the rect paints the
+  // gradient instead of the solid colour, clipped by the same
+  // corner radius. Stops are RESOLVED by the producer (mount /
+  // reconciler op parser): positions as fractions of the CSS
+  // gradient line (may lie outside [0, 1]), non-decreasing, first/
+  // last anchored by CSS
+  // fixup; at most kMaxGradientStops (producers resample beyond
+  // that so the CPU painter and the GPU presenter — whose shader
+  // stop array is fixed-size — paint identical stops). The angle
+  // is CSS degrees: 0 = to top, 90 = to right, 180 = to bottom
+  // (the default), clockwise. Interpolation is sRGB with
+  // premultiplied alpha (CSS / RN platform semantics); the blend
+  // onto the destination stays gamma-correct like every other op.
+  // color remains the first stop colour so headless logs and the
+  // hit-test list keep a representative colour for the rect.
+  struct GradientStop {
+    uint32_t color = 0x000000ff; // 0xRRGGBBAA
+    float position = 0;          // 0..1 along the gradient line
+  };
+  static constexpr size_t kMaxGradientStops = 8;
+  std::vector<GradientStop> gradientStops;
+  float gradientAngleDeg = 180;
   // Text.
   std::string text;
   // The system default is the macOS body size (13pt); the renderer
@@ -97,6 +120,25 @@ struct DrawOp {
 // Parse "#RRGGBB" / "#RRGGBBAA" / "rgb(r,g,b)" into 0xRRGGBBAA.
 // Returns false on parse failure (caller falls back to a default).
 bool parseColor(const std::string& s, uint32_t& out);
+
+// Resolve raw linear-gradient stops into the DrawOp form: a stop
+// whose position is NaN is unspecified and gets CSS fixup (first
+// defaults to 0, last to 1, runs between specified stops distribute
+// evenly, positions clamp non-decreasing). Specified positions are
+// fractions of the gradient line and may lie outside [0, 1] (CSS
+// allows that; sampling clamps t). More than kMaxGradientStops
+// stops are resampled to that many evenly spaced samples of the
+// original gradient, so the CPU painter and the GPU presenter
+// paint identical stops. Fewer than 2 stops pass through (a single
+// stop paints solid; zero stops means no gradient).
+std::vector<DrawOp::GradientStop> resolveGradientStops(
+    std::vector<DrawOp::GradientStop> stops);
+
+// Sample resolved stops at t (clamped to [0, 1]): sRGB interpolation
+// with premultiplied alpha (CSS / RN platform semantics), returned
+// as 0xRRGGBBAA. Empty stops sample as transparent black.
+uint32_t sampleGradient(const std::vector<DrawOp::GradientStop>& stops,
+                        float t);
 
 // Monotonic-ms timestamp, for log prefixes (same shape as the M1 clients).
 long long nowMs();

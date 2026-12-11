@@ -101,9 +101,16 @@ const char* kRoundedSdfGlsl =
     "  return cov;\n"
     "}\n";
 
-// Rect fill: solid color, rounded corners via a signed-distance
-// function (radius 0 = plain quad, edge AA over ~1.5px), cut by
-// any rounded clip on the stack.
+// Rect fill: solid color or linear gradient, rounded corners
+// via a signed-distance function (radius 0 = plain quad, edge
+// AA over ~1.5px), cut by any rounded clip on the stack. The
+// gradient (u_grad_count > 0) samples the resolved stops along
+// the CSS gradient line — axis direction + line length arrive
+// as uniforms, computed exactly as the CPU painter computes
+// them, and interpolation is premultiplied sRGB like
+// sampleGradient() in common.cc, so both paths paint the same
+// gradient. The stop arrays are sized to
+// DrawOp::kMaxGradientStops; producers resample beyond that.
 const char* kRectFragmentShader =
     "precision mediump float;\n"
     "varying vec2 v_uv;\n"
@@ -112,18 +119,49 @@ const char* kRectFragmentShader =
     "uniform vec4 u_rect;\n"
     "uniform float u_radius;\n"
     "uniform float u_linear;\n"
+    "uniform int u_grad_count;\n"
+    "uniform vec3 u_grad_axis;\n"
+    "uniform vec4 u_grad_stops[8];\n"
+    "uniform float u_grad_pos[8];\n"
     "vec3 srgbToLin(vec3 c) {\n"
     "  vec3 lo = c / 12.92;\n"
     "  vec3 hi = pow((c + 0.055) / 1.055, vec3(2.4));\n"
     "  return mix(lo, hi, step(vec3(0.04045), c));\n"
+    "}\n"
+    "vec4 sampleGradient(float t) {\n"
+    "  t = clamp(t, 0.0, 1.0);\n"
+    "  if (u_grad_count <= 1 || t <= u_grad_pos[0])\n"
+    "    return u_grad_stops[0];\n"
+    "  for (int i = 1; i < 8; i++) {\n"
+    "    if (i >= u_grad_count)\n"
+    "      break;\n"
+    "    if (t < u_grad_pos[i]) {\n"
+    "      float span = u_grad_pos[i] - u_grad_pos[i - 1];\n"
+    "      float f = span > 0.0 ? (t - u_grad_pos[i - 1]) / span : 1.0;\n"
+    "      vec4 ca = u_grad_stops[i - 1];\n"
+    "      vec4 cb = u_grad_stops[i];\n"
+    "      float alpha = mix(ca.a, cb.a, f);\n"
+    "      if (alpha <= 0.0)\n"
+    "        return vec4(0.0);\n"
+    "      vec3 rgb = mix(ca.rgb * ca.a, cb.rgb * cb.a, f) / alpha;\n"
+    "      return vec4(rgb, alpha);\n"
+    "    }\n"
+    "  }\n"
+    "  return u_grad_stops[u_grad_count - 1];\n"
     "}\n";
 // (kRoundedSdfGlsl + main are concatenated at link time — see
 // initGl: the SDF snippet is shared verbatim with the tex shader.)
 const char* kRectFragmentMain =
     "void main() {\n"
     "  float a = roundedCov(v_pos, u_rect, u_radius) * clipCov(v_pos);\n"
-    "  vec3 rgb = u_linear > 0.5 ? srgbToLin(u_color.rgb) : u_color.rgb;\n"
-    "  gl_FragColor = vec4(rgb, u_color.a * a);\n"
+    "  vec4 col = u_color;\n"
+    "  if (u_grad_count > 0) {\n"
+    "    vec2 c = u_rect.xy + u_rect.zw * 0.5;\n"
+    "    float t = 0.5 + dot(v_pos - c, u_grad_axis.xy) / u_grad_axis.z;\n"
+    "    col = sampleGradient(t);\n"
+    "  }\n"
+    "  vec3 rgb = u_linear > 0.5 ? srgbToLin(col.rgb) : col.rgb;\n"
+    "  gl_FragColor = vec4(rgb, col.a * a);\n"
     "}\n";
 
 // Textured quad: mode 0 = glyph coverage (GL_RGB atlas holding
@@ -452,6 +490,10 @@ bool GenesisPresenter::initGl() {
   rectRect_ = glGetUniformLocation(progRect_, "u_rect");
   rectRadius_ = glGetUniformLocation(progRect_, "u_radius");
   rectLinear_ = glGetUniformLocation(progRect_, "u_linear");
+  rectGradCount_ = glGetUniformLocation(progRect_, "u_grad_count");
+  rectGradAxis_ = glGetUniformLocation(progRect_, "u_grad_axis");
+  rectGradStops_ = glGetUniformLocation(progRect_, "u_grad_stops[0]");
+  rectGradPos_ = glGetUniformLocation(progRect_, "u_grad_pos[0]");
   rectPos_ = glGetAttribLocation(progRect_, "a_pos");
   texProj_ = glGetUniformLocation(progTex_, "u_proj");
   texTint_ = glGetUniformLocation(progTex_, "u_tint");
@@ -978,6 +1020,34 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
         glUniform4f(rectColor_, cr, cg, cb, ca);
         glUniform4f(rectRect_, op.x, op.y, op.w, op.h);
         glUniform1f(rectRadius_, clampRadius(op.radius, op.w, op.h));
+        // Linear gradient (backgroundImage / expo-linear-gradient):
+        // axis + resolved stops, computed exactly as the CPU
+        // painter's fillGradientRect computes them. Count 0 keeps
+        // the solid u_color path.
+        int gradCount = (int)op.gradientStops.size();
+        if (gradCount > (int)DrawOp::kMaxGradientStops)
+          gradCount = (int)DrawOp::kMaxGradientStops;
+        glUniform1i(rectGradCount_, gradCount);
+        if (gradCount > 0) {
+          const float rad =
+              op.gradientAngleDeg * 3.14159265358979f / 180.0f;
+          const float dx = sinf(rad), dy = -cosf(rad);
+          const float len = fabsf(op.w * dx) + fabsf(op.h * dy);
+          glUniform3f(rectGradAxis_, dx, dy, len > 0 ? len : 1.0f);
+          float stops[DrawOp::kMaxGradientStops * 4];
+          float pos[DrawOp::kMaxGradientStops];
+          for (int i = 0; i < gradCount; i++) {
+            float sr = 0, sg = 0, sb = 0, sa = 0;
+            rgba01(op.gradientStops[(size_t)i].color, sr, sg, sb, sa);
+            stops[i * 4 + 0] = sr;
+            stops[i * 4 + 1] = sg;
+            stops[i * 4 + 2] = sb;
+            stops[i * 4 + 3] = sa;
+            pos[i] = op.gradientStops[(size_t)i].position;
+          }
+          glUniform4fv(rectGradStops_, gradCount, stops);
+          glUniform1fv(rectGradPos_, gradCount, pos);
+        }
         applyClip();
         glBindBuffer(GL_ARRAY_BUFFER, vbo_);
         glEnableVertexAttribArray((GLuint)rectPos_);
