@@ -70,6 +70,7 @@
 
 #include "appclient.h"
 #include "audiod-client.h"
+#include "camd-client.h"
 #include "comms-client.h"
 #include "common.h"
 #include "compositor-bridge.h"
@@ -1225,6 +1226,11 @@ class RnHost {
   // connection per call). Copied — never shared — into the worker
   // threads that run the calls.
   VideodClient videod_;
+  // The camd client for the RN camera module (Sevyn.camera*): one
+  // client per host process, stateless (one short-lived socket
+  // connection per call). Copied — never shared — into the worker
+  // threads that run the calls.
+  CamdClient camd_;
   std::unique_ptr<jsi::Runtime> runtime_;
   // The Fabric runtime (B1b), for fabric-marked bundles. Declared
   // after runtime_ so it is destroyed BEFORE the runtime (the
@@ -2776,6 +2782,127 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
            return makeAsyncPromise(rt, [client, id] {
              return client.status(id);
            });
+         });
+  // Sevyn.camera*: the RN camera module — async camd calls, off the
+  // JS thread via makeAsyncPromise (same pattern as Sevyn.video*).
+  // Each returns a Promise<string> resolving to the daemon's JSON
+  // reply line (or a synthesized {ok:false,...} line on validation/
+  // transport failure); the JS adapter parses the line and rejects
+  // with an error carrying the stable code. Every verb is gated on
+  // the `camera` permission: an app without it gets a
+  // permission-denied reply and camd never sees the call. The
+  // picture is not part of this surface: preview frames paint
+  // through the "camera:live" image source, encoded MJPEG records
+  // land in the /sevyn-camera-enc ring (camera-frame.h). Leases
+  // live in camd — a status poll renews them, so an app that stops
+  // polling stops the camera.
+  auto cameraDenied = [](jsi::Runtime& rt) {
+    return makeAsyncPromise(rt, [] {
+      return CamdClient::errorJson(
+          "permission-denied",
+          "This app does not have the camera permission.");
+    });
+  };
+  // A camera numeric arg: a finite integral number, else fallback.
+  auto cameraInt = [](const jsi::Value* args, size_t count, size_t i,
+                      int fallback) {
+    if (count <= i || !args[i].isNumber())
+      return fallback;
+    double d = args[i].asNumber();
+    if (!std::isfinite(d) || std::floor(d) != d)
+      return fallback;
+    return (int)d;
+  };
+  hostFn("cameraStatus", 0,
+         [this, cameraDenied](jsi::Runtime& rt, const jsi::Value&,
+                              const jsi::Value*, size_t) {
+           if (!hasPermission("camera"))
+             return cameraDenied(rt);
+           CamdClient client = camd_;
+           return makeAsyncPromise(rt, [client] { return client.status(); });
+         });
+  hostFn("cameraList", 0,
+         [this, cameraDenied](jsi::Runtime& rt, const jsi::Value&,
+                              const jsi::Value*, size_t) {
+           if (!hasPermission("camera"))
+             return cameraDenied(rt);
+           CamdClient client = camd_;
+           return makeAsyncPromise(rt, [client] { return client.list(); });
+         });
+  hostFn("cameraStreamStart", 2,
+         [this, cameraDenied, cameraInt](jsi::Runtime& rt,
+                                         const jsi::Value&,
+                                         const jsi::Value* args,
+                                         size_t count) {
+           if (!hasPermission("camera"))
+             return cameraDenied(rt);
+           int w = cameraInt(args, count, 0, 0);
+           int h = cameraInt(args, count, 1, 0);
+           CamdClient client = camd_;
+           return makeAsyncPromise(
+               rt, [client, w, h] { return client.streamStart(w, h); });
+         });
+  hostFn("cameraStreamStop", 0,
+         [this, cameraDenied](jsi::Runtime& rt, const jsi::Value&,
+                              const jsi::Value*, size_t) {
+           if (!hasPermission("camera"))
+             return cameraDenied(rt);
+           CamdClient client = camd_;
+           return makeAsyncPromise(
+               rt, [client] { return client.streamStop(); });
+         });
+  hostFn("cameraStreamStatus", 0,
+         [this, cameraDenied](jsi::Runtime& rt, const jsi::Value&,
+                              const jsi::Value*, size_t) {
+           if (!hasPermission("camera"))
+             return cameraDenied(rt);
+           CamdClient client = camd_;
+           return makeAsyncPromise(
+               rt, [client] { return client.streamStatus(); });
+         });
+  hostFn("cameraCapture", 1,
+         [this, cameraDenied](jsi::Runtime& rt, const jsi::Value&,
+                              const jsi::Value* args, size_t count) {
+           if (!hasPermission("camera"))
+             return cameraDenied(rt);
+           std::string path =
+               count >= 1 && args[0].isString() ? jsString(rt, args[0]) : "";
+           CamdClient client = camd_;
+           return makeAsyncPromise(
+               rt, [client, path] { return client.capture(path); });
+         });
+  hostFn("cameraEncStart", 4,
+         [this, cameraDenied, cameraInt](jsi::Runtime& rt,
+                                         const jsi::Value&,
+                                         const jsi::Value* args,
+                                         size_t count) {
+           if (!hasPermission("camera"))
+             return cameraDenied(rt);
+           int w = cameraInt(args, count, 0, 0);
+           int h = cameraInt(args, count, 1, 0);
+           int fps = cameraInt(args, count, 2, 30);
+           int quality = cameraInt(args, count, 3, 80);
+           CamdClient client = camd_;
+           return makeAsyncPromise(rt, [client, w, h, fps, quality] {
+             return client.encStart(w, h, fps, quality);
+           });
+         });
+  hostFn("cameraEncStop", 0,
+         [this, cameraDenied](jsi::Runtime& rt, const jsi::Value&,
+                              const jsi::Value*, size_t) {
+           if (!hasPermission("camera"))
+             return cameraDenied(rt);
+           CamdClient client = camd_;
+           return makeAsyncPromise(rt, [client] { return client.encStop(); });
+         });
+  hostFn("cameraEncStatus", 0,
+         [this, cameraDenied](jsi::Runtime& rt, const jsi::Value&,
+                              const jsi::Value*, size_t) {
+           if (!hasPermission("camera"))
+             return cameraDenied(rt);
+           CamdClient client = camd_;
+           return makeAsyncPromise(
+               rt, [client] { return client.encStatus(); });
          });
   hostFn("listApps", 0,
          [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*,

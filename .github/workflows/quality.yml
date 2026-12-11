@@ -240,6 +240,13 @@ jobs:
           g++ -O2 -std=c++17 -Wall -Wextra -o /tmp/test-videod-client
           v2/rn/host/videod-client.cc v2/rn/host/test-videod-client.cc
           -lpthread && /tmp/test-videod-client
+      - name: Run the JS camera adapter tests (mock host)
+        run: node v2/rn/renderer/test/camera-test.js
+      - name: Compile + run the camd client test (fake daemon)
+        run: >-
+          g++ -O2 -std=c++17 -Wall -Wextra -o /tmp/test-camd-client
+          v2/rn/host/camd-client.cc v2/rn/host/test-camd-client.cc
+          -lpthread && /tmp/test-camd-client
       - name: Compile + run the WebSocket client test (loopback server)
         run: >-
           g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host
