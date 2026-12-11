@@ -55,6 +55,7 @@ jobs:
             libjpeg-turbo8-dev \
             libssl-dev \
             libcurl4-openssl-dev \
+            ccache \
             libuv1-dev \
             libwebp-dev \
             libsqlite3-dev \
