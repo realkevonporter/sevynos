@@ -384,6 +384,11 @@ int main() {
           "open empty uri rejected with bad-argument");
     check(before >= 0 && fakeCalls(fakePath) == before,
           "open empty uri: no I/O reached the daemon");
+    s = client.open("/data/clip.mp4\nSHUTDOWN");
+    check(hasOkFalse(s) && strField(s, "code") == "bad-argument",
+          "open uri with newline rejected with bad-argument");
+    check(before >= 0 && fakeCalls(fakePath) == before,
+          "open uri with newline: no I/O reached the daemon");
   }
 
   // --- play / pause / seek / status flow with daemon state ---

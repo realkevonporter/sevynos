@@ -27,12 +27,13 @@ baked into the image.
     private key is kept in the build temp dir and never shipped.
   - store: signed with the same image keypair (a stock app, not a
     protected system app — the loader trusts it as stock).
-  - terminal, settings, files, browser, music, store, photos:
-    permission cli.exec (they run the `sevyn` CLI through the
-    host's Sevyn.exec bridge) and each ships its OWN bundle (M4:
-    terminal.hbc, settings.hbc, files.hbc; M5: browser.hbc;
+  - terminal, settings, files, browser, music, store, photos,
+    video: permission cli.exec (they run the `sevyn` CLI through
+    the host's Sevyn.exec bridge) and each ships its OWN bundle
+    (M4: terminal.hbc, settings.hbc, files.hbc; M5: browser.hbc;
     music.hbc for the Music app on native audiod; store.hbc for
-    the P7 App Store; photos.hbc for the Photos redesign).
+    the P7 App Store; photos.hbc for the Photos redesign;
+    video.hbc for the M5 native Video player on videod).
   - every other stock app: unsigned, no permissions, the template hbc.
   - with --browser-native, the browser bundle is a native app: its
     manifest carries native:true + binary:/usr/local/bin/sevyn-browser
@@ -112,6 +113,10 @@ OVERRIDES = {
     # holds cli.exec. The store catalog's permissions update rides
     # with the next P8 deploy, not this repo change.
     "photos": {"permissions": ["cli.exec"]},
+    # Video is a real app with its own hbc (M5 media program:
+    # native videod via the SevynVideo adapter): cli.exec for
+    # the library scan + resume-position store only.
+    "video": {"permissions": ["cli.exec"]},
     # Notes is a template app (no own hbc) — multi-instance like
     # Files/Terminal/Browser, so it gets the flag here.
     "notes": {"permissions": ["cli.exec"], "singleInstance": False},
@@ -239,6 +244,8 @@ def main():
                     help="store app.hbc (defaults to the template)")
     ap.add_argument("--photos-hbc", default=None,
                     help="photos app.hbc (defaults to the template)")
+    ap.add_argument("--video-hbc", default=None,
+                    help="video app.hbc (defaults to the template)")
     ap.add_argument("--solitaire-hbc", default=None,
                     help="solitaire app.hbc (defaults to the template)")
     ap.add_argument("--maps-hbc", default=None,
@@ -297,6 +304,8 @@ def main():
                   if args.store_hbc else hbc),
         "photos": (Path(args.photos_hbc).read_bytes()
                    if args.photos_hbc else hbc),
+        "video": (Path(args.video_hbc).read_bytes()
+                  if args.video_hbc else hbc),
         "solitaire": (Path(args.solitaire_hbc).read_bytes()
                       if args.solitaire_hbc else hbc),
         "maps": (Path(args.maps_hbc).read_bytes()

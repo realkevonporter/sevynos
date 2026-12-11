@@ -2,7 +2,7 @@
 // End-to-end Node test for the built app bundles (dist/app.js,
 // dist/terminal.js, dist/settings.js, dist/files.js, dist/browser.js,
 // dist/comms.js, dist/camera.js, dist/music.js, dist/mini-player.js,
-// dist/store.js, dist/photos.js)
+// dist/store.js, dist/photos.js, dist/video.js)
 // (dist/crash.js). Loads the app bundle with the mock Sevyn host as
 // several apps — files (status.read granted, the fallback screen)
 // and notes/calculator/calendar (the M9 real screens; the store id
@@ -128,6 +128,10 @@ const storeBundle = fs.readFileSync(
 );
 const photosBundle = fs.readFileSync(
   path.join(__dirname, "..", "dist", "photos.js"),
+  "utf8",
+);
+const videoBundle = fs.readFileSync(
+  path.join(__dirname, "..", "dist", "video.js"),
   "utf8",
 );
 const solitaireBundle = fs.readFileSync(
@@ -7051,6 +7055,196 @@ async function waitForMusicScan() {
       Sevyn._reset();
     },
   );
+
+  // --- video (M5 media program) --------------------------------------
+  // The Video bundle loads with cli.exec and talks to the mock's
+  // fake in-memory videod (Sevyn._video) through the SevynVideo
+  // adapter — the library scan and the resume store answer through
+  // a canned `sevyn files` handler. The 500 ms status poll runs
+  // while a video is open, so each check unmounts at the end.
+  function videoFilesHandler(opts) {
+    const state = (opts && opts.state) || null;
+    const writes = (opts && opts.writes) || [];
+    const files = {
+      'sevyn files list "/data/videos"': ["birthday-clip.mp4", "recital.webm"],
+      'sevyn files list "/data/photos"': ["clip.mp4", "holiday.png"],
+      'sevyn files list "/data"': ["top.mov", "notes.txt"],
+    };
+    return (cmd) => {
+      if (cmd === "sevyn settings get mode") return "0\nmode=dark\n";
+      if (cmd === "sevyn settings get accent") return "0\naccent=violet\n";
+      if (files[cmd]) return "0\n" + files[cmd].map((f) => "f " + f + "\n").join("");
+      if (cmd === 'sevyn files cat "/data/videos/.video-state.json"')
+        return state === null ? "1\n" : "0\n" + state;
+      if (cmd === 'sevyn files mkdir "/data/videos"') return "0\n";
+      if (cmd.startsWith('sevyn files write "/data/videos/.video-state.json" ')) {
+        writes.push(cmd);
+        return "0\n";
+      }
+      return "0\n";
+    };
+  }
+
+  function loadVideoAs(handler, openFile) {
+    renderer.unmount();
+    Sevyn._reset();
+    Sevyn.appId = "video";
+    Sevyn.appName = "Video";
+    Sevyn.appColor = "#6366f1";
+    Sevyn.appGlyph = "▶";
+    Sevyn.hasPermission = (name) => name === "cli.exec";
+    Sevyn._execHandler = handler;
+    Sevyn.openFile = openFile || "";
+    vm.runInThisContext(videoBundle, { filename: "video.js" });
+    return Sevyn._presents[Sevyn._presents.length - 1];
+  }
+
+  // Tap a Video control/row by its label: smallest hit rect at the
+  // label centre (the ScrollView behind the rows owns onPress too).
+  function tapVideoText(label) {
+    const present = Sevyn._presents[Sevyn._presents.length - 1];
+    const text = present.ops.find((o) => o.type === "text" && o.text === label);
+    assert.ok(text, `video text ${JSON.stringify(label)} found`);
+    const rect = smallestRectAt(text.x + text.w / 2, text.y + text.h / 2);
+    Sevyn._handlers.pointer({
+      type: "button",
+      x: text.x + text.w / 2,
+      y: text.y + text.h / 2,
+      button: 1,
+      pressed: true,
+      nodeId: rect.nodeId,
+    });
+  }
+
+  const videoTexts = () => textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+
+  await checkAsync("video: library lists the scanned videos", async () => {
+    loadVideoAs(videoFilesHandler());
+    await flush();
+    const texts = videoTexts();
+    assert.ok(texts.includes("Video"), "title shown");
+    assert.ok(texts.includes("4 videos"), "count shown, texts=" + JSON.stringify(texts));
+    assert.ok(texts.includes("birthday clip"), "mp4 listed by title");
+    assert.ok(texts.includes("recital"), "webm listed");
+    assert.ok(texts.includes("clip"), "photos-dir video listed");
+    assert.ok(texts.includes("top"), "top-level /data video listed");
+    assert.ok(
+      texts.includes("MP4") && texts.includes("WEBM") && texts.includes("MOV"),
+      "container tiles shown",
+    );
+    assert.ok(!texts.some((t) => t.includes("notes.txt")), "non-video filtered out");
+    renderer.unmount();
+    Sevyn._reset();
+  });
+
+  await checkAsync(
+    "video: tap plays through the adapter, transport drives it",
+    async () => {
+      loadVideoAs(videoFilesHandler());
+      await flush();
+      tapVideoText("birthday clip");
+      await flush();
+      await flush();
+      await flush();
+      let texts = videoTexts();
+      assert.ok(
+        Sevyn._video.calls.includes("OPEN /data/videos/birthday-clip.mp4"),
+        "open reached videod, calls=" + JSON.stringify(Sevyn._video.calls),
+      );
+      assert.ok(Sevyn._video.calls.includes("PLAY 1"), "autoplay after open");
+      const present = Sevyn._presents[Sevyn._presents.length - 1];
+      assert.ok(
+        present.ops.some(
+          (o) => o.type === "liveVideoImage" && o.asset === "/sevyn-video-1",
+        ),
+        "live-video picture op paints",
+      );
+      assert.ok(texts.includes("Playing"), "playing state shown");
+      assert.ok(texts.includes("0:00"), "position shown");
+      assert.ok(texts.includes("-2:00"), "remaining shown");
+      assert.ok(
+        texts.some((t) => t.includes("640×360")),
+        "daemon geometry shown, texts=" + JSON.stringify(texts),
+      );
+      // +10s seek, then Space pauses (keyboard transport).
+      tapVideoText("+10s");
+      await flush();
+      await flush();
+      assert.ok(Sevyn._video.calls.includes("SEEK 1 10"), "seek reached videod");
+      assert.ok(videoTexts().includes("0:10"), "position after seek shown");
+      Sevyn._handlers.key({ key: 57, pressed: true });
+      await flush();
+      await flush();
+      assert.ok(Sevyn._video.calls.includes("PAUSE 1"), "space pauses");
+      assert.ok(videoTexts().includes("Paused"), "paused state shown");
+      // Back to the library stops the video and frees the slot.
+      tapVideoText("‹ Library");
+      await flush();
+      await flush();
+      assert.ok(Sevyn._video.calls.includes("STOP 1"), "back stops the video");
+      texts = videoTexts();
+      assert.ok(texts.includes("4 videos"), "library again");
+      renderer.unmount();
+      Sevyn._reset();
+    },
+  );
+
+  await checkAsync("video: launch file plays and resumes where it left off", async () => {
+    const state = JSON.stringify({
+      positions: { "/data/videos/birthday-clip.mp4": 42 },
+    });
+    loadVideoAs(videoFilesHandler({ state }), "/data/videos/birthday-clip.mp4");
+    await flush();
+    await flush();
+    await flush();
+    await flush();
+    assert.ok(
+      Sevyn._video.calls.includes("OPEN /data/videos/birthday-clip.mp4"),
+      "launch file opened, calls=" + JSON.stringify(Sevyn._video.calls),
+    );
+    assert.ok(Sevyn._video.calls.includes("SEEK 1 42"), "resumed at saved position");
+    assert.ok(Sevyn._video.calls.includes("PLAY 1"), "playing after resume");
+    assert.ok(
+      videoTexts().some((t) => t.includes("Resumed at 0:42")),
+      "resume note shown, texts=" + JSON.stringify(videoTexts()),
+    );
+    renderer.unmount();
+    Sevyn._reset();
+  });
+
+  await checkAsync("video: HEVC file shows the honest codec error", async () => {
+    loadVideoAs(videoFilesHandler(), "/data/videos/hevc-movie.mp4");
+    await flush();
+    await flush();
+    await flush();
+    const texts = videoTexts();
+    assert.ok(
+      texts.some((t) => t.includes("codec SevynOS can't play yet")),
+      "plain-words codec error, texts=" + JSON.stringify(texts),
+    );
+    assert.ok(texts.includes("Try again"), "retry offered");
+    assert.ok(!texts.includes("Playing"), "nothing faked as playing");
+    renderer.unmount();
+    Sevyn._reset();
+  });
+
+  await checkAsync("video: empty library shows the honest empty state", async () => {
+    const emptyHandler = (cmd) => {
+      if (cmd === "sevyn settings get mode") return "0\nmode=dark\n";
+      if (cmd === "sevyn settings get accent") return "0\naccent=violet\n";
+      return "0\n";
+    };
+    loadVideoAs(emptyHandler);
+    await flush();
+    const texts = videoTexts();
+    assert.ok(texts.includes("No videos yet"), "empty state shown");
+    assert.ok(
+      texts.some((t) => t.includes("/data/videos")),
+      "where videos live is explained",
+    );
+    renderer.unmount();
+    Sevyn._reset();
+  });
 
   console.log(`\n${passed} app e2e checks passed`);
 })();

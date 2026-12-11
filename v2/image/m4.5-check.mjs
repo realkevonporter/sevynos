@@ -1425,10 +1425,10 @@ async function main() {
     const beforeTurn1 = logLines(b.logPath).length;
     const { exec, hit } = await termCmd(
       "ai chat chat-1 list all installed apps",
-      /AID CHAT TEXT You have 15 apps installed/,
+      /AID CHAT TEXT You have 16 apps installed/,
     );
     check("chat turn 1: `ai chat chat-1 ...` runs (EXEC 0)", !!exec, exec || "");
-    check("chat turn 1: prose TEXT returned (15 apps)", !!hit, hit || "");
+    check("chat turn 1: prose TEXT returned (16 apps)", !!hit, hit || "");
     const mock1 = await waitForLog(
       b.logPath,
       /MUSE-MOCK POST \/v1\/chat\/completions .*messages=3 roles=system,system,user/,

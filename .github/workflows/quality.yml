@@ -130,6 +130,9 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
       - name: Install painter test dependencies
         run: >-
           sudo apt-get update && sudo apt-get install --yes
@@ -202,6 +205,8 @@ jobs:
           v2/shell/icons/camera.png
           v2/image/sample-media/photos/01-mountain-golden-hour.webp
           v2/image/sample-media/photos/anim-two-frame.webp
+      - name: Run the JS video adapter tests (mock host)
+        run: node v2/rn/renderer/test/video-test.js
       - name: Compile + run the videod client test (fake daemon)
         run: >-
           g++ -O2 -std=c++17 -Wall -Wextra -o /tmp/test-videod-client

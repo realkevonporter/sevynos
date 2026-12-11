@@ -90,6 +90,15 @@ VideodClient::VideodClient(std::string socketPath, int timeoutMs)
 std::string VideodClient::open(const std::string& uri) const {
   if (uri.empty())
     return errorJson("bad-argument", "Video open requires a URI.");
+  // One line per request: a control character (newline above all)
+  // in the URI would ride the socket as a second daemon command,
+  // not a path. Reject before any I/O — the JS adapter checks too,
+  // but the client is the last line before the wire.
+  for (unsigned char c : uri) {
+    if (c < 0x20 || c == 0x7f)
+      return errorJson("bad-argument",
+                       "Video URI must not contain control characters.");
+  }
   return roundtrip("OPEN " + uri);
 }
 

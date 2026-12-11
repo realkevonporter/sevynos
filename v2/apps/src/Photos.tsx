@@ -1915,13 +1915,19 @@ export function Photos(): React.ReactElement {
               }}
             >
               {isVideo
-                ? "Video playback isn't in Photos yet."
+                ? "Videos play in the Video app."
                 : "This format has no decoder yet (GIF) — it opens in the Browser for now."}
             </Text>
             <Pressable
               onPress={() => {
-                if (!Sevyn.launchApp("browser", photo.path)) {
-                  setViewerNote("Could not open the Browser.");
+                // M5: video files hand off to the native Video
+                // player; the Browser keeps the formats Photos
+                // cannot decode (GIF).
+                const app = isVideo ? "video" : "browser";
+                if (!Sevyn.launchApp(app, photo.path)) {
+                  setViewerNote(
+                    isVideo ? "Could not open Video." : "Could not open the Browser.",
+                  );
                 }
               }}
               style={{
@@ -1941,7 +1947,7 @@ export function Photos(): React.ReactElement {
                   color: resolveAccent(accent, mode).onFill,
                 }}
               >
-                Open in Browser
+                {isVideo ? "Open in Video" : "Open in Browser"}
               </Text>
             </Pressable>
           </View>

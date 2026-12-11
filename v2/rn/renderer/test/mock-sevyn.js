@@ -776,6 +776,10 @@ const Sevyn = {
   },
   appId: "shell",
   appName: "SevynOS",
+  // The file this app was launched to open (--open <path>); ""
+  // when launched without a file. Tests set it before loading a
+  // bundle to drive the open-file flow.
+  openFile: "",
   appColor: "#111827",
   appGlyph: "S",
   hasPermission() {
@@ -1020,6 +1024,124 @@ const Sevyn = {
       }),
     );
   },
+  // RN video module (Sevyn.video*): a fake in-memory videod
+  // behind the host's contract — each function resolves to ONE
+  // JSON line (the daemon's reply, or a synthesized {ok:false}
+  // line), never rejects. Daemon-faithful reply shapes: the short
+  // OPEN reply, full status fields on PLAY/PAUSE/SEEK/STATUS,
+  // {id} on STOP, {ok:false, code, message} errors (videod spells
+  // the human field "message"). One video slot, scripted 120 s
+  // 640x360 h264; a path containing "hevc" is unsupported-codec,
+  // a path containing "missing" is open-failed. Position only
+  // moves on SEEK (deterministic — the real daemon's clock is
+  // proven by v2/video/test-videod.mjs). _video.calls records
+  // every command the adapter sent.
+  _video: {
+    id: null,
+    state: "opened",
+    currentTime: 0,
+    duration: 120,
+    calls: [],
+  },
+  _videoReset() {
+    Sevyn._video.id = null;
+    Sevyn._video.state = "opened";
+    Sevyn._video.currentTime = 0;
+    Sevyn._video.duration = 120;
+    Sevyn._video.calls.length = 0;
+  },
+  _videoStatusLine() {
+    const v = Sevyn._video;
+    return JSON.stringify({
+      ok: true,
+      id: v.id,
+      state: v.state,
+      currentTime: v.currentTime,
+      duration: v.duration,
+      width: 640,
+      height: 360,
+      fps: v.state === "playing" ? 30 : 0,
+      frames: Math.round(v.currentTime * 30),
+      audioFrames: Math.round(v.currentTime * 100),
+      hasAudio: true,
+      codec: "h264",
+      shm: "/sevyn-video-" + v.id,
+    });
+  },
+  _videoError(code, message) {
+    return JSON.stringify({ ok: false, code, message });
+  },
+  videoOpen(uri) {
+    const v = Sevyn._video;
+    v.calls.push("OPEN " + uri);
+    if (uri.includes("missing"))
+      return Promise.resolve(Sevyn._videoError("open-failed", "cannot open"));
+    if (uri.includes("hevc"))
+      return Promise.resolve(
+        Sevyn._videoError(
+          "unsupported-codec",
+          "video codec is not supported in v1 (h264/vp8/vp9 only)",
+        ),
+      );
+    v.id = 1;
+    v.state = "opened";
+    v.currentTime = 0;
+    return Promise.resolve(
+      JSON.stringify({
+        ok: true,
+        id: 1,
+        shm: "/sevyn-video-1",
+        width: 640,
+        height: 360,
+        duration: v.duration,
+        hasAudio: true,
+        codec: "h264",
+      }),
+    );
+  },
+  videoPlay(id) {
+    const v = Sevyn._video;
+    v.calls.push("PLAY " + id);
+    if (v.id !== id)
+      return Promise.resolve(Sevyn._videoError("no-such-video", "no such video"));
+    if (v.state === "ended") v.currentTime = 0;
+    v.state = "playing";
+    return Promise.resolve(Sevyn._videoStatusLine());
+  },
+  videoPause(id) {
+    const v = Sevyn._video;
+    v.calls.push("PAUSE " + id);
+    if (v.id !== id)
+      return Promise.resolve(Sevyn._videoError("no-such-video", "no such video"));
+    v.state = "paused";
+    return Promise.resolve(Sevyn._videoStatusLine());
+  },
+  videoSeek(id, seconds) {
+    const v = Sevyn._video;
+    v.calls.push("SEEK " + id + " " + seconds);
+    if (v.id !== id)
+      return Promise.resolve(Sevyn._videoError("no-such-video", "no such video"));
+    if (seconds > v.duration)
+      return Promise.resolve(Sevyn._videoError("bad-argument", "seek past end"));
+    v.currentTime = seconds;
+    if (v.state === "ended") v.state = "paused";
+    return Promise.resolve(Sevyn._videoStatusLine());
+  },
+  videoStop(id) {
+    const v = Sevyn._video;
+    v.calls.push("STOP " + id);
+    if (v.id !== id)
+      return Promise.resolve(Sevyn._videoError("no-such-video", "no such video"));
+    v.id = null;
+    return Promise.resolve(JSON.stringify({ ok: true, id }));
+  },
+  videoStatus(id) {
+    const v = Sevyn._video;
+    v.calls.push("STATUS " + id);
+    if (v.id !== id)
+      return Promise.resolve(Sevyn._videoError("no-such-video", "no such video"));
+    return Promise.resolve(Sevyn._videoStatusLine());
+  },
   launchApp(appId) {
     logs.push("LAUNCH " + appId);
     return true;
@@ -1056,6 +1178,8 @@ const Sevyn = {
     Sevyn._unlockCalls = 0;
     Sevyn._clipboard = "";
     Sevyn._audioReset();
+    Sevyn._videoReset();
+    Sevyn.openFile = "";
     nodes.clear();
     // NOTE: nextId is deliberately NOT reset. Yoga node IDs must be
     // unique for the life of the process (real Yoga never reuses

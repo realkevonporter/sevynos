@@ -756,6 +756,7 @@ fi
 (cd "$APPS_DIR" && node build-app.mjs --entry comms --hermesc "$PREFIX/bin/hermesc" --out "$BUILD_TMP/app-dist")
 (cd "$APPS_DIR" && node build-app.mjs --entry store --hermesc "$PREFIX/bin/hermesc" --out "$BUILD_TMP/app-dist")
 (cd "$APPS_DIR" && node build-app.mjs --entry photos --hermesc "$PREFIX/bin/hermesc" --out "$BUILD_TMP/app-dist")
+(cd "$APPS_DIR" && node build-app.mjs --entry video --hermesc "$PREFIX/bin/hermesc" --out "$BUILD_TMP/app-dist")
 [ -f "$BUILD_TMP/app-dist/app.hbc" ] || { echo "error: app.hbc not built" >&2; exit 1; }
 [ -f "$BUILD_TMP/app-dist/crash.hbc" ] || { echo "error: crash.hbc not built" >&2; exit 1; }
 [ -f "$BUILD_TMP/app-dist/terminal.hbc" ] || { echo "error: terminal.hbc not built" >&2; exit 1; }
@@ -769,6 +770,7 @@ fi
 [ -f "$BUILD_TMP/app-dist/comms.hbc" ] || { echo "error: comms.hbc not built" >&2; exit 1; }
 [ -f "$BUILD_TMP/app-dist/store.hbc" ] || { echo "error: store.hbc not built" >&2; exit 1; }
 [ -f "$BUILD_TMP/app-dist/photos.hbc" ] || { echo "error: photos.hbc not built" >&2; exit 1; }
+[ -f "$BUILD_TMP/app-dist/video.hbc" ] || { echo "error: video.hbc not built" >&2; exit 1; }
 python3 "$APPS_DIR/make-bundles.py" \
   --hbc "$BUILD_TMP/app-dist/app.hbc" \
   --crash-hbc "$BUILD_TMP/app-dist/crash.hbc" \
@@ -784,6 +786,7 @@ python3 "$APPS_DIR/make-bundles.py" \
   --comms-hbc "$BUILD_TMP/app-dist/comms.hbc" \
   --store-hbc "$BUILD_TMP/app-dist/store.hbc" \
   --photos-hbc "$BUILD_TMP/app-dist/photos.hbc" \
+  --video-hbc "$BUILD_TMP/app-dist/video.hbc" \
   --out "$BUILD_TMP/pristine" \
   --trusted-keys-dir "$BUILD_TMP/trusted-keys" \
   --test-bundles-dir "$BUILD_TMP/test-bundles"
@@ -1202,7 +1205,7 @@ cp "$BUILD_TMP/shell-dist/dialog.hbc" "$STAGE/usr/share/sevyn/shell/dialog.hbc"
 # they are staged with the shell. All 15 dock icons must exist or
 # the build fails — a missing icon would silently fall back to the
 # monogram in the dock and hide a broken asset.
-for f in files terminal browser settings music photos calendar notes calculator camera messages store calls installer; do
+for f in files terminal browser settings music photos calendar notes calculator camera video messages store calls installer; do
   if [ ! -f "$ROOT/shell/icons/$f.png" ]; then
     echo "error: missing app icon $ROOT/shell/icons/$f.png (run v2/shell/icons/build_icons.py)" >&2
     exit 1

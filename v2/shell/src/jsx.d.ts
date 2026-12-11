@@ -166,6 +166,19 @@ declare global {
     audioMixerVolume(volume: number): Promise<string>;
     audioStatus(): Promise<string>;
     audioScan(directory?: string): Promise<string>;
+    // RN video module (M5 media program): async videod calls. Each
+    // returns a Promise of ONE JSON line — the daemon's reply, or a
+    // synthesized {ok:false, code, error} line. The JS adapter
+    // (v2/rn/renderer/sevyn-video.js) parses the line and rejects
+    // with a VideodError carrying the stable code. Never rejects;
+    // a dead daemon is an {ok:false} line, never a hang. The
+    // picture paints through <Image source="video:live:<id>">.
+    videoOpen(uri: string): Promise<string>;
+    videoPlay(id: number): Promise<string>;
+    videoPause(id: number): Promise<string>;
+    videoSeek(id: number, seconds: number): Promise<string>;
+    videoStop(id: number): Promise<string>;
+    videoStatus(id: number): Promise<string>;
     listApps(): SevynAppInfo[];
     // Launch an app; with a file path, the app opens that file
     // (a fresh host starts with --open <path>; a running

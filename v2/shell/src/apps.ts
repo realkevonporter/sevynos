@@ -2,9 +2,9 @@
 //
 // The dock renders from appd (Sevyn.listApps(), via the renderer's
 // app store): the installed stock apps, each a .sevyn bundle in
-// pristine. These 14 are the FALLBACK when appd's list is empty
+// pristine. These 15 are the FALLBACK when appd's list is empty
 // (appd down at first mount) — they match the pristine manifests, so
-// the dock looks identical either way. (14, not 13: the P6 mini
+// the dock looks identical either way. (15, not 14: the P6 mini
 // player is a registry entry too, but Shell filters it out of the
 // dock — see MINI_PLAYER_APP_ID below.) Real app icons are staged
 // (P2 facelift foundation): each dock id below has a direction-C
@@ -84,6 +84,10 @@ export const APPS: ShellApp[] = [
     singleInstance: true,
   },
   { id: "camera", name: "Camera", color: "#14b8a6", glyph: "O", singleInstance: true },
+  // M5 (media program): the native Video player over videod.
+  // Indigo — distinct from Calls violet and Calculator purple;
+  // glyph is the play triangle's letter stand-in.
+  { id: "video", name: "Video", color: "#6366f1", glyph: "▶", singleInstance: true },
   // M10 working title — Kevon picks the final name later.
   // Voice + video are one app (Kevon, 2026-12-04).
   {
