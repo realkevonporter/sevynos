@@ -76,6 +76,7 @@
 #include "sevyn-event-beat.h"
 #include "sevyn-frame-clock.h"
 #include "sevyn-image-manager.h"
+#include "sevyn-map-view.h"
 #include "sevyn-scheduler-delegate.h"
 #include "sevyn-text-input.h"
 #include "sevyn-text-layout-manager.h"
@@ -120,6 +121,9 @@ facebook::react::ComponentDescriptorRegistry::Shared makeRegistry(
   providerRegistry.add(concreteComponentDescriptorProvider<ModalHostViewComponentDescriptor>());
   providerRegistry.add(concreteComponentDescriptorProvider<SafeAreaViewComponentDescriptor>());
   providerRegistry.add(concreteComponentDescriptorProvider<SevynTextInputComponentDescriptor>());
+  // Sevyn Maps S3: the native MapView descriptor (name
+  // "SevynMapView" — JS uiViewClassName == registry name).
+  providerRegistry.add(concreteComponentDescriptorProvider<SevynMapComponentDescriptor>());
   ComponentDescriptorParameters parameters{
       .eventDispatcher = eventDispatcher,
       .contextContainer = contextContainer,
@@ -255,6 +259,11 @@ struct FabricRuntime::Impl {
   // mount holds a second shared_ptr so it can render from them, and
   // the delegate's command handler routes JS commands back here).
   std::shared_ptr<SevynTextInputSessions> textInputSessions;
+  // Sevyn Maps S3: the map sessions (owned here; the delegate's
+  // mount holds a second shared_ptr so it can sync/render from
+  // them, and the delegate's command handler routes setCamera
+  // back here). Backends live and die on this JS thread (S2).
+  std::shared_ptr<SevynMapSessions> mapSessions;
   std::unique_ptr<SevynSchedulerDelegate> delegate;
   std::unique_ptr<facebook::react::Scheduler> scheduler;
   std::unique_ptr<facebook::react::SurfaceHandler> surfaceHandler;
@@ -493,6 +502,44 @@ int dynamicAsInt(const folly::dynamic& value, int fallback) {
   if (value.isDouble())
     return (int)value.asDouble();
   return fallback;
+}
+
+// A folly::dynamic number as a double (same int64/double split).
+double dynamicAsDouble(const folly::dynamic& value, double fallback) {
+  if (value.isDouble())
+    return value.asDouble();
+  if (value.isInt())
+    return (double)value.asInt();
+  return fallback;
+}
+
+// Sevyn Maps S3: the MapView command. setCamera args are
+// [latitude, longitude, zoom, bearing, pitch] (the S5 JS wrapper's
+// Commands.setCamera). The session moves the native camera,
+// re-renders synchronously, and fires onRegionChange; the mount
+// re-presents so the MapFrame op (and, from S4, the pixels) follow
+// without waiting for a JS commit.
+void handleMapCommand(
+    FabricRuntime::Impl& impl,
+    facebook::react::Tag tag,
+    const std::string& command,
+    const folly::dynamic& args) {
+  if (command != "setCamera" || !args.isArray() || args.size() < 5)
+    return;
+  auto node = findNodeByTag(currentRoot(impl.scheduler->getUIManager().get()), tag);
+  if (node == nullptr || !isMapViewComponentName(node->getComponentName()))
+    return; // not a MapView (or gone) — nothing to command
+  SevynMapCamera camera;
+  camera.latitude = dynamicAsDouble(args[0], camera.latitude);
+  camera.longitude = dynamicAsDouble(args[1], camera.longitude);
+  camera.zoom = dynamicAsDouble(args[2], camera.zoom);
+  camera.bearing = dynamicAsDouble(args[3], camera.bearing);
+  camera.pitch = dynamicAsDouble(args[4], camera.pitch);
+  auto emitter =
+      std::dynamic_pointer_cast<const SevynMapEventEmitter>(node->getEventEmitter());
+  if (impl.mapSessions != nullptr &&
+      impl.mapSessions->setCamera(tag, camera, emitter) && impl.delegate)
+    impl.delegate->represent();
 }
 
 void handleTextInputKey(
@@ -766,6 +813,8 @@ FabricRuntime::FabricRuntime(
   // TextInput commands back to the runtime through the handler set
   // below.
   impl_->textInputSessions = std::make_shared<SevynTextInputSessions>();
+  // 1d. Map sessions (Sevyn Maps S3): same shape as 1c.
+  impl_->mapSessions = std::make_shared<SevynMapSessions>();
 
   // 2. RuntimeExecutor + RuntimeScheduler + its JS binding. The
   // executor is DEFERRED: it posts the event-loop callback to a
@@ -824,7 +873,7 @@ FabricRuntime::FabricRuntime(
   // B1e's frame clock; the Scheduler only uses it when
   // useSharedAnimatedBackend() is true.)
   impl_->delegate = std::make_unique<SevynSchedulerDelegate>(
-      impl_->textLayoutManager, impl_->textInputSessions);
+      impl_->textLayoutManager, impl_->textInputSessions, impl_->mapSessions);
   impl_->scheduler = std::make_unique<Scheduler>(toolbox, nullptr, impl_->delegate.get());
   // W6: JS TextInput commands (focus / blur / setTextAndSelection)
   // arrive at the delegate, which forwards them here. The lambda
@@ -838,11 +887,17 @@ FabricRuntime::FabricRuntime(
           facebook::react::Tag tag, const std::string& command,
           const folly::dynamic& args) {
         try {
-          handleTextInputCommand(*impl, tag, command, args);
+          // Sevyn Maps S3: setCamera is the MapView's command;
+          // everything else is TextInput's. Routed by command name
+          // (the handlers themselves verify the node's component).
+          if (command == "setCamera")
+            handleMapCommand(*impl, tag, command, args);
+          else
+            handleTextInputCommand(*impl, tag, command, args);
         } catch (const std::exception& e) {
-          logLine("SEVYN_TEXTINPUT command failed: %s", e.what());
+          logLine("SEVYN_FABRIC command failed: %s", e.what());
         } catch (...) {
-          logLine("SEVYN_TEXTINPUT command failed: unknown error");
+          logLine("SEVYN_FABRIC command failed: unknown error");
         }
       });
   UIManagerBinding::createAndInstallIfNeeded(runtime, impl_->scheduler->getUIManager());

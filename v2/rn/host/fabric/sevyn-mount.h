@@ -88,6 +88,7 @@
 #include <react/renderer/mounting/ShadowViewMutation.h>
 
 #include "common.h"
+#include "sevyn-map-view.h"
 #include "sevyn-text-input.h"
 #include "sevyn-text-layout-manager.h"
 
@@ -95,9 +96,10 @@ namespace sevyn::fabric {
 
 class SevynMount {
  public:
-  explicit SevynMount(
+  SevynMount(
       std::shared_ptr<SevynTextLayoutManager> textLayoutManager,
-      std::shared_ptr<SevynTextInputSessions> textInputSessions);
+      std::shared_ptr<SevynTextInputSessions> textInputSessions,
+      std::shared_ptr<SevynMapSessions> mapSessions);
   ~SevynMount() = default;
 
   SevynMount(const SevynMount&) = delete;
@@ -108,7 +110,10 @@ class SevynMount {
   // Insert/Remove maintain the parent's child order, Update replaces
   // the stored view (keeping its children). A TextInput Create/Update
   // also syncs its editing session from the new props (controlled
-  // inputs); a Delete drops the session.
+  // inputs); a Delete drops the session. A MapView Create/Update
+  // likewise syncs its map session from the new props + frame
+  // (Sevyn Maps S3); a Delete drops it (backend destroyed, SHM
+  // unlinked, frame id freed).
   void apply(const facebook::react::ShadowViewMutation::List& mutations);
 
   // W5: an animated override for one mounted view — the values the
@@ -291,6 +296,12 @@ class SevynMount {
   // with the Fabric runtime, which mutates them on keys, taps and
   // commands; every access runs on the host's JS thread.
   std::shared_ptr<SevynTextInputSessions> textInputSessions_;
+  // The host map sessions (Sevyn Maps S3): the mount syncs them
+  // from props in apply() and reads the frame id in emitNode to
+  // emit the MapFrame op. Shared with the Fabric runtime, which
+  // routes the setCamera command into them; every access runs on
+  // the host's JS thread (the backend RunLoop thread, per S2).
+  std::shared_ptr<SevynMapSessions> mapSessions_;
 };
 
 } // namespace sevyn::fabric

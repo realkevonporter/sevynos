@@ -1,0 +1,8 @@
+{
+  "color": "#0A84FF",
+  "glyph": "M",
+  "id": "rn-fabric-mapview",
+  "name": "Fabric MapView",
+  "renderer": "fabric",
+  "version": "1.0.0"
+}

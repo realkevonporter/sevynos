@@ -507,6 +507,16 @@ jobs:
       # TextInput.
       - name: Headless Fabric TextInput probe (W6 gate)
         run: sh v2/rn/host/test-fabric-textinput.sh /tmp/sevyn-rn-host v2/rn/host/deps
+      # Sevyn Maps S3 gate: the Fabric MapView probe — a fabric
+      # bundle mounting the custom SevynMapView component proves a
+      # custom JS component mounts under this host, the session
+      # starts the S2 MapLibre backend and publishes a real
+      # Kingston frame into /sevyn-map-1, the mount emits the
+      # MapFrame op, onMapLoaded fires, setCamera re-renders, and
+      # onRegionChange fires. Needs network for Liberty tiles,
+      # like the S2 backend test above.
+      - name: Headless Fabric MapView probe (Maps S3 gate)
+        run: sh v2/rn/host/test-fabric-mapview.sh /tmp/sevyn-rn-host v2/rn/host/deps
       # WebSocket gate: the Fabric websocket probe — a fabric
       # bundle that opens `new WebSocket` to a loopback echo
       # server proves the host global works from JS (open +
