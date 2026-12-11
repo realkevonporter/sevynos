@@ -61,6 +61,10 @@ export interface LauncherProps {
   apps: ShellApp[];
   onLaunch(appId: string): void;
   onLaunchFile(path: string): void;
+  // Settings deep-link (gap unit 20): the pane id from the search
+  // index — Shell sets the `settings.section` status key, then
+  // launches Settings, which selects that pane.
+  onLaunchSetting(pane: string): void;
   onAction(actionId: string): void;
   onClose(): void;
   initialMode: "spotlight" | "grid";
@@ -198,8 +202,12 @@ export function Launcher(props: LauncherProps): React.ReactElement {
   function activate(r: SearchResult): void {
     if (r.kind === "app") props.onLaunch(r.id);
     else if (r.kind === "file") props.onLaunchFile(r.id);
-    else if (r.kind === "setting") props.onLaunch("settings");
-    else props.onAction(r.id);
+    else if (r.kind === "setting") {
+      // A result without a pane (never from the current index)
+      // still opens Settings — on its default pane.
+      if (r.pane) props.onLaunchSetting(r.pane);
+      else props.onLaunch("settings");
+    } else props.onAction(r.id);
     props.onClose();
   }
 

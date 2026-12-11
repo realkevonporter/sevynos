@@ -1110,8 +1110,9 @@ export function Shell(): React.ReactElement {
           so it paints over the desktop, like ControlCenter.
           Result activation reuses the existing paths:
           apps through onLaunch, files through Files (openFile),
-          settings through onLaunch("settings"), actions through
-          the system-menu dispatch above. */}
+          settings through onLaunchSetting (the section key, then
+          onLaunch("settings")), actions through the system-menu
+          dispatch above. */}
           {launcher ? (
             <Launcher
               mode={mode}
@@ -1120,6 +1121,10 @@ export function Shell(): React.ReactElement {
               onLaunch={onLaunch}
               onLaunchFile={(path) => {
                 Sevyn.launchApp("files", path);
+              }}
+              onLaunchSetting={(pane) => {
+                Sevyn.setStatus(NOTIFICATION_KEYS.settingsSection, pane);
+                onLaunch("settings");
               }}
               onAction={dispatchSystemAction}
               onClose={closeLauncher}

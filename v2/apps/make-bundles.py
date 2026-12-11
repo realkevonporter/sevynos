@@ -92,7 +92,11 @@ OVERRIDES = {
         "permissions": ["cli.exec"],
         "singleInstance": False,
     },
-    "settings": {"permissions": ["cli.exec"]},
+    # Gap unit 20: the Launcher deep-links to a Settings pane
+    # through the `settings.section` status key, so Settings reads
+    # status — without status.read the host gates getStatus() /
+    # onStatus and the key never arrives (Files already holds it).
+    "settings": {"permissions": ["cli.exec", "status.read"]},
     "files": {"permissions": ["status.read", "cli.exec"],
               "singleInstance": False},
     "browser": {"permissions": ["cli.exec", "browser"], "singleInstance": False},

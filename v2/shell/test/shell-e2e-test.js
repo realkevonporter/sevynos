@@ -4029,14 +4029,48 @@ check("status push re-renders the tray", () => {
     const texts = launcherTexts(lastPresent().ops);
     assert.ok(texts.includes("Settings"), "Settings group header present");
     const before = Sevyn._logs.length;
+    const beforeStatus = Sevyn._setStatusCalls.length;
     pressEnter();
     assert.ok(
       Sevyn._logs.slice(before).includes("LAUNCH settings"),
       "Enter launches Settings for the setting result, logs=" +
         JSON.stringify(Sevyn._logs.slice(before)),
     );
+    // Gap unit 20: the deep-link sets the section key before the
+    // launch, so Settings lands on the Appearance pane.
+    assert.ok(
+      Sevyn._setStatusCalls
+        .slice(beforeStatus)
+        .some(([k, v]) => k === "settings.section" && v === "appearance"),
+      "section key set to appearance, calls=" +
+        JSON.stringify(Sevyn._setStatusCalls.slice(beforeStatus)),
+    );
     await stopApp("settings");
   });
+
+  await checkAsync(
+    "launcher: a Privacy & Security result deep-links to the privacy pane",
+    async () => {
+      openLauncherViaTray();
+      type("privacy");
+      const texts = launcherTexts(lastPresent().ops);
+      assert.ok(texts.includes("Privacy & Security"), "privacy result present");
+      const before = Sevyn._setStatusCalls.length;
+      pressEnter();
+      assert.ok(
+        Sevyn._setStatusCalls
+          .slice(before)
+          .some(([k, v]) => k === "settings.section" && v === "privacy"),
+        "section key set to privacy, calls=" +
+          JSON.stringify(Sevyn._setStatusCalls.slice(before)),
+      );
+      assert.ok(
+        Sevyn._logs.includes("LAUNCH settings"),
+        "Enter launches Settings for the privacy result",
+      );
+      await stopApp("settings");
+    },
+  );
 
   await checkAsync(
     "launcher: the async file walk finds Notes.txt and opens Files at it",
