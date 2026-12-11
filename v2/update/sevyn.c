@@ -11089,16 +11089,16 @@ static int cmd_net_wifi_scan(void)
     char *save = NULL;
     char *line = strtok_r(out, "\n", &save);
     while (line) {
-        if (strncmp(line, "bssid", 5) != 0 && n < WIFI_SCAN_MAX) {
+        if (strncmp(line, "bssid", 5) != 0) {
             /* bssid<TAB>frequency<TAB>signal<TAB>flags<TAB>ssid */
             char *f1 = strchr(line, '\t');
             char *f2 = f1 ? strchr(f1 + 1, '\t') : NULL;
             char *f3 = f2 ? strchr(f2 + 1, '\t') : NULL;
             char *f4 = f3 ? strchr(f3 + 1, '\t') : NULL;
             if (f1 && f2 && f3 && f4 && f4[1]) {
-                struct wifi_hit *h = &hits[n];
-                snprintf(h->ssid, sizeof(h->ssid), "%s", f4 + 1);
-                h->signal = atoi(f2 + 1);
+                struct wifi_hit hit;
+                snprintf(hit.ssid, sizeof(hit.ssid), "%s", f4 + 1);
+                hit.signal = atoi(f2 + 1);
                 /* [WPA2-PSK-CCMP] / [WPA-PSK-...] / [RSN-...] mean
                  * secured; bare [ESS] is an open network. WEP is
                  * secured too (it has a key) — it just isn't a
@@ -11109,11 +11109,34 @@ static int cmd_net_wifi_scan(void)
                     flen = sizeof(flags) - 1;
                 memcpy(flags, f3 + 1, flen);
                 flags[flen] = '\0';
-                h->secured = strstr(flags, "WPA") != NULL ||
-                             strstr(flags, "RSN") != NULL ||
-                             strstr(flags, "WEP") != NULL;
-                wifi_flags_akm(flags, h->akm, sizeof(h->akm));
-                n++;
+                hit.secured = strstr(flags, "WPA") != NULL ||
+                              strstr(flags, "RSN") != NULL ||
+                              strstr(flags, "WEP") != NULL;
+                wifi_flags_akm(flags, hit.akm, sizeof(hit.akm));
+                /* scan_results is one row per BSSID, so one SSID
+                 * on several radios/extenders (or a repeated row)
+                 * arrived as duplicate networks in every list this
+                 * feeds (Settings, tray menu). Connect is by SSID,
+                 * so collapse to one row per SSID keeping the
+                 * strongest BSS — its signal and security/AKM are
+                 * the row's, the same strongest-BSSID rule
+                 * wifi_scan_akm applies on the connect path (and
+                 * v1's parseScanResults rule). Deduping during the
+                 * parse also means WIFI_SCAN_MAX caps unique
+                 * networks, not raw rows duplicates can crowd out. */
+                int existing = -1;
+                for (int i = 0; i < n; i++) {
+                    if (strcmp(hits[i].ssid, hit.ssid) == 0) {
+                        existing = i;
+                        break;
+                    }
+                }
+                if (existing >= 0) {
+                    if (hit.signal > hits[existing].signal)
+                        hits[existing] = hit;
+                } else if (n < WIFI_SCAN_MAX) {
+                    hits[n++] = hit;
+                }
             }
         }
         line = strtok_r(NULL, "\n", &save);
