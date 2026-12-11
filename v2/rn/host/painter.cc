@@ -85,6 +85,30 @@ inline uint8_t gammaBlendChannel(uint8_t src, uint8_t dst, float w) {
   return gGammaLinToSrgb[idx];
 }
 
+// Rounded-rect coverage of a point (surface px) in the rect
+// (x, y, w, h) with uniform corner radius: 1 well inside, 0 well
+// outside, fractional across the ~1px AA band on the edge. The
+// radius is clamped to half the smaller side (a pill / circle is
+// the limit; beyond it the SDF inverts). This is the one SDF the
+// CPU painter uses for rect fills, image masks, and rounded
+// clips — the GPU presenter's shaders carry the identical math,
+// so the two paths cut the same corners.
+float roundedRectCoverage(float px, float py, float x, float y, float w,
+                          float h, float radius) {
+  if (w <= 0 || h <= 0)
+    return 0.0f;
+  float r = std::min(radius, std::min(w, h) * 0.5f);
+  if (r < 0)
+    r = 0;
+  float cx = x + w * 0.5f, cy = y + h * 0.5f;
+  float qx = std::fabs(px - cx) - (w * 0.5f - r);
+  float qy = std::fabs(py - cy) - (h * 0.5f - r);
+  float ax = std::max(qx, 0.0f), ay = std::max(qy, 0.0f);
+  float d = sqrtf(ax * ax + ay * ay) + std::min(std::max(qx, qy), 0.0f) - r;
+  float cov = 0.5f - d;
+  return cov < 0.0f ? 0.0f : (cov > 1.0f ? 1.0f : cov);
+}
+
 
 // Video frame segments (v2/video/video-frame.h): same 64-byte
 // header + RGBA layout as the camera frame, magic SEVYNVID,
@@ -529,16 +553,31 @@ void Painter::loadBundledFonts(const std::string& bundleDir) {
             bundleDir.c_str());
 }
 
+float Painter::clipCoverage(int px, int py) const {
+  float cov = 1.0f;
+  for (const Clip& c : clips_) {
+    if (c.radius > 0) {
+      cov *= roundedRectCoverage(px + 0.5f, py + 0.5f, c.x, c.y, c.w, c.h,
+                                 c.radius);
+    } else if (px < c.x || py < c.y || px >= c.x + c.w || py >= c.y + c.h) {
+      // Square clip: the historical hard pixel test, unchanged —
+      // ScrollView / TextInput edges stay exactly where they were.
+      return 0.0f;
+    }
+    if (cov <= 0.0f)
+      return 0.0f;
+  }
+  return cov;
+}
+
 void Painter::blendPixel(int px, int py, uint32_t color, uint8_t coverage) {
   if (px < 0 || py < 0 || px >= width_ || py >= height_ || !pixels_)
     return;
-  if (!clips_.empty()) {
-    const Clip& c = clips_.back();
-    if (px < c.x || py < c.y || px >= c.x + c.w || py >= c.y + c.h)
-      return;
-  }
+  float clipCov = clips_.empty() ? 1.0f : clipCoverage(px, py);
+  if (clipCov <= 0.0f)
+    return;
   uint8_t ca = (uint8_t)(color & 0xff);
-  uint32_t eff = (uint32_t)ca * coverage / 255;
+  uint32_t eff = (uint32_t)((float)ca * coverage * clipCov / 255.0f);
   if (eff == 0)
     return;
   uint32_t* dst = reinterpret_cast<uint32_t*>(pixels_ + (size_t)py * stride() +
@@ -569,8 +608,11 @@ void Painter::blendPixelRgba(int px, int py, uint8_t r, uint8_t g,
       a == 0)
     return;
   if (!clips_.empty()) {
-    const Clip& c = clips_.back();
-    if (px < c.x || py < c.y || px >= c.x + c.w || py >= c.y + c.h)
+    float clipCov = clipCoverage(px, py);
+    if (clipCov <= 0.0f)
+      return;
+    a = (uint8_t)((float)a * clipCov);
+    if (a == 0)
       return;
   }
   uint32_t* dst = reinterpret_cast<uint32_t*>(pixels_ + (size_t)py * stride() +
@@ -596,15 +638,13 @@ void Painter::blendPixelLcd(int px, int py, uint32_t color, uint8_t covR,
                             uint8_t covG, uint8_t covB) {
   if (px < 0 || py < 0 || px >= width_ || py >= height_ || !pixels_)
     return;
-  if (!clips_.empty()) {
-    const Clip& c = clips_.back();
-    if (px < c.x || py < c.y || px >= c.x + c.w || py >= c.y + c.h)
-      return;
-  }
+  float clipCov = clips_.empty() ? 1.0f : clipCoverage(px, py);
+  if (clipCov <= 0.0f)
+    return;
   uint8_t ca = (uint8_t)(color & 0xff);
-  uint32_t effR = (uint32_t)ca * covR / 255;
-  uint32_t effG = (uint32_t)ca * covG / 255;
-  uint32_t effB = (uint32_t)ca * covB / 255;
+  uint32_t effR = (uint32_t)((float)ca * covR * clipCov / 255.0f);
+  uint32_t effG = (uint32_t)((float)ca * covG * clipCov / 255.0f);
+  uint32_t effB = (uint32_t)((float)ca * covB * clipCov / 255.0f);
   if (effR == 0 && effG == 0 && effB == 0)
     return;
   uint32_t* dst = reinterpret_cast<uint32_t*>(pixels_ + (size_t)py * stride() +
@@ -643,18 +683,13 @@ void Painter::fillRect(float fx, float fy, float fw, float fh, uint32_t color,
         blendPixel(x, y, color, 255);
     return;
   }
-  float cx = fx + fw / 2, cy = fy + fh / 2;
-  float rx = fw / 2 - radius, ry = fh / 2 - radius;
   for (int y = y0; y < y1; y++) {
     for (int x = x0; x < x1; x++) {
-      float px = x + 0.5f, py = y + 0.5f;
-      float dx = std::max(std::fabs(px - cx) - rx, 0.0f);
-      float dy = std::max(std::fabs(py - cy) - ry, 0.0f);
-      float d = sqrtf(dx * dx + dy * dy) - radius;
-      if (d >= 0.5f)
+      float cov = roundedRectCoverage(x + 0.5f, y + 0.5f, fx, fy, fw, fh,
+                                      radius);
+      if (cov <= 0.0f)
         continue;
-      uint8_t cov = d <= -0.5f ? 255 : (uint8_t)((0.5f - d) * 255.0f);
-      blendPixel(x, y, color, cov);
+      blendPixel(x, y, color, (uint8_t)(cov * 255.0f));
     }
   }
 }
@@ -1331,7 +1366,19 @@ void Painter::blitRgba(const uint8_t* rgba, int iw, int ih,
       uint8_t ca = (uint8_t)(a * 255.0f);
       uint32_t color = ((uint32_t)cr << 24) | ((uint32_t)cg << 16) |
                        ((uint32_t)cb << 8) | ca;
-      blendPixel(x, y, color, 255);
+      // borderRadius on the Image (op.radius): mask the blit to
+      // the rounded rect, AA on the edge — an avatar with radius
+      // = half its size paints as a circle, not a square. Radius
+      // 0 keeps the historical full-rect blit.
+      uint8_t cov = 255;
+      if (op.radius > 0) {
+        float rc = roundedRectCoverage(x + 0.5f, y + 0.5f, op.x, op.y,
+                                       op.w, op.h, op.radius);
+        if (rc <= 0.0f)
+          continue;
+        cov = (uint8_t)(rc * 255.0f);
+      }
+      blendPixel(x, y, color, cov);
     }
   }
 }
@@ -1389,16 +1436,12 @@ void Painter::paint(const std::vector<DrawOp>& ops) {
         drawLiveVideoImage(op);
         break;
       case DrawOp::Kind::PushClip: {
-        Clip c{op.x, op.y, op.w, op.h};
-        if (!clips_.empty()) {
-          // Intersect with the current clip so nesting composes.
-          const Clip& t = clips_.back();
-          float x0 = std::max(c.x, t.x), y0 = std::max(c.y, t.y);
-          float x1 = std::min(c.x + c.w, t.x + t.w);
-          float y1 = std::min(c.y + c.h, t.y + t.h);
-          c = {x0, y0, std::max(0.0f, x1 - x0), std::max(0.0f, y1 - y0)};
-        }
-        clips_.push_back(c);
+        // Keep the whole stack: clipCoverage intersects every
+        // entry (rounded entries by SDF), so nesting a rounded
+        // card inside a ScrollView clips to both shapes. The old
+        // collapse to one intersected rect would square the
+        // corners back off.
+        clips_.push_back(Clip{op.x, op.y, op.w, op.h, op.radius});
         break;
       }
       case DrawOp::Kind::PopClip:

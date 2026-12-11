@@ -27,7 +27,17 @@ struct DrawOp {
   float x = 0, y = 0, w = 0, h = 0;
   // Rect: fill colour. Text: glyph colour. 0xRRGGBBAA.
   uint32_t color = 0x000000ff;
-  // Rect corner radius (px). Text/image ignore it.
+  // Corner radius (px), uniform on all four corners. Rect: the
+  // fill's rounded corners. Image / LiveImage / LiveVideoImage:
+  // the image is masked to the rounded rect (avatars, post photos
+  // — borderRadius on an Image). PushClip: the clip itself is a
+  // rounded rect (overflow:"hidden" on a rounded card clips its
+  // children to the card's corners, not to a square). Text
+  // ignores it. Painters clamp it to half the smaller side, so an
+  // oversized radius (borderRadius: 999 on a 40px avatar, already
+  // clamped by Fabric's ensureNoOverlap) can never invert the SDF.
+  // Per-corner radii are not carried yet: the mount collapses to
+  // the top-left corner (see sevyn-mount.cc).
   float radius = 0;
   // Text.
   std::string text;

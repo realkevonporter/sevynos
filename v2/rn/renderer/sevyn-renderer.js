@@ -570,7 +570,7 @@ function emitInstance(inst, ox, oy, ops, clip) {
 
   if (inst.type === "ScrollView") {
     // Clip to the viewport; children shift by the scroll offset.
-    ops.push({ type: "pushClip", x, y, w, h });
+    ops.push({ type: "pushClip", x, y, w, h, radius: st.borderRadius || 0 });
     if (st.backgroundColor) {
       // A ScrollView that declares onContextMenu (gap unit 10, audit
       // #13: the Files list) or onPress (gap unit 13: the Files list
@@ -763,6 +763,7 @@ function emitInstance(inst, ox, oy, ops, clip) {
         asset: "/sevyn-camera-frame",
         nodeId,
         cover,
+        radius: st.borderRadius || 0,
       });
     } else if (src === "video:remote") {
       // Live remote-video frame (calls): the host paints the current
@@ -778,6 +779,7 @@ function emitInstance(inst, ox, oy, ops, clip) {
         asset: "/sevyn-remote-video",
         nodeId,
         cover,
+        radius: st.borderRadius || 0,
       });
     } else if (typeof src === "string" && src.startsWith("video:live:")) {
       // Live video frame (videod): the id is the part after the
@@ -794,6 +796,7 @@ function emitInstance(inst, ox, oy, ops, clip) {
         asset: "/sevyn-video-" + src.slice("video:live:".length),
         nodeId,
         cover,
+        radius: st.borderRadius || 0,
       });
     } else if (src) {
       ops.push({
@@ -805,6 +808,7 @@ function emitInstance(inst, ox, oy, ops, clip) {
         asset: String(src),
         nodeId,
         cover,
+        radius: st.borderRadius || 0,
       });
     }
   } else if (inst.type === "TextInput") {
@@ -961,6 +965,23 @@ function emitInstance(inst, ox, oy, ops, clip) {
     });
     ops.push({ type: "rect", x: x - t, y, w: t, h, color: c, nodeId: -1 });
     ops.push({ type: "rect", x: x + w, y, w: t, h, color: c, nodeId: -1 });
+  }
+
+  // overflow:"hidden" clips children to this view's rounded
+  // bounds (the Fabric mount does the same) — a square photo
+  // inside a rounded card must not bleed over the card's corners.
+  if (st.overflow === "hidden" && inst.children.length > 0) {
+    ops.push({
+      type: "pushClip",
+      x,
+      y,
+      w,
+      h,
+      radius: st.borderRadius || 0,
+    });
+    for (const c of inst.children) emitInstance(c, x, y, ops, true);
+    ops.push({ type: "popClip" });
+    return;
   }
 
   for (const c of inst.children) emitInstance(c, x, y, ops, clip);

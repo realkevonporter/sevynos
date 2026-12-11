@@ -134,13 +134,15 @@ jobs:
         run: >-
           sudo apt-get update && sudo apt-get install --yes
           g++ libfreetype-dev libpng-dev libssl-dev pkg-config
-          fonts-dejavu-core
+          fonts-dejavu-core libegl-dev libgles-dev libwayland-dev
+          libgl1-mesa-dri
       - name: Compile + run the painter live-video test (fake SHM)
         run: >-
           g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host
           $(pkg-config --cflags freetype2 libpng)
           -o /tmp/test-painter-live-video
-          v2/rn/host/painter.cc v2/rn/host/common.cc
+          v2/rn/host/painter.cc v2/rn/host/font-registry.cc
+          v2/rn/host/common.cc
           v2/rn/host/test-painter-live-video.cc
           $(pkg-config --libs freetype2 libpng) -lpthread &&
           /tmp/test-painter-live-video
@@ -158,7 +160,8 @@ jobs:
           g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host
           $(pkg-config --cflags freetype2 libpng)
           -o /tmp/test-painter-emoji
-          v2/rn/host/painter.cc v2/rn/host/common.cc
+          v2/rn/host/painter.cc v2/rn/host/font-registry.cc
+          v2/rn/host/common.cc
           v2/rn/host/test-painter-emoji.cc
           $(pkg-config --libs freetype2 libpng) -lpthread &&
           SEVYN_EMOJI_FONT=v2/image/fonts/SevynEmoji.ttf
@@ -167,6 +170,24 @@ jobs:
           SEVYN_EMOJI_FONT=/nonexistent.ttf
           /tmp/test-painter-emoji /tmp/emoji-test-no-font
           --expect-no-emoji --baseline=v2/rn/host/testdata
+      # Border radius: image mask + rounded overflow clip, pixel-
+      # checked through BOTH paint paths (CPU painter and the GPU
+      # presenter on llvmpipe — the path the GF65 uses; a CPU-only
+      # check would miss a presenter-shader regression).
+      - name: Compile + run the border-radius test (CPU + GPU presenter)
+        run: >-
+          g++ -O2 -std=c++17 -Wall -Wextra -DSEVYN_HAVE_EGL=1
+          -I v2/rn/host
+          $(pkg-config --cflags freetype2 libpng egl glesv2
+          wayland-egl wayland-client)
+          -o /tmp/test-presenter-radius
+          v2/rn/host/test-presenter-radius.cc
+          v2/rn/host/genesis-presenter.cc v2/rn/host/painter.cc
+          v2/rn/host/font-registry.cc v2/rn/host/common.cc
+          $(pkg-config --libs freetype2 libpng egl glesv2
+          wayland-egl wayland-client) -ldl -lpthread &&
+          LIBGL_ALWAYS_SOFTWARE=1 /tmp/test-presenter-radius
+          /tmp/radius-test
       - name: Compile + run the image decode test (PNG + JPEG + WebP)
         run: >-
           g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host

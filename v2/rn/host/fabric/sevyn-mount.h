@@ -25,12 +25,15 @@
 //      selection, which no generic rule covers.
 //   2. Present per commit. The delegate applies the transaction and
 //      presents immediately, the same cadence as the reconciler.
-//   3. No clips yet: overflow-hidden views are not clipped (no
-//      PushClip/PopClip ops). The hello bundle does not use them;
-//      clipping is owed with the next component that needs it. (A
-//      TextInput DOES clip its own content to its frame — the painter
-//      implements PushClip/PopClip, and a long line must not paint
-//      outside the field.)
+//   3. Overflow clips: a view whose props clip content to bounds
+//      (overflow:"hidden" — BaseViewProps::getClipsContentToBounds)
+//      wraps its children in PushClip/PopClip carrying the view's
+//      border radius, so a photo inside a rounded card is cut to
+//      the card's corners instead of bleeding square over them.
+//      The view's own background/image paint outside the clip
+//      (they carry the radius themselves). ScrollView clips the
+//      same way (plus the scroll shift); a TextInput clips its
+//      own content to its frame.
 //   4. Text alignment is not honored yet (left only). The hello
 //      bundle is left-aligned; alignment is owed with the next
 //      component that needs it.
@@ -183,6 +186,7 @@ class SevynMount {
       const facebook::react::ShadowView& view,
       float absX,
       float absY,
+      float radius,
       std::vector<sevyn::DrawOp>& ops) const;
 
   // Exact width of one unwrapped string (the TextLayoutManager's
