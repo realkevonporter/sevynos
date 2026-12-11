@@ -1952,7 +1952,8 @@ check("settings: appearance mode switch writes the mode setting", () => {
   let mode = "dark";
   const handler = (cmd) => {
     if (cmd === "sevyn update status") return "0\nversion=1 channel=nightly active=A\n";
-    if (cmd === "sevyn ai list") return "0\nselected=keyword-ai backends=keyword-ai,planner-ai\n";
+    if (cmd === "sevyn ai list")
+      return "0\nselected=keyword-ai backends=keyword-ai,planner-ai\n";
     if (cmd === "sevyn code status")
       return "0\nrunning: yes\nserving: yes\nversion: 4.105.0\\nterminal-shell: /usr/local/bin/sevyn\\n";
     if (cmd === "sevyn settings get mode") return `0\nmode=${mode}\n`;
@@ -2024,7 +2025,8 @@ check("settings: displays mirror/extend + per-output mode", () => {
   let displayOutputs = "";
   const handler = (cmd) => {
     if (cmd === "sevyn update status") return "0\nversion=1 channel=nightly active=A\n";
-    if (cmd === "sevyn ai list") return "0\nselected=keyword-ai backends=keyword-ai,planner-ai\n";
+    if (cmd === "sevyn ai list")
+      return "0\nselected=keyword-ai backends=keyword-ai,planner-ai\n";
     if (cmd === "sevyn code status")
       return "0\nrunning: yes\nserving: yes\nversion: 4.105.0\\nterminal-shell: /usr/local/bin/sevyn\\n";
     if (cmd === "sevyn settings get displayMode")
@@ -2114,7 +2116,8 @@ check("settings: displays mirror/extend + per-output mode", () => {
 check("settings: relay agent pairing dialog + remote audit badge", () => {
   const handler = (cmd) => {
     if (cmd === "sevyn update status") return "0\nversion=1 channel=nightly active=A\n";
-    if (cmd === "sevyn ai list") return "0\nselected=keyword-ai backends=keyword-ai,planner-ai\n";
+    if (cmd === "sevyn ai list")
+      return "0\nselected=keyword-ai backends=keyword-ai,planner-ai\n";
     if (cmd === "sevyn ai status")
       return "0\nselected=keyword-ai backends=keyword-ai,planner-ai god_mode=off\n";
     if (cmd === "sevyn code status")
@@ -2170,7 +2173,8 @@ check("settings: relay agent pairing dialog + remote audit badge", () => {
 check("settings: launcher section key opens the pane, unknown id ignored", () => {
   const handler = (cmd) => {
     if (cmd === "sevyn update status") return "0\nversion=1 channel=nightly active=A\n";
-    if (cmd === "sevyn ai list") return "0\nselected=keyword-ai backends=keyword-ai,planner-ai\n";
+    if (cmd === "sevyn ai list")
+      return "0\nselected=keyword-ai backends=keyword-ai,planner-ai\n";
     if (cmd === "sevyn code status")
       return "0\nrunning: yes\nserving: yes\nversion: 4.105.0\nterminal-shell: /usr/local/bin/sevyn\n";
     if (cmd === "sevyn ai relay status")
