@@ -187,6 +187,7 @@ g++ -O2 -std=c++17 -Wall -Wextra -rdynamic -DSEVYN_HAVE_EGL=1 -DSEVYN_HAVE_FABRI
   "$HOST_DIR/comms-client.cc" \
   "$HOST_DIR/sevyn-websocket.cc" \
   "$HOST_DIR/videod-client.cc" \
+  "$HOST_DIR/camd-client.cc" \
   "$HOST_DIR/yoga-bridge.cc" "$HOST_DIR/sevyn-rn-host.cc" \
   "$BUILD_TMP/xdg-shell-protocol.o" \
   "$BUILD_TMP/wlr-layer-shell-unstable-v1-protocol.o" \

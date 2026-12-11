@@ -3,7 +3,9 @@
 // Compiles camd from source, starts it against the synthetic source
 // (no camera hardware anywhere in CI), and proves the protocol:
 // STATUS/LIST answer, preview frames flow and differ frame to
-// frame, shutter writes a valid JPEG, DECODE round-trips that JPEG
+// frame, the MJPEG encoder ring carries decodable frames while the
+// preview runs beside it (and stops on lease expiry), shutter
+// writes a valid JPEG, DECODE round-trips that JPEG
 // back to RGBA, a missing device answers available:false instead of
 // faking a capture, and bad verbs fail cleanly. Also compiles the
 // `sevyn` CLI and drives the same daemon through `sevyn camera`
@@ -287,6 +289,159 @@ try {
     JSON.stringify(stStatus2),
   );
 
+  // --- encoder ring (continuous MJPEG) -------------------------------
+  // Preview and encoder are two sinks on one pump: run both, prove
+  // both advance, stop the encoder, prove the preview survives,
+  // then walk the ring and decode a frame out of it.
+  const enc1 = await client.send("ENC_START 640 360 30 80");
+  check(
+    "ENC_START: encoding + mjpeg + shm name + 640x360",
+    enc1.ok === true &&
+      enc1.encoding === true &&
+      enc1.available === true &&
+      enc1.width === 640 &&
+      enc1.height === 360 &&
+      enc1.codec === "mjpeg" &&
+      enc1.shm === "/sevyn-camera-enc",
+    JSON.stringify(enc1),
+  );
+  const stBoth = await client.send("STREAM_START");
+  check(
+    "STREAM_START beside encoder: streaming",
+    stBoth.ok === true && stBoth.streaming === true,
+    JSON.stringify(stBoth),
+  );
+  await new Promise((r) => setTimeout(r, 2000));
+  const encStatus = await client.send("ENC_STATUS");
+  check(
+    "ENC_STATUS: encoding + fps >= 20 + frames/bytes counted",
+    encStatus.ok === true &&
+      encStatus.encoding === true &&
+      encStatus.fps >= 20 &&
+      encStatus.frame >= 40 &&
+      encStatus.bytes > 100000,
+    JSON.stringify(encStatus),
+  );
+  const stBothStatus = await client.send("STREAM_STATUS");
+  check(
+    "preview advances while encoder runs (one pump, two sinks)",
+    stBothStatus.ok === true && stBothStatus.streaming === true && stBothStatus.fps >= 20,
+    JSON.stringify(stBothStatus),
+  );
+  const encStop = await client.send("ENC_STOP");
+  check(
+    "ENC_STOP: encoding:false",
+    encStop.ok === true && encStop.encoding === false,
+    JSON.stringify(encStop),
+  );
+  const stAfterEnc = await client.send("STREAM_STATUS");
+  check(
+    "preview survives ENC_STOP",
+    stAfterEnc.ok === true && stAfterEnc.streaming === true,
+    JSON.stringify(stAfterEnc),
+  );
+  await client.send("STREAM_STOP");
+
+  // Walk the ring now that the writer is stopped: header magic,
+  // records back to back up to write_pos, monotonic frame numbers,
+  // every payload a JPEG. Then DECODE one payload through the
+  // daemon and check the pixels are a real picture (not uniform).
+  const encShmPath = "/dev/shm/sevyn-camera-enc";
+  check("encoder SHM segment exists", existsSync(encShmPath));
+  const ring = readFileSync(encShmPath);
+  const RING = 8 * 1024 * 1024;
+  const encHeader = {
+    magic: ring.readBigUInt64LE(0),
+    seq: ring.readUInt32LE(8),
+    width: ring.readUInt32LE(12),
+    height: ring.readUInt32LE(16),
+    writePos: ring.readUInt32LE(28),
+    frameNo: ring.readBigUInt64LE(32),
+  };
+  let pos = 0;
+  let records = 0;
+  let lastFrameNo = 0n;
+  let walkOk = true;
+  let sampleJpeg = null;
+  while (pos !== encHeader.writePos && records < 100000) {
+    if (RING - pos < 24) {
+      pos = 0;
+      continue;
+    }
+    const len = ring.readUInt32LE(64 + pos);
+    if (len === 0) {
+      pos = 0;
+      continue;
+    }
+    const flags = ring.readUInt32LE(64 + pos + 4);
+    const frameNo = ring.readBigUInt64LE(64 + pos + 8);
+    const jpeg = ring.subarray(64 + pos + 24, 64 + pos + len);
+    if (
+      len % 8 !== 0 ||
+      (flags & 1) === 0 ||
+      frameNo <= lastFrameNo ||
+      jpeg[0] !== 0xff ||
+      jpeg[1] !== 0xd8 ||
+      jpegDims(jpeg)?.width !== 640 ||
+      jpegDims(jpeg)?.height !== 360
+    ) {
+      walkOk = false;
+      break;
+    }
+    if (sampleJpeg === null) sampleJpeg = Buffer.from(jpeg);
+    lastFrameNo = frameNo;
+    records++;
+    pos += len;
+    if (pos >= RING) pos = 0;
+  }
+  check(
+    "encoder ring: magic + records walk to write_pos, all keyframe JPEGs",
+    encHeader.magic === 0x5345565943414d45n &&
+      encHeader.seq % 2 === 0 &&
+      encHeader.width === 640 &&
+      encHeader.height === 360 &&
+      walkOk &&
+      records >= 40 &&
+      pos === encHeader.writePos &&
+      lastFrameNo === encHeader.frameNo,
+    `records=${records} frame=${encHeader.frameNo} pos=${pos} writePos=${encHeader.writePos}`,
+  );
+  const encShot = join(dataDir, "enc-frame.jpg");
+  writeFileSync(encShot, sampleJpeg);
+  const encDec = await client.send(
+    `DECODE ${encShot} ${join(dataDir, "enc-frame.rgba")}`,
+  );
+  const encRgba = existsSync(join(dataDir, "enc-frame.rgba"))
+    ? readFileSync(join(dataDir, "enc-frame.rgba"))
+    : null;
+  let distinct = 0;
+  if (encRgba !== null) {
+    const seen = new Set();
+    for (let i = 0; i < encRgba.length; i += 4096) seen.add(encRgba[i]);
+    distinct = seen.size;
+  }
+  check(
+    "encoder frame DECODEs to a real picture (640x360, varied pixels)",
+    encDec.ok === true &&
+      encDec.width === 640 &&
+      encDec.height === 360 &&
+      encRgba !== null &&
+      encRgba.length === 640 * 360 * 4 &&
+      distinct > 8,
+    JSON.stringify({ ...encDec, distinct }),
+  );
+  const badEnc = await client.send("ENC_START 641 360 30 80");
+  check("ENC_START odd width rejected", badEnc.ok === false, JSON.stringify(badEnc));
+  // Lease: no ENC_STATUS heartbeat for >5 s stops the encoder.
+  await client.send("ENC_START 640 360 30 80");
+  await new Promise((r) => setTimeout(r, 6000));
+  const encLease = await client.send("ENC_STATUS");
+  check(
+    "encoder lease expiry stops encoding without a heartbeat",
+    encLease.ok === true && encLease.encoding === false,
+    JSON.stringify(encLease),
+  );
+
   const shot = join(dataDir, "shot.jpg");
   const cap = await client.send(`CAPTURE ${shot}`);
   const jpg = existsSync(shot) ? readFileSync(shot) : null;
@@ -430,6 +585,36 @@ if (process.env.SEVYN_CAMD_SKIP_CLI !== "1") {
       jpegDims(readFileSync(shot2))?.width === 1280,
     cp.out.trim().slice(0, 200),
   );
+  const es = await cli(["enc", "start"]);
+  let esParsed = null;
+  try {
+    esParsed = JSON.parse(es.out.trim());
+  } catch {}
+  check(
+    "`sevyn camera enc start` exits 0, encoding",
+    es.code === 0 && esParsed?.encoding === true && esParsed?.codec === "mjpeg",
+    es.out.trim().slice(0, 200),
+  );
+  const est = await cli(["enc", "status"]);
+  let estParsed = null;
+  try {
+    estParsed = JSON.parse(est.out.trim());
+  } catch {}
+  check(
+    "`sevyn camera enc status` exits 0, encoding",
+    est.code === 0 && estParsed?.encoding === true,
+    est.out.trim().slice(0, 200),
+  );
+  const esp = await cli(["enc", "stop"]);
+  let espParsed = null;
+  try {
+    espParsed = JSON.parse(esp.out.trim());
+  } catch {}
+  check(
+    "`sevyn camera enc stop` exits 0, not encoding",
+    esp.code === 0 && espParsed?.encoding === false,
+    esp.out.trim().slice(0, 200),
+  );
   const bad = await cli(["nonsense"]);
   check("`sevyn camera nonsense` exits 1 (usage)", bad.code === 1);
 }
@@ -461,6 +646,12 @@ try {
     "no-device CAPTURE: ok:false (never fakes a photo)",
     cp2.ok === false,
     JSON.stringify(cp2),
+  );
+  const enc2 = await client2.send("ENC_START");
+  check(
+    "no-device ENC_START: encoding:false, available:false (never fakes a stream)",
+    enc2.ok === true && enc2.encoding === false && enc2.available === false,
+    JSON.stringify(enc2),
   );
   const l2 = await client2.send("LIST");
   check(
