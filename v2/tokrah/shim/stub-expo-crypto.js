@@ -1,7 +1,49 @@
 // SevynOS M6 — expo-crypto stub.
+//
+// randomUUID is real (RFC 4122 v4 over getRandomValues, which
+// env.js installs): Tokrah's media upload calls Crypto.randomUUID()
+// first, and the missing export threw before any network
+// (finish-line voice-notes diagnosis, 2026-12-10). getRandomBytes
+// likewise returns actual random bytes, not zeros.
+"use strict";
+
+function randomBytes(n) {
+  const bytes = new Uint8Array(n || 0);
+  if (typeof crypto !== "undefined" && crypto.getRandomValues) {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i++) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  return bytes;
+}
+
+function randomUUID() {
+  const bytes = randomBytes(16);
+  bytes[6] = (bytes[6] & 0x0f) | 0x40; // version 4
+  bytes[8] = (bytes[8] & 0x3f) | 0x80; // variant 10xx
+  const hex = [];
+  for (let i = 0; i < 16; i++) {
+    hex.push(bytes[i].toString(16).padStart(2, "0"));
+  }
+  return (
+    hex.slice(0, 4).join("") +
+    "-" +
+    hex.slice(4, 6).join("") +
+    "-" +
+    hex.slice(6, 8).join("") +
+    "-" +
+    hex.slice(8, 10).join("") +
+    "-" +
+    hex.slice(10, 16).join("")
+  );
+}
+
 module.exports = {
-  getRandomBytesAsync: (n) => Promise.resolve(new Uint8Array(n || 0)),
-  getRandomBytes: (n) => new Uint8Array(n || 0),
+  getRandomBytesAsync: (n) => Promise.resolve(randomBytes(n)),
+  getRandomBytes: (n) => randomBytes(n),
+  randomUUID,
   digestStringAsync: () => Promise.resolve(""),
   CryptoDigestAlgorithm: {
     SHA256: "SHA-256",

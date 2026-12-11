@@ -380,6 +380,12 @@
       return (neg ? "-" : "") + out;
     }
     function SevynNumberFormat(locales, options) {
+      // Intl constructors are callable without `new` (spec); a plain
+      // call used to run sloppy-mode and return undefined, crashing
+      // Tokrah's Events screen on mount (2026-12-10).
+      if (!(this instanceof SevynNumberFormat)) {
+        return new SevynNumberFormat(locales, options);
+      }
       const opts = options || {};
       this._notation = opts.notation || "standard";
       this._style = opts.style || "decimal";
@@ -475,6 +481,9 @@
       "Saturday",
     ];
     function SevynDateTimeFormat(locales, options) {
+      if (!(this instanceof SevynDateTimeFormat)) {
+        return new SevynDateTimeFormat(locales, options);
+      }
       const opts = options || {};
       this._dateStyle = opts.dateStyle || null;
       this._timeStyle = opts.timeStyle || null;
