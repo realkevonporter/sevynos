@@ -147,6 +147,13 @@ class Painter {
  private:
   void fillRect(float x, float y, float w, float h, uint32_t color,
                 float radius);
+  // Linear-gradient rect fill (backgroundImage / expo-linear-
+  // gradient): CSS gradient-line geometry — the line runs through
+  // the rect centre at gradientAngleDeg (0 = to top, clockwise),
+  // length |w*sin| + |h*cos| — with the same SDF corner-radius
+  // coverage and gamma-correct blend as fillRect. Stops arrive
+  // resolved (see resolveGradientStops in common.h).
+  void fillGradientRect(const DrawOp& op);
   void drawText(const DrawOp& op);
   void drawImage(const DrawOp& op);
   void drawLiveImage(const DrawOp& op);

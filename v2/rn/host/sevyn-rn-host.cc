@@ -47,6 +47,8 @@
 #include <fcntl.h>
 #include <fstream>
 #include <functional>
+#include <limits>
+#include <utility>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -1731,6 +1733,45 @@ std::vector<DrawOp> RnHost::parseOps(jsi::Runtime& rt,
       if (hasProp(rt, o, "color"))
         parseColor(jsString(rt, jsProp(rt, o, "color")), c);
       op.color = c;
+    }
+    if (op.kind == DrawOp::Kind::Rect && hasProp(rt, o, "gradient")) {
+      // Linear-gradient fill (backgroundImage style through the
+      // reconciler renderer): {angle, stops: [{color, position}]}
+      // with angle in CSS degrees and position a fraction of the
+      // gradient line (absent/null = unspecified, CSS fixup in
+      // resolveGradientStops). op.color becomes the first stop
+      // colour, matching the Fabric mount's gradient rects.
+      jsi::Value gv = jsProp(rt, o, "gradient");
+      if (gv.isObject()) {
+        jsi::Object g = gv.asObject(rt);
+        op.gradientAngleDeg =
+            (float)jsNumber(rt, jsProp(rt, g, "angle"), 180);
+        jsi::Value sv = jsProp(rt, g, "stops");
+        if (sv.isObject() && sv.asObject(rt).isArray(rt)) {
+          jsi::Array stops = sv.asObject(rt).getArray(rt);
+          std::vector<DrawOp::GradientStop> raw;
+          for (size_t k = 0; k < stops.size(rt); k++) {
+            jsi::Value stopV = stops.getValueAtIndex(rt, k);
+            if (!stopV.isObject())
+              continue;
+            jsi::Object stop = stopV.asObject(rt);
+            uint32_t c = 0x000000ff;
+            if (!hasProp(rt, stop, "color") ||
+                !parseColor(jsString(rt, jsProp(rt, stop, "color")), c))
+              continue;
+            float position =
+                std::numeric_limits<float>::quiet_NaN();
+            jsi::Value posV = jsProp(rt, stop, "position");
+            if (posV.isNumber())
+              position = (float)posV.asNumber();
+            raw.push_back({c, position});
+          }
+          if (!raw.empty()) {
+            op.gradientStops = resolveGradientStops(std::move(raw));
+            op.color = op.gradientStops.front().color;
+          }
+        }
+      }
     }
     if (op.kind == DrawOp::Kind::Text) {
       op.text = jsString(rt, jsProp(rt, o, "text"));
@@ -4117,6 +4158,23 @@ void RnHost::dumpHeadlessOps(const std::vector<DrawOp>& ops, uint32_t bg) {
     }
     if (op.kind == DrawOp::Kind::Image)
       j << ",\"asset\":\"" << jsonEscape(op.asset) << "\"";
+    if (!op.gradientStops.empty()) {
+      j << ",\"gradient\":{\"angle\":" << op.gradientAngleDeg
+        << ",\"stops\":[";
+      bool firstStop = true;
+      for (const auto& stop : op.gradientStops) {
+        if (!firstStop)
+          j << ",";
+        firstStop = false;
+        char sbuf[16];
+        snprintf(sbuf, sizeof(sbuf), "%02x%02x%02x%02x",
+                 (stop.color >> 24) & 0xff, (stop.color >> 16) & 0xff,
+                 (stop.color >> 8) & 0xff, stop.color & 0xff);
+        j << "{\"color\":\"#" << sbuf
+          << "\",\"position\":" << stop.position << "}";
+      }
+      j << "]}";
+    }
     j << "}";
   }
   j << "]}";

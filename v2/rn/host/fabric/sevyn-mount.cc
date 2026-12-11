@@ -6,6 +6,8 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <utility>
+#include <variant>
 
 #include <react/renderer/attributedstring/AttributedStringBox.h>
 #include <react/renderer/components/image/ImageProps.h>
@@ -693,6 +695,88 @@ void SevynMount::emitNode(
         op.radius = radius;
         op.nodeId = isPressable(view) ? (int)view.tag : -1;
         ops.push_back(op);
+      }
+      // Linear-gradient background layers (backgroundImage style /
+      // expo-linear-gradient through the shim): one gradient rect
+      // per layer over the background colour, CSS order — the
+      // first listed layer paints on top, so emit in reverse. The
+      // vendored props carry the parsed gradient (direction angle
+      // in CSS degrees or a corner keyword, colour stops with
+      // percent/point/unspecified positions); resolve to the
+      // DrawOp form here. Radial layers are not painted yet (the
+      // Tokrah vehicle is linear; radial is a named follow-up).
+      // Colour-hint stops (a position with no colour) are dropped:
+      // they only bend the interpolation curve, and nothing in
+      // Tokrah emits them.
+      for (auto layerIt = props->backgroundImage.rbegin();
+           layerIt != props->backgroundImage.rend(); ++layerIt) {
+        const auto* gradient =
+            std::get_if<facebook::react::LinearGradient>(&*layerIt);
+        if (gradient == nullptr)
+          continue;
+        const float fw = (float)frame.size.width;
+        const float fh = (float)frame.size.height;
+        float angleDeg = 180;
+        if (const auto* angle =
+                std::get_if<facebook::react::Float>(&gradient->direction)) {
+          angleDeg = (float)*angle;
+        } else if (const auto* keyword =
+                       std::get_if<facebook::react::GradientKeyword>(
+                           &gradient->direction)) {
+          // CSS corner keywords: the angle whose gradient line
+          // points into the named corner, perpendicular to the
+          // line joining the two neighbouring corners — aspect
+          // dependent, 45 degrees on a square.
+          const float corner =
+              atan2f(fw, fh) * 180.0f / 3.14159265358979f;
+          switch (*keyword) {
+            case facebook::react::GradientKeyword::ToTopRight:
+              angleDeg = corner;
+              break;
+            case facebook::react::GradientKeyword::ToBottomRight:
+              angleDeg = 180 - corner;
+              break;
+            case facebook::react::GradientKeyword::ToBottomLeft:
+              angleDeg = 180 + corner;
+              break;
+            case facebook::react::GradientKeyword::ToTopLeft:
+              angleDeg = 360 - corner;
+              break;
+          }
+        }
+        const float rad = angleDeg * 3.14159265358979f / 180.0f;
+        const float lineLen =
+            fabsf(fw * sinf(rad)) + fabsf(fh * cosf(rad));
+        std::vector<sevyn::DrawOp::GradientStop> stops;
+        for (const auto& stop : gradient->colorStops) {
+          if (!stop.color)
+            continue; // colour hint — see above
+          float position = std::numeric_limits<float>::quiet_NaN();
+          if (stop.position.unit ==
+              facebook::react::UnitType::Percent) {
+            position = stop.position.value / 100.0f;
+          } else if (stop.position.unit ==
+                         facebook::react::UnitType::Point &&
+                     lineLen > 0) {
+            position = stop.position.value / lineLen;
+          }
+          stops.push_back(
+              {colorToRgba(*stop.color), position});
+        }
+        if (stops.empty())
+          continue;
+        sevyn::DrawOp op;
+        op.kind = sevyn::DrawOp::Kind::Rect;
+        op.x = absX;
+        op.y = absY;
+        op.w = fw;
+        op.h = fh;
+        op.gradientStops = sevyn::resolveGradientStops(std::move(stops));
+        op.color = op.gradientStops.front().color;
+        op.gradientAngleDeg = angleDeg;
+        op.radius = radius;
+        op.nodeId = isPressable(view) ? (int)view.tag : -1;
+        ops.push_back(std::move(op));
       }
     }
 

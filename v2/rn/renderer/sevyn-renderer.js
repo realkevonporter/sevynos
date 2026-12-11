@@ -557,6 +557,168 @@ function visualLines(text, font, maxWidth) {
   return out;
 }
 
+// Linear-gradient backgrounds (backgroundImage style — the same
+// surface Fabric reads through the vendored props): parse the CSS
+// string form ("linear-gradient(180deg, #f00 0%, #00f 100%)", the
+// form the expo-linear-gradient shim emits) and the RN array form
+// ([{type: "linear-gradient", direction, colorStops}]) into the
+// structured gradients the host's op parser resolves
+// ({angle, stops: [{color, position}]}, angle in CSS degrees,
+// position a fraction of the gradient line or null = unspecified),
+// in CSS layer order (first listed paints on top). Corner keywords
+// resolve against the frame aspect, exactly as the Fabric mount
+// resolves them. Radial layers are not painted yet (the Tokrah
+// vehicle is linear; radial is a named follow-up).
+function gradientsOf(style, w, h) {
+  const bg = style && (style.backgroundImage ?? style.experimental_backgroundImage);
+  if (!bg) return [];
+  const corner = (Math.atan2(w, h) * 180) / Math.PI;
+  const keywordAngle = (words) => {
+    const vert = words.includes("top") ? -1 : words.includes("bottom") ? 1 : 0;
+    const horiz = words.includes("left") ? -1 : words.includes("right") ? 1 : 0;
+    if (vert === 0 && horiz === 0) return null;
+    if (vert === 0) return horiz > 0 ? 90 : 270;
+    if (horiz === 0) return vert > 0 ? 180 : 0;
+    if (vert < 0) return horiz > 0 ? corner : 360 - corner;
+    return horiz > 0 ? 180 - corner : 180 + corner;
+  };
+  // Split on commas at paren depth 0 (rgba() stops and gradient
+  // layers both nest commas).
+  const splitTopLevel = (text) => {
+    const parts = [];
+    let depth = 0;
+    let start = 0;
+    for (let i = 0; i < text.length; i++) {
+      if (text[i] === "(") depth++;
+      else if (text[i] === ")") depth--;
+      else if (text[i] === "," && depth === 0) {
+        parts.push(text.slice(start, i));
+        start = i + 1;
+      }
+    }
+    parts.push(text.slice(start));
+    return parts;
+  };
+  const finish = (angle, stops) => {
+    if (!stops || stops.length === 0) return null;
+    const rad = (angle * Math.PI) / 180;
+    const lineLen = Math.abs(w * Math.sin(rad)) + Math.abs(h * Math.cos(rad));
+    return {
+      angle,
+      stops: stops.map((stop) => ({
+        color: stop.color,
+        position:
+          stop.positionPx !== undefined && lineLen > 0
+            ? stop.positionPx / lineLen
+            : stop.position,
+      })),
+    };
+  };
+  const parseStop = (text) => {
+    // "<color> [<position>%|<position>px]" — the colour may itself
+    // contain parens/spaces (rgb()/rgba()).
+    const m = text.trim().match(/^(.*?)(?:\s+(-?[\d.]+)(%|px))?$/);
+    if (!m || !m[1]) return null;
+    if (m[2] === undefined) return { color: m[1].trim(), position: null };
+    const value = parseFloat(m[2]);
+    if (m[3] === "%") return { color: m[1].trim(), position: value / 100 };
+    return { color: m[1].trim(), position: null, positionPx: value };
+  };
+  const parseLayer = (layerText) => {
+    const m = layerText.trim().match(/^linear-gradient\((.*)\)$/s);
+    if (!m) return null;
+    const parts = splitTopLevel(m[1]).map((part) => part.trim());
+    let angle = 180;
+    let stopParts = parts;
+    const first = parts[0].toLowerCase();
+    const angleMatch = first.match(/^(-?[\d.]+)(deg|grad|rad|turn)$/);
+    if (angleMatch) {
+      const value = parseFloat(angleMatch[1]);
+      angle =
+        angleMatch[2] === "deg"
+          ? value
+          : angleMatch[2] === "grad"
+            ? value * 0.9
+            : angleMatch[2] === "rad"
+              ? (value * 180) / Math.PI
+              : value * 360;
+      stopParts = parts.slice(1);
+    } else if (first.startsWith("to ")) {
+      const resolved = keywordAngle(first.slice(3).split(/\s+/));
+      if (resolved === null) return null;
+      angle = resolved;
+      stopParts = parts.slice(1);
+    }
+    const stops = stopParts.map(parseStop);
+    if (stops.some((stop) => stop === null)) return null;
+    return finish(angle, stops);
+  };
+  if (typeof bg === "string") {
+    const layers = [];
+    for (const layerText of splitTopLevel(bg)) {
+      const parsed = parseLayer(layerText);
+      if (parsed) layers.push(parsed);
+    }
+    return layers;
+  }
+  if (Array.isArray(bg)) {
+    const layers = [];
+    for (const layer of bg) {
+      if (!layer || layer.type !== "linear-gradient") continue;
+      let angle = 180;
+      const dir = layer.direction;
+      // RN canonical form: direction is a string ("90deg",
+      // "to bottom right"); tolerate an object form too.
+      const dirText =
+        typeof dir === "string"
+          ? dir
+          : dir && typeof dir.value === "string"
+            ? dir.value
+            : null;
+      if (dir && dir.type === "angle" && typeof dir.value === "number") angle = dir.value;
+      else if (dirText) {
+        const angleMatch = dirText.trim().match(/^(-?[\d.]+)(deg|grad|rad|turn)$/);
+        if (angleMatch) {
+          const value = parseFloat(angleMatch[1]);
+          angle =
+            angleMatch[2] === "deg"
+              ? value
+              : angleMatch[2] === "grad"
+                ? value * 0.9
+                : angleMatch[2] === "rad"
+                  ? (value * 180) / Math.PI
+                  : value * 360;
+        } else {
+          const resolved = keywordAngle(
+            dirText
+              .trim()
+              .replace(/^to\s+/, "")
+              .split(/\s+/),
+          );
+          if (resolved !== null) angle = resolved;
+        }
+      }
+      const stops = (layer.colorStops || []).map((stop) => {
+        if (!stop || stop.color === undefined) return null;
+        const positions = stop.positions;
+        if (Array.isArray(positions) && positions.length > 0) {
+          const pos = positions[0];
+          if (typeof pos === "number")
+            return { color: stop.color, position: null, positionPx: pos };
+          if (typeof pos === "string" && pos.endsWith("%"))
+            return { color: stop.color, position: parseFloat(pos) / 100 };
+        }
+        return { color: stop.color, position: null };
+      });
+      if (stops.some((stop) => stop === null)) continue;
+      const finished = finish(angle, stops);
+      if (finished) layers.push(finished);
+    }
+    return layers;
+  }
+  return [];
+}
+
 function emitInstance(inst, ox, oy, ops, clip) {
   if (inst.hidden) return;
   const l = Sevyn.yogaGetLayout(inst.yogaId);
@@ -590,6 +752,23 @@ function emitInstance(inst, ox, oy, ops, clip) {
         h,
         color: st.backgroundColor,
         radius: st.borderRadius || 0,
+        nodeId:
+          inst.props && (inst.props.onContextMenu || inst.props.onPress)
+            ? inst.yogaId
+            : -1,
+      });
+    }
+    // Gradient layers over the colour rect, CSS order (first
+    // listed paints on top, so emit in reverse).
+    for (const gradient of gradientsOf(st, w, h).reverse()) {
+      ops.push({
+        type: "rect",
+        x,
+        y,
+        w,
+        h,
+        radius: st.borderRadius || 0,
+        gradient,
         nodeId:
           inst.props && (inst.props.onContextMenu || inst.props.onPress)
             ? inst.yogaId
@@ -657,6 +836,21 @@ function emitInstance(inst, ox, oy, ops, clip) {
       // Pressable with no background still needs a hit rect — and
       // so does a View with onContextMenu and no background.
       ops.push({ type: "rect", x, y, w, h, color: "#00000000", nodeId: hitId });
+    }
+    // Linear-gradient background layers over the colour rect (CSS
+    // order — first listed paints on top, so emit in reverse),
+    // carrying the same hit id and corner radius.
+    for (const gradient of gradientsOf(st, w, h).reverse()) {
+      ops.push({
+        type: "rect",
+        x,
+        y,
+        w,
+        h,
+        radius: st.borderRadius || 0,
+        gradient,
+        nodeId: hitId,
+      });
     }
   } else if (inst.type === "WebView") {
     // A WebView paints its background rect like a View; the adopted

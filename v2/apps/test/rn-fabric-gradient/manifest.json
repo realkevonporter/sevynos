@@ -1,0 +1,8 @@
+{
+  "color": "#5B5BD6",
+  "glyph": "G",
+  "id": "rn-fabric-gradient",
+  "name": "Fabric Gradient",
+  "renderer": "fabric",
+  "version": "1.0.0"
+}

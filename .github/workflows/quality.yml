@@ -188,6 +188,34 @@ jobs:
           wayland-egl wayland-client) -ldl -lpthread &&
           LIBGL_ALWAYS_SOFTWARE=1 /tmp/test-presenter-radius
           /tmp/radius-test
+      # Gradients (Kevon 2026-12-11, "gradients aren't working on
+      # tokrah"): real-pixel proof on BOTH paint paths — the CPU
+      # painter and the Genesis presenter on Mesa/llvmpipe (the path
+      # the GF65 uses; headless CPU proof alone missed the icons
+      # bug). The presenter test cross-checks its pixels against the
+      # CPU painter's render of the same ops.
+      - name: Compile + run the painter gradient test (CPU pixels)
+        run: >-
+          g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host
+          $(pkg-config --cflags freetype2 libpng)
+          -o /tmp/test-painter-gradient
+          v2/rn/host/painter.cc v2/rn/host/font-registry.cc
+          v2/rn/host/common.cc v2/rn/host/test-painter-gradient.cc
+          $(pkg-config --libs freetype2 libpng) -lpthread &&
+          /tmp/test-painter-gradient
+      - name: Compile + run the presenter gradient test (GPU pixels)
+        run: >-
+          g++ -O2 -std=c++17 -Wall -Wextra -DSEVYN_HAVE_EGL=1
+          -I v2/rn/host
+          $(pkg-config --cflags freetype2 libpng egl glesv2
+          wayland-egl wayland-client)
+          -o /tmp/test-presenter-gradient
+          v2/rn/host/test-presenter-gradient.cc
+          v2/rn/host/genesis-presenter.cc v2/rn/host/painter.cc
+          v2/rn/host/font-registry.cc v2/rn/host/common.cc
+          $(pkg-config --libs freetype2 libpng egl glesv2
+          wayland-egl wayland-client) -ldl -lpthread &&
+          LIBGL_ALWAYS_SOFTWARE=1 /tmp/test-presenter-gradient
       - name: Compile + run the image decode test (PNG + JPEG + WebP)
         run: >-
           g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host
@@ -450,6 +478,13 @@ jobs:
       # B1c's gate, not this job's.
       - name: Headless Fabric image probe (B1d gate)
         run: sh v2/rn/host/test-fabric-image.sh /tmp/sevyn-rn-host v2/rn/host/deps
+      # Gradient gate: a fabric bundle with backgroundImage cards
+      # (CSS string, RN array form, corner keyword, alpha fade over
+      # backgroundColor) proves JS -> vendored props -> mount ->
+      # gradient rect ops. The rn-video gradient tests prove the
+      # pixels on both paint paths.
+      - name: Headless Fabric gradient probe (gradient gate)
+        run: sh v2/rn/host/test-fabric-gradient.sh /tmp/sevyn-rn-host v2/rn/host/deps
       # W6 gate: the Fabric TextInput probe — a fabric bundle with two
       # controlled TextInputs (email + secureTextEntry password) proves
       # the SevynOS TextInput descriptor mounts, a tap focuses a
