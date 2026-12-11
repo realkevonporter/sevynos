@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace sevyn::fabric {
 
@@ -48,6 +49,20 @@ struct SevynMapBackendOptions {
   double zoom = 14.0;
   double bearing = 0.0;
   double pitch = 0.0;
+};
+
+// One marker pin (S5): a coordinate plus the identity the app
+// gave it. Rendered as a GeoJSON circle layer over the style (a
+// real style layer, so it pans/zooms/rotates with the map and is
+// clipped by the frame like every other layer — not a host-drawn
+// overlay that would lag a gesture frame behind).
+struct SevynMapMarker {
+  std::string id;
+  double latitude = 0.0;
+  double longitude = 0.0;
+  std::string title;
+  // Pin colour 0xRRGGBBAA; 0 = the default Sevyn pin red.
+  uint32_t color = 0;
 };
 
 class SevynMapBackend {
@@ -72,11 +87,57 @@ class SevynMapBackend {
   void setCamera(double latitude, double longitude, double zoom,
                  double bearing, double pitch);
 
+  // --- S5 gesture transforms -------------------------------------
+  // Each mutates the MapLibre camera immediately (no animation —
+  // the gesture stream IS the animation, one transform per pointer
+  // move); the next renderFrame() publishes the result. All are
+  // no-ops before start(). Coordinates are map-local device
+  // pixels, origin top-left (the frame's own space).
+
+  // Pan by a screen delta: the content follows the pointer, so a
+  // drag of (+dx, +dy) moves the camera centre the other way.
+  void panBy(double dx, double dy);
+  // Zoom by a multiplicative scale around an anchor point (the
+  // pinch centre / wheel position stays under the pointer).
+  void zoomBy(double scale, double anchorX, double anchorY);
+  // Rotate: the bearing follows the pointer's travel from
+  // (prevX, prevY) to (x, y) around the map centre (MapLibre's
+  // rotateBy, the two-finger twist / modifier-drag shape).
+  void rotateBy(double prevX, double prevY, double x, double y);
+  // Tilt by a pitch delta in degrees (positive = more tilt),
+  // clamped by MapLibre to its pitch range.
+  void pitchBy(double deltaDegrees);
+
+  // The live camera, read back from MapLibre (gestures move it
+  // without the session naming a target, so the session reads the
+  // truth back for onRegionChange). False before start().
+  bool camera(double* latitude, double* longitude, double* zoom,
+              double* bearing, double* pitch) const;
+
+  // Screen point (map-local px) -> geographic coordinate: the
+  // onPress conversion. False before start().
+  bool coordinateForPoint(double x, double y, double* latitude,
+                          double* longitude) const;
+  // Geographic coordinate -> screen point (map-local px): where a
+  // marker/coordinate sits in the current frame. False before
+  // start().
+  bool pointForCoordinate(double latitude, double longitude, double* x,
+                          double* y) const;
+
+  // Replace the marker set. Applied to the style on the next
+  // renderFrame() once the style has loaded (a style reload
+  // re-applies automatically — the set is backend state, not a
+  // one-shot style mutation).
+  void setMarkers(std::vector<SevynMapMarker> markers);
+
   const std::string& shmName() const;
   // Frames published so far (0 before the first renderFrame()).
   uint64_t frameNo() const;
 
  private:
+  // Push the marker set into the loaded style (see the .cc).
+  void applyMarkers();
+
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

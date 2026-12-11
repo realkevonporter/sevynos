@@ -1,5 +1,5 @@
 #!/bin/sh
-# Sevyn Maps S3 — headless Fabric MapView probe (CI gate).
+# Sevyn Maps S3+S5 — headless Fabric MapView probe (CI gate).
 #
 # Builds the rn-fabric-mapview bundle (--bundler metro --renderer
 # fabric), runs the built host headless, and asserts the S3 gate:
@@ -10,13 +10,22 @@
 # the SHM segment), the mount emits the MapFrame DrawOp naming the
 # segment, onMapLoaded fires into JS, the setCamera command moves
 # the camera, a second frame publishes, and onRegionChange fires
-# with the new camera. Fails loudly if any assertion is absent — a
+# with the new camera. S5 extends it: the probe mounts through
+# the typed sevyn-map-view wrapper, markers ride the prop +
+# setMarkers command, the SevynMaps TurboModule answers
+# getCamera, and synthetic headless gestures (tap, drag-pan,
+# wheel-zoom, Ctrl-drag rotate, Alt-drag tilt) move the live
+# camera — asserted via onPress/onRegionChange reaching JS and
+# the painted frame's checksum changing between gesture frames.
+# Fails loudly if any assertion is absent — a
 # missing marker is a failure, not a skip (the m9 false-green
 # lesson: a green check only proves what it asserts).
 #
 # Needs network for the OpenFreeMap Liberty style/tiles, like the
-# S2 backend test. Rendering is synchronous in S3, so the headless
-# window is generous (cold tile fetch dominates).
+# S2 backend test. The headless window is generous (cold tile
+# fetch dominates); overdue input events fire in order once the
+# blocking first render returns, so the gesture sequence holds
+# even when the load is slow.
 #
 # Usage (from the repo root, after build-deps.sh + build-fabric.sh +
 # build-host.sh — the host-compile job in quality.yml):
@@ -73,11 +82,34 @@ python3 -c "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv
 grep -q '"renderer": *"fabric"' "$WORK/bundle/manifest.json" || {
   echo "error: output manifest does not name renderer fabric" >&2; exit 1; }
 
+# --- Synthetic gestures (S5) ---
+# The map frame is (16,16) 768x400 (padding 16, height 400), so
+# the centre is ~(400,216). Tap the centre (onPress), drag
+# right/down (pan: centre moves west/north), wheel up at the
+# centre (zoom in), Ctrl-drag down on the right side (rotate),
+# Alt-drag up (tilt). Times are generous; overdue events fire in
+# order after the blocking first render.
+INPUT="$WORK/input.txt"
+cat >"$INPUT" <<'EOF'
+45000 tap 400 216
+50000 pointer down 300 216
+50500 pointer move 340 216
+51000 pointer move 380 246
+51500 pointer up 380 246
+58000 scroll 400 216 0 -240
+64000 pointer down 500 216 ctrl
+64500 pointer move 500 316 ctrl
+65000 pointer up 500 316 ctrl
+70000 pointer down 400 300 alt
+70500 pointer move 400 220 alt
+71000 pointer up 400 220 alt
+EOF
+
 # --- Run the host headless ---
 LOG="$WORK/host.log"
 "$HOST" --bundle "$WORK/bundle/app.hbc" --width 800 --height 500 \
   --app rn-fabric-mapview --name "Fabric MapView" --color "#0A84FF" --glyph M \
-  --headless --headless-seconds 60 >"$LOG" 2>&1 || {
+  --headless --headless-seconds 90 --headless-input "$INPUT" >"$LOG" 2>&1 || {
   echo "error: host exited non-zero; log:" >&2; cat "$LOG" >&2; exit 1; }
 
 # --- Assertions (each is a hard failure when absent) ---
@@ -110,6 +142,40 @@ grep -q "SEVYN_MAP command setCamera" "$LOG" || \
 grep -q "SEVYN_MAP frame .*frame_no=2" "$LOG" || \
   fail "no second SEVYN_MAP frame (camera move did not re-render)"
 # onRegionChange reached JS state with the commanded camera.
-grep -q "Region: 17.980,-76.790 z12" "$LOG" || \
+grep -q "Region: 17.980,-76.790 z12.00" "$LOG" || \
   fail "no Region status (onRegionChange did not reach JS)"
-echo "PASS: fabric mapview committed (mount + frame colors=$COLORS + loaded + setCamera + region)"
+# --- S5 assertions ---
+# Markers: the prop set (1) and the command set (2) both landed.
+grep -q "SEVYN_MAP command setMarkers .*count=2" "$LOG" || \
+  fail "no setMarkers count=2 (markers command did not dispatch)"
+# The SevynMaps TurboModule answered getCamera with the commanded
+# camera (the wrapper read it back through the module).
+grep -q "Turbo: module camera 17.980,-76.790 z12" "$LOG" || \
+  fail "no Turbo readback (SevynMaps TurboModule did not answer)"
+grep -q "SEVYN_FABRIC SevynMaps TurboModule created" "$LOG" || \
+  fail "no SevynMaps TurboModule creation log"
+# Tap -> onPress with the tapped coordinate (the map centre at
+# z12 is the commanded camera, within a hundredth of a degree).
+grep -q "SEVYN_MAP press .*lat=17.9" "$LOG" || \
+  fail "no SEVYN_MAP press (tap did not convert to a coordinate)"
+grep -q "Press: 17.9" "$LOG" || \
+  fail "no Press status (onPress did not reach JS)"
+# Drag-pan: a region west of the commanded centre (content
+# followed the pointer right, so the centre moved west).
+grep -Eq "SEVYN_MAP region .*lng=-76.8[0-9]" "$LOG" || \
+  fail "no panned region (drag did not pan west)"
+# Wheel-zoom: zoom rose past 12.5 around the pointer.
+grep -Eq "SEVYN_MAP region .*zoom=12\.[5-9]" "$LOG" || \
+  fail "no zoomed region (wheel did not zoom in)"
+# Ctrl-drag rotate: bearing left zero.
+grep -Eq "SEVYN_MAP region .*bearing=-?[1-9]" "$LOG" || \
+  fail "no rotated region (Ctrl-drag did not rotate)"
+# Alt-drag tilt: pitch rose past 10 degrees.
+grep -Eq "SEVYN_MAP region .*pitch=[1-9][0-9]" "$LOG" || \
+  fail "no tilted region (Alt-drag did not tilt)"
+# Painted-frame pixel-diff: gesture frames carry distinct
+# checksums (the pixels moved, not just the camera numbers).
+CSUMS=$(grep -o "SEVYN_MAP frame .*csum=[0-9a-f]*" "$LOG" | sed "s/.*csum=//" | sort -u | wc -l)
+[ "$CSUMS" -ge 5 ] || \
+  fail "only $CSUMS distinct frame checksums (gesture frames did not repaint)"
+echo "PASS: fabric mapview committed (mount + frame colors=$COLORS + loaded + setCamera + region + markers + turbo + press/pan/zoom/rotate/tilt, $CSUMS frame checksums)"

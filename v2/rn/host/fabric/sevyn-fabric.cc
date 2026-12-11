@@ -30,6 +30,7 @@
 #include "sevyn-fabric.h"
 
 #include <atomic>
+#include <cmath>
 #include <queue>
 #include <unordered_map>
 
@@ -281,6 +282,24 @@ struct FabricRuntime::Impl {
   bool dragScrolling = false;
   double dragAnchorX = 0, dragAnchorY = 0;
   double dragLastX = 0, dragLastY = 0;
+  // Sevyn Maps S5 — host-side map gesture ownership: a pointer
+  // down whose hit target IS a SevynMapView starts a map gesture
+  // (chrome children over the map hit first and keep their own
+  // presses). Mode is chosen by the modifier snapshot at the
+  // down: plain drag pans, Ctrl/Cmd-drag rotates, Alt-drag tilts;
+  // the wheel zooms around the pointer (dispatchScroll). A down/up
+  // within the tap threshold is a press (onPress with the tapped
+  // coordinate). Touch pinch/rotate needs wl_touch, which SevynOS
+  // does not subscribe to yet — the session transforms below are
+  // the same ones a two-finger stream will drive.
+  bool mapGestureActive = false;
+  facebook::react::Tag mapGestureTag = 0;
+  int mapGestureMode = 0; // 0 pan, 1 rotate, 2 pitch
+  double mapGestureAnchorX = 0, mapGestureAnchorY = 0;
+  double mapGestureLastX = 0, mapGestureLastY = 0;
+  // The map's painted frame origin at gesture start, for
+  // surface->map-local conversion.
+  double mapGestureOriginX = 0, mapGestureOriginY = 0;
   // The beat the Scheduler created via the toolbox factory (owned by
   // the Scheduler; a non-owning pointer, valid while the Scheduler
   // lives).
@@ -513,32 +532,70 @@ double dynamicAsDouble(const folly::dynamic& value, double fallback) {
   return fallback;
 }
 
-// Sevyn Maps S3: the MapView command. setCamera args are
-// [latitude, longitude, zoom, bearing, pitch] (the S5 JS wrapper's
-// Commands.setCamera). The session moves the native camera,
-// re-renders synchronously, and fires onRegionChange; the mount
-// re-presents so the MapFrame op (and, from S4, the pixels) follow
-// without waiting for a JS commit.
+// Sevyn Maps S5: parse a JS marker array ([{id, latitude,
+// longitude, title?, color?}], color 0xRRGGBBAA as a number) from
+// a folly::dynamic command arg or a JSI array (converted by the
+// TurboModule below into the same shape). Malformed entries are
+// skipped, never fatal — a bad marker must not take the map down.
+std::vector<SevynMapMarker> parseMarkers(const folly::dynamic& value) {
+  std::vector<SevynMapMarker> markers;
+  if (!value.isArray())
+    return markers;
+  for (const auto& entry : value) {
+    if (!entry.isObject())
+      continue;
+    SevynMapMarker marker;
+    if (entry.count("id") && entry["id"].isString())
+      marker.id = entry["id"].asString();
+    marker.latitude =
+        entry.count("latitude") ? dynamicAsDouble(entry["latitude"], 0) : 0;
+    marker.longitude =
+        entry.count("longitude") ? dynamicAsDouble(entry["longitude"], 0) : 0;
+    if (entry.count("title") && entry["title"].isString())
+      marker.title = entry["title"].asString();
+    if (entry.count("color"))
+      marker.color =
+          (uint32_t)dynamicAsDouble(entry["color"], 0);
+    markers.push_back(std::move(marker));
+  }
+  return markers;
+}
+
+// Sevyn Maps S3/S5: the MapView commands. setCamera args are
+// [latitude, longitude, zoom, bearing, pitch]; setMarkers args
+// are [markers] (the S5 JS wrapper's Commands). The session moves
+// the native camera / replaces the pins, re-renders
+// synchronously, and fires onRegionChange for a camera move; the
+// mount re-presents so the MapFrame op and pixels follow without
+// waiting for a JS commit.
 void handleMapCommand(
     FabricRuntime::Impl& impl,
     facebook::react::Tag tag,
     const std::string& command,
     const folly::dynamic& args) {
-  if (command != "setCamera" || !args.isArray() || args.size() < 5)
+  if (!args.isArray() || args.empty())
     return;
   auto node = findNodeByTag(currentRoot(impl.scheduler->getUIManager().get()), tag);
   if (node == nullptr || !isMapViewComponentName(node->getComponentName()))
     return; // not a MapView (or gone) — nothing to command
-  SevynMapCamera camera;
-  camera.latitude = dynamicAsDouble(args[0], camera.latitude);
-  camera.longitude = dynamicAsDouble(args[1], camera.longitude);
-  camera.zoom = dynamicAsDouble(args[2], camera.zoom);
-  camera.bearing = dynamicAsDouble(args[3], camera.bearing);
-  camera.pitch = dynamicAsDouble(args[4], camera.pitch);
   auto emitter =
       std::dynamic_pointer_cast<const SevynMapEventEmitter>(node->getEventEmitter());
-  if (impl.mapSessions != nullptr &&
-      impl.mapSessions->setCamera(tag, camera, emitter) && impl.delegate)
+  if (impl.mapSessions == nullptr)
+    return;
+  bool handled = false;
+  if (command == "setCamera" && args.size() >= 5) {
+    SevynMapCamera camera;
+    camera.latitude = dynamicAsDouble(args[0], camera.latitude);
+    camera.longitude = dynamicAsDouble(args[1], camera.longitude);
+    camera.zoom = dynamicAsDouble(args[2], camera.zoom);
+    camera.bearing = dynamicAsDouble(args[3], camera.bearing);
+    camera.pitch = dynamicAsDouble(args[4], camera.pitch);
+    handled = impl.mapSessions->setCamera(tag, camera, emitter);
+  } else if (command == "setMarkers") {
+    handled =
+        impl.mapSessions->setMarkers(tag, parseMarkers(args[0]), emitter);
+  }
+  if (handled && impl.delegate)
     impl.delegate->represent();
 }
 
@@ -887,10 +944,11 @@ FabricRuntime::FabricRuntime(
           facebook::react::Tag tag, const std::string& command,
           const folly::dynamic& args) {
         try {
-          // Sevyn Maps S3: setCamera is the MapView's command;
-          // everything else is TextInput's. Routed by command name
-          // (the handlers themselves verify the node's component).
-          if (command == "setCamera")
+          // Sevyn Maps S3/S5: setCamera/setMarkers are the
+          // MapView's commands; everything else is TextInput's.
+          // Routed by command name (the handlers themselves verify
+          // the node's component).
+          if (command == "setCamera" || command == "setMarkers")
             handleMapCommand(*impl, tag, command, args);
           else
             handleTextInputCommand(*impl, tag, command, args);
@@ -1100,6 +1158,148 @@ facebook::jsi::Value FabricRuntime::getTurboModule(
             }));
     return facebook::jsi::Value(runtime, std::move(flags));
   }
+  if (name == "SevynMaps") {
+    // Sevyn Maps S5: the commands TurboModule — the imperative
+    // map surface for code that holds a tag rather than a ref
+    // (the wrapper's ref API uses Fabric commands; both land in
+    // the same sessions). A plain JSI object like the flags
+    // module: synchronous methods, tag first. getCamera returns
+    // the live camera or null; coordinateForPoint /
+    // pointForCoordinate convert between map-local pixels and
+    // geographic coordinates. The stub registry validates this
+    // shape before handing it to JS.
+    namespace jsi = facebook::jsi;
+    auto numberArg = [](const jsi::Value* args, size_t count, size_t i,
+                        double fallback) {
+      return i < count && args[i].isNumber() ? args[i].asNumber() : fallback;
+    };
+    jsi::Object maps(runtime);
+    auto setMethod = [&](const char* method, int arity,
+                         jsi::HostFunctionType fn) {
+      maps.setProperty(
+          runtime, method,
+          jsi::Function::createFromHostFunction(
+              runtime, jsi::PropNameID::forAscii(runtime, method), arity,
+              std::move(fn)));
+    };
+    setMethod(
+        "setCamera", 6,
+        [impl = impl_.get(), numberArg](
+            jsi::Runtime&, const jsi::Value&, const jsi::Value* args,
+            size_t count) {
+          SevynMapCamera camera;
+          camera.latitude = numberArg(args, count, 1, camera.latitude);
+          camera.longitude = numberArg(args, count, 2, camera.longitude);
+          camera.zoom = numberArg(args, count, 3, camera.zoom);
+          camera.bearing = numberArg(args, count, 4, camera.bearing);
+          camera.pitch = numberArg(args, count, 5, camera.pitch);
+          const bool ok = impl->mapSessions != nullptr &&
+              impl->mapSessions->setCamera(
+                  (facebook::react::Tag)numberArg(args, count, 0, 0), camera,
+                  nullptr);
+          if (ok && impl->delegate)
+            impl->delegate->represent();
+          return jsi::Value(ok);
+        });
+    setMethod(
+        "setMarkers", 2,
+        [impl = impl_.get(), numberArg](
+            jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+            size_t count) {
+          std::vector<SevynMapMarker> markers;
+          if (count >= 2 && args[1].isObject()) {
+            jsi::Object object = args[1].getObject(rt);
+            if (object.isArray(rt)) {
+              jsi::Array array = object.getArray(rt);
+              const size_t length = array.length(rt);
+              for (size_t i = 0; i < length; ++i) {
+                jsi::Value entry = array.getValueAtIndex(rt, i);
+                if (!entry.isObject())
+                  continue;
+                jsi::Object obj = entry.getObject(rt);
+                SevynMapMarker marker;
+                jsi::Value id = obj.getProperty(rt, "id");
+                if (id.isString())
+                  marker.id = id.getString(rt).utf8(rt);
+                jsi::Value lat = obj.getProperty(rt, "latitude");
+                if (lat.isNumber())
+                  marker.latitude = lat.asNumber();
+                jsi::Value lng = obj.getProperty(rt, "longitude");
+                if (lng.isNumber())
+                  marker.longitude = lng.asNumber();
+                jsi::Value title = obj.getProperty(rt, "title");
+                if (title.isString())
+                  marker.title = title.getString(rt).utf8(rt);
+                jsi::Value color = obj.getProperty(rt, "color");
+                if (color.isNumber())
+                  marker.color = (uint32_t)color.asNumber();
+                markers.push_back(std::move(marker));
+              }
+            }
+          }
+          const bool ok = impl->mapSessions != nullptr &&
+              impl->mapSessions->setMarkers(
+                  (facebook::react::Tag)numberArg(args, count, 0, 0),
+                  std::move(markers), nullptr);
+          if (ok && impl->delegate)
+            impl->delegate->represent();
+          return jsi::Value(ok);
+        });
+    setMethod(
+        "getCamera", 1,
+        [impl = impl_.get(), numberArg](
+            jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+            size_t count) {
+          SevynMapCamera camera;
+          if (impl->mapSessions == nullptr ||
+              !impl->mapSessions->cameraFor(
+                  (facebook::react::Tag)numberArg(args, count, 0, 0), &camera))
+            return jsi::Value::null();
+          jsi::Object out(rt);
+          out.setProperty(rt, "latitude", camera.latitude);
+          out.setProperty(rt, "longitude", camera.longitude);
+          out.setProperty(rt, "zoom", camera.zoom);
+          out.setProperty(rt, "bearing", camera.bearing);
+          out.setProperty(rt, "pitch", camera.pitch);
+          return jsi::Value(rt, std::move(out));
+        });
+    setMethod(
+        "coordinateForPoint", 3,
+        [impl = impl_.get(), numberArg](
+            jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+            size_t count) {
+          double latitude = 0, longitude = 0;
+          if (impl->mapSessions == nullptr ||
+              !impl->mapSessions->coordinateForPoint(
+                  (facebook::react::Tag)numberArg(args, count, 0, 0),
+                  numberArg(args, count, 1, 0), numberArg(args, count, 2, 0),
+                  &latitude, &longitude))
+            return jsi::Value::null();
+          jsi::Object out(rt);
+          out.setProperty(rt, "latitude", latitude);
+          out.setProperty(rt, "longitude", longitude);
+          return jsi::Value(rt, std::move(out));
+        });
+    setMethod(
+        "pointForCoordinate", 3,
+        [impl = impl_.get(), numberArg](
+            jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+            size_t count) {
+          double x = 0, y = 0;
+          if (impl->mapSessions == nullptr ||
+              !impl->mapSessions->pointForCoordinate(
+                  (facebook::react::Tag)numberArg(args, count, 0, 0),
+                  numberArg(args, count, 1, 0), numberArg(args, count, 2, 0),
+                  &x, &y))
+            return jsi::Value::null();
+          jsi::Object out(rt);
+          out.setProperty(rt, "x", x);
+          out.setProperty(rt, "y", y);
+          return jsi::Value(rt, std::move(out));
+        });
+    logLine("SEVYN_FABRIC SevynMaps TurboModule created");
+    return facebook::jsi::Value(runtime, std::move(maps));
+  }
   return facebook::jsi::Value::undefined();
 }
 
@@ -1109,7 +1309,8 @@ void FabricRuntime::setPresentCallback(PresentCallback callback) {
 }
 
 void FabricRuntime::dispatchPointer(
-    const std::string& type, double x, double y, uint32_t button, bool pressed) {
+    const std::string& type, double x, double y, uint32_t button, bool pressed,
+    bool shift, bool ctrl, bool alt, bool meta) {
   if (!impl_ || !impl_->scheduler)
     return;
   bool down = (type == "button" && pressed) || type == "down";
@@ -1199,6 +1400,79 @@ void FabricRuntime::dispatchPointer(
     }
   }
 
+  // Sevyn Maps S5 — host-side map gesture ownership. A down whose
+  // resolved target IS the SevynMapView starts a map gesture and
+  // the whole stream is consumed here (the map owns its pointer,
+  // like a TextInput session owns editing); app chrome over the
+  // map resolves to its own tag first and keeps its presses. The
+  // modifier snapshot at the down picks the transform: plain drag
+  // pans, Ctrl/Cmd-drag rotates around the centre, Alt-drag tilts.
+  // A tap (down/up within 4px) fires onPress with the tapped
+  // coordinate instead. Transforms land in the session immediately
+  // and the tick renders the coalesced frame (tickMaps), firing
+  // onRegionChange after it publishes.
+  if (impl_->mapGestureActive) {
+    const facebook::react::Tag tag = impl_->mapGestureTag;
+    if (move) {
+      const double stepX = x - impl_->mapGestureLastX;
+      const double stepY = y - impl_->mapGestureLastY;
+      if (impl_->mapSessions != nullptr) {
+        if (impl_->mapGestureMode == 1) {
+          impl_->mapSessions->gestureRotate(
+              tag, impl_->mapGestureLastX - impl_->mapGestureOriginX,
+              impl_->mapGestureLastY - impl_->mapGestureOriginY,
+              x - impl_->mapGestureOriginX, y - impl_->mapGestureOriginY);
+        } else if (impl_->mapGestureMode == 2) {
+          // Drag up tilts toward the horizon (more pitch), drag
+          // down flattens — the Google/Apple two-finger direction.
+          impl_->mapSessions->gesturePitch(tag, -stepY * 0.25);
+        } else {
+          impl_->mapSessions->gesturePan(tag, stepX, stepY);
+        }
+      }
+      impl_->mapGestureLastX = x;
+      impl_->mapGestureLastY = y;
+      return;
+    }
+    if (up) {
+      const double movedX = x - impl_->mapGestureAnchorX;
+      const double movedY = y - impl_->mapGestureAnchorY;
+      const bool tap = movedX * movedX + movedY * movedY <= 16.0;
+      logLine(
+          "FABRIC map gesture %s (%.0f,%.0f) -> tag %d mode=%d",
+          tap ? "press" : "end", x, y, (int)tag, impl_->mapGestureMode);
+      if (tap && impl_->mapSessions != nullptr)
+        impl_->mapSessions->pressAt(
+            tag, x - impl_->mapGestureOriginX,
+            y - impl_->mapGestureOriginY);
+      impl_->mapGestureActive = false;
+      impl_->dragActive = false;
+      impl_->dragScrolling = false;
+      return;
+    }
+    if (down)
+      return; // a second down mid-gesture: single-pointer host
+  }
+  if (down && isMapViewComponentName(target->getComponentName()) &&
+      impl_->mapSessions != nullptr &&
+      impl_->mapSessions->sessionFor(target->getTag()) != nullptr) {
+    float rectX = 0, rectY = 0, rectW = 0, rectH = 0;
+    if (impl_->delegate != nullptr)
+      impl_->delegate->frameRectFor(
+          target->getTag(), &rectX, &rectY, &rectW, &rectH);
+    impl_->mapGestureActive = true;
+    impl_->mapGestureTag = target->getTag();
+    impl_->mapGestureMode = (ctrl || meta) ? 1 : alt ? 2 : 0;
+    impl_->mapGestureAnchorX = impl_->mapGestureLastX = x;
+    impl_->mapGestureAnchorY = impl_->mapGestureLastY = y;
+    impl_->mapGestureOriginX = rectX;
+    impl_->mapGestureOriginY = rectY;
+    logLine(
+        "FABRIC map gesture start (%.0f,%.0f) -> tag %d mode=%d", x, y,
+        (int)target->getTag(), impl_->mapGestureMode);
+    return;
+  }
+
   // Fix 1 — pointer-drag scrolling: a drag past the threshold
   // scrolls the ScrollView under the pointer, content following
   // the finger (so the scroll delta is the negated pointer delta).
@@ -1246,10 +1520,10 @@ void FabricRuntime::dispatchPointer(
   pointerEvent.buttons = down ? 1 : 0;
   pointerEvent.tangentialPressure = 0;
   pointerEvent.twist = 0;
-  pointerEvent.ctrlKey = false;
-  pointerEvent.shiftKey = false;
-  pointerEvent.altKey = false;
-  pointerEvent.metaKey = false;
+  pointerEvent.ctrlKey = ctrl;
+  pointerEvent.shiftKey = shift;
+  pointerEvent.altKey = alt;
+  pointerEvent.metaKey = meta;
   pointerEvent.isPrimary = true;
   pointerEvent.button = (int)button;
   pointerEvent.timeStamp = facebook::react::HighResTimeStamp::now();
@@ -1345,8 +1619,50 @@ void FabricRuntime::dispatchPointer(
 void FabricRuntime::dispatchScroll(double x, double y, double dx, double dy) {
   if (!impl_ || !impl_->delegate)
     return;
+  // Sevyn Maps S5: the wheel over a map zooms around the pointer
+  // (scroll up = in, the desktop map convention) instead of
+  // scrolling an enclosing ScrollView — the map owns the gesture
+  // under its frame, chrome over it resolves to its own tag.
+  if (impl_->mapSessions != nullptr && impl_->scheduler != nullptr) {
+    const facebook::react::Tag hitTag =
+        impl_->delegate->hitTest((float)x, (float)y);
+    if (hitTag != 0) {
+      std::shared_ptr<const facebook::react::ShadowNode> root;
+      impl_->scheduler->getUIManager()->getShadowTreeRegistry().visit(
+          1, [&root](const facebook::react::ShadowTree& shadowTree) {
+            root = shadowTree.getCurrentRevision().rootShadowNode;
+          });
+      auto node = root != nullptr ? findNodeByTag(root, hitTag) : nullptr;
+      if (node != nullptr &&
+          isMapViewComponentName(node->getComponentName()) &&
+          impl_->mapSessions->sessionFor(hitTag) != nullptr) {
+        float rectX = 0, rectY = 0, rectW = 0, rectH = 0;
+        impl_->delegate->frameRectFor(hitTag, &rectX, &rectY, &rectW, &rectH);
+        // dy is a content-offset delta (dy > 0 = scroll down =
+        // zoom out). The scale is exponential so equal wheel
+        // steps multiply the zoom equally at every level.
+        const double scale = std::exp(-dy * 0.002);
+        if (impl_->mapSessions->gestureZoom(
+                hitTag, scale, x - rectX, y - rectY))
+          logLine(
+              "FABRIC map zoom (%.0f,%.0f) dy=%.0f scale=%.3f -> tag %d", x, y,
+              dy, scale, (int)hitTag);
+        return;
+      }
+    }
+  }
   if (impl_->delegate->scrollAt((float)x, (float)y, (float)dx, (float)dy))
     logLine("FABRIC scroll (%.0f,%.0f) d(%.0f,%.0f)", x, y, dx, dy);
+}
+
+void FabricRuntime::tickMaps() {
+  if (!impl_ || impl_->mapSessions == nullptr)
+    return;
+  // One coalesced frame per dirty map; re-present so the MapFrame
+  // op's pixels follow headless too (on Wayland, S4's
+  // seq-advance repaint would catch it either way).
+  if (impl_->mapSessions->tick() && impl_->delegate)
+    impl_->delegate->represent();
 }
 
 void FabricRuntime::resizeSurface(int width, int height) {

@@ -30,6 +30,14 @@ namespace {
 // static map (render on mount / camera change, then present).
 constexpr int kRenderTimeoutMs = 30000;
 
+// Gesture/tick render budget. A warm-cache frame renders in tens
+// of milliseconds; the budget only bites when a pan/zoom crosses
+// into uncached tiles, where renderStill waits for the fetch.
+// Two seconds keeps the JS thread's worst stall bounded while
+// still letting a cold-region frame land; a timed-out tick keeps
+// the session dirty and retries (see tick()).
+constexpr int kGestureRenderTimeoutMs = 2000;
+
 // Tile-cache path for a frame id. SEVYN_MAP_CACHE_DIR overrides the
 // directory (the S6 app will point it at its data dir); the default
 // is /tmp, where the S2 test cache also lives.
@@ -70,6 +78,36 @@ int distinctColorsInFrame(const std::string& shmName) {
   }
   munmap(base, MAP_SHM_SIZE);
   return colors;
+}
+
+// FNV-1a over a stride sample of the published frame: the
+// painted-frame fingerprint. Two frames at different cameras (or
+// with/without markers) differ; the same camera re-rendered
+// matches. The S5 gate asserts gesture frames change it — proof
+// the pixels moved, not just the camera numbers.
+uint32_t frameChecksum(const std::string& shmName) {
+  int fd = shm_open(shmName.c_str(), O_RDONLY, 0);
+  if (fd < 0)
+    return 0;
+  void* base = mmap(nullptr, MAP_SHM_SIZE, PROT_READ, MAP_SHARED, fd, 0);
+  close(fd);
+  if (base == MAP_FAILED)
+    return 0;
+  const auto* header = static_cast<const cam_frame_header*>(base);
+  uint32_t hash = 2166136261u;
+  if (header->magic == MAP_FRAME_MAGIC && header->width > 0 &&
+      header->height > 0 && (header->seq & 1u) == 0) {
+    const auto* pixels = static_cast<const uint32_t*>(
+        static_cast<const void*>(
+            static_cast<const char*>(base) + CAM_FRAME_HEADER_SIZE));
+    const size_t count = (size_t)header->width * (size_t)header->height;
+    for (size_t i = 0; i < count; i += 997) {
+      hash ^= pixels[i];
+      hash *= 16777619u;
+    }
+  }
+  munmap(base, MAP_SHM_SIZE);
+  return hash;
 }
 
 facebook::jsi::Value cameraPayload(
@@ -165,41 +203,48 @@ const SevynMapSession* SevynMapSessions::sessionFor(
   return it == sessions_.end() ? nullptr : &it->second;
 }
 
-void SevynMapSessions::renderSession(
+bool SevynMapSessions::renderSession(
     facebook::react::Tag tag,
     SevynMapSession& session,
     bool cameraMoved,
-    const std::shared_ptr<const SevynMapEventEmitter>& emitter) {
+    const std::shared_ptr<const SevynMapEventEmitter>& emitter,
+    bool gestureFrame) {
   if (session.backend == nullptr)
-    return;
+    return false;
   std::string error;
-  if (!session.backend->renderFrame(kRenderTimeoutMs, &error)) {
+  if (!session.backend->renderFrame(
+          gestureFrame ? kGestureRenderTimeoutMs : kRenderTimeoutMs, &error)) {
     logLine(
         "SEVYN_MAP error tag=%d id=%d render failed: %s", (int)tag,
         session.frameId, error.c_str());
-    return;
+    return false;
   }
   const bool firstFrame = !session.loaded;
   session.loaded = true;
   logLine(
       "SEVYN_MAP frame tag=%d id=%d frame_no=%llu colors=%d %dx%d "
-      "lat=%.5f lng=%.5f zoom=%.2f",
+      "lat=%.5f lng=%.5f zoom=%.2f bearing=%.1f pitch=%.1f csum=%08x",
       (int)tag, session.frameId,
       (unsigned long long)session.backend->frameNo(),
-      distinctColorsInFrame(session.shmName), session.width, session.height,
-      session.camera.latitude, session.camera.longitude, session.camera.zoom);
+      gestureFrame ? -1 : distinctColorsInFrame(session.shmName),
+      session.width, session.height, session.camera.latitude,
+      session.camera.longitude, session.camera.zoom, session.camera.bearing,
+      session.camera.pitch, frameChecksum(session.shmName));
   if (emitter == nullptr)
-    return;
+    return true;
   if (firstFrame) {
     logLine("SEVYN_MAP loaded tag=%d id=%d", (int)tag, session.frameId);
     emitter->onMapLoaded(session.camera);
   } else if (cameraMoved) {
     logLine(
-        "SEVYN_MAP region tag=%d id=%d lat=%.5f lng=%.5f zoom=%.2f",
+        "SEVYN_MAP region tag=%d id=%d lat=%.5f lng=%.5f zoom=%.2f "
+        "bearing=%.1f pitch=%.1f",
         (int)tag, session.frameId, session.camera.latitude,
-        session.camera.longitude, session.camera.zoom);
+        session.camera.longitude, session.camera.zoom,
+        session.camera.bearing, session.camera.pitch);
     emitter->onRegionChange(session.camera);
   }
+  return true;
 }
 
 void SevynMapSessions::syncFromProps(
@@ -209,20 +254,39 @@ void SevynMapSessions::syncFromProps(
     int height,
     const std::shared_ptr<const SevynMapEventEmitter>& emitter) {
   SevynMapSession& session = sessions_[tag];
-  const SevynMapCamera camera = props.camera();
+  const SevynMapCamera propsCamera = props.camera();
   width = std::clamp(width, 0, MAP_FRAME_MAX_W);
   height = std::clamp(height, 0, MAP_FRAME_MAX_H);
+  if (emitter != nullptr)
+    session.emitter = emitter;
+  // Controlled-camera semantics (S5): the props camera moves the
+  // live camera only when the PROP VALUE changes. Gestures and
+  // commands move the live camera without a props round-trip; a
+  // re-render carrying the same props must not snap the map back
+  // (the react-native-maps initialRegion/region split, enforced
+  // host-side so even a naive wrapper cannot fight the gesture).
+  const bool propsCameraChanged =
+      !session.hasPropsCamera || propsCamera != session.lastPropsCamera;
 
   if (width <= 0 || height <= 0 || props.styleUrl.empty()) {
     // Not sized yet (a Create before layout) or no style config:
     // keep the session, publish nothing. A later Update with a
     // frame/style starts the backend.
     if (session.backend == nullptr) {
-      session.camera = camera;
+      session.camera = propsCamera;
       session.styleUrl = props.styleUrl;
     }
+    session.lastPropsCamera = propsCamera;
+    session.hasPropsCamera = true;
     return;
   }
+  // The camera a (re)created backend starts at: the props camera
+  // on first mount or a controlled change, else the live camera
+  // (a resize/style recreate must not lose the gestured position).
+  const SevynMapCamera camera =
+      propsCameraChanged ? propsCamera : session.camera;
+  session.lastPropsCamera = propsCamera;
+  session.hasPropsCamera = true;
 
   const bool needsBackend = session.backend == nullptr ||
       session.styleUrl != props.styleUrl || session.width != width ||
@@ -270,6 +334,10 @@ void SevynMapSessions::syncFromProps(
     options.pitch = camera.pitch;
     session.backend = std::make_unique<SevynMapBackend>(options);
     session.shmName = session.backend->shmName();
+    // Markers set before the backend existed (or across a
+    // recreate) ride into the new backend.
+    if (!session.markers.empty())
+      session.backend->setMarkers(session.markers);
     std::string error;
     if (!session.backend->start(&error)) {
       logLine(
@@ -285,11 +353,11 @@ void SevynMapSessions::syncFromProps(
     return;
   }
 
-  if (camera != session.camera) {
-    session.camera = camera;
+  if (propsCameraChanged && propsCamera != session.camera) {
+    session.camera = propsCamera;
     session.backend->setCamera(
-        camera.latitude, camera.longitude, camera.zoom, camera.bearing,
-        camera.pitch);
+        propsCamera.latitude, propsCamera.longitude, propsCamera.zoom,
+        propsCamera.bearing, propsCamera.pitch);
     renderSession(tag, session, /*cameraMoved=*/true, emitter);
   }
 }
@@ -306,12 +374,151 @@ bool SevynMapSessions::setCamera(
       "SEVYN_MAP command setCamera tag=%d id=%d lat=%.5f lng=%.5f zoom=%.2f",
       (int)tag, session.frameId, camera.latitude, camera.longitude,
       camera.zoom);
+  if (emitter != nullptr)
+    session.emitter = emitter;
   session.camera = camera;
   session.backend->setCamera(
       camera.latitude, camera.longitude, camera.zoom, camera.bearing,
       camera.pitch);
-  renderSession(tag, session, /*cameraMoved=*/true, emitter);
+  renderSession(tag, session, /*cameraMoved=*/true, session.emitter);
   return true;
+}
+
+bool SevynMapSessions::setMarkers(
+    facebook::react::Tag tag,
+    std::vector<SevynMapMarker> markers,
+    const std::shared_ptr<const SevynMapEventEmitter>& emitter) {
+  auto it = sessions_.find(tag);
+  if (it == sessions_.end())
+    return false;
+  SevynMapSession& session = it->second;
+  if (emitter != nullptr)
+    session.emitter = emitter;
+  logLine(
+      "SEVYN_MAP command setMarkers tag=%d id=%d count=%zu", (int)tag,
+      session.frameId, markers.size());
+  session.markers = markers;
+  if (session.backend == nullptr)
+    return true; // kept for the backend start (syncFromProps)
+  session.backend->setMarkers(std::move(markers));
+  renderSession(tag, session, /*cameraMoved=*/false, session.emitter);
+  return true;
+}
+
+namespace {
+
+// After a gesture transform: read the live camera back from
+// MapLibre (the truth — clamps and wrap already applied) and arm
+// the tick render + region event.
+bool armGesture(SevynMapSession& session) {
+  if (session.backend == nullptr)
+    return false;
+  session.backend->camera(
+      &session.camera.latitude, &session.camera.longitude,
+      &session.camera.zoom, &session.camera.bearing, &session.camera.pitch);
+  session.dirty = true;
+  session.regionDirty = true;
+  return true;
+}
+
+} // namespace
+
+bool SevynMapSessions::gesturePan(facebook::react::Tag tag, double dx, double dy) {
+  auto it = sessions_.find(tag);
+  if (it == sessions_.end() || it->second.backend == nullptr)
+    return false;
+  it->second.backend->panBy(dx, dy);
+  return armGesture(it->second);
+}
+
+bool SevynMapSessions::gestureZoom(
+    facebook::react::Tag tag, double scale, double anchorX, double anchorY) {
+  auto it = sessions_.find(tag);
+  if (it == sessions_.end() || it->second.backend == nullptr)
+    return false;
+  it->second.backend->zoomBy(scale, anchorX, anchorY);
+  return armGesture(it->second);
+}
+
+bool SevynMapSessions::gestureRotate(
+    facebook::react::Tag tag, double prevX, double prevY, double x, double y) {
+  auto it = sessions_.find(tag);
+  if (it == sessions_.end() || it->second.backend == nullptr)
+    return false;
+  it->second.backend->rotateBy(prevX, prevY, x, y);
+  return armGesture(it->second);
+}
+
+bool SevynMapSessions::gesturePitch(facebook::react::Tag tag, double deltaDegrees) {
+  auto it = sessions_.find(tag);
+  if (it == sessions_.end() || it->second.backend == nullptr)
+    return false;
+  it->second.backend->pitchBy(deltaDegrees);
+  return armGesture(it->second);
+}
+
+bool SevynMapSessions::pressAt(facebook::react::Tag tag, double x, double y) {
+  auto it = sessions_.find(tag);
+  if (it == sessions_.end() || it->second.backend == nullptr)
+    return false;
+  SevynMapSession& session = it->second;
+  double latitude = 0, longitude = 0;
+  if (!session.backend->coordinateForPoint(x, y, &latitude, &longitude))
+    return false;
+  logLine(
+      "SEVYN_MAP press tag=%d id=%d x=%.0f y=%.0f lat=%.5f lng=%.5f",
+      (int)tag, session.frameId, x, y, latitude, longitude);
+  if (session.emitter != nullptr)
+    session.emitter->onPress(latitude, longitude, x, y);
+  return true;
+}
+
+bool SevynMapSessions::cameraFor(
+    facebook::react::Tag tag, SevynMapCamera* camera) const {
+  auto it = sessions_.find(tag);
+  if (it == sessions_.end() || camera == nullptr)
+    return false;
+  *camera = it->second.camera;
+  return true;
+}
+
+bool SevynMapSessions::coordinateForPoint(
+    facebook::react::Tag tag, double x, double y, double* latitude,
+    double* longitude) const {
+  auto it = sessions_.find(tag);
+  if (it == sessions_.end() || it->second.backend == nullptr)
+    return false;
+  return it->second.backend->coordinateForPoint(x, y, latitude, longitude);
+}
+
+bool SevynMapSessions::pointForCoordinate(
+    facebook::react::Tag tag, double latitude, double longitude, double* x,
+    double* y) const {
+  auto it = sessions_.find(tag);
+  if (it == sessions_.end() || it->second.backend == nullptr)
+    return false;
+  return it->second.backend->pointForCoordinate(latitude, longitude, x, y);
+}
+
+bool SevynMapSessions::tick() {
+  bool published = false;
+  for (auto& [tag, session] : sessions_) {
+    if (!session.dirty || session.backend == nullptr)
+      continue;
+    const bool cameraMoved = session.regionDirty;
+    if (renderSession(
+            tag, session, cameraMoved, session.emitter,
+            /*gestureFrame=*/true)) {
+      session.dirty = false;
+      session.regionDirty = false;
+      published = true;
+    }
+    // A failed/timed-out gesture frame stays dirty: the next tick
+    // retries (tiles keep arriving in the backend's run loop
+    // between pumps), so a pan into cold tiles still lands its
+    // frame and its onRegionChange instead of dropping both.
+  }
+  return published;
 }
 
 void SevynMapSessions::eraseSession(facebook::react::Tag tag) {

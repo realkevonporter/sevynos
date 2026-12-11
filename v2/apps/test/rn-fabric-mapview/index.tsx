@@ -1,97 +1,134 @@
-// Sevyn Maps S3 — the Fabric MapView probe: the smallest bundle
-// that proves a custom JS component mounts under this Fabric host
-// and drives the native map end to end. No custom JS component has
-// ever mounted here before (SCOPE.md S3), so this bundle is also
-// that proof: NativeComponentRegistry.get registers the view config
-// (uiViewClassName "SevynMapView", the map props as validAttributes,
-// the map events as directEventTypes), the host descriptor creates
-// the shadow node, the mount session starts the S2 MapLibre backend
-// and publishes a Kingston frame into /sevyn-map-1, onMapLoaded
-// fires back into JS, and the setCamera command moves the camera
-// and fires onRegionChange. The status Texts mirror both events so
-// the headless log asserts the whole round-trip. Built with
-// `--bundler metro --renderer fabric` like the TextInput probe.
+// Sevyn Maps S5 — the Fabric MapView probe: proves the typed JS
+// wrapper (sevyn-map-view) over the host's native SevynMapView
+// end to end, plus the S5 surface: markers (prop + command), the
+// SevynMaps TurboModule, and host-side gesture ownership driven
+// by synthetic headless input (test-fabric-mapview.sh feeds tap /
+// drag / wheel / Ctrl-drag / Alt-drag and asserts the region,
+// press, and painted-frame checksum changes in the log).
 //
-// The S5 JS wrapper will own this registration (a typed MapView
-// component + Commands); the probe inlines it because S5 does not
-// exist yet. Style URL is config passed as a prop (OpenFreeMap
-// Liberty — the tile decision); attribution is app chrome (S6).
+// Sequence: mount at Kingston with one marker -> onMapLoaded ->
+// ref.setCamera to (17.98, -76.79, z12) + a second marker via
+// ref.setMarkers + TurboModule getCamera readback -> synthetic
+// gestures move the live camera (pan / zoom / rotate / tilt) and
+// a tap fires onPress. Status Texts mirror every event so the
+// headless log asserts the whole round-trip. Built with
+// `--bundler metro --renderer fabric` like the TextInput probe.
 import * as React from "react";
 import { AppRegistry, View, Text } from "react-native";
-// Deep imports: the public react-native entry does not export the
-// native-component registry or the commands helper (codegen normally
-// generates this wiring; SevynOS has no codegen step for its own
-// components, so the registration is hand-written — S5 formalizes).
-// @ts-ignore - no types for the deep path
-import * as NativeComponentRegistry from "react-native/Libraries/NativeComponent/NativeComponentRegistry";
-// @ts-ignore - no types for the deep path
-import codegenNativeCommands from "react-native/Libraries/Utilities/codegenNativeCommands";
-
-const SevynMapView: any = NativeComponentRegistry.get("SevynMapView", () => ({
-  uiViewClassName: "SevynMapView",
-  validAttributes: {
-    styleUrl: true,
-    latitude: true,
-    longitude: true,
-    zoom: true,
-    bearing: true,
-    pitch: true,
-  },
-  directEventTypes: {
-    topMapLoaded: { registrationName: "onMapLoaded" },
-    topRegionChange: { registrationName: "onRegionChange" },
-    topPress: { registrationName: "onPress" },
-  },
-}));
-
-const Commands: any = codegenNativeCommands({
-  supportedCommands: ["setCamera"],
-});
+import {
+  MapView,
+  MapAttribution,
+  getSevynMapsModule,
+  type MapViewHandle,
+} from "sevyn-map-view";
 
 function App(): React.ReactElement {
   const [status, setStatus] = React.useState("Map: waiting");
   const [region, setRegion] = React.useState("Region: none");
-  const mapRef = React.useRef<any>(null);
+  const [press, setPress] = React.useState("Press: none");
+  const [turbo, setTurbo] = React.useState("Turbo: none");
+  const mapRef = React.useRef<MapViewHandle>(null);
   const moved = React.useRef(false);
+  const turboRead = React.useRef(false);
 
   return (
     <View style={{ flex: 1, padding: 16, backgroundColor: "#f9fafb" }}>
-      <SevynMapView
+      <MapView
         ref={mapRef}
-        styleUrl="https://tiles.openfreemap.org/styles/liberty"
-        latitude={17.997}
-        longitude={-76.797}
-        zoom={14}
-        bearing={0}
-        pitch={0}
-        onMapLoaded={(event: any) => {
-          const p = event.nativeEvent;
+        initialCamera={{
+          latitude: 17.997,
+          longitude: -76.797,
+          zoom: 14,
+          bearing: 0,
+          pitch: 0,
+        }}
+        markers={[
+          {
+            id: "kingston",
+            latitude: 17.997,
+            longitude: -76.797,
+            title: "Kingston",
+          },
+        ]}
+        onMapLoaded={(camera) => {
           setStatus(
-            "Map loaded: " + p.latitude.toFixed(3) + "," + p.longitude.toFixed(3),
+            "Map loaded: " +
+              camera.latitude.toFixed(3) +
+              "," +
+              camera.longitude.toFixed(3),
           );
           if (!moved.current && mapRef.current != null) {
             moved.current = true;
-            Commands.setCamera(mapRef.current, 17.98, -76.79, 12, 0, 0);
+            mapRef.current.setCamera({
+              latitude: 17.98,
+              longitude: -76.79,
+              zoom: 12,
+              bearing: 0,
+              pitch: 0,
+            });
+            mapRef.current.setMarkers([
+              {
+                id: "kingston",
+                latitude: 17.997,
+                longitude: -76.797,
+                title: "Kingston",
+              },
+              {
+                id: "halfway-tree",
+                latitude: 18.01,
+                longitude: -76.797,
+                title: "Half Way Tree",
+                color: "#0a84ff",
+              },
+            ]);
           }
         }}
-        onRegionChange={(event: any) => {
-          const p = event.nativeEvent;
+        onRegionChange={(camera) => {
+          if (!turboRead.current && mapRef.current != null) {
+            // First region change = the setCamera command landed;
+            // read the live camera back through the TurboModule.
+            turboRead.current = true;
+            const mod = getSevynMapsModule();
+            const live = mapRef.current.getCamera();
+            setTurbo(
+              "Turbo: " +
+                (mod != null ? "module" : "missing") +
+                " camera " +
+                (live != null
+                  ? live.latitude.toFixed(3) +
+                    "," +
+                    live.longitude.toFixed(3) +
+                    " z" +
+                    live.zoom
+                  : "null"),
+            );
+          }
           setRegion(
             "Region: " +
-              p.latitude.toFixed(3) +
+              camera.latitude.toFixed(3) +
               "," +
-              p.longitude.toFixed(3) +
+              camera.longitude.toFixed(3) +
               " z" +
-              p.zoom,
+              camera.zoom.toFixed(2) +
+              " b" +
+              camera.bearing.toFixed(1) +
+              " p" +
+              camera.pitch.toFixed(1),
+          );
+        }}
+        onPress={(event) => {
+          setPress(
+            "Press: " + event.latitude.toFixed(3) + "," + event.longitude.toFixed(3),
           );
         }}
         style={{ height: 400, backgroundColor: "#e5e7eb" }}
-      />
+      >
+        <MapAttribution />
+      </MapView>
       <Text style={{ marginTop: 16, fontSize: 16, color: "#111827" }}>{status}</Text>
       <Text style={{ marginTop: 8, fontSize: 16, color: "#111827" }}>{region}</Text>
-      <Text style={{ marginTop: 8, fontSize: 12, color: "#6b7280" }}>
-        © OpenStreetMap contributors
-      </Text>
+      <Text style={{ marginTop: 8, fontSize: 16, color: "#111827" }}>{press}</Text>
+      <Text style={{ marginTop: 8, fontSize: 16, color: "#111827" }}>{turbo}</Text>
     </View>
   );
 }

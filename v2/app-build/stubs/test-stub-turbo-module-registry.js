@@ -46,6 +46,7 @@ function makeFakeSevyn() {
     _clipboard: "",
     _animatedCalls: [],
     _domCalls: [],
+    _mapCalls: [],
     clipboardRead() {
       return sevyn._clipboard;
     },
@@ -88,6 +89,31 @@ function makeFakeSevyn() {
             sevyn._domCalls.push(["getParentNode", node]);
             return node && node.parent ? node.parent : null;
           },
+        };
+      }
+      if (name === "SevynMaps") {
+        // Sevyn Maps S5: the host commands module (tag-first,
+        // synchronous). Records calls; getCamera answers the last
+        // setCamera so the round-trip is assertable.
+        return {
+          setCamera: (tag, latitude, longitude, zoom, bearing, pitch) => {
+            sevyn._mapCalls.push(["setCamera", tag, latitude, longitude, zoom]);
+            sevyn._mapCamera = { latitude, longitude, zoom, bearing, pitch };
+            return true;
+          },
+          setMarkers: (tag, markers) => {
+            sevyn._mapCalls.push(["setMarkers", tag, markers.length]);
+            return true;
+          },
+          getCamera: (tag) => {
+            sevyn._mapCalls.push(["getCamera", tag]);
+            return sevyn._mapCamera || null;
+          },
+          coordinateForPoint: (tag, x, y) => ({ latitude: y, longitude: x }),
+          pointForCoordinate: (tag, latitude, longitude) => ({
+            x: longitude,
+            y: latitude,
+          }),
         };
       }
       return undefined;
@@ -171,6 +197,39 @@ async function main() {
   check("NativeDOMCxx resolves via get() too", () => {
     const dom = registry.get("NativeDOMCxx");
     assert.equal(typeof dom.getParentNode, "function");
+  });
+
+  // --- Sevyn Maps S5: SevynMaps pass-through -----------------------------
+  check("SevynMaps passes through with the full shape", () => {
+    const maps = registry.getEnforcing("SevynMaps");
+    assert.equal(typeof maps.setCamera, "function");
+    assert.equal(typeof maps.setMarkers, "function");
+    assert.equal(typeof maps.getCamera, "function");
+    assert.equal(maps.setCamera(7, 17.98, -76.79, 12, 0, 0), true);
+    assert.equal(maps.setMarkers(7, [{ id: "a" }, { id: "b" }]), true);
+    assert.deepEqual(maps.getCamera(7), {
+      latitude: 17.98,
+      longitude: -76.79,
+      zoom: 12,
+      bearing: 0,
+      pitch: 0,
+    });
+    assert.deepEqual(maps.coordinateForPoint(7, -76.79, 17.98), {
+      latitude: 17.98,
+      longitude: -76.79,
+    });
+    assert.deepEqual(sevyn._mapCalls[0], ["setCamera", 7, 17.98, -76.79, 12]);
+  });
+  check("half-built SevynMaps falls back to the no-op Proxy", () => {
+    globalThis.Sevyn = {
+      getTurboModule: (name) =>
+        name === "SevynMaps" ? { setCamera: () => true } : undefined,
+    };
+    const maps = registry.getEnforcing("SevynMaps");
+    // The Proxy answers every method with a no-op function; the
+    // half-built host object would have returned true above.
+    assert.equal(maps.setCamera(7, 0, 0, 0, 0, 0), undefined);
+    globalThis.Sevyn = sevyn;
   });
 
   // --- without a host: the old no-op behaviour is preserved -------------

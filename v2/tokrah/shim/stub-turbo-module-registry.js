@@ -84,6 +84,23 @@ function hostModule(name) {
       if (typeof mod.getParentNode !== "function") return null;
       return mod;
     }
+    if (name === "SevynMaps") {
+      // Sevyn Maps S5: the host's commands TurboModule (setCamera /
+      // setMarkers / getCamera / coordinate conversion, tag-first,
+      // synchronous — see sevyn-fabric.cc). Passed through as-is;
+      // validate the full shape so a half-built host falls back to
+      // the no-op Proxy instead of throwing at first map use. The
+      // sevyn-map-view wrapper shape-checks again on its side.
+      if (
+        typeof mod.setCamera !== "function" ||
+        typeof mod.setMarkers !== "function" ||
+        typeof mod.getCamera !== "function" ||
+        typeof mod.coordinateForPoint !== "function" ||
+        typeof mod.pointForCoordinate !== "function"
+      )
+        return null;
+      return mod;
+    }
     if (name === "NativeReactNativeFeatureFlagsCxx") {
       // W5: the flags object, passed through as-is — the two methods
       // W5 flips must be functions; every other flag falls back to its
