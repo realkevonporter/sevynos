@@ -655,6 +655,7 @@ add_library(sevyn_fabric STATIC
   ../third_party/webpdec-impl.cc
   sevyn-http-fetch.cc
   sevyn-map-backend.cc
+  sevyn-map-view.cc
 )
 target_link_libraries(sevyn_fabric PUBLIC fabric PRIVATE PNG::PNG OpenSSL::SSL OpenSSL::Crypto)
 target_include_directories(sevyn_fabric PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
@@ -666,8 +667,10 @@ target_include_directories(sevyn_fabric PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
 # use; keep the two in sync if the SDK's vendor layout changes. The
 # core archive itself is built externally by build-fabric.sh and
 # merged into libfabric.a there (S1); this target only needs the
-# headers. Nothing references the backend yet (S3 owns it per
-# component tag), so the host link does not pull the core in.
+# headers. Since S3 the Fabric MapView sessions (sevyn-map-view.cc)
+# reference the backend, so the host link pulls the MapLibre core
+# in wholesale (the S1 whole-archive member) — the documented
+# binary growth.
 foreach(maplibre_inc
     include platform/default/include platform/linux/include src
     vendor/freetype/include vendor/harfbuzz/src vendor/kdbush.hpp/include

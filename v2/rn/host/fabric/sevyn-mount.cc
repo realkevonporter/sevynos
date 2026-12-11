@@ -22,6 +22,7 @@
 
 #include "common.h"
 #include "sevyn-image-manager.h"
+#include "sevyn-map-view.h"
 #include "sevyn-text-input.h"
 
 namespace sevyn::fabric {
@@ -70,9 +71,32 @@ bool nameIs(facebook::react::ComponentName name, const char* expected) {
 
 SevynMount::SevynMount(
     std::shared_ptr<SevynTextLayoutManager> textLayoutManager,
-    std::shared_ptr<SevynTextInputSessions> textInputSessions)
+    std::shared_ptr<SevynTextInputSessions> textInputSessions,
+    std::shared_ptr<SevynMapSessions> mapSessions)
     : textLayoutManager_(std::move(textLayoutManager)),
-      textInputSessions_(std::move(textInputSessions)) {}
+      textInputSessions_(std::move(textInputSessions)),
+      mapSessions_(std::move(mapSessions)) {}
+
+namespace {
+
+// Sync a MapView's session from a Create/Update mutation (Sevyn
+// Maps S3): props + laid-out frame size in, backend started /
+// camera moved / frame rendered inside the session. The emitter
+// rides the ShadowView, so onMapLoaded / onRegionChange fire on
+// the node's own emitter.
+void syncMapSession(
+    SevynMapSessions& sessions, const facebook::react::ShadowView& view) {
+  auto* props = dynamic_cast<const SevynMapProps*>(view.props.get());
+  if (props == nullptr)
+    return;
+  auto emitter =
+      std::dynamic_pointer_cast<const SevynMapEventEmitter>(view.eventEmitter);
+  sessions.syncFromProps(
+      view.tag, *props, (int)std::lround(view.layoutMetrics.frame.size.width),
+      (int)std::lround(view.layoutMetrics.frame.size.height), emitter);
+}
+
+} // namespace
 
 void SevynMount::setAnimatedOverride(
     facebook::react::Tag tag, const AnimatedOverride& override) {
@@ -103,6 +127,11 @@ void SevynMount::apply(const facebook::react::ShadowViewMutation::List& mutation
             textInputSessions_->syncFromProps(
                 view.tag, props->text, props->mostRecentEventCount);
         }
+        // Sevyn Maps S3: a MapView Create starts its map session
+        // (backend + first frame) when it arrives sized + styled.
+        if (isMapViewComponentName(view.componentName) &&
+            mapSessions_ != nullptr)
+          syncMapSession(*mapSessions_, view);
         break;
       }
       case Type::Delete: {
@@ -110,6 +139,10 @@ void SevynMount::apply(const facebook::react::ShadowViewMutation::List& mutation
         // the dropped field was focused). No-op for other components.
         if (textInputSessions_ != nullptr)
           textInputSessions_->eraseSession(mutation.oldChildShadowView.tag);
+        // Sevyn Maps S3: drop the map session (backend destroyed,
+        // SHM unlinked, frame id freed). No-op for other components.
+        if (mapSessions_ != nullptr)
+          mapSessions_->eraseSession(mutation.oldChildShadowView.tag);
         views_.erase(mutation.oldChildShadowView.tag);
         // Fix 1: a deleted view's scroll offset dies with it (a
         // remounted ScrollView starts at the top).
@@ -159,6 +192,12 @@ void SevynMount::apply(const facebook::react::ShadowViewMutation::List& mutation
             textInputSessions_->syncFromProps(
                 view.tag, props->text, props->mostRecentEventCount);
         }
+        // Sevyn Maps S3: a MapView Update syncs its session (first
+        // sized layout starts the backend; a camera/style/size
+        // change re-renders).
+        if (isMapViewComponentName(view.componentName) &&
+            mapSessions_ != nullptr)
+          syncMapSession(*mapSessions_, view);
         break;
       }
     }
@@ -950,6 +989,37 @@ void SevynMount::emitNode(
     // no-op for it.
     if (isTextInputComponentName(view.componentName))
       emitTextInput(view, absX, absY, radius, ops);
+
+    // Sevyn Maps S3: a MapView emits one MapFrame op naming its
+    // session's SHM segment — the live-video shape. The session
+    // (synced in apply) owns the backend that publishes frames
+    // there; the painter/presenter read the segment at paint time
+    // (S4). No session frame (unsized, unstyled, or no free frame
+    // id) emits nothing — the background rect above is the
+    // placeholder, as for a sourceless Image. Children still
+    // recurse below, so app chrome (attribution, pins) paints over
+    // the map.
+    if (isMapViewComponentName(view.componentName) &&
+        mapSessions_ != nullptr && frame.size.width > 0 &&
+        frame.size.height > 0) {
+      const SevynMapSession* session = mapSessions_->sessionFor(view.tag);
+      if (session != nullptr && session->backend != nullptr &&
+          !session->shmName.empty()) {
+        sevyn::DrawOp op;
+        op.kind = sevyn::DrawOp::Kind::MapFrame;
+        op.x = absX;
+        op.y = absY;
+        op.w = (float)frame.size.width;
+        op.h = (float)frame.size.height;
+        op.radius = radius;
+        op.asset = session->shmName;
+        op.nodeId = isPressable(view) ? (int)view.tag : -1;
+        logLine(
+            "FABRIC mount map tag=%d mapFrame asset=%s %.0fx%.0f",
+            (int)view.tag, op.asset.c_str(), (double)op.w, (double)op.h);
+        ops.push_back(op);
+      }
+    }
   }
 
   // Fix 1 — a ScrollView clips its children to its frame and shifts

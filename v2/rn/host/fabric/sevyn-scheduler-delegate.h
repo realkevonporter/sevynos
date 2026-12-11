@@ -39,9 +39,10 @@ namespace sevyn::fabric {
 
 class SevynSchedulerDelegate final : public facebook::react::SchedulerDelegate {
  public:
-  explicit SevynSchedulerDelegate(
+  SevynSchedulerDelegate(
       std::shared_ptr<SevynTextLayoutManager> textLayoutManager,
-      std::shared_ptr<SevynTextInputSessions> textInputSessions);
+      std::shared_ptr<SevynTextInputSessions> textInputSessions,
+      std::shared_ptr<SevynMapSessions> mapSessions);
   ~SevynSchedulerDelegate() override = default;
 
   SevynSchedulerDelegate(const SevynSchedulerDelegate&) = delete;
@@ -132,7 +133,8 @@ class SevynSchedulerDelegate final : public facebook::react::SchedulerDelegate {
   // runtime mutates them on keys, taps and commands.
   std::unique_ptr<SevynMount> mount_;
   PresentCallback present_;
-  // The TextInput command handler (W6), set by the runtime; empty
+  // The command handler (W6 TextInput, Sevyn Maps S3 setCamera),
+  // set by the runtime; empty
   // until then (commands are dropped, not queued).
   std::function<void(
       facebook::react::Tag, const std::string&, const folly::dynamic&)>
