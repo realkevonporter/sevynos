@@ -1,7 +1,8 @@
-// SevynOS v2 — Fabric apps sync test (Messages + Music + Maps).
+// SevynOS v2 — Fabric apps sync test (Messages + Music + Maps +
+// Settings).
 //
-// v2/apps/src/messages/, v2/apps/src/music/, and
-// v2/apps/src/maps/ are self-contained
+// v2/apps/src/messages/, v2/apps/src/music/, v2/apps/src/maps/,
+// and v2/apps/src/settings/ are self-contained
 // (Metro's watchFolders are [SRC_DIR, TOOLCHAIN, VENDOR], so a
 // Fabric app cannot import shared modules from elsewhere in the
 // repo tree). They therefore carry local copies of the small shared
@@ -39,6 +40,7 @@ function assertEqual(actual, expected, what) {
 const msg = path.join(apps, "messages");
 const music = path.join(apps, "music");
 const maps = path.join(apps, "maps");
+const settings = path.join(apps, "settings");
 
 const byteIdentical = [
   [msg, "cli.ts", path.join(apps, "cli.ts")],
@@ -60,6 +62,14 @@ const byteIdentical = [
   [maps, "icons.ts", path.join(apps, "icons.ts")],
   [maps, "tokens.js", path.join(repo, "rn", "renderer", "tokens.js")],
   [maps, "tokens.d.ts", path.join(repo, "rn", "renderer", "tokens.d.ts")],
+  // Settings (Fabric rebuild S1, 2026-12-11): same pattern, plus
+  // the audiod adapter its Sound pane drives.
+  [settings, "cli.ts", path.join(apps, "cli.ts")],
+  [settings, "icons.ts", path.join(apps, "icons.ts")],
+  [settings, "sevyn-audio.js", path.join(repo, "rn", "renderer", "sevyn-audio.js")],
+  [settings, "sevyn-audio.d.ts", path.join(repo, "rn", "renderer", "sevyn-audio.d.ts")],
+  [settings, "tokens.js", path.join(repo, "rn", "renderer", "tokens.js")],
+  [settings, "tokens.d.ts", path.join(repo, "rn", "renderer", "tokens.d.ts")],
 ];
 
 for (const [dir, copyName, canonical] of byteIdentical) {
@@ -96,6 +106,11 @@ assertEqual(
   normaliseTheme(read(path.join(maps, "theme.ts"))),
   normaliseTheme(read(path.join(apps, "theme.ts"))),
   "maps/theme.ts",
+);
+assertEqual(
+  normaliseTheme(read(path.join(settings, "theme.ts"))),
+  normaliseTheme(read(path.join(apps, "theme.ts"))),
+  "settings/theme.ts",
 );
 
 console.log("fabric sync: all copies match their canonicals");

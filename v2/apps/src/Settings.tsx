@@ -226,6 +226,22 @@ function readDisplayOutputsPref(): Record<string, string> {
   return map;
 }
 
+// Instant live-apply (S2): publish `settings.changed` after a
+// successful settings write so the shell (re-reads on render,
+// re-renders on status pushes) and apps (theme.useTheme) repaint
+// immediately while Settings stays open. Value carries key +
+// new value + nonce (statusd drops unchanged values); never a
+// secret — only appearance/display keys use this.
+function publishSettingChanged(key: string, value: string): void {
+  try {
+    if (typeof Sevyn.setStatus === "function") {
+      Sevyn.setStatus("settings.changed", key + "=" + value + ":" + Date.now());
+    }
+  } catch {
+    /* statusd unreachable: the write still persisted */
+  }
+}
+
 function writeDisplayOutputsPref(map: Record<string, string>): boolean {
   const value = Object.keys(map)
     .sort()
@@ -236,6 +252,7 @@ function writeDisplayOutputsPref(map: Record<string, string>): boolean {
   const { code } = runCli(
     "sevyn settings set displayOutputs " + (value === "" ? '""' : value),
   );
+  if (code === 0) publishSettingChanged("displayOutputs", value);
   return code === 0;
 }
 
@@ -1136,6 +1153,7 @@ export function Settings(): React.ReactElement {
   // closes — it does not apply while Settings stays open.
   function setWallpaperStyleTo(next: string): void {
     const { code } = runCli("sevyn settings set wallpaperStyle " + next);
+    if (code === 0) publishSettingChanged("wallpaperStyle", next);
     if (code !== 0) {
       setWallpaperMessage("Could not set the wallpaper style.");
       return;
@@ -1152,6 +1170,7 @@ export function Settings(): React.ReactElement {
 
   function setWallpaperColorTo(next: string): void {
     const { code } = runCli("sevyn settings set wallpaperColor " + next);
+    if (code === 0) publishSettingChanged("wallpaperColor", next);
     if (code !== 0) {
       setWallpaperMessage("Could not set the wallpaper color.");
       return;
@@ -1170,6 +1189,7 @@ export function Settings(): React.ReactElement {
   // wallpaper — the shell and Files pick it up when Settings closes.
   function setAccentTo(next: string): void {
     const { code } = runCli("sevyn settings set accent " + next);
+    if (code === 0) publishSettingChanged("accent", next);
     if (code !== 0) {
       setAccentMessage("Could not set the accent.");
       return;
@@ -1190,6 +1210,7 @@ export function Settings(): React.ReactElement {
   // launch (theme.useTheme reads the mode once on mount).
   function setThemeModeTo(next: string): void {
     const { code } = runCli("sevyn settings set mode " + next);
+    if (code === 0) publishSettingChanged("mode", next);
     if (code !== 0) {
       setModeMessage("Could not set the mode.");
       return;
@@ -1212,6 +1233,7 @@ export function Settings(): React.ReactElement {
   // at startup, when the display may be present.
   function setDisplayModeTo(next: string): void {
     const { code } = runCli("sevyn settings set displayMode " + next);
+    if (code === 0) publishSettingChanged("displayMode", next);
     if (code !== 0) {
       setDisplayMessage("Could not set the display mode.");
       return;
@@ -1234,6 +1256,7 @@ export function Settings(): React.ReactElement {
 
   function setDisplaySideTo(next: string): void {
     const { code } = runCli("sevyn settings set displaySide " + next);
+    if (code === 0) publishSettingChanged("displaySide", next);
     if (code !== 0) {
       setDisplayMessage("Could not set the display side.");
       return;

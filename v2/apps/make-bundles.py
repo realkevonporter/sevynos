@@ -239,6 +239,10 @@ def main():
                     help="terminal app.hbc (defaults to the template)")
     ap.add_argument("--settings-hbc", default=None,
                     help="settings app.hbc (defaults to the template)")
+    ap.add_argument("--settings-fabric", action="store_true",
+                    help="ship Settings as the Fabric (React Native) "
+                    "app (v2/apps/src/settings/); only the nightly "
+                    "(genesis) image passes this flag")
     ap.add_argument("--files-hbc", default=None,
                     help="files app.hbc (defaults to the template)")
     ap.add_argument("--browser-hbc", default=None,
@@ -273,6 +277,16 @@ def main():
     ap.add_argument("--trusted-keys-dir", required=True)
     ap.add_argument("--test-bundles-dir", default=None)
     args = ap.parse_args()
+
+    if args.settings_fabric:
+        # Settings RN rebuild (2026-12-11): in-image Fabric app,
+        # Metro-bundled by the genesis image like Music.
+        OVERRIDES["settings"] = {
+            **OVERRIDES["settings"],
+            "renderer": "fabric",
+            "version": "2.0.0",
+            "singleInstance": True,
+        }
 
     if args.browser_native:
         # Native browser (PR 2): the dock launches the stock native

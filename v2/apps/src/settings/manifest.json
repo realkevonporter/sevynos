@@ -1,0 +1,10 @@
+{
+  "color": "#6b7280",
+  "glyph": "S",
+  "id": "settings",
+  "name": "Settings",
+  "permissions": ["cli.exec", "status.read"],
+  "renderer": "fabric",
+  "singleInstance": true,
+  "version": "2.0.0"
+}

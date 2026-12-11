@@ -265,18 +265,30 @@ export interface AppTheme {
 }
 
 /**
- * The app theme, read once on mount: the mode + accent from the
- * settings store. No live subscription exists yet — a mode or
- * accent change in Settings applies on the app's next launch
- * (same rule as the Browser palette). App bodies pick their pair
+ * The app theme: mode + accent from the settings store, read on
+ * mount and re-read on every status push — Settings publishes
+ * `settings.changed` after each write, so changes apply
+ * instantly OS-wide (S2). App bodies pick their pair
  * from `colors` (colors.appBody, colors.surface, colors.
  * textPrimary, …) and never hardcode a light fill.
  */
 export function useTheme(): AppTheme {
-  const [mode] = React.useState<ThemeMode>(() => readThemeMode());
-  const [accent] = React.useState<FileIconAccent>(() =>
+  const [mode, setMode] = React.useState<ThemeMode>(() => readThemeMode());
+  const [accent, setAccent] = React.useState<FileIconAccent>(() =>
     normalizeAccent(readAccentSetting()),
   );
+  // Instant live-apply (Settings RN rebuild S2): Settings publishes
+  // `settings.changed` after every settings write; re-read mode +
+  // accent on any status push so a theme/accent change repaints
+  // this app immediately, Settings still open — no relaunch.
+  React.useEffect(() => {
+    if (typeof Sevyn.onStatus !== "function") return undefined;
+    Sevyn.onStatus(() => {
+      setMode(readThemeMode());
+      setAccent(normalizeAccent(readAccentSetting()));
+    });
+    return undefined;
+  }, []);
   return {
     mode,
     colors: tokens.color[mode],

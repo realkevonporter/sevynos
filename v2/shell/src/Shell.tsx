@@ -540,11 +540,10 @@ export function Shell(): React.ReactElement {
       snap.lastEvent.id === launching
     );
 
-  // Wallpaper: re-read on every render, so a style picked in
-  // Settings applies when Settings closes (its STOPPED event
-  // re-renders the shell). Not instant while Settings stays open —
-  // the renderer has no proven effect/timer flush to poll on, and
-  // no renderer settings store is in scope for this port.
+  // Wallpaper: re-read on every render; Settings publishes
+  // `settings.changed` after each write and the status
+  // subscription above re-renders the shell, so a style picked
+  // in Settings applies instantly while Settings stays open (S2).
   const wallpaperStyle = normalizeWallpaperStyle(readSetting("wallpaperStyle"));
   const wallpaperColor = normalizeWallpaperColor(readSetting("wallpaperColor"));
   // Onboarding (OB-1): first-run setup always paints over the
@@ -555,9 +554,8 @@ export function Shell(): React.ReactElement {
   // onboarding panel tints over it.
   const wallpaperStyleForPaint = onboardingDone ? wallpaperStyle : "frost";
   const variant = wallpaperVariantFor(wallpaperStyleForPaint, wallpaperColor);
-  // Accent (folder/file icon colour): re-read on every render, so
-  // a choice picked in Settings applies when Settings closes, the
-  // same as the wallpaper above.
+  // Accent (folder/file icon colour): re-read on every render,
+  // instant via `settings.changed` like the wallpaper above.
   const accent = normalizeAccent(readSetting("accent"));
   // Mode (surface (i)): the `mode` setting (dark default, light |
   // dark — sevyn.c, unconsumed until this PR). The Control Center's
@@ -568,6 +566,8 @@ export function Shell(): React.ReactElement {
 
   function onModeChange(next: ShellMode): void {
     Sevyn.exec("sevyn settings set mode " + next);
+    // Instant live-apply (S2): apps re-read theme on this push.
+    Sevyn.setStatus("settings.changed", "mode=" + next + ":" + Date.now());
     setModeTick((t) => t + 1);
   }
 
