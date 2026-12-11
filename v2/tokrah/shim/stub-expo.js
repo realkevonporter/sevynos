@@ -14,6 +14,7 @@
 // standing pattern for missing native surface (a throw at load time
 // would kill the mount for modules that call it at module scope).
 "use strict";
+const React = require("react");
 const { AppRegistry, View } = require("react-native");
 // Fabric (Tokrah launch, throw #10): requireNativeView renders the
 // vendored View, not a raw host string — the Fabric view-config
@@ -53,15 +54,47 @@ module.exports = {
   // host there are no native views: return a component that renders
   // its children in a plain View.
   requireNativeView: () => {
-    const React = require("react");
     return function SevynNativeView(props) {
       return React.createElement(View, props);
     };
   },
   requireNativeViewManager: () => {
-    const React = require("react");
     return function SevynNativeView(props) {
       return React.createElement(View, props);
     };
+  },
+  // Event hooks (expo-modules-core surface TokrahVideo uses for the
+  // expo-video player). Missing exports crashed every VIDEO reel
+  // with "undefined is not a function" (finish-line, 2026-12-10).
+  // Real subscription semantics: subscribe via the emitter's
+  // addListener when it has one (the W7 expo-video player will),
+  // remove on unmount; an inert stub player simply never emits.
+  useEventListener: (emitter, eventName, listener) => {
+    React.useEffect(() => {
+      if (!emitter || typeof emitter.addListener !== "function") return undefined;
+      const subscription = emitter.addListener(eventName, listener);
+      return () => {
+        if (subscription && typeof subscription.remove === "function") {
+          subscription.remove();
+        } else if (typeof emitter.removeListener === "function") {
+          emitter.removeListener(eventName, listener);
+        }
+      };
+    }, [emitter, eventName, listener]);
+  },
+  useEvent: (emitter, eventName, initialValue) => {
+    const [value, setValue] = React.useState(initialValue);
+    React.useEffect(() => {
+      if (!emitter || typeof emitter.addListener !== "function") return undefined;
+      const subscription = emitter.addListener(eventName, (event) => {
+        setValue(event);
+      });
+      return () => {
+        if (subscription && typeof subscription.remove === "function") {
+          subscription.remove();
+        }
+      };
+    }, [emitter, eventName]);
+    return value;
   },
 };

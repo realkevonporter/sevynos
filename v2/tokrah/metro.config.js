@@ -181,6 +181,11 @@ const DEDICATED = {
   "expo-linking": "stub-expo-linking.js",
   "expo-widgets": "stub-expo-widgets.js",
   "react-native-vision-camera": "stub-vision-camera.js",
+  // The real Skia package throws at module scope (no native JSI
+  // bindings on SevynOS); Tokrah's CreateFlow always mounts the
+  // Skia editor loader, so the unmapped import crashed every /post
+  // open. Stub until the W7 Skia port (finish-line, 2026-12-10).
+  "@shopify/react-native-skia": "stub-skia.js",
   "expo-glass-effect": "stub-expo-glass-effect.js",
   "expo-font": "stub-expo-font.js",
   "expo-splash-screen": "stub-expo-splash-screen.js",
