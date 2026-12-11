@@ -2159,6 +2159,52 @@ check("settings: relay agent pairing dialog + remote audit badge", () => {
   );
 });
 
+// Gap unit 20: the Launcher deep-links to a Settings pane through
+// the `settings.section` status key (the Messages openRoom
+// pattern). The manifest grants status.read (make-bundles.py), so
+// the key is modelled with that permission here.
+check("settings: launcher section key opens the pane, unknown id ignored", () => {
+  const handler = (cmd) => {
+    if (cmd === "sevyn update status") return "0\nversion=1 channel=nightly active=A\n";
+    if (cmd === "sevyn ai list") return "0\nselected=echo-ai backends=echo-ai,plan-ai\n";
+    if (cmd === "sevyn code status")
+      return "0\nrunning: yes\nserving: yes\nversion: 4.105.0\nterminal-shell: /usr/local/bin/sevyn\n";
+    if (cmd === "sevyn ai relay status")
+      return "0\nrelay agent: disabled\nagent: not running\npaired: unpaired\ndaemon relay: off\n";
+    return "0\n";
+  };
+  loadAs(
+    {
+      id: "settings",
+      name: "Settings",
+      color: "#6b7280",
+      glyph: "S",
+      permissions: ["cli.exec", "status.read"],
+    },
+    settingsBundle,
+    handler,
+  );
+  // Default pane is Wi-Fi.
+  let texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(texts.includes("Wi-Fi"), "wifi pane shown by default");
+  // The shell sets the key, then launches (or focuses) Settings:
+  // the pane switches without a reload, and the key clears.
+  Sevyn.setStatus("settings.section", "appearance");
+  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(
+    texts.some((t) => t.includes("Choose the desktop wallpaper.")),
+    "appearance pane shown, texts=" + JSON.stringify(texts),
+  );
+  assert.equal(Sevyn.getStatus()["settings.section"], "", "key cleared after consuming");
+  // An unknown pane id is ignored — the pane stays put.
+  Sevyn.setStatus("settings.section", "no-such-pane");
+  texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(
+    texts.some((t) => t.includes("Choose the desktop wallpaper.")),
+    "unknown id leaves the pane alone",
+  );
+});
+
 check("files: lists a real directory, navigates into it", () => {
   const handler = (cmd) => {
     // P2 facelift: Files reads the mode on mount — the checks

@@ -12,13 +12,17 @@
 // user type the punctuation. Keywords extend a target beyond its
 // title (e.g. Appearance answers "wallpaper" and "dark").
 //
-// The settings index is the REAL section headings from
-// v2/apps/src/Settings.tsx (in file order) — nothing invented.
-// Wallpaper is NOT a section: it is a control inside Appearance, so
-// "wallpaper" is a keyword on Appearance. The actions index is the
-// system menu verbatim (v2/shell/src/system-menu.ts SYSTEM_MENU_ITEMS),
-// so Shell.tsx dispatches a search action through the same switch
-// as the menu pick.
+// The settings index is the REAL nav panes from
+// v2/apps/src/Settings.tsx (NAV_GROUPS) — nothing invented. Each
+// target carries its pane id, so a setting result deep-links to
+// its pane (gap unit 20) instead of opening Settings on the
+// default Wi-Fi pane. Wallpaper is NOT a pane: it is a control
+// inside Appearance, so "wallpaper" is a keyword on Appearance.
+// "About This SevynOS" is NOT a setting target either: it is
+// already an action below, with the identical title. The actions
+// index is the system menu verbatim (v2/shell/src/system-menu.ts
+// SYSTEM_MENU_ITEMS), so Shell.tsx dispatches a search action
+// through the same switch as the menu pick.
 
 export type SearchKind = "app" | "file" | "setting" | "action";
 
@@ -32,6 +36,10 @@ export interface SearchResult {
   subtitle: string;
   // App id (for iconPath) | "file" | "folder" | "setting" | "action".
   icon: string;
+  // Settings pane id (setting results only) — the Launcher hands
+  // it to Shell, which sets the `settings.section` status key
+  // before launching Settings.
+  pane?: string;
 }
 
 export interface SearchGroups {
@@ -59,43 +67,100 @@ function matches(title: string, keywords: string[], q: string): boolean {
   return keywords.some((k) => norm(k).includes(nq) || nq.includes(norm(k)));
 }
 
-// The real Settings sections, in file order (Settings.tsx headings):
-// Wi-Fi (L1359), Update channel (L1458), Date & Time (L1482),
-// Sevyn Code (L1587), AI assistant (L1605), AI relay (L1846),
-// Relay agent (L2087), AI activity (L2431), Power (L2465),
-// Appearance (L2531), Displays (L2612). Ids are lowercase hyphen
-// slugs; every target carries at least one keyword.
+// The real Settings panes (Settings.tsx NAV_GROUPS). Ids are
+// lowercase hyphen slugs; titles are the nav labels verbatim, so
+// the result reads the same as the pane it opens; every target
+// carries at least one keyword and its pane id.
 export const SETTING_TARGETS: Array<{
   id: string;
   title: string;
   keywords: string[];
+  pane: string;
 }> = [
-  { id: "wi-fi", title: "Wi-Fi", keywords: ["network", "wireless"] },
+  { id: "wi-fi", title: "Wi-Fi", keywords: ["network", "wireless"], pane: "wifi" },
   {
     id: "update-channel",
-    title: "Update channel",
+    title: "Update Channel",
     keywords: ["update", "channel", "release"],
+    pane: "channel",
   },
-  { id: "date-time", title: "Date & Time", keywords: ["clock", "timezone", "time"] },
-  { id: "sevyn-code", title: "Sevyn Code", keywords: ["code", "ide", "developer"] },
-  { id: "ai-assistant", title: "AI assistant", keywords: ["ai", "assistant", "chat"] },
-  { id: "ai-relay", title: "AI relay", keywords: ["ai", "relay", "remote"] },
-  { id: "relay-agent", title: "Relay agent", keywords: ["relay", "agent"] },
+  {
+    id: "date-time",
+    title: "Date & Time",
+    keywords: ["clock", "timezone", "time"],
+    pane: "datetime",
+  },
+  {
+    id: "sevyn-code",
+    title: "Sevyn Code",
+    keywords: ["code", "ide", "developer"],
+    pane: "code",
+  },
+  {
+    id: "ai-assistant",
+    title: "AI Assistant",
+    keywords: ["ai", "assistant", "chat"],
+    pane: "ai",
+  },
+  {
+    id: "ai-relay",
+    title: "AI Relay",
+    keywords: ["ai", "relay", "remote"],
+    pane: "relay",
+  },
+  {
+    id: "relay-agent",
+    title: "Relay Agent",
+    keywords: ["relay", "agent"],
+    pane: "agent",
+  },
   {
     id: "ai-activity",
-    title: "AI activity",
+    title: "AI Activity",
     keywords: ["ai", "activity", "audit", "history"],
+    pane: "activity",
   },
-  { id: "power", title: "Power", keywords: ["battery", "sleep", "shutdown"] },
+  {
+    id: "power",
+    title: "Power",
+    keywords: ["battery", "sleep", "shutdown"],
+    pane: "power",
+  },
   {
     id: "appearance",
     title: "Appearance",
     keywords: ["theme", "mode", "wallpaper", "accent", "dark", "light"],
+    pane: "appearance",
   },
   {
     id: "displays",
     title: "Displays",
     keywords: ["screen", "monitor", "hdmi", "resolution"],
+    pane: "displays",
+  },
+  {
+    id: "sound",
+    title: "Sound",
+    keywords: ["volume", "audio", "speaker"],
+    pane: "sound",
+  },
+  {
+    id: "notifications",
+    title: "Notifications",
+    keywords: ["notification", "banner", "do not disturb"],
+    pane: "notifications",
+  },
+  {
+    id: "privacy",
+    title: "Privacy & Security",
+    keywords: ["passcode", "password", "security", "lock"],
+    pane: "privacy",
+  },
+  {
+    id: "accessibility",
+    title: "Accessibility",
+    keywords: ["accessibility", "text scaling", "contrast"],
+    pane: "accessibility",
   },
 ];
 
@@ -145,6 +210,7 @@ export function searchSync(
         title: s.title,
         subtitle: "Settings",
         icon: "setting",
+        pane: s.pane,
       })),
     actions: ACTION_TARGETS.filter((a) => matches(a.title, a.keywords, q))
       .slice(0, MAX_ACTION_RESULTS)

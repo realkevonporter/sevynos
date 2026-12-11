@@ -109,8 +109,8 @@ check("searchSync: settings match by title and keyword", () => {
 
 // searchSync: settings cap at 4.
 check("searchSync: settings cap at 4", () => {
-  // "a" hits many settings by title/keyword (Update channel,
-  // Date & Time, AI assistant, AI relay, Relay agent, AI activity,
+  // "a" hits many settings by title/keyword (Update Channel,
+  // Date & Time, AI Assistant, AI Relay, Relay Agent, AI Activity,
   // Appearance, Displays, ...).
   const groups = engine.searchSync("a", APPS);
   assert.equal(groups.settings.length, 4);
@@ -181,6 +181,52 @@ check("SETTING_TARGETS: ids are slugs, titles are the real sections", () => {
     assert.ok(target.title.length > 0);
     assert.ok(target.keywords.length >= 1);
   }
+});
+
+// Gap unit 20: every setting result carries its Settings pane id,
+// and the index covers every Settings nav pane except About (which
+// is an action, not a setting — same title, "About This SevynOS").
+// Titles are the nav labels verbatim.
+check("SETTING_TARGETS: every target deep-links to a real pane", () => {
+  const panes = [
+    "about",
+    "datetime",
+    "channel",
+    "code",
+    "wifi",
+    "relay",
+    "ai",
+    "agent",
+    "activity",
+    "appearance",
+    "displays",
+    "power",
+    "sound",
+    "notifications",
+    "privacy",
+    "accessibility",
+  ];
+  const indexed = engine.SETTING_TARGETS.map((t) => t.pane);
+  for (const pane of panes) {
+    if (pane === "about") {
+      assert.ok(!indexed.includes("about"), "about stays an action, not a setting");
+    } else {
+      assert.ok(indexed.includes(pane), pane + " indexed");
+    }
+  }
+  for (const target of engine.SETTING_TARGETS) {
+    assert.ok(panes.includes(target.pane), target.id + " pane is a real pane");
+  }
+  const appearance = engine.searchSync("appearance", APPS);
+  const result = appearance.settings.find((r) => r.id === "appearance");
+  assert.ok(result, "appearance result present");
+  assert.equal(result.title, "Appearance");
+  assert.equal(result.pane, "appearance");
+  const privacy = engine.searchSync("privacy", APPS);
+  const privacyResult = privacy.settings.find((r) => r.id === "privacy");
+  assert.ok(privacyResult, "privacy result present");
+  assert.equal(privacyResult.title, "Privacy & Security");
+  assert.equal(privacyResult.pane, "privacy");
 });
 
 check("ACTION_TARGETS: ids match the system-menu ids", () => {

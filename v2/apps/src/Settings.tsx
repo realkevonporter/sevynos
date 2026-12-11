@@ -100,6 +100,7 @@ import {
   useTheme,
 } from "./theme";
 import { SevynAudio } from "../../rn/renderer/sevyn-audio";
+import { subscribeStatus, getStatusSnapshot } from "../../rn/renderer/sevyn-renderer";
 
 function readWallpaperStyle(): string {
   const { out } = runCli("sevyn settings get wallpaperStyle");
@@ -829,6 +830,37 @@ export function Settings(): React.ReactElement {
   // (it comes first, and the mockup shows it selected). About is
   // read lazily on first pick (see selectPane), never on mount.
   const [pane, setPane] = React.useState<PaneId>("wifi");
+  // Launcher deep-link (gap unit 20): the shell sets the
+  // `settings.section` status key to a pane id before launching
+  // Settings — on mount (fresh launch) and while running (a
+  // single-instance focus). Read through the renderer's status
+  // store (the Music mini-player pattern): the store owns the
+  // single onStatus handler, so an app must never register its
+  // own — and the store flushes synchronously, so the pane
+  // switches on the very same present as the key arriving. Needs
+  // the `status.read` manifest permission (make-bundles.py):
+  // without it getStatus() returns {} and no push ever arrives.
+  // An unknown id is ignored and the key is left, like Messages
+  // leaves an unloaded room. A known id selects its pane and
+  // clears the key so it fires once.
+  const sectionSnapshot = React.useSyncExternalStore(
+    subscribeStatus,
+    getStatusSnapshot,
+  ) as { "settings.section"?: string };
+  const sectionId = sectionSnapshot["settings.section"] ?? null;
+  React.useEffect(() => {
+    if (!sectionId) return;
+    const valid = NAV_GROUPS.some((g) => g.items.some((it) => it.id === sectionId));
+    if (!valid) return;
+    selectPane(sectionId as PaneId);
+    try {
+      if (typeof Sevyn.setStatus === "function") Sevyn.setStatus("settings.section", "");
+    } catch {
+      /* the key clears on the next mount if the set fails */
+    }
+    // selectPane is stable for this component (defined below).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sectionId]);
   const [navSearch, setNavSearch] = React.useState<string>("");
   const [about, setAbout] = React.useState<AboutInfo | null>(null);
   // Sound: the hardware Master level, read back from audiod on

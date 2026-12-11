@@ -97,6 +97,9 @@ export const NOTIFICATION_KEYS = {
   bannerEngaged: "notifications.bannerEngaged",
   // RoomId — overlay sets; Messages consumes + clears.
   openRoom: "messages.openRoom",
+  // Settings pane id — shell sets (Launcher deep-link, gap unit
+  // 20); Settings consumes + clears.
+  settingsSection: "settings.section",
   // Focused app id ("" on desktop) — shell publishes on focus change.
   focusedApp: "shell.focusedApp",
   // App id (e.g. "solitaire") — `sevyn net download` SETs it.
