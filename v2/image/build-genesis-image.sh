@@ -1143,6 +1143,26 @@ python3 "$ROOT/image/copy-closure.py" \
   "$CODE_SERVER_DIR/lib/node:/usr/share/sevyn/code-server/lib/node" \
   "$CHROMIUM_DIR/chrome:/usr/share/sevyn/chromium/chrome"
 
+# Strip debug info from the staged first-party binaries (2026-12-11
+# GF65 ESP refusal: sevyn-rn-host shipped unstripped at 408 MB —
+# debug sections from the statically linked Hermes/Fabric libs —
+# making the initramfs 620 MiB; the updater's ESP peak check then
+# refused every apply on the 1152 MiB ESP, silently). Staged copies
+# only; --strip-debug keeps the symbol table for crash traces.
+# Measured on the 5e875cf nightly: rn-host 408,413,024 B raw /
+# 142,360,119 B gz -> 29,855,048 B raw / 11,313,776 B gz.
+for _bin in sevyn-rn-host sevyn-compositor sevyn-relay sevyn-browser \
+    sevyn-statusd sevyn-status-client sevyn-loader sevyn-appd \
+    sevyn-mountd sevyn-aid sevyn-updated sevyn sevyn-camd \
+    sevyn-audiod sevyn-videod; do
+  strip --strip-debug "$STAGE/usr/local/bin/$_bin" 2>/dev/null || true
+done
+strip --strip-debug "$STAGE/usr/share/sevyn/code-server/lib/node" 2>/dev/null || true
+for _bin in muse-ai openai-ai gemini-ai; do
+  strip --strip-debug "$STAGE/usr/share/sevyn/ai/backends/$_bin" 2>/dev/null || true
+done
+echo "staged binaries stripped (sevyn-rn-host now $(stat -c %s "$STAGE/usr/local/bin/sevyn-rn-host") bytes)"
+
 # ffmpeg shared libraries (videod): the copy-closure above staged
 # videod's binary + its SYSTEM libs (the ffmpeg prefix was on the
 # loader's path via --extra-lib-dir, so the listing resolved on any
@@ -2611,6 +2631,18 @@ grep -q "SEVYN RECOVERY READY" "$STAGE/init" || { echo "error: staged init has n
 echo "Genesis init verified: sevyn.recovery=1 entry + recovery console present"
 
 (cd "$STAGE" && find . | cpio -o -H newc 2>/dev/null | gzip -9 >"$OUT/initramfs.cpio.gz")
+
+# Initramfs size budget (2026-12-11): the updater's ESP peak check
+# refuses when old boot set + new initramfs temp + 32 MiB margin
+# exceeds the 1152 MiB ESP — at 620 MiB the GF65 refused silently.
+# Fail the build instead of shipping an un-installable nightly.
+INITRAMFS_BYTES=$(stat -c %s "$OUT/initramfs.cpio.gz")
+INITRAMFS_BUDGET=$((560 * 1024 * 1024))
+echo "initramfs size: $INITRAMFS_BYTES bytes (budget $INITRAMFS_BUDGET)"
+if [ "$INITRAMFS_BYTES" -gt "$INITRAMFS_BUDGET" ]; then
+  echo "error: initramfs $INITRAMFS_BYTES bytes exceeds the $INITRAMFS_BUDGET-byte budget — the ESP sync would refuse it on-device" >&2
+  exit 1
+fi
 
 # M7: the GPT USB-boot disk image (ESP + data partition) — built
 # rootless by make-disk-image.py from the kernel + initramfs just
