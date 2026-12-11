@@ -25,6 +25,9 @@
 // the segment names, magic and sizes, so the painter and the daemon
 // can never drift apart.
 #include "../../video/video-frame.h"
+// Map frame segments: the canonical constants live in
+// v2/map/map-frame.h (same header the MapLibre backend uses).
+#include "../../map/map-frame.h"
 
 namespace sevyn {
 
@@ -125,6 +128,20 @@ bool isLiveVideoName(const std::string& name) {
   if (name == kRemoteVideoShmName)
     return true;
   const std::string prefix(VIDEO_SHM_PREFIX);
+  if (name.rfind(prefix, 0) != 0)
+    return false;
+  std::string id = name.substr(prefix.size());
+  if (id.size() != 1 || id[0] < '1' || id[0] > '4')
+    return false;
+  return true;
+}
+
+// A legal map SHM name: /sevyn-map-<id> with id 1..4 (the MapLibre
+// backend's per-map segments). Same allow-list rule as video: the
+// painter opens ONLY these names for a MapFrame op, so a stale or
+// hostile asset can never point it at a foreign segment.
+bool isLiveMapName(const std::string& name) {
+  const std::string prefix(MAP_SHM_PREFIX);
   if (name.rfind(prefix, 0) != 0)
     return false;
   std::string id = name.substr(prefix.size());
@@ -1027,6 +1044,41 @@ uint64_t Painter::liveSurfaceSeq(LiveSurface& s) {
     s.seqSeen = seq;
     s.lastAdvanceMs = now;
   } else if (s.lastAdvanceMs != 0 && now - s.lastAdvanceMs > 1000) {
+    if (s.staticFrame) {
+      // A still map is the normal state, not a stall: dropping the
+      // mapping here would blank/repaint a static map every second.
+      // The one real hazard is a replaced segment (MapView unmount
+      // unlinks, remount recreates under the same name) leaving this
+      // mapping on the old, unlinked segment painting a stale map
+      // forever. Inode-check instead: same segment, keep painting
+      // and check again in a second; a different segment, adopt it
+      // in place (no seq-0 blip, no blank present).
+      s.lastAdvanceMs = now;
+      int fd = shm_open(s.name.c_str(), O_RDONLY, 0);
+      if (fd < 0)
+        return seq; // unmounted, not yet remounted: keep last frame
+      struct stat cur {};
+      struct stat nxt {};
+      bool same = s.fd >= 0 && fstat(s.fd, &cur) == 0 &&
+                  fstat(fd, &nxt) == 0 && cur.st_dev == nxt.st_dev &&
+                  cur.st_ino == nxt.st_ino;
+      if (same) {
+        close(fd);
+        return seq;
+      }
+      void* map = mmap(nullptr, s.shmSize, PROT_READ, MAP_SHARED, fd, 0);
+      if (map == MAP_FAILED) {
+        close(fd);
+        return seq;
+      }
+      liveSurfaceClose(s);
+      s.fd = fd;
+      s.map = map;
+      s.seqSeen = 0;
+      s.seq = 0;
+      s.current = -1;
+      return liveSurfaceSeq(s);
+    }
     // No new frame for a second: the segment may have been replaced
     // (daemon restart) while this mapping points at the old, unlinked
     // one. Drop it and re-open on the next call; the cached frame
@@ -1120,6 +1172,43 @@ const Painter::ImagePixels* Painter::liveVideoPixels(
 std::unordered_map<std::string, uint64_t> Painter::liveVideoSeqs() {
   std::unordered_map<std::string, uint64_t> out;
   for (auto& kv : liveVideos_)
+    out[kv.first] = liveSurfaceSeq(kv.second);
+  return out;
+}
+
+Painter::LiveSurface* Painter::liveMapSurface(const std::string& name) {
+  auto it = liveMaps_.find(name);
+  if (it != liveMaps_.end())
+    return &it->second;
+  if (!isLiveMapName(name))
+    return nullptr;
+  if (liveMaps_.size() >= MAP_MAX_MAPS)
+    return nullptr;
+  auto inserted = liveMaps_.emplace(
+      name, LiveSurface(name, MAP_FRAME_MAGIC, MAP_FRAME_MAX_W,
+                        MAP_FRAME_MAX_H, MAP_SHM_SIZE,
+                        /*staticFrame=*/true));
+  return &inserted.first->second;
+}
+
+uint64_t Painter::liveMapSeq(const std::string& name) {
+  LiveSurface* s = liveMapSurface(name);
+  if (!s)
+    return 0;
+  return liveSurfaceSeq(*s);
+}
+
+const Painter::ImagePixels* Painter::liveMapPixels(
+    const std::string& name) {
+  LiveSurface* s = liveMapSurface(name);
+  if (!s)
+    return nullptr;
+  return liveSurfacePixels(*s);
+}
+
+std::unordered_map<std::string, uint64_t> Painter::liveMapSeqs() {
+  std::unordered_map<std::string, uint64_t> out;
+  for (auto& kv : liveMaps_)
     out[kv.first] = liveSurfaceSeq(kv.second);
   return out;
 }
@@ -1450,6 +1539,21 @@ void Painter::drawLiveVideoImage(const DrawOp& op) {
   blitRgba(img->rgba, img->w, img->h, op);
 }
 
+void Painter::drawMapFrame(const DrawOp& op) {
+  // Same contract as drawLiveVideoImage: no frame yet (map not
+  // started, or the first render has not landed) draws nothing —
+  // the app's placeholder behind it stays visible. An asset that
+  // is not a legal map segment name paints nothing:
+  // liveMapPixels() returns nullptr for it, so a stale asset can
+  // never point the painter at a foreign segment. The op radius
+  // masks the corners in blitRgba, like every live surface.
+  const ImagePixels* img = liveMapPixels(op.asset);
+  if (!img || img->w <= 0 || img->h <= 0 || img->rgba == nullptr ||
+      !pixels_)
+    return;
+  blitRgba(img->rgba, img->w, img->h, op);
+}
+
 void Painter::paint(const std::vector<DrawOp>& ops) {
   if (!pixels_)
     return;
@@ -1472,6 +1576,9 @@ void Painter::paint(const std::vector<DrawOp>& ops) {
         break;
       case DrawOp::Kind::LiveVideoImage:
         drawLiveVideoImage(op);
+        break;
+      case DrawOp::Kind::MapFrame:
+        drawMapFrame(op);
         break;
       case DrawOp::Kind::PushClip: {
         // Keep the whole stack: clipCoverage intersects every

@@ -979,6 +979,51 @@ void GenesisPresenter::drawQuad(float x0, float y0, float x1, float y1,
   glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 }
 
+void GenesisPresenter::drawLiveQuad(const DrawOp& op,
+                                    const Painter::ImagePixels* img,
+                                    const float* proj) {
+  if (!img || img->w <= 0 || img->h <= 0 || img->rgba == nullptr)
+    return;
+  if (!liveTex_) {
+    glGenTextures(1, &liveTex_);
+    glBindTexture(GL_TEXTURE_2D, liveTex_);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  } else {
+    glBindTexture(GL_TEXTURE_2D, liveTex_);
+  }
+  glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, img->w, img->h, 0, GL_RGBA,
+               GL_UNSIGNED_BYTE, img->rgba);
+  glUseProgram(progTex_);
+  glUniformMatrix4fv(texProj_, 1, GL_FALSE, proj);
+  glUniform4f(texTint_, 1, 1, 1, 1);
+  glUniform1f(texMode_, 1.0f);
+  // borderRadius on the image: mask the quad to the rounded rect
+  // in the tex shader (avatars / photos / live previews / map
+  // frames round exactly like a View background).
+  glUniform4f(texRect_, op.x, op.y, op.w, op.h);
+  glUniform1f(texRadius_, clampRadius(op.radius, op.w, op.h));
+  glActiveTexture(GL_TEXTURE0);
+  glBindTexture(GL_TEXTURE_2D, liveTex_);
+  applyClip();
+  glBindBuffer(GL_ARRAY_BUFFER, vbo_);
+  glEnableVertexAttribArray((GLuint)texPos_);
+  glVertexAttribPointer((GLuint)texPos_, 2, GL_FLOAT, GL_FALSE,
+                        4 * sizeof(float), (void*)0);
+  glEnableVertexAttribArray((GLuint)texUv_);
+  glVertexAttribPointer((GLuint)texUv_, 2, GL_FLOAT, GL_FALSE,
+                        4 * sizeof(float), (void*)(2 * sizeof(float)));
+  float u0 = 0, v0 = 0, u1 = 1, v1 = 1;
+  if (op.cover)
+    coverUv(op.w, op.h, img->w, img->h, u0, v0, u1, v1);
+  drawQuad(op.x, op.y, op.x + op.w, op.y + op.h, u0, v0, u1, v1);
+  glDisableVertexAttribArray((GLuint)texPos_);
+  glDisableVertexAttribArray((GLuint)texUv_);
+}
+
 bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
                               Painter& textSource) {
   if (!ok_)
@@ -1200,111 +1245,24 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
         break;
       }
       case DrawOp::Kind::LiveImage: {
-        // Same quad as a static image, but the texture is the live
-        // camera frame, re-uploaded on every present: the frame
-        // changes, so it must never go through the path-keyed cache
-        // (and a static image's texture would show a stale frame).
-        // No frame yet: draw nothing, like the CPU painter.
-        const Painter::ImagePixels* img = textSource.liveCameraPixels();
-        if (!img || img->w <= 0 || img->h <= 0 || img->rgba == nullptr)
-          break;
-        if (!liveTex_) {
-          glGenTextures(1, &liveTex_);
-          glBindTexture(GL_TEXTURE_2D, liveTex_);
-          glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-          glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-          glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S,
-                          GL_CLAMP_TO_EDGE);
-          glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T,
-                          GL_CLAMP_TO_EDGE);
-        } else {
-          glBindTexture(GL_TEXTURE_2D, liveTex_);
-        }
-        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, img->w, img->h, 0, GL_RGBA,
-                     GL_UNSIGNED_BYTE, img->rgba);
-        glUseProgram(progTex_);
-        glUniformMatrix4fv(texProj_, 1, GL_FALSE, proj);
-        glUniform4f(texTint_, 1, 1, 1, 1);
-        glUniform1f(texMode_, 1.0f);
-        // borderRadius on the image: mask the quad to the
-        // rounded rect in the tex shader (avatars / photos /
-        // live previews round exactly like a View background).
-        glUniform4f(texRect_, op.x, op.y, op.w, op.h);
-        glUniform1f(texRadius_, clampRadius(op.radius, op.w, op.h));
-        glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, liveTex_);
-        applyClip();
-        glBindBuffer(GL_ARRAY_BUFFER, vbo_);
-        glEnableVertexAttribArray((GLuint)texPos_);
-        glVertexAttribPointer((GLuint)texPos_, 2, GL_FLOAT, GL_FALSE,
-                              4 * sizeof(float), (void*)0);
-        glEnableVertexAttribArray((GLuint)texUv_);
-        glVertexAttribPointer((GLuint)texUv_, 2, GL_FLOAT, GL_FALSE,
-                              4 * sizeof(float),
-                              (void*)(2 * sizeof(float)));
-        float u0 = 0, v0 = 0, u1 = 1, v1 = 1;
-        if (op.cover)
-          coverUv(op.w, op.h, img->w, img->h, u0, v0, u1, v1);
-        drawQuad(op.x, op.y, op.x + op.w, op.y + op.h, u0, v0, u1, v1);
-        glDisableVertexAttribArray((GLuint)texPos_);
-        glDisableVertexAttribArray((GLuint)texUv_);
+        // Live camera frame; no frame yet draws nothing, like the
+        // CPU painter.
+        drawLiveQuad(op, textSource.liveCameraPixels(), proj);
         break;
       }
       case DrawOp::Kind::LiveVideoImage: {
-        // Same quad as the live camera frame, but the pixels come
-        // from a video surface (videod SHM segment, or the calls
-        // /sevyn-remote-video segment) selected by the op's asset.
-        // The frame is re-uploaded into the shared live texture on
-        // every present, right before its quad is drawn — so several
-        // video ops in one present each show their own frame, and a
-        // camera op in the same present is unaffected. No frame yet:
-        // draw nothing, like the CPU painter.
-        const Painter::ImagePixels* img =
-            textSource.liveVideoPixels(op.asset);
-        if (!img || img->w <= 0 || img->h <= 0 || img->rgba == nullptr)
-          break;
-        if (!liveTex_) {
-          glGenTextures(1, &liveTex_);
-          glBindTexture(GL_TEXTURE_2D, liveTex_);
-          glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-          glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-          glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S,
-                          GL_CLAMP_TO_EDGE);
-          glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T,
-                          GL_CLAMP_TO_EDGE);
-        } else {
-          glBindTexture(GL_TEXTURE_2D, liveTex_);
-        }
-        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, img->w, img->h, 0, GL_RGBA,
-                     GL_UNSIGNED_BYTE, img->rgba);
-        glUseProgram(progTex_);
-        glUniformMatrix4fv(texProj_, 1, GL_FALSE, proj);
-        glUniform4f(texTint_, 1, 1, 1, 1);
-        glUniform1f(texMode_, 1.0f);
-        // borderRadius on the image: mask the quad to the
-        // rounded rect in the tex shader (avatars / photos /
-        // live previews round exactly like a View background).
-        glUniform4f(texRect_, op.x, op.y, op.w, op.h);
-        glUniform1f(texRadius_, clampRadius(op.radius, op.w, op.h));
-        glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, liveTex_);
-        applyClip();
-        glBindBuffer(GL_ARRAY_BUFFER, vbo_);
-        glEnableVertexAttribArray((GLuint)texPos_);
-        glVertexAttribPointer((GLuint)texPos_, 2, GL_FLOAT, GL_FALSE,
-                              4 * sizeof(float), (void*)0);
-        glEnableVertexAttribArray((GLuint)texUv_);
-        glVertexAttribPointer((GLuint)texUv_, 2, GL_FLOAT, GL_FALSE,
-                              4 * sizeof(float),
-                              (void*)(2 * sizeof(float)));
-        float u0 = 0, v0 = 0, u1 = 1, v1 = 1;
-        if (op.cover)
-          coverUv(op.w, op.h, img->w, img->h, u0, v0, u1, v1);
-        drawQuad(op.x, op.y, op.x + op.w, op.y + op.h, u0, v0, u1, v1);
-        glDisableVertexAttribArray((GLuint)texPos_);
-        glDisableVertexAttribArray((GLuint)texUv_);
+        // Video surface selected by the op's asset (videod SHM
+        // segment, or the calls /sevyn-remote-video segment); an
+        // illegal name or no frame yet draws nothing.
+        drawLiveQuad(op, textSource.liveVideoPixels(op.asset), proj);
+        break;
+      }
+      case DrawOp::Kind::MapFrame: {
+        // Sevyn Maps S4: native map frame selected by the op's
+        // asset (/sevyn-map-<id>, id 1..4 — the painter's
+        // allow-list); an illegal name or no frame yet draws
+        // nothing, like the CPU painter.
+        drawLiveQuad(op, textSource.liveMapPixels(op.asset), proj);
         break;
       }
       case DrawOp::Kind::PushClip: {

@@ -143,6 +143,24 @@ class Painter {
   uint64_t liveVideoSeq(const std::string& name);
   const ImagePixels* liveVideoPixels(const std::string& name);
   std::unordered_map<std::string, uint64_t> liveVideoSeqs();
+  // Live map frames (Sevyn Maps S4: the MapLibre backend's SHM
+  // framebuffers, same 64-byte header + RGBA layout, magic
+  // SEVYNMAP — see v2/map/map-frame.h): one surface per SHM name,
+  // at most 4. liveMapSeq(name) / liveMapPixels(name) mirror the
+  // video pair for the named segment; an unknown name (anything
+  // but /sevyn-map-<id> with id 1..4) returns 0 / nullptr and
+  // opens nothing. A map frame is static between camera moves, so
+  // its surface does not take the video stall path (which would
+  // drop the mapping and force a repaint every second on a still
+  // map): on a stall it inode-checks the segment instead — same
+  // segment, keep painting; replaced segment (MapView remount),
+  // adopt the new one. liveMapSeqs() reports the current sequence
+  // of every map surface opened so far, keyed by SHM name — the
+  // Wayland client polls it to re-present when a map frame
+  // advances (camera move, tile load).
+  uint64_t liveMapSeq(const std::string& name);
+  const ImagePixels* liveMapPixels(const std::string& name);
+  std::unordered_map<std::string, uint64_t> liveMapSeqs();
 
  private:
   void fillRect(float x, float y, float w, float h, uint32_t color,
@@ -158,6 +176,7 @@ class Painter {
   void drawImage(const DrawOp& op);
   void drawLiveImage(const DrawOp& op);
   void drawLiveVideoImage(const DrawOp& op);
+  void drawMapFrame(const DrawOp& op);
   // Bilinear blit of an in-memory RGBA buffer into the op's box
   // (premultiplied-alpha interpolation, same as drawImage). Shared
   // by the cached-image path and the live-frame path so the two
@@ -325,12 +344,13 @@ class Painter {
   struct LiveSurface {
     LiveSurface() = default;
     LiveSurface(std::string name, uint64_t magic, int maxW, int maxH,
-                size_t shmSize)
+                size_t shmSize, bool staticFrame = false)
         : name(std::move(name)),
           magic(magic),
           maxW(maxW),
           maxH(maxH),
-          shmSize(shmSize) {}
+          shmSize(shmSize),
+          staticFrame(staticFrame) {}
     std::string name; // SHM name, e.g. "/sevyn-camera-frame"
     uint64_t magic = 0;
     int maxW = 0, maxH = 0;
@@ -343,6 +363,10 @@ class Painter {
     uint64_t seq = 0;      // sequence of the last copied frame
     uint64_t seqSeen = 0;  // sequence last observed (stale check)
     long long lastAdvanceMs = 0;
+    // Static-frame surface (map): a still frame is the normal
+    // state, not a stall. On the 1 s no-advance check the segment
+    // is inode-compared instead of dropped (see liveSurfaceSeq).
+    bool staticFrame = false;
   };
   // The camera is one instance (behaviour unchanged from the old
   // single LiveFrame client: same lazy open, same <=2/s retry,
@@ -355,6 +379,9 @@ class Painter {
   // ids 1..4 plus the calls remote-video segment; a 5th distinct
   // name never opens).
   std::unordered_map<std::string, LiveSurface> liveVideos_;
+  // Map surfaces, keyed by SHM name (at most 4 — the backend
+  // serves ids 1..4; a 5th distinct name never opens).
+  std::unordered_map<std::string, LiveSurface> liveMaps_;
   mutable ImagePixels liveImageScratch_;
   bool liveSurfaceOpen(LiveSurface& s);
   void liveSurfaceClose(LiveSurface& s);
@@ -369,6 +396,10 @@ class Painter {
   // is a legal video segment and the map has room; nullptr when the
   // name is not a video segment or the map is full (max 4).
   LiveSurface* liveVideoSurface(const std::string& name);
+  // Look up a map surface by SHM name, creating it when the name
+  // is a legal map segment and the map has room; nullptr when the
+  // name is not a map segment or the map is full (max 4).
+  LiveSurface* liveMapSurface(const std::string& name);
 };
 
 } // namespace sevyn
