@@ -396,6 +396,16 @@ cmake --build "$BUILD_DIR" --target fabric sevyn_fabric --parallel "$JOBS"
 # own compilers, and env does not override preset cache variables.
 # Invocation shape is the spike's proven one (cd into the source, plain
 # --preset, no -S/-B overrides).
+# A CI cache restored on a different runner carries a CMakeCache.txt
+# whose source dir is that runner's absolute path; the preset configure
+# then refuses ("does not match the source ... used to generate
+# cache"). Drop a stale build dir and configure fresh.
+if [ -f "$MAPLIBRE_BUILD_DIR/CMakeCache.txt" ] && \
+   ! grep -qx "CMAKE_HOME_DIRECTORY:INTERNAL=$MAPLIBRE_DIR" \
+       "$MAPLIBRE_BUILD_DIR/CMakeCache.txt"; then
+  echo "maplibre build dir is from another path; reconfiguring fresh"
+  rm -rf "$MAPLIBRE_BUILD_DIR"
+fi
 (cd "$MAPLIBRE_DIR" && \
   cmake --preset linux-opengl \
     -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++)
