@@ -65,6 +65,12 @@ struct SevynMapMarker {
   uint32_t color = 0;
 };
 
+// One route polyline point (S6 directions).
+struct SevynMapRoutePoint {
+  double latitude = 0.0;
+  double longitude = 0.0;
+};
+
 class SevynMapBackend {
  public:
   explicit SevynMapBackend(SevynMapBackendOptions options);
@@ -130,6 +136,15 @@ class SevynMapBackend {
   // one-shot style mutation).
   void setMarkers(std::vector<SevynMapMarker> markers);
 
+  // Replace the route polyline (S6 directions): a GeoJSON
+  // LineString layer with a white casing under the coloured line,
+  // the Apple/Google route shape. Fewer than 2 points clears it.
+  // color 0xRRGGBBAA (0 = the default route blue); width in device
+  // pixels (<= 0 = 6). Applied like the markers: backend state,
+  // re-applied on style reload, pins re-applied above it.
+  void setRoute(std::vector<SevynMapRoutePoint> points, uint32_t color,
+                float width);
+
   const std::string& shmName() const;
   // Frames published so far (0 before the first renderFrame()).
   uint64_t frameNo() const;
@@ -137,6 +152,8 @@ class SevynMapBackend {
  private:
   // Push the marker set into the loaded style (see the .cc).
   void applyMarkers();
+  // Push the route polyline into the loaded style (see the .cc).
+  void applyRoute();
 
   struct Impl;
   std::unique_ptr<Impl> impl_;

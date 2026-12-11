@@ -12,9 +12,13 @@ in apps.ts and the image build does not pass --solitaire-hbc. Passing
 --solitaire-hbc here builds solitaire.sevyn as a standalone bundle
 with the same manifest fields; that is how the Store bundle is built.
 Maps is the second standalone Store app (same pattern): not in
-apps.ts, built only when --maps-hbc is passed, permissions
-["cli.exec", "browser"] for the WebView. The image build never
-passes --maps-hbc, so no maps bundle is baked into the image.
+apps.ts, built only when --maps-hbc is passed. Since the S6 RN
+rebuild it is a Fabric app (v2/apps/src/maps/, native MapLibre
+surface): renderer "fabric", version 2.0.0, permissions
+["cli.exec"] — the native surface fetches tiles host-side and the
+interim service calls ride `sevyn net fetch`, so `browser` is
+dropped. The image build never passes --maps-hbc, so no maps
+bundle is baked into the image.
 Messages is the third standalone Store app (same pattern): not in
 apps.ts, built only when --messages-hbc is passed, permissions
 ["cli.exec", "browser"], renderer "fabric" for the Fabric port. The
@@ -410,23 +414,28 @@ def main():
             # image build never passes it, so no maps bundle is
             # baked into the image. Manifest fields mirror the stock
             # fields; colour/glyph must match the Store listing.
+            # renderer "fabric" + version 2.0.0: the S6 RN rebuild
+            # (native MapLibre, no WebView) — permissions drop
+            # "browser" (tiles fetch host-side; interim services
+            # ride `sevyn net fetch` through cli.exec).
             manifest = {
                 "id": "maps",
                 "name": "Maps",
-                "version": "1.0.0",
+                "version": "2.0.0",
                 "entry": "app.hbc",
                 "color": "#15803d",
                 "glyph": "M",
                 "system": False,
                 "protected": False,
                 "singleInstance": True,
-                "permissions": ["cli.exec", "browser"],
+                "permissions": ["cli.exec"],
+                "renderer": "fabric",
                 "bundleHash": sha256_hex(hbc_for["maps"]),
             }
             write_bundle(out_dir / "maps.sevyn", manifest,
                          hbc_for["maps"])
             print("  maps.sevyn (standalone Store app, unsigned, "
-                  "system=False, perms=['cli.exec', 'browser'])")
+                  "system=False, perms=['cli.exec'], renderer=fabric)")
 
         if args.messages_hbc:
             # Standalone Store app (Kevon, 2026-12-08): Messages is

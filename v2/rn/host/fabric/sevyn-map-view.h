@@ -190,6 +190,10 @@ struct SevynMapSession {
   bool dirty = false;
   bool regionDirty = false;
   std::vector<SevynMapMarker> markers;
+  // S6 route polyline, same keep-across-recreate discipline.
+  std::vector<SevynMapRoutePoint> route;
+  uint32_t routeColor = 0;
+  float routeWidth = 6.0f;
   // The node's emitter, refreshed on every props sync so gesture
   // and tick events fire on the current node.
   std::shared_ptr<const SevynMapEventEmitter> emitter;
@@ -246,6 +250,16 @@ class SevynMapSessions {
   bool setMarkers(
       facebook::react::Tag tag,
       std::vector<SevynMapMarker> markers,
+      const std::shared_ptr<const SevynMapEventEmitter>& emitter);
+
+  // The setRoute command / TurboModule call: replace `tag`'s
+  // route polyline and re-render (fewer than 2 points clears it).
+  // Same keep-before-load discipline as setMarkers.
+  bool setRoute(
+      facebook::react::Tag tag,
+      std::vector<SevynMapRoutePoint> points,
+      uint32_t color,
+      float width,
       const std::shared_ptr<const SevynMapEventEmitter>& emitter);
 
   // --- S5 host-side gesture ownership ----------------------------

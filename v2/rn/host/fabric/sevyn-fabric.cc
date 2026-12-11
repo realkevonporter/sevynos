@@ -561,9 +561,30 @@ std::vector<SevynMapMarker> parseMarkers(const folly::dynamic& value) {
   return markers;
 }
 
-// Sevyn Maps S3/S5: the MapView commands. setCamera args are
+// Sevyn Maps S6: parse a JS route ([{latitude, longitude}...],
+// the wrapper's setRoute shape). Malformed points are skipped.
+std::vector<SevynMapRoutePoint> parseRoutePoints(
+    const folly::dynamic& value) {
+  std::vector<SevynMapRoutePoint> points;
+  if (!value.isArray())
+    return points;
+  for (const auto& entry : value) {
+    if (!entry.isObject())
+      continue;
+    SevynMapRoutePoint point;
+    point.latitude =
+        entry.count("latitude") ? dynamicAsDouble(entry["latitude"], 0) : 0;
+    point.longitude =
+        entry.count("longitude") ? dynamicAsDouble(entry["longitude"], 0) : 0;
+    points.push_back(point);
+  }
+  return points;
+}
+
+// Sevyn Maps S3/S5/S6: the MapView commands. setCamera args are
 // [latitude, longitude, zoom, bearing, pitch]; setMarkers args
-// are [markers] (the S5 JS wrapper's Commands). The session moves
+// are [markers]; setRoute args are [points, color, width] (the JS
+// wrapper's Commands). The session moves
 // the native camera / replaces the pins, re-renders
 // synchronously, and fires onRegionChange for a camera move; the
 // mount re-presents so the MapFrame op and pixels follow without
@@ -594,6 +615,13 @@ void handleMapCommand(
   } else if (command == "setMarkers") {
     handled =
         impl.mapSessions->setMarkers(tag, parseMarkers(args[0]), emitter);
+  } else if (command == "setRoute") {
+    const uint32_t color =
+        args.size() >= 2 ? (uint32_t)dynamicAsDouble(args[1], 0) : 0;
+    const float width =
+        args.size() >= 3 ? (float)dynamicAsDouble(args[2], 6) : 6.0f;
+    handled = impl.mapSessions->setRoute(
+        tag, parseRoutePoints(args[0]), color, width, emitter);
   }
   if (handled && impl.delegate)
     impl.delegate->represent();
@@ -948,7 +976,8 @@ FabricRuntime::FabricRuntime(
           // MapView's commands; everything else is TextInput's.
           // Routed by command name (the handlers themselves verify
           // the node's component).
-          if (command == "setCamera" || command == "setMarkers")
+          if (command == "setCamera" || command == "setMarkers" ||
+              command == "setRoute")
             handleMapCommand(*impl, tag, command, args);
           else
             handleTextInputCommand(*impl, tag, command, args);
@@ -1241,6 +1270,44 @@ facebook::jsi::Value FabricRuntime::getTurboModule(
               impl->mapSessions->setMarkers(
                   (facebook::react::Tag)numberArg(args, count, 0, 0),
                   std::move(markers), nullptr);
+          if (ok && impl->delegate)
+            impl->delegate->represent();
+          return jsi::Value(ok);
+        });
+    setMethod(
+        "setRoute", 4,
+        [impl = impl_.get(), numberArg](
+            jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+            size_t count) {
+          std::vector<SevynMapRoutePoint> points;
+          if (count >= 2 && args[1].isObject()) {
+            jsi::Object object = args[1].getObject(rt);
+            if (object.isArray(rt)) {
+              jsi::Array array = object.getArray(rt);
+              const size_t length = array.length(rt);
+              for (size_t i = 0; i < length; ++i) {
+                jsi::Value entry = array.getValueAtIndex(rt, i);
+                if (!entry.isObject())
+                  continue;
+                jsi::Object obj = entry.getObject(rt);
+                SevynMapRoutePoint point;
+                jsi::Value lat = obj.getProperty(rt, "latitude");
+                if (lat.isNumber())
+                  point.latitude = lat.asNumber();
+                jsi::Value lng = obj.getProperty(rt, "longitude");
+                if (lng.isNumber())
+                  point.longitude = lng.asNumber();
+                points.push_back(point);
+              }
+            }
+          }
+          const uint32_t color =
+              (uint32_t)numberArg(args, count, 2, 0);
+          const float width = (float)numberArg(args, count, 3, 6);
+          const bool ok = impl->mapSessions != nullptr &&
+              impl->mapSessions->setRoute(
+                  (facebook::react::Tag)numberArg(args, count, 0, 0),
+                  std::move(points), color, width, nullptr);
           if (ok && impl->delegate)
             impl->delegate->represent();
           return jsi::Value(ok);

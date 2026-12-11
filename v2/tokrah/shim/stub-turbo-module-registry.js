@@ -94,6 +94,7 @@ function hostModule(name) {
       if (
         typeof mod.setCamera !== "function" ||
         typeof mod.setMarkers !== "function" ||
+        typeof mod.setRoute !== "function" ||
         typeof mod.getCamera !== "function" ||
         typeof mod.coordinateForPoint !== "function" ||
         typeof mod.pointForCoordinate !== "function"
