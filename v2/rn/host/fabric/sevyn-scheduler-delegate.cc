@@ -85,6 +85,12 @@ bool SevynSchedulerDelegate::scrollAt(float x, float y, float dx, float dy) {
   return true;
 }
 
+facebook::react::Tag SevynSchedulerDelegate::hitTest(float x, float y) const {
+  if (!mount_)
+    return 0;
+  return mount_->hitTest(x, y);
+}
+
 void SevynSchedulerDelegate::schedulerDidFinishTransaction(
     const std::shared_ptr<const facebook::react::MountingCoordinator>& mountingCoordinator) {
   // Observation only — never pull here (see the header). The surface

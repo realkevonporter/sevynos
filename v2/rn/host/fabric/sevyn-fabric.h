@@ -158,8 +158,11 @@ class FabricRuntime {
   // `type` is the host's pointer type ("button" / "motion" from
   // Wayland, "down" / "up" / "move" from a headless input file);
   // `button` is the button number, `pressed` whether it is held.
-  // The target is resolved with Meta's own hit-testing
-  // (UIManager::findNodeAtPoint on the current shadow tree), then the
+  // The target is resolved by the mount's hit-test in painted
+  // coordinates (host-side scroll offsets subtracted — the shadow
+  // tree's contentOffset never commits a gesture scroll, so Meta's
+  // findNodeAtPoint, kept as the fallback, would hit-test the
+  // unscrolled layout), then the
   // event goes through PointerEventsProcessor (hover + pointer
   // events) AND the target's TouchEventEmitter (topTouchStart/End —
   // what the JS responder system, and Pressable's onPress, run on).

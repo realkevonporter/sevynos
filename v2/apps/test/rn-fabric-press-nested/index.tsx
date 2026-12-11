@@ -11,6 +11,7 @@ function App(): React.ReactElement {
   const [responderLog, setResponderLog] = React.useState("responder: -");
   const [scrollY, setScrollY] = React.useState(0);
   const [inScroll, setInScroll] = React.useState(0);
+  const [deepInScroll, setDeepInScroll] = React.useState(0);
 
   return (
     <View style={{ flex: 1, padding: 16, backgroundColor: "#f9fafb" }}>
@@ -46,9 +47,7 @@ function App(): React.ReactElement {
             alignItems: "center",
           }}
         >
-          <Text style={{ fontSize: 15, fontWeight: "bold", color: "#ffffff" }}>
-            N
-          </Text>
+          <Text style={{ fontSize: 15, fontWeight: "bold", color: "#ffffff" }}>N</Text>
         </View>
       </Pressable>
       <Text style={{ marginTop: 8, fontSize: 15 }}>Nested: {nested}</Text>
@@ -72,9 +71,7 @@ function App(): React.ReactElement {
         </Text>
       </View>
       <Text style={{ marginTop: 8, fontSize: 15 }}>{responderLog}</Text>
-      <Text style={{ marginTop: 8, fontSize: 15 }}>
-        scrollY: {Math.round(scrollY)}
-      </Text>
+      <Text style={{ marginTop: 8, fontSize: 15 }}>scrollY: {Math.round(scrollY)}</Text>
       <ScrollView
         onScroll={(e) => setScrollY(e.nativeEvent.contentOffset.y)}
         scrollEventThrottle={16}
@@ -107,6 +104,23 @@ function App(): React.ReactElement {
             <Text style={{ fontSize: 15 }}>Item {i}</Text>
           </View>
         ))}
+        {/* Below the fold: only reachable after scrolling the list.
+            The pressables hit-test regression fixture — a tap here
+            after scrolling must fire (it hit-tested against the
+            unscrolled layout before the mount hit-test fix). */}
+        <Pressable
+          onPress={() => setDeepInScroll(deepInScroll + 1)}
+          style={{
+            height: 44,
+            backgroundColor: "#db2777",
+            justifyContent: "center",
+            alignItems: "center",
+          }}
+        >
+          <Text style={{ fontSize: 15, fontWeight: "bold", color: "#ffffff" }}>
+            DeepInScroll: {deepInScroll}
+          </Text>
+        </Pressable>
       </ScrollView>
     </View>
   );

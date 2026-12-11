@@ -158,6 +158,23 @@ class SevynMount {
   // a vertical one dy only.
   bool scrollByTag(facebook::react::Tag tag, float dx, float dy);
 
+  // Pressables hit-test fix — resolve a screen point to the mounted
+  // view under it, in the SAME coordinate space emitNode paints in:
+  // walk the retained views_ tree topmost-first (reverse paint
+  // order), subtracting each enclosing ScrollView's host-side scroll
+  // offset (scrollOffsets_) and honouring its clip frame, plus
+  // pointerEvents and hitSlop from props. This is the tap-path twin
+  // of collectScrollViewsAtPoint (which already subtracts the offset
+  // for drag targeting). It exists because the shadow tree cannot
+  // answer this: a gesture scroll never commits contentOffset into
+  // the shadow ScrollViewState (see scrollOffsets_ below), so Meta's
+  // findNodeAtPoint hit-tests against the UNSCROLLED layout and a
+  // tap on a pressable that scrolled into view lands on whatever
+  // sits at that screen position unscrolled. Returns the hit tag,
+  // or 0 when nothing is hit (the caller falls back to
+  // findNodeAtPoint).
+  facebook::react::Tag hitTest(float x, float y) const;
+
  private:
   struct MountedView {
     facebook::react::ShadowView view;
@@ -243,6 +260,23 @@ class SevynMount {
       float offsetX,
       float offsetY,
       std::vector<facebook::react::Tag>& chain) const;
+
+  // One node of the hitTest walk (see hitTest above). `offsetX/Y`
+  // is the absolute origin of `tag`'s mounted parent, including
+  // ancestor ScrollViews' offsets — the same accumulation emitNode
+  // and collectScrollViewsAtPoint do. Children are tried in reverse
+  // paint order (topmost first); a ScrollView's children are only
+  // tried when the point is inside its frame (paint clips them
+  // there), with the host-side offset subtracted. A plain View does
+  // not clip, so its children are tried whenever the point is
+  // inside its overflow frame (a child may overflow its parent —
+  // the vendored findNodeAtPoint rule). Returns the hit tag or 0.
+  facebook::react::Tag hitTestNode(
+      facebook::react::Tag tag,
+      float x,
+      float y,
+      float offsetX,
+      float offsetY) const;
 
   std::unordered_map<facebook::react::Tag, MountedView> views_;
   // W5: per-tag animated overrides (see setAnimatedOverride). Applied
