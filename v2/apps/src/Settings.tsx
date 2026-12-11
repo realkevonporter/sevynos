@@ -19,7 +19,7 @@
 // `SETTINGS channel=<c>` after every apply, `sevyn ai select`
 // still logs `SETTINGS ai=<id>`, and the pane titles keep the
 // strings the e2e checks assert on ("Channel: nightly", "AI:
-// echo-ai", "Relay: off", "Shut Down", "Restart", "Scan").
+// gemini-ai", "Relay: off", "Shut Down", "Restart", "Scan").
 //
 // SIDEBAR GEOMETRY — the e2e harness clicks nav rows by these
 // coordinates (window coords = app coords + 40px title bar):

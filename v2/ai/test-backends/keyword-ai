@@ -1,5 +1,6 @@
 #!/bin/sh
-# echo-ai — the default AI backend (stub for the M4.5 proof).
+# keyword-ai — TEST-ONLY backend fixture (not shipped in the OS
+# image; staged only by the M4.5/M5 proof images and test-aid.py).
 #
 # Keyword parsing, one task line on stdin, action lines on stdout,
 # then END. Understands:

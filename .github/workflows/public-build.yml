@@ -160,7 +160,7 @@ jobs:
           Files opens real directories. Sevyn Code is baked in and
           serving on the machine; its terminal defaults to `sevyn`.
           AI is baked in through the connector: any AI plugs in via
-          `sevyn ai` (echo-ai and plan-ai ship as stubs) and drives
+          `sevyn ai` (gemini/muse/openai backends) and drives
           the system through permissions — launch apps, change system
           values. Pick the AI in Settings; an action outside its
           grant is refused, never executed.
@@ -296,7 +296,7 @@ jobs:
             Browser are real system apps now, and Sevyn Code is baked
             into the image and paints in a window through Chromium.
             AI is baked in through the connector: `sevyn ai` plugs an
-            AI in (echo-ai and plan-ai ship as stubs) and drives the
+            AI in (gemini/muse/openai backends) and drives the
             system through permissions; pick the AI in Settings.
             M7: the image boots on
             real hardware — sevynos.img.gz is a GPT USB-boot disk image

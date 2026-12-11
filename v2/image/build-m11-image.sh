@@ -701,8 +701,9 @@ cp "$BUILD_TMP/trusted-keys/"*.pub "$STAGE/usr/share/sevyn/trusted-keys/"
 cp "$BUILD_TMP/trusted-update-keys/trusted-update-keys.json" "$STAGE/usr/share/sevyn/trusted-update-keys.json"
 cp "$OUT/os-version" "$STAGE/usr/share/sevyn/os-version"
 
-# The AI connector (M4.5): the grant + the stub backends. The
-# backends are plain executables; their ids are their filenames.
+# The AI connector (M4.5): the grant + the backend limits files.
+# The model backend binaries are staged above; no stub backends
+# ship. Backends are plain executables; ids are their filenames.
 # (cp -a keeps the +x bit the daemon's scan requires.)
 cp -a "$ROOT/ai/backends/"* "$STAGE/usr/share/sevyn/ai/backends/"
 cp "$ROOT/ai/grant.json" "$STAGE/usr/share/sevyn/ai/grant.json"
