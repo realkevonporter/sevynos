@@ -3655,6 +3655,14 @@ const flushSync = () => {
 check(
   "files: right-click a row selects it and opens the Genesis menu; Copy and Delete act on it",
   () => {
+    // Stateful file clipboard, like the selection-header and
+    // keyboard checks above: Files re-reads `sevyn files clipboard`
+    // on every menu open (the per-open refresh), so the mock must
+    // round-trip a `clipboard set` the way
+    // /data/.files-clipboard.json does on the device — a canned
+    // "empty" reads as another window clearing the clipboard and
+    // Paste stays disabled after Copy.
+    let clipboard = null;
     const handler = (cmd) => {
       // P2 facelift: Files reads the mode on mount — the checks
       // stage light, so the light-mode pins below (body #f9fafb,
@@ -3665,12 +3673,17 @@ check(
         return "0\nd m4-files-test\nf slot-state.json\n";
       if (cmd === "sevyn files volumes")
         return "0\n/\tInternal Drive\t0\t1000000\t500000\n";
-      if (cmd === "sevyn files clipboard") return "0\nempty\n";
+      if (cmd === "sevyn files clipboard")
+        return "0\n" + (clipboard === null ? "empty\n" : clipboard + "\n");
       if (
         cmd ===
         'sevyn files clipboard set copy "/data/m4-files-test" "m4-files-test" directory'
-      )
+      ) {
+        clipboard =
+          '{"kind":"copy","sourcePath":"/data/m4-files-test",' +
+          '"sourceName":"m4-files-test","sourceKind":"directory"}';
         return "0\nclipboard set: copy m4-files-test\n";
+      }
       if (cmd === 'sevyn files delete "/data/slot-state.json"')
         return "0\ndeleted /data/slot-state.json\n";
       return "1\nerror: no such directory\n";
