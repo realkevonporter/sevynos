@@ -299,4 +299,178 @@ check("isWon: only a full set of foundations wins", () => {
   assert.equal(sol.isWon(sol.newGame(1)), false);
 });
 
+// --- Drag-and-drop / stack depth / sounds (2026-12-11 upgrade) ---
+// Window 800x500 (the app default): stock at x16, waste x120,
+// foundations right-aligned from x376, tableau columns pitch 112
+// from x16, top row y52, tableau y172.
+
+check("movingCards: waste/foundation/tableau runs, face-down refused", () => {
+  const game = fixedState();
+  assert.deepEqual(
+    sol.movingCards(game, { kind: "waste" }).map((c) => c.id),
+    ["3S"],
+  );
+  assert.deepEqual(
+    sol.movingCards(game, { kind: "foundation", index: 0 }).map((c) => c.id),
+    ["2S"],
+  );
+  assert.deepEqual(
+    sol.movingCards(game, { kind: "tableau", column: 0, index: 1 }).map((c) => c.id),
+    ["KH"],
+  );
+  assert.equal(sol.movingCards(game, { kind: "tableau", column: 0, index: 0 }), null);
+  assert.equal(sol.movingCards(game, { kind: "tableau", column: 2, index: 0 }), null);
+  assert.equal(sol.movingCards(game, { kind: "foundation", index: 1 }), null);
+});
+
+check("validDropTargets: only legal piles glow", () => {
+  const game = fixedState();
+  // Waste 3S: onto the spade foundation (A,2) and onto Q♦? No —
+  // 3 needs a red 4. Only the foundation.
+  assert.deepEqual(sol.validDropTargets(game, { kind: "waste" }), [
+    { kind: "foundation", index: 0 },
+  ]);
+  // K♥: every empty column (2-6).
+  assert.deepEqual(
+    sol.validDropTargets(game, { kind: "tableau", column: 0, index: 1 }),
+    [2, 3, 4, 5, 6].map((column) => ({ kind: "tableau", column })),
+  );
+  // Q♦: nowhere — K♥ is the same colour, empty columns need a King.
+  assert.deepEqual(
+    sol.validDropTargets(game, { kind: "tableau", column: 1, index: 0 }),
+    [],
+  );
+  assert.equal(
+    sol.canDrop(game, { kind: "waste" }, { kind: "tableau", column: 1 }),
+    false,
+  );
+});
+
+check("pileCounts: stock/waste/foundation/face-down depths", () => {
+  const game = sol.newGame(42);
+  const counts = sol.pileCounts(game);
+  assert.equal(counts.stock, 24);
+  assert.equal(counts.waste, 0);
+  assert.deepEqual(counts.foundations, [0, 0, 0, 0]);
+  assert.deepEqual(counts.tableauFaceDown, [0, 1, 2, 3, 4, 5, 6]);
+  assert.deepEqual(counts.tableauTotal, [1, 2, 3, 4, 5, 6, 7]);
+  assert.equal(sol.faceDownCount(fixedState().tableau[0]), 1);
+});
+
+check("tableLayout: stock/waste/foundations/tableau rects", () => {
+  const layout = sol.tableLayout(fixedState(), 800, 500);
+  assert.deepEqual(layout.stock, { x: 16, y: 52, width: 96, height: 112 });
+  assert.equal(layout.waste.x, 120);
+  assert.equal(layout.foundations[0].x, 376);
+  assert.equal(layout.foundations[3].x, 688);
+  assert.equal(layout.tableau[0].x, 16);
+  assert.equal(layout.tableau[0].y, 172);
+  assert.equal(layout.tableau[6].x, 688);
+  assert.equal(layout.tableau[2].height, 112);
+});
+
+check("drag: press below threshold is a click, past it a drag", () => {
+  const game = fixedState();
+  let session = sol.beginDrag(game, { kind: "waste" }, 150, 100, 800, 500);
+  assert.ok(session);
+  assert.equal(session.dragging, false);
+  session = sol.updateDrag(session, 152, 102);
+  assert.equal(session.dragging, false);
+  assert.deepEqual(sol.resolveDrop(game, session, 800, 500), { kind: "click" });
+  session = sol.updateDrag(session, 200, 100);
+  assert.equal(session.dragging, true);
+  // Offset preserved: the card does not jump to the pointer.
+  assert.deepEqual(sol.dragRect(session), { x: 170, y: 52, width: 96, height: 112 });
+  assert.equal(
+    sol.beginDrag(game, { kind: "tableau", column: 0, index: 0 }, 20, 180, 800, 500),
+    null,
+  );
+});
+
+check("drag: waste card dropped on its foundation moves", () => {
+  const game = fixedState();
+  let session = sol.beginDrag(game, { kind: "waste" }, 168, 108, 800, 500);
+  // Drag to the spade foundation centre (424, 108).
+  session = sol.updateDrag(session, 424, 108);
+  const outcome = sol.resolveDrop(game, session, 800, 500);
+  assert.equal(outcome.kind, "moved");
+  assert.deepEqual(outcome.to, { kind: "foundation", index: 0 });
+  assert.equal(outcome.state.foundations[0].length, 3);
+  assert.equal(outcome.state.waste.length, 0);
+  assert.equal(outcome.flipped, false);
+  assert.equal(sol.cardCount(outcome.state), sol.cardCount(game));
+});
+
+check("drag: tableau stack moves as a run and flips the exposed card", () => {
+  const game = {
+    stock: [],
+    waste: [],
+    foundations: [[], [], [], []],
+    tableau: [
+      [card("C", 9, false), card("H", 12), card("S", 11)],
+      [card("S", 13)],
+      [],
+      [],
+      [],
+      [],
+      [],
+    ],
+  };
+  let session = sol.beginDrag(
+    game,
+    { kind: "tableau", column: 0, index: 1 },
+    64,
+    220,
+    800,
+    500,
+  );
+  assert.deepEqual(
+    session.cards.map((c) => c.id),
+    ["QH", "JS"],
+  );
+  session = sol.updateDrag(session, 176, 228);
+  const outcome = sol.resolveDrop(game, session, 800, 500);
+  assert.equal(outcome.kind, "moved");
+  assert.deepEqual(outcome.to, { kind: "tableau", column: 1 });
+  assert.deepEqual(
+    outcome.state.tableau[1].map((c) => c.id),
+    ["KS", "QH", "JS"],
+  );
+  assert.equal(outcome.state.tableau[0][0].faceUp, true);
+  assert.equal(outcome.flipped, true);
+});
+
+check("drag: invalid drop snaps back to the origin", () => {
+  const game = fixedState();
+  let session = sol.beginDrag(game, { kind: "waste" }, 168, 108, 800, 500);
+  // Over Q♦ (column 1) — 3S cannot land there.
+  session = sol.updateDrag(session, 176, 228);
+  const outcome = sol.resolveDrop(game, session, 800, 500);
+  assert.equal(outcome.kind, "snapback");
+  assert.deepEqual(outcome.to, { x: 120, y: 52, width: 96, height: 112 });
+  // A corner brush (< 1/5 card overlap) is not a drop either.
+  let brush = sol.beginDrag(game, { kind: "waste" }, 168, 108, 800, 500);
+  brush = sol.updateDrag(brush, 340, 108);
+  assert.equal(sol.resolveDrop(game, brush, 800, 500).kind, "snapback");
+});
+
+check("snapBackPosition: eases out from drop point to origin", () => {
+  const from = { x: 400, y: 300, width: 96, height: 112 };
+  const to = { x: 120, y: 52, width: 96, height: 112 };
+  assert.deepEqual(sol.snapBackPosition(from, to, 0), { x: 400, y: 300 });
+  assert.deepEqual(sol.snapBackPosition(from, to, 1), { x: 120, y: 52 });
+  const mid = sol.snapBackPosition(from, to, 0.5);
+  assert.ok(mid.x < 260 && mid.x > 120, "ease-out covers most distance early");
+  assert.deepEqual(sol.snapBackPosition(from, to, 2), { x: 120, y: 52 });
+});
+
+check("sounds: bundled asset paths for every effect", () => {
+  for (const name of ["pickup", "drop", "flip", "snapback", "shuffle", "win"]) {
+    assert.equal(
+      sol.soundAssetPath(name),
+      "/var/lib/sevyn/apps/solitaire/assets/sounds/" + name + ".wav",
+    );
+  }
+});
+
 console.log(`\nsolitaire units: ${passed} checks passed`);

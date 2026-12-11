@@ -270,3 +270,378 @@ export function cardCount(state: GameState): number {
     state.tableau.reduce((n, pile) => n + pile.length, 0)
   );
 }
+
+// --- Drag-and-drop, stack depth, sounds (2026-12-11 upgrade) ------
+//
+// Everything below is pure and node-testable: the UI (Solitaire.tsx)
+// owns the pointer subscriptions and the stepped snap-back timer,
+// and drives this state machine from them. The drag pattern mirrors
+// the shell renderer's file drag (v2/rn/renderer/drag.ts): a press
+// arms the session, movement past a small threshold turns it into a
+// drag (below that it is still a click, so tap-to-move keeps
+// working), and release resolves the drop.
+
+/** Table geometry, shared by the UI layout and the drop hit-test. */
+export const CARD_W = 96;
+export const CARD_H = 112;
+export const TABLE_PAD_H = 16;
+export const TABLE_PAD_V = 8;
+export const TABLE_HEADER_H = 36;
+export const TABLE_GAP = 8;
+/** Horizontal pitch of tableau columns (card + 16px gutter). */
+export const TABLEAU_PITCH = CARD_W + 16;
+/** A press becomes a drag after moving this far (px), matching
+ *  DRAG_THRESHOLD_PX in v2/rn/renderer/drag.ts. */
+export const DRAG_THRESHOLD_PX = 4;
+
+export interface Rect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/**
+ * The visible strip of each card in a tableau column of
+ * `columnLength` cards, so the whole column fits in
+ * `availableHeight`: the top card is full-height, every card
+ * below it shows at least this strip (clamped 8..30px).
+ */
+export function tableauOverlap(
+  columnLength: number,
+  availableHeight: number,
+  cardHeight: number,
+): number {
+  if (columnLength <= 1) return 0;
+  const overlap = Math.floor((availableHeight - cardHeight) / (columnLength - 1));
+  return Math.max(8, Math.min(30, overlap));
+}
+
+/** Height available to a tableau column in a window of `height`. */
+export function tableauAvailableHeight(height: number): number {
+  // header, top row, gaps, status line (24), vertical padding.
+  return (
+    height -
+    TABLE_PAD_V -
+    TABLE_HEADER_H -
+    TABLE_GAP -
+    CARD_H -
+    TABLE_GAP * 2 -
+    24 -
+    TABLE_PAD_V
+  );
+}
+
+export interface TableLayout {
+  stock: Rect;
+  waste: Rect;
+  foundations: Rect[];
+  tableau: Rect[];
+}
+
+/** Where every pile sits in a window of `width` x `height`. The
+ *  foundations are right-aligned (the top row's flex spacer), the
+ *  tableau columns start under the stock. A tableau rect covers
+ *  the whole column (empty columns are one card tall). */
+export function tableLayout(
+  state: GameState,
+  width: number,
+  height: number,
+): TableLayout {
+  const topY = TABLE_PAD_V + TABLE_HEADER_H + TABLE_GAP;
+  const tableauY = topY + CARD_H + TABLE_GAP;
+  const avail = tableauAvailableHeight(height);
+  const foundationX = width - TABLE_PAD_H - (4 * CARD_W + 3 * TABLE_GAP);
+  return {
+    stock: { x: TABLE_PAD_H, y: topY, width: CARD_W, height: CARD_H },
+    waste: {
+      x: TABLE_PAD_H + CARD_W + TABLE_GAP,
+      y: topY,
+      width: CARD_W,
+      height: CARD_H,
+    },
+    foundations: [0, 1, 2, 3].map((i) => ({
+      x: foundationX + i * (CARD_W + TABLE_GAP),
+      y: topY,
+      width: CARD_W,
+      height: CARD_H,
+    })),
+    tableau: state.tableau.map((pile, col) => {
+      const overlap = tableauOverlap(pile.length, avail, CARD_H);
+      return {
+        x: TABLE_PAD_H + col * TABLEAU_PITCH,
+        y: tableauY,
+        width: CARD_W,
+        height: pile.length === 0 ? CARD_H : CARD_H + (pile.length - 1) * overlap,
+      };
+    }),
+  };
+}
+
+/** The rect a run picked up from `from` starts at (its first card). */
+export function originRect(
+  state: GameState,
+  from: MoveFrom,
+  width: number,
+  height: number,
+): Rect {
+  const layout = tableLayout(state, width, height);
+  if (from.kind === "waste") return layout.waste;
+  if (from.kind === "foundation") return layout.foundations[from.index];
+  const col = layout.tableau[from.column];
+  const overlap = tableauOverlap(
+    state.tableau[from.column].length,
+    tableauAvailableHeight(height),
+    CARD_H,
+  );
+  return { x: col.x, y: col.y + from.index * overlap, width: CARD_W, height: CARD_H };
+}
+
+/**
+ * The run of cards a move from `from` would carry, or null when
+ * nothing there can move (empty pile, face-down card, bad index).
+ * A tableau run is the face-up sequence from `index` to the top.
+ */
+export function movingCards(state: GameState, from: MoveFrom): Card[] | null {
+  if (from.kind === "waste") {
+    const top = topCard(state.waste);
+    return top ? [top] : null;
+  }
+  if (from.kind === "foundation") {
+    const pile = state.foundations[from.index];
+    const top = pile ? topCard(pile) : undefined;
+    return top ? [top] : null;
+  }
+  const pile = state.tableau[from.column];
+  if (!pile || from.index < 0 || from.index >= pile.length) return null;
+  for (let i = from.index; i < pile.length; i++) {
+    if (!pile[i].faceUp) return null;
+  }
+  return pile.slice(from.index);
+}
+
+/** True when the run from `from` may legally land on `to`. */
+export function canDrop(state: GameState, from: MoveFrom, to: MoveTo): boolean {
+  const run = movingCards(state, from);
+  if (!run) return false;
+  return moveCards(state, from, to, run.length) !== null;
+}
+
+/** Every legal drop target for the run from `from` (the UI glows
+ *  these while the run is being dragged). */
+export function validDropTargets(state: GameState, from: MoveFrom): MoveTo[] {
+  const targets: MoveTo[] = [];
+  for (let i = 0; i < 4; i++) {
+    const to: MoveTo = { kind: "foundation", index: i };
+    if (canDrop(state, from, to)) targets.push(to);
+  }
+  for (let col = 0; col < 7; col++) {
+    const to: MoveTo = { kind: "tableau", column: col };
+    if (canDrop(state, from, to)) targets.push(to);
+  }
+  return targets;
+}
+
+function overlapArea(a: Rect, b: Rect): number {
+  const w = Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x);
+  const h = Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y);
+  return w > 0 && h > 0 ? w * h : 0;
+}
+
+/**
+ * The pile a dragged card rect would drop on: the legal target it
+ * overlaps most, provided the overlap is at least a fifth of a
+ * card (a corner brushing a pile is not a drop). Null when no
+ * legal target is under the card — the snap-back case.
+ */
+export function dropTargetAt(
+  state: GameState,
+  from: MoveFrom,
+  dragRect: Rect,
+  width: number,
+  height: number,
+): MoveTo | null {
+  const layout = tableLayout(state, width, height);
+  let best: MoveTo | null = null;
+  let bestArea = (CARD_W * CARD_H) / 5;
+  for (const to of validDropTargets(state, from)) {
+    const rect =
+      to.kind === "foundation" ? layout.foundations[to.index] : layout.tableau[to.column];
+    const area = overlapArea(dragRect, rect);
+    if (area > bestArea) {
+      bestArea = area;
+      best = to;
+    }
+  }
+  return best;
+}
+
+/** True when moving `from` -> `to` flips a face-down tableau card. */
+export function moveFlipsCard(state: GameState, from: MoveFrom, to: MoveTo): boolean {
+  if (from.kind !== "tableau") return false;
+  const next = moveCards(state, from, to, movingCards(state, from)?.length ?? 0);
+  if (!next) return false;
+  return (
+    faceDownCount(next.tableau[from.column]) < faceDownCount(state.tableau[from.column])
+  );
+}
+
+/** How many cards in a pile are face down. */
+export function faceDownCount(pile: Card[]): number {
+  return pile.reduce((n, card) => n + (card.faceUp ? 0 : 1), 0);
+}
+
+export interface PileCounts {
+  stock: number;
+  waste: number;
+  foundations: number[];
+  /** Face-down cards per tableau column. */
+  tableauFaceDown: number[];
+  tableauTotal: number[];
+}
+
+/** Stack depths at a glance — the counts the UI badges show. */
+export function pileCounts(state: GameState): PileCounts {
+  return {
+    stock: state.stock.length,
+    waste: state.waste.length,
+    foundations: state.foundations.map((pile) => pile.length),
+    tableauFaceDown: state.tableau.map(faceDownCount),
+    tableauTotal: state.tableau.map((pile) => pile.length),
+  };
+}
+
+/** One armed/active card drag. `dragging` is false until the
+ *  pointer crosses the threshold — until then it is a click. */
+export interface DragSession {
+  from: MoveFrom;
+  cards: Card[];
+  /** Where the run started (snap-back destination). */
+  origin: Rect;
+  pressX: number;
+  pressY: number;
+  /** Pointer offset inside the first card, so the run does not
+   *  jump to centre itself on the pointer when picked up. */
+  offsetX: number;
+  offsetY: number;
+  x: number;
+  y: number;
+  dragging: boolean;
+}
+
+/** Arm a drag from a press at (x, y); null when nothing can move. */
+export function beginDrag(
+  state: GameState,
+  from: MoveFrom,
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+): DragSession | null {
+  const cards = movingCards(state, from);
+  if (!cards) return null;
+  const origin = originRect(state, from, width, height);
+  return {
+    from,
+    cards,
+    origin,
+    pressX: x,
+    pressY: y,
+    offsetX: x - origin.x,
+    offsetY: y - origin.y,
+    x,
+    y,
+    dragging: false,
+  };
+}
+
+/** Follow the pointer; crosses into `dragging` past the threshold. */
+export function updateDrag(session: DragSession, x: number, y: number): DragSession {
+  const dragging =
+    session.dragging ||
+    Math.abs(x - session.pressX) > DRAG_THRESHOLD_PX ||
+    Math.abs(y - session.pressY) > DRAG_THRESHOLD_PX;
+  return { ...session, x, y, dragging };
+}
+
+/** The rect the dragged run's first card currently occupies. */
+export function dragRect(session: DragSession): Rect {
+  return {
+    x: session.x - session.offsetX,
+    y: session.y - session.offsetY,
+    width: CARD_W,
+    height: CARD_H,
+  };
+}
+
+export type DropOutcome =
+  | { kind: "click" }
+  | { kind: "moved"; to: MoveTo; state: GameState; flipped: boolean }
+  | { kind: "snapback"; from: Rect; to: Rect };
+
+/**
+ * Resolve a release: a press that never became a drag is a click
+ * (tap-to-move runs); a drag over a legal target moves; anything
+ * else snaps back to the origin rect.
+ */
+export function resolveDrop(
+  state: GameState,
+  session: DragSession,
+  width: number,
+  height: number,
+): DropOutcome {
+  if (!session.dragging) return { kind: "click" };
+  const rect = dragRect(session);
+  const to = dropTargetAt(state, session.from, rect, width, height);
+  if (to) {
+    const next = moveCards(state, session.from, to, session.cards.length);
+    if (next) {
+      return {
+        kind: "moved",
+        to,
+        state: next,
+        flipped: moveFlipsCard(state, session.from, to),
+      };
+    }
+  }
+  return { kind: "snapback", from: rect, to: session.origin };
+}
+
+/** Ease-out cubic position between two rects at t in [0, 1] — the
+ *  snap-back animation curve (the UI steps t with a timer). */
+export function snapBackPosition(
+  from: Rect,
+  to: Rect,
+  t: number,
+): { x: number; y: number } {
+  const clamped = Math.max(0, Math.min(1, t));
+  const eased = 1 - Math.pow(1 - clamped, 3);
+  return {
+    x: from.x + (to.x - from.x) * eased,
+    y: from.y + (to.y - from.y) * eased,
+  };
+}
+
+// --- Sounds --------------------------------------------------------
+//
+// Short WAVs bundled in the .sevyn package under assets/sounds/
+// (make-bundles.py stages v2/apps/assets/solitaire/). The loader
+// extracts the whole bundle to /var/lib/sevyn/apps/solitaire/, and
+// the UI plays them through Sevyn.audioPlay (audiod — the same
+// path Music uses; no permission gates it, and the hardware mixer
+// level applies, so system volume/mute are respected).
+
+export type SolitaireSound = "pickup" | "drop" | "flip" | "snapback" | "shuffle" | "win";
+
+export const SOUND_FILES: Record<SolitaireSound, string> = {
+  pickup: "pickup.wav",
+  drop: "drop.wav",
+  flip: "flip.wav",
+  snapback: "snapback.wav",
+  shuffle: "shuffle.wav",
+  win: "win.wav",
+};
+
+export function soundAssetPath(sound: SolitaireSound): string {
+  return "/var/lib/sevyn/apps/solitaire/assets/sounds/" + SOUND_FILES[sound];
+}

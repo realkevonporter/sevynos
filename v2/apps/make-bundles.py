@@ -224,11 +224,17 @@ def sign_bundle(sign_bin: Path, priv: Path, pub: bytes, manifest: dict) -> dict:
             "publicKey": b64(pub), "value": b64(sig)}
 
 
-def write_bundle(out_path: Path, manifest: dict, hbc: bytes):
+def write_bundle(out_path: Path, manifest: dict, hbc: bytes, assets=None):
     with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("manifest.json", json.dumps(manifest, indent=2) + "\n")
         z.writestr("app.hbc", hbc)
         z.writestr("assets/icon.txt", manifest["name"] + "\n")
+        # Extra bundled assets (arcname -> bytes), e.g. Solitaire's
+        # sound effects under assets/sounds/. The loader extracts
+        # the whole bundle to /var/lib/sevyn/apps/<id>/, so the app
+        # plays them from that path via Sevyn.audioPlay.
+        for arcname, data in sorted((assets or {}).items()):
+            z.writestr(arcname, data)
 
 
 def main():
@@ -392,7 +398,10 @@ def main():
             manifest = {
                 "id": "solitaire",
                 "name": "Solitaire",
-                "version": "1.0.0",
+                # 1.1.0: drag-and-drop, visible stack counts, sound
+                # effects bundled under assets/sounds/ (played via
+                # Sevyn.audioPlay/audiod — no permission needed).
+                "version": "1.1.0",
                 "entry": "app.hbc",
                 "color": "#16a34a",
                 "glyph": "S",
@@ -402,8 +411,15 @@ def main():
                 "permissions": [],
                 "bundleHash": sha256_hex(hbc_for["solitaire"]),
             }
+            sounds_dir = Path(__file__).parent / "assets" / "solitaire"
+            sound_assets = {
+                f"assets/sounds/{wav.name}": wav.read_bytes()
+                for wav in sorted(sounds_dir.glob("*.wav"))
+            }
+            if not sound_assets:
+                raise SystemExit(f"no solitaire sounds in {sounds_dir}")
             write_bundle(out_dir / "solitaire.sevyn", manifest,
-                         hbc_for["solitaire"])
+                         hbc_for["solitaire"], assets=sound_assets)
             print("  solitaire.sevyn (standalone Store app, unsigned, "
                   "system=False, perms=[])")
 
