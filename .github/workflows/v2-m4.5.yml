@@ -3,15 +3,15 @@
 # Runs on pushes and PRs touching v2/ (the fresh build). The job builds
 # the native deps (Hermes + Yoga, cached), the shell + app bundles, the
 # loader + app daemon + update daemon + CLI + AI daemon, and the M4.5
-# image (the M4 image plus sevyn-aid, the stub backends echo-ai and
-# plan-ai, and the permission grant), then runs the QMP harness: boot
+# image (the M4 image plus sevyn-aid, the test-only stub backends keyword-ai and
+# planner-ai, and the permission grant), then runs the QMP harness: boot
 # and check the shell is on screen with appd + aid answering PING (the
-# M4 stack still works); in the Terminal, prove echo-ai drives a system
+# M4 stack still works); in the Terminal, prove keyword-ai drives a system
 # value (SET volume) and launches an app (LAUNCH files) through the
 # permission grant, and prove an out-of-grant action (uninstall +
-# reboot) is refused; in Settings, swap the AI to plan-ai through the
+# reboot) is refused; in Settings, swap the AI to planner-ai through the
 # UI and read the new selection back over aid's control serial; then
-# prove plan-ai drives the same goal differently through the same
+# prove planner-ai drives the same goal differently through the same
 # connector, same boot, no rebuild. The M4 check runs as a regression
 # on the same image (its Settings step accounts for the M4.5 AI
 # buttons in the focus order). Boot logs, screendumps, the data disk,

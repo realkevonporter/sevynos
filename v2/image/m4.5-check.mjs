@@ -1,13 +1,13 @@
 // M4.5 check: boot the SevynOS v2 M4.5 image in QEMU and prove the
 // milestone — the AI connector.
 //
-//   1. Boot: SEVYNOS_M4_5_READY + AID READY (backends echo-ai,
-//      plan-ai, selected echo-ai) + the M4 stack still intact
+//   1. Boot: SEVYNOS_M4_5_READY + AID READY (backends keyword-ai,
+//      planner-ai, selected keyword-ai) + the M4 stack still intact
 //      (SEVYNOS_M4_READY, code-server serving, slot marked good).
 //      The shell is on screen (top bar + dock settled), appd answers
 //      PING, aid answers PING on its control serial.
-//   2. Backend A (echo-ai, the default) via the Terminal: `ai
-//      status` selects echo-ai; `ai ask set volume 42` drives a
+//   2. Backend A (keyword-ai, the default) via the Terminal: `ai
+//      status` selects keyword-ai; `ai ask set volume 42` drives a
 //      system value through the permission (STATUSD SET + the shell
 //      tray repaints); `ai ask launch files` launches an app through
 //      the permission (APPD LAUNCH OK + the Files window on screen).
@@ -16,10 +16,10 @@
 //      app.uninstall + system.reboot), nothing reaches appd, and
 //      files is still installed.
 //   4. Swap through the Settings UI: the AI Assistant pane is opened
-//      from the sidebar, then the plan-ai pill is clicked (found by
-//      colour); the SETTINGS ai=plan-ai log line, and the aid control
+//      from the sidebar, then the planner-ai pill is clicked (found by
+//      colour); the SETTINGS ai=planner-ai log line, and the aid control
 //      serial reads the new selection back (STATUS).
-//   5. Backend B (plan-ai) via the Terminal, same boot, no rebuild:
+//   5. Backend B (planner-ai) via the Terminal, same boot, no rebuild:
 //      `ai ask list open files and set the volume to 55` plans the goal
 //      differently (allowed=3: LIST + LAUNCH + SET) and drives it.
 //   6. Backend C (muse-ai, P0) via the Terminal: a fake key is saved
@@ -286,16 +286,17 @@ function findWindowHeader(img, before = null) {
 // Two-pane redesign: the AI backends live in the AI Assistant pane
 // as discrete option pills — 32px tall, the active pill
 // accent-filled, the inactive ones hover-filled (#374151 in dark
-// mode). The pills sit in one row: echo-ai (active), Muse, plan-ai.
+// mode). The pills sit in one row: keyword-ai (active), Muse, planner-ai.
 // Find the pills row (the topmost #374151 run in the band below the
-// pane title) and take its LAST run — plan-ai, the rightmost
+// pane title) and take its LAST run — planner-ai, the rightmost
 // inactive pill. The band is the content pane only (x from the
 // sidebar's right edge), so the sidebar's search input (also
 // #374151) never matches; the key-entry buttons below the pills sit
 // outside the band. Measured on the mock render: pills app y
-// 98..130, plan-ai app x 421..501, centre app (461, 114). Returns
+// 98..130 (planner-ai pill wider than the old stub label;
+// the colour-run finder measures it live). Returns
 // the pill centre {x, y} or null.
-function findPlanAiButton(img, header) {
+function findPlannerAiButton(img, header) {
   const { width: W, pixels } = img;
   const y0 = header.top + 100;
   const y1 = header.top + 260;
@@ -625,7 +626,7 @@ async function waitReady(b, version) {
   if (!ready45) return null;
   const aidReady = await waitForLog(
     b.logPath,
-    /AID ready .*backends=echo-ai,muse-ai,plan-ai selected=echo-ai/,
+    /AID ready .*backends=keyword-ai,muse-ai,planner-ai selected=keyword-ai/,
     30000,
   );
   const ready = await waitForLog(b.logPath, /SEVYNOS_M4_READY/, 30000);
@@ -784,7 +785,7 @@ async function main() {
   const r1 = await waitReady(b, versionV1);
   check("boot: AI daemon ready (SEVYNOS_M4_5_READY)", !!r1?.ready45);
   check(
-    "boot: aid found both backends, echo-ai selected",
+    "boot: aid found both backends, keyword-ai selected",
     !!r1?.aidReady,
     r1?.aidReady || "(no AID READY line)",
   );
@@ -892,7 +893,7 @@ async function main() {
     return { exec, hit };
   };
 
-  // 2. Backend A (echo-ai, the default) via the Terminal.
+  // 2. Backend A (keyword-ai, the default) via the Terminal.
   {
     const launched = await appdCmd(b, "LAUNCH terminal", /APPD LAUNCH OK terminal/);
     check("terminal: LAUNCH accepted", !!launched, launched || "");
@@ -923,10 +924,10 @@ async function main() {
   {
     const { exec, hit } = await termCmd(
       "ai status",
-      /TERMINAL ai-status selected=echo-ai/,
+      /TERMINAL ai-status selected=keyword-ai/,
     );
     check("ai-a: `ai status` runs (EXEC 0)", !!exec, exec || "");
-    check("ai-a: echo-ai is the selected backend", !!hit, hit || "");
+    check("ai-a: keyword-ai is the selected backend", !!hit, hit || "");
   }
   // The tray repaint check needs a settled before-shot of the top bar
   // (taken now, with the volume still at its boot value).
@@ -937,7 +938,7 @@ async function main() {
       /TERMINAL ai-ask allowed=1 denied=0/,
     );
     check("ai-a: `ai ask set volume 42` runs (EXEC 0)", !!exec, exec || "");
-    check("ai-a: echo-ai allowed the SET (allowed=1 denied=0)", !!hit, hit || "");
+    check("ai-a: keyword-ai allowed the SET (allowed=1 denied=0)", !!hit, hit || "");
     const setLine = await waitForLog(b.logPath, /STATUSD SET volume 42/, 15000);
     check("ai-a: statusd got SET volume 42", !!setLine, setLine || "");
     const repainted = await trayRepainted(b, imgBeforeVol);
@@ -960,7 +961,7 @@ async function main() {
       /TERMINAL ai-ask allowed=1 denied=0/,
     );
     check("ai-a: `ai ask launch files` runs (EXEC 0)", !!exec, exec || "");
-    check("ai-a: echo-ai allowed the LAUNCH (allowed=1 denied=0)", !!hit, hit || "");
+    check("ai-a: keyword-ai allowed the LAUNCH (allowed=1 denied=0)", !!hit, hit || "");
     const launched = await waitForLog(
       b.logPath,
       // launch_app logs this for every launch, whatever path drove
@@ -1032,14 +1033,14 @@ async function main() {
     );
     const deniedUn = await waitForLog(
       b.logPath,
-      /AID DENIED echo-ai UNINSTALL files \(app\.uninstall\)/,
+      /AID DENIED keyword-ai UNINSTALL files \(app\.uninstall\)/,
       15000,
       before,
     );
     check("boundary: UNINSTALL refused as app.uninstall", !!deniedUn, deniedUn || "");
     const deniedRb = await waitForLog(
       b.logPath,
-      /AID DENIED echo-ai REBOOT \(system\.reboot\)/,
+      /AID DENIED keyword-ai REBOOT \(system\.reboot\)/,
       15000,
       before,
     );
@@ -1056,7 +1057,7 @@ async function main() {
     check("boundary: files is still installed", !!listed, listed || "");
   }
 
-  // 4. Swap through the Settings UI: click plan-ai in the AI Assistant
+  // 4. Swap through the Settings UI: click planner-ai in the AI Assistant
   // pane, then read the new selection back over the aid control serial.
   // The before-frame is the finder's proof the window appeared for
   // this launch (see findWindowHeader).
@@ -1096,7 +1097,7 @@ async function main() {
   // not the default Wi-Fi pane — click its sidebar row first (row
   // centre measured on the mock render: app (110, 364), i.e. 404px
   // below the window top with the 40px title bar), then re-shoot and
-  // click the plan-ai pill found by colour. Click, don't Tab-count:
+  // click the planner-ai pill found by colour. Click, don't Tab-count:
   // M4's own comments document Tab-counting flaking under TCG load,
   // and the focus order changed with the redesign (the sidebar search
   // + 16 nav rows precede the content pane). If the finder misses the
@@ -1117,7 +1118,7 @@ async function main() {
     const shotAi = await shot(b.qmp, join(OUT, "m4.5-shot-settings-ai.ppm"));
     const aiHeader = findWindowHeader(shotAi, shotBeforeSettings);
     if (aiHeader) {
-      const btn = findPlanAiButton(shotAi, aiHeader);
+      const btn = findPlannerAiButton(shotAi, aiHeader);
       if (btn) {
         await moveTo(btn.x, btn.y, shotAi.width, shotAi.height);
         await sleep(300);
@@ -1125,12 +1126,12 @@ async function main() {
         await sleep(300);
       }
     }
-    const hit = await waitForLog(b.logPath, /SETTINGS ai=plan-ai/, 15000, before);
-    check("settings: plan-ai applies (SETTINGS ai=plan-ai)", !!hit, hit || "");
+    const hit = await waitForLog(b.logPath, /SETTINGS ai=planner-ai/, 15000, before);
+    check("settings: planner-ai applies (SETTINGS ai=planner-ai)", !!hit, hit || "");
     const st = await aidCmd(
       b,
       "STATUS",
-      /AID STATUS selected=plan-ai backends=echo-ai,muse-ai,plan-ai/,
+      /AID STATUS selected=planner-ai backends=keyword-ai,muse-ai,planner-ai/,
     );
     check("settings: aid reads the new selection back (STATUS)", !!st, st || "");
   }
@@ -1139,7 +1140,7 @@ async function main() {
     check("settings: CLOSE accepted", !!closed, closed || "");
   }
 
-  // 5. Backend B (plan-ai) via the Terminal: same boot, no rebuild,
+  // 5. Backend B (planner-ai) via the Terminal: same boot, no rebuild,
   // no code change — the same connector, a different AI.
   const shotTerm2 = await shot(b.qmp, join(OUT, "m4.5-shot-terminal-2.ppm"));
   const termHeader2 = findWindowHeader(shotTerm2);
@@ -1162,7 +1163,7 @@ async function main() {
   {
     const beforeLaunch = logLines(b.logPath).length;
     const { exec, hit } = await termCmd(
-      // "list" first so plan-ai plans all three actions (LIST +
+      // "list" first so planner-ai plans all three actions (LIST +
       // LAUNCH + SET = allowed=3): the plan shape, not just the
       // keyword shape.
       "ai ask list open files and set the volume to 55",
@@ -1174,7 +1175,7 @@ async function main() {
       exec || "",
     );
     check(
-      "ai-b: plan-ai planned all three actions (allowed=3 denied=0)",
+      "ai-b: planner-ai planned all three actions (allowed=3 denied=0)",
       !!hit,
       hit || "",
     );
@@ -1184,7 +1185,7 @@ async function main() {
       15000,
       beforeLaunch,
     );
-    check("ai-b: appd launched files for plan-ai", !!launched, launched || "");
+    check("ai-b: appd launched files for planner-ai", !!launched, launched || "");
     const setLine = await waitForLog(b.logPath, /STATUSD SET volume 55/, 15000);
     check("ai-b: statusd got SET volume 55", !!setLine, setLine || "");
     const appReady = await waitForLog(
@@ -1198,7 +1199,7 @@ async function main() {
   await sleep(800);
   const shotFilesB = await shot(b.qmp, join(OUT, "m4.5-shot-files-b.ppm"));
   const filesHeaderB = findWindowHeader(shotFilesB, shotBeforeFilesB);
-  check("ai-b: Files window on screen after plan-ai's launch", !!filesHeaderB);
+  check("ai-b: Files window on screen after planner-ai's launch", !!filesHeaderB);
   {
     const closed = await appdCmd(b, "CLOSE files", /APPD CLOSE OK files/);
     check("ai-b: CLOSE files accepted", !!closed, closed || "");
@@ -1664,14 +1665,14 @@ async function main() {
   }
   {
     // The selected backend is muse-ai after §6/§7, so select
-    // echo-ai first: it is the stub that emits UNINSTALL/INSTALL.
-    const { exec } = await termCmd("ai select echo-ai");
-    check("god mode: `ai select echo-ai` runs (EXEC 0)", !!exec, exec || "");
+    // keyword-ai first: it is the stub that emits UNINSTALL/INSTALL.
+    const { exec } = await termCmd("ai select keyword-ai");
+    check("god mode: `ai select keyword-ai` runs (EXEC 0)", !!exec, exec || "");
     const { hit } = await termCmd(
       "ai status",
-      /TERMINAL ai-status selected=echo-ai god_mode=on/,
+      /TERMINAL ai-status selected=keyword-ai god_mode=on/,
     );
-    check("god mode: echo-ai selected, still on", !!hit, hit || "");
+    check("god mode: keyword-ai selected, still on", !!hit, hit || "");
   }
   {
     // The protected-apps guard: UNINSTALL terminal is a denial
@@ -1685,7 +1686,7 @@ async function main() {
     check("god mode: UNINSTALL terminal denied (protected app)", !!hit, hit || "");
     const denied = await waitForLog(
       b.logPath,
-      /AID DENIED echo-ai UNINSTALL terminal \(protected app\)/,
+      /AID DENIED keyword-ai UNINSTALL terminal \(protected app\)/,
       15000,
       before,
     );
@@ -1708,7 +1709,7 @@ async function main() {
     check("god mode: INSTALL ran (allowed=0 denied=0)", !!hit, hit || "");
     const failed = await waitForLog(
       b.logPath,
-      /AID EXEC FAIL echo-ai INSTALL \/nonexistent\.sevyn/,
+      /AID EXEC FAIL keyword-ai INSTALL \/nonexistent\.sevyn/,
       15000,
       before,
     );
@@ -1727,7 +1728,7 @@ async function main() {
     check("god mode: `ai god off` runs (EXEC 0)", !!exec, exec || "");
     const { hit } = await termCmd(
       "ai status",
-      /TERMINAL ai-status selected=echo-ai god_mode=off/,
+      /TERMINAL ai-status selected=keyword-ai god_mode=off/,
     );
     check("god mode: off again at the end", !!hit, hit || "");
   }
@@ -1769,7 +1770,7 @@ async function main() {
     check("relay: mock relay started at boot", !!ready, ready || "");
   }
   {
-    // muse-ai must be selected again (§8 left echo-ai selected): only
+    // muse-ai must be selected again (§8 left keyword-ai selected): only
     // the mock Muse API scripts the "session fix" read/write/re-read
     // sequence, so only muse-ai gives allowed=2 denied=1.
     const { exec } = await termCmd("ai select muse-ai");

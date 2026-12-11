@@ -728,21 +728,21 @@ def main():
                     ai_seen.append(line)
                     if line == "LIST":
                         conn.sendall(
-                            b"OK selected=echo-ai "
-                            b"backends=echo-ai,plan-ai\n")
+                            b"OK selected=keyword-ai "
+                            b"backends=keyword-ai,planner-ai\n")
                     elif line == "STATUS":
                         conn.sendall(
-                            b"OK selected=echo-ai "
-                            b"backends=echo-ai,plan-ai "
+                            b"OK selected=keyword-ai "
+                            b"backends=keyword-ai,planner-ai "
                             b"grant=app.launch,app.close,app.list,"
                             b"status.set\n")
-                    elif line == "SELECT plan-ai":
-                        conn.sendall(b"OK selected plan-ai\n")
+                    elif line == "SELECT planner-ai":
+                        conn.sendall(b"OK selected planner-ai\n")
                     elif line == "SELECT bogus":
                         conn.sendall(b"ERR unknown backend bogus\n")
                     elif line.startswith("ASK "):
                         conn.sendall(
-                            b"OK backend=echo-ai allowed=1 denied=0 "
+                            b"OK backend=keyword-ai allowed=1 denied=0 "
                             b"failed=0\n")
                     else:
                         conn.sendall(b"ERR unknown command\n")
@@ -764,7 +764,7 @@ def main():
                        capture_output=True, text=True, env=ai_env)
     check("CLI ai list prints selection",
           r.returncode == 0 and
-          r.stdout.strip() == "selected=echo-ai backends=echo-ai,plan-ai",
+          r.stdout.strip() == "selected=keyword-ai backends=keyword-ai,planner-ai",
           r.stdout[:200] + r.stderr[:200])
     r = subprocess.run([str(cli_bin), "ai", "status"],
                        capture_output=True, text=True, env=ai_env)
@@ -772,10 +772,10 @@ def main():
           r.returncode == 0 and
           "grant=app.launch,app.close,app.list,status.set" in r.stdout,
           r.stdout[:200])
-    r = subprocess.run([str(cli_bin), "ai", "select", "plan-ai"],
+    r = subprocess.run([str(cli_bin), "ai", "select", "planner-ai"],
                        capture_output=True, text=True, env=ai_env)
-    check("CLI ai select plan-ai",
-          r.returncode == 0 and r.stdout.strip() == "selected plan-ai",
+    check("CLI ai select planner-ai",
+          r.returncode == 0 and r.stdout.strip() == "selected planner-ai",
           r.stdout[:200] + r.stderr[:200])
     r = subprocess.run([str(cli_bin), "ai", "ask", "launch", "files"],
                        capture_output=True, text=True, env=ai_env)

@@ -1,7 +1,8 @@
 #!/bin/sh
-# plan-ai — the second AI backend (stub for the M4.5 proof).
+# planner-ai — TEST-ONLY backend fixture (not shipped in the OS
+# image; staged only by the M4.5/M5 proof images and test-aid.py).
 #
-# Goal-style parsing, deliberately DIFFERENT from echo-ai's keyword
+# Goal-style parsing, deliberately DIFFERENT from keyword-ai's keyword
 # parsing: it reads the task as a goal and plans it. Understands:
 #   any stock app name in the task ("open files", "files and music")
 #     -> LAUNCH <id> for each, in stock order
@@ -9,7 +10,7 @@
 #   "volume to <n>" / "volume <n>" -> SET volume <n>
 #   "wifi <on|off>" -> SET wifi <on|off>
 # The swap test: the same connector, a different plan shape, no code
-# change — only `sevyn ai select plan-ai`.
+# change — only `sevyn ai select planner-ai`.
 # Runs under busybox sh in the image; no bashisms, no jq.
 IFS= read -r task || exit 0
 task=$(printf '%s' "$task" | tr 'A-Z' 'a-z')

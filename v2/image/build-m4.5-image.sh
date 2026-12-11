@@ -1,7 +1,7 @@
 #!/bin/sh
 # Build the SevynOS v2 M4.5 image: everything in the M4 image, plus the
-# AI connector (sevyn-aid + the stub backends echo-ai and plan-ai +
-# the permission grant). The AI daemon owns /run/sevyn-ai.sock: any AI
+# AI connector (sevyn-aid + the test-only stub backends keyword-ai
+# and planner-ai + the permission grant). The AI daemon owns /run/sevyn-ai.sock: any AI
 # plugs in through it and drives the system through the permission
 # model (app.launch / app.close / app.list / status.set) — never
 # around it. Swapping the AI is a SELECT, no code change, no reboot.
@@ -441,10 +441,13 @@ cp "$BUILD_TMP/trusted-keys/"*.pub "$STAGE/usr/share/sevyn/trusted-keys/"
 cp "$BUILD_TMP/trusted-update-keys/trusted-update-keys.json" "$STAGE/usr/share/sevyn/trusted-update-keys.json"
 cp "$OUT/os-version" "$STAGE/usr/share/sevyn/os-version"
 
-# The AI connector (M4.5): the grant + the stub backends. The
-# backends are plain executables; their ids are their filenames.
+# The AI connector (M4.5): the grant + backend limits, plus the
+# TEST-ONLY stub backends (keyword-ai/planner-ai) the m4.5 check
+# drives — proof images only, never the product image. Backends
+# are plain executables; their ids are their filenames.
 # (cp -a keeps the +x bit the daemon's scan requires.)
 cp -a "$ROOT/ai/backends/"* "$STAGE/usr/share/sevyn/ai/backends/"
+cp -a "$ROOT/ai/test-backends/"* "$STAGE/usr/share/sevyn/ai/backends/"
 cp "$ROOT/ai/grant.json" "$STAGE/usr/share/sevyn/ai/grant.json"
 cp "$ROOT/ai/grant-god.json" "$STAGE/usr/share/sevyn/ai/grant-god.json"
 

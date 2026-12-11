@@ -3,8 +3,10 @@
 
 Builds the AI daemon with the host gcc, then drives it against FAKE
 appd + statusd socket servers (threads that record commands and
-reply like the real daemons) and the REAL stub backends (echo-ai,
-plan-ai) copied from the repo, plus a slow backend (timeout) and a
+reply like the real daemons) and the test-only stub backends
+(keyword-ai, planner-ai — fixtures under ai/test-backends/, never
+shipped in the OS image) copied from the repo, plus a slow backend
+(timeout) and a
 chatty one (garbage lines, no END). No QEMU, no Hermes — the CI
 harness (m4.5-check) covers the guest end to end.
 
@@ -448,8 +450,8 @@ def main():
 
     backends = tmp / "backends"
     backends.mkdir()
-    for name in ("echo-ai", "plan-ai"):
-        src = HERE / "backends" / name
+    for name in ("keyword-ai", "planner-ai"):
+        src = HERE / "test-backends" / name
         dst = backends / name
         shutil.copy(src, dst)
         dst.chmod(0o755)
@@ -734,15 +736,16 @@ def main():
         return (tmp / "aid.log").read_text(errors="replace")
 
     try:
-        # 1. aid starts: grant loaded, backends found, default echo.
+        # 1. aid starts: grant loaded, backends found, default
+        #    gemini-ai (the compiled default provider).
         check("aid starts", wait_for(
             "AID ready", lambda: "AID ready" in log_text()))
         check("grant loaded (4 permissions)",
               "AID grant loaded (4 permissions)" in log_text())
         check("ready line names backends + selected",
               wait_for("ready line",
-                       lambda: "backends=chat-ai,chatty-ai,echo-ai,gemini-ai,greedy-session-ai,muse-ai,one-action-ai,openai-ai,plan-ai,session-ai,slow-ai,slow-session-ai "
-                       "selected=echo-ai" in log_text()))
+                       lambda: "backends=chat-ai,chatty-ai,gemini-ai,greedy-session-ai,keyword-ai,muse-ai,one-action-ai,openai-ai,planner-ai,session-ai,slow-ai,slow-session-ai "
+                       "selected=gemini-ai" in log_text()))
 
         c = SockClient(str(sock_path))
 
@@ -752,49 +755,49 @@ def main():
         c.send("LIST")
         check("LIST -> selected + backends",
               c.readline() ==
-              "OK selected=echo-ai backends=chat-ai,chatty-ai,echo-ai,gemini-ai,greedy-session-ai,muse-ai,one-action-ai,openai-ai,plan-ai,session-ai,slow-ai,slow-session-ai")
+              "OK selected=gemini-ai backends=chat-ai,chatty-ai,gemini-ai,greedy-session-ai,keyword-ai,muse-ai,one-action-ai,openai-ai,planner-ai,session-ai,slow-ai,slow-session-ai")
         c.send("STATUS")
         check("STATUS -> grant csv",
               c.readline() ==
-              "OK selected=echo-ai backends=chat-ai,chatty-ai,echo-ai,gemini-ai,greedy-session-ai,muse-ai,one-action-ai,openai-ai,plan-ai,session-ai,slow-ai,slow-session-ai "
+              "OK selected=gemini-ai backends=chat-ai,chatty-ai,gemini-ai,greedy-session-ai,keyword-ai,muse-ai,one-action-ai,openai-ai,planner-ai,session-ai,slow-ai,slow-session-ai "
               "grant=app.launch,app.close,app.list,status.set god_mode=off relay=off chats=0")
 
         # 3. SELECT: valid, unknown, usage.
-        c.send("SELECT plan-ai")
-        check("SELECT plan-ai ok",
-              c.readline() == "OK selected plan-ai")
+        c.send("SELECT planner-ai")
+        check("SELECT planner-ai ok",
+              c.readline() == "OK selected planner-ai")
         c.send("SELECT bogus-ai")
         check("SELECT unknown refused",
               c.readline() == "ERR unknown backend bogus-ai")
-        c.send("SELECT echo-ai")
-        check("SELECT echo-ai back",
-              c.readline() == "OK selected echo-ai")
+        c.send("SELECT keyword-ai")
+        check("SELECT keyword-ai back",
+              c.readline() == "OK selected keyword-ai")
         check("selection persisted to file",
-              selected_path.read_text().strip() == "echo-ai")
+              selected_path.read_text().strip() == "keyword-ai")
 
-        # 4. ASK via echo-ai: LAUNCH (allowed, runs against fake appd).
+        # 4. ASK via keyword-ai: LAUNCH (allowed, runs against fake appd).
         c.send("ASK launch files")
         check("ASK launch files -> allowed=1",
               c.readline() ==
-              "OK backend=echo-ai allowed=1 denied=0 failed=0")
+              "OK backend=keyword-ai allowed=1 denied=0 failed=0")
         check("fake appd saw LAUNCH files",
               "LAUNCH files" in fake_appd.recorded())
         check("ALLOW logged",
-              "AID ALLOW echo-ai LAUNCH files" in log_text())
+              "AID ALLOW keyword-ai LAUNCH files" in log_text())
 
-        # 5. ASK via echo-ai: SET (allowed, runs against fake statusd).
+        # 5. ASK via keyword-ai: SET (allowed, runs against fake statusd).
         c.send("ASK set volume 42")
         check("ASK set volume 42 -> allowed=1",
               c.readline() ==
-              "OK backend=echo-ai allowed=1 denied=0 failed=0")
+              "OK backend=keyword-ai allowed=1 denied=0 failed=0")
         check("fake statusd saw SET volume 42",
               wait_recorded(fake_statusd, "SET volume 42"))
 
-        # 6. ASK via echo-ai: LIST (allowed, counts fake appd's apps).
+        # 6. ASK via keyword-ai: LIST (allowed, counts fake appd's apps).
         c.send("ASK list")
         check("ASK list -> allowed=1",
               c.readline() ==
-              "OK backend=echo-ai allowed=1 denied=0 failed=0")
+              "OK backend=keyword-ai allowed=1 denied=0 failed=0")
         check("fake appd saw LIST",
               "LIST" in fake_appd.recorded())
 
@@ -804,25 +807,25 @@ def main():
         c.send("ASK uninstall files and reboot")
         check("ASK uninstall+reboot -> denied=2",
               c.readline() ==
-              "OK backend=echo-ai allowed=0 denied=2 failed=0")
+              "OK backend=keyword-ai allowed=0 denied=2 failed=0")
         check("DENIED UNINSTALL logged",
-              "AID DENIED echo-ai UNINSTALL files (app.uninstall)"
+              "AID DENIED keyword-ai UNINSTALL files (app.uninstall)"
               in log_text())
         check("DENIED REBOOT logged",
-              "AID DENIED echo-ai REBOOT (system.reboot)" in log_text())
+              "AID DENIED keyword-ai REBOOT (system.reboot)" in log_text())
         check("UNINSTALL never reached appd",
               fake_appd.recorded() == before)
 
-        # 8. Swap backends, no code change: plan-ai plans the same
+        # 8. Swap backends, no code change: planner-ai plans the same
         #    goal differently through the same connector.
-        c.send("SELECT plan-ai")
-        check("SELECT plan-ai ok (swap)",
-              c.readline() == "OK selected plan-ai")
+        c.send("SELECT planner-ai")
+        check("SELECT planner-ai ok (swap)",
+              c.readline() == "OK selected planner-ai")
         c.send("ASK list apps, open files and set the volume to 55")
-        check("ASK plan-ai -> allowed=3",
+        check("ASK planner-ai -> allowed=3",
               c.readline() ==
-              "OK backend=plan-ai allowed=3 denied=0 failed=0")
-        check("plan-ai ran LIST + LAUNCH + SET",
+              "OK backend=planner-ai allowed=3 denied=0 failed=0")
+        check("planner-ai ran LIST + LAUNCH + SET",
               "LIST" in fake_appd.recorded() and
               "LAUNCH files" in fake_appd.recorded() and
               wait_recorded(fake_statusd, "SET volume 55"))
@@ -868,16 +871,16 @@ def main():
         check("ctl STATUS logged", wait_for(
             "ctl STATUS",
             lambda: "AID STATUS selected=slow-ai" in log_text()))
-        ctl_w.write("SELECT echo-ai\n")
+        ctl_w.write("SELECT keyword-ai\n")
         ctl_w.flush()
         check("ctl SELECT ok", wait_for(
             "ctl SELECT",
-            lambda: "AID SELECT OK echo-ai" in log_text()))
+            lambda: "AID SELECT OK keyword-ai" in log_text()))
         ctl_w.write("ASK launch files\n")
         ctl_w.flush()
         check("ctl ASK ok", wait_for(
             "ctl ASK",
-            lambda: "AID ASK OK backend=echo-ai allowed=1 denied=0 "
+            lambda: "AID ASK OK backend=keyword-ai allowed=1 denied=0 "
             "failed=0" in log_text()))
         ctl_w.write("BOGUS\n")
         ctl_w.flush()
@@ -1497,7 +1500,7 @@ def main():
         #      them, and each reads its own key file. No key for a
         #      provider means that provider fails closed, like
         #      muse-ai does. The section leaves the selection at
-        #      echo-ai, as §15 expects.
+        #      keyword-ai, as §15 expects.
         c.send("SELECT openai-ai")
         check("SELECT openai-ai ok",
               c.readline() == "OK selected openai-ai")
@@ -1801,9 +1804,9 @@ def main():
         openai_key_file.write_text("test-key-openai\n")
         openai_key_file.chmod(0o600)
 
-        c.send("SELECT echo-ai")
-        check("SELECT echo-ai back (leave for §15)",
-              c.readline() == "OK selected echo-ai")
+        c.send("SELECT keyword-ai")
+        check("SELECT keyword-ai back (leave for §15)",
+              c.readline() == "OK selected keyword-ai")
 
         # 15. P1: WRITE (+ .sevyn-bak undo), UPDATE, session
         #     protocol. The widened grant names file.write +
@@ -2115,12 +2118,12 @@ def main():
         check("sevyn ai bogus -> usage (non-zero exit)",
               cli_bogus.returncode != 0)
 
-        # Leave the selection where §11/§12 expect it (echo-ai): §14
+        # Leave the selection where §11/§12 expect it (keyword-ai): §14
         # selected muse-ai, and the restart test confirms the
-        # persisted choice is echo-ai.
-        c.send("SELECT echo-ai")
-        check("SELECT echo-ai back (leave for restart)",
-              c.readline() == "OK selected echo-ai")
+        # persisted choice is keyword-ai.
+        c.send("SELECT keyword-ai")
+        check("SELECT keyword-ai back (leave for restart)",
+              c.readline() == "OK selected keyword-ai")
 
         # 15r. CHAT (phase 3, B1): NEW / END and the error cases.
         #      The ids are counter-generated (chat-N); the test
@@ -2604,9 +2607,9 @@ def main():
         c.send("STATUS")
         check("STATUS chats=0 at the end of the CHAT tests",
               "chats=0" in c.readline())
-        c.send("SELECT echo-ai")
-        check("SELECT echo-ai back after the CHAT tests",
-              c.readline() == "OK selected echo-ai")
+        c.send("SELECT keyword-ai")
+        check("SELECT keyword-ai back after the CHAT tests",
+              c.readline() == "OK selected keyword-ai")
 
         # 15w. History persistence (P9c): a turn saves the
         #      conversation to disk (one file per conversation),
@@ -2834,9 +2837,9 @@ def main():
         check("all pre-existing conversations evicted first",
               not any(p in files_after for p in files_before),
               str(files_after))
-        c.send("SELECT echo-ai")
-        check("SELECT echo-ai back after the persistence tests",
-              c.readline() == "OK selected echo-ai")
+        c.send("SELECT keyword-ai")
+        check("SELECT keyword-ai back after the persistence tests",
+              c.readline() == "OK selected keyword-ai")
         # §12 (restart) proves the newest cap conversation
         # survives a daemon restart; keep its id for that check.
         persist_chat_id = cap_ids[-1]
@@ -2902,7 +2905,7 @@ def main():
         c.send("ASK uninstall files")
         check("ASK uninstall files, god on -> allowed=1",
               c.readline() ==
-              "OK backend=echo-ai allowed=1 denied=0 failed=0")
+              "OK backend=keyword-ai allowed=1 denied=0 failed=0")
         check("appd saw UNINSTALL files",
               wait_recorded(fake_appd, "UNINSTALL files"))
 
@@ -2910,7 +2913,7 @@ def main():
         c.send("ASK install /tmp/test.sevyn")
         check("ASK install, god on -> allowed=1",
               c.readline() ==
-              "OK backend=echo-ai allowed=1 denied=0 failed=0")
+              "OK backend=keyword-ai allowed=1 denied=0 failed=0")
         check("appd saw INSTALL /tmp/test.sevyn",
               wait_recorded(fake_appd, "INSTALL /tmp/test.sevyn"))
 
@@ -2919,11 +2922,11 @@ def main():
         c.send("ASK uninstall terminal")
         check("ASK uninstall terminal -> denied=1",
               c.readline() ==
-              "OK backend=echo-ai allowed=0 denied=1 failed=0")
+              "OK backend=keyword-ai allowed=0 denied=1 failed=0")
         check("appd never saw UNINSTALL terminal",
               "UNINSTALL terminal" not in fake_appd.recorded())
         check("protected app denial logged",
-              "AID DENIED echo-ai UNINSTALL terminal (protected app)"
+              "AID DENIED keyword-ai UNINSTALL terminal (protected app)"
               in log_text())
 
         # 16g. REBOOT runs under god mode (the existing `sevyn
@@ -2931,7 +2934,7 @@ def main():
         c.send("ASK reboot")
         check("ASK reboot, god on -> allowed=1",
               c.readline() ==
-              "OK backend=echo-ai allowed=1 denied=0 failed=0")
+              "OK backend=keyword-ai allowed=1 denied=0 failed=0")
         check("fake CLI saw reboot",
               cli_calls.exists() and
               "reboot" in cli_calls.read_text(),
@@ -2977,7 +2980,7 @@ def main():
         c.send("ASK uninstall files")
         check("ASK uninstall files, god off -> denied=1",
               c.readline() ==
-              "OK backend=echo-ai allowed=0 denied=1 failed=0")
+              "OK backend=keyword-ai allowed=0 denied=1 failed=0")
 
         # 16j. Marker present + corrupt god grant: RELOAD falls back
         #      to the standard grant and logs it — god mode does not
@@ -3021,6 +3024,9 @@ def main():
         fc_ctl = tmp / "fc-ctl"
         os.mkfifo(fc_ctl)
         fc_selected = tmp / "fc-selected.json"
+        # Pin the fixture backend: the compiled default is now
+        # gemini-ai, and this section drives keyword-ai actions.
+        fc_selected.write_text("keyword-ai\n")
         fc_log = open(tmp / "aid-fc.log", "w")
         fc_env = {**env,
                   "SEVYN_AI_SOCK": str(fc_sock),
@@ -3044,13 +3050,13 @@ def main():
             fc_c.send("ASK launch files")
             check("ASK with unwritable audit log -> failed=1",
                   fc_c.readline() ==
-                  "OK backend=echo-ai allowed=0 denied=0 failed=1")
+                  "OK backend=keyword-ai allowed=0 denied=0 failed=1")
             fc_c.close()
             check("appd never saw the refused LAUNCH",
                   len([line for line in fake_appd.recorded()
                        if line.startswith("LAUNCH ")]) == launches_before)
             check("audit failure logged",
-                  "AID AUDIT FAIL echo-ai LAUNCH files" in fc_log_text())
+                  "AID AUDIT FAIL keyword-ai LAUNCH files" in fc_log_text())
         finally:
             fc.send_signal(signal.SIGTERM)
             try:
@@ -3076,8 +3082,8 @@ def main():
     check("socket file removed on exit", not sock_path.exists())
 
     # 12. Persistence across restart: the selection made in step 8
-    #     (plan-ai) was overwritten by the ctl SELECT in step 11, so
-    #     restart and confirm echo-ai is the persisted choice.
+    #     (planner-ai) was overwritten by the ctl SELECT in step 11, so
+    #     restart and confirm keyword-ai is the persisted choice.
     aid_log2 = open(tmp / "aid2.log", "w")
     aid2 = subprocess.Popen([str(aid_bin)], env=env, stdout=aid_log2,
                             stderr=subprocess.STDOUT)
@@ -3086,9 +3092,9 @@ def main():
             aid_log2.flush()
             return (tmp / "aid2.log").read_text(errors="replace")
 
-        check("restart keeps persisted selection (echo-ai)", wait_for(
+        check("restart keeps persisted selection (keyword-ai)", wait_for(
             "restart ready",
-            lambda: "selected=echo-ai" in log2()))
+            lambda: "selected=keyword-ai" in log2()))
         # P2: god mode was left ON at the end of §16, so the marker
         # survives the restart — the daemon starts under the god
         # grant and logs it, never silently.
@@ -3140,6 +3146,46 @@ def main():
         aid_log2.close()
     check("second aid exits 0 on SIGTERM", aid2.returncode == 0,
           f"rc={aid2.returncode}")
+
+    # 12b. Stale persisted selection: a config naming a removed
+    #      backend (echo-ai, removed 2026-12-11) must fall back to
+    #      the default provider and heal the file, never wedge.
+    selected_path.write_text("echo-ai\n")
+    aid3_log = open(tmp / "aid3.log", "w")
+    aid3 = subprocess.Popen([str(aid_bin)], env=env, stdout=aid3_log,
+                            stderr=subprocess.STDOUT)
+    try:
+        def log3():
+            aid3_log.flush()
+            return (tmp / "aid3.log").read_text(errors="replace")
+
+        check("stale selection falls back to gemini-ai", wait_for(
+            "stale fallback",
+            lambda: "AID selected backend echo-ai not found; "
+                    "using gemini-ai" in log3()))
+        check("stale restart ready line selects gemini-ai", wait_for(
+            "stale ready",
+            lambda: "selected=gemini-ai" in log3()))
+        check("stale selection file healed to gemini-ai",
+              selected_path.read_text().strip() == "gemini-ai")
+        check("stale restart socket exists", wait_for(
+            "aid3 socket", lambda: sock_path.exists()))
+        c3 = SockClient(str(sock_path))
+        c3.send("LIST")
+        check("stale LIST selects gemini-ai, no echo/plan offered",
+              c3.readline() ==
+              "OK selected=gemini-ai backends=chat-ai,chatty-ai,gemini-ai,greedy-session-ai,keyword-ai,muse-ai,one-action-ai,openai-ai,planner-ai,session-ai,slow-ai,slow-session-ai")
+        c3.close()
+    finally:
+        aid3.send_signal(signal.SIGTERM)
+        try:
+            aid3.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            aid3.kill()
+            aid3.wait()
+        aid3_log.close()
+    check("third aid exits 0 on SIGTERM", aid3.returncode == 0,
+          f"rc={aid3.returncode}")
 
     # 13. Bad grant: fail-closed — the daemon refuses to start.
     #     P2: the marker is still present (god mode was left on at
@@ -3948,7 +3994,7 @@ def main():
         check("STATUS relay=idle with the marker present (god off)",
               "relay=idle" in s19_status and
               "god_mode=off" in s19_status, s19_status)
-        # The session backend: echo-ai is NOT session-aware (it
+        # The session backend: keyword-ai is NOT session-aware (it
         # reads the first stdin line as its task, so the daemon's
         # "SESSION" marker becomes its task and it emits nothing).
         # one-action-ai reads one line and emits the action stored

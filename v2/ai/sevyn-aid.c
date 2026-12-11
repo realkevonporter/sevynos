@@ -13,10 +13,9 @@
  * daemon spawns the selected backend per ASK, so swapping the AI is
  * a SELECT — no code change, no rebuild, no reboot. Three model
  * backends ship in the image (muse-ai, openai-ai, gemini-ai — one
- * per AI, each with its own API key file) alongside two stub
- * backends (echo-ai, plan-ai); the stubs are simple local scripts
- * for the proof — the point is the swap works through the same
- * connector, not shipping a real model.
+ * per AI, each with its own API key file). No stub backends ship:
+ * the provider list is exactly the real model backends installed
+ * in the backends directory (test fixtures stage their own).
  *
  * Socket protocol (/run/sevyn-ai.sock, one line in, one line out):
  *   PING              -> OK pong
@@ -825,7 +824,11 @@ static void read_backend_limits(const char *id, int *timeout_s,
 /* selection (persisted)                                               */
 /* ------------------------------------------------------------------ */
 
-static char g_selected[128] = "echo-ai";
+/* Default provider when nothing is persisted (and the fallback
+ * when a persisted selection names a backend that no longer
+ * ships, e.g. a removed stub): gemini-ai. */
+#define DEFAULT_BACKEND "gemini-ai"
+static char g_selected[128] = DEFAULT_BACKEND;
 
 static void load_selection(void)
 {
@@ -3913,10 +3916,21 @@ int main(void)
     chats_init_next();
     if (backend_index(g_selected) < 0) {
         if (g_nbackends > 0) {
+            /* Stale persisted selection (a backend that no longer
+             * ships): fall back to the default provider when it is
+             * installed, else the first backend — never wedge on a
+             * missing id. Persist the healed choice so the stale
+             * file does not outlive this boot. */
+            const char *fallback =
+                backend_index(DEFAULT_BACKEND) >= 0
+                    ? DEFAULT_BACKEND
+                    : g_backends[0];
             log_line("AID selected backend %s not found; using %s",
-                     g_selected, g_backends[0]);
-            snprintf(g_selected, sizeof(g_selected), "%s",
-                     g_backends[0]);
+                     g_selected, fallback);
+            snprintf(g_selected, sizeof(g_selected), "%s", fallback);
+            if (save_selection() != 0)
+                log_line("AID could not persist healed selection %s",
+                         g_selected);
         } else {
             log_line("AID warning: no backends found in %s",
                      g_backends_dir);

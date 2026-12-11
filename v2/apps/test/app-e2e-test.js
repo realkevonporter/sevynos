@@ -935,9 +935,9 @@ check("terminal: help on mount, typing runs sevyn commands", () => {
     if (cmd === "sevyn files cat /root/.local/share/code-server/User/settings.json")
       return "0\n" + SETTINGS_JSON;
     if (cmd === "sevyn ai status")
-      return "0\nselected=echo-ai backends=echo-ai,plan-ai god_mode=off\n";
+      return "0\nselected=keyword-ai backends=keyword-ai,planner-ai god_mode=off\n";
     if (cmd === "sevyn ai ask launch files")
-      return "0\nbackend=echo-ai allowed=1 denied=0 failed=0\n";
+      return "0\nbackend=keyword-ai allowed=1 denied=0 failed=0\n";
     return "0\n";
   };
   loadAs(
@@ -988,7 +988,7 @@ check("terminal: help on mount, typing runs sevyn commands", () => {
   type("ai status");
   pressEnter();
   assert.ok(
-    Sevyn._logs.includes("TERMINAL ai-status selected=echo-ai god_mode=off"),
+    Sevyn._logs.includes("TERMINAL ai-status selected=keyword-ai god_mode=off"),
     "ai-status marker logged",
   );
   type("ai ask launch files");
@@ -1496,7 +1496,7 @@ check("terminal: dragging a selected word to the front of the prompt moves it", 
 // pane is Wi-Fi.
 check("settings: channel switch applies and logs", () => {
   let channel = "nightly";
-  let aiSelected = "echo-ai";
+  let aiSelected = "keyword-ai";
   const handler = (cmd) => {
     if (cmd === "sevyn update status")
       return `0\nversion=1 channel=${channel} active=A\n`;
@@ -1509,14 +1509,14 @@ check("settings: channel switch applies and logs", () => {
       return "0\n";
     }
     if (cmd === "sevyn ai list")
-      return `0\nselected=${aiSelected} backends=echo-ai,plan-ai\n`;
-    if (cmd === "sevyn ai select plan-ai") {
-      aiSelected = "plan-ai";
-      return "0\nselected plan-ai\n";
+      return `0\nselected=${aiSelected} backends=keyword-ai,planner-ai\n`;
+    if (cmd === "sevyn ai select planner-ai") {
+      aiSelected = "planner-ai";
+      return "0\nselected planner-ai\n";
     }
-    if (cmd === "sevyn ai select echo-ai") {
-      aiSelected = "echo-ai";
-      return "0\nselected echo-ai\n";
+    if (cmd === "sevyn ai select keyword-ai") {
+      aiSelected = "keyword-ai";
+      return "0\nselected keyword-ai\n";
     }
     if (cmd === "sevyn code status")
       return "0\nrunning: yes\nserving: yes\nversion: 4.105.0\nterminal-shell: /usr/local/bin/sevyn\n";
@@ -1560,9 +1560,9 @@ check("settings: channel switch applies and logs", () => {
   // AI assistant.
   tapText("AI Assistant", 13);
   texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
-  assert.ok(texts.includes("AI: echo-ai"), "current AI shown");
-  assert.ok(texts.includes("echo-ai"), "echo-ai button shown");
-  assert.ok(texts.includes("plan-ai"), "plan-ai button shown");
+  assert.ok(texts.includes("AI: keyword-ai"), "current AI shown");
+  assert.ok(texts.includes("keyword-ai"), "keyword-ai button shown");
+  assert.ok(texts.includes("planner-ai"), "planner-ai button shown");
   // AI relay (off in the harness — the e2e handler does not cover
   // `tailscale status`, so it returns "0\n" and the relay reads off),
   // with the join form.
@@ -1641,18 +1641,18 @@ check("settings: channel switch applies and logs", () => {
   // Swap the AI through the same Settings surface: tap the AI
   // Assistant row, then Tab from it — Relay Agent, AI Activity,
   // Appearance, Displays, Power, Sound, Notifications, Privacy &
-  // Security, Accessibility, echo-ai, plan-ai — 11 Tabs.
+  // Security, Accessibility, keyword-ai, planner-ai — 11 Tabs.
   tapText("AI Assistant", 13);
   pressTab(11);
   pressEnter();
   assert.ok(
-    Sevyn._logs.includes("SETTINGS ai=plan-ai"),
+    Sevyn._logs.includes("SETTINGS ai=planner-ai"),
     "AI select logged, logs=" + JSON.stringify(Sevyn._logs),
   );
   texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
-  assert.ok(texts.includes("AI: plan-ai"), "new AI shown");
+  assert.ok(texts.includes("AI: planner-ai"), "new AI shown");
   assert.ok(
-    texts.some((t) => t.includes("AI set to plan-ai.")),
+    texts.some((t) => t.includes("AI set to planner-ai.")),
     "AI confirmation shown",
   );
 });
@@ -1669,9 +1669,9 @@ check("settings: paste a Muse API key with Ctrl+V, save it", () => {
     seen.push(cmd);
     if (cmd === "sevyn update status") return "0\nversion=1 channel=nightly active=A\n";
     // muse-ai is installed here so its P9f key entry renders — the
-    // harness doubles echo-ai/plan-ai have no key entry.
+    // harness doubles keyword-ai/planner-ai have no key entry.
     if (cmd === "sevyn ai list")
-      return "0\nselected=echo-ai backends=echo-ai,plan-ai,muse-ai\n";
+      return "0\nselected=keyword-ai backends=keyword-ai,planner-ai,muse-ai\n";
     if (cmd === "sevyn code status")
       return "0\nrunning: yes\nserving: yes\nversion: 4.105.0\nterminal-shell: /usr/local/bin/sevyn\n";
     if (cmd === "sevyn ai relay status")
@@ -1732,7 +1732,7 @@ check("settings: passcode set, change and clear through the argv form", () => {
     seen.push(cmd);
     if (cmd === "sevyn update status") return "0\nversion=1 channel=nightly active=A\n";
     if (cmd === "sevyn ai list")
-      return "0\nselected=echo-ai backends=echo-ai,plan-ai,muse-ai\n";
+      return "0\nselected=keyword-ai backends=keyword-ai,planner-ai,muse-ai\n";
     if (cmd === "sevyn code status")
       return "0\nrunning: yes\nserving: yes\nversion: 4.105.0\nterminal-shell: /usr/local/bin/sevyn\n";
     if (cmd === "sevyn ai relay status")
@@ -1853,14 +1853,14 @@ check("settings: passcode set, change and clear through the argv form", () => {
 
 check("settings: wallpaper style + color apply and log", () => {
   let channel = "nightly";
-  let aiSelected = "echo-ai";
+  let aiSelected = "keyword-ai";
   let wallpaperStyle = "default";
   let wallpaperColor = "#090b11";
   const handler = (cmd) => {
     if (cmd === "sevyn update status")
       return `0\nversion=1 channel=${channel} active=A\n`;
     if (cmd === "sevyn ai list")
-      return `0\nselected=${aiSelected} backends=echo-ai,plan-ai\n`;
+      return `0\nselected=${aiSelected} backends=keyword-ai,planner-ai\n`;
     if (cmd === "sevyn code status")
       return "0\nrunning: yes\nserving: yes\nversion: 4.105.0\\nterminal-shell: /usr/local/bin/sevyn\\n";
     if (cmd === "sevyn settings get wallpaperStyle")
@@ -1904,7 +1904,7 @@ check("settings: wallpaper style + color apply and log", () => {
     texts.some((t) => t.includes("Uploading your own photo is not supported yet")),
     "no-custom-image note shown under the Appearance intro",
   );
-  // Focus order (harness, backends=echo-ai,plan-ai): the style
+  // Focus order (harness, backends=keyword-ai,planner-ai): the style
   // cards are consecutive focusables — Default, Solid, Cosmic,
   // Minimal, macOS, macOS Light, Frost, Glow — and the colour
   // swatches join only once solid is picked, after Glow and before
@@ -1952,7 +1952,7 @@ check("settings: appearance mode switch writes the mode setting", () => {
   let mode = "dark";
   const handler = (cmd) => {
     if (cmd === "sevyn update status") return "0\nversion=1 channel=nightly active=A\n";
-    if (cmd === "sevyn ai list") return "0\nselected=echo-ai backends=echo-ai,plan-ai\n";
+    if (cmd === "sevyn ai list") return "0\nselected=keyword-ai backends=keyword-ai,planner-ai\n";
     if (cmd === "sevyn code status")
       return "0\nrunning: yes\nserving: yes\nversion: 4.105.0\\nterminal-shell: /usr/local/bin/sevyn\\n";
     if (cmd === "sevyn settings get mode") return `0\nmode=${mode}\n`;
@@ -2024,7 +2024,7 @@ check("settings: displays mirror/extend + per-output mode", () => {
   let displayOutputs = "";
   const handler = (cmd) => {
     if (cmd === "sevyn update status") return "0\nversion=1 channel=nightly active=A\n";
-    if (cmd === "sevyn ai list") return "0\nselected=echo-ai backends=echo-ai,plan-ai\n";
+    if (cmd === "sevyn ai list") return "0\nselected=keyword-ai backends=keyword-ai,planner-ai\n";
     if (cmd === "sevyn code status")
       return "0\nrunning: yes\nserving: yes\nversion: 4.105.0\\nterminal-shell: /usr/local/bin/sevyn\\n";
     if (cmd === "sevyn settings get displayMode")
@@ -2114,9 +2114,9 @@ check("settings: displays mirror/extend + per-output mode", () => {
 check("settings: relay agent pairing dialog + remote audit badge", () => {
   const handler = (cmd) => {
     if (cmd === "sevyn update status") return "0\nversion=1 channel=nightly active=A\n";
-    if (cmd === "sevyn ai list") return "0\nselected=echo-ai backends=echo-ai,plan-ai\n";
+    if (cmd === "sevyn ai list") return "0\nselected=keyword-ai backends=keyword-ai,planner-ai\n";
     if (cmd === "sevyn ai status")
-      return "0\nselected=echo-ai backends=echo-ai,plan-ai god_mode=off\n";
+      return "0\nselected=keyword-ai backends=keyword-ai,planner-ai god_mode=off\n";
     if (cmd === "sevyn code status")
       return "0\nrunning: yes\nserving: yes\nversion: 4.105.0\nterminal-shell: /usr/local/bin/sevyn\n";
     if (cmd === "sevyn ai relay status")
@@ -2170,7 +2170,7 @@ check("settings: relay agent pairing dialog + remote audit badge", () => {
 check("settings: launcher section key opens the pane, unknown id ignored", () => {
   const handler = (cmd) => {
     if (cmd === "sevyn update status") return "0\nversion=1 channel=nightly active=A\n";
-    if (cmd === "sevyn ai list") return "0\nselected=echo-ai backends=echo-ai,plan-ai\n";
+    if (cmd === "sevyn ai list") return "0\nselected=keyword-ai backends=keyword-ai,planner-ai\n";
     if (cmd === "sevyn code status")
       return "0\nrunning: yes\nserving: yes\nversion: 4.105.0\nterminal-shell: /usr/local/bin/sevyn\n";
     if (cmd === "sevyn ai relay status")
