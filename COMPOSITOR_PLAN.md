@@ -83,10 +83,12 @@ is confirmed.
 
 **Pick: the image builder fetches a pinned genesis commit — not a
 submodule, not a vendored copy.** The pin lives in one file
-(`v2/image/genesis-pin.txt`: commit sha + tarball sha256), and
+(`v2/image/genesis-pin.txt`: commit sha + extracted-tree digest —
+content, not archive bytes; codeload tarball bytes vary by fetch
+path for the same commit, contents do not), and
 `build-genesis-image.sh` fetches
 `https://codeload.github.com/realkevonporter/genesis/tar.gz/<sha>`,
-verifies the sha256, extracts it, and builds the compositor + test
+extracts it, verifies the tree digest, and builds the compositor + test
 client from the fetched tree. A builder env override
 (`SEVYN_GENESIS_SRC=/path/to/local/genesis`, same shape as
 `SEVYN_V2_SYSROOT`) lets a developer build against a local checkout
@@ -593,7 +595,7 @@ before the standalone compositor becomes the shipping default:
 - **New builder, copied from `build-m13-image.sh`** — the M13 builder is
   untouched, so the M13 check keeps proving its own image. The new
   `build-genesis-image.sh` fetches the genesis repo at the pinned commit
-  (see "The split" — `v2/image/genesis-pin.txt`, tarball sha256-verified,
+  (see "The split" — `v2/image/genesis-pin.txt`, tree-digest-verified,
   `SEVYN_GENESIS_SRC` local override) and builds the compositor + test
   client from the fetched tree; it adds `libwlroots-dev` 0.17.1 (pinned)
   and its build deps, stages `sevyn-compositor` + the
