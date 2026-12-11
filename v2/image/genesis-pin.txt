@@ -1,7 +1,19 @@
 # Genesis (realkevonporter/genesis) pinned commit, consumed by
 # pinned-commit fetch at image-build time (see v2/image/fetch-genesis.sh
 # and COMPOSITOR_PLAN.md in the genesis repo). Not a submodule, not a
-# vendored copy: the builder fetches the tarball below, verifies the
-# sha256, and builds the compositor + test client from the fetched tree.
-# Format: <commit sha> <tarball sha256> (one line; comment lines start #).
-4ec99608c0d7a92d69337349824074edebcfc002 56776fb9af06685dc8a459b47ad71d411e1cf14d6384517889b45ce00108006b
+# vendored copy: the builder fetches the tarball below, extracts it,
+# verifies the extracted tree digest, and builds the compositor + test
+# client from the fetched tree.
+#
+# The digest is over the EXTRACTED CONTENT, not the archive bytes:
+# codeload serves different tarball bytes for the same commit depending
+# on the fetch path (proven 2026-12-11 for 4ec99608: sandbox fetches
+# hashed 56776fb9..., KVM/CI fetches b5d6a18d..., extracted trees
+# byte-identical), so an archive sha256 pin breaks whichever fetch
+# path disagrees. Contents are stable; archive wrappers are not.
+#
+# Format: <commit sha> <tree digest> (one line; comment lines start #).
+# Tree digest: sha256 of the output of
+#   find . -type f | LC_ALL=C sort | xargs sha256sum
+# run in the extracted tree root.
+4ec99608c0d7a92d69337349824074edebcfc002 f1564ec1023b4688025686a785a85f683893fbdfc0c7d34c4a12a166cbdca6e8

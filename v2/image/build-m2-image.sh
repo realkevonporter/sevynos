@@ -97,7 +97,7 @@ HERMES_SRC="$(ls -d "$DEPS_DIR"/src/hermes-*/)"
 
 # --- Genesis compositor ---------------------------------------------------
 # Fetch the pinned Genesis tree (fetch-genesis.sh verifies the
-# tarball sha256 from v2/image/genesis-pin.txt before extracting;
+# extracted tree digest from v2/image/genesis-pin.txt;
 # SEVYN_GENESIS_SRC overrides with a local checkout, validated the
 # same way) and build sevyn-compositor from it — the documented
 # build is `cargo build --release --locked` in compositor/

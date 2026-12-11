@@ -4,7 +4,7 @@
 # and the graphics model out of sevynos into the genesis repo, and
 # sevynos consumes them by pinned-commit fetch (not a submodule, not a
 # vendored copy). The pin lives in v2/image/genesis-pin.txt
-# (<commit sha> <tarball sha256>).
+# (<commit sha> <tree digest>).
 #
 # Usage:
 #   fetch-genesis.sh tree [dest-dir]
@@ -14,20 +14,22 @@
 #     dir (the caller owns it). The M1 image builder passes its own
 #     temp dir so its trap cleans it up.
 #
-# Requirements: curl (or wget), sha256sum, tar. The tarball sha256 from
-# the pin file is verified before anything is extracted.
+# Requirements: curl (or wget), sha256sum, tar, find, sort, xargs. The
+# extracted tree digest from the pin file is verified after extraction
+# (codeload archive bytes are not stable across fetch paths for the
+# same commit; the extracted contents are — see genesis-pin.txt).
 set -eu
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 PIN="$ROOT/v2/image/genesis-pin.txt"
 
 read_pin() {
-  # First non-comment, non-blank line: "<commit> <sha256>".
+  # First non-comment, non-blank line: "<commit> <tree digest>".
   set -- $(grep -v '^[[:space:]]*#' "$PIN" | grep -v '^[[:space:]]*$')
   COMMIT="$1"
-  SHA256="$2"
-  if [ -z "${COMMIT:-}" ] || [ -z "${SHA256:-}" ]; then
-    echo "error: bad pin file $PIN (want '<commit sha> <tarball sha256>')" >&2
+  TREE_DIGEST="$2"
+  if [ -z "${COMMIT:-}" ] || [ -z "${TREE_DIGEST:-}" ]; then
+    echo "error: bad pin file $PIN (want '<commit sha> <tree digest>')" >&2
     exit 1
   fi
 }
@@ -52,7 +54,7 @@ resolve_tree() {
     return 0
   fi
   read_pin
-  for tool in tar sha256sum; do
+  for tool in tar sha256sum find sort xargs; do
     command -v "$tool" >/dev/null 2>&1 || {
       echo "error: $tool not found" >&2
       exit 1
@@ -67,18 +69,23 @@ resolve_tree() {
     exit 1
   fi
   DEST="${1:-$(mktemp -d)}"
-  mkdir -p "$DEST"
   TMP_TARBALL="$(mktemp)"
-  trap 'rm -f "$TMP_TARBALL"' EXIT INT TERM
+  STAGE="$(mktemp -d)"
+  trap 'rm -f "$TMP_TARBALL"; rm -rf "$STAGE"' EXIT INT TERM
   $downloader "https://codeload.github.com/realkevonporter/genesis/tar.gz/$COMMIT" >"$TMP_TARBALL"
-  ACTUAL="$(sha256sum "$TMP_TARBALL" | cut -d' ' -f1)"
-  if [ "$ACTUAL" != "$SHA256" ]; then
-    echo "error: genesis tarball sha256 mismatch for $COMMIT" >&2
-    echo "  expected: $SHA256" >&2
+  tar xzf "$TMP_TARBALL" -C "$STAGE" --strip-components=1
+  # Verify the extracted content, not the archive bytes (see the pin
+  # file header for why). Any failure in this pipeline yields a digest
+  # that cannot match, so it fails loudly below, never silently.
+  ACTUAL="$(cd "$STAGE" && find . -type f | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -d' ' -f1)"
+  if [ "$ACTUAL" != "$TREE_DIGEST" ]; then
+    echo "error: genesis tree digest mismatch for $COMMIT" >&2
+    echo "  expected: $TREE_DIGEST" >&2
     echo "  actual:   $ACTUAL" >&2
     exit 1
   fi
-  tar xzf "$TMP_TARBALL" -C "$DEST" --strip-components=1
+  mkdir -p "$DEST"
+  cp -a "$STAGE/." "$DEST/"
   check_tree "$DEST"
   printf '%s\n' "$DEST"
 }
