@@ -397,7 +397,7 @@ async function main() {
     !!appdReady,
     appdReady || "APPD ready line missing or ctl=(none)",
   );
-  const seed = await waitForLog(/APPD seed complete \(15 bundles\)/, 10000);
+  const seed = await waitForLog(/APPD seed complete \(16 bundles\)/, 10000);
   check("boot: appd seeded 15 stock bundles from pristine", !!seed);
 
   const qmp = new QMP(qmpSock);
@@ -526,15 +526,15 @@ async function main() {
     return { tile, pillW, pillH, pillX, pillTop };
   };
   const dockBand = { x0: 0, y0: H - 128, x1: W, y1: H };
-  // 14 dock tiles: appd seeds 15 bundles, but music-mini-player is a
+  // 15 dock tiles: appd seeds 16 bundles, but music-mini-player is a
   // real appd app, not a dock app (Shell.tsx filters it out of the
-  // dock), so the pill holds 15 - 1 = 14 tiles.
-  const g14 = dockGeom(14);
+  // dock), so the pill holds 16 - 1 = 15 tiles.
+  const g14 = dockGeom(15);
 
   // The dock is appd-driven now: registry order is the alphabetical
   // seed order, so the first tile is Browser (#0ea5e9 = 14,165,233).
-  // Tile 0 sits at (pillX + 8, pillTop + 1 + 8); at 1280x800 that
-  // is x140..204, y711..775 (at 1024x768 it was x84..148, y677..743).
+  // Tile 0 sits at (pillX + 8, pillTop + 1 + 8); at 1280x800 with
+  // 15 tiles that is x104..168, y711..775.
   // The pill floats and centres (no glass at the far edges) and
   // there is no scroll chevron in the pill's padding strips. The
   // chevron count is scoped to the strips (like m9), NOT the whole

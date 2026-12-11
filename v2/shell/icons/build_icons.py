@@ -51,6 +51,7 @@ APPS = {
     "notes": "#eab308",
     "calculator": "#8b5cf6",
     "camera": "#14b8a6",
+    "video": "#6366f1",
     "messages": "#22c55e",
     "store": "#f97316",
     "solitaire": "#16a34a",
@@ -160,6 +161,18 @@ def g_camera(d, w):
                         radius=6 * s, fill=255)
     d.ellipse([(25 * s, 26 * s), (39 * s, 40 * s)], fill=0)
     d.ellipse([(30 * s, 31 * s), (34 * s, 35 * s)], fill=255)
+
+
+def g_video(d, w):
+    # play triangle in a rounded screen: screen outline erased
+    # inside, triangle kept — reads as a player at dock size
+    s = SS
+    d.rounded_rectangle([(8 * s, 14 * s), (56 * s, 50 * s)],
+                        radius=6 * s, fill=255)
+    d.rounded_rectangle([(14 * s, 20 * s), (50 * s, 44 * s)],
+                        radius=3 * s, fill=0)
+    d.polygon([(28 * s, 25 * s), (28 * s, 39 * s), (41 * s, 32 * s)],
+              fill=255)
 
 
 def g_messages(d, w):
@@ -272,6 +285,7 @@ GLYPHS = {
     "settings": g_settings,
     "calculator": g_calculator,
     "camera": g_camera,
+    "video": g_video,
     "messages": g_messages,
     "calls": g_video_calls,
     "music": g_music,

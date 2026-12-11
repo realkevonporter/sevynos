@@ -20,7 +20,7 @@
 //      default wallpaper's flat base #06080F (the auras do not
 //      reach the dock band). That glass,
 //      not the old #101014 bar, is the settled signal.
-//   3. The dock fits at 14 apps: the first tile is fully visible,
+//   3. The dock fits at 15 apps: the first tile is fully visible,
 //      the pill is floating and centred (no glass at the far edges
 //      of the bottom band), and there is no scroll chevron — the
 //      dock shrinks its tiles to fit instead of scrolling.
@@ -503,9 +503,9 @@ async function main() {
     return { tile, pillW, pillH, pillX, pillTop };
   };
   const dockBand = { x0: 0, y0: H - 128, x1: W, y1: H };
-  const g14 = dockGeom(14);
+  const g14 = dockGeom(15);
 
-  // 3. Dock fits at 14 apps: the first tile (Files, #3b82f6) is fully
+  // 3. Dock fits at 15 apps: the first tile (Files, #3b82f6) is fully
   // visible, the pill is floating and centred (no glass at the far
   // left/right of the bottom band), and there is no scroll chevron
   // (#1f2937) in the pill's padding strips. The chevron count is
@@ -513,8 +513,8 @@ async function main() {
   // pill's bottom shade now composites to (41,43,47) over the
   // wallpaper, which falls within tolerance 10 of the chevron colour
   // and reads ~915px across the full band — the shade, not a chevron.
-  // Tile 0 sits at (pillX + 8, pillTop + 1 + 8); at 1280x800 that is
-  // x140..204, y711..775 (at 1024x768 it was x33..94, y682..743).
+  // Tile 0 sits at (pillX + 8, pillTop + 1 + 8); at 1280x800 with
+  // 15 tiles that is x104..168, y711..775.
   const tile0 = {
     x0: g14.pillX + 8,
     y0: g14.pillTop + 1 + 8,

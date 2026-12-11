@@ -175,6 +175,21 @@ verify-code`, forked by the host with the code on a stdin pipe —
   implementation, two names. Output devices are a single static
   default (audiod owns one ALSA device); `getOutputs()` /
   `setOutput()` never touch the daemon.
+- `Sevyn.videoOpen(uri)` / `videoPlay(id)` / `videoPause(id)` /
+  `videoSeek(id, seconds)` / `videoStop(id)` / `videoStatus(id)` —
+  the RN video module (M5 media program): async videod calls, off
+  the JS thread, same one-JSON-line contract as `Sevyn.audio*`.
+  Apps do not call these directly; they import `SevynVideo` from
+  `v2/rn/renderer/sevyn-video.js`, which validates arguments,
+  parses the line, and rejects with a `VideodError` carrying the
+  stable code (`bad-argument`, `video-unavailable`, plus the
+  daemon's own `open-failed` / `no-video-stream` /
+  `unsupported-codec` / `too-many-videos` / `no-such-video`). The
+  picture is not part of the adapter: videod publishes decoded
+  frames into the `/sevyn-video-<id>` segment and the host paints
+  them through `<Image source="video:live:<id>">` (the Camera
+  `camera:live` mechanism); sound goes videod -> the
+  `/sevyn-video-audio` ring -> audiod, never through JS.
 
 The bundle's top-level code starts the app (the shell calls the
 renderer's `render`). The host just runs the bundle and drives frames

@@ -47,13 +47,13 @@ export function symbolDarkPath(name: string): string {
 
 // Real app icons (P2 facelift foundation).
 //
-// The 14 stock apps each have a staged direction-C icon: a flat
+// The 15 stock apps each have a staged direction-C icon: a flat
 // glyph drawn on the app's flat colour, with rounded corners baked
 // into the PNG (v2/shell/icons/build_icons.py, g_* glyphs +
 // appicon()). One 80x80 master plus the hero (96), large (72),
 // small (40), and title (20) variants, staged by
 // v2/image/build-genesis-image.sh under /usr/share/sevyn/shell/
-// icons/ — the image build FAILS if any of the 14 is missing, so a
+// icons/ — the image build FAILS if any of the 15 is missing, so a
 // broken asset can never silently fall back to the monogram. The
 // host painter scales the one master to every display size
 // (36/48/64 desktop sizes, 40–64 dock tiles), so no per-size
@@ -78,6 +78,7 @@ export const APP_ICON_IDS: readonly string[] = [
   "notes",
   "calculator",
   "camera",
+  "video",
   "messages",
   "calls",
   "store",

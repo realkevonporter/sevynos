@@ -178,7 +178,7 @@ check("tokens are the manifest values (spot pins)", () => {
 
 check("every registry app has a staged icon in every variant", () => {
   const ids = iconPaths.APP_ICON_IDS;
-  assert.equal(ids.length, 14);
+  assert.equal(ids.length, 15);
   for (const id of [
     "files",
     "terminal",
@@ -190,6 +190,7 @@ check("every registry app has a staged icon in every variant", () => {
     "notes",
     "calculator",
     "camera",
+    "video",
     "messages",
     "calls",
     "store",

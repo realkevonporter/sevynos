@@ -1385,6 +1385,8 @@ function tileColorFor(appId: string): string {
       return "#8b5cf6";
     case "camera":
       return "#14b8a6";
+    case "video":
+      return "#6366f1";
     case "messages":
       return "#22c55e";
     case "calls":

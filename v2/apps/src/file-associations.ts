@@ -15,9 +15,12 @@
 //     .gif goes to the Browser instead — Chromium renders it, and
 //     the host has no GIF decoder yet; when it lands, the line moves
 //     to "photos" here and nothing else changes;
-//   - .html/.htm, .pdf and video (.mp4/.webm/.mov) go to the
-//     Browser: Chromium renders pages, its built-in PDF viewer
-//     opens PDFs, and it plays video from a file:// URL.
+//   - video (.mp4/.webm/.mov) goes to Video (M5 media program:
+//     the native player over videod — h264/vp8/vp9; an HEVC .mov
+//     opens there as a clean unsupported-codec explanation, not
+//     a Browser detour);
+//   - .html/.htm and .pdf go to the Browser: Chromium renders
+//     pages and its built-in PDF viewer opens PDFs.
 // A type with no entry here has no app: Files says so on screen
 // instead of guessing.
 
@@ -44,13 +47,14 @@ export const ASSOCIATIONS: Readonly<Record<string, string>> = {
   jpeg: "photos",
   webp: "photos",
   gif: "browser",
-  // Web pages, PDF, video -> Browser (Chromium renders and plays them).
+  // Video -> Video (M5: the native player over videod).
+  mp4: "video",
+  webm: "video",
+  mov: "video",
+  // Web pages and PDF -> Browser (Chromium renders them).
   html: "browser",
   htm: "browser",
   pdf: "browser",
-  mp4: "browser",
-  webm: "browser",
-  mov: "browser",
 };
 
 /** The extension of a path, lowercase without the dot ("" when none). */

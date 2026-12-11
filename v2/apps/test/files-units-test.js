@@ -791,7 +791,7 @@ check("associations: mp3/wav/flac/ogg/m4a/aac open in Music", () => {
 });
 
 check(
-  "associations: png/jpg/jpeg/webp open in Photos; gif/pdf/html/mp4 open in the browser",
+  "associations: png/jpg/jpeg/webp open in Photos; mp4/webm/mov open in Video; gif/pdf/html open in the browser",
   () => {
     assert.equal(fileAssociations.appForPath("/data/photo.png"), "photos");
     assert.equal(fileAssociations.appForPath("/data/photo.jpg"), "photos");
@@ -800,9 +800,10 @@ check(
     assert.equal(fileAssociations.appForPath("/data/anim.gif"), "browser");
     assert.equal(fileAssociations.appForPath("/data/doc.pdf"), "browser");
     assert.equal(fileAssociations.appForPath("/data/page.html"), "browser");
-    assert.equal(fileAssociations.appForPath("/data/clip.mp4"), "browser");
-    assert.equal(fileAssociations.appForPath("/data/clip.webm"), "browser");
-    assert.equal(fileAssociations.appForPath("/data/clip.mov"), "browser");
+    assert.equal(fileAssociations.appForPath("/data/clip.mp4"), "video");
+    assert.equal(fileAssociations.appForPath("/data/clip.webm"), "video");
+    assert.equal(fileAssociations.appForPath("/data/clip.mov"), "video");
+    assert.equal(fileAssociations.appForPath("/data/CLIP.MP4"), "video");
   },
 );
 
@@ -835,7 +836,7 @@ check(
 check("associations: every entry in the table names a real app id", () => {
   // Adding a type is one line in ASSOCIATIONS; this guards the
   // table against a typo without freezing its size.
-  const known = new Set(["notes", "music", "photos", "browser"]);
+  const known = new Set(["notes", "music", "photos", "video", "browser"]);
   for (const app of Object.values(fileAssociations.ASSOCIATIONS)) {
     assert.ok(known.has(app), "unknown app id: " + app);
   }
