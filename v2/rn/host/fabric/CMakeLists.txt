@@ -75,9 +75,10 @@ project(sevyn-fabric CXX C ASM)
 set(REACT_NATIVE_DIR "" CACHE PATH "Vendored react-native package dir")
 set(THIRD_PARTY_DIR "" CACHE PATH "Prepared third-party sources dir")
 set(CODEGEN_DIR "" CACHE PATH "Extracted FBReactNativeSpec dir (npm tarball)")
+set(MAPLIBRE_DIR "" CACHE PATH "Fetched MapLibre Native SDK dir (Sevyn Maps S1/S2)")
 set(ANDROID_ABI "x86_64" CACHE STRING "Host ABI for the boost asm sources")
-if(REACT_NATIVE_DIR STREQUAL "" OR THIRD_PARTY_DIR STREQUAL "" OR CODEGEN_DIR STREQUAL "")
-  message(FATAL_ERROR "REACT_NATIVE_DIR, THIRD_PARTY_DIR and CODEGEN_DIR are required")
+if(REACT_NATIVE_DIR STREQUAL "" OR THIRD_PARTY_DIR STREQUAL "" OR CODEGEN_DIR STREQUAL "" OR MAPLIBRE_DIR STREQUAL "")
+  message(FATAL_ERROR "REACT_NATIVE_DIR, THIRD_PARTY_DIR, CODEGEN_DIR and MAPLIBRE_DIR are required")
 endif()
 set(REACT_COMMON_DIR ${REACT_NATIVE_DIR}/ReactCommon)
 set(REACT_ANDROID_DIR ${REACT_NATIVE_DIR}/ReactAndroid)
@@ -653,9 +654,43 @@ add_library(sevyn_fabric STATIC
   sevyn-image-manager.cc
   ../third_party/webpdec-impl.cc
   sevyn-http-fetch.cc
+  sevyn-map-backend.cc
 )
 target_link_libraries(sevyn_fabric PUBLIC fabric PRIVATE PNG::PNG OpenSSL::SSL OpenSSL::Crypto)
 target_include_directories(sevyn_fabric PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
+# Sevyn Maps S2: the map backend (sevyn-map-backend.cc) compiles
+# against the fetched MapLibre SDK headers. The public headers reach
+# deep into the vendored tree (mapbox/std, variant, geometry,
+# rapidjson, ...), so the include set is the mbgl-core target's own
+# compile include set — the same list quality.yml's MapLibre tests
+# use; keep the two in sync if the SDK's vendor layout changes. The
+# core archive itself is built externally by build-fabric.sh and
+# merged into libfabric.a there (S1); this target only needs the
+# headers. Nothing references the backend yet (S3 owns it per
+# component tag), so the host link does not pull the core in.
+foreach(maplibre_inc
+    include platform/default/include platform/linux/include src
+    vendor/freetype/include vendor/harfbuzz/src vendor/kdbush.hpp/include
+    vendor/maplibre-native-base/deps/shelf-pack-cpp/include
+    vendor/maplibre-native-base/deps/geojson-vt-cpp/include
+    vendor/maplibre-native-base/deps/cheap-ruler-cpp/include
+    vendor/boost/include vendor/earcut.hpp/include vendor/eternal/include
+    vendor/parsedate vendor/PMTiles/cpp vendor/polylabel/include
+    vendor/protozero/include vendor/supercluster/include vendor/unique_resource
+    vendor/vector-tile/include vendor/wagyu/include
+    vendor/maplibre-tile-spec/cpp/include
+    vendor/maplibre-tile-spec/cpp/vendor/fastpfor vendor/csscolorparser
+    vendor/maplibre-native-base/include
+    vendor/maplibre-native-base/deps/geojson.hpp/include
+    vendor/maplibre-native-base/deps/geometry.hpp/include
+    vendor/maplibre-native-base/deps/jni.hpp/include
+    vendor/maplibre-native-base/deps/pixelmatch-cpp/include
+    vendor/maplibre-native-base/deps/variant/include
+    vendor/expected-lite/include vendor/rapidjson/include
+    vendor/unordered_dense/include vendor/nunicode/include
+    vendor/sqlite/include)
+  target_include_directories(sevyn_fabric PRIVATE ${MAPLIBRE_DIR}/${maplibre_inc})
+endforeach()
 # SEVYN_HAVE_WEBP=1: image-decode.h decodes WebP; the implementation TU
 # (webpdec-impl.cc, above) is compiled into this target, so the host
 # resolves its WebP calls from libfabric.a. The inline image builds
