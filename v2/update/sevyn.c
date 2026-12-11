@@ -421,8 +421,8 @@ static void print_usage(FILE *f)
             "  sevyn net wifi status       association state, SSID,\n"
             "                              address\n"
             "  sevyn net wifi connect <ssid> [password]\n"
-            "                              join a network (WPA2 PSK, WPA3\n"
-            "                              SAE, transitional, or open);\n"
+            "                              join a network (WPA2 PSK,\n"
+            "                              transitional, or open);\n"
             "                              saves it for later; a saved\n"
             "                              network reconnects on its\n"
             "                              stored password when no\n"
@@ -11304,50 +11304,58 @@ static int cmd_net_wifi_connect(int argc, char **argv)
      * from the saved entry. That is the fix for the open-entry trap:
      * a saved entry with key_mgmt=NONE (created by any password-less
      * connect) used to make the supplicant ignore the PSK and do an
-     * open association the WPA2 AP rejects. The value follows v1's
-     * rule: SAE only when the scan positively identified a WPA3-only
-     * AP; every other password network — WPA2, transitional, unknown
-     * (scan missed the SSID), open-with-a-password — gets plain
-     * "WPA-PSK". v1 proved the AP accepts a no-PMF PSK association
-     * (v1 offered no PMF anywhere and connected fine), while the
-     * permissive "WPA-PSK SAE" lets the AP select SAE — and SAE
-     * mandates PMF, so a client that does not advertise it has its
-     * Association Request rejected before any handshake (the generic
-     * timeout with no attempted handshake). NONE only for a genuinely
-     * open network with no password — an unknown AKM with no password
-     * is refused above, so it never reaches this selection. */
-    const char *key_mgmt;
-    if (psk || stored_psk) {
-        if (strcmp(akm, "wpa3") == 0)
-            key_mgmt = "SAE";
-        else
-            key_mgmt = "WPA-PSK";
-    } else {
-        key_mgmt = "NONE";
-    }
+     * open association the WPA2 AP rejects.
+     *
+     * Jamaica test (2026-12-11, Kevon-approved): force a complete
+     * pure WPA2-PSK profile for EVERY secured connect. #463 already
+     * made transitional networks plain "WPA-PSK" and #469 wrote
+     * ieee80211w=0 explicitly; both were in the 2026-12-10 nightly
+     * where association to Jamaica succeeded and the AP's EAPOL-Key
+     * Message 1 still never arrived. Two offering deltas remained:
+     * (a) a scan whose strongest BSSID classified "wpa3" (SAE-only)
+     * still selected key_mgmt=SAE + ieee80211w=1 — the scan's
+     * strongest BSSID is not necessarily the BSS the supplicant
+     * associates to, so a transitional SSID could still be offered
+     * SAE; (b) proto/pairwise/group/auth_alg were never written, so
+     * the supplicant's permissive defaults (WPA+RSN proto, TKIP in
+     * the cipher lists) or stale saved-entry values rode along.
+     * Writing the whole profile explicitly removes both: what the
+     * AP sees is exactly WPA2-PSK-CCMP, PMF off, open auth — no SAE
+     * offered in any combination. Open networks are unchanged
+     * (key_mgmt NONE, no profile fields written).
+     *
+     * Tradeoff, deliberate for the test: a genuine WPA3-only AP
+     * will not connect while this stands. If Jamaica connects, the
+     * follow-up restores SAE for positively SAE-only networks with
+     * that evidence in hand; if Message 1 still never arrives, the
+     * client offering is fully refuted and the split narrows to
+     * AP-holds-M1 vs driver-drops-M1. */
+    const char *key_mgmt = (psk || stored_psk) ? "WPA-PSK" : "NONE";
     if (wpa_cli_ok(iface, "set key_mgmt",
                     (const char *[]){"set_network", id, "key_mgmt",
                                      key_mgmt, NULL}) != 0)
         return 1;
-    /* PMF (protected management frames): v1 never set ieee80211w
-     * anywhere and connected to this AP with plain WPA-PSK — and
-     * #460's ieee80211w=1 offer is still written on the
-     * transitional path, so #463's plain-PSK test never tested
-     * v1's configuration at all (plain WPA-PSK *plus PMF-off*).
-     * The offer's mechanism is unproven — the GF65 driver/firmware
-     * BIP capability is unknown — but the code delta is proven,
-     * and removing the offer is the v1-exact test. Write 0
-     * explicitly rather than not setting it: a reused saved entry
-     * can still carry a stale 1 from a #460-era attempt, and only
-     * an explicit write clears it. SAE (WPA3-only) keeps 1: SAE
-     * mandates PMF. ieee80211w=2 (required) is never used: it
-     * would break WPA2-only APs that do not do PMF. */
     if (psk || stored_psk) {
-        const char *pmf = (strcmp(akm, "wpa3") == 0) ? "1" : "0";
-        if (wpa_cli_ok(iface, "set pmf",
-                        (const char *[]){"set_network", id, "ieee80211w",
-                                         pmf, NULL}) != 0)
-            return 1;
+        static const struct {
+            const char *var;
+            const char *val;
+            const char *what;
+        } profile[] = {
+            {"ieee80211w", "0", "set pmf"},
+            {"proto", "RSN", "set proto"},
+            {"pairwise", "CCMP", "set pairwise"},
+            {"group", "CCMP", "set group"},
+            {"auth_alg", "OPEN", "set auth_alg"},
+        };
+        for (size_t i = 0; i < sizeof(profile) / sizeof(profile[0]);
+             i++) {
+            if (wpa_cli_ok(iface, profile[i].what,
+                            (const char *[]){"set_network", id,
+                                             profile[i].var,
+                                             profile[i].val,
+                                             NULL}) != 0)
+                return 1;
+        }
     }
     /* Same three-argument shape as the ssid call above. Only when a
      * password was given — a stored PSK is left in place. */
