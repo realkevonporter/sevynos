@@ -111,10 +111,20 @@ else
   export PATH="$HOME/.cargo/bin:$PATH"
 fi
 
+# The marker alone does not prove the tree is whole: a partial cache
+# restore (or a cache saved by an older script) can carry the marker
+# with pieces of the prefix missing. Validate every artifact the
+# verify step below promises before skipping — anything missing
+# falls through to a rebuild, so a bad restore self-heals.
 if [ -f "$MARKER" ] && [ "$(cat "$MARKER")" = "$MARKER_CONTENT" ] \
    && [ -x "$PREFIX/bin/hermesc" ] \
    && [ -f "$PREFIX/lib/libhermesvm_a.a" ] \
-   && [ -f "$PREFIX/lib/libyogacore.a" ]; then
+   && [ -f "$PREFIX/lib/libhermescompiler.a" ] \
+   && [ -f "$PREFIX/lib/libyogacore.a" ] \
+   && [ -f "$PREFIX/lib/libjsi.a" ] \
+   && [ -f "$PREFIX/include/hermes/hermes.h" ] \
+   && [ -f "$PREFIX/include/jsi/jsi.h" ] \
+   && [ -f "$PREFIX/include/yoga/Yoga.h" ]; then
   echo "deps up to date ($MARKER_CONTENT) — skipping build"
   exit 0
 fi
@@ -126,7 +136,10 @@ for tool in curl sha256sum cmake g++ python3; do
   }
 done
 
-mkdir -p "$SRC_DIR" "$BUILD_DIR" "$PREFIX"
+# Create the whole prefix layout here, not just $PREFIX: nothing else
+# guarantees prefix/lib exists (Hermes install creates bin/include
+# only), and the archive copies below write into it.
+mkdir -p "$SRC_DIR" "$BUILD_DIR" "$PREFIX/bin" "$PREFIX/include" "$PREFIX/lib"
 
 # --- fetch + verify -------------------------------------------------------
 fetch() {
@@ -184,8 +197,8 @@ echo "building with $JOBS parallel jobs"
 drop_stale_build_dir() {
   _src="$1"; _build="$2"
   if [ -f "$_build/CMakeCache.txt" ]; then
-    _cached_src="$(grep '^CMAKE_HOME_DIRECTORY:' "$_build/CMakeCache.txt" | sed 's/^[^=]*=//')"
-    _cached_dir="$(grep '^CMAKE_CACHEFILE_DIR:' "$_build/CMakeCache.txt" | sed 's/^[^=]*=//')"
+    _cached_src="$(grep '^CMAKE_HOME_DIRECTORY:' "$_build/CMakeCache.txt" | sed 's/^[^=]*=//' || true)"
+    _cached_dir="$(grep '^CMAKE_CACHEFILE_DIR:' "$_build/CMakeCache.txt" | sed 's/^[^=]*=//' || true)"
     if [ "$_cached_src" != "$_src" ] || [ "$_cached_dir" != "$_build" ]; then
       echo "dropping stale build dir $_build (cached source $_cached_src, dir $_cached_dir)"
       rm -rf "$_build"
