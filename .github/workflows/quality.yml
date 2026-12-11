@@ -547,6 +547,13 @@ jobs:
           g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host
           -o /tmp/test-quit-shortcut v2/rn/host/test-quit-shortcut.cc
           && /tmp/test-quit-shortcut
+      - name: Compile + run the secure-store unit test (login persistence; no Wayland, no Hermes)
+        run: >-
+          g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host
+          -o /tmp/test-secure-store v2/rn/host/test-secure-store.cc
+          -lcrypto && /tmp/test-secure-store
+      - name: Run the secure-store/file-system shim test (login persistence; fake host, no Hermes)
+        run: node v2/tokrah/shim/test-stub-secure-store.js
       - name: Compile + run the output-primary unit test (HDMI P4; no Wayland, no Hermes)
         run: >-
           g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host

@@ -77,6 +77,7 @@
 #include "menu-json.h"
 #include "painter.h"
 #include "runtime-control.h"
+#include "secure-store.h"
 #include "sevyn-websocket.h"
 #include "status.h"
 #include "videod-client.h"
@@ -2139,6 +2140,140 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
                    return jsi::Value::undefined();
                  });
             return jsi::Value(rt, mod);
+         });
+  // Secure store + per-app document files (login persistence):
+  // the host side of expo-secure-store / expo-file-system. The
+  // appId is the host's own --app argument, never JS-supplied, so
+  // a bundle can only ever reach its own sealed store and its own
+  // files/ directory on the data disk (see secure-store.h). The
+  // lock and overlay clients get no store at all — fail closed.
+  // Errors throw with the status name only; keys and values are
+  // never logged. Sync by design: expo-secure-store has sync
+  // get/set, and the blob is small.
+  auto secureStoreAppId = [this]() {
+    return appId_.empty() ? std::string("sevyn-shell") : appId_;
+  };
+  auto requireStore = [this]() {
+    return !lockMode_ && !overlayMode_;
+  };
+  hostFn("secureStoreGet", 1,
+         [this, secureStoreAppId, requireStore](
+             jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+             size_t count) {
+           if (!requireStore() || count < 1 || !args[0].isString())
+             throw jsi::JSError(rt, "SecureStore unavailable");
+           AppSecureStore store(appDataRoot(), secureStoreAppId());
+           std::string value;
+           const SecureStoreStatus s = store.get(jsString(rt, args[0]), &value);
+           if (s == SecureStoreStatus::kNotFound)
+             return jsi::Value::null();
+           if (s != SecureStoreStatus::kOk)
+             throw jsi::JSError(
+                 rt, std::string("SecureStore get failed: ") +
+                         secureStoreStatusName(s));
+           return jsi::Value(jsi::String::createFromUtf8(rt, value));
+         });
+  hostFn("secureStoreSet", 2,
+         [this, secureStoreAppId, requireStore](
+             jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+             size_t count) {
+           if (!requireStore() || count < 2 || !args[0].isString() ||
+               !args[1].isString())
+             throw jsi::JSError(rt, "SecureStore unavailable");
+           AppSecureStore store(appDataRoot(), secureStoreAppId());
+           const SecureStoreStatus s =
+               store.set(jsString(rt, args[0]), jsString(rt, args[1]));
+           if (s != SecureStoreStatus::kOk)
+             throw jsi::JSError(
+                 rt, std::string("SecureStore set failed: ") +
+                         secureStoreStatusName(s));
+           return jsi::Value(true);
+         });
+  hostFn("secureStoreDelete", 1,
+         [this, secureStoreAppId, requireStore](
+             jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+             size_t count) {
+           if (!requireStore() || count < 1 || !args[0].isString())
+             throw jsi::JSError(rt, "SecureStore unavailable");
+           AppSecureStore store(appDataRoot(), secureStoreAppId());
+           const SecureStoreStatus s = store.erase(jsString(rt, args[0]));
+           if (s != SecureStoreStatus::kOk)
+             throw jsi::JSError(
+                 rt, std::string("SecureStore delete failed: ") +
+                         secureStoreStatusName(s));
+           return jsi::Value(true);
+         });
+  // Document files: relative paths inside the app's files/ dir.
+  // The shim strips its sevyn-app://documents/ uri prefix; the
+  // host re-validates every path (no escape, see AppFiles).
+  hostFn("appFileRead", 1,
+         [this, secureStoreAppId, requireStore](
+             jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+             size_t count) {
+           if (!requireStore() || count < 1 || !args[0].isString())
+             throw jsi::JSError(rt, "AppFiles unavailable");
+           AppFiles files(appDataRoot(), secureStoreAppId());
+           std::string data;
+           const SecureStoreStatus s =
+               files.read(jsString(rt, args[0]), &data);
+           if (s == SecureStoreStatus::kNotFound)
+             return jsi::Value::null();
+           if (s != SecureStoreStatus::kOk)
+             throw jsi::JSError(rt, std::string("AppFiles read failed: ") +
+                                        secureStoreStatusName(s));
+           return jsi::Value(jsi::String::createFromUtf8(rt, data));
+         });
+  hostFn("appFileWrite", 2,
+         [this, secureStoreAppId, requireStore](
+             jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+             size_t count) {
+           if (!requireStore() || count < 2 || !args[0].isString() ||
+               !args[1].isString())
+             throw jsi::JSError(rt, "AppFiles unavailable");
+           AppFiles files(appDataRoot(), secureStoreAppId());
+           const SecureStoreStatus s =
+               files.write(jsString(rt, args[0]), jsString(rt, args[1]));
+           if (s != SecureStoreStatus::kOk)
+             throw jsi::JSError(rt, std::string("AppFiles write failed: ") +
+                                        secureStoreStatusName(s));
+           return jsi::Value(true);
+         });
+  hostFn("appFileDelete", 1,
+         [this, secureStoreAppId, requireStore](
+             jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+             size_t count) {
+           if (!requireStore() || count < 1 || !args[0].isString())
+             throw jsi::JSError(rt, "AppFiles unavailable");
+           AppFiles files(appDataRoot(), secureStoreAppId());
+           const SecureStoreStatus s = files.erase(jsString(rt, args[0]));
+           if (s != SecureStoreStatus::kOk &&
+               s != SecureStoreStatus::kNotFound)
+             throw jsi::JSError(rt, std::string("AppFiles delete failed: ") +
+                                        secureStoreStatusName(s));
+           return jsi::Value(true);
+         });
+  hostFn("appFileInfo", 1,
+         [this, secureStoreAppId, requireStore](
+             jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+             size_t count) {
+           jsi::Object o(rt);
+           o.setProperty(rt, "exists", false);
+           o.setProperty(rt, "size", 0.0);
+           o.setProperty(rt, "modificationTime", 0.0);
+           if (!requireStore() || count < 1 || !args[0].isString())
+             return jsi::Value(rt, o);
+           AppFiles files(appDataRoot(), secureStoreAppId());
+           bool exists = false;
+           uint64_t size = 0;
+           int64_t mtime = 0;
+           if (files.info(jsString(rt, args[0]), &exists, &size, &mtime) ==
+               SecureStoreStatus::kOk) {
+             o.setProperty(rt, "exists", exists);
+             o.setProperty(rt, "size", static_cast<double>(size));
+             o.setProperty(rt, "modificationTime",
+                           static_cast<double>(mtime));
+           }
+           return jsi::Value(rt, o);
          });
   // WebSocket (host global): the `WebSocket` constructor
   // and the drain live in installWebSocketApi /
