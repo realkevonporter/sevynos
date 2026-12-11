@@ -346,6 +346,7 @@ void SevynMount::emitTextInput(
     const facebook::react::ShadowView& view,
     float absX,
     float absY,
+    float radius,
     std::vector<sevyn::DrawOp>& ops) const {
   auto* textProps =
       dynamic_cast<const facebook::react::BaseTextInputProps*>(view.props.get());
@@ -450,13 +451,15 @@ void SevynMount::emitTextInput(
     scrollOffset = cursorPrefixW - contentW;
 
   // Clip the field's own content to its frame (a long line must not
-  // paint outside the field). The painter implements PushClip/PopClip.
+  // paint outside the field), rounded by the field's border radius
+  // so text never pokes past a pill-shaped input's corners.
   sevyn::DrawOp clip;
   clip.kind = sevyn::DrawOp::Kind::PushClip;
   clip.x = absX;
   clip.y = absY;
   clip.w = (float)frame.size.width;
   clip.h = (float)frame.size.height;
+  clip.radius = radius;
   ops.push_back(clip);
 
   // Selection highlight (behind the text).
@@ -536,10 +539,27 @@ void SevynMount::emitNode(
   // Paragraph view's state, read below. Still recurse (a Text can
   // nest a Text). The Root node emits nothing itself — only its
   // children.
+  // The node's border radius + overflow behaviour, resolved once
+  // for every op this node emits: the background rect, the image
+  // mask, and the clip around its children all carry the SAME
+  // radius. (Per-corner radii collapse to topLeft — DrawOp carries
+  // one uniform radius; true per-corner is a follow-up.) The W5
+  // animated override replaces the radius for all of them, so an
+  // animated borderRadius rounds the image and the clip too, not
+  // just the background.
+  float radius = 0;
+  bool clipsContent = false;
   if (componentName != "Text" && componentName != "RawText" &&
       componentName != "Root") {
     auto* props = dynamic_cast<const facebook::react::BaseViewProps*>(view.props.get());
     if (props != nullptr && frame.size.width > 0 && frame.size.height > 0) {
+      radius = props->resolveBorderMetrics(view.layoutMetrics)
+                   .borderRadii.topLeft.horizontal;
+      clipsContent = props->getClipsContentToBounds();
+      auto radiusOverrideIt = animatedOverrides_.find(view.tag);
+      if (radiusOverrideIt != animatedOverrides_.end() &&
+          radiusOverrideIt->second.hasBorderRadius)
+        radius = radiusOverrideIt->second.borderRadius;
       // Background rect (a View is a rect; an Image is an image rect
       // whose pixels the Image branch below emits — the rect is the
       // background behind the image, as in CSS). W5: an animated
@@ -550,16 +570,11 @@ void SevynMount::emitNode(
       // effective colour exists.
       bool hasColor = false;
       uint32_t rgba = 0;
-      float radius = props->resolveBorderMetrics(view.layoutMetrics)
-                         .borderRadii.topLeft.horizontal;
       auto overrideIt = animatedOverrides_.find(view.tag);
-      if (overrideIt != animatedOverrides_.end()) {
-        if (overrideIt->second.hasBackgroundColor) {
-          hasColor = true;
-          rgba = overrideIt->second.backgroundColor;
-        }
-        if (overrideIt->second.hasBorderRadius)
-          radius = overrideIt->second.borderRadius;
+      if (overrideIt != animatedOverrides_.end() &&
+          overrideIt->second.hasBackgroundColor) {
+        hasColor = true;
+        rgba = overrideIt->second.backgroundColor;
       }
       if (props->backgroundColor) {
         uint32_t propsRgba = colorToRgba(*props->backgroundColor);
@@ -635,6 +650,11 @@ void SevynMount::emitNode(
         op.y = absY;
         op.w = (float)frame.size.width;
         op.h = (float)frame.size.height;
+        // borderRadius on the Image masks the pixels to the
+        // rounded rect in both painters (avatar / post photo /
+        // live preview) — dropping it here is what rendered
+        // every Tokrah image square.
+        op.radius = radius;
         op.cover = cover;
         op.nodeId = isPressable(view) ? (int)view.tag : -1;
         const std::string& uri = imageSource.uri;
@@ -750,7 +770,7 @@ void SevynMount::emitNode(
     // A TextInput is a leaf Yoga node, so the recursion below is a
     // no-op for it.
     if (isTextInputComponentName(view.componentName))
-      emitTextInput(view, absX, absY, ops);
+      emitTextInput(view, absX, absY, radius, ops);
   }
 
   // Fix 1 — a ScrollView clips its children to its frame and shifts
@@ -766,10 +786,34 @@ void SevynMount::emitNode(
     clip.y = absY;
     clip.w = (float)frame.size.width;
     clip.h = (float)frame.size.height;
+    clip.radius = radius;
     ops.push_back(clip);
     auto offset = scrollOffsetFor(view.tag);
     for (auto child : it->second.children)
       emitNode(child, ops, absX - offset.x, absY - offset.y);
+    sevyn::DrawOp pop;
+    pop.kind = sevyn::DrawOp::Kind::PopClip;
+    ops.push_back(pop);
+    return;
+  }
+
+  // overflow:"hidden" (getClipsContentToBounds): children clip to
+  // this view's rounded bounds. Without it a square photo inside
+  // a rounded card bleeds over the card's corners; with the
+  // radius on the clip both painters cut the corners round. The
+  // view's own background/image above already painted unclipped
+  // (they carry the radius themselves).
+  if (clipsContent && !it->second.children.empty()) {
+    sevyn::DrawOp clip;
+    clip.kind = sevyn::DrawOp::Kind::PushClip;
+    clip.x = absX;
+    clip.y = absY;
+    clip.w = (float)frame.size.width;
+    clip.h = (float)frame.size.height;
+    clip.radius = radius;
+    ops.push_back(clip);
+    for (auto child : it->second.children)
+      emitNode(child, ops, absX, absY);
     sevyn::DrawOp pop;
     pop.kind = sevyn::DrawOp::Kind::PopClip;
     ops.push_back(pop);

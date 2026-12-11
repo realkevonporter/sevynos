@@ -179,11 +179,21 @@ class Painter {
   uint8_t* pixels_ = nullptr;
   size_t size_ = 0;
 
-  // Clip stack: each entry is {x, y, w, h} in surface pixels.
+  // Clip stack: each entry is {x, y, w, h, radius} in surface
+  // pixels. Entries compose by intersection — every entry on the
+  // stack must contain the pixel (rounded entries by their SDF,
+  // square entries by the plain rect test), so a rounded card
+  // inside a ScrollView clips to both shapes. The stack is kept
+  // whole (not collapsed to one intersected rect) precisely so
+  // rounded corners survive nesting.
   struct Clip {
     float x, y, w, h;
+    float radius = 0;
   };
   std::vector<Clip> clips_;
+  // Coverage of pixel (px, py) under the whole clip stack, 0..1
+  // (1 = fully inside; fractional on a rounded clip's AA edge).
+  float clipCoverage(int px, int py) const;
 
   void* ftLibrary_ = nullptr; // FT_Library (void* to keep freetype out of the header)
   void* ftFace_ = nullptr;    // FT_Face regular

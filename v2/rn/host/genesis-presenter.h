@@ -13,8 +13,11 @@
 // (Painter::GlyphBitmap::isColor) go to an RGBA atlas and draw
 // untinted, so the emoji's own colors reach the screen. Images upload
 // once per path to GL textures. Rounded rects are a signed-distance
-// function in the rect shader. Clips become glScissor rects,
-// intersected the same way the CPU painter intersects them.
+// function in the rect shader; images carry the same SDF in the
+// texture shader (borderRadius on an Image masks the quad), and a
+// rounded clip (overflow:"hidden" on a rounded card) is an SDF
+// coverage factor in both shaders on top of the glScissor rect
+// intersection — the same shapes the CPU painter cuts.
 //
 // Compiled only when SEVYN_HAVE_EGL is defined (the image builder
 // defines it when pkg-config finds egl + glesv2 + wayland-egl). Without
@@ -143,6 +146,12 @@ class GenesisPresenter {
   int rectProj_ = -1, rectColor_ = -1, rectRect_ = -1, rectRadius_ = -1;
   int rectPos_ = -1;
   int texProj_ = -1, texTint_ = -1, texMode_ = -1;
+  int texRect_ = -1, texRadius_ = -1;
+  // Rounded-clip uniforms (both programs): up to kMaxRoundedClips
+  // rounded clips as SDF coverage; square clips ride the scissor.
+  static constexpr int kMaxRoundedClips = 8;
+  int rectClipRect_ = -1, rectClipRadius_ = -1, rectClipCount_ = -1;
+  int texClipRect_ = -1, texClipRadius_ = -1, texClipCount_ = -1;
   int texPos_ = -1, texUv_ = -1;
   int rectLinear_ = -1, texLinear_ = -1;
   // L2 gamma: linear-light offscreen target + encode blit. Text (and
@@ -204,9 +213,14 @@ class GenesisPresenter {
   // created yet; deleted in shutdown().
   uint32_t liveTex_ = 0;
 
-  // Clip stack (surface pixels, y-down), intersected on push.
+  // Clip stack (surface pixels, y-down). The scissor is the
+  // intersection of every entry's rect; entries with radius > 0
+  // additionally cut their corners via the shader SDF. The stack
+  // is kept whole so rounded corners survive nesting (a rounded
+  // card inside a ScrollView).
   struct Clip {
     float x, y, w, h;
+    float radius = 0;
   };
   std::vector<Clip> clips_;
 

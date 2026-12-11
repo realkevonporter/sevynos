@@ -73,8 +73,37 @@ const char* kVertexShader =
     "  v_pos = a_pos;\n"
     "}\n";
 
+// Rounded-rect SDF coverage, shared by both fragment shaders:
+// the rect fill's own corners, the image mask (borderRadius on an
+// Image), and rounded clips (overflow:"hidden" on a rounded
+// card) all cut with this one function — the identical math to
+// the CPU painter's roundedRectCoverage, so both paths cut the
+// same corners. Radii arrive clamped to half the smaller side
+// (clampRadius in present()); the clip array holds the innermost
+// rounded clips (square clips ride the scissor instead).
+const char* kRoundedSdfGlsl =
+    "uniform vec4 u_clipRect[8];\n"
+    "uniform float u_clipRadius[8];\n"
+    "uniform float u_clipCount;\n"
+    "float roundedCov(vec2 p, vec4 rect, float radius) {\n"
+    "  vec2 c = rect.xy + rect.zw * 0.5;\n"
+    "  vec2 q = abs(p - c) - (rect.zw * 0.5 - vec2(radius));\n"
+    "  float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - radius;\n"
+    "  return 1.0 - smoothstep(-0.75, 0.75, d);\n"
+    "}\n"
+    "float clipCov(vec2 p) {\n"
+    "  float cov = 1.0;\n"
+    "  for (int i = 0; i < 8; i++) {\n"
+    "    float active = step(float(i) + 0.5, u_clipCount);\n"
+    "    cov *= mix(1.0, roundedCov(p, u_clipRect[i], u_clipRadius[i]),"
+    " active);\n"
+    "  }\n"
+    "  return cov;\n"
+    "}\n";
+
 // Rect fill: solid color, rounded corners via a signed-distance
-// function (radius 0 = plain quad, edge AA over ~1.5px).
+// function (radius 0 = plain quad, edge AA over ~1.5px), cut by
+// any rounded clip on the stack.
 const char* kRectFragmentShader =
     "precision mediump float;\n"
     "varying vec2 v_uv;\n"
@@ -87,12 +116,12 @@ const char* kRectFragmentShader =
     "  vec3 lo = c / 12.92;\n"
     "  vec3 hi = pow((c + 0.055) / 1.055, vec3(2.4));\n"
     "  return mix(lo, hi, step(vec3(0.04045), c));\n"
-    "}\n"
+    "}\n";
+// (kRoundedSdfGlsl + main are concatenated at link time — see
+// initGl: the SDF snippet is shared verbatim with the tex shader.)
+const char* kRectFragmentMain =
     "void main() {\n"
-    "  vec2 c = u_rect.xy + u_rect.zw * 0.5;\n"
-    "  vec2 q = abs(v_pos - c) - (u_rect.zw * 0.5 - vec2(u_radius));\n"
-    "  float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - u_radius;\n"
-    "  float a = 1.0 - smoothstep(-0.75, 0.75, d);\n"
+    "  float a = roundedCov(v_pos, u_rect, u_radius) * clipCov(v_pos);\n"
     "  vec3 rgb = u_linear > 0.5 ? srgbToLin(u_color.rgb) : u_color.rgb;\n"
     "  gl_FragColor = vec4(rgb, u_color.a * a);\n"
     "}\n";
@@ -115,27 +144,38 @@ const char* kTexFragmentShader =
     "uniform vec4 u_tint;\n"
     "uniform float u_mode;\n"
     "uniform float u_linear;\n"
+    "uniform vec4 u_rect;\n"
+    "uniform float u_radius;\n"
     "vec3 srgbToLin(vec3 c) {\n"
     "  vec3 lo = c / 12.92;\n"
     "  vec3 hi = pow((c + 0.055) / 1.055, vec3(2.4));\n"
     "  return mix(lo, hi, step(vec3(0.04045), c));\n"
-    "}\n"
+    "}\n";
+// (kRoundedSdfGlsl + main are concatenated at link time — see
+// initGl.) Mode 1 (RGBA image / live frame / color glyph) is
+// masked to the rounded rect when u_radius > 0 — borderRadius
+// on an Image; glyph modes pass radius 0 and are cut only by
+// rounded clips, like every other op.
+const char* kTexFragmentMain =
     "void main() {\n"
+    "  float clip = clipCov(v_pos);\n"
     "  if (u_mode < 0.5) {\n"
     "    vec3 cov = texture2D(u_tex, v_uv).rgb;\n"
     "    vec3 rgb = u_linear > 0.5 ? srgbToLin(u_tint.rgb) : u_tint.rgb;\n"
-    "    gl_FragColor = vec4(rgb, u_tint.a * cov.r);\n"
+    "    gl_FragColor = vec4(rgb, u_tint.a * cov.r * clip);\n"
     "  } else if (u_mode < 1.5) {\n"
     "    vec4 tex = texture2D(u_tex, v_uv);\n"
     "    vec3 rgb = u_linear > 0.5 ? srgbToLin(tex.rgb) : tex.rgb;\n"
-    "    gl_FragColor = vec4(rgb, tex.a);\n"
+    "    float mask = u_radius > 0.0 ? roundedCov(v_pos, u_rect, u_radius)"
+    " : 1.0;\n"
+    "    gl_FragColor = vec4(rgb, tex.a * mask * clip);\n"
     "  } else if (u_mode < 2.5) {\n"
     "    vec3 cov = texture2D(u_tex, v_uv).rgb;\n"
-    "    gl_FragColor = vec4(cov, 1.0);\n"
+    "    gl_FragColor = vec4(cov * clip, 1.0);\n"
     "  } else {\n"
     "    vec3 cov = texture2D(u_tex, v_uv).rgb;\n"
     "    vec3 rgb = u_linear > 0.5 ? srgbToLin(u_tint.rgb) : u_tint.rgb;\n"
-    "    gl_FragColor = vec4(rgb * cov, 1.0);\n"
+    "    gl_FragColor = vec4(rgb * cov * clip, 1.0);\n"
     "  }\n"
     "}\n";
 
@@ -159,6 +199,25 @@ const char* kBlitFragmentShader =
 GLuint compileShader(GLenum type, const char* src, const char* what) {
   GLuint s = glCreateShader(type);
   glShaderSource(s, 1, &src, nullptr);
+  glCompileShader(s);
+  GLint ok = 0;
+  glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+  if (!ok) {
+    char log[512];
+    glGetShaderInfoLog(s, sizeof(log), nullptr, log);
+    logLine("GENESIS shader compile failed (%s): %s", what, log);
+    glDeleteShader(s);
+    return 0;
+  }
+  return s;
+}
+
+// Compile a shader from concatenated parts (the rect/tex fragment
+// shaders share the rounded-SDF snippet verbatim).
+GLuint compileShaderParts(GLenum type, const char* const* parts, int count,
+                          const char* what) {
+  GLuint s = glCreateShader(type);
+  glShaderSource(s, count, parts, nullptr);
   glCompileShader(s);
   GLint ok = 0;
   glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
@@ -357,13 +416,18 @@ bool GenesisPresenter::initGl() {
   GLuint vs = compileShader(GL_VERTEX_SHADER, kVertexShader, "vertex");
   if (!vs)
     return false;
-  GLuint fsRect =
-      compileShader(GL_FRAGMENT_SHADER, kRectFragmentShader, "rect");
+  const char* rectParts[] = {kRectFragmentShader, kRoundedSdfGlsl,
+                             kRectFragmentMain};
+  GLuint fsRect = compileShaderParts(GL_FRAGMENT_SHADER, rectParts, 3,
+                                     "rect");
   if (!fsRect) {
     glDeleteShader(vs);
     return false;
   }
-  GLuint fsTex = compileShader(GL_FRAGMENT_SHADER, kTexFragmentShader, "tex");
+  const char* texParts[] = {kTexFragmentShader, kRoundedSdfGlsl,
+                            kTexFragmentMain};
+  GLuint fsTex =
+      compileShaderParts(GL_FRAGMENT_SHADER, texParts, 3, "tex");
   if (!fsTex) {
     glDeleteShader(vs);
     glDeleteShader(fsRect);
@@ -393,6 +457,14 @@ bool GenesisPresenter::initGl() {
   texTint_ = glGetUniformLocation(progTex_, "u_tint");
   texMode_ = glGetUniformLocation(progTex_, "u_mode");
   texLinear_ = glGetUniformLocation(progTex_, "u_linear");
+  texRect_ = glGetUniformLocation(progTex_, "u_rect");
+  texRadius_ = glGetUniformLocation(progTex_, "u_radius");
+  rectClipRect_ = glGetUniformLocation(progRect_, "u_clipRect");
+  rectClipRadius_ = glGetUniformLocation(progRect_, "u_clipRadius");
+  rectClipCount_ = glGetUniformLocation(progRect_, "u_clipCount");
+  texClipRect_ = glGetUniformLocation(progTex_, "u_clipRect");
+  texClipRadius_ = glGetUniformLocation(progTex_, "u_clipRadius");
+  texClipCount_ = glGetUniformLocation(progTex_, "u_clipCount");
   texPos_ = glGetAttribLocation(progTex_, "a_pos");
   texUv_ = glGetAttribLocation(progTex_, "a_uv");
   blitProj_ = glGetUniformLocation(progBlit_, "u_proj");
@@ -776,23 +848,84 @@ uint32_t GenesisPresenter::imageTexture(const std::string& path,
   return tex;
 }
 
+namespace {
+// A radius never exceeds half the smaller side (pill / circle is
+// the limit) and never goes negative — the shaders' SDF assumes
+// it, exactly as the CPU painter clamps.
+float clampRadius(float radius, float w, float h) {
+  if (radius <= 0 || w <= 0 || h <= 0)
+    return 0;
+  return std::min(radius, std::min(w, h) * 0.5f);
+}
+} // namespace
+
 void GenesisPresenter::applyClip() {
+  // Scissor: the intersection of every clip rect on the stack
+  // (square and rounded alike — a rounded clip's rect still
+  // bounds its content). Rounded entries additionally cut their
+  // corners in the shaders via the clip uniforms below.
   if (clips_.empty()) {
     glDisable(GL_SCISSOR_TEST);
-    return;
+  } else {
+    float fx0 = clips_[0].x, fy0 = clips_[0].y;
+    float fx1 = clips_[0].x + clips_[0].w, fy1 = clips_[0].y + clips_[0].h;
+    for (size_t i = 1; i < clips_.size(); i++) {
+      fx0 = std::max(fx0, clips_[i].x);
+      fy0 = std::max(fy0, clips_[i].y);
+      fx1 = std::min(fx1, clips_[i].x + clips_[i].w);
+      fy1 = std::min(fy1, clips_[i].y + clips_[i].h);
+    }
+    int x0 = std::max(0, (int)floorf(fx0));
+    int y0 = std::max(0, (int)floorf(fy0));
+    int x1 = std::min(width_, (int)ceilf(fx1));
+    int y1 = std::min(height_, (int)ceilf(fy1));
+    glEnable(GL_SCISSOR_TEST);
+    // GL's origin is bottom-left; the clip stack is y-down.
+    glScissor(x0, height_ - y1, std::max(0, x1 - x0),
+              std::max(0, y1 - y0));
   }
-  const Clip& c = clips_.back();
-  int x0 = (int)floorf(c.x);
-  int y0 = (int)floorf(c.y);
-  int x1 = (int)ceilf(c.x + c.w);
-  int y1 = (int)ceilf(c.y + c.h);
-  x0 = std::max(0, x0);
-  y0 = std::max(0, y0);
-  x1 = std::min(width_, x1);
-  y1 = std::min(height_, y1);
-  glEnable(GL_SCISSOR_TEST);
-  // GL's origin is bottom-left; the clip stack is y-down.
-  glScissor(x0, height_ - y1, std::max(0, x1 - x0), std::max(0, y1 - y0));
+  // Rounded-clip uniforms on BOTH programs (uniforms are
+  // per-program state; the next op may draw with either). The
+  // innermost kMaxRoundedClips rounded clips are passed — deeper
+  // nesting than that keeps the scissor bounds and the innermost
+  // corners, which are the restrictive ones in practice. The
+  // caller's program binding is restored.
+  float rects[kMaxRoundedClips * 4] = {};
+  float radii[kMaxRoundedClips] = {};
+  int count = 0;
+  for (size_t i = clips_.size(); i-- > 0 && count < kMaxRoundedClips;) {
+    const Clip& c = clips_[i];
+    if (c.radius <= 0)
+      continue;
+    // Fill from the end so the array stays outermost-first.
+    int slot = kMaxRoundedClips - 1 - count;
+    rects[slot * 4 + 0] = c.x;
+    rects[slot * 4 + 1] = c.y;
+    rects[slot * 4 + 2] = c.w;
+    rects[slot * 4 + 3] = c.h;
+    radii[slot] = clampRadius(c.radius, c.w, c.h);
+    count++;
+  }
+  // Shift the filled tail to the front (shader reads [0, count)).
+  if (count > 0 && count < kMaxRoundedClips) {
+    int shift = kMaxRoundedClips - count;
+    for (int i = 0; i < count; i++) {
+      for (int k = 0; k < 4; k++)
+        rects[i * 4 + k] = rects[(i + shift) * 4 + k];
+      radii[i] = radii[i + shift];
+    }
+  }
+  GLint current = 0;
+  glGetIntegerv(GL_CURRENT_PROGRAM, &current);
+  glUseProgram(progRect_);
+  glUniform4fv(rectClipRect_, kMaxRoundedClips, rects);
+  glUniform1fv(rectClipRadius_, kMaxRoundedClips, radii);
+  glUniform1f(rectClipCount_, (float)count);
+  glUseProgram(progTex_);
+  glUniform4fv(texClipRect_, kMaxRoundedClips, rects);
+  glUniform1fv(texClipRadius_, kMaxRoundedClips, radii);
+  glUniform1f(texClipCount_, (float)count);
+  glUseProgram((GLuint)current);
 }
 
 void GenesisPresenter::drawQuad(float x0, float y0, float x1, float y1,
@@ -844,7 +977,7 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
         rgba01(op.color, cr, cg, cb, ca);
         glUniform4f(rectColor_, cr, cg, cb, ca);
         glUniform4f(rectRect_, op.x, op.y, op.w, op.h);
-        glUniform1f(rectRadius_, op.radius);
+        glUniform1f(rectRadius_, clampRadius(op.radius, op.w, op.h));
         applyClip();
         glBindBuffer(GL_ARRAY_BUFFER, vbo_);
         glEnableVertexAttribArray((GLuint)rectPos_);
@@ -919,6 +1052,8 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
               glUseProgram(progTex_);
               glUniformMatrix4fv(texProj_, 1, GL_FALSE, proj);
               glUniform4f(texTint_, cr, cg, cb, ca);
+              glUniform4f(texRect_, gx, gy, (float)gw, (float)gh);
+              glUniform1f(texRadius_, 0.0f);
               // Color glyphs draw from the RGBA atlas through the
               // mode-1 (untinted RGBA) path — the glyph's own
               // colors, never the text tint — exactly like a static
@@ -971,6 +1106,11 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
         glUniformMatrix4fv(texProj_, 1, GL_FALSE, proj);
         glUniform4f(texTint_, 1, 1, 1, 1);
         glUniform1f(texMode_, 1.0f);
+        // borderRadius on the image: mask the quad to the
+        // rounded rect in the tex shader (avatars / photos /
+        // live previews round exactly like a View background).
+        glUniform4f(texRect_, op.x, op.y, op.w, op.h);
+        glUniform1f(texRadius_, clampRadius(op.radius, op.w, op.h));
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, tex);
         applyClip();
@@ -1017,6 +1157,11 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
         glUniformMatrix4fv(texProj_, 1, GL_FALSE, proj);
         glUniform4f(texTint_, 1, 1, 1, 1);
         glUniform1f(texMode_, 1.0f);
+        // borderRadius on the image: mask the quad to the
+        // rounded rect in the tex shader (avatars / photos /
+        // live previews round exactly like a View background).
+        glUniform4f(texRect_, op.x, op.y, op.w, op.h);
+        glUniform1f(texRadius_, clampRadius(op.radius, op.w, op.h));
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, liveTex_);
         applyClip();
@@ -1068,6 +1213,11 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
         glUniformMatrix4fv(texProj_, 1, GL_FALSE, proj);
         glUniform4f(texTint_, 1, 1, 1, 1);
         glUniform1f(texMode_, 1.0f);
+        // borderRadius on the image: mask the quad to the
+        // rounded rect in the tex shader (avatars / photos /
+        // live previews round exactly like a View background).
+        glUniform4f(texRect_, op.x, op.y, op.w, op.h);
+        glUniform1f(texRadius_, clampRadius(op.radius, op.w, op.h));
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, liveTex_);
         applyClip();
@@ -1088,15 +1238,11 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
         break;
       }
       case DrawOp::Kind::PushClip: {
-        Clip c{op.x, op.y, op.w, op.h};
-        if (!clips_.empty()) {
-          const Clip& t = clips_.back();
-          float x0 = std::max(c.x, t.x), y0 = std::max(c.y, t.y);
-          float x1 = std::min(c.x + c.w, t.x + t.w);
-          float y1 = std::min(c.y + c.h, t.y + t.h);
-          c = {x0, y0, std::max(0.0f, x1 - x0), std::max(0.0f, y1 - y0)};
-        }
-        clips_.push_back(c);
+        // Keep the whole stack (radius included): applyClip
+        // intersects the rects for the scissor and passes the
+        // rounded entries to the shaders, so nesting composes
+        // instead of squaring the corners back off.
+        clips_.push_back(Clip{op.x, op.y, op.w, op.h, op.radius});
         applyClip();
         break;
       }
