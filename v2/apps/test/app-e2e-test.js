@@ -829,6 +829,8 @@ check("solitaire: table renders", () => {
   assert.ok(texts.includes("New game"), "new game button shown");
   assert.ok(texts.includes("Draw"), "stock draw shown");
   assert.ok(texts.includes("Moves: 0"), "fresh game has 0 moves");
+  assert.ok(texts.includes("24"), "stock badge shows 24 cards");
+  assert.ok(texts.includes("Sound: On"), "sound toggle shown");
   for (const suit of ["♠", "♥", "♦", "♣"]) {
     assert.ok(texts.includes(suit), "foundation slot shows " + suit);
   }
@@ -860,6 +862,15 @@ check("solitaire: draw from stock, select a card, new game resets", () => {
   );
   assert.ok(card, "a face-up card label is present");
   tapText(card.text, 15);
+  // A card press arms a drag; the tap-to-move click commits on
+  // release (below the drag threshold), like Files rows.
+  Sevyn._handlers.pointer({
+    type: "button",
+    x: card.x + card.w / 2,
+    y: card.y + card.h / 2,
+    button: 1,
+    pressed: false,
+  });
   const afterTap = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
   assert.ok(
     afterTap.some((t) => t.includes("Selected: " + card.text)),
@@ -871,6 +882,66 @@ check("solitaire: draw from stock, select a card, new game resets", () => {
     afterReset.some((t) => t.includes("Moves: 0")),
     "new game resets the move count",
   );
+});
+
+check("solitaire: drag snaps back on invalid drop, sounds play, mute works", () => {
+  loadAs(
+    {
+      id: "solitaire",
+      name: "Solitaire",
+      color: "#16a34a",
+      glyph: "S",
+      permissions: [],
+    },
+    solitaireBundle,
+  );
+  const cardLabel = /^(A|K|Q|J|10|[2-9])[♠♥♦♣]$/;
+  const present = Sevyn._presents[Sevyn._presents.length - 1];
+  const card = present.ops.find(
+    (o) => o.type === "text" && o.fontSize === 15 && cardLabel.test(o.text),
+  );
+  assert.ok(card, "a face-up card label is present");
+  const cx = card.x + card.w / 2;
+  const cy = card.y + card.h / 2;
+  // Press the card, drag it to the header (no legal target there),
+  // release: pickup sound, snap-back, move count unchanged.
+  tapText(card.text, 15);
+  Sevyn._handlers.pointer({ type: "move", x: cx + 60, y: cy - 40 });
+  const midDrag = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(
+    midDrag.some((t) => t.includes("Dragging")),
+    "status names the drag mid-flight",
+  );
+  Sevyn._handlers.pointer({ type: "move", x: 400, y: 20 });
+  Sevyn._handlers.pointer({
+    type: "button",
+    x: 400,
+    y: 20,
+    button: 1,
+    pressed: false,
+  });
+  const afterDrop = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(
+    afterDrop.some((t) => t.includes("Can't move there")),
+    "invalid drop reports snap-back",
+  );
+  assert.ok(afterDrop.includes("Moves: 0"), "invalid drop is not a move");
+  assert.ok(
+    Sevyn._audio.calls.some((c) => c.endsWith("assets/sounds/pickup.wav")),
+    "pickup sound played through audiod",
+  );
+  assert.ok(
+    Sevyn._audio.calls.some((c) => c.endsWith("assets/sounds/snapback.wav")),
+    "snap-back sound played through audiod",
+  );
+  // Mute toggle silences the draw flip.
+  tapText("Sound: On", 15);
+  const callsBefore = Sevyn._audio.calls.length;
+  tapText("Draw", 13);
+  assert.equal(Sevyn._audio.calls.length, callsBefore, "muted draw plays no sound");
+  const afterMute = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(afterMute.includes("Sound: Off"), "toggle shows muted state");
+  assert.ok(afterMute.includes("23"), "stock badge counts down to 23");
 });
 
 check("calendar: current month shown", () => {
