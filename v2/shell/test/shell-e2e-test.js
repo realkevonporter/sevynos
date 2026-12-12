@@ -3150,6 +3150,42 @@ check("status push re-renders the tray", () => {
     },
   );
 
+  await checkAsync(
+    "notifications: system post arrives without an app manifest (screenshot)",
+    async () => {
+      // Gap unit 23: `sevyn screenshot` posts as the reserved system
+      // id — no installed app, no manifest permission. The overlay
+      // must deliver it (and keep dropping spoofed app posts above).
+      orderFiles["/data/.sevyn/notifications-inbox/n_e2e_3.json"] = JSON.stringify({
+        v: 1,
+        id: "n_e2e_3",
+        appId: "system",
+        title: "Screenshot saved",
+        body: "Saved to Pictures: Screenshot 2026-12-12 at 6.39.00.png",
+        ts: Date.now(),
+        actions: [{ type: "open-app", appId: "photos" }],
+      });
+      setOverlayStatus("notifications.post", "n_e2e_3");
+      await tick();
+      assert.ok(
+        overlayTexts(lastOverlayPresent().ops).includes("Screenshot saved"),
+        "system post banners",
+      );
+      const item = overlayStore().items.find((n) => n.id === "n_e2e_3");
+      assert.ok(item, "system post stored");
+      assert.equal(item.appId, "system", "system post keeps the system id");
+      assert.deepEqual(
+        item.action,
+        { type: "open-app", appId: "photos" },
+        "system post action opens Photos",
+      );
+      assert.ok(
+        !overlaySevyn._logs.some((l) => l.includes("NOTIFY drop post=n_e2e_3")),
+        "system post is not dropped",
+      );
+    },
+  );
+
   // AI sidebar (phase 3 + redesign §8): the corner button opens a
   // 360px sidebar; a typed question runs a chat turn and shows the
   // prose + receipt; the header toggles full screen and closes back
