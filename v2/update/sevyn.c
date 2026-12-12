@@ -2775,6 +2775,137 @@ static int cmd_lock_set_passcode(int argc, char **argv)
     return rc;
 }
 
+/* The live locked state (P5, lock-screen program): the lock lives
+ * in Genesis (P1), and the bridge op `lock-status` is the only
+ * query for it — the passcode record says whether a lock CAN
+ * engage, the compositor says whether one IS engaged. The query
+ * is one JSON line over the bridge socket
+ * ($XDG_RUNTIME_DIR/sevyn-compositor.sock, /run/ fallback — the
+ * same rule the host's compositor-bridge and the AI daemon use),
+ * answered immediately with
+ * `{"ok":true,"op":"lock-status","locked":<bool>}`.
+ *
+ * Returns 1 when the session is locked, 0 when it is not, -1
+ * when the state cannot be determined (no compositor socket, no
+ * reply, malformed reply). -1 is NOT locked: there is no session
+ * lock without a live compositor, and callers treat it as "not
+ * locked" — a lock is only ever asserted on a positive reply.
+ * SEVYN_COMPOSITOR_SOCK overrides the socket path (host tests
+ * point it at a fake bridge). */
+#define LOCK_BRIDGE_SOCK_NAME "sevyn-compositor.sock"
+#define LOCK_STATUS_TIMEOUT_MS 2000
+
+static const char *lock_bridge_sock_path(void)
+{
+    const char *override = getenv("SEVYN_COMPOSITOR_SOCK");
+    if (override && *override)
+        return override;
+    static char path[4096];
+    const char *runtime = getenv("XDG_RUNTIME_DIR");
+    if (runtime && *runtime)
+        snprintf(path, sizeof(path), "%s/%s", runtime,
+                 LOCK_BRIDGE_SOCK_NAME);
+    else
+        snprintf(path, sizeof(path), "/run/%s",
+                 LOCK_BRIDGE_SOCK_NAME);
+    return path;
+}
+
+static int lock_reply_locked(const char *line)
+{
+    const char *p = strstr(line, "\"locked\"");
+    if (!p)
+        return -1;
+    p += 8;
+    while (*p == ' ' || *p == '\t' || *p == ':')
+        p++;
+    if (strncmp(p, "true", 4) == 0)
+        return 1;
+    if (strncmp(p, "false", 5) == 0)
+        return 0;
+    return -1;
+}
+
+static int lock_is_locked(void)
+{
+    const char *path = lock_bridge_sock_path();
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0)
+        return -1;
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    if (strlen(path) >= sizeof(addr.sun_path)) {
+        close(fd);
+        return -1;
+    }
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return -1;
+    }
+    static const char req[] = "{\"v\":1,\"op\":\"lock-status\"}\n";
+    size_t off = 0;
+    while (off < sizeof(req) - 1) {
+        ssize_t w = write(fd, req + off, sizeof(req) - 1 - off);
+        if (w <= 0) {
+            close(fd);
+            return -1;
+        }
+        off += (size_t)w;
+    }
+    /* Read lines until the lock-status reply arrives (other
+     * lines, if any, are skipped). Bounded by one deadline, not
+     * per read: a compositor that dribbles lines forever must
+     * not wedge the CLI. */
+    struct timespec deadline;
+    clock_gettime(CLOCK_MONOTONIC, &deadline);
+    deadline.tv_sec += LOCK_STATUS_TIMEOUT_MS / 1000;
+    char buf[4096];
+    size_t len = 0;
+    for (;;) {
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        long remain_ms =
+            (long)(deadline.tv_sec - now.tv_sec) * 1000 +
+            (long)(deadline.tv_nsec - now.tv_nsec) / 1000000;
+        if (remain_ms <= 0) {
+            close(fd);
+            return -1;
+        }
+        struct pollfd pfd = { .fd = fd, .events = POLLIN };
+        int pr = poll(&pfd, 1, (int)remain_ms);
+        if (pr <= 0) {
+            close(fd);
+            return -1;
+        }
+        if (len >= sizeof(buf) - 1) {
+            close(fd);
+            return -1;
+        }
+        ssize_t n = read(fd, buf + len, sizeof(buf) - 1 - len);
+        if (n <= 0) {
+            close(fd);
+            return -1;
+        }
+        len += (size_t)n;
+        buf[len] = '\0';
+        char *nl;
+        while ((nl = strchr(buf, '\n')) != NULL) {
+            *nl = '\0';
+            if (strstr(buf, "\"lock-status\"") != NULL) {
+                int locked = lock_reply_locked(buf);
+                close(fd);
+                return locked;
+            }
+            size_t rest = len - (size_t)(nl - buf) - 1;
+            memmove(buf, nl + 1, rest);
+            len = rest;
+            buf[len] = '\0';
+        }
+    }
+}
+
 static int cmd_lock_status(void)
 {
     lock_record_t rec;
@@ -2786,13 +2917,19 @@ static int cmd_lock_status(void)
     if (rc == -1) {
         /* Corrupt record: fail closed — report it, do not claim
          * "no passcode". (locked: no here means no live lock
-         * session exists yet; the live locked state arrives with
-         * the P1 Genesis wiring + P3 lock client.) */
+         * session was confirmed; the live state comes from the
+         * compositor, and a corrupt record never reports one.) */
         printf("passcode: corrupt\nlocked: no\n");
         return 1;
     }
     lock_wipe(&rec, sizeof(rec));
-    printf("passcode: yes\nlocked: no\n");
+    /* Live state (P5): the compositor's lock-status op says
+     * whether a lock session is engaged right now. An
+     * unanswerable query means no live lock (no compositor, no
+     * session), so it reports no — the P2 host tests, with no
+     * compositor, keep their exact output. */
+    printf("passcode: yes\nlocked: %s\n",
+           lock_is_locked() == 1 ? "yes" : "no");
     return 0;
 }
 
@@ -5257,6 +5394,16 @@ static int cmd_ai_god(int argc, char **argv)
         print_god_powers(stderr);
         fprintf(stderr,
                 "To enable god mode, run: sevyn ai god on --confirm\n");
+        return 1;
+    }
+    /* Lock gate (P5): god mode is never enabled while the device
+     * is locked. The confirm UI lives in the shell, behind the
+     * lock by protocol, so it cannot appear while locked; this
+     * CLI path checks first too, so no confirm is ever queued or
+     * completed on a locked device. Turning god mode OFF (above)
+     * is a revocation and is always allowed. */
+    if (lock_is_locked() == 1) {
+        fprintf(stderr, "error: device locked\n");
         return 1;
     }
     /* Step two: copy the template to the runtime god grant, write

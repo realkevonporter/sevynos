@@ -503,6 +503,27 @@ fn sealed_loop(
                 // One outstanding SESSION at a time: this loop is
                 // single-threaded, so no second task can start
                 // while one is in flight.
+                //
+                // Lock gate (P5): while the device is locked, a
+                // task is refused outright — no SESSION is sent
+                // to the daemon, no retry, nothing queued for
+                // after unlock. The session stays alive (ping /
+                // pong keep flowing) so the cloud agent can send
+                // a new task after unlock. A lock-status query
+                // that fails (no compositor socket) is not a
+                // lock: there is no session lock without a live
+                // compositor, so the task proceeds.
+                match crate::lock::is_locked(&frames_cfg.capture_sock) {
+                    Ok(true) => {
+                        logf!("task {} refused: device locked via=relay", task.id);
+                        shared.send_error(Some(&task.id), "device locked");
+                        continue;
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        logf!("lock-status query failed ({e}); treating as unlocked");
+                    }
+                }
                 match daemon::run_session(daemon_sock, &task.task) {
                     Ok(outcome) => {
                         let end = SessionEndFrame {
