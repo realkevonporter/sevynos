@@ -1,0 +1,10 @@
+{
+  "color": "#7c3aed",
+  "glyph": "R",
+  "id": "radio",
+  "name": "SevynMusic Radio",
+  "permissions": ["cli.exec", "status.read"],
+  "renderer": "fabric",
+  "singleInstance": true,
+  "version": "1.0.0"
+}
