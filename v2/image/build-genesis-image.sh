@@ -1244,7 +1244,13 @@ if [ "$SEVYN_STAGE_WPE" = "1" ]; then
     cp "$_src" "$STAGE/usr/lib/x86_64-linux-gnu/gstreamer-1.0/"
   done
   strip --strip-debug "$STAGE/usr/local/bin/sevyn-webd" "$STAGE/usr/local/bin/sevyn-web" 2>/dev/null || true
-  echo "WPE staged: $(du -sb "$STAGE/usr/share/sevyn/wpe" | cut -f1) bytes prefix"
+  # Closure proof: every DT_NEEDED of libWPEWebKit must exist in the
+  # stage, or sevyn-webd dies at startup on device (copy-closure
+  # silently skips "not found" libs).
+  for _need in $(readelf -d "$STAGE/usr/share/sevyn/wpe/lib/libWPEWebKit-2.0.so.1" | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p'); do
+    find "$STAGE/usr/lib" "$STAGE/lib" "$STAGE/usr/share/sevyn/wpe/lib" -name "$_need" 2>/dev/null | grep -q . || { echo "error: WPE runtime dep $_need missing from stage (add its package to workflow apt lists)" >&2; exit 1; }
+  done
+  echo "WPE staged: $(du -sb "$STAGE/usr/share/sevyn/wpe" | cut -f1) bytes prefix (closure proven)"
 fi
 
 # ffmpeg shared libraries (videod): the copy-closure above staged
