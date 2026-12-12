@@ -4481,8 +4481,9 @@ async function main() {
   check("esp-apply: update daemon ready", !!uUpdReady);
   // Drive APPLY over the updater control serial (ttyS3, the upd
   // socket). The daemon fetches the test feed from the host,
-  // verifies it, installs slot B, syncs the ESP, and reboots — the
-  // VM exits on reboot -f (QEMU -no-reboot).
+  // verifies it, installs slot B, syncs the ESP, and ends
+  // restart-pending (deferred reboot, update UI PR1); RESTART then
+  // reboots — the VM exits on reboot -f (QEMU -no-reboot).
   const beforeApply = logLines(u.logPath).length;
   u.upd.write("APPLY\n");
   const applied = await waitForLog(
@@ -4492,6 +4493,14 @@ async function main() {
     beforeApply,
   );
   check("esp-apply: UPDATE APPLIED m9-test-2 slot=B", !!applied);
+  const uPending = await waitForLog(
+    u.logPath,
+    /UPDATE RESTART PENDING m9-test-2 slot=B/,
+    60000,
+    beforeApply,
+  );
+  check("esp-apply: restart-pending after APPLY", !!uPending);
+  u.upd.write("RESTART\n");
   const uRebooted = await waitExit(u, 60000);
   check("esp-apply: guest reboots into the new slot", uRebooted);
   closeBoot(u);

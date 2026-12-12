@@ -167,7 +167,12 @@ struct value {
  * publishes (the overlay suppresses message banners while Messages
  * is focused); `store.downloadComplete` is the app id of a finished
  * Store download; `calls.activeCall` is the active call id for the
- * in-call dialog. */
+ * in-call dialog. `update.available` is the version sevyn-updated's
+ * background check found (empty when none/unknown — the overlay
+ * posts the tray notification once per version); `update.phase` is
+ * its apply phase (idle|checking|downloading|verifying|installing|
+ * esp-sync|restart-pending|failed). Both are SET by sevyn-updated
+ * only. */
 static struct value values[] = {
     { "battery", "unknown" },
     { "wifi", "unknown" },
@@ -190,6 +195,8 @@ static struct value values[] = {
     { "settings.section", "" },
     { "settings.changed", "" },
     { "music.miniplayer", "closed" },
+    { "update.available", "" },
+    { "update.phase", "idle" },
 };
 #define NVALUES (sizeof(values) / sizeof(values[0]))
 
@@ -731,9 +738,15 @@ static void handle_command(const char *line, int reply_fd)
     if (sscanf(line, "%31s %63s %63s", cmd, key, val) < 1)
         return;
     if (strcmp(cmd, "SET") == 0) {
-        if (sscanf(line, "%*s %63s %63s", key, val) == 2) {
+        /* SET <key> with no value clears the key (update.available
+         * is empty when no update is waiting). */
+        int fields = sscanf(line, "%*s %63s %63s", key, val);
+        if (fields == 2) {
             log_line("STATUSD SET %s %s", key, val);
             set_value(key, val);
+        } else if (fields == 1) {
+            log_line("STATUSD SET %s", key);
+            set_value(key, "");
         }
     } else if (strcmp(cmd, "SET_TIME") == 0) {
         handle_set_time(line, reply_fd);
