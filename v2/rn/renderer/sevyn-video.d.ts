@@ -31,6 +31,11 @@ export interface VideodStatus {
   /** 10 ms audio chunks written to the video-audio ring so far. */
   audioFrames: number;
   hasAudio: boolean;
+  /**
+   * Daemon-reported mute. A freshly opened video is unmuted;
+   * callers that want silence setMuted(id, true) before play.
+   */
+  muted: boolean;
   /** Video codec name ("h264" / "vp8" / "vp9"), "" when unknown. */
   codec: string;
   /** The frame segment name ("/sevyn-video-<id>"), "" when unknown. */
@@ -54,6 +59,12 @@ export interface VideodAdapter {
   play(id: number): Promise<VideodStatus>;
   pause(id: number): Promise<VideodStatus>;
   seek(id: number, seconds: number): Promise<VideodStatus>;
+  /**
+   * Mute/unmute one open video (daemon SETMUTE). Resolves with the
+   * full status, whose `muted` confirms what the daemon applied.
+   * Rejects bad-argument for a non-boolean `muted`, before any I/O.
+   */
+  setMuted(id: number, muted: boolean): Promise<VideodStatus>;
   /** Stop frees the id; the resolved status is state "stopped". */
   stop(id: number): Promise<VideodStatus>;
   status(id: number): Promise<VideodStatus>;

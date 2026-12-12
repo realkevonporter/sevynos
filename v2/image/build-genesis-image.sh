@@ -627,11 +627,11 @@ FFMPEG_PREFIX="$BUILD_TMP/ffmpeg-install"
   ./configure --disable-gpl --disable-encoders --disable-muxers \
     --disable-programs --disable-doc --disable-avdevice \
     --disable-everything \
-    --enable-decoder=h264,vp8,vp9,aac,opus,vorbis,mp3 \
-    --enable-demuxer=mp4,mov,matroska,webm,hls \
+    --enable-decoder=h264,hevc,vp8,vp9,aac,opus,vorbis,mp3 \
+    --enable-demuxer=mp4,mov,matroska,webm,hls,mpegts,aac \
     --enable-protocol=file,http,https,tcp,tls,udp \
-    --enable-parser=h264,vp8,vp9,aac,opus,vorbis,mpegaudio \
-    --enable-bsf=aac_adtstoasc,h264_mp4toannexb \
+    --enable-parser=h264,hevc,vp8,vp9,aac,opus,vorbis,mpegaudio \
+    --enable-bsf=aac_adtstoasc,h264_mp4toannexb,hevc_mp4toannexb \
     --enable-swscale --enable-swresample --enable-openssl \
     --enable-shared \
     --prefix=/usr/local \

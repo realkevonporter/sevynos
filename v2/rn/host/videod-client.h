@@ -70,6 +70,10 @@ class VideodClient {
   std::string seek(int id, double seconds) const;
   std::string stop(int id) const;
   std::string status(int id) const;
+  // SETMUTE <id> <0|1>: muted videos play silent and never claim
+  // videod's single audio lease; unmuting a playing video claims
+  // it (transferring from any current owner) and starts audio.
+  std::string setMuted(int id, bool muted) const;
   std::string list() const;
 
  private:

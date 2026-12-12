@@ -2,14 +2,17 @@
  *
  * The first-party video service for the SevynOS React Native Video
  * component (v1). It demuxes + decodes local files, http(s) and HLS
- * with ffmpeg (8.1.2, LGPL build — decoders h264/vp8/vp9/aac/opus/
- * vorbis/mp3 only; no AV1, no HEVC, no DASH in v1) and serves
+ * with ffmpeg (8.1.2, LGPL build — decoders h264/hevc/vp8/vp9/aac/
+ * opus/vorbis/mp3 only; no AV1, no DASH in v1; demuxers include
+ * mpegts + aac (ADTS) for HLS segments) and serves
  * playback over a Unix socket (/run/sevyn-video.sock) to the RN
  * host. One line in, one JSON line out (aid-style, mirroring
  * camd/audiod):
  *
  *   OPEN <uri>          -> {ok, id, shm, width, height, duration,
- *                           hasAudio, codec} or {ok:false, code, message}
+ *                           hasAudio, muted, codec} or {ok:false, ...}
+ *                           (first frame decoded + published, paused)
+ *   SETMUTE <id> <0|1>  -> {ok, state, muted, ...status fields}
  *   PLAY <id>           -> {ok, state:"playing", ...status fields}
  *   PAUSE <id>          -> {ok, state:"paused", ...}
  *   SEEK <id> <seconds> -> {ok, state, currentTime, ...}
@@ -29,10 +32,17 @@
  * paints from it directly, exactly like the camera frame). Audio
  * is decoded, resampled to s16 48 kHz mono and written into the
  * single /sevyn-video-audio ring (aud_shm chunk protocol); audiod
- * plays it when videod asks: VIDEOSTART on PLAY (audio present),
- * VIDEOSTOP on PAUSE/STOP/END — the camd lease pattern, start/stop
- * around use. The ring persists for the video's lifetime; videod
- * owns it.
+ * plays it when videod asks: VIDEOSTART/VIDEOSTOP around use — the
+ * camd lease pattern. The ring has ONE owner at a time: only the
+ * unmuted playing video holding the audio lease writes chunks and
+ * keeps audiod streaming; every other video (muted, or unmuted but
+ * not the owner) decodes its audio for the A/V clock and drops the
+ * samples, so it is effectively silent. The lease transfers on
+ * PLAY and on unmute-while-playing (the newest claim wins; the
+ * previous owner goes silent without a VIDEOSTOP/VIDEOSTART flap),
+ * and is released on mute, PAUSE, STOP and END (VIDEOSTOP when the
+ * owner lets go). The ring persists for the daemon's lifetime;
+ * videod owns it.
  *
  * A/V sync: audio is the master clock when audio exists — a video
  * frame waits (bounded) for the audio clock to reach its pts and
@@ -43,9 +53,11 @@
  * av_seek_frame + decoder flush; a SEEK while paused decodes and
  * publishes the target frame immediately so the UI shows it.
  *
- * Limits (v1): max 4 concurrent videos (ids 1..4), 1080p max,
- * software decode. No DRM, no fullscreen handling here — that is
- * the Genesis window path.
+ * Limits (v1): max 4 concurrent videos (ids 1..4), a 1920x1080
+ * pixel budget per frame (either dimension may reach 1920, so
+ * 1080x1920 portrait fits; see video-frame.h), software decode.
+ * No DRM, no fullscreen handling here — that is the Genesis
+ * window path.
  *
  * Build (sandbox check):
  *   gcc -O2 -Wall -Wextra -Werror -I<ffmpeg-8.1.2> videod.c \
@@ -197,6 +209,21 @@ static uint8_t *g_audio_shm = NULL;
 static int g_audio_shm_fd = -1;
 static uint64_t g_audio_next = 0; /* next chunk index to write */
 static pthread_mutex_t g_audio_mu = PTHREAD_MUTEX_INITIALIZER;
+/* Audio lease: id of the one video allowed to write the ring and
+ * keep audiod streaming (0 = nobody). Atomic because decode threads
+ * test it per audio frame (under their own v->mu) while the command
+ * thread transfers it. g_audio_stream_on mirrors "VIDEOSTART sent,
+ * VIDEOSTOP still owed" for the ring as a whole (not per video);
+ * only the command thread and a decode thread reaching EOF change
+ * it, serialised by g_audio_state_mu. */
+static int g_audio_lease_id = 0;
+static bool g_audio_stream_on = false;
+static pthread_mutex_t g_audio_state_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static int audio_lease_owner(void)
+{
+    return __atomic_load_n(&g_audio_lease_id, __ATOMIC_ACQUIRE);
+}
 
 static int audio_ring_create(void)
 {
@@ -295,9 +322,11 @@ typedef struct video {
     double fps;
     char codec[32];
     bool has_audio;
+    bool muted; /* SETMUTE; muted = never claims the audio lease */
+    bool is_network; /* http(s): no seek-back after the first frame */
     vstate_t state;
     bool buffering;      /* network stall: holds the last frame */
-    bool audio_started;  /* VIDEOSTART sent, VIDEOSTOP still owed */
+    bool audio_started;  /* this video owns the lease + stream is on */
     double position;     /* seconds of the last published frame / audio */
     double audio_clock;  /* pts (s) of the end of the last audio chunk */
     uint64_t frames;     /* video frames published */
@@ -321,6 +350,72 @@ typedef struct video {
 } video_t;
 
 static video_t g_videos[VIDEO_MAX_VIDEOS];
+
+/* Claim the audio lease for v (PLAY / unmute-while-playing; newest
+ * claim wins). The previous owner goes effectively silent at once —
+ * its decode thread's next audio_feed sees it no longer owns the
+ * lease and drops samples — and audiod keeps streaming across the
+ * transfer, so there is no VIDEOSTOP/VIDEOSTART flap. Returns true
+ * when the caller must send VIDEOSTART (stream was off). Caller
+ * must NOT hold v->mu. Claims only come from the (single) command
+ * thread; holding v->mu across the state check + exchange closes
+ * the race with a decode thread reaching EOF — either the claim
+ * lands first and EOF's release stops the stream, or EOF marks
+ * the video ended first and the claim is refused. */
+static bool audio_lease_claim(video_t *v)
+{
+    pthread_mutex_lock(&v->mu);
+    if (v->state != V_PLAYING || v->muted || !v->has_audio) {
+        pthread_mutex_unlock(&v->mu);
+        return false;
+    }
+    int prev = __atomic_exchange_n(&g_audio_lease_id, v->id,
+                                   __ATOMIC_ACQ_REL);
+    if (prev >= 1 && prev <= VIDEO_MAX_VIDEOS && prev != v->id) {
+        video_t *pv = &g_videos[prev - 1];
+        pthread_mutex_lock(&pv->mu);
+        pv->audio_started = false;
+        pv->pending_n = 0; /* stale spill must not replay later */
+        pthread_mutex_unlock(&pv->mu);
+    }
+    bool need_start = false;
+    pthread_mutex_lock(&g_audio_state_mu);
+    if (!g_audio_stream_on) {
+        g_audio_stream_on = true;
+        need_start = true;
+    }
+    pthread_mutex_unlock(&g_audio_state_mu);
+    v->audio_started = true;
+    pthread_mutex_unlock(&v->mu);
+    return need_start;
+}
+
+/* Release the lease if v owns it (mute / PAUSE / STOP / END).
+ * Returns true when the caller must send VIDEOSTOP. A non-owner
+ * release is a no-op (another video's audio is never stopped by
+ * this video pausing). Caller must NOT hold v->mu. */
+static bool audio_lease_release(video_t *v)
+{
+    int expected = v->id;
+    bool was_owner = __atomic_compare_exchange_n(
+        &g_audio_lease_id, &expected, 0, false, __ATOMIC_ACQ_REL,
+        __ATOMIC_ACQUIRE);
+    bool need_stop = false;
+    if (was_owner) {
+        pthread_mutex_lock(&g_audio_state_mu);
+        if (g_audio_stream_on) {
+            g_audio_stream_on = false;
+            need_stop = true;
+        }
+        pthread_mutex_unlock(&g_audio_state_mu);
+    }
+    pthread_mutex_lock(&v->mu);
+    v->audio_started = false;
+    if (was_owner)
+        v->pending_n = 0;
+    pthread_mutex_unlock(&v->mu);
+    return need_stop;
+}
 
 static const char *state_name(vstate_t s)
 {
@@ -368,13 +463,34 @@ static void publish_frame(video_t *v, const uint8_t *rgba, double pts)
     v->fps_window_frames++;
 }
 
+/* Caller holds v->mu. Audible = unmuted AND lease owner; anything
+ * else decodes for the clock and drops the samples. */
+static bool audio_audible_locked(video_t *v)
+{
+    return v->has_audio && !v->muted && audio_lease_owner() == v->id;
+}
+
 /* Feed resampled s16 mono 48 kHz samples into the audio ring, in
  * 10 ms chunks. The tail (< 480 samples) waits in v->pending for
  * the next audio frame; flush_audio() pads + publishes it on
  * pause/stop/seek/end so no partial chunk is ever lost mid-word. */
+
 static void audio_feed(video_t *v, const int16_t *samples, int count,
                        double pts)
 {
+    if (!audio_audible_locked(v)) {
+        /* Silent (muted or not the lease owner): drop the samples
+         * and any spill, so an unmute / lease claim starts clean at
+         * the current position instead of replaying stale audio.
+         * The clock below still advances — A/V sync is unaffected. */
+        v->pending_n = 0;
+        double end_pts = pts + (double)count / (double)AUD_SHM_SAMPLE_RATE;
+        if (end_pts > v->audio_clock)
+            v->audio_clock = end_pts;
+        if (end_pts > v->position && v->state == V_PLAYING)
+            v->position = end_pts;
+        return;
+    }
     int off = 0;
     while (off < count) {
         int take = AUD_SHM_FRAME_SAMPLES - v->pending_n;
@@ -402,6 +518,10 @@ static void audio_feed(video_t *v, const int16_t *samples, int count,
 
 static void flush_audio(video_t *v)
 {
+    if (!audio_audible_locked(v)) {
+        v->pending_n = 0; /* silent: never write the spill */
+        return;
+    }
     if (v->pending_n > 0) {
         memset(v->pending + v->pending_n, 0,
                (size_t)(AUD_SHM_FRAME_SAMPLES - v->pending_n) *
@@ -557,19 +677,15 @@ static int do_seek_locked(video_t *v, double seconds)
     return 0;
 }
 
-/* Paused SEEK: seek, then decode forward until the first video
- * frame at/after the target and publish it immediately, so the UI
- * shows the seek target instead of the old frame. Audio frames
- * met on the way are decoded and dropped (paused: nothing is
- * written to the ring). Returns 0 when a frame was published. */
-static int seek_publish_frame(video_t *v, double seconds)
+/* Decode forward from the current demux position until the first
+ * video frame at/after `seconds` and publish it immediately (no
+ * pacing). Audio frames met on the way are decoded and dropped
+ * (nothing is written to the ring). Returns 0 when a frame was
+ * published. Used for paused SEEK (after seeking) and for the
+ * OPEN first frame (seconds = -inf: the first frame, whatever its
+ * pts). Caller guarantees no decode thread is running. */
+static int decode_forward_publish(video_t *v, double seconds)
 {
-    pthread_mutex_lock(&v->mu);
-    if (do_seek_locked(v, seconds) != 0) {
-        pthread_mutex_unlock(&v->mu);
-        return -1;
-    }
-    pthread_mutex_unlock(&v->mu);
     AVPacket *pkt = av_packet_alloc();
     AVFrame *frame = av_frame_alloc();
     if (pkt == NULL || frame == NULL) {
@@ -623,6 +739,19 @@ done:
     av_packet_free(&pkt);
     av_frame_free(&frame);
     return rc;
+}
+
+/* Paused SEEK: seek, then publish the target frame immediately so
+ * the UI shows it instead of the old frame. */
+static int seek_publish_frame(video_t *v, double seconds)
+{
+    pthread_mutex_lock(&v->mu);
+    if (do_seek_locked(v, seconds) != 0) {
+        pthread_mutex_unlock(&v->mu);
+        return -1;
+    }
+    pthread_mutex_unlock(&v->mu);
+    return decode_forward_publish(v, seconds);
 }
 
 static void video_end_locked(video_t *v)
@@ -716,16 +845,12 @@ static void *decode_thread(void *arg)
     }
     av_packet_free(&pkt);
     av_frame_free(&frame);
-    bool send_stop = false;
     pthread_mutex_lock(&v->mu);
     v->thread_running = false;
-    if (ended) {
-        video_end_locked(v);
-        send_stop = v->audio_started;
-        v->audio_started = false;
-    }
+    if (ended)
+        video_end_locked(v); /* flushes while still lease owner */
     pthread_mutex_unlock(&v->mu);
-    if (send_stop)
+    if (ended && audio_lease_release(v))
         audiod_call("VIDEOSTOP");
     return NULL;
 }
@@ -796,14 +921,16 @@ static void teardown_video(video_t *v)
     v->state = V_UNUSED;
     v->uri[0] = '\0';
     v->has_audio = false;
+    v->muted = false;
+    v->is_network = false;
     v->audio_started = false;
     v->pending_n = 0;
 }
 
 static bool codec_supported_video(enum AVCodecID id)
 {
-    return id == AV_CODEC_ID_H264 || id == AV_CODEC_ID_VP8 ||
-           id == AV_CODEC_ID_VP9;
+    return id == AV_CODEC_ID_H264 || id == AV_CODEC_ID_HEVC ||
+           id == AV_CODEC_ID_VP8 || id == AV_CODEC_ID_VP9;
 }
 
 static bool codec_supported_audio(enum AVCodecID id)
@@ -844,10 +971,11 @@ static void status_fields_locked(FILE *out, video_t *v)
             "\"id\":%d,\"state\":\"%s\",\"currentTime\":%.3f,"
             "\"duration\":%.3f,\"width\":%d,\"height\":%d,\"fps\":%u,"
             "\"frames\":%llu,\"audioFrames\":%llu,\"hasAudio\":%s,"
-            "\"codec\":\"%s\",\"shm\":\"%s\"",
+            "\"muted\":%s,\"codec\":\"%s\",\"shm\":\"%s\"",
             v->id, state, v->position, v->duration, v->width, v->height,
             v->fps_val, (unsigned long long)v->frames,
             (unsigned long long)v->audio_frames, v->has_audio ? "true" : "false",
+            v->muted ? "true" : "false",
             v->codec, v->shm_name);
 }
 
@@ -924,16 +1052,21 @@ static void handle_open(FILE *out, const char *uri)
     if (!codec_supported_video(vcodec->id)) {
         avformat_close_input(&fmt);
         reply_err(out, "unsupported-codec",
-                  "video codec is not supported in v1 (h264/vp8/vp9 only)");
+                  "video codec is not supported in v1 (h264/hevc/vp8/vp9 only)");
         return;
     }
     AVStream *vs = fmt->streams[vstream];
     AVCodecParameters *par = vs->codecpar;
+    /* Pixel-budget cap, not separate W/H caps: 1080x1920 portrait
+     * fits the same segment as 1920x1080 (video-frame.h). Each
+     * dimension is still capped at 1920 (the painter's per-axis
+     * bound), and the product at the 1920x1080 budget. */
     if (par->width <= 0 || par->height <= 0 || par->width > VIDEO_FRAME_MAX_W ||
-        par->height > VIDEO_FRAME_MAX_H) {
+        par->height > VIDEO_FRAME_MAX_H ||
+        (int64_t)par->width * par->height > VIDEO_FRAME_MAX_PIXELS) {
         avformat_close_input(&fmt);
         reply_err(out, "unsupported-codec",
-                  "video exceeds the 1920x1080 v1 maximum");
+                  "video exceeds the 1920x1080 pixel budget");
         return;
     }
     AVCodecContext *vdec = avcodec_alloc_context3(vcodec);
@@ -1082,15 +1215,41 @@ static void handle_open(FILE *out, const char *uri)
     v->fps = fps;
     snprintf(v->codec, sizeof(v->codec), "%s", avcodec_get_name(vcodec->id));
     v->has_audio = has_audio;
+    v->muted = false;
+    v->is_network = is_network;
     v->state = V_OPENED;
     v->clock_base_ms = now_ms();
+    /* First frame on OPEN: decode one frame and publish it paused,
+     * so the UI shows a poster instead of a blank surface before
+     * PLAY. Best-effort — a stream whose first frame cannot be
+     * decoded yet (live edge, broken GOP) still opens; PLAY then
+     * publishes as before. For a local file, seek back to 0 after
+     * publishing so PLAY starts exactly at the beginning (the
+     * packets consumed here are re-read); for http(s)/HLS do NOT
+     * seek — on a live playlist that could jump to the DVR start —
+     * playback simply continues from just after the first frame. */
+    if (decode_forward_publish(v, -1e30) != 0)
+        log_msg("video %d: no first frame on OPEN (continuing)", id);
+    if (!is_network) {
+        pthread_mutex_lock(&v->mu);
+        do_seek_locked(v, 0.0); /* best-effort; position 0 either way */
+        v->position = 0.0;
+        v->audio_clock = 0.0;
+        pthread_mutex_unlock(&v->mu);
+    } else {
+        pthread_mutex_lock(&v->mu);
+        v->position = 0.0;
+        v->audio_clock = 0.0;
+        pthread_mutex_unlock(&v->mu);
+    }
     log_msg("open video %d: %s %dx%d %.3fs fps %.2f audio %s", id, v->codec,
             v->width, v->height, duration, fps, has_audio ? "yes" : "no");
     fprintf(out,
             "{\"ok\":true,\"id\":%d,\"shm\":\"%s\",\"width\":%d,\"height\":%d,"
-            "\"duration\":%.3f,\"hasAudio\":%s,\"codec\":\"%s\"}\n",
+            "\"duration\":%.3f,\"hasAudio\":%s,\"muted\":%s,\"codec\":\"%s\"}\n",
             id, shm_name, v->width, v->height, duration,
-            has_audio ? "true" : "false", v->codec);
+            has_audio ? "true" : "false", v->muted ? "true" : "false",
+            v->codec);
 }
 
 /* --- verbs ------------------------------------------------------------- */
@@ -1102,10 +1261,18 @@ static void handle_play(FILE *out, int id)
         reply_err(out, "no-such-video", "no video with that id");
         return;
     }
-    bool need_audio_start = false;
+    bool claim_audio = false;
     pthread_mutex_lock(&v->mu);
     if (v->state == V_PLAYING) {
-        /* PLAY on a playing video is idempotent. */
+        /* PLAY on a playing video is idempotent for playback, but
+         * it re-claims the audio lease when unmuted: PLAY is one of
+         * the two lease-transfer triggers (with unmute). */
+        claim_audio = v->has_audio && !v->muted &&
+                      audio_lease_owner() != v->id;
+        pthread_mutex_unlock(&v->mu);
+        if (claim_audio && audio_lease_claim(v))
+            audiod_call("VIDEOSTART");
+        pthread_mutex_lock(&v->mu);
         fprintf(out, "{\"ok\":true,");
         status_fields_locked(out, v);
         fprintf(out, "}\n");
@@ -1121,19 +1288,18 @@ static void handle_play(FILE *out, int id)
     v->buffering = false;
     v->clock_base_ms = now_ms() - (int64_t)(v->position * 1000.0);
     v->audio_clock = v->position;
-    need_audio_start = v->has_audio && !v->audio_started;
-    if (need_audio_start)
-        v->audio_started = true;
+    /* Muted videos never claim the lease and never VIDEOSTART:
+     * they play silent and leave any other owner's audio alone. */
+    claim_audio = v->has_audio && !v->muted;
     int rc = start_thread(v);
     if (rc != 0) {
         v->state = V_PAUSED;
-        v->audio_started = false;
         pthread_mutex_unlock(&v->mu);
         reply_err(out, "open-failed", "cannot start decode thread");
         return;
     }
     pthread_mutex_unlock(&v->mu);
-    if (need_audio_start)
+    if (claim_audio && audio_lease_claim(v))
         audiod_call("VIDEOSTART");
     /* Rebuild the full reply (state may already have advanced). */
     pthread_mutex_lock(&v->mu);
@@ -1150,22 +1316,20 @@ static void handle_pause(FILE *out, int id)
         reply_err(out, "no-such-video", "no video with that id");
         return;
     }
-    bool need_audio_stop = false;
     pthread_mutex_lock(&v->mu);
     bool was_playing = v->state == V_PLAYING;
     pthread_mutex_unlock(&v->mu);
     if (was_playing) {
         stop_thread_join(v);
         pthread_mutex_lock(&v->mu);
-        flush_audio(v);
+        flush_audio(v); /* while still owner, so the spill plays */
         v->state = V_PAUSED;
         v->buffering = false;
-        need_audio_stop = v->audio_started;
-        v->audio_started = false;
         pthread_mutex_unlock(&v->mu);
+        /* Release after the flush; a non-owner pause stops nothing. */
+        if (audio_lease_release(v))
+            audiod_call("VIDEOSTOP");
     }
-    if (need_audio_stop)
-        audiod_call("VIDEOSTOP");
     pthread_mutex_lock(&v->mu);
     fprintf(out, "{\"ok\":true,");
     status_fields_locked(out, v);
@@ -1236,10 +1400,9 @@ static void handle_stop(FILE *out, int id)
         reply_err(out, "no-such-video", "no video with that id");
         return;
     }
-    bool need_audio_stop = false;
-    pthread_mutex_lock(&v->mu);
-    need_audio_stop = v->audio_started;
-    pthread_mutex_unlock(&v->mu);
+    /* Release first: the decode thread goes silent at once (its
+     * audio_feed gate closes), then join it. */
+    bool need_audio_stop = audio_lease_release(v);
     stop_thread_join(v);
     if (need_audio_stop)
         audiod_call("VIDEOSTOP");
@@ -1249,6 +1412,48 @@ static void handle_stop(FILE *out, int id)
     teardown_video(v);
     fprintf(out, "{\"ok\":true,\"id\":%d}\n", id);
     log_msg("stop video %d", id);
+}
+
+static void handle_setmute(FILE *out, int id, const char *arg)
+{
+    video_t *v = find_video(id);
+    if (v == NULL) {
+        reply_err(out, "no-such-video", "no video with that id");
+        return;
+    }
+    if (arg == NULL || (strcmp(arg, "0") != 0 && strcmp(arg, "1") != 0)) {
+        reply_err(out, "bad-argument", "SETMUTE requires <id> <0|1>");
+        return;
+    }
+    bool muted = arg[0] == '1';
+    bool playing = false;
+    bool has_audio = false;
+    pthread_mutex_lock(&v->mu);
+    v->muted = muted;
+    if (muted)
+        v->pending_n = 0; /* spill must not replay on unmute */
+    playing = v->state == V_PLAYING;
+    has_audio = v->has_audio;
+    pthread_mutex_unlock(&v->mu);
+    if (muted) {
+        /* Muting the owner releases the lease and stops audiod;
+         * muting anyone else touches nothing. The decode thread
+         * keeps decoding (clock) and drops samples from here on. */
+        if (audio_lease_release(v))
+            audiod_call("VIDEOSTOP");
+    } else if (playing && has_audio) {
+        /* Unmute while playing starts audio now: claim the lease
+         * (transferring it from any current owner, who goes
+         * silent) and start audiod if the stream was off. Unmute
+         * while paused/opened only clears the flag — PLAY claims. */
+        if (audio_lease_claim(v))
+            audiod_call("VIDEOSTART");
+    }
+    pthread_mutex_lock(&v->mu);
+    fprintf(out, "{\"ok\":true,");
+    status_fields_locked(out, v);
+    fprintf(out, "}\n");
+    pthread_mutex_unlock(&v->mu);
 }
 
 static void handle_status(FILE *out, int id)
@@ -1279,8 +1484,9 @@ static void handle_list(FILE *out)
         json_escape(out, v->uri);
         fprintf(out,
                 "\",\"width\":%d,\"height\":%d,\"duration\":%.3f,"
-                "\"currentTime\":%.3f}",
-                v->width, v->height, v->duration, v->position);
+                "\"currentTime\":%.3f,\"muted\":%s}",
+                v->width, v->height, v->duration, v->position,
+                v->muted ? "true" : "false");
         pthread_mutex_unlock(&v->mu);
         first = false;
     }
@@ -1343,6 +1549,13 @@ static bool handle_client(int fd)
                 reply_err(out, "bad-argument", "STOP requires a video id");
             else
                 handle_stop(out, id);
+        } else if (strcmp(verb, "SETMUTE") == 0) {
+            int id = 0;
+            char arg[16];
+            if (sscanf(line, "%*s %d %15s", &id, arg) != 2)
+                reply_err(out, "bad-argument", "SETMUTE requires <id> <0|1>");
+            else
+                handle_setmute(out, id, arg);
         } else if (strcmp(verb, "STATUS") == 0) {
             int id = 0;
             if (sscanf(line, "%*s %d", &id) != 1)
@@ -1461,7 +1674,7 @@ int main(int argc, char **argv)
         video_t *v = &g_videos[i];
         if (!v->used)
             continue;
-        if (v->audio_started)
+        if (audio_lease_release(v))
             audiod_call("VIDEOSTOP");
         stop_thread_join(v);
         pthread_mutex_destroy(&v->mu);

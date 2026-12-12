@@ -1056,7 +1056,7 @@ const Sevyn = {
   // behind the host's contract — each function resolves to ONE
   // JSON line (the daemon's reply, or a synthesized {ok:false}
   // line), never rejects. Daemon-faithful reply shapes: the short
-  // OPEN reply, full status fields on PLAY/PAUSE/SEEK/STATUS,
+  // OPEN reply, full status fields on PLAY/PAUSE/SEEK/SETMUTE/STATUS,
   // {id} on STOP, {ok:false, code, message} errors (videod spells
   // the human field "message"). One video slot, scripted 120 s
   // 640x360 h264; a path containing "hevc" is unsupported-codec,
@@ -1069,6 +1069,7 @@ const Sevyn = {
     state: "opened",
     currentTime: 0,
     duration: 120,
+    muted: false,
     calls: [],
   },
   _videoReset() {
@@ -1076,6 +1077,7 @@ const Sevyn = {
     Sevyn._video.state = "opened";
     Sevyn._video.currentTime = 0;
     Sevyn._video.duration = 120;
+    Sevyn._video.muted = false;
     Sevyn._video.calls.length = 0;
   },
   _videoStatusLine() {
@@ -1092,6 +1094,7 @@ const Sevyn = {
       frames: Math.round(v.currentTime * 30),
       audioFrames: Math.round(v.currentTime * 100),
       hasAudio: true,
+      muted: v.muted,
       codec: "h264",
       shm: "/sevyn-video-" + v.id,
     });
@@ -1114,6 +1117,7 @@ const Sevyn = {
     v.id = 1;
     v.state = "opened";
     v.currentTime = 0;
+    v.muted = false;
     return Promise.resolve(
       JSON.stringify({
         ok: true,
@@ -1123,6 +1127,7 @@ const Sevyn = {
         height: 360,
         duration: v.duration,
         hasAudio: true,
+        muted: false,
         codec: "h264",
       }),
     );
@@ -1155,12 +1160,21 @@ const Sevyn = {
     if (v.state === "ended") v.state = "paused";
     return Promise.resolve(Sevyn._videoStatusLine());
   },
+  videoSetMuted(id, muted) {
+    const v = Sevyn._video;
+    v.calls.push("SETMUTE " + id + " " + (muted ? "1" : "0"));
+    if (v.id !== id)
+      return Promise.resolve(Sevyn._videoError("no-such-video", "no such video"));
+    v.muted = muted === true;
+    return Promise.resolve(Sevyn._videoStatusLine());
+  },
   videoStop(id) {
     const v = Sevyn._video;
     v.calls.push("STOP " + id);
     if (v.id !== id)
       return Promise.resolve(Sevyn._videoError("no-such-video", "no such video"));
     v.id = null;
+    v.muted = false;
     return Promise.resolve(JSON.stringify({ ok: true, id }));
   },
   videoStatus(id) {

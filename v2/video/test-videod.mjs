@@ -29,6 +29,10 @@
 //   audiod VIDEOSTART/VIDEOSTOP checks)
 //   SEVYN_VIDEO_FIXTURE=/path/to/sample.mp4 (default
 //   v2/video/testdata/sample.mp4)
+//   SEVYN_VIDEO_PORTRAIT_FIXTURE=/path/to/portrait.mp4 (optional:
+//   1080x1920 — proves the pixel-budget cap admits portrait)
+//   SEVYN_VIDEO_HEVC_FIXTURE=/path/to/hevc.mp4 (optional: proves
+//   the hevc decoder path)
 // Exit 0 = full pass. Prints PASS/FAIL per assertion.
 
 import { spawn } from "node:child_process";
@@ -208,6 +212,11 @@ async function main() {
     "seek unknown id: clean no-such-video",
     !seekNoSuch.ok && seekNoSuch.code === "no-such-video",
   );
+  const muteNoSuch = await cmd("SETMUTE 99 1");
+  check(
+    "setmute unknown id: clean no-such-video",
+    !muteNoSuch.ok && muteNoSuch.code === "no-such-video",
+  );
   const stopNoSuch = await cmd("STOP 99");
   check(
     "stop unknown id: clean no-such-video",
@@ -290,12 +299,39 @@ async function main() {
     opened.ok && Math.abs(opened.duration - 4) < 0.5,
     `duration ${opened.duration}`,
   );
+  check("open fixture: muted false", opened.muted === false);
   const id = opened.id;
   s = await cmd(`STATUS ${id}`);
   check(
-    "status after open: opened at 0",
-    s.ok && s.state === "opened" && s.currentTime === 0,
+    "status after open: opened at 0, unmuted",
+    s.ok && s.state === "opened" && s.currentTime === 0 && s.muted === false,
     JSON.stringify(s).slice(0, 160),
+  );
+  // First frame on OPEN: a complete frame is already in the segment
+  // before any PLAY or SEEK.
+  {
+    const fh = await readFrameHeader(id).catch(() => null);
+    check(
+      "open: first frame published paused (magic + even seq + size)",
+      fh !== null &&
+        fh.magic === FRAME.magic &&
+        fh.seq > 0 &&
+        fh.seq % 2 === 0 &&
+        fh.width === 320 &&
+        fh.height === 180 &&
+        fh.frameNo >= 1,
+      fh ? `seq ${fh.seq}, frameNo ${fh.frameNo}` : "no segment",
+    );
+  }
+  const muteBad = await cmd(`SETMUTE ${id} 2`);
+  check(
+    "setmute bad value: clean bad-argument",
+    !muteBad.ok && muteBad.code === "bad-argument",
+  );
+  const muteMissing = await cmd(`SETMUTE ${id}`);
+  check(
+    "setmute missing value: clean bad-argument",
+    !muteMissing.ok && muteMissing.code === "bad-argument",
   );
   const seekGarbage = await cmd(`SEEK ${id} abc`);
   check(
@@ -495,6 +531,71 @@ async function main() {
   await sleep(600);
   await cmd(`PAUSE ${id}`);
 
+  // --- SETMUTE: muted plays silent, unmute starts audio ---------------
+  {
+    const m = await cmd(`SETMUTE ${id} 1`);
+    check("setmute 1: ok, muted true", m.ok && m.muted === true);
+    const wp0 = (await readAudioRing()).writePos;
+    const mp = await cmd(`PLAY ${id}`);
+    check(
+      "muted play: ok, playing, still muted",
+      mp.ok && mp.state === "playing" && mp.muted === true,
+    );
+    await sleep(600);
+    const wp1 = (await readAudioRing()).writePos;
+    check(
+      "muted play: audio ring write_pos does not advance",
+      wp1 === wp0,
+      `writePos ${wp0} -> ${wp1}`,
+    );
+    if (audio) {
+      const as = await audio.cmd("STATUS");
+      check(
+        "audiod: videoStreaming false while muted-playing",
+        as.ok && as.videoStreaming === false,
+        `videoStreaming ${as.videoStreaming}`,
+      );
+    }
+    const um = await cmd(`SETMUTE ${id} 0`);
+    check("unmute while playing: ok, muted false", um.ok && um.muted === false);
+    await sleep(600);
+    const wp2 = (await readAudioRing()).writePos;
+    check(
+      "unmute while playing: audio ring write_pos advances",
+      wp2 > wp1,
+      `writePos ${wp1} -> ${wp2}`,
+    );
+    if (audio) {
+      const as = await audio.cmd("STATUS");
+      check(
+        "audiod: videoStreaming true after unmute",
+        as.ok && as.videoStreaming === true,
+        `videoStreaming ${as.videoStreaming}`,
+      );
+    }
+    const m2 = await cmd(`SETMUTE ${id} 1`);
+    check("mute while playing: ok, muted true", m2.ok && m2.muted === true);
+    await sleep(150); // let any in-flight chunk land
+    const wp3 = (await readAudioRing()).writePos;
+    await sleep(500);
+    const wp4 = (await readAudioRing()).writePos;
+    check(
+      "mute while playing: audio ring write_pos stops",
+      wp4 === wp3,
+      `writePos ${wp3} -> ${wp4}`,
+    );
+    if (audio) {
+      const as = await audio.cmd("STATUS");
+      check(
+        "audiod: videoStreaming false after mute",
+        as.ok && as.videoStreaming === false,
+        `videoStreaming ${as.videoStreaming}`,
+      );
+    }
+    await cmd(`SETMUTE ${id} 0`);
+    await cmd(`PAUSE ${id}`);
+  }
+
   // --- too-many-videos --------------------------------------------------
   const ids = [id];
   for (let i = 0; i < 3; i++) {
@@ -514,6 +615,43 @@ async function main() {
     list.ok && list.videos.length === 4,
     `found ${list.videos?.length}`,
   );
+  // --- audio lease: one owner, transfer on play, no auto-promotion ----
+  {
+    const [e1, e2] = ids.slice(1);
+    await cmd(`PLAY ${e1}`); // e1 claims the lease
+    await sleep(400);
+    const wpA = (await readAudioRing()).writePos;
+    await cmd(`PLAY ${e2}`); // lease transfers to e2; e1 goes silent
+    await sleep(400);
+    const wpB = (await readAudioRing()).writePos;
+    check(
+      "lease: ring advances with two unmuted playing (one owner)",
+      wpB > wpA,
+      `writePos ${wpA} -> ${wpB}`,
+    );
+    await cmd(`SETMUTE ${e2} 1`); // owner mutes: lease released
+    await sleep(150);
+    const wpC = (await readAudioRing()).writePos;
+    await sleep(500);
+    const wpD = (await readAudioRing()).writePos;
+    check(
+      "lease: non-owner stays silent after owner mutes (no promotion)",
+      wpD === wpC,
+      `writePos ${wpC} -> ${wpD}`,
+    );
+    const re = await cmd(`PLAY ${e1}`); // PLAY re-claims for e1
+    check("lease: play re-claim ok", re.ok && re.state === "playing");
+    await sleep(500);
+    const wpE = (await readAudioRing()).writePos;
+    check(
+      "lease: ring advances again after PLAY re-claim",
+      wpE > wpD,
+      `writePos ${wpD} -> ${wpE}`,
+    );
+    await cmd(`PAUSE ${e1}`);
+    await cmd(`PAUSE ${e2}`);
+    await cmd(`SETMUTE ${e2} 0`);
+  }
   for (const vid of ids.slice(1)) {
     const r = await cmd(`STOP ${vid}`);
     check(`stop extra video ${vid}: ok`, r.ok);
@@ -528,6 +666,37 @@ async function main() {
   check("list after stop: empty", listAfter.ok && listAfter.videos.length === 0);
   const shmGone = await fs.stat(`/dev/shm/sevyn-video-${id}`).catch(() => null);
   check("stop: frame segment unlinked", shmGone === null);
+
+  // --- optional portrait / hevc fixtures -------------------------------
+  for (const [env, label, pred] of [
+    [
+      "SEVYN_VIDEO_PORTRAIT_FIXTURE",
+      "portrait",
+      (o) => o.height > o.width && o.width * o.height <= 1920 * 1080,
+    ],
+    ["SEVYN_VIDEO_HEVC_FIXTURE", "hevc", (o) => o.codec === "hevc"],
+  ]) {
+    const path = process.env[env];
+    if (!path) {
+      console.log(`NOTE: ${env} unset — skipping ${label} fixture check`);
+      continue;
+    }
+    const o = await cmd(`OPEN ${path}`);
+    check(
+      `${label} fixture: opens within pixel budget`,
+      o.ok && pred(o) && o.muted === false,
+      JSON.stringify(o).slice(0, 160),
+    );
+    if (o.ok) {
+      const fh = await readFrameHeader(o.id).catch(() => null);
+      check(
+        `${label} fixture: first frame published on OPEN`,
+        fh !== null && fh.seq > 0 && fh.width === o.width && fh.height === o.height,
+        fh ? `seq ${fh.seq}, ${fh.width}x${fh.height}` : "no segment",
+      );
+      await cmd(`STOP ${o.id}`);
+    }
+  }
 
   // --- shutdown ----------------------------------------------------------
   const bye = await cmd("SHUTDOWN");

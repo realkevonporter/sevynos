@@ -2,10 +2,11 @@
 // SevynOS v2 — RN video module, JS adapter (M5, media program).
 //
 // The host exposes videod — the native video daemon (v2/video) — as
-// six async functions on the Sevyn global: videoOpen / videoPlay /
-// videoPause / videoSeek / videoStop / videoStatus. Each returns a
-// Promise that resolves to ONE JSON line: the daemon's own reply, or
-// a synthesized {ok:false, code, error} line when the host's client
+// seven async functions on the Sevyn global: videoOpen / videoPlay /
+// videoPause / videoSeek / videoSetMuted / videoStop / videoStatus.
+// Each returns a Promise that resolves to ONE JSON line: the
+// daemon's own reply, or a synthesized {ok:false, code, error}
+// line when the host's client
 // rejected the call before any I/O (bad argument) or the transport
 // failed. This module is the only place in JS that speaks that reply
 // shape — the exact mirror of sevyn-audio.js over audiod:
@@ -154,6 +155,11 @@ function statusFromDaemon(reply, fallbackState) {
     frames: numberOr(reply.frames, 0),
     audioFrames: numberOr(reply.audioFrames, 0),
     hasAudio: reply.hasAudio === true,
+    // Daemon-reported mute (SETMUTE). A reply that predates the
+    // field (or STOP's bare {id}) reads false — a freshly opened
+    // video is unmuted by daemon contract, so callers that want
+    // silence must setMuted before play, never assume it.
+    muted: reply.muted === true,
     codec: typeof reply.codec === "string" ? reply.codec : "",
     shm: typeof reply.shm === "string" ? reply.shm : "",
     liveSource: isValidId(id) ? "video:live:" + id : "",
@@ -261,6 +267,20 @@ function seek(id, seconds) {
   return statusCall("videoSeek", "paused", id, seconds);
 }
 
+// Mute/unmute one open video's audio (the daemon's SETMUTE). The
+// resolved status carries the daemon-reported `muted`, so a caller
+// can confirm silence landed before it issues play. `muted` must be
+// a real boolean — a truthy string is a caller bug, rejected here
+// before any I/O rather than silently muting (or not).
+function setMuted(id, muted) {
+  if (!isValidId(id)) return Promise.reject(badId("setMuted"));
+  if (typeof muted !== "boolean")
+    return Promise.reject(
+      new VideodError("bad-argument", "setMuted requires a boolean muted value."),
+    );
+  return statusCall("videoSetMuted", "paused", id, muted);
+}
+
 // Stop frees the id and unlinks the frame segment; the resolved
 // status says state "stopped" and its liveSource no longer paints.
 function stop(id) {
@@ -278,6 +298,7 @@ const SevynVideo = Object.freeze({
   play,
   pause,
   seek,
+  setMuted,
   stop,
   status,
   liveSource,

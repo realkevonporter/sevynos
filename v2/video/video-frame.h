@@ -35,11 +35,20 @@
 
 #define VIDEO_SHM_PREFIX "/sevyn-video-"
 #define VIDEO_FRAME_MAGIC 0x534556594e564944ULL /* "SEVYNVID" */
+/* Portrait-aware caps: each dimension may reach 1920 (so 1080x1920
+ * portrait is allowed), but the TOTAL pixel count is capped at the
+ * old 1920x1080 budget. The segment therefore does not grow:
+ * 64-byte header + 1920*1080 RGBA = 8,294,464 bytes, exactly as
+ * before. The painter (painter.cc liveVideoSurface) reads MAX_W /
+ * MAX_H / SHM_SIZE from here, so raising MAX_H to 1920 is what lets
+ * it accept portrait frames; videod enforces VIDEO_FRAME_MAX_PIXELS
+ * on OPEN, which is what keeps every published frame inside the
+ * unchanged segment. */
 #define VIDEO_FRAME_MAX_W 1920
-#define VIDEO_FRAME_MAX_H 1080
-/* 64-byte header + 1920*1080 RGBA = 8,294,464 bytes. */
+#define VIDEO_FRAME_MAX_H 1920
+#define VIDEO_FRAME_MAX_PIXELS (1920 * 1080)
 #define VIDEO_SHM_SIZE \
-  (CAM_FRAME_HEADER_SIZE + VIDEO_FRAME_MAX_W * VIDEO_FRAME_MAX_H * 4)
+  (CAM_FRAME_HEADER_SIZE + VIDEO_FRAME_MAX_PIXELS * 4)
 #define VIDEO_AUDIO_SHM_NAME "/sevyn-video-audio"
 #define VIDEO_AUDIO_SHM_MAGIC 0x534556594e564155ULL /* "SEVYNVAU" */
 #define VIDEO_MAX_VIDEOS 4

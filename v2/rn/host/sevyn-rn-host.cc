@@ -2808,6 +2808,27 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
              return client.status(id);
            });
          });
+  hostFn("videoSetMuted", 2,
+         [this, videoId](jsi::Runtime& rt, const jsi::Value&,
+                         const jsi::Value* args, size_t count) {
+           int id = videoId(args, count);
+           if (id < 1)
+             return makeAsyncPromise(rt, [] {
+               return VideodClient::errorJson(
+                   "bad-argument", "Video setMuted requires a video id.");
+             });
+           if (count < 2 || !args[1].isBool())
+             return makeAsyncPromise(rt, [] {
+               return VideodClient::errorJson(
+                   "bad-argument",
+                   "Video setMuted requires a boolean muted flag.");
+             });
+           bool muted = args[1].getBool();
+           VideodClient client = videod_;
+           return makeAsyncPromise(rt, [client, id, muted] {
+             return client.setMuted(id, muted);
+           });
+         });
   // Sevyn.camera*: the RN camera module — async camd calls, off the
   // JS thread via makeAsyncPromise (same pattern as Sevyn.video*).
   // Each returns a Promise<string> resolving to the daemon's JSON
