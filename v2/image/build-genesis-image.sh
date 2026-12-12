@@ -1233,12 +1233,15 @@ if [ "$SEVYN_STAGE_WPE" = "1" ]; then
   # Dev files are build-time only (sevyn-webd compile above); keep
   # them out of the initramfs.
   rm -rf "$STAGE/usr/share/sevyn/wpe/include" "$STAGE/usr/share/sevyn/wpe/lib/pkgconfig"
+  # Source tarball (LGPL offer lives on the release asset) and the
+  # WebDriver test binary do not belong in the initramfs (~48M).
+  rm -f "$STAGE/usr/share/sevyn/wpe"/SOURCE-*.tar.xz "$STAGE/usr/share/sevyn/wpe/bin/WPEWebDriver"
   ls "$STAGE/usr/share/sevyn/wpe/lib"/libWPEWebKit-2.0.so.* >/dev/null 2>&1 || { echo "error: WPE prefix not staged" >&2; exit 1; }
   mkdir -p "$STAGE/etc/ld.so.conf.d" "$STAGE/usr/lib/x86_64-linux-gnu/gio/modules" "$STAGE/usr/lib/x86_64-linux-gnu/gstreamer-1.0"
   printf '/usr/share/sevyn/wpe/lib\n' >"$STAGE/etc/ld.so.conf.d/sevyn-wpe.conf"
   [ -f "$SYSROOT/usr/lib/x86_64-linux-gnu/gio/modules/libgiognutls.so" ] || { echo "error: missing libgiognutls.so (install glib-networking)" >&2; exit 1; }
   cp "$SYSROOT/usr/lib/x86_64-linux-gnu/gio/modules/libgiognutls.so" "$STAGE/usr/lib/x86_64-linux-gnu/gio/modules/"
-  for _gst in libgstplayback libgstaudioconvert libgstvolume libgstapp libgsttypefindfunctions libgstaudiorate libgstvideoconvert libgstvideoscale libgstisomp4 libgstmatroska libgstsoup libgstaudioparsers libgstautodetect; do
+  for _gst in libgstplayback libgstaudioconvert libgstvolume libgstapp libgsttypefindfunctions libgstaudiorate libgstvideoconvertscale libgstisomp4 libgstmatroska libgstsoup libgstaudioparsers libgstautodetect; do
     _src="$SYSROOT/usr/lib/x86_64-linux-gnu/gstreamer-1.0/${_gst}.so"
     [ -f "$_src" ] || { echo "error: missing GStreamer plugin $_src" >&2; exit 1; }
     cp "$_src" "$STAGE/usr/lib/x86_64-linux-gnu/gstreamer-1.0/"
