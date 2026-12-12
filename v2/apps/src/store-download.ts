@@ -143,6 +143,29 @@ export interface DownloadApp {
   readonly bundle: string;
 }
 
+/** Where an Install/Update/Get action gets its bundle from. */
+export type InstallSource = "download" | "pristine" | "unavailable";
+
+/**
+ * Decide the bundle source for an install action. A non-empty
+ * catalog bundle ALWAYS downloads: the catalog is the newest
+ * published build, while the pristine bundle is whatever shipped
+ * in the image — preferring pristine (the old rule) reinstalled
+ * the image-age build forever, so stock apps like Music and Calls
+ * never actually took a Store update. The pristine bundle is only
+ * the fallback for a catalog entry with no bundle to fetch
+ * (offline reinstall of a stock app); with neither, the app is
+ * genuinely unavailable.
+ */
+export function installSource(
+  app: { readonly bundle: string },
+  hasPristine: boolean,
+): InstallSource {
+  if (app.bundle !== "") return "download";
+  if (hasPristine) return "pristine";
+  return "unavailable";
+}
+
 export type DownloadResult =
   { ok: true; path: string; info: VerifyInfo } | { ok: false; error: string };
 
