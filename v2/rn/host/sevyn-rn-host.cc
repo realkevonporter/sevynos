@@ -232,6 +232,24 @@ std::string menuEventField(const std::string& line, const char* key) {
   return line.substr(q1 + 1, q2 - q1 - 1);
 }
 
+// A boolean field of a bridge event line (`"minimized":true`,
+// gap unit 36), menuEventField's sibling for non-string values.
+// False when the field is absent or not literally true — a
+// malformed line never invents a minimized window.
+bool menuEventBool(const std::string& line, const char* key) {
+  std::string pat = std::string("\"") + key + "\"";
+  size_t at = line.find(pat);
+  if (at == std::string::npos)
+    return false;
+  size_t colon = line.find(':', at + pat.size());
+  if (colon == std::string::npos)
+    return false;
+  size_t v = colon + 1;
+  while (v < line.size() && (line[v] == ' ' || line[v] == '\t'))
+    v++;
+  return line.compare(v, 4, "true") == 0;
+}
+
 // --- Sevyn.exec: one-shot fork/exec of /usr/local/bin/sevyn only ---
 // The Terminal app's only way to run commands: the host forks, the
 // child execs the CLI (no shell, no pipes, no other binaries), the
@@ -1296,6 +1314,7 @@ class RnHost {
   std::optional<jsi::Function> menuPickHandler_;
   std::optional<jsi::Function> menuDismissHandler_;
   std::optional<jsi::Function> focusChangedHandler_;
+  std::optional<jsi::Function> minimizedChangedHandler_;
   std::optional<jsi::Function> launcherRequestedHandler_;
   std::optional<jsi::Function> lockRequestedHandler_;
   std::optional<jsi::Function> screenshotRequestedHandler_;
@@ -1312,6 +1331,7 @@ class RnHost {
   bool hasMenuPickHandler_ = false;
   bool hasMenuDismissHandler_ = false;
   bool hasFocusChangedHandler_ = false;
+  bool hasMinimizedChangedHandler_ = false;
   bool hasLauncherRequestedHandler_ = false;
   bool hasLockRequestedHandler_ = false;
   bool hasScreenshotRequestedHandler_ = false;
@@ -3214,6 +3234,24 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
            }
            return jsi::Value::undefined();
          });
+  // Minimized dispatch (gap unit 36): the host calls the handler
+  // with {session, appId, title, minimized} when Genesis reports
+  // a window minimizing, restoring, or closing while minimized
+  // (minimized:false covers restore and close). Broadcast to
+  // every bridge connection like focus-changed, so an app host
+  // receives it too — only the shell subscribes (its dock shows
+  // a tile per minimized window right of a separator). Same
+  // drain as the menu picks; a throwing handler is logged.
+  hostFn("onMinimizedChanged", 1,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+                size_t count) {
+           if (count >= 1 && args[0].isObject()) {
+             minimizedChangedHandler_ =
+                 std::move(args[0].asObject(rt).asFunction(rt));
+             hasMinimizedChangedHandler_ = true;
+           }
+           return jsi::Value::undefined();
+         });
   // Launcher dispatch (C10 follow-up, Genesis #64): the host calls
   // the handler when Genesis reports a launcher-requested event —
   // the user pressed Cmd+Space anywhere (the compositor swallows
@@ -4334,7 +4372,9 @@ void RnHost::drainMenuEventQueue() {
   // the C10 global lock chord, gap unit 19). A pick carries
   // {menu, item};
   // a dismissal carries {menu}; a focus change carries {appId,
-  // title} (empty when no window is focused); a launcher request
+  // title} (empty when no window is focused); a minimized change
+  // carries {session, appId, title, minimized} (gap unit 36); a
+  // launcher request
   // carries no payload (the handler takes no argument). Lines for
   // another event kind never reach this queue
   // (RuntimeControlServer filters them), but a defensive check
@@ -4364,6 +4404,21 @@ void RnHost::drainMenuEventQueue() {
           ev.setProperty(rt, "title",
                          menuEventField(line, "title").c_str());
           focusChangedHandler_->call(rt, ev);
+        }
+        continue;
+      }
+      if (event == "minimized-changed") {
+        if (hasMinimizedChangedHandler_) {
+          jsi::Object ev(rt);
+          ev.setProperty(rt, "session",
+                         menuEventField(line, "session").c_str());
+          ev.setProperty(rt, "appId",
+                         menuEventField(line, "app_id").c_str());
+          ev.setProperty(rt, "title",
+                         menuEventField(line, "title").c_str());
+          ev.setProperty(rt, "minimized",
+                         menuEventBool(line, "minimized"));
+          minimizedChangedHandler_->call(rt, ev);
         }
         continue;
       }

@@ -26,9 +26,14 @@
 //     own rounded corners (transparent corners); the Image op draws
 //     them square.
 //
-// No separator: macOS separates apps from Trash / minimized windows,
-// but SevynOS has neither yet — when minimize lands, minimized
-// windows go right of a separator in this pill.
+// Minimized windows (gap unit 36): macOS separates apps from
+// minimized windows with a separator — SevynOS does the same. When
+// a window is minimized (Genesis `minimized-changed`, folded by
+// minimized.ts), its tile appears right of a separator in this
+// pill; clicking it restores the window (Sevyn.focusApp — Genesis
+// unminimizes on activate), and the tile disappears on restore or
+// close. No minimized windows, no separator: the pill is exactly
+// the apps-only pill the m-checks measure.
 
 import * as React from "react";
 import { View, Text, Pressable, Image } from "./host";
@@ -41,6 +46,7 @@ import {
 import { dockInsertionIndex, useReorderDrag } from "../../rn/renderer/icon-drag";
 import { tokens } from "../../rn/renderer/tokens";
 import { appIconSizeFor } from "./theme";
+import type { MinimizedWindow } from "./minimized";
 
 export interface DockProps {
   apps: ShellApp[];
@@ -61,6 +67,12 @@ export interface DockProps {
   // The shell passes { messages: unread } from the overlay-owned
   // store's `notifications.unread` key.
   badges?: Record<string, number>;
+  // Minimized windows (gap unit 36): one tile per minimized window,
+  // right of a separator. Empty/absent = no separator, apps-only
+  // pill. Clicking a tile calls onRestoreMinimized with its app id
+  // (the shell focuses the app; Genesis unminimizes on activate).
+  minimized?: MinimizedWindow[];
+  onRestoreMinimized?(appId: string): void;
 }
 
 // --- geometry (pure; exercised by the shell e2e test) ---
@@ -74,6 +86,11 @@ export const DOCK_BOTTOM_MARGIN = 8;
 export const DOCK_SIDE_MARGIN = 24;
 export const DOCK_DOT = 6;
 export const DOCK_DOT_GAP = 4;
+// The minimized-section separator (gap unit 36): a 1px rule with a
+// normal tile gap on each side, so it costs DOCK_GAP + 1 beyond
+// the tiles themselves.
+export const DOCK_SEPARATOR_W = 1;
+export const DOCK_SEPARATOR_COLOR = "#ffffff33";
 export const DOCK_RADIUS = tokens.radii.dock;
 
 // Glass (P2: the token values, dark glass — the dock keeps its
@@ -103,34 +120,61 @@ export function iconPath(appId: string): string {
   return "/usr/share/sevyn/shell/icons/" + appId + ".png";
 }
 
-// Resting tile size for n apps on a surface of width surfaceWidth: as
-// large as possible up to DOCK_MAX_TILE, shrinking so the whole pill
-// fits between the side margins. (Tiles never grow — there is no
-// magnification — so no headroom is reserved for a magnified dock.)
-export function restingTileSize(n: number, surfaceWidth: number): number {
+// Extra fixed pill width the minimized section costs beyond its
+// tiles (gap unit 36): the separator rule plus one gap. Zero when
+// nothing is minimized — the apps-only geometry is unchanged.
+export function minimizedExtraWidth(minimizedCount: number): number {
+  return minimizedCount > 0 ? DOCK_GAP + DOCK_SEPARATOR_W : 0;
+}
+
+// Resting tile size for n tiles (apps + minimized) on a surface of
+// width surfaceWidth: as large as possible up to DOCK_MAX_TILE,
+// shrinking so the whole pill fits between the side margins.
+// extraFixed is minimizedExtraWidth's separator cost. (Tiles never
+// grow — there is no magnification — so no headroom is reserved
+// for a magnified dock.)
+export function restingTileSize(
+  n: number,
+  surfaceWidth: number,
+  extraFixed: number = 0,
+): number {
   if (n <= 0) return DOCK_MAX_TILE;
   const cap = surfaceWidth - 2 * DOCK_SIDE_MARGIN;
-  const fixed = 2 * DOCK_PAD_X + (n - 1) * DOCK_GAP;
+  const fixed = 2 * DOCK_PAD_X + (n - 1) * DOCK_GAP + extraFixed;
   return Math.max(DOCK_MIN_TILE, Math.min(DOCK_MAX_TILE, Math.floor((cap - fixed) / n)));
 }
 
-export function restingPillWidth(n: number, tile: number): number {
+export function restingPillWidth(
+  n: number,
+  tile: number,
+  extraFixed: number = 0,
+): number {
   if (n <= 0) return 2 * DOCK_PAD_X;
-  return 2 * DOCK_PAD_X + n * tile + (n - 1) * DOCK_GAP;
+  return 2 * DOCK_PAD_X + n * tile + (n - 1) * DOCK_GAP + extraFixed;
 }
 
 export function restingPillHeight(tile: number): number {
   return 2 * DOCK_PAD_Y + tile + DOCK_DOT_GAP + DOCK_DOT;
 }
 
-// Resting centers of the n tiles, left to right, for a surface of
-// width surfaceWidth: the pill is centered, so the first tile's
+// Resting centers of the app tiles, left to right, for a surface
+// of width surfaceWidth: the pill is centered, so the first tile's
 // center sits a pad + half a tile right of the pill's left edge.
-// (Pure; exercised by the node tests.)
-export function dockTileCenters(n: number, tile: number, surfaceWidth: number): number[] {
-  const pillLeft = (surfaceWidth - restingPillWidth(n, tile)) / 2;
+// totalTiles counts apps + minimized (the pill is wider than the
+// app section when minimized tiles sit right of the separator);
+// the centers returned are the appCount app tiles only — the drag
+// reorder only ever targets those. (Pure; exercised by the node
+// tests.)
+export function dockTileCenters(
+  appCount: number,
+  tile: number,
+  surfaceWidth: number,
+  totalTiles: number = appCount,
+  extraFixed: number = 0,
+): number[] {
+  const pillLeft = (surfaceWidth - restingPillWidth(totalTiles, tile, extraFixed)) / 2;
   const centers: number[] = [];
-  for (let i = 0; i < n; i += 1) {
+  for (let i = 0; i < appCount; i += 1) {
     centers.push(pillLeft + DOCK_PAD_X + tile / 2 + i * (tile + DOCK_GAP));
   }
   return centers;
@@ -140,9 +184,12 @@ export function Dock(props: DockProps): React.ReactElement {
   const size = React.useSyncExternalStore(subscribeSurfaceSize, getSurfaceSizeSnapshot);
   const surfaceWidth = size.width;
   const n = props.apps.length;
-  const tile = restingTileSize(n, surfaceWidth);
+  const minimized = props.minimized ?? [];
+  const totalTiles = n + minimized.length;
+  const extraFixed = minimizedExtraWidth(minimized.length);
+  const tile = restingTileSize(totalTiles, surfaceWidth, extraFixed);
   const pillHeight = restingPillHeight(tile);
-  const pillWidth = restingPillWidth(n, tile);
+  const pillWidth = restingPillWidth(totalTiles, tile, extraFixed);
   const pillLeft = (surfaceWidth - pillWidth) / 2;
   const pillTop = size.height - DOCK_BOTTOM_MARGIN - pillHeight;
   // The pressed tile's id, captured at press time: the click and the
@@ -189,7 +236,11 @@ export function Dock(props: DockProps): React.ReactElement {
       }
       const from = reorder.dragFrom;
       if (from === null) return null;
-      return dockInsertionIndex(x, from, dockTileCenters(n, tile, surfaceWidth));
+      return dockInsertionIndex(
+        x,
+        from,
+        dockTileCenters(n, tile, surfaceWidth, totalTiles, extraFixed),
+      );
     },
     onDrop: (from, to) => {
       const id = pressedIdRef.current;
@@ -389,6 +440,104 @@ export function Dock(props: DockProps): React.ReactElement {
                     marginTop: DOCK_DOT_GAP,
                     borderRadius: DOCK_DOT / 2,
                     backgroundColor: props.running.has(app.id) ? "#ffffff" : "#00000000",
+                  }}
+                />
+              </View>
+            );
+          })}
+          {/* Minimized windows (gap unit 36): a separator, then one
+              tile per minimized window. The tile face is the app's
+              (looked up in the dock list; an app the dock does not
+              carry gets a grey monogram from its title), with the
+              window title on a strip across the tile's bottom —
+              two minimized windows of one app stay tellable apart.
+              A click restores (focusApp; Genesis unminimizes on
+              activate); a right-click opens the same dock menu as
+              the app tile. Not draggable: minimized tiles are not
+              part of the dock order. */}
+          {minimized.length > 0 ? (
+            <View
+              key="minimized-separator"
+              style={{
+                width: DOCK_SEPARATOR_W,
+                height: tile,
+                marginLeft: DOCK_GAP,
+                marginBottom: DOCK_DOT_GAP + DOCK_DOT,
+                backgroundColor: DOCK_SEPARATOR_COLOR,
+              }}
+            />
+          ) : null}
+          {minimized.map((win) => {
+            const app: ShellApp = props.apps.find((a) => a.id === win.appId) ?? {
+              id: win.appId,
+              name: win.title || win.appId,
+              color: "#6b7280",
+              glyph: (win.title || win.appId).charAt(0).toUpperCase() || "?",
+              singleInstance: true,
+            };
+            const radius = appIconSizeFor(tile).iconRadius;
+            return (
+              <View
+                key={"minimized-" + win.key}
+                style={{
+                  width: tile,
+                  marginLeft: DOCK_GAP,
+                  flexDirection: "column",
+                  alignItems: "center",
+                }}
+              >
+                <Pressable
+                  onPress={() => {
+                    if (props.onRestoreMinimized) props.onRestoreMinimized(win.appId);
+                    else props.onLaunch(win.appId);
+                  }}
+                  onContextMenu={(ev: ContextMenuEvent) =>
+                    props.onTileContextMenu(win.appId, ev)
+                  }
+                  style={{
+                    width: tile,
+                    height: tile,
+                  }}
+                >
+                  {tileFace(app, tile)}
+                  {win.title !== "" ? (
+                    <View
+                      style={{
+                        position: "absolute",
+                        left: 0,
+                        right: 0,
+                        bottom: 0,
+                        backgroundColor: "#00000088",
+                        borderBottomLeftRadius: radius,
+                        borderBottomRightRadius: radius,
+                        paddingLeft: 3,
+                        paddingRight: 3,
+                        paddingTop: 1,
+                        paddingBottom: 1,
+                      }}
+                    >
+                      <Text
+                        style={{
+                          fontSize: 9,
+                          color: "#ffffff",
+                          textAlign: "center",
+                        }}
+                      >
+                        {win.title}
+                      </Text>
+                    </View>
+                  ) : null}
+                </Pressable>
+                {/* The window exists, so the running dot shows —
+                    same spacer as the app tiles, keeping the row
+                    aligned. */}
+                <View
+                  style={{
+                    width: DOCK_DOT,
+                    height: DOCK_DOT,
+                    marginTop: DOCK_DOT_GAP,
+                    borderRadius: DOCK_DOT / 2,
+                    backgroundColor: "#ffffff",
                   }}
                 />
               </View>

@@ -21,6 +21,7 @@
 import * as React from "react";
 import { View, Text, Pressable } from "./host";
 import { Dock } from "./Dock";
+import { applyMinimizedChanged, type MinimizedWindow } from "./minimized";
 import { Onboarding } from "./Onboarding";
 import { AiButton } from "./AiButton";
 import { AiQuickAsk } from "./AiQuickAsk";
@@ -132,6 +133,12 @@ export function Shell(): React.ReactElement {
     appId: string;
     title: string;
   } | null>(null);
+  // Minimized windows (gap unit 36): folded from Genesis's
+  // broadcast minimized-changed feed (see minimized.ts). The dock
+  // renders one tile per entry right of its separator; the entry
+  // leaves on restore and on close-while-minimized (Genesis emits
+  // minimized:false for both).
+  const [minimized, setMinimized] = React.useState<MinimizedWindow[]>([]);
   // Notification focus-restore: the last focused non-overlay app
   // (the banner must not steal keyboard focus from it) and the
   // pending deferred restore timer (see the onFocusChanged handler).
@@ -732,6 +739,14 @@ export function Shell(): React.ReactElement {
         }, 100);
       }
     });
+    // Minimized windows (gap unit 36): Genesis broadcasts
+    // minimized-changed on every minimize/restore/close-while-
+    // minimized; fold it into the dock's minimized section. The
+    // fold returns the same array for a no-op event, so a duplicate
+    // costs no render.
+    Sevyn.onMinimizedChanged((ev) => {
+      setMinimized((current) => applyMinimizedChanged(current, ev));
+    });
     // A Genesis context menu dismissed without a pick
     // (click-away, Esc, Tab): clear the pending dispatch so a
     // later pick cannot run a dead menu's action. The WiFi
@@ -1209,6 +1224,13 @@ export function Shell(): React.ReactElement {
             apps={apps}
             running={running}
             badges={{ messages: unreadNotifications }}
+            minimized={minimized}
+            onRestoreMinimized={(appId) => {
+              // Restore = focus the running app; Genesis
+              // unminimizes on activate, and its minimized-changed
+              // (false) drops the tile.
+              Sevyn.focusApp(appId);
+            }}
             onLaunch={onLaunch}
             onTileContextMenu={onDockTileContextMenu}
             onReorder={onDockReorder}
