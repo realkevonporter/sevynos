@@ -39,6 +39,23 @@ private prefix). Builds without ffmpeg (the M9 image) compile
 the AAC branch out via `SEVYN_HAVE_FFMPEG` and keep refusing
 .m4a/.aac exactly as before.
 
+## Streams (internet radio)
+
+`PLAY https://music.sevynos.org/stream/<slug>` plays a live MP3
+stream: audiod's own HTTP/1.1 client (no libcurl in the image) over
+a socket, TLS via OpenSSL with peer + hostname verification against
+`/etc/ssl/certs/ca-certificates.crt` (libssl already ships for
+`sevyn`/muse-ai; audiod links it too — `SEVYN_AUDIO_CA_BUNDLE`
+overrides the bundle for tests). Chunked, Content-Length (finite:
+clean EOF, never reconnects) and identity bodies, ICY metadata
+stripping, up to 5 redirects, minimp3 decoding as bytes arrive.
+Live semantics: `durationSec` 0, SEEK is `out-of-range`, PAUSE
+drains-and-discards so RESUME lands on the live edge, a dropped
+connection reconnects with backoff (1s/2s/4s, 3 consecutive
+failures) before playback ends with `stream-error` and the reason
+in `error`. Only MP3 streams play; anything else is refused at
+PLAY, never half-played.
+
 A truncated file is refused, not half-played: the WAV parser
 rejects a data chunk that promises more bytes than are on disk
 (the 100-byte head of a 4 MB WAV fails the probe), and every
@@ -56,6 +73,7 @@ PCM — no hardware, what CI proves against).
 STATUS            -> {ok, available, playing, paused, positionSec,
                       durationSec, volume, mixerVolume, track|null, error}
 PLAY <abs path>   -> status (stops whatever is playing first)
+PLAY <http(s)://…> -> status (live MP3 stream, see below)
 PAUSE | RESUME    -> status (idle when nothing is playing)
 STOP              -> status (always ok, even when idle)
 SEEK <seconds>    -> status (out-of-range past the end / below 0)
@@ -72,7 +90,7 @@ SHUTDOWN          -> {ok}, then a clean exit (tests)
 
 Stable error codes: `idle | not-found | unsupported-format |
 decode-error | out-of-range | bad-argument | no-audio-device |
-unsupported-sample-format`. A bad call is always a clean
+unsupported-sample-format | stream-error`. A bad call is always a clean
 `{ok:false}` reply — the daemon never drops a connection and never
 dies on input. That is the guard the old volume-up bug needed: the
 host only ever sees JSON.
@@ -96,7 +114,7 @@ Image build (`v2/image/build-m13-image.sh`, audiod section):
 ```
 gcc -O2 -Wall -Wextra -o "$BUILD_TMP/sevyn-audiod" \
   "$ROOT/audio/audiod.c" "$ROOT/audio/audio-decode.c" \
-  "$ROOT/audio/third_party/stb_vorbis.c" -lasound -lm -lpthread
+  "$ROOT/audio/third_party/stb_vorbis.c" -lasound -lssl -lcrypto -lm -lpthread
 python3 copy-closure.py "$SYSROOT" "$STAGE" \
   "$BUILD_TMP/sevyn-audiod:/usr/local/bin/sevyn-audiod"
 ```

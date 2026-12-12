@@ -544,7 +544,7 @@ gcc -O2 -Wall -Wextra -DSEVYN_HAVE_FFMPEG -o "$BUILD_TMP/sevyn-audiod" \
   "$ROOT/audio/third_party/stb_vorbis.c" \
   -I"$FFMPEG_PREFIX/usr/local/include" \
   -L"$FFMPEG_PREFIX/usr/local/lib" \
-  -lasound -lavformat -lavcodec -lswresample -lavutil -lm -lpthread \
+  -lasound -lavformat -lavcodec -lswresample -lavutil -lssl -lcrypto -lm -lpthread \
   || { echo "error: audiod build failed" >&2; exit 1; }
 [ -x "$BUILD_TMP/sevyn-audiod" ] || { echo "error: sevyn-audiod binary not built" >&2; exit 1; }
 # Fail loudly on an INCOMPLETE closure: ldd with the ffmpeg prefix

@@ -21,6 +21,18 @@
  * Anything else (opus, ...) is refused with
  * `unsupported-format` — never guessed at, never half-played.
  *
+ * Streams: an http:// or https:// URL opens a live MP3 stream
+ * (internet radio) instead of a file — own HTTP/1.1 client over a
+ * socket, TLS via OpenSSL with peer + hostname verification against
+ * the system CA bundle (libssl is already in the image for sevyn /
+ * muse-ai; audiod just links it too), chunked + Content-Length +
+ * identity bodies, ICY metadata stripping, redirects, and minimp3
+ * decoding the byte stream as it arrives. A stream's total_frames /
+ * duration_sec are 0 (live: no end), seek always fails, and a
+ * dropped live connection reconnects (bounded, with backoff) before
+ * read() reports an error. A finite Content-Length body is a file
+ * over HTTP: it ends cleanly and never reconnects.
+ *
  * Every function fails cleanly: open() returns NULL with a human
  * readable reason in `err`; read() returns <0 only on a decode error
  * (0 is a clean EOF). A corrupt file can never crash the caller —
@@ -77,6 +89,21 @@ void audio_decoder_close(audio_decoder_t *d);
  * filled in). Used by SCAN so one bad file never fails the library. */
 int audio_decoder_probe(const char *path, audio_format_info_t *info, char *err,
                         size_t err_cap);
+
+/* True when `path` is an http:// or https:// stream URL (the only
+ * non-file source PLAY accepts). */
+int audio_decoder_is_stream_url(const char *path);
+
+/* Interrupt a blocking read (stream decoders only; a no-op for
+ * files). audiod calls this before joining the playback thread on
+ * STOP so a stalled stream can never wedge the join — the read
+ * returns an error and the thread exits. The decoder must not be
+ * reused after abort; close it. */
+void audio_decoder_abort(audio_decoder_t *d);
+
+/* Human-readable reason for the last read() error, or "" when the
+ * decoder has none (files report the generic decode error). */
+const char *audio_decoder_last_error(const audio_decoder_t *d);
 
 /* True when `path` names a file audiod even attempts to decode
  * (extension allow-list: wav/mp3/flac/ogg, plus m4a/aac in

@@ -6,6 +6,9 @@
 //   status/plays all 7 test WAVs + mp3/flac/ogg/m4a/aac fixtures, pause/resume
 //   freeze + resume position, seek (valid + out-of-range + garbage),
 //   volume (valid + clamped edges + garbage), bad calls while idle,
+//   MP3 stream playback against a local chunked/paced HTTP server
+//   (redirect, pause/resume, seek refusal, 404, finite body,
+//   drop-and-reconnect),
 //   SCAN with real probed durations, live mic capture (MICSTART —
 //   SHM ring seq discipline + real-time frame flow) and live
 //   remote-audio playout (LIVESTART — a JS writer feeds sine chunks
@@ -392,6 +395,157 @@ async function main() {
       full.ok && full.tracks.length === 7 && full.tracks.every((t) => t.durationSec > 20),
       `found ${full.tracks?.length}`,
     );
+  }
+
+  // --- MP3 stream playback (internet radio) ---------------------------
+  // A local HTTP server stands in for music.sevynos.org: chunked,
+  // paced ~16 KB/s (128 kbps) looping the clip.mp3 fixture, exactly
+  // the shape Caddy serves. Proves PLAY <url> connects, decodes,
+  // advances position at 1x on the null device, pause freezes (the
+  // daemon drains-and-discards), seek is refused, a 404 is a clean
+  // stream-error, a finite Content-Length body ends cleanly, and a
+  // dropped live connection reconnects instead of ending playback.
+  {
+    const http = await import("node:http");
+    const clip = await fs.readFile(path.join(FIXTURES, "clip.mp3"));
+    let dropConnections = 0;
+    const streamServer = http.createServer((req, res) => {
+      if (req.url === "/redir") {
+        res.writeHead(302, { Location: "/stream" });
+        res.end();
+        return;
+      }
+      if (req.url === "/notfound") {
+        res.writeHead(404, { "Content-Type": "text/plain" });
+        res.end("no such station");
+        return;
+      }
+      if (req.url === "/finite") {
+        res.writeHead(200, {
+          "Content-Type": "audio/mpeg",
+          "Content-Length": clip.length,
+        });
+        res.end(clip);
+        return;
+      }
+      if (req.url === "/stream" || req.url === "/drop") {
+        if (req.url === "/drop") dropConnections++;
+        res.writeHead(200, {
+          "Content-Type": "audio/mpeg",
+          "Icy-Name": "Harness Radio",
+        });
+        // Chunked (no Content-Length), paced: 2 KB every 125 ms.
+        const loop = Buffer.concat(Array(30).fill(clip));
+        let off = 0;
+        const timer = setInterval(() => {
+          if (off >= loop.length) {
+            clearInterval(timer);
+            res.end();
+            return;
+          }
+          res.write(loop.subarray(off, off + 2048));
+          off += 2048;
+        }, 125);
+        if (req.url === "/drop" && dropConnections === 1) {
+          // Kill the first connection mid-stream; audiod must
+          // reconnect (second connection) and keep playing.
+          setTimeout(() => {
+            clearInterval(timer);
+            req.socket.destroy();
+          }, 2500);
+        }
+        req.on("close", () => clearInterval(timer));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise((resolve) => streamServer.listen(0, "127.0.0.1", resolve));
+    const base = `http://127.0.0.1:${streamServer.address().port}`;
+
+    r = await cmd(`PLAY ${base}/redir`);
+    check(
+      "stream: PLAY redirect URL ok, format mp3, live duration 0",
+      r.ok && r.playing && r.track?.format === "mp3" && r.durationSec === 0,
+      JSON.stringify(r).slice(0, 160),
+    );
+    await sleep(2000);
+    s = await cmd("STATUS");
+    check(
+      "stream: position advances in real time",
+      s.playing && s.positionSec > 0.8 && s.positionSec < 3.5,
+      `pos ${s.positionSec}`,
+    );
+    const streamPaused = await cmd("PAUSE");
+    check("stream: pause reports paused", streamPaused.ok && streamPaused.paused);
+    await sleep(1000);
+    s = await cmd("STATUS");
+    check(
+      "stream: pause freezes position",
+      Math.abs(s.positionSec - streamPaused.positionSec) < 0.05,
+      `was ${streamPaused.positionSec}, now ${s.positionSec}`,
+    );
+    const streamResumed = await cmd("RESUME");
+    check(
+      "stream: resume reports playing",
+      streamResumed.ok && streamResumed.playing && !streamResumed.paused,
+    );
+    await sleep(1200);
+    s = await cmd("STATUS");
+    check(
+      "stream: resume advances again (live edge)",
+      s.playing && s.positionSec > streamPaused.positionSec + 0.4,
+      `was ${streamPaused.positionSec}, now ${s.positionSec}`,
+    );
+    const streamSeek = await cmd("SEEK 5");
+    check(
+      "stream: seek refused out-of-range",
+      !streamSeek.ok && streamSeek.code === "out-of-range",
+    );
+    const stopStart = Date.now();
+    const streamStop = await cmd("STOP");
+    check(
+      "stream: stop ok and prompt",
+      streamStop.ok && !streamStop.playing && Date.now() - stopStart < 4000,
+      `took ${Date.now() - stopStart}ms`,
+    );
+
+    const notFound = await cmd(`PLAY ${base}/notfound`);
+    check(
+      "stream: HTTP 404 is a clean stream-error",
+      !notFound.ok && notFound.code === "stream-error",
+      JSON.stringify(notFound).slice(0, 160),
+    );
+    s = await cmd("STATUS");
+    check("stream: daemon alive after 404", s.ok && !s.playing);
+
+    r = await cmd(`PLAY ${base}/finite`);
+    check("stream: finite body plays", r.ok && r.playing);
+    await sleep(3500);
+    s = await cmd("STATUS");
+    check(
+      "stream: finite body ends cleanly, no reconnect loop",
+      !s.playing && s.positionSec > 1.4,
+      `pos ${s.positionSec}`,
+    );
+    await cmd("STOP");
+
+    r = await cmd(`PLAY ${base}/drop`);
+    check("stream: drop-test plays", r.ok && r.playing);
+    // First connection dies at ~2.5s; backoff 1s; second connection
+    // must be serving and position must keep advancing past it.
+    await sleep(6000);
+    s = await cmd("STATUS");
+    const dropPos = s.positionSec;
+    await sleep(1500);
+    const sDrop2 = await cmd("STATUS");
+    check(
+      "stream: dropped connection reconnects and keeps playing",
+      dropConnections >= 2 && sDrop2.playing && sDrop2.positionSec > dropPos + 0.4,
+      `connections ${dropConnections}, pos ${dropPos} -> ${sDrop2.positionSec}`,
+    );
+    await cmd("STOP");
+    streamServer.close();
   }
 
   // --- live audio (calls): mic capture + remote playout --------------

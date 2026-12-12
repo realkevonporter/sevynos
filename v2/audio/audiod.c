@@ -10,7 +10,11 @@
  * one bare JSON line out, `{ok:true, ...}` or `{ok:false, error,
  * code}`. Commands:
  *   STATUS            current state (always answers, even idle)
- *   PLAY <path>       decode + play a file (stops whatever is playing)
+ *   PLAY <path|url>   decode + play a file, or an http(s):// MP3
+ *                     stream (live radio; stops whatever is playing).
+ *                     A stream has durationSec 0, cannot seek, and
+ *                     PAUSE drains-and-discards so RESUME lands on
+ *                     the live edge, not stale buffered audio
  *   PAUSE | RESUME    pause / resume the current track
  *   STOP              stop playback (always ok, even when idle)
  *   SEEK <seconds>    seek inside the current track
@@ -45,7 +49,8 @@
  * Error codes are stable strings the RN layer switches on:
  *   idle | not-found | unsupported-format | decode-error |
  *   out-of-range | bad-argument | no-audio-device |
- *   unsupported-sample-format
+ *   unsupported-sample-format | stream-error (stream connect /
+ *   TLS / HTTP / stall failures; the message says which)
  * A bad call is always a clean {ok:false} reply — never a crash, never
  * a dropped connection. That is the whole point: the old Music rebuild
  * died because a volume-up rejection escaped into Genesis; here the
@@ -223,7 +228,7 @@ static double state_position_sec_locked(void) {
   uint64_t frames;
   if (g_st.paused)
     frames = g_st.pause_frame;
-  else if (g_st.ended)
+  else if (g_st.ended && g_st.info.total_frames != 0)
     frames = g_st.info.total_frames;
   else
     frames = g_st.frames_played;
@@ -380,7 +385,41 @@ static void *playback_thread(void *arg) {
        * so pacing does not "catch up" on resume. */
       clock_gettime(CLOCK_MONOTONIC, &started_at);
       rebase_origin(&started_at, g_st.frames_written, info.sample_rate);
-      pthread_cond_wait(&g_st.cond, &g_st.mu);
+      if (!audio_decoder_is_stream_url(path_copy)) {
+        pthread_cond_wait(&g_st.cond, &g_st.mu);
+        continue;
+      }
+      /* Live stream: keep draining-and-discarding while paused so
+       * RESUME lands on the live edge instead of playing minutes of
+       * stale buffered radio (and the server never sees a wedged
+       * client). Position stays frozen: discarded frames are not
+       * counted. STOP aborts the decoder, which wakes the read. */
+      pthread_mutex_unlock(&g_st.mu);
+      int drained = audio_decoder_read(dec, buf, CHUNK_FRAMES);
+      pthread_mutex_lock(&g_st.mu);
+      if (drained < 0 && !g_st.stop_requested && generation == g_st.generation) {
+        const char *why = audio_decoder_last_error(dec);
+        snprintf(g_st.error, sizeof(g_st.error), "%s",
+                 why[0] != '\0' ? why : "stream connection lost");
+        log_line("stream error while paused: %s", g_st.error);
+        g_st.playing = false;
+        g_st.paused = false;
+        g_st.ended = true;
+        g_st.thread_running = false;
+        pthread_mutex_unlock(&g_st.mu);
+        free(buf);
+        return NULL;
+      }
+      if (drained == 0 && !g_st.stop_requested && generation == g_st.generation) {
+        /* Finite stream body ended while paused. */
+        g_st.playing = false;
+        g_st.paused = false;
+        g_st.ended = true;
+        g_st.thread_running = false;
+        pthread_mutex_unlock(&g_st.mu);
+        free(buf);
+        return NULL;
+      }
     }
     if (g_st.stop_requested || generation != g_st.generation) {
       pthread_mutex_unlock(&g_st.mu);
@@ -392,8 +431,12 @@ static void *playback_thread(void *arg) {
     int got = audio_decoder_read(dec, buf, CHUNK_FRAMES);
     if (got < 0) {
       pthread_mutex_lock(&g_st.mu);
-      snprintf(g_st.error, sizeof(g_st.error), "decode error in %.200s", path_copy);
-      log_line("decode error in %s", path_copy);
+      const char *why = audio_decoder_last_error(dec);
+      if (why[0] != '\0')
+        snprintf(g_st.error, sizeof(g_st.error), "%s", why);
+      else
+        snprintf(g_st.error, sizeof(g_st.error), "decode error in %.200s", path_copy);
+      log_line("decode error in %s: %s", path_copy, g_st.error);
       g_st.playing = false;
       g_st.ended = true;
       g_st.thread_running = false;
@@ -405,7 +448,10 @@ static void *playback_thread(void *arg) {
        * exactly duration. */
       snd_pcm_drain(pcm);
       pthread_mutex_lock(&g_st.mu);
-      g_st.frames_played = info.total_frames;
+      if (info.total_frames != 0)
+        g_st.frames_played = info.total_frames;
+      else
+        g_st.frames_played = g_st.frames_written;
       g_st.ended = true;
       g_st.playing = false;
       g_st.thread_running = false;
@@ -487,6 +533,11 @@ static void *playback_thread(void *arg) {
 static void stop_playback_locked(void) {
   if (g_st.thread_running) {
     g_st.stop_requested = true;
+    /* Wake a playback thread blocked in a stream network read so
+     * the join below never waits on a stalled server (no-op for
+     * files). The decoder is closed right after the join. */
+    if (g_st.dec != NULL)
+      audio_decoder_abort(g_st.dec);
     pthread_cond_broadcast(&g_st.cond);
     pthread_t th = g_st.thread;
     /* Drop the mutex while joining: the thread needs it to exit. */
@@ -1315,21 +1366,33 @@ static void cmd_status(char *out, size_t cap) {
 
 static void cmd_play(const char *path, char *out, size_t cap) {
   if (path == NULL || path[0] == '\0') {
-    fail_json(out, cap, "bad-argument", "PLAY requires a file path");
+    fail_json(out, cap, "bad-argument", "PLAY requires a file path or stream URL");
     return;
   }
-  if (path[0] != '/') {
-    fail_json(out, cap, "bad-argument", "PLAY requires an absolute path");
+  int is_stream = audio_decoder_is_stream_url(path);
+  if (!is_stream && path[0] != '/') {
+    fail_json(out, cap, "bad-argument",
+              "PLAY requires an absolute path or an http(s):// stream URL");
     return;
+  }
+  if (is_stream) {
+    for (const char *c = path; *c != '\0'; c++) {
+      if ((unsigned char)*c <= 0x20 || (unsigned char)*c == 0x7f) {
+        fail_json(out, cap, "bad-argument", "stream URL contains whitespace");
+        return;
+      }
+    }
   }
   char err[256];
   audio_decoder_t *dec = audio_decoder_open(path, err, sizeof(err));
   if (dec == NULL) {
     const char *code = "decode-error";
-    if (strstr(err, "not found") != NULL)
-      code = "not-found";
-    else if (strstr(err, "unsupported") != NULL)
+    if (strstr(err, "unsupported") != NULL)
       code = "unsupported-format";
+    else if (is_stream)
+      code = "stream-error";
+    else if (strstr(err, "not found") != NULL)
+      code = "not-found";
     fail_json(out, cap, code, err);
     return;
   }
@@ -1438,6 +1501,11 @@ static void cmd_seek(const char *arg, char *out, size_t cap) {
   if (g_st.path == NULL || !g_st.playing) {
     pthread_mutex_unlock(&g_st.mu);
     fail_json(out, cap, "idle", "nothing is playing");
+    return;
+  }
+  if (audio_decoder_is_stream_url(g_st.path)) {
+    pthread_mutex_unlock(&g_st.mu);
+    fail_json(out, cap, "out-of-range", "a live stream cannot seek");
     return;
   }
   if (seconds < 0.0 || seconds > g_st.info.duration_sec) {

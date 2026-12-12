@@ -943,10 +943,12 @@ const Sevyn = {
     a.playing = true;
     a.paused = false;
     a.positionSec = 0;
-    a.durationSec = path.endsWith(".mp3") ? 200 : 21.5;
+    // A live stream URL: MP3, no duration (audiod reports 0).
+    const isStream = /^https?:\/\//i.test(path);
+    a.durationSec = isStream ? 0 : path.endsWith(".mp3") ? 200 : 21.5;
     a.track = {
       path,
-      format: path.endsWith(".mp3") ? "mp3" : "wav",
+      format: isStream || path.endsWith(".mp3") ? "mp3" : "wav",
       durationSec: a.durationSec,
     };
     return Promise.resolve(Sevyn._audioStatusLine());

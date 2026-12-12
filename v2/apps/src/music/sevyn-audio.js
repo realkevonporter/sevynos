@@ -175,11 +175,25 @@ function play(source) {
   }
   if (path.length === 0)
     return Promise.reject(
-      new AudiodError("bad-argument", "Audio playback requires a file path."),
+      new AudiodError(
+        "bad-argument",
+        "Audio playback requires a file path or stream URL.",
+      ),
     );
-  if (path[0] !== "/")
+  // A file must be an absolute path; a live MP3 stream is an
+  // http(s):// URL (audiod fetches + decodes it — internet radio).
+  // Anything else is rejected here, before any host call.
+  const isStreamUrl = /^https?:\/\//i.test(path);
+  if (isStreamUrl && /\s/.test(path))
     return Promise.reject(
-      new AudiodError("bad-argument", "Audio playback requires an absolute path."),
+      new AudiodError("bad-argument", "Stream URL contains whitespace."),
+    );
+  if (!isStreamUrl && path[0] !== "/")
+    return Promise.reject(
+      new AudiodError(
+        "bad-argument",
+        "Audio playback requires an absolute path or an http(s):// stream URL.",
+      ),
     );
   return callHost("audioPlay", path).then((json) => {
     const status = statusFromDaemon(parseReply(json));

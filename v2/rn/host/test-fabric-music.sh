@@ -104,7 +104,7 @@ PY
 # --- audiod on the null device ---
 gcc -O2 -Wall -Wextra -o "$WORK/sevyn-audiod" \
   "$ROOT/audio/audiod.c" "$ROOT/audio/audio-decode.c" \
-  "$ROOT/audio/third_party/stb_vorbis.c" -lasound -lm -lpthread
+  "$ROOT/audio/third_party/stb_vorbis.c" -lasound -lssl -lcrypto -lm -lpthread
 SOCK="$WORK/sevyn-audio.sock"
 "$WORK/sevyn-audiod" --socket "$SOCK" --device null >"$WORK/audiod.log" 2>&1 &
 AUDIOD_PID=$!
