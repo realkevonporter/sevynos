@@ -1307,7 +1307,7 @@ async function stagedAnchorEqualsCommitted() {
   try {
     await execAsync("sh", [
       "-c",
-      `gzip -dc "${join(OUT, "initramfs.cpio.gz")}" | (cd "${tmp}" && cpio -id --quiet)`,
+      `zstd -dc "${join(OUT, "initramfs.cpio.gz")}" | (cd "${tmp}" && cpio -id --quiet)`,
     ]);
     const staged = readFileSync(
       join(tmp, "usr", "share", "sevyn", "trusted-update-keys.json"),
@@ -1332,7 +1332,7 @@ async function buildTestFeed() {
   mkdirSync(markerDir, { recursive: true });
   await execAsync("sh", [
     "-c",
-    `gzip -dc ${join(OUT, "initramfs.cpio.gz")} | (cd ${markerDir} && cpio -id --quiet)`,
+    `zstd -dc ${join(OUT, "initramfs.cpio.gz")} | (cd ${markerDir} && cpio -id --quiet)`,
   ]);
   writeFileSync(join(markerDir, "m9-esp-marker"), "M9-ESP-TEST-2\n");
   // ESP-sync geometry padding (M12 Genesis): the old sync preserved

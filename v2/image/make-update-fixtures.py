@@ -65,18 +65,20 @@ def sha256_file(p):
 def unpack(initramfs, dest):
     dest.mkdir(parents=True, exist_ok=True)
     with open(initramfs, "rb") as f:
-        gz = subprocess.Popen(["gzip", "-dc"], stdin=f,
+        # zstd -dc also reads gzip, so both current (zstd) and
+        # older (gzip) initramfs images unpack here.
+        gz = subprocess.Popen(["zstd", "-dc"], stdin=f,
                               stdout=subprocess.PIPE)
         run(["cpio", "-id", "--quiet"], cwd=dest,
             stdin=gz.stdout)
         gz.wait()
         if gz.returncode != 0:
-            print("gzip -dc failed", file=sys.stderr)
+            print("zstd -dc failed", file=sys.stderr)
             raise SystemExit(1)
 
 
 def repack(src_dir, out_path):
-    """Repack a directory as a gzip'd newc cpio archive.
+    """Repack a directory as a zstd newc cpio archive.
 
     The file list goes through a temp file, not a pipe: cpio reads names
     from a regular file, so stdin reaches EOF cleanly and there is no
@@ -95,9 +97,10 @@ def repack(src_dir, out_path):
                 ["cpio", "-o", "-H", "newc", "--quiet"],
                 cwd=src_dir, stdin=names_f, stdout=subprocess.PIPE,
                 stderr=err_f)
-            gz = subprocess.Popen(["gzip", "-9"], stdin=cpio.stdout,
+            gz = subprocess.Popen(["zstd", "-19", "-q", "-c"],
+                                  stdin=cpio.stdout,
                                   stdout=out)
-            # Parent must not read cpio's stdout (gzip owns it) — wait()
+            # Parent must not read cpio's stdout (zstd owns it) — wait()
             # only; stderr went to a file so it can never block cpio.
             cpio.stdout.close()
             cpio.wait()

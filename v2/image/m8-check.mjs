@@ -675,7 +675,7 @@ async function stagedAnchorEqualsCommitted() {
   try {
     await execAsync("sh", [
       "-c",
-      `gzip -dc "${join(OUT, "initramfs.cpio.gz")}" | (cd "${tmp}" && cpio -id --quiet)`,
+      `zstd -dc "${join(OUT, "initramfs.cpio.gz")}" | (cd "${tmp}" && cpio -id --quiet)`,
     ]);
     const staged = readFileSync(
       join(tmp, "usr", "share", "sevyn", "trusted-update-keys.json"),
