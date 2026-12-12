@@ -47,7 +47,10 @@
 // Time through `sevyn time`; Power through `sevyn poweroff` /
 // `sevyn reboot`; Displays through Sevyn.getDisplayStatus /
 // setDisplayMode / setDisplayOutput with prefs in `sevyn
-// settings`; the update channel through `sevyn update channel`;
+// settings`; Software Update through `sevyn update
+// status/check/apply/cancel/restart/channel` (the update UI,
+// 2026-12-11 — same pane as the reconciler app, logic in
+// ./update-ui.ts, a synced copy of ../update-ui.ts);
 // AI choice/keys/god mode through `sevyn ai ...`; the tailnet
 // relay through `sevyn tailscale ...`; the relay agent through
 // `sevyn ai relay ...`.
@@ -67,6 +70,19 @@ import { symbolDarkPath, symbolPath } from "./icons";
 import { SecretField } from "./SecretField";
 import { readThemeMode, resolveAccent, tokens } from "./theme";
 import { SevynAudio } from "./sevyn-audio";
+import {
+  parseUpdateStatus,
+  deriveUpdateView,
+  updateNeedsPoll,
+  formatMB,
+  formatSpeed,
+  formatEta,
+  formatEpoch,
+  formatPublished,
+  channelLabel,
+  plainFailure,
+  type UpdateStatus,
+} from "./update-ui";
 
 function readWallpaperStyle(): string {
   const { out } = runCli("sevyn settings get wallpaperStyle");
@@ -225,6 +241,36 @@ function writeDisplayOutputsPref(map: Record<string, string>): boolean {
 function readChannel(): string {
   const { out } = runCli("sevyn update status");
   return parseField(out, "channel") ?? "unknown";
+}
+
+// Software Update pane (2026-12-11): the full update state from the
+// same `sevyn update status` line readChannel reads one field of.
+// Parsing + state derivation live in update-ui.ts (pure, unit-tested;
+// synced copy of ../update-ui.ts); this file owns the CLI verbs
+// (check / apply / cancel / restart — the daemon contract from PR
+// #519) and the render. Nothing here downloads on its own: opening
+// the pane checks the signed feed (manifest only), and the ~665 MB
+// download starts only from the Download and Install button.
+function readUpdateStatus(): UpdateStatus {
+  const { out } = runCli("sevyn update status");
+  return parseUpdateStatus(out);
+}
+
+// "Updated to <version>" shows once after a restart into a new
+// version: the last version this pane saw, in a marker file under
+// /data/.sevyn/ (the notifications-store precedent — never on the
+// Desktop, where a file would render as an icon). First ever read
+// records silently; a changed version shows the card once and
+// re-records. Best-effort: a failed read/write just skips the card.
+// q() is defined below (function declaration, hoisted).
+const UPDATE_SEEN_FILE = "/data/.sevyn/update-seen-version";
+function readUpdateSeen(): string {
+  const { code, out } = runCli("sevyn files cat " + UPDATE_SEEN_FILE);
+  return code === 0 ? out.trim() : "";
+}
+function writeUpdateSeen(version: string): void {
+  runCli("sevyn files mkdir /data/.sevyn");
+  runCli("sevyn files write " + UPDATE_SEEN_FILE + " " + q(version));
 }
 
 // Passcode (P4): the lock screen's gate. `sevyn lock status`
@@ -693,8 +739,13 @@ const NAV_GROUPS: { title: string; items: NavItem[] }[] = [
         symbol: "clock",
       },
       {
+        // Pane id stays "channel" (the settings.section deep-link
+        // and the launcher target key on it); the label is
+        // Software Update since the pane grew
+        // check/download/install/restart (2026-12-11). The
+        // channel picker lives inside it.
         id: "channel",
-        label: "Update Channel",
+        label: "Software Update",
         tile: ["#5b8cff", "#2f5fe0"],
         glyph: "\u21bb",
       },
@@ -813,9 +864,14 @@ const PALETTES: Record<"light" | "dark", Palette> = {
 // mockup exactly.
 const MOCKUP_ACCENT = "#8b5cf6";
 
-/** The `settings.section` deep-link key, read through the host
- * status store (the Messages useOpenRoomId pattern). */
-function useSettingsSection(): string | null {
+/** The `settings.section` deep-link key plus the daemon's
+ * `update.available` / `update.phase` keys (#519), read through
+ * the host status store (the Messages useOpenRoomId pattern). */
+function useSettingsSection(): {
+  section: string | null;
+  updateAvailable: string | null;
+  updatePhase: string | null;
+} {
   const [snapshot, setSnapshot] = React.useState<{ [key: string]: string }>(() => {
     try {
       return typeof Sevyn.getStatus === "function" ? Sevyn.getStatus() : {};
@@ -835,13 +891,35 @@ function useSettingsSection(): string | null {
     return undefined;
   }, []);
   const v = snapshot["settings.section"];
-  return typeof v === "string" && v ? v : null;
+  const avail = snapshot["update.available"];
+  const phase = snapshot["update.phase"];
+  return {
+    section: typeof v === "string" && v ? v : null,
+    updateAvailable: typeof avail === "string" ? avail : null,
+    updatePhase: typeof phase === "string" ? phase : null,
+  };
 }
 
 export function Settings(): React.ReactElement {
   // Lazy initializers: the reads run once, synchronously, on mount
   // (this renderer is sync; there is no effect flush to wait for).
   const [channel, setChannel] = React.useState<string>(() => readChannel());
+  // Software Update pane state. `update` is the daemon's status
+  // line, re-read on pane open, on the update.* status keys, and
+  // on a 1 s poll while a check/apply is in flight. The rest is
+  // pane-local: a Settings-triggered check, its failure (offline
+  // card), the Later dismissals, the stall Keep Waiting ack, and
+  // the one-time "Updated to" card.
+  const [update, setUpdate] = React.useState<UpdateStatus>(() => readUpdateStatus());
+  const [updateChecking, setUpdateChecking] = React.useState<boolean>(false);
+  const [updateCheckFailed, setUpdateCheckFailed] = React.useState<boolean>(false);
+  const [updateCheckDetail, setUpdateCheckDetail] = React.useState<string>("");
+  const [updateLaterVersion, setUpdateLaterVersion] = React.useState<string>("");
+  const [updateRestartLater, setUpdateRestartLater] = React.useState<boolean>(false);
+  const [updateStallAckedAt, setUpdateStallAckedAt] = React.useState<number>(0);
+  const [updateApplyStarted, setUpdateApplyStarted] = React.useState<boolean>(false);
+  const [updatedTo, setUpdatedTo] = React.useState<string>("");
+  const updateRetryRef = React.useRef<boolean>(false);
   const [ai, setAi] = React.useState<{
     selected: string;
     backends: string[];
@@ -963,7 +1041,11 @@ export function Settings(): React.ReactElement {
   // ever arrives. An unknown id is ignored and the key is left,
   // like Messages leaves an unloaded room. A known id selects
   // its pane and clears the key so it fires once.
-  const sectionId = useSettingsSection();
+  const {
+    section: sectionId,
+    updateAvailable: updateAvailableKey,
+    updatePhase: updatePhaseKey,
+  } = useSettingsSection();
   React.useEffect(() => {
     if (!sectionId) return;
     const valid = NAV_GROUPS.some((g) => g.items.some((it) => it.id === sectionId));
@@ -977,6 +1059,30 @@ export function Settings(): React.ReactElement {
     // selectPane is stable for this component (defined below).
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sectionId]);
+  // Software Update: the daemon publishes update.available /
+  // update.phase (#519) — a change while the pane is open re-reads
+  // the full status line, so a background check finding a version
+  // (or an apply started in Terminal) shows up without reopening
+  // Settings. While a check/apply is in flight, poll the status
+  // line once a second (self-rescheduling timeout).
+  React.useEffect(() => {
+    if (pane === "channel") refreshUpdate();
+    // refreshUpdate is stable for this component (defined below).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [updateAvailableKey, updatePhaseKey]);
+  React.useEffect(() => {
+    if (pane !== "channel") return undefined;
+    const local = {
+      checking: updateChecking,
+      checkFailed: updateCheckFailed,
+      stallAckedAt: updateStallAckedAt,
+    };
+    if (!updateApplyStarted && !updateNeedsPoll(update, local)) return undefined;
+    const timer = setTimeout(() => refreshUpdate(), 1000);
+    return () => clearTimeout(timer);
+    // refreshUpdate is stable for this component (defined below).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pane, update, updateChecking, updateCheckFailed, updateApplyStarted]);
   const [navSearch, setNavSearch] = React.useState<string>("");
   const [about, setAbout] = React.useState<AboutInfo | null>(null);
   // Sound: the hardware Master level, read back from audiod on
@@ -1026,6 +1132,108 @@ export function Settings(): React.ReactElement {
       current === next ? "Channel set to " + next + "." : "Channel is " + current + ".",
     );
     Sevyn.log("SETTINGS channel=" + current);
+    // A channel switch changes what "available" means: re-read,
+    // and check the new channel's feed right away.
+    refreshUpdate();
+    void checkForUpdates();
+  }
+
+  // --- Software Update actions -------------------------------------
+  // Every verb is the CLI's (one backend with Terminal): check /
+  // apply / cancel / restart. Apply runs async and outlives this
+  // pane — the CLI subscribes to the daemon and resolves at
+  // restart-pending/failed, while the 1 s status poll above
+  // drives the progress bar. Closing Settings never cancels an
+  // update.
+
+  function refreshUpdate(): UpdateStatus {
+    const next = readUpdateStatus();
+    setUpdate(next);
+    setChannel(next.channel);
+    if (next.phase !== "idle" || next.restartPending || next.failure !== "") {
+      setUpdateApplyStarted(false);
+    }
+    if (updateRetryRef.current && next.phase === "idle" && !next.applying) {
+      // Cancel & Retry: the cancel landed, start the download again.
+      updateRetryRef.current = false;
+      void downloadAndInstall();
+    }
+    return next;
+  }
+
+  async function checkForUpdates(): Promise<void> {
+    if (updateChecking) return;
+    setUpdateChecking(true);
+    setUpdateCheckFailed(false);
+    setUpdateCheckDetail("");
+    const { code, out } = await runCliAsync("sevyn update check");
+    setUpdateChecking(false);
+    const reply = out.trim();
+    if (code === 0 && (reply.startsWith("none") || reply.startsWith("available"))) {
+      refreshUpdate();
+      Sevyn.log("SETTINGS update-check=" + reply.split(/\s+/)[0]);
+      return;
+    }
+    // Offline / check failed: plain card + the daemon's detail line.
+    setUpdateCheckFailed(true);
+    setUpdateCheckDetail(reply.replace(/^error:\s*/, "").split("\n")[0] ?? "");
+    refreshUpdate();
+    Sevyn.log("SETTINGS update-check=failed");
+  }
+
+  async function downloadAndInstall(): Promise<void> {
+    // The one place a download starts: the user's tap. Never
+    // auto-download (the tray notification only opens this pane).
+    setUpdateLaterVersion("");
+    setUpdateCheckFailed(false);
+    setUpdateStallAckedAt(0);
+    setUpdateApplyStarted(true);
+    Sevyn.log("SETTINGS update-apply");
+    const { code } = await runCliAsync("sevyn update apply");
+    setUpdateApplyStarted(false);
+    refreshUpdate();
+    Sevyn.log("SETTINGS update-apply-done=" + code);
+  }
+
+  async function cancelUpdate(retry: boolean): Promise<void> {
+    updateRetryRef.current = retry;
+    Sevyn.log("SETTINGS update-cancel" + (retry ? "-retry" : ""));
+    await runCliAsync("sevyn update cancel");
+    refreshUpdate();
+  }
+
+  async function restartForUpdate(): Promise<void> {
+    Sevyn.log("SETTINGS update-restart");
+    const { code, out } = await runCliAsync("sevyn update restart");
+    if (code !== 0) {
+      setMessage(out.trim().split("\n")[0] || "Could not restart for the update.");
+      refreshUpdate();
+    }
+  }
+
+  // Pane-open entry: fresh status, the one-time "Updated to"
+  // card, and a feed check (manifest only) unless one just ran or
+  // an apply/restart is already in flight.
+  function openUpdatePane(): void {
+    const next = refreshUpdate();
+    if (next.version !== "" && !next.restartPending) {
+      const seen = readUpdateSeen();
+      if (seen === "") {
+        writeUpdateSeen(next.version);
+      } else if (seen !== next.version && next.active === next.good) {
+        setUpdatedTo(next.version);
+        writeUpdateSeen(next.version);
+      }
+    }
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (
+      next.phase === "idle" &&
+      !next.applying &&
+      !next.restartPending &&
+      nowSec - next.lastChecked >= 60
+    ) {
+      void checkForUpdates();
+    }
   }
 
   function selectAi(next: string): void {
@@ -1590,6 +1798,9 @@ export function Settings(): React.ReactElement {
     setNavOpen(false);
     if (next === "about" && about === null) {
       setAbout(readAboutInfo());
+    }
+    if (next === "channel") {
+      openUpdatePane();
     }
   }
 
@@ -3031,10 +3242,277 @@ export function Settings(): React.ReactElement {
     );
   }
 
+  // Software Update (2026-12-11): the channel picker stays first,
+  // then the one-time "Updated to" card, then the state card for
+  // whichever mockup state the daemon is in (update-ui.ts derives
+  // it). Same states/copy as the reconciler pane.
   function renderChannelPane(): React.ReactElement {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const local = {
+      checking: updateChecking,
+      checkFailed: updateCheckFailed,
+      stallAckedAt: updateStallAckedAt,
+    };
+    // Optimistic downloading between the tap and the daemon's
+    // first phase publish, so the pane answers the tap immediately.
+    const effective: UpdateStatus =
+      updateApplyStarted && update.phase === "idle" && !update.restartPending
+        ? { ...update, phase: "downloading", applying: true }
+        : update;
+    const view = deriveUpdateView(effective, local, nowSec);
+    const headline = (text: string): React.ReactElement => (
+      <Text
+        style={{
+          fontSize: 16,
+          lineHeight: 21,
+          fontWeight: "bold",
+          color: palette.text,
+        }}
+      >
+        {text}
+      </Text>
+    );
+    const line = (text: string, top: number = 6): React.ReactElement => (
+      <Text
+        style={{
+          fontSize: 13.5,
+          lineHeight: 19,
+          color: palette.text2,
+          marginTop: top,
+        }}
+      >
+        {text}
+      </Text>
+    );
+    const buttons = (row: React.ReactElement): React.ReactElement => (
+      <View style={{ flexDirection: "row", marginTop: 14 }}>{row}</View>
+    );
+    const progressBar = (): React.ReactElement => (
+      <View
+        style={{
+          height: 8,
+          borderRadius: 4,
+          backgroundColor: palette.seg,
+          marginTop: 12,
+        }}
+      >
+        <View
+          style={{
+            width: (String(Math.max(0, Math.min(100, effective.percent))) +
+              "%") as `${number}%`,
+            height: 8,
+            borderRadius: 4,
+            backgroundColor: accentFill,
+          }}
+        />
+      </View>
+    );
+    const progressLines = (): React.ReactElement => (
+      <>
+        {progressBar()}
+        {line(
+          effective.percent +
+            "% · " +
+            formatMB(effective.bytesDone) +
+            " of " +
+            formatMB(effective.bytesTotal),
+          8,
+        )}
+        {line(
+          formatSpeed(effective.speedBps) +
+            (formatEta(effective.bytesDone, effective.bytesTotal, effective.speedBps)
+              ? " · " +
+                formatEta(effective.bytesDone, effective.bytesTotal, effective.speedBps)
+              : ""),
+          2,
+        )}
+      </>
+    );
+    const lastCheckedLine = (): string =>
+      effective.lastChecked > 0
+        ? "Last checked " + formatEpoch(effective.lastChecked)
+        : "Not checked yet on this boot";
+
+    let stateCard: React.ReactElement;
+    switch (view) {
+      case "checking":
+        stateCard = card(
+          <>
+            {headline("Checking for updates…")}
+            {line("Asking the " + channelLabel(channel) + " channel what's new.")}
+          </>,
+        );
+        break;
+      case "available": {
+        const version = effective.available;
+        if (updateLaterVersion === version) {
+          stateCard = card(
+            <>
+              {headline("Update " + version + " is available")}
+              {line("Download it whenever you're ready — nothing downloads on its own.")}
+              {buttons(
+                primaryButton("Download and Install", () => void downloadAndInstall()),
+              )}
+            </>,
+          );
+          break;
+        }
+        const meta: string[] = [channelLabel(channel)];
+        const published = formatPublished(effective.publishedAt);
+        if (published !== "") meta.push("published " + published);
+        if (effective.downloadBytes > 0) {
+          meta.push(formatMB(effective.downloadBytes) + " download");
+        }
+        stateCard = card(
+          <>
+            {headline("Update available: " + version)}
+            {line(meta.join(" · "))}
+            {effective.notes !== "" ? line(effective.notes, 10) : null}
+            {buttons(
+              <>
+                {primaryButton("Download and Install", () => void downloadAndInstall())}
+                {secondaryButton("Later", () => setUpdateLaterVersion(version), true)}
+              </>,
+            )}
+          </>,
+        );
+        break;
+      }
+      case "downloading":
+        stateCard = card(
+          <>
+            {headline("Downloading system image…")}
+            {progressLines()}
+            {buttons(secondaryButton("Cancel", () => void cancelUpdate(false), true))}
+          </>,
+        );
+        break;
+      case "stalled": {
+        const stalledFor = nowSec - effective.lastMovement;
+        stateCard = card(
+          <>
+            {headline("Download stalled")}
+            {line(
+              "No data for " +
+                stalledFor +
+                " seconds — the connection may have dropped. SevynOS will keep retrying on its own.",
+            )}
+            {progressLines()}
+            {buttons(
+              <>
+                {primaryButton("Keep Waiting", () =>
+                  setUpdateStallAckedAt(effective.lastMovement),
+                )}
+                {secondaryButton("Cancel & Retry", () => void cancelUpdate(true), true)}
+              </>,
+            )}
+          </>,
+        );
+        break;
+      }
+      case "verifying":
+        stateCard = card(
+          <>
+            {headline("Verifying download…")}
+            {line("Checking the signature and fingerprint before anything is installed.")}
+            {progressBar()}
+          </>,
+        );
+        break;
+      case "installing":
+        stateCard = card(
+          <>
+            {headline(
+              effective.phase === "esp-sync" ? "Preparing restart…" : "Installing…",
+            )}
+            {line(
+              "Writing the new system to the standby slot. Your current system stays untouched until restart.",
+            )}
+            {progressBar()}
+          </>,
+        );
+        break;
+      case "restart-needed": {
+        const version =
+          effective.available !== "unknown" && effective.available !== "none"
+            ? effective.available
+            : "";
+        stateCard = card(
+          <>
+            {headline("Update ready")}
+            {line(
+              (version !== "" ? version + " is installed. " : "") +
+                "Restart to finish — SevynOS will keep reminding you with a badge until you do.",
+            )}
+            {buttons(
+              <>
+                {primaryButton("Restart Now", () => void restartForUpdate())}
+                {updateRestartLater
+                  ? null
+                  : secondaryButton("Later", () => setUpdateRestartLater(true), true)}
+              </>,
+            )}
+          </>,
+        );
+        break;
+      }
+      case "failed":
+        stateCard = card(
+          <>
+            {headline("Update couldn't finish")}
+            {line(plainFailure(effective.failure))}
+            {effective.failure !== "" ? line("Detail: " + effective.failure, 10) : null}
+            {buttons(primaryButton("Try Again", () => void downloadAndInstall()))}
+          </>,
+        );
+        break;
+      case "offline":
+        stateCard = card(
+          <>
+            {headline("Couldn't check for updates")}
+            {line(
+              "No connection right now. " +
+                (effective.lastChecked > 0
+                  ? "Last successful check: " + formatEpoch(effective.lastChecked) + "."
+                  : "No successful check yet."),
+            )}
+            {updateCheckDetail !== "" ? line("Detail: " + updateCheckDetail, 10) : null}
+            {buttons(primaryButton("Check Again", () => void checkForUpdates()))}
+          </>,
+        );
+        break;
+      case "fallback":
+        stateCard = card(
+          <>
+            {headline("The update didn't start")}
+            {line(
+              "SevynOS went back to " +
+                (effective.version !== "" ? effective.version : "the previous version") +
+                ", which is running now. You can check for updates again whenever you're ready.",
+            )}
+            {buttons(primaryButton("Check for Updates", () => void checkForUpdates()))}
+          </>,
+        );
+        break;
+      default:
+        stateCard = card(
+          <>
+            {headline("SevynOS is up to date")}
+            {line(
+              (effective.version !== "" ? "Version " + effective.version + " · " : "") +
+                channelLabel(channel) +
+                " channel",
+            )}
+            {line(lastCheckedLine(), 2)}
+            {buttons(primaryButton("Check for Updates", () => void checkForUpdates()))}
+          </>,
+        );
+        break;
+    }
+
     return (
       <View>
-        {paneTitle("Update Channel", "Choose which release track SevynOS follows.")}
+        {paneTitle("Software Update", "Check, download and install SevynOS updates.")}
         {card(
           <View style={{ flexDirection: "row", alignItems: "center" }}>
             <View style={{ flex: 1, marginRight: 16 }}>
@@ -3070,6 +3548,15 @@ export function Settings(): React.ReactElement {
             )}
           </View>,
         )}
+        {updatedTo !== ""
+          ? card(
+              <>
+                {headline("Updated to " + updatedTo)}
+                {line("You're on the latest " + channelLabel(channel) + ".")}
+              </>,
+            )
+          : null}
+        {stateCard}
       </View>
     );
   }

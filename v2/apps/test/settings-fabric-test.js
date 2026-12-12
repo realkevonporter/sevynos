@@ -123,4 +123,21 @@ for (const cmd of sevynCommands(settings)) {
   assert(legacy.includes('"' + cmd), "CLI verb at parity: " + cmd);
 }
 
+// Software Update pane (2026-12-11): nav label renamed (pane id
+// stays "channel"), the update verbs + status keys wired, and the
+// state-card copy present. CLI parity above already pins every
+// verb string against the reconciler pane.
+assert(settings.includes('label: "Software Update"'), "nav label Software Update");
+assert(settings.includes('"update.available"'), "update.available key read");
+assert(settings.includes('"update.phase"'), "update.phase key read");
+for (const copy of [
+  "SevynOS is up to date",
+  "Check for Updates",
+  "Download and Install",
+  "Restart Now",
+  "Download stalled",
+]) {
+  assert(settings.includes(copy), "software update copy: " + copy);
+}
+
 console.log("settings fabric: manifest, nav, deep-link, secrets, CLI parity ok");

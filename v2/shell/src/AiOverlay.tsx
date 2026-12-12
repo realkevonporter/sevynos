@@ -58,6 +58,8 @@ import {
   readInboxPost,
   deleteInboxPost,
   verifyAppNotificationPermission,
+  updateAvailableNotification,
+  updateRestartNotification,
   readCommsStatus,
   readCommsRooms,
   type NotificationItem,
@@ -78,6 +80,8 @@ interface AiOverlayStatusSnapshot {
   "shell.focusedApp"?: string;
   "store.downloadComplete"?: string;
   "calls.activeCall"?: string;
+  "update.available"?: string;
+  "update.phase"?: string;
 }
 
 interface CommsEvent {
@@ -140,6 +144,8 @@ export function AiOverlay(): React.ReactElement | null {
   const ownUserIdRef = React.useRef<string | null>(null);
   const lastPostRef = React.useRef<string>("");
   const lastDownloadRef = React.useRef<string>("");
+  const lastUpdateRef = React.useRef<string>("");
+  const lastUpdatePhaseRef = React.useRef<string>("");
   const bannerRemainingRef = React.useRef(BANNER_DISMISS_MS);
 
   // --- publish helpers (stable: refs + setStatus only) -----------------
@@ -200,6 +206,13 @@ export function AiOverlay(): React.ReactElement | null {
         Sevyn.launchApp("messages");
         storeFile(markRoomRead(notifRef.current, item.action.roomId));
       } else {
+        // System update items deep-link into Settings → Software
+        // Update (pane id "channel") via the gap-unit-20 key, set
+        // before launch so a fresh Settings opens on the pane and a
+        // running one switches to it.
+        if (item.kind === "system") {
+          Sevyn.setStatus(NOTIFICATION_KEYS.settingsSection, "channel");
+        }
         // open-app: if the app is not installed yet (a download
         // banner before the install lands), fall back to the Store so
         // the user lands on the install dialog instead of nothing.
@@ -322,7 +335,7 @@ export function AiOverlay(): React.ReactElement | null {
     };
   }, []);
 
-  // --- status-driven intake: post key, download key, focus key -----------
+  // --- status-driven intake: post/download/update keys, focus key --------
   React.useEffect(() => {
     const postId = status[NOTIFICATION_KEYS.post] ?? "";
     if (postId !== "" && postId !== lastPostRef.current) {
@@ -395,6 +408,45 @@ export function AiOverlay(): React.ReactElement | null {
         { banner: true },
       );
     }
+    // System update (2026-12-11): the daemon's background check
+    // publishes update.available; post once per version (the store
+    // dedupes by id, so this also holds across reboots). Never
+    // while an apply is already running or waiting on restart —
+    // the user is already acting on it. The channel for the body
+    // copy comes from the status line (the keys carry only the
+    // version/phase). Focus is respected by intake.
+    const upd = status[NOTIFICATION_KEYS.updateAvailable] ?? "";
+    const updPhase = status[NOTIFICATION_KEYS.updatePhase] ?? "";
+    if (
+      upd !== "" &&
+      upd !== lastUpdateRef.current &&
+      updPhase !== "downloading" &&
+      updPhase !== "verifying" &&
+      updPhase !== "installing" &&
+      updPhase !== "esp-sync" &&
+      updPhase !== "restart-pending"
+    ) {
+      lastUpdateRef.current = upd;
+      let channel = "";
+      const raw = Sevyn.exec("sevyn update status");
+      const nl = raw.indexOf("\n");
+      if (nl >= 0) {
+        const m = raw.slice(nl + 1).match(/channel=([^\s]+)/);
+        if (m) channel = m[1];
+      }
+      intake(updateAvailableNotification(upd, channel, Date.now()), {
+        banner: true,
+      });
+      Sevyn.log("NOTIFY update-available=" + upd);
+    }
+    // Restart-needed: one notification on the transition into
+    // restart-pending (not a repeating nag); the badge persists
+    // until the user opens it or restarts.
+    if (updPhase === "restart-pending" && lastUpdatePhaseRef.current !== updPhase) {
+      intake(updateRestartNotification(upd, Date.now()), { banner: true });
+      Sevyn.log("NOTIFY update-restart-pending=" + upd);
+    }
+    if (updPhase !== "") lastUpdatePhaseRef.current = updPhase;
     const focusVal = status[NOTIFICATION_KEYS.focus];
     if (
       (focusVal === "on" || focusVal === "off") &&

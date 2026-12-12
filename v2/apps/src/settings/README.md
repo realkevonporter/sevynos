@@ -24,6 +24,17 @@ Muse/ChatGPT/Gemini provider keys, and the passcode
 current/new/confirm fields. No secret is rendered plain by
 default and none is logged.
 
+## Software Update
+
+The channel pane is the Software Update pane (2026-12-11, update
+UI PR2 rebased over the RN rebuild): check / download-and-install
+/ cancel / restart-now-or-later over `sevyn update …`, progress
+from the daemon status line (1 s poll while in flight, plus the
+`update.available` / `update.phase` status keys), channel picker
+inside it. Pane id stays `channel` for the deep-link. Logic is
+`./update-ui.ts`, a synced copy of `../update-ui.ts`; the tray
+notification is the shell overlay's, not this app's.
+
 ## Design
 
 Mockup-exact as the Fabric surface allows: 252px glass sidebar
@@ -62,6 +73,7 @@ dir carries the small shared modules it needs as local files:
 | `icons.ts`                  | `v2/apps/src/icons.ts`         | byte-identical                                                                                                               |
 | `sevyn-audio.js` / `.d.ts`  | `v2/rn/renderer/sevyn-audio.*` | byte-identical                                                                                                               |
 | `tokens.js` / `tokens.d.ts` | `v2/rn/renderer/tokens.*`      | byte-identical                                                                                                               |
+| `update-ui.ts`              | `v2/apps/src/update-ui.ts`     | byte-identical                                                                                                               |
 | `theme.ts`                  | `v2/apps/src/theme.ts`         | identical except the two tokens import lines (`./tokens` instead of `../../rn/renderer/tokens`) + the copy notice at the top |
 
 `v2/apps/test/messages-fabric-sync-test.js` pins the copies to

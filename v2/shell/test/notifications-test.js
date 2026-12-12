@@ -144,4 +144,38 @@ check("isValidAppId: path segments only", () => {
   assert.equal(N.isValidAppId(""), false);
 });
 
+check("update notifications: once per version, system kind, settings tap", () => {
+  const item = N.updateAvailableNotification("9f31ab2", "nightly", 5000);
+  assert.equal(item.id, "update-9f31ab2");
+  assert.equal(item.kind, "system");
+  assert.equal(item.appId, "settings");
+  assert.equal(item.title, "SevynOS update available");
+  assert.equal(item.body, "9f31ab2 (Nightly) is ready to download.");
+  assert.deepEqual(item.action, { type: "open-app", appId: "settings" });
+  // Re-publish / reboot: same id dedupes in the store.
+  let file = N.addNotification(N.emptyFile(), item);
+  const again = N.addNotification(
+    file,
+    N.updateAvailableNotification("9f31ab2", "nightly", 6000),
+  );
+  assert.equal(again, file);
+  assert.equal(N.unreadTotal(file), 1);
+  // A newer version is a new notification.
+  file = N.addNotification(
+    file,
+    N.updateAvailableNotification("a1b2c3d", "stable", 7000),
+  );
+  assert.equal(file.items.length, 2);
+  assert.equal(file.items[0].body, "a1b2c3d (Stable) is ready to download.");
+  // Restart-needed is its own single item, distinct from available.
+  const restart = N.updateRestartNotification("9f31ab2", 8000);
+  assert.equal(restart.id, "update-restart-9f31ab2");
+  assert.equal(restart.title, "Restart to finish updating");
+  // The system kind survives the file round-trip.
+  const parsed = N.parseNotificationFile(N.serializeNotificationFile(file));
+  assert.equal(parsed.items[0].kind, "system");
+  assert.equal(N.NOTIFICATION_KEYS.updateAvailable, "update.available");
+  assert.equal(N.NOTIFICATION_KEYS.updatePhase, "update.phase");
+});
+
 console.log(`\n${passed} notification store checks passed`);

@@ -70,6 +70,9 @@ const byteIdentical = [
   [settings, "sevyn-audio.d.ts", path.join(repo, "rn", "renderer", "sevyn-audio.d.ts")],
   [settings, "tokens.js", path.join(repo, "rn", "renderer", "tokens.js")],
   [settings, "tokens.d.ts", path.join(repo, "rn", "renderer", "tokens.d.ts")],
+  // Software Update pane logic (2026-12-11): canonical in
+  // v2/apps/src/update-ui.ts (the reconciler pane imports it).
+  [settings, "update-ui.ts", path.join(apps, "update-ui.ts")],
 ];
 
 for (const [dir, copyName, canonical] of byteIdentical) {

@@ -2189,10 +2189,10 @@ async function main() {
   };
   const opsTexts = (ops) => (ops?.texts || []).map((t) => t.t);
   // Two-pane redesign: the sections live in sidebar panes — the
-  // default pane is Wi-Fi, and Update Channel / Power need a tap on
+  // default pane is Wi-Fi, and Software Update / Power need a tap on
   // their nav row. Three headless runs at height 800 (the whole
   // ~744px sidebar fits, so no scrolling is needed to reach Power):
-  // run 1 is the default Wi-Fi pane; run 2 taps Update Channel and
+  // run 1 is the default Wi-Fi pane; run 2 taps Software Update and
   // asserts the channel line; run 3 taps Power and asserts the
   // power buttons. The no-✕ check stays on run 1.
   const settingsOps = await appRun(
@@ -2217,9 +2217,9 @@ async function main() {
       ),
     settingsOps ? `${settingsTexts.length} texts` : "no ops",
   );
-  // Update Channel pane: tap the nav row (coords from run 1's ops),
+  // Software Update pane: tap the nav row (coords from run 1's ops),
   // read the channel line off the final screen.
-  const channelCenter = settingsOps ? textCenter(settingsOps, "Update Channel") : null;
+  const channelCenter = settingsOps ? textCenter(settingsOps, "Software Update") : null;
   const channelTap = channelCenter
     ? pressableFor(settingsOps, channelCenter.x, channelCenter.y)
     : null;
