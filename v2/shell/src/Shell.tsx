@@ -787,17 +787,13 @@ export function Shell(): React.ReactElement {
     // the OSD is unit 30 and will subscribe to the same status
     // change.
     Sevyn.onVolumeKey((key) => {
-      const snap = parseVolume(
-        (getStatusSnapshot() as { volume?: string }).volume,
-      );
+      const snap = parseVolume((getStatusSnapshot() as { volume?: string }).volume);
       const prev = volumeKeyRef.current;
-      const current =
-        prev && Date.now() - prev.at < 1000 ? prev.value : snap;
+      const current = prev && Date.now() - prev.at < 1000 ? prev.value : snap;
       let mutedFrom = prev
         ? prev.mutedFrom
         : parseInt(readSetting("volumeMutedFrom") ?? "0", 10);
-      if (!Number.isFinite(mutedFrom) || mutedFrom < 1 || mutedFrom > 100)
-        mutedFrom = 0;
+      if (!Number.isFinite(mutedFrom) || mutedFrom < 1 || mutedFrom > 100) mutedFrom = 0;
       let next: number;
       if (key === "mute") {
         if (current > 0) {
@@ -812,16 +808,11 @@ export function Shell(): React.ReactElement {
         next = Math.min(100, base + 5);
         mutedFrom = 0;
       } else {
-        next =
-          current === 0 && mutedFrom > 0
-            ? 0
-            : Math.max(0, current - 5);
+        next = current === 0 && mutedFrom > 0 ? 0 : Math.max(0, current - 5);
         if (next > 0) mutedFrom = 0;
       }
       if (!prev || prev.mutedFrom !== mutedFrom) {
-        void Sevyn.execAsync(
-          "sevyn settings set volumeMutedFrom " + mutedFrom,
-        );
+        void Sevyn.execAsync("sevyn settings set volumeMutedFrom " + mutedFrom);
       }
       volumeKeyRef.current = { value: next, mutedFrom, at: Date.now() };
       commitSystemVolume(next, "volume-key");

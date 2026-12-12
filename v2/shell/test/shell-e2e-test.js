@@ -98,9 +98,7 @@ Sevyn._execHandler = (cmd) => {
   if (cmd === "sevyn settings get volumeMutedFrom")
     return "0\nvolumeMutedFrom=" + volumeMutedFromSetting + "\n";
   if (cmd.startsWith("sevyn settings set volumeMutedFrom ")) {
-    volumeMutedFromSetting = cmd.slice(
-      "sevyn settings set volumeMutedFrom ".length,
-    );
+    volumeMutedFromSetting = cmd.slice("sevyn settings set volumeMutedFrom ".length);
     return "0\nvolumeMutedFrom=" + volumeMutedFromSetting + "\n";
   }
   if (cmd.startsWith("sevyn volume set ")) {
@@ -4033,11 +4031,9 @@ check("status push re-renders the tray", () => {
       assert.ok(
         Sevyn._logs.some(
           (l) =>
-            l ===
-            "SCREENSHOT saved /data/photos/Screenshot 2026-12-12 at 6.09.06.png",
+            l === "SCREENSHOT saved /data/photos/Screenshot 2026-12-12 at 6.09.06.png",
         ),
-        "screenshot saved logged, logs=" +
-          JSON.stringify(Sevyn._logs.slice(-5)),
+        "screenshot saved logged, logs=" + JSON.stringify(Sevyn._logs.slice(-5)),
       );
     },
   );
@@ -4063,11 +4059,7 @@ check("status push re-renders the tray", () => {
       fireVolumeKey("mute");
       await flush();
       assert.strictEqual(Sevyn._status.volume, "0", "mute sets 0");
-      assert.strictEqual(
-        volumeMutedFromSetting,
-        "38",
-        "mute stores the previous level",
-      );
+      assert.strictEqual(volumeMutedFromSetting, "38", "mute stores the previous level");
       fireVolumeKey("down");
       await flush();
       assert.strictEqual(Sevyn._status.volume, "0", "lower while muted stays muted");

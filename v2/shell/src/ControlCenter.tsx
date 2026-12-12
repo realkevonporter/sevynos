@@ -133,12 +133,7 @@ export function commitSystemVolume(n: number, source: string): void {
   });
   void SevynAudio.setHardwareVolume(n).catch((e: { code?: string }) => {
     Sevyn.log(
-      source +
-        ": audioMixerVolume " +
-        n +
-        " failed (" +
-        (e?.code ?? "unknown") +
-        ")",
+      source + ": audioMixerVolume " + n + " failed (" + (e?.code ?? "unknown") + ")",
     );
   });
 }
