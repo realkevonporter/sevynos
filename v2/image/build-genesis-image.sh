@@ -2905,22 +2905,21 @@ if [ -r "/boot/config-$kernel_version" ] && ! grep -q '^CONFIG_RD_ZSTD=y' "/boot
 fi
 (cd "$STAGE" && find . | cpio -o -H newc 2>/dev/null | zstd -19 -q -c >"$OUT/initramfs.cpio.gz")
 
-# Initramfs size budget: the updater's ESP peak check refuses when
-# old boot set + new initramfs temp + 32 MiB margin exceeds the
-# 1152 MiB ESP. Steady state the old set is itself a full boot set
-# (vmlinuz ~14 MiB + initramfs), so peak ≈ 2x initramfs + 14 + 32;
-# keeping that under 1152 caps the initramfs at ~553 MiB, and
-# 535 MiB leaves real headroom (peak ≈ 1116 MiB). The old 560 MiB
-# budget assumed a smaller old set and shipped the un-installable
-# 559 MiB nightly above. Fail the build instead of shipping an
-# un-installable nightly.
-INITRAMFS_BYTES=$(stat -c %s "$OUT/initramfs.cpio.gz")
-INITRAMFS_BUDGET=$((535 * 1024 * 1024))
-echo "initramfs size: $INITRAMFS_BYTES bytes (budget $INITRAMFS_BUDGET)"
-if [ "$INITRAMFS_BYTES" -gt "$INITRAMFS_BUDGET" ]; then
-  echo "error: initramfs $INITRAMFS_BYTES bytes exceeds the $INITRAMFS_BUDGET-byte budget — the ESP sync would refuse it on-device" >&2
-  exit 1
-fi
+# ESP budget guard (permanent fix, 2026-12-12): the fixed
+# 535/560 MiB initramfs budgets capped one file with math that
+# omitted ESP-other (shim/GRUB), the kernel, the .prev-preserved
+# peak, and the transition peak against a larger installed boot
+# set — which is how the un-applyable 559 MiB nightly shipped.
+# check-esp-budget.py computes all three updater peaks
+# (steady-state, .prev-preserved, legacy-transition from the
+# 559 MiB gzip build) against the LEGACY 1152 MiB ESP — never the
+# 2048 MiB fresh-install ESP, or every legacy machine strands
+# again. Fail the build instead of shipping an un-applyable
+# nightly; public-build.yml re-runs the same guard pre-publish.
+python3 "$ROOT/image/check-esp-budget.py" \
+  --kernel "$OUT/vmlinuz" \
+  --initramfs "$OUT/initramfs.cpio.gz" \
+  || { echo "error: ESP budget guard failed — this build could not be applied on a legacy 1152 MiB ESP" >&2; exit 1; }
 
 # M7: the GPT USB-boot disk image (ESP + data partition) — built
 # rootless by make-disk-image.py from the kernel + initramfs just
@@ -2939,6 +2938,7 @@ fi
 python3 "$ROOT/image/make-disk-image.py" \
   --kernel "$OUT/vmlinuz" \
   --initramfs "$OUT/initramfs.cpio.gz" \
+  --esp-mb 2048 \
   --version "$os_version" \
   --make-data-disk "$ROOT/image/make-data-disk.py" \
   --sysroot "$SYSROOT" \
@@ -2948,9 +2948,11 @@ python3 "$ROOT/image/make-disk-image.py" \
 # Genesis image size budget: GitHub caps release assets at 2 GiB
 # (2,147,483,648 bytes). The published asset is sevynos.img.gz — the raw
 # image is never published (public-build.yml publishes only the .gz, and
-# the raw image sits at its partition-layout floor of 2 GiB by
-# construction: 1152 MiB ESP + 2x(kernel+initramfs)+33 MiB data + 2 MiB
-# GPT). Enforce the cap on the .gz, not the raw image: a raw-image check
+# the raw image sits at its partition-layout floor by construction:
+# 2048 MiB ESP (fresh-install size, 2026-12-12) + data partition
+# (auto-grown to hold both A/B slots) + 2 MiB GPT — ~2.9 GiB raw, so a
+# 4 GB USB stick is the minimum flash target). Enforce the cap on the
+# .gz, not the raw image: a raw-image check
 # fails on any content growth past ~430 MiB even though the .gz has
 # ~1.2 GiB of headroom (measured 857.5 MiB on the nightly from 06766f19).
 # The nightly's own "Guard release assets" step remains the second check.

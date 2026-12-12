@@ -16083,11 +16083,20 @@ static int cmd_tokrah(int argc, char **argv)
 /* button, or --yes on the CLI).                                      */
 /*                                                                    */
 /* Why its own ESP: a Windows 11 ESP is typically 100-260 MiB,       */
-/* while the SevynOS kernel + initramfs is ~380 MiB (and the M9 ESP  */
-/* sync peaks near 1100 MiB) — SevynOS cannot live on the Windows    */
-/* ESP. The installer creates a SevynOS ESP (1152 MiB, the USB      */
-/* image's size) in free space, and GRUB on it chainloads the        */
-/* Windows Boot Manager from the Windows ESP.                         */
+/* while the SevynOS kernel + initramfs is ~450 MiB (and the M9 ESP  */
+/* sync peaks near 1000 MiB) — SevynOS cannot live on the Windows    */
+/* ESP. The installer creates a SevynOS ESP in free space, and GRUB  */
+/* on it chainloads the Windows Boot Manager from the Windows ESP.   */
+/*                                                                    */
+/* ESP size (permanent update fix, 2026-12-12): fresh installs get   */
+/* a 2048 MiB ESP. The old 1152 MiB ESP stranded the GF65 when the   */
+/* gzip initramfs reached 559 MiB (updater peak 1164 > 1152, apply   */
+/* refused forever). 2048 leaves real headroom for boot-set growth;  */
+/* the formula guard (v2/image/check-esp-budget.py) still caps every */
+/* nightly against the LEGACY 1152 MiB ESP so existing installs can  */
+/* always apply it. Replace mode falls back to the legacy sizes     */
+/* when the existing run cannot hold 2048 + data-min, so no          */
+/* existing install loses replace-in-place.                          */
 /*                                                                    */
 /* All disk work goes through the staged tools (sgdisk, mkfs.vfat,   */
 /* mkfs.ext4, mtools, debugfs, blkid, efibootmgr) via run_capture.   */
@@ -16100,10 +16109,15 @@ static int cmd_tokrah(int argc, char **argv)
 #define INST_MS_BASIC_TYPE "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7"
 #define INST_APFS_TYPE "7C3457EF-0000-11AA-AA11-00306543ECAC"
 #define INST_HFS_TYPE "48465300-0000-11AA-AA11-00306543ECAC"
-#define INST_ESP_MB 1152
-#define INST_DATA_MIN_MB 864
+#define INST_ESP_MB 2048
+#define INST_DATA_MIN_MB 1536
 #define INST_DATA_MAX_MB 8192
 #define INST_MIN_FREE_MB (INST_ESP_MB + INST_DATA_MIN_MB)
+/* Legacy sizes: replace mode falls back to these when the existing
+ * SevynOS run is too small for the fresh-install sizes above. */
+#define INST_LEGACY_ESP_MB 1152
+#define INST_LEGACY_DATA_MIN_MB 864
+#define INST_LEGACY_MIN_MB (INST_LEGACY_ESP_MB + INST_LEGACY_DATA_MIN_MB)
 #define INST_ALIGN_SECTORS 2048
 #define INST_SECTOR 512
 #define INST_FILES_DIR "/usr/share/sevyn/install"
@@ -16175,7 +16189,9 @@ typedef struct {
     int portable; /* mode 3: no NVRAM entry, fallback bootloader */
     unsigned long long esp_start, esp_end;   /* sectors */
     unsigned long long data_start, data_end; /* sectors */
-    int esp_num, data_num;                   /* new partition numbers */
+    int esp_mb; /* chosen ESP size: INST_ESP_MB, or the legacy
+                 * INST_LEGACY_ESP_MB on a small replace run */
+    int esp_num, data_num; /* new partition numbers */
     int replaced[32];
     int nreplaced;
     /* Whole-disk / wipe-portable: every existing partition is
@@ -17170,6 +17186,7 @@ static int inst_compute_plan(inst_disk *d, const char *target,
                              inst_plan *plan, char *err, size_t errcap)
 {
     memset(plan, 0, sizeof(*plan));
+    plan->esp_mb = INST_ESP_MB;
     snprintf(plan->disk, sizeof(plan->disk), "%s", d->disk);
     plan->has_windows = d->has_windows;
     plan->has_linux = d->has_linux;
@@ -17422,7 +17439,19 @@ static int inst_compute_plan(inst_disk *d, const char *target,
         }
         unsigned long long run_mb =
             (run_end - run_start + 1) * INST_SECTOR / (1024 * 1024);
+        /* Fresh-install sizes when the run holds them; legacy
+         * sizes otherwise, so an existing install (1152 MiB ESP
+         * era, run ~2016-2176 MiB) never loses replace-in-place
+         * to the bigger ESP. The ESP budget guard still caps
+         * every nightly against the legacy ESP, so a legacy-size
+         * replace stays updateable. */
+        int esp_mb = INST_ESP_MB;
+        int data_min_mb = INST_DATA_MIN_MB;
         if (run_mb < INST_MIN_FREE_MB) {
+            esp_mb = INST_LEGACY_ESP_MB;
+            data_min_mb = INST_LEGACY_DATA_MIN_MB;
+        }
+        if (run_mb < INST_LEGACY_MIN_MB) {
             snprintf(err, errcap,
                      "existing SevynOS install on %s is only %llu "
                      "MiB — too small to replace in place",
@@ -17430,13 +17459,14 @@ static int inst_compute_plan(inst_disk *d, const char *target,
             return 1;
         }
         plan->mode = 1;
+        plan->esp_mb = esp_mb;
         plan->esp_start = run_start;
-        plan->esp_end = plan->esp_start + INST_ESP_MB * 2048 - 1;
+        plan->esp_end = plan->esp_start + esp_mb * 2048 - 1;
         plan->data_start = plan->esp_end + 1;
         plan->data_end = run_end;
         if ((plan->data_end - plan->data_start + 1) * INST_SECTOR /
                 (1024 * 1024) <
-            INST_DATA_MIN_MB) {
+            (unsigned long long)data_min_mb) {
             snprintf(err, errcap,
                      "existing SevynOS install on %s leaves too "
                      "little room for the data partition",
@@ -17523,7 +17553,7 @@ static void inst_print_plan(const inst_disk *d, const inst_plan *plan)
     printf("wipe: %s\n", plan->wipe ? "yes" : "no");
     printf("portable: %s\n", plan->portable ? "yes" : "no");
     printf("new-esp: %d start: %llu end: %llu size-mb: %d\n",
-           plan->esp_num, plan->esp_start, plan->esp_end, INST_ESP_MB);
+           plan->esp_num, plan->esp_start, plan->esp_end, plan->esp_mb);
     printf("new-data: %d start: %llu end: %llu size-mb: %llu\n",
            plan->data_num, plan->data_start, plan->data_end,
            (plan->data_end - plan->data_start + 1) * INST_SECTOR /
@@ -17585,6 +17615,7 @@ static int inst_plan_equal(const inst_plan *a, const inst_plan *b)
         a->wipe != b->wipe || a->portable != b->portable ||
         a->esp_start != b->esp_start || a->esp_end != b->esp_end ||
         a->data_start != b->data_start || a->data_end != b->data_end ||
+        a->esp_mb != b->esp_mb ||
         a->esp_num != b->esp_num || a->data_num != b->data_num ||
         a->nreplaced != b->nreplaced || a->ndestroyed != b->ndestroyed ||
         a->nprot != b->nprot)
@@ -17666,7 +17697,7 @@ static int inst_io_init(const inst_disk *d, const inst_part *p,
     if (d->is_file) {
         snprintf(io->img, sizeof(io->img), "%s", d->disk);
         /* Next to the image, not /tmp: the staging file is as big
-         * as the partition (1152 MiB ESP) and /tmp is a small tmpfs
+         * as the partition (2048 MiB ESP) and /tmp is a small tmpfs
          * in the sandbox and RAM-backed in the live image. */
         char dir[200];
         snprintf(dir, sizeof(dir), "%.199s", d->disk);

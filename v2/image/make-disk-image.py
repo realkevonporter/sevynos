@@ -4,24 +4,25 @@
 Usage:
   make-disk-image.py --kernel <vmlinuz> --initramfs <initramfs.cpio.gz>
                      --version <version> --out <sevynos.img>
-                     [--esp-mb 1152] [--data-mb 864]
+                     [--esp-mb 2048] [--data-mb 864]
                      [--make-data-disk <path>] [--sysroot <path>]
 
-Layout (GPT, 1 MiB alignment, ~2.0 GiB total — under GitHub's 2 GB
-release-asset limit):
-  p1  EFI System, FAT32, 1152 MiB — the standard Ubuntu ESP layout
+Layout (GPT, 1 MiB alignment, ~2.9 GiB total raw — published
+gzip-compressed under GitHub's 2 GiB release-asset limit; a 4 GB
+USB stick is the minimum flash target):
+  p1  EFI System, FAT32, 2048 MiB — the standard Ubuntu ESP layout
         (shim + GRUB in /EFI/ubuntu, fallback copies in /EFI/BOOT).
-        1152 MiB holds THREE copies of the boot set at the sync peak:
-        the M9 ESP sync preserves the old kernel + initramfs as .prev
-        alongside the new ones, and esp_copy_verified writes each file
-        to a temp name and renames it — so while the new initramfs is
-        being written the ESP holds old + .prev + temp-new (~366 MiB
-        each, ~1100 MiB total) + the EFI files. An 896 MiB ESP fits
-        old + .prev but runs out of space on the temp for the new
-        initramfs (ENOSPC, apply fails) — run10 proved it.
-        The data partition shrinks to 864 MiB to keep the total under
-        2 GiB (1152 + 864 = 2016 MiB): it still holds both A/B slots
-        (~768 MiB) with ~96 MiB for user data.
+        Fresh installs get 2048 MiB (permanent update fix,
+        2026-12-12): the old 1152 MiB ESP stranded the GF65 when
+        the gzip initramfs reached 559 MiB — the updater peak
+        (old set + new temp + 32 MiB margin ≈ 1164 MiB) exceeded
+        the ESP and every apply refused forever. 2048 MiB holds
+        the sync peak (new set + .prev re-creation) with real
+        headroom for boot-set growth. Existing 1152 MiB installs
+        stay updateable: check-esp-budget.py caps every nightly
+        against the legacy ESP, never this size.
+        The data partition starts at 864 MiB and auto-grows
+        (make-data-disk.py) to hold both A/B slots.
         (shim + GRUB in /EFI/ubuntu, fallback copies in /EFI/BOOT):
         /EFI/BOOT/BOOTX64.EFI    shim (Microsoft-signed — boots with
                                  Secure Boot ON; the GF65's firmware
@@ -67,7 +68,7 @@ release-asset limit):
                                  loads from the ESP — it cannot read
                                  ext4, so the kernel lives here, not
                                  in a slot; see the A/B note below)
-  p2  Sevyn data, ext4, LABEL=SEVYN_DATA, 864 MiB
+  p2  Sevyn data, ext4, LABEL=SEVYN_DATA, 864 MiB+ (auto-grown)
         /slots/A/ + /slot-state.json (built by make-data-disk.py —
         same layout as the M6 data disk)
 
@@ -133,7 +134,7 @@ def main():
     ap.add_argument("--initramfs", required=True)
     ap.add_argument("--version", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--esp-mb", type=int, default=1152)
+    ap.add_argument("--esp-mb", type=int, default=2048)
     ap.add_argument("--data-mb", type=int, default=864)
     ap.add_argument("--make-data-disk", default=None)
     ap.add_argument("--seed-dir", default=None,

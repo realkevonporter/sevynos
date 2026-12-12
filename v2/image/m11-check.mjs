@@ -963,11 +963,13 @@ async function main() {
     "--windows-ntfs-mb",
     "512",
     "--free-mb",
-    "3072",
+    "4096",
     "--bootmgfw",
     MOCK_EFI,
   ]);
-  // The replace run must clear the 2016 MiB minimum: 1152 + 1024.
+  // The replace run is legacy-size (1152 + 1024 = 2176 MiB):
+  // replace falls back to the legacy 1152 MiB ESP (the fresh
+  // 2048 + 1536 sizes need a 3584 MiB run).
   await execAsync("python3", [
     "-u",
     join(ROOT, "image", "make-mock-windows-disk.py"),
@@ -1004,7 +1006,7 @@ async function main() {
     "--linux-root-mb",
     "512",
     "--free-mb",
-    "3072",
+    "4096",
   ]);
   await execAsync("python3", [
     "-u",
@@ -1016,7 +1018,7 @@ async function main() {
     "--usb-part-mb",
     "512",
     "--free-mb",
-    "2200",
+    "4096",
   ]);
   await execAsync("python3", [
     "-u",

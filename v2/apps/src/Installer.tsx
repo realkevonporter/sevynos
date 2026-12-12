@@ -111,7 +111,11 @@ type ModeChoice = {
 
 function modesFor(disk: DiskInfo): ModeChoice[] {
   const modes: ModeChoice[] = [];
-  if (disk.freeMb >= 2016 || disk.sevyn) {
+  // 3584 = INST_MIN_FREE_MB in sevyn.c (2048 MiB ESP + 1536 MiB
+  // data minimum, permanent update fix 2026-12-12). An existing
+  // SevynOS install can always replace in place (legacy-size
+  // fallback in the installer), hence the disk.sevyn arm.
+  if (disk.freeMb >= 3584 || disk.sevyn) {
     const beside =
       disk.osList && disk.osList !== "-"
         ? "Install SevynOS beside " + disk.osList
