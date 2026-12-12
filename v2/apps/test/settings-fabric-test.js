@@ -2,7 +2,7 @@
 //
 // Pins the parts of the Settings RN rebuild that must not drift:
 // the manifest (fabric renderer, cli.exec + status.read,
-// singleInstance), the 17-pane nav in its 5 groups, the
+// singleInstance), the 19-pane nav in its 5 groups, the
 // `settings.section` deep-link key, the AppRegistry identity, and
 // the secret-field coverage — every API-key/password field goes
 // through SecretField (eye toggle, masked by default) and no raw
@@ -41,7 +41,7 @@ assert(
 const settings = read(path.join(dir, "Settings.tsx"));
 const secret = read(path.join(dir, "SecretField.tsx"));
 
-// 18 panes, 5 groups, in the reconciler order.
+// 19 panes, 5 groups, in the reconciler order.
 const paneIds = [
   "about",
   "datetime",
@@ -60,6 +60,7 @@ const paneIds = [
   "notifications",
   "privacy",
   "accounts",
+  "storage",
   "accessibility",
 ];
 for (const id of paneIds) {
@@ -155,3 +156,6 @@ console.log("settings fabric: manifest, nav, deep-link, secrets, CLI parity ok")
 assert(settings.includes('label: "Accounts"'), "nav label Accounts");
 assert(settings.includes('"sevyn id status"'), "accounts reads sevyn id status");
 assert(settings.includes('"sevyn id signout"'), "accounts sign-out verb");
+
+// Storage pane (gap unit 47): disk usage through the CLI.
+assert(settings.includes('"sevyn storage status"'), "storage reads sevyn storage status");
