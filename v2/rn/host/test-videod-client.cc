@@ -83,6 +83,7 @@ struct FakeVideod {
     std::string state = "opened"; // opened | playing | paused | ended
     double currentTime = 0;
     double duration = 3.0;
+    bool muted = false;
     std::string uri;
   };
   Video videos[5]; // index by id, 1..4
@@ -101,8 +102,9 @@ struct FakeVideod {
     snprintf(buf, sizeof(buf),
              "{\"ok\":true,\"id\":%d,\"state\":\"%s\",\"currentTime\":%.3f,"
              "\"duration\":%.3f,\"width\":320,\"height\":180,\"fps\":30,"
-             "\"frames\":0,\"audioFrames\":0}",
-             id, v.state.c_str(), v.currentTime, v.duration);
+             "\"frames\":0,\"audioFrames\":0,\"muted\":%s}",
+             id, v.state.c_str(), v.currentTime, v.duration,
+             v.muted ? "true" : "false");
     return buf;
   }
 
@@ -151,12 +153,13 @@ struct FakeVideod {
       videos[id].state = "opened";
       videos[id].currentTime = 0;
       videos[id].duration = 3.0;
+      videos[id].muted = false;
       videos[id].uri = arg;
       char buf[512];
       snprintf(buf, sizeof(buf),
                "{\"ok\":true,\"id\":%d,\"shm\":\"/sevyn-video-%d\","
                "\"width\":320,\"height\":180,\"duration\":3.0,"
-               "\"hasAudio\":true,\"codec\":\"h264\"}",
+               "\"hasAudio\":true,\"muted\":false,\"codec\":\"h264\"}",
                id, id);
       return buf;
     }
@@ -190,6 +193,13 @@ struct FakeVideod {
             "seek is outside 0.." + std::to_string(v.duration));
       v.currentTime = seconds;
       // A seek while paused decodes the target frame immediately.
+      return statusJson(id);
+    }
+    if (cmd == "SETMUTE") {
+      if (rest != "0" && rest != "1")
+        return VideodClient::errorJson("bad-argument",
+                                       "SETMUTE requires <id> <0|1>");
+      v.muted = rest == "1";
       return statusJson(id);
     }
     if (cmd == "STOP") {
@@ -410,6 +420,35 @@ int main() {
     s = client.status(id);
     check(hasOkFalse(s) && strField(s, "code") == "no-such-video",
           "status after stop: no-such-video code");
+  }
+
+  // --- setMuted round-trips through the daemon state ---
+  {
+    std::string s = client.open("/data/clip.mp4");
+    check(hasOkTrue(s) && s.find("\"muted\":false") != std::string::npos,
+          "open: muted false in reply");
+    int mid = (int)numField(s, "id");
+    s = client.setMuted(mid, true);
+    check(hasOkTrue(s) && s.find("\"muted\":true") != std::string::npos,
+          "setMuted true: muted true in reply");
+    s = client.status(mid);
+    check(s.find("\"muted\":true") != std::string::npos,
+          "setMuted true: status reports muted");
+    s = client.setMuted(mid, false);
+    check(hasOkTrue(s) && s.find("\"muted\":false") != std::string::npos,
+          "setMuted false: muted false in reply");
+    s = client.setMuted(99, true);
+    check(hasOkFalse(s) && strField(s, "code") == "no-such-video",
+          "setMuted unknown id: no-such-video code");
+    int before = fakeCalls(fakePath);
+    for (int bad : {0, -1}) {
+      std::string r = client.setMuted(bad, true);
+      check(hasOkFalse(r) && strField(r, "code") == "bad-argument",
+            "setMuted bad id rejected with bad-argument");
+    }
+    check(before >= 0 && fakeCalls(fakePath) == before,
+          "setMuted bad ids: no I/O reached the daemon");
+    check(hasOkTrue(client.stop(mid)), "setMuted: stop ok");
   }
 
   // --- bad ids and bad seeks rejected before I/O ---

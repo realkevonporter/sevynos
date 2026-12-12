@@ -4,7 +4,7 @@
 // needed — the adapter only talks to the Sevyn.video* host
 // functions, which the mock implements as a fake in-memory videod
 // speaking the daemon's real reply shapes: the short OPEN reply,
-// the full status fields on PLAY/PAUSE/SEEK/STATUS, {id} on STOP,
+// the full status fields on PLAY/PAUSE/SEEK/SETMUTE/STATUS, {id} on STOP,
 // and {ok:false, code, message} errors — videod spells the human
 // field "message", the host's synthesized lines spell it "error",
 // and the adapter must read both.)
@@ -45,6 +45,7 @@ function makeFakeVideod() {
         frames: video.frames,
         audioFrames: video.audioFrames,
         hasAudio: true,
+        muted: video.muted,
         codec: "h264",
         shm: "/sevyn-video-" + video.id,
       }),
@@ -68,6 +69,7 @@ function makeFakeVideod() {
         height: 180,
         frames: 0,
         audioFrames: 0,
+        muted: false,
       };
       // The daemon's short OPEN reply — no state/currentTime/fps.
       return Promise.resolve(
@@ -79,6 +81,7 @@ function makeFakeVideod() {
           height: 180,
           duration: 4,
           hasAudio: true,
+          muted: false,
           codec: "h264",
         }),
       );
@@ -102,6 +105,12 @@ function makeFakeVideod() {
       if (seconds > video.duration) return err("bad-argument", "seek past end");
       video.currentTime = seconds;
       if (video.state === "ended") video.state = "paused";
+      return statusLine();
+    },
+    videoSetMuted(id, muted) {
+      calls.push(["videoSetMuted", id, muted]);
+      if (!needVideo(id)) return err("no-such-video", "no such video");
+      video.muted = muted;
       return statusLine();
     },
     videoStop(id) {
@@ -148,6 +157,7 @@ async function rejectsWithCode(promise, code) {
       assert.equal(opened.width, 320);
       assert.equal(opened.height, 180);
       assert.equal(opened.hasAudio, true);
+      assert.equal(opened.muted, false, "a freshly opened video is unmuted");
       assert.equal(opened.codec, "h264");
       assert.equal(opened.shm, "/sevyn-video-1");
       assert.equal(opened.liveSource, "video:live:1");
@@ -174,6 +184,23 @@ async function rejectsWithCode(promise, code) {
     assert.equal(paused.currentTimeSec, 1.5);
   });
 
+  await checkAsync("setMuted round-trips through the daemon status", async () => {
+    const muted = await SevynVideo.setMuted(1, true);
+    assert.equal(muted.muted, true);
+    assert.equal(muted.state, "paused", "mute does not disturb playback state");
+    const status = await SevynVideo.status(1);
+    assert.equal(status.muted, true, "STATUS reports the applied mute");
+    const unmuted = await SevynVideo.setMuted(1, false);
+    assert.equal(unmuted.muted, false);
+    assert.deepEqual(
+      Sevyn.calls.filter((c) => c[0] === "videoSetMuted"),
+      [
+        ["videoSetMuted", 1, true],
+        ["videoSetMuted", 1, false],
+      ],
+    );
+  });
+
   await checkAsync("seek past the end carries the daemon's code", async () => {
     await rejectsWithCode(SevynVideo.seek(1, 99), "bad-argument");
   });
@@ -185,6 +212,7 @@ async function rejectsWithCode(promise, code) {
     await rejectsWithCode(SevynVideo.status(1), "no-such-video");
     await rejectsWithCode(SevynVideo.play(1), "no-such-video");
     await rejectsWithCode(SevynVideo.stop(1), "no-such-video");
+    await rejectsWithCode(SevynVideo.setMuted(1, true), "no-such-video");
   });
 
   await checkAsync("daemon open failures carry their stable codes", async () => {
@@ -233,6 +261,10 @@ async function rejectsWithCode(promise, code) {
       await rejectsWithCode(SevynVideo.stop(bad), "bad-argument");
       await rejectsWithCode(SevynVideo.status(bad), "bad-argument");
       await rejectsWithCode(SevynVideo.seek(bad, 1), "bad-argument");
+      await rejectsWithCode(SevynVideo.setMuted(bad, true), "bad-argument");
+    }
+    for (const bad of ["true", 1, 0, null, undefined, {}]) {
+      await rejectsWithCode(SevynVideo.setMuted(1, bad), "bad-argument");
     }
     for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, -1, "60", null]) {
       await rejectsWithCode(SevynVideo.seek(1, bad), "bad-argument");

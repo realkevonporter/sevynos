@@ -138,6 +138,12 @@ std::string VideodClient::status(int id) const {
   return roundtrip("STATUS " + std::to_string(id));
 }
 
+std::string VideodClient::setMuted(int id, bool muted) const {
+  if (id < 1)
+    return errorJson("bad-argument", "Video setMuted requires a video id.");
+  return roundtrip("SETMUTE " + std::to_string(id) + (muted ? " 1" : " 0"));
+}
+
 std::string VideodClient::list() const { return roundtrip("LIST"); }
 
 std::string VideodClient::roundtrip(const std::string& line) const {

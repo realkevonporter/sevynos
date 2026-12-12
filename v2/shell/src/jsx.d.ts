@@ -179,6 +179,7 @@ declare global {
     videoSeek(id: number, seconds: number): Promise<string>;
     videoStop(id: number): Promise<string>;
     videoStatus(id: number): Promise<string>;
+    videoSetMuted(id: number, muted: boolean): Promise<string>;
     listApps(): SevynAppInfo[];
     // Launch an app; with a file path, the app opens that file
     // (a fresh host starts with --open <path>; a running

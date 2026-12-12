@@ -147,6 +147,7 @@ declare global {
     videoSeek(id: number, seconds: number): Promise<string>;
     videoStop(id: number): Promise<string>;
     videoStatus(id: number): Promise<string>;
+    videoSetMuted(id: number, muted: boolean): Promise<string>;
     // Surface resize (M9): the renderer subscribes in render().
     onWindowResize(fn: (ev: { width: number; height: number }) => void): void;
     listApps(): SevynAppInfo[];
