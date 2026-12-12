@@ -23,6 +23,7 @@
 #include "common.h"
 #include "sevyn-image-manager.h"
 #include "sevyn-map-view.h"
+#include "sevyn-web-view.h"
 #include "sevyn-text-input.h"
 
 namespace sevyn::fabric {
@@ -72,10 +73,12 @@ bool nameIs(facebook::react::ComponentName name, const char* expected) {
 SevynMount::SevynMount(
     std::shared_ptr<SevynTextLayoutManager> textLayoutManager,
     std::shared_ptr<SevynTextInputSessions> textInputSessions,
-    std::shared_ptr<SevynMapSessions> mapSessions)
+    std::shared_ptr<SevynMapSessions> mapSessions,
+    std::shared_ptr<SevynWebSessions> webSessions)
     : textLayoutManager_(std::move(textLayoutManager)),
       textInputSessions_(std::move(textInputSessions)),
-      mapSessions_(std::move(mapSessions)) {}
+      mapSessions_(std::move(mapSessions)),
+      webSessions_(std::move(webSessions)) {}
 
 namespace {
 
@@ -94,6 +97,19 @@ void syncMapSession(
   sessions.syncFromProps(
       view.tag, *props, (int)std::lround(view.layoutMetrics.frame.size.width),
       (int)std::lround(view.layoutMetrics.frame.size.height), emitter);
+}
+
+// Sync a SevynWebView's session from a Create/Update mutation
+// (Sevyn Browser): props + laid-out frame size in, connection
+// thread started / tab switched / resize sent inside the session.
+void syncWebSession(
+    SevynWebSessions& sessions, const facebook::react::ShadowView& view) {
+  auto* props = dynamic_cast<const SevynWebProps*>(view.props.get());
+  if (props == nullptr)
+    return;
+  sessions.syncFromProps(
+      view.tag, *props, (int)std::lround(view.layoutMetrics.frame.size.width),
+      (int)std::lround(view.layoutMetrics.frame.size.height));
 }
 
 } // namespace
@@ -132,6 +148,12 @@ void SevynMount::apply(const facebook::react::ShadowViewMutation::List& mutation
         if (isMapViewComponentName(view.componentName) &&
             mapSessions_ != nullptr)
           syncMapSession(*mapSessions_, view);
+        // Sevyn Browser: a SevynWebView Create starts its web
+        // session (connection thread + SHM segment) when it
+        // arrives sized with a tab id.
+        if (isWebViewComponentName(view.componentName) &&
+            webSessions_ != nullptr)
+          syncWebSession(*webSessions_, view);
         break;
       }
       case Type::Delete: {
@@ -143,6 +165,11 @@ void SevynMount::apply(const facebook::react::ShadowViewMutation::List& mutation
         // SHM unlinked, frame id freed). No-op for other components.
         if (mapSessions_ != nullptr)
           mapSessions_->eraseSession(mutation.oldChildShadowView.tag);
+        // Sevyn Browser: drop the web session (connection thread
+        // stopped, SHM unlinked, frame id freed). No-op for other
+        // components.
+        if (webSessions_ != nullptr)
+          webSessions_->eraseSession(mutation.oldChildShadowView.tag);
         views_.erase(mutation.oldChildShadowView.tag);
         // Fix 1: a deleted view's scroll offset dies with it (a
         // remounted ScrollView starts at the top).
@@ -198,6 +225,12 @@ void SevynMount::apply(const facebook::react::ShadowViewMutation::List& mutation
         if (isMapViewComponentName(view.componentName) &&
             mapSessions_ != nullptr)
           syncMapSession(*mapSessions_, view);
+        // Sevyn Browser: a SevynWebView Update syncs its session
+        // (first sized layout starts the connection; a tab change
+        // reconnects, a size change sends resize).
+        if (isWebViewComponentName(view.componentName) &&
+            webSessions_ != nullptr)
+          syncWebSession(*webSessions_, view);
         break;
       }
     }
@@ -1061,6 +1094,38 @@ void SevynMount::emitNode(
         logLine(
             "FABRIC mount map tag=%d mapFrame asset=%s %.0fx%.0f",
             (int)view.tag, op.asset.c_str(), (double)op.w, (double)op.h);
+        ops.push_back(op);
+      }
+    }
+
+    // Sevyn Browser: a SevynWebView emits one WebFrame op naming
+    // its session's SHM segment — the MapFrame shape. The session
+    // (synced in apply) owns the connection thread that copies
+    // sevyn-webd tab frames there; the painter/presenter read the
+    // segment at paint time and the Wayland live-image repaint
+    // re-presents on sequence advance. No session segment
+    // (unsized, no tab, or no free frame id) emits nothing — the
+    // background rect above is the placeholder, as for a
+    // sourceless Image. Children still recurse below, so app
+    // chrome paints over the page.
+    if (isWebViewComponentName(view.componentName) &&
+        webSessions_ != nullptr && frame.size.width > 0 &&
+        frame.size.height > 0) {
+      const SevynWebSession* session = webSessions_->sessionFor(view.tag);
+      if (session != nullptr && !session->shmName.empty()) {
+        sevyn::DrawOp op;
+        op.kind = sevyn::DrawOp::Kind::WebFrame;
+        op.x = absX;
+        op.y = absY;
+        op.w = (float)frame.size.width;
+        op.h = (float)frame.size.height;
+        op.radius = radius;
+        op.asset = session->shmName;
+        op.nodeId = isPressable(view) ? (int)view.tag : -1;
+        logLine(
+            "FABRIC mount web tag=%d webFrame asset=%s tab=%s %.0fx%.0f",
+            (int)view.tag, op.asset.c_str(), session->tabId.c_str(),
+            (double)op.w, (double)op.h);
         ops.push_back(op);
       }
     }

@@ -236,6 +236,26 @@ jobs:
           $(pkg-config --libs freetype2 libpng egl glesv2
           wayland-egl wayland-client) -ldl -lpthread &&
           LIBGL_ALWAYS_SOFTWARE=1 /tmp/test-presenter-map-frame
+      # Sevyn Browser: WebFrame paint path — fake SEVYNWEB
+      # segments (odd-sized first frame) through BOTH paint paths
+      # (CPU painter + Genesis presenter on llvmpipe), radius
+      # mask, allow-list, frame-advance repaint, static-stall
+      # segment adoption. The SevynWebView session itself is
+      # proven by host-compile (libfabric.a) + the daemon stub
+      # frame channel; this gates the paint half.
+      - name: Compile + run the web-frame test (CPU + GPU presenter)
+        run: >-
+          g++ -O2 -std=c++17 -Wall -Wextra -DSEVYN_HAVE_EGL=1
+          -I v2/rn/host
+          $(pkg-config --cflags freetype2 libpng egl glesv2
+          wayland-egl wayland-client)
+          -o /tmp/test-presenter-web-frame
+          v2/rn/host/test-presenter-web-frame.cc
+          v2/rn/host/genesis-presenter.cc v2/rn/host/painter.cc
+          v2/rn/host/font-registry.cc v2/rn/host/common.cc
+          $(pkg-config --libs freetype2 libpng egl glesv2
+          wayland-egl wayland-client) -ldl -lpthread &&
+          LIBGL_ALWAYS_SOFTWARE=1 /tmp/test-presenter-web-frame
       - name: Compile + run the image decode test (PNG + JPEG + WebP)
         run: >-
           g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host

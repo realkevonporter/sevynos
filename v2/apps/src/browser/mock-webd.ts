@@ -1,8 +1,9 @@
-// Sevyn Browser — mock sevyn-webd (pre-spike page surface).
+// Sevyn Browser — mock sevyn-webd (fallback page surface).
 //
 // Implements CONTRACT.md v1 in-process with fixture pages so every
-// shell flow works before WPE lands: tabs + per-tab history, private
-// isolation, Reader extraction, tracker counts feeding the Privacy
+// shell flow works when the daemon does not answer at boot: tabs +
+// per-tab history, private isolation, Reader extraction, tracker
+// counts feeding the Privacy
 // Report, downloads with progress, extensions with per-site grants,
 // PWA manifest + install. It is NOT a browser and proves nothing
 // about rendering — the shell labels it "Engine preview".
@@ -151,7 +152,7 @@ function fixtureFor(url: string): Fixture {
       trackers: 2,
       cookies: 4,
       paragraphs: [
-        "Engine preview: this page surface is a fixture until the WPE spike lands. The shell around it — tabs, Reader, Privacy Report, downloads, extensions, PWA install — is the real build, wired to the sevyn-webd contract.",
+        "Engine preview: the sevyn-webd daemon did not answer, so this page surface is a fixture. The shell around it — tabs, Reader, Privacy Report, downloads, extensions, PWA install — is the real build, wired to the sevyn-webd contract.",
         "When sevyn-webd is running, this rect becomes a DMA-BUF texture composited by Genesis: the page as a native view, no adopted window, one process per tab.",
       ],
     }

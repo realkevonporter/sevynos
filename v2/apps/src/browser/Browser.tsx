@@ -2,10 +2,10 @@
 // 2026-12-12; scope ../../SCOPE.md, mockup sevyn-browser-mockup).
 //
 // No embedding: the page surface is a native texture inside this
-// window (sevyn-webd + WPE WebKit, DMA-BUF via Genesis — CONTRACT.md).
-// Until the Phase-0 spike lands the shell runs on mock-webd.ts and
-// labels itself "Engine preview"; swapping to the daemon changes the
-// client constructor only.
+// window (sevyn-webd + WPE WebKit, DMA-BUF via Genesis — CONTRACT.md),
+// presented by the SevynWebView native component ("sevyn-web-view")
+// keyed by tab id. If the daemon does not answer at boot the shell
+// runs on mock-webd.ts and labels itself "Engine preview".
 //
 // Surfaces: sidebar (Bookmarks / Reading List / Privacy), toolbar
 // above tab strip (2026-12-07 revision, kept), unified address/search
@@ -43,6 +43,7 @@ import type {
   WebdClient,
 } from "./webd";
 import { MockWebd } from "./mock-webd";
+import { SevynWebView } from "sevyn-web-view";
 import { paletteFor } from "./theme";
 import type { Palette } from "./theme";
 
@@ -139,7 +140,7 @@ export function Browser(): React.ReactElement {
     return tab;
   }, []);
 
-  // Boot: real daemon if it answers, mock otherwise (pre-spike).
+  // Boot: real daemon if it answers, mock otherwise.
   React.useEffect(() => {
     (async () => {
       const cli = new CliWebdClient();
@@ -490,6 +491,10 @@ export function Browser(): React.ReactElement {
         </Text>
       ))}
     </ScrollView>
+  ) : engine === "wpe" && active && !isBlankUrl(active.url) ? (
+    // Real engine: the page is the daemon tab's native texture,
+    // not a JS payload — CliWebdClient.pageContent() is null.
+    <SevynWebView tabId={active.id} zoom={active.zoom} style={{ flex: 1 }} />
   ) : content ? (
     <ScrollView
       style={{ flex: 1, backgroundColor: p.page }}
@@ -558,8 +563,8 @@ export function Browser(): React.ReactElement {
       ))}
       {engine === "mock" ? (
         <Text style={{ fontSize: 12, color: p.textMuted, marginTop: 10 }}>
-          Engine preview — page surface is a fixture until sevyn-webd (WPE WebKit) lands.
-          No Widevine: Netflix-class DRM video won't play.
+          Engine preview — sevyn-webd (WPE WebKit) did not answer, so this page surface is
+          a fixture. No Widevine: Netflix-class DRM video won't play.
         </Text>
       ) : null}
     </ScrollView>

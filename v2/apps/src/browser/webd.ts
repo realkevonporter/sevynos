@@ -1,11 +1,14 @@
 // Sevyn Browser — sevyn-webd client (CONTRACT.md v1).
 //
 // Control plane is `sevyn web …` CLI verbs over Sevyn.execAsync
-// (cli.exec permission), JSON on stdout. Pre-spike images have no
-// daemon: `sevyn web status` exits 3 and the shell falls back to
-// mock-webd.ts, labelling itself "Engine preview". The shell only
-// ever talks to the WebdClient interface below — mock and daemon are
-// interchangeable, which is the point of the contract.
+// (cli.exec permission), JSON on stdout. If the daemon does not
+// answer `sevyn web status`, the shell falls back to mock-webd.ts,
+// labelling itself "Engine preview". The shell only ever talks to
+// the WebdClient interface below — mock and daemon are
+// interchangeable, which is the point of the contract. The page
+// surface itself is the SevynWebView native component
+// ("sevyn-web-view"), keyed by tab id; pageContent() below is
+// mock-only.
 
 import type { TabState, PrivacyReport } from "./browser-lib";
 
@@ -118,12 +121,18 @@ declare const Sevyn: {
   clipboardWrite?: (text: string) => void;
 };
 
-function quote(arg: string): string {
-  return "'" + arg.replace(/'/g, "'\\''") + "'";
+// Double-quote one argument for a `sevyn web …` command line.
+// The host bridge (runSevynStreaming) tokenizes on whitespace and
+// strips only double quotes — POSIX single quotes pass through
+// literally, so `sevyn web 'status'` reached the CLI as the
+// unknown verb `'status'` (exit 2) and the shell fell back to
+// the mock. Same escaping as music-lib's quoteArg.
+export function quoteArg(value: string): string {
+  return '"' + value.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
 }
 
 async function verb<T>(args: string[]): Promise<{ code: number; data: T | null }> {
-  const raw = await Sevyn.execAsync("sevyn web " + args.map(quote).join(" "));
+  const raw = await Sevyn.execAsync("sevyn web " + args.map(quoteArg).join(" "));
   const nl = raw.indexOf("\n");
   if (nl < 0) return { code: -1, data: null };
   const code = parseInt(raw.slice(0, nl), 10);

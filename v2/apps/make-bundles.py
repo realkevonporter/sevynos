@@ -316,7 +316,7 @@ def main():
         OVERRIDES["browser"] = {
             "permissions": ["cli.exec"],
             "renderer": "fabric",
-            "version": "2.0.0",
+            "version": "2.0.1",
             "singleInstance": True,
         }
 

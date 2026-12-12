@@ -2361,7 +2361,8 @@ void Wayland::present(const std::vector<DrawOp>& ops, uint32_t bg) {
   for (const auto& op : ops) {
     if (op.kind == DrawOp::Kind::LiveImage ||
         op.kind == DrawOp::Kind::LiveVideoImage ||
-        op.kind == DrawOp::Kind::MapFrame) {
+        op.kind == DrawOp::Kind::MapFrame ||
+        op.kind == DrawOp::Kind::WebFrame) {
       liveImagePresent_ = true;
       break;
     }
@@ -2409,6 +2410,18 @@ void Wayland::maybeRepaintLiveImage() {
     auto it = liveMapSeqs_.find(kv.first);
     if (it == liveMapSeqs_.end() || it->second != kv.second) {
       liveMapSeqs_[kv.first] = kv.second;
+      if (kv.second != 0)
+        advanced = true;
+    }
+  }
+  // Every live web surface: any sequence advance re-presents
+  // (page damage from sevyn-webd). A web view that has not
+  // received a frame yet reports 0, which never counts; a still
+  // page never advances, so it costs one seq read per tick.
+  for (const auto& kv : painter().liveWebSeqs()) {
+    auto it = liveWebSeqs_.find(kv.first);
+    if (it == liveWebSeqs_.end() || it->second != kv.second) {
+      liveWebSeqs_[kv.first] = kv.second;
       if (kv.second != 0)
         advanced = true;
     }

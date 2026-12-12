@@ -81,6 +81,7 @@
 #include "sevyn-scheduler-delegate.h"
 #include "sevyn-text-input.h"
 #include "sevyn-text-layout-manager.h"
+#include "sevyn-web-view.h"
 
 namespace sevyn::fabric {
 
@@ -125,6 +126,9 @@ facebook::react::ComponentDescriptorRegistry::Shared makeRegistry(
   // Sevyn Maps S3: the native MapView descriptor (name
   // "SevynMapView" — JS uiViewClassName == registry name).
   providerRegistry.add(concreteComponentDescriptorProvider<SevynMapComponentDescriptor>());
+  // Sevyn Browser: the native WebView descriptor (name
+  // "SevynWebView" — JS uiViewClassName == registry name).
+  providerRegistry.add(concreteComponentDescriptorProvider<SevynWebComponentDescriptor>());
   ComponentDescriptorParameters parameters{
       .eventDispatcher = eventDispatcher,
       .contextContainer = contextContainer,
@@ -265,6 +269,12 @@ struct FabricRuntime::Impl {
   // them, and the delegate's command handler routes setCamera
   // back here). Backends live and die on this JS thread (S2).
   std::shared_ptr<SevynMapSessions> mapSessions;
+  // Sevyn Browser: the web sessions (owned here; the delegate's
+  // mount holds a second shared_ptr so it can sync from props
+  // and emit the WebFrame op, and pointer/scroll/key forwarding
+  // below routes into them). Each session's connection thread
+  // lives inside the session; bookkeeping is JS-thread only.
+  std::shared_ptr<SevynWebSessions> webSessions;
   // Gap unit 18: the host's text-input-active report, wired to the
   // sessions' focus-change hook by setTextInputActiveCallback.
   TextInputActiveCallback textInputActiveCallback;
@@ -303,6 +313,30 @@ struct FabricRuntime::Impl {
   // The map's painted frame origin at gesture start, for
   // surface->map-local conversion.
   double mapGestureOriginX = 0, mapGestureOriginY = 0;
+  // Sevyn Browser — host-side web pointer ownership, the map
+  // gesture shape: a pointer down whose hit target IS a
+  // SevynWebView focuses its tab and the whole stream (down /
+  // move / up, plus hover moves over the view) forwards to
+  // sevyn-webd as input packets; app chrome over the page
+  // resolves to its own tag first and keeps its presses. The
+  // focused tag also owns the keyboard (dispatchKey forwards
+  // key-down/up to the page) until a down elsewhere blurs it.
+  bool webGestureActive = false;
+  facebook::react::Tag webGestureTag = 0;
+  int webGestureButton = 1;
+  double webGestureOriginX = 0, webGestureOriginY = 0;
+  facebook::react::Tag webFocusedTag = 0;
+  // Click-count tracking for the daemon's pressCount (WPE needs
+  // the real count on down for double-click selection): a down
+  // within 500 ms and 4 px of the previous one increments it.
+  long long webLastDownMs = 0;
+  double webLastDownX = 0, webLastDownY = 0;
+  int webClickCount = 0;
+  // Last modifier snapshot from pointer/key events: the scroll
+  // feed carries no modifiers, so a Ctrl-wheel reads the state
+  // the Ctrl key-down already reported here.
+  bool lastShift = false, lastCtrl = false, lastAlt = false,
+       lastMeta = false;
   // The beat the Scheduler created via the toolbox factory (owned by
   // the Scheduler; a non-owning pointer, valid while the Scheduler
   // lives).
@@ -582,6 +616,77 @@ std::vector<SevynMapRoutePoint> parseRoutePoints(
     points.push_back(point);
   }
   return points;
+}
+
+// Sevyn Browser: the host pointer button (evdev BTN_LEFT 272 /
+// BTN_RIGHT 273 / BTN_MIDDLE 274 from Wayland, 1 from a headless
+// input file) in the daemon's numbering (1 primary, 2 middle, 3
+// secondary — tab_wpe.c maps those to WPE_BUTTON_*).
+int webButton(uint32_t button) {
+  if (button == 273 || button == 3)
+    return 3;
+  if (button == 274 || button == 2)
+    return 2;
+  return 1;
+}
+
+// Sevyn Browser: evdev keycode -> X keysym for the daemon's
+// key-down/key-up packets (keycode itself goes as evdev + 8, the
+// XKB hardware code WPE expects). Printable keys reuse the
+// TextInput US-layout table (evdevKeyToChar — the keysym for a
+// printable ASCII character is the character); the named keys
+// are the X keysym constants. 0 = untranslated (the daemon still
+// gets the keycode, so the page sees the physical key).
+uint32_t keysymForEvdev(uint32_t key, bool shift) {
+  char c = 0;
+  if (evdevKeyToChar(key, shift, c))
+    return (uint32_t)(unsigned char)c;
+  switch (key) {
+    case 1: return 0xff1b;   // Escape
+    case 14: return 0xff08;  // BackSpace
+    case 15: return 0xff09;  // Tab
+    case 28: return 0xff0d;  // Return
+    case 29: return 0xffe3;  // Control_L
+    case 42: return 0xffe1;  // Shift_L
+    case 54: return 0xffe2;  // Shift_R
+    case 56: return 0xffe9;  // Alt_L
+    case 57: return 0x0020;  // space (evdevKeyToChar covers it too)
+    case 58: return 0xffe5;  // Caps_Lock
+    case 97: return 0xffe4;  // Control_R
+    case 100: return 0xffea; // Alt_R
+    case 102: return 0xff50; // Home
+    case 103: return 0xff52; // Up
+    case 104: return 0xff55; // Prior (PageUp)
+    case 105: return 0xff51; // Left
+    case 106: return 0xff53; // Right
+    case 107: return 0xff57; // End
+    case 108: return 0xff54; // Down
+    case 109: return 0xff56; // Next (PageDown)
+    case 110: return 0xff63; // Insert
+    case 111: return 0xffff; // Delete
+    case 125: return 0xffeb; // Super_L
+    case 126: return 0xffec; // Super_R
+    default: break;
+  }
+  if (key >= 59 && key <= 68)
+    return 0xffbe + (key - 59); // F1..F10
+  if (key == 87)
+    return 0xffc8; // F11
+  if (key == 88)
+    return 0xffc9; // F12
+  return 0;
+}
+
+// Sevyn Browser: blur the focused web view (a pointer down
+// elsewhere). The daemon gets the focus packet; the keyboard
+// stops routing to the page.
+void blurWebFocus(FabricRuntime::Impl& impl) {
+  if (impl.webFocusedTag == 0)
+    return;
+  if (impl.webSessions != nullptr)
+    impl.webSessions->setFocused(impl.webFocusedTag, false);
+  logLine("FABRIC web blur tag=%d", (int)impl.webFocusedTag);
+  impl.webFocusedTag = 0;
 }
 
 // Sevyn Maps S3/S5/S6: the MapView commands. setCamera args are
@@ -903,6 +1008,8 @@ FabricRuntime::FabricRuntime(
   impl_->textInputSessions = std::make_shared<SevynTextInputSessions>();
   // 1d. Map sessions (Sevyn Maps S3): same shape as 1c.
   impl_->mapSessions = std::make_shared<SevynMapSessions>();
+  // 1e. Web sessions (Sevyn Browser): same shape as 1d.
+  impl_->webSessions = std::make_shared<SevynWebSessions>();
 
   // 2. RuntimeExecutor + RuntimeScheduler + its JS binding. The
   // executor is DEFERRED: it posts the event-loop callback to a
@@ -961,7 +1068,8 @@ FabricRuntime::FabricRuntime(
   // B1e's frame clock; the Scheduler only uses it when
   // useSharedAnimatedBackend() is true.)
   impl_->delegate = std::make_unique<SevynSchedulerDelegate>(
-      impl_->textLayoutManager, impl_->textInputSessions, impl_->mapSessions);
+      impl_->textLayoutManager, impl_->textInputSessions, impl_->mapSessions,
+      impl_->webSessions);
   impl_->scheduler = std::make_unique<Scheduler>(toolbox, nullptr, impl_->delegate.get());
   // W6: JS TextInput commands (focus / blur / setTextAndSelection)
   // arrive at the delegate, which forwards them here. The lambda
@@ -1399,6 +1507,10 @@ void FabricRuntime::dispatchPointer(
   bool move = type == "motion" || type == "move";
   if (!down && !up && !move)
     return; // "enter" / "leave": press-only scope (B1c).
+  impl_->lastShift = shift;
+  impl_->lastCtrl = ctrl;
+  impl_->lastAlt = alt;
+  impl_->lastMeta = meta;
   auto uiManager = impl_->scheduler->getUIManager();
   if (!uiManager)
     return;
@@ -1479,6 +1591,93 @@ void FabricRuntime::dispatchPointer(
     } else {
       blurFocusedTextInput(*impl_);
     }
+  }
+
+  // Sevyn Browser — host-side web pointer ownership (the map
+  // gesture shape): a down whose resolved target IS the
+  // SevynWebView focuses its tab and starts a web gesture; the
+  // whole stream forwards to sevyn-webd as input packets in
+  // view-local coordinates, and hover moves over the view
+  // forward as pointer-move (link hover/cursor states are the
+  // page's). App chrome over the page resolves to its own tag
+  // first and keeps its presses. A down anywhere else blurs the
+  // focused web view (the TextInput focus block above already
+  // blurred any focused field on this same down).
+  if (impl_->webGestureActive) {
+    const facebook::react::Tag tag = impl_->webGestureTag;
+    if (move) {
+      if (impl_->webSessions != nullptr)
+        impl_->webSessions->pointerMove(
+            tag, x - impl_->webGestureOriginX,
+            y - impl_->webGestureOriginY, shift, ctrl, alt, meta);
+      return;
+    }
+    if (up) {
+      if (impl_->webSessions != nullptr)
+        impl_->webSessions->pointerUp(
+            tag, x - impl_->webGestureOriginX,
+            y - impl_->webGestureOriginY, impl_->webGestureButton, shift,
+            ctrl, alt, meta);
+      logLine(
+          "FABRIC web pointer up (%.0f,%.0f) -> tag %d", x, y, (int)tag);
+      impl_->webGestureActive = false;
+      impl_->dragActive = false;
+      impl_->dragScrolling = false;
+      return;
+    }
+    if (down)
+      return; // a second down mid-gesture: single-pointer host
+  }
+  if (down && isWebViewComponentName(target->getComponentName()) &&
+      impl_->webSessions != nullptr &&
+      impl_->webSessions->sessionFor(target->getTag()) != nullptr) {
+    float rectX = 0, rectY = 0, rectW = 0, rectH = 0;
+    if (impl_->delegate != nullptr)
+      impl_->delegate->frameRectFor(
+          target->getTag(), &rectX, &rectY, &rectW, &rectH);
+    if (impl_->webFocusedTag != target->getTag()) {
+      blurWebFocus(*impl_);
+      impl_->webFocusedTag = target->getTag();
+      impl_->webSessions->setFocused(impl_->webFocusedTag, true);
+    }
+    const long long now = nowMs();
+    const double dx = x - impl_->webLastDownX;
+    const double dy = y - impl_->webLastDownY;
+    if (now - impl_->webLastDownMs <= 500 && dx * dx + dy * dy <= 16.0)
+      impl_->webClickCount += 1;
+    else
+      impl_->webClickCount = 1;
+    impl_->webLastDownMs = now;
+    impl_->webLastDownX = x;
+    impl_->webLastDownY = y;
+    impl_->webGestureActive = true;
+    impl_->webGestureTag = target->getTag();
+    impl_->webGestureButton = webButton(button);
+    impl_->webGestureOriginX = rectX;
+    impl_->webGestureOriginY = rectY;
+    impl_->webSessions->pointerDown(
+        target->getTag(), x - rectX, y - rectY, impl_->webGestureButton,
+        impl_->webClickCount, shift, ctrl, alt, meta);
+    logLine(
+        "FABRIC web pointer down (%.0f,%.0f) -> tag %d button=%d "
+        "pressCount=%d",
+        x, y, (int)target->getTag(), impl_->webGestureButton,
+        impl_->webClickCount);
+    return;
+  }
+  if (down)
+    blurWebFocus(*impl_);
+  if (move && !impl_->dragActive &&
+      isWebViewComponentName(target->getComponentName()) &&
+      impl_->webSessions != nullptr &&
+      impl_->webSessions->sessionFor(target->getTag()) != nullptr) {
+    float rectX = 0, rectY = 0, rectW = 0, rectH = 0;
+    if (impl_->delegate != nullptr)
+      impl_->delegate->frameRectFor(
+          target->getTag(), &rectX, &rectY, &rectW, &rectH);
+    impl_->webSessions->pointerMove(
+        target->getTag(), x - rectX, y - rectY, shift, ctrl, alt, meta);
+    return;
   }
 
   // Sevyn Maps S5 — host-side map gesture ownership. A down whose
@@ -1700,6 +1899,37 @@ void FabricRuntime::dispatchPointer(
 void FabricRuntime::dispatchScroll(double x, double y, double dx, double dy) {
   if (!impl_ || !impl_->delegate)
     return;
+  // Sevyn Browser: the wheel over a web view scrolls the page
+  // (the daemon's scroll input at view-local coordinates)
+  // instead of scrolling an enclosing ScrollView — the page
+  // owns the gesture under its frame, chrome over it resolves
+  // to its own tag. The scroll feed carries no modifiers, so
+  // the last pointer/key snapshot rides along (Ctrl-wheel).
+  if (impl_->webSessions != nullptr && impl_->scheduler != nullptr) {
+    const facebook::react::Tag hitTag =
+        impl_->delegate->hitTest((float)x, (float)y);
+    if (hitTag != 0) {
+      std::shared_ptr<const facebook::react::ShadowNode> root;
+      impl_->scheduler->getUIManager()->getShadowTreeRegistry().visit(
+          1, [&root](const facebook::react::ShadowTree& shadowTree) {
+            root = shadowTree.getCurrentRevision().rootShadowNode;
+          });
+      auto node = root != nullptr ? findNodeByTag(root, hitTag) : nullptr;
+      if (node != nullptr &&
+          isWebViewComponentName(node->getComponentName()) &&
+          impl_->webSessions->sessionFor(hitTag) != nullptr) {
+        float rectX = 0, rectY = 0, rectW = 0, rectH = 0;
+        impl_->delegate->frameRectFor(hitTag, &rectX, &rectY, &rectW, &rectH);
+        if (impl_->webSessions->scroll(
+                hitTag, x - rectX, y - rectY, dx, dy, impl_->lastShift,
+                impl_->lastCtrl, impl_->lastAlt, impl_->lastMeta))
+          logLine(
+              "FABRIC web scroll (%.0f,%.0f) d(%.0f,%.0f) -> tag %d", x, y,
+              dx, dy, (int)hitTag);
+        return;
+      }
+    }
+  }
   // Sevyn Maps S5: the wheel over a map zooms around the pointer
   // (scroll up = in, the desktop map convention) instead of
   // scrolling an enclosing ScrollView — the map owns the gesture
@@ -1775,6 +2005,30 @@ void FabricRuntime::dispatchKey(
     uint32_t key, bool pressed, bool shift, bool ctrl, bool alt, bool meta) {
   if (!impl_ || !impl_->scheduler)
     return;
+  impl_->lastShift = shift;
+  impl_->lastCtrl = ctrl;
+  impl_->lastAlt = alt;
+  impl_->lastMeta = meta;
+  // Sevyn Browser: a focused web view owns the keyboard — both
+  // key-down and key-up forward to the page (keycode = evdev + 8,
+  // the XKB hardware code; keyval = the keysym). A focused
+  // TextInput wins when both somehow hold focus (a JS focus
+  // command can focus a field without a pointer down blurring
+  // the page first): the field is the visible typing target.
+  const bool textInputFocused =
+      impl_->textInputSessions != nullptr &&
+      impl_->textInputSessions->focusedTag().has_value();
+  if (!textInputFocused && impl_->webFocusedTag != 0 &&
+      impl_->webSessions != nullptr) {
+    if (impl_->webSessions->sessionFor(impl_->webFocusedTag) == nullptr) {
+      impl_->webFocusedTag = 0; // unmounted while focused
+    } else {
+      impl_->webSessions->key(
+          impl_->webFocusedTag, pressed, key + 8,
+          keysymForEvdev(key, shift), shift, ctrl, alt, meta);
+      return;
+    }
+  }
   handleTextInputKey(*impl_, key, pressed, shift, ctrl, alt, meta);
 }
 
