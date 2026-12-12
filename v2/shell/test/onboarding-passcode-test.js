@@ -206,7 +206,8 @@ function makeCtx(initial) {
   c.tapText("Get Started");
   c.tapText("Continue");
   c.tapText("Continue");
-  check("get started + Continues write language, region, then passcode, and show the pad", () => {
+  c.tapText("Continue");
+  check("get started + Continues write language, region, accessibility, then passcode, and show the pad", () => {
     assert.ok(
       c.settingsWrites.includes("sevyn settings set onboardingStep language"),
       "step language written",
@@ -283,6 +284,7 @@ function makeCtx(initial) {
   c.tapText("Get Started");
   c.tapText("Continue");
   c.tapText("Continue");
+  c.tapText("Continue");
   check("skip reaches Ready with no set call and step ready", () => {
     assert.ok(c.texts().includes("Create a passcode"), "passcode screen");
     c.tapText("Set up later");
@@ -299,6 +301,7 @@ function makeCtx(initial) {
 {
   const c = makeCtx({ passcodeSet: true });
   c.tapText("Get Started");
+  c.tapText("Continue");
   c.tapText("Continue");
   c.tapText("Continue");
   check("already-set: the set is refused and the step offers Continue", () => {

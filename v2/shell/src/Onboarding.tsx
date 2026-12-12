@@ -4,8 +4,8 @@
 // step entries (id + component); each step writes one field of the
 // shared OnboardingState, and Ready reads them all. At this head
 // the machine holds Hello -> Language -> Region & Keyboard ->
-// Passcode -> Ready (5 dots); the remaining steps slot in as one
-// array entry each, in the LOCKED order (SPEC.md): Accessibility,
+// Accessibility -> Passcode -> Ready (6 dots); the remaining steps
+// slot in as one array entry each, in the LOCKED order (SPEC.md):
 // Wi-Fi, Terms, Sevyn ID, Appearance, Privacy.
 // The gate in Shell.tsx mounts this instead of the desktop until
 // onboardingCompleted is "1".
@@ -59,6 +59,11 @@ import { View, Text, Pressable } from "./host";
 import { RegionStep, validKeyboardId } from "./OnboardingRegion";
 import { accentFill, normalizeThemeMode, resolveAccent, type ThemeMode } from "./theme";
 import { LanguageStep } from "./OnboardingLanguage";
+import {
+  AccessibilityStep,
+  A11Y_SETTINGS_KEYS,
+  type AccessibilityState,
+} from "./OnboardingAccessibility";
 
 // The LOCKED 11-step order (SPEC.md). STEPS below is the
 // implemented prefix at this head; each step PR appends its entry
@@ -81,12 +86,19 @@ export const ALL_STEP_IDS: readonly string[] = [
 // valid_onboarding_step) — the eleven above, plus the legacy
 // single digits 0-9, which read_settings would otherwise repair
 // to the default and restart a mid-flow device.
-export type StepId = "hello" | "language" | "region" | "passcode" | "ready";
+export type StepId =
+  | "hello"
+  | "language"
+  | "region"
+  | "accessibility"
+  | "passcode"
+  | "ready";
 
 export const STEP_IDS: readonly StepId[] = [
   "hello",
   "language",
   "region",
+  "accessibility",
   "passcode",
   "ready",
 ];
@@ -124,6 +136,8 @@ export interface OnboardingState {
   appearance: string;
   /** OS accent name, default "violet". */
   accent: string;
+  /** The six Accessibility toggles (OB-4), all off by default. */
+  accessibility: AccessibilityState;
 }
 
 const STRINGS = {
@@ -808,6 +822,12 @@ const STEPS: readonly StepDef[] = [
     continueLabel: STRINGS.continue,
   },
   {
+    id: "accessibility",
+    component: AccessibilityStep,
+    hasContinue: true,
+    continueLabel: STRINGS.continue,
+  },
+  {
     id: "passcode",
     component: PasscodeStep,
     hasContinue: false,
@@ -853,6 +873,8 @@ export function Onboarding(props: OnboardingProps): React.ReactElement {
   const [state, setState] = React.useState<OnboardingState>(() => {
     const language = readSetting("language");
     const keyboard = readSetting("keyboard");
+    const readA11y = (key: keyof AccessibilityState): boolean =>
+      readSetting(A11Y_SETTINGS_KEYS[key]) === "1";
     return {
       language: language === null || language === "en" ? "en-US" : language,
       region: readSetting("region") ?? "US",
@@ -862,6 +884,14 @@ export function Onboarding(props: OnboardingProps): React.ReactElement {
       passcode: "",
       appearance: mode,
       accent,
+      accessibility: {
+        screenReader: readA11y("screenReader"),
+        magnifier: readA11y("magnifier"),
+        highContrast: readA11y("highContrast"),
+        stickyKeys: readA11y("stickyKeys"),
+        slowKeys: readA11y("slowKeys"),
+        bounceKeys: readA11y("bounceKeys"),
+      },
     };
   });
   const patchState = (patch: Partial<OnboardingState>): void => {
