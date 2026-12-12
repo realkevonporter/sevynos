@@ -1,15 +1,17 @@
 // SevynOS v2 — Control Center (polish surface (i), manifest §4a).
 //
 // A panel, not a menu: it hangs off the control icon at the bar's
-// right end (top 40, right 16, 320 wide). Live: the mode segmented
-// control (light/dark), the volume slider, and the Bluetooth
-// toggle (`sevyn bt power on|off`; the state reads statusd's
-// `bluetooth` key, which the CLI announces on every power/status
-// call — opening the panel re-reads `sevyn bt status` so a change
-// made in Settings shows here). Brightness stays DIMMED with a
-// SOON label — no backlight control exists, so it must not look
-// functional. Wi-Fi is a status row only (statusd's wifi is
-// read-only — no toggle).
+// right end (top 40, right 16, 320 wide). Live: the mode
+// segmented control (light/dark), the volume slider, the
+// brightness slider (gap unit 26 — statusd owns the backlight;
+// when the status key reads "unknown" there is no backlight on
+// this hardware and the row stays dimmed with an honest "—"),
+// and the Bluetooth toggle (`sevyn bt power on|off`; the state
+// reads statusd's `bluetooth` key, which the CLI announces on
+// every power/status call — opening the panel re-reads
+// `sevyn bt status` so a change made in Settings shows here).
+// Wi-Fi is a status row only (statusd's wifi is read-only — no
+// toggle).
 //
 // Volume is TWO writes on release, because the two halves are
 // separate daemons and neither updates the other:
@@ -73,12 +75,40 @@ type CcStatus = {
   wifi?: string;
   volume?: string;
   bluetooth?: string;
+  brightness?: string;
 };
 
 export function parseVolume(v: string | undefined): number {
   const n = v == null ? NaN : parseFloat(v);
   if (!Number.isFinite(n)) return 50;
   return Math.max(0, Math.min(100, Math.round(n)));
+}
+
+// The brightness percent, or null when statusd reports no
+// backlight ("unknown" — QEMU, desktops without a panel). The
+// slider's floor is 5: statusd clamps there too (0% is a black
+// screen with no TTY recovery), the UI just never asks for less.
+export const BRIGHTNESS_FLOOR = 5;
+export function parseBrightness(v: string | undefined): number | null {
+  if (v == null || v === "" || v === "unknown") return null;
+  const n = parseFloat(v);
+  if (!Number.isFinite(n)) return null;
+  return Math.max(0, Math.min(100, Math.round(n)));
+}
+
+// The one brightness commit, shared by the Control Center slider,
+// the Settings Displays slider shape, and the brightness keys
+// (gap unit 27): `sevyn brightness set <n>` asks statusd to write
+// the sysfs backlight; the broadcast re-renders every reader.
+// Best-effort with a logged failure, like commitSystemVolume.
+export function commitSystemBrightness(n: number, source: string): void {
+  const clamped = Math.max(BRIGHTNESS_FLOOR, Math.min(100, Math.round(n)));
+  void Sevyn.execAsync("sevyn brightness set " + clamped).then((raw) => {
+    const code = parseInt(raw.split("\n")[0], 10);
+    if (code !== 0) {
+      Sevyn.log(source + ": sevyn brightness set " + clamped + " exited " + code);
+    }
+  });
 }
 
 function wifiStatusLabel(v: string | undefined): string {
@@ -117,9 +147,9 @@ export function volumeTrackGeometry(windowWidth: number): {
   };
 }
 
-function valueFromX(x: number, trackLeft: number): number {
+function valueFromX(x: number, trackLeft: number, floor = 0): number {
   const v = Math.round(((x - (trackLeft + CC.sliderKnob / 2)) / KNOB_TRAVEL) * 100);
-  return Math.max(0, Math.min(100, v));
+  return Math.max(floor, Math.min(100, v));
 }
 
 // The one system-volume commit, shared by the Control Center
@@ -202,21 +232,31 @@ export function ControlCenter(props: ControlCenterProps): React.ReactElement {
       }
     });
   }
+  const statusBrightness = parseBrightness(status.brightness);
 
   // The drag value while the pointer is down; null means the slider
   // follows the status store (the source of truth).
   const [dragValue, setDragValue] = React.useState<number | null>(null);
-  const sessionRef = React.useRef<{ active: boolean } | null>(null);
+  const [dragBrightness, setDragBrightness] = React.useState<number | null>(null);
+  const sessionRef = React.useRef<{
+    active: boolean;
+    kind: "volume" | "brightness";
+  } | null>(null);
   const dragValueRef = React.useRef<number | null>(null);
   dragValueRef.current = dragValue;
+  const dragBrightnessRef = React.useRef<number | null>(null);
+  dragBrightnessRef.current = dragBrightness;
   const statusVolumeRef = React.useRef(statusVolume);
   statusVolumeRef.current = statusVolume;
+  const statusBrightnessRef = React.useRef(statusBrightness);
+  statusBrightnessRef.current = statusBrightness;
   // The surface size for the drag geometry (a ref, like the values
   // above — the move/up subscriptions are registered once).
   const sizeRef = React.useRef(size);
   sizeRef.current = size;
 
   const shownValue = dragValue ?? statusVolume;
+  const shownBrightness = dragBrightness ?? statusBrightness;
 
   function commitVolume(n: number): void {
     commitSystemVolume(n, "control-center");
@@ -231,7 +271,11 @@ export function ControlCenter(props: ControlCenterProps): React.ReactElement {
       if (!s || !s.active) return false;
       if (ev.x < 0 || ev.y < 0) return false;
       const { trackLeft } = volumeTrackGeometry(sizeRef.current.width);
-      setDragValue(valueFromX(ev.x, trackLeft));
+      if (s.kind === "brightness") {
+        setDragBrightness(valueFromX(ev.x, trackLeft, BRIGHTNESS_FLOOR));
+      } else {
+        setDragValue(valueFromX(ev.x, trackLeft));
+      }
       return true;
     });
     const unsubUp = subscribePointerUp((ev) => {
@@ -242,6 +286,13 @@ export function ControlCenter(props: ControlCenterProps): React.ReactElement {
       // the drag cancels and nothing is written.
       if (ev.left) {
         setDragValue(null);
+        setDragBrightness(null);
+        return true;
+      }
+      if (s.kind === "brightness") {
+        const n = dragBrightnessRef.current ?? statusBrightnessRef.current ?? 50;
+        setDragBrightness(null);
+        commitSystemBrightness(n, "control-center");
         return true;
       }
       const n = dragValueRef.current ?? statusVolumeRef.current;
@@ -271,17 +322,25 @@ export function ControlCenter(props: ControlCenterProps): React.ReactElement {
 
   function onVolumePress(ev: PressEvent): void {
     if (typeof ev.nativeEvent.x !== "number") return;
-    sessionRef.current = { active: true };
+    sessionRef.current = { active: true, kind: "volume" };
     const { trackLeft } = volumeTrackGeometry(size.width);
     setDragValue(valueFromX(ev.nativeEvent.x, trackLeft));
   }
 
+  function onBrightnessPress(ev: PressEvent): void {
+    if (typeof ev.nativeEvent.x !== "number") return;
+    if (statusBrightness === null) return;
+    sessionRef.current = { active: true, kind: "brightness" };
+    const { trackLeft } = volumeTrackGeometry(size.width);
+    setDragBrightness(valueFromX(ev.nativeEvent.x, trackLeft, BRIGHTNESS_FLOOR));
+  }
+
   const knobLeft = (shownValue / 100) * KNOB_TRAVEL;
   const fillWidth = CC.sliderKnob / 2 + knobLeft;
-  // The brightness row is dimmed and static — its knob sits at 50%
-  // and never moves (there is no backlight to drive).
-  const dimKnobLeft = 0.5 * KNOB_TRAVEL;
-  const dimFillWidth = CC.sliderKnob / 2 + dimKnobLeft;
+  // The brightness knob follows the status percent; with no
+  // backlight ("unknown") it sits dimmed at 50% and never moves.
+  const brightKnobLeft = ((shownBrightness ?? 50) / 100) * KNOB_TRAVEL;
+  const brightFillWidth = CC.sliderKnob / 2 + brightKnobLeft;
 
   const rowGap = { marginTop: CC.rowGap };
 
@@ -470,9 +529,11 @@ export function ControlCenter(props: ControlCenterProps): React.ReactElement {
             </Text>
           </View>
 
-          {/* Brightness: dimmed + SOON. No backlight control exists
-              anywhere in the tree, so this row is not a Pressable —
-              it must not look functional. */}
+          {/* Brightness slider (gap unit 26): the volume row's
+              geometry and commit-on-release shape. With no
+              backlight on this hardware the row is dimmed, not a
+              Pressable, and the value reads "—" — honest, not
+              SOON: the feature exists, the panel does not. */}
           <View
             style={{
               ...rowGap,
@@ -482,60 +543,108 @@ export function ControlCenter(props: ControlCenterProps): React.ReactElement {
             }}
           >
             <Text
-              style={{ width: LABEL_W, ...typeStyle("body"), color: palette.textMuted }}
+              style={{
+                width: LABEL_W,
+                ...typeStyle("body"),
+                color:
+                  statusBrightness === null ? palette.textMuted : palette.textPrimary,
+              }}
             >
               Brightness
             </Text>
-            <View
-              style={{
-                flex: 1,
-                height: CC.sliderRowHeight,
-                justifyContent: "center",
-                marginLeft: ROW_GAP,
-              }}
-            >
+            {statusBrightness === null ? (
               <View
                 style={{
-                  height: CC.sliderTrackHeight,
-                  borderRadius: 2,
-                  backgroundColor: palette.border,
+                  flex: 1,
+                  height: CC.sliderRowHeight,
+                  justifyContent: "center",
+                  marginLeft: ROW_GAP,
                 }}
-              />
-              <View
+              >
+                <View
+                  style={{
+                    height: CC.sliderTrackHeight,
+                    borderRadius: 2,
+                    backgroundColor: palette.border,
+                  }}
+                />
+                <View
+                  style={{
+                    position: "absolute",
+                    left: 0,
+                    top: TRACK_TOP,
+                    width: brightFillWidth,
+                    height: CC.sliderTrackHeight,
+                    borderRadius: 2,
+                    backgroundColor: palette.textMuted,
+                  }}
+                />
+                <View
+                  style={{
+                    position: "absolute",
+                    left: brightKnobLeft,
+                    top: KNOB_TOP,
+                    width: CC.sliderKnob,
+                    height: CC.sliderKnob,
+                    borderRadius: CC.sliderKnob / 2,
+                    backgroundColor: palette.textMuted,
+                  }}
+                />
+              </View>
+            ) : (
+              <Pressable
+                testID="cc-brightness-slider"
+                onPress={onBrightnessPress}
                 style={{
-                  position: "absolute",
-                  left: 0,
-                  top: TRACK_TOP,
-                  width: dimFillWidth,
-                  height: CC.sliderTrackHeight,
-                  borderRadius: 2,
-                  backgroundColor: palette.textMuted,
+                  flex: 1,
+                  height: CC.sliderRowHeight,
+                  justifyContent: "center",
+                  marginLeft: ROW_GAP,
                 }}
-              />
-              <View
-                style={{
-                  position: "absolute",
-                  left: dimKnobLeft,
-                  top: KNOB_TOP,
-                  width: CC.sliderKnob,
-                  height: CC.sliderKnob,
-                  borderRadius: CC.sliderKnob / 2,
-                  backgroundColor: palette.textMuted,
-                }}
-              />
-            </View>
+              >
+                <View
+                  style={{
+                    height: CC.sliderTrackHeight,
+                    borderRadius: 2,
+                    backgroundColor: palette.border,
+                  }}
+                />
+                <View
+                  style={{
+                    position: "absolute",
+                    left: 0,
+                    top: TRACK_TOP,
+                    width: brightFillWidth,
+                    height: CC.sliderTrackHeight,
+                    borderRadius: 2,
+                    backgroundColor: accentFill,
+                  }}
+                />
+                <View
+                  style={{
+                    position: "absolute",
+                    left: brightKnobLeft,
+                    top: KNOB_TOP,
+                    width: CC.sliderKnob,
+                    height: CC.sliderKnob,
+                    borderRadius: CC.sliderKnob / 2,
+                    backgroundColor: palette.textPrimary,
+                  }}
+                />
+              </Pressable>
+            )}
             <Text
-              testID="cc-brightness-soon"
+              testID="cc-brightness-value"
               style={{
                 width: PCT_W,
                 marginLeft: ROW_GAP,
-                ...typeStyle("subhead"),
-                color: palette.textMuted,
-                fontWeight: "bold",
+                ...typeStyle("body"),
+                color:
+                  statusBrightness === null ? palette.textMuted : palette.textSecondary,
                 textAlign: "right",
               }}
             >
-              SOON
+              {shownBrightness === null ? "—" : shownBrightness + "%"}
             </Text>
           </View>
 

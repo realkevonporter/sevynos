@@ -1,7 +1,8 @@
 /* SevynOS v2 M1 — status daemon (sevyn-statusd).
  *
- * The live system-status service. It owns six values — battery, wifi,
- * volume, ai.god_mode (P2), ai.relay (relay 1b), ai.screen (relay
+ * The live system-status service. It owns seven values — battery, wifi,
+ * volume, brightness (gap unit 26), ai.god_mode (P2), ai.relay
+ * (relay 1b), ai.screen (relay
  * frames, R8/S2) — and pushes every
  * change to all subscribers over a Unix socket.
  * Nothing in the system polls for status: changes arrive by event.
@@ -42,6 +43,16 @@
  *   client -> SET_TIMEZONE <tz>
  *                         : validate an IANA name, write /etc/timezone
  *                           + re-link /etc/localtime. Replies OK/ERR.
+ *   client -> SET_BRIGHTNESS <0..100>
+ *                         : set the internal panel backlight
+ *                           (/sys/class/backlight, gap unit 26).
+ *                           The applied value clamps to a 5% floor
+ *                           (0% is a black screen with no TTY
+ *                           recovery path). Replies OK <pct> (the
+ *                           applied percent) or ERR no-backlight.
+ *                           The `brightness` key publishes the
+ *                           percent, or "unknown" when the machine
+ *                           has no backlight (QEMU).
  *   daemon -> TIME ...    : the GET_TIME reply (see above).
  * At startup the daemon restores the last-known good time when it is
  * newer than the current clock — the dead-RTC-battery mask: a reboot
@@ -59,6 +70,7 @@
  * Build: gcc, libc only. Run as root from the guest init script.
  */
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/rtc.h>
@@ -178,6 +190,7 @@ static struct value values[] = {
     { "wifi", "unknown" },
     { "bluetooth", "unknown" },
     { "volume", "100" },
+    { "brightness", "unknown" },
     { "ai.god_mode", "off" },
     { "ai.relay", "off" },
     { "ai.screen", "off" },
@@ -269,12 +282,217 @@ static bool read_sysfs(const char *path, char *buf, size_t cap)
     return true;
 }
 
+/* --- brightness (gap unit 26) --- */
+
+/* The internal panel backlight, owned here because statusd runs as
+ * root and sysfs backlight writes need it (the SET_TIME trust
+ * model). Scope is the internal panel only: external monitors keep
+ * their own controls (DDC/CI is a follow-up unit if wanted), so on
+ * a mirrored TV the brightness moves the laptop panel only.
+ *
+ * Defaults flagged in the PR (Kevon had not answered when this was
+ * built): a 5% floor (0% is a black screen and SevynOS has no TTY
+ * fallback to recover from it), and statusd persists the applied
+ * percent and reapplies it at startup (sysfs resets on boot; the
+ * shell reapplying would race shell start and flash). */
+#define BRIGHTNESS_FLOOR_PCT 5
+#define BACKLIGHT_CLASS_DIR "/sys/class/backlight"
+#define BACKLIGHT_DIR_ENV "SEVYN_BACKLIGHT_DIR"
+#define BRIGHTNESS_STATE_ENV "SEVYN_BRIGHTNESS_STATE"
+
+static const char *BRIGHTNESS_STATE_PATHS[] = {
+    "/var/lib/sevynos/brightness",
+    "/data/sevynos/brightness",
+    NULL,
+};
+
+static char backlight_brightness_path[512] = "";
+static long backlight_max = 0;
+
+static int brightness_pct_from_raw(long raw)
+{
+    if (backlight_max <= 0)
+        return -1;
+    long pct = (raw * 100 + backlight_max / 2) / backlight_max;
+    if (pct < 0)
+        pct = 0;
+    if (pct > 100)
+        pct = 100;
+    return (int)pct;
+}
+
+/* Publish the percent the sysfs file currently reads. */
+static void publish_brightness(void)
+{
+    char val[64];
+    if (!backlight_brightness_path[0] ||
+        !read_sysfs(backlight_brightness_path, val, sizeof(val)))
+        return;
+    int pct = brightness_pct_from_raw(strtol(val, NULL, 10));
+    if (pct < 0)
+        return;
+    char out[16];
+    snprintf(out, sizeof(out), "%d", pct);
+    set_value("brightness", out);
+}
+
+static void persist_brightness(int pct)
+{
+    const char *override = getenv(BRIGHTNESS_STATE_ENV);
+    if (override && *override) {
+        FILE *f = fopen(override, "w");
+        if (f) {
+            fprintf(f, "%d\n", pct);
+            (void)fclose(f);
+        }
+        return;
+    }
+    for (int i = 0; BRIGHTNESS_STATE_PATHS[i]; i++) {
+        char dir[256];
+        snprintf(dir, sizeof(dir), "%s", BRIGHTNESS_STATE_PATHS[i]);
+        char *slash = strrchr(dir, '/');
+        if (slash) {
+            *slash = '\0';
+            mkdir(dir, 0755);
+        }
+        FILE *f = fopen(BRIGHTNESS_STATE_PATHS[i], "w");
+        if (f) {
+            fprintf(f, "%d\n", pct);
+            (void)fclose(f);
+        }
+    }
+}
+
+/* The persisted percent, or -1. The state env override (checks)
+ * names one file; production reads the two persistence paths and
+ * takes the first that parses (both are written together, so they
+ * agree when both persist). */
+static int read_persisted_brightness(void)
+{
+    const char *override = getenv(BRIGHTNESS_STATE_ENV);
+    const char *paths[3] = { override, NULL, NULL };
+    if (!override || !*override) {
+        paths[0] = BRIGHTNESS_STATE_PATHS[0];
+        paths[1] = BRIGHTNESS_STATE_PATHS[1];
+    }
+    for (int i = 0; paths[i]; i++) {
+        FILE *f = fopen(paths[i], "r");
+        if (!f)
+            continue;
+        char buf[64];
+        bool ok = fgets(buf, sizeof(buf), f) != NULL;
+        fclose(f);
+        if (!ok)
+            continue;
+        char *end = NULL;
+        long v = strtol(buf, &end, 10);
+        if (end != buf && v >= 0 && v <= 100)
+            return (int)v;
+    }
+    return -1;
+}
+
+/* Apply a percent (clamped to the floor..100) to the sysfs file,
+ * publish + persist the percent actually applied. Returns the
+ * applied percent, or -1 when there is no backlight / the write
+ * failed. */
+static int apply_brightness(int pct)
+{
+    if (!backlight_brightness_path[0] || backlight_max <= 0)
+        return -1;
+    if (pct < BRIGHTNESS_FLOOR_PCT)
+        pct = BRIGHTNESS_FLOOR_PCT;
+    if (pct > 100)
+        pct = 100;
+    long raw = (pct * backlight_max + 50) / 100;
+    if (raw < 1)
+        raw = 1;
+    if (raw > backlight_max)
+        raw = backlight_max;
+    int fd = open(backlight_brightness_path, O_WRONLY);
+    if (fd < 0) {
+        log_line("STATUSD brightness write failed %s: %s",
+                 backlight_brightness_path, strerror(errno));
+        return -1;
+    }
+    char buf[32];
+    int n = snprintf(buf, sizeof(buf), "%ld\n", raw);
+    ssize_t w = write(fd, buf, (size_t)n);
+    close(fd);
+    if (w != n) {
+        log_line("STATUSD brightness write failed %s: %s",
+                 backlight_brightness_path, strerror(errno));
+        return -1;
+    }
+    int applied = brightness_pct_from_raw(raw);
+    publish_brightness();
+    persist_brightness(applied);
+    log_line("STATUSD brightness set %d%% (raw %ld/%ld)", applied, raw,
+             backlight_max);
+    return applied;
+}
+
+/* Probe the backlight class dir for the first device with a usable
+ * max_brightness + brightness pair. The class dir is env-overridable
+ * for checks (a fake backlight tree); production always probes
+ * /sys/class/backlight. No device (QEMU) leaves the key "unknown". */
+static void probe_backlight(void)
+{
+    const char *class_dir = getenv(BACKLIGHT_DIR_ENV);
+    if (!class_dir || !*class_dir)
+        class_dir = BACKLIGHT_CLASS_DIR;
+    DIR *d = opendir(class_dir);
+    if (!d) {
+        log_line("STATUSD no backlight dir %s (%s); brightness unknown",
+                 class_dir, strerror(errno));
+        return;
+    }
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (ent->d_name[0] == '.')
+            continue;
+        char max_path[512], bright_path[512], val[64];
+        snprintf(max_path, sizeof(max_path), "%s/%s/max_brightness",
+                 class_dir, ent->d_name);
+        snprintf(bright_path, sizeof(bright_path), "%s/%s/brightness",
+                 class_dir, ent->d_name);
+        if (!read_sysfs(max_path, val, sizeof(val)))
+            continue;
+        long max = strtol(val, NULL, 10);
+        if (max <= 0 || !read_sysfs(bright_path, val, sizeof(val)))
+            continue;
+        snprintf(backlight_brightness_path,
+                 sizeof(backlight_brightness_path), "%s", bright_path);
+        backlight_max = max;
+        log_line("STATUSD backlight %s max=%ld", bright_path, max);
+        break;
+    }
+    closedir(d);
+    if (!backlight_brightness_path[0])
+        log_line("STATUSD no usable backlight in %s; brightness unknown",
+                 class_dir);
+}
+
+/* Startup: reapply the persisted percent (sysfs resets on boot),
+ * else publish whatever the panel came up at. */
+static void restore_brightness(void)
+{
+    if (!backlight_brightness_path[0])
+        return;
+    int persisted = read_persisted_brightness();
+    if (persisted >= 0) {
+        if (apply_brightness(persisted) >= 0)
+            return;
+    }
+    publish_brightness();
+}
+
 /* --- sysfs watchers (inotify) --- */
 
 struct watch {
     int wd;
     const char *key;      /* value this watch feeds */
-    char path[256];       /* file being watched */
+    char path[512];       /* file being watched */
     const char *map_up;   /* sysfs text -> published value, or NULL (raw) */
 };
 
@@ -319,6 +537,16 @@ static void setup_sysfs_watches(void)
             break;
         }
     }
+    /* Brightness (gap unit 26): probe the backlight, publish the
+     * current percent, and watch the sysfs file so an external
+     * change (firmware keys, another writer) broadcasts too. The
+     * persisted percent is reapplied after this (restore_brightness
+     * in main) so the watch is already armed for our own write. */
+    probe_backlight();
+    if (backlight_brightness_path[0]) {
+        publish_brightness();
+        add_watch(backlight_brightness_path, "brightness");
+    }
     /* Wifi: first wireless interface's operstate. The tray shows
      * "Wi-Fi" only for "on" (see StatusTray.tsx), so the raw
      * operstate is mapped onto the tray contract — "up" means
@@ -362,7 +590,20 @@ static void handle_inotify(void)
                     if (strcmp(watches[i].key, "wifi") == 0)
                         set_value("wifi",
                                   strcmp(val, "up") == 0 ? "on" : "off");
-                    else
+                    else if (strcmp(watches[i].key, "brightness") == 0) {
+                        /* The sysfs file holds raw units; the key
+                         * publishes percent. Persist too, so a
+                         * firmware-key change survives reboot the
+                         * same way a SET_BRIGHTNESS does. */
+                        int pct =
+                            brightness_pct_from_raw(strtol(val, NULL, 10));
+                        if (pct >= 0) {
+                            char out[16];
+                            snprintf(out, sizeof(out), "%d", pct);
+                            set_value("brightness", out);
+                            persist_brightness(pct);
+                        }
+                    } else
                         set_value(watches[i].key, val);
                 }
             }
@@ -699,6 +940,34 @@ static void handle_set_timezone(const char *line, int reply_fd)
     send_reply(reply_fd, "OK %s", tz);
 }
 
+/* SET_BRIGHTNESS <0..100> (gap unit 26): the privileged backlight
+ * write. Replies OK <applied-pct> / ERR <reason> to the requesting
+ * client only, like the time verbs. */
+static void handle_set_brightness(const char *line, int reply_fd)
+{
+    char pct_s[64] = "";
+    if (sscanf(line, "%*s %63s", pct_s) != 1) {
+        send_reply(reply_fd, "ERR usage: SET_BRIGHTNESS <0..100>");
+        return;
+    }
+    char *end = NULL;
+    long pct = strtol(pct_s, &end, 10);
+    if (end == pct_s || *end != '\0' || pct < 0 || pct > 100) {
+        send_reply(reply_fd, "ERR invalid brightness");
+        return;
+    }
+    if (!backlight_brightness_path[0]) {
+        send_reply(reply_fd, "ERR no-backlight");
+        return;
+    }
+    int applied = apply_brightness((int)pct);
+    if (applied < 0) {
+        send_reply(reply_fd, "ERR brightness write failed");
+        return;
+    }
+    send_reply(reply_fd, "OK %d", applied);
+}
+
 /* --- command handling --- */
 
 /* Poweroff / reboot: ask init (PID 1) to do the clean teardown, and
@@ -740,15 +1009,22 @@ static void handle_command(const char *line, int reply_fd)
         return;
     if (strcmp(cmd, "SET") == 0) {
         /* SET <key> with no value clears the key (update.available
-         * is empty when no update is waiting). */
+         * is empty when no update is waiting). Brightness is
+         * daemon-owned hardware state (gap unit 26): a plain SET
+         * would desync the key from the panel, so it is refused —
+         * SET_BRIGHTNESS is the only write. */
         int fields = sscanf(line, "%*s %63s %63s", key, val);
-        if (fields == 2) {
+        if (strcmp(key, "brightness") == 0) {
+            log_line("STATUSD ignoring SET brightness (use SET_BRIGHTNESS)");
+        } else if (fields == 2) {
             log_line("STATUSD SET %s %s", key, val);
             set_value(key, val);
         } else if (fields == 1) {
             log_line("STATUSD SET %s", key);
             set_value(key, "");
         }
+    } else if (strcmp(cmd, "SET_BRIGHTNESS") == 0) {
+        handle_set_brightness(line, reply_fd);
     } else if (strcmp(cmd, "SET_TIME") == 0) {
         handle_set_time(line, reply_fd);
     } else if (strcmp(cmd, "GET_TIME") == 0) {
@@ -840,8 +1116,10 @@ int main(void)
 
     setup_sysfs_watches();
     restore_last_known_time();
-    log_line("STATUSD READY socket=%s battery=%s wifi=%s volume=%s",
-             sock_path, values[0].current, values[1].current, values[2].current);
+    restore_brightness();
+    log_line("STATUSD READY socket=%s battery=%s wifi=%s volume=%s brightness=%s",
+             sock_path, values[0].current, values[1].current, values[2].current,
+             values[3].current);
 
     char ctl_buf[LINE_MAX];
     size_t ctl_len = 0;

@@ -293,6 +293,10 @@ static void print_usage(FILE *f)
             "                              set a setting (validated)\n"
             "  sevyn volume set <n>      set the system volume (0..100;\n"
             "                              writes the statusd volume key)\n"
+            "  sevyn brightness get      show the panel brightness\n"
+            "                              (0..100, or unknown)\n"
+            "  sevyn brightness set <n>  set the panel brightness\n"
+            "                              (0..100, applied floor 5)\n"
             "  sevyn lock set-passcode   set the device passcode (6\n"
             "                              digits; prompts on stdin,\n"
             "                              or <new> <confirm> / <current>\n"
@@ -13180,6 +13184,83 @@ static int cmd_volume(int argc, char **argv)
     return 0;
 }
 
+/* `sevyn brightness get|set <n>` — gap unit 26: the panel
+ * backlight. statusd owns the hardware (it runs as root; sysfs
+ * backlight writes need it) and the `brightness` key. `get` reads
+ * the key through the statusd GET snapshot and prints
+ * `brightness=<pct|unknown>`; `set` sends the privileged
+ * SET_BRIGHTNESS verb and prints the applied percent statusd
+ * replies with (the 5% floor clamps there, so `set 0` prints
+ * `brightness=5`). No backlight on this hardware (QEMU) is an
+ * honest error on set, never a silent no-op. */
+static int cmd_brightness(int argc, char **argv)
+{
+    if (argc == 3 && strcmp(argv[2], "get") == 0) {
+        int fd = connect_sock("SEVYN_STATUS_SOCK", STATUS_SOCK);
+        if (fd < 0) {
+            fprintf(stderr, "error: statusd unreachable\n");
+            return 1;
+        }
+        if (send_line(fd, "GET") != 0) {
+            close(fd);
+            fprintf(stderr, "error: statusd unreachable\n");
+            return 1;
+        }
+        char line[512];
+        int got = 0;
+        while (read_line(fd, line, sizeof(line)) > 0) {
+            if (strncmp(line, "STATUS brightness ", 18) == 0) {
+                printf("brightness=%s\n", line + 18);
+                got = 1;
+                break;
+            }
+        }
+        close(fd);
+        if (!got) {
+            fprintf(stderr, "error: statusd did not report brightness\n");
+            return 1;
+        }
+        return 0;
+    }
+    if (argc != 4 || strcmp(argv[2], "set") != 0)
+        return usage();
+    char *end = NULL;
+    long v = strtol(argv[3], &end, 10);
+    if (end == argv[3] || *end != '\0' || v < 0 || v > 100) {
+        fprintf(stderr, "error: brightness must be an integer 0..100\n");
+        return 1;
+    }
+    int fd = connect_sock("SEVYN_STATUS_SOCK", STATUS_SOCK);
+    if (fd < 0) {
+        fprintf(stderr, "error: statusd unreachable\n");
+        return 1;
+    }
+    char cmd[64];
+    snprintf(cmd, sizeof(cmd), "SET_BRIGHTNESS %ld", v);
+    if (send_line(fd, cmd) != 0) {
+        close(fd);
+        fprintf(stderr, "error: statusd unreachable\n");
+        return 1;
+    }
+    char reply[256];
+    int n = read_line(fd, reply, sizeof(reply));
+    close(fd);
+    if (n <= 0) {
+        fprintf(stderr, "error: statusd did not reply\n");
+        return 1;
+    }
+    if (strncmp(reply, "OK ", 3) == 0) {
+        printf("brightness=%s\n", reply + 3);
+        return 0;
+    }
+    if (strncmp(reply, "ERR ", 4) == 0) {
+        fprintf(stderr, "error: %s\n", reply + 4);
+        return 1;
+    }
+    fprintf(stderr, "error: unexpected statusd reply: %s\n", reply);
+    return 1;
+}
+
 /* Find the first https:// URL in `tailscale up` output (the
  * interactive-login URL). Returns 1 and copies it to out, 0 when
  * there is none. */
@@ -17720,6 +17801,8 @@ static int dispatch(int argc, char **argv)
         return cmd_settings(argc, argv);
     if (strcmp(argv[1], "volume") == 0)
         return cmd_volume(argc, argv);
+    if (strcmp(argv[1], "brightness") == 0)
+        return cmd_brightness(argc, argv);
     if (strcmp(argv[1], "lock") == 0)
         return cmd_lock(argc, argv);
     if (strcmp(argv[1], "dialog") == 0)
