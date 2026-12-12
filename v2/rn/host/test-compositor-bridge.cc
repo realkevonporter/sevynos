@@ -888,7 +888,8 @@ int main() {
     // session, not this session's). The broadcast
     // launcher-requested DOES reach it too (the C10 global
     // Cmd+Space chord — no session filter, the line carries no
-    // session at all).
+    // session at all). The broadcast lock-requested DOES reach it
+    // too (gap unit 19 — the C10 lock chords, same shape).
     std::mutex gotMutex;
     std::vector<std::string> got;
     srv->setMenuEventHandler([&](const std::string& line) {
@@ -955,9 +956,19 @@ int main() {
             "launcher-requested line carries the event");
     }
     f.fake.sendEvent(
+        "{\"v\":1,\"event\":\"lock-requested\"}");
+    check(waitGot(4), "lock-requested reaches the handler (broadcast)");
+    {
+      std::lock_guard<std::mutex> lk(gotMutex);
+      check(got.size() == 4 &&
+                got[3].find("\"event\":\"lock-requested\"") !=
+                    std::string::npos,
+            "lock-requested line carries the event");
+    }
+    f.fake.sendEvent(
         "{\"v\":1,\"event\":\"menu-dismissed\",\"session\":\"" + session +
         "\",\"menu\":\"file\"}");
-    check(waitGot(4), "menu-dismissed reaches the handler");
+    check(waitGot(5), "menu-dismissed reaches the handler");
     srv->stop();
   }
 

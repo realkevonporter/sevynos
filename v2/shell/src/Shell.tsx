@@ -731,6 +731,15 @@ export function Shell(): React.ReactElement {
       if (launcherRef.current) closeLauncher();
       else openLauncher("spotlight");
     });
+    // Global lock chords (gap unit 19): the compositor swallows
+    // Ctrl-Cmd-Q / Super+L wherever focus is and sends
+    // `lock-requested` over the bridge. There is no lock screen yet
+    // (gap unit 33 builds it) — until then the handler only logs,
+    // so the dispatch path is observable end to end without
+    // changing any lock behavior.
+    Sevyn.onLockRequested(() => {
+      Sevyn.log("LOCK requested (no lock screen yet — gap unit 33)");
+    });
     if (menuBarState.current !== "ok") {
       const ok = Sevyn.setMenuBar([SYSTEM_MENU]);
       const next = ok ? "ok" : "failed";

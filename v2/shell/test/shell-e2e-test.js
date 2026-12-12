@@ -925,6 +925,14 @@ const pressCmdSpace = () => {
 const fireLauncherRequested = () => {
   Sevyn._handlers.launcherRequested();
 };
+// Fire a Genesis lock-requested event, as the real host would on a
+// bridge event (gap unit 19): the compositor swallows a lock chord
+// wherever focus is. The shell has no lock screen yet (unit 33), so
+// the handler only logs — the test proves the event reaches the
+// shell's handler.
+const fireLockRequested = () => {
+  Sevyn._handlers.lockRequested();
+};
 // Click the launcher's search field to focus it: tapping another
 // Pressable (the tray icon, the mode toggle) moves keyboard focus
 // off the input, and only a tap on the field itself — or a fresh
@@ -3974,6 +3982,26 @@ check("status push re-renders the tray", () => {
       "close transition logged once",
     );
   });
+
+  // Lock chord (gap unit 19): the shell has no lock screen yet
+  // (unit 33), so the handler only logs — the test proves the
+  // lock-requested event reaches the shell's handler and nothing
+  // else happens (no launcher opens, no state changes).
+  await checkAsync(
+    "lock: lock-requested reaches the shell (logs, no lock screen yet)",
+    async () => {
+      assert.ok(!launcherOpen(lastPresent().ops), "launcher starts closed");
+      fireLockRequested();
+      await flush();
+      assert.ok(
+        Sevyn._logs.some(
+          (l) => l === "LOCK requested (no lock screen yet — gap unit 33)",
+        ),
+        "lock-requested logs the request, logs=" + JSON.stringify(Sevyn._logs.slice(-5)),
+      );
+      assert.ok(!launcherOpen(lastPresent().ops), "lock-requested opens nothing");
+    },
+  );
 
   // Rapid double-press (gap unit 21): two launcher-requested
   // events delivered before a re-render must toggle twice. The

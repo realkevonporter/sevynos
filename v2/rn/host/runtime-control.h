@@ -42,16 +42,18 @@
 // events (`menu-picked` / `menu-dismissed`), plus the broadcast
 // `focus-changed` event (M5: the active-app feed — every
 // connection receives it, and onBridgeEvent forwards it without
-// a session check) and the broadcast `launcher-requested` event
-// (the C10 global Cmd+Space chord — every connection receives
-// it, and onBridgeEvent forwards it without a session check).
+// a session check) and the broadcast `launcher-requested` /
+// `lock-requested` events (the C10 global chords, Cmd+Space and
+// the lock chords — every connection receives them, and
+// onBridgeEvent forwards them without a session check).
 // The JS side reaches them through the host's
 // `Sevyn.setMenuBar` / `openMenu` / `closeMenu` / `onMenuPick` /
-// `onFocusChanged` / `onLauncherRequested` functions
-// (sevyn-rn-host.cc), which call the menu methods below; picks,
-// dismissals, focus changes, and launcher requests arrive on the
-// bridge reader thread and are handed to the menu event handler
-// the host registered, which queues them for the JS thread. The
+// `onFocusChanged` / `onLauncherRequested` / `onLockRequested`
+// functions (sevyn-rn-host.cc), which call the menu methods
+// below; picks, dismissals, focus changes, launcher requests,
+// and lock requests arrive on the bridge reader thread and are
+// handed to the menu event handler the host registered, which
+// queues them for the JS thread. The
 // connection is the owner: one host process per app, one bridge
 // connection each, so Genesis routes the pick back to the process
 // that registered the menu.
