@@ -47,6 +47,46 @@ export interface StatusSnapshot {
   "ai.screen"?: string;
 }
 
+const CLOCK_DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const CLOCK_MONTHS = [
+  "Jan",
+  "Feb",
+  "Mar",
+  "Apr",
+  "May",
+  "Jun",
+  "Jul",
+  "Aug",
+  "Sep",
+  "Oct",
+  "Nov",
+  "Dec",
+];
+
+// The tray clock label (gap unit 31): "Sat Dec 12 2:54 PM" —
+// weekday + month + day + 12-hour time, the macOS menu-bar shape.
+// Pure so the shape is pinned by the shell e2e tray assertion.
+export function formatClockLabel(d: Date): string {
+  let hours = d.getHours();
+  const minutes = String(d.getMinutes()).padStart(2, "0");
+  const ampm = hours >= 12 ? "PM" : "AM";
+  hours = hours % 12;
+  if (hours === 0) hours = 12;
+  return (
+    CLOCK_DAYS[d.getDay()] +
+    " " +
+    CLOCK_MONTHS[d.getMonth()] +
+    " " +
+    d.getDate() +
+    " " +
+    hours +
+    ":" +
+    minutes +
+    " " +
+    ampm
+  );
+}
+
 function batteryLabel(v?: string): string {
   if (v == null || v === "" || v === "unknown") return "—";
   return v + "%";
@@ -134,20 +174,16 @@ export function StatusTray(props: StatusTrayProps): React.ReactElement {
   // ticks every 30 s from Date on a self-rescheduling timeout (no
   // setInterval anywhere) — the time-service resync in Shell.tsx
   // keeps the clock itself right; this only re-renders the label.
+  // The label carries the date (gap unit 31, macOS shape:
+  // "Sat Dec 12 2:54 PM") — the audit found the clock built but
+  // dateless. No 24-hour setting yet (deferred in the unit scope;
+  // the format stays locale-less 12-hour).
   const [clockTick, setClockTick] = React.useState(0);
   React.useEffect(() => {
     const timer = setTimeout(() => setClockTick((t) => t + 1), 30 * 1000);
     return () => clearTimeout(timer);
   }, [clockTick]);
-  const clockLabel = (() => {
-    const d = new Date();
-    let hours = d.getHours();
-    const minutes = String(d.getMinutes()).padStart(2, "0");
-    const ampm = hours >= 12 ? "PM" : "AM";
-    hours = hours % 12;
-    if (hours === 0) hours = 12;
-    return hours + ":" + minutes + " " + ampm;
-  })();
+  const clockLabel = formatClockLabel(new Date());
   return (
     <React.Fragment>
       <Pressable testID="tray-wifi" onPress={props.onWifiPress} style={itemStyle}>
