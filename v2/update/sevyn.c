@@ -351,6 +351,13 @@ static void print_usage(FILE *f)
             "  sevyn browser quit          stop Chromium (idempotent)\n"
             "  sevyn browser status        Chromium + CDP + tab count +\n"
             "                              embedded state\n"
+            "  sevyn web status            WPE engine daemon (JSON;\n"
+            "                              exit 3 when sevyn-webd absent)\n"
+            "  sevyn web <verb> [args...]  Sevyn Browser control plane\n"
+            "                              (tabs/open-tab/navigate/reader/\n"
+            "                              privacy-report/downloads/...;\n"
+            "                              forwarded to sevyn-webd, JSON\n"
+            "                              on stdout, exit 0/1/2/3)\n"
             "  sevyn comms [--socket <path>] <verb>\n"
             "                              talk to a commsd other than the\n"
             "                              system one (the M10 check runs a\n"
@@ -16347,6 +16354,7 @@ static int cmd_power(const char *action, const char *verb)
 
 /* ------------------------------------------------------------------ */
 
+static int cmd_web(int argc, char **argv);
 static int dispatch(int argc, char **argv)
 {
     if (argc < 2)
@@ -16387,6 +16395,8 @@ static int dispatch(int argc, char **argv)
         return cmd_onboarding(argc, argv);
     if (strcmp(argv[1], "code") == 0)
         return cmd_code(argc, argv);
+    if (strcmp(argv[1], "web") == 0)
+        return cmd_web(argc - 2, argv + 2);
     if (strcmp(argv[1], "browser") == 0)
         return cmd_browser(argc, argv);
     if (strcmp(argv[1], "comms") == 0)
@@ -16444,6 +16454,30 @@ static int repl(void)
     }
     printf("\n");
     return 0;
+}
+
+
+/* sevyn web ... — Sevyn Browser control plane. Thin forwarder to the
+ * sevyn-web CLI shim (v2/browser-webd), which owns the SEQPACKET
+ * protocol to sevyn-webd. Absent shim/daemon => exit 3 + JSON, so the
+ * shell falls back to its mock ("Engine preview"). */
+static int cmd_web(int argc, char **argv)
+{
+    if (argc < 1) {
+        fprintf(stderr, "usage: sevyn web <verb> [args...] (see sevyn help)\n");
+        return 2;
+    }
+    const char *bin = env_or("SEVYN_WEB_BIN", "/usr/local/bin/sevyn-web");
+    if (!getenv("SEVYN_WEBD_SOCKET"))
+        setenv("SEVYN_WEBD_SOCKET", "/run/sevyn-webd.sock", 1);
+    char **child = malloc(sizeof(char *) * (size_t)(argc + 2));
+    if (!child) return 1;
+    child[0] = (char *)bin;
+    for (int i = 0; i < argc; i++) child[i + 1] = argv[i];
+    child[argc + 1] = NULL;
+    execv(bin, child);
+    printf("{\"error\":\"daemon-not-running\"}\n");
+    return 3;
 }
 
 int main(int argc, char **argv)

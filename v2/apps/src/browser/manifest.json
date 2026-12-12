@@ -1,0 +1,10 @@
+{
+  "color": "#0ea5e9",
+  "glyph": "B",
+  "id": "browser",
+  "name": "Browser",
+  "permissions": ["cli.exec"],
+  "renderer": "fabric",
+  "singleInstance": true,
+  "version": "2.0.0"
+}

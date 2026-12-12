@@ -1,0 +1,185 @@
+#!/bin/bash
+# Integration tests: stub-engine daemon + sevyn-web CLI shim,
+# exercising the CONTRACT.md verb surface end to end.
+set -u
+cd "$(dirname "$0")/.."
+BUILD=build
+TMP=$(mktemp -d /tmp/sevyn-webd-itest-XXXXXX)
+export SEVYN_WEBD_SOCKET="$TMP/webd.sock"
+export SEVYN_WEBD_STATE_DIR="$TMP/state"
+FAIL=0
+
+cleanup() {
+  [ -n "${DAEMON_PID:-}" ] && kill "$DAEMON_PID" 2>/dev/null
+  rm -rf "$TMP"
+}
+trap cleanup EXIT
+
+check() { # check <name> <haystack> <needle>
+  case "$2" in
+    *"$3"*) echo "ok: $1" ;;
+    *) echo "FAIL: $1 — expected [$3] in [$2]"; FAIL=1 ;;
+  esac
+}
+check_not() {
+  case "$2" in
+    *"$3"*) echo "FAIL: $1 — unexpected [$3] in [$2]"; FAIL=1 ;;
+    *) echo "ok: $1" ;;
+  esac
+}
+web() { "$BUILD/sevyn-web" "$@"; echo "exit:$?"; }
+wait_tabs() { # poll tabs until needle appears (tab state is async)
+  for _ in $(seq 1 50); do
+    OUT=$(web tabs)
+    case "$OUT" in *"$1"*) echo "$OUT"; return 0 ;; esac
+    sleep 0.1
+  done
+  echo "$OUT"
+}
+
+# Daemon not running -> exit 3 (shell falls back to mock).
+OUT=$(web status)
+check "status exit 3 pre-daemon" "$OUT" "exit:3"
+check "status daemon-not-running" "$OUT" "daemon-not-running"
+
+"$BUILD/sevyn-webd-test" --foreground 2>"$TMP/daemon.log" &
+DAEMON_PID=$!
+for _ in $(seq 1 50); do [ -S "$SEVYN_WEBD_SOCKET" ] && break; sleep 0.1; done
+
+OUT=$(web status)
+check "status running" "$OUT" '"running":true'
+check "status honest stub engine" "$OUT" '"engine":"stub-test"'
+check "status drm unavailable" "$OUT" '"drm":"unavailable"'
+check "status exit 0" "$OUT" "exit:0"
+
+OUT=$(web bogus-verb)
+check "unknown verb exit 2" "$OUT" "exit:2"
+
+OUT=$(web open-tab "https://journal.sevyn.app/article?trackers=1")
+check "open-tab returns tab" "$OUT" '"id":"tab-1"'
+OUT=$(wait_tabs '"canGoBack":false')
+check "tabs lists tab-1" "$OUT" '"id":"tab-1"'
+check "tabs activeId" "$OUT" '"activeId":"tab-1"'
+
+OUT=$(web navigate tab-1 "https://tokrah.app/pwa")
+check "navigate" "$OUT" '"url":"https://tokrah.app/pwa"'
+OUT=$(wait_tabs '"canGoBack":true')
+check "canGoBack after navigate" "$OUT" '"canGoBack":true'
+
+OUT=$(web back tab-1)
+check "back exit 0" "$OUT" "exit:0"
+OUT=$(wait_tabs 'journal.sevyn.app')
+check "back landed" "$OUT" "journal.sevyn.app"
+OUT=$(web forward tab-1); check "forward exit 0" "$OUT" "exit:0"
+OUT=$(web reload tab-1); check "reload exit 0" "$OUT" "exit:0"
+OUT=$(web stop tab-1); check "stop exit 0" "$OUT" "exit:0"
+
+OUT=$(web zoom tab-1 99)
+check "zoom clamped daemon-side" "$OUT" '"zoom":3'
+OUT=$(web zoom tab-1 1)
+check "zoom reset" "$OUT" '"zoom":1'
+
+OUT=$(web find tab-1 tokrah)
+check "find matches" "$OUT" '"matches":1'
+OUT=$(web reader tab-1)
+check "reader no-article honest error" "$OUT" '"error":"no-article"'
+OUT=$(web navigate tab-1 "https://journal.sevyn.app/article")
+OUT=$(web reader tab-1)
+check "reader article" "$OUT" '"title":"Stub Article"'
+OUT=$(web navigate tab-1 "https://tokrah.app/pwa")
+OUT=$(web pwa-manifest tab-1)
+check "pwa manifest" "$OUT" '"name":"Stub PWA"'
+OUT=$(web pwa-install tab-1)
+check "pwa-install honest stub" "$OUT" "not-implemented"
+check "pwa-install exit 1" "$OUT" "exit:1"
+
+# Private tab: no history, flagged in tabs.
+OUT=$(web open-tab --private "https://private.example/secret")
+check "private tab flagged" "$OUT" '"private":true'
+PRIVATE_ID=$(echo "$OUT" | sed -n 's/.*"id":"\(tab-[0-9]*\)".*/\1/p')
+sleep 0.3
+OUT=$(web history)
+check "history has public" "$OUT" "tokrah.app"
+check_not "history excludes private" "$OUT" "private.example"
+
+OUT=$(web privacy-report)
+check "privacy report shape" "$OUT" '"windowDays":7'
+check "privacy counted trackers" "$OUT" '"host":"journal.sevyn.app","blocked":'
+
+OUT=$(web bookmark add "https://tokrah.app" "Tokrah")
+check "bookmark add" "$OUT" '"title":"Tokrah"'
+BM_ID=$(echo "$OUT" | sed -n 's/.*"id":"\(bm-[0-9]*\)".*/\1/p')
+OUT=$(web bookmarks)
+check "bookmarks list" "$OUT" "tokrah.app"
+OUT=$(web bookmark remove "$BM_ID")
+check_not "bookmark removed" "$OUT" "tokrah.app"
+
+OUT=$(web reading add "https://journal.sevyn.app/article")
+check "reading add" "$OUT" "journal.sevyn.app"
+OUT=$(web reading-list)
+check "reading list" "$OUT" '"read":false'
+
+OUT=$(web downloads)
+check "downloads empty list" "$OUT" '"downloads":[]'
+OUT=$(web download cancel dl-nope)
+check "download cancel unknown" "$OUT" "no-such-download"
+OUT=$(web extensions)
+check "extensions honestly empty" "$OUT" '"extensions":[]'
+OUT=$(web extension enable ext-nope)
+check "extension unknown error" "$OUT" "no-such-extension"
+
+OUT=$(web permission tokrah.app camera grant)
+check "permission grant" "$OUT" '"granted":true'
+OUT=$(web permission tokrah.app bogus grant)
+check "permission usage exit 2" "$OUT" "exit:2"
+
+OUT=$(web share tab-1)
+check "share url" "$OUT" '"url":"https://tokrah.app/pwa"'
+OUT=$(web activate tab-1)
+check "activate" "$OUT" '"activeId":"tab-1"'
+OUT=$(web resize tab-1 1024 700 2)
+check "resize host verb" "$OUT" "exit:0"
+OUT=$(web input tab-1 '{"kind":"pointer-down","x":5,"y":5,"button":1,"pressCount":1}')
+check "input host verb" "$OUT" "exit:0"
+OUT=$(web navigate tab-1 "javascript:alert(1)")
+check "javascript: refused" "$OUT" "bad-url"
+OUT=$(web navigate tab-99 "https://tokrah.app")
+check "no such tab" "$OUT" "no-such-tab"
+
+# Frame channel: subscribe, receive SHM frame + fd, release, input.
+if "$BUILD/test-frame-client" tab-1; then
+  echo "ok: frame channel"
+else
+  echo "FAIL: frame channel"; FAIL=1
+fi
+
+# Crash isolation: kill the private tab process, daemon + other
+# tab survive, crashed state is reported, reload respawns.
+TAB_PID=$(pgrep -f "tab-process $PRIVATE_ID" | head -1)
+if [ -n "$TAB_PID" ]; then
+  kill -9 "$TAB_PID"
+  OUT=$(wait_tabs '"crashed"')
+  check "crashed tab reported" "$OUT" '"crashed"'
+  OUT=$(web status)
+  check "daemon survives tab crash" "$OUT" '"running":true'
+  OUT=$(web reload "$PRIVATE_ID")
+  check "reload respawns crashed tab" "$OUT" "exit:0"
+else
+  echo "FAIL: could not find private tab pid"; FAIL=1
+fi
+
+OUT=$(web close-tab "$PRIVATE_ID")
+check "close private tab" "$OUT" '"closed"'
+OUT=$(web close-tab tab-1)
+check "close tab" "$OUT" '"closed":"tab-1"'
+OUT=$(web tabs)
+check "tabs empty after close" "$OUT" '"tabs":[]'
+OUT=$(web clear-history)
+check "clear history" "$OUT" '"cleared":'
+
+if [ "$FAIL" != 0 ]; then
+  echo "--- daemon log ---"; cat "$TMP/daemon.log"
+  echo "integration: FAILURES"
+  exit 1
+fi
+echo "integration: all passed"

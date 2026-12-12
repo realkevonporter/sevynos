@@ -257,6 +257,10 @@ def main():
                     help="ship the browser as a native app (dock "
                     "launches /usr/local/bin/sevyn-browser; the "
                     "bundle is signed with the image key)")
+    ap.add_argument("--browser-fabric", action="store_true",
+                    help="ship Browser as the Fabric Safari shell "
+                    "(v2/apps/src/browser/, sevyn-webd); mutually "
+                    "exclusive with --browser-native")
     ap.add_argument("--comms-hbc", default=None,
                     help="comms app.hbc (defaults to the template)")
     ap.add_argument("--installer-hbc", default=None,
@@ -304,6 +308,16 @@ def main():
             "native": True,
             "binary": "/usr/local/bin/sevyn-browser",
             "sign": True,
+        }
+
+    if args.browser_fabric and args.browser_native:
+        raise SystemExit("--browser-fabric and --browser-native are mutually exclusive")
+    if args.browser_fabric:
+        OVERRIDES["browser"] = {
+            "permissions": ["cli.exec"],
+            "renderer": "fabric",
+            "version": "2.0.0",
+            "singleInstance": True,
         }
 
     hbc = Path(args.hbc).read_bytes()

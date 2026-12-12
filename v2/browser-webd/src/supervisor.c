@@ -1,0 +1,1375 @@
+/* sevyn-webd supervisor: control plane + tab process management.
+ *
+ * The supervisor never touches WPE. It owns the unix socket, the
+ * persistent store, the tab table and frame forwarding; each tab is
+ * a child process (tab_wpe.c, or tab_stub.c in the test build) that
+ * owns one WebKitWebView. See README.md for the frame path and
+ * CONTRACT.md for the verb shapes returned here.
+ */
+#define _GNU_SOURCE
+#include "json.h"
+#include "proto.h"
+#include "store.h"
+#include "tab.h"
+#include "util.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#ifndef SEVYN_WEBD_ENGINE
+#define SEVYN_WEBD_ENGINE "wpe-webkit"
+#endif
+#ifndef SEVYN_WEBD_VERSION
+#define SEVYN_WEBD_VERSION "2.54.4"
+#endif
+
+#define MAX_TABS 64
+#define MAX_CLIENTS 64
+#define MAX_FRAME_OWNERS 4
+
+typedef struct {
+    char *id;
+    Json *state;              /* TabState, contract shape */
+    pid_t pid;                /* -1 when crashed/closed */
+    int fd;                   /* child socketpair, -1 when crashed */
+    bool is_private;
+    bool closing;             /* intentional close: reap silently */
+    int width, height;
+    double scale;
+    long frames_dropped;      /* no host subscribed: released at once */
+} Tab;
+
+typedef struct {
+    int fd;
+    bool subscriber;          /* frame/event channel (host) */
+    char *tab_filter;         /* NULL = all tabs */
+} Client;
+
+typedef struct {
+    Tab *tab;
+    long seq;
+    int owners[MAX_FRAME_OWNERS];   /* subscriber fds owing a release */
+    int n_owners;
+    int acks_left;
+} FrameRecord;
+
+typedef struct {
+    int fd;
+    char *text;
+} QueuedPacket;
+
+static Store *g_store;
+static char *g_state_dir;
+static Tab *g_tabs[MAX_TABS];
+static int g_n_tabs;
+static char *g_active_id;
+static Client g_clients[MAX_CLIENTS];
+static int g_n_clients;
+static FrameRecord *g_frames;
+static int g_n_frames, g_cap_frames;
+static Json *g_downloads;                 /* runtime only */
+static unsigned long g_tab_seq;
+static long g_req_seq;
+static int g_wake_r = -1, g_wake_w = -1;
+static volatile sig_atomic_t g_shutdown;
+
+/* Pending synchronous reply from a tab (find/reader/pwa-manifest). */
+static struct {
+    Tab *tab;
+    long req;
+    Json *result;             /* result object, or NULL */
+    char *error;
+    bool done;
+} g_wait;
+
+static QueuedPacket g_queue[64];
+static int g_n_queue;
+
+static void log_msg(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    fprintf(stderr, "sevyn-webd: ");
+    vfprintf(stderr, fmt, ap);
+    fputc('\n', stderr);
+    va_end(ap);
+}
+
+static void set_nonblock(int fd)
+{
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0)
+        fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    int buf = 4 * 1024 * 1024;
+    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf, sizeof(buf));
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf, sizeof(buf));
+}
+
+/* Send, waiting briefly if the peer's buffer is full. Control and
+ * frame-header packets are small; a stuck peer must not wedge the
+ * supervisor for long. */
+static int send_packet_retry(int fd, const Json *msg, const int *fds, int n_fds)
+{
+    for (int attempt = 0; attempt < 20; attempt++) {
+        if (webd_send_packet(fd, msg, fds, n_fds) == 0)
+            return 0;
+        if (errno != EAGAIN && errno != EWOULDBLOCK)
+            return -1;
+        struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+        poll(&pfd, 1, 50);
+    }
+    return -1;
+}
+
+static Tab *find_tab(const char *id)
+{
+    if (!id)
+        return NULL;
+    for (int i = 0; i < g_n_tabs; i++)
+        if (strcmp(g_tabs[i]->id, id) == 0)
+            return g_tabs[i];
+    return NULL;
+}
+
+static void tab_send(Tab *tab, Json *cmd)   /* takes ownership */
+{
+    if (tab->fd >= 0)
+        send_packet_retry(tab->fd, cmd, NULL, 0);
+    json_free(cmd);
+}
+
+static Json *tab_state_clone(Tab *tab) { return json_clone(tab->state); }
+
+static void broadcast(Json *msg, const char *tab_id, const int *fds, int n_fds,
+                      int *owners_out, int *n_owners_out)
+{
+    if (n_owners_out)
+        *n_owners_out = 0;
+    for (int i = 0; i < g_n_clients; i++) {
+        Client *c = &g_clients[i];
+        if (!c->subscriber)
+            continue;
+        if (c->tab_filter && tab_id && strcmp(c->tab_filter, tab_id) != 0)
+            continue;
+        if (send_packet_retry(c->fd, msg, fds, n_fds) == 0 &&
+            owners_out && n_owners_out && *n_owners_out < MAX_FRAME_OWNERS)
+            owners_out[(*n_owners_out)++] = c->fd;
+    }
+}
+
+static void broadcast_tab_state(Tab *tab)
+{
+    Json *msg = json_new_obj();
+    json_obj_set(msg, "type", json_new_str("tab-state"));
+    json_obj_set(msg, "tab", tab_state_clone(tab));
+    broadcast(msg, tab->id, NULL, 0, NULL, NULL);
+    json_free(msg);
+}
+
+static Json *default_tab_state(const char *id, const char *url, bool is_private)
+{
+    Json *s = json_new_obj();
+    json_obj_set(s, "id", json_new_str(id));
+    json_obj_set(s, "url", json_new_str(url));
+    char *host = webd_host_of(url);
+    const char *title = webd_is_blank_url(url)
+                            ? (is_private ? "Private" : "Start Page")
+                            : (*host ? host : url);
+    json_obj_set(s, "title", json_new_str(title));
+    free(host);
+    json_obj_set(s, "private", json_new_bool(is_private));
+    json_obj_set(s, "loading", json_new_bool(!webd_is_blank_url(url)));
+    json_obj_set(s, "progress", json_new_num(webd_is_blank_url(url) ? 1 : 0));
+    json_obj_set(s, "canGoBack", json_new_bool(false));
+    json_obj_set(s, "canGoForward", json_new_bool(false));
+    json_obj_set(s, "zoom", json_new_num(1));
+    json_obj_set(s, "readerAvailable", json_new_bool(false));
+    json_obj_set(s, "pwaInstallable", json_new_bool(false));
+    json_obj_set(s, "trackersBlocked", json_new_num(0));
+    return s;
+}
+
+/* --- tab process lifecycle ---------------------------------------- */
+
+static bool spawn_tab_process(Tab *tab)
+{
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair) != 0)
+        return false;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pair[0]);
+        close(pair[1]);
+        return false;
+    }
+    if (pid == 0) {
+        /* Child: fd 3 is the supervisor channel. Close everything
+         * else we inherited so a tab cannot hold the listen socket
+         * or another tab's channel open. */
+        if (pair[1] != 3) {
+            dup2(pair[1], 3);
+        }
+        for (int fd = 4; fd < 1024; fd++)
+            close(fd);
+        char w[16], h[16];
+        snprintf(w, sizeof(w), "%d", tab->width);
+        snprintf(h, sizeof(h), "%d", tab->height);
+        char *argv[] = {
+            "/proc/self/exe", "--tab-process", tab->id,
+            tab->is_private ? "--private" : "--shared",
+            "--width", w, "--height", h,
+            "--state-dir", g_state_dir, NULL
+        };
+        execv("/proc/self/exe", argv);
+        _exit(127);
+    }
+    close(pair[1]);
+    tab->pid = pid;
+    tab->fd = pair[0];
+    tab->closing = false;
+    set_nonblock(tab->fd);
+    /* Permissions table + current size, before any navigation. */
+    Json *init = json_new_obj();
+    json_obj_set(init, "cmd", json_new_str("init"));
+    json_obj_set(init, "permissions", store_permissions_json(g_store));
+    json_obj_set(init, "width", json_new_num(tab->width));
+    json_obj_set(init, "height", json_new_num(tab->height));
+    json_obj_set(init, "scale", json_new_num(tab->scale));
+    json_obj_set(init, "zoom",
+                 json_new_num(json_obj_get_num(tab->state, "zoom", 1)));
+    tab_send(tab, init);
+    return true;
+}
+
+static void drop_frame_records_for_tab(Tab *tab)
+{
+    for (int i = 0; i < g_n_frames;) {
+        if (g_frames[i].tab == tab) {
+            g_frames[i] = g_frames[--g_n_frames];
+        } else {
+            i++;
+        }
+    }
+}
+
+static void mark_tab_crashed(Tab *tab, const char *reason)
+{
+    if (tab->fd >= 0)
+        close(tab->fd);
+    tab->fd = -1;
+    tab->pid = -1;
+    json_obj_set(tab->state, "loading", json_new_bool(false));
+    json_obj_set(tab->state, "crashed", json_new_str(reason));
+    drop_frame_records_for_tab(tab);
+    log_msg("tab %s crashed: %s", tab->id, reason);
+    broadcast_tab_state(tab);
+    if (g_wait.tab == tab && !g_wait.done) {
+        g_wait.error = strdup("tab-crashed");
+        g_wait.done = true;
+    }
+}
+
+static void reap_children(void)
+{
+    int status;
+    pid_t pid;
+    while ((pid = waitpid(-1, &status, WNOHANG)) > 0) {
+        for (int i = 0; i < g_n_tabs; i++) {
+            Tab *tab = g_tabs[i];
+            if (tab->pid != pid)
+                continue;
+            if (tab->closing) {
+                tab->pid = -1;
+                if (tab->fd >= 0) {
+                    close(tab->fd);
+                    tab->fd = -1;
+                }
+            } else {
+                char reason[128];
+                if (WIFSIGNALED(status))
+                    snprintf(reason, sizeof(reason),
+                             "tab process killed by signal %d",
+                             WTERMSIG(status));
+                else
+                    snprintf(reason, sizeof(reason),
+                             "tab process exited (%d)",
+                             WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+                mark_tab_crashed(tab, reason);
+            }
+            break;
+        }
+    }
+}
+
+/* --- tab events ----------------------------------------------------- */
+
+static void handle_frame(Tab *tab, Json *msg, int *fds, int n_fds)
+{
+    long seq = (long)json_obj_get_num(msg, "seq", 0);
+    Json *out = json_clone(msg);
+    json_obj_set(out, "tabId", json_new_str(tab->id));
+    int owners[MAX_FRAME_OWNERS];
+    int n_owners = 0;
+    broadcast(out, tab->id, fds, n_fds, owners, &n_owners);
+    json_free(out);
+    for (int i = 0; i < n_fds; i++)
+        close(fds[i]);
+    if (n_owners == 0) {
+        /* Nobody is compositing this tab (CLI-only use, shell not
+         * showing it): release immediately so the page keeps
+         * rendering instead of stalling on an unreleased buffer. */
+        tab->frames_dropped++;
+        Json *rel = json_new_obj();
+        json_obj_set(rel, "cmd", json_new_str("release"));
+        json_obj_set(rel, "seq", json_new_num((double)seq));
+        tab_send(tab, rel);
+        return;
+    }
+    if (g_n_frames == g_cap_frames) {
+        g_cap_frames = g_cap_frames ? g_cap_frames * 2 : 16;
+        g_frames = realloc(g_frames, sizeof(FrameRecord) * (size_t)g_cap_frames);
+    }
+    FrameRecord *rec = &g_frames[g_n_frames++];
+    rec->tab = tab;
+    rec->seq = seq;
+    rec->n_owners = n_owners;
+    rec->acks_left = n_owners;
+    memcpy(rec->owners, owners, sizeof(int) * (size_t)n_owners);
+    if (g_n_frames > 8)
+        log_msg("warning: %d frames awaiting host release", g_n_frames);
+}
+
+static void release_frame(Tab *tab, long seq, int owner_fd)
+{
+    for (int i = 0; i < g_n_frames; i++) {
+        FrameRecord *rec = &g_frames[i];
+        if (rec->tab != tab || rec->seq != seq)
+            continue;
+        bool known = owner_fd < 0;    /* owner_fd<0: force (disconnect) */
+        for (int k = 0; k < rec->n_owners; k++)
+            if (rec->owners[k] == owner_fd)
+                known = true;
+        if (!known)
+            return;
+        if (--rec->acks_left > 0 && owner_fd >= 0)
+            return;
+        Json *rel = json_new_obj();
+        json_obj_set(rel, "cmd", json_new_str("release"));
+        json_obj_set(rel, "seq", json_new_num((double)seq));
+        tab_send(tab, rel);
+        g_frames[i] = g_frames[--g_n_frames];
+        return;
+    }
+}
+
+static void handle_tab_packet(Tab *tab, char *text, int *fds, int n_fds)
+{
+    Json *msg = json_parse(text);
+    if (!msg) {
+        for (int i = 0; i < n_fds; i++)
+            close(fds[i]);
+        return;
+    }
+    const char *type = json_obj_get_str(msg, "type", "");
+    if (strcmp(type, "frame") == 0) {
+        handle_frame(tab, msg, fds, n_fds);
+        json_free(msg);
+        return;
+    }
+    for (int i = 0; i < n_fds; i++)
+        close(fds[i]);
+
+    if (strcmp(type, "ready") == 0 || strcmp(type, "state") == 0) {
+        Json *state = json_obj_get(msg, "state");
+        if (state && state->type == JSON_OBJ) {
+            /* Trust the child's page fields, never its identity. */
+            json_obj_set(state, "id", json_new_str(tab->id));
+            json_obj_set(state, "private", json_new_bool(tab->is_private));
+            Json *old = tab->state;
+            tab->state = json_clone(state);
+            json_free(old);
+            broadcast_tab_state(tab);
+        }
+    } else if (strcmp(type, "history") == 0) {
+        /* Double-gate: even if a child sent it, private tabs and
+         * blank pages never enter history. */
+        if (!tab->is_private)
+            store_record_history(g_store, json_obj_get_str(msg, "url", ""),
+                                 json_obj_get_str(msg, "title", ""));
+    } else if (strcmp(type, "tracker") == 0) {
+        if (!tab->is_private)
+            store_record_trackers(g_store, json_obj_get_str(msg, "host", ""),
+                                  (int)json_obj_get_num(msg, "blocked", 0));
+    } else if (strcmp(type, "download") == 0) {
+        Json *dl = json_obj_get(msg, "download");
+        if (dl && dl->type == JSON_OBJ) {
+            const char *id = json_obj_get_str(dl, "id", "");
+            bool replaced = false;
+            for (size_t i = 0; i < g_downloads->len; i++) {
+                if (strcmp(json_obj_get_str(g_downloads->items[i], "id", ""), id) == 0) {
+                    Json *old = g_downloads->items[i];
+                    g_downloads->items[i] = json_clone(dl);
+                    json_free(old);
+                    replaced = true;
+                    break;
+                }
+            }
+            if (!replaced)
+                json_arr_push(g_downloads, json_clone(dl));
+            Json *ev = json_new_obj();
+            json_obj_set(ev, "type", json_new_str("event"));
+            json_obj_set(ev, "event", json_new_str("download"));
+            json_obj_set(ev, "tabId", json_new_str(tab->id));
+            Json *clean = json_clone(dl);
+            /* strip internal _tab before it reaches the host */
+            Json *stripped = json_new_obj();
+            for (size_t i = 0; i < clean->len; i++)
+                if (strcmp(clean->keys[i], "_tab") != 0)
+                    json_obj_set(stripped, clean->keys[i],
+                                 json_clone(clean->items[i]));
+            json_free(clean);
+            json_obj_set(ev, "download", stripped);
+            broadcast(ev, tab->id, NULL, 0, NULL, NULL);
+            json_free(ev);
+        }
+    } else if (strcmp(type, "permission-request") == 0 ||
+               strcmp(type, "event") == 0) {
+        Json *ev = json_clone(msg);
+        json_obj_set(ev, "type", json_new_str("event"));
+        json_obj_set(ev, "tabId", json_new_str(tab->id));
+        if (strcmp(type, "permission-request") == 0)
+            json_obj_set(ev, "event", json_new_str("permission-request"));
+        broadcast(ev, tab->id, NULL, 0, NULL, NULL);
+        json_free(ev);
+    } else if (strcmp(type, "response") == 0) {
+        long req = (long)json_obj_get_num(msg, "req", -1);
+        if (g_wait.tab == tab && g_wait.req == req && !g_wait.done) {
+            Json *result = json_obj_get(msg, "result");
+            const char *error = json_obj_get_str(msg, "error", NULL);
+            if (result)
+                g_wait.result = json_clone(result);
+            else
+                g_wait.error = strdup(error ? error : "tab-error");
+            g_wait.done = true;
+        }
+    } else if (strcmp(type, "log") == 0) {
+        log_msg("tab %s: %s", tab->id, json_obj_get_str(msg, "message", ""));
+    }
+    json_free(msg);
+}
+
+/* --- verb dispatch -------------------------------------------------- */
+
+typedef struct {
+    int code;                 /* 0 ok, 1 daemon error, 2 usage */
+    Json *result;             /* when code == 0 */
+    char *error;              /* when code != 0 */
+} Reply;
+
+static Reply reply_ok(Json *result)
+{
+    Reply r = { 0, result, NULL };
+    return r;
+}
+static Reply reply_err(int code, const char *error)
+{
+    Reply r = { code, NULL, strdup(error) };
+    return r;
+}
+
+static const char *arg_str(Json *args, int i)
+{
+    if (!args || args->type != JSON_ARR || i < 0 || (size_t)i >= args->len)
+        return NULL;
+    Json *v = args->items[i];
+    return v->type == JSON_STR ? v->str : NULL;
+}
+
+static Json *downloads_public(void)
+{
+    Json *out = json_new_arr();
+    for (size_t i = 0; i < g_downloads->len; i++) {
+        Json *dl = g_downloads->items[i];
+        Json *clean = json_new_obj();
+        for (size_t k = 0; k < dl->len; k++)
+            if (strcmp(dl->keys[k], "_tab") != 0)
+                json_obj_set(clean, dl->keys[k], json_clone(dl->items[k]));
+        json_arr_push(out, clean);
+    }
+    return out;
+}
+
+static bool url_acceptable(const char *url)
+{
+    if (!url)
+        return false;
+    if (webd_is_blank_url(url))
+        return true;
+    /* The shell sends normalized URLs. javascript: from the CLI
+     * would be script injection into the current page; refuse it.
+     * Whitespace/control chars are never valid here. */
+    if (strncasecmp(url, "javascript:", 11) == 0)
+        return false;
+    for (const char *p = url; *p; p++)
+        if ((unsigned char)*p <= ' ' || (unsigned char)*p == 0x7f)
+            return false;
+    return strstr(url, "://") != NULL || strncmp(url, "file:", 5) == 0 ||
+           strncmp(url, "data:", 5) == 0 || strncmp(url, "about:", 6) == 0;
+}
+
+/* Forward declarations for the wait loop. */
+static void pump_once(int timeout_ms);
+static void process_client_packet(int fd, char *text);
+static void remove_client(int fd);
+
+static Reply tab_request(Tab *tab, const char *cmd, Json *extra, int timeout_ms)
+{
+    if (tab->fd < 0)
+        return reply_err(1, "tab-crashed");
+    long req = ++g_req_seq;
+    Json *msg = json_new_obj();
+    json_obj_set(msg, "cmd", json_new_str(cmd));
+    json_obj_set(msg, "req", json_new_num((double)req));
+    if (extra) {
+        for (size_t i = 0; i < extra->len; i++)
+            json_obj_set(msg, extra->keys[i], json_clone(extra->items[i]));
+        json_free(extra);
+    }
+    g_wait.tab = tab;
+    g_wait.req = req;
+    g_wait.result = NULL;
+    g_wait.error = NULL;
+    g_wait.done = false;
+    tab_send(tab, msg);
+    int waited = 0;
+    while (!g_wait.done && waited < timeout_ms && !g_shutdown) {
+        pump_once(50);
+        waited += 50;
+    }
+    Reply r;
+    if (!g_wait.done)
+        r = reply_err(1, "tab-timeout");
+    else if (g_wait.error)
+        r = reply_err(1, g_wait.error);
+    else
+        r = reply_ok(g_wait.result ? g_wait.result : json_new_obj());
+    free(g_wait.error);
+    g_wait.tab = NULL;
+    g_wait.result = NULL;
+    g_wait.error = NULL;
+    g_wait.done = false;
+    return r;
+}
+
+static Reply dispatch(const char *verb, Json *args)
+{
+    /* status / tabs */
+    if (strcmp(verb, "status") == 0) {
+        Json *r = json_new_obj();
+        json_obj_set(r, "running", json_new_bool(true));
+        json_obj_set(r, "engine", json_new_str(SEVYN_WEBD_ENGINE));
+        json_obj_set(r, "version", json_new_str(SEVYN_WEBD_VERSION));
+        json_obj_set(r, "drm", json_new_str("unavailable"));
+        return reply_ok(r);
+    }
+    if (strcmp(verb, "tabs") == 0) {
+        Json *r = json_new_obj();
+        Json *tabs = json_new_arr();
+        for (int i = 0; i < g_n_tabs; i++)
+            json_arr_push(tabs, tab_state_clone(g_tabs[i]));
+        json_obj_set(r, "tabs", tabs);
+        json_obj_set(r, "activeId",
+                     g_active_id ? json_new_str(g_active_id) : json_new_null());
+        return reply_ok(r);
+    }
+    if (strcmp(verb, "open-tab") == 0) {
+        bool is_private = false;
+        const char *url = "";
+        for (size_t i = 0; args && i < args->len; i++) {
+            const char *a = arg_str(args, (int)i);
+            if (!a)
+                return reply_err(2, "usage: open-tab [--private] <url>");
+            if (strcmp(a, "--private") == 0)
+                is_private = true;
+            else
+                url = a;
+        }
+        if (!url_acceptable(url))
+            return reply_err(1, "bad-url");
+        if (g_n_tabs >= MAX_TABS)
+            return reply_err(1, "too-many-tabs");
+        Tab *tab = calloc(1, sizeof(*tab));
+        char id[32];
+        snprintf(id, sizeof(id), "tab-%lu", ++g_tab_seq);
+        tab->id = strdup(id);
+        tab->is_private = is_private;
+        tab->width = 1280;
+        tab->height = 800;
+        tab->scale = 1;
+        tab->fd = -1;
+        tab->pid = -1;
+        tab->state = default_tab_state(id, url, is_private);
+        g_tabs[g_n_tabs++] = tab;
+        free(g_active_id);
+        g_active_id = strdup(id);
+        if (!spawn_tab_process(tab)) {
+            mark_tab_crashed(tab, "could not start tab process");
+        } else if (!webd_is_blank_url(url)) {
+            Json *cmd = json_new_obj();
+            json_obj_set(cmd, "cmd", json_new_str("navigate"));
+            json_obj_set(cmd, "url", json_new_str(url));
+            tab_send(tab, cmd);
+        }
+        Json *r = json_new_obj();
+        json_obj_set(r, "tab", tab_state_clone(tab));
+        return reply_ok(r);
+    }
+
+    /* Verbs taking a tab id first. */
+    static const char *const tab_verbs[] = {
+        "close-tab", "activate", "navigate", "back", "forward", "reload",
+        "stop", "zoom", "find", "reader", "pwa-manifest", "pwa-install",
+        "share", "resize", "input", NULL
+    };
+    bool is_tab_verb = false;
+    for (int i = 0; tab_verbs[i]; i++)
+        if (strcmp(verb, tab_verbs[i]) == 0)
+            is_tab_verb = true;
+    if (is_tab_verb) {
+        const char *id = arg_str(args, 0);
+        if (!id)
+            return reply_err(2, "usage: verb <tab-id> …");
+        Tab *tab = find_tab(id);
+        if (!tab)
+            return reply_err(1, "no-such-tab");
+
+        if (strcmp(verb, "close-tab") == 0) {
+            /* Private storage dies with the process; nothing was
+             * recorded supervisor-side either. */
+            tab->closing = true;
+            if (tab->fd >= 0) {
+                Json *cmd = json_new_obj();
+                json_obj_set(cmd, "cmd", json_new_str("close"));
+                tab_send(tab, cmd);
+                close(tab->fd);
+                tab->fd = -1;
+            }
+            if (tab->pid > 0)
+                kill(tab->pid, SIGTERM);
+            drop_frame_records_for_tab(tab);
+            for (int i = 0; i < g_n_tabs; i++)
+                if (g_tabs[i] == tab) {
+                    memmove(&g_tabs[i], &g_tabs[i + 1],
+                            sizeof(Tab *) * (size_t)(g_n_tabs - i - 1));
+                    g_n_tabs--;
+                    break;
+                }
+            if (g_active_id && strcmp(g_active_id, id) == 0) {
+                free(g_active_id);
+                g_active_id = g_n_tabs ? strdup(g_tabs[g_n_tabs - 1]->id) : NULL;
+            }
+            Json *r = json_new_obj();
+            json_obj_set(r, "closed", json_new_str(id));
+            json_free(tab->state);
+            free(tab->id);
+            free(tab);
+            return reply_ok(r);
+        }
+        if (strcmp(verb, "activate") == 0) {
+            Tab *old = find_tab(g_active_id);
+            if (old && old != tab) {
+                Json *cmd = json_new_obj();
+                json_obj_set(cmd, "cmd", json_new_str("focus"));
+                json_obj_set(cmd, "focused", json_new_bool(false));
+                tab_send(old, cmd);
+            }
+            free(g_active_id);
+            g_active_id = strdup(id);
+            Json *cmd = json_new_obj();
+            json_obj_set(cmd, "cmd", json_new_str("focus"));
+            json_obj_set(cmd, "focused", json_new_bool(true));
+            tab_send(tab, cmd);
+            Json *r = json_new_obj();
+            json_obj_set(r, "activeId", json_new_str(id));
+            return reply_ok(r);
+        }
+        if (strcmp(verb, "share") == 0) {
+            Json *r = json_new_obj();
+            json_obj_set(r, "url", json_new_str(
+                             json_obj_get_str(tab->state, "url", "")));
+            return reply_ok(r);
+        }
+        if (strcmp(verb, "reload") == 0 && tab->fd < 0) {
+            /* Reload on a crashed tab respawns its process at the
+             * same URL — the shell's crash fallback path. */
+            json_obj_set(tab->state, "crashed", json_new_null());
+            /* remove crashed key semantics: null reads as absent in
+             * the shell (crashed?: string); child state will replace */
+            if (!spawn_tab_process(tab)) {
+                mark_tab_crashed(tab, "could not restart tab process");
+            } else {
+                const char *url = json_obj_get_str(tab->state, "url", "");
+                if (!webd_is_blank_url(url)) {
+                    Json *cmd = json_new_obj();
+                    json_obj_set(cmd, "cmd", json_new_str("navigate"));
+                    json_obj_set(cmd, "url", json_new_str(url));
+                    tab_send(tab, cmd);
+                    json_obj_set(tab->state, "loading", json_new_bool(true));
+                }
+            }
+            Json *r = json_new_obj();
+            json_obj_set(r, "tab", tab_state_clone(tab));
+            return reply_ok(r);
+        }
+        if (tab->fd < 0)
+            return reply_err(1, "tab-crashed");
+
+        if (strcmp(verb, "navigate") == 0) {
+            const char *url = arg_str(args, 1);
+            if (!url)
+                return reply_err(2, "usage: navigate <id> <url>");
+            if (!url_acceptable(url))
+                return reply_err(1, "bad-url");
+            json_obj_set(tab->state, "url", json_new_str(url));
+            json_obj_set(tab->state, "loading",
+                         json_new_bool(!webd_is_blank_url(url)));
+            json_obj_set(tab->state, "progress", json_new_num(0));
+            json_obj_set(tab->state, "trackersBlocked", json_new_num(0));
+            Json *cmd = json_new_obj();
+            json_obj_set(cmd, "cmd", json_new_str("navigate"));
+            json_obj_set(cmd, "url", json_new_str(url));
+            tab_send(tab, cmd);
+        } else if (strcmp(verb, "back") == 0 || strcmp(verb, "forward") == 0 ||
+                   strcmp(verb, "reload") == 0 || strcmp(verb, "stop") == 0) {
+            Json *cmd = json_new_obj();
+            json_obj_set(cmd, "cmd", json_new_str(verb));
+            tab_send(tab, cmd);
+            json_obj_set(tab->state, "loading",
+                         json_new_bool(strcmp(verb, "stop") != 0));
+        } else if (strcmp(verb, "zoom") == 0) {
+            const char *factor = arg_str(args, 1);
+            if (!factor)
+                return reply_err(2, "usage: zoom <id> <factor>");
+            double zoom = webd_clamp_zoom(strtod(factor, NULL));
+            json_obj_set(tab->state, "zoom", json_new_num(zoom));
+            Json *cmd = json_new_obj();
+            json_obj_set(cmd, "cmd", json_new_str("zoom"));
+            json_obj_set(cmd, "zoom", json_new_num(zoom));
+            tab_send(tab, cmd);
+        } else if (strcmp(verb, "resize") == 0) {
+            const char *w = arg_str(args, 1);
+            const char *h = arg_str(args, 2);
+            const char *scale = arg_str(args, 3);
+            if (!w || !h)
+                return reply_err(2, "usage: resize <id> <width> <height> [scale]");
+            tab->width = atoi(w);
+            tab->height = atoi(h);
+            if (tab->width < 1) tab->width = 1;
+            if (tab->height < 1) tab->height = 1;
+            if (scale)
+                tab->scale = strtod(scale, NULL);
+            if (tab->scale <= 0)
+                tab->scale = 1;
+            Json *cmd = json_new_obj();
+            json_obj_set(cmd, "cmd", json_new_str("resize"));
+            json_obj_set(cmd, "width", json_new_num(tab->width));
+            json_obj_set(cmd, "height", json_new_num(tab->height));
+            json_obj_set(cmd, "scale", json_new_num(tab->scale));
+            tab_send(tab, cmd);
+        } else if (strcmp(verb, "input") == 0) {
+            const char *event_json = arg_str(args, 1);
+            if (!event_json)
+                return reply_err(2, "usage: input <id> <event-json>");
+            Json *event = json_parse(event_json);
+            if (!event || event->type != JSON_OBJ) {
+                json_free(event);
+                return reply_err(2, "input event must be a JSON object");
+            }
+            Json *cmd = json_new_obj();
+            json_obj_set(cmd, "cmd", json_new_str("input"));
+            json_obj_set(cmd, "event", event);
+            tab_send(tab, cmd);
+        } else if (strcmp(verb, "find") == 0) {
+            const char *text = arg_str(args, 1);
+            if (!text)
+                return reply_err(2, "usage: find <id> <text>");
+            Json *extra = json_new_obj();
+            json_obj_set(extra, "text", json_new_str(text));
+            return tab_request(tab, "find", extra, 3000);
+        } else if (strcmp(verb, "reader") == 0) {
+            return tab_request(tab, "reader", NULL, 5000);
+        } else if (strcmp(verb, "pwa-manifest") == 0) {
+            return tab_request(tab, "pwa-manifest", NULL, 5000);
+        } else if (strcmp(verb, "pwa-install") == 0) {
+            /* Honest stub: installing needs the SevynOS app registry
+             * + Dock integration in the repo tree, which is Kevon's
+             * clearance to grant. The manifest verb above is real,
+             * so the shell sheet can state permissions plainly. */
+            return reply_err(1, "not-implemented: pwa-install needs "
+                                "SevynOS app registry integration");
+        }
+        Json *r = json_new_obj();
+        json_obj_set(r, "tab", tab_state_clone(tab));
+        return reply_ok(r);
+    }
+
+    /* history / bookmarks / reading / privacy */
+    if (strcmp(verb, "history") == 0) {
+        int limit = 200;
+        for (size_t i = 0; args && i < args->len; i++) {
+            const char *a = arg_str(args, (int)i);
+            if (a && strcmp(a, "--limit") == 0 && arg_str(args, (int)i + 1))
+                limit = atoi(arg_str(args, (int)i + 1));
+        }
+        Json *hist = store_history(g_store);
+        Json *entries = json_new_arr();
+        for (size_t i = 0; i < hist->len && (int)i < limit; i++)
+            json_arr_push(entries, json_clone(hist->items[i]));
+        Json *r = json_new_obj();
+        json_obj_set(r, "entries", entries);
+        return reply_ok(r);
+    }
+    if (strcmp(verb, "clear-history") == 0) {
+        Json *r = json_new_obj();
+        json_obj_set(r, "cleared", json_new_num(store_clear_history(g_store)));
+        return reply_ok(r);
+    }
+    if (strcmp(verb, "bookmarks") == 0 ||
+        (strcmp(verb, "bookmark") == 0 && arg_str(args, 0) &&
+         (strcmp(arg_str(args, 0), "add") == 0 ||
+          strcmp(arg_str(args, 0), "remove") == 0))) {
+        if (strcmp(verb, "bookmark") == 0 &&
+            strcmp(arg_str(args, 0), "add") == 0) {
+            const char *url = arg_str(args, 1);
+            const char *title = arg_str(args, 2);
+            if (!url)
+                return reply_err(2, "usage: bookmark add <url> <title>");
+            store_add_bookmark(g_store, url, title ? title : "");
+        } else if (strcmp(verb, "bookmark") == 0) {
+            const char *id = arg_str(args, 1);
+            if (!id)
+                return reply_err(2, "usage: bookmark remove <id>");
+            store_remove_bookmark(g_store, id);
+        }
+        Json *r = json_new_obj();
+        json_obj_set(r, "bookmarks", json_clone(store_bookmarks(g_store)));
+        return reply_ok(r);
+    }
+    if (strcmp(verb, "reading-list") == 0 ||
+        (strcmp(verb, "reading") == 0 && arg_str(args, 0) &&
+         (strcmp(arg_str(args, 0), "add") == 0 ||
+          strcmp(arg_str(args, 0), "remove") == 0))) {
+        if (strcmp(verb, "reading") == 0 &&
+            strcmp(arg_str(args, 0), "add") == 0) {
+            const char *url = arg_str(args, 1);
+            if (!url)
+                return reply_err(2, "usage: reading add <url>");
+            const char *title = "";
+            for (int i = 0; i < g_n_tabs; i++)
+                if (strcmp(json_obj_get_str(g_tabs[i]->state, "url", ""), url) == 0)
+                    title = json_obj_get_str(g_tabs[i]->state, "title", "");
+            store_add_reading(g_store, url, title, 0);
+        } else if (strcmp(verb, "reading") == 0) {
+            const char *id = arg_str(args, 1);
+            if (!id)
+                return reply_err(2, "usage: reading remove <id>");
+            store_remove_reading(g_store, id);
+        }
+        Json *r = json_new_obj();
+        json_obj_set(r, "items", json_clone(store_reading(g_store)));
+        return reply_ok(r);
+    }
+    if (strcmp(verb, "privacy-report") == 0) {
+        Json *r = json_new_obj();
+        json_obj_set(r, "report", store_privacy_report(g_store));
+        return reply_ok(r);
+    }
+
+    /* downloads */
+    if (strcmp(verb, "downloads") == 0 ||
+        (strcmp(verb, "download") == 0 && arg_str(args, 0) &&
+         (strcmp(arg_str(args, 0), "cancel") == 0 ||
+          strcmp(arg_str(args, 0), "reveal") == 0))) {
+        if (strcmp(verb, "download") == 0) {
+            const char *action = arg_str(args, 0);
+            const char *id = arg_str(args, 1);
+            if (!id)
+                return reply_err(2, "usage: download cancel|reveal <id>");
+            Json *found = NULL;
+            for (size_t i = 0; i < g_downloads->len; i++)
+                if (strcmp(json_obj_get_str(g_downloads->items[i], "id", ""), id) == 0)
+                    found = g_downloads->items[i];
+            if (!found)
+                return reply_err(1, "no-such-download");
+            if (strcmp(action, "cancel") == 0) {
+                Tab *owner = find_tab(json_obj_get_str(found, "_tab", ""));
+                if (owner && owner->fd >= 0) {
+                    Json *cmd = json_new_obj();
+                    json_obj_set(cmd, "cmd", json_new_str("download-cancel"));
+                    json_obj_set(cmd, "id", json_new_str(id));
+                    tab_send(owner, cmd);
+                }
+                json_obj_set(found, "state", json_new_str("cancelled"));
+            } else if (strcmp(json_obj_get_str(found, "state", ""), "done") != 0) {
+                return reply_err(1, "download-not-done");
+            }
+            /* reveal: the shell/system opens `path`; the daemon
+             * never execs a downloaded file. scanned stays false
+             * until a scanner hook exists (README) — not claimed. */
+        }
+        Json *r = json_new_obj();
+        json_obj_set(r, "downloads", downloads_public());
+        return reply_ok(r);
+    }
+
+    /* extensions: no WebExtensions engine in WPE's GLib API. The
+     * list is honestly empty; mutating an unknown id errors. */
+    if (strcmp(verb, "extensions") == 0) {
+        Json *r = json_new_obj();
+        json_obj_set(r, "extensions", json_new_arr());
+        return reply_ok(r);
+    }
+    if (strcmp(verb, "extension") == 0) {
+        return reply_err(1, "no-such-extension");
+    }
+
+    if (strcmp(verb, "permission") == 0) {
+        const char *host = arg_str(args, 0);
+        const char *perm = arg_str(args, 1);
+        const char *decision = arg_str(args, 2);
+        static const char *const perms[] = {
+            "camera", "microphone", "location", "notifications",
+            "clipboard", NULL
+        };
+        bool perm_ok = false;
+        for (int i = 0; perms[i]; i++)
+            if (perm && strcmp(perm, perms[i]) == 0)
+                perm_ok = true;
+        if (!host || !perm_ok || !decision ||
+            (strcmp(decision, "grant") != 0 && strcmp(decision, "deny") != 0))
+            return reply_err(2, "usage: permission <host> "
+                                "<camera|microphone|location|notifications|clipboard> "
+                                "grant|deny");
+        bool granted = strcmp(decision, "grant") == 0;
+        store_set_permission(g_store, host, perm, granted);
+        /* Push to every tab: resolves any pending request and
+         * governs future ones without a restart. */
+        for (int i = 0; i < g_n_tabs; i++) {
+            Json *cmd = json_new_obj();
+            json_obj_set(cmd, "cmd", json_new_str("permission"));
+            json_obj_set(cmd, "host", json_new_str(host));
+            json_obj_set(cmd, "permission", json_new_str(perm));
+            json_obj_set(cmd, "granted", json_new_bool(granted));
+            tab_send(g_tabs[i], cmd);
+        }
+        Json *d = json_new_obj();
+        json_obj_set(d, "host", json_new_str(host));
+        json_obj_set(d, "permission", json_new_str(perm));
+        json_obj_set(d, "granted", json_new_bool(granted));
+        Json *r = json_new_obj();
+        json_obj_set(r, "decision", d);
+        return reply_ok(r);
+    }
+
+    return reply_err(2, "unknown-verb");
+}
+
+/* --- clients -------------------------------------------------------- */
+
+static Client *find_client(int fd)
+{
+    for (int i = 0; i < g_n_clients; i++)
+        if (g_clients[i].fd == fd)
+            return &g_clients[i];
+    return NULL;
+}
+
+static void remove_client(int fd)
+{
+    for (int i = 0; i < g_n_clients; i++) {
+        if (g_clients[i].fd != fd)
+            continue;
+        /* A departing host releases every frame it still holds,
+         * or the tab would stall on unreleased buffers. */
+        for (int k = 0; k < g_n_frames;) {
+            FrameRecord *rec = &g_frames[k];
+            bool owned = false;
+            for (int o = 0; o < rec->n_owners; o++)
+                if (rec->owners[o] == fd)
+                    owned = true;
+            if (owned) {
+                Tab *tab = rec->tab;
+                long seq = rec->seq;
+                /* force-release regardless of other owners: they
+                 * get the next frame; holding for a dead peer is
+                 * the stall we must avoid. Other owners' later
+                 * releases become no-ops. */
+                g_frames[k] = g_frames[--g_n_frames];
+                Json *rel = json_new_obj();
+                json_obj_set(rel, "cmd", json_new_str("release"));
+                json_obj_set(rel, "seq", json_new_num((double)seq));
+                tab_send(tab, rel);
+            } else {
+                k++;
+            }
+        }
+        free(g_clients[i].tab_filter);
+        close(fd);
+        g_clients[i] = g_clients[--g_n_clients];
+        return;
+    }
+}
+
+static void send_reply(int fd, Reply *reply)
+{
+    Json *msg = json_new_obj();
+    json_obj_set(msg, "code", json_new_num(reply->code));
+    if (reply->code == 0)
+        json_obj_set(msg, "result", reply->result ? reply->result : json_new_obj());
+    else
+        json_obj_set(msg, "error", json_new_str(reply->error ? reply->error : "error"));
+    send_packet_retry(fd, msg, NULL, 0);
+    json_free(msg);
+    free(reply->error);
+    reply->result = NULL;
+    reply->error = NULL;
+}
+
+/* Host-channel messages on a subscriber connection. */
+static void handle_host_message(Client *client, Json *msg)
+{
+    const char *type = json_obj_get_str(msg, "type", "");
+    const char *tab_id = json_obj_get_str(msg, "tabId", NULL);
+    Tab *tab = find_tab(tab_id);
+    if (strcmp(type, "release") == 0) {
+        if (tab)
+            release_frame(tab, (long)json_obj_get_num(msg, "seq", -1), client->fd);
+    } else if (strcmp(type, "input") == 0 && tab && tab->fd >= 0) {
+        Json *event = json_obj_get(msg, "event");
+        if (event && event->type == JSON_OBJ) {
+            Json *cmd = json_new_obj();
+            json_obj_set(cmd, "cmd", json_new_str("input"));
+            json_obj_set(cmd, "event", json_clone(event));
+            tab_send(tab, cmd);
+        }
+    } else if (strcmp(type, "resize") == 0 && tab) {
+        tab->width = (int)json_obj_get_num(msg, "width", tab->width);
+        tab->height = (int)json_obj_get_num(msg, "height", tab->height);
+        tab->scale = json_obj_get_num(msg, "scale", tab->scale);
+        if (tab->width < 1) tab->width = 1;
+        if (tab->height < 1) tab->height = 1;
+        if (tab->scale <= 0) tab->scale = 1;
+        Json *cmd = json_new_obj();
+        json_obj_set(cmd, "cmd", json_new_str("resize"));
+        json_obj_set(cmd, "width", json_new_num(tab->width));
+        json_obj_set(cmd, "height", json_new_num(tab->height));
+        json_obj_set(cmd, "scale", json_new_num(tab->scale));
+        tab_send(tab, cmd);
+    } else if (strcmp(type, "focus") == 0 && tab) {
+        Json *cmd = json_new_obj();
+        json_obj_set(cmd, "cmd", json_new_str("focus"));
+        json_obj_set(cmd, "focused",
+                     json_new_bool(json_obj_get_bool(msg, "focused", true)));
+        tab_send(tab, cmd);
+    }
+}
+
+static void process_client_packet(int fd, char *text)
+{
+    Client *client = find_client(fd);
+    if (!client)
+        return;
+    Json *msg = json_parse(text);
+    if (!msg) {
+        Reply r = reply_err(2, "bad-json");
+        send_reply(fd, &r);
+        return;
+    }
+    if (client->subscriber) {
+        handle_host_message(client, msg);
+        json_free(msg);
+        return;
+    }
+    const char *verb = json_obj_get_str(msg, "verb", "");
+    if (strcmp(verb, "frame-subscribe") == 0) {
+        Json *args = json_obj_get(msg, "args");
+        const char *filter = arg_str(args, 0);
+        client->subscriber = true;
+        client->tab_filter = filter ? strdup(filter) : NULL;
+        Json *r = json_new_obj();
+        json_obj_set(r, "subscribed", json_new_bool(true));
+        if (filter)
+            json_obj_set(r, "tabId", json_new_str(filter));
+        Reply reply = reply_ok(r);
+        send_reply(fd, &reply);
+        /* Current state for every matching tab + a repaint request
+         * so the host gets a frame without waiting for page damage. */
+        for (int i = 0; i < g_n_tabs; i++) {
+            Tab *tab = g_tabs[i];
+            if (filter && strcmp(filter, tab->id) != 0)
+                continue;
+            Json *state_msg = json_new_obj();
+            json_obj_set(state_msg, "type", json_new_str("tab-state"));
+            json_obj_set(state_msg, "tab", tab_state_clone(tab));
+            send_packet_retry(fd, state_msg, NULL, 0);
+            json_free(state_msg);
+            Json *cmd = json_new_obj();
+            json_obj_set(cmd, "cmd", json_new_str("repaint"));
+            tab_send(tab, cmd);
+        }
+        json_free(msg);
+        return;
+    }
+    /* While a tab_request is waiting, queue ordinary verbs so the
+     * single-threaded loop stays re-entrancy-safe; host/input
+     * traffic above is never queued. */
+    if (g_wait.tab && strcmp(verb, "input") != 0 && strcmp(verb, "resize") != 0) {
+        if (g_n_queue < (int)(sizeof(g_queue) / sizeof(g_queue[0]))) {
+            g_queue[g_n_queue].fd = fd;
+            g_queue[g_n_queue].text = strdup(text);
+            g_n_queue++;
+        } else {
+            Reply r = reply_err(1, "daemon-busy");
+            send_reply(fd, &r);
+        }
+        json_free(msg);
+        return;
+    }
+    Json *args = json_obj_get(msg, "args");
+    Reply reply = dispatch(verb, args);
+    send_reply(fd, &reply);
+    json_free(msg);
+}
+
+/* --- main loop -------------------------------------------------------- */
+
+static int g_listen_fd = -1;
+
+static void on_signal(int sig)
+{
+    (void)sig;
+    g_shutdown = 1;
+    if (g_wake_w >= 0) {
+        char b = 'x';
+        ssize_t ignored = write(g_wake_w, &b, 1);
+        (void)ignored;
+    }
+}
+static void on_sigchld(int sig)
+{
+    (void)sig;
+    if (g_wake_w >= 0) {
+        char b = 'c';
+        ssize_t ignored = write(g_wake_w, &b, 1);
+        (void)ignored;
+    }
+}
+
+static void pump_once(int timeout_ms)
+{
+    struct pollfd pfds[2 + MAX_TABS + MAX_CLIENTS];
+    int kinds[2 + MAX_TABS + MAX_CLIENTS];   /* 0 listen 1 wake 2 tab 3 client */
+    void *owners[2 + MAX_TABS + MAX_CLIENTS];
+    int n = 0;
+    pfds[n] = (struct pollfd){ .fd = g_listen_fd, .events = POLLIN };
+    kinds[n] = 0; owners[n] = NULL; n++;
+    pfds[n] = (struct pollfd){ .fd = g_wake_r, .events = POLLIN };
+    kinds[n] = 1; owners[n] = NULL; n++;
+    for (int i = 0; i < g_n_tabs; i++) {
+        if (g_tabs[i]->fd < 0)
+            continue;
+        pfds[n] = (struct pollfd){ .fd = g_tabs[i]->fd, .events = POLLIN };
+        kinds[n] = 2; owners[n] = g_tabs[i]; n++;
+    }
+    for (int i = 0; i < g_n_clients; i++) {
+        pfds[n] = (struct pollfd){ .fd = g_clients[i].fd, .events = POLLIN };
+        kinds[n] = 3; owners[n] = &g_clients[i]; n++;
+    }
+    int rc = poll(pfds, (nfds_t)n, timeout_ms);
+    if (rc <= 0)
+        return;
+    /* Snapshot fds: handlers may add/remove clients and tabs. */
+    for (int i = 0; i < n; i++) {
+        if (!(pfds[i].revents & (POLLIN | POLLHUP | POLLERR)))
+            continue;
+        if (kinds[i] == 0) {
+            int fd = accept(g_listen_fd, NULL, NULL);
+            if (fd >= 0) {
+                if (g_n_clients < MAX_CLIENTS) {
+                    set_nonblock(fd);
+                    g_clients[g_n_clients].fd = fd;
+                    g_clients[g_n_clients].subscriber = false;
+                    g_clients[g_n_clients].tab_filter = NULL;
+                    g_n_clients++;
+                } else {
+                    close(fd);
+                }
+            }
+        } else if (kinds[i] == 1) {
+            char buf[64];
+            ssize_t ignored = read(g_wake_r, buf, sizeof(buf));
+            (void)ignored;
+            reap_children();
+        } else if (kinds[i] == 2) {
+            Tab *tab = owners[i];
+            /* Tab may have been closed by an earlier handler. */
+            bool alive = false;
+            for (int k = 0; k < g_n_tabs; k++)
+                if (g_tabs[k] == tab)
+                    alive = true;
+            if (!alive || tab->fd != pfds[i].fd)
+                continue;
+            for (;;) {
+                int fds[WEBD_MAX_FDS];
+                int n_fds = 0;
+                errno = 0;
+                char *text = webd_recv_packet(tab->fd, fds, &n_fds);
+                if (!text) {
+                    if (errno == EAGAIN || errno == EWOULDBLOCK)
+                        break;
+                    if (!tab->closing) {
+                        reap_children();   /* get the signal/exit code */
+                        if (tab->fd >= 0)
+                            mark_tab_crashed(tab,
+                                             "tab process closed its channel");
+                    }
+                    break;
+                }
+                handle_tab_packet(tab, text, fds, n_fds);
+                free(text);
+                if (tab->fd < 0)
+                    break;
+            }
+        } else if (kinds[i] == 3) {
+            int fd = pfds[i].fd;
+            if (!find_client(fd))
+                continue;
+            for (;;) {
+                errno = 0;
+                char *text = webd_recv_packet(fd, NULL, NULL);
+                if (!text) {
+                    if (errno != EAGAIN && errno != EWOULDBLOCK)
+                        remove_client(fd);
+                    break;
+                }
+                process_client_packet(fd, text);
+                free(text);
+                if (!find_client(fd))
+                    break;
+            }
+        }
+    }
+    reap_children();
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1 && strcmp(argv[1], "--tab-process") == 0)
+        return tab_process_main(argc, argv);
+    if (argc > 1 && strcmp(argv[1], "--version") == 0) {
+        printf("sevyn-webd %s (%s)\n", SEVYN_WEBD_VERSION, SEVYN_WEBD_ENGINE);
+        return 0;
+    }
+
+    char *socket_path = webd_socket_path();
+    g_state_dir = webd_state_dir();
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--socket") == 0 && i + 1 < argc) {
+            free(socket_path);
+            socket_path = strdup(argv[++i]);
+        } else if (strcmp(argv[i], "--state-dir") == 0 && i + 1 < argc) {
+            free(g_state_dir);
+            g_state_dir = strdup(argv[++i]);
+        } else if (strcmp(argv[i], "--foreground") == 0) {
+            /* Always foreground; the service manager supervises. */
+        } else {
+            fprintf(stderr, "usage: sevyn-webd [--socket PATH] "
+                            "[--state-dir DIR] [--foreground]\n");
+            return 2;
+        }
+    }
+
+    signal(SIGPIPE, SIG_IGN);
+    int wake[2];
+    if (pipe(wake) != 0) {
+        perror("pipe");
+        return 1;
+    }
+    g_wake_r = wake[0];
+    g_wake_w = wake[1];
+    set_nonblock(g_wake_r);
+    set_nonblock(g_wake_w);
+    struct sigaction sa = { 0 };
+    sa.sa_handler = on_signal;
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+    sa.sa_handler = on_sigchld;
+    sigaction(SIGCHLD, &sa, NULL);
+
+    /* Refuse to steal a live daemon's socket; clear a stale one. */
+    struct sockaddr_un addr = { 0 };
+    addr.sun_family = AF_UNIX;
+    if (strlen(socket_path) >= sizeof(addr.sun_path)) {
+        fprintf(stderr, "sevyn-webd: socket path too long\n");
+        return 1;
+    }
+    strcpy(addr.sun_path, socket_path);
+    int probe = socket(AF_UNIX, SOCK_SEQPACKET, 0);
+    if (probe >= 0) {
+        if (connect(probe, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
+            fprintf(stderr, "sevyn-webd: already running on %s\n", socket_path);
+            return 1;
+        }
+        close(probe);
+        unlink(socket_path);
+    }
+    g_listen_fd = socket(AF_UNIX, SOCK_SEQPACKET, 0);
+    if (g_listen_fd < 0 || bind(g_listen_fd, (struct sockaddr *)&addr,
+                                sizeof(addr)) != 0 ||
+        listen(g_listen_fd, 16) != 0) {
+        perror("sevyn-webd: listen");
+        return 1;
+    }
+    chmod(socket_path, 0600);
+    set_nonblock(g_listen_fd);
+
+    g_store = store_open(g_state_dir);
+    g_downloads = json_new_arr();
+    log_msg("listening on %s (engine %s %s, state %s)", socket_path,
+            SEVYN_WEBD_ENGINE, SEVYN_WEBD_VERSION, g_state_dir);
+
+    while (!g_shutdown) {
+        pump_once(1000);
+        while (g_n_queue > 0 && !g_wait.tab) {
+            QueuedPacket q = g_queue[0];
+            memmove(&g_queue[0], &g_queue[1],
+                    sizeof(QueuedPacket) * (size_t)(g_n_queue - 1));
+            g_n_queue--;
+            if (find_client(q.fd))
+                process_client_packet(q.fd, q.text);
+            free(q.text);
+        }
+    }
+
+    log_msg("shutting down");
+    for (int i = 0; i < g_n_tabs; i++) {
+        g_tabs[i]->closing = true;
+        if (g_tabs[i]->pid > 0)
+            kill(g_tabs[i]->pid, SIGTERM);
+    }
+    unlink(socket_path);
+    return 0;
+}
