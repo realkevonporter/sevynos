@@ -1617,7 +1617,7 @@ static int cmd_files_trash_restore(const char *name)
         snprintf(parent, sizeof(parent), "%s", origin);
         char *slash = strrchr(parent, '/');
         const char *base = slash ? slash + 1 : parent;
-        char base_copy[1024];
+        char base_copy[4096];
         snprintf(base_copy, sizeof(base_copy), "%s", base);
         if (slash)
             *slash = '\0';
