@@ -2480,8 +2480,8 @@ check("files: multi-select toggle, range, clear, multi-copy, multi-delete", () =
     if (cmd === "sevyn files volumes")
       return "0\n/\tInternal Drive\t0\t1000000\t500000\n";
     if (cmd === "sevyn files clipboard") return "0\nempty\n";
-    if (cmd.startsWith("sevyn files delete ")) {
-      deleted.push(cmd.slice("sevyn files delete ".length));
+    if (cmd.startsWith("sevyn files trash ")) {
+      deleted.push(cmd.slice("sevyn files trash ".length));
       return "0\n";
     }
     if (cmd.startsWith("sevyn files clipboard set ")) {
@@ -2601,10 +2601,10 @@ check("files: multi-select toggle, range, clear, multi-copy, multi-delete", () =
     statusText().includes("Clipboard: copy 2 items"),
     "clipboard label counts the items",
   );
-  // Multi-delete: Delete removes every selected file.
-  pressRect(actionButtonRect("Delete")); // Delete
+  // Multi-delete: Move to Trash trashes every selected file.
+  pressRect(actionButtonRect("Move to Trash")); // Move to Trash
   assert.deepEqual(deleted, ['"/data/beta.txt"', '"/data/delta.txt"']);
-  assert.ok(statusText().includes("Deleted 2 items"), "multi-delete status");
+  assert.ok(statusText().includes("Moved 2 items to Trash"), "multi-trash status");
   assert.equal(selectedRowCount(), 0, "selection cleared after delete");
 });
 
@@ -3009,8 +3009,8 @@ check("files: select, copy, paste, delete via the selection header", () => {
       pasted = true;
       return "0\ncopied /data/m4-files-test to /data/m4-files-test (1)\n";
     }
-    if (cmd === 'sevyn files delete "/data/m4-files-test (1)"') {
-      return "0\ndeleted /data/m4-files-test (1)\n";
+    if (cmd === 'sevyn files trash "/data/m4-files-test (1)"') {
+      return "0\ntrashed /data/m4-files-test (1) to /data/.Trash/m4-files-test (1)\n";
     }
     return "1\nerror: no such directory\n";
   };
@@ -3050,7 +3050,7 @@ check("files: select, copy, paste, delete via the selection header", () => {
   assert.ok(texts.includes("Cut"), "Cut in the selection header");
   assert.ok(texts.includes("Copy"), "Copy in the selection header");
   assert.ok(texts.includes("Paste"), "Paste in the selection header");
-  assert.ok(texts.includes("Delete"), "Delete in the selection header");
+  assert.ok(texts.includes("Move to Trash"), "Move to Trash in the selection header");
   // A row click commits at release time (gap unit 15) — press +
   // release on the header button's rect.
   function pressRect(rect) {
@@ -3103,15 +3103,15 @@ check("files: select, copy, paste, delete via the selection header", () => {
   // The paste cleared the selection (navigate refreshes); select
   // the pasted copy, then Delete it from the header.
   pressRect(fileRowRect("m4-files-test (1)").rect); // select the pasted copy
-  pressRect(actionButtonRect("Delete")); // Delete
+  pressRect(actionButtonRect("Move to Trash")); // Move to Trash
   assert.ok(
-    Sevyn._logs.includes('EXEC sevyn files delete "/data/m4-files-test (1)"'),
-    "delete runs for the selected entry, logs=" + JSON.stringify(Sevyn._logs),
+    Sevyn._logs.includes('EXEC sevyn files trash "/data/m4-files-test (1)"'),
+    "trash runs for the selected entry, logs=" + JSON.stringify(Sevyn._logs),
   );
   texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
   assert.ok(
-    texts.some((t) => t.includes("Deleted m4-files-test (1)")),
-    "delete status shown",
+    texts.some((t) => t.includes("Moved m4-files-test (1) to Trash")),
+    "trash status shown",
   );
 });
 
@@ -3757,8 +3757,8 @@ check(
           '"sourceName":"m4-files-test","sourceKind":"directory"}';
         return "0\nclipboard set: copy m4-files-test\n";
       }
-      if (cmd === 'sevyn files delete "/data/slot-state.json"')
-        return "0\ndeleted /data/slot-state.json\n";
+      if (cmd === 'sevyn files trash "/data/slot-state.json"')
+        return "0\ntrashed /data/slot-state.json to /data/.Trash/slot-state.json\n";
       return "1\nerror: no such directory\n";
     };
     loadAs(
@@ -3796,7 +3796,7 @@ check(
           { id: "cut", label: "Cut" },
           { id: "copy", label: "Copy" },
           { id: "paste", label: "Paste", disabled: true },
-          { id: "delete", label: "Delete" },
+          { id: "delete", label: "Move to Trash" },
           { id: "rename", label: "Rename" },
         ],
         x: dir.cx,
@@ -3829,7 +3829,7 @@ check(
         { id: "cut", label: "Cut" },
         { id: "copy", label: "Copy" },
         { id: "paste", label: "Paste", disabled: false },
-        { id: "delete", label: "Delete" },
+        { id: "delete", label: "Move to Trash" },
         { id: "rename", label: "Rename" },
       ],
       "menu reopened with Paste enabled",
@@ -3837,7 +3837,7 @@ check(
     fireMenuDismiss();
     flushSync();
     const deletesBefore = Sevyn._logs.filter((l) =>
-      l.startsWith("EXEC sevyn files delete "),
+      l.startsWith("EXEC sevyn files trash "),
     ).length;
     fireMenuPick("delete");
     flushSync();
@@ -3857,12 +3857,13 @@ check(
     fireMenuPick("delete");
     flushSync();
     assert.ok(
-      Sevyn._logs.includes('EXEC sevyn files delete "/data/slot-state.json"'),
-      "menu Delete deletes the right-clicked file, logs=" + JSON.stringify(Sevyn._logs),
+      Sevyn._logs.includes('EXEC sevyn files trash "/data/slot-state.json"'),
+      "menu Move to Trash trashes the right-clicked file, logs=" +
+        JSON.stringify(Sevyn._logs),
     );
     texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
     assert.ok(
-      texts.some((t) => t.includes("Deleted slot-state.json")),
+      texts.some((t) => t.includes("Moved slot-state.json to Trash")),
       "delete status shown",
     );
   },

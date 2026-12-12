@@ -81,8 +81,11 @@
 // entries, same selection, same marquee/drag/context-menu behaviour,
 // the toggle is the only thing that changes the layout. The choice
 // persists as the global `filesView` setting (list default;
-// per-folder views are deferred). Out of scope for this port: trash,
-// archive extract, back/forward, Places.
+// per-folder views are deferred). Trash (gap unit 39): Delete
+// moves to /data/.Trash (`sevyn files trash`); the Trash sidebar
+// row opens it, where Restore / Delete Permanently / Empty Trash
+// act. Out of scope for this port: archive extract, back/forward,
+// Places.
 
 import * as React from "react";
 import { View, Text, Image, Pressable, ScrollView, TextInput } from "./host";
@@ -242,6 +245,9 @@ function parentOf(p: string): string {
   return i <= 0 ? "/" : p.slice(0, i);
 }
 
+/** The Trash folder (gap unit 39): Delete moves items here. */
+const TRASH_DIR = "/data/.Trash";
+
 /** The sidebar's Favorites (the redesign): the standard folders, shown only when they exist on disk. */
 const FAVORITE_DIRS: { label: string; path: string }[] = [
   { label: "Home", path: "/data" },
@@ -250,6 +256,7 @@ const FAVORITE_DIRS: { label: string; path: string }[] = [
   { label: "Downloads", path: "/data/Downloads" },
   { label: "Pictures", path: "/data/Pictures" },
   { label: "Music", path: "/data/Music" },
+  { label: "Trash", path: TRASH_DIR },
 ];
 
 /** The breadcrumb pills for a path: root first, then one pill per segment. */
@@ -267,7 +274,7 @@ function segmentsOf(p: string): { label: string; path: string }[] {
 
 /** The Favorites that exist on disk right now (a missing folder simply has no row). */
 function readFavorites(): { label: string; path: string }[] {
-  return FAVORITE_DIRS.filter((f) => !listDir(f.path).error);
+  return FAVORITE_DIRS.filter((f) => f.path === TRASH_DIR || !listDir(f.path).error);
 }
 
 /**
@@ -1052,6 +1059,12 @@ export function Files(): React.ReactElement {
       case "delete":
         deleteSelected();
         break;
+      case "restore":
+        restoreSelected();
+        break;
+      case "empty-trash":
+        emptyTrash();
+        break;
       case "rename":
         startRename();
         break;
@@ -1191,6 +1204,11 @@ export function Files(): React.ReactElement {
     navigate(path);
   }
 
+  const inTrash = path === TRASH_DIR;
+
+  // Delete (gap unit 39): outside the Trash this moves the
+  // selection to /data/.Trash (recoverable); inside the Trash it
+  // deletes permanently — the label says which (menu + header).
   function deleteSelected(): void {
     const picked = selectedEntries();
     if (picked.length === 0) {
@@ -1200,7 +1218,9 @@ export function Files(): React.ReactElement {
     let deleted = 0;
     for (const e of picked) {
       const target = joinPath(path, e.name);
-      const { code, out } = runCli("sevyn files delete " + q(target));
+      const { code, out } = runCli(
+        (inTrash ? "sevyn files delete " : "sevyn files trash ") + q(target),
+      );
       if (code !== 0) {
         setError(out.trim() || "could not delete " + e.name);
         if (deleted > 0)
@@ -1210,7 +1230,43 @@ export function Files(): React.ReactElement {
       }
       deleted += 1;
     }
-    setStatus("Deleted " + (deleted === 1 ? picked[0].name : deleted + " items"));
+    setStatus(
+      inTrash
+        ? "Deleted " + (deleted === 1 ? picked[0].name : deleted + " items")
+        : "Moved " + (deleted === 1 ? picked[0].name : deleted + " items") + " to Trash",
+    );
+    navigate(path);
+  }
+
+  // Restore the selection from the Trash to where it came from
+  // (`sevyn files trash-restore` knows the origin).
+  function restoreSelected(): void {
+    const picked = selectedEntries();
+    if (picked.length === 0) {
+      setStatus("Select an item to restore.");
+      return;
+    }
+    let restored = 0;
+    for (const e of picked) {
+      const { code, out } = runCli("sevyn files trash-restore " + q(e.name));
+      if (code !== 0) {
+        setError(out.trim() || "could not restore " + e.name);
+        navigate(path);
+        return;
+      }
+      restored += 1;
+    }
+    setStatus("Restored " + (restored === 1 ? picked[0].name : restored + " items"));
+    navigate(path);
+  }
+
+  function emptyTrash(): void {
+    const { code, out } = runCli("sevyn files trash-empty");
+    if (code !== 0) {
+      setError(out.trim() || "could not empty the Trash");
+      return;
+    }
+    setStatus("Trash emptied");
     navigate(path);
   }
 
@@ -1297,8 +1353,8 @@ export function Files(): React.ReactElement {
   // The open menu's items (M6): the selection header's actions
   // (Paste disabled with an empty file clipboard), Paste alone on
   // empty space. Labels count the selection when it holds
-  // more than one item. No Open / Trash — those are later
-  // gap units. Rename is offered for a single selection only
+  // more than one item. In the Trash the menu offers Restore /
+  // Delete Permanently / Empty Trash (gap unit 39). Rename is offered for a single selection only
   // (a multi-selection has no one name to rename to). Genesis
   // reports the pick by id — no onSelect here
   // (the M4 wire model) — so dispatchFilesMenuPick maps the id
@@ -1339,10 +1395,26 @@ export function Files(): React.ReactElement {
         label: "Paste",
         disabled: !canPaste,
       },
+      ...(inTrash
+        ? [
+            {
+              id: "restore",
+              label: "Restore" + countSuffix,
+            },
+          ]
+        : []),
       {
         id: "delete",
-        label: "Delete" + countSuffix,
+        label: (inTrash ? "Delete Permanently" : "Move to Trash") + countSuffix,
       },
+      ...(inTrash
+        ? [
+            {
+              id: "empty-trash",
+              label: "Empty Trash",
+            },
+          ]
+        : []),
       ...(selected.length === 1
         ? [
             {
@@ -1821,7 +1893,13 @@ export function Files(): React.ReactElement {
               {actionButton("Cut", () => cutOrCopy("cut"), true)}
               {actionButton("Copy", () => cutOrCopy("copy"), true)}
               {actionButton("Paste", paste, hasClipboard)}
-              {actionButton("Delete", deleteSelected, true)}
+              {inTrash ? actionButton("Restore", restoreSelected, true) : null}
+              {actionButton(
+                inTrash ? "Delete Permanently" : "Move to Trash",
+                deleteSelected,
+                true,
+              )}
+              {inTrash ? actionButton("Empty Trash", emptyTrash, true) : null}
               {actionButton("Rename", startRename, selection.selected.length === 1)}
             </View>
           ) : null}
