@@ -58,13 +58,13 @@ jobs:
         run: >-
           sudo apt-get update && sudo apt-get install --yes
           gcc libasound2-dev libavcodec-dev libavformat-dev
-          libavutil-dev libswresample-dev
+          libavutil-dev libswresample-dev libssl-dev
       - name: Compile audiod
         run: >-
           gcc -O2 -Wall -Wextra -DSEVYN_HAVE_FFMPEG -o /tmp/sevyn-audiod
           v2/audio/audiod.c v2/audio/audio-decode.c
           v2/audio/third_party/stb_vorbis.c -lasound -lavformat -lavcodec
-          -lswresample -lavutil -lm -lpthread
+          -lswresample -lavutil -lssl -lcrypto -lm -lpthread
       - name: Generate test media (7 WAVs, exact durations)
         run: python3 v2/audio/gen-test-media.py /tmp/sevyn-test-media/audio
       - name: Run audiod harness (null device, 7 test WAVs + fixtures)

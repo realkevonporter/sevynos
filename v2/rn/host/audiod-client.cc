@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <strings.h>
 #include <ctime>
 #include <fcntl.h>
 #include <poll.h>
@@ -85,10 +86,25 @@ AudiodClient::AudiodClient(std::string socketPath, int timeoutMs)
 
 std::string AudiodClient::play(const std::string& path) const {
   if (path.empty())
-    return errorJson("bad-argument", "Audio playback requires a file path.");
-  if (path[0] != '/')
     return errorJson("bad-argument",
-                     "Audio playback requires an absolute path.");
+                     "Audio playback requires a file path or stream URL.");
+  // A file must be an absolute path; a live MP3 stream is an
+  // http(s):// URL audiod fetches + decodes (internet radio).
+  auto startsWithNoCase = [&path](const char* prefix) {
+    size_t n = strlen(prefix);
+    return path.size() >= n && strncasecmp(path.c_str(), prefix, n) == 0;
+  };
+  bool isStreamUrl = startsWithNoCase("http://") || startsWithNoCase("https://");
+  if (isStreamUrl) {
+    for (char c : path) {
+      if ((unsigned char)c <= 0x20 || (unsigned char)c == 0x7f)
+        return errorJson("bad-argument", "Stream URL contains whitespace.");
+    }
+  } else if (path[0] != '/') {
+    return errorJson(
+        "bad-argument",
+        "Audio playback requires an absolute path or an http(s):// stream URL.");
+  }
   return roundtrip("PLAY " + path);
 }
 

@@ -155,11 +155,15 @@ struct FakeAudiod {
       playing = true;
       paused = false;
       positionSec = 0;
-      durationSec = arg.size() >= 4 && arg.compare(arg.size() - 4, 4, ".mp3") == 0
+      bool isStream = arg.rfind("http://", 0) == 0 ||
+                      arg.rfind("https://", 0) == 0;
+      durationSec = isStream ? 0
+                    : arg.size() >= 4 &&
+                            arg.compare(arg.size() - 4, 4, ".mp3") == 0
                         ? 200
                         : 21.5;
       trackPath = arg;
-      trackFormat = extOf(arg);
+      trackFormat = isStream ? "mp3" : extOf(arg);
       return statusJson();
     }
     if (cmd == "PAUSE") {
@@ -404,13 +408,28 @@ int main() {
   // --- bad play arguments are rejected before any I/O ---
   {
     int before = fakeCalls(fakePath);
-    for (const char* bad : {"", "relative/path.wav", "   "}) {
+    for (const char* bad :
+         {"", "relative/path.wav", "   ",
+          "https://music.sevynos.org/stream/has space",
+          "ftp://example.com/stream"}) {
       std::string s = client.play(bad);
       check(hasOkFalse(s) && strField(s, "code") == "bad-argument",
             "play bad path rejected with bad-argument");
     }
     check(before >= 0 && fakeCalls(fakePath) == before,
           "play bad path: no I/O reached the daemon");
+  }
+
+  // --- stream URL play reaches the daemon (live radio) ---
+  {
+    std::string s =
+        client.play("https://music.sevynos.org/stream/sevyn-radio");
+    check(hasOkTrue(s), "play stream URL: ok");
+    check(boolField(s, "playing"), "play stream URL: playing");
+    check(numField(s, "durationSec") == 0,
+          "play stream URL: live, duration 0");
+    check(strField(s, "format") == "mp3", "play stream URL: format mp3");
+    check(hasOkTrue(client.stop()), "play stream URL: stop ok");
   }
 
   // --- idle guards ---

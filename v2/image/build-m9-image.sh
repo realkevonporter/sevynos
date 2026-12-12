@@ -249,7 +249,7 @@ gcc -O2 -Wall -o "$BUILD_TMP/sevyn-status-client" "$ROOT/services/status-client.
 [ -f "$SYSROOT/usr/include/alsa/asoundlib.h" ] || { echo "error: missing $SYSROOT/usr/include/alsa/asoundlib.h (install libasound2-dev)" >&2; exit 1; }
 gcc -O2 -Wall -Wextra -o "$BUILD_TMP/sevyn-audiod" \
   "$ROOT/audio/audiod.c" "$ROOT/audio/audio-decode.c" \
-  "$ROOT/audio/third_party/stb_vorbis.c" -lasound -lm -lpthread
+  "$ROOT/audio/third_party/stb_vorbis.c" -lasound -lssl -lcrypto -lm -lpthread
 
 # The loader + app daemon (M3): install/verify/uninstall .sevyn
 # bundles, own the registry, seed it from pristine at first boot, and

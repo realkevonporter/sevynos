@@ -76,12 +76,30 @@ async function rejectsWithCode(promise, code) {
   await checkAsync("bad play arguments are rejected before any I/O", async () => {
     Sevyn._audioReset();
     const before = calls();
-    for (const bad of ["", "relative/path.wav", "   "]) {
+    for (const bad of [
+      "",
+      "relative/path.wav",
+      "   ",
+      "https://music.sevynos.org/stream/has space",
+      "ftp://example.com/stream",
+    ]) {
       await rejectsWithCode(SevynAudio.play(bad), "bad-argument");
     }
     await rejectsWithCode(SevynAudio.play({ path: "" }), "bad-argument");
     await rejectsWithCode(SevynAudio.play(null), "bad-argument");
     assert.equal(calls(), before, "no host call was made");
+  });
+
+  await checkAsync("play accepts an https stream URL (live radio)", async () => {
+    Sevyn._audioReset();
+    const status = await SevynAudio.play("https://music.sevynos.org/stream/sevyn-radio");
+    assert.equal(status.playing, true);
+    assert.equal(status.durationSec, 0, "live stream has no duration");
+    assert.equal(status.track.format, "mp3");
+    assert.equal(status.track.path, "https://music.sevynos.org/stream/sevyn-radio");
+    await rejectsWithCode(SevynAudio.seek(10), "out-of-range");
+    const stopped = await SevynAudio.stop();
+    assert.equal(stopped.playing, false);
   });
 
   await checkAsync("pause/resume/seek while idle reject with the idle code", async () => {
