@@ -176,6 +176,10 @@ const DEDICATED = {
   "expo-image": "stub-expo-image.js",
   "@gorhom/bottom-sheet": "stub-bottom-sheet.js",
   "@legendapp/list": "stub-legend-list.js",
+  // Discover's card deck: the generic stub rendered children only,
+  // but Swiper takes data/renderCard — blank card, dead X/heart
+  // (2026-12-12 GF65). Dedicated stub renders the deck + ref verbs.
+  "rn-swiper-list": "stub-swiper-list.js",
   "expo-secure-store": "stub-expo-secure-store.js",
   "expo-constants": "stub-expo-constants.js",
   "expo-linking": "stub-expo-linking.js",
@@ -254,7 +258,6 @@ const GENERIC_PKGS = [
   "react-native-image-viewing",
   "react-native-svg",
   "@ptomasroos/react-native-multi-slider",
-  "rn-swiper-list",
   "react-native-ar-effects",
   "@react-native-firebase/app",
   "@bsky.app/expo-image-crop-tool",

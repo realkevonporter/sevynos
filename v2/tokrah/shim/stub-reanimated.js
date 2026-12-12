@@ -5,6 +5,14 @@
 // animations complete instantly, animated components are the host
 // components. UI that animates renders its end state.
 const React = require("react");
+// Fabric: animated components must be the vendored RN components,
+// not raw host strings — Fabric's view-config registry only knows
+// RCTView/RCTText/... so createElement("View") throws (the Reels
+// tab crash, 2026-12-12). Bare "react-native" resolves per-mode
+// (vendored 0.88.1 in Fabric, the compat shim in reconciler mode,
+// whose View/Text/... are the string tags that renderer expects),
+// so this stays correct in both. Same pattern as stub-expo-video.
+const RN = require("react-native");
 
 class SharedValue {
   constructor(v) {
@@ -80,11 +88,11 @@ const SlideInDown = {};
 const SlideOutDown = {};
 
 const Animated = {
-  View: "View",
-  Text: "Text",
-  Image: "Image",
-  ScrollView: "ScrollView",
-  FlatList: "ScrollView",
+  View: RN.View,
+  Text: RN.Text,
+  Image: RN.Image,
+  ScrollView: RN.ScrollView,
+  FlatList: RN.FlatList || RN.ScrollView,
   createAnimatedComponent: (C) => C,
   useSharedValue,
   useDerivedValue,

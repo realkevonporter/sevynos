@@ -21,6 +21,15 @@ module.exports = {
   reverseGeocodeAsync: () => Promise.resolve([]),
   geocodeAsync: () => Promise.resolve([]),
   hasServicesEnabledAsync: () => Promise.resolve(false),
+  // expo-modules-core PermissionStatus enum. Tokrah compares
+  // permission results against it (Events header, Add Media
+  // gallery flow); a missing export is an instant TypeError on
+  // the denied path (2026-12-12 GF65 crashes).
+  PermissionStatus: {
+    GRANTED: "granted",
+    DENIED: "denied",
+    UNDETERMINED: "undetermined",
+  },
   LocationAccuracy: {
     Lowest: 1,
     Low: 2,
