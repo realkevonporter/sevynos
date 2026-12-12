@@ -273,7 +273,10 @@ static void print_usage(FILE *f)
             "                              wallpaperColor, onboardingCompleted,\n"
             "                              onboardingStep, language, region, keyboard,\n"
             "                              timezone, sevynIdHandle, mode,\n"
-            "                              accent, filesView; the\n"
+            "                              accent, filesView, privacyCrashReports,\n"
+            "                              privacyUsageAnalytics,\n"
+            "                              privacyLocationServices,\n"
+            "                              privacyPersonalizedSuggestions; the\n"
             "                              default when unset)\n"
             "  sevyn settings set <key> <value>\n"
             "                              set a setting (validated)\n"
@@ -1784,6 +1787,10 @@ static int cmd_files(int argc, char **argv)
 #define DEFAULT_DISPLAY_MODE "mirror"
 #define DEFAULT_DISPLAY_SIDE "right"
 #define DEFAULT_DISPLAY_OUTPUTS ""
+#define DEFAULT_PRIVACY_CRASH_REPORTS "0"
+#define DEFAULT_PRIVACY_USAGE_ANALYTICS "0"
+#define DEFAULT_PRIVACY_LOCATION_SERVICES "0"
+#define DEFAULT_PRIVACY_PERSONALIZED_SUGGESTIONS "0"
 
 static const char *settings_path(void)
 {
@@ -1812,6 +1819,15 @@ static int valid_wallpaper_color(const char *v)
 }
 
 static int valid_onboarding_completed(const char *v)
+{
+    return strcmp(v, "0") == 0 || strcmp(v, "1") == 0;
+}
+
+/* Privacy opt-ins (OB-10): "0" | "1", all default "0". Persisted
+ * preferences awaiting consumers — no crash reporter, analytics
+ * pipeline, location service, or suggestion engine reads them
+ * yet. */
+static int valid_privacy_toggle(const char *v)
 {
     return strcmp(v, "0") == 0 || strcmp(v, "1") == 0;
 }
@@ -2020,6 +2036,14 @@ static const settings_key_def SETTINGS_KEYS[] = {
     {"displayMode", DEFAULT_DISPLAY_MODE, valid_display_mode},
     {"displaySide", DEFAULT_DISPLAY_SIDE, valid_display_side},
     {"displayOutputs", DEFAULT_DISPLAY_OUTPUTS, valid_display_outputs},
+    {"privacyCrashReports", DEFAULT_PRIVACY_CRASH_REPORTS,
+     valid_privacy_toggle},
+    {"privacyUsageAnalytics", DEFAULT_PRIVACY_USAGE_ANALYTICS,
+     valid_privacy_toggle},
+    {"privacyLocationServices", DEFAULT_PRIVACY_LOCATION_SERVICES,
+     valid_privacy_toggle},
+    {"privacyPersonalizedSuggestions",
+     DEFAULT_PRIVACY_PERSONALIZED_SUGGESTIONS, valid_privacy_toggle},
 };
 #define SETTINGS_NKEYS (sizeof(SETTINGS_KEYS) / sizeof(SETTINGS_KEYS[0]))
 

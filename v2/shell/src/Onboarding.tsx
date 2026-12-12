@@ -68,6 +68,7 @@ import { WifiStep } from "./OnboardingWifiStep";
 import { TermsStep } from "./TermsStep";
 import { SevynIdStep } from "./SevynIdStep";
 import { AppearanceStep } from "./AppearanceStep";
+import { PrivacyStep } from "./OnboardingPrivacy";
 
 // The LOCKED 11-step order (SPEC.md). STEPS below is the
 // implemented prefix at this head; each step PR appends its entry
@@ -100,6 +101,7 @@ export type StepId =
   | "sevynid"
   | "passcode"
   | "appearance"
+  | "privacy"
   | "ready";
 
 export const STEP_IDS: readonly StepId[] = [
@@ -112,6 +114,7 @@ export const STEP_IDS: readonly StepId[] = [
   "sevynid",
   "passcode",
   "appearance",
+  "privacy",
   "ready",
 ];
 
@@ -149,6 +152,10 @@ export interface OnboardingState {
   appearance: string;
   /** OS accent name, default "violet". */
   accent: string;
+  privacyCrashReports: string;
+  privacyUsageAnalytics: string;
+  privacyLocationServices: string;
+  privacyPersonalizedSuggestions: string;
   /** The six Accessibility toggles (OB-4), all off by default. */
   accessibility: AccessibilityState;
 }
@@ -893,6 +900,12 @@ const STEPS: readonly StepDef[] = [
     continueLabel: STRINGS.continue,
   },
   {
+    id: "privacy",
+    component: PrivacyStep,
+    hasContinue: true,
+    continueLabel: STRINGS.continue,
+  },
+  {
     id: "ready",
     component: ReadyStep,
     hasContinue: true,
@@ -944,6 +957,11 @@ export function Onboarding(props: OnboardingProps): React.ReactElement {
       termsAccepted: readSetting("termsAccepted") === "1",
       appearance: initialMode,
       accent: initialAccent,
+      privacyCrashReports: readSetting("privacyCrashReports") ?? "0",
+      privacyUsageAnalytics: readSetting("privacyUsageAnalytics") ?? "0",
+      privacyLocationServices: readSetting("privacyLocationServices") ?? "0",
+      privacyPersonalizedSuggestions:
+        readSetting("privacyPersonalizedSuggestions") ?? "0",
       accessibility: {
         screenReader: readA11y("screenReader"),
         magnifier: readA11y("magnifier"),

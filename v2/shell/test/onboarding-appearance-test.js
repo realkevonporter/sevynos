@@ -274,10 +274,10 @@ function makeCtx(initial) {
     assert.ok(!c.texts().includes("Orange"), "no mockup Orange");
     assert.ok(!c.texts().includes("Pink"), "no mockup Pink");
   });
-  check("appearance: both previews paint, 10 dots, no skip, dark panel", () => {
+  check("appearance: both previews paint, 11 dots, no skip, dark panel", () => {
     assert.ok(c.previewRect("#16324a"), "dark preview rect");
     assert.ok(c.previewRect("#cfe0f4"), "light preview rect");
-    assert.equal(c.dots().length, 10, "10 dots at this head");
+    assert.equal(c.dots().length, 11, "11 dots at this head");
     const cur = c.dots().filter((d) => d.w === 20);
     assert.equal(cur.length, 1, "one current dot");
     assert.ok(!c.texts().includes("Set up later"), "no skip on Appearance");
@@ -308,6 +308,7 @@ function makeCtx(initial) {
     assert.equal(btn.color, "#5B5BD6", "light violet fill");
   });
   c.tapText("Continue");
+  c.tapText("Continue");
   check("ready after Light: 'Light - Violet accent'", () => {
     assert.ok(
       c.settingsWrites.includes("sevyn settings set onboardingStep ready"),
@@ -316,6 +317,7 @@ function makeCtx(initial) {
     assert.ok(c.texts().includes("You are Ready"), "ready title");
     assert.ok(c.texts().includes("Light - Violet accent"), "appearance row");
   });
+  c.tapText("Back");
   c.tapText("Back");
   check("back to Appearance keeps Light selected (panel still light)", () => {
     assert.ok(
@@ -333,6 +335,7 @@ function makeCtx(initial) {
     );
     assert.equal(c.panel().color, "rgba(15,20,34,0.68)", "dark tint again");
   });
+  c.tapText("Continue");
   c.tapText("Continue");
   check("ready after Dark: 'Dark - Violet accent'", () => {
     assert.ok(c.texts().includes("Dark - Violet accent"), "appearance row");
@@ -358,9 +361,11 @@ function makeCtx(initial) {
     assert.equal(btn.color, "#2EC4C4", "teal fill on Continue");
   });
   c.tapText("Continue");
+  c.tapText("Continue");
   check("ready after Teal: 'Dark - Teal accent'", () => {
     assert.ok(c.texts().includes("Dark - Teal accent"), "appearance row");
   });
+  c.tapText("Back");
   c.tapText("Back");
   c.tapRect(c.swatchRect("#8B8BFF"));
   check("violet pick restores the default accent", () => {
@@ -404,6 +409,7 @@ function makeCtx(initial) {
     assert.equal(btn.color, "#FF6B4A", "coral light fill (OS token)");
     assert.ok(c.texts().includes("Coral"), "selected name Coral");
   });
+  c.tapText("Continue");
   c.tapText("Continue");
   check("ready: stored light + coral read as 'Light - Coral accent'", () => {
     assert.ok(c.texts().includes("Light - Coral accent"), "appearance row");

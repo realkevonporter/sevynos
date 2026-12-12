@@ -286,10 +286,10 @@ function makeCtx(initial) {
     assert.equal(c.switches().length, 6, "six switch tracks");
     for (const sw of c.switches()) assert.equal(sw.color, SWITCH_OFF, "switch off");
   });
-  check("accessibility: footer Continue, 10 dots, current is step 4", () => {
+  check("accessibility: footer Continue, 11 dots, current is step 4", () => {
     assert.ok(c.texts().includes("Continue"), "Continue in the footer");
     assert.ok(c.texts().includes("Back"), "Back in the footer");
-    assert.equal(c.dots().length, 10, "10 dots with the new step");
+    assert.equal(c.dots().length, 11, "11 dots with the new step");
     const cur = c.dots().filter((d) => d.w === 20);
     assert.equal(cur.length, 1, "one current dot");
     assert.equal(c.dots().indexOf(cur[0]), 3, "current dot is the fourth");
@@ -414,6 +414,7 @@ function makeCtx(initial) {
   c.tapText("Set up later");
   c.enterCode("123456");
   c.enterCode("123456");
+  c.tapText("Continue");
   c.tapText("Continue");
   check("ready: no Accessibility row (SPEC.md §11 — not in the summary)", () => {
     assert.ok(c.texts().includes("You are Ready"), "ready title");

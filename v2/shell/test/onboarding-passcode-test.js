@@ -263,6 +263,7 @@ function makeCtx(initial) {
   });
   c.enterCode("123456");
   c.tapText("Continue");
+  c.tapText("Continue");
   check("matching confirm sets the passcode and shows Ready", () => {
     assert.equal(c.setPasscodeCalls.length, 1, "one set call");
     assert.deepEqual(
@@ -304,6 +305,7 @@ function makeCtx(initial) {
     assert.ok(c.texts().includes("Create a passcode"), "passcode screen");
     c.tapText("Set up later");
     c.tapText("Continue");
+    c.tapText("Continue");
     assert.equal(c.setPasscodeCalls.length, 0, "no set call on skip");
     assert.ok(
       c.settingsWrites.includes("sevyn settings set onboardingStep ready"),
@@ -339,6 +341,7 @@ function makeCtx(initial) {
     );
     assert.ok(c.texts().includes("Continue"), "continue button offered");
     assert.equal(c.padButtons().length, 0, "pad gone once the step is satisfied");
+    c.tapText("Continue");
     c.tapText("Continue");
     c.tapText("Continue");
     assert.ok(
