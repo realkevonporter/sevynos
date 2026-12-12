@@ -151,6 +151,15 @@ class CompositorBridge {
   // (restore first).
   bool windowAlwaysOnTop(const std::string& session, bool alwaysOnTop,
                          std::string& error);
+  // Text input (gap unit 18, Genesis `window_ops.rs` +
+  // `shortcuts.rs`): records whether this window currently has a
+  // focused text field, so the compositor's conflict rule forwards
+  // Ctrl+arrows to the client (word jump) instead of snapping the
+  // window. Same true/false + `error` contract as the other window
+  // ops ("compositor unavailable" / "compositor timeout" / the
+  // compositor's own error: "malformed request", "unknown window").
+  bool textInputActive(const std::string& session, bool active,
+                       std::string& error);
   bool windowResize(const std::string& session, int w, int h,
                     std::string& error);
 

@@ -265,6 +265,9 @@ struct FabricRuntime::Impl {
   // them, and the delegate's command handler routes setCamera
   // back here). Backends live and die on this JS thread (S2).
   std::shared_ptr<SevynMapSessions> mapSessions;
+  // Gap unit 18: the host's text-input-active report, wired to the
+  // sessions' focus-change hook by setTextInputActiveCallback.
+  TextInputActiveCallback textInputActiveCallback;
   std::unique_ptr<SevynSchedulerDelegate> delegate;
   std::unique_ptr<facebook::react::Scheduler> scheduler;
   std::unique_ptr<facebook::react::SurfaceHandler> surfaceHandler;
@@ -1373,6 +1376,17 @@ facebook::jsi::Value FabricRuntime::getTurboModule(
 void FabricRuntime::setPresentCallback(PresentCallback callback) {
   if (impl_ && impl_->delegate)
     impl_->delegate->setPresentCallback(std::move(callback));
+}
+
+void FabricRuntime::setTextInputActiveCallback(TextInputActiveCallback callback) {
+  if (!impl_)
+    return;
+  impl_->textInputActiveCallback = callback;
+  // The sessions own the focus state: every path that changes it
+  // (focus, blur, a stale node, an unmounted field) reports
+  // through this hook, so the host's flag can never go stale.
+  if (impl_->textInputSessions)
+    impl_->textInputSessions->setFocusChangeCallback(callback);
 }
 
 void FabricRuntime::dispatchPointer(

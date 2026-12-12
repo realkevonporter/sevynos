@@ -214,6 +214,12 @@ declare global {
     // op fails (no compositor is a false, never a throw).
     setWindowAlwaysOnTop(alwaysOnTop: boolean): boolean;
     setWindowSize(width: number, height: number): boolean;
+    // Text input (gap unit 18): textInputActive(true/false) records
+    // whether this window has a focused text field, so the
+    // compositor forwards Ctrl+arrows as word jumps instead of
+    // snapping the window. Deduped in C++; false when the bridge op
+    // fails (no compositor is a false, never a throw).
+    textInputActive(active: boolean): boolean;
     closeApp(): boolean;
     // Window state (app windows only): minimize hides the window
     // (a dock click restores it through the focus path); maximize /

@@ -314,6 +314,11 @@ bool RuntimeControlServer::windowAlwaysOnTop(bool alwaysOnTop,
   return bridge_->windowAlwaysOnTop(sessionId_, alwaysOnTop, error);
 }
 
+bool RuntimeControlServer::textInputActive(bool active, std::string& error) {
+  std::lock_guard<std::recursive_mutex> bridgeLk(bridgeMutex_);
+  return bridge_->textInputActive(sessionId_, active, error);
+}
+
 bool RuntimeControlServer::windowResize(int w, int h, std::string& error) {
   std::lock_guard<std::recursive_mutex> bridgeLk(bridgeMutex_);
   return bridge_->windowResize(sessionId_, w, h, error);

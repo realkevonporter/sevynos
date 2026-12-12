@@ -1662,8 +1662,22 @@ function clipboardWrite(text) {
   if (typeof Sevyn.clipboardWrite === "function") Sevyn.clipboardWrite(text);
 }
 
+// Text input (gap unit 18): tell the compositor whether this
+// window has a focused text field, so Ctrl+arrows word-jump
+// instead of snapping the window (Genesis `text-input-active`).
+// Guarded: an older host without it keeps the old behaviour
+// instead of throwing. The host dedups, so a redundant call is a
+// no-op on the bridge.
+function notifyTextInputActive() {
+  if (typeof Sevyn.textInputActive === "function")
+    Sevyn.textInputActive(
+      focusedInstance != null && focusedInstance.type === "TextInput",
+    );
+}
+
 function focusInstance(inst) {
   focusedInstance = inst;
+  notifyTextInputActive();
   if (inst && inst.type === "TextInput") {
     // Focus puts the caret at the end of the value with no selection;
     // a pointer press on the input re-places it (click-to-place) right
@@ -2395,6 +2409,7 @@ function handleKey(ev) {
       // never reaches this switch — its selection stays.
       clearSelectableSelection();
       focusedInstance = null;
+      notifyTextInputActive();
       break;
     default:
       return;
@@ -3146,6 +3161,13 @@ function handleWindowState(ev) {
   )
     return;
   windowStateSnapshot = { maximized, fullscreen, active, topEdge };
+  // Gap unit 18: regaining keyboard focus re-reports the
+  // text-input flag — the host clears it on blur, and the renderer
+  // is the only side that still knows a TextInput is focused.
+  // Without this, a refocused window with a focused field would
+  // keep snapping. The host dedups, so a re-report with no focused
+  // field is a no-op on the bridge.
+  if (active && !prev.active) notifyTextInputActive();
   for (const fn of Array.from(windowStateListeners)) {
     try {
       fn();
@@ -3577,7 +3599,10 @@ const hostConfig = {
     // leaves focus pointing at a dead instance and autoFocus never
     // engages for the new tree. The same for the active read-only
     // selection (fix 4d): a deleted Text cannot own the Ctrl+C chord.
-    if (focusedInstance === node) focusedInstance = null;
+    if (focusedInstance === node) {
+      focusedInstance = null;
+      notifyTextInputActive();
+    }
     if (activeSelectableText === node) activeSelectableText = null;
   },
 
@@ -3750,6 +3775,7 @@ function unmount() {
   SevynReconciler.updateContainerSync(null, currentRoot, null, null);
   SevynReconciler.flushSyncWork();
   focusedInstance = null;
+  notifyTextInputActive();
   activeSelectableText = null;
   if (rootContainer && rootContainer.yogaId != null) {
     Sevyn.yogaFreeNode(rootContainer.yogaId);

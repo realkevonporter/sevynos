@@ -1007,6 +1007,10 @@ class RnHost {
     // queue events, but a queued event's callback must never fire
     // into a destroyed runtime. Clearing joins every reader thread.
     commsClients_.clear();
+    // Gap unit 18: clear the text-input flag before the control
+    // server stops — the compositor's record-removal on disconnect
+    // is the backstop, not the mechanism.
+    setTextInputActive(false);
     if (runtimeControl_)
       runtimeControl_->stop();
     if (appClient_)
@@ -1078,6 +1082,14 @@ class RnHost {
   // active), deduped; setWindowState calls it after any string change.
   void setWindowState(const std::string& state);
   void emitWindowStateEvent();
+  // Gap unit 18: report whether this window has a focused text
+  // field to the compositor (`text-input-active`). Sends only on a
+  // change; true when the state was already that value or the op
+  // was sent, false when the bridge op failed (or there is no
+  // control server — headless mode). Called by the reconciler's
+  // Sevyn.textInputActive hostFn, by the Fabric runtime's focus
+  // callback, on window blur, and on exit.
+  bool setTextInputActive(bool active);
   void drainStatusQueue();
   void drainAppEventQueue();
   void drainMenuEventQueue();
@@ -1219,6 +1231,10 @@ class RnHost {
   // the bridge client and the adopted state; the Browser app and
   // the CLI reach it through the control socket, never directly.
   std::unique_ptr<RuntimeControlServer> runtimeControl_;
+  // Gap unit 18: whether this window currently has a focused text
+  // field, as last reported to the compositor (setTextInputActive
+  // dedups on it — the bridge op only goes out on a change).
+  bool textInputActive_ = false;
   // The audiod client for the RN audio module (Sevyn.audio*): one
   // client per host process, stateless (one short-lived socket
   // connection per call). Copied — never shared — into the worker
@@ -3269,6 +3285,23 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
            }
            return jsi::Value(true);
          });
+  // Text input (gap unit 18): Sevyn.textInputActive(true/false)
+  // records whether this window has a focused text field, so the
+  // compositor's conflict rule forwards Ctrl+arrows to the client
+  // (word jump) instead of snapping the window. Deduped in C++
+  // (setTextInputActive sends only on a change); the Fabric
+  // runtime reports through the same helper, so reconciler and
+  // Fabric apps signal through one path. Returns false when the
+  // shape is bad, there is no control server, or the bridge op
+  // fails (no compositor — the Weston CI guests — is a false,
+  // never a throw; the caller renders as before).
+  hostFn("textInputActive", 1,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+                size_t count) {
+           if (count < 1 || !args[0].isBool() || !runtimeControl_)
+             return jsi::Value(false);
+           return jsi::Value(setTextInputActive(args[0].getBool()));
+         });
   hostFn("setWindowSize", 2,
          [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
                 size_t count) {
@@ -3893,6 +3926,26 @@ void RnHost::emitDimensionsUpdate(jsi::Runtime& rt, int width, int height) {
   } catch (const jsi::JSError& e) {
     logLine("JS didUpdateDimensions emit failed: %s", e.getMessage().c_str());
   }
+}
+
+// Gap unit 18: the one reporting path for the text-input flag
+// (see the declaration). The flag is recorded even when the op
+// cannot be sent (headless mode, or a dead compositor): there is
+// no later send to miss — the compositor's record dies with the
+// connection, and the next focus change re-reports.
+bool RnHost::setTextInputActive(bool active) {
+  if (active == textInputActive_)
+    return true;
+  textInputActive_ = active;
+  if (!runtimeControl_)
+    return false;
+  std::string error;
+  if (!runtimeControl_->textInputActive(active, error)) {
+    logLine("TEXTINPUT text-input-active(%s) failed: %s",
+            active ? "true" : "false", error.c_str());
+    return false;
+  }
+  return true;
 }
 
 void RnHost::setWindowState(const std::string& state) {
@@ -4962,6 +5015,13 @@ int RnHost::run() {
         windowFullscreen_ = fullscreen;
         windowActive_ = active;
         windowTopEdge_ = topEdge;
+        // Gap unit 18: losing keyboard focus clears the text-input
+        // flag — a background window's field must never keep the
+        // foreground window's Ctrl+arrows from snapping. A no-op
+        // when the flag is already clear (dedup in
+        // setTextInputActive).
+        if (!active)
+          setTextInputActive(false);
         if (maximized)
           setWindowState("maximized");
         else
@@ -5017,6 +5077,12 @@ int RnHost::run() {
     // headless ops dump exactly like a reconciler commit.
     fabric_->setPresentCallback(
         [this](const std::vector<DrawOp>& ops, uint32_t bg) { doPresent(ops, bg); });
+    // Gap unit 18: the Fabric runtime reports text-input focus
+    // through the same helper the reconciler's hostFn uses, so a
+    // Fabric app's focused field (Tokrah, Messages) keeps
+    // Ctrl+arrows word-jumping instead of snapping the window.
+    fabric_->setTextInputActiveCallback(
+        [this](bool active) { setTextInputActive(active); });
     // Bundled fonts for the Fabric measurement painter (the Wayland
     // painters loaded the same dir above, or — headless — there are
     // no Wayland painters and this is the only load). Before the
