@@ -1753,8 +1753,14 @@ static int cmd_files(int argc, char **argv)
  * OnboardingRegion.tsx), timezone (IANA,
  * "UTC"), sevynIdHandle (display only — the OIDC tokens live in
  * the root-only account record, never here), mode ("dark" |
- * "light"), filesView ("list" | "grid", the Files listing,
- * picked in the Files toolbar). Every value validates to a
+ * "light"), accessibilityScreenReader / accessibilityMagnifier /
+ * accessibilityHighContrast / accessibilityStickyKeys /
+ * accessibilitySlowKeys / accessibilityBounceKeys (the six OB-4
+ * onboarding toggles, "0" | "1", default "0" — persisted
+ * preferences only: no SevynOS-side path to the Genesis C14
+ * backend exists yet, so nothing enforces them), filesView
+ * ("list" | "grid", the Files listing, picked in the Files
+ * toolbar). Every value validates to a
  * charset with no '"' or '\\', so the writer interpolates plain
  * %s into the JSON. Writes
  * are atomic (temp file + rename): a torn settings file used to
@@ -1772,6 +1778,7 @@ static int cmd_files(int argc, char **argv)
 #define DEFAULT_SEVYN_ID_HANDLE ""
 #define DEFAULT_MODE "dark"
 #define DEFAULT_ACCENT "violet"
+#define DEFAULT_A11Y_TOGGLE "0"
 #define DEFAULT_FILESVIEW "list"
 #define DEFAULT_DISPLAY_MODE "mirror"
 #define DEFAULT_DISPLAY_SIDE "right"
@@ -1903,6 +1910,12 @@ static int valid_accent(const char *v)
            strcmp(v, "rose") == 0 || strcmp(v, "sky") == 0;
 }
 
+static int valid_a11y_toggle(const char *v)
+{
+    /* One Accessibility toggle (OB-4): off "0" or on "1". */
+    return strcmp(v, "0") == 0 || strcmp(v, "1") == 0;
+}
+
 static int valid_files_view(const char *v)
 {
     /* The Files listing: list rows or the grid (icon) view, picked
@@ -1989,6 +2002,12 @@ static const settings_key_def SETTINGS_KEYS[] = {
     {"sevynIdHandle", DEFAULT_SEVYN_ID_HANDLE, valid_sevyn_id_handle},
     {"mode", DEFAULT_MODE, valid_mode},
     {"accent", DEFAULT_ACCENT, valid_accent},
+    {"accessibilityScreenReader", DEFAULT_A11Y_TOGGLE, valid_a11y_toggle},
+    {"accessibilityMagnifier", DEFAULT_A11Y_TOGGLE, valid_a11y_toggle},
+    {"accessibilityHighContrast", DEFAULT_A11Y_TOGGLE, valid_a11y_toggle},
+    {"accessibilityStickyKeys", DEFAULT_A11Y_TOGGLE, valid_a11y_toggle},
+    {"accessibilitySlowKeys", DEFAULT_A11Y_TOGGLE, valid_a11y_toggle},
+    {"accessibilityBounceKeys", DEFAULT_A11Y_TOGGLE, valid_a11y_toggle},
     {"filesView", DEFAULT_FILESVIEW, valid_files_view},
     {"displayMode", DEFAULT_DISPLAY_MODE, valid_display_mode},
     {"displaySide", DEFAULT_DISPLAY_SIDE, valid_display_side},

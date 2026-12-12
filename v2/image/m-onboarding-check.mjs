@@ -10,7 +10,8 @@
 //      power off on Hello, flag never written.
 //   2. resume-hello: Hello again (the no-write resume); tap Get Started
 //      -> Language appears (OB-2); tap Continue -> Region &
-//      Keyboard (OB-3); tap Continue -> the passcode pad
+//      Keyboard (OB-3); tap Continue -> Accessibility (OB-4);
+//      tap Continue -> the passcode pad
 //      appears (P6); enter 123456 twice (entry + confirm) -> the
 //      passcode is set (`EXEC sevyn lock set-passcode` in the serial
 //      log) -> "You are Ready" appears; power off on Ready.
@@ -1070,17 +1071,32 @@ async function main() {
       regionShot.box.y + regionShot.box.h / 2,
       b.logPath,
     );
-    const passcodeWrite = await waitForExec(
+    const a11yWrite = await waitForExec(
       b,
-      /EXEC sevyn settings set onboardingStep passcode/,
+      /EXEC sevyn settings set onboardingStep accessibility/,
       60000,
       beforeRegion,
     );
-    check("boot2 region: Continue wrote onboardingStep passcode", !!passcodeWrite);
+    check("boot2 region: Continue wrote onboardingStep accessibility", !!a11yWrite);
   } else {
-    check("boot2 region: Continue wrote onboardingStep passcode", false, "no button to click");
+    check("boot2 region: Continue wrote onboardingStep accessibility", false, "no button to click");
   }
-  // --- P6: the passcode step sits between Region & Keyboard and Ready. ---
+  // --- OB-4: Accessibility sits between Region and passcode.
+  const a11yShot = await waitForViolet(b);
+  check(
+    "boot2 accessibility: Continue button paints violet (44px high)",
+    !!a11yShot?.box && a11yShot.box.h >= 40 && a11yShot.box.h <= 48 && a11yShot.box.w >= 300,
+    a11yShot?.box ? `${a11yShot.box.w}x${a11yShot.box.h}` : "no violet box",
+  );
+  if (a11yShot?.box) {
+    const beforeA11y = logLines(b.logPath).length;
+    await pointerClick(b.qmp, 1920, 1080, a11yShot.box.x + a11yShot.box.w - 20, a11yShot.box.y + a11yShot.box.h / 2, b.logPath);
+    const passcodeWrite = await waitForExec(b, /EXEC sevyn settings set onboardingStep passcode/, 60000, beforeA11y);
+    check("boot2 accessibility: Continue wrote onboardingStep passcode", !!passcodeWrite);
+  } else {
+    check("boot2 accessibility: Continue wrote onboardingStep passcode", false, "no button to click");
+  }
+  // --- P6: the passcode step sits between Accessibility and Ready. ---
   // Get Started shows the pad (no violet button on this screen — the
   // pad auto-submits at six confirm digits, the lock screen's
   // auto-verify shape). Drive 123456 twice (entry + confirm) and

@@ -233,11 +233,11 @@ function makeCtx(initial) {
     assert.equal(p.color, "rgba(15,20,34,0.68)", "dark tint");
   });
   c.tapText("Get Started");
-  check("hello -> language: footer appears (Back + 5 dots + Continue)", () => {
+  check("hello -> language: footer appears (Back + 6 dots + Continue)", () => {
     assert.ok(c.texts().includes("Language"), "language title");
     assert.ok(c.texts().includes("Back"), "Back in the footer");
     assert.ok(c.texts().includes("Continue"), "Continue in the footer");
-    assert.equal(c.dots().length, 5, "5 dots at this head");
+    assert.equal(c.dots().length, 6, "6 dots at this head");
     const cur = c.dots().filter((d) => d.w === 20);
     assert.equal(cur.length, 1, "one current dot");
     assert.equal(cur[0].color, "#8B8BFF", "current dot is the accent pill");
@@ -288,22 +288,23 @@ function makeCtx(initial) {
   c.tapText("Get Started");
   c.tapText("Continue");
   c.tapText("Continue");
-  check("region -> passcode: footer has Back + 5 dots, no Continue", () => {
+  c.tapText("Continue");
+  check("accessibility -> passcode: footer has Back + 6 dots, no Continue", () => {
     assert.ok(c.texts().includes("Create a passcode"), "passcode title");
     assert.ok(c.texts().includes("Back"), "Back in the footer");
     assert.ok(!c.texts().includes("Continue"), "no Continue on the pad step");
-    assert.equal(c.dots().length, 5, "5 dots at this head");
+    assert.equal(c.dots().length, 6, "6 dots at this head");
     const cur = c.dots().filter((d) => d.w === 20);
     assert.equal(cur.length, 1, "one current dot");
   });
-  check("back on passcode returns to region and writes onboardingStep region", () => {
+  check("back on passcode returns to accessibility", () => {
     c.tapText("Back");
     assert.ok(
-      c.settingsWrites.includes("sevyn settings set onboardingStep region"),
-      "region written",
+      c.settingsWrites.includes("sevyn settings set onboardingStep accessibility"),
+      "accessibility written",
     );
-    assert.equal(c.settings.onboardingStep, "region", "step flag is region");
-    assert.ok(c.texts().includes("Region & Keyboard"), "region again");
+    assert.equal(c.settings.onboardingStep, "accessibility", "step flag");
+    assert.ok(c.texts().includes("Accessibility"), "accessibility again");
   });
 }
 
@@ -311,6 +312,7 @@ function makeCtx(initial) {
 {
   const c = makeCtx({});
   c.tapText("Get Started");
+  c.tapText("Continue");
   c.tapText("Continue");
   c.tapText("Continue");
   c.enterCode("123456");
@@ -352,7 +354,7 @@ function makeCtx(initial) {
     const btn = c.pressableAtText("Get Started");
     assert.equal(btn.h, 44, "footer button is 44px high");
     assert.equal(btn.color, "#8B8BFF", "dark violet fill");
-    assert.equal(c.dots().length, 5, "5 dots on Ready");
+    assert.equal(c.dots().length, 6, "6 dots on Ready");
     const cur = c.dots().filter((d) => d.w === 20);
     assert.equal(cur.length, 1, "one current dot");
   });
@@ -391,6 +393,7 @@ function makeCtx(initial) {
     );
   });
   c.tapText("Continue");
+  c.tapText("Continue");
   c.tapText("Set up later");
   check("ready: selection reads as 'Canada - Dvorak'", () => {
     assert.ok(c.texts().includes("You are Ready"), "ready title");
@@ -399,12 +402,14 @@ function makeCtx(initial) {
   check("back from Ready keeps the picks across the round trip", () => {
     c.tapText("Back");
     c.tapText("Back");
+    c.tapText("Back");
     assert.ok(c.texts().includes("Region & Keyboard"), "region again");
     assert.equal(
       c.texts().filter((t) => t === "✓").length,
       2,
       "checks still on Canada + Dvorak",
     );
+    c.tapText("Continue");
     c.tapText("Continue");
     c.tapText("Set up later");
     assert.ok(c.texts().includes("Canada - Dvorak"), "picks survive Back");
@@ -415,6 +420,7 @@ function makeCtx(initial) {
 {
   const c = makeCtx({});
   c.tapText("Get Started");
+  c.tapText("Continue");
   c.tapText("Continue");
   c.tapText("Continue");
   c.tapText("Set up later");
@@ -440,7 +446,7 @@ function makeCtx(initial) {
   check("resume on step ID 'region' opens Region & Keyboard", () => {
     assert.ok(c.texts().includes("Region & Keyboard"), "region title");
     assert.ok(c.texts().includes("Continue"), "Continue on region");
-    assert.equal(c.dots().length, 5, "5 dots on region");
+    assert.equal(c.dots().length, 6, "6 dots on region");
   });
   const c0 = makeCtx({ step: "passcode" });
   check("resume on step ID 'passcode' opens the pad", () => {
@@ -473,6 +479,7 @@ function makeCtx(initial) {
   c.tapText("Get Started");
   c.tapText("Continue");
   c.tapText("Continue");
+  c.tapText("Continue");
   c.tapText("Set up later");
   check(
     "ready: stored en-GB + JM + uk render as English (UK) + Jamaica + QWERTY (UK)",
@@ -499,6 +506,7 @@ function makeCtx(initial) {
     );
   });
   c.tapText("Continue");
+  c.tapText("Continue");
   c.tapText("Set up later");
   check("ready: unknown stored keyboard renders as QWERTY (US)", () => {
     assert.ok(c.texts().includes("United States - QWERTY (US)"), "keyboard default");
@@ -516,6 +524,7 @@ function makeCtx(initial) {
     assert.equal(btn.color, "#FF6B4A", "coral light fill (OS token)");
   });
   c.tapText("Get Started");
+  c.tapText("Continue");
   c.tapText("Continue");
   c.tapText("Continue");
   c.tapText("Set up later");
