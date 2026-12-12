@@ -69,6 +69,7 @@ const orderFiles = {};
 // the tray + panel re-render from it).
 let modeSetting = "dark";
 const volumeSets = [];
+let volumeMutedFromSetting = "0";
 // File clipboard (clipboard fix 3): the `sevyn files clipboard`
 // store, stateful here the way /data/.files-clipboard.json is on
 // the device — `clipboard` reads it, `clipboard set …` writes one
@@ -91,6 +92,16 @@ Sevyn._execHandler = (cmd) => {
   if (cmd.startsWith("sevyn settings set mode ")) {
     modeSetting = cmd.slice("sevyn settings set mode ".length);
     return "0\nmode=" + modeSetting + "\n";
+  }
+  if (cmd === "sevyn screenshot")
+    return "0\npath=/data/photos/Screenshot 2026-12-12 at 6.09.06.png\n";
+  if (cmd === "sevyn settings get volumeMutedFrom")
+    return "0\nvolumeMutedFrom=" + volumeMutedFromSetting + "\n";
+  if (cmd.startsWith("sevyn settings set volumeMutedFrom ")) {
+    volumeMutedFromSetting = cmd.slice(
+      "sevyn settings set volumeMutedFrom ".length,
+    );
+    return "0\nvolumeMutedFrom=" + volumeMutedFromSetting + "\n";
   }
   if (cmd.startsWith("sevyn volume set ")) {
     const n = cmd.slice("sevyn volume set ".length);
@@ -932,6 +943,15 @@ const fireLauncherRequested = () => {
 // shell's handler.
 const fireLockRequested = () => {
   Sevyn._handlers.lockRequested();
+};
+// Fire a Genesis screenshot-requested event (gap unit 24: Print)
+// and volume-key events (gap unit 25: XF86 keys), as the real host
+// would on the bridge events.
+const fireScreenshotRequested = () => {
+  Sevyn._handlers.screenshotRequested();
+};
+const fireVolumeKey = (key) => {
+  Sevyn._handlers.volumeKey(key);
 };
 // Click the launcher's search field to focus it: tapping another
 // Pressable (the tray icon, the mode toggle) moves keyboard focus
@@ -4000,6 +4020,79 @@ check("status push re-renders the tray", () => {
         "lock-requested logs the request, logs=" + JSON.stringify(Sevyn._logs.slice(-5)),
       );
       assert.ok(!launcherOpen(lastPresent().ops), "lock-requested opens nothing");
+    },
+  );
+
+  // Screenshot key (gap unit 24): Print reaches the shell, which
+  // runs unit 23's `sevyn screenshot` and logs the saved path.
+  await checkAsync(
+    "screenshot: screenshot-requested runs sevyn screenshot and logs the path",
+    async () => {
+      fireScreenshotRequested();
+      await flush();
+      assert.ok(
+        Sevyn._logs.some(
+          (l) =>
+            l ===
+            "SCREENSHOT saved /data/photos/Screenshot 2026-12-12 at 6.09.06.png",
+        ),
+        "screenshot saved logged, logs=" +
+          JSON.stringify(Sevyn._logs.slice(-5)),
+      );
+    },
+  );
+
+  // Volume keys (gap unit 25): +-5 steps clamped, mute stores and
+  // restores, raise while muted unmutes to previous+step, lower
+  // while muted stays muted. The mock status starts at volume 43;
+  // each commit runs `sevyn volume set` (recorded in volumeSets,
+  // status broadcast simulated) and MIXERVOLUME via SevynAudio.
+  await checkAsync(
+    "volume keys: up/down step, mute store/restore, raise-while-muted",
+    async () => {
+      const setsBefore = volumeSets.length;
+      Sevyn._status.volume = "43";
+      Sevyn._handlers.status({ key: "volume", value: "43" });
+      fireVolumeKey("up");
+      await flush();
+      assert.strictEqual(Sevyn._status.volume, "48", "up steps +5");
+      fireVolumeKey("down");
+      fireVolumeKey("down");
+      await flush();
+      assert.strictEqual(Sevyn._status.volume, "38", "down steps -5 each");
+      fireVolumeKey("mute");
+      await flush();
+      assert.strictEqual(Sevyn._status.volume, "0", "mute sets 0");
+      assert.strictEqual(
+        volumeMutedFromSetting,
+        "38",
+        "mute stores the previous level",
+      );
+      fireVolumeKey("down");
+      await flush();
+      assert.strictEqual(Sevyn._status.volume, "0", "lower while muted stays muted");
+      fireVolumeKey("mute");
+      await flush();
+      assert.strictEqual(Sevyn._status.volume, "38", "unmute restores the stored level");
+      fireVolumeKey("mute");
+      await flush();
+      fireVolumeKey("up");
+      await flush();
+      assert.strictEqual(
+        Sevyn._status.volume,
+        "43",
+        "raise while muted unmutes to previous+step",
+      );
+      assert.ok(
+        Sevyn._logs.some((l) => l === "VOLUME key=up value=43"),
+        "volume key logged, logs=" + JSON.stringify(Sevyn._logs.slice(-5)),
+      );
+      assert.ok(volumeSets.length > setsBefore, "volume commits ran");
+      assert.ok(
+        Sevyn._audio.calls.includes("MIXERVOLUME 43"),
+        "hardware Master committed, calls=" +
+          JSON.stringify(Sevyn._audio.calls.slice(-5)),
+      );
     },
   );
 
