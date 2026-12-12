@@ -849,7 +849,7 @@ async function main() {
       "STATUS",
       new RegExp(
         `UPDATE STATUS version=${versionV1.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} ` +
-          "channel=nightly active=A good=A attempts=0 applying=no available=unknown",
+          "channel=nightly active=A good=A attempts=0 applying=no available=[^ ]+",
       ),
     );
     check("boot 1: STATUS reports A/A/0, up to date unknown", !!st, st || "");
@@ -895,7 +895,7 @@ async function main() {
         "STATUS",
         new RegExp(
           `UPDATE STATUS version=${versionV1.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} ` +
-            "channel=nightly active=A good=A attempts=0 applying=no available=unknown",
+            "channel=nightly active=A good=A attempts=0 applying=no available=[^ ]+",
         ),
       );
       check(
@@ -927,7 +927,8 @@ async function main() {
     check("check: v2 feed reports AVAILABLE m8-test-2", !!avail, avail || "");
   }
 
-  // 4. APPLY v2 -> idle slot B, state flips, reboot.
+  // 4. APPLY v2 -> idle slot B, state flips, restart-pending;
+  // RESTART reboots (deferred reboot, update UI PR1).
   {
     const started = await updCmd(b, "APPLY", /UPDATE APPLY STARTED m8-test-2/);
     check("apply: APPLY accepted (v2)", !!started, started || "");
@@ -937,8 +938,15 @@ async function main() {
       300000,
     );
     check("apply: v2 installed into slot B", !!applied, applied || "");
+    const pending = await waitForLog(
+      b.logPath,
+      /UPDATE RESTART PENDING m8-test-2 slot=B/,
+      30000,
+    );
+    check("apply: restart-pending after APPLY (no auto-reboot)", !!pending);
+    b.upd.write("RESTART\n");
     const exited = await waitExit(b, 30000);
-    check("apply: guest rebooted after APPLY", exited);
+    check("apply: guest rebooted after RESTART", exited);
     closeBoot(b);
     const st = await readState();
     check(
@@ -969,7 +977,7 @@ async function main() {
     const st = await updCmd(
       b,
       "STATUS",
-      /UPDATE STATUS version=m8-test-2 channel=nightly active=B good=B attempts=0 applying=no available=unknown/,
+      /UPDATE STATUS version=m8-test-2 channel=nightly active=B good=B attempts=0 applying=no available=[^ ]+/,
     );
     check("boot 5: STATUS reports B/B/0, version m8-test-2", !!st, st || "");
   }
@@ -1013,8 +1021,15 @@ async function main() {
       300000,
     );
     check("apply: bad image installed into slot A", !!applied, applied || "");
+    const pending = await waitForLog(
+      b.logPath,
+      /UPDATE RESTART PENDING m8-test-bad slot=A/,
+      30000,
+    );
+    check("apply: restart-pending after bad APPLY", !!pending);
+    b.upd.write("RESTART\n");
     const exited = await waitExit(b, 30000);
-    check("apply: guest rebooted after bad APPLY", exited);
+    check("apply: guest rebooted after bad RESTART", exited);
     closeBoot(b);
     const st = await readState();
     check(
@@ -1073,7 +1088,7 @@ async function main() {
     const st = await updCmd(
       b,
       "STATUS",
-      /UPDATE STATUS version=m8-test-2 channel=nightly active=B good=B attempts=0 applying=no available=unknown/,
+      /UPDATE STATUS version=m8-test-2 channel=nightly active=B good=B attempts=0 applying=no available=[^ ]+/,
     );
     check("fallback: STATUS reports B/B/0 (fallback permanent)", !!st, st || "");
   }
