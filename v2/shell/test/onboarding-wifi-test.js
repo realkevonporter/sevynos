@@ -238,6 +238,11 @@ function makeCtx(initial) {
     });
   };
   const tapText = (label) => click(pressableAtText(label));
+  const tapSwitch = () => {
+    const r = rects().find((o) => o.w === 51 && o.h === 31 && o.nodeId >= 0);
+    assert.ok(r, "agree switch present");
+    click(r);
+  };
   const type = (text) => {
     for (const ch of text) {
       const [code, shift] = KEY_FOR[ch];
@@ -265,6 +270,7 @@ function makeCtx(initial) {
     texts,
     rects,
     tapText,
+    tapSwitch,
     type,
     pressableAtText,
     click,
@@ -278,7 +284,7 @@ async function main() {
   {
     const c = makeCtx({});
     await c.goToWifi();
-    check("wifi: title, sub, real scan rows, skip pill, 7 dots", () => {
+    check("wifi: title, sub, real scan rows, skip pill, 8 dots", () => {
       assert.ok(c.texts().includes("Wi-Fi"), "wifi title");
       assert.ok(
         c
@@ -293,7 +299,7 @@ async function main() {
         assert.ok(c.texts().includes(ssid), "scan row " + ssid);
       }
       assert.ok(c.texts().includes("Continue without Wi-Fi"), "skip pill");
-      assert.equal(c.dots().length, 7, "7 dots with the wifi step");
+      assert.equal(c.dots().length, 8, "8 dots with the wifi step");
     });
     check("wifi: footer Continue does nothing until a network connects", () => {
       c.tapText("Continue");
@@ -312,6 +318,8 @@ async function main() {
       );
       assert.ok(c.texts().includes("✓ Connected to CoffeeShop"), "connected banner");
     });
+    c.tapText("Continue");
+    c.tapSwitch();
     c.tapText("Continue");
     check("wifi: Continue advances to passcode once connected", () => {
       assert.ok(
@@ -396,6 +404,8 @@ async function main() {
     const c = makeCtx({});
     await c.goToWifi();
     c.tapText("Continue without Wi-Fi");
+  c.tapSwitch();
+  c.tapText("Continue");
     check("wifi: skip advances to passcode without a connect call", () => {
       assert.equal(c.connectCalls.length, 0, "no connect on skip");
       assert.ok(
@@ -442,6 +452,8 @@ async function main() {
       assert.ok(c.texts().includes("Continue without Wi-Fi"), "skip still present");
     });
     c.tapText("Continue without Wi-Fi");
+  c.tapSwitch();
+  c.tapText("Continue");
     check("wifi: skip advances from Unavailable", () => {
       assert.ok(c.texts().includes("Create a passcode"), "passcode step");
     });
@@ -455,6 +467,8 @@ async function main() {
       assert.ok(c.texts().includes("✓ Connected to HomeWiFi"), "connected banner");
       assert.ok(c.texts().includes("CoffeeShop"), "list underneath for switching");
     });
+    c.tapText("Continue");
+    c.tapSwitch();
     c.tapText("Continue");
     check("wifi: Continue is enabled when already connected", () => {
       assert.ok(
@@ -497,6 +511,8 @@ async function main() {
       assert.ok(c.texts().includes("✓ Connected to HomeWiFi"), "connected banner");
     });
     c.tapText("Continue without Wi-Fi");
+  c.tapSwitch();
+  c.tapText("Continue");
     check("wifi: skip while connected advances without a connect call", () => {
       assert.equal(c.connectCalls.length, 0, "no connect on skip");
       assert.ok(

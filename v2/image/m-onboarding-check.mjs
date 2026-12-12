@@ -764,6 +764,84 @@ async function waitForSkip(b, timeoutMs = 120000) {
   }
   return null;
 }
+// --- Terms step (OB-6, TermsStep.tsx) ---
+// The terms box is a solid #111827 ScrollView (dark mode —
+// onboarding runs dark by default), found at tol 0 like the pad:
+// its opaque interior is exactly that colour, and the tinted frost
+// behind the panel never matches it exactly (the pad's #1c2333
+// precedent: 0 exact matches over the whole panel rect). The box
+// is the panel's full content width (596px) and 300px tall
+// (maxHeight), so a stray exact match elsewhere would stretch the
+// bounding box past those limits and fail the size check instead
+// of mis-aiming the switch click.
+// The agree switch sits directly below the box: the agree row has
+// marginTop 20 and the switch is 31px tall, right-aligned to the
+// box's right edge (the box spans the full content width), so the
+// switch centre is (box.x + box.w - 25, box.y + box.h + 20 + 15).
+// The footer Continue is the violet button once agreed; before
+// agreeing the only violet in the footer band is the current-step
+// dot (20x8) — a violet box 8px tall proves the gate is still
+// shut, a box 44px tall proves it opened.
+const TERMS_BOX_COLOR = [17, 24, 39];
+async function termsBox(b) {
+  const shotPath = join(OUT, `m-onboarding-shot-${b.tag}.ppm`);
+  const img = await shot(b.qmp, shotPath);
+  const box = colorBox(
+    img,
+    TERMS_BOX_COLOR[0],
+    TERMS_BOX_COLOR[1],
+    TERMS_BOX_COLOR[2],
+    0,
+    {
+      x0: 600,
+      y0: 100,
+      x1: 1320,
+      y1: 980,
+    },
+  );
+  return { img, box };
+}
+async function waitForTermsBox(b, timeoutMs = 120000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const r = await termsBox(b);
+      if (r.box) return r;
+    } catch {
+      // No readable frame yet; keep polling.
+    }
+    await sleep(1000);
+  }
+  return null;
+}
+// The violet in the footer band (the full central band, not the
+// 300..780 Hello/Ready window — the Terms panel is taller, so its
+// footer sits lower). Before agreeing: the current-step dot only
+// (20x8). After agreeing: dot + Continue button (44px tall).
+async function violetFooter(b) {
+  const shotPath = join(OUT, `m-onboarding-shot-${b.tag}.ppm`);
+  const img = await shot(b.qmp, shotPath);
+  const box = colorBox(img, VIOLET[0], VIOLET[1], VIOLET[2], 10, {
+    x0: 600,
+    y0: 100,
+    x1: 1320,
+    y1: 980,
+  });
+  return { img, box };
+}
+async function waitForVioletFooter(b, minH, timeoutMs = 120000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const r = await violetFooter(b);
+      if (r.box && r.box.h >= minH) return r;
+    } catch {
+      // No readable frame yet; keep polling.
+    }
+    await sleep(1000);
+  }
+  return null;
+}
 // The pad grid (Onboarding.tsx PAD_ROWS): 1-9 in reading order,
 // then an empty cell, 0, DEL. A cell's centre, from the pad box:
 // each button is 96px with a 12px margin inside a 120px cell, so
@@ -1159,15 +1237,102 @@ async function main() {
     );
     const passcodeWrite = await waitForExec(
       b,
-      /EXEC sevyn settings set onboardingStep passcode/,
+      /EXEC sevyn settings set onboardingStep terms/,
       60000,
       beforeSkip,
     );
-    check("boot2 wifi: skip wrote onboardingStep passcode", !!passcodeWrite);
+    check("boot2 wifi: skip wrote onboardingStep terms", !!passcodeWrite);
   } else {
-    check("boot2 wifi: skip wrote onboardingStep passcode", false, "no skip pill to tap");
+    check("boot2 wifi: skip wrote onboardingStep terms", false, "no skip pill to tap");
   }
-  // --- P6: the passcode step sits between Wi-Fi and Ready. ---
+  // --- OB-6: the Terms step sits between Hello and the pad. ---
+  // The box paints, the footer Continue is gated (dot-only violet
+  // before agreeing), the agree switch (below the box,
+  // right-aligned) writes termsAccepted 1, and Continue then
+  // opens the pad.
+  const termsShot = await waitForTermsBox(b);
+  check(
+    "boot2 terms: terms box paints after Get Started (596x300 solid #111827)",
+    !!termsShot?.box &&
+      termsShot.box.w >= 540 &&
+      termsShot.box.w <= 620 &&
+      termsShot.box.h >= 280 &&
+      termsShot.box.h <= 320,
+    termsShot?.box
+      ? `${termsShot.box.w}x${termsShot.box.h} at ${termsShot.box.x},${termsShot.box.y}`
+      : "no terms box",
+  );
+  const gatedShot = await violetFooter(b);
+  check(
+    "boot2 terms: Continue gated before agreeing (dot-only violet, 20x8)",
+    !!gatedShot?.box && gatedShot.box.w === 20 && gatedShot.box.h === 8,
+    gatedShot?.box
+      ? `${gatedShot.box.w}x${gatedShot.box.h} at ${gatedShot.box.x},${gatedShot.box.y}`
+      : "no violet box",
+  );
+  if (termsShot?.box) {
+    const beforeTerms = logLines(b.logPath).length;
+    // Switch centre: right-aligned to the box edge, one row below it.
+    await pointerClick(
+      b.qmp,
+      1920,
+      1080,
+      termsShot.box.x + termsShot.box.w - 25,
+      termsShot.box.y + termsShot.box.h + 20 + 15,
+      b.logPath,
+    );
+    const agreeWrite = await waitForExec(
+      b,
+      /EXEC sevyn settings set termsAccepted 1/,
+      60000,
+      beforeTerms,
+    );
+    check("boot2 terms: agree switch wrote termsAccepted 1", !!agreeWrite);
+    const enabledShot = await waitForVioletFooter(b, 40);
+    check(
+      "boot2 terms: Continue turns violet after agreeing (44px high)",
+      !!enabledShot?.box && enabledShot.box.h >= 40 && enabledShot.box.h <= 48,
+      enabledShot?.box
+        ? `${enabledShot.box.w}x${enabledShot.box.h} at ${enabledShot.box.x},${enabledShot.box.y}`
+        : "no violet button",
+    );
+    if (enabledShot?.box) {
+      const beforeContinue = logLines(b.logPath).length;
+      // Click the RIGHT end of the violet box: the box spans the
+      // footer's current-step dot (left) + the Continue button
+      // (right), so the centre misses the button.
+      await pointerClick(
+        b.qmp,
+        1920,
+        1080,
+        enabledShot.box.x + enabledShot.box.w - 20,
+        enabledShot.box.y + enabledShot.box.h / 2,
+        b.logPath,
+      );
+      const padWrite = await waitForExec(
+        b,
+        /EXEC sevyn settings set onboardingStep passcode/,
+        60000,
+        beforeContinue,
+      );
+      check("boot2 terms: Continue wrote onboardingStep passcode", !!padWrite);
+    } else {
+      check(
+        "boot2 terms: Continue wrote onboardingStep passcode",
+        false,
+        "no button to click",
+      );
+    }
+  } else {
+    check("boot2 terms: agree switch wrote termsAccepted 1", false, "no terms box");
+    check(
+      "boot2 terms: Continue turns violet after agreeing (44px high)",
+      false,
+      "no terms box",
+    );
+    check("boot2 terms: Continue wrote onboardingStep passcode", false, "no terms box");
+  }
+  // --- P6: the passcode step sits between Terms and Ready. ---
   // Get Started shows the pad (no violet button on this screen — the
   // pad auto-submits at six confirm digits, the lock screen's
   // auto-verify shape). Drive 123456 twice (entry + confirm) and

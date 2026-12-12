@@ -65,6 +65,7 @@ import {
   type AccessibilityState,
 } from "./OnboardingAccessibility";
 import { WifiStep } from "./OnboardingWifiStep";
+import { TermsStep } from "./TermsStep";
 
 // The LOCKED 11-step order (SPEC.md). STEPS below is the
 // implemented prefix at this head; each step PR appends its entry
@@ -93,6 +94,7 @@ export type StepId =
   | "region"
   | "accessibility"
   | "wifi"
+  | "terms"
   | "passcode"
   | "ready";
 
@@ -102,6 +104,7 @@ export const STEP_IDS: readonly StepId[] = [
   "region",
   "accessibility",
   "wifi",
+  "terms",
   "passcode",
   "ready",
 ];
@@ -135,6 +138,7 @@ export interface OnboardingState {
   /** "" = not chosen yet; "set" once the code is saved, "later"
    * on "Set up later". Never the code itself. */
   passcode: string;
+  termsAccepted: boolean;
   /** "dark" | "light", default dark. */
   appearance: string;
   /** OS accent name, default "violet". */
@@ -840,6 +844,13 @@ const STEPS: readonly StepDef[] = [
     canContinue: (s) => s.wifi !== "" && s.wifi !== "Offline",
   },
   {
+    id: "terms",
+    component: TermsStep,
+    hasContinue: true,
+    continueLabel: STRINGS.continue,
+    canContinue: (s) => s.termsAccepted,
+  },
+  {
     id: "passcode",
     component: PasscodeStep,
     hasContinue: false,
@@ -894,6 +905,7 @@ export function Onboarding(props: OnboardingProps): React.ReactElement {
       wifi: "",
       sevynId: "",
       passcode: "",
+      termsAccepted: readSetting("termsAccepted") === "1",
       appearance: mode,
       accent,
       accessibility: {

@@ -221,6 +221,11 @@ function makeCtx(initial) {
     });
   };
   const tapText = (label) => click(pressableAtText(label));
+  const tapSwitch = () => {
+    const r = rects().find((o) => o.w === 51 && o.h === 31 && o.nodeId >= 0);
+    assert.ok(r, "agree switch present");
+    click(r);
+  };
   const tapDigit = (d) => tapText(d);
   const enterCode = (code) => {
     for (const d of code) tapDigit(d);
@@ -246,6 +251,7 @@ function makeCtx(initial) {
     texts,
     rects,
     tapText,
+    tapSwitch,
     tapDigit,
     enterCode,
     padButtons,
@@ -280,10 +286,10 @@ function makeCtx(initial) {
     assert.equal(c.switches().length, 6, "six switch tracks");
     for (const sw of c.switches()) assert.equal(sw.color, SWITCH_OFF, "switch off");
   });
-  check("accessibility: footer Continue, 7 dots, current is step 4", () => {
+  check("accessibility: footer Continue, 8 dots, current is step 4", () => {
     assert.ok(c.texts().includes("Continue"), "Continue in the footer");
     assert.ok(c.texts().includes("Back"), "Back in the footer");
-    assert.equal(c.dots().length, 7, "7 dots with the new step");
+    assert.equal(c.dots().length, 8, "8 dots with the new step");
     const cur = c.dots().filter((d) => d.w === 20);
     assert.equal(cur.length, 1, "one current dot");
     assert.equal(c.dots().indexOf(cur[0]), 3, "current dot is the fourth");
@@ -349,6 +355,8 @@ function makeCtx(initial) {
   c.tapText("Sticky Keys");
   c.tapText("Continue");
   c.tapText("Continue without Wi-Fi");
+  c.tapSwitch();
+  c.tapText("Continue");
   check("continue: accessibility advances to the passcode pad", () => {
     assert.ok(
       c.settingsWrites.includes("sevyn settings set onboardingStep passcode"),
@@ -357,6 +365,7 @@ function makeCtx(initial) {
     assert.ok(c.texts().includes("Create a passcode"), "passcode title");
     assert.equal(c.padButtons().length, 11, "pad live");
   });
+  c.tapText("Back");
   c.tapText("Back");
   c.tapText("Back");
   check("back: accessibility again, toggles kept (state, not just settings)", () => {
@@ -398,6 +407,8 @@ function makeCtx(initial) {
   c.tapText("Screen Reader");
   c.tapText("Continue");
   c.tapText("Continue without Wi-Fi");
+  c.tapSwitch();
+  c.tapText("Continue");
   c.enterCode("123456");
   c.enterCode("123456");
   check("ready: no Accessibility row (SPEC.md §11 — not in the summary)", () => {
