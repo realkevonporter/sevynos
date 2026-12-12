@@ -184,7 +184,11 @@ struct value {
  * posts the tray notification once per version); `update.phase` is
  * its apply phase (idle|checking|downloading|verifying|installing|
  * esp-sync|restart-pending|failed). Both are SET by sevyn-updated
- * only. */
+ * only. `volume.osd` / `brightness.osd` are the OSD
+ * triggers (gap unit 30): the shell SETs "<pct>:<nonce>" on a
+ * hardware-key step (never on a Control Center drag — the slider
+ * already shows the value) and the overlay renders the pill. The
+ * nonce makes a repeat step to the same value a fresh broadcast. */
 static struct value values[] = {
     { "battery", "unknown" },
     { "wifi", "unknown" },
@@ -211,6 +215,8 @@ static struct value values[] = {
     { "music.miniplayer", "closed" },
     { "update.available", "" },
     { "update.phase", "idle" },
+    { "volume.osd", "" },
+    { "brightness.osd", "" },
 };
 #define NVALUES (sizeof(values) / sizeof(values[0]))
 

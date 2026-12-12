@@ -816,6 +816,11 @@ export function Shell(): React.ReactElement {
       }
       volumeKeyRef.current = { value: next, mutedFrom, at: Date.now() };
       commitSystemVolume(next, "volume-key");
+      // OSD (gap unit 30): hardware-key steps show the pill; a
+      // Control Center drag does not (the slider already shows
+      // the value). "<pct>:<nonce>" so a repeat step to the same
+      // value still broadcasts and resets the hide timer.
+      Sevyn.setStatus("volume.osd", next + ":" + Date.now());
       Sevyn.log("VOLUME key=" + key + " value=" + next);
     });
     if (menuBarState.current !== "ok") {

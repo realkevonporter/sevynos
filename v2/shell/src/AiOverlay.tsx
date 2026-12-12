@@ -41,6 +41,7 @@ import {
 } from "../../rn/renderer/sevyn-renderer";
 import { NotificationBanner } from "./NotificationBanner";
 import { NotificationCenter } from "./NotificationCenter";
+import { Osd, type OsdKind } from "./Osd";
 import {
   NOTIFICATION_KEYS,
   SYSTEM_NOTIFICATION_APP_ID,
@@ -83,6 +84,8 @@ interface AiOverlayStatusSnapshot {
   "calls.activeCall"?: string;
   "update.available"?: string;
   "update.phase"?: string;
+  "volume.osd"?: string;
+  "brightness.osd"?: string;
 }
 
 interface CommsEvent {
@@ -148,6 +151,33 @@ export function AiOverlay(): React.ReactElement | null {
   const lastUpdateRef = React.useRef<string>("");
   const lastUpdatePhaseRef = React.useRef<string>("");
   const bannerRemainingRef = React.useRef(BANNER_DISMISS_MS);
+  // OSD (gap unit 30): the shell SETs volume.osd / brightness.osd
+  // ("<pct>:<nonce>") on hardware-key steps. The prev refs start
+  // at the mount snapshot so an overlay restart never replays a
+  // stale pill; a changed value shows the pill and (re)arms the
+  // 1.5 s hide timer, so key repeat keeps it up.
+  const [osd, setOsd] = React.useState<{ kind: OsdKind; value: number } | null>(null);
+  const osdTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  const prevVolumeOsdRef = React.useRef(status["volume.osd"] ?? "");
+  const prevBrightnessOsdRef = React.useRef(status["brightness.osd"] ?? "");
+  React.useEffect(() => {
+    const show = (kind: OsdKind, raw: string): void => {
+      const value = parseInt(raw.split(":")[0], 10);
+      if (!Number.isFinite(value)) return;
+      setOsd({ kind, value: Math.max(0, Math.min(100, value)) });
+      if (osdTimerRef.current) clearTimeout(osdTimerRef.current);
+      osdTimerRef.current = setTimeout(() => setOsd(null), 1500);
+    };
+    const vol = status["volume.osd"] ?? "";
+    const bright = status["brightness.osd"] ?? "";
+    if (vol !== prevVolumeOsdRef.current) {
+      prevVolumeOsdRef.current = vol;
+      if (vol) show("volume", vol);
+    } else if (bright !== prevBrightnessOsdRef.current) {
+      prevBrightnessOsdRef.current = bright;
+      if (bright) show("brightness", bright);
+    }
+  }, [status]);
 
   // --- publish helpers (stable: refs + setStatus only) -----------------
   const publishCounts = (file: NotificationFile): void => {
@@ -543,7 +573,7 @@ export function AiOverlay(): React.ReactElement | null {
   // is idempotent (a no-op when the flag is already right), so
   // re-renders are harmless. Visible while the sidebar, a banner, or
   // the Center is showing.
-  const visible = sidebarOpen || banner !== null || centerOpen;
+  const visible = sidebarOpen || banner !== null || centerOpen || osd !== null;
   Sevyn.setOverlayVisible(visible);
 
   if (!visible) return null;
@@ -583,6 +613,7 @@ export function AiOverlay(): React.ReactElement | null {
           onClose={closeCenter}
         />
       ) : null}
+      {osd ? <Osd kind={osd.kind} value={osd.value} mode={mode} accent={accent} /> : null}
       {sidebarOpen ? (
         <AiSidebar
           mode={mode}
