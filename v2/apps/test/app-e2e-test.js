@@ -4863,7 +4863,7 @@ function tapViewerText(label, fontSize) {
   });
 }
 
-check("photos: library groups by day, PNG paints, JPG is an honest tile", () => {
+check("photos: library groups by day, PNG and JPG paint as images", () => {
   loadPhotosAs(photosHandler());
   const texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
   assert.ok(texts.includes("December 7, 2026"), "Dec 7 group shown");
@@ -4875,14 +4875,20 @@ check("photos: library groups by day, PNG paints, JPG is an honest tile", () => 
   assert.ok(texts.includes("Albums"), "Albums segment shown");
   assert.ok(texts.includes("Memories"), "Memories segment shown");
   assert.ok(texts.includes("6 photos"), "status bar counts the library");
-  // The PNG is a real image op; the JPG has no decoder yet, so it
-  // renders its honest type tile instead of a fake thumbnail.
+  // PNG and JPG are both real image ops: the shared image-decode.h
+  // decodes PNG + JPEG (B1d #392; Media M1 #458 widened Photos'
+  // isDecodableName to jpg/jpeg), so neither falls back to the
+  // honest type tile (that is GIF-only until M3).
   const present = Sevyn._presents[Sevyn._presents.length - 1];
   const png = present.ops.find(
     (o) => o.type === "image" && o.asset === "/data/photos/IMG_20261207_b.png",
   );
   assert.ok(png, "PNG tile is a real image op");
-  assert.ok(texts.includes("JPG"), "JPG tile says JPG");
+  const jpg = present.ops.find(
+    (o) => o.type === "image" && o.asset === "/data/photos/IMG_20261207_a.jpg",
+  );
+  assert.ok(jpg, "JPG tile is a real image op");
+  assert.ok(!texts.includes("JPG"), "JPG tile is not a type tile");
 });
 
 check("photos: empty library shows the honest empty state", () => {
