@@ -258,7 +258,7 @@ def main():
           "-lcrypto"],
          "daemon"),
         (["gcc", "-O2", "-Wall", "-Wextra", "-o", str(cli_bin),
-          str(HERE / "sevyn.c"), "-lssl", "-lcrypto"], "cli"),
+          str(HERE / "sevyn.c"), "-lssl", "-lcrypto", "-lz"], "cli"),
         (["gcc", "-O2", "-Wall", "-Wextra", "-I", str(HERE), "-o",
           str(canon_bin), str(canon_main), str(HERE / "canonical.c"),
           str(LOADER / "json.c")], "canonical test main"),

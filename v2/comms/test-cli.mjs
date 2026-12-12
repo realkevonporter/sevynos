@@ -105,6 +105,7 @@ async function main() {
         join(ROOT, "update", "sevyn.c"),
         "-lssl",
         "-lcrypto",
+        "-lz",
       ],
       (err, _out, stderr) => (err ? reject(new Error(stderr || String(err))) : resolve()),
     );

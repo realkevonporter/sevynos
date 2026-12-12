@@ -86,6 +86,10 @@ jobs:
         run: node v2/cast/test-cast.mjs
       - name: Run full-build cast tests (mock HomePod / RAOP / PTP)
         run: node v2/cast/test-cast-full.mjs
+      - name: Install sevyn CLI build dependencies
+        run: >-
+          sudo apt-get update && sudo apt-get install --yes
+          gcc libssl-dev zlib1g-dev
       - name: Compile sevyn CLI (cast subcommand)
         run: >-
           gcc -fsyntax-only -Wall -Wextra v2/update/sevyn.c
@@ -675,7 +679,7 @@ jobs:
       - name: Install build dependencies
         run: >-
           sudo apt-get update && sudo apt-get install --yes
-          gcc g++ libssl-dev
+          gcc g++ libssl-dev zlib1g-dev
       - name: Compile + run the bridge/control test (fake compositor)
         run: >-
           g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host
@@ -709,7 +713,7 @@ jobs:
       - name: Install build dependencies
         run: >-
           sudo apt-get update && sudo apt-get install --yes
-          gcc libssl-dev
+          gcc libssl-dev zlib1g-dev
       - name: Run the CLI lock tests (temp record + fake client)
         run: python3 v2/update/test-lock.py
       - uses: actions/setup-node@v5
@@ -758,7 +762,7 @@ jobs:
       - name: Install build dependencies
         run: >-
           sudo apt-get update && sudo apt-get install --yes
-          gcc libssl-dev openssl
+          gcc libssl-dev openssl zlib1g-dev
       - name: Run the CLI Sevyn ID tests (temp records + mock IdP)
         run: python3 v2/update/test-sevynid.py
 
@@ -780,7 +784,7 @@ jobs:
       - name: Install build dependencies
         run: >-
           sudo apt-get update && sudo apt-get install --yes
-          gcc libssl-dev openssl
+          gcc libssl-dev openssl zlib1g-dev
       - name: Install the shell dependencies (esbuild)
         run: cd v2/shell && npm ci --no-audit --no-fund
       - name: Run the Sevyn ID flow tests (mock IdP)

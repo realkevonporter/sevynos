@@ -248,7 +248,7 @@ gcc -O2 -Wall -Wextra -o "$BUILD_TMP/sevyn-updated" \
 # + libcrypto.so.3 are already staged (muse-ai's closure), so no
 # new runtime dep.
 gcc -O2 -Wall -Wextra -o "$BUILD_TMP/sevyn" \
-  "$ROOT/update/sevyn.c" -lssl -lcrypto
+  "$ROOT/update/sevyn.c" -lssl -lcrypto -lz
 
 # Update trust anchor (see the header): committed release anchor, or a
 # fresh per-image test keypair.

@@ -30,6 +30,9 @@
  *   sevyn files trash-empty     permanently delete every Trash item
  *   sevyn files volumes         list mounted volumes (/proc/mounts + statvfs)
  *   sevyn files eject <mount>   unmount a removable volume
+ *   sevyn files extract <archive> [dest-dir]
+ *                               extract a zip/tar/tar.gz archive into
+ *                               a new folder named after it (gap 41)
  *   sevyn files clipboard [set <cut|copy> <path> <name> <file|directory>|clear]
  *                               the File Explorer clipboard, kept in
  *                               /data/.files-clipboard.json so it
@@ -143,7 +146,8 @@
  * globbing anywhere in this CLI — the exec bridge splits on
  * whitespace and the CLI takes argv as-is.
  *
- * Build: gcc, libc + libcrypto + libssl (OpenSSL EVP for the relay
+ * Build: gcc, libc + libcrypto + libssl + libz (zlib inflate for
+ * `files extract`; OpenSSL EVP for the relay
  * agent's Ed25519 keypair, OpenSSL TLS for net fetch/download —
  * the daemon links it too, for feed verification).
  */
@@ -166,6 +170,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
@@ -177,6 +182,7 @@
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
+#include <zlib.h>
 
 #define DEFAULT_SOCK "/run/sevyn-update.sock"
 #define SHELL_BIN "/usr/local/bin/sevyn-rn-host"
@@ -286,6 +292,9 @@ static void print_usage(FILE *f)
             "                              (never / or /data)\n"
             "  sevyn files volumes           list mounted volumes\n"
             "  sevyn files eject <mount>     unmount a removable volume\n"
+            "  sevyn files extract <archive> [dest-dir]\n"
+            "                              extract a zip/tar/tar.gz into a\n"
+            "                              new folder named after it\n"
             "  sevyn files clipboard         show the cut/copy clipboard\n"
             "  sevyn files clipboard set <cut|copy> <path> <name>\n"
             "      <file|directory>        set the clipboard\n"
@@ -1961,6 +1970,910 @@ static int cmd_files_clipboard_clear(void)
     return 0;
 }
 
+/* ------------------------------------------------------------------ */
+/* files extract — gap unit 41. Archive extraction (.zip, .tar,       */
+/* .tar.gz/.tgz) implemented natively over zlib inflate — never a     */
+/* shell-out to busybox tar/unzip, so traversal safety is ours:       */
+/* every entry name is validated (no absolute paths, no "..", no      */
+/* backslashes) before anything is written under a freshly created    */
+/* destination folder, files open O_CREAT|O_EXCL|O_NOFOLLOW, link     */
+/* entries refuse the whole archive, and total size / entry count     */
+/* are capped against zip bombs. On any failure the destination       */
+/* folder we created is removed — no half-extracted litter.           */
+/* ------------------------------------------------------------------ */
+
+#define EXTRACT_MAX_TOTAL_BYTES (4ULL << 30)
+#define EXTRACT_MAX_ENTRIES 100000L
+
+struct extract_ctx {
+    char dest[4096];
+    unsigned long long total_bytes;
+    long entries;
+};
+
+static unsigned rd16le(const unsigned char *p)
+{
+    return (unsigned)p[0] | ((unsigned)p[1] << 8);
+}
+
+static unsigned long rd32le(const unsigned char *p)
+{
+    return (unsigned long)p[0] | ((unsigned long)p[1] << 8) |
+           ((unsigned long)p[2] << 16) | ((unsigned long)p[3] << 24);
+}
+
+/* Validate one archive entry name and normalize it to a relative
+ * path under the destination. Returns a malloc'd normalized path,
+ * "" for a name that denotes the destination itself ("." / "./"),
+ * or NULL when the name is unsafe: absolute, any ".." component, a
+ * backslash (Windows traversal), or empty. "." and empty components
+ * are dropped (GNU tar writes "./file"). */
+static char *extract_normalize_name(const char *name)
+{
+    if (!name || name[0] == '\0' || name[0] == '/')
+        return NULL;
+    if (strchr(name, '\\') != NULL)
+        return NULL;
+    char *out = malloc(strlen(name) + 1);
+    if (!out)
+        return NULL;
+    size_t out_len = 0;
+    const char *p = name;
+    while (*p) {
+        const char *slash = strchr(p, '/');
+        size_t comp_len = slash ? (size_t)(slash - p) : strlen(p);
+        if (comp_len == 2 && p[0] == '.' && p[1] == '.') {
+            free(out);
+            return NULL;
+        }
+        if (comp_len > 0 && !(comp_len == 1 && p[0] == '.')) {
+            if (out_len > 0)
+                out[out_len++] = '/';
+            memcpy(out + out_len, p, comp_len);
+            out_len += comp_len;
+        }
+        if (!slash)
+            break;
+        p = slash + 1;
+    }
+    out[out_len] = '\0';
+    return out;
+}
+
+/* Join dest + normalized relative path; -1 when it would not fit. */
+static int extract_join(const struct extract_ctx *ctx, const char *rel,
+                        char *out, size_t out_size)
+{
+    int n = snprintf(out, out_size, "%s/%s", ctx->dest, rel);
+    return (n < 0 || (size_t)n >= out_size) ? -1 : 0;
+}
+
+/* mkdir every parent component of dest/rel (rel itself excluded when
+ * include_self is 0). Existing components must be real directories —
+ * never a symlink — so extraction cannot be redirected out of dest. */
+static int extract_make_dirs(struct extract_ctx *ctx, const char *rel,
+                             int include_self)
+{
+    char path[4096];
+    if (extract_join(ctx, rel, path, sizeof(path)) != 0)
+        return -1;
+    size_t dest_len = strlen(ctx->dest);
+    for (char *p = path + dest_len + 1;; p++) {
+        if (*p == '/' || *p == '\0') {
+            int last = (*p == '\0');
+            if (last && !include_self)
+                break;
+            *p = '\0';
+            if (mkdir(path, 0755) != 0) {
+                if (errno != EEXIST)
+                    return -1;
+                struct stat st;
+                if (lstat(path, &st) != 0 || !S_ISDIR(st.st_mode))
+                    return -1;
+            }
+            if (last)
+                break;
+            *p = '/';
+        }
+    }
+    return 0;
+}
+
+static int extract_write_all(struct extract_ctx *ctx, int fd,
+                             const unsigned char *buf, size_t len)
+{
+    ctx->total_bytes += len;
+    if (ctx->total_bytes > EXTRACT_MAX_TOTAL_BYTES) {
+        fprintf(stderr, "error: archive extracts to more than %llu bytes; "
+                        "refusing\n",
+                EXTRACT_MAX_TOTAL_BYTES);
+        return -1;
+    }
+    while (len > 0) {
+        ssize_t w = write(fd, buf, len);
+        if (w < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        buf += (size_t)w;
+        len -= (size_t)w;
+    }
+    return 0;
+}
+
+/* Open dest/rel for a new regular file: parents created, O_EXCL so
+ * an existing file (or a duplicate entry) is never overwritten,
+ * O_NOFOLLOW so a planted symlink is never followed. */
+static int extract_open_file(struct extract_ctx *ctx, const char *rel,
+                             mode_t mode)
+{
+    if (extract_make_dirs(ctx, rel, 0) != 0)
+        return -1;
+    char path[4096];
+    if (extract_join(ctx, rel, path, sizeof(path)) != 0)
+        return -1;
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd < 0)
+        return -1;
+    if (fchmod(fd, mode) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static int extract_count_entry(struct extract_ctx *ctx)
+{
+    ctx->entries++;
+    if (ctx->entries > EXTRACT_MAX_ENTRIES) {
+        fprintf(stderr, "error: archive has more than %ld entries; "
+                        "refusing\n",
+                EXTRACT_MAX_ENTRIES);
+        return -1;
+    }
+    return 0;
+}
+
+/* ---------------- ZIP ---------------- */
+
+struct zip_entry {
+    char *name; /* normalized */
+    int is_dir;
+    unsigned method;
+    unsigned long crc;
+    unsigned long comp_size;
+    unsigned long size;
+    unsigned long local_offset;
+    mode_t mode;
+};
+
+/* Inflate (raw deflate, method 8) or copy (stored, method 0) one
+ * zip entry's compressed region into fd, verifying size + CRC32. */
+static int zip_extract_entry_data(struct extract_ctx *ctx, FILE *f,
+                                  const struct zip_entry *e, int fd)
+{
+    unsigned char in[16384], out[16384];
+    unsigned long remaining = e->comp_size;
+    unsigned long produced = 0;
+    uLong crc = crc32(0L, Z_NULL, 0);
+    z_stream zs;
+    memset(&zs, 0, sizeof(zs));
+    int inflating = (e->method == 8);
+    if (inflating && inflateInit2(&zs, -15) != Z_OK)
+        return -1;
+    int rc = -1;
+    while (remaining > 0) {
+        size_t want = remaining > sizeof(in) ? sizeof(in) : (size_t)remaining;
+        size_t got = fread(in, 1, want, f);
+        if (got == 0)
+            goto done;
+        remaining -= (unsigned long)got;
+        if (!inflating) {
+            crc = crc32(crc, in, (uInt)got);
+            produced += (unsigned long)got;
+            if (produced > e->size ||
+                extract_write_all(ctx, fd, in, got) != 0)
+                goto done;
+            continue;
+        }
+        zs.next_in = in;
+        zs.avail_in = (uInt)got;
+        while (zs.avail_in > 0) {
+            zs.next_out = out;
+            zs.avail_out = sizeof(out);
+            int zr = inflate(&zs, Z_NO_FLUSH);
+            size_t have = sizeof(out) - zs.avail_out;
+            if (have > 0) {
+                crc = crc32(crc, out, (uInt)have);
+                produced += (unsigned long)have;
+                if (produced > e->size ||
+                    extract_write_all(ctx, fd, out, have) != 0)
+                    goto done;
+            }
+            if (zr == Z_STREAM_END)
+                goto stream_done;
+            if (zr != Z_OK)
+                goto done;
+            if (have == 0 && zs.avail_in > 0)
+                goto done; /* no progress: corrupt stream */
+        }
+    }
+stream_done:
+    if (inflating) {
+        /* Drain any output the final input chunk still holds. */
+        for (;;) {
+            zs.next_out = out;
+            zs.avail_out = sizeof(out);
+            zs.avail_in = 0;
+            int zr = inflate(&zs, Z_NO_FLUSH);
+            size_t have = sizeof(out) - zs.avail_out;
+            if (have > 0) {
+                crc = crc32(crc, out, (uInt)have);
+                produced += (unsigned long)have;
+                if (produced > e->size ||
+                    extract_write_all(ctx, fd, out, have) != 0)
+                    goto done;
+            }
+            if (zr == Z_STREAM_END)
+                break;
+            if (zr != Z_OK || have == 0)
+                break;
+        }
+    }
+    if (produced != e->size) {
+        fprintf(stderr, "error: %s: extracted %lu of %lu bytes\n", e->name,
+                produced, e->size);
+        goto done;
+    }
+    if (crc != (uLong)e->crc) {
+        fprintf(stderr, "error: %s: CRC32 mismatch (corrupt archive)\n",
+                e->name);
+        goto done;
+    }
+    rc = 0;
+done:
+    if (inflating)
+        inflateEnd(&zs);
+    return rc;
+}
+
+static int extract_zip(struct extract_ctx *ctx, FILE *f, long file_size)
+{
+    /* Locate the End Of Central Directory record: scan the tail
+     * backwards for its signature with a matching comment length. */
+    long tail_len = file_size < 65557L ? file_size : 65557L;
+    unsigned char *tail = malloc((size_t)tail_len);
+    if (!tail)
+        return -1;
+    if (fseek(f, file_size - tail_len, SEEK_SET) != 0 ||
+        fread(tail, 1, (size_t)tail_len, f) != (size_t)tail_len) {
+        free(tail);
+        fprintf(stderr, "error: cannot read archive\n");
+        return -1;
+    }
+    long eocd = -1;
+    for (long i = tail_len - 22; i >= 0; i--) {
+        if (rd32le(tail + i) == 0x06054b50UL &&
+            i + 22 + (long)rd16le(tail + i + 20) == tail_len) {
+            eocd = i;
+            break;
+        }
+    }
+    if (eocd < 0) {
+        free(tail);
+        fprintf(stderr, "error: not a zip archive (no end-of-directory)\n");
+        return -1;
+    }
+    unsigned disk = rd16le(tail + eocd + 4);
+    unsigned cd_disk = rd16le(tail + eocd + 6);
+    unsigned entries_disk = rd16le(tail + eocd + 8);
+    unsigned entries_total = rd16le(tail + eocd + 10);
+    unsigned long cd_size = rd32le(tail + eocd + 12);
+    unsigned long cd_offset = rd32le(tail + eocd + 16);
+    free(tail);
+    if (entries_total == 0xFFFF || cd_size == 0xFFFFFFFFUL ||
+        cd_offset == 0xFFFFFFFFUL) {
+        fprintf(stderr, "error: zip64 archives are not supported\n");
+        return -1;
+    }
+    if (disk != 0 || cd_disk != 0 || entries_disk != entries_total) {
+        fprintf(stderr, "error: multi-disk zip archives are not supported\n");
+        return -1;
+    }
+    if ((long)entries_total > EXTRACT_MAX_ENTRIES) {
+        fprintf(stderr, "error: archive has more than %ld entries; "
+                        "refusing\n",
+                EXTRACT_MAX_ENTRIES);
+        return -1;
+    }
+    if (cd_offset > (unsigned long)file_size ||
+        cd_size > (unsigned long)file_size - cd_offset) {
+        fprintf(stderr, "error: corrupt zip central directory\n");
+        return -1;
+    }
+
+    /* Parse + validate the whole central directory before writing
+     * anything, so a hostile entry refuses the archive up front. */
+    struct zip_entry *entries = calloc(entries_total ? entries_total : 1,
+                                       sizeof(*entries));
+    if (!entries)
+        return -1;
+    int rc = -1;
+    unsigned long long declared_total = 0;
+    if (fseek(f, (long)cd_offset, SEEK_SET) != 0)
+        goto done;
+    for (unsigned i = 0; i < entries_total; i++) {
+        unsigned char hdr[46];
+        if (fread(hdr, 1, sizeof(hdr), f) != sizeof(hdr) ||
+            rd32le(hdr) != 0x02014b50UL) {
+            fprintf(stderr, "error: corrupt zip central directory\n");
+            goto done;
+        }
+        unsigned flags = rd16le(hdr + 8);
+        unsigned method = rd16le(hdr + 10);
+        unsigned name_len = rd16le(hdr + 28);
+        unsigned extra_len = rd16le(hdr + 30);
+        unsigned comment_len = rd16le(hdr + 32);
+        unsigned disk_start = rd16le(hdr + 34);
+        unsigned long ext_attr = rd32le(hdr + 38);
+        struct zip_entry *e = &entries[i];
+        e->method = method;
+        e->crc = rd32le(hdr + 16);
+        e->comp_size = rd32le(hdr + 20);
+        e->size = rd32le(hdr + 24);
+        e->local_offset = rd32le(hdr + 42);
+        char *raw = malloc(name_len + 1);
+        if (!raw)
+            goto done;
+        if (fread(raw, 1, name_len, f) != name_len) {
+            free(raw);
+            fprintf(stderr, "error: corrupt zip central directory\n");
+            goto done;
+        }
+        raw[name_len] = '\0';
+        if (fseek(f, (long)(extra_len + comment_len), SEEK_CUR) != 0) {
+            free(raw);
+            fprintf(stderr, "error: corrupt zip central directory\n");
+            goto done;
+        }
+        e->is_dir = name_len > 0 && raw[name_len - 1] == '/';
+        e->name = extract_normalize_name(raw);
+        if (!e->name) {
+            fprintf(stderr, "error: refusing unsafe path in archive: %s\n",
+                    raw);
+            free(raw);
+            goto done;
+        }
+        free(raw);
+        if (flags & 0x1) {
+            fprintf(stderr, "error: %s: encrypted zip entries are not "
+                            "supported\n",
+                    e->name);
+            goto done;
+        }
+        if (method != 0 && method != 8) {
+            fprintf(stderr, "error: %s: unsupported zip compression "
+                            "method %u\n",
+                    e->name, method);
+            goto done;
+        }
+        if (e->comp_size == 0xFFFFFFFFUL || e->size == 0xFFFFFFFFUL ||
+            e->local_offset == 0xFFFFFFFFUL) {
+            fprintf(stderr, "error: zip64 archives are not supported\n");
+            goto done;
+        }
+        if (disk_start != 0) {
+            fprintf(stderr, "error: multi-disk zip archives are not "
+                            "supported\n");
+            goto done;
+        }
+        /* Unix mode lives in the high half of the external attrs
+         * when the creator was Unix; 0 means "no mode recorded". */
+        mode_t unix_mode = (mode_t)(ext_attr >> 16);
+        if ((unix_mode & S_IFMT) != 0 && !S_ISREG(unix_mode) &&
+            !S_ISDIR(unix_mode)) {
+            fprintf(stderr, "error: refusing link/device entry in "
+                            "archive: %s\n",
+                    e->name);
+            goto done;
+        }
+        e->mode = 0644 | (unix_mode & 0111);
+        declared_total += e->size;
+        if (declared_total > EXTRACT_MAX_TOTAL_BYTES) {
+            fprintf(stderr, "error: archive extracts to more than %llu "
+                            "bytes; refusing\n",
+                    EXTRACT_MAX_TOTAL_BYTES);
+            goto done;
+        }
+    }
+
+    for (unsigned i = 0; i < entries_total; i++) {
+        struct zip_entry *e = &entries[i];
+        if (e->name[0] == '\0')
+            continue; /* "./" — the destination itself */
+        if (extract_count_entry(ctx) != 0)
+            goto done;
+        if (e->is_dir) {
+            if (extract_make_dirs(ctx, e->name, 1) != 0) {
+                fprintf(stderr, "error: cannot create folder %s: %s\n",
+                        e->name, strerror(errno));
+                goto done;
+            }
+            continue;
+        }
+        unsigned char lhdr[30];
+        if (fseek(f, (long)e->local_offset, SEEK_SET) != 0 ||
+            fread(lhdr, 1, sizeof(lhdr), f) != sizeof(lhdr) ||
+            rd32le(lhdr) != 0x04034b50UL) {
+            fprintf(stderr, "error: %s: corrupt local file header\n",
+                    e->name);
+            goto done;
+        }
+        long data_at = (long)e->local_offset + 30 +
+                       (long)rd16le(lhdr + 26) + (long)rd16le(lhdr + 28);
+        if (data_at < 0 || data_at > file_size ||
+            e->comp_size > (unsigned long)(file_size - data_at) ||
+            fseek(f, data_at, SEEK_SET) != 0) {
+            fprintf(stderr, "error: %s: entry data out of bounds\n",
+                    e->name);
+            goto done;
+        }
+        int fd = extract_open_file(ctx, e->name, e->mode);
+        if (fd < 0) {
+            fprintf(stderr, "error: cannot create %s: %s\n", e->name,
+                    strerror(errno));
+            goto done;
+        }
+        int erc = zip_extract_entry_data(ctx, f, e, fd);
+        if (close(fd) != 0 && erc == 0)
+            erc = -1;
+        if (erc != 0) {
+            fprintf(stderr, "error: failed to extract %s\n", e->name);
+            goto done;
+        }
+    }
+    rc = 0;
+done:
+    for (unsigned i = 0; i < entries_total; i++)
+        free(entries[i].name);
+    free(entries);
+    return rc;
+}
+
+/* ---------------- TAR (plain or gzip) ---------------- */
+
+struct tar_src {
+    FILE *f;
+    int gz;
+    int stream_end;
+    z_stream zs;
+    unsigned char in[16384];
+};
+
+/* Read exactly len bytes unless EOF/stream-end comes first; returns
+ * the byte count read (short only at the end). */
+static size_t tar_read(struct tar_src *src, unsigned char *buf, size_t len)
+{
+    if (!src->gz) {
+        size_t got = 0;
+        while (got < len) {
+            size_t n = fread(buf + got, 1, len - got, src->f);
+            if (n == 0)
+                break;
+            got += n;
+        }
+        return got;
+    }
+    size_t got = 0;
+    while (got < len && !src->stream_end) {
+        if (src->zs.avail_in == 0) {
+            size_t n = fread(src->in, 1, sizeof(src->in), src->f);
+            if (n == 0) {
+                src->stream_end = 1;
+                break;
+            }
+            src->zs.next_in = src->in;
+            src->zs.avail_in = (uInt)n;
+        }
+        src->zs.next_out = buf + got;
+        src->zs.avail_out = (uInt)(len - got);
+        int zr = inflate(&src->zs, Z_NO_FLUSH);
+        got += (len - got) - src->zs.avail_out;
+        if (zr == Z_STREAM_END)
+            src->stream_end = 1;
+        else if (zr != Z_OK)
+            src->stream_end = 1; /* corrupt: short read, caller errors */
+    }
+    return got;
+}
+
+static int tar_skip(struct tar_src *src, unsigned long long len)
+{
+    unsigned char buf[16384];
+    while (len > 0) {
+        size_t want = len > sizeof(buf) ? sizeof(buf) : (size_t)len;
+        if (tar_read(src, buf, want) != want)
+            return -1;
+        len -= want;
+    }
+    return 0;
+}
+
+/* Octal field, or GNU base-256 when the high bit is set. */
+static unsigned long long tar_number(const unsigned char *p, size_t len)
+{
+    if (len > 0 && (p[0] & 0x80)) {
+        unsigned long long v = p[0] & 0x7F;
+        for (size_t i = 1; i < len; i++)
+            v = (v << 8) | p[i];
+        return v;
+    }
+    unsigned long long v = 0;
+    size_t i = 0;
+    while (i < len && (p[i] == ' ' || p[i] == '\0'))
+        i++;
+    while (i < len && p[i] >= '0' && p[i] <= '7') {
+        v = v * 8 + (unsigned long long)(p[i] - '0');
+        i++;
+    }
+    return v;
+}
+
+static int tar_header_checksum_ok(const unsigned char hdr[512])
+{
+    unsigned long stored = (unsigned long)tar_number(hdr + 148, 8);
+    unsigned long sum = 0;
+    long signed_sum = 0;
+    for (int i = 0; i < 512; i++) {
+        unsigned char c = (i >= 148 && i < 156) ? ' ' : hdr[i];
+        sum += c;
+        signed_sum += (signed char)c;
+    }
+    return stored == sum || (long)stored == signed_sum;
+}
+
+/* Parse pax extended-header records for path= / size= overrides. */
+static void tar_parse_pax(char *data, size_t len, char **path_out,
+                          unsigned long long *size_out, int *have_size)
+{
+    size_t pos = 0;
+    while (pos < len) {
+        char *sp = memchr(data + pos, ' ', len - pos);
+        if (!sp)
+            return;
+        long rec_len = strtol(data + pos, NULL, 10);
+        if (rec_len <= 0 || pos + (size_t)rec_len > len)
+            return;
+        char *rec = sp + 1;
+        size_t rec_text_len = (size_t)rec_len - (size_t)(rec - (data + pos));
+        if (rec_text_len > 0 && rec[rec_text_len - 1] == '\n')
+            rec_text_len--;
+        if (rec_text_len > 5 && memcmp(rec, "path=", 5) == 0) {
+            free(*path_out);
+            *path_out = strndup(rec + 5, rec_text_len - 5);
+        } else if (rec_text_len > 5 && memcmp(rec, "size=", 5) == 0) {
+            char tmp[32];
+            size_t n = rec_text_len - 5 < sizeof(tmp) - 1
+                           ? rec_text_len - 5
+                           : sizeof(tmp) - 1;
+            memcpy(tmp, rec + 5, n);
+            tmp[n] = '\0';
+            *size_out = strtoull(tmp, NULL, 10);
+            *have_size = 1;
+        }
+        pos += (size_t)rec_len;
+    }
+}
+
+static int extract_tar(struct extract_ctx *ctx, FILE *f, int gz)
+{
+    struct tar_src src;
+    memset(&src, 0, sizeof(src));
+    src.f = f;
+    src.gz = gz;
+    if (gz && inflateInit2(&src.zs, 15 + 16) != Z_OK)
+        return -1;
+    int rc = -1;
+    char *pending_name = NULL; /* GNU longname / pax path for next entry */
+    unsigned long long pending_size = 0;
+    int have_pending_size = 0;
+    for (;;) {
+        unsigned char hdr[512];
+        size_t got = tar_read(&src, hdr, sizeof(hdr));
+        if (got == 0) {
+            rc = 0; /* clean EOF (some tars omit the zero blocks) */
+            break;
+        }
+        if (got != sizeof(hdr)) {
+            fprintf(stderr, "error: truncated tar archive\n");
+            break;
+        }
+        int all_zero = 1;
+        for (int i = 0; i < 512; i++) {
+            if (hdr[i] != 0) {
+                all_zero = 0;
+                break;
+            }
+        }
+        if (all_zero) {
+            rc = 0;
+            break;
+        }
+        if (!tar_header_checksum_ok(hdr)) {
+            fprintf(stderr, "error: corrupt tar header (bad checksum)\n");
+            break;
+        }
+        char type = (char)hdr[156];
+        unsigned long long size = tar_number(hdr + 124, 12);
+        unsigned long long padded = (size + 511) & ~511ULL;
+        mode_t mode = (mode_t)tar_number(hdr + 100, 8);
+
+        if (type == 'L' || type == 'x' || type == 'g') {
+            if (size > 1024 * 1024) {
+                fprintf(stderr, "error: tar metadata entry too large\n");
+                break;
+            }
+            char *data = malloc((size_t)size + 1);
+            if (!data)
+                break;
+            if (tar_read(&src, (unsigned char *)data, (size_t)size) !=
+                    (size_t)size ||
+                tar_skip(&src, padded - size) != 0) {
+                free(data);
+                fprintf(stderr, "error: truncated tar archive\n");
+                break;
+            }
+            data[size] = '\0';
+            if (type == 'L') {
+                free(pending_name);
+                pending_name = data;
+            } else if (type == 'x') {
+                tar_parse_pax(data, (size_t)size, &pending_name,
+                              &pending_size, &have_pending_size);
+                free(data);
+            } else {
+                free(data); /* global pax header: nothing we apply */
+            }
+            continue;
+        }
+        if (type == '1' || type == '2' || type == 'K') {
+            fprintf(stderr, "error: refusing link entry in archive\n");
+            break;
+        }
+        if (type != '0' && type != '\0' && type != '5' && type != '7') {
+            fprintf(stderr, "error: refusing unsupported tar entry type "
+                            "'%c'\n",
+                    type ? type : '?');
+            break;
+        }
+        if (have_pending_size) {
+            size = pending_size;
+            padded = (size + 511) & ~511ULL;
+            have_pending_size = 0;
+        }
+        char raw_name[4096];
+        if (pending_name) {
+            snprintf(raw_name, sizeof(raw_name), "%s", pending_name);
+            free(pending_name);
+            pending_name = NULL;
+        } else if (memcmp(hdr + 257, "ustar", 5) == 0 && hdr[345] != '\0') {
+            char prefix[156], name[101];
+            memcpy(prefix, hdr + 345, 155);
+            prefix[155] = '\0';
+            memcpy(name, hdr, 100);
+            name[100] = '\0';
+            snprintf(raw_name, sizeof(raw_name), "%s/%s", prefix, name);
+        } else {
+            memcpy(raw_name, hdr, 100);
+            raw_name[100] = '\0';
+        }
+        char *rel = extract_normalize_name(raw_name);
+        if (!rel) {
+            fprintf(stderr, "error: refusing unsafe path in archive: %s\n",
+                    raw_name);
+            break;
+        }
+        if (rel[0] == '\0') { /* "./" root entry */
+            free(rel);
+            if (tar_skip(&src, padded) != 0) {
+                fprintf(stderr, "error: truncated tar archive\n");
+                break;
+            }
+            continue;
+        }
+        if (extract_count_entry(ctx) != 0) {
+            free(rel);
+            break;
+        }
+        if (type == '5') {
+            int drc = extract_make_dirs(ctx, rel, 1);
+            free(rel);
+            if (drc != 0) {
+                fprintf(stderr, "error: cannot create folder: %s\n",
+                        strerror(errno));
+                break;
+            }
+            if (tar_skip(&src, padded) != 0) {
+                fprintf(stderr, "error: truncated tar archive\n");
+                break;
+            }
+            continue;
+        }
+        int fd = extract_open_file(ctx, rel, 0644 | (mode & 0111));
+        if (fd < 0) {
+            fprintf(stderr, "error: cannot create %s: %s\n", rel,
+                    strerror(errno));
+            free(rel);
+            break;
+        }
+        free(rel);
+        unsigned long long remaining = size;
+        int wrc = 0;
+        while (remaining > 0) {
+            unsigned char buf[16384];
+            size_t want = remaining > sizeof(buf) ? sizeof(buf)
+                                                  : (size_t)remaining;
+            if (tar_read(&src, buf, want) != want) {
+                fprintf(stderr, "error: truncated tar archive\n");
+                wrc = -1;
+                break;
+            }
+            if (extract_write_all(ctx, fd, buf, want) != 0) {
+                wrc = -1;
+                break;
+            }
+            remaining -= want;
+        }
+        if (close(fd) != 0)
+            wrc = -1;
+        if (wrc != 0)
+            break;
+        if (tar_skip(&src, padded - size) != 0) {
+            fprintf(stderr, "error: truncated tar archive\n");
+            break;
+        }
+    }
+    free(pending_name);
+    if (gz)
+        inflateEnd(&src.zs);
+    return rc;
+}
+
+/* Archive stem for the destination folder: foo.tar.gz -> foo,
+ * foo.tgz -> foo, foo.zip -> foo, anything else drops its last
+ * extension. Empty / "." / ".." stems fall back to "archive". */
+static void extract_stem(const char *archive_path, char *out, size_t out_size)
+{
+    const char *base = strrchr(archive_path, '/');
+    base = base ? base + 1 : archive_path;
+    snprintf(out, out_size, "%s", base);
+    size_t len = strlen(out);
+    static const char *const suffixes[] = {".tar.gz", ".tgz", ".tar", ".zip"};
+    for (size_t i = 0; i < sizeof(suffixes) / sizeof(suffixes[0]); i++) {
+        size_t slen = strlen(suffixes[i]);
+        if (len > slen && strcasecmp(out + len - slen, suffixes[i]) == 0) {
+            out[len - slen] = '\0';
+            len -= slen;
+            break;
+        }
+    }
+    if (len == strlen(base)) {
+        char *dot = strrchr(out, '.');
+        if (dot && dot != out)
+            *dot = '\0';
+    }
+    if (out[0] == '\0' || strcmp(out, ".") == 0 || strcmp(out, "..") == 0)
+        snprintf(out, out_size, "archive");
+}
+
+static int cmd_files_extract(const char *archive, const char *dest_dir)
+{
+    FILE *f = fopen(archive, "rb");
+    if (!f) {
+        fprintf(stderr, "error: cannot open %s: %s\n", archive,
+                strerror(errno));
+        return 1;
+    }
+    struct stat st;
+    if (fstat(fileno(f), &st) != 0 || !S_ISREG(st.st_mode)) {
+        fprintf(stderr, "error: %s is not a regular file\n", archive);
+        fclose(f);
+        return 1;
+    }
+    /* Format by magic bytes, never by extension alone. */
+    unsigned char magic[512];
+    size_t magic_len = fread(magic, 1, sizeof(magic), f);
+    enum { FMT_ZIP, FMT_TAR, FMT_TAR_GZ } fmt;
+    if (magic_len >= 4 && magic[0] == 'P' && magic[1] == 'K' &&
+        ((magic[2] == 3 && magic[3] == 4) ||
+         (magic[2] == 5 && magic[3] == 6))) {
+        fmt = FMT_ZIP;
+    } else if (magic_len >= 2 && magic[0] == 0x1f && magic[1] == 0x8b) {
+        fmt = FMT_TAR_GZ;
+    } else if (magic_len == 512 &&
+               (memcmp(magic + 257, "ustar", 5) == 0 ||
+                tar_header_checksum_ok(magic))) {
+        fmt = FMT_TAR;
+    } else {
+        fprintf(stderr, "error: %s: unsupported archive format (expected "
+                        "zip, tar, or tar.gz)\n",
+                archive);
+        fclose(f);
+        return 1;
+    }
+    rewind(f);
+
+    /* Destination parent: the explicit dest-dir, else the archive's
+     * own folder. The stem folder inside it is created fresh —
+     * "foo", then "foo 2", "foo 3", ... on collision (macOS style),
+     * so extraction never overwrites anything that already exists. */
+    char parent[4096];
+    if (dest_dir) {
+        snprintf(parent, sizeof(parent), "%s", dest_dir);
+    } else {
+        const char *slash = strrchr(archive, '/');
+        if (!slash)
+            snprintf(parent, sizeof(parent), ".");
+        else if (slash == archive)
+            snprintf(parent, sizeof(parent), "/");
+        else
+            snprintf(parent, sizeof(parent), "%.*s",
+                     (int)(slash - archive), archive);
+    }
+    struct stat pst;
+    if (stat(parent, &pst) != 0 || !S_ISDIR(pst.st_mode)) {
+        fprintf(stderr, "error: %s is not a directory\n", parent);
+        fclose(f);
+        return 1;
+    }
+    char stem[1024];
+    extract_stem(archive, stem, sizeof(stem));
+    struct extract_ctx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    int created = 0;
+    for (int i = 1; i < 10000 && !created; i++) {
+        int n;
+        if (i == 1)
+            n = snprintf(ctx.dest, sizeof(ctx.dest), "%s/%s", parent, stem);
+        else
+            n = snprintf(ctx.dest, sizeof(ctx.dest), "%s/%s %d", parent,
+                         stem, i);
+        if (n < 0 || (size_t)n >= sizeof(ctx.dest)) {
+            fprintf(stderr, "error: destination path too long\n");
+            fclose(f);
+            return 1;
+        }
+        if (mkdir(ctx.dest, 0755) == 0)
+            created = 1;
+        else if (errno != EEXIST) {
+            fprintf(stderr, "error: cannot create %s: %s\n", ctx.dest,
+                    strerror(errno));
+            fclose(f);
+            return 1;
+        }
+    }
+    if (!created) {
+        fprintf(stderr, "error: no free destination folder for %s\n", stem);
+        fclose(f);
+        return 1;
+    }
+    int rc;
+    if (fmt == FMT_ZIP)
+        rc = extract_zip(&ctx, f, (long)st.st_size);
+    else
+        rc = extract_tar(&ctx, f, fmt == FMT_TAR_GZ);
+    fclose(f);
+    if (rc != 0) {
+        /* Remove only the folder we created above. */
+        delete_tree(ctx.dest);
+        return 1;
+    }
+    printf("extracted %s to %s\n", archive, ctx.dest);
+    printf("entries=%ld\n", ctx.entries);
+    return 0;
+}
+
 static int cmd_files(int argc, char **argv)
 {
     if (argc < 3)
@@ -2134,6 +3047,11 @@ static int cmd_files(int argc, char **argv)
         if (argc != 4)
             return usage();
         return cmd_files_eject(argv[3]);
+    }
+    if (strcmp(argv[2], "extract") == 0) {
+        if (argc != 4 && argc != 5)
+            return usage();
+        return cmd_files_extract(argv[3], argc == 5 ? argv[4] : NULL);
     }
     if (strcmp(argv[2], "clipboard") == 0) {
         if (argc == 3)

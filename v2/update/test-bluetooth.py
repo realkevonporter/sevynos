@@ -219,7 +219,7 @@ def main():
     binary = os.path.join(tmp, "sevyn")
     subprocess.run(
         ["gcc", "-O2", "-Wall", "-Wextra", "-o", binary, str(SEVYN_C),
-         "-lssl", "-lcrypto"],
+         "-lssl", "-lcrypto", "-lz"],
         check=True,
     )
     mock = os.path.join(tmp, "bluetoothctl")
