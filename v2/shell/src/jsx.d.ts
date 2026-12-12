@@ -226,6 +226,14 @@ declare global {
     // Cmd+Space key handler (setContextMenuKeyHandler) is the
     // shell-focused path; this is the app-focused path.
     onLauncherRequested(fn: () => void): void;
+    // Lock chord (gap unit 19): Genesis broadcasts
+    // `lock-requested` to every bridge connection when the user
+    // presses a lock chord anywhere (Ctrl-Cmd-Q or Super+L — the
+    // compositor swallows the chord, so the focused app never sees
+    // it). The host calls the handler with no argument. Only the
+    // shell subscribes: until the lock screen lands (gap unit 33)
+    // it only logs the request — the dispatch path, not the lock.
+    onLockRequested(fn: () => void): void;
     // Displays (P5): the bridge display ops. getDisplayStatus
     // returns the compositor's `display-status` reply JSON as a
     // string (mode + outputs + modes); "" when the compositor

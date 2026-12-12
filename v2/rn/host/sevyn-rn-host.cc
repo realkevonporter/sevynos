@@ -1297,6 +1297,7 @@ class RnHost {
   std::optional<jsi::Function> menuDismissHandler_;
   std::optional<jsi::Function> focusChangedHandler_;
   std::optional<jsi::Function> launcherRequestedHandler_;
+  std::optional<jsi::Function> lockRequestedHandler_;
   std::optional<jsi::Function> scrollHandler_;
   std::optional<jsi::Function> sizeHandler_;
   std::optional<jsi::Function> windowStateHandler_;
@@ -1309,6 +1310,7 @@ class RnHost {
   bool hasMenuDismissHandler_ = false;
   bool hasFocusChangedHandler_ = false;
   bool hasLauncherRequestedHandler_ = false;
+  bool hasLockRequestedHandler_ = false;
   bool hasScrollHandler_ = false;
   bool hasSizeHandler_ = false;
   bool hasWindowStateHandler_ = false;
@@ -3203,6 +3205,27 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
            }
            return jsi::Value::undefined();
          });
+  // Lock dispatch (gap unit 19): the host calls the handler when
+  // Genesis reports a lock-requested event — the user pressed a
+  // lock chord anywhere (Ctrl-Cmd-Q or Super+L; the compositor
+  // swallows the chord, so the focused app never sees it). The
+  // event is broadcast to every bridge connection, so an app host
+  // receives it too — only the shell subscribes (it logs until the
+  // lock screen lands in unit 33). The event carries no payload;
+  // the handler takes no argument. The handler is called on the
+  // same drain as the menu picks above; a throwing handler is
+  // logged, not fatal.
+  hostFn("onLockRequested", 1,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+                size_t count) {
+           if (count >= 1 && args[0].isObject()) {
+             lockRequestedHandler_ =
+                 std::move(args[0].asObject(rt).asFunction(rt));
+             hasLockRequestedHandler_ = true;
+           }
+           return jsi::Value::undefined();
+         });
+
   // Displays (P5, design §6.1): the bridge display ops, for the
   // Settings Displays section. getDisplayStatus returns the
   // compositor's `display-status` reply JSON as a string (mode +
@@ -4186,10 +4209,12 @@ void RnHost::drainAppEventQueue() {
 
 void RnHost::drainMenuEventQueue() {
   // Menu picks and dismissals, plus the broadcast focus-changed
-  // feed and the broadcast launcher-requested chord, queued by
-  // the bridge reader thread and delivered to the JS handlers
-  // (design §6.2, M5; launcher-requested is the C10 global
-  // Cmd+Space chord, Genesis #64). A pick carries {menu, item};
+  // feed and the broadcast launcher-requested / lock-requested
+  // chords, queued by the bridge reader thread and delivered to
+  // the JS handlers (design §6.2, M5; launcher-requested is the
+  // C10 global Cmd+Space chord, Genesis #64; lock-requested is
+  // the C10 global lock chord, gap unit 19). A pick carries
+  // {menu, item};
   // a dismissal carries {menu}; a focus change carries {appId,
   // title} (empty when no window is focused); a launcher request
   // carries no payload (the handler takes no argument). Lines for
@@ -4231,6 +4256,15 @@ void RnHost::drainMenuEventQueue() {
         // exact event name.
         if (hasLauncherRequestedHandler_)
           launcherRequestedHandler_->call(rt);
+        continue;
+      }
+      if (event == "lock-requested") {
+        // No payload (no menu, no session) — the handler takes no
+        // argument. A line that reaches here is always a genuine
+        // chord press: RuntimeControlServer forwards only the
+        // exact event name.
+        if (hasLockRequestedHandler_)
+          lockRequestedHandler_->call(rt);
         continue;
       }
       std::string menu = menuEventField(line, "menu");

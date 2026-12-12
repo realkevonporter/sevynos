@@ -2948,6 +2948,52 @@ async function main() {
     }
   }
 
+  // 1f3. Lock-requested delivery (gap unit 19): the compositor
+  // swallows a lock chord wherever focus is and sends
+  // `lock-requested` over the bridge; the host forwards it (no
+  // session filter — it is broadcast) and the shell logs it. There
+  // is no lock screen yet (unit 33), so the log line is the
+  // observable endpoint: it proves the lock key's dispatch path
+  // carries end to end on the live image without changing any lock
+  // behavior. Super+L first, then Ctrl+Super+Q — each press must
+  // produce one new "JS LOCK requested" line. (Unit 18's §1f2 snap
+  // section sits in the same gap between §1f and §1g once it lands;
+  // this section follows it.)
+  const lockReqSince = logLines(b.logPath).length;
+  await keyDown("meta_l");
+  await keyTap("l");
+  await keyUp("meta_l");
+  const lockReqLine = await waitForLog(
+    b.logPath,
+    /JS LOCK requested \(no lock screen yet/,
+    30000,
+    lockReqSince,
+  );
+  check(
+    "lock-requested: Super+L reaches the shell",
+    !!lockReqLine,
+    lockReqLine ? lockReqLine.slice(0, 160) : "no JS LOCK requested line after Super+L",
+  );
+  const lockReqSince2 = logLines(b.logPath).length;
+  await keyDown("ctrl");
+  await keyDown("meta_l");
+  await keyTap("q");
+  await keyUp("meta_l");
+  await keyUp("ctrl");
+  const lockReqLine2 = await waitForLog(
+    b.logPath,
+    /JS LOCK requested \(no lock screen yet/,
+    30000,
+    lockReqSince2,
+  );
+  check(
+    "lock-requested: Ctrl+Super+Q reaches the shell",
+    !!lockReqLine2,
+    lockReqLine2
+      ? lockReqLine2.slice(0, 160)
+      : "no JS LOCK requested line after Ctrl+Super+Q",
+  );
+
   // 1f4. Launcher hotkey (gap unit 21, audit #25): Cmd+Space is a
   // lock-style bypass chord (C10 follow-up, Genesis #64; registry
   // row super+space) — the compositor swallows it wherever focus

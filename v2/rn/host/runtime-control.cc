@@ -418,15 +418,16 @@ void RuntimeControlServer::acceptLoop() {
 }
 
 void RuntimeControlServer::onBridgeEvent(const std::string& line) {
-  // The bridge sends five event kinds today: chromium_died (ours
+  // The bridge sends six event kinds today: chromium_died (ours
   // only — the session check below), menu-picked / menu-dismissed
   // (this session's menu, forwarded to the host's menu handler),
   // focus-changed (broadcast to every connection — M5's
   // active-app feed; forwarded without a session check, because
   // the line carries the FOCUSED session, not this session's),
-  // and launcher-requested (broadcast — the C10 global Cmd+Space
-  // chord; forwarded without a session check, because the line
-  // carries no session at all. Only the shell subscribes).
+  // and launcher-requested / lock-requested (broadcast — the C10
+  // global chords, Cmd+Space and the lock chords; forwarded
+  // without a session check, because the lines carry no session
+  // at all. Only the shell subscribes).
   size_t at = line.find("\"event\"");
   if (at == std::string::npos)
     return;
@@ -461,14 +462,18 @@ void RuntimeControlServer::onBridgeEvent(const std::string& line) {
       handler(line);
     return;
   }
-  // launcher-requested is broadcast: Genesis queues it when the
-  // user presses Cmd+Space anywhere (the C10 global chord — the
+  // launcher-requested / lock-requested are broadcast: Genesis
+  // queues them when the user presses a global chord anywhere
+  // (the C10 Cmd+Space chord, the C10 lock chords — the
   // compositor swallows the key, so the focused app never sees
   // it). No session filter here; the host's drain
   // (sevyn-rn-host.cc) turns the line into the JS
-  // onLauncherRequested event, and an app host ignores it (only
-  // the shell subscribes).
-  if (line.find("launcher-requested", at) != std::string::npos) {
+  // onLauncherRequested / onLockRequested event, and an app host
+  // ignores it (only the shell subscribes). One branch for both,
+  // so the next global-shortcut event rides the same path without
+  // another host change (gap unit 19).
+  if (line.find("launcher-requested", at) != std::string::npos ||
+      line.find("lock-requested", at) != std::string::npos) {
     MenuEventHandler handler;
     {
       std::lock_guard<std::mutex> lk(stateMutex_);
