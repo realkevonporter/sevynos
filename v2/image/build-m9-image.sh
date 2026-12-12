@@ -934,6 +934,21 @@ ls /dev/dri/ 2>/dev/null || echo "M4 init: no /dev/dri (virtio-gpu module missin
 # updater degrades to STATUS-only); the image still boots.
 SLOT=""
 for a in $(cat /proc/cmdline); do case "$a" in sevyn.slot=*) SLOT=${a#sevyn.slot=};; esac; done
+# Sevyn ID mock (m-onboarding ID walk, check-only): sevyn.idissuer=
+# <url> on the kernel cmdline points the `sevyn id` verbs at a mock
+# IdP instead of https://auth.sevynid.com (the SEVYN_ID_ISSUER env
+# override). Same block as build-genesis-image.sh — the two image
+# scripts are forks, and the check boots THIS image, so the flag
+# must be honoured here, not only in the genesis init. The check
+# passes it only on the ID-walk boots — a production boot never
+# carries it, so a user device can never accidentally hit the mock.
+for a in $(cat /proc/cmdline); do
+  case "$a" in
+    sevyn.idissuer=*)
+      if [ -n "${a#sevyn.idissuer=}" ]; then export SEVYN_ID_ISSUER="${a#sevyn.idissuer=}"; fi
+      ;;
+  esac
+done
 VERSION=$(cat /usr/share/sevyn/os-version 2>/dev/null || echo unknown)
 echo "M4 init: boot slot=${SLOT:-?} version=$VERSION"
 # M9 ESP-sync proof: a test feed's marker initramfs carries

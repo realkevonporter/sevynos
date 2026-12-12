@@ -3068,10 +3068,11 @@ static int cmd_dialog(int argc, char **argv)
  * and the record. TLS is OpenSSL with CA + hostname verification
  * mandatory (SSL_set1_host — SNI alone does not verify the name);
  * there is no insecure mode. Plain http:// is the loopback mock
- * only: the mock is reachable only when SEVYN_ID_ISSUER points at
- * it, so a user device can never accidentally hit the mock, and an
- * http:// URL to a real host is refused rather than sending the
- * code and the tokens in the clear.
+ * only (plus the QEMU host gateway 10.0.2.2, the m-onboarding ID
+ * walk's mock address): the mock is reachable only when
+ * SEVYN_ID_ISSUER points at it, so a user device can never
+ * accidentally hit the mock, and an http:// URL to a real host is
+ * refused rather than sending the code and the tokens in the clear.
  *
  * Env overrides (the SEVYN_SETTINGS_PATH / SEVYN_LOCK_RECORD_PATH
  * pattern): SEVYN_ID_ISSUER (default https://auth.sevynid.com, no
@@ -3824,9 +3825,16 @@ static int sevyn_id_post(const char *url, const char *body, char *resp,
     }
     /* Plain HTTP is the loopback mock only: the live IdP is HTTPS,
      * and an http:// URL to a real host would send the code and
-     * the tokens in the clear. */
+     * the tokens in the clear. The one exception is 10.0.2.2 — the
+     * QEMU user-networking host gateway (slirp): the m-onboarding
+     * ID walk points SEVYN_ID_ISSUER at the host mock there
+     * (sevyn.idissuer= on the kernel cmdline, check-only). The
+     * issuer must still explicitly point at it — a production
+     * issuer is https://auth.sevynid.com, never http://10.0.2.2 —
+     * so no device can accidentally cleartext to a real host. */
     if (!use_tls && strcmp(host, "127.0.0.1") != 0 &&
-        strcmp(host, "localhost") != 0 && strcmp(host, "::1") != 0) {
+        strcmp(host, "localhost") != 0 && strcmp(host, "::1") != 0 &&
+        strcmp(host, "10.0.2.2") != 0) {
         snprintf(errbuf, errcap, "http:// is for the loopback mock only");
         return -1;
     }

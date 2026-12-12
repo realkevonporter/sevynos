@@ -8,8 +8,14 @@
 // child process the test spawns; the test steers it through the
 // control endpoints between the blocking calls.
 //
-// Usage: node sevyn-id-mock-server.mjs [port]   (port 0 = pick one)
+// Usage: node sevyn-id-mock-server.mjs [port] [host]   (port 0 = pick one)
 // Prints `MOCK_PORT=<port>` on stdout once listening, nothing else.
+// The host defaults to 127.0.0.1 (the flow test's loopback use).
+// The m-onboarding ID walk passes 0.0.0.0 so the QEMU guest can
+// reach the mock over user networking at 10.0.2.2 (the slirp host
+// gateway) — the guest's `sevyn id exchange` still posts to the
+// issuer host string, so the walk points SEVYN_ID_ISSUER at
+// http://10.0.2.2:<port> (sevyn.idissuer= on the kernel cmdline).
 //
 // Endpoints (all on 127.0.0.1):
 //   GET  /oauth/v2/authorize?state=… -> 302 to the loopback callback
@@ -140,6 +146,7 @@ const server = http.createServer((req, res) => {
 });
 
 const port = Number(process.argv[2] || "0");
-server.listen(port, "127.0.0.1", () => {
+const bindHost = process.argv[3] || "127.0.0.1";
+server.listen(port, bindHost, () => {
   console.log(`MOCK_PORT=${server.address().port}`);
 });
