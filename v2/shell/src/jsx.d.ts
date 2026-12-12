@@ -234,6 +234,17 @@ declare global {
     // shell subscribes: until the lock screen lands (gap unit 33)
     // it only logs the request — the dispatch path, not the lock.
     onLockRequested(fn: () => void): void;
+    // Screenshot key (gap unit 24): Genesis broadcasts
+    // `screenshot-requested` when the user presses Print anywhere
+    // (never while locked). No payload. Only the shell subscribes:
+    // it runs unit 23's `sevyn screenshot`.
+    onScreenshotRequested(fn: () => void): void;
+    // Volume keys (gap unit 25): Genesis broadcasts `volume-key`
+    // when the user presses an XF86 volume key anywhere (even
+    // while locked); the host calls the handler with the
+    // direction. Only the shell subscribes: it commits the step
+    // to statusd + the hardware Master.
+    onVolumeKey(fn: (key: "up" | "down" | "mute") => void): void;
     // Displays (P5): the bridge display ops. getDisplayStatus
     // returns the compositor's `display-status` reply JSON as a
     // string (mode + outputs + modes); "" when the compositor

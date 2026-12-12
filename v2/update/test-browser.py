@@ -1363,7 +1363,7 @@ def main():
           r.stdout.strip() == "wallpaperStyle=default", r.stdout + r.stderr)
 
     # --- settings: onboarding keys (first-boot setup) ---
-    # The twenty-six-key store: every new key round-trips, an invalid
+    # The twenty-seven-key store: every new key round-trips, an invalid
     # value is refused (exit 1, file untouched), and a set writes
     # one complete valid JSON file (atomic temp+rename — no .tmp
     # left behind, no torn half).
@@ -1386,6 +1386,7 @@ def main():
         ("privacyUsageAnalytics", "1", "0"),
         ("privacyLocationServices", "1", "0"),
         ("privacyPersonalizedSuggestions", "1", "0"),
+        ("volumeMutedFrom", "38", "0"),
     ]
     for key, good, default in onboarding_cases:
         r = run_cli(binary, ["settings", "get", key], settings_env)
@@ -1434,6 +1435,8 @@ def main():
         ("privacyUsageAnalytics", "yes"),
         ("privacyLocationServices", "2"),
         ("privacyPersonalizedSuggestions", "yes"),
+        ("volumeMutedFrom", "101"),
+        ("volumeMutedFrom", "-1"),
     ]
     for key, bad in invalid_cases:
         before = Path(settings_path).read_text()
@@ -1442,9 +1445,9 @@ def main():
         check(f"settings set: refused {key} leaves the file alone",
               Path(settings_path).read_text() == before)
     # The file on disk is one complete valid JSON object with all
-    # twenty-six keys, and no temp file survives the write.
+    # twenty-seven keys, and no temp file survives the write.
     stored = json.loads(Path(settings_path).read_text())
-    check("settings file: valid JSON with all twenty-six keys",
+    check("settings file: valid JSON with all twenty-seven keys",
           set(stored) == {"wallpaperStyle", "wallpaperColor",
                           "onboardingCompleted", "onboardingStep", "termsAccepted",
                           "language", "region", "keyboard", "timezone",
@@ -1458,7 +1461,8 @@ def main():
                           "displayMode", "displaySide", "displayOutputs",
                           "privacyCrashReports", "privacyUsageAnalytics",
                           "privacyLocationServices",
-                          "privacyPersonalizedSuggestions"},
+                          "privacyPersonalizedSuggestions",
+                          "volumeMutedFrom"},
           str(sorted(stored)))
     check("settings file: no .tmp left behind",
           not Path(settings_path + ".tmp").exists())

@@ -623,6 +623,16 @@ const Sevyn = {
   onLockRequested(fn) {
     handlers.lockRequested = fn;
   },
+  // Screenshot key (gap unit 24): Print. No payload; only the
+  // shell subscribes.
+  onScreenshotRequested(fn) {
+    handlers.screenshotRequested = fn;
+  },
+  // Volume keys (gap unit 25): the handler takes "up" / "down" /
+  // "mute". Only the shell subscribes.
+  onVolumeKey(fn) {
+    handlers.volumeKey = fn;
+  },
   // commsd push feed (P4 Messages + notifications): the host calls
   // the handler with a comms event ({kind:"comms-event", ...} or a
   // call-state event). The mock stores the handler so tests can fire
