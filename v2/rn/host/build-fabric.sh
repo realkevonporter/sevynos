@@ -361,8 +361,11 @@ echo "building with $JOBS parallel jobs"
 drop_stale_build_dir() {
   _src="$1"; _build="$2"
   if [ -f "$_build/CMakeCache.txt" ]; then
-    _cached_src="$(grep '^CMAKE_HOME_DIRECTORY:' "$_build/CMakeCache.txt" | sed 's/^[^=]*=//')"
-    _cached_dir="$(grep '^CMAKE_CACHEFILE_DIR:' "$_build/CMakeCache.txt" | sed 's/^[^=]*=//')"
+    # || true: a corrupt/partial cache missing these lines must yield
+    # empty values (mismatch -> dir dropped below), never kill the
+    # script under set -e if pipefail is ever added.
+    _cached_src="$(grep '^CMAKE_HOME_DIRECTORY:' "$_build/CMakeCache.txt" | sed 's/^[^=]*=//' || true)"
+    _cached_dir="$(grep '^CMAKE_CACHEFILE_DIR:' "$_build/CMakeCache.txt" | sed 's/^[^=]*=//' || true)"
     if [ "$_cached_src" != "$_src" ] || [ "$_cached_dir" != "$_build" ]; then
       echo "dropping stale build dir $_build (cached source $_cached_src, dir $_cached_dir)"
       rm -rf "$_build"
@@ -406,6 +409,13 @@ if [ -f "$MAPLIBRE_BUILD_DIR/CMakeCache.txt" ] && \
   echo "maplibre build dir is from another path; reconfiguring fresh"
   rm -rf "$MAPLIBRE_BUILD_DIR"
 fi
+# Same stale-cache guard as the Fabric build dir above: the MapLibre
+# build dir lives under $FABRIC_DIR, so the CI caches capture and
+# restore it across runner types (GitHub-hosted /home/runner/work vs
+# self-hosted actions-runner-N/_work). A restored CMakeCache.txt from
+# the other path makes the preset configure die with "the source ...
+# does not match the source used to generate cache" (the #495 mode).
+drop_stale_build_dir "$MAPLIBRE_DIR" "$MAPLIBRE_BUILD_DIR"
 (cd "$MAPLIBRE_DIR" && \
   cmake --preset linux-opengl \
     -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++)
