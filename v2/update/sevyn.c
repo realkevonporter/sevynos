@@ -23,6 +23,11 @@
  *   sevyn files move <src> <dst>   move (rename; copy+delete across devices)
  *   sevyn files rename <path> <new-name>  rename in place (same folder)
  *   sevyn files delete <path>   delete a file or directory (never / or /data)
+ *   sevyn files trash <path>    move to the Trash (/data/.Trash)
+ *   sevyn files trash-list      list Trash items (name<TAB>origin)
+ *   sevyn files trash-restore <name>
+ *                               restore a Trash item to its origin
+ *   sevyn files trash-empty     permanently delete every Trash item
  *   sevyn files volumes         list mounted volumes (/proc/mounts + statvfs)
  *   sevyn files eject <mount>   unmount a removable volume
  *   sevyn files clipboard [set <cut|copy> <path> <name> <file|directory>|clear]
@@ -273,6 +278,11 @@ static void print_usage(FILE *f)
             "  sevyn files rename <path> <new-name>\n"
             "                              rename in place (same folder)\n"
             "  sevyn files delete <path>     delete a file or directory\n"
+            "  sevyn files trash <path>      move to the Trash\n"
+            "  sevyn files trash-list        list Trash items\n"
+            "  sevyn files trash-restore <name>\n"
+            "                                restore a Trash item\n"
+            "  sevyn files trash-empty       empty the Trash\n"
             "                              (never / or /data)\n"
             "  sevyn files volumes           list mounted volumes\n"
             "  sevyn files eject <mount>     unmount a removable volume\n"
@@ -1416,6 +1426,242 @@ static int cmd_files_rename(const char *path, const char *new_name)
     return 0;
 }
 
+
+/* ------------------------------------------------------------------ */
+/* files trash — gap unit 39. Delete in Files moves here instead of   */
+/* destroying: /data/.Trash (SEVYN_TRASH_DIR overrides for tests).    */
+/* Origins are recorded in <trash>/.origins.tsv (name<TAB>origin) so  */
+/* restore puts the item back where it came from. Collision names    */
+/* get a Finder-style " 2" suffix before the extension.               */
+/* ------------------------------------------------------------------ */
+
+static const char *trash_dir(void)
+{
+    return env_or("SEVYN_TRASH_DIR", "/data/.Trash");
+}
+
+static int move_path_quiet(const char *src, const char *dst)
+{
+    if (rename(src, dst) == 0)
+        return 0;
+    if (errno != EXDEV)
+        return -1;
+    if (copy_tree(src, dst) != 0)
+        return -1;
+    return delete_tree(src);
+}
+
+/* First free "<dir>/<name>", then "<stem> 2<ext>", " 3", ... */
+static int free_trash_name(const char *dir, const char *name, char *out,
+                           size_t out_size)
+{
+    snprintf(out, out_size, "%s/%s", dir, name);
+    if (access(out, F_OK) != 0)
+        return 0;
+    const char *dot = strrchr(name, '.');
+    if (dot == name)
+        dot = NULL;
+    for (int i = 2; i < 1000; i++) {
+        if (dot)
+            snprintf(out, out_size, "%s/%.*s %d%s", dir,
+                     (int)(dot - name), name, i, dot);
+        else
+            snprintf(out, out_size, "%s/%s %d", dir, name, i);
+        if (access(out, F_OK) != 0)
+            return 0;
+    }
+    return -1;
+}
+
+static void trash_record_origin(const char *trashed_name, const char *origin)
+{
+    char path[4096];
+    snprintf(path, sizeof(path), "%s/.origins.tsv", trash_dir());
+    FILE *f = fopen(path, "a");
+    if (!f)
+        return;
+    fprintf(f, "%s\t%s\n", trashed_name, origin);
+    fclose(f);
+}
+
+/* Look up (and optionally drop) the origin recorded for a trashed
+ * name. Returns 1 when found, filling origin_out. */
+static int trash_origin_for(const char *name, char *origin_out,
+                            size_t origin_size, int drop)
+{
+    char path[4096];
+    snprintf(path, sizeof(path), "%s/.origins.tsv", trash_dir());
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return 0;
+    char kept[65536];
+    size_t kept_len = 0;
+    kept[0] = '\0';
+    int found = 0;
+    char line[8192];
+    while (fgets(line, sizeof(line), f)) {
+        char *tab = strchr(line, '\t');
+        if (!tab)
+            continue;
+        *tab = '\0';
+        char *origin = tab + 1;
+        origin[strcspn(origin, "\n")] = '\0';
+        if (!found && strcmp(line, name) == 0) {
+            snprintf(origin_out, origin_size, "%s", origin);
+            found = 1;
+            if (drop)
+                continue;
+        }
+        size_t add = strlen(line) + 1 + strlen(origin) + 1;
+        if (kept_len + add < sizeof(kept)) {
+            kept_len += (size_t)snprintf(kept + kept_len,
+                                         sizeof(kept) - kept_len,
+                                         "%s\t%s\n", line, origin);
+        }
+    }
+    fclose(f);
+    if (drop && found) {
+        FILE *w = fopen(path, "w");
+        if (w) {
+            fputs(kept, w);
+            fclose(w);
+        }
+    }
+    return found;
+}
+
+static int cmd_files_trash(const char *path)
+{
+    if (is_protected_delete_path(path)) {
+        fprintf(stderr, "error: refusing to trash %s\n", path);
+        return 1;
+    }
+    const char *dir = trash_dir();
+    size_t dir_len = strlen(dir);
+    if (strncmp(path, dir, dir_len) == 0 && path[dir_len] == '/') {
+        fprintf(stderr, "error: %s is already in the Trash\n", path);
+        return 1;
+    }
+    if (access(path, F_OK) != 0) {
+        fprintf(stderr, "error: cannot trash %s: %s\n", path,
+                strerror(errno));
+        return 1;
+    }
+    if (mkdir(dir, 0755) != 0 && errno != EEXIST) {
+        fprintf(stderr, "error: cannot create %s: %s\n", dir,
+                strerror(errno));
+        return 1;
+    }
+    const char *slash = strrchr(path, '/');
+    const char *name = slash ? slash + 1 : path;
+    char dest[4096];
+    if (free_trash_name(dir, name, dest, sizeof(dest)) != 0) {
+        fprintf(stderr, "error: no free Trash name for %s\n", name);
+        return 1;
+    }
+    if (move_path_quiet(path, dest) != 0) {
+        fprintf(stderr, "error: cannot trash %s: %s\n", path,
+                strerror(errno));
+        return 1;
+    }
+    const char *trashed_name = strrchr(dest, '/') + 1;
+    trash_record_origin(trashed_name, path);
+    printf("trashed %s to %s\n", path, dest);
+    return 0;
+}
+
+static int cmd_files_trash_list(void)
+{
+    const char *dir = trash_dir();
+    DIR *d = opendir(dir);
+    if (!d)
+        return 0; /* no Trash yet: empty, not an error */
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.')
+            continue;
+        char origin[4096] = "";
+        trash_origin_for(de->d_name, origin, sizeof(origin), 0);
+        printf("%s\t%s\n", de->d_name, origin);
+    }
+    closedir(d);
+    return 0;
+}
+
+static int cmd_files_trash_restore(const char *name)
+{
+    if (!name || !name[0] || strchr(name, '/') ||
+        strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
+        fprintf(stderr, "error: restore needs a Trash item name\n");
+        return 1;
+    }
+    char src[4096];
+    snprintf(src, sizeof(src), "%s/%s", trash_dir(), name);
+    if (access(src, F_OK) != 0) {
+        fprintf(stderr, "error: %s is not in the Trash\n", name);
+        return 1;
+    }
+    char origin[4096];
+    if (!trash_origin_for(name, origin, sizeof(origin), 0) ||
+        origin[0] == '\0') {
+        fprintf(stderr,
+                "error: no origin recorded for %s; move it out manually\n",
+                name);
+        return 1;
+    }
+    char dest[4096];
+    snprintf(dest, sizeof(dest), "%s", origin);
+    if (access(dest, F_OK) == 0) {
+        /* The original spot is taken again: restore beside it. */
+        char parent[4096];
+        snprintf(parent, sizeof(parent), "%s", origin);
+        char *slash = strrchr(parent, '/');
+        const char *base = slash ? slash + 1 : parent;
+        char base_copy[4096];
+        snprintf(base_copy, sizeof(base_copy), "%s", base);
+        if (slash)
+            *slash = '\0';
+        else
+            snprintf(parent, sizeof(parent), ".");
+        if (free_trash_name(parent, base_copy, dest, sizeof(dest)) != 0) {
+            fprintf(stderr, "error: no free name beside %s\n", origin);
+            return 1;
+        }
+    }
+    if (move_path_quiet(src, dest) != 0) {
+        fprintf(stderr, "error: cannot restore %s to %s: %s\n", name,
+                dest, strerror(errno));
+        return 1;
+    }
+    char dropped[4096];
+    trash_origin_for(name, dropped, sizeof(dropped), 1);
+    printf("restored %s to %s\n", name, dest);
+    return 0;
+}
+
+static int cmd_files_trash_empty(void)
+{
+    const char *dir = trash_dir();
+    DIR *d = opendir(dir);
+    if (!d) {
+        printf("emptied Trash (0 items)\n");
+        return 0;
+    }
+    int removed = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+            continue;
+        char child[4096];
+        snprintf(child, sizeof(child), "%s/%s", dir, de->d_name);
+        if (delete_tree(child) == 0 && de->d_name[0] != '.')
+            removed++;
+    }
+    closedir(d);
+    printf("emptied Trash (%d items)\n", removed);
+    return 0;
+}
+
 /* ------------------------------------------------------------------ */
 /* files volumes/eject — /proc/mounts + statvfs                       */
 /* ------------------------------------------------------------------ */
@@ -1856,6 +2102,26 @@ static int cmd_files(int argc, char **argv)
         }
         printf("deleted %s\n", argv[3]);
         return 0;
+    }
+    if (strcmp(argv[2], "trash") == 0) {
+        if (argc != 4)
+            return usage();
+        return cmd_files_trash(argv[3]);
+    }
+    if (strcmp(argv[2], "trash-list") == 0) {
+        if (argc != 3)
+            return usage();
+        return cmd_files_trash_list();
+    }
+    if (strcmp(argv[2], "trash-restore") == 0) {
+        if (argc != 4)
+            return usage();
+        return cmd_files_trash_restore(argv[3]);
+    }
+    if (strcmp(argv[2], "trash-empty") == 0) {
+        if (argc != 3)
+            return usage();
+        return cmd_files_trash_empty();
     }
     if (strcmp(argv[2], "volumes") == 0) {
         if (argc != 3)

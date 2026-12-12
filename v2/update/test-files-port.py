@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Host-side tests for the File Explorer port's `sevyn` CLI verbs
 (v2/update/sevyn.c, the #122 port): `files copy`, `files move`,
-`files rename`, `files delete`, `files volumes`, `files eject`,
+`files rename`, `files delete`, `files trash` (+ list/restore/
+empty), `files volumes`, `files eject`,
 `files clipboard`.
 
 Builds the CLI with the host gcc, then drives it against a temp
@@ -233,6 +234,42 @@ def main():
     check("eject unknown mount: exit 1", r.returncode == 1, r.stderr)
     check("eject unknown mount: says no such volume",
           "no such volume" in r.stderr, r.stderr)
+
+    # --- trash: move, collision suffix, list, restore, empty -----------
+    trash_env = {"SEVYN_TRASH_DIR": str(tmp / "Trash")}
+    r = run_cli(binary, ["help"])
+    for verb in ("sevyn files trash", "sevyn files trash-list",
+                 "sevyn files trash-restore", "sevyn files trash-empty"):
+        check(f"help lists {verb}", verb in r.stdout, r.stdout)
+    (root / "trash-a.txt").write_text("a")
+    (root / "docs" / "trash-a.txt").write_text("b")
+    r = run_cli(binary, ["files", "trash", str(root / "trash-a.txt")],
+                trash_env)
+    check("trash: exit 0", r.returncode == 0, r.stderr)
+    check("trash: source gone", not (root / "trash-a.txt").exists())
+    check("trash: item in Trash", (tmp / "Trash" / "trash-a.txt").exists())
+    r = run_cli(binary, ["files", "trash",
+                         str(root / "docs" / "trash-a.txt")], trash_env)
+    check("trash collision: suffix name",
+          (tmp / "Trash" / "trash-a 2.txt").exists(), r.stdout + r.stderr)
+    r = run_cli(binary, ["files", "trash-list"], trash_env)
+    check("trash-list: names + origins",
+          "trash-a.txt\t" + str(root / "trash-a.txt") in r.stdout
+          and "trash-a 2.txt\t" + str(root / "docs" / "trash-a.txt")
+          in r.stdout, r.stdout)
+    r = run_cli(binary, ["files", "trash", "/data"], trash_env)
+    check("trash /data: refused", r.returncode == 1, r.stderr)
+    r = run_cli(binary, ["files", "trash-restore", "trash-a 2.txt"],
+                trash_env)
+    check("trash-restore: exit 0", r.returncode == 0, r.stderr)
+    check("trash-restore: back at origin",
+          (root / "docs" / "trash-a.txt").read_text() == "b")
+    r = run_cli(binary, ["files", "trash-empty"], trash_env)
+    check("trash-empty: exit 0", r.returncode == 0, r.stderr)
+    check("trash-empty: item gone",
+          not (tmp / "Trash" / "trash-a.txt").exists())
+    r = run_cli(binary, ["files", "trash-list"], trash_env)
+    check("trash-list after empty: empty", r.stdout.strip() == "", r.stdout)
 
     if FAILURES:
         print("FAILURES:", FAILURES)
