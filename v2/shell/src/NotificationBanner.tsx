@@ -67,7 +67,12 @@ export function NotificationBanner(props: NotificationBannerProps): React.ReactE
     return () => clearTimeout(timer);
   }, [isCall, pulse]);
 
-  const actionLabel = item.action.type === "open-app" ? "Open " + item.title : "Open";
+  const actionLabel =
+    item.kind === "system"
+      ? "Open Software Update"
+      : item.action.type === "open-app"
+        ? "Open " + item.title
+        : "Open";
   const appLabel =
     item.kind === "message"
       ? "Messages"
@@ -75,7 +80,9 @@ export function NotificationBanner(props: NotificationBannerProps): React.ReactE
         ? "Calls"
         : item.kind === "download"
           ? "Sevyn Store"
-          : item.appId;
+          : item.kind === "system"
+            ? "SevynOS"
+            : item.appId;
 
   const sendReply = () => {
     const text = draft.trim();
