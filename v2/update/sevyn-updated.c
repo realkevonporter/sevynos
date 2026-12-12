@@ -2046,8 +2046,26 @@ static int esp_sync_files(const char *esp_dir,
     if (prev_available) {
         unsigned long long peak_prev =
             used_after_new + good_kern_size + good_initrd_size;
-        if (peak_prev > peak)
+        if (peak_prev > peak &&
+            peak_prev + ESP_SYNC_FREE_MARGIN_BYTES > total &&
+            peak + ESP_SYNC_FREE_MARGIN_BYTES <= total) {
+            /* Degrade instead of refusing (2026-12-11 GF65: a
+             * 620 MiB initramfs made peak_prev exceed the 1152 MiB
+             * ESP and every apply refused silently). The new boot
+             * set fits; only the .prev re-creation does not. Omit
+             * the GRUB 'previous' entry — the slot restore remains
+             * the fallback — and land the update. */
+            log_line("UPDATE ESP sync: .prev re-creation needs %llu "
+                     "MiB at peak (ESP is %llu MiB) — omitting the "
+                     "'previous' entry; the slot restore remains "
+                     "the fallback",
+                     (peak_prev + ESP_SYNC_FREE_MARGIN_BYTES) /
+                         (1024 * 1024),
+                     total / (1024 * 1024));
+            prev_available = 0;
+        } else if (peak_prev > peak) {
             peak = peak_prev;
+        }
     }
     if (peak + ESP_SYNC_FREE_MARGIN_BYTES > total) {
         snprintf(err, errcap,
@@ -2578,6 +2596,87 @@ static int esp_sync_restore(const char *slot_dir, char good,
  * rebooter child (see the reaper). On any failure it logs
  * UPDATE APPLY FAIL and exits 1 without touching the slot state —
  * the running system is untouched. Never returns. */
+/* ESP space pre-check for APPLY, run synchronously before the
+ * download fork: refuse up front (with the reason in the reply)
+ * when the new boot set cannot fit the ESP peak, instead of
+ * downloading ~665 MB and refusing silently at sync time
+ * (2026-12-11 GF65). Mirrors esp_sync_files' peak math with the
+ * feed's artifact sizes; .prev degrade is accounted for (only the
+ * new-set peak must fit). Returns 0 when it fits or there is no
+ * ESP, -1 with err filled when it cannot fit. */
+static int esp_precheck_apply(const struct feed *feed,
+                              char *err, size_t errcap)
+{
+    const struct feed_artifact *kern = feed_find(feed, "vmlinuz");
+    const struct feed_artifact *initrd = feed_find(feed, "initramfs");
+    if (!kern || !initrd)
+        return 0;
+    const char *esp = NULL;
+    int mounted = 0;
+    int rc = esp_resolve(&esp, &mounted, err, errcap);
+    if (rc != 0)
+        return rc == 1 ? 0 : -1;
+    unsigned long long total = 0, avail = 0;
+    int r = esp_usage(esp, &total, &avail, err, errcap);
+    if (r != 0) {
+        esp_release(mounted);
+        return -1;
+    }
+    char path[PATH_MAX];
+    unsigned long long old_initrd = 0, prev_total = 0, sz = 0;
+    int exists = 0;
+    if (snprintf(path, sizeof(path), "%s/initramfs.cpio.gz", esp) <
+            (int)sizeof(path) &&
+        file_size_or_missing(path, &old_initrd, &exists) != 0)
+        old_initrd = 0;
+    if (snprintf(path, sizeof(path), "%s/vmlinuz.prev", esp) <
+            (int)sizeof(path) &&
+        file_size_or_missing(path, &sz, &exists) == 0)
+        prev_total += sz;
+    if (snprintf(path, sizeof(path), "%s/initramfs.prev.cpio.gz",
+                 esp) < (int)sizeof(path) &&
+        file_size_or_missing(path, &sz, &exists) == 0)
+        prev_total += sz;
+    esp_release(mounted);
+    unsigned long long used = total >= avail ? total - avail : 0;
+    unsigned long long used_after_prev_delete =
+        sat_sub(used, prev_total);
+    unsigned long long peak =
+        used_after_prev_delete + initrd->size_bytes;
+    unsigned long long peak_kern =
+        sat_sub(used_after_prev_delete, old_initrd) +
+        initrd->size_bytes + kern->size_bytes;
+    if (peak_kern > peak)
+        peak = peak_kern;
+    if (peak + ESP_SYNC_FREE_MARGIN_BYTES > total) {
+        snprintf(err, errcap,
+                 "ESP sync needs %llu MiB at peak (ESP is %llu MiB, "
+                 "%llu MiB free) — refusing before downloading so "
+                 "the running system keeps booting",
+                 (peak + ESP_SYNC_FREE_MARGIN_BYTES) / (1024 * 1024),
+                 total / (1024 * 1024), avail / (1024 * 1024));
+        return -1;
+    }
+    return 0;
+}
+
+/* Persist the last apply failure reason to the data disk so it is
+ * readable after the fact (`files cat /data/update-last-failure`)
+ * — log_line alone goes to the init console and is unreachable
+ * on-device (2026-12-11 GF65 silent ESP refusal). Best-effort. */
+static void persist_apply_failure(const char *reason)
+{
+    if (!g_data_dir || !*g_data_dir)
+        return;
+    char path[PATH_MAX];
+    if (snprintf(path, sizeof(path), "%s/update-last-failure",
+                 g_data_dir) >= (int)sizeof(path))
+        return;
+    char text[1200];
+    snprintf(text, sizeof(text), "%s\n", reason);
+    (void)write_file_atomic(path, text);
+}
+
 static void apply_child(int listen_fd, int ctl_fd)
 {
     /* Drop the parent's fds (the child reboots or exits). */
@@ -2589,6 +2688,7 @@ static void apply_child(int listen_fd, int ctl_fd)
     struct feed feed;
     if (fetch_feed(&feed, err, sizeof(err)) != 0) {
         log_line("UPDATE APPLY FAIL %s", err);
+        persist_apply_failure(err);
         _exit(1);
     }
     if (strcmp(feed.version, g_version) == 0) {
@@ -2616,10 +2716,12 @@ static void apply_child(int listen_fd, int ctl_fd)
              (long)getpid());
     if (download_verified(kern, dl_kern, err, sizeof(err)) != 0) {
         log_line("UPDATE APPLY FAIL %s", err);
+        persist_apply_failure(err);
         _exit(1);
     }
     if (download_verified(initrd, dl_initrd, err, sizeof(err)) != 0) {
         log_line("UPDATE APPLY FAIL %s", err);
+        persist_apply_failure(err);
         unlink(dl_kern);
         _exit(1);
     }
@@ -2638,6 +2740,7 @@ static void apply_child(int listen_fd, int ctl_fd)
      * the state; the running system keeps booting the old kernel. */
     if (esp_sync_apply(slot_dir, idle, st.good, err, sizeof(err)) != 0) {
         log_line("UPDATE APPLY FAIL %s", err);
+        persist_apply_failure(err);
         _exit(1);
     }
     /* Flip the state: the idle slot becomes active; the good slot is
@@ -2650,6 +2753,12 @@ static void apply_child(int listen_fd, int ctl_fd)
         _exit(1);
     }
     sync();
+    {
+        char path[PATH_MAX];
+        if (snprintf(path, sizeof(path), "%s/update-last-failure",
+                     g_data_dir) < (int)sizeof(path))
+            (void)unlink(path);
+    }
     log_line("UPDATE APPLIED %s slot=%c", feed.version, idle);
     /* Exit 0 instead of rebooting: the parent's reaper broadcasts
      * EVENT APPLIED, flushes it to subscribers, then forks a
@@ -2912,6 +3021,16 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
             else if (reply) {
                 snprintf(out, sizeof(out), "ERR already on %s\n",
                          feed.version);
+                reply(ctx, out);
+            }
+            return;
+        }
+        if (esp_precheck_apply(&feed, err, sizeof(err)) != 0) {
+            persist_apply_failure(err);
+            if (from_ctl)
+                log_line("UPDATE APPLY FAIL %s", err);
+            else if (reply) {
+                snprintf(out, sizeof(out), "ERR %s\n", err);
                 reply(ctx, out);
             }
             return;
