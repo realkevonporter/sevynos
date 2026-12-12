@@ -1179,12 +1179,16 @@ def main():
     write_feed(server_dir, key_file, "geo-nofit-2", "nightly",
                artifacts_for(kern_b2, init_b2))
     n_rb = geo_reboots()
-    check("geometry no-fit: APPLY accepted",
-          d_geo2.sock("APPLY") == "OK applying geo-nofit-2")
-    check("geometry no-fit: refusal is loud (pre-check message)",
-          d_geo2.watcher.wait_for("ESP sync needs", timeout=15) and
-          d_geo2.watcher.wait_for("refusing before copying",
-                                  timeout=15))
+    # APPLY pre-check (2026-12-11): refuses synchronously with the
+    # reason in the reply, before downloading — and persists it.
+    reply_nofit = d_geo2.sock("APPLY")
+    check("geometry no-fit: APPLY refused up front",
+          reply_nofit.startswith("ERR ESP sync needs") and
+          "refusing before downloading" in reply_nofit, reply_nofit)
+    check("geometry no-fit: refusal persisted to data disk",
+          (gd2 / "update-last-failure").exists() and
+          "ESP sync needs" in
+          (gd2 / "update-last-failure").read_text())
     time.sleep(1.0)
     check("geometry no-fit: no reboot requested",
           geo_reboots() == n_rb)
