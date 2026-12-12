@@ -245,6 +245,12 @@ declare global {
     // direction. Only the shell subscribes: it commits the step
     // to statusd + the hardware Master.
     onVolumeKey(fn: (key: "up" | "down" | "mute") => void): void;
+    // Brightness keys (gap unit 27): Genesis broadcasts
+    // `brightness-key` when the user presses an XF86 brightness
+    // key anywhere (even while locked); the host calls the
+    // handler with the direction. Only the shell subscribes: it
+    // commits the step to statusd's backlight (unit 26).
+    onBrightnessKey(fn: (key: "up" | "down") => void): void;
     // Displays (P5): the bridge display ops. getDisplayStatus
     // returns the compositor's `display-status` reply JSON as a
     // string (mode + outputs + modes); "" when the compositor

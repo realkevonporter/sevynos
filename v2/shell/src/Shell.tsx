@@ -35,9 +35,12 @@ import {
 import { StatusTray } from "./StatusTray";
 import { Launcher } from "./Launcher";
 import {
+  BRIGHTNESS_FLOOR,
   ControlCenter,
+  commitSystemBrightness,
   commitSystemVolume,
   normalizeMode,
+  parseBrightness,
   parseVolume,
   type ShellMode,
 } from "./ControlCenter";
@@ -324,6 +327,10 @@ export function Shell(): React.ReactElement {
     mutedFrom: number;
     at: number;
   } | null>(null);
+  // Brightness keys (gap unit 27): the volume-key rapid-repeat
+  // guard shape — steps from the last key-committed value for
+  // one second, then the status snapshot is the truth again.
+  const brightnessKeyRef = React.useRef<{ value: number; at: number } | null>(null);
   React.useEffect(() => {
     const push = (raw: string | undefined): boolean => {
       if (volumeSyncedRef.current) return true;
@@ -822,6 +829,33 @@ export function Shell(): React.ReactElement {
       // value still broadcasts and resets the hide timer.
       Sevyn.setStatus("volume.osd", next + ":" + Date.now());
       Sevyn.log("VOLUME key=" + key + " value=" + next);
+    });
+    // Brightness keys (gap unit 27): XF86 MonBrightness up/down
+    // anywhere — even while locked or typing; Genesis swallows
+    // them and sends `brightness-key`. Step +-5 (matching volume),
+    // clamped at the unit-26 floor..100, committed through the
+    // Control Center's shared brightness commit. No backlight on
+    // this hardware (status "unknown"): log and do nothing — no
+    // OSD for a panel that does not exist.
+    Sevyn.onBrightnessKey((key) => {
+      const snap = parseBrightness(
+        (getStatusSnapshot() as { brightness?: string }).brightness,
+      );
+      if (snap === null) {
+        Sevyn.log("BRIGHTNESS key=" + key + " value=unknown");
+        return;
+      }
+      const prev = brightnessKeyRef.current;
+      const current = prev && Date.now() - prev.at < 1000 ? prev.value : snap;
+      const next =
+        key === "up"
+          ? Math.min(100, current + 5)
+          : Math.max(BRIGHTNESS_FLOOR, current - 5);
+      brightnessKeyRef.current = { value: next, at: Date.now() };
+      commitSystemBrightness(next, "brightness-key");
+      // OSD (gap unit 30): same trigger shape as volume.
+      Sevyn.setStatus("brightness.osd", next + ":" + Date.now());
+      Sevyn.log("BRIGHTNESS key=" + key + " value=" + next);
     });
     if (menuBarState.current !== "ok") {
       const ok = Sevyn.setMenuBar([SYSTEM_MENU]);

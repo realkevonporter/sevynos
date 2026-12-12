@@ -633,6 +633,11 @@ const Sevyn = {
   onVolumeKey(fn) {
     handlers.volumeKey = fn;
   },
+  // Brightness keys (gap unit 27): the handler takes "up" /
+  // "down". Only the shell subscribes.
+  onBrightnessKey(fn) {
+    handlers.brightnessKey = fn;
+  },
   // commsd push feed (P4 Messages + notifications): the host calls
   // the handler with a comms event ({kind:"comms-event", ...} or a
   // call-state event). The mock stores the handler so tests can fire

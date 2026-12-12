@@ -959,6 +959,9 @@ const fireScreenshotRequested = () => {
 const fireVolumeKey = (key) => {
   Sevyn._handlers.volumeKey(key);
 };
+const fireBrightnessKey = (key) => {
+  Sevyn._handlers.brightnessKey(key);
+};
 // Click the launcher's search field to focus it: tapping another
 // Pressable (the tray icon, the mode toggle) moves keyboard focus
 // off the input, and only a tap on the field itself — or a fresh
@@ -4280,6 +4283,52 @@ check("status push re-renders the tray", () => {
       "OSD hides after the timeout, texts=" + JSON.stringify(texts),
     );
   });
+  // Brightness keys (gap unit 27): +-5 steps clamped at the 5%
+  // floor, committed via `sevyn brightness set`, OSD triggered;
+  // unknown backlight writes nothing.
+  await checkAsync(
+    "brightness keys: up/down step, floor clamp, unknown no-op",
+    async () => {
+      Sevyn._status.brightness = "60";
+      Sevyn._handlers.status({ key: "brightness", value: "60" });
+      const before = brightnessSets.length;
+      fireBrightnessKey("up");
+      await flush();
+      assert.strictEqual(Sevyn._status.brightness, "65", "up steps +5");
+      fireBrightnessKey("down");
+      fireBrightnessKey("down");
+      await flush();
+      assert.strictEqual(Sevyn._status.brightness, "55", "down steps -5 each");
+      Sevyn._status.brightness = "8";
+      Sevyn._handlers.status({ key: "brightness", value: "8" });
+      // Let the rapid-repeat guard expire so the snapshot wins.
+      await new Promise((r) => setTimeout(r, 1100));
+      fireBrightnessKey("down");
+      await flush();
+      assert.strictEqual(Sevyn._status.brightness, "5", "down clamps at the floor");
+      assert.ok(
+        Sevyn._logs.some((l) => l === "BRIGHTNESS key=down value=5"),
+        "brightness key logged, logs=" + JSON.stringify(Sevyn._logs.slice(-5)),
+      );
+      assert.ok(
+        Sevyn._setStatusCalls.some(
+          ([k, v]) => k === "brightness.osd" && v.startsWith("5:"),
+        ),
+        "brightness.osd triggered",
+      );
+      Sevyn._status.brightness = "unknown";
+      Sevyn._handlers.status({ key: "brightness", value: "unknown" });
+      const setsBeforeUnknown = brightnessSets.length;
+      fireBrightnessKey("up");
+      await flush();
+      assert.strictEqual(
+        brightnessSets.length,
+        setsBeforeUnknown,
+        "unknown backlight writes nothing",
+      );
+      assert.ok(brightnessSets.length > before, "brightness commits ran");
+    },
+  );
 
   // Rapid double-press (gap unit 21): two launcher-requested
   // events delivered before a re-render must toggle twice. The

@@ -425,10 +425,11 @@ void RuntimeControlServer::onBridgeEvent(const std::string& line) {
   // active-app feed; forwarded without a session check, because
   // the line carries the FOCUSED session, not this session's),
   // and launcher-requested / lock-requested / screenshot-requested
-  // / volume-key (broadcast — the C10 global chords, Cmd+Space and
-  // the lock chords, plus Print and the XF86 volume keys, gap units
-  // 24-25; forwarded without a session check, because the lines
-  // carry no session at all. Only the shell subscribes).
+  // / volume-key / brightness-key (broadcast — the C10 global
+  // chords, Cmd+Space and the lock chords, plus Print and the XF86
+  // volume/brightness keys, gap units 24-25/27; forwarded without
+  // a session check, because the lines carry no session at all.
+  // Only the shell subscribes).
   size_t at = line.find("\"event\"");
   if (at == std::string::npos)
     return;
@@ -464,20 +465,22 @@ void RuntimeControlServer::onBridgeEvent(const std::string& line) {
     return;
   }
   // launcher-requested / lock-requested / screenshot-requested /
-  // volume-key are broadcast: Genesis queues them when the user
-  // presses a global chord anywhere (the C10 Cmd+Space chord, the
-  // C10 lock chords, Print, the XF86 volume keys — the compositor
-  // swallows the key, so the focused app never sees it). No
-  // session filter here; the host's drain (sevyn-rn-host.cc) turns
-  // the line into the JS onLauncherRequested / onLockRequested /
-  // onScreenshotRequested / onVolumeKey event, and an app host
-  // ignores it (only the shell subscribes). One branch for all, so
-  // the next global-shortcut event rides the same path without
-  // another host change (gap unit 19).
+  // volume-key / brightness-key are broadcast: Genesis queues them
+  // when the user presses a global chord anywhere (the C10
+  // Cmd+Space chord, the C10 lock chords, Print, the XF86
+  // volume/brightness keys — the compositor swallows the key, so
+  // the focused app never sees it). No session filter here; the
+  // host's drain (sevyn-rn-host.cc) turns the line into the JS
+  // onLauncherRequested / onLockRequested / onScreenshotRequested
+  // / onVolumeKey / onBrightnessKey event, and an app host ignores
+  // it (only the shell subscribes). One branch for all, so the
+  // next global-shortcut event rides the same path without another
+  // host change (gap unit 19).
   if (line.find("launcher-requested", at) != std::string::npos ||
       line.find("lock-requested", at) != std::string::npos ||
       line.find("screenshot-requested", at) != std::string::npos ||
-      line.find("volume-key", at) != std::string::npos) {
+      line.find("volume-key", at) != std::string::npos ||
+      line.find("brightness-key", at) != std::string::npos) {
     MenuEventHandler handler;
     {
       std::lock_guard<std::mutex> lk(stateMutex_);
