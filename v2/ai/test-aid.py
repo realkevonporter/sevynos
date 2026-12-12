@@ -1579,9 +1579,13 @@ def main():
               len(fake_gemini.requests) == 2 and
               "volume" in json.dumps(fake_gemini.requests[1]) and
               any(p.get("functionResponse", {}).get("name") == "read"
+                  and content.get("role") == "user"
                   for content in
                   fake_gemini.requests[1].get("contents", [])
-                  for p in content.get("parts", [])),
+                  for p in content.get("parts", [])) and
+              all(content.get("role") in ("user", "model")
+                  for content in
+                  fake_gemini.requests[1].get("contents", [])),
               json.dumps(fake_gemini.requests[1]))
 
         # 14n-d. No Gemini key: fails closed, no API call.

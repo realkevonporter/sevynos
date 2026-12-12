@@ -1973,7 +1973,8 @@ struct call_name {
  * messages become the systemInstruction, user messages become user
  * contents, assistant messages become model contents (their tool
  * calls become functionCall parts), and tool messages become
- * function contents (functionResponse parts — the call's name is
+ * user contents (functionResponse parts — Gemini only accepts
+ * roles user/model; a "function" role is HTTP 400. The call's name is
  * recovered from the assistant message that made it, by call id).
  * A message that does not parse is skipped — the loop only ever
  * appends messages it built itself, so a skip is an internal
@@ -2116,7 +2117,7 @@ static char *build_request(const char *model, struct msg_list *ml)
             free(te);
             sb_append(&parts, "\"}}}");
             first = 0;
-            new_role = "function";
+            new_role = "user"; /* Gemini: functionResponse rides role user */
         } else {
             sb_free(&parts);
             json_free(root);
