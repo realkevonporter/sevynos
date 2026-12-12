@@ -3,10 +3,10 @@
 // First-run setup as a step machine: STEPS is the ordered list of
 // step entries (id + component); each step writes one field of the
 // shared OnboardingState, and Ready reads them all. At this head
-// the machine holds Hello -> Passcode -> Ready (3 dots); the
-// remaining eight steps slot in as one array entry each, in the
-// LOCKED order (SPEC.md): Language, Region & Keyboard,
-// Accessibility, Wi-Fi, Terms, Sevyn ID, Appearance, Privacy.
+// the machine holds Hello -> Language -> Passcode -> Ready (4 dots);
+// the remaining seven steps slot in as one array entry each, in the
+// LOCKED order (SPEC.md): Region & Keyboard, Accessibility, Wi-Fi,
+// Terms, Sevyn ID, Appearance, Privacy.
 // The gate in Shell.tsx mounts this instead of the desktop until
 // onboardingCompleted is "1".
 //
@@ -57,6 +57,7 @@
 import * as React from "react";
 import { View, Text, Pressable } from "./host";
 import { accentFill, normalizeThemeMode, resolveAccent, type ThemeMode } from "./theme";
+import { LanguageStep } from "./OnboardingLanguage";
 
 // The LOCKED 11-step order (SPEC.md). STEPS below is the
 // implemented prefix at this head; each step PR appends its entry
@@ -79,9 +80,9 @@ export const ALL_STEP_IDS: readonly string[] = [
 // valid_onboarding_step) — the eleven above, plus the legacy
 // single digits 0-9, which read_settings would otherwise repair
 // to the default and restart a mid-flow device.
-export type StepId = "hello" | "passcode" | "ready";
+export type StepId = "hello" | "language" | "passcode" | "ready";
 
-export const STEP_IDS: readonly StepId[] = ["hello", "passcode", "ready"];
+export const STEP_IDS: readonly StepId[] = ["hello", "language", "passcode", "ready"];
 
 // One object: language, region, keyboard, wifi, sevynId,
 // passcode, appearance, accent (SPEC.md data model). Each step
@@ -785,6 +786,12 @@ const STEPS: readonly StepDef[] = [
     continueLabel: STRINGS.helloStart,
   },
   {
+    id: "language",
+    component: LanguageStep,
+    hasContinue: true,
+    continueLabel: STRINGS.continue,
+  },
+  {
     id: "passcode",
     component: PasscodeStep,
     hasContinue: false,
@@ -876,7 +883,7 @@ export function Onboarding(props: OnboardingProps): React.ReactElement {
     accent,
   };
 
-  // Dots: one per step in the array — 3 at this head, 11 when the
+  // Dots: one per step in the array — 4 at this head, 11 when the
   // machine is full. The current dot is a 20px violet pill.
   const dots = STEPS.map((s, i) => (
     <View
