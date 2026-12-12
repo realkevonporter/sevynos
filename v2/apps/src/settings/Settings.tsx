@@ -13,8 +13,8 @@
 // cards. Where the mockup invented controls or data with no
 // backing setting (dock size, battery, fake networks/keys), the
 // real pane content wins: parity over mockup fiction, and the
-// honest-placeholder policy for Notifications/Accessibility is
-// unchanged. Window chrome (traffic lights, menu bar, dock) is
+// honest-placeholder policy for Accessibility is unchanged
+// (Notifications became a real Focus pane in gap unit 28). Window chrome (traffic lights, menu bar, dock) is
 // the shell's, not duplicated here.
 //
 // Secret fields: every API-key/password field is SecretField
@@ -916,14 +916,13 @@ const PALETTES: Record<"light" | "dark", Palette> = {
 // mockup exactly.
 const MOCKUP_ACCENT = "#8b5cf6";
 
-/** The `settings.section` deep-link key plus the daemon's
- * `update.available` / `update.phase` keys (#519), read through
- * the host status store (the Messages useOpenRoomId pattern). */
-function useSettingsSection(): {
-  section: string | null;
-  updateAvailable: string | null;
-  updatePhase: string | null;
-} {
+/** The host status snapshot (the Messages useOpenRoomId pattern):
+ * the `settings.section` deep-link key, the daemon's
+ * `update.available` / `update.phase` keys (#519) and
+ * `notifications.focus` (gap unit 28) all read through it. One
+ * hook, because the host has a single onStatus handler — a second
+ * registration would replace the first. */
+function useStatusSnapshot(): { [key: string]: string } {
   const [snapshot, setSnapshot] = React.useState<{ [key: string]: string }>(() => {
     try {
       return typeof Sevyn.getStatus === "function" ? Sevyn.getStatus() : {};
@@ -942,14 +941,7 @@ function useSettingsSection(): {
     });
     return undefined;
   }, []);
-  const v = snapshot["settings.section"];
-  const avail = snapshot["update.available"];
-  const phase = snapshot["update.phase"];
-  return {
-    section: typeof v === "string" && v ? v : null,
-    updateAvailable: typeof avail === "string" ? avail : null,
-    updatePhase: typeof phase === "string" ? phase : null,
-  };
+  return snapshot;
 }
 
 export function Settings(): React.ReactElement {
@@ -1098,11 +1090,34 @@ export function Settings(): React.ReactElement {
   // ever arrives. An unknown id is ignored and the key is left,
   // like Messages leaves an unloaded room. A known id selects
   // its pane and clears the key so it fires once.
-  const {
-    section: sectionId,
-    updateAvailable: updateAvailableKey,
-    updatePhase: updatePhaseKey,
-  } = useSettingsSection();
+  const statusSnapshot = useStatusSnapshot();
+  const sectionId =
+    typeof statusSnapshot["settings.section"] === "string" &&
+    statusSnapshot["settings.section"]
+      ? statusSnapshot["settings.section"]
+      : null;
+  const updateAvailableKey =
+    typeof statusSnapshot["update.available"] === "string"
+      ? statusSnapshot["update.available"]
+      : null;
+  const updatePhaseKey =
+    typeof statusSnapshot["update.phase"] === "string"
+      ? statusSnapshot["update.phase"]
+      : null;
+  // Focus (gap unit 28): the overlay owns the notification store
+  // and publishes `notifications.focus`; Settings reads it live
+  // and writes it as a command (the overlay adopts + persists).
+  const focusOn = statusSnapshot["notifications.focus"] === "on";
+  function toggleFocus(): void {
+    const next = focusOn ? "off" : "on";
+    try {
+      if (typeof Sevyn.setStatus === "function")
+        Sevyn.setStatus("notifications.focus", next);
+    } catch {
+      /* the toggle re-reads the snapshot; a failed write shows */
+    }
+    Sevyn.log("SETTINGS focus=" + next);
+  }
   React.useEffect(() => {
     if (!sectionId) return;
     const valid = NAV_GROUPS.some((g) => g.items.some((it) => it.id === sectionId));
@@ -5421,6 +5436,68 @@ export function Settings(): React.ReactElement {
     );
   }
 
+  // Notifications (gap unit 28): the system is built (store,
+  // banner, Center, badges, Focus) — this pane was a stale
+  // placeholder claiming otherwise. Focus-only v1 (scope
+  // decision): the toggle writes `notifications.focus`, the
+  // overlay adopts + persists it (the same command path as the
+  // tray moon and the Center toggle). Per-app toggles need a
+  // store schema change and stay a follow-up.
+  function renderNotificationsPane(): React.ReactElement {
+    return (
+      <View>
+        {paneTitle("Notifications", "Banners, badges, and Focus.")}
+        {card(
+          <>
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+              }}
+            >
+              <View style={{ flex: 1, marginRight: 16 }}>
+                <Text
+                  style={{
+                    fontSize: 14.5,
+                    lineHeight: 19,
+                    fontWeight: "bold",
+                    color: palette.text,
+                  }}
+                >
+                  Focus
+                </Text>
+                <Text
+                  style={{
+                    fontSize: 12.5,
+                    lineHeight: 18,
+                    color: palette.text2,
+                    marginTop: 2,
+                  }}
+                >
+                  Banners stay quiet; badges still count. Calls still ring.
+                </Text>
+              </View>
+              {toggleSwitch(focusOn, () => toggleFocus())}
+            </View>
+            <Text
+              style={{
+                fontSize: 12.5,
+                lineHeight: 18,
+                color: palette.text2,
+                marginTop: 12,
+              }}
+            >
+              Notifications collect in the Notification Center (bell or clock in the top
+              bar) whether Focus is on or off. Per-app notification settings are not
+              available yet.
+            </Text>
+          </>,
+        )}
+      </View>
+    );
+  }
+
   function renderPane(): React.ReactElement {
     switch (pane) {
       case "about":
@@ -5452,11 +5529,7 @@ export function Settings(): React.ReactElement {
       case "sound":
         return renderSoundPane();
       case "notifications":
-        return placeholderPane(
-          "Notifications",
-          "Notifications are not available yet.",
-          "SevynOS does not expose a Do Not Disturb or banner setting yet, so there is nothing to configure here.",
-        );
+        return renderNotificationsPane();
       case "privacy":
         return renderPrivacyPane();
       case "accessibility":

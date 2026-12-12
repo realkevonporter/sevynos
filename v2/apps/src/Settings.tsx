@@ -929,6 +929,7 @@ export function Settings(): React.ReactElement {
     "settings.section"?: string;
     "update.available"?: string;
     "update.phase"?: string;
+    "notifications.focus"?: string;
   };
   const sectionId = sectionSnapshot["settings.section"] ?? null;
   // The daemon publishes update.available / update.phase (#519): a
@@ -937,6 +938,21 @@ export function Settings(): React.ReactElement {
   // apply started in Terminal) shows up without reopening Settings.
   const updateAvailableKey = sectionSnapshot["update.available"] ?? null;
   const updatePhaseKey = sectionSnapshot["update.phase"] ?? null;
+  // Focus (gap unit 28): the overlay owns the notification store
+  // and publishes `notifications.focus`; Settings reads it live
+  // through the same snapshot and writes it as a command (the
+  // overlay adopts + persists).
+  const focusOn = sectionSnapshot["notifications.focus"] === "on";
+  function toggleFocus(): void {
+    const next = focusOn ? "off" : "on";
+    try {
+      if (typeof Sevyn.setStatus === "function")
+        Sevyn.setStatus("notifications.focus", next);
+    } catch {
+      /* the toggle re-reads the snapshot; a failed write shows */
+    }
+    Sevyn.log("SETTINGS focus=" + next);
+  }
   React.useEffect(() => {
     if (!sectionId) return;
     const valid = NAV_GROUPS.some((g) => g.items.some((it) => it.id === sectionId));
@@ -4188,6 +4204,68 @@ export function Settings(): React.ReactElement {
     );
   }
 
+  // Notifications (gap unit 28): the system is built (store,
+  // banner, Center, badges, Focus) — this pane was a stale
+  // placeholder claiming otherwise. Focus-only v1 (scope
+  // decision): the toggle writes `notifications.focus`, the
+  // overlay adopts + persists it (the same command path as the
+  // tray moon and the Center toggle). Per-app toggles need a
+  // store schema change and stay a follow-up.
+  function renderNotificationsPane(): React.ReactElement {
+    return (
+      <View>
+        {paneTitle("Notifications", "Banners, badges, and Focus.")}
+        {card(
+          <>
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+              }}
+            >
+              <View style={{ flex: 1, marginRight: 16 }}>
+                <Text
+                  style={{
+                    fontSize: 14.5,
+                    lineHeight: 19,
+                    fontWeight: "bold",
+                    color: colors.textPrimary,
+                  }}
+                >
+                  Focus
+                </Text>
+                <Text
+                  style={{
+                    fontSize: 12.5,
+                    lineHeight: 18,
+                    color: colors.textSecondary,
+                    marginTop: 2,
+                  }}
+                >
+                  Banners stay quiet; badges still count. Calls still ring.
+                </Text>
+              </View>
+              {toggleSwitch(focusOn, () => toggleFocus())}
+            </View>
+            <Text
+              style={{
+                fontSize: 12.5,
+                lineHeight: 18,
+                color: colors.textSecondary,
+                marginTop: 12,
+              }}
+            >
+              Notifications collect in the Notification Center (bell or clock in the top
+              bar) whether Focus is on or off. Per-app notification settings are not
+              available yet.
+            </Text>
+          </>,
+        )}
+      </View>
+    );
+  }
+
   function renderPane(): React.ReactElement {
     switch (pane) {
       case "about":
@@ -4217,11 +4295,7 @@ export function Settings(): React.ReactElement {
       case "sound":
         return renderSoundPane();
       case "notifications":
-        return placeholderPane(
-          "Notifications",
-          "Notifications are not available yet.",
-          "SevynOS does not expose a Do Not Disturb or banner setting yet, so there is nothing to configure here.",
-        );
+        return renderNotificationsPane();
       case "privacy":
         return renderPrivacyPane();
       case "accessibility":
