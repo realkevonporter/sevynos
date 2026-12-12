@@ -1489,7 +1489,8 @@ check("settings: channel switch applies and logs", () => {
   let aiSelected = "keyword-ai";
   const handler = (cmd) => {
     if (cmd === "sevyn update status")
-      return `0\nversion=1 channel=${channel} active=A\n`;
+      return `0\nversion=1 channel=${channel} active=A good=A attempts=0 applying=no available=none phase=idle bytes_done=0 bytes_total=0 percent=0 speed_bps=0 last_movement=0 last_checked=9999999999 restart_pending=no failure=none\n`;
+    if (cmd === "sevyn update check") return "0\nnone 1\n";
     if (cmd === "sevyn update channel stable") {
       channel = "stable";
       return "0\n";
@@ -1536,10 +1537,13 @@ check("settings: channel switch applies and logs", () => {
   texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
   assert.ok(texts.includes("About This SevynOS"), "about pane shown");
   assert.ok(texts.includes("Unknown"), "about fields degrade to Unknown");
-  // Update channel.
-  tapText("Update Channel", 13);
+  // Software Update (channel picker + update state card).
+  tapText("Software Update", 13);
   texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
+  assert.ok(texts.includes("Software Update"), "software update pane shown");
   assert.ok(texts.includes("Channel: nightly"), "current channel shown");
+  assert.ok(texts.includes("SevynOS is up to date"), "up-to-date state shown");
+  assert.ok(texts.includes("Check for Updates"), "check button shown");
   // Sevyn Code diagnostics sub-pane.
   tapText("Sevyn Code", 13);
   texts = textsOf(Sevyn._presents[Sevyn._presents.length - 1]);
@@ -1605,12 +1609,12 @@ check("settings: channel switch applies and logs", () => {
     "accessibility placeholder shown",
   );
   // Focus order (two-pane: the sidebar search + 16 nav rows sit
-  // before the content pane): from the Update Channel row — Sevyn
+  // before the content pane): from the Software Update row — Sevyn
   // Code, Wi-Fi, AI Relay, AI Assistant, Relay Agent, AI Activity,
   // Appearance, Displays, Power, Sound, Notifications, Privacy &
   // Security, Accessibility, Nightly, Stable — 15 Tabs to Stable.
   // The tap focuses the row, so the count starts there.
-  tapText("Update Channel", 13);
+  tapText("Software Update", 13);
   pressTab(15); // Sevyn Code … Stable
   pressEnter();
   assert.ok(

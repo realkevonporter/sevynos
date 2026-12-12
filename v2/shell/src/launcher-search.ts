@@ -79,9 +79,9 @@ export const SETTING_TARGETS: Array<{
 }> = [
   { id: "wi-fi", title: "Wi-Fi", keywords: ["network", "wireless"], pane: "wifi" },
   {
-    id: "update-channel",
-    title: "Update Channel",
-    keywords: ["update", "channel", "release"],
+    id: "software-update",
+    title: "Software Update",
+    keywords: ["update", "channel", "release", "upgrade"],
     pane: "channel",
   },
   {

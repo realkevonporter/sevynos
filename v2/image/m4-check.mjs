@@ -11,7 +11,7 @@
 //   3. Shell recovery: `shell kill` from the Terminal drops the top
 //      bar + dock from the screen; `shell start` brings the shell
 //      back (top bar + dock settle again).
-//   4. Settings: launched via appd; the Update Channel pane is
+//   4. Settings: launched via appd; the Software Update pane is
 //      opened from the sidebar, then the Stable segment is clicked
 //      (found by colour); the persisted value is read back over the
 //      updater's control serial (STATUS), not just the UI. Then back
@@ -268,7 +268,7 @@ function findWindowHeader(img, before = null) {
 
 // Find the leftmost inactive (#374151) channel button in the Settings
 // window, by scanning the screenshot for that colour in the button
-// The channel control is a segmented control in the Update Channel
+// The channel control is a segmented control in the Software Update
 // pane: one hover-filled container (#374151 in dark mode, 244x32)
 // with the active pill (accent) over one half, so the inactive half
 // is the #374151 run beside the accent pill in the control's middle

@@ -18,7 +18,7 @@
 
 import { q } from "./order-store";
 
-export type NotificationKind = "message" | "call" | "download" | "app";
+export type NotificationKind = "message" | "call" | "download" | "app" | "system";
 
 export type NotificationAction =
   { type: "open-room"; roomId: string } | { type: "open-app"; appId: string };
@@ -106,7 +106,60 @@ export const NOTIFICATION_KEYS = {
   downloadComplete: "store.downloadComplete",
   // CallId ("" when none) — overlay sets on Accept, clears on End/ended.
   activeCall: "calls.activeCall",
+  // Version sevyn-updated's background check found ("" when none) —
+  // the daemon sets it; the overlay posts the tray notification once
+  // per version (dedupe by id in the store).
+  updateAvailable: "update.available",
+  // Apply phase (idle|checking|downloading|verifying|installing|
+  // esp-sync|restart-pending|failed) — the daemon sets it; the
+  // overlay posts the restart-needed notification on the transition.
+  updatePhase: "update.phase",
 } as const;
+
+// --- system update notifications (2026-12-11) ---------------------------
+// Posted by the overlay when the daemon publishes update.available /
+// update.phase=restart-pending. One per version: the id carries the
+// version and addNotification dedupes by id, so re-publishes, overlay
+// restarts and reboots never re-banner the same version. Focus mode
+// is respected by the intake path (banner suppressed, badge + Center
+// still collect) like every non-call kind. Tap opens Settings on the
+// Software Update pane (openItem sets settings.section first).
+// Nothing downloads from the notification itself — the pane's
+// Download and Install button is the only download trigger.
+
+export function updateAvailableNotification(
+  version: string,
+  channel: string,
+  ts: number,
+): NotificationItem {
+  const channelText =
+    channel === "nightly" ? " (Nightly)" : channel === "stable" ? " (Stable)" : "";
+  return {
+    id: "update-" + version,
+    kind: "system",
+    appId: "settings",
+    title: "SevynOS update available",
+    body: version + channelText + " is ready to download.",
+    ts,
+    read: false,
+    action: { type: "open-app", appId: "settings" },
+  };
+}
+
+export function updateRestartNotification(version: string, ts: number): NotificationItem {
+  return {
+    id: "update-restart-" + (version !== "" ? version : "pending"),
+    kind: "system",
+    appId: "settings",
+    title: "Restart to finish updating",
+    body:
+      (version !== "" ? version + " is installed. " : "The update is installed. ") +
+      "Restart SevynOS to finish.",
+    ts,
+    read: false,
+    action: { type: "open-app", appId: "settings" },
+  };
+}
 
 // --- pure store ---------------------------------------------------------
 
@@ -249,7 +302,10 @@ export function parseNotificationFile(raw: string): NotificationFile | null {
     items.push({
       id: e.id,
       kind:
-        e.kind === "call" || e.kind === "download" || e.kind === "app"
+        e.kind === "call" ||
+        e.kind === "download" ||
+        e.kind === "app" ||
+        e.kind === "system"
           ? e.kind
           : "message",
       appId: e.appId,

@@ -109,7 +109,7 @@ check("searchSync: settings match by title and keyword", () => {
 
 // searchSync: settings cap at 4.
 check("searchSync: settings cap at 4", () => {
-  // "a" hits many settings by title/keyword (Update Channel,
+  // "a" hits many settings by title/keyword (Software Update,
   // Date & Time, AI Assistant, AI Relay, Relay Agent, AI Activity,
   // Appearance, Displays, ...).
   const groups = engine.searchSync("a", APPS);
