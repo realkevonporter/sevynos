@@ -166,6 +166,12 @@ export const SETTING_TARGETS: Array<{
     pane: "privacy",
   },
   {
+    id: "accounts",
+    title: "Accounts",
+    keywords: ["account", "sevyn id", "sign in", "handle"],
+    pane: "accounts",
+  },
+  {
     id: "accessibility",
     title: "Accessibility",
     keywords: ["accessibility", "text scaling", "contrast"],

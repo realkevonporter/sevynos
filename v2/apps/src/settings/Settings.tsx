@@ -768,6 +768,7 @@ type PaneId =
   | "sound"
   | "notifications"
   | "privacy"
+  | "accounts"
   | "accessibility";
 
 type NavItem = {
@@ -860,6 +861,7 @@ const NAV_GROUPS: { title: string; items: NavItem[] }[] = [
         symbol: "bell",
       },
       { id: "privacy", label: "Privacy & Security", tile: ["#93c5fd", "#2563eb"] },
+      { id: "accounts", label: "Accounts", tile: ["#a5b4fc", "#4f46e5"], glyph: "@" },
       { id: "accessibility", label: "Accessibility", tile: ["#6ee7b7", "#059669"] },
     ],
   },
@@ -1194,6 +1196,41 @@ export function Settings(): React.ReactElement {
   const [muted, setMuted] = React.useState<boolean>(false);
   const [preMuteVolume, setPreMuteVolume] = React.useState<number>(100);
   const [soundMessage, setSoundMessage] = React.useState<string>("");
+  // Accounts (gap unit 45): the Sevyn ID record, read through
+  // `sevyn id status` (handle/verified/expiry only — never a
+  // token). Re-read on pane open and after sign-out.
+  const [account, setAccount] = React.useState<{
+    signedIn: boolean;
+    handle: string;
+    verified: boolean;
+    expiresIn: number;
+  } | null>(null);
+  const [accountMessage, setAccountMessage] = React.useState<string>("");
+  function refreshAccount(): void {
+    const { code, out } = runCli("sevyn id status");
+    if (code !== 0) {
+      setAccount(null);
+      setAccountMessage("Could not read the Sevyn ID record.");
+      return;
+    }
+    const signedIn = parseField(out, "signed_in") === "1";
+    setAccount({
+      signedIn,
+      handle: signedIn ? (parseField(out, "handle") ?? "") : "",
+      verified: parseField(out, "verified") === "1",
+      expiresIn: parseInt(parseField(out, "expires_in") ?? "0", 10) || 0,
+    });
+    setAccountMessage("");
+  }
+  function signOutAccount(): void {
+    const { code } = runCli("sevyn id signout");
+    if (code !== 0) {
+      setAccountMessage("Sign out failed. You are still signed in.");
+      return;
+    }
+    Sevyn.log("SETTINGS account signed-out");
+    refreshAccount();
+  }
   // Passcode (P4): the device lock code. The fields hold the codes
   // only until the attempt returns, then they are cleared — the
   // code is never left sitting in state, never logged (the audit
@@ -2004,6 +2041,9 @@ export function Settings(): React.ReactElement {
     }
     if (next === "channel") {
       openUpdatePane();
+    }
+    if (next === "accounts") {
+      refreshAccount();
     }
   }
 
@@ -5633,6 +5673,75 @@ export function Settings(): React.ReactElement {
     );
   }
 
+  function renderAccountsPane(): React.ReactElement {
+    const expiry =
+      account && account.signedIn && account.expiresIn > 0
+        ? account.expiresIn >= 86400
+          ? Math.floor(account.expiresIn / 86400) + " days"
+          : account.expiresIn >= 3600
+            ? Math.floor(account.expiresIn / 3600) + " hours"
+            : Math.max(1, Math.floor(account.expiresIn / 60)) + " minutes"
+        : null;
+    return (
+      <View>
+        {paneTitle("Accounts", "Your Sevyn ID on this device.")}
+        {card(
+          <>
+            <Text
+              style={{
+                fontSize: 14.5,
+                lineHeight: 19,
+                fontWeight: "bold",
+                color: palette.text,
+              }}
+            >
+              {account === null
+                ? "Sevyn ID"
+                : account.signedIn
+                  ? "@" + account.handle
+                  : "Not signed in"}
+            </Text>
+            <Text
+              style={{
+                fontSize: 12.5,
+                lineHeight: 18,
+                color: palette.text2,
+                marginTop: 4,
+              }}
+            >
+              {account === null
+                ? "Reading the Sevyn ID record…"
+                : account.signedIn
+                  ? (account.verified
+                      ? "Verified account."
+                      : "Account not verified yet.") +
+                    (expiry ? " Session renews within " + expiry + "." : "")
+                  : "Sign in during setup or from Messages to use your Sevyn ID on this device. There are no local user accounts yet — SevynOS is single-user."}
+            </Text>
+            {accountMessage ? (
+              <Text
+                style={{
+                  fontSize: 12.5,
+                  lineHeight: 18,
+                  color: palette.text2,
+                  marginTop: 8,
+                }}
+              >
+                {accountMessage}
+              </Text>
+            ) : null}
+            <View style={{ flexDirection: "row", marginTop: 14 }}>
+              {secondaryButton("Refresh", () => refreshAccount(), !account?.signedIn)}
+              {account?.signedIn
+                ? secondaryButton("Sign Out", () => signOutAccount(), true)
+                : null}
+            </View>
+          </>,
+        )}
+      </View>
+    );
+  }
+
   function renderPane(): React.ReactElement {
     switch (pane) {
       case "about":
@@ -5667,6 +5776,8 @@ export function Settings(): React.ReactElement {
         return renderNotificationsPane();
       case "privacy":
         return renderPrivacyPane();
+      case "accounts":
+        return renderAccountsPane();
       case "accessibility":
         return placeholderPane(
           "Accessibility",
