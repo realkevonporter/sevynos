@@ -1408,8 +1408,13 @@ static int stream_reconnect(stream_decoder_t *s) {
   return 0;
 }
 
-static stream_decoder_t *stream_open(const char *url, audio_format_info_t *info,
-                                     char *err, size_t err_cap) {
+/* Connect + HTTP-open a URL (redirects followed, headers parsed).
+ * On success the body framing is known: s->finite/content_left say
+ * whether this is a file over HTTP (Content-Length) or a live
+ * stream (chunked/identity). The caller then either downloads the
+ * finite body (audio_decoder_open) or primes the MP3 stream. */
+static stream_decoder_t *stream_connect_new(const char *url, char *err,
+                                            size_t err_cap) {
   stream_decoder_t *s = calloc(1, sizeof(*s));
   if (s == NULL) {
     set_err(err, err_cap, "out of memory");
@@ -1429,6 +1434,15 @@ static stream_decoder_t *stream_open(const char *url, audio_format_info_t *info,
     stream_free(s);
     return NULL;
   }
+  return s;
+}
+
+/* Prime a connected live stream: decode the first MP3 frame so PLAY
+ * reports the real rate/channels and fails fast on a non-MP3 body.
+ * Returns 0 on success (info filled, duration 0 = live), -1 with
+ * err filled (the caller frees s). */
+static int stream_prime(stream_decoder_t *s, audio_format_info_t *info,
+                        char *err, size_t err_cap) {
   /* Prime: decode the first frame so PLAY reports the real rate /
    * channels and fails fast on a non-MP3 body (an HTML error page
    * with HTTP 200, an AAC stream, ...). The decoded PCM stays in
@@ -1445,20 +1459,17 @@ static stream_decoder_t *stream_open(const char *url, audio_format_info_t *info,
       continue;
     if (rc < 0) {
       set_err(err, err_cap, s->last_error);
-      stream_free(s);
-      return NULL;
+      return -1;
     }
     if (s->buf_len > 65536) {
       set_err(err, err_cap, "unsupported stream format (only MP3 streams play)");
-      stream_free(s);
-      return NULL;
+      return -1;
     }
     int frc = stream_fill(s);
     if (frc == -2) {
       if (++stalls > 3) {
         set_err(err, err_cap, "stream stalled before sending audio");
-        stream_free(s);
-        return NULL;
+        return -1;
       }
       continue;
     }
@@ -1466,8 +1477,7 @@ static stream_decoder_t *stream_open(const char *url, audio_format_info_t *info,
       set_err(err, err_cap,
               frc == 0 ? "stream ended before sending audio"
                        : "stream connection lost before sending audio");
-      stream_free(s);
-      return NULL;
+      return -1;
     }
   }
   snprintf(info->format, sizeof(info->format), "mp3");
@@ -1476,7 +1486,88 @@ static stream_decoder_t *stream_open(const char *url, audio_format_info_t *info,
   info->total_frames = 0; /* live */
   info->duration_sec = 0.0;
   s->last_error[0] = '\0';
-  return s;
+  return 0;
+}
+
+/* Finite remote file (Tokrah music / voice notes / gift sounds): a
+ * Content-Length body is a file over HTTP, not radio. Download it
+ * to a temp file and play it through the file decoders, so every
+ * format works (m4a included — the live path is MP3-only) with a
+ * real duration, seek, and pause-freeze. Bounded: at most 64 MiB,
+ * at most ~25 s (inside the host client's 30 s PLAY timeout), a
+ * 10 s stall fails cleanly. On success returns 0 and path_out
+ * holds the temp path (caller unlinks after close); the transport
+ * is consumed either way. */
+#define FINITE_DOWNLOAD_MAX_BYTES (64 * 1024 * 1024)
+#define FINITE_DOWNLOAD_DEADLINE_SEC 25
+
+static int stream_download_finite(stream_decoder_t *s, char *path_out,
+                                  size_t path_cap, char *err, size_t err_cap) {
+  const char *tmpdir = getenv("TMPDIR");
+  if (tmpdir == NULL || tmpdir[0] == '\0')
+    tmpdir = "/tmp";
+  if (snprintf(path_out, path_cap, "%s/sevyn-audio-XXXXXX", tmpdir) >=
+      (int)path_cap) {
+    set_err(err, err_cap, "temp path too long for remote audio download");
+    return -1;
+  }
+  int fd = mkstemp(path_out);
+  if (fd < 0) {
+    set_err(err, err_cap, "cannot create temp file for remote audio");
+    return -1;
+  }
+  FILE *f = fdopen(fd, "wb");
+  if (f == NULL) {
+    close(fd);
+    unlink(path_out);
+    set_err(err, err_cap, "cannot create temp file for remote audio");
+    return -1;
+  }
+  struct timespec started;
+  clock_gettime(CLOCK_MONOTONIC, &started);
+  uint8_t buf[32768];
+  int stalls = 0;
+  for (;;) {
+    int rc = stream_body_read(s, buf, sizeof(buf));
+    if (rc == 0)
+      break; /* clean end of the finite body */
+    if (rc == -2) {
+      if (++stalls > STREAM_STALL_LIMIT) {
+        set_err(err, err_cap, "remote audio download stalled");
+        fclose(f);
+        unlink(path_out);
+        return -1;
+      }
+      continue;
+    }
+    if (rc < 0) {
+      set_err(err, err_cap, "remote audio download failed");
+      fclose(f);
+      unlink(path_out);
+      return -1;
+    }
+    stalls = 0;
+    if (fwrite(buf, 1, (size_t)rc, f) != (size_t)rc) {
+      set_err(err, err_cap, "cannot write temp file for remote audio");
+      fclose(f);
+      unlink(path_out);
+      return -1;
+    }
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    if (now.tv_sec - started.tv_sec > FINITE_DOWNLOAD_DEADLINE_SEC) {
+      set_err(err, err_cap, "remote audio download timed out");
+      fclose(f);
+      unlink(path_out);
+      return -1;
+    }
+  }
+  if (fclose(f) != 0) {
+    unlink(path_out);
+    set_err(err, err_cap, "cannot write temp file for remote audio");
+    return -1;
+  }
+  return 0;
 }
 
 static int stream_read(stream_decoder_t *s, int16_t *out, size_t frames) {
@@ -1571,6 +1662,7 @@ struct audio_decoder {
     stream_decoder_t *stream;
   } u;
   FILE *f; /* owned by wav only; others use their own handle */
+  char *temp_path; /* downloaded finite remote file; unlinked on close */
 };
 
 static int sniff_format(FILE *f, char *format_out) {
@@ -1619,21 +1711,54 @@ static int sniff_format(FILE *f, char *format_out) {
   return -1;
 }
 
+static audio_decoder_t *open_file_decoder(const char *path, char *err,
+                                          size_t err_cap);
+
 audio_decoder_t *audio_decoder_open(const char *path, char *err, size_t err_cap) {
   if (audio_decoder_is_stream_url(path)) {
+    stream_decoder_t *s = stream_connect_new(path, err, err_cap);
+    if (s == NULL)
+      return NULL;
+    if (s->finite && s->content_left > 0 &&
+        s->content_left <= FINITE_DOWNLOAD_MAX_BYTES) {
+      /* A file over HTTP: download + file decoders (see
+       * stream_download_finite). */
+      char temp_path[512];
+      int rc = stream_download_finite(s, temp_path, sizeof(temp_path), err,
+                                      err_cap);
+      stream_free(s);
+      if (rc != 0)
+        return NULL;
+      audio_decoder_t *d = open_file_decoder(temp_path, err, err_cap);
+      if (d == NULL) {
+        unlink(temp_path);
+        return NULL;
+      }
+      d->temp_path = strdup(temp_path);
+      if (d->temp_path == NULL)
+        unlink(temp_path); /* plays, but the temp file leaks until reboot */
+      return d;
+    }
     audio_decoder_t *d = calloc(1, sizeof(*d));
     if (d == NULL) {
+      stream_free(s);
       set_err(err, err_cap, "out of memory");
       return NULL;
     }
     d->kind = DEC_STREAM;
-    d->u.stream = stream_open(path, &d->info, err, err_cap);
-    if (d->u.stream == NULL) {
+    d->u.stream = s;
+    if (stream_prime(s, &d->info, err, err_cap) != 0) {
+      stream_free(s);
       free(d);
       return NULL;
     }
     return d;
   }
+  return open_file_decoder(path, err, err_cap);
+}
+
+static audio_decoder_t *open_file_decoder(const char *path, char *err,
+                                          size_t err_cap) {
   FILE *f = fopen(path, "rb");
   if (f == NULL) {
     set_err(err, err_cap, "audio file not found");
@@ -1904,6 +2029,10 @@ void audio_decoder_close(audio_decoder_t *d) {
   case DEC_STREAM:
     stream_free(d->u.stream);
     break;
+  }
+  if (d->temp_path != NULL) {
+    unlink(d->temp_path);
+    free(d->temp_path);
   }
   free(d);
 }

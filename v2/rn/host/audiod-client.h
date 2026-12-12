@@ -48,6 +48,11 @@ class AudiodClient {
  public:
   static constexpr const char* kDefaultSocketPath = "/run/sevyn-audio.sock";
   static constexpr int kDefaultTimeoutMs = 5000;
+  // PLAY of a remote URL may download a finite file body first
+  // (audiod caps that at ~25 s), so play() waits longer than the
+  // other verbs; a 5 s timeout would report failure while the
+  // daemon goes on to start the track anyway.
+  static constexpr int kPlayTimeoutMs = 30000;
 
   // Socket path from SEVYN_AUDIO_SOCK when set, else the default.
   static std::string defaultSocketPath();
@@ -80,6 +85,7 @@ class AudiodClient {
  private:
   // One line out, one reply line back (or a synthesized error line).
   std::string roundtrip(const std::string& line) const;
+  std::string roundtrip(const std::string& line, int timeoutMs) const;
 
   std::string socketPath_;
   int timeoutMs_;
