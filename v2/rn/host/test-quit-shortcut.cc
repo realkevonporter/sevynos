@@ -16,8 +16,10 @@
 //      Alt+F4 would be ignored entirely.
 //   5. Neighbour chords are untouched: Alt+Q, Super+F4, Ctrl+F4,
 //      Ctrl+Q, Alt+Tab, Alt+Enter, Super+Tab and the other F-keys
-//      all forward normally. Alt+Tab is window switching, a later
-//      unit — it must not quit.
+//      all forward normally. Alt+Tab / Super+Tab are the Genesis
+//      switcher chords (C6, gap unit 22), claimed by the
+//      compositor before any client — at the host they must
+//      forward, never quit.
 //   6. Extra modifiers do not block the chord (Alt+Shift+F4 still
 //      quits), and a held-chord repeat still quits.
 //
@@ -169,7 +171,7 @@ int main() {
     check(quitShortcutAction(16, true, m, true) == QuitAction::kForward,
           "neighbours: Alt+Q forwards (not a quit chord)");
     check(quitShortcutAction(15, true, m, true) == QuitAction::kForward,
-          "neighbours: Alt+Tab forwards (window switching, later unit)");
+          "neighbours: Alt+Tab forwards (Genesis switcher chord)");
     check(quitShortcutAction(28, true, m, true) == QuitAction::kForward,
           "neighbours: Alt+Enter forwards");
     check(quitShortcutAction(59, true, m, true) == QuitAction::kForward,
@@ -181,7 +183,7 @@ int main() {
     check(quitShortcutAction(62, true, m, true) == QuitAction::kForward,
           "neighbours: Super+F4 forwards (not a quit chord)");
     check(quitShortcutAction(15, true, m, true) == QuitAction::kForward,
-          "neighbours: Super+Tab forwards");
+          "neighbours: Super+Tab forwards (Genesis switcher chord)");
     check(quitShortcutAction(28, true, m, true) == QuitAction::kForward,
           "neighbours: Super+Enter forwards");
     m.onKey(125, false);
