@@ -44,6 +44,21 @@
  *                       The ring is videod-owned: audiod opens the
  *                       existing segment, never creates or unlinks it.
  *   VIDEOSTOP         stop video playout (the ring stays mapped)
+ *   OUTPUT <LOCAL|CAST|BOTH>
+ *                     where decoded PCM goes: ALSA only (default),
+ *                     cast tap only (local silent), or both.
+ *                     CAST works with no audio device at all.
+ *   TAP               subscribe to the cast PCM tap (castd): after
+ *                     the JSON reply the connection carries framed
+ *                     binary chunks [u32le len][u32le type]
+ *                     [u64le positionFrames][payload]: type 0 PCM
+ *                     (s16le, track rate/channels, pre-volume),
+ *                     1 format (u32le rate, u32le channels, path),
+ *                     2 flush (seek/track change), 3 EOF/stop,
+ *                     4 paused, 5 resumed. One subscriber; a new
+ *                     TAP replaces the old. A subscriber that
+ *                     stops reading is dropped, never stalls
+ *                     playback.
  *   SHUTDOWN          clean exit (tests)
  *
  * Error codes are stable strings the RN layer switches on:
@@ -92,6 +107,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <poll.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -162,9 +178,80 @@ typedef struct playback_state {
   int volume;                 /* 0..100, software (per-app) level */
   int mixer_volume;           /* 0..100, hardware Master level */
   bool device_available;      /* startup probe result */
+  int output_mode;            /* 0 LOCAL, 1 CAST, 2 BOTH */
 } playback_state_t;
 
 static playback_state_t g_st;
+
+/* Cast PCM tap (see TAP in the header). Guarded by g_tap_mu; sends
+ * never hold g_st.mu and never block playback for long: a wedged
+ * subscriber is dropped (castd sees EOF and reports it). */
+static pthread_mutex_t g_tap_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_tap_fd = -1;
+
+#define TAP_PCM 0
+#define TAP_FORMAT 1
+#define TAP_FLUSH 2
+#define TAP_EOF 3
+#define TAP_PAUSED 4
+#define TAP_RESUMED 5
+
+static void tap_drop_locked(void) {
+  if (g_tap_fd >= 0)
+    close(g_tap_fd);
+  g_tap_fd = -1;
+}
+
+static void tap_send(uint32_t type, uint64_t position_frames,
+                     const void *payload, uint32_t len) {
+  pthread_mutex_lock(&g_tap_mu);
+  if (g_tap_fd < 0) {
+    pthread_mutex_unlock(&g_tap_mu);
+    return;
+  }
+  uint8_t header[16];
+  memcpy(header, &len, 4);
+  memcpy(header + 4, &type, 4);
+  memcpy(header + 8, &position_frames, 8);
+  const uint8_t *parts[2] = {header, (const uint8_t *)payload};
+  size_t part_len[2] = {sizeof(header), len};
+  for (int part = 0; part < 2; part++) {
+    size_t sent = 0;
+    while (sent < part_len[part]) {
+      struct pollfd pfd = {.fd = g_tap_fd, .events = POLLOUT};
+      if (poll(&pfd, 1, 250) <= 0) {
+        tap_drop_locked();
+        pthread_mutex_unlock(&g_tap_mu);
+        log_line("cast tap subscriber dropped (not reading)");
+        return;
+      }
+      ssize_t n = send(g_tap_fd, parts[part] + sent, part_len[part] - sent,
+                       MSG_NOSIGNAL);
+      if (n <= 0) {
+        if (errno == EINTR)
+          continue;
+        tap_drop_locked();
+        pthread_mutex_unlock(&g_tap_mu);
+        return;
+      }
+      sent += (size_t)n;
+    }
+  }
+  pthread_mutex_unlock(&g_tap_mu);
+}
+
+static void tap_send_format(const audio_format_info_t *info, const char *path) {
+  uint8_t payload[8 + 1024];
+  uint32_t rate = info->sample_rate;
+  uint32_t channels = info->channels;
+  memcpy(payload, &rate, 4);
+  memcpy(payload + 4, &channels, 4);
+  size_t path_len = path ? strlen(path) : 0;
+  if (path_len > 1024)
+    path_len = 1024;
+  memcpy(payload + 8, path ? path : "", path_len);
+  tap_send(TAP_FORMAT, 0, payload, (uint32_t)(8 + path_len));
+}
 
 /* ------------------------------------------------------------------ */
 /* live audio (calls) — mic capture + remote-audio playout            */
@@ -446,7 +533,9 @@ static void *playback_thread(void *arg) {
     if (got == 0) {
       /* Clean EOF: drain the hardware buffer, then report ended at
        * exactly duration. */
-      snd_pcm_drain(pcm);
+      if (pcm != NULL)
+        snd_pcm_drain(pcm);
+      tap_send(TAP_EOF, g_st.frames_written, NULL, 0);
       pthread_mutex_lock(&g_st.mu);
       if (info.total_frames != 0)
         g_st.frames_played = info.total_frames;
@@ -460,6 +549,34 @@ static void *playback_thread(void *arg) {
       break;
     }
 
+    /* Cast tap gets pre-volume PCM (speaker volume is the
+     * receiver's own); local volume scaling must not leak into it. */
+    {
+      pthread_mutex_lock(&g_st.mu);
+      uint64_t tap_pos = g_st.frames_written;
+      int output_mode = g_st.output_mode;
+      pthread_mutex_unlock(&g_st.mu);
+      tap_send(TAP_PCM, tap_pos, buf,
+               (uint32_t)(got * info.channels * sizeof(int16_t)));
+      if (output_mode == 1 || pcm == NULL) {
+        /* CAST output: no ALSA write; pacing below still applies,
+         * position is frames handed to the tap. */
+        pthread_mutex_lock(&g_st.mu);
+        g_st.frames_written += (uint64_t)got;
+        g_st.frames_played = g_st.frames_written;
+        bool stop = g_st.stop_requested || generation != g_st.generation;
+        pthread_mutex_unlock(&g_st.mu);
+        if (stop)
+          break;
+        pthread_mutex_lock(&g_st.mu);
+        uint64_t written_cast = g_st.frames_written;
+        bool keep = pace_wait_locked(written_cast, info.sample_rate, &started_at);
+        pthread_mutex_unlock(&g_st.mu);
+        if (!keep)
+          break;
+        continue;
+      }
+    }
     apply_volume(buf, (size_t)got * info.channels, volume);
     int16_t *p = buf;
     int remaining = got;
@@ -1317,7 +1434,8 @@ static void status_json_locked(char *out, size_t cap) {
              "\"error\":\"%s\","
              "\"micStreaming\":%s,\"micRate\":%d,\"micFrames\":%llu,"
              "\"liveStreaming\":%s,\"liveFrames\":%llu,\"liveUnderruns\":%llu,"
-             "\"videoStreaming\":%s,\"videoFrames\":%llu,\"videoUnderruns\":%llu}\n",
+             "\"videoStreaming\":%s,\"videoFrames\":%llu,\"videoUnderruns\":%llu,"
+             "\"output\":\"%s\",\"castTap\":%s}\n",
              g_st.device_available ? "true" : "false",
              g_st.playing ? "true" : "false", g_st.paused ? "true" : "false",
              state_position_sec_locked(), state_duration_sec_locked(), g_st.volume,
@@ -1330,7 +1448,9 @@ static void status_json_locked(char *out, size_t cap) {
              (unsigned long long)live_underruns,
              video_streaming ? "true" : "false",
              (unsigned long long)video_frames,
-             (unsigned long long)video_underruns);
+             (unsigned long long)video_underruns,
+             g_st.output_mode == 1 ? "cast" : g_st.output_mode == 2 ? "both" : "local",
+             g_tap_fd >= 0 ? "true" : "false");
   } else {
     snprintf(out, cap,
              "{\"ok\":true,\"available\":%s,\"playing\":false,\"paused\":false,"
@@ -1338,7 +1458,8 @@ static void status_json_locked(char *out, size_t cap) {
              "\"track\":null,\"error\":\"%s\","
              "\"micStreaming\":%s,\"micRate\":%d,\"micFrames\":%llu,"
              "\"liveStreaming\":%s,\"liveFrames\":%llu,\"liveUnderruns\":%llu,"
-             "\"videoStreaming\":%s,\"videoFrames\":%llu,\"videoUnderruns\":%llu}\n",
+             "\"videoStreaming\":%s,\"videoFrames\":%llu,\"videoUnderruns\":%llu,"
+             "\"output\":\"%s\",\"castTap\":%s}\n",
              g_st.device_available ? "true" : "false", g_st.volume,
              g_st.mixer_volume, err_esc,
              mic_streaming ? "true" : "false", mic_rate,
@@ -1348,7 +1469,9 @@ static void status_json_locked(char *out, size_t cap) {
              (unsigned long long)live_underruns,
              video_streaming ? "true" : "false",
              (unsigned long long)video_frames,
-             (unsigned long long)video_underruns);
+             (unsigned long long)video_underruns,
+             g_st.output_mode == 1 ? "cast" : g_st.output_mode == 2 ? "both" : "local",
+             g_tap_fd >= 0 ? "true" : "false");
   }
 }
 
@@ -1399,7 +1522,7 @@ static void cmd_play(const char *path, char *out, size_t cap) {
   const audio_format_info_t *info = audio_decoder_info(dec);
 
   pthread_mutex_lock(&g_st.mu);
-  if (!g_st.device_available) {
+  if (!g_st.device_available && g_st.output_mode != 1) {
     pthread_mutex_unlock(&g_st.mu);
     audio_decoder_close(dec);
     fail_json(out, cap, "no-audio-device",
@@ -1409,7 +1532,7 @@ static void cmd_play(const char *path, char *out, size_t cap) {
   stop_playback_locked();
   char aerr[256];
   snd_pcm_t *pcm = NULL;
-  int arc = alsa_open(&pcm, info, aerr, sizeof(aerr));
+  int arc = g_st.output_mode == 1 ? 0 : alsa_open(&pcm, info, aerr, sizeof(aerr));
   if (arc != 0) {
     pthread_mutex_unlock(&g_st.mu);
     audio_decoder_close(dec);
@@ -1445,6 +1568,15 @@ static void cmd_play(const char *path, char *out, size_t cap) {
   }
   log_line("play %s (%s, %u Hz, %u ch, %.1fs)", path, info->format,
            info->sample_rate, info->channels, info->duration_sec);
+  {
+    audio_format_info_t tap_info = *info;
+    char tap_path[1024];
+    snprintf(tap_path, sizeof(tap_path), "%s", path);
+    pthread_mutex_unlock(&g_st.mu);
+    tap_send(TAP_FLUSH, 0, NULL, 0);
+    tap_send_format(&tap_info, tap_path);
+    pthread_mutex_lock(&g_st.mu);
+  }
   status_json_locked(out, cap);
   pthread_mutex_unlock(&g_st.mu);
 }
@@ -1463,6 +1595,7 @@ static void cmd_pause(char *out, size_t cap) {
   }
   status_json_locked(out, cap);
   pthread_mutex_unlock(&g_st.mu);
+  tap_send(TAP_PAUSED, 0, NULL, 0);
 }
 
 static void cmd_resume(char *out, size_t cap) {
@@ -1480,12 +1613,33 @@ static void cmd_resume(char *out, size_t cap) {
   }
   status_json_locked(out, cap);
   pthread_mutex_unlock(&g_st.mu);
+  tap_send(TAP_RESUMED, 0, NULL, 0);
 }
 
 static void cmd_stop(char *out, size_t cap) {
   pthread_mutex_lock(&g_st.mu);
   stop_playback_locked();
   log_line("stop");
+  status_json_locked(out, cap);
+  pthread_mutex_unlock(&g_st.mu);
+  tap_send(TAP_EOF, 0, NULL, 0);
+}
+
+static void cmd_output(const char *arg, char *out, size_t cap) {
+  int mode;
+  if (arg != NULL && strcmp(arg, "LOCAL") == 0)
+    mode = 0;
+  else if (arg != NULL && strcmp(arg, "CAST") == 0)
+    mode = 1;
+  else if (arg != NULL && strcmp(arg, "BOTH") == 0)
+    mode = 2;
+  else {
+    fail_json(out, cap, "bad-argument", "OUTPUT requires LOCAL, CAST or BOTH");
+    return;
+  }
+  pthread_mutex_lock(&g_st.mu);
+  g_st.output_mode = mode;
+  log_line("output %s", arg);
   status_json_locked(out, cap);
   pthread_mutex_unlock(&g_st.mu);
 }
@@ -1563,7 +1717,7 @@ static void cmd_seek(const char *arg, char *out, size_t cap) {
   }
   char aerr[256];
   snd_pcm_t *new_pcm = NULL;
-  int arc = alsa_open(&new_pcm, &info, aerr, sizeof(aerr));
+  int arc = g_st.output_mode == 1 ? 0 : alsa_open(&new_pcm, &info, aerr, sizeof(aerr));
   if (arc != 0) {
     /* Decoder is seeked; keep the track loaded but stopped so a
      * later PLAY is clean. */
@@ -1590,9 +1744,16 @@ static void cmd_seek(const char *arg, char *out, size_t cap) {
     fail_json(out, cap, "decode-error", "cannot restart playback thread");
     return;
   }
-  (void)path;
   (void)volume;
   log_line("seek %.3fs", seconds);
+  {
+    char tap_path[1024];
+    snprintf(tap_path, sizeof(tap_path), "%s", path ? path : "");
+    pthread_mutex_unlock(&g_st.mu);
+    tap_send(TAP_FLUSH, frame, NULL, 0);
+    tap_send_format(&info, tap_path);
+    pthread_mutex_lock(&g_st.mu);
+  }
   status_json_locked(out, cap);
   pthread_mutex_unlock(&g_st.mu);
 }
@@ -1812,6 +1973,8 @@ static int dispatch_line(const char *line, char *out, size_t cap) {
     cmd_volume(arg, out, cap);
   else if (strcmp(cmd, "MIXERVOLUME") == 0)
     cmd_mixervolume(arg, out, cap);
+  else if (strcmp(cmd, "OUTPUT") == 0)
+    cmd_output(arg, out, cap);
   else if (strcmp(cmd, "SCAN") == 0)
     cmd_scan(arg, out, cap);
   else if (strcmp(cmd, "MICSTART") == 0)
@@ -1863,6 +2026,41 @@ static void *client_thread(void *arg) {
                         "\"code\":\"bad-argument\"}\n";
       (void)!write(fd, err, strlen(err));
       continue;
+    }
+    if (strcmp(line, "TAP") == 0) {
+      /* Cast PCM tap subscription: reply, register a dup of this
+       * fd as the tap, then hold the connection until the
+       * subscriber goes away. Playback data flows via tap_send. */
+      const char *ok = "{\"ok\":true,\"tap\":true}\n";
+      (void)!write(fd, ok, strlen(ok));
+      int tap_fd = dup(fd);
+      if (tap_fd >= 0) {
+        pthread_mutex_lock(&g_tap_mu);
+        tap_drop_locked();
+        g_tap_fd = tap_fd;
+        pthread_mutex_unlock(&g_tap_mu);
+        log_line("cast tap subscribed");
+        /* Announce the current track format, if any. */
+        pthread_mutex_lock(&g_st.mu);
+        bool have_track = g_st.path != NULL;
+        audio_format_info_t tap_info = g_st.info;
+        char tap_path[1024] = "";
+        if (have_track)
+          snprintf(tap_path, sizeof(tap_path), "%s", g_st.path);
+        pthread_mutex_unlock(&g_st.mu);
+        if (have_track)
+          tap_send_format(&tap_info, tap_path);
+      }
+      /* Block until EOF (subscriber disconnect / drop). */
+      char sink[256];
+      while (read(fd, sink, sizeof(sink)) > 0) {
+      }
+      pthread_mutex_lock(&g_tap_mu);
+      if (g_tap_fd == tap_fd)
+        tap_drop_locked();
+      pthread_mutex_unlock(&g_tap_mu);
+      log_line("cast tap unsubscribed");
+      break;
     }
     int should_exit = dispatch_line(line, reply, sizeof(reply));
     (void)!write(fd, reply, strlen(reply));
