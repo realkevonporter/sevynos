@@ -4,7 +4,13 @@
  *   - seeds the registry from pristine on first boot (registry.json
  *     missing => fresh image; a registry that exists — even an empty
  *     one — is never re-seeded, so a deleted stock app stays deleted
- *     until the user reinstalls it from pristine),
+ *     until the user reinstalls it from pristine). On later boots it
+ *     runs the loader's refresh-pristine: installed stock apps whose
+ *     pristine bundle is newer (version,build) — e.g. after an OS
+ *     update — are refreshed in place; never a downgrade, never a
+ *     resurrection, user data under /data untouched. This is what
+ *     lets a newer image Store replace an installed Store that
+ *     could not update itself (the bootstrap trap),
  *   - serves the app socket /run/sevyn-apps.sock for the shell host
  *     (LIST / LAUNCH / CLOSE / FOCUS / INSTALL / UNINSTALL /
  *     REINSTALL / SUBSCRIBE for EVENT lines),
@@ -1447,7 +1453,15 @@ static void seed_from_pristine(void)
     char *reg = path_join(g_apps_dir, "registry.json");
     if (reg && file_exists(reg)) {
         free(reg);
-        return; /* not a fresh image: never re-seed */
+        /* Not a fresh image: never re-seed (deleted stays deleted),
+         * but refresh installed stock apps the image now carries
+         * newer — the OS-update path, Store included. */
+        setenv("SEVYN_ALLOW_VOLATILE_INSTALL", "1", 1);
+        char *argv[] = { (char *)g_loader, "refresh-pristine", NULL };
+        int rc = run_loader(argv, NULL);
+        unsetenv("SEVYN_ALLOW_VOLATILE_INSTALL");
+        log_line("APPD pristine refresh rc=%d", rc);
+        return;
     }
     free(reg);
     if (mkdir_p(g_apps_dir) != 0) {

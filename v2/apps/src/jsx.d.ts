@@ -28,6 +28,8 @@ declare global {
     id: string;
     name: string;
     version: string;
+    // Manifest build counter (0/absent on old bundles/registries).
+    build?: number;
     color: string;
     glyph: string;
     system: boolean;

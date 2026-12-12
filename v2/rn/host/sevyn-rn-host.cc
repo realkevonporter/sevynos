@@ -2973,6 +2973,7 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
              o.setProperty(rt, "id", apps[i].id.c_str());
              o.setProperty(rt, "name", apps[i].name.c_str());
              o.setProperty(rt, "version", apps[i].version.c_str());
+             o.setProperty(rt, "build", (double)apps[i].build);
              o.setProperty(rt, "color", apps[i].color.c_str());
              o.setProperty(rt, "glyph", apps[i].glyph.c_str());
              o.setProperty(rt, "system", apps[i].system);

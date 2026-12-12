@@ -154,7 +154,12 @@ OVERRIDES = {
     # so it holds cli.exec. It is a stock app, NOT a protected system
     # app — but it is signed with the image key so the loader trusts
     # it as stock (system stays False, protected stays False).
-    "store": {"permissions": ["cli.exec"], "sign": True},
+    # Version/build match the Store catalog entry (1.0.2 build 2):
+    # pristine must never look older than the catalog, or
+    # refresh-pristine / reinstall would silently downgrade the
+    # Store. Bump both together when republishing the Store.
+    "store": {"permissions": ["cli.exec"], "sign": True,
+              "version": "1.0.2", "build": 2},
 }
 
 
@@ -384,6 +389,7 @@ def main():
                 "id": app["id"],
                 "name": app["name"],
                 "version": ov.get("version", "1.0.0"),
+                "build": ov.get("build", 0),
                 "entry": "native" if ov.get("native") else "app.hbc",
                 "color": app["color"],
                 "glyph": app["glyph"],

@@ -166,6 +166,39 @@ export function installSource(
   return "unavailable";
 }
 
+/** Dotted-version compare: >0 when a is newer, <0 when older, 0 when equal. */
+export function compareVersions(a: string, b: string): number {
+  const pa = a.split(".");
+  const pb = b.split(".");
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    const na = parseInt(pa[i] ?? "0", 10);
+    const nb = parseInt(pb[i] ?? "0", 10);
+    const va = Number.isNaN(na) ? 0 : na;
+    const vb = Number.isNaN(nb) ? 0 : nb;
+    if (va !== vb) return va - vb;
+  }
+  return 0;
+}
+
+/**
+ * Build-aware update check: (version, build) lexicographic. A
+ * build-only republish (same version, higher build — the Tokrah
+ * 1.0.3 builds 16->22 trap) IS an update. Missing build counts as
+ * 0 on both sides, so an old installed bundle with no build field
+ * still sees a catalog build>0 as an update (the bootstrap path),
+ * and a catalog entry with no build never spuriously updates.
+ */
+export function updateAvailable(
+  catalog: { readonly version: string; readonly build?: number },
+  installed: { readonly version: string; readonly build?: number } | undefined,
+): boolean {
+  if (installed === undefined) return false;
+  const byVersion = compareVersions(catalog.version, installed.version);
+  if (byVersion !== 0) return byVersion > 0;
+  return (catalog.build ?? 0) > (installed.build ?? 0);
+}
+
 export type DownloadResult =
   { ok: true; path: string; info: VerifyInfo } | { ok: false; error: string };
 

@@ -23,6 +23,7 @@ struct AppInfo {
   std::string id;
   std::string name;
   std::string version;
+  long build = 0;  // manifest build counter; 0 when absent
   std::string color;
   std::string glyph;
   bool system = false;

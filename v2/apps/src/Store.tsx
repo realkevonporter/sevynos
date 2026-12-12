@@ -55,6 +55,7 @@ import {
   downloadAndVerify,
   downloadCommand,
   installSource,
+  updateAvailable as catalogUpdateAvailable,
   readCachedIconIds,
   resolveCatalogUrl,
   iconCachePath,
@@ -76,6 +77,8 @@ export interface CatalogApp {
   id: string;
   name: string;
   version: string;
+  /** Monotonic republish counter within a version; 0 when absent. */
+  build: number;
   description: string;
   category: string;
   icon: string;
@@ -138,6 +141,10 @@ export function parseCatalog(text: string): CatalogResult {
     const id = asString(entry.id);
     const name = asString(entry.name);
     const version = asString(entry.version);
+    const build =
+      typeof entry.build === "number" && Number.isInteger(entry.build) && entry.build >= 0
+        ? entry.build
+        : 0;
     const description = asString(entry.description);
     const category = asString(entry.category);
     const icon = asString(entry.icon);
@@ -165,6 +172,7 @@ export function parseCatalog(text: string): CatalogResult {
       id,
       name,
       version,
+      build,
       description,
       category,
       icon,
@@ -207,20 +215,7 @@ export function parseFetchReply(code: number, out: string): CatalogResult {
   return parseCatalog(out.slice(secondNl + 1));
 }
 
-/** Dotted-version compare: >0 when a is newer, <0 when older, 0 when equal. */
-export function compareVersions(a: string, b: string): number {
-  const pa = a.split(".");
-  const pb = b.split(".");
-  const len = Math.max(pa.length, pb.length);
-  for (let i = 0; i < len; i++) {
-    const na = parseInt(pa[i] ?? "0", 10);
-    const nb = parseInt(pb[i] ?? "0", 10);
-    const va = Number.isNaN(na) ? 0 : na;
-    const vb = Number.isNaN(nb) ? 0 : nb;
-    if (va !== vb) return va - vb;
-  }
-  return 0;
-}
+export { compareVersions } from "./store-download";
 
 /** The pristine bundle path for a stock app id. */
 export function pristinePath(appId: string): string {
@@ -365,8 +360,7 @@ export function Store(): React.ReactElement {
   }
 
   function updateAvailable(app: CatalogApp): boolean {
-    const found = installedFor(app);
-    return found !== undefined && compareVersions(app.version, found.version) > 0;
+    return catalogUpdateAvailable(app, installedFor(app));
   }
 
   // Install from pristine (the Files flow, unchanged) — only the

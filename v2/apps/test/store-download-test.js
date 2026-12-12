@@ -147,6 +147,26 @@ check(
   },
 );
 
+check("updateAvailable is build-aware (version, build)", () => {
+  const u = dl.updateAvailable;
+  // Build-only republish is an update (Tokrah 1.0.3 b16 -> b22 trap).
+  assert.equal(u({ version: "1.0.3", build: 22 }, { version: "1.0.3", build: 16 }), true);
+  assert.equal(
+    u({ version: "1.0.3", build: 22 }, { version: "1.0.3", build: 22 }),
+    false,
+  );
+  // Bootstrap: installed bundle predates build field, catalog has one.
+  assert.equal(u({ version: "1.0.2", build: 2 }, { version: "1.0.0" }), true);
+  assert.equal(u({ version: "1.0.2", build: 2 }, { version: "1.0.2" }), true);
+  // Version dominates build both ways; no downgrade offered.
+  assert.equal(u({ version: "2.0.0", build: 1 }, { version: "1.9.9", build: 99 }), true);
+  assert.equal(u({ version: "1.0.0", build: 99 }, { version: "1.0.1", build: 1 }), false);
+  // No build anywhere: old behaviour.
+  assert.equal(u({ version: "1.0.1" }, { version: "1.0.0" }), true);
+  assert.equal(u({ version: "1.0.0" }, { version: "1.0.0" }), false);
+  assert.equal(u({ version: "1.0.0", build: 5 }, undefined), false);
+});
+
 check("readCachedIconIds parses the files list", () => {
   const exec = () => ({
     code: 0,
