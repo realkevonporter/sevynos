@@ -152,6 +152,11 @@ class RuntimeControlServer {
   // the display ops, serialised through bridgeMutex_ the same way.
   // The mini player uses both on mount (AOT + its compact size).
   bool windowAlwaysOnTop(bool alwaysOnTop, std::string& error);
+  // Text input (gap unit 18): the bridge text-input-active op,
+  // addressed to this host's own session. Same true/false +
+  // `error` contract as the window ops, serialised through
+  // bridgeMutex_ the same way.
+  bool textInputActive(bool active, std::string& error);
   bool windowResize(int w, int h, std::string& error);
 
   // The current adopted state as one status line ("embedded: yes

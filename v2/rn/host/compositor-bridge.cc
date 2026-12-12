@@ -467,6 +467,17 @@ bool CompositorBridge::windowAlwaysOnTop(const std::string& session,
   return sendOp("window-always-on-top", json, error);
 }
 
+// Text input (gap unit 18, Genesis `window_ops.rs` +
+// `shortcuts.rs`). The session is the fixed "runtime:<pid>" token
+// (no escaping needed — the same fixed token the adopt op sends).
+bool CompositorBridge::textInputActive(const std::string& session,
+                                       bool active, std::string& error) {
+  std::string json = "{\"v\":1,\"op\":\"text-input-active\",\"session\":\"" +
+                     session + "\",\"active\":" +
+                     (active ? "true" : "false") + "}";
+  return sendOp("text-input-active", json, error);
+}
+
 bool CompositorBridge::windowResize(const std::string& session, int w, int h,
                                     std::string& error) {
   char buf[256];

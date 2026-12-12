@@ -154,6 +154,17 @@ class FabricRuntime {
   // mount but presents nothing.
   __attribute__((weak)) void setPresentCallback(PresentCallback callback);
 
+  // Called when the focused TextInput changes (gap unit 18): the
+  // host uses it to record whether this window has a focused text
+  // field with the compositor (`text-input-active`), so Ctrl+arrows
+  // word-jump instead of snapping the window. Set by the host
+  // right after createFabricRuntime returns, next to
+  // setPresentCallback; until then no notification fires. Must be
+  // called on the JS thread (the focus paths run there).
+  using TextInputActiveCallback = std::function<void(bool)>;
+  __attribute__((weak)) void setTextInputActiveCallback(
+      TextInputActiveCallback callback);
+
   // Feed one raw Genesis pointer event to Fabric (B1c, press only).
   // `type` is the host's pointer type ("button" / "motion" from
   // Wayland, "down" / "up" / "move" from a headless input file);

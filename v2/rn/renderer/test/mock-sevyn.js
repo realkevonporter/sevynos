@@ -774,6 +774,14 @@ const Sevyn = {
     Sevyn._windowHeight = height;
     return true;
   },
+  // Text input (gap unit 18): the host's textInputActive bridge
+  // signal — the renderer reports it on every focus change
+  // to/from a TextInput. The mock records the calls.
+  _textInputActiveCalls: [],
+  textInputActive(active) {
+    Sevyn._textInputActiveCalls.push(active);
+    return true;
+  },
   appId: "shell",
   appName: "SevynOS",
   // The file this app was launched to open (--open <path>); ""
@@ -1167,6 +1175,7 @@ const Sevyn = {
     Sevyn._overlayVisible = false;
     Sevyn._setOverlayFullscreenCalls.length = 0;
     Sevyn._overlayFullscreen = false;
+    Sevyn._textInputActiveCalls.length = 0;
     Sevyn._setWindowAlwaysOnTopCalls.length = 0;
     Sevyn._windowAlwaysOnTop = false;
     Sevyn._setWindowSizeCalls.length = 0;

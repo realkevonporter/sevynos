@@ -299,6 +299,70 @@ check("TextInput: autoFocus + placeholder + caret on mount", () => {
   );
 });
 
+check("TextInput: focus changes report text-input-active to the host", () => {
+  // Gap unit 18: focusing a TextInput reports true, leaving it
+  // reports false, so the compositor forwards Ctrl+arrows as word
+  // jumps instead of snapping the window. The autoFocus mount
+  // already focused the command input; clear that call, then Tab
+  // to the Go button (not a TextInput), Tab to the note input, and
+  // Escape to blur — the blur reports false, and the next present
+  // re-focuses the autoFocus command input (the Terminal's home
+  // state), which reports true again.
+  Sevyn._textInputActiveCalls.length = 0;
+  key(15); // Tab — focus moves to the Go button
+  assert.deepEqual(
+    Sevyn._textInputActiveCalls,
+    [false],
+    "leaving the input clears the flag",
+  );
+  key(15); // Tab — focus moves to the note input
+  assert.deepEqual(
+    Sevyn._textInputActiveCalls,
+    [false, true],
+    "focusing the second input sets the flag",
+  );
+  key(1); // Escape — blur, then autoFocus re-takes the command input
+  assert.deepEqual(
+    Sevyn._textInputActiveCalls,
+    [false, true, false, true],
+    "Escape blur clears the flag, autoFocus re-focus reports it again",
+  );
+  assert.ok(caret(), "autoFocus re-takes the command input after Escape");
+  key(15); // Tab — focus moves to the Go button again
+  assert.deepEqual(
+    Sevyn._textInputActiveCalls,
+    [false, true, false, true, false],
+    "leaving the input clears the flag again",
+  );
+  assert.equal(caret(), undefined, "caret gone once focus leaves");
+  // Click the command input to focus it again (the click-focus
+  // path reports too) — the same hit shape as the click-focus
+  // check below.
+  const hit = lastPresent().ops.find(
+    (o) =>
+      o.type === "rect" &&
+      o.nodeId != null &&
+      o.nodeId >= 0 &&
+      o.h === 32 &&
+      o.color === "#1f2937",
+  );
+  assert.ok(hit, "input hit rect exists");
+  Sevyn._handlers.pointer({
+    type: "button",
+    x: hit.x + 1,
+    y: hit.y + 1,
+    button: 1,
+    pressed: true,
+    nodeId: hit.nodeId,
+  });
+  assert.deepEqual(
+    Sevyn._textInputActiveCalls,
+    [false, true, false, true, false, true],
+    "click-focus sets the flag again",
+  );
+  assert.ok(caret(), "caret back after click-focus");
+});
+
 check("TextInput: typing appends, Shift uppercases", () => {
   key(30); // a
   assert.equal(inputValue, "a");

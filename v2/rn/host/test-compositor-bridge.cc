@@ -216,6 +216,16 @@ class FakeCompositor {
     std::lock_guard<std::mutex> lk(mutex_);
     return windowLines_;
   }
+  // Text input (gap unit 18): the flag the fake is in, and the raw
+  // text-input lines received.
+  bool textInputActive() {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return textInputActive_;
+  }
+  std::vector<std::string> textInputLines() {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return textInputLines_;
+  }
 
  private:
   void closeConn() {
@@ -398,6 +408,21 @@ class FakeCompositor {
       windowH_ = h;
       return ok;
     }
+    // Text input (gap unit 18): the flag is a JSON bool, not a
+    // string, so field() cannot read it — match the literal (the
+    // same shape as the real compositor parses). A missing flag is
+    // "malformed request".
+    if (op == "text-input-active") {
+      textInputLines_.push_back(line);
+      if (line.find("\"active\":true") == std::string::npos &&
+          line.find("\"active\":false") == std::string::npos) {
+        snprintf(buf, sizeof(buf), err.c_str(), "malformed request");
+        return buf;
+      }
+      textInputActive_ =
+          line.find("\"active\":true") != std::string::npos;
+      return ok;
+    }
     snprintf(buf, sizeof(buf), err.c_str(), "unknown op");
     return buf;
   }
@@ -484,6 +509,10 @@ class FakeCompositor {
   int windowW_ = 800;
   int windowH_ = 500;
   std::vector<std::string> windowLines_;
+  // Text input (gap unit 18): the flag, and the raw text-input
+  // lines received.
+  bool textInputActive_ = false;
+  std::vector<std::string> textInputLines_;
 };
 
 // --- one-shot control-socket client -----------------------------------
@@ -1103,6 +1132,43 @@ int main() {
     check(!srv->windowResize(420, 172, error) &&
               error == "compositor unavailable",
           "window-resize without a compositor fails fast", error);
+    srv->stop();
+  }
+
+  // 10c. Text input (gap unit 18): the flag goes out as a v1 op
+  // on this session, and the fake records it; without a compositor
+  // it fails fast.
+  {
+    Fixture f;
+    auto srv = makeServer(f, session);
+    std::string error;
+    check(srv->textInputActive(true, error), "text-input-active on",
+          error);
+    check(f.fake.textInputActive(), "fake flag is on");
+    check(srv->textInputActive(false, error), "text-input-active off",
+          error);
+    check(!f.fake.textInputActive(), "fake flag is off");
+    std::vector<std::string> tlines = f.fake.textInputLines();
+    check(tlines.size() == 2 &&
+              tlines[0].find("\"op\":\"text-input-active\"") !=
+                  std::string::npos &&
+              tlines[0].find("\"session\":\"runtime:424242\"") !=
+                  std::string::npos &&
+              tlines[0].find("\"active\":true") != std::string::npos &&
+              tlines[1].find("\"active\":false") != std::string::npos,
+          "text-input lines are v1 ops with the session + flag");
+    srv->stop();
+  }
+  {
+    std::string dir = tmpDir();
+    std::string ctlSock = dir + "/runtime.sock";
+    auto srv = std::make_unique<RuntimeControlServer>(
+        "browser", ctlSock, session, dir + "/no-such-compositor.sock");
+    check(srv->start(), "control server starts without a compositor");
+    std::string error;
+    check(!srv->textInputActive(true, error) &&
+              error == "compositor unavailable",
+          "text-input-active without a compositor fails fast", error);
     srv->stop();
   }
 

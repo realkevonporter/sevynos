@@ -118,8 +118,11 @@ TextInputSession& SevynTextInputSessions::ensureSession(
 
 void SevynTextInputSessions::eraseSession(facebook::react::Tag tag) {
   sessions_.erase(tag);
-  if (focusedTag_.has_value() && *focusedTag_ == tag)
+  if (focusedTag_.has_value() && *focusedTag_ == tag) {
     focusedTag_.reset();
+    if (focusChangeCallback_)
+      focusChangeCallback_(false);
+  }
 }
 
 void SevynTextInputSessions::syncFromProps(

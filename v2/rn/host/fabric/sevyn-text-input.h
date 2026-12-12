@@ -53,6 +53,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -205,12 +206,36 @@ class SevynTextInputSessions {
   bool isFocused(facebook::react::Tag tag) const {
     return focusedTag_.has_value() && *focusedTag_ == tag;
   }
-  void setFocusedTag(facebook::react::Tag tag) { focusedTag_ = tag; }
-  void clearFocus() { focusedTag_.reset(); }
+  // Focus-change hook (gap unit 18): fired with the new active
+  // state whenever the focused field changes — setFocusedTag,
+  // clearFocus, and eraseSession (when it drops the focused field).
+  // The Fabric runtime wires it to the host's text-input-active
+  // report; a null hook is a no-op. Only real changes fire (a
+  // repeat focus / a clear with nothing focused stays silent), so
+  // the host's dedup never sees a redundant op from here.
+  using FocusChangeCallback = std::function<void(bool)>;
+  void setFocusChangeCallback(FocusChangeCallback cb) {
+    focusChangeCallback_ = std::move(cb);
+  }
+  void setFocusedTag(facebook::react::Tag tag) {
+    if (focusedTag_.has_value() && *focusedTag_ == tag)
+      return;
+    focusedTag_ = tag;
+    if (focusChangeCallback_)
+      focusChangeCallback_(true);
+  }
+  void clearFocus() {
+    if (!focusedTag_.has_value())
+      return;
+    focusedTag_.reset();
+    if (focusChangeCallback_)
+      focusChangeCallback_(false);
+  }
 
  private:
   std::unordered_map<facebook::react::Tag, TextInputSession> sessions_;
   std::optional<facebook::react::Tag> focusedTag_;
+  FocusChangeCallback focusChangeCallback_;
 };
 
 // --- UTF-8 helpers (cursor math is code-point based) --------------------

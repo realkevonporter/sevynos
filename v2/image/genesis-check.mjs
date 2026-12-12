@@ -2506,6 +2506,448 @@ async function main() {
     check("move: dragging the Terminal back returns it", backOk, backDetail);
   }
 
+  // 1f2. Window snap (gap unit 18, audit #21/#32): drag-to-snap,
+  // keyboard snap, un-snap, and the text-input conflict. The
+  // Terminal is the only window; its pre-snap geometry is the
+  // cascade position + the COMMITTED content size (termW x termH).
+  // Geometry is asserted two ways: the compositor's own COMMITTED
+  // size (the configure the host received, settled) and the
+  // painted header band (findTermHeader). The work area is the
+  // output minus the 32px top bar: a left half is frame (0,32)
+  // W/2 x (H-32), content (W/2-2) x (H-74); a bottom-left
+  // quarter is frame (0,32+(H-32)/2) W/2 x ((H-32)/2), content
+  // (W/2-2) x ((H-32)/2-42). The m9 image runs
+  // Weston, which has no frame and no snap intercept, so this
+  // proof lives here, not in m9-check.mjs.
+  // Snap geometry is derived from the output size: the work area
+  // is (0,32) W x (H-32), and content = frame minus the 1px
+  // borders and the 40px title bar (server.rs
+  // maximized_content_size).
+  const workH = H - 32;
+  const halfFrameW = Math.floor(W / 2);
+  const halfContentW = halfFrameW - 2;
+  const halfContentH = workH - 42;
+  const quarterFrameTop = 32 + Math.floor(workH / 2);
+  const quarterFrameH = workH - Math.floor(workH / 2);
+  const quarterContentH = quarterFrameH - 42;
+  const SNAP_CHECKS = [
+    "snap: drag to the left edge shows a snap preview (SNAP PREVIEW zone=left)",
+    "snap: drag to the left edge snaps to the left half (WINDOW SNAP zone=left)",
+    "snap: Ctrl+Down on a snapped window un-snaps to the pre-snap geometry",
+    "snap: Ctrl+Left on a non-text window snaps to the left half",
+    "snap: drag to the bottom-left corner snaps to a quarter",
+    "snap: dragging a snapped window away un-snaps to the pre-snap geometry",
+    "snap: Ctrl+Left in a focused TextInput word-jumps and does not snap",
+  ];
+  const failSnapRest = (from, reason) => {
+    for (let i = from; i < SNAP_CHECKS.length; i++) {
+      check(SNAP_CHECKS[i], false, reason);
+    }
+  };
+  // The Terminal's settled COMMITTED content size at or after
+  // `sinceLines`, or null when no commit arrived.
+  const settledSize = async (sinceLines) => {
+    const line = await waitForSettledCommit(b.logPath, termSurface, sinceLines);
+    if (!line) return null;
+    const m = line.match(/size=(\d+)x(\d+)/);
+    return m ? { w: Number(m[1]), h: Number(m[2]) } : null;
+  };
+  const sizeIs = (size, w, h) => size !== null && size.w === w && size.h === h;
+  // Ctrl+<qcode>: hold Ctrl while tapping the key (the QMP qcode
+  // for the arrow keys is "left" / "right" / "up" / "down").
+  const ctrlKey = async (qcode) => {
+    await keyDown("ctrl");
+    await sleep(120);
+    await keyTap(qcode);
+    await keyUp("ctrl");
+    await sleep(300);
+  };
+  // The frame rect from a header band: the band is the frame
+  // shrunk by the 1px borders (see frameZonePoint).
+  const frameRectOf = (band) => ({
+    left: band.left - 1,
+    top: band.top - 1,
+    width: band.right - band.left + 2,
+  });
+  {
+    const preShot = await shot(b.qmp, join(OUT, "genesis-shot-snap-pre.ppm"));
+    const preHeader = findTermHeader(preShot);
+    const preSize = { w: termW, h: termH };
+    if (!preHeader || termW === null || termH === null) {
+      failSnapRest(0, "no pre-snap header or committed size");
+    } else {
+      // 1. Drag to the left edge: title-bar centre to x=2 (inside
+      // the 8px snap zone), then release. The preview marker proves
+      // the zone was entered mid-drag; the snap marker + geometry
+      // prove the release snapped.
+      const dragStart = dragStartPoint(
+        preShot,
+        preHeader,
+        ...TERM_HEADER_RGB,
+        TERM_MATCH_TOL,
+      );
+      if (!dragStart) {
+        failSnapRest(0, "no drag start point on the title bar");
+      } else {
+        const snapLines = logLines(b.logPath).length;
+        const midY = Math.floor((preHeader.top + preHeader.bottom) / 2);
+        await dragPointer(dragStart.x, dragStart.y, 2, midY, W, H, 12, {
+          confirmGrab: true,
+        });
+        const preview = findLog(b.logPath, /SNAP PREVIEW zone=left/, snapLines);
+        check(
+          SNAP_CHECKS[0],
+          !!preview,
+          preview ? "" : "no SNAP PREVIEW zone=left during the drag",
+        );
+        const snapLeft = await waitForLog(
+          b.logPath,
+          new RegExp(`WINDOW SNAP id=${termSurface} zone=left`),
+          30000,
+          snapLines,
+        );
+        const halfSize = await settledSize(snapLines);
+        const halfShot = await shot(b.qmp, join(OUT, "genesis-shot-snap-half.ppm"));
+        const halfHeader = findTermHeader(halfShot);
+        const halfFrame = halfHeader ? frameRectOf(halfHeader) : null;
+        const halfOk =
+          !!snapLeft &&
+          sizeIs(halfSize, halfContentW, halfContentH) &&
+          halfFrame !== null &&
+          Math.abs(halfFrame.left - 0) <= 6 &&
+          Math.abs(halfFrame.top - 32) <= 6 &&
+          Math.abs(halfFrame.width - halfFrameW) <= 6;
+        check(
+          SNAP_CHECKS[1],
+          halfOk,
+          halfOk
+            ? `frame (${halfFrame.left},${halfFrame.top}) w=${halfFrame.width}, content ${halfContentW}x${halfContentH}`
+            : `snap=${!!snapLeft} committed=${JSON.stringify(halfSize)} header=${JSON.stringify(halfHeader)}`,
+        );
+        if (!halfOk) {
+          failSnapRest(2, "left-half snap did not land");
+        } else {
+          // 2. Ctrl+Down on the snapped window un-snaps to the
+          // pre-snap geometry (the C10 "less" chord). The Terminal
+          // input is focused (from the 1e section, and the drag
+          // never reaches the client), so with the feature live
+          // Genesis would forward Ctrl+Down to the Terminal instead
+          // of un-snapping — Escape blurs it first, and the TEXT
+          // INPUT ACTIVE active=false marker proves the host
+          // cleared the flag before the chord is sent.
+          const unsnapLines = logLines(b.logPath).length;
+          await key("esc");
+          const cleared = await waitForLog(
+            b.logPath,
+            new RegExp(`TEXT INPUT ACTIVE id=${termSurface} active=false`),
+            10000,
+            unsnapLines,
+          );
+          let backOk = false;
+          if (!cleared) {
+            check(
+              SNAP_CHECKS[2],
+              false,
+              "no TEXT INPUT ACTIVE active=false after Escape — the input was not focused, or the host signal never arrived",
+            );
+          } else {
+            const keyLines = logLines(b.logPath).length;
+            await ctrlKey("down");
+            const unsnap = await waitForLog(
+              b.logPath,
+              new RegExp(`WINDOW UNSNAP id=${termSurface} zone=left`),
+              30000,
+              keyLines,
+            );
+            const backSize = await settledSize(keyLines);
+            const backShot = await shot(b.qmp, join(OUT, "genesis-shot-snap-back.ppm"));
+            const backHeader = findTermHeader(backShot);
+            backOk =
+              !!unsnap &&
+              sizeIs(backSize, preSize.w, preSize.h) &&
+              rectsMatchReturn(backHeader, preHeader, 10);
+            check(
+              SNAP_CHECKS[2],
+              backOk,
+              backOk
+                ? `back to (${backHeader.left},${backHeader.top}), content ${preSize.w}x${preSize.h}`
+                : `unsnap=${!!unsnap} committed=${JSON.stringify(backSize)} header=${JSON.stringify(backHeader)}`,
+            );
+          }
+          if (!backOk) {
+            failSnapRest(
+              3,
+              cleared
+                ? "un-snap did not restore the pre-snap geometry"
+                : "un-snap did not clear the text-input flag",
+            );
+          } else {
+            // 3. Ctrl+Left on a non-text window snaps to the left
+            // half. The Terminal input is focused (from the 1e
+            // section, and the drags never reach the client), so
+            // Escape blurs it first — and the TEXT INPUT ACTIVE
+            // active=false marker proves the host cleared the flag
+            // before the chord is sent.
+            const blurLines = logLines(b.logPath).length;
+            await key("esc");
+            const cleared = await waitForLog(
+              b.logPath,
+              new RegExp(`TEXT INPUT ACTIVE id=${termSurface} active=false`),
+              10000,
+              blurLines,
+            );
+            if (!cleared) {
+              failSnapRest(
+                3,
+                "no TEXT INPUT ACTIVE active=false after Escape — the input was not focused, or the host signal never arrived",
+              );
+            } else {
+              const keyLines = logLines(b.logPath).length;
+              await ctrlKey("left");
+              const keySnap = await waitForLog(
+                b.logPath,
+                new RegExp(`WINDOW SNAP id=${termSurface} zone=left`),
+                30000,
+                keyLines,
+              );
+              const keySize = await settledSize(keyLines);
+              const keyShot = await shot(b.qmp, join(OUT, "genesis-shot-snap-key.ppm"));
+              const keyHeader = findTermHeader(keyShot);
+              const keyFrame = keyHeader ? frameRectOf(keyHeader) : null;
+              const keyOk =
+                !!keySnap &&
+                sizeIs(keySize, halfContentW, halfContentH) &&
+                keyFrame !== null &&
+                Math.abs(keyFrame.left - 0) <= 6 &&
+                Math.abs(keyFrame.top - 32) <= 6 &&
+                Math.abs(keyFrame.width - halfFrameW) <= 6;
+              check(
+                SNAP_CHECKS[3],
+                keyOk,
+                keyOk
+                  ? `frame (${keyFrame.left},${keyFrame.top}) w=${keyFrame.width}, content ${halfContentW}x${halfContentH}`
+                  : `snap=${!!keySnap} committed=${JSON.stringify(keySize)} header=${JSON.stringify(keyHeader)}`,
+              );
+              if (!keyOk) {
+                failSnapRest(4, "keyboard snap did not land");
+              } else {
+                // 4. Drag to the bottom-left corner snaps to a
+                // quarter. The drag starts on the snapped window's
+                // title bar (the grab restores the pre-snap rect
+                // first, then the corner zone takes over).
+                const cornerShot = await shot(
+                  b.qmp,
+                  join(OUT, "genesis-shot-snap-corner-before.ppm"),
+                );
+                const cornerHeader = findTermHeader(cornerShot);
+                const cornerStart = cornerHeader
+                  ? dragStartPoint(
+                      cornerShot,
+                      cornerHeader,
+                      ...TERM_HEADER_RGB,
+                      TERM_MATCH_TOL,
+                    )
+                  : null;
+                if (!cornerStart) {
+                  failSnapRest(4, "no drag start point on the snapped title bar");
+                } else {
+                  const cornerLines = logLines(b.logPath).length;
+                  await dragPointer(cornerStart.x, cornerStart.y, 2, H - 2, W, H, 12, {
+                    confirmGrab: true,
+                  });
+                  const cornerSnap = await waitForLog(
+                    b.logPath,
+                    new RegExp(`WINDOW SNAP id=${termSurface} zone=bottom-left`),
+                    30000,
+                    cornerLines,
+                  );
+                  const cornerSize = await settledSize(cornerLines);
+                  const qShot = await shot(
+                    b.qmp,
+                    join(OUT, "genesis-shot-snap-quarter.ppm"),
+                  );
+                  const qHeader = findTermHeader(qShot);
+                  const qFrame = qHeader ? frameRectOf(qHeader) : null;
+                  const qOk =
+                    !!cornerSnap &&
+                    sizeIs(cornerSize, halfContentW, quarterContentH) &&
+                    qFrame !== null &&
+                    Math.abs(qFrame.left - 0) <= 6 &&
+                    Math.abs(qFrame.top - quarterFrameTop) <= 6 &&
+                    Math.abs(qFrame.width - halfFrameW) <= 6;
+                  check(
+                    SNAP_CHECKS[4],
+                    qOk,
+                    qOk
+                      ? `frame (${qFrame.left},${qFrame.top}) w=${qFrame.width}, content ${halfContentW}x${quarterContentH}`
+                      : `snap=${!!cornerSnap} committed=${JSON.stringify(cornerSize)} header=${JSON.stringify(qHeader)}`,
+                  );
+                  if (!qOk) {
+                    failSnapRest(5, "corner snap did not land");
+                  } else {
+                    // 5. Dragging the snapped window away un-snaps
+                    // it: the pre-snap size comes back and the
+                    // window leaves the snapped rect. The final
+                    // position depends on the grab's unsnap jump,
+                    // so only the move away from the quarter rect
+                    // is asserted, not an exact landing point.
+                    const awayShot = await shot(
+                      b.qmp,
+                      join(OUT, "genesis-shot-snap-away-before.ppm"),
+                    );
+                    const awayHeader = findTermHeader(awayShot);
+                    const awayStart = awayHeader
+                      ? dragStartPoint(
+                          awayShot,
+                          awayHeader,
+                          ...TERM_HEADER_RGB,
+                          TERM_MATCH_TOL,
+                        )
+                      : null;
+                    if (!awayStart) {
+                      failSnapRest(5, "no drag start point on the quarter title bar");
+                    } else {
+                      const awayLines = logLines(b.logPath).length;
+                      await dragPointer(
+                        awayStart.x,
+                        awayStart.y,
+                        awayStart.x + 300,
+                        awayStart.y + 100,
+                        W,
+                        H,
+                        12,
+                        { confirmGrab: true },
+                      );
+                      const awayUnsnap = await waitForLog(
+                        b.logPath,
+                        new RegExp(`WINDOW UNSNAP id=${termSurface} zone=bottom-left`),
+                        30000,
+                        awayLines,
+                      );
+                      const awaySize = await settledSize(awayLines);
+                      const awayAfter = await shot(
+                        b.qmp,
+                        join(OUT, "genesis-shot-snap-away-after.ppm"),
+                      );
+                      const awayAfterHeader = findTermHeader(awayAfter);
+                      const awayOk =
+                        !!awayUnsnap &&
+                        sizeIs(awaySize, preSize.w, preSize.h) &&
+                        awayAfterHeader !== null &&
+                        (Math.abs(awayAfterHeader.top - qHeader.top) > 20 ||
+                          Math.abs(awayAfterHeader.left - qHeader.left) > 20);
+                      check(
+                        SNAP_CHECKS[5],
+                        awayOk,
+                        awayOk
+                          ? `back to ${awaySize.w}x${awaySize.h} at (${awayAfterHeader.left},${awayAfterHeader.top})`
+                          : `unsnap=${!!awayUnsnap} committed=${JSON.stringify(awaySize)} header=${JSON.stringify(awayAfterHeader)}`,
+                      );
+                      if (!awayOk) {
+                        failSnapRest(6, "drag-away did not un-snap");
+                      } else {
+                        // 6. Text-input conflict: focus the
+                        // Terminal input, type a two-word command,
+                        // Ctrl+Left, type X, submit. The word jump
+                        // lands the caret before "world", so the
+                        // command runs as "hello Xworld" — and the
+                        // window geometry is unchanged (no snap).
+                        // This is the case that fails on today's
+                        // build (the window snaps instead).
+                        const focusShot = await shot(
+                          b.qmp,
+                          join(OUT, "genesis-shot-snap-focus.ppm"),
+                        );
+                        const focusHeader = findTermHeader(focusShot);
+                        const focusPt = focusHeader
+                          ? inputPoint(focusShot, focusHeader)
+                          : null;
+                        if (!focusPt) {
+                          failSnapRest(
+                            6,
+                            "no Terminal input point for the conflict case",
+                          );
+                        } else {
+                          const focusLines = logLines(b.logPath).length;
+                          await moveTo(focusPt.x, focusPt.y, W, H);
+                          await sleep(300);
+                          await click();
+                          await sleep(300);
+                          const flagged = await waitForLog(
+                            b.logPath,
+                            new RegExp(`TEXT INPUT ACTIVE id=${termSurface} active=true`),
+                            10000,
+                            focusLines,
+                          );
+                          if (!flagged) {
+                            failSnapRest(
+                              6,
+                              "no TEXT INPUT ACTIVE active=true after focusing the input — the host signal never arrived",
+                            );
+                          } else {
+                            // Clear the input first (the 1e flush:
+                            // an empty submit drops a stale fragment).
+                            await key("ret");
+                            await sleep(1000);
+                            const typeLines = logLines(b.logPath).length;
+                            const typeShot = await shot(
+                              b.qmp,
+                              join(OUT, "genesis-shot-snap-type-before.ppm"),
+                            );
+                            const typeHeader = findTermHeader(typeShot);
+                            await typeText("hello world");
+                            await sleep(500);
+                            await ctrlKey("left");
+                            await typeText("X");
+                            await sleep(500);
+                            await key("ret");
+                            const exec = await waitForLog(
+                              b.logPath,
+                              /EXEC sevyn hello Xworld ->/,
+                              60000,
+                              typeLines,
+                            );
+                            const afterShot = await shot(
+                              b.qmp,
+                              join(OUT, "genesis-shot-snap-type-after.ppm"),
+                            );
+                            const afterHeader = findTermHeader(afterShot);
+                            const snapped = findLog(
+                              b.logPath,
+                              new RegExp(`WINDOW SNAP id=${termSurface}`),
+                              typeLines,
+                            );
+                            const conflict = findLog(
+                              b.logPath,
+                              /SHORTCUT CONFLICT key=Left source=text-input/,
+                              typeLines,
+                            );
+                            const conflictOk =
+                              !!exec &&
+                              !snapped &&
+                              !!conflict &&
+                              rectsMatchReturn(afterHeader, typeHeader, 4);
+                            check(
+                              SNAP_CHECKS[6],
+                              conflictOk,
+                              conflictOk
+                                ? "caret word-jumped (hello Xworld ran), geometry unchanged"
+                                : `exec=${!!exec} snapped=${!!snapped} conflict=${!!conflict} header=${JSON.stringify(afterHeader)}`,
+                            );
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   // 1f4. Launcher hotkey (gap unit 21, audit #25): Cmd+Space is a
   // lock-style bypass chord (C10 follow-up, Genesis #64; registry
   // row super+space) — the compositor swallows it wherever focus
