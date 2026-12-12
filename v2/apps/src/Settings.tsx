@@ -216,6 +216,18 @@ function readDisplayStatus(): DisplayStatus | null {
 // ("SEVYN-2=1920x1080") — one pair per secondary output. The value
 // carries no quotes or spaces: write_settings writes values
 // unescaped, so a JSON object here would corrupt the file.
+// The panel brightness percent, or null for no backlight /
+// unreadable (gap unit 26). statusd owns the hardware and the 5%
+// floor; this only reads its published value.
+function readBrightness(): number | null {
+  const { code, out } = runCli("sevyn brightness get");
+  if (code !== 0) return null;
+  const v = parseField(out, "brightness");
+  if (v === null || v === "unknown") return null;
+  const n = parseInt(v, 10);
+  return Number.isFinite(n) ? Math.max(0, Math.min(100, n)) : null;
+}
+
 function readDisplayModePref(): string {
   const { out } = runCli("sevyn settings get displayMode");
   return parseField(out, "displayMode") ?? "mirror";
@@ -904,6 +916,12 @@ export function Settings(): React.ReactElement {
     Record<string, string>
   >(() => readDisplayOutputsPref());
   const [displayMessage, setDisplayMessage] = React.useState<string>("");
+  // Brightness (gap unit 26): the internal panel percent from
+  // statusd (`sevyn brightness get`), or null when this hardware
+  // has no backlight ("unknown" — QEMU).
+  const [brightness, setBrightness] = React.useState<number | null>(() =>
+    readBrightness(),
+  );
 
   // Redesign: the two-pane navigation. Wi-Fi is the default pane
   // (it comes first, and the mockup shows it selected). About is
@@ -1462,6 +1480,23 @@ export function Settings(): React.ReactElement {
     }
     setDisplayStatus(readDisplayStatus());
     Sevyn.log("SETTINGS displayMode=" + pref);
+  }
+
+  // Brightness (gap unit 26): one write — `sevyn brightness set`
+  // asks statusd to drive the sysfs backlight and replies with
+  // the applied percent (the 5% floor clamps there).
+  function setBrightnessTo(next: number): void {
+    const n = Math.max(5, Math.min(100, Math.round(next)));
+    const { code, out } = runCli("sevyn brightness set " + n);
+    if (code !== 0) {
+      setDisplayMessage("Could not set the brightness.");
+      return;
+    }
+    const applied = parseField(out, "brightness");
+    const parsed = applied === null ? NaN : parseInt(applied, 10);
+    setBrightness(Number.isFinite(parsed) ? parsed : n);
+    setDisplayMessage("");
+    Sevyn.log("SETTINGS brightness=" + (Number.isFinite(parsed) ? parsed : n));
   }
 
   function setDisplaySideTo(next: string): void {
@@ -3960,6 +3995,96 @@ export function Settings(): React.ReactElement {
     return (
       <View>
         {paneTitle("Displays")}
+        {card(
+          brightness === null ? (
+            <>
+              <Text
+                style={{
+                  ...typeStyle("body"),
+                  fontWeight: "bold",
+                  color: colors.textPrimary,
+                }}
+              >
+                Brightness
+              </Text>
+              <Text
+                style={{
+                  ...typeStyle("body"),
+                  color: colors.textSecondary,
+                  marginTop: 4,
+                }}
+              >
+                No panel backlight on this hardware, so there is no brightness to adjust.
+                External displays keep their own controls.
+              </Text>
+            </>
+          ) : (
+            <>
+              <View style={{ flexDirection: "row", alignItems: "center" }}>
+                <View style={{ flex: 1, marginRight: 16 }}>
+                  <Text
+                    style={{
+                      ...typeStyle("body"),
+                      fontWeight: "bold",
+                      color: colors.textPrimary,
+                    }}
+                  >
+                    Brightness
+                  </Text>
+                  <Text
+                    style={{
+                      ...typeStyle("body"),
+                      color: colors.textSecondary,
+                      marginTop: 2,
+                    }}
+                  >
+                    Built-in display
+                  </Text>
+                </View>
+                <Text
+                  style={{
+                    ...typeStyle("body"),
+                    color: colors.textSecondary,
+                    width: 46,
+                    textAlign: "right",
+                  }}
+                >
+                  {brightness}%
+                </Text>
+              </View>
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  marginTop: 14,
+                }}
+              >
+                {Array.from({ length: 20 }, (_, i) => (
+                  <Pressable
+                    key={i}
+                    accessibilityLabel={"Brightness " + (i + 1) * 5 + "%"}
+                    onPress={() => setBrightnessTo((i + 1) * 5)}
+                    style={{
+                      flex: 1,
+                      height: 18,
+                      justifyContent: "center",
+                      marginRight: i === 19 ? 0 : 2,
+                    }}
+                  >
+                    <View
+                      style={{
+                        height: 5,
+                        borderRadius: 99,
+                        backgroundColor:
+                          brightness >= (i + 1) * 5 ? accentFill : colors.border,
+                      }}
+                    />
+                  </Pressable>
+                ))}
+              </View>
+            </>
+          ),
+        )}
         {displayStatus === null ? (
           card(
             <>

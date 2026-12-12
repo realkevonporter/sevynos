@@ -69,6 +69,7 @@ const orderFiles = {};
 // the tray + panel re-render from it).
 let modeSetting = "dark";
 const volumeSets = [];
+const brightnessSets = [];
 let volumeMutedFromSetting = "0";
 // File clipboard (clipboard fix 3): the `sevyn files clipboard`
 // store, stateful here the way /data/.files-clipboard.json is on
@@ -100,6 +101,13 @@ Sevyn._execHandler = (cmd) => {
   if (cmd.startsWith("sevyn settings set volumeMutedFrom ")) {
     volumeMutedFromSetting = cmd.slice("sevyn settings set volumeMutedFrom ".length);
     return "0\nvolumeMutedFrom=" + volumeMutedFromSetting + "\n";
+  }
+  if (cmd.startsWith("sevyn brightness set ")) {
+    const n = cmd.slice("sevyn brightness set ".length);
+    brightnessSets.push(n);
+    Sevyn._status.brightness = n;
+    Sevyn._handlers.status({ key: "brightness", value: n });
+    return "0\nbrightness=" + n + "\n";
   }
   if (cmd.startsWith("sevyn volume set ")) {
     const n = cmd.slice("sevyn volume set ".length);
@@ -3577,12 +3585,17 @@ check("status push re-renders the tray", () => {
       );
     }
     assert.ok(
-      texts.filter((t) => t === "SOON").length === 1,
-      "one SOON tag (brightness only; Bluetooth is live), texts=" + JSON.stringify(texts),
+      texts.filter((t) => t === "SOON").length === 0,
+      "no SOON tags (brightness and Bluetooth are both live), texts=" +
+        JSON.stringify(texts),
     );
     assert.ok(
       texts.includes("Off"),
       "Bluetooth toggle shows Off (no adapter announced), texts=" + JSON.stringify(texts),
+    );
+    assert.ok(
+      texts.includes("—"),
+      "brightness reads — with no backlight status, texts=" + JSON.stringify(texts),
     );
     assert.ok(
       texts.some((t) => t === "43%"),
@@ -3687,12 +3700,57 @@ check("status push re-renders the tray", () => {
     );
   });
 
+  await checkAsync("control center: brightness drag writes statusd", async () => {
+    // A backlight appears (statusd probed one): the row goes live.
+    Sevyn._status.brightness = "60";
+    Sevyn._handlers.status({ key: "brightness", value: "60" });
+    await flush();
+    let texts = lastPresent()
+      .ops.filter((o) => o.type === "text")
+      .map((o) => o.text);
+    assert.ok(texts.includes("60%"), "panel shows 60%, texts=" + JSON.stringify(texts));
+    const ops = lastPresent().ops;
+    const panel = findControlPanel(ops);
+    const tracks = ops.filter(
+      (o) =>
+        o.type === "rect" &&
+        o.nodeId != null &&
+        o.nodeId >= 0 &&
+        o.h === 56 &&
+        o.x >= panel.x &&
+        o.x < panel.x + panel.w &&
+        o.y >= panel.y &&
+        o.y < panel.y + panel.h,
+    );
+    assert.ok(tracks.length >= 2, "volume + brightness tracks present");
+    const brightTrack = tracks[1];
+    const rowY = brightTrack.y + brightTrack.h / 2;
+    const before = brightnessSets.length;
+    pressAt(brightTrack, 860, rowY); // value 50
+    moveTo(900, rowY); // value 76
+    release(brightTrack, 900, rowY);
+    await flush();
+    assert.ok(
+      brightnessSets.length === before + 1 && brightnessSets[before] === "76",
+      "sevyn brightness set 76 run, sets=" + JSON.stringify(brightnessSets),
+    );
+    texts = lastPresent()
+      .ops.filter((o) => o.type === "text")
+      .map((o) => o.text);
+    assert.ok(texts.includes("76%"), "panel shows 76%");
+    // Back to no-backlight for the dimmed-row check below.
+    Sevyn._status.brightness = "unknown";
+    Sevyn._handlers.status({ key: "brightness", value: "unknown" });
+    await flush();
+  });
+
   await checkAsync(
     "control center: dimmed rows write nothing, dismiss works three ways",
     async () => {
       const ops = lastPresent().ops;
-      // Tapping the dimmed brightness row writes nothing and keeps
-      // the panel open (the inner container swallows the tap).
+      // Tapping the dimmed brightness row (no backlight status —
+      // gap unit 26's honest unknown state) writes nothing and
+      // keeps the panel open (the inner container swallows the tap).
       const brightText = ops.find((o) => o.type === "text" && o.text === "Brightness");
       assert.ok(brightText, "Brightness label present");
       const brightY = brightText.y + brightText.h / 2;
@@ -3707,6 +3765,11 @@ check("status push re-renders the tray", () => {
       );
       await flush();
       assert.ok(volumeSets.length === before, "no volume write from brightness tap");
+      assert.ok(
+        brightnessSets.length === 1,
+        "no brightness write from the unknown-state tap, sets=" +
+          JSON.stringify(brightnessSets),
+      );
       assert.ok(
         Sevyn._audio.calls.length === audioBefore,
         "no audiod call from brightness tap",

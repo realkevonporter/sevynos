@@ -23,6 +23,11 @@ The live-NTP checks are skipped (not failed) where UDP loopback is
 unavailable — some sandboxes block UDP outright — so the harness
 stays green there; CI runners have normal loopback UDP.
 
+Brightness (gap unit 26) is covered in section 6: a second real
+statusd against a fake backlight tree (SEVYN_BACKLIGHT_DIR +
+SEVYN_BRIGHTNESS_STATE) proves get/set, the 5% floor, persistence
+across a daemon restart, and the honest no-backlight error.
+
 Usage: python3 v2/services/test-statusd-time.py
 Exit 0 when every applicable check passes.
 """
@@ -448,6 +453,124 @@ def main():
             sub.close()
         except OSError as e:
             check("ai.screen key (socket error)", False, str(e))
+        # 6. Brightness (gap unit 26): a second real statusd
+        #    against a fake backlight tree. Proves the probe
+        #    publishes percent, `sevyn brightness set` writes raw
+        #    sysfs units, the 5% floor clamps, the applied value
+        #    persists and is reapplied on daemon restart, and a
+        #    machine with no backlight answers honestly.
+        bl_dir = tmp / "backlight" / "intel_backlight"
+        bl_dir.mkdir(parents=True)
+        (bl_dir / "max_brightness").write_text("1000\n")
+        (bl_dir / "brightness").write_text("500\n")
+        bl_state = tmp / "brightness-state"
+        bl_sock = tmp / "brightness.sock"
+        bl_env = {
+            "SEVYN_STATUS_SOCK": str(bl_sock),
+            "SEVYN_BACKLIGHT_DIR": str(tmp / "backlight"),
+            "SEVYN_BRIGHTNESS_STATE": str(bl_state),
+        }
+
+        def start_brightness_daemon(env):
+            proc = subprocess.Popen(
+                [str(statusd_bin)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env={**os.environ, **env},
+            )
+            sock = Path(env["SEVYN_STATUS_SOCK"])
+            for _ in range(50):
+                if sock.exists():
+                    break
+                time.sleep(0.1)
+            return proc
+
+        bl_daemon = start_brightness_daemon(bl_env)
+        try:
+            proc = run([str(sevyn_bin), "brightness", "get"], env=bl_env)
+            check(
+                "brightness get: probe publishes percent",
+                proc.returncode == 0 and "brightness=50" in proc.stdout,
+                proc.stdout.strip()[:200],
+            )
+            proc = run([str(sevyn_bin), "brightness", "set", "80"], env=bl_env)
+            check(
+                "brightness set: applied percent replied + raw written",
+                proc.returncode == 0
+                and "brightness=80" in proc.stdout
+                and (bl_dir / "brightness").read_text().strip() == "800",
+                proc.stdout.strip()[:200],
+            )
+            proc = run([str(sevyn_bin), "brightness", "set", "0"], env=bl_env)
+            check(
+                "brightness set 0: 5% floor clamps",
+                proc.returncode == 0
+                and "brightness=5" in proc.stdout
+                and (bl_dir / "brightness").read_text().strip() == "50",
+                proc.stdout.strip()[:200],
+            )
+            check(
+                "brightness: applied value persisted",
+                bl_state.exists() and bl_state.read_text().strip() == "5",
+            )
+            proc = run([str(sevyn_bin), "brightness", "set", "101"], env=bl_env)
+            check(
+                "brightness set 101: rejected by the CLI",
+                proc.returncode != 0,
+            )
+        finally:
+            bl_daemon.terminate()
+            try:
+                bl_daemon.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                bl_daemon.kill()
+        # Restart with the panel reset high: the persisted 5% must
+        # be reapplied at startup (sysfs resets on boot).
+        (bl_dir / "brightness").write_text("900\n")
+        bl_daemon = start_brightness_daemon(bl_env)
+        try:
+            proc = run([str(sevyn_bin), "brightness", "get"], env=bl_env)
+            check(
+                "brightness: persisted value reapplied on restart",
+                proc.returncode == 0
+                and "brightness=5" in proc.stdout
+                and (bl_dir / "brightness").read_text().strip() == "50",
+                proc.stdout.strip()[:200],
+            )
+        finally:
+            bl_daemon.terminate()
+            try:
+                bl_daemon.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                bl_daemon.kill()
+        # No backlight at all (QEMU): unknown + honest error.
+        empty_dir = tmp / "no-backlight"
+        empty_dir.mkdir()
+        nb_env = {
+            "SEVYN_STATUS_SOCK": str(tmp / "no-backlight.sock"),
+            "SEVYN_BACKLIGHT_DIR": str(empty_dir),
+            "SEVYN_BRIGHTNESS_STATE": str(tmp / "no-backlight-state"),
+        }
+        nb_daemon = start_brightness_daemon(nb_env)
+        try:
+            proc = run([str(sevyn_bin), "brightness", "get"], env=nb_env)
+            check(
+                "brightness get: no backlight reads unknown",
+                proc.returncode == 0 and "brightness=unknown" in proc.stdout,
+                proc.stdout.strip()[:200],
+            )
+            proc = run([str(sevyn_bin), "brightness", "set", "50"], env=nb_env)
+            check(
+                "brightness set: no backlight is an honest error",
+                proc.returncode != 0 and "no-backlight" in proc.stderr,
+                proc.stderr.strip()[:200],
+            )
+        finally:
+            nb_daemon.terminate()
+            try:
+                nb_daemon.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                nb_daemon.kill()
     finally:
         if fake is not None:
             fake.stop.set()

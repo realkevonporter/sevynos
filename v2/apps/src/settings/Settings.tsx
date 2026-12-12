@@ -185,6 +185,18 @@ function readDisplayStatus(): DisplayStatus | null {
 // ("SEVYN-2=1920x1080") — one pair per secondary output. The value
 // carries no quotes or spaces: write_settings writes values
 // unescaped, so a JSON object here would corrupt the file.
+// The panel brightness percent, or null for no backlight /
+// unreadable (gap unit 26). statusd owns the hardware and the 5%
+// floor; this only reads its published value.
+function readBrightness(): number | null {
+  const { code, out } = runCli("sevyn brightness get");
+  if (code !== 0) return null;
+  const v = parseField(out, "brightness");
+  if (v === null || v === "unknown") return null;
+  const n = parseInt(v, 10);
+  return Number.isFinite(n) ? Math.max(0, Math.min(100, n)) : null;
+}
+
 function readDisplayModePref(): string {
   const { out } = runCli("sevyn settings get displayMode");
   return parseField(out, "displayMode") ?? "mirror";
@@ -1073,6 +1085,13 @@ export function Settings(): React.ReactElement {
     Record<string, string>
   >(() => readDisplayOutputsPref());
   const [displayMessage, setDisplayMessage] = React.useState<string>("");
+  // Brightness (gap unit 26): the internal panel percent from
+  // statusd (`sevyn brightness get`), or null when this hardware
+  // has no backlight ("unknown" — QEMU). Read on mount; every
+  // apply re-reads the applied value statusd replies with.
+  const [brightness, setBrightness] = React.useState<number | null>(() =>
+    readBrightness(),
+  );
 
   // Redesign: the two-pane navigation. Wi-Fi is the default pane
   // (it comes first, and the mockup shows it selected). About is
@@ -1631,6 +1650,24 @@ export function Settings(): React.ReactElement {
     }
     setDisplayStatus(readDisplayStatus());
     Sevyn.log("SETTINGS displayMode=" + pref);
+  }
+
+  // Brightness (gap unit 26): one write — `sevyn brightness set`
+  // asks statusd to drive the sysfs backlight and replies with
+  // the applied percent (the 5% floor clamps there). The reply is
+  // the truth shown; a failure leaves the last read value.
+  function setBrightnessTo(next: number): void {
+    const n = Math.max(5, Math.min(100, Math.round(next)));
+    const { code, out } = runCli("sevyn brightness set " + n);
+    if (code !== 0) {
+      setDisplayMessage("Could not set the brightness.");
+      return;
+    }
+    const applied = parseField(out, "brightness");
+    const parsed = applied === null ? NaN : parseInt(applied, 10);
+    setBrightness(Number.isFinite(parsed) ? parsed : n);
+    setDisplayMessage("");
+    Sevyn.log("SETTINGS brightness=" + (Number.isFinite(parsed) ? parsed : n));
   }
 
   function setDisplaySideTo(next: string): void {
@@ -5121,6 +5158,104 @@ export function Settings(): React.ReactElement {
     return (
       <View>
         {paneTitle("Displays")}
+        {card(
+          brightness === null ? (
+            <>
+              <Text
+                style={{
+                  fontSize: 14.5,
+                  lineHeight: 19,
+                  fontWeight: "bold",
+                  color: palette.text,
+                }}
+              >
+                Brightness
+              </Text>
+              <Text
+                style={{
+                  fontSize: 12.5,
+                  lineHeight: 18,
+                  color: palette.text2,
+                  marginTop: 2,
+                }}
+              >
+                No panel backlight on this hardware, so there is no brightness to adjust.
+                External displays keep their own controls.
+              </Text>
+            </>
+          ) : (
+            <>
+              <View style={{ flexDirection: "row", alignItems: "center" }}>
+                <View style={{ flex: 1, marginRight: 16 }}>
+                  <Text
+                    style={{
+                      fontSize: 14.5,
+                      lineHeight: 19,
+                      fontWeight: "bold",
+                      color: palette.text,
+                    }}
+                  >
+                    Brightness
+                  </Text>
+                  <Text
+                    style={{
+                      fontSize: 12.5,
+                      lineHeight: 18,
+                      color: palette.text2,
+                      marginTop: 2,
+                    }}
+                  >
+                    Built-in display
+                  </Text>
+                </View>
+                <Text
+                  style={{
+                    fontSize: 13.5,
+                    lineHeight: 18,
+                    color: palette.text2,
+                    width: 46,
+                    textAlign: "right",
+                  }}
+                >
+                  {brightness}%
+                </Text>
+              </View>
+              {/* The Sound pane's tap-segment track: 20 segments,
+                  5% each (the statusd floor), filled to the level
+                  in the accent. */}
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  marginTop: 14,
+                }}
+              >
+                {Array.from({ length: 20 }, (_, i) => (
+                  <Pressable
+                    key={i}
+                    accessibilityLabel={"Brightness " + (i + 1) * 5 + "%"}
+                    onPress={() => setBrightnessTo((i + 1) * 5)}
+                    style={{
+                      flex: 1,
+                      height: 18,
+                      justifyContent: "center",
+                      marginRight: i === 19 ? 0 : 2,
+                    }}
+                  >
+                    <View
+                      style={{
+                        height: 5,
+                        borderRadius: 99,
+                        backgroundColor:
+                          brightness >= (i + 1) * 5 ? accentFill : palette.switchOff,
+                      }}
+                    />
+                  </Pressable>
+                ))}
+              </View>
+            </>
+          ),
+        )}
         {displayStatus === null ? (
           card(
             <>
