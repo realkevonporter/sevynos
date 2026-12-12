@@ -85,9 +85,6 @@ export const SETTING_TARGETS: Array<{
     pane: "bluetooth",
   },
   {
-    id: "update-channel",
-    title: "Update Channel",
-    keywords: ["update", "channel", "release"],
     id: "software-update",
     title: "Software Update",
     keywords: ["update", "channel", "release", "upgrade"],
@@ -164,6 +161,12 @@ export const SETTING_TARGETS: Array<{
     title: "Privacy & Security",
     keywords: ["passcode", "password", "security", "lock"],
     pane: "privacy",
+  },
+  {
+    id: "accounts",
+    title: "Accounts",
+    keywords: ["account", "sevyn id", "sign in", "handle"],
+    pane: "accounts",
   },
   {
     id: "accessibility",

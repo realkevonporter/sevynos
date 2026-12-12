@@ -41,7 +41,7 @@ assert(
 const settings = read(path.join(dir, "Settings.tsx"));
 const secret = read(path.join(dir, "SecretField.tsx"));
 
-// 17 panes, 5 groups, in the reconciler order.
+// 18 panes, 5 groups, in the reconciler order.
 const paneIds = [
   "about",
   "datetime",
@@ -59,6 +59,7 @@ const paneIds = [
   "sound",
   "notifications",
   "privacy",
+  "accounts",
   "accessibility",
 ];
 for (const id of paneIds) {
@@ -148,3 +149,9 @@ for (const copy of [
 }
 
 console.log("settings fabric: manifest, nav, deep-link, secrets, CLI parity ok");
+
+// Accounts pane (gap unit 45): Sevyn ID status + sign-out wired
+// through the CLI; no token ever reaches the pane.
+assert(settings.includes('label: "Accounts"'), "nav label Accounts");
+assert(settings.includes('"sevyn id status"'), "accounts reads sevyn id status");
+assert(settings.includes('"sevyn id signout"'), "accounts sign-out verb");
