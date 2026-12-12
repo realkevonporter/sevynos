@@ -9,10 +9,10 @@
 //   1. hello: Hello appears (Get Started violet 52px, no top bar, no dock);
 //      power off on Hello, flag never written.
 //   2. resume-hello: Hello again (the no-write resume); tap Get Started
-//      -> the passcode pad appears (P6); enter 123456 twice (entry
-//      + confirm) -> the passcode is set (`EXEC sevyn lock
-//      set-passcode` in the serial log) -> "You are Ready" appears;
-//      power off on Ready.
+//      -> Language appears (OB-2); tap Continue -> the passcode pad
+//      appears (P6); enter 123456 twice (entry + confirm) -> the
+//      passcode is set (`EXEC sevyn lock set-passcode` in the serial
+//      log) -> "You are Ready" appears; power off on Ready.
 //   3. resume-ready: "You are Ready" again (the furthest-step
 //      resume); tap Get Started -> the desktop mounts; power off.
 //   4. desktop: the desktop directly, no Hello.
@@ -951,7 +951,7 @@ async function main() {
   const off1 = await powerOff(b);
   check("boot1 hello: guest powers off on Hello", off1);
 
-  // --- Boot 2: Hello again (no-write resume); Get Started -> passcode -> Ready. ---
+  // --- Boot 2: Hello again (no-write resume); Get Started -> Language -> passcode -> Ready. ---
   b = await boot("resume-hello");
   await connectSockets(b);
   await bootReady(b);
@@ -994,19 +994,60 @@ async function main() {
     );
     const stepWrite = await waitForExec(
       b,
-      /EXEC sevyn settings set onboardingStep passcode/,
+      /EXEC sevyn settings set onboardingStep language/,
       60000,
       before,
     );
-    check("boot2 ready: Get Started wrote onboardingStep passcode", !!stepWrite);
+    check("boot2 language: Get Started wrote onboardingStep language", !!stepWrite);
   } else {
     check(
-      "boot2 ready: Get Started wrote onboardingStep passcode",
+      "boot2 language: Get Started wrote onboardingStep language",
       false,
       "no button to click",
     );
   }
-  // --- P6: the passcode step sits between Hello and Ready. ---
+  // --- OB-2: the Language step sits between Hello and passcode. ---
+  // Its footer Continue is the violet button (44px); the current-step
+  // dot is violet too and sits left of it, so the click aims at the
+  // box's right end, as on Ready. The click is proven by the step
+  // write it produces (onboardingStep passcode) — the EXEC line
+  // retroactively proves the Language screen was showing.
+  const languageShot = await waitForViolet(b);
+  check(
+    "boot2 language: Continue paints violet (44px high)",
+    !!languageShot?.box &&
+      languageShot.box.h >= 40 &&
+      languageShot.box.h <= 48 &&
+      languageShot.box.w >= 300,
+    languageShot?.box
+      ? `${languageShot.box.w}x${languageShot.box.h} at ${languageShot.box.x},${languageShot.box.y}`
+      : "no violet box",
+  );
+  if (languageShot?.box) {
+    const beforeLang = logLines(b.logPath).length;
+    await pointerClick(
+      b.qmp,
+      1920,
+      1080,
+      languageShot.box.x + languageShot.box.w - 20,
+      languageShot.box.y + languageShot.box.h / 2,
+      b.logPath,
+    );
+    const langWrite = await waitForExec(
+      b,
+      /EXEC sevyn settings set onboardingStep passcode/,
+      60000,
+      beforeLang,
+    );
+    check("boot2 language: Continue wrote onboardingStep passcode", !!langWrite);
+  } else {
+    check(
+      "boot2 language: Continue wrote onboardingStep passcode",
+      false,
+      "no button to click",
+    );
+  }
+  // --- P6: the passcode step sits between Language and Ready. ---
   // Get Started shows the pad (no violet button on this screen — the
   // pad auto-submits at six confirm digits, the lock screen's
   // auto-verify shape). Drive 123456 twice (entry + confirm) and
