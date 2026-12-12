@@ -431,6 +431,28 @@ static void print_usage(FILE *f)
             "  sevyn music seek <seconds>  seek inside the current track\n"
             "  sevyn music volume <0..100> set playback volume (clamped)\n"
             "  sevyn music scan [dir]      list playable files (JSON)\n"
+            "  sevyn cast [--socket <path>] <verb>\n"
+            "                              talk to a castd other than the\n"
+            "                              system one (harness socket)\n"
+            "  sevyn cast list             cast targets on the LAN (JSON)\n"
+            "  sevyn cast status           casting state (JSON)\n"
+            "  sevyn cast play <id[,id...]> [path|url]\n"
+            "                              cast to one target or a group\n"
+            "                              (default source: audiod's\n"
+            "                              current track)\n"
+            "  sevyn cast pause [id]       pause (one session or all)\n"
+            "  sevyn cast resume [id]      resume\n"
+            "  sevyn cast stop [id]        stop (one session or all)\n"
+            "  sevyn cast volume <0..100>  set volume on all sessions\n"
+            "  sevyn cast volume <id> <0..100>\n"
+            "                              set one session's volume\n"
+            "  sevyn cast mute [id] on|off mute/unmute\n"
+            "  sevyn cast seek <seconds>   seek the cast session\n"
+            "  sevyn cast next|prev        queue advance\n"
+            "  sevyn cast queue <path|url> append to the queue\n"
+            "  sevyn cast pair <id> [pin]  AirPlay 2 pairing\n"
+            "  sevyn cast forget <id>      drop pairing credentials\n"
+            "  sevyn cast refresh          re-run discovery\n"
             "  sevyn net status            link, address, gateway, DNS,\n"
             "                              wifi\n"
             "  sevyn net dns <host>        resolve a name (guest DNS)\n"
@@ -6968,6 +6990,130 @@ static int cmd_music(int argc, char **argv)
         else
             snprintf(cmd, sizeof(cmd), "SCAN");
         return audio_roundtrip(cmd);
+    }
+    return usage();
+}
+
+/* ------------------------------------------------------------------ */
+/* cast — AirPlay / Chromecast / DLNA via castd (v2/cast)             */
+/* ------------------------------------------------------------------ */
+
+/* Talk to castd (the cast daemon). Same line protocol + reply shape
+ * as audiod: one line out, one bare JSON line back, exit code follows
+ * the payload's ok flag. Discovery, senders, and the media server
+ * live in the daemon; this is only the Terminal surface. */
+#define CAST_SOCK "/run/sevyn-cast.sock"
+
+static int cast_roundtrip(const char *cmd)
+{
+    int fd = connect_sock("SEVYN_CAST_SOCK", CAST_SOCK);
+    if (fd < 0) {
+        fprintf(stderr, "error: cannot reach the cast daemon\n");
+        return 1;
+    }
+    if (comms_send(fd, cmd) != 0) {
+        fprintf(stderr, "error: cannot talk to the cast daemon\n");
+        close(fd);
+        return 1;
+    }
+    static char reply[65536];
+    int n = read_line(fd, reply, sizeof(reply));
+    close(fd);
+    if (n <= 0) {
+        fprintf(stderr, "error: no reply from the cast daemon\n");
+        return 1;
+    }
+    int rc = print_reply(reply);
+    if (rc == 0 && strncmp(reply, "{\"ok\":false", 11) == 0)
+        return 1;
+    return rc;
+}
+
+static int cmd_cast(int argc, char **argv)
+{
+    if (argc < 3)
+        return usage();
+    if (strcmp(argv[2], "--socket") == 0) {
+        if (argc < 5)
+            return usage();
+        setenv("SEVYN_CAST_SOCK", argv[3], 1);
+        argv += 2;
+        argc -= 2;
+    }
+    const char *verb = argv[2];
+
+    if (strcmp(verb, "list") == 0 && argc == 3)
+        return cast_roundtrip("LIST");
+    if (strcmp(verb, "status") == 0 && argc == 3)
+        return cast_roundtrip("STATUS");
+    if (strcmp(verb, "refresh") == 0 && argc == 3)
+        return cast_roundtrip("REFRESH");
+    if (strcmp(verb, "next") == 0 && argc == 3)
+        return cast_roundtrip("NEXT");
+    if (strcmp(verb, "prev") == 0 && argc == 3)
+        return cast_roundtrip("PREV");
+    if ((strcmp(verb, "pause") == 0 || strcmp(verb, "resume") == 0 ||
+         strcmp(verb, "stop") == 0) &&
+        (argc == 3 || argc == 4)) {
+        char cmd[512];
+        const char *wire = strcmp(verb, "pause") == 0    ? "PAUSE"
+                           : strcmp(verb, "resume") == 0 ? "RESUME"
+                                                         : "STOP";
+        if (argc == 4)
+            snprintf(cmd, sizeof(cmd), "%s %s", wire, argv[3]);
+        else
+            snprintf(cmd, sizeof(cmd), "%s", wire);
+        return cast_roundtrip(cmd);
+    }
+    if (strcmp(verb, "volume") == 0 && (argc == 4 || argc == 5)) {
+        char cmd[512];
+        if (argc == 5)
+            snprintf(cmd, sizeof(cmd), "VOLUME %s %s", argv[3], argv[4]);
+        else
+            snprintf(cmd, sizeof(cmd), "VOLUME %s", argv[3]);
+        return cast_roundtrip(cmd);
+    }
+    if (strcmp(verb, "mute") == 0 && (argc == 4 || argc == 5)) {
+        char cmd[512];
+        if (argc == 5)
+            snprintf(cmd, sizeof(cmd), "MUTE %s %s", argv[3], argv[4]);
+        else
+            snprintf(cmd, sizeof(cmd), "MUTE %s", argv[3]);
+        return cast_roundtrip(cmd);
+    }
+    if (strcmp(verb, "seek") == 0 && argc == 4) {
+        char cmd[64];
+        snprintf(cmd, sizeof(cmd), "SEEK %s", argv[3]);
+        return cast_roundtrip(cmd);
+    }
+    if (strcmp(verb, "forget") == 0 && argc == 4) {
+        char cmd[512];
+        snprintf(cmd, sizeof(cmd), "FORGET %s", argv[3]);
+        return cast_roundtrip(cmd);
+    }
+    if (strcmp(verb, "pair") == 0 && (argc == 4 || argc == 5)) {
+        char cmd[512];
+        if (argc == 5)
+            snprintf(cmd, sizeof(cmd), "PAIR %s %s", argv[3], argv[4]);
+        else
+            snprintf(cmd, sizeof(cmd), "PAIR %s", argv[3]);
+        return cast_roundtrip(cmd);
+    }
+    if (strcmp(verb, "queue") == 0 && argc >= 4) {
+        char cmd[8192];
+        int n = snprintf(cmd, sizeof(cmd), "QUEUE");
+        for (int i = 3; i < argc && n > 0 && (size_t)n < sizeof(cmd); i++)
+            n += snprintf(cmd + n, sizeof(cmd) - (size_t)n, " %s", argv[i]);
+        return cast_roundtrip(cmd);
+    }
+    if (strcmp(verb, "play") == 0 && argc >= 4) {
+        /* Source may be a path with spaces: join the remaining argv
+         * (castd splits target-id from source at the first space). */
+        char cmd[8192];
+        int n = snprintf(cmd, sizeof(cmd), "PLAY %s", argv[3]);
+        for (int i = 4; i < argc && n > 0 && (size_t)n < sizeof(cmd); i++)
+            n += snprintf(cmd + n, sizeof(cmd) - (size_t)n, " %s", argv[i]);
+        return cast_roundtrip(cmd);
     }
     return usage();
 }
@@ -16746,6 +16892,8 @@ static int dispatch(int argc, char **argv)
         return cmd_camera(argc, argv);
     if (strcmp(argv[1], "music") == 0)
         return cmd_music(argc, argv);
+    if (strcmp(argv[1], "cast") == 0)
+        return cmd_cast(argc, argv);
     if (strcmp(argv[1], "net") == 0)
         return cmd_net(argc, argv);
     if (strcmp(argv[1], "notify") == 0)

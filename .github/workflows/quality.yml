@@ -70,6 +70,26 @@ jobs:
       - name: Run audiod harness (null device, 7 test WAVs + fixtures)
         run: SEVYN_AUDIOD_BIN=/tmp/sevyn-audiod SEVYN_AUDIO_TEST_MEDIA=/tmp/sevyn-test-media/audio node v2/audio/test-audiod.mjs
 
+  # cast: AirPlay / Chromecast / DLNA senders + castd (v2/cast).
+  # Zero-dep Node; every transport is a mock or loopback (mock DLNA
+  # renderer, scripted Cast channel, mock RTSP receiver, SRP math).
+  # Real receivers are GF65-LAN-only proof (see v2/cast/README.md).
+  cast:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - name: Run cast tests (mock renderer / transports)
+        run: node v2/cast/test-cast.mjs
+      - name: Run full-build cast tests (mock HomePod / RAOP / PTP)
+        run: node v2/cast/test-cast-full.mjs
+      - name: Compile sevyn CLI (cast subcommand)
+        run: >-
+          gcc -fsyntax-only -Wall -Wextra v2/update/sevyn.c
+
   # rn-audio: the RN audio module (v2/rn) — the audiod client the host
   # speaks plus the JS media/audio adapters. The C++ test drives the
   # client against a fake audiod (no daemon, no hardware); the JS

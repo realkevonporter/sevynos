@@ -1,0 +1,229 @@
+// SevynOS Music/Radio — cast picker pure library.
+//
+// The picker (cast-picker.tsx) talks to castd through the `sevyn
+// cast` CLI contract (v2/cast): list/play/pause/resume/stop/
+// volume/mute/seek, one JSON line back. Everything parseable or
+// decidable without a daemon lives here so it is unit-tested in
+// v2/apps/test/cast-lib-test.mjs: command building (including
+// multi-target groups and per-target volume), reply parsing
+// (sessions[] group state), and the honest capability note per
+// target. The daemon enforces the same rules; the UI shows them
+// before the tap, not after.
+//
+// The same picker serves Music (currentSource = track path) and
+// Radio (currentSource = station stream URL).
+
+export type CastKind = "airplay" | "chromecast" | "dlna";
+
+export interface CastTarget {
+  id: string;
+  name: string;
+  kind: CastKind;
+  host: string;
+  port: number;
+  protocols: string[];
+  txt: Record<string, string | boolean>;
+}
+
+export interface CastingState {
+  targetId: string;
+  name: string;
+  kind: CastKind;
+  source: string;
+}
+
+export interface CastSession extends CastingState {
+  state: string; // connecting|playing|paused|reconnecting|error
+  volume: number;
+  mode: string | null;
+  error: string | null;
+}
+
+export type CastReply =
+  | { ok: true; targets: CastTarget[] }
+  | {
+      ok: true;
+      casting: CastingState | null;
+      sessions: CastSession[];
+      targetCount: number;
+    }
+  | { ok: false; error: string; code: string };
+
+// Same quoting rule as music-lib's quoteArg: the sevyn CLI splits
+// on whitespace, so values with spaces ride in double quotes.
+export function quoteCastArg(value: string): string {
+  return '"' + value.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
+}
+
+export function castListCommand(): string {
+  return "sevyn cast list";
+}
+
+export function castRefreshCommand(): string {
+  return "sevyn cast refresh";
+}
+
+export function castStatusCommand(): string {
+  return "sevyn cast status";
+}
+
+// source: local path (track) or http(s) URL (radio stream). Null
+// means "whatever audiod is playing" — castd resolves it. Multiple
+// target ids cast as a synchronized group.
+export function castPlayCommand(
+  targetIds: string | string[],
+  source: string | null,
+): string {
+  const ids = Array.isArray(targetIds) ? targetIds.join(",") : targetIds;
+  const base = "sevyn cast play " + quoteCastArg(ids);
+  return source === null || source === "" ? base : base + " " + quoteCastArg(source);
+}
+
+export function castPauseCommand(targetId?: string): string {
+  return targetId ? "sevyn cast pause " + quoteCastArg(targetId) : "sevyn cast pause";
+}
+
+export function castResumeCommand(targetId?: string): string {
+  return targetId ? "sevyn cast resume " + quoteCastArg(targetId) : "sevyn cast resume";
+}
+
+export function castStopCommand(targetId?: string): string {
+  return targetId ? "sevyn cast stop " + quoteCastArg(targetId) : "sevyn cast stop";
+}
+
+export function castVolumeCommand(percent: number, targetId?: string): string {
+  const level = Math.max(0, Math.min(100, Math.round(percent)));
+  return targetId
+    ? "sevyn cast volume " + quoteCastArg(targetId) + " " + String(level)
+    : "sevyn cast volume " + String(level);
+}
+
+export function castMuteCommand(muted: boolean, targetId?: string): string {
+  const base = "sevyn cast mute ";
+  return targetId
+    ? base + quoteCastArg(targetId) + (muted ? " on" : " off")
+    : base + (muted ? "on" : "off");
+}
+
+export function castSeekCommand(seconds: number): string {
+  return "sevyn cast seek " + String(Math.max(0, Math.round(seconds)));
+}
+
+export function castPairCommand(targetId: string, pin?: string): string {
+  const base = "sevyn cast pair " + quoteCastArg(targetId);
+  return pin ? base + " " + quoteCastArg(pin) : base;
+}
+
+// Parse one castd JSON reply line. Never throws: a daemon that is
+// down, an old sevyn without `cast`, or garbage on the wire all
+// become an honest {ok:false} the picker can show verbatim.
+export function parseCastReply(out: string): CastReply {
+  const line = out.trim().split("\n").filter(Boolean).pop() ?? "";
+  if (line === "") {
+    return {
+      ok: false,
+      error: "Cast service did not answer. Is castd running?",
+      code: "unreachable",
+    };
+  }
+  try {
+    const parsed: unknown = JSON.parse(line);
+    if (typeof parsed !== "object" || parsed === null) {
+      throw new Error("not an object");
+    }
+    const reply = parsed as Record<string, unknown>;
+    if (reply.ok === false) {
+      return {
+        ok: false,
+        error:
+          typeof reply.error === "string"
+            ? reply.error
+            : "Cast service refused the request.",
+        code: typeof reply.code === "string" ? reply.code : "internal",
+      };
+    }
+    if (reply.ok !== true) throw new Error("missing ok");
+    if (Array.isArray(reply.targets)) {
+      return { ok: true, targets: reply.targets as CastTarget[] };
+    }
+    return {
+      ok: true,
+      casting: (reply.casting as CastingState | null) ?? null,
+      sessions: Array.isArray(reply.sessions) ? (reply.sessions as CastSession[]) : [],
+      targetCount: typeof reply.targetCount === "number" ? reply.targetCount : 0,
+    };
+  } catch {
+    return {
+      ok: false,
+      error: "Cast service sent an unreadable reply: " + line.slice(0, 120),
+      code: "protocol",
+    };
+  }
+}
+
+export function kindLabel(kind: CastKind): string {
+  if (kind === "airplay") return "AirPlay";
+  if (kind === "chromecast") return "Chromecast";
+  return "DLNA";
+}
+
+function isHomePodClass(target: CastTarget): boolean {
+  const model = String(target.txt.model ?? target.txt.am ?? "");
+  return /homepod|audioaccessory/i.test(model);
+}
+
+function featuresOf(target: CastTarget): bigint {
+  const raw = String(target.txt.features ?? target.txt.sf ?? target.txt.ft ?? "");
+  if (raw === "") return BigInt(0);
+  try {
+    const parts = raw.split(",").map((s) => BigInt(s.trim()));
+    return parts.length === 1 ? parts[0] : parts[0] | (parts[1] << BigInt(32));
+  } catch {
+    return BigInt(0);
+  }
+}
+
+// What the picker says under a target before the user taps.
+// Mirrors castd's routing (v2/cast/airplay.mjs capability()):
+// AirPlay 2 (transient or PIN pairing, buffered where offered),
+// RAOP for legacy receivers (et=0/1), FairPlay-only refused.
+export function capabilityNote(target: CastTarget): string {
+  if (target.kind === "dlna") return "DLNA renderer";
+  if (target.kind === "chromecast") return "Chromecast";
+  const features = featuresOf(target);
+  const transient = (features & (BigInt(1) << BigInt(48))) !== BigInt(0);
+  const buffered = (features & (BigInt(1) << BigInt(40))) !== BigInt(0);
+  if (target.protocols.includes("airplay")) {
+    if (isHomePodClass(target)) {
+      return buffered
+        ? "HomePod · AirPlay 2 buffered, multi-room ready"
+        : "HomePod · AirPlay 2";
+    }
+    if (transient) return "AirPlay 2 · no PIN needed";
+    if ((features & (BigInt(1) << BigInt(46))) !== BigInt(0))
+      return "AirPlay 2 · PIN pairing";
+    return "AirPlay";
+  }
+  const et = String(target.txt.et ?? "");
+  const types = et === "" ? [] : et.split(",").map((s) => s.trim());
+  if (types.includes("0") || types.includes("1")) {
+    return "AirPlay (legacy RAOP)";
+  }
+  return "AirPlay — FairPlay-only receiver, not supported";
+}
+
+export function isCastable(target: CastTarget): boolean {
+  if (target.kind === "dlna" || target.kind === "chromecast") return true;
+  if (target.protocols.includes("airplay")) return true;
+  const et = String(target.txt.et ?? "");
+  const types = et === "" ? [] : et.split(",").map((s) => s.trim());
+  return types.includes("0") || types.includes("1");
+}
+
+// Group selection helpers for the picker: toggle a target in the
+// pending group; the group casts together on "Cast to group".
+export function toggleGroupSelection(selected: string[], targetId: string): string[] {
+  return selected.includes(targetId)
+    ? selected.filter((id) => id !== targetId)
+    : [...selected, targetId];
+}

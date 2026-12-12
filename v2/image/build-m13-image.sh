@@ -1077,6 +1077,17 @@ if [ -n "$COMMS_NODE_SRC" ]; then
 else
   ln -s ../code-server/lib/node "$STAGE/usr/share/sevyn/comms/node"
 fi
+# castd (casting): zero-dep Node daemon + sender modules, run on the
+# comms Node runtime above. Owns /run/sevyn-cast.sock; discovery is
+# mDNS + SSDP on the LAN, senders are DLNA SOAP / Cast channel /
+# AirPlay (see v2/cast/README.md for what is proven vs gated).
+mkdir -p "$STAGE/usr/share/sevyn/cast"
+cp "$ROOT/cast/castd.mjs" "$ROOT/cast/cast-targets.mjs" \
+   "$ROOT/cast/dlna.mjs" "$ROOT/cast/chromecast.mjs" \
+   "$ROOT/cast/airplay.mjs" "$ROOT/cast/airplay2.mjs" \
+   "$ROOT/cast/hap.mjs" "$ROOT/cast/bplist.mjs" \
+   "$ROOT/cast/alac.mjs" "$ROOT/cast/ptp.mjs" \
+   "$STAGE/usr/share/sevyn/cast/"
 cp "$BUILD_TMP/pristine/"*.sevyn "$STAGE/usr/share/sevyn/pristine/"
 cp "$BUILD_TMP/test-bundles/"*.sevyn "$STAGE/usr/share/sevyn/test-bundles/"
 cp "$BUILD_TMP/trusted-keys/"*.pub "$STAGE/usr/share/sevyn/trusted-keys/"
@@ -1706,6 +1717,13 @@ fi
 # commsd block above creates it.)
 /usr/local/bin/sevyn-audiod >/data/logs/audiod.log 2>&1 &
 echo "audiod started @ $(cut -d" " -f1 /proc/uptime)s"
+# castd (casting): AirPlay/Chromecast/DLNA discovery + senders on
+# the comms Node runtime. Best-effort like commsd: no LAN means an
+# empty target list, never a boot failure. Log on /data like the
+# other daemons.
+/usr/share/sevyn/comms/node /usr/share/sevyn/cast/castd.mjs \
+  >/data/logs/castd.log 2>&1 &
+echo "castd started @ $(cut -d" " -f1 /proc/uptime)s"
 # videod (first-party video): owns /run/sevyn-video.sock (decodes
 # local + HLS video into the /sevyn-video-<id> SHM segments and the
 # /sevyn-video-audio ring). Starts after audiod — videod sends

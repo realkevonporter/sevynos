@@ -46,6 +46,7 @@ import {
   View,
   useWindowDimensions,
 } from "react-native";
+import { CastPicker } from "./cast-picker";
 import { runCli } from "./cli";
 import { symbolDarkPath, symbolPath } from "./icons";
 import {
@@ -302,6 +303,7 @@ export function Music(): React.ReactElement {
   const [namingPlaylist, setNamingPlaylist] = React.useState<boolean>(false);
   const [newPlaylistName, setNewPlaylistName] = React.useState<string>("");
   const [miniPlayerOpen, setMiniPlayerOpen] = React.useState<boolean>(false);
+  const [castOpen, setCastOpen] = React.useState<boolean>(false);
 
   const pollRef = React.useRef<boolean>(false);
   const advancingRef = React.useRef<boolean>(false);
@@ -1773,6 +1775,11 @@ export function Music(): React.ReactElement {
                 void setVolumeTo(status.volume + VOLUME_STEP);
               })}
             </View>
+            <View style={{ marginRight: 8 }}>
+              {controlButton("Cast", () => setCastOpen(true), {
+                active: castOpen,
+              })}
+            </View>
             {controlButton(
               miniPlayerOpen ? "Hide mini player" : "Mini player",
               toggleMiniPlayer,
@@ -2141,6 +2148,15 @@ export function Music(): React.ReactElement {
       ) : null}
       {tracks.length > 0 || current !== null ? nowPlayingBar() : null}
       {addToPlaylistSheet()}
+      {castOpen ? (
+        <CastPicker
+          colors={colors}
+          accentFill={accentFill}
+          currentSource={currentPath}
+          currentTitle={current !== null ? current.title : ""}
+          onClose={() => setCastOpen(false)}
+        />
+      ) : null}
     </View>
   );
 }

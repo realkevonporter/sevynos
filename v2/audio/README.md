@@ -85,6 +85,15 @@ MIXERVOLUME <0..100>
 SCAN [dir]        -> {ok, tracks:[{id, title, artist, album,
                       durationSec, path, format}]} (default /data;
                       undecodable files skipped, never fail the scan)
+OUTPUT LOCAL|CAST|BOTH
+                  -> status (where decoded PCM goes; CAST = cast
+                     tap only, works with no audio device)
+TAP               -> {ok,tap:true}, then framed binary PCM chunks
+                     [u32le len][u32le type][u64le pos][payload]
+                     (0 PCM s16le pre-volume, 1 format, 2 flush,
+                     3 EOF, 4 paused, 5 resumed) — castd's feed
+                     for AirPlay; one subscriber, dropped if it
+                     stops reading
 SHUTDOWN          -> {ok}, then a clean exit (tests)
 ```
 
