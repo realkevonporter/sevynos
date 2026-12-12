@@ -1,0 +1,298 @@
+// Sevyn Browser — sevyn-webd client (CONTRACT.md v1).
+//
+// Control plane is `sevyn web …` CLI verbs over Sevyn.execAsync
+// (cli.exec permission), JSON on stdout. Pre-spike images have no
+// daemon: `sevyn web status` exits 3 and the shell falls back to
+// mock-webd.ts, labelling itself "Engine preview". The shell only
+// ever talks to the WebdClient interface below — mock and daemon are
+// interchangeable, which is the point of the contract.
+
+import type { TabState, PrivacyReport } from "./browser-lib";
+
+export type { TabState, PrivacyReport };
+
+export interface HistoryEntry {
+  url: string;
+  title: string;
+  visitedAt: number;
+}
+export interface Bookmark {
+  id: string;
+  title: string;
+  url: string;
+  folder?: string;
+}
+export interface ReadingItem {
+  id: string;
+  title: string;
+  url: string;
+  minutes: number;
+  read: boolean;
+}
+export interface ReaderArticle {
+  title: string;
+  byline: string;
+  siteName: string;
+  minutes: number;
+  paragraphs: string[];
+}
+export interface Download {
+  id: string;
+  filename: string;
+  url: string;
+  bytesDone: number;
+  bytesTotal: number | null;
+  state: "downloading" | "done" | "failed" | "cancelled";
+  path?: string;
+  scanned: boolean;
+}
+export interface Extension {
+  id: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  siteAccess: "on-click" | "granted-sites";
+  grantedHosts: string[];
+  blockedOnPage?: number;
+}
+export interface PwaManifest {
+  name: string;
+  shortName?: string;
+  startUrl: string;
+  scope: string;
+  themeColor?: string;
+  iconUrl?: string;
+  display: "standalone" | "minimal-ui" | "browser";
+}
+export interface PageContent {
+  // Mock-only surface payload. With the real daemon the page is a
+  // DMA-BUF texture (SevynWebView) and this is never sent.
+  kind: "article" | "search" | "generic" | "blank";
+  title: string;
+  siteName: string;
+  paragraphs: string[];
+  results?: { title: string; url: string; snippet: string }[];
+  banner?: string;
+}
+
+export interface WebdClient {
+  readonly engine: "mock" | "wpe";
+  status(): Promise<{ running: boolean; version: string; drm: string }>;
+  tabs(): Promise<{ tabs: TabState[]; activeId: string | null }>;
+  openTab(url: string, opts?: { private?: boolean }): Promise<TabState>;
+  closeTab(id: string): Promise<void>;
+  activate(id: string): Promise<void>;
+  navigate(id: string, url: string): Promise<TabState>;
+  back(id: string): Promise<TabState>;
+  forward(id: string): Promise<TabState>;
+  reload(id: string): Promise<TabState>;
+  zoom(id: string, factor: number): Promise<TabState>;
+  find(id: string, text: string): Promise<{ matches: number; active: number }>;
+  pageContent(id: string): Promise<PageContent | null>; // mock surface only
+  history(): Promise<HistoryEntry[]>;
+  clearHistory(): Promise<number>;
+  bookmarks(): Promise<Bookmark[]>;
+  addBookmark(url: string, title: string): Promise<Bookmark[]>;
+  removeBookmark(id: string): Promise<Bookmark[]>;
+  readingList(): Promise<ReadingItem[]>;
+  addReading(url: string): Promise<ReadingItem[]>;
+  removeReading(id: string): Promise<ReadingItem[]>;
+  reader(id: string): Promise<ReaderArticle | null>;
+  privacyReport(): Promise<PrivacyReport>;
+  downloads(): Promise<Download[]>;
+  cancelDownload(id: string): Promise<Download[]>;
+  extensions(): Promise<Extension[]>;
+  setExtensionEnabled(id: string, enabled: boolean): Promise<Extension[]>;
+  grantExtensionSite(id: string, host: string): Promise<Extension[]>;
+  revokeExtensionSite(id: string, host: string): Promise<Extension[]>;
+  pwaManifest(id: string): Promise<PwaManifest | null>;
+  pwaInstall(id: string): Promise<{ id: string; name: string } | null>;
+}
+
+// --- CLI transport -------------------------------------------------
+
+declare const Sevyn: {
+  exec(cmdline: string): string;
+  execAsync(cmdline: string): Promise<string>;
+  log(msg: string): void;
+  clipboardWrite?: (text: string) => void;
+};
+
+function quote(arg: string): string {
+  return "'" + arg.replace(/'/g, "'\\''") + "'";
+}
+
+async function verb<T>(args: string[]): Promise<{ code: number; data: T | null }> {
+  const raw = await Sevyn.execAsync("sevyn web " + args.map(quote).join(" "));
+  const nl = raw.indexOf("\n");
+  if (nl < 0) return { code: -1, data: null };
+  const code = parseInt(raw.slice(0, nl), 10);
+  let data: T | null = null;
+  try {
+    data = JSON.parse(raw.slice(nl + 1)) as T;
+  } catch {
+    data = null;
+  }
+  return { code: Number.isNaN(code) ? -1 : code, data };
+}
+
+export class CliWebdClient implements WebdClient {
+  readonly engine = "wpe" as const;
+  async status() {
+    const { code, data } = await verb<{ version: string; drm: string }>(["status"]);
+    return {
+      running: code === 0,
+      version: data?.version ?? "",
+      drm: data?.drm ?? "unavailable",
+    };
+  }
+  async tabs() {
+    const { data } = await verb<{ tabs: TabState[]; activeId: string | null }>(["tabs"]);
+    return data ?? { tabs: [], activeId: null };
+  }
+  async openTab(url: string, opts?: { private?: boolean }) {
+    const args = ["open-tab", ...(opts?.private ? ["--private"] : []), url];
+    const { data } = await verb<{ tab: TabState }>(args);
+    if (!data) throw new Error("could not open tab");
+    return data.tab;
+  }
+  async closeTab(id: string) {
+    await verb(["close-tab", id]);
+  }
+  async activate(id: string) {
+    await verb(["activate", id]);
+  }
+  private async tabVerb(
+    name: string,
+    id: string,
+    extra: string[] = [],
+  ): Promise<TabState> {
+    const { data } = await verb<{ tab: TabState }>([name, id, ...extra]);
+    if (!data) throw new Error(name + " failed");
+    return data.tab;
+  }
+  navigate(id: string, url: string) {
+    return this.tabVerb("navigate", id, [url]);
+  }
+  back(id: string) {
+    return this.tabVerb("back", id);
+  }
+  forward(id: string) {
+    return this.tabVerb("forward", id);
+  }
+  reload(id: string) {
+    return this.tabVerb("reload", id);
+  }
+  zoom(id: string, factor: number) {
+    return this.tabVerb("zoom", id, [String(factor)]);
+  }
+  async find(id: string, text: string) {
+    const { data } = await verb<{ matches: number; active: number }>(["find", id, text]);
+    return data ?? { matches: 0, active: 0 };
+  }
+  async pageContent(): Promise<PageContent | null> {
+    return null;
+  } // texture, not payload
+  async history() {
+    const { data } = await verb<{ entries: HistoryEntry[] }>(["history"]);
+    return data?.entries ?? [];
+  }
+  async clearHistory() {
+    const { data } = await verb<{ cleared: number }>(["clear-history"]);
+    return data?.cleared ?? 0;
+  }
+  async bookmarks() {
+    const { data } = await verb<{ bookmarks: Bookmark[] }>(["bookmarks"]);
+    return data?.bookmarks ?? [];
+  }
+  async addBookmark(url: string, title: string) {
+    const { data } = await verb<{ bookmarks: Bookmark[] }>([
+      "bookmark",
+      "add",
+      url,
+      title,
+    ]);
+    return data?.bookmarks ?? [];
+  }
+  async removeBookmark(id: string) {
+    const { data } = await verb<{ bookmarks: Bookmark[] }>(["bookmark", "remove", id]);
+    return data?.bookmarks ?? [];
+  }
+  async readingList() {
+    const { data } = await verb<{ items: ReadingItem[] }>(["reading-list"]);
+    return data?.items ?? [];
+  }
+  async addReading(url: string) {
+    const { data } = await verb<{ items: ReadingItem[] }>(["reading", "add", url]);
+    return data?.items ?? [];
+  }
+  async removeReading(id: string) {
+    const { data } = await verb<{ items: ReadingItem[] }>(["reading", "remove", id]);
+    return data?.items ?? [];
+  }
+  async reader(id: string) {
+    const { data } = await verb<{ article?: ReaderArticle }>(["reader", id]);
+    return data?.article ?? null;
+  }
+  async privacyReport(): Promise<PrivacyReport> {
+    const { data } = await verb<{ report: PrivacyReport }>(["privacy-report"]);
+    return (
+      data?.report ?? {
+        windowDays: 7,
+        trackersBlocked: 0,
+        sitesPrevented: 0,
+        thirdPartyCookiesBlocked: 0,
+        perSite: [],
+      }
+    );
+  }
+  async downloads() {
+    const { data } = await verb<{ downloads: Download[] }>(["downloads"]);
+    return data?.downloads ?? [];
+  }
+  async cancelDownload(id: string) {
+    const { data } = await verb<{ downloads: Download[] }>(["download", "cancel", id]);
+    return data?.downloads ?? [];
+  }
+  async extensions() {
+    const { data } = await verb<{ extensions: Extension[] }>(["extensions"]);
+    return data?.extensions ?? [];
+  }
+  async setExtensionEnabled(id: string, enabled: boolean) {
+    const { data } = await verb<{ extensions: Extension[] }>([
+      "extension",
+      enabled ? "enable" : "disable",
+      id,
+    ]);
+    return data?.extensions ?? [];
+  }
+  async grantExtensionSite(id: string, host: string) {
+    const { data } = await verb<{ extensions: Extension[] }>([
+      "extension",
+      "grant",
+      id,
+      host,
+    ]);
+    return data?.extensions ?? [];
+  }
+  async revokeExtensionSite(id: string, host: string) {
+    const { data } = await verb<{ extensions: Extension[] }>([
+      "extension",
+      "revoke",
+      id,
+      host,
+    ]);
+    return data?.extensions ?? [];
+  }
+  async pwaManifest(id: string) {
+    const { data } = await verb<{ manifest?: PwaManifest }>(["pwa-manifest", id]);
+    return data?.manifest ?? null;
+  }
+  async pwaInstall(id: string) {
+    const { data } = await verb<{ installed?: { id: string; name: string } }>([
+      "pwa-install",
+      id,
+    ]);
+    return data?.installed ?? null;
+  }
+}

@@ -793,6 +793,20 @@ mkdir -p "$BUILD_TMP/settings-fabric"
 python3 -c "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "$BUILD_TMP/settings-fabric.sevyn" "$BUILD_TMP/settings-fabric"
 grep -q '"renderer": *"fabric"' "$BUILD_TMP/settings-fabric/manifest.json" || { echo "error: settings manifest does not name renderer fabric" >&2; exit 1; }
 cp "$BUILD_TMP/settings-fabric/app.hbc" "$BUILD_TMP/app-dist/settings.hbc"
+# Browser Fabric shell (Sevyn Browser, src/browser/ Safari shell over
+# sevyn-webd/WPE): gated SEVYN_BROWSER_FABRIC=1, default off — nightly
+# keeps --browser-native until GF65 DMA-BUF proof.
+SEVYN_BROWSER_FABRIC="${SEVYN_BROWSER_FABRIC:-0}"
+BROWSER_BUNDLE_FLAG="--browser-native"
+if [ "$SEVYN_BROWSER_FABRIC" = "1" ]; then
+  BROWSER_BUNDLE_FLAG="--browser-fabric"
+  SEVYN_RN_VENDOR="$ROOT/rn/vendor/react-native-0.88" node "$RN_TOOLCHAIN/build-user-app.mjs" --src "$ROOT/apps/src/browser" --out "$BUILD_TMP/browser-fabric.sevyn" --toolchain "$RN_TOOLCHAIN" --bundler metro --renderer fabric
+  [ -f "$BUILD_TMP/browser-fabric.sevyn" ] || { echo "error: browser-fabric.sevyn not built" >&2; exit 1; }
+  mkdir -p "$BUILD_TMP/browser-fabric"
+  python3 -c "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "$BUILD_TMP/browser-fabric.sevyn" "$BUILD_TMP/browser-fabric"
+  grep -q '"renderer": *"fabric"' "$BUILD_TMP/browser-fabric/manifest.json" || { echo "error: browser manifest does not name renderer fabric" >&2; exit 1; }
+  cp "$BUILD_TMP/browser-fabric/app.hbc" "$BUILD_TMP/app-dist/browser.hbc"
+fi
 [ -f "$BUILD_TMP/app-dist/app.hbc" ] || { echo "error: app.hbc not built" >&2; exit 1; }
 [ -f "$BUILD_TMP/app-dist/crash.hbc" ] || { echo "error: crash.hbc not built" >&2; exit 1; }
 [ -f "$BUILD_TMP/app-dist/terminal.hbc" ] || { echo "error: terminal.hbc not built" >&2; exit 1; }
@@ -815,7 +829,7 @@ python3 "$APPS_DIR/make-bundles.py" \
   --settings-fabric \
   --files-hbc "$BUILD_TMP/app-dist/files.hbc" \
   --browser-hbc "$BUILD_TMP/app-dist/browser.hbc" \
-  --browser-native \
+  $BROWSER_BUNDLE_FLAG \
   --installer-hbc "$BUILD_TMP/app-dist/installer.hbc" \
   --camera-hbc "$BUILD_TMP/app-dist/camera.hbc" \
   --music-hbc "$BUILD_TMP/app-dist/music.hbc" \
@@ -1061,6 +1075,39 @@ tar xzf "$HERMES_TARBALL" -C "$BUILD_TMP/hermes-cli"
 [ -x "$BUILD_TMP/hermes-cli/hermesc" ] || { echo "error: Hermes tarball has no hermesc" >&2; exit 1; }
 echo "hermesc $HERMES_VERSION staged ($(du -sh "$BUILD_TMP/hermes-cli/hermesc" | cut -f1))"
 
+# --- WPE WebKit (Sevyn Browser, flag-gated) ------------------------------
+# Prebuilt prefix pinned in wpe-pin.txt (built by us on KVM from pinned
+# source; Ubuntu ships no WPE). SEVYN_STAGE_WPE=1 only; even staged,
+# init starts sevyn-webd only with sevyn.web=1. Placeholder artifact
+# sha hard-fails — never stage unverified bytes.
+SEVYN_STAGE_WPE="${SEVYN_STAGE_WPE:-0}"
+WPE_PREFIX=""
+if [ "$SEVYN_STAGE_WPE" = "1" ]; then
+  WPE_PIN_LINE="$(grep -v '^[[:space:]]*#' "$ROOT/image/wpe-pin.txt" | grep -v '^[[:space:]]*$' | head -n 1)"
+  WPE_VERSION="$(printf '%s' "$WPE_PIN_LINE" | awk '{print $1}')"
+  WPE_ARTIFACT_URL="$(printf '%s' "$WPE_PIN_LINE" | awk '{print $3}')"
+  WPE_ARTIFACT_SHA256="$(printf '%s' "$WPE_PIN_LINE" | awk '{print $4}')"
+  case "$WPE_ARTIFACT_SHA256" in
+    PLACEHOLDER*|"") echo "error: wpe-pin.txt artifact sha256 is still the placeholder — publish the KVM WPE build and fill the pin first" >&2; exit 1 ;;
+  esac
+  WPE_TARBALL="${WPE_TARBALL:-}"
+  if [ -z "$WPE_TARBALL" ]; then
+    WPE_TARBALL="$BUILD_TMP/wpe.tar.xz"
+    curl -fsSL --retry 3 --retry-all-errors --retry-delay 5 -o "$WPE_TARBALL" "$WPE_ARTIFACT_URL" || { echo "error: WPE artifact download failed" >&2; exit 1; }
+  fi
+  [ -f "$WPE_TARBALL" ] || { echo "error: WPE artifact not found: $WPE_TARBALL" >&2; exit 1; }
+  echo "$WPE_ARTIFACT_SHA256  $WPE_TARBALL" | sha256sum -c - || { echo "error: WPE artifact sha256 mismatch" >&2; exit 1; }
+  mkdir -p "$BUILD_TMP/wpe"
+  tar xf "$WPE_TARBALL" -C "$BUILD_TMP/wpe"
+  WPE_PREFIX="$BUILD_TMP/wpe/usr/share/sevyn/wpe"
+  ls "$WPE_PREFIX/lib"/libWPEWebKit-2.0.so.* >/dev/null 2>&1 || { echo "error: WPE artifact has no lib/libWPEWebKit-2.0.so.* under $WPE_PREFIX" >&2; exit 1; }
+  for f in "$SYSROOT/usr/bin/bwrap" "$SYSROOT/usr/bin/xdg-dbus-proxy" "$SYSROOT/usr/include/glib-2.0/glib.h"; do
+    [ -e "$f" ] || { echo "error: missing $f (install bubblewrap xdg-dbus-proxy libglib2.0-dev + WPE runtime deps)" >&2; exit 1; }
+  done
+  make -C "$ROOT/browser-webd" BUILD="$BUILD_TMP/webd-build" WPE_PREFIX="$WPE_PREFIX" WPE_RPATH=/usr/share/sevyn/wpe/lib WPE_VERSION="$WPE_VERSION" PKG_CONFIG_PATH="$SYSROOT/usr/lib/x86_64-linux-gnu/pkgconfig:$SYSROOT/usr/share/pkgconfig" || { echo "error: sevyn-webd build failed" >&2; exit 1; }
+  echo "WPE WebKit $WPE_VERSION staged ($(du -sh "$WPE_PREFIX" | cut -f1))"
+fi
+
 # --- stage the rootfs ------------------------------------------------------
 mkdir -p "$STAGE/bin" "$STAGE/proc" "$STAGE/sys" "$STAGE/dev" "$STAGE/run" \
          "$STAGE/tmp" "$STAGE/data" "$STAGE/root/.local/share/code-server/User" \
@@ -1068,7 +1115,7 @@ mkdir -p "$STAGE/bin" "$STAGE/proc" "$STAGE/sys" "$STAGE/dev" "$STAGE/run" \
          "$STAGE/usr/share/sevyn/shell" "$STAGE/usr/share/sevyn/pristine" \
          "$STAGE/usr/share/sevyn/tokrah" \
          "$STAGE/usr/share/sevyn/code-server" \
-         "$STAGE/usr/share/sevyn/chromium" \
+         "$STAGE/usr/share/sevyn/chromium" "$STAGE/usr/share/sevyn/wpe" \
          "$STAGE/usr/share/sevyn/ai/backends" \
          "$STAGE/usr/share/sevyn/test-bundles" \
          "$STAGE/usr/share/sevyn/app-build" \
@@ -1172,6 +1219,26 @@ for _bin in muse-ai openai-ai gemini-ai; do
   strip --strip-debug "$STAGE/usr/share/sevyn/ai/backends/$_bin" 2>/dev/null || true
 done
 echo "staged binaries stripped (sevyn-rn-host now $(stat -c %s "$STAGE/usr/local/bin/sevyn-rn-host") bytes)"
+if [ "$SEVYN_STAGE_WPE" = "1" ]; then
+  python3 "$ROOT/image/copy-closure.py" --extra-lib-dir "$WPE_PREFIX/lib" "$SYSROOT" "$STAGE" \
+    "$BUILD_TMP/webd-build/sevyn-webd:/usr/local/bin/sevyn-webd" \
+    "$BUILD_TMP/webd-build/sevyn-web:/usr/local/bin/sevyn-web" \
+    "$SYSROOT/usr/bin/bwrap:/usr/bin/bwrap" \
+    "$SYSROOT/usr/bin/xdg-dbus-proxy:/usr/bin/xdg-dbus-proxy"
+  cp -a "$WPE_PREFIX/." "$STAGE/usr/share/sevyn/wpe/"
+  ls "$STAGE/usr/share/sevyn/wpe/lib"/libWPEWebKit-2.0.so.* >/dev/null 2>&1 || { echo "error: WPE prefix not staged" >&2; exit 1; }
+  mkdir -p "$STAGE/etc/ld.so.conf.d" "$STAGE/usr/lib/x86_64-linux-gnu/gio/modules" "$STAGE/usr/lib/x86_64-linux-gnu/gstreamer-1.0"
+  printf '/usr/share/sevyn/wpe/lib\n' >"$STAGE/etc/ld.so.conf.d/sevyn-wpe.conf"
+  [ -f "$SYSROOT/usr/lib/x86_64-linux-gnu/gio/modules/libgiognutls.so" ] || { echo "error: missing libgiognutls.so (install glib-networking)" >&2; exit 1; }
+  cp "$SYSROOT/usr/lib/x86_64-linux-gnu/gio/modules/libgiognutls.so" "$STAGE/usr/lib/x86_64-linux-gnu/gio/modules/"
+  for _gst in libgstplayback libgstaudioconvert libgstvolume libgstapp libgsttypefindfunctions libgstaudiorate libgstvideoconvert libgstvideoscale libgstisomp4 libgstmatroska libgstsoup libgstaudioparsers libgstautodetect; do
+    _src="$SYSROOT/usr/lib/x86_64-linux-gnu/gstreamer-1.0/${_gst}.so"
+    [ -f "$_src" ] || { echo "error: missing GStreamer plugin $_src" >&2; exit 1; }
+    cp "$_src" "$STAGE/usr/lib/x86_64-linux-gnu/gstreamer-1.0/"
+  done
+  strip --strip-debug "$STAGE/usr/local/bin/sevyn-webd" "$STAGE/usr/local/bin/sevyn-web" 2>/dev/null || true
+  echo "WPE staged: $(du -sb "$STAGE/usr/share/sevyn/wpe" | cut -f1) bytes prefix"
+fi
 
 # ffmpeg shared libraries (videod): the copy-closure above staged
 # videod's binary + its SYSTEM libs (the ffmpeg prefix was on the
@@ -2264,6 +2331,19 @@ echo "audiod started @ $(cut -d" " -f1 /proc/uptime)s"
 # block above creates it.)
 /usr/local/bin/sevyn-videod >/data/logs/videod.log 2>&1 &
 echo "videod started @ $(cut -d" " -f1 /proc/uptime)s"
+
+# sevyn-webd (Sevyn Browser WPE engine): staged only SEVYN_STAGE_WPE=1,
+# started only sevyn.web=1 — Chromium stays default until GF65 proof.
+for a in $(cat /proc/cmdline); do case "$a" in sevyn.web=*) WEB_ARG=${a#sevyn.web=};; esac; done
+if [ "${WEB_ARG:-0}" = "1" ]; then
+  if [ -x /usr/local/bin/sevyn-webd ]; then
+    mkdir -p /data/browser/cache /data/logs
+    HOME=/data/browser XDG_CACHE_HOME=/data/browser/cache SEVYN_WEBD_SOCKET=/run/sevyn-webd.sock SEVYN_WEBD_STATE_DIR=/data/browser WEBKIT_EXEC_PATH=/usr/share/sevyn/wpe/libexec GST_PLUGIN_PATH=/usr/lib/x86_64-linux-gnu/gstreamer-1.0 GST_REGISTRY=/run/gst-registry.bin /usr/local/bin/sevyn-webd >/data/logs/sevyn-webd.log 2>&1 &
+    echo "WEBD started (sevyn.web=1)"
+  else
+    echo "WEBD sevyn.web=1 but sevyn-webd not staged; Chromium browser unchanged"
+  fi
+fi
 # tailscaled (AI relay 1a): the Tailscale daemon for the mesh the
 # cloud agent reaches the device over. Starts after DHCP (it needs
 # the network to reach the control plane) and after sevyn-updated /

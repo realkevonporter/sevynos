@@ -1,0 +1,1322 @@
+// Sevyn Browser — Safari-like Fabric RN shell (Kevon approved
+// 2026-12-12; scope ../../SCOPE.md, mockup sevyn-browser-mockup).
+//
+// No embedding: the page surface is a native texture inside this
+// window (sevyn-webd + WPE WebKit, DMA-BUF via Genesis — CONTRACT.md).
+// Until the Phase-0 spike lands the shell runs on mock-webd.ts and
+// labels itself "Engine preview"; swapping to the daemon changes the
+// client constructor only.
+//
+// Surfaces: sidebar (Bookmarks / Reading List / Privacy), toolbar
+// above tab strip (2026-12-07 revision, kept), unified address/search
+// pill, Start Page (Favorites / Reading List / Privacy Report),
+// Reader (A−/A+), Privacy Report, private tabs, PWA Add to Dock,
+// extensions panel (per-site grants), downloads, find-in-page, zoom,
+// history. Privacy copy is plain and daemon-backed: tracker blocking
+// on, no third-party cookies, private tabs leave nothing behind, no
+// Widevine (Netflix-class DRM won't play — stated, not discovered).
+
+import * as React from "react";
+import { Pressable, ScrollView, Text, TextInput, View } from "react-native";
+import {
+  downloadLabel,
+  faviconColor,
+  hostOf,
+  isBlankUrl,
+  pillLabel,
+  readerFontSize,
+  resolveAddressInput,
+  shortTitle,
+  zoomStep,
+} from "./browser-lib";
+import type { PrivacyReport, TabState } from "./browser-lib";
+import { CliWebdClient } from "./webd";
+import type {
+  Bookmark,
+  Download,
+  Extension,
+  HistoryEntry,
+  PageContent,
+  PwaManifest,
+  ReaderArticle,
+  ReadingItem,
+  WebdClient,
+} from "./webd";
+import { MockWebd } from "./mock-webd";
+import { paletteFor } from "./theme";
+import type { Palette } from "./theme";
+
+declare const Sevyn: {
+  exec(cmdline: string): string;
+  log(msg: string): void;
+  clipboardWrite?: (text: string) => void;
+};
+
+type Panel = "none" | "privacy" | "extensions" | "downloads" | "history" | "find";
+
+const FAVORITES = [
+  { name: "Tokrah", url: "https://tokrah.app", letter: "T", bg: "#5B5BD6" },
+  {
+    name: "The Sevyn Journal",
+    url: "https://journal.sevyn.app",
+    letter: "J",
+    bg: "#0e7490",
+  },
+  { name: "Sevyn Store", url: "https://store.sevynos.org", letter: "S", bg: "#047857" },
+  { name: "Sevyn", url: "https://sevyn.app/blog", letter: "S", bg: "#6d28d9" },
+];
+
+function readMode(): "light" | "dark" {
+  try {
+    const raw = Sevyn.exec("sevyn settings get mode");
+    return raw.includes("light") ? "light" : "dark";
+  } catch {
+    return "dark";
+  }
+}
+
+export function Browser(): React.ReactElement {
+  const [mode] = React.useState<"light" | "dark">(readMode);
+  const p: Palette = paletteFor(mode);
+  const clientRef = React.useRef<WebdClient | null>(null);
+  const [engine, setEngine] = React.useState<"mock" | "wpe">("mock");
+  const [tabs, setTabs] = React.useState<TabState[]>([]);
+  const [activeId, setActiveId] = React.useState<string | null>(null);
+  const [address, setAddress] = React.useState("");
+  const [editing, setEditing] = React.useState(false);
+  const [content, setContent] = React.useState<PageContent | null>(null);
+  const [panel, setPanel] = React.useState<Panel>("none");
+  const [reader, setReader] = React.useState<ReaderArticle | null>(null);
+  const [readerStep, setReaderStep] = React.useState(0);
+  const [report, setReport] = React.useState<PrivacyReport | null>(null);
+  const [bookmarks, setBookmarks] = React.useState<Bookmark[]>([]);
+  const [reading, setReading] = React.useState<ReadingItem[]>([]);
+  const [downloads, setDownloads] = React.useState<Download[]>([]);
+  const [extensions, setExtensions] = React.useState<Extension[]>([]);
+  const [history, setHistory] = React.useState<HistoryEntry[]>([]);
+  const [pwa, setPwa] = React.useState<PwaManifest | null>(null);
+  const [notice, setNotice] = React.useState<string | null>(null);
+  const [findText, setFindText] = React.useState("");
+  const [findResult, setFindResult] = React.useState<{
+    matches: number;
+    active: number;
+  } | null>(null);
+  const [sidebar, setSidebar] = React.useState(true);
+
+  const active = tabs.find((t) => t.id === activeId) ?? tabs[0] ?? null;
+  const isPrivate = !!active?.private;
+  const showStart = !active || isBlankUrl(active.url);
+
+  const flash = (msg: string) => {
+    setNotice(msg);
+    setTimeout(() => setNotice(null), 2600);
+  };
+
+  const refreshChrome = React.useCallback(async (c: WebdClient) => {
+    const [bm, rl, rp, dl, ex] = await Promise.all([
+      c.bookmarks(),
+      c.readingList(),
+      c.privacyReport(),
+      c.downloads(),
+      c.extensions(),
+    ]);
+    setBookmarks(bm);
+    setReading(rl);
+    setReport(rp);
+    setDownloads(dl);
+    setExtensions(ex);
+  }, []);
+
+  const syncTabs = React.useCallback(async (c: WebdClient, focusId?: string) => {
+    const { tabs: list, activeId: aid } = await c.tabs();
+    setTabs(list);
+    const focus = focusId ?? aid ?? list[0]?.id ?? null;
+    setActiveId(focus);
+    Sevyn.log("BROWSER tabs " + list.length);
+    Sevyn.log("BROWSER private " + list.filter((t) => t.private).length);
+    const tab = list.find((t) => t.id === focus) ?? null;
+    setContent(tab && !isBlankUrl(tab.url) ? await c.pageContent(tab.id) : null);
+    return tab;
+  }, []);
+
+  // Boot: real daemon if it answers, mock otherwise (pre-spike).
+  React.useEffect(() => {
+    (async () => {
+      const cli = new CliWebdClient();
+      const st = await cli
+        .status()
+        .catch(() => ({ running: false, version: "", drm: "" }));
+      const client: WebdClient = st.running ? cli : new MockWebd();
+      clientRef.current = client;
+      setEngine(client.engine);
+      Sevyn.log("BROWSER engine " + client.engine);
+      const existing = await client.tabs();
+      if (existing.tabs.length === 0) await client.openTab("sevyn://start");
+      await syncTabs(client);
+      await refreshChrome(client);
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const client = () => clientRef.current as WebdClient;
+
+  async function navigate(raw: string) {
+    const url = resolveAddressInput(raw);
+    if (!url || !active) return;
+    setReader(null);
+    setPanel("none");
+    setEditing(false);
+    const tab = await client().navigate(active.id, url);
+    Sevyn.log("BROWSER open title=" + tab.title + " url=" + tab.url);
+    await syncTabs(client(), tab.id);
+    await refreshChrome(client());
+  }
+
+  async function newTab(priv: boolean) {
+    const tab = await client().openTab("sevyn://start", { private: priv });
+    setReader(null);
+    setPanel("none");
+    setAddress("");
+    await syncTabs(client(), tab.id);
+  }
+
+  async function closeTab(tab: TabState) {
+    await client().closeTab(tab.id);
+    const { tabs: list } = await client().tabs();
+    if (list.length === 0) {
+      const fresh = await client().openTab("sevyn://start");
+      await syncTabs(client(), fresh.id);
+      return;
+    }
+    await syncTabs(client());
+  }
+
+  async function activate(tab: TabState) {
+    await client().activate(tab.id);
+    setReader(null);
+    setAddress("");
+    Sevyn.log("BROWSER activate id=" + tab.id);
+    await syncTabs(client(), tab.id);
+  }
+
+  async function navAction(kind: "back" | "forward" | "reload") {
+    if (!active) return;
+    setReader(null);
+    await client()[kind](active.id);
+    await syncTabs(client(), active.id);
+    await refreshChrome(client());
+  }
+
+  async function toggleReader() {
+    if (!active) return;
+    if (reader) {
+      setReader(null);
+      Sevyn.log("BROWSER reader off");
+      return;
+    }
+    const article = await client().reader(active.id);
+    if (article) {
+      setReader(article);
+      Sevyn.log("BROWSER reader on");
+    } else flash("Reader isn't available on this page");
+  }
+
+  async function openPwaSheet() {
+    if (!active) return;
+    const m = await client().pwaManifest(active.id);
+    if (m) setPwa(m);
+    else flash("This site isn't an installable web app");
+  }
+
+  async function installPwa() {
+    if (!active || !pwa) return;
+    const installed = await client().pwaInstall(active.id);
+    setPwa(null);
+    if (installed) {
+      Sevyn.log("BROWSER pwa-install " + installed.name);
+      flash(installed.name + " added to the Dock");
+    }
+  }
+
+  function share() {
+    if (!active || isBlankUrl(active.url)) return;
+    if (typeof Sevyn.clipboardWrite === "function") {
+      Sevyn.clipboardWrite(active.url);
+      flash("Link copied");
+    }
+  }
+
+  async function togglePanel(next: Panel) {
+    const opening = panel !== next;
+    setPanel(opening ? next : "none");
+    if (!opening) return;
+    if (next === "history") setHistory(await client().history());
+    if (next === "downloads") setDownloads(await client().downloads());
+    if (next === "privacy") setReport(await client().privacyReport());
+    if (next === "extensions") setExtensions(await client().extensions());
+  }
+
+  // --- small building blocks ---------------------------------------
+  const btn = (
+    label: string,
+    onPress: () => void,
+    opts?: { dim?: boolean; size?: number },
+  ) => (
+    <Pressable
+      onPress={onPress}
+      style={{
+        width: 30,
+        height: 30,
+        borderRadius: 7,
+        justifyContent: "center",
+        alignItems: "center",
+      }}
+    >
+      <Text
+        style={{
+          fontSize: opts?.size ?? 17,
+          color: opts?.dim ? p.textMuted : p.textSecondary,
+        }}
+      >
+        {label}
+      </Text>
+    </Pressable>
+  );
+  const card = (children: React.ReactNode) => (
+    <View
+      style={{
+        backgroundColor: p.card,
+        borderColor: p.border,
+        borderWidth: 1,
+        borderRadius: 12,
+        padding: 16,
+        marginBottom: 14,
+      }}
+    >
+      {children}
+    </View>
+  );
+  const sectionLabel = (text: string) => (
+    <Text
+      style={{ fontSize: 12, fontWeight: "700", color: p.textMuted, marginBottom: 10 }}
+    >
+      {text.toUpperCase()}
+    </Text>
+  );
+
+  const privacyCard = report
+    ? card(
+        <View>
+          {sectionLabel("Privacy Report")}
+          <View style={{ flexDirection: "row", alignItems: "center" }}>
+            <Text style={{ fontSize: 40, fontWeight: "700", color: p.accentText }}>
+              {report.trackersBlocked}
+            </Text>
+            <View style={{ marginLeft: 12 }}>
+              <Text style={{ fontSize: 15, fontWeight: "600", color: p.textPrimary }}>
+                trackers blocked
+              </Text>
+              <Text style={{ fontSize: 13, color: p.textMuted }}>
+                in the last {report.windowDays} days
+              </Text>
+            </View>
+          </View>
+          <Text
+            style={{
+              fontSize: 14,
+              color: p.textSecondary,
+              marginTop: 10,
+              lineHeight: 20,
+            }}
+          >
+            Sevyn Browser prevented {report.sitesPrevented} websites from profiling you.{" "}
+            {report.thirdPartyCookiesBlocked} third-party cookies blocked. No cross-site
+            tracking — by default, not by setting.
+          </Text>
+          <Text style={{ fontSize: 13, color: p.success, marginTop: 8 }}>
+            ⛨ Tracking prevention is on
+          </Text>
+          {report.perSite.slice(0, 5).map((s) => (
+            <View
+              key={s.host}
+              style={{
+                flexDirection: "row",
+                justifyContent: "space-between",
+                marginTop: 6,
+              }}
+            >
+              <Text style={{ fontSize: 13, color: p.textSecondary }}>{s.host}</Text>
+              <Text style={{ fontSize: 13, color: p.textMuted }}>
+                {s.blocked} blocked
+              </Text>
+            </View>
+          ))}
+        </View>,
+      )
+    : null;
+
+  const startPage = (
+    <ScrollView
+      style={{ flex: 1 }}
+      contentContainerStyle={{
+        padding: 28,
+        maxWidth: 860,
+        alignSelf: "center",
+        width: "100%",
+      }}
+    >
+      <Text style={{ fontSize: 28, fontWeight: "700", color: p.textPrimary }}>
+        {isPrivate ? "Private Browsing" : "Start Page"}
+      </Text>
+      <Text style={{ fontSize: 14, color: p.textMuted, marginTop: 4, marginBottom: 20 }}>
+        {isPrivate
+          ? "Pages you view in this tab won't appear in your history, and cookies and site data are discarded when you close it. Your network provider and the websites you visit can still see your activity."
+          : "Favorites, Reading List, and your Privacy Report — nothing leaves this device."}
+      </Text>
+      {isPrivate
+        ? card(
+            <View>
+              {[
+                ["No history", "Nothing is written to History or Reading List."],
+                ["Isolated storage", "Cookies and cache live in memory, per tab."],
+                ["Trackers blocked", "Tracking prevention stays on, always."],
+              ].map(([t, d]) => (
+                <View key={t} style={{ marginBottom: 10 }}>
+                  <Text style={{ fontSize: 15, fontWeight: "600", color: p.textPrimary }}>
+                    {t}
+                  </Text>
+                  <Text style={{ fontSize: 13, color: p.textMuted }}>{d}</Text>
+                </View>
+              ))}
+            </View>,
+          )
+        : null}
+      {sectionLabel("Favorites")}
+      <View style={{ flexDirection: "row", flexWrap: "wrap", marginBottom: 18 }}>
+        {FAVORITES.map((f) => (
+          <Pressable
+            key={f.url}
+            onPress={() => navigate(f.url)}
+            style={{
+              width: 104,
+              alignItems: "center",
+              marginRight: 12,
+              marginBottom: 12,
+            }}
+          >
+            <View
+              style={{
+                width: 56,
+                height: 56,
+                borderRadius: 14,
+                backgroundColor: f.bg,
+                justifyContent: "center",
+                alignItems: "center",
+              }}
+            >
+              <Text style={{ fontSize: 24, fontWeight: "700", color: "#ffffff" }}>
+                {f.letter}
+              </Text>
+            </View>
+            <Text
+              style={{
+                fontSize: 12,
+                color: p.textSecondary,
+                marginTop: 6,
+                textAlign: "center",
+              }}
+            >
+              {f.name}
+            </Text>
+          </Pressable>
+        ))}
+      </View>
+      {sectionLabel("Reading List")}
+      {card(
+        <View>
+          {reading.map((r) => (
+            <Pressable
+              key={r.id}
+              onPress={() => navigate(r.url)}
+              style={{ paddingVertical: 7 }}
+            >
+              <Text style={{ fontSize: 15, fontWeight: "600", color: p.textPrimary }}>
+                {r.title}
+              </Text>
+              <Text style={{ fontSize: 12, color: p.textMuted }}>
+                {hostOf(r.url)} · {r.minutes} min
+              </Text>
+            </Pressable>
+          ))}
+          {reading.length === 0 ? (
+            <Text style={{ fontSize: 13, color: p.textMuted }}>Nothing saved yet.</Text>
+          ) : null}
+        </View>,
+      )}
+      {privacyCard}
+    </ScrollView>
+  );
+
+  const pageSurface = reader ? (
+    <ScrollView
+      style={{ flex: 1, backgroundColor: p.page }}
+      contentContainerStyle={{
+        padding: 32,
+        maxWidth: 680,
+        alignSelf: "center",
+        width: "100%",
+      }}
+    >
+      <Text style={{ fontSize: 13, color: p.textMuted }}>{reader.siteName}</Text>
+      <Text
+        style={{ fontSize: 30, fontWeight: "700", color: p.textPrimary, marginTop: 6 }}
+      >
+        {reader.title}
+      </Text>
+      <Text style={{ fontSize: 13, color: p.textMuted, marginTop: 8, marginBottom: 18 }}>
+        {reader.byline}
+      </Text>
+      {reader.paragraphs.map((para, i) => (
+        <Text
+          key={i}
+          style={{
+            fontSize: readerFontSize(readerStep),
+            lineHeight: readerFontSize(readerStep) * 1.55,
+            color: p.textPrimary,
+            marginBottom: 16,
+          }}
+        >
+          {para}
+        </Text>
+      ))}
+    </ScrollView>
+  ) : content ? (
+    <ScrollView
+      style={{ flex: 1, backgroundColor: p.page }}
+      contentContainerStyle={{
+        padding: 28,
+        maxWidth: 760,
+        alignSelf: "center",
+        width: "100%",
+      }}
+    >
+      {content.siteName ? (
+        <Text style={{ fontSize: 13, fontWeight: "700", color: p.accentText }}>
+          {content.siteName}
+        </Text>
+      ) : null}
+      <Text
+        style={{
+          fontSize: 28,
+          fontWeight: "700",
+          color: p.textPrimary,
+          marginTop: 6,
+          marginBottom: 14,
+        }}
+      >
+        {content.title}
+      </Text>
+      {content.banner ? (
+        <View
+          style={{
+            backgroundColor: p.panel,
+            borderColor: p.border,
+            borderWidth: 1,
+            borderRadius: 10,
+            padding: 12,
+            marginBottom: 14,
+          }}
+        >
+          <Text style={{ fontSize: 13, color: p.success }}>⛨ {content.banner}</Text>
+        </View>
+      ) : null}
+      {content.paragraphs.map((para, i) => (
+        <Text
+          key={i}
+          style={{
+            fontSize: 16,
+            lineHeight: 25,
+            color: p.textSecondary,
+            marginBottom: 14,
+          }}
+        >
+          {para}
+        </Text>
+      ))}
+      {(content.results ?? []).map((r) => (
+        <Pressable
+          key={r.url + r.title}
+          onPress={() => navigate(r.url)}
+          style={{ marginBottom: 16 }}
+        >
+          <Text style={{ fontSize: 12, color: p.textMuted }}>{hostOf(r.url)}</Text>
+          <Text style={{ fontSize: 17, fontWeight: "600", color: p.accentText }}>
+            {r.title}
+          </Text>
+          <Text style={{ fontSize: 14, color: p.textSecondary }}>{r.snippet}</Text>
+        </Pressable>
+      ))}
+      {engine === "mock" ? (
+        <Text style={{ fontSize: 12, color: p.textMuted, marginTop: 10 }}>
+          Engine preview — page surface is a fixture until sevyn-webd (WPE WebKit) lands.
+          No Widevine: Netflix-class DRM video won't play.
+        </Text>
+      ) : null}
+    </ScrollView>
+  ) : (
+    <View style={{ flex: 1, justifyContent: "center", alignItems: "center" }}>
+      <Text style={{ fontSize: 14, color: p.textMuted }}>Loading…</Text>
+    </View>
+  );
+
+  const sidePanel =
+    panel === "none" || panel === "find" ? null : (
+      <View
+        style={{
+          width: 320,
+          backgroundColor: p.panel,
+          borderLeftColor: p.border,
+          borderLeftWidth: 1,
+          padding: 16,
+        }}
+      >
+        <ScrollView style={{ flex: 1 }}>
+          {panel === "privacy" ? (
+            <View>
+              <Text
+                style={{
+                  fontSize: 18,
+                  fontWeight: "700",
+                  color: p.textPrimary,
+                  marginBottom: 12,
+                }}
+              >
+                Privacy Report
+              </Text>
+              {privacyCard}
+              <Text style={{ fontSize: 13, color: p.textMuted, lineHeight: 19 }}>
+                Tracker blocking and third-party cookie blocking are on by default.
+                Per-site permissions are asked, never assumed. Private tabs discard
+                everything when closed.
+              </Text>
+            </View>
+          ) : null}
+          {panel === "extensions" ? (
+            <View>
+              <Text style={{ fontSize: 18, fontWeight: "700", color: p.textPrimary }}>
+                Extensions
+              </Text>
+              <Text
+                style={{
+                  fontSize: 13,
+                  color: p.textMuted,
+                  marginVertical: 8,
+                  lineHeight: 19,
+                }}
+              >
+                WebExtensions, sandboxed. Each one asks per-site before it can read a
+                page.
+              </Text>
+              {extensions.map((e) => (
+                <View
+                  key={e.id}
+                  style={{
+                    backgroundColor: p.card,
+                    borderColor: p.border,
+                    borderWidth: 1,
+                    borderRadius: 12,
+                    padding: 14,
+                    marginBottom: 10,
+                  }}
+                >
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                    }}
+                  >
+                    <Text
+                      style={{ fontSize: 15, fontWeight: "600", color: p.textPrimary }}
+                    >
+                      {e.name}
+                    </Text>
+                    <Pressable
+                      onPress={async () =>
+                        setExtensions(
+                          await client().setExtensionEnabled(e.id, !e.enabled),
+                        )
+                      }
+                      style={{
+                        width: 44,
+                        height: 26,
+                        borderRadius: 13,
+                        backgroundColor: e.enabled ? p.success : p.border,
+                        justifyContent: "center",
+                        alignItems: e.enabled ? "flex-end" : "flex-start",
+                        paddingHorizontal: 3,
+                      }}
+                    >
+                      <View
+                        style={{
+                          width: 20,
+                          height: 20,
+                          borderRadius: 10,
+                          backgroundColor: "#ffffff",
+                        }}
+                      />
+                    </Pressable>
+                  </View>
+                  <Text style={{ fontSize: 13, color: p.textMuted, marginTop: 4 }}>
+                    {e.description}
+                  </Text>
+                  {e.blockedOnPage ? (
+                    <Text style={{ fontSize: 12, color: p.success, marginTop: 4 }}>
+                      {e.blockedOnPage} blocked on this page
+                    </Text>
+                  ) : null}
+                  <Text style={{ fontSize: 12, color: p.textMuted, marginTop: 6 }}>
+                    {e.grantedHosts.length > 0
+                      ? "Can read: " + e.grantedHosts.join(", ")
+                      : "Site access: on click only"}
+                  </Text>
+                  {active &&
+                  !isBlankUrl(active.url) &&
+                  !e.grantedHosts.includes(hostOf(active.url)) ? (
+                    <Pressable
+                      onPress={async () =>
+                        setExtensions(
+                          await client().grantExtensionSite(e.id, hostOf(active.url)),
+                        )
+                      }
+                    >
+                      <Text style={{ fontSize: 13, color: p.accentText, marginTop: 6 }}>
+                        Allow on {hostOf(active.url)}
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                  {e.grantedHosts.map((h) => (
+                    <Pressable
+                      key={h}
+                      onPress={async () =>
+                        setExtensions(await client().revokeExtensionSite(e.id, h))
+                      }
+                    >
+                      <Text style={{ fontSize: 12, color: p.danger, marginTop: 4 }}>
+                        Revoke {h}
+                      </Text>
+                    </Pressable>
+                  ))}
+                </View>
+              ))}
+            </View>
+          ) : null}
+          {panel === "downloads" ? (
+            <View>
+              <Text style={{ fontSize: 18, fontWeight: "700", color: p.textPrimary }}>
+                Downloads
+              </Text>
+              <Text style={{ fontSize: 13, color: p.textMuted, marginVertical: 8 }}>
+                Saved to ~/Downloads · scanned before opening
+              </Text>
+              {downloads.map((d) => (
+                <View
+                  key={d.id}
+                  style={{
+                    backgroundColor: p.card,
+                    borderColor: p.border,
+                    borderWidth: 1,
+                    borderRadius: 12,
+                    padding: 14,
+                    marginBottom: 10,
+                  }}
+                >
+                  <Text style={{ fontSize: 14, fontWeight: "600", color: p.textPrimary }}>
+                    {d.filename}
+                  </Text>
+                  <Text style={{ fontSize: 12, color: p.textMuted, marginTop: 3 }}>
+                    {downloadLabel(d)}
+                  </Text>
+                  {d.state === "downloading" && d.bytesTotal ? (
+                    <View
+                      style={{
+                        height: 5,
+                        borderRadius: 3,
+                        backgroundColor: p.border,
+                        marginTop: 8,
+                      }}
+                    >
+                      <View
+                        style={{
+                          height: 5,
+                          borderRadius: 3,
+                          backgroundColor: p.accent,
+                          width: Math.floor((d.bytesDone / d.bytesTotal) * 100) + "%",
+                        }}
+                      />
+                    </View>
+                  ) : null}
+                  {d.state === "done" ? (
+                    <Text style={{ fontSize: 12, color: p.success, marginTop: 4 }}>
+                      {d.scanned ? "Scanned · " : ""}
+                      {d.path ?? ""}
+                    </Text>
+                  ) : null}
+                  {d.state === "downloading" ? (
+                    <Pressable
+                      onPress={async () =>
+                        setDownloads(await client().cancelDownload(d.id))
+                      }
+                    >
+                      <Text style={{ fontSize: 13, color: p.danger, marginTop: 6 }}>
+                        Cancel
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                </View>
+              ))}
+              <Pressable onPress={async () => setDownloads(await client().downloads())}>
+                <Text style={{ fontSize: 13, color: p.accentText }}>Refresh</Text>
+              </Pressable>
+            </View>
+          ) : null}
+          {panel === "history" ? (
+            <View>
+              <Text
+                style={{
+                  fontSize: 18,
+                  fontWeight: "700",
+                  color: p.textPrimary,
+                  marginBottom: 10,
+                }}
+              >
+                History
+              </Text>
+              {history.map((h, i) => (
+                <Pressable
+                  key={i}
+                  onPress={() => navigate(h.url)}
+                  style={{ paddingVertical: 7 }}
+                >
+                  <Text style={{ fontSize: 14, fontWeight: "600", color: p.textPrimary }}>
+                    {shortTitle(h.title, 34)}
+                  </Text>
+                  <Text style={{ fontSize: 12, color: p.textMuted }}>
+                    {hostOf(h.url)}
+                  </Text>
+                </Pressable>
+              ))}
+              {history.length === 0 ? (
+                <Text style={{ fontSize: 13, color: p.textMuted }}>
+                  No history. Private tabs never appear here.
+                </Text>
+              ) : (
+                <Pressable
+                  onPress={async () => {
+                    await client().clearHistory();
+                    setHistory([]);
+                    flash("History cleared");
+                  }}
+                >
+                  <Text style={{ fontSize: 13, color: p.danger, marginTop: 12 }}>
+                    Clear History…
+                  </Text>
+                </Pressable>
+              )}
+            </View>
+          ) : null}
+        </ScrollView>
+      </View>
+    );
+
+  return (
+    <View
+      style={{
+        flex: 1,
+        flexDirection: "row",
+        backgroundColor: isPrivate ? p.privateBg : p.page,
+      }}
+    >
+      {sidebar ? (
+        <View
+          style={{
+            width: 208,
+            backgroundColor: p.sidebar,
+            borderRightColor: p.border,
+            borderRightWidth: 1,
+            padding: 14,
+          }}
+        >
+          <ScrollView style={{ flex: 1 }}>
+            {sectionLabel("Bookmarks")}
+            {bookmarks.map((b) => (
+              <Pressable
+                key={b.id}
+                onPress={() => navigate(b.url)}
+                style={{ paddingVertical: 5 }}
+              >
+                <Text style={{ fontSize: 14, color: p.textSecondary }}>
+                  ◉ {shortTitle(b.title, 24)}
+                </Text>
+              </Pressable>
+            ))}
+            <View style={{ height: 16 }} />
+            {sectionLabel("Reading List")}
+            {reading.map((r) => (
+              <Pressable
+                key={r.id}
+                onPress={() => navigate(r.url)}
+                style={{ paddingVertical: 5 }}
+              >
+                <Text style={{ fontSize: 14, color: p.textSecondary }}>
+                  ▤ {shortTitle(r.title, 24)}
+                </Text>
+              </Pressable>
+            ))}
+            <View style={{ height: 16 }} />
+            {sectionLabel("Privacy")}
+            <Pressable
+              onPress={() => togglePanel("privacy")}
+              style={{ paddingVertical: 5 }}
+            >
+              <Text style={{ fontSize: 14, color: p.textSecondary }}>
+                ⛨ Privacy Report
+              </Text>
+            </Pressable>
+            <Pressable onPress={() => newTab(true)} style={{ paddingVertical: 5 }}>
+              <Text style={{ fontSize: 14, color: p.textSecondary }}>◐ Private Tabs</Text>
+            </Pressable>
+            <View style={{ height: 16 }} />
+            {sectionLabel("Library")}
+            <Pressable
+              onPress={() => togglePanel("history")}
+              style={{ paddingVertical: 5 }}
+            >
+              <Text style={{ fontSize: 14, color: p.textSecondary }}>◷ History</Text>
+            </Pressable>
+            <Pressable
+              onPress={() => togglePanel("downloads")}
+              style={{ paddingVertical: 5 }}
+            >
+              <Text style={{ fontSize: 14, color: p.textSecondary }}>↓ Downloads</Text>
+            </Pressable>
+            <Pressable
+              onPress={() => togglePanel("extensions")}
+              style={{ paddingVertical: 5 }}
+            >
+              <Text style={{ fontSize: 14, color: p.textSecondary }}>▦ Extensions</Text>
+            </Pressable>
+          </ScrollView>
+          <Text style={{ fontSize: 11, color: p.textMuted }}>
+            {engine === "mock"
+              ? "Engine preview (mock surface)"
+              : "WPE WebKit · sevyn-webd"}
+          </Text>
+        </View>
+      ) : null}
+
+      <View style={{ flex: 1, flexDirection: "column" }}>
+        {/* Toolbar FIRST (44px), tab strip below — 2026-12-07 revision. */}
+        <View
+          style={{
+            height: 46,
+            flexDirection: "row",
+            alignItems: "center",
+            paddingHorizontal: 8,
+            backgroundColor: p.toolbar,
+            borderBottomColor: p.border,
+            borderBottomWidth: 1,
+          }}
+        >
+          {btn("▤", () => setSidebar(!sidebar), { size: 15 })}
+          {btn("‹", () => navAction("back"), { dim: !active?.canGoBack, size: 22 })}
+          {btn("›", () => navAction("forward"), { dim: !active?.canGoForward, size: 22 })}
+          {btn("↻", () => navAction("reload"), { dim: showStart })}
+          <View style={{ flex: 1, alignItems: "center", marginHorizontal: 8 }}>
+            <View
+              style={{
+                width: "100%",
+                maxWidth: 520,
+                height: 32,
+                borderRadius: 9,
+                backgroundColor: p.field,
+                borderColor: p.border,
+                borderWidth: 1,
+                flexDirection: "row",
+                alignItems: "center",
+                paddingHorizontal: 10,
+              }}
+            >
+              <Text
+                style={{
+                  fontSize: 12,
+                  color: isPrivate ? p.privateText : p.textMuted,
+                  marginRight: 6,
+                }}
+              >
+                {isPrivate ? "◐" : showStart ? "⌕" : "🔒"}
+              </Text>
+              <TextInput
+                value={editing ? address : ""}
+                placeholder={editing ? "Search or enter website name" : pillLabel(active)}
+                placeholderTextColor={p.textPrimary}
+                onFocus={() => {
+                  setEditing(true);
+                  setAddress(active && !isBlankUrl(active.url) ? active.url : "");
+                }}
+                onBlur={() => setEditing(false)}
+                onChangeText={setAddress}
+                onSubmitEditing={() => navigate(address)}
+                autoCapitalize="none"
+                autoCorrect={false}
+                style={{
+                  flex: 1,
+                  height: 30,
+                  fontSize: 14,
+                  color: p.textPrimary,
+                  textAlign: editing ? "left" : "center",
+                }}
+              />
+              {active?.readerAvailable ? (
+                <Pressable onPress={toggleReader} style={{ paddingHorizontal: 6 }}>
+                  <Text
+                    style={{
+                      fontSize: 13,
+                      fontWeight: "700",
+                      color: reader ? p.accentText : p.textMuted,
+                    }}
+                  >
+                    ☰
+                  </Text>
+                </Pressable>
+              ) : null}
+              {active && active.trackersBlocked > 0 ? (
+                <Pressable
+                  onPress={() => togglePanel("privacy")}
+                  style={{ paddingHorizontal: 4 }}
+                >
+                  <Text style={{ fontSize: 12, color: p.success }}>
+                    ⛨ {active.trackersBlocked}
+                  </Text>
+                </Pressable>
+              ) : null}
+            </View>
+          </View>
+          {reader ? (
+            <View style={{ flexDirection: "row", alignItems: "center" }}>
+              {btn("A−", () => setReaderStep(Math.max(-2, readerStep - 1)), { size: 13 })}
+              {btn("A+", () => setReaderStep(Math.min(3, readerStep + 1)), { size: 15 })}
+            </View>
+          ) : null}
+          {btn("↗", share, { dim: showStart, size: 15 })}
+          {btn("＋", () => newTab(false), { size: 16 })}
+        </View>
+
+        {/* Tab strip */}
+        <View
+          style={{
+            height: 38,
+            flexDirection: "row",
+            alignItems: "center",
+            paddingHorizontal: 8,
+            backgroundColor: p.toolbar,
+            borderBottomColor: p.border,
+            borderBottomWidth: 1,
+          }}
+        >
+          <ScrollView
+            horizontal
+            style={{ flex: 1 }}
+            contentContainerStyle={{ alignItems: "center" }}
+          >
+            {tabs.map((t) => {
+              const isActive = t.id === active?.id;
+              return (
+                <Pressable
+                  key={t.id}
+                  onPress={() => activate(t)}
+                  style={{
+                    height: 28,
+                    maxWidth: 190,
+                    borderRadius: 8,
+                    marginRight: 6,
+                    paddingHorizontal: 9,
+                    flexDirection: "row",
+                    alignItems: "center",
+                    backgroundColor: isActive ? p.field : "transparent",
+                    borderColor: isActive ? p.border : "transparent",
+                    borderWidth: 1,
+                  }}
+                >
+                  <View
+                    style={{
+                      width: 14,
+                      height: 14,
+                      borderRadius: 4,
+                      backgroundColor: faviconColor(t.url, p.accent),
+                      justifyContent: "center",
+                      alignItems: "center",
+                    }}
+                  >
+                    {t.private ? (
+                      <Text style={{ fontSize: 9, color: "#ffffff" }}>◐</Text>
+                    ) : null}
+                  </View>
+                  <Text
+                    style={{
+                      fontSize: 13,
+                      fontWeight: isActive ? "700" : "400",
+                      color: isActive ? p.textPrimary : p.textSecondary,
+                      marginLeft: 6,
+                    }}
+                  >
+                    {t.private && isBlankUrl(t.url) ? "Private" : shortTitle(t.title)}
+                  </Text>
+                  <Pressable
+                    onPress={() => closeTab(t)}
+                    style={{
+                      width: 20,
+                      height: 20,
+                      justifyContent: "center",
+                      alignItems: "center",
+                      marginLeft: 4,
+                    }}
+                  >
+                    <Text style={{ fontSize: 13, color: p.textMuted }}>×</Text>
+                  </Pressable>
+                </Pressable>
+              );
+            })}
+          </ScrollView>
+          {btn("＋", () => newTab(false), { size: 15 })}
+          {btn("◐", () => newTab(true), { size: 15 })}
+        </View>
+
+        {panel === "find" ? (
+          <View
+            style={{
+              height: 40,
+              flexDirection: "row",
+              alignItems: "center",
+              paddingHorizontal: 12,
+              backgroundColor: p.panel,
+              borderBottomColor: p.border,
+              borderBottomWidth: 1,
+            }}
+          >
+            <Text style={{ fontSize: 13, color: p.textMuted, marginRight: 8 }}>Find</Text>
+            <TextInput
+              value={findText}
+              onChangeText={async (v) => {
+                setFindText(v);
+                if (active) setFindResult(await client().find(active.id, v));
+              }}
+              placeholder="Find in page"
+              placeholderTextColor={p.textMuted}
+              autoFocus
+              style={{ flex: 1, height: 30, fontSize: 14, color: p.textPrimary }}
+            />
+            <Text style={{ fontSize: 13, color: p.textMuted }}>
+              {findResult && findText
+                ? findResult.active + " of " + findResult.matches
+                : ""}
+            </Text>
+            {btn("×", () => {
+              setPanel("none");
+              setFindText("");
+              setFindResult(null);
+            })}
+          </View>
+        ) : null}
+
+        <View style={{ flex: 1, flexDirection: "row" }}>
+          <View style={{ flex: 1 }}>
+            {showStart && !reader ? startPage : pageSurface}
+          </View>
+          {sidePanel}
+        </View>
+
+        {/* Status / actions bar */}
+        <View
+          style={{
+            height: 34,
+            flexDirection: "row",
+            alignItems: "center",
+            paddingHorizontal: 10,
+            backgroundColor: p.toolbar,
+            borderTopColor: p.border,
+            borderTopWidth: 1,
+          }}
+        >
+          <Text style={{ fontSize: 12, color: p.textMuted, flex: 1 }}>
+            {notice ??
+              (active && !isBlankUrl(active.url)
+                ? active.url +
+                  (active.zoom !== 1 ? "  ·  " + Math.round(active.zoom * 100) + "%" : "")
+                : isPrivate
+                  ? "Private — nothing is saved"
+                  : "Start Page")}
+          </Text>
+          {active?.pwaInstallable ? (
+            <Pressable onPress={openPwaSheet} style={{ paddingHorizontal: 8 }}>
+              <Text style={{ fontSize: 12, fontWeight: "600", color: p.accentText }}>
+                Add to Dock
+              </Text>
+            </Pressable>
+          ) : null}
+          <Pressable
+            onPress={async () => {
+              if (!active || isBlankUrl(active.url)) return;
+              setBookmarks(await client().addBookmark(active.url, active.title));
+              flash("Bookmarked");
+            }}
+            style={{ paddingHorizontal: 8 }}
+          >
+            <Text style={{ fontSize: 12, color: p.textSecondary }}>☆ Bookmark</Text>
+          </Pressable>
+          <Pressable
+            onPress={async () => {
+              if (!active || isBlankUrl(active.url)) return;
+              setReading(await client().addReading(active.url));
+              flash("Saved to Reading List");
+            }}
+            style={{ paddingHorizontal: 8 }}
+          >
+            <Text style={{ fontSize: 12, color: p.textSecondary }}>▤ Read Later</Text>
+          </Pressable>
+          <Pressable onPress={() => togglePanel("find")} style={{ paddingHorizontal: 8 }}>
+            <Text style={{ fontSize: 12, color: p.textSecondary }}>⌕ Find</Text>
+          </Pressable>
+          <Pressable
+            onPress={async () => {
+              if (!active) return;
+              await client().zoom(active.id, zoomStep(active.zoom, -1));
+              await syncTabs(client(), active.id);
+            }}
+            style={{ paddingHorizontal: 6 }}
+          >
+            <Text style={{ fontSize: 12, color: p.textSecondary }}>−</Text>
+          </Pressable>
+          <Pressable
+            onPress={async () => {
+              if (!active) return;
+              await client().zoom(active.id, zoomStep(active.zoom, 1));
+              await syncTabs(client(), active.id);
+            }}
+            style={{ paddingHorizontal: 6 }}
+          >
+            <Text style={{ fontSize: 12, color: p.textSecondary }}>+</Text>
+          </Pressable>
+          <Pressable
+            onPress={() => togglePanel("downloads")}
+            style={{ paddingHorizontal: 8 }}
+          >
+            <Text style={{ fontSize: 12, color: p.textSecondary }}>
+              ↓ {downloads.filter((d) => d.state === "downloading").length || ""}
+            </Text>
+          </Pressable>
+          <Pressable
+            onPress={() => togglePanel("extensions")}
+            style={{ paddingHorizontal: 8 }}
+          >
+            <Text style={{ fontSize: 12, color: p.textSecondary }}>▦</Text>
+          </Pressable>
+        </View>
+      </View>
+
+      {/* PWA install sheet */}
+      {pwa ? (
+        <View
+          style={{
+            position: "absolute",
+            top: 0,
+            left: 0,
+            right: 0,
+            bottom: 0,
+            backgroundColor: "rgba(0,0,0,0.45)",
+            justifyContent: "center",
+            alignItems: "center",
+          }}
+        >
+          <View
+            style={{
+              width: 380,
+              backgroundColor: p.card,
+              borderColor: p.border,
+              borderWidth: 1,
+              borderRadius: 16,
+              padding: 22,
+            }}
+          >
+            <View
+              style={{
+                width: 56,
+                height: 56,
+                borderRadius: 14,
+                backgroundColor: pwa.themeColor ?? p.accent,
+                justifyContent: "center",
+                alignItems: "center",
+                marginBottom: 12,
+              }}
+            >
+              <Text style={{ fontSize: 26, fontWeight: "700", color: "#ffffff" }}>
+                {pwa.name.slice(0, 1)}
+              </Text>
+            </View>
+            <Text style={{ fontSize: 19, fontWeight: "700", color: p.textPrimary }}>
+              Add “{pwa.name}” to Dock?
+            </Text>
+            <Text
+              style={{
+                fontSize: 14,
+                color: p.textSecondary,
+                marginTop: 8,
+                lineHeight: 20,
+              }}
+            >
+              {pwa.name} will open in its own window like a SevynOS app — offline support,
+              notifications, no browser chrome.
+            </Text>
+            {[
+              "Notifications — only with your permission",
+              "Storage — isolated from other sites",
+              "Updates — straight from " + hostOf(pwa.startUrl),
+            ].map((line) => (
+              <Text key={line} style={{ fontSize: 13, color: p.textMuted, marginTop: 7 }}>
+                ◉ {line}
+              </Text>
+            ))}
+            <View
+              style={{ flexDirection: "row", justifyContent: "flex-end", marginTop: 20 }}
+            >
+              <Pressable
+                onPress={() => setPwa(null)}
+                style={{
+                  paddingHorizontal: 16,
+                  paddingVertical: 9,
+                  borderRadius: 9,
+                  marginRight: 8,
+                }}
+              >
+                <Text style={{ fontSize: 14, color: p.textSecondary }}>Cancel</Text>
+              </Pressable>
+              <Pressable
+                onPress={installPwa}
+                style={{
+                  paddingHorizontal: 16,
+                  paddingVertical: 9,
+                  borderRadius: 9,
+                  backgroundColor: p.accent,
+                }}
+              >
+                <Text style={{ fontSize: 14, fontWeight: "600", color: p.onAccent }}>
+                  Add to Dock
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+        </View>
+      ) : null}
+    </View>
+  );
+}

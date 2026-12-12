@@ -1,0 +1,23 @@
+# WPE WebKit pinned build
+# WPE WebKit pinned build, consumed by build-genesis-image.sh when
+# SEVYN_STAGE_WPE=1 (see PLAN.md in sevynos-browser/image-integration).
+# Not a submodule, not vendored: the builder downloads the prebuilt
+# artifact tarball, verifies its sha256, and stages the prefix at
+# /usr/share/sevyn/wpe. Ubuntu 24.04 ships no WPE WebKit, so the
+# artifact is built by us on the KVM box from the pinned source
+# (v2/image/build-wpe-artifact.sh) against noble deps.
+#
+# Two hashes, do not confuse them:
+# - source sha256: wpewebkit-<version>.tar.xz from wpewebkit.org,
+#   verified on the KVM box at artifact-build time. Recorded here as
+#   the LGPL source-offer anchor; the source tarball is published
+#   alongside the artifact.
+# - artifact sha256: the prebuilt prefix tarball the image builder
+#   downloads. Verified before extraction (Tailscale/hermesc pattern).
+#   PLACEHOLDER until the first KVM build publishes — the builder
+#   hard-fails while this is the placeholder.
+#
+# Format: <version> <source-sha256> <artifact-url> <artifact-sha256>
+# (one line; comment lines start #). WPE_TARBALL overrides the
+# download with a local copy; the sha256 check still applies.
+2.54.4 1c26f099933666c14a87424907a67b0cb08263e8ea7c7065af644817c05051f7 PLACEHOLDER-ARTIFACT-URL PLACEHOLDER-ARTIFACT-SHA256

@@ -1,0 +1,1234 @@
+/* sevyn-webd tab process: one WebKitWebView on a headless
+ * WPEDisplay (WPEPlatform API, WPE WebKit 2.54, legacy API off).
+ *
+ * Frames: the headless view emits "buffer-rendered" with a
+ * WPEBuffer (DMA-BUF on GPU, SHM in software). We forward the
+ * buffer's fds to the supervisor over SCM_RIGHTS and hold our ref
+ * until the host's release comes back, then call
+ * wpe_view_buffer_released(). Releasing early would let WebKit
+ * render into a buffer Genesis is still sampling; never releasing
+ * stalls the view after the buffer pool drains. If nobody is
+ * compositing, the supervisor releases immediately.
+ *
+ * Privacy defaults (contract invariant 3), enforced here:
+ *  - tracker content filter (seed list in util.c) compiled before
+ *    the first navigation; attempted tracker loads are counted via
+ *    resource-load-started and reported per navigation;
+ *  - third-party cookies blocked (cookie accept policy) + ITP on;
+ *  - private tabs: ephemeral network session, nothing persisted,
+ *    no history/tracker events leave this process;
+ *  - permission requests default to deny unless the supervisor's
+ *    per-site table grants them (or the user grants via the shell,
+ *    which pushes the decision down and resolves the pending ask).
+ * DRM: no Widevine in WPE — status reports drm:"unavailable".
+ */
+#define _GNU_SOURCE
+#include "json.h"
+#include "proto.h"
+#include "tab.h"
+#include "util.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <gio/gio.h>
+#include <glib.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <wpe/headless/wpe-headless.h>
+#include <wpe/webkit.h>
+#include <wpe/wpe-platform.h>
+
+#define SUPERVISOR_FD 3
+
+typedef struct {
+    long seq;
+    WPEBuffer *buffer;        /* held ref until host release */
+} HeldFrame;
+
+typedef struct {
+    WebKitPermissionRequest *request;   /* held ref */
+    char *host;
+    char *permission;
+} PendingPermission;
+
+typedef struct {
+    char *id;
+    bool is_private;
+    char *state_dir;
+    int width, height;
+    double scale;
+    GMainLoop *loop;
+    WPEDisplay *display;
+    WebKitWebView *view;
+    WPEView *wpe_view;
+    WebKitNetworkSession *session;
+    WebKitUserContentManager *content_manager;
+    /* content filter */
+    bool filter_ready;
+    bool filter_failed;
+    char *pending_url;        /* first navigation waits for filter */
+    /* page state */
+    bool load_finished;
+    int trackers_this_nav;
+    bool tracker_event_sent;
+    gint64 last_state_push_us;
+    /* frames */
+    long frame_seq;
+    GList *held_frames;       /* HeldFrame* */
+    /* permissions */
+    Json *permissions;        /* [{host,permission,granted}] */
+    GList *pending_permissions;
+    /* find */
+    long find_req;
+    guint find_timeout_id;
+    /* downloads */
+    GHashTable *downloads;    /* id -> WebKitDownload* (held ref) */
+    unsigned long download_seq;
+} Tab;
+
+static Tab *g_tab;
+
+static void send_msg(Json *msg)   /* takes ownership */
+{
+    webd_send_packet(SUPERVISOR_FD, msg, NULL, 0);
+    json_free(msg);
+}
+
+static void send_log(const char *message)
+{
+    Json *msg = json_new_obj();
+    json_obj_set(msg, "type", json_new_str("log"));
+    json_obj_set(msg, "message", json_new_str(message));
+    send_msg(msg);
+}
+
+static void respond(long req, Json *result, const char *error)
+{
+    Json *msg = json_new_obj();
+    json_obj_set(msg, "type", json_new_str("response"));
+    json_obj_set(msg, "req", json_new_num((double)req));
+    if (error)
+        json_obj_set(msg, "error", json_new_str(error));
+    else
+        json_obj_set(msg, "result", result);
+    send_msg(msg);
+}
+
+/* --- state ---------------------------------------------------------- */
+
+static void push_state(bool force)
+{
+    Tab *t = g_tab;
+    gint64 now = g_get_monotonic_time();
+    if (!force && now - t->last_state_push_us < 100 * 1000)
+        return;                          /* progress-notify throttle */
+    t->last_state_push_us = now;
+    const char *uri = webkit_web_view_get_uri(t->view);
+    const char *title = webkit_web_view_get_title(t->view);
+    Json *s = json_new_obj();
+    json_obj_set(s, "id", json_new_str(t->id));
+    json_obj_set(s, "url", json_new_str(uri ? uri : ""));
+    if (title && *title) {
+        json_obj_set(s, "title", json_new_str(title));
+    } else if (webd_is_blank_url(uri)) {
+        json_obj_set(s, "title",
+                     json_new_str(t->is_private ? "Private" : "Start Page"));
+    } else {
+        char *host = webd_host_of(uri);
+        json_obj_set(s, "title", json_new_str(*host ? host : uri));
+        free(host);
+    }
+    json_obj_set(s, "private", json_new_bool(t->is_private));
+    json_obj_set(s, "loading",
+                 json_new_bool(webkit_web_view_is_loading(t->view)));
+    json_obj_set(s, "progress", json_new_num(
+        webkit_web_view_get_estimated_load_progress(t->view)));
+    json_obj_set(s, "canGoBack",
+                 json_new_bool(webkit_web_view_can_go_back(t->view)));
+    json_obj_set(s, "canGoForward",
+                 json_new_bool(webkit_web_view_can_go_forward(t->view)));
+    json_obj_set(s, "zoom",
+                 json_new_num(webd_clamp_zoom(
+                     webkit_web_view_get_zoom_level(t->view))));
+    /* readerAvailable / pwaInstallable are probed by JS after load
+     * (probe_page_features) and patched into the next state push. */
+    extern bool g_reader_available, g_pwa_installable;
+    json_obj_set(s, "readerAvailable", json_new_bool(g_reader_available));
+    json_obj_set(s, "pwaInstallable", json_new_bool(g_pwa_installable));
+    json_obj_set(s, "trackersBlocked", json_new_num(t->trackers_this_nav));
+    Json *msg = json_new_obj();
+    json_obj_set(msg, "type", json_new_str("state"));
+    json_obj_set(msg, "state", s);
+    send_msg(msg);
+}
+bool g_reader_available, g_pwa_installable;
+
+/* --- frames ----------------------------------------------------------- */
+
+static void on_buffer_rendered(WPEView *view, WPEBuffer *buffer, gpointer data)
+{
+    (void)view;
+    (void)data;
+    Tab *t = g_tab;
+    long seq = ++t->frame_seq;
+    int fds[WEBD_MAX_FDS];
+    int n_fds = 0;
+    Json *msg = json_new_obj();
+    json_obj_set(msg, "type", json_new_str("frame"));
+    json_obj_set(msg, "seq", json_new_num((double)seq));
+    json_obj_set(msg, "width", json_new_num(wpe_buffer_get_width(buffer)));
+    json_obj_set(msg, "height", json_new_num(wpe_buffer_get_height(buffer)));
+    json_obj_set(msg, "scale", json_new_num(t->scale));
+
+    if (WPE_IS_BUFFER_DMA_BUF(buffer)) {
+        WPEBufferDMABuf *dmabuf = WPE_BUFFER_DMA_BUF(buffer);
+        guint n_planes = wpe_buffer_dma_buf_get_n_planes(dmabuf);
+        if (n_planes > WEBD_MAX_FDS)
+            n_planes = WEBD_MAX_FDS;
+        Json *planes = json_new_arr();
+        for (guint i = 0; i < n_planes; i++) {
+            fds[n_fds++] = wpe_buffer_dma_buf_get_fd(dmabuf, i);
+            Json *plane = json_new_obj();
+            json_obj_set(plane, "stride", json_new_num(
+                             wpe_buffer_dma_buf_get_stride(dmabuf, i)));
+            json_obj_set(plane, "offset", json_new_num(
+                             wpe_buffer_dma_buf_get_offset(dmabuf, i)));
+            json_arr_push(planes, plane);
+        }
+        char modifier[32];
+        snprintf(modifier, sizeof(modifier), "0x%llx",
+                 (unsigned long long)wpe_buffer_dma_buf_get_modifier(dmabuf));
+        json_obj_set(msg, "kind", json_new_str("dmabuf"));
+        json_obj_set(msg, "fourcc", json_new_num(
+                         wpe_buffer_dma_buf_get_format(dmabuf)));
+        /* Modifier as hex string: JSON numbers are doubles and a
+         * 64-bit DRM modifier does not survive that round-trip. */
+        json_obj_set(msg, "modifier", json_new_str(modifier));
+        json_obj_set(msg, "planes", planes);
+    } else if (WPE_IS_BUFFER_SHM(buffer)) {
+        /* Software rendering fallback: copy pixels into a memfd the
+         * host can mmap. Slower than DMA-BUF, same header shape. */
+        WPEBufferSHM *shm = WPE_BUFFER_SHM(buffer);
+        GBytes *bytes = wpe_buffer_shm_get_data(shm);
+        gsize size = 0;
+        const void *pixels = bytes ? g_bytes_get_data(bytes, &size) : NULL;
+        int fd = memfd_create("sevyn-webd-frame", 0);
+        if (fd < 0 || !pixels || ftruncate(fd, (off_t)size) != 0) {
+            if (fd >= 0)
+                close(fd);
+            json_free(msg);
+            wpe_view_buffer_released(t->wpe_view, buffer);
+            return;
+        }
+        void *map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (map == MAP_FAILED) {
+            close(fd);
+            json_free(msg);
+            wpe_view_buffer_released(t->wpe_view, buffer);
+            return;
+        }
+        memcpy(map, pixels, size);
+        munmap(map, size);
+        fds[n_fds++] = fd;
+        json_obj_set(msg, "kind", json_new_str("shm"));
+        json_obj_set(msg, "stride",
+                     json_new_num(wpe_buffer_shm_get_stride(shm)));
+        json_obj_set(msg, "format", json_new_str("argb8888"));
+        webd_send_packet(SUPERVISOR_FD, msg, fds, n_fds);
+        json_free(msg);
+        close(fd);
+        /* SHM copy is ours; WebKit's buffer can go straight back. */
+        wpe_view_buffer_released(t->wpe_view, buffer);
+        return;
+    } else {
+        json_free(msg);
+        wpe_view_buffer_released(t->wpe_view, buffer);
+        return;
+    }
+
+    HeldFrame *held = g_new0(HeldFrame, 1);
+    held->seq = seq;
+    held->buffer = g_object_ref(buffer);
+    t->held_frames = g_list_prepend(t->held_frames, held);
+    if (webd_send_packet(SUPERVISOR_FD, msg, fds, n_fds) != 0) {
+        /* Supervisor gone or wedged: release rather than stall. */
+        t->held_frames = g_list_remove(t->held_frames, held);
+        wpe_view_buffer_released(t->wpe_view, buffer);
+        g_object_unref(held->buffer);
+        g_free(held);
+    }
+    json_free(msg);
+}
+
+static void release_frame(long seq)
+{
+    Tab *t = g_tab;
+    for (GList *l = t->held_frames; l; l = l->next) {
+        HeldFrame *held = l->data;
+        if (held->seq == seq) {
+            t->held_frames = g_list_delete_link(t->held_frames, l);
+            wpe_view_buffer_released(t->wpe_view, held->buffer);
+            g_object_unref(held->buffer);
+            g_free(held);
+            return;
+        }
+    }
+    /* Unknown seq: already released (disconnect force-release, SHM
+     * path). A no-op, not an error. */
+}
+
+/* --- JS bridge (reader / pwa / feature probe) ------------------------ */
+
+/* Scripts post JSON strings to window.webkit.messageHandlers.sevyn.
+ * The message carries the supervisor req id so async replies route
+ * back to the waiting verb. */
+static const char *READER_JS =
+    "(function(req){try{"
+    "var root=document.querySelector('article')||document.querySelector('main')"
+    "||document.querySelector('[role=main]')||document.body;"
+    "var paras=[];var total=0;"
+    "root.querySelectorAll('p').forEach(function(p){"
+    "var text=(p.innerText||'').trim();"
+    "if(text.length>40&&paras.length<200&&total<100000){paras.push(text);total+=text.length;}});"
+    "if(paras.length<2||total<500){throw 'no-article';}"
+    "var words=total/6;"
+    "var byline=(document.querySelector('meta[name=author]')||{}).content||'';"
+    "window.webkit.messageHandlers.sevyn.postMessage(JSON.stringify({req:req,"
+    "result:{article:{title:document.title,byline:byline,siteName:location.hostname,"
+    "minutes:Math.max(1,Math.ceil(words/200)),paragraphs:paras}}}));"
+    "}catch(e){window.webkit.messageHandlers.sevyn.postMessage("
+    "JSON.stringify({req:req,error:'no-article'}));}})(%ld)";
+
+static const char *PWA_JS =
+    "(async function(req){try{"
+    "var link=document.querySelector('link[rel=\"manifest\"]');"
+    "if(!link||!link.href){throw 'not-installable';}"
+    "var res=await fetch(link.href);var m=await res.json();"
+    "if(!m.name&&!m.short_name){throw 'not-installable';}"
+    "var start=new URL(m.start_url||'.',link.href).href;"
+    "var scope=new URL(m.scope||'.',start).href;"
+    "var icon=null;"
+    "if(m.icons&&m.icons.length){var best=m.icons[m.icons.length-1];"
+    "icon=new URL(best.src,link.href).href;}"
+    "var display=['standalone','minimal-ui','browser'].indexOf(m.display)>=0"
+    "?m.display:'browser';"
+    "window.webkit.messageHandlers.sevyn.postMessage(JSON.stringify({req:req,"
+    "result:{manifest:{name:m.name||m.short_name,shortName:m.short_name||null,"
+    "startUrl:start,scope:scope,themeColor:m.theme_color||null,"
+    "iconUrl:icon,display:display}}}));"
+    "}catch(e){window.webkit.messageHandlers.sevyn.postMessage("
+    "JSON.stringify({req:req,error:'not-installable'}));}})(%ld)";
+
+static const char *PROBE_JS =
+    "(function(){try{"
+    "var root=document.querySelector('article')||document.querySelector('main')"
+    "||document.body;var total=0,count=0;"
+    "root.querySelectorAll('p').forEach(function(p){"
+    "var n=(p.innerText||'').trim().length;if(n>40){count++;total+=n;}});"
+    "window.webkit.messageHandlers.sevyn.postMessage(JSON.stringify({probe:true,"
+    "readerAvailable:count>=2&&total>=500,"
+    "pwaInstallable:!!document.querySelector('link[rel=\"manifest\"]')}));"
+    "}catch(e){}})()";
+
+static void eval_js(const char *script)
+{
+    webkit_web_view_evaluate_javascript(g_tab->view, script, -1, NULL, NULL,
+                                        NULL, NULL, NULL);
+}
+
+static void on_script_message(WebKitUserContentManager *manager, JSCValue *value,
+                              gpointer data)
+{
+    (void)manager;
+    (void)data;
+    char *text = jsc_value_to_string(value);
+    if (!text)
+        return;
+    Json *msg = json_parse(text);
+    g_free(text);
+    if (!msg)
+        return;
+    if (json_obj_get_bool(msg, "probe", false)) {
+        g_reader_available = json_obj_get_bool(msg, "readerAvailable", false);
+        g_pwa_installable = json_obj_get_bool(msg, "pwaInstallable", false);
+        push_state(true);
+    } else if (json_obj_get(msg, "req")) {
+        long req = (long)json_obj_get_num(msg, "req", -1);
+        Json *result = json_obj_get(msg, "result");
+        const char *error = json_obj_get_str(msg, "error", NULL);
+        if (result)
+            respond(req, json_clone(result), NULL);
+        else
+            respond(req, NULL, error ? error : "js-error");
+    }
+    json_free(msg);
+}
+
+/* --- navigation / privacy counting ----------------------------------- */
+
+static void send_history_and_trackers(void)
+{
+    Tab *t = g_tab;
+    if (t->is_private)
+        return;                      /* private leaves nothing behind */
+    const char *uri = webkit_web_view_get_uri(t->view);
+    if (!uri || webd_is_blank_url(uri))
+        return;
+    Json *hist = json_new_obj();
+    json_obj_set(hist, "type", json_new_str("history"));
+    json_obj_set(hist, "url", json_new_str(uri));
+    const char *title = webkit_web_view_get_title(t->view);
+    json_obj_set(hist, "title", json_new_str(title ? title : ""));
+    send_msg(hist);
+    if (t->trackers_this_nav > 0 && !t->tracker_event_sent) {
+        t->tracker_event_sent = true;
+        char *host = webd_host_of(uri);
+        Json *tr = json_new_obj();
+        json_obj_set(tr, "type", json_new_str("tracker"));
+        json_obj_set(tr, "host", json_new_str(host));
+        json_obj_set(tr, "blocked", json_new_num(t->trackers_this_nav));
+        send_msg(tr);
+        free(host);
+    }
+}
+
+static void on_load_changed(WebKitWebView *view, WebKitLoadEvent event,
+                            gpointer data)
+{
+    (void)view;
+    (void)data;
+    Tab *t = g_tab;
+    switch (event) {
+    case WEBKIT_LOAD_STARTED:
+        t->load_finished = false;
+        t->trackers_this_nav = 0;
+        t->tracker_event_sent = false;
+        g_reader_available = false;
+        g_pwa_installable = false;
+        break;
+    case WEBKIT_LOAD_FINISHED:
+        t->load_finished = true;
+        send_history_and_trackers();
+        eval_js(PROBE_JS);
+        break;
+    default:
+        break;
+    }
+    push_state(true);
+}
+
+static gboolean on_load_failed(WebKitWebView *view, WebKitLoadEvent event,
+                               const char *uri, GError *error, gpointer data)
+{
+    (void)view;
+    (void)event;
+    (void)data;
+    char *message = g_strdup_printf("load-failed %s: %s", uri,
+                                    error ? error->message : "?");
+    send_log(message);
+    g_free(message);
+    push_state(true);
+    return FALSE;                    /* show WebKit's error page */
+}
+
+static void on_resource_load_started(WebKitWebView *view,
+                                     WebKitWebResource *resource,
+                                     WebKitURIRequest *request, gpointer data)
+{
+    (void)view;
+    (void)resource;
+    (void)data;
+    Tab *t = g_tab;
+    const char *uri = webkit_uri_request_get_uri(request);
+    if (!uri)
+        return;
+    char *host = webd_host_of(uri);
+    char *page_host = webd_host_of(webkit_web_view_get_uri(t->view));
+    /* Count attempted third-party tracker loads. The content filter
+     * blocks them; this counter is what the Privacy Report sums.
+     * Same-host loads are first-party and never counted. */
+    if (*host && strcmp(host, page_host) != 0 && webd_is_tracker_host(host)) {
+        t->trackers_this_nav++;
+        push_state(false);
+    }
+    free(host);
+    free(page_host);
+}
+
+static void on_web_process_terminated(WebKitWebView *view,
+                                      WebKitWebProcessTerminationReason reason,
+                                      gpointer data)
+{
+    (void)view;
+    (void)data;
+    char *message = g_strdup_printf("web process terminated (reason %d)",
+                                    (int)reason);
+    send_log(message);
+    g_free(message);
+    Json *ev = json_new_obj();
+    json_obj_set(ev, "type", json_new_str("event"));
+    json_obj_set(ev, "event", json_new_str("tab-crashed"));
+    send_msg(ev);
+    /* Exit: the supervisor marks the tab crashed and reload
+     * respawns a fresh tab process at the same URL. */
+    _exit(70);
+}
+
+/* --- permissions -------------------------------------------------------- */
+
+static int permission_decision(const char *host, const char *permission)
+{
+    Tab *t = g_tab;
+    if (!t->permissions)
+        return -1;
+    for (size_t i = 0; i < t->permissions->len; i++) {
+        Json *d = t->permissions->items[i];
+        if (strcmp(json_obj_get_str(d, "host", ""), host) == 0 &&
+            strcmp(json_obj_get_str(d, "permission", ""), permission) == 0)
+            return json_obj_get_bool(d, "granted", false) ? 1 : 0;
+    }
+    return -1;
+}
+
+/* Map a WebKitPermissionRequest subclass to contract permissions by
+ * GType name — avoids depending on per-type check macros. User-media
+ * covers camera+microphone together: both must be granted. */
+static const char *permission_names_for_request(WebKitPermissionRequest *request,
+                                                const char **second)
+{
+    *second = NULL;
+    const char *type = g_type_name(G_OBJECT_TYPE(request));
+    if (!type)
+        return NULL;
+    if (strstr(type, "Geolocation"))
+        return "location";
+    if (strstr(type, "Notification"))
+        return "notifications";
+    if (strstr(type, "Clipboard"))
+        return "clipboard";
+    if (strstr(type, "UserMedia")) {
+        *second = "microphone";
+        return "camera";
+    }
+    return NULL;
+}
+
+static gboolean on_permission_request(WebKitWebView *view,
+                                      WebKitPermissionRequest *request,
+                                      gpointer data)
+{
+    (void)data;
+    Tab *t = g_tab;
+    const char *second = NULL;
+    const char *permission = permission_names_for_request(request, &second);
+    char *host = webd_host_of(webkit_web_view_get_uri(view));
+    if (!permission) {
+        webkit_permission_request_deny(request);
+        free(host);
+        return TRUE;
+    }
+    int decision = permission_decision(host, permission);
+    if (second && decision == 1)
+        decision = permission_decision(host, second);
+    if (decision == 1) {
+        webkit_permission_request_allow(request);
+    } else if (decision == 0) {
+        webkit_permission_request_deny(request);
+    } else {
+        /* Unknown: hold the request, ask the shell via the
+         * supervisor. Default stays deny until a grant arrives. */
+        PendingPermission *pending = g_new0(PendingPermission, 1);
+        pending->request = g_object_ref(request);
+        pending->host = strdup(host);
+        pending->permission = strdup(permission);
+        t->pending_permissions = g_list_prepend(t->pending_permissions, pending);
+        Json *ev = json_new_obj();
+        json_obj_set(ev, "type", json_new_str("permission-request"));
+        json_obj_set(ev, "host", json_new_str(host));
+        json_obj_set(ev, "permission", json_new_str(permission));
+        send_msg(ev);
+    }
+    free(host);
+    return TRUE;
+}
+
+static void apply_permission_decision(const char *host, const char *permission,
+                                      bool granted)
+{
+    Tab *t = g_tab;
+    /* Update the local table. */
+    if (!t->permissions)
+        t->permissions = json_new_arr();
+    bool found = false;
+    for (size_t i = 0; i < t->permissions->len; i++) {
+        Json *d = t->permissions->items[i];
+        if (strcmp(json_obj_get_str(d, "host", ""), host) == 0 &&
+            strcmp(json_obj_get_str(d, "permission", ""), permission) == 0) {
+            json_obj_set(d, "granted", json_new_bool(granted));
+            found = true;
+        }
+    }
+    if (!found) {
+        Json *d = json_new_obj();
+        json_obj_set(d, "host", json_new_str(host));
+        json_obj_set(d, "permission", json_new_str(permission));
+        json_obj_set(d, "granted", json_new_bool(granted));
+        json_arr_push(t->permissions, d);
+    }
+    /* Resolve pending asks for this host+permission. */
+    for (GList *l = t->pending_permissions; l;) {
+        PendingPermission *pending = l->data;
+        GList *next = l->next;
+        if (strcmp(pending->host, host) == 0 &&
+            strcmp(pending->permission, permission) == 0) {
+            if (granted)
+                webkit_permission_request_allow(pending->request);
+            else
+                webkit_permission_request_deny(pending->request);
+            g_object_unref(pending->request);
+            free(pending->host);
+            free(pending->permission);
+            g_free(pending);
+            t->pending_permissions =
+                g_list_delete_link(t->pending_permissions, l);
+        }
+        l = next;
+    }
+}
+
+/* --- downloads ---------------------------------------------------------- */
+
+static void send_download_state(const char *id, WebKitDownload *download,
+                                const char *state)
+{
+    Tab *t = g_tab;
+    WebKitURIResponse *response = webkit_download_get_response(download);
+    const char *uri = response ? webkit_uri_response_get_uri(response) : NULL;
+    const char *destination = webkit_download_get_destination(download);
+    const char *filename = destination ? strrchr(destination, '/') : NULL;
+    filename = filename ? filename + 1 : "download";
+    guint64 total = response ? webkit_uri_response_get_content_length(response) : 0;
+    Json *dl = json_new_obj();
+    json_obj_set(dl, "id", json_new_str(id));
+    json_obj_set(dl, "filename", json_new_str(filename));
+    json_obj_set(dl, "url", json_new_str(uri ? uri : ""));
+    json_obj_set(dl, "bytesDone", json_new_num(
+                     (double)webkit_download_get_received_data_length(download)));
+    if (total > 0)
+        json_obj_set(dl, "bytesTotal", json_new_num((double)total));
+    else
+        json_obj_set(dl, "bytesTotal", json_new_null());
+    json_obj_set(dl, "state", json_new_str(state));
+    if (strcmp(state, "done") == 0 && destination)
+        json_obj_set(dl, "path", json_new_str(destination));
+    /* No scanner hook exists yet; scanned is honestly false. */
+    json_obj_set(dl, "scanned", json_new_bool(false));
+    json_obj_set(dl, "_tab", json_new_str(t->id));
+    Json *msg = json_new_obj();
+    json_obj_set(msg, "type", json_new_str("download"));
+    json_obj_set(msg, "download", dl);
+    send_msg(msg);
+}
+
+static gboolean on_download_decide_destination(WebKitDownload *download,
+                                               const char *suggested_filename,
+                                               gpointer data)
+{
+    const char *id = data;
+    const char *home = g_get_home_dir();
+    char *dir = g_build_filename(home, "Downloads", NULL);
+    g_mkdir_with_parents(dir, 0755);
+    /* Never trust the suggested name as a path. */
+    const char *base = suggested_filename ? strrchr(suggested_filename, '/') : NULL;
+    base = base ? base + 1 : (suggested_filename ? suggested_filename : "download");
+    if (!*base || strcmp(base, ".") == 0 || strcmp(base, "..") == 0)
+        base = "download";
+    char *path = g_build_filename(dir, base, NULL);
+    for (int i = 1; g_file_test(path, G_FILE_TEST_EXISTS); i++) {
+        g_free(path);
+        char *name = g_strdup_printf("%s (%d)", base, i);
+        path = g_build_filename(dir, name, NULL);
+        g_free(name);
+    }
+    webkit_download_set_destination(download, path);
+    send_download_state(id, download, "downloading");
+    g_free(dir);
+    g_free(path);
+    return TRUE;
+}
+
+static void on_download_progress(WebKitDownload *download, GParamSpec *pspec,
+                                 gpointer data)
+{
+    (void)pspec;
+    send_download_state(data, download, "downloading");
+}
+static void on_download_finished(WebKitDownload *download, gpointer data)
+{
+    send_download_state(data, download, "done");
+}
+static void on_download_failed(WebKitDownload *download, GError *error,
+                               gpointer data)
+{
+    (void)error;
+    send_download_state(data, download, "failed");
+}
+
+static void on_download_started(WebKitNetworkSession *session,
+                                WebKitDownload *download, gpointer data)
+{
+    (void)session;
+    (void)data;
+    Tab *t = g_tab;
+    char *id = g_strdup_printf("dl-%d-%lu", (int)getpid(), ++t->download_seq);
+    g_hash_table_insert(t->downloads, g_strdup(id), g_object_ref(download));
+    g_signal_connect(download, "decide-destination",
+                     G_CALLBACK(on_download_decide_destination), g_strdup(id));
+    g_signal_connect(download, "notify::estimated-progress",
+                     G_CALLBACK(on_download_progress), g_strdup(id));
+    g_signal_connect(download, "finished",
+                     G_CALLBACK(on_download_finished), g_strdup(id));
+    g_signal_connect(download, "failed",
+                     G_CALLBACK(on_download_failed), g_strdup(id));
+    g_free(id);
+}
+
+/* --- content filter ------------------------------------------------------ */
+
+static void maybe_navigate_pending(void)
+{
+    Tab *t = g_tab;
+    if (t->pending_url && (t->filter_ready || t->filter_failed)) {
+        char *url = t->pending_url;
+        t->pending_url = NULL;
+        webkit_web_view_load_uri(t->view, url);
+        free(url);
+    }
+}
+
+static void on_filter_saved(GObject *source, GAsyncResult *result, gpointer data)
+{
+    (void)data;
+    Tab *t = g_tab;
+    GError *error = NULL;
+    WebKitUserContentFilter *filter =
+        webkit_user_content_filter_store_save_finish(
+            (WebKitUserContentFilterStore *)source, result, &error);
+    if (filter) {
+        webkit_user_content_manager_add_filter(t->content_manager, filter);
+        g_object_unref(filter);
+        t->filter_ready = true;
+    } else {
+        /* Blocking failed to compile: navigate anyway (a browser
+         * that will not load pages is worse), but say so in the log
+         * and stop claiming blocks — tracker counting continues as
+         * attempted loads only. This path needs a GF65 check. */
+        char *message = g_strdup_printf("content filter failed: %s",
+                                        error ? error->message : "?");
+        send_log(message);
+        g_free(message);
+        t->filter_failed = true;
+    }
+    g_clear_error(&error);
+    maybe_navigate_pending();
+}
+
+static gboolean on_filter_timeout(gpointer data)
+{
+    (void)data;
+    if (!g_tab->filter_ready && !g_tab->filter_failed) {
+        send_log("content filter compile timed out; navigating unfiltered");
+        g_tab->filter_failed = true;
+        maybe_navigate_pending();
+    }
+    return G_SOURCE_REMOVE;
+}
+
+static void compile_content_filter(void)
+{
+    Tab *t = g_tab;
+    /* Safari content-blocker rule format: one block rule covering
+     * the seed tracker domains and their subdomains. */
+    Json *rules = json_new_arr();
+    Json *rule = json_new_obj();
+    Json *trigger = json_new_obj();
+    json_obj_set(trigger, "url-filter", json_new_str(".*"));
+    Json *domains = json_new_arr();
+    const char *const *trackers = webd_tracker_domains();
+    for (int i = 0; trackers[i]; i++) {
+        char *pattern = NULL;
+        if (asprintf(&pattern, "*%s", trackers[i]) >= 0) {
+            json_arr_push(domains, json_new_str(pattern));
+            free(pattern);
+        }
+    }
+    json_obj_set(trigger, "if-domain", domains);
+    json_obj_set(trigger, "load-type", json_new_arr());
+    /* load-type empty = all; drop the key instead for strict parsers */
+    Json *clean_trigger = json_new_obj();
+    json_obj_set(clean_trigger, "url-filter", json_new_str(".*"));
+    json_obj_set(clean_trigger, "if-domain", json_clone(domains));
+    json_free(trigger);
+    json_obj_set(rule, "trigger", clean_trigger);
+    Json *action = json_new_obj();
+    json_obj_set(action, "type", json_new_str("block"));
+    json_obj_set(rule, "action", action);
+    json_arr_push(rules, rule);
+    char *text = json_stringify(rules);
+    json_free(rules);
+
+    char *store_path;
+    if (t->is_private) {
+        /* Rules are generic, but a private tab writes nothing to
+         * the profile: compile into a per-process tmp dir. */
+        store_path = g_strdup_printf("/tmp/sevyn-webd-filters-%d", (int)getpid());
+    } else {
+        store_path = g_build_filename(t->state_dir, "content-filters", NULL);
+    }
+    WebKitUserContentFilterStore *store =
+        webkit_user_content_filter_store_new(store_path);
+    GBytes *source = g_bytes_new_take(text, strlen(text));
+    webkit_user_content_filter_store_save(store, "sevyn-shield-v1", source,
+                                          NULL, on_filter_saved, NULL);
+    g_bytes_unref(source);
+    g_object_unref(store);
+    g_free(store_path);
+    g_timeout_add_seconds(3, on_filter_timeout, NULL);
+}
+
+/* --- input ---------------------------------------------------------------- */
+
+static WPEModifiers parse_modifiers(Json *event)
+{
+    WPEModifiers modifiers = WPE_MODIFIER_NONE;
+    Json *list = json_obj_get(event, "modifiers");
+    if (!list || list->type != JSON_ARR)
+        return modifiers;
+    for (size_t i = 0; i < list->len; i++) {
+        const char *name = list->items[i]->type == JSON_STR
+                               ? list->items[i]->str : "";
+        if (strcmp(name, "control") == 0)
+            modifiers |= WPE_MODIFIER_KEYBOARD_CONTROL;
+        else if (strcmp(name, "shift") == 0)
+            modifiers |= WPE_MODIFIER_KEYBOARD_SHIFT;
+        else if (strcmp(name, "alt") == 0)
+            modifiers |= WPE_MODIFIER_KEYBOARD_ALT;
+        else if (strcmp(name, "meta") == 0)
+            modifiers |= WPE_MODIFIER_KEYBOARD_META;
+        else if (strcmp(name, "caps-lock") == 0)
+            modifiers |= WPE_MODIFIER_KEYBOARD_CAPS_LOCK;
+    }
+    return modifiers;
+}
+
+static void handle_input(Json *event)
+{
+    Tab *t = g_tab;
+    const char *kind = json_obj_get_str(event, "kind", "");
+    double x = json_obj_get_num(event, "x", 0);
+    double y = json_obj_get_num(event, "y", 0);
+    guint32 time = (guint32)json_obj_get_num(event, "time", webd_now_ms());
+    WPEModifiers modifiers = parse_modifiers(event);
+    WPEEvent *wpe_event = NULL;
+
+    if (strcmp(kind, "pointer-move") == 0 ||
+        strcmp(kind, "pointer-enter") == 0 ||
+        strcmp(kind, "pointer-leave") == 0) {
+        WPEEventType type = strcmp(kind, "pointer-enter") == 0
+                                ? WPE_EVENT_POINTER_ENTER
+                            : strcmp(kind, "pointer-leave") == 0
+                                ? WPE_EVENT_POINTER_LEAVE
+                                : WPE_EVENT_POINTER_MOVE;
+        wpe_event = wpe_event_pointer_move_new(
+            type, t->wpe_view, WPE_INPUT_SOURCE_MOUSE, time, modifiers, x, y,
+            json_obj_get_num(event, "deltaX", 0),
+            json_obj_get_num(event, "deltaY", 0));
+    } else if (strcmp(kind, "pointer-down") == 0 ||
+               strcmp(kind, "pointer-up") == 0) {
+        bool down = strcmp(kind, "pointer-down") == 0;
+        guint button = (guint)json_obj_get_num(event, "button", 1);
+        guint wpe_button = button == 3 ? WPE_BUTTON_SECONDARY
+                           : button == 2 ? WPE_BUTTON_MIDDLE
+                                         : WPE_BUTTON_PRIMARY;
+        /* pressCount: real count on down, 0 on up — WPE asserts
+         * otherwise and silently drops the release. */
+        guint press_count = down
+                                ? (guint)json_obj_get_num(event, "pressCount", 1)
+                                : 0;
+        if (down && press_count == 0)
+            press_count = 1;
+        wpe_event = wpe_event_pointer_button_new(
+            down ? WPE_EVENT_POINTER_DOWN : WPE_EVENT_POINTER_UP, t->wpe_view,
+            WPE_INPUT_SOURCE_MOUSE, time, modifiers, wpe_button, x, y,
+            press_count);
+    } else if (strcmp(kind, "scroll") == 0) {
+        wpe_event = wpe_event_scroll_new(
+            t->wpe_view, WPE_INPUT_SOURCE_MOUSE, time, modifiers,
+            json_obj_get_num(event, "deltaX", 0),
+            json_obj_get_num(event, "deltaY", 0),
+            json_obj_get_bool(event, "precise", false),
+            json_obj_get_bool(event, "stop", false), x, y);
+    } else if (strcmp(kind, "key-down") == 0 || strcmp(kind, "key-up") == 0) {
+        /* keycode = XKB hardware keycode (evdev+8), keyval = keysym.
+         * The host owns the keymap translation; see README. */
+        wpe_event = wpe_event_keyboard_new(
+            strcmp(kind, "key-down") == 0 ? WPE_EVENT_KEYBOARD_KEY_DOWN
+                                          : WPE_EVENT_KEYBOARD_KEY_UP,
+            t->wpe_view, WPE_INPUT_SOURCE_KEYBOARD, time, modifiers,
+            (guint)json_obj_get_num(event, "keycode", 0),
+            (guint)json_obj_get_num(event, "keyval", 0));
+    } else if (strncmp(kind, "touch-", 6) == 0) {
+        WPEEventType type = strcmp(kind, "touch-down") == 0 ? WPE_EVENT_TOUCH_DOWN
+                            : strcmp(kind, "touch-up") == 0 ? WPE_EVENT_TOUCH_UP
+                            : strcmp(kind, "touch-cancel") == 0
+                                ? WPE_EVENT_TOUCH_CANCEL
+                                : WPE_EVENT_TOUCH_MOVE;
+        wpe_event = wpe_event_touch_new(
+            type, t->wpe_view, WPE_INPUT_SOURCE_TOUCHSCREEN, time, modifiers,
+            (guint32)json_obj_get_num(event, "sequenceId", 0), x, y);
+    }
+    if (wpe_event) {
+        wpe_view_event(t->wpe_view, wpe_event);
+        wpe_event_unref(wpe_event);
+    }
+}
+
+/* --- find ------------------------------------------------------------------- */
+
+static void find_respond(guint matches)
+{
+    Tab *t = g_tab;
+    if (t->find_req < 0)
+        return;
+    if (t->find_timeout_id) {
+        g_source_remove(t->find_timeout_id);
+        t->find_timeout_id = 0;
+    }
+    Json *r = json_new_obj();
+    json_obj_set(r, "matches", json_new_num(matches));
+    json_obj_set(r, "active", json_new_num(matches ? 1 : 0));
+    respond(t->find_req, r, NULL);
+    t->find_req = -1;
+}
+
+static void on_counted_matches(WebKitFindController *controller, guint matches,
+                               gpointer data)
+{
+    (void)controller;
+    (void)data;
+    find_respond(matches);
+}
+static gboolean on_find_timeout(gpointer data)
+{
+    (void)data;
+    g_tab->find_timeout_id = 0;
+    find_respond(0);
+    return G_SOURCE_REMOVE;
+}
+
+/* --- supervisor commands ------------------------------------------------------ */
+
+static void apply_size(void)
+{
+    Tab *t = g_tab;
+    WPEToplevel *toplevel = wpe_view_get_toplevel(t->wpe_view);
+    if (toplevel) {
+        wpe_toplevel_resize(toplevel, t->width, t->height);
+        wpe_toplevel_scale_changed(toplevel, t->scale);
+    }
+    wpe_view_resized(t->wpe_view, t->width, t->height);
+}
+
+static void handle_command(Json *cmd)
+{
+    Tab *t = g_tab;
+    const char *name = json_obj_get_str(cmd, "cmd", "");
+    long req = (long)json_obj_get_num(cmd, "req", -1);
+
+    if (strcmp(name, "close") == 0) {
+        g_main_loop_quit(t->loop);
+    } else if (strcmp(name, "init") == 0) {
+        Json *permissions = json_obj_get(cmd, "permissions");
+        if (permissions)
+            t->permissions = json_clone(permissions);
+        t->width = (int)json_obj_get_num(cmd, "width", t->width);
+        t->height = (int)json_obj_get_num(cmd, "height", t->height);
+        t->scale = json_obj_get_num(cmd, "scale", t->scale);
+        apply_size();
+        webkit_web_view_set_zoom_level(
+            t->view, webd_clamp_zoom(json_obj_get_num(cmd, "zoom", 1)));
+        /* Headless views must be mapped or painting suspends:
+         * size first, then toggle visible. */
+        wpe_view_set_visible(t->wpe_view, FALSE);
+        wpe_view_set_visible(t->wpe_view, TRUE);
+        wpe_view_focus_in(t->wpe_view);
+        push_state(true);
+    } else if (strcmp(name, "navigate") == 0) {
+        const char *url = json_obj_get_str(cmd, "url", "");
+        if (webd_is_blank_url(url)) {
+            webkit_web_view_load_uri(t->view, "about:blank");
+        } else if (!t->filter_ready && !t->filter_failed && !t->load_finished &&
+                   !webkit_web_view_get_uri(t->view)) {
+            /* First navigation waits for the tracker filter so the
+             * first page is blocked too (3s timeout fallback). */
+            free(t->pending_url);
+            t->pending_url = strdup(url);
+            maybe_navigate_pending();
+        } else {
+            webkit_web_view_load_uri(t->view, url);
+        }
+    } else if (strcmp(name, "back") == 0) {
+        webkit_web_view_go_back(t->view);
+    } else if (strcmp(name, "forward") == 0) {
+        webkit_web_view_go_forward(t->view);
+    } else if (strcmp(name, "reload") == 0) {
+        webkit_web_view_reload(t->view);
+    } else if (strcmp(name, "stop") == 0) {
+        webkit_web_view_stop_loading(t->view);
+        push_state(true);
+    } else if (strcmp(name, "zoom") == 0) {
+        webkit_web_view_set_zoom_level(
+            t->view, webd_clamp_zoom(json_obj_get_num(cmd, "zoom", 1)));
+        push_state(true);
+    } else if (strcmp(name, "resize") == 0) {
+        t->width = (int)json_obj_get_num(cmd, "width", t->width);
+        t->height = (int)json_obj_get_num(cmd, "height", t->height);
+        t->scale = json_obj_get_num(cmd, "scale", t->scale);
+        if (t->scale <= 0)
+            t->scale = 1;
+        apply_size();
+    } else if (strcmp(name, "repaint") == 0) {
+        /* A same-size resize is the repaint nudge available on the
+         * headless platform; static pages otherwise render once. */
+        apply_size();
+    } else if (strcmp(name, "focus") == 0) {
+        if (json_obj_get_bool(cmd, "focused", true))
+            wpe_view_focus_in(t->wpe_view);
+        else
+            wpe_view_focus_out(t->wpe_view);
+    } else if (strcmp(name, "input") == 0) {
+        Json *event = json_obj_get(cmd, "event");
+        if (event && event->type == JSON_OBJ)
+            handle_input(event);
+    } else if (strcmp(name, "release") == 0) {
+        release_frame((long)json_obj_get_num(cmd, "seq", -1));
+    } else if (strcmp(name, "permission") == 0) {
+        apply_permission_decision(json_obj_get_str(cmd, "host", ""),
+                                  json_obj_get_str(cmd, "permission", ""),
+                                  json_obj_get_bool(cmd, "granted", false));
+    } else if (strcmp(name, "download-cancel") == 0) {
+        WebKitDownload *download = g_hash_table_lookup(
+            t->downloads, json_obj_get_str(cmd, "id", ""));
+        if (download)
+            webkit_download_cancel(download);
+    } else if (strcmp(name, "find") == 0) {
+        const char *text = json_obj_get_str(cmd, "text", "");
+        WebKitFindController *controller =
+            webkit_web_view_get_find_controller(t->view);
+        if (!*text) {
+            webkit_find_controller_search_finish(controller);
+            Json *r = json_new_obj();
+            json_obj_set(r, "matches", json_new_num(0));
+            json_obj_set(r, "active", json_new_num(0));
+            respond(req, r, NULL);
+        } else {
+            t->find_req = req;
+            guint32 options = WEBKIT_FIND_OPTIONS_CASE_INSENSITIVE |
+                              WEBKIT_FIND_OPTIONS_WRAP_AROUND;
+            webkit_find_controller_search(controller, text, options, 1000);
+            webkit_find_controller_count_matches(controller, text, options, 1000);
+            t->find_timeout_id = g_timeout_add(2500, on_find_timeout, NULL);
+        }
+    } else if (strcmp(name, "reader") == 0) {
+        char *script = g_strdup_printf(READER_JS, req);
+        eval_js(script);
+        g_free(script);
+    } else if (strcmp(name, "pwa-manifest") == 0) {
+        char *script = g_strdup_printf(PWA_JS, req);
+        eval_js(script);
+        g_free(script);
+    }
+}
+
+static gboolean on_supervisor_readable(GIOChannel *channel, GIOCondition condition,
+                                       gpointer data)
+{
+    (void)channel;
+    (void)data;
+    if (condition & (G_IO_HUP | G_IO_ERR)) {
+        g_main_loop_quit(g_tab->loop);   /* supervisor gone */
+        return G_SOURCE_REMOVE;
+    }
+    for (;;) {
+        errno = 0;
+        char *text = webd_recv_packet(SUPERVISOR_FD, NULL, NULL);
+        if (!text) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK)
+                return G_SOURCE_CONTINUE;
+            g_main_loop_quit(g_tab->loop);
+            return G_SOURCE_REMOVE;
+        }
+        Json *cmd = json_parse(text);
+        free(text);
+        if (cmd) {
+            handle_command(cmd);
+            json_free(cmd);
+        }
+    }
+}
+
+static void on_notify(WebKitWebView *view, GParamSpec *pspec, gpointer data)
+{
+    (void)view;
+    (void)data;
+    const char *name = g_param_spec_get_name(pspec);
+    bool force = strcmp(name, "title") == 0 || strcmp(name, "uri") == 0;
+    push_state(force);
+    /* Title often lands after load-finished; refresh the history
+     * entry (supervisor collapses same-URL revisits). */
+    if (strcmp(name, "title") == 0 && g_tab->load_finished)
+        send_history_and_trackers();
+}
+
+/* --- main --------------------------------------------------------------------- */
+
+int tab_process_main(int argc, char **argv)
+{
+    Tab *t = g_new0(Tab, 1);
+    g_tab = t;
+    t->id = strdup(argc > 2 ? argv[2] : "tab-?");
+    t->width = 1280;
+    t->height = 800;
+    t->scale = 1;
+    t->find_req = -1;
+    t->state_dir = strdup("/tmp/sevyn-webd-state");
+    for (int i = 3; i < argc; i++) {
+        if (strcmp(argv[i], "--private") == 0)
+            t->is_private = true;
+        else if (strcmp(argv[i], "--width") == 0 && i + 1 < argc)
+            t->width = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--height") == 0 && i + 1 < argc)
+            t->height = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--state-dir") == 0 && i + 1 < argc) {
+            free(t->state_dir);
+            t->state_dir = strdup(argv[++i]);
+        }
+    }
+    t->downloads = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                         g_object_unref);
+
+    /* Headless display on the compositor's DRM device when the
+     * host names one (SEVYN_WEBD_DRM_DEVICE=/dev/dri/renderD128);
+     * DMA-BUF import only works when WPE and Genesis share a GPU. */
+    GError *error = NULL;
+    const char *drm_device = getenv("SEVYN_WEBD_DRM_DEVICE");
+    if (drm_device && *drm_device)
+        t->display = wpe_display_headless_new_for_device(drm_device, &error);
+    else
+        t->display = wpe_display_headless_new();
+    if (!t->display || !wpe_display_connect(t->display, &error)) {
+        fprintf(stderr, "sevyn-webd tab %s: headless display failed: %s\n",
+                t->id, error ? error->message : "?");
+        return 1;
+    }
+
+    /* Network session: private = ephemeral (memory only). Shared
+     * tabs use one profile directory. NOTE: each tab process has
+     * its own NetworkProcess over that directory — concurrent
+     * cookie/cache access across tabs needs GF65 validation
+     * (README, open questions). */
+    if (t->is_private) {
+        t->session = webkit_network_session_new_ephemeral();
+    } else {
+        char *data_dir = g_build_filename(t->state_dir, "profile", NULL);
+        char *cache_dir = g_build_filename(t->state_dir, "cache", NULL);
+        g_mkdir_with_parents(data_dir, 0700);
+        g_mkdir_with_parents(cache_dir, 0700);
+        t->session = webkit_network_session_new(data_dir, cache_dir);
+        g_free(data_dir);
+        g_free(cache_dir);
+    }
+    webkit_network_session_set_itp_enabled(t->session, TRUE);
+    WebKitCookieManager *cookies =
+        webkit_network_session_get_cookie_manager(t->session);
+    if (cookies)
+        webkit_cookie_manager_set_accept_policy(
+            cookies, WEBKIT_COOKIE_POLICY_ACCEPT_NO_THIRD_PARTY);
+    const char *proxy = getenv("https_proxy");
+    if (proxy && *proxy) {
+        WebKitNetworkProxySettings *settings =
+            webkit_network_proxy_settings_new(proxy, NULL);
+        webkit_network_session_set_proxy_settings(
+            t->session, WEBKIT_NETWORK_PROXY_MODE_CUSTOM, settings);
+        webkit_network_proxy_settings_free(settings);
+    }
+    g_signal_connect(t->session, "download-started",
+                     G_CALLBACK(on_download_started), NULL);
+
+    t->content_manager = webkit_user_content_manager_new();
+    webkit_user_content_manager_register_script_message_handler(
+        t->content_manager, "sevyn", NULL);
+    g_signal_connect(t->content_manager, "script-message-received::sevyn",
+                     G_CALLBACK(on_script_message), NULL);
+
+    t->view = g_object_new(WEBKIT_TYPE_WEB_VIEW,
+                           "display", t->display,
+                           "network-session", t->session,
+                           "user-content-manager", t->content_manager,
+                           "is-ephemeral", t->is_private,
+                           NULL);
+    t->wpe_view = webkit_web_view_get_wpe_view(t->view);
+
+    WebKitSettings *settings = webkit_web_view_get_settings(t->view);
+    webkit_settings_set_enable_javascript(settings, TRUE);
+    webkit_settings_set_enable_media_stream(settings, TRUE);
+    webkit_settings_set_enable_webrtc(settings, TRUE);
+    webkit_settings_set_enable_smooth_scrolling(settings, TRUE);
+    /* No identity headers tied to the Sevyn ID (contract): a plain
+     * engine UA, no per-user tokens. */
+    webkit_settings_set_user_agent(
+        settings,
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 "
+        "(KHTML, like Gecko) Version/17.0 Safari/605.1.15 SevynBrowser/1.0");
+
+    g_signal_connect(t->wpe_view, "buffer-rendered",
+                     G_CALLBACK(on_buffer_rendered), NULL);
+    g_signal_connect(t->view, "load-changed", G_CALLBACK(on_load_changed), NULL);
+    g_signal_connect(t->view, "load-failed", G_CALLBACK(on_load_failed), NULL);
+    g_signal_connect(t->view, "resource-load-started",
+                     G_CALLBACK(on_resource_load_started), NULL);
+    g_signal_connect(t->view, "permission-request",
+                     G_CALLBACK(on_permission_request), NULL);
+    g_signal_connect(t->view, "web-process-terminated",
+                     G_CALLBACK(on_web_process_terminated), NULL);
+    g_signal_connect(t->view, "notify::title", G_CALLBACK(on_notify), NULL);
+    g_signal_connect(t->view, "notify::uri", G_CALLBACK(on_notify), NULL);
+    g_signal_connect(t->view, "notify::estimated-load-progress",
+                     G_CALLBACK(on_notify), NULL);
+    WebKitFindController *find = webkit_web_view_get_find_controller(t->view);
+    g_signal_connect(find, "counted-matches", G_CALLBACK(on_counted_matches),
+                     NULL);
+
+    compile_content_filter();
+    apply_size();
+    wpe_view_set_visible(t->wpe_view, TRUE);
+
+    int flags = fcntl(SUPERVISOR_FD, F_GETFL, 0);
+    fcntl(SUPERVISOR_FD, F_SETFL, flags | O_NONBLOCK);
+    GIOChannel *channel = g_io_channel_unix_new(SUPERVISOR_FD);
+    g_io_add_watch(channel, G_IO_IN | G_IO_HUP | G_IO_ERR,
+                   on_supervisor_readable, NULL);
+    g_io_channel_unref(channel);
+
+    Json *ready = json_new_obj();
+    json_obj_set(ready, "type", json_new_str("ready"));
+    send_msg(ready);
+    push_state(true);
+
+    t->loop = g_main_loop_new(NULL, FALSE);
+    g_main_loop_run(t->loop);
+    return 0;
+}
