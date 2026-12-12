@@ -794,9 +794,9 @@ python3 -c "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv
 grep -q '"renderer": *"fabric"' "$BUILD_TMP/settings-fabric/manifest.json" || { echo "error: settings manifest does not name renderer fabric" >&2; exit 1; }
 cp "$BUILD_TMP/settings-fabric/app.hbc" "$BUILD_TMP/app-dist/settings.hbc"
 # Browser Fabric shell (Sevyn Browser, src/browser/ Safari shell over
-# sevyn-webd/WPE): gated SEVYN_BROWSER_FABRIC=1, default off — nightly
-# keeps --browser-native until GF65 DMA-BUF proof.
-SEVYN_BROWSER_FABRIC="${SEVYN_BROWSER_FABRIC:-0}"
+# sevyn-webd/WPE): SEVYN_BROWSER_FABRIC default ON (Kevon flip
+# 2026-12-12); =0 keeps --browser-native Chromium fallback.
+SEVYN_BROWSER_FABRIC="${SEVYN_BROWSER_FABRIC:-1}"
 BROWSER_BUNDLE_FLAG="--browser-native"
 if [ "$SEVYN_BROWSER_FABRIC" = "1" ]; then
   BROWSER_BUNDLE_FLAG="--browser-fabric"
@@ -1077,10 +1077,10 @@ echo "hermesc $HERMES_VERSION staged ($(du -sh "$BUILD_TMP/hermes-cli/hermesc" |
 
 # --- WPE WebKit (Sevyn Browser, flag-gated) ------------------------------
 # Prebuilt prefix pinned in wpe-pin.txt (built by us on KVM from pinned
-# source; Ubuntu ships no WPE). SEVYN_STAGE_WPE=1 only; even staged,
-# init starts sevyn-webd only with sevyn.web=1. Placeholder artifact
+# source; Ubuntu ships no WPE). SEVYN_STAGE_WPE default ON (Kevon
+# flip 2026-12-12); init starts sevyn-webd unless sevyn.web=0.
 # sha hard-fails — never stage unverified bytes.
-SEVYN_STAGE_WPE="${SEVYN_STAGE_WPE:-0}"
+SEVYN_STAGE_WPE="${SEVYN_STAGE_WPE:-1}"
 WPE_PREFIX=""
 if [ "$SEVYN_STAGE_WPE" = "1" ]; then
   WPE_PIN_LINE="$(grep -v '^[[:space:]]*#' "$ROOT/image/wpe-pin.txt" | grep -v '^[[:space:]]*$' | head -n 1)"
@@ -2332,13 +2332,13 @@ echo "audiod started @ $(cut -d" " -f1 /proc/uptime)s"
 /usr/local/bin/sevyn-videod >/data/logs/videod.log 2>&1 &
 echo "videod started @ $(cut -d" " -f1 /proc/uptime)s"
 
-# sevyn-webd (Sevyn Browser WPE engine): staged only SEVYN_STAGE_WPE=1,
-# started only sevyn.web=1 — Chromium stays default until GF65 proof.
+# sevyn-webd (Sevyn Browser WPE engine): staged by default, started
+# unless sevyn.web=0 (Kevon flip 2026-12-12, GF65 proof owed).
 for a in $(cat /proc/cmdline); do case "$a" in sevyn.web=*) WEB_ARG=${a#sevyn.web=};; esac; done
-if [ "${WEB_ARG:-0}" = "1" ]; then
+if [ "${WEB_ARG:-1}" = "1" ]; then
   if [ -x /usr/local/bin/sevyn-webd ]; then
     mkdir -p /data/browser/cache /data/logs
-    HOME=/data/browser XDG_CACHE_HOME=/data/browser/cache SEVYN_WEBD_SOCKET=/run/sevyn-webd.sock SEVYN_WEBD_STATE_DIR=/data/browser WEBKIT_EXEC_PATH=/usr/share/sevyn/wpe/libexec GST_PLUGIN_PATH=/usr/lib/x86_64-linux-gnu/gstreamer-1.0 GST_REGISTRY=/run/gst-registry.bin /usr/local/bin/sevyn-webd >/data/logs/sevyn-webd.log 2>&1 &
+    HOME=/data/browser XDG_CACHE_HOME=/data/browser/cache SEVYN_WEBD_SOCKET=/run/sevyn-webd.sock SEVYN_WEBD_STATE_DIR=/data/browser WEBKIT_EXEC_PATH=/usr/share/sevyn/wpe/libexec/wpe-webkit-2.0 GST_PLUGIN_PATH=/usr/lib/x86_64-linux-gnu/gstreamer-1.0 GST_REGISTRY=/run/gst-registry.bin /usr/local/bin/sevyn-webd >/data/logs/sevyn-webd.log 2>&1 &
     echo "WEBD started (sevyn.web=1)"
   else
     echo "WEBD sevyn.web=1 but sevyn-webd not staged; Chromium browser unchanged"

@@ -14,10 +14,11 @@
 #   alongside the artifact.
 # - artifact sha256: the prebuilt prefix tarball the image builder
 #   downloads. Verified before extraction (Tailscale/hermesc pattern).
-#   PLACEHOLDER until the first KVM build publishes — the builder
-#   hard-fails while this is the placeholder.
+#   Published 2026-12-12 as release asset wpe-2.54.4 (89,509,952
+#   bytes, download sha-verified). The builder hard-fails on a
+#   placeholder or sha mismatch.
 #
 # Format: <version> <source-sha256> <artifact-url> <artifact-sha256>
 # (one line; comment lines start #). WPE_TARBALL overrides the
 # download with a local copy; the sha256 check still applies.
-2.54.4 1c26f099933666c14a87424907a67b0cb08263e8ea7c7065af644817c05051f7 PLACEHOLDER-ARTIFACT-URL PLACEHOLDER-ARTIFACT-SHA256
+2.54.4 1c26f099933666c14a87424907a67b0cb08263e8ea7c7065af644817c05051f7 https://github.com/realkevonporter/sevynos/releases/download/wpe-2.54.4/sevyn-wpe-2.54.4.tar.xz 91a060f07ab40f33bc488e29d84f846adc66243a299a2ab507cbd0ccf56d1219
