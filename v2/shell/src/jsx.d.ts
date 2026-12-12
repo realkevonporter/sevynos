@@ -263,6 +263,16 @@ declare global {
     getDisplayStatus(): string;
     setDisplayMode(mode: string, side: string): boolean;
     setDisplayOutput(output: string, w: number, h: number): boolean;
+    // Workspaces (gap unit 34): the bridge workspace ops.
+    // getWorkspaces returns the `workspace-list` reply JSON
+    // (workspaces + current) as a string, "" when the compositor
+    // cannot be reached; switchWorkspace(index) switches
+    // (creating up to index) and returns the resulting reply
+    // JSON, "" on failure. Genesis broadcasts no
+    // workspace-changed event — the shell polls for its top-bar
+    // indicator.
+    getWorkspaces(): string;
+    switchWorkspace(index: number): string;
     // Windows (P6, mini player): setWindowAlwaysOnTop(true) sets
     // the C8 always-on-top flag on this window (stays above normal
     // windows, below Top layer surfaces, without stealing focus);

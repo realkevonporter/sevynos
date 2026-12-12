@@ -33,6 +33,7 @@ import {
   writeOrder,
 } from "./order-store";
 import { StatusTray } from "./StatusTray";
+import { WorkspaceIndicator } from "./WorkspaceIndicator";
 import { Launcher } from "./Launcher";
 import {
   BRIGHTNESS_FLOOR,
@@ -1104,6 +1105,10 @@ export function Shell(): React.ReactElement {
                   {activeAppName}
                 </Text>
               ) : null}
+              {/* Workspace indicator (gap unit 34): dots +
+                  current/total, click-to-switch, + for a fresh
+                  Space. Polls the bridge (no change event). */}
+              <WorkspaceIndicator mode={mode} />
               <View style={{ flex: 1 }} />
               <StatusTray
                 mode={mode}

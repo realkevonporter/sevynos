@@ -3363,6 +3363,46 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
            }
            return jsi::Value(true);
          });
+  // Workspaces (gap unit 34): the bridge workspace ops, for the
+  // shell's top-bar indicator. getWorkspaces returns the
+  // compositor's `workspace-list` reply JSON as a string
+  // (workspaces + current); "" when the compositor cannot be
+  // reached. switchWorkspace(index) switches (creating
+  // workspaces up to index — dynamic Spaces) and returns the
+  // resulting reply JSON, "" on a bad shape or bridge failure.
+  // Genesis broadcasts no workspace-changed event, so the shell
+  // polls getWorkspaces; only the shell calls either.
+  hostFn("getWorkspaces", 0,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*,
+                size_t) {
+           if (!runtimeControl_)
+             return jsi::String::createFromUtf8(rt, "");
+           std::string listJson;
+           std::string error;
+           if (!runtimeControl_->workspaceList(listJson, error)) {
+             logLine("WORKSPACE getWorkspaces failed: %s", error.c_str());
+             return jsi::String::createFromUtf8(rt, "");
+           }
+           return jsi::String::createFromUtf8(rt, listJson);
+         });
+  hostFn("switchWorkspace", 1,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+                size_t count) {
+           if (count < 1 || !args[0].isNumber() || !runtimeControl_)
+             return jsi::String::createFromUtf8(rt, "");
+           int index = (int)jsNumber(rt, args[0], -1);
+           if (index < 0 || index > 63)
+             return jsi::String::createFromUtf8(rt, "");
+           std::string listJson;
+           std::string error;
+           if (!runtimeControl_->workspaceSwitch(index, listJson, error)) {
+             logLine("WORKSPACE switchWorkspace %d failed: %s", index,
+                     error.c_str());
+             return jsi::String::createFromUtf8(rt, "");
+           }
+           logLine("WORKSPACE switch index=%d", index);
+           return jsi::String::createFromUtf8(rt, listJson);
+         });
   // Windows (P6, mini player): setWindowAlwaysOnTop(true) sets
   // the C8 always-on-top flag on this window (stays above normal
   // windows, below Top layer surfaces, without stealing focus);

@@ -724,6 +724,8 @@ jobs:
         run: npm run typecheck --prefix v2/shell
       - name: Run the minimal lock bundle test (mock host)
         run: node v2/shell/test/lock-minimal-test.js
+      - name: Run the workspace indicator model test (gap unit 34)
+        run: node v2/shell/test/workspaces-test.js
       - name: Run the onboarding passcode step test (mock host)
         run: node v2/shell/test/onboarding-passcode-test.js
       - name: Run the onboarding Accessibility step test (mock host)

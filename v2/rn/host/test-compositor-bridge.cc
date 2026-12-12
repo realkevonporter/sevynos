@@ -198,6 +198,15 @@ class FakeCompositor {
     std::lock_guard<std::mutex> lk(mutex_);
     return displayLines_;
   }
+  // Workspaces (gap unit 34): the fake's current index + count.
+  int workspaceCurrent() {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return workspaceCurrent_;
+  }
+  int workspaceTotal() {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return workspaceTotal_;
+  }
   // Windows (P6): the always-on-top flag and the content size the
   // fake is in, and the raw window lines received.
   bool alwaysOnTop() {
@@ -326,6 +335,28 @@ class FakeCompositor {
       menuLines_.push_back(line);
       openMenu_.clear();
       return ok;
+    }
+    if (op == "workspace-list" || op == "workspace-switch") {
+      if (op == "workspace-switch") {
+        int index = fieldInt(line, "index");
+        if (index < 0) {
+          snprintf(buf, sizeof(buf), err.c_str(), "malformed request");
+          return buf;
+        }
+        if (index >= workspaceTotal_)
+          workspaceTotal_ = index + 1;
+        workspaceCurrent_ = index;
+      }
+      std::string list;
+      for (int i = 0; i < workspaceTotal_; i++) {
+        if (i)
+          list += ",";
+        list += "{\"index\":" + std::to_string(i) + ",\"windows\":[]}";
+      }
+      return "{\"v\":1,\"ok\":true,\"op\":\"" + op +
+             "\",\"workspaces\":{\"workspaces\":[" + list +
+             "],\"current\":" + std::to_string(workspaceCurrent_) +
+             "},\"current\":" + std::to_string(workspaceCurrent_) + "}";
     }
     if (op == "display-status") {
       displayLines_.push_back(line);
@@ -503,6 +534,10 @@ class FakeCompositor {
   int displayOutputW_ = 1920;
   int displayOutputH_ = 1080;
   std::vector<std::string> displayLines_;
+  // Workspaces (gap unit 34): dynamic — switch creates up to the
+  // index, like Genesis.
+  int workspaceCurrent_ = 0;
+  int workspaceTotal_ = 1;
   // Windows (P6): the always-on-top flag, the content size, and
   // the raw window lines received.
   bool alwaysOnTop_ = false;
@@ -1100,6 +1135,37 @@ int main() {
               dlines[1].find("\"mode\":\"extend\"") != std::string::npos &&
               dlines[1].find("\"side\":\"left\"") != std::string::npos,
           "display lines are v1 ops with the mode + side");
+    srv->stop();
+  }
+
+  // 9a. Workspace ops (gap unit 34): list starts at 1/1, switch
+  // creates up to the index (dynamic Spaces) and the reply
+  // carries the resulting list + current; a negative index is
+  // refused.
+  {
+    Fixture f;
+    auto srv = makeServer(f, session);
+    std::string error;
+    std::string list;
+    check(srv->workspaceList(list, error), "workspace-list", error);
+    check(list.find("\"op\":\"workspace-list\"") != std::string::npos &&
+              list.find("\"current\":0") != std::string::npos &&
+              list.find("\"index\":0") != std::string::npos,
+          "workspace-list starts at current 0 of 1", list);
+    check(srv->workspaceSwitch(2, list, error), "workspace-switch to 2",
+          error);
+    check(f.fake.workspaceCurrent() == 2 && f.fake.workspaceTotal() == 3,
+          "switch created workspaces up to the index");
+    check(list.find("\"op\":\"workspace-switch\"") != std::string::npos &&
+              list.find("\"index\":2") != std::string::npos &&
+              list.find("\"current\":2") != std::string::npos,
+          "workspace-switch reply carries the resulting list", list);
+    check(srv->workspaceList(list, error) &&
+              list.find("\"current\":2") != std::string::npos,
+          "workspace-list follows the switch", list);
+    check(!srv->workspaceSwitch(-1, list, error) &&
+              error == "malformed request",
+          "a negative workspace index is refused", error);
     srv->stop();
   }
 

@@ -437,6 +437,38 @@ bool CompositorBridge::displayStatus(std::string& statusJson,
   return false;
 }
 
+bool CompositorBridge::workspaceList(std::string& listJson,
+                                     std::string& error) {
+  std::string reply;
+  if (!sendOpReply("workspace-list",
+                   "{\"v\":1,\"op\":\"workspace-list\"}", reply, error))
+    return false;
+  if (jsonOk(reply)) {
+    listJson = reply;
+    return true;
+  }
+  std::string err = jsonStringField(reply, "error");
+  error = err.empty() ? "compositor error: " + reply.substr(0, 128) : err;
+  return false;
+}
+
+bool CompositorBridge::workspaceSwitch(int index, std::string& listJson,
+                                       std::string& error) {
+  char buf[128];
+  snprintf(buf, sizeof(buf),
+           "{\"v\":1,\"op\":\"workspace-switch\",\"index\":%d}", index);
+  std::string reply;
+  if (!sendOpReply("workspace-switch", buf, reply, error))
+    return false;
+  if (jsonOk(reply)) {
+    listJson = reply;
+    return true;
+  }
+  std::string err = jsonStringField(reply, "error");
+  error = err.empty() ? "compositor error: " + reply.substr(0, 128) : err;
+  return false;
+}
+
 bool CompositorBridge::displayMode(const std::string& mode,
                                    const std::string& side,
                                    std::string& error) {

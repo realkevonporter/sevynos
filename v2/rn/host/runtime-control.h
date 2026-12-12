@@ -161,6 +161,14 @@ class RuntimeControlServer {
   bool textInputActive(bool active, std::string& error);
   bool windowResize(int w, int h, std::string& error);
 
+  // Workspaces (gap unit 34): the bridge workspace ops, for the
+  // shell's top-bar indicator. Both return the reply JSON itself
+  // (workspace list + current index). Serialised through
+  // bridgeMutex_ the same way as the display ops.
+  bool workspaceList(std::string& listJson, std::string& error);
+  bool workspaceSwitch(int index, std::string& listJson,
+                       std::string& error);
+
   // The current adopted state as one status line ("embedded: yes
   // <x>,<y>,<w>x<h>" / "embedded: no"). Thread-safe.
   std::string embeddedStatus();

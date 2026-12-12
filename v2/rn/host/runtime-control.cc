@@ -324,6 +324,19 @@ bool RuntimeControlServer::windowResize(int w, int h, std::string& error) {
   return bridge_->windowResize(sessionId_, w, h, error);
 }
 
+bool RuntimeControlServer::workspaceList(std::string& listJson,
+                                         std::string& error) {
+  std::lock_guard<std::recursive_mutex> bridgeLk(bridgeMutex_);
+  return bridge_->workspaceList(listJson, error);
+}
+
+bool RuntimeControlServer::workspaceSwitch(int index,
+                                           std::string& listJson,
+                                           std::string& error) {
+  std::lock_guard<std::recursive_mutex> bridgeLk(bridgeMutex_);
+  return bridge_->workspaceSwitch(index, listJson, error);
+}
+
 std::string RuntimeControlServer::handleLine(const std::string& line) {
   std::vector<std::string> parts = split(line);
   if (parts.empty())

@@ -163,6 +163,18 @@ class CompositorBridge {
   bool windowResize(const std::string& session, int w, int h,
                     std::string& error);
 
+  // Workspaces (gap unit 34, Genesis `workspaces.rs`): the dynamic
+  // Spaces list and switch. Both return the reply JSON itself (the
+  // workspace list + current index are in it, like displayStatus);
+  // workspaceSwitch creates workspaces up to `index` (dynamic
+  // Spaces — creating is the point). Same true/false + `error`
+  // contract ("compositor unavailable" / "compositor timeout" /
+  // "malformed request"). Genesis broadcasts no workspace-changed
+  // event, so the shell polls workspaceList for its indicator.
+  bool workspaceList(std::string& listJson, std::string& error);
+  bool workspaceSwitch(int index, std::string& listJson,
+                       std::string& error);
+
   // Close the connection and stop the reader thread. Idempotent.
   void stop();
 
