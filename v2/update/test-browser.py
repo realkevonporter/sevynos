@@ -1363,7 +1363,7 @@ def main():
           r.stdout.strip() == "wallpaperStyle=default", r.stdout + r.stderr)
 
     # --- settings: onboarding keys (first-boot setup) ---
-    # The twenty-two-key store: every new key round-trips, an invalid
+    # The twenty-six-key store: every new key round-trips, an invalid
     # value is refused (exit 1, file untouched), and a set writes
     # one complete valid JSON file (atomic temp+rename — no .tmp
     # left behind, no torn half).
@@ -1382,6 +1382,10 @@ def main():
         ("displayMode", "extend", "mirror"),
         ("displaySide", "left", "right"),
         ("displayOutputs", "SEVYN-2=1920x1080", ""),
+        ("privacyCrashReports", "1", "0"),
+        ("privacyUsageAnalytics", "1", "0"),
+        ("privacyLocationServices", "1", "0"),
+        ("privacyPersonalizedSuggestions", "1", "0"),
     ]
     for key, good, default in onboarding_cases:
         r = run_cli(binary, ["settings", "get", key], settings_env)
@@ -1426,6 +1430,10 @@ def main():
         ("displayOutputs", 'SEVYN-2="1920x1080"'),
         ("displayOutputs", "SEVYN-2=1920"),
         ("displayOutputs", "SEVYN-2=0x1080"),
+        ("privacyCrashReports", "2"),
+        ("privacyUsageAnalytics", "yes"),
+        ("privacyLocationServices", "2"),
+        ("privacyPersonalizedSuggestions", "yes"),
     ]
     for key, bad in invalid_cases:
         before = Path(settings_path).read_text()
@@ -1434,9 +1442,9 @@ def main():
         check(f"settings set: refused {key} leaves the file alone",
               Path(settings_path).read_text() == before)
     # The file on disk is one complete valid JSON object with all
-    # twenty-two keys, and no temp file survives the write.
+    # twenty-six keys, and no temp file survives the write.
     stored = json.loads(Path(settings_path).read_text())
-    check("settings file: valid JSON with all twenty-two keys",
+    check("settings file: valid JSON with all twenty-six keys",
           set(stored) == {"wallpaperStyle", "wallpaperColor",
                           "onboardingCompleted", "onboardingStep", "termsAccepted",
                           "language", "region", "keyboard", "timezone",
@@ -1447,7 +1455,10 @@ def main():
                           "accessibilityStickyKeys",
                           "accessibilitySlowKeys",
                           "accessibilityBounceKeys", "filesView",
-                          "displayMode", "displaySide", "displayOutputs"},
+                          "displayMode", "displaySide", "displayOutputs",
+                          "privacyCrashReports", "privacyUsageAnalytics",
+                          "privacyLocationServices",
+                          "privacyPersonalizedSuggestions"},
           str(sorted(stored)))
     check("settings file: no .tmp left behind",
           not Path(settings_path + ".tmp").exists())

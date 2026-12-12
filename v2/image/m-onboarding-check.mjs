@@ -1402,10 +1402,25 @@ async function main() {
   if (appearanceShot?.box) {
     const beforeAppearance = logLines(b.logPath).length;
     await pointerClick(b.qmp, 1920, 1080, appearanceShot.box.x + appearanceShot.box.w - 20, appearanceShot.box.y + appearanceShot.box.h / 2, b.logPath);
-    const readyWrite = await waitForExec(b, /EXEC sevyn settings set onboardingStep ready/, 60000, beforeAppearance);
-    check("boot2 appearance: Continue wrote onboardingStep ready", !!readyWrite);
+    const privacyWrite = await waitForExec(b, /EXEC sevyn settings set onboardingStep privacy/, 60000, beforeAppearance);
+    check("boot2 appearance: Continue wrote onboardingStep privacy", !!privacyWrite);
   } else {
-    check("boot2 appearance: Continue wrote onboardingStep ready", false, "no violet box");
+    check("boot2 appearance: Continue wrote onboardingStep privacy", false, "no violet box");
+  }
+  // --- OB-10: Privacy; Continue to Ready.
+  const privacyShot = await waitForViolet(b);
+  check(
+    "boot2 privacy: Continue paints violet (44px high)",
+    !!privacyShot?.box && privacyShot.box.h >= 40 && privacyShot.box.h <= 48,
+    privacyShot?.box ? `${privacyShot.box.w}x${privacyShot.box.h}` : "no violet box",
+  );
+  if (privacyShot?.box) {
+    const beforePrivacy = logLines(b.logPath).length;
+    await pointerClick(b.qmp, 1920, 1080, privacyShot.box.x + privacyShot.box.w - 20, privacyShot.box.y + privacyShot.box.h / 2, b.logPath);
+    const readyWrite = await waitForExec(b, /EXEC sevyn settings set onboardingStep ready/, 60000, beforePrivacy);
+    check("boot2 privacy: Continue wrote onboardingStep ready", !!readyWrite);
+  } else {
+    check("boot2 privacy: Continue wrote onboardingStep ready", false, "no violet box");
   }
   const readyShot = await waitForViolet(b);
   const readyTitlePx = readyShot?.box ? titlePixels(readyShot.img, readyShot.box) : -1;
