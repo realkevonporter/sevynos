@@ -2506,6 +2506,86 @@ async function main() {
     check("move: dragging the Terminal back returns it", backOk, backDetail);
   }
 
+  // 1f4. Launcher hotkey (gap unit 21, audit #25): Cmd+Space is a
+  // lock-style bypass chord (C10 follow-up, Genesis #64; registry
+  // row super+space) — the compositor swallows it wherever focus
+  // is, sends `launcher-requested` over the bridge, and the shell
+  // toggles the Spotlight. Typing behavior is deliberate: while
+  // typing in a focused text field the chord opens the launcher
+  // and inserts nothing (macOS Spotlight); bare Space still
+  // types. This section proves the whole path on the live image
+  // from the app-focused state: click the Terminal (its input
+  // takes focus), bare Space must NOT open the launcher, then
+  // Super+Space must log the compositor marker AND the shell's
+  // "JS LAUNCHER open" line, and a second Super+Space must log
+  // "JS LAUNCHER close" (toggle). (Units 18/19's §1f2 snap and
+  // §1f3 lock sections sit in this same gap once they land; this
+  // section follows them and leaves the Terminal where §1g
+  // expects it — the launcher is closed again before §1g runs.)
+  await moveTo(termPt.x, termPt.y, W, H);
+  await sleep(300);
+  await click();
+  await sleep(500);
+  const launcherPlainSince = logLines(b.logPath).length;
+  await keyTap("spc");
+  await sleep(1500);
+  const plainSpaceOpened = findLog(b.logPath, /JS LAUNCHER open/, launcherPlainSince);
+  check(
+    "launcher-hotkey: bare Space in the Terminal does not open the launcher",
+    !plainSpaceOpened,
+    plainSpaceOpened
+      ? plainSpaceOpened.slice(0, 160)
+      : "no JS LAUNCHER open after bare Space (it typed instead)",
+  );
+  const launcherOpenSince = logLines(b.logPath).length;
+  await keyDown("meta_l");
+  await keyTap("spc");
+  await keyUp("meta_l");
+  const launcherMarker = await waitForLog(
+    b.logPath,
+    /LAUNCHER REQUESTED key=super\+space/,
+    30000,
+    launcherOpenSince,
+  );
+  check(
+    "launcher-hotkey: Super+Space fires the compositor launcher chord",
+    !!launcherMarker,
+    launcherMarker
+      ? launcherMarker.slice(0, 160)
+      : "no LAUNCHER REQUESTED marker after Super+Space",
+  );
+  const launcherOpenLine = await waitForLog(
+    b.logPath,
+    /JS LAUNCHER open mode=spotlight/,
+    30000,
+    launcherOpenSince,
+  );
+  check(
+    "launcher-hotkey: Super+Space opens the Spotlight from the focused Terminal",
+    !!launcherOpenLine,
+    launcherOpenLine
+      ? launcherOpenLine.slice(0, 160)
+      : "no JS LAUNCHER open line after Super+Space",
+  );
+  const launcherCloseSince = logLines(b.logPath).length;
+  await keyDown("meta_l");
+  await keyTap("spc");
+  await keyUp("meta_l");
+  const launcherCloseLine = await waitForLog(
+    b.logPath,
+    /JS LAUNCHER close/,
+    30000,
+    launcherCloseSince,
+  );
+  check(
+    "launcher-hotkey: Super+Space again toggles the Spotlight closed",
+    !!launcherCloseLine,
+    launcherCloseLine
+      ? launcherCloseLine.slice(0, 160)
+      : "no JS LAUNCHER close line after the second Super+Space",
+  );
+  await sleep(500);
+
   // 1g. Resize follows (S3: all edges + all corners, not just the
   // right edge): drag each frame resize zone outward, then back.
   // The drag starts at the centre of the zone's 8px hit zone

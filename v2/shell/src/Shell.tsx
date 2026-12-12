@@ -217,14 +217,28 @@ export function Shell(): React.ReactElement {
   const [launcher, setLauncher] = React.useState<null | {
     mode: "spotlight" | "grid";
   }>(null);
+  // The toggle handlers (the launcher-requested bridge event and
+  // the shell-focused chord below) read this ref, not the state,
+  // so they never go stale. open/close sync it synchronously —
+  // two Cmd+Space presses delivered before a re-render must
+  // toggle twice, not both read "closed" and both open (gap
+  // unit 21). The log lines are the JS-side observable for the
+  // genesis-check §1f4 live-image proof, on real transitions
+  // only (a mode switch while open is not a new open).
+  const launcherRef = React.useRef(launcher);
+  launcherRef.current = launcher;
   function openLauncher(mode: "spotlight" | "grid"): void {
     dismissContextMenu();
     Sevyn.closeMenu();
     setControlCenter(false);
     Sevyn.setStatus("ai.overlay", "closed");
+    if (!launcherRef.current) Sevyn.log("LAUNCHER open mode=" + mode);
+    launcherRef.current = { mode };
     setLauncher({ mode });
   }
   function closeLauncher(): void {
+    if (launcherRef.current) Sevyn.log("LAUNCHER close");
+    launcherRef.current = null;
     setLauncher(null);
   }
   // Onboarding gate (piece 2): the shell mounts the first-run
@@ -706,7 +720,13 @@ export function Shell(): React.ReactElement {
     // same as the shell-focused chord below — it closes over
     // launcherRef, so it never goes stale. The chord effect below
     // stays as the shell-focused path; this is the app-focused
-    // path.
+    // path. Typing behavior is deliberate (gap unit 21): the
+    // chord is a lock-style bypass, not an app-wins chord, so
+    // Cmd+Space while typing in a focused text field opens the
+    // launcher and inserts nothing (macOS Spotlight behavior);
+    // bare Space still types, and Ctrl+arrows keep the app-wins
+    // text-input arm. Genesis owns the chord (keybindings.rs
+    // registry row super+space); this handler only toggles.
     Sevyn.onLauncherRequested(() => {
       if (launcherRef.current) closeLauncher();
       else openLauncher("spotlight");
@@ -737,8 +757,6 @@ export function Shell(): React.ReactElement {
   // is the always-available trigger.
   const controlCenterRef = React.useRef(controlCenter);
   controlCenterRef.current = controlCenter;
-  const launcherRef = React.useRef(launcher);
-  launcherRef.current = launcher;
   React.useEffect(() => {
     if (controlCenter) return;
     const handler = (ev: { key: number; super?: boolean; meta?: boolean }): boolean => {

@@ -3955,13 +3955,45 @@ check("status push re-renders the tray", () => {
   // the launcher the same way the shell-focused chord does.
   await checkAsync("launcher: launcher-requested toggles the Spotlight", async () => {
     assert.ok(!launcherOpen(lastPresent().ops), "launcher starts closed");
+    const opensBefore = Sevyn._logs.filter((l) => l.startsWith("LAUNCHER open")).length;
+    const closesBefore = Sevyn._logs.filter((l) => l === "LAUNCHER close").length;
     fireLauncherRequested();
     await flush();
     assert.ok(launcherOpen(lastPresent().ops), "launcher-requested opens the launcher");
+    assert.strictEqual(
+      Sevyn._logs.filter((l) => l.startsWith("LAUNCHER open")).length,
+      opensBefore + 1,
+      "open transition logged once (genesis-check §1f4 observable)",
+    );
     fireLauncherRequested();
     await flush();
     assert.ok(!launcherOpen(lastPresent().ops), "launcher-requested closes the launcher");
+    assert.strictEqual(
+      Sevyn._logs.filter((l) => l === "LAUNCHER close").length,
+      closesBefore + 1,
+      "close transition logged once",
+    );
   });
+
+  // Rapid double-press (gap unit 21): two launcher-requested
+  // events delivered before a re-render must toggle twice. The
+  // toggle reads launcherRef, which open/close sync
+  // synchronously — without that, both events read "closed" and
+  // both open, so a fast double Cmd+Space would leave the
+  // launcher open instead of toggling it shut.
+  await checkAsync(
+    "launcher: rapid double launcher-requested toggles twice",
+    async () => {
+      assert.ok(!launcherOpen(lastPresent().ops), "launcher starts closed");
+      fireLauncherRequested();
+      fireLauncherRequested();
+      await flush();
+      assert.ok(
+        !launcherOpen(lastPresent().ops),
+        "double-fire without a flush in between ends closed",
+      );
+    },
+  );
 
   await checkAsync(
     "launcher: grid toggle shows all mock apps; tapping a tile launches it",
