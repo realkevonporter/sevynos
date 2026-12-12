@@ -85,9 +85,6 @@ export const SETTING_TARGETS: Array<{
     pane: "bluetooth",
   },
   {
-    id: "update-channel",
-    title: "Update Channel",
-    keywords: ["update", "channel", "release"],
     id: "software-update",
     title: "Software Update",
     keywords: ["update", "channel", "release", "upgrade"],
