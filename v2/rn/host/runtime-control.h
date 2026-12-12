@@ -42,7 +42,9 @@
 // events (`menu-picked` / `menu-dismissed`), plus the broadcast
 // `focus-changed` event (M5: the active-app feed — every
 // connection receives it, and onBridgeEvent forwards it without
-// a session check) and the broadcast `launcher-requested` /
+// a session check), the broadcast `minimized-changed` event (gap
+// unit 36: the dock's minimized-windows feed, same forwarding),
+// and the broadcast `launcher-requested` /
 // `lock-requested` events (the C10 global chords, Cmd+Space and
 // the lock chords — every connection receives them, and
 // onBridgeEvent forwards them without a session check).
@@ -106,7 +108,10 @@ class RuntimeControlServer {
   // lock) for each menu event line the compositor sends for this
   // session — `menu-picked` / `menu-dismissed` (design §5.5) — and
   // for each broadcast `focus-changed` line (M5's active-app feed:
-  // no session filter, the line carries the focused session) and
+  // no session filter, the line carries the focused session),
+  // each broadcast `minimized-changed` line (gap unit 36: no
+  // session filter, the line carries the minimized window's
+  // session), and
   // each broadcast `launcher-requested` line (the C10 global
   // Cmd+Space chord: no session filter, the line carries no
   // session). The host (sevyn-rn-host.cc) registers a handler

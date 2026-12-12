@@ -437,6 +437,9 @@ void RuntimeControlServer::onBridgeEvent(const std::string& line) {
   // focus-changed (broadcast to every connection — M5's
   // active-app feed; forwarded without a session check, because
   // the line carries the FOCUSED session, not this session's),
+  // minimized-changed (broadcast — gap unit 36's dock feed;
+  // forwarded without a session check, because the line carries
+  // the MINIMIZED window's session, not this session's),
   // and launcher-requested / lock-requested / screenshot-requested
   // / volume-key / brightness-key (broadcast — the C10 global
   // chords, Cmd+Space and the lock chords, plus Print and the XF86
@@ -465,7 +468,12 @@ void RuntimeControlServer::onBridgeEvent(const std::string& line) {
   // to be focused. No session filter here; the host's drain
   // (sevyn-rn-host.cc) turns the line into the JS onFocusChanged
   // event, and an app host ignores it (only the shell subscribes).
-  if (line.find("focus-changed", at) != std::string::npos) {
+  // minimized-changed (gap unit 36) rides the same branch: also
+  // broadcast, the session in the line is the minimized window's,
+  // and the drain turns it into onMinimizedChanged (only the
+  // shell subscribes — its dock shows the minimized tiles).
+  if (line.find("focus-changed", at) != std::string::npos ||
+      line.find("minimized-changed", at) != std::string::npos) {
     MenuEventHandler handler;
     {
       std::lock_guard<std::mutex> lk(stateMutex_);

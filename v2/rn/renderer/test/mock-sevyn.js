@@ -19,6 +19,7 @@ const handlers = {
   menuPick: null,
   menuDismiss: null,
   focusChanged: null,
+  minimizedChanged: null,
   launcherRequested: null,
   lockRequested: null,
   comms: null,
@@ -607,6 +608,11 @@ const Sevyn = {
   },
   onFocusChanged(fn) {
     handlers.focusChanged = fn;
+  },
+  // Minimized feed (gap unit 36): the handler takes {session,
+  // appId, title, minimized}. Only the shell subscribes.
+  onMinimizedChanged(fn) {
+    handlers.minimizedChanged = fn;
   },
   // Launcher chord (C10 follow-up, Genesis #64): the host calls
   // the handler when Genesis reports a launcher-requested event

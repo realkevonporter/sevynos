@@ -1032,10 +1032,27 @@ int main() {
                 got[6].find("\"key\":\"down\"") != std::string::npos,
             "brightness-key line carries event + direction");
     }
+    // Gap unit 36: the broadcast minimized-changed reaches the
+    // handler with a foreign session (the minimized window's),
+    // carrying app_id + title + the minimized flag.
+    f.fake.sendEvent(
+        "{\"v\":1,\"event\":\"minimized-changed\","
+        "\"session\":\"runtime:111111\",\"app_id\":\"files\","
+        "\"title\":\"Files\",\"minimized\":true}");
+    check(waitGot(8), "minimized-changed reaches the handler (broadcast)");
+    {
+      std::lock_guard<std::mutex> lk(gotMutex);
+      check(got.size() == 8 &&
+                got[7].find("\"event\":\"minimized-changed\"") !=
+                    std::string::npos &&
+                got[7].find("\"app_id\":\"files\"") != std::string::npos &&
+                got[7].find("\"minimized\":true") != std::string::npos,
+            "minimized-changed line carries app_id + minimized");
+    }
     f.fake.sendEvent(
         "{\"v\":1,\"event\":\"menu-dismissed\",\"session\":\"" + session +
         "\",\"menu\":\"file\"}");
-    check(waitGot(8), "menu-dismissed reaches the handler");
+    check(waitGot(9), "menu-dismissed reaches the handler");
     srv->stop();
   }
 

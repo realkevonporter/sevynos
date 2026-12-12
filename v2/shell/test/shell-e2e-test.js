@@ -2581,6 +2581,109 @@ check("status push re-renders the tray", () => {
     assert.ok(!allTexts().includes("Odd Title"), "title clears too");
   });
 
+  await checkAsync(
+    "dock: minimized window gets a tile right of the separator, click restores, tile drops",
+    async () => {
+      const separator = () =>
+        lastPresent().ops.find(
+          (o) => o.type === "rect" && o.w === 1 && o.color === "#ffffff33",
+        );
+      const baseline = tiles(lastPresent().ops).length;
+      assert.equal(separator(), undefined, "no separator with nothing minimized");
+      // Minimize Files: Genesis broadcasts minimized-changed; the
+      // dock gains a tile right of a separator, title on the tile.
+      Sevyn._handlers.minimizedChanged({
+        session: "runtime:4242",
+        appId: "files",
+        title: "Files \u2014 Documents",
+        minimized: true,
+      });
+      await tick();
+      let now = tiles(lastPresent().ops);
+      assert.equal(now.length, baseline + 1, "minimized tile appears");
+      const sep = separator();
+      assert.ok(sep, "separator appears with the minimized section");
+      const minTile = now[now.length - 1];
+      assert.ok(minTile.x > sep.x, "minimized tile is right of the separator");
+      assert.ok(
+        lastPresent().ops.some(
+          (o) => o.type === "text" && o.text === "Files \u2014 Documents",
+        ),
+        "window title rides the minimized tile",
+      );
+      // A duplicate minimize is a no-op (same window, one tile).
+      Sevyn._handlers.minimizedChanged({
+        session: "runtime:4242",
+        appId: "files",
+        title: "Files \u2014 Documents",
+        minimized: true,
+      });
+      await tick();
+      assert.equal(
+        tiles(lastPresent().ops).length,
+        baseline + 1,
+        "duplicate minimize adds no second tile",
+      );
+      // Clicking the tile restores via focusApp (Genesis
+      // unminimizes on activate).
+      const focusBefore = Sevyn._logs.filter((l) => l === "FOCUS files").length;
+      tap(minTile);
+      await tick();
+      assert.equal(
+        Sevyn._logs.filter((l) => l === "FOCUS files").length,
+        focusBefore + 1,
+        "minimized tile click focuses the app",
+      );
+      // Restore: minimized:false drops the tile and the separator.
+      Sevyn._handlers.minimizedChanged({
+        session: "runtime:4242",
+        appId: "files",
+        title: "Files \u2014 Documents",
+        minimized: false,
+      });
+      await tick();
+      assert.equal(tiles(lastPresent().ops).length, baseline, "tile drops on restore");
+      assert.equal(separator(), undefined, "separator drops with the last tile");
+      // Close-while-minimized arrives as the same minimized:false.
+      Sevyn._handlers.minimizedChanged({
+        session: "runtime:4243",
+        appId: "notes",
+        title: "Notes",
+        minimized: true,
+      });
+      await tick();
+      assert.equal(tiles(lastPresent().ops).length, baseline + 1, "notes tile appears");
+      Sevyn._handlers.minimizedChanged({
+        session: "runtime:4243",
+        appId: "notes",
+        title: "Notes",
+        minimized: false,
+      });
+      await tick();
+      assert.equal(
+        tiles(lastPresent().ops).length,
+        baseline,
+        "tile drops on close-while-minimized",
+      );
+      // Unknown restore / identity-less announce: no tile, no crash.
+      Sevyn._handlers.minimizedChanged({
+        session: "runtime:9999",
+        appId: "files",
+        title: "Files",
+        minimized: false,
+      });
+      Sevyn._handlers.minimizedChanged({
+        session: "runtime:4244",
+        appId: "",
+        title: "",
+        minimized: true,
+      });
+      await tick();
+      assert.equal(tiles(lastPresent().ops).length, baseline, "no-op events add nothing");
+      assert.equal(separator(), undefined, "still no separator");
+    },
+  );
+
   // About + Force Quit (PR 6) no longer render in the shell: the
   // picks spawn them as real toplevel windows through `sevyn
   // dialog`, and the dialogs themselves run in their own contexts

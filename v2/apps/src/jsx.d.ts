@@ -196,6 +196,21 @@ declare global {
     // empty when no window is focused — the desktop). Only the
     // shell subscribes: its top bar shows the active app's name.
     onFocusChanged(fn: (ev: { appId: string; title: string }) => void): void;
+    // Minimized feed (gap unit 36): Genesis broadcasts
+    // `minimized-changed` to every bridge connection on every
+    // minimize / restore / close-while-minimized; the host calls
+    // the handler with the window's session + app id + title and
+    // the new minimized state (false covers restore and close).
+    // Only the shell subscribes: its dock shows a tile per
+    // minimized window right of a separator.
+    onMinimizedChanged(
+      fn: (ev: {
+        session: string;
+        appId: string;
+        title: string;
+        minimized: boolean;
+      }) => void,
+    ): void;
     // Displays (P5): the bridge display ops, for the Settings
     // Displays section. getDisplayStatus returns the compositor's
     // `display-status` reply JSON as a string (mode + outputs +
