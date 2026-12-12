@@ -28,7 +28,13 @@ Coverage:
   - feed verification: unsigned / unknown-key / tampered / bad-hash /
     channel-mismatch / no-trusted-keys — all refused (fail-closed)
   - apply: verified artifacts land in the idle slot, state flips,
-    reboot requested; a bad-hash apply changes nothing
+    restart-pending (deferred reboot; RESTART reboots, APPLY
+    --restart keeps the one-shot); a bad-hash apply changes nothing
+  - update UI PR1: progress fields in STATUS + enriched PROGRESS
+    events, CANCEL mid-download, deferred restart persisted across
+    a daemon restart, EVENT APPLY FAILED carries the reason,
+    background periodic check (short-interval hook) + statusd
+    update.available/update.phase publishing
   - ESP sync geometry (M12 Genesis): an update whose three-copy peak
     would overflow a small ESP lands with the reworked sync (two-copy
     peak), a too-small ESP refuses loudly BEFORE copying (ESP
@@ -408,6 +414,7 @@ def main():
             "SEVYN_UPDATE_TMP": str(tmp / "dl"),
             "SEVYN_UPDATE_HEALTH_FILE": str(tmp / "health.log"),
             "SEVYN_UPDATE_SLOT": slot,
+            "SEVYN_UPDATE_CHECK_INTERVAL_SECS": "0",
         }
 
     # --- daemon 1: version m8-test-1, slot A -------------------------
@@ -420,10 +427,13 @@ def main():
     check("boot attempt recorded (attempts 0 -> 1)",
           state()["attempts"] == 1 and state()["active"] == "A",
           str(state()))
-    check("STATUS reports slot A, version m8-test-1",
+    check("STATUS reports slot A, version m8-test-1, progress fields",
           d.sock("STATUS") ==
           "OK version=m8-test-1 channel=nightly active=A good=A "
-          "attempts=1 applying=no available=unknown url=" + feed_url,
+          "attempts=1 applying=no available=unknown url=" + feed_url +
+          " phase=idle bytes_done=0 bytes_total=0 percent=0 "
+          "speed_bps=0 last_movement=0 last_checked=0 "
+          "restart_pending=no failure=none",
           d.sock("STATUS"))
     check("PING", d.sock("PING") == "OK pong")
     check("unknown verb rejected",
@@ -438,7 +448,7 @@ def main():
     check("url verb: http(s) URL accepted",
           d.sock("URL " + alt_url) == "OK url " + alt_url)
     check("url verb: STATUS shows the new URL",
-          d.sock("STATUS").endswith(" url=" + alt_url))
+          (" url=" + alt_url + " ") in d.sock("STATUS"))
     check("url verb: persists in update-config.json",
           json.loads((data / "update-config.json").read_text())
           ["url"] == alt_url)
@@ -525,7 +535,7 @@ def main():
                artifacts_for(kern_v2, init_v2))
     cli_env = dict(os.environ)
     cli_env["SEVYN_UPDATE_SOCK"] = str(tmp / "update.sock")
-    r = subprocess.run([str(cli_bin), "update", "apply"],
+    r = subprocess.run([str(cli_bin), "update", "apply", "--restart"],
                        capture_output=True, text=True, env=cli_env,
                        timeout=120)
     check("CLI apply exits 0", r.returncode == 0, r.stderr[:300])
@@ -587,9 +597,10 @@ def main():
     lines = d2.sock_lines(["SUBSCRIBE", "APPLY"], want=5)
     check("APPLY bad-hash refused at download",
           lines[0] == "OK subscribed" and
-          lines[1] == "EVENT APPLY STARTED m8-test-3" and
-          lines[2] == "OK applying m8-test-3" and
-          any("APPLY FAILED" in ln for ln in lines),
+          any(ln == "EVENT APPLY STARTED m8-test-3" for ln in lines) and
+          any(ln == "OK applying m8-test-3" for ln in lines) and
+          any("APPLY FAILED" in ln and "sha256 mismatch" in ln
+              for ln in lines),
           str(lines))
     check("bad-hash apply leaves state untouched",
           state()["active"] == "B" and state()["version"] == "m8-test-2",
@@ -605,6 +616,19 @@ def main():
                artifacts_for(kern_bad, init_bad))
     check("APPLY bad image accepted (it verifies; boot proves it)",
           d2.sock("APPLY") == "OK applying m8-test-bad")
+    # Deferred reboot: the apply ends restart-pending, no reboot
+    # until RESTART.
+    pending = False
+    for _ in range(300):
+        if "phase=restart-pending" in d2.sock("STATUS"):
+            pending = True
+            break
+        time.sleep(0.1)
+    check("bad apply ends restart-pending (no auto-reboot)",
+          pending and
+          len(reboot_marker.read_text().splitlines()) == n_reboots)
+    check("RESTART reboots into the pending slot",
+          d2.sock("RESTART") == "OK restarting m8-test-bad")
     ok_reboot = False
     # The reboot is requested by a forked `reboot -f` stub; under
     # box saturation the daemon can take >30 s to reach the reboot
@@ -687,6 +711,7 @@ def main():
         "SEVYN_UPDATE_TMP": str(tmp / "dl"),
         "SEVYN_UPDATE_HEALTH_FILE": str(tmp / "health.log"),
         "SEVYN_UPDATE_SLOT": "A",
+        "SEVYN_UPDATE_CHECK_INTERVAL_SECS": "0",
     })
     check("daemon starts with no data disk", nodata.start())
     check("STATUS with no data disk reports it",
@@ -876,6 +901,7 @@ def main():
             "SEVYN_UPDATE_ESP_DIR": str(esp),
             "SEVYN_UPDATE_PROC_MOUNTS": str(tmp / "mounts"),
             "SEVYN_UPDATE_BY_PARTUUID_DIR": str(tmp / "by-partuuid"),
+            "SEVYN_UPDATE_CHECK_INTERVAL_SECS": "0",
         }
 
     master2, slave2 = pty.openpty()
@@ -889,6 +915,12 @@ def main():
         if reboot_marker.exists() else 0
     check("ESP APPLY accepted",
           d_esp.sock("APPLY") == "OK applying m9-esp-2")
+    for _ in range(600):
+        if "phase=restart-pending" in d_esp.sock("STATUS"):
+            break
+        time.sleep(0.1)
+    check("ESP RESTART accepted",
+          d_esp.sock("RESTART") == "OK restarting m9-esp-2")
     ok_reboot = False
     # Same forked-stub race as the bad-apply poll, but the ESP path
     # does the heaviest synchronous work before the reboot (full
@@ -1101,11 +1133,22 @@ def main():
             "SEVYN_UPDATE_ESP_SIZE_BYTES": str(esp_bytes),
             "SEVYN_UPDATE_PROC_MOUNTS": str(tmp / f"mounts-{tag}"),
             "SEVYN_UPDATE_BY_PARTUUID_DIR": str(tmp / "by-partuuid"),
+            "SEVYN_UPDATE_CHECK_INTERVAL_SECS": "0",
         }
 
     def geo_reboots():
         return len(reboot_marker.read_text().splitlines()) \
             if reboot_marker.exists() else 0
+
+    def geo_apply_done(daemon, timeout=60.0):
+        """Deferred reboot: poll STATUS for restart-pending, then
+        send RESTART (the reboot marker follows)."""
+        end = time.time() + timeout
+        while time.time() < end:
+            if "phase=restart-pending" in daemon.sock("STATUS"):
+                return daemon.sock("RESTART").startswith("OK restarting")
+            time.sleep(0.1)
+        return False
 
     def geo_wait_reboot(n_before, timeout=60.0):
         # 60 s, not 30 s: the same forked-stub race as the bad-apply
@@ -1136,7 +1179,7 @@ def main():
     check("geometry: APPLY accepted",
           d_geo1.sock("APPLY") == "OK applying geo-fits-2")
     check("geometry: apply requested a reboot",
-          geo_wait_reboot(n_rb))
+          geo_apply_done(d_geo1) and geo_wait_reboot(n_rb))
     st_geo1 = json.loads((gd1 / "slot-state.json").read_text())
     check("geometry: apply flipped state to B (good stays A)",
           st_geo1["active"] == "B" and st_geo1["good"] == "A" and
@@ -1228,7 +1271,8 @@ def main():
     check("geometry degraded: APPLY accepted",
           d_geo3.sock("APPLY") == "OK applying geo-degraded-2")
     check("geometry degraded: apply requested a reboot",
-          geo_wait_reboot(n_rb), f"reboots={geo_reboots()}")
+          geo_apply_done(d_geo3) and geo_wait_reboot(n_rb),
+          f"reboots={geo_reboots()}")
     check("geometry degraded: degradation is logged loudly",
           d_geo3.watcher.wait_for("previous' entry will be omitted",
                                   timeout=15))
@@ -1288,7 +1332,7 @@ def main():
     check("big menu: APPLY accepted",
           d_geo4.sock("APPLY") == "OK applying geo-bigmenu-2")
     check("big menu: apply requested a reboot",
-          geo_wait_reboot(n_rb))
+          geo_apply_done(d_geo4) and geo_wait_reboot(n_rb))
     st_geo4 = json.loads((gd4 / "slot-state.json").read_text())
     check("big menu: apply flipped state to B",
           st_geo4["active"] == "B" and st_geo4["good"] == "A" and
@@ -1333,7 +1377,7 @@ def main():
           d_geo5.watcher.wait_for("download attempt 1/3 failed",
                                   timeout=15))
     check("retry: apply requested a reboot",
-          geo_wait_reboot(n_rb))
+          geo_apply_done(d_geo5) and geo_wait_reboot(n_rb))
     st_geo5 = json.loads((gd5 / "slot-state.json").read_text())
     check("retry: apply flipped state to B",
           st_geo5["active"] == "B" and st_geo5["good"] == "A" and
@@ -1463,11 +1507,23 @@ def main():
     check("https: APPLY accepted",
           d_https.sock("APPLY") == "OK applying geo-https-2")
     check("https: apply requested a reboot",
-          geo_wait_reboot(n_rb), f"reboots={geo_reboots()}")
+          geo_apply_done(d_https) and geo_wait_reboot(n_rb),
+          f"reboots={geo_reboots()}")
     st_https = json.loads((gd6 / "slot-state.json").read_text())
     check("https: apply flipped state to B",
           st_https["active"] == "B" and st_https["good"] == "A" and
           st_https["version"] == "geo-https-2", str(st_https))
+    # Simulate the reboot RESTART requested: a fresh daemon booted
+    # into slot B (restartPending clears; the old daemon stayed
+    # restart-pending because the reboot stub never rebooted).
+    d_https.stop()
+    (tmp / "os-version-https").write_text("geo-https-2\n")
+    env_https2 = dict(env_https)
+    env_https2["SEVYN_UPDATE_SLOT"] = "B"
+    d_https = Daemon(tmp, env_https2)
+    check("https: daemon restarts on slot B, pending cleared",
+          d_https.start() and
+          "phase=idle" in d_https.sock("STATUS"))
     # Negative control: an untrusted cert is refused, fail-closed.
     check("https: untrusted cert refused",
           d_https.sock(f"URL {bad_feed}") == f"OK url {bad_feed}" and
@@ -1477,9 +1533,11 @@ def main():
           st_https["version"] == "geo-https-2" and st_https["active"] == "B",
           str(st_https))
     # The daemon survives the refused attempt.
+    # (Now running geo-https-2 after the simulated reboot, so the
+    # same feed reports none, not available.)
     check("https: CHECK works after the refusal",
           d_https.sock(f"URL {tls_feed}") == f"OK url {tls_feed}" and
-          d_https.sock("CHECK") == "OK available geo-https-2")
+          d_https.sock("CHECK") == "OK none geo-https-2")
     # Long headers: the GF65's update check failed on GitHub's 302
     # because its Content-Security-Policy header (~4.2 KiB) exceeded
     # the daemon's 4 KiB header-line cap ("truncated HTTP headers").
@@ -1497,7 +1555,8 @@ def main():
     check("https: APPLY through long headers accepted",
           lh_reply == "OK applying geo-https-3", lh_reply)
     check("https: apply through long headers requested a reboot",
-          geo_wait_reboot(n_rb), f"reboots={geo_reboots()}")
+          geo_apply_done(d_https) and geo_wait_reboot(n_rb),
+          f"reboots={geo_reboots()}")
     st_https = json.loads((gd6 / "slot-state.json").read_text())
     # NB: "good" stays A — APPLY never moves it; only a booted
     # health READY marks a slot good (cf. "health READY marks slot
@@ -1556,6 +1615,7 @@ def main():
         "SEVYN_UPDATE_SLOT": "A",
         "SEVYN_UPDATE_CTL": os.ttyname(slave_slow),
         "SEVYN_UPDATE_PROGRESS_SECS": "1",
+        "SEVYN_UPDATE_CHECK_INTERVAL_SECS": "0",
     }
     d_slow = Daemon(tmp, env_slow)
     check("slow: daemon starts", d_slow.start())
@@ -1566,7 +1626,7 @@ def main():
     cli_env_slow = dict(os.environ)
     cli_env_slow["SEVYN_UPDATE_SOCK"] = str(tmp / "update-slow.sock")
     proc_slow = subprocess.Popen(
-        [str(cli_bin), "update", "apply"],
+        [str(cli_bin), "update", "apply", "--restart"],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         env=cli_env_slow)
     # (line, arrival time): the "applying" line must arrive seconds
@@ -1601,9 +1661,9 @@ def main():
           applied_idx is not None, slow_text[:300])
     n_heartbeat = sum(
         1 for i, (ln, _) in enumerate(slow_lines)
-        if "still applying m8-slow-2" in ln and
+        if ln.startswith("downloading ") and "%" in ln and
         (applied_idx is None or i < applied_idx))
-    check("slow: heartbeat printed before applied",
+    check("slow: percent progress printed before applied",
           n_heartbeat >= 1, slow_text[:300])
     check("slow: apply requested a reboot",
           geo_wait_reboot(n_rb_slow))
@@ -1622,6 +1682,275 @@ def main():
     os.close(master_slow)
     os.close(slave_slow)
     shutil.rmtree(dslow)
+
+    # --- update UI PR1: progress, cancel, deferred restart, ------
+    # --- periodic check, statusd keys, failure reason -------------
+    # Fake statusd: captures the SET lines sevyn-updated publishes.
+    statusd_sock = tmp / "status.sock"
+    statusd_lines = []
+    statusd_stop = [False]
+
+    def fake_statusd():
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(statusd_sock))
+        srv.listen(16)
+        srv.settimeout(0.5)
+        while not statusd_stop[0]:
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                data = b""
+                conn.settimeout(2)
+                while b"\n" not in data:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+                for ln in data.decode(errors="replace").splitlines():
+                    if ln.strip():
+                        statusd_lines.append(ln.strip())
+            except OSError:
+                pass
+            finally:
+                conn.close()
+        srv.close()
+
+    threading.Thread(target=fake_statusd, daemon=True).start()
+    for _ in range(50):
+        if statusd_sock.exists():
+            break
+        time.sleep(0.1)
+
+    dui = tmp / "data-ui"
+    (dui / "slots" / "A").mkdir(parents=True)
+    (dui / "slots" / "B").mkdir(parents=True)
+    (dui / "slot-state.json").write_text(json.dumps(
+        {"active": "A", "good": "A", "attempts": 0,
+         "version": "ui-1"}, indent=2) + "\n")
+    (dui / "update-config.json").write_text(json.dumps(
+        {"channel": "nightly", "url": feed_url}, indent=2) + "\n")
+    (tmp / "os-version-ui").write_text("ui-1\n")
+    (tmp / "health-ui.log").write_text("")
+    master_ui, slave_ui = pty.openpty()
+    env_ui = {
+        "SEVYN_UPDATE_SOCK": str(tmp / "update-ui.sock"),
+        "SEVYN_UPDATE_DATA": str(dui),
+        "SEVYN_UPDATE_TRUSTED_KEYS":
+            str(tmp / "trusted-update-keys.json"),
+        "SEVYN_UPDATE_VERSION_FILE": str(tmp / "os-version-ui"),
+        "SEVYN_UPDATE_TMP": str(tmp / "dl"),
+        "SEVYN_UPDATE_HEALTH_FILE": str(tmp / "health-ui.log"),
+        "SEVYN_UPDATE_SLOT": "A",
+        "SEVYN_UPDATE_CTL": os.ttyname(slave_ui),
+        "SEVYN_UPDATE_PROGRESS_SECS": "1",
+        # Periodic-check hook: first check after 1 s, then every 3 s.
+        "SEVYN_UPDATE_CHECK_INITIAL_SECS": "1",
+        "SEVYN_UPDATE_CHECK_INTERVAL_SECS": "3",
+        "SEVYN_STATUS_SOCK": str(statusd_sock),
+    }
+    # Slow artifacts so progress + cancel are observable mid-download.
+    write_feed(server_dir, key_file, "ui-2", "nightly",
+               artifacts_for(kern_slow, init_slow,
+                             base=f"http://127.0.0.1:{port}/slow"))
+    d_ui = Daemon(tmp, env_ui)
+    check("ui: daemon starts", d_ui.start())
+
+    def status_fields(daemon):
+        out = {}
+        for tok in daemon.sock("STATUS").split(" "):
+            if "=" in tok:
+                k, v = tok.split("=", 1)
+                out[k] = v
+        return out
+
+    # Periodic check: no manual CHECK — available + last_checked
+    # appear on their own, and last_checked advances on the cadence.
+    avail_seen = False
+    first_checked = 0
+    for _ in range(150):
+        f = status_fields(d_ui)
+        if f.get("available") == "ui-2" and \
+                int(f.get("last_checked", "0")) > 0:
+            avail_seen = True
+            first_checked = int(f["last_checked"])
+            break
+        time.sleep(0.1)
+    check("ui: background check finds ui-2 without a manual CHECK",
+          avail_seen)
+    advanced = False
+    for _ in range(100):
+        if int(status_fields(d_ui).get("last_checked", "0")) > \
+                first_checked:
+            advanced = True
+            break
+        time.sleep(0.1)
+    check("ui: background check repeats on the interval", advanced)
+    check("ui: statusd got update.available + update.phase",
+          "SET update.available ui-2" in statusd_lines and
+          "SET update.phase idle" in statusd_lines,
+          str(statusd_lines[-6:]))
+
+    # Progress + cancel: subscribe, APPLY the slow feed, watch
+    # enriched PROGRESS events + STATUS, then CANCEL mid-download.
+    sub = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sub.settimeout(30)
+    sub.connect(str(tmp / "update-ui.sock"))
+    sub.sendall(b"SUBSCRIBE\nAPPLY\n")
+    sub_buf = b""
+    sub_lines = []
+
+    def sub_read_until(needle, timeout=30.0):
+        nonlocal sub_buf
+        end = time.time() + timeout
+        while time.time() < end:
+            for ln in sub_lines:
+                if needle in ln:
+                    return ln
+            try:
+                chunk = sub.recv(4096)
+            except socket.timeout:
+                break
+            if not chunk:
+                break
+            sub_buf += chunk
+            while b"\n" in sub_buf:
+                ln, sub_buf = sub_buf.split(b"\n", 1)
+                sub_lines.append(ln.decode().strip())
+        for ln in sub_lines:
+            if needle in ln:
+                return ln
+        return None
+
+    prog = sub_read_until("phase=downloading", timeout=30)
+    check("ui: PROGRESS event carries phase/bytes/percent/speed",
+          prog is not None and "bytes_done=" in prog and
+          "bytes_total=" in prog and "percent=" in prog and
+          "speed_bps=" in prog and "last_movement=" in prog,
+          str(sub_lines[:6]))
+    mid = status_fields(d_ui)
+    check("ui: STATUS mid-download shows phase + totals",
+          mid.get("phase") in ("downloading", "verifying") and
+          int(mid.get("bytes_total", "0")) > 0 and
+          mid.get("applying") == "yes", str(mid))
+    check("ui: CANCEL accepted mid-download",
+          d_ui.sock("CANCEL") == "OK cancelling")
+    cancelled = sub_read_until("EVENT APPLY CANCELLED", timeout=15)
+    check("ui: EVENT APPLY CANCELLED broadcast", cancelled is not None,
+          str(sub_lines[-4:]))
+    after = status_fields(d_ui)
+    check("ui: after cancel phase=idle, still available, no flip",
+          after.get("phase") == "idle" and
+          after.get("applying") == "no" and
+          after.get("available") == "ui-2" and
+          json.loads((dui / "slot-state.json").read_text())
+          ["active"] == "A", str(after))
+    check("ui: cancel cleans temp downloads",
+          not list((tmp / "dl").glob("vmlinuz.*")) and
+          not list((tmp / "dl").glob("initramfs.*")),
+          str(list((tmp / "dl").iterdir())))
+    check("ui: CANCEL with nothing running refused",
+          d_ui.sock("CANCEL") == "ERR not-applying")
+    check("ui: RESTART with nothing pending refused",
+          d_ui.sock("RESTART") == "ERR no-restart-pending")
+
+    # Deferred restart: APPLY to completion — no reboot, phase
+    # restart-pending, APPLY/CANCEL refused, persisted across a
+    # daemon restart, CLI restart finally reboots.
+    n_rb_ui = geo_reboots()
+    sub_lines.clear()
+    sub.sendall(b"APPLY\n")
+    applied_ui = sub_read_until("EVENT RESTART PENDING ui-2",
+                                timeout=60)
+    check("ui: apply ends in EVENT RESTART PENDING",
+          applied_ui is not None and
+          any("EVENT APPLIED ui-2 B" in ln for ln in sub_lines),
+          str(sub_lines[-6:]))
+    time.sleep(1.0)
+    check("ui: no auto-reboot while restart-pending",
+          geo_reboots() == n_rb_ui)
+    pend = status_fields(d_ui)
+    check("ui: STATUS restart-pending fields",
+          pend.get("phase") == "restart-pending" and
+          pend.get("restart_pending") == "yes" and
+          pend.get("percent") == "100", str(pend))
+    check("ui: APPLY while restart-pending refused",
+          d_ui.sock("APPLY") == "ERR restart-pending")
+    check("ui: CANCEL while restart-pending refused",
+          d_ui.sock("CANCEL") == "ERR not-applying")
+    check("ui: slot state persists restartPending",
+          json.loads((dui / "slot-state.json").read_text())
+          .get("restartPending") is True)
+    check("ui: statusd got update.phase restart-pending",
+          "SET update.phase restart-pending" in statusd_lines,
+          str(statusd_lines[-6:]))
+    sub.close()
+    d_ui.stop()
+    d_ui2 = Daemon(tmp, env_ui)
+    check("ui: daemon restarts still restart-pending",
+          d_ui2.start() and
+          status_fields(d_ui2).get("phase") == "restart-pending")
+    cli_env_ui = dict(os.environ)
+    cli_env_ui["SEVYN_UPDATE_SOCK"] = str(tmp / "update-ui.sock")
+    r = subprocess.run([str(cli_bin), "update", "status"],
+                       capture_output=True, text=True, env=cli_env_ui)
+    check("ui: CLI status shows phase + restart_pending",
+          "phase=restart-pending" in r.stdout and
+          "restart_pending=yes" in r.stdout, r.stdout[:300])
+    r = subprocess.run([str(cli_bin), "update", "restart"],
+                       capture_output=True, text=True, env=cli_env_ui)
+    check("ui: CLI restart reboots",
+          r.returncode == 0 and "restarting ui-2" in r.stdout and
+          geo_wait_reboot(n_rb_ui), r.stdout[:200] + r.stderr[:200])
+    d_ui2.stop()
+    os.close(master_ui)
+    os.close(slave_ui)
+    shutil.rmtree(dui)
+
+    # Failure reason: bad-hash apply -> FAILED <reason> + STATUS.
+    dui2 = tmp / "data-ui2"
+    (dui2 / "slots" / "A").mkdir(parents=True)
+    (dui2 / "slots" / "B").mkdir(parents=True)
+    (dui2 / "slot-state.json").write_text(json.dumps(
+        {"active": "A", "good": "A", "attempts": 0,
+         "version": "ui-1"}, indent=2) + "\n")
+    (dui2 / "update-config.json").write_text(json.dumps(
+        {"channel": "nightly", "url": feed_url}, indent=2) + "\n")
+    env_ui2 = dict(env_ui)
+    env_ui2["SEVYN_UPDATE_SOCK"] = str(tmp / "update-ui2.sock")
+    env_ui2["SEVYN_UPDATE_DATA"] = str(dui2)
+    env_ui2["SEVYN_UPDATE_CHECK_INTERVAL_SECS"] = "0"
+    master_ui2, slave_ui2 = pty.openpty()
+    env_ui2["SEVYN_UPDATE_CTL"] = os.ttyname(slave_ui2)
+    d_ui3 = Daemon(tmp, env_ui2)
+    check("ui: failure-fixture daemon starts", d_ui3.start())
+    arts = artifacts_for(kern_v2, init_v2)
+    arts[1]["sha256"] = "0" * 64
+    write_feed(server_dir, key_file, "ui-3", "nightly", arts)
+    lines = d_ui3.sock_lines(["SUBSCRIBE", "APPLY"], want=8)
+    check("ui: EVENT APPLY FAILED carries the reason",
+          any(ln.startswith("EVENT APPLY FAILED") and
+              "sha256 mismatch" in ln for ln in lines), str(lines))
+    fstat = d_ui3.sock("STATUS")
+    check("ui: STATUS phase=failed with failure reason",
+          "phase=failed" in fstat and
+          "failure=" in fstat and "sha256 mismatch" in fstat, fstat)
+    r = subprocess.run([str(cli_bin), "update", "cancel"],
+                       capture_output=True, text=True,
+                       env={**os.environ,
+                            "SEVYN_UPDATE_SOCK":
+                                str(tmp / "update-ui2.sock")})
+    check("ui: CLI cancel with nothing running errors",
+          r.returncode == 1 and "not-applying" in r.stderr,
+          r.stdout[:200] + r.stderr[:200])
+    d_ui3.stop()
+    os.close(master_ui2)
+    os.close(slave_ui2)
+    shutil.rmtree(dui2)
+    statusd_stop[0] = True
 
     server.shutdown()
     os.close(master_fd)

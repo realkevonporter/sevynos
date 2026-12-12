@@ -12,7 +12,8 @@
  *                               code-server spawns as its terminal
  *                               shell, so it must work with no args.
  *   sevyn help                  print this help
- *   sevyn update check|apply|status|channel <c>|url <url>
+ *   sevyn update check|apply [--restart]|cancel|restart|status|
+ *     channel <c>|url <url>
  *   sevyn shell kill|start|restart|status
  *   sevyn files list [path]     list a real directory (default /data)
  *   sevyn files cat <path>      print a file (64 KB cap)
@@ -236,9 +237,15 @@ static void print_usage(FILE *f)
             "  sevyn poweroff            power the system off (clean teardown)\n"
             "  sevyn reboot              reboot the system (clean teardown)\n"
             "  sevyn update check          check for a newer version\n"
-            "  sevyn update apply          install into the idle slot "
-            "and reboot\n"
-            "  sevyn update status         show version, channel, slots\n"
+            "  sevyn update apply          download + install into the "
+            "idle slot (restart when ready)\n"
+            "  sevyn update apply --restart  install and reboot "
+            "immediately\n"
+            "  sevyn update cancel         cancel a running download\n"
+            "  sevyn update restart        restart into the installed "
+            "update\n"
+            "  sevyn update status         show version, channel, slots, "
+            "progress\n"
             "  sevyn update channel <c>    set channel (nightly|stable)\n"
             "  sevyn update url <url>      set feed URL (signed feed; "
             "local/dev feeds)\n"
@@ -664,22 +671,78 @@ static int print_reply(const char *line)
     return 0;
 }
 
+/* Parse one "key=value" field out of an EVENT/STATUS line. Values
+ * here are space-free (phase, numbers). Returns 1 when found. */
+static int field_value(const char *line, const char *key, char *out,
+                       size_t cap)
+{
+    char pat[64];
+    snprintf(pat, sizeof(pat), "%s=", key);
+    const char *p = strstr(line, pat);
+    if (!p)
+        return 0;
+    p += strlen(pat);
+    size_t n = 0;
+    while (p[n] && p[n] != ' ' && n + 1 < cap) {
+        out[n] = p[n];
+        n++;
+    }
+    out[n] = '\0';
+    return 1;
+}
+
+static void print_progress_line(const char *line)
+{
+    /* EVENT APPLY PROGRESS <version> phase=.. bytes_done=.. ... */
+    char phase[32] = "", done_s[32] = "", total_s[32] = "";
+    char pct_s[16] = "", speed_s[32] = "";
+    field_value(line, "phase", phase, sizeof(phase));
+    field_value(line, "bytes_done", done_s, sizeof(done_s));
+    field_value(line, "bytes_total", total_s, sizeof(total_s));
+    field_value(line, "percent", pct_s, sizeof(pct_s));
+    field_value(line, "speed_bps", speed_s, sizeof(speed_s));
+    double done_mb = strtod(done_s, NULL) / (1024.0 * 1024.0);
+    double total_mb = strtod(total_s, NULL) / (1024.0 * 1024.0);
+    double speed_mb = strtod(speed_s, NULL) / (1024.0 * 1024.0);
+    if (strcmp(phase, "downloading") == 0 && total_mb > 0)
+        printf("downloading %s%% (%.0f MB of %.0f MB, %.1f MB/s)\n",
+               pct_s, done_mb, total_mb, speed_mb);
+    else if (strcmp(phase, "verifying") == 0)
+        printf("verifying download...\n");
+    else if (strcmp(phase, "installing") == 0)
+        printf("installing into the standby slot...\n");
+    else if (strcmp(phase, "esp-sync") == 0)
+        printf("preparing restart...\n");
+    else if (strcmp(phase, "checking") == 0)
+        printf("checking for updates...\n");
+    else
+        printf("%s %s%%\n", phase[0] ? phase : "applying", pct_s);
+    fflush(stdout);
+}
+
 static int cmd_update(int argc, char **argv)
 {
     if (argc < 3)
         return usage();
     const char *verb = argv[2];
+    int apply_restart = 0;
 
     if (strcmp(verb, "check") != 0 && strcmp(verb, "apply") != 0 &&
         strcmp(verb, "status") != 0 && strcmp(verb, "channel") != 0 &&
-        strcmp(verb, "url") != 0)
+        strcmp(verb, "url") != 0 && strcmp(verb, "cancel") != 0 &&
+        strcmp(verb, "restart") != 0)
         return usage();
     if (strcmp(verb, "channel") == 0 && argc != 4)
         return usage();
     if (strcmp(verb, "url") == 0 && argc != 4)
         return usage();
-    if (strcmp(verb, "channel") != 0 && strcmp(verb, "url") != 0 &&
-        argc != 3)
+    if (strcmp(verb, "apply") == 0) {
+        if (argc == 4 && strcmp(argv[3], "--restart") == 0)
+            apply_restart = 1;
+        else if (argc != 3)
+            return usage();
+    } else if (strcmp(verb, "channel") != 0 &&
+               strcmp(verb, "url") != 0 && argc != 3)
         return usage();
 
     int fd = connect_daemon();
@@ -692,19 +755,19 @@ static int cmd_update(int argc, char **argv)
         /* Subscribe first so progress events print as they arrive,
          * then send APPLY and read until the terminal event. */
         if (send_line(fd, "SUBSCRIBE") != 0 ||
-            send_line(fd, "APPLY") != 0) {
+            send_line(fd, apply_restart ? "APPLY --restart" : "APPLY") != 0) {
             fprintf(stderr, "error: cannot talk to the update daemon\n");
             close(fd);
             return 1;
         }
-        char line[2048];
+        char line[8192];
         int rc = 1;
-        /* The apply child downloads a ~15 MiB kernel plus a ~450 MiB
-         * initramfs and reboots; wait up to 30 minutes for the
-         * terminal event (60 s per poll tick). The old 10-minute
-         * wait predates the Genesis initramfs growth and timed out
-         * on slow links while the apply was still running — the
-         * daemon keeps going, but the CLI reported a failure. */
+        /* The apply child downloads a ~15 MiB kernel plus a ~650 MiB
+         * initramfs; wait up to 30 minutes for the terminal event
+         * (60 s per poll tick). The old 10-minute wait predates the
+         * Genesis initramfs growth and timed out on slow links while
+         * the apply was still running — the daemon keeps going, but
+         * the CLI reported a failure. */
         int waited_s = 0;
         for (;;) {
             struct pollfd pfd = { .fd = fd, .events = POLLIN };
@@ -749,19 +812,39 @@ static int cmd_update(int argc, char **argv)
                 continue;
             }
             if (strncmp(line, "EVENT APPLY PROGRESS ", 21) == 0) {
-                printf("still applying %s...\n", line + 21);
-                fflush(stdout);
+                print_progress_line(line);
                 continue;
             }
             if (strncmp(line, "EVENT APPLIED ", 14) == 0) {
                 printf("applied %s\n", line + 14);
                 fflush(stdout);
                 rc = 0;
+                continue; /* RESTART PENDING follows */
+            }
+            if (strncmp(line, "EVENT RESTART PENDING ", 22) == 0) {
+                if (apply_restart)
+                    printf("restarting into %s...\n", line + 22);
+                else
+                    printf("update ready: restart to finish "
+                           "(sevyn update restart)\n");
+                fflush(stdout);
+                rc = 0;
+                break;
+            }
+            if (strncmp(line, "EVENT APPLY CANCELLED", 21) == 0) {
+                fprintf(stderr, "error: apply cancelled\n");
                 break;
             }
             if (strncmp(line, "EVENT APPLY FAILED", 18) == 0) {
-                fprintf(stderr,
-                        "error: apply failed (see the update log)\n");
+                const char *reason = line + 18;
+                while (*reason == ' ')
+                    reason++;
+                if (*reason)
+                    fprintf(stderr, "error: apply failed: %s\n",
+                            reason);
+                else
+                    fprintf(stderr,
+                            "error: apply failed (see the update log)\n");
                 break;
             }
             printf("%s\n", line);
@@ -783,12 +866,16 @@ static int cmd_update(int argc, char **argv)
         snprintf(cmd, sizeof(cmd), "CHECK");
     else if (strcmp(verb, "status") == 0)
         snprintf(cmd, sizeof(cmd), "STATUS");
+    else if (strcmp(verb, "cancel") == 0)
+        snprintf(cmd, sizeof(cmd), "CANCEL");
+    else if (strcmp(verb, "restart") == 0)
+        snprintf(cmd, sizeof(cmd), "RESTART");
     if (send_line(fd, cmd) != 0) {
         fprintf(stderr, "error: cannot talk to the update daemon\n");
         close(fd);
         return 1;
     }
-    char line[2048];
+    char line[8192];
     int n = read_line(fd, line, sizeof(line));
     close(fd);
     if (n <= 0) {

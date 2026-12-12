@@ -89,12 +89,29 @@
  *   PING              -> OK pong
  *   STATUS            -> OK version=<v> channel=<c> active=<slot>
  *                        good=<slot> attempts=<n> applying=<yes|no>
- *                        available=<unknown|none|<version>>
+ *                        available=<unknown|none|<version>> url=<url>
+ *                        phase=<phase> bytes_done=<n> bytes_total=<n>
+ *                        percent=<0-100> speed_bps=<n>
+ *                        last_movement=<epoch> last_checked=<epoch>
+ *                        restart_pending=<yes|no> failure=<reason|none>
+ *                        (failure is last: its value may contain
+ *                        spaces; last_checked/last_movement are 0
+ *                        when never)
  *   CHECK             -> OK none <version> / OK available <version>
  *                        / ERR <reason>
- *   APPLY             -> OK applying <version> (the download runs in
+ *   APPLY [--restart] -> OK applying <version> (the download runs in
  *                        a child; progress and the outcome arrive as
- *                        UPDATE log lines + EVENT lines to subscribers)
+ *                        UPDATE log lines + EVENT lines to subscribers.
+ *                        On success the daemon does NOT reboot: it
+ *                        enters restart-pending (persisted in the
+ *                        slot state) until RESTART. --restart keeps
+ *                        the old one-shot apply-then-reboot for
+ *                        scripts and the harness.)
+ *   CANCEL            -> OK cancelling / ERR <reason> (refused once
+ *                        installing: past that point the slot flip
+ *                        and ESP sync must finish)
+ *   RESTART           -> OK restarting <version> / ERR <reason>
+ *                        (only valid while restart-pending)
  *   CHANNEL <c>       -> OK channel <c> / ERR <reason>
  *   URL <url>         -> OK url <url> / ERR <reason>
  *                        Sets the feed URL (persisted in
@@ -111,12 +128,25 @@
  *   SUBSCRIBE         -> OK subscribed (then receives EVENT lines)
  * Events (subscribers only):
  *   EVENT APPLY STARTED <version>
- *   EVENT APPLY PROGRESS <version> (heartbeat while an apply is in
- *     flight, every SEVYN_UPDATE_PROGRESS_SECS, default 30 s — the
- *     download otherwise sends nothing for minutes)
+ *   EVENT APPLY PROGRESS <version> phase=<phase> bytes_done=<n>
+ *     bytes_total=<n> percent=<0-100> speed_bps=<n>
+ *     last_movement=<epoch> (on every phase change and ~1x/s while
+ *     an apply is in flight; SEVYN_UPDATE_PROGRESS_SECS caps the
+ *     quiet heartbeat when nothing moves)
  *   EVENT APPLIED <version> <slot>
+ *   EVENT RESTART PENDING <version>
  *   EVENT APPLY FAILED <reason>
+ *   EVENT APPLY CANCELLED <version>
+ *   EVENT CHECK AVAILABLE <version> / EVENT CHECK NONE <version>
  *   EVENT SLOT GOOD <slot>
+ *
+ * Update UI (2026-12-11): the daemon tracks apply progress (phase,
+ * bytes done/total overall, speed EMA, last byte movement, failure
+ * reason), checks the signed feed in the background shortly after
+ * boot and then every 6 h (manifest only — never downloads on its
+ * own), publishes the statusd keys update.available (version or
+ * empty) and update.phase for the shell overlay, and defers the
+ * reboot until the user asks (RESTART).
  *
  * Control serial (ttyS3): same verbs, one per line. Replies are
  * UPDATE log lines on the console (the harness reads the serial log):
@@ -129,9 +159,10 @@
  * downloads are verified by sha256 + size before anything is written
  * to a slot.
  * The apply child writes to temp names and renames, fsyncs files and
- * the slot dir, flips the state atomically, syncs, then exits 0; the
- * parent's reaper broadcasts EVENT APPLIED to subscribers, flushes
- * it, and forks a rebooter child that reboots. The child must NOT
+ * the slot dir, flips the state atomically (restartPending set),
+ * syncs, then exits 0; the parent's reaper broadcasts EVENT APPLIED
+ * + EVENT RESTART PENDING and waits for RESTART (or reboots at once
+ * for APPLY --restart). The child must NOT
  * reboot itself: the reboot kills the daemon before its reaper can
  * broadcast, so the CLI never sees EVENT APPLIED and `update apply`
  * prints nothing (the harness reboot stub exits 0, which masked
@@ -148,8 +179,18 @@
  *   SEVYN_UPDATE_HEALTH_FILE (default /tmp/sevyn-host.log),
  *   SEVYN_UPDATE_CA_BUNDLE (default
  *     /etc/ssl/certs/ca-certificates.crt),
- *   SEVYN_UPDATE_PROGRESS_SECS (default 30: seconds between
- *     EVENT APPLY PROGRESS heartbeats while an apply is in flight),
+ *   SEVYN_UPDATE_PROGRESS_SECS (default 30: longest quiet gap
+ *     between EVENT APPLY PROGRESS heartbeats while an apply is in
+ *     flight; moving bytes broadcast ~1x/s regardless),
+ *   SEVYN_UPDATE_CHECK_INTERVAL_SECS (default 21600 = 6 h: cadence
+ *     of the background manifest-only check; 0 disables it — the
+ *     host tests set 0 except the periodic-check section),
+ *   SEVYN_UPDATE_CHECK_INITIAL_SECS (default 90: first background
+ *     check this long after daemon start; a failed check before the
+ *     first success retries every 5 min, network may still be
+ *     coming up),
+ *   SEVYN_STATUS_SOCK (default /run/sevyn-status.sock: statusd
+ *     socket for the update.available / update.phase keys),
  *   SEVYN_UPDATE_SLOT (host-test hook: the booted slot when the
  *     kernel cmdline carries no sevyn.slot=),
  *   SEVYN_UPDATE_ESP_DIR (host-test hook: use this directory as the
@@ -201,6 +242,7 @@
 #include <sys/types.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <openssl/err.h>
@@ -240,6 +282,7 @@ static const char *g_ca_bundle; /* SEVYN_UPDATE_CA_BUNDLE, or NULL */
 static const char *g_esp_dir;    /* SEVYN_UPDATE_ESP_DIR, or NULL */
 static const char *g_esp_size;   /* SEVYN_UPDATE_ESP_SIZE_BYTES, or NULL */
 static const char *g_proc_mounts; /* SEVYN_UPDATE_PROC_MOUNTS, or NULL */
+static const char *g_status_sock_path; /* SEVYN_STATUS_SOCK */
 
 #define ESP_MOUNT_POINT "/esp"
 #define ESP_GRUB_CFG_REL "EFI/ubuntu/grub.cfg"
@@ -258,6 +301,87 @@ static char g_available[128] = ""; /* "" = unknown; "none" = up to date */
 static int g_progress_secs = 30;
 static int g_apply_progress_s = 0;
 static int g_marked_good = 0;
+
+/* --- update progress state (parent-owned; the apply child reports
+ * over a pipe, the parent is the only writer of these globals) --- */
+enum update_phase {
+    PHASE_IDLE,
+    PHASE_CHECKING,
+    PHASE_DOWNLOADING,
+    PHASE_VERIFYING,
+    PHASE_INSTALLING,
+    PHASE_ESP_SYNC,
+    PHASE_RESTART_PENDING,
+    PHASE_FAILED
+};
+static enum update_phase g_phase = PHASE_IDLE;
+static unsigned long long g_bytes_done = 0;
+static unsigned long long g_bytes_total = 0;
+static double g_speed_bps = 0;         /* EMA of the download rate */
+static long long g_last_movement = 0;  /* epoch of last byte growth */
+static long long g_last_checked = 0;   /* epoch of last good CHECK */
+static char g_failure[512] = "";       /* last failure reason */
+static int g_restart_pending = 0;
+static int g_apply_restart = 0;  /* APPLY --restart: reboot on done */
+static int g_cancel_pending = 0; /* CANCEL sent, reaper confirms */
+static int g_progress_pipe = -1; /* parent read end (apply child) */
+static int g_ack_pipe = -1;      /* parent write end (install ack) */
+static pid_t g_check_pid = -1;   /* background check child */
+static int g_check_pipe = -1;    /* parent read end (check child) */
+static int g_check_interval_s = 21600; /* 6 h; 0 disables */
+static int g_check_initial_s = 90;
+static long long g_next_check_at = 0; /* epoch; 0 = not scheduled */
+
+static const char *phase_name(enum update_phase ph)
+{
+    switch (ph) {
+    case PHASE_CHECKING: return "checking";
+    case PHASE_DOWNLOADING: return "downloading";
+    case PHASE_VERIFYING: return "verifying";
+    case PHASE_INSTALLING: return "installing";
+    case PHASE_ESP_SYNC: return "esp-sync";
+    case PHASE_RESTART_PENDING: return "restart-pending";
+    case PHASE_FAILED: return "failed";
+    case PHASE_IDLE: default: return "idle";
+    }
+}
+
+static int phase_from_name(const char *name, enum update_phase *out)
+{
+    static const enum update_phase all[] = {
+        PHASE_IDLE, PHASE_CHECKING, PHASE_DOWNLOADING, PHASE_VERIFYING,
+        PHASE_INSTALLING, PHASE_ESP_SYNC, PHASE_RESTART_PENDING,
+        PHASE_FAILED
+    };
+    for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) {
+        if (strcmp(name, phase_name(all[i])) == 0) {
+            *out = all[i];
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static long long now_epoch(void)
+{
+    return (long long)time(NULL);
+}
+
+static long long now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static void set_failure(const char *reason)
+{
+    snprintf(g_failure, sizeof(g_failure), "%s",
+             reason && *reason ? reason : "unknown error");
+    for (char *p = g_failure; *p; p++)
+        if (*p == '\n' || *p == '\r')
+            *p = ' ';
+}
 
 static void on_signal(int sig)
 {
@@ -286,7 +410,7 @@ static void write_all_console(const char *buf, size_t n)
 
 static void log_line(const char *fmt, ...)
 {
-    char buf[2048];
+    char buf[4096];
     va_list ap;
     va_start(ap, fmt);
     int n = vsnprintf(buf, sizeof(buf), fmt, ap);
@@ -300,6 +424,66 @@ static void log_line(const char *fmt, ...)
     if (g_console_fd >= 0)
         write_all_console(buf, (size_t)n);
     (void)!fwrite(buf, 1, (size_t)n, stderr);
+}
+
+/* --- statusd publishing (update.available / update.phase) ---
+ * Same fire-and-forget SET the AI daemon and the CLI use
+ * (sevyn-aid.c status_set): connect to /run/sevyn-status.sock, send
+ * one SET line, close; statusd broadcasts to subscribers (the shell
+ * overlay watches update.available for the tray notification).
+ * Values are short (statusd's value buffer is 64 chars): the phase
+ * name, and the available version truncated to 63 chars, empty when
+ * none/unknown. Best-effort: statusd may not be up yet at daemon
+ * start, so the main loop republishes periodically. */
+static void statusd_set(const char *key, const char *val)
+{
+    if (!g_status_sock_path)
+        return;
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0)
+        return;
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    if (strlen(g_status_sock_path) >= sizeof(addr.sun_path)) {
+        close(fd);
+        return;
+    }
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s",
+             g_status_sock_path);
+    struct timeval tv = { .tv_sec = 1, .tv_usec = 0 };
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
+        char line[192];
+        int n;
+        if (val && *val)
+            n = snprintf(line, sizeof(line), "SET %s %.63s\n", key, val);
+        else
+            n = snprintf(line, sizeof(line), "SET %s\n", key);
+        if (n > 0) {
+            ssize_t w = write(fd, line, (size_t)n);
+            (void)w;
+        }
+    }
+    close(fd);
+}
+
+static void publish_update_keys(void)
+{
+    const char *avail = "";
+    if (g_available[0] && strcmp(g_available, "none") != 0)
+        avail = g_available;
+    statusd_set("update.available", avail);
+    statusd_set("update.phase", phase_name(g_phase));
+}
+
+/* Parent-only phase transition: records + publishes to statusd. */
+static void set_phase(enum update_phase ph)
+{
+    if (g_phase == ph)
+        return;
+    g_phase = ph;
+    publish_update_keys();
 }
 
 /* --- small file helpers --- */
@@ -428,6 +612,11 @@ struct slot_state {
     char good;     /* 'A' or 'B' */
     int attempts;  /* consecutive failed boots of the active slot */
     char version[128];
+    /* An update installed into `active` is waiting for the user to
+     * restart into it (deferred reboot). Persisted so ignoring the
+     * prompt — or the daemon restarting — never loses it; cleared
+     * once the new slot actually boots. */
+    int restart_pending;
 };
 
 static char *slot_state_path(void)
@@ -454,6 +643,7 @@ static int parse_slot_state(const char *text, struct slot_state *st)
     st->active = g_boot_slot ? g_boot_slot : 'A';
     st->good = st->active;
     st->attempts = 0;
+    st->restart_pending = 0;
     snprintf(st->version, sizeof(st->version), "%s", g_version);
     const jval_t *a = json_obj_get(v, "active");
     const char *s = json_str(a);
@@ -470,6 +660,8 @@ static int parse_slot_state(const char *text, struct slot_state *st)
     s = json_str(ver);
     if (s && *s)
         snprintf(st->version, sizeof(st->version), "%s", s);
+    st->restart_pending =
+        json_bool(json_obj_get(v, "restartPending"), 0) ? 1 : 0;
     json_free(v);
     return 0;
 }
@@ -493,11 +685,13 @@ static int write_slot_state(const struct slot_state *st)
     char *path = slot_state_path();
     if (!path)
         return -1;
-    char text[512];
+    char text[640];
     snprintf(text, sizeof(text),
              "{\n  \"active\": \"%c\",\n  \"good\": \"%c\",\n"
-             "  \"attempts\": %d,\n  \"version\": \"%s\"\n}\n",
-             st->active, st->good, st->attempts, st->version);
+             "  \"attempts\": %d,\n  \"version\": \"%s\",\n"
+             "  \"restartPending\": %s\n}\n",
+             st->active, st->good, st->attempts, st->version,
+             st->restart_pending ? "true" : "false");
     int rc = write_file_atomic(path, text);
     free(path);
     return rc;
@@ -955,6 +1149,13 @@ static SSL *tls_wrap(int fd, const struct fetch_url *u, SSL_CTX **ctx_out)
     return ssl;
 }
 
+/* Byte-progress callback for artifact downloads (the apply child
+ * installs it; manifest fetches leave it NULL). Called with the
+ * cumulative bytes written for the current file, reset to 0 when a
+ * (re)attempt starts writing the body. */
+static void (*g_fetch_progress_cb)(unsigned long long file_done);
+static unsigned long long g_fetch_file_done = 0;
+
 struct fetch_stream {
     int fd;
     SSL *ssl; /* NULL for plain HTTP */
@@ -1066,6 +1267,9 @@ static int stream_body_length(struct fetch_stream *st, FILE *out,
             set_fetch_detail("write failed: %s", strerror(errno));
             return -1;
         }
+        g_fetch_file_done += want;
+        if (g_fetch_progress_cb)
+            g_fetch_progress_cb(g_fetch_file_done);
         remaining -= want;
     }
     return 0;
@@ -1086,6 +1290,9 @@ static int stream_body_eof(struct fetch_stream *st, FILE *out)
             set_fetch_detail("write failed: %s", strerror(errno));
             return -1;
         }
+        g_fetch_file_done += (unsigned long long)n;
+        if (g_fetch_progress_cb)
+            g_fetch_progress_cb(g_fetch_file_done);
         st->pos += (size_t)n;
     }
 }
@@ -1265,6 +1472,9 @@ static int fetch_exchange(struct fetch_stream *st, const struct fetch_url *u,
         set_fetch_detail("cannot write %s: %s", out_path, strerror(errno));
         return -1;
     }
+    g_fetch_file_done = 0;
+    if (g_fetch_progress_cb)
+        g_fetch_progress_cb(0);
     int ok = 0;
     if (chunked)
         ok = stream_body_chunked(st, out);
@@ -1546,17 +1756,86 @@ static const struct feed_artifact *feed_find(const struct feed *feed,
     return NULL;
 }
 
-/* Download one artifact and verify sha256 + size. The verified file
- * lands at out_path. Returns 0 on success. */
-static int download_verified(const struct feed_artifact *fa,
-                             const char *out_path, char *err, size_t errcap)
+/* --- apply-child progress reporting ---
+ * The child reports over a pipe to the parent (the only writer of
+ * the progress globals): "P <phase> <done> <total>" lines and one
+ * terminal "F <reason>" on failure. The parent turns these into
+ * STATUS fields, EVENT APPLY PROGRESS broadcasts, and statusd keys.
+ * Installing is ack-gated: the child reports phase=installing and
+ * waits for the parent's go-ahead byte before touching the slot, so
+ * a CANCEL can never race the flip — if CANCEL lands first the
+ * parent kills the child while it still waits (nothing installed);
+ * once the parent acks, its phase is installing and CANCEL is
+ * refused. */
+static int g_child_progress_fd = -1; /* pipe write end */
+static int g_child_ack_fd = -1;      /* pipe read end */
+static unsigned long long g_child_base = 0;  /* bytes before this file */
+static unsigned long long g_child_total = 0; /* overall total */
+static unsigned long long g_child_reported = 0;
+static long long g_child_reported_ms = 0;
+
+static void child_report(enum update_phase ph, unsigned long long done)
 {
-    if (run_fetch(fa->url, out_path, FETCH_ARTIFACT_TIMEOUT) != 0) {
+    if (g_child_progress_fd < 0)
+        return;
+    char line[128];
+    int n = snprintf(line, sizeof(line), "P %s %llu %llu\n",
+                     phase_name(ph), done, g_child_total);
+    if (n > 0) {
+        ssize_t w = write(g_child_progress_fd, line, (size_t)n);
+        (void)w;
+    }
+    g_child_reported = done;
+    g_child_reported_ms = now_ms();
+}
+
+/* Fetch byte callback: throttle pipe traffic to ~4/s or 256 KiB. */
+static void child_fetch_progress(unsigned long long file_done)
+{
+    unsigned long long done = g_child_base + file_done;
+    if (done >= g_child_reported &&
+        done - g_child_reported < 256 * 1024 &&
+        now_ms() - g_child_reported_ms < 250)
+        return;
+    child_report(PHASE_DOWNLOADING, done);
+}
+
+/* Terminal failure: log (the harness sync point), report the reason
+ * to the parent for EVENT APPLY FAILED <reason>, exit 1. */
+static void child_fail(const char *reason)
+{
+    log_line("UPDATE APPLY FAIL %s", reason);
+    if (g_child_progress_fd >= 0) {
+        char line[640];
+        int n = snprintf(line, sizeof(line), "F %.600s\n", reason);
+        if (n > 0) {
+            ssize_t w = write(g_child_progress_fd, line, (size_t)n);
+            (void)w;
+        }
+    }
+    _exit(1);
+}
+
+/* Download one artifact and verify sha256 + size. The verified file
+ * lands at out_path. `base` is the bytes already done (earlier
+ * artifacts) so progress is overall, not per-file. Returns 0 on
+ * success. */
+static int download_verified(const struct feed_artifact *fa,
+                             const char *out_path, char *err, size_t errcap,
+                             unsigned long long base)
+{
+    g_child_base = base;
+    child_report(PHASE_DOWNLOADING, base);
+    g_fetch_progress_cb = child_fetch_progress;
+    int fetch_rc = run_fetch(fa->url, out_path, FETCH_ARTIFACT_TIMEOUT);
+    g_fetch_progress_cb = NULL;
+    if (fetch_rc != 0) {
         snprintf(err, errcap, "download failed: %.400s (%.400s)", fa->url,
                  g_fetch_detail);
         unlink(out_path);
         return -1;
     }
+    child_report(PHASE_VERIFYING, base + fa->size_bytes);
     struct stat st;
     if (stat(out_path, &st) != 0) {
         snprintf(err, errcap, "downloaded file vanished: %s", fa->kind);
@@ -2573,62 +2852,74 @@ static int esp_sync_restore(const char *slot_dir, char good,
 }
 
 /* The apply child: fetch + verify the feed, download + verify both
- * artifacts, write them to the idle slot, flip the state, sync, and
- * exit 0 — the parent's reaper broadcasts EVENT APPLIED and forks a
- * rebooter child (see the reaper). On any failure it logs
- * UPDATE APPLY FAIL and exits 1 without touching the slot state —
- * the running system is untouched. Never returns. */
-static void apply_child(int listen_fd, int ctl_fd)
+ * artifacts, write them to the idle slot, sync the ESP, flip the
+ * state (restartPending set), and exit 0 — the parent's reaper
+ * broadcasts EVENT APPLIED + EVENT RESTART PENDING and the reboot
+ * waits for the user's RESTART (APPLY --restart reboots at once).
+ * On any failure it logs UPDATE APPLY FAIL, reports the reason to
+ * the parent, and exits 1 without flipping the state — the running
+ * system is untouched. Never returns. */
+static void apply_child(int listen_fd, int ctl_fd, int progress_w,
+                        int ack_r)
 {
-    /* Drop the parent's fds (the child reboots or exits). */
+    /* CANCEL kills this child with SIGTERM: restore the default
+     * disposition (the parent's handler only sets g_stop, which
+     * the child never checks — the cancel would be ignored). */
+    signal(SIGTERM, SIG_DFL);
+    signal(SIGINT, SIG_DFL);
+    /* Drop the parent's fds (the child installs or exits). */
     if (listen_fd >= 0)
         close(listen_fd);
     if (ctl_fd >= 0)
         close(ctl_fd);
+    g_child_progress_fd = progress_w;
+    g_child_ack_fd = ack_r;
     char err[1024];
+    child_report(PHASE_CHECKING, 0);
     struct feed feed;
-    if (fetch_feed(&feed, err, sizeof(err)) != 0) {
-        log_line("UPDATE APPLY FAIL %s", err);
-        _exit(1);
-    }
+    if (fetch_feed(&feed, err, sizeof(err)) != 0)
+        child_fail(err);
     if (strcmp(feed.version, g_version) == 0) {
-        log_line("UPDATE APPLY FAIL already on %s", feed.version);
-        _exit(1);
+        snprintf(err, sizeof(err), "already on %s", feed.version);
+        child_fail(err);
     }
     struct slot_state st;
-    if (read_slot_state(&st) != 0) {
-        log_line("UPDATE APPLY FAIL cannot read slot state");
-        _exit(1);
-    }
+    if (read_slot_state(&st) != 0)
+        child_fail("cannot read slot state");
     char idle = (st.active == 'A') ? 'B' : 'A';
     char slot_dir[PATH_MAX];
     snprintf(slot_dir, sizeof(slot_dir), "%s/slots/%c", g_data_dir, idle);
-    if (mkdir_p(slot_dir) != 0) {
-        log_line("UPDATE APPLY FAIL cannot create slot dir");
-        _exit(1);
-    }
+    if (mkdir_p(slot_dir) != 0)
+        child_fail("cannot create slot dir");
     const struct feed_artifact *kern = feed_find(&feed, "vmlinuz");
     const struct feed_artifact *initrd = feed_find(&feed, "initramfs");
+    g_child_total = kern->size_bytes + initrd->size_bytes;
     char dl_kern[PATH_MAX], dl_initrd[PATH_MAX];
     snprintf(dl_kern, sizeof(dl_kern), "%s/vmlinuz.%ld", g_tmp_dir,
              (long)getpid());
     snprintf(dl_initrd, sizeof(dl_initrd), "%s/initramfs.%ld", g_tmp_dir,
              (long)getpid());
-    if (download_verified(kern, dl_kern, err, sizeof(err)) != 0) {
-        log_line("UPDATE APPLY FAIL %s", err);
-        _exit(1);
-    }
-    if (download_verified(initrd, dl_initrd, err, sizeof(err)) != 0) {
-        log_line("UPDATE APPLY FAIL %s", err);
+    if (download_verified(kern, dl_kern, err, sizeof(err), 0) != 0)
+        child_fail(err);
+    if (download_verified(initrd, dl_initrd, err, sizeof(err),
+                          kern->size_bytes) != 0) {
         unlink(dl_kern);
-        _exit(1);
+        child_fail(err);
+    }
+    /* Point of no return: ack-gated (see child_report). Past here
+     * CANCEL is refused; the install + ESP sync + flip finish. */
+    child_report(PHASE_INSTALLING, g_child_total);
+    if (g_child_ack_fd >= 0) {
+        char ack = 0;
+        ssize_t r = read(g_child_ack_fd, &ack, 1);
+        (void)r; /* EOF (parent gone): proceed — the flip is safe */
     }
     if (install_into_slot(slot_dir, "vmlinuz", dl_kern) != 0 ||
         install_into_slot(slot_dir, "initramfs.cpio.gz", dl_initrd) != 0) {
-        log_line("UPDATE APPLY FAIL cannot write slot %c", idle);
+        snprintf(err, sizeof(err), "cannot write slot %c", idle);
         unlink(dl_kern);
         unlink(dl_initrd);
-        _exit(1);
+        child_fail(err);
     }
     unlink(dl_kern);
     unlink(dl_initrd);
@@ -2636,28 +2927,27 @@ static void apply_child(int listen_fd, int ctl_fd)
      * GRUB boots from the ESP, so without this the new slot would
      * never boot. A sync failure aborts the apply WITHOUT flipping
      * the state; the running system keeps booting the old kernel. */
-    if (esp_sync_apply(slot_dir, idle, st.good, err, sizeof(err)) != 0) {
-        log_line("UPDATE APPLY FAIL %s", err);
-        _exit(1);
-    }
+    child_report(PHASE_ESP_SYNC, g_child_total);
+    if (esp_sync_apply(slot_dir, idle, st.good, err, sizeof(err)) != 0)
+        child_fail(err);
     /* Flip the state: the idle slot becomes active; the good slot is
-     * untouched until the new slot proves itself healthy. */
+     * untouched until the new slot proves itself healthy. The reboot
+     * is deferred (restartPending) until the user asks. */
     st.active = idle;
     st.attempts = 0;
+    st.restart_pending = 1;
     snprintf(st.version, sizeof(st.version), "%s", feed.version);
-    if (write_slot_state(&st) != 0) {
-        log_line("UPDATE APPLY FAIL cannot write slot state");
-        _exit(1);
-    }
+    if (write_slot_state(&st) != 0)
+        child_fail("cannot write slot state");
     sync();
     log_line("UPDATE APPLIED %s slot=%c", feed.version, idle);
     /* Exit 0 instead of rebooting: the parent's reaper broadcasts
-     * EVENT APPLIED, flushes it to subscribers, then forks a
-     * rebooter child. If this child rebooted itself, the reboot
-     * would kill the daemon before the reaper ever runs, so the CLI
-     * would never see EVENT APPLIED — the on-device silence. The
-     * harness reboot stub exits 0, so the old shape passed the
-     * tests while the device stayed silent. */
+     * EVENT APPLIED + EVENT RESTART PENDING and flushes them to
+     * subscribers. If this child rebooted itself, the reboot would
+     * kill the daemon before the reaper ever runs, so the CLI would
+     * never see EVENT APPLIED — the on-device silence. The harness
+     * reboot stub exits 0, so the old shape passed the tests while
+     * the device stayed silent. */
     _exit(0);
 }
 
@@ -2767,32 +3057,285 @@ typedef void (*reply_fn)(void *ctx, const char *line);
 static int g_listen_fd = -1;
 static int g_ctl_fd = -1;
 
+static int progress_percent(void)
+{
+    if (g_bytes_total == 0)
+        return 0;
+    unsigned long long pct = g_bytes_done * 100 / g_bytes_total;
+    return pct > 100 ? 100 : (int)pct;
+}
+
+static void broadcast_progress(void)
+{
+    broadcast_event(
+        "EVENT APPLY PROGRESS %s phase=%s bytes_done=%llu "
+        "bytes_total=%llu percent=%d speed_bps=%lld "
+        "last_movement=%lld\n",
+        g_available, phase_name(g_phase), g_bytes_done, g_bytes_total,
+        progress_percent(), (long long)g_speed_bps, g_last_movement);
+    g_apply_progress_s = 0;
+}
+
+/* One "P <phase> <done> <total>" / "F <reason>" line from the
+ * apply child. Updates the progress globals, the speed EMA and
+ * last-movement stamp, acks the installing transition, and
+ * broadcasts progress (phase changes at once, byte movement ~1x/s). */
+static long long g_last_progress_bcast_ms = 0;
+static unsigned long long g_speed_prev_done = 0;
+static long long g_speed_prev_ms = 0;
+
+static void handle_progress_line(char *line)
+{
+    if (line[0] == 'F' && line[1] == ' ') {
+        set_failure(line + 2);
+        return;
+    }
+    char phname[32];
+    unsigned long long done = 0, total = 0;
+    if (sscanf(line, "P %31s %llu %llu", phname, &done, &total) != 3)
+        return;
+    enum update_phase ph;
+    if (phase_from_name(phname, &ph) != 0)
+        return;
+    long long ms = now_ms();
+    if (done > g_bytes_done) {
+        g_last_movement = now_epoch();
+        if (g_speed_prev_ms > 0 && ms > g_speed_prev_ms &&
+            done > g_speed_prev_done) {
+            double inst = (double)(done - g_speed_prev_done) * 1000.0 /
+                          (double)(ms - g_speed_prev_ms);
+            g_speed_bps = g_speed_bps > 0
+                              ? 0.7 * g_speed_bps + 0.3 * inst
+                              : inst;
+        }
+        g_speed_prev_done = done;
+        g_speed_prev_ms = ms;
+    }
+    g_bytes_done = done;
+    if (total > 0)
+        g_bytes_total = total;
+    int changed = ph != g_phase;
+    set_phase(ph);
+    if (ph == PHASE_INSTALLING && g_ack_pipe >= 0) {
+        /* Go-ahead: from here CANCEL is refused (phase installing). */
+        ssize_t w = write(g_ack_pipe, "G", 1);
+        (void)w;
+        close(g_ack_pipe);
+        g_ack_pipe = -1;
+    }
+    if (changed || ms - g_last_progress_bcast_ms >= 1000) {
+        g_last_progress_bcast_ms = ms;
+        broadcast_progress();
+    }
+}
+
+/* Drain whatever the apply child has reported (non-blocking).
+ * Called every main-loop tick and before STATUS/CANCEL so those
+ * verbs answer with fresh phase/bytes — in particular CANCEL sees
+ * a just-reported installing transition and refuses. */
+static char g_progress_buf[4096];
+static size_t g_progress_buf_len = 0;
+
+static void drain_progress_pipe(void)
+{
+    if (g_progress_pipe < 0)
+        return;
+    for (;;) {
+        ssize_t n = read(g_progress_pipe,
+                         g_progress_buf + g_progress_buf_len,
+                         sizeof(g_progress_buf) - g_progress_buf_len);
+        if (n > 0) {
+            g_progress_buf_len += (size_t)n;
+            size_t start = 0;
+            for (size_t i = 0; i < g_progress_buf_len; i++) {
+                if (g_progress_buf[i] == '\n') {
+                    g_progress_buf[i] = '\0';
+                    handle_progress_line(g_progress_buf + start);
+                    start = i + 1;
+                }
+            }
+            if (start > 0) {
+                memmove(g_progress_buf, g_progress_buf + start,
+                        g_progress_buf_len - start);
+                g_progress_buf_len -= start;
+            }
+            if (g_progress_buf_len == sizeof(g_progress_buf))
+                g_progress_buf_len = 0; /* overlong: drop, resync */
+            continue;
+        }
+        if (n == 0) { /* child closed its end */
+            close(g_progress_pipe);
+            g_progress_pipe = -1;
+            g_progress_buf_len = 0;
+        }
+        break; /* EAGAIN: drained */
+    }
+}
+
+/* Fork the rebooter child. Flush first: the reboot kills the
+ * daemon, so EVENT lines must already be in subscribers' socket
+ * buffers. -f: no init dance, the kernel reboots now; QEMU
+ * -no-reboot turns this into a clean exit the harness treats as an
+ * expected reboot. The reboot runs in a forked child so the daemon
+ * itself survives in the harness (the reboot stub exits 0 without
+ * rebooting); on the device the reboot takes the machine down,
+ * daemon included. */
+static void reboot_now(void)
+{
+    flush_clients();
+    log_line("UPDATE APPLY REBOOTING");
+    pid_t rpid = fork();
+    if (rpid == 0) {
+        if (g_listen_fd >= 0)
+            close(g_listen_fd);
+        if (g_ctl_fd >= 0)
+            close(g_ctl_fd);
+        execlp("reboot", "reboot", "-f", (char *)NULL);
+        log_line("UPDATE APPLY FAIL cannot reboot: %s",
+                 strerror(errno));
+        _exit(1);
+    } else if (rpid < 0) {
+        log_line("UPDATE APPLY FAIL cannot fork reboot: %s",
+                 strerror(errno));
+    }
+}
+
+/* Record a completed check (manual, periodic, or APPLY's pre-fetch):
+ * available version, last-checked stamp, failure cleared, statusd
+ * keys, EVENT for subscribers, next background check pushed out. */
+static void note_check_result(const struct feed *feed)
+{
+    g_last_checked = now_epoch();
+    g_failure[0] = '\0';
+    if (!g_applying) {
+        g_bytes_done = 0;
+        g_bytes_total = 0;
+        g_speed_bps = 0;
+    }
+    if (strcmp(feed->version, g_version) == 0)
+        snprintf(g_available, sizeof(g_available), "none");
+    else
+        snprintf(g_available, sizeof(g_available), "%s", feed->version);
+    if (g_check_interval_s > 0)
+        g_next_check_at = now_epoch() + g_check_interval_s;
+    publish_update_keys();
+}
+
+/* Background check child result: "OK <version>" / "ERR <reason>".
+ * The child only fetched+verified the signed manifest (never
+ * downloads artifacts); the parent records the outcome exactly
+ * like a manual CHECK. */
+static char g_check_result[1024];
+static size_t g_check_result_len = 0;
+
+static void drain_check_pipe(void)
+{
+    if (g_check_pipe < 0)
+        return;
+    for (;;) {
+        ssize_t n = read(g_check_pipe, g_check_result + g_check_result_len,
+                         sizeof(g_check_result) - 1 - g_check_result_len);
+        if (n > 0) {
+            g_check_result_len += (size_t)n;
+            if (g_check_result_len >= sizeof(g_check_result) - 1)
+                break;
+            continue;
+        }
+        if (n == 0) {
+            close(g_check_pipe);
+            g_check_pipe = -1;
+        }
+        break;
+    }
+}
+
+/* Fork the background manifest check. Runs in a child so a slow or
+ * dead network never blocks STATUS/CANCEL for the fetch timeout;
+ * the result arrives over a pipe and the reaper records it. */
+static void start_periodic_check(void)
+{
+    int pipefd[2];
+    if (pipe(pipefd) != 0)
+        return;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return;
+    }
+    if (pid == 0) {
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
+        close(pipefd[0]);
+        if (g_listen_fd >= 0)
+            close(g_listen_fd);
+        if (g_ctl_fd >= 0)
+            close(g_ctl_fd);
+        for (size_t i = 0; i < g_nclients; i++)
+            if (g_clients[i].fd >= 0)
+                close(g_clients[i].fd);
+        struct feed feed;
+        char err[512];
+        char line[640];
+        int n;
+        if (fetch_feed(&feed, err, sizeof(err)) == 0)
+            n = snprintf(line, sizeof(line), "OK %s\n", feed.version);
+        else
+            n = snprintf(line, sizeof(line), "ERR %.500s\n", err);
+        if (n > 0) {
+            ssize_t w = write(pipefd[1], line, (size_t)n);
+            (void)w;
+        }
+        _exit(0);
+    }
+    close(pipefd[1]);
+    fcntl(pipefd[0], F_SETFL, O_NONBLOCK);
+    g_check_pid = pid;
+    g_check_pipe = pipefd[0];
+    g_check_result_len = 0;
+    g_check_result[0] = '\0';
+}
+
 static void status_line(char *out, size_t outcap)
 {
+    drain_progress_pipe();
+    /* New fields ride after the historic ones (old parsers keep
+     * working); failure= is last because its value may contain
+     * spaces. */
+    char tail[1024];
+    snprintf(tail, sizeof(tail),
+             "phase=%s bytes_done=%llu bytes_total=%llu percent=%d "
+             "speed_bps=%lld last_movement=%lld last_checked=%lld "
+             "restart_pending=%s failure=%s",
+             phase_name(g_phase), g_bytes_done, g_bytes_total,
+             progress_percent(), (long long)g_speed_bps,
+             g_last_movement, g_last_checked,
+             g_restart_pending ? "yes" : "no",
+             g_failure[0] ? g_failure : "none");
     struct slot_state st;
     if (!data_disk_present()) {
         snprintf(out, outcap,
                  "version=%s channel=%s active=? good=? attempts=? "
-                 "applying=%s available=%s no-data-disk",
+                 "applying=%s available=%s no-data-disk %s",
                  g_version, g_channel, g_applying ? "yes" : "no",
-                 g_available[0] ? g_available : "unknown");
+                 g_available[0] ? g_available : "unknown", tail);
         return;
     }
     if (read_slot_state(&st) != 0) {
         snprintf(out, outcap,
                  "version=%s channel=%s active=? good=? attempts=? "
-                 "applying=%s available=%s no-state",
+                 "applying=%s available=%s no-state %s",
                  g_version, g_channel, g_applying ? "yes" : "no",
-                 g_available[0] ? g_available : "unknown");
+                 g_available[0] ? g_available : "unknown", tail);
         return;
     }
     snprintf(out, outcap,
              "version=%s channel=%s active=%c good=%c attempts=%d "
-             "applying=%s available=%s url=%s",
+             "applying=%s available=%s url=%s %s",
              g_version, g_channel, st.active, st.good, st.attempts,
              g_applying ? "yes" : "no",
              g_available[0] ? g_available : "unknown",
-             g_url[0] ? g_url : "(default)");
+             g_url[0] ? g_url : "(default)", tail);
 }
 
 static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
@@ -2828,7 +3371,7 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
         return;
     }
     if (strcmp(line, "STATUS") == 0) {
-        char st[2048]; /* a long feed URL rides in the status line */
+        char st[4096]; /* URL + failure reason ride in the line */
         status_line(st, sizeof(st));
         if (from_ctl)
             log_line("UPDATE STATUS %s", st);
@@ -2836,7 +3379,7 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
             /* The reply buffer is LINE_CAP (2048); the status line
              * alone can fill it. Build the reply in its own buffer
              * so a long URL is never truncated mid-value. */
-            char full[4096];
+            char full[8192];
             snprintf(full, sizeof(full), "OK %s\n", st);
             reply(ctx, full);
         }
@@ -2845,8 +3388,14 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
     if (strcmp(line, "CHECK") == 0) {
         struct feed feed;
         char err[1024];
+        if (!g_applying && !g_restart_pending)
+            set_phase(PHASE_CHECKING);
         if (fetch_feed(&feed, err, sizeof(err)) != 0) {
             snprintf(g_available, sizeof(g_available), "%s", "");
+            set_failure(err);
+            if (!g_applying && !g_restart_pending)
+                set_phase(PHASE_IDLE);
+            publish_update_keys();
             if (from_ctl)
                 log_line("UPDATE CHECK FAIL %s", err);
             else if (reply) {
@@ -2855,8 +3404,12 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
             }
             return;
         }
+        note_check_result(&feed);
+        if (!g_applying && !g_restart_pending)
+            set_phase(PHASE_IDLE);
+        publish_update_keys();
         if (strcmp(feed.version, g_version) == 0) {
-            snprintf(g_available, sizeof(g_available), "none");
+            broadcast_event("EVENT CHECK NONE %s\n", feed.version);
             if (from_ctl)
                 log_line("UPDATE CHECK NONE %s", feed.version);
             else if (reply) {
@@ -2864,8 +3417,7 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
                 reply(ctx, out);
             }
         } else {
-            snprintf(g_available, sizeof(g_available), "%s",
-                     feed.version);
+            broadcast_event("EVENT CHECK AVAILABLE %s\n", feed.version);
             if (from_ctl)
                 log_line("UPDATE CHECK AVAILABLE %s", feed.version);
             else if (reply) {
@@ -2877,11 +3429,34 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
         return;
     }
     if (strcmp(line, "APPLY") == 0) {
+        int want_restart = 0;
+        if (arg) {
+            if (strcmp(arg, "--restart") == 0 ||
+                strcmp(arg, "restart") == 0)
+                want_restart = 1;
+            else {
+                if (from_ctl)
+                    log_line("UPDATE APPLY FAIL usage");
+                else if (reply)
+                    reply(ctx, "ERR usage: APPLY [--restart]\n");
+                return;
+            }
+        }
         if (g_applying) {
             if (from_ctl)
                 log_line("UPDATE APPLY FAIL already-running");
             else if (reply)
                 reply(ctx, "ERR already-running\n");
+            return;
+        }
+        if (g_restart_pending) {
+            /* The new slot is already installed and flipped;
+             * applying again would install into the good slot and
+             * destroy the fallback. Restart first. */
+            if (from_ctl)
+                log_line("UPDATE APPLY FAIL restart-pending");
+            else if (reply)
+                reply(ctx, "ERR restart-pending\n");
             return;
         }
         if (!data_disk_present()) {
@@ -2896,7 +3471,10 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
          * anything is forked. The child re-fetches and re-verifies. */
         struct feed feed;
         char err[1024];
+        set_phase(PHASE_CHECKING);
         if (fetch_feed(&feed, err, sizeof(err)) != 0) {
+            set_failure(err);
+            set_phase(PHASE_FAILED);
             if (from_ctl)
                 log_line("UPDATE APPLY FAIL %s", err);
             else if (reply) {
@@ -2905,7 +3483,9 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
             }
             return;
         }
+        note_check_result(&feed);
         if (strcmp(feed.version, g_version) == 0) {
+            set_phase(PHASE_IDLE);
             if (from_ctl)
                 log_line("UPDATE APPLY FAIL already on %s",
                          feed.version);
@@ -2916,8 +3496,24 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
             }
             return;
         }
+        int progress_pipe[2], ack_pipe[2];
+        if (pipe(progress_pipe) != 0 || pipe(ack_pipe) != 0) {
+            set_failure("cannot create progress pipe");
+            set_phase(PHASE_FAILED);
+            if (from_ctl)
+                log_line("UPDATE APPLY FAIL pipe: %s", strerror(errno));
+            else if (reply)
+                reply(ctx, "ERR pipe failed\n");
+            return;
+        }
         pid_t pid = fork();
         if (pid < 0) {
+            close(progress_pipe[0]);
+            close(progress_pipe[1]);
+            close(ack_pipe[0]);
+            close(ack_pipe[1]);
+            set_failure("cannot fork apply child");
+            set_phase(PHASE_FAILED);
             if (from_ctl)
                 log_line("UPDATE APPLY FAIL fork: %s",
                          strerror(errno));
@@ -2925,19 +3521,93 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
                 reply(ctx, "ERR fork failed\n");
             return;
         }
-        if (pid == 0)
-            apply_child(g_listen_fd, g_ctl_fd);
+        if (pid == 0) {
+            close(progress_pipe[0]);
+            close(ack_pipe[1]);
+            for (size_t i = 0; i < g_nclients; i++)
+                if (g_clients[i].fd >= 0)
+                    close(g_clients[i].fd);
+            apply_child(g_listen_fd, g_ctl_fd, progress_pipe[1],
+                        ack_pipe[0]);
+        }
+        close(progress_pipe[1]);
+        close(ack_pipe[0]);
+        fcntl(progress_pipe[0], F_SETFL, O_NONBLOCK);
+        g_progress_pipe = progress_pipe[0];
+        g_progress_buf_len = 0;
+        g_ack_pipe = ack_pipe[1];
         g_applying = 1;
         g_apply_pid = pid;
         g_apply_progress_s = 0;
+        g_apply_restart = want_restart;
+        g_cancel_pending = 0;
+        g_failure[0] = '\0';
+        g_bytes_done = 0;
+        g_speed_bps = 0;
+        g_speed_prev_done = 0;
+        g_speed_prev_ms = 0;
+        g_last_movement = 0;
+        const struct feed_artifact *kern = feed_find(&feed, "vmlinuz");
+        const struct feed_artifact *initrd =
+            feed_find(&feed, "initramfs");
+        g_bytes_total = (kern ? kern->size_bytes : 0) +
+                        (initrd ? initrd->size_bytes : 0);
         snprintf(g_available, sizeof(g_available), "%s", feed.version);
+        publish_update_keys();
         broadcast_event("EVENT APPLY STARTED %s\n", feed.version);
+        broadcast_progress();
         if (from_ctl)
             log_line("UPDATE APPLY STARTED %s", feed.version);
         else if (reply) {
             snprintf(out, sizeof(out), "OK applying %s\n", feed.version);
             reply(ctx, out);
         }
+        return;
+    }
+    if (strcmp(line, "CANCEL") == 0) {
+        drain_progress_pipe(); /* fresh phase before deciding */
+        if (!g_applying) {
+            if (from_ctl)
+                log_line("UPDATE CANCEL FAIL not-applying");
+            else if (reply)
+                reply(ctx, "ERR not-applying\n");
+            return;
+        }
+        if (g_phase == PHASE_INSTALLING || g_phase == PHASE_ESP_SYNC ||
+            g_restart_pending) {
+            /* Past the point of no return: the slot install / ESP
+             * sync / flip must finish. */
+            if (from_ctl)
+                log_line("UPDATE CANCEL FAIL too-late");
+            else if (reply)
+                reply(ctx, "ERR too-late: already installing\n");
+            return;
+        }
+        g_cancel_pending = 1;
+        if (g_apply_pid > 0)
+            kill(g_apply_pid, SIGTERM);
+        if (from_ctl)
+            log_line("UPDATE CANCEL OK %s", g_available);
+        else if (reply)
+            reply(ctx, "OK cancelling\n");
+        return;
+    }
+    if (strcmp(line, "RESTART") == 0) {
+        if (!g_restart_pending) {
+            if (from_ctl)
+                log_line("UPDATE RESTART FAIL no-restart-pending");
+            else if (reply)
+                reply(ctx, "ERR no-restart-pending\n");
+            return;
+        }
+        if (from_ctl)
+            log_line("UPDATE RESTART %s", g_available);
+        else if (reply) {
+            snprintf(out, sizeof(out), "OK restarting %s\n",
+                     g_available);
+            reply(ctx, out);
+        }
+        reboot_now();
         return;
     }
     if (strcmp(line, "CHANNEL") == 0) {
@@ -2965,6 +3635,7 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
             return;
         }
         snprintf(g_available, sizeof(g_available), "%s", "");
+        publish_update_keys();
         if (from_ctl)
             log_line("UPDATE CHANNEL OK %s", arg);
         else if (reply) {
@@ -3010,6 +3681,7 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
             return;
         }
         snprintf(g_available, sizeof(g_available), "%s", "");
+        publish_update_keys();
         if (from_ctl)
             log_line("UPDATE URL OK %s", arg);
         else if (reply) {
@@ -3065,6 +3737,7 @@ static void maybe_restore_esp(void)
     }
     st.active = st.good;
     st.attempts = 0;
+    st.restart_pending = 0;
     if (write_slot_state(&st) != 0) {
         log_line("UPDATE ESP restore cannot write slot state; "
                  "staying up");
@@ -3076,9 +3749,43 @@ static void maybe_restore_esp(void)
     log_line("UPDATE ESP restore cannot reboot: %s", strerror(errno));
 }
 
+/* Deferred-reboot state at daemon start. restartPending persisted
+ * in the slot state means an update is installed into the active
+ * slot but the user has not restarted yet: if we are still running
+ * the old slot, restore phase=restart-pending (the prompt/badge
+ * survive a daemon restart); if we booted INTO the new slot, the
+ * pending restart happened — clear the flag and boot normally. */
+static void detect_restart_pending(void)
+{
+    if (!data_disk_present())
+        return;
+    struct slot_state st;
+    if (read_slot_state(&st) != 0 || !st.restart_pending)
+        return;
+    int booted_new = (g_boot_slot && g_boot_slot == st.active) ||
+                     (!g_boot_slot &&
+                      strcmp(st.version, g_version) == 0);
+    if (booted_new) {
+        st.restart_pending = 0;
+        if (write_slot_state(&st) != 0)
+            log_line("UPDATE cannot clear restartPending");
+        return;
+    }
+    g_restart_pending = 1;
+    g_phase = PHASE_RESTART_PENDING;
+    snprintf(g_available, sizeof(g_available), "%s", st.version);
+    log_line("UPDATE RESTART PENDING %s slot=%c", st.version,
+             st.active);
+}
+
 static void note_boot_attempt(void)
 {
     if (!data_disk_present() || !g_boot_slot)
+        return;
+    /* Restart-pending on the OLD slot is not a trial boot of the
+     * new slot: counting it could reach attempts=2 and trigger a
+     * false ESP restore of an update that never got to boot. */
+    if (g_restart_pending)
         return;
     struct slot_state st;
     if (read_slot_state(&st) != 0) {
@@ -3099,6 +3806,11 @@ static void note_boot_attempt(void)
 static void check_health(void)
 {
     if (g_marked_good || !data_disk_present() || !g_boot_slot)
+        return;
+    /* While restart-pending the running (old) slot reaching READY
+     * must not mark itself active/good — that would undo the flip
+     * the apply just made. */
+    if (g_restart_pending)
         return;
     char *text = read_file(g_health_file);
     if (!text)
@@ -3121,6 +3833,7 @@ static void check_health(void)
     st.active = g_boot_slot;
     st.good = g_boot_slot;
     st.attempts = 0;
+    st.restart_pending = 0;
     snprintf(st.version, sizeof(st.version), "%s", g_version);
     if (write_slot_state(&st) != 0) {
         log_line("UPDATE cannot mark slot good");
@@ -3161,6 +3874,9 @@ int main(int argc, char **argv)
     g_ca_bundle = getenv("SEVYN_UPDATE_CA_BUNDLE");
     if (!g_ca_bundle || !*g_ca_bundle)
         g_ca_bundle = DEFAULT_CA_BUNDLE;
+    g_status_sock_path = getenv("SEVYN_STATUS_SOCK");
+    if (!g_status_sock_path || !*g_status_sock_path)
+        g_status_sock_path = "/run/sevyn-status.sock";
     g_esp_dir = getenv("SEVYN_UPDATE_ESP_DIR");
     g_esp_size = getenv("SEVYN_UPDATE_ESP_SIZE_BYTES");
     g_proc_mounts = getenv("SEVYN_UPDATE_PROC_MOUNTS");
@@ -3170,6 +3886,18 @@ int main(int argc, char **argv)
             long v = strtol(ps, NULL, 10);
             if (v >= 1 && v <= 3600)
                 g_progress_secs = (int)v;
+        }
+        const char *ci = getenv("SEVYN_UPDATE_CHECK_INTERVAL_SECS");
+        if (ci && *ci) {
+            long v = strtol(ci, NULL, 10);
+            if (v >= 0 && v <= 7 * 24 * 3600)
+                g_check_interval_s = (int)v;
+        }
+        const char *cs = getenv("SEVYN_UPDATE_CHECK_INITIAL_SECS");
+        if (cs && *cs) {
+            long v = strtol(cs, NULL, 10);
+            if (v >= 0 && v <= 3600)
+                g_check_initial_s = (int)v;
         }
     }
 
@@ -3187,8 +3915,11 @@ int main(int argc, char **argv)
     if (!data_disk_present())
         log_line("UPDATE no data disk at %s (degraded: STATUS only)",
                  g_data_dir);
+    detect_restart_pending();
     note_boot_attempt();
     maybe_restore_esp();
+    if (g_check_interval_s > 0)
+        g_next_check_at = now_epoch() + g_check_initial_s;
 
     /* Listen socket. */
     unlink(g_sock_path);
@@ -3233,6 +3964,7 @@ int main(int argc, char **argv)
     log_line("UPDATE ready version=%s channel=%s sock=%s ctl=%s",
              g_version, g_channel, g_sock_path,
              ctl_fd >= 0 ? g_ctl_path : "(none)");
+    publish_update_keys();
 
     char ctl_buf[LINE_CAP];
     size_t ctl_len = 0;
@@ -3339,50 +4071,151 @@ int main(int argc, char **argv)
         }
         flush_clients();
         compact_clients();
+        drain_progress_pipe();
+        drain_check_pipe();
         /* Reap the apply child (fetches are synchronous, so the
          * reaper can never steal one's status). */
         if (g_apply_pid > 0) {
             int status = 0;
             pid_t done = waitpid(g_apply_pid, &status, WNOHANG);
             if (done == g_apply_pid) {
+                pid_t child_pid = g_apply_pid;
                 g_apply_pid = -1;
                 g_applying = 0;
                 g_apply_progress_s = 0;
+                drain_progress_pipe(); /* final P/F lines */
+                if (g_progress_pipe >= 0) {
+                    close(g_progress_pipe);
+                    g_progress_pipe = -1;
+                }
+                if (g_ack_pipe >= 0) {
+                    close(g_ack_pipe);
+                    g_ack_pipe = -1;
+                }
                 if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
                     struct slot_state st;
-                    if (read_slot_state(&st) == 0)
-                        broadcast_event("EVENT APPLIED %s %c\n",
-                                        st.version, st.active);
-                    /* Flush the event to subscribers NOW, then
-                     * reboot: the reboot kills the daemon, so the
-                     * event must already be in the subscribers'
-                     * socket buffers. The reboot runs in a forked
-                     * child so the daemon itself survives in the
-                     * harness (the reboot stub exits 0 without
-                     * rebooting); on the device the reboot takes
-                     * the machine down, daemon included. -f: no
-                     * init dance, the kernel reboots now; QEMU
-                     * -no-reboot turns this into a clean exit the
-                     * harness treats as an expected reboot. */
+                    char ver[128];
+                    char slot = '?';
+                    snprintf(ver, sizeof(ver), "%s", g_available);
+                    if (read_slot_state(&st) == 0) {
+                        snprintf(ver, sizeof(ver), "%s", st.version);
+                        slot = st.active;
+                    }
+                    snprintf(g_available, sizeof(g_available), "%s",
+                             ver);
+                    g_bytes_done = g_bytes_total;
+                    g_speed_bps = 0;
+                    g_restart_pending = 1;
+                    set_phase(PHASE_RESTART_PENDING);
+                    publish_update_keys();
+                    broadcast_event("EVENT APPLIED %s %c\n", ver, slot);
+                    broadcast_event("EVENT RESTART PENDING %s\n", ver);
+                    log_line("UPDATE RESTART PENDING %s slot=%c", ver,
+                             slot);
                     flush_clients();
-                    log_line("UPDATE APPLY REBOOTING");
-                    pid_t rpid = fork();
-                    if (rpid == 0) {
-                        if (g_listen_fd >= 0)
-                            close(g_listen_fd);
-                        if (g_ctl_fd >= 0)
-                            close(g_ctl_fd);
-                        execlp("reboot", "reboot", "-f",
-                               (char *)NULL);
-                        log_line("UPDATE APPLY FAIL cannot reboot: %s",
-                                 strerror(errno));
-                        _exit(1);
-                    } else if (rpid < 0) {
-                        log_line("UPDATE APPLY FAIL cannot fork "
-                                 "reboot: %s", strerror(errno));
+                    /* Deferred reboot: only APPLY --restart reboots
+                     * here; otherwise the user picks Restart Now /
+                     * Later and RESTART does it. Any later reboot
+                     * boots the new slot anyway (state + ESP already
+                     * flipped), so deferring is safe. */
+                    if (g_apply_restart)
+                        reboot_now();
+                } else {
+                    /* Clean the child's temp downloads (cancel and
+                     * failure alike; success already unlinked). */
+                    char tmp_path[PATH_MAX];
+                    snprintf(tmp_path, sizeof(tmp_path),
+                             "%s/vmlinuz.%ld", g_tmp_dir,
+                             (long)child_pid);
+                    unlink(tmp_path);
+                    snprintf(tmp_path, sizeof(tmp_path),
+                             "%s/initramfs.%ld", g_tmp_dir,
+                             (long)child_pid);
+                    unlink(tmp_path);
+                    snprintf(tmp_path, sizeof(tmp_path),
+                             "%s/manifest.%ld.json", g_tmp_dir,
+                             (long)child_pid);
+                    unlink(tmp_path);
+                    g_speed_bps = 0;
+                    if (g_cancel_pending) {
+                        g_cancel_pending = 0;
+                        g_failure[0] = '\0';
+                        g_bytes_done = 0;
+                        set_phase(PHASE_IDLE);
+                        publish_update_keys();
+                        broadcast_event("EVENT APPLY CANCELLED %s\n",
+                                        g_available);
+                        log_line("UPDATE APPLY CANCELLED %s",
+                                 g_available);
+                    } else {
+                        if (!g_failure[0])
+                            set_failure(
+                                "apply child exited unexpectedly");
+                        set_phase(PHASE_FAILED);
+                        publish_update_keys();
+                        broadcast_event("EVENT APPLY FAILED %s\n",
+                                        g_failure);
+                    }
+                }
+                g_apply_restart = 0;
+                g_cancel_pending = 0;
+            }
+        }
+        /* Reap the background check child and record its result
+         * exactly like a manual CHECK. */
+        if (g_check_pid > 0) {
+            int status = 0;
+            pid_t done = waitpid(g_check_pid, &status, WNOHANG);
+            if (done == g_check_pid) {
+                g_check_pid = -1;
+                drain_check_pipe();
+                if (g_check_pipe >= 0) {
+                    close(g_check_pipe);
+                    g_check_pipe = -1;
+                }
+                g_check_result[g_check_result_len] = '\0';
+                char *nl = strchr(g_check_result, '\n');
+                if (nl)
+                    *nl = '\0';
+                if (g_applying || g_restart_pending) {
+                    /* Stale by the time it landed: the apply owns
+                     * available/phase now. */
+                } else if (strncmp(g_check_result, "OK ", 3) == 0) {
+                    struct feed feed;
+                    memset(&feed, 0, sizeof(feed));
+                    snprintf(feed.version, sizeof(feed.version), "%.120s",
+                             g_check_result + 3);
+                    note_check_result(&feed);
+                    set_phase(PHASE_IDLE);
+                    publish_update_keys();
+                    if (strcmp(feed.version, g_version) == 0) {
+                        broadcast_event("EVENT CHECK NONE %s\n",
+                                        feed.version);
+                        log_line("UPDATE CHECK NONE %s", feed.version);
+                    } else {
+                        broadcast_event("EVENT CHECK AVAILABLE %s\n",
+                                        feed.version);
+                        log_line("UPDATE CHECK AVAILABLE %s",
+                                 feed.version);
                     }
                 } else {
-                    broadcast_event("EVENT APPLY FAILED\n");
+                    const char *err =
+                        strncmp(g_check_result, "ERR ", 4) == 0
+                            ? g_check_result + 4
+                            : "background check failed";
+                    set_failure(err);
+                    log_line("UPDATE CHECK FAIL %s", err);
+                    /* Never succeeded yet (network still coming
+                     * up): retry in 5 min instead of waiting the
+                     * full interval. */
+                    if (g_check_interval_s > 0) {
+                        long long retry = g_last_checked == 0
+                                              ? 300
+                                              : g_check_interval_s;
+                        if (retry > g_check_interval_s)
+                            retry = g_check_interval_s;
+                        g_next_check_at = now_epoch() + retry;
+                    }
                 }
             }
         }
@@ -3401,18 +4234,28 @@ int main(int argc, char **argv)
         if (++health_tick >= 10) {
             health_tick = 0;
             check_health();
-            /* Apply heartbeat: while an apply is in flight the
-             * download otherwise sends nothing for minutes, so the
-             * CLI (and the user) sees no sign of life. Broadcast a
-             * progress event every g_progress_secs; the CLI prints
-             * "still applying ...". Best-effort only — a missed
-             * heartbeat changes nothing about the apply itself. */
-            if (g_applying && g_available[0] != '\0' &&
-                ++g_apply_progress_s >= g_progress_secs) {
-                g_apply_progress_s = 0;
-                broadcast_event("EVENT APPLY PROGRESS %s\n",
-                                g_available);
+            /* Background manifest check (boot + 6 h): never while
+             * applying or restart-pending, never overlapping. */
+            if (g_check_interval_s > 0 && g_next_check_at > 0 &&
+                now_epoch() >= g_next_check_at && !g_applying &&
+                !g_restart_pending && g_check_pid < 0 &&
+                data_disk_present())
+                start_periodic_check();
+            /* Republish statusd keys ~1x/min: statusd may have
+             * started after us (or restarted and lost the keys). */
+            static int republish_tick = 0;
+            if (++republish_tick >= 60) {
+                republish_tick = 0;
+                publish_update_keys();
             }
+            /* Apply heartbeat: moving bytes already broadcast ~1x/s
+             * from the progress pipe; this caps the quiet gap at
+             * g_progress_secs when nothing moves (a stalled
+             * download still reports, with its last_movement stamp,
+             * so the UI can say "stalled" out loud). */
+            if (g_applying && g_available[0] != '\0' &&
+                ++g_apply_progress_s >= g_progress_secs)
+                broadcast_progress();
         }
     }
 
