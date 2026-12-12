@@ -1430,6 +1430,9 @@ cp "$COMMS_DIR/commsd.mjs" "$COMMS_DIR/bridge.mjs" "$COMMS_DIR/bridge.html" \
    "$COMMS_DIR/native-media.mjs" \
    "$COMMS_DIR/livekit-client.umd.js" "$COMMS_DIR/rcs.mjs" "$BUILD_TMP/comms/"
 cp -r "$COMMS_DIR/node_modules" "$BUILD_TMP/comms/node_modules"
+# Source maps are devtools-only (627 files, ~1.24 MB gz in
+# initramfs); commsd never reads them. WPE budget trim.
+find "$BUILD_TMP/comms" -name '*.map' -type f -delete
 cp "$COMMS_DIR/harness/mock-matrix.js" "$COMMS_DIR/harness/mock-acs.js" \
    "$BUILD_TMP/comms-mock/"
 COMMS_NODE_SRC=""
@@ -1605,6 +1608,11 @@ cp -a "$CODE_SERVER_DIR/." "$STAGE/usr/share/sevyn/code-server/"
 MAP_COUNT=$(find "$STAGE/usr/share/sevyn/code-server" -name '*.map' -type f | wc -l)
 find "$STAGE/usr/share/sevyn/code-server" -name '*.map' -type f -delete
 find "$STAGE/usr/share/sevyn/code-server" -name '*.md' -type f -delete
+# Chat/debug built-in extensions (~2.41 MB gz): Sevyn Code has its
+# own AI panel; JS debug/profile/mermaid-chat are not the editor.
+rm -rf "$STAGE/usr/share/sevyn/code-server/lib/vscode/extensions/mermaid-chat-features" \
+  "$STAGE/usr/share/sevyn/code-server/lib/vscode/extensions/ms-vscode.js-debug" \
+  "$STAGE/usr/share/sevyn/code-server/lib/vscode/extensions/ms-vscode.vscode-js-profile-table"
 echo "code-server: dropped $MAP_COUNT *.map files (devtools-only) + *.md"
 cat >"$STAGE/root/.local/share/code-server/User/settings.json" <<'EOF'
 {
