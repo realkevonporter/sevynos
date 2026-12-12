@@ -128,6 +128,11 @@ const ACCENTS = [
   { name: "Sky", value: "sky", fill: "#0284C7" },
 ] as const;
 
+function readSessionRestore(): boolean {
+  const { out } = runCli("sevyn settings get sessionRestore");
+  return parseField(out, "sessionRestore") !== "0";
+}
+
 function readAccent(): string {
   const { out } = runCli("sevyn settings get accent");
   return parseField(out, "accent") ?? "violet";
@@ -1101,6 +1106,9 @@ export function Settings(): React.ReactElement {
   // (it comes first, and the mockup shows it selected). About is
   // read lazily on first pick (see selectPane), never on mount.
   const [pane, setPane] = React.useState<PaneId>("wifi");
+  const [sessionRestore, setSessionRestore] = React.useState<boolean>(() =>
+    readSessionRestore(),
+  );
   // Narrow windows (mockup <=640px): the sidebar becomes an
   // overlay opened from the content bar's back button.
   const [navOpen, setNavOpen] = React.useState<boolean>(false);
@@ -3425,6 +3433,33 @@ export function Settings(): React.ReactElement {
             {aboutRow("Startup disk", about?.startupDisk ?? ABOUT_UNKNOWN, false)}
             {aboutRow("Serial", about?.serial ?? ABOUT_UNKNOWN, false)}
           </>,
+        )}
+        {cardFlush(
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              paddingHorizontal: 16,
+              paddingVertical: 13,
+            }}
+          >
+            <View style={{ flexShrink: 1, paddingRight: 12 }}>
+              <Text style={{ fontSize: 14, lineHeight: 19, color: palette.text }}>
+                Reopen apps on startup
+              </Text>
+              <Text style={{ fontSize: 12.5, lineHeight: 17, color: palette.text2 }}>
+                Apps that were open when you shut down reopen after login.
+              </Text>
+            </View>
+            {toggleSwitch(sessionRestore, () => {
+              const next = !sessionRestore;
+              const { code } = runCli(
+                "sevyn settings set sessionRestore " + (next ? "1" : "0"),
+              );
+              if (code === 0) setSessionRestore(next);
+            })}
+          </View>,
         )}
         <Text
           style={{

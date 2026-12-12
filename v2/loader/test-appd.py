@@ -284,6 +284,8 @@ def main():
         # here (not just as the script default) so an ambient
         # FAKE_HOST_SLEEP cannot shrink it.
         "FAKE_HOST_SLEEP": "300",
+        "SEVYN_SESSION_PATH": str(tmp / "session.json"),
+        "SEVYN_SETTINGS_PATH": str(tmp / "settings.json"),
     }
     appd_log = open(tmp / "appd.log", "w")
     appd = subprocess.Popen([str(appd_bin)], env=env, stdout=appd_log,
@@ -657,6 +659,27 @@ def main():
         _stopped, _seen = wait_stopped(sub, "files", 0)
         check("files stopped after close (default window)",
               _stopped != "", f"saw {_seen}")
+        # 13. Session restore (gap unit 35): open apps persist to
+        # the session file; closing one drops it.
+        c.send("LAUNCH files")
+        check("LAUNCH files ok (session)",
+              c.readline() == "OK launched files")
+        c.send("LAUNCH notes")
+        check("LAUNCH notes ok (session)",
+              c.readline() == "OK launched notes")
+        sess = json.loads((tmp / "session.json").read_text())
+        check("session file lists open apps with window size",
+              {a["id"] for a in sess["apps"]} == {"files", "notes"} and
+              all(a["width"] == 800 and a["height"] == 500
+                  for a in sess["apps"]), str(sess))
+        c.send("CLOSE files")
+        check("CLOSE files ok (session)",
+              c.readline() == "OK closed files")
+        _stopped, _seen = wait_stopped(sub, "files", 0)
+        check("files stopped (session)", _stopped != "", f"saw {_seen}")
+        sess = json.loads((tmp / "session.json").read_text())
+        check("closed app dropped from session file",
+              [a["id"] for a in sess["apps"]] == ["notes"], str(sess))
         c.close()
         sub.close()
     finally:
@@ -671,6 +694,72 @@ def main():
     check("appd exits 0 on SIGTERM", appd.returncode == 0,
           f"rc={appd.returncode}")
     check("socket file removed on exit", not sock_path.exists())
+
+    # 14. Restore on next boot: session file with files+notes+an
+    # unknown id; subscribing (shell login) relaunches the known
+    # apps and skips the unknown one.
+    (tmp / "session.json").write_text(json.dumps(
+        {"version": 1, "apps": [
+            {"id": "files", "width": 800, "height": 500},
+            {"id": "nope", "width": 800, "height": 500},
+            {"id": "notes", "width": 800, "height": 500}]}))
+    for label, settings, want in (
+            ("restore", None, True),
+            ("opt-out", {"sessionRestore": "0"}, False)):
+        if settings is None:
+            (tmp / "settings.json").unlink(missing_ok=True)
+        else:
+            (tmp / "settings.json").write_text(json.dumps(settings))
+            (tmp / "session.json").write_text(json.dumps(
+                {"version": 1, "apps": [
+                    {"id": "files", "width": 800, "height": 500}]}))
+        for stale in run.glob("*.pid"):
+            stale.unlink()
+        log2 = open(tmp / f"appd-{label}.log", "w")
+        appd2 = subprocess.Popen([str(appd_bin)], env=env,
+                                 stdout=log2, stderr=subprocess.STDOUT)
+        try:
+            def log2_text():
+                log2.flush()
+                return (tmp / f"appd-{label}.log").read_text(
+                    errors="replace")
+            check(f"appd ({label}) starts", wait_for(
+                f"APPD ready ({label})",
+                lambda: "APPD ready" in log2_text()))
+            sub2 = SockClient(str(sock_path))
+            sub2.send("SUBSCRIBE")
+            check(f"SUBSCRIBE ok ({label})",
+                  sub2.readline() == "OK subscribed")
+            if want:
+                check("session restored files+notes, unknown skipped",
+                      wait_for("restore log", lambda:
+                               "APPD restoring session (3 apps)"
+                               in log2_text() and
+                               "session restore skipped nope"
+                               in log2_text() and
+                               (run / "files.pid").exists() and
+                               (run / "notes.pid").exists()))
+                sess = json.loads((tmp / "session.json").read_text())
+                check("restored apps re-persisted (consumed list)",
+                      {a["id"] for a in sess["apps"]} ==
+                      {"files", "notes"}, str(sess))
+            else:
+                check("sessionRestore=0 disables reopen",
+                      wait_for("opt-out log", lambda:
+                               "session restore disabled"
+                               in log2_text()))
+                time.sleep(0.5)
+                check("no app relaunched when opted out",
+                      not (run / "files.pid").exists())
+            sub2.close()
+        finally:
+            appd2.send_signal(signal.SIGTERM)
+            try:
+                appd2.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                appd2.kill()
+                appd2.wait()
+            log2.close()
 
     print()
     if FAILURES:
