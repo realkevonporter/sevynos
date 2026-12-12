@@ -9,7 +9,12 @@ permissions:
 
 concurrency:
   group: public-build
-  cancel-in-progress: true
+  # Never cancel an in-progress nightly: under a merge burst every
+  # merge cancelled the previous build before it could publish
+  # (2026-12-12: 20+ cancelled runs, nightly stuck for hours).
+  # With cancel-in-progress off, the running build finishes and
+  # publishes, and only the latest queued run follows it.
+  cancel-in-progress: false
 
 jobs:
   build-and-publish:
