@@ -66,6 +66,7 @@ import {
 } from "./OnboardingAccessibility";
 import { WifiStep } from "./OnboardingWifiStep";
 import { TermsStep } from "./TermsStep";
+import { SevynIdStep } from "./SevynIdStep";
 
 // The LOCKED 11-step order (SPEC.md). STEPS below is the
 // implemented prefix at this head; each step PR appends its entry
@@ -95,6 +96,7 @@ export type StepId =
   | "accessibility"
   | "wifi"
   | "terms"
+  | "sevynid"
   | "passcode"
   | "ready";
 
@@ -105,6 +107,7 @@ export const STEP_IDS: readonly StepId[] = [
   "accessibility",
   "wifi",
   "terms",
+  "sevynid",
   "passcode",
   "ready",
 ];
@@ -811,6 +814,19 @@ function ReadyStep(props: StepProps): React.ReactElement {
   );
 }
 
+function SevynIdOnboardingStep(props: StepProps): React.ReactElement {
+  return (
+    <SevynIdStep
+      onAdvance={() => {
+        const handle = readSetting("sevynIdHandle");
+        if (handle) props.setState({ sevynId: "signedin:" + handle });
+        props.next();
+      }}
+      onBackToHello={props.back}
+    />
+  );
+}
+
 const STEPS: readonly StepDef[] = [
   {
     id: "hello",
@@ -849,6 +865,12 @@ const STEPS: readonly StepDef[] = [
     hasContinue: true,
     continueLabel: STRINGS.continue,
     canContinue: (s) => s.termsAccepted,
+  },
+  {
+    id: "sevynid",
+    component: SevynIdOnboardingStep,
+    hasContinue: false,
+    continueLabel: STRINGS.continue,
   },
   {
     id: "passcode",

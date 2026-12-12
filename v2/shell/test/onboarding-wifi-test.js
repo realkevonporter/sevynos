@@ -284,7 +284,7 @@ async function main() {
   {
     const c = makeCtx({});
     await c.goToWifi();
-    check("wifi: title, sub, real scan rows, skip pill, 8 dots", () => {
+    check("wifi: title, sub, real scan rows, skip pill, 9 dots", () => {
       assert.ok(c.texts().includes("Wi-Fi"), "wifi title");
       assert.ok(
         c
@@ -299,7 +299,7 @@ async function main() {
         assert.ok(c.texts().includes(ssid), "scan row " + ssid);
       }
       assert.ok(c.texts().includes("Continue without Wi-Fi"), "skip pill");
-      assert.equal(c.dots().length, 8, "8 dots with the wifi step");
+      assert.equal(c.dots().length, 9, "9 dots with the wifi step");
     });
     check("wifi: footer Continue does nothing until a network connects", () => {
       c.tapText("Continue");
@@ -321,6 +321,7 @@ async function main() {
     c.tapText("Continue");
     c.tapSwitch();
     c.tapText("Continue");
+    c.tapText("Set up later");
     check("wifi: Continue advances to passcode once connected", () => {
       assert.ok(
         c.settingsWrites.includes("sevyn settings set onboardingStep passcode"),
@@ -406,6 +407,7 @@ async function main() {
     c.tapText("Continue without Wi-Fi");
   c.tapSwitch();
   c.tapText("Continue");
+    c.tapText("Set up later");
     check("wifi: skip advances to passcode without a connect call", () => {
       assert.equal(c.connectCalls.length, 0, "no connect on skip");
       assert.ok(
@@ -454,6 +456,7 @@ async function main() {
     c.tapText("Continue without Wi-Fi");
   c.tapSwitch();
   c.tapText("Continue");
+    c.tapText("Set up later");
     check("wifi: skip advances from Unavailable", () => {
       assert.ok(c.texts().includes("Create a passcode"), "passcode step");
     });
@@ -470,6 +473,7 @@ async function main() {
     c.tapText("Continue");
     c.tapSwitch();
     c.tapText("Continue");
+    c.tapText("Set up later");
     check("wifi: Continue is enabled when already connected", () => {
       assert.ok(
         c.settingsWrites.includes("sevyn settings set onboardingStep passcode"),
@@ -513,6 +517,7 @@ async function main() {
     c.tapText("Continue without Wi-Fi");
   c.tapSwitch();
   c.tapText("Continue");
+    c.tapText("Set up later");
     check("wifi: skip while connected advances without a connect call", () => {
       assert.equal(c.connectCalls.length, 0, "no connect on skip");
       assert.ok(

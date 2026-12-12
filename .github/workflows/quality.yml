@@ -735,3 +735,14 @@ jobs:
         run: cd v2/shell && npm ci --no-audit --no-fund
       - name: Run the Sevyn ID flow tests (mock IdP)
         run: node v2/shell/test/sevyn-id-flow-test.mjs
+      # Onboarding Sevyn ID step (PR 3): the step screen around the
+      # driver — intro paths, WebView states, offline, embed
+      # failure, already-signed-in, Back, resume — driven against
+      # the mock host + fake exec. Needs the built shell bundle
+      # (dist/shell.js), so the renderer deps + build run first.
+      - name: Install the renderer dependencies (shell bundle)
+        run: cd v2/rn/renderer && npm ci --no-audit --no-fund
+      - name: Build the shell bundle (no hermesc here — the .hbc step is the image build's)
+        run: node v2/shell/build-shell.mjs
+      - name: Run the onboarding Sevyn ID step test (mock host)
+        run: node v2/shell/test/onboarding-sevyn-id-test.js

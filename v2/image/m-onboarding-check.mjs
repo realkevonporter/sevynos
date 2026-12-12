@@ -892,6 +892,9 @@ function titlePixels(img, box) {
   }
   return n;
 }
+function idSkipPoint(box) {
+  return { x: 960, y: box.y + 44 + 12 + 44 + 12 + 44 + 16 + 22 };
+}
 // Wait for a serial-log line matching pattern after sinceLines
 // (the guest's EXEC log proves a settings write landed).
 async function waitForExec(b, pattern, timeoutMs, sinceLines = 0) {
@@ -1311,14 +1314,14 @@ async function main() {
       );
       const padWrite = await waitForExec(
         b,
-        /EXEC sevyn settings set onboardingStep passcode/,
+        /EXEC sevyn settings set onboardingStep sevynid/,
         60000,
         beforeContinue,
       );
-      check("boot2 terms: Continue wrote onboardingStep passcode", !!padWrite);
+      check("boot2 terms: Continue wrote onboardingStep sevynid", !!padWrite);
     } else {
       check(
-        "boot2 terms: Continue wrote onboardingStep passcode",
+        "boot2 terms: Continue wrote onboardingStep sevynid",
         false,
         "no button to click",
       );
@@ -1330,9 +1333,25 @@ async function main() {
       false,
       "no terms box",
     );
-    check("boot2 terms: Continue wrote onboardingStep passcode", false, "no terms box");
+    check("boot2 terms: Continue wrote onboardingStep sevynid", false, "no terms box");
   }
-  // --- P6: the passcode step sits between Terms and Ready. ---
+  // --- OB-7: Sevyn ID intro; skip to passcode.
+  const idShot = await waitForViolet(b);
+  check(
+    "boot2 id: Sevyn ID intro paints its violet Create button (44px high)",
+    !!idShot?.box && idShot.box.h >= 40 && idShot.box.h <= 48 && idShot.box.w >= 300,
+    idShot?.box ? `${idShot.box.w}x${idShot.box.h}` : "no violet box",
+  );
+  if (idShot?.box) {
+    const skip = idSkipPoint(idShot.box);
+    const beforeId = logLines(b.logPath).length;
+    await pointerClick(b.qmp, 1920, 1080, skip.x, skip.y, b.logPath);
+    const padWrite = await waitForExec(b, /EXEC sevyn settings set onboardingStep passcode/, 60000, beforeId);
+    check("boot2 id: Set up later wrote onboardingStep passcode", !!padWrite);
+  } else {
+    check("boot2 id: Set up later wrote onboardingStep passcode", false, "no Create button");
+  }
+  // --- P6: the passcode step sits between Sevyn ID and Ready. ---
   // Get Started shows the pad (no violet button on this screen — the
   // pad auto-submits at six confirm digits, the lock screen's
   // auto-verify shape). Drive 123456 twice (entry + confirm) and

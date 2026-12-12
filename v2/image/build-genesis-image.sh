@@ -2485,6 +2485,21 @@ fi
 case " $(cat /proc/cmdline 2>/dev/null) " in
   *" sevyn.genesis=0 "*) export SEVYN_GENESIS=0 ;;
 esac
+# Sevyn ID mock (m-onboarding ID walk, check-only): sevyn.idissuer=
+# <url> on the kernel cmdline points the `sevyn id` verbs at a mock
+# IdP instead of https://auth.sevynid.com (the SEVYN_ID_ISSUER env
+# override, the SEVYN_SETTINGS_PATH pattern). The value is taken
+# verbatim; an empty value exports nothing. The check passes it only
+# on the ID-walk boots — a production boot never carries it, so a
+# user device can never accidentally hit the mock. The shell host
+# and the `sevyn` CLI inherit this export.
+for a in $(cat /proc/cmdline 2>/dev/null); do
+  case "$a" in
+    sevyn.idissuer=*)
+      if [ -n "${a#sevyn.idissuer=}" ]; then export SEVYN_ID_ISSUER="${a#sevyn.idissuer=}"; fi
+      ;;
+  esac
+done
 # The shell host: Hermes + Yoga + Wayland + Genesis GPU present path
 # (CPU raster fallback). Its logLine
 # writes to /dev/console (the serial the harness reads) AND stderr, so
