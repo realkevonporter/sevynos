@@ -22,6 +22,7 @@
 // host's two-level image cache has no app-visible clear verb yet).
 const React = require("react");
 const { Image } = require("react-native");
+const { candidatesFor, normalizeSource } = require("./image-source");
 
 const CONTENT_FIT_TO_RESIZE_MODE = {
   cover: "cover",
@@ -33,15 +34,37 @@ const CONTENT_FIT_TO_RESIZE_MODE = {
 
 function ExpoImage(props) {
   const { contentFit, contentPosition, ...rest } = props || {};
+  // Bare-string sources and AVIF originals (host has no AVIF
+  // decoder) normalize to a renderable RN source; on error, walk
+  // the candidate list (WebP thumbnail -> variant -> original)
+  // before surfacing the failure to the caller.
+  const candidates = candidatesFor(rest.source);
+  const sourceKey = candidates.join("|");
+  const [attempt, setAttempt] = React.useState(0);
+  const [seenKey, setSeenKey] = React.useState(sourceKey);
+  if (seenKey !== sourceKey) {
+    setSeenKey(sourceKey);
+    setAttempt(0);
+  }
   const resizeMode =
     (contentFit && CONTENT_FIT_TO_RESIZE_MODE[contentFit]) || rest.resizeMode;
-  const imageProps = { ...rest };
+  const imageProps = { ...rest, source: normalizeSource(rest.source, attempt) };
   if (resizeMode !== undefined) imageProps.resizeMode = resizeMode;
+  const callerOnError = rest.onError;
+  imageProps.onError = (event) => {
+    if (attempt + 1 < candidates.length) {
+      setAttempt(attempt + 1);
+    } else if (typeof callerOnError === "function") {
+      callerOnError(event);
+    }
+  };
   return React.createElement(Image, imageProps);
 }
 
 ExpoImage.prefetch = (source) =>
-  typeof Image.prefetch === "function" ? Image.prefetch(source) : Promise.resolve(true);
+  typeof Image.prefetch === "function"
+    ? Image.prefetch(normalizeSource(source, 0))
+    : Promise.resolve(true);
 ExpoImage.clearMemoryCache = () => Promise.resolve(true);
 ExpoImage.clearDiskCache = () => Promise.resolve(true);
 ExpoImage.loadAsync = () => Promise.resolve();

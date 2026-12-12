@@ -13,12 +13,13 @@ const React = require("react");
 // Bare "react-native" resolves per-mode (vendored 0.88.1 in Fabric,
 // the shim in reconciler mode), so this stays correct in both.
 const { Image, View } = require("react-native");
+const { normalizeSource } = require("./image-source");
 
 function ExpoImage(props) {
-  const source = props && props.source;
+  const source = normalizeSource(props && props.source, 0);
   const uri = source && typeof source === "object" ? source.uri : null;
   if (typeof source === "number" || (uri && uri.startsWith("asset:"))) {
-    return React.createElement(Image, props);
+    return React.createElement(Image, { ...props, source });
   }
   return React.createElement(View, {
     style: [{ backgroundColor: "#e5e7eb" }, props && props.style],

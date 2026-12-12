@@ -49,6 +49,19 @@ const ReactStub = {
   useEffect() {
     currentInstance.index++;
   },
+  useMemo(fn) {
+    currentInstance.index++;
+    return fn();
+  },
+  Children: {
+    forEach(children, fn) {
+      const walk = (child) => {
+        if (Array.isArray(child)) child.forEach(walk);
+        else if (child != null && child !== false) fn(child);
+      };
+      walk(children);
+    },
+  },
 };
 function makeInstance() {
   return { slots: [], index: 0 };
@@ -65,6 +78,7 @@ const RNStub = {
   View: function View() {},
   Text: function Text() {},
   Image: function Image() {},
+  Pressable: function Pressable() {},
   ScrollView: function ScrollView() {},
   FlatList: function FlatList() {},
 };
@@ -78,6 +92,10 @@ const Reanimated = require("./stub-reanimated");
 const Location = require("./stub-expo-location");
 const MediaLibrary = require("./stub-expo-media-library");
 const { Swiper } = require("./stub-swiper-list");
+const { GestureHandlerRootView } = require("./stub-gesture-handler");
+const imageSource = require("./image-source");
+const ExpoImageFabric = require("./stub-expo-image-fabric").Image;
+const MapLibre = require("./stub-maplibre");
 Module._load = originalLoad;
 
 let passed = 0;
@@ -192,6 +210,235 @@ for (const [name, mod] of [
   check(
     "deck exhausted renders empty + onSwipedAll",
     topCardId(tree) === undefined && events.some(([name]) => name === "all"),
+  );
+
+  // -- Swiper layout/flip/index/disable (Discover offset card).
+  const deckEvents = [];
+  const deckRef = { current: null };
+  const deckInst = makeInstance();
+  const renderDeck2 = () =>
+    render(deckInst, () =>
+      Swiper({
+        ref: deckRef,
+        data,
+        disableTopSwipe: true,
+        renderCard: (item) => ReactStub.createElement("Card", { itemId: item.id }),
+        FlippedContent: (item) => ReactStub.createElement("Flipped", { itemId: item.id }),
+        onIndexChange: (index) => deckEvents.push(index),
+      }),
+    );
+  let deckTree = renderDeck2();
+  check(
+    "swiper wrapper fills parent",
+    deckTree.props.style[0].width === "100%" &&
+      deckTree.props.style[0].height === "100%" &&
+      deckTree.props.style[0].alignSelf === "stretch",
+  );
+  check(
+    "swiper ref flipCard",
+    deckRef.current && typeof deckRef.current.flipCard === "function",
+  );
+  deckRef.current.flipCard();
+  deckTree = renderDeck2();
+  let deckCards = deckTree.children.filter(Boolean);
+  check(
+    "flipCard shows FlippedContent",
+    deckCards[deckCards.length - 1].children[0].type === "Flipped",
+  );
+  deckRef.current.swipeTop();
+  deckTree = renderDeck2();
+  deckCards = deckTree.children.filter(Boolean);
+  check(
+    "disableTopSwipe blocks swipeTop",
+    deckCards[deckCards.length - 1].children[0].props.itemId === "a",
+  );
+  deckRef.current.swipeRight();
+  deckTree = renderDeck2();
+  deckCards = deckTree.children.filter(Boolean);
+  check(
+    "swipe fires onIndexChange + unflips",
+    deckEvents.join() === "1" &&
+      deckCards[deckCards.length - 1].children[0].type === "Card",
+  );
+
+  // -- GestureHandlerRootView forwards onLayout (deck viewport).
+  const onLayout = () => {};
+  const rootTree = GestureHandlerRootView({ onLayout, style: { flex: 1 } });
+  check("GestureHandlerRootView forwards onLayout", rootTree.props.onLayout === onLayout);
+
+  // -- Image source normalization (bare strings + AVIF originals).
+  check(
+    "bare string source normalized",
+    imageSource.normalizeSource("https://cdn.example.com/x.jpg", 0).uri ===
+      "https://cdn.example.com/x.jpg",
+  );
+  const avif = "https://media.tokrah.com/users/u1/post/2026/12/abc-123.avif";
+  check(
+    "AVIF original rewrites to WebP thumbnail",
+    imageSource.normalizeSource({ uri: avif }, 0).uri ===
+      "https://media.tokrah.com/users/u1/post/2026/12/thumbnails/abc-123.webp",
+  );
+  const profileAvif = "https://media.tokrah.com/users/u1/profile_photo/2026/12/p1.avif";
+  check(
+    "profile AVIF rewrites to 512 variant",
+    imageSource.normalizeSource(profileAvif, 0).uri ===
+      "https://media.tokrah.com/users/u1/profile_photo/2026/12/variants/p1-512.webp",
+  );
+  check(
+    "non-Tokrah AVIF untouched",
+    imageSource.normalizeSource("https://elsewhere.example.com/x.avif", 0).uri ===
+      "https://elsewhere.example.com/x.avif",
+  );
+  // ExpoImage walks candidates on error before caller onError.
+  const imgInst = makeInstance();
+  const renderImage = () =>
+    render(imgInst, () =>
+      ExpoImageFabric({ source: avif, contentFit: "cover", style: {} }),
+    );
+  let imgTree = renderImage();
+  check(
+    "ExpoImage renders thumbnail candidate",
+    imgTree.type === RNStub.Image &&
+      imgTree.props.source.uri.endsWith("/thumbnails/abc-123.webp") &&
+      imgTree.props.resizeMode === "cover",
+  );
+  imgTree.props.onError({});
+  imgTree = renderImage();
+  check(
+    "ExpoImage error advances candidate",
+    imgTree.props.source.uri.endsWith("/variants/abc-123-512.webp"),
+  );
+
+  // -- MapLibre raster stub: tiles, markers, circles, refs, press.
+  const { lngLatToWorld, worldToLngLat, tileUrl } = MapLibre.__test;
+  const roundTrip = worldToLngLat(
+    ...Object.values(lngLatToWorld(-74.006, 40.7128, 10.5)),
+    10.5,
+  );
+  check(
+    "mercator round-trip",
+    Math.abs(roundTrip[0] + 74.006) < 1e-9 && Math.abs(roundTrip[1] - 40.7128) < 1e-9,
+  );
+  check(
+    "dark style uses dark tiles",
+    tileUrl(
+      "https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json",
+      11,
+      1,
+      2,
+    ) === "https://basemaps.cartocdn.com/dark_all/11/1/2.png",
+  );
+  const mapRef = { current: null };
+  const cameraRef = { current: null };
+  const regionEvents = [];
+  const pressEvents = [];
+  let markerPresses = 0;
+  const mapInst = makeInstance();
+  const renderMap = () =>
+    render(mapInst, () =>
+      MapLibre.Map({
+        ref: mapRef,
+        mapStyle: "https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json",
+        style: { position: "absolute", left: 0, top: 0, right: 0, bottom: 0 },
+        onRegionDidChange: (event) =>
+          regionEvents.push(event.nativeEvent.userInteraction),
+        onPress: (event) => pressEvents.push(event.nativeEvent.lngLat),
+        children: [
+          ReactStub.createElement(MapLibre.Camera, {
+            ref: cameraRef,
+            initialViewState: { center: [-74.006, 40.7128], zoom: 10.5 },
+          }),
+          ReactStub.createElement(
+            MapLibre.GeoJSONSource,
+            {
+              id: "search",
+              data: {
+                type: "Feature",
+                geometry: { type: "Point", coordinates: [-74.006, 40.7128] },
+                properties: {},
+              },
+            },
+            ReactStub.createElement(MapLibre.Layer, {
+              id: "halo",
+              type: "circle",
+              paint: { "circle-color": "rgba(59,130,246,.16)", "circle-radius": 18 },
+            }),
+          ),
+          ReactStub.createElement(
+            MapLibre.Marker,
+            {
+              id: "event-1",
+              lngLat: [-74.006, 40.7128],
+              anchor: "bottom",
+              onPress: () => markerPresses++,
+            },
+            ReactStub.createElement(RNStub.View, { style: { width: 40, height: 40 } }),
+          ),
+        ],
+      }),
+    );
+  let mapTree = renderMap();
+  const flat = [];
+  const collect = (node) => {
+    if (Array.isArray(node)) return node.forEach(collect);
+    if (node && typeof node === "object") {
+      flat.push(node);
+      (node.children || []).forEach(collect);
+    }
+  };
+  collect(mapTree);
+  const tileImages = flat.filter(
+    (node) =>
+      node.type === RNStub.Image &&
+      node.props.source &&
+      /dark_all\/12\//.test(node.props.source.uri),
+  );
+  check("map renders dark raster tiles at zoom+1", tileImages.length >= 4);
+  const markerNode = flat.find(
+    (node) =>
+      node.type === RNStub.Pressable && node.props.style && node.props.style.width === 0,
+  );
+  check(
+    "marker projected to viewport center",
+    markerNode &&
+      markerNode.props.style.left === 240 &&
+      markerNode.props.style.top === 250,
+  );
+  markerNode.props.onPress();
+  check("marker press fires", markerPresses === 1);
+  const circleNode = flat.find(
+    (node) =>
+      node.props.style &&
+      node.props.style.width === 36 &&
+      node.props.style.borderRadius === 18,
+  );
+  check("geojson circle layer paints", !!circleNode);
+  const bounds = await mapRef.current.getBounds();
+  check(
+    "getBounds brackets center",
+    bounds[0] < -74.006 &&
+      bounds[2] > -74.006 &&
+      bounds[1] < 40.7128 &&
+      bounds[3] > 40.7128,
+  );
+  const mapCenter = await mapRef.current.getCenter();
+  check("getCenter", mapCenter[0] === -74.006 && mapCenter[1] === 40.7128);
+  cameraRef.current.easeTo({ center: [-73.99, 40.73], zoom: 13.25, duration: 500 });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  mapTree = renderMap();
+  const easedCenter = await mapRef.current.getCenter();
+  check(
+    "camera easeTo moves center + region event not user",
+    easedCenter[0] === -73.99 && regionEvents.includes(false),
+  );
+  // Tap press reports lngLat at viewport center ~= map center.
+  // (Wait out the marker-press suppression window first.)
+  await new Promise((resolve) => setTimeout(resolve, 360));
+  mapTree.props.onTouchStart({ nativeEvent: { pageX: 240, pageY: 250 } });
+  mapTree.props.onTouchEnd({ nativeEvent: { locationX: 240, locationY: 250 } });
+  check(
+    "map tap reports lngLat",
+    pressEvents.length === 1 && Math.abs(pressEvents[0][0] + 73.99) < 0.01,
   );
 
   console.log("SHIM CRASH-FIX TEST PASSED (" + passed + " checks)");
