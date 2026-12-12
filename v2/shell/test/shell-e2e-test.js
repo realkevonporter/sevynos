@@ -1009,6 +1009,15 @@ check("shell mounts and presents the full frame", () => {
     texts.some((t) => t.includes("87%")),
     "battery in tray",
   );
+  // Gap unit 31: the tray clock carries the date (macOS shape).
+  assert.ok(
+    texts.some((t) =>
+      /^(Sun|Mon|Tue|Wed|Thu|Fri|Sat) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{1,2} \d{1,2}:\d{2} (AM|PM)$/.test(
+        t,
+      ),
+    ),
+    "tray clock shows date + time, texts=" + JSON.stringify(texts),
+  );
   assert.ok(
     texts.some((t) => t.includes("Wi-Fi")),
     "wifi in tray",
