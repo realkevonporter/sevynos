@@ -2181,7 +2181,8 @@ static int cmd_files(int argc, char **argv)
  * accessibilitySlowKeys / accessibilityBounceKeys (the six OB-4
  * onboarding toggles, "0" | "1", default "0" — persisted
  * preferences only: no SevynOS-side path to the Genesis C14
- * backend exists yet, so nothing enforces them), filesView
+ * backend exists yet, so nothing enforces them), sessionRestore ("0" | "1", default "1" —
+ * reopen open apps on boot, gap unit 35; appd reads it), filesView
  * ("list" | "grid", the Files listing, picked in the Files
  * toolbar). Every value validates to a
  * charset with no '"' or '\\', so the writer interpolates plain
@@ -2212,6 +2213,7 @@ static int cmd_files(int argc, char **argv)
 #define DEFAULT_PRIVACY_LOCATION_SERVICES "0"
 #define DEFAULT_PRIVACY_PERSONALIZED_SUGGESTIONS "0"
 #define DEFAULT_VOLUME_MUTED_FROM "0"
+#define DEFAULT_SESSION_RESTORE "1"
 
 static const char *settings_path(void)
 {
@@ -2486,6 +2488,7 @@ static const settings_key_def SETTINGS_KEYS[] = {
      DEFAULT_PRIVACY_PERSONALIZED_SUGGESTIONS, valid_privacy_toggle},
     {"volumeMutedFrom", DEFAULT_VOLUME_MUTED_FROM,
      valid_volume_muted_from},
+    {"sessionRestore", DEFAULT_SESSION_RESTORE, valid_privacy_toggle},
 };
 #define SETTINGS_NKEYS (sizeof(SETTINGS_KEYS) / sizeof(SETTINGS_KEYS[0]))
 

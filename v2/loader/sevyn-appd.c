@@ -86,7 +86,18 @@
  *   SEVYN_LOADER (default /usr/local/bin/sevyn-loader),
  *   SEVYN_HOST (default /usr/local/bin/sevyn-rn-host),
  *   SEVYN_APPS_SOCK (default /run/sevyn-apps.sock),
- *   SEVYN_APP_CTL (default /dev/ttyS2).
+ *   SEVYN_APP_CTL (default /dev/ttyS2),
+ *   SEVYN_SESSION_PATH (default /data/session.json),
+ *   SEVYN_SETTINGS_PATH (default /data/settings.json).
+ *
+ * Session restore (gap unit 35): the open-app list (id + launch
+ * window size, one entry per instance) is persisted atomically to
+ * /data/session.json on every launch and reap. On startup, unless
+ * settings sessionRestore is "0" (default ON, macOS-style reopen),
+ * the saved apps are relaunched. The saved list is consumed before
+ * relaunching (rewritten from the live list as each app starts), so
+ * a crash during restore cannot loop. No lock/auth state is stored
+ * or restored — only app ids and window sizes.
  *
  * Build: gcc, libc only. Unzip/signature work lives in the loader.
  */
@@ -119,6 +130,8 @@
 #define DEFAULT_HOST "/usr/local/bin/sevyn-rn-host"
 #define DEFAULT_SOCK "/run/sevyn-apps.sock"
 #define DEFAULT_CTL "/dev/ttyS2"
+#define DEFAULT_SESSION "/data/session.json"
+#define DEFAULT_SETTINGS "/data/settings.json"
 #define MAX_APPS 32
 #define MAX_CLIENTS 16
 #define LINE_CAP 2048
@@ -262,6 +275,7 @@ struct app_proc {
      * <id>-<pid>.pid for later instances of a multi-instance app.
      * Reap unlinks exactly this path. */
     char pidfile[PATH_MAX];
+    int winw, winh; /* launch window size (session restore) */
 };
 
 static struct app_proc g_apps[MAX_APPS];
@@ -309,6 +323,102 @@ static void remove_app(struct app_proc *a)
     memmove(&g_apps[idx], &g_apps[idx + 1],
             (g_napps - idx - 1) * sizeof(*a));
     g_napps--;
+}
+
+
+/* --- session restore (gap unit 35) --- */
+
+static void session_restore(void);
+
+static const char *session_path(void)
+{
+    const char *p = getenv("SEVYN_SESSION_PATH");
+    return (p && *p) ? p : DEFAULT_SESSION;
+}
+
+static const char *settings_path(void)
+{
+    const char *p = getenv("SEVYN_SETTINGS_PATH");
+    return (p && *p) ? p : DEFAULT_SETTINGS;
+}
+
+/* Persist the open-app list atomically: write a temp file in the
+ * same directory, fsync, rename over the target, fsync the dir.
+ * A crash mid-write leaves either the old or the new list, never a
+ * torn one. Best-effort: failure is logged, never fatal. */
+static void session_persist(void)
+{
+    const char *path = session_path();
+    char tmp[PATH_MAX];
+    if (snprintf(tmp, sizeof(tmp), "%s.tmp%ld", path, (long)getpid()) >=
+        (int)sizeof(tmp))
+        return;
+    /* Ensure the parent directory exists (fresh /data in tests). */
+    char dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s", path);
+    char *slash = strrchr(dir, '/');
+    if (slash && slash != dir) {
+        *slash = '\0';
+        mkdir_p(dir);
+    }
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        log_line("APPD session persist failed: %s", strerror(errno));
+        return;
+    }
+    FILE *f = fdopen(fd, "w");
+    if (!f) {
+        close(fd);
+        unlink(tmp);
+        return;
+    }
+    fprintf(f, "{\"version\":1,\"apps\":[");
+    for (size_t i = 0; i < g_napps; i++) {
+        char *esc = json_escape(g_apps[i].id);
+        fprintf(f, "%s{\"id\":\"%s\",\"width\":%d,\"height\":%d}",
+                i ? "," : "", esc ? esc : g_apps[i].id, g_apps[i].winw,
+                g_apps[i].winh);
+        free(esc);
+    }
+    fprintf(f, "]}\n");
+    int ok = fflush(f) == 0 && fsync(fileno(f)) == 0;
+    if (fclose(f) != 0)
+        ok = 0;
+    if (!ok || rename(tmp, path) != 0) {
+        log_line("APPD session persist failed: %s", strerror(errno));
+        unlink(tmp);
+        return;
+    }
+    if (slash && slash != dir) {
+        int dfd = open(dir, O_RDONLY | O_DIRECTORY);
+        if (dfd >= 0) {
+            (void)!fsync(dfd);
+            close(dfd);
+        }
+    }
+}
+
+/* sessionRestore setting: default ON; only an explicit "0" in
+ * /data/settings.json disables reopen-on-boot. */
+static int session_restore_enabled(void)
+{
+    FILE *f = fopen(settings_path(), "r");
+    if (!f)
+        return 1;
+    char text[65536];
+    size_t len = fread(text, 1, sizeof(text) - 1, f);
+    fclose(f);
+    text[len] = '\0';
+    char err[128];
+    jval_t *root = json_parse(text, err, sizeof(err));
+    if (!root)
+        return 1;
+    int enabled = 1;
+    const char *v = json_str(json_obj_get(root, "sessionRestore"));
+    if (v && strcmp(v, "0") == 0)
+        enabled = 0;
+    json_free(root);
+    return enabled;
 }
 
 static char *pid_path(const char *id)
@@ -852,6 +962,8 @@ static int launch_app(const char *id, const char *path, int *opened,
     snprintf(a->id, sizeof(a->id), "%s", id);
     a->pid = pid;
     a->closing = 0;
+    a->winw = winw;
+    a->winh = winh;
     char *pp = pid_path_instance(id, pid, first);
     if (pp) {
         snprintf(a->pidfile, sizeof(a->pidfile), "%s", pp);
@@ -868,6 +980,7 @@ static int launch_app(const char *id, const char *path, int *opened,
     else
         log_line("APPD launched %s (pid %ld)", id, (long)pid);
     broadcast_event("EVENT LAUNCHED %s\n", id);
+    session_persist();
     return 0;
 }
 
@@ -961,6 +1074,7 @@ static void reap_children(void)
             unlink(pidfile);
         /* Remaining instances of this id after this one exited. */
         size_t remaining = count_app(id);
+        session_persist();
         if (WIFEXITED(status)) {
             int code = WEXITSTATUS(status);
             if (code == 0) {
@@ -1029,6 +1143,9 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
             struct client *c = (struct client *)ctx;
             c->subscribed = 1;
             reply(ctx, "OK subscribed\n");
+            /* First subscriber is the shell at login: reopen the
+             * saved session now that the desktop is up (once). */
+            session_restore();
         }
         return;
     }
@@ -1261,6 +1378,59 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
 static void socket_reply(void *ctx, const char *line)
 {
     client_send_str((struct client *)ctx, line);
+}
+
+/* Relaunch the apps saved in the session file (gap unit 35).
+ * Called once at startup after the pristine seed. The saved list
+ * is consumed first (persist rewrites it from the live list as
+ * each app launches), so a crash mid-restore cannot relaunch the
+ * same set forever; an app that crashes on restore is reaped and
+ * dropped from the list. Unknown/uninstalled ids are skipped. */
+static void session_restore(void)
+{
+    static int done = 0;
+    if (done)
+        return;
+    done = 1;
+    if (!session_restore_enabled()) {
+        log_line("APPD session restore disabled by setting");
+        return;
+    }
+    FILE *f = fopen(session_path(), "r");
+    if (!f)
+        return;
+    char text[65536];
+    size_t len = fread(text, 1, sizeof(text) - 1, f);
+    fclose(f);
+    text[len] = '\0';
+    char err[128];
+    jval_t *root = json_parse(text, err, sizeof(err));
+    if (!root) {
+        log_line("APPD session file unreadable, skipping restore");
+        return;
+    }
+    const jval_t *apps = json_obj_get(root, "apps");
+    char ids[MAX_APPS][65];
+    size_t n = 0;
+    if (apps && apps->type == J_ARR) {
+        for (size_t i = 0; i < apps->len && n < MAX_APPS; i++) {
+            const char *id =
+                json_str(json_obj_get(apps->items[i], "id"));
+            if (id && *id && strlen(id) < sizeof(ids[0]))
+                snprintf(ids[n++], sizeof(ids[0]), "%s", id);
+        }
+    }
+    json_free(root);
+    if (n == 0)
+        return;
+    log_line("APPD restoring session (%zu apps)", n);
+    session_persist(); /* consume: live list is empty right now */
+    for (size_t i = 0; i < n; i++) {
+        char lerr[256];
+        int opened = 0;
+        if (launch_app(ids[i], NULL, &opened, lerr, sizeof(lerr)) != 0)
+            log_line("APPD session restore skipped %s: %s", ids[i], lerr);
+    }
 }
 
 /* --- first-boot seed --- */
