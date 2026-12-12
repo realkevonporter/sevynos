@@ -14,9 +14,18 @@ const React = require("react");
 const { View, ScrollView: RNScrollView } = require("react-native");
 
 function GestureHandlerRootView(props) {
+  // Forward layout/identity props: Tokrah's Discover deck measures
+  // its viewport through GestureHandlerRootView onLayout — dropping
+  // it left the deck at its 360x600 default and the card undersized
+  // (2026-12-12 GF65).
   return React.createElement(
     View,
-    { style: props && props.style },
+    {
+      style: props && props.style,
+      onLayout: props && props.onLayout,
+      testID: props && props.testID,
+      accessibilityLabel: props && props.accessibilityLabel,
+    },
     props && props.children,
   );
 }
@@ -68,7 +77,11 @@ const Gesture = {
 function Swipeable(props) {
   return React.createElement(
     View,
-    { style: props && props.style },
+    {
+      style: props && props.style,
+      onLayout: props && props.onLayout,
+      testID: props && props.testID,
+    },
     props && props.children,
   );
 }

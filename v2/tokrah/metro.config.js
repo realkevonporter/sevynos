@@ -180,6 +180,9 @@ const DEDICATED = {
   // but Swiper takes data/renderCard — blank card, dead X/heart
   // (2026-12-12 GF65). Dedicated stub renders the deck + ref verbs.
   "rn-swiper-list": "stub-swiper-list.js",
+  // Events map: the generic stub painted no tiles and positioned
+  // no markers (2026-12-12 GF65). Dedicated raster-tile stub.
+  "@maplibre/maplibre-react-native": "stub-maplibre.js",
   "expo-secure-store": "stub-expo-secure-store.js",
   "expo-constants": "stub-expo-constants.js",
   "expo-linking": "stub-expo-linking.js",
@@ -249,7 +252,6 @@ const GENERIC_PKGS = [
   "react-native-webview",
   "react-native-qrcode-svg",
   "@stripe/stripe-react-native",
-  "@maplibre/maplibre-react-native",
   "react-native-voip-push-notification",
   "react-native-video-trim",
   "react-native-wallet-manager",

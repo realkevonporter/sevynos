@@ -12,6 +12,13 @@
 // No spring physics — a swipe advances the deck immediately,
 // which is the end state the real animation settles into.
 //
+// Layout (2026-12-12 GF65, card offset/clipped): the deck wrapper
+// must fill its parent (width/height 100%, alignSelf stretch).
+// Tokrah sizes the parent to the card and centers children
+// (alignItems:'center'); a flex:1-only wrapper collapses to zero
+// width there (its children are absolute), so cards anchored
+// left:0 started at window center and clipped off the right edge.
+//
 // Fabric: render the vendored RN View, not a raw host string
 // (same rule as stub-expo-video / stub-reanimated). Bare
 // "react-native" resolves per-mode.
@@ -24,7 +31,10 @@ const Swiper = React.forwardRef(function Swiper(props, ref) {
   const data = (props && props.data) || [];
   const renderCard = props && props.renderCard;
   const loop = !!(props && props.loop);
-  const [index, setIndex] = React.useState(0);
+  const [index, setIndex] = React.useState(
+    props && typeof props.initialIndex === "number" ? props.initialIndex : 0,
+  );
+  const [flipped, setFlipped] = React.useState(false);
   const [drag, setDrag] = React.useState(null); // {x, y} while touching
   const touchStart = React.useRef(null);
   // Latest props/index for the imperative handle, which is
@@ -35,6 +45,10 @@ const Swiper = React.forwardRef(function Swiper(props, ref) {
   const swipe = React.useCallback((direction) => {
     const { props: p, data: deck, index: at, loop: looping } = latest.current;
     if (at >= deck.length) return;
+    if (direction === "left" && p.disableLeftSwipe) return;
+    if (direction === "right" && p.disableRightSwipe) return;
+    if (direction === "top" && p.disableTopSwipe) return;
+    if (direction === "bottom" && p.disableBottomSwipe) return;
     const item = deck[at];
     const callback =
       direction === "right"
@@ -47,15 +61,19 @@ const Swiper = React.forwardRef(function Swiper(props, ref) {
     if (typeof callback === "function") callback(at, item);
     if (typeof p.onSwiped === "function") p.onSwiped(at, item);
     const next = at + 1;
+    setFlipped(false);
     if (next >= deck.length) {
       if (looping && deck.length > 0) {
         setIndex(0);
+        if (typeof p.onIndexChange === "function") p.onIndexChange(0);
       } else {
         setIndex(next);
+        if (typeof p.onIndexChange === "function") p.onIndexChange(next);
         if (typeof p.onSwipedAll === "function") p.onSwipedAll();
       }
     } else {
       setIndex(next);
+      if (typeof p.onIndexChange === "function") p.onIndexChange(next);
     }
     setDrag(null);
   }, []);
@@ -68,9 +86,14 @@ const Swiper = React.forwardRef(function Swiper(props, ref) {
       swipeTop: () => swipe("top"),
       swipeBottom: () => swipe("bottom"),
       swipeBack: () => {
-        setIndex((at) => Math.max(0, at - 1));
+        const { props: p, index: at } = latest.current;
+        const next = Math.max(0, at - 1);
+        setIndex(next);
+        setFlipped(false);
+        if (next !== at && typeof p.onIndexChange === "function") p.onIndexChange(next);
         setDrag(null);
       },
+      flipCard: () => setFlipped((value) => !value),
     }),
     [swipe],
   );
@@ -79,11 +102,18 @@ const Swiper = React.forwardRef(function Swiper(props, ref) {
     // Deck exhausted (or no renderer): the real package renders
     // nothing once swiped through; onSwipedAll already fired.
     return React.createElement(View, {
-      style: props && props.containerStyle,
+      style: [
+        { flex: 1, width: "100%", height: "100%", alignSelf: "stretch" },
+        props && props.containerStyle,
+      ],
       testID: props && props.testID,
     });
   }
 
+  const keyFor = (item, i) =>
+    props && typeof props.keyExtractor === "function"
+      ? "card-" + props.keyExtractor(item, i)
+      : "card-" + i;
   const cards = [];
   // Next card behind, then the top card (paint order = array order).
   const prerender =
@@ -97,7 +127,7 @@ const Swiper = React.forwardRef(function Swiper(props, ref) {
       React.createElement(
         View,
         {
-          key: "card-" + i,
+          key: keyFor(data[i], i),
           style: [
             { position: "absolute", left: 0, top: 0, right: 0, bottom: 0 },
             props && props.cardStyle,
@@ -112,7 +142,7 @@ const Swiper = React.forwardRef(function Swiper(props, ref) {
     React.createElement(
       View,
       {
-        key: "card-" + index,
+        key: keyFor(data[index], index),
         style: [
           { position: "absolute", left: 0, top: 0, right: 0, bottom: 0 },
           props && props.cardStyle,
@@ -140,14 +170,43 @@ const Swiper = React.forwardRef(function Swiper(props, ref) {
           else if (Math.abs(at.y) >= SWIPE_THRESHOLD) swipe(at.y < 0 ? "top" : "bottom");
         },
       },
-      renderCard(data[index], index),
+      flipped && props && typeof props.FlippedContent === "function"
+        ? props.FlippedContent(data[index], index)
+        : renderCard(data[index], index),
     ),
   );
+
+  // Drag overlay labels (LIKE / PASS) like the real package.
+  const overlay =
+    drag && Math.abs(drag.x) > SWIPE_THRESHOLD / 2
+      ? drag.x > 0
+        ? props && props.OverlayLabelRight
+        : props && props.OverlayLabelLeft
+      : null;
+  if (typeof overlay === "function") {
+    cards.push(
+      React.createElement(
+        View,
+        {
+          key: "overlay",
+          pointerEvents: "none",
+          style: [
+            { position: "absolute", left: 0, top: 0, right: 0, bottom: 0 },
+            props && props.overlayLabelContainerStyle,
+          ],
+        },
+        overlay(),
+      ),
+    );
+  }
 
   return React.createElement(
     View,
     {
-      style: [{ flex: 1 }, props && props.containerStyle],
+      style: [
+        { flex: 1, width: "100%", height: "100%", alignSelf: "stretch" },
+        props && props.containerStyle,
+      ],
       testID: props && props.testID,
     },
     cards,
