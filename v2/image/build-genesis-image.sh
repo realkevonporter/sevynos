@@ -2884,14 +2884,38 @@ grep -q "sevyn.recovery=1" "$STAGE/init" || { echo "error: staged init has no se
 grep -q "SEVYN RECOVERY READY" "$STAGE/init" || { echo "error: staged init has no SEVYN RECOVERY READY marker (recovery console missing)" >&2; exit 1; }
 echo "Genesis init verified: sevyn.recovery=1 entry + recovery console present"
 
-(cd "$STAGE" && find . | cpio -o -H newc 2>/dev/null | gzip -9 >"$OUT/initramfs.cpio.gz")
+# Initramfs compression is zstd -19, NOT gzip (2026-12-12): the
+# gzip -9 nightly reached 559.0 MiB and the GF65 updater refused it
+# — ESP peak = old boot set (~573 MiB on e8964fc) + new initramfs
+# temp (559) + 32 MiB margin ≈ 1164 MiB > the 1152 MiB ESP, so the
+# update could never apply no matter how often it was retried.
+# Recompressing that exact initramfs with zstd -19 measured
+# 432.7 MiB (-126 MiB): peak from e8964fc ≈ 1038 MiB, steady-state
+# peak ≈ 912 MiB. The Ubuntu generic kernel has CONFIG_RD_ZSTD=y
+# (verified in /boot/config-6.8.0-155-generic) and detects the
+# format by magic bytes; GRUB and the updater copy the file
+# opaquely. The FILENAME stays initramfs.cpio.gz on purpose: the
+# installed updater, ESP grub.cfg, slot layout, and update feed
+# all name it that, and renaming would strand installed systems.
+# Anything that decompresses it must use `zstd -dc` (which also
+# reads gzip, so older images still unpack).
+if [ -r "/boot/config-$kernel_version" ] && ! grep -q '^CONFIG_RD_ZSTD=y' "/boot/config-$kernel_version"; then
+  echo "error: kernel $kernel_version lacks CONFIG_RD_ZSTD=y — it cannot unpack a zstd initramfs" >&2
+  exit 1
+fi
+(cd "$STAGE" && find . | cpio -o -H newc 2>/dev/null | zstd -19 -q -c >"$OUT/initramfs.cpio.gz")
 
-# Initramfs size budget (2026-12-11): the updater's ESP peak check
-# refuses when old boot set + new initramfs temp + 32 MiB margin
-# exceeds the 1152 MiB ESP — at 620 MiB the GF65 refused silently.
-# Fail the build instead of shipping an un-installable nightly.
+# Initramfs size budget: the updater's ESP peak check refuses when
+# old boot set + new initramfs temp + 32 MiB margin exceeds the
+# 1152 MiB ESP. Steady state the old set is itself a full boot set
+# (vmlinuz ~14 MiB + initramfs), so peak ≈ 2x initramfs + 14 + 32;
+# keeping that under 1152 caps the initramfs at ~553 MiB, and
+# 535 MiB leaves real headroom (peak ≈ 1116 MiB). The old 560 MiB
+# budget assumed a smaller old set and shipped the un-installable
+# 559 MiB nightly above. Fail the build instead of shipping an
+# un-installable nightly.
 INITRAMFS_BYTES=$(stat -c %s "$OUT/initramfs.cpio.gz")
-INITRAMFS_BUDGET=$((560 * 1024 * 1024))
+INITRAMFS_BUDGET=$((535 * 1024 * 1024))
 echo "initramfs size: $INITRAMFS_BYTES bytes (budget $INITRAMFS_BUDGET)"
 if [ "$INITRAMFS_BYTES" -gt "$INITRAMFS_BUDGET" ]; then
   echo "error: initramfs $INITRAMFS_BYTES bytes exceeds the $INITRAMFS_BUDGET-byte budget — the ESP sync would refuse it on-device" >&2
