@@ -278,8 +278,8 @@ function makeCtx(initial) {
     );
     assert.ok(!c.texts().includes("Set up later"), "no skip on Terms");
   });
-  check("terms: 9 dots, current is step 6, Continue disabled (dim fill)", () => {
-    assert.equal(c.dots().length, 9, "9 dots with Terms in the machine");
+  check("terms: 10 dots, current is step 6, Continue disabled (dim fill)", () => {
+    assert.equal(c.dots().length, 10, "10 dots with Terms in the machine");
     const cur = c.dots().filter((d) => d.w === 20);
     assert.equal(cur.length, 1, "one current dot");
     assert.equal(c.dots().indexOf(cur[0]), 5, "current dot is step 6");

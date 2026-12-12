@@ -1383,14 +1383,29 @@ async function main() {
     check("boot2 passcode: entry + confirm ran set-passcode", !!setWrite);
     const step2Write = await waitForExec(
       b,
-      /EXEC sevyn settings set onboardingStep ready/,
+      /EXEC sevyn settings set onboardingStep appearance/,
       60000,
       beforePad,
     );
-    check("boot2 passcode: set wrote onboardingStep ready", !!step2Write);
+    check("boot2 passcode: set wrote onboardingStep appearance", !!step2Write);
   } else {
     check("boot2 passcode: entry + confirm ran set-passcode", false, "no pad to tap");
-    check("boot2 passcode: set wrote onboardingStep ready", false, "no pad to tap");
+    check("boot2 passcode: set wrote onboardingStep appearance", false, "no pad to tap");
+  }
+  // --- OB-9: Appearance; Continue to Ready.
+  const appearanceShot = await waitForViolet(b);
+  check(
+    "boot2 appearance: Continue paints violet (44px high)",
+    !!appearanceShot?.box && appearanceShot.box.h >= 40 && appearanceShot.box.h <= 48,
+    appearanceShot?.box ? `${appearanceShot.box.w}x${appearanceShot.box.h}` : "no violet box",
+  );
+  if (appearanceShot?.box) {
+    const beforeAppearance = logLines(b.logPath).length;
+    await pointerClick(b.qmp, 1920, 1080, appearanceShot.box.x + appearanceShot.box.w - 20, appearanceShot.box.y + appearanceShot.box.h / 2, b.logPath);
+    const readyWrite = await waitForExec(b, /EXEC sevyn settings set onboardingStep ready/, 60000, beforeAppearance);
+    check("boot2 appearance: Continue wrote onboardingStep ready", !!readyWrite);
+  } else {
+    check("boot2 appearance: Continue wrote onboardingStep ready", false, "no violet box");
   }
   const readyShot = await waitForViolet(b);
   const readyTitlePx = readyShot?.box ? titlePixels(readyShot.img, readyShot.box) : -1;

@@ -692,6 +692,8 @@ jobs:
         run: node v2/shell/test/onboarding-wifi-test.js
       - name: Run the onboarding Terms step test (mock host)
         run: node v2/shell/test/onboarding-terms-test.js
+      - name: Run the onboarding Appearance step test (mock host)
+        run: node v2/shell/test/onboarding-appearance-test.js
 
   # Sevyn ID record (PR 1): the token record + `sevyn id` verbs.
   # Compiles sevyn.c (links -lssl -lcrypto for the TLS exchange)

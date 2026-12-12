@@ -239,11 +239,11 @@ function makeCtx(initial) {
     assert.equal(p.color, "rgba(15,20,34,0.68)", "dark tint");
   });
   c.tapText("Get Started");
-  check("hello -> language: footer appears (Back + 9 dots + Continue)", () => {
+  check("hello -> language: footer appears (Back + 10 dots + Continue)", () => {
     assert.ok(c.texts().includes("Language"), "language title");
     assert.ok(c.texts().includes("Back"), "Back in the footer");
     assert.ok(c.texts().includes("Continue"), "Continue in the footer");
-    assert.equal(c.dots().length, 9, "9 dots at this head");
+    assert.equal(c.dots().length, 10, "10 dots at this head");
     const cur = c.dots().filter((d) => d.w === 20);
     assert.equal(cur.length, 1, "one current dot");
     assert.equal(cur[0].color, "#8B8BFF", "current dot is the accent pill");
@@ -299,11 +299,11 @@ function makeCtx(initial) {
   c.tapSwitch();
   c.tapText("Continue");
   c.tapText("Set up later");
-  check("wifi skip -> passcode: footer has Back + 9 dots, no Continue", () => {
+  check("wifi skip -> passcode: footer has Back + 10 dots, no Continue", () => {
     assert.ok(c.texts().includes("Create a passcode"), "passcode title");
     assert.ok(c.texts().includes("Back"), "Back in the footer");
     assert.ok(!c.texts().includes("Continue"), "no Continue on the pad step");
-    assert.equal(c.dots().length, 9, "9 dots at this head");
+    assert.equal(c.dots().length, 10, "10 dots at this head");
     const cur = c.dots().filter((d) => d.w === 20);
     assert.equal(cur.length, 1, "one current dot");
   });
@@ -331,6 +331,7 @@ function makeCtx(initial) {
   c.tapText("Set up later");
   c.enterCode("123456");
   c.enterCode("123456");
+  c.tapText("Continue");
   check("ready: title, sub, all six summary rows, defaults honest", () => {
     assert.ok(c.texts().includes("You are Ready"), "ready title");
     assert.ok(
@@ -368,11 +369,12 @@ function makeCtx(initial) {
     const btn = c.pressableAtText("Get Started");
     assert.equal(btn.h, 44, "footer button is 44px high");
     assert.equal(btn.color, "#8B8BFF", "dark violet fill");
-    assert.equal(c.dots().length, 9, "9 dots on Ready");
+    assert.equal(c.dots().length, 10, "10 dots on Ready");
     const cur = c.dots().filter((d) => d.w === 20);
     assert.equal(cur.length, 1, "one current dot");
   });
   check("back on Ready returns to passcode and writes onboardingStep passcode", () => {
+    c.tapText("Back");
     c.tapText("Back");
     assert.ok(
       c.settingsWrites.includes("sevyn settings set onboardingStep passcode"),
@@ -413,11 +415,13 @@ function makeCtx(initial) {
   c.tapText("Continue");
   c.tapText("Set up later");
   c.tapText("Set up later");
+  c.tapText("Continue");
   check("ready: selection reads as 'Canada - Dvorak'", () => {
     assert.ok(c.texts().includes("You are Ready"), "ready title");
     assert.ok(c.texts().includes("Canada - Dvorak"), "region + keyboard pick");
   });
   check("back from Ready keeps the picks across the round trip", () => {
+    c.tapText("Back");
     c.tapText("Back");
     c.tapText("Back");
     c.tapText("Back");
@@ -433,9 +437,10 @@ function makeCtx(initial) {
     c.tapText("Continue");
     c.tapText("Continue");
     c.tapText("Continue without Wi-Fi");
-  c.tapText("Continue");
+    c.tapText("Continue");
     c.tapText("Set up later");
     c.tapText("Set up later");
+    c.tapText("Continue");
     assert.ok(c.texts().includes("Canada - Dvorak"), "picks survive Back");
   });
 }
@@ -452,6 +457,7 @@ function makeCtx(initial) {
   c.tapText("Continue");
   c.tapText("Set up later");
   c.tapText("Set up later");
+  c.tapText("Continue");
   check("ready after skip: Passcode reads 'Set up later', not 'Set'", () => {
     assert.ok(c.texts().includes("You are Ready"), "ready title");
     assert.ok(!c.texts().some((t) => t === "Set"), "no bare Set value");
@@ -474,7 +480,7 @@ function makeCtx(initial) {
   check("resume on step ID 'region' opens Region & Keyboard", () => {
     assert.ok(c.texts().includes("Region & Keyboard"), "region title");
     assert.ok(c.texts().includes("Continue"), "Continue on region");
-    assert.equal(c.dots().length, 9, "9 dots on region");
+    assert.equal(c.dots().length, 10, "10 dots on region");
   });
   const c0 = makeCtx({ step: "passcode" });
   check("resume on step ID 'passcode' opens the pad", () => {
@@ -513,6 +519,7 @@ function makeCtx(initial) {
   c.tapText("Continue");
   c.tapText("Set up later");
   c.tapText("Set up later");
+  c.tapText("Continue");
   check(
     "ready: stored en-GB + JM + uk render as English (UK) + Jamaica + QWERTY (UK)",
     () => {
@@ -544,6 +551,7 @@ function makeCtx(initial) {
   c.tapText("Continue");
   c.tapText("Set up later");
   c.tapText("Set up later");
+  c.tapText("Continue");
   check("ready: unknown stored keyboard renders as QWERTY (US)", () => {
     assert.ok(c.texts().includes("United States - QWERTY (US)"), "keyboard default");
   });
@@ -568,6 +576,7 @@ function makeCtx(initial) {
   c.tapText("Continue");
   c.tapText("Set up later");
   c.tapText("Set up later");
+  c.tapText("Continue");
   check("ready: appearance reads 'Light - Coral accent'", () => {
     assert.ok(c.texts().includes("Light - Coral accent"), "appearance row");
   });
