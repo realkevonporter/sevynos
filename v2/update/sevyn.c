@@ -1771,6 +1771,7 @@ static int cmd_files(int argc, char **argv)
 #define DEFAULT_WALLPAPER_COLOR "#090b11"
 #define DEFAULT_ONBOARDING_COMPLETED "0"
 #define DEFAULT_ONBOARDING_STEP "hello"
+#define DEFAULT_TERMS_ACCEPTED "0"
 #define DEFAULT_LANGUAGE "en"
 #define DEFAULT_REGION "US"
 #define DEFAULT_KEYBOARD "us"
@@ -1831,6 +1832,12 @@ static int valid_onboarding_step(const char *v)
            strcmp(v, "sevynid") == 0 || strcmp(v, "passcode") == 0 ||
            strcmp(v, "appearance") == 0 || strcmp(v, "privacy") == 0 ||
            strcmp(v, "ready") == 0;
+}
+
+static int valid_terms_accepted(const char *v)
+{
+    /* The Terms agree switch (OB-6): 0 = not agreed, 1 = agreed. */
+    return strcmp(v, "0") == 0 || strcmp(v, "1") == 0;
 }
 
 static int valid_language(const char *v)
@@ -1995,6 +2002,7 @@ static const settings_key_def SETTINGS_KEYS[] = {
     {"onboardingCompleted", DEFAULT_ONBOARDING_COMPLETED,
      valid_onboarding_completed},
     {"onboardingStep", DEFAULT_ONBOARDING_STEP, valid_onboarding_step},
+    {"termsAccepted", DEFAULT_TERMS_ACCEPTED, valid_terms_accepted},
     {"language", DEFAULT_LANGUAGE, valid_language},
     {"region", DEFAULT_REGION, valid_region},
     {"keyboard", DEFAULT_KEYBOARD, valid_keyboard},

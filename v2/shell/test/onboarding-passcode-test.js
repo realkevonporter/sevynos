@@ -159,6 +159,11 @@ function makeCtx(initial) {
     });
   };
   const tapText = (label) => click(pressableAtText(label));
+  const tapSwitch = () => {
+    const r = lastPresent().ops.filter((o) => o.type === "rect").find((o) => o.w === 51 && o.h === 31 && o.nodeId >= 0);
+    assert.ok(r, "agree switch present");
+    click(r);
+  };
   const tapDigit = (d) => tapText(d);
   const enterCode = (code) => {
     for (const d of code) tapDigit(d);
@@ -183,6 +188,7 @@ function makeCtx(initial) {
     lastPresent,
     texts,
     tapText,
+    tapSwitch,
     tapDigit,
     enterCode,
     filledDots,
@@ -208,6 +214,8 @@ function makeCtx(initial) {
   c.tapText("Continue");
   c.tapText("Continue");
   c.tapText("Continue without Wi-Fi");
+  c.tapSwitch();
+  c.tapText("Continue");
   check("get started + Continues write language, region, accessibility, then passcode, and show the pad", () => {
     assert.ok(
       c.settingsWrites.includes("sevyn settings set onboardingStep language"),
@@ -287,6 +295,8 @@ function makeCtx(initial) {
   c.tapText("Continue");
   c.tapText("Continue");
   c.tapText("Continue without Wi-Fi");
+  c.tapSwitch();
+  c.tapText("Continue");
   check("skip reaches Ready with no set call and step ready", () => {
     assert.ok(c.texts().includes("Create a passcode"), "passcode screen");
     c.tapText("Set up later");
@@ -307,6 +317,8 @@ function makeCtx(initial) {
   c.tapText("Continue");
   c.tapText("Continue");
   c.tapText("Continue without Wi-Fi");
+  c.tapSwitch();
+  c.tapText("Continue");
   check("already-set: the set is refused and the step offers Continue", () => {
     c.enterCode("123456");
     assert.ok(c.texts().includes("Confirm your passcode"), "confirm phase");
