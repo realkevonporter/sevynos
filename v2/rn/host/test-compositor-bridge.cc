@@ -987,9 +987,20 @@ int main() {
             "volume-key line carries event + direction");
     }
     f.fake.sendEvent(
+        "{\"v\":1,\"event\":\"brightness-key\",\"key\":\"down\"}");
+    check(waitGot(7), "brightness-key reaches the handler (broadcast)");
+    {
+      std::lock_guard<std::mutex> lk(gotMutex);
+      check(got.size() == 7 &&
+                got[6].find("\"event\":\"brightness-key\"") !=
+                    std::string::npos &&
+                got[6].find("\"key\":\"down\"") != std::string::npos,
+            "brightness-key line carries event + direction");
+    }
+    f.fake.sendEvent(
         "{\"v\":1,\"event\":\"menu-dismissed\",\"session\":\"" + session +
         "\",\"menu\":\"file\"}");
-    check(waitGot(7), "menu-dismissed reaches the handler");
+    check(waitGot(8), "menu-dismissed reaches the handler");
     srv->stop();
   }
 

@@ -1300,6 +1300,7 @@ class RnHost {
   std::optional<jsi::Function> lockRequestedHandler_;
   std::optional<jsi::Function> screenshotRequestedHandler_;
   std::optional<jsi::Function> volumeKeyHandler_;
+  std::optional<jsi::Function> brightnessKeyHandler_;
   std::optional<jsi::Function> scrollHandler_;
   std::optional<jsi::Function> sizeHandler_;
   std::optional<jsi::Function> windowStateHandler_;
@@ -1315,6 +1316,7 @@ class RnHost {
   bool hasLockRequestedHandler_ = false;
   bool hasScreenshotRequestedHandler_ = false;
   bool hasVolumeKeyHandler_ = false;
+  bool hasBrightnessKeyHandler_ = false;
   bool hasScrollHandler_ = false;
   bool hasSizeHandler_ = false;
   bool hasWindowStateHandler_ = false;
@@ -3263,6 +3265,23 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
            return jsi::Value::undefined();
          });
 
+  // Brightness-key dispatch (gap unit 27): the host calls the
+  // handler with "up" / "down" when Genesis reports a
+  // brightness-key event — the user pressed an XF86 brightness
+  // key anywhere. The keys fire even while locked (Genesis-side);
+  // the shell commits the step to statusd's backlight (unit 26).
+  // Only the shell subscribes.
+  hostFn("onBrightnessKey", 1,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+                size_t count) {
+           if (count >= 1 && args[0].isObject()) {
+             brightnessKeyHandler_ =
+                 std::move(args[0].asObject(rt).asFunction(rt));
+             hasBrightnessKeyHandler_ = true;
+           }
+           return jsi::Value::undefined();
+         });
+
   // Displays (P5, design §6.1): the bridge display ops, for the
   // Settings Displays section. getDisplayStatus returns the
   // compositor's `display-status` reply JSON as a string (mode +
@@ -4319,6 +4338,16 @@ void RnHost::drainMenuEventQueue() {
         if ((key == "up" || key == "down" || key == "mute") &&
             hasVolumeKeyHandler_)
           volumeKeyHandler_->call(
+              rt, jsi::String::createFromUtf8(rt, key));
+        continue;
+      }
+      if (event == "brightness-key") {
+        // The direction rides in the line's `key` field ("up" /
+        // "down", gap unit 27); anything else is dropped, never
+        // guessed (the volume-key rule).
+        std::string key = menuEventField(line, "key");
+        if ((key == "up" || key == "down") && hasBrightnessKeyHandler_)
+          brightnessKeyHandler_->call(
               rt, jsi::String::createFromUtf8(rt, key));
         continue;
       }
