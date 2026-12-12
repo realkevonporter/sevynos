@@ -34,7 +34,13 @@ import {
 } from "./order-store";
 import { StatusTray } from "./StatusTray";
 import { Launcher } from "./Launcher";
-import { ControlCenter, normalizeMode, type ShellMode } from "./ControlCenter";
+import {
+  ControlCenter,
+  commitSystemVolume,
+  normalizeMode,
+  parseVolume,
+  type ShellMode,
+} from "./ControlCenter";
 import { Wallpaper } from "./Wallpaper";
 import { DesktopIcons } from "./DesktopIcons";
 import {
@@ -305,6 +311,19 @@ export function Shell(): React.ReactElement {
   // push that carries a volume, then stop listening. A failure is
   // logged, never hidden — the slider keeps the statusd value.
   const volumeSyncedRef = React.useRef(false);
+  // Volume keys (gap unit 25): the last key-committed value, so a
+  // rapid repeat (hold-to-ramp) steps from the value just
+  // committed, not from a status snapshot that has not caught up
+  // with the statusd broadcast yet. Trusted for one second; after
+  // that the snapshot is the truth again (a Control Center drag in
+  // between must win). mutedFrom is the level mute stored, so
+  // unmute restores it; it persists in the volumeMutedFrom setting
+  // so a shell restart does not lose it.
+  const volumeKeyRef = React.useRef<{
+    value: number;
+    mutedFrom: number;
+    at: number;
+  } | null>(null);
   React.useEffect(() => {
     const push = (raw: string | undefined): boolean => {
       if (volumeSyncedRef.current) return true;
@@ -739,6 +758,65 @@ export function Shell(): React.ReactElement {
     // changing any lock behavior.
     Sevyn.onLockRequested(() => {
       Sevyn.log("LOCK requested (no lock screen yet — gap unit 33)");
+    });
+    // Screenshot key (gap unit 24): Print anywhere — the
+    // compositor swallows it and sends `screenshot-requested`
+    // (never while locked). The shell runs unit 23's
+    // `sevyn screenshot`, the one screenshot implementation (it
+    // owns the /data/photos naming and inherits the
+    // sensitive-surface refusal); the log line is the v1 feedback
+    // until notifications (unit 28) can carry a toast.
+    Sevyn.onScreenshotRequested(() => {
+      void Sevyn.execAsync("sevyn screenshot").then((raw) => {
+        const code = parseInt(raw.split("\n")[0], 10);
+        const m = raw.match(/path=(\S.*)/);
+        if (code === 0 && m) Sevyn.log("SCREENSHOT saved " + m[1].trim());
+        else Sevyn.log("SCREENSHOT failed exited " + code);
+      });
+    });
+    // Volume keys (gap unit 25): XF86 raise/lower/mute anywhere —
+    // even while locked or typing; Genesis swallows them and
+    // sends `volume-key`. The shell owns the arithmetic because it
+    // owns the status snapshot; the commit is the Control
+    // Center's shared two-write shape (statusd + hardware
+    // Master). Step +-5, clamped 0..100. Mute stores the previous
+    // level (volumeMutedFrom setting, so it survives a shell
+    // restart) and sets 0; unmute restores it (50 if none/invalid);
+    // raise while muted unmutes to previous+step (macOS); lower
+    // while muted stays muted. The log line is the v1 feedback —
+    // the OSD is unit 30 and will subscribe to the same status
+    // change.
+    Sevyn.onVolumeKey((key) => {
+      const snap = parseVolume((getStatusSnapshot() as { volume?: string }).volume);
+      const prev = volumeKeyRef.current;
+      const current = prev && Date.now() - prev.at < 1000 ? prev.value : snap;
+      let mutedFrom = prev
+        ? prev.mutedFrom
+        : parseInt(readSetting("volumeMutedFrom") ?? "0", 10);
+      if (!Number.isFinite(mutedFrom) || mutedFrom < 1 || mutedFrom > 100) mutedFrom = 0;
+      let next: number;
+      if (key === "mute") {
+        if (current > 0) {
+          mutedFrom = current;
+          next = 0;
+        } else {
+          next = mutedFrom > 0 ? mutedFrom : 50;
+          mutedFrom = 0;
+        }
+      } else if (key === "up") {
+        const base = current === 0 && mutedFrom > 0 ? mutedFrom : current;
+        next = Math.min(100, base + 5);
+        mutedFrom = 0;
+      } else {
+        next = current === 0 && mutedFrom > 0 ? 0 : Math.max(0, current - 5);
+        if (next > 0) mutedFrom = 0;
+      }
+      if (!prev || prev.mutedFrom !== mutedFrom) {
+        void Sevyn.execAsync("sevyn settings set volumeMutedFrom " + mutedFrom);
+      }
+      volumeKeyRef.current = { value: next, mutedFrom, at: Date.now() };
+      commitSystemVolume(next, "volume-key");
+      Sevyn.log("VOLUME key=" + key + " value=" + next);
     });
     if (menuBarState.current !== "ok") {
       const ok = Sevyn.setMenuBar([SYSTEM_MENU]);

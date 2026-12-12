@@ -1798,6 +1798,7 @@ static int cmd_files(int argc, char **argv)
 #define DEFAULT_PRIVACY_USAGE_ANALYTICS "0"
 #define DEFAULT_PRIVACY_LOCATION_SERVICES "0"
 #define DEFAULT_PRIVACY_PERSONALIZED_SUGGESTIONS "0"
+#define DEFAULT_VOLUME_MUTED_FROM "0"
 
 static const char *settings_path(void)
 {
@@ -1837,6 +1838,25 @@ static int valid_onboarding_completed(const char *v)
 static int valid_privacy_toggle(const char *v)
 {
     return strcmp(v, "0") == 0 || strcmp(v, "1") == 0;
+}
+
+/* Volume keys (gap unit 25): the level mute stored, "0" (none) ..
+ * "100". The shell writes it on mute/unmute so the restore level
+ * survives a shell restart; statusd's `volume` stays the truth
+ * for the current level. */
+static int valid_volume_muted_from(const char *v)
+{
+    if (!*v)
+        return 0;
+    long n = 0;
+    for (const char *p = v; *p; p++) {
+        if (*p < '0' || *p > '9')
+            return 0;
+        n = n * 10 + (*p - '0');
+        if (n > 100)
+            return 0;
+    }
+    return 1;
 }
 
 static int valid_onboarding_step(const char *v)
@@ -2051,6 +2071,8 @@ static const settings_key_def SETTINGS_KEYS[] = {
      valid_privacy_toggle},
     {"privacyPersonalizedSuggestions",
      DEFAULT_PRIVACY_PERSONALIZED_SUGGESTIONS, valid_privacy_toggle},
+    {"volumeMutedFrom", DEFAULT_VOLUME_MUTED_FROM,
+     valid_volume_muted_from},
 };
 #define SETTINGS_NKEYS (sizeof(SETTINGS_KEYS) / sizeof(SETTINGS_KEYS[0]))
 

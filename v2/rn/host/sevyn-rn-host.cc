@@ -1298,6 +1298,8 @@ class RnHost {
   std::optional<jsi::Function> focusChangedHandler_;
   std::optional<jsi::Function> launcherRequestedHandler_;
   std::optional<jsi::Function> lockRequestedHandler_;
+  std::optional<jsi::Function> screenshotRequestedHandler_;
+  std::optional<jsi::Function> volumeKeyHandler_;
   std::optional<jsi::Function> scrollHandler_;
   std::optional<jsi::Function> sizeHandler_;
   std::optional<jsi::Function> windowStateHandler_;
@@ -1311,6 +1313,8 @@ class RnHost {
   bool hasFocusChangedHandler_ = false;
   bool hasLauncherRequestedHandler_ = false;
   bool hasLockRequestedHandler_ = false;
+  bool hasScreenshotRequestedHandler_ = false;
+  bool hasVolumeKeyHandler_ = false;
   bool hasScrollHandler_ = false;
   bool hasSizeHandler_ = false;
   bool hasWindowStateHandler_ = false;
@@ -3226,6 +3230,39 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
            return jsi::Value::undefined();
          });
 
+  // Screenshot dispatch (gap unit 24): the host calls the handler
+  // when Genesis reports a screenshot-requested event — the user
+  // pressed Print anywhere (the compositor swallows the key, so
+  // the focused app never sees it). Broadcast like the launcher;
+  // only the shell subscribes (it runs `sevyn screenshot`). No
+  // payload; the handler takes no argument.
+  hostFn("onScreenshotRequested", 1,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+                size_t count) {
+           if (count >= 1 && args[0].isObject()) {
+             screenshotRequestedHandler_ =
+                 std::move(args[0].asObject(rt).asFunction(rt));
+             hasScreenshotRequestedHandler_ = true;
+           }
+           return jsi::Value::undefined();
+         });
+  // Volume-key dispatch (gap unit 25): the host calls the handler
+  // with "up" / "down" / "mute" when Genesis reports a volume-key
+  // event — the user pressed an XF86 volume key anywhere. The
+  // keys fire even while locked (Genesis-side); the shell commits
+  // the step to the existing volume backend. Only the shell
+  // subscribes.
+  hostFn("onVolumeKey", 1,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+                size_t count) {
+           if (count >= 1 && args[0].isObject()) {
+             volumeKeyHandler_ =
+                 std::move(args[0].asObject(rt).asFunction(rt));
+             hasVolumeKeyHandler_ = true;
+           }
+           return jsi::Value::undefined();
+         });
+
   // Displays (P5, design §6.1): the bridge display ops, for the
   // Settings Displays section. getDisplayStatus returns the
   // compositor's `display-status` reply JSON as a string (mode +
@@ -4265,6 +4302,24 @@ void RnHost::drainMenuEventQueue() {
         // exact event name.
         if (hasLockRequestedHandler_)
           lockRequestedHandler_->call(rt);
+        continue;
+      }
+      if (event == "screenshot-requested") {
+        // No payload — Print was pressed (gap unit 24); the shell
+        // runs `sevyn screenshot`.
+        if (hasScreenshotRequestedHandler_)
+          screenshotRequestedHandler_->call(rt);
+        continue;
+      }
+      if (event == "volume-key") {
+        // The direction rides in the line's `key` field ("up" /
+        // "down" / "mute", gap unit 25); anything else is not a
+        // genuine press and is dropped, never guessed.
+        std::string key = menuEventField(line, "key");
+        if ((key == "up" || key == "down" || key == "mute") &&
+            hasVolumeKeyHandler_)
+          volumeKeyHandler_->call(
+              rt, jsi::String::createFromUtf8(rt, key));
         continue;
       }
       std::string menu = menuEventField(line, "menu");

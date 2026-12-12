@@ -71,7 +71,7 @@ type CcStatus = {
   volume?: string;
 };
 
-function parseVolume(v: string | undefined): number {
+export function parseVolume(v: string | undefined): number {
   const n = v == null ? NaN : parseFloat(v);
   if (!Number.isFinite(n)) return 50;
   return Math.max(0, Math.min(100, Math.round(n)));
@@ -118,6 +118,26 @@ function valueFromX(x: number, trackLeft: number): number {
   return Math.max(0, Math.min(100, v));
 }
 
+// The one system-volume commit, shared by the Control Center
+// slider and the volume keys (gap unit 25): statusd first (the
+// tray updates from the broadcast), then the hardware Master
+// level. Both are best-effort; a failure is logged, never hidden,
+// and the statusd value stands. `source` names the caller in the
+// failure log ("control-center" / "volume-key").
+export function commitSystemVolume(n: number, source: string): void {
+  void Sevyn.execAsync("sevyn volume set " + n).then((raw) => {
+    const code = parseInt(raw.split("\n")[0], 10);
+    if (code !== 0) {
+      Sevyn.log(source + ": sevyn volume set " + n + " exited " + code);
+    }
+  });
+  void SevynAudio.setHardwareVolume(n).catch((e: { code?: string }) => {
+    Sevyn.log(
+      source + ": audioMixerVolume " + n + " failed (" + (e?.code ?? "unknown") + ")",
+    );
+  });
+}
+
 export function ControlCenter(props: ControlCenterProps): React.ReactElement {
   const { mode, accent } = props;
   const palette = tokens.color[mode];
@@ -154,24 +174,7 @@ export function ControlCenter(props: ControlCenterProps): React.ReactElement {
   const shownValue = dragValue ?? statusVolume;
 
   function commitVolume(n: number): void {
-    // statusd first (the tray updates from the broadcast), then the
-    // hardware Master level. Both are best-effort; a failure is logged, never
-    // hidden, and the slider keeps the statusd value.
-    void Sevyn.execAsync("sevyn volume set " + n).then((raw) => {
-      const code = parseInt(raw.split("\n")[0], 10);
-      if (code !== 0) {
-        Sevyn.log("control-center: sevyn volume set " + n + " exited " + code);
-      }
-    });
-    void SevynAudio.setHardwareVolume(n).catch((e: { code?: string }) => {
-      Sevyn.log(
-        "control-center: audioMixerVolume " +
-          n +
-          " failed (" +
-          (e?.code ?? "unknown") +
-          ")",
-      );
-    });
+    commitSystemVolume(n, "control-center");
   }
 
   const commitVolumeRef = React.useRef(commitVolume);

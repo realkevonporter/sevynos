@@ -966,9 +966,30 @@ int main() {
             "lock-requested line carries the event");
     }
     f.fake.sendEvent(
+        "{\"v\":1,\"event\":\"screenshot-requested\"}");
+    check(waitGot(5), "screenshot-requested reaches the handler (broadcast)");
+    {
+      std::lock_guard<std::mutex> lk(gotMutex);
+      check(got.size() == 5 &&
+                got[4].find("\"event\":\"screenshot-requested\"") !=
+                    std::string::npos,
+            "screenshot-requested line carries the event");
+    }
+    f.fake.sendEvent(
+        "{\"v\":1,\"event\":\"volume-key\",\"key\":\"up\"}");
+    check(waitGot(6), "volume-key reaches the handler (broadcast)");
+    {
+      std::lock_guard<std::mutex> lk(gotMutex);
+      check(got.size() == 6 &&
+                got[5].find("\"event\":\"volume-key\"") !=
+                    std::string::npos &&
+                got[5].find("\"key\":\"up\"") != std::string::npos,
+            "volume-key line carries event + direction");
+    }
+    f.fake.sendEvent(
         "{\"v\":1,\"event\":\"menu-dismissed\",\"session\":\"" + session +
         "\",\"menu\":\"file\"}");
-    check(waitGot(5), "menu-dismissed reaches the handler");
+    check(waitGot(7), "menu-dismissed reaches the handler");
     srv->stop();
   }
 
