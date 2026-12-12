@@ -43,6 +43,7 @@ import { NotificationBanner } from "./NotificationBanner";
 import { NotificationCenter } from "./NotificationCenter";
 import {
   NOTIFICATION_KEYS,
+  SYSTEM_NOTIFICATION_APP_ID,
   BANNER_DISMISS_MS,
   BANNER_HOLD_TICK_MS,
   addNotification,
@@ -332,7 +333,10 @@ export function AiOverlay(): React.ReactElement | null {
         // Intake-side enforcement (the host API + CLI check first):
         // the app must be installed and its manifest must declare
         // the "notifications" permission. Anything else is dropped
-        // and logged, never delivered.
+        // and logged, never delivered. The one exemption is the
+        // reserved system id (gap unit 23: `sevyn screenshot` posts
+        // as the system — there is no app or manifest to check).
+        const isSystem = post.appId === SYSTEM_NOTIFICATION_APP_ID;
         const known = (() => {
           try {
             return Sevyn.listApps().some((a) => a.id === post.appId);
@@ -340,7 +344,7 @@ export function AiOverlay(): React.ReactElement | null {
             return false;
           }
         })();
-        if (!known || !verifyAppNotificationPermission(post.appId)) {
+        if (!isSystem && (!known || !verifyAppNotificationPermission(post.appId))) {
           Sevyn.log("NOTIFY drop post=" + postId + " app=" + post.appId);
         } else {
           const first = post.actions && post.actions[0];

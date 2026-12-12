@@ -38,6 +38,7 @@ import {
   DATA_DIR,
   LIBRARY_FILE,
   PHOTOS_DIR,
+  PICTURES_DIR,
   SCAN_MAX_DEPTH,
   SCAN_MAX_FILES,
   SCAN_MAX_LIST_CALLS,
@@ -105,10 +106,11 @@ function baseOf(path: string): string {
 /**
  * The photo library, scanned synchronously at mount (the Camera /
  * Files pattern — runCli at mount, never a blank window on a
- * throw). Roots: /data/photos, recursive to SCAN_MAX_DEPTH, plus
- * /data top-level files only — every other /data subdir is another
- * app's store, not the photo library. Bounded by call + file caps
- * so a huge /data cannot hang the mount.
+ * throw). Roots: /data/photos and /data/Pictures (where `sevyn
+ * screenshot` saves — gap unit 23), recursive to SCAN_MAX_DEPTH,
+ * plus /data top-level files only — every other /data subdir is
+ * another app's store, not the photo library. Bounded by call +
+ * file caps so a huge /data cannot hang the mount.
  */
 function scanPhotos(): PhotoFile[] {
   const found = new Map<string, PhotoFile>();
@@ -139,6 +141,7 @@ function scanPhotos(): PhotoFile[] {
   };
   try {
     listDir(PHOTOS_DIR, 0);
+    listDir(PICTURES_DIR, 0);
     // Depth == max: lists /data's files, never recurses into it.
     listDir(DATA_DIR, SCAN_MAX_DEPTH);
   } catch (e) {

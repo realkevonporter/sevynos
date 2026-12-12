@@ -27,6 +27,7 @@ import {
   isVideoName,
   matchesQuery,
   memoriesFor,
+  PICTURES_DIR,
   parseLibraryState,
   parsePhotoDate,
   quoteArg,
@@ -201,6 +202,20 @@ check("smartAlbums: favourites intersect, recents capped, screenshots, videos", 
     ["clip.mp4"],
   );
   assert.equal(byId.videos.cover, "/data/photos/clip.mp4");
+});
+
+check("PICTURES_DIR is the screenshot landing spot Photos scans", () => {
+  // Gap unit 23: `sevyn screenshot` saves to /data/Pictures (the
+  // Files sidebar's Pictures); Photos scans it as a library root so
+  // the shot lands in the Screenshots album above.
+  assert.equal(PICTURES_DIR, "/data/Pictures");
+  const shot = photo("Screenshot 2026-12-12 at 6.39.00.png", PICTURES_DIR);
+  const albums = smartAlbums([shot], []);
+  const screenshots = albums.find((a) => a.id === "screenshots");
+  assert.deepEqual(
+    screenshots.photos.map((p) => p.path),
+    ["/data/Pictures/Screenshot 2026-12-12 at 6.39.00.png"],
+  );
 });
 
 check("matchesQuery matches names and media-type keywords, not people", () => {

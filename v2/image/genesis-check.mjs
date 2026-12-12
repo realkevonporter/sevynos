@@ -4382,6 +4382,77 @@ async function main() {
     }
   }
 
+  // 1n. Screenshot verb (gap unit 23, audit row 49): type
+  // `screenshot` in the Terminal twice. Each run must exit 0 (the
+  // EXEC line is the verdict — the verb's stdout stays in the
+  // Terminal, so path=/PNG-magic/collision-suffix are proven
+  // host-side by v2/update/test-screenshot.py against a fake bridge;
+  // the second EXEC 0 here proves a second capture in the guest
+  // does not fail on the first file). The system notification must
+  // not be dropped by the overlay (no NOTIFY drop after the runs).
+  // Runs before §1j close / §1k lock: no sensitive surface is up, so
+  // the bridge capture must not refuse. The banner auto-dismisses
+  // (6.5 s); wait it out so §1j's pixel counts see a clean desktop.
+  {
+    // §1m may have left the Files window up over the Terminal.
+    await appdCmd(b, "CLOSE files", /APPD CLOSE (OK|FAIL) files/, 10000);
+    await sleep(1000);
+    const frame = await shot(b.qmp, join(OUT, "genesis-shot-screenshot-input.ppm"));
+    const header = findTermHeader(frame);
+    const pt = header ? inputPoint(frame, header) : null;
+    if (pt) {
+      await moveTo(pt.x, pt.y, W, H);
+      await sleep(300);
+      await click();
+      await sleep(300);
+    }
+    // Clear any stale fragment, as in the net-status typing above.
+    await key("ret");
+    await sleep(2000);
+    const shotSince = logLines(b.logPath).length;
+    await typeText("screenshot");
+    await key("ret");
+    const firstExec = await waitForLog(
+      b.logPath,
+      /EXEC sevyn screenshot -> 0/,
+      120000,
+      shotSince,
+    );
+    check(
+      "screenshot: `sevyn screenshot` runs in the guest (EXEC 0)",
+      !!firstExec,
+      firstExec
+        ? ""
+        : "no EXEC sevyn screenshot -> 0 — capture refused or Terminal never got focus",
+    );
+    // Let the first banner dismiss before typing again, so the keys
+    // cannot land on the overlay.
+    await sleep(8000);
+    const secondSince = logLines(b.logPath).length;
+    await typeText("screenshot");
+    await key("ret");
+    const secondExec = await waitForLog(
+      b.logPath,
+      /EXEC sevyn screenshot -> 0/,
+      120000,
+      secondSince,
+    );
+    check(
+      "screenshot: second run also captures (EXEC 0, no overwrite failure)",
+      !!secondExec,
+      secondExec ? "" : "no second EXEC sevyn screenshot -> 0",
+    );
+    await sleep(8000);
+    const dropped = logLines(b.logPath)
+      .slice(shotSince)
+      .some((l) => /NOTIFY drop/.test(l));
+    check(
+      "screenshot: system notification not dropped by the overlay",
+      !dropped,
+      dropped ? "NOTIFY drop in the log after the screenshot runs" : "",
+    );
+  }
+
   // 1j. Close: appd CLOSE ends the session, the window leaves the
   // screen, the Shell survives.
   const closeOk = await appdCmd(b, "CLOSE terminal", /APPD CLOSE OK terminal/);
