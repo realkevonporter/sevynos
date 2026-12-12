@@ -4,9 +4,9 @@
 // step entries (id + component); each step writes one field of the
 // shared OnboardingState, and Ready reads them all. At this head
 // the machine holds Hello -> Language -> Region & Keyboard ->
-// Accessibility -> Passcode -> Ready (6 dots); the remaining steps
-// slot in as one array entry each, in the LOCKED order (SPEC.md):
-// Wi-Fi, Terms, Sevyn ID, Appearance, Privacy.
+// Accessibility -> Wi-Fi -> Passcode -> Ready (7 dots); the
+// remaining steps slot in as one array entry each, in the LOCKED
+// order (SPEC.md): Terms, Sevyn ID, Appearance, Privacy.
 // The gate in Shell.tsx mounts this instead of the desktop until
 // onboardingCompleted is "1".
 //
@@ -64,6 +64,7 @@ import {
   A11Y_SETTINGS_KEYS,
   type AccessibilityState,
 } from "./OnboardingAccessibility";
+import { WifiStep } from "./OnboardingWifiStep";
 
 // The LOCKED 11-step order (SPEC.md). STEPS below is the
 // implemented prefix at this head; each step PR appends its entry
@@ -91,6 +92,7 @@ export type StepId =
   | "language"
   | "region"
   | "accessibility"
+  | "wifi"
   | "passcode"
   | "ready";
 
@@ -99,6 +101,7 @@ export const STEP_IDS: readonly StepId[] = [
   "language",
   "region",
   "accessibility",
+  "wifi",
   "passcode",
   "ready",
 ];
@@ -185,6 +188,7 @@ const SUB_SIZE = 15.5;
 const BUTTON_HEIGHT = 44;
 const HELLO_BUTTON_HEIGHT = 52;
 const SKIP_BUTTON_BG = "#374151";
+const DISABLED_BUTTON_BG = "#4b5563";
 
 // Mode-aware panel colours: the dark tint over frost, the light
 // panel rgba(246,248,253,.9) from the mockup.
@@ -380,6 +384,7 @@ export interface StepDef {
   hasContinue: boolean;
   /** Footer Continue label (Ready relabels it "Get Started"). */
   continueLabel: string;
+  canContinue?: (state: OnboardingState) => boolean;
 }
 
 // --- Steps ------------------------------------------------------
@@ -828,6 +833,13 @@ const STEPS: readonly StepDef[] = [
     continueLabel: STRINGS.continue,
   },
   {
+    id: "wifi",
+    component: WifiStep,
+    hasContinue: true,
+    continueLabel: STRINGS.continue,
+    canContinue: (s) => s.wifi !== "" && s.wifi !== "Offline",
+  },
+  {
     id: "passcode",
     component: PasscodeStep,
     hasContinue: false,
@@ -921,6 +933,7 @@ export function Onboarding(props: OnboardingProps): React.ReactElement {
 
   const step = STEPS[stepIndex];
   const StepComponent = step.component;
+  const canContinue = step.canContinue ? step.canContinue(state) : true;
   const accentResolved = resolveAccent(accent, mode);
   const stepProps: StepProps = {
     state,
@@ -1013,11 +1026,17 @@ export function Onboarding(props: OnboardingProps): React.ReactElement {
                     testID={
                       step.id === "ready" ? "onboarding-start" : "onboarding-continue"
                     }
-                    onPress={step.id === "ready" ? finish : next}
+                    onPress={() => {
+                      if (!canContinue) return;
+                      if (step.id === "ready") finish();
+                      else next();
+                    }}
                     style={{
                       height: BUTTON_HEIGHT,
                       paddingHorizontal: 20,
-                      backgroundColor: accentResolved.fill,
+                      backgroundColor: canContinue
+                        ? accentResolved.fill
+                        : DISABLED_BUTTON_BG,
                       borderRadius: BUTTON_HEIGHT / 2,
                       justifyContent: "center",
                       alignItems: "center",

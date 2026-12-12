@@ -280,10 +280,10 @@ function makeCtx(initial) {
     assert.equal(c.switches().length, 6, "six switch tracks");
     for (const sw of c.switches()) assert.equal(sw.color, SWITCH_OFF, "switch off");
   });
-  check("accessibility: footer Continue, 6 dots, current is step 4", () => {
+  check("accessibility: footer Continue, 7 dots, current is step 4", () => {
     assert.ok(c.texts().includes("Continue"), "Continue in the footer");
     assert.ok(c.texts().includes("Back"), "Back in the footer");
-    assert.equal(c.dots().length, 6, "6 dots with the new step");
+    assert.equal(c.dots().length, 7, "7 dots with the new step");
     const cur = c.dots().filter((d) => d.w === 20);
     assert.equal(cur.length, 1, "one current dot");
     assert.equal(c.dots().indexOf(cur[0]), 3, "current dot is the fourth");
@@ -348,6 +348,7 @@ function makeCtx(initial) {
   c.tapText("Magnifier");
   c.tapText("Sticky Keys");
   c.tapText("Continue");
+  c.tapText("Continue without Wi-Fi");
   check("continue: accessibility advances to the passcode pad", () => {
     assert.ok(
       c.settingsWrites.includes("sevyn settings set onboardingStep passcode"),
@@ -356,6 +357,7 @@ function makeCtx(initial) {
     assert.ok(c.texts().includes("Create a passcode"), "passcode title");
     assert.equal(c.padButtons().length, 11, "pad live");
   });
+  c.tapText("Back");
   c.tapText("Back");
   check("back: accessibility again, toggles kept (state, not just settings)", () => {
     assert.ok(c.texts().includes("Accessibility"), "accessibility title");
@@ -395,6 +397,7 @@ function makeCtx(initial) {
   c.tapText("Continue");
   c.tapText("Screen Reader");
   c.tapText("Continue");
+  c.tapText("Continue without Wi-Fi");
   c.enterCode("123456");
   c.enterCode("123456");
   check("ready: no Accessibility row (SPEC.md §11 — not in the summary)", () => {
