@@ -191,6 +191,10 @@ jobs:
             gstreamer1.0-plugins-good \
             gstreamer1.0-libav \
             wpasupplicant \
+            bluez \
+            dbus \
+            bluez-alsa-utils \
+            libasound2-plugin-bluez \
             iw \
             grub-efi-amd64-signed \
             grub-efi-amd64 \

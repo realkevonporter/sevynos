@@ -176,6 +176,18 @@
 #   metal the bootloader loads the ESP kernel, so an update that
 #   only lands in a slot would never boot. M7 proves the boot path.
 #
+# Bluetooth (2026-12-12): bluez (bluetoothd + bluetoothctl) + dbus
+# (dbus-daemon system bus — bluetoothd's transport; nothing else in
+# the image speaks D-Bus) + bluez-alsa (bluealsad + the ALSA
+# bluealsa PCM plugin audiod's A2DP route opens) staged with their
+# .so closure. Kernel modules bluetooth/btusb/btintel (+dep closure)
+# and the Intel ibt-* firmware (the GF65's Wireless-AC 9560 combo
+# chip) stage alongside iwlwifi. Init starts dbus-daemon,
+# bluetoothd, bluealsad (-p a2dp-source) and the `sevyn bt agent`
+# pairing agent; bonds persist in /data/bluetooth bind-mounted
+# onto /var/lib/bluetooth. `sevyn bt` (status/scan/pair/connect/
+# disconnect/list/power) drives it from Settings + Control Center.
+#
 # Tokrah is back in the build (W6, 2026-12-08): the "Tokrah (W6)"
 # section below bundles it in Fabric mode from TOKRAH_SRC (the CI
 # workflow clones the private repo with TOKRAH_READ_TOKEN) and stages
@@ -285,6 +297,26 @@ for f in "$SYSROOT/usr/sbin/wpa_supplicant" "$SYSROOT/usr/sbin/wpa_cli" \
          "$SYSROOT/usr/sbin/iw"; do
   if [ ! -f "$f" ]; then
     echo "error: missing $f (install wpasupplicant, iw)" >&2
+    exit 1
+  fi
+done
+# Bluetooth: bluetoothd + bluetoothctl (bluez), the system bus
+# (dbus-daemon + system.conf + the bluez/bluealsa bus policies),
+# bluealsad (bluez-alsa-utils) and its ALSA plugin
+# (libasound2-plugin-bluez) + ALSA config snippet. Fail loudly —
+# a silently Bluetooth-less image is exactly the SOON-toggle bug
+# this staging replaces.
+for f in "$SYSROOT/usr/libexec/bluetooth/bluetoothd" \
+         "$SYSROOT/usr/bin/bluetoothctl" \
+         "$SYSROOT/usr/bin/dbus-daemon" \
+         "$SYSROOT/usr/share/dbus-1/system.conf" \
+         "$SYSROOT/usr/share/dbus-1/system.d/bluetooth.conf" \
+         "$SYSROOT/usr/share/dbus-1/system.d/bluealsa.conf" \
+         "$SYSROOT/usr/bin/bluealsa" \
+         "$SYSROOT/usr/lib/x86_64-linux-gnu/alsa-lib/libasound_module_pcm_bluealsa.so" \
+         "$SYSROOT/etc/alsa/conf.d/20-bluealsa.conf"; do
+  if [ ! -f "$f" ]; then
+    echo "error: missing $f (install bluez, dbus, bluez-alsa-utils, libasound2-plugin-bluez)" >&2
     exit 1
   fi
 done
@@ -1178,6 +1210,12 @@ python3 "$ROOT/image/copy-closure.py" \
   "$SYSROOT/usr/sbin/wpa_supplicant:/usr/sbin/wpa_supplicant" \
   "$SYSROOT/usr/sbin/wpa_cli:/usr/sbin/wpa_cli" \
   "$SYSROOT/usr/sbin/iw:/usr/sbin/iw" \
+  "$SYSROOT/usr/libexec/bluetooth/bluetoothd:/usr/libexec/bluetooth/bluetoothd" \
+  "$SYSROOT/usr/bin/bluetoothctl:/usr/bin/bluetoothctl" \
+  "$SYSROOT/usr/bin/dbus-daemon:/usr/bin/dbus-daemon" \
+  "$SYSROOT/usr/bin/bluealsa:/usr/bin/bluealsa" \
+  "$SYSROOT/usr/lib/x86_64-linux-gnu/alsa-lib/libasound_module_pcm_bluealsa.so:/usr/lib/x86_64-linux-gnu/alsa-lib/libasound_module_pcm_bluealsa.so" \
+  "$SYSROOT/usr/lib/x86_64-linux-gnu/alsa-lib/libasound_module_ctl_bluealsa.so:/usr/lib/x86_64-linux-gnu/alsa-lib/libasound_module_ctl_bluealsa.so" \
   "$SYSROOT/usr/sbin/sgdisk:/usr/sbin/sgdisk" \
   "$SYSROOT/usr/sbin/mkfs.vfat:/usr/sbin/mkfs.vfat" \
   "$SYSROOT/usr/sbin/mkfs.ext4:/usr/sbin/mkfs.ext4" \
@@ -1335,6 +1373,49 @@ fi
 if ! grep -q '^audio:' "$STAGE/etc/group"; then
   printf 'audio:x:29:\n' >>"$STAGE/etc/group"
 fi
+
+# Bluetooth config: the system-bus config + policies (bluetoothd
+# and bluealsad own org.bluez / org.bluealsa on it), bluetoothd's
+# main.conf (SevynOS name, AutoEnable so the adapter powers up at
+# boot, DiscoverableTimeout 0 is NOT set — the box is not
+# discoverable by default; pairing is outbound from Settings, or
+# inbound only while Settings' Bluetooth pane holds the
+# allow-pairing marker), and the bluealsa ALSA snippet (defines
+# pcm.bluealsa, the device audiod's ROUTE opens). dbus-daemon
+# drops to the messagebus user named in system.conf, so that user
+# + group must exist in the image (the audio-group lesson above).
+mkdir -p "$STAGE/usr/share/dbus-1/system.d" "$STAGE/etc/dbus-1/system.d" \
+         "$STAGE/etc/bluetooth" "$STAGE/etc/alsa/conf.d" \
+         "$STAGE/var/lib/bluetooth" "$STAGE/run/dbus"
+cp "$SYSROOT/usr/share/dbus-1/system.conf" "$STAGE/usr/share/dbus-1/system.conf"
+cp "$SYSROOT/usr/share/dbus-1/system.d/bluetooth.conf" "$STAGE/usr/share/dbus-1/system.d/bluetooth.conf"
+cp "$SYSROOT/usr/share/dbus-1/system.d/bluealsa.conf" "$STAGE/usr/share/dbus-1/system.d/bluealsa.conf"
+cp "$SYSROOT/etc/alsa/conf.d/20-bluealsa.conf" "$STAGE/etc/alsa/conf.d/20-bluealsa.conf"
+cat >"$STAGE/etc/bluetooth/main.conf" <<'BTEOF'
+[General]
+Name = SevynOS
+Class = 0x000100
+DiscoverableTimeout = 0
+PairableTimeout = 0
+[Policy]
+AutoEnable = true
+BTEOF
+if ! grep -q '^messagebus:' "$STAGE/etc/group"; then
+  printf 'messagebus:x:106:\n' >>"$STAGE/etc/group"
+fi
+if [ ! -f "$STAGE/etc/passwd" ]; then
+  printf 'root:x:0:0:root:/root:/bin/sh\n' >"$STAGE/etc/passwd"
+fi
+if ! grep -q '^messagebus:' "$STAGE/etc/passwd"; then
+  printf 'messagebus:x:106:106:System Message Bus:/nonexistent:/usr/sbin/nologin\n' >>"$STAGE/etc/passwd"
+fi
+for f in "$STAGE/usr/libexec/bluetooth/bluetoothd" "$STAGE/usr/bin/bluetoothctl" \
+         "$STAGE/usr/bin/dbus-daemon" "$STAGE/usr/bin/bluealsa" \
+         "$STAGE/usr/share/dbus-1/system.conf" \
+         "$STAGE/usr/lib/x86_64-linux-gnu/alsa-lib/libasound_module_pcm_bluealsa.so"; do
+  [ -e "$f" ] || { echo "error: Bluetooth staging incomplete: $f missing" >&2; exit 1; }
+done
+echo "bluetooth staged: bluetoothd + bluetoothctl + dbus-daemon + bluealsa + ALSA plugin + config"
 
 # M11: the bootloader files the installer stages onto the new ESP.
 # (The .signed names are the signed binaries; the installer expects
@@ -1866,6 +1947,12 @@ fi
 # udp_tunnel, ip6_udp_tunnel, libchacha20poly1305,
 # curve25519-x86_64) resolves via modinfo. The build fails loudly
 # if the module is absent — that is the verification.
+# Bluetooth: bluetooth (core) + btusb (the GF65's Intel 9560 combo
+# chip presents Bluetooth over USB) + btintel (its firmware loader;
+# ibt-* firmware staged by stage-firmware.py) + btrtl/btbcm (the
+# Realtek/Broadcom USB dongles a desktop might carry). The dep
+# closure (rfkill, ecdh_generic, ...) resolves via modinfo; the
+# build fails loudly if any is absent.
 # dGPU (nouveau): the GF65's HDMI port is wired to the NVIDIA dGPU
 # (GTX 16-series, TU116/TU117) — the Intel card only has the
 # internal panel, so without this there is no second /dev/dri/card*
@@ -1887,6 +1974,7 @@ python3 "$ROOT/image/stage-modules.py" "$SYSROOT" "$kernel_version" "$STAGE" \
   nls_iso8859-1 nls_utf8 \
   exfat ntfs3 \
   usb-storage uas sd_mod \
+  bluetooth btusb btintel btrtl btbcm \
   wireguard
 
 # M7: firmware for the real hardware (stage-firmware.py decompresses
@@ -2191,6 +2279,33 @@ for iface in $(ls /sys/class/net/ 2>/dev/null | grep -v '^lo$'); do
     ;;
   esac
 done
+# Bluetooth: the system bus, bluetoothd, bluealsad (A2DP source for
+# audiod's bluealsa route) and the pairing agent. Bonds persist:
+# /data/bluetooth bind-mounts onto /var/lib/bluetooth before
+# bluetoothd starts (the apps-dir pattern), so pairings survive a
+# reboot; without a data disk they are volatile and the log says
+# so. Everything is best-effort — QEMU has no adapter, bluetoothd
+# idles, and `sevyn bt status` reports the clean no-hardware
+# state. AutoEnable (main.conf) powers the adapter when found.
+mkdir -p /run/dbus /var/lib/bluetooth /data/logs
+if [ -n "$DATA_MOUNTED" ]; then
+  mkdir -p /data/bluetooth
+  chmod 0700 /data/bluetooth 2>/dev/null || true
+  /bin/busybox mount -o bind /data/bluetooth /var/lib/bluetooth 2>/dev/null \
+    && echo "BT init: bonds persistent (/data/bluetooth)" \
+    || echo "BT init: WARNING bonds bind-mount failed - pairings will NOT survive a reboot"
+else
+  echo "BT init: WARNING no data disk - pairings will NOT survive a reboot"
+fi
+/usr/bin/dbus-daemon --system --fork 2>/data/logs/dbus.log \
+  && echo "BT init: dbus system bus started" \
+  || echo "BT init: dbus-daemon failed (continuing without Bluetooth)"
+/usr/libexec/bluetooth/bluetoothd >/data/logs/bluetoothd.log 2>&1 &
+echo "BT init: bluetoothd started @ $(cut -d" " -f1 /proc/uptime)s"
+/usr/bin/bluealsa -p a2dp-source >/data/logs/bluealsa.log 2>&1 &
+echo "BT init: bluealsad started (a2dp-source)"
+/usr/local/bin/sevyn bt agent >/data/logs/bluetooth-agent.log 2>&1 &
+echo "BT init: pairing agent started"
 # Network for the updater + the browser: DHCP (M7). udhcpc runs on
 # the first non-lo interface that gets a lease — ethernet-named
 # interfaces first (eth0 in QEMU, enp* on the GF65's wired LAN),

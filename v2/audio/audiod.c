@@ -59,6 +59,17 @@
  *                     TAP replaces the old. A subscriber that
  *                     stops reading is dropped, never stalls
  *                     playback.
+ *   ROUTE default     output to the built-in device
+ *   ROUTE bluetooth <addr>
+ *                     output to a paired A2DP sink (the bluealsa
+ *                     ALSA device; `sevyn bt connect` drives this
+ *                     when an audio sink connects, `sevyn bt
+ *                     disconnect` routes back). Applies to the
+ *                     next playback/live/video open — a track
+ *                     already playing finishes on its device.
+ *                     Mic capture always stays on the built-in
+ *                     device (HFP headset mic is a follow-up).
+ *                     STATUS reports outputRoute/outputDevice.
  *   SHUTDOWN          clean exit (tests)
  *
  * Error codes are stable strings the RN layer switches on:
@@ -132,6 +143,22 @@
 
 static const char *g_sock_path = DEFAULT_SOCK;
 static const char *g_device = DEFAULT_DEVICE;
+/* Output routing (Bluetooth A2DP): when g_route_bluetooth_addr is
+ * non-empty, playback/live/video opens use the bluealsa ALSA device
+ * for that sink instead of g_device. Guarded by g_route_mu; opens
+ * copy the device string out under the lock. */
+static pthread_mutex_t g_route_mu = PTHREAD_MUTEX_INITIALIZER;
+static char g_route_bluetooth_addr[18] = "";
+
+static void current_output_device(char *buf, size_t cap) {
+  pthread_mutex_lock(&g_route_mu);
+  if (g_route_bluetooth_addr[0] != '\0')
+    snprintf(buf, cap, "bluealsa:DEV=%s,PROFILE=a2dp",
+             g_route_bluetooth_addr);
+  else
+    snprintf(buf, cap, "%s", g_device);
+  pthread_mutex_unlock(&g_route_mu);
+}
 static int g_card = -1;       /* probed card for g_device (-1: none) */
 static volatile sig_atomic_t g_shutting_down = 0;
 static int g_listen_fd = -1;
@@ -337,9 +364,11 @@ static double state_duration_sec_locked(void) {
 static int alsa_open(snd_pcm_t **out, const audio_format_info_t *info, char *err,
                      size_t err_cap) {
   snd_pcm_t *pcm = NULL;
-  int rc = snd_pcm_open(&pcm, g_device, SND_PCM_STREAM_PLAYBACK, 0);
+  char device[96];
+  current_output_device(device, sizeof(device));
+  int rc = snd_pcm_open(&pcm, device, SND_PCM_STREAM_PLAYBACK, 0);
   if (rc < 0) {
-    snprintf(err, err_cap, "cannot open audio device %s: %s", g_device,
+    snprintf(err, err_cap, "cannot open audio device %s: %s", device,
              snd_strerror(rc));
     return -1;
   }
@@ -811,9 +840,11 @@ static int mic_open_capture(snd_pcm_t **out, int *rate_out, char *err,
  * Returns 0 with *out set, or -1 with err filled. */
 static int live_open_playback(snd_pcm_t **out, char *err, size_t err_cap) {
   snd_pcm_t *pcm = NULL;
-  int rc = snd_pcm_open(&pcm, g_device, SND_PCM_STREAM_PLAYBACK, 0);
+  char device[96];
+  current_output_device(device, sizeof(device));
+  int rc = snd_pcm_open(&pcm, device, SND_PCM_STREAM_PLAYBACK, 0);
   if (rc < 0) {
-    snprintf(err, err_cap, "cannot open audio device %s: %s", g_device,
+    snprintf(err, err_cap, "cannot open audio device %s: %s", device,
              snd_strerror(rc));
     return -1;
   }
@@ -1425,6 +1456,11 @@ static void status_json_locked(char *out, size_t cap) {
   uint64_t video_frames = g_live.video_frames;
   uint64_t video_underruns = g_live.video_underruns;
   pthread_mutex_unlock(&g_live.mu);
+  char route_addr[18];
+  pthread_mutex_lock(&g_route_mu);
+  snprintf(route_addr, sizeof(route_addr), "%s", g_route_bluetooth_addr);
+  pthread_mutex_unlock(&g_route_mu);
+  const char *route_name = route_addr[0] != '\0' ? "bluetooth" : "default";
   if (g_st.path != NULL) {
     snprintf(out, cap,
              "{\"ok\":true,\"available\":%s,\"playing\":%s,\"paused\":%s,"
@@ -1435,7 +1471,8 @@ static void status_json_locked(char *out, size_t cap) {
              "\"micStreaming\":%s,\"micRate\":%d,\"micFrames\":%llu,"
              "\"liveStreaming\":%s,\"liveFrames\":%llu,\"liveUnderruns\":%llu,"
              "\"videoStreaming\":%s,\"videoFrames\":%llu,\"videoUnderruns\":%llu,"
-             "\"output\":\"%s\",\"castTap\":%s}\n",
+             "\"output\":\"%s\",\"castTap\":%s,"
+             "\"outputRoute\":\"%s\",\"outputDevice\":\"%s\"}\n",
              g_st.device_available ? "true" : "false",
              g_st.playing ? "true" : "false", g_st.paused ? "true" : "false",
              state_position_sec_locked(), state_duration_sec_locked(), g_st.volume,
@@ -1450,7 +1487,7 @@ static void status_json_locked(char *out, size_t cap) {
              (unsigned long long)video_frames,
              (unsigned long long)video_underruns,
              g_st.output_mode == 1 ? "cast" : g_st.output_mode == 2 ? "both" : "local",
-             g_tap_fd >= 0 ? "true" : "false");
+             g_tap_fd >= 0 ? "true" : "false", route_name, route_addr);
   } else {
     snprintf(out, cap,
              "{\"ok\":true,\"available\":%s,\"playing\":false,\"paused\":false,"
@@ -1459,7 +1496,8 @@ static void status_json_locked(char *out, size_t cap) {
              "\"micStreaming\":%s,\"micRate\":%d,\"micFrames\":%llu,"
              "\"liveStreaming\":%s,\"liveFrames\":%llu,\"liveUnderruns\":%llu,"
              "\"videoStreaming\":%s,\"videoFrames\":%llu,\"videoUnderruns\":%llu,"
-             "\"output\":\"%s\",\"castTap\":%s}\n",
+             "\"output\":\"%s\",\"castTap\":%s,"
+             "\"outputRoute\":\"%s\",\"outputDevice\":\"%s\"}\n",
              g_st.device_available ? "true" : "false", g_st.volume,
              g_st.mixer_volume, err_esc,
              mic_streaming ? "true" : "false", mic_rate,
@@ -1471,7 +1509,7 @@ static void status_json_locked(char *out, size_t cap) {
              (unsigned long long)video_frames,
              (unsigned long long)video_underruns,
              g_st.output_mode == 1 ? "cast" : g_st.output_mode == 2 ? "both" : "local",
-             g_tap_fd >= 0 ? "true" : "false");
+             g_tap_fd >= 0 ? "true" : "false", route_name, route_addr);
   }
 }
 
@@ -1936,6 +1974,46 @@ static void cmd_scan(const char *dir_arg, char *out, size_t cap) {
   snprintf(out + used, cap - used, "]}\n");
 }
 
+/* ROUTE — output routing (see the protocol comment). The address
+ * is validated as a MAC here too: it lands in an ALSA device
+ * string, so nothing but hex octets may pass. */
+static void cmd_route(const char *arg, char *out, size_t cap) {
+  if (arg != NULL && strcmp(arg, "default") == 0) {
+    pthread_mutex_lock(&g_route_mu);
+    g_route_bluetooth_addr[0] = '\0';
+    pthread_mutex_unlock(&g_route_mu);
+    log_line("route: output -> default (%s)", g_device);
+    cmd_status(out, cap);
+    return;
+  }
+  if (arg != NULL && strncmp(arg, "bluetooth ", 10) == 0) {
+    const char *addr = arg + 10;
+    bool valid = strlen(addr) == 17;
+    for (int i = 0; valid && i < 17; i++) {
+      if (i % 3 == 2)
+        valid = addr[i] == ':';
+      else
+        valid = (addr[i] >= '0' && addr[i] <= '9') ||
+                (addr[i] >= 'a' && addr[i] <= 'f') ||
+                (addr[i] >= 'A' && addr[i] <= 'F');
+    }
+    if (!valid) {
+      fail_json(out, cap, "bad-argument",
+                "ROUTE bluetooth requires a MAC address");
+      return;
+    }
+    pthread_mutex_lock(&g_route_mu);
+    snprintf(g_route_bluetooth_addr, sizeof(g_route_bluetooth_addr), "%s",
+             addr);
+    pthread_mutex_unlock(&g_route_mu);
+    log_line("route: output -> bluetooth %s (A2DP via bluealsa)", addr);
+    cmd_status(out, cap);
+    return;
+  }
+  fail_json(out, cap, "bad-argument",
+            "ROUTE requires: default | bluetooth <addr>");
+}
+
 /* Returns 1 when the daemon should exit after replying. */
 static int dispatch_line(const char *line, char *out, size_t cap) {
   /* Split command + argument on the first space. */
@@ -1989,6 +2067,8 @@ static int dispatch_line(const char *line, char *out, size_t cap) {
     cmd_videostart(out, cap);
   else if (strcmp(cmd, "VIDEOSTOP") == 0)
     cmd_videostop(out, cap);
+  else if (strcmp(cmd, "ROUTE") == 0)
+    cmd_route(arg, out, cap);
   else if (strcmp(cmd, "SHUTDOWN") == 0) {
     snprintf(out, cap, "{\"ok\":true}\n");
     return 1;

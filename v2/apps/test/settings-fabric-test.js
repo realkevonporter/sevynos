@@ -2,7 +2,7 @@
 //
 // Pins the parts of the Settings RN rebuild that must not drift:
 // the manifest (fabric renderer, cli.exec + status.read,
-// singleInstance), the 16-pane nav in its 5 groups, the
+// singleInstance), the 17-pane nav in its 5 groups, the
 // `settings.section` deep-link key, the AppRegistry identity, and
 // the secret-field coverage — every API-key/password field goes
 // through SecretField (eye toggle, masked by default) and no raw
@@ -41,13 +41,14 @@ assert(
 const settings = read(path.join(dir, "Settings.tsx"));
 const secret = read(path.join(dir, "SecretField.tsx"));
 
-// 16 panes, 5 groups, in the reconciler order.
+// 17 panes, 5 groups, in the reconciler order.
 const paneIds = [
   "about",
   "datetime",
   "channel",
   "code",
   "wifi",
+  "bluetooth",
   "relay",
   "ai",
   "agent",
@@ -109,8 +110,11 @@ const secretUses = settings.split("<SecretField").length - 1;
 assert(secretUses === 6, "six SecretField sites, got " + secretUses);
 
 // CLI parity: every sevyn command literal in the port exists in
-// the reconciler Settings.tsx.
+// the reconciler Settings.tsx — or, for verbs newer than the
+// reconciler app (Bluetooth, 2026-12-12), in the CLI's own usage
+// text in v2/update/sevyn.c. Either way: no invented verbs.
 const legacy = read(path.join(src, "Settings.tsx"));
+const cliUsage = read(path.resolve(__dirname, "..", "..", "update", "sevyn.c"));
 function sevynCommands(text) {
   const out = new Set();
   for (const m of text.matchAll(/"(sevyn [a-z][^"]*)"/g)) {
@@ -120,7 +124,10 @@ function sevynCommands(text) {
   return out;
 }
 for (const cmd of sevynCommands(settings)) {
-  assert(legacy.includes('"' + cmd), "CLI verb at parity: " + cmd);
+  assert(
+    legacy.includes('"' + cmd) || cliUsage.includes(cmd.split(" ").slice(0, 3).join(" ")),
+    "CLI verb at parity: " + cmd,
+  );
 }
 
 console.log("settings fabric: manifest, nav, deep-link, secrets, CLI parity ok");

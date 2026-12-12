@@ -475,6 +475,23 @@ static void print_usage(FILE *f)
             "  sevyn net wifi log [n]      show the last n lines\n"
             "                              (default 200) of the\n"
             "                              supplicant debug log\n"
+            "  sevyn bt status           Bluetooth power, adapter,\n"
+            "                              connected count\n"
+            "  sevyn bt scan [seconds]   discover nearby devices\n"
+            "                              (default 8s), then list\n"
+            "  sevyn bt list             known devices with paired/\n"
+            "                              connected flags\n"
+            "  sevyn bt pair <addr>      pair + trust + connect\n"
+            "                              (passkey auto-confirmed:\n"
+            "                              the tap is the consent)\n"
+            "  sevyn bt connect <addr>   connect a paired device\n"
+            "                              (A2DP sinks take over audio)\n"
+            "  sevyn bt disconnect [addr] disconnect one, or all\n"
+            "  sevyn bt forget <addr>    unpair + remove a device\n"
+            "  sevyn bt power on|off     turn the radio on or off\n"
+            "  sevyn bt agent            pairing agent (init runs it;\n"
+            "                              confirms only while the\n"
+            "                              allow-pairing marker exists)\n"
             "  sevyn tailscale up --login-server <url>\n"
             "                              join a tailnet (--authkey <key> or\n"
             "                              --file <path> first; --confirm; the\n"
@@ -12041,6 +12058,750 @@ static int cmd_net_wifi(int argc, char **argv)
     return usage();
 }
 
+
+/* ------------------------------------------------------------------ */
+/* bt — Bluetooth via BlueZ (bluetoothd + bluetoothctl).               */
+/*                                                                      */
+/* The Settings Bluetooth pane and the Control Center toggle drive    */
+/* these verbs, exactly as Settings drives `sevyn net wifi`: the CLI  */
+/* shells out to the staged bluetoothctl (argv, never a shell — the   */
+/* run_capture helper) and prints key: value lines the UI parses.     */
+/* bluetoothd owns the adapter over the system D-Bus (init starts     */
+/* dbus-daemon, bluetoothd, bluealsad and `sevyn bt agent`); bonds    */
+/* persist in /var/lib/bluetooth, bind-mounted from                  */
+/* /data/bluetooth so pairings survive a reboot.                      */
+/*                                                                      */
+/* Pairing needs an agent: `pair` runs bluetoothctl interactively     */
+/* with a KeyboardDisplay agent and auto-confirms the passkey — the   */
+/* user just tapped Pair in Settings, that tap IS the consent, and    */
+/* the passkey is printed so it can be compared with the device.      */
+/* Incoming (unsolicited) pairing requests land on the long-running   */
+/* `sevyn bt agent` init starts: it confirms ONLY while the           */
+/* /data/bluetooth/allow-pairing marker exists (Settings creates it   */
+/* while its Bluetooth pane is open), and rejects otherwise — a       */
+/* device cannot pair itself to a SevynOS box nobody is looking at.   */
+/*                                                                      */
+/* Audio: connecting an A2DP sink (Audio Sink UUID in `info`) routes  */
+/* audiod's output to it (`ROUTE bluetooth <addr>` — audiod opens     */
+/* the bluealsa ALSA device); disconnecting routes back to default.   */
+/* QEMU has no Bluetooth adapter, so status there prints the clean    */
+/* no-hardware state and exits 1, like wifi.                          */
+/*                                                                      */
+/* Test hooks (the SEVYN_WPA_CLI pattern): SEVYN_BLUETOOTHCTL points  */
+/* at a mock bluetoothctl, SEVYN_BT_ALLOW_PAIRING at a temp marker,   */
+/* SEVYN_BT_TIMEOUT_MS shrinks the interactive waits — see            */
+/* v2/update/test-bluetooth.py.                                       */
+
+#define BT_ALLOW_PAIRING_PATH "/data/bluetooth/allow-pairing"
+#define BT_AUDIO_SINK_UUID "0000110b"
+
+static const char *bluetoothctl_path(void)
+{
+    return env_or("SEVYN_BLUETOOTHCTL", "/usr/bin/bluetoothctl");
+}
+
+static int bt_timeout_ms(int dflt)
+{
+    const char *v = getenv("SEVYN_BT_TIMEOUT_MS");
+    if (v && *v) {
+        int n = atoi(v);
+        if (n > 0)
+            return n;
+    }
+    return dflt;
+}
+
+/* A Bluetooth address: six hex octets, colon-separated. */
+static int bt_valid_addr(const char *s)
+{
+    if (!s || strlen(s) != 17)
+        return 0;
+    for (int i = 0; i < 17; i++) {
+        if (i % 3 == 2) {
+            if (s[i] != ':')
+                return 0;
+        } else if (!isxdigit((unsigned char)s[i])) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Strip ANSI escape sequences + carriage returns in place:
+ * bluetoothctl decorates its interactive output, and the parsers
+ * below want plain lines. */
+static void bt_strip_ansi(char *s)
+{
+    char *r = s, *w = s;
+    while (*r) {
+        if (*r == '\x1b' && r[1] == '[') {
+            r += 2;
+            while (*r && !isalpha((unsigned char)*r))
+                r++;
+            if (*r)
+                r++;
+            continue;
+        }
+        if (*r == '\r') {
+            r++;
+            continue;
+        }
+        *w++ = *r++;
+    }
+    *w = '\0';
+}
+
+/* `bluetoothctl <args...>` with stdout captured + ANSI stripped.
+ * args is a NULL-terminated list of at most 4 extra arguments.
+ * Returns the exit code (-1 spawn failure); *out is malloc'd. */
+static int bt_ctl(char **out, const char **args)
+{
+    char *argv[8];
+    argv[0] = (char *)bluetoothctl_path();
+    int n = 1;
+    for (int i = 0; args[i] && n < 7; i++)
+        argv[n++] = (char *)args[i];
+    argv[n] = NULL;
+    int rc = run_capture_quiet(argv, out);
+    if (*out)
+        bt_strip_ansi(*out);
+    return rc;
+}
+
+/* One `Key: value` field from bluetoothctl show/info output.
+ * Copies the value into out, returns 1 when found. */
+static int bt_field(const char *text, const char *key, char *out, size_t cap)
+{
+    size_t klen = strlen(key);
+    const char *p = text;
+    while (p && *p) {
+        const char *eol = strchr(p, '\n');
+        size_t llen = eol ? (size_t)(eol - p) : strlen(p);
+        const char *s = p;
+        while (llen > 0 && (*s == ' ' || *s == '\t')) {
+            s++;
+            llen--;
+        }
+        if (llen > klen + 1 && strncmp(s, key, klen) == 0 &&
+            s[klen] == ':' && s[klen + 1] == ' ') {
+            size_t vlen = llen - klen - 2;
+            if (vlen >= cap)
+                vlen = cap - 1;
+            memcpy(out, s + klen + 2, vlen);
+            out[vlen] = '\0';
+            return 1;
+        }
+        p = eol ? eol + 1 : NULL;
+    }
+    return 0;
+}
+
+/* Is there a controller at all? `bluetoothctl show` exits non-zero
+ * (or prints "No default controller available") without one. On
+ * success *show_out gets the show text (malloc'd, caller frees). */
+static int bt_controller(char **show_out)
+{
+    char *out = NULL;
+    int rc = bt_ctl(&out, (const char *[]){"show", NULL});
+    if (rc != 0 || !out || !strstr(out, "Controller")) {
+        free(out);
+        *show_out = NULL;
+        return 0;
+    }
+    *show_out = out;
+    return 1;
+}
+
+static int bt_no_hardware(void)
+{
+    printf("available: no\npower: off\n");
+    fprintf(stderr, "error: no Bluetooth controller on this device\n");
+    return 1;
+}
+
+/* Tell statusd the power state (the Control Center toggle reads the
+ * `bluetooth` key from the status store — the volume/wifi pattern).
+ * Best-effort: no statusd (host tests) is not an error. */
+static void bt_announce_power(int on)
+{
+    int fd = connect_sock("SEVYN_STATUS_SOCK", STATUS_SOCK);
+    if (fd < 0)
+        return;
+    char cmd[64];
+    snprintf(cmd, sizeof(cmd), "SET bluetooth %s", on ? "on" : "off");
+    send_line(fd, cmd);
+    close(fd);
+}
+
+/* Route audiod's output: addr != NULL -> that A2DP sink, NULL ->
+ * the default (built-in) device. Best-effort — a connect that
+ * cannot route audio still connected; the caller reports which. */
+static int bt_audio_route(const char *addr)
+{
+    int fd = connect_audio();
+    if (fd < 0)
+        return -1;
+    char cmd[96];
+    if (addr)
+        snprintf(cmd, sizeof(cmd), "ROUTE bluetooth %s", addr);
+    else
+        snprintf(cmd, sizeof(cmd), "ROUTE default");
+    int rc = -1;
+    if (send_line(fd, cmd) == 0) {
+        char reply[1024];
+        if (read_line(fd, reply, sizeof(reply)) > 0 &&
+            strncmp(reply, "{\"ok\":true", 10) == 0)
+            rc = 0;
+    }
+    close(fd);
+    return rc;
+}
+
+/* Does this device offer an A2DP sink? (`info` lists service
+ * UUIDs; Audio Sink is 0000110b-0000-1000-8000-00805f9b34fb.) */
+static int bt_is_audio_sink(const char *addr)
+{
+    char *out = NULL;
+    int rc = bt_ctl(&out, (const char *[]){"info", addr, NULL});
+    int sink = rc == 0 && out && strstr(out, BT_AUDIO_SINK_UUID) != NULL;
+    free(out);
+    return sink;
+}
+
+/* ---- interactive bluetoothctl session (pairing + agent) ---------- */
+/* bluetoothctl only registers a pairing agent in interactive mode,   */
+/* so pair/agent drive it over pipes: commands in, output watched     */
+/* for passkey prompts ("(yes/no)") and result markers.               */
+
+typedef struct {
+    pid_t pid;
+    int to_child;
+    int from_child;
+    char *buf;      /* everything read so far (ANSI-stripped) */
+    size_t len, cap;
+    size_t answered; /* prompts before this offset already answered */
+} bt_session;
+
+static int bt_session_start(bt_session *s)
+{
+    int in_pipe[2], out_pipe[2];
+    if (pipe(in_pipe) != 0 || pipe(out_pipe) != 0)
+        return -1;
+    pid_t pid = fork();
+    if (pid < 0)
+        return -1;
+    if (pid == 0) {
+        dup2(in_pipe[0], STDIN_FILENO);
+        dup2(out_pipe[1], STDOUT_FILENO);
+        dup2(out_pipe[1], STDERR_FILENO);
+        close(in_pipe[0]);
+        close(in_pipe[1]);
+        close(out_pipe[0]);
+        close(out_pipe[1]);
+        execlp(bluetoothctl_path(), bluetoothctl_path(),
+               "--agent=KeyboardDisplay", (char *)NULL);
+        _exit(127);
+    }
+    close(in_pipe[0]);
+    close(out_pipe[1]);
+    s->pid = pid;
+    s->to_child = in_pipe[1];
+    s->from_child = out_pipe[0];
+    s->cap = 65536;
+    s->len = 0;
+    s->answered = 0;
+    s->buf = malloc(s->cap);
+    if (!s->buf)
+        return -1;
+    s->buf[0] = '\0';
+    return 0;
+}
+
+static void bt_session_send(bt_session *s, const char *cmd)
+{
+    (void)!write(s->to_child, cmd, strlen(cmd));
+    (void)!write(s->to_child, "\n", 1);
+}
+
+/* Read whatever is available for up to timeout_ms, appending to the
+ * session buffer. Returns 1 when new data arrived, 0 on timeout,
+ * -1 when the child closed its output. */
+static int bt_session_pump(bt_session *s, int timeout_ms)
+{
+    struct pollfd pfd = {.fd = s->from_child, .events = POLLIN};
+    int rc = poll(&pfd, 1, timeout_ms);
+    if (rc <= 0)
+        return 0;
+    if (s->len + 4096 >= s->cap) {
+        /* Keep the tail: markers we watch for are recent. */
+        size_t keep = s->cap / 2;
+        memmove(s->buf, s->buf + (s->len - keep), keep);
+        s->len = keep;
+        s->answered = s->answered > keep ? s->answered - keep : 0;
+    }
+    ssize_t n = read(s->from_child, s->buf + s->len, 4096);
+    if (n <= 0)
+        return -1;
+    s->len += (size_t)n;
+    s->buf[s->len] = '\0';
+    bt_strip_ansi(s->buf);
+    s->len = strlen(s->buf);
+    return 1;
+}
+
+/* Answer any unanswered "(yes/no)" passkey prompt: yes when
+ * confirm != 0, no otherwise. Returns the number answered. The
+ * prompt text (with the passkey) is echoed to stdout first, so the
+ * user can compare it with the device's display. */
+static int bt_session_answer_prompts(bt_session *s, int confirm)
+{
+    int answered = 0;
+    const char *p;
+    while ((p = strstr(s->buf + s->answered, "(yes/no)")) != NULL) {
+        /* Echo the prompt line. */
+        const char *line = p;
+        while (line > s->buf && line[-1] != '\n')
+            line--;
+        printf("pairing request: %.*s\n", (int)(p + 8 - line), line);
+        fflush(stdout);
+        bt_session_send(s, confirm ? "yes" : "no");
+        s->answered = (size_t)(p + 8 - s->buf);
+        answered++;
+    }
+    return answered;
+}
+
+static void bt_session_end(bt_session *s)
+{
+    bt_session_send(s, "quit");
+    close(s->to_child);
+    close(s->from_child);
+    int status = 0;
+    while (waitpid(s->pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    free(s->buf);
+}
+
+/* Wait until one of the markers appears in the session output (or
+ * the timeout / child exit). Passkey prompts are auto-confirmed —
+ * pair is user-initiated. Returns the marker index, or -1. */
+static int bt_session_wait(bt_session *s, const char **markers, int n_markers,
+                           int timeout_ms)
+{
+    int waited = 0;
+    for (;;) {
+        for (int i = 0; i < n_markers; i++)
+            if (strstr(s->buf, markers[i]))
+                return i;
+        if (waited >= timeout_ms)
+            return -1;
+        int step = timeout_ms - waited < 200 ? timeout_ms - waited : 200;
+        int rc = bt_session_pump(s, step);
+        waited += step;
+        if (rc < 0) {
+            for (int i = 0; i < n_markers; i++)
+                if (strstr(s->buf, markers[i]))
+                    return i;
+            return -1;
+        }
+        bt_session_answer_prompts(s, 1);
+    }
+}
+
+/* ---- verbs -------------------------------------------------------- */
+
+static int cmd_bt_status(void)
+{
+    char *show = NULL;
+    if (!bt_controller(&show))
+        return bt_no_hardware();
+    char powered[32] = "", name[128] = "", addr[32] = "", disc[32] = "";
+    bt_field(show, "Powered", powered, sizeof(powered));
+    bt_field(show, "Name", name, sizeof(name));
+    bt_field(show, "Discoverable", disc, sizeof(disc));
+    const char *ctrl = strstr(show, "Controller ");
+    if (ctrl)
+        sscanf(ctrl + 11, "%31s", addr);
+    int on = strcmp(powered, "yes") == 0;
+    /* Connected device count (best-effort). */
+    int connected = 0;
+    char *out = NULL;
+    if (bt_ctl(&out, (const char *[]){"devices", "Connected", NULL}) == 0 && out) {
+        const char *p = out;
+        while ((p = strstr(p, "Device ")) != NULL) {
+            connected++;
+            p += 7;
+        }
+    }
+    free(out);
+    printf("available: yes\n");
+    printf("power: %s\n", on ? "on" : "off");
+    printf("address: %s\n", addr[0] ? addr : "unknown");
+    printf("name: %s\n", name[0] ? name : "SevynOS");
+    printf("discoverable: %s\n", strcmp(disc, "yes") == 0 ? "yes" : "no");
+    printf("connected: %d\n", connected);
+    free(show);
+    bt_announce_power(on);
+    return 0;
+}
+
+/* Parse `devices` output lines ("Device AA:BB:.. Name...") into
+ * addr/name pairs. Returns the count (capped). */
+#define BT_MAX_DEVICES 64
+typedef struct {
+    char addr[18];
+    char name[128];
+} bt_device;
+
+static int bt_parse_devices(const char *text, bt_device *devs, int cap)
+{
+    int n = 0;
+    const char *p = text;
+    while (p && *p && n < cap) {
+        const char *eol = strchr(p, '\n');
+        size_t llen = eol ? (size_t)(eol - p) : strlen(p);
+        if (llen > 24 && strncmp(p, "Device ", 7) == 0) {
+            char addr[18];
+            memcpy(addr, p + 7, 17);
+            addr[17] = '\0';
+            if (bt_valid_addr(addr) && p[24] == ' ') {
+                snprintf(devs[n].addr, sizeof(devs[n].addr), "%s", addr);
+                size_t nlen = llen - 25;
+                if (nlen >= sizeof(devs[n].name))
+                    nlen = sizeof(devs[n].name) - 1;
+                memcpy(devs[n].name, p + 25, nlen);
+                devs[n].name[nlen] = '\0';
+                n++;
+            }
+        }
+        p = eol ? eol + 1 : NULL;
+    }
+    return n;
+}
+
+static int bt_addr_in(const bt_device *devs, int n, const char *addr)
+{
+    for (int i = 0; i < n; i++)
+        if (strcasecmp(devs[i].addr, addr) == 0)
+            return 1;
+    return 0;
+}
+
+/* The device list Settings renders: every known device with its
+ * paired/connected flags, one `device` line each. */
+static int cmd_bt_list(void)
+{
+    char *show = NULL;
+    if (!bt_controller(&show))
+        return bt_no_hardware();
+    free(show);
+    bt_device all[BT_MAX_DEVICES], paired[BT_MAX_DEVICES],
+        connected[BT_MAX_DEVICES];
+    char *out = NULL;
+    int n_all = 0, n_paired = 0, n_connected = 0;
+    if (bt_ctl(&out, (const char *[]){"devices", NULL}) == 0 && out)
+        n_all = bt_parse_devices(out, all, BT_MAX_DEVICES);
+    free(out);
+    out = NULL;
+    if (bt_ctl(&out, (const char *[]){"devices", "Paired", NULL}) == 0 && out)
+        n_paired = bt_parse_devices(out, paired, BT_MAX_DEVICES);
+    free(out);
+    out = NULL;
+    if (bt_ctl(&out, (const char *[]){"devices", "Connected", NULL}) == 0 && out)
+        n_connected = bt_parse_devices(out, connected, BT_MAX_DEVICES);
+    free(out);
+    for (int i = 0; i < n_all; i++) {
+        printf("device %s paired=%s connected=%s name=%s\n", all[i].addr,
+               bt_addr_in(paired, n_paired, all[i].addr) ? "yes" : "no",
+               bt_addr_in(connected, n_connected, all[i].addr) ? "yes" : "no",
+               all[i].name);
+    }
+    printf("count: %d\n", n_all);
+    return 0;
+}
+
+static int cmd_bt_scan(int argc, char **argv)
+{
+    int seconds = 8;
+    if (argc == 4) {
+        seconds = atoi(argv[3]);
+        if (seconds < 2)
+            seconds = 2;
+        if (seconds > 30)
+            seconds = 30;
+    } else if (argc != 3) {
+        return usage();
+    }
+    char *show = NULL;
+    if (!bt_controller(&show))
+        return bt_no_hardware();
+    char powered[32] = "";
+    bt_field(show, "Powered", powered, sizeof(powered));
+    free(show);
+    if (strcmp(powered, "yes") != 0) {
+        fprintf(stderr, "error: Bluetooth is off (sevyn bt power on)\n");
+        return 1;
+    }
+    /* --timeout bounds the discovery; bluetoothctl exits after it,
+     * and the found devices stay in BlueZ's cache for `list`. */
+    char timeout_arg[16];
+    snprintf(timeout_arg, sizeof(timeout_arg), "%d", seconds);
+    char *out = NULL;
+    int rc = bt_ctl(&out, (const char *[]){"--timeout", timeout_arg, "scan",
+                                           "on", NULL});
+    free(out);
+    if (rc != 0) {
+        fprintf(stderr, "error: Bluetooth scan failed\n");
+        return 1;
+    }
+    return cmd_bt_list();
+}
+
+static int cmd_bt_power(const char *what)
+{
+    if (strcmp(what, "on") != 0 && strcmp(what, "off") != 0)
+        return usage();
+    char *show = NULL;
+    if (!bt_controller(&show))
+        return bt_no_hardware();
+    free(show);
+    char *out = NULL;
+    int rc = bt_ctl(&out, (const char *[]){"power", what, NULL});
+    free(out);
+    if (rc != 0) {
+        fprintf(stderr, "error: Bluetooth power %s failed\n", what);
+        return 1;
+    }
+    /* Verify against the controller, not the exit code (the
+     * wpa_cli_ok lesson: the tool can exit 0 on a refused set). */
+    if (!bt_controller(&show))
+        return bt_no_hardware();
+    char powered[32] = "";
+    bt_field(show, "Powered", powered, sizeof(powered));
+    free(show);
+    int on = strcmp(powered, "yes") == 0;
+    if (on != (strcmp(what, "on") == 0)) {
+        fprintf(stderr, "error: Bluetooth power %s did not take\n", what);
+        return 1;
+    }
+    if (!on)
+        bt_audio_route(NULL); /* speakers back to built-in */
+    bt_announce_power(on);
+    printf("power: %s\n", on ? "on" : "off");
+    return 0;
+}
+
+static int cmd_bt_pair(const char *addr)
+{
+    if (!bt_valid_addr(addr)) {
+        fprintf(stderr, "error: not a Bluetooth address: %s\n", addr);
+        return 1;
+    }
+    char *show = NULL;
+    if (!bt_controller(&show))
+        return bt_no_hardware();
+    free(show);
+    bt_session s;
+    if (bt_session_start(&s) != 0) {
+        fprintf(stderr, "error: cannot start bluetoothctl\n");
+        return 1;
+    }
+    bt_session_send(&s, "agent KeyboardDisplay");
+    bt_session_send(&s, "default-agent");
+    bt_session_send(&s, "pairable on");
+    char cmd[64];
+    snprintf(cmd, sizeof(cmd), "pair %s", addr);
+    bt_session_send(&s, cmd);
+    const char *markers[] = {"Pairing successful", "Failed to pair",
+                             "AlreadyExists", "AuthenticationFailed",
+                             "AuthenticationCanceled", "AuthenticationTimeout"};
+    int hit = bt_session_wait(&s, markers, 6, bt_timeout_ms(60000));
+    if (hit < 0) {
+        fprintf(stderr, "error: pairing with %s timed out\n", addr);
+        bt_session_end(&s);
+        return 1;
+    }
+    if (hit != 0 && hit != 2) { /* failures; AlreadyExists = already paired */
+        fprintf(stderr, "error: pairing with %s failed (%s)\n", addr,
+                markers[hit]);
+        bt_session_end(&s);
+        return 1;
+    }
+    /* Trust (auto-reconnect) + connect in the same session. */
+    snprintf(cmd, sizeof(cmd), "trust %s", addr);
+    bt_session_send(&s, cmd);
+    snprintf(cmd, sizeof(cmd), "connect %s", addr);
+    bt_session_send(&s, cmd);
+    const char *cmarkers[] = {"Connection successful", "Failed to connect"};
+    int chit = bt_session_wait(&s, cmarkers, 2, bt_timeout_ms(30000));
+    bt_session_end(&s);
+    printf("paired: %s\n", addr);
+    if (chit == 0) {
+        printf("connected: %s\n", addr);
+        if (bt_is_audio_sink(addr) && bt_audio_route(addr) == 0)
+            printf("audio: bluetooth\n");
+        else
+            printf("audio: default\n");
+    } else {
+        printf("connected: no\n");
+    }
+    return 0;
+}
+
+static int cmd_bt_connect(const char *addr)
+{
+    if (!bt_valid_addr(addr)) {
+        fprintf(stderr, "error: not a Bluetooth address: %s\n", addr);
+        return 1;
+    }
+    char *show = NULL;
+    if (!bt_controller(&show))
+        return bt_no_hardware();
+    free(show);
+    char *out = NULL;
+    int rc = bt_ctl(&out, (const char *[]){"connect", addr, NULL});
+    int ok = rc == 0 && out && strstr(out, "Connection successful") != NULL;
+    if (!ok)
+        fprintf(stderr, "error: could not connect to %s%s%s\n", addr,
+                out && out[0] ? ": " : "", out ? out : "");
+    free(out);
+    if (!ok)
+        return 1;
+    printf("connected: %s\n", addr);
+    if (bt_is_audio_sink(addr) && bt_audio_route(addr) == 0)
+        printf("audio: bluetooth\n");
+    else
+        printf("audio: default\n");
+    return 0;
+}
+
+static int cmd_bt_disconnect(int argc, char **argv)
+{
+    char *show = NULL;
+    if (!bt_controller(&show))
+        return bt_no_hardware();
+    free(show);
+    if (argc == 4) {
+        if (!bt_valid_addr(argv[3])) {
+            fprintf(stderr, "error: not a Bluetooth address: %s\n", argv[3]);
+            return 1;
+        }
+        char *out = NULL;
+        int rc = bt_ctl(&out, (const char *[]){"disconnect", argv[3], NULL});
+        int ok = rc == 0 && out &&
+                 strstr(out, "Successful disconnected") != NULL;
+        free(out);
+        if (!ok) {
+            fprintf(stderr, "error: could not disconnect %s\n", argv[3]);
+            return 1;
+        }
+        printf("disconnected: %s\n", argv[3]);
+    } else if (argc == 3) {
+        char *out = NULL;
+        int rc = bt_ctl(&out, (const char *[]){"disconnect", NULL});
+        free(out);
+        if (rc != 0) {
+            fprintf(stderr, "error: disconnect failed\n");
+            return 1;
+        }
+        printf("disconnected: all\n");
+    } else {
+        return usage();
+    }
+    bt_audio_route(NULL);
+    printf("audio: default\n");
+    return 0;
+}
+
+static int cmd_bt_forget(const char *addr)
+{
+    if (!bt_valid_addr(addr)) {
+        fprintf(stderr, "error: not a Bluetooth address: %s\n", addr);
+        return 1;
+    }
+    char *show = NULL;
+    if (!bt_controller(&show))
+        return bt_no_hardware();
+    free(show);
+    char *out = NULL;
+    int rc = bt_ctl(&out, (const char *[]){"remove", addr, NULL});
+    int ok = rc == 0 && out && strstr(out, "Device has been removed") != NULL;
+    free(out);
+    if (!ok) {
+        fprintf(stderr, "error: could not forget %s\n", addr);
+        return 1;
+    }
+    bt_audio_route(NULL);
+    printf("forgot: %s\n", addr);
+    return 0;
+}
+
+/* The pairing agent init runs for the session: registers the
+ * KeyboardDisplay agent, makes the adapter pairable, and answers
+ * incoming pairing requests. A request is confirmed ONLY while the
+ * allow-pairing marker exists (Settings creates it while its
+ * Bluetooth pane is open — the user is looking at the screen and
+ * can compare the passkey this process logs); otherwise it is
+ * rejected. Runs until killed; logs to stdout (init redirects to
+ * /data/logs/bluetooth-agent.log). */
+static int cmd_bt_agent(void)
+{
+    const char *marker =
+        env_or("SEVYN_BT_ALLOW_PAIRING", BT_ALLOW_PAIRING_PATH);
+    bt_session s;
+    if (bt_session_start(&s) != 0) {
+        fprintf(stderr, "error: cannot start bluetoothctl\n");
+        return 1;
+    }
+    bt_session_send(&s, "agent KeyboardDisplay");
+    bt_session_send(&s, "default-agent");
+    bt_session_send(&s, "pairable on");
+    printf("bluetooth agent ready (confirming only while %s exists)\n", marker);
+    fflush(stdout);
+    for (;;) {
+        int rc = bt_session_pump(&s, 1000);
+        if (rc < 0)
+            break; /* bluetoothctl died — init's log shows why */
+        if (rc > 0) {
+            int allow = access(marker, F_OK) == 0;
+            int n = bt_session_answer_prompts(&s, allow);
+            if (n > 0)
+                printf("bluetooth agent: %s %d pairing request(s)\n",
+                       allow ? "confirmed" : "rejected", n);
+            fflush(stdout);
+        }
+    }
+    fprintf(stderr, "error: bluetooth agent session ended\n");
+    bt_session_end(&s);
+    return 1;
+}
+
+static int cmd_bt(int argc, char **argv)
+{
+    if (argc < 3)
+        return usage();
+    if (strcmp(argv[2], "status") == 0 && argc == 3)
+        return cmd_bt_status();
+    if (strcmp(argv[2], "list") == 0 && argc == 3)
+        return cmd_bt_list();
+    if (strcmp(argv[2], "scan") == 0)
+        return cmd_bt_scan(argc, argv);
+    if (strcmp(argv[2], "pair") == 0 && argc == 4)
+        return cmd_bt_pair(argv[3]);
+    if (strcmp(argv[2], "connect") == 0 && argc == 4)
+        return cmd_bt_connect(argv[3]);
+    if (strcmp(argv[2], "disconnect") == 0)
+        return cmd_bt_disconnect(argc, argv);
+    if (strcmp(argv[2], "forget") == 0 && argc == 4)
+        return cmd_bt_forget(argv[3]);
+    if (strcmp(argv[2], "power") == 0 && argc == 4)
+        return cmd_bt_power(argv[3]);
+    if (strcmp(argv[2], "agent") == 0 && argc == 3)
+        return cmd_bt_agent();
+    return usage();
+}
+
+
 /* ------------------------------------------------------------------ */
 /* tailscale status — read-only (AI relay 1a).                         */
 /*                                                                      */
@@ -16896,6 +17657,8 @@ static int dispatch(int argc, char **argv)
         return cmd_cast(argc, argv);
     if (strcmp(argv[1], "net") == 0)
         return cmd_net(argc, argv);
+    if (strcmp(argv[1], "bt") == 0)
+        return cmd_bt(argc, argv);
     if (strcmp(argv[1], "notify") == 0)
         return cmd_notify(argc, argv);
     if (strcmp(argv[1], "screenshot") == 0)

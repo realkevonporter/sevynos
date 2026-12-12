@@ -454,6 +454,51 @@ function readWifi(): WifiState {
 
 type WifiNetwork = { ssid: string; signal: number; secured: boolean; saved: boolean };
 
+type BluetoothState = {
+  available: boolean;
+  power: boolean;
+  name: string;
+  connected: number;
+};
+
+function readBluetooth(): BluetoothState {
+  const { code, out } = runCli("sevyn bt status");
+  if (code !== 0) return { available: false, power: false, name: "", connected: 0 };
+  return {
+    available: true,
+    power: parseField(out, "power") === "on",
+    name: parseField(out, "name") ?? "SevynOS",
+    connected: parseInt(parseField(out, "connected") ?? "0", 10) || 0,
+  };
+}
+
+type BluetoothDevice = {
+  addr: string;
+  name: string;
+  paired: boolean;
+  connected: boolean;
+};
+
+// `sevyn bt list|scan` device lines:
+// device AA:BB:CC:DD:EE:FF paired=yes connected=no name=<rest>
+function parseBluetoothDevices(out: string): BluetoothDevice[] {
+  const found: BluetoothDevice[] = [];
+  for (const line of out.split("\n")) {
+    const m = line.match(
+      /^device ([0-9A-Fa-f:]{17}) paired=(yes|no) connected=(yes|no) name=(.*)$/,
+    );
+    if (m) {
+      found.push({
+        addr: m[1],
+        paired: m[2] === "yes",
+        connected: m[3] === "yes",
+        name: m[4] || m[1],
+      });
+    }
+  }
+  return found;
+}
+
 type TimeState = {
   available: boolean;
   now: string;
@@ -654,6 +699,7 @@ type PaneId =
   | "channel"
   | "code"
   | "wifi"
+  | "bluetooth"
   | "relay"
   | "ai"
   | "agent"
@@ -705,6 +751,12 @@ const NAV_GROUPS: { title: string; items: NavItem[] }[] = [
     title: "Network & Internet",
     items: [
       { id: "wifi", label: "Wi-Fi", tile: ["#2fb9ff", "#0a6cff"], symbol: "wifi" },
+      {
+        id: "bluetooth",
+        label: "Bluetooth",
+        tile: ["#3b82f6", "#1d4ed8"],
+        glyph: "\u16d2",
+      },
       { id: "relay", label: "AI Relay", tile: ["#2dd4bf", "#0d9488"], glyph: "\u25ce" },
     ],
   },
@@ -893,6 +945,11 @@ export function Settings(): React.ReactElement {
   const [selected, setSelected] = React.useState<string>("");
   const [password, setPassword] = React.useState<string>("");
   const [wifiMessage, setWifiMessage] = React.useState<string>("");
+  const [bluetooth, setBluetooth] = React.useState<BluetoothState>(() => readBluetooth());
+  const [btDevices, setBtDevices] = React.useState<BluetoothDevice[]>([]);
+  const [btScanning, setBtScanning] = React.useState<boolean>(false);
+  const [btBusyAddr, setBtBusyAddr] = React.useState<string>("");
+  const [btMessage, setBtMessage] = React.useState<string>("");
   const [powerMessage, setPowerMessage] = React.useState<string>("");
   const [timeState, setTimeState] = React.useState<TimeState>(() => readTime());
   const [timezoneInput, setTimezoneInput] = React.useState<string>(timeState.timezone);
@@ -1496,6 +1553,100 @@ export function Settings(): React.ReactElement {
     return "Not connected";
   }
 
+  // Bluetooth actions (`sevyn bt ...`, the wifi pattern: async CLI,
+  // re-read state after, message on failure). While this pane is
+  // open the allow-pairing marker exists, so the pairing agent
+  // confirms incoming requests the user can see; leaving the pane
+  // removes it and unsolicited pairing is rejected again.
+  React.useEffect(() => {
+    if (pane !== "bluetooth") return undefined;
+    setBluetooth(readBluetooth());
+    void runCliAsync("sevyn bt list").then(({ code, out }) => {
+      if (code === 0) setBtDevices(parseBluetoothDevices(out));
+    });
+    void runCliAsync("sevyn files mkdir /data/bluetooth").then(() =>
+      runCliAsync("sevyn files write /data/bluetooth/allow-pairing 1"),
+    );
+    return () => {
+      void runCliAsync("sevyn files delete /data/bluetooth/allow-pairing");
+    };
+    // pane is the trigger; the setters are stable.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pane]);
+
+  async function refreshBluetooth(): Promise<void> {
+    setBluetooth(readBluetooth());
+    const { code, out } = await runCliAsync("sevyn bt list");
+    if (code === 0) setBtDevices(parseBluetoothDevices(out));
+  }
+
+  async function toggleBluetoothPower(): Promise<void> {
+    const next = !bluetooth.power;
+    setBtMessage("");
+    const { code, out } = await runCliAsync("sevyn bt power " + (next ? "on" : "off"));
+    if (code !== 0) {
+      setBtMessage(out.trim().split("\n")[0] || "Could not change Bluetooth power.");
+      return;
+    }
+    await refreshBluetooth();
+    setBtMessage(next ? "Bluetooth is on." : "Bluetooth is off.");
+  }
+
+  async function scanBluetooth(): Promise<void> {
+    if (btScanning) return;
+    setBtScanning(true);
+    setBtMessage("");
+    const { code, out } = await runCliAsync("sevyn bt scan");
+    setBtScanning(false);
+    if (code !== 0) {
+      setBtMessage(out.trim().split("\n")[0] || "Scan failed.");
+      return;
+    }
+    const found = parseBluetoothDevices(out);
+    setBtDevices(found);
+    setBtMessage(found.length === 0 ? "No devices found." : "");
+  }
+
+  async function bluetoothDeviceAction(
+    device: BluetoothDevice,
+    verb: "pair" | "connect" | "disconnect" | "forget",
+  ): Promise<void> {
+    if (btBusyAddr) return;
+    setBtBusyAddr(device.addr);
+    setBtMessage(verb === "pair" ? "Pairing with " + device.name + "…" : "");
+    const { code, out } = await runCliAsync("sevyn bt " + verb + " " + device.addr);
+    setBtBusyAddr("");
+    if (code !== 0) {
+      setBtMessage(
+        out.trim().split("\n")[0] || "Could not " + verb + " " + device.name + ".",
+      );
+      return;
+    }
+    await refreshBluetooth();
+    const audio = out.includes("audio: bluetooth") ? " Audio now plays through it." : "";
+    setBtMessage(
+      verb === "pair"
+        ? "Paired with " + device.name + "." + audio
+        : verb === "connect"
+          ? "Connected to " + device.name + "." + audio
+          : verb === "disconnect"
+            ? "Disconnected " + device.name + "."
+            : "Forgot " + device.name + ".",
+    );
+    Sevyn.log("SETTINGS bluetooth=" + verb + " " + device.addr);
+  }
+
+  function bluetoothStatusLine(): string {
+    if (!bluetooth.available) return "No Bluetooth hardware on this device.";
+    if (!bluetooth.power) return "Bluetooth is off.";
+    if (bluetooth.connected > 0)
+      return (
+        bluetooth.connected +
+        (bluetooth.connected === 1 ? " device connected" : " devices connected")
+      );
+    return "On — discoverable as " + bluetooth.name + " while this pane is open.";
+  }
+
   function timeStatusLine(): string {
     if (!timeState.available)
       return "Clock status unavailable (status daemon unreachable).";
@@ -1603,6 +1754,8 @@ export function Settings(): React.ReactElement {
     switch (pane) {
       case "wifi":
         return wifiMessage;
+      case "bluetooth":
+        return btMessage;
       case "channel":
         return message;
       case "datetime":
@@ -3025,6 +3178,159 @@ export function Settings(): React.ReactElement {
                 {wifiMessage === ""
                   ? "No saved networks. Scan above to connect to nearby wireless networks."
                   : wifiMessage}
+              </Text>,
+            )}
+      </View>
+    );
+  }
+
+  function bluetoothDeviceRow(
+    device: BluetoothDevice,
+    first: boolean,
+  ): React.ReactElement {
+    const busy = btBusyAddr === device.addr;
+    return (
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          paddingHorizontal: 16,
+          paddingVertical: 12,
+          borderTopWidth: first ? 0 : 1,
+          borderTopColor: palette.sep,
+        }}
+      >
+        <View
+          style={{
+            width: 8,
+            height: 8,
+            borderRadius: 4,
+            backgroundColor: device.connected ? "#30d158" : palette.text3,
+            marginRight: 12,
+          }}
+        />
+        <View style={{ flex: 1, marginRight: 12 }}>
+          <Text
+            style={{
+              fontSize: 14.5,
+              lineHeight: 19,
+              fontWeight: "bold",
+              color: palette.text,
+            }}
+          >
+            {device.name}
+          </Text>
+          <Text
+            style={{
+              fontSize: 12.5,
+              lineHeight: 18,
+              color: palette.text2,
+              marginTop: 2,
+            }}
+          >
+            {device.connected ? "Connected" : device.paired ? "Paired" : "Not paired"} ·{" "}
+            {device.addr}
+          </Text>
+        </View>
+        {device.connected
+          ? secondaryButton(
+              busy ? "…" : "Disconnect",
+              () => void bluetoothDeviceAction(device, "disconnect"),
+            )
+          : device.paired
+            ? secondaryButton(
+                busy ? "…" : "Connect",
+                () => void bluetoothDeviceAction(device, "connect"),
+              )
+            : primaryButton(
+                busy ? "Pairing…" : "Pair",
+                () => void bluetoothDeviceAction(device, "pair"),
+                busy,
+              )}
+        {device.paired
+          ? secondaryButton(
+              "Forget",
+              () => void bluetoothDeviceAction(device, "forget"),
+              true,
+            )
+          : null}
+      </View>
+    );
+  }
+
+  function renderBluetoothPane(): React.ReactElement {
+    return (
+      <View>
+        {paneTitle(
+          "Bluetooth",
+          "Pair headphones, speakers, keyboards and mice. Audio devices take over sound output when they connect.",
+        )}
+        {card(
+          <>
+            <View style={{ flexDirection: "row", alignItems: "center" }}>
+              <View
+                style={{
+                  width: 8,
+                  height: 8,
+                  borderRadius: 4,
+                  backgroundColor:
+                    bluetooth.available && bluetooth.power ? "#30d158" : palette.text3,
+                  marginRight: 12,
+                }}
+              />
+              <View style={{ flex: 1 }}>
+                <Text
+                  style={{
+                    fontSize: 14.5,
+                    lineHeight: 19,
+                    fontWeight: "bold",
+                    color: palette.text,
+                  }}
+                >
+                  Bluetooth
+                </Text>
+                <Text
+                  style={{
+                    fontSize: 12.5,
+                    lineHeight: 18,
+                    color: palette.text2,
+                    marginTop: 2,
+                  }}
+                >
+                  {bluetoothStatusLine()}
+                </Text>
+              </View>
+              {bluetooth.available
+                ? toggleSwitch(bluetooth.power, () => void toggleBluetoothPower())
+                : null}
+            </View>
+            {bluetooth.available && bluetooth.power ? (
+              <View style={{ flexDirection: "row", marginTop: 14 }}>
+                {primaryButton(
+                  btScanning ? "Scanning…" : "Scan for devices",
+                  () => void scanBluetooth(),
+                  btScanning,
+                )}
+              </View>
+            ) : null}
+          </>,
+        )}
+        {sectionLabel("Devices")}
+        {btDevices.length > 0
+          ? cardFlush(
+              <>
+                {btDevices.map((d, i) => (
+                  <React.Fragment key={d.addr}>
+                    {bluetoothDeviceRow(d, i === 0)}
+                  </React.Fragment>
+                ))}
+              </>,
+            )
+          : card(
+              <Text style={{ fontSize: 12.5, lineHeight: 18, color: palette.text2 }}>
+                {bluetooth.available && bluetooth.power
+                  ? "No devices yet. Scan above, then pair."
+                  : "Turn Bluetooth on to see nearby devices."}
               </Text>,
             )}
       </View>
@@ -4640,6 +4946,8 @@ export function Settings(): React.ReactElement {
         return renderCodePane();
       case "wifi":
         return renderWifiPane();
+      case "bluetooth":
+        return renderBluetoothPane();
       case "relay":
         return renderRelayPane();
       case "ai":

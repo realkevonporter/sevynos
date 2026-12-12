@@ -43,6 +43,12 @@ REQUIRED = [
     # so the image works on either TU116 or TU117 GF65.
     "nvidia/tu116/",
     "nvidia/tu117/",
+    # Intel Bluetooth firmware for the GF65's Wireless-AC 9560 combo
+    # chip (btintel loads the .sfi patch + .ddc config; without them
+    # the adapter never comes up and `sevyn bt status` reports no
+    # controller). Same linux-firmware package as the iwlwifi ucode.
+    "intel/ibt-17-16-1.sfi",
+    "intel/ibt-17-16-1.ddc",
 ]
 
 OPTIONAL = [

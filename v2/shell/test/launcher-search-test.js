@@ -194,6 +194,7 @@ check("SETTING_TARGETS: every target deep-links to a real pane", () => {
     "channel",
     "code",
     "wifi",
+    "bluetooth",
     "relay",
     "ai",
     "agent",
