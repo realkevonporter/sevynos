@@ -3568,8 +3568,12 @@ check("status push re-renders the tray", () => {
       );
     }
     assert.ok(
-      texts.filter((t) => t === "SOON").length === 2,
-      "two SOON tags (brightness + Bluetooth), texts=" + JSON.stringify(texts),
+      texts.filter((t) => t === "SOON").length === 1,
+      "one SOON tag (brightness only; Bluetooth is live), texts=" + JSON.stringify(texts),
+    );
+    assert.ok(
+      texts.includes("Off"),
+      "Bluetooth toggle shows Off (no adapter announced), texts=" + JSON.stringify(texts),
     );
     assert.ok(
       texts.some((t) => t === "43%"),

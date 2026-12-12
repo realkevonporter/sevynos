@@ -1,12 +1,15 @@
 // SevynOS v2 — Control Center (polish surface (i), manifest §4a).
 //
 // A panel, not a menu: it hangs off the control icon at the bar's
-// right end (top 40, right 16, 320 wide). Live in v1: the mode
-// segmented control (light/dark) and the volume slider. Brightness
-// and Bluetooth are DIMMED with a SOON label — no backlight control
-// and no Bluetooth stack exist anywhere in the tree, so they must
-// not look functional. Wi-Fi is a status row only (statusd's wifi
-// is read-only — no toggle).
+// right end (top 40, right 16, 320 wide). Live: the mode segmented
+// control (light/dark), the volume slider, and the Bluetooth
+// toggle (`sevyn bt power on|off`; the state reads statusd's
+// `bluetooth` key, which the CLI announces on every power/status
+// call — opening the panel re-reads `sevyn bt status` so a change
+// made in Settings shows here). Brightness stays DIMMED with a
+// SOON label — no backlight control exists, so it must not look
+// functional. Wi-Fi is a status row only (statusd's wifi is
+// read-only — no toggle).
 //
 // Volume is TWO writes on release, because the two halves are
 // separate daemons and neither updates the other:
@@ -69,6 +72,7 @@ export interface ControlCenterProps {
 type CcStatus = {
   wifi?: string;
   volume?: string;
+  bluetooth?: string;
 };
 
 export function parseVolume(v: string | undefined): number {
@@ -157,6 +161,47 @@ export function ControlCenter(props: ControlCenterProps): React.ReactElement {
     getStatusSnapshot,
   ) as CcStatus;
   const statusVolume = parseVolume(status.volume);
+  // Bluetooth toggle: statusd's `bluetooth` key is the shared
+  // truth (the CLI SETs it on power/status), with a local override
+  // while a toggle is in flight so the knob answers the tap at
+  // once. "unknown" (never announced — no adapter, or the panel
+  // opened before the first status read) shows Off.
+  const [btOverride, setBtOverride] = React.useState<boolean | null>(null);
+  const btOn = btOverride ?? status.bluetooth === "on";
+  const [btBusy, setBtBusy] = React.useState(false);
+
+  // Opening the panel re-reads the adapter: `sevyn bt status`
+  // announces the real power state to statusd, whose broadcast
+  // re-renders this row (and clears any stale override).
+  React.useEffect(() => {
+    let live = true;
+    void Sevyn.execAsync("sevyn bt status").then((raw) => {
+      if (!live) return;
+      const code = parseInt(raw.split("\n")[0], 10);
+      if (code !== 0) setBtOverride(false);
+    });
+    return () => {
+      live = false;
+    };
+  }, []);
+
+  function toggleBluetooth(): void {
+    if (btBusy) return;
+    const next = !btOn;
+    setBtOverride(next);
+    setBtBusy(true);
+    void Sevyn.execAsync("sevyn bt power " + (next ? "on" : "off")).then((raw) => {
+      setBtBusy(false);
+      const code = parseInt(raw.split("\n")[0], 10);
+      if (code !== 0) {
+        // The toggle did not take (no adapter): fall back to
+        // the statusd truth and log — never show a state the
+        // radio is not in.
+        setBtOverride(null);
+        Sevyn.log("control-center: sevyn bt power exited " + code);
+      }
+    });
+  }
 
   // The drag value while the pointer is down; null means the slider
   // follows the status store (the source of truth).
@@ -494,8 +539,10 @@ export function ControlCenter(props: ControlCenterProps): React.ReactElement {
             </Text>
           </View>
 
-          {/* Bluetooth: dimmed + SOON. Zero Bluetooth hits in the
-              whole tree — no stack, no toggle. */}
+          {/* Bluetooth: live toggle. Pressing runs
+              `sevyn bt power on|off`; the knob follows the tap
+              optimistically and falls back to statusd's truth
+              if the CLI refuses (no adapter). */}
           <View
             style={{
               ...rowGap,
@@ -504,26 +551,27 @@ export function ControlCenter(props: ControlCenterProps): React.ReactElement {
               height: CC.toggleRowHeight,
             }}
           >
-            <Text style={{ flex: 1, ...typeStyle("body"), color: palette.textMuted }}>
+            <Text style={{ flex: 1, ...typeStyle("body"), color: palette.textPrimary }}>
               Bluetooth
             </Text>
             <Text
-              testID="cc-bluetooth-soon"
+              testID="cc-bluetooth-status"
               style={{
-                ...typeStyle("subhead"),
-                color: palette.textMuted,
-                fontWeight: "bold",
+                ...typeStyle("body"),
+                color: palette.textSecondary,
                 marginRight: 8,
               }}
             >
-              SOON
+              {btOn ? "On" : "Off"}
             </Text>
-            <View
+            <Pressable
+              testID="cc-bluetooth-toggle"
+              onPress={toggleBluetooth}
               style={{
                 width: CC.toggleWidth,
                 height: CC.toggleHeight,
                 borderRadius: CC.toggleHeight / 2,
-                backgroundColor: palette.border,
+                backgroundColor: btOn ? accentFill : palette.border,
                 justifyContent: "center",
               }}
             >
@@ -532,11 +580,11 @@ export function ControlCenter(props: ControlCenterProps): React.ReactElement {
                   width: CC.toggleKnob,
                   height: CC.toggleKnob,
                   borderRadius: CC.toggleKnob / 2,
-                  backgroundColor: palette.textMuted,
-                  marginLeft: 2,
+                  backgroundColor: palette.textPrimary,
+                  marginLeft: btOn ? CC.toggleWidth - CC.toggleKnob - 2 : 2,
                 }}
               />
-            </View>
+            </Pressable>
           </View>
         </Pressable>
       </View>

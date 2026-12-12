@@ -79,6 +79,12 @@ export const SETTING_TARGETS: Array<{
 }> = [
   { id: "wi-fi", title: "Wi-Fi", keywords: ["network", "wireless"], pane: "wifi" },
   {
+    id: "bluetooth",
+    title: "Bluetooth",
+    keywords: ["pair", "headphones", "speaker", "keyboard"],
+    pane: "bluetooth",
+  },
+  {
     id: "update-channel",
     title: "Update Channel",
     keywords: ["update", "channel", "release"],

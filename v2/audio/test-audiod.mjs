@@ -917,6 +917,28 @@ async function main() {
   await videoFd.close();
   await fs.rm("/dev/shm/sevyn-video-audio", { force: true });
 
+  // --- ROUTE (Bluetooth A2DP output routing) -----------------------------
+  const routeBt = await cmd("ROUTE bluetooth AA:BB:CC:DD:EE:FF");
+  check(
+    "route bluetooth: ok + STATUS reports it",
+    routeBt.ok &&
+      routeBt.outputRoute === "bluetooth" &&
+      routeBt.outputDevice === "AA:BB:CC:DD:EE:FF",
+    JSON.stringify(routeBt),
+  );
+  const routeBad = await cmd("ROUTE bluetooth not-a-mac");
+  check(
+    "route bluetooth bad MAC: clean bad-argument",
+    !routeBad.ok && routeBad.code === "bad-argument",
+    JSON.stringify(routeBad),
+  );
+  const routeDef = await cmd("ROUTE default");
+  check(
+    "route default: back to built-in",
+    routeDef.ok && routeDef.outputRoute === "default" && routeDef.outputDevice === "",
+    JSON.stringify(routeDef),
+  );
+
   // --- shutdown ----------------------------------------------------------
   const bye = await cmd("SHUTDOWN");
   check("shutdown: ok", bye.ok);
