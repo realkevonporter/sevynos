@@ -163,6 +163,7 @@ jobs:
             libglib2.0-dev \
             glib-networking \
             libsoup-3.0-0 \
+            libsoup-3.0-dev \
             libharfbuzz0b \
             libicu74 \
             libepoxy0 \

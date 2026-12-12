@@ -24,6 +24,15 @@ WPE_VERSION ?= 2.54.4
 PKG_CONFIG ?= pkg-config
 WPE_RPATH ?= $(WPE_PREFIX)/lib
 WPE_PC_PATH = $(WPE_PREFIX)/lib/pkgconfig:$(WPE_PREFIX)/lib64/pkgconfig:$(WPE_PREFIX)/share/pkgconfig
+# The env assignment must ride inside every $(...) expansion: a
+# recipe-level PKG_CONFIG_PATH=... prefix does not reach command
+# substitutions, so --cflags/--libs silently came back empty.
+# The artifact .pc files hardcode prefix=/usr/share/sevyn/wpe (and
+# an absolute libdir); when the prefix is extracted elsewhere the
+# image builder rewrites those paths in the extracted .pc files
+# (build-genesis-image.sh) — --define-variable cannot be used
+# here, it would also rewrite glib/libsoup prefixes.
+WPE_PKG_CONFIG = PKG_CONFIG_PATH="$(WPE_PC_PATH):$$PKG_CONFIG_PATH" $(PKG_CONFIG)
 
 GLIB_CFLAGS := $(shell $(PKG_CONFIG) --cflags glib-2.0 gio-2.0 gobject-2.0 2>/dev/null)
 GLIB_LIBS := $(shell $(PKG_CONFIG) --libs glib-2.0 gio-2.0 gobject-2.0 2>/dev/null)
@@ -35,8 +44,7 @@ SUPERVISOR_SRC = src/supervisor.c $(COMMON_SRC)
 all: check-wpe $(BUILD)/sevyn-webd $(BUILD)/sevyn-web
 
 check-wpe:
-	@PKG_CONFIG_PATH="$(WPE_PC_PATH):$$PKG_CONFIG_PATH" \
-	  $(PKG_CONFIG) --exists wpe-webkit-2.0 wpe-platform-2.0 \
+	@$(WPE_PKG_CONFIG) --exists wpe-webkit-2.0 wpe-platform-2.0 \
 	    wpe-platform-headless-2.0 2>/dev/null || { \
 	  echo "error: WPE pkg-config modules not found under $(WPE_PREFIX)"; \
 	  echo "       build WPE first (../wpe-build/) or run: make test"; \
@@ -46,12 +54,12 @@ $(BUILD):
 	mkdir -p $(BUILD)
 
 $(BUILD)/sevyn-webd: $(SUPERVISOR_SRC) src/tab_wpe.c src/*.h | $(BUILD)
-	PKG_CONFIG_PATH="$(WPE_PC_PATH):$$PKG_CONFIG_PATH" $(CC) $(STD) $(CFLAGS) $(WARN) \
+	$(CC) $(STD) $(CFLAGS) $(WARN) \
 	  -DSEVYN_WEBD_ENGINE='"wpe-webkit"' \
 	  -DSEVYN_WEBD_VERSION='"$(WPE_VERSION)"' \
-	  $$($(PKG_CONFIG) --cflags wpe-webkit-2.0 wpe-platform-2.0 wpe-platform-headless-2.0 glib-2.0 gio-2.0) \
+	  $$($(WPE_PKG_CONFIG) --cflags wpe-webkit-2.0 wpe-platform-2.0 wpe-platform-headless-2.0 glib-2.0 gio-2.0) \
 	  -o $@ $(SUPERVISOR_SRC) src/tab_wpe.c \
-	  $$($(PKG_CONFIG) --libs wpe-webkit-2.0 wpe-platform-2.0 wpe-platform-headless-2.0 glib-2.0 gio-2.0) \
+	  $$($(WPE_PKG_CONFIG) --libs wpe-webkit-2.0 wpe-platform-2.0 wpe-platform-headless-2.0 glib-2.0 gio-2.0) \
 	  -lm -Wl,-rpath,$(WPE_RPATH)
 
 $(BUILD)/sevyn-web: src/cli.c src/json.c src/util.c src/proto.c src/*.h | $(BUILD)
