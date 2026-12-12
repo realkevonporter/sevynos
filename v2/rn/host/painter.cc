@@ -28,6 +28,10 @@
 // Map frame segments: the canonical constants live in
 // v2/map/map-frame.h (same header the MapLibre backend uses).
 #include "../../map/map-frame.h"
+// Web frame segments: the canonical constants live in
+// v2/browser-webd/web-frame.h (same header the Fabric
+// SevynWebView session uses).
+#include "../../browser-webd/web-frame.h"
 
 namespace sevyn {
 
@@ -142,6 +146,21 @@ bool isLiveVideoName(const std::string& name) {
 // hostile asset can never point it at a foreign segment.
 bool isLiveMapName(const std::string& name) {
   const std::string prefix(MAP_SHM_PREFIX);
+  if (name.rfind(prefix, 0) != 0)
+    return false;
+  std::string id = name.substr(prefix.size());
+  if (id.size() != 1 || id[0] < '1' || id[0] > '4')
+    return false;
+  return true;
+}
+
+// A legal web SHM name: /sevyn-web-<id> with id 1..4 (the Fabric
+// SevynWebView sessions' per-view segments). Same allow-list rule
+// as map: the painter opens ONLY these names for a WebFrame op,
+// so a stale or hostile asset can never point it at a foreign
+// segment.
+bool isLiveWebName(const std::string& name) {
+  const std::string prefix(WEB_SHM_PREFIX);
   if (name.rfind(prefix, 0) != 0)
     return false;
   std::string id = name.substr(prefix.size());
@@ -1115,7 +1134,7 @@ const Painter::ImagePixels* Painter::liveSurfacePixels(LiveSurface& s) {
     return s.current >= 0 ? liveSurfaceScratch(s) : nullptr;
   uint32_t w = h->width, hh = h->height;
   if (w < 16 || hh < 16 || w > (uint32_t)s.maxW || hh > (uint32_t)s.maxH ||
-      (w % 2) != 0 || (hh % 2) != 0)
+      (!s.allowOddDims && ((w % 2) != 0 || (hh % 2) != 0)))
     return s.current >= 0 ? liveSurfaceScratch(s) : nullptr;
   // Copy into the non-current staging buffer: a torn read must
   // never overwrite the last good frame.
@@ -1209,6 +1228,43 @@ const Painter::ImagePixels* Painter::liveMapPixels(
 std::unordered_map<std::string, uint64_t> Painter::liveMapSeqs() {
   std::unordered_map<std::string, uint64_t> out;
   for (auto& kv : liveMaps_)
+    out[kv.first] = liveSurfaceSeq(kv.second);
+  return out;
+}
+
+Painter::LiveSurface* Painter::liveWebSurface(const std::string& name) {
+  auto it = liveWebs_.find(name);
+  if (it != liveWebs_.end())
+    return &it->second;
+  if (!isLiveWebName(name))
+    return nullptr;
+  if (liveWebs_.size() >= WEB_MAX_VIEWS)
+    return nullptr;
+  auto inserted = liveWebs_.emplace(
+      name, LiveSurface(name, WEB_FRAME_MAGIC, WEB_FRAME_MAX_W,
+                        WEB_FRAME_MAX_H, WEB_SHM_SIZE,
+                        /*staticFrame=*/true, /*allowOddDims=*/true));
+  return &inserted.first->second;
+}
+
+uint64_t Painter::liveWebSeq(const std::string& name) {
+  LiveSurface* s = liveWebSurface(name);
+  if (!s)
+    return 0;
+  return liveSurfaceSeq(*s);
+}
+
+const Painter::ImagePixels* Painter::liveWebPixels(
+    const std::string& name) {
+  LiveSurface* s = liveWebSurface(name);
+  if (!s)
+    return nullptr;
+  return liveSurfacePixels(*s);
+}
+
+std::unordered_map<std::string, uint64_t> Painter::liveWebSeqs() {
+  std::unordered_map<std::string, uint64_t> out;
+  for (auto& kv : liveWebs_)
     out[kv.first] = liveSurfaceSeq(kv.second);
   return out;
 }
@@ -1554,6 +1610,21 @@ void Painter::drawMapFrame(const DrawOp& op) {
   blitRgba(img->rgba, img->w, img->h, op);
 }
 
+void Painter::drawWebFrame(const DrawOp& op) {
+  // Same contract as drawMapFrame: no frame yet (web view not
+  // connected, or the tab's first frame has not landed) draws
+  // nothing — the app's placeholder behind it stays visible. An
+  // asset that is not a legal web segment name paints nothing:
+  // liveWebPixels() returns nullptr for it, so a stale asset can
+  // never point the painter at a foreign segment. The op radius
+  // masks the corners in blitRgba, like every live surface.
+  const ImagePixels* img = liveWebPixels(op.asset);
+  if (!img || img->w <= 0 || img->h <= 0 || img->rgba == nullptr ||
+      !pixels_)
+    return;
+  blitRgba(img->rgba, img->w, img->h, op);
+}
+
 void Painter::paint(const std::vector<DrawOp>& ops) {
   if (!pixels_)
     return;
@@ -1579,6 +1650,9 @@ void Painter::paint(const std::vector<DrawOp>& ops) {
         break;
       case DrawOp::Kind::MapFrame:
         drawMapFrame(op);
+        break;
+      case DrawOp::Kind::WebFrame:
+        drawWebFrame(op);
         break;
       case DrawOp::Kind::PushClip: {
         // Keep the whole stack: clipCoverage intersects every

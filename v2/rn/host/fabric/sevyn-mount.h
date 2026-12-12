@@ -89,6 +89,7 @@
 
 #include "common.h"
 #include "sevyn-map-view.h"
+#include "sevyn-web-view.h"
 #include "sevyn-text-input.h"
 #include "sevyn-text-layout-manager.h"
 
@@ -99,7 +100,8 @@ class SevynMount {
   SevynMount(
       std::shared_ptr<SevynTextLayoutManager> textLayoutManager,
       std::shared_ptr<SevynTextInputSessions> textInputSessions,
-      std::shared_ptr<SevynMapSessions> mapSessions);
+      std::shared_ptr<SevynMapSessions> mapSessions,
+      std::shared_ptr<SevynWebSessions> webSessions);
   ~SevynMount() = default;
 
   SevynMount(const SevynMount&) = delete;
@@ -113,7 +115,10 @@ class SevynMount {
   // inputs); a Delete drops the session. A MapView Create/Update
   // likewise syncs its map session from the new props + frame
   // (Sevyn Maps S3); a Delete drops it (backend destroyed, SHM
-  // unlinked, frame id freed).
+  // unlinked, frame id freed). A SevynWebView Create/Update
+  // likewise syncs its web session from the new props + frame
+  // (Sevyn Browser); a Delete drops it (connection thread
+  // stopped, SHM unlinked, frame id freed).
   void apply(const facebook::react::ShadowViewMutation::List& mutations);
 
   // W5: an animated override for one mounted view — the values the
@@ -320,6 +325,13 @@ class SevynMount {
   // routes the setCamera command into them; every access runs on
   // the host's JS thread (the backend RunLoop thread, per S2).
   std::shared_ptr<SevynMapSessions> mapSessions_;
+  // The host web sessions (Sevyn Browser): the mount syncs them
+  // from props in apply() and reads the frame id in emitNode to
+  // emit the WebFrame op. Shared with the Fabric runtime, which
+  // routes pointer/scroll/key input into them; session
+  // bookkeeping runs on the host's JS thread (each session's
+  // connection thread only touches its SHM segment + socket).
+  std::shared_ptr<SevynWebSessions> webSessions_;
 };
 
 } // namespace sevyn::fabric

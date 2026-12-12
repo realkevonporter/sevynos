@@ -42,7 +42,8 @@ class SevynSchedulerDelegate final : public facebook::react::SchedulerDelegate {
   SevynSchedulerDelegate(
       std::shared_ptr<SevynTextLayoutManager> textLayoutManager,
       std::shared_ptr<SevynTextInputSessions> textInputSessions,
-      std::shared_ptr<SevynMapSessions> mapSessions);
+      std::shared_ptr<SevynMapSessions> mapSessions,
+      std::shared_ptr<SevynWebSessions> webSessions);
   ~SevynSchedulerDelegate() override = default;
 
   SevynSchedulerDelegate(const SevynSchedulerDelegate&) = delete;

@@ -256,6 +256,14 @@ config.resolver.resolveRequest = (context, moduleName, platform) => {
       filePath: path.join(TOOLCHAIN, "renderer", "sevyn-map-view.tsx"),
     };
   }
+  if (moduleName === "sevyn-web-view") {
+    // Sevyn Browser: the typed SevynWebView wrapper over the
+    // host's native SevynWebView component (same staging).
+    return {
+      type: "sourceFile",
+      filePath: path.join(TOOLCHAIN, "renderer", "sevyn-web-view.tsx"),
+    };
+  }
   if (DEDICATED[moduleName]) {
     return {
       type: "sourceFile",

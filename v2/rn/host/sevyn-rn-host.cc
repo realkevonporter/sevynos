@@ -4549,6 +4549,10 @@ void RnHost::dumpHeadlessOps(const std::vector<DrawOp>& ops, uint32_t bg) {
       kind = "pushClip";
     else if (op.kind == DrawOp::Kind::PopClip)
       kind = "popClip";
+    else if (op.kind == DrawOp::Kind::MapFrame)
+      kind = "mapFrame";
+    else if (op.kind == DrawOp::Kind::WebFrame)
+      kind = "webFrame";
     j << "{\"type\":\"" << kind << "\",\"x\":" << op.x << ",\"y\":" << op.y
       << ",\"w\":" << op.w << ",\"h\":" << op.h << ",\"nodeId\":" << op.nodeId;
     if (op.kind == DrawOp::Kind::Rect || op.kind == DrawOp::Kind::Text) {
@@ -4565,7 +4569,9 @@ void RnHost::dumpHeadlessOps(const std::vector<DrawOp>& ops, uint32_t bg) {
         << ",\"mono\":" << (op.fontMono ? "true" : "false")
         << ",\"family\":\"" << jsonEscape(op.fontFamily) << "\"";
     }
-    if (op.kind == DrawOp::Kind::Image)
+    if (op.kind == DrawOp::Kind::Image ||
+        op.kind == DrawOp::Kind::MapFrame ||
+        op.kind == DrawOp::Kind::WebFrame)
       j << ",\"asset\":\"" << jsonEscape(op.asset) << "\"";
     if (!op.gradientStops.empty()) {
       j << ",\"gradient\":{\"angle\":" << op.gradientAngleDeg

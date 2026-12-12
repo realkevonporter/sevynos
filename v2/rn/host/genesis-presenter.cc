@@ -1265,6 +1265,14 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
         drawLiveQuad(op, textSource.liveMapPixels(op.asset), proj);
         break;
       }
+      case DrawOp::Kind::WebFrame: {
+        // Sevyn Browser: native web page frame selected by the
+        // op's asset (/sevyn-web-<id>, id 1..4 — the painter's
+        // allow-list); an illegal name or no frame yet draws
+        // nothing, like the CPU painter.
+        drawLiveQuad(op, textSource.liveWebPixels(op.asset), proj);
+        break;
+      }
       case DrawOp::Kind::PushClip: {
         // Keep the whole stack (radius included): applyClip
         // intersects the rects for the scissor and passes the

@@ -161,6 +161,23 @@ class Painter {
   uint64_t liveMapSeq(const std::string& name);
   const ImagePixels* liveMapPixels(const std::string& name);
   std::unordered_map<std::string, uint64_t> liveMapSeqs();
+  // Live web frames (Sevyn Browser: the Fabric SevynWebView
+  // session's SHM framebuffers, same 64-byte header + RGBA
+  // layout, magic SEVYNWEB — see v2/browser-webd/web-frame.h):
+  // one surface per SHM name, at most 4. liveWebSeq(name) /
+  // liveWebPixels(name) mirror the map pair for the named
+  // segment; an unknown name (anything but /sevyn-web-<id> with
+  // id 1..4) returns 0 / nullptr and opens nothing. A still page
+  // is the normal state, so the surface takes the map's
+  // static-frame inode check, not the video stall path; unlike
+  // the codec-shaped surfaces its frames may be odd-sized (a
+  // browser viewport is whatever Yoga laid out). liveWebSeqs()
+  // reports the current sequence of every web surface opened so
+  // far, keyed by SHM name — the Wayland client polls it to
+  // re-present when a web frame advances (page damage).
+  uint64_t liveWebSeq(const std::string& name);
+  const ImagePixels* liveWebPixels(const std::string& name);
+  std::unordered_map<std::string, uint64_t> liveWebSeqs();
 
  private:
   void fillRect(float x, float y, float w, float h, uint32_t color,
@@ -177,6 +194,7 @@ class Painter {
   void drawLiveImage(const DrawOp& op);
   void drawLiveVideoImage(const DrawOp& op);
   void drawMapFrame(const DrawOp& op);
+  void drawWebFrame(const DrawOp& op);
   // Bilinear blit of an in-memory RGBA buffer into the op's box
   // (premultiplied-alpha interpolation, same as drawImage). Shared
   // by the cached-image path and the live-frame path so the two
@@ -344,13 +362,15 @@ class Painter {
   struct LiveSurface {
     LiveSurface() = default;
     LiveSurface(std::string name, uint64_t magic, int maxW, int maxH,
-                size_t shmSize, bool staticFrame = false)
+                size_t shmSize, bool staticFrame = false,
+                bool allowOddDims = false)
         : name(std::move(name)),
           magic(magic),
           maxW(maxW),
           maxH(maxH),
           shmSize(shmSize),
-          staticFrame(staticFrame) {}
+          staticFrame(staticFrame),
+          allowOddDims(allowOddDims) {}
     std::string name; // SHM name, e.g. "/sevyn-camera-frame"
     uint64_t magic = 0;
     int maxW = 0, maxH = 0;
@@ -367,6 +387,10 @@ class Painter {
     // state, not a stall. On the 1 s no-advance check the segment
     // is inode-compared instead of dropped (see liveSurfaceSeq).
     bool staticFrame = false;
+    // Odd-sized frames are legal (web): the camera/video/map
+    // surfaces keep the even-dimension rule their producers
+    // guarantee; a browser viewport has no such guarantee.
+    bool allowOddDims = false;
   };
   // The camera is one instance (behaviour unchanged from the old
   // single LiveFrame client: same lazy open, same <=2/s retry,
@@ -382,6 +406,10 @@ class Painter {
   // Map surfaces, keyed by SHM name (at most 4 — the backend
   // serves ids 1..4; a 5th distinct name never opens).
   std::unordered_map<std::string, LiveSurface> liveMaps_;
+  // Web surfaces, keyed by SHM name (at most 4 — the Fabric
+  // SevynWebView sessions serve ids 1..4; a 5th distinct name
+  // never opens).
+  std::unordered_map<std::string, LiveSurface> liveWebs_;
   mutable ImagePixels liveImageScratch_;
   bool liveSurfaceOpen(LiveSurface& s);
   void liveSurfaceClose(LiveSurface& s);
@@ -400,6 +428,10 @@ class Painter {
   // is a legal map segment and the map has room; nullptr when the
   // name is not a map segment or the map is full (max 4).
   LiveSurface* liveMapSurface(const std::string& name);
+  // Look up a web surface by SHM name, creating it when the name
+  // is a legal web segment and the map has room; nullptr when the
+  // name is not a web segment or the map is full (max 4).
+  LiveSurface* liveWebSurface(const std::string& name);
 };
 
 } // namespace sevyn

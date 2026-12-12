@@ -450,6 +450,7 @@ if (bundler === "metro") {
       "sevyn-renderer": join(rendererDir, "sevyn-renderer.js"),
       "sevyn-host": hostModule,
       "sevyn-map-view": join(rendererDir, "sevyn-map-view.tsx"),
+      "sevyn-web-view": join(rendererDir, "sevyn-web-view.tsx"),
     },
     nodePaths: [nodeModules],
     format: "iife",

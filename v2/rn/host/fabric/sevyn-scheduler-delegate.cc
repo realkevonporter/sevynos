@@ -53,10 +53,11 @@ const facebook::react::ShadowView& mutationView(
 SevynSchedulerDelegate::SevynSchedulerDelegate(
     std::shared_ptr<SevynTextLayoutManager> textLayoutManager,
     std::shared_ptr<SevynTextInputSessions> textInputSessions,
-    std::shared_ptr<SevynMapSessions> mapSessions)
+    std::shared_ptr<SevynMapSessions> mapSessions,
+    std::shared_ptr<SevynWebSessions> webSessions)
     : mount_(std::make_unique<SevynMount>(
           std::move(textLayoutManager), std::move(textInputSessions),
-          std::move(mapSessions))) {}
+          std::move(mapSessions), std::move(webSessions))) {}
 
 void SevynSchedulerDelegate::setPresentCallback(PresentCallback callback) {
   present_ = std::move(callback);

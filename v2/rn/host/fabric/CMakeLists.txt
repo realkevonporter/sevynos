@@ -656,6 +656,7 @@ add_library(sevyn_fabric STATIC
   sevyn-http-fetch.cc
   sevyn-map-backend.cc
   sevyn-map-view.cc
+  sevyn-web-view.cc
 )
 target_link_libraries(sevyn_fabric PUBLIC fabric PRIVATE PNG::PNG OpenSSL::SSL OpenSSL::Crypto)
 target_include_directories(sevyn_fabric PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)

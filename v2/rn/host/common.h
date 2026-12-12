@@ -21,7 +21,8 @@ struct DrawOp {
     PopClip,
     LiveImage,
     LiveVideoImage,
-    MapFrame
+    MapFrame,
+    WebFrame
   };
   Kind kind = Kind::Rect;
   // Rect / clip / image box.
@@ -121,6 +122,16 @@ struct DrawOp {
   // 1..4 and read the segment at paint time, radius masking the
   // corners. The host re-presents whenever a map frame advances,
   // so tile loads and camera moves land without a JS re-render.
+  // WebFrame: the same again for a native web page frame (Sevyn
+  // Browser) — the asset is the SHM name /sevyn-web-<id> (id 1..4,
+  // v2/browser-webd/web-frame.h, magic SEVYNWEB), published by the
+  // Fabric SevynWebView session that copies sevyn-webd tab frames
+  // into the segment. The mount emits the op; the painter/
+  // presenter open ONLY /sevyn-web-<id> with id 1..4 and read the
+  // segment at paint time, radius masking the corners. The host
+  // re-presents whenever a web frame advances, so page damage
+  // lands without a JS re-render. Web frames may be odd-sized
+  // (a browser viewport is whatever Yoga laid out).
   // Hit-test id: the renderer tags pressable rects/texts so a pointer
   // event can be routed back to the JS node. -1 = not pressable.
   int nodeId = -1;
