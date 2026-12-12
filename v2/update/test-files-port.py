@@ -271,6 +271,24 @@ def main():
     r = run_cli(binary, ["files", "trash-list"], trash_env)
     check("trash-list after empty: empty", r.stdout.strip() == "", r.stdout)
 
+    # --- storage status ---------------------------------------------------
+    r = run_cli(binary, ["storage", "status"],
+                {"SEVYN_STORAGE_DATA_PATH": str(root),
+                 "SEVYN_STORAGE_SYSTEM_PATH": str(tmp)})
+    check("storage status: exit 0", r.returncode == 0, r.stderr)
+    for key in ("data.path=" + str(root), "data.totalBytes=",
+                "data.usedBytes=", "data.freeBytes=",
+                "system.totalBytes=", "system.freeBytes="):
+        check(f"storage status: {key}", key in r.stdout, r.stdout)
+    r = run_cli(binary, ["storage", "status"],
+                {"SEVYN_STORAGE_DATA_PATH": "/nonexistent-sevyn",
+                 "SEVYN_STORAGE_SYSTEM_PATH": str(tmp)})
+    check("storage unknown volume: honest unknown",
+          "data.totalBytes=unknown" in r.stdout, r.stdout)
+    r = run_cli(binary, ["help"])
+    check("help lists sevyn storage status",
+          "sevyn storage status" in r.stdout, r.stdout)
+
     if FAILURES:
         print("FAILURES:", FAILURES)
         return 1

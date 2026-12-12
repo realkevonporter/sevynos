@@ -307,6 +307,8 @@ static void print_usage(FILE *f)
             "                              (0..100, or unknown)\n"
             "  sevyn brightness set <n>  set the panel brightness\n"
             "                              (0..100, applied floor 5)\n"
+            "  sevyn storage status      disk usage for /data and /\n"
+            "                              (key=value bytes)\n"
             "  sevyn lock set-passcode   set the device passcode (6\n"
             "                              digits; prompts on stdin,\n"
             "                              or <new> <confirm> / <current>\n"
@@ -13527,6 +13529,45 @@ static int cmd_brightness(int argc, char **argv)
     return 1;
 }
 
+/* `sevyn storage status` — gap unit 47: disk usage for the data
+ * volume (/data: user files, apps) and the system volume (/),
+ * statvfs bytes as key=value lines Settings parses. Paths are
+ * overridable for tests (SEVYN_STORAGE_DATA_PATH /
+ * SEVYN_STORAGE_SYSTEM_PATH); a volume that cannot be stat'ed
+ * reports unknown, never a fabricated zero. */
+static void storage_volume(const char *name, const char *env,
+                           const char *dflt)
+{
+    const char *path = getenv(env);
+    if (!path || !*path)
+        path = dflt;
+    struct statvfs sv;
+    printf("%s.path=%s\n", name, path);
+    if (statvfs(path, &sv) != 0) {
+        printf("%s.totalBytes=unknown\n", name);
+        printf("%s.usedBytes=unknown\n", name);
+        printf("%s.freeBytes=unknown\n", name);
+        return;
+    }
+    unsigned long long total =
+        (unsigned long long)sv.f_blocks * sv.f_frsize;
+    unsigned long long freeb =
+        (unsigned long long)sv.f_bavail * sv.f_frsize;
+    printf("%s.totalBytes=%llu\n", name, total);
+    printf("%s.usedBytes=%llu\n", name,
+           total > freeb ? total - freeb : 0);
+    printf("%s.freeBytes=%llu\n", name, freeb);
+}
+
+static int cmd_storage(int argc, char **argv)
+{
+    if (argc != 3 || strcmp(argv[2], "status") != 0)
+        return usage();
+    storage_volume("data", "SEVYN_STORAGE_DATA_PATH", "/data");
+    storage_volume("system", "SEVYN_STORAGE_SYSTEM_PATH", "/");
+    return 0;
+}
+
 /* Find the first https:// URL in `tailscale up` output (the
  * interactive-login URL). Returns 1 and copies it to out, 0 when
  * there is none. */
@@ -18069,6 +18110,8 @@ static int dispatch(int argc, char **argv)
         return cmd_volume(argc, argv);
     if (strcmp(argv[1], "brightness") == 0)
         return cmd_brightness(argc, argv);
+    if (strcmp(argv[1], "storage") == 0)
+        return cmd_storage(argc, argv);
     if (strcmp(argv[1], "lock") == 0)
         return cmd_lock(argc, argv);
     if (strcmp(argv[1], "dialog") == 0)

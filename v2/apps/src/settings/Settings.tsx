@@ -769,6 +769,7 @@ type PaneId =
   | "notifications"
   | "privacy"
   | "accounts"
+  | "storage"
   | "accessibility";
 
 type NavItem = {
@@ -862,6 +863,7 @@ const NAV_GROUPS: { title: string; items: NavItem[] }[] = [
       },
       { id: "privacy", label: "Privacy & Security", tile: ["#93c5fd", "#2563eb"] },
       { id: "accounts", label: "Accounts", tile: ["#a5b4fc", "#4f46e5"], glyph: "@" },
+      { id: "storage", label: "Storage", tile: ["#d6d3d1", "#78716c"], glyph: "▤" },
       { id: "accessibility", label: "Accessibility", tile: ["#6ee7b7", "#059669"] },
     ],
   },
@@ -1206,6 +1208,36 @@ export function Settings(): React.ReactElement {
     expiresIn: number;
   } | null>(null);
   const [accountMessage, setAccountMessage] = React.useState<string>("");
+  // Storage (gap unit 47): disk usage from `sevyn storage status`,
+  // re-read on pane open. Unknown volumes say so.
+  const [storage, setStorage] = React.useState<{
+    dataTotal: number;
+    dataUsed: number;
+    dataFree: number;
+    systemTotal: number;
+    systemUsed: number;
+    systemFree: number;
+  } | null>(null);
+  function refreshStorage(): void {
+    const { code, out } = runCli("sevyn storage status");
+    if (code !== 0) {
+      setStorage(null);
+      return;
+    }
+    const num = (key: string): number => {
+      const v = parseField(out, key);
+      const n = v === null ? NaN : parseInt(v, 10);
+      return Number.isFinite(n) ? n : -1;
+    };
+    setStorage({
+      dataTotal: num("data.totalBytes"),
+      dataUsed: num("data.usedBytes"),
+      dataFree: num("data.freeBytes"),
+      systemTotal: num("system.totalBytes"),
+      systemUsed: num("system.usedBytes"),
+      systemFree: num("system.freeBytes"),
+    });
+  }
   function refreshAccount(): void {
     const { code, out } = runCli("sevyn id status");
     if (code !== 0) {
@@ -2044,6 +2076,9 @@ export function Settings(): React.ReactElement {
     }
     if (next === "accounts") {
       refreshAccount();
+    }
+    if (next === "storage") {
+      refreshStorage();
     }
   }
 
@@ -5742,6 +5777,85 @@ export function Settings(): React.ReactElement {
     );
   }
 
+  function renderStoragePane(): React.ReactElement {
+    const fmt = (bytes: number): string => {
+      if (bytes < 0) return "unknown";
+      if (bytes >= 1073741824) return (bytes / 1073741824).toFixed(1) + " GB";
+      if (bytes >= 1048576) return (bytes / 1048576).toFixed(1) + " MB";
+      return Math.round(bytes / 1024) + " KB";
+    };
+    const volume = (
+      label: string,
+      sub: string,
+      total: number,
+      used: number,
+      free: number,
+    ): React.ReactElement => (
+      <View style={{ marginTop: 14 }}>
+        <Text
+          style={{
+            fontSize: 14.5,
+            lineHeight: 19,
+            fontWeight: "bold",
+            color: palette.text,
+          }}
+        >
+          {label}
+        </Text>
+        <Text
+          style={{
+            fontSize: 12.5,
+            lineHeight: 18,
+            color: palette.text2,
+            marginTop: 4,
+          }}
+        >
+          {storage === null
+            ? "Reading disk usage…"
+            : total < 0
+              ? "This volume could not be read."
+              : fmt(used) + " used of " + fmt(total) + " · " + fmt(free) + " free"}
+        </Text>
+        <Text
+          style={{
+            fontSize: 12.5,
+            lineHeight: 18,
+            color: palette.text2,
+            marginTop: 2,
+          }}
+        >
+          {sub}
+        </Text>
+      </View>
+    );
+    return (
+      <View>
+        {paneTitle("Storage", "Disk space on this device.")}
+        {card(
+          <>
+            {volume(
+              "Data",
+              "Your files, apps and downloads (/data).",
+              storage?.dataTotal ?? -1,
+              storage?.dataUsed ?? -1,
+              storage?.dataFree ?? -1,
+            )}
+            {volume(
+              "System",
+              "SevynOS itself (/). Updates install here.",
+              storage?.systemTotal ?? -1,
+              storage?.systemUsed ?? -1,
+              storage?.systemFree ?? -1,
+            )}
+            <View style={{ flexDirection: "row", marginTop: 14 }}>
+              {secondaryButton("Refresh", () => refreshStorage(), true)}
+            </View>
+          </>,
+        )}
+      </View>
+    );
+  }
+
   function renderPane(): React.ReactElement {
     switch (pane) {
       case "about":
@@ -5778,6 +5892,8 @@ export function Settings(): React.ReactElement {
         return renderPrivacyPane();
       case "accounts":
         return renderAccountsPane();
+      case "storage":
+        return renderStoragePane();
       case "accessibility":
         return placeholderPane(
           "Accessibility",

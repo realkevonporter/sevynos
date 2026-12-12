@@ -169,6 +169,12 @@ export const SETTING_TARGETS: Array<{
     pane: "accounts",
   },
   {
+    id: "storage",
+    title: "Storage",
+    keywords: ["disk", "space", "storage", "free"],
+    pane: "storage",
+  },
+  {
     id: "accessibility",
     title: "Accessibility",
     keywords: ["accessibility", "text scaling", "contrast"],
