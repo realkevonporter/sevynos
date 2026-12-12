@@ -197,7 +197,7 @@ def main():
             disk = td / name
             cmd = [sys.executable, str(FIXTURE), "--out", str(disk),
                    "--layout", layout, "--windows-esp-mb", "32",
-                   "--windows-ntfs-mb", "64", "--free-mb", "2200",
+                   "--windows-ntfs-mb", "64", "--free-mb", "4096",
                    "--old-esp-mb", "1152", "--old-data-mb", "864"]
             if extra:
                 cmd += extra
@@ -215,7 +215,7 @@ def main():
         free_mb = int(m.group(1)) if m else -1
         check("probe windows-free finds Windows + free space",
               "disk-windows: yes" in r.stdout and
-              "disk-sevyn: no" in r.stdout and free_mb >= 2016,
+              "disk-sevyn: no" in r.stdout and free_mb >= 3584,
               r.stdout[:300])
         r = sevyn_install("probe", "--disk", str(d_old))
         check("probe windows-oldsevyn finds Windows + old SevynOS",
@@ -233,6 +233,8 @@ def main():
         check("plan auto on free disk is free-space mode",
               "mode: free-space" in r.stdout and
               "protected: 1 2" in r.stdout, r.stdout[:300])
+        check("plan free-space uses the 2048 MiB fresh-install ESP",
+              "size-mb: 2048" in r.stdout, r.stdout[:300])
         r = sevyn_install("plan", "--disk", str(d_nofree), expect=1)
         check("plan auto on nofree disk refuses with the shrink hint",
               "Shrink Windows 11 by ~10 GB" in r.stderr,
@@ -241,6 +243,19 @@ def main():
         check("plan auto on old-SevynOS disk is replace mode",
               "mode: replace" in r.stdout and "replaced: 3 4" in r.stdout,
               r.stdout[:300])
+        # The old run is 1152 + 864 = 2016 MiB: too small for the
+        # 2048 + 1536 fresh sizes, so replace must fall back to
+        # the legacy 1152 MiB ESP instead of refusing.
+        check("plan replace on a legacy-size run falls back to "
+              "the 1152 MiB ESP",
+              "size-mb: 1152" in r.stdout, r.stdout[:300])
+        # A run big enough for the fresh sizes gets the 2048 ESP.
+        d_big_old = build_disk("win-bigold.img", "windows-oldsevyn",
+                               extra=["--old-data-mb", "2600"])
+        r = sevyn_install("plan", "--disk", str(d_big_old), expect=0)
+        check("plan replace on a big run uses the 2048 MiB ESP",
+              "mode: replace" in r.stdout and
+              "size-mb: 2048" in r.stdout, r.stdout[:300])
         r = sevyn_install("plan", "--disk", str(d_nofree),
                           "--target", "free", expect=1)
         check("plan --target free on nofree disk refuses", True)

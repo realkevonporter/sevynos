@@ -1306,6 +1306,56 @@ def main():
     shutil.rmtree(gd3)
     shutil.rmtree(gesp3)
 
+    # Case 3b — size-based .prev degrade (the exact GF65 scenario,
+    # 2026-12-12): the good slot's files EXIST, but the ESP fits
+    # the new boot set and not the .prev re-creation. The update
+    # must land degraded (no .prev, no "previous" entry, loud log)
+    # instead of refusing. Geometry: hard peak 49 + 52 = 101 MiB
+    # (+32 margin = 133); .prev peak 53 + 49 = 102 (+32 = 134).
+    # An ESP cap of 133.5 MiB discriminates the two.
+    esp_3b = 133 * 1024 * 1024 + 512 * 1024
+    gd3b, gesp3b, kern_b3b, init_b3b = geo_fixture(
+        "prevdegrade", esp_3b)
+    master5b, slave5b = pty.openpty()
+    env_geo3b = geo_env("prevdegrade", gd3b, gesp3b, esp_3b)
+    env_geo3b["SEVYN_UPDATE_CTL"] = os.ttyname(slave5b)
+    d_geo3b = Daemon(tmp, env_geo3b)
+    check("geometry prev-degrade: daemon starts", d_geo3b.start())
+    write_feed(server_dir, key_file, "geo-prevdegrade-2", "nightly",
+               artifacts_for(kern_b3b, init_b3b))
+    n_rb = geo_reboots()
+    check("geometry prev-degrade: APPLY accepted (not refused)",
+          d_geo3b.sock("APPLY") == "OK applying geo-prevdegrade-2")
+    check("geometry prev-degrade: apply requested a reboot",
+          geo_apply_done(d_geo3b) and geo_wait_reboot(n_rb),
+          f"reboots={geo_reboots()}")
+    check("geometry prev-degrade: degrade is logged loudly",
+          d_geo3b.watcher.wait_for(
+              ".prev re-creation needs", timeout=15))
+    st_geo3b = json.loads((gd3b / "slot-state.json").read_text())
+    check("geometry prev-degrade: apply flipped state to B",
+          st_geo3b["active"] == "B" and st_geo3b["good"] == "A" and
+          st_geo3b["version"] == "geo-prevdegrade-2", str(st_geo3b))
+    check("geometry prev-degrade: ESP /vmlinuz is the new kernel",
+          sha256_file(gesp3b / "vmlinuz") == sha256_file(kern_b3b))
+    check("geometry prev-degrade: ESP initramfs is the new one",
+          sha256_file(gesp3b / "initramfs.cpio.gz") ==
+          sha256_file(init_b3b))
+    check("geometry prev-degrade: no .prev files on the ESP",
+          not (gesp3b / "vmlinuz.prev").exists() and
+          not (gesp3b / "initramfs.prev.cpio.gz").exists())
+    grub_geo3b = (gesp3b / "EFI" / "ubuntu" / "grub.cfg").read_text()
+    check("geometry prev-degrade: grub.cfg omits previous entry",
+          "vmlinuz.prev" not in grub_geo3b and
+          "SevynOS (previous)" not in grub_geo3b, grub_geo3b)
+    check("geometry prev-degrade: ESP sync leaves no temp files",
+          not list(gesp3b.glob("*.tmp.*")))
+    d_geo3b.stop()
+    os.close(master5b)
+    os.close(slave5b)
+    shutil.rmtree(gd3b)
+    shutil.rmtree(gesp3b)
+
     # Case 4 — a big preserved menu: the old fixed 2048-byte grub.cfg
     # buffer refused the whole update ("grub.cfg too long") once the
     # preserved other-OS entries passed ~1.4 KiB. The menu is now

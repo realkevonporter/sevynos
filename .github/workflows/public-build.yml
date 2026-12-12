@@ -324,6 +324,20 @@ jobs:
               sys.exit(1)
           print("all v2 release assets under the 2 GiB cap")
           EOF
+      - name: Guard ESP budget (legacy 1152 MiB ESP must apply this)
+        run: |
+          # Permanent update fix (2026-12-12): never publish a
+          # nightly installed systems cannot apply. The formula
+          # guard recomputes the updater's steady-state,
+          # .prev-preserved, and legacy-transition ESP peaks
+          # against the LEGACY 1152 MiB ESP (not the 2048 MiB
+          # fresh-install ESP). build-genesis-image.sh already
+          # ran it; this pre-publish re-check is the second gate,
+          # beside the 2 GiB cap guard. Fail-closed: the previous
+          # nightly stays published.
+          python3 v2/image/check-esp-budget.py \
+            --kernel v2/image/build/vmlinuz \
+            --initramfs v2/image/build/initramfs.cpio.gz
       - name: Publish nightly release
         uses: ncipollo/release-action@v1
         with:
