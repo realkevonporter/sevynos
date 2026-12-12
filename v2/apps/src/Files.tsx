@@ -85,7 +85,7 @@
 // moves to /data/.Trash (`sevyn files trash`); the Trash sidebar
 // row opens it, where Restore / Delete Permanently / Empty Trash
 // act. Out of scope for this port: archive extract, back/forward,
-// Places.
+// Places. Back/forward history (gap unit 41) rides the toolbar.
 
 import * as React from "react";
 import { View, Text, Image, Pressable, ScrollView, TextInput } from "./host";
@@ -389,6 +389,11 @@ const INLINE_MENU_ID = "inline";
 
 export function Files(): React.ReactElement {
   const [path, setPath] = React.useState("/data");
+  // Back/forward history (gap unit 41): folder paths visited, most
+  // recent last. A fresh navigation clears the forward stack; a
+  // refresh of the current folder records nothing.
+  const [backStack, setBackStack] = React.useState<string[]>([]);
+  const [forwardStack, setForwardStack] = React.useState<string[]>([]);
   // Accent (folder/file icon colour): re-read on every render, so a
   // choice picked in Settings applies on the next navigation.
   const accent = readAccent();
@@ -585,11 +590,15 @@ export function Files(): React.ReactElement {
     }
   }
 
-  function navigate(next: string): void {
+  function navigate(next: string, record = true): void {
     const r = listDir(next);
     if (r.error) {
       setError(r.error);
       return;
+    }
+    if (record && next !== path) {
+      setBackStack((s) => [...s.slice(-49), path]);
+      setForwardStack([]);
     }
     setError(null);
     // Navigating away closes the install dialog (Install/Cancel
@@ -604,6 +613,22 @@ export function Files(): React.ReactElement {
     setFavorites(readFavorites());
     Sevyn.log("FILES listed " + next + " (" + r.entries.length + ")");
     refreshVolumes(next);
+  }
+
+  function goBack(): void {
+    const target = backStack[backStack.length - 1];
+    if (target === undefined) return;
+    setBackStack((s) => s.slice(0, -1));
+    setForwardStack((s) => [...s, path]);
+    navigate(target, false);
+  }
+
+  function goForward(): void {
+    const target = forwardStack[forwardStack.length - 1];
+    if (target === undefined) return;
+    setForwardStack((s) => s.slice(0, -1));
+    setBackStack((s) => [...s, path]);
+    navigate(target, false);
   }
 
   // P3 Launcher: a file launch (Sevyn.openFile, the --open <path>
@@ -1590,6 +1615,37 @@ export function Files(): React.ReactElement {
             marginRight: 8,
           }}
         >
+          {(
+            [
+              ["‹", goBack, backStack.length > 0],
+              ["›", goForward, forwardStack.length > 0],
+            ] as [string, () => void, boolean][]
+          ).map(([glyph, go, enabled]) => (
+            <Pressable
+              key={glyph}
+              onPress={enabled ? go : undefined}
+              style={{
+                width: 28,
+                height: BREADCRUMB_HEIGHT,
+                justifyContent: "center",
+                alignItems: "center",
+                marginRight: 2,
+                borderRadius: 6,
+                backgroundColor: colors.hover,
+                opacity: enabled ? 1 : 0.35,
+              }}
+            >
+              <Text
+                style={{
+                  ...typeStyle("body"),
+                  color: colors.textPrimary,
+                  fontWeight: "bold",
+                }}
+              >
+                {glyph}
+              </Text>
+            </Pressable>
+          ))}
           {crumbs.map((seg, i) => (
             <React.Fragment key={seg.path}>
               {i > 0 ? (
