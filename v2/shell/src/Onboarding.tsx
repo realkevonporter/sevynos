@@ -3,10 +3,10 @@
 // First-run setup as a step machine: STEPS is the ordered list of
 // step entries (id + component); each step writes one field of the
 // shared OnboardingState, and Ready reads them all. At this head
-// the machine holds Hello -> Language -> Passcode -> Ready (4 dots);
-// the remaining seven steps slot in as one array entry each, in the
-// LOCKED order (SPEC.md): Region & Keyboard, Accessibility, Wi-Fi,
-// Terms, Sevyn ID, Appearance, Privacy.
+// the machine holds Hello -> Language -> Region & Keyboard ->
+// Passcode -> Ready (5 dots); the remaining steps slot in as one
+// array entry each, in the LOCKED order (SPEC.md): Accessibility,
+// Wi-Fi, Terms, Sevyn ID, Appearance, Privacy.
 // The gate in Shell.tsx mounts this instead of the desktop until
 // onboardingCompleted is "1".
 //
@@ -56,6 +56,7 @@
 
 import * as React from "react";
 import { View, Text, Pressable } from "./host";
+import { RegionStep, validKeyboardId } from "./OnboardingRegion";
 import { accentFill, normalizeThemeMode, resolveAccent, type ThemeMode } from "./theme";
 import { LanguageStep } from "./OnboardingLanguage";
 
@@ -80,9 +81,15 @@ export const ALL_STEP_IDS: readonly string[] = [
 // valid_onboarding_step) — the eleven above, plus the legacy
 // single digits 0-9, which read_settings would otherwise repair
 // to the default and restart a mid-flow device.
-export type StepId = "hello" | "language" | "passcode" | "ready";
+export type StepId = "hello" | "language" | "region" | "passcode" | "ready";
 
-export const STEP_IDS: readonly StepId[] = ["hello", "language", "passcode", "ready"];
+export const STEP_IDS: readonly StepId[] = [
+  "hello",
+  "language",
+  "region",
+  "passcode",
+  "ready",
+];
 
 // One object: language, region, keyboard, wifi, sevynId,
 // passcode, appearance, accent (SPEC.md data model). Each step
@@ -98,8 +105,11 @@ export interface OnboardingState {
   language: string;
   /** ISO country, default "US". */
   region: string;
-  /** Keyboard layout id, default "us" (QWERTY US). The layout
-   * mechanism is OB-3's to prove — no key or verb exists yet. */
+  /** Keyboard layout id, default "us" (QWERTY US). Persisted as
+   * the `keyboard` setting; NOT applied yet — the mechanism is
+   * half-proven (see OnboardingRegion.tsx: Genesis C18 ships
+   * `xkb-layout`, but the host has no sender for it and closes
+   * the keymap fd unread, so typing stays US QWERTY). */
   keyboard: string;
   /** "" = not chosen yet (Ready shows the offline default);
    * a network name when connected; "Offline" on the Wi-Fi skip. */
@@ -792,6 +802,12 @@ const STEPS: readonly StepDef[] = [
     continueLabel: STRINGS.continue,
   },
   {
+    id: "region",
+    component: RegionStep,
+    hasContinue: true,
+    continueLabel: STRINGS.continue,
+  },
+  {
     id: "passcode",
     component: PasscodeStep,
     hasContinue: false,
@@ -830,15 +846,17 @@ export function Onboarding(props: OnboardingProps): React.ReactElement {
   const [stepIndex, setStepIndex] = React.useState<number>(() =>
     stepIndexFor(readSetting("onboardingStep")),
   );
-  // The shared state object (SPEC.md data model). Language and
-  // region read their stored values (bare "en" is v1 US English);
+  // The shared state object (SPEC.md data model). Language,
+  // region and keyboard read their stored values (bare "en" is v1
+  // US English; an unknown stored keyboard falls back to "us");
   // appearance and accent start from the live Shell props.
   const [state, setState] = React.useState<OnboardingState>(() => {
     const language = readSetting("language");
+    const keyboard = readSetting("keyboard");
     return {
       language: language === null || language === "en" ? "en-US" : language,
       region: readSetting("region") ?? "US",
-      keyboard: "us",
+      keyboard: keyboard !== null && validKeyboardId(keyboard) ? keyboard : "us",
       wifi: "",
       sevynId: "",
       passcode: "",

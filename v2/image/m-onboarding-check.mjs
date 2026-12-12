@@ -9,7 +9,8 @@
 //   1. hello: Hello appears (Get Started violet 52px, no top bar, no dock);
 //      power off on Hello, flag never written.
 //   2. resume-hello: Hello again (the no-write resume); tap Get Started
-//      -> Language appears (OB-2); tap Continue -> the passcode pad
+//      -> Language appears (OB-2); tap Continue -> Region &
+//      Keyboard (OB-3); tap Continue -> the passcode pad
 //      appears (P6); enter 123456 twice (entry + confirm) -> the
 //      passcode is set (`EXEC sevyn lock set-passcode` in the serial
 //      log) -> "You are Ready" appears; power off on Ready.
@@ -1006,11 +1007,11 @@ async function main() {
       "no button to click",
     );
   }
-  // --- OB-2: the Language step sits between Hello and passcode. ---
+  // --- OB-2: the Language step sits between Hello and Region. ---
   // Its footer Continue is the violet button (44px); the current-step
   // dot is violet too and sits left of it, so the click aims at the
   // box's right end, as on Ready. The click is proven by the step
-  // write it produces (onboardingStep passcode) — the EXEC line
+  // write it produces (onboardingStep region) — the EXEC line
   // retroactively proves the Language screen was showing.
   const languageShot = await waitForViolet(b);
   check(
@@ -1035,19 +1036,51 @@ async function main() {
     );
     const langWrite = await waitForExec(
       b,
-      /EXEC sevyn settings set onboardingStep passcode/,
+      /EXEC sevyn settings set onboardingStep region/,
       60000,
       beforeLang,
     );
-    check("boot2 language: Continue wrote onboardingStep passcode", !!langWrite);
+    check("boot2 language: Continue wrote onboardingStep region", !!langWrite);
   } else {
     check(
-      "boot2 language: Continue wrote onboardingStep passcode",
+      "boot2 language: Continue wrote onboardingStep region",
       false,
       "no button to click",
     );
   }
-  // --- P6: the passcode step sits between Language and Ready. ---
+  // --- OB-3: Region & Keyboard sits between Language and passcode.
+  const regionShot = await waitForViolet(b);
+  check(
+    "boot2 region: Continue button paints violet (44px high)",
+    !!regionShot?.box &&
+      regionShot.box.h >= 40 &&
+      regionShot.box.h <= 48 &&
+      regionShot.box.w >= 300,
+    regionShot?.box
+      ? `${regionShot.box.w}x${regionShot.box.h} at ${regionShot.box.x},${regionShot.box.y}`
+      : "no violet box",
+  );
+  if (regionShot?.box) {
+    const beforeRegion = logLines(b.logPath).length;
+    await pointerClick(
+      b.qmp,
+      1920,
+      1080,
+      regionShot.box.x + regionShot.box.w - 20,
+      regionShot.box.y + regionShot.box.h / 2,
+      b.logPath,
+    );
+    const passcodeWrite = await waitForExec(
+      b,
+      /EXEC sevyn settings set onboardingStep passcode/,
+      60000,
+      beforeRegion,
+    );
+    check("boot2 region: Continue wrote onboardingStep passcode", !!passcodeWrite);
+  } else {
+    check("boot2 region: Continue wrote onboardingStep passcode", false, "no button to click");
+  }
+  // --- P6: the passcode step sits between Region & Keyboard and Ready. ---
   // Get Started shows the pad (no violet button on this screen — the
   // pad auto-submits at six confirm digits, the lock screen's
   // auto-verify shape). Drive 123456 twice (entry + confirm) and

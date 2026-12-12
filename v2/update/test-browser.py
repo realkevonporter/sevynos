@@ -1363,7 +1363,7 @@ def main():
           r.stdout.strip() == "wallpaperStyle=default", r.stdout + r.stderr)
 
     # --- settings: onboarding keys (first-boot setup) ---
-    # The fourteen-key store: every new key round-trips, an invalid
+    # The fifteen-key store: every new key round-trips, an invalid
     # value is refused (exit 1, file untouched), and a set writes
     # one complete valid JSON file (atomic temp+rename — no .tmp
     # left behind, no torn half).
@@ -1372,6 +1372,7 @@ def main():
         ("onboardingStep", "passcode", "hello"),
         ("language", "en-US", "en"),
         ("region", "GB", "US"),
+        ("keyboard", "dvorak", "us"),
         ("timezone", "Europe/London", "UTC"),
         ("sevynIdHandle", "kevon@sevynid.com", ""),
         ("mode", "light", "dark"),
@@ -1412,6 +1413,7 @@ def main():
         ("onboardingStep", "10"),
         ("language", "english"),
         ("region", "usa"),
+        ("keyboard", "qwerty"),
         ("timezone", "New York"),
         ("sevynIdHandle", 'a"b'),
         ("mode", "blue"),
@@ -1430,12 +1432,12 @@ def main():
         check(f"settings set: refused {key} leaves the file alone",
               Path(settings_path).read_text() == before)
     # The file on disk is one complete valid JSON object with all
-    # fourteen keys, and no temp file survives the write.
+    # fifteen keys, and no temp file survives the write.
     stored = json.loads(Path(settings_path).read_text())
-    check("settings file: valid JSON with all fourteen keys",
+    check("settings file: valid JSON with all fifteen keys",
           set(stored) == {"wallpaperStyle", "wallpaperColor",
                           "onboardingCompleted", "onboardingStep",
-                          "language", "region", "timezone",
+                          "language", "region", "keyboard", "timezone",
                           "sevynIdHandle", "mode", "accent", "filesView",
                           "displayMode", "displaySide", "displayOutputs"},
           str(sorted(stored)))

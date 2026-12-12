@@ -271,7 +271,7 @@ static void print_usage(FILE *f)
             "  sevyn files clipboard clear   clear the clipboard\n"
             "  sevyn settings get <key>    show a setting (wallpaperStyle,\n"
             "                              wallpaperColor, onboardingCompleted,\n"
-            "                              onboardingStep, language, region,\n"
+            "                              onboardingStep, language, region, keyboard,\n"
             "                              timezone, sevynIdHandle, mode,\n"
             "                              accent, filesView; the\n"
             "                              default when unset)\n"
@@ -1746,7 +1746,11 @@ static int cmd_files(int argc, char **argv)
  * the legacy single digits 0-9 stay valid on read so a device
  * mid-flow when the IDs landed does not restart setup, and the
  * shell maps them to their step), language (BCP 47,
- * "en" in v1), region (ISO country, "US"), timezone (IANA,
+ * "en" in v1), region (ISO country, "US"), keyboard (layout id,
+ * "us" — QWERTY US; "uk", "dvorak", "colemak" — a persisted
+ * preference only, nothing applies it yet: the host has no path to
+ * the compositor's xkb-layout op and ignores the keymap fd, see
+ * OnboardingRegion.tsx), timezone (IANA,
  * "UTC"), sevynIdHandle (display only — the OIDC tokens live in
  * the root-only account record, never here), mode ("dark" |
  * "light"), filesView ("list" | "grid", the Files listing,
@@ -1763,6 +1767,7 @@ static int cmd_files(int argc, char **argv)
 #define DEFAULT_ONBOARDING_STEP "hello"
 #define DEFAULT_LANGUAGE "en"
 #define DEFAULT_REGION "US"
+#define DEFAULT_KEYBOARD "us"
 #define DEFAULT_TIMEZONE "UTC"
 #define DEFAULT_SEVYN_ID_HANDLE ""
 #define DEFAULT_MODE "dark"
@@ -1842,6 +1847,12 @@ static int valid_region(const char *v)
 {
     return strlen(v) == 2 && v[0] >= 'A' && v[0] <= 'Z' &&
            v[1] >= 'A' && v[1] <= 'Z';
+}
+
+static int valid_keyboard(const char *v)
+{
+    return strcmp(v, "us") == 0 || strcmp(v, "uk") == 0 ||
+           strcmp(v, "dvorak") == 0 || strcmp(v, "colemak") == 0;
 }
 
 static int valid_timezone(const char *v)
@@ -1973,6 +1984,7 @@ static const settings_key_def SETTINGS_KEYS[] = {
     {"onboardingStep", DEFAULT_ONBOARDING_STEP, valid_onboarding_step},
     {"language", DEFAULT_LANGUAGE, valid_language},
     {"region", DEFAULT_REGION, valid_region},
+    {"keyboard", DEFAULT_KEYBOARD, valid_keyboard},
     {"timezone", DEFAULT_TIMEZONE, valid_timezone},
     {"sevynIdHandle", DEFAULT_SEVYN_ID_HANDLE, valid_sevyn_id_handle},
     {"mode", DEFAULT_MODE, valid_mode},

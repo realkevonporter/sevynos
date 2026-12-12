@@ -228,9 +228,9 @@ function makeCtx(initial) {
     assert.equal(c.selectedRadios().length, 1, "one selected radio");
     assert.ok(c.texts().includes("English - United States"), "US option present");
   });
-  check("language: footer has Back + 4 dots + 44px Continue", () => {
+  check("language: footer has Back + 5 dots + 44px Continue", () => {
     assert.ok(c.texts().includes("Back"), "Back in the footer");
-    assert.equal(c.dots().length, 4, "4 dots at this head");
+    assert.equal(c.dots().length, 5, "5 dots at this head");
     const cur = c.dots().filter((d) => d.w === 20);
     assert.equal(cur.length, 1, "one current dot");
     assert.equal(cur[0].color, "#8B8BFF", "current dot is the accent pill");
@@ -266,13 +266,14 @@ function makeCtx(initial) {
     assert.equal(c.selectedRadios().length, 1, "still exactly one selected radio");
   });
   c.tapText("Continue");
-  check("language Continue: writes onboardingStep passcode", () => {
+  check("language Continue: writes onboardingStep region", () => {
     assert.ok(
-      c.settingsWrites.includes("sevyn settings set onboardingStep passcode"),
-      "passcode written",
+      c.settingsWrites.includes("sevyn settings set onboardingStep region"),
+      "region written",
     );
-    assert.ok(c.texts().includes("Create a passcode"), "passcode title");
+    assert.ok(c.texts().includes("Region & Keyboard"), "region title");
   });
+  c.tapText("Continue");
   c.enterCode("123456");
   c.enterCode("123456");
   check("ready after en-GB: Language reads 'English (UK)'", () => {
@@ -282,14 +283,14 @@ function makeCtx(initial) {
   });
 }
 
-// --- Flow 3: Back from passcode returns to Language; Back again to Hello. ---
+// --- Flow 3: Back from Region returns to Language; Back again to Hello. ---
 {
   const c = makeCtx({});
   c.tapText("Get Started");
   c.tapText("English - Canada");
   c.tapText("Continue");
   c.tapText("Back");
-  check("back on passcode returns to Language, writes onboardingStep language", () => {
+  check("back on region returns to Language, writes onboardingStep language", () => {
     assert.ok(
       c.settingsWrites.includes("sevyn settings set onboardingStep language"),
       "language written",
@@ -313,6 +314,7 @@ function makeCtx(initial) {
     assert.equal(c.selectedRadios().length, 1, "one selected radio");
   });
   c.tapText("Continue");
+  c.tapText("Continue");
   c.tapText("Set up later");
   check("ready after en-CA: Language reads 'English (Canada)'", () => {
     assert.ok(c.texts().includes("English (Canada)"), "language row is English (Canada)");
@@ -328,13 +330,14 @@ function makeCtx(initial) {
       c.texts().includes("Choose the language SevynOS will use."),
       "language sub",
     );
-    assert.equal(c.dots().length, 4, "4 dots on resume");
+    assert.equal(c.dots().length, 5, "5 dots on resume");
   });
   const c2 = makeCtx({ step: "language", language: "en-AU" });
   check("resume with stored en-AU: Australia selected", () => {
     assert.ok(c2.texts().includes("English - Australia"), "AU option present");
     assert.equal(c2.selectedRadios().length, 1, "one selected radio");
   });
+  c2.tapText("Continue");
   c2.tapText("Continue");
   c2.tapText("Set up later");
   check("ready after stored en-AU: Language reads 'English (Australia)'", () => {
