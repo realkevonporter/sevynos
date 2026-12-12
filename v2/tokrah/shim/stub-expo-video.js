@@ -43,6 +43,20 @@
 //     unavailable) land in status "error" + a statusChange event
 //     carrying {message, code} — never a throw into render/effects.
 //     replace()/replaceAsync() is the retry path out of error.
+//   * Slot manager: videod caps at 4 open videos, but a feed
+//     mounts far more players than that. Players beyond the cap
+//     queue FIFO in status "loading" instead of erroring, and
+//     promote as slots free (release/remove/error). Transient
+//     open failures (too-many-videos from a holder outside this
+//     shim, open-failed, video-unavailable) retry with backoff;
+//     play() on a transiently-errored player retries the load.
+//     fail() always stops the daemon video and frees the slot —
+//     an errored player never squats on one.
+//   * First frame: VideoView paints the live source (and fires
+//     onFirstFrameRender) only once the daemon reports frames>0;
+//     before that it paints the poster (props.poster, or the
+//     source's poster/metadata.artwork) over the black placeholder,
+//     so a thumbnail overlay never uncovers a black segment.
 //   * No host verb exists for volume (except 0 == muted, above),
 //     playbackRate, or thumbnails: volume/rate are stored and
 //     reported (partial volume does not change daemon gain), and
@@ -68,6 +82,33 @@ const { SevynVideo } = require("../../rn/renderer/sevyn-video.js");
 
 const POLL_MS = 500;
 
+// --- slot manager -------------------------------------------------
+// videod's hard cap. Players that cannot get a slot wait FIFO;
+// promotion is driven by releaseSlot() below.
+const MAX_VIDEO_SLOTS = 4;
+let videoSlotsInUse = 0;
+const videoSlotWaiters = [];
+function promoteVideoSlotWaiters() {
+  while (videoSlotsInUse < MAX_VIDEO_SLOTS && videoSlotWaiters.length > 0) {
+    const waiter = videoSlotWaiters.shift();
+    if (waiter.cancelled) continue;
+    videoSlotsInUse++;
+    waiter.grant();
+  }
+}
+const TRANSIENT_CODES = {
+  "too-many-videos": true,
+  "open-failed": true,
+  "video-unavailable": true,
+};
+const OPEN_RETRY_DELAYS_MS = [400, 1200];
+function delay(ms) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    if (timer && typeof timer.unref === "function") timer.unref();
+  });
+}
+
 const CONTENT_FIT_TO_RESIZE_MODE = {
   cover: "cover",
   contain: "contain",
@@ -81,9 +122,12 @@ const CONTENT_FIT_TO_RESIZE_MODE = {
 // black rectangle. Returns {uri} | {uri:null} (idle) | {error}.
 function normalizeSource(source) {
   if (source === null || source === undefined || source === "") return { uri: null };
-  if (typeof source === "string") return { uri: source };
-  if (typeof source === "object" && typeof source.uri === "string" && source.uri)
-    return { uri: source.uri };
+  if (typeof source === "string") return { uri: source, poster: null };
+  if (typeof source === "object" && typeof source.uri === "string" && source.uri) {
+    const metadata = source.metadata || {};
+    const poster = source.poster || metadata.artwork || metadata.poster;
+    return { uri: source.uri, poster: typeof poster === "string" ? poster : null };
+  }
   return {
     error: "Video source is not supported on SevynOS (expected a URI string or {uri}).",
   };
@@ -130,6 +174,11 @@ function createVideoPlayer(source) {
     volume: 1,
     playbackRate: 1,
     timeUpdateEventInterval: 0,
+    frames: 0, // daemon-reported frames rendered for the current id
+    firstFrameReady: false, // frames>0 seen; gates VideoView paint
+    poster: null, // source poster/artwork URI, painted pre-first-frame
+    slotHeld: false, // this player owns one of the 4 daemon slots
+    slotWaiter: null, // pending FIFO slot request, if queued
     appliedMuted: false, // daemon-confirmed mute for the current id
     muteOpPending: false,
     listeners: {}, // event -> [listener]
@@ -142,6 +191,52 @@ function createVideoPlayer(source) {
 
   function effectiveMuted() {
     return s.muted || s.volume === 0;
+  }
+
+  // Acquire one of the 4 daemon slots, queueing FIFO when full.
+  // Resolves true when granted (slotHeld set); a cancelled wait
+  // (release while queued) resolves false. A player that already
+  // holds a slot (replace) keeps it — no re-queue, no starvation
+  // of its own next source.
+  function acquireSlot() {
+    if (s.slotHeld) return Promise.resolve(true);
+    if (videoSlotsInUse < MAX_VIDEO_SLOTS && videoSlotWaiters.length === 0) {
+      videoSlotsInUse++;
+      s.slotHeld = true;
+      return Promise.resolve(true);
+    }
+    return new Promise((resolve) => {
+      const waiter = {
+        cancelled: false,
+        grant() {
+          if (s.slotWaiter === waiter) s.slotWaiter = null;
+          s.slotHeld = true;
+          resolve(true);
+        },
+        cancel() {
+          waiter.cancelled = true;
+          if (s.slotWaiter === waiter) s.slotWaiter = null;
+          resolve(false);
+        },
+      };
+      s.slotWaiter = waiter;
+      videoSlotWaiters.push(waiter);
+    });
+  }
+
+  function cancelSlotWait() {
+    if (s.slotWaiter !== null) s.slotWaiter.cancel();
+  }
+
+  // Free this player's slot (if any) and promote the FIFO head.
+  // Callers stop the daemon video first (or chain this after the
+  // stop) so the promoted player's open does not race the cap.
+  function releaseSlot() {
+    cancelSlotWait();
+    if (!s.slotHeld) return;
+    s.slotHeld = false;
+    videoSlotsInUse--;
+    promoteVideoSlotWaiters();
   }
 
   function emit(event, payload) {
@@ -263,6 +358,10 @@ function createVideoPlayer(source) {
     if (st.height > 0) s.height = st.height;
     s.hasAudio = st.hasAudio === true;
     if (st.codec) s.codec = st.codec;
+    if (typeof st.frames === "number" && st.frames > 0) s.frames = st.frames;
+    // A positive position also proves frames rendered, for a
+    // daemon reply that omits the counter.
+    if (s.frames > 0 || st.currentTimeSec > 0) s.firstFrameReady = true;
     s.appliedMuted = st.muted === true;
     if (st.state === "ended") {
       s.currentTime =
@@ -322,8 +421,27 @@ function createVideoPlayer(source) {
     s.desiredPlaying = false;
     setPlaying(false);
     stopPolling();
-    if (info.code === "no-such-video") s.id = null;
+    const id = s.id;
+    s.id = null;
+    s.frames = 0;
+    s.firstFrameReady = false;
     setStatus("error", info);
+    // An errored player never squats on a daemon slot: stop the
+    // video (if one is open) and free the slot for the FIFO head,
+    // chained after the stop so promotion cannot race the cap.
+    if (id !== null) {
+      // Generation guard: a play()/replace() retry that starts
+      // before the stop lands owns the slot now — freeing it here
+      // would undercount and over-promote the FIFO queue. The
+      // newer load releases it on its own error/remove path.
+      const generation = s.generation;
+      const freeIfStillMine = () => {
+        if (s.generation === generation) releaseSlot();
+      };
+      SevynVideo.stop(id).then(freeIfStillMine, freeIfStillMine);
+    } else {
+      releaseSlot();
+    }
   }
 
   // Apply the current effective mute to the open video if the
@@ -363,18 +481,9 @@ function createVideoPlayer(source) {
         await applyMutedIfNeeded();
       } catch (err) {
         // Cannot mute a playing/open video: fail closed rather
-        // than keep sounding. Stop frees the slot; replace() is
-        // the retry path.
-        const id = s.id;
-        s.id = null;
+        // than keep sounding. fail() stops the video and frees
+        // the slot; replace()/play() is the retry path.
         fail(err);
-        if (id !== null) {
-          try {
-            await SevynVideo.stop(id);
-          } catch {
-            // Already failing closed; a stop error changes nothing.
-          }
-        }
       }
     });
   }
@@ -397,7 +506,12 @@ function createVideoPlayer(source) {
           // A dead previous video must not block the new source.
         }
       }
-      if (s.released || s.generation !== generation) return;
+      if (s.released || s.generation !== generation) {
+        // A newer load owns the slot now (replace retains it);
+        // only a released player frees it here.
+        if (s.released) releaseSlot();
+        return;
+      }
       if (normalized.error) {
         const err = new Error(normalized.error);
         err.code = "unsupported-source";
@@ -405,28 +519,61 @@ function createVideoPlayer(source) {
         throw err;
       }
       if (normalized.uri === null) {
+        releaseSlot();
         setStatus("idle");
         return;
       }
+      // Queue for a daemon slot instead of erroring at the cap:
+      // a feed mounts more players than videod can open, and the
+      // overflow used to blacken permanently (2026-12-12 GF65).
+      const granted = await acquireSlot();
+      if (!granted || s.released || s.generation !== generation) {
+        if (s.released) releaseSlot();
+        return;
+      }
       let st;
-      try {
-        st = await SevynVideo.open(normalized.uri);
-      } catch (err) {
-        if (s.released || s.generation !== generation) return;
-        fail(err);
-        throw err;
+      for (let attempt = 0; ; attempt++) {
+        try {
+          st = await SevynVideo.open(normalized.uri);
+          break;
+        } catch (err) {
+          if (s.released || s.generation !== generation) {
+            if (s.released) releaseSlot();
+            return;
+          }
+          const info = errorInfo(err);
+          if (TRANSIENT_CODES[info.code] && attempt < OPEN_RETRY_DELAYS_MS.length) {
+            // too-many-videos here means a holder outside this
+            // shim (the Video app); open-failed/video-unavailable
+            // may be a daemon still starting. Back off and retry
+            // in the same slot instead of erroring the card.
+            await delay(OPEN_RETRY_DELAYS_MS[attempt]);
+            if (s.released || s.generation !== generation) {
+              if (s.released) releaseSlot();
+              return;
+            }
+            continue;
+          }
+          fail(err);
+          throw err;
+        }
       }
       if (s.released || s.generation !== generation) {
-        // Released/replaced while opening: free the slot we just
-        // took, or it leaks against the daemon max.
+        // Released/replaced while opening: stop the video we just
+        // opened, or it leaks against the daemon max. The slot
+        // itself transfers to the newer load on replace; only a
+        // released player frees it.
         try {
           await SevynVideo.stop(st.id);
         } catch {
           // Nothing else can be done with a dead daemon.
         }
+        if (s.released) releaseSlot();
         return;
       }
       s.id = st.id;
+      s.frames = typeof st.frames === "number" ? st.frames : 0;
+      s.firstFrameReady = s.frames > 0;
       s.duration = st.durationSec;
       s.width = st.width;
       s.height = st.height;
@@ -439,14 +586,8 @@ function createVideoPlayer(source) {
       try {
         await applyMutedIfNeeded();
       } catch (err) {
-        const id = s.id;
-        s.id = null;
+        // fail() stops the video and frees the slot.
         fail(err);
-        try {
-          await SevynVideo.stop(id);
-        } catch {
-          // Already failing closed.
-        }
         throw err;
       }
       if (s.released || s.generation !== generation) return;
@@ -467,6 +608,9 @@ function createVideoPlayer(source) {
   function beginLoad(normalized) {
     const generation = ++s.generation;
     s.source = normalized.uri ? { uri: normalized.uri } : null;
+    s.poster = normalized.poster || null;
+    s.frames = 0;
+    s.firstFrameReady = false;
     s.currentTime = 0;
     s.duration = 0;
     s.ended = false;
@@ -524,7 +668,17 @@ function createVideoPlayer(source) {
 
   const player = {
     play() {
-      if (s.released || s.status === "error" || s.source === null) return;
+      if (s.released || s.source === null) return;
+      if (s.status === "error") {
+        // A transient failure is not terminal: play() retries the
+        // load (the feed re-issues play when a card scrolls back
+        // into view). Permanent errors stay errored.
+        if (!s.error || !TRANSIENT_CODES[s.error.code]) return;
+        s.desiredPlaying = true;
+        beginLoad({ uri: s.source.uri, poster: s.poster }).catch(() => {});
+        enqueuePlay();
+        return;
+      }
       s.desiredPlaying = true;
       if (s.playing && !s.ended) return;
       enqueuePlay();
@@ -581,7 +735,7 @@ function createVideoPlayer(source) {
       player.seekTo(s.currentTime + seconds);
     },
     replay() {
-      if (s.released || s.source === null || s.status === "error") return;
+      if (s.released || s.source === null) return;
       s.ended = false;
       player.seekTo(0);
       player.play();
@@ -624,10 +778,19 @@ function createVideoPlayer(source) {
       s.desiredPlaying = false;
       stopPolling();
       setPlaying(false);
+      cancelSlotWait();
       const id = s.id;
       s.id = null;
+      s.frames = 0;
+      s.firstFrameReady = false;
       notifyViews();
-      if (id === null) return Promise.resolve();
+      if (id === null) {
+        // No open video. If a load is still in flight it owns the
+        // slot and frees it when it lands (released checks in
+        // enqueueLoad); if nothing is in flight, free it now.
+        if (s.status !== "loading") releaseSlot();
+        return Promise.resolve();
+      }
       // Queued behind any in-flight op; queued play/pause/seek ops
       // see released and skip, so this stop is what frees the slot.
       // A load still in flight stops its own id when it lands.
@@ -637,6 +800,7 @@ function createVideoPlayer(source) {
         } catch {
           // Releasing a dead video is still released.
         }
+        releaseSlot();
       });
     },
     addListener(event, listener) {
@@ -846,7 +1010,14 @@ function createVideoPlayer(source) {
     enumerable: false,
     value: {
       liveSource() {
-        return s.id === null ? null : SevynVideo.liveSource(s.id);
+        // Gated on a rendered frame: painting video:live:<id>
+        // before frames>0 shows the daemon's black segment and
+        // fires onFirstFrameRender early, uncovering it.
+        if (s.id === null || !s.firstFrameReady) return null;
+        return SevynVideo.liveSource(s.id);
+      },
+      poster() {
+        return s.poster;
       },
       subscribe(listener) {
         s.viewListeners.push(listener);
@@ -943,6 +1114,15 @@ function VideoView(props) {
 
   const liveSource =
     player && player._sevynVideoView ? player._sevynVideoView.liveSource() : null;
+  const posterProp = props ? props.poster : null;
+  const posterUri =
+    typeof posterProp === "string"
+      ? posterProp
+      : posterProp && typeof posterProp.uri === "string"
+        ? posterProp.uri
+        : player && player._sevynVideoView
+          ? player._sevynVideoView.poster()
+          : null;
   const onFirstFrameRender = props ? props.onFirstFrameRender : null;
   React.useEffect(() => {
     if (
@@ -989,7 +1169,19 @@ function VideoView(props) {
             bottom: 0,
           },
         })
-      : null,
+      : posterUri
+        ? React.createElement(Image, {
+            source: { uri: posterUri },
+            resizeMode,
+            style: {
+              position: "absolute",
+              left: 0,
+              top: 0,
+              right: 0,
+              bottom: 0,
+            },
+          })
+        : null,
     props && props.children,
   );
 }

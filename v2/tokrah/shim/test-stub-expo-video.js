@@ -98,7 +98,7 @@ function makeFakeVideod() {
         width: 640,
         height: 360,
         fps: v.state === "playing" ? 30 : 0,
-        frames: Math.round(v.currentTime * 30),
+        frames: Math.round(v.frames),
         audioFrames: Math.round(v.currentTime * 100),
         hasAudio: true,
         muted: v.muted,
@@ -107,6 +107,7 @@ function makeFakeVideod() {
       }),
     );
   const need = (id) => videos.get(id) || null;
+  let flakyAttempts = 0;
   return {
     calls,
     videos,
@@ -114,14 +115,20 @@ function makeFakeVideod() {
       const v = need(id);
       if (!v || v.state !== "playing") return;
       v.currentTime += seconds;
+      v.frames += seconds * 30;
       if (v.currentTime >= v.duration) {
         v.currentTime = v.duration;
         v.state = "ended";
       }
     },
+    get flakyAttempts() {
+      return flakyAttempts;
+    },
     videoOpen(uri) {
       calls.push("OPEN " + uri);
       const open = () => {
+        if (uri.includes("flaky") && ++flakyAttempts < 3)
+          return err("open-failed", "daemon still starting");
         if (uri.includes("missing")) return err("open-failed", "cannot open");
         if (uri.includes("hevc"))
           return err("unsupported-codec", "codec hevc is not supported in v1");
@@ -134,6 +141,9 @@ function makeFakeVideod() {
           currentTime: 0,
           duration: uri.includes("long") ? 120 : 4,
           muted: false,
+          // First frame on OPEN (daemon contract), except the
+          // noframe fixture, which renders nothing until playing.
+          frames: uri.includes("noframe") ? 0 : 1,
         };
         videos.set(v.id, v);
         return Promise.resolve(
@@ -147,6 +157,7 @@ function makeFakeVideod() {
             hasAudio: true,
             muted: false,
             codec: "h264",
+            frames: v.frames,
           }),
         );
       };
@@ -367,26 +378,92 @@ function callIndex(prefix, from) {
   check("play with no source is a no-op", retry.playing === false);
   await retry.release();
 
-  // -- Daemon max: the 5th player errors, retry succeeds after a
-  //    slot frees.
+  // -- Slot manager: the 5th/6th players queue FIFO in loading
+  //    instead of erroring at the daemon cap, and promote in
+  //    order as slots free (feed overflow, 2026-12-12 GF65).
   const crowd = [];
   for (let i = 0; i < 4; i++)
     crowd.push(createVideoPlayer("https://example.com/clip" + i + ".mp4"));
   const fifth = createVideoPlayer("https://example.com/clip4.mp4");
+  const sixth = createVideoPlayer("https://example.com/clip5.mp4");
   await waitFor(
-    "four open, fifth errors",
-    () => crowd.every((p) => p.status === "readyToPlay") && fifth.status === "error",
+    "four open, fifth+sixth queued",
+    () =>
+      crowd.every((p) => p.status === "readyToPlay") &&
+      fifth.status === "loading" &&
+      sixth.status === "loading",
+  );
+  check("overflow queues instead of erroring", fifth.error === null);
+  await crowd[0].release();
+  await waitFor("fifth promotes first (FIFO)", () => fifth.status === "readyToPlay");
+  check("sixth still queued behind fifth", sixth.status === "loading");
+  // An errored player frees its slot for the queue head.
+  await crowd[1].replaceAsync("https://example.com/hevc.mov").catch(() => {});
+  check("errored player lands in error", crowd[1].status === "error");
+  await waitFor("sixth promotes on error-free", () => sixth.status === "readyToPlay");
+  check("fail() freed the slot", host.videos.size === 4);
+  for (const p of crowd.slice(2)) await p.release();
+  await crowd[1].release();
+  await fifth.release();
+  await sixth.release();
+  check("all slots freed", host.videos.size === 0);
+
+  // -- Transient open failure retries in-slot; play() retries a
+  //    transiently-errored player.
+  const flaky = createVideoPlayer("https://example.com/flaky.mp4");
+  await waitFor("flaky open retries to ready", () => flaky.status === "readyToPlay");
+  check("open-failed retried with backoff", host.flakyAttempts === 3);
+  await flaky.release();
+  const transient = createVideoPlayer("https://example.com/missing.mp4");
+  await waitFor("missing errors after retries", () => transient.status === "error");
+  transient.play();
+  check("play() on transient error retries the load", transient.status === "loading");
+  await waitFor("retry errors again (still missing)", () => transient.status === "error");
+  await transient.release();
+
+  // -- First-frame gating + poster: no live paint and no
+  //    onFirstFrameRender until frames>0; poster paints meanwhile.
+  const posterPlayer = createVideoPlayer({
+    uri: "https://example.com/noframe.mp4",
+    metadata: { artwork: "https://example.com/poster.jpg" },
+  });
+  await waitFor("noframe ready", () => posterPlayer.status === "readyToPlay");
+  let firstFrames = 0;
+  const posterInst = makeInstance();
+  let posterTree = render(posterInst, () =>
+    VideoView({
+      player: posterPlayer,
+      contentFit: "cover",
+      onFirstFrameRender: () => firstFrames++,
+    }),
+  );
+  const posterImage = posterTree.children.find(
+    (child) => child && child.type === "Image",
   );
   check(
-    "too-many-videos is status error, not a crash",
-    fifth.error.code === "too-many-videos",
+    "poster paints before first frame, no live source",
+    posterImage && posterImage.props.source.uri === "https://example.com/poster.jpg",
   );
-  await crowd[0].release();
-  await fifth.replaceAsync("https://example.com/clip4.mp4");
-  check("fifth recovers once a slot frees", fifth.status === "readyToPlay");
-  for (const p of crowd.slice(1)) await p.release();
-  await fifth.release();
-  check("all slots freed", host.videos.size === 0);
+  check("onFirstFrameRender not fired at frames=0", firstFrames === 0);
+  posterPlayer.play();
+  await waitFor("noframe playing", () => posterPlayer.playing);
+  const posterId = [...host.videos.keys()][0];
+  host.advance(posterId, 0.5);
+  await waitFor("first frame after frames>0", () => {
+    posterTree = render(posterInst, () =>
+      VideoView({
+        player: posterPlayer,
+        contentFit: "cover",
+        onFirstFrameRender: () => firstFrames++,
+      }),
+    );
+    const img = posterTree.children.find((child) => child && child.type === "Image");
+    return img && /^video:live:\d+$/.test(img.props.source.uri);
+  });
+  check("live source paints once frames>0", true);
+  check("onFirstFrameRender fired exactly once", firstFrames === 1);
+  unmount(posterInst);
+  await posterPlayer.release();
 
   // -- useVideoPlayer: setup pending state, source change creates a
   //    new player, unmount releases.
