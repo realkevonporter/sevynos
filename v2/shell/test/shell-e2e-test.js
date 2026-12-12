@@ -3577,6 +3577,7 @@ check("status push re-renders the tray", () => {
       "Wi-Fi",
       "Brightness",
       "Bluetooth",
+      "Focus",
       "Connected",
     ]) {
       assert.ok(
@@ -3743,6 +3744,42 @@ check("status push re-renders the tray", () => {
     Sevyn._handlers.status({ key: "brightness", value: "unknown" });
     await flush();
   });
+
+  await checkAsync(
+    "control center: Focus toggle writes notifications.focus",
+    async () => {
+      const ops = lastPresent().ops;
+      const panel = findControlPanel(ops);
+      const focusText = ops.find((o) => o.type === "text" && o.text === "Focus");
+      assert.ok(focusText, "Focus label present");
+      const focusY = focusText.y + focusText.h / 2;
+      // The toggle sits at the row's right edge (panel padding +
+      // toggle width): the smallest hit rect at its centre.
+      const toggle = smallestRectAt(ops, panel.x + panel.w - 35, focusY);
+      assert.ok(toggle, "Focus toggle pressable present");
+      const before = Sevyn._setStatusCalls.length;
+      click(toggle);
+      await flush();
+      assert.ok(
+        Sevyn._setStatusCalls
+          .slice(before)
+          .some(([k, v]) => k === "notifications.focus" && v === "on"),
+        "Focus on written, calls=" + JSON.stringify(Sevyn._setStatusCalls.slice(before)),
+      );
+      let texts = controlPanelTexts(lastPresent().ops);
+      assert.ok(texts.includes("On"), "panel shows Focus On");
+      // Toggle back off so later checks see the default state. The
+      // panel re-rendered, so re-find the toggle on the Focus row.
+      const ops2 = lastPresent().ops;
+      const focusText2 = ops2.find((o) => o.type === "text" && o.text === "Focus");
+      const focusY2 = focusText2.y + focusText2.h / 2;
+      click(smallestRectAt(ops2, panel.x + panel.w - 35, focusY2));
+      await flush();
+      texts = controlPanelTexts(lastPresent().ops);
+      assert.ok(!texts.includes("On"), "panel shows Focus Off again");
+      assert.equal(Sevyn._status["notifications.focus"], "off");
+    },
+  );
 
   await checkAsync(
     "control center: dimmed rows write nothing, dismiss works three ways",

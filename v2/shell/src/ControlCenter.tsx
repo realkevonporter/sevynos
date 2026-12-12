@@ -76,6 +76,7 @@ type CcStatus = {
   volume?: string;
   bluetooth?: string;
   brightness?: string;
+  "notifications.focus"?: string;
 };
 
 export function parseVolume(v: string | undefined): number {
@@ -691,6 +692,64 @@ export function ControlCenter(props: ControlCenterProps): React.ReactElement {
                   borderRadius: CC.toggleKnob / 2,
                   backgroundColor: palette.textPrimary,
                   marginLeft: btOn ? CC.toggleWidth - CC.toggleKnob - 2 : 2,
+                }}
+              />
+            </Pressable>
+          </View>
+          {/* Focus (gap unit 29): the quick-settings tile macOS
+              parity expects. The overlay owns the notification
+              store; this writes `notifications.focus` as a command
+              and the overlay adopts + persists it (the tray moon /
+              Center / Settings path). The row reads the status
+              snapshot, so every toggle surface agrees. */}
+          <View
+            style={{
+              ...rowGap,
+              flexDirection: "row",
+              alignItems: "center",
+              height: CC.toggleRowHeight,
+            }}
+          >
+            <Text style={{ flex: 1, ...typeStyle("body"), color: palette.textPrimary }}>
+              Focus
+            </Text>
+            <Text
+              testID="cc-focus-status"
+              style={{
+                ...typeStyle("body"),
+                color: palette.textSecondary,
+                marginRight: 8,
+              }}
+            >
+              {status["notifications.focus"] === "on" ? "On" : "Off"}
+            </Text>
+            <Pressable
+              testID="cc-focus-toggle"
+              onPress={() => {
+                Sevyn.setStatus(
+                  "notifications.focus",
+                  status["notifications.focus"] === "on" ? "off" : "on",
+                );
+              }}
+              style={{
+                width: CC.toggleWidth,
+                height: CC.toggleHeight,
+                borderRadius: CC.toggleHeight / 2,
+                backgroundColor:
+                  status["notifications.focus"] === "on" ? accentFill : palette.border,
+                justifyContent: "center",
+              }}
+            >
+              <View
+                style={{
+                  width: CC.toggleKnob,
+                  height: CC.toggleKnob,
+                  borderRadius: CC.toggleKnob / 2,
+                  backgroundColor: palette.textPrimary,
+                  marginLeft:
+                    status["notifications.focus"] === "on"
+                      ? CC.toggleWidth - CC.toggleKnob - 2
+                      : 2,
                 }}
               />
             </Pressable>
