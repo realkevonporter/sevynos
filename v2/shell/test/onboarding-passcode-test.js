@@ -7,8 +7,9 @@
 // host in a fresh vm context per flow — the gate is open
 // (onboardingCompleted=0), so Onboarding mounts instead of the
 // desktop — and drives the step the way the real host does: Hello
-// -> Get Started -> Language -> Continue -> passcode pad -> entry
-// -> confirm -> Ready -> Get Started.
+// -> Get Started -> Language -> Continue -> Region & Keyboard
+// -> Continue -> passcode pad
+// -> entry -> confirm -> Ready -> Get Started.
 //
 // The canned exec answers model the real verbs: `sevyn settings
 // get/set` is stateful (the step + completed flags round-trip the
@@ -204,24 +205,26 @@ function makeCtx(initial) {
   });
   c.tapText("Get Started");
   c.tapText("Continue");
-  check(
-    "language Continue writes onboardingStep passcode and shows the passcode pad",
-    () => {
-      assert.ok(
-        c.settingsWrites.includes("sevyn settings set onboardingStep passcode"),
-        "step passcode written",
-      );
-      assert.equal(c.settings.onboardingStep, "passcode", "step flag is passcode");
-      assert.ok(c.texts().includes("Create a passcode"), "passcode title");
-      assert.equal(
-        c.padButtons().length,
-        11,
-        "10 digit buttons + DEL, all #1c2333 96x96",
-      );
-      assert.equal(c.filledDots(), 0, "no dots filled yet");
-      assert.ok(c.texts().includes("Set up later"), "skip button present");
-    },
-  );
+  c.tapText("Continue");
+  check("get started + Continues write language, region, then passcode, and show the pad", () => {
+    assert.ok(
+      c.settingsWrites.includes("sevyn settings set onboardingStep language"),
+      "step language written",
+    );
+    assert.ok(
+      c.settingsWrites.includes("sevyn settings set onboardingStep region"),
+      "step region written",
+    );
+    assert.ok(
+      c.settingsWrites.includes("sevyn settings set onboardingStep passcode"),
+      "step passcode written",
+    );
+    assert.equal(c.settings.onboardingStep, "passcode", "step flag is passcode");
+    assert.ok(c.texts().includes("Create a passcode"), "passcode title");
+    assert.equal(c.padButtons().length, 11, "10 digit buttons + DEL, all #1c2333 96x96");
+    assert.equal(c.filledDots(), 0, "no dots filled yet");
+    assert.ok(c.texts().includes("Set up later"), "skip button present");
+  });
   check("entry digits fill the dots, one per digit", () => {
     c.tapDigit("1");
     assert.equal(c.filledDots(), 1, "1 dot after 1");
@@ -279,6 +282,7 @@ function makeCtx(initial) {
   const c = makeCtx({});
   c.tapText("Get Started");
   c.tapText("Continue");
+  c.tapText("Continue");
   check("skip reaches Ready with no set call and step ready", () => {
     assert.ok(c.texts().includes("Create a passcode"), "passcode screen");
     c.tapText("Set up later");
@@ -295,6 +299,7 @@ function makeCtx(initial) {
 {
   const c = makeCtx({ passcodeSet: true });
   c.tapText("Get Started");
+  c.tapText("Continue");
   c.tapText("Continue");
   check("already-set: the set is refused and the step offers Continue", () => {
     c.enterCode("123456");

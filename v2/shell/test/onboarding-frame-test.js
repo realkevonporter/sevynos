@@ -1,10 +1,10 @@
 "use strict";
-// Node test for the onboarding step machine (OB-1 frame).
+// Node test for the onboarding step machine (OB-1 frame + OB-3 region step).
 // Loads the built shell bundle (dist/shell.js) with the mock Sevyn
 // host in a fresh vm context per flow — the gate is open
 // (onboardingCompleted=0), so Onboarding mounts instead of the
 // desktop — and drives the machine the way the real host does:
-// Hello -> Language -> passcode -> Ready, with Back, resume, and
+// Hello -> Language -> Region & Keyboard -> passcode -> Ready, with Back, resume, and
 // the Ready summary read live from the shared state object.
 //
 // The canned exec answers model the real verbs: `sevyn settings
@@ -61,6 +61,7 @@ function makeCtx(initial) {
     onboardingCompleted: initial.completed || "0",
     language: initial.language || "en",
     region: initial.region || "US",
+    keyboard: initial.keyboard || "us",
     mode: initial.mode || "dark",
     accent: initial.accent || "violet",
   };
@@ -75,6 +76,18 @@ function makeCtx(initial) {
     if (cmd === "sevyn settings get language")
       return "0\nlanguage=" + settings.language + "\n";
     if (cmd === "sevyn settings get region") return "0\nregion=" + settings.region + "\n";
+    if (cmd === "sevyn settings get keyboard")
+      return "0\nkeyboard=" + settings.keyboard + "\n";
+    if (cmd.startsWith("sevyn settings set region ")) {
+      settings.region = cmd.slice("sevyn settings set region ".length);
+      settingsWrites.push(cmd);
+      return "0\n";
+    }
+    if (cmd.startsWith("sevyn settings set keyboard ")) {
+      settings.keyboard = cmd.slice("sevyn settings set keyboard ".length);
+      settingsWrites.push(cmd);
+      return "0\n";
+    }
     if (cmd === "sevyn settings get mode") return "0\nmode=" + settings.mode + "\n";
     if (cmd === "sevyn settings get accent") return "0\naccent=" + settings.accent + "\n";
     if (cmd.startsWith("sevyn settings set onboardingStep ")) {
@@ -220,30 +233,49 @@ function makeCtx(initial) {
     assert.equal(p.color, "rgba(15,20,34,0.68)", "dark tint");
   });
   c.tapText("Get Started");
-  check("hello -> language: footer appears (Back + 4 dots + Continue)", () => {
+  check("hello -> language: footer appears (Back + 5 dots + Continue)", () => {
     assert.ok(c.texts().includes("Language"), "language title");
     assert.ok(c.texts().includes("Back"), "Back in the footer");
     assert.ok(c.texts().includes("Continue"), "Continue in the footer");
-    assert.equal(c.dots().length, 4, "4 dots at this head");
+    assert.equal(c.dots().length, 5, "5 dots at this head");
     const cur = c.dots().filter((d) => d.w === 20);
     assert.equal(cur.length, 1, "one current dot");
     assert.equal(cur[0].color, "#8B8BFF", "current dot is the accent pill");
   });
   c.tapText("Continue");
-  check("language -> passcode: no Continue on the pad step", () => {
-    assert.ok(c.texts().includes("Create a passcode"), "passcode title");
-    assert.ok(!c.texts().includes("Continue"), "no Continue on the pad step");
+  check("language -> region: Region & Keyboard title", () => {
+    assert.ok(c.texts().includes("Region & Keyboard"), "region title");
   });
-  check("back on passcode returns to Language and writes onboardingStep language", () => {
-    c.tapText("Back");
-    assert.ok(
-      c.settingsWrites.includes("sevyn settings set onboardingStep language"),
-      "language written",
+  check("region: defaults are United States + QWERTY - US (one check per group)", () => {
+    for (const label of [
+      "United States",
+      "Canada",
+      "United Kingdom",
+      "Jamaica",
+      "QWERTY - US",
+      "QWERTY - UK",
+      "Dvorak",
+      "Colemak",
+    ]) {
+      assert.ok(c.texts().includes(label), "option " + label);
+    }
+    assert.equal(
+      c.texts().filter((t) => t === "✓").length,
+      2,
+      "exactly two selected checks",
     );
-    assert.equal(c.settings.onboardingStep, "language", "step flag is language");
-    assert.ok(c.texts().includes("Language"), "Language again");
+    assert.ok(
+      c
+        .texts()
+        .includes(
+          "Saved, not yet applied — typing still uses US QWERTY until the host reads the compositor keymap.",
+        ),
+      "keyboard enforcement-gap note shown, not hidden",
+    );
   });
-  check("back on Language returns to Hello and writes onboardingStep hello", () => {
+  check("back on region returns to Language, then Hello", () => {
+    c.tapText("Back");
+    assert.ok(c.texts().includes("Language"), "Language again");
     c.tapText("Back");
     assert.ok(
       c.settingsWrites.includes("sevyn settings set onboardingStep hello"),
@@ -253,12 +285,33 @@ function makeCtx(initial) {
     assert.ok(c.texts().includes("Hello"), "Hello again");
     assert.ok(!c.texts().includes("Back"), "no footer on Hello again");
   });
+  c.tapText("Get Started");
+  c.tapText("Continue");
+  c.tapText("Continue");
+  check("region -> passcode: footer has Back + 5 dots, no Continue", () => {
+    assert.ok(c.texts().includes("Create a passcode"), "passcode title");
+    assert.ok(c.texts().includes("Back"), "Back in the footer");
+    assert.ok(!c.texts().includes("Continue"), "no Continue on the pad step");
+    assert.equal(c.dots().length, 5, "5 dots at this head");
+    const cur = c.dots().filter((d) => d.w === 20);
+    assert.equal(cur.length, 1, "one current dot");
+  });
+  check("back on passcode returns to region and writes onboardingStep region", () => {
+    c.tapText("Back");
+    assert.ok(
+      c.settingsWrites.includes("sevyn settings set onboardingStep region"),
+      "region written",
+    );
+    assert.equal(c.settings.onboardingStep, "region", "step flag is region");
+    assert.ok(c.texts().includes("Region & Keyboard"), "region again");
+  });
 }
 
 // --- Flow 2: Ready summary after the set path + Back from Ready. ---
 {
   const c = makeCtx({});
   c.tapText("Get Started");
+  c.tapText("Continue");
   c.tapText("Continue");
   c.enterCode("123456");
   c.enterCode("123456");
@@ -299,7 +352,7 @@ function makeCtx(initial) {
     const btn = c.pressableAtText("Get Started");
     assert.equal(btn.h, 44, "footer button is 44px high");
     assert.equal(btn.color, "#8B8BFF", "dark violet fill");
-    assert.equal(c.dots().length, 4, "4 dots on Ready");
+    assert.equal(c.dots().length, 5, "5 dots on Ready");
     const cur = c.dots().filter((d) => d.w === 20);
     assert.equal(cur.length, 1, "one current dot");
   });
@@ -314,10 +367,55 @@ function makeCtx(initial) {
   });
 }
 
-// --- Flow 3: Ready summary after the skip path. ---
+// --- Flow 3: region + keyboard selection persists and reads in Ready. ---
 {
   const c = makeCtx({});
   c.tapText("Get Started");
+  c.tapText("Continue");
+  c.tapText("Canada");
+  check("region tap: writes region CA immediately, before Continue", () => {
+    assert.ok(c.settingsWrites.includes("sevyn settings set region CA"), "CA written");
+    assert.equal(c.settings.region, "CA", "region setting is CA");
+  });
+  c.tapText("Dvorak");
+  check("keyboard tap: writes keyboard dvorak immediately, before Continue", () => {
+    assert.ok(
+      c.settingsWrites.includes("sevyn settings set keyboard dvorak"),
+      "dvorak written",
+    );
+    assert.equal(c.settings.keyboard, "dvorak", "keyboard setting is dvorak");
+    assert.equal(
+      c.texts().filter((t) => t === "✓").length,
+      2,
+      "still exactly two selected checks",
+    );
+  });
+  c.tapText("Continue");
+  c.tapText("Set up later");
+  check("ready: selection reads as 'Canada - Dvorak'", () => {
+    assert.ok(c.texts().includes("You are Ready"), "ready title");
+    assert.ok(c.texts().includes("Canada - Dvorak"), "region + keyboard pick");
+  });
+  check("back from Ready keeps the picks across the round trip", () => {
+    c.tapText("Back");
+    c.tapText("Back");
+    assert.ok(c.texts().includes("Region & Keyboard"), "region again");
+    assert.equal(
+      c.texts().filter((t) => t === "✓").length,
+      2,
+      "checks still on Canada + Dvorak",
+    );
+    c.tapText("Continue");
+    c.tapText("Set up later");
+    assert.ok(c.texts().includes("Canada - Dvorak"), "picks survive Back");
+  });
+}
+
+// --- Flow 4: Ready summary after the skip path. ---
+{
+  const c = makeCtx({});
+  c.tapText("Get Started");
+  c.tapText("Continue");
   c.tapText("Continue");
   c.tapText("Set up later");
   check("ready after skip: Passcode reads 'Set up later', not 'Set'", () => {
@@ -336,12 +434,18 @@ function makeCtx(initial) {
   });
 }
 
-// --- Flow 4: resume mapping — step IDs, legacy digits, unknown. ---
+// --- Flow 5: resume mapping — step IDs, legacy digits, unknown. ---
 {
-  const c = makeCtx({ step: "passcode" });
+  const c = makeCtx({ step: "region" });
+  check("resume on step ID 'region' opens Region & Keyboard", () => {
+    assert.ok(c.texts().includes("Region & Keyboard"), "region title");
+    assert.ok(c.texts().includes("Continue"), "Continue on region");
+    assert.equal(c.dots().length, 5, "5 dots on region");
+  });
+  const c0 = makeCtx({ step: "passcode" });
   check("resume on step ID 'passcode' opens the pad", () => {
-    assert.ok(c.texts().includes("Create a passcode"), "passcode title");
-    assert.equal(c.padButtons().length, 11, "pad live");
+    assert.ok(c0.texts().includes("Create a passcode"), "passcode title");
+    assert.equal(c0.padButtons().length, 11, "pad live");
   });
   const c2 = makeCtx({ step: "ready" });
   check("resume on step ID 'ready' opens Ready", () => {
@@ -363,19 +467,45 @@ function makeCtx(initial) {
   });
 }
 
-// --- Flow 5: Ready summary reads the stored language + region. ---
+// --- Flow 6: Ready summary reads the stored language + region + keyboard. ---
 {
-  const c = makeCtx({ language: "en-GB", region: "JM" });
+  const c = makeCtx({ language: "en-GB", region: "JM", keyboard: "uk" });
   c.tapText("Get Started");
   c.tapText("Continue");
+  c.tapText("Continue");
   c.tapText("Set up later");
-  check("ready: stored en-GB + JM render as English (UK) + Jamaica", () => {
-    assert.ok(c.texts().includes("English (UK)"), "language from settings");
-    assert.ok(c.texts().includes("Jamaica - QWERTY (US)"), "region from settings");
+  check(
+    "ready: stored en-GB + JM + uk render as English (UK) + Jamaica + QWERTY (UK)",
+    () => {
+      assert.ok(c.texts().includes("English (UK)"), "language from settings");
+      assert.ok(
+        c.texts().includes("Jamaica - QWERTY (UK)"),
+        "region + keyboard from settings",
+      );
+    },
+  );
+}
+
+// --- Flow 7: an unknown stored keyboard falls back to QWERTY (US). ---
+{
+  const c = makeCtx({ keyboard: "qwerty" });
+  c.tapText("Get Started");
+  c.tapText("Continue");
+  check("region: unknown stored keyboard shows the US default checked", () => {
+    assert.equal(
+      c.texts().filter((t) => t === "✓").length,
+      2,
+      "two checks (region US + keyboard US)",
+    );
+  });
+  c.tapText("Continue");
+  c.tapText("Set up later");
+  check("ready: unknown stored keyboard renders as QWERTY (US)", () => {
+    assert.ok(c.texts().includes("United States - QWERTY (US)"), "keyboard default");
   });
 }
 
-// --- Flow 6: light mode + coral accent flow through the props. ---
+// --- Flow 8: light mode + coral accent flow through the props. ---
 {
   const c = makeCtx({ mode: "light", accent: "coral" });
   check("light mode: light tint panel, coral fill on Get Started", () => {
@@ -386,6 +516,7 @@ function makeCtx(initial) {
     assert.equal(btn.color, "#FF6B4A", "coral light fill (OS token)");
   });
   c.tapText("Get Started");
+  c.tapText("Continue");
   c.tapText("Continue");
   c.tapText("Set up later");
   check("ready: appearance reads 'Light - Coral accent'", () => {
