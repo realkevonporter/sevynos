@@ -10,11 +10,21 @@
  * one bare JSON line out, `{ok:true, ...}` or `{ok:false, error,
  * code}`. Commands:
  *   STATUS            current state (always answers, even idle)
- *   PLAY <path|url>   decode + play a file, or an http(s):// MP3
- *                     stream (live radio; stops whatever is playing).
- *                     A stream has durationSec 0, cannot seek, and
- *                     PAUSE drains-and-discards so RESUME lands on
- *                     the live edge, not stale buffered audio
+ *   PLAY <path|url>   decode + play a file, or an http(s):// URL
+ *                     (stops whatever is playing). A finite
+ *                     Content-Length body is a file over HTTP: it
+ *                     downloads to a temp file and plays through
+ *                     the file decoders (real duration, seek,
+ *                     pause — Tokrah music/voice notes). A live
+ *                     (chunked/identity) body is an MP3 stream:
+ *                     durationSec 0, cannot seek, and PAUSE
+ *                     drains-and-discards so RESUME lands on the
+ *                     live edge, not stale buffered audio. PLAY
+ *                     re-probes the device when the startup probe
+ *                     failed and re-unmutes the hardware playback
+ *                     switches, so a transient boot failure or a
+ *                     codec that re-muted itself never silences
+ *                     the whole session.
  *   PAUSE | RESUME    pause / resume the current track
  *   STOP              stop playback (always ok, even when idle)
  *   SEEK <seconds>    seek inside the current track
@@ -24,7 +34,12 @@
  *                     amixer-style) — the one system volume: it
  *                     scales Music (via audiod) and Chromium (which
  *                     bypasses audiod) alike, because both go
- *                     through the same hardware mixer
+ *                     through the same hardware mixer. Also
+ *                     re-unmutes the playback switches, so raising
+ *                     the volume can never leave a muted codec
+ *                     behind a nonzero slider. STATUS mixerVolume
+ *                     is a hardware readback (cached 1 s), with
+ *                     mixerMuted reporting the Master switch.
  *   SCAN [dir]        list playable files in dir (default /data)
  *                       with REAL probed durations
  *   MICSTART          start mic capture into the /sevyn-mic-audio
@@ -501,7 +516,10 @@ static void *playback_thread(void *arg) {
        * so pacing does not "catch up" on resume. */
       clock_gettime(CLOCK_MONOTONIC, &started_at);
       rebase_origin(&started_at, g_st.frames_written, info.sample_rate);
-      if (!audio_decoder_is_stream_url(path_copy)) {
+      if (!audio_decoder_is_stream_url(path_copy) || info.duration_sec > 0) {
+        /* A file, or a finite URL body downloaded to a temp file
+         * (real duration): pause freezes, resume continues where
+         * it left off. Only a live stream (duration 0) drains. */
         pthread_cond_wait(&g_st.cond, &g_st.mu);
         continue;
       }
@@ -1435,6 +1453,48 @@ static void json_escape_into(char *dst, size_t cap, const char *src) {
   dst[o] = '\0';
 }
 
+/* Mixer section, below: hardware readback for STATUS, the
+ * re-probe/re-unmute helpers PLAY and MIXERVOLUME drive. */
+static int read_hardware_master(int *percent_out, bool *muted_out);
+static void ensure_playback_switches_unmuted(void);
+static bool probe_device(int *card_out);
+static void unmute_hardware_mixer(int card);
+
+/* Hardware mixer readback, cached for 1 s: STATUS is polled (the
+ * Tokrah shim polls at its updateInterval), and opening the ALSA
+ * mixer on every poll is wasteful; 1 s still catches an external
+ * mute/volume change promptly. Only touched under g_st.mu (every
+ * status_json_locked caller holds it). Returns the percent to
+ * report: the hardware Master level when readable, else the cached
+ * g_st.mixer_volume (null device in CI has no mixer at all). */
+static int mixer_readback_locked(bool *muted_out) {
+  static struct timespec last_read = {0, 0};
+  static int cached_percent = -1;
+  static bool cached_muted = false;
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  double age = (double)(now.tv_sec - last_read.tv_sec) +
+               (double)(now.tv_nsec - last_read.tv_nsec) / 1e9;
+  if (cached_percent < 0 || age >= 1.0) {
+    int percent = -1;
+    bool muted = false;
+    if (g_st.device_available && g_card >= 0 &&
+        read_hardware_master(&percent, &muted) == 0) {
+      cached_percent = percent;
+      cached_muted = muted;
+      /* Keep the cached variable in step with the hardware so a
+       * later unreadable readback reports the last real level. */
+      g_st.mixer_volume = percent;
+    } else {
+      cached_percent = g_st.mixer_volume;
+      cached_muted = false;
+    }
+    last_read = now;
+  }
+  *muted_out = cached_muted;
+  return cached_percent;
+}
+
 /* Must hold g_st.mu. */
 static void status_json_locked(char *out, size_t cap) {
   char path_esc[1024];
@@ -1461,11 +1521,13 @@ static void status_json_locked(char *out, size_t cap) {
   snprintf(route_addr, sizeof(route_addr), "%s", g_route_bluetooth_addr);
   pthread_mutex_unlock(&g_route_mu);
   const char *route_name = route_addr[0] != '\0' ? "bluetooth" : "default";
+  bool mixer_muted = false;
+  int mixer_volume = mixer_readback_locked(&mixer_muted);
   if (g_st.path != NULL) {
     snprintf(out, cap,
              "{\"ok\":true,\"available\":%s,\"playing\":%s,\"paused\":%s,"
              "\"positionSec\":%.3f,\"durationSec\":%.3f,\"volume\":%d,"
-             "\"mixerVolume\":%d,"
+             "\"mixerVolume\":%d,\"mixerMuted\":%s,"
              "\"track\":{\"path\":\"%s\",\"format\":\"%s\",\"durationSec\":%.3f},"
              "\"error\":\"%s\","
              "\"micStreaming\":%s,\"micRate\":%d,\"micFrames\":%llu,"
@@ -1476,7 +1538,7 @@ static void status_json_locked(char *out, size_t cap) {
              g_st.device_available ? "true" : "false",
              g_st.playing ? "true" : "false", g_st.paused ? "true" : "false",
              state_position_sec_locked(), state_duration_sec_locked(), g_st.volume,
-             g_st.mixer_volume,
+             mixer_volume, mixer_muted ? "true" : "false",
              path_esc, g_st.info.format, g_st.info.duration_sec, err_esc,
              mic_streaming ? "true" : "false", mic_rate,
              (unsigned long long)mic_frames,
@@ -1492,6 +1554,7 @@ static void status_json_locked(char *out, size_t cap) {
     snprintf(out, cap,
              "{\"ok\":true,\"available\":%s,\"playing\":false,\"paused\":false,"
              "\"positionSec\":0,\"durationSec\":0,\"volume\":%d,\"mixerVolume\":%d,"
+             "\"mixerMuted\":%s,"
              "\"track\":null,\"error\":\"%s\","
              "\"micStreaming\":%s,\"micRate\":%d,\"micFrames\":%llu,"
              "\"liveStreaming\":%s,\"liveFrames\":%llu,\"liveUnderruns\":%llu,"
@@ -1499,7 +1562,7 @@ static void status_json_locked(char *out, size_t cap) {
              "\"output\":\"%s\",\"castTap\":%s,"
              "\"outputRoute\":\"%s\",\"outputDevice\":\"%s\"}\n",
              g_st.device_available ? "true" : "false", g_st.volume,
-             g_st.mixer_volume, err_esc,
+             mixer_volume, mixer_muted ? "true" : "false", err_esc,
              mic_streaming ? "true" : "false", mic_rate,
              (unsigned long long)mic_frames,
              live_streaming ? "true" : "false",
@@ -1543,6 +1606,34 @@ static void cmd_play(const char *path, char *out, size_t cap) {
         return;
       }
     }
+  }
+  /* Re-probe + re-unmute (2026-12-12 no-audio fix): the startup
+   * probe/unmute are one-shot and fail-soft, so a transient boot
+   * failure used to mean available:false (or a muted codec) for the
+   * whole session. PLAY is the moment sound is actually wanted:
+   * if the device was unavailable, probe again now (and unmute the
+   * hardware mixer on success, exactly like startup); either way,
+   * re-unmute the playback switches — switch only, never the
+   * level, so a user's MIXERVOLUME choice is not blasted back to
+   * 100. CAST-only output needs no local device. */
+  pthread_mutex_lock(&g_st.mu);
+  bool need_probe = !g_st.device_available && g_st.output_mode != 1;
+  bool cast_only = g_st.output_mode == 1;
+  pthread_mutex_unlock(&g_st.mu);
+  if (need_probe) {
+    int card = -1;
+    if (probe_device(&card)) {
+      pthread_mutex_lock(&g_st.mu);
+      g_st.device_available = true;
+      g_card = card;
+      pthread_mutex_unlock(&g_st.mu);
+      log_line("play: device re-probe succeeded (card %d)", card);
+      unmute_hardware_mixer(card);
+    } else {
+      log_line("play: device re-probe still finds no audio device");
+    }
+  } else if (!cast_only) {
+    ensure_playback_switches_unmuted();
   }
   char err[256];
   audio_decoder_t *dec = audio_decoder_open(path, err, sizeof(err));
@@ -1695,7 +1786,9 @@ static void cmd_seek(const char *arg, char *out, size_t cap) {
     fail_json(out, cap, "idle", "nothing is playing");
     return;
   }
-  if (audio_decoder_is_stream_url(g_st.path)) {
+  if (audio_decoder_is_stream_url(g_st.path) && g_st.info.duration_sec <= 0) {
+    /* Live stream only: a finite URL body plays through the file
+     * decoders (temp download) and seeks like any file. */
     pthread_mutex_unlock(&g_st.mu);
     fail_json(out, cap, "out-of-range", "a live stream cannot seek");
     return;
@@ -1839,7 +1932,10 @@ static void cmd_mixervolume(const char *arg, char *out, size_t cap) {
     clamped = 0;
   if (clamped > 100)
     clamped = 100;
-  if (!g_st.device_available || g_card < 0) {
+  pthread_mutex_lock(&g_st.mu);
+  bool available = g_st.device_available;
+  pthread_mutex_unlock(&g_st.mu);
+  if (!available || g_card < 0) {
     fail_json(out, cap, "no-audio-device",
               "no hardware mixer: audio device unavailable");
     return;
@@ -2240,13 +2336,18 @@ static int open_mixer_on_card(int card, snd_mixer_t **out) {
 
 /* Find a playback element by name on an open mixer, or NULL (logged)
  * when the codec has no such element. */
-static snd_mixer_elem_t *find_mixer_element(snd_mixer_t *mixer,
-                                            const char *name) {
+static snd_mixer_elem_t *find_mixer_element_quiet(snd_mixer_t *mixer,
+                                                  const char *name) {
   snd_mixer_selem_id_t *sid = NULL;
   snd_mixer_selem_id_alloca(&sid);
   snd_mixer_selem_id_set_index(sid, 0);
   snd_mixer_selem_id_set_name(sid, name);
-  snd_mixer_elem_t *elem = snd_mixer_find_selem(mixer, sid);
+  return snd_mixer_find_selem(mixer, sid);
+}
+
+static snd_mixer_elem_t *find_mixer_element(snd_mixer_t *mixer,
+                                            const char *name) {
+  snd_mixer_elem_t *elem = find_mixer_element_quiet(mixer, name);
   if (elem == NULL)
     log_line("mixer: no '%s' element, skipping", name);
   return elem;
@@ -2320,7 +2421,88 @@ static int set_hardware_master_volume(int percent) {
   if (elem != NULL)
     rc = set_mixer_element_volume(elem, "Master", percent);
   snd_mixer_close(mixer);
+  if (rc == 0)
+    ensure_playback_switches_unmuted();
   return rc;
+}
+
+/* Re-unmute the hardware playback switches (Master / Speaker / PCM /
+ * Headphone) — switch only, levels untouched. The startup unmute is
+ * one-shot and fail-soft; a codec that powers up late, re-mutes on
+ * jack events, or was muted after boot would otherwise gate every
+ * PCM write to silence while STATUS reported a healthy volume.
+ * PLAY and MIXERVOLUME both call this. Fail-soft: a missing element
+ * or mixer only logs. */
+static void ensure_playback_switches_unmuted(void) {
+  if (g_card < 0)
+    return;
+  snd_mixer_t *mixer = NULL;
+  if (open_mixer_on_card(g_card, &mixer) != 0)
+    return;
+  static const char *const elements[] = {"Master", "Speaker", "PCM",
+                                         "Headphone"};
+  for (size_t i = 0; i < sizeof(elements) / sizeof(elements[0]); i++) {
+    /* Quiet find: this runs on every PLAY, and a codec without a
+     * Speaker/Headphone element must not log-spam per track. */
+    snd_mixer_elem_t *elem = find_mixer_element_quiet(mixer, elements[i]);
+    if (elem == NULL)
+      continue;
+    if (snd_mixer_selem_has_playback_switch(elem)) {
+      int rc = snd_mixer_selem_set_playback_switch_all(elem, 1);
+      if (rc < 0)
+        log_line("mixer: cannot unmute '%s' switch: %s", elements[i],
+                 snd_strerror(rc));
+    }
+  }
+  snd_mixer_close(mixer);
+}
+
+/* Read the hardware Master level + switch back from the codec.
+ * Returns 0 with *percent_out (0..100 of the element's range, the
+ * front-left channel) and *muted_out (switch off; false when the
+ * element has no switch), -1 when unreadable. STATUS reports this
+ * instead of the cached variable, which could claim 100 while the
+ * codec sat muted. */
+static int read_hardware_master(int *percent_out, bool *muted_out) {
+  if (g_card < 0)
+    return -1;
+  snd_mixer_t *mixer = NULL;
+  if (open_mixer_on_card(g_card, &mixer) != 0)
+    return -1;
+  /* Quiet find: STATUS readback runs ~1/s while polled. */
+  snd_mixer_elem_t *elem = find_mixer_element_quiet(mixer, "Master");
+  if (elem == NULL || !snd_mixer_selem_has_playback_volume(elem)) {
+    snd_mixer_close(mixer);
+    return -1;
+  }
+  long min = 0, max = 0, value = 0;
+  int rc = snd_mixer_selem_get_playback_volume_range(elem, &min, &max);
+  if (rc < 0 || max <= min) {
+    snd_mixer_close(mixer);
+    return -1;
+  }
+  rc = snd_mixer_selem_get_playback_volume(elem, SND_MIXER_SCHN_FRONT_LEFT,
+                                           &value);
+  if (rc < 0) {
+    snd_mixer_close(mixer);
+    return -1;
+  }
+  int percent = (int)((value - min) * 100 / (max - min));
+  if (percent < 0)
+    percent = 0;
+  if (percent > 100)
+    percent = 100;
+  bool muted = false;
+  if (snd_mixer_selem_has_playback_switch(elem)) {
+    int sw = 1;
+    if (snd_mixer_selem_get_playback_switch(elem, SND_MIXER_SCHN_FRONT_LEFT,
+                                            &sw) == 0)
+      muted = sw == 0;
+  }
+  snd_mixer_close(mixer);
+  *percent_out = percent;
+  *muted_out = muted;
+  return 0;
 }
 
 static void unmute_capture_element(snd_mixer_t *mixer, const char *name) {

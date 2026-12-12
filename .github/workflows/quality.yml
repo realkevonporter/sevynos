@@ -648,6 +648,8 @@ jobs:
         run: node v2/tokrah/shim/test-stub-shims.js
       - name: Run the expo-video shim test (slot queue/retry/first-frame; fake videod, no Hermes)
         run: node v2/tokrah/shim/test-stub-expo-video.js
+      - name: Run the expo-audio shim test (play/pause/seek/status/isLoaded over audiod; fake daemon, no Hermes)
+        run: node v2/tokrah/shim/test-stub-expo-audio.js
       - name: Compile + run the output-primary unit test (HDMI P4; no Wayland, no Hermes)
         run: >-
           g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host

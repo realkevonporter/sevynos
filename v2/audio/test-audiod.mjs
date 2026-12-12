@@ -136,6 +136,11 @@ async function main() {
   let s = await cmd("STATUS");
   check("status: idle, available on null device", s.ok && !s.playing && s.available);
   check("status: volume starts at 100", s.volume === 100);
+  check(
+    "status: mixer readback fields present (null device: cached level, not muted)",
+    typeof s.mixerVolume === "number" && s.mixerMuted === false,
+    `mixerVolume ${s.mixerVolume}, mixerMuted ${s.mixerMuted}`,
+  );
 
   const idlePause = await cmd("PAUSE");
   check("pause while idle: clean idle error", !idlePause.ok && idlePause.code === "idle");
@@ -408,6 +413,8 @@ async function main() {
   {
     const http = await import("node:http");
     const clip = await fs.readFile(path.join(FIXTURES, "clip.mp3"));
+    const clipWav = await fs.readFile(path.join(FIXTURES, "clip.wav"));
+    const clipM4a = await fs.readFile(path.join(FIXTURES, "clip.m4a"));
     let dropConnections = 0;
     const streamServer = http.createServer((req, res) => {
       if (req.url === "/redir") {
@@ -418,6 +425,15 @@ async function main() {
       if (req.url === "/notfound") {
         res.writeHead(404, { "Content-Type": "text/plain" });
         res.end("no such station");
+        return;
+      }
+      if (req.url === "/finite-wav" || req.url === "/finite-m4a") {
+        const body = req.url === "/finite-wav" ? clipWav : clipM4a;
+        res.writeHead(200, {
+          "Content-Type": req.url === "/finite-wav" ? "audio/wav" : "audio/mp4",
+          "Content-Length": body.length,
+        });
+        res.end(body);
         return;
       }
       if (req.url === "/finite") {
@@ -519,8 +535,54 @@ async function main() {
     s = await cmd("STATUS");
     check("stream: daemon alive after 404", s.ok && !s.playing);
 
+    // Finite remote files (Tokrah music/voice): download + file
+    // decoders — real duration, seek works, pause freezes instead
+    // of draining the body to EOF.
+    r = await cmd(`PLAY ${base}/finite-wav`);
+    check(
+      "finite wav: plays with real duration",
+      r.ok && r.playing && r.track?.format === "wav" && r.durationSec > 1,
+      JSON.stringify(r).slice(0, 160),
+    );
+    const finiteSeek = await cmd("SEEK 0.5");
+    check(
+      "finite wav: seek ok (not live-stream refusal)",
+      finiteSeek.ok && Math.abs(finiteSeek.positionSec - 0.5) < 0.4,
+      JSON.stringify(finiteSeek).slice(0, 160),
+    );
+    const finitePaused = await cmd("PAUSE");
+    check("finite wav: pause reports paused", finitePaused.ok && finitePaused.paused);
+    await sleep(1000);
+    s = await cmd("STATUS");
+    check(
+      "finite wav: pause freezes (body not drained)",
+      s.playing && s.paused && Math.abs(s.positionSec - finitePaused.positionSec) < 0.05,
+      `was ${finitePaused.positionSec}, now ${s.positionSec}`,
+    );
+    const finiteResumed = await cmd("RESUME");
+    check(
+      "finite wav: resume continues",
+      finiteResumed.ok && finiteResumed.playing && !finiteResumed.paused,
+    );
+    await cmd("STOP");
+
+    r = await cmd(`PLAY ${base}/finite-m4a`);
+    // m4a needs the ffmpeg build (CI + image); without it the clean
+    // unsupported-format error is the correct answer.
+    check(
+      "finite m4a: plays (ffmpeg build) or clean unsupported-format",
+      (r.ok && r.playing && r.track?.format === "m4a" && r.durationSec > 0) ||
+        (!r.ok && r.code === "unsupported-format"),
+      JSON.stringify(r).slice(0, 160),
+    );
+    await cmd("STOP");
+
     r = await cmd(`PLAY ${base}/finite`);
-    check("stream: finite body plays", r.ok && r.playing);
+    check(
+      "stream: finite mp3 body plays with real duration",
+      r.ok && r.playing && r.durationSec > 1,
+      JSON.stringify(r).slice(0, 160),
+    );
     await sleep(3500);
     s = await cmd("STATUS");
     check(
@@ -938,6 +1000,79 @@ async function main() {
     routeDef.ok && routeDef.outputRoute === "default" && routeDef.outputDevice === "",
     JSON.stringify(routeDef),
   );
+
+  // --- re-probe on PLAY (2026-12-12 no-audio fix) -----------------------
+  // A daemon whose startup probe failed must not stay
+  // available:false forever: PLAY re-probes. Here the device never
+  // appears (hw:99), so PLAY must fail cleanly with no-audio-device
+  // and the daemon must stay up answering STATUS available:false —
+  // the success path needs hardware appearing mid-session (GF65).
+  {
+    const sock2 = SOCK + ".reprobe";
+    await fs.rm(sock2, { force: true });
+    const proc2 = spawn(BIN, ["--socket", sock2, "--device", "hw:99"], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let connected2 = false;
+    for (let i = 0; i < 50 && !connected2; i++) {
+      await sleep(100);
+      try {
+        await fs.stat(sock2);
+        connected2 = true;
+      } catch {
+        /* not yet */
+      }
+    }
+    check("reprobe: second daemon socket appears", connected2);
+    if (connected2) {
+      const client2 = net.connect(sock2);
+      let buf2 = "";
+      const waiters2 = [];
+      client2.on("data", (chunk) => {
+        buf2 += chunk.toString("utf8");
+        let idx;
+        while ((idx = buf2.indexOf("\n")) >= 0) {
+          const line = buf2.slice(0, idx);
+          buf2 = buf2.slice(idx + 1);
+          const w = waiters2.shift();
+          if (w) w(JSON.parse(line));
+        }
+      });
+      await new Promise((resolve) => client2.once("connect", resolve));
+      const cmd2 = (line) =>
+        new Promise((resolve) => {
+          waiters2.push(resolve);
+          client2.write(line + "\n");
+        });
+      const s2 = await cmd2("STATUS");
+      check(
+        "reprobe: startup probe failure reports available:false",
+        s2.ok && s2.available === false,
+        JSON.stringify(s2).slice(0, 160),
+      );
+      const play2 = await cmd2(`PLAY ${path.join(FIXTURES, "clip.wav")}`);
+      check(
+        "reprobe: PLAY re-probes and fails cleanly, no crash",
+        !play2.ok && play2.code === "no-audio-device",
+        JSON.stringify(play2).slice(0, 160),
+      );
+      const s3 = await cmd2("STATUS");
+      check("reprobe: daemon alive after failed re-probe", s3.ok);
+      const mixer2 = await cmd2("MIXERVOLUME 50");
+      check(
+        "reprobe: MIXERVOLUME clean no-audio-device while unavailable",
+        !mixer2.ok && mixer2.code === "no-audio-device",
+      );
+      await cmd2("SHUTDOWN");
+      client2.end();
+    }
+    await Promise.race([
+      new Promise((resolve) => proc2.once("close", resolve)),
+      sleep(5000),
+    ]);
+    proc2.kill("SIGKILL");
+    await fs.rm(sock2, { force: true });
+  }
 
   // --- shutdown ----------------------------------------------------------
   const bye = await cmd("SHUTDOWN");

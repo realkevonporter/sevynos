@@ -30,8 +30,12 @@
  * decoding the byte stream as it arrives. A stream's total_frames /
  * duration_sec are 0 (live: no end), seek always fails, and a
  * dropped live connection reconnects (bounded, with backoff) before
- * read() reports an error. A finite Content-Length body is a file
- * over HTTP: it ends cleanly and never reconnects.
+ * read() reports an error. A finite Content-Length body (<= 64 MiB)
+ * is a file over HTTP — Tokrah music/voice notes: it downloads to a
+ * temp file and plays through the file decoders above, so m4a/wav/
+ * flac/ogg remote files work with a real duration, seek, and
+ * pause-freeze (the live path stays MP3-only). The temp file is
+ * unlinked on close.
  *
  * Every function fails cleanly: open() returns NULL with a human
  * readable reason in `err`; read() returns <0 only on a decode error

@@ -1,6 +1,7 @@
 // SevynOS v2 — audiod client for the RN host (see audiod-client.h).
 #include "audiod-client.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <cmath>
 #include <cstdlib>
@@ -105,7 +106,7 @@ std::string AudiodClient::play(const std::string& path) const {
         "bad-argument",
         "Audio playback requires an absolute path or an http(s):// stream URL.");
   }
-  return roundtrip("PLAY " + path);
+  return roundtrip("PLAY " + path, std::max(timeoutMs_, kPlayTimeoutMs));
 }
 
 std::string AudiodClient::pause() const { return roundtrip("PAUSE"); }
@@ -156,7 +157,12 @@ std::string AudiodClient::scan(const std::optional<std::string>& directory) cons
 }
 
 std::string AudiodClient::roundtrip(const std::string& line) const {
-  struct timespec deadline = deadlineFromMs(timeoutMs_);
+  return roundtrip(line, timeoutMs_);
+}
+
+std::string AudiodClient::roundtrip(const std::string& line,
+                                    int timeoutMs) const {
+  struct timespec deadline = deadlineFromMs(timeoutMs);
   int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
   if (fd < 0)
     return errorJson("audio-unavailable", "Cannot reach the audio service.");
@@ -200,8 +206,8 @@ std::string AudiodClient::roundtrip(const std::string& line) const {
   if (flags >= 0)
     fcntl(fd, F_SETFL, flags);
   struct timeval tv;
-  tv.tv_sec = timeoutMs_ / 1000;
-  tv.tv_usec = (timeoutMs_ % 1000) * 1000;
+  tv.tv_sec = timeoutMs / 1000;
+  tv.tv_usec = (timeoutMs % 1000) * 1000;
   setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
   setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
