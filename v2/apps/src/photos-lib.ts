@@ -69,8 +69,13 @@ export interface SmartAlbum {
 /** The Photos library store: one JSON file next to the photos. */
 export const LIBRARY_FILE = "/data/photos/.photos-library.json";
 
-/** Photo roots: Camera's store (recursive) + /data top-level files. */
+/**
+ * Photo roots: Camera's store (recursive), the Pictures folder
+ * (recursive — the Files sidebar's Pictures, where `sevyn
+ * screenshot` saves, gap unit 23), + /data top-level files.
+ */
 export const PHOTOS_DIR = "/data/photos";
+export const PICTURES_DIR = "/data/Pictures";
 export const DATA_DIR = "/data";
 
 /** Bounds for the recursive scan (sync `sevyn files list` calls). */

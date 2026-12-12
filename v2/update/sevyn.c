@@ -118,6 +118,10 @@
  *   sevyn net dns <host>        resolve a name through the guest DNS
  *   sevyn net announce          announce the link state to statusd
  *                               (wifi on/off; init calls this at boot)
+ *   sevyn screenshot            capture the full screen to Pictures
+ *                               (/data/Pictures/Screenshot <date> at
+ *                               <time>.png), print path=<...>, and
+ *                               post a system notification
  *   sevyn tailscale status      tailnet address, peers, DNS (read-only;
  *                               AI relay 1a — the join flow is 1b)
  *   sevyn time status           clock, last sync, timezone, RTC state
@@ -488,6 +492,11 @@ static void print_usage(FILE *f)
             "  sevyn net download --method GET <url> --out <path>\n"
             "                              stream a body to a file;\n"
             "                              prints a receipt\n"
+            "  sevyn screenshot          capture the full screen to\n"
+            "                              Pictures (/data/Pictures/\n"
+            "                              Screenshot <date> at <time>.png);\n"
+            "                              prints path=<...> and posts a\n"
+            "                              system notification\n"
             "  sevyn notify --title <t> --body <b> --app <id>\n"
             "                   [--action open-app:<id>|open-url:<url>|\n"
             "                    open-room:<room>] [--icon <path>]\n"
@@ -578,12 +587,9 @@ static char *json_string_after(const char *text, const char *from,
 /* update (M8, unchanged)                                              */
 /* ------------------------------------------------------------------ */
 
-/* Connect to a daemon's Unix socket (env override, else default). */
-static int connect_sock(const char *env_name, const char *dflt)
+/* Connect to a Unix socket at an explicit path. */
+static int connect_unix_path(const char *path)
 {
-    const char *path = getenv(env_name);
-    if (!path || !*path)
-        path = dflt;
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0)
         return -1;
@@ -600,6 +606,15 @@ static int connect_sock(const char *env_name, const char *dflt)
         return -1;
     }
     return fd;
+}
+
+/* Connect to a daemon's Unix socket (env override, else default). */
+static int connect_sock(const char *env_name, const char *dflt)
+{
+    const char *path = getenv(env_name);
+    if (!path || !*path)
+        path = dflt;
+    return connect_unix_path(path);
 }
 
 static int connect_daemon(void)
@@ -12974,14 +12989,107 @@ static long long notify_post_id(char *out, size_t cap)
     return ms;
 }
 
+struct notify_action {
+    char type[16];
+    char target[1024];
+};
+
+/* Post one notification through the inbox + statusd mechanism:
+ * write /data/.sevyn/notifications-inbox/<postId>.json (title
+ * truncated to 48 chars, body to 120 — the overlay's caps), then
+ * SET notifications.post to the post id. If the SET fails the inbox
+ * file is removed again: the overlay only drains on the key change,
+ * so a file with no key would be a post that can never arrive.
+ * Returns 0 on success (post_id_out receives the id), 1 when the
+ * inbox dir cannot be created, 2 when the inbox path is too long,
+ * 3 when the inbox file cannot be written/finished, 4 when statusd
+ * is unreachable. errno is preserved for the caller's message on
+ * 1/3. The inbox dir is overridable (SEVYN_NOTIFY_INBOX_DIR) for
+ * host-side tests, the SEVYN_FILES_CLIPBOARD idiom. Callers own
+ * attribution policy: `sevyn notify` checks the app manifest first;
+ * `sevyn screenshot` posts as the reserved system id (the overlay
+ * accepts that id without a manifest — see notifications.ts). */
+static int notify_post_inbox(const char *app, const char *title,
+                             const char *body, const char *icon,
+                             const struct notify_action *actions,
+                             int n_actions, char *post_id_out,
+                             size_t post_id_cap)
+{
+    char title_t[49];
+    char body_t[121];
+    notify_truncate_utf8(title, title_t, sizeof(title_t), 48);
+    notify_truncate_utf8(body, body_t, sizeof(body_t), 120);
+    char post_id[64];
+    long long epoch_ms = notify_post_id(post_id, sizeof(post_id));
+    const char *inbox_dir =
+        env_or("SEVYN_NOTIFY_INBOX_DIR", NOTIFY_INBOX_DIR);
+    if (ai_mkdir_p(inbox_dir) != 0)
+        return 1;
+    char path[512];
+    if (snprintf(path, sizeof(path), "%s/%s.json", inbox_dir,
+                 post_id) >= (int)sizeof(path))
+        return 2;
+    FILE *f = fopen(path, "w");
+    if (!f)
+        return 3;
+    fputs("{\"v\":1,\"id\":\"", f);
+    fprint_json_escaped(f, post_id);
+    fputs("\",\"appId\":\"", f);
+    fprint_json_escaped(f, app);
+    fputs("\",\"title\":\"", f);
+    fprint_json_escaped(f, title_t);
+    fputs("\",\"body\":\"", f);
+    fprint_json_escaped(f, body_t);
+    fprintf(f, "\",\"ts\":%lld", epoch_ms);
+    if (icon && *icon) {
+        fputs(",\"icon\":\"", f);
+        fprint_json_escaped(f, icon);
+        fputc('"', f);
+    }
+    if (n_actions > 0) {
+        fputs(",\"actions\":[", f);
+        for (int i = 0; i < n_actions; i++) {
+            const char *key =
+                strcmp(actions[i].type, "open-app") == 0
+                    ? "appId"
+                    : (strcmp(actions[i].type, "open-url") == 0
+                           ? "url"
+                           : "roomId");
+            if (i)
+                fputc(',', f);
+            fputs("{\"type\":\"", f);
+            fprint_json_escaped(f, actions[i].type);
+            fputs("\",\"", f);
+            fprint_json_escaped(f, key);
+            fputs("\":\"", f);
+            fprint_json_escaped(f, actions[i].target);
+            fputs("\"}", f);
+        }
+        fputc(']', f);
+    }
+    fputs("}\n", f);
+    if (fclose(f) != 0) {
+        int saved_errno = errno;
+        unlink(path);
+        errno = saved_errno;
+        return 3;
+    }
+    if (statusd_set_key("notifications.post", post_id) != 0) {
+        unlink(path);
+        return 4;
+    }
+    if (post_id_out && post_id_cap > 0)
+        snprintf(post_id_out, post_id_cap, "%s", post_id);
+    return 0;
+}
+
 static int cmd_notify(int argc, char **argv)
 {
     const char *title = NULL;
     const char *body = NULL;
     const char *app = NULL;
     const char *icon = NULL;
-    char action_type[4][16];
-    char action_target[4][1024];
+    struct notify_action actions[4];
     int n_actions = 0;
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "--title") == 0 && i + 1 < argc) {
@@ -12998,7 +13106,7 @@ static int cmd_notify(int argc, char **argv)
             if (!colon || colon == a || !colon[1])
                 return usage();
             size_t tlen = (size_t)(colon - a);
-            if (tlen >= sizeof(action_type[0]))
+            if (tlen >= sizeof(actions[0].type))
                 return usage();
             if (!((tlen == 8 && strncmp(a, "open-app", 8) == 0) ||
                   (tlen == 8 && strncmp(a, "open-url", 8) == 0) ||
@@ -13008,11 +13116,11 @@ static int cmd_notify(int argc, char **argv)
                 fprintf(stderr, "error: notify: at most 4 --action flags\n");
                 return 1;
             }
-            memcpy(action_type[n_actions], a, tlen);
-            action_type[n_actions][tlen] = '\0';
-            if (snprintf(action_target[n_actions],
-                         sizeof(action_target[0]), "%s",
-                         colon + 1) >= (int)sizeof(action_target[0])) {
+            memcpy(actions[n_actions].type, a, tlen);
+            actions[n_actions].type[tlen] = '\0';
+            if (snprintf(actions[n_actions].target,
+                         sizeof(actions[0].target), "%s",
+                         colon + 1) >= (int)sizeof(actions[0].target)) {
                 fprintf(stderr, "error: notify: action target too long\n");
                 return 1;
             }
@@ -13047,78 +13155,289 @@ static int cmd_notify(int argc, char **argv)
                 app, APPS_DIR, app);
         return 1;
     }
-    char title_t[49];
-    char body_t[121];
-    notify_truncate_utf8(title, title_t, sizeof(title_t), 48);
-    notify_truncate_utf8(body, body_t, sizeof(body_t), 120);
     char post_id[64];
-    long long epoch_ms = notify_post_id(post_id, sizeof(post_id));
-    if (ai_mkdir_p(NOTIFY_INBOX_DIR) != 0) {
+    int post_rc = notify_post_inbox(app, title, body, icon, actions,
+                                    n_actions, post_id, sizeof(post_id));
+    if (post_rc == 1) {
         fprintf(stderr, "error: notify: cannot create %s: %s\n",
-                NOTIFY_INBOX_DIR, strerror(errno));
+                env_or("SEVYN_NOTIFY_INBOX_DIR", NOTIFY_INBOX_DIR),
+                strerror(errno));
         return 1;
     }
-    char path[512];
-    if (snprintf(path, sizeof(path), "%s/%s.json", NOTIFY_INBOX_DIR,
-                 post_id) >= (int)sizeof(path)) {
+    if (post_rc == 2) {
         fprintf(stderr, "error: notify: inbox path too long\n");
         return 1;
     }
-    FILE *f = fopen(path, "w");
-    if (!f) {
-        fprintf(stderr, "error: notify: cannot write %s: %s\n", path,
+    if (post_rc == 3) {
+        fprintf(stderr, "error: notify: cannot write inbox file: %s\n",
                 strerror(errno));
         return 1;
     }
-    fputs("{\"v\":1,\"id\":\"", f);
-    fprint_json_escaped(f, post_id);
-    fputs("\",\"appId\":\"", f);
-    fprint_json_escaped(f, app);
-    fputs("\",\"title\":\"", f);
-    fprint_json_escaped(f, title_t);
-    fputs("\",\"body\":\"", f);
-    fprint_json_escaped(f, body_t);
-    fprintf(f, "\",\"ts\":%lld", epoch_ms);
-    if (icon && *icon) {
-        fputs(",\"icon\":\"", f);
-        fprint_json_escaped(f, icon);
-        fputc('"', f);
-    }
-    if (n_actions > 0) {
-        fputs(",\"actions\":[", f);
-        for (int i = 0; i < n_actions; i++) {
-            const char *key =
-                strcmp(action_type[i], "open-app") == 0
-                    ? "appId"
-                    : (strcmp(action_type[i], "open-url") == 0 ? "url"
-                                                               : "roomId");
-            if (i)
-                fputc(',', f);
-            fputs("{\"type\":\"", f);
-            fprint_json_escaped(f, action_type[i]);
-            fputs("\",\"", f);
-            fprint_json_escaped(f, key);
-            fputs("\":\"", f);
-            fprint_json_escaped(f, action_target[i]);
-            fputs("\"}", f);
-        }
-        fputc(']', f);
-    }
-    fputs("}\n", f);
-    if (fclose(f) != 0) {
-        unlink(path);
-        fprintf(stderr, "error: notify: cannot finish %s: %s\n", path,
-                strerror(errno));
-        return 1;
-    }
-    if (statusd_set_key("notifications.post", post_id) != 0) {
-        unlink(path);
+    if (post_rc != 0) {
         fprintf(stderr,
                 "error: notify: statusd unreachable — no notification "
                 "posted\n");
         return 1;
     }
     printf("ok id=%s app=%s\n", post_id, app);
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* `sevyn screenshot` — gap unit 23 (audit row 49): the user         */
+/* screenshot verb. The compositor already captures (Genesis bridge  */
+/* `capture` op, with a path override); this verb is the last mile:  */
+/* pick a kept filename in Pictures, ask the bridge for the frame,   */
+/* print path=<...>, and post a system notification.                 */
+/*                                                                    */
+/*   sevyn screenshot                                                  */
+/*                                                                    */
+/* Landing spot: /data/Pictures — the Files sidebar's Pictures       */
+/* folder (Files.tsx FAVORITE_DIRS). Photos scans /data/Pictures as  */
+/* a library root too (photos-lib.ts PICTURES_DIR), so the shot      */
+/* lands in the Screenshots smart album (matched by filename) with   */
+/* the macOS name shape Photos already parses:                        */
+/* "Screenshot YYYY-MM-DD at H.MM.SS.png" (local time). A name that  */
+/* already exists gets a " 2", " 3", ... suffix — a kept screenshot */
+/* is never overwritten (the one-file rule is the relay capture's,   */
+/* not the user's).                                                   */
+/*                                                                    */
+/* Bridge protocol (Genesis capture.rs; the relay client in           */
+/* v2/rn/host-rs/sevyn-relay/src/capture.rs is the other consumer):  */
+/* one JSON line {"v":1,"op":"capture","path":"<abs path>"} over     */
+/* $XDG_RUNTIME_DIR/sevyn-compositor.sock (fallback                   */
+/* /run/sevyn-compositor.sock), reply lines read until the capture   */
+/* reply arrives (deferred one loop iteration). The sensitive-       */
+/* surface refusal is inherited: with a lock/password surface        */
+/* visible the compositor refuses, writes nothing, and this verb     */
+/* prints the error and exits non-zero — no file, no notification.   */
+/* Full-screen only in v1 (region/window capture needs selection     */
+/* UI); no clipboard copy (image clipboard does not exist yet).      */
+/*                                                                    */
+/* Notification: posted as the reserved system id through the same   */
+/* inbox + statusd mechanism as `sevyn notify`, without an app       */
+/* manifest (the overlay accepts the system id — notifications.ts    */
+/* SYSTEM_NOTIFICATION_APP_ID; `sevyn notify --app system` still     */
+/* refuses, system is not an installed app). Tapping it opens        */
+/* Photos. Best-effort: if the post fails the screenshot is still    */
+/* saved, so the verb warns on stderr and still exits 0 with the     */
+/* path — failing would invite a retry and a duplicate file.         */
+/*                                                                    */
+/* Test overrides (the SEVYN_FILES_CLIPBOARD idiom):                  */
+/* SEVYN_SCREENSHOT_DIR, SEVYN_COMPOSITOR_SOCK.                       */
+/* ------------------------------------------------------------------ */
+
+#define SCREENSHOT_DIR_DEFAULT "/data/Pictures"
+#define SCREENSHOT_SYSTEM_APP "system"
+#define SCREENSHOT_REPLY_TIMEOUT_S 30
+
+/* The compositor bridge socket: explicit override, else
+ * $XDG_RUNTIME_DIR/sevyn-compositor.sock, else /run/... — the same
+ * resolution as the relay's default_capture_sock. */
+static int screenshot_sock_path(char *out, size_t cap)
+{
+    const char *explicit = getenv("SEVYN_COMPOSITOR_SOCK");
+    if (explicit && *explicit)
+        return snprintf(out, cap, "%s", explicit) < (int)cap ? 0 : -1;
+    const char *runtime = getenv("XDG_RUNTIME_DIR");
+    if (runtime && *runtime)
+        return snprintf(out, cap, "%s/sevyn-compositor.sock",
+                        runtime) < (int)cap
+                   ? 0
+                   : -1;
+    return snprintf(out, cap, "/run/sevyn-compositor.sock") < (int)cap
+               ? 0
+               : -1;
+}
+
+/* Escape src as JSON string content into dst. Returns 0, or -1 when
+ * it does not fit. */
+static int screenshot_json_escape(char *dst, size_t cap, const char *src)
+{
+    size_t n = 0;
+    for (const char *p = src; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        char enc[8];
+        const char *rep;
+        if (c == '"') {
+            rep = "\\\"";
+        } else if (c == '\\') {
+            rep = "\\\\";
+        } else if (c < 0x20) {
+            snprintf(enc, sizeof(enc), "\\u%04x", c);
+            rep = enc;
+        } else {
+            enc[0] = (char)c;
+            enc[1] = '\0';
+            rep = enc;
+        }
+        size_t rlen = strlen(rep);
+        if (n + rlen + 1 > cap)
+            return -1;
+        memcpy(dst + n, rep, rlen);
+        n += rlen;
+    }
+    if (n + 1 > cap)
+        return -1;
+    dst[n] = '\0';
+    return 0;
+}
+
+/* The "ok" boolean in a bridge reply line: 1 true, 0 false, -1
+ * absent/malformed. */
+static int bridge_reply_ok(const char *line)
+{
+    const char *p = strstr(line, "\"ok\"");
+    if (!p)
+        return -1;
+    p = strchr(p + 4, ':');
+    if (!p)
+        return -1;
+    p++;
+    while (*p == ' ' || *p == '\t')
+        p++;
+    if (strncmp(p, "true", 4) == 0)
+        return 1;
+    if (strncmp(p, "false", 5) == 0)
+        return 0;
+    return -1;
+}
+
+static int cmd_screenshot(int argc, char **argv)
+{
+    (void)argv;
+    if (argc != 2)
+        return usage();
+    const char *dir =
+        env_or("SEVYN_SCREENSHOT_DIR", SCREENSHOT_DIR_DEFAULT);
+    if (ai_mkdir_p(dir) != 0) {
+        fprintf(stderr, "error: screenshot: cannot create %s: %s\n",
+                dir, strerror(errno));
+        return 1;
+    }
+    time_t now = time(NULL);
+    struct tm tmv;
+    if (!localtime_r(&now, &tmv)) {
+        fprintf(stderr, "error: screenshot: cannot read local time\n");
+        return 1;
+    }
+    char base[128];
+    snprintf(base, sizeof(base),
+             "Screenshot %04d-%02d-%02d at %d.%02d.%02d",
+             tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
+             tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
+    /* First free name wins; never overwrite a kept screenshot. */
+    char path[1024];
+    int chosen = 0;
+    for (int i = 1; i <= 1000 && !chosen; i++) {
+        int len = i == 1
+                      ? snprintf(path, sizeof(path), "%s/%s.png", dir,
+                                 base)
+                      : snprintf(path, sizeof(path), "%s/%s %d.png",
+                                 dir, base, i);
+        if (len >= (int)sizeof(path)) {
+            fprintf(stderr, "error: screenshot: path too long\n");
+            return 1;
+        }
+        struct stat st;
+        if (stat(path, &st) != 0 && errno == ENOENT)
+            chosen = 1;
+    }
+    if (!chosen) {
+        fprintf(stderr,
+                "error: screenshot: no free filename in %s\n", dir);
+        return 1;
+    }
+    char sock[512];
+    if (screenshot_sock_path(sock, sizeof(sock)) != 0) {
+        fprintf(stderr,
+                "error: screenshot: compositor socket path too long\n");
+        return 1;
+    }
+    int fd = connect_unix_path(sock);
+    if (fd < 0) {
+        fprintf(stderr,
+                "error: screenshot: cannot connect to compositor "
+                "socket %s: %s\n",
+                sock, strerror(errno));
+        return 1;
+    }
+    struct timeval tv = { .tv_sec = SCREENSHOT_REPLY_TIMEOUT_S,
+                          .tv_usec = 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    char escaped[2048];
+    char request[2304];
+    if (screenshot_json_escape(escaped, sizeof(escaped), path) != 0 ||
+        snprintf(request, sizeof(request),
+                 "{\"v\":1,\"op\":\"capture\",\"path\":\"%s\"}",
+                 escaped) >= (int)sizeof(request)) {
+        close(fd);
+        fprintf(stderr, "error: screenshot: path too long\n");
+        return 1;
+    }
+    if (send_line(fd, request) != 0) {
+        close(fd);
+        fprintf(stderr,
+                "error: screenshot: cannot send capture request\n");
+        return 1;
+    }
+    /* Read reply lines until the capture reply (deferred one loop
+     * iteration; other lines are not capture replies and are
+     * skipped, the relay client's rule). Bounded so a peer spewing
+     * junk cannot wedge the verb past the read timeout. */
+    char line[4096];
+    int ok = -1;
+    char *err_text = NULL;
+    for (int i = 0; i < 64; i++) {
+        int n = read_line(fd, line, sizeof(line));
+        if (n <= 0)
+            break;
+        char *op = json_string_after(line, NULL, "\"op\"");
+        int is_capture = op && strcmp(op, "capture") == 0;
+        free(op);
+        if (!is_capture)
+            continue;
+        ok = bridge_reply_ok(line);
+        if (ok == 0)
+            err_text = json_string_after(line, NULL, "\"error\"");
+        break;
+    }
+    close(fd);
+    if (ok < 0) {
+        fprintf(stderr,
+                "error: screenshot: no capture reply from compositor\n");
+        return 1;
+    }
+    if (ok == 0) {
+        /* Refusal (e.g. sensitive surface): the compositor wrote
+         * nothing; claim no file and post no notification. */
+        fprintf(stderr, "error: screenshot: %s\n",
+                err_text ? err_text : "capture failed");
+        free(err_text);
+        return 1;
+    }
+    struct stat st;
+    if (stat(path, &st) != 0 || st.st_size <= 0) {
+        fprintf(stderr,
+                "error: screenshot: compositor reported success but "
+                "no file at %s\n",
+                path);
+        return 1;
+    }
+    const char *name = strrchr(path, '/');
+    name = name ? name + 1 : path;
+    char body[256];
+    snprintf(body, sizeof(body), "Saved to Pictures: %.100s", name);
+    struct notify_action action;
+    memset(&action, 0, sizeof(action));
+    snprintf(action.type, sizeof(action.type), "open-app");
+    snprintf(action.target, sizeof(action.target), "photos");
+    if (notify_post_inbox(SCREENSHOT_SYSTEM_APP, "Screenshot saved",
+                          body, NULL, &action, 1, NULL, 0) != 0)
+        fprintf(stderr,
+                "warning: screenshot saved but the notification "
+                "could not be posted\n");
+    printf("path=%s\n", path);
     return 0;
 }
 
@@ -16409,6 +16728,8 @@ static int dispatch(int argc, char **argv)
         return cmd_net(argc, argv);
     if (strcmp(argv[1], "notify") == 0)
         return cmd_notify(argc, argv);
+    if (strcmp(argv[1], "screenshot") == 0)
+        return cmd_screenshot(argc, argv);
     if (strcmp(argv[1], "tailscale") == 0)
         return cmd_tailscale(argc, argv);
     if (strcmp(argv[1], "time") == 0)

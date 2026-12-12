@@ -66,6 +66,18 @@ export interface DeveloperPost {
   actions?: DeveloperAction[];
 }
 
+/**
+ * Reserved app id for system posts (gap unit 23: `sevyn screenshot`
+ * posts "Screenshot saved" as the system, not as an app). The
+ * overlay accepts this id through the inbox without an installed
+ * app or a manifest permission — there is no app to attribute it
+ * to. It is not a registry id: `sevyn notify --app system` still
+ * refuses (system is not installed), and the host API attributes
+ * posts to the calling app, so only a local system verb writing the
+ * inbox directly can post as system.
+ */
+export const SYSTEM_NOTIFICATION_APP_ID = "system";
+
 export const NOTIFICATION_FILE = "/data/.sevyn/notifications.json";
 export const NOTIFICATION_INBOX_DIR = "/data/.sevyn/notifications-inbox";
 export const NOTIFICATION_MAX_ITEMS = 50;
