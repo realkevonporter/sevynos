@@ -164,6 +164,15 @@ jobs:
             glib-networking \
             libsoup-3.0-0 \
             libsoup-3.0-dev \
+            libgstreamer-gl1.0-0 \
+            libavif16 \
+            libharfbuzz-icu0 \
+            libenchant-2-2 \
+            libjxl0.7 \
+            liblcms2-2 \
+            libatomic1 \
+            libwebpdemux2 \
+            libwebpmux3 \
             libharfbuzz0b \
             libicu74 \
             libepoxy0 \
