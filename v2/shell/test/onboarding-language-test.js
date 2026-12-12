@@ -228,9 +228,9 @@ function makeCtx(initial) {
     assert.equal(c.selectedRadios().length, 1, "one selected radio");
     assert.ok(c.texts().includes("English - United States"), "US option present");
   });
-  check("language: footer has Back + 6 dots + 44px Continue", () => {
+  check("language: footer has Back + 7 dots + 44px Continue", () => {
     assert.ok(c.texts().includes("Back"), "Back in the footer");
-    assert.equal(c.dots().length, 6, "6 dots at this head");
+    assert.equal(c.dots().length, 7, "7 dots at this head");
     const cur = c.dots().filter((d) => d.w === 20);
     assert.equal(cur.length, 1, "one current dot");
     assert.equal(cur[0].color, "#8B8BFF", "current dot is the accent pill");
@@ -275,6 +275,7 @@ function makeCtx(initial) {
   });
   c.tapText("Continue");
   c.tapText("Continue");
+  c.tapText("Continue without Wi-Fi");
   c.enterCode("123456");
   c.enterCode("123456");
   check("ready after en-GB: Language reads 'English (UK)'", () => {
@@ -317,6 +318,7 @@ function makeCtx(initial) {
   c.tapText("Continue");
   c.tapText("Continue");
   c.tapText("Continue");
+  c.tapText("Continue without Wi-Fi");
   c.tapText("Set up later");
   check("ready after en-CA: Language reads 'English (Canada)'", () => {
     assert.ok(c.texts().includes("English (Canada)"), "language row is English (Canada)");
@@ -332,7 +334,7 @@ function makeCtx(initial) {
       c.texts().includes("Choose the language SevynOS will use."),
       "language sub",
     );
-    assert.equal(c.dots().length, 6, "6 dots on resume");
+    assert.equal(c.dots().length, 7, "7 dots on resume");
   });
   const c2 = makeCtx({ step: "language", language: "en-AU" });
   check("resume with stored en-AU: Australia selected", () => {
@@ -342,6 +344,7 @@ function makeCtx(initial) {
   c2.tapText("Continue");
   c2.tapText("Continue");
   c2.tapText("Continue");
+  c2.tapText("Continue without Wi-Fi");
   c2.tapText("Set up later");
   check("ready after stored en-AU: Language reads 'English (Australia)'", () => {
     assert.ok(c2.texts().includes("English (Australia)"), "language row is AU");

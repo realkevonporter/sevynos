@@ -729,6 +729,41 @@ async function waitForPad(b, timeoutMs = 120000) {
   }
   return null;
 }
+// --- Wi-Fi skip pill (OB-5, OnboardingWifiStep.tsx) ---
+// The skip pill is a solid #374151 (SKIP_BUTTON_BG — the same grey
+// as the passcode step's skip, but that screen is not mounted
+// here). In QEMU there is no wireless interface, so the Wi-Fi step
+// lands on Unavailable and the pill is the only way forward. Tol 0
+// like the pad: the tinted frost photo never matches exactly (the
+// pad precedent), and the geometry assert guards against a
+// scattered match inflating the box. The gated footer Continue is
+// a different grey (#4b5563) precisely so this finder sees one
+// rect, not two.
+const SKIP_COLOR = [55, 65, 81];
+async function skipButton(b) {
+  const shotPath = join(OUT, `m-onboarding-shot-${b.tag}.ppm`);
+  const img = await shot(b.qmp, shotPath);
+  const box = colorBox(img, SKIP_COLOR[0], SKIP_COLOR[1], SKIP_COLOR[2], 0, {
+    x0: 600,
+    y0: 300,
+    x1: 1320,
+    y1: 780,
+  });
+  return { img, box };
+}
+async function waitForSkip(b, timeoutMs = 120000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const r = await skipButton(b);
+      if (r.box) return r;
+    } catch {
+      // No readable frame yet; keep polling.
+    }
+    await sleep(1000);
+  }
+  return null;
+}
 // The pad grid (Onboarding.tsx PAD_ROWS): 1-9 in reading order,
 // then an empty cell, 0, DEL. A cell's centre, from the pad box:
 // each button is 96px with a 12px margin inside a 120px cell, so
@@ -1091,12 +1126,48 @@ async function main() {
   if (a11yShot?.box) {
     const beforeA11y = logLines(b.logPath).length;
     await pointerClick(b.qmp, 1920, 1080, a11yShot.box.x + a11yShot.box.w - 20, a11yShot.box.y + a11yShot.box.h / 2, b.logPath);
-    const passcodeWrite = await waitForExec(b, /EXEC sevyn settings set onboardingStep passcode/, 60000, beforeA11y);
-    check("boot2 accessibility: Continue wrote onboardingStep passcode", !!passcodeWrite);
+    const wifiWrite = await waitForExec(b, /EXEC sevyn settings set onboardingStep wifi/, 60000, beforeA11y);
+    check("boot2 accessibility: Continue wrote onboardingStep wifi", !!wifiWrite);
   } else {
-    check("boot2 accessibility: Continue wrote onboardingStep passcode", false, "no button to click");
+    check("boot2 accessibility: Continue wrote onboardingStep wifi", false, "no button to click");
   }
-  // --- P6: the passcode step sits between Accessibility and Ready. ---
+  // --- OB-5: the Wi-Fi step sits between Hello and the passcode
+  // pad. QEMU has no wireless interface, so the step lands on
+  // Unavailable and the only way forward is the skip pill
+  // ("Continue without Wi-Fi", solid #374151) — tap it and prove
+  // the passcode write it produces.
+  const skipShot = await waitForSkip(b);
+  check(
+    "boot2 wifi: skip pill paints on the Unavailable step (44px high)",
+    !!skipShot?.box &&
+      skipShot.box.h >= 40 &&
+      skipShot.box.h <= 48 &&
+      skipShot.box.w >= 300,
+    skipShot?.box
+      ? `${skipShot.box.w}x${skipShot.box.h} at ${skipShot.box.x},${skipShot.box.y}`
+      : "no skip box",
+  );
+  if (skipShot?.box) {
+    const beforeSkip = logLines(b.logPath).length;
+    await pointerClick(
+      b.qmp,
+      1920,
+      1080,
+      skipShot.box.x + skipShot.box.w / 2,
+      skipShot.box.y + skipShot.box.h / 2,
+      b.logPath,
+    );
+    const passcodeWrite = await waitForExec(
+      b,
+      /EXEC sevyn settings set onboardingStep passcode/,
+      60000,
+      beforeSkip,
+    );
+    check("boot2 wifi: skip wrote onboardingStep passcode", !!passcodeWrite);
+  } else {
+    check("boot2 wifi: skip wrote onboardingStep passcode", false, "no skip pill to tap");
+  }
+  // --- P6: the passcode step sits between Wi-Fi and Ready. ---
   // Get Started shows the pad (no violet button on this screen — the
   // pad auto-submits at six confirm digits, the lock screen's
   // auto-verify shape). Drive 123456 twice (entry + confirm) and

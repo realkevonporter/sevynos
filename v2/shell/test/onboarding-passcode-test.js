@@ -207,6 +207,7 @@ function makeCtx(initial) {
   c.tapText("Continue");
   c.tapText("Continue");
   c.tapText("Continue");
+  c.tapText("Continue without Wi-Fi");
   check("get started + Continues write language, region, accessibility, then passcode, and show the pad", () => {
     assert.ok(
       c.settingsWrites.includes("sevyn settings set onboardingStep language"),
@@ -285,6 +286,7 @@ function makeCtx(initial) {
   c.tapText("Continue");
   c.tapText("Continue");
   c.tapText("Continue");
+  c.tapText("Continue without Wi-Fi");
   check("skip reaches Ready with no set call and step ready", () => {
     assert.ok(c.texts().includes("Create a passcode"), "passcode screen");
     c.tapText("Set up later");
@@ -304,6 +306,7 @@ function makeCtx(initial) {
   c.tapText("Continue");
   c.tapText("Continue");
   c.tapText("Continue");
+  c.tapText("Continue without Wi-Fi");
   check("already-set: the set is refused and the step offers Continue", () => {
     c.enterCode("123456");
     assert.ok(c.texts().includes("Confirm your passcode"), "confirm phase");
