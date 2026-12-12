@@ -3074,6 +3074,249 @@ async function main() {
   );
   await sleep(500);
 
+  // 1f5. Window switcher (gap unit 22, audit #26; C6 decision:
+  // Cmd-Tab = apps, Alt-Tab = windows). The switcher is
+  // compositor-owned (Genesis switcher.rs, pinned 4ec99608): the
+  // chord opens it with the second MRU item selected, Tab /
+  // Shift-Tab step the selection (SWITCHER SELECT), releasing the
+  // held modifier commits (SWITCHER COMMIT + focus moves), Esc
+  // cancels with no focus change. The text-input conflict arm is
+  // Snap-only, so the chords fire while typing; bare Tab still
+  // reaches the app. Until now this had Rust unit tests only — no
+  // live-image exercise. A second app (Calculator) is launched
+  // for the section and closed again at the end, leaving the
+  // Terminal focused where §1g expects it.
+  const switcherCalcLaunchLines = logLines(b.logPath).length;
+  const switcherCalcLaunched = await appdCmd(
+    b,
+    "LAUNCH calculator",
+    /APPD LAUNCH OK calculator/,
+  );
+  let switcherCalcSurface = null;
+  if (switcherCalcLaunched) {
+    const createdLine = await waitForLog(
+      b.logPath,
+      /SEVYN SURFACE CREATED id=(\d+) session=(\S+) pid=(\d+)/,
+      60000,
+      switcherCalcLaunchLines,
+    );
+    if (createdLine) {
+      switcherCalcSurface = Number(createdLine.match(/id=(\d+)/)[1]);
+    }
+  }
+  check(
+    "switcher: Calculator launched as the second app window",
+    switcherCalcSurface !== null,
+    switcherCalcSurface === null
+      ? "no SURFACE CREATED after LAUNCH calculator"
+      : `calc surface=${switcherCalcSurface} terminal surface=${termSurface}`,
+  );
+  if (switcherCalcSurface !== null) {
+    await sleep(1500);
+    // Negative: bare Tab reaches the focused Calculator and does
+    // not open the switcher.
+    const switcherBareSince = logLines(b.logPath).length;
+    await keyTap("tab");
+    await sleep(1500);
+    const bareTabOpened = findLog(b.logPath, /SWITCHER OPEN/, switcherBareSince);
+    check(
+      "switcher: bare Tab does not open the switcher",
+      !bareTabOpened,
+      bareTabOpened
+        ? bareTabOpened.slice(0, 160)
+        : "no SWITCHER OPEN after bare Tab (it reached the app)",
+    );
+    // Cmd-Tab (apps): MRU is [Calculator, Terminal], so the
+    // switcher opens with the Terminal selected. Tab advances to
+    // the Calculator, Shift-Tab steps back to the Terminal, and
+    // releasing Super commits the Terminal.
+    const switcherAppsSince = logLines(b.logPath).length;
+    await keyDown("meta_l");
+    await keyTap("tab");
+    const appsOpenLine = await waitForLog(
+      b.logPath,
+      /SWITCHER OPEN mode=apps items=([2-9]|\d{2,})/,
+      30000,
+      switcherAppsSince,
+    );
+    check(
+      "switcher: Cmd-Tab opens the app switcher (mode=apps, items>=2)",
+      !!appsOpenLine,
+      appsOpenLine
+        ? appsOpenLine.slice(0, 160)
+        : "no SWITCHER OPEN mode=apps after Cmd-Tab",
+    );
+    const switcherAdvanceSince = logLines(b.logPath).length;
+    await keyTap("tab");
+    const advanceLine = await waitForLog(
+      b.logPath,
+      new RegExp(`SWITCHER SELECT id=${switcherCalcSurface}\\b`),
+      30000,
+      switcherAdvanceSince,
+    );
+    check(
+      "switcher: Tab while open advances the selection",
+      !!advanceLine,
+      advanceLine
+        ? advanceLine.slice(0, 160)
+        : `no SWITCHER SELECT id=${switcherCalcSurface} after Tab`,
+    );
+    const switcherReverseSince = logLines(b.logPath).length;
+    await keyDown("shift");
+    await keyTap("tab");
+    await keyUp("shift");
+    const reverseLine = await waitForLog(
+      b.logPath,
+      new RegExp(`SWITCHER SELECT id=${termSurface}\\b`),
+      30000,
+      switcherReverseSince,
+    );
+    check(
+      "switcher: Shift-Tab while open steps the selection back",
+      !!reverseLine,
+      reverseLine
+        ? reverseLine.slice(0, 160)
+        : `no SWITCHER SELECT id=${termSurface} after Shift-Tab`,
+    );
+    const switcherCommitSince = logLines(b.logPath).length;
+    await keyUp("meta_l");
+    const appsCommitLine = await waitForLog(
+      b.logPath,
+      new RegExp(`SWITCHER COMMIT id=${termSurface}\\b`),
+      30000,
+      switcherCommitSince,
+    );
+    const appsFocusLine = appsCommitLine
+      ? await waitForLog(
+          b.logPath,
+          new RegExp(`SEVYN FOCUS KEYBOARD surface=${termSurface}\\b`),
+          30000,
+          switcherCommitSince,
+        )
+      : null;
+    check(
+      "switcher: releasing Cmd commits and focus lands on the Terminal",
+      !!appsCommitLine && !!appsFocusLine,
+      appsCommitLine
+        ? appsFocusLine
+          ? appsCommitLine.slice(0, 160)
+          : "SWITCHER COMMIT logged but no FOCUS KEYBOARD for the Terminal"
+        : "no SWITCHER COMMIT after releasing Cmd",
+    );
+    await sleep(500);
+    // Alt-Tab (windows): MRU is now [Terminal, Calculator], so
+    // the switcher opens with the Calculator selected; releasing
+    // Alt commits it.
+    const switcherWindowsSince = logLines(b.logPath).length;
+    await keyDown("alt");
+    await keyTap("tab");
+    const windowsOpenLine = await waitForLog(
+      b.logPath,
+      /SWITCHER OPEN mode=windows items=([2-9]|\d{2,})/,
+      30000,
+      switcherWindowsSince,
+    );
+    check(
+      "switcher: Alt-Tab opens the window switcher (mode=windows, items>=2)",
+      !!windowsOpenLine,
+      windowsOpenLine
+        ? windowsOpenLine.slice(0, 160)
+        : "no SWITCHER OPEN mode=windows after Alt-Tab",
+    );
+    const switcherWindowsCommitSince = logLines(b.logPath).length;
+    await keyUp("alt");
+    const windowsCommitLine = await waitForLog(
+      b.logPath,
+      new RegExp(`SWITCHER COMMIT id=${switcherCalcSurface}\\b`),
+      30000,
+      switcherWindowsCommitSince,
+    );
+    const windowsFocusLine = windowsCommitLine
+      ? await waitForLog(
+          b.logPath,
+          new RegExp(`SEVYN FOCUS KEYBOARD surface=${switcherCalcSurface}\\b`),
+          30000,
+          switcherWindowsCommitSince,
+        )
+      : null;
+    check(
+      "switcher: releasing Alt commits and focus lands on the Calculator",
+      !!windowsCommitLine && !!windowsFocusLine,
+      windowsCommitLine
+        ? windowsFocusLine
+          ? windowsCommitLine.slice(0, 160)
+          : "SWITCHER COMMIT logged but no FOCUS KEYBOARD for the Calculator"
+        : "no SWITCHER COMMIT after releasing Alt",
+    );
+    await sleep(500);
+    // Esc cancels: open with Alt-Tab (Calculator focused, so the
+    // Terminal is selected), Esc, then release Alt — the release
+    // must not commit after the cancel, and focus stays put.
+    const switcherCancelSince = logLines(b.logPath).length;
+    await keyDown("alt");
+    await keyTap("tab");
+    const cancelOpenLine = await waitForLog(
+      b.logPath,
+      /SWITCHER OPEN mode=windows/,
+      30000,
+      switcherCancelSince,
+    );
+    await keyTap("esc");
+    const cancelLine = await waitForLog(
+      b.logPath,
+      /SWITCHER CANCEL/,
+      30000,
+      switcherCancelSince,
+    );
+    await keyUp("alt");
+    await sleep(1500);
+    const commitAfterCancel = findLog(b.logPath, /SWITCHER COMMIT/, switcherCancelSince);
+    check(
+      "switcher: Esc cancels and releasing Alt does not commit",
+      !!cancelOpenLine && !!cancelLine && !commitAfterCancel,
+      cancelLine
+        ? commitAfterCancel
+          ? `committed after cancel: ${commitAfterCancel.slice(0, 120)}`
+          : cancelLine.slice(0, 160)
+        : "no SWITCHER CANCEL after Esc",
+    );
+    // Cleanup: close the Calculator (it holds focus after the
+    // cancel) and refocus the Terminal for §1g.
+    const switcherCalcWaited = await waitForWindowHeader(
+      b,
+      [139, 92, 246],
+      30000,
+      "genesis-shot-switcher-calc.ppm",
+    );
+    let switcherCleanupOk = false;
+    let switcherCleanupDetail = "no Calculator frame band to close";
+    if (switcherCalcWaited?.band) {
+      const pt = frameButtonPoint(switcherCalcWaited.band, "close", W);
+      const beforeClose = logLines(b.logPath).length;
+      await moveTo(pt.x, pt.y, W, H);
+      await clickConfirmed();
+      const closeLine = await waitForLog(
+        b.logPath,
+        new RegExp(`MANAGER CLOSE id=${switcherCalcSurface} ok=true`),
+        15000,
+        beforeClose,
+      );
+      switcherCleanupOk = !!closeLine;
+      switcherCleanupDetail = closeLine
+        ? closeLine.slice(0, 160)
+        : "no MANAGER CLOSE for the Calculator";
+    }
+    check(
+      "switcher: Calculator closed again (section cleanup)",
+      switcherCleanupOk,
+      switcherCleanupDetail,
+    );
+    await moveTo(termPt.x, termPt.y, W, H);
+    await sleep(300);
+    await click();
+    await sleep(500);
+  }
+
   // 1g. Resize follows (S3: all edges + all corners, not just the
   // right edge): drag each frame resize zone outward, then back.
   // The drag starts at the centre of the zone's 8px hit zone

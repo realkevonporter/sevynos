@@ -104,8 +104,11 @@ class KeyModifiers {
 // chord fires on the press only — a release never quits — and
 // extra modifiers do not block it (Alt+Shift+F4 still quits, like
 // every desktop OS). A plain F4, a plain Q, Alt+Q, Super+F4 and
-// Ctrl+F4 are NOT quit chords: Alt+Tab (window switching, a later
-// unit) must keep working, and Ctrl+Q is not a SevynOS chord.
+// Ctrl+F4 are NOT quit chords: Alt+Tab / Super+Tab are the
+// Genesis window/app switcher chords (C6, gap unit 22) — the
+// compositor claims them before any client, so the host never
+// sees them; if one ever arrived it would forward, not quit.
+// Ctrl+Q is not a SevynOS chord.
 inline constexpr uint32_t kQuitF4Key = 62;  // KEY_F4 (linux/input-event-codes.h)
 inline constexpr uint32_t kQuitQKey = 16;   // KEY_Q
 // Fullscreen exit (S1): Esc leaves fullscreen. It is a bare key, not
