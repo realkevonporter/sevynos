@@ -3660,6 +3660,7 @@ check("status push re-renders the tray", () => {
     const ops = lastPresent().ops;
     const { track, rowY } = volumeTrack(ops);
     const before = volumeSets.length;
+    const osdBefore = Sevyn._setStatusCalls.filter(([k]) => k === "volume.osd").length;
     pressAt(track, 860, rowY); // value 50
     moveTo(900, rowY); // value 76
     release(track, 900, rowY);
@@ -3681,6 +3682,13 @@ check("status push re-renders the tray", () => {
     assert.ok(
       texts.some((t) => t === "76%"),
       "panel shows 76%",
+    );
+    // Gap unit 30: a slider drag never triggers the OSD — the
+    // slider already shows the value.
+    assert.equal(
+      Sevyn._setStatusCalls.filter(([k]) => k === "volume.osd").length,
+      osdBefore,
+      "no volume.osd from a Control Center drag",
     );
   });
 
@@ -4236,6 +4244,42 @@ check("status push re-renders the tray", () => {
       );
     },
   );
+
+  // Volume/brightness OSD (gap unit 30): the volume-key handler
+  // SETs volume.osd; the overlay renders the pill from the key
+  // and hides it after ~1.5 s. Brightness rides the same pill.
+  await checkAsync("osd: volume.osd shows the pill, hides after timeout", async () => {
+    assert.ok(
+      Sevyn._setStatusCalls.some(([k, v]) => k === "volume.osd" && v.startsWith("43:")),
+      "volume key SET volume.osd, calls=" +
+        JSON.stringify(Sevyn._setStatusCalls.slice(-5)),
+    );
+    setOverlayStatus("volume.osd", "65:1");
+    await flush();
+    let texts = overlayTexts(lastOverlayPresent().ops);
+    assert.ok(
+      texts.includes("Volume") && texts.includes("65%"),
+      "volume OSD pill shows, texts=" + JSON.stringify(texts),
+    );
+    setOverlayStatus("brightness.osd", "40:1");
+    await flush();
+    texts = overlayTexts(lastOverlayPresent().ops);
+    assert.ok(
+      texts.includes("Brightness") && texts.includes("40%"),
+      "brightness OSD pill shows, texts=" + JSON.stringify(texts),
+    );
+    setOverlayStatus("volume.osd", "0:2");
+    await flush();
+    texts = overlayTexts(lastOverlayPresent().ops);
+    assert.ok(texts.includes("Muted"), "mute OSD reads Muted");
+    await new Promise((r) => setTimeout(r, 1700));
+    await flush();
+    texts = overlayTexts(lastOverlayPresent().ops);
+    assert.ok(
+      !texts.includes("Muted") && !texts.includes("Volume"),
+      "OSD hides after the timeout, texts=" + JSON.stringify(texts),
+    );
+  });
 
   // Rapid double-press (gap unit 21): two launcher-requested
   // events delivered before a re-render must toggle twice. The
