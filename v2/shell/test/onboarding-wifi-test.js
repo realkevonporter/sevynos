@@ -284,7 +284,7 @@ async function main() {
   {
     const c = makeCtx({});
     await c.goToWifi();
-    check("wifi: title, sub, real scan rows, skip pill, 9 dots", () => {
+    check("wifi: title, sub, real scan rows, skip pill, 10 dots", () => {
       assert.ok(c.texts().includes("Wi-Fi"), "wifi title");
       assert.ok(
         c
@@ -299,7 +299,7 @@ async function main() {
         assert.ok(c.texts().includes(ssid), "scan row " + ssid);
       }
       assert.ok(c.texts().includes("Continue without Wi-Fi"), "skip pill");
-      assert.equal(c.dots().length, 9, "9 dots with the wifi step");
+      assert.equal(c.dots().length, 10, "10 dots with the wifi step");
     });
     check("wifi: footer Continue does nothing until a network connects", () => {
       c.tapText("Continue");
@@ -330,6 +330,7 @@ async function main() {
       assert.ok(c.texts().includes("Create a passcode"), "passcode step");
     });
     c.tapText("Set up later");
+    c.tapText("Continue");
     check("ready: Wi-Fi row shows the connected network name", () => {
       assert.ok(c.texts().includes("You are Ready"), "ready title");
       assert.ok(c.texts().includes("CoffeeShop"), "wifi row is the SSID");
@@ -417,6 +418,7 @@ async function main() {
       assert.ok(c.texts().includes("Create a passcode"), "passcode step");
     });
     c.tapText("Set up later");
+    c.tapText("Continue");
     check("ready after skip: Wi-Fi row reads 'Offline - set up later'", () => {
       assert.ok(c.texts().includes("Offline - set up later"), "offline row");
     });
@@ -527,6 +529,7 @@ async function main() {
       assert.ok(c.texts().includes("Create a passcode"), "passcode step");
     });
     c.tapText("Set up later");
+    c.tapText("Continue");
     check("ready after skip while connected: Wi-Fi row keeps the SSID", () => {
       assert.ok(c.texts().includes("HomeWiFi"), "wifi row is the SSID");
       assert.ok(!c.texts().includes("Offline - set up later"), "not offline");

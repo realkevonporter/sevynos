@@ -348,6 +348,7 @@ function makeCtx(initial) {
     });
     c.tapText("Continue");
     c.tapText("Set up later");
+    c.tapText("Continue");
     await checkAsync(
       "done Continue writes passcode; skip confirms handle on Ready",
       async () => {
@@ -412,6 +413,7 @@ function makeCtx(initial) {
       assert.ok(c.texts().includes("Sevyn ID"), "ID screen");
       c.tapText("Set up later");
       c.tapText("Set up later");
+      c.tapText("Continue");
       assert.equal(c.beginCalls.length, 0, "no begin call on skip");
       assert.equal(c.exchangeCalls.length, 0, "no exchange call on skip");
       assert.ok(
@@ -486,6 +488,7 @@ function makeCtx(initial) {
     check("skip from the embed failure reaches Ready with no exchange", () => {
       c.tapText("Set up later");
       c.tapText("Set up later");
+      c.tapText("Continue");
       assert.equal(c.exchangeCalls.length, 0, "no exchange on skip");
       assert.ok(
         c.settingsWrites.includes("sevyn settings set onboardingStep passcode"),
@@ -514,6 +517,7 @@ function makeCtx(initial) {
       async () => {
         c.tapText("Continue");
         c.tapText("Set up later");
+        c.tapText("Continue");
         assert.ok(
           c.settingsWrites.includes("sevyn settings set onboardingStep passcode"),
           "step passcode written",

@@ -67,6 +67,7 @@ import {
 import { WifiStep } from "./OnboardingWifiStep";
 import { TermsStep } from "./TermsStep";
 import { SevynIdStep } from "./SevynIdStep";
+import { AppearanceStep } from "./AppearanceStep";
 
 // The LOCKED 11-step order (SPEC.md). STEPS below is the
 // implemented prefix at this head; each step PR appends its entry
@@ -98,6 +99,7 @@ export type StepId =
   | "terms"
   | "sevynid"
   | "passcode"
+  | "appearance"
   | "ready";
 
 export const STEP_IDS: readonly StepId[] = [
@@ -109,6 +111,7 @@ export const STEP_IDS: readonly StepId[] = [
   "terms",
   "sevynid",
   "passcode",
+  "appearance",
   "ready",
 ];
 
@@ -150,7 +153,7 @@ export interface OnboardingState {
   accessibility: AccessibilityState;
 }
 
-const STRINGS = {
+export const STRINGS = {
   helloWordmark: "SevynOS",
   helloTitle: "Hello",
   helloBody: "Welcome to SevynOS. Let's get you set up.",
@@ -168,6 +171,11 @@ const STRINGS = {
     "A passcode is already set on this device. You can change it later in Settings.",
   passcodeSkip: "Set up later",
   passcodeContinue: "Continue",
+  appearanceTitle: "Appearance",
+  appearanceBody: "Choose how SevynOS looks. Try it — this screen changes with you.",
+  appearanceLight: "Light",
+  appearanceDark: "Dark",
+  appearanceAccent: "Accent",
   readyTitle: "You are Ready",
   readyBody:
     "Here is how your SevynOS is set up. Everything can be changed later in Settings.",
@@ -190,8 +198,8 @@ const PANEL_WIDTH = 660;
 const PANEL_RADIUS = 26;
 const PANEL_EDGE = "#ffffff29";
 const PANEL_PADDING = 32;
-const TITLE_SIZE = 32;
-const SUB_SIZE = 15.5;
+export const TITLE_SIZE = 32;
+export const SUB_SIZE = 15.5;
 const BUTTON_HEIGHT = 44;
 const HELLO_BUTTON_HEIGHT = 52;
 const SKIP_BUTTON_BG = "#374151";
@@ -203,11 +211,11 @@ const PANEL_BG: Record<ThemeMode, string> = {
   dark: "rgba(15,20,34,0.68)",
   light: "rgba(246,248,253,0.9)",
 };
-const TITLE_COLOR: Record<ThemeMode, string> = {
+export const TITLE_COLOR: Record<ThemeMode, string> = {
   dark: "#ffffff",
   light: "#111827",
 };
-const SUB_COLOR: Record<ThemeMode, string> = {
+export const SUB_COLOR: Record<ThemeMode, string> = {
   dark: "#9ca3af",
   light: "#4b5563",
 };
@@ -879,6 +887,12 @@ const STEPS: readonly StepDef[] = [
     continueLabel: STRINGS.continue,
   },
   {
+    id: "appearance",
+    component: AppearanceStep,
+    hasContinue: true,
+    continueLabel: STRINGS.continue,
+  },
+  {
     id: "ready",
     component: ReadyStep,
     hasContinue: true,
@@ -903,8 +917,8 @@ function stepIndexFor(stored: string | null): number {
 }
 
 export function Onboarding(props: OnboardingProps): React.ReactElement {
-  const mode: ThemeMode = normalizeThemeMode(props.mode ?? null);
-  const accent = props.accent ?? "violet";
+  const initialMode: ThemeMode = normalizeThemeMode(props.mode ?? null);
+  const initialAccent = props.accent ?? "violet";
   // Furthest step, from the store: the step ID string
   // ("hello" / "passcode" / "ready"), or a legacy digit mapped
   // above. A mid-flow power-off re-opens the step the user was on.
@@ -928,8 +942,8 @@ export function Onboarding(props: OnboardingProps): React.ReactElement {
       sevynId: "",
       passcode: "",
       termsAccepted: readSetting("termsAccepted") === "1",
-      appearance: mode,
-      accent,
+      appearance: initialMode,
+      accent: initialAccent,
       accessibility: {
         screenReader: readA11y("screenReader"),
         magnifier: readA11y("magnifier"),
@@ -940,6 +954,8 @@ export function Onboarding(props: OnboardingProps): React.ReactElement {
       },
     };
   });
+  const mode: ThemeMode = normalizeThemeMode(state.appearance);
+  const accent = state.accent;
   const patchState = (patch: Partial<OnboardingState>): void => {
     setState((prev) => ({ ...prev, ...patch }));
   };
