@@ -450,6 +450,60 @@ def main():
     rc, out = run_loader(env, "install", str(b19))
     check("install works once marker is gone", rc == 0, out)
 
+    # 27. build counter + refresh-pristine (Store bootstrap trap):
+    # installed store 1.0.0/0, pristine now carries 1.0.2/2 (OS
+    # update) -> refresh installs it; a second refresh is a no-op;
+    # pristine older than installed never downgrades; a deleted
+    # stock app is not resurrected.
+    b20 = tmp / "store-old.sevyn"
+    make_bundle(b20, app_id="store", name="Store", version="1.0.0")
+    rc, out = run_loader(env, "install", str(b20))
+    check("old store installs", rc == 0, out)
+    make_bundle(pristine / "store.sevyn", app_id="store", name="Store",
+                version="1.0.2", extra_manifest={"build": 2})
+    rc, out = run_loader(env, "refresh-pristine")
+    check("refresh-pristine upgrades installed store",
+          rc == 0 and "LOADER refreshed store 1.0.0/0 -> 1.0.2/2" in out, out)
+    reg = json.loads((apps / "registry.json").read_text())
+    st = [a for a in reg["apps"] if a["id"] == "store"][0]
+    check("registry records build", st["version"] == "1.0.2" and st["build"] == 2)
+    rc, out = run_loader(env, "list")
+    check("list carries build=2", "|build=2|" in out, out)
+    rc, out = run_loader(env, "verify", str(pristine / "store.sevyn"))
+    check("verify prints build", rc == 0 and "build=2" in out, out)
+    rc, out = run_loader(env, "refresh-pristine")
+    check("refresh again is a no-op",
+          rc == 0 and "0 refreshed" in out, out)
+    # Build-only newer pristine also refreshes.
+    make_bundle(pristine / "store.sevyn", app_id="store", name="Store",
+                version="1.0.2", extra_manifest={"build": 3})
+    rc, out = run_loader(env, "refresh-pristine")
+    check("build-only pristine refresh",
+          rc == 0 and "refreshed store 1.0.2/2 -> 1.0.2/3" in out, out)
+    # Older pristine never downgrades a Store-updated app.
+    make_bundle(pristine / "store.sevyn", app_id="store", name="Store",
+                version="1.0.0")
+    rc, out = run_loader(env, "refresh-pristine")
+    check("older pristine does not downgrade",
+          rc == 0 and "0 refreshed" in out, out)
+    reg = json.loads((apps / "registry.json").read_text())
+    st = [a for a in reg["apps"] if a["id"] == "store"][0]
+    check("still 1.0.2/3 after older pristine",
+          st["version"] == "1.0.2" and st["build"] == 3)
+    # Deleted stock app stays deleted.
+    rc, out = run_loader(env, "uninstall", "store")
+    check("store uninstalls", rc == 0, out)
+    make_bundle(pristine / "store.sevyn", app_id="store", name="Store",
+                version="9.9.9", extra_manifest={"build": 9})
+    rc, out = run_loader(env, "refresh-pristine")
+    check("deleted app not resurrected",
+          rc == 0 and not (apps / "store").exists(), out)
+    # Invalid build refused.
+    b21 = tmp / "badbuild.sevyn"
+    make_bundle(b21, app_id="badbuild", extra_manifest={"build": -1})
+    rc, out = run_loader(env, "install", str(b21))
+    check("negative build refused", rc == 2 and "build must be" in out, out)
+
     print()
     if FAILURES:
         print(f"{len(FAILURES)} FAILURES: {FAILURES}")

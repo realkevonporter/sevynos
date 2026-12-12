@@ -28,6 +28,7 @@ declare global {
     id: string;
     name: string;
     version: string;
+    build?: number;
     color: string;
     glyph: string;
     system: boolean;

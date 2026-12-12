@@ -8,6 +8,11 @@
  *   sevyn-loader install <bundle.sevyn>   install (or replace) an app
  *   sevyn-loader uninstall <id>          remove an installed app
  *   sevyn-loader reinstall <id>          reinstall from pristine
+ *   sevyn-loader refresh-pristine        install pristine bundles that
+ *                                        are newer (version,build) than
+ *                                        the installed app (OS-update
+ *                                        stock refresh; never downgrades,
+ *                                        never resurrects a deleted app)
  *   sevyn-loader list                    print installed apps
  *   sevyn-loader verify <bundle.sevyn>   verify only, do not install
  *                 On success prints a machine-readable summary to
@@ -26,6 +31,9 @@
  *   id            "files" — ^[a-z][a-z0-9_-]{0,63}$; "shell" is reserved
  *   name          display name, 1-64 chars, no control chars
  *   version       "1.2.3"
+ *   build         optional non-negative int, default 0 — monotonic
+ *                 republish counter within a version; update checks
+ *                 compare (version, build) lexicographically
  *   entry         must be "app.hbc" — or "native" for a native app
  *                 (see below)
  *   native        bool, default false — a native app is launched by
@@ -350,6 +358,7 @@ struct manifest {
     char *id;
     char *name;
     char *version;
+    long build; /* optional, default 0 */
     char *entry;
     /* Native app (PR 2): entry is "native" and `binary` names the
      * stock system binary appd execs. NULL when not native. */
@@ -527,6 +536,15 @@ static int parse_manifest(const jval_t *obj, struct manifest *m, char *err,
         goto fail;
     }
     m->version = strdup(s);
+    v = json_obj_get(obj, "build");
+    if (v) {
+        if (v->type != J_NUM || v->number < 0 || v->number > 1000000000 ||
+            v->number != (double)(long)v->number) {
+            snprintf(err, errcap, "manifest: build must be a non-negative integer");
+            goto fail;
+        }
+        m->build = (long)v->number;
+    }
     /* Native app (PR 2): read first, the entry rule depends on it. */
     v = json_obj_get(obj, "native");
     m->native_ = v ? json_bool(v, 0) : 0;
@@ -733,6 +751,7 @@ struct reg_entry {
     char *id;
     char *name;
     char *version;
+    long build; /* 0 when absent (old registry) */
     char *path;
     char *color; /* "#rrggbb" tile colour (default #6b7280) */
     char *glyph; /* 1-4 byte tile letter (default "?") */
@@ -863,6 +882,11 @@ static int registry_load(struct registry *r, char *err, size_t errcap)
         e->id = strdup(id);
         e->name = strdup(name);
         e->version = strdup(version);
+        {
+            const jval_t *bv = json_obj_get(o, "build");
+            e->build = (bv && bv->type == J_NUM && bv->number >= 0)
+                           ? (long)bv->number : 0;
+        }
         e->path = strdup(appath);
         const char *color = json_str(json_obj_get(o, "color"));
         e->color = strdup(color ? color : "#6b7280");
@@ -946,10 +970,11 @@ static int registry_save(struct registry *r, char *err, size_t errcap)
             return -1;
         }
         REG_APPEND("%s{\"id\":\"%s\",\"name\":\"%s\",\"version\":\"%s\","
+                   "\"build\":%ld,"
                    "\"path\":\"%s\",\"color\":\"%s\",\"glyph\":\"%s\","
                    "\"native\":%s,",
-                   i ? "," : "", eid, ename, ever, epath, ecolor, eglyph,
-                   e->native_ ? "true" : "false");
+                   i ? "," : "", eid, ename, ever, e->build, epath, ecolor,
+                   eglyph, e->native_ ? "true" : "false");
         if (ebin)
             REG_APPEND("\"binary\":\"%s\",", ebin);
         else
@@ -1314,6 +1339,7 @@ static int cmd_install(const char *bundle_path)
         e->id = strdup(m.id);
         e->name = strdup(m.name);
         e->version = strdup(m.version);
+        e->build = m.build;
         e->path = strdup(dest);
         e->color = strdup(m.color);
         e->glyph = strdup(m.glyph);
@@ -1436,6 +1462,142 @@ static int cmd_reinstall(const char *id)
     return rc;
 }
 
+
+/* (version, build) compare: >0 when a is newer. Versions are
+ * validated X.Y.Z on both sides (manifest + registry written by us). */
+static int cmp_version_build(const char *av, long ab, const char *bv, long bb)
+{
+    for (int i = 0; i < 3; i++) {
+        long x = strtol(av, (char **)&av, 10);
+        long y = strtol(bv, (char **)&bv, 10);
+        if (*av == '.') av++;
+        if (*bv == '.') bv++;
+        if (x != y) return x > y ? 1 : -1;
+    }
+    if (ab != bb) return ab > bb ? 1 : -1;
+    return 0;
+}
+
+/* Peek a bundle's manifest (id/version/build) without installing.
+ * Returns 0 on success; caller frees *id_out. */
+static int peek_bundle(const char *bundle, char **id_out, char *ver,
+                       size_t vercap, long *build_out)
+{
+    char tmpl[PATH_MAX];
+    if (snprintf(tmpl, sizeof(tmpl), "/tmp/.sevyn-peek-XXXXXX") >=
+        (int)sizeof(tmpl))
+        return -1;
+    char *tmp = mkdtemp(tmpl);
+    if (!tmp || unzip_bundle(bundle, tmp) != 0) {
+        if (tmp) rm_rf(tmp);
+        return -1;
+    }
+    char *mp = path_join(tmp, "manifest.json");
+    size_t len = 0;
+    char *data = mp ? read_file(mp, &len) : NULL;
+    free(mp);
+    rm_rf(tmp);
+    if (!data)
+        return -1;
+    char jerr[128];
+    jval_t *root = json_parse(data, jerr, sizeof(jerr));
+    free(data);
+    if (!root)
+        return -1;
+    char err[256];
+    struct manifest m;
+    int sig_ok = 0;
+    int rc = parse_manifest(root, &m, err, sizeof(err), &sig_ok);
+    json_free(root);
+    if (rc != 0)
+        return -1;
+    *id_out = strdup(m.id);
+    snprintf(ver, vercap, "%s", m.version);
+    *build_out = m.build;
+    manifest_free(&m);
+    return *id_out ? 0 : -1;
+}
+
+static int cmp_names(const void *a, const void *b)
+{
+    return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+/* OS-update stock refresh: for every pristine bundle whose app is
+ * INSTALLED and whose (version, build) is strictly newer than the
+ * installed entry, install it through the normal verified path.
+ * Never downgrades (a Store-updated app newer than the image stays),
+ * never resurrects a deleted stock app (not installed = skipped),
+ * and touches only the app bundle dir — user data lives under /data
+ * and is preserved. This breaks the Store bootstrap trap: an OS
+ * update carrying a newer pristine Store refreshes the installed
+ * Store even though the old Store could not update itself. */
+static int cmd_refresh_pristine(void)
+{
+    DIR *d = opendir(g_pristine_dir);
+    if (!d) {
+        log_line("LOADER refresh-pristine: no pristine dir %s",
+                 g_pristine_dir);
+        return 0;
+    }
+    char *names[256];
+    size_t n = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL && n < 256) {
+        size_t l = strlen(de->d_name);
+        if (l > 6 && strcmp(de->d_name + l - 6, ".sevyn") == 0)
+            names[n++] = strdup(de->d_name);
+    }
+    closedir(d);
+    qsort(names, n, sizeof(char *), cmp_names);
+    int refreshed = 0, failures = 0;
+    for (size_t i = 0; i < n; i++) {
+        char *bundle = path_join(g_pristine_dir, names[i]);
+        char *id = NULL, ver[32];
+        long build = 0;
+        if (!bundle ||
+            peek_bundle(bundle, &id, ver, sizeof(ver), &build) != 0) {
+            log_line("LOADER refresh-pristine: cannot read %s", names[i]);
+            failures++;
+            free(bundle);
+            free(names[i]);
+            continue;
+        }
+        char err[256];
+        struct registry reg;
+        if (registry_load(&reg, err, sizeof(err)) != 0) {
+            log_line("LOADER refresh-pristine: %s", err);
+            free(id); free(bundle); free(names[i]);
+            registry_free(&reg);
+            failures++;
+            continue;
+        }
+        struct reg_entry *e = registry_find(&reg, id);
+        int newer = e && cmp_version_build(ver, build, e->version,
+                                           e->build) > 0;
+        char oldver[32];
+        long oldbuild = e ? e->build : 0;
+        snprintf(oldver, sizeof(oldver), "%s", e ? e->version : "-");
+        registry_free(&reg);
+        if (newer) {
+            if (cmd_install(bundle) == 0) {
+                log_line("LOADER refreshed %s %s/%ld -> %s/%ld from "
+                         "pristine", id, oldver, oldbuild, ver, build);
+                refreshed++;
+            } else {
+                log_line("LOADER refresh-pristine failed %s", id);
+                failures++;
+            }
+        }
+        free(id);
+        free(bundle);
+        free(names[i]);
+    }
+    log_line("LOADER refresh-pristine complete (%d refreshed, %d "
+             "failures)", refreshed, failures);
+    return failures ? 2 : 0;
+}
+
 static int cmd_list(void)
 {
     char err[512];
@@ -1451,7 +1613,8 @@ static int cmd_list(void)
                e->protected_, e->single_instance);
         for (size_t j = 0; j < e->npermissions; j++)
             printf("%s%s", j ? "," : "", e->permissions[j]);
-        printf("|key=%s", e->sig_key_id ? e->sig_key_id : "-");
+        printf("|build=%ld|key=%s", e->build,
+               e->sig_key_id ? e->sig_key_id : "-");
         if (e->native_)
             printf("|native=%s", e->binary);
         printf("\n");
@@ -1615,6 +1778,7 @@ static int verify_bundle(const char *bundle_path, const char *tmp_dir)
     printf("id=%s\n", m.id);
     printf("name=%s\n", m.name);
     printf("version=%s\n", m.version);
+    printf("build=%ld\n", m.build);
     printf("system=%d\n", m.system);
     printf("signature=%s\n", sig);
     printf("native=%d\n", m.native_);
@@ -1679,7 +1843,7 @@ int main(int argc, char **argv)
     if (argc < 2) {
         fprintf(stderr,
                 "usage: sevyn-loader <install|uninstall|reinstall|list|"
-                "verify> [arg]\n");
+                "verify|refresh-pristine> [arg]\n");
         return 1;
     }
     const char *cmd = argv[1];
@@ -1703,6 +1867,13 @@ int main(int argc, char **argv)
             return 1;
         }
         return cmd_reinstall(argv[2]);
+    }
+    if (strcmp(cmd, "refresh-pristine") == 0) {
+        if (argc != 2) {
+            fprintf(stderr, "usage: sevyn-loader refresh-pristine\n");
+            return 1;
+        }
+        return cmd_refresh_pristine();
     }
     if (strcmp(cmd, "list") == 0) {
         if (argc != 2) {
