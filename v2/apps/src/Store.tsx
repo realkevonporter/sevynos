@@ -24,20 +24,21 @@
 // "couldn't reach the store" state below — never a faked catalog,
 // never silently stale data.
 //
-// v1 scope: the catalog lists the stock apps only (Kevon,
-// 2026-12-06), and every stock app ships in pristine
-// (/usr/share/sevyn/pristine/<id>.sevyn). Install therefore
-// installs from the pristine bundle when one is on the device.
-// A catalog app with no bundle on the device is downloaded
-// instead: the bundle path resolves against the catalog origin
+// Bundle source (installSource in store-download.ts): whenever
+// the catalog entry carries a bundle, Update and Get download it
+// — the catalog is the newest published build. The pristine
+// bundle (/usr/share/sevyn/pristine/<id>.sevyn) is only the
+// fallback for a catalog entry with no bundle to fetch.
+// Preferring pristine (the old rule) reinstalled the image-age
+// build forever, so stock apps never took a Store update. A
+// download resolves the bundle path against the catalog origin
 // and `sevyn net download` streams it to /data/store-downloads,
 // then the same verify -> install flow runs on the downloaded
 // file (store-download.ts). Catalog icons for non-stock apps
 // download the same way into /data/store-icons and paint from
 // the cached file; a failed icon keeps the monogram fallback.
-// Update is the same verify -> install flow, from pristine when
-// the bundle is there, from a fresh download when it is not
-// (the loader's install replaces an installed app).
+// Update is the same verify -> install flow (the loader's
+// install replaces an installed app).
 
 import * as React from "react";
 import { View, Text, Image, Pressable, ScrollView, TextInput } from "./host";
@@ -53,6 +54,7 @@ import {
 import {
   downloadAndVerify,
   downloadCommand,
+  installSource,
   readCachedIconIds,
   resolveCatalogUrl,
   iconCachePath,
@@ -64,8 +66,8 @@ import {
 // (plain http 301s to https).
 export const CATALOG_URL = "https://store.sevynOS.org/catalog.json";
 
-// The stock bundles staged in the image (make-bundles.py). A
-// catalog app installs from its pristine bundle in v1.
+// The stock bundles staged in the image (make-bundles.py). Only
+// the empty-catalog-bundle fallback installs from pristine.
 export const PRISTINE_DIR = "/usr/share/sevyn/pristine";
 
 export type CatalogSignature = "trusted" | "self-signed" | "none";
@@ -367,11 +369,13 @@ export function Store(): React.ReactElement {
     return found !== undefined && compareVersions(app.version, found.version) > 0;
   }
 
-  // Install (the Files flow, unchanged): verify the pristine bundle
-  // first — a failed verify says so and offers nothing; a verified
-  // bundle opens the confirm dialog, and Install runs only from
-  // there. Only called when the pristine bundle is on the device
-  // (see actionFor); the guard stays as a safety net.
+  // Install from pristine (the Files flow, unchanged) — only the
+  // fallback for a catalog entry with no bundle to download (see
+  // installSource): verify the pristine bundle first — a failed
+  // verify says so and offers nothing; a verified bundle opens
+  // the confirm dialog, and Install runs only from there. Only
+  // called when the pristine bundle is on the device (see
+  // actionFor); the guard stays as a safety net.
   function startInstall(app: CatalogApp): void {
     setError(null);
     if (!pristine.has(app.id)) {
@@ -390,7 +394,7 @@ export function Store(): React.ReactElement {
     setInstallDialog({ path, info: result });
   }
 
-  // Download (the non-pristine path): resolve the catalog bundle
+  // Download (the catalog-bundle path): resolve the catalog bundle
   // against the catalog origin, stream it to /data/store-downloads,
   // verify it with `sevyn app verify`, and open the same install
   // dialog the pristine flow uses — the signature and permissions
@@ -629,23 +633,16 @@ export function Store(): React.ReactElement {
 
   function actionFor(app: CatalogApp): React.ReactElement {
     const found = installedFor(app);
-    if (found !== undefined) {
-      if (updateAvailable(app)) {
-        // Update: from pristine when the bundle is on the device,
-        // from a fresh download when it is not.
-        return primaryButton("Update", () => {
-          if (pristine.has(app.id)) startInstall(app);
-          else void startDownload(app);
-        });
-      }
+    // A non-empty catalog bundle always downloads (the catalog is
+    // the newest build); pristine is only the empty-bundle
+    // fallback — see installSource.
+    const source = installSource(app, pristine.has(app.id));
+    if (found !== undefined && !updateAvailable(app)) {
       return secondaryButton("Open", () => openApp(app));
     }
-    if (pristine.has(app.id)) {
-      return primaryButton("Get", () => startInstall(app));
-    }
-    if (app.bundle === "") {
-      // A catalog entry with no bundle to fetch is genuinely
-      // unavailable — no Download button that cannot work.
+    if (source === "unavailable") {
+      // No catalog bundle to fetch and no pristine bundle on the
+      // device: genuinely unavailable — no button that cannot work.
       return (
         <Text style={{ ...typeStyle("body"), color: colors.textSecondary }}>
           Not available yet
@@ -659,7 +656,11 @@ export function Store(): React.ReactElement {
         </Text>
       );
     }
-    return primaryButton("Download", () => void startDownload(app));
+    const start = (): void => {
+      if (source === "download") void startDownload(app);
+      else startInstall(app);
+    };
+    return primaryButton(found !== undefined ? "Update" : "Get", start);
   }
 
   function primaryButton(label: string, onPress: () => void): React.ReactElement {

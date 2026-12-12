@@ -124,6 +124,29 @@ check("parseDownloadReceipt parses the verb receipt", () => {
   assert.equal(dl.parseDownloadReceipt("ok bytes=12 sha256=zzz path=/x.sevyn").ok, false);
 });
 
+check(
+  "installSource: catalog bundle downloads, pristine is empty-bundle fallback",
+  () => {
+    // The update bug: Music installed at the image-age 1.0.0, the
+    // catalog carrying 2.1.1 with a bundle, and a pristine
+    // music.sevyn on the device. Update/Get must download the
+    // catalog bundle — preferring pristine reinstalled 1.0.0 forever.
+    const musicCatalog = {
+      id: "music",
+      version: "2.1.1",
+      bundle: "/bundles/music.sevyn",
+    };
+    assert.equal(dl.installSource(musicCatalog, true), "download");
+    assert.equal(dl.installSource(musicCatalog, false), "download");
+    // Same for a stock app with no pristine copy and for Calls.
+    assert.equal(dl.installSource({ bundle: "/bundles/calls.sevyn" }, true), "download");
+    // Pristine only when the catalog entry has no bundle to fetch.
+    assert.equal(dl.installSource({ bundle: "" }, true), "pristine");
+    // Neither source: genuinely unavailable.
+    assert.equal(dl.installSource({ bundle: "" }, false), "unavailable");
+  },
+);
+
 check("readCachedIconIds parses the files list", () => {
   const exec = () => ({
     code: 0,
@@ -290,6 +313,44 @@ function fakeExecs(opts = {}) {
     assert.equal(empty.ok, false);
     assert.deepEqual(calls, []);
   });
+
+  await check(
+    "update: installed Music 1.0.0 downloads catalog 2.1.1, not pristine",
+    async () => {
+      // Installed 1.0.0 (image-age) + catalog 2.1.1 + pristine on
+      // device: the source decision is download, and the flow
+      // fetches and verifies the catalog bundle at 2.1.1 — the
+      // pristine path is never touched.
+      const app = { id: "music", name: "Music", bundle: "/bundles/music.sevyn" };
+      assert.equal(dl.installSource(app, true), "download");
+      const calls = [];
+      const execAsync = async (cmdline) => {
+        calls.push(cmdline);
+        return {
+          code: 0,
+          out:
+            "ok bytes=546082 sha256=" + SHA + " path=/data/store-downloads/music.sevyn\n",
+        };
+      };
+      const execSync = (cmdline) => {
+        calls.push(cmdline);
+        return {
+          code: 0,
+          out:
+            "id=music\nname=Music\nversion=2.1.1\nsystem=0\n" +
+            "signature=none\npermissions=cli.exec,status.read\n",
+        };
+      };
+      const result = await dl.downloadAndVerify(execAsync, execSync, CATALOG_URL, app);
+      assert.equal(result.ok, true);
+      assert.equal(result.info.version, "2.1.1");
+      assert.deepEqual(calls, [
+        'sevyn net download --method GET "https://store.sevynOS.org/bundles/music.sevyn" --out "/data/store-downloads/music.sevyn"',
+        'sevyn app verify "/data/store-downloads/music.sevyn"',
+      ]);
+      assert.ok(!calls.some((c) => c.includes("pristine")), calls.join("\n"));
+    },
+  );
 
   console.log(`\n${passed} store-download checks passed`);
 })();
