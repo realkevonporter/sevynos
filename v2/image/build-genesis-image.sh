@@ -1001,6 +1001,10 @@ find "$CHROMIUM_DIR/locales" -type f ! -name 'en-US.pak' ! -name 'en-US.pak.info
 # too (53 KB; --no-sandbox means it is unused, but removing it
 # risks the same class of surprise).
 rm -rf "$CHROMIUM_DIR/MEIPreload"
+# SwiftShader (software Vulkan, 5 MB raw / ~2 MB gz): real GPUs use
+# Mesa/ANGLE GL; Chromium is the legacy engine post-WPE-flip and
+# the initramfs is over the ESP budget with WPE staged.
+rm -f "$CHROMIUM_DIR/libvk_swiftshader.so" "$CHROMIUM_DIR/vk_swiftshader_icd.json"
 echo "Chromium $CHROMIUM_VERSION staged ($(du -sh "$CHROMIUM_DIR" | cut -f1))"
 
 # --- Tailscale (AI relay 1a) ----------------------------------------------
@@ -1209,18 +1213,21 @@ python3 "$ROOT/image/copy-closure.py" \
 # debug sections from the statically linked Hermes/Fabric libs —
 # making the initramfs 620 MiB; the updater's ESP peak check then
 # refused every apply on the 1152 MiB ESP, silently). Staged copies
-# only; --strip-debug keeps the symbol table for crash traces.
+# only. --strip-all (not just debug): WPE staging pushed initramfs
+# 7.5 MB over the 560 MiB ESP budget (nightly 48999265040);
+# measured gz savings: code-server node 4.08 MB, rn-host 1.28 MB,
+# compositor 0.60 MB. Symbol tables are the cost.
 # Measured on the 5e875cf nightly: rn-host 408,413,024 B raw /
 # 142,360,119 B gz -> 29,855,048 B raw / 11,313,776 B gz.
 for _bin in sevyn-rn-host sevyn-compositor sevyn-relay sevyn-browser \
     sevyn-statusd sevyn-status-client sevyn-loader sevyn-appd \
     sevyn-mountd sevyn-aid sevyn-updated sevyn sevyn-camd \
     sevyn-audiod sevyn-videod; do
-  strip --strip-debug "$STAGE/usr/local/bin/$_bin" 2>/dev/null || true
+  strip --strip-all "$STAGE/usr/local/bin/$_bin" 2>/dev/null || true
 done
-strip --strip-debug "$STAGE/usr/share/sevyn/code-server/lib/node" 2>/dev/null || true
+strip --strip-all "$STAGE/usr/share/sevyn/code-server/lib/node" 2>/dev/null || true
 for _bin in muse-ai openai-ai gemini-ai; do
-  strip --strip-debug "$STAGE/usr/share/sevyn/ai/backends/$_bin" 2>/dev/null || true
+  strip --strip-all "$STAGE/usr/share/sevyn/ai/backends/$_bin" 2>/dev/null || true
 done
 echo "staged binaries stripped (sevyn-rn-host now $(stat -c %s "$STAGE/usr/local/bin/sevyn-rn-host") bytes)"
 if [ "$SEVYN_STAGE_WPE" = "1" ]; then
@@ -1246,7 +1253,7 @@ if [ "$SEVYN_STAGE_WPE" = "1" ]; then
     [ -f "$_src" ] || { echo "error: missing GStreamer plugin $_src" >&2; exit 1; }
     cp "$_src" "$STAGE/usr/lib/x86_64-linux-gnu/gstreamer-1.0/"
   done
-  strip --strip-debug "$STAGE/usr/local/bin/sevyn-webd" "$STAGE/usr/local/bin/sevyn-web" 2>/dev/null || true
+  strip --strip-all "$STAGE/usr/local/bin/sevyn-webd" "$STAGE/usr/local/bin/sevyn-web" 2>/dev/null || true
   # Closure proof: every DT_NEEDED of libWPEWebKit must exist in the
   # stage, or sevyn-webd dies at startup on device (copy-closure
   # silently skips "not found" libs).
@@ -1597,7 +1604,8 @@ cp -a "$CODE_SERVER_DIR/." "$STAGE/usr/share/sevyn/code-server/"
 # MiB with Genesis and the raw image hit 2,190,475,264 bytes.
 MAP_COUNT=$(find "$STAGE/usr/share/sevyn/code-server" -name '*.map' -type f | wc -l)
 find "$STAGE/usr/share/sevyn/code-server" -name '*.map' -type f -delete
-echo "code-server: dropped $MAP_COUNT *.map files (devtools-only)"
+find "$STAGE/usr/share/sevyn/code-server" -name '*.md' -type f -delete
+echo "code-server: dropped $MAP_COUNT *.map files (devtools-only) + *.md"
 cat >"$STAGE/root/.local/share/code-server/User/settings.json" <<'EOF'
 {
   "terminal.integrated.defaultProfile.linux": "sevyn",
