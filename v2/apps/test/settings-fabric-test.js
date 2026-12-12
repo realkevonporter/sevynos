@@ -1,0 +1,126 @@
+// SevynOS v2 — Settings Fabric app contract test (S1).
+//
+// Pins the parts of the Settings RN rebuild that must not drift:
+// the manifest (fabric renderer, cli.exec + status.read,
+// singleInstance), the 16-pane nav in its 5 groups, the
+// `settings.section` deep-link key, the AppRegistry identity, and
+// the secret-field coverage — every API-key/password field goes
+// through SecretField (eye toggle, masked by default) and no raw
+// secureTextEntry input survives in Settings.tsx. The CLI verbs
+// are pinned against the reconciler app: every `sevyn ...`
+// command string in the Fabric port must exist in the legacy
+// Settings.tsx (parity — no invented or renamed verbs).
+const fs = require("node:fs");
+const path = require("node:path");
+
+const src = path.resolve(__dirname, "..", "src");
+const dir = path.join(src, "settings");
+
+function read(p) {
+  return fs.readFileSync(p, "utf8");
+}
+function assert(cond, what) {
+  if (!cond) throw new Error("settings fabric: " + what);
+}
+
+const manifest = JSON.parse(read(path.join(dir, "manifest.json")));
+assert(manifest.id === "settings", "manifest id is settings");
+assert(manifest.renderer === "fabric", "manifest renderer is fabric");
+assert(manifest.singleInstance === true, "manifest singleInstance");
+assert(
+  JSON.stringify(manifest.permissions) === JSON.stringify(["cli.exec", "status.read"]),
+  "manifest permissions are cli.exec + status.read",
+);
+
+const index = read(path.join(dir, "index.tsx"));
+assert(
+  index.includes('AppRegistry.registerComponent("settings"'),
+  'index registers "settings"',
+);
+
+const settings = read(path.join(dir, "Settings.tsx"));
+const secret = read(path.join(dir, "SecretField.tsx"));
+
+// 16 panes, 5 groups, in the reconciler order.
+const paneIds = [
+  "about",
+  "datetime",
+  "channel",
+  "code",
+  "wifi",
+  "relay",
+  "ai",
+  "agent",
+  "activity",
+  "appearance",
+  "displays",
+  "power",
+  "sound",
+  "notifications",
+  "privacy",
+  "accessibility",
+];
+for (const id of paneIds) {
+  assert(settings.includes('id: "' + id + '"'), "nav carries pane " + id);
+  assert(settings.includes('case "' + id + '":'), "renderPane handles " + id);
+}
+for (const group of [
+  "General",
+  "Network & Internet",
+  "AI & Automations",
+  "Appearance & Display",
+  "System & Hardware",
+]) {
+  assert(settings.includes('title: "' + group + '"'), "nav group " + group);
+}
+
+// Deep-link contract: read the key, validate, clear it.
+assert(settings.includes('"settings.section"'), "deep-link key read");
+assert(
+  settings.includes('Sevyn.setStatus("settings.section", "")'),
+  "deep-link key cleared after select",
+);
+
+// Secret fields: SecretField is the only secureTextEntry, masked
+// by default with a per-field eye; every secret site uses it.
+assert(secret.includes("secureTextEntry={!shown}"), "SecretField masks unless shown");
+assert(
+  secret.includes("React.useState<boolean>(false)"),
+  "SecretField shown state defaults to masked",
+);
+assert(
+  !settings.includes("secureTextEntry={true}"),
+  "no raw secureTextEntry input in Settings.tsx",
+);
+for (const label of [
+  'label="Wi-Fi password"',
+  'label="Relay auth key"',
+  'label="Current passcode"',
+  'label="New passcode"',
+  'label="Confirm passcode"',
+]) {
+  assert(settings.includes(label), "secret field " + label);
+}
+assert(
+  settings.includes('label={PROVIDER_KEY_INFO[id].label + " API key"}'),
+  "provider API key secret fields (Muse/ChatGPT/Gemini)",
+);
+const secretUses = settings.split("<SecretField").length - 1;
+assert(secretUses === 6, "six SecretField sites, got " + secretUses);
+
+// CLI parity: every sevyn command literal in the port exists in
+// the reconciler Settings.tsx.
+const legacy = read(path.join(src, "Settings.tsx"));
+function sevynCommands(text) {
+  const out = new Set();
+  for (const m of text.matchAll(/"(sevyn [a-z][^"]*)"/g)) {
+    // The verb path: drop trailing interpolated fragments.
+    out.add(m[1].replace(/\s+$/, ""));
+  }
+  return out;
+}
+for (const cmd of sevynCommands(settings)) {
+  assert(legacy.includes('"' + cmd), "CLI verb at parity: " + cmd);
+}
+
+console.log("settings fabric: manifest, nav, deep-link, secrets, CLI parity ok");

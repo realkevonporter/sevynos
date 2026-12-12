@@ -187,6 +187,9 @@ static struct value values[] = {
     { "shell.focusedApp", "" },
     { "store.downloadComplete", "" },
     { "calls.activeCall", "" },
+    { "settings.section", "" },
+    { "settings.changed", "" },
+    { "music.miniplayer", "closed" },
 };
 #define NVALUES (sizeof(values) / sizeof(values[0]))
 

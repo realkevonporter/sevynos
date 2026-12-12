@@ -746,7 +746,6 @@ fi
 (cd "$APPS_DIR" && node build-app.mjs --hermesc "$PREFIX/bin/hermesc" --out "$BUILD_TMP/app-dist")
 (cd "$APPS_DIR" && node build-app.mjs --entry crash --hermesc "$PREFIX/bin/hermesc" --out "$BUILD_TMP/app-dist")
 (cd "$APPS_DIR" && node build-app.mjs --entry terminal --hermesc "$PREFIX/bin/hermesc" --out "$BUILD_TMP/app-dist")
-(cd "$APPS_DIR" && node build-app.mjs --entry settings --hermesc "$PREFIX/bin/hermesc" --out "$BUILD_TMP/app-dist")
 (cd "$APPS_DIR" && node build-app.mjs --entry files --hermesc "$PREFIX/bin/hermesc" --out "$BUILD_TMP/app-dist")
 (cd "$APPS_DIR" && node build-app.mjs --entry browser --hermesc "$PREFIX/bin/hermesc" --out "$BUILD_TMP/app-dist")
 (cd "$APPS_DIR" && node build-app.mjs --entry installer --hermesc "$PREFIX/bin/hermesc" --out "$BUILD_TMP/app-dist")
@@ -784,6 +783,16 @@ mkdir -p "$BUILD_TMP/music-fabric"
 python3 -c "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "$BUILD_TMP/music-fabric.sevyn" "$BUILD_TMP/music-fabric"
 grep -q '"renderer": *"fabric"' "$BUILD_TMP/music-fabric/manifest.json" || { echo "error: music manifest does not name renderer fabric" >&2; exit 1; }
 cp "$BUILD_TMP/music-fabric/app.hbc" "$BUILD_TMP/app-dist/music.hbc"
+# Settings is a Fabric (React Native) app (2026-12-11,
+# src/settings/, mockup-locked rebuild): same Metro path as Music,
+# extracted app.hbc feeds --settings-hbc + --settings-fabric below
+# (renderer:"fabric", cli.exec/status.read, in-image).
+SEVYN_RN_VENDOR="$ROOT/rn/vendor/react-native-0.88" node "$RN_TOOLCHAIN/build-user-app.mjs" --src "$ROOT/apps/src/settings" --out "$BUILD_TMP/settings-fabric.sevyn" --toolchain "$RN_TOOLCHAIN" --bundler metro --renderer fabric
+[ -f "$BUILD_TMP/settings-fabric.sevyn" ] || { echo "error: settings-fabric.sevyn not built" >&2; exit 1; }
+mkdir -p "$BUILD_TMP/settings-fabric"
+python3 -c "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "$BUILD_TMP/settings-fabric.sevyn" "$BUILD_TMP/settings-fabric"
+grep -q '"renderer": *"fabric"' "$BUILD_TMP/settings-fabric/manifest.json" || { echo "error: settings manifest does not name renderer fabric" >&2; exit 1; }
+cp "$BUILD_TMP/settings-fabric/app.hbc" "$BUILD_TMP/app-dist/settings.hbc"
 [ -f "$BUILD_TMP/app-dist/app.hbc" ] || { echo "error: app.hbc not built" >&2; exit 1; }
 [ -f "$BUILD_TMP/app-dist/crash.hbc" ] || { echo "error: crash.hbc not built" >&2; exit 1; }
 [ -f "$BUILD_TMP/app-dist/terminal.hbc" ] || { echo "error: terminal.hbc not built" >&2; exit 1; }
@@ -803,6 +812,7 @@ python3 "$APPS_DIR/make-bundles.py" \
   --crash-hbc "$BUILD_TMP/app-dist/crash.hbc" \
   --terminal-hbc "$BUILD_TMP/app-dist/terminal.hbc" \
   --settings-hbc "$BUILD_TMP/app-dist/settings.hbc" \
+  --settings-fabric \
   --files-hbc "$BUILD_TMP/app-dist/files.hbc" \
   --browser-hbc "$BUILD_TMP/app-dist/browser.hbc" \
   --browser-native \
