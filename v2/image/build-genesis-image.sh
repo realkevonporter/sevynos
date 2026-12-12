@@ -1101,6 +1101,10 @@ if [ "$SEVYN_STAGE_WPE" = "1" ]; then
   tar xf "$WPE_TARBALL" -C "$BUILD_TMP/wpe"
   WPE_PREFIX="$BUILD_TMP/wpe/usr/share/sevyn/wpe"
   ls "$WPE_PREFIX/lib"/libWPEWebKit-2.0.so.* >/dev/null 2>&1 || { echo "error: WPE artifact has no lib/libWPEWebKit-2.0.so.* under $WPE_PREFIX" >&2; exit 1; }
+  [ -f "$WPE_PREFIX/lib/pkgconfig/wpe-webkit-2.0.pc" ] && [ -f "$WPE_PREFIX/include/wpe-webkit-2.0/wpe/webkit.h" ] || { echo "error: WPE artifact lacks include/ + lib/pkgconfig (sevyn-webd cannot compile; repackage keeping dev files, see wpe-pin.txt r2 note)" >&2; exit 1; }
+  # .pc files hardcode the installed prefix; point them at the
+  # extracted tree so pkg-config emits real -I/-L paths here.
+  sed -i "s|/usr/share/sevyn/wpe|$WPE_PREFIX|g" "$WPE_PREFIX"/lib/pkgconfig/*.pc
   for f in "$SYSROOT/usr/bin/bwrap" "$SYSROOT/usr/bin/xdg-dbus-proxy" "$SYSROOT/usr/include/glib-2.0/glib.h"; do
     [ -e "$f" ] || { echo "error: missing $f (install bubblewrap xdg-dbus-proxy libglib2.0-dev + WPE runtime deps)" >&2; exit 1; }
   done
@@ -1226,6 +1230,9 @@ if [ "$SEVYN_STAGE_WPE" = "1" ]; then
     "$SYSROOT/usr/bin/bwrap:/usr/bin/bwrap" \
     "$SYSROOT/usr/bin/xdg-dbus-proxy:/usr/bin/xdg-dbus-proxy"
   cp -a "$WPE_PREFIX/." "$STAGE/usr/share/sevyn/wpe/"
+  # Dev files are build-time only (sevyn-webd compile above); keep
+  # them out of the initramfs.
+  rm -rf "$STAGE/usr/share/sevyn/wpe/include" "$STAGE/usr/share/sevyn/wpe/lib/pkgconfig"
   ls "$STAGE/usr/share/sevyn/wpe/lib"/libWPEWebKit-2.0.so.* >/dev/null 2>&1 || { echo "error: WPE prefix not staged" >&2; exit 1; }
   mkdir -p "$STAGE/etc/ld.so.conf.d" "$STAGE/usr/lib/x86_64-linux-gnu/gio/modules" "$STAGE/usr/lib/x86_64-linux-gnu/gstreamer-1.0"
   printf '/usr/share/sevyn/wpe/lib\n' >"$STAGE/etc/ld.so.conf.d/sevyn-wpe.conf"

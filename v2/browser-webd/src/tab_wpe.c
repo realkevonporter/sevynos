@@ -803,7 +803,8 @@ static void compile_content_filter(void)
 
 static WPEModifiers parse_modifiers(Json *event)
 {
-    WPEModifiers modifiers = WPE_MODIFIER_NONE;
+    /* real WPE 2.54 headers have no WPE_MODIFIER_NONE enumerator */
+    WPEModifiers modifiers = 0;
     Json *list = json_obj_get(event, "modifiers");
     if (!list || list->type != JSON_ARR)
         return modifiers;
