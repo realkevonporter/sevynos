@@ -205,7 +205,7 @@ def main():
     # libssl since Sevyn ID PR 1 (the `sevyn id` TLS exchange);
     # -lssl -lcrypto is harmless on statusd.c, which uses neither.
     for src, out in [(STATUSD_SRC, statusd_bin), (SEVYN_SRC, sevyn_bin)]:
-        proc = run(["gcc", "-O2", "-Wall", "-Wextra", "-o", str(out), str(src), "-lssl", "-lcrypto"])
+        proc = run(["gcc", "-O2", "-Wall", "-Wextra", "-o", str(out), str(src), "-lssl", "-lcrypto", "-lz"])
         check(f"build {src.name} warning-free", proc.returncode == 0,
               proc.stderr.strip()[:300])
 

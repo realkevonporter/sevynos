@@ -156,7 +156,7 @@ def main():
         sevyn = td / "sevyn"
         r = subprocess.run(["gcc", "-O2", "-Wall", "-Wextra", "-o",
                             str(sevyn), str(SEVYN_C), "-lssl",
-                            "-lcrypto"],
+                            "-lcrypto", "-lz"],
                            capture_output=True, text=True)
         check("sevyn.c compiles warning-clean", r.returncode == 0,
               r.stderr[:400])

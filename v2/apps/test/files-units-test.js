@@ -63,6 +63,9 @@ fs.writeFileSync(
     ";\n" +
     "export * as appInstall from " +
     JSON.stringify(path.join(__dirname, "..", "..", "rn", "renderer", "app-install.ts")) +
+    ";\n" +
+    "export * as archive from " +
+    JSON.stringify(path.join(__dirname, "..", "src", "archive.ts")) +
     ";\n",
 );
 
@@ -87,6 +90,7 @@ const {
   openFile,
   grid,
   appInstall,
+  archive,
 } = require(bundle);
 
 const cutDir = {
@@ -1123,6 +1127,21 @@ check("app-install: quoteShellArg double-quotes with backslash escaping", () => 
 check("file-icons: a .sevyn bundle is an archive tile", () => {
   assert.equal(icons.fileTileForEntry("myapp.sevyn", "file").kind, "archive");
   assert.equal(icons.fileTileForEntry("myapp.SEVYN", "file").kind, "archive");
+});
+
+check("archive: isArchiveName matches zip/tar/tar.gz/tgz case-insensitively", () => {
+  assert.equal(archive.isArchiveName("foo.zip"), true);
+  assert.equal(archive.isArchiveName("foo.ZIP"), true);
+  assert.equal(archive.isArchiveName("foo.tar"), true);
+  assert.equal(archive.isArchiveName("foo.tar.gz"), true);
+  assert.equal(archive.isArchiveName("foo.TAR.GZ"), true);
+  assert.equal(archive.isArchiveName("foo.tgz"), true);
+  assert.equal(archive.isArchiveName("my archive.zip"), true);
+  assert.equal(archive.isArchiveName("foo.zip.txt"), false);
+  assert.equal(archive.isArchiveName("foo.gz"), false);
+  assert.equal(archive.isArchiveName("foo.rar"), false);
+  assert.equal(archive.isArchiveName("zip"), false);
+  assert.equal(archive.isArchiveName(".zip"), false);
 });
 
 console.log(`\nfiles units: ${passed} checks passed`);

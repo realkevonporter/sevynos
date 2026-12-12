@@ -547,12 +547,14 @@ echo "Genesis compositor built: $(ls -l "$BUILD_TMP/sevyn-compositor" | awk '{pr
 # + shell + files + code verbs, REPL mode). The daemon links OpenSSL
 # for Ed25519 feed verification; the CLI links it too (Phase 2:
 # Ed25519 relay keypair generation; Sevyn ID PR 1: the CLI links
-# -lssl for the `sevyn id` TLS token exchange).
+# -lssl for the `sevyn id` TLS token exchange; -lz for the
+# `files extract` inflate (gap 41) — copy-closure stages libz.so.1
+# with the binary, as it already does for camd).
 gcc -O2 -Wall -Wextra -o "$BUILD_TMP/sevyn-updated" \
   "$ROOT/update/sevyn-updated.c" "$ROOT/update/canonical.c" \
   "$ROOT/loader/json.c" "$ROOT/loader/verify.c" -lssl -lcrypto
 gcc -O2 -Wall -Wextra -o "$BUILD_TMP/sevyn" \
-  "$ROOT/update/sevyn.c" -lssl -lcrypto
+  "$ROOT/update/sevyn.c" -lssl -lcrypto -lz
 
 # The camera daemon (camd): native V4L2 capture, no Chromium, no
 # ffmpeg. Links libjpeg-turbo (YUYV/MJPEG encode + decode) and

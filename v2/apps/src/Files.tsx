@@ -158,6 +158,7 @@ import {
 } from "./files-grid";
 import { appForPath, extensionOf } from "./file-associations";
 import { getOpenFile } from "./open-file";
+import { isArchiveName } from "./archive";
 import {
   accentFill,
   resolveAccent,
@@ -451,7 +452,10 @@ export function Files(): React.ReactElement {
   // pre-click selection — the old render-time menuItems had the
   // post-click selection, and the pick must too.
   const [menuOpen, setMenuOpen] = React.useState(false);
-  const menuPendingRef = React.useRef<{ install: Entry | null } | null>(null);
+  const menuPendingRef = React.useRef<{
+    install: Entry | null;
+    extract: Entry | null;
+  } | null>(null);
 
   // The Genesis menu pick/dismiss subscription (M6): one slot, so
   // this effect re-registers after every render (no deps) — the
@@ -466,7 +470,7 @@ export function Files(): React.ReactElement {
       menuPendingRef.current = null;
       if (!pending) return;
       Sevyn.log("MENU pick inline " + ev.item);
-      dispatchFilesMenuPick(ev.item, pending.install);
+      dispatchFilesMenuPick(ev.item, pending.install, pending.extract);
       setMenuOpen(false);
     });
     Sevyn.onMenuDismiss((ev) => {
@@ -512,7 +516,7 @@ export function Files(): React.ReactElement {
     x: number,
     y: number,
     items: SevynMenuItem[],
-    pending: { install: Entry | null },
+    pending: { install: Entry | null; extract: Entry | null },
   ): void {
     const ok = Sevyn.openMenu({ items, x, y });
     Sevyn.log("MENU open files " + (ok ? "ok" : "failed"));
@@ -1045,6 +1049,7 @@ export function Files(): React.ReactElement {
       setStatus("Selected " + e.name);
     }
     const install = installTargetFor(e.name, effectiveSelected);
+    const extract = extractTargetFor(e.name, effectiveSelected);
     // Fresh clipboard for the menu: a cut/copy in another window
     // since this one opened must show up in Paste now, not on the
     // next launch — see refreshClipboard.
@@ -1052,8 +1057,14 @@ export function Files(): React.ReactElement {
     openFilesMenu(
       ev.nativeEvent.x,
       ev.nativeEvent.y,
-      menuItemsForTarget(e.name, install, effectiveSelected, freshEntries.length > 0),
-      { install },
+      menuItemsForTarget(
+        e.name,
+        install,
+        extract,
+        effectiveSelected,
+        freshEntries.length > 0,
+      ),
+      { install, extract },
     );
   }
 
@@ -1064,13 +1075,18 @@ export function Files(): React.ReactElement {
     if (refreshClipboard().length === 0) return;
     openFilesMenu(ev.nativeEvent.x, ev.nativeEvent.y, [{ id: "paste", label: "Paste" }], {
       install: null,
+      extract: null,
     });
   }
 
   // The pick dispatch for a row menu (M6): the item id from the
   // Genesis menu-picked event, for the install target captured at
   // open time (null unless the menu offered Install).
-  function dispatchFilesMenuPick(item: string, install: Entry | null): void {
+  function dispatchFilesMenuPick(
+    item: string,
+    install: Entry | null,
+    extract: Entry | null,
+  ): void {
     switch (item) {
       case "cut":
         cutOrCopy("cut");
@@ -1095,6 +1111,9 @@ export function Files(): React.ReactElement {
         break;
       case "install":
         if (install) startBundleInstall(joinPath(path, install.name));
+        break;
+      case "extract":
+        if (extract) extractArchive(extract);
         break;
       default:
         break;
@@ -1332,6 +1351,21 @@ export function Files(): React.ReactElement {
     navigate(path);
   }
 
+  // Extract Here (gap unit 41): `sevyn files extract <archive>`
+  // unpacks into a new folder named after the archive, right here;
+  // the CLI refuses unsafe archives (traversal, links) and cleans
+  // up after itself, so a failure just lands on the error line.
+  function extractArchive(e: Entry): void {
+    const { code, out } = runCli("sevyn files extract " + q(joinPath(path, e.name)));
+    if (code !== 0) {
+      setError(out.trim() || "could not extract " + e.name);
+      return;
+    }
+    const count = parseField(out, "entries");
+    setStatus("Extracted " + e.name + (count ? " (" + count + " entries)" : ""));
+    navigate(path);
+  }
+
   function eject(mountPoint: string, label: string): void {
     const { code, out } = runCli("sevyn files eject " + q(mountPoint));
     if (code !== 0) {
@@ -1398,9 +1432,23 @@ export function Files(): React.ReactElement {
       null
     );
   }
+  // The Extract Here item (gap unit 41): only when the selection is
+  // exactly one archive file (the menu's target), never in the
+  // Trash. A directory named *.zip is not an archive.
+  function extractTargetFor(target: string | null, selected: string[]): Entry | null {
+    if (target === null || selected.length !== 1 || selected[0] !== target) {
+      return null;
+    }
+    if (inTrash) return null;
+    return (
+      shown.find((e) => e.name === target && e.type === "f" && isArchiveName(e.name)) ??
+      null
+    );
+  }
   function menuItemsForTarget(
     target: string | null,
     install: Entry | null,
+    extract: Entry | null,
     selected: string[],
     canPaste: boolean,
   ): SevynMenuItem[] {
@@ -1453,6 +1501,14 @@ export function Files(): React.ReactElement {
             {
               id: "install",
               label: "Install",
+            },
+          ]
+        : []),
+      ...(extract
+        ? [
+            {
+              id: "extract",
+              label: "Extract Here",
             },
           ]
         : []),

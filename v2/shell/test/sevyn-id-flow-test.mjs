@@ -274,7 +274,7 @@ async function main() {
   const buildEnv = { ...process.env, TMPDIR: tmp };
   const build = spawnSync(
     "gcc",
-    ["-O2", "-Wall", "-Wextra", "-o", binary, SEVYN_C, "-lssl", "-lcrypto"],
+    ["-O2", "-Wall", "-Wextra", "-o", binary, SEVYN_C, "-lssl", "-lcrypto", "-lz"],
     { encoding: "utf8", env: buildEnv },
   );
   check("sevyn.c compiles clean", build.status === 0, build.stderr);

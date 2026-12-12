@@ -3,7 +3,7 @@
 (v2/update/sevyn.c, the #122 port): `files copy`, `files move`,
 `files rename`, `files delete`, `files trash` (+ list/restore/
 empty), `files volumes`, `files eject`,
-`files clipboard`.
+`files clipboard`, `files extract` (gap 41).
 
 Builds the CLI with the host gcc, then drives it against a temp
 directory. The clipboard path is overridden with
@@ -52,7 +52,7 @@ def main():
     build_env["TMPDIR"] = str(tmp)
     build = subprocess.run(
         ["gcc", "-O2", "-Wall", "-Wextra", "-o", str(binary),
-         str(SEVYN_C), "-lssl", "-lcrypto"],
+         str(SEVYN_C), "-lssl", "-lcrypto", "-lz"],
         capture_output=True, text=True, env=build_env)
     check("sevyn.c compiles clean", build.returncode == 0, build.stderr)
     if build.returncode != 0:
@@ -270,6 +270,172 @@ def main():
           not (tmp / "Trash" / "trash-a.txt").exists())
     r = run_cli(binary, ["files", "trash-list"], trash_env)
     check("trash-list after empty: empty", r.stdout.strip() == "", r.stdout)
+
+    # --- extract: zip/tar/tar.gz, stem folder, collision, safety ------
+    import io
+    import stat as stat_mod
+    import tarfile
+    import zipfile
+
+    r = run_cli(binary, ["help"])
+    check("help lists sevyn files extract",
+          "sevyn files extract" in r.stdout, r.stdout)
+    arch = tmp / "arch"
+    arch.mkdir()
+
+    # zip: stored + deflate, nested dirs, exec bit preserved.
+    with zipfile.ZipFile(arch / "foo.zip", "w") as z:
+        z.writestr("dir/", "")
+        z.writestr("dir/hello.txt", "hello", zipfile.ZIP_DEFLATED)
+        z.writestr("big.txt", "x" * 5000, zipfile.ZIP_DEFLATED)
+        z.writestr("stored.txt", "stored", zipfile.ZIP_STORED)
+        zi = zipfile.ZipInfo("run.sh")
+        zi.external_attr = 0o100755 << 16
+        z.writestr(zi, "#!/bin/sh\n", zipfile.ZIP_DEFLATED)
+    r = run_cli(binary, ["files", "extract", str(arch / "foo.zip")])
+    check("extract zip: exit 0", r.returncode == 0, r.stderr)
+    check("extract zip: stem folder + entries line",
+          f"extracted {arch}/foo.zip to {arch}/foo" in r.stdout
+          and "entries=5" in r.stdout, r.stdout)
+    check("extract zip: nested file contents",
+          (arch / "foo" / "dir" / "hello.txt").read_text() == "hello")
+    check("extract zip: deflated file contents",
+          (arch / "foo" / "big.txt").read_text() == "x" * 5000)
+    check("extract zip: stored file contents",
+          (arch / "foo" / "stored.txt").read_text() == "stored")
+    check("extract zip: exec bit preserved",
+          bool(os.stat(arch / "foo" / "run.sh").st_mode & stat_mod.S_IXUSR))
+    check("extract zip: plain file not executable",
+          not os.stat(arch / "foo" / "stored.txt").st_mode
+          & stat_mod.S_IXUSR)
+    # Collision: second extract lands in "foo 2", never overwriting.
+    r = run_cli(binary, ["files", "extract", str(arch / "foo.zip")])
+    check("extract collision: exit 0", r.returncode == 0, r.stderr)
+    check("extract collision: 'foo 2' folder",
+          (arch / "foo 2" / "dir" / "hello.txt").read_text() == "hello",
+          r.stdout)
+    # Explicit dest-dir.
+    dest = tmp / "elsewhere"
+    dest.mkdir()
+    r = run_cli(binary, ["files", "extract", str(arch / "foo.zip"),
+                         str(dest)])
+    check("extract dest-dir: stem folder inside it",
+          r.returncode == 0
+          and (dest / "foo" / "stored.txt").read_text() == "stored",
+          r.stdout + r.stderr)
+
+    # tar + tar.gz (stem strips .tar.gz / .tgz whole).
+    def make_tar(path, mode, members):
+        with tarfile.open(path, mode) as t:
+            for name, data, m in members:
+                ti = tarfile.TarInfo(name)
+                ti.size = len(data)
+                ti.mode = m
+                t.addfile(ti, io.BytesIO(data))
+
+    make_tar(arch / "bar.tar", "w",
+             [("a/b.txt", b"tarhi", 0o644), ("tool", b"#!/bin/sh\n", 0o755)])
+    r = run_cli(binary, ["files", "extract", str(arch / "bar.tar")])
+    check("extract tar: exit 0 + contents + exec bit",
+          r.returncode == 0
+          and (arch / "bar" / "a" / "b.txt").read_bytes() == b"tarhi"
+          and os.stat(arch / "bar" / "tool").st_mode & stat_mod.S_IXUSR,
+          r.stdout + r.stderr)
+    make_tar(arch / "baz.tar.gz", "w:gz", [("./c.txt", b"gzhi", 0o644)])
+    r = run_cli(binary, ["files", "extract", str(arch / "baz.tar.gz")])
+    check("extract tar.gz: stem folder + contents",
+          r.returncode == 0
+          and (arch / "baz" / "c.txt").read_bytes() == b"gzhi",
+          r.stdout + r.stderr)
+    make_tar(arch / "qux.tgz", "w:gz", [("d.txt", b"tgz", 0o644)])
+    r = run_cli(binary, ["files", "extract", str(arch / "qux.tgz")])
+    check("extract tgz: stem folder + contents",
+          r.returncode == 0
+          and (arch / "qux" / "d.txt").read_bytes() == b"tgz",
+          r.stdout + r.stderr)
+    # GNU longname (>100 chars) round-trips.
+    long_name = "deep/" + "a" * 60 + "/" + "b" * 60 + ".txt"
+    with tarfile.open(arch / "long.tar", "w",
+                      format=tarfile.GNU_FORMAT) as t:
+        data = b"long"
+        ti = tarfile.TarInfo(long_name)
+        ti.size = len(data)
+        t.addfile(ti, io.BytesIO(data))
+    r = run_cli(binary, ["files", "extract", str(arch / "long.tar")])
+    check("extract tar GNU longname",
+          r.returncode == 0
+          and (arch / "long" / long_name).read_bytes() == b"long",
+          r.stdout + r.stderr)
+
+    # Traversal: refused, nothing written outside, dest folder cleaned.
+    for label, evil_name in (("dotdot", "../evil.txt"),
+                             ("absolute", "/abs-evil.txt"),
+                             ("nested-dotdot", "a/../../evil.txt"),
+                             ("backslash", "..\\evil.txt")):
+        evil_zip = arch / f"evil-{label}.zip"
+        with zipfile.ZipFile(evil_zip, "w") as z:
+            z.writestr("ok.txt", "ok")
+            z.writestr(evil_name, "evil")
+        r = run_cli(binary, ["files", "extract", str(evil_zip)])
+        check(f"extract zip traversal {label}: refused",
+              r.returncode == 1 and "unsafe path" in r.stderr, r.stderr)
+        check(f"extract zip traversal {label}: dest folder cleaned",
+              not (arch / f"evil-{label}").exists())
+    check("extract zip traversal: nothing escaped",
+          not (tmp / "evil.txt").exists()
+          and not Path("/abs-evil.txt").exists())
+    make_tar(arch / "evil-tar.tar", "w", [("../evil.txt", b"evil", 0o644)])
+    r = run_cli(binary, ["files", "extract", str(arch / "evil-tar.tar")])
+    check("extract tar traversal: refused + cleaned",
+          r.returncode == 1 and "unsafe path" in r.stderr
+          and not (arch / "evil-tar").exists()
+          and not (tmp / "evil.txt").exists(), r.stderr)
+    # Symlink entries refuse the whole archive (zip + tar).
+    with tarfile.open(arch / "link.tar", "w") as t:
+        ti = tarfile.TarInfo("sneaky")
+        ti.type = tarfile.SYMTYPE
+        ti.linkname = "/etc"
+        t.addfile(ti)
+    r = run_cli(binary, ["files", "extract", str(arch / "link.tar")])
+    check("extract tar symlink: refused + cleaned",
+          r.returncode == 1 and "link" in r.stderr
+          and not (arch / "link").exists(), r.stderr)
+    with zipfile.ZipFile(arch / "link.zip", "w") as z:
+        zi = zipfile.ZipInfo("sneaky")
+        zi.external_attr = 0o120777 << 16
+        z.writestr(zi, "/etc")
+    r = run_cli(binary, ["files", "extract", str(arch / "link.zip")])
+    check("extract zip symlink: refused + cleaned",
+          r.returncode == 1 and "link" in r.stderr
+          and not (arch / "link").exists(), r.stderr)
+    # Corrupt CRC: flip a stored payload byte, extraction must fail
+    # and clean up.
+    crc_zip = arch / "crc.zip"
+    with zipfile.ZipFile(crc_zip, "w", zipfile.ZIP_STORED) as z:
+        z.writestr("data.txt", "CRC-PAYLOAD-MARKER")
+    blob = bytearray(crc_zip.read_bytes())
+    at = blob.index(b"CRC-PAYLOAD-MARKER")
+    blob[at] ^= 0xFF
+    crc_zip.write_bytes(bytes(blob))
+    r = run_cli(binary, ["files", "extract", str(crc_zip)])
+    check("extract corrupt CRC: refused + cleaned",
+          r.returncode == 1 and "CRC32" in r.stderr
+          and not (arch / "crc").exists(), r.stderr)
+    # Unsupported format / missing file / format by magic, not name.
+    (arch / "nope.rar").write_bytes(b"Rar!\x1a\x07\x00" + b"\x00" * 64)
+    r = run_cli(binary, ["files", "extract", str(arch / "nope.rar")])
+    check("extract unsupported format: refused, no folder",
+          r.returncode == 1 and "unsupported archive format" in r.stderr
+          and not (arch / "nope").exists(), r.stderr)
+    r = run_cli(binary, ["files", "extract", str(arch / "missing.zip")])
+    check("extract missing archive: exit 1", r.returncode == 1, r.stderr)
+    with zipfile.ZipFile(arch / "disguised.bin", "w") as z:
+        z.writestr("in.txt", "magic")
+    r = run_cli(binary, ["files", "extract", str(arch / "disguised.bin")])
+    check("extract by magic not extension",
+          r.returncode == 0
+          and (arch / "disguised" / "in.txt").read_text() == "magic",
+          r.stdout + r.stderr)
 
     # --- storage status ---------------------------------------------------
     r = run_cli(binary, ["storage", "status"],

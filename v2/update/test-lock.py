@@ -80,7 +80,7 @@ def main():
     build_env["TMPDIR"] = str(tmp)
     build = subprocess.run(
         ["gcc", "-O2", "-Wall", "-Wextra", "-o", str(binary),
-         str(SEVYN_C), "-lssl", "-lcrypto"],
+         str(SEVYN_C), "-lssl", "-lcrypto", "-lz"],
         capture_output=True, text=True, env=build_env)
     check("sevyn.c compiles clean", build.returncode == 0, build.stderr)
     check("sevyn.c compiles warning-free", build.stderr.strip() == "",
@@ -461,7 +461,7 @@ def main():
         "}\n")
     build_h = subprocess.run(
         ["gcc", "-O2", "-Wall", "-Wextra", "-o", str(harness),
-         str(harness_c), "-lssl", "-lcrypto"],
+         str(harness_c), "-lssl", "-lcrypto", "-lz"],
         capture_output=True, text=True, env=build_env)
     check("verify harness compiles", build_h.returncode == 0,
           build_h.stderr[:500])
