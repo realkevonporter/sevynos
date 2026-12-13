@@ -50,6 +50,23 @@ function tileUrl(style, z, x, y) {
   const kind = dark ? "dark_all" : "light_all";
   return "https://basemaps.cartocdn.com/" + kind + "/" + z + "/" + x + "/" + y + ".png";
 }
+// Fallback tile source when CARTO fails (offline-ish / blocked):
+// OSM standard tiles, same slippy-map addressing.
+function fallbackTileUrl(z, x, y) {
+  return "https://tile.openstreetmap.org/" + z + "/" + x + "/" + y + ".png";
+}
+// Zoom that fits [west,south,east,north] in a width x height
+// viewport (512px-tile convention, same as worldSize).
+function zoomForBounds(bounds, width, height) {
+  const [west, south, east, north] = bounds;
+  const lngSpan = Math.max(0.000001, east - west);
+  const zoomX = Math.log2((width / 512) * (360 / lngSpan));
+  const yNorth = lngLatToWorld(0, north, 0).y;
+  const ySouth = lngLatToWorld(0, south, 0).y;
+  const ySpan = Math.max(0.000001, Math.abs(ySouth - yNorth));
+  const zoomY = Math.log2(height / 512 / (ySpan / 512));
+  return clamp(Math.min(zoomX, zoomY), 0, 19);
+}
 
 // Child marker components: Map interprets these element types
 // itself; rendered standalone they paint nothing.
@@ -94,6 +111,9 @@ const Map = React.forwardRef(function Map(props, ref) {
     typeof initial.zoom === "number" ? initial.zoom : 10,
   );
   const [size, setSize] = React.useState({ width: 480, height: 500 });
+  const [tilesFailed, setTilesFailed] = React.useState(false);
+  const minZoom = props && typeof props.minZoom === "number" ? props.minZoom : 0;
+  const maxZoom = props && typeof props.maxZoom === "number" ? props.maxZoom : 19;
   const touch = React.useRef(null);
   const markerPressedAt = React.useRef(0);
   const latest = React.useRef(null);
@@ -128,8 +148,11 @@ const Map = React.forwardRef(function Map(props, ref) {
   const moveCamera = React.useCallback(
     (next) => {
       if (!next) return;
+      const p = latest.current.props;
+      if (typeof p.onRegionWillChange === "function")
+        p.onRegionWillChange({ nativeEvent: { userInteraction: false } });
       if (Array.isArray(next.center)) setCenter(next.center);
-      if (typeof next.zoom === "number") setZoom(clamp(next.zoom, 0, 19));
+      if (typeof next.zoom === "number") setZoom(clamp(next.zoom, minZoom, maxZoom));
       // Programmatic moves are not user interaction (Tokrah's
       // recenter/focus must not arm "Search this area").
       setTimeout(() => fireRegionDidChange(false), 0);
@@ -148,10 +171,12 @@ const Map = React.forwardRef(function Map(props, ref) {
       jumpTo: moveCamera,
       setCamera: moveCamera,
       fitBounds: (bounds) => {
-        if (!Array.isArray(bounds) || bounds.length < 2) return;
+        if (!Array.isArray(bounds) || bounds.length < 4) return;
         const [west, south, east, north] = bounds;
+        const s = latest.current.size;
         moveCamera({
           center: [(west + east) / 2, (south + north) / 2],
+          zoom: zoomForBounds(bounds, s.width, s.height),
         });
       },
     }),
@@ -179,7 +204,60 @@ const Map = React.forwardRef(function Map(props, ref) {
       },
       getCenter: () => Promise.resolve(latest.current.center.slice()),
       getZoom: () => Promise.resolve(latest.current.zoom),
-      queryRenderedFeatures: () => Promise.resolve([]),
+      getPointInView: (lngLat) => {
+        const c = latest.current;
+        const cw = lngLatToWorld(c.center[0], c.center[1], c.zoom);
+        const p = lngLatToWorld(lngLat[0], lngLat[1], c.zoom);
+        return Promise.resolve([
+          p.x - cw.x + c.size.width / 2,
+          p.y - cw.y + c.size.height / 2,
+        ]);
+      },
+      getCoordinateFromView: (point) => {
+        const c = latest.current;
+        const cw = lngLatToWorld(c.center[0], c.center[1], c.zoom);
+        return Promise.resolve(
+          worldToLngLat(
+            cw.x - c.size.width / 2 + point[0],
+            cw.y - c.size.height / 2 + point[1],
+            c.zoom,
+          ),
+        );
+      },
+      // Features actually rendered in the viewport: Markers and
+      // GeoJSON points, as GeoJSON features with their props.
+      queryRenderedFeatures: () => {
+        const [west, south, east, north] = bounds();
+        const inside = (lng, lat) =>
+          lng >= west && lng <= east && lat >= south && lat <= north;
+        const features = [];
+        for (const child of flattenChildren(latest.current.props.children || [])) {
+          if (child.type === Marker) {
+            const lngLat = (child.props && child.props.lngLat) || [0, 0];
+            if (inside(lngLat[0], lngLat[1]))
+              features.push({
+                type: "Feature",
+                id: child.props && child.props.id,
+                geometry: { type: "Point", coordinates: lngLat },
+                properties: { ...(child.props || {}), children: undefined },
+              });
+          } else if (child.type === GeoJSONSource) {
+            const data = child.props && child.props.data;
+            const list =
+              data && data.type === "FeatureCollection"
+                ? data.features || []
+                : data && data.type === "Feature"
+                  ? [data]
+                  : [];
+            for (const feature of list) {
+              const g = feature && feature.geometry;
+              if (g && g.type === "Point" && inside(g.coordinates[0], g.coordinates[1]))
+                features.push(feature);
+            }
+          }
+        }
+        return Promise.resolve(features);
+      },
     }),
     [bounds],
   );
@@ -199,7 +277,14 @@ const Map = React.forwardRef(function Map(props, ref) {
       tiles.push(
         React.createElement(Image, {
           key: "tile-" + rasterZoom + "-" + tx + "-" + ty,
-          source: { uri: tileUrl(props && props.mapStyle, rasterZoom, wrappedX, ty) },
+          source: {
+            uri: tilesFailed
+              ? fallbackTileUrl(rasterZoom, wrappedX, ty)
+              : tileUrl(props && props.mapStyle, rasterZoom, wrappedX, ty),
+          },
+          onError: () => {
+            if (!tilesFailed) setTilesFailed(true);
+          },
           style: {
             position: "absolute",
             left: tx * tileWorld - left,
@@ -233,7 +318,43 @@ const Map = React.forwardRef(function Map(props, ref) {
       features.forEach((feature, featureIndex) => {
         const geometry = feature && feature.geometry;
         if (!geometry) return;
-        if (type === "circle" && geometry.type === "Point") {
+        if (type === "symbol" && geometry.type === "Point") {
+          const at = project(geometry.coordinates[0], geometry.coordinates[1]);
+          const label =
+            (feature.properties &&
+              (feature.properties.name || feature.properties.title)) ||
+            "";
+          geoElements.push(
+            React.createElement(
+              View,
+              {
+                key: layer.props.id + "-" + featureIndex,
+                pointerEvents: "none",
+                style: {
+                  position: "absolute",
+                  left: at.x - 4,
+                  top: at.y - 4,
+                  alignItems: "center",
+                },
+              },
+              React.createElement(View, {
+                style: {
+                  width: 8,
+                  height: 8,
+                  borderRadius: 4,
+                  backgroundColor: paint["icon-color"] || "#111111",
+                },
+              }),
+              label
+                ? React.createElement(
+                    Text,
+                    { style: { fontSize: 11, color: "#111111" } },
+                    String(label),
+                  )
+                : null,
+            ),
+          );
+        } else if (type === "circle" && geometry.type === "Point") {
           const radius = paint["circle-radius"] || 5;
           const at = project(geometry.coordinates[0], geometry.coordinates[1]);
           geoElements.push(
@@ -326,7 +447,13 @@ const Map = React.forwardRef(function Map(props, ref) {
           accessibilityLabel: child.props && child.props.accessibilityLabel,
           onPress: () => {
             markerPressedAt.current = Date.now();
-            if (typeof onPress === "function") onPress();
+            if (typeof onPress === "function")
+              onPress({
+                nativeEvent: {
+                  lngLat: (child.props && child.props.lngLat) || [0, 0],
+                  id: child.props && child.props.id,
+                },
+              });
           },
           style: {
             position: "absolute",
@@ -381,7 +508,13 @@ const Map = React.forwardRef(function Map(props, ref) {
         if (!t || !touch.current || !interactive) return;
         const dx = (t.pageX || 0) - touch.current.x;
         const dy = (t.pageY || 0) - touch.current.y;
-        if (Math.abs(dx) + Math.abs(dy) > 4) touch.current.moved = true;
+        if (Math.abs(dx) + Math.abs(dy) > 4 && !touch.current.moved) {
+          touch.current.moved = true;
+          if (props && typeof props.onRegionWillChange === "function")
+            props.onRegionWillChange({
+              nativeEvent: { userInteraction: true },
+            });
+        }
         if (!touch.current.moved) return;
         const start = lngLatToWorld(
           touch.current.center[0],
@@ -443,7 +576,7 @@ const Map = React.forwardRef(function Map(props, ref) {
                 key: label,
                 accessibilityLabel: i === 0 ? "Zoom in" : "Zoom out",
                 onPress: () => {
-                  setZoom((value) => clamp(value + (i === 0 ? 1 : -1), 0, 19));
+                  setZoom((value) => clamp(value + (i === 0 ? 1 : -1), minZoom, maxZoom));
                   setTimeout(() => fireRegionDidChange(true), 0);
                 },
                 style: {
@@ -512,7 +645,14 @@ module.exports = {
     deletePack: () => Promise.resolve(),
   },
   // Exposed for the shim unit test.
-  __test: { lngLatToWorld, worldToLngLat, tileUrl, worldSize },
+  __test: {
+    lngLatToWorld,
+    worldToLngLat,
+    tileUrl,
+    fallbackTileUrl,
+    worldSize,
+    zoomForBounds,
+  },
   default: Map,
 };
 

@@ -371,6 +371,71 @@ class RemoteVideoWriter {
   }
 }
 
+/* Plain-JSON views of rtc-node participants/publications for the
+ * app-room snapshot + events. Every field is read defensively:
+ * rtc-node's exact property names (trackPublications Map vs
+ * audio/video splits, muted vs isMuted) vary by version, and a
+ * missing field reads as null/empty, never a throw into media. */
+function publicationView(pub, track) {
+  if (!pub && !track) return null;
+  const kindRaw = pub?.kind ?? track?.kind;
+  const kind =
+    kindRaw === TrackKind.KIND_AUDIO || kindRaw === "audio"
+      ? "audio"
+      : kindRaw === TrackKind.KIND_VIDEO || kindRaw === "video"
+        ? "video"
+        : String(kindRaw ?? "unknown");
+  const sourceRaw = pub?.source ?? track?.source;
+  const source =
+    sourceRaw === TrackSource.SOURCE_MICROPHONE || sourceRaw === "microphone"
+      ? "microphone"
+      : sourceRaw === TrackSource.SOURCE_CAMERA || sourceRaw === "camera"
+        ? "camera"
+        : sourceRaw === TrackSource.SOURCE_SCREENSHARE || sourceRaw === "screen_share"
+          ? "screen_share"
+          : kind === "audio"
+            ? "microphone"
+            : "camera";
+  return {
+    sid: pub?.sid || track?.sid || null,
+    kind,
+    source,
+    muted: pub?.muted === true || pub?.isMuted === true || track?.muted === true,
+    subscribed: pub?.subscribed !== false,
+  };
+}
+
+function participantView(participant) {
+  if (!participant) return null;
+  const pubs = [];
+  const collect = (collection) => {
+    if (!collection) return;
+    const values =
+      collection instanceof Map
+        ? [...collection.values()]
+        : Array.isArray(collection)
+          ? collection
+          : [];
+    for (const pub of values) {
+      const view = publicationView(pub, pub?.track);
+      if (view) pubs.push(view);
+    }
+  };
+  collect(participant.trackPublications);
+  if (pubs.length === 0) {
+    collect(participant.audioTrackPublications);
+    collect(participant.videoTrackPublications);
+  }
+  return {
+    identity: participant.identity || "",
+    sid: participant.sid || "",
+    name: participant.name || "",
+    isSpeaking: participant.isSpeaking === true,
+    audioLevel: typeof participant.audioLevel === "number" ? participant.audioLevel : 0,
+    publications: pubs,
+  };
+}
+
 export class NativeMedia {
   constructor({ log = () => {} } = {}) {
     this.log = log;
@@ -397,6 +462,14 @@ export class NativeMedia {
     this.camLease = null;
     this.remoteStreams = new Set();
     this.videoSkippedLogged = false;
+    // W7 Wave D app-room state (generic LiveKit Room for RN apps,
+    // driven by commsd's LK* verbs): publish intent + the event
+    // sink commsd fans out to SUBSCRIBE sockets.
+    this.wantAudio = true;
+    this.wantVideo = false;
+    this.micEnabled = false;
+    this.cameraEnabled = false;
+    this.onEvent = null;
   }
 
   freshStats() {
@@ -414,7 +487,7 @@ export class NativeMedia {
 
   /* -- bridge interface: join ------------------------------------- */
 
-  async joinLiveKit({ callId, url, token, video }) {
+  async joinLiveKit({ callId, url, token, video, audio = true, onEvent = null }) {
     if (this.room) await this.leaveLiveKit(this.callId).catch(() => {});
     const t0 = Date.now();
     const timings = { connectMs: null, micMs: null, videoMs: null, liveMs: null };
@@ -427,17 +500,67 @@ export class NativeMedia {
     const room = new Room();
     this.room = room;
     this.callId = callId;
+    this.wantAudio = audio !== false;
+    this.wantVideo = !!video;
+    this.onEvent = typeof onEvent === "function" ? onEvent : null;
     this.state = "connecting";
     this.stats = this.freshStats();
-    room.on(RoomEvent.TrackSubscribed, (track, _pub, participant) => {
+    room.on(RoomEvent.TrackSubscribed, (track, pub, participant) => {
+      this.emitEvent("trackSubscribed", {
+        participant: participantView(participant),
+        publication: publicationView(pub, track),
+      });
       void this.onRemoteTrack(track, participant);
     });
+    // App-room event fan-out (W7 Wave D). Guarded: an rtc-node
+    // build without one of these RoomEvent names must not break
+    // the MatrixRTC join path that predates them.
+    const on = (name, fn) => {
+      if (RoomEvent[name] !== undefined) room.on(RoomEvent[name], fn);
+    };
+    on("TrackUnsubscribed", (track, pub, participant) =>
+      this.emitEvent("trackUnsubscribed", {
+        participant: participantView(participant),
+        publication: publicationView(pub, track),
+      }),
+    );
+    on("ParticipantConnected", (participant) =>
+      this.emitEvent("participantConnected", {
+        participant: participantView(participant),
+      }),
+    );
+    on("ParticipantDisconnected", (participant) =>
+      this.emitEvent("participantDisconnected", {
+        participant: participantView(participant),
+      }),
+    );
+    on("TrackMuted", (pub, participant) =>
+      this.emitEvent("trackMuted", {
+        participant: participantView(participant),
+        publication: publicationView(pub, pub?.track),
+      }),
+    );
+    on("TrackUnmuted", (pub, participant) =>
+      this.emitEvent("trackUnmuted", {
+        participant: participantView(participant),
+        publication: publicationView(pub, pub?.track),
+      }),
+    );
+    on("DataReceived", (payload, participant, _kind, topic) =>
+      this.emitEvent("dataReceived", {
+        participant: participantView(participant),
+        topic: typeof topic === "string" ? topic : "",
+        data: Buffer.from(payload || []).toString("base64"),
+      }),
+    );
     room.on(RoomEvent.ConnectionStateChanged, (state) => {
       this.connectionState = String(state);
+      this.emitEvent("connectionStateChanged", { state: this.connectionState });
     });
     room.on(RoomEvent.Disconnected, () => {
       this.connectionState = "disconnected";
       if (this.state !== "none") this.state = "connecting";
+      this.emitEvent("disconnected", {});
     });
     try {
       await room.connect(url, token);
@@ -451,35 +574,18 @@ export class NativeMedia {
       await this.remoteWriter.open();
       this.remoteVideoWriter = new RemoteVideoWriter();
       await this.remoteVideoWriter.open();
-      /* Mic: start capture, then publish the track. */
-      const mic = await daemonOk(AUDIOD_SOCK, "MICSTART");
-      this.micReader = new ShmAudioReader(MIC_SHM_PATH, AUD_SHM.micMagic);
-      const micRate = await this.micReader.open();
-      if (micRate !== AUD_SHM.sampleRate) {
-        this.resampler = new AudioResampler(micRate, AUD_SHM.sampleRate, 1);
+      /* Mic: start capture, then publish the track. A viewer
+       * (audio:false, Tokrah Live watching) publishes nothing —
+       * capture never starts, so the mic indicator stays off. */
+      if (this.wantAudio) {
+        await this.publishMic();
+        timings.micMs = Date.now() - t0;
       }
-      this.audioSource = new AudioSource(AUD_SHM.sampleRate, 1, 50);
-      this.audioTrack = LocalAudioTrack.createAudioTrack("microphone", this.audioSource);
-      this.audioPub = await room.localParticipant.publishTrack(this.audioTrack, {
-        source: TrackSource.SOURCE_MICROPHONE,
-      });
-      this.stats.audioPublished = true;
-      timings.micMs = Date.now() - t0;
-      this.startMicPump();
       /* Camera (video calls only): camd owns the stream; the pump
        * feeds its frames into the video source at 15 fps. */
       if (video) {
-        await daemonOk(CAMD_SOCK, `STREAM_START ${VIDEO_WIDTH} ${VIDEO_HEIGHT}`);
-        this.camReader = new CamReader();
-        await this.camReader.open();
-        this.videoSource = new VideoSource(VIDEO_WIDTH, VIDEO_HEIGHT);
-        this.videoTrack = LocalVideoTrack.createVideoTrack("camera", this.videoSource);
-        this.videoPub = await room.localParticipant.publishTrack(this.videoTrack, {
-          source: TrackSource.SOURCE_CAMERA,
-        });
-        this.stats.videoPublished = true;
+        await this.publishCamera();
         timings.videoMs = Date.now() - t0;
-        this.startVideoPump();
       }
     } catch (e) {
       /* A failed join must not leave a half-started call behind:
@@ -574,9 +680,157 @@ export class NativeMedia {
     this.callId = null;
     this.state = "none";
     this.connectionState = "none";
+    this.micEnabled = false;
+    this.cameraEnabled = false;
+    this.onEvent = null;
   }
 
   /* -- bridge interface: state ------------------------------------ */
+
+  /* -- W7 Wave D: generic app room -------------------------------- */
+
+  emitEvent(event, fields) {
+    if (!this.onEvent) return;
+    try {
+      this.onEvent({ kind: "livekit-event", event, ...fields });
+    } catch {
+      /* a dead subscriber sink must not break media */
+    }
+  }
+
+  async publishMic() {
+    await daemonOk(AUDIOD_SOCK, "MICSTART");
+    if (!this.micReader) {
+      this.micReader = new ShmAudioReader(MIC_SHM_PATH, AUD_SHM.micMagic);
+      const micRate = await this.micReader.open();
+      if (micRate !== AUD_SHM.sampleRate && !this.resampler) {
+        this.resampler = new AudioResampler(micRate, AUD_SHM.sampleRate, 1);
+      }
+    }
+    if (!this.audioTrack) {
+      this.audioSource = new AudioSource(AUD_SHM.sampleRate, 1, 50);
+      this.audioTrack = LocalAudioTrack.createAudioTrack("microphone", this.audioSource);
+      this.audioPub = await this.room.localParticipant.publishTrack(this.audioTrack, {
+        source: TrackSource.SOURCE_MICROPHONE,
+      });
+    } else if (typeof this.audioTrack.unmute === "function") {
+      await this.audioTrack.unmute().catch(() => {});
+    }
+    this.stats.audioPublished = true;
+    this.micEnabled = true;
+    if (!this.micPump) this.startMicPump();
+  }
+
+  async publishCamera() {
+    await daemonOk(CAMD_SOCK, `STREAM_START ${VIDEO_WIDTH} ${VIDEO_HEIGHT}`);
+    if (!this.camReader) {
+      this.camReader = new CamReader();
+      await this.camReader.open();
+    }
+    if (!this.videoTrack) {
+      this.videoSource = new VideoSource(VIDEO_WIDTH, VIDEO_HEIGHT);
+      this.videoTrack = LocalVideoTrack.createVideoTrack("camera", this.videoSource);
+      this.videoPub = await this.room.localParticipant.publishTrack(this.videoTrack, {
+        source: TrackSource.SOURCE_CAMERA,
+      });
+    } else if (typeof this.videoTrack.unmute === "function") {
+      await this.videoTrack.unmute().catch(() => {});
+    }
+    this.stats.videoPublished = true;
+    this.cameraEnabled = true;
+    if (!this.videoPump) this.startVideoPump();
+  }
+
+  // Mic toggle for app rooms + callkeep mute. Disabling stops
+  // capture at audiod (MICSTOP) and mutes the published track when
+  // rtc-node supports it — silence is real, not a UI flag.
+  async setMicrophoneEnabled(enabled) {
+    if (!this.room) throw new Error("not in a LiveKit room");
+    if (enabled) {
+      this.wantAudio = true;
+      await this.publishMic();
+    } else {
+      this.micEnabled = false;
+      if (this.micPump) {
+        clearInterval(this.micPump);
+        this.micPump = null;
+      }
+      if (this.audioTrack && typeof this.audioTrack.mute === "function")
+        await this.audioTrack.mute().catch(() => {});
+      await daemonCall(AUDIOD_SOCK, "MICSTOP").catch(() => {});
+    }
+    return this.snapshot();
+  }
+
+  async setCameraEnabled(enabled) {
+    if (!this.room) throw new Error("not in a LiveKit room");
+    if (enabled) {
+      this.wantVideo = true;
+      await this.publishCamera();
+    } else {
+      this.cameraEnabled = false;
+      if (this.videoPump) {
+        clearInterval(this.videoPump);
+        this.videoPump = null;
+      }
+      if (this.camLease) {
+        clearInterval(this.camLease);
+        this.camLease = null;
+      }
+      if (this.videoTrack && typeof this.videoTrack.mute === "function")
+        await this.videoTrack.mute().catch(() => {});
+      await daemonCall(CAMD_SOCK, "STREAM_STOP").catch(() => {});
+    }
+    return this.snapshot();
+  }
+
+  async publishData(bytes, reliable = true, topic = "") {
+    if (!this.room) throw new Error("not in a LiveKit room");
+    const lp = this.room.localParticipant;
+    if (typeof lp.publishData !== "function")
+      throw new Error("data channel publish is not supported by this media stack");
+    await lp.publishData(new Uint8Array(bytes), { reliable: !!reliable, topic });
+    return { ok: true };
+  }
+
+  // The app-room snapshot commsd's LKSTATUS returns and the RN
+  // shim's Room mirrors. Participant/track shapes are plain JSON;
+  // identity/sid come from the SFU, never invented here.
+  snapshot() {
+    if (!this.room) {
+      return {
+        state: "disconnected",
+        connectionState: "disconnected",
+        localParticipant: null,
+        remoteParticipants: [],
+        stats: { ...this.stats },
+      };
+    }
+    const lp = this.room.localParticipant;
+    const remotes =
+      this.room.remoteParticipants instanceof Map
+        ? [...this.room.remoteParticipants.values()]
+        : [];
+    return {
+      state:
+        this.connectionState === "connected"
+          ? "connected"
+          : this.connectionState === "disconnected"
+            ? "disconnected"
+            : "connecting",
+      connectionState: this.connectionState,
+      name: typeof this.room.name === "string" ? this.room.name : "",
+      localParticipant: {
+        ...participantView(lp),
+        isMicrophoneEnabled: this.micEnabled,
+        isCameraEnabled: this.cameraEnabled,
+        audioTrackSid: this.audioPub?.sid || this.audioTrack?.sid || null,
+        videoTrackSid: this.videoPub?.sid || this.videoTrack?.sid || null,
+      },
+      remoteParticipants: remotes.map((p) => participantView(p)),
+      stats: { ...this.stats },
+    };
+  }
 
   mediaState() {
     return this.state;

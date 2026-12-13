@@ -27,6 +27,23 @@
 //   CALL <roomId|userId> [--video|--audio] [--legacy] | ANSWER <callId> |
 //   HANGUP <callId> | CALLS | RTCCALL <roomId|userId> [--video|--audio] |
 //   RTCJOIN <callId> | RTCLEAVE <callId> | RCS STATUS | SHUTDOWN |
+//   LKJOIN <url> <token> [--video] [--no-audio] | LKLEAVE | LKSTATUS |
+//   LKMIC <on|off> | LKCAM <on|off> | LKDATA <base64> [--lossy] |
+//   PCOFFER <id> [--video] [iceServersBase64] | PCANSWER <id> <sdpBase64> |
+//   PCREMOTE <id> <sdpBase64> | PCICE <id> <candidateBase64> |
+//   PCCANDS <id> | PCSTATE <id> | PCCLOSE <id> |
+// LK* is the generic app LiveKit room (W7 Wave D: Tokrah Live /
+// any RN app's LiveKitRoom) over the native rtc-node stack — the
+// same NativeMedia the MatrixRTC path uses, so an app room and a
+// Matrix call cannot run at once (LKJOIN fails closed while a
+// Matrix call is live, and vice versa the call path leaves the
+// app room). PC* is the generic 1:1 RTCPeerConnection surface
+// over the Chromium bridge page (the only raw PeerConnection on
+// the box); with no Chromium (NullBridge) PC* fails honestly
+// instead of returning the null bridge's signaling-only SDP.
+// SDP/candidates/data travel base64: the line protocol is
+// whitespace-separated and SDP is multiline. Tokens are never
+// logged (the host redacts the livekit join EXEC line too).
 //   MEDIA [chromium|native] | SEVYNID BEGIN | SEVYNID EXCHANGE <code> <state> | SEVYNID REFRESH
 // CALL routes RTC-first (2026-12-08): it tries the MatrixRTC path,
 // which reaches Element X peers (no legacy VoIP stack), and falls
@@ -729,6 +746,21 @@ function getRtcMedia() {
 // "chromium" | null) so leave + the media poll keep using it even
 // if MEDIA is flipped mid-call — a join/leave pair must stay on
 // one module.
+// W7 Wave D app room: one generic LiveKit room for RN apps,
+// owned by the native media stack regardless of MEDIA mode (the
+// Chromium bridge page's LiveKit join is the MatrixRTC fallback,
+// not an app surface — apps get rtc-node + camd/audiod).
+let appRoom = null; // { id, url } while joined (url host only in logs)
+function getAppMedia() {
+  if (!rtcMedia) rtcMedia = new NativeMedia({ log });
+  return rtcMedia;
+}
+function matrixCallLive() {
+  return [...calls.values()].some((c) =>
+    ["connected", "ringing", "incoming"].includes(c.state),
+  );
+}
+
 function callMediaImpl(call) {
   if (call.mediaImpl === "native") {
     if (!rtcMedia) rtcMedia = new NativeMedia({ log });
@@ -749,6 +781,16 @@ function callMediaImpl(call) {
 // (NullBridge — signals only, media stays "none"). Throws on
 // failure; the call sites keep their existing failure handling.
 async function joinRtcMedia(call, { url, token, video }) {
+  if (appRoom) {
+    // A Matrix call takes the single native room from an app
+    // LiveKit session (incoming-call priority); the app sees the
+    // disconnected event + LKSTATUS disconnected and can rejoin.
+    log({ kind: "app-room-yielded", callId: call.callId });
+    appRoom = null;
+    await getAppMedia()
+      .leaveLiveKit(undefined)
+      .catch(() => {});
+  }
   const selected = getRtcMedia();
   if (typeof selected.joinLiveKit !== "function") {
     log({ kind: "rtc-no-livekit-bridge", callId: call.callId });
@@ -2049,6 +2091,147 @@ async function handleLine(line) {
       case "CALLS": {
         await refreshCallsMedia();
         return { ok: true, calls: [...calls.values()].map(callView) };
+      }
+      case "LKJOIN": {
+        // LKJOIN <url> <token> [--video] [--no-audio]
+        const url = parts[1] || "";
+        const token = parts[2] || "";
+        if (!/^(wss?|https?):\/\/[^\s]+$/.test(url) || !token)
+          throw new Error("usage: LKJOIN <url> <token> [--video] [--no-audio]");
+        if (matrixCallLive())
+          throw new Error("a Matrix call is live; the app room cannot join");
+        const media = getAppMedia();
+        if (appRoom) {
+          await media.leaveLiveKit(appRoom.id).catch(() => {});
+          appRoom = null;
+        }
+        const id = `app-${newCallId()}`;
+        await media.joinLiveKit({
+          callId: id,
+          url,
+          token,
+          video: parts.includes("--video"),
+          audio: !parts.includes("--no-audio"),
+          onEvent: (ev) => pushSubscriberEvent(ev),
+        });
+        appRoom = { id };
+        log({ kind: "app-room-joined", id, video: parts.includes("--video") });
+        return { ok: true, id, ...media.snapshot() };
+      }
+      case "LKLEAVE": {
+        const media = getAppMedia();
+        const id = appRoom?.id;
+        appRoom = null;
+        await media.leaveLiveKit(id).catch(() => {});
+        return { ok: true, ...media.snapshot() };
+      }
+      case "LKSTATUS": {
+        return { ok: true, joined: !!appRoom, ...getAppMedia().snapshot() };
+      }
+      case "LKMIC":
+      case "LKCAM": {
+        if (!appRoom) throw new Error("not in a LiveKit room");
+        const onOff = (parts[1] || "").toLowerCase();
+        if (onOff !== "on" && onOff !== "off") throw new Error(`usage: ${verb} <on|off>`);
+        const media = getAppMedia();
+        const snap =
+          verb === "LKMIC"
+            ? await media.setMicrophoneEnabled(onOff === "on")
+            : await media.setCameraEnabled(onOff === "on");
+        return { ok: true, ...snap };
+      }
+      case "LKDATA": {
+        if (!appRoom) throw new Error("not in a LiveKit room");
+        const b64 = parts[1] || "";
+        if (!b64) throw new Error("usage: LKDATA <base64> [--lossy]");
+        const bytes = Buffer.from(b64, "base64");
+        if (bytes.length > 16384) throw new Error("data payload too large");
+        await getAppMedia().publishData(bytes, !parts.includes("--lossy"));
+        return { ok: true };
+      }
+      case "PCOFFER":
+      case "PCANSWER":
+      case "PCREMOTE":
+      case "PCICE":
+      case "PCCANDS":
+      case "PCSTATE":
+      case "PCCLOSE": {
+        // Generic 1:1 PeerConnection over the Chromium bridge.
+        // NullBridge has no PeerConnection: fail honestly rather
+        // than hand the app signaling-only SDP as if it were real.
+        if (BRIDGE_MODE !== "chromium")
+          throw new Error(
+            "RTCPeerConnection media engine unavailable (no Chromium bridge on this box)",
+          );
+        const bridge = getBridge();
+        const id = parts[1] || "";
+        if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) throw new Error(`usage: ${verb} <id> ...`);
+        const callId = `pc-${id}`;
+        if (verb === "PCOFFER") {
+          const iceB64 = parts.find(
+            (t, i) => i >= 2 && t !== "--video" && t !== "--audio",
+          );
+          let iceServers = [];
+          if (iceB64) {
+            try {
+              iceServers = JSON.parse(Buffer.from(iceB64, "base64").toString("utf8"));
+            } catch {
+              throw new Error("bad iceServers payload");
+            }
+          }
+          const offer = await bridge.startCall({
+            callId,
+            video: !parts.includes("--audio"),
+            iceServers,
+          });
+          return {
+            ok: true,
+            type: "offer",
+            sdp: Buffer.from(offer.sdp, "utf8").toString("base64"),
+          };
+        }
+        if (verb === "PCANSWER") {
+          const sdp = Buffer.from(parts[2] || "", "base64").toString("utf8");
+          if (!sdp.includes("v=0")) throw new Error("bad offer SDP");
+          const answer = await bridge.prepareAnswer({
+            callId,
+            video: true,
+            offerSdp: sdp,
+            iceServers: [],
+          });
+          return {
+            ok: true,
+            type: "answer",
+            sdp: Buffer.from(answer.sdp, "utf8").toString("base64"),
+          };
+        }
+        if (verb === "PCREMOTE") {
+          const sdp = Buffer.from(parts[2] || "", "base64").toString("utf8");
+          if (!sdp.includes("v=0")) throw new Error("bad remote SDP");
+          await bridge.setRemoteAnswer({ callId }, sdp);
+          return { ok: true };
+        }
+        if (verb === "PCICE") {
+          const candidate = JSON.parse(
+            Buffer.from(parts[2] || "", "base64").toString("utf8"),
+          );
+          await bridge.addIceCandidate({ callId }, candidate);
+          return { ok: true };
+        }
+        if (verb === "PCCANDS") {
+          const candidates = await bridge.takeCandidates(callId);
+          return { ok: true, candidates };
+        }
+        if (verb === "PCSTATE") {
+          const raw = await bridge.rawMediaState();
+          return {
+            ok: true,
+            connectionState: raw?.connectionState || "new",
+            framesReceived: raw?.framesReceived || 0,
+          };
+        }
+        await bridge.endCall(callId);
+        return { ok: true };
       }
       case "RCS": {
         const sub = (parts[1] || "").toUpperCase();

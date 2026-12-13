@@ -656,6 +656,8 @@ jobs:
         run: node v2/tokrah/shim/test-stub-expo-audio.js
       - name: Tokrah camera/skia shim test
         run: node v2/tokrah/shim/test-stub-camera-skia.js
+      - name: Run the W7 WebRTC/LiveKit/callkeep/netinfo shim test (fake host, no Hermes)
+        run: node v2/tokrah/shim/test-stub-webrtc.js
       - name: Compile + run the output-primary unit test (HDMI P4; no Wayland, no Hermes)
         run: >-
           g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host
