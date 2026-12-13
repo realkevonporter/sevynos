@@ -12406,7 +12406,7 @@ static int cmd_net_announce(void)
  * pattern from first_up_iface): unset in the image, where the
  * defaults below apply. The harness drives the real `sevyn net wifi`
  * verbs against a mock wpa_cli in a user namespace by pointing these
- * at a fake tree — see v2/update/test-wifi.mjs. */
+ * at a fake tree — see v2/update/test-wifi.py. */
 static const char *wifi_conf_path(void)
 {
     return env_or("SEVYN_WIFI_CONF", WIFI_CONF_PATH);
@@ -13125,6 +13125,152 @@ static int wifi_network_has_psk(const char *iface, const char *id)
     return has;
 }
 
+/* One connect attempt's evidence, gathered while waiting.
+ *
+ * Jamaica, 2026-12-13: even a deliberately WRONG password produced
+ * the same "association timed out" as the right one. That is the
+ * tell that the old wait loop could not distinguish anything: it
+ * polled only `wpa_state` once a second, so a handshake the AP
+ * killed for a bad MIC (deauth between polls, supplicant already
+ * retrying) and a handshake that never started (association done,
+ * the AP's EAPOL-Key Message 1 never arriving — Jamaica's actual
+ * signature) both fell out of the loop as the same generic
+ * timeout. The reason lives in the supplicant's event stream,
+ * which init and wifi_ensure_supplicant already log with -dd to
+ * wifi_log_path() (no -K, so no keys in it). Track the furthest
+ * stage reached plus the definitive events, and name the stage in
+ * the error: whether Message 1 arrived is exactly the line
+ * between "the password was never tested" and "the password was
+ * tested and refused". */
+struct wifi_attempt {
+    long log_offset; /* bytes of the supplicant log already read */
+    int saw_authenticating;
+    int saw_associating;
+    int saw_4way;      /* ASSOCIATED / 4WAY / GROUP state seen */
+    int saw_m1;        /* EAPOL-Key Message 1 received */
+    int saw_m3;        /* EAPOL-Key Message 3 received */
+    int psk_failed;    /* "4-Way Handshake failed" log line */
+    int disconnect_reason; /* last CTRL-EVENT-DISCONNECTED reason= */
+    int auth_reject_status;  /* CTRL-EVENT-AUTH-REJECT status_code= */
+    int assoc_reject_status; /* CTRL-EVENT-ASSOC-REJECT status_code= */
+    int disconnect_cycles;   /* attempted -> DISCONNECTED edges */
+    char last_state[64];
+    char bssid[32];
+};
+
+static long wifi_log_size(void)
+{
+    struct stat st;
+    if (stat(wifi_log_path(), &st) != 0)
+        return 0;
+    return (long)st.st_size;
+}
+
+/* Integer after "<key>" in a log line, or -1 when absent. */
+static int wifi_log_int_after(const char *line, const char *key)
+{
+    const char *p = strstr(line, key);
+    if (!p)
+        return -1;
+    return atoi(p + strlen(key));
+}
+
+/* Fold every supplicant log line written since the last call into
+ * the attempt. The log is truncated only when the daemon (re)starts,
+ * which cannot happen mid-connect (this CLI is the only starter and
+ * it already ran); a size shrink is treated as a fresh log anyway. */
+static void wifi_attempt_scan_log(struct wifi_attempt *a)
+{
+    FILE *f = fopen(wifi_log_path(), "r");
+    if (!f)
+        return;
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return;
+    }
+    long size = ftell(f);
+    if (size < a->log_offset)
+        a->log_offset = 0;
+    if (fseek(f, a->log_offset, SEEK_SET) != 0) {
+        fclose(f);
+        return;
+    }
+    char line[1024];
+    while (fgets(line, sizeof(line), f)) {
+        if (strstr(line, "RX message 1 of 4-Way Handshake"))
+            a->saw_m1 = 1;
+        else if (strstr(line, "RX message 3 of 4-Way Handshake"))
+            a->saw_m3 = 1;
+        else if (strstr(line, "4-Way Handshake failed"))
+            a->psk_failed = 1;
+        else if (strstr(line, "CTRL-EVENT-DISCONNECTED")) {
+            int reason = wifi_log_int_after(line, "reason=");
+            if (reason >= 0)
+                a->disconnect_reason = reason;
+        } else if (strstr(line, "CTRL-EVENT-AUTH-REJECT")) {
+            int status = wifi_log_int_after(line, "status_code=");
+            if (status >= 0)
+                a->auth_reject_status = status;
+        } else if (strstr(line, "CTRL-EVENT-ASSOC-REJECT")) {
+            int status = wifi_log_int_after(line, "status_code=");
+            if (status >= 0)
+                a->assoc_reject_status = status;
+        }
+    }
+    a->log_offset = ftell(f);
+    fclose(f);
+}
+
+/* The stage-aware failure line for a connect that did not complete.
+ * Every branch says what was actually observed and what it rules
+ * in or out — in particular whether the password was ever tested,
+ * which is the question a wrong-password probe is asking. */
+static void wifi_attempt_report(const struct wifi_attempt *a,
+                                const char *ssid)
+{
+    if (a->auth_reject_status >= 0) {
+        printf("error: %s refused authentication (status %d) — the access point rejected the client before association; the password was not tested\n",
+               ssid, a->auth_reject_status);
+        return;
+    }
+    if (a->assoc_reject_status >= 0) {
+        printf("error: %s refused association (status %d) — the access point rejected the association request; the password was not tested\n",
+               ssid, a->assoc_reject_status);
+        return;
+    }
+    if (a->psk_failed || (a->saw_m1 && !a->saw_m3 &&
+                          a->disconnect_reason == 15)) {
+        printf("error: authentication failed for %s — the access point sent the handshake, then ended it (wrong password is the usual cause)\n",
+               ssid);
+        return;
+    }
+    if (a->saw_4way && !a->saw_m1) {
+        printf("error: association timed out (%s) — associated, but the access point never sent EAPOL-Key message 1, so the password was never tested (AP or driver dropping the handshake start; see `sevyn net wifi log`)\n",
+               ssid);
+        return;
+    }
+    if (a->saw_m1 && !a->saw_m3) {
+        printf("error: association timed out (%s) — the handshake stalled waiting for message 3 after message 1 arrived (wrong password is the usual cause)\n",
+               ssid);
+        return;
+    }
+    if (a->saw_m3) {
+        printf("error: association timed out (%s) — the handshake stalled after message 3 (last state %s)\n",
+               ssid, a->last_state[0] ? a->last_state : "unknown");
+        return;
+    }
+    if (a->saw_associating || a->saw_authenticating) {
+        printf("error: association timed out (%s) — authentication/association never completed (last state %s%s%d%s)\n",
+               ssid, a->last_state[0] ? a->last_state : "unknown",
+               a->disconnect_reason >= 0 ? ", disconnect reason " : "",
+               a->disconnect_reason >= 0 ? a->disconnect_reason : 0,
+               a->disconnect_reason >= 0 ? "" : "");
+        return;
+    }
+    printf("error: association timed out (%s) — the access point never answered (last state %s; out of range, or not accepting clients)\n",
+           ssid, a->last_state[0] ? a->last_state : "unknown");
+}
+
 static int cmd_net_wifi_connect(int argc, char **argv)
 {
     if (argc < 5 || argc > 6)
@@ -13296,59 +13442,100 @@ static int cmd_net_wifi_connect(int argc, char **argv)
     if (wpa_cli_ok(iface, "save_config",
                     (const char *[]){"save_config", NULL}) != 0)
         return 1;
+    /* Evidence starts here: log lines from before this attempt
+     * (an earlier connect's disconnect reason) must not be read as
+     * this attempt's verdict. */
+    struct wifi_attempt attempt;
+    memset(&attempt, 0, sizeof(attempt));
+    attempt.log_offset = wifi_log_size();
+    attempt.disconnect_reason = -1;
+    attempt.auth_reject_status = -1;
+    attempt.assoc_reject_status = -1;
     if (wpa_cli_ok(iface, "select_network",
                     (const char *[]){"select_network", id, NULL}) != 0)
         return 1;
     /* Wait for association (up to ~30 s — the host gives connect a
      * 90 s exec deadline: 30 s here + DHCP + margin), then DHCP on
      * the wifi interface — association alone gives no address.
-     * Fail fast on a DISCONNECTED state that follows an attempted
-     * handshake: the supplicant tried (AUTHENTICATING / ASSOCIATING
-     * / 4WAY_HANDSHAKE / GROUP_HANDSHAKE) and the AP ended it, so
-     * waiting out the 30 s only repeats the generic timeout.
-     * `wpa_cli status` exposes no disconnect reason (the reason
-     * only appears in the ctrl event stream, which this CLI does not
-     * read), so the DISCONNECTED transition after an attempt is the
-     * signal — it is usually a wrong password or a rejected security
-     * handshake, and the poll cannot prove which, so the error names
-     * both. A DISCONNECTED before any attempt is not a failure (the
-     * supplicant may not have started yet), and the loop still waits
-     * the full 30 s while the supplicant is in a still-trying
-     * state. */
+     *
+     * The wait reads two sources: `wpa_cli status` for the state
+     * machine's furthest stage, and the supplicant log delta for
+     * the events status cannot express (EAPOL-Key messages 1/3,
+     * AUTH/ASSOC-REJECT status codes, DISCONNECTED reason). The
+     * old loop read status alone and reported every failure as
+     * "association timed out" — including a deliberately wrong
+     * password (Jamaica, 2026-12-13), which proves the error
+     * carried no information about where the attempt died.
+     *
+     * Fail fast only on definitive evidence: an AUTH/ASSOC-REJECT,
+     * the supplicant's own handshake-failed line, a disconnect
+     * reason 15 (4-way handshake timeout — the AP ending a
+     * handshake whose Message 2 MIC did not verify) after Message
+     * 1, or two full attempt->DISCONNECTED cycles. A single
+     * DISCONNECTED is not a verdict: the supplicant retries on its
+     * own, and Jamaica's Message-1-never-arrives failure cycles
+     * through DISCONNECTED too — failing on the first edge would
+     * call that a rejected password, which it is not. */
+    int wait_s = 30;
+    const char *wait_env = getenv("SEVYN_WIFI_CONNECT_WAIT_S");
+    if (wait_env && atoi(wait_env) > 0)
+        wait_s = atoi(wait_env);
     int associated = 0;
-    int attempted = 0;
-    for (int i = 0; i < 30; i++) {
+    int was_attempting = 0;
+    for (int i = 0; i < wait_s; i++) {
         sleep(1);
+        wifi_attempt_scan_log(&attempt);
         char *out = NULL;
-        if (wpa_cli(iface, &out, (const char *[]){"status", NULL}) != 0) {
-            free(out);
-            out = NULL;
-            continue;
-        }
-        char state[64] = "";
-        wpa_status_field_into(out, "wpa_state", state, sizeof(state));
-        if (strcmp(state, "COMPLETED") == 0) {
-            associated = 1;
-            free(out);
-            out = NULL;
-            break;
-        }
-        if (strcmp(state, "AUTHENTICATING") == 0 ||
-            strcmp(state, "ASSOCIATING") == 0 ||
-            strcmp(state, "4WAY_HANDSHAKE") == 0 ||
-            strcmp(state, "GROUP_HANDSHAKE") == 0)
-            attempted = 1;
-        if (attempted && strcmp(state, "DISCONNECTED") == 0) {
-            free(out);
-            out = NULL;
-            printf("error: association rejected for %s — the handshake was refused (wrong password, or the access point rejected the security handshake)\n", ssid);
-            return 1;
+        if (wpa_cli(iface, &out, (const char *[]){"status", NULL}) == 0) {
+            char state[64] = "";
+            wpa_status_field_into(out, "wpa_state", state,
+                                  sizeof(state));
+            if (state[0])
+                snprintf(attempt.last_state,
+                         sizeof(attempt.last_state), "%s", state);
+            wpa_status_field_into(out, "bssid", attempt.bssid,
+                                  sizeof(attempt.bssid));
+            if (strcmp(state, "COMPLETED") == 0)
+                associated = 1;
+            else if (strcmp(state, "AUTHENTICATING") == 0)
+                attempt.saw_authenticating = 1;
+            else if (strcmp(state, "ASSOCIATING") == 0)
+                attempt.saw_associating = 1;
+            else if (strcmp(state, "ASSOCIATED") == 0 ||
+                     strcmp(state, "4WAY_HANDSHAKE") == 0 ||
+                     strcmp(state, "GROUP_HANDSHAKE") == 0)
+                attempt.saw_4way = 1;
+            int attempting = attempt.saw_authenticating ||
+                             attempt.saw_associating ||
+                             attempt.saw_4way;
+            if (was_attempting &&
+                strcmp(state, "DISCONNECTED") == 0) {
+                attempt.disconnect_cycles++;
+                was_attempting = 0;
+            } else if (attempting &&
+                       strcmp(state, "DISCONNECTED") != 0) {
+                was_attempting = 1;
+            }
         }
         free(out);
         out = NULL;
+        if (associated)
+            break;
+        /* One last log read before judging: the definitive event
+         * may have landed after the status poll. */
+        wifi_attempt_scan_log(&attempt);
+        if (attempt.auth_reject_status >= 0 ||
+            attempt.assoc_reject_status >= 0 || attempt.psk_failed ||
+            (attempt.saw_m1 && !attempt.saw_m3 &&
+             attempt.disconnect_reason == 15) ||
+            attempt.disconnect_cycles >= 2) {
+            wifi_attempt_report(&attempt, ssid);
+            return 1;
+        }
     }
     if (!associated) {
-        printf("error: association timed out (%s)\n", ssid);
+        wifi_attempt_scan_log(&attempt);
+        wifi_attempt_report(&attempt, ssid);
         return 1;
     }
     char *dhcp_out = NULL;
