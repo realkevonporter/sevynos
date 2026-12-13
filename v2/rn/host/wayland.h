@@ -21,7 +21,9 @@
 // in the 8px right/bottom edge strips an interactive resize.
 // Double-buffered SHM: two Painters, each with its own wl_buffer; a
 // buffer is only reused after the compositor releases it, so frames
-// never tear. Pointer + keyboard events are forwarded to the host.
+// never tear. Pointer, touch + keyboard events are forwarded to
+// the host — touch (wl_touch) translated onto the pointer path by
+// TouchTranslator (touch-input.h), so a tap presses like a click.
 #pragma once
 
 #include <functional>
@@ -40,6 +42,7 @@
 #include "painter.h"
 #include "resize-coalescer.h"
 #include "text-clipboard.h"
+#include "touch-input.h"
 
 struct xdg_wm_base;
 struct xdg_surface;
@@ -61,6 +64,10 @@ namespace sevyn {
 class Wayland {
  public:
   // Pointer event: type is "enter" | "leave" | "motion" | "button".
+  // Touch arrives here too, translated by TouchTranslator
+  // (touch-input.h): a tap is an enter + a left-button press and
+  // release, a touch past the drag threshold is motion — so the
+  // host and JS see one input path for click and tap alike.
   // button is the Linux input button code (0x110 left, 0x111 right…);
   // pressed is meaningful for button events. modifiers is the Ctrl /
   // Alt / Super(= Meta) / Shift state at the moment of the event
@@ -540,6 +547,28 @@ class Wayland {
                                 uint32_t time, uint32_t axis);
   static void onPointerAxisDiscrete(void* data, wl_pointer* pointer,
                                     uint32_t axis, int32_t discrete);
+  // Touch (tap support): wl_touch down/motion/up/frame/cancel,
+  // fed through touchTranslator_ and re-emitted on the pointer
+  // path by emitTouchEvent. The frame event flushes the coalesced
+  // motion, exactly as onPointerFrame does for the pointer.
+  static void onTouchDown(void* data, wl_touch* touch, uint32_t serial,
+                          uint32_t time, wl_surface* surface, int32_t id,
+                          wl_fixed_t x, wl_fixed_t y);
+  static void onTouchUp(void* data, wl_touch* touch, uint32_t serial,
+                        uint32_t time, int32_t id);
+  static void onTouchMotion(void* data, wl_touch* touch, uint32_t time,
+                            int32_t id, wl_fixed_t x, wl_fixed_t y);
+  static void onTouchFrame(void* data, wl_touch* touch);
+  static void onTouchCancel(void* data, wl_touch* touch);
+  // Deliver one translated touch event on the pointer path:
+  // motion coalesces like pointer motion (motionPending_, flushed
+  // at the touch frame / before a button or leave / at the
+  // dispatch backstop); enter/button/leave first flush any
+  // pending motion so they never overtake it. The pointer
+  // position and the top-edge reveal track the finger, so a tap
+  // at the fullscreen top edge reveals the window controls the
+  // way a pointer move there does.
+  void emitTouchEvent(const TouchTranslator::Event& ev);
   static void onKeyboardKeymap(void* data, wl_keyboard* keyboard,
                                uint32_t format, int32_t fd, uint32_t size);
   static void onKeyboardEnter(void* data, wl_keyboard* keyboard,
@@ -754,6 +783,11 @@ class Wayland {
   bool genesisDead_ = false;
   wl_pointer* pointer_ = nullptr;
   wl_keyboard* keyboard_ = nullptr;
+  // Touch (tap support): the seat's wl_touch, created when the
+  // seat advertises WL_SEAT_CAPABILITY_TOUCH, and the translator
+  // that turns its events into pointer events (touch-input.h).
+  wl_touch* touch_ = nullptr;
+  TouchTranslator touchTranslator_;
 
   std::unique_ptr<Painter> painters_[2];
   wl_buffer* buffers_[2] = {nullptr, nullptr};
