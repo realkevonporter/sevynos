@@ -19,6 +19,11 @@ Coverage:
     lands on the data partition, and the protected partitions are
     byte-identical before/after
   - install without --yes refuses and writes nothing
+  - live-ESP scan: duplicate SEVYNESP/SEVYN_DATA labels with
+    /data on the internal disk still pick the removable stick
+    (even when its ESP is not partition 1), the install target
+    is excluded from the scan, and a scan that finds nothing
+    reports every device checked + why it was rejected
   - status: installed / dual-boot reporting
 
 Run: python3 v2/update/test-install.py
@@ -509,6 +514,130 @@ def main():
         check("whole-disk install removed the Windows partitions",
               "Windows" not in out and "SevynOS ESP" in out,
               out[:300])
+
+        # --- live-ESP scan (2026-12-13 GF65 clean-install fix) ---
+        # The old code tried only partition 1 of the /data disk.
+        # With identical SEVYNESP/SEVYN_DATA labels on the stick
+        # and the internal install, /data can come up internal —
+        # the scan must still find the stick's ESP.
+        ESP_TYPE = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"
+        LINUX_TYPE = "0FC63DAF-8483-4772-8E79-3D69D8477DE4"
+
+        def build_live_disk(name, parts, free_mb=0):
+            """parts: (size_mb, type, fs, label, {guest: bytes})."""
+            disk = td / name
+            total = 2 + sum(x[0] for x in parts) + free_mb
+            with open(disk, "wb") as f:
+                f.truncate(total * 1024 * 1024)
+            run(["sgdisk", "--zap-all", "--clear", str(disk)], expect=0)
+            start = 2048
+            for num, (size_mb, ptype, fs, label, files) in \
+                    enumerate(parts, 1):
+                end = start + size_mb * 2048 - 1
+                run(["sgdisk", f"--new={num}:{start}:{end}",
+                     f"--typecode={num}:{ptype}",
+                     f"--change-name={num}:part{num}", str(disk)],
+                    expect=0)
+                sl = td / f"{name}.slice{num}"
+                with open(sl, "wb") as f:
+                    f.truncate(size_mb * 1024 * 1024)
+                if fs == "vfat":
+                    run(["mkfs.vfat", "-F", "32", "-n", label, str(sl)],
+                        expect=0)
+                    for guest, content in files.items():
+                        host = td / f"{name}.f{num}"
+                        host.write_bytes(content)
+                        run(["mcopy", "-i", str(sl), "-o", str(host),
+                             f"::{guest}"], expect=0)
+                else:
+                    run(["mkfs.ext4", "-q", "-F", "-L", label, str(sl)],
+                        expect=0)
+                run(["dd", f"if={sl}", f"of={disk}", "bs=512",
+                     f"seek={start}", "conv=notrunc", "status=none"],
+                    expect=0)
+                sl.unlink()
+                start = end + 1
+            return disk
+
+        def scan_env(candidates, removable, data_disk):
+            e = dict(env)
+            e["SEVYN_INSTALL_LIVE_ESP_DIR"] = ""
+            e["SEVYN_INSTALL_LIVE_ESP_DISKS"] = ":".join(
+                str(c) for c in candidates)
+            e["SEVYN_INSTALL_REMOVABLE_DISKS"] = ":".join(
+                str(c) for c in removable)
+            e["SEVYN_INSTALL_LIVE_ESP_RETRIES"] = "1"
+            m = td / "mounts-scan"
+            m.write_text(f"{data_disk} /data ext4 rw 0 0\n")
+            e["SEVYN_INSTALL_PROC_MOUNTS"] = str(m)
+            return e
+
+        pair = lambda tag: {"/vmlinuz": tag + b"-kernel\n",
+                            "/initramfs.cpio.gz": tag + b"-initrd\n"}
+        # Internal install: SEVYNESP p1 + SEVYN_DATA p2, and /data
+        # mounted from it (the by-label race). Stick: SEVYN_DATA
+        # p1, SEVYNESP p2 (ESP is NOT partition 1), removable.
+        d_internal = build_live_disk("internal.img", [
+            (64, ESP_TYPE, "vfat", "SEVYNESP", pair(b"internal")),
+            (64, LINUX_TYPE, "ext4", "SEVYN_DATA", {}),
+        ])
+        d_stick = build_live_disk("stick.img", [
+            (64, LINUX_TYPE, "ext4", "SEVYN_DATA", {}),
+            (64, ESP_TYPE, "vfat", "SEVYNESP", pair(b"stick")),
+        ])
+        d_target1 = build_disk("scan-target1.img", "windows-free")
+        e = scan_env([d_internal, d_stick, d_target1], [d_stick],
+                     d_internal)
+        r = run([str(sevyn), "install", "install", "--disk",
+                 str(d_target1), "--yes"], env=e)
+        check("live-ESP scan picks the removable stick over the "
+              "identical-label internal ESP (/data internal, stick "
+              "ESP not partition 1)",
+              r.returncode == 0 and
+              f"live-esp: using {d_stick} partition 2" in r.stdout and
+              esp_file(d_target1, 3, "/vmlinuz") == b"stick-kernel\n",
+              f"rc={r.returncode} out={r.stdout[:300]} "
+              f"err={r.stderr[:500]}")
+
+        # The install target is excluded even when it would win:
+        # it is removable with a SEVYNESP pair (score 56) while
+        # the stick here is non-removable and only carries the
+        # /data bonus (35) — without exclusion the target's own
+        # ESP, about to be replaced, would supply the pair.
+        # (/data cannot sit on the target: boot-disk protection
+        # refuses that install before the scan ever runs.)
+        d_target2 = build_live_disk("scan-target2.img", [
+            (64, ESP_TYPE, "vfat", "SEVYNESP", pair(b"target")),
+        ], free_mb=4096)
+        e = scan_env([d_target2, d_stick], [d_target2], d_stick)
+        r = run([str(sevyn), "install", "install", "--disk",
+                 str(d_target2), "--target", "free", "--yes"], env=e)
+        check("live-ESP scan excludes the install target",
+              r.returncode == 0 and
+              "skipped (install target)" in r.stderr and
+              f"live-esp: using {d_stick} partition 2" in r.stdout and
+              esp_file(d_target2, 2, "/vmlinuz") == b"stick-kernel\n",
+              f"rc={r.returncode} out={r.stdout[:300]} "
+              f"err={r.stderr[:500]}")
+
+        # Nothing usable: the error names every device scanned and
+        # why it was rejected — never the old bare generic line.
+        d_broken = build_live_disk("broken-esp.img", [
+            (64, ESP_TYPE, "vfat", "SEVYNESP",
+             {"/vmlinuz": b"lonely-kernel\n"}),
+        ])
+        d_target3 = build_disk("scan-target3.img", "windows-free")
+        e = scan_env([d_broken, d_target3], [d_broken], d_broken)
+        r = run([str(sevyn), "install", "install", "--disk",
+                 str(d_target3), "--yes"], env=e)
+        check("live-ESP scan failure lists scanned devices + reasons",
+              r.returncode != 0 and
+              "live-esp scan:" in r.stderr and
+              "rejected: /initramfs.cpio.gz missing" in r.stderr and
+              "skipped (install target)" in r.stderr and
+              "(boot ESP not found)" not in r.stderr,
+              f"rc={r.returncode} out={r.stdout[:200]} "
+              f"err={r.stderr[:600]}")
 
     failed = [c for c in CHECKS if not c[1]]
     print(f"\n{len(CHECKS) - len(failed)}/{len(CHECKS)} install checks passed")

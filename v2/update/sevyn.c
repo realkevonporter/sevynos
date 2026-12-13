@@ -18514,10 +18514,265 @@ static int inst_esp_copy(inst_part_io *io, char **srcs, int nsrcs,
     return rc == 0 ? 0 : -1;
 }
 
-/* Copy the live kernel + initramfs into tmpdir. In-guest, they come
- * from the boot disk's ESP (mounted read-only); in host tests, from
- * SEVYN_INSTALL_LIVE_ESP_DIR. */
-static int inst_live_kernel(char *tmpdir, size_t cap)
+/* Copy the live kernel + initramfs into tmpdir.
+ *
+ * Robust live-ESP scan (2026-12-13, GF65 clean-install failure):
+ * the old code tried exactly one place — partition 1 of the disk
+ * backing /data. On a machine that already has SevynOS installed
+ * internally, the stick and the internal disk carry IDENTICAL
+ * labels (SEVYNESP + SEVYN_DATA) and the stick's grub.cfg has no
+ * sevyn.data=PARTUUID= pin, so init mounts /data by label and can
+ * land on the INTERNAL data partition (by-label race / slow USB
+ * enumeration). Partition 1 of that disk is then the internal ESP
+ * (or, after a wipe/replace layout, not an ESP at all), the pair
+ * check fails, and the installer reported a bare "(boot ESP not
+ * found)" with no hint which devices were even looked at.
+ *
+ * Now: scan every disk (never the install target — its ESP is
+ * about to be replaced/wiped), consider every partition labelled
+ * SEVYNESP plus every vfat ESP-type partition, require the
+ * /vmlinuz + /initramfs.cpio.gz pair at the root, and prefer the
+ * live medium: removable first (the boot stick), then the disk
+ * backing /data, then an exact SEVYNESP label. Duplicate labels
+ * therefore resolve to the stick even when /data came up on the
+ * internal disk, and an ESP that is not partition 1 still counts.
+ * Every scanned device and rejection reason is printed, so a
+ * failure says what was seen instead of guessing. The scan
+ * retries a few times for slow USB enumeration. Host tests drive
+ * the same scan against image files via
+ * SEVYN_INSTALL_LIVE_ESP_DISKS (colon-separated disk list) and
+ * SEVYN_INSTALL_REMOVABLE_DISKS (which of them are removable);
+ * in-guest both are unset and /sys/block + sysfs decide. The
+ * SEVYN_INSTALL_LIVE_ESP_DIR shortcut (a plain directory holding
+ * the pair) still wins when set, as before. */
+
+static int inst_same_disk(const char *a, const char *b)
+{
+    if (!a || !b || !a[0] || !b[0])
+        return 0;
+    if (strcmp(a, b) == 0)
+        return 1;
+    char ra[PATH_MAX], rb[PATH_MAX];
+    if (realpath(a, ra) != NULL && realpath(b, rb) != NULL)
+        return strcmp(ra, rb) == 0;
+    return 0;
+}
+
+/* Is `value` in the colon-separated env list `name`? Returns 1/0,
+ * or -1 when the variable is unset/empty (caller falls back to
+ * the real sysfs answer). */
+static int inst_env_list_has(const char *name, const char *value)
+{
+    const char *list = getenv(name);
+    if (!list || !list[0])
+        return -1;
+    char buf[4096];
+    snprintf(buf, sizeof(buf), "%s", list);
+    char *save = NULL;
+    char *tok = strtok_r(buf, ":", &save);
+    while (tok) {
+        if (inst_same_disk(tok, value))
+            return 1;
+        tok = strtok_r(NULL, ":", &save);
+    }
+    return 0;
+}
+
+/* Copy /vmlinuz + /initramfs.cpio.gz off a candidate ESP into a
+ * fresh temp dir. Real disk: mount vfat read-only and cp (mtools
+ * cannot open NVMe partition devices — see inst_mount_vfat).
+ * Image file: mcopy out of the partition slice (host tests). */
+static int inst_live_copy_pair(const inst_disk *d, const inst_part *p,
+                               char *tmpdir, size_t cap)
+{
+    char td[256];
+    snprintf(td, sizeof(td), "/tmp/sevyn-live-kern-%d", (int)getpid());
+    if (mkdir(td, 0755) != 0 && errno != EEXIST)
+        return -1;
+    char k2[PATH_MAX], i2[PATH_MAX];
+    snprintf(k2, sizeof(k2), "%s/vmlinuz", td);
+    snprintf(i2, sizeof(i2), "%s/initramfs.cpio.gz", td);
+    int ok = 0;
+    if (d->is_file) {
+        char esp[512];
+        inst_esp_arg(d, p, esp, sizeof(esp));
+        char *cp1[] = {"mcopy", "-i", esp, "-o", "::/vmlinuz", k2, NULL};
+        char *cp2[] = {"mcopy", "-i", esp, "-o",
+                       "::/initramfs.cpio.gz", i2, NULL};
+        ok = inst_run_quiet(cp1) == 0 && inst_run_quiet(cp2) == 0;
+    } else {
+        char dev[256];
+        inst_part_path(d->disk, p->num, dev, sizeof(dev));
+        char mnt[256];
+        snprintf(mnt, sizeof(mnt), "/tmp/sevyn-live-esp-%d",
+                 (int)getpid());
+        if (inst_mount_vfat(dev, mnt, 1) == 0) {
+            char k[PATH_MAX], i[PATH_MAX];
+            snprintf(k, sizeof(k), "%s/vmlinuz", mnt);
+            snprintf(i, sizeof(i), "%s/initramfs.cpio.gz", mnt);
+            char *cp1[] = {"/bin/busybox", "cp", k, k2, NULL};
+            char *cp2[] = {"/bin/busybox", "cp", i, i2, NULL};
+            ok = inst_run_quiet(cp1) == 0 && inst_run_quiet(cp2) == 0;
+            inst_umount(mnt);
+        }
+    }
+    if (!ok || !inst_is_file(k2) || !inst_is_file(i2))
+        return -1;
+    snprintf(tmpdir, cap, "%s", td);
+    return 0;
+}
+
+static int inst_live_scan_once(const char *exclude_disk, char *tmpdir,
+                               size_t cap)
+{
+    /* Disk list: the test override, else every whole disk in
+     * /sys/block (partitions live under their disk there, loop/ram
+     * are never a boot stick). Sorted for a deterministic scan. */
+    char disks[64][256];
+    int ndisks = 0;
+    const char *override = getenv("SEVYN_INSTALL_LIVE_ESP_DISKS");
+    if (override && override[0]) {
+        char buf[4096];
+        snprintf(buf, sizeof(buf), "%s", override);
+        char *save = NULL;
+        char *tok = strtok_r(buf, ":", &save);
+        while (tok && ndisks < 64) {
+            snprintf(disks[ndisks], sizeof(disks[0]), "%s", tok);
+            ndisks++;
+            tok = strtok_r(NULL, ":", &save);
+        }
+    } else {
+        DIR *dir = opendir("/sys/block");
+        if (dir) {
+            struct dirent *e;
+            while ((e = readdir(dir)) != NULL && ndisks < 64) {
+                const char *n = e->d_name;
+                if (strncmp(n, "sd", 2) != 0 &&
+                    strncmp(n, "nvme", 4) != 0 &&
+                    strncmp(n, "vd", 2) != 0 &&
+                    strncmp(n, "mmcblk", 6) != 0 &&
+                    strncmp(n, "xvd", 3) != 0 &&
+                    strncmp(n, "hd", 2) != 0)
+                    continue;
+                snprintf(disks[ndisks], sizeof(disks[0]), "/dev/%.240s", n);
+                ndisks++;
+            }
+            closedir(dir);
+        }
+        for (int a = 0; a < ndisks; a++)
+            for (int b = a + 1; b < ndisks; b++)
+                if (strcmp(disks[a], disks[b]) > 0) {
+                    char swap[256];
+                    snprintf(swap, sizeof(swap), "%s", disks[a]);
+                    snprintf(disks[a], sizeof(disks[0]), "%s", disks[b]);
+                    snprintf(disks[b], sizeof(disks[0]), "%s", swap);
+                }
+    }
+    char boot[256] = "";
+    inst_boot_disk(boot, sizeof(boot)); /* may stay "" — scan anyway */
+
+    inst_disk best_disk;
+    int best_part = -1;
+    int best_score = -1;
+    memset(&best_disk, 0, sizeof(best_disk));
+    for (int di = 0; di < ndisks; di++) {
+        const char *disk = disks[di];
+        if (exclude_disk && inst_same_disk(disk, exclude_disk)) {
+            fprintf(stderr,
+                    "live-esp scan: %s skipped (install target)\n",
+                    disk);
+            continue;
+        }
+        inst_disk d;
+        if (inst_probe_disk(disk, &d) != 0) {
+            fprintf(stderr,
+                    "live-esp scan: %s unreadable (no GPT/size)\n",
+                    disk);
+            continue;
+        }
+        int rem_override =
+            inst_env_list_has("SEVYN_INSTALL_REMOVABLE_DISKS", disk);
+        if (rem_override >= 0)
+            d.removable = rem_override;
+        int is_data_disk = boot[0] && inst_same_disk(disk, boot);
+        int considered = 0;
+        for (int pi = 0; pi < d.nparts; pi++) {
+            const inst_part *p = &d.parts[pi];
+            int labelled = strcmp(p->label, "SEVYNESP") == 0;
+            if (!labelled &&
+                !(p->is_esp && strcmp(p->fs, "vfat") == 0))
+                continue;
+            considered++;
+            char dev[256];
+            if (d.is_file)
+                snprintf(dev, sizeof(dev), "%.240s partition %d", disk,
+                         p->num);
+            else
+                inst_part_path(disk, p->num, dev, sizeof(dev));
+            int has_k = inst_fat_has(&d, p, "::/vmlinuz");
+            int has_i = inst_fat_has(&d, p, "::/initramfs.cpio.gz");
+            if (!has_k || !has_i) {
+                fprintf(stderr,
+                        "live-esp scan: %s label=%s removable=%s "
+                        "data-disk=%s rejected: %s%s missing at ESP "
+                        "root\n",
+                        dev, p->label[0] ? p->label : "(none)",
+                        d.removable ? "yes" : "no",
+                        is_data_disk ? "yes" : "no",
+                        has_k ? "" : "/vmlinuz ",
+                        has_i ? "" : "/initramfs.cpio.gz");
+                continue;
+            }
+            /* Prefer the live medium over an identical-label
+             * internal install: removable >> /data disk > exact
+             * label > ESP type > partition 1. */
+            int score = (d.removable ? 40 : 0) +
+                        (is_data_disk ? 20 : 0) + (labelled ? 10 : 0) +
+                        (p->is_esp ? 5 : 0) + (p->num == 1 ? 1 : 0);
+            fprintf(stderr,
+                    "live-esp scan: %s label=%s removable=%s "
+                    "data-disk=%s has kernel+initramfs (score %d)\n",
+                    dev, p->label[0] ? p->label : "(none)",
+                    d.removable ? "yes" : "no",
+                    is_data_disk ? "yes" : "no", score);
+            if (score > best_score) {
+                best_score = score;
+                best_disk = d;
+                best_part = pi;
+            }
+        }
+        if (!considered)
+            fprintf(stderr,
+                    "live-esp scan: %s removable=%s data-disk=%s "
+                    "rejected: no SEVYNESP-labelled or vfat ESP "
+                    "partition\n",
+                    disk, d.removable ? "yes" : "no",
+                    is_data_disk ? "yes" : "no");
+    }
+    if (best_part < 0)
+        return -1;
+    const inst_part *p = &best_disk.parts[best_part];
+    char dev[256];
+    if (best_disk.is_file)
+        snprintf(dev, sizeof(dev), "%.240s partition %d", best_disk.disk,
+                 p->num);
+    else
+        inst_part_path(best_disk.disk, p->num, dev, sizeof(dev));
+    if (inst_live_copy_pair(&best_disk, p, tmpdir, cap) != 0) {
+        fprintf(stderr,
+                "live-esp scan: %s chosen but copying the kernel "
+                "+ initramfs out failed\n",
+                dev);
+        return -1;
+    }
+    printf("live-esp: using %s (label %s, removable %s)\n", dev,
+           p->label[0] ? p->label : "(none)",
+           best_disk.removable ? "yes" : "no");
+    return 0;
+}
+
+static int inst_live_kernel(char *tmpdir, size_t cap,
+                            const char *exclude_disk)
 {
     const char *dir = inst_live_esp_dir();
     if (dir[0]) {
@@ -18529,44 +18784,29 @@ static int inst_live_kernel(char *tmpdir, size_t cap)
         snprintf(tmpdir, cap, "%s", dir);
         return 0;
     }
-    char boot[256] = "";
-    if (inst_boot_disk(boot, sizeof(boot)) != 0)
-        return -1;
-    /* The boot ESP is partition 1 of the boot disk (USB layout).
-     * Mount it and test for the files directly: an mdir pre-check
-     * cannot open an NVMe partition device (mtools CHS geometry
-     * validation fails on it), but the kernel's vfat driver can. */
-    char esp_dev[256];
-    inst_part_path(boot, 1, esp_dev, sizeof(esp_dev));
-    char mnt[256];
-    snprintf(mnt, sizeof(mnt), "/tmp/sevyn-live-esp-%d", (int)getpid());
-    if (inst_mount_vfat(esp_dev, mnt, 1) != 0)
-        return -1;
-    char k[PATH_MAX], i[PATH_MAX];
-    snprintf(k, sizeof(k), "%s/vmlinuz", mnt);
-    snprintf(i, sizeof(i), "%s/initramfs.cpio.gz", mnt);
-    int ok = inst_is_file(k) && inst_is_file(i);
-    if (ok) {
-        /* Copy out, then unmount: the temp copies are what the
-         * staging steps read. */
-        char td[256];
-        snprintf(td, sizeof(td), "/tmp/sevyn-live-kern-%d", (int)getpid());
-        if (mkdir(td, 0755) != 0 && errno != EEXIST)
-            ok = 0;
-        else {
-            char k2[PATH_MAX], i2[PATH_MAX];
-            snprintf(k2, sizeof(k2), "%s/vmlinuz", td);
-            snprintf(i2, sizeof(i2), "%s/initramfs.cpio.gz", td);
-            char *cp1[] = {"/bin/busybox", "cp", k, k2, NULL};
-            char *cp2[] = {"/bin/busybox", "cp", i, i2, NULL};
-            if (inst_run_quiet(cp1) != 0 || inst_run_quiet(cp2) != 0)
-                ok = 0;
-            else
-                snprintf(tmpdir, cap, "%s", td);
-        }
+    /* Slow USB enumeration can leave the stick absent from
+     * /sys/block for a moment; rescan a few times before giving
+     * up (tests set SEVYN_INSTALL_LIVE_ESP_RETRIES=1). */
+    int retries = 3;
+    const char *r = getenv("SEVYN_INSTALL_LIVE_ESP_RETRIES");
+    if (r && r[0]) {
+        retries = atoi(r);
+        if (retries < 1)
+            retries = 1;
+        if (retries > 10)
+            retries = 10;
     }
-    inst_umount(mnt);
-    return ok ? 0 : -1;
+    for (int attempt = 0; attempt < retries; attempt++) {
+        if (attempt > 0) {
+            struct timespec nap = {1, 0};
+            nanosleep(&nap, NULL);
+            fprintf(stderr, "live-esp scan: retry %d/%d\n",
+                    attempt + 1, retries);
+        }
+        if (inst_live_scan_once(exclude_disk, tmpdir, cap) == 0)
+            return 0;
+    }
+    return -1;
 }
 
 /* Installer v2: the boot menu carries a chainload entry for every
@@ -18902,10 +19142,13 @@ static int cmd_install_install(const char *disk_arg, const char *target,
             return 1;
         }
     char kern_dir[PATH_MAX] = "";
-    if (inst_live_kernel(kern_dir, sizeof(kern_dir)) != 0) {
+    if (inst_live_kernel(kern_dir, sizeof(kern_dir), disk_arg) != 0) {
         fprintf(stderr,
-                "error: cannot find the live kernel + initramfs "
-                "(boot ESP not found)\n");
+                "error: cannot find the live kernel + initramfs — "
+                "no SEVYNESP/ESP partition outside the install "
+                "target carries /vmlinuz + /initramfs.cpio.gz "
+                "(see the live-esp scan lines above for every "
+                "device checked and why it was rejected)\n");
         return 1;
     }
     char **mods = NULL;
