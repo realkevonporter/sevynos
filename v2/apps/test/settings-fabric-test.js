@@ -2,7 +2,7 @@
 //
 // Pins the parts of the Settings RN rebuild that must not drift:
 // the manifest (fabric renderer, cli.exec + status.read,
-// singleInstance), the 19-pane nav in its 5 groups, the
+// singleInstance), the 21-pane nav in its 5 groups, the
 // `settings.section` deep-link key, the AppRegistry identity, and
 // the secret-field coverage — every API-key/password field goes
 // through SecretField (eye toggle, masked by default) and no raw
@@ -41,7 +41,7 @@ assert(
 const settings = read(path.join(dir, "Settings.tsx"));
 const secret = read(path.join(dir, "SecretField.tsx"));
 
-// 19 panes, 5 groups, in the reconciler order.
+// 21 panes, 5 groups, in the reconciler order.
 const paneIds = [
   "about",
   "datetime",
@@ -62,6 +62,8 @@ const paneIds = [
   "accounts",
   "storage",
   "accessibility",
+  "language",
+  "keyboard",
 ];
 for (const id of paneIds) {
   assert(settings.includes('id: "' + id + '"'), "nav carries pane " + id);
@@ -159,3 +161,44 @@ assert(settings.includes('"sevyn id signout"'), "accounts sign-out verb");
 
 // Storage pane (gap unit 47): disk usage through the CLI.
 assert(settings.includes('"sevyn storage status"'), "storage reads sevyn storage status");
+
+// Remaining sections (2026-12-12): Accessibility is a real pane
+// (six onboarding toggles), Privacy carries its four toggles,
+// Language & Region + Keyboard panes exist, Power shows battery.
+// No placeholder copy survives.
+assert(
+  !settings.includes("Accessibility is not available yet"),
+  "accessibility placeholder gone",
+);
+for (const key of [
+  "accessibilityScreenReader",
+  "accessibilityMagnifier",
+  "accessibilityHighContrast",
+  "accessibilityStickyKeys",
+  "accessibilitySlowKeys",
+  "accessibilityBounceKeys",
+  "privacyCrashReports",
+  "privacyUsageAnalytics",
+  "privacyLocationServices",
+  "privacyPersonalizedSuggestions",
+]) {
+  assert(settings.includes('key: "' + key + '"'), "toggle key " + key);
+}
+for (const label of [
+  'label: "Language & Region"',
+  'label: "Keyboard"',
+  '"Screen Reader"',
+  '"Sticky Keys"',
+  '"Crash Reports"',
+  '"Location Services"',
+]) {
+  assert(settings.includes(label), "pane copy " + label);
+}
+assert(
+  settings.includes('statusSnapshot["battery"]'),
+  "power pane reads battery status key",
+);
+assert(
+  settings.includes('"sevyn settings set " + key'),
+  "toggle/choice writes go through sevyn settings set",
+);

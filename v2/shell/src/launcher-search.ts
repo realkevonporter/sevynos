@@ -177,8 +177,20 @@ export const SETTING_TARGETS: Array<{
   {
     id: "accessibility",
     title: "Accessibility",
-    keywords: ["accessibility", "text scaling", "contrast"],
+    keywords: ["accessibility", "screen reader", "magnifier", "contrast", "sticky keys"],
     pane: "accessibility",
+  },
+  {
+    id: "language-region",
+    title: "Language & Region",
+    keywords: ["language", "region", "locale", "formats"],
+    pane: "language",
+  },
+  {
+    id: "keyboard",
+    title: "Keyboard",
+    keywords: ["keyboard", "layout", "dvorak", "colemak"],
+    pane: "keyboard",
   },
 ];
 
