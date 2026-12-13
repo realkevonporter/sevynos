@@ -91,11 +91,49 @@ function ScreenOverlay(props) {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hidden]);
+  const detents = props.sheetAllowedDetents;
+  const isSheet =
+    (props.stackPresentation === "formSheet" || props.stackPresentation === "modal") &&
+    Array.isArray(detents) &&
+    detents.length > 0;
+  const fraction = isSheet
+    ? Math.max(0.1, Math.min(1, Math.max.apply(null, detents)))
+    : 1;
+  const sheetStyle =
+    fraction < 1
+      ? {
+          position: "absolute",
+          left: 0,
+          right: 0,
+          bottom: 0,
+          height: Math.round(fraction * 100) + "%",
+          borderTopLeftRadius: props.sheetCornerRadius || 16,
+          borderTopRightRadius: props.sheetCornerRadius || 16,
+          overflow: "hidden",
+        }
+      : ABSOLUTE_FILL;
+  const grabber =
+    isSheet && props.sheetGrabberVisible
+      ? React.createElement(View, {
+          key: "__sevyn-grabber",
+          style: {
+            position: "absolute",
+            top: 6,
+            alignSelf: "center",
+            width: 40,
+            height: 5,
+            borderRadius: 3,
+            backgroundColor: "rgba(128,128,128,0.6)",
+            zIndex: 10,
+          },
+        })
+      : null;
   return React.createElement(
     View,
     {
-      style: [ABSOLUTE_FILL, props.style, hidden ? { display: "none" } : null],
+      style: [sheetStyle, props.style, hidden ? { display: "none" } : null],
     },
+    grabber,
     props.children,
   );
 }
@@ -185,11 +223,18 @@ function HeaderPassthrough(props) {
 }
 
 function screensEnabled() {
+  // Stay false: navigators then render their own JS header +
+  // MaybeScreen plain-View fallback, while ScreenStack above
+  // still provides real stack layout. Flipping true would hand
+  // headers to HeaderPassthrough and lose them.
   return false;
 }
 
 function enableScreens() {
-  // No-op: there is no native screens implementation on SevynOS.
+  // No-op by design (see screensEnabled).
+}
+function enableFreeze() {
+  // Freeze (react-freeze) not implemented; screens stay mounted.
 }
 
 // Feature flags (react-native-screens 4.26.2 shape, same defaults):
@@ -241,6 +286,7 @@ module.exports = {
   SearchBar: HeaderPassthrough,
   screensEnabled,
   enableScreens,
+  enableFreeze,
   featureFlags,
   compatibilityFlags,
   isSearchBarAvailableForCurrentPlatform,
