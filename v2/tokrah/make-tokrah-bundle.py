@@ -94,7 +94,7 @@ def main():
         "glyph": "T",
         "system": False,
         "protected": False,
-        "permissions": ["cli.exec"],
+        "permissions": ["cli.exec", "camera"],
         "bundleHash": sha256_hex(hbc),
     }
     if args.renderer == "fabric":
