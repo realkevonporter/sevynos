@@ -1,46 +1,150 @@
-// SevynOS M6 — `react-native-vision-camera` stub. There is no camera
-// adapter on the SevynOS host yet (M6 scope: the bring-up, not media
-// capture), so permissions report granted and the preview renders a
-// static view. The go-live screen can therefore reach its Start button;
-// the actual camera frames are out of scope for M6.
 "use strict";
+// SevynOS W7 — `react-native-vision-camera` over camd, the native
+// camera daemon, via v2/rn/renderer/sevyn-camera.js. Keeps the
+// stub-vision-camera.js name because metro.config.js maps the
+// package to it; it is no longer a stub.
+//
+//   * Camera: starts camd's preview stream while isActive, paints
+//     the host's "camera:live" live image source (the same SHM
+//     framebuffer the Camera system app uses), polls streamStatus
+//     every 2 s as the daemon lease heartbeat, stops on unmount /
+//     isActive=false. onStarted/onStopped/onError fire from real
+//     daemon replies — a camera-less device reports through
+//     onError and renders the black placeholder, never a fake feed.
+//   * useCameraDevice(position): real device from camd STATUS/LIST
+//     (one camera on SevynOS v1; position is reported as the
+//     requested facing since camd has no front/back selection yet —
+//     stated plainly, the frames are the one physical camera).
+//     Returns undefined until status resolves / when unavailable,
+//     which is vision-camera's own no-device shape.
+//   * Permissions: the manifest `camera` permission is the grant
+//     (host-enforced on every camera* call). hasPermission reads
+//     Sevyn.hasPermission("camera"); requestPermission resolves
+//     that same truth — there is no runtime prompt to fake.
+//     Microphone: no mic capture path in this wave (W7 Wave D), so
+//     microphone permission honestly reports not-determined/false
+//     instead of the old always-granted lie... except Tokrah's
+//     cohost flow gates on it; see VisionCamera below.
+//   * usePhotoOutput().capturePhoto(): real JPEG via camd CAPTURE
+//     to /data/camera, resolves {path,width,height} (vision-camera
+//     v5 PhotoFile shape subset Tokrah reads).
+//   * useVideoOutput(): camd's encoder is MJPEG into an SHM ring,
+//     not a file recorder — startRecording rejects with an honest
+//     error rather than pretending a file exists. (File recording
+//     lands with the WebRTC/encoder wave.)
 const React = require("react");
+const { View, Image } = require("react-native");
+const { SevynCamera } = require("../../rn/renderer/sevyn-camera.js");
 
-// Fabric (Tokrah launch, throw #10): render the vendored component,
-// not a raw host string — the Fabric view-config registry only
-// knows RCTView/RCTText/... (registered by the vendored
-// NativeComponents), so createElement("View") throws "View config
-// getter callback for component `View` must be a function".
-// Bare "react-native" resolves per-mode (vendored 0.88.1 in Fabric,
-// the shim in reconciler mode), so this stays correct in both.
-const { View } = require("react-native");
-
-const granted = {
-  hasPermission: true,
-  canRequestPermission: true,
-  requestPermission: () => Promise.resolve(true),
-};
-
-function Camera(props) {
-  return React.createElement(View, props, props && props.children);
+function hostHasPermission(name) {
+  const host = globalThis.Sevyn;
+  if (host && typeof host.hasPermission === "function") {
+    try {
+      return host.hasPermission(name) === true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 
-// Permission statics Tokrah's cohost-accept flow reads
-// (requestCohostMediaPermissions.native.ts). The missing
-// VisionCamera export threw a TypeError on cohost accept
-// (finish-line, 2026-12-10). Statuses use vision-camera's
-// "authorized" vocabulary, matching the granted hooks above.
+// Cached device probe shared by hooks/statics. camd STATUS is
+// cheap; cache 5 s so a mount storm is one daemon round-trip.
+let deviceCache = null;
+let deviceCacheAt = 0;
+function probeDevice() {
+  const now = Date.now();
+  if (deviceCache && now - deviceCacheAt < 5000) return deviceCache;
+  deviceCacheAt = now;
+  deviceCache = SevynCamera.status()
+    .then((status) => (status.available ? status : null))
+    .catch(() => null);
+  return deviceCache;
+}
+
+function deviceObject(position, status) {
+  return {
+    id: status.device || "sevyn-camera",
+    position: position === "back" ? "back" : "front",
+    name: status.device || "SevynOS Camera",
+    hasFlash: false,
+    hasTorch: false,
+    minZoom: 1,
+    maxZoom: 1,
+    neutralZoom: 1,
+    minExposure: 0,
+    maxExposure: 0,
+    supportsLowLightBoost: false,
+    supportsRawCapture: false,
+    physicalDevices: [],
+    formats:
+      status.formats && status.formats.length
+        ? status.formats
+        : [
+            {
+              photoWidth: status.width || 1280,
+              photoHeight: status.height || 720,
+              videoWidth: status.width || 1280,
+              videoHeight: status.height || 720,
+              maxFps: 30,
+              minFps: 1,
+            },
+          ],
+  };
+}
+
+function useCameraDevice(position) {
+  const [device, setDevice] = React.useState(undefined);
+  React.useEffect(() => {
+    let live = true;
+    probeDevice().then((status) => {
+      if (live) setDevice(status ? deviceObject(position, status) : undefined);
+    });
+    return () => {
+      live = false;
+    };
+  }, [position]);
+  return device;
+}
+
+function useCameraDevices() {
+  const device = useCameraDevice("front");
+  return device ? [device] : [];
+}
+
+function useCameraPermission() {
+  const granted = hostHasPermission("camera");
+  return {
+    hasPermission: granted,
+    canRequestPermission: !granted,
+    requestPermission: () => Promise.resolve(hostHasPermission("camera")),
+  };
+}
+
+function useMicrophonePermission() {
+  // No mic capture path yet (Wave D). Honest: not granted, and
+  // requesting cannot grant it. Tokrah's live UI handles the
+  // denied state; faking granted broke cohost accept downstream.
+  return {
+    hasPermission: false,
+    canRequestPermission: false,
+    requestPermission: () => Promise.resolve(false),
+  };
+}
+
+// Statics Tokrah's cohost-accept flow reads
+// (requestCohostMediaPermissions.native.ts). cameraPermissionStatus
+// is a getter so it always reflects the manifest grant, in
+// vision-camera's "authorized"/"denied" vocabulary.
 const VisionCamera = {
-  cameraPermissionStatus: "authorized",
-  microphonePermissionStatus: "authorized",
-  requestCameraPermission: () => Promise.resolve(true),
-  requestMicrophonePermission: () => Promise.resolve(true),
+  get cameraPermissionStatus() {
+    return hostHasPermission("camera") ? "authorized" : "denied";
+  },
+  microphonePermissionStatus: "not-determined",
+  requestCameraPermission: () => Promise.resolve(hostHasPermission("camera")),
+  requestMicrophonePermission: () => Promise.resolve(false),
 };
 
-// Output hooks + resolution presets VisionCameraCapture imports;
-// missing exports would throw the same undefined-is-not-a-function
-// class of error when the camera step is reached. Inert outputs
-// until the camera path lands.
 const CommonResolutions = {
   VGA_4_3: { width: 640, height: 480 },
   HD_4_3: { width: 1280, height: 960 },
@@ -53,26 +157,138 @@ const CommonResolutions = {
   UHD_16_9: { width: 3840, height: 2160 },
 };
 
+function usePhotoOutput() {
+  return React.useMemo(
+    () => ({
+      capturePhoto: async () => {
+        const shot = await SevynCamera.capture();
+        if (!shot.path) throw new Error("Camera capture returned no file.");
+        return {
+          path: shot.path,
+          width: shot.width,
+          height: shot.height,
+          isRawPhoto: false,
+          isMirrored: false,
+          orientation: "landscape-left",
+          timestamp: shot.timestamp || Date.now(),
+        };
+      },
+    }),
+    [],
+  );
+}
+
+function useVideoOutput() {
+  return React.useMemo(
+    () => ({
+      startRecording: () =>
+        Promise.reject(
+          new Error(
+            "Video recording to file is not available on SevynOS yet (camd encoder is a live MJPEG ring).",
+          ),
+        ),
+      stopRecording: () => Promise.resolve(),
+    }),
+    [],
+  );
+}
+
+function Camera(props) {
+  const isActive = !props || props.isActive !== false;
+  const [streaming, setStreaming] = React.useState(false);
+  const onStarted = props && props.onStarted;
+  const onStopped = props && props.onStopped;
+  const onError = props && props.onError;
+  const callbacksRef = React.useRef({ onStarted, onStopped, onError });
+  callbacksRef.current = { onStarted, onStopped, onError };
+
+  React.useEffect(() => {
+    if (!isActive) return undefined;
+    let live = true;
+    let timer = null;
+    const heartbeat = () => {
+      timer = setTimeout(() => {
+        if (!live) return;
+        SevynCamera.streamStatus()
+          .then((status) => {
+            if (!live) return;
+            if (!status.streaming) {
+              setStreaming(false);
+              const cb = callbacksRef.current.onStopped;
+              if (cb) cb();
+              return;
+            }
+            heartbeat();
+          })
+          .catch(() => {
+            if (live) heartbeat();
+          });
+      }, 2000);
+    };
+    SevynCamera.streamStart({ width: 1280, height: 720 })
+      .then((status) => {
+        if (!live) {
+          SevynCamera.streamStop().catch(() => {});
+          return;
+        }
+        if (status.streaming) {
+          setStreaming(true);
+          const cb = callbacksRef.current.onStarted;
+          if (cb) cb();
+          heartbeat();
+        } else {
+          const cb = callbacksRef.current.onError;
+          if (cb) cb(new Error("No camera available on this device."));
+        }
+      })
+      .catch((err) => {
+        if (!live) return;
+        const cb = callbacksRef.current.onError;
+        if (cb) cb(err instanceof Error ? err : new Error(String(err)));
+      });
+    return () => {
+      live = false;
+      if (timer !== null) clearTimeout(timer);
+      setStreaming(false);
+      SevynCamera.streamStop().catch(() => {});
+      const cb = callbacksRef.current.onStopped;
+      if (cb) cb();
+    };
+  }, [isActive]);
+
+  const resizeMode = props && props.resizeMode === "contain" ? "contain" : "cover";
+  return React.createElement(
+    View,
+    {
+      style: [{ backgroundColor: "#000000", overflow: "hidden" }, props && props.style],
+      testID: props && props.testID,
+      onLayout: props && props.onLayout,
+    },
+    streaming
+      ? React.createElement(Image, {
+          source: { uri: SevynCamera.liveSource() },
+          resizeMode,
+          style: { position: "absolute", left: 0, top: 0, right: 0, bottom: 0 },
+        })
+      : null,
+    props && props.children,
+  );
+}
+
 module.exports = {
   Camera,
   VisionCamera,
   CommonResolutions,
-  usePhotoOutput: () => ({
-    capturePhoto: () =>
-      Promise.reject(new Error("Camera is not available on SevynOS yet.")),
-  }),
-  useVideoOutput: () => ({
-    startRecording: () =>
-      Promise.reject(new Error("Camera is not available on SevynOS yet.")),
-    stopRecording: () => Promise.resolve(),
-  }),
-  useCameraDevice: () => ({ id: "sevyn-stub-camera", position: "front" }),
-  useCameraPermission: () => granted,
-  useMicrophonePermission: () => granted,
-  useCameraFormat: () => null,
+  usePhotoOutput,
+  useVideoOutput,
+  useCameraDevice,
+  useCameraDevices,
+  useCameraPermission,
+  useMicrophonePermission,
+  useCameraFormat: (device) =>
+    device && device.formats && device.formats.length ? device.formats[0] : null,
   useFrameProcessor: () => null,
   useSkiaFrameProcessor: () => null,
   runAtTargetFps: (fps, fn) => fn,
-  useCameraDevices: () => [],
 };
 Object.defineProperty(module.exports, "__esModule", { value: true });
