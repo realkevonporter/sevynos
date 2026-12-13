@@ -112,6 +112,20 @@ export function subscribeDragDrop(fn: (ev: DragDropEvent) => boolean | void): ()
 // label is the drag's display name — the host paints it on the
 // drag-icon surface (PR 7).
 export function startFileDrag(paths: string[], label?: string): boolean;
+// Server drag (Genesis drag-start, pin 79f20e41): Genesis owns
+// the payload while the press is held. False when refused /
+// unreachable — fall back to startFileDrag. Outcome events via
+// subscribeServerDrag ({event, mime?, action?}).
+export function startServerDrag(
+  items: { mime: string; data: string }[],
+  actions: string[],
+): boolean;
+export interface ServerDragEvent {
+  event: string;
+  mime?: string;
+  action?: string;
+}
+export function subscribeServerDrag(fn: (ev: ServerDragEvent) => void): () => void;
 // Start a Wayland DnD drag carrying the given text (gap unit 16,
 // audit #19). Same return contract as startFileDrag.
 export function startTextDrag(text: string): boolean;

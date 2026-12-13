@@ -347,6 +347,83 @@ declare global {
     // sidebar's Full screen toggle). False outside overlay mode.
     setOverlayVisible(visible: boolean): boolean;
     setOverlayFullscreen(fullscreen: boolean): boolean;
+    // Genesis shell follow-ups (pin 79f20e41): the shell/app
+    // consumers for the compositor capabilities merged in
+    // Genesis #76/#78/#80/#81/#83/#84. False / "" when the shape
+    // is bad or the compositor cannot be reached (never a
+    // throw).
+    // Menu appearance, instant-apply: mode ("light"|"dark") +
+    // accent "#RRGGBB"; Genesis re-renders even an open menu.
+    setMenuAppearance(mode: string, accent: string): boolean;
+    // Placement policy ("cascade"|"center"): where new windows
+    // land; remembered per-app locations restore regardless.
+    setPlacementPolicy(policy: string): boolean;
+    // Context menus: register this session's right-click menu
+    // (Genesis opens it at the pointer on a frame/desktop
+    // right-click); picks arrive via onMenuPick with
+    // menu "context". With none registered, Genesis broadcasts
+    // the request instead — onContextMenuRequested receives
+    // {session, appId, x, y} (both empty = the bare desktop);
+    // answer with openMenu({items, x, y}) or ignore it.
+    registerContextMenu(items: SevynMenuItem[]): boolean;
+    onContextMenuRequested(
+      fn: (ev: { session: string; appId: string; x: number; y: number }) => void,
+    ): void;
+    // Backdrop blur regions for shell surfaces: Genesis blurs
+    // what is behind the output-space rect (dock pill, top
+    // bar). clearBackdropBlur removes a region by id.
+    setBackdropBlur(
+      id: string,
+      x: number,
+      y: number,
+      w: number,
+      h: number,
+      radius: number,
+      output?: string,
+    ): boolean;
+    clearBackdropBlur(id: string): boolean;
+    // Primary-output switch: Genesis re-homes its primary and
+    // this host re-homes its layer surface onto the same
+    // output. False when Genesis refuses (unknown output).
+    setDisplayPrimary(output: string): boolean;
+    // Lock subscription: subscribeLockState returns the current
+    // locked state (false also when unreachable — the snapshot
+    // event is the truth); onLockStateChanged receives
+    // {locked, reason} for the snapshot and every transition.
+    subscribeLockState(): boolean;
+    onLockStateChanged(fn: (ev: { locked: boolean; reason: string }) => void): void;
+    // Tiling mode (persistent, per workspace): both return the
+    // bridge reply JSON (tiling + current + windows), "" on
+    // failure.
+    setTilingMode(enabled: boolean, index?: number): string;
+    getTilingState(index?: number): string;
+    // Server-initiated drag (drag-start): drag items OUT of
+    // this surface while the press is held. Genesis owns the
+    // payload; onServerDragEvent reports {event, mime?,
+    // action?} (drag-accepted/action/dropped/cancelled/
+    // finished) — payload bytes never come back.
+    startServerDrag(items: { mime: string; data: string }[], actions: string[]): boolean;
+    onServerDragEvent(
+      fn: (ev: { event: string; mime?: string; action?: string }) => void,
+    ): void;
+    // App global shortcuts (portal shape): bind replaces this
+    // app's set and returns the per-shortcut results JSON (""
+    // when refused — including a missing "global-shortcuts"
+    // manifest permission, the install-time consent). list
+    // returns every binding; unbind removes one of this app's
+    // (or all with no id); revokeGlobalShortcut is the shell's
+    // consent-surface removal of another session's binding
+    // (shell only). Activations forward only to the owning app
+    // via onGlobalShortcut {id, trigger, activated}.
+    bindGlobalShortcuts(
+      shortcuts: { id: string; description: string; trigger: string }[],
+    ): string;
+    listGlobalShortcuts(): string;
+    unbindGlobalShortcuts(id?: string): string;
+    revokeGlobalShortcut(session: string, id: string): string;
+    onGlobalShortcut(
+      fn: (ev: { id: string; trigger: string; activated: boolean }) => void,
+    ): void;
     log(msg: string): void;
   };
 }

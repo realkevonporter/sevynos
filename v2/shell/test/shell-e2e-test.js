@@ -2587,6 +2587,67 @@ check("status push re-renders the tray", () => {
     );
   });
 
+  // Genesis shell follow-ups (pin 79f20e41): appearance +
+  // placement sent at mount, desktop context menu registered,
+  // blur regions for top bar + dock, lock subscription snapshot.
+  await checkAsync(
+    "genesis shell: appearance/placement/context/blur/lock at mount",
+    () => {
+      assert.ok(Sevyn._menuAppearance, "menu appearance sent");
+      assert.ok(
+        Sevyn._menuAppearance.mode === "light" || Sevyn._menuAppearance.mode === "dark",
+        "appearance mode is light|dark",
+      );
+      assert.match(
+        Sevyn._menuAppearance.accent,
+        /^#[0-9A-Fa-f]{6}$/,
+        "appearance accent is resolved hex, not the accent name",
+      );
+      assert.equal(Sevyn._placementPolicy, "center", "placement-policy center");
+      assert.ok(
+        Array.isArray(Sevyn._contextMenu) &&
+          Sevyn._contextMenu.some((i) => i.id === "open-files"),
+        "desktop context menu registered",
+      );
+      assert.ok(Sevyn._backdropBlur.topbar, "topbar blur region registered");
+      assert.ok(Sevyn._backdropBlur.dock, "dock blur region registered");
+      assert.ok(
+        Sevyn._backdropBlur.dock.w > 0 && Sevyn._backdropBlur.dock.h > 0,
+        "dock blur region has real geometry",
+      );
+      assert.ok(
+        Sevyn._logs.some((l) => l.startsWith("LOCK state unlocked reason=snapshot")),
+        "lock snapshot consumed, logs=" + JSON.stringify(Sevyn._logs.slice(-20)),
+      );
+      // Bare-desktop context request answers inline; an app
+      // frame's request is not the shell's to answer.
+      const opensBefore = Sevyn._openMenuCalls.length;
+      Sevyn._handlers.contextMenuRequested({
+        session: "runtime:999",
+        appId: "files",
+        x: 10,
+        y: 10,
+      });
+      assert.equal(
+        Sevyn._openMenuCalls.length,
+        opensBefore,
+        "app-frame context request ignored by shell",
+      );
+      Sevyn._handlers.contextMenuRequested({
+        session: "",
+        appId: "",
+        x: 120,
+        y: 240,
+      });
+      assert.equal(
+        Sevyn._openMenuCalls.length,
+        opensBefore + 1,
+        "bare-desktop context request opens inline menu",
+      );
+      fireMenuDismiss();
+    },
+  );
+
   await checkAsync("menu bar: Power button is gone from the tray", () => {
     const last = lastPresent();
     const texts = last.ops.filter((o) => o.type === "text").map((o) => o.text);
@@ -4319,23 +4380,18 @@ check("status push re-renders the tray", () => {
   // (unit 33), so the handler only logs — the test proves the
   // lock-requested event reaches the shell's handler and nothing
   // else happens (no launcher opens, no state changes).
-  await checkAsync(
-    "lock: lock-requested reaches the shell and engages",
-    async () => {
-      assert.ok(!launcherOpen(lastPresent().ops), "launcher starts closed");
-      const lockBefore = lockExecs.length;
-      fireLockRequested();
-      await flush();
-      assert.equal(lockExecs.length, lockBefore + 1, "lock-requested runs sevyn lock once");
-      assert.ok(
-        Sevyn._logs.some(
-          (l) => l === "LOCK requested",
-        ),
-        "lock-requested logs the request, logs=" + JSON.stringify(Sevyn._logs.slice(-5)),
-      );
-      assert.ok(!launcherOpen(lastPresent().ops), "lock-requested opens nothing");
-    },
-  );
+  await checkAsync("lock: lock-requested reaches the shell and engages", async () => {
+    assert.ok(!launcherOpen(lastPresent().ops), "launcher starts closed");
+    const lockBefore = lockExecs.length;
+    fireLockRequested();
+    await flush();
+    assert.equal(lockExecs.length, lockBefore + 1, "lock-requested runs sevyn lock once");
+    assert.ok(
+      Sevyn._logs.some((l) => l === "LOCK requested"),
+      "lock-requested logs the request, logs=" + JSON.stringify(Sevyn._logs.slice(-5)),
+    );
+    assert.ok(!launcherOpen(lastPresent().ops), "lock-requested opens nothing");
+  });
 
   // Screenshot key (gap unit 24): Print reaches the shell, which
   // runs unit 23's `sevyn screenshot` and logs the saved path.

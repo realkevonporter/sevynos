@@ -389,6 +389,19 @@ class Wayland {
   int outputWidth() const { return outputWidth_; }
   int outputHeight() const { return outputHeight_; }
 
+  // Primary-output switch (Genesis `display-primary`, pin
+  // 79f20e41): record `name` as the chosen primary and re-home
+  // this client's layer surface onto that output — the shell's
+  // Background surface and the overlay's Overlay surface are
+  // created against an explicit wl_output (not null), so a
+  // primary switch recreates the surface on the new output at
+  // its size and re-presents. App windows (toplevels) only
+  // record the choice: Genesis moves windows itself. False when
+  // no bound output carries the name yet (hotplug: the choice is
+  // still recorded, and the name event re-homes when it lands).
+  bool setPrimaryOutput(const std::string& name);
+  std::string primaryOutputName() const { return primaryName_; }
+
  private:
   // Create the wl_surface for the current width_/height_/title_/
   // appId_/fullscreen_ and collect the initial configure. Used by
@@ -422,6 +435,10 @@ class Wayland {
   // events arrive in it).
   void requestXdgOutputs();
   void selectPrimaryOutput();
+  // Recreate the layer surface on the current primary output
+  // (see setPrimaryOutput). A no-op without a live layer
+  // surface; the painters survive, the last frame re-presents.
+  void rehomeLayerSurface();
 
   void onFrameDone();
   void onBufferRelease(int index);
@@ -647,6 +664,11 @@ class Wayland {
   };
   std::vector<TrackedOutput> outputs_;
   zxdg_output_manager_v1* xdgOutputManager_ = nullptr;
+  // The explicitly chosen primary output's name (display-primary;
+  // empty = the SEVYN-1 convention). Recorded even before the
+  // output binds, so a hotplugged chosen primary re-homes the
+  // layer surface when its name event lands.
+  std::string primaryName_;
   // Preferred output mode from the PRIMARY wl_output (M9
   // fullscreen): 0,0 until a mode event arrives on the primary.
   // The shell sizes its painters to this when known, so the

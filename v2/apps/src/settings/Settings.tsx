@@ -1958,6 +1958,26 @@ export function Settings(): React.ReactElement {
     Sevyn.log("SETTINGS displayOutput " + outputName + "=" + w + "x" + h);
   }
 
+  // Primary display (Genesis display-primary): persist the
+  // choice (the shell re-applies it at boot), then switch —
+  // Genesis re-homes its primary and the shell/overlay layer
+  // surfaces follow. An honest message when the compositor
+  // refuses; the preference still saves for next boot.
+  function setDisplayPrimaryTo(outputName: string): void {
+    const { code } = runCli("sevyn settings set displayPrimary " + outputName);
+    if (code === 0) publishSettingChanged("displayPrimary", outputName);
+    if (
+      typeof Sevyn.setDisplayPrimary !== "function" ||
+      !Sevyn.setDisplayPrimary(outputName)
+    ) {
+      setDisplayMessage("Primary saved, but the compositor refused the switch.");
+    } else {
+      setDisplayMessage(outputName + " is now the primary display.");
+    }
+    setDisplayStatus(readDisplayStatus());
+    Sevyn.log("SETTINGS displayPrimary=" + outputName);
+  }
+
   async function shutdownSystem(): Promise<void> {
     const { code } = await runCliAsync("sevyn poweroff");
     setPowerMessage(
@@ -3473,7 +3493,7 @@ export function Settings(): React.ReactElement {
               }}
             >
               {output.name}
-              {output.primary ? " — built-in display" : ""}
+              {output.primary ? " — primary display" : ""}
             </Text>
             <Text
               style={{
@@ -3502,6 +3522,13 @@ export function Settings(): React.ReactElement {
                     </View>
                   );
                 })}
+              </View>
+            ) : null}
+            {!output.primary ? (
+              <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
+                {optionPill("Make Primary", false, () =>
+                  setDisplayPrimaryTo(output.name),
+                )}
               </View>
             ) : null}
             {!output.primary && output.modes.length === 0 ? (

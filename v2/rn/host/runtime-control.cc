@@ -350,6 +350,99 @@ bool RuntimeControlServer::workspaceSwitch(int index,
   return bridge_->workspaceSwitch(index, listJson, error);
 }
 
+// Genesis shell follow-ups (pin 79f20e41): one bridge op each,
+// JS thread -> bridge, serialised by the bridge mutex. Shortcut
+// bind addresses this host's session (an app can only bind its
+// own chords); list/unbind name the session explicitly so the
+// shell can audit and revoke.
+bool RuntimeControlServer::menuAppearance(const std::string& mode,
+                                          const std::string& accent,
+                                          std::string& error) {
+  std::lock_guard<std::recursive_mutex> bridgeLk(bridgeMutex_);
+  return bridge_->menuAppearance(mode, accent, error);
+}
+
+bool RuntimeControlServer::placementPolicy(const std::string& policy,
+                                           std::string& error) {
+  std::lock_guard<std::recursive_mutex> bridgeLk(bridgeMutex_);
+  return bridge_->placementPolicy(policy, error);
+}
+
+bool RuntimeControlServer::backdropBlur(const std::string& id,
+                                        const std::string& output, int x,
+                                        int y, int w, int h, double radius,
+                                        std::string& error) {
+  std::lock_guard<std::recursive_mutex> bridgeLk(bridgeMutex_);
+  return bridge_->backdropBlur(id, output, x, y, w, h, radius, error);
+}
+
+bool RuntimeControlServer::backdropBlurClear(const std::string& id,
+                                             std::string& error) {
+  std::lock_guard<std::recursive_mutex> bridgeLk(bridgeMutex_);
+  return bridge_->backdropBlurClear(id, error);
+}
+
+bool RuntimeControlServer::displayPrimary(const std::string& output,
+                                          std::string& error) {
+  std::lock_guard<std::recursive_mutex> bridgeLk(bridgeMutex_);
+  return bridge_->displayPrimary(output, error);
+}
+
+bool RuntimeControlServer::lockSubscribe(bool& locked, std::string& error) {
+  std::lock_guard<std::recursive_mutex> bridgeLk(bridgeMutex_);
+  return bridge_->lockSubscribe(locked, error);
+}
+
+bool RuntimeControlServer::tilingMode(int enabled, int index,
+                                      std::string& replyJson,
+                                      std::string& error) {
+  std::lock_guard<std::recursive_mutex> bridgeLk(bridgeMutex_);
+  return bridge_->tilingMode(enabled, index, replyJson, error);
+}
+
+bool RuntimeControlServer::tilingState(int index, std::string& replyJson,
+                                       std::string& error) {
+  std::lock_guard<std::recursive_mutex> bridgeLk(bridgeMutex_);
+  return bridge_->tilingState(index, replyJson, error);
+}
+
+bool RuntimeControlServer::dragStart(
+    const std::vector<std::pair<std::string, std::string>>& items,
+    const std::vector<std::string>& actions, std::string& replyJson,
+    std::string& error) {
+  std::lock_guard<std::recursive_mutex> bridgeLk(bridgeMutex_);
+  return bridge_->dragStart(items, actions, replyJson, error);
+}
+
+bool RuntimeControlServer::dragState(std::string& replyJson,
+                                     std::string& error) {
+  std::lock_guard<std::recursive_mutex> bridgeLk(bridgeMutex_);
+  return bridge_->dragState(replyJson, error);
+}
+
+bool RuntimeControlServer::globalShortcutsBind(
+    const std::vector<std::vector<std::string>>& shortcuts,
+    std::string& replyJson, std::string& error) {
+  std::lock_guard<std::recursive_mutex> bridgeLk(bridgeMutex_);
+  return bridge_->globalShortcutsBind(sessionId_, shortcuts, replyJson,
+                                      error);
+}
+
+bool RuntimeControlServer::globalShortcutsList(const std::string& session,
+                                               std::string& replyJson,
+                                               std::string& error) {
+  std::lock_guard<std::recursive_mutex> bridgeLk(bridgeMutex_);
+  return bridge_->globalShortcutsList(session, replyJson, error);
+}
+
+bool RuntimeControlServer::globalShortcutsUnbind(const std::string& session,
+                                                 const std::string& id,
+                                                 std::string& replyJson,
+                                                 std::string& error) {
+  std::lock_guard<std::recursive_mutex> bridgeLk(bridgeMutex_);
+  return bridge_->globalShortcutsUnbind(session, id, replyJson, error);
+}
+
 std::string RuntimeControlServer::handleLine(const std::string& line) {
   std::vector<std::string> parts = split(line);
   if (parts.empty())
@@ -525,6 +618,46 @@ void RuntimeControlServer::onBridgeEvent(const std::string& line) {
     if (handler)
       handler(line);
     return;
+  }
+  // Genesis shell follow-ups (pin 79f20e41). The event name is
+  // matched exactly, not by substring: "unlocked" contains
+  // "locked", and a substring match would report every unlock
+  // as a lock.
+  {
+    size_t q1 = line.find('"', line.find(':', at) + 1);
+    size_t q2 =
+        q1 == std::string::npos ? q1 : line.find('"', q1 + 1);
+    std::string event = (q1 != std::string::npos && q2 != std::string::npos)
+                            ? line.substr(q1 + 1, q2 - q1 - 1)
+                            : "";
+    // Broadcast, no session filter: context-menu-requested names
+    // the window (or bare desktop) that was right-clicked — the
+    // shell answers for the desktop, the owning app for its
+    // frame; locked/unlocked is the session-lock state every
+    // subscriber tracks; drag-* reports the server drag the
+    // shell/app started (no session in the line — only the
+    // starter subscribes, and payload bytes never ride it).
+    bool broadcast =
+        event == "context-menu-requested" || event == "locked" ||
+        event == "unlocked" || event == "drag-accepted" ||
+        event == "drag-action" || event == "drag-dropped" ||
+        event == "drag-cancelled" || event == "drag-finished";
+    // Session-filtered: a global shortcut activation belongs to
+    // the app that bound it — forwarding it to every host would
+    // fire every app's handler for one app's chord.
+    bool ownShortcut = (event == "global-shortcut-activated" ||
+                        event == "global-shortcut-deactivated") &&
+                       line.find(sessionId_) != std::string::npos;
+    if (broadcast || ownShortcut) {
+      MenuEventHandler handler;
+      {
+        std::lock_guard<std::mutex> lk(stateMutex_);
+        handler = menuEventHandler_;
+      }
+      if (handler)
+        handler(line);
+      return;
+    }
   }
   bool isPick = line.find("menu-picked", at) != std::string::npos;
   bool isDismiss = line.find("menu-dismissed", at) != std::string::npos;

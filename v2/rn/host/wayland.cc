@@ -215,15 +215,15 @@ void Wayland::createSurface() {
   // fullscreen toplevel would be the wrong surface for a 360px
   // strip, so a missing layer-shell global fails setup (the
   // constructor checks layerMode_) instead of running surfaceless.
-  // Output null = the output the surface is on (one output in this
-  // guest).
+  // The output is the explicit primary (display-primary re-homes
+  // it, like the shell's Background surface below).
   if (overlayMode_) {
     if (!layerShell_) {
       logLine("WAYLAND overlay without layer-shell global");
       return;
     }
     layerSurface_ = zwlr_layer_shell_v1_get_layer_surface(
-        layerShell_, surface_, nullptr,
+        layerShell_, surface_, output_,
         ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "sevyn-ai-overlay");
     if (!layerSurface_) {
       logLine("WAYLAND overlay layer surface creation failed");
@@ -250,13 +250,15 @@ void Wayland::createSurface() {
   }
   // Layer-shell background (shell only): a Background layer surface
   // is never raisable, so a click on the desktop reaches the shell
-  // without covering the app windows. Output null = the output the
-  // surface is on (one output in this guest). Exclusive keyboard
+  // without covering the app windows. Exclusive keyboard
   // interactivity: the shell takes keyboard focus on click, like
   // the dock will. Fallback is the fullscreen toplevel below.
+  // The output is explicit (the primary, P4 + display-primary):
+  // null would let the compositor pick, and a primary switch
+  // could then leave the shell painted on the old display.
   if (fullscreen_ && layerShell_) {
     layerSurface_ = zwlr_layer_shell_v1_get_layer_surface(
-        layerShell_, surface_, nullptr,
+        layerShell_, surface_, output_,
         ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND, "sevyn-shell");
     if (layerSurface_) {
       layerMode_ = true;
@@ -633,6 +635,11 @@ void Wayland::onRegistryGlobal(void* data, wl_registry* registry,
     tracked.registryName = name;
     tracked.output = output;
     self->outputs_.push_back(tracked);
+    // Hotplug after startup: name the new output too, so a
+    // chosen primary that was unplugged re-homes on return
+    // (onXdgOutputName). During construction ok_ is false and
+    // the constructor's requestXdgOutputs covers every output.
+    if (self->ok_) self->requestXdgOutputs();
   } else if (strcmp(interface, zxdg_output_manager_v1_interface.name) == 0) {
     // P4: the xdg-output manager names each output (Genesis:
     // `SEVYN-1` is the primary). Bind at min(advertised, 3): the
@@ -688,20 +695,25 @@ void Wayland::onRegistryGlobalRemove(void* data, wl_registry* registry,
   Wayland* self = static_cast<Wayland*>(data);
   // P4: drop the record the removed global names (hotplug unplug)
   // and destroy its proxies — a stale wl_output must never be
-  // dereferenced. No re-selection here: the surface is already
-  // sized, and Genesis never removes the primary; if it did, the
-  // shell fails closed (output_ null) instead of sizing to a dead
-  // output.
+  // dereferenced. When the removed output was the primary, fall
+  // back to the next pick (the chosen name if another output
+  // carries it, else SEVYN-1, else first bound) and re-home the
+  // layer surface there; with no outputs left the shell fails
+  // closed (output_ null) instead of sizing to a dead output.
   for (auto it = self->outputs_.begin(); it != self->outputs_.end(); ++it) {
     if (it->registryName != name) continue;
     const bool wasPrimary = (it->output == self->output_);
     if (it->xdgOutput) zxdg_output_v1_destroy(it->xdgOutput);
     if (it->output) wl_output_destroy(it->output);
+    self->outputs_.erase(it);
     if (wasPrimary) {
       self->output_ = nullptr;
       logLine("WAYLAND primary output removed (global %u)", name);
+      if (!self->outputs_.empty()) {
+        self->selectPrimaryOutput();
+        if (self->ok_ && self->layerMode_) self->rehomeLayerSurface();
+      }
     }
-    self->outputs_.erase(it);
     return;
   }
 }
@@ -793,7 +805,7 @@ void Wayland::selectPrimaryOutput() {
   std::vector<OutputInfo> infos;
   infos.reserve(outputs_.size());
   for (const auto& tracked : outputs_) infos.push_back(tracked.info);
-  const int primary = pickPrimaryOutput(infos);
+  const int primary = pickPrimaryOutput(infos, primaryName_);
   if (primary < 0) {
     logLine("WAYLAND no outputs bound (primary unselected)");
     return;
@@ -808,6 +820,91 @@ void Wayland::selectPrimaryOutput() {
           chosen.info.name.empty() ? "(unnamed)"
                                    : chosen.info.name.c_str(),
           outputWidth_, outputHeight_, outputs_.size());
+}
+
+// Primary-output switch (Genesis `display-primary`): record the
+// choice, point output_ at it, and re-home the layer surface.
+// The bridge op already told Genesis; this is the client half —
+// without it the shell would keep painting on the old display
+// while Genesis considers the new one primary.
+bool Wayland::setPrimaryOutput(const std::string& name) {
+  primaryName_ = name;
+  wl_output* before = output_;
+  selectPrimaryOutput();
+  bool found = false;
+  for (const auto& tracked : outputs_) {
+    if (tracked.info.name == name) found = true;
+  }
+  if (!found) {
+    logLine("WAYLAND primary %s not bound yet (choice recorded)",
+            name.c_str());
+    return false;
+  }
+  if (output_ != before && layerMode_) rehomeLayerSurface();
+  return true;
+}
+
+// Recreate the layer surface on the current primary output at
+// its size (the remap() teardown, for a layer surface): the
+// painters survive, the last frame re-presents on the new
+// surface, and the configure that follows resizes JS through
+// the existing layer-configure path.
+void Wayland::rehomeLayerSurface() {
+  if (!layerMode_ || !surface_) return;
+  logLine("WAYLAND re-home layer surface to primary %s %dx%d",
+          primaryName_.empty() ? "(convention)" : primaryName_.c_str(),
+          outputWidth_, outputHeight_);
+  genesis_.reset();
+  if (frameCallback_) {
+    wl_callback_destroy(frameCallback_);
+    frameCallback_ = nullptr;
+    framePending_ = false;
+  }
+  for (int i = 0; i < 2; i++) {
+    if (buffers_[i]) {
+      wl_buffer_destroy(buffers_[i]);
+      buffers_[i] = nullptr;
+    }
+    busy_[i] = false;
+  }
+  lastCommitted_ = -1;
+  back_ = 0;
+  if (layerSurface_) {
+    zwlr_layer_surface_v1_destroy(layerSurface_);
+    layerSurface_ = nullptr;
+  }
+  layerMode_ = false;
+  wl_surface_destroy(surface_);
+  surface_ = nullptr;
+  configured_ = false;
+  // Size the recreated surface to the new primary (the
+  // constructor's sizing, re-run): the shell fills the output;
+  // the overlay strip keeps its width under the new height.
+  if (outputWidth_ > 0 && outputHeight_ > 0) {
+    overlayFullWidth_ = outputWidth_;
+    overlayFullHeight_ = outputHeight_;
+    if (fullscreen_) {
+      width_ = outputWidth_;
+      height_ = outputHeight_;
+    } else if (overlayMode_) {
+      if (overlayFullscreen_) {
+        width_ = overlayFullWidth_;
+        height_ = overlayFullHeight_;
+      } else {
+        width_ = kOverlayWidth;
+        height_ = std::max(1, overlayFullHeight_ - kOverlayTopMargin);
+      }
+    }
+  }
+  createSurface();
+  if (!surface_) return;
+  // A hidden overlay stays hidden across the re-home: the
+  // forced present below goes through doPresent, whose overlay
+  // gate detaches instead of attaching while !overlayVisible_
+  // (and detachOverlay cleared lastInputRects_, so createSurface
+  // restored no input region).
+  havePending_ = true;
+  flushPending();
 }
 
 void Wayland::onXdgOutputLogicalPosition(void* data,
@@ -838,6 +935,13 @@ void Wayland::onXdgOutputName(void* data, zxdg_output_v1* xdgOutput,
   for (auto& tracked : self->outputs_) {
     if (tracked.xdgOutput == xdgOutput) {
       tracked.info.name = name ? name : "";
+      // A hotplugged output carrying the chosen primary's name:
+      // re-home onto it now that it can be addressed.
+      if (self->ok_ && !self->primaryName_.empty() &&
+          tracked.info.name == self->primaryName_ &&
+          tracked.output != self->output_) {
+        self->setPrimaryOutput(self->primaryName_);
+      }
       return;
     }
   }

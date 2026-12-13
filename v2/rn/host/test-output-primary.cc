@@ -65,6 +65,18 @@ int main() {
   check(pickPrimaryOutput({out("SEVYN-2"), out("SEVYN-3"), out("SEVYN-1")}) ==
             2,
         "primary last of three wins");
+  // display-primary (Genesis pin 79f20e41): an explicit choice
+  // beats the SEVYN-1 convention; a stale choice (unplugged)
+  // falls back to it instead of picking nothing.
+  check(pickPrimaryOutput({out("SEVYN-1"), out("SEVYN-2", 3840, 2160)},
+                          "SEVYN-2") == 1,
+        "explicit primary beats the SEVYN-1 convention");
+  check(pickPrimaryOutput({out("SEVYN-2"), out("SEVYN-1")}, "SEVYN-9") == 1,
+        "stale explicit primary falls back to SEVYN-1");
+  check(pickPrimaryOutput({out("SEVYN-2")}, "SEVYN-9") == 0,
+        "stale explicit primary, no SEVYN-1 -> first bound");
+  check(pickPrimaryOutput({}, "SEVYN-2") == -1,
+        "explicit primary with no outputs -> -1");
 
   if (failures != 0) {
     printf("FAILURES: %d\n", failures);

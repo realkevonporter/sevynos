@@ -179,6 +179,40 @@ class RuntimeControlServer {
   bool workspaceSwitch(int index, std::string& listJson,
                        std::string& error);
 
+  // Genesis shell follow-ups (pin 79f20e41): one bridge op each,
+  // serialised through bridgeMutex_ like the ops above. The
+  // session-addressed ones (drag is press-bound, shortcuts bind
+  // to this host's session) use sessionId_; the shell-wide ones
+  // (appearance, placement, blur, primary, tiling) name no
+  // session — Genesis applies them compositor-wide. Shortcut
+  // list/unbind take an explicit session so the shell's consent
+  // surface can list every binding and revoke another app's.
+  bool menuAppearance(const std::string& mode, const std::string& accent,
+                      std::string& error);
+  bool placementPolicy(const std::string& policy, std::string& error);
+  bool backdropBlur(const std::string& id, const std::string& output, int x,
+                    int y, int w, int h, double radius, std::string& error);
+  bool backdropBlurClear(const std::string& id, std::string& error);
+  bool displayPrimary(const std::string& output, std::string& error);
+  bool lockSubscribe(bool& locked, std::string& error);
+  bool tilingMode(int enabled, int index, std::string& replyJson,
+                  std::string& error);
+  bool tilingState(int index, std::string& replyJson, std::string& error);
+  bool dragStart(
+      const std::vector<std::pair<std::string, std::string>>& items,
+      const std::vector<std::string>& actions, std::string& replyJson,
+      std::string& error);
+  bool dragState(std::string& replyJson, std::string& error);
+  bool globalShortcutsBind(
+      const std::vector<std::vector<std::string>>& shortcuts,
+      std::string& replyJson, std::string& error);
+  bool globalShortcutsList(const std::string& session,
+                           std::string& replyJson, std::string& error);
+  bool globalShortcutsUnbind(const std::string& session,
+                             const std::string& id, std::string& replyJson,
+                             std::string& error);
+  std::string sessionId() const { return sessionId_; }
+
   // The current adopted state as one status line ("embedded: yes
   // <x>,<y>,<w>x<h>" / "embedded: no"). Thread-safe.
   std::string embeddedStatus();

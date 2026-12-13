@@ -600,4 +600,254 @@ bool CompositorBridge::windowResize(const std::string& session, int w, int h,
   return sendOp("window-resize", buf, error);
 }
 
+// Genesis shell follow-ups (pin 79f20e41). The shapes are the
+// bridge ops Genesis merged in #76/#78/#80/#81/#83/#84; the
+// client-side validation mirrors Genesis's refusals so a bad
+// call is a false return, not a malformed-request round trip —
+// and never a dropped connection (the 4 KB line cap).
+bool CompositorBridge::replyOp(const std::string& op, const std::string& json,
+                               std::string& replyJson, std::string& error) {
+  std::string reply;
+  if (!sendOpReply(op, json, reply, error))
+    return false;
+  if (jsonOk(reply)) {
+    replyJson = reply;
+    return true;
+  }
+  std::string err = jsonStringField(reply, "error");
+  error = err.empty() ? "compositor error: " + reply.substr(0, 128) : err;
+  return false;
+}
+
+namespace {
+
+// `#RRGGBB` exactly — Genesis MenuAppearance::parse_accent.
+bool isAccentHex(const std::string& s) {
+  if (s.size() != 7 || s[0] != '#')
+    return false;
+  for (size_t i = 1; i < s.size(); i++) {
+    char c = s[i];
+    bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+               (c >= 'A' && c <= 'F');
+    if (!hex)
+      return false;
+  }
+  return true;
+}
+
+} // namespace
+
+bool CompositorBridge::menuAppearance(const std::string& mode,
+                                      const std::string& accent,
+                                      std::string& error) {
+  if (mode.empty() && accent.empty()) {
+    error = "malformed request";
+    return false;
+  }
+  if (!mode.empty() && mode != "light" && mode != "dark") {
+    error = "malformed request";
+    return false;
+  }
+  if (!accent.empty() && !isAccentHex(accent)) {
+    error = "malformed request";
+    return false;
+  }
+  std::string json = "{\"v\":1,\"op\":\"menu-appearance\"";
+  if (!mode.empty())
+    json += ",\"mode\":\"" + mode + "\"";
+  if (!accent.empty())
+    json += ",\"accent\":\"" + accent + "\"";
+  json += "}";
+  return sendOp("menu-appearance", json, error);
+}
+
+bool CompositorBridge::placementPolicy(const std::string& policy,
+                                       std::string& error) {
+  if (policy != "cascade" && policy != "center") {
+    error = "malformed request";
+    return false;
+  }
+  return sendOp("placement-policy",
+                "{\"v\":1,\"op\":\"placement-policy\",\"policy\":\"" + policy +
+                    "\"}",
+                error);
+}
+
+bool CompositorBridge::backdropBlur(const std::string& id,
+                                    const std::string& output, int x, int y,
+                                    int w, int h, double radius,
+                                    std::string& error) {
+  if (id.empty() || w <= 0 || h <= 0 || w > 65535 || h > 65535) {
+    error = "malformed request";
+    return false;
+  }
+  char buf[128];
+  snprintf(buf, sizeof(buf), ",\"x\":%d,\"y\":%d,\"w\":%d,\"h\":%d,\"radius\":%g}",
+           x, y, w, h, radius);
+  std::string json = "{\"v\":1,\"op\":\"backdrop-blur\",\"id\":\"" +
+                     jsonEscape(id) + "\"";
+  if (!output.empty())
+    json += ",\"output\":\"" + jsonEscape(output) + "\"";
+  json += buf;
+  return sendOp("backdrop-blur", json, error);
+}
+
+bool CompositorBridge::backdropBlurClear(const std::string& id,
+                                         std::string& error) {
+  if (id.empty()) {
+    error = "malformed request";
+    return false;
+  }
+  return sendOp("backdrop-blur",
+                "{\"v\":1,\"op\":\"backdrop-blur\",\"id\":\"" + jsonEscape(id) +
+                    "\",\"enabled\":false}",
+                error);
+}
+
+bool CompositorBridge::displayPrimary(const std::string& output,
+                                      std::string& error) {
+  if (output.empty()) {
+    error = "malformed request";
+    return false;
+  }
+  return sendOp("display-primary",
+                "{\"v\":1,\"op\":\"display-primary\",\"output\":\"" +
+                    jsonEscape(output) + "\"}",
+                error);
+}
+
+bool CompositorBridge::lockSubscribe(bool& locked, std::string& error) {
+  std::string reply;
+  if (!replyOp("lock-subscribe", "{\"v\":1,\"op\":\"lock-subscribe\"}", reply,
+               error))
+    return false;
+  locked = jsonBoolField(reply, "locked");
+  return true;
+}
+
+bool CompositorBridge::tilingMode(int enabled, int index,
+                                  std::string& replyJson,
+                                  std::string& error) {
+  std::string json = "{\"v\":1,\"op\":\"tiling-mode\"";
+  if (enabled >= 0)
+    json += std::string(",\"enabled\":") + (enabled ? "true" : "false");
+  if (index >= 0)
+    json += ",\"index\":" + std::to_string(index);
+  json += "}";
+  return replyOp("tiling-mode", json, replyJson, error);
+}
+
+bool CompositorBridge::tilingState(int index, std::string& replyJson,
+                                   std::string& error) {
+  std::string json = "{\"v\":1,\"op\":\"tiling-state\"";
+  if (index >= 0)
+    json += ",\"index\":" + std::to_string(index);
+  json += "}";
+  return replyOp("tiling-state", json, replyJson, error);
+}
+
+bool CompositorBridge::dragStart(
+    const std::vector<std::pair<std::string, std::string>>& items,
+    const std::vector<std::string>& actions, std::string& replyJson,
+    std::string& error) {
+  if (items.empty() || items.size() > 8 || actions.empty()) {
+    error = "malformed request";
+    return false;
+  }
+  std::string json = "{\"v\":1,\"op\":\"drag-start\",\"drag\":{\"items\":[";
+  bool first = true;
+  for (const auto& item : items) {
+    if (item.first.empty() || item.second.empty()) {
+      error = "malformed request";
+      return false;
+    }
+    if (!first)
+      json += ",";
+    first = false;
+    json += "{\"mime\":\"" + jsonEscape(item.first) + "\",\"data\":\"" +
+            jsonEscape(item.second) + "\"}";
+  }
+  json += "],\"actions\":[";
+  first = true;
+  for (const std::string& action : actions) {
+    if (action != "copy" && action != "move" && action != "ask") {
+      error = "malformed request";
+      return false;
+    }
+    if (!first)
+      json += ",";
+    first = false;
+    json += "\"" + action + "\"";
+  }
+  json += "]}}";
+  if (json.size() + 1 > kMaxBridgeLineBytes) {
+    error = "drag exceeds bridge line cap";
+    return false;
+  }
+  return replyOp("drag-start", json, replyJson, error);
+}
+
+bool CompositorBridge::dragState(std::string& replyJson, std::string& error) {
+  return replyOp("drag-state", "{\"v\":1,\"op\":\"drag-state\"}", replyJson,
+                 error);
+}
+
+bool CompositorBridge::globalShortcutsBind(
+    const std::string& session,
+    const std::vector<std::vector<std::string>>& shortcuts,
+    std::string& replyJson, std::string& error) {
+  if (session.empty() || shortcuts.size() > 32) {
+    error = "malformed request";
+    return false;
+  }
+  std::string json = "{\"v\":1,\"op\":\"global-shortcuts-bind\",\"session\":\"" +
+                     session + "\",\"shortcuts\":[";
+  bool first = true;
+  for (const auto& shortcut : shortcuts) {
+    if (shortcut.size() != 3 || shortcut[0].empty()) {
+      error = "malformed request";
+      return false;
+    }
+    if (!first)
+      json += ",";
+    first = false;
+    json += "{\"id\":\"" + jsonEscape(shortcut[0]) +
+            "\",\"description\":\"" + jsonEscape(shortcut[1]) +
+            "\",\"preferred_trigger\":\"" + jsonEscape(shortcut[2]) + "\"}";
+  }
+  json += "]}";
+  if (json.size() + 1 > kMaxBridgeLineBytes) {
+    error = "shortcuts exceed bridge line cap";
+    return false;
+  }
+  return replyOp("global-shortcuts-bind", json, replyJson, error);
+}
+
+bool CompositorBridge::globalShortcutsList(const std::string& session,
+                                           std::string& replyJson,
+                                           std::string& error) {
+  std::string json = "{\"v\":1,\"op\":\"global-shortcuts-list\"";
+  if (!session.empty())
+    json += ",\"session\":\"" + jsonEscape(session) + "\"";
+  json += "}";
+  return replyOp("global-shortcuts-list", json, replyJson, error);
+}
+
+bool CompositorBridge::globalShortcutsUnbind(const std::string& session,
+                                             const std::string& id,
+                                             std::string& replyJson,
+                                             std::string& error) {
+  if (session.empty()) {
+    error = "malformed request";
+    return false;
+  }
+  std::string json =
+      "{\"v\":1,\"op\":\"global-shortcuts-unbind\",\"session\":\"" +
+      jsonEscape(session) + "\"";
+  if (!id.empty())
+    json += ",\"id\":\"" + jsonEscape(id) + "\"";
+  json += "}";
+  return replyOp("global-shortcuts-unbind", json, replyJson, error);
+}
+
 } // namespace sevyn
