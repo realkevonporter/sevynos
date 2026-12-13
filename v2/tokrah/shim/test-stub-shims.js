@@ -105,18 +105,13 @@ function check(name, cond) {
   console.log("ok - " + name);
 }
 
-// -- Reanimated: Animated.* are the RN components (Fabric-safe).
-check("Animated.View is RN View", Reanimated.default.View === RNStub.View);
-check("Animated.Text is RN Text", Reanimated.default.Text === RNStub.Text);
-check("Animated.Image is RN Image", Reanimated.default.Image === RNStub.Image);
-check(
-  "Animated.ScrollView is RN ScrollView",
-  Reanimated.default.ScrollView === RNStub.ScrollView,
-);
-check(
-  "Animated.FlatList is RN FlatList",
-  Reanimated.default.FlatList === RNStub.FlatList,
-);
+// -- Reanimated (W7): Animated.* wrap the RN components
+//    (Fabric-safe — never raw host strings).
+for (const name of ["View", "Text", "Image", "ScrollView", "FlatList"]) {
+  const inst = makeInstance();
+  const tree = render(inst, () => Reanimated.default[name]({ style: { opacity: 1 } }));
+  check("Animated." + name + " renders RN " + name, tree.type === RNStub[name]);
+}
 
 // -- PermissionStatus enums match expo-modules-core values, and
 //    the denied permission results compare equal to DENIED (the

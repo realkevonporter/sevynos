@@ -648,6 +648,8 @@ jobs:
         run: node v2/tokrah/shim/test-stub-shims.js
       - name: Run the W7 Wave B shim test (screens/safe-area/pager/svg/webview; fake host, no Hermes)
         run: node v2/tokrah/shim/test-w7-wave-b.js
+      - name: Run the W7 reanimated/gesture test (animations/gestures; fake host, no Hermes)
+        run: node v2/tokrah/shim/test-w7-reanimated-gesture.js
       - name: Run the expo-video shim test (slot queue/retry/first-frame; fake videod, no Hermes)
         run: node v2/tokrah/shim/test-stub-expo-video.js
       - name: Run the expo-audio shim test (play/pause/seek/status/isLoaded over audiod; fake daemon, no Hermes)
