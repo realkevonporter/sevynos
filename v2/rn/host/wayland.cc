@@ -152,19 +152,27 @@ void Wayland::createSurface() {
     return;
   }
   // Session-lock surface (lock client only): ask the compositor to
-  // lock, wait for its `locked` confirmation (only after a cleared
-  // frame was presented — see waitForLockEvent), then create the one
-  // fullscreen lock surface for the output. The compositor
-  // configures it at the output size; the configure handler acks it
-  // and resizes the painters. `finished` means the lock was refused
-  // (a second lock attempt while locked lands here) — fail setup
-  // instead of running unlocked. No layer namespace: a session-lock
-  // surface carries none, so the `sevyn-lock` identity lives in the
-  // log lines (and in capture.rs S3's locked-state rule), not in a
-  // protocol field. The surface is created only after `locked`:
-  // the protocol forbids attaching/committing a buffer before the
-  // first configure, and the configure arrives in response to
-  // get_lock_surface alone.
+  // lock, create the one fullscreen lock surface for the output
+  // IMMEDIATELY, then wait for its `locked` confirmation. The
+  // surface must not serialize on `locked`: a compositor that
+  // confirms only once a cleared/lock frame has presented can
+  // never confirm a client that has no surface to present on —
+  // that deadlock is the GF65 blackout (locked session, black
+  // screen, cursor only). Creating the surface first is also
+  // what the protocol expects; the only ordering rule is that no
+  // buffer may attach/commit before the first configure, and
+  // doPresent is gated on configured_, so an early surface
+  // cannot paint early. The compositor configures it at the
+  // output size; the configure handler acks it and resizes the
+  // painters. `finished` means the lock was refused (a second
+  // lock attempt while locked lands here) — fail setup instead
+  // of running unlocked. No layer namespace: a session-lock
+  // surface carries none, so the `sevyn-lock` identity lives in
+  // the log lines (and in capture.rs S3's locked-state rule),
+  // not in a protocol field. Every failure after the request
+  // fail-open releases by the legal request for the stage
+  // reached (lock-client-state.h) instead of stranding a locked
+  // session with nothing painting.
   if (lockMode_) {
     if (!lockManager_ || !output_) {
       logLine("WAYLAND lock mode without lock manager/output");
@@ -177,32 +185,43 @@ void Wayland::createSurface() {
       lockFailed_ = true;
       return;
     }
+    lockState_.recordRequested();
     ext_session_lock_v1_add_listener(lock_, &kLockListener, this);
-    wl_display_flush(display_);
-    logLine("WAYLAND lock requested (sevyn-lock)");
-    if (!waitForLockEvent(15000)) {
-      logLine("WAYLAND lock error: no locked/finished in 15s");
-      lockFailed_ = true;
-      return;
-    }
-    if (lockFinished_ || !locked_) {
-      logLine("WAYLAND lock refused (finished)");
-      lockFailed_ = true;
-      return;
-    }
+    logLine("WAYLAND LOCK STAGE requested (sevyn-lock)");
     lockSurface_ = ext_session_lock_v1_get_lock_surface(lock_, surface_,
                                                         output_);
     if (!lockSurface_) {
       logLine("WAYLAND lock surface creation failed");
       lockFailed_ = true;
+      failOpenUnlock("lock surface creation failed");
       return;
     }
+    lockState_.recordSurfaceCreated();
     ext_session_lock_surface_v1_add_listener(lockSurface_,
                                              &kLockSurfaceListener, this);
     wl_display_flush(display_);
-    // Collect the initial configure before the caller presents.
+    logLine("WAYLAND LOCK STAGE surface-created (sevyn-lock)");
+    if (!waitForLockEvent(15000)) {
+      logLine("WAYLAND lock error: no locked/finished in 15s "
+              "(stage=%s)",
+              lockState_.stageName());
+      lockFailed_ = true;
+      failOpenUnlock("lock confirmation timeout");
+      return;
+    }
+    if (lockState_.finished() || !lockState_.locked()) {
+      logLine("WAYLAND lock refused (finished, stage=%s)",
+              lockState_.stageName());
+      lockFailed_ = true;
+      failOpenUnlock("lock refused");
+      return;
+    }
+    // Collect the initial configure before the caller presents
+    // (it may already have arrived during the confirmation wait).
     wl_display_roundtrip(display_);
     applyInputRegion(lastInputRects_);
+    logLine("WAYLAND LOCK STAGE engaged (stage=%s)",
+            lockState_.stageName());
     return;
   }
   // Overlay layer surface (P9a, `sevyn-rn-host --overlay` only):
@@ -516,6 +535,16 @@ void Wayland::unsetFullscreen() {
 }
 
 Wayland::~Wayland() {
+  // Lock blackout fix, last resort: an orderly teardown that
+  // still holds the lock (a fatal path that missed its explicit
+  // fail-open, an exit that never unlocked) releases it here
+  // instead of stranding a black locked session. A true process
+  // death never reaches this destructor — SIGKILL, a crash, and
+  // the --die-after-ms hook (_exit) all bypass it, so the
+  // protocol's fail-closed property for a dead client is
+  // unchanged.
+  if (lockMode_ && lock_)
+    failOpenUnlock("host teardown without unlock");
   // The drag icon dies with the client, while the display is
   // still connected — its surface hangs off the compositor, not
   // off the main surface.
@@ -534,12 +563,10 @@ Wayland::~Wayland() {
   if (layerSurface_)
     zwlr_layer_surface_v1_destroy(layerSurface_);
   // Session lock (P3): the surface dies before the lock object,
-  // the lock before the manager. Destroying the lock object here
-  // (no unlock_and_destroy) never unlocks — the session stays
-  // locked, which is the fail-closed property, not a leak: this
-  // path runs only when the client is exiting without unlocking
-  // (a crash, or the --die-after-ms test hook). After unlock()
-  // both pointers are already null.
+  // the lock before the manager. By here the lock was already
+  // released (unlock(), or the fail-open at the top of this
+  // destructor) and both pointers are null; these destroys only
+  // cover a lock object that never engaged.
   if (lockSurface_)
     ext_session_lock_surface_v1_destroy(lockSurface_);
   if (lock_)
@@ -1069,26 +1096,29 @@ void Wayland::notifyWindowState() {
 }
 
 // --- Session lock (P3 lock client) ---------------------------------------
-// The lock is confirmed only after a cleared frame was presented, so
-// `locked` can arrive after the lock request's roundtrip — the
-// caller waits for it with waitForLockEvent below (P1's test client
-// waits the same way). The surface is created there, never before:
-// the protocol forbids attaching/committing a buffer before the
-// first configure, and the configure arrives in response to
-// get_lock_surface alone.
+// The surface is created immediately after the lock request (see
+// createSurface), and the caller then waits for the compositor's
+// `locked` / `finished` answer with waitForLockEvent below (P1's
+// test client waits the same way). The protocol forbids
+// attaching/committing a buffer before the first configure, and
+// doPresent is gated on configured_, so creating the surface
+// before `locked` cannot paint before the compositor is ready —
+// it only removes the deadlock where confirmation waited on a
+// present the client had no surface to make.
 
 void Wayland::onLockLocked(void* data, ext_session_lock_v1* lock) {
   Wayland* self = static_cast<Wayland*>(data);
   (void)lock;
-  self->locked_ = true;
-  logLine("WAYLAND lock locked (sevyn-lock)");
+  self->lockState_.recordLocked();
+  logLine("WAYLAND LOCK STAGE locked (sevyn-lock)");
 }
 
 void Wayland::onLockFinished(void* data, ext_session_lock_v1* lock) {
   Wayland* self = static_cast<Wayland*>(data);
   (void)lock;
-  self->lockFinished_ = true;
-  logLine("WAYLAND lock finished (refused)");
+  self->lockState_.recordFinished();
+  logLine("WAYLAND LOCK STAGE %s (sevyn-lock)",
+          self->lockState_.stageName());
 }
 
 void Wayland::onLockSurfaceConfigure(
@@ -1097,6 +1127,10 @@ void Wayland::onLockSurfaceConfigure(
   Wayland* self = static_cast<Wayland*>(data);
   ext_session_lock_surface_v1_ack_configure(lockSurface, serial);
   self->configured_ = true;
+  if (!self->lockState_.configured())
+    logLine("WAYLAND LOCK STAGE configured %ux%u (sevyn-lock)", width,
+            height);
+  self->lockState_.recordConfigured();
   // The compositor configures the lock surface at the output size;
   // honor whatever size arrives — resize() is a no-op for the
   // current size, and the painters are already at the output mode
@@ -1124,7 +1158,7 @@ bool Wayland::waitForLockEvent(int timeoutMs) {
   for (;;) {
     if (wl_display_dispatch_pending(display_) < 0)
       return false;
-    if (locked_ || lockFinished_)
+    if (lockState_.answered())
       return true;
     const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
         deadline - Clock::now());
@@ -1143,21 +1177,66 @@ bool Wayland::waitForLockEvent(int timeoutMs) {
     }
   }
   wl_display_dispatch_pending(display_);
-  return locked_ || lockFinished_;
+  return lockState_.answered();
 }
 
 void Wayland::unlock() {
   if (!lock_)
     return;
+  if (!lockState_.locked()) {
+    // unlock_and_destroy before `locked` is a protocol error,
+    // and this lock never owned the session. The JS unlock path
+    // only runs after a verified passcode on an engaged lock,
+    // so this is a guard, not a flow.
+    logLine("WAYLAND lock unlock refused before locked (stage=%s)",
+            lockState_.stageName());
+    return;
+  }
   // unlock_and_destroy releases the lock AND its surfaces; the
-  // compositor restores the desktop and focus. The client objects
-  // are gone server-side, so clear the pointers instead of
-  // destroying them again in the destructor.
+  // compositor restores the desktop and focus. Destroy the
+  // surface proxy after it (the protocol asks the client to
+  // destroy lock surfaces once the lock is released) and clear
+  // the pointers so the destructor does not destroy them again.
   ext_session_lock_v1_unlock_and_destroy(lock_);
   lock_ = nullptr;
+  if (lockSurface_)
+    ext_session_lock_surface_v1_destroy(lockSurface_);
   lockSurface_ = nullptr;
+  lockState_.recordReleased();
   wl_display_flush(display_);
-  logLine("WAYLAND lock unlocked (sevyn-lock)");
+  logLine("WAYLAND LOCK STAGE released unlocked (sevyn-lock)");
+}
+
+void Wayland::failOpenUnlock(const char* reason) {
+  if (!lockMode_ || !lock_)
+    return;
+  const LockReleaseAction action = lockState_.releaseAction();
+  if (action == LockReleaseAction::None)
+    return;
+  logLine("WAYLAND LOCK STAGE fail-open reason=%s stage=%s action=%s",
+          reason ? reason : "unspecified", lockState_.stageName(),
+          action == LockReleaseAction::UnlockAndDestroy
+              ? "unlock_and_destroy"
+              : "destroy");
+  if (action == LockReleaseAction::UnlockAndDestroy)
+    ext_session_lock_v1_unlock_and_destroy(lock_);
+  else
+    ext_session_lock_v1_destroy(lock_);
+  lock_ = nullptr;
+  if (lockSurface_)
+    ext_session_lock_surface_v1_destroy(lockSurface_);
+  lockSurface_ = nullptr;
+  lockState_.recordReleased();
+  // Sync before returning: the caller is about to exit, and the
+  // protocol is explicit that unlock_and_destroy is only
+  // guaranteed processed once a sync roundtrip completes. A
+  // dead compositor makes the roundtrip fail fast instead of
+  // hanging the exit.
+  wl_display_flush(display_);
+  if (wl_display_roundtrip(display_) < 0)
+    logLine("WAYLAND LOCK STAGE fail-open sync failed (display lost)");
+  else
+    logLine("WAYLAND LOCK STAGE released fail-open (sevyn-lock)");
 }
 
 void Wayland::onXdgToplevelConfigure(void* data, xdg_toplevel* toplevel,

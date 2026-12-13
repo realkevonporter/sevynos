@@ -27,9 +27,13 @@
 //   ext-session-lock-v1, renders the lock bundle on the one lock
 //   surface, verifies the entered code through `sevyn lock
 //   verify-code`, and releases the lock + exits on success. A
-//   --die-after-ms <n> (test hook only) exits without unlocking n
-//   ms after engaging, so the check can prove the session stays
-//   locked when the client dies.
+//   client that is alive but cannot paint the lock UI (bundle /
+//   Hermes failure after engage) fail-open releases the lock
+//   instead of stranding a black locked session; only a true
+//   process death stays locked. A --die-after-ms <n> (test hook
+//   only) exits without unlocking n ms after engaging, so the
+//   check can prove the session stays locked when the client
+//   dies.
 //   overlay (P9a): the AI sidebar client — renders the overlay
 //   bundle on one Overlay layer surface (namespace
 //   "sevyn-ai-overlay", 360px strip above the app windows) and
@@ -1073,6 +1077,13 @@ class RnHost {
   int run();
 
  private:
+  // Lock blackout fix: a fatal exit after the lock engaged must
+  // release it (fail open) instead of stranding a black locked
+  // session. Logs the stage, releases via Wayland::failOpenUnlock
+  // (a no-op outside lock mode / when already released), and
+  // returns the exit code so call sites read
+  // `return failOpenLock(1, "...");`.
+  int failOpenLock(int code, const char* reason);
   void installSevyn(jsi::Runtime& rt);
   void installTimers(jsi::Runtime& rt);
   void fireDueTimers(jsi::Runtime& rt);
@@ -5623,6 +5634,15 @@ void RnHost::tickFabricMaps() {
     fabric_->tickMaps();
 }
 
+int RnHost::failOpenLock(int code, const char* reason) {
+  if (lockMode_ && wayland_) {
+    logLine("HOST LOCK STAGE fail-open reason=%s stage=%s", reason,
+            wayland_->lockStage());
+    wayland_->failOpenUnlock(reason);
+  }
+  return code;
+}
+
 int RnHost::run() {
   const bool isApp = !appId_.empty() && !lockMode_ && !overlayMode_;
   if (headless_) {
@@ -5639,7 +5659,10 @@ int RnHost::run() {
       lockMode_, overlayMode_);
   if (!wayland_->ok()) {
     logLine("HOST Wayland setup failed");
-    return 1;
+    // Belt and braces: createSurface already fail-open released
+    // a lock that engaged then failed; this covers any setup
+    // path that engaged without going through it.
+    return failOpenLock(1, "wayland setup failed");
   }
   // M9: the Wayland constructor sizes the fullscreen shell to the
   // output's preferred mode (1920x1080 in QEMU, panel native on
@@ -5661,9 +5684,13 @@ int RnHost::run() {
     wayland_->loadBundledFonts(bundleDir());
   // P3: the lock is engaged by now (the Wayland constructor waits
   // for the compositor's `locked`) — the --die-after-ms test hook
-  // counts from here.
-  if (lockMode_ && !headless_)
+  // counts from here. Everything below (Hermes, bundle load/eval)
+  // runs AFTER engage, so every fatal return from here on must
+  // failOpenLock instead of stranding a black locked session.
+  if (lockMode_ && !headless_) {
     lockStartMs_ = (long long)nowMs();
+    logLine("HOST LOCK STAGE engaged stage=%s", wayland_->lockStage());
+  }
   if (isApp && !headless_) {
     // The compositor's close request ends the app (the shell is not
     // closable). Exit code 0: appd reports STOPPED, not CRASHED.
@@ -5778,8 +5805,10 @@ int RnHost::run() {
     runtime_ = facebook::hermes::makeHermesRuntime();
   } catch (const std::exception& e) {
     logLine("HOST Hermes runtime creation failed: %s", e.what());
-    return 1;
+    return failOpenLock(1, "hermes runtime creation failed");
   }
+  if (lockMode_)
+    logLine("HOST LOCK STAGE hermes-created");
   jsi::Runtime& rt = *runtime_;
   installSevyn(rt);
   installTimers(rt);
@@ -5807,13 +5836,13 @@ int RnHost::run() {
     if (!sevyn::fabric::createFabricRuntime) {
       logLine("HOST fabric bundle requested but this host was built "
               "without libfabric.a (fabric runtime not linked)");
-      return 1;
+      return failOpenLock(1, "fabric runtime not linked");
     }
     try {
       fabric_ = sevyn::fabric::createFabricRuntime(rt, width_, height_, appId_);
     } catch (const std::exception& e) {
       logLine("HOST Fabric bootstrap failed: %s", e.what());
-      return 1;
+      return failOpenLock(1, "fabric bootstrap failed");
     }
     // B1c: the mount presents through the host's present path
     // (doPresent — the same path the reconciler's Sevyn.present
@@ -5837,11 +5866,17 @@ int RnHost::run() {
 
   // Load the bundle (Hermes bytecode). A throwing bundle fails here
   // with exit 1: for an app that is the sandbox working — appd reaps
-  // it as APP CRASHED and the shell keeps running.
+  // it as APP CRASHED and the shell keeps running. For the lock
+  // client the same failure must fail open (release the lock):
+  // the session is already locked, and exiting without
+  // unlock_and_destroy leaves a black screen only a reboot
+  // escapes.
+  if (lockMode_)
+    logLine("HOST LOCK STAGE bundle-load");
   std::ifstream in(bundle_, std::ios::binary);
   if (!in) {
     logLine("HOST cannot open bundle %s", bundle_.c_str());
-    return 1;
+    return failOpenLock(1, "cannot open lock bundle");
   }
   std::stringstream ss;
   ss << in.rdbuf();
@@ -5856,7 +5891,7 @@ int RnHost::run() {
   } catch (const jsi::JSError& e) {
     logLine("HOST bundle failed: %s", e.getMessage().c_str());
     logLine("HOST bundle stack: %s", e.getStack().c_str());
-    return 1;
+    return failOpenLock(1, "lock bundle failed");
   }
 
   // Re-install the WebSocket global: the bundle's react-native
@@ -5868,6 +5903,8 @@ int RnHost::run() {
   // the host constructor before the app runs. Nothing accesses
   // WebSocket during bundle eval (setUpXHR only defines the lazy
   // getter), so the re-install lands before any app code reads it.
+  if (lockMode_)
+    logLine("HOST LOCK STAGE bundle-evaluated");
   installWebSocketApi(rt);
 
   // Fabric surface start: after the bundle evaluates, so the
@@ -5881,7 +5918,7 @@ int RnHost::run() {
       fabric_->startSurface(rt);
     } catch (const std::exception& e) {
       logLine("HOST Fabric surface start failed: %s", e.what());
-      return 1;
+      return failOpenLock(1, "fabric surface start failed");
     }
     logLine("HOST fabric runtime started (SEVYN_FABRIC_BOOTSTRAP) %s", appId_.c_str());
   }
@@ -5962,6 +5999,12 @@ int RnHost::run() {
     if (exitRequested_.load()) {
       logLine("HOST %s exiting (close requested)",
               lockMode_ ? "lock" : (isApp ? "app" : "shell"));
+      // The JS unlock path releases the lock before requesting
+      // exit, so an engaged lock here means the client is
+      // leaving without unlocking — fail open rather than
+      // strand a black locked session.
+      if (lockMode_ && wayland_->lockEngaged())
+        return failOpenLock(0, "exit requested without unlock");
       return 0;
     }
     // P3 --die-after-ms (test hook only): a real process death.
@@ -5978,7 +6021,7 @@ int RnHost::run() {
     }
     if (!wayland_->dispatch(16)) {
       logLine("HOST Wayland display lost, exiting");
-      return 1;
+      return failOpenLock(1, "wayland display lost");
     }
     // M12: the Genesis fps sample window's time bound is evaluated
     // on this tick (see GenesisPresenter::maybeLogFps) — the shell

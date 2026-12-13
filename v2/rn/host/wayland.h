@@ -38,6 +38,7 @@
 #include "file-drag.h"
 #include "genesis-presenter.h"
 #include "key-modifiers.h"
+#include "lock-client-state.h"
 #include "output-primary.h"
 #include "painter.h"
 #include "resize-coalescer.h"
@@ -112,8 +113,9 @@ class Wayland {
   // and app id instead of a fullscreen shell surface. lockMode=true
   // (P3, `sevyn-rn-host --lock`) makes a session-lock surface
   // instead: the client asks the compositor to lock
-  // (ext-session-lock-v1), and once the compositor confirms with
-  // `locked` it creates one fullscreen lock surface for the output
+  // (ext-session-lock-v1), immediately creates one fullscreen lock
+  // surface for the output (before the `locked` confirmation —
+  // see lock-client-state.h), and waits for that confirmation
   // (namespace `sevyn-lock` — the capture S3 token; the surface
   // itself carries no layer namespace, so the string is the lock
   // client's log label, not a protocol field). The renderer stays
@@ -170,8 +172,31 @@ class Wayland {
   // without a live lock. The caller exits right after — a lock
   // client that dies without unlocking leaves the session locked
   // (the protocol's fail-closed property), so unlock() is the only
-  // way out.
+  // way out. Only legal once the compositor sent `locked`; before
+  // that unlock() is a no-op (see failOpenUnlock for the fatal
+  // paths, which release by whichever request is legal).
   void unlock();
+
+  // Fail-open release (lock blackout fix): the client is alive
+  // but cannot paint the lock UI (bundle/Hermes failure after
+  // engage, confirmation timeout, surface failure, an exit that
+  // never unlocked). Release the lock by whichever request the
+  // protocol allows at the stage reached — unlock_and_destroy
+  // only after `locked`, destroy before it — and sync, so the
+  // desktop is restored instead of a black locked session only
+  // a reboot escapes. A no-op when no lock is held or it was
+  // already released. This is NOT the crash path: a client that
+  // dies outright (SIGKILL, --die-after-ms) still leaves the
+  // session locked, by design.
+  void failOpenUnlock(const char* reason);
+
+  // True while this client owns the session lock (the compositor
+  // sent `locked` and it has not been released).
+  bool lockEngaged() const {
+    return lockMode_ && lock_ != nullptr && lockState_.locked();
+  }
+  // Furthest lock stage reached, for LOCK STAGE log markers.
+  const char* lockStage() const { return lockState_.stageName(); }
 
   // Painter used for text measurement (fonts are shared by both buffers).
   Painter& painter() { return *painters_[0]; }
@@ -519,10 +544,14 @@ class Wayland {
   static void onLayerSurfaceClosed(void* data,
                                    zwlr_layer_surface_v1* layerSurface);
   // Session-lock events (lock client only): `locked` confirms the
-  // lock (the surface is created there); `finished` refuses it;
-  // the lock-surface configure carries the output size — ack it
+  // lock; `finished` refuses it (or ends it after `locked`); the
+  // lock-surface configure carries the output size — ack it
   // (attaching before the first ack_configure is a fatal protocol
   // error), resize when it differs, and flush any pending present.
+  // The surface is created immediately after the lock request,
+  // before either event: serializing it on `locked` deadlocks
+  // against a compositor that confirms only once a lock frame
+  // has presented (the GF65 blackout).
   static void onLockLocked(void* data, ext_session_lock_v1* lock);
   static void onLockFinished(void* data, ext_session_lock_v1* lock);
   static void onLockSurfaceConfigure(
@@ -532,8 +561,8 @@ class Wayland {
   // to the lock request (P1's test client waits the same way, 15 s):
   // a compositor that never confirms the lock is a failure, not a
   // hang. Dispatches Wayland events with a poll deadline, like the
-  // test client's lock_dispatch_for_ms. True when locked_ or
-  // lockFinished_ arrived.
+  // test client's lock_dispatch_for_ms. True when the compositor
+  // answered either way (lockState_.answered()).
   bool waitForLockEvent(int timeoutMs);
   static void onBufferReleaseCb(void* data, wl_buffer* buffer);
   static void onFrameDoneCb(void* data, wl_callback* callback,
@@ -765,18 +794,18 @@ class Wayland {
   // global, the lock object, and its one fullscreen lock surface.
   // lockMode_ is true while the surface is a lock surface (never
   // for the shell or app windows); layerSurface_/xdgSurface_/
-  // xdgToplevel_ stay null then. locked_ is set by the compositor's
-  // `locked` event (only after a cleared frame was presented);
-  // lockFinished_ by `finished` (the lock was refused — a second
-  // lock attempt while locked lands here). lockFailed_ marks a
-  // lock that never engaged (no manager global, or `finished`),
-  // so the constructor can fail setup instead of running unlocked.
+  // xdgToplevel_ stay null then. lockState_ tracks how far the
+  // lock got (requested -> surface-created -> configured ->
+  // locked / finished -> released) and which release request a
+  // fatal path may legally send (lock-client-state.h).
+  // lockFailed_ marks a lock that never engaged (no manager
+  // global, `finished`, confirmation timeout), so the constructor
+  // can fail setup instead of running unlocked.
   bool lockMode_ = false;
   ext_session_lock_manager_v1* lockManager_ = nullptr;
   ext_session_lock_v1* lock_ = nullptr;
   ext_session_lock_surface_v1* lockSurface_ = nullptr;
-  bool locked_ = false;
-  bool lockFinished_ = false;
+  LockClientState lockState_;
   bool lockFailed_ = false;
   // AI overlay (P9a): the Overlay layer surface the sidebar floats
   // on. overlayMode_ is true while the surface is an Overlay layer
