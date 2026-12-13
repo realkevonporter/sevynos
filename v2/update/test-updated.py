@@ -424,13 +424,13 @@ def main():
     env["SEVYN_UPDATE_CTL"] = slave_name
     d = Daemon(tmp, env)
     check("daemon starts", d.start())
-    check("boot attempt recorded (attempts 0 -> 1)",
-          state()["attempts"] == 1 and state()["active"] == "A",
+    check("good-slot boot is not a trial (attempts stays 0)",
+          state()["attempts"] == 0 and state()["active"] == "A",
           str(state()))
     check("STATUS reports slot A, version m8-test-1, progress fields",
           d.sock("STATUS") ==
           "OK version=m8-test-1 channel=nightly active=A good=A "
-          "attempts=1 applying=no available=unknown url=" + feed_url +
+          "attempts=0 applying=no available=unknown url=" + feed_url +
           " phase=idle bytes_done=0 bytes_total=0 percent=0 "
           "speed_bps=0 last_movement=0 last_checked=0 "
           "restart_pending=no failure=none",
@@ -974,12 +974,13 @@ def main():
           not list((esp / "EFI" / "ubuntu").glob("*.tmp.*")))
     d_esp.stop()
 
-    # Fallback: the B slot "fails to boot twice" — attempts goes 1 ->
-    # 2 at startup, the daemon restores the ESP from good slot A,
+    # Fallback: the B slot already failed two trial boots
+    # (attempts=2 recorded by those boots) — at startup, before
+    # this boot is counted, the daemon restores the ESP from A,
     # flips active back, and reboots. It exits via the reboot stub,
     # so drive it with Popen, not Daemon.start (no UPDATE ready).
     (data2 / "slot-state.json").write_text(json.dumps(
-        {"active": "B", "good": "A", "attempts": 1,
+        {"active": "B", "good": "A", "attempts": 2,
          "version": "m9-esp-2"}, indent=2) + "\n")
     n_reboots = len(reboot_marker.read_text().splitlines()) \
         if reboot_marker.exists() else 0
@@ -1614,9 +1615,11 @@ def main():
     st_https = json.loads((gd6 / "slot-state.json").read_text())
     # NB: "good" stays A — APPLY never moves it; only a booted
     # health READY marks a slot good (cf. "health READY marks slot
-    # B good" above). The new image in A is unproven until boot.
-    check("https: apply through long headers flipped state to A",
-          st_https["active"] == "A" and st_https["good"] == "A" and
+    # B good" above). B never reached READY in this fixture, so
+    # the install target is opposite-of-good (B, overwriting the
+    # unproven trial), never the good fallback A.
+    check("https: apply through long headers stays in trial slot B",
+          st_https["active"] == "B" and st_https["good"] == "A" and
           st_https["version"] == "geo-https-3", str(st_https))
     d_https.stop()
     os.close(master8)
@@ -1931,8 +1934,23 @@ def main():
           pend.get("phase") == "restart-pending" and
           pend.get("restart_pending") == "yes" and
           pend.get("percent") == "100", str(pend))
-    check("ui: APPLY while restart-pending refused",
+    check("ui: APPLY same version while restart-pending refused",
           d_ui.sock("APPLY") == "ERR restart-pending")
+    # A NEWER nightly supersedes the pending slot (the bad-nightly
+    # escape: booted "previous", never boot the pending slot).
+    # It must land in the pending slot B, preserving good A.
+    write_feed(server_dir, key_file, "ui-3", "nightly",
+               artifacts_for(kern_v2, init_v2))
+    sub_lines.clear()
+    sub.sendall(b"APPLY\n")
+    applied_ui3 = sub_read_until("EVENT RESTART PENDING ui-3",
+                                 timeout=60)
+    st_ui = json.loads((dui / "slot-state.json").read_text())
+    check("ui: newer nightly supersedes restart-pending slot",
+          applied_ui3 is not None and
+          any("EVENT APPLIED ui-3 B" in ln for ln in sub_lines) and
+          st_ui["active"] == "B" and st_ui["good"] == "A" and
+          st_ui["version"] == "ui-3", str(st_ui))
     check("ui: CANCEL while restart-pending refused",
           d_ui.sock("CANCEL") == "ERR not-applying")
     check("ui: slot state persists restartPending",
@@ -1957,7 +1975,7 @@ def main():
     r = subprocess.run([str(cli_bin), "update", "restart"],
                        capture_output=True, text=True, env=cli_env_ui)
     check("ui: CLI restart reboots",
-          r.returncode == 0 and "restarting ui-2" in r.stdout and
+          r.returncode == 0 and "restarting ui-3" in r.stdout and
           geo_wait_reboot(n_rb_ui), r.stdout[:200] + r.stderr[:200])
     d_ui2.stop()
     os.close(master_ui)

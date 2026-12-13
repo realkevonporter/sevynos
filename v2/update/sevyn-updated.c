@@ -32,12 +32,16 @@
  * device is a whole disk, no partition table) the sync is skipped
  * and the slot flip still works, because the harness boots -kernel
  * from the active slot.
- *   On startup, when the booted slot's attempt counter reaches 2
- * and the booted slot is not the good slot, the daemon restores
- * the ESP from the good slot, flips active back to good, and
- * reboots. No auto-reboot timer: the fallback fires on the second
- * boot attempt (manual reboot / power-cycle after the first failed
- * boot), so a slow first boot can never false-trigger it.
+ *   On startup, when the booted slot has already failed two trial
+ * boots (attempts >= 2 recorded by earlier boots, checked BEFORE
+ * this boot is counted) and is not the good slot, the daemon
+ * restores the ESP from the good slot, flips active back to good,
+ * and reboots. Only trial boots count (booted == active != good):
+ * a manual GRUB "previous" boot or a good-slot boot must never
+ * inflate the counter, and the new slot always gets two full
+ * boots to reach READY — counting-then-checking used to restore
+ * on the second boot before health could mark it good, so a
+ * reboot at the lock screen rolled the update back (2026-12-13).
  *   ESP sync rework, 2026-11-15 (the M12 Genesis nightly exposed
  * the flaw — see esp_sync_files): the old order preserved the
  * running kernel as .prev FIRST and then wrote the new files, so
@@ -2654,29 +2658,16 @@ static int esp_label_is(const char *dev, const char *label)
     return strcmp(got, label) == 0;
 }
 
-/* Find the ESP device: the SevynOS ESP by label (M11 dual-boot),
- * falling back to partition 1 of the disk carrying the data
- * partition (from the mounts table). Returns a malloc'd "/dev/..."
- * or NULL when there is no ESP (whole-disk data device, ESP device
- * absent, or the mounts table has no data entry). */
-static char *esp_find_device(void)
+/* Partition 1 of the disk carrying the data partition, trusted
+ * only when its label is SEVYNESP. This is tried BEFORE the
+ * by-label symlink: a plugged-in SevynOS USB stick carries the
+ * identical SEVYNESP label, and /dev/disk/by-label resolves to
+ * whichever device udev processed last — syncing the update to
+ * the stick's ESP leaves the internal ESP booting the previous
+ * slot forever (2026-12-13). The ESP that boots this system is
+ * on the same disk as its /data. */
+static char *esp_on_data_disk(void)
 {
-    char *by_label = esp_find_by_label();
-    if (by_label)
-        return by_label;
-    /* udev's trigger is async (the init says so twice): the
-     * by-label symlink may not exist yet when the daemon starts
-     * at boot and runs the fallback restore. Poll up to 5s for
-     * it before falling back — the init already waited for the
-     * data disk's symlink from the same trigger batch, so the
-     * ESP's event is imminent, not minutes away. (Kept short
-     * deliberately: the host test's apply wait loop is 10s.) */
-    for (int i = 0; i < 50; i++) {
-        (void)poll(NULL, 0, 100);
-        by_label = esp_find_by_label();
-        if (by_label)
-            return by_label;
-    }
     char *device = data_device();
     if (!device)
         return NULL;
@@ -2753,6 +2744,34 @@ static char *esp_find_device(void)
     }
     free(device);
     return esp;
+}
+
+/* Find the ESP device: partition 1 of the data disk when it is
+ * the SEVYNESP (the common layout, immune to duplicate labels),
+ * else the SevynOS ESP by label (M11 dual-boot, ESP not on
+ * partition 1). Returns a malloc'd "/dev/..." or NULL. */
+static char *esp_find_device(void)
+{
+    char *on_data = esp_on_data_disk();
+    if (on_data)
+        return on_data;
+    char *by_label = esp_find_by_label();
+    if (by_label)
+        return by_label;
+    /* udev's trigger is async (the init says so twice): the
+     * by-label symlink may not exist yet when the daemon starts
+     * at boot and runs the fallback restore. Poll up to 5s for
+     * it — the init already waited for the data disk's symlink
+     * from the same trigger batch, so the ESP's event is
+     * imminent, not minutes away. (Kept short deliberately: the
+     * host test's apply wait loop is 10s.) */
+    for (int i = 0; i < 50; i++) {
+        (void)poll(NULL, 0, 100);
+        by_label = esp_find_by_label();
+        if (by_label)
+            return by_label;
+    }
+    return NULL;
 }
 
 /* Resolve the ESP directory for a sync: the SEVYN_UPDATE_ESP_DIR
@@ -2989,7 +3008,15 @@ static void apply_child(int listen_fd, int ctl_fd, int progress_w,
     struct slot_state st;
     if (read_slot_state(&st) != 0)
         child_fail("cannot read slot state");
-    char idle = (st.active == 'A') ? 'B' : 'A';
+    /* Install into the slot that is NOT the good fallback — not
+     * merely "not active". When the user booted GRUB "previous"
+     * (booted == good) while a failed/pending update sits in
+     * active, opposite-of-active is the running good slot:
+     * installing there destroys the fallback and makes .prev a
+     * copy of the new kernel. Opposite-of-good overwrites the
+     * failed/pending slot and preserves the way back. In the
+     * normal case (active == good) the two are the same slot. */
+    char idle = (st.good == 'A') ? 'B' : 'A';
     char slot_dir[PATH_MAX];
     snprintf(slot_dir, sizeof(slot_dir), "%s/slots/%c", g_data_dir, idle);
     if (mkdir_p(slot_dir) != 0)
@@ -3558,16 +3585,14 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
                 reply(ctx, "ERR already-running\n");
             return;
         }
-        if (g_restart_pending) {
-            /* The new slot is already installed and flipped;
-             * applying again would install into the good slot and
-             * destroy the fallback. Restart first. */
-            if (from_ctl)
-                log_line("UPDATE APPLY FAIL restart-pending");
-            else if (reply)
-                reply(ctx, "ERR restart-pending\n");
-            return;
-        }
+        /* Restart-pending is NOT a refusal by itself: the pending
+         * slot may be the bad nightly the user escaped via GRUB
+         * "previous", and a newer nightly must be able to
+         * supersede it without booting it first. The install
+         * target is opposite-of-good (see apply_child), so
+         * superseding overwrites the pending slot, never the
+         * fallback. The same-version case is refused after the
+         * feed fetch below, once the offered version is known. */
         if (!data_disk_present()) {
             if (from_ctl)
                 log_line("UPDATE APPLY FAIL no-data-disk");
@@ -3593,8 +3618,30 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
             return;
         }
         note_check_result(&feed);
+        if (g_restart_pending) {
+            struct slot_state st;
+            if (read_slot_state(&st) == 0) {
+                if (strcmp(feed.version, st.version) == 0) {
+                    /* Already installed and waiting: reboot,
+                     * don't reinstall the same nightly over
+                     * itself. */
+                    set_phase(PHASE_RESTART_PENDING);
+                    if (from_ctl)
+                        log_line("UPDATE APPLY FAIL "
+                                 "restart-pending %s",
+                                 feed.version);
+                    else if (reply)
+                        reply(ctx, "ERR restart-pending\n");
+                    return;
+                }
+                log_line("UPDATE APPLY supersedes "
+                         "restart-pending %s with %s",
+                         st.version, feed.version);
+            }
+        }
         if (strcmp(feed.version, g_version) == 0) {
-            set_phase(PHASE_IDLE);
+            set_phase(g_restart_pending ? PHASE_RESTART_PENDING
+                                        : PHASE_IDLE);
             if (from_ctl)
                 log_line("UPDATE APPLY FAIL already on %s",
                          feed.version);
@@ -3843,7 +3890,8 @@ static void maybe_restore_esp(void)
     struct slot_state st;
     if (read_slot_state(&st) != 0)
         return;
-    if (st.attempts < 2 || g_boot_slot == st.good)
+    if (st.attempts < 2 || g_boot_slot != st.active ||
+        g_boot_slot == st.good)
         return;
     log_line("UPDATE slot %c failed twice; restoring ESP from good "
              "slot %c",
@@ -3913,8 +3961,19 @@ static void note_boot_attempt(void)
         st.active = g_boot_slot;
         st.good = g_boot_slot;
         st.attempts = 0;
+        st.restart_pending = 0;
         snprintf(st.version, sizeof(st.version), "%s", g_version);
+        if (write_slot_state(&st) != 0)
+            log_line("UPDATE cannot record boot attempt");
+        return;
     }
+    /* Only a trial boot counts: booted the active slot and it is
+     * not yet the good slot. A good-slot boot, or a manual GRUB
+     * "previous" boot while a trial is pending, is not a failed
+     * trial — counting those inflated attempts until the restore
+     * fired and every reboot landed back on the previous slot. */
+    if (g_boot_slot != st.active || g_boot_slot == st.good)
+        return;
     st.attempts++;
     if (write_slot_state(&st) != 0) {
         log_line("UPDATE cannot record boot attempt");
@@ -4037,8 +4096,12 @@ int main(int argc, char **argv)
         log_line("UPDATE no data disk at %s (degraded: STATUS only)",
                  g_data_dir);
     detect_restart_pending();
-    note_boot_attempt();
+    /* Restore verdict BEFORE counting this boot: attempts is the
+     * number of earlier trial boots that never reached READY.
+     * Counting first made the second boot restore at daemon
+     * start, before health had any chance to mark it good. */
     maybe_restore_esp();
+    note_boot_attempt();
     if (g_check_interval_s > 0)
         g_next_check_at = now_epoch() + g_check_initial_s;
 
