@@ -12805,7 +12805,24 @@ static int wifi_scan_akm(const char *iface, const char *ssid, char *akm,
                          size_t cap)
 {
     char *out = NULL;
-    if (wpa_cli(iface, &out, (const char *[]){"scan", NULL}) != 0) {
+    /* The scan reply matters, not just the exit code (wpa_cli
+     * exits 0 on a FAIL reply — see wpa_cli_ok). A supplicant
+     * stuck retrying a failed network answers FAIL-BUSY; reading
+     * scan_results anyway would classify the target from stale
+     * results. Retry briefly — the connect path disconnects a
+     * stuck attempt before scanning, so busy should clear. */
+    int scan_ok = 0;
+    for (int i = 0; i < 5; i++) {
+        if (wpa_cli(iface, &out, (const char *[]){"scan", NULL}) == 0 &&
+            out && strncmp(out, "OK", 2) == 0) {
+            scan_ok = 1;
+            break;
+        }
+        free(out);
+        out = NULL;
+        sleep(1);
+    }
+    if (!scan_ok) {
         free(out);
         return 0;
     }
@@ -13271,6 +13288,32 @@ static void wifi_attempt_report(const struct wifi_attempt *a,
            ssid, a->last_state[0] ? a->last_state : "unknown");
 }
 
+/* Current wpa_state + ssid, best effort (empty on failure). */
+static void wifi_current(const char *iface, char *state, size_t state_cap,
+                         char *ssid, size_t ssid_cap)
+{
+    state[0] = '\0';
+    ssid[0] = '\0';
+    char *out = NULL;
+    if (wpa_cli(iface, &out, (const char *[]){"status", NULL}) == 0 &&
+        out) {
+        wpa_status_field_into(out, "wpa_state", state, state_cap);
+        wpa_status_field_into(out, "ssid", ssid, ssid_cap);
+    }
+    free(out);
+}
+
+/* Best-effort disconnect: quiesce the supplicant so it stops
+ * retrying whatever it was stuck on. A manual disconnect is not
+ * auto-retried (unlike a failed select, which the supplicant
+ * retries indefinitely in the background). */
+static void wifi_disconnect_quiet(const char *iface)
+{
+    char *out = NULL;
+    wpa_cli(iface, &out, (const char *[]){"disconnect", NULL});
+    free(out);
+}
+
 static int cmd_net_wifi_connect(int argc, char **argv)
 {
     if (argc < 5 || argc > 6)
@@ -13296,6 +13339,50 @@ static int cmd_net_wifi_connect(int argc, char **argv)
     }
     if (wifi_ensure_supplicant(iface) != 0)
         return 1;
+    /* Quiesce a stuck attempt before doing anything else.
+     *
+     * xfinity, 2026-12-13: after the failed Jamaica attempts, the
+     * open xfinitywifi network — which had always connected —
+     * started failing with the same "association timed out". A
+     * failed select leaves that network selected and enabled, so
+     * the supplicant retries it indefinitely: the next connect's
+     * scan is answered FAIL-BUSY and its association competes
+     * with the retry loop. If the supplicant is mid-attempt
+     * (authenticating/associating/handshaking) on anything, it is
+     * by definition not connected — disconnect it and let it
+     * settle before scanning. A COMPLETED connection to another
+     * network is left alone (background scan + select switches
+     * cleanly), and COMPLETED on the target is already done. */
+    {
+        char cur_state[64] = "", cur_ssid[64] = "";
+        wifi_current(iface, cur_state, sizeof(cur_state), cur_ssid,
+                     sizeof(cur_ssid));
+        if (strcmp(cur_state, "COMPLETED") == 0 &&
+            strcmp(cur_ssid, ssid) == 0) {
+            char name[IFNAMSIZ] = "";
+            char addr[INET_ADDRSTRLEN] = "";
+            first_up_iface(name, sizeof(name), addr, sizeof(addr));
+            printf("connected: %s\n", ssid);
+            printf("address: %s\n", addr[0] ? addr : "none");
+            return 0;
+        }
+        if (strcmp(cur_state, "AUTHENTICATING") == 0 ||
+            strcmp(cur_state, "ASSOCIATING") == 0 ||
+            strcmp(cur_state, "ASSOCIATED") == 0 ||
+            strcmp(cur_state, "4WAY_HANDSHAKE") == 0 ||
+            strcmp(cur_state, "GROUP_HANDSHAKE") == 0) {
+            wifi_disconnect_quiet(iface);
+            for (int i = 0; i < 3; i++) {
+                sleep(1);
+                wifi_current(iface, cur_state, sizeof(cur_state),
+                             cur_ssid, sizeof(cur_ssid));
+                if (strcmp(cur_state, "DISCONNECTED") == 0 ||
+                    strcmp(cur_state, "INACTIVE") == 0 ||
+                    strcmp(cur_state, "SCANNING") == 0)
+                    break;
+            }
+        }
+    }
     /* The AKM, from a fresh scan (the authority — not the UI's
      * possibly-stale scan). "unknown" when the SSID is not in range
      * (hidden network, or out of range). */
@@ -13394,12 +13481,26 @@ static int cmd_net_wifi_connect(int argc, char **argv)
      * that evidence in hand; if Message 1 still never arrives, the
      * client offering is fully refuted and the split narrows to
      * AP-holds-M1 vs driver-drops-M1. */
-    const char *key_mgmt = (psk || stored_psk) ? "WPA-PSK" : "NONE";
+    /* A positively-open AKM wins over any stored PSK: a saved
+     * entry that somehow holds a password (typed at a prompt for
+     * an open SSID, or left by an older entry) must not force
+     * WPA-PSK onto an open AP — that association can only time
+     * out. The stored PSK is simply not used for open networks. */
+    int open_network = strcmp(akm, "open") == 0;
+    int use_psk = !open_network && (psk || stored_psk);
+    const char *key_mgmt = use_psk ? "WPA-PSK" : "NONE";
     if (wpa_cli_ok(iface, "set key_mgmt",
                     (const char *[]){"set_network", id, "key_mgmt",
                                      key_mgmt, NULL}) != 0)
         return 1;
-    if (psk || stored_psk) {
+    /* Never inherit a pinned BSSID from the saved entry: the AP
+     * it names may be gone (extender replaced, band steering),
+     * and a pinned-but-absent BSSID associates with nothing. */
+    if (wpa_cli_ok(iface, "set bssid",
+                    (const char *[]){"set_network", id, "bssid", "any",
+                                     NULL}) != 0)
+        return 1;
+    if (use_psk) {
         static const struct {
             const char *var;
             const char *val;
@@ -13421,9 +13522,32 @@ static int cmd_net_wifi_connect(int argc, char **argv)
                 return 1;
         }
     }
+    if (!use_psk) {
+        /* Clear the secured-profile fields a reused entry may
+         * carry (PMF on, non-open auth) so the open association
+         * is exactly open. */
+        static const struct {
+            const char *var;
+            const char *val;
+            const char *what;
+        } open_profile[] = {
+            {"ieee80211w", "0", "set pmf"},
+            {"auth_alg", "OPEN", "set auth_alg"},
+        };
+        for (size_t i = 0;
+             i < sizeof(open_profile) / sizeof(open_profile[0]);
+             i++) {
+            if (wpa_cli_ok(iface, open_profile[i].what,
+                            (const char *[]){"set_network", id,
+                                             open_profile[i].var,
+                                             open_profile[i].val,
+                                             NULL}) != 0)
+                return 1;
+        }
+    }
     /* Same three-argument shape as the ssid call above. Only when a
      * password was given — a stored PSK is left in place. */
-    if (psk) {
+    if (psk && !open_network) {
         wifi_escape(psk, esc, sizeof(esc));
         snprintf(val, sizeof(val), "\"%s\"", esc);
         if (wpa_cli_ok(iface, "set key",
@@ -13495,7 +13619,15 @@ static int cmd_net_wifi_connect(int argc, char **argv)
                          sizeof(attempt.last_state), "%s", state);
             wpa_status_field_into(out, "bssid", attempt.bssid,
                                   sizeof(attempt.bssid));
-            if (strcmp(state, "COMPLETED") == 0)
+            /* COMPLETED only counts on the target SSID: a stale
+             * COMPLETED from the previous network must not read
+             * as this connect succeeding. */
+            char cur_ssid[64] = "";
+            wpa_status_field_into(out, "ssid", cur_ssid,
+                                  sizeof(cur_ssid));
+            if (strcmp(state, "COMPLETED") == 0 &&
+                (cur_ssid[0] == '\0' ||
+                 strcmp(cur_ssid, ssid) == 0))
                 associated = 1;
             else if (strcmp(state, "AUTHENTICATING") == 0)
                 attempt.saw_authenticating = 1;
@@ -13529,12 +13661,17 @@ static int cmd_net_wifi_connect(int argc, char **argv)
             (attempt.saw_m1 && !attempt.saw_m3 &&
              attempt.disconnect_reason == 15) ||
             attempt.disconnect_cycles >= 2) {
+            /* Quiesce before returning: a failed select left
+             * selected is retried indefinitely and poisons the
+             * next connect (xfinity after Jamaica, 2026-12-13). */
+            wifi_disconnect_quiet(iface);
             wifi_attempt_report(&attempt, ssid);
             return 1;
         }
     }
     if (!associated) {
         wifi_attempt_scan_log(&attempt);
+        wifi_disconnect_quiet(iface);
         wifi_attempt_report(&attempt, ssid);
         return 1;
     }
