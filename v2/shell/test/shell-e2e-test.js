@@ -82,10 +82,20 @@ let clipboardFile = "empty";
 // WiFi dropdown: the connect/disconnect/toggle commands the shell
 // ran (recorded by the canned wifi answers above).
 const wifiConnects = [];
+// Lock keys (lock-screen follow-up): the `sevyn lock` engagements
+// the shell ran (recorded so the lock-requested check can prove the
+// chord engaged the lock). The mock answers success; the real
+// no-passcode inertness (exit 1) is the sevyn.c verb's contract,
+// proved by test-lock.py.
+const lockExecs = [];
 // When set, the next `sevyn net wifi connect` fails (a wrong/stale
 // stored PSK) so the stored-credential failure path can be tested.
 let wifiConnectFailNext = false;
 Sevyn._execHandler = (cmd) => {
+  if (cmd === "sevyn lock") {
+    lockExecs.push(cmd);
+    return "0\n";
+  }
   if (cmd === "sevyn settings get wallpaperStyle") return "0\nwallpaperStyle=default\n";
   if (cmd === "sevyn settings get wallpaperColor") return "0\nwallpaperColor=#090b11\n";
   if (cmd === "sevyn settings get accent") return "0\naccent=violet\n";
@@ -4310,14 +4320,16 @@ check("status push re-renders the tray", () => {
   // lock-requested event reaches the shell's handler and nothing
   // else happens (no launcher opens, no state changes).
   await checkAsync(
-    "lock: lock-requested reaches the shell (logs, no lock screen yet)",
+    "lock: lock-requested reaches the shell and engages",
     async () => {
       assert.ok(!launcherOpen(lastPresent().ops), "launcher starts closed");
+      const lockBefore = lockExecs.length;
       fireLockRequested();
       await flush();
+      assert.equal(lockExecs.length, lockBefore + 1, "lock-requested runs sevyn lock once");
       assert.ok(
         Sevyn._logs.some(
-          (l) => l === "LOCK requested (no lock screen yet — gap unit 33)",
+          (l) => l === "LOCK requested",
         ),
         "lock-requested logs the request, logs=" + JSON.stringify(Sevyn._logs.slice(-5)),
       );

@@ -807,14 +807,15 @@ export function Shell(): React.ReactElement {
       if (launcherRef.current) closeLauncher();
       else openLauncher("spotlight");
     });
-    // Global lock chords (gap unit 19): the compositor swallows
+    // Lock keys (Genesis C10): the compositor swallows
     // Ctrl-Cmd-Q / Super+L wherever focus is and sends
-    // `lock-requested` over the bridge. There is no lock screen yet
-    // (gap unit 33 builds it) — until then the handler only logs,
-    // so the dispatch path is observable end to end without
-    // changing any lock behavior.
+    // `lock-requested` over the bridge. Engaging is the same verb
+    // the system menu's Lock item runs: `sevyn lock` engages only
+    // when a passcode is set and exits 1 with no record, so a
+    // press with no passcode set does nothing.
     Sevyn.onLockRequested(() => {
-      Sevyn.log("LOCK requested (no lock screen yet — gap unit 33)");
+      Sevyn.log("LOCK requested");
+      Sevyn.exec("sevyn lock");
     });
     // Screenshot key (gap unit 24): Print anywhere — the
     // compositor swallows it and sends `screenshot-requested`
