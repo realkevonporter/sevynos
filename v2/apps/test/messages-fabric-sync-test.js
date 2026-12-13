@@ -41,6 +41,7 @@ const msg = path.join(apps, "messages");
 const music = path.join(apps, "music");
 const maps = path.join(apps, "maps");
 const settings = path.join(apps, "settings");
+const radio = path.join(apps, "radio");
 
 const byteIdentical = [
   [msg, "cli.ts", path.join(apps, "cli.ts")],
@@ -73,6 +74,14 @@ const byteIdentical = [
   // Software Update pane logic (2026-12-11): canonical in
   // v2/apps/src/update-ui.ts (the reconciler pane imports it).
   [settings, "update-ui.ts", path.join(apps, "update-ui.ts")],
+  // SevynMusic Radio (Fabric, 2026-12-11): same pattern, plus the
+  // audiod adapter its mixer/player drive.
+  [radio, "cli.ts", path.join(apps, "cli.ts")],
+  [radio, "icons.ts", path.join(apps, "icons.ts")],
+  [radio, "sevyn-audio.js", path.join(repo, "rn", "renderer", "sevyn-audio.js")],
+  [radio, "sevyn-audio.d.ts", path.join(repo, "rn", "renderer", "sevyn-audio.d.ts")],
+  [radio, "tokens.js", path.join(repo, "rn", "renderer", "tokens.js")],
+  [radio, "tokens.d.ts", path.join(repo, "rn", "renderer", "tokens.d.ts")],
 ];
 
 for (const [dir, copyName, canonical] of byteIdentical) {
@@ -114,6 +123,12 @@ assertEqual(
   normaliseTheme(read(path.join(settings, "theme.ts"))),
   normaliseTheme(read(path.join(apps, "theme.ts"))),
   "settings/theme.ts",
+);
+
+assertEqual(
+  normaliseTheme(read(path.join(radio, "theme.ts"))),
+  normaliseTheme(read(path.join(apps, "theme.ts"))),
+  "radio/theme.ts",
 );
 
 console.log("fabric sync: all copies match their canonicals");

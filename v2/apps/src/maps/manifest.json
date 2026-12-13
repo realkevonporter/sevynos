@@ -3,8 +3,10 @@
   "glyph": "M",
   "id": "maps",
   "name": "Maps",
-  "permissions": ["cli.exec"],
+  "permissions": [
+    "cli.exec"
+  ],
   "renderer": "fabric",
   "singleInstance": true,
-  "version": "2.0.0"
+  "version": "2.0.2"
 }

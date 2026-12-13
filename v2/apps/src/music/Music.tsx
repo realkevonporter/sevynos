@@ -68,9 +68,12 @@ import {
   isTrackEnded,
   nextInQueue,
   parseMusicState,
+  parseRadioStations,
   prevInQueue,
   progressFraction,
   quoteArg,
+  radioStationsCommand,
+  radioStreamUrl,
   removeFromPlaylist,
   searchGroups,
   seekTargetForFraction,
@@ -80,7 +83,7 @@ import {
   tracksForPaths,
   unshuffle,
 } from "./music-lib";
-import type { Album, MusicState, RepeatMode, Track } from "./music-lib";
+import type { Album, MusicState, RadioStation, RepeatMode, Track } from "./music-lib";
 import { getOpenFile, subscribeOpenFile } from "./open-file";
 import { AudiodError, SevynAudio } from "./sevyn-audio";
 import type { AudiodStatus } from "./sevyn-audio";
@@ -101,7 +104,14 @@ const GRID_PAD = 20;
 const GRID_GAP = 16;
 
 type LibraryView =
-  "recent" | "artists" | "albums" | "songs" | "upnext" | "favorites" | "playlist";
+  | "recent"
+  | "artists"
+  | "albums"
+  | "songs"
+  | "upnext"
+  | "favorites"
+  | "playlist"
+  | "radio";
 
 type PlaybackStatus = {
   playing: boolean;
@@ -277,7 +287,14 @@ function albumArt(key: string, size: number): React.ReactElement {
 }
 
 export function Music(): React.ReactElement {
-  const { mode, colors, accent, accentFill } = useTheme();
+  // Mockup-locked dark theme (Kevon 2026-12-12: app must look exactly
+  // like the approved dark mockup) — NOT the OS light/dark mode. The
+  // user accent still applies, resolved for dark.
+  const theme = useTheme();
+  const mode: "light" | "dark" = "dark";
+  const colors = tokens.color.dark;
+  const accent = theme.accent;
+  const accentFill = resolveAccent(accent, mode).fill;
   const { width: winWidth } = useWindowDimensions();
   const glyph = (icon: string): string =>
     mode === "light" ? symbolDarkPath(icon) : symbolPath(icon);
@@ -304,6 +321,14 @@ export function Music(): React.ReactElement {
   const [newPlaylistName, setNewPlaylistName] = React.useState<string>("");
   const [miniPlayerOpen, setMiniPlayerOpen] = React.useState<boolean>(false);
   const [castOpen, setCastOpen] = React.useState<boolean>(false);
+  // SevynMusic Radio stations (Kevon 2026-12-12: radios listenable
+  // in Music). Directory from music.sevynos.org, stream through
+  // audiod like a track; radioSlug is the station on air here.
+  const [stations, setStations] = React.useState<RadioStation[]>([]);
+  const [stationsLoading, setStationsLoading] = React.useState<boolean>(false);
+  const [stationsError, setStationsError] = React.useState<string>("");
+  const [radioSlug, setRadioSlug] = React.useState<string>("");
+  const radioStation = stations.find((st) => st.slug === radioSlug) ?? null;
 
   const pollRef = React.useRef<boolean>(false);
   const advancingRef = React.useRef<boolean>(false);
@@ -406,6 +431,7 @@ export function Music(): React.ReactElement {
     const next = await callAudio(() => SevynAudio.play({ path: track.path, track }));
     if (next === null) return;
     handledEndRef.current = "";
+    setRadioSlug("");
     setCurrentPath(track.path);
     setStatus(next);
     Sevyn.log("MUSIC play " + track.path);
@@ -426,6 +452,38 @@ export function Music(): React.ReactElement {
     const inLibrary = tracks.find((t) => t.path === path);
     await playTrack(inLibrary ?? trackFromPath(path));
     Sevyn.log("MUSIC queue " + label + " " + path);
+  }
+
+  function loadStations(): void {
+    setStationsLoading(true);
+    try {
+      const { out } = runCli(radioStationsCommand());
+      const parsed = parseRadioStations(out);
+      setStations(parsed.stations);
+      setStationsError(parsed.error);
+      Sevyn.log("MUSIC radio stations " + String(parsed.stations.length));
+    } catch (e) {
+      setStationsError(e instanceof Error ? e.message : "Radio directory failed");
+    }
+    setStationsLoading(false);
+  }
+
+  async function toggleStation(station: RadioStation): Promise<void> {
+    if (radioSlug === station.slug && status.playing) {
+      const next = await callAudio(() => SevynAudio.stop());
+      if (next !== null) {
+        setStatus(next);
+        setRadioSlug("");
+      }
+      return;
+    }
+    const next = await callAudio(() => SevynAudio.play(radioStreamUrl(station.slug)));
+    if (next === null) return;
+    handledEndRef.current = "";
+    setCurrentPath(null);
+    setRadioSlug(station.slug);
+    setStatus(next);
+    Sevyn.log("MUSIC radio play " + station.slug);
   }
 
   // Library + playback state + open-file on mount.
@@ -490,9 +548,14 @@ export function Music(): React.ReactElement {
       const next = await callAudio(() => SevynAudio.status());
       if (next !== null) {
         setStatus(next);
-        if (next.trackPath !== null && next.trackPath !== currentPath) {
+        if (
+          next.trackPath !== null &&
+          next.trackPath !== currentPath &&
+          !/^https?:\/\//i.test(next.trackPath)
+        ) {
           // The daemon is playing something this window did not
-          // start (mini player, earlier session): adopt it.
+          // start (mini player, earlier session): adopt it. A stream
+          // URL is radio, not a library path — never adopt it.
           setCurrentPath(next.trackPath);
         }
         const endedPath = next.trackPath ?? currentPath;
@@ -511,7 +574,11 @@ export function Music(): React.ReactElement {
   // duration is the auto-advance trigger. Self-rescheduling
   // setTimeout — the runtime has no setInterval guarantee.
   React.useEffect(() => {
-    if (currentPath === null || (!status.playing && !status.paused)) return undefined;
+    if (
+      (currentPath === null && radioSlug === "") ||
+      (!status.playing && !status.paused)
+    )
+      return undefined;
     let stopped = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const tick = (): void => {
@@ -525,7 +592,7 @@ export function Music(): React.ReactElement {
       if (timer !== undefined) clearTimeout(timer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentPath, status.playing, status.paused]);
+  }, [currentPath, radioSlug, status.playing, status.paused]);
 
   async function togglePlay(): Promise<void> {
     if (status.paused) {
@@ -571,7 +638,10 @@ export function Music(): React.ReactElement {
 
   async function stopPlayback(): Promise<void> {
     const next = await callAudio(() => SevynAudio.stop());
-    if (next !== null) setStatus(next);
+    if (next !== null) {
+      setStatus(next);
+      setRadioSlug("");
+    }
   }
 
   async function seekTo(seconds: number): Promise<void> {
@@ -934,6 +1004,31 @@ export function Music(): React.ReactElement {
           String(tracks.length),
         )}
         {sidebarItem("Up Next", "play", view === "upnext", () => setView("upnext"))}
+        <View
+          style={{
+            height: 1,
+            backgroundColor: colors.border,
+            marginLeft: 12,
+            marginRight: 8,
+            marginTop: 14,
+            marginBottom: 12,
+          }}
+        />
+        <Text
+          style={{ ...typeStyle("body"), color: colors.textSecondary, paddingLeft: 12 }}
+        >
+          Radio
+        </Text>
+        {sidebarItem(
+          "Stations",
+          "play",
+          view === "radio",
+          () => {
+            setView("radio");
+            loadStations();
+          },
+          stations.length > 0 ? String(stations.length) : "",
+        )}
         <View
           style={{
             height: 1,
@@ -1614,6 +1709,163 @@ export function Music(): React.ReactElement {
           },
         );
       }
+      case "radio": {
+        return (
+          <View style={{ flex: 1 }}>
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                paddingLeft: GRID_PAD,
+                paddingRight: GRID_PAD,
+                paddingTop: 18,
+                paddingBottom: 6,
+              }}
+            >
+              <View style={{ flex: 1 }}>
+                <Text
+                  style={{
+                    ...typeStyle("title1"),
+                    fontWeight: "bold",
+                    color: colors.textPrimary,
+                  }}
+                >
+                  Radio
+                </Text>
+                <Text
+                  style={{
+                    ...typeStyle("callout"),
+                    color: colors.textSecondary,
+                    marginTop: 2,
+                  }}
+                >
+                  SevynMusic Radio stations · music.sevynos.org
+                </Text>
+              </View>
+              {controlButton(stationsLoading ? "Loading…" : "Refresh", loadStations)}
+            </View>
+            {stationsError !== "" ? (
+              <Text
+                style={{
+                  ...typeStyle("body"),
+                  color: "#f87171",
+                  paddingLeft: GRID_PAD,
+                  paddingRight: GRID_PAD,
+                  paddingTop: 8,
+                }}
+              >
+                {stationsError}
+              </Text>
+            ) : null}
+            {stations.length === 0 && !stationsLoading && stationsError === "" ? (
+              emptyState(
+                "No stations yet",
+                "Stations created in SevynMusic Radio will appear here to listen.",
+              )
+            ) : (
+              <ScrollView style={{ flex: 1, paddingTop: 8, paddingBottom: 12 }}>
+                {stations.map((station) => {
+                  const onAir = radioSlug === station.slug && status.playing;
+                  return (
+                    <View
+                      key={station.slug}
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        backgroundColor: onAir ? rowSelectionTint : colors.surface,
+                        borderRadius: 14,
+                        padding: 14,
+                        marginLeft: GRID_PAD,
+                        marginRight: GRID_PAD,
+                        marginBottom: 10,
+                      }}
+                    >
+                      {albumArt("radio:" + station.slug, 52)}
+                      <View style={{ flex: 1, marginLeft: 14 }}>
+                        <View style={{ flexDirection: "row", alignItems: "center" }}>
+                          <Text
+                            numberOfLines={1}
+                            style={{
+                              ...typeStyle("title3"),
+                              fontWeight: "bold",
+                              color: colors.textPrimary,
+                            }}
+                          >
+                            {station.name}
+                          </Text>
+                          <Text
+                            style={{
+                              ...typeStyle("caption1"),
+                              fontWeight: "bold",
+                              color: station.live ? "#f87171" : "#a78bfa",
+                              marginLeft: 8,
+                            }}
+                          >
+                            {station.live ? "● ON AIR · LIVE" : "● ON AIR · AUTODJ"}
+                          </Text>
+                        </View>
+                        <Text
+                          numberOfLines={1}
+                          style={{
+                            ...typeStyle("callout"),
+                            color: colors.textSecondary,
+                            marginTop: 3,
+                          }}
+                        >
+                          {(station.genre !== "" ? station.genre + " · " : "") +
+                            String(station.listeners) +
+                            (station.listeners === 1 ? " listener" : " listeners") +
+                            " · " +
+                            String(station.trackCount) +
+                            " tracks"}
+                        </Text>
+                        <Text
+                          numberOfLines={1}
+                          style={{
+                            ...typeStyle("callout"),
+                            color: colors.textSecondary,
+                            marginTop: 2,
+                          }}
+                        >
+                          {station.nowTitle !== ""
+                            ? "Now playing: " +
+                              station.nowTitle +
+                              (station.nowArtist !== ""
+                                ? " — " + station.nowArtist
+                                : "")
+                            : "Now playing: —"}
+                        </Text>
+                      </View>
+                      <Pressable
+                        accessibilityLabel={
+                          onAir ? "Stop " + station.name : "Listen to " + station.name
+                        }
+                        onPress={() => {
+                          void toggleStation(station);
+                        }}
+                        style={{
+                          width: 52,
+                          height: 52,
+                          borderRadius: 26,
+                          backgroundColor: "#ec4899",
+                          justifyContent: "center",
+                          alignItems: "center",
+                        }}
+                      >
+                        <Text
+                          style={{ color: "#FFFFFF", fontSize: 18, fontWeight: "bold" }}
+                        >
+                          {onAir ? "❚❚" : "▶"}
+                        </Text>
+                      </Pressable>
+                    </View>
+                  );
+                })}
+              </ScrollView>
+            )}
+          </View>
+        );
+      }
       case "playlist": {
         const playlist = musicState.playlists.find((p) => p.id === playlistId);
         if (playlist === undefined) {
@@ -1706,7 +1958,7 @@ export function Music(): React.ReactElement {
                   color: colors.textPrimary,
                 }}
               >
-                {current !== null ? current.title : "Nothing playing"}
+                {radioStation !== null ? radioStation.name : current !== null ? current.title : "Nothing playing"}
               </Text>
               <Text
                 numberOfLines={1}
@@ -1716,9 +1968,14 @@ export function Music(): React.ReactElement {
                   marginTop: 2,
                 }}
               >
-                {current !== null
-                  ? current.artist + " · " + current.album + " · " + stateLabel
-                  : "Tap a track to play it."}
+                {radioStation !== null
+                  ? "SevynMusic Radio · " +
+                    (radioStation.nowTitle !== ""
+                      ? radioStation.nowTitle
+                      : stateLabel)
+                  : current !== null
+                    ? current.artist + " · " + current.album + " · " + stateLabel
+                    : "Tap a track to play it."}
               </Text>
             </View>
           </Pressable>

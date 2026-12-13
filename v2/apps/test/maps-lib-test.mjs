@@ -119,11 +119,13 @@ check("recents dedupe, newest first, capped", () => {
   assert.equal(state.recents.filter((p) => p.id === "p15").length, 1);
 });
 
-check("quoteArg + net fetch command shape", () => {
-  assert.equal(quoteArg("a'b"), "'a'\\''b'");
+check("quoteArg double-quotes (host bridge strips only double quotes)", () => {
+  assert.equal(quoteArg('a"b'), '"a\\"b"');
+  assert.equal(quoteArg("plain"), '"plain"');
+  assert.equal(quoteArg("a'b"), "\"a'b\"");
   const cmd = netFetchCommand("https://photon.komoot.io/api/?q=a%20b&limit=8");
-  assert.ok(cmd.startsWith("sevyn net fetch --method GET 'https://"));
-  assert.ok(cmd.includes("--header 'User-Agent:SevynMaps%2F2.0"));
+  assert.ok(cmd.startsWith('sevyn net fetch --method GET "https://'));
+  assert.ok(cmd.includes('--header "User-Agent:SevynMaps%2F2.0'));
 });
 
 check("parseNetFetchJson reads status/headers/body", () => {
