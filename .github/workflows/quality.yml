@@ -641,6 +641,15 @@ jobs:
           g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host
           -o /tmp/test-touch-input v2/rn/host/test-touch-input.cc
           && /tmp/test-touch-input
+      # Lock blackout: which release request a fatal lock-client
+      # path may legally send (destroy before `locked`,
+      # unlock_and_destroy after it, never unlock a refused lock).
+      - name: Compile + run the lock-client-state unit test (no Wayland, no Hermes)
+        run: >-
+          g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host
+          -o /tmp/test-lock-client-state
+          v2/rn/host/test-lock-client-state.cc
+          && /tmp/test-lock-client-state
       - name: Compile + run the quit-shortcut unit test (no Wayland, no Hermes)
         run: >-
           g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host
