@@ -84,6 +84,13 @@ REPO = HERE.parent.parent
 APPS_TS = REPO / "v2" / "shell" / "src" / "apps.ts"
 SIGN_HELPER = REPO / "v2" / "loader" / "ed25519-sign.c"
 
+# Store version/build stamps: manifest version+build MUST match the
+# Store catalog entry for that app, or the Store's (version, build)
+# update check offers "Update" forever (installed registry records
+# the manifest build; a missing/lower build never satisfies the
+# catalog). Bump version+build here and in the catalog together
+# whenever republishing an app to the Store.
+#
 # Per-app overrides beyond apps.ts (id -> manifest fields). Terminal
 # is the protected system app (the recovery path); terminal, settings,
 # files, browser, music, and the two M10 comms apps run the `sevyn`
@@ -121,7 +128,9 @@ OVERRIDES = {
     "music": {
         "permissions": ["cli.exec", "status.read"],
         "renderer": "fabric",
-        "version": "2.0.0",
+        # Match Store catalog (2.1.1 build 4); bump together.
+        "version": "2.1.1",
+        "build": 4,
     },
     # Photos is a real app with its own hbc (redesign, REPORT.md §7):
     # Library / Albums / Memories + viewer over `sevyn files`, so it
@@ -299,7 +308,9 @@ def main():
         OVERRIDES["settings"] = {
             **OVERRIDES["settings"],
             "renderer": "fabric",
-            "version": "2.0.0",
+            # Match Store catalog (2.1.0 build 2); bump together.
+            "version": "2.1.0",
+            "build": 2,
             "singleInstance": True,
         }
 
@@ -321,7 +332,9 @@ def main():
         OVERRIDES["browser"] = {
             "permissions": ["cli.exec"],
             "renderer": "fabric",
+            # Match Store catalog (2.0.1 build 2); bump together.
             "version": "2.0.1",
+            "build": 2,
             "singleInstance": True,
         }
 
@@ -436,6 +449,8 @@ def main():
                 # effects bundled under assets/sounds/ (played via
                 # Sevyn.audioPlay/audiod — no permission needed).
                 "version": "1.1.0",
+                # Match Store catalog build; bump together.
+                "build": 1,
                 "entry": "app.hbc",
                 "color": "#16a34a",
                 "glyph": "S",
@@ -464,14 +479,16 @@ def main():
             # image build never passes it, so no maps bundle is
             # baked into the image. Manifest fields mirror the stock
             # fields; colour/glyph must match the Store listing.
-            # renderer "fabric" + version 2.0.0: the S6 RN rebuild
+            # renderer "fabric" + version 2.0.2 build 5 (match Store
+            # catalog; bump together): the S6 RN rebuild
             # (native MapLibre, no WebView) — permissions drop
             # "browser" (tiles fetch host-side; interim services
             # ride `sevyn net fetch` through cli.exec).
             manifest = {
                 "id": "maps",
                 "name": "Maps",
-                "version": "2.0.0",
+                "version": "2.0.2",
+                "build": 5,
                 "entry": "app.hbc",
                 "color": "#15803d",
                 "glyph": "M",
@@ -500,6 +517,8 @@ def main():
                 "id": "messages",
                 "name": "Messages",
                 "version": "1.1.0",
+                # Match Store catalog build; bump together.
+                "build": 1,
                 "entry": "app.hbc",
                 "color": "#22c55e",
                 "glyph": "M",
