@@ -13457,30 +13457,25 @@ static int cmd_net_wifi_connect(int argc, char **argv)
      * connect) used to make the supplicant ignore the PSK and do an
      * open association the WPA2 AP rejects.
      *
-     * Jamaica test (2026-12-11, Kevon-approved): force a complete
-     * pure WPA2-PSK profile for EVERY secured connect. #463 already
-     * made transitional networks plain "WPA-PSK" and #469 wrote
-     * ieee80211w=0 explicitly; both were in the 2026-12-10 nightly
-     * where association to Jamaica succeeded and the AP's EAPOL-Key
-     * Message 1 still never arrived. Two offering deltas remained:
-     * (a) a scan whose strongest BSSID classified "wpa3" (SAE-only)
-     * still selected key_mgmt=SAE + ieee80211w=1 — the scan's
-     * strongest BSSID is not necessarily the BSS the supplicant
-     * associates to, so a transitional SSID could still be offered
-     * SAE; (b) proto/pairwise/group/auth_alg were never written, so
-     * the supplicant's permissive defaults (WPA+RSN proto, TKIP in
-     * the cipher lists) or stale saved-entry values rode along.
-     * Writing the whole profile explicitly removes both: what the
-     * AP sees is exactly WPA2-PSK-CCMP, PMF off, open auth — no SAE
-     * offered in any combination. Open networks are unchanged
-     * (key_mgmt NONE, no profile fields written).
-     *
-     * Tradeoff, deliberate for the test: a genuine WPA3-only AP
-     * will not connect while this stands. If Jamaica connects, the
-     * follow-up restores SAE for positively SAE-only networks with
-     * that evidence in hand; if Message 1 still never arrives, the
-     * client offering is fully refuted and the split narrows to
-     * AP-holds-M1 vs driver-drops-M1. */
+     * Jamaica test (2026-12-11, Kevon-approved) forced a complete
+     * pure WPA2-PSK profile for EVERY secured connect to test
+     * whether offering SAE was why EAPOL-Key Message 1 never
+     * arrived. That test has run its course: on 2026-12-13 the
+     * stage-aware error (see the wait loop) showed Message 1 DOES
+     * arrive and the AP then ends the handshake — consistent with
+     * a transitional WPA2/WPA3 gateway refusing a PMF-off,
+     * PSK-only client, with the refusal masquerading as a wrong
+     * password. So the profile is AKM-aware again, from the fresh
+     * scan: transitional / WPA3 / unknown offer "WPA-PSK SAE" with
+     * ieee80211w=1 (PMF optional — required for SAE, tolerated by
+     * PSK) and sae_password alongside psk; positively-WPA2 keeps
+     * plain WPA-PSK with PMF off. "unknown" (scan missed the SSID)
+     * offers both: the supplicant picks the AKM the AP actually
+     * advertises, and a WPA2-only AP simply never selects SAE.
+     * proto/pairwise/group/auth_alg are still written explicitly
+     * so no stale saved-entry values ride along. Open networks
+     * are unchanged (key_mgmt NONE, no profile fields written).
+     */
     /* A positively-open AKM wins over any stored PSK: a saved
      * entry that somehow holds a password (typed at a prompt for
      * an open SSID, or left by an older entry) must not force
@@ -13488,7 +13483,9 @@ static int cmd_net_wifi_connect(int argc, char **argv)
      * out. The stored PSK is simply not used for open networks. */
     int open_network = strcmp(akm, "open") == 0;
     int use_psk = !open_network && (psk || stored_psk);
-    const char *key_mgmt = use_psk ? "WPA-PSK" : "NONE";
+    int offer_sae = use_psk && strcmp(akm, "wpa2") != 0;
+    const char *key_mgmt =
+        offer_sae ? "WPA-PSK SAE" : use_psk ? "WPA-PSK" : "NONE";
     if (wpa_cli_ok(iface, "set key_mgmt",
                     (const char *[]){"set_network", id, "key_mgmt",
                                      key_mgmt, NULL}) != 0)
@@ -13501,12 +13498,12 @@ static int cmd_net_wifi_connect(int argc, char **argv)
                                      NULL}) != 0)
         return 1;
     if (use_psk) {
-        static const struct {
+        const struct {
             const char *var;
             const char *val;
             const char *what;
         } profile[] = {
-            {"ieee80211w", "0", "set pmf"},
+            {"ieee80211w", offer_sae ? "1" : "0", "set pmf"},
             {"proto", "RSN", "set proto"},
             {"pairwise", "CCMP", "set pairwise"},
             {"group", "CCMP", "set group"},
@@ -13552,6 +13549,18 @@ static int cmd_net_wifi_connect(int argc, char **argv)
         snprintf(val, sizeof(val), "\"%s\"", esc);
         if (wpa_cli_ok(iface, "set key",
                         (const char *[]){"set_network", id, "psk", val,
+                                         NULL}) != 0)
+            return 1;
+        /* SAE derives its own keys from the passphrase; without
+         * sae_password the SAE half of a transitional offer has
+         * nothing to authenticate with. A stored-PSK reconnect
+         * (no password argument) leaves any previously stamped
+         * sae_password in place, and the PSK AKM remains offered
+         * either way. */
+        if (offer_sae &&
+            wpa_cli_ok(iface, "set sae_password",
+                        (const char *[]){"set_network", id,
+                                         "sae_password", val,
                                          NULL}) != 0)
             return 1;
     }
@@ -13675,21 +13684,52 @@ static int cmd_net_wifi_connect(int argc, char **argv)
         wifi_attempt_report(&attempt, ssid);
         return 1;
     }
-    char *dhcp_out = NULL;
-    char *dhcp_argv[] = {"/bin/busybox", "udhcpc", "-i", iface,
-                         "-s", "/etc/udhcpc.script",
-                         "-q", "-t", "5", "-n", NULL};
-    if (run_capture(dhcp_argv, &dhcp_out) != 0) {
-        /* BusyBox multi-call binary not at /bin/busybox (dev host):
-         * try a standalone udhcpc. */
+    /* DHCP: association alone gives no address, and a no-lease
+     * udhcpc used to be reported as "connected / address: none"
+     * success (xfinitywifi, 2026-12-13 photo). udhcpc -n exits
+     * nonzero when no lease is obtained, so its exit code is the
+     * verdict: retry once (a single discover round can lose to a
+     * slow AP), then fail honestly. SEVYN_UDHCPC is a test hook
+     * (the SEVYN_WPA_CLI pattern); unset in the image. */
+    int dhcp_rc = -1;
+    for (int attempt_dhcp = 0; attempt_dhcp < 2 && dhcp_rc != 0;
+         attempt_dhcp++) {
+        char *dhcp_out = NULL;
+        const char *udhcpc_override = getenv("SEVYN_UDHCPC");
+        if (udhcpc_override && udhcpc_override[0]) {
+            char *dhcp_argv[] = {(char *)udhcpc_override, "-i", iface,
+                                 "-s", "/etc/udhcpc.script",
+                                 "-q", "-t", "5", "-n", NULL};
+            dhcp_rc = run_capture(dhcp_argv, &dhcp_out);
+        } else {
+            char *dhcp_argv[] = {"/bin/busybox", "udhcpc", "-i", iface,
+                                 "-s", "/etc/udhcpc.script",
+                                 "-q", "-t", "5", "-n", NULL};
+            dhcp_rc = run_capture(dhcp_argv, &dhcp_out);
+            if (dhcp_rc == 127) {
+                /* BusyBox multi-call binary not at /bin/busybox
+                 * (dev host): try a standalone udhcpc. Only 127
+                 * (spawn/missing) falls through — a real no-lease
+                 * exit must not be masked by a second client. */
+                free(dhcp_out);
+                dhcp_out = NULL;
+                char *dhcp_argv2[] = {"udhcpc", "-i", iface,
+                                      "-s", "/etc/udhcpc.script",
+                                      "-q", "-t", "5", "-n", NULL};
+                dhcp_rc = run_capture(dhcp_argv2, &dhcp_out);
+            }
+        }
         free(dhcp_out);
-        dhcp_out = NULL;
-        char *dhcp_argv2[] = {"udhcpc", "-i", iface,
-                              "-s", "/etc/udhcpc.script",
-                              "-q", "-t", "5", "-n", NULL};
-        run_capture(dhcp_argv2, &dhcp_out);
     }
-    free(dhcp_out);
+    if (dhcp_rc != 0) {
+        cmd_net_announce();
+        fprintf(stderr,
+                "error: associated with %s but DHCP got no lease "
+                "(udhcpc exit %d after retry) — no address, not "
+                "connected\n",
+                ssid, dhcp_rc);
+        return 1;
+    }
     cmd_net_announce();
     char name[IFNAMSIZ] = "";
     char addr[INET_ADDRSTRLEN] = "";

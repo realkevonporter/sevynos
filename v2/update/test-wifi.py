@@ -26,6 +26,15 @@ Scenarios:
                   network is not retried into the next connect
   auth-reject     CTRL-EVENT-AUTH-REJECT status 13 -> refused
                   authentication, password not tested
+  transitional    Jamaica scan is WPA2-PSK+WPA3-SAE -> profile
+                  must offer WPA-PSK SAE, ieee80211w=1, and
+                  sae_password alongside psk (2026-12-13: M1
+                  arrives, PMF-off PSK-only profile refused)
+  wpa2            positively-WPA2 scan -> plain WPA-PSK,
+                  ieee80211w=0, no sae_password
+  dhcp-retry      udhcpc no-lease once, lease on retry -> connects
+  dhcp-no-lease   udhcpc never leases -> honest failure, never
+                  "connected / address: none" success
   xfinity-after-jamaica
                   supplicant stuck retrying Jamaica (4WAY, scan
                   FAIL-BUSY), saved open xfinitywifi entry holding
@@ -93,7 +102,10 @@ elif cmd == "scan":
     print("FAIL-BUSY" if get_state() == "jamaica-retry" else "OK")
 elif cmd == "scan_results":
     print("bssid / frequency / signal level / flags / ssid")
-    print("fa:d0:0e:02:cc:f5\t2462\t-55\t[WPA2-PSK-CCMP][WPA3-SAE-CCMP][ESS]\tJamaica")
+    if scenario == "wpa2":
+        print("fa:d0:0e:02:cc:f5\t2462\t-55\t[WPA2-PSK-CCMP][ESS]\tJamaica")
+    else:
+        print("fa:d0:0e:02:cc:f5\t2462\t-55\t[WPA2-PSK-CCMP][WPA3-SAE-CCMP][ESS]\tJamaica")
     print("aa:bb:cc:dd:ee:01\t5180\t-60\t[ESS]\txfinitywifi")
 elif cmd == "list_networks":
     print("network id / ssid / bssid / flags")
@@ -143,14 +155,36 @@ elif cmd == "status":
             "wrong-password": "4WAY_HANDSHAKE",
             "jamaica": "4WAY_HANDSHAKE",
             "auth-reject": "AUTHENTICATING",
+            "wpa2": "COMPLETED",
+            "dhcp-retry": "COMPLETED",
+            "dhcp-no-lease": "COMPLETED",
         }.get(scenario, "DISCONNECTED")
         print(f"wpa_state={state}")
-        print("ssid=Jamaica")
+        print("ssid=xfinitywifi" if scenario.startswith("dhcp") else "ssid=Jamaica")
         print("bssid=fa:d0:0e:02:cc:f5")
     else:
         print("wpa_state=DISCONNECTED")
 else:
     print("OK")
+"""
+
+
+MOCK_UDHCPC = r"""#!/usr/bin/env python3
+import os, sys
+mode = os.environ.get("MOCK_DHCP_MODE", "success")
+calls = os.environ.get("MOCK_DHCP_CALLS", "")
+n = 0
+if calls:
+    try:
+        n = len(open(calls).read().splitlines())
+    except Exception:
+        n = 0
+    with open(calls, "a") as f:
+        f.write("udhcpc\n")
+if mode == "fail" or (mode == "retry" and n == 0):
+    print("udhcpc: no lease, failing")
+    sys.exit(1)
+print("udhcpc: lease obtained")
 """
 
 
@@ -165,6 +199,10 @@ def main():
     mock = os.path.join(tmp, "wpa_cli")
     Path(mock).write_text(MOCK_WPA_CLI)
     os.chmod(mock, 0o755)
+    mock_dhcp = os.path.join(tmp, "udhcpc")
+    Path(mock_dhcp).write_text(MOCK_UDHCPC)
+    os.chmod(mock_dhcp, 0o755)
+    dhcp_calls = os.path.join(tmp, "dhcp-calls.txt")
     net_tree = os.path.join(tmp, "net")
     os.makedirs(os.path.join(net_tree, "wlan0"))
     conf = os.path.join(tmp, "wifi", "wpa_supplicant.conf")
@@ -174,7 +212,8 @@ def main():
     calls = os.path.join(tmp, "calls.txt")
     state_file = os.path.join(tmp, "mock-state.txt")
 
-    def connect(scenario, ssid="Jamaica", psk="test-password-123"):
+    def connect(scenario, ssid="Jamaica", psk="test-password-123",
+                dhcp_mode="success"):
         # Fresh log per attempt, seeded with a stale line from a
         # PREVIOUS attempt: its disconnect reason must not leak
         # into this attempt's verdict (the CLI snapshots the log
@@ -183,6 +222,7 @@ def main():
             "wlan0: CTRL-EVENT-DISCONNECTED bssid=aa:bb:cc:dd:ee:ff reason=15\n"
         )
         Path(calls).write_text("")
+        Path(dhcp_calls).write_text("")
         Path(state_file).write_text(
             "jamaica-retry" if scenario == "xfinity-after-jamaica" else ""
         )
@@ -197,6 +237,9 @@ def main():
             "MOCK_WIFI_SCENARIO": scenario,
             "MOCK_WIFI_CALLS": calls,
             "MOCK_WIFI_STATE_FILE": state_file,
+            "SEVYN_UDHCPC": mock_dhcp,
+            "MOCK_DHCP_MODE": dhcp_mode,
+            "MOCK_DHCP_CALLS": dhcp_calls,
         })
         argv = [binary, "net", "wifi", "connect", ssid]
         if psk:
@@ -241,6 +284,45 @@ def main():
           and not any("WPA-PSK" in c for c in xcalls), str(xcalls))
     check("pinned BSSID cleared", any("bssid any" in c for c in xcalls),
           str(xcalls))
+
+    # Transitional profile assertions ride the wrong-password
+    # attempt's calls (Jamaica scan = PSK+SAE): re-run to capture.
+    rc, out = connect("wrong-password")
+    tcalls = read_calls()
+    check("transitional offers WPA-PSK SAE",
+          any("key_mgmt WPA-PSK SAE" in c for c in tcalls), str(tcalls))
+    check("transitional sets ieee80211w 1 (PMF optional)",
+          any("ieee80211w 1" in c for c in tcalls), str(tcalls))
+    check("transitional sets sae_password alongside psk",
+          any('sae_password "test-password-123"' in c for c in tcalls)
+          and any('psk "test-password-123"' in c for c in tcalls),
+          str(tcalls))
+
+    rc, out = connect("wpa2")
+    wcalls = read_calls()
+    check("wpa2 connects", rc == 0, out)
+    check("wpa2 keeps plain WPA-PSK, no SAE offered",
+          any(c.endswith("key_mgmt WPA-PSK") for c in wcalls)
+          and not any("SAE" in c for c in wcalls), str(wcalls))
+    check("wpa2 keeps ieee80211w 0, no sae_password",
+          any("ieee80211w 0" in c for c in wcalls)
+          and not any("sae_password" in c for c in wcalls), str(wcalls))
+
+    rc, out = connect("dhcp-retry", ssid="xfinitywifi", psk=None,
+                      dhcp_mode="retry")
+    check("dhcp retry eventually connects", rc == 0, out)
+    check("dhcp retried exactly once",
+          len(Path(dhcp_calls).read_text().splitlines()) == 2,
+          Path(dhcp_calls).read_text())
+
+    rc, out = connect("dhcp-no-lease", ssid="xfinitywifi", psk=None,
+                      dhcp_mode="fail")
+    check("dhcp no-lease fails", rc != 0, out)
+    check("dhcp no-lease named honestly",
+          "DHCP got no lease" in out and "connected:" not in out, out)
+    check("dhcp no-lease retried once before failing",
+          len(Path(dhcp_calls).read_text().splitlines()) == 2,
+          Path(dhcp_calls).read_text())
 
     rc, out = connect("auth-reject")
     check("auth-reject fails", rc != 0, out)
