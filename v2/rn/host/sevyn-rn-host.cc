@@ -449,6 +449,11 @@ std::string runSevynStreaming(
   if (tokens.size() >= 3 && tokens[1] == "lock" &&
       tokens[2] == "set-passcode")
     logCmdline = "sevyn lock set-passcode <redacted>";
+  // W7 Wave D: `comms livekit join <url> <token>` carries a
+  // LiveKit JWT in argv; redact it from the EXEC log the same way.
+  if (tokens.size() >= 4 && tokens[1] == "comms" &&
+      tokens[2] == "livekit" && tokens[3] == "join")
+    logCmdline = "sevyn comms livekit join <redacted>";
   logLine("EXEC %s -> %d", logCmdline.c_str(), code);
   return std::to_string(code) + "\n" + out;
 }

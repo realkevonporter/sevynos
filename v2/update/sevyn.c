@@ -423,6 +423,15 @@ static void print_usage(FILE *f)
             "  sevyn comms rtcjoin <callId> join a MatrixRTC call\n"
             "  sevyn comms rtcleave [callId] leave a MatrixRTC call\n"
             "  sevyn comms media [chromium|native]\n"
+            "  sevyn comms livekit join <url> <token> [--video] [--no-audio]\n"
+            "                              join an app LiveKit room (W7)\n"
+            "  sevyn comms livekit leave|status\n"
+            "  sevyn comms livekit mic|camera <on|off>\n"
+            "  sevyn comms livekit data <base64> [--lossy]\n"
+            "  sevyn comms pc offer <id> [--video|--audio] [iceBase64]\n"
+            "  sevyn comms pc answer|remote <id> <sdpBase64>\n"
+            "  sevyn comms pc ice <id> <candidateBase64>\n"
+            "  sevyn comms pc candidates|state|close <id>\n"
             "                              report / switch the RTC media path\n"
             "  sevyn comms calls           list calls (JSON)\n"
             "  sevyn comms rcs status      RCS staging state\n"
@@ -8085,11 +8094,12 @@ static int connect_comms(void)
 }
 
 /* send_line's 2048 cap is too small for a message; this one takes
- * up to 8192 bytes (room id + text). */
+ * up to 16384 bytes (room id + text, or a base64 SDP for the W7
+ * pc verbs). */
 static int comms_send(int fd, const char *line)
 {
     size_t n = strlen(line);
-    char buf[8192];
+    char buf[16384];
     if (n + 1 >= sizeof(buf))
         return -1;
     memcpy(buf, line, n);
@@ -8355,6 +8365,76 @@ static int cmd_comms(int argc, char **argv)
         char cmd[64];
         snprintf(cmd, sizeof(cmd), "RCS %s", argv[3]);
         return comms_roundtrip(cmd);
+    }
+    /* W7 Wave D app media: thin forwarders to commsd's LK and PC
+     * verbs. The LiveKit token rides argv like the comms password
+     * (root-only ps visibility); the host redacts the EXEC log
+     * line for `comms livekit join` and commsd never logs it.
+     * SDP/candidates/data are base64 (whitespace-free). */
+    if (strcmp(verb, "livekit") == 0 && argc >= 4) {
+        char cmd[8192];
+        if (strcmp(argv[3], "join") == 0 && argc >= 6 && argc <= 8) {
+            int n = snprintf(cmd, sizeof(cmd), "LKJOIN %s %s", argv[4], argv[5]);
+            for (int i = 6; i < argc; i++) {
+                if (strcmp(argv[i], "--video") != 0 &&
+                    strcmp(argv[i], "--no-audio") != 0)
+                    return usage();
+                n += snprintf(cmd + n, sizeof(cmd) - (size_t)n, " %s", argv[i]);
+            }
+            if (n >= (int)sizeof(cmd)) return usage();
+            return comms_roundtrip(cmd);
+        }
+        if (strcmp(argv[3], "leave") == 0 && argc == 4)
+            return comms_roundtrip("LKLEAVE");
+        if (strcmp(argv[3], "status") == 0 && argc == 4)
+            return comms_roundtrip("LKSTATUS");
+        if ((strcmp(argv[3], "mic") == 0 || strcmp(argv[3], "camera") == 0) &&
+            argc == 5 &&
+            (strcmp(argv[4], "on") == 0 || strcmp(argv[4], "off") == 0)) {
+            snprintf(cmd, sizeof(cmd), "%s %s",
+                     strcmp(argv[3], "mic") == 0 ? "LKMIC" : "LKCAM", argv[4]);
+            return comms_roundtrip(cmd);
+        }
+        if (strcmp(argv[3], "data") == 0 && (argc == 5 || argc == 6)) {
+            if (argc == 6 && strcmp(argv[5], "--lossy") != 0)
+                return usage();
+            snprintf(cmd, sizeof(cmd), "LKDATA %s%s", argv[4],
+                     argc == 6 ? " --lossy" : "");
+            return comms_roundtrip(cmd);
+        }
+        return usage();
+    }
+    if (strcmp(verb, "pc") == 0 && argc >= 5) {
+        char cmd[16384];
+        const char *sub = argv[3];
+        if (strcmp(sub, "offer") == 0 && argc >= 5 && argc <= 7) {
+            int n = snprintf(cmd, sizeof(cmd), "PCOFFER %s", argv[4]);
+            for (int i = 5; i < argc; i++)
+                n += snprintf(cmd + n, sizeof(cmd) - (size_t)n, " %s", argv[i]);
+            if (n >= (int)sizeof(cmd)) return usage();
+            return comms_roundtrip(cmd);
+        }
+        if ((strcmp(sub, "answer") == 0 || strcmp(sub, "remote") == 0 ||
+             strcmp(sub, "ice") == 0) &&
+            argc == 6) {
+            const char *daemon_verb = strcmp(sub, "answer") == 0  ? "PCANSWER"
+                                      : strcmp(sub, "remote") == 0 ? "PCREMOTE"
+                                                                   : "PCICE";
+            int n = snprintf(cmd, sizeof(cmd), "%s %s %s", daemon_verb,
+                             argv[4], argv[5]);
+            if (n >= (int)sizeof(cmd)) return usage();
+            return comms_roundtrip(cmd);
+        }
+        if ((strcmp(sub, "candidates") == 0 || strcmp(sub, "state") == 0 ||
+             strcmp(sub, "close") == 0) &&
+            argc == 5) {
+            const char *daemon_verb = strcmp(sub, "candidates") == 0 ? "PCCANDS"
+                                      : strcmp(sub, "state") == 0    ? "PCSTATE"
+                                                                     : "PCCLOSE";
+            snprintf(cmd, sizeof(cmd), "%s %s", daemon_verb, argv[4]);
+            return comms_roundtrip(cmd);
+        }
+        return usage();
     }
     /* Sevyn ID sign-in via MAS (P3): thin forwarders to the
      * daemon's SEVYNID verbs — the daemon owns the PKCE, the
@@ -11076,6 +11156,43 @@ static int status_wifi(char *out, size_t cap)
     }
     close(fd);
     return got;
+}
+
+/* `sevyn net status --json` (W7 Wave D netinfo): the same facts
+ * cmd_net_status prints, as one JSON line for the RN netinfo
+ * shim. type is wifi when the live interface is wireless
+ * (/sys/class/net/<iface>/wireless exists), ethernet otherwise,
+ * none with no usable interface. isInternetReachable mirrors
+ * isConnected + a default gateway — reachability beyond the
+ * gateway is not probed here (no fake ping success). */
+static int cmd_net_status_json(void)
+{
+    char name[IFNAMSIZ] = "";
+    char addr[INET_ADDRSTRLEN] = "";
+    char gw[INET_ADDRSTRLEN] = "";
+    char dns[128] = "";
+    char wifi[64] = "";
+    int up = first_up_iface(name, sizeof(name), addr, sizeof(addr));
+    default_gateway(gw, sizeof(gw));
+    first_nameserver(dns, sizeof(dns));
+    if (!status_wifi(wifi, sizeof(wifi)))
+        snprintf(wifi, sizeof(wifi), "%s", up ? "on" : "off");
+    const char *type = "none";
+    if (up) {
+        char wpath[256];
+        snprintf(wpath, sizeof(wpath), "%s/%s/wireless",
+                 env_or("SEVYN_SYS_CLASS_NET", "/sys/class/net"), name);
+        struct stat st;
+        type = stat(wpath, &st) == 0 ? "wifi" : "ethernet";
+    }
+    printf("{\"ok\":true,\"type\":\"%s\",\"isConnected\":%s,"
+           "\"isInternetReachable\":%s,\"interface\":\"%s\","
+           "\"address\":\"%s\",\"gateway\":\"%s\",\"dns\":\"%s\","
+           "\"wifi\":\"%s\"}\n",
+           type, up ? "true" : "false",
+           (up && gw[0]) ? "true" : "false", up ? name : "",
+           up ? addr : "", gw, dns, wifi);
+    return 0;
 }
 
 static int cmd_net_status(void)
@@ -15105,6 +15222,8 @@ static int cmd_net(int argc, char **argv)
     if (argc < 3)
         return usage();
     if (strcmp(argv[2], "status") == 0) {
+        if (argc == 4 && strcmp(argv[3], "--json") == 0)
+            return cmd_net_status_json();
         if (argc != 3)
             return usage();
         return cmd_net_status();
