@@ -140,8 +140,8 @@ for (const [name, mod] of [
   );
   const media = await MediaLibrary.requestPermissionsAsync();
   check(
-    "media denied === PermissionStatus.DENIED",
-    media.status === MediaLibrary.PermissionStatus.DENIED,
+    "media granted === PermissionStatus.GRANTED (W7 Wave E)",
+    media.status === MediaLibrary.PermissionStatus.GRANTED,
   );
 
   // -- Swiper: renders top card, ref verbs advance + fire
