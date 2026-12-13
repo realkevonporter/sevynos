@@ -21,9 +21,17 @@ Scenarios:
   wrong-password  M1 arrives, AP deauths reason=15 -> fail fast,
                   "authentication failed ... wrong password"
   jamaica         associated/4WAY, M1 never arrives -> timeout
-                  naming Message 1, "password was never tested"
+                  naming Message 1, "password was never tested";
+                  failure must disconnect (quiesce) so the failed
+                  network is not retried into the next connect
   auth-reject     CTRL-EVENT-AUTH-REJECT status 13 -> refused
                   authentication, password not tested
+  xfinity-after-jamaica
+                  supplicant stuck retrying Jamaica (4WAY, scan
+                  FAIL-BUSY), saved open xfinitywifi entry holding
+                  a stale PSK -> connect must disconnect first,
+                  then connect open (key_mgmt NONE, bssid any)
+                  and succeed
 
 Run: python3 v2/update/test-wifi.py
 Exit 0 = all checks pass.
@@ -56,20 +64,50 @@ args = sys.argv[1:]
 cmd = args[4] if len(args) > 4 else ""
 scenario = os.environ.get("MOCK_WIFI_SCENARIO", "")
 log_path = os.environ["SEVYN_WIFI_LOG"]
+state_path = os.environ.get("MOCK_WIFI_STATE_FILE", "")
+calls_path = os.environ.get("MOCK_WIFI_CALLS", "")
+
+def get_state():
+    try:
+        return open(state_path).read().strip()
+    except Exception:
+        return ""
+
+def set_state(v):
+    if state_path:
+        open(state_path, "w").write(v)
+
+if calls_path:
+    with open(calls_path, "a") as f:
+        f.write(" ".join(args[4:]) + "\n")
+
+if cmd == "disconnect":
+    set_state("disconnected")
+    print("OK")
+    sys.exit(0)
 
 if cmd == "ping":
     print("PONG")
 elif cmd == "scan":
-    print("OK")
+    # A supplicant stuck retrying a failed network refuses scans.
+    print("FAIL-BUSY" if get_state() == "jamaica-retry" else "OK")
 elif cmd == "scan_results":
     print("bssid / frequency / signal level / flags / ssid")
     print("fa:d0:0e:02:cc:f5\t2462\t-55\t[WPA2-PSK-CCMP][WPA3-SAE-CCMP][ESS]\tJamaica")
+    print("aa:bb:cc:dd:ee:01\t5180\t-60\t[ESS]\txfinitywifi")
 elif cmd == "list_networks":
     print("network id / ssid / bssid / flags")
+    if scenario == "xfinity-after-jamaica":
+        print("0\tJamaica\tany\t[CURRENT]")
+        print("3\txfinitywifi\tany\t")
 elif cmd == "add_network":
     print("0")
 elif cmd == "get_network":
-    print("FAIL")
+    # The saved open entry holds a stale PSK (the trap).
+    if scenario == "xfinity-after-jamaica":
+        print('"stale-password"')
+    else:
+        print("FAIL")
 elif cmd == "select_network":
     lines = {
         "wrong-password": [
@@ -86,16 +124,31 @@ elif cmd == "select_network":
     with open(log_path, "a") as f:
         for line in lines:
             f.write(line + "\n")
+    set_state("selected")
     print("OK")
 elif cmd == "status":
-    state = {
-        "wrong-password": "4WAY_HANDSHAKE",
-        "jamaica": "4WAY_HANDSHAKE",
-        "auth-reject": "AUTHENTICATING",
-    }.get(scenario, "DISCONNECTED")
-    print(f"wpa_state={state}")
-    print("ssid=Jamaica")
-    print("bssid=fa:d0:0e:02:cc:f5")
+    st = get_state()
+    if scenario == "xfinity-after-jamaica":
+        if st == "jamaica-retry":
+            print("wpa_state=4WAY_HANDSHAKE")
+            print("ssid=Jamaica")
+        elif st == "selected":
+            print("wpa_state=COMPLETED")
+            print("ssid=xfinitywifi")
+        else:
+            print("wpa_state=DISCONNECTED")
+        print("bssid=aa:bb:cc:dd:ee:01")
+    elif st == "selected":
+        state = {
+            "wrong-password": "4WAY_HANDSHAKE",
+            "jamaica": "4WAY_HANDSHAKE",
+            "auth-reject": "AUTHENTICATING",
+        }.get(scenario, "DISCONNECTED")
+        print(f"wpa_state={state}")
+        print("ssid=Jamaica")
+        print("bssid=fa:d0:0e:02:cc:f5")
+    else:
+        print("wpa_state=DISCONNECTED")
 else:
     print("OK")
 """
@@ -118,13 +171,20 @@ def main():
     log = os.path.join(tmp, "wifi", "wpa_supplicant.log")
     os.makedirs(os.path.dirname(conf), exist_ok=True)
 
-    def connect(scenario):
+    calls = os.path.join(tmp, "calls.txt")
+    state_file = os.path.join(tmp, "mock-state.txt")
+
+    def connect(scenario, ssid="Jamaica", psk="test-password-123"):
         # Fresh log per attempt, seeded with a stale line from a
         # PREVIOUS attempt: its disconnect reason must not leak
         # into this attempt's verdict (the CLI snapshots the log
         # offset before select_network).
         Path(log).write_text(
             "wlan0: CTRL-EVENT-DISCONNECTED bssid=aa:bb:cc:dd:ee:ff reason=15\n"
+        )
+        Path(calls).write_text("")
+        Path(state_file).write_text(
+            "jamaica-retry" if scenario == "xfinity-after-jamaica" else ""
         )
         env = dict(os.environ)
         env.update({
@@ -135,12 +195,19 @@ def main():
             "SEVYN_WIFI_LOG": log,
             "SEVYN_WIFI_CONNECT_WAIT_S": "3",
             "MOCK_WIFI_SCENARIO": scenario,
+            "MOCK_WIFI_CALLS": calls,
+            "MOCK_WIFI_STATE_FILE": state_file,
         })
+        argv = [binary, "net", "wifi", "connect", ssid]
+        if psk:
+            argv.append(psk)
         r = subprocess.run(
-            [binary, "net", "wifi", "connect", "Jamaica", "test-password-123"],
-            env=env, capture_output=True, text=True, timeout=60,
+            argv, env=env, capture_output=True, text=True, timeout=60,
         )
         return r.returncode, r.stdout + r.stderr
+
+    def read_calls():
+        return Path(calls).read_text().splitlines()
 
     rc, out = connect("wrong-password")
     check("wrong password fails", rc != 0, out)
@@ -157,6 +224,23 @@ def main():
           "password was never tested" in out, out)
     check("stale log line does not leak into verdict",
           "authentication failed" not in out, out)
+
+    check("jamaica failure disconnects (quiesces retry loop)",
+          "disconnect" in read_calls(), str(read_calls()))
+
+    rc, out = connect("xfinity-after-jamaica", ssid="xfinitywifi", psk=None)
+    xcalls = read_calls()
+    check("xfinity after jamaica connects", rc == 0, out)
+    check("xfinity reported connected", "connected: xfinitywifi" in out, out)
+    check("stuck attempt disconnected before scan",
+          "disconnect" in xcalls and "scan" in xcalls
+          and xcalls.index("disconnect") < xcalls.index("scan"),
+          str(xcalls))
+    check("open network uses key_mgmt NONE despite stale PSK",
+          any("key_mgmt NONE" in c for c in xcalls)
+          and not any("WPA-PSK" in c for c in xcalls), str(xcalls))
+    check("pinned BSSID cleared", any("bssid any" in c for c in xcalls),
+          str(xcalls))
 
     rc, out = connect("auth-reject")
     check("auth-reject fails", rc != 0, out)
