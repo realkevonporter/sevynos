@@ -1363,7 +1363,7 @@ def main():
           r.stdout.strip() == "wallpaperStyle=default", r.stdout + r.stderr)
 
     # --- settings: onboarding keys (first-boot setup) ---
-    # The twenty-eight-key store: every new key round-trips, an invalid
+    # The thirty-key store: every new key round-trips, an invalid
     # value is refused (exit 1, file untouched), and a set writes
     # one complete valid JSON file (atomic temp+rename — no .tmp
     # left behind, no torn half).
@@ -1447,9 +1447,9 @@ def main():
         check(f"settings set: refused {key} leaves the file alone",
               Path(settings_path).read_text() == before)
     # The file on disk is one complete valid JSON object with all
-    # twenty-eight keys, and no temp file survives the write.
+    # thirty keys, and no temp file survives the write.
     stored = json.loads(Path(settings_path).read_text())
-    check("settings file: valid JSON with all twenty-eight keys",
+    check("settings file: valid JSON with all thirty keys",
           set(stored) == {"wallpaperStyle", "wallpaperColor",
                           "onboardingCompleted", "onboardingStep", "termsAccepted",
                           "language", "region", "keyboard", "timezone",
@@ -1464,7 +1464,8 @@ def main():
                           "privacyCrashReports", "privacyUsageAnalytics",
                           "privacyLocationServices",
                           "privacyPersonalizedSuggestions",
-                          "volumeMutedFrom", "sessionRestore"},
+                          "volumeMutedFrom", "sessionRestore",
+                          "lockTimeout", "lockAtBoot"},
           str(sorted(stored)))
     check("settings file: no .tmp left behind",
           not Path(settings_path + ".tmp").exists())

@@ -254,6 +254,7 @@ export interface TypeTokens {
   footnote: TypeStyle;
   headline: TypeStyle;
   largeTitle: TypeStyle;
+  lockClock: TypeStyle;
   menuLabel: TypeStyle;
   menuShortcut: TypeStyle;
   minimum: number;
