@@ -207,6 +207,17 @@ class FakeCompositor {
     std::lock_guard<std::mutex> lk(mutex_);
     return workspaceTotal_;
   }
+  // Lock (P4): the per-output idle seconds and the locked state
+  // the fake reports; the test drives both.
+  void setIdleSecs(long long s1, long long s2) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    idleSecs1_ = s1;
+    idleSecs2_ = s2;
+  }
+  void setLocked(bool locked) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    locked_ = locked;
+  }
   // Windows (P6): the always-on-top flag and the content size the
   // fake is in, and the raw window lines received.
   bool alwaysOnTop() {
@@ -412,6 +423,27 @@ class FakeCompositor {
       displayOutputH_ = h;
       return ok;
     }
+    // Lock (P4): the idle-state reply carries one "idle_secs" per
+    // output (the two outputs idle for different lengths, so the
+    // client must take the max); the lock-status reply carries the
+    // live locked state. Same shape as the real compositor
+    // (idle.rs IdleStateJson, session_lock.rs lock_status_ok).
+    if (op == "idle-state") {
+      std::string reply =
+          "{\"v\":1,\"ok\":true,\"op\":\"idle-state\",\"idle\":{\"timeout_secs\":300,"
+          "\"outputs\":[{\"name\":\"SEVYN-1\",\"timeout_secs\":300,\"idle_secs\":";
+      reply += std::to_string(idleSecs1_);
+      reply +=
+          ",\"off\":false,\"explicit\":null},{\"name\":\"SEVYN-2\",\"timeout_secs\":300,"
+          "\"idle_secs\":";
+      reply += std::to_string(idleSecs2_);
+      reply += ",\"off\":false,\"explicit\":null}]}}";
+      return reply;
+    }
+    if (op == "lock-status") {
+      return std::string("{\"v\":1,\"ok\":true,\"op\":\"lock-status\",\"locked\":") +
+             (locked_ ? "true" : "false") + "}";
+    }
     // Windows (P6, mini player): the flag is a JSON bool, not a
     // string, so field() cannot read it — match the literal (the
     // same shape the real compositor parses). A missing flag is
@@ -548,6 +580,12 @@ class FakeCompositor {
   // lines received.
   bool textInputActive_ = false;
   std::vector<std::string> textInputLines_;
+  // Lock (P4): the per-output idle seconds and the locked state
+  // the fake reports (idle_secs differ per output, so the client
+  // must take the max).
+  long long idleSecs1_ = 30;
+  long long idleSecs2_ = 420;
+  bool locked_ = false;
 };
 
 // --- one-shot control-socket client -----------------------------------
@@ -1159,6 +1197,11 @@ int main() {
   // creates up to the index (dynamic Spaces) and the reply
   // carries the resulting list + current; a negative index is
   // refused.
+  // 9c. Lock ops (P4): idle-state returns the LONGEST idle time
+  // across outputs (420, not 30 — one active output must not mask
+  // an idle one); lock-status returns the live locked state and
+  // follows the fake when it flips. Both ride the same bridge the
+  // display ops use — no new socket, no new protocol.
   {
     Fixture f;
     auto srv = makeServer(f, session);
@@ -1183,6 +1226,34 @@ int main() {
     check(!srv->workspaceSwitch(-1, list, error) &&
               error == "malformed request",
           "a negative workspace index is refused", error);
+    long long secs = -1;
+    // (One call per check: the detail string must be built AFTER
+    // the call — argument evaluation order is unspecified, so a
+    // detail built in the same call would read the pre-call secs.)
+    bool okIdle = srv->idleSecs(secs, error);
+    check(okIdle && secs == 420,
+          "idle-state returns the max idle_secs across outputs",
+          error + " secs=" + std::to_string(secs));
+    f.fake.setIdleSecs(500, 10);
+    okIdle = srv->idleSecs(secs, error);
+    check(okIdle && secs == 500,
+          "idle-state follows the fake (max moves)",
+          error + " secs=" + std::to_string(secs));
+    f.fake.setIdleSecs(0, 0);
+    okIdle = srv->idleSecs(secs, error);
+    check(okIdle && secs == 0,
+          "idle-state reads 0 when nothing is idle",
+          error + " secs=" + std::to_string(secs));
+    bool locked = true;
+    bool okLock = srv->lockStatus(locked, error);
+    check(okLock && !locked, "lock-status reads unlocked", error);
+    f.fake.setLocked(true);
+    okLock = srv->lockStatus(locked, error);
+    check(okLock && locked, "lock-status follows the fake (locked)", error);
+    f.fake.setLocked(false);
+    okLock = srv->lockStatus(locked, error);
+    check(okLock && !locked,
+          "lock-status follows the fake (unlocked again)", error);
     srv->stop();
   }
 
@@ -1202,6 +1273,16 @@ int main() {
     check(!srv->displayMode("extend", "left", error) &&
               error == "compositor unavailable",
           "display-mode without a compositor fails fast", error);
+    error.clear();
+    long long secs = -1;
+    check(!srv->idleSecs(secs, error) &&
+              error == "compositor unavailable",
+          "idle-state without a compositor fails fast", error);
+    error.clear();
+    bool locked = true;
+    check(!srv->lockStatus(locked, error) &&
+              error == "compositor unavailable",
+          "lock-status without a compositor fails fast", error);
     srv->stop();
   }
 

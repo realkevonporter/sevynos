@@ -289,6 +289,16 @@ declare global {
     // indicator.
     getWorkspaces(): string;
     switchWorkspace(index: number): string;
+    // Lock (P4): the idle auto-lock trigger's clock and guard.
+    // getIdleSecs returns the longest idle time across outputs, in
+    // seconds (the compositor's last-activity clock — every pointer,
+    // key, and touch input resets it). -1 when the compositor
+    // cannot be reached: the caller treats that as "unknown", never
+    // as idle. isLocked returns the live session-locked state from
+    // the bridge lock-status op. False when unreachable: the caller
+    // treats that as "unknown" and does not engage on a guess.
+    getIdleSecs(): number;
+    isLocked(): boolean;
     // Windows (P6, mini player): setWindowAlwaysOnTop(true) sets
     // the C8 always-on-top flag on this window (stays above normal
     // windows, below Top layer surfaces, without stealing focus);

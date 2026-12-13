@@ -138,6 +138,16 @@ class CompositorBridge {
   bool displayOutput(const std::string& output, int w, int h,
                      std::string& error);
 
+  // Lock (P4, Genesis `idle.rs` + `session_lock.rs`): idleSecs
+  // returns the longest idle time across outputs, in seconds (-1
+  // when the reply carries no output); lockStatus returns the live
+  // locked state. Both return false + `error` ("compositor
+  // unavailable" / "compositor timeout" / the compositor's own
+  // error) when the bridge op fails — the caller treats that as
+  // "unknown", never as idle or unlocked.
+  bool idleSecs(long long& secs, std::string& error);
+  bool lockStatus(bool& locked, std::string& error);
+
   // Windows (P6, Genesis `window_ops.rs` + `always_on_top.rs`):
   // the programmatic window ops, addressed by session (the first
   // registry record for it — this host's own window, when the
