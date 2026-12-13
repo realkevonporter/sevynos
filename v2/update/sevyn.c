@@ -13166,6 +13166,9 @@ struct wifi_attempt {
     int saw_4way;      /* ASSOCIATED / 4WAY / GROUP state seen */
     int saw_m1;        /* EAPOL-Key Message 1 received */
     int saw_m3;        /* EAPOL-Key Message 3 received */
+    int saw_m4_sent;   /* EAPOL-Key Message 4 sent */
+    int igtk_failed;   /* IGTK (PMF group key) install failed */
+    int gtk_failed;    /* GTK (group key) install failed */
     int psk_failed;    /* "4-Way Handshake failed" log line */
     int disconnect_reason; /* last CTRL-EVENT-DISCONNECTED reason= */
     int auth_reject_status;  /* CTRL-EVENT-AUTH-REJECT status_code= */
@@ -13214,10 +13217,26 @@ static void wifi_attempt_scan_log(struct wifi_attempt *a)
     }
     char line[1024];
     while (fgets(line, sizeof(line), f)) {
-        if (strstr(line, "RX message 1 of 4-Way Handshake"))
+        /* IGTK before GTK: "IGTK" contains "GTK". Jamaica
+         * 2026-12-13 reached Message 3 then stalled: with
+         * ieee80211w=1 written explicitly, wpa_supplicant skips
+         * its driver-BIP-support check, so PMF can negotiate a
+         * group-management cipher the driver/firmware then
+         * refuses to install — M3 arrives, IGTK configure
+         * fails, deauth. That line is the verdict; name it. */
+        if (strstr(line, "IGTK") &&
+            (strstr(line, "Failed") || strstr(line, "failed")))
+            a->igtk_failed = 1;
+        else if (strstr(line, "GTK") &&
+                 (strstr(line, "Failed") || strstr(line, "failed")))
+            a->gtk_failed = 1;
+        else if (strstr(line, "RX message 1 of 4-Way Handshake"))
             a->saw_m1 = 1;
         else if (strstr(line, "RX message 3 of 4-Way Handshake"))
             a->saw_m3 = 1;
+        else if (strstr(line, "Sending EAPOL-Key 4/4") ||
+                 strstr(line, "TX message 4 of 4-Way Handshake"))
+            a->saw_m4_sent = 1;
         else if (strstr(line, "4-Way Handshake failed"))
             a->psk_failed = 1;
         else if (strstr(line, "CTRL-EVENT-DISCONNECTED")) {
@@ -13255,8 +13274,17 @@ static void wifi_attempt_report(const struct wifi_attempt *a,
                ssid, a->assoc_reject_status);
         return;
     }
-    if (a->psk_failed || (a->saw_m1 && !a->saw_m3 &&
-                          a->disconnect_reason == 15)) {
+    if (a->igtk_failed || a->gtk_failed) {
+        /* Message 3 received means the AP verified Message 2's
+         * MIC and we verified Message 3's — the password is
+         * CORRECT. The failure is installing the group key
+         * the driver was handed, not authentication. */
+        printf("error: %s handshake reached message 3, then the %s group key could not be installed (driver/firmware refused it) — the password was accepted; see `sevyn net wifi log`\n",
+               ssid, a->igtk_failed ? "IGTK (PMF)" : "GTK");
+        return;
+    }
+    if ((a->psk_failed && !a->saw_m3) ||
+        (a->saw_m1 && !a->saw_m3 && a->disconnect_reason == 15)) {
         printf("error: authentication failed for %s — the access point sent the handshake, then ended it (wrong password is the usual cause)\n",
                ssid);
         return;
@@ -13272,8 +13300,10 @@ static void wifi_attempt_report(const struct wifi_attempt *a,
         return;
     }
     if (a->saw_m3) {
-        printf("error: association timed out (%s) — the handshake stalled after message 3 (last state %s)\n",
-               ssid, a->last_state[0] ? a->last_state : "unknown");
+        printf("error: association timed out (%s) — the handshake stalled after message 3%s (last state %s); the password was accepted, so this is a group-key/PMF stall, not a wrong password\n",
+               ssid,
+               a->saw_m4_sent ? " (message 4 was sent)" : "",
+               a->last_state[0] ? a->last_state : "unknown");
         return;
     }
     if (a->saw_associating || a->saw_authenticating) {
@@ -13505,8 +13535,19 @@ static int cmd_net_wifi_connect(int argc, char **argv)
         } profile[] = {
             {"ieee80211w", offer_sae ? "1" : "0", "set pmf"},
             {"proto", "RSN", "set proto"},
-            {"pairwise", "CCMP", "set pairwise"},
-            {"group", "CCMP", "set group"},
+            /* Not CCMP-only: a gateway advertising GCMP (or a
+             * TKIP group cipher) was unselectable, and the
+             * association/handshake died for a cipher we never
+             * offered. Offering the list does not force a weak
+             * cipher — the AP picks from what it advertises. */
+            {"pairwise", "CCMP GCMP TKIP", "set pairwise"},
+            {"group", "CCMP GCMP TKIP", "set group"},
+            /* Explicit, all BIP variants: never inherit a stale
+             * saved group_mgmt, and never exclude the 256-bit
+             * variant a Wi-Fi 6 gateway may require for PMF. */
+            {"group_mgmt",
+             "AES-128-CMAC BIP-GMAC-128 BIP-GMAC-256 BIP-CMAC-256",
+             "set group_mgmt"},
             {"auth_alg", "OPEN", "set auth_alg"},
         };
         for (size_t i = 0; i < sizeof(profile) / sizeof(profile[0]);
@@ -13575,112 +13616,143 @@ static int cmd_net_wifi_connect(int argc, char **argv)
     if (wpa_cli_ok(iface, "save_config",
                     (const char *[]){"save_config", NULL}) != 0)
         return 1;
-    /* Evidence starts here: log lines from before this attempt
-     * (an earlier connect's disconnect reason) must not be read as
-     * this attempt's verdict. */
-    struct wifi_attempt attempt;
-    memset(&attempt, 0, sizeof(attempt));
-    attempt.log_offset = wifi_log_size();
-    attempt.disconnect_reason = -1;
-    attempt.auth_reject_status = -1;
-    attempt.assoc_reject_status = -1;
-    if (wpa_cli_ok(iface, "select_network",
-                    (const char *[]){"select_network", id, NULL}) != 0)
-        return 1;
-    /* Wait for association (up to ~30 s — the host gives connect a
-     * 90 s exec deadline: 30 s here + DHCP + margin), then DHCP on
-     * the wifi interface — association alone gives no address.
+    /* Wait for association (up to ~30 s per attempt — the host
+     * gives connect a 90 s exec deadline: attempts + DHCP +
+     * margin), then DHCP on the wifi interface — association
+     * alone gives no address.
      *
      * The wait reads two sources: `wpa_cli status` for the state
      * machine's furthest stage, and the supplicant log delta for
-     * the events status cannot express (EAPOL-Key messages 1/3,
-     * AUTH/ASSOC-REJECT status codes, DISCONNECTED reason). The
-     * old loop read status alone and reported every failure as
-     * "association timed out" — including a deliberately wrong
-     * password (Jamaica, 2026-12-13), which proves the error
-     * carried no information about where the attempt died.
+     * the events status cannot express (EAPOL-Key messages 1/3/4,
+     * IGTK/GTK install failure, AUTH/ASSOC-REJECT status codes,
+     * DISCONNECTED reason).
      *
      * Fail fast only on definitive evidence: an AUTH/ASSOC-REJECT,
-     * the supplicant's own handshake-failed line, a disconnect
-     * reason 15 (4-way handshake timeout — the AP ending a
-     * handshake whose Message 2 MIC did not verify) after Message
-     * 1, or two full attempt->DISCONNECTED cycles. A single
-     * DISCONNECTED is not a verdict: the supplicant retries on its
-     * own, and Jamaica's Message-1-never-arrives failure cycles
-     * through DISCONNECTED too — failing on the first edge would
-     * call that a rejected password, which it is not. */
+     * an IGTK/GTK install failure, the supplicant's own
+     * handshake-failed line before Message 3, a disconnect
+     * reason 15 after Message 1 but before Message 3, or two
+     * full attempt->DISCONNECTED cycles.
+     *
+     * M3-stall retry (Jamaica, 2026-12-13): Message 3 received
+     * proves the password correct; stalling there with PMF
+     * negotiated points at the IGTK/group-key install. On a
+     * transitional or unknown-AKM network — where plain WPA2-PSK
+     * is a legitimate offer the AP advertised — retry ONCE with
+     * plain WPA-PSK and PMF off. Never on a pure-WPA3 network
+     * (PMF is mandatory there; plain PSK cannot associate and
+     * offering it would be a downgrade), and never when the
+     * password was actually refused (no Message 3). */
     int wait_s = 30;
     const char *wait_env = getenv("SEVYN_WIFI_CONNECT_WAIT_S");
     if (wait_env && atoi(wait_env) > 0)
         wait_s = atoi(wait_env);
     int associated = 0;
-    int was_attempting = 0;
-    for (int i = 0; i < wait_s; i++) {
-        sleep(1);
-        wifi_attempt_scan_log(&attempt);
-        char *out = NULL;
-        if (wpa_cli(iface, &out, (const char *[]){"status", NULL}) == 0) {
-            char state[64] = "";
-            wpa_status_field_into(out, "wpa_state", state,
-                                  sizeof(state));
-            if (state[0])
-                snprintf(attempt.last_state,
-                         sizeof(attempt.last_state), "%s", state);
-            wpa_status_field_into(out, "bssid", attempt.bssid,
-                                  sizeof(attempt.bssid));
-            /* COMPLETED only counts on the target SSID: a stale
-             * COMPLETED from the previous network must not read
-             * as this connect succeeding. */
-            char cur_ssid[64] = "";
-            wpa_status_field_into(out, "ssid", cur_ssid,
-                                  sizeof(cur_ssid));
-            if (strcmp(state, "COMPLETED") == 0 &&
-                (cur_ssid[0] == '\0' ||
-                 strcmp(cur_ssid, ssid) == 0))
-                associated = 1;
-            else if (strcmp(state, "AUTHENTICATING") == 0)
-                attempt.saw_authenticating = 1;
-            else if (strcmp(state, "ASSOCIATING") == 0)
-                attempt.saw_associating = 1;
-            else if (strcmp(state, "ASSOCIATED") == 0 ||
-                     strcmp(state, "4WAY_HANDSHAKE") == 0 ||
-                     strcmp(state, "GROUP_HANDSHAKE") == 0)
-                attempt.saw_4way = 1;
-            int attempting = attempt.saw_authenticating ||
-                             attempt.saw_associating ||
-                             attempt.saw_4way;
-            if (was_attempting &&
-                strcmp(state, "DISCONNECTED") == 0) {
-                attempt.disconnect_cycles++;
-                was_attempting = 0;
-            } else if (attempting &&
-                       strcmp(state, "DISCONNECTED") != 0) {
-                was_attempting = 1;
+    struct wifi_attempt attempt;
+    for (int pass = 0; pass < 2 && !associated; pass++) {
+        /* Evidence starts here: log lines from before this
+         * attempt must not be read as its verdict. */
+        memset(&attempt, 0, sizeof(attempt));
+        attempt.log_offset = wifi_log_size();
+        attempt.disconnect_reason = -1;
+        attempt.auth_reject_status = -1;
+        attempt.assoc_reject_status = -1;
+        if (wpa_cli_ok(iface, "select_network",
+                        (const char *[]){"select_network", id,
+                                         NULL}) != 0)
+            return 1;
+        int was_attempting = 0;
+        int definitive = 0;
+        for (int i = 0; i < wait_s && !associated && !definitive;
+             i++) {
+            sleep(1);
+            wifi_attempt_scan_log(&attempt);
+            char *out = NULL;
+            if (wpa_cli(iface, &out,
+                        (const char *[]){"status", NULL}) == 0) {
+                char state[64] = "";
+                wpa_status_field_into(out, "wpa_state", state,
+                                      sizeof(state));
+                if (state[0])
+                    snprintf(attempt.last_state,
+                             sizeof(attempt.last_state), "%s",
+                             state);
+                wpa_status_field_into(out, "bssid", attempt.bssid,
+                                      sizeof(attempt.bssid));
+                /* COMPLETED only counts on the target SSID. */
+                char cur_ssid[64] = "";
+                wpa_status_field_into(out, "ssid", cur_ssid,
+                                      sizeof(cur_ssid));
+                if (strcmp(state, "COMPLETED") == 0 &&
+                    (cur_ssid[0] == '\0' ||
+                     strcmp(cur_ssid, ssid) == 0))
+                    associated = 1;
+                else if (strcmp(state, "AUTHENTICATING") == 0)
+                    attempt.saw_authenticating = 1;
+                else if (strcmp(state, "ASSOCIATING") == 0)
+                    attempt.saw_associating = 1;
+                else if (strcmp(state, "ASSOCIATED") == 0 ||
+                         strcmp(state, "4WAY_HANDSHAKE") == 0 ||
+                         strcmp(state, "GROUP_HANDSHAKE") == 0)
+                    attempt.saw_4way = 1;
+                int attempting = attempt.saw_authenticating ||
+                                 attempt.saw_associating ||
+                                 attempt.saw_4way;
+                if (was_attempting &&
+                    strcmp(state, "DISCONNECTED") == 0) {
+                    attempt.disconnect_cycles++;
+                    was_attempting = 0;
+                } else if (attempting &&
+                           strcmp(state, "DISCONNECTED") != 0) {
+                    was_attempting = 1;
+                }
             }
+            free(out);
+            if (associated)
+                break;
+            wifi_attempt_scan_log(&attempt);
+            if (attempt.auth_reject_status >= 0 ||
+                attempt.assoc_reject_status >= 0 ||
+                attempt.igtk_failed || attempt.gtk_failed ||
+                (attempt.psk_failed && !attempt.saw_m3) ||
+                (attempt.saw_m1 && !attempt.saw_m3 &&
+                 attempt.disconnect_reason == 15) ||
+                attempt.disconnect_cycles >= 2)
+                definitive = 1;
         }
-        free(out);
-        out = NULL;
         if (associated)
             break;
-        /* One last log read before judging: the definitive event
-         * may have landed after the status poll. */
         wifi_attempt_scan_log(&attempt);
-        if (attempt.auth_reject_status >= 0 ||
-            attempt.assoc_reject_status >= 0 || attempt.psk_failed ||
-            (attempt.saw_m1 && !attempt.saw_m3 &&
-             attempt.disconnect_reason == 15) ||
-            attempt.disconnect_cycles >= 2) {
-            /* Quiesce before returning: a failed select left
-             * selected is retried indefinitely and poisons the
-             * next connect (xfinity after Jamaica, 2026-12-13). */
-            wifi_disconnect_quiet(iface);
+        /* Quiesce: a failed select left selected is retried
+         * indefinitely and poisons the next connect. */
+        wifi_disconnect_quiet(iface);
+        int m3_stall = attempt.saw_m3 || attempt.igtk_failed ||
+                       attempt.gtk_failed;
+        int may_retry_plain =
+            pass == 0 && offer_sae && m3_stall &&
+            (strcmp(akm, "transitional") == 0 ||
+             strcmp(akm, "unknown") == 0);
+        if (!may_retry_plain) {
             wifi_attempt_report(&attempt, ssid);
             return 1;
         }
+        fprintf(stderr,
+                "note: %s reached message 3 then stalled "
+                "(group-key/PMF); retrying once with plain "
+                "WPA-PSK, PMF off\n",
+                ssid);
+        if (wpa_cli_ok(iface, "set key_mgmt",
+                        (const char *[]){"set_network", id,
+                                         "key_mgmt", "WPA-PSK",
+                                         NULL}) != 0 ||
+            wpa_cli_ok(iface, "set pmf",
+                        (const char *[]){"set_network", id,
+                                         "ieee80211w", "0",
+                                         NULL}) != 0 ||
+            wpa_cli_ok(iface, "save_config",
+                        (const char *[]){"save_config", NULL}) != 0)
+            return 1;
     }
     if (!associated) {
-        wifi_attempt_scan_log(&attempt);
-        wifi_disconnect_quiet(iface);
         wifi_attempt_report(&attempt, ssid);
         return 1;
     }

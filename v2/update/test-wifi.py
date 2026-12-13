@@ -26,6 +26,11 @@ Scenarios:
                   network is not retried into the next connect
   auth-reject     CTRL-EVENT-AUTH-REJECT status 13 -> refused
                   authentication, password not tested
+  m3-stall-retry  transitional, M3 arrives then IGTK install
+                  fails -> retry ONCE plain WPA-PSK/PMF-off,
+                  connects (password was accepted at M3)
+  m3-stall-wpa3   pure WPA3, M3 + IGTK failure -> named IGTK
+                  error, NO plain-PSK downgrade retry
   transitional    Jamaica scan is WPA2-PSK+WPA3-SAE -> profile
                   must offer WPA-PSK SAE, ieee80211w=1, and
                   sae_password alongside psk (2026-12-13: M1
@@ -104,6 +109,8 @@ elif cmd == "scan_results":
     print("bssid / frequency / signal level / flags / ssid")
     if scenario == "wpa2":
         print("fa:d0:0e:02:cc:f5\t2462\t-55\t[WPA2-PSK-CCMP][ESS]\tJamaica")
+    elif scenario == "m3-stall-wpa3":
+        print("fa:d0:0e:02:cc:f5\t2462\t-55\t[WPA3-SAE-CCMP][ESS]\tJamaica")
     else:
         print("fa:d0:0e:02:cc:f5\t2462\t-55\t[WPA2-PSK-CCMP][WPA3-SAE-CCMP][ESS]\tJamaica")
     print("aa:bb:cc:dd:ee:01\t5180\t-60\t[ESS]\txfinitywifi")
@@ -121,7 +128,26 @@ elif cmd == "get_network":
     else:
         print("FAIL")
 elif cmd == "select_network":
+    # Count selects from the calls log: disconnect (between the
+    # M3-stall passes) overwrites the state file.
+    try:
+        nsel = sum("select_network" in l
+                   for l in open(calls_path).read().splitlines())
+    except Exception:
+        nsel = 1
     lines = {
+        "m3-stall-retry": [
+            "wlan0: WPA: RX message 1 of 4-Way Handshake from fa:d0:0e:02:cc:f5 (ver=2)",
+            "wlan0: WPA: RX message 3 of 4-Way Handshake from fa:d0:0e:02:cc:f5 (ver=2)",
+            "wlan0: WPA: Failed to configure IGTK to the driver",
+            "wlan0: CTRL-EVENT-DISCONNECTED bssid=fa:d0:0e:02:cc:f5 reason=1",
+        ] if nsel == 1 else [],
+        "m3-stall-wpa3": [
+            "wlan0: WPA: RX message 1 of 4-Way Handshake from fa:d0:0e:02:cc:f5 (ver=2)",
+            "wlan0: WPA: RX message 3 of 4-Way Handshake from fa:d0:0e:02:cc:f5 (ver=2)",
+            "wlan0: WPA: Sending EAPOL-Key 4/4",
+            "wlan0: WPA: Failed to configure IGTK to the driver",
+        ],
         "wrong-password": [
             "wlan0: WPA: RX message 1 of 4-Way Handshake from fa:d0:0e:02:cc:f5 (ver=2)",
             "wlan0: CTRL-EVENT-DISCONNECTED bssid=fa:d0:0e:02:cc:f5 reason=15",
@@ -136,7 +162,7 @@ elif cmd == "select_network":
     with open(log_path, "a") as f:
         for line in lines:
             f.write(line + "\n")
-    set_state("selected")
+    set_state(f"sel:{nsel}")
     print("OK")
 elif cmd == "status":
     st = get_state()
@@ -144,17 +170,19 @@ elif cmd == "status":
         if st == "jamaica-retry":
             print("wpa_state=4WAY_HANDSHAKE")
             print("ssid=Jamaica")
-        elif st == "selected":
+        elif st.startswith("sel:"):
             print("wpa_state=COMPLETED")
             print("ssid=xfinitywifi")
         else:
             print("wpa_state=DISCONNECTED")
         print("bssid=aa:bb:cc:dd:ee:01")
-    elif st == "selected":
+    elif st.startswith("sel:"):
         state = {
             "wrong-password": "4WAY_HANDSHAKE",
             "jamaica": "4WAY_HANDSHAKE",
             "auth-reject": "AUTHENTICATING",
+            "m3-stall-wpa3": "4WAY_HANDSHAKE",
+            "m3-stall-retry": "COMPLETED" if st == "sel:2" else "4WAY_HANDSHAKE",
             "wpa2": "COMPLETED",
             "dhcp-retry": "COMPLETED",
             "dhcp-no-lease": "COMPLETED",
@@ -258,6 +286,9 @@ def main():
           "authentication failed" in out and "wrong password" in out, out)
     check("wrong password is not a generic timeout",
           "association timed out" not in out, out)
+    check("wrong password does not retry plain PSK",
+          sum("select_network" in c for c in read_calls()) == 1,
+          str(read_calls()))
 
     rc, out = connect("jamaica")
     check("jamaica (no M1) fails", rc != 0, out)
@@ -293,6 +324,13 @@ def main():
           any("key_mgmt WPA-PSK SAE" in c for c in tcalls), str(tcalls))
     check("transitional sets ieee80211w 1 (PMF optional)",
           any("ieee80211w 1" in c for c in tcalls), str(tcalls))
+    check("transitional widens pairwise/group beyond CCMP",
+          any("pairwise CCMP GCMP TKIP" in c for c in tcalls)
+          and any("group CCMP GCMP TKIP" in c for c in tcalls),
+          str(tcalls))
+    check("transitional sets group_mgmt all BIP variants",
+          any("group_mgmt AES-128-CMAC BIP-GMAC-128 BIP-GMAC-256 BIP-CMAC-256" in c
+              for c in tcalls), str(tcalls))
     check("transitional sets sae_password alongside psk",
           any('sae_password "test-password-123"' in c for c in tcalls)
           and any('psk "test-password-123"' in c for c in tcalls),
@@ -328,6 +366,30 @@ def main():
     check("auth-reject fails", rc != 0, out)
     check("auth-reject named with status code",
           "refused authentication (status 13)" in out, out)
+
+    rc, out = connect("m3-stall-retry")
+    mcalls = read_calls()
+    check("m3 stall retry connects", rc == 0, out)
+    check("m3 stall retry reported connected",
+          "connected: Jamaica" in out, out)
+    check("m3 stall retried exactly once (two selects)",
+          sum("select_network" in c for c in mcalls) == 2,
+          str(mcalls))
+    check("m3 stall retry drops SAE and PMF",
+          any(c.endswith("key_mgmt WPA-PSK") for c in mcalls)
+          and any("ieee80211w 0" in c for c in mcalls), str(mcalls))
+    check("m3 stall retry is explained",
+          "reached message 3" in out and "retrying once" in out, out)
+
+    rc, out = connect("m3-stall-wpa3")
+    wcalls2 = read_calls()
+    check("m3 stall wpa3 fails", rc != 0, out)
+    check("m3 stall wpa3 names IGTK, password accepted",
+          "IGTK" in out and "password was accepted" in out, out)
+    check("m3 stall wpa3 never downgrades to plain PSK",
+          sum("select_network" in c for c in wcalls2) == 1
+          and not any(c.endswith("key_mgmt WPA-PSK") for c in wcalls2),
+          str(wcalls2))
 
     if FAILURES:
         print(f"\n{len(FAILURES)} FAILURES")
