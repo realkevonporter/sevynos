@@ -3,12 +3,16 @@
 // A floating, centered glass pill at the bottom of the screen — not a
 // full-width bar. Translucent white over the dark desktop reads as
 // frosted glass; a 1px edge ring, top highlight, and bottom shade give
-// it the Liquid Glass edge. Backdrop blur is compositor-side now
-// (Genesis backdrop-blur, pin 79f20e41): the dock registers its
-// pill rect as a blur region and Genesis blurs what is behind
-// it; the glass tint composites over the blurred backdrop.
-// (GF65 visual proof still owed — headless checks only prove
-// the region registration.)
+// it the Liquid Glass edge. No compositor backdrop blur: the
+// shell is ONE Background layer surface (wallpaper + top bar +
+// dock in a single surface), so a Genesis blur region cannot
+// sit between the wallpaper and the dock icons — on the GF65
+// (2026-12-13, nightly b8befc3) the blurred snapshot composited
+// OVER the icons (rainbow-smeared dock) and its 100ms
+// full-screen capture/readback stalled the cursor. The dock
+// keeps its frosted glass tint until dock/top bar split into
+// their own layer surfaces; only then re-register blur regions
+// (helpers kept in genesis-shell.ts, host API kept).
 //
 // Behaviour (macOS 27):
 //   - icons shrink to fit the surface (no chevron scrolling);
@@ -48,12 +52,7 @@ import { dockInsertionIndex, useReorderDrag } from "../../rn/renderer/icon-drag"
 import { tokens } from "../../rn/renderer/tokens";
 import { appIconSizeFor } from "./theme";
 import type { MinimizedWindow } from "./minimized";
-import {
-  dockBlurRegion,
-  dockDragItems,
-  sameBlurRegion,
-  type BlurRegion,
-} from "./genesis-shell";
+import { dockDragItems } from "./genesis-shell";
 
 export interface DockProps {
   apps: ShellApp[];
@@ -203,38 +202,10 @@ export function Dock(props: DockProps): React.ReactElement {
   // drop resolve through it, never through a possibly stale index
   // (the app list can only change on an app event mid-drag).
   const pressedIdRef = React.useRef<string | null>(null);
-  // Backdrop blur (Genesis backdrop-blur): register the pill
-  // rect, replacing it when geometry moves (tile count, surface
-  // size, minimized section). Deduped; a failed send retries on
-  // the next render. Cleared on unmount.
-  const blurRegionRef = React.useRef<BlurRegion | null>(null);
-  React.useEffect(() => {
-    if (typeof Sevyn.setBackdropBlur !== "function") return;
-    const region = dockBlurRegion(pillLeft, pillTop, pillWidth, pillHeight, DOCK_RADIUS);
-    if (region && !sameBlurRegion(blurRegionRef.current, region)) {
-      if (
-        Sevyn.setBackdropBlur(
-          region.id,
-          region.x,
-          region.y,
-          region.w,
-          region.h,
-          region.radius,
-        )
-      ) {
-        blurRegionRef.current = region;
-        Sevyn.log("BLUR dock " + region.w + "x" + region.h + " ok");
-      }
-    }
-  });
-  React.useEffect(
-    () => () => {
-      if (typeof Sevyn.clearBackdropBlur === "function") {
-        Sevyn.clearBackdropBlur("dock");
-      }
-    },
-    [],
-  );
+  // No backdrop-blur registration (see header): a blur region
+  // over this single-surface shell covers the icons and stalls
+  // the cursor. Re-register only after the dock is its own
+  // layer surface above the wallpaper surface.
   // Notification badge pop (mockup): a two-step size bump when a
   // count increases — the shell renderer has no animation framework,
   // so a brief larger render is the honest approximation.

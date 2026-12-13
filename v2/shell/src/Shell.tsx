@@ -100,10 +100,7 @@ import { createLockTriggers, type LockTriggers } from "./lock-triggers";
 import {
   PLACEMENT_POLICY,
   menuAppearancePayload,
-  sameBlurRegion,
   shellAnswersContextMenu,
-  topbarBlurRegion,
-  type BlurRegion,
 } from "./genesis-shell";
 
 // One `sevyn settings get` field: the CLI prints `key=value` (the
@@ -161,13 +158,13 @@ export function Shell(): React.ReactElement {
   // Genesis shell follow-ups (pin 79f20e41): dedupe/retry state
   // for the bridge sends in the menu effect below — appearance
   // (last payload sent ok), placement + context-menu
-  // registration (done flags), top-bar blur region (last rect).
-  // A failed send leaves the ref untouched, so the next render
-  // retries (the compositor may not be up at first mount).
+  // registration (done flags). A failed send leaves the ref
+  // untouched, so the next render retries (the compositor may
+  // not be up at first mount). No top-bar blur region: see the
+  // note in the menu effect below.
   const menuAppearanceRef = React.useRef<string>("");
   const placementPolicyRef = React.useRef(false);
   const contextMenuRegisteredRef = React.useRef(false);
-  const topbarBlurRef = React.useRef<BlurRegion | null>(null);
   // Lock state from lock-subscribe: null until the snapshot
   // lands; the lock triggers read the cache once it exists and
   // fall back to polling isLocked() before that (or when the
@@ -1065,29 +1062,15 @@ export function Shell(): React.ReactElement {
         Sevyn.log("MENU register context ok");
       }
     }
-    // Top-bar backdrop blur: Genesis blurs behind the bar's
-    // rect (the dock registers its own pill region in Dock.tsx).
-    if (typeof Sevyn.setBackdropBlur === "function") {
-      const region = topbarBlurRegion(
-        getSurfaceSizeSnapshot().width,
-        tokens.topbar.height,
-      );
-      if (region && !sameBlurRegion(topbarBlurRef.current, region)) {
-        if (
-          Sevyn.setBackdropBlur(
-            region.id,
-            region.x,
-            region.y,
-            region.w,
-            region.h,
-            region.radius,
-          )
-        ) {
-          topbarBlurRef.current = region;
-          Sevyn.log("BLUR topbar " + region.w + "x" + region.h + " ok");
-        }
-      }
-    }
+    // No top-bar (or dock) backdrop-blur registration: the
+    // shell is ONE Background layer surface containing
+    // wallpaper + top bar + dock, so Genesis cannot place a
+    // blurred snapshot between the wallpaper and the bar/dock
+    // content inside the same surface — on the GF65
+    // (2026-12-13, nightly b8befc3) it composited over the
+    // dock icons and the 100ms full-screen snapshot stalled
+    // the cursor. Re-register only after top bar/dock split
+    // into their own layer surfaces (helpers + host API kept).
   });
 
   // Launcher chord (P3): Cmd+Space toggles the Spotlight. The

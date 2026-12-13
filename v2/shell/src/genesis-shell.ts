@@ -23,10 +23,17 @@ export function menuAppearancePayload(
   return { mode: m, accent: resolveAccent(accentName, m).fill };
 }
 
-// Backdrop-blur regions for shell surfaces. Genesis blurs what
-// is behind the output-space rect; the shell registers the top
-// bar and the dock pill, replacing the region when geometry
-// moves (same id replaces, per the bridge contract).
+// Backdrop-blur region helpers — RETAINED, NOT REGISTERED.
+// Genesis blurs what is behind the output-space rect, but the
+// shell is currently ONE Background layer surface (wallpaper +
+// top bar + dock), so no compositor placement can put blur
+// between the wallpaper and the dock/top-bar content inside
+// that surface: registering these regions smeared the dock
+// over its icons and stalled the cursor on the GF65
+// (2026-12-13). Shell.tsx/Dock.tsx must not call
+// Sevyn.setBackdropBlur until top bar/dock are their own layer
+// surfaces; then these builders (same id replaces, per the
+// bridge contract) are the registration geometry again.
 export interface BlurRegion {
   id: string;
   x: number;
