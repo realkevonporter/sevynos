@@ -32,16 +32,23 @@ Coverage:
   lock_verify_code on the right code vs a wrong one — both must run
   the full iteration count, so the costs must be close, and one
   check must cost real time (tens of ms at 50,000 iterations).
+- live locked state (P5): `sevyn lock status` asks the compositor
+  over the bridge socket (`lock-status` op) — a fake bridge
+  reporting locked:true reads `locked: yes`, locked:false reads
+  `locked: no`, and no bridge at all still reads `locked: no`
+  (no compositor, no live lock).
 
 Run: python3 v2/update/test-lock.py
 Exit 0 = all checks pass.
 """
 import os
 import re
+import socket
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -66,6 +73,65 @@ def run(binary, args, inp=None, extra_env=None, timeout=60):
     return subprocess.run(
         [str(binary)] + args, input=inp, capture_output=True,
         text=True, timeout=timeout, env=env)
+
+
+class FakeBridge(threading.Thread):
+    """A fake compositor bridge socket: answers the `lock-status`
+    op with the test's current locked flag (P5). daemon=True so
+    the process can exit even if the thread is stuck in accept()."""
+
+    def __init__(self, sock_path):
+        super().__init__(daemon=True)
+        self.sock_path = sock_path
+        self.lock = threading.Lock()
+        self.locked = False
+        self.requests = []
+        self.stop = False
+        self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        if os.path.exists(sock_path):
+            os.unlink(sock_path)
+        self.server.bind(sock_path)
+        self.server.listen(8)
+        self.server.settimeout(0.5)
+
+    def set_locked(self, locked):
+        with self.lock:
+            self.locked = locked
+
+    def run(self):
+        while not self.stop:
+            try:
+                conn, _ = self.server.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            conn.settimeout(5)
+            try:
+                data = b""
+                while b"\n" not in data:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+                line = data.decode(errors="replace").strip()
+                with self.lock:
+                    if line:
+                        self.requests.append(line)
+                    locked = self.locked
+                reply = ('{"v":1,"ok":true,"op":"lock-status",'
+                         '"locked":%s}\n' % ("true" if locked else "false"))
+                conn.sendall(reply.encode())
+            except OSError:
+                pass
+            finally:
+                conn.close()
+
+    def close(self):
+        self.stop = True
+        self.server.close()
+        if os.path.exists(self.sock_path):
+            os.unlink(self.sock_path)
 
 
 def main():
@@ -144,6 +210,35 @@ def main():
         check("status output carries no secret material",
               salt not in r.stdout and digest not in r.stdout and
               "123456" not in r.stdout and "123456" not in r.stderr)
+
+    # --- live locked state (P5): the compositor's lock-status op ---
+    # `status` reports the LIVE state, not just the record: a fake
+    # bridge saying locked reads yes, saying unlocked reads no,
+    # and no bridge at all (the earlier checks) reads no.
+    bridge_sock = tmp / "compositor.sock"
+    bridge = FakeBridge(str(bridge_sock))
+    bridge.start()
+    bridge_env = {**base_env,
+                  "SEVYN_COMPOSITOR_SOCK": str(bridge_sock)}
+    try:
+        bridge.set_locked(True)
+        r = run(binary, ["lock", "status"], extra_env=bridge_env)
+        check("status with bridge locked: exit 0",
+              r.returncode == 0, r.stderr)
+        check("status with bridge locked: locked yes",
+              r.stdout == "passcode: yes\nlocked: yes\n", repr(r.stdout))
+        bridge.set_locked(False)
+        r = run(binary, ["lock", "status"], extra_env=bridge_env)
+        check("status with bridge unlocked: exit 0",
+              r.returncode == 0, r.stderr)
+        check("status with bridge unlocked: locked no",
+              r.stdout == "passcode: yes\nlocked: no\n", repr(r.stdout))
+        check("status asked the bridge for lock-status",
+              all('"op":"lock-status"' in req
+                  for req in bridge.requests) and bridge.requests,
+              str(bridge.requests))
+    finally:
+        bridge.close()
 
     # --- rejected codes leave the record byte-identical ---------------
     before = record.read_bytes()

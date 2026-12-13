@@ -64,12 +64,10 @@ pub const MTIME_GRACE: Duration = Duration::from_secs(2);
 /// `$XDG_RUNTIME_DIR/sevyn-compositor.sock` (Genesis
 /// `backend.rs`). The env var is honoured when set (the agent
 /// inherits the shell's environment in the guest); `/run` is the
-/// fallback for a caller without it.
+/// fallback for a caller without it. Shared with the lock gate:
+/// the capture socket IS the bridge socket (see `lock.rs`).
 pub fn default_capture_sock() -> PathBuf {
-    match std::env::var("XDG_RUNTIME_DIR") {
-        Ok(dir) if !dir.is_empty() => PathBuf::from(dir).join("sevyn-compositor.sock"),
-        _ => PathBuf::from("/run/sevyn-compositor.sock"),
-    }
+    crate::lock::default_bridge_sock()
 }
 
 /// One captured frame: the PNG bytes plus the dimensions the
