@@ -14,13 +14,47 @@
 // router parsed as a relative path and doubled into the unmatched
 // route `tokrah.app//tokrah.app//` (Tokrah launch, throw #9).
 "use strict";
+// W7 Wave E: openURL is real — http(s) opens in the Sevyn Browser
+// app via `sevyn browser open`; other schemes have no handler
+// registry yet and reject honestly instead of silently no-oping.
+
+function hostExec(cmd) {
+  if (typeof Sevyn !== "undefined" && Sevyn && typeof Sevyn.execAsync === "function")
+    return Sevyn.execAsync(cmd);
+  if (typeof Sevyn !== "undefined" && Sevyn && typeof Sevyn.exec === "function")
+    return Promise.resolve(Sevyn.exec(cmd));
+  return Promise.resolve(null);
+}
+function quote(s) {
+  return (
+    '"' +
+    String(s)
+      .replace(/\\/g, "\\\\")
+      .replace(/"/g, '\\"')
+      .replace(/\$/g, "\\$")
+      .replace(/`/g, "\\`") +
+    '"'
+  );
+}
+function execOk(raw) {
+  return typeof raw === "string" && !/^ERR/.test(raw) && !/^[1-9][0-9]*\n/.test(raw);
+}
+
 module.exports = {
   getInitialURL: () => Promise.resolve(null),
   getLinkingURL: () => null,
   clearInitialURL: () => {},
-  openURL: () => Promise.resolve(),
-  canOpenURL: () => Promise.resolve(false),
-  openSettings: () => Promise.resolve(),
+  openURL: async (url) => {
+    if (!/^https?:\/\//i.test(String(url)))
+      throw new Error("No SevynOS handler for URL scheme: " + String(url).split(":")[0]);
+    const raw = await hostExec("sevyn browser open " + quote(url));
+    if (raw === null) throw new Error("SevynOS host unavailable");
+    if (!execOk(raw)) throw new Error("sevyn browser open failed: " + raw);
+  },
+  canOpenURL: (url) => Promise.resolve(/^https?:\/\//i.test(String(url))),
+  openSettings: async () => {
+    await hostExec("sevyn app open settings");
+  },
   addEventListener: () => ({ remove() {} }),
   removeEventListener: () => {},
   createURL: (path = "", { scheme = "tokrah", isTripleSlashed = false } = {}) =>
