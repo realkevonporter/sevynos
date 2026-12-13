@@ -1,30 +1,20 @@
-// SevynOS M6 — react-native-pager-view stub.
-// No native pager on the SevynOS host yet (a real PagerView module is
-// W7 scope). The generic stub rendered ALL pages at once in a Fragment,
-// so the tab navigator's seven pages stacked in ~129px slots with every
-// page's content overflowing and painting over the pages below it
-// (Tokrah home feed, GF65 build15). This stub renders ONLY the selected
-// page, inside a View carrying the pager's style, and drives selection
-// through the same API the app uses: `initialPage`, the controlled
-// `page` prop, and `setPage` / `setPageWithoutAnimation` on the ref.
-// `onPageSelected` fires with { nativeEvent: { position } } on every
-// programmatic change. Drag scrolling (`scrollEnabled`, `onPageScroll`)
-// stays unimplemented for v1 — the tab bar and the Feed/Go buttons
-// drive setPage, and there is no finger drag on the host yet.
+// SevynOS W7 — react-native-pager-view, SevynOS-side.
+// Real pager behavior in JS over Fabric Views: only the selected
+// page (plus the incoming page mid-drag) is mounted in layout,
+// drag/touch swipe with onPageScroll {position, offset},
+// onPageScrollStateChanged, onPageSelected, orientation
+// horizontal/vertical, scrollEnabled, overdrag resistance at the
+// ends, setPage / setPageWithoutAnimation / setScrollEnabled on
+// the ref, controlled `page` prop, initialPage. Pages are sized
+// from onLayout (fallback: window dimensions).
 const React = require("react");
-
-// Fabric (Tokrah launch, throw #10): render the vendored component,
-// not a raw host string — the Fabric view-config registry only
-// knows RCTView/RCTText/... (registered by the vendored
-// NativeComponents), so createElement("View") throws "View config
-// getter callback for component `View` must be a function".
-// Bare "react-native" resolves per-mode (vendored 0.88.1 in Fabric,
-// the shim in reconciler mode), so this stays correct in both.
-const { View } = require("react-native");
+const RN = require("react-native");
+const { View } = RN;
 
 const PagerView = React.forwardRef(function PagerView(props, ref) {
   const children = React.Children.toArray((props && props.children) || []);
   const count = children.length;
+  const vertical = props && props.orientation === "vertical";
   const clamp = (index) => {
     if (count === 0) return 0;
     if (typeof index !== "number" || Number.isNaN(index)) return 0;
@@ -32,49 +22,163 @@ const PagerView = React.forwardRef(function PagerView(props, ref) {
   };
   const initial = props && props.initialPage != null ? clamp(props.initialPage) : 0;
   const [selected, setSelected] = React.useState(initial);
-  // The ref mirrors the state so select() stays idempotent even when
-  // called twice before a re-render (the app's wrapper calls
-  // setPageWithoutAnimation from an effect AND the controlled `page`
-  // prop may change in the same commit).
+  const [drag, setDrag] = React.useState(0); // px, + = toward previous
+  const [size, setSize] = React.useState(null);
   const selectedRef = React.useRef(initial);
+  const scrollEnabledRef = React.useRef(true);
+  const touchRef = React.useRef(null);
+  if (props && props.scrollEnabled !== undefined) {
+    scrollEnabledRef.current = props.scrollEnabled !== false;
+  }
 
-  function select(index) {
+  const pageSize =
+    size ||
+    (() => {
+      try {
+        const d = RN.Dimensions.get("window");
+        return vertical ? d.height : d.width;
+      } catch (e) {
+        return vertical ? 500 : 800;
+      }
+    })();
+
+  function fire(name, payload) {
+    if (props && typeof props[name] === "function") props[name](payload);
+  }
+  function select(index, animated) {
     const next = clamp(index);
+    setDrag(0);
     if (selectedRef.current === next) return;
+    if (animated)
+      fire("onPageScrollStateChanged", { nativeEvent: { pageScrollState: "settling" } });
     selectedRef.current = next;
     setSelected(next);
-    if (props && typeof props.onPageSelected === "function") {
-      props.onPageSelected({ nativeEvent: { position: next } });
-    }
+    fire("onPageSelected", { nativeEvent: { position: next } });
+    if (animated)
+      fire("onPageScrollStateChanged", { nativeEvent: { pageScrollState: "idle" } });
   }
 
   React.useImperativeHandle(ref, () => ({
-    setPage: select,
-    setPageWithoutAnimation: select,
+    setPage: (i) => select(i, true),
+    setPageWithoutAnimation: (i) => select(i, false),
+    setScrollEnabled: (enabled) => {
+      scrollEnabledRef.current = enabled !== false;
+    },
   }));
 
-  // Controlled `page` prop (TokrahPagerView drives it from the router
-  // state): follow it the same way setPage does. Idempotent — no
-  // re-fire when the page is already selected, so there is no sync
-  // loop with the wrapper's own effect.
   React.useEffect(() => {
-    if (props && typeof props.page === "number") select(props.page);
+    if (props && typeof props.page === "number") select(props.page, false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [props && props.page]);
 
-  // Guard against the child count shrinking below the selection
-  // (pages mount lazily): never render an out-of-range child.
+  const pos = (e) => {
+    const n = (e && e.nativeEvent) || {};
+    return vertical
+      ? n.pageY != null
+        ? n.pageY
+        : n.locationY || 0
+      : n.pageX != null
+        ? n.pageX
+        : n.locationX || 0;
+  };
+  const onTouchStart = (e) => {
+    if (!scrollEnabledRef.current || count < 2) return;
+    touchRef.current = { start: pos(e), last: pos(e) };
+    fire("onPageScrollStateChanged", { nativeEvent: { pageScrollState: "dragging" } });
+  };
+  const onTouchMove = (e) => {
+    const t = touchRef.current;
+    if (!t) return;
+    t.last = pos(e);
+    let delta = t.last - t.start;
+    // Overdrag resistance past either end.
+    if (
+      (selectedRef.current === 0 && delta > 0) ||
+      (selectedRef.current === count - 1 && delta < 0)
+    ) {
+      delta = delta / 3;
+    }
+    setDrag(delta);
+    const offset = pageSize > 0 ? Math.abs(delta) / pageSize : 0;
+    fire("onPageScroll", {
+      nativeEvent: {
+        position: delta < 0 ? selectedRef.current : Math.max(0, selectedRef.current - 1),
+        offset: Math.min(1, offset),
+      },
+    });
+  };
+  const onTouchEnd = () => {
+    const t = touchRef.current;
+    touchRef.current = null;
+    if (!t) return;
+    const delta = t.last - t.start;
+    const threshold = Math.max(40, pageSize * 0.2);
+    if (delta <= -threshold) select(selectedRef.current + 1, true);
+    else if (delta >= threshold) select(selectedRef.current - 1, true);
+    else {
+      setDrag(0);
+      fire("onPageScrollStateChanged", { nativeEvent: { pageScrollState: "idle" } });
+    }
+  };
+
   const visible = count === 0 ? 0 : Math.min(selected, count - 1);
+  const incoming =
+    drag < -1 && visible + 1 < count
+      ? visible + 1
+      : drag > 1 && visible - 1 >= 0
+        ? visible - 1
+        : null;
+  const axis = vertical ? "top" : "left";
+  const pageStyle = (offsetPx) => {
+    const s = {
+      position: "absolute",
+      left: 0,
+      right: 0,
+      top: 0,
+      bottom: 0,
+    };
+    s[axis] = offsetPx;
+    if (vertical) s.bottom = -offsetPx;
+    else s.right = -offsetPx;
+    return s;
+  };
+  const pages = [];
+  if (count > 0) {
+    pages.push(
+      React.createElement(
+        View,
+        { key: "page-" + visible, style: pageStyle(drag) },
+        children[visible],
+      ),
+    );
+    if (incoming != null) {
+      const off = drag < 0 ? drag + pageSize : drag - pageSize;
+      pages.push(
+        React.createElement(
+          View,
+          { key: "page-" + incoming, style: pageStyle(off) },
+          children[incoming],
+        ),
+      );
+    }
+  }
   return React.createElement(
     View,
-    { style: props && props.style },
-    count === 0 ? null : children[visible],
+    {
+      style: [{ flex: 1, overflow: "hidden" }, props && props.style],
+      onLayout: (e) => {
+        const l = e && e.nativeEvent && e.nativeEvent.layout;
+        if (l) setSize(vertical ? l.height : l.width);
+        if (props && typeof props.onLayout === "function") props.onLayout(e);
+      },
+      onTouchStart,
+      onTouchMove,
+      onTouchEnd,
+      onTouchCancel: onTouchEnd,
+    },
+    pages,
   );
 });
 
 module.exports = { PagerView, default: PagerView };
-
-// Mark as an ES module (the real package is ESM with a default
-// export): without this, Babel wraps the stub as { default: exports }
-// and `X.default` resolves to the exports object, not the default.
 Object.defineProperty(module.exports, "__esModule", { value: true });

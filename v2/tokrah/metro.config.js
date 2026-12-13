@@ -173,6 +173,11 @@ const DEDICATED = {
   // Create composer on the GF65, build18). The dedicated stub gives
   // each screen a full-screen overlay and hides the ones below.
   "react-native-screens": "stub-screens.js",
+  // W7 Wave B: real SevynOS-side svg (shape/path rendering over
+  // Fabric Views) and webview (SevynWebView WPE texture + sevyn
+  // web CLI) — were generic stubs rendering children only.
+  "react-native-svg": "stub-svg.js",
+  "react-native-webview": "stub-webview.js",
   "expo-image": "stub-expo-image.js",
   "@gorhom/bottom-sheet": "stub-bottom-sheet.js",
   "@legendapp/list": "stub-legend-list.js",
@@ -249,7 +254,6 @@ const DEDICATED = {
 // Native packages the mount path only touches at load time (or not
 // at all): the generic stub (renders children, no-ops calls).
 const GENERIC_PKGS = [
-  "react-native-webview",
   "react-native-qrcode-svg",
   "@stripe/stripe-react-native",
   "react-native-voip-push-notification",
@@ -258,7 +262,6 @@ const GENERIC_PKGS = [
   "react-native-view-shot",
   "react-native-sortables",
   "react-native-image-viewing",
-  "react-native-svg",
   "@ptomasroos/react-native-multi-slider",
   "react-native-ar-effects",
   "@react-native-firebase/app",
