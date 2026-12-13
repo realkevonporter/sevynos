@@ -29,11 +29,21 @@
 // A fast failure (exit 1 within 5 s: the client could not bind
 // yet) retries once after 5 s — the compositor may still be coming
 // up at boot. A lock that is already live is never re-engaged
-// (isLocked guard); an unreachable compositor is "unknown", never
-// idle or unlocked, so no trigger fires on a guess.
+// (isLocked guard); an unreachable compositor is "unknown" (null),
+// never idle or unlocked, so no trigger fires on a guess. The boot
+// trigger retries a bounded number of times while the state is
+// unknown (the bridge may still be coming up), then fails OPEN
+// with a log line: a desktop that never locks at boot is a
+// recoverable annoyance, a lock engaged blind with no surface
+// painted is a black screen. The idle trigger needs no retry
+// loop — its next 30 s tick re-asks.
 
 export const LOCK_IDLE_POLL_MS = 30000;
 export const LOCK_BOOT_RETRY_MS = 5000;
+// Boot-lock unknown-state retry: re-ask isLocked() every second,
+// at most this many times, then fail open (see header).
+export const LOCK_BOOT_UNKNOWN_RETRY_MS = 1000;
+export const LOCK_BOOT_UNKNOWN_MAX_RETRIES = 10;
 
 export interface LockTriggerDeps {
   /** Raw Sevyn.exec answer: "<exit-code>\n<output>" (or an "ERR ..." string). */
@@ -42,8 +52,8 @@ export interface LockTriggerDeps {
   execAsync: (cmdline: string) => Promise<string>;
   /** Longest idle time across outputs, in seconds; -1 when unknown. */
   getIdleSecs: () => number;
-  /** Live session-locked state; false when unknown. */
-  isLocked: () => boolean;
+  /** Live session-locked state; null when unknown (bridge unreachable). */
+  isLocked: () => boolean | null;
   /** Timer injection (defaults are the globals — the shell has setTimeout, no setInterval; the poll self-reschedules). */
   setTimeoutFn: (fn: () => void, ms: number) => unknown;
   clearTimeoutFn: (timer: unknown) => void;
@@ -136,7 +146,9 @@ export function createLockTriggers(deps: LockTriggerDeps): LockTriggers {
     const timeout = lockTimeoutMinutes(deps);
     if (timeout === 0) return false;
     if (!hasPasscode(deps)) return false;
-    if (deps.isLocked()) return false;
+    // Only a known-unlocked session may engage: locked (true) is
+    // already handled, unknown (null) must not fire on a guess.
+    if (deps.isLocked() !== false) return false;
     const idle = deps.getIdleSecs();
     if (idle < 0) return false;
     if (idle < timeout * 60) return false;
@@ -144,14 +156,43 @@ export function createLockTriggers(deps: LockTriggerDeps): LockTriggers {
     return true;
   }
 
+  // The boot check, with the unknown-state retry. `retriesLeft`
+  // counts down only on unknown answers; a known answer (locked
+  // or unlocked) settles it immediately, and exhausting the
+  // retries fails open. Settings/passcode are re-read on every
+  // attempt, so a change during the retry window is honoured.
+  function bootAttempt(retriesLeft: number): boolean {
+    if (!lockAtBootOn(deps)) return false;
+    if (!hasPasscode(deps)) return false;
+    const locked = deps.isLocked();
+    if (locked === true) return false;
+    if (locked === null) {
+      if (retriesLeft <= 0) {
+        deps.log(
+          "LOCK boot-lock skipped: lock state still unknown after " +
+            LOCK_BOOT_UNKNOWN_MAX_RETRIES +
+            " retries; failing open",
+        );
+        return false;
+      }
+      if (retriesLeft === LOCK_BOOT_UNKNOWN_MAX_RETRIES) {
+        deps.log("LOCK boot-lock: lock state unknown, retrying");
+      }
+      const timer = deps.setTimeoutFn(
+        () => bootAttempt(retriesLeft - 1),
+        LOCK_BOOT_UNKNOWN_RETRY_MS,
+      );
+      unref(timer);
+      return false;
+    }
+    engage("boot", true);
+    return true;
+  }
+
   return {
     checkBootLock(onboardingDoneAtMount: boolean): boolean {
       if (!onboardingDoneAtMount) return false;
-      if (!lockAtBootOn(deps)) return false;
-      if (!hasPasscode(deps)) return false;
-      if (deps.isLocked()) return false;
-      engage("boot", true);
-      return true;
+      return bootAttempt(LOCK_BOOT_UNKNOWN_MAX_RETRIES);
     },
     startIdlePoll(isDesktop: () => boolean): () => void {
       let stopped = false;

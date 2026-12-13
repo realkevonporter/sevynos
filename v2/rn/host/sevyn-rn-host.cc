@@ -3479,8 +3479,10 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
   // treats that as "unknown", never as idle. isLocked returns the
   // live session-locked state from the bridge lock-status op —
   // `sevyn lock status` cannot answer it (it only reads the
-  // passcode record). False when unreachable: the caller treats
-  // that as "unknown" and does not engage on a guess.
+  // passcode record). Tri-state: true/false when the bridge
+  // answers, null when unreachable — unknown must never be
+  // conflated with unlocked, or a boot/idle trigger engages blind
+  // (the black-screen class: lock engaged, no surface painted).
   hostFn("getIdleSecs", 0,
          [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*,
                 size_t) {
@@ -3498,12 +3500,12 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
          [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*,
                 size_t) {
            if (!runtimeControl_)
-             return jsi::Value(false);
+             return jsi::Value::null();
            bool locked = false;
            std::string error;
            if (!runtimeControl_->lockStatus(locked, error)) {
              logLine("LOCK isLocked failed: %s", error.c_str());
-             return jsi::Value(false);
+             return jsi::Value::null();
            }
            return jsi::Value(locked);
          });
