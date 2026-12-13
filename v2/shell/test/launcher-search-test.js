@@ -205,7 +205,11 @@ check("SETTING_TARGETS: every target deep-links to a real pane", () => {
     "sound",
     "notifications",
     "privacy",
+    "accounts",
+    "storage",
     "accessibility",
+    "language",
+    "keyboard",
   ];
   const indexed = engine.SETTING_TARGETS.map((t) => t.pane);
   for (const pane of panes) {

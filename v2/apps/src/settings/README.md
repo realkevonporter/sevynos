@@ -47,8 +47,10 @@ instantly; the shell-wide instant apply is S2.
 Where the mockup invented controls/data with no backing setting
 (dock size, reduce transparency, battery, HDR, fake networks and
 keys, Software Update states), the real pane content wins —
-parity over mockup fiction. Notifications/Accessibility stay
-honest placeholders. Window chrome (traffic lights, menu bar,
+parity over mockup fiction. Notifications is a real Focus pane (gap unit 28);
+Accessibility is real since 2026-12-12 (six onboarding toggles),
+with Language & Region and Keyboard panes, Privacy data toggles,
+and battery level in Power — Settings 2.1.0. Window chrome (traffic lights, menu bar,
 dock) is the shell's and is not duplicated. The profile row
 names the device ("SevynOS / About this device"), not a person:
 Settings has no identity read yet, and a hardcoded user would be
@@ -82,7 +84,7 @@ logic here — edit the canonical file and re-sync.
 `react-native.d.ts` declares the used RN surface for `tsc` (the
 v2/apps tsconfig has no react-native dependency).
 `v2/apps/test/settings-fabric-test.js` pins the manifest, the
-16-pane nav, the deep-link key, and the secret-field coverage.
+21-pane nav, the deep-link key, and the secret-field coverage.
 
 ## Build
 

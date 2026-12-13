@@ -13,8 +13,10 @@
 // cards. Where the mockup invented controls or data with no
 // backing setting (dock size, battery, fake networks/keys), the
 // real pane content wins: parity over mockup fiction, and the
-// honest-placeholder policy for Accessibility is unchanged
-// (Notifications became a real Focus pane in gap unit 28). Window chrome (traffic lights, menu bar, dock) is
+// Accessibility is a real pane since 2026-12-12 (the six
+// onboarding toggles, editable after setup); Language & Region
+// and Keyboard panes landed the same day, Privacy gained its
+// four onboarding toggles, and Power shows the battery level. Window chrome (traffic lights, menu bar, dock) is
 // the shell's, not duplicated here.
 //
 // Secret fields: every API-key/password field is SecretField
@@ -131,6 +133,120 @@ const ACCENTS = [
 function readSessionRestore(): boolean {
   const { out } = runCli("sevyn settings get sessionRestore");
   return parseField(out, "sessionRestore") !== "0";
+}
+
+// Remaining-sections completion (2026-12-12): the settings keys
+// onboarding writes (accessibility*, privacy*, language, region,
+// keyboard) had no Settings surface after setup — Accessibility
+// was an honest placeholder and the rest were unreachable. All
+// keys already exist in the `sevyn settings` allowlist
+// (v2/update/sevyn.c SETTINGS_KEYS) with validators; these panes
+// only read/write them, instant-apply like every other pane.
+// Labels/descriptions match onboarding verbatim where they exist.
+type ToggleDef = { key: string; label: string; desc: string };
+const ACCESSIBILITY_TOGGLES: ToggleDef[] = [
+  {
+    key: "accessibilityScreenReader",
+    label: "Screen Reader",
+    desc: "Reads the screen aloud and describes what\u2019s focused.",
+  },
+  {
+    key: "accessibilityMagnifier",
+    label: "Magnifier",
+    desc: "Zoom into any part of the screen.",
+  },
+  {
+    key: "accessibilityHighContrast",
+    label: "High Contrast",
+    desc: "Stronger contrast between text and background.",
+  },
+  {
+    key: "accessibilityStickyKeys",
+    label: "Sticky Keys",
+    desc: "Press modifier keys one at a time instead of holding them.",
+  },
+  {
+    key: "accessibilitySlowKeys",
+    label: "Slow Keys",
+    desc: "Keys must be held briefly before they register.",
+  },
+  {
+    key: "accessibilityBounceKeys",
+    label: "Bounce Keys",
+    desc: "Ignores accidental repeated presses of the same key.",
+  },
+];
+const PRIVACY_TOGGLES: ToggleDef[] = [
+  {
+    key: "privacyCrashReports",
+    label: "Crash Reports",
+    desc: "Share anonymous reports when SevynOS crashes, so bugs can be fixed.",
+  },
+  {
+    key: "privacyUsageAnalytics",
+    label: "Usage Analytics",
+    desc: "Share anonymous statistics about how you use SevynOS.",
+  },
+  {
+    key: "privacyLocationServices",
+    label: "Location Services",
+    desc: "Let apps ask to use your location.",
+  },
+  {
+    key: "privacyPersonalizedSuggestions",
+    label: "Personalized Suggestions",
+    desc: "Let SevynOS suggest apps and content based on what you do.",
+  },
+];
+const LANGUAGE_OPTIONS = [
+  { label: "English", value: "en" },
+  { label: "Espa\u00f1ol", value: "es" },
+  { label: "Fran\u00e7ais", value: "fr" },
+  { label: "Deutsch", value: "de" },
+  { label: "Portugu\u00eas", value: "pt" },
+  { label: "Italiano", value: "it" },
+  { label: "Nederlands", value: "nl" },
+  { label: "\u65e5\u672c\u8a9e", value: "ja" },
+  { label: "\u4e2d\u6587", value: "zh" },
+  { label: "\ud55c\uad6d\uc5b4", value: "ko" },
+  { label: "\u0627\u0644\u0639\u0631\u0628\u064a\u0629", value: "ar" },
+  { label: "\u0939\u093f\u0928\u094d\u0926\u0940", value: "hi" },
+];
+const REGION_OPTIONS = [
+  { label: "United States", value: "US" },
+  { label: "Canada", value: "CA" },
+  { label: "United Kingdom", value: "GB" },
+  { label: "Jamaica", value: "JM" },
+  { label: "Mexico", value: "MX" },
+  { label: "Germany", value: "DE" },
+  { label: "France", value: "FR" },
+  { label: "Spain", value: "ES" },
+  { label: "Italy", value: "IT" },
+  { label: "Portugal", value: "PT" },
+  { label: "Japan", value: "JP" },
+  { label: "China", value: "CN" },
+  { label: "India", value: "IN" },
+  { label: "Australia", value: "AU" },
+  { label: "Brazil", value: "BR" },
+];
+const KEYBOARD_OPTIONS = [
+  { label: "US", value: "us" },
+  { label: "UK", value: "uk" },
+  { label: "Dvorak", value: "dvorak" },
+  { label: "Colemak", value: "colemak" },
+];
+
+function readSettingValue(key: string, fallback: string): string {
+  const { out } = runCli("sevyn settings get " + key);
+  return parseField(out, key) ?? fallback;
+}
+
+function readToggleSettings(): Record<string, boolean> {
+  const out: Record<string, boolean> = {};
+  for (const t of [...ACCESSIBILITY_TOGGLES, ...PRIVACY_TOGGLES]) {
+    out[t.key] = readSettingValue(t.key, "0") === "1";
+  }
+  return out;
 }
 
 function readAccent(): string {
@@ -775,7 +891,9 @@ type PaneId =
   | "privacy"
   | "accounts"
   | "storage"
-  | "accessibility";
+  | "accessibility"
+  | "language"
+  | "keyboard";
 
 type NavItem = {
   id: PaneId;
@@ -815,6 +933,12 @@ const NAV_GROUPS: { title: string; items: NavItem[] }[] = [
         glyph: "\u21bb",
       },
       { id: "code", label: "Sevyn Code", tile: ["#4a6cf7", "#2743c4"], glyph: "</>" },
+      {
+        id: "language",
+        label: "Language & Region",
+        tile: ["#38bdf8", "#0369a1"],
+        glyph: "A",
+      },
     ],
   },
   {
@@ -870,6 +994,12 @@ const NAV_GROUPS: { title: string; items: NavItem[] }[] = [
       { id: "accounts", label: "Accounts", tile: ["#a5b4fc", "#4f46e5"], glyph: "@" },
       { id: "storage", label: "Storage", tile: ["#d6d3d1", "#78716c"], glyph: "▤" },
       { id: "accessibility", label: "Accessibility", tile: ["#6ee7b7", "#059669"] },
+      {
+        id: "keyboard",
+        label: "Keyboard",
+        tile: ["#94a3b8", "#475569"],
+        glyph: "\u2328",
+      },
     ],
   },
 ];
@@ -1109,6 +1239,46 @@ export function Settings(): React.ReactElement {
   const [sessionRestore, setSessionRestore] = React.useState<boolean>(() =>
     readSessionRestore(),
   );
+  // Accessibility/privacy toggles + language/region/keyboard
+  // choices (2026-12-12): read on mount, re-read when their pane
+  // opens (onboarding or Terminal may have changed them), written
+  // the moment they flip — instant-apply, no Save button.
+  const [toggleSettings, setToggleSettings] = React.useState<Record<string, boolean>>(
+    () => readToggleSettings(),
+  );
+  const [language, setLanguage] = React.useState<string>(() =>
+    readSettingValue("language", "en"),
+  );
+  const [region, setRegion] = React.useState<string>(() =>
+    readSettingValue("region", "US"),
+  );
+  const [keyboardLayout, setKeyboardLayout] = React.useState<string>(() =>
+    readSettingValue("keyboard", "us"),
+  );
+  function refreshChoiceSettings(): void {
+    setToggleSettings(readToggleSettings());
+    setLanguage(readSettingValue("language", "en"));
+    setRegion(readSettingValue("region", "US"));
+    setKeyboardLayout(readSettingValue("keyboard", "us"));
+  }
+  function setToggleSetting(key: string, next: boolean): void {
+    const { code } = runCli("sevyn settings set " + key + " " + (next ? "1" : "0"));
+    if (code === 0) {
+      setToggleSettings((prev) => ({ ...prev, [key]: next }));
+      Sevyn.log("SETTINGS " + key + "=" + (next ? "1" : "0"));
+    }
+  }
+  function setChoiceSetting(
+    key: string,
+    value: string,
+    apply: (v: string) => void,
+  ): void {
+    const { code } = runCli("sevyn settings set " + key + " " + value);
+    if (code === 0) {
+      apply(value);
+      Sevyn.log("SETTINGS " + key + "=" + value);
+    }
+  }
   // Narrow windows (mockup <=640px): the sidebar becomes an
   // overlay opened from the content bar's back button.
   const [navOpen, setNavOpen] = React.useState<boolean>(false);
@@ -2088,6 +2258,14 @@ export function Settings(): React.ReactElement {
     if (next === "storage") {
       refreshStorage();
     }
+    if (
+      next === "accessibility" ||
+      next === "privacy" ||
+      next === "language" ||
+      next === "keyboard"
+    ) {
+      refreshChoiceSettings();
+    }
   }
 
   // The persistent status banner: the active pane's last status,
@@ -2823,38 +3001,32 @@ export function Settings(): React.ReactElement {
   // not available yet, and why — never a control with nothing
   // behind it (the mockup's fake switches for these panes are not
   // ported).
-  function placeholderPane(
-    title: string,
-    heading: string,
-    body: string,
-  ): React.ReactElement {
+  // One labelled switch row (Accessibility/Privacy): label +
+  // description left, the mockup switch right; the whole row is
+  // not pressable — the switch is the control, like Focus/Mute.
+  function toggleRow(def: ToggleDef, first: boolean): React.ReactElement {
+    const on = toggleSettings[def.key] === true;
     return (
-      <View>
-        {paneTitle(title)}
-        {card(
-          <>
-            <Text
-              style={{
-                fontSize: 14.5,
-                lineHeight: 19,
-                fontWeight: "bold",
-                color: palette.text,
-              }}
-            >
-              {heading}
-            </Text>
-            <Text
-              style={{
-                fontSize: 12.5,
-                lineHeight: 18,
-                color: palette.text2,
-                marginTop: 2,
-              }}
-            >
-              {body}
-            </Text>
-          </>,
-        )}
+      <View
+        key={def.key}
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          paddingTop: first ? 0 : 12,
+          marginTop: first ? 0 : 12,
+          borderTopWidth: first ? 0 : 1,
+          borderTopColor: palette.sep,
+        }}
+      >
+        <View style={{ flex: 1, marginRight: 16 }}>
+          <Text style={{ fontSize: 14, lineHeight: 19, color: palette.text }}>
+            {def.label}
+          </Text>
+          <Text style={{ fontSize: 12.5, lineHeight: 17, color: palette.text2 }}>
+            {def.desc}
+          </Text>
+        </View>
+        {toggleSwitch(on, () => setToggleSetting(def.key, !on))}
       </View>
     );
   }
@@ -4808,6 +4980,34 @@ export function Settings(): React.ReactElement {
             {secondaryButton("Turn Off Passcode", () => setPasscodeClearConfirm(true))}
           </View>
         ) : null}
+        {card(
+          <>
+            <Text
+              style={{
+                fontSize: 14,
+                lineHeight: 19,
+                fontWeight: "bold",
+                color: palette.text,
+                marginBottom: 12,
+              }}
+            >
+              Data & Suggestions
+            </Text>
+            {PRIVACY_TOGGLES.map((def, i) => toggleRow(def, i === 0))}
+            <Text
+              style={{
+                fontSize: 12.5,
+                lineHeight: 18,
+                color: palette.text2,
+                marginTop: 12,
+              }}
+            >
+              These choices save immediately. SevynOS has no crash reporter, analytics
+              pipeline, location service, or suggestion engine yet — each one must honour
+              your choice here when it arrives.
+            </Text>
+          </>,
+        )}
         {passcodeClearConfirm
           ? dialogCard(
               <>
@@ -5446,9 +5646,57 @@ export function Settings(): React.ReactElement {
   }
 
   function renderPowerPane(): React.ReactElement {
+    // Battery level from statusd's `battery` key (capacity percent,
+    // "unknown" with no battery) through the status snapshot — the
+    // same value the top bar shows, live while the pane is open.
+    const batteryRaw = statusSnapshot["battery"];
+    const batteryPct =
+      typeof batteryRaw === "string" && /^[0-9]+$/.test(batteryRaw.trim())
+        ? Math.max(0, Math.min(100, parseInt(batteryRaw.trim(), 10)))
+        : null;
     return (
       <View>
-        {paneTitle("Power", "Shut down or restart SevynOS.")}
+        {paneTitle("Power", "Battery, shut down, or restart SevynOS.")}
+        {card(
+          <>
+            <View style={{ flexDirection: "row", alignItems: "center" }}>
+              <View style={{ flex: 1, marginRight: 16 }}>
+                <Text style={{ fontSize: 14, lineHeight: 19, color: palette.text }}>
+                  Battery
+                </Text>
+                <Text style={{ fontSize: 12.5, lineHeight: 17, color: palette.text2 }}>
+                  {batteryPct === null
+                    ? "No battery reported on this device."
+                    : "Charge level reported by the system."}
+                </Text>
+              </View>
+              {batteryPct === null ? null : (
+                <Text style={{ fontSize: 14, lineHeight: 19, color: palette.text2 }}>
+                  {batteryPct}%
+                </Text>
+              )}
+            </View>
+            {batteryPct === null ? null : (
+              <View
+                style={{
+                  height: 8,
+                  borderRadius: 4,
+                  backgroundColor: palette.switchOff,
+                  marginTop: 12,
+                }}
+              >
+                <View
+                  style={{
+                    height: 8,
+                    borderRadius: 4,
+                    backgroundColor: accentFill,
+                    width: batteryPct + "%",
+                  }}
+                />
+              </View>
+            )}
+          </>,
+        )}
         {card(
           <View style={{ flexDirection: "row" }}>
             <Pressable
@@ -5891,6 +6139,133 @@ export function Settings(): React.ReactElement {
     );
   }
 
+  // Accessibility (2026-12-12): the six onboarding toggles,
+  // editable after setup. Honest limit, same as onboarding: the
+  // preferences persist immediately; enforcement (Genesis C14
+  // bridge + host wiring, the shell screen reader) is separate
+  // work, and the pane says so instead of pretending.
+  function renderAccessibilityPane(): React.ReactElement {
+    return (
+      <View>
+        {paneTitle("Accessibility", "Vision and keyboard assistance for this device.")}
+        {card(
+          <>
+            {ACCESSIBILITY_TOGGLES.map((def, i) => toggleRow(def, i === 0))}
+            <Text
+              style={{
+                fontSize: 12.5,
+                lineHeight: 18,
+                color: palette.text2,
+                marginTop: 12,
+              }}
+            >
+              Choices save immediately and are the same ones setup asked about. System
+              enforcement is still landing, so a toggle may not change behaviour yet.
+            </Text>
+          </>,
+        )}
+      </View>
+    );
+  }
+
+  // Language & Region (2026-12-12): the onboarding language/region
+  // keys, changeable after setup. Region sets date/time formats;
+  // language is the preferred system language.
+  function renderLanguagePane(): React.ReactElement {
+    return (
+      <View>
+        {paneTitle(
+          "Language & Region",
+          "Your language, and the region that sets dates, times, and formats.",
+        )}
+        {card(
+          <>
+            <Text
+              style={{
+                fontSize: 14,
+                lineHeight: 19,
+                fontWeight: "bold",
+                color: palette.text,
+                marginBottom: 10,
+              }}
+            >
+              Language
+            </Text>
+            {segmentedControl(LANGUAGE_OPTIONS, language, (v) =>
+              setChoiceSetting("language", v, setLanguage),
+            )}
+            <Text
+              style={{
+                fontSize: 14,
+                lineHeight: 19,
+                fontWeight: "bold",
+                color: palette.text,
+                marginTop: 16,
+                marginBottom: 10,
+              }}
+            >
+              Region
+            </Text>
+            {segmentedControl(REGION_OPTIONS, region, (v) =>
+              setChoiceSetting("region", v, setRegion),
+            )}
+            <Text
+              style={{
+                fontSize: 12.5,
+                lineHeight: 18,
+                color: palette.text2,
+                marginTop: 12,
+              }}
+            >
+              Changes save immediately. Apps adopt the new language and formats as they
+              next launch.
+            </Text>
+          </>,
+        )}
+      </View>
+    );
+  }
+
+  // Keyboard (2026-12-12): the layout picked in setup, changeable
+  // here. Same honest limit as onboarding: the choice persists
+  // immediately; the host keymap wiring is separate work.
+  function renderKeyboardPane(): React.ReactElement {
+    return (
+      <View>
+        {paneTitle("Keyboard", "The layout that matches your keys.")}
+        {card(
+          <>
+            <Text
+              style={{
+                fontSize: 14,
+                lineHeight: 19,
+                fontWeight: "bold",
+                color: palette.text,
+                marginBottom: 10,
+              }}
+            >
+              Layout
+            </Text>
+            {segmentedControl(KEYBOARD_OPTIONS, keyboardLayout, (v) =>
+              setChoiceSetting("keyboard", v, setKeyboardLayout),
+            )}
+            <Text
+              style={{
+                fontSize: 12.5,
+                lineHeight: 18,
+                color: palette.text2,
+                marginTop: 12,
+              }}
+            >
+              The layout choice saves immediately. Keymap enforcement in the input host is
+              still landing, so typing may not change yet.
+            </Text>
+          </>,
+        )}
+      </View>
+    );
+  }
+
   function renderPane(): React.ReactElement {
     switch (pane) {
       case "about":
@@ -5930,11 +6305,11 @@ export function Settings(): React.ReactElement {
       case "storage":
         return renderStoragePane();
       case "accessibility":
-        return placeholderPane(
-          "Accessibility",
-          "Accessibility is not available yet.",
-          "Text scaling and high contrast have no system setting behind them yet, so there is nothing to configure here.",
-        );
+        return renderAccessibilityPane();
+      case "language":
+        return renderLanguagePane();
+      case "keyboard":
+        return renderKeyboardPane();
     }
   }
 
