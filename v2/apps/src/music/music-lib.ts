@@ -440,3 +440,99 @@ export function tracksForPaths(paths: string[], library: Track[]): Track[] {
   }
   return out;
 }
+
+// --- SevynMusic Radio (stations in Music, Kevon 2026-12-12) ----------
+
+export const RADIO_API_BASE = "https://music.sevynos.org";
+
+export interface RadioStation {
+  slug: string;
+  name: string;
+  genre: string;
+  live: boolean;
+  listeners: number;
+  trackCount: number;
+  nowTitle: string;
+  nowArtist: string;
+}
+
+/** `sevyn net fetch` command for the public station directory.
+ * Double-quoted args only (host bridge strips double quotes). */
+export function radioStationsCommand(): string {
+  return (
+    "sevyn net fetch --method GET " +
+    quoteArg(RADIO_API_BASE + "/api/stations") +
+    " --header " +
+    quoteArg("Accept:" + encodeURIComponent("application/json"))
+  );
+}
+
+export function radioStreamUrl(slug: string): string {
+  return RADIO_API_BASE + "/stream/" + slug;
+}
+
+function radioNum(v: unknown): number {
+  return typeof v === "number" && Number.isFinite(v) ? v : 0;
+}
+function radioStr(v: unknown): string {
+  return typeof v === "string" ? v : "";
+}
+
+/** Parse `sevyn net fetch` output for GET /api/stations
+ * ("<status>\n<headers>\n<body>"). Sorted live first, then most
+ * listeners, then most tracks — real stations lead the list. */
+export function parseRadioStations(out: string): {
+  stations: RadioStation[];
+  error: string;
+} {
+  const firstNl = out.indexOf("\n");
+  if (firstNl < 0) return { stations: [], error: "No reply from radio server" };
+  const status = parseInt(out.slice(0, firstNl), 10);
+  if (Number.isNaN(status))
+    return {
+      stations: [],
+      error: out.slice(0, firstNl).trim() || "Bad reply from radio server",
+    };
+  const rest = out.slice(firstNl + 1);
+  const secondNl = rest.indexOf("\n");
+  const body = secondNl < 0 ? "" : rest.slice(secondNl + 1);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    return { stations: [], error: "Bad reply from radio server" };
+  }
+  if (status < 200 || status >= 300)
+    return { stations: [], error: "Radio directory failed (" + status + ")" };
+  const rows =
+    parsed && typeof parsed === "object" && Array.isArray((parsed as Record<string, unknown>).stations)
+      ? ((parsed as Record<string, unknown>).stations as unknown[])
+      : [];
+  const stations: RadioStation[] = [];
+  for (const row of rows) {
+    if (!row || typeof row !== "object") continue;
+    const r = row as Record<string, unknown>;
+    if (typeof r.slug !== "string" || r.slug === "") continue;
+    const np =
+      r.nowPlaying && typeof r.nowPlaying === "object"
+        ? (r.nowPlaying as Record<string, unknown>)
+        : null;
+    stations.push({
+      slug: r.slug,
+      name: radioStr(r.name) || r.slug,
+      genre: radioStr(r.genre),
+      live: r.live === true,
+      listeners: radioNum(r.listeners),
+      trackCount: radioNum(r.trackCount),
+      nowTitle: np ? radioStr(np.title) : "",
+      nowArtist: np ? radioStr(np.artist) : "",
+    });
+  }
+  stations.sort(
+    (a, b) =>
+      Number(b.live) - Number(a.live) ||
+      b.listeners - a.listeners ||
+      b.trackCount - a.trackCount,
+  );
+  return { stations, error: "" };
+}

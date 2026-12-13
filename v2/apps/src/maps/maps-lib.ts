@@ -256,12 +256,13 @@ export function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
 
-/** Shell-quote one CLI argument (the music-lib quoteArg shape:
- * single quotes, embedded quotes escaped the POSIX way). The host
- * exec bridge splits on whitespace, so every URL / JSON payload
- * that crosses it goes through here. */
+/** Quote one CLI argument for the host exec bridge: it splits on
+ * whitespace and strips DOUBLE quotes only (\" and \\ unescaped
+ * inside) — single quotes pass through literally, which broke
+ * every Photon/OSRM call ('https scheme rejected by net fetch;
+ * same bug as Radio, fixed 2026-12-12). Same helper as music-lib. */
 export function quoteArg(value: string): string {
-  return "'" + value.replace(/'/g, "'\\''") + "'";
+  return '"' + value.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
 }
 
 /** The `sevyn net fetch` command for one interim-service GET.

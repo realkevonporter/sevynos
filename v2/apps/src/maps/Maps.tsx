@@ -117,7 +117,7 @@ import type {
   Route,
   TravelMode,
 } from "./maps-lib";
-import { resolveAccent, typeStyle, useTheme } from "./theme";
+import { resolveAccent, tokens, typeStyle, useTheme } from "./theme";
 
 const PANEL_WIDTH = 352;
 const PIN_RED = "#e52b42";
@@ -158,7 +158,11 @@ function sleep(ms: number): Promise<void> {
 }
 
 export function Maps(): React.ReactElement {
-  const theme = useTheme();
+  // Mockup-locked dark theme (Kevon 2026-12-12: app must look exactly
+  // like the approved dark mockup) — NOT the OS light/dark mode. The
+  // user accent still applies, resolved for dark.
+  const osTheme = useTheme();
+  const theme = { ...osTheme, mode: "dark" as "light" | "dark", colors: tokens.color.dark };
   const colors = theme.colors;
   const accent = resolveAccent(theme.accent, theme.mode);
   const window = useWindowDimensions();

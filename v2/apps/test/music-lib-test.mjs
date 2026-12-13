@@ -28,7 +28,10 @@ import {
   isTrackEnded,
   nextInQueue,
   parseMusicState,
+  parseRadioStations,
   prevInQueue,
+  radioStationsCommand,
+  radioStreamUrl,
   progressFraction,
   queueOf,
   removeFromPlaylist,
@@ -301,6 +304,22 @@ check("tracksForPaths resolves against the library, drops missing", () => {
     resolved.map((t) => t.path),
     [PATHS[2], PATHS[0]],
   );
+});
+
+check("radio directory parses, sorts live/listeners/tracks, quotes double", () => {
+  const body = JSON.stringify({ stations: [
+    { slug: "a", name: "A", genre: "", live: false, listeners: 0, trackCount: 1, nowPlaying: null },
+    { slug: "sevyn-radio", name: "Sevyn Radio", genre: "Dancehall", live: false, listeners: 2, trackCount: 47, nowPlaying: { title: "Champion", artist: "Buju" } },
+    { slug: "live-one", name: "Live", live: true, listeners: 0, trackCount: 0, nowPlaying: null },
+    { bad: true },
+  ]});
+  const { stations, error } = parseRadioStations("200\n{}\n" + body);
+  assert.equal(error, "");
+  assert.deepEqual(stations.map((x) => x.slug), ["live-one", "sevyn-radio", "a"]);
+  assert.equal(stations[1].nowTitle, "Champion");
+  assert.equal(radioStreamUrl("sevyn-radio"), "https://music.sevynos.org/stream/sevyn-radio");
+  assert.ok(radioStationsCommand().includes('"https://music.sevynos.org/api/stations"'));
+  assert.equal(parseRadioStations("error: boom\n").error, "error: boom");
 });
 
 console.log(`music-lib-test: ${passed} passed`);
