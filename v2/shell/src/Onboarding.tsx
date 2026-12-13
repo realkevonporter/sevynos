@@ -16,9 +16,9 @@
 // on the exact colour and geometry, do not change it), same
 // auto-submit at six confirm digits, same `sevyn lock
 // set-passcode` call, same mismatch restart, same "Set up later"
-// skip, same already-set path. #443 stays open for Kevon's call;
-// if he merges it first, this file rebases and the passcode hunk
-// drops. Only the frame around it is new: the step header uses
+// skip, same already-set path. #443 merged 2026-12-12 (its
+// passcode hunk was already carried here verbatim, so the merge
+// was this comment). Only the frame around it is new: the step header uses
 // the machine's 32px title / 15.5px sub, and the skip button is a
 // full pill like every other button (radius 22, was 6).
 //
