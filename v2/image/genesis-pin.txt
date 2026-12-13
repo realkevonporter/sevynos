@@ -16,4 +16,4 @@
 # Tree digest: sha256 of the output of
 #   find . -type f | LC_ALL=C sort | xargs sha256sum
 # run in the extracted tree root.
-25223e732d2e1ec483d9bfc94431eb9e570bfa62 6da0dd19c12bb645f2e7d16f5ad0f8dcfa8e5a706b4e809698389ff8de070de8
+04cb35aaff962d81b77438c66bb2da708abdf151 a4b460f6db4f806b55b9d2dfc012669388fbc415e2ab3c0ea85df8a4041b47cd
