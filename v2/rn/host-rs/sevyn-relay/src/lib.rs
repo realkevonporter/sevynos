@@ -9,6 +9,7 @@ pub mod capture;
 pub mod crypto;
 pub mod daemon;
 pub mod envelope;
+pub mod lock;
 pub mod log;
 pub mod screen;
 pub mod session;
