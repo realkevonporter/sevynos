@@ -632,6 +632,15 @@ jobs:
           g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host
           -o /tmp/test-resize-coalescer v2/rn/host/test-resize-coalescer.cc
           && /tmp/test-resize-coalescer
+      # Tap/touch: wl_touch -> pointer translation (tap = press,
+      # 4px tap-vs-drag threshold mirroring drag.ts). The Wayland
+      # subscription itself is proven by the host-compile job; a
+      # real tap is on-device only (nested mode delivers no touch).
+      - name: Compile + run the touch-input unit test (tap/touch; no Wayland, no Hermes)
+        run: >-
+          g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host
+          -o /tmp/test-touch-input v2/rn/host/test-touch-input.cc
+          && /tmp/test-touch-input
       - name: Compile + run the quit-shortcut unit test (no Wayland, no Hermes)
         run: >-
           g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host

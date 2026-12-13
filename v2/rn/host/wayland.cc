@@ -574,6 +574,8 @@ Wayland::~Wayland() {
     wl_pointer_destroy(pointer_);
   if (keyboard_)
     wl_keyboard_destroy(keyboard_);
+  if (touch_)
+    wl_touch_destroy(touch_);
   if (seat_)
     wl_seat_destroy(seat_);
   if (xdgWmBase_)
@@ -861,6 +863,13 @@ void Wayland::onSeatCapabilities(void* data, wl_seat* seat,
       &Wayland::onKeyboardKeymap, &Wayland::onKeyboardEnter,
       &Wayland::onKeyboardLeave, &Wayland::onKeyboardKey,
       &Wayland::onKeyboardModifiers, &Wayland::onKeyboardRepeatInfo};
+  // Tap support: down/up/motion/frame/cancel are all wl_touch
+  // version 1, so the seat's version-5 bind already covers them.
+  // (shape/orientation are version 6+ and unused — a tap needs no
+  // contact geometry.)
+  static const wl_touch_listener kTouchListener = {
+      &Wayland::onTouchDown, &Wayland::onTouchUp, &Wayland::onTouchMotion,
+      &Wayland::onTouchFrame, &Wayland::onTouchCancel};
   if ((capabilities & WL_SEAT_CAPABILITY_POINTER) && !self->pointer_) {
     self->pointer_ = wl_seat_get_pointer(seat);
     wl_pointer_add_listener(self->pointer_, &kPointerListener, self);
@@ -873,6 +882,18 @@ void Wayland::onSeatCapabilities(void* data, wl_seat* seat,
   if ((capabilities & WL_SEAT_CAPABILITY_KEYBOARD) && !self->keyboard_) {
     self->keyboard_ = wl_seat_get_keyboard(seat);
     wl_keyboard_add_listener(self->keyboard_, &kKeyboardListener, self);
+  }
+  // Tap support: Genesis routes touch to the leaf surface, but
+  // nothing reached apps until the host subscribed here. The
+  // translator (touch-input.h) puts taps on the pointer path.
+  if ((capabilities & WL_SEAT_CAPABILITY_TOUCH) && !self->touch_) {
+    self->touch_ = wl_seat_get_touch(seat);
+    wl_touch_add_listener(self->touch_, &kTouchListener, self);
+    // Log the bound version like the pointer's, so an on-device
+    // check can assert the subscription happened at all.
+    logLine("WAYLAND touch version %d",
+            wl_proxy_get_version(
+                reinterpret_cast<wl_proxy*>(self->touch_)));
   }
 }
 
@@ -1479,6 +1500,116 @@ void Wayland::onPointerAxisDiscrete(void* data, wl_pointer* pointer,
     self->axisDiscreteX_ += discrete;
   }
   self->axisPending_ = true;
+}
+
+// Tap support: wl_touch events, translated onto the pointer path
+// (touch-input.h). Genesis has already raised + click-to-focused
+// the touched window by the time the down arrives here; what was
+// missing was the client subscription, so the tap now presses
+// exactly where a click would.
+void Wayland::emitTouchEvent(const TouchTranslator::Event& ev) {
+  if (strcmp(ev.type, "motion") == 0) {
+    pointerX_ = ev.x;
+    pointerY_ = ev.y;
+    updateTopEdgeReveal();
+    // Coalesce like pointer motion (see onPointerMotion): the
+    // touch frame flushes one motion with the freshest position.
+    motionPending_ = true;
+    return;
+  }
+  // Enter/button/leave never overtake a pending motion: a drag's
+  // release must commit the latest position first (the same rule
+  // onPointerButton follows).
+  flushPendingMotion();
+  if (strcmp(ev.type, "enter") == 0) {
+    pointerX_ = ev.x;
+    pointerY_ = ev.y;
+    updateTopEdgeReveal();
+  } else if (strcmp(ev.type, "leave") == 0) {
+    // A cancelled touch disarms the top-edge reveal, like a
+    // pointer leave: the finger cannot reach the revealed
+    // buttons once the compositor has taken the gesture.
+    if (topEdgeReveal_) {
+      topEdgeReveal_ = false;
+      logLine("WAYLAND top-edge reveal off (touch cancel)");
+      notifyWindowState();
+    }
+  } else {
+    pointerX_ = ev.x;
+    pointerY_ = ev.y;
+  }
+  if (pointerHandler_)
+    pointerHandler_(ev.type, ev.x, ev.y, ev.button, ev.pressed, modifiers_);
+}
+
+void Wayland::onTouchDown(void* data, wl_touch* touch, uint32_t serial,
+                          uint32_t time, wl_surface* surface, int32_t id,
+                          wl_fixed_t x, wl_fixed_t y) {
+  Wayland* self = static_cast<Wayland*>(data);
+  (void)touch;
+  (void)time;
+  (void)surface;
+  // Only the primary point starts a gesture (touch-input.h): a
+  // second finger must not replace the input serial a drag or a
+  // copy will carry, nor log as a tap that never pressed.
+  if (self->touchTranslator_.active())
+    return;
+  // The touch-down serial is an implicit-grab serial like a
+  // button press's: a file/text drag started by this tap, and a
+  // copy made right after it, carry it (see onPointerButton).
+  self->lastInputSerial_ = serial;
+  const double dx = wl_fixed_to_double(x);
+  const double dy = wl_fixed_to_double(y);
+  logLine("WAYLAND touch down (%.0f,%.0f) id %d", dx, dy, id);
+  self->touchTranslator_.down(
+      id, dx, dy,
+      [self](const TouchTranslator::Event& ev) { self->emitTouchEvent(ev); });
+}
+
+void Wayland::onTouchUp(void* data, wl_touch* touch, uint32_t serial,
+                        uint32_t time, int32_t id) {
+  Wayland* self = static_cast<Wayland*>(data);
+  (void)touch;
+  (void)serial;
+  (void)time;
+  if (!self->touchTranslator_.active())
+    return;
+  logLine("WAYLAND touch up id %d%s", id,
+          self->touchTranslator_.dragging() ? " (drag)" : " (tap)");
+  self->touchTranslator_.up(
+      id,
+      [self](const TouchTranslator::Event& ev) { self->emitTouchEvent(ev); });
+}
+
+void Wayland::onTouchMotion(void* data, wl_touch* touch, uint32_t time,
+                            int32_t id, wl_fixed_t x, wl_fixed_t y) {
+  Wayland* self = static_cast<Wayland*>(data);
+  (void)touch;
+  (void)time;
+  // Sub-threshold motion is suppressed inside the translator
+  // (tap jitter); past the threshold this is a drag/scroll and
+  // emitTouchEvent coalesces it like pointer motion.
+  self->touchTranslator_.motion(
+      id, wl_fixed_to_double(x), wl_fixed_to_double(y),
+      [self](const TouchTranslator::Event& ev) { self->emitTouchEvent(ev); });
+}
+
+void Wayland::onTouchFrame(void* data, wl_touch* touch) {
+  Wayland* self = static_cast<Wayland*>(data);
+  (void)touch;
+  // One coalesced motion per touch frame group, with the latest
+  // position — the same grouping onPointerFrame flushes on.
+  self->flushPendingMotion();
+}
+
+void Wayland::onTouchCancel(void* data, wl_touch* touch) {
+  Wayland* self = static_cast<Wayland*>(data);
+  (void)touch;
+  if (!self->touchTranslator_.active())
+    return;
+  logLine("WAYLAND touch cancel");
+  self->touchTranslator_.cancel(
+      [self](const TouchTranslator::Event& ev) { self->emitTouchEvent(ev); });
 }
 
 void Wayland::onKeyboardKeymap(void* data, wl_keyboard* keyboard,
