@@ -145,6 +145,13 @@ export interface ReorderDragOptions {
   // The press turned out to be a click (released without dragging).
   // Receives the press event and the pressed item's index.
   onClick: (ev: PressEvent, fromIndex: number) => void;
+  // Drag-out handoff (Genesis drag-start): called on a move
+  // while dragging with the pointer outside every commit zone
+  // (insertionIndexAt null), press still held. Return true when
+  // the caller handed the drag to the compositor — the local
+  // session ends and visuals clear, no reorder/click follows.
+  // Absent (desktop icons) keeps the cancel-on-release behavior.
+  onDragOut?: (fromIndex: number, x: number, y: number) => boolean;
 }
 
 export interface ReorderDragHandle {
@@ -263,6 +270,20 @@ export function useReorderDrag(options: ReorderDragOptions): ReorderDragHandle {
       // this motion is the one that starts the drag.)
       const armed = !s.dragging;
       s.dragging = true;
+      // Drag-out: outside every commit zone with the press still
+      // held, the caller may hand the drag to Genesis
+      // (drag-start needs the press held, so this cannot wait
+      // for release). A successful handoff ends the session.
+      const onDragOut = optionsRef.current.onDragOut;
+      if (
+        onDragOut &&
+        optionsRef.current.insertionIndexAt(ev.x, ev.y) === null &&
+        onDragOut(s.fromIndex, ev.x, ev.y)
+      ) {
+        sessionRef.current = null;
+        clearVisuals();
+        return true;
+      }
       // Record the latest position, then render at most once per
       // ~16ms, synchronously: the handler returns true only when it
       // changed state, so the renderer flushes + presents in the

@@ -3,11 +3,12 @@
 // A floating, centered glass pill at the bottom of the screen — not a
 // full-width bar. Translucent white over the dark desktop reads as
 // frosted glass; a 1px edge ring, top highlight, and bottom shade give
-// it the Liquid Glass edge. True backdrop blur is NOT possible here:
-// the host painter only sees its own opaque XRGB surface (app windows
-// are separate Wayland surfaces the compositor draws), so there is
-// nothing behind the dock to blur — the glass is a tint over the
-// desktop, and the PR says so plainly.
+// it the Liquid Glass edge. Backdrop blur is compositor-side now
+// (Genesis backdrop-blur, pin 79f20e41): the dock registers its
+// pill rect as a blur region and Genesis blurs what is behind
+// it; the glass tint composites over the blurred backdrop.
+// (GF65 visual proof still owed — headless checks only prove
+// the region registration.)
 //
 // Behaviour (macOS 27):
 //   - icons shrink to fit the surface (no chevron scrolling);
@@ -47,6 +48,12 @@ import { dockInsertionIndex, useReorderDrag } from "../../rn/renderer/icon-drag"
 import { tokens } from "../../rn/renderer/tokens";
 import { appIconSizeFor } from "./theme";
 import type { MinimizedWindow } from "./minimized";
+import {
+  dockBlurRegion,
+  dockDragItems,
+  sameBlurRegion,
+  type BlurRegion,
+} from "./genesis-shell";
 
 export interface DockProps {
   apps: ShellApp[];
@@ -196,6 +203,38 @@ export function Dock(props: DockProps): React.ReactElement {
   // drop resolve through it, never through a possibly stale index
   // (the app list can only change on an app event mid-drag).
   const pressedIdRef = React.useRef<string | null>(null);
+  // Backdrop blur (Genesis backdrop-blur): register the pill
+  // rect, replacing it when geometry moves (tile count, surface
+  // size, minimized section). Deduped; a failed send retries on
+  // the next render. Cleared on unmount.
+  const blurRegionRef = React.useRef<BlurRegion | null>(null);
+  React.useEffect(() => {
+    if (typeof Sevyn.setBackdropBlur !== "function") return;
+    const region = dockBlurRegion(pillLeft, pillTop, pillWidth, pillHeight, DOCK_RADIUS);
+    if (region && !sameBlurRegion(blurRegionRef.current, region)) {
+      if (
+        Sevyn.setBackdropBlur(
+          region.id,
+          region.x,
+          region.y,
+          region.w,
+          region.h,
+          region.radius,
+        )
+      ) {
+        blurRegionRef.current = region;
+        Sevyn.log("BLUR dock " + region.w + "x" + region.h + " ok");
+      }
+    }
+  });
+  React.useEffect(
+    () => () => {
+      if (typeof Sevyn.clearBackdropBlur === "function") {
+        Sevyn.clearBackdropBlur("dock");
+      }
+    },
+    [],
+  );
   // Notification badge pop (mockup): a two-step size bump when a
   // count increases — the shell renderer has no animation framework,
   // so a brief larger render is the honest approximation.
@@ -249,6 +288,19 @@ export function Dock(props: DockProps): React.ReactElement {
     onClick: () => {
       const id = pressedIdRef.current;
       if (id) props.onLaunch(id);
+    },
+    // Drag-out (Genesis drag-start): dragging a tile up out of
+    // the pill hands Genesis a server drag carrying the app
+    // identity (copy only — the tile stays in the dock). The
+    // press is still held here, which drag-start requires; a
+    // refused start keeps the local reorder drag alive.
+    onDragOut: (from, x, y) => {
+      if (y >= pillTop - 32) return false;
+      const app = props.apps[from];
+      if (!app || typeof Sevyn.startServerDrag !== "function") return false;
+      const ok = Sevyn.startServerDrag(dockDragItems(app.id, app.name), ["copy"]);
+      Sevyn.log("DRAG dock-out " + app.id + " " + (ok ? "ok" : "failed"));
+      return ok;
     },
   });
   const dragging = reorder.dragging;

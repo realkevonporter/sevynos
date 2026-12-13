@@ -236,6 +236,19 @@ std::string menuEventField(const std::string& line, const char* key) {
 // gap unit 36), menuEventField's sibling for non-string values.
 // False when the field is absent or not literally true — a
 // malformed line never invents a minimized window.
+// An integer field of a bridge event line (`"x":120`, the
+// context-menu-requested anchor). 0 when absent/unparseable.
+int menuEventInt(const std::string& line, const char* key) {
+  std::string pat = std::string("\"") + key + "\"";
+  size_t at = line.find(pat);
+  if (at == std::string::npos)
+    return 0;
+  size_t colon = line.find(':', at + pat.size());
+  if (colon == std::string::npos)
+    return 0;
+  return atoi(line.c_str() + colon + 1);
+}
+
 bool menuEventBool(const std::string& line, const char* key) {
   std::string pat = std::string("\"") + key + "\"";
   size_t at = line.find(pat);
@@ -1325,6 +1338,13 @@ class RnHost {
   std::optional<jsi::Function> screenshotRequestedHandler_;
   std::optional<jsi::Function> volumeKeyHandler_;
   std::optional<jsi::Function> brightnessKeyHandler_;
+  // Genesis shell follow-ups (pin 79f20e41): context-menu
+  // requests, lock-state transitions, global-shortcut
+  // activations (this app's own chords), server-drag outcomes.
+  std::optional<jsi::Function> contextMenuRequestedHandler_;
+  std::optional<jsi::Function> lockStateChangedHandler_;
+  std::optional<jsi::Function> globalShortcutHandler_;
+  std::optional<jsi::Function> serverDragEventHandler_;
   std::optional<jsi::Function> scrollHandler_;
   std::optional<jsi::Function> sizeHandler_;
   std::optional<jsi::Function> windowStateHandler_;
@@ -1342,6 +1362,10 @@ class RnHost {
   bool hasScreenshotRequestedHandler_ = false;
   bool hasVolumeKeyHandler_ = false;
   bool hasBrightnessKeyHandler_ = false;
+  bool hasContextMenuRequestedHandler_ = false;
+  bool hasLockStateChangedHandler_ = false;
+  bool hasGlobalShortcutHandler_ = false;
+  bool hasServerDragEventHandler_ = false;
   bool hasScrollHandler_ = false;
   bool hasSizeHandler_ = false;
   bool hasWindowStateHandler_ = false;
@@ -3539,6 +3563,391 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
            }
            return jsi::Value(true);
          });
+  // Genesis shell follow-ups (pin 79f20e41): the shell/app
+  // consumers for the compositor capabilities merged in Genesis
+  // #76/#78/#80/#81/#83/#84. Every op is a bridge round trip
+  // through RuntimeControlServer; false / "" when the shape is
+  // bad or the compositor cannot be reached (never a throw).
+  // Menu appearance (instant-apply): the shell sends mode +
+  // accent on every theme change; Genesis re-renders even an
+  // open menu in the new palette.
+  hostFn("setMenuAppearance", 2,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+                size_t count) {
+           if (count < 2 || !args[0].isString() || !args[1].isString() ||
+               !runtimeControl_)
+             return jsi::Value(false);
+           std::string error;
+           if (!runtimeControl_->menuAppearance(jsString(rt, args[0]),
+                                                jsString(rt, args[1]),
+                                                error)) {
+             logLine("MENU setMenuAppearance failed: %s", error.c_str());
+             return jsi::Value(false);
+           }
+           return jsi::Value(true);
+         });
+  // Placement policy: where new windows land. The shell sends
+  // "center" at startup (remembered per-app locations still
+  // restore regardless of policy).
+  hostFn("setPlacementPolicy", 1,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+                size_t count) {
+           if (count < 1 || !args[0].isString() || !runtimeControl_)
+             return jsi::Value(false);
+           std::string error;
+           if (!runtimeControl_->placementPolicy(jsString(rt, args[0]),
+                                                 error)) {
+             logLine("WINDOW setPlacementPolicy failed: %s", error.c_str());
+             return jsi::Value(false);
+           }
+           return jsi::Value(true);
+         });
+  // Context-menu registration: register this session's
+  // right-click menu under Genesis's "context" id (menu-set
+  // without the menu-clear setMenuBar does — the bar survives).
+  // Genesis opens it at the pointer on a frame/desktop
+  // right-click; with none registered it broadcasts
+  // context-menu-requested instead (onContextMenuRequested).
+  hostFn("registerContextMenu", 1,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+                size_t count) {
+           if (count < 1 || !args[0].isObject() || !runtimeControl_)
+             return jsi::Value(false);
+           std::vector<MenuItem> items;
+           try {
+             jsi::Array arr = args[0].asObject(rt).asArray(rt);
+             for (size_t i = 0; i < arr.size(rt); i++) {
+               MenuItem item;
+               if (!menuItemFromJs(rt, arr.getValueAtIndex(rt, i), item)) {
+                 logLine("MENU registerContextMenu: item %zu is not a menu "
+                         "item",
+                         i);
+                 return jsi::Value(false);
+               }
+               items.push_back(std::move(item));
+             }
+           } catch (const jsi::JSError& e) {
+             logLine("MENU registerContextMenu: bad items array: %s",
+                     e.getMessage().c_str());
+             return jsi::Value(false);
+           }
+           Menu menu;
+           menu.id = "context";
+           menu.title = "";
+           menu.items = std::move(items);
+           std::string error;
+           if (!validateMenu(menu, error)) {
+             logLine("MENU registerContextMenu invalid: %s", error.c_str());
+             return jsi::Value(false);
+           }
+           if (!runtimeControl_->menuSet(menuJson(menu), error)) {
+             logLine("MENU registerContextMenu failed: %s", error.c_str());
+             return jsi::Value(false);
+           }
+           return jsi::Value(true);
+         });
+  hostFn("onContextMenuRequested", 1,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+                size_t count) {
+           if (count >= 1 && args[0].isObject()) {
+             contextMenuRequestedHandler_ =
+                 std::move(args[0].asObject(rt).asFunction(rt));
+             hasContextMenuRequestedHandler_ = true;
+           }
+           return jsi::Value::undefined();
+         });
+  // Backdrop blur regions for shell surfaces (dock pill, top
+  // bar): Genesis blurs what is behind the named output-space
+  // rect. setBackdropBlur(id, x, y, w, h, radius[, output]);
+  // clearBackdropBlur(id) removes it.
+  hostFn("setBackdropBlur", 6,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+                size_t count) {
+           if (count < 6 || !args[0].isString() || !runtimeControl_)
+             return jsi::Value(false);
+           std::string output =
+               count >= 7 && args[6].isString() ? jsString(rt, args[6]) : "";
+           std::string error;
+           if (!runtimeControl_->backdropBlur(
+                   jsString(rt, args[0]), output,
+                   (int)jsNumber(rt, args[1], 0),
+                   (int)jsNumber(rt, args[2], 0),
+                   (int)jsNumber(rt, args[3], 0),
+                   (int)jsNumber(rt, args[4], 0), jsNumber(rt, args[5], 16),
+                   error)) {
+             logLine("BLUR setBackdropBlur failed: %s", error.c_str());
+             return jsi::Value(false);
+           }
+           return jsi::Value(true);
+         });
+  hostFn("clearBackdropBlur", 1,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+                size_t count) {
+           if (count < 1 || !args[0].isString() || !runtimeControl_)
+             return jsi::Value(false);
+           std::string error;
+           if (!runtimeControl_->backdropBlurClear(jsString(rt, args[0]),
+                                                   error)) {
+             logLine("BLUR clearBackdropBlur failed: %s", error.c_str());
+             return jsi::Value(false);
+           }
+           return jsi::Value(true);
+         });
+  // Primary-output switch: Genesis re-homes its primary
+  // (display-primary), then this host re-homes its layer
+  // surface onto the same output (wayland.cc) so the shell /
+  // overlay follow the switch instead of painting on the old
+  // display. False when Genesis refuses (unknown output); the
+  // local re-home is best-effort after a successful switch (a
+  // not-yet-bound output re-homes on its name event).
+  hostFn("setDisplayPrimary", 1,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+                size_t count) {
+           if (count < 1 || !args[0].isString() || !runtimeControl_)
+             return jsi::Value(false);
+           std::string output = jsString(rt, args[0]);
+           std::string error;
+           if (!runtimeControl_->displayPrimary(output, error)) {
+             logLine("DISPLAY setDisplayPrimary %s failed: %s",
+                     output.c_str(), error.c_str());
+             return jsi::Value(false);
+           }
+           if (wayland_) wayland_->setPrimaryOutput(output);
+           logLine("DISPLAY primary=%s", output.c_str());
+           return jsi::Value(true);
+         });
+  // Lock subscription: subscribeLockState() sends lock-subscribe
+  // and returns the current locked state (false also when
+  // unreachable — the snapshot event that follows is the
+  // truth); onLockStateChanged receives {locked, reason} for
+  // the snapshot and every later transition.
+  hostFn("subscribeLockState", 0,
+         [this](jsi::Runtime&, const jsi::Value&, const jsi::Value*,
+                size_t) {
+           if (!runtimeControl_)
+             return jsi::Value(false);
+           bool locked = false;
+           std::string error;
+           if (!runtimeControl_->lockSubscribe(locked, error)) {
+             logLine("LOCK subscribeLockState failed: %s", error.c_str());
+             return jsi::Value(false);
+           }
+           return jsi::Value(locked);
+         });
+  hostFn("onLockStateChanged", 1,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+                size_t count) {
+           if (count >= 1 && args[0].isObject()) {
+             lockStateChangedHandler_ =
+                 std::move(args[0].asObject(rt).asFunction(rt));
+             hasLockStateChangedHandler_ = true;
+           }
+           return jsi::Value::undefined();
+         });
+  // Tiling mode (persistent, per workspace): setTilingMode
+  // (enabled[, index]) / getTilingState([index]) return the
+  // bridge reply JSON (tiling + current + windows), "" on
+  // failure. The shell's workspace indicator is the surface.
+  hostFn("setTilingMode", 1,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+                size_t count) {
+           if (count < 1 || !args[0].isBool() || !runtimeControl_)
+             return jsi::String::createFromUtf8(rt, "");
+           int index =
+               count >= 2 && args[1].isNumber()
+                   ? (int)jsNumber(rt, args[1], -1)
+                   : -1;
+           std::string reply;
+           std::string error;
+           if (!runtimeControl_->tilingMode(args[0].getBool() ? 1 : 0, index,
+                                            reply, error)) {
+             logLine("TILING setTilingMode failed: %s", error.c_str());
+             return jsi::String::createFromUtf8(rt, "");
+           }
+           return jsi::String::createFromUtf8(rt, reply);
+         });
+  hostFn("getTilingState", 0,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+                size_t count) {
+           if (!runtimeControl_)
+             return jsi::String::createFromUtf8(rt, "");
+           int index =
+               count >= 1 && args[0].isNumber()
+                   ? (int)jsNumber(rt, args[0], -1)
+                   : -1;
+           std::string reply;
+           std::string error;
+           if (!runtimeControl_->tilingState(index, reply, error)) {
+             logLine("TILING getTilingState failed: %s", error.c_str());
+             return jsi::String::createFromUtf8(rt, "");
+           }
+           return jsi::String::createFromUtf8(rt, reply);
+         });
+  // Server-initiated drag (drag-start): drag an item OUT of
+  // this surface while the press is held — the dock tile
+  // drag-out and the Files drag-out. Genesis owns the payload
+  // and reports the outcome through onServerDragEvent
+  // ({event, mime?, action?}); payload bytes never come back.
+  hostFn("startServerDrag", 2,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+                size_t count) {
+           if (count < 2 || !args[0].isObject() || !args[1].isObject() ||
+               !runtimeControl_)
+             return jsi::Value(false);
+           std::vector<std::pair<std::string, std::string>> items;
+           std::vector<std::string> actions;
+           try {
+             jsi::Array arr = args[0].asObject(rt).asArray(rt);
+             for (size_t i = 0; i < arr.size(rt); i++) {
+               jsi::Value v = arr.getValueAtIndex(rt, i);
+               if (!v.isObject())
+                 return jsi::Value(false);
+               jsi::Object item = v.asObject(rt);
+               items.push_back({jsString(rt, jsProp(rt, item, "mime")),
+                                jsString(rt, jsProp(rt, item, "data"))});
+             }
+             jsi::Array act = args[1].asObject(rt).asArray(rt);
+             for (size_t i = 0; i < act.size(rt); i++)
+               actions.push_back(jsString(rt, act.getValueAtIndex(rt, i)));
+           } catch (const jsi::JSError& e) {
+             logLine("DRAG startServerDrag: bad args: %s",
+                     e.getMessage().c_str());
+             return jsi::Value(false);
+           }
+           std::string reply;
+           std::string error;
+           if (!runtimeControl_->dragStart(items, actions, reply, error)) {
+             logLine("DRAG startServerDrag failed: %s", error.c_str());
+             return jsi::Value(false);
+           }
+           return jsi::Value(true);
+         });
+  hostFn("onServerDragEvent", 1,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+                size_t count) {
+           if (count >= 1 && args[0].isObject()) {
+             serverDragEventHandler_ =
+                 std::move(args[0].asObject(rt).asFunction(rt));
+             hasServerDragEventHandler_ = true;
+           }
+           return jsi::Value::undefined();
+         });
+  // App global shortcuts (portal shape): bind replaces this
+  // app's set and returns the per-shortcut results JSON (""
+  // when refused). Consent is the manifest permission: an app
+  // must declare "global-shortcuts" (shown at install, like
+  // camera/notifications) or the bind never reaches Genesis.
+  // Activations forward only to the owning app
+  // (onGlobalShortcut {id, trigger, activated}).
+  hostFn("bindGlobalShortcuts", 1,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+                size_t count) {
+           if (count < 1 || !args[0].isObject() || !runtimeControl_)
+             return jsi::String::createFromUtf8(rt, "");
+           if (!hasPermission("global-shortcuts")) {
+             logLine("SHORTCUTS bind refused: no global-shortcuts "
+                     "permission (app %s)",
+                     appId_.empty() ? "shell" : appId_.c_str());
+             return jsi::String::createFromUtf8(rt, "");
+           }
+           std::vector<std::vector<std::string>> shortcuts;
+           try {
+             jsi::Array arr = args[0].asObject(rt).asArray(rt);
+             for (size_t i = 0; i < arr.size(rt); i++) {
+               jsi::Value v = arr.getValueAtIndex(rt, i);
+               if (!v.isObject())
+                 return jsi::String::createFromUtf8(rt, "");
+               jsi::Object s = v.asObject(rt);
+               std::string trigger = jsString(rt, jsProp(rt, s, "trigger"));
+               if (trigger.empty())
+                 trigger = jsString(rt, jsProp(rt, s, "preferredTrigger"));
+               shortcuts.push_back({jsString(rt, jsProp(rt, s, "id")),
+                                    jsString(rt, jsProp(rt, s, "description")),
+                                    trigger});
+             }
+           } catch (const jsi::JSError& e) {
+             logLine("SHORTCUTS bindGlobalShortcuts: bad args: %s",
+                     e.getMessage().c_str());
+             return jsi::String::createFromUtf8(rt, "");
+           }
+           std::string reply;
+           std::string error;
+           if (!runtimeControl_->globalShortcutsBind(shortcuts, reply,
+                                                     error)) {
+             logLine("SHORTCUTS bindGlobalShortcuts failed: %s",
+                     error.c_str());
+             return jsi::String::createFromUtf8(rt, "");
+           }
+           return jsi::String::createFromUtf8(rt, reply);
+         });
+  // The shell's consent surface: list every binding (all
+  // sessions) and revoke one. Revoke is shell-only (empty
+  // appId — an app unbinds its own set below); an app calling
+  // list sees the same list Genesis reports, which is the
+  // portal's model (bindings are not secret).
+  hostFn("listGlobalShortcuts", 0,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*,
+                size_t) {
+           if (!runtimeControl_)
+             return jsi::String::createFromUtf8(rt, "");
+           std::string reply;
+           std::string error;
+           if (!runtimeControl_->globalShortcutsList("", reply, error)) {
+             logLine("SHORTCUTS listGlobalShortcuts failed: %s",
+                     error.c_str());
+             return jsi::String::createFromUtf8(rt, "");
+           }
+           return jsi::String::createFromUtf8(rt, reply);
+         });
+  hostFn("unbindGlobalShortcuts", 0,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+                size_t count) {
+           if (!runtimeControl_)
+             return jsi::String::createFromUtf8(rt, "");
+           std::string id =
+               count >= 1 && args[0].isString() ? jsString(rt, args[0]) : "";
+           std::string reply;
+           std::string error;
+           if (!runtimeControl_->globalShortcutsUnbind(
+                   runtimeControl_->sessionId(), id, reply, error)) {
+             logLine("SHORTCUTS unbindGlobalShortcuts failed: %s",
+                     error.c_str());
+             return jsi::String::createFromUtf8(rt, "");
+           }
+           return jsi::String::createFromUtf8(rt, reply);
+         });
+  hostFn("revokeGlobalShortcut", 2,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+                size_t count) {
+           if (count < 2 || !args[0].isString() || !args[1].isString() ||
+               !runtimeControl_)
+             return jsi::String::createFromUtf8(rt, "");
+           if (!appId_.empty()) {
+             logLine("SHORTCUTS revoke refused: shell only (app %s)",
+                     appId_.c_str());
+             return jsi::String::createFromUtf8(rt, "");
+           }
+           std::string reply;
+           std::string error;
+           if (!runtimeControl_->globalShortcutsUnbind(
+                   jsString(rt, args[0]), jsString(rt, args[1]), reply,
+                   error)) {
+             logLine("SHORTCUTS revokeGlobalShortcut failed: %s",
+                     error.c_str());
+             return jsi::String::createFromUtf8(rt, "");
+           }
+           return jsi::String::createFromUtf8(rt, reply);
+         });
+  hostFn("onGlobalShortcut", 1,
+         [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+                size_t count) {
+           if (count >= 1 && args[0].isObject()) {
+             globalShortcutHandler_ =
+                 std::move(args[0].asObject(rt).asFunction(rt));
+             hasGlobalShortcutHandler_ = true;
+           }
+           return jsi::Value::undefined();
+         });
   hostFn("setStatus", 2,
          [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
                 size_t count) {
@@ -4507,6 +4916,57 @@ void RnHost::drainMenuEventQueue() {
         if ((key == "up" || key == "down") && hasBrightnessKeyHandler_)
           brightnessKeyHandler_->call(
               rt, jsi::String::createFromUtf8(rt, key));
+        continue;
+      }
+      // Genesis shell follow-ups (pin 79f20e41).
+      if (event == "context-menu-requested") {
+        if (hasContextMenuRequestedHandler_) {
+          jsi::Object ev(rt);
+          ev.setProperty(rt, "session",
+                         menuEventField(line, "session").c_str());
+          ev.setProperty(rt, "appId",
+                         menuEventField(line, "app_id").c_str());
+          ev.setProperty(rt, "x", menuEventInt(line, "x"));
+          ev.setProperty(rt, "y", menuEventInt(line, "y"));
+          contextMenuRequestedHandler_->call(rt, ev);
+        }
+        continue;
+      }
+      if (event == "locked" || event == "unlocked") {
+        if (hasLockStateChangedHandler_) {
+          jsi::Object ev(rt);
+          ev.setProperty(rt, "locked", event == "locked");
+          ev.setProperty(rt, "reason",
+                         menuEventField(line, "reason").c_str());
+          lockStateChangedHandler_->call(rt, ev);
+        }
+        continue;
+      }
+      if (event == "global-shortcut-activated" ||
+          event == "global-shortcut-deactivated") {
+        if (hasGlobalShortcutHandler_) {
+          jsi::Object ev(rt);
+          ev.setProperty(rt, "id", menuEventField(line, "id").c_str());
+          ev.setProperty(rt, "trigger",
+                         menuEventField(line, "trigger").c_str());
+          ev.setProperty(rt, "activated",
+                         event == "global-shortcut-activated");
+          globalShortcutHandler_->call(rt, ev);
+        }
+        continue;
+      }
+      if (event.rfind("drag-", 0) == 0) {
+        if (hasServerDragEventHandler_) {
+          jsi::Object ev(rt);
+          ev.setProperty(rt, "event", event.c_str());
+          std::string mime = menuEventField(line, "mime");
+          if (!mime.empty())
+            ev.setProperty(rt, "mime", mime.c_str());
+          std::string action = menuEventField(line, "action");
+          if (!action.empty())
+            ev.setProperty(rt, "action", action.c_str());
+          serverDragEventHandler_->call(rt, ev);
+        }
         continue;
       }
       std::string menu = menuEventField(line, "menu");

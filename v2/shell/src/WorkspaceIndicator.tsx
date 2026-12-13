@@ -13,6 +13,7 @@
 import * as React from "react";
 import { View, Text, Pressable } from "./host";
 import { tokens } from "../../rn/renderer/tokens";
+import { parseTilingState } from "./genesis-shell";
 import {
   parseWorkspaces,
   sameWorkspaces,
@@ -28,6 +29,11 @@ const MAX_DOTS = 9;
 export function WorkspaceIndicator(props: { mode: "light" | "dark" }) {
   const [state, setState] = React.useState<WorkspaceState | null>(null);
   const stateRef = React.useRef<WorkspaceState | null>(null);
+  // Tiling mode (Genesis tiling-mode): the current workspace's
+  // persistent tiling state, polled with the workspaces; null
+  // when the compositor cannot be reached (toggle hidden).
+  const [tiling, setTiling] = React.useState<boolean | null>(null);
+  const tilingRef = React.useRef<boolean | null>(null);
 
   const apply = React.useCallback((raw: string) => {
     const next = parseWorkspaces(raw);
@@ -43,6 +49,13 @@ export function WorkspaceIndicator(props: { mode: "light" | "dark" }) {
     const tick = (): void => {
       if (stopped) return;
       apply(Sevyn.getWorkspaces());
+      if (typeof Sevyn.getTilingState === "function") {
+        const next = parseTilingState(Sevyn.getTilingState())?.tiling ?? null;
+        if (tilingRef.current !== next) {
+          tilingRef.current = next;
+          setTiling(next);
+        }
+      }
       timer = setTimeout(tick, POLL_MS);
       if (typeof timer === "object" && timer !== null && "unref" in timer) {
         (timer as { unref: () => void }).unref();
@@ -65,6 +78,17 @@ export function WorkspaceIndicator(props: { mode: "light" | "dark" }) {
       Sevyn.log("WORKSPACE indicator switch index=" + index);
     } else {
       Sevyn.log("WORKSPACE indicator switch index=" + index + " failed");
+    }
+  };
+  const toggleTiling = (): void => {
+    if (tiling === null || typeof Sevyn.setTilingMode !== "function") return;
+    const next = parseTilingState(Sevyn.setTilingMode(!tiling));
+    if (next) {
+      tilingRef.current = next.tiling;
+      setTiling(next.tiling);
+      Sevyn.log("TILING indicator " + (next.tiling ? "on" : "off"));
+    } else {
+      Sevyn.log("TILING indicator toggle failed");
     }
   };
   const dots = Math.min(state.total, MAX_DOTS);
@@ -131,6 +155,30 @@ export function WorkspaceIndicator(props: { mode: "light" | "dark" }) {
           +
         </Text>
       </Pressable>
+      {tiling !== null ? (
+        <Pressable
+          testID="topbar-tiling-toggle"
+          onPress={toggleTiling}
+          style={{
+            width: 24,
+            height: tokens.topbar.height,
+            justifyContent: "center",
+            alignItems: "center",
+            opacity: tiling ? 1 : 0.45,
+          }}
+        >
+          <Text
+            style={{
+              fontSize: tokens.topbar.labelSize,
+              color: tiling
+                ? tokens.color[mode].textPrimary
+                : tokens.color[mode].textSecondary,
+            }}
+          >
+            ⊞
+          </Text>
+        </Pressable>
+      ) : null}
     </View>
   );
 }

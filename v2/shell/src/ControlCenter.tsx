@@ -57,6 +57,7 @@ import {
   type PressEvent,
 } from "../../rn/renderer/sevyn-renderer";
 import { SevynAudio } from "../../rn/renderer/sevyn-audio";
+import { parseShortcutBindings, type ShortcutBinding } from "./genesis-shell";
 
 export type ShellMode = "dark" | "light";
 
@@ -200,6 +201,28 @@ export function ControlCenter(props: ControlCenterProps): React.ReactElement {
   const [btOverride, setBtOverride] = React.useState<boolean | null>(null);
   const btOn = btOverride ?? status.bluetooth === "on";
   const [btBusy, setBtBusy] = React.useState(false);
+  // Global shortcuts (Genesis #80): the consent surface. Apps
+  // bind chords only with the "global-shortcuts" manifest
+  // permission (install-time consent, shown like camera); this
+  // section lists every live binding and revokes one tap at a
+  // time — consent withdrawal. Loaded on mount (the panel
+  // mounts per open).
+  const [shortcuts, setShortcuts] = React.useState<ShortcutBinding[]>([]);
+  React.useEffect(() => {
+    if (typeof Sevyn.listGlobalShortcuts === "function") {
+      setShortcuts(parseShortcutBindings(Sevyn.listGlobalShortcuts()));
+    }
+  }, []);
+  function revokeShortcut(binding: ShortcutBinding): void {
+    if (typeof Sevyn.revokeGlobalShortcut !== "function") return;
+    const reply = Sevyn.revokeGlobalShortcut(binding.session, binding.id);
+    if (reply) {
+      setShortcuts(parseShortcutBindings(reply));
+      Sevyn.log("SHORTCUTS revoked " + binding.id + " " + binding.trigger);
+    } else {
+      Sevyn.log("SHORTCUTS revoke " + binding.id + " failed");
+    }
+  }
 
   // Opening the panel re-reads the adapter: `sevyn bt status`
   // announces the real power state to statusd, whose broadcast
@@ -753,6 +776,56 @@ export function ControlCenter(props: ControlCenterProps): React.ReactElement {
                 }}
               />
             </Pressable>
+          </View>
+          {/* Global shortcuts: live app bindings + revoke (the
+              consent surface — see the state comment above). */}
+          <View style={{ ...rowGap }}>
+            <Text style={{ ...typeStyle("body"), color: palette.textPrimary }}>
+              Global Shortcuts
+            </Text>
+            {shortcuts.length === 0 ? (
+              <Text
+                testID="cc-shortcuts-empty"
+                style={{ ...typeStyle("body"), color: palette.textMuted }}
+              >
+                No app shortcuts bound
+              </Text>
+            ) : (
+              shortcuts.map((binding) => (
+                <View
+                  key={binding.session + ":" + binding.id}
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    height: CC.toggleRowHeight,
+                  }}
+                >
+                  <Text
+                    style={{
+                      flex: 1,
+                      ...typeStyle("body"),
+                      color: palette.textSecondary,
+                    }}
+                  >
+                    {(binding.description || binding.id) + "  " + binding.trigger}
+                  </Text>
+                  <Pressable
+                    testID={"cc-shortcut-revoke-" + binding.id}
+                    onPress={() => revokeShortcut(binding)}
+                    style={{
+                      paddingLeft: 8,
+                      paddingRight: 8,
+                      height: CC.toggleRowHeight,
+                      justifyContent: "center",
+                    }}
+                  >
+                    <Text style={{ ...typeStyle("body"), color: palette.textPrimary }}>
+                      Revoke
+                    </Text>
+                  </Pressable>
+                </View>
+              ))
+            )}
           </View>
         </Pressable>
       </View>

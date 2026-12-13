@@ -97,6 +97,14 @@ import {
 import { WifiPasswordDialog } from "./WifiPasswordDialog";
 import { NOTIFICATION_KEYS } from "./notifications";
 import { createLockTriggers, type LockTriggers } from "./lock-triggers";
+import {
+  PLACEMENT_POLICY,
+  menuAppearancePayload,
+  sameBlurRegion,
+  shellAnswersContextMenu,
+  topbarBlurRegion,
+  type BlurRegion,
+} from "./genesis-shell";
 
 // One `sevyn settings get` field: the CLI prints `key=value` (the
 // same shape `sevyn update status` prints, read with parseField in
@@ -150,6 +158,21 @@ export function Shell(): React.ReactElement {
   // compositor may not be up at the first mount) and logs only
   // on a change, so a down compositor logs once, not per render.
   const menuBarState = React.useRef<"pending" | "ok" | "failed">("pending");
+  // Genesis shell follow-ups (pin 79f20e41): dedupe/retry state
+  // for the bridge sends in the menu effect below — appearance
+  // (last payload sent ok), placement + context-menu
+  // registration (done flags), top-bar blur region (last rect).
+  // A failed send leaves the ref untouched, so the next render
+  // retries (the compositor may not be up at first mount).
+  const menuAppearanceRef = React.useRef<string>("");
+  const placementPolicyRef = React.useRef(false);
+  const contextMenuRegisteredRef = React.useRef(false);
+  const topbarBlurRef = React.useRef<BlurRegion | null>(null);
+  // Lock state from lock-subscribe: null until the snapshot
+  // lands; the lock triggers read the cache once it exists and
+  // fall back to polling isLocked() before that (or when the
+  // subscription never lands).
+  const lockStateRef = React.useRef<boolean | null>(null);
   // Control Center (polish surface (i)): the panel that hangs off
   // the control icon at the bar's right end. Opening it closes
   // the dock menu (and vice versa) — only one top panel is open
@@ -286,7 +309,11 @@ export function Shell(): React.ReactElement {
       execAsync: (cmd) => Sevyn.execAsync(cmd),
       getIdleSecs: () =>
         typeof Sevyn.getIdleSecs === "function" ? Sevyn.getIdleSecs() : -1,
-      isLocked: () => (typeof Sevyn.isLocked === "function" ? Sevyn.isLocked() : false),
+      // lock-subscribe cache first (Genesis pushes transitions);
+      // polling is the fallback until the snapshot lands.
+      isLocked: () =>
+        lockStateRef.current ??
+        (typeof Sevyn.isLocked === "function" ? Sevyn.isLocked() : false),
       setTimeoutFn: (fn, ms) => setTimeout(fn, ms),
       clearTimeoutFn: (t) => clearTimeout(t as ReturnType<typeof setTimeout>),
       log: (m) => Sevyn.log(m),
@@ -300,6 +327,25 @@ export function Shell(): React.ReactElement {
     // Mount-once by design: the boot check must see the mount-time
     // onboarding value, and the poll arms once (its ticks re-read
     // the live state themselves).
+  }, []);
+  // Lock subscription (Genesis #81): register the handler first
+  // so the snapshot event is not missed, then subscribe. The
+  // cache feeds the lock triggers above; transitions are logged
+  // (the consumption surface — Genesis and the lock client own
+  // the lock itself, the shell never engages/disengages from an
+  // event). A failed subscribe leaves the cache null and the
+  // triggers keep polling isLocked().
+  React.useEffect(() => {
+    if (typeof Sevyn.onLockStateChanged !== "function") return;
+    Sevyn.onLockStateChanged((ev) => {
+      lockStateRef.current = ev.locked;
+      Sevyn.log(
+        "LOCK state " + (ev.locked ? "locked" : "unlocked") + " reason=" + ev.reason,
+      );
+    });
+    if (typeof Sevyn.subscribeLockState === "function") {
+      Sevyn.subscribeLockState();
+    }
   }, []);
   // Hourly time resync (#134 follow-up): the old time service
   // re-synced every hour (DEFAULT_RESYNC_INTERVAL_MS); the v2
@@ -410,6 +456,17 @@ export function Shell(): React.ReactElement {
       const side = readSetting("displaySide") ?? "right";
       if (!Sevyn.setDisplayMode(mode, side)) return false;
       displayAppliedRef.current = true;
+      // Remembered primary (Genesis display-primary): re-apply
+      // the Settings → Displays choice so the shell's layer
+      // surface re-homes onto it at boot. Best-effort: a primary
+      // that is not plugged in is logged, never blocking — the
+      // host records the choice and re-homes on hotplug.
+      const primary = readSetting("displayPrimary") ?? "";
+      if (primary && typeof Sevyn.setDisplayPrimary === "function") {
+        if (!Sevyn.setDisplayPrimary(primary)) {
+          Sevyn.log("shell: boot display primary " + primary + " failed");
+        }
+      }
       const outputs = readSetting("displayOutputs") ?? "";
       if (outputs) {
         for (const pair of outputs.split(",")) {
@@ -704,6 +761,34 @@ export function Shell(): React.ReactElement {
     }
   }
 
+  // Desktop context menu (Genesis #76): registered under
+  // Genesis's "context" id, so a bare-desktop right-click opens
+  // it at the pointer; the same items answer a
+  // context-menu-requested fallback inline. Only real actions:
+  // Files, Settings, Lock — the desktop-icon menu (cut/copy/
+  // paste/new folder) stays DesktopIcons' own inline menu.
+  const DESKTOP_CONTEXT_ITEMS: SevynMenuItem[] = [
+    { id: "open-files", label: "Open Files" },
+    { id: "settings", label: "Settings…" },
+    { id: "sep-lock", label: "", separator: true },
+    { id: "lock", label: "Lock Screen" },
+  ];
+  function dispatchDesktopContextPick(item: string): void {
+    switch (item) {
+      case "open-files":
+        onLaunch("files");
+        break;
+      case "settings":
+        onLaunch("settings");
+        break;
+      case "lock":
+        Sevyn.exec("sevyn lock");
+        break;
+      default:
+        break;
+    }
+  }
+
   // Menu bar + system menu (M5): register the handlers and the
   // system menu. The effect runs after every render (no deps):
   // the pick handler closes over the current render's apps /
@@ -731,10 +816,37 @@ export function Shell(): React.ReactElement {
         }
         return;
       }
+      // Registered desktop context menu pick (Genesis opens the
+      // "context" menu itself on a bare-desktop right-click).
+      if (ev.menu === "context") {
+        Sevyn.log("MENU pick context " + ev.item);
+        dispatchDesktopContextPick(ev.item);
+        return;
+      }
       if (ev.menu !== SYSTEM_MENU_ID) return;
       Sevyn.log("MENU pick system " + ev.item);
       dispatchSystemAction(ev.item);
     });
+    // Context-menu request fallback (Genesis #76): no registered
+    // "context" menu for the owner, so Genesis broadcasts the
+    // request with the pointer anchor. The shell answers only
+    // the bare desktop (empty session/app) with the desktop
+    // items inline; an app frame's request is that app's to
+    // answer in its own host.
+    if (typeof Sevyn.onContextMenuRequested === "function") {
+      Sevyn.onContextMenuRequested((ev) => {
+        if (!shellAnswersContextMenu(ev)) return;
+        Sevyn.log("MENU context requested desktop");
+        openContextMenu(
+          "desktop-genesis",
+          ev.x,
+          ev.y,
+          DESKTOP_CONTEXT_ITEMS,
+          dispatchDesktopContextPick,
+          () => setContextMenuOpen(false),
+        );
+      });
+    }
     Sevyn.onFocusChanged((ev) => {
       setFocused({ appId: ev.appId, title: ev.title });
       // Publish the focused app for the overlay's banner suppression
@@ -914,6 +1026,66 @@ export function Shell(): React.ReactElement {
       if (menuBarState.current !== next) {
         menuBarState.current = next;
         Sevyn.log("MENU register system " + next);
+      }
+    }
+    // Genesis shell follow-ups (pin 79f20e41). Each send dedupes
+    // on success and retries on the next render after a failure
+    // (compositor not up yet), the menu-bar shape above.
+    // Menu appearance, instant-apply: mode/accent are re-read
+    // every render, so a Control Center mode flip or a Settings
+    // accent change re-sends here and Genesis re-renders even an
+    // open menu.
+    if (typeof Sevyn.setMenuAppearance === "function") {
+      const payload = menuAppearancePayload(mode, accent);
+      const key = payload.mode + " " + payload.accent;
+      if (menuAppearanceRef.current !== key) {
+        if (Sevyn.setMenuAppearance(payload.mode, payload.accent)) {
+          menuAppearanceRef.current = key;
+          Sevyn.log("MENU appearance " + key + " ok");
+        }
+      }
+    }
+    // Placement policy: new windows land centered.
+    if (!placementPolicyRef.current && typeof Sevyn.setPlacementPolicy === "function") {
+      if (Sevyn.setPlacementPolicy(PLACEMENT_POLICY)) {
+        placementPolicyRef.current = true;
+        Sevyn.log("WINDOW placement-policy " + PLACEMENT_POLICY + " ok");
+      }
+    }
+    // Desktop context menu registration — AFTER the menu bar:
+    // setMenuBar sends menu-clear first, which would wipe a
+    // context menu registered before it.
+    if (
+      !contextMenuRegisteredRef.current &&
+      menuBarState.current === "ok" &&
+      typeof Sevyn.registerContextMenu === "function"
+    ) {
+      if (Sevyn.registerContextMenu(DESKTOP_CONTEXT_ITEMS)) {
+        contextMenuRegisteredRef.current = true;
+        Sevyn.log("MENU register context ok");
+      }
+    }
+    // Top-bar backdrop blur: Genesis blurs behind the bar's
+    // rect (the dock registers its own pill region in Dock.tsx).
+    if (typeof Sevyn.setBackdropBlur === "function") {
+      const region = topbarBlurRegion(
+        getSurfaceSizeSnapshot().width,
+        tokens.topbar.height,
+      );
+      if (region && !sameBlurRegion(topbarBlurRef.current, region)) {
+        if (
+          Sevyn.setBackdropBlur(
+            region.id,
+            region.x,
+            region.y,
+            region.w,
+            region.h,
+            region.radius,
+          )
+        ) {
+          topbarBlurRef.current = region;
+          Sevyn.log("BLUR topbar " + region.w + "x" + region.h + " ok");
+        }
       }
     }
   });

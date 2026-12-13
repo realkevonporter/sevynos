@@ -32,6 +32,23 @@ function readMode(): ThemeMode {
   return normalizeThemeMode(m ? m[1] : null);
 }
 
+// Primary display (Genesis display-primary): the overlay is its
+// own host process with its own layer surface, so it applies the
+// remembered primary itself — the shell's boot apply re-homes
+// only the shell surface. Best-effort: a primary not yet bound
+// is recorded in the host and re-homes on hotplug.
+function applyDisplayPrimary(): void {
+  if (typeof Sevyn.setDisplayPrimary !== "function") return;
+  const raw = Sevyn.exec("sevyn settings get displayPrimary");
+  const nl = raw.indexOf("\n");
+  if (nl < 0) return;
+  const m = raw.slice(nl + 1).match(/displayPrimary=([^\s]+)/);
+  if (m && !Sevyn.setDisplayPrimary(m[1])) {
+    Sevyn.log("overlay: boot display primary " + m[1] + " failed");
+  }
+}
+applyDisplayPrimary();
+
 render(React.createElement(AiOverlay), {
   width: Sevyn.width || 1024,
   height: Sevyn.height || 768,

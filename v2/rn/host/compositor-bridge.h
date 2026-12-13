@@ -32,6 +32,8 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
+#include <vector>
 
 namespace sevyn {
 
@@ -185,6 +187,73 @@ class CompositorBridge {
   bool workspaceSwitch(int index, std::string& listJson,
                        std::string& error);
 
+  // Genesis shell follow-ups (pin 79f20e41: menus #76, display
+  // #78, global-shortcuts #80, lock #81, tiling #83, DnD #84).
+  // Same true/false + `error` contract as the ops above; the ops
+  // whose reply carries state (tiling, drag, shortcuts) return
+  // the reply JSON itself, like displayStatus.
+  //
+  // Menu appearance: the Shell sends the user's light/dark mode
+  // and accent so Genesis-drawn menus match instantly (including
+  // an open menu). Either field may be empty (omitted — Genesis
+  // keeps its current value); both empty, an unknown mode, or a
+  // non-`#RRGGBB` accent is refused client-side as
+  // "malformed request" and nothing is sent.
+  bool menuAppearance(const std::string& mode, const std::string& accent,
+                      std::string& error);
+  // Placement policy: where new windows land ("cascade" /
+  // "center"). Remembered per-app locations restore regardless.
+  bool placementPolicy(const std::string& policy, std::string& error);
+  // Backdrop blur: set/replace one named region (output-space
+  // rect + radius, clamped by Genesis to 1..64) or remove it.
+  // `output` empty = the primary output. A zero-size rect is
+  // refused client-side; an unknown output is Genesis's error.
+  bool backdropBlur(const std::string& id, const std::string& output, int x,
+                    int y, int w, int h, double radius, std::string& error);
+  bool backdropBlurClear(const std::string& id, std::string& error);
+  // Primary-output switch: Genesis re-homes its primary; the
+  // host re-homes its layer surfaces to match (wayland.cc).
+  // "unknown output" when the name is not a live output.
+  bool displayPrimary(const std::string& output, std::string& error);
+  // Lock subscription: the reply carries the current locked
+  // state; a `reason:"snapshot"` event follows on the event
+  // stream and every later locked/unlocked transition arrives
+  // unsolicited. Subscribe once instead of polling lockStatus.
+  bool lockSubscribe(bool& locked, std::string& error);
+  // Persistent tiling mode: `enabled` < 0 toggles, 0/1 sets;
+  // `index` < 0 is the current workspace. The reply carries
+  // `tiling` + `current` + the workspace's window states.
+  bool tilingMode(int enabled, int index, std::string& replyJson,
+                  std::string& error);
+  bool tilingState(int index, std::string& replyJson, std::string& error);
+  // Server-initiated drag: the caller drags an item OUT of its
+  // own surface while its press is held. `items` is
+  // (mime, data) pairs (Genesis bounds: 1..8 items, <= 3 KB
+  // total); `actions` names copy/move/ask. Genesis owns the
+  // payload and reports drag-accepted/-action/-dropped/
+  // -cancelled/-finished as unsolicited events. A line over the
+  // 4 KB cap is refused client-side, like an oversize menu.
+  bool dragStart(const std::vector<std::pair<std::string, std::string>>& items,
+                 const std::vector<std::string>& actions,
+                 std::string& replyJson, std::string& error);
+  bool dragState(std::string& replyJson, std::string& error);
+  // App global shortcuts (portal shape): bind replaces the
+  // session's set; the reply carries per-shortcut results
+  // (bound, or the refusal — system chords are reserved, one
+  // owner per trigger). `shortcuts` is (id, description,
+  // trigger) triples. List with an empty session lists every
+  // binding (the shell's consent surface); unbind with an empty
+  // id removes the session's whole set.
+  bool globalShortcutsBind(
+      const std::string& session,
+      const std::vector<std::vector<std::string>>& shortcuts,
+      std::string& replyJson, std::string& error);
+  bool globalShortcutsList(const std::string& session,
+                           std::string& replyJson, std::string& error);
+  bool globalShortcutsUnbind(const std::string& session,
+                             const std::string& id, std::string& replyJson,
+                             std::string& error);
+
   // Close the connection and stop the reader thread. Idempotent.
   void stop();
 
@@ -213,6 +282,11 @@ class CompositorBridge {
   // in the ok/error shape `sendOp` reduces to.
   bool sendOpReply(const std::string& op, const std::string& json,
                    std::string& reply, std::string& error);
+  // sendOpReply + the ok check the state-carrying ops share:
+  // true with the reply line in `replyJson` on {"ok":true};
+  // false with the compositor's error otherwise.
+  bool replyOp(const std::string& op, const std::string& json,
+               std::string& replyJson, std::string& error);
   // Reader thread: split the stream into lines; replies go to the
   // inbox (waking sendOp), events go to the event handler.
   void readLoop();

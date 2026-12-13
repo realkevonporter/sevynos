@@ -44,6 +44,8 @@ import {
   subscribePointerMove,
   subscribePointerUp,
   startFileDrag,
+  startServerDrag,
+  subscribeServerDrag,
   type DragDropEvent,
   type PressEvent,
 } from "./sevyn-renderer";
@@ -162,6 +164,30 @@ function pathsFor(entries: FileDragEntry[]): string[] {
 }
 
 /**
+ * The text/uri-list body for a server drag (Genesis drag-start):
+ * one file:// URI per line, CRLF-separated with a trailing CRLF
+ * (RFC 2483). Percent-encoding mirrors the host's fileUriForPath
+ * (v2/rn/host/file-drag.h): only the RFC 3986 unreserved set and
+ * "/" ride unencoded, everything else (spaces, UTF-8, #, ?) is
+ * percent-encoded so the list stays one URI per line.
+ */
+export function uriListForPaths(paths: readonly string[]): string {
+  const encode = (path: string): string => {
+    let out = "file://";
+    for (const byte of new TextEncoder().encode(path)) {
+      const c = String.fromCharCode(byte);
+      if (/[A-Za-z0-9\-_.~/]/.test(c)) {
+        out += c;
+      } else {
+        out += "%" + byte.toString(16).toUpperCase().padStart(2, "0");
+      }
+    }
+    return out;
+  };
+  return paths.map((p) => encode(p) + "\r\n").join("");
+}
+
+/**
  * Build a drag session from dropped paths (the incoming side):
  * each path becomes one entry, its name from the path, its source
  * dir from the path's parent. The kind is "file" — the move
@@ -211,7 +237,16 @@ export function useFileDrag(options: FileDragOptions): FileDragHandle {
   // label rides along so the host can paint the drag icon (PR 7):
   // without it the compositor renders no icon at all.
   function handOff(s: DragSession): void {
-    const started = startFileDrag(pathsFor(s.entries), displayNameFor(s.entries));
+    // Genesis server drag first (drag-start): Genesis owns the
+    // payload and reports the outcome through subscribeServerDrag
+    // (below). A refusal (locked, no press held, payload over
+    // the bridge cap) falls back to the Wayland file drag.
+    const paths = pathsFor(s.entries);
+    const started =
+      startServerDrag(
+        [{ mime: FILE_DRAG_MIME, data: uriListForPaths(paths) }],
+        ["copy", "move"],
+      ) || startFileDrag(paths, displayNameFor(s.entries));
     s.handedOff = true;
     clearVisuals();
     if (optionsRef.current.onHandOff) optionsRef.current.onHandOff();
@@ -338,10 +373,27 @@ export function useFileDrag(options: FileDragOptions): FileDragHandle {
       }
       return false;
     });
+    // Server-drag outcome (Genesis drag-start): dropped/finished
+    // end the session as a drop, cancelled as a cancel — the
+    // same onDragEnd contract as the Wayland dragend above.
+    // Only a handed-off session listens; accepted/action are
+    // progress, not ends.
+    const unsubServerDrag = subscribeServerDrag((ev) => {
+      const s = sessionRef.current;
+      if (!s || !s.handedOff) return;
+      if (ev.event === "drag-dropped" || ev.event === "drag-finished") {
+        endSession();
+        if (optionsRef.current.onDragEnd) optionsRef.current.onDragEnd(true);
+      } else if (ev.event === "drag-cancelled") {
+        endSession();
+        if (optionsRef.current.onDragEnd) optionsRef.current.onDragEnd(false);
+      }
+    });
     return () => {
       unsubMove();
       unsubUp();
       unsubDrop();
+      unsubServerDrag();
     };
   }, []);
 

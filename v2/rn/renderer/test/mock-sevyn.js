@@ -1217,6 +1217,145 @@ const Sevyn = {
     logs.push("FOCUS " + appId);
     return true;
   },
+  // Genesis shell follow-ups (pin 79f20e41): recording mocks
+  // mirroring the bridge contracts.
+  _menuAppearance: null,
+  setMenuAppearance(mode, accent) {
+    if ((mode !== "light" && mode !== "dark") || !/^#[0-9A-Fa-f]{6}$/.test(accent || ""))
+      return false;
+    this._menuAppearance = { mode, accent };
+    return true;
+  },
+  _placementPolicy: null,
+  setPlacementPolicy(policy) {
+    if (policy !== "cascade" && policy !== "center") return false;
+    this._placementPolicy = policy;
+    return true;
+  },
+  _contextMenu: null,
+  registerContextMenu(items) {
+    this._contextMenu = items;
+    return true;
+  },
+  onContextMenuRequested(fn) {
+    this._handlers.contextMenuRequested = fn;
+  },
+  _backdropBlur: {},
+  setBackdropBlur(id, x, y, w, h, radius, output) {
+    if (!id || !(w > 0) || !(h > 0)) return false;
+    this._backdropBlur[id] = { x, y, w, h, radius, output: output || "" };
+    return true;
+  },
+  clearBackdropBlur(id) {
+    delete this._backdropBlur[id];
+    return true;
+  },
+  _displayPrimary: null,
+  setDisplayPrimary(output) {
+    const known = this._displayStatus.outputs.some((o) => o.name === output);
+    if (!known) return false;
+    this._displayPrimary = output;
+    for (const o of this._displayStatus.outputs) o.primary = o.name === output;
+    return true;
+  },
+  subscribeLockState() {
+    const fn = this._handlers.lockStateChanged;
+    if (fn) fn({ locked: !!this._locked, reason: "snapshot" });
+    return !!this._locked;
+  },
+  onLockStateChanged(fn) {
+    this._handlers.lockStateChanged = fn;
+  },
+  _tiling: false,
+  setTilingMode(enabled, index) {
+    this._tiling = !!enabled;
+    return JSON.stringify({
+      v: 1,
+      ok: true,
+      op: "tiling-mode",
+      tiling: this._tiling,
+      current: typeof index === "number" ? index : 0,
+      windows: [],
+    });
+  },
+  getTilingState(index) {
+    return JSON.stringify({
+      v: 1,
+      ok: true,
+      op: "tiling-state",
+      tiling: this._tiling,
+      current: typeof index === "number" ? index : 0,
+      windows: [],
+    });
+  },
+  _serverDrags: [],
+  _serverDragOk: true,
+  startServerDrag(items, actions) {
+    if (!this._serverDragOk) return false;
+    this._serverDrags.push({ items, actions });
+    return true;
+  },
+  onServerDragEvent(fn) {
+    this._handlers.serverDragEvent = fn;
+  },
+  _globalShortcuts: [],
+  bindGlobalShortcuts(shortcuts) {
+    const session = "runtime:424242";
+    this._globalShortcuts = this._globalShortcuts.filter((s) => s.session !== session);
+    const results = shortcuts.map((s) => {
+      const reserved = s.trigger === "LOGO+l";
+      const entry = {
+        session,
+        id: s.id,
+        description: s.description || "",
+        trigger: reserved ? "" : s.trigger,
+        bound: !reserved,
+        ...(reserved ? { error: "reserved by system shortcut lock" } : {}),
+      };
+      this._globalShortcuts.push(entry);
+      return entry;
+    });
+    return JSON.stringify({
+      v: 1,
+      ok: true,
+      op: "global-shortcuts-bind",
+      shortcuts: results,
+    });
+  },
+  listGlobalShortcuts() {
+    return JSON.stringify({
+      v: 1,
+      ok: true,
+      op: "global-shortcuts-list",
+      shortcuts: this._globalShortcuts,
+    });
+  },
+  unbindGlobalShortcuts(id) {
+    const session = "runtime:424242";
+    this._globalShortcuts = this._globalShortcuts.filter(
+      (s) => !(s.session === session && (!id || s.id === id)),
+    );
+    return JSON.stringify({
+      v: 1,
+      ok: true,
+      op: "global-shortcuts-unbind",
+      shortcuts: this._globalShortcuts,
+    });
+  },
+  revokeGlobalShortcut(session, id) {
+    this._globalShortcuts = this._globalShortcuts.filter(
+      (s) => !(s.session === session && s.id === id),
+    );
+    return JSON.stringify({
+      v: 1,
+      ok: true,
+      op: "global-shortcuts-unbind",
+      shortcuts: this._globalShortcuts,
+    });
+  },
+  onGlobalShortcut(fn) {
+    this._handlers.globalShortcut = fn;
+  },
   log(msg) {
     logs.push(String(msg));
   },

@@ -3238,6 +3238,45 @@ function startFileDrag(paths, label) {
   return false;
 }
 
+// Server drag (Genesis drag-start, pin 79f20e41): hand Genesis
+// the payload while the press is held; Genesis owns the drag
+// and serves the data to the drop target. Outcome events
+// (drag-accepted/action/dropped/cancelled/finished) fan out to
+// subscribers — the host slot is single-owner, so the renderer
+// registers once and multiplexes. False when Genesis refuses
+// (no press held, locked, another drag) or is unreachable; the
+// caller falls back to the Wayland file drag.
+const serverDragListeners = new Set();
+let serverDragWired = false;
+function subscribeServerDrag(fn) {
+  serverDragListeners.add(fn);
+  if (!serverDragWired && typeof Sevyn.onServerDragEvent === "function") {
+    serverDragWired = true;
+    Sevyn.onServerDragEvent((ev) => {
+      for (const listener of Array.from(serverDragListeners)) {
+        try {
+          listener(ev);
+        } catch (e) {
+          Sevyn.log(
+            "server-drag listener failed: " + (e && e.message ? e.message : String(e)),
+          );
+        }
+      }
+    });
+  }
+  return () => serverDragListeners.delete(fn);
+}
+function startServerDrag(items, actions) {
+  if (typeof Sevyn.startServerDrag === "function") {
+    try {
+      return Sevyn.startServerDrag(items, actions) === true;
+    } catch (e) {
+      Sevyn.log("startServerDrag failed: " + (e && e.message ? e.message : String(e)));
+    }
+  }
+  return false;
+}
+
 // Text drag handoff (gap unit 16, audit #19): start a Wayland DnD
 // drag carrying the given text. The host returns false when there is
 // no compositor drag to start (headless runs, or no data device);
@@ -3916,6 +3955,8 @@ module.exports = {
   subscribePointerUp,
   subscribeDragDrop,
   startFileDrag,
+  startServerDrag,
+  subscribeServerDrag,
   startTextDrag,
   subscribeSurfaceSize,
   getSurfaceSizeSnapshot,

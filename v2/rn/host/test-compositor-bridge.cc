@@ -31,6 +31,7 @@
 //        test-compositor-bridge.cc -lpthread
 // (common.cc is only needed for logLine; the test never opens a
 // Wayland display.)
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -40,6 +41,7 @@
 #include <memory>
 #include <mutex>
 #include <poll.h>
+#include <set>
 #include <string>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -245,6 +247,23 @@ class FakeCompositor {
   std::vector<std::string> textInputLines() {
     std::lock_guard<std::mutex> lk(mutex_);
     return textInputLines_;
+  }
+  // Genesis shell follow-ups (pin 79f20e41): raw lines + state.
+  std::vector<std::string> shellLines() {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return shellLines_;
+  }
+  std::string primary() {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return primary_;
+  }
+  bool tiling() {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return tiling_;
+  }
+  size_t blurRegions() {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return blurIds_.size();
   }
 
  private:
@@ -486,6 +505,180 @@ class FakeCompositor {
           line.find("\"active\":true") != std::string::npos;
       return ok;
     }
+    // Genesis shell follow-ups (pin 79f20e41): faithful shapes
+    // from Genesis runtime_bridge.rs at the pin.
+    if (op == "menu-appearance" || op == "placement-policy" ||
+        op == "backdrop-blur" || op == "display-primary") {
+      shellLines_.push_back(line);
+      if (op == "menu-appearance") {
+        std::string mode = field(line, "mode");
+        std::string accent = field(line, "accent");
+        if ((mode.empty() && accent.empty()) ||
+            (!mode.empty() && mode != "light" && mode != "dark") ||
+            (!accent.empty() &&
+             (accent.size() != 7 || accent[0] != '#'))) {
+          snprintf(buf, sizeof(buf), err.c_str(), "malformed request");
+          return buf;
+        }
+      }
+      if (op == "placement-policy") {
+        std::string policy = field(line, "policy");
+        if (policy != "cascade" && policy != "center") {
+          snprintf(buf, sizeof(buf), err.c_str(), "malformed request");
+          return buf;
+        }
+      }
+      if (op == "backdrop-blur") {
+        std::string id = field(line, "id");
+        if (id.empty()) {
+          snprintf(buf, sizeof(buf), err.c_str(), "malformed request");
+          return buf;
+        }
+        blurIds_.erase(id);
+        if (line.find("\"enabled\":false") == std::string::npos) {
+          if (fieldInt(line, "w") <= 0 || fieldInt(line, "h") <= 0) {
+            snprintf(buf, sizeof(buf), err.c_str(), "malformed request");
+            return buf;
+          }
+          std::string output = field(line, "output");
+          if (!output.empty() && output != "SEVYN-1" &&
+              output != "SEVYN-2") {
+            snprintf(buf, sizeof(buf), err.c_str(), "unknown output");
+            return buf;
+          }
+          blurIds_.insert(id);
+        }
+      }
+      if (op == "display-primary") {
+        std::string output = field(line, "output");
+        if (output != "SEVYN-1" && output != "SEVYN-2") {
+          snprintf(buf, sizeof(buf), err.c_str(), "unknown output");
+          return buf;
+        }
+        primary_ = output;
+      }
+      return ok;
+    }
+    if (op == "lock-subscribe") {
+      shellLines_.push_back(line);
+      // The snapshot event follows the reply on the wire.
+      pendingEvent_ =
+          std::string("{\"v\":1,\"event\":\"") +
+          (locked_ ? "locked" : "unlocked") +
+          "\",\"locked\":" + (locked_ ? "true" : "false") +
+          ",\"reason\":\"snapshot\"}";
+      return std::string(
+                 "{\"v\":1,\"ok\":true,\"op\":\"lock-subscribe\",\"locked\":") +
+             (locked_ ? "true" : "false") + "}";
+    }
+    if (op == "tiling-mode" || op == "tiling-state") {
+      shellLines_.push_back(line);
+      int index = line.find("\"index\"") == std::string::npos
+                      ? workspaceCurrent_
+                      : fieldInt(line, "index");
+      if (index < 0) {
+        snprintf(buf, sizeof(buf), err.c_str(), "malformed request");
+        return buf;
+      }
+      if (op == "tiling-mode") {
+        if (line.find("\"enabled\":true") != std::string::npos)
+          tiling_ = true;
+        else if (line.find("\"enabled\":false") != std::string::npos)
+          tiling_ = false;
+        else
+          tiling_ = !tiling_;
+      }
+      return "{\"v\":1,\"ok\":true,\"op\":\"" + op + "\",\"tiling\":" +
+             (tiling_ ? "true" : "false") +
+             ",\"current\":" + std::to_string(index) + ",\"windows\":[]}";
+    }
+    if (op == "drag-start" || op == "drag-state") {
+      shellLines_.push_back(line);
+      if (op == "drag-start") {
+        if (line.find("\"items\":[]") != std::string::npos ||
+            line.find("\"actions\":[]") != std::string::npos) {
+          snprintf(buf, sizeof(buf), err.c_str(), "malformed request");
+          return buf;
+        }
+        dragActive_ = true;
+      }
+      return "{\"v\":1,\"ok\":true,\"op\":\"" + op +
+             "\",\"drag\":{\"active\":" + (dragActive_ ? "true" : "false") +
+             ",\"server\":" + (dragActive_ ? "true" : "false") +
+             ",\"action\":\"none\"}}";
+    }
+    if (op == "global-shortcuts-bind" || op == "global-shortcuts-list" ||
+        op == "global-shortcuts-unbind") {
+      shellLines_.push_back(line);
+      std::string sess = field(line, "session");
+      if (op == "global-shortcuts-bind") {
+        if (sess.empty() ||
+            line.find("\"shortcuts\"") == std::string::npos) {
+          snprintf(buf, sizeof(buf), err.c_str(), "malformed request");
+          return buf;
+        }
+        // Replace the session's set; a LOGO+l trigger is the
+        // reserved system chord (Genesis refuses per-shortcut).
+        shortcuts_.erase(
+            std::remove_if(shortcuts_.begin(), shortcuts_.end(),
+                           [&](const std::vector<std::string>& s) {
+                             return s[0] == sess;
+                           }),
+            shortcuts_.end());
+        size_t at = line.find("\"shortcuts\"");
+        while (true) {
+          size_t idAt = line.find("\"id\":\"", at);
+          if (idAt == std::string::npos) break;
+          size_t idEnd = line.find('"', idAt + 6);
+          std::string id = line.substr(idAt + 6, idEnd - idAt - 6);
+          size_t trigAt = line.find("\"preferred_trigger\":\"", idEnd);
+          size_t trigEnd =
+              trigAt == std::string::npos
+                  ? trigAt
+                  : line.find('"', trigAt + 21);
+          std::string trigger =
+              trigAt == std::string::npos
+                  ? ""
+                  : line.substr(trigAt + 21, trigEnd - trigAt - 21);
+          shortcuts_.push_back({sess, id, trigger});
+          at = idEnd;
+        }
+      }
+      if (op == "global-shortcuts-unbind") {
+        if (sess.empty()) {
+          snprintf(buf, sizeof(buf), err.c_str(), "malformed request");
+          return buf;
+        }
+        std::string id = field(line, "id");
+        shortcuts_.erase(
+            std::remove_if(shortcuts_.begin(), shortcuts_.end(),
+                           [&](const std::vector<std::string>& s) {
+                             return s[0] == sess &&
+                                    (id.empty() || s[1] == id);
+                           }),
+            shortcuts_.end());
+      }
+      std::string list;
+      bool first = true;
+      for (const auto& s : shortcuts_) {
+        if (!sess.empty() && op != "global-shortcuts-bind" &&
+            s[0] != sess)
+          continue;
+        if (!first) list += ",";
+        first = false;
+        bool reserved = s[2] == "LOGO+l";
+        list += "{\"session\":\"" + s[0] + "\",\"id\":\"" + s[1] +
+                "\",\"description\":\"\",\"trigger\":\"" +
+                (reserved ? std::string("") : s[2]) +
+                "\",\"bound\":" + (reserved ? "false" : "true") +
+                (reserved
+                     ? ",\"error\":\"reserved by system shortcut lock\""
+                     : "") +
+                "}";
+      }
+      return "{\"v\":1,\"ok\":true,\"op\":\"" + op +
+             "\",\"shortcuts\":[" + list + "]}";
+    }
     snprintf(buf, sizeof(buf), err.c_str(), "unknown op");
     return buf;
   }
@@ -507,6 +700,14 @@ class FakeCompositor {
         std::string line = buf.substr(0, nl);
         buf.erase(0, nl + 1);
         std::string reply = handle(line) + "\n";
+        {
+          // lock-subscribe's snapshot event follows its reply.
+          std::lock_guard<std::mutex> lk(mutex_);
+          if (!pendingEvent_.empty()) {
+            reply += pendingEvent_ + "\n";
+            pendingEvent_.clear();
+          }
+        }
         ssize_t sent = 0;
         while (sent < (ssize_t)reply.size()) {
           ssize_t w = write(conn, reply.data() + sent, reply.size() - sent);
@@ -586,6 +787,14 @@ class FakeCompositor {
   long long idleSecs1_ = 30;
   long long idleSecs2_ = 420;
   bool locked_ = false;
+  // Genesis shell follow-ups (pin 79f20e41).
+  std::vector<std::string> shellLines_;
+  std::set<std::string> blurIds_;
+  std::string primary_ = "SEVYN-1";
+  bool tiling_ = false;
+  bool dragActive_ = false;
+  std::vector<std::vector<std::string>> shortcuts_;
+  std::string pendingEvent_;
 };
 
 // --- one-shot control-socket client -----------------------------------
@@ -1376,6 +1585,220 @@ int main() {
     check(!srv->textInputActive(true, error) &&
               error == "compositor unavailable",
           "text-input-active without a compositor fails fast", error);
+    srv->stop();
+  }
+
+  // 11. Genesis shell follow-ups (pin 79f20e41): appearance,
+  // placement, blur, primary, lock-subscribe, tiling, drag,
+  // global shortcuts — ops, client-side validation, and the
+  // event forwarding (broadcast vs session-filtered).
+  {
+    Fixture f;
+    auto srv = makeServer(f, session);
+    std::string error;
+    std::string reply;
+    check(srv->menuAppearance("light", "#5B5BD6", error),
+          "menu-appearance light + accent", error);
+    check(srv->menuAppearance("dark", "", error),
+          "menu-appearance mode alone", error);
+    check(!srv->menuAppearance("", "", error) &&
+              error == "malformed request",
+          "menu-appearance with neither field is refused", error);
+    error.clear();
+    check(!srv->menuAppearance("sepia", "", error),
+          "menu-appearance bad mode is refused", error);
+    error.clear();
+    check(!srv->menuAppearance("", "violet", error),
+          "menu-appearance non-hex accent is refused", error);
+    error.clear();
+    check(srv->placementPolicy("center", error), "placement-policy center",
+          error);
+    check(!srv->placementPolicy("random", error),
+          "placement-policy bad policy is refused", error);
+    error.clear();
+    check(srv->backdropBlur("dock", "", 100, 700, 400, 60, 20, error),
+          "backdrop-blur dock region", error);
+    check(srv->backdropBlur("topbar", "SEVYN-1", 0, 0, 1920, 32, 16, error),
+          "backdrop-blur topbar region", error);
+    check(f.fake.blurRegions() == 2, "fake holds both blur regions");
+    check(!srv->backdropBlur("dock", "SEVYN-9", 0, 0, 10, 10, 16, error) &&
+              error == "unknown output",
+          "backdrop-blur unknown output is refused", error);
+    error.clear();
+    check(!srv->backdropBlur("dock", "", 0, 0, 0, 10, 16, error),
+          "backdrop-blur zero width is refused", error);
+    error.clear();
+    check(srv->backdropBlurClear("dock", error), "backdrop-blur clear",
+          error);
+    check(f.fake.blurRegions() == 1, "clear removed one region");
+    check(srv->displayPrimary("SEVYN-2", error), "display-primary SEVYN-2",
+          error);
+    check(f.fake.primary() == "SEVYN-2", "fake primary switched");
+    check(!srv->displayPrimary("SEVYN-9", error) &&
+              error == "unknown output",
+          "display-primary unknown output is refused", error);
+    error.clear();
+    // Lock subscription: reply + snapshot event, then live
+    // transitions. The handler collects every forwarded line.
+    std::mutex gotMutex;
+    std::vector<std::string> got;
+    srv->setMenuEventHandler([&](const std::string& line) {
+      std::lock_guard<std::mutex> lk(gotMutex);
+      got.push_back(line);
+    });
+    auto waitGot = [&](size_t n) {
+      auto deadline =
+          std::chrono::steady_clock::now() + std::chrono::seconds(5);
+      while (std::chrono::steady_clock::now() < deadline) {
+        {
+          std::lock_guard<std::mutex> lk(gotMutex);
+          if (got.size() >= n) return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      }
+      return false;
+    };
+    bool locked = true;
+    bool okSub = srv->lockSubscribe(locked, error);
+    check(okSub && !locked, "lock-subscribe replies unlocked", error);
+    check(waitGot(1), "lock snapshot event reaches the handler");
+    {
+      std::lock_guard<std::mutex> lk(gotMutex);
+      check(got.size() == 1 &&
+                got[0].find("\"event\":\"unlocked\"") != std::string::npos &&
+                got[0].find("\"reason\":\"snapshot\"") != std::string::npos,
+            "snapshot is unlocked/snapshot, not a lock", got[0]);
+    }
+    f.fake.sendEvent(
+        "{\"v\":1,\"event\":\"locked\",\"locked\":true,\"reason\":"
+        "\"locked\"}");
+    check(waitGot(2), "locked transition reaches the handler");
+    f.fake.sendEvent(
+        "{\"v\":1,\"event\":\"unlocked\",\"locked\":false,\"reason\":"
+        "\"unlocked\"}");
+    check(waitGot(3), "unlocked transition reaches the handler");
+    // Context-menu request (broadcast) + drag outcome events.
+    f.fake.sendEvent(
+        "{\"v\":1,\"event\":\"context-menu-requested\",\"session\":\"\","
+        "\"app_id\":\"\",\"x\":120,\"y\":240}");
+    check(waitGot(4), "context-menu-requested reaches the handler");
+    {
+      std::lock_guard<std::mutex> lk(gotMutex);
+      check(got[3].find("\"x\":120") != std::string::npos &&
+                got[3].find("\"y\":240") != std::string::npos,
+            "context-menu-requested carries the anchor", got[3]);
+    }
+    // Tiling mode + state.
+    check(srv->tilingMode(1, -1, reply, error) &&
+              reply.find("\"tiling\":true") != std::string::npos,
+          "tiling-mode on", error + reply);
+    check(f.fake.tiling(), "fake tiling is on");
+    check(srv->tilingState(-1, reply, error) &&
+              reply.find("\"tiling\":true") != std::string::npos,
+          "tiling-state reads on", error + reply);
+    check(srv->tilingMode(0, 2, reply, error) &&
+              reply.find("\"tiling\":false") != std::string::npos &&
+              reply.find("\"current\":2") != std::string::npos,
+          "tiling-mode off on workspace 2", error + reply);
+    // Server drag.
+    check(srv->dragStart({{"text/uri-list", "file:///data/a.txt\r\n"}},
+                         {"copy", "move"}, reply, error) &&
+              reply.find("\"active\":true") != std::string::npos,
+          "drag-start uri-list", error + reply);
+    check(srv->dragState(reply, error) &&
+              reply.find("\"server\":true") != std::string::npos,
+          "drag-state reads server drag", error + reply);
+    check(!srv->dragStart({}, {"copy"}, reply, error),
+          "drag-start with no items is refused", error);
+    error.clear();
+    check(!srv->dragStart({{"text/plain", "x"}}, {"teleport"}, reply,
+                          error),
+          "drag-start bad action is refused", error);
+    error.clear();
+    f.fake.sendEvent(
+        "{\"v\":1,\"event\":\"drag-dropped\",\"mime\":\"text/uri-list\","
+        "\"action\":\"copy\"}");
+    check(waitGot(5), "drag-dropped reaches the handler");
+    // Global shortcuts: bind (one reserved), list, unbind,
+    // activation forwarding (own session only).
+    check(srv->globalShortcutsBind(
+              {{"talk", "Push to talk", "F9"},
+               {"lock-steal", "Nope", "LOGO+l"}},
+              reply, error),
+          "global-shortcuts-bind", error + reply);
+    check(reply.find("\"id\":\"talk\"") != std::string::npos &&
+              reply.find("\"bound\":true") != std::string::npos &&
+              reply.find("\"id\":\"lock-steal\"") != std::string::npos &&
+              reply.find("\"bound\":false") != std::string::npos &&
+              reply.find("reserved by system shortcut") !=
+                  std::string::npos,
+          "bind replies per-shortcut (reserved refused)", reply);
+    check(srv->globalShortcutsList("", reply, error) &&
+              reply.find("\"id\":\"talk\"") != std::string::npos,
+          "global-shortcuts-list all", error + reply);
+    f.fake.sendEvent(
+        "{\"v\":1,\"event\":\"global-shortcut-activated\",\"session\":\"" +
+        session + "\",\"id\":\"talk\",\"trigger\":\"F9\","
+                  "\"timestamp_ms\":1}");
+    check(waitGot(6), "own shortcut activation reaches the handler");
+    f.fake.sendEvent(
+        "{\"v\":1,\"event\":\"global-shortcut-activated\","
+        "\"session\":\"runtime:999999\",\"id\":\"talk\","
+        "\"trigger\":\"F9\",\"timestamp_ms\":2}");
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    {
+      std::lock_guard<std::mutex> lk(gotMutex);
+      check(got.size() == 6,
+            "a foreign session's activation is not forwarded");
+    }
+    check(srv->globalShortcutsUnbind(session, "talk", reply, error) &&
+              reply.find("\"id\":\"talk\"") == std::string::npos,
+          "global-shortcuts-unbind one", error + reply);
+    // Wire shapes: every shell line is a v1 op.
+    std::vector<std::string> slines = f.fake.shellLines();
+    check(!slines.empty() &&
+              slines[0].find("\"op\":\"menu-appearance\"") !=
+                  std::string::npos &&
+              slines[0].find("\"mode\":\"light\"") != std::string::npos &&
+              slines[0].find("\"accent\":\"#5B5BD6\"") != std::string::npos,
+          "menu-appearance line carries mode + accent",
+          slines.empty() ? "" : slines[0]);
+    srv->stop();
+  }
+
+  // 11b. No compositor: the shell follow-up ops fail fast.
+  {
+    std::string dir = tmpDir();
+    std::string ctlSock = dir + "/runtime.sock";
+    auto srv = std::make_unique<RuntimeControlServer>(
+        "browser", ctlSock, session, dir + "/no-such-compositor.sock");
+    check(srv->start(), "control server starts without a compositor");
+    std::string error;
+    std::string reply;
+    bool locked = false;
+    check(!srv->menuAppearance("dark", "#5B5BD6", error) &&
+              error == "compositor unavailable",
+          "menu-appearance without a compositor fails fast", error);
+    error.clear();
+    check(!srv->placementPolicy("center", error) &&
+              error == "compositor unavailable",
+          "placement-policy without a compositor fails fast", error);
+    error.clear();
+    check(!srv->lockSubscribe(locked, error) &&
+              error == "compositor unavailable",
+          "lock-subscribe without a compositor fails fast", error);
+    error.clear();
+    check(!srv->tilingState(-1, reply, error) &&
+              error == "compositor unavailable",
+          "tiling-state without a compositor fails fast", error);
+    error.clear();
+    check(!srv->dragStart({{"text/plain", "x"}}, {"copy"}, reply, error) &&
+              error == "compositor unavailable",
+          "drag-start without a compositor fails fast", error);
+    error.clear();
+    check(!srv->globalShortcutsBind({{"talk", "", "F9"}}, reply, error) &&
+              error == "compositor unavailable",
+          "global-shortcuts-bind without a compositor fails fast", error);
     srv->stop();
   }
 

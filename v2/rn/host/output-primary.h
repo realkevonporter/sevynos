@@ -46,9 +46,21 @@ struct OutputInfo {
 inline const char* kPrimaryOutputName = "SEVYN-1";
 
 // Index into `outputs` (bind order) of the primary output, or -1
-// when there is none. The first output named `SEVYN-1` wins; with
-// no such name, the first bound output wins (pre-P4 behaviour).
-inline int pickPrimaryOutput(const std::vector<OutputInfo>& outputs) {
+// when there is none. An explicitly chosen primary (`primaryName`,
+// the `display-primary` switch — Genesis pin 79f20e41) wins over
+// the naming convention: after the user makes the TV primary, the
+// shell's layer surfaces re-home to it even though it is still
+// named `SEVYN-2`. With no explicit choice (or a name no live
+// output carries — unplugged since it was chosen), the first
+// output named `SEVYN-1` wins; with no such name, the first bound
+// output wins (pre-P4 behaviour).
+inline int pickPrimaryOutput(const std::vector<OutputInfo>& outputs,
+                             const std::string& primaryName = "") {
+  if (!primaryName.empty()) {
+    for (size_t i = 0; i < outputs.size(); ++i) {
+      if (outputs[i].name == primaryName) return static_cast<int>(i);
+    }
+  }
   for (size_t i = 0; i < outputs.size(); ++i) {
     if (outputs[i].name == kPrimaryOutputName) return static_cast<int>(i);
   }
