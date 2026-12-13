@@ -74,7 +74,9 @@ function fakeHost(overrides) {
     execCalls: [],
     engageCalls: [],
     idleSecs: o.idleSecs !== undefined ? o.idleSecs : -1,
-    locked: o.locked === true,
+    // Tri-state like the real host: true/false, or null = unknown.
+    locked: o.locked === undefined ? false : o.locked,
+    logs: [],
     lockTimeout: o.lockTimeout !== undefined ? o.lockTimeout : "7",
     lockAtBoot: o.lockAtBoot !== undefined ? o.lockAtBoot : "1",
     passcode: o.passcode !== undefined ? o.passcode : "yes",
@@ -104,7 +106,9 @@ function fakeHost(overrides) {
     isLocked() {
       return this.locked;
     },
-    log() {},
+    log(m) {
+      this.logs.push(m);
+    },
     nowMs() {
       return now;
     },
@@ -180,6 +184,47 @@ check("checkBootLock: stays quiet when already locked", () => {
   const t = triggers.createLockTriggers(host.deps);
   assert.equal(t.checkBootLock(true), false);
   assert.deepEqual(host.engageCalls, []);
+  assert.equal(host.clock.timers.length, 0);
+});
+
+// Unknown (null) is not unlocked: the boot check retries a bounded
+// number of times, engages only on a known-unlocked answer, and
+// fails open (no engage, one log line) if it never learns.
+check("checkBootLock: unknown retries, then engages once known-unlocked", () => {
+  const host = fakeHost({ locked: null });
+  const t = triggers.createLockTriggers(host.deps);
+  assert.equal(t.checkBootLock(true), false);
+  assert.deepEqual(host.engageCalls, []);
+  assert.equal(host.clock.timers.length, 1);
+  assert.equal(host.clock.timers[0].ms, triggers.LOCK_BOOT_UNKNOWN_RETRY_MS);
+  host.locked = false;
+  host.clock.runAll();
+  assert.deepEqual(host.engageCalls, ["sevyn lock"]);
+  assert.equal(host.clock.timers.length, 0);
+});
+check("checkBootLock: unknown then already-locked stays quiet", () => {
+  const host = fakeHost({ locked: null });
+  const t = triggers.createLockTriggers(host.deps);
+  assert.equal(t.checkBootLock(true), false);
+  host.locked = true;
+  host.clock.runAll();
+  assert.deepEqual(host.engageCalls, []);
+  assert.equal(host.clock.timers.length, 0);
+});
+check("checkBootLock: unknown forever fails open after bounded retries", () => {
+  const host = fakeHost({ locked: null });
+  const t = triggers.createLockTriggers(host.deps);
+  assert.equal(t.checkBootLock(true), false);
+  for (let i = 0; i < triggers.LOCK_BOOT_UNKNOWN_MAX_RETRIES; i++) {
+    assert.equal(host.clock.timers.length, 1);
+    host.clock.runAll();
+  }
+  assert.deepEqual(host.engageCalls, []);
+  assert.equal(host.clock.timers.length, 0);
+  assert.ok(
+    host.logs.some((m) => m.includes("failing open")),
+    "expected a fail-open log line, got: " + host.logs.join(" | "),
+  );
 });
 
 // Idle poll (D-L2): the 30 s tick engages only past the timeout,
@@ -214,6 +259,18 @@ check("idle poll: quiet with no passcode", async () => {
   const stop = t.startIdlePoll(() => true);
   host.clock.runAll();
   assert.deepEqual(host.engageCalls, []);
+  stop();
+});
+check("idle poll: quiet when the lock state is unknown (null)", async () => {
+  const host = fakeHost({ idleSecs: 99999, locked: null });
+  const t = triggers.createLockTriggers(host.deps);
+  const stop = t.startIdlePoll(() => true);
+  host.clock.runAll();
+  assert.deepEqual(host.engageCalls, []);
+  // The next tick re-asks: once known-unlocked it engages.
+  host.locked = false;
+  host.clock.runAll();
+  assert.deepEqual(host.engageCalls, ["sevyn lock"]);
   stop();
 });
 check("idle poll: quiet when already locked", async () => {

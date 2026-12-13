@@ -313,7 +313,7 @@ export function Shell(): React.ReactElement {
       // polling is the fallback until the snapshot lands.
       isLocked: () =>
         lockStateRef.current ??
-        (typeof Sevyn.isLocked === "function" ? Sevyn.isLocked() : false),
+        (typeof Sevyn.isLocked === "function" ? Sevyn.isLocked() : null),
       setTimeoutFn: (fn, ms) => setTimeout(fn, ms),
       clearTimeoutFn: (t) => clearTimeout(t as ReturnType<typeof setTimeout>),
       log: (m) => Sevyn.log(m),
