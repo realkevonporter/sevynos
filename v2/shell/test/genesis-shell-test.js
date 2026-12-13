@@ -1,7 +1,10 @@
 "use strict";
 // Node unit test for the Genesis shell follow-up helpers
 // (v2/shell/src/genesis-shell.ts): menu-appearance payload,
-// placement policy, backdrop-blur regions, context-menu
+// placement policy, backdrop-blur region helpers (retained for
+// the future layer-surface split; NOT registered by the shell
+// while it is one Background surface — see genesis-shell.ts),
+// context-menu
 // decision, tiling/shortcut reply parsing, dock drag payload.
 //
 // Run: node v2/shell/test/genesis-shell-test.js

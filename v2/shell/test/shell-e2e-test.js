@@ -2589,9 +2589,11 @@ check("status push re-renders the tray", () => {
 
   // Genesis shell follow-ups (pin 79f20e41): appearance +
   // placement sent at mount, desktop context menu registered,
-  // blur regions for top bar + dock, lock subscription snapshot.
+  // NO blur regions for top bar/dock (single Background surface
+  // — a blur snapshot covers the icons and stalls the cursor;
+  // see Dock.tsx), lock subscription snapshot.
   await checkAsync(
-    "genesis shell: appearance/placement/context/blur/lock at mount",
+    "genesis shell: appearance/placement/context/no-blur/lock at mount",
     () => {
       assert.ok(Sevyn._menuAppearance, "menu appearance sent");
       assert.ok(
@@ -2609,11 +2611,13 @@ check("status push re-renders the tray", () => {
           Sevyn._contextMenu.some((i) => i.id === "open-files"),
         "desktop context menu registered",
       );
-      assert.ok(Sevyn._backdropBlur.topbar, "topbar blur region registered");
-      assert.ok(Sevyn._backdropBlur.dock, "dock blur region registered");
       assert.ok(
-        Sevyn._backdropBlur.dock.w > 0 && Sevyn._backdropBlur.dock.h > 0,
-        "dock blur region has real geometry",
+        !Sevyn._backdropBlur?.topbar,
+        "no topbar blur region while shell is one surface",
+      );
+      assert.ok(
+        !Sevyn._backdropBlur?.dock,
+        "no dock blur region while shell is one surface",
       );
       assert.ok(
         Sevyn._logs.some((l) => l.startsWith("LOCK state unlocked reason=snapshot")),
