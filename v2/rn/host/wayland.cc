@@ -427,6 +427,12 @@ void Wayland::setOverlayVisible(bool visible) {
 }
 
 void Wayland::detachOverlay() {
+  // The surface is about to have no buffer: the next present must
+  // commit a full frame even if the ops are unchanged, or the
+  // identical-frame skip would leave it buffer-less (hidden).
+  forceFullPresent_ = true;
+  if (genesis_)
+    genesis_->invalidateDamage();
   if (!surface_)
     return;
   // wl_surface_attach is (surface, buffer, x, y) — detach the
@@ -449,6 +455,7 @@ void Wayland::remap() {
   if (!surface_ || fullscreen_)
     return;
   logLine("WAYLAND remap (focus restore)");
+  forceFullPresent_ = true;
   // Genesis: the EGL surface hangs off the surface being destroyed;
   // drop it here — the next present re-inits on the new surface.
   genesis_.reset();
@@ -881,6 +888,7 @@ void Wayland::rehomeLayerSurface() {
   logLine("WAYLAND re-home layer surface to primary %s %dx%d",
           primaryName_.empty() ? "(convention)" : primaryName_.c_str(),
           outputWidth_, outputHeight_);
+  forceFullPresent_ = true;
   genesis_.reset();
   if (frameCallback_) {
     wl_callback_destroy(frameCallback_);
@@ -1361,6 +1369,11 @@ void Wayland::resize(int width, int height) {
   if (width == width_ && height == height_)
     return;
   logLine("WAYLAND resize %dx%d -> %dx%d", width_, height_, width, height);
+  // New size, new frame: full damage, and neither SHM buffer holds
+  // a valid frame at the new size until repainted whole.
+  forceFullPresent_ = true;
+  bufferValid_[0] = bufferValid_[1] = false;
+  bufferDamage_[0] = bufferDamage_[1] = damage::Rect{};
   // Drop both wl_buffers: they reference the old SHM fds at the old
   // size, and doPresent recreates them from the resized painters.
   // The compositor may still be reading a just-committed buffer; the
@@ -2581,14 +2594,52 @@ void Wayland::doPresent() {
     havePending_ = true;
     return;
   }
+  // Damage diff against the last committed frame (shared with the
+  // presenter — see the damage namespace in genesis-presenter.h).
+  // Empty damage means this exact frame is already on screen:
+  // committing it again would only cost a vsync-blocking swap.
+  // Live-frame ops always damage their bounds, so a live repaint
+  // never lands here; detach/remap/resize set forceFullPresent_
+  // so a re-attach never lands here either.
+  damage::Result dmg = damage::compute(
+      prevPresentedOps_, hasPrevPresented_, prevPresentedBg_,
+      pendingOps_, pendingBg_, width_, height_, forceFullPresent_);
+  if (dmg.empty()) {
+    havePending_ = false;
+    return;
+  }
   // Genesis (M12): the GPU path owns the present when it is live.
   // A failed present (lost GL context) falls through to the CPU
   // painter for this frame and every later one — the desktop never
   // goes black because the GPU did.
   if (ensureGenesis()) {
+    // Partial wl_surface damage on commit: the presenter's swap
+    // commits, so record the true changed region first — the
+    // compositor can limit its composite to it. Full-damage frames
+    // damage the whole surface, exactly as before. (If the present
+    // fails and the CPU path commits instead, its damage call
+    // unions the same rect; if the present is skipped as identical,
+    // the pending damage unions into the next commit — a superset,
+    // always safe.)
+    wl_surface_damage_buffer(surface_, dmg.rect.x, dmg.rect.y, dmg.rect.w,
+                             dmg.rect.h);
     if (genesis_->present(pendingOps_, pendingBg_, *painters_[0])) {
+      bool skipped = genesis_->lastPresentSkipped();
+      prevPresentedOps_ = pendingOps_;
+      prevPresentedBg_ = pendingBg_;
+      hasPrevPresented_ = true;
+      forceFullPresent_ = false;
+      // The SHM buffers missed this frame: accumulate its damage
+      // so a later CPU fallback repaints exactly what they lack.
+      for (int i = 0; i < 2; i++)
+        if (bufferValid_[i])
+          bufferDamage_[i] =
+              damage::unionRect(bufferDamage_[i], dmg.rect);
       havePending_ = false;
-      requestFrame();
+      // A skipped present committed nothing, so there is no frame
+      // to request a callback for.
+      if (!skipped)
+        requestFrame();
       return;
     }
     logLine("GENESIS present failed; falling back to CPU painter");
@@ -2611,8 +2662,61 @@ void Wayland::doPresent() {
   // but no longer gate presents.
   int idx = back_;
   Painter& p = *painters_[idx];
-  p.beginFrame(pendingBg_);
-  p.paint(pendingOps_);
+  // CPU damage-limited paint: this buffer holds an older frame;
+  // the region it lacks is this frame's damage plus everything it
+  // missed while the other buffer (or the GPU) presented. Repaint
+  // only that region — fill it with the background, then replay
+  // the ops intersecting it under a clip equal to it, in original
+  // order. A buffer with no valid frame, a full-damage verdict,
+  // or accumulated damage past the area threshold paints whole.
+  damage::Rect repaint = bufferValid_[idx]
+                             ? damage::clipRect(
+                                   damage::unionRect(dmg.rect,
+                                                     bufferDamage_[idx]),
+                                   width_, height_)
+                             : damage::Rect{0, 0, width_, height_};
+  bool cpuPartial =
+      bufferValid_[idx] && !dmg.full && !repaint.empty() &&
+      repaint.area() * 100 <=
+          (long long)width_ * height_ * damage::kFullAreaPercent &&
+      p.pixels() != nullptr;
+  if (cpuPartial) {
+    uint32_t px = (((pendingBg_ >> 24) & 0xff) << 16) |
+                  (((pendingBg_ >> 16) & 0xff) << 8) |
+                  ((pendingBg_ >> 8) & 0xff);
+    for (int y = repaint.y; y < repaint.y1(); y++) {
+      uint32_t* row =
+          reinterpret_cast<uint32_t*>(p.pixels() + (size_t)y * p.stride());
+      for (int x = repaint.x; x < repaint.x1(); x++)
+        row[x] = px;
+    }
+    std::vector<DrawOp> filtered;
+    // Drain any clip stack a previous (unbalanced) op list left
+    // behind — beginFrame normally clears it, and a partial paint
+    // skips beginFrame. Pop on an empty stack is a no-op in
+    // Painter::paint, so over-draining is safe.
+    DrawOp drain;
+    drain.kind = DrawOp::Kind::PopClip;
+    for (int i = 0; i < 128; i++)
+      filtered.push_back(drain);
+    DrawOp clip;
+    clip.kind = DrawOp::Kind::PushClip;
+    clip.x = (float)repaint.x;
+    clip.y = (float)repaint.y;
+    clip.w = (float)repaint.w;
+    clip.h = (float)repaint.h;
+    filtered.push_back(clip);
+    for (const DrawOp& op : pendingOps_)
+      if (damage::opIntersectsDamage(op, repaint))
+        filtered.push_back(op);
+    DrawOp pop;
+    pop.kind = DrawOp::Kind::PopClip;
+    filtered.push_back(pop);
+    p.paint(filtered);
+  } else {
+    p.beginFrame(pendingBg_);
+    p.paint(pendingOps_);
+  }
   if (!buffers_[idx]) {
     static const wl_buffer_listener kBufferListener = {
         &Wayland::onBufferReleaseCb};
@@ -2626,11 +2730,23 @@ void Wayland::doPresent() {
     wl_buffer_add_listener(buffers_[idx], &kBufferListener, this);
   }
   wl_surface_attach(surface_, buffers_[idx], 0, 0);
-  wl_surface_damage_buffer(surface_, 0, 0, width_, height_);
+  // Partial damage: only the region that changed against the last
+  // committed frame (the buffer itself is valid everywhere).
+  wl_surface_damage_buffer(surface_, dmg.rect.x, dmg.rect.y, dmg.rect.w,
+                           dmg.rect.h);
   wl_surface_commit(surface_);
   busy_[idx] = true;
   lastCommitted_ = idx;
   back_ = 1 - idx;
+  prevPresentedOps_ = pendingOps_;
+  prevPresentedBg_ = pendingBg_;
+  hasPrevPresented_ = true;
+  forceFullPresent_ = false;
+  bufferValid_[idx] = true;
+  bufferDamage_[idx] = damage::Rect{};
+  if (bufferValid_[1 - idx])
+    bufferDamage_[1 - idx] =
+        damage::unionRect(bufferDamage_[1 - idx], dmg.rect);
   havePending_ = false;
   requestFrame();
 }

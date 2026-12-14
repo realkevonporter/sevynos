@@ -1,17 +1,20 @@
 "use strict";
-// Node test for the useReorderDrag throttle (dock-drag throttle,
-// m9 dock-drag failure: calendar x=undefined).
+// Node test for useReorderDrag motion pacing (damage-limited
+// present, 2026-12-14).
 //
-// The throttle renders at most one motion per ~16ms; a throttled
-// motion is recorded, not committed. There is deliberately NO timer
-// tail flush: the old setTimeout flush rode the async timer leg
-// that #237 proved never presents on the real host, and the host
-// now coalesces pointer motion (wayland.cc) so the latest position
-// is always delivered. A throttled tail renders on the next motion
-// past the window, or on release — the up handler commits the
-// latest recorded position synchronously before the drop — so the
-// float can never sit a step behind at drop time, and the live
-// index is never stale there.
+// There is deliberately NO JS throttle anymore: pacing belongs to
+// the layers that know the frame clock — Genesis sends
+// wl_pointer.frame after each motion group, the host coalesces
+// motion to one delivery per frame (latest position wins), and
+// the presenter repaints only the drag's damage rect. The old
+// unaligned 16ms throttle dropped motions inside its window with
+// no tail flush, so the icon trailed the pointer and a burst's
+// final position rendered late. Now every delivered motion
+// commits synchronously in its own dispatch — that IS the tail
+// flush — and the up handler commits the latest recorded position
+// before the drop so the visual and the drop agree. No timer is
+// involved at any point (the setTimeout flush before the throttle
+// never presented on the real host, #237).
 //
 // Run: node test/icon-drag-test.js   (from v2/rn/renderer, after the
 // icon-drag bundle is built — see package.json "test")
@@ -24,13 +27,6 @@ const { useReorderDrag, dockInsertionIndex } = require("../icon-drag.test.cjs");
 
 const { createElement: h } = React;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-// Fake clock for the throttle: Date.now() is the throttle's clock,
-// so stubbing it makes burst timing deterministic. The sleep below
-// only proves no timer fires — there is no flush timer anymore.
-const realNow = Date.now;
-let nowMs = 100000;
-Date.now = () => nowMs;
 
 // Dock tile centers, 72px pitch (the m9 dock-drag geometry).
 const CENTERS = [456, 528, 600, 672];
@@ -66,88 +62,69 @@ function releaseAt(x, y) {
 function presents() {
   return Sevyn._presents.length;
 }
+function lastPresentText() {
+  const last = Sevyn._presents[Sevyn._presents.length - 1];
+  const text = last.ops.find((o) => o.type === "text");
+  return text ? text.text : null;
+}
 
 (async () => {
   let passed = 0;
-  try {
-    renderer.render(h(DragProbe), { width: 1024, height: 768 });
+  renderer.render(h(DragProbe), { width: 1024, height: 768 });
 
-    // Arm the drag: press at slot 0 (browser, x=456), then move past
-    // the 4px threshold. The arming motion always commits.
-    assert.equal(handle.beginDrag({ nativeEvent: { x: 456, y: 1021 } }, 0), true);
-    moveTo(500, 1021); // dx=44 > threshold: arms + commits
-    assert.deepEqual(handle.dragPoint, { x: 500, y: 1021 });
-    assert.equal(handle.liveIndex, 0);
-    passed++;
-    console.log("ok - tail flush: arming motion commits");
+  // Arm the drag: press at slot 0 (browser, x=456), then move past
+  // the 4px threshold. The arming motion commits synchronously.
+  assert.equal(handle.beginDrag({ nativeEvent: { x: 456, y: 1021 } }, 0), true);
+  moveTo(500, 1021); // dx=44 > threshold: arms + commits
+  assert.deepEqual(handle.dragPoint, { x: 500, y: 1021 });
+  assert.equal(handle.liveIndex, 0);
+  passed++;
+  console.log("ok - pacing: arming motion commits synchronously");
 
-    // Burst inside the 16ms window (fake clock at T+5, T+10): both
-    // motions are throttled — recorded, not committed.
-    nowMs += 5;
-    moveTo(560, 1021); // would be index 1
-    assert.deepEqual(
-      handle.dragPoint,
-      { x: 500, y: 1021 },
-      "first throttled motion does not commit",
-    );
-    nowMs += 5;
-    moveTo(612, 1021); // would be index 2
-    assert.deepEqual(
-      handle.dragPoint,
-      { x: 500, y: 1021 },
-      "tail motion does not commit yet",
-    );
-    assert.equal(handle.liveIndex, 0, "live index still at last commit");
-    passed++;
-    console.log("ok - throttle tail: burst tail is recorded, not committed");
+  // A rapid burst: EVERY motion commits in its own dispatch — no
+  // 16ms window drops the intermediate or tail positions.
+  moveTo(560, 1021); // index 1
+  assert.deepEqual(handle.dragPoint, { x: 560, y: 1021 });
+  assert.equal(handle.liveIndex, 1);
+  moveTo(612, 1021); // index 2
+  assert.deepEqual(handle.dragPoint, { x: 612, y: 1021 });
+  assert.equal(handle.liveIndex, 2);
+  passed++;
+  console.log("ok - pacing: burst motions all commit, none throttled");
 
-    // No timer flush: after a real wait the tail is STILL
-    // uncommitted — nothing fires in the background. The tail
-    // renders on the next motion past the window, or on release.
-    const presentsBefore = presents();
-    await sleep(50);
-    assert.deepEqual(handle.dragPoint, { x: 500, y: 1021 }, "no timer commits the tail");
-    assert.equal(handle.liveIndex, 0, "live index still at last commit");
-    assert.equal(presents(), presentsBefore, "no present from a timer");
-    passed++;
-    console.log("ok - throttle tail: no timer flush, tail stays recorded");
+  // Tail flush: the burst's final position is already presented —
+  // no timer, no wait, no next motion needed.
+  assert.equal(lastPresentText(), "point 612,1021 index 2");
+  const presentsBefore = presents();
+  await sleep(50);
+  assert.equal(presents(), presentsBefore, "no timer present after burst");
+  assert.deepEqual(handle.dragPoint, { x: 612, y: 1021 });
+  passed++;
+  console.log("ok - pacing: tail position presented immediately, no timer");
 
-    // A motion past the window commits synchronously with the
-    // LATEST recorded position — not the last committed one.
-    // x=700 is past the last tile center (672), so the live index
-    // is 3.
-    nowMs += 20;
-    moveTo(700, 1021); // index 3
-    assert.deepEqual(handle.dragPoint, { x: 700, y: 1021 });
-    assert.equal(handle.liveIndex, 3);
-    await sleep(50);
-    assert.deepEqual(
-      handle.dragPoint,
-      { x: 700, y: 1021 },
-      "nothing fires after sync commit",
-    );
-    passed++;
-    console.log("ok - throttle tail: past-window motion commits sync, no stale flush");
+  // A further motion commits synchronously with its own position.
+  moveTo(700, 1021); // index 3 (past the last tile center, 672)
+  assert.deepEqual(handle.dragPoint, { x: 700, y: 1021 });
+  assert.equal(handle.liveIndex, 3);
+  assert.equal(lastPresentText(), "point 700,1021 index 3");
+  passed++;
+  console.log("ok - pacing: motion commits sync with freshest position");
 
-    // Release: the drop uses the live release coordinates, the drag
-    // ends, and no pending flush fires afterwards.
-    nowMs += 5;
-    moveTo(640, 1021); // throttled tail (index 2)
-    releaseAt(640, 1021);
-    assert.deepEqual(drops, [[0, 2]], "drop uses the live release position");
-    assert.equal(handle.dragPoint, null, "drag ends on release");
-    await sleep(50);
-    assert.equal(handle.dragPoint, null, "no flush after release");
-    assert.deepEqual(drops, [[0, 2]], "no second drop from a stale flush");
-    passed++;
-    console.log("ok - throttle tail: release drops at live coords, no flush after");
+  // Release: the drop uses the live release coordinates, the drag
+  // ends, and nothing flushes afterwards.
+  moveTo(640, 1021); // index 2
+  assert.deepEqual(handle.dragPoint, { x: 640, y: 1021 });
+  releaseAt(640, 1021);
+  assert.deepEqual(drops, [[0, 2]], "drop uses the live release position");
+  assert.equal(handle.dragPoint, null, "drag ends on release");
+  await sleep(50);
+  assert.equal(handle.dragPoint, null, "no flush after release");
+  assert.deepEqual(drops, [[0, 2]], "no second drop from a stale flush");
+  passed++;
+  console.log("ok - pacing: release drops at live coords, no flush after");
 
-    console.log(`\n${passed} icon-drag checks passed`);
-  } finally {
-    Date.now = realNow;
-  }
+  console.log(`\n${passed} icon-drag checks passed`);
 })().catch((e) => {
-  Date.now = realNow;
   console.error(e);
   process.exit(1);
 });
