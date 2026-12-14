@@ -2073,6 +2073,27 @@ fi
 # The build fails loudly if any named module is absent from the
 # sysroot — that is the verification. (rtw89_8922ae and
 # snd-sof-pci-intel-ptl do not exist in the 6.8 tree; omitted.)
+# Full Mac support (2026-12-14, Kevon's mid-2012 15" MacBook Pro):
+# b43/b43legacy (+bcma/ssb) for the BCM4331-class Broadcom Wi-Fi
+# brcmfmac cannot drive; tg3 for the Unibody's BCM57765 ethernet
+# (the Retina has no port); apple-gmux for GPU mux + panel
+# backlight on dual-GPU Macs; mac_hid + hid-appleir (fn-key/IR);
+# sbs (smart battery) + coretemp (CPU temps; applesmc above covers
+# fans/backlight); firewire-ohci/sbp2 (Unibody FireWire 800);
+# applespi + spi-pxa2xx-platform (2015-17 MacBook keyboard/
+# trackpad) and hid-appletb-bl/kbd (Touch Bar models);
+# thunderbolt-net + ehci/ohci-pci (older USB); radeon for the
+# 2011 AMD-GPU MacBook Pros (i915/nouveau above cover the 2012's
+# HD 4000 + GT 650M). HONEST FIRMWARE LIMIT: b43's firmware is
+# Broadcom-proprietary, extracted with b43-fwcutter, and distros
+# may not redistribute it — it is not in linux-firmware, so
+# stage-firmware.py stages b43/ only if the build sysroot already
+# has it extracted and warns otherwise. The driver ships; the
+# BCM4331 radio stays dark until a firmware-extraction path
+# exists. Same shape for the BCM20702 Bluetooth .hcd patch
+# (Apple-extracted; staged only if present in the sysroot).
+# Sized to stay inside the ESP budget guard's legacy-transition
+# headroom (~13 MiB at f608e85); the guard remains the hard gate.
 python3 "$ROOT/image/stage-modules.py" "$SYSROOT" "$kernel_version" "$STAGE" \
   virtio-gpu usbhid hid-generic xhci-pci virtio-blk virtio-net ext4 \
   i915 nouveau iwlwifi iwlmvm mac80211 cfg80211 nvme alx \
@@ -2098,7 +2119,14 @@ python3 "$ROOT/image/stage-modules.py" "$SYSROOT" "$kernel_version" "$STAGE" \
   ahci sdhci_pci sdhci_acpi mmc_block ata_piix sr_mod \
   btmtk hci_uart btqca \
   hid-apple hid-magicmouse applesmc bcm5974 hid-logitech-hidpp \
-  thunderbolt intel_ish_ipc intel_ishtp_hid intel-hid
+  thunderbolt intel_ish_ipc intel_ishtp_hid intel-hid \
+  b43 b43legacy bcma ssb \
+  tg3 \
+  apple-gmux mac_hid hid-appleir sbs coretemp \
+  firewire-ohci firewire-sbp2 \
+  applespi spi-pxa2xx-platform hid-appletb-bl hid-appletb-kbd \
+  thunderbolt-net ehci-pci ohci-pci \
+  radeon
 
 # M7: firmware for the real hardware (stage-firmware.py decompresses
 # the sysroot's .zst firmware into the stage). iwlwifi firmware is
