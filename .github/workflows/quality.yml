@@ -197,6 +197,26 @@ jobs:
           SEVYN_EMOJI_FONT=/nonexistent.ttf
           /tmp/test-painter-emoji /tmp/emoji-test-no-font
           --expect-no-emoji --baseline=v2/rn/host/testdata
+      # Emoji on the presenter (the GPU path the GF65 uses): the
+      # colour-atlas draw shipped unproven because the only
+      # presenter text test needs Tokrah's icon fonts. This one is
+      # emoji-only — packaged font + DejaVu, both already here —
+      # so it gates the presenter emoji path in CI (Kevon
+      # 2026-12-14, all emoji blank on the GF65).
+      - name: Compile + run the presenter emoji test (GPU pixels)
+        run: >-
+          g++ -O2 -std=c++17 -Wall -Wextra -DSEVYN_HAVE_EGL=1
+          -I v2/rn/host
+          $(pkg-config --cflags freetype2 libpng egl glesv2
+          wayland-egl wayland-client)
+          -o /tmp/test-presenter-emoji
+          v2/rn/host/test-presenter-emoji.cc
+          v2/rn/host/genesis-presenter.cc v2/rn/host/painter.cc
+          v2/rn/host/font-registry.cc v2/rn/host/common.cc
+          $(pkg-config --libs freetype2 libpng egl glesv2
+          wayland-egl wayland-client) -ldl -lpthread &&
+          SEVYN_EMOJI_FONT=v2/image/fonts/SevynEmoji.ttf
+          LIBGL_ALWAYS_SOFTWARE=1 /tmp/test-presenter-emoji
       # Border radius: image mask + rounded overflow clip, pixel-
       # checked through BOTH paint paths (CPU painter and the GPU
       # presenter on llvmpipe — the path the GF65 uses; a CPU-only

@@ -1741,6 +1741,37 @@ cp -r "$CHROMIUM_DIR/." "$STAGE/usr/share/sevyn/chromium/"
 mkdir -p "$STAGE/etc/ssl" "$STAGE/etc/fonts" "$STAGE/usr/lib/x86_64-linux-gnu"
 cp -r "$SYSROOT/etc/ssl/certs" "$STAGE/etc/ssl/certs"
 cp -r "$SYSROOT/etc/fonts/." "$STAGE/etc/fonts/"
+# Fontconfig conf.avail (2026-12-14 blank-emoji hardening): most
+# /etc/fonts/conf.d entries are absolute symlinks into
+# /usr/share/fontconfig/conf.avail (10-hinting, 30-metric-aliases,
+# 40-nonlatin, 45-generic, 45-latin, 49-sansserif, ...), and the
+# cp -r above copies the links, not their targets — so the image
+# shipped a conf.d full of dangling aliases and fontconfig
+# (Chromium/WPE) fell back with no generic-family or non-Latin
+# rules at all. Stage the conf.avail tree the links point at
+# (etc/fonts/conf.avail, the relative-link target, already rides
+# along in the cp -r above), then drop any conf.d link that still
+# dangles in the staged tree (its package is not in the sysroot)
+# with a warning, so the staged fontconfig is self-consistent.
+if [ -d "$SYSROOT/usr/share/fontconfig/conf.avail" ]; then
+  mkdir -p "$STAGE/usr/share/fontconfig"
+  cp -a "$SYSROOT/usr/share/fontconfig/conf.avail" "$STAGE/usr/share/fontconfig/"
+else
+  echo "warning: $SYSROOT/usr/share/fontconfig/conf.avail not found," \
+    "fontconfig aliases will dangle" >&2
+fi
+for link in "$STAGE/etc/fonts/conf.d/"*; do
+  [ -L "$link" ] || continue
+  target="$(readlink "$link")"
+  case "$target" in
+    /*) staged="$STAGE$target" ;;
+    *) staged="$STAGE/etc/fonts/conf.d/$target" ;;
+  esac
+  if [ ! -e "$staged" ]; then
+    echo "warning: dropping dangling fontconfig link $link -> $target" >&2
+    rm -f "$link"
+  fi
+done
 [ -f "$SYSROOT/usr/lib/x86_64-linux-gnu/libnssckbi.so" ] && cp "$SYSROOT/usr/lib/x86_64-linux-gnu/libnssckbi.so" "$STAGE/usr/lib/x86_64-linux-gnu/libnssckbi.so"
 [ -f "$SYSROOT/usr/lib/x86_64-linux-gnu/libsoftokn3.so" ] && cp "$SYSROOT/usr/lib/x86_64-linux-gnu/libsoftokn3.so" "$STAGE/usr/lib/x86_64-linux-gnu/libsoftokn3.so"
 [ -f "$SYSROOT/usr/lib/x86_64-linux-gnu/libsqlite3.so.0" ] && cp "$SYSROOT/usr/lib/x86_64-linux-gnu/libsqlite3.so.0" "$STAGE/usr/lib/x86_64-linux-gnu/libsqlite3.so.0"
@@ -1824,6 +1855,62 @@ done
 [ -f "$ROOT/image/fonts/SevynEmoji.ttf" ] || { echo "error: missing emoji font $ROOT/image/fonts/SevynEmoji.ttf" >&2; exit 1; }
 mkdir -p "$STAGE/usr/share/fonts/truetype/emoji"
 cp "$ROOT/image/fonts/SevynEmoji.ttf" "$STAGE/usr/share/fonts/truetype/emoji/FluentEmoji3D.ttf"
+# Fontconfig emoji alias (2026-12-14 blank-emoji hardening): the
+# staged face's family is "Sevyn Emoji", which nothing asks for —
+# pages and apps ask for "emoji", "Apple Color Emoji", "Noto
+# Color Emoji", "Segoe UI Emoji", or just fall back through
+# sans-serif, and with the conf.d aliases dangling (fixed above)
+# fontconfig clients (Chromium/WPE) rendered monochrome DejaVu
+# smileys or blanks instead of the colour face. Alias the names
+# people actually request to Sevyn Emoji, and append it weakly
+# to the generic families so charset fallback reaches it for
+# codepoints DejaVu lacks. 75- is fontconfig's emoji slot.
+mkdir -p "$STAGE/etc/fonts/conf.d"
+cat >"$STAGE/etc/fonts/conf.d/75-sevyn-emoji.conf" <<'EOF'
+<?xml version="1.0"?>
+<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+<fontconfig>
+  <!-- SevynOS: the staged colour emoji face (family "Sevyn Emoji",
+       /usr/share/fonts/truetype/emoji/FluentEmoji3D.ttf) answers
+       to the family names pages and apps actually request. -->
+  <alias>
+    <family>emoji</family>
+    <prefer><family>Sevyn Emoji</family></prefer>
+  </alias>
+  <alias>
+    <family>Apple Color Emoji</family>
+    <prefer><family>Sevyn Emoji</family></prefer>
+  </alias>
+  <alias>
+    <family>Noto Color Emoji</family>
+    <prefer><family>Sevyn Emoji</family></prefer>
+  </alias>
+  <alias>
+    <family>Segoe UI Emoji</family>
+    <prefer><family>Sevyn Emoji</family></prefer>
+  </alias>
+  <alias>
+    <family>Twitter Color Emoji</family>
+    <prefer><family>Sevyn Emoji</family></prefer>
+  </alias>
+  <!-- Weak append to the generics: charset fallback for
+       codepoints the text faces lack, never ahead of them. -->
+  <alias binding="weak">
+    <family>sans-serif</family>
+    <prefer><family>Sevyn Emoji</family></prefer>
+  </alias>
+  <alias binding="weak">
+    <family>serif</family>
+    <prefer><family>Sevyn Emoji</family></prefer>
+  </alias>
+  <alias binding="weak">
+    <family>monospace</family>
+    <prefer><family>Sevyn Emoji</family></prefer>
+  </alias>
+</fontconfig>
+EOF
+[ -f "$STAGE/etc/fonts/conf.d/75-sevyn-emoji.conf" ] || \
+  { echo "error: failed to stage fontconfig emoji alias" >&2; exit 1; }
 # M12 Genesis: the Mesa EGL platform plugin (libEGL_mesa.so.0) is
 # dlopened by libEGL, so ldd never sees it and the copy-closure
 # misses it — copy it explicitly and fail loudly without it. The
