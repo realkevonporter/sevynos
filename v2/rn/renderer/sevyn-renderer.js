@@ -719,7 +719,134 @@ function gradientsOf(style, w, h) {
   return [];
 }
 
+// ------------------------------------------------- static-subtree op cache
+// Damage-limited present, JS half (2026-12-14): presentRoot used to
+// re-emit every op of the whole tree on every commit — text wrap +
+// measure, gradient parsing, the lot — so a dock drag re-emitted
+// the wallpaper, desktop icons and top bar at motion rate. A
+// subtree whose inputs have not changed emits byte-identical ops,
+// so cache them on the instance and replay the array.
+//
+// Validation is exact, never heuristic. A hit requires: same
+// origin, same Yoga layout box for the subtree root, same clip
+// context, same inherited font, and a snapshot of the whole
+// subtree (every instance's props REFERENCE, text, hidden flag,
+// scroll offset and children identity) still matching. Props are
+// immutable by React convention and commitUpdate replaces the
+// object, so a re-rendered subtree misses and re-emits; a subtree
+// React bailed out on (memo / state isolated in a sibling, the
+// dock-drag case) hits. Internal layout is a pure function of the
+// subtree's props/text and its root box, both checked, so no
+// descendant Yoga reads are needed on a hit.
+//
+// Volatile subtrees never cache: anything containing a TextInput
+// (caret/selection/scroll state lives outside props), a ScrollView
+// (content-size side effects + scroll), the focused instance
+// (focus ring), a selectable Text (selection highlight), or the
+// text-drag drop caret target. Those re-emit every present,
+// exactly as before.
+let opsCacheHits = 0;
+let opsCacheMisses = 0;
+
+function subtreeSnapshot(inst, out) {
+  if (inst.type === "TextInput" || inst.type === "ScrollView") return false;
+  if (inst === focusedInstance) return false;
+  if (textDropCaret && textDropCaret.inst === inst) return false;
+  if (inst.props && inst.props.selectable) return false;
+  out.push({
+    inst,
+    props: inst.props,
+    text: inst.text,
+    hidden: inst.hidden,
+    scrollX: inst.scrollX,
+    scrollY: inst.scrollY,
+    kids: inst.children.slice(),
+  });
+  for (const c of inst.children) {
+    if (!subtreeSnapshot(c, out)) return false;
+  }
+  return true;
+}
+
+function snapshotValid(snapshot) {
+  for (const rec of snapshot) {
+    const inst = rec.inst;
+    if (
+      inst.props !== rec.props ||
+      inst.text !== rec.text ||
+      inst.hidden !== rec.hidden ||
+      inst.scrollX !== rec.scrollX ||
+      inst.scrollY !== rec.scrollY ||
+      inst.children.length !== rec.kids.length ||
+      inst === focusedInstance ||
+      (textDropCaret && textDropCaret.inst === inst)
+    ) {
+      return false;
+    }
+    for (let i = 0; i < rec.kids.length; i++) {
+      if (inst.children[i] !== rec.kids[i]) return false;
+    }
+  }
+  return true;
+}
+
+function fontKeyOf(inst) {
+  const f = fontOf(inst);
+  return [
+    f.size,
+    f.bold,
+    f.color,
+    f.align,
+    f.lineHeight,
+    f.tracking,
+    f.mono,
+    f.family,
+  ].join("|");
+}
+
 function emitInstance(inst, ox, oy, ops, clip) {
+  if (inst.hidden) return;
+  const l = Sevyn.yogaGetLayout(inst.yogaId);
+  const cache = inst._opsCache;
+  if (
+    cache &&
+    cache.ox === ox &&
+    cache.oy === oy &&
+    cache.lx === l.x &&
+    cache.ly === l.y &&
+    cache.w === l.width &&
+    cache.h === l.height &&
+    cache.clip === clip &&
+    cache.fontKey === fontKeyOf(inst) &&
+    snapshotValid(cache.snapshot)
+  ) {
+    opsCacheHits++;
+    for (const op of cache.ops) ops.push(op);
+    return;
+  }
+  opsCacheMisses++;
+  const start = ops.length;
+  emitInstanceBody(inst, ox, oy, ops, clip);
+  const snapshot = [];
+  if (subtreeSnapshot(inst, snapshot)) {
+    inst._opsCache = {
+      ox,
+      oy,
+      lx: l.x,
+      ly: l.y,
+      w: l.width,
+      h: l.height,
+      clip,
+      fontKey: fontKeyOf(inst),
+      snapshot,
+      ops: ops.slice(start),
+    };
+  } else {
+    inst._opsCache = null;
+  }
+}
+
+function emitInstanceBody(inst, ox, oy, ops, clip) {
   if (inst.hidden) return;
   const l = Sevyn.yogaGetLayout(inst.yogaId);
   const x = ox + l.x;
@@ -3965,4 +4092,9 @@ module.exports = {
   // Exposed for tests: the live instance map and present pass.
   _instancesByYogaId: instancesByYogaId,
   _presentRoot: presentRoot,
+  _opsCacheStats: () => ({ hits: opsCacheHits, misses: opsCacheMisses }),
+  _resetOpsCacheStats: () => {
+    opsCacheHits = 0;
+    opsCacheMisses = 0;
+  },
 };

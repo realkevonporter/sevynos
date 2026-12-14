@@ -431,6 +431,29 @@ bool GenesisPresenter::init(wl_display* display, wl_surface* surface,
     return false;
   }
   eglSwapInterval(dpy, 1);
+  // Damage-limited present: probe the partial-blit capabilities
+  // (see the member notes in the header). Absence is not an error —
+  // the blit simply stays fullscreen from the retained FBO.
+  {
+    const char* exts = eglQueryString(dpy, EGL_EXTENSIONS);
+    std::string ext = exts ? exts : "";
+    if (ext.find("EGL_KHR_swap_buffers_with_damage") != std::string::npos ||
+        ext.find("EGL_EXT_swap_buffers_with_damage") != std::string::npos)
+      swapWithDamageFn_ =
+          (void*)eglGetProcAddress("eglSwapBuffersWithDamageKHR");
+    if (!swapWithDamageFn_ &&
+        ext.find("EGL_EXT_swap_buffers_with_damage") != std::string::npos)
+      swapWithDamageFn_ =
+          (void*)eglGetProcAddress("eglSwapBuffersWithDamageEXT");
+    if (ext.find("EGL_EXT_buffer_age") != std::string::npos)
+      // Marker only: the age is read through the core
+      // eglQuerySurface entry point in present().
+      bufferAgeFn_ = (void*)1;
+    logLine("GENESIS damage present: swap-with-damage=%s buffer-age=%s",
+            swapWithDamageFn_ ? "yes" : "no",
+            bufferAgeFn_ ? "yes" : "no");
+  }
+  invalidateDamage();
   eglDisplay_ = (void*)dpy;
   eglSurface_ = (void*)surf;
   eglContext_ = (void*)ctx;
@@ -562,6 +585,8 @@ bool GenesisPresenter::initGl() {
 // otherwise (slight dark banding, still far closer than encoded
 // blending).
 bool GenesisPresenter::allocGammaTarget() {
+  // A rebuilt target holds no retained frame.
+  retainedValid_ = false;
   if (width_ <= 0 || height_ <= 0)
     return false;
   if (gammaTex_) {
@@ -690,11 +715,24 @@ void GenesisPresenter::shutdown() {
   display_ = nullptr;
   surface_ = nullptr;
   ok_ = false;
+  invalidateDamage();
+  swapWithDamageFn_ = nullptr;
+  bufferAgeFn_ = nullptr;
+}
+
+void GenesisPresenter::invalidateDamage() {
+  hasPrev_ = false;
+  retainedValid_ = false;
+  forceFullNext_ = true;
+  damageClipActive_ = false;
 }
 
 void GenesisPresenter::resize(int width, int height) {
   if (!ok_ || (width == width_ && height == height_))
     return;
+  // A new size is a new frame: the retained FBO is reallocated at
+  // the new size and every op's damage math restarts from full.
+  invalidateDamage();
   width_ = width;
   height_ = height;
   wl_egl_window_resize((wl_egl_window*)eglWindow_, width, height, 0, 0);
@@ -906,12 +944,22 @@ void GenesisPresenter::applyClip() {
   // (square and rounded alike — a rounded clip's rect still
   // bounds its content). Rounded entries additionally cut their
   // corners in the shaders via the clip uniforms below.
-  if (clips_.empty()) {
+  if (clips_.empty() && !damageClipActive_) {
     glDisable(GL_SCISSOR_TEST);
   } else {
-    float fx0 = clips_[0].x, fy0 = clips_[0].y;
-    float fx1 = clips_[0].x + clips_[0].w, fy1 = clips_[0].y + clips_[0].h;
-    for (size_t i = 1; i < clips_.size(); i++) {
+    // Intersection of the clip stack AND the active damage rect:
+    // a damage-limited replay must never paint (or double-blend a
+    // translucent fringe) outside the dirty region, or the
+    // retained frame outside the damage would drift.
+    float fx0 = 0, fy0 = 0;
+    float fx1 = (float)width_, fy1 = (float)height_;
+    if (damageClipActive_) {
+      fx0 = std::max(fx0, (float)damageClip_.x);
+      fy0 = std::max(fy0, (float)damageClip_.y);
+      fx1 = std::min(fx1, (float)damageClip_.x1());
+      fy1 = std::min(fy1, (float)damageClip_.y1());
+    }
+    for (size_t i = 0; i < clips_.size(); i++) {
       fx0 = std::max(fx0, clips_[i].x);
       fy0 = std::max(fy0, clips_[i].y);
       fx1 = std::min(fx1, clips_[i].x + clips_[i].w);
@@ -1028,12 +1076,61 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
                               Painter& textSource) {
   if (!ok_)
     return false;
+  long long presentStartMs = nowMs();
+  lastPresentSkipped_ = false;
+  // Bounded damage/frame-timing logging (at most one line per 5 s
+  // while frames flow): partial vs full vs skipped counts, mean
+  // damage area as a share of the surface, mean present wall time
+  // (swap wait included — that is the number the drag feels).
+  auto logDamageStats = [&](long long now) {
+    if (damageLogLastMs_ == 0) {
+      damageLogLastMs_ = now;
+      return;
+    }
+    if (now - damageLogLastMs_ < 5000 || statFrames_ + statSkipped_ == 0)
+      return;
+    long long surface = (long long)width_ * height_;
+    double areaPct =
+        statFrames_ > 0 && surface > 0
+            ? 100.0 * (double)statDamageArea_ /
+                  ((double)statFrames_ * (double)surface)
+            : 0;
+    double avgMs =
+        statFrames_ > 0 ? (double)statPresentMs_ / (double)statFrames_ : 0;
+    logLine("GENESIS damage partial=%lld full=%lld skipped=%lld "
+            "avg-area=%.1f%% avg-present=%.1fms",
+            statPartial_, statFull_, statSkipped_, areaPct, avgMs);
+    statPartial_ = statFull_ = statSkipped_ = 0;
+    statDamageArea_ = statPresentMs_ = statFrames_ = 0;
+    damageLogLastMs_ = now;
+  };
+  // Damage diff against the last swapped frame. Empty damage is a
+  // pixel-identical frame: skip GL and the vsync-blocking swap
+  // entirely (the committed buffer already shows this frame).
+  damage::Result dmg = damage::compute(prevOps_, hasPrev_, prevBg_, ops,
+                                       bg, width_, height_,
+                                       forceFullNext_);
+  lastDamage_ = dmg;
+  if (dmg.empty()) {
+    lastPresentSkipped_ = true;
+    statSkipped_++;
+    logDamageStats(presentStartMs);
+    return true;
+  }
   float r = 0, g = 0, b = 0, a = 0;
   rgba01(bg, r, g, b, a);
   // L2 gamma: render into the linear-light FBO when it is up (the
   // shaders decode sRGB -> linear, so fixed-function blending is
   // gamma-correct); otherwise the legacy direct path.
   bool linear = gammaFboOk_;
+  // Partial redraw needs the retained FBO holding the previous
+  // frame. The legacy direct path has no retained surface (the
+  // window back buffer is undefined after a swap), so it redraws
+  // whole; only its wl_surface damage below is limited. Any
+  // full-damage verdict likewise redraws whole.
+  bool partial = linear && retainedValid_ && !dmg.full;
+  damageClip_ = dmg.rect;
+  damageClipActive_ = partial;
   if (linear) {
     glBindFramebuffer(GL_FRAMEBUFFER, gammaFbo_);
     glViewport(0, 0, width_, height_);
@@ -1042,6 +1139,15 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glViewport(0, 0, width_, height_);
     glClearColor(r, g, b, 1.0f);
+  }
+  if (partial) {
+    // Scissor-clear ONLY the dirty region of the retained frame;
+    // everything outside it is already correct and stays.
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(dmg.rect.x, height_ - dmg.rect.y1(), dmg.rect.w,
+              dmg.rect.h);
+  } else {
+    glDisable(GL_SCISSOR_TEST);
   }
   glClear(GL_COLOR_BUFFER_BIT);
   float proj[16];
@@ -1056,6 +1162,12 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
   glUseProgram(progTex_);
   glUniform1f(texLinear_, linear ? 1.0f : 0.0f);
   for (const DrawOp& op : ops) {
+    // Damage-limited replay: ops that cannot touch the dirty rect
+    // are already correct in the retained frame. Clip ops always
+    // replay so the clip stack is reconstructed exactly, and the
+    // damage scissor in applyClip() bounds every replayed op.
+    if (partial && !damage::opIntersectsDamage(op, dmg.rect))
+      continue;
     switch (op.kind) {
       case DrawOp::Kind::Rect: {
         glUseProgram(progRect_);
@@ -1294,10 +1406,32 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
   glBindTexture(GL_TEXTURE_2D, 0);
   glBindBuffer(GL_ARRAY_BUFFER, 0);
   // L2 gamma: encode the linear frame back to sRGB for the window
-  // surface. The blit is a 1:1 fullscreen quad with NEAREST sampling
-  // (no filtering) and flipped V (the FBO's row 0 is the bottom of
-  // the frame; the quad's top edge samples v=1).
+  // surface. The blit is a 1:1 quad with NEAREST sampling (no
+  // filtering) and flipped V (the FBO's row 0 is the bottom of the
+  // frame; the quad's top edge samples v=1). On a partial present
+  // the blit covers only the damage rect when the platform
+  // guarantees the rest of the back buffer: swap-with-damage, or
+  // buffer-age 1 (the back buffer already holds the previous
+  // frame). With neither guarantee the blit stays fullscreen from
+  // the retained FBO — a partial blit into an undefined back
+  // buffer would show garbage outside the damage.
+  bool partialBlit = false;
   if (linear) {
+    damage::Rect blitRect{0, 0, width_, height_};
+    if (partial) {
+      bool ageOne = false;
+      if (bufferAgeFn_) {
+        EGLint age = 0;
+        // EGL_BUFFER_AGE_EXT.
+        if (eglQuerySurface((EGLDisplay)eglDisplay_,
+                            (EGLSurface)eglSurface_, 0x313D, &age))
+          ageOne = age == 1;
+      }
+      if (swapWithDamageFn_ || ageOne) {
+        blitRect = dmg.rect;
+        partialBlit = true;
+      }
+    }
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glViewport(0, 0, width_, height_);
     glDisable(GL_SCISSOR_TEST);
@@ -1313,7 +1447,11 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
     glEnableVertexAttribArray((GLuint)blitUv_);
     glVertexAttribPointer((GLuint)blitUv_, 2, GL_FLOAT, GL_FALSE,
                           4 * sizeof(float), (void*)(2 * sizeof(float)));
-    drawQuad(0, 0, (float)width_, (float)height_, 0, 1, 1, 0);
+    drawQuad((float)blitRect.x, (float)blitRect.y, (float)blitRect.x1(),
+             (float)blitRect.y1(), (float)blitRect.x / (float)width_,
+             1.0f - (float)blitRect.y / (float)height_,
+             (float)blitRect.x1() / (float)width_,
+             1.0f - (float)blitRect.y1() / (float)height_);
     glDisableVertexAttribArray((GLuint)blitPos_);
     glDisableVertexAttribArray((GLuint)blitUv_);
     glBindTexture(GL_TEXTURE_2D, 0);
@@ -1322,15 +1460,53 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
   }
   EGLDisplay dpy = (EGLDisplay)eglDisplay_;
   EGLSurface surf = (EGLSurface)eglSurface_;
-  if (!eglSwapBuffers(dpy, surf)) {
+  // Partial wl_surface damage on commit: the swap commits, so the
+  // damage must be recorded first. The rect is the true changed
+  // region in every path (partial redraw, fullscreen blit of a
+  // partial frame, legacy full redraw) — the compositor can limit
+  // its composite to it. Full-damage frames damage the whole
+  // surface, exactly as before.
+  if (surface_)
+    wl_surface_damage_buffer(surface_, dmg.rect.x, dmg.rect.y,
+                             dmg.rect.w, dmg.rect.h);
+  bool swapped = false;
+  if (partialBlit && swapWithDamageFn_) {
+    using SwapWithDamageFn =
+        EGLBoolean (*)(EGLDisplay, EGLSurface, const EGLint*, EGLint);
+    // EGL damage rects use a bottom-left origin (glScissor space).
+    EGLint rects[4] = {dmg.rect.x, height_ - dmg.rect.y1(), dmg.rect.w,
+                       dmg.rect.h};
+    swapped = reinterpret_cast<SwapWithDamageFn>(swapWithDamageFn_)(
+                  dpy, surf, rects, 1) == EGL_TRUE;
+  } else {
+    swapped = eglSwapBuffers(dpy, surf) == EGL_TRUE;
+  }
+  damageClipActive_ = false;
+  if (!swapped) {
     logLine("GENESIS eglSwapBuffers failed (0x%x)", eglGetError());
+    invalidateDamage();
     return false;
   }
   GLenum err = glGetError();
   if (err != GL_NO_ERROR) {
     logLine("GENESIS GL error after present: 0x%x", err);
+    invalidateDamage();
     return false;
   }
+  // The swapped frame is the new retained truth.
+  prevOps_ = ops;
+  prevBg_ = bg;
+  hasPrev_ = true;
+  forceFullNext_ = false;
+  retainedValid_ = linear;
+  statFrames_++;
+  statDamageArea_ += dmg.rect.area();
+  statPresentMs_ += nowMs() - presentStartMs;
+  if (dmg.full)
+    statFull_++;
+  else
+    statPartial_++;
+  logDamageStats(nowMs());
   presents_++;
   long long now = nowMs();
   if (fpsWindowStartMs_ == 0)
@@ -1383,6 +1559,8 @@ bool GenesisPresenter::init(wl_display*, wl_surface*, int, int) {
 void GenesisPresenter::resize(int, int) {}
 
 void GenesisPresenter::shutdown() {}
+
+void GenesisPresenter::invalidateDamage() {}
 
 void GenesisPresenter::maybeLogFps() {}
 

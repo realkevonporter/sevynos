@@ -857,6 +857,23 @@ class Wayland {
   bool havePending_ = false;
   std::vector<DrawOp> pendingOps_;
   uint32_t pendingBg_ = 0;
+  // Damage-limited present (2026-12-14): the last frame actually
+  // committed, whichever path presented it, so doPresent can diff
+  // the next frame against it (damage::compute in
+  // genesis-presenter.h). forceFullPresent_ is set whenever the
+  // committed-buffer truth breaks — detach, remap, re-home,
+  // resize — so an identical-ops present after one of those still
+  // commits a full frame instead of being skipped as unchanged.
+  // bufferDamage_[i] accumulates the damage a CPU SHM buffer has
+  // missed since it was last painted (the buffers alternate, and
+  // GPU presents skip them entirely); bufferValid_[i] is false
+  // until the buffer has been painted at the current size.
+  std::vector<DrawOp> prevPresentedOps_;
+  uint32_t prevPresentedBg_ = 0;
+  bool hasPrevPresented_ = false;
+  bool forceFullPresent_ = true;
+  damage::Rect bufferDamage_[2];
+  bool bufferValid_[2] = {false, false};
   // Live camera preview: whether the last present held a
   // live-frame op (camera or video), and the frame sequence it was
   // painted with (0 = none yet). maybeRepaintLiveImage() re-presents

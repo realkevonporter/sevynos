@@ -3816,5 +3816,55 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     },
   );
 
+  // --- static-subtree op cache (damage-limited present) ----------
+  // A present with no tree change replays cached ops for static
+  // subtrees (identical ops out, cache hits recorded); a changed
+  // tree re-emits and never serves stale ops.
+  function CacheApp(props) {
+    return h(
+      "View",
+      {
+        style: {
+          width: 1024,
+          height: 768,
+          flexDirection: "column",
+          backgroundColor: "#0b0b0f",
+        },
+      },
+      h(
+        "View",
+        { style: { height: 48, backgroundColor: "#15151c" } },
+        h("Text", { style: { fontSize: 16, color: "#ffffff" } }, props.label),
+      ),
+      h("TextInput", {
+        value: props.value,
+        style: { height: 32, fontSize: 14, color: "#fff" },
+      }),
+    );
+  }
+  renderer.update(h(CacheApp, { label: "static-label", value: "abc" }));
+  const firstOps = JSON.stringify(lastPresent().ops);
+  renderer._resetOpsCacheStats();
+  renderer._presentRoot();
+  check("op cache: unchanged present replays cached static ops", () => {
+    assert.equal(JSON.stringify(lastPresent().ops), firstOps);
+    const stats = renderer._opsCacheStats();
+    assert.ok(stats.hits > 0, "static subtree cache hit, got " + JSON.stringify(stats));
+  });
+  renderer.update(h(CacheApp, { label: "changed-label", value: "abcd" }));
+  check("op cache: changed tree re-emits, never stale", () => {
+    const texts = lastPresent().ops.filter((o) => o.type === "text");
+    assert.ok(texts.some((o) => o.text === "changed-label"));
+    assert.ok(!texts.some((o) => o.text === "static-label"));
+    assert.ok(texts.some((o) => o.text === "abcd"));
+  });
+  renderer._resetOpsCacheStats();
+  renderer._presentRoot();
+  check("op cache: volatile TextInput subtree still presents correctly", () => {
+    const texts = lastPresent().ops.filter((o) => o.type === "text");
+    assert.ok(texts.some((o) => o.text === "changed-label"));
+    assert.ok(texts.some((o) => o.text === "abcd"));
+  });
+
   console.log(`\n${passed} renderer checks passed`);
 })();

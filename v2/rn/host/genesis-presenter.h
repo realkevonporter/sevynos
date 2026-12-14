@@ -28,6 +28,8 @@
 // process — a GPU failure can never brick the desktop.
 #pragma once
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -38,6 +40,264 @@
 #include "painter.h"
 
 namespace sevyn {
+
+// ------------------------------------------------------------------
+// Damage-limited present (dock-drag choppiness, 2026-12-14).
+//
+// The shell is one fullscreen layer surface, so a dock icon moving
+// a few pixels used to cost a fullscreen clear, a full op replay, a
+// fullscreen gamma blit and a fullscreen composite — in series with
+// a vsync-blocking swap, on both the GF65 and the 2012 MacBook Pro.
+// The fix is retained-frame damage tracking, the way every mature
+// compositor client does it:
+//
+//   * Diff the new op list against the previously presented one.
+//     Every changed op damages the union of its OLD and NEW bounds
+//     (the icon's previous position must be repainted away, not
+//     just its new one painted), expanded by kEffectPadPx so AA
+//     fringes, focus rings, glow/shadow spill and any other paint
+//     that reaches past the op's nominal box are inside the damage.
+//     DrawOps carry final, already-transformed bounds (the renderer
+//     bakes layout/transforms into x/y/w/h; there is no shadow or
+//     transform field on the op), so the pad is the conservative
+//     cover for everything that paints outside the box.
+//   * Live-frame ops (camera/video/map/web) damage their bounds on
+//     every present: their content changes without the op changing.
+//   * ANY doubt is a full-damage frame: no previous frame, a
+//     background change (theme/wallpaper base), a changed clip op
+//     (content under a moved clip can change anywhere inside it),
+//     a non-finite or negative-size op, or damage covering more
+//     than kFullAreaPercent of the surface (a wallpaper/theme/
+//     window/animation change that big is cheaper done whole, and
+//     a diff that big usually means the index-wise diff lost sync
+//     after an insertion/removal shifted the list).
+//   * The retained linear FBO is then scissor-cleared and only the
+//     ops intersecting the damage are replayed, in original order,
+//     under a scissor equal to the damage — painter's algorithm
+//     reproduced exactly inside the dirty rect, untouched pixels
+//     outside it. The gamma blit and the wl_surface damage are
+//     limited to the same rect where the platform allows it (see
+//     present() in the .cc for the swap-behaviour rules).
+//
+// This namespace is header-only and GL-free so the unit test
+// (test-damage-present.cc) drives the exact code the presenter and
+// the CPU painter path share.
+namespace damage {
+
+// Conservative expansion around every changed op's bounds: covers
+// the ~1.5px SDF AA fringe, the 2px focus ring the renderer emits
+// OUTSIDE a focused box (already its own ops, but cheap to cover),
+// glyph bearing overhang, and glow/shadow spill from any future op
+// that paints past its box. 16px keeps a dock tile's damage local
+// while staying well clear of every effect the painters produce.
+constexpr int kEffectPadPx = 16;
+// Damage past this share of the surface presents as a full frame.
+constexpr int kFullAreaPercent = 60;
+
+struct Rect {
+  int x = 0, y = 0, w = 0, h = 0;
+  bool empty() const { return w <= 0 || h <= 0; }
+  int x1() const { return x + w; }
+  int y1() const { return y + h; }
+  long long area() const { return empty() ? 0 : (long long)w * h; }
+  bool operator==(const Rect& o) const {
+    return x == o.x && y == o.y && w == o.w && h == o.h;
+  }
+  bool operator!=(const Rect& o) const { return !(*this == o); }
+};
+
+inline Rect clipRect(Rect r, int width, int height) {
+  int x0 = std::max(0, r.x), y0 = std::max(0, r.y);
+  int x1 = std::min(width, r.x1()), y1 = std::min(height, r.y1());
+  if (x1 <= x0 || y1 <= y0)
+    return Rect{};
+  return Rect{x0, y0, x1 - x0, y1 - y0};
+}
+
+inline Rect unionRect(Rect a, Rect b) {
+  if (a.empty())
+    return b;
+  if (b.empty())
+    return a;
+  int x0 = std::min(a.x, b.x), y0 = std::min(a.y, b.y);
+  int x1 = std::max(a.x1(), b.x1()), y1 = std::max(a.y1(), b.y1());
+  return Rect{x0, y0, x1 - x0, y1 - y0};
+}
+
+inline Rect expandRect(Rect r, int pad) {
+  if (r.empty() || pad <= 0)
+    return r;
+  return Rect{r.x - pad, r.y - pad, r.w + 2 * pad, r.h + 2 * pad};
+}
+
+inline bool intersects(Rect a, Rect b) {
+  return !a.empty() && !b.empty() && a.x < b.x1() && b.x < a.x1() &&
+         a.y < b.y1() && b.y < a.y1();
+}
+
+inline bool isLive(DrawOp::Kind kind) {
+  return kind == DrawOp::Kind::LiveImage ||
+         kind == DrawOp::Kind::LiveVideoImage ||
+         kind == DrawOp::Kind::MapFrame ||
+         kind == DrawOp::Kind::WebFrame;
+}
+
+inline bool isClip(DrawOp::Kind kind) {
+  return kind == DrawOp::Kind::PushClip ||
+         kind == DrawOp::Kind::PopClip;
+}
+
+// The pixels an op can touch, expanded by `pad`. Text height takes
+// the wrapped line count into account (the box height can be one
+// line while the text paints several); text width is the box width
+// (glyph overhang rides the pad). PopClip paints nothing.
+inline Rect opBounds(const DrawOp& op, int pad) {
+  if (op.kind == DrawOp::Kind::PopClip)
+    return Rect{};
+  float h = op.h;
+  if (op.kind == DrawOp::Kind::Text) {
+    float lineH = op.lineHeight > 0 ? op.lineHeight : op.fontSize * 1.25f;
+    int lines = 1;
+    for (char c : op.text)
+      if (c == '\n')
+        lines++;
+    h = std::max(h, lineH * (float)lines);
+  }
+  Rect r{(int)std::floor(op.x), (int)std::floor(op.y),
+         (int)std::ceil(op.x + op.w) - (int)std::floor(op.x),
+         (int)std::ceil(op.y + h) - (int)std::floor(op.y)};
+  if (r.w <= 0 || r.h <= 0)
+    return Rect{};
+  return expandRect(r, pad);
+}
+
+// Exact op equality: every field that can change a pixel. nodeId is
+// hit-testing only and deliberately excluded — a re-tagged pressable
+// paints identically.
+inline bool opsEqual(const DrawOp& a, const DrawOp& b) {
+  if (a.kind != b.kind || a.x != b.x || a.y != b.y || a.w != b.w ||
+      a.h != b.h || a.color != b.color || a.radius != b.radius ||
+      a.gradientAngleDeg != b.gradientAngleDeg || a.text != b.text ||
+      a.fontSize != b.fontSize || a.fontBold != b.fontBold ||
+      a.lineHeight != b.lineHeight ||
+      a.letterSpacing != b.letterSpacing || a.fontMono != b.fontMono ||
+      a.fontFamily != b.fontFamily || a.align != b.align ||
+      a.asset != b.asset || a.cover != b.cover)
+    return false;
+  if (a.gradientStops.size() != b.gradientStops.size())
+    return false;
+  for (size_t i = 0; i < a.gradientStops.size(); i++) {
+    if (a.gradientStops[i].color != b.gradientStops[i].color ||
+        a.gradientStops[i].position != b.gradientStops[i].position)
+      return false;
+  }
+  return true;
+}
+
+inline bool opValid(const DrawOp& op) {
+  return std::isfinite(op.x) && std::isfinite(op.y) &&
+         std::isfinite(op.w) && std::isfinite(op.h) &&
+         std::isfinite(op.radius) && std::isfinite(op.fontSize) &&
+         std::isfinite(op.lineHeight) && op.w >= 0 && op.h >= 0;
+}
+
+enum class FullReason {
+  None,
+  NoPrevious,   // first frame / after invalidation (resize, remap…)
+  Background,   // bg colour changed (theme/wallpaper base)
+  ClipChange,   // a clip op changed — anything under it may differ
+  InvalidOp,    // non-finite / negative-size op — never guess
+  AreaThreshold, // damage too big to be worth limiting
+  Forced,       // caller demanded a full frame
+};
+
+inline const char* reasonName(FullReason r) {
+  switch (r) {
+    case FullReason::None: return "partial";
+    case FullReason::NoPrevious: return "no-previous";
+    case FullReason::Background: return "background";
+    case FullReason::ClipChange: return "clip-change";
+    case FullReason::InvalidOp: return "invalid-op";
+    case FullReason::AreaThreshold: return "area-threshold";
+    case FullReason::Forced: return "forced";
+  }
+  return "?";
+}
+
+struct Result {
+  Rect rect; // clipped to the surface; the whole surface when full
+  bool full = false;
+  FullReason reason = FullReason::None;
+  int changedOps = 0;
+  bool empty() const { return !full && rect.empty(); }
+};
+
+// Diff `ops`/`bg` against the previously presented frame and return
+// the damage. `hasPrev` false (or forceFull) is always full. An
+// empty result means the frame is pixel-identical to the previous
+// one and the present may be skipped entirely.
+inline Result compute(const std::vector<DrawOp>& prevOps, bool hasPrev,
+                      uint32_t prevBg, const std::vector<DrawOp>& ops,
+                      uint32_t bg, int width, int height,
+                      bool forceFull) {
+  Result out;
+  Rect surface{0, 0, width, height};
+  auto full = [&](FullReason reason) {
+    out.rect = surface;
+    out.full = true;
+    out.reason = reason;
+    return out;
+  };
+  if (width <= 0 || height <= 0)
+    return full(FullReason::InvalidOp);
+  if (forceFull)
+    return full(FullReason::Forced);
+  if (!hasPrev)
+    return full(FullReason::NoPrevious);
+  if (bg != prevBg)
+    return full(FullReason::Background);
+  Rect dirty;
+  size_t n = std::max(prevOps.size(), ops.size());
+  for (size_t i = 0; i < n; i++) {
+    const DrawOp* prev = i < prevOps.size() ? &prevOps[i] : nullptr;
+    const DrawOp* next = i < ops.size() ? &ops[i] : nullptr;
+    if ((prev && !opValid(*prev)) || (next && !opValid(*next)))
+      return full(FullReason::InvalidOp);
+    bool changed = !prev || !next || !opsEqual(*prev, *next);
+    if (changed) {
+      out.changedOps++;
+      // A changed clip can alter every pixel under it, not just
+      // its own bounds — never limit damage across a clip change.
+      if ((prev && isClip(prev->kind)) || (next && isClip(next->kind)))
+        return full(FullReason::ClipChange);
+      if (prev)
+        dirty = unionRect(dirty, opBounds(*prev, kEffectPadPx));
+      if (next)
+        dirty = unionRect(dirty, opBounds(*next, kEffectPadPx));
+    } else if (next && isLive(next->kind)) {
+      // Same op, new frame content underneath it.
+      dirty = unionRect(dirty, opBounds(*next, kEffectPadPx));
+    }
+  }
+  out.rect = clipRect(dirty, width, height);
+  if (!out.rect.empty() &&
+      out.rect.area() * 100 > surface.area() * kFullAreaPercent)
+    return full(FullReason::AreaThreshold);
+  return out;
+}
+
+// Should this op be replayed into the damage rect? Clip ops always
+// replay (the clip stack must be reconstructed exactly); every
+// other op replays when its expanded bounds reach the damage —
+// an op that only spills into the damage via its AA/glow fringe
+// still has to repaint that fringe.
+inline bool opIntersectsDamage(const DrawOp& op, Rect dirty) {
+  if (isClip(op.kind))
+    return true;
+  return intersects(opBounds(op, kEffectPadPx), dirty);
+}
+
+} // namespace damage
 
 class GenesisPresenter {
  public:
@@ -60,11 +320,26 @@ class GenesisPresenter {
   // wl_surface; a later present re-inits on the new one).
   void shutdown();
 
-  // Render one frame: clear to bg, draw ops, eglSwapBuffers.
+  // Render one frame, damage-limited: diff against the previous
+  // frame (see the damage namespace above), scissor-clear and
+  // replay only the dirty region of the retained linear FBO, blit
+  // and damage only that region where the platform allows, then
+  // swap. A pixel-identical frame skips GL and the swap entirely
+  // (lastPresentSkipped()). Any doubt presents a full frame.
   // Returns false if the GL context is lost — the caller must fall
   // back to the CPU painter permanently.
   bool present(const std::vector<DrawOp>& ops, uint32_t bg,
                Painter& textSource);
+  // The retained frame can no longer be trusted (surface detached,
+  // remapped, resized, overlay hidden/shown): the next present is
+  // a full frame even if the ops are unchanged. Without this an
+  // identical-ops present after a detach would skip the swap and
+  // the surface would stay buffer-less.
+  void invalidateDamage();
+  // Damage of the most recent present (for the caller's logging /
+  // frame-callback pacing) and whether it was skipped as identical.
+  const damage::Result& lastDamage() const { return lastDamage_; }
+  bool lastPresentSkipped() const { return lastPresentSkipped_; }
   // Evaluate the fps sample window from the host main-loop tick.
   // The window's time bound is otherwise checked only inside
   // present(), and the shell presents on state changes only — on an
@@ -243,6 +518,41 @@ class GenesisPresenter {
   long long fpsWindowPresents_ = 0;
   double fps_ = 0;
   bool fpsLogged_ = false;
+
+  // Damage-limited present state. prevOps_/prevBg_ are the last
+  // frame actually swapped; retainedValid_ says the gamma FBO
+  // still holds that frame pixel-for-pixel (only then may a
+  // partial present scissor-clear/replay into it — the legacy
+  // direct path has no retained surface, so it always redraws
+  // whole and only the wl_surface damage is limited).
+  // damageClip_ is the active damage scissor applyClip() must
+  // intersect every clip with, so a replayed op can never paint
+  // (or double-blend a translucent fringe) outside the dirty rect.
+  std::vector<DrawOp> prevOps_;
+  uint32_t prevBg_ = 0;
+  bool hasPrev_ = false;
+  bool retainedValid_ = false;
+  bool forceFullNext_ = true;
+  damage::Rect damageClip_;
+  bool damageClipActive_ = false;
+  damage::Result lastDamage_;
+  bool lastPresentSkipped_ = false;
+  // Partial-blit capability, probed at init: swap-with-damage
+  // (EGL_KHR/EXT_swap_buffers_with_damage) lets the driver keep
+  // everything outside the damage; buffer-age (EGL_EXT_buffer_age)
+  // reporting age 1 says the back buffer already holds the
+  // previous frame. With neither, the window back buffer outside
+  // a partial blit would be undefined, so the blit stays
+  // fullscreen from the retained FBO (the op replay — the
+  // expensive part — is still damage-limited, and the
+  // wl_surface damage still tells the compositor the truth).
+  void* swapWithDamageFn_ = nullptr;
+  void* bufferAgeFn_ = nullptr;
+  // Bounded damage/frame-timing logging: aggregates since the
+  // last log line, emitted at most every 5 s while frames flow.
+  long long damageLogLastMs_ = 0;
+  long long statPartial_ = 0, statFull_ = 0, statSkipped_ = 0;
+  long long statDamageArea_ = 0, statPresentMs_ = 0, statFrames_ = 0;
 };
 
 } // namespace sevyn

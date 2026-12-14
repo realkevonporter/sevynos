@@ -190,35 +190,24 @@ export function useReorderDrag(options: ReorderDragOptions): ReorderDragHandle {
   const optionsRef = React.useRef(options);
   optionsRef.current = options;
 
-  // Synchronous motion throttle: pointer motion arrives faster than
-  // a present completes (each present ends in a vsync-blocking
-  // eglSwapBuffers, so one present costs up to a frame when motion
-  // outruns the refresh rate), so rendering every motion renders
-  // stale positions and the icon trails the pointer — the dispatch
-  // loop falls behind by the queue depth. Render at most once per
-  // ~16ms, synchronously in the move handler, with the freshest
-  // recorded position: the handler returns true exactly when it
-  // changed state, so the renderer flushes + presents in the same
-  // dispatch. Motions inside the window only record the latest
-  // position and return false, so no present is spent on them. This
-  // must stay synchronous — the previous setTimeout(flushDrag, 0)
-  // coalescing never presented on the real host (the float is the
-  // only shell visual that depended on the async scheduler leg, and
-  // it never landed), while the drop kept working on the synchronous
-  // path. Only the render is throttled — the threshold math below
-  // still runs per motion, and the drop still uses the live release
-  // coordinates.
-  //
-  // No tail flush: a throttled motion renders on the next delivered
-  // motion past the window, or on release — the up handler commits
-  // the latest recorded position synchronously before the drop, so
-  // the visual and the drop always agree. The old setTimeout tail
-  // flush is deleted: it rode the same async timer leg that #237
-  // proved never presents on the real host, and the host now
-  // coalesces pointer motion (wayland.cc) so the latest position
-  // is always delivered — a throttled tail is at most one delivered
-  // motion behind, never a frozen burst tail.
-  const lastCommitMsRef = React.useRef(0);
+  // Motion pacing (damage-limited present, 2026-12-14): every
+  // delivered motion commits synchronously with its own position —
+  // no JS throttle. Pacing belongs to the layers that know the
+  // frame clock: Genesis sends wl_pointer.frame after each motion
+  // group, the host coalesces motion to one delivery per frame
+  // (wayland.cc flushPendingMotion, latest position wins), and the
+  // presenter now repaints only the drag's damage rect instead of
+  // the fullscreen shell. The old unaligned 16ms throttle here
+  // could only add latency on top of that: it dropped motions
+  // inside its window with no tail flush, so the icon trailed the
+  // pointer by up to a throttle window and the final position of
+  // a burst rendered late (or on release). Committing every
+  // delivered motion is the tail flush: the last motion of a burst
+  // renders in its own dispatch, and the up handler still commits
+  // the latest recorded position before the drop so the visual
+  // and the drop agree. This must stay synchronous — the
+  // setTimeout(flushDrag, 0) coalescing before the throttle never
+  // presented on the real host (see the git history / #237).
   const latestRef = React.useRef<{ x: number; y: number } | null>(null);
 
   function commitDrag(x: number, y: number): void {
@@ -261,14 +250,6 @@ export function useReorderDrag(options: ReorderDragOptions): ReorderDragHandle {
       ) {
         return false;
       }
-      // The arming motion always commits: the lift is a state
-      // transition, and the recorded position has no deferred flush
-      // — a throttled arming motion means the float never appears
-      // for a short drag burst. Only position updates while already
-      // dragging are throttled to one commit per ~16ms. (Captured
-      // before the assignment below: armed is true exactly when
-      // this motion is the one that starts the drag.)
-      const armed = !s.dragging;
       s.dragging = true;
       // Drag-out: outside every commit zone with the press still
       // held, the caller may hand the drag to Genesis
@@ -284,26 +265,13 @@ export function useReorderDrag(options: ReorderDragOptions): ReorderDragHandle {
         clearVisuals();
         return true;
       }
-      // Record the latest position, then render at most once per
-      // ~16ms, synchronously: the handler returns true only when it
-      // changed state, so the renderer flushes + presents in the
-      // same dispatch. Inside the window the motion only updates
-      // the recorded position — the next motion past the throttle
-      // renders that freshest position.
+      // Commit synchronously with this motion's position: the
+      // handler returns true exactly when it changed state, so the
+      // renderer flushes + presents in the same dispatch. Host
+      // frame coalescing bounds the rate; damage-limited present
+      // bounds the cost. No throttle, no timer, no stale tail.
       latestRef.current = { x: ev.x, y: ev.y };
-      const now = Date.now();
-      if (!armed && now - lastCommitMsRef.current < 16) {
-        // Throttled: the position is recorded above and renders on
-        // the next motion past the window, or on release (the up
-        // handler commits the latest recorded position). No timer:
-        // see the note above.
-        return false;
-      }
-      // Past the window (or the arming motion): commit synchronously
-      // with the freshest recorded position.
-      lastCommitMsRef.current = now;
-      const latest = latestRef.current;
-      commitDrag(latest.x, latest.y);
+      commitDrag(ev.x, ev.y);
       return true;
     });
     const unsubUp = subscribePointerUp((ev) => {
