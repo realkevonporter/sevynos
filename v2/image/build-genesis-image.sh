@@ -294,9 +294,9 @@ for tool in busybox cpio curl gcc g++ pkg-config wayland-scanner python3 zstd mo
   }
 done
 for f in "$SYSROOT/usr/sbin/wpa_supplicant" "$SYSROOT/usr/sbin/wpa_cli" \
-         "$SYSROOT/usr/sbin/iw"; do
+         "$SYSROOT/usr/sbin/iw" "$SYSROOT/usr/bin/b43-fwcutter"; do
   if [ ! -f "$f" ]; then
-    echo "error: missing $f (install wpasupplicant, iw)" >&2
+    echo "error: missing $f (install wpasupplicant, iw, b43-fwcutter)" >&2
     exit 1
   fi
 done
@@ -1213,6 +1213,7 @@ python3 "$ROOT/image/copy-closure.py" \
   "$SYSROOT/usr/sbin/wpa_supplicant:/usr/sbin/wpa_supplicant" \
   "$SYSROOT/usr/sbin/wpa_cli:/usr/sbin/wpa_cli" \
   "$SYSROOT/usr/sbin/iw:/usr/sbin/iw" \
+  "$SYSROOT/usr/bin/b43-fwcutter:/usr/bin/b43-fwcutter" \
   "$SYSROOT/usr/libexec/bluetooth/bluetoothd:/usr/libexec/bluetooth/bluetoothd" \
   "$SYSROOT/usr/bin/bluetoothctl:/usr/bin/bluetoothctl" \
   "$SYSROOT/usr/bin/dbus-daemon:/usr/bin/dbus-daemon" \
@@ -2419,6 +2420,22 @@ else
 fi
 if [ "$APPS_VOLATILE" = "1" ]; then
   : > /run/sevyn-apps-volatile 2>/dev/null || echo "M7 init: WARNING could not write /run/sevyn-apps-volatile"
+fi
+# BCM4331 firmware assistant: extracted firmware persists in
+# /data/firmware/b43 (downloaded on-device; never in the image).
+# Modules insmodded before /data mounted, so b43 probed without
+# firmware — point the loader at /data/firmware and reprobe.
+if [ -n "$DATA_MOUNTED" ] && ls /data/firmware/b43/*.fw >/dev/null 2>&1; then
+  echo /data/firmware > /sys/module/firmware_class/parameters/path 2>/dev/null || true
+  for _pci in /sys/bus/pci/devices/*; do
+    if [ "$(cat "$_pci/vendor" 2>/dev/null)" = "0x14e4" ] && [ "$(cat "$_pci/device" 2>/dev/null)" = "0x4331" ]; then
+      _slot=$(basename "$_pci")
+      echo "$_slot" > "$_pci/driver/unbind" 2>/dev/null || true
+      echo "$_slot" > /sys/bus/pci/drivers_probe 2>/dev/null || true
+      echo "B43 init: reprobed $_slot with /data/firmware"
+      sleep 1
+    fi
+  done
 fi
 # Wi-Fi (M9): start wpa_supplicant when a wireless interface
 # exists, so a saved network associates and the DHCP loop below can

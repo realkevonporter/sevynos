@@ -533,6 +533,12 @@ static void print_usage(FILE *f)
             "  sevyn net wifi forget <ssid> remove a saved network\n"
             "  sevyn net wifi saved        list saved networks\n"
             "  sevyn net wifi on|off       turn the radio on or off\n"
+            "  sevyn net wifi firmware status\n"
+            "                              BCM4331 firmware state\n"
+            "  sevyn net wifi firmware install [--file <tarball>]\n"
+            "                              download + extract the\n"
+            "                              Broadcom firmware this\n"
+            "                              chip needs (2.4 GHz)\n"
             "  sevyn net wifi log [n]      show the last n lines\n"
             "                              (default 200) of the\n"
             "                              supplicant debug log\n"
@@ -14124,6 +14130,292 @@ static int cmd_net_wifi_log(int argc, char **argv)
     return 0;
 }
 
+/* ---- BCM4331 firmware assistant (2026-12-14) ------------------ */
+/* The 2012 MacBook Pro's BCM4331 (14e4:4331) is driven by the
+ * open in-kernel b43 driver, but its firmware is Broadcom-
+ * proprietary: not in linux-firmware and not redistributable,
+ * so SevynOS may not ship it in the image. Like Debian's
+ * firmware-b43-installer, the user's own machine downloads the
+ * Broadcom package (pinned SHA512, mirrors + USB import), the
+ * shipped b43-fwcutter extracts it to /data/firmware/b43
+ * (persistent, never in the image), and the chip is reprobed.
+ * Honest limit: b43 on this chip is 2.4 GHz only, 54 Mbps
+ * g-class, no 802.11n rates. */
+#define B43_FW_SHA512 \
+    "0144894fbbb5e8ebab6c423d9bd0f3249be94f2f468a50b8bf721a3b17f1f" \
+    "6e57467c79e87abc8d136bfc92e701ed046885fead892e9a73efa5217d710311ae9"
+static const char *const B43_FW_URLS[] = {
+    "https://github.com/minios-linux/b43-firmware/releases/download/"
+    "b43-firmware/broadcom-wl-6.30.163.46.tar.bz2",
+    "https://www.lwfinger.com/b43-firmware/"
+    "broadcom-wl-6.30.163.46.tar.bz2",
+    NULL,
+};
+static const char *b43_fw_dir(void)
+{
+    return env_or("SEVYN_B43_FIRMWARE_DIR", "/data/firmware/b43");
+}
+/* PCI slot of a 14e4:4331 device, or 0. Test hook:
+ * SEVYN_SYS_BUS_PCI points at a fake tree. */
+static int b43_chip_slot(char *slot, size_t cap)
+{
+    DIR *d = opendir(env_or("SEVYN_SYS_BUS_PCI", "/sys/bus/pci/devices"));
+    if (!d)
+        return 0;
+    struct dirent *e;
+    int found = 0;
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.')
+            continue;
+        char path[1024], buf[64];
+        int ok = 1;
+        const char *want[2] = { "0x14e4", "0x4331" };
+        const char *leaf[2] = { "vendor", "device" };
+        for (int i = 0; i < 2 && ok; i++) {
+            snprintf(path, sizeof(path), "%s/%s/%s",
+                     env_or("SEVYN_SYS_BUS_PCI", "/sys/bus/pci/devices"),
+                     e->d_name, leaf[i]);
+            FILE *f = fopen(path, "r");
+            if (!f || !fgets(buf, sizeof(buf), f))
+                ok = 0;
+            else {
+                buf[strcspn(buf, " \t\r\n")] = '\0';
+                if (strcasecmp(buf, want[i]) != 0)
+                    ok = 0;
+            }
+            if (f)
+                fclose(f);
+        }
+        if (ok && snprintf(slot, cap, "%s", e->d_name) < (int)cap) {
+            found = 1;
+            break;
+        }
+    }
+    closedir(d);
+    return found;
+}
+static int b43_firmware_installed(void)
+{
+    DIR *d = opendir(b43_fw_dir());
+    if (!d)
+        return 0;
+    struct dirent *e;
+    int found = 0;
+    while ((e = readdir(d)) != NULL) {
+        size_t n = strlen(e->d_name);
+        if (n > 3 && strcmp(e->d_name + n - 3, ".fw") == 0) {
+            found = 1;
+            break;
+        }
+    }
+    closedir(d);
+    return found;
+}
+static int cmd_net_wifi_firmware_status(void)
+{
+    char slot[64] = "";
+    int chip = b43_chip_slot(slot, sizeof(slot));
+    int fw = b43_firmware_installed();
+    char iface[IFNAMSIZ] = "";
+    int has_iface = wifi_iface(iface, sizeof(iface));
+    printf("chip=%s slot=%s firmware=%s iface=%s needs_download=%s\n",
+           chip ? "bcm4331" : "none", chip ? slot : "none",
+           fw ? "installed" : "missing", has_iface ? iface : "none",
+           (chip && !fw) ? "yes" : "no");
+    if (chip && !fw)
+        printf("Wi-Fi needs a Broadcom firmware download (2.4 GHz "
+               "only on this chip). Run: sevyn net wifi firmware "
+               "install\n");
+    return 0;
+}
+static int b43_sha512_file(const char *path, char hex[129])
+{
+    FILE *f = fopen(path, "rb");
+    if (!f)
+        return -1;
+    EVP_MD_CTX *md = EVP_MD_CTX_new();
+    if (!md || EVP_DigestInit_ex(md, EVP_sha512(), NULL) != 1) {
+        if (md)
+            EVP_MD_CTX_free(md);
+        fclose(f);
+        return -1;
+    }
+    unsigned char buf[65536];
+    size_t n;
+    int rc = 0;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0)
+        if (EVP_DigestUpdate(md, buf, n) != 1)
+            rc = -1;
+    if (ferror(f))
+        rc = -1;
+    unsigned char digest[64];
+    unsigned int dlen = 0;
+    if (rc == 0 && EVP_DigestFinal_ex(md, digest, &dlen) != 1)
+        rc = -1;
+    EVP_MD_CTX_free(md);
+    fclose(f);
+    if (rc != 0)
+        return -1;
+    ai_relay_hex(digest, dlen, hex);
+    return 0;
+}
+/* Point the kernel firmware loader at /data/firmware and reprobe
+ * the chip so b43 retries with firmware present. Best-effort:
+ * on the test harness these sysfs writes simply fail. */
+static void b43_reprobe(const char *slot)
+{
+    const char *fwroot = env_or("SEVYN_FIRMWARE_ROOT", "/data/firmware");
+    FILE *f = fopen(env_or("SEVYN_FW_CLASS_PATH",
+                           "/sys/module/firmware_class/parameters/path"),
+                    "w");
+    if (f) {
+        fprintf(f, "%s", fwroot);
+        fclose(f);
+    }
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s/driver/unbind",
+             env_or("SEVYN_SYS_BUS_PCI", "/sys/bus/pci/devices"), slot);
+    f = fopen(path, "w");
+    if (f) {
+        fprintf(f, "%s", slot);
+        fclose(f);
+    }
+    f = fopen(env_or("SEVYN_PCI_DRIVERS_PROBE",
+                     "/sys/bus/pci/drivers_probe"), "w");
+    if (f) {
+        fprintf(f, "%s", slot);
+        fclose(f);
+    }
+}
+static int cmd_net_wifi_firmware_install(int argc, char **argv)
+{
+    const char *file = NULL;
+    for (int i = 5; i < argc; i++) {
+        if (strcmp(argv[i], "--file") == 0 && i + 1 < argc)
+            file = argv[++i];
+        else
+            return usage();
+    }
+    char slot[64] = "";
+    if (!b43_chip_slot(slot, sizeof(slot))) {
+        fprintf(stderr, "error: no BCM4331 Wi-Fi chip on this "
+                        "device; nothing to install\n");
+        return 1;
+    }
+    if (b43_firmware_installed()) {
+        printf("firmware already installed in %s\n", b43_fw_dir());
+        b43_reprobe(slot);
+        return 0;
+    }
+    char tarball[1024];
+    int downloaded = 0;
+    if (file) {
+        snprintf(tarball, sizeof(tarball), "%s", file);
+    } else {
+        snprintf(tarball, sizeof(tarball),
+                 "%s/broadcom-wl-6.30.163.46.tar.bz2",
+                 env_or("SEVYN_FIRMWARE_ROOT", "/data/firmware"));
+        if (ai_mkdir_p(env_or("SEVYN_FIRMWARE_ROOT",
+                              "/data/firmware")) != 0) {
+            fprintf(stderr, "error: cannot create firmware dir\n");
+            return 1;
+        }
+        const char *override = getenv("SEVYN_B43_FIRMWARE_URL");
+        for (int i = 0; !downloaded; i++) {
+            const char *url = override ? override : B43_FW_URLS[i];
+            if (!url)
+                break;
+            printf("downloading Broadcom firmware package...\n");
+            fflush(stdout);
+            char *dl_argv[] = { "sevyn", "net", "download",
+                                "--method", "GET", (char *)url,
+                                "--out", tarball, NULL };
+            if (cmd_net_download(9, dl_argv) == 0)
+                downloaded = 1;
+            if (override)
+                break;
+        }
+        if (!downloaded) {
+            fprintf(stderr,
+                    "error: firmware download failed (ethernet "
+                    "connected?). Or copy "
+                    "broadcom-wl-6.30.163.46.tar.bz2 to the device "
+                    "and run: sevyn net wifi firmware install "
+                    "--file <path>\n");
+            return 1;
+        }
+    }
+    char hex[129] = "";
+    const char *want = env_or("SEVYN_B43_FIRMWARE_SHA512",
+                              B43_FW_SHA512);
+    if (b43_sha512_file(tarball, hex) != 0 ||
+        strcasecmp(hex, want) != 0) {
+        fprintf(stderr,
+                "error: firmware package checksum mismatch; "
+                "refusing to extract\n");
+        if (downloaded)
+            unlink(tarball);
+        return 1;
+    }
+    printf("checksum verified; extracting firmware...\n");
+    char work[1024];
+    snprintf(work, sizeof(work), "%s/.b43-extract-%d",
+             env_or("SEVYN_FIRMWARE_ROOT", "/data/firmware"),
+             (int)getpid());
+    if (ai_mkdir_p(work) != 0 || ai_mkdir_p(b43_fw_dir()) != 0) {
+        fprintf(stderr, "error: cannot create firmware dirs\n");
+        return 1;
+    }
+    char *tar_argv[] = { (char *)env_or("SEVYN_BUSYBOX", "/bin/busybox"),
+                         "tar", "-xjf", tarball, "-C", work, NULL };
+    char *out = NULL;
+    int rc = run_capture(tar_argv, &out);
+    free(out);
+    if (rc != 0) {
+        fprintf(stderr, "error: could not unpack firmware package\n");
+        return 1;
+    }
+    char wl[1200];
+    snprintf(wl, sizeof(wl), "%s/broadcom-wl-6.30.163.46/linux/"
+                             "wl_apsta.o", work);
+    char *cut_argv[] = {
+        (char *)env_or("SEVYN_B43_FWCUTTER", "/usr/bin/b43-fwcutter"),
+        "-w", (char *)b43_fw_dir(), wl, NULL
+    };
+    rc = run_capture(cut_argv, &out);
+    free(out);
+    if (rc != 0 || !b43_firmware_installed()) {
+        fprintf(stderr,
+                "error: firmware extraction failed (b43-fwcutter "
+                "missing or package layout changed)\n");
+        return 1;
+    }
+    if (downloaded)
+        unlink(tarball);
+    b43_reprobe(slot);
+    char iface[IFNAMSIZ] = "";
+    for (int i = 0; i < 50 && !wifi_iface(iface, sizeof(iface)); i++) {
+        struct timespec ts = { 0, 100000000 };
+        nanosleep(&ts, NULL);
+    }
+    if (iface[0])
+        printf("Wi-Fi firmware installed; interface %s is up. "
+               "Scan in Settings > Wi-Fi (2.4 GHz only).\n", iface);
+    else
+        printf("Wi-Fi firmware installed in %s. If no interface "
+               "appears, restart and check Settings > Wi-Fi.\n",
+               b43_fw_dir());
+    return 0;
+}
+static int cmd_net_wifi_firmware(int argc, char **argv)
+{
+    if (argc >= 5 && strcmp(argv[4], "status") == 0 && argc == 5)
+        return cmd_net_wifi_firmware_status();
+    if (argc >= 5 && strcmp(argv[4], "install") == 0)
+        return cmd_net_wifi_firmware_install(argc, argv);
+    return usage();
+}
+
 static int cmd_net_wifi(int argc, char **argv)
 {
     if (argc < 4)
@@ -14167,6 +14459,8 @@ static int cmd_net_wifi(int argc, char **argv)
     }
     if (strcmp(argv[3], "log") == 0)
         return cmd_net_wifi_log(argc, argv);
+    if (strcmp(argv[3], "firmware") == 0)
+        return cmd_net_wifi_firmware(argc, argv);
     return usage();
 }
 
