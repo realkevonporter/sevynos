@@ -8,7 +8,12 @@ With --curated (the Genesis/nightly image only), also stage the
 curated multi-vendor driver firmware in CURATED below: the common
 Wi-Fi/Bluetooth/GPU/audio families a generic laptop might carry,
 sized to fit the ESP budget guard's headroom (full linux-firmware
-is ~670 MB and cannot ship). Curated entries are OPTIONAL — a
+is ~670 MB and cannot ship). Mac entries (2026-12-14): b43/
+b43legacy firmware and the BCM20702 Bluetooth .hcd are NOT in
+linux-firmware and may not be redistributed (Broadcom/Apple
+extracted) — they stage only if the build sysroot already has
+them, and warn otherwise; the drivers ship either way. Curated
+entries are OPTIONAL — a
 pattern that matches nothing warns and the build continues, so a
 linux-firmware rename degrades one driver family instead of
 breaking the nightly. The GF65 REQUIRED set above stays required.
@@ -173,6 +178,35 @@ CURATED = [
     ("all", "intel/sof-tplg/sof-cnl*.tplg*"),
     # Realtek wired NIC PHY firmware.
     ("dir", "rtl_nic"),
+    # --- Mac support (2026-12-14, mid-2012 15" MacBook Pro) ---
+    # b43/b43legacy Wi-Fi firmware (BCM4331 and older): NOT in
+    # linux-firmware, Broadcom-proprietary, extracted via
+    # b43-fwcutter; distros may not redistribute it. Stages only
+    # if the build sysroot already carries an extracted copy;
+    # warns (never fails) otherwise. Driver ships regardless.
+    ("dir", "b43"),
+    ("dir", "b43legacy"),
+    # Broadcom Bluetooth patch files (BCM20702 in the 2012 MBP):
+    # Apple/Windows-extracted .hcd, not in linux-firmware for
+    # Apple IDs; stage any that the sysroot does carry.
+    ("all", "brcm/BCM20702*.hcd*"),
+    ("all", "brcm/BCM20703*.hcd*"),
+    ("all", "brcm/BCM43142*.hcd*"),
+    # Later MacBook Wi-Fi (BCM4360, 2013-15): firmware is
+    # Apple-extracted and usually absent; stage if present.
+    ("all", "brcm/brcmfmac4360-pcie*"),
+    ("all", "brcm/brcmfmac4352-pcie*"),
+    # tg3 wired ethernet (Unibody BCM57765) TSO firmware.
+    ("dir", "tg3"),
+    # nouveau Kepler (GT 650M = GK107/NVE7) firmware.
+    ("all", "nouveau/nve7_*"),
+    # radeon firmware for 2011-13 AMD-GPU Macs (BARTS/TURKS =
+    # 2011 MBP, TAHITI/PITCAIRN/VERDE = 2012-13 iMac/Mac Pro).
+    ("all", "radeon/BARTS_*"),
+    ("all", "radeon/TURKS_*"),
+    ("all", "radeon/TAHITI_*"),
+    ("all", "radeon/PITCAIRN_*"),
+    ("all", "radeon/VERDE_*"),
 ]
 
 
