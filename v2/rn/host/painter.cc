@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
@@ -299,6 +300,58 @@ constexpr CodepointRange kEmojiPresentation[] = {
     {0x1FAEF, 0x1FAFA},
 };
 
+// Emoji sequence modifiers (blank-emoji hardening, 2026-12-14):
+// codepoints that only modify a neighbouring base glyph and must
+// never render (or advance) on their own — variation selectors
+// (VS15 U+FE0E / VS16 U+FE0F and the rest of both VS blocks), the
+// joiners (ZWJ U+200D / ZWNJ U+200C), skin-tone modifiers
+// (U+1F3FB..U+1F3FF, which sit inside the emoji-presentation table
+// above and used to render as a second colour blob after the base),
+// the combining keycap (U+20E3), and tag characters
+// (U+E0020..U+E007F, subdivision flags). The painter has no sequence
+// shaping yet, so a sequence renders as its base glyph(s) —
+// 👨‍👩‍👧 as three people, 👍🏽 as 👍, 1️⃣ as 1, 🏴󠁧󠁢󠁥󠁮󠁧󠁿 as 🏴 —
+// which is non-blank and readable instead of blank or doubled.
+// VS16/VS15 additionally steer the base glyph's face choice: the
+// text loops (measureTextWidth / drawText) peek for them and pass
+// the request to glyphFor in the phase argument's high bits
+// (bit 2 = VS16, prefer the colour emoji face; bit 3 = VS15,
+// prefer the monochrome text face) — the presenter path, which
+// walks codepoints itself, does not peek yet, so ❤️ is the
+// monochrome DejaVu heart there (non-blank) and the colour heart
+// on the CPU path.
+bool isEmojiSequenceModifier(uint32_t cp) {
+  return cp == 0x200C || cp == 0x200D || cp == 0x20E3 ||
+      (cp >= 0xFE00 && cp <= 0xFE0F) ||
+      (cp >= 0x1F3FB && cp <= 0x1F3FF) ||
+      (cp >= 0xE0020 && cp <= 0xE007F) ||
+      (cp >= 0xE0100 && cp <= 0xE01EF);
+}
+
+// Regional indicators (U+1F1E6..U+1F1FF): flag sequences are pairs
+// of these. The packaged emoji face carries no RI glyphs, so a flag
+// used to render as two zero-width blanks. glyphFor falls back to
+// the corresponding ASCII letter (U+1F1FA U+1F1F8 -> "US") — the
+// country code, non-blank and unambiguous — unless the emoji face
+// grows real RI glyphs, in which case those win.
+bool isRegionalIndicator(uint32_t cp) {
+  return cp >= 0x1F1E6 && cp <= 0x1F1FF;
+}
+
+// Bounded emoji-failure log. A glyph that fails to load is cached,
+// so this fires at most once per (codepoint, size) — but a hostile
+// or broken text run could still name thousands of distinct
+// codepoints, so cap the total. The point is that an emoji failure
+// is never silent again: the host log names the codepoint and the
+// fallback that replaced it.
+void logEmojiFailure(uint32_t cp, const char* what) {
+  static int logged = 0;
+  if (logged >= 64)
+    return;
+  logged++;
+  logLine("PAINTER emoji U+%04X %s", cp, what);
+}
+
 // Binary search: true when cp defaults to emoji presentation.
 bool isEmojiPresentation(uint32_t cp) {
   int lo = 0;
@@ -509,7 +562,8 @@ Painter::Painter(int width, int height) : width_(width), height_(height) {
     const char* emojiPath =
         (emojiEnv && *emojiEnv) ? emojiEnv : kFontEmoji;
     if (!registry_->loadFile(emojiPath, /*isEmoji=*/true))
-      logLine("PAINTER no emoji face at %s (emoji render as blank)",
+      logLine("PAINTER no emoji face at %s (emoji fall back to "
+              "DejaVu / .notdef box)",
               emojiPath);
     fontReady_ = ftFace_ != nullptr;
     if (!fontReady_)
@@ -785,6 +839,15 @@ const Painter::Glyph* Painter::glyphFor(uint32_t cp, float size,
                                         bool bold, bool mono,
                                         const std::string& family,
                                         int phase) {
+  // VS16/VS15 face steering rides in the phase argument's high
+  // bits (see isEmojiSequenceModifier): bit 2 = the next codepoint
+  // was VS16, prefer the colour emoji face for this base; bit 3 =
+  // VS15, prefer the monochrome text face. The low bits stay the
+  // LCD subpixel phase. The glyph cache already distinguishes the
+  // outcomes through its fromEmoji bit, so no key change is needed.
+  const bool vs16Emoji = (phase & 4) != 0;
+  const bool vs15Text = (phase & 8) != 0;
+  phase &= 3;
   // Face selection: (mono, bold) picks one of four faces, falling
   // back toward the proportional regular face when a face failed to
   // load — mono text never measures 0 wide for a missing mono face.
@@ -831,21 +894,35 @@ const Painter::Glyph* Painter::glyphFor(uint32_t cp, float size,
   // falls back to the emoji face when the system face has no glyph —
   // so text symbols the emoji font also covers (U+00A9, U+2600,
   // U+2605, ...) keep rendering as text. A codepoint neither face
-  // has renders as the old empty glyph instead of DejaVu's .notdef
-  // box.
+  // has renders as DejaVu's .notdef box (logged) when it is an
+  // emoji codepoint — never a silent blank — and as the old empty
+  // glyph otherwise. A VS16 after the base (vs16Emoji) promotes it
+  // to the emoji face even when it defaults to text presentation
+  // (❤️); a VS15 demotes it to DejaVu when DejaVu has it.
   FT_Face emojiFace =
       registry_ ? static_cast<FT_Face>(registry_->emojiFace()) : nullptr;
   const bool emojiHas =
       emojiFace != nullptr && FT_Get_Char_Index(emojiFace, cp) != 0;
-  const bool dejaVuHas = FT_Get_Char_Index(face, cp) != 0;
-  const bool fromEmoji =
-      (emojiHas && isEmojiPresentation(cp)) || (!dejaVuHas && emojiHas);
+  // Sequence modifiers render as nothing and advance nothing; the
+  // base glyph carries the sequence (see isEmojiSequenceModifier).
+  const bool sequenceModifier = isEmojiSequenceModifier(cp);
+  // A regional indicator with no emoji glyph renders as its ASCII
+  // letter, so a flag reads as its country code instead of blank.
+  const uint32_t renderCp =
+      (isRegionalIndicator(cp) && !emojiHas)
+          ? (uint32_t)('A' + (cp - 0x1F1E6))
+          : cp;
+  const bool dejaVuHas = FT_Get_Char_Index(face, renderCp) != 0;
+  const bool fromEmoji = !sequenceModifier && emojiHas &&
+      ((isEmojiPresentation(cp) && !vs15Text) || vs16Emoji ||
+       !dejaVuHas);
   // The emoji rule wins over the family face: an icon family naming
   // an emoji-presentation codepoint is a data error, and the emoji
   // face is the platform rule. In practice icon families only ever
   // carry PUA codepoints, which DejaVu lacks, so the family branch is
   // what renders them.
-  const bool fromFamily = famFace != nullptr && !fromEmoji;
+  const bool fromFamily =
+      famFace != nullptr && !fromEmoji && !sequenceModifier;
   // Cache key: (bold, mono, fromEmoji) in bits 56-58, the raster
   // mode (load target in bits 59-61, FORCE_AUTOHINT in bit 62) in
   // bits 59-62, the LCD phase (L3, 0..2) in bits 46-47, the family
@@ -872,15 +949,60 @@ const Painter::Glyph* Painter::glyphFor(uint32_t cp, float size,
   if (glyphCache_.size() >= 8192)
     glyphCache_.clear();
   Glyph g;
-  if (fromEmoji) {
+  // Ink test: a glyph with no bitmap, no advance, or an all-zero
+  // bitmap is a blank, whatever the load returned. Emoji must
+  // never silently cache as one (the 2026-12-14 blank-emoji
+  // report: face present, glyph load failing, empty glyph cached,
+  // no fallback, no log — uniform blank including U+1F600).
+  auto hasInk = [](const Glyph& glyph) {
+    if (glyph.bitmap.empty() || glyph.advance26 <= 0)
+      return false;
+    for (uint8_t byte : glyph.bitmap)
+      if (byte != 0)
+        return true;
+    return false;
+  };
+  if (sequenceModifier) {
+    // Empty zero-advance glyph, cached like any other.
+  } else if (fromEmoji) {
     g = loadEmojiGlyph(cp, px);
+    if (!hasInk(g)) {
+      // loadEmojiGlyph already logged the failure; fall back to
+      // the monochrome DejaVu glyph when there is one, else to
+      // DejaVu's .notdef box (charcode 0 loads glyph 0) — visible
+      // either way, never blank.
+      if (dejaVuHas)
+        g = loadCoverageGlyph(face, renderCp, px, phase);
+      if (!hasInk(g)) {
+        logEmojiFailure(cp, "no DejaVu fallback glyph; rendering "
+                            ".notdef box");
+        g = loadCoverageGlyph(face, 0, px, phase);
+      }
+    }
   } else if (fromFamily) {
     g = loadCoverageGlyph(famFace, cp, px, phase);
   } else if (dejaVuHas) {
-    g = loadCoverageGlyph(face, cp, px, phase);
+    g = loadCoverageGlyph(face, renderCp, px, phase);
+    if (!hasInk(g) && isEmojiPresentation(cp)) {
+      logEmojiFailure(cp, "DejaVu glyph load failed; rendering "
+                          ".notdef box");
+      g = loadCoverageGlyph(face, 0, px, phase);
+    }
+  } else if (isEmojiPresentation(cp) || vs16Emoji) {
+    // Neither face covers this emoji codepoint (or the emoji face
+    // is missing entirely): the .notdef box with a real advance,
+    // logged — not a zero-width blank. Non-emoji uncovered
+    // codepoints keep the old empty glyph.
+    logEmojiFailure(cp, emojiFace ? "in neither emoji nor DejaVu "
+                                    "face; rendering .notdef box"
+                                  : "emoji face missing and not in "
+                                    "DejaVu; rendering .notdef box");
+    g = loadCoverageGlyph(face, 0, px, phase);
   }
   // A failed load caches as an empty zero-advance glyph, so a missing
-  // codepoint is not re-loaded on every present.
+  // codepoint is not re-loaded on every present. (Emoji codepoints
+  // reach the cache only through the fallbacks above, so what
+  // caches for them is never the silent blank.)
   auto inserted = glyphCache_.emplace(key, std::move(g));
   return &inserted.first->second;
 }
@@ -943,38 +1065,64 @@ Painter::Glyph Painter::loadEmojiGlyph(uint32_t cp, float px) {
   Glyph g;
   FT_Face emoji =
       registry_ ? static_cast<FT_Face>(registry_->emojiFace()) : nullptr;
-  if (!emoji)
+  if (!emoji) {
+    logEmojiFailure(cp, "glyph load attempted with no emoji face; "
+                        "falling back");
     return g;
+  }
   const int emojiStrikePpem_ =
       registry_ ? registry_->emojiStrikePpem() : 0;
   if (emojiStrikePpem_ > 0) {
     // Bitmap face: only the strike size renders. Set it once, then
     // scale the strike bitmap to the requested size.
     if (glyphSizeEmoji_ != (float)emojiStrikePpem_) {
-      FT_Set_Pixel_Sizes(emoji, 0, (FT_UInt)emojiStrikePpem_);
+      if (FT_Set_Pixel_Sizes(emoji, 0, (FT_UInt)emojiStrikePpem_) != 0) {
+        logEmojiFailure(cp, "FT_Set_Pixel_Sizes(strike) failed; "
+                            "falling back");
+        return g;
+      }
       glyphSizeEmoji_ = (float)emojiStrikePpem_;
     }
   } else if (glyphSizeEmoji_ != px) {
     // Outline face: render at the requested size directly.
-    FT_Set_Pixel_Sizes(emoji, 0, (FT_UInt)px);
+    if (FT_Set_Pixel_Sizes(emoji, 0, (FT_UInt)px) != 0) {
+      logEmojiFailure(cp, "FT_Set_Pixel_Sizes failed; falling back");
+      return g;
+    }
     glyphSizeEmoji_ = px;
   }
-  if (FT_Load_Char(emoji, cp, FT_LOAD_RENDER | FT_LOAD_COLOR) != 0)
+  // Every failure below logs (bounded, see logEmojiFailure) and
+  // returns the empty glyph; glyphFor then substitutes the DejaVu
+  // glyph or the .notdef box. Before this, a failed load cached
+  // silently as a zero-width blank.
+  const FT_Error loadErr =
+      FT_Load_Char(emoji, cp, FT_LOAD_RENDER | FT_LOAD_COLOR);
+  if (loadErr != 0) {
+    char what[96];
+    snprintf(what, sizeof(what),
+             "FT_Load_Char failed (FreeType error %d); falling back",
+             (int)loadErr);
+    logEmojiFailure(cp, what);
     return g;
+  }
   FT_GlyphSlot s = emoji->glyph;
   const float factor =
       emojiStrikePpem_ > 0 ? px / (float)emojiStrikePpem_ : 1.0f;
   const int srcW = (int)s->bitmap.width;
   const int srcH = (int)s->bitmap.rows;
-  if (srcW <= 0 || srcH <= 0 || !s->bitmap.buffer)
+  if (srcW <= 0 || srcH <= 0 || !s->bitmap.buffer) {
+    logEmojiFailure(cp, "loaded with an empty bitmap; falling back");
     return g;
+  }
   const bool isBgra = s->bitmap.pixel_mode == FT_PIXEL_MODE_BGRA;
   const int channels = isBgra ? 4 : 1;
   int dw = 0, dh = 0;
   std::vector<uint8_t> scaled;
   if (!scaleBitmap(s->bitmap.buffer, srcW, srcH, (int)s->bitmap.pitch,
-                   channels, factor, scaled, dw, dh))
+                   channels, factor, scaled, dw, dh)) {
+    logEmojiFailure(cp, "bitmap scale failed; falling back");
     return g;
+  }
   g.advance26 = (int)lroundf((float)s->advance.x * factor);
   g.advance = g.advance26 >> 6;
   g.pixelWidth = dw;
@@ -1279,12 +1427,33 @@ float Painter::measureTextWidth(const std::string& text, float size,
     i += utf8Decode(text, i, cp);
     if (cp == '\n')
       break;
+    // VS16/VS15 steering: a variation selector after the base is
+    // consumed here (it adds no advance and no tracking of its
+    // own) and steers the base glyph's face via the phase high
+    // bits — ❤️ measures as the colour heart, ☀︎ as the text sun.
+    int steer = 0;
+    if (i < text.size()) {
+      uint32_t next = 0;
+      const size_t n = utf8Decode(text, i, next);
+      if (next == 0xFE0F) {
+        steer = 4;
+        i += n;
+      } else if (next == 0xFE0E) {
+        steer = 8;
+        i += n;
+      }
+    }
     // L3: fractional advances (26.6) — the pen accumulates
     // advance26, so spacing is subpixel. Phase 0 here: the
     // fractional advance does not depend on the LCD phase.
-    const Glyph* g = glyphFor(cp, size, bold, mono, family, 0);
-    if (g)
-      w += (float)g->advance26 / 64.0f + tracking;
+    const Glyph* g = glyphFor(cp, size, bold, mono, family, steer);
+    if (g) {
+      w += (float)g->advance26 / 64.0f;
+      // Tracking is per grapheme: sequence modifiers (ZWJ, skin
+      // tones, keycap, tags) add neither advance nor tracking.
+      if (!isEmojiSequenceModifier(cp))
+        w += tracking;
+    }
   }
   return w;
 }
@@ -1378,6 +1547,21 @@ void Painter::drawText(const DrawOp& op) {
     while (i < line.size()) {
       uint32_t cp = 0;
       i += utf8Decode(line, i, cp);
+      // VS16/VS15 steering, consumed exactly as in
+      // measureTextWidth so measure and draw agree (❤️ colour,
+      // ☀︎ text); the selector itself never draws or advances.
+      int steer = 0;
+      if (i < line.size()) {
+        uint32_t next = 0;
+        const size_t n = utf8Decode(line, i, next);
+        if (next == 0xFE0F) {
+          steer = 4;
+          i += n;
+        } else if (next == 0xFE0E) {
+          steer = 8;
+          i += n;
+        }
+      }
       // LCD phase from the pen's fractional part, rounded to the
       // nearest third: phase 3 wraps to phase 0 of the next pixel.
       FT_Pos penInt = pen26 >> 6;
@@ -1389,7 +1573,7 @@ void Painter::drawText(const DrawOp& op) {
       // Blit the cached rasterization: glyphFor loads + renders only
       // on first use of this (face, size, codepoint, phase).
       const Glyph* g = glyphFor(cp, op.fontSize, op.fontBold, op.fontMono,
-                                op.fontFamily, phase);
+                                op.fontFamily, phase | steer);
       if (!g)
         continue;
       int gx = (int)penInt + g->bitmapLeft;
@@ -1431,7 +1615,10 @@ void Painter::drawText(const DrawOp& op) {
           }
         }
       }
-      pen26 += g->advance26 + tracking26;
+      // Tracking per grapheme, matching measureTextWidth:
+      // sequence modifiers advance the pen by nothing at all.
+      pen26 += g->advance26 +
+          (isEmojiSequenceModifier(cp) ? 0 : tracking26);
     }
   }
 }

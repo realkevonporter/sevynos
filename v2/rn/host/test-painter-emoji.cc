@@ -23,11 +23,17 @@
 //       /tmp/test-painter-emoji /tmp/emoji-test --expect-no-emoji
 //   (exit 0 on pass; PNGs + raw buffers land in the outdir)
 //
-// Notes on v1 scope (see painter.cc): a codepoint that defaults to
+// Notes on scope (see painter.cc): a codepoint that defaults to
 // emoji presentation renders from the emoji face; text symbols the
 // emoji font also covers (U+00A9, U+2600, ...) stay on DejaVu. U+2764
-// defaults to text presentation, so bare ❤ is DejaVu and U+FE0F
-// (VS16) is invisible — ❤️ is a shaping follow-up, not v1.
+// defaults to text presentation, so bare ❤ is DejaVu; U+FE0F (VS16)
+// after it promotes it to the colour heart on this CPU path
+// (2026-12-14 blank-emoji hardening). Sequence modifiers (ZWJ,
+// skin tones, keycap, tags) render as their base glyph(s), flags
+// as their country-code letters, and an emoji codepoint no face
+// covers — or whose glyph load fails — falls back to DejaVu or
+// the .notdef box, logged, never a silent blank. The missing-font
+// run therefore expects .notdef boxes, not blanks.
 #include <cmath>
 #include <csetjmp>
 #include <cstdint>
@@ -351,7 +357,9 @@ int main(int argc, char** argv) {
     const float wAFB = p.measureTextWidth("A\xF0\x9F\x94\xA5""B", kSize, false);
     const float wAEB = p.measureTextWidth("A\xF0\x9F\x98\x80""B", kSize, false);
     if (expectNoEmoji) {
-      check(wAFB == wAB, "no-emoji: A+fire+B == AB");
+      // No emoji face and DejaVu has no fire: the .notdef box with
+      // a real advance, never a zero-width blank.
+      check(wAFB > wAB, "no-emoji: A+fire+B > AB (.notdef box)");
     } else {
       check(wAEB > wAB, "measureTextWidth A+emoji+B > AB");
       const Painter::GlyphBitmap* g = p.glyphBitmap(0x1F600, kSize, false);
@@ -401,14 +409,59 @@ int main(int argc, char** argv) {
     const float wHeart = p.measureTextWidth("\xE2\x9D\xA4", kSize, false);
     const float wHeartVs =
         p.measureTextWidth("\xE2\x9D\xA4\xEF\xB8\x8F", kSize, false);
-    check(wHeartVs == wHeart, "VS16 adds no advance");
+    if (expectNoEmoji) {
+      check(wHeartVs == wHeart, "no-emoji: VS16 adds no advance");
+    } else {
+      // VS16 promotes the base to the colour emoji face, whose
+      // advance is the emoji advance — wider than the DejaVu heart.
+      check(wHeartVs > wHeart,
+            "heart + VS16 measures as colour emoji");
+    }
     if (!expectNoEmoji) {
       p.beginFrame(kWhite);
       p.paint({textOp("\xE2\x9D\xA4\xEF\xB8\x8F", 10, 8, kSize, kBlack)});
       const int nonWhite = countNonWhite(p.pixels(), p.stride(), 10, 8, 90,
                                          48, W, H);
       check(nonWhite > 50, "heart + VS16 renders non-blank");
+      const int colored = countColored(p.pixels(), p.stride(), 10, 8, 90,
+                                       48, W, H);
+      check(colored > 20, "heart + VS16 renders colour pixels");
     }
+    // --- Sequence handling: never blank, base glyph carries it ---
+    // Flag: regional indicators render as country-code letters.
+    check(p.measureTextWidth("\xF0\x9F\x87\xBA\xF0\x9F\x87\xB8", kSize,
+                             false) ==
+              p.measureTextWidth("US", kSize, false),
+          "flag US measures as letters US");
+    p.beginFrame(kWhite);
+    p.paint({textOp("\xF0\x9F\x87\xBA\xF0\x9F\x87\xB8", 10, 8, kSize,
+                    kBlack)});
+    check(countNonWhite(p.pixels(), p.stride(), 10, 8, 90, 48, W, H) > 50,
+          "flag US renders non-blank");
+    // Skin tone: modifier adds no advance, base renders.
+    check(p.measureTextWidth("\xF0\x9F\x91\x8D\xF0\x9F\x8F\xBD", kSize,
+                             false) ==
+              p.measureTextWidth("\xF0\x9F\x91\x8D", kSize, false),
+          "thumbs-up + skin tone == thumbs-up width");
+    // ZWJ sequence: components render, joiners add nothing.
+    check(p.measureTextWidth("\xF0\x9F\x91\xA8\xE2\x80\x8D\xF0\x9F\x91\xA9"
+                             "\xE2\x80\x8D\xF0\x9F\x91\xA7",
+                             kSize, false) ==
+              p.measureTextWidth("\xF0\x9F\x91\xA8\xF0\x9F\x91\xA9"
+                                 "\xF0\x9F\x91\xA7",
+                                 kSize, false),
+          "ZWJ family == component bases width");
+    // Keycap: digit renders, VS16 + U+20E3 add nothing beyond it.
+    check(p.measureTextWidth("1\xEF\xB8\x8F\xE2\x83\xA3", kSize, false) ==
+              p.measureTextWidth("1", kSize, false),
+          "keycap 1 == digit width");
+    // Emoji-presentation codepoint in neither face (U+1FAEF):
+    // .notdef box with advance, not a zero-width blank.
+    const Painter::GlyphBitmap* neither =
+        p.glyphBitmap(0x1FAEF, kSize, false);
+    check(neither != nullptr && neither->advance > 0 &&
+              neither->width > 0 && neither->height > 0,
+          "uncovered emoji U+1FAEF renders .notdef box");
     // U+00A9 stays DejaVu text: monochrome, not a color glyph.
     // L3: the rendered-pixel proxy (zero pixels with R!=G!=B) is
     // invalid under LCD — subpixel coverage makes text edges
