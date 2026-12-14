@@ -251,6 +251,12 @@ static void print_usage(FILE *f)
             "  sevyn help                  this help\n"
             "  sevyn poweroff            power the system off (clean teardown)\n"
             "  sevyn reboot              reboot the system (clean teardown)\n"
+            "  sevyn suspend             sleep now (the compositor locks,\n"
+            "                              blanks the displays, and suspends;\n"
+            "                              wake relocks)\n"
+            "  sevyn suspend-policy apply\n"
+            "                              push the idle-suspend / lid-close\n"
+            "                              settings to the compositor\n"
             "  sevyn update check          check for a newer version\n"
             "  sevyn update apply          download + install into the "
             "idle slot (restart when ready)\n"
@@ -309,7 +315,9 @@ static void print_usage(FILE *f)
             "                              privacyPersonalizedSuggestions; the\n"
             "                              displayMode,\n"
             "                              displaySide, displayOutputs,\n"
-            "                              lockTimeout, lockAtBoot; the\n"
+            "                              lockTimeout, lockAtBoot,\n"
+            "                              idleSuspendBatteryMins,\n"
+            "                              idleSuspendAcMins, lidAction; the\n"
             "                              default when unset)\n"
             "  sevyn settings set <key> <value>\n"
             "                              set a setting (validated)\n"
@@ -504,6 +512,9 @@ static void print_usage(FILE *f)
             "  sevyn net dns <host>        resolve a name (guest DNS)\n"
             "  sevyn net announce          announce the link state to\n"
             "                              statusd (wifi on/off)\n"
+            "  sevyn net resume            post-resume recovery: wifi\n"
+            "                              reassociate + DHCP renew +\n"
+            "                              announce (best-effort)\n"
             "  sevyn net wifi scan         scan for wireless networks\n"
             "  sevyn net wifi status       association state, SSID,\n"
             "                              address\n"
@@ -3151,6 +3162,15 @@ static int cmd_files(int argc, char **argv)
  * passcode, once set, locks the device at every boot. */
 #define DEFAULT_LOCK_TIMEOUT "7"
 #define DEFAULT_LOCK_AT_BOOT "1"
+/* Suspend (2026-12-14): idle auto-suspend delay in minutes on
+ * battery / on AC (0 = never), and what closing the lid does.
+ * Defaults match the compositor's own (900 s / 1800 s / suspend),
+ * so applying them on a compositor that already defaults the same
+ * way changes nothing. The shell applies them at boot and Settings
+ * re-applies on every change (`sevyn suspend-policy apply`). */
+#define DEFAULT_IDLE_SUSPEND_BATTERY_MINS "15"
+#define DEFAULT_IDLE_SUSPEND_AC_MINS "30"
+#define DEFAULT_LID_ACTION "suspend"
 
 static const char *settings_path(void)
 {
@@ -3362,6 +3382,28 @@ static int valid_lock_at_boot(const char *v)
     return strcmp(v, "0") == 0 || strcmp(v, "1") == 0;
 }
 
+static int valid_idle_suspend_mins(const char *v)
+{
+    /* Idle auto-suspend delay in whole minutes, 0..1440 — 0 means
+     * never auto-suspend. Digits only, no sign, no spaces (the
+     * valid_lock_timeout shape; the writer interpolates plain %s). */
+    if (v[0] == '\0')
+        return 0;
+    char *end = NULL;
+    long n = strtol(v, &end, 10);
+    if (end == v || *end != '\0')
+        return 0;
+    return n >= 0 && n <= 1440;
+}
+
+static int valid_lid_action(const char *v)
+{
+    /* What closing the lid does: suspend the machine, lock only,
+     * or ignore the lid switch entirely. */
+    return strcmp(v, "suspend") == 0 || strcmp(v, "lock") == 0 ||
+           strcmp(v, "ignore") == 0;
+}
+
 static int valid_display_outputs(const char *v)
 {
     /* The per-output remembered modes (HDMI P5): a comma-separated
@@ -3449,6 +3491,11 @@ static const settings_key_def SETTINGS_KEYS[] = {
     {"sessionRestore", DEFAULT_SESSION_RESTORE, valid_privacy_toggle},
     {"lockTimeout", DEFAULT_LOCK_TIMEOUT, valid_lock_timeout},
     {"lockAtBoot", DEFAULT_LOCK_AT_BOOT, valid_lock_at_boot},
+    {"idleSuspendBatteryMins", DEFAULT_IDLE_SUSPEND_BATTERY_MINS,
+     valid_idle_suspend_mins},
+    {"idleSuspendAcMins", DEFAULT_IDLE_SUSPEND_AC_MINS,
+     valid_idle_suspend_mins},
+    {"lidAction", DEFAULT_LID_ACTION, valid_lid_action},
 };
 #define SETTINGS_NKEYS (sizeof(SETTINGS_KEYS) / sizeof(SETTINGS_KEYS[0]))
 
@@ -13346,6 +13393,53 @@ static void wifi_disconnect_quiet(const char *iface)
     free(out);
 }
 
+/* One DHCP lease attempt round on <iface> (udhcpc, retried once):
+ * association alone gives no address, and a no-lease udhcpc used
+ * to be reported as "connected / address: none" success
+ * (xfinitywifi, 2026-12-13 photo). udhcpc -n exits nonzero when
+ * no lease is obtained, so its exit code is the verdict: retry
+ * once (a single discover round can lose to a slow AP), then
+ * report the failure honestly. SEVYN_UDHCPC is a test hook (the
+ * SEVYN_WPA_CLI pattern); unset in the image. Returns 0 on a
+ * lease, the udhcpc exit code otherwise. Shared by the connect
+ * path and `sevyn net resume` (post-suspend lease renewal). */
+static int dhcp_renew_iface(const char *iface)
+{
+    int dhcp_rc = -1;
+    for (int attempt_dhcp = 0; attempt_dhcp < 2 && dhcp_rc != 0;
+         attempt_dhcp++) {
+        char *dhcp_out = NULL;
+        const char *udhcpc_override = getenv("SEVYN_UDHCPC");
+        if (udhcpc_override && udhcpc_override[0]) {
+            char *dhcp_argv[] = {(char *)udhcpc_override, "-i",
+                                 (char *)iface, "-s",
+                                 "/etc/udhcpc.script", "-q", "-t", "5",
+                                 "-n", NULL};
+            dhcp_rc = run_capture(dhcp_argv, &dhcp_out);
+        } else {
+            char *dhcp_argv[] = {"/bin/busybox", "udhcpc", "-i",
+                                 (char *)iface, "-s",
+                                 "/etc/udhcpc.script", "-q", "-t", "5",
+                                 "-n", NULL};
+            dhcp_rc = run_capture(dhcp_argv, &dhcp_out);
+            if (dhcp_rc == 127) {
+                /* BusyBox multi-call binary not at /bin/busybox
+                 * (dev host): try a standalone udhcpc. Only 127
+                 * (spawn/missing) falls through — a real no-lease
+                 * exit must not be masked by a second client. */
+                free(dhcp_out);
+                dhcp_out = NULL;
+                char *dhcp_argv2[] = {"udhcpc", "-i", (char *)iface,
+                                      "-s", "/etc/udhcpc.script", "-q",
+                                      "-t", "5", "-n", NULL};
+                dhcp_rc = run_capture(dhcp_argv2, &dhcp_out);
+            }
+        }
+        free(dhcp_out);
+    }
+    return dhcp_rc;
+}
+
 static int cmd_net_wifi_connect(int argc, char **argv)
 {
     if (argc < 5 || argc > 6)
@@ -13758,43 +13852,8 @@ static int cmd_net_wifi_connect(int argc, char **argv)
         wifi_attempt_report(&attempt, ssid);
         return 1;
     }
-    /* DHCP: association alone gives no address, and a no-lease
-     * udhcpc used to be reported as "connected / address: none"
-     * success (xfinitywifi, 2026-12-13 photo). udhcpc -n exits
-     * nonzero when no lease is obtained, so its exit code is the
-     * verdict: retry once (a single discover round can lose to a
-     * slow AP), then fail honestly. SEVYN_UDHCPC is a test hook
-     * (the SEVYN_WPA_CLI pattern); unset in the image. */
-    int dhcp_rc = -1;
-    for (int attempt_dhcp = 0; attempt_dhcp < 2 && dhcp_rc != 0;
-         attempt_dhcp++) {
-        char *dhcp_out = NULL;
-        const char *udhcpc_override = getenv("SEVYN_UDHCPC");
-        if (udhcpc_override && udhcpc_override[0]) {
-            char *dhcp_argv[] = {(char *)udhcpc_override, "-i", iface,
-                                 "-s", "/etc/udhcpc.script",
-                                 "-q", "-t", "5", "-n", NULL};
-            dhcp_rc = run_capture(dhcp_argv, &dhcp_out);
-        } else {
-            char *dhcp_argv[] = {"/bin/busybox", "udhcpc", "-i", iface,
-                                 "-s", "/etc/udhcpc.script",
-                                 "-q", "-t", "5", "-n", NULL};
-            dhcp_rc = run_capture(dhcp_argv, &dhcp_out);
-            if (dhcp_rc == 127) {
-                /* BusyBox multi-call binary not at /bin/busybox
-                 * (dev host): try a standalone udhcpc. Only 127
-                 * (spawn/missing) falls through — a real no-lease
-                 * exit must not be masked by a second client. */
-                free(dhcp_out);
-                dhcp_out = NULL;
-                char *dhcp_argv2[] = {"udhcpc", "-i", iface,
-                                      "-s", "/etc/udhcpc.script",
-                                      "-q", "-t", "5", "-n", NULL};
-                dhcp_rc = run_capture(dhcp_argv2, &dhcp_out);
-            }
-        }
-        free(dhcp_out);
-    }
+    /* DHCP: the shared lease round (dhcp_renew_iface above). */
+    int dhcp_rc = dhcp_renew_iface(iface);
     if (dhcp_rc != 0) {
         cmd_net_announce();
         fprintf(stderr,
@@ -14071,6 +14130,123 @@ static int cmd_net_wifi(int argc, char **argv)
     return usage();
 }
 
+
+/* `sevyn net resume` — post-suspend network recovery. The shell
+ * calls this when it detects a resume (its clock-jump detector):
+ * the radio may have dropped its association while the machine
+ * slept, and the DHCP lease may have expired or been invalidated
+ * by a network change. Best-effort throughout: every step logs a
+ * plain line and the verb exits 0 even when there is no wifi, the
+ * radio is off, or no network answers — a resume with no network
+ * is a normal state, not a CLI failure the shell should surface.
+ *
+ * Order: if wifi hardware exists and the radio is on, make sure
+ * the supplicant is alive (it may have died across the suspend),
+ * reassociate when not already COMPLETED (reconnect as the
+ * fallback verb), wait bounded for association, then renew DHCP
+ * on the wifi interface. When wifi yields no association but a
+ * wired interface is up with an address, renew DHCP there
+ * instead. Finally announce the link state to statusd so the
+ * tray agrees with reality. Reuses the connect path's helpers
+ * (wifi_current / dhcp_renew_iface / cmd_net_announce) — no
+ * parallel wifi logic. */
+static int cmd_net_resume(void)
+{
+    printf("net resume: recovering network after resume\n");
+    fflush(stdout);
+    int dhcp_done = 0;
+    char iface[IFNAMSIZ] = "";
+    if (!wifi_iface(iface, sizeof(iface))) {
+        printf("net resume: no wireless interface\n");
+    } else if (wifi_iface_up(iface) == 0) {
+        /* Radio off is the user's choice — never turn it back on
+         * from a resume hook (the wifi status rule). */
+        printf("net resume: wifi is off, leaving it off\n");
+    } else if (wifi_ensure_supplicant(iface) != 0) {
+        printf("net resume: wpa_supplicant unreachable on %s\n", iface);
+    } else {
+        char state[64] = "", ssid[64] = "";
+        wifi_current(iface, state, sizeof(state), ssid, sizeof(ssid));
+        if (strcmp(state, "COMPLETED") == 0) {
+            printf("net resume: already associated with %s\n",
+                   ssid[0] ? ssid : "(unknown ssid)");
+        } else {
+            printf("net resume: wifi state %s, reassociating\n",
+                   state[0] ? state : "unknown");
+            fflush(stdout);
+            char *out = NULL;
+            int rc = wpa_cli(iface, &out,
+                             (const char *[]){"reassociate", NULL});
+            int ok = rc == 0 && out && strncmp(out, "OK", 2) == 0;
+            free(out);
+            out = NULL;
+            if (!ok) {
+                rc = wpa_cli(iface, &out,
+                             (const char *[]){"reconnect", NULL});
+                ok = rc == 0 && out && strncmp(out, "OK", 2) == 0;
+                free(out);
+                out = NULL;
+            }
+            if (!ok)
+                printf("net resume: reassociate/reconnect refused\n");
+            /* Bounded wait for the association to complete; the
+             * supplicant retries saved networks on its own, this
+             * only decides whether DHCP runs now. */
+            for (int i = 0; i < 12; i++) {
+                wifi_current(iface, state, sizeof(state), ssid,
+                             sizeof(ssid));
+                if (strcmp(state, "COMPLETED") == 0)
+                    break;
+                sleep(1);
+            }
+            wifi_current(iface, state, sizeof(state), ssid,
+                         sizeof(ssid));
+            if (strcmp(state, "COMPLETED") == 0)
+                printf("net resume: associated with %s\n",
+                       ssid[0] ? ssid : "(unknown ssid)");
+            else
+                printf("net resume: not associated (state %s)\n",
+                       state[0] ? state : "unknown");
+        }
+        if (strcmp(state, "COMPLETED") == 0) {
+            int dhcp_rc = dhcp_renew_iface(iface);
+            if (dhcp_rc == 0) {
+                printf("net resume: DHCP lease renewed on %s\n", iface);
+                dhcp_done = 1;
+            } else {
+                printf("net resume: DHCP on %s got no lease "
+                       "(udhcpc exit %d)\n",
+                       iface, dhcp_rc);
+            }
+        }
+    }
+    if (!dhcp_done) {
+        /* Wired fallback: an up non-wifi interface with an address
+         * is the active link — renew its lease (it may have
+         * expired while asleep). No such interface is fine. */
+        char name[IFNAMSIZ] = "";
+        char addr[INET_ADDRSTRLEN] = "";
+        if (first_up_iface(name, sizeof(name), addr, sizeof(addr)) &&
+            strcmp(name, iface) != 0) {
+            int dhcp_rc = dhcp_renew_iface(name);
+            if (dhcp_rc == 0)
+                printf("net resume: DHCP lease renewed on %s\n", name);
+            else
+                printf("net resume: DHCP on %s got no lease "
+                       "(udhcpc exit %d)\n",
+                       name, dhcp_rc);
+        }
+    }
+    /* Announce whatever the link state now is; a down statusd is
+     * logged by cmd_net_announce and never fails the resume. */
+    cmd_net_announce();
+    char name[IFNAMSIZ] = "";
+    char addr[INET_ADDRSTRLEN] = "";
+    int up = first_up_iface(name, sizeof(name), addr, sizeof(addr));
+    printf("net resume: interface %s address %s\n",
+           up ? name : "none", up && addr[0] ? addr : "none");
+    return 0;
+}
 
 /* ------------------------------------------------------------------ */
 /* bt — Bluetooth via BlueZ (bluetoothd + bluetoothctl).               */
@@ -15734,6 +15910,11 @@ static int cmd_net(int argc, char **argv)
         if (argc != 3)
             return usage();
         return cmd_net_announce();
+    }
+    if (strcmp(argv[2], "resume") == 0) {
+        if (argc != 3)
+            return usage();
+        return cmd_net_resume();
     }
     if (strcmp(argv[2], "wifi") == 0) {
         return cmd_net_wifi(argc, argv);
@@ -20065,6 +20246,182 @@ static int cmd_power(const char *action, const char *verb)
 }
 
 /* ------------------------------------------------------------------ */
+/* suspend — `sevyn suspend` + `sevyn suspend-policy apply`           */
+/* (2026-12-14). The compositor (Genesis) owns suspend end to end:    */
+/* lock grace, DPMS off, /sys/power/state, resume relock. The CLI     */
+/* only asks over the bridge socket (the lock-status / screenshot     */
+/* envelope: one JSON line {"v":1,"op":...}, answered with            */
+/* {"ok":...,"op":...}). It NEVER writes /sys/power/state itself —    */
+/* that would bypass the lock grace and the relock.                   */
+/* ------------------------------------------------------------------ */
+
+/* Send one bridge op and wait bounded for its reply. Returns 1
+ * when the compositor answered ok:true for <expect_op>, 0 when it
+ * answered ok:false (the error text, when present, is copied to
+ * err), -1 when the bridge is unreachable / the send failed, -2
+ * when no matching reply arrived within wait_ms (other lines —
+ * broadcast events — are skipped, the screenshot rule). The wait
+ * is a monotonic deadline, not per-read. */
+static int bridge_send_op(const char *request, const char *expect_op,
+                          int wait_ms, char *err, size_t err_cap)
+{
+    if (err && err_cap)
+        err[0] = '\0';
+    const char *path = lock_bridge_sock_path();
+    int fd = connect_unix_path(path);
+    if (fd < 0)
+        return -1;
+    if (send_line(fd, request) != 0) {
+        close(fd);
+        return -1;
+    }
+    struct timespec deadline;
+    clock_gettime(CLOCK_MONOTONIC, &deadline);
+    deadline.tv_sec += wait_ms / 1000;
+    deadline.tv_nsec += (long)(wait_ms % 1000) * 1000000L;
+    if (deadline.tv_nsec >= 1000000000L) {
+        deadline.tv_sec++;
+        deadline.tv_nsec -= 1000000000L;
+    }
+    char buf[4096];
+    size_t len = 0;
+    for (;;) {
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        long remain_ms =
+            (long)(deadline.tv_sec - now.tv_sec) * 1000 +
+            (long)(deadline.tv_nsec - now.tv_nsec) / 1000000;
+        if (remain_ms <= 0) {
+            close(fd);
+            return -2;
+        }
+        struct pollfd pfd = { .fd = fd, .events = POLLIN };
+        int pr = poll(&pfd, 1, (int)remain_ms);
+        if (pr < 0 && errno == EINTR)
+            continue;
+        if (pr <= 0) {
+            close(fd);
+            return -2;
+        }
+        if (len >= sizeof(buf) - 1) {
+            close(fd);
+            return -2;
+        }
+        ssize_t n = read(fd, buf + len, sizeof(buf) - 1 - len);
+        if (n <= 0) {
+            close(fd);
+            return -2;
+        }
+        len += (size_t)n;
+        buf[len] = '\0';
+        char *nl;
+        while ((nl = strchr(buf, '\n')) != NULL) {
+            *nl = '\0';
+            char *op = json_string_after(buf, NULL, "\"op\"");
+            int is_reply = op && strcmp(op, expect_op) == 0;
+            free(op);
+            if (is_reply) {
+                int ok = bridge_reply_ok(buf);
+                if (ok == 0 && err && err_cap) {
+                    char *e = json_string_after(buf, NULL, "\"error\"");
+                    if (e) {
+                        snprintf(err, err_cap, "%s", e);
+                        free(e);
+                    }
+                }
+                close(fd);
+                return ok == 1 ? 1 : ok == 0 ? 0 : -2;
+            }
+            size_t rest = len - (size_t)(nl - buf) - 1;
+            memmove(buf, nl + 1, rest);
+            len = rest;
+            buf[len] = '\0';
+        }
+    }
+}
+
+/* `sevyn suspend`: ask the compositor to sleep now. A short wait
+ * catches an immediate refusal; no reply within it still means
+ * "requested" — the lock grace may outlast the wait, and once the
+ * machine actually suspends this process is frozen with it, so a
+ * longer wait would only print after the wake. Unreachable bridge
+ * is an honest error (no compositor, no suspend). */
+static int cmd_suspend(void)
+{
+    char err[256];
+    int rc = bridge_send_op(
+        "{\"v\":1,\"op\":\"power-suspend\",\"reason\":\"cli\"}",
+        "power-suspend", 2000, err, sizeof(err));
+    if (rc == -1) {
+        fprintf(stderr,
+                "error: suspend: cannot reach the compositor socket %s\n",
+                lock_bridge_sock_path());
+        return 1;
+    }
+    if (rc == 0) {
+        fprintf(stderr, "error: suspend: %s\n",
+                err[0] ? err : "compositor refused to suspend");
+        return 1;
+    }
+    printf("suspend requested\n");
+    return 0;
+}
+
+/* `sevyn suspend-policy apply`: push the idle-suspend / lid
+ * settings to the compositor (power-policy-set; minutes in
+ * settings, seconds on the wire, 0 = never). A compositor build
+ * without the op (the pin predating idle/lid policy) refuses or
+ * never answers: that is reported honestly and exits nonzero —
+ * callers (shell boot, Settings) treat it as non-fatal, the
+ * settings stay saved for the compositor that understands them. */
+static int cmd_suspend_policy_apply(void)
+{
+    settings_t s;
+    read_settings(&s);
+    long battery_mins =
+        strtol(settings_get_value(&s, "idleSuspendBatteryMins"), NULL, 10);
+    long ac_mins =
+        strtol(settings_get_value(&s, "idleSuspendAcMins"), NULL, 10);
+    const char *lid = settings_get_value(&s, "lidAction");
+    char request[512];
+    snprintf(request, sizeof(request),
+             "{\"v\":1,\"op\":\"power-policy-set\","
+             "\"idle_suspend_battery_secs\":%ld,"
+             "\"idle_suspend_ac_secs\":%ld,"
+             "\"lid_action\":\"%s\"}",
+             battery_mins * 60, ac_mins * 60, lid);
+    char lid_copy[32];
+    snprintf(lid_copy, sizeof(lid_copy), "%s", lid);
+    free_settings(&s);
+    char err[256];
+    int rc = bridge_send_op(request, "power-policy-set", 3000, err,
+                            sizeof(err));
+    if (rc == 1) {
+        printf("suspend policy applied: battery=%ldm ac=%ldm lid=%s\n",
+               battery_mins, ac_mins, lid_copy);
+        return 0;
+    }
+    if (rc == -1)
+        fprintf(stderr,
+                "error: suspend-policy: cannot reach the compositor "
+                "socket %s\n",
+                lock_bridge_sock_path());
+    else
+        fprintf(stderr,
+                "error: suspend-policy: compositor does not support "
+                "power policy yet%s%s\n",
+                err[0] ? ": " : "", err);
+    return 1;
+}
+
+static int cmd_suspend_policy(int argc, char **argv)
+{
+    if (argc != 3 || strcmp(argv[2], "apply") != 0)
+        return usage();
+    return cmd_suspend_policy_apply();
+}
+
+/* ------------------------------------------------------------------ */
 
 static int cmd_web(int argc, char **argv);
 static int dispatch(int argc, char **argv)
@@ -20085,6 +20442,13 @@ static int dispatch(int argc, char **argv)
             return usage();
         return cmd_power("reboot", "REBOOT");
     }
+    if (strcmp(argv[1], "suspend") == 0) {
+        if (argc != 2)
+            return usage();
+        return cmd_suspend();
+    }
+    if (strcmp(argv[1], "suspend-policy") == 0)
+        return cmd_suspend_policy(argc, argv);
     if (strcmp(argv[1], "update") == 0)
         return cmd_update(argc, argv);
     if (strcmp(argv[1], "ai") == 0)

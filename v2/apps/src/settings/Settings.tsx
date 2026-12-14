@@ -235,6 +235,26 @@ const KEYBOARD_OPTIONS = [
   { label: "Dvorak", value: "dvorak" },
   { label: "Colemak", value: "colemak" },
 ];
+// Suspend (2026-12-14): idle auto-suspend delays (minutes, "0" =
+// never) and the lid-close action, persisted as
+// idleSuspendBatteryMins / idleSuspendAcMins / lidAction in
+// `sevyn settings` and pushed to the compositor with
+// `sevyn suspend-policy apply` on every change (the shell also
+// applies them at boot). A value set from the Terminal outside
+// these choices simply shows no segment selected until picked.
+const IDLE_SUSPEND_OPTIONS = [
+  { label: "Never", value: "0" },
+  { label: "5 min", value: "5" },
+  { label: "10 min", value: "10" },
+  { label: "15 min", value: "15" },
+  { label: "30 min", value: "30" },
+  { label: "60 min", value: "60" },
+];
+const LID_ACTION_OPTIONS = [
+  { label: "Sleep", value: "suspend" },
+  { label: "Lock only", value: "lock" },
+  { label: "Do nothing", value: "ignore" },
+];
 
 function readSettingValue(key: string, fallback: string): string {
   const { out } = runCli("sevyn settings get " + key);
@@ -1172,6 +1192,23 @@ export function Settings(): React.ReactElement {
   const [btBusyAddr, setBtBusyAddr] = React.useState<string>("");
   const [btMessage, setBtMessage] = React.useState<string>("");
   const [powerMessage, setPowerMessage] = React.useState<string>("");
+  // Suspend settings (2026-12-14): read on mount, re-read when the
+  // Power pane opens (the Terminal may have changed them), written
+  // the moment they change — instant-apply like every other pane.
+  const [idleSuspendBattery, setIdleSuspendBattery] = React.useState<string>(() =>
+    readSettingValue("idleSuspendBatteryMins", "15"),
+  );
+  const [idleSuspendAc, setIdleSuspendAc] = React.useState<string>(() =>
+    readSettingValue("idleSuspendAcMins", "30"),
+  );
+  const [lidAction, setLidAction] = React.useState<string>(() =>
+    readSettingValue("lidAction", "suspend"),
+  );
+  function refreshPowerSettings(): void {
+    setIdleSuspendBattery(readSettingValue("idleSuspendBatteryMins", "15"));
+    setIdleSuspendAc(readSettingValue("idleSuspendAcMins", "30"));
+    setLidAction(readSettingValue("lidAction", "suspend"));
+  }
   const [timeState, setTimeState] = React.useState<TimeState>(() => readTime());
   const [timezoneInput, setTimezoneInput] = React.useState<string>(timeState.timezone);
   const [syncing, setSyncing] = React.useState<boolean>(false);
@@ -1994,6 +2031,44 @@ export function Settings(): React.ReactElement {
     Sevyn.log("SETTINGS power=restart");
   }
 
+  // Sleep now (2026-12-14): the compositor owns suspend (lock
+  // grace, displays off, wake relocks) — this only asks, through
+  // `sevyn suspend`. The reply lands before the machine sleeps or
+  // not at all until wake; either way the message is the honest
+  // state of the request.
+  async function sleepSystem(): Promise<void> {
+    const { code } = await runCliAsync("sevyn suspend");
+    setPowerMessage(
+      code === 0 ? "Sleeping…" : "Could not sleep (compositor unreachable).",
+    );
+    Sevyn.log("SETTINGS power=sleep");
+  }
+
+  // One suspend setting change: persist, reflect, then push the
+  // whole policy to the compositor best-effort. A compositor
+  // without the policy op refuses — the setting stays saved (the
+  // shell re-applies at boot) and the message says exactly that
+  // instead of pretending the change is live.
+  async function setSuspendSetting(
+    key: string,
+    value: string,
+    apply: (v: string) => void,
+  ): Promise<void> {
+    const { code } = runCli("sevyn settings set " + key + " " + value);
+    if (code !== 0) {
+      setPowerMessage("Could not save that sleep setting.");
+      return;
+    }
+    apply(value);
+    Sevyn.log("SETTINGS " + key + "=" + value);
+    const applied = await runCliAsync("sevyn suspend-policy apply");
+    setPowerMessage(
+      applied.code === 0
+        ? "Sleep settings saved."
+        : "Saved. Idle and lid sleep need a newer compositor to take effect.",
+    );
+  }
+
   async function scanWifi(): Promise<void> {
     if (scanning) return;
     setScanning(true);
@@ -2277,6 +2352,9 @@ export function Settings(): React.ReactElement {
     }
     if (next === "storage") {
       refreshStorage();
+    }
+    if (next === "power") {
+      refreshPowerSettings();
     }
     if (
       next === "accessibility" ||
@@ -5741,7 +5819,7 @@ export function Settings(): React.ReactElement {
     );
     return (
       <View>
-        {paneTitle("Power", "Battery, shut down, or restart SevynOS.")}
+        {paneTitle("Power", "Battery, sleep, shut down, or restart SevynOS.")}
         {card(
           <>
             <View style={{ flexDirection: "row", alignItems: "center" }}>
@@ -5800,7 +5878,74 @@ export function Settings(): React.ReactElement {
           </>,
         )}
         {card(
+          <>
+            <Text style={{ fontSize: 14, lineHeight: 19, color: palette.text }}>
+              Sleep when idle
+            </Text>
+            <Text style={{ fontSize: 12.5, lineHeight: 17, color: palette.text2 }}>
+              How long SevynOS waits with no activity before sleeping.
+            </Text>
+            <Text
+              style={{
+                fontSize: 13,
+                lineHeight: 18,
+                color: palette.text,
+                marginTop: 14,
+              }}
+            >
+              On battery
+            </Text>
+            <View style={{ flexDirection: "row", marginTop: 8 }}>
+              {segmentedControl(
+                IDLE_SUSPEND_OPTIONS,
+                idleSuspendBattery,
+                (v) =>
+                  void setSuspendSetting(
+                    "idleSuspendBatteryMins",
+                    v,
+                    setIdleSuspendBattery,
+                  ),
+              )}
+            </View>
+            <Text
+              style={{
+                fontSize: 13,
+                lineHeight: 18,
+                color: palette.text,
+                marginTop: 14,
+              }}
+            >
+              On AC power
+            </Text>
+            <View style={{ flexDirection: "row", marginTop: 8 }}>
+              {segmentedControl(
+                IDLE_SUSPEND_OPTIONS,
+                idleSuspendAc,
+                (v) => void setSuspendSetting("idleSuspendAcMins", v, setIdleSuspendAc),
+              )}
+            </View>
+            <Text
+              style={{
+                fontSize: 13,
+                lineHeight: 18,
+                color: palette.text,
+                marginTop: 14,
+              }}
+            >
+              When the lid closes
+            </Text>
+            <View style={{ flexDirection: "row", marginTop: 8 }}>
+              {segmentedControl(
+                LID_ACTION_OPTIONS,
+                lidAction,
+                (v) => void setSuspendSetting("lidAction", v, setLidAction),
+              )}
+            </View>
+          </>,
+        )}
+        {card(
           <View style={{ flexDirection: "row" }}>
+            {secondaryButton("Sleep", () => void sleepSystem())}
             <Pressable
               onPress={() => void shutdownSystem()}
               style={{

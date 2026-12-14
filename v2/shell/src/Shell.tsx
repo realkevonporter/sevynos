@@ -384,6 +384,82 @@ export function Shell(): React.ReactElement {
       if (timer !== undefined) clearTimeout(timer);
     };
   }, []);
+  // Suspend policy + resume recovery (2026-12-14). The compositor
+  // owns suspend (lock grace, DPMS, /sys/power/state, relock) and,
+  // on newer builds, idle-suspend + lid policy; the settings live
+  // in `sevyn settings` (idleSuspendBatteryMins / idleSuspendAcMins
+  // / lidAction) and `sevyn suspend-policy apply` pushes them over
+  // the bridge. Apply once at boot, best-effort: a compositor
+  // without the policy op refuses, the CLI says so honestly, and
+  // boot never blocks on it — the settings stay saved for the
+  // compositor that understands them. Settings re-applies on every
+  // change, so this boot apply only covers a fresh compositor.
+  React.useEffect(() => {
+    void Sevyn.execAsync("sevyn suspend-policy apply")
+      .then((raw) => {
+        const { code } = execResult(raw);
+        Sevyn.log(
+          code === 0
+            ? "SHELL suspend-policy applied"
+            : "SHELL suspend-policy not applied (compositor may not support it yet)",
+        );
+      })
+      .catch(() => undefined);
+  }, []);
+  // Resume detection: the host does not forward the compositor's
+  // `resumed` event to the shell, so detect the wake here — a 5 s
+  // self-rescheduling timer (the hourly-sync shape above; no
+  // setInterval in this runtime) comparing Date.now() deltas.
+  // Timers pause while the machine is suspended, so a tick that
+  // lands far beyond its interval means the machine slept (or the
+  // clock stepped). The threshold is generous (>30 s gap on a 5 s
+  // timer) so a busy JS thread never trips it; a forward clock
+  // step from time sync can, and that false positive is harmless
+  // because both recovery verbs are idempotent best-effort, and
+  // the log line names the gap either way. A backward step is
+  // ignored. One resume fires once: the baseline resets on every
+  // tick, so the gap is observed exactly once.
+  //
+  // On resume: `sevyn net resume` (wifi reassociate + DHCP renew
+  // + announce) and `sevyn time sync` (the RTC/NTP re-sync; the
+  // wall clock may be stale after a long sleep) run in parallel —
+  // neither depends on the other, and a slow wifi reassociation
+  // must not delay the clock fix.
+  React.useEffect(() => {
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let last = Date.now();
+    const unref = (t: ReturnType<typeof setTimeout> | undefined): void => {
+      if (typeof t === "object" && t !== null && "unref" in t) {
+        (t as { unref: () => void }).unref();
+      }
+    };
+    const arm = (): void => {
+      timer = setTimeout(tick, 5000);
+      unref(timer);
+    };
+    const tick = (): void => {
+      if (stopped) return;
+      const now = Date.now();
+      const gapMs = now - last;
+      last = now;
+      if (gapMs > 30000) {
+        Sevyn.log("SHELL resumed gap=" + Math.round(gapMs / 1000) + "s");
+        void Sevyn.execAsync("sevyn net resume")
+          .then((raw) => {
+            Sevyn.log("SHELL net resume code=" + execResult(raw).code);
+          })
+          .catch(() => undefined);
+        void Sevyn.execAsync("sevyn time sync").catch(() => undefined);
+      }
+      arm();
+    };
+    arm();
+    return () => {
+      stopped = true;
+      if (timer !== undefined) clearTimeout(timer);
+    };
+  }, []);
   // Boot volume sync (Fix 3): statusd is the single source of truth
   // for the system volume, and the hardware Master is the level it
   // names — push statusd's volume into the hardware Master once at
