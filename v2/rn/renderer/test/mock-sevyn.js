@@ -1115,7 +1115,7 @@ const Sevyn = {
       width: 640,
       height: 360,
       fps: v.state === "playing" ? 30 : 0,
-      frames: Math.round(v.currentTime * 30),
+      frames: 1 + Math.round(v.currentTime * 30),
       audioFrames: Math.round(v.currentTime * 100),
       hasAudio: true,
       muted: v.muted,
@@ -1142,19 +1142,7 @@ const Sevyn = {
     v.state = "opened";
     v.currentTime = 0;
     v.muted = false;
-    return Promise.resolve(
-      JSON.stringify({
-        ok: true,
-        id: 1,
-        shm: "/sevyn-video-1",
-        width: 640,
-        height: 360,
-        duration: v.duration,
-        hasAudio: true,
-        muted: false,
-        codec: "h264",
-      }),
-    );
+    return Promise.resolve(Sevyn._videoStatusLine());
   },
   videoPlay(id) {
     const v = Sevyn._video;

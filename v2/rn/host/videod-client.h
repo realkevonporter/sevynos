@@ -45,6 +45,13 @@ class VideodClient {
  public:
   static constexpr const char* kDefaultSocketPath = "/run/sevyn-video.sock";
   static constexpr int kDefaultTimeoutMs = 5000;
+  // OPEN probes a network stream (playlist + first segment +
+  // stream info) before replying; on a slow link that legitimately
+  // takes longer than a verb roundtrip. The old flat 5 s timeout
+  // fired mid-probe, the shim retried, and each retry leaked a
+  // daemon slot (2026-12-14). videod bounds the probe itself at
+  // 25 s; the client waits a little past that.
+  static constexpr int kOpenTimeoutMs = 30000;
 
   // Socket path from SEVYN_VIDEO_SOCK when set, else the default.
   static std::string defaultSocketPath();
@@ -78,7 +85,7 @@ class VideodClient {
 
  private:
   // One line out, one reply line back (or a synthesized error line).
-  std::string roundtrip(const std::string& line) const;
+  std::string roundtrip(const std::string& line, int timeoutMs = -1) const;
 
   std::string socketPath_;
   int timeoutMs_;

@@ -41,10 +41,12 @@
 // mechanism as Camera's "camera:live". Sound likewise never touches
 // JS: videod writes the /sevyn-video-audio ring and audiod plays it.
 //
-// videod v1 limits, stated plainly so callers do not guess: max 4
-// concurrent videos, 1080p max, h264/vp8/vp9 video with aac/opus/
-// vorbis/mp3 audio; no AV1, no HEVC, no DRM. An HEVC .mov opens as
-// a clean `unsupported-codec` rejection, not a black rectangle.
+// videod limits, stated plainly so callers do not guess: max 4
+// concurrent videos, frames published within a 1920x1080 pixel
+// budget (larger sources downscale), h264/hevc/vp8/vp9/av1 video
+// with aac/opus/vorbis/mp3 audio, HLS incl. AES-128 segments; no
+// DASH, no DRM. An unsupported codec opens as a clean
+// `unsupported-codec` rejection, not a black rectangle.
 
 /**
  * A rejected video call. `code` is stable — callers switch on it.

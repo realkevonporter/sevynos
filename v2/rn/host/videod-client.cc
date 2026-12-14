@@ -99,7 +99,7 @@ std::string VideodClient::open(const std::string& uri) const {
       return errorJson("bad-argument",
                        "Video URI must not contain control characters.");
   }
-  return roundtrip("OPEN " + uri);
+  return roundtrip("OPEN " + uri, kOpenTimeoutMs);
 }
 
 std::string VideodClient::play(int id) const {
@@ -146,8 +146,11 @@ std::string VideodClient::setMuted(int id, bool muted) const {
 
 std::string VideodClient::list() const { return roundtrip("LIST"); }
 
-std::string VideodClient::roundtrip(const std::string& line) const {
-  struct timespec deadline = deadlineFromMs(timeoutMs_);
+std::string VideodClient::roundtrip(const std::string& line,
+                                    int timeoutMs) const {
+  if (timeoutMs < 0)
+    timeoutMs = timeoutMs_;
+  struct timespec deadline = deadlineFromMs(timeoutMs);
   int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
   if (fd < 0)
     return errorJson("video-unavailable", "Cannot reach the video service.");
@@ -191,8 +194,8 @@ std::string VideodClient::roundtrip(const std::string& line) const {
   if (flags >= 0)
     fcntl(fd, F_SETFL, flags);
   struct timeval tv;
-  tv.tv_sec = timeoutMs_ / 1000;
-  tv.tv_usec = (timeoutMs_ % 1000) * 1000;
+  tv.tv_sec = timeoutMs / 1000;
+  tv.tv_usec = (timeoutMs % 1000) * 1000;
   setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
   setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 

@@ -2,9 +2,10 @@
  *
  * The first-party video service for the SevynOS React Native Video
  * component (v1). It demuxes + decodes local files, http(s) and HLS
- * with ffmpeg (8.1.2, LGPL build — decoders h264/hevc/vp8/vp9/aac/
- * opus/vorbis/mp3 only; no AV1, no DASH in v1; demuxers include
- * mpegts + aac (ADTS) for HLS segments) and serves
+ * with ffmpeg (8.1.2, LGPL build — decoders h264/hevc/vp8/vp9/av1/
+ * aac/opus/vorbis/mp3 only; no DASH in v1; demuxers include
+ * mpegts + aac (ADTS) for HLS segments; the crypto protocol covers
+ * AES-128 HLS segments) and serves
  * playback over a Unix socket (/run/sevyn-video.sock) to the RN
  * host. One line in, one JSON line out (aid-style, mirroring
  * camd/audiod):
@@ -44,18 +45,37 @@
  * owner lets go). The ring persists for the daemon's lifetime;
  * videod owns it.
  *
- * A/V sync: audio is the master clock when audio exists — a video
- * frame waits (bounded) for the audio clock to reach its pts and
- * is dropped when it is more than one frame late; video-only
- * playback paces to the monotonic clock from the first frame's
- * pts. A network stall (HLS) sets state "buffering" and holds the
+ * Timestamps are normalized by the container start_time (HLS/TS
+ * pts start around 1.44 s, some streams far later): position,
+ * currentTime and pacing all run on a 0-based timeline. Pacing is
+ * monotonic-clock only — the decode thread must never wait on the
+ * audio clock, because the audio packets that would advance that
+ * clock sit behind the current video packet in the same demux
+ * queue (waiting froze HLS playback at ~1 frame/sec, 2026-12-14).
+ * A frame more than one frame late is dropped; a frame more than
+ * a second adrift either way re-bases the clock (stall recovery).
+ * A network stall (HLS) sets state "buffering" and holds the
  * last frame; it clears on the next frame. SEEK uses
  * av_seek_frame + decoder flush; a SEEK while paused decodes and
  * publishes the target frame immediately so the UI shows it.
  *
+ * Concurrency: one thread per client connection. OPEN reserves
+ * its slot before probing (a slow network probe never blocks
+ * STATUS/PLAY for other videos, and concurrent OPENs probe in
+ * parallel instead of serializing past the host's 5 s timeout —
+ * the old single-threaded loop leaked every timed-out OPEN's slot
+ * permanently, 2026-12-14). Per-video verb mutexes keep
+ * PLAY/PAUSE/SEEK/STOP serialized per video; a refcount keeps a
+ * video alive while any verb is in flight. A reaper stops
+ * non-playing videos no verb has touched for 120 s (live players
+ * poll STATUS twice a second), so an OPEN whose client vanished
+ * mid-probe frees its slot instead of squatting until reboot.
+ *
  * Limits (v1): max 4 concurrent videos (ids 1..4), a 1920x1080
- * pixel budget per frame (either dimension may reach 1920, so
- * 1080x1920 portrait fits; see video-frame.h), software decode.
+ * pixel budget per published frame (either dimension may reach
+ * 1920, so 1080x1920 portrait fits; larger sources are downscaled
+ * into the budget instead of rejected; see video-frame.h),
+ * software decode.
  * No DRM, no fullscreen handling here — that is the Genesis
  * window path.
  *
@@ -103,14 +123,18 @@
 #define DEFAULT_SOCK "/run/sevyn-video.sock"
 #define DEFAULT_AUDIOD_SOCK "/run/sevyn-audio.sock"
 #define MAX_LINE 8192
-/* A video frame that is more than one frame late is dropped, never
- * queued behind: the player never falls behind the clock. */
-#define MAX_VIDEO_WAIT_MS 300
 /* A demux read slower than this while playing is a network stall. */
 #define STALL_MS 1000
 /* Paused SEEK decodes forward at most this many packets looking for
  * the target frame; a broken file must not spin the command loop. */
 #define SEEK_MAX_PACKETS 600
+/* Non-playing video with no verb for this long is reaped (its
+ * client is gone: live players poll STATUS every 500 ms). */
+#define IDLE_REAP_MS 120000
+/* Whole OPEN (probe + first frame) deadline, enforced through the
+ * format interrupt callback so a chained segment fetch cannot
+ * hold a slot (or its client thread) forever. */
+#define OPEN_DEADLINE_MS 25000
 
 static volatile sig_atomic_t g_stop = 0;
 static const char *g_sock_path = DEFAULT_SOCK;
@@ -294,6 +318,7 @@ static void audio_ring_write_chunk(const int16_t *samples)
 /* --- per-video state --------------------------------------------------- */
 
 typedef enum {
+    V_OPENING, /* slot reserved, probe in flight on its client thread */
     V_OPENED,  /* opened, paused at 0 (or at the seek target) */
     V_PLAYING,
     V_PAUSED,
@@ -304,7 +329,7 @@ typedef enum {
 typedef struct video {
     bool used;
     int id;
-    char uri[1024];
+    char uri[4096]; /* signed URLs run long; MAX_LINE bounds the wire */
     char shm_name[64];
     int shm_fd;
     struct cam_frame_header *shm; /* mapped frame header, NULL until OPEN */
@@ -316,8 +341,11 @@ typedef struct video {
     AVCodecContext *adec;
     struct SwsContext *sws;
     SwrContext *swr;
-    int width;
+    int width;  /* published (possibly downscaled) dimensions */
     int height;
+    int src_width;  /* decoder dimensions sws_scale reads */
+    int src_height;
+    double start_offset; /* container start_time (s); pts are 0-based */
     double duration; /* seconds, 0 when unknown */
     double fps;
     char codec[32];
@@ -346,10 +374,22 @@ typedef struct video {
      * so complete 10 ms chunks out of a per-video pending buffer. */
     int16_t pending[AUD_SHM_FRAME_SAMPLES];
     int pending_n;
-    pthread_mutex_t mu;
+    pthread_mutex_t mu;      /* state/position/clock fields */
+    pthread_mutex_t verb_mu; /* serializes PLAY/PAUSE/SEEK/STOP/SETMUTE */
+    /* Slot bookkeeping, guarded by g_videos_mu (closing is atomic so
+     * PLAY can test it under v->mu): refs counts verbs in flight;
+     * the last ref drop on a closing video tears it down and frees
+     * the slot. last_activity_ms drives the idle reaper. */
+    int refs;
+    volatile sig_atomic_t closing;
+    int64_t last_activity_ms;
+    int64_t open_deadline_ms; /* interrupt-callback target; slot-owned
+                               * because nested AVIO contexts copy the
+                               * callback (a stack target dangles) */
 } video_t;
 
 static video_t g_videos[VIDEO_MAX_VIDEOS];
+static pthread_mutex_t g_videos_mu = PTHREAD_MUTEX_INITIALIZER;
 
 /* Claim the audio lease for v (PLAY / unmute-while-playing; newest
  * claim wins). The previous owner goes effectively silent at once —
@@ -420,6 +460,8 @@ static bool audio_lease_release(video_t *v)
 static const char *state_name(vstate_t s)
 {
     switch (s) {
+    case V_OPENING:
+        return "loading";
     case V_OPENED:
         return "opened";
     case V_PLAYING:
@@ -547,7 +589,8 @@ static double frame_pts_sec(video_t *v, const AVFrame *frame)
     if (frame->best_effort_timestamp == AV_NOPTS_VALUE)
         return v->position;
     AVRational tb = v->fmt->streams[v->vstream]->time_base;
-    return (double)frame->best_effort_timestamp * av_q2d(tb);
+    return (double)frame->best_effort_timestamp * av_q2d(tb) -
+           v->start_offset;
 }
 
 static double audio_pts_sec(video_t *v, const AVFrame *frame)
@@ -555,7 +598,8 @@ static double audio_pts_sec(video_t *v, const AVFrame *frame)
     if (frame->best_effort_timestamp == AV_NOPTS_VALUE)
         return v->audio_clock;
     AVRational tb = v->fmt->streams[v->astream]->time_base;
-    return (double)frame->best_effort_timestamp * av_q2d(tb);
+    return (double)frame->best_effort_timestamp * av_q2d(tb) -
+           v->start_offset;
 }
 
 /* Decode + resample one audio frame into the ring. Returns 0. */
@@ -586,40 +630,28 @@ static int decode_audio_frame(video_t *v, AVFrame *frame)
 static int publish_video_frame(video_t *v, AVFrame *frame)
 {
     double pts = frame_pts_sec(v, frame);
+    /* Pre-target GOP frames after a seek land before the target
+     * position: drop them without touching position/clock (the
+     * stall re-base below would otherwise rewind playback to the
+     * keyframe). Normal playback never sees pts this far behind
+     * position — audio runs at most a few hundred ms ahead. */
+    pthread_mutex_lock(&v->mu);
+    bool pre_target = pts < v->position - 0.5;
+    pthread_mutex_unlock(&v->mu);
+    if (pre_target)
+        return 1;
     double frame_dur = v->fps > 0.0 ? 1.0 / v->fps : 0.04;
     int64_t due_ms;
     pthread_mutex_lock(&v->mu);
     due_ms = v->clock_base_ms + (int64_t)(pts * 1000.0);
-    bool has_audio = v->has_audio;
     pthread_mutex_unlock(&v->mu);
 
-    if (has_audio) {
-        /* Audio is the master clock: wait (bounded) for the audio
-         * clock to reach this frame's pts. If the audio clock is
-         * already past pts + one frame, the frame is late — drop
-         * it. The bound keeps a stalled audio side from freezing
-         * video forever; past it, fall through to monotonic
-         * pacing. */
-        int64_t waited = 0;
-        for (;;) {
-            if (v->stop_thread)
-                return -1;
-            pthread_mutex_lock(&v->mu);
-            double ac = v->audio_clock;
-            pthread_mutex_unlock(&v->mu);
-            if (ac >= pts)
-                break;
-            if (ac > pts + frame_dur) {
-                return 1; /* audio already past us: late, drop */
-            }
-            if (waited >= MAX_VIDEO_WAIT_MS)
-                break;
-            sleep_ms(2);
-            waited += 2;
-        }
-    }
-    /* Monotonic pacing: sleep until the frame is due, drop it when
-     * it is more than one frame late. */
+    /* Monotonic pacing only. Never wait on the audio clock here:
+     * this thread is the only demux reader, so the audio packets
+     * that would advance that clock are queued behind the current
+     * video packet — waiting on it stalls every frame (the HLS
+     * freeze). Audio packets between video frames are read at
+     * video pace, which throttles the ring writes to realtime. */
     for (;;) {
         if (v->stop_thread)
             return -1;
@@ -627,16 +659,26 @@ static int publish_video_frame(video_t *v, AVFrame *frame)
         if (now >= due_ms)
             break;
         if (due_ms - now > 1000) {
-            /* Clock jumped (seek re-based while we waited): re-read. */
+            /* Frame due far in the future (clock/pts mismatch, e.g.
+             * a failed seek): re-base so this frame is due now and
+             * pacing continues from here, instead of publishing
+             * every following frame immediately (fast-forward). */
             pthread_mutex_lock(&v->mu);
-            due_ms = v->clock_base_ms + (int64_t)(pts * 1000.0);
+            v->clock_base_ms = now - (int64_t)(pts * 1000.0);
+            due_ms = now;
             pthread_mutex_unlock(&v->mu);
-            if (due_ms - now > 1000)
-                break; /* still far out: publish now, never sleep >1 s */
+            break;
         }
         sleep_ms(due_ms - now > 10 ? 10 : due_ms - now);
     }
-    if (now_ms() > due_ms + (int64_t)(frame_dur * 1000.0))
+    if (now_ms() - due_ms > 1000) {
+        /* More than a second late (network stall): re-base and
+         * publish instead of dropping every frame until the pts
+         * catches up with a clock that ran through the stall. */
+        pthread_mutex_lock(&v->mu);
+        v->clock_base_ms = now_ms() - (int64_t)(pts * 1000.0);
+        pthread_mutex_unlock(&v->mu);
+    } else if (now_ms() > due_ms + (int64_t)(frame_dur * 1000.0))
         return 1; /* more than one frame late: drop */
 
     if (v->sws == NULL)
@@ -647,7 +689,7 @@ static int publish_video_frame(video_t *v, AVFrame *frame)
     uint8_t *dst[4] = {rgba, NULL, NULL, NULL};
     int stride[4] = {v->width * 4, 0, 0, 0};
     sws_scale(v->sws, (const uint8_t *const *)frame->data, frame->linesize,
-              0, v->height, dst, stride);
+              0, v->src_height, dst, stride);
     pthread_mutex_lock(&v->mu);
     publish_frame(v, rgba, pts);
     pthread_mutex_unlock(&v->mu);
@@ -662,8 +704,9 @@ static int publish_video_frame(video_t *v, AVFrame *frame)
 static int do_seek_locked(video_t *v, double seconds)
 {
     AVStream *st = v->fmt->streams[v->vstream];
-    int64_t ts = av_rescale_q((int64_t)(seconds * AV_TIME_BASE), AV_TIME_BASE_Q,
-                              st->time_base);
+    int64_t ts = av_rescale_q(
+        (int64_t)((seconds + v->start_offset) * AV_TIME_BASE), AV_TIME_BASE_Q,
+        st->time_base);
     if (av_seek_frame(v->fmt, v->vstream, ts, AVSEEK_FLAG_BACKWARD) < 0)
         return -1;
     avcodec_flush_buffers(v->vdec);
@@ -714,7 +757,8 @@ static int decode_forward_publish(video_t *v, double seconds)
                         int stride[4] = {v->width * 4, 0, 0, 0};
                         sws_scale(v->sws,
                                   (const uint8_t *const *)frame->data,
-                                  frame->linesize, 0, v->height, dst, stride);
+                                  frame->linesize, 0, v->src_height, dst,
+                                  stride);
                         pthread_mutex_lock(&v->mu);
                         publish_frame(v, rgba, pts);
                         pthread_mutex_unlock(&v->mu);
@@ -793,7 +837,18 @@ static void *decode_thread(void *arg)
         pthread_mutex_unlock(&v->mu);
         if (seek) {
             pthread_mutex_lock(&v->mu);
-            do_seek_locked(v, target);
+            if (do_seek_locked(v, target) != 0) {
+                /* Seek failed (e.g. HLS playlist that cannot seek):
+                 * keep playing from the real position — re-base the
+                 * clock on it instead of dropping/racing frames
+                 * against the target that never landed. */
+                v->seek_req = false;
+                v->clock_base_ms =
+                    now_ms() - (int64_t)(v->position * 1000.0);
+                v->audio_clock = v->position;
+                log_msg("video %d seek to %.3f failed, continuing at %.3f",
+                        v->id, target, v->position);
+            }
             pthread_mutex_unlock(&v->mu);
         }
         int64_t t0 = now_ms();
@@ -884,7 +939,10 @@ static int start_thread(video_t *v)
 
 static void teardown_video(video_t *v)
 {
-    /* Caller guarantees no decode thread is running. */
+    /* Caller guarantees no decode thread is running and no verb
+     * holds a ref (see video_unref). Frees the slot last, under
+     * g_videos_mu, so a concurrent OPEN cannot reserve the slot
+     * while its fields are still being torn down. */
     if (v->sws != NULL) {
         sws_freeContext(v->sws);
         v->sws = NULL;
@@ -917,7 +975,6 @@ static void teardown_video(video_t *v)
         shm_unlink(v->shm_name);
         v->shm_name[0] = '\0';
     }
-    v->used = false;
     v->state = V_UNUSED;
     v->uri[0] = '\0';
     v->has_audio = false;
@@ -925,12 +982,69 @@ static void teardown_video(video_t *v)
     v->is_network = false;
     v->audio_started = false;
     v->pending_n = 0;
+    v->width = 0;
+    v->height = 0;
+    v->src_width = 0;
+    v->src_height = 0;
+    v->start_offset = 0.0;
+    v->frames = 0;
+    v->audio_frames = 0;
+    v->position = 0.0;
+    pthread_mutex_lock(&g_videos_mu);
+    v->used = false;
+    v->closing = 0;
+    pthread_mutex_unlock(&g_videos_mu);
+}
+
+static void video_unref(video_t *v);
+
+/* Take a ref on an open video for one verb. NULL when the id is
+ * unused, still opening, or closing (STOP/reaper won the race) —
+ * all read as no-such-video to the caller. Every verb counts as
+ * activity for the idle reaper. */
+static video_t *video_ref(int id)
+{
+    if (id < 1 || id > VIDEO_MAX_VIDEOS)
+        return NULL;
+    pthread_mutex_lock(&g_videos_mu);
+    video_t *v = &g_videos[id - 1];
+    if (!v->used || v->closing) {
+        pthread_mutex_unlock(&g_videos_mu);
+        return NULL;
+    }
+    v->refs++;
+    v->last_activity_ms = now_ms();
+    pthread_mutex_unlock(&g_videos_mu);
+    /* state flips V_OPENING -> V_OPENED under v->mu at OPEN commit;
+     * read it under the same mutex. */
+    pthread_mutex_lock(&v->mu);
+    bool opening = v->state == V_OPENING;
+    pthread_mutex_unlock(&v->mu);
+    if (opening) {
+        video_unref(v);
+        return NULL;
+    }
+    return v;
+}
+
+/* Drop a verb's ref. The last drop on a closing video tears it
+ * down (decode thread already joined by STOP/the reaper) and
+ * frees the slot. */
+static void video_unref(video_t *v)
+{
+    pthread_mutex_lock(&g_videos_mu);
+    v->refs--;
+    bool last = v->closing && v->refs == 0;
+    pthread_mutex_unlock(&g_videos_mu);
+    if (last)
+        teardown_video(v);
 }
 
 static bool codec_supported_video(enum AVCodecID id)
 {
     return id == AV_CODEC_ID_H264 || id == AV_CODEC_ID_HEVC ||
-           id == AV_CODEC_ID_VP8 || id == AV_CODEC_ID_VP9;
+           id == AV_CODEC_ID_VP8 || id == AV_CODEC_ID_VP9 ||
+           id == AV_CODEC_ID_AV1;
 }
 
 static bool codec_supported_audio(enum AVCodecID id)
@@ -962,7 +1076,18 @@ static void reply_err(FILE *out, const char *code, const char *message)
 
 /* Status fields shared by PLAY/PAUSE/SEEK/STATUS replies. Caller
  * holds v->mu. */
+static void status_fields_pos_locked(FILE *out, video_t *v,
+                                     double position_override);
 static void status_fields_locked(FILE *out, video_t *v)
+{
+    status_fields_pos_locked(out, v, -1.0);
+}
+
+/* position_override >= 0 reports that currentTime instead of the
+ * stored position (a playing SEEK replies with its target while
+ * the stored position stays real until the seek lands). */
+static void status_fields_pos_locked(FILE *out, video_t *v,
+                                     double position_override)
 {
     const char *state = v->buffering && v->state == V_PLAYING
                             ? "buffering"
@@ -972,22 +1097,22 @@ static void status_fields_locked(FILE *out, video_t *v)
             "\"duration\":%.3f,\"width\":%d,\"height\":%d,\"fps\":%u,"
             "\"frames\":%llu,\"audioFrames\":%llu,\"hasAudio\":%s,"
             "\"muted\":%s,\"codec\":\"%s\",\"shm\":\"%s\"",
-            v->id, state, v->position, v->duration, v->width, v->height,
+            v->id, state,
+            position_override >= 0.0 ? position_override : v->position,
+            v->duration, v->width, v->height,
             v->fps_val, (unsigned long long)v->frames,
             (unsigned long long)v->audio_frames, v->has_audio ? "true" : "false",
             v->muted ? "true" : "false",
             v->codec, v->shm_name);
 }
 
-static video_t *find_video(int id)
-{
-    if (id < 1 || id > VIDEO_MAX_VIDEOS)
-        return NULL;
-    video_t *v = &g_videos[id - 1];
-    return v->used ? v : NULL;
-}
-
 /* --- OPEN -------------------------------------------------------------- */
+
+/* avformat interrupt callback: abort the probe past its deadline. */
+static int open_interrupt(void *opaque)
+{
+    return now_ms() > *(int64_t *)opaque ? 1 : 0;
+}
 
 static void handle_open(FILE *out, const char *uri)
 {
@@ -1001,13 +1126,29 @@ static void handle_open(FILE *out, const char *uri)
         reply_err(out, "bad-argument", "URI too long or invalid");
         return;
     }
+    /* Reserve the slot BEFORE probing: concurrent OPENs probe in
+     * parallel on their own client threads, the cap counts
+     * in-flight opens, and no other verb waits behind this probe.
+     * The reservation is this handler's ref; every failure path
+     * below releases it (closing + unref), the
+     * success path unrefs after replying. */
     video_t *v = NULL;
+    pthread_mutex_lock(&g_videos_mu);
     for (int i = 0; i < VIDEO_MAX_VIDEOS; i++) {
         if (!g_videos[i].used) {
             v = &g_videos[i];
             break;
         }
     }
+    if (v != NULL) {
+        v->used = true;
+        v->closing = 0;
+        v->refs = 1;
+        v->state = V_OPENING;
+        v->last_activity_ms = now_ms();
+        memcpy(v->uri, uri, strlen(uri) + 1); /* length checked above */
+    }
+    pthread_mutex_unlock(&g_videos_mu);
     if (v == NULL) {
         reply_err(out, "too-many-videos",
                   "maximum 4 concurrent videos are already open");
@@ -1015,31 +1156,61 @@ static void handle_open(FILE *out, const char *uri)
     }
     int id = (int)(v - g_videos) + 1;
 
-    char path[1024];
+    char path[4096];
     const char *input = uri;
     if (strncmp(uri, "file://", 7) == 0)
         input = uri + 7;
-    snprintf(path, sizeof(path), "%s", input);
+    memcpy(path, input, strlen(input) + 1); /* uri length checked */
     bool is_network = strncmp(input, "http://", 7) == 0 ||
                       strncmp(input, "https://", 8) == 0;
 
-    AVFormatContext *fmt = NULL;
+    AVFormatContext *fmt = avformat_alloc_context();
+    if (fmt == NULL) {
+        reply_err(out, "open-failed", "cannot allocate demuxer");
+        v->closing = 1;
+        video_unref(v);
+        return;
+    }
+    /* Bound the whole probe: a chained HLS segment fetch must not
+     * hold the slot past the deadline. The callback target lives
+     * in the slot (nested AVIO contexts copy the callback, so a
+     * stack target would dangle after OPEN returns); it is
+     * cleared at commit, and any copied callback that survives
+     * reads a deadline in the past only during a later probe of
+     * the same slot, which re-arms it first. */
+    v->open_deadline_ms = now_ms() + OPEN_DEADLINE_MS;
+    fmt->interrupt_callback.callback = open_interrupt;
+    fmt->interrupt_callback.opaque = &v->open_deadline_ms;
+    /* Cap stream probing: the defaults (5 MB / 5 s of media) make
+     * find_stream_info download seconds of HLS segments before
+     * OPEN can reply — most of the old open latency. */
+    fmt->probesize = 2 * 1024 * 1024;
+    fmt->max_analyze_duration = 2 * AV_TIME_BASE;
     AVDictionary *opts = NULL;
     if (is_network) {
-        /* Bound the demuxer's network waits so a dead HLS URL
-         * fails OPEN instead of hanging the command loop. */
-        av_dict_set(&opts, "timeout", "5000000", 0);
-        av_dict_set(&opts, "rw_timeout", "5000000", 0);
+        /* Bound each network wait; the interrupt deadline bounds
+         * the chain. allowed_*_extensions: signed CDN segment URLs
+         * often carry no .ts/.m4s suffix. user_agent: some CDNs
+         * refuse ffmpeg's default Lavf agent. */
+        av_dict_set(&opts, "timeout", "10000000", 0);
+        av_dict_set(&opts, "rw_timeout", "10000000", 0);
+        av_dict_set(&opts, "user_agent", "SevynOS videod", 0);
+        av_dict_set(&opts, "allowed_extensions", "ALL", 0);
+        av_dict_set(&opts, "allowed_segment_extensions", "ALL", 0);
     }
     if (avformat_open_input(&fmt, path, NULL, &opts) != 0) {
         av_dict_free(&opts);
         reply_err(out, "open-failed", "cannot open URI (demux failed)");
+        v->closing = 1;
+        video_unref(v);
         return;
     }
     av_dict_free(&opts);
     if (avformat_find_stream_info(fmt, NULL) < 0) {
         avformat_close_input(&fmt);
         reply_err(out, "open-failed", "cannot probe streams");
+        v->closing = 1;
+        video_unref(v);
         return;
     }
     const AVCodec *vcodec = NULL;
@@ -1047,28 +1218,47 @@ static void handle_open(FILE *out, const char *uri)
     if (vstream < 0 || vcodec == NULL) {
         avformat_close_input(&fmt);
         reply_err(out, "no-video-stream", "no video stream in URI");
+        v->closing = 1;
+        video_unref(v);
         return;
     }
     if (!codec_supported_video(vcodec->id)) {
         avformat_close_input(&fmt);
         reply_err(out, "unsupported-codec",
-                  "video codec is not supported in v1 (h264/hevc/vp8/vp9 only)");
+                  "video codec is not supported (h264/hevc/vp8/vp9/av1 only)");
+        v->closing = 1;
+        video_unref(v);
         return;
     }
     AVStream *vs = fmt->streams[vstream];
     AVCodecParameters *par = vs->codecpar;
-    /* Pixel-budget cap, not separate W/H caps: 1080x1920 portrait
-     * fits the same segment as 1920x1080 (video-frame.h). Each
-     * dimension is still capped at 1920 (the painter's per-axis
-     * bound), and the product at the 1920x1080 budget. */
-    if (par->width <= 0 || par->height <= 0 || par->width > VIDEO_FRAME_MAX_W ||
-        par->height > VIDEO_FRAME_MAX_H ||
-        (int64_t)par->width * par->height > VIDEO_FRAME_MAX_PIXELS) {
+    if (par->width <= 0 || par->height <= 0) {
         avformat_close_input(&fmt);
-        reply_err(out, "unsupported-codec",
-                  "video exceeds the 1920x1080 pixel budget");
+        reply_err(out, "no-video-stream", "video stream has no dimensions");
+        v->closing = 1;
+        video_unref(v);
         return;
     }
+    /* Published-frame budget (video-frame.h): each dimension at
+     * most 1920 and the product at most 1920x1080, so 1080x1920
+     * portrait fits the segment. Larger sources (4K phone video,
+     * a master playlist's top variant) are downscaled into the
+     * budget by sws instead of rejected outright. */
+    double scale = 1.0;
+    if (par->width > VIDEO_FRAME_MAX_W)
+        scale = (double)VIDEO_FRAME_MAX_W / par->width;
+    if (par->height * scale > VIDEO_FRAME_MAX_H)
+        scale = (double)VIDEO_FRAME_MAX_H / par->height;
+    if ((double)par->width * par->height * scale * scale >
+        VIDEO_FRAME_MAX_PIXELS)
+        scale = sqrt((double)VIDEO_FRAME_MAX_PIXELS /
+                     ((double)par->width * par->height));
+    int dst_width = (int)(par->width * scale) & ~1;
+    int dst_height = (int)(par->height * scale) & ~1;
+    if (dst_width < 2)
+        dst_width = 2;
+    if (dst_height < 2)
+        dst_height = 2;
     AVCodecContext *vdec = avcodec_alloc_context3(vcodec);
     if (vdec == NULL ||
         avcodec_parameters_to_context(vdec, par) < 0 ||
@@ -1076,6 +1266,8 @@ static void handle_open(FILE *out, const char *uri)
         avcodec_free_context(&vdec);
         avformat_close_input(&fmt);
         reply_err(out, "open-failed", "cannot open video decoder");
+        v->closing = 1;
+        video_unref(v);
         return;
     }
     /* Audio is optional: a stream with an unsupported codec is
@@ -1102,13 +1294,15 @@ static void handle_open(FILE *out, const char *uri)
     }
 
     struct SwsContext *sws = sws_getContext(
-        par->width, par->height, (enum AVPixelFormat)par->format, par->width,
-        par->height, AV_PIX_FMT_RGBA, SWS_BILINEAR, NULL, NULL, NULL);
+        par->width, par->height, (enum AVPixelFormat)par->format, dst_width,
+        dst_height, AV_PIX_FMT_RGBA, SWS_BILINEAR, NULL, NULL, NULL);
     if (sws == NULL) {
         avcodec_free_context(&adec);
         avcodec_free_context(&vdec);
         avformat_close_input(&fmt);
         reply_err(out, "open-failed", "cannot create scaler");
+        v->closing = 1;
+        video_unref(v);
         return;
     }
     SwrContext *swr = NULL;
@@ -1153,6 +1347,8 @@ static void handle_open(FILE *out, const char *uri)
         avcodec_free_context(&vdec);
         avformat_close_input(&fmt);
         reply_err(out, "open-failed", "cannot create video frame segment");
+        v->closing = 1;
+        video_unref(v);
         return;
     }
     if (ftruncate(shm_fd, (off_t)VIDEO_SHM_SIZE) != 0) {
@@ -1163,6 +1359,8 @@ static void handle_open(FILE *out, const char *uri)
         avcodec_free_context(&vdec);
         avformat_close_input(&fmt);
         reply_err(out, "open-failed", "cannot size video frame segment");
+        v->closing = 1;
+        video_unref(v);
         return;
     }
     void *map = mmap(NULL, VIDEO_SHM_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED,
@@ -1175,6 +1373,8 @@ static void handle_open(FILE *out, const char *uri)
         avcodec_free_context(&vdec);
         avformat_close_input(&fmt);
         reply_err(out, "open-failed", "cannot map video frame segment");
+        v->closing = 1;
+        video_unref(v);
         return;
     }
     struct cam_frame_header *hdr = map;
@@ -1194,11 +1394,32 @@ static void handle_open(FILE *out, const char *uri)
     else if (vs->r_frame_rate.num > 0 && vs->r_frame_rate.den > 0)
         fps = av_q2d(vs->r_frame_rate);
 
-    memset(v, 0, sizeof(*v));
-    pthread_mutex_init(&v->mu, NULL);
-    v->used = true;
+    /* Commit. No memset: mu/verb_mu are initialized once in main
+     * and refs/closing/used are the reservation bookkeeping. */
+    fmt->interrupt_callback.callback = NULL;
+    fmt->interrupt_callback.opaque = NULL;
+    /* Disarm copies nested AVIO contexts made of the callback:
+     * playback reads must never trip the probe deadline. */
+    v->open_deadline_ms = INT64_MAX;
+    /* Under v->mu: LIST reads these fields under the same mutex
+     * while the video is still V_OPENING. */
+    pthread_mutex_lock(&v->mu);
     v->id = id;
-    snprintf(v->uri, sizeof(v->uri), "%s", uri);
+    v->seq = 0;
+    v->buffering = false;
+    v->audio_started = false;
+    v->position = 0.0;
+    v->audio_clock = 0.0;
+    v->frames = 0;
+    v->audio_frames = 0;
+    v->fps_window_frames = 0;
+    v->fps_window_start_ms = 0;
+    v->fps_val = 0;
+    v->thread_running = false;
+    v->stop_thread = 0;
+    v->seek_req = false;
+    v->seek_target = 0.0;
+    v->pending_n = 0;
     snprintf(v->shm_name, sizeof(v->shm_name), "%s", shm_name);
     v->shm_fd = shm_fd;
     v->shm = hdr;
@@ -1209,8 +1430,14 @@ static void handle_open(FILE *out, const char *uri)
     v->adec = adec;
     v->sws = sws;
     v->swr = swr;
-    v->width = par->width;
-    v->height = par->height;
+    v->width = dst_width;
+    v->height = dst_height;
+    v->src_width = par->width;
+    v->src_height = par->height;
+    v->start_offset =
+        fmt->start_time != AV_NOPTS_VALUE && fmt->start_time > 0
+            ? (double)fmt->start_time / (double)AV_TIME_BASE
+            : 0.0;
     v->duration = duration;
     v->fps = fps;
     snprintf(v->codec, sizeof(v->codec), "%s", avcodec_get_name(vcodec->id));
@@ -1219,6 +1446,7 @@ static void handle_open(FILE *out, const char *uri)
     v->is_network = is_network;
     v->state = V_OPENED;
     v->clock_base_ms = now_ms();
+    pthread_mutex_unlock(&v->mu);
     /* First frame on OPEN: decode one frame and publish it paused,
      * so the UI shows a poster instead of a blank surface before
      * PLAY. Best-effort — a stream whose first frame cannot be
@@ -1242,23 +1470,37 @@ static void handle_open(FILE *out, const char *uri)
         v->audio_clock = 0.0;
         pthread_mutex_unlock(&v->mu);
     }
-    log_msg("open video %d: %s %dx%d %.3fs fps %.2f audio %s", id, v->codec,
-            v->width, v->height, duration, fps, has_audio ? "yes" : "no");
-    fprintf(out,
-            "{\"ok\":true,\"id\":%d,\"shm\":\"%s\",\"width\":%d,\"height\":%d,"
-            "\"duration\":%.3f,\"hasAudio\":%s,\"muted\":%s,\"codec\":\"%s\"}\n",
-            id, shm_name, v->width, v->height, duration,
-            has_audio ? "true" : "false", v->muted ? "true" : "false",
-            v->codec);
+    log_msg("open video %d: %s %dx%d (src %dx%d, start %.3fs) %.3fs fps %.2f "
+            "audio %s",
+            id, v->codec, v->width, v->height, v->src_width, v->src_height,
+            v->start_offset, duration, fps, has_audio ? "yes" : "no");
+    /* Full status shape, frames included: the first frame is
+     * already published, and the client gates its picture on
+     * frames>0 — the old short reply reported 0 and hid the
+     * picture until the first STATUS poll. */
+    pthread_mutex_lock(&v->mu);
+    fprintf(out, "{\"ok\":true,");
+    status_fields_locked(out, v);
+    fprintf(out, "}\n");
+    pthread_mutex_unlock(&v->mu);
+    video_unref(v);
 }
 
 /* --- verbs ------------------------------------------------------------- */
 
 static void handle_play(FILE *out, int id)
 {
-    video_t *v = find_video(id);
+    video_t *v = video_ref(id);
     if (v == NULL) {
         reply_err(out, "no-such-video", "no video with that id");
+        return;
+    }
+    pthread_mutex_lock(&v->verb_mu);
+    if (v->closing) {
+        /* STOP/the reaper won while this verb queued on verb_mu. */
+        reply_err(out, "no-such-video", "no video with that id");
+        pthread_mutex_unlock(&v->verb_mu);
+        video_unref(v);
         return;
     }
     bool claim_audio = false;
@@ -1277,7 +1519,7 @@ static void handle_play(FILE *out, int id)
         status_fields_locked(out, v);
         fprintf(out, "}\n");
         pthread_mutex_unlock(&v->mu);
-        return;
+        goto done;
     }
     if (v->state == V_ENDED) {
         /* PLAY after ended restarts from 0 (decode thread is gone,
@@ -1296,7 +1538,7 @@ static void handle_play(FILE *out, int id)
         v->state = V_PAUSED;
         pthread_mutex_unlock(&v->mu);
         reply_err(out, "open-failed", "cannot start decode thread");
-        return;
+        goto done;
     }
     pthread_mutex_unlock(&v->mu);
     if (claim_audio && audio_lease_claim(v))
@@ -1307,13 +1549,24 @@ static void handle_play(FILE *out, int id)
     status_fields_locked(out, v);
     fprintf(out, "}\n");
     pthread_mutex_unlock(&v->mu);
+done:
+    pthread_mutex_unlock(&v->verb_mu);
+    video_unref(v);
 }
 
 static void handle_pause(FILE *out, int id)
 {
-    video_t *v = find_video(id);
+    video_t *v = video_ref(id);
     if (v == NULL) {
         reply_err(out, "no-such-video", "no video with that id");
+        return;
+    }
+    pthread_mutex_lock(&v->verb_mu);
+    if (v->closing) {
+        /* STOP/the reaper won while this verb queued on verb_mu. */
+        reply_err(out, "no-such-video", "no video with that id");
+        pthread_mutex_unlock(&v->verb_mu);
+        video_unref(v);
         return;
     }
     pthread_mutex_lock(&v->mu);
@@ -1335,55 +1588,59 @@ static void handle_pause(FILE *out, int id)
     status_fields_locked(out, v);
     fprintf(out, "}\n");
     pthread_mutex_unlock(&v->mu);
+    pthread_mutex_unlock(&v->verb_mu);
+    video_unref(v);
 }
 
 static void handle_seek(FILE *out, int id, const char *arg)
 {
-    video_t *v = find_video(id);
+    video_t *v = video_ref(id);
     if (v == NULL) {
         reply_err(out, "no-such-video", "no video with that id");
+        return;
+    }
+    pthread_mutex_lock(&v->verb_mu);
+    if (v->closing) {
+        /* STOP/the reaper won while this verb queued on verb_mu. */
+        reply_err(out, "no-such-video", "no video with that id");
+        pthread_mutex_unlock(&v->verb_mu);
+        video_unref(v);
         return;
     }
     char *end = NULL;
     double seconds = strtod(arg ? arg : "", &end);
     if (arg == NULL || end == arg || *end != '\0' || !isfinite(seconds)) {
         reply_err(out, "bad-argument", "SEEK requires a number of seconds");
-        return;
+        goto done;
     }
     if (seconds < 0.0 || (v->duration > 0.0 && seconds > v->duration)) {
         char msg[128];
         snprintf(msg, sizeof(msg), "seek %.3f is outside 0..%.3f", seconds,
                  v->duration);
         reply_err(out, "bad-argument", msg);
-        return;
+        goto done;
     }
     pthread_mutex_lock(&v->mu);
     vstate_t state = v->state;
     pthread_mutex_unlock(&v->mu);
     if (state == V_PLAYING) {
         /* The decode thread performs the seek (it owns the format
-         * context); the reply reports the target immediately. */
+         * context); the reply reports the target immediately, but
+         * the stored position/clock only move when the seek lands
+         * (do_seek_locked) — a failed seek keeps playing from the
+         * real position instead of a fictional one. */
         pthread_mutex_lock(&v->mu);
         v->seek_req = true;
         v->seek_target = seconds;
-        v->position = seconds;
-        v->audio_clock = seconds;
-        v->clock_base_ms = now_ms() - (int64_t)(seconds * 1000.0);
         fprintf(out, "{\"ok\":true,");
-        status_fields_locked(out, v);
+        status_fields_pos_locked(out, v, seconds);
         fprintf(out, "}\n");
         pthread_mutex_unlock(&v->mu);
-        return;
+        goto done;
     }
-    /* Paused / opened / ended: seek + publish the target frame now. */
-    if (seek_publish_frame(v, seconds) != 0) {
-        /* No frame published (EOF before target, or a broken
-         * file): still report the seek — the position moved, the
-         * last frame holds. */
-        pthread_mutex_lock(&v->mu);
-        v->position = seconds;
-        pthread_mutex_unlock(&v->mu);
-    }
+    /* Paused / opened / ended: seek + publish the target frame now.
+     * On failure the real position stands (the last frame holds). */
+    seek_publish_frame(v, seconds);
     pthread_mutex_lock(&v->mu);
     if (v->state == V_ENDED)
         v->state = V_PAUSED; /* a seek off the end re-opens playback */
@@ -1391,39 +1648,66 @@ static void handle_seek(FILE *out, int id, const char *arg)
     status_fields_locked(out, v);
     fprintf(out, "}\n");
     pthread_mutex_unlock(&v->mu);
+done:
+    pthread_mutex_unlock(&v->verb_mu);
+    video_unref(v);
 }
 
-static void handle_stop(FILE *out, int id)
+/* Shared STOP body (verb + idle reaper): mark closing so no new
+ * verb refs land, release the audio lease, join the decode
+ * thread. Caller holds a ref and verb_mu; teardown happens on
+ * the last unref. */
+static void stop_video_locked(video_t *v)
 {
-    video_t *v = find_video(id);
-    if (v == NULL) {
-        reply_err(out, "no-such-video", "no video with that id");
-        return;
-    }
+    v->closing = 1;
     /* Release first: the decode thread goes silent at once (its
      * audio_feed gate closes), then join it. */
     bool need_audio_stop = audio_lease_release(v);
     stop_thread_join(v);
     if (need_audio_stop)
         audiod_call("VIDEOSTOP");
-    pthread_mutex_lock(&v->mu);
-    pthread_mutex_unlock(&v->mu);
-    pthread_mutex_destroy(&v->mu);
-    teardown_video(v);
-    fprintf(out, "{\"ok\":true,\"id\":%d}\n", id);
-    log_msg("stop video %d", id);
 }
 
-static void handle_setmute(FILE *out, int id, const char *arg)
+static void handle_stop(FILE *out, int id)
 {
-    video_t *v = find_video(id);
+    video_t *v = video_ref(id);
     if (v == NULL) {
         reply_err(out, "no-such-video", "no video with that id");
         return;
     }
+    pthread_mutex_lock(&v->verb_mu);
+    if (v->closing) {
+        /* STOP/the reaper won while this verb queued on verb_mu. */
+        reply_err(out, "no-such-video", "no video with that id");
+        pthread_mutex_unlock(&v->verb_mu);
+        video_unref(v);
+        return;
+    }
+    stop_video_locked(v);
+    fprintf(out, "{\"ok\":true,\"id\":%d}\n", id);
+    log_msg("stop video %d", id);
+    pthread_mutex_unlock(&v->verb_mu);
+    video_unref(v);
+}
+
+static void handle_setmute(FILE *out, int id, const char *arg)
+{
+    video_t *v = video_ref(id);
+    if (v == NULL) {
+        reply_err(out, "no-such-video", "no video with that id");
+        return;
+    }
+    pthread_mutex_lock(&v->verb_mu);
+    if (v->closing) {
+        /* STOP/the reaper won while this verb queued on verb_mu. */
+        reply_err(out, "no-such-video", "no video with that id");
+        pthread_mutex_unlock(&v->verb_mu);
+        video_unref(v);
+        return;
+    }
     if (arg == NULL || (strcmp(arg, "0") != 0 && strcmp(arg, "1") != 0)) {
         reply_err(out, "bad-argument", "SETMUTE requires <id> <0|1>");
-        return;
+        goto done;
     }
     bool muted = arg[0] == '1';
     bool playing = false;
@@ -1454,11 +1738,14 @@ static void handle_setmute(FILE *out, int id, const char *arg)
     status_fields_locked(out, v);
     fprintf(out, "}\n");
     pthread_mutex_unlock(&v->mu);
+done:
+    pthread_mutex_unlock(&v->verb_mu);
+    video_unref(v);
 }
 
 static void handle_status(FILE *out, int id)
 {
-    video_t *v = find_video(id);
+    video_t *v = video_ref(id);
     if (v == NULL) {
         reply_err(out, "no-such-video", "no video with that id");
         return;
@@ -1468,6 +1755,7 @@ static void handle_status(FILE *out, int id)
     status_fields_locked(out, v);
     fprintf(out, "}\n");
     pthread_mutex_unlock(&v->mu);
+    video_unref(v);
 }
 
 static void handle_list(FILE *out)
@@ -1476,7 +1764,12 @@ static void handle_list(FILE *out)
     bool first = true;
     for (int i = 0; i < VIDEO_MAX_VIDEOS; i++) {
         video_t *v = &g_videos[i];
-        if (!v->used)
+        pthread_mutex_lock(&g_videos_mu);
+        bool listed = v->used && !v->closing;
+        if (listed)
+            v->refs++;
+        pthread_mutex_unlock(&g_videos_mu);
+        if (!listed)
             continue;
         pthread_mutex_lock(&v->mu);
         fprintf(out, "%s{\"id\":%d,\"state\":\"%s\",\"uri\":\"", first ? "" : ",",
@@ -1488,12 +1781,55 @@ static void handle_list(FILE *out)
                 v->width, v->height, v->duration, v->position,
                 v->muted ? "true" : "false");
         pthread_mutex_unlock(&v->mu);
+        video_unref(v);
         first = false;
     }
     fprintf(out, "]}\n");
 }
 
-/* One client connection: lines until EOF. Returns true on SHUTDOWN. */
+/* Idle reaper: stop non-playing videos no verb has touched for
+ * IDLE_REAP_MS. This is what frees a slot whose OPEN client
+ * vanished mid-probe (the reply went nowhere, nobody will ever
+ * STOP it) instead of leaking it until reboot. Live players poll
+ * STATUS every 500 ms, so they are never idle. */
+static void *reaper_thread(void *arg)
+{
+    (void)arg;
+    while (!g_stop) {
+        sleep_ms(5000);
+        int64_t now = now_ms();
+        for (int i = 0; i < VIDEO_MAX_VIDEOS; i++) {
+            video_t *v = &g_videos[i];
+            pthread_mutex_lock(&g_videos_mu);
+            bool candidate = v->used && !v->closing &&
+                             v->state != V_OPENING &&
+                             now - v->last_activity_ms > IDLE_REAP_MS;
+            if (candidate)
+                v->refs++;
+            pthread_mutex_unlock(&g_videos_mu);
+            if (!candidate)
+                continue;
+            pthread_mutex_lock(&v->verb_mu);
+            pthread_mutex_lock(&v->mu);
+            bool reap = !v->closing && v->state != V_PLAYING &&
+                        now_ms() - v->last_activity_ms > IDLE_REAP_MS;
+            pthread_mutex_unlock(&v->mu);
+            if (reap) {
+                log_msg("reaping idle video %d (no verb for %lld ms)",
+                        v->id,
+                        (long long)(now_ms() - v->last_activity_ms));
+                stop_video_locked(v);
+            }
+            pthread_mutex_unlock(&v->verb_mu);
+            video_unref(v);
+        }
+    }
+    return NULL;
+}
+
+/* One client connection: lines until EOF. Returns true on SHUTDOWN.
+ * Runs on its own detached thread: a slow OPEN probe blocks only
+ * its own client, never STATUS/PLAY for other videos. */
 static bool handle_client(int fd)
 {
     FILE *in = fdopen(fd, "r");
@@ -1581,6 +1917,15 @@ static bool handle_client(int fd)
     return shutdown;
 }
 
+static void *client_thread(void *arg)
+{
+    int fd = (int)(intptr_t)arg;
+    if (handle_client(fd))
+        g_stop = 1; /* SHUTDOWN: main loop exits and tears down */
+    close(fd);
+    return NULL;
+}
+
 static void usage(void)
 {
     fprintf(stderr,
@@ -1605,6 +1950,11 @@ int main(int argc, char **argv)
         g_videos[i].vstream = -1;
         g_videos[i].astream = -1;
         g_videos[i].state = V_UNUSED;
+        /* Initialized once, never destroyed: slots are reused for
+         * the daemon's lifetime, and destroying a mutex another
+         * client thread may be about to lock is a race. */
+        pthread_mutex_init(&g_videos[i].mu, NULL);
+        pthread_mutex_init(&g_videos[i].verb_mu, NULL);
     }
     avformat_network_init();
     /* A previous daemon that died without unlinking leaves stale
@@ -1646,8 +1996,10 @@ int main(int argc, char **argv)
         return 1;
     }
     log_msg("listening on %s (audiod %s)", g_sock_path, g_audiod_sock_path);
-    bool shutdown = false;
-    while (!g_stop && !shutdown) {
+    pthread_t reaper;
+    if (pthread_create(&reaper, NULL, reaper_thread, NULL) == 0)
+        pthread_detach(reaper);
+    while (!g_stop) {
         struct pollfd pfd = {.fd = srv, .events = POLLIN};
         int r = poll(&pfd, 1, 1000);
         if (r < 0) {
@@ -1663,8 +2015,13 @@ int main(int argc, char **argv)
                 continue;
             break;
         }
-        shutdown = handle_client(fd);
-        close(fd);
+        pthread_t client;
+        if (pthread_create(&client, NULL, client_thread,
+                           (void *)(intptr_t)fd) != 0) {
+            close(fd);
+            continue;
+        }
+        pthread_detach(client);
     }
     /* Stop every decode thread first (a thread holds its video's
      * format context), then tear the videos down and drop the
@@ -1672,13 +2029,18 @@ int main(int argc, char **argv)
      * daemon's frames. */
     for (int i = 0; i < VIDEO_MAX_VIDEOS; i++) {
         video_t *v = &g_videos[i];
-        if (!v->used)
+        pthread_mutex_lock(&g_videos_mu);
+        bool used = v->used;
+        if (used)
+            v->refs++;
+        pthread_mutex_unlock(&g_videos_mu);
+        if (!used)
             continue;
-        if (audio_lease_release(v))
-            audiod_call("VIDEOSTOP");
-        stop_thread_join(v);
-        pthread_mutex_destroy(&v->mu);
-        teardown_video(v);
+        pthread_mutex_lock(&v->verb_mu);
+        if (!v->closing)
+            stop_video_locked(v);
+        pthread_mutex_unlock(&v->verb_mu);
+        video_unref(v);
     }
     pthread_mutex_lock(&g_audio_mu);
     if (g_audio_shm != NULL) {
