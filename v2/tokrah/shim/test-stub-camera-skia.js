@@ -63,6 +63,7 @@ Module._load = function (request, ...args) {
 
 // Mock camd host.
 const calls = [];
+let failStarts = 0;
 globalThis.Sevyn = {
   hasPermission: (name) => name === "camera",
   cameraStatus: () =>
@@ -79,6 +80,10 @@ globalThis.Sevyn = {
     ),
   cameraStreamStart: (w, h) => {
     calls.push(["start", w, h]);
+    if (failStarts > 0) {
+      failStarts--;
+      return Promise.resolve(JSON.stringify({ ok: false, error: "camd still starting" }));
+    }
     return Promise.resolve(
       JSON.stringify({
         ok: true,
@@ -158,27 +163,59 @@ function check(name, cond) {
   // Camera starts stream, paints camera:live, stops on cleanup.
   const camInst = makeInstance();
   let started = 0;
+  let previewStarted = 0;
+  let previewStopped = 0;
   let tree = render(camInst, () =>
     Vision.Camera({
       isActive: true,
       style: { flex: 1 },
       onStarted: () => started++,
+      onPreviewStarted: () => previewStarted++,
+      onPreviewStopped: () => previewStopped++,
     }),
   );
   const cleanup = camInst.effects.find(Boolean)();
   await new Promise((r) => setTimeout(r, 5));
-  tree = render(camInst, () => Vision.Camera({ isActive: true, style: { flex: 1 } }));
+  tree = render(camInst, () =>
+    Vision.Camera({
+      isActive: true,
+      style: { flex: 1 },
+      onPreviewStarted: () => previewStarted++,
+      onPreviewStopped: () => previewStopped++,
+    }),
+  );
   const img = tree.children.find((c) => c && c.type === RNStub.Image);
   check("preview paints camera:live", !!img && img.props.source.uri === "camera:live");
   check(
     "onStarted fired + streamStart 1280x720",
     started === 1 && calls.some((c) => c[0] === "start" && c[1] === 1280),
   );
+  check(
+    "onPreviewStarted fired (v5 contract Tokrah gates shutter on)",
+    previewStarted === 1,
+  );
   cleanup();
+  check("onPreviewStopped fired on cleanup", previewStopped === 1);
   check(
     "cleanup stops stream",
     calls.some((c) => c[0] === "stop"),
   );
+
+  // Stream start failure retries instead of terminal black.
+  failStarts = 1;
+  const retryInst = makeInstance();
+  let retryPreviewStarted = 0;
+  render(retryInst, () =>
+    Vision.Camera({
+      isActive: true,
+      style: { flex: 1 },
+      onPreviewStarted: () => retryPreviewStarted++,
+    }),
+  );
+  const retryCleanup = retryInst.effects.find(Boolean)();
+  await new Promise((r) => setTimeout(r, 800));
+  check("stream start retries after failure", retryPreviewStarted === 1);
+  retryCleanup();
 
   // Photo capture real file shape; video honest reject.
   const photoInst = makeInstance();
