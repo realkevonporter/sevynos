@@ -2613,6 +2613,16 @@ void Wayland::doPresent() {
   // painter for this frame and every later one — the desktop never
   // goes black because the GPU did.
   if (ensureGenesis()) {
+    // Partial wl_surface damage on commit: the presenter's swap
+    // commits, so record the true changed region first — the
+    // compositor can limit its composite to it. Full-damage frames
+    // damage the whole surface, exactly as before. (If the present
+    // fails and the CPU path commits instead, its damage call
+    // unions the same rect; if the present is skipped as identical,
+    // the pending damage unions into the next commit — a superset,
+    // always safe.)
+    wl_surface_damage_buffer(surface_, dmg.rect.x, dmg.rect.y, dmg.rect.w,
+                             dmg.rect.h);
     if (genesis_->present(pendingOps_, pendingBg_, *painters_[0])) {
       bool skipped = genesis_->lastPresentSkipped();
       prevPresentedOps_ = pendingOps_;

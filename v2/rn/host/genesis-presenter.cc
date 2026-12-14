@@ -1460,15 +1460,12 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
   }
   EGLDisplay dpy = (EGLDisplay)eglDisplay_;
   EGLSurface surf = (EGLSurface)eglSurface_;
-  // Partial wl_surface damage on commit: the swap commits, so the
-  // damage must be recorded first. The rect is the true changed
-  // region in every path (partial redraw, fullscreen blit of a
-  // partial frame, legacy full redraw) — the compositor can limit
-  // its composite to it. Full-damage frames damage the whole
-  // surface, exactly as before.
-  if (surface_)
-    wl_surface_damage_buffer(surface_, dmg.rect.x, dmg.rect.y,
-                             dmg.rect.w, dmg.rect.h);
+  // Partial wl_surface damage on commit is recorded by the caller
+  // (Wayland::doPresent) before this present: the swap commits, so
+  // the damage must already be pending state. It lives there, not
+  // here, because the presenter tests drive init() with a fake
+  // wl_surface on the surfaceless EGL platform — the presenter
+  // must never dereference surface_ itself.
   bool swapped = false;
   if (partialBlit && swapWithDamageFn_) {
     using SwapWithDamageFn =
