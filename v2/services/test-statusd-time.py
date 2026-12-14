@@ -34,6 +34,14 @@ is by `type`) proves percent/state/AC/time-remaining/health, the
 poll re-read picking up a change inotify would miss
 (SEVYN_BATTERY_POLL_MS), the no-battery unknowns, and `sevyn battery`.
 
+Timezone persistence is covered in section 8: a real statusd against
+a scratch zoneinfo/etc/state tree (SEVYN_TIMEZONE_DIR +
+SEVYN_TIMEZONE_FILE + SEVYN_LOCALTIME_PATH + SEVYN_TIMEZONE_STATE)
+proves SET_TIMEZONE persists the choice and a daemon restart
+reapplies it — the reboot-persistence half the /etc-only write
+missed (the image-content half, zoneinfo actually staged, is
+asserted by the public-build initramfs guard).
+
 Usage: python3 v2/services/test-statusd-time.py
 Exit 0 when every applicable check passes.
 """
@@ -675,6 +683,80 @@ def main():
                 bat_daemon.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 bat_daemon.kill()
+        # 8. Timezone persistence: a real statusd against a scratch
+        #    zoneinfo/etc/state tree. SET_TIMEZONE must apply
+        #    (/etc/timezone + /etc/localtime) AND persist the choice
+        #    to the state file (/data/sevynos/timezone in
+        #    production); a restart with /etc wiped (the initramfs
+        #    rootfs resets every boot) must reapply it at startup.
+        tz_zoneinfo = tmp / "zoneinfo"
+        (tz_zoneinfo / "America").mkdir(parents=True)
+        (tz_zoneinfo / "America" / "New_York").write_text("fake zone\n")
+        tz_etc_file = tmp / "etc-timezone"
+        tz_localtime = tmp / "etc-localtime"
+        tz_state = tmp / "data-sevynos" / "timezone"
+        tz_env = {
+            "SEVYN_STATUS_SOCK": str(tmp / "timezone.sock"),
+            "SEVYN_TIMEZONE_DIR": str(tz_zoneinfo),
+            "SEVYN_TIMEZONE_FILE": str(tz_etc_file),
+            "SEVYN_LOCALTIME_PATH": str(tz_localtime),
+            "SEVYN_TIMEZONE_STATE": str(tz_state),
+        }
+        tz_daemon = start_brightness_daemon(tz_env)
+        try:
+            proc = run(
+                [str(sevyn_bin), "time", "timezone", "America/New_York"],
+                env=tz_env,
+            )
+            check(
+                "timezone: valid zone applied to scratch /etc",
+                proc.returncode == 0
+                and tz_etc_file.exists()
+                and tz_etc_file.read_text().strip() == "America/New_York"
+                and tz_localtime.is_symlink()
+                and os.readlink(tz_localtime)
+                == str(tz_zoneinfo / "America" / "New_York"),
+                proc.stderr.strip()[:200],
+            )
+            check(
+                "timezone: choice persisted to the state file",
+                tz_state.exists()
+                and tz_state.read_text().strip() == "America/New_York",
+            )
+        finally:
+            tz_daemon.terminate()
+            try:
+                tz_daemon.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                tz_daemon.kill()
+        # Reboot: /etc resets, the persisted choice must come back.
+        tz_etc_file.unlink(missing_ok=True)
+        tz_localtime.unlink(missing_ok=True)
+        tz_daemon = start_brightness_daemon(tz_env)
+        try:
+            deadline = time.time() + 5
+            restored = False
+            while time.time() < deadline:
+                if (
+                    tz_etc_file.exists()
+                    and tz_etc_file.read_text().strip() == "America/New_York"
+                    and tz_localtime.is_symlink()
+                    and os.readlink(tz_localtime)
+                    == str(tz_zoneinfo / "America" / "New_York")
+                ):
+                    restored = True
+                    break
+                time.sleep(0.1)
+            check(
+                "timezone: persisted choice reapplied on restart",
+                restored,
+            )
+        finally:
+            tz_daemon.terminate()
+            try:
+                tz_daemon.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                tz_daemon.kill()
     finally:
         if fake is not None:
             fake.stop.set()

@@ -73,6 +73,7 @@ jobs:
             adwaita-icon-theme \
             fonts-dejavu-core \
             xkb-data \
+            tzdata \
             ovmf \
             grub-efi-amd64-signed \
             grub-efi-amd64 \
@@ -174,6 +175,17 @@ jobs:
           grep -qx "usr/share/sevyn/comms/livekit-client.umd.js" /tmp/initramfs-list.txt || { echo "error: missing LiveKit UMD usr/share/sevyn/comms/livekit-client.umd.js in initramfs" >&2; exit 1; }
           grep -qx "usr/share/sevyn/comms-mock/mock-matrix.js" /tmp/initramfs-list.txt || { echo "error: missing mock homeserver usr/share/sevyn/comms-mock/mock-matrix.js in initramfs" >&2; exit 1; }
           grep -qx "usr/share/sevyn/comms-mock/mock-acs.js" /tmp/initramfs-list.txt || { echo "error: missing mock ACS usr/share/sevyn/comms-mock/mock-acs.js in initramfs" >&2; exit 1; }
+      - name: Guard v2 zoneinfo in initramfs
+        run: |
+          # statusd SET_TIMEZONE validates against
+          # /usr/share/zoneinfo/<zone> in the image; the tree was
+          # never staged, so every valid zone was refused as
+          # "unknown timezone" on hardware while host tests (host
+          # has zoneinfo) stayed green. Assert the built image
+          # actually carries it — fail-closed, previous nightly
+          # stays published.
+          zstd -dc v2/image/build/initramfs.cpio.gz | cpio -t 2>/dev/null > /tmp/initramfs-list.txt
+          grep -qx "usr/share/zoneinfo/America/New_York" /tmp/initramfs-list.txt || { echo "error: missing usr/share/zoneinfo/America/New_York in initramfs (tzdata not staged)" >&2; exit 1; }
       - name: Prepare v2 nightly artifacts
         run: |
           cd v2/image/build
