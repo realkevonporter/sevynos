@@ -2,7 +2,16 @@
 """Stage firmware into the SevynOS v2 rootfs stage dir.
 
 Usage:
-  stage-firmware.py <sysroot> <stage>
+  stage-firmware.py <sysroot> <stage> [--curated]
+
+With --curated (the Genesis/nightly image only), also stage the
+curated multi-vendor driver firmware in CURATED below: the common
+Wi-Fi/Bluetooth/GPU/audio families a generic laptop might carry,
+sized to fit the ESP budget guard's headroom (full linux-firmware
+is ~670 MB and cannot ship). Curated entries are OPTIONAL — a
+pattern that matches nothing warns and the build continues, so a
+linux-firmware rename degrades one driver family instead of
+breaking the nightly. The GF65 REQUIRED set above stays required.
 
 Copies the firmware the M7 real-hardware drivers need from the
 sysroot's /lib/firmware into the stage at /lib/firmware, decompressing
@@ -30,7 +39,9 @@ Why this exists: the M6 image ships zero firmware (QEMU's virtio
 devices need none). On bare metal the drivers are dead weight without
 their firmware — iwlwifi in particular refuses to start the radio.
 """
+import glob
 import os
+import re
 import subprocess
 import sys
 
@@ -55,6 +66,113 @@ OPTIONAL = [
     "i915/kbl_guc_70.1.1.bin",
     "i915/kbl_huc_4.0.0.bin",
     "i915/kbl_dmc_ver1_04.bin",
+]
+
+# Curated multi-vendor firmware (--curated only). Entry kinds:
+#   ("dir", rel)            stage a whole directory recursively
+#   ("all", pattern)        stage every glob match (files only)
+#   ("iwl", family, cap)    stage the highest iwlwifi-<family>-<api>
+#                           .ucode with api <= cap. The cap matters:
+#                           the driver tries API versions descending
+#                           from the highest IT knows, so staging only
+#                           a newer-than-kernel ucode leaves the radio
+#                           dead. Caps are the 6.8 kernel's maxima.
+#   ("i915", gen)           stage one GuC/HuC/DMC per generation:
+#                           the unversioned name when present, else
+#                           the highest versioned file. (GSC blobs
+#                           skipped — HuC-via-GSC is optional.)
+# Sized 2026-12-14 against linux-firmware on the KVM box: the whole
+# curated set is ~24 MiB compressed, inside the ESP guard headroom
+# alongside the expanded module list. Known honest limits: BCM4360
+# (2013-15 MacBook Wi-Fi) firmware is not in linux-firmware at all
+# (Apple-extracted only), ath11k WCN6855 and rtw89 8922 (Wi-Fi 7)
+# are skipped for size, amdgpu covers APUs + Steam Deck, not every
+# discrete card. Long tail = future firmware packs, not base image.
+CURATED = [
+    # Intel Wi-Fi generations beyond the GF65's 9560.
+    ("iwl", "7265D", 29),
+    ("iwl", "8000C", 34),
+    ("iwl", "8265", 36),
+    ("iwl", "9260-th-b0-jf-b0", 46),
+    ("iwl", "Qu-b0-jf-b0", 77),   # AX200
+    ("iwl", "Qu-b0-hr-b0", 77),   # AX201
+    ("iwl", "cc-a0", 77),         # AX200/201 variant
+    ("iwl", "ty-a0-gf-a0", 83),   # AX210
+    ("iwl", "so-a0-gf-a0", 83),   # AX211
+    ("iwl", "so-a0-hr-b0", 83),   # AX411
+    ("iwl", "ma-b0-gf4-a0", 83),  # BE200
+    # Qualcomm/Atheros Wi-Fi (ath9k needs no firmware).
+    ("dir", "ath10k/QCA6174"),
+    ("dir", "ath10k/QCA9377"),
+    ("dir", "ath10k/QCA988X"),
+    ("dir", "ath11k/QCA6390"),
+    # Realtek Wi-Fi.
+    ("dir", "rtw88"),
+    ("all", "rtw89/rtw8851b_*"),
+    ("all", "rtw89/rtw8852a_*"),
+    ("all", "rtw89/rtw8852b_*"),
+    ("all", "rtw89/rtw8852bt_*"),
+    ("all", "rtw89/rtw8852c_*"),
+    # Broadcom Wi-Fi (PCIe laptop chips + common SDIO).
+    ("all", "brcm/brcmfmac4350-pcie*"),
+    ("all", "brcm/brcmfmac4356-pcie.bin*"),
+    ("all", "brcm/brcmfmac4356-pcie.clm_blob*"),
+    ("all", "brcm/brcmfmac43570-pcie*"),
+    ("all", "brcm/brcmfmac4358-pcie*"),
+    ("all", "brcm/brcmfmac43602-pcie.bin*"),
+    ("all", "brcm/brcmfmac4366b-pcie*"),
+    ("all", "brcm/brcmfmac4366c-pcie*"),
+    ("all", "brcm/brcmfmac4371-pcie*"),
+    ("all", "brcm/brcmfmac43455-sdio.bin*"),
+    ("all", "brcm/brcmfmac43455-sdio.clm_blob*"),
+    # MediaTek Wi-Fi + Bluetooth (MT7921/7922/7925).
+    ("all", "mediatek/WIFI_MT7961*"),
+    ("all", "mediatek/WIFI_RAM_CODE_MT7961*"),
+    ("all", "mediatek/BT_RAM_CODE_MT7961*"),
+    ("all", "mediatek/WIFI_MT7922*"),
+    ("all", "mediatek/WIFI_RAM_CODE_MT7922*"),
+    ("all", "mediatek/BT_RAM_CODE_MT7922*"),
+    ("dir", "mediatek/mt7925"),
+    # Bluetooth firmware: Intel generations, Realtek, Qualcomm.
+    ("all", "intel/ibt-11-5.*"),
+    ("all", "intel/ibt-12-16.*"),
+    ("all", "intel/ibt-0040-0041.*"),
+    ("all", "intel/ibt-0093-0041.*"),
+    ("all", "intel/ibt-00a0-0041-pci.*"),
+    ("all", "intel/ibt-0180-0041.*"),
+    ("dir", "rtl_bt"),
+    ("all", "qca/*"),
+    # Intel GPU GuC/HuC/DMC beyond Kaby Lake.
+    ("i915", "skl"),
+    ("i915", "bxt"),
+    ("i915", "glk"),
+    ("i915", "icl"),
+    ("i915", "tgl"),
+    ("i915", "adlp"),
+    ("i915", "mtl"),
+    # AMD APU GPU firmware (renoir=4000, green_sardine=5000,
+    # yellow_carp=6000, vangogh=Steam Deck).
+    ("all", "amdgpu/raven_*"),
+    ("all", "amdgpu/picasso_*"),
+    ("all", "amdgpu/renoir_*"),
+    ("all", "amdgpu/green_sardine_*"),
+    ("all", "amdgpu/yellow_carp_*"),
+    ("all", "amdgpu/vangogh_*"),
+    # Intel SOF audio DSP (most 2019+ Intel laptops).
+    ("all", "intel/sof/sof-apl.ri*"),
+    ("all", "intel/sof/sof-cnl.ri*"),
+    ("all", "intel/sof/sof-icl.ri*"),
+    ("all", "intel/sof/sof-jsl.ri*"),
+    ("all", "intel/sof/sof-ehl.ri*"),
+    ("all", "intel/sof/sof-tgl.ri*"),
+    ("dir", "intel/sof-ipc4/mtl"),
+    ("all", "intel/sof-tplg/sof-hda-generic*.tplg*"),
+    ("all", "intel/sof-tplg/sof-tgl-*.tplg*"),
+    ("all", "intel/sof-ipc4-tplg/sof-mtl*.tplg*"),
+    ("all", "intel/sof-tplg/sof-icl*.tplg*"),
+    ("all", "intel/sof-tplg/sof-cnl*.tplg*"),
+    # Realtek wired NIC PHY firmware.
+    ("dir", "rtl_nic"),
 ]
 
 
@@ -119,12 +237,88 @@ def stage_dir(fwroot, stage, reldir):
     return staged
 
 
+def rel_of(fwroot, path):
+    rel = os.path.relpath(path, fwroot)
+    if rel.endswith(".zst"):
+        rel = rel[:-4]
+    return rel
+
+
+def stage_curated(fwroot, stage):
+    """Stage CURATED entries; warn (never fail) on no match."""
+    staged = 0
+    for entry in CURATED:
+        kind = entry[0]
+        if kind == "dir":
+            n = stage_dir(fwroot, stage, entry[1])
+            if n is None or n <= 0:
+                print(f"warning: curated dir {entry[1]} not found, skipping",
+                      file=sys.stderr)
+            else:
+                staged += n
+        elif kind == "all":
+            matches = [p for p in sorted(glob.glob(os.path.join(fwroot, entry[1])))
+                       if os.path.isfile(p)]
+            if not matches:
+                print(f"warning: curated pattern {entry[1]} matched nothing, "
+                      "skipping", file=sys.stderr)
+            for p in matches:
+                if stage_one(fwroot, stage, rel_of(fwroot, p)):
+                    staged += 1
+        elif kind == "iwl":
+            family, cap = entry[1], entry[2]
+            best = None
+            for p in glob.glob(os.path.join(
+                    fwroot, f"iwlwifi-{family}-*.ucode*")):
+                m = re.search(r"-(\d+)\.ucode(\.zst)?$", p)
+                if m and int(m.group(1)) <= cap:
+                    if best is None or int(m.group(1)) > best[0]:
+                        best = (int(m.group(1)), p)
+            if best is None:
+                print(f"warning: curated iwlwifi {family} (api<={cap}) "
+                      "not found, skipping", file=sys.stderr)
+            elif stage_one(fwroot, stage, rel_of(fwroot, best[1])):
+                staged += 1
+        elif kind == "i915":
+            gen = entry[1]
+            for fwtype in ("guc", "huc", "dmc"):
+                # Prefer the unversioned name the driver requests;
+                # else the highest versioned file for this type.
+                plain = os.path.join(fwroot, "i915", f"{gen}_{fwtype}.bin")
+                if os.path.isfile(plain) or os.path.isfile(plain + ".zst"):
+                    if stage_one(fwroot, stage, f"i915/{gen}_{fwtype}.bin"):
+                        staged += 1
+                    continue
+                cands = []
+                for p in glob.glob(os.path.join(
+                        fwroot, "i915", f"{gen}_{fwtype}_*.bin*")):
+                    base = os.path.basename(rel_of(fwroot, p))
+                    m = re.search(r"_(\d+(?:[._]\d+)*)\.bin$", base)
+                    if m:
+                        ver = tuple(int(x) for x in
+                                    re.split(r"[._]", m.group(1)))
+                        cands.append((ver, p))
+                if not cands:
+                    print(f"warning: curated i915 {gen}_{fwtype} not "
+                          "found, skipping", file=sys.stderr)
+                elif stage_one(fwroot, stage,
+                               rel_of(fwroot, max(cands)[1])):
+                    staged += 1
+        else:
+            print(f"warning: unknown curated entry {entry!r}, skipping",
+                  file=sys.stderr)
+    print(f"staged {staged} curated firmware files")
+    return staged
+
+
 def main():
-    if len(sys.argv) != 3:
+    args = [a for a in sys.argv[1:] if a != "--curated"]
+    curated = "--curated" in sys.argv[1:]
+    if len(args) != 2:
         print(__doc__, file=sys.stderr)
         return 2
-    sysroot = os.path.abspath(sys.argv[1])
-    stage = os.path.abspath(sys.argv[2])
+    sysroot = os.path.abspath(args[0])
+    stage = os.path.abspath(args[1])
     fwroot = os.path.join(sysroot, "lib", "firmware")
     if not os.path.isdir(fwroot):
         print(f"error: no firmware tree at {fwroot}", file=sys.stderr)
@@ -153,6 +347,10 @@ def main():
         if not stage_one(fwroot, stage, rel):
             print(f"warning: optional firmware {rel} not found, skipping",
                   file=sys.stderr)
+
+    if curated:
+        print("staging curated multi-vendor firmware:")
+        stage_curated(fwroot, stage)
     return 0
 
 

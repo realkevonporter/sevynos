@@ -1967,6 +1967,24 @@ fi
 # stage-firmware.py (nvidia/tu116/ + nvidia/tu117/) — the module
 # alone is not sufficient. The build fails loudly if the module is
 # absent — that is the verification.
+# Curated multi-vendor drivers (2026-12-14, driver audit): the
+# allowlist above was GF65-shaped; a generic laptop needs its own
+# Wi-Fi/GPU/audio/ethernet/storage drivers or the hardware is dead.
+# Added below, dep closures resolved by stage-modules.py, firmware
+# by stage-firmware.py --curated: ath9k/10k/11k/12k, rtw88/rtw89,
+# brcmfmac, mt7921/7922/7925 Wi-Fi; amdgpu + xe GPU (after i915 so
+# Intel keeps fb0/console on hybrid machines; nouveau stays for the
+# GF65's Turing dGPU); SOF + USB audio + extra HDA codecs; r8169/
+# e1000e/igc/igb + USB ethernet; AHCI SATA + SDHCI/MMC (Chromebook
+# eMMC/SD storage); btmtk/hci_uart/btqca Bluetooth; Apple input
+# (hid-apple/magicmouse/applesmc/bcm5974 for old MacBooks);
+# thunderbolt + Intel ISH/HID. Sized on the KVM box at ~+12.4 MiB
+# compressed modules; with curated firmware the pair fits the ESP
+# budget guard headroom — the guard remains the hard gate and the
+# build fails rather than publishing an unapplyable nightly.
+# The build fails loudly if any named module is absent from the
+# sysroot — that is the verification. (rtw89_8922ae and
+# snd-sof-pci-intel-ptl do not exist in the 6.8 tree; omitted.)
 python3 "$ROOT/image/stage-modules.py" "$SYSROOT" "$kernel_version" "$STAGE" \
   virtio-gpu usbhid hid-generic xhci-pci virtio-blk virtio-net ext4 \
   i915 nouveau iwlwifi iwlmvm mac80211 cfg80211 nvme alx \
@@ -1977,14 +1995,29 @@ python3 "$ROOT/image/stage-modules.py" "$SYSROOT" "$kernel_version" "$STAGE" \
   exfat ntfs3 \
   usb-storage uas sd_mod \
   bluetooth btusb btintel btrtl btbcm \
-  wireguard
+  wireguard \
+  ath9k ath10k_pci ath11k_pci ath12k \
+  rtw88_8822ce rtw88_8822be rtw88_8821ce rtw88_8723de rtw88_8822cu rtw88_8821cu \
+  rtw89_8852be rtw89_8852ae rtw89_8851be \
+  brcmfmac \
+  mt7921e mt7925e mt7921s mt7921u \
+  amdgpu xe \
+  snd-usb-audio snd-hda-codec-cirrus snd-hda-codec-conexant \
+  snd-hda-codec-via snd-hda-codec-idt \
+  snd-sof-pci-intel-apl snd-sof-pci-intel-cnl snd-sof-pci-intel-icl \
+  snd-sof-pci-intel-tgl snd-sof-pci-intel-mtl \
+  r8169 e1000e igc igb r8152 ax88179_178a cdc_ether cdc_ncm r8153_ecm \
+  ahci sdhci_pci sdhci_acpi mmc_block ata_piix sr_mod \
+  btmtk hci_uart btqca \
+  hid-apple hid-magicmouse applesmc bcm5974 hid-logitech-hidpp \
+  thunderbolt intel_ish_ipc intel_ishtp_hid intel-hid
 
 # M7: firmware for the real hardware (stage-firmware.py decompresses
 # the sysroot's .zst firmware into the stage). iwlwifi firmware is
 # REQUIRED (wifi does not work without its .ucode — the build fails
 # if it is missing); i915 GuC/HuC/DMC is optional for modesetting
 # (warn, don't fail).
-python3 "$ROOT/image/stage-firmware.py" "$SYSROOT" "$STAGE" \
+python3 "$ROOT/image/stage-firmware.py" "$SYSROOT" "$STAGE" --curated \
   || { echo "error: firmware staging failed" >&2; exit 1; }
 
 mkdir -p "$STAGE/etc/ld.so.conf.d"
