@@ -2081,10 +2081,31 @@ fi
 # sbs (smart battery) + coretemp (CPU temps; applesmc above covers
 # fans/backlight); firewire-ohci/sbp2 (Unibody FireWire 800);
 # applespi + spi-pxa2xx-platform (2015-17 MacBook keyboard/
-# trackpad) and hid-appletb-bl/kbd (Touch Bar models);
-# thunderbolt-net + ehci/ohci-pci (older USB); radeon for the
-# 2011 AMD-GPU MacBook Pros (i915/nouveau above cover the 2012's
-# HD 4000 + GT 650M). HONEST FIRMWARE LIMIT: b43's firmware is
+# trackpad); thunderbolt-net + ehci/ohci-pci (older USB, both
+# built into the Ubuntu kernel); radeon for the 2011 AMD-GPU
+# MacBook Pros (i915/nouveau above cover the 2012's HD 4000 +
+# GT 650M). Touch Bar hid-appletb-bl/kbd were in PR #603 and
+# broke the eac22e33 nightly: Ubuntu 6.8.0-155-generic carries
+# no CONFIG_HID_APPLETB_* at all, so both modules are absent
+# and stage-modules.py fails loudly. Removed 2026-12-14 after
+# verifying this WHOLE list against 6.8.0-155-generic (every
+# other named module exists as .ko.zst or modules.builtin);
+# Touch Bar models wait for a kernel that ships the drivers.
+# Retina MacBookPro10,1 + 11,x (2012-15, added 2026-12-14):
+# already covered above -- i915 (HD 4000/Iris; Ivy/Haswell need
+# no GuC/HuC/DMC firmware), nouveau (GT 650M/750M GK107), amdgpu
+# (2015 R9 M370X = Tonga, firmware in stage-firmware.py),
+# brcmfmac (BCM4360/43602; firmware warn-not-fail there), b43
+# (10,1's BCM4331), btusb/btbcm, hid-apple/bcm5974/applesmc,
+# snd-hda-codec-cirrus, ahci (10,1/11,x PCIe-AHCI SSD) + nvme
+# (2015 SSD), sdhci_pci (SD slot), thunderbolt + tg3 (Apple TB
+# ethernet adapter), apple-gmux (dual-GPU mux/backlight).
+# apple_bl added for single-GPU Retinas (13" / iGPU-only 15"),
+# which have no gmux: it is their panel backlight driver.
+# HONEST LIMIT: the Retina FaceTime HD camera is PCIe
+# (Broadcom 1570) with no upstream driver -- uvcvideo above
+# covers the Unibody's USB camera only; Retina camera stays
+# dark. HONEST FIRMWARE LIMIT: b43's firmware is
 # Broadcom-proprietary, extracted with b43-fwcutter, and distros
 # may not redistribute it — it is not in linux-firmware, so
 # stage-firmware.py stages b43/ only if the build sysroot already
@@ -2124,7 +2145,7 @@ python3 "$ROOT/image/stage-modules.py" "$SYSROOT" "$kernel_version" "$STAGE" \
   tg3 \
   apple-gmux mac_hid hid-appleir sbs coretemp \
   firewire-ohci firewire-sbp2 \
-  applespi spi-pxa2xx-platform hid-appletb-bl hid-appletb-kbd \
+  applespi spi-pxa2xx-platform apple_bl \
   thunderbolt-net ehci-pci ohci-pci \
   radeon
 
