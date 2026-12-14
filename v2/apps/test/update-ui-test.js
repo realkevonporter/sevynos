@@ -178,6 +178,49 @@ check("derive: every mockup pane state", () => {
   );
 });
 
+check("parse: daemon metadata order notes-before-failure", () => {
+  const s = U.parseUpdateStatus(
+    "version=res-1 channel=nightly active=A good=A attempts=0 applying=no " +
+      "available=res-2 url=http://x/feed phase=idle bytes_done=0 " +
+      "bytes_total=0 percent=0 speed_bps=0 last_movement=0 " +
+      "last_checked=1765479000 restart_pending=no download_bytes=589824 " +
+      "published_at=2026-11-07T05:00:00.000Z notes=SevynOS nightly res-2. " +
+      "failure=none\n",
+  );
+  assert.equal(s.downloadBytes, 589824);
+  assert.equal(s.publishedAt, "2026-11-07T05:00:00.000Z");
+  assert.equal(s.notes, "SevynOS nightly res-2.");
+  assert.equal(s.failure, "");
+  assert.equal(U.deriveUpdateView(s, local(), NOW), "available");
+});
+
+check("derive: superseding apply beats restart-needed", () => {
+  // Restart-pending slot being replaced by a newer nightly:
+  // progress + Cancel, never "Restart Now" into the old pending slot.
+  assert.equal(
+    U.deriveUpdateView(
+      status({
+        phase: "downloading",
+        applying: true,
+        restartPending: true,
+        available: "9f31ab2",
+        lastMovement: NOW,
+      }),
+      local(),
+      NOW,
+    ),
+    "downloading",
+  );
+  assert.equal(
+    U.deriveUpdateView(
+      status({ phase: "failed", restartPending: true, failure: "boom" }),
+      local(),
+      NOW,
+    ),
+    "failed",
+  );
+});
+
 check("derive: restart-needed and in-flight phases beat offline/available", () => {
   assert.equal(
     U.deriveUpdateView(

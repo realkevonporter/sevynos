@@ -30,6 +30,12 @@ Coverage:
   - apply: verified artifacts land in the idle slot, state flips,
     restart-pending (deferred reboot; RESTART reboots, APPLY
     --restart keeps the one-shot); a bad-hash apply changes nothing
+  - resumable downloads: a connection dropped mid-artifact resumes
+    with Range (partial kept on the data disk keyed by sha256,
+    cancel keeps it too, the flip cleans it), feed metadata
+    (download_bytes/published_at/notes) in STATUS, CHECK/CHANNEL/
+    URL/RESTART refused while applying, data-disk free-space
+    pre-check, last failure restored into STATUS after a restart
   - update UI PR1: progress fields in STATUS + enriched PROGRESS
     events, CANCEL mid-download, deferred restart persisted across
     a daemon restart, EVENT APPLY FAILED carries the reason,
@@ -326,7 +332,68 @@ def main():
         def log_message(self, *a):
             pass
 
+        def _serve_range(self, name, drop_first=False):
+            # /range/<name>: honors Range with 206 + Content-Range.
+            # /drop/<name>: first non-Range hit writes half the body
+            # then drops the connection (Content-Length lies), so
+            # the daemon's retry must resume with Range.
+            if "/" in name or name.startswith("."):
+                self.send_response(404)
+                self.end_headers()
+                return
+            fpath = Path(self.directory) / name
+            if not fpath.exists():
+                self.send_response(404)
+                self.end_headers()
+                return
+            data = fpath.read_bytes()
+            rng = self.headers.get("Range")
+            server.range_seen.append((self.path, rng))
+            start = 0
+            if rng and rng.startswith("bytes="):
+                try:
+                    start = int(rng[len("bytes="):].split("-")[0])
+                except ValueError:
+                    start = 0
+            if drop_first and start == 0 and \
+                    name not in server.dropped:
+                server.dropped.add(name)
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data[:len(data) // 2])
+                self.wfile.flush()
+                self.connection.shutdown(socket.SHUT_RDWR)
+                self.connection.close()
+                return
+            if start > 0:
+                if start >= len(data):
+                    self.send_response(416)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self.send_response(206)
+                self.send_header(
+                    "Content-Range",
+                    f"bytes {start}-{len(data) - 1}/{len(data)}")
+                self.send_header("Content-Length",
+                                 str(len(data) - start))
+                self.end_headers()
+                self.wfile.write(data[start:])
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
         def do_GET(self):
+            if self.path.startswith("/range/"):
+                self._serve_range(self.path[len("/range/"):])
+                return
+            if self.path.startswith("/drop/"):
+                self._serve_range(self.path[len("/drop/"):],
+                                  drop_first=True)
+                return
             # Slow-apply hook: /slow/<name> streams the file in
             # 64 KiB chunks with a pause between them, so the
             # download takes seconds and the CLI's live output +
@@ -370,6 +437,8 @@ def main():
             return super().do_GET()
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.range_seen = []
+    server.dropped = set()
     port = server.server_address[1]
     threading.Thread(target=server.serve_forever, daemon=True).start()
     feed_url = f"http://127.0.0.1:{port}/updates.json"
@@ -1132,6 +1201,10 @@ def main():
             "SEVYN_UPDATE_SLOT": "A",
             "SEVYN_UPDATE_ESP_DIR": str(gesp),
             "SEVYN_UPDATE_ESP_SIZE_BYTES": str(esp_bytes),
+            # The fixture data dir sits on the host tmpfs, not a
+            # sized data disk; fake its free space like the ESP's
+            # (the data pre-check has its own dedicated case).
+            "SEVYN_UPDATE_DATA_FREE_BYTES": str(4 * 1024 ** 3),
             "SEVYN_UPDATE_PROC_MOUNTS": str(tmp / f"mounts-{tag}"),
             "SEVYN_UPDATE_BY_PARTUUID_DIR": str(tmp / "by-partuuid"),
             "SEVYN_UPDATE_CHECK_INTERVAL_SECS": "0",
@@ -2023,6 +2096,198 @@ def main():
     os.close(slave_ui2)
     shutil.rmtree(dui2)
     statusd_stop[0] = True
+
+    # --- resumable downloads + metadata + guards + precheck ------
+    def resume_fixture(tag, version, extra_env=None):
+        dd = tmp / f"data-{tag}"
+        (dd / "slots" / "A").mkdir(parents=True)
+        (dd / "slots" / "B").mkdir(parents=True)
+        (dd / "slot-state.json").write_text(json.dumps(
+            {"active": "A", "good": "A", "attempts": 0,
+             "version": version}, indent=2) + "\n")
+        (dd / "update-config.json").write_text(json.dumps(
+            {"channel": "nightly", "url": feed_url}, indent=2) + "\n")
+        (tmp / f"os-version-{tag}").write_text(version + "\n")
+        (tmp / f"health-{tag}.log").write_text("")
+        mfd, sfd = pty.openpty()
+        env = {
+            "SEVYN_UPDATE_SOCK": str(tmp / f"update-{tag}.sock"),
+            "SEVYN_UPDATE_DATA": str(dd),
+            "SEVYN_UPDATE_TRUSTED_KEYS":
+                str(tmp / "trusted-update-keys.json"),
+            "SEVYN_UPDATE_VERSION_FILE": str(tmp / f"os-version-{tag}"),
+            "SEVYN_UPDATE_TMP": str(tmp / "dl"),
+            "SEVYN_UPDATE_HEALTH_FILE": str(tmp / f"health-{tag}.log"),
+            "SEVYN_UPDATE_SLOT": "A",
+            "SEVYN_UPDATE_CTL": os.ttyname(sfd),
+            "SEVYN_UPDATE_CHECK_INTERVAL_SECS": "0",
+        }
+        if extra_env:
+            env.update(extra_env)
+        return dd, Daemon(tmp, env), mfd, sfd
+
+    def apply_and_wait(daemon, sock_path, needle, timeout=60.0):
+        # Subscribe + APPLY, read EVENT lines until needle lands
+        # (progress events make a fixed line count brittle).
+        sub = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sub.settimeout(timeout)
+        sub.connect(str(sock_path))
+        sub.sendall(b"SUBSCRIBE\nAPPLY\n")
+        buf = b""
+        lines = []
+        end = time.time() + timeout
+        try:
+            while time.time() < end:
+                if any(needle in ln for ln in lines):
+                    break
+                try:
+                    chunk = sub.recv(4096)
+                except socket.timeout:
+                    break
+                if not chunk:
+                    break
+                buf += chunk
+                while b"\n" in buf:
+                    ln, buf = buf.split(b"\n", 1)
+                    lines.append(ln.decode().strip())
+        finally:
+            sub.close()
+        return lines
+
+    kern_r = big_image("vmlinuz-resume", 64 * 1024, "VMLINUZ-RESUME\n")
+    init_r = big_image("initramfs-resume.cpio.gz", 512 * 1024,
+                       "INITRAMFS-RESUME\n")
+    dres, d_res, m_res, s_res = resume_fixture("resume", "res-1")
+    check("resume: daemon starts", d_res.start())
+    write_feed(server_dir, key_file, "res-2", "nightly",
+               artifacts_for(kern_r, init_r,
+                             base=f"http://127.0.0.1:{port}/drop"))
+    check("resume: CHECK finds res-2",
+          d_res.sock("CHECK") == "OK available res-2")
+    st_res = d_res.sock("STATUS")
+    want_bytes = kern_r.stat().st_size + init_r.stat().st_size
+    check("resume: STATUS carries feed metadata before failure=",
+          f"download_bytes={want_bytes}" in st_res and
+          "published_at=2026-11-07T05:00:00.000Z" in st_res and
+          "notes=SevynOS nightly res-2. failure=none" in st_res,
+          st_res)
+    server.range_seen.clear()
+    lines = apply_and_wait(d_res, tmp / "update-resume.sock",
+                           "EVENT RESTART PENDING res-2")
+    check("resume: dropped download resumes and applies",
+          any("EVENT RESTART PENDING res-2" in ln for ln in lines),
+          str(lines[-4:]))
+    resumed = [rng for path, rng in server.range_seen
+               if "initramfs-resume" in path and rng]
+    check("resume: retry sent Range from the partial offset",
+          len(resumed) >= 1 and
+          0 < int(resumed[0].split("=")[1].split("-")[0])
+          < init_r.stat().st_size,
+          str(server.range_seen))
+    check("resume: slot initramfs is byte-identical",
+          sha256_file(dres / "slots" / "B" / "initramfs.cpio.gz") ==
+          sha256_file(init_r))
+    check("resume: downloads cleaned after the flip",
+          not list((dres / "update-downloads").glob("*.part")),
+          str(list((dres / "update-downloads").iterdir())))
+    d_res.stop()
+    os.close(m_res)
+    os.close(s_res)
+    shutil.rmtree(dres)
+
+    # Cancel keeps the partial; guards refuse verbs mid-apply; the
+    # next apply resumes from the kept partial via Range.
+    dcan, d_can, m_can, s_can = resume_fixture("cancel", "can-1")
+    check("cancel-resume: daemon starts", d_can.start())
+    write_feed(server_dir, key_file, "can-2", "nightly",
+               artifacts_for(kern_slow, init_slow,
+                             base=f"http://127.0.0.1:{port}/slow"))
+    check("cancel-resume: APPLY starts",
+          d_can.sock("APPLY") == "OK applying can-2")
+    applying = False
+    for _ in range(100):
+        if "applying=yes" in d_can.sock("STATUS"):
+            applying = True
+            break
+        time.sleep(0.1)
+    check("cancel-resume: apply in flight", applying)
+    check("guard: CHECK while applying refused",
+          d_can.sock("CHECK") == "ERR already-running")
+    check("guard: CHANNEL while applying refused",
+          d_can.sock("CHANNEL stable") == "ERR already-running")
+    check("guard: URL while applying refused",
+          d_can.sock("URL " + feed_url) == "ERR already-running")
+    check("guard: RESTART while applying refused",
+          d_can.sock("RESTART") == "ERR already-running")
+    # Let some bytes land, then cancel.
+    time.sleep(1.5)
+    check("cancel-resume: CANCEL accepted",
+          d_can.sock("CANCEL") == "OK cancelling")
+    for _ in range(100):
+        if "applying=no" in d_can.sock("STATUS"):
+            break
+        time.sleep(0.1)
+    parts = list((dcan / "update-downloads").glob("*.part"))
+    check("cancel-resume: partial kept on the data disk",
+          len(parts) >= 1 and
+          sum(p.stat().st_size for p in parts) > 0,
+          str(parts))
+    check("cancel-resume: no temp downloads left in tmp",
+          not list((tmp / "dl").glob("vmlinuz.*")) and
+          not list((tmp / "dl").glob("initramfs.*")))
+    write_feed(server_dir, key_file, "can-2", "nightly",
+               artifacts_for(kern_slow, init_slow,
+                             base=f"http://127.0.0.1:{port}/range"))
+    server.range_seen.clear()
+    lines = apply_and_wait(d_can, tmp / "update-cancel.sock",
+                           "EVENT RESTART PENDING can-2")
+    check("cancel-resume: re-apply completes",
+          any("EVENT RESTART PENDING can-2" in ln for ln in lines),
+          str(lines[-4:]))
+    check("cancel-resume: re-apply resumed with Range",
+          any(rng and int(rng.split("=")[1].split("-")[0]) > 0
+              for _path, rng in server.range_seen),
+          str(server.range_seen))
+    d_can.stop()
+    os.close(m_can)
+    os.close(s_can)
+    shutil.rmtree(dcan)
+
+    # Data-disk free-space pre-check refuses before downloading.
+    dspc, d_spc, m_spc, s_spc = resume_fixture(
+        "space", "spc-1",
+        {"SEVYN_UPDATE_DATA_FREE_BYTES": "1048576"})
+    check("space: daemon starts", d_spc.start())
+    write_feed(server_dir, key_file, "spc-2", "nightly",
+               artifacts_for(kern_r, init_r))
+    reply = d_spc.sock("APPLY")
+    check("space: APPLY refused with plain no-space reason",
+          reply.startswith("ERR no space on the data disk"), reply)
+    check("space: STATUS phase=failed with the reason",
+          "phase=failed" in d_spc.sock("STATUS") and
+          "no space on the data disk" in d_spc.sock("STATUS"))
+    check("space: nothing downloaded",
+          not (dspc / "update-downloads").exists() or
+          not list((dspc / "update-downloads").glob("*.part")))
+    d_spc.stop()
+    os.close(m_spc)
+    os.close(s_spc)
+    shutil.rmtree(dspc)
+
+    # Last failure is restored into STATUS after a restart.
+    dfail, d_fail, m_fail, s_fail = resume_fixture("failback", "fb-1")
+    (dfail / "update-last-failure").write_text(
+        "download failed: connection dropped\n")
+    check("failback: daemon starts", d_fail.start())
+    st_fail = d_fail.sock("STATUS")
+    check("failback: STATUS restores phase=failed + reason",
+          "phase=failed" in st_fail and
+          "failure=download failed: connection dropped" in st_fail,
+          st_fail)
+    d_fail.stop()
+    os.close(m_fail)
+    os.close(s_fail)
+    shutil.rmtree(dfail)
 
     server.shutdown()
     os.close(master_fd)

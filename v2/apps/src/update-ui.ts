@@ -13,11 +13,10 @@
 // Against a pre-#519 daemon the new fields are simply absent and the
 // pane degrades to version/channel/available with a Check button.
 //
-// The feed's published date, download size and release notes are not
-// in the #519 STATUS contract yet, so the parser also accepts the
-// forward-compatible fields published_at (epoch or ISO), download_bytes
-// and notes (last, may contain spaces) and the pane shows each only
-// when present — never guessed. See the PR body for the contract gap.
+// The daemon also sends the signed feed's published_at (ISO),
+// download_bytes and notes (just before failure=, may contain
+// spaces) once a check has seen a feed; the pane shows each only
+// when present — never guessed.
 
 export type UpdatePhase =
   | "idle"
@@ -51,7 +50,7 @@ export interface UpdateStatus {
   restartPending: boolean;
   /** Plain failure detail from the daemon; "" when none. */
   failure: string;
-  // Forward-compatible (not in the #519 contract yet; "" / 0 absent).
+  // Signed-feed metadata ("" / 0 until a check has seen a feed).
   publishedAt: string;
   downloadBytes: number;
   notes: string;
@@ -186,7 +185,10 @@ export function deriveUpdateView(
   local: UpdateLocalState,
   nowSec: number,
 ): UpdateView {
-  if (s.restartPending) return "restart-needed";
+  // An in-flight apply wins over restart-pending: superseding a
+  // pending slot with a newer nightly is restart_pending=yes AND
+  // downloading, and the pane must show progress (with Cancel), not
+  // "Restart Now" into the slot being replaced.
   switch (s.phase) {
     case "checking":
       return "checking";
@@ -208,6 +210,7 @@ export function deriveUpdateView(
       break;
   }
   if (s.applying) return "downloading";
+  if (s.restartPending) return "restart-needed";
   if (local.checking) return "checking";
   if (local.checkFailed) return "offline";
   // Fallback: the daemon flipped `active` to a slot that failed to

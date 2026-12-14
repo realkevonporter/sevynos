@@ -97,10 +97,16 @@
  *                        phase=<phase> bytes_done=<n> bytes_total=<n>
  *                        percent=<0-100> speed_bps=<n>
  *                        last_movement=<epoch> last_checked=<epoch>
- *                        restart_pending=<yes|no> failure=<reason|none>
+ *                        restart_pending=<yes|no>
+ *                        [download_bytes=<n> published_at=<iso>
+ *                         notes=<release notes>]
+ *                        failure=<reason|none>
  *                        (failure is last: its value may contain
- *                        spaces; last_checked/last_movement are 0
- *                        when never)
+ *                        spaces, as may notes just before it;
+ *                        last_checked/last_movement are 0 when
+ *                        never; the bracketed feed metadata rides
+ *                        only once a check has seen a signed feed,
+ *                        so Settings can show size/date/notes)
  *   CHECK             -> OK none <version> / OK available <version>
  *                        / ERR <reason>
  *   APPLY [--restart] -> OK applying <version> (the download runs in
@@ -161,7 +167,19 @@
  * The daemon fetches with an in-daemon OpenSSL client (plain HTTP, or
  * HTTPS verified against the staged CA bundle, failing closed);
  * downloads are verified by sha256 + size before anything is written
- * to a slot.
+ * to a slot. Artifact downloads are RESUMABLE: bytes land in
+ * /data/update-downloads/<sha256>.part (keyed by the signed
+ * manifest's hash, on the persistent disk — not /tmp), a dropped
+ * connection / cancel / reboot keeps the partial, and the next
+ * attempt sends Range: bytes=<have>- and appends on a 206 (a server
+ * that ignores Range and answers 200 restarts that file cleanly).
+ * The sha256 check at the end is what makes a resumed splice safe:
+ * a poisoned partial fails verification, is deleted, and the retry
+ * starts fresh. A verified-complete download is kept until the
+ * slot flip succeeds, so an ESP-sync failure does not re-download
+ * ~467 MiB either. Stale partials for other hashes are pruned at
+ * apply start, and a data-disk free-space pre-check refuses before
+ * downloading when downloads + slot copies would not fit.
  * The apply child writes to temp names and renames, fsyncs files and
  * the slot dir, flips the state atomically (restartPending set),
  * syncs, then exits 0; the parent's reaper broadcasts EVENT APPLIED
@@ -199,6 +217,9 @@
  *     kernel cmdline carries no sevyn.slot=),
  *   SEVYN_UPDATE_ESP_DIR (host-test hook: use this directory as the
  *     ESP, skipping device discovery + mount),
+ *   SEVYN_UPDATE_DATA_FREE_BYTES (host-test hook: pretend the data
+ *     disk has exactly this many free bytes for the apply
+ *     free-space pre-check),
  *   SEVYN_UPDATE_ESP_SIZE_BYTES (host-test hook: pretend the ESP is
  *     exactly this many bytes, measuring used space by walking the
  *     ESP dir — so the host tests can prove the space logic on a
@@ -286,6 +307,7 @@ static const char *g_ca_bundle; /* SEVYN_UPDATE_CA_BUNDLE, or NULL */
 static const char *g_esp_dir;    /* SEVYN_UPDATE_ESP_DIR, or NULL */
 static const char *g_esp_size;   /* SEVYN_UPDATE_ESP_SIZE_BYTES, or NULL */
 static const char *g_proc_mounts; /* SEVYN_UPDATE_PROC_MOUNTS, or NULL */
+static const char *g_data_free;   /* SEVYN_UPDATE_DATA_FREE_BYTES */
 static const char *g_status_sock_path; /* SEVYN_STATUS_SOCK */
 
 #define ESP_MOUNT_POINT "/esp"
@@ -335,6 +357,12 @@ static int g_check_pipe = -1;    /* parent read end (check child) */
 static int g_check_interval_s = 21600; /* 6 h; 0 disables */
 static int g_check_initial_s = 90;
 static long long g_next_check_at = 0; /* epoch; 0 = not scheduled */
+/* Signed-feed metadata from the last successful check, for STATUS
+ * (Settings shows download size / published date / release notes;
+ * empty/0 until a check has seen a feed). */
+static unsigned long long g_feed_download_bytes = 0;
+static char g_feed_published_at[64] = "";
+static char g_feed_notes[512] = "";
 
 static const char *phase_name(enum update_phase ph)
 {
@@ -821,9 +849,40 @@ struct feed_artifact {
 struct feed {
     char version[128];
     char channel[32];
+    /* Optional display metadata from the signed body ("" absent). */
+    char published_at[64];
+    char notes[512];
     struct feed_artifact artifacts[MAX_ARTIFACTS];
     size_t nartifacts;
 };
+
+/* Copy display text into a STATUS-safe single line: whitespace runs
+ * collapse to one space, and a literal "failure=" token is defanged
+ * (notes ride just before failure=, whose value may contain spaces;
+ * a notes string containing " failure=" must not spoof the field
+ * for the Settings parser). */
+static void sanitize_display_text(const char *in, char *out, size_t cap)
+{
+    size_t n = 0;
+    int pending_space = 0;
+    if (!in)
+        in = "";
+    for (const char *p = in; *p && n + 1 < cap; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+            pending_space = n > 0;
+            continue;
+        }
+        if (pending_space && n + 1 < cap)
+            out[n++] = ' ';
+        pending_space = 0;
+        if (n + 1 < cap)
+            out[n++] = (char)c;
+    }
+    out[n] = '\0';
+    for (char *p = out; (p = strstr(p, "failure=")) != NULL; p++)
+        p[7] = ':';
+}
 
 /* Load the trust anchor. Returns the number of keys, or -1 on
  * unreadable/malformed input (fail closed: zero trusted keys). */
@@ -903,8 +962,10 @@ static void set_fetch_detail(const char *fmt, ...)
  * socket, HTTPS over TLS with the peer verified against the staged
  * CA bundle, failing closed on any verification error. Follows up
  * to 5 redirects (the GitHub releases/download feed URL 302s to
- * the asset host). Streams the body to out_path; a failed fetch
- * unlinks the partial file. */
+ * the asset host). Streams the body to out_path. Artifact fetches
+ * are resumable (Range + append, partial kept on failure — see the
+ * file header); manifest fetches are not (small, must be fresh, a
+ * failed one unlinks its partial). */
 
 #define FETCH_MAX_REDIRECTS 5
 
@@ -1368,21 +1429,31 @@ static int resolve_redirect(const struct fetch_url *u, const char *loc,
 
 /* One request/response exchange on an already-connected stream.
  * Returns 0 = body written to out_path, 1 = redirect (next URL in
- * next_url), -1 = failed (detail set). */
+ * next_url), -1 = failed (detail set). resume_from > 0 asks for
+ * Range: bytes=<resume_from>- (sent on every redirect hop: the
+ * GitHub 302 target is the host that must honor it); expected is
+ * the signed size (0 = unknown, manifest). */
 static int fetch_exchange(struct fetch_stream *st, const struct fetch_url *u,
                           const char *out_path,
-                          char *next_url, size_t next_cap)
+                          char *next_url, size_t next_cap,
+                          unsigned long long resume_from,
+                          unsigned long long expected)
 {
+    char range_hdr[64] = "";
+    if (resume_from > 0)
+        snprintf(range_hdr, sizeof(range_hdr),
+                 "Range: bytes=%llu-\r\n", resume_from);
     char req[2048];
     int n = snprintf(req, sizeof(req),
                      "GET %s HTTP/1.1\r\n"
                      "Host: %s%s%s\r\n"
                      "User-Agent: sevyn-updated\r\n"
                      "Accept: */*\r\n"
+                     "%s"
                      "Connection: close\r\n\r\n",
                      u->path, u->host,
                      is_default_port(u) ? "" : ":",
-                     is_default_port(u) ? "" : u->port);
+                     is_default_port(u) ? "" : u->port, range_hdr);
     if (n < 0 || n >= (int)sizeof(req)) {
         set_fetch_detail("request too long");
         return -1;
@@ -1411,6 +1482,7 @@ static int fetch_exchange(struct fetch_stream *st, const struct fetch_url *u,
     }
     /* Headers. */
     long content_length = -1;
+    long long range_start = -1;
     int chunked = 0;
     char location[2048] = "";
     size_t header_bytes = 0;
@@ -1449,6 +1521,14 @@ static int fetch_exchange(struct fetch_stream *st, const struct fetch_url *u,
         } else if (strncasecmp(line, "Transfer-Encoding:", 18) == 0) {
             if (strcasestr(line + 18, "chunked") != NULL)
                 chunked = 1;
+        } else if (strncasecmp(line, "Content-Range:", 14) == 0) {
+            /* "bytes <start>-<end>/<total|*>" */
+            const char *v = line + 14;
+            while (*v == ' ' || *v == '\t')
+                v++;
+            long long rs = -1;
+            if (sscanf(v, "bytes %lld-", &rs) == 1)
+                range_start = rs;
         } else if (strncasecmp(line, "Location:", 9) == 0) {
             const char *v = line + 9;
             while (*v == ' ' || *v == '\t')
@@ -1467,18 +1547,46 @@ static int fetch_exchange(struct fetch_stream *st, const struct fetch_url *u,
         set_fetch_detail("redirect without Location (HTTP %d)", status);
         return -1;
     }
-    if (status != 200) {
+    if (status == 416 && resume_from > 0) {
+        /* Range not satisfiable: the partial already holds the
+         * whole file (expected size reached) or is stale garbage
+         * past the end. Complete = success (sha256 still gates);
+         * stale = drop it so the retry starts fresh. */
+        if (expected > 0 && resume_from >= expected)
+            return 0;
+        unlink(out_path);
+        set_fetch_detail("HTTP 416 (stale partial discarded)");
+        return -1;
+    }
+    if (status != 200 && status != 206) {
         set_fetch_detail("HTTP %d", status);
         return -1;
     }
-    FILE *out = fopen(out_path, "wb");
+    int append = 0;
+    if (status == 206) {
+        if (resume_from == 0 || range_start != (long long)resume_from) {
+            /* A 206 that does not start exactly where the partial
+             * ends would splice wrong bytes; discard and retry
+             * from zero rather than trust it. */
+            unlink(out_path);
+            set_fetch_detail(
+                "range mismatch (server resumed at %lld, partial "
+                "holds %llu bytes; partial discarded)",
+                range_start, resume_from);
+            return -1;
+        }
+        append = 1;
+    }
+    /* 200 to a Range request = server ignored it: truncate and
+     * take the whole body (correct, just not resumed). */
+    FILE *out = fopen(out_path, append ? "ab" : "wb");
     if (!out) {
         set_fetch_detail("cannot write %s: %s", out_path, strerror(errno));
         return -1;
     }
-    g_fetch_file_done = 0;
+    g_fetch_file_done = append ? resume_from : 0;
     if (g_fetch_progress_cb)
-        g_fetch_progress_cb(0);
+        g_fetch_progress_cb(g_fetch_file_done);
     int ok = 0;
     if (chunked)
         ok = stream_body_chunked(st, out);
@@ -1486,16 +1594,29 @@ static int fetch_exchange(struct fetch_stream *st, const struct fetch_url *u,
         ok = stream_body_length(st, out, (unsigned long long)content_length);
     else
         ok = stream_body_eof(st, out);
+    /* Flush to the disk even on failure: the partial is the resume
+     * point, and a power cut right after a dropped connection must
+     * not roll it back to zero. */
+    if (fflush(out) != 0)
+        ok = -1;
+    else if (fsync(fileno(out)) != 0 && ok == 0)
+        ok = -1;
     if (fclose(out) != 0)
         ok = -1;
     if (ok != 0) {
-        unlink(out_path);
+        /* Keep the partial: the next attempt resumes from it. The
+         * manifest caller unlinks its own partial (never resumed);
+         * artifact partials are sha256-gated before install. */
+        if (g_fetch_detail[0] == '\0')
+            set_fetch_detail("write failed: %s", strerror(errno));
         return -1;
     }
     return 0;
 }
 
-static int fetch_once(const char *url, const char *out_path, int timeout_s)
+static int fetch_once(const char *url, const char *out_path, int timeout_s,
+                      unsigned long long resume_from,
+                      unsigned long long expected)
 {
     char cur[2048];
     if (snprintf(cur, sizeof(cur), "%s", url) >= (int)sizeof(cur)) {
@@ -1519,7 +1640,8 @@ static int fetch_once(const char *url, const char *out_path, int timeout_s)
             }
         }
         struct fetch_stream st = { .fd = fd, .ssl = ssl, .len = 0, .pos = 0 };
-        int rc = fetch_exchange(&st, &u, out_path, cur, sizeof(cur));
+        int rc = fetch_exchange(&st, &u, out_path, cur, sizeof(cur),
+                                resume_from, expected);
         /* fetch_exchange returns: 0 done, 1 redirect (cur updated),
          * -1 failed. */
         if (ssl) {
@@ -1540,15 +1662,40 @@ static int fetch_once(const char *url, const char *out_path, int timeout_s)
 /* Retry a download: one transient failure (flaky wifi, a dropped
  * connection, a server blip) must not strand the device on a stale
  * build. Each attempt logs its reason; the caller keeps the whole
- * reason text, so a future failure shows its real cause. */
+ * reason text, so a future failure shows its real cause. A
+ * resumable fetch (artifacts) re-stats the partial before every
+ * attempt and resumes where the last one stopped — across attempts,
+ * applies, cancels and reboots; a complete partial needs no fetch
+ * at all (sha256 verification still gates the install). */
 #define FETCH_ATTEMPTS 3
-static int run_fetch(const char *url, const char *out_path, int timeout_s)
+static int run_fetch(const char *url, const char *out_path, int timeout_s,
+                     int resumable, unsigned long long expected)
 {
     for (int attempt = 1; attempt <= FETCH_ATTEMPTS; attempt++) {
-        if (fetch_once(url, out_path, timeout_s) == 0)
+        unsigned long long resume_from = 0;
+        if (resumable) {
+            struct stat st;
+            if (stat(out_path, &st) == 0 && st.st_size > 0) {
+                resume_from = (unsigned long long)st.st_size;
+                if (expected > 0 && resume_from == expected)
+                    return 0; /* already whole; verify next */
+                if (expected > 0 && resume_from > expected) {
+                    unlink(out_path); /* oversize: cannot be ours */
+                    resume_from = 0;
+                }
+            }
+            if (resume_from > 0)
+                log_line("UPDATE resuming download at %llu of %llu "
+                         "bytes (%s)",
+                         resume_from, expected, url);
+        }
+        if (fetch_once(url, out_path, timeout_s, resume_from,
+                       expected) == 0)
             return 0;
         log_line("UPDATE download attempt %d/%d failed: %s (%s)", attempt,
                  FETCH_ATTEMPTS, url, g_fetch_detail);
+        if (!resumable)
+            unlink(out_path);
         if (attempt < FETCH_ATTEMPTS)
             sleep(1);
     }
@@ -1570,7 +1717,7 @@ static int fetch_feed(struct feed *feed, char *err, size_t errcap)
     char manifest_path[PATH_MAX];
     snprintf(manifest_path, sizeof(manifest_path), "%s/manifest.%ld.json",
              g_tmp_dir, (long)getpid());
-    if (run_fetch(g_url, manifest_path, FETCH_MANIFEST_TIMEOUT) != 0) {
+    if (run_fetch(g_url, manifest_path, FETCH_MANIFEST_TIMEOUT, 0, 0) != 0) {
         snprintf(err, errcap, "download failed: %.400s (%.400s)", g_url,
                  g_fetch_detail);
         unlink(manifest_path);
@@ -1624,6 +1771,13 @@ static int fetch_feed(struct feed *feed, char *err, size_t errcap)
     memset(feed, 0, sizeof(*feed));
     snprintf(feed->version, sizeof(feed->version), "%s", version);
     snprintf(feed->channel, sizeof(feed->channel), "%s", channel);
+    /* Display metadata (optional; inside the signed body, so as
+     * trustworthy as the version). Sanitized for the STATUS line. */
+    sanitize_display_text(json_str(json_obj_get(v, "publishedAt")),
+                          feed->published_at,
+                          sizeof(feed->published_at));
+    sanitize_display_text(json_str(json_obj_get(v, "releaseNotes")),
+                          feed->notes, sizeof(feed->notes));
     for (size_t i = 0; i < json_arr_len(arts); i++) {
         const jval_t *a = json_arr_get(arts, i);
         if (!a || a->type != J_OBJ)
@@ -1824,8 +1978,68 @@ static void child_fail(const char *reason)
     _exit(1);
 }
 
-/* Download one artifact and verify sha256 + size. The verified file
- * lands at out_path. `base` is the bytes already done (earlier
+/* Resumable-download store: /data/update-downloads/<sha256>.part.
+ * Keyed by the signed hash, so a partial can only ever resume the
+ * exact artifact it belongs to, and the end sha256 check gates the
+ * splice. On the data disk (persistent), never /tmp. */
+static int download_path(const char *sha256, char *out, size_t cap)
+{
+    return snprintf(out, cap, "%s/update-downloads/%s.part",
+                    g_data_dir, sha256) < (int)cap
+               ? 0
+               : -1;
+}
+
+static unsigned long long partial_bytes(const char *sha256)
+{
+    char path[PATH_MAX];
+    struct stat st;
+    if (download_path(sha256, path, sizeof(path)) != 0)
+        return 0;
+    if (stat(path, &st) != 0 || st.st_size < 0)
+        return 0;
+    return (unsigned long long)st.st_size;
+}
+
+/* Drop partials that are not the two artifacts about to download
+ * (an abandoned nightly's ~467 MiB must not squat on the data disk
+ * forever). Best-effort. */
+static void prune_stale_downloads(const char *keep_a, const char *keep_b)
+{
+    char dir[PATH_MAX];
+    if (snprintf(dir, sizeof(dir), "%s/update-downloads", g_data_dir) >=
+        (int)sizeof(dir))
+        return;
+    DIR *d = opendir(dir);
+    if (!d)
+        return;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        size_t n = strlen(e->d_name);
+        if (n <= 5 || strcmp(e->d_name + n - 5, ".part") != 0)
+            continue;
+        char sha[128];
+        if (n - 5 >= sizeof(sha))
+            continue;
+        memcpy(sha, e->d_name, n - 5);
+        sha[n - 5] = '\0';
+        if ((keep_a && strcmp(sha, keep_a) == 0) ||
+            (keep_b && strcmp(sha, keep_b) == 0))
+            continue;
+        char path[PATH_MAX];
+        if (snprintf(path, sizeof(path), "%s/%s", dir, e->d_name) <
+            (int)sizeof(path)) {
+            log_line("UPDATE pruning stale partial download %s",
+                     e->d_name);
+            unlink(path);
+        }
+    }
+    closedir(d);
+}
+
+/* Download one artifact (resuming any partial) and verify sha256 +
+ * size. The verified file lands at out_path and is KEPT there until
+ * the slot flip succeeds. `base` is the bytes already done (earlier
  * artifacts) so progress is overall, not per-file. Returns 0 on
  * success. */
 static int download_verified(const struct feed_artifact *fa,
@@ -1833,14 +2047,18 @@ static int download_verified(const struct feed_artifact *fa,
                              unsigned long long base)
 {
     g_child_base = base;
-    child_report(PHASE_DOWNLOADING, base);
+    unsigned long long have = partial_bytes(fa->sha256);
+    if (have > fa->size_bytes)
+        have = 0; /* oversize partial is discarded by run_fetch */
+    child_report(PHASE_DOWNLOADING, base + have);
     g_fetch_progress_cb = child_fetch_progress;
-    int fetch_rc = run_fetch(fa->url, out_path, FETCH_ARTIFACT_TIMEOUT);
+    int fetch_rc = run_fetch(fa->url, out_path, FETCH_ARTIFACT_TIMEOUT,
+                             1, fa->size_bytes);
     g_fetch_progress_cb = NULL;
     if (fetch_rc != 0) {
         snprintf(err, errcap, "download failed: %.400s (%.400s)", fa->url,
                  g_fetch_detail);
-        unlink(out_path);
+        /* Keep the partial: Try Again / the next apply resumes. */
         return -1;
     }
     child_report(PHASE_VERIFYING, base + fa->size_bytes);
@@ -1853,6 +2071,9 @@ static int download_verified(const struct feed_artifact *fa,
         snprintf(err, errcap,
                  "%s size mismatch: got %lld, manifest says %llu",
                  fa->kind, (long long)st.st_size, fa->size_bytes);
+        /* A short file would resume; a fetch that reported success
+         * at the wrong size is a server lie — discard so the retry
+         * is not stuck resuming into the same wall. */
         unlink(out_path);
         return -1;
     }
@@ -1929,8 +2150,14 @@ static int install_into_slot(const char *slot_dir, const char *name,
     if (snprintf(dst, sizeof(dst), "%s/%s", slot_dir, name) >=
         (int)sizeof(dst))
         return -1;
-    /* Copy (rename would cross filesystems: tmp dir vs /data). */
-    if (copy_file_fsync(src_path, tmp) != 0)
+    /* Downloads live on the data disk now, same filesystem as the
+     * slot: hardlink into place instead of copying, so the peak is
+     * one copy of the boot set on the data disk, not two — and the
+     * download name survives until the flip, so an ESP-sync
+     * failure still retries without re-downloading. Copy fallback
+     * for any filesystem that refuses the link. */
+    unlink(tmp);
+    if (link(src_path, tmp) != 0 && copy_file_fsync(src_path, tmp) != 0)
         return -1;
     if (rename(tmp, dst) != 0) {
         unlink(tmp);
@@ -2956,6 +3183,51 @@ static int esp_precheck_apply(const struct feed *feed,
     return 0;
 }
 
+/* Data-disk free-space pre-check for APPLY, alongside the ESP one:
+ * the peak is the remaining download bytes (install hardlinks the
+ * verified downloads into the slot — same filesystem, no second
+ * copy; the downloads are kept until the flip). Refuse
+ * before downloading instead of dying mid-download with a bare
+ * "write failed: No space left on device". Existing partials
+ * count in the user's favor. Returns 0 when it fits (or free
+ * space is unknowable), -1 with err filled when it cannot. */
+static int data_precheck_apply(const struct feed *feed,
+                               char *err, size_t errcap)
+{
+    const struct feed_artifact *kern = feed_find(feed, "vmlinuz");
+    const struct feed_artifact *initrd = feed_find(feed, "initramfs");
+    if (!kern || !initrd)
+        return 0;
+    unsigned long long free_bytes;
+    if (g_data_free && *g_data_free) {
+        free_bytes = strtoull(g_data_free, NULL, 10);
+    } else {
+        struct statvfs vfs;
+        if (statvfs(g_data_dir, &vfs) != 0)
+            return 0;
+        free_bytes = (unsigned long long)vfs.f_bavail * vfs.f_frsize;
+    }
+    unsigned long long total = kern->size_bytes + initrd->size_bytes;
+    unsigned long long have_k = partial_bytes(kern->sha256);
+    unsigned long long have_i = partial_bytes(initrd->sha256);
+    if (have_k > kern->size_bytes)
+        have_k = 0;
+    if (have_i > initrd->size_bytes)
+        have_i = 0;
+    unsigned long long need = total - have_k - have_i;
+    /* Headroom for slot-state/config writes and filesystem slack. */
+    need += 16ULL * 1024 * 1024;
+    if (free_bytes < need) {
+        snprintf(err, errcap,
+                 "no space on the data disk: the update needs %llu "
+                 "MiB free to download and only %llu MiB is free "
+                 "— free up space and try again",
+                 need / (1024 * 1024), free_bytes / (1024 * 1024));
+        return -1;
+    }
+    return 0;
+}
+
 /* Persist the last apply failure reason to the data disk so it is
  * readable after the fact (`files cat /data/update-last-failure`)
  * — log_line alone goes to the init console and is unreachable
@@ -3024,18 +3296,22 @@ static void apply_child(int listen_fd, int ctl_fd, int progress_w,
     const struct feed_artifact *kern = feed_find(&feed, "vmlinuz");
     const struct feed_artifact *initrd = feed_find(&feed, "initramfs");
     g_child_total = kern->size_bytes + initrd->size_bytes;
+    /* Downloads live on the data disk keyed by sha256 so an
+     * interrupted apply resumes instead of restarting ~467 MiB. */
+    char dl_dir[PATH_MAX];
+    snprintf(dl_dir, sizeof(dl_dir), "%s/update-downloads", g_data_dir);
+    if (mkdir_p(dl_dir) != 0)
+        child_fail("cannot create update-downloads dir");
+    prune_stale_downloads(kern->sha256, initrd->sha256);
     char dl_kern[PATH_MAX], dl_initrd[PATH_MAX];
-    snprintf(dl_kern, sizeof(dl_kern), "%s/vmlinuz.%ld", g_tmp_dir,
-             (long)getpid());
-    snprintf(dl_initrd, sizeof(dl_initrd), "%s/initramfs.%ld", g_tmp_dir,
-             (long)getpid());
+    if (download_path(kern->sha256, dl_kern, sizeof(dl_kern)) != 0 ||
+        download_path(initrd->sha256, dl_initrd, sizeof(dl_initrd)) != 0)
+        child_fail("download path too long");
     if (download_verified(kern, dl_kern, err, sizeof(err), 0) != 0)
         child_fail(err);
     if (download_verified(initrd, dl_initrd, err, sizeof(err),
-                          kern->size_bytes) != 0) {
-        unlink(dl_kern);
-        child_fail(err);
-    }
+                          kern->size_bytes) != 0)
+        child_fail(err); /* both partials kept for resume */
     /* Point of no return: ack-gated (see child_report). Past here
      * CANCEL is refused; the install + ESP sync + flip finish. */
     child_report(PHASE_INSTALLING, g_child_total);
@@ -3047,12 +3323,8 @@ static void apply_child(int listen_fd, int ctl_fd, int progress_w,
     if (install_into_slot(slot_dir, "vmlinuz", dl_kern) != 0 ||
         install_into_slot(slot_dir, "initramfs.cpio.gz", dl_initrd) != 0) {
         snprintf(err, sizeof(err), "cannot write slot %c", idle);
-        unlink(dl_kern);
-        unlink(dl_initrd);
-        child_fail(err);
+        child_fail(err); /* verified downloads kept for the retry */
     }
-    unlink(dl_kern);
-    unlink(dl_initrd);
     /* M9: sync the ESP before flipping the state — on bare metal
      * GRUB boots from the ESP, so without this the new slot would
      * never boot. A sync failure aborts the apply WITHOUT flipping
@@ -3069,6 +3341,9 @@ static void apply_child(int listen_fd, int ctl_fd, int progress_w,
     snprintf(st.version, sizeof(st.version), "%s", feed.version);
     if (write_slot_state(&st) != 0)
         child_fail("cannot write slot state");
+    /* Flip landed: the downloads have done their job. */
+    unlink(dl_kern);
+    unlink(dl_initrd);
     sync();
     {
         char path[PATH_MAX];
@@ -3201,8 +3476,11 @@ static int progress_percent(void)
     return pct > 100 ? 100 : (int)pct;
 }
 
+static long long g_last_progress_bcast_ms = 0;
+
 static void broadcast_progress(void)
 {
+    g_last_progress_bcast_ms = now_ms();
     broadcast_event(
         "EVENT APPLY PROGRESS %s phase=%s bytes_done=%llu "
         "bytes_total=%llu percent=%d speed_bps=%lld "
@@ -3216,7 +3494,6 @@ static void broadcast_progress(void)
  * apply child. Updates the progress globals, the speed EMA and
  * last-movement stamp, acks the installing transition, and
  * broadcasts progress (phase changes at once, byte movement ~1x/s). */
-static long long g_last_progress_bcast_ms = 0;
 static unsigned long long g_speed_prev_done = 0;
 static long long g_speed_prev_ms = 0;
 
@@ -3234,6 +3511,14 @@ static void handle_progress_line(char *line)
     if (phase_from_name(phname, &ph) != 0)
         return;
     long long ms = now_ms();
+    if (done < g_bytes_done) {
+        /* Progress went backwards (server ignored Range and the
+         * file restarted): reset the speed baseline so the EMA
+         * does not report nonsense until bytes pass the old mark. */
+        g_speed_bps = 0;
+        g_speed_prev_done = done;
+        g_speed_prev_ms = ms;
+    }
     if (done > g_bytes_done) {
         g_last_movement = now_epoch();
         if (g_speed_prev_ms > 0 && ms > g_speed_prev_ms &&
@@ -3343,6 +3628,17 @@ static void note_check_result(const struct feed *feed)
 {
     g_last_checked = now_epoch();
     g_failure[0] = '\0';
+    /* Feed display metadata for STATUS (size/date/notes). The
+     * background-check path rebuilds a feed from its pipe line, so
+     * this is the one place all three check paths record it. */
+    g_feed_download_bytes = 0;
+    for (size_t i = 0; i < feed->nartifacts; i++)
+        g_feed_download_bytes += feed->artifacts[i].size_bytes;
+    /* (The pipe-rebuilt background feed carries the total as
+     * artifacts[0].size_bytes, so the sum above covers it.) */
+    snprintf(g_feed_published_at, sizeof(g_feed_published_at), "%s",
+             feed->published_at);
+    snprintf(g_feed_notes, sizeof(g_feed_notes), "%s", feed->notes);
     if (!g_applying) {
         g_bytes_done = 0;
         g_bytes_total = 0;
@@ -3361,7 +3657,7 @@ static void note_check_result(const struct feed *feed)
  * The child only fetched+verified the signed manifest (never
  * downloads artifacts); the parent records the outcome exactly
  * like a manual CHECK. */
-static char g_check_result[1024];
+static char g_check_result[1408];
 static size_t g_check_result_len = 0;
 
 static void drain_check_pipe(void)
@@ -3412,11 +3708,18 @@ static void start_periodic_check(void)
                 close(g_clients[i].fd);
         struct feed feed;
         char err[512];
-        char line[640];
+        char line[1200];
         int n;
-        if (fetch_feed(&feed, err, sizeof(err)) == 0)
-            n = snprintf(line, sizeof(line), "OK %s\n", feed.version);
-        else
+        if (fetch_feed(&feed, err, sizeof(err)) == 0) {
+            unsigned long long total = 0;
+            for (size_t i = 0; i < feed.nartifacts; i++)
+                total += feed.artifacts[i].size_bytes;
+            /* OK <version> <download_bytes> <published_at|-> <notes> */
+            n = snprintf(line, sizeof(line), "OK %s %llu %s %s\n",
+                         feed.version, total,
+                         feed.published_at[0] ? feed.published_at : "-",
+                         feed.notes);
+        } else
             n = snprintf(line, sizeof(line), "ERR %.500s\n", err);
         if (n > 0) {
             ssize_t w = write(pipefd[1], line, (size_t)n);
@@ -3438,15 +3741,40 @@ static void status_line(char *out, size_t outcap)
     /* New fields ride after the historic ones (old parsers keep
      * working); failure= is last because its value may contain
      * spaces. */
-    char tail[1024];
+    /* Feed metadata rides only once a check has seen a signed
+     * feed; notes (spaces allowed) sits just before failure=. */
+    char meta[768] = "";
+    if (g_feed_download_bytes > 0 || g_feed_published_at[0] ||
+        g_feed_notes[0]) {
+        char *m = meta;
+        size_t left = sizeof(meta);
+        int w;
+        if (g_feed_download_bytes > 0 &&
+            (w = snprintf(m, left, "download_bytes=%llu ",
+                          g_feed_download_bytes)) > 0 &&
+            (size_t)w < left) {
+            m += w;
+            left -= (size_t)w;
+        }
+        if (g_feed_published_at[0] &&
+            (w = snprintf(m, left, "published_at=%s ",
+                          g_feed_published_at)) > 0 &&
+            (size_t)w < left) {
+            m += w;
+            left -= (size_t)w;
+        }
+        if (g_feed_notes[0])
+            snprintf(m, left, "notes=%s ", g_feed_notes);
+    }
+    char tail[2048];
     snprintf(tail, sizeof(tail),
              "phase=%s bytes_done=%llu bytes_total=%llu percent=%d "
              "speed_bps=%lld last_movement=%lld last_checked=%lld "
-             "restart_pending=%s failure=%s",
+             "restart_pending=%s %sfailure=%s",
              phase_name(g_phase), g_bytes_done, g_bytes_total,
              progress_percent(), (long long)g_speed_bps,
              g_last_movement, g_last_checked,
-             g_restart_pending ? "yes" : "no",
+             g_restart_pending ? "yes" : "no", meta,
              g_failure[0] ? g_failure : "none");
     struct slot_state st;
     if (!data_disk_present()) {
@@ -3524,10 +3852,21 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
     if (strcmp(line, "CHECK") == 0) {
         struct feed feed;
         char err[1024];
-        if (!g_applying && !g_restart_pending)
+        if (g_applying) {
+            /* A synchronous check here would block STATUS/CANCEL
+             * for the fetch and clobber the apply's available/
+             * phase; the apply already knows its version. */
+            if (from_ctl)
+                log_line("UPDATE CHECK FAIL already-running");
+            else if (reply)
+                reply(ctx, "ERR already-running\n");
+            return;
+        }
+        if (!g_restart_pending)
             set_phase(PHASE_CHECKING);
         if (fetch_feed(&feed, err, sizeof(err)) != 0) {
-            snprintf(g_available, sizeof(g_available), "%s", "");
+            /* Keep the last known available/metadata: one dropped
+             * check must not erase a known update from the pane. */
             set_failure(err);
             if (!g_applying && !g_restart_pending)
                 set_phase(PHASE_IDLE);
@@ -3652,7 +3991,8 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
             }
             return;
         }
-        if (esp_precheck_apply(&feed, err, sizeof(err)) != 0) {
+        if (esp_precheck_apply(&feed, err, sizeof(err)) != 0 ||
+            data_precheck_apply(&feed, err, sizeof(err)) != 0) {
             persist_apply_failure(err);
             set_failure(err);
             set_phase(PHASE_FAILED);
@@ -3761,6 +4101,16 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
         return;
     }
     if (strcmp(line, "RESTART") == 0) {
+        if (g_applying) {
+            /* Superseding a restart-pending slot: rebooting now
+             * would kill the download and boot the pending slot
+             * the user is trying to replace. */
+            if (from_ctl)
+                log_line("UPDATE RESTART FAIL already-running");
+            else if (reply)
+                reply(ctx, "ERR already-running\n");
+            return;
+        }
         if (!g_restart_pending) {
             if (from_ctl)
                 log_line("UPDATE RESTART FAIL no-restart-pending");
@@ -3779,6 +4129,13 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
         return;
     }
     if (strcmp(line, "CHANNEL") == 0) {
+        if (g_applying) {
+            if (from_ctl)
+                log_line("UPDATE CHANNEL FAIL already-running");
+            else if (reply)
+                reply(ctx, "ERR already-running\n");
+            return;
+        }
         if (!arg || (strcmp(arg, "nightly") != 0 &&
                      strcmp(arg, "stable") != 0)) {
             if (from_ctl)
@@ -3803,6 +4160,9 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
             return;
         }
         snprintf(g_available, sizeof(g_available), "%s", "");
+        g_feed_download_bytes = 0;
+        g_feed_published_at[0] = '\0';
+        g_feed_notes[0] = '\0';
         publish_update_keys();
         if (from_ctl)
             log_line("UPDATE CHANNEL OK %s", arg);
@@ -3813,6 +4173,13 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
         return;
     }
     if (strcmp(line, "URL") == 0) {
+        if (g_applying) {
+            if (from_ctl)
+                log_line("UPDATE URL FAIL already-running");
+            else if (reply)
+                reply(ctx, "ERR already-running\n");
+            return;
+        }
         /* Set the feed URL (persisted with the channel). The URL
          * only chooses where the signed feed comes from: CHECK and
          * APPLY still verify the feed signature against the trusted
@@ -3849,6 +4216,9 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
             return;
         }
         snprintf(g_available, sizeof(g_available), "%s", "");
+        g_feed_download_bytes = 0;
+        g_feed_published_at[0] = '\0';
+        g_feed_notes[0] = '\0';
         publish_update_keys();
         if (from_ctl)
             log_line("UPDATE URL OK %s", arg);
@@ -3945,6 +4315,36 @@ static void detect_restart_pending(void)
     snprintf(g_available, sizeof(g_available), "%s", st.version);
     log_line("UPDATE RESTART PENDING %s slot=%c", st.version,
              st.active);
+}
+
+/* Surface the last apply failure after a reboot/daemon restart:
+ * persist_apply_failure wrote it to the data disk, but STATUS used
+ * to start clean, so Settings showed "up to date" over a failure
+ * the user never saw. A successful check/apply clears it; the
+ * background check self-heals the phase within its first run when
+ * the feed is reachable. Restart-pending wins (its success path
+ * already unlinked the file). */
+static void load_last_failure(void)
+{
+    if (!data_disk_present() || g_restart_pending)
+        return;
+    char path[PATH_MAX];
+    if (snprintf(path, sizeof(path), "%s/update-last-failure",
+                 g_data_dir) >= (int)sizeof(path))
+        return;
+    char *text = read_file(path);
+    if (!text)
+        return;
+    /* First line, trimmed. */
+    char *nl = strchr(text, '\n');
+    if (nl)
+        *nl = '\0';
+    if (text[0]) {
+        set_failure(text);
+        g_phase = PHASE_FAILED;
+        log_line("UPDATE last failure restored: %s", g_failure);
+    }
+    free(text);
 }
 
 static void note_boot_attempt(void)
@@ -4060,6 +4460,7 @@ int main(int argc, char **argv)
     g_esp_dir = getenv("SEVYN_UPDATE_ESP_DIR");
     g_esp_size = getenv("SEVYN_UPDATE_ESP_SIZE_BYTES");
     g_proc_mounts = getenv("SEVYN_UPDATE_PROC_MOUNTS");
+    g_data_free = getenv("SEVYN_UPDATE_DATA_FREE_BYTES");
     {
         const char *ps = getenv("SEVYN_UPDATE_PROGRESS_SECS");
         if (ps && *ps) {
@@ -4096,6 +4497,7 @@ int main(int argc, char **argv)
         log_line("UPDATE no data disk at %s (degraded: STATUS only)",
                  g_data_dir);
     detect_restart_pending();
+    load_last_failure();
     /* Restore verdict BEFORE counting this boot: attempts is the
      * number of earlier trial boots that never reached READY.
      * Counting first made the second boot restore at daemon
@@ -4305,17 +4707,11 @@ int main(int argc, char **argv)
                     if (g_apply_restart)
                         reboot_now();
                 } else {
-                    /* Clean the child's temp downloads (cancel and
-                     * failure alike; success already unlinked). */
+                    /* The child's downloads stay in
+                     * /data/update-downloads as resume partials
+                     * (cancel and failure alike); only its
+                     * manifest temp is cleaned. */
                     char tmp_path[PATH_MAX];
-                    snprintf(tmp_path, sizeof(tmp_path),
-                             "%s/vmlinuz.%ld", g_tmp_dir,
-                             (long)child_pid);
-                    unlink(tmp_path);
-                    snprintf(tmp_path, sizeof(tmp_path),
-                             "%s/initramfs.%ld", g_tmp_dir,
-                             (long)child_pid);
-                    unlink(tmp_path);
                     snprintf(tmp_path, sizeof(tmp_path),
                              "%s/manifest.%ld.json", g_tmp_dir,
                              (long)child_pid);
@@ -4367,8 +4763,31 @@ int main(int argc, char **argv)
                 } else if (strncmp(g_check_result, "OK ", 3) == 0) {
                     struct feed feed;
                     memset(&feed, 0, sizeof(feed));
-                    snprintf(feed.version, sizeof(feed.version), "%.120s",
-                             g_check_result + 3);
+                    /* OK <version> <bytes> <published_at|-> <notes...> */
+                    char ver[128] = "";
+                    unsigned long long total = 0;
+                    char pub[64] = "-";
+                    int consumed = 0;
+                    if (sscanf(g_check_result + 3, "%127s %llu %63s %n",
+                               ver, &total, pub, &consumed) >= 1) {
+                        snprintf(feed.version, sizeof(feed.version),
+                                 "%s", ver);
+                        if (total > 0) {
+                            feed.nartifacts = 1;
+                            feed.artifacts[0].size_bytes = total;
+                        }
+                        if (strcmp(pub, "-") != 0)
+                            snprintf(feed.published_at,
+                                     sizeof(feed.published_at), "%s",
+                                     pub);
+                        if (consumed > 0)
+                            snprintf(feed.notes, sizeof(feed.notes),
+                                     "%s",
+                                     g_check_result + 3 + consumed);
+                    } else {
+                        snprintf(feed.version, sizeof(feed.version),
+                                 "%.120s", g_check_result + 3);
+                    }
                     note_check_result(&feed);
                     set_phase(PHASE_IDLE);
                     publish_update_keys();
