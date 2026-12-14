@@ -652,6 +652,13 @@ function readWifi(): WifiState {
   };
 }
 
+// BCM4331 (2012 MacBook Pro): driver ships, firmware is
+// Broadcom-proprietary and downloads on-device with consent.
+function readWifiFirmwareNeedsDownload(): boolean {
+  const { code, out } = runCli("sevyn net wifi firmware status");
+  return code === 0 && out.includes("needs_download=yes");
+}
+
 type WifiNetwork = { ssid: string; signal: number; secured: boolean; saved: boolean };
 
 type BluetoothState = {
@@ -1187,6 +1194,10 @@ export function Settings(): React.ReactElement {
   const [selected, setSelected] = React.useState<string>("");
   const [password, setPassword] = React.useState<string>("");
   const [wifiMessage, setWifiMessage] = React.useState<string>("");
+  const [fwNeedsDownload, setFwNeedsDownload] = React.useState<boolean>(() =>
+    readWifiFirmwareNeedsDownload(),
+  );
+  const [fwInstalling, setFwInstalling] = React.useState<boolean>(false);
   const [bluetooth, setBluetooth] = React.useState<BluetoothState>(() => readBluetooth());
   const [btDevices, setBtDevices] = React.useState<BluetoothDevice[]>([]);
   const [btScanning, setBtScanning] = React.useState<boolean>(false);
@@ -2158,6 +2169,24 @@ export function Settings(): React.ReactElement {
     setNetworks(networks.filter((n) => n.ssid !== ssid));
     setWifi(readWifi());
     setWifiMessage("Forgot " + ssid + ".");
+  }
+
+  async function installWifiFirmware(): Promise<void> {
+    if (fwInstalling) return;
+    setFwInstalling(true);
+    setWifiMessage("Downloading Wi-Fi firmware…");
+    const { code, out } = await runCliAsync(
+      "sevyn net wifi firmware install",
+    );
+    setFwInstalling(false);
+    setFwNeedsDownload(readWifiFirmwareNeedsDownload());
+    setWifi(readWifi());
+    setWifiMessage(
+      code === 0
+        ? "Wi-Fi firmware installed. Scan to join a network (2.4 GHz only on this chip)."
+        : out.trim().split("\n").pop() ||
+            "Firmware download failed. Plug in ethernet and try again.",
+    );
   }
 
   function wifiStatusLine(): string {
@@ -3773,6 +3802,40 @@ export function Settings(): React.ReactElement {
           "Wi-Fi",
           "Join networks and manage your connection. Passwords stay masked until you tap the eye.",
         )}
+        {fwNeedsDownload
+          ? card(
+              <>
+                <Text
+                  style={{
+                    fontSize: 14.5,
+                    lineHeight: 19,
+                    fontWeight: "bold",
+                    color: palette.text,
+                  }}
+                >
+                  Wi-Fi firmware needed
+                </Text>
+                <Text
+                  style={{
+                    fontSize: 12.5,
+                    lineHeight: 18,
+                    color: palette.text2,
+                    marginTop: 4,
+                    marginBottom: 12,
+                  }}
+                >
+                  This MacBook's Wi-Fi chip needs Broadcom firmware
+                  SevynOS can't bundle. Download it now (ethernet
+                  connected); Wi-Fi will be 2.4 GHz only.
+                </Text>
+                {primaryButton(
+                  fwInstalling ? "Downloading…" : "Download firmware",
+                  () => void installWifiFirmware(),
+                  fwInstalling,
+                )}
+              </>,
+            )
+          : null}
         {card(
           <>
             <View style={{ flexDirection: "row", alignItems: "center" }}>

@@ -113,6 +113,7 @@ jobs:
             gstreamer1.0-plugins-good \
             gstreamer1.0-libav \
             wpasupplicant \
+            b43-fwcutter \
             bluez \
             dbus \
             bluez-alsa-utils \
