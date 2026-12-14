@@ -7,10 +7,18 @@
  * change to all subscribers over a Unix socket.
  * Nothing in the system polls for status: changes arrive by event.
  *
- * Event sources (all watched with poll()/inotify, no polling loops):
- *   - /sys/class/power_supply/<name>/capacity and /sys/class/net/<if>/operstate
- *     via inotify (present on real hardware; absent in QEMU, where the
- *     values stay "unknown" until set).
+ * Event sources (all watched with poll()/inotify):
+ *   - /sys/class/power_supply (battery + AC, enumerated by the `type`
+ *     file — never by BAT0/BAT1 name) and /sys/class/net/<if>/operstate
+ *     via inotify, plus a 30 s battery re-read: sysfs inotify generally
+ *     does NOT fire on kernel power-supply updates, so without the
+ *     re-read the percentage froze at its boot value. The battery keys
+ *     are `battery` (percent), `battery.state`
+ *     (charging|discharging|full|not-charging|unknown), `battery.ac`
+ *     (on|off|unknown), `battery.time_remaining` (minutes to empty, or
+ *     to full while charging; "unknown" when the hardware gives no
+ *     rate) and `battery.health` (full/design percent, or "unknown").
+ *     Absent in QEMU, where the values stay "unknown".
  *   - SET commands on the Unix socket /run/sevyn-status.sock (local
  *     control: volume has no sysfs source, so it is set this way).
  *   - SET commands on /dev/ttyS1 (the host control serial in QEMU; this
@@ -191,6 +199,10 @@ struct value {
  * nonce makes a repeat step to the same value a fresh broadcast. */
 static struct value values[] = {
     { "battery", "unknown" },
+    { "battery.state", "unknown" },
+    { "battery.ac", "unknown" },
+    { "battery.time_remaining", "unknown" },
+    { "battery.health", "unknown" },
     { "wifi", "unknown" },
     { "bluetooth", "unknown" },
     { "volume", "100" },
@@ -286,6 +298,263 @@ static bool read_sysfs(const char *path, char *buf, size_t cap)
         n--;
     buf[n] = '\0';
     return true;
+}
+
+/* --- battery / AC (power_supply, enumerated by type) --- */
+
+#define POWER_SUPPLY_DIR "/sys/class/power_supply"
+#define POWER_SUPPLY_DIR_ENV "SEVYN_POWER_SUPPLY_DIR"
+#define BATTERY_POLL_MS_ENV "SEVYN_BATTERY_POLL_MS"
+#define BATTERY_POLL_MS_DEFAULT 30000
+
+/* inotify state lives here because publish_battery() arms watches;
+ * the watch table itself is defined with the sysfs watchers below. */
+static int inotify_fd = -1;
+static void add_watch(const char *path, const char *key);
+
+static bool read_sysfs_ll(const char *path, long long *out)
+{
+    char buf[64];
+    if (!read_sysfs(path, buf, sizeof(buf)))
+        return false;
+    char *end = NULL;
+    long long v = strtoll(buf, &end, 10);
+    if (end == buf)
+        return false;
+    *out = v;
+    return true;
+}
+
+/* Re-read every power_supply entry and publish the battery keys.
+ * Batteries are found by `type` == "Battery" (names vary: BAT0,
+ * BATT, CMB0, ...), AC adapters by `type` == "Mains" (USB chargers
+ * count as AC too). Multiple batteries aggregate: percent/health/
+ * time come from the summed energy (or charge) counters when the
+ * hardware exposes them, else the mean of `capacity`. Called at
+ * startup, on inotify, and every BATTERY_POLL_MS_DEFAULT — the poll
+ * is the fix for the frozen percentage (sysfs inotify does not fire
+ * on kernel updates), and re-enumerating each time also picks up a
+ * battery/adapter that appears after boot. The class dir and poll
+ * interval are env-overridable for checks (fake tree precedent:
+ * SEVYN_BACKLIGHT_DIR); production always uses the defaults. */
+static void publish_battery(void)
+{
+    const char *class_dir = getenv(POWER_SUPPLY_DIR_ENV);
+    if (!class_dir || !*class_dir)
+        class_dir = POWER_SUPPLY_DIR;
+    DIR *d = opendir(class_dir);
+    if (!d)
+        return; /* no power_supply class (QEMU): keys stay unknown */
+    char names[32][256];
+    int nnames = 0;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL && nnames < 32) {
+        if (ent->d_name[0] == '.')
+            continue;
+        snprintf(names[nnames], sizeof(names[nnames]), "%s", ent->d_name);
+        nnames++;
+    }
+    closedir(d);
+    /* Deterministic order (readdir order is not). */
+    for (int i = 0; i < nnames; i++)
+        for (int j = i + 1; j < nnames; j++)
+            if (strcmp(names[j], names[i]) < 0) {
+                char tmp[256];
+                snprintf(tmp, sizeof(tmp), "%s", names[i]);
+                snprintf(names[i], sizeof(names[i]), "%s", names[j]);
+                snprintf(names[j], sizeof(names[j]), "%s", tmp);
+            }
+
+    int nbatt = 0, cap_sum = 0, cap_n = 0;
+    long long energy_now = 0, energy_full = 0, energy_design = 0;
+    long long charge_now = 0, charge_full = 0, charge_design = 0;
+    long long power_uw = 0;    /* summed draw/charge rate, uW */
+    long long current_ua = 0;  /* summed current, uA (charge path) */
+    bool any_charging = false, any_discharging = false, all_full = true;
+    bool any_not_charging = false;
+    bool ac_seen = false, ac_on = false;
+
+    for (int i = 0; i < nnames; i++) {
+        char base[512], path[640], type[64];
+        snprintf(base, sizeof(base), "%.200s/%.255s", class_dir, names[i]);
+        snprintf(path, sizeof(path), "%s/type", base);
+        if (!read_sysfs(path, type, sizeof(type)))
+            continue;
+        if (strcmp(type, "Mains") == 0 || strcmp(type, "USB") == 0) {
+            long long online = 0;
+            snprintf(path, sizeof(path), "%s/online", base);
+            if (read_sysfs_ll(path, &online)) {
+                ac_seen = true;
+                if (online != 0)
+                    ac_on = true;
+                if (inotify_fd >= 0)
+                    add_watch(path, "battery");
+            }
+            continue;
+        }
+        if (strcmp(type, "Battery") != 0)
+            continue;
+        long long present = 1;
+        snprintf(path, sizeof(path), "%s/present", base);
+        if (read_sysfs_ll(path, &present) && present == 0)
+            continue; /* empty bay */
+        nbatt++;
+        long long v;
+        snprintf(path, sizeof(path), "%s/capacity", base);
+        if (read_sysfs_ll(path, &v)) {
+            if (v < 0)
+                v = 0;
+            if (v > 100)
+                v = 100;
+            cap_sum += (int)v;
+            cap_n++;
+            if (inotify_fd >= 0)
+                add_watch(path, "battery");
+        }
+        char status[64] = "";
+        snprintf(path, sizeof(path), "%s/status", base);
+        if (read_sysfs(path, status, sizeof(status)) && inotify_fd >= 0)
+            add_watch(path, "battery");
+        if (strcmp(status, "Charging") == 0) {
+            any_charging = true;
+            all_full = false;
+        } else if (strcmp(status, "Discharging") == 0) {
+            any_discharging = true;
+            all_full = false;
+        } else if (strcmp(status, "Full") == 0) {
+            /* all_full stands */
+        } else if (strcmp(status, "Not charging") == 0) {
+            any_not_charging = true;
+            all_full = false;
+        } else {
+            all_full = false;
+        }
+        snprintf(path, sizeof(path), "%s/energy_now", base);
+        if (read_sysfs_ll(path, &v) && v >= 0)
+            energy_now += v;
+        snprintf(path, sizeof(path), "%s/energy_full", base);
+        if (read_sysfs_ll(path, &v) && v > 0)
+            energy_full += v;
+        snprintf(path, sizeof(path), "%s/energy_full_design", base);
+        if (read_sysfs_ll(path, &v) && v > 0)
+            energy_design += v;
+        snprintf(path, sizeof(path), "%s/charge_now", base);
+        if (read_sysfs_ll(path, &v) && v >= 0)
+            charge_now += v;
+        snprintf(path, sizeof(path), "%s/charge_full", base);
+        if (read_sysfs_ll(path, &v) && v > 0)
+            charge_full += v;
+        snprintf(path, sizeof(path), "%s/charge_full_design", base);
+        if (read_sysfs_ll(path, &v) && v > 0)
+            charge_design += v;
+        long long rate = 0;
+        snprintf(path, sizeof(path), "%s/power_now", base);
+        if (read_sysfs_ll(path, &rate) && rate != 0) {
+            power_uw += rate < 0 ? -rate : rate;
+        } else {
+            long long cur = 0, volt = 0;
+            snprintf(path, sizeof(path), "%s/current_now", base);
+            bool have_cur = read_sysfs_ll(path, &cur) && cur != 0;
+            if (have_cur) {
+                current_ua += cur < 0 ? -cur : cur;
+                snprintf(path, sizeof(path), "%s/voltage_now", base);
+                if (read_sysfs_ll(path, &volt) && volt > 0)
+                    power_uw += (cur < 0 ? -cur : cur) * volt / 1000000;
+            }
+        }
+    }
+
+    if (nbatt == 0) {
+        set_value("battery", "unknown");
+        set_value("battery.state", "unknown");
+        set_value("battery.time_remaining", "unknown");
+        set_value("battery.health", "unknown");
+        set_value("battery.ac", ac_seen ? (ac_on ? "on" : "off") : "unknown");
+        return;
+    }
+
+    const char *state = any_charging ? "charging"
+                        : any_discharging ? "discharging"
+                        : all_full ? "full"
+                        : any_not_charging ? "not-charging"
+                                           : "unknown";
+    set_value("battery.state", state);
+    /* A charging/full battery implies AC even when the adapter has
+     * no power_supply entry of its own. */
+    if (!ac_seen && (any_charging || all_full || any_not_charging)) {
+        ac_seen = true;
+        ac_on = true;
+    }
+    set_value("battery.ac", ac_seen ? (ac_on ? "on" : "off") : "unknown");
+
+    char out[32];
+    long long pct = -1;
+    if (energy_full > 0)
+        pct = (energy_now * 100 + energy_full / 2) / energy_full;
+    else if (charge_full > 0)
+        pct = (charge_now * 100 + charge_full / 2) / charge_full;
+    else if (cap_n > 0)
+        pct = (cap_sum + cap_n / 2) / cap_n;
+    if (pct >= 0) {
+        if (pct > 100)
+            pct = 100;
+        snprintf(out, sizeof(out), "%lld", pct);
+        set_value("battery", out);
+    } else {
+        set_value("battery", "unknown");
+    }
+
+    long long health = -1;
+    if (energy_design > 0 && energy_full > 0)
+        health = (energy_full * 100 + energy_design / 2) / energy_design;
+    else if (charge_design > 0 && charge_full > 0)
+        health = (charge_full * 100 + charge_design / 2) / charge_design;
+    if (health >= 0) {
+        if (health > 100)
+            health = 100;
+        snprintf(out, sizeof(out), "%lld", health);
+        set_value("battery.health", out);
+    } else {
+        set_value("battery.health", "unknown");
+    }
+
+    /* Minutes to empty (discharging) or to full (charging). Energy
+     * path: uWh / uW = hours. Charge path: uAh / uA = hours. No
+     * rate from the hardware (or full/not-charging) is "unknown",
+     * never a fabricated estimate. */
+    long long minutes = -1;
+    if (any_charging || any_discharging) {
+        if (energy_full > 0 && power_uw > 0) {
+            long long delta = any_charging ? energy_full - energy_now
+                                           : energy_now;
+            if (delta < 0)
+                delta = 0;
+            minutes = delta * 60 / power_uw;
+        } else if (charge_full > 0 && current_ua > 0) {
+            long long delta = any_charging ? charge_full - charge_now
+                                           : charge_now;
+            if (delta < 0)
+                delta = 0;
+            minutes = delta * 60 / current_ua;
+        }
+    }
+    if (minutes >= 0 && minutes <= 10080) {
+        snprintf(out, sizeof(out), "%lld", minutes);
+        set_value("battery.time_remaining", out);
+    } else {
+        set_value("battery.time_remaining", "unknown");
+    }
+}
+
+static int battery_poll_ms(void)
+{
+    const char *v = getenv(BATTERY_POLL_MS_ENV);
+    if (v && *v) {
+        long ms = strtol(v, NULL, 10);
+        if (ms >= 50 && ms <= 3600000)
+            return (int)ms;
+    }
+    return BATTERY_POLL_MS_DEFAULT;
 }
 
 /* --- brightness (gap unit 26) --- */
@@ -502,14 +771,17 @@ struct watch {
     const char *map_up;   /* sysfs text -> published value, or NULL (raw) */
 };
 
-static struct watch watches[8];
+static struct watch watches[32];
 static int nwatches;
-static int inotify_fd = -1;
 
 static void add_watch(const char *path, const char *key)
 {
     if (nwatches >= (int)(sizeof(watches) / sizeof(watches[0])))
         return;
+    /* publish_battery() re-arms on every re-read; one watch per path. */
+    for (int i = 0; i < nwatches; i++)
+        if (strcmp(watches[i].path, path) == 0)
+            return;
     int wd = inotify_add_watch(inotify_fd, path, IN_MODIFY | IN_ATTRIB);
     if (wd < 0) {
         log_line("STATUSD watch failed %s: %s", path, strerror(errno));
@@ -525,24 +797,12 @@ static void add_watch(const char *path, const char *key)
 static void setup_sysfs_watches(void)
 {
     inotify_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-    if (inotify_fd < 0) {
-        log_line("STATUSD inotify unavailable: %s", strerror(errno));
-        return;
-    }
-    /* Battery: first power_supply entry with a capacity file. */
-    const char *bats[] = { "BAT0", "BAT1", "battery", NULL };
-    for (int i = 0; bats[i]; i++) {
-        char path[256];
-        snprintf(path, sizeof(path), "/sys/class/power_supply/%s/capacity", bats[i]);
-        struct stat st;
-        if (stat(path, &st) == 0) {
-            char val[64];
-            if (read_sysfs(path, val, sizeof(val)))
-                set_value("battery", val);
-            add_watch(path, "battery");
-            break;
-        }
-    }
+    if (inotify_fd < 0)
+        log_line("STATUSD inotify unavailable: %s (battery poll still runs)",
+                 strerror(errno));
+    /* Battery + AC: enumerated by type, published in full; the
+     * 30 s re-read in main() is the reliable path (see header). */
+    publish_battery();
     /* Brightness (gap unit 26): probe the backlight, publish the
      * current percent, and watch the sysfs file so an external
      * change (firmware keys, another writer) broadcasts too. The
@@ -593,7 +853,9 @@ static void handle_inotify(void)
                      * else means off. The SET path stays raw (the
                      * M1 harness SETs "up" and asserts the
                      * broadcast verbatim). */
-                    if (strcmp(watches[i].key, "wifi") == 0)
+                    if (strcmp(watches[i].key, "battery") == 0)
+                        publish_battery();
+                    else if (strcmp(watches[i].key, "wifi") == 0)
                         set_value("wifi",
                                   strcmp(val, "up") == 0 ? "on" : "off");
                     else if (strcmp(watches[i].key, "brightness") == 0) {
@@ -1022,6 +1284,11 @@ static void handle_command(const char *line, int reply_fd)
         int fields = sscanf(line, "%*s %63s %63s", key, val);
         if (strcmp(key, "brightness") == 0) {
             log_line("STATUSD ignoring SET brightness (use SET_BRIGHTNESS)");
+        } else if (strcmp(key, "battery") == 0 ||
+                   strncmp(key, "battery.", 8) == 0) {
+            /* Daemon-owned hardware state, like brightness: the
+             * 30 s re-read would overwrite a SET anyway. */
+            log_line("STATUSD ignoring SET %s (daemon-owned)", key);
         } else if (fields == 2) {
             log_line("STATUSD SET %s %s", key, val);
             set_value(key, val);
@@ -1123,9 +1390,10 @@ int main(void)
     setup_sysfs_watches();
     restore_last_known_time();
     restore_brightness();
-    log_line("STATUSD READY socket=%s battery=%s wifi=%s volume=%s brightness=%s",
-             sock_path, values[0].current, values[1].current, values[2].current,
-             values[3].current);
+    log_line("STATUSD READY socket=%s battery=%s battery.state=%s wifi=%s volume=%s brightness=%s",
+             sock_path, find_value("battery")->current,
+             find_value("battery.state")->current, find_value("wifi")->current,
+             find_value("volume")->current, find_value("brightness")->current);
 
     char ctl_buf[LINE_MAX];
     size_t ctl_len = 0;
@@ -1154,12 +1422,20 @@ int main(void)
             fds[nfds].events = POLLIN;
             nfds++;
         }
-        int r = poll(fds, (nfds_t)nfds, -1);
+        int r = poll(fds, (nfds_t)nfds, battery_poll_ms());
         if (r < 0) {
             if (errno == EINTR)
                 continue;
             log_line("STATUSD poll error: %s", strerror(errno));
             return 1;
+        }
+        if (r == 0) {
+            /* Battery re-read (30 s): sysfs inotify does not fire
+             * on kernel power-supply updates, so this poll is what
+             * keeps the percentage/state/time live. set_value()
+             * broadcasts only on change. */
+            publish_battery();
+            continue;
         }
         if (fds[0].revents & POLLIN) {
             for (;;) {

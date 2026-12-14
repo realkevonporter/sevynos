@@ -22,6 +22,15 @@ import type { ShellMode } from "./ControlCenter";
 
 export interface StatusSnapshot {
   battery?: string;
+  // Battery detail (statusd, enumerated by power_supply type):
+  // state charging|discharging|full|not-charging|unknown, ac
+  // on|off|unknown, time_remaining minutes (to empty, or to full
+  // while charging), health percent. The tray uses state for the
+  // charging bolt + red-when-low fill.
+  "battery.state"?: string;
+  "battery.ac"?: string;
+  "battery.time_remaining"?: string;
+  "battery.health"?: string;
   wifi?: string;
   volume?: string;
   // P2 (God Mode): statusd owns this key (default "off"); the AI
@@ -112,6 +121,20 @@ const BATTERY_FILL_TOP = 2;
 const BATTERY_FILL_H = 9;
 const BATTERY_FILL_MAX_W = 20;
 
+export function batteryPercent(v?: string): number | null {
+  if (v == null || v === "" || v === "unknown") return null;
+  const n = parseFloat(v);
+  if (!Number.isFinite(n)) return null;
+  return Math.max(0, Math.min(100, Math.round(n)));
+}
+
+// Low = at/under 20% and not on charge (charging/full never reads
+// as an emergency). The fill + label go red; the overlay posts the
+// 20/10/5 notifications.
+export function batteryIsLow(pct: number | null, state?: string): boolean {
+  return pct !== null && pct <= 20 && state !== "charging" && state !== "full";
+}
+
 function batteryFillWidth(v?: string): number {
   const n = v == null ? NaN : parseFloat(v);
   if (!Number.isFinite(n)) return 0;
@@ -184,6 +207,9 @@ export function StatusTray(props: StatusTrayProps): React.ReactElement {
     return () => clearTimeout(timer);
   }, [clockTick]);
   const clockLabel = formatClockLabel(new Date());
+  const battPct = batteryPercent(status.battery);
+  const battCharging = status["battery.state"] === "charging";
+  const battLow = batteryIsLow(battPct, status["battery.state"]);
   return (
     <React.Fragment>
       <Pressable testID="tray-wifi" onPress={props.onWifiPress} style={itemStyle}>
@@ -205,11 +231,54 @@ export function StatusTray(props: StatusTrayProps): React.ReactElement {
               top: BATTERY_FILL_TOP,
               width: batteryFillWidth(status.battery),
               height: BATTERY_FILL_H,
-              backgroundColor: palette.textPrimary,
+              backgroundColor: battLow ? "#ff3b30" : palette.textPrimary,
             }}
           />
+          {/* Charging bolt: stepped Views (the host has no
+              transform, and no bolt symbol is staged) centred on
+              the outline. Amber reads on both the dark fill
+              (light bar) and the white fill (dark bar). */}
+          {battCharging ? (
+            <View
+              testID="tray-battery-bolt"
+              style={{ position: "absolute", left: 9, top: 1, width: 10, height: 12 }}
+            >
+              <View
+                style={{
+                  position: "absolute",
+                  left: 5,
+                  top: 0,
+                  width: 3,
+                  height: 5,
+                  backgroundColor: "#ffd60a",
+                }}
+              />
+              <View
+                style={{
+                  position: "absolute",
+                  left: 2,
+                  top: 4,
+                  width: 6,
+                  height: 3,
+                  backgroundColor: "#ffd60a",
+                }}
+              />
+              <View
+                style={{
+                  position: "absolute",
+                  left: 2,
+                  top: 7,
+                  width: 3,
+                  height: 5,
+                  backgroundColor: "#ffd60a",
+                }}
+              />
+            </View>
+          ) : null}
         </View>
-        <Text style={labelStyle}>{batteryLabel(status.battery)}</Text>
+        <Text style={battLow ? { ...labelStyle, color: "#ff3b30" } : labelStyle}>
+          {batteryLabel(status.battery)}
+        </Text>
       </View>
       <View style={itemStyle}>
         <Image

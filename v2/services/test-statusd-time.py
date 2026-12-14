@@ -28,6 +28,12 @@ statusd against a fake backlight tree (SEVYN_BACKLIGHT_DIR +
 SEVYN_BRIGHTNESS_STATE) proves get/set, the 5% floor, persistence
 across a daemon restart, and the honest no-backlight error.
 
+Battery is covered in section 7: a real statusd against a fake
+power_supply tree (SEVYN_POWER_SUPPLY_DIR, non-BAT0 name — enumeration
+is by `type`) proves percent/state/AC/time-remaining/health, the
+poll re-read picking up a change inotify would miss
+(SEVYN_BATTERY_POLL_MS), the no-battery unknowns, and `sevyn battery`.
+
 Usage: python3 v2/services/test-statusd-time.py
 Exit 0 when every applicable check passes.
 """
@@ -571,6 +577,104 @@ def main():
                 nb_daemon.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 nb_daemon.kill()
+        # 7. Battery: a real statusd against a fake power_supply
+        #    tree. The battery is named XYZ0 on purpose — enumeration
+        #    is by the `type` file, not BAT0/BAT1. energy 21/50 Wh
+        #    at 10 W draw = 42%, 126 min left; design 62.5 Wh =
+        #    80% health. The poll interval is shortened so the
+        #    re-read (the frozen-percentage fix) is observable.
+        ps_dir = tmp / "power_supply"
+        bat_dir = ps_dir / "XYZ0"
+        ac_dir = ps_dir / "AC0"
+        bat_dir.mkdir(parents=True)
+        ac_dir.mkdir(parents=True)
+        (bat_dir / "type").write_text("Battery\n")
+        (bat_dir / "present").write_text("1\n")
+        (bat_dir / "capacity").write_text("42\n")
+        (bat_dir / "status").write_text("Discharging\n")
+        (bat_dir / "energy_now").write_text("21000000\n")
+        (bat_dir / "energy_full").write_text("50000000\n")
+        (bat_dir / "energy_full_design").write_text("62500000\n")
+        (bat_dir / "power_now").write_text("10000000\n")
+        (ac_dir / "type").write_text("Mains\n")
+        (ac_dir / "online").write_text("0\n")
+        bat_env = {
+            "SEVYN_STATUS_SOCK": str(tmp / "battery.sock"),
+            "SEVYN_POWER_SUPPLY_DIR": str(ps_dir),
+            "SEVYN_BATTERY_POLL_MS": "200",
+        }
+        bat_daemon = start_brightness_daemon(bat_env)
+        try:
+            proc = run([str(sevyn_bin), "battery"], env=bat_env)
+            check(
+                "battery: percent/state/ac/time/health published",
+                proc.returncode == 0
+                and "battery=42" in proc.stdout
+                and "battery.state=discharging" in proc.stdout
+                and "battery.ac=off" in proc.stdout
+                and "battery.time_remaining_minutes=126" in proc.stdout
+                and "battery.health=80" in proc.stdout,
+                proc.stdout.strip()[:300],
+            )
+            # Plug in + drain a little: the 200 ms poll re-read must
+            # pick this up without any inotify event being relied on.
+            (bat_dir / "status").write_text("Charging\n")
+            (bat_dir / "energy_now").write_text("20000000\n")
+            (ac_dir / "online").write_text("1\n")
+            time.sleep(0.7)
+            proc = run([str(sevyn_bin), "battery", "status"], env=bat_env)
+            check(
+                "battery: poll re-read sees charging + AC + time to full",
+                proc.returncode == 0
+                and "battery=40" in proc.stdout
+                and "battery.state=charging" in proc.stdout
+                and "battery.ac=on" in proc.stdout
+                and "battery.time_remaining_minutes=180" in proc.stdout,
+                proc.stdout.strip()[:300],
+            )
+            # Daemon-owned: a plain SET must not desync the keys.
+            writer = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            writer.settimeout(5)
+            writer.connect(bat_env["SEVYN_STATUS_SOCK"])
+            writer.sendall(b"SET battery 99\n")
+            writer.close()
+            proc = run([str(sevyn_bin), "battery"], env=bat_env)
+            check(
+                "battery: SET battery refused (daemon-owned)",
+                "battery=40" in proc.stdout,
+                proc.stdout.strip()[:200],
+            )
+        finally:
+            bat_daemon.terminate()
+            try:
+                bat_daemon.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                bat_daemon.kill()
+        # No battery at all (QEMU): every key unknown, exit 0.
+        empty_ps = tmp / "no-power-supply"
+        empty_ps.mkdir()
+        nb_bat_env = {
+            "SEVYN_STATUS_SOCK": str(tmp / "no-battery.sock"),
+            "SEVYN_POWER_SUPPLY_DIR": str(empty_ps),
+            "SEVYN_BATTERY_POLL_MS": "200",
+        }
+        bat_daemon = start_brightness_daemon(nb_bat_env)
+        try:
+            proc = run([str(sevyn_bin), "battery"], env=nb_bat_env)
+            check(
+                "battery: no battery reads unknown",
+                proc.returncode == 0
+                and "battery=unknown" in proc.stdout
+                and "battery.state=unknown" in proc.stdout
+                and "battery.ac=unknown" in proc.stdout,
+                proc.stdout.strip()[:300],
+            )
+        finally:
+            bat_daemon.terminate()
+            try:
+                bat_daemon.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                bat_daemon.kill()
     finally:
         if fake is not None:
             fake.stop.set()

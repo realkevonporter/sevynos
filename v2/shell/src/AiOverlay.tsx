@@ -86,6 +86,8 @@ interface AiOverlayStatusSnapshot {
   "update.phase"?: string;
   "volume.osd"?: string;
   "brightness.osd"?: string;
+  battery?: string;
+  "battery.state"?: string;
 }
 
 interface CommsEvent {
@@ -242,7 +244,10 @@ export function AiOverlay(): React.ReactElement | null {
         // before launch so a fresh Settings opens on the pane and a
         // running one switches to it.
         if (item.kind === "system") {
-          Sevyn.setStatus(NOTIFICATION_KEYS.settingsSection, "channel");
+          Sevyn.setStatus(
+            NOTIFICATION_KEYS.settingsSection,
+            item.id.startsWith("battery-") ? "power" : "channel",
+          );
         }
         // open-app: if the app is not installed yet (a download
         // banner before the install lands), fall back to the Store so
@@ -258,7 +263,7 @@ export function AiOverlay(): React.ReactElement | null {
 
   // --- intake: one item into the store + (maybe) a banner -----------------
   const intake = React.useCallback(
-    (item: NotificationItem, opts: { banner: boolean }): void => {
+    (item: NotificationItem, opts: { banner: boolean; force?: boolean }): void => {
       const next = addNotification(notifRef.current, item);
       if (next === notifRef.current) return; // duplicate id
       storeFile(next);
@@ -266,7 +271,7 @@ export function AiOverlay(): React.ReactElement | null {
       const focused = getStatusSnapshot()[NOTIFICATION_KEYS.focusedApp] as
         string | undefined;
       if (item.kind === "message" && focused === "messages") return;
-      if (item.kind !== "call" && next.focus) return;
+      if (item.kind !== "call" && next.focus && !opts.force) return;
       showBanner(item);
     },
     [showBanner],
@@ -492,6 +497,52 @@ export function AiOverlay(): React.ReactElement | null {
       writeNotificationFile(next);
     }
   }, [status]);
+
+  // --- battery low/critical alerts (20 / 10 / 5 %) ---------------------
+  // statusd publishes battery + battery.state (30 s re-read). While
+  // discharging, crossing a threshold posts one system notification
+  // (the lowest crossed, if it drops straight past several); the
+  // threshold re-arms once charging/full or back above it + 2, so
+  // each discharge episode alerts once per level. The 5% critical
+  // alert forces its banner past Focus — a dying battery outranks
+  // Do Not Disturb; 20/10 respect Focus like other system items.
+  // No auto-poweroff: the alert is the whole feature.
+  const batteryArmedRef = React.useRef<Set<number>>(new Set([20, 10, 5]));
+  React.useEffect(() => {
+    const raw = status.battery;
+    const pct = raw == null || raw === "" || raw === "unknown" ? NaN : parseFloat(raw);
+    if (!Number.isFinite(pct)) return;
+    const state = status["battery.state"];
+    const armed = batteryArmedRef.current;
+    for (const t of [20, 10, 5]) {
+      if (state === "charging" || state === "full" || pct > t + 2) {
+        armed.add(t);
+      }
+    }
+    if (state !== "discharging") return;
+    const crossed = [20, 10, 5].filter((t) => pct <= t && armed.has(t));
+    if (crossed.length === 0) return;
+    const level = Math.min(...crossed);
+    for (const t of crossed) armed.delete(t);
+    const shown = Math.max(0, Math.min(100, Math.round(pct)));
+    intake(
+      {
+        id: "battery-" + level + "-" + String(Date.now()),
+        kind: "system",
+        appId: "settings",
+        title: level <= 5 ? "Battery critical" : "Battery low",
+        body:
+          shown +
+          "% remaining. " +
+          (level <= 5 ? "Connect power now." : "Connect power soon."),
+        ts: Date.now(),
+        read: false,
+        action: { type: "open-app", appId: "settings" },
+      },
+      { banner: true, force: level <= 5 },
+    );
+    Sevyn.log("NOTIFY battery-" + level + " pct=" + shown);
+  }, [status, intake]);
 
   // --- banner auto-dismiss countdown (messages/downloads/apps only) ------
   React.useEffect(() => {

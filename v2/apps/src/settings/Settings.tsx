@@ -5681,6 +5681,64 @@ export function Settings(): React.ReactElement {
       typeof batteryRaw === "string" && /^[0-9]+$/.test(batteryRaw.trim())
         ? Math.max(0, Math.min(100, parseInt(batteryRaw.trim(), 10)))
         : null;
+    // Battery detail keys (statusd): state, AC, minutes remaining
+    // (to empty, or to full while charging), health percent. Each
+    // is "unknown" when the hardware does not report it — the row
+    // is then omitted, never faked.
+    const batteryState = statusSnapshot["battery.state"];
+    const batteryAc = statusSnapshot["battery.ac"];
+    const batteryMinsRaw = statusSnapshot["battery.time_remaining"];
+    const batteryMins =
+      typeof batteryMinsRaw === "string" && /^[0-9]+$/.test(batteryMinsRaw.trim())
+        ? parseInt(batteryMinsRaw.trim(), 10)
+        : null;
+    const batteryHealthRaw = statusSnapshot["battery.health"];
+    const batteryHealth =
+      typeof batteryHealthRaw === "string" && /^[0-9]+$/.test(batteryHealthRaw.trim())
+        ? Math.max(0, Math.min(100, parseInt(batteryHealthRaw.trim(), 10)))
+        : null;
+    const batteryStateText =
+      batteryState === "charging"
+        ? "Charging"
+        : batteryState === "discharging"
+          ? "On battery"
+          : batteryState === "full"
+            ? "Fully charged"
+            : batteryState === "not-charging"
+              ? "Plugged in, not charging"
+              : null;
+    const batteryTimeText =
+      batteryMins === null ||
+      (batteryState !== "charging" && batteryState !== "discharging")
+        ? null
+        : (() => {
+            const h = Math.floor(batteryMins / 60);
+            const m = batteryMins % 60;
+            const t = h > 0 ? h + "h " + m + "m" : m + "m";
+            return batteryState === "charging" ? t + " until full" : t + " remaining";
+          })();
+    const batteryLow =
+      batteryPct !== null &&
+      batteryPct <= 20 &&
+      batteryState !== "charging" &&
+      batteryState !== "full";
+    const batteryDetailRow = (label: string, value: string) => (
+      <View style={{ flexDirection: "row", alignItems: "center", marginTop: 10 }}>
+        <Text
+          style={{
+            flex: 1,
+            fontSize: 14,
+            lineHeight: 19,
+            color: palette.text,
+          }}
+        >
+          {label}
+        </Text>
+        <Text style={{ fontSize: 14, lineHeight: 19, color: palette.text2 }}>
+          {value}
+        </Text>
+      </View>
+    );
     return (
       <View>
         {paneTitle("Power", "Battery, shut down, or restart SevynOS.")}
@@ -5694,7 +5752,10 @@ export function Settings(): React.ReactElement {
                 <Text style={{ fontSize: 12.5, lineHeight: 17, color: palette.text2 }}>
                   {batteryPct === null
                     ? "No battery reported on this device."
-                    : "Charge level reported by the system."}
+                    : batteryStateText !== null
+                      ? batteryStateText +
+                        (batteryTimeText !== null ? " · " + batteryTimeText : "")
+                      : "Charge level reported by the system."}
                 </Text>
               </View>
               {batteryPct === null ? null : (
@@ -5716,12 +5777,26 @@ export function Settings(): React.ReactElement {
                   style={{
                     height: 8,
                     borderRadius: 4,
-                    backgroundColor: accentFill,
+                    backgroundColor: batteryLow ? "#ff3b30" : accentFill,
                     width: batteryPct + "%",
                   }}
                 />
               </View>
             )}
+            {batteryPct !== null && batteryAc === "on"
+              ? batteryDetailRow("Power source", "AC adapter")
+              : batteryPct !== null && batteryAc === "off"
+                ? batteryDetailRow("Power source", "Battery")
+                : null}
+            {batteryPct !== null && batteryTimeText !== null
+              ? batteryDetailRow(
+                  batteryState === "charging" ? "Time until full" : "Time remaining",
+                  batteryTimeText.replace(/ (until full|remaining)$/, ""),
+                )
+              : null}
+            {batteryPct !== null && batteryHealth !== null
+              ? batteryDetailRow("Battery health", batteryHealth + "%")
+              : null}
           </>,
         )}
         {card(

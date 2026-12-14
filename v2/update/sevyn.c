@@ -319,6 +319,8 @@ static void print_usage(FILE *f)
             "                              (0..100, or unknown)\n"
             "  sevyn brightness set <n>  set the panel brightness\n"
             "                              (0..100, applied floor 5)\n"
+            "  sevyn battery [status]    battery percent, state, AC,\n"
+            "                              time remaining, health\n"
             "  sevyn storage status      disk usage for /data and /\n"
             "                              (key=value bytes)\n"
             "  sevyn lock set-passcode   set the device passcode (6\n"
@@ -15181,6 +15183,65 @@ static int cmd_brightness(int argc, char **argv)
     return 1;
 }
 
+/* `sevyn battery [status]` — the battery keys statusd publishes
+ * (percent, state, AC, time remaining minutes, health percent),
+ * read through the GET snapshot like `brightness get`. Missing keys
+ * (an older daemon) read "unknown" — the receive timeout bounds the
+ * wait, since GET has no end marker and the daemon keeps the
+ * connection open. */
+static int cmd_battery(int argc, char **argv)
+{
+    if (argc != 2 && !(argc == 3 && strcmp(argv[2], "status") == 0))
+        return usage();
+    int fd = connect_sock("SEVYN_STATUS_SOCK", STATUS_SOCK);
+    if (fd < 0) {
+        fprintf(stderr, "error: statusd unreachable\n");
+        return 1;
+    }
+    struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    if (send_line(fd, "GET") != 0) {
+        close(fd);
+        fprintf(stderr, "error: statusd unreachable\n");
+        return 1;
+    }
+    static const char *keys[] = {
+        "battery", "battery.state", "battery.ac",
+        "battery.time_remaining", "battery.health",
+    };
+    char vals[5][64];
+    int found[5] = { 0, 0, 0, 0, 0 };
+    for (int i = 0; i < 5; i++)
+        snprintf(vals[i], sizeof(vals[i]), "unknown");
+    char line[512];
+    int nfound = 0;
+    while (nfound < 5 && read_line(fd, line, sizeof(line)) > 0) {
+        if (strncmp(line, "STATUS ", 7) != 0)
+            continue;
+        for (int i = 0; i < 5; i++) {
+            size_t klen = strlen(keys[i]);
+            if (!found[i] && strncmp(line + 7, keys[i], klen) == 0 &&
+                line[7 + klen] == ' ') {
+                snprintf(vals[i], sizeof(vals[i]), "%.63s",
+                         line + 7 + klen + 1);
+                found[i] = 1;
+                nfound++;
+            }
+        }
+    }
+    close(fd);
+    if (!found[0]) {
+        fprintf(stderr, "error: statusd did not report battery\n");
+        return 1;
+    }
+    printf("battery=%s\n", vals[0]);
+    printf("battery.state=%s\n", vals[1]);
+    printf("battery.ac=%s\n", vals[2]);
+    printf("battery.time_remaining_minutes=%s\n", vals[3]);
+    printf("battery.health=%s\n", vals[4]);
+    return 0;
+}
+
 /* `sevyn storage status` — gap unit 47: disk usage for the data
  * volume (/data: user files, apps) and the system volume (/),
  * statvfs bytes as key=value lines Settings parses. Paths are
@@ -20038,6 +20099,8 @@ static int dispatch(int argc, char **argv)
         return cmd_volume(argc, argv);
     if (strcmp(argv[1], "brightness") == 0)
         return cmd_brightness(argc, argv);
+    if (strcmp(argv[1], "battery") == 0)
+        return cmd_battery(argc, argv);
     if (strcmp(argv[1], "storage") == 0)
         return cmd_storage(argc, argv);
     if (strcmp(argv[1], "lock") == 0)
