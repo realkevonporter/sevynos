@@ -108,6 +108,7 @@ function makeFakeVideod() {
     );
   const need = (id) => videos.get(id) || null;
   let flakyAttempts = 0;
+  let failStatusTimes = 0;
   return {
     calls,
     videos,
@@ -202,8 +203,15 @@ function makeFakeVideod() {
       videos.delete(id);
       return Promise.resolve(JSON.stringify({ ok: true, id }));
     },
+    set failStatusTimes(n) {
+      failStatusTimes = n;
+    },
     videoStatus(id) {
       calls.push("STATUS " + id);
+      if (failStatusTimes > 0) {
+        failStatusTimes--;
+        return err("video-unavailable", "daemon busy");
+      }
       const v = need(id);
       if (!v) return err("no-such-video", "no such video");
       return statusLine(v);
@@ -407,6 +415,47 @@ function callIndex(prefix, from) {
   await fifth.release();
   await sixth.release();
   check("all slots freed", host.videos.size === 0);
+
+  // -- Play-priority promotion: a queued player that wants to
+  //    play (visible card) promotes ahead of a queued preload.
+  const crowd2 = [];
+  for (let i = 0; i < 4; i++)
+    crowd2.push(createVideoPlayer("https://example.com/prio" + i + ".mp4"));
+  const preload = createVideoPlayer("https://example.com/preload.mp4");
+  const visible = createVideoPlayer("https://example.com/visible.mp4");
+  await waitFor(
+    "prio crowd open, preload+visible queued",
+    () =>
+      crowd2.every((p) => p.status === "readyToPlay") &&
+      preload.status === "loading" &&
+      visible.status === "loading",
+  );
+  visible.play();
+  await crowd2[0].release();
+  await waitFor(
+    "visible promotes ahead of preload",
+    () => visible.status === "readyToPlay",
+  );
+  check("preload still queued", preload.status === "loading");
+  for (const p of crowd2.slice(1)) await p.release();
+  await visible.release();
+  await preload.release();
+  check("prio slots freed", host.videos.size === 0);
+
+  // -- Transient STATUS poll failures do not kill a playing video;
+  //    a sustained outage still fails it (and frees the slot).
+  const poller = createVideoPlayer("https://example.com/long.mp4");
+  await waitFor("poller ready", () => poller.status === "readyToPlay");
+  poller.play();
+  await waitFor("poller playing", () => poller.playing);
+  host.failStatusTimes = 2; // two 500 ms polls fail transiently
+  await new Promise((resolve) => setTimeout(resolve, 1400));
+  check("transient poll failures tolerated", poller.status === "readyToPlay");
+  host.failStatusTimes = 99;
+  await waitFor("sustained poll failure errors", () => poller.status === "error");
+  check("sustained poll failure frees slot", host.videos.size === 0);
+  host.failStatusTimes = 0;
+  await poller.release();
 
   // -- Transient open failure retries in-slot; play() retries a
   //    transiently-errored player.

@@ -300,6 +300,14 @@ async function main() {
     `duration ${opened.duration}`,
   );
   check("open fixture: muted false", opened.muted === false);
+  // OPEN replies with the full status shape: the first frame is
+  // already published, so frames>=1 lets the client paint without
+  // waiting for a STATUS poll (the short reply hid the picture).
+  check(
+    "open fixture: reply carries state + frames>=1",
+    opened.state === "opened" && opened.frames >= 1 && opened.currentTime === 0,
+    JSON.stringify(opened).slice(0, 160),
+  );
   const id = opened.id;
   s = await cmd(`STATUS ${id}`);
   check(
@@ -667,6 +675,62 @@ async function main() {
   const shmGone = await fs.stat(`/dev/shm/sevyn-video-${id}`).catch(() => null);
   check("stop: frame segment unlinked", shmGone === null);
 
+  // --- concurrent OPENs (thread-per-client + slot reservation) ---------
+  // Four OPENs on separate connections at once: all succeed with
+  // distinct ids. The old single-threaded command loop serialized
+  // probes, so slow network OPENs timed out client-side and leaked
+  // their slots permanently (2026-12-14 Tokrah feed).
+  {
+    const clients = [
+      makeClient(SOCK),
+      makeClient(SOCK),
+      makeClient(SOCK),
+      makeClient(SOCK),
+    ];
+    const replies = await Promise.all(clients.map((c) => c.cmd(`OPEN ${FIXTURE}`)));
+    const cids = replies.map((r) => r.id);
+    check(
+      "concurrent opens: 4 ok, distinct ids",
+      replies.every((r) => r.ok) && new Set(cids).size === 4,
+      JSON.stringify(replies).slice(0, 200),
+    );
+    // STATUS must answer while another connection is mid-verb.
+    const st = await clients[0].cmd(`STATUS ${cids[0]}`);
+    check("concurrent opens: status answers", st.ok && st.id === cids[0]);
+    for (const cid of cids) await cmd(`STOP ${cid}`);
+    for (const c of clients) c.client.end();
+    const listConc = await cmd("LIST");
+    check(
+      "concurrent opens: all stopped, list empty",
+      listConc.ok && listConc.videos.length === 0,
+    );
+  }
+
+  // --- optional HLS fixture (pts offset + pacing) -----------------------
+  // SEVYN_VIDEO_HLS_FIXTURE=<playlist path or URL>: HLS/TS pts start
+  // ~1.44 s in. Playback must run on a 0-based realtime timeline:
+  // after ~1.2 s of PLAY, currentTime is ~1.2 (not ~2.6, not frozen
+  // at the start offset) and frames advanced at stream rate (the
+  // audio-clock wait froze this at ~1 frame/sec).
+  if (process.env.SEVYN_VIDEO_HLS_FIXTURE) {
+    const o = await cmd(`OPEN ${process.env.SEVYN_VIDEO_HLS_FIXTURE}`);
+    check("hls fixture: opens", o.ok, JSON.stringify(o).slice(0, 160));
+    if (o.ok) {
+      await cmd(`SETMUTE ${o.id} 1`);
+      await cmd(`PLAY ${o.id}`);
+      await sleep(1200);
+      const st = await cmd(`STATUS ${o.id}`);
+      check(
+        "hls fixture: 0-based realtime position + frames advancing",
+        st.ok && st.currentTime > 0.5 && st.currentTime < 2.0 && st.frames > 15,
+        `pos ${st.currentTime}, frames ${st.frames}`,
+      );
+      await cmd(`STOP ${o.id}`);
+    }
+  } else {
+    console.log("NOTE: SEVYN_VIDEO_HLS_FIXTURE unset — skipping HLS fixture check");
+  }
+
   // --- optional portrait / hevc fixtures -------------------------------
   for (const [env, label, pred] of [
     [
@@ -675,6 +739,13 @@ async function main() {
       (o) => o.height > o.width && o.width * o.height <= 1920 * 1080,
     ],
     ["SEVYN_VIDEO_HEVC_FIXTURE", "hevc", (o) => o.codec === "hevc"],
+    // Larger than the pixel budget (e.g. 1440x2560): downscaled
+    // into the budget, not rejected as unsupported-codec.
+    [
+      "SEVYN_VIDEO_BIG_FIXTURE",
+      "big",
+      (o) => o.width <= 1920 && o.height <= 1920 && o.width * o.height <= 1920 * 1080,
+    ],
   ]) {
     const path = process.env[env];
     if (!path) {

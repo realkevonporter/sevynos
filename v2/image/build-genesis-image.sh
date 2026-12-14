@@ -575,13 +575,14 @@ gcc -O2 -Wall -Wextra -Werror -o "$BUILD_TMP/sevyn-camd" \
 # parts, no encoders/muxers/programs. The configure line below is the
 # audit record for that claim (DESIGN.md "ffmpeg pin": version 8.1.2,
 # tarball sha256 verified before extraction). Enabled decoders: h264
-# vp8 vp9 aac opus vorbis mp3. Demuxers: mp4 mov matroska webm hls.
-# Protocols: file http https tcp tls udp. Parsers: h264 vp8 vp9 aac opus
-# vorbis mpegaudio. Bitstream filters: aac_adtstoasc h264_mp4toannexb.
-# Plus swscale + swresample, and --enable-openssl for HTTPS/HLS
-# (OpenSSL is already in the image). Deliberately NOT enabled in v1:
-# dav1d (AV1), the HEVC decoder, the DASH demuxer — those are
-# follow-ups; enabling any of them is a scope change, not a fix.
+# hevc vp8 vp9 av1 aac opus vorbis mp3. Demuxers: mp4 mov matroska
+# webm hls mpegts aac. Protocols: file http https tcp tls udp crypto
+# (crypto = AES-128 HLS segments). Parsers: h264 hevc vp8 vp9 av1 aac
+# opus vorbis mpegaudio. Bitstream filters: aac_adtstoasc
+# h264_mp4toannexb hevc_mp4toannexb. Plus swscale + swresample, and
+# --enable-openssl for HTTPS/HLS (OpenSSL is already in the image).
+# Deliberately NOT enabled: dav1d (the native av1 decoder covers
+# AV1), the DASH demuxer (needs libxml2) — a follow-up, not a fix.
 # `udp` is in the protocol list even though DESIGN.md lists only
 # file/http/https/tcp/tls: the TLS implementation (tls_openssl.c,
 # DTLS support) calls ff_udp_get_last_recv_addr /
@@ -629,10 +630,10 @@ FFMPEG_PREFIX="$BUILD_TMP/ffmpeg-install"
   ./configure --disable-gpl --disable-encoders --disable-muxers \
     --disable-programs --disable-doc --disable-avdevice \
     --disable-everything \
-    --enable-decoder=h264,hevc,vp8,vp9,aac,opus,vorbis,mp3 \
+    --enable-decoder=h264,hevc,vp8,vp9,av1,aac,opus,vorbis,mp3 \
     --enable-demuxer=mp4,mov,matroska,webm,hls,mpegts,aac \
-    --enable-protocol=file,http,https,tcp,tls,udp \
-    --enable-parser=h264,hevc,vp8,vp9,aac,opus,vorbis,mpegaudio \
+    --enable-protocol=file,http,https,tcp,tls,udp,crypto \
+    --enable-parser=h264,hevc,vp8,vp9,av1,aac,opus,vorbis,mpegaudio \
     --enable-bsf=aac_adtstoasc,h264_mp4toannexb,hevc_mp4toannexb \
     --enable-swscale --enable-swresample --enable-openssl \
     --enable-shared \

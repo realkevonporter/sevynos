@@ -45,13 +45,17 @@
 //     replace()/replaceAsync() is the retry path out of error.
 //   * Slot manager: videod caps at 4 open videos, but a feed
 //     mounts far more players than that. Players beyond the cap
-//     queue FIFO in status "loading" instead of erroring, and
-//     promote as slots free (release/remove/error). Transient
+//     queue in status "loading" instead of erroring, and promote
+//     as slots free (release/remove/error) — a queued player that
+//     wants to play (the visible card) promotes ahead of queued
+//     preloads. Transient
 //     open failures (too-many-videos from a holder outside this
 //     shim, open-failed, video-unavailable) retry with backoff;
 //     play() on a transiently-errored player retries the load.
 //     fail() always stops the daemon video and frees the slot —
-//     an errored player never squats on one.
+//     an errored player never squats on one. A transient STATUS
+//     poll failure likewise does not kill a playing video: polls
+//     tolerate a few consecutive transient errors before failing.
 //   * First frame: VideoView paints the live source (and fires
 //     onFirstFrameRender) only once the daemon reports frames>0;
 //     before that it paints the poster (props.poster, or the
@@ -90,7 +94,11 @@ let videoSlotsInUse = 0;
 const videoSlotWaiters = [];
 function promoteVideoSlotWaiters() {
   while (videoSlotsInUse < MAX_VIDEO_SLOTS && videoSlotWaiters.length > 0) {
-    const waiter = videoSlotWaiters.shift();
+    // A waiter that wants to play (the visible card) promotes
+    // ahead of queued preloads; FIFO within each class.
+    let index = videoSlotWaiters.findIndex((w) => !w.cancelled && w.urgent);
+    if (index < 0) index = 0;
+    const waiter = videoSlotWaiters.splice(index, 1)[0];
     if (waiter.cancelled) continue;
     videoSlotsInUse++;
     waiter.grant();
@@ -185,6 +193,7 @@ function createVideoPlayer(source) {
     viewListeners: [], // VideoView re-render ticks
     pollTimer: null,
     pollInFlight: false,
+    pollFailures: 0, // consecutive transient STATUS failures
     lastTimeUpdateAt: 0,
     queue: Promise.resolve(),
   };
@@ -208,6 +217,7 @@ function createVideoPlayer(source) {
     return new Promise((resolve) => {
       const waiter = {
         cancelled: false,
+        urgent: s.desiredPlaying,
         grant() {
           if (s.slotWaiter === waiter) s.slotWaiter = null;
           s.slotHeld = true;
@@ -336,6 +346,7 @@ function createVideoPlayer(source) {
     SevynVideo.status(id).then(
       (st) => {
         s.pollInFlight = false;
+        s.pollFailures = 0;
         if (s.released || s.generation !== generation || s.id !== id) return;
         applyStatus(st);
         emitTimeUpdate(false);
@@ -343,6 +354,11 @@ function createVideoPlayer(source) {
       (err) => {
         s.pollInFlight = false;
         if (s.released || s.generation !== generation || s.id !== id) return;
+        // A transient poll failure (daemon busy, one slow reply)
+        // must not kill a playing video: tolerate a few in a row
+        // (~2 s) before failing. Permanent errors fail at once.
+        s.pollFailures++;
+        if (TRANSIENT_CODES[errorInfo(err).code] && s.pollFailures < 4) return;
         fail(err);
       },
     );
@@ -680,6 +696,7 @@ function createVideoPlayer(source) {
         return;
       }
       s.desiredPlaying = true;
+      if (s.slotWaiter !== null) s.slotWaiter.urgent = true;
       if (s.playing && !s.ended) return;
       enqueuePlay();
     },
