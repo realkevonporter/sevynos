@@ -42,6 +42,30 @@ function toRelative(uri) {
   return s.replace(/^\.\//, "");
 }
 
+// Byte-exact copy of a device file (file:///data/...) into the
+// app's files dir via the host's Sevyn.appFileCopyFrom — the
+// media-picker finish path (Tokrah copyToTokrahCache). The host
+// allowlists media roots, rejects traversal, streams the copy
+// (no 16 MiB text cap). Older nightlies lack the host function:
+// throw honestly rather than corrupting media through the text
+// API. Returns the copied byte count when the host reports it.
+function copyFromDeviceFile(fromUri, toUri) {
+  const src = decodeURIComponent(String(fromUri).replace(/^file:\/\//, ""));
+  const rel = toRelative(toUri);
+  const h =
+    typeof Sevyn !== "undefined" && Sevyn && typeof Sevyn.appFileCopyFrom === "function"
+      ? Sevyn
+      : null;
+  if (!h)
+    throw new Error(
+      "expo-file-system: copying device media needs a newer SevynOS (appFileCopyFrom)",
+    );
+  const result = h.appFileCopyFrom(src, rel);
+  if (result === false || result == null)
+    throw new Error("expo-file-system: copy from " + src + " was refused");
+  return result;
+}
+
 function readSync(uri) {
   const rel = toRelative(uri);
   const h = host();
@@ -73,6 +97,19 @@ function deleteSync(uri) {
 }
 
 function infoSync(uri) {
+  if (String(uri).startsWith("file://")) {
+    // Device media: existence/size ride `sevyn files stat` when
+    // the host exec surface is present (async callers get the
+    // same shape; sync File.info on a device path reports the
+    // last-known nothing rather than throwing).
+    return {
+      exists: false,
+      isDirectory: false,
+      uri: String(uri),
+      size: 0,
+      modificationTime: 0,
+    };
+  }
   const rel = toRelative(uri);
   const h = host();
   if (h) {
@@ -152,6 +189,18 @@ class File {
   deleteSync() {
     deleteSync(this.uri);
   }
+  async copy(destination) {
+    this.copySync(destination);
+  }
+  copySync(destination) {
+    const to =
+      destination && typeof destination === "object" ? destination.uri : destination;
+    if (String(this.uri).startsWith("file://")) {
+      copyFromDeviceFile(this.uri, to);
+      return;
+    }
+    writeSync(to, readSync(this.uri));
+  }
   async info() {
     return infoSync(this.uri);
   }
@@ -196,7 +245,21 @@ module.exports = {
   documentDirectory: DOCUMENT_URI,
   cacheDirectory: CACHE_URI,
   bundleDirectory: null,
-  getInfoAsync: (uri) => Promise.resolve().then(() => infoSync(uri)),
+  getInfoAsync: async (uri) => {
+    if (String(uri).startsWith("file://")) {
+      const scan = require("./media-scan.js");
+      const path = decodeURIComponent(String(uri).replace(/^file:\/\//, ""));
+      const info = await scan.statOne(path);
+      return {
+        exists: !!info,
+        isDirectory: !!info && info.type === "d",
+        uri: String(uri),
+        size: info ? info.size : 0,
+        modificationTime: info ? info.mtime : 0,
+      };
+    }
+    return infoSync(uri);
+  },
   readAsStringAsync: (uri) => Promise.resolve().then(() => readSync(uri)),
   writeAsStringAsync: (uri, data) => Promise.resolve().then(() => writeSync(uri, data)),
   deleteAsync: (uri) => Promise.resolve().then(() => deleteSync(uri)),
@@ -206,7 +269,13 @@ module.exports = {
       deleteSync(from);
     }),
   copyAsync: ({ from, to }) =>
-    Promise.resolve().then(() => writeSync(to, readSync(from))),
+    Promise.resolve().then(() => {
+      if (String(from).startsWith("file://")) {
+        copyFromDeviceFile(from, to);
+        return;
+      }
+      writeSync(to, readSync(from));
+    }),
   makeDirectoryAsync: () => Promise.resolve(),
   readDirectoryAsync: () => Promise.resolve([]),
   downloadAsync: (uri) =>

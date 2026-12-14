@@ -16,6 +16,7 @@
  *     channel <c>|url <url>
  *   sevyn shell kill|start|restart|status
  *   sevyn files list [path]     list a real directory (default /data)
+ *   sevyn files stat <path>...  size/mtime/type per path (TAB-separated)
  *   sevyn files cat <path>      print a file (64 KB cap)
  *   sevyn files mkdir <path>    create a directory
  *   sevyn files write <path> <text...>  write text to a file (create/truncate)
@@ -277,6 +278,7 @@ static void print_usage(FILE *f)
             "  sevyn shell status          is the shell running?\n"
             "  sevyn files list [path]     list a directory (default "
             "/data)\n"
+            "  sevyn files stat <path>...  size/mtime/type per path\n"
             "  sevyn files lines <path>    count the lines in a file\n"
             "  sevyn files cat <path> [start] [count]\n"
             "  sevyn files grep <path> <pattern>\n"
@@ -1191,6 +1193,35 @@ static int cmd_files_list(const char *path)
     }
     free(list);
     return 0;
+}
+
+/* Stat one or more paths: one line per path,
+ * "<size>\t<mtime-epoch>\t<type>\t<path>" (type as in list:
+ * f/d/l/?). Missing paths print size -1 and still exit 0 when at
+ * least one path statted, so a batched media scan can ask about
+ * a whole page at once and tolerate races. The Tokrah media
+ * shims parse exactly this format (media-scan.js). */
+static int cmd_files_stat(int argc, char **argv)
+{
+    int ok = 0;
+    for (int i = 3; i < argc; i++) {
+        struct stat st;
+        if (lstat(argv[i], &st) != 0) {
+            printf("-1\t0\t?\t%s\n", argv[i]);
+            continue;
+        }
+        char type = '?';
+        if (S_ISDIR(st.st_mode))
+            type = 'd';
+        else if (S_ISREG(st.st_mode))
+            type = 'f';
+        else if (S_ISLNK(st.st_mode))
+            type = 'l';
+        printf("%lld\t%lld\t%c\t%s\n", (long long)st.st_size,
+               (long long)st.st_mtime, type, argv[i]);
+        ok++;
+    }
+    return ok ? 0 : 1;
 }
 
 /* Print a file, optionally a line range: cat <path> [start] [count]
@@ -2907,6 +2938,11 @@ static int cmd_files(int argc, char **argv)
         if (argc != 3 && argc != 4)
             return usage();
         return cmd_files_list(argc == 4 ? argv[3] : "/data");
+    }
+    if (strcmp(argv[2], "stat") == 0) {
+        if (argc < 4)
+            return usage();
+        return cmd_files_stat(argc, argv);
     }
     if (strcmp(argv[2], "lines") == 0) {
         if (argc != 4)

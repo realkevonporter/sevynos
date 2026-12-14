@@ -47,6 +47,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <limits.h>
 #include <string>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -652,6 +653,109 @@ class AppFiles {
     if (::unlink(full.c_str()) != 0)
       return errno == ENOENT ? SecureStoreStatus::kNotFound
                              : SecureStoreStatus::kUnavailable;
+    return SecureStoreStatus::kOk;
+  }
+
+  // Byte-exact copy of a device media file into the app's files
+  // dir (Sevyn.appFileCopyFrom; the Tokrah media-picker finish
+  // path). The text read/write API caps at kAppFileMaxBytes and
+  // is not byte-exact for binary media, so this streams in
+  // chunks with no size cap. The source must canonicalize
+  // (realpath — symlinks and ".." resolved) under an allowlisted
+  // media root; /data itself is top-level only, mirroring the
+  // shim scan roots. Destination stays inside files/ via
+  // resolve(). Writes via tmp + fsync + rename like the rest.
+  struct MediaRoot {
+    const char* path;
+    bool recursive;
+  };
+  static const std::vector<MediaRoot>& defaultMediaRoots() {
+    static const std::vector<MediaRoot> roots = {
+        {"/data/photos", true},    {"/data/Pictures", true},
+        {"/data/camera", true},    {"/data/videos", true},
+        {"/data/Downloads", true}, {"/data/Music", true},
+        {"/data", false},
+    };
+    return roots;
+  }
+
+  SecureStoreStatus copyFrom(const std::string& srcPath,
+                             const std::string& relPath, uint64_t* outSize,
+                             const std::vector<MediaRoot>& roots =
+                                 defaultMediaRoots()) {
+    if (outSize)
+      *outSize = 0;
+    if (srcPath.empty() || srcPath.front() != '/')
+      return SecureStoreStatus::kInvalid;
+    char resolved[PATH_MAX];
+    if (!::realpath(srcPath.c_str(), resolved))
+      return errno == ENOENT ? SecureStoreStatus::kNotFound
+                             : SecureStoreStatus::kUnavailable;
+    const std::string src(resolved);
+    bool allowed = false;
+    for (const MediaRoot& root : roots) {
+      char rootResolved[PATH_MAX];
+      if (!::realpath(root.path, rootResolved))
+        continue;
+      const std::string base(rootResolved);
+      if (src.size() <= base.size() ||
+          src.compare(0, base.size(), base) != 0 ||
+          src[base.size()] != '/')
+        continue;
+      if (!root.recursive &&
+          src.find('/', base.size() + 1) != std::string::npos)
+        continue;
+      allowed = true;
+      break;
+    }
+    if (!allowed)
+      return SecureStoreStatus::kInvalid;
+    struct stat st {};
+    if (::stat(src.c_str(), &st) != 0 || !S_ISREG(st.st_mode))
+      return SecureStoreStatus::kInvalid;
+    std::string full;
+    const SecureStoreStatus rs = resolve(relPath, &full, true);
+    if (rs != SecureStoreStatus::kOk)
+      return rs;
+    const int in = ::open(src.c_str(), O_RDONLY | O_NOFOLLOW);
+    if (in < 0)
+      return SecureStoreStatus::kUnavailable;
+    const std::string tmp = full + ".tmp-copy";
+    const int out = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (out < 0) {
+      ::close(in);
+      return SecureStoreStatus::kUnavailable;
+    }
+    uint64_t total = 0;
+    bool ok = true;
+    char buf[65536];
+    while (true) {
+      const ssize_t n = ::read(in, buf, sizeof(buf));
+      if (n < 0) {
+        if (errno == EINTR)
+          continue;
+        ok = false;
+        break;
+      }
+      if (n == 0)
+        break;
+      if (!detail::writeAll(out, buf, static_cast<size_t>(n))) {
+        ok = false;
+        break;
+      }
+      total += static_cast<uint64_t>(n);
+    }
+    if (ok && ::fsync(out) != 0)
+      ok = false;
+    if (::close(out) != 0)
+      ok = false;
+    ::close(in);
+    if (!ok || ::rename(tmp.c_str(), full.c_str()) != 0) {
+      ::unlink(tmp.c_str());
+      return SecureStoreStatus::kUnavailable;
+    }
+    if (outSize)
+      *outSize = total;
     return SecureStoreStatus::kOk;
   }
 
