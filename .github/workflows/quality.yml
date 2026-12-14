@@ -662,6 +662,10 @@ jobs:
           -lcrypto && /tmp/test-secure-store
       - name: Run the secure-store/file-system shim test (login persistence; fake host, no Hermes)
         run: node v2/tokrah/shim/test-stub-secure-store.js
+      - name: Run the Tokrah media-picker shim test (real CLI list/stat contract; fake host, no Hermes)
+        run: node v2/tokrah/shim/test-stub-media-picker.js
+      - name: Run the W7 Wave E shim test (linking/sharing/notifications/media-library; fake host, no Hermes)
+        run: node v2/tokrah/shim/test-stub-expo-wave-e.js
       - name: Run the Tokrah crash-fix shim test (reanimated/PermissionStatus/swiper; fake host, no Hermes)
         run: node v2/tokrah/shim/test-stub-shims.js
       - name: Run the W7 Wave B shim test (screens/safe-area/pager/svg/webview; fake host, no Hermes)

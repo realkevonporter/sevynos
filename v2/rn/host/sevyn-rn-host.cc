@@ -2368,6 +2368,29 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
            }
            return jsi::Value(rt, o);
          });
+  // Byte-exact device-media copy into the app files dir
+  // (media picker finish path): appFileCopyFrom(absSrc, relDest)
+  // -> {size}. Host allowlists media roots and rejects traversal
+  // (AppFiles::copyFrom); no 16 MiB text cap.
+  hostFn("appFileCopyFrom", 2,
+         [this, secureStoreAppId, requireStore](
+             jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
+             size_t count) {
+           if (!requireStore() || count < 2 || !args[0].isString() ||
+               !args[1].isString())
+             throw jsi::JSError(rt, "AppFiles unavailable");
+           AppFiles files(appDataRoot(), secureStoreAppId());
+           uint64_t size = 0;
+           const SecureStoreStatus s =
+               files.copyFrom(jsString(rt, args[0]), jsString(rt, args[1]),
+                              &size);
+           if (s != SecureStoreStatus::kOk)
+             throw jsi::JSError(rt, std::string("AppFiles copyFrom failed: ") +
+                                        secureStoreStatusName(s));
+           jsi::Object o(rt);
+           o.setProperty(rt, "size", static_cast<double>(size));
+           return jsi::Value(rt, o);
+         });
   // WebSocket (host global): the `WebSocket` constructor
   // and the drain live in installWebSocketApi /
   // drainWsEvents (above); the global is installed here

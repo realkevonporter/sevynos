@@ -455,6 +455,30 @@ def main():
     check("help lists sevyn storage status",
           "sevyn storage status" in r.stdout, r.stdout)
 
+    # --- files stat (media-picker contract) ---------------------------
+    stat_dir = tmp / "stat"
+    stat_dir.mkdir()
+    (stat_dir / "pic one.jpg").write_bytes(b"x" * 123)
+    r = run_cli(binary, ["files", "stat", str(stat_dir / "pic one.jpg"),
+                         str(stat_dir), str(stat_dir / "missing.jpg")])
+    lines = r.stdout.strip().split("\n")
+    check("stat: exit 0 with a missing path in the batch",
+          r.returncode == 0 and len(lines) == 3, r.stdout + r.stderr)
+    parts = lines[0].split("\t") if lines else []
+    check("stat: size/mtime/type/path TSV for a file",
+          len(parts) == 4 and parts[0] == "123" and parts[1].isdigit()
+          and parts[2] == "f" and parts[3].endswith("pic one.jpg"),
+          r.stdout)
+    check("stat: directory type d",
+          len(lines) > 1 and lines[1].split("\t")[2] == "d", r.stdout)
+    check("stat: missing path is -1 ?",
+          len(lines) > 2 and lines[2].startswith("-1\t0\t?\t"), r.stdout)
+    r = run_cli(binary, ["files", "stat", str(stat_dir / "missing.jpg")])
+    check("stat: all missing exits 1", r.returncode == 1, r.stdout)
+    r = run_cli(binary, ["files", "list", str(stat_dir)])
+    check("list: '<type> <name>' contract the shims parse",
+          r.stdout.strip() == "f pic one.jpg", r.stdout)
+
     if FAILURES:
         print("FAILURES:", FAILURES)
         return 1

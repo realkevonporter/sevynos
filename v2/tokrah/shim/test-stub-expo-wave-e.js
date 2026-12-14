@@ -5,9 +5,12 @@ const calls = [];
 global.Sevyn = {
   execAsync: async (cmd) => {
     calls.push(cmd);
-    if (cmd.startsWith("sevyn files list /data/photos"))
-      return "0\na.jpg\nb.mp4\nnotes.txt\n";
-    if (cmd.startsWith("sevyn files list")) return "0\nc.png\n";
+    // Real CLI contract: "<type> <name>" lines (cmd_files_list).
+    if (cmd.startsWith('sevyn files list "/data/photos"'))
+      return "0\nf a.jpg\nf b.mp4\nf notes.txt\n";
+    if (cmd.startsWith('sevyn files list "/data/camera"')) return "0\nf c.png\n";
+    if (cmd.startsWith("sevyn files list")) return "1\n";
+    if (cmd.startsWith("sevyn files stat")) return "1\n";
     return "0\nok\n";
   },
   clipboardWrite: (t) => calls.push("clip:" + t),
@@ -48,10 +51,8 @@ global.Sevyn = {
   const ML = require("./stub-expo-media-library.js");
   assert.equal((await ML.requestPermissionsAsync()).status, "granted");
   const page = await ML.getAssetsAsync({ mediaType: ["photo"], first: 10 });
-  assert.deepEqual(
-    page.assets.map((a) => a.filename),
-    ["a.jpg", "c.png"],
-  );
+  assert.deepEqual(page.assets.map((a) => a.filename).sort(), ["a.jpg", "c.png"]);
+  assert.ok(page.assets.every((a) => !a.uri.includes("/f ")));
   assert.equal(page.totalCount, 2);
 
   const Crypto = require("./stub-expo-crypto.js");
