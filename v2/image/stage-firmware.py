@@ -192,10 +192,19 @@ CURATED = [
     ("all", "brcm/BCM20702*.hcd*"),
     ("all", "brcm/BCM20703*.hcd*"),
     ("all", "brcm/BCM43142*.hcd*"),
-    # Later MacBook Wi-Fi (BCM4360, 2013-15): firmware is
-    # Apple-extracted and usually absent; stage if present.
+    # Retina MacBookPro10,1/11,x Wi-Fi: 10,1 is BCM4331 (b43
+    # above); 11,x is BCM4360 (2013-14) / BCM43602 (2015).
+    # BCM4360/4352 firmware is Apple-extracted and usually
+    # absent; stage if present. BCM43602 firmware IS in
+    # linux-firmware (bin + ap.bin staged by the curated entry
+    # above; clm_blob here, warn-not-fail if the sysroot lacks
+    # it). No proprietary wl anywhere.
     ("all", "brcm/brcmfmac4360-pcie*"),
     ("all", "brcm/brcmfmac4352-pcie*"),
+    ("all", "brcm/brcmfmac43602-pcie.clm_blob*"),
+    # 2015 Retina 15" (MacBookPro11,5) R9 M370X = amdgpu Tonga.
+    # ~0.5 MiB compressed; amdgpu module already staged.
+    ("all", "amdgpu/tonga_*"),
     # tg3 wired ethernet (Unibody BCM57765) TSO firmware.
     ("dir", "tg3"),
     # nouveau Kepler (GT 650M = GK107/NVE7) firmware.
