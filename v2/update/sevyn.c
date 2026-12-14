@@ -12,7 +12,7 @@
  *                               code-server spawns as its terminal
  *                               shell, so it must work with no args.
  *   sevyn help                  print this help
- *   sevyn update check|apply [--restart]|cancel|restart|status|
+ *   sevyn update check|apply [--restart]|cancel|restart|repair|status|
  *     channel <c>|url <url>
  *   sevyn shell kill|start|restart|status
  *   sevyn files list [path]     list a real directory (default /data)
@@ -265,7 +265,9 @@ static void print_usage(FILE *f)
             "immediately\n"
             "  sevyn update cancel         cancel a running download\n"
             "  sevyn update restart        restart into the installed "
-            "update\n"
+            "update (re-syncs the boot partition first)\n"
+            "  sevyn update repair         re-sync the boot partition "
+            "from the pending update (no restart)\n"
             "  sevyn update status         show version, channel, slots, "
             "progress\n"
             "  sevyn update channel <c>    set channel (nightly|stable)\n"
@@ -846,7 +848,7 @@ static int cmd_update(int argc, char **argv)
     if (strcmp(verb, "check") != 0 && strcmp(verb, "apply") != 0 &&
         strcmp(verb, "status") != 0 && strcmp(verb, "channel") != 0 &&
         strcmp(verb, "url") != 0 && strcmp(verb, "cancel") != 0 &&
-        strcmp(verb, "restart") != 0)
+        strcmp(verb, "restart") != 0 && strcmp(verb, "repair") != 0)
         return usage();
     if (strcmp(verb, "channel") == 0 && argc != 4)
         return usage();
@@ -986,6 +988,8 @@ static int cmd_update(int argc, char **argv)
         snprintf(cmd, sizeof(cmd), "CANCEL");
     else if (strcmp(verb, "restart") == 0)
         snprintf(cmd, sizeof(cmd), "RESTART");
+    else if (strcmp(verb, "repair") == 0)
+        snprintf(cmd, sizeof(cmd), "REPAIR");
     if (send_line(fd, cmd) != 0) {
         fprintf(stderr, "error: cannot talk to the update daemon\n");
         close(fd);

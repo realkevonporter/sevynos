@@ -31,7 +31,16 @@
  * kernel. With no ESP at all (the QEMU -kernel path: the data
  * device is a whole disk, no partition table) the sync is skipped
  * and the slot flip still works, because the harness boots -kernel
- * from the active slot.
+ * from the active slot. That whole-disk case is the ONLY slot-only
+ * success: on a partitioned data disk (every bare-metal install) a
+ * missing ESP fails the apply BEFORE the slot flip — treating "no
+ * ESP found" as success flipped active/restartPending while GRUB
+ * kept booting the old kernel forever, attempts stuck at 0 because
+ * the new slot never booted (2026-12-14 GF65). Every ESP choice
+ * (device + source, or why none was found) is appended to
+ * /data/update-esp.log, readable on-device with
+ * `sevyn files cat /data/update-esp.log`; console log lines alone
+ * are unreachable after the fact.
  *   On startup, when the booted slot has already failed two trial
  * boots (attempts >= 2 recorded by earlier boots, checked BEFORE
  * this boot is counted) and is not the good slot, the daemon
@@ -98,6 +107,9 @@
  *                        percent=<0-100> speed_bps=<n>
  *                        last_movement=<epoch> last_checked=<epoch>
  *                        restart_pending=<yes|no>
+ *                        booted=<slot|?> esp_device=<dev|none|unknown>
+ *                        restart_reason=<none|awaiting-restart|
+ *                          booted-old-slot>
  *                        [download_bytes=<n> published_at=<iso>
  *                         notes=<release notes>]
  *                        failure=<reason|none>
@@ -121,7 +133,17 @@
  *                        installing: past that point the slot flip
  *                        and ESP sync must finish)
  *   RESTART           -> OK restarting <version> / ERR <reason>
- *                        (only valid while restart-pending)
+ *                        (only valid while restart-pending; re-syncs
+ *                        the ESP from the pending slot first and
+ *                        refuses to reboot when that sync fails, so
+ *                        Restart Now can never silently boot the
+ *                        old kernel again)
+ *   REPAIR            -> OK repaired <version> esp=<dev> / ERR
+ *                        <reason> (only valid while restart-pending:
+ *                        re-sync the ESP from the pending slot
+ *                        without rebooting — the recovery path for
+ *                        a restart-pending update whose ESP sync
+ *                        was missed)
  *   CHANNEL <c>       -> OK channel <c> / ERR <reason>
  *   URL <url>         -> OK url <url> / ERR <reason>
  *                        Sets the feed URL (persisted in
@@ -348,6 +370,12 @@ static long long g_last_movement = 0;  /* epoch of last byte growth */
 static long long g_last_checked = 0;   /* epoch of last good CHECK */
 static char g_failure[512] = "";       /* last failure reason */
 static int g_restart_pending = 0;
+/* Restart-pending was already persisted when this daemon started
+ * and we booted the old slot: a restart happened and the pending
+ * slot never ran. Distinct from an apply that just finished in
+ * this boot (booted != active there too, but that is the normal
+ * awaiting-restart state). Cleared when an apply completes. */
+static int g_pending_booted_old = 0;
 static int g_apply_restart = 0;  /* APPLY --restart: reboot on done */
 static int g_cancel_pending = 0; /* CANCEL sent, reaper confirms */
 static int g_progress_pipe = -1; /* parent read end (apply child) */
@@ -363,6 +391,11 @@ static long long g_next_check_at = 0; /* epoch; 0 = not scheduled */
 static unsigned long long g_feed_download_bytes = 0;
 static char g_feed_published_at[64] = "";
 static char g_feed_notes[512] = "";
+/* The ESP device the last discovery chose (or "none" /
+ * "none-whole-disk" / "unknown" before any discovery ran), for
+ * STATUS + Settings. Set by esp_resolve / the restart-pending
+ * probe; the apply child inherits the parent's pre-check value. */
+static char g_esp_device[512] = "unknown";
 
 static const char *phase_name(enum update_phase ph)
 {
@@ -457,6 +490,14 @@ static void log_line(const char *fmt, ...)
         write_all_console(buf, (size_t)n);
     (void)!fwrite(buf, 1, (size_t)n, stderr);
 }
+
+/* ESP decision log: log_line plus an append to
+ * /data/update-esp.log (best-effort, size-capped), so the chosen
+ * ESP device — or why none was found — is readable on-device long
+ * after the console line scrolled away (2026-12-14 GF65: the
+ * slot-only success left no readable trace at all). Defined below
+ * with the file helpers. */
+static void esp_log(const char *fmt, ...);
 
 /* --- statusd publishing (update.available / update.phase) ---
  * Same fire-and-forget SET the AI daemon and the CLI use
@@ -635,6 +676,39 @@ static int write_file_atomic(const char *path, const char *text)
         snprintf(dir, sizeof(dir), ".");
     (void)sync_dir(dir);
     return 0;
+}
+
+static void esp_log(const char *fmt, ...)
+{
+    char buf[2048];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n < 0)
+        return;
+    if ((size_t)n >= sizeof(buf))
+        n = (int)sizeof(buf) - 1;
+    log_line("%s", buf);
+    if (!g_data_dir || !*g_data_dir)
+        return;
+    char path[PATH_MAX];
+    if (snprintf(path, sizeof(path), "%s/update-esp.log",
+                 g_data_dir) >= (int)sizeof(path))
+        return;
+    /* Cap the append log: a fresh start past 256 KiB (the recent
+     * decisions are the diagnostic; old ones are noise). */
+    struct stat st;
+    const char *mode = "a";
+    if (stat(path, &st) == 0 && st.st_size > 256 * 1024)
+        mode = "w";
+    FILE *f = fopen(path, mode);
+    if (!f)
+        return;
+    fprintf(f, "%lld %s\n", now_epoch(), buf);
+    fflush(f);
+    (void)fsync(fileno(f));
+    fclose(f);
 }
 
 /* --- slot state + config (persistent data disk) --- */
@@ -2168,6 +2242,14 @@ static int install_into_slot(const char *slot_dir, const char *name,
 
 /* --- ESP sync (M9) --- */
 
+/* 1 when both files exist and are byte-identical (sha256). */
+static int file_identical(const char *a, const char *b)
+{
+    char ha[65], hb[65];
+    return sha256_file_hex(a, ha) == 0 &&
+           sha256_file_hex(b, hb) == 0 && strcmp(ha, hb) == 0;
+}
+
 /* Copy src to dst via a temp name, verifying the copy's sha256
  * matches the source's. Returns 0 on success. */
 static int esp_copy_verified(const char *src, const char *dst)
@@ -2175,6 +2257,14 @@ static int esp_copy_verified(const char *src, const char *dst)
     char hash_src[65];
     if (sha256_file_hex(src, hash_src) != 0)
         return -1;
+    /* Already identical on the ESP: skip the copy. RESTART/REPAIR
+     * re-sync the pending slot on every restart-pending reboot, and
+     * rewriting ~650 MiB that is already byte-identical only wears
+     * the ESP and delays the restart. */
+    char hash_dst[65];
+    if (sha256_file_hex(dst, hash_dst) == 0 &&
+        strcmp(hash_src, hash_dst) == 0)
+        return 0;
     char tmp[PATH_MAX];
     if (snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", dst, (long)getpid()) >=
         (int)sizeof(tmp))
@@ -2478,7 +2568,7 @@ static int esp_sync_files(const char *esp_dir,
 
     /* Measure everything before touching anything. */
     unsigned long long new_kern_size, new_initrd_size;
-    unsigned long long good_kern_size, good_initrd_size;
+    unsigned long long good_kern_size = 0, good_initrd_size = 0;
     unsigned long long old_kern_size, old_initrd_size;
     unsigned long long prev_kern_size, prev_initrd_size;
     int exists = 0;
@@ -2542,22 +2632,35 @@ static int esp_sync_files(const char *esp_dir,
     }
     unsigned long long used_now = total >= avail ? total - avail : 0;
     unsigned long long prev_total = prev_kern_size + prev_initrd_size;
+    /* Files already byte-identical on the ESP need no temp copy
+     * (esp_copy_verified hash-skips them), so they add nothing to
+     * the peak. Without this, a RESTART/REPAIR re-sync of an
+     * already-correct ESP on a tight partition refused on phantom
+     * temp space and the restart never happened. An identical
+     * .prev is also kept, not deleted-and-recreated. */
+    int same_new_kern = file_identical(new_kern, old_kern);
+    int same_new_initrd = file_identical(new_initrd, old_initrd);
+    int same_prev = prev_available &&
+                    file_identical(good_kern, prev_kern) &&
+                    file_identical(good_initrd, prev_initrd);
     unsigned long long used_after_prev_delete =
-        sat_sub(used_now, prev_total);
+        same_prev ? used_now : sat_sub(used_now, prev_total);
     unsigned long long used_after_new =
         sat_sub(used_after_prev_delete, old_kern_size + old_initrd_size) +
         new_kern_size + new_initrd_size;
     /* Peak simultaneous usage: the new-initramfs temp (initramfs is
      * written first), the new-kernel temp, and the .prev re-creation
      * temp — whichever is largest. */
-    unsigned long long peak =
-        used_after_prev_delete + new_initrd_size;
+    unsigned long long peak = used_after_prev_delete +
+        (same_new_initrd ? 0 : new_initrd_size);
     unsigned long long peak_kern =
-        sat_sub(used_after_prev_delete, old_initrd_size) +
-        new_initrd_size + new_kern_size;
+        sat_sub(used_after_prev_delete,
+                same_new_initrd ? 0 : old_initrd_size) +
+        (same_new_initrd ? 0 : new_initrd_size) +
+        (same_new_kern ? 0 : new_kern_size);
     if (peak_kern > peak)
         peak = peak_kern;
-    if (prev_available) {
+    if (prev_available && !same_prev) {
         unsigned long long peak_prev =
             used_after_new + good_kern_size + good_initrd_size;
         if (peak_prev > peak &&
@@ -2593,8 +2696,8 @@ static int esp_sync_files(const char *esp_dir,
     }
 
     /* Delete the stale .prev first: the space it frees is what the
-     * new temp writes need. */
-    if (prev_total > 0) {
+     * new temp writes need. An identical .prev stays put. */
+    if (prev_total > 0 && !same_prev) {
         log_line("UPDATE ESP sync: removing stale .prev (frees %llu MiB)",
                  prev_total / (1024 * 1024));
         (void)unlink(prev_kern);
@@ -2615,8 +2718,8 @@ static int esp_sync_files(const char *esp_dir,
     /* Re-create .prev from the good slot's copy: the same running
      * kernel the ESP had, now sourced from the data partition
      * instead of the ESP's own (deleted) copy. */
-    int prev_on_disk = 0;
-    if (prev_available) {
+    int prev_on_disk = same_prev ? 1 : 0;
+    if (prev_available && !same_prev) {
         if (esp_copy_verified(good_kern, prev_kern) != 0 ||
             esp_copy_verified(good_initrd, prev_initrd) != 0) {
             (void)unlink(prev_kern);
@@ -2962,9 +3065,9 @@ static char *esp_on_data_disk(void)
      * filesystem label is SEVYNESP; otherwise refuse (no ESP)
      * rather than guess. */
     if (!esp_label_is(esp, "SEVYNESP")) {
-        log_line("UPDATE refusing to use %s as the ESP: its label "
-                 "is not SEVYNESP (dual-boot disk?)",
-                 esp);
+        esp_log("UPDATE refusing to use %s as the ESP: its label "
+                "is not SEVYNESP (dual-boot disk?)",
+                esp);
         free(esp);
         free(device);
         return NULL;
@@ -2973,18 +3076,63 @@ static char *esp_on_data_disk(void)
     return esp;
 }
 
+/* Classify the data device: 2 = a partition of a partitioned
+ * disk (bare metal: an ESP must exist), 1 = a whole disk with no
+ * partition table (the QEMU -kernel harness: no ESP exists and
+ * the slot flip is the boot mechanism), 0 = cannot tell (no
+ * mounts entry, an unresolved by-label path, a name shape we do
+ * not recognise). Mirrors esp_on_data_disk's name parsing. */
+static int data_device_kind(const char *device)
+{
+    if (!device || strncmp(device, "/dev/", 5) != 0)
+        return 0;
+    const char *base = strrchr(device, '/');
+    base = base ? base + 1 : device;
+    size_t blen = strlen(base);
+    if (blen == 0 || isdigit((unsigned char)base[0]))
+        return 0;
+    for (size_t j = 0; j < blen; j++)
+        if (!isalnum((unsigned char)base[j]))
+            return 0; /* e.g. an unresolved SEVYN_DATA label */
+    size_t i = blen;
+    while (i > 0 && isdigit((unsigned char)base[i - 1]))
+        i--;
+    if (i == blen)
+        return 1; /* no trailing digits: vda, sda */
+    if (i > 1 && base[i - 1] == 'p' &&
+        isdigit((unsigned char)base[i - 2]))
+        return 2; /* nvme0n1p2, mmcblk0p2 */
+    int has_digit = 0;
+    for (size_t j = 0; j < i; j++)
+        if (isdigit((unsigned char)base[j]))
+            has_digit = 1;
+    /* sda2/vda2 (digit-free parent) is a partition; nvme0n1 /
+     * mmcblk0 (digits in the parent, no pN suffix) is a whole
+     * disk. */
+    return has_digit ? 1 : 2;
+}
+
 /* Find the ESP device: partition 1 of the data disk when it is
  * the SEVYNESP (the common layout, immune to duplicate labels),
  * else the SevynOS ESP by label (M11 dual-boot, ESP not on
- * partition 1). Returns a malloc'd "/dev/..." or NULL. */
-static char *esp_find_device(void)
+ * partition 1). Returns a malloc'd "/dev/..." or NULL; *source_out
+ * (when given) names how it was found, for the ESP log. */
+static char *esp_find_device(const char **source_out, int wait_label)
 {
     char *on_data = esp_on_data_disk();
-    if (on_data)
+    if (on_data) {
+        if (source_out)
+            *source_out = "data-disk partition 1";
         return on_data;
+    }
     char *by_label = esp_find_by_label();
-    if (by_label)
+    if (by_label) {
+        if (source_out)
+            *source_out = "by-label SEVYNESP";
         return by_label;
+    }
+    if (!wait_label)
+        return NULL;
     /* udev's trigger is async (the init says so twice): the
      * by-label symlink may not exist yet when the daemon starts
      * at boot and runs the fallback restore. Poll up to 5s for
@@ -2995,8 +3143,11 @@ static char *esp_find_device(void)
     for (int i = 0; i < 50; i++) {
         (void)poll(NULL, 0, 100);
         by_label = esp_find_by_label();
-        if (by_label)
+        if (by_label) {
+            if (source_out)
+                *source_out = "by-label SEVYNESP (after wait)";
             return by_label;
+        }
     }
     return NULL;
 }
@@ -3004,30 +3155,80 @@ static char *esp_find_device(void)
 /* Resolve the ESP directory for a sync: the SEVYN_UPDATE_ESP_DIR
  * hook wins (no mount); otherwise discover the ESP device and mount
  * it at /esp. Returns 0 with *esp_out set and *mounted_out (1 =
- * caller must esp_release); 1 when there is no ESP (skip the sync);
- * -1 on error with err filled. */
+ * caller must esp_release); 1 when there is legitimately no ESP
+ * (whole-disk data device / host-test data dir: slot-only); -1 on
+ * error with err filled — including a partitioned data disk with
+ * no ESP found, which must FAIL the apply instead of reporting a
+ * slot-only success GRUB can never boot (2026-12-14 GF65). */
 static int esp_resolve(const char **esp_out, int *mounted_out,
                        char *err, size_t errcap)
 {
     *mounted_out = 0;
     if (g_esp_dir && *g_esp_dir) {
         *esp_out = g_esp_dir;
+        snprintf(g_esp_device, sizeof(g_esp_device), "%s", g_esp_dir);
+        esp_log("UPDATE ESP chosen: %s (SEVYN_UPDATE_ESP_DIR hook)",
+                g_esp_dir);
         return 0;
     }
-    char *dev = esp_find_device();
+    const char *source = "unknown";
+    char *dev = esp_find_device(&source, 1);
     if (!dev) {
-        log_line("UPDATE no ESP found (whole-disk data device); "
-                 "slot-only update");
-        return 1;
+        char *data_dev = data_device();
+        int kind = data_device_kind(data_dev);
+        if (kind == 1) {
+            snprintf(g_esp_device, sizeof(g_esp_device),
+                     "none-whole-disk");
+            esp_log("UPDATE no ESP found and none expected: data "
+                    "device %s is a whole disk (QEMU -kernel path); "
+                    "slot-only update",
+                    data_dev ? data_dev : "?");
+            free(data_dev);
+            return 1;
+        }
+        if (kind == 0 && strcmp(g_data_dir, DEFAULT_DATA) != 0) {
+            /* A custom data dir is the host-test rig: there is no
+             * ESP concept and no GRUB to boot the slot. Production
+             * always runs on /data and never takes this branch. */
+            snprintf(g_esp_device, sizeof(g_esp_device),
+                     "none-whole-disk");
+            esp_log("UPDATE no ESP found; data dir %s is not %s "
+                    "(host-test rig); slot-only update",
+                    g_data_dir, DEFAULT_DATA);
+            free(data_dev);
+            return 1;
+        }
+        snprintf(g_esp_device, sizeof(g_esp_device), "none");
+        if (kind == 2)
+            snprintf(err, errcap,
+                     "no ESP found: the data disk is partitioned "
+                     "(%s) but no SEVYNESP boot partition could be "
+                     "found, so this update could never boot — "
+                     "refusing to install it (see "
+                     "/data/update-esp.log)",
+                     data_dev ? data_dev : "?");
+        else
+            snprintf(err, errcap,
+                     "no ESP found and the data device could not "
+                     "be identified, so this update could never "
+                     "boot — refusing to install it (see "
+                     "/data/update-esp.log)");
+        esp_log("UPDATE ESP FAIL %s", err);
+        free(data_dev);
+        return -1;
     }
+    snprintf(g_esp_device, sizeof(g_esp_device), "%s", dev);
+    esp_log("UPDATE ESP chosen: %s (%s)", dev, source);
     if (mkdir_p(ESP_MOUNT_POINT) != 0) {
         snprintf(err, errcap, "cannot create %s", ESP_MOUNT_POINT);
+        esp_log("UPDATE ESP FAIL %s", err);
         free(dev);
         return -1;
     }
     if (mount(dev, ESP_MOUNT_POINT, "vfat", 0, NULL) != 0) {
         snprintf(err, errcap, "cannot mount ESP %s: %s", dev,
                  strerror(errno));
+        esp_log("UPDATE ESP FAIL %s", err);
         free(dev);
         return -1;
     }
@@ -3046,8 +3247,9 @@ static void esp_release(int mounted)
 /* ESP sync for an apply: the new slot's files become /vmlinuz, and
  * the running kernel is preserved as /vmlinuz.prev — re-created
  * from the good slot's copy after the new files land (see
- * esp_sync_files). Returns 0 when synced (or when there is no
- * ESP), -1 on failure with err filled. */
+ * esp_sync_files). Returns 0 when synced (or legitimately
+ * slot-only: whole-disk/host-test, see esp_resolve), -1 on failure
+ * with err filled. */
 static int esp_sync_apply(const char *slot_dir, char idle, char good,
                           char *err, size_t errcap)
 {
@@ -3086,13 +3288,20 @@ static int esp_sync_apply(const char *slot_dir, char idle, char good,
     esp_release(mounted);
     if (r != 0 && err[0] == '\0')
         snprintf(err, errcap, "ESP sync failed");
+    if (r == 0)
+        esp_log("UPDATE ESP synced: slot %c boots from %s "
+                "(previous slot %c preserved)",
+                idle, g_esp_device, good);
+    else
+        esp_log("UPDATE ESP sync FAIL (slot %c, esp %s): %s", idle,
+                g_esp_device, err);
     return r;
 }
 
 /* ESP restore for a twice-failed boot: the good slot's files become
  * both /vmlinuz and /vmlinuz.prev, grub.cfg points both entries at
- * the good slot. Returns 0 on success (or no ESP), -1 on failure
- * with err filled. */
+ * the good slot. Returns 0 on success (or legitimately slot-only),
+ * -1 on failure with err filled. */
 static int esp_sync_restore(const char *slot_dir, char good,
                             char *err, size_t errcap)
 {
@@ -3116,6 +3325,12 @@ static int esp_sync_restore(const char *slot_dir, char good,
     esp_release(mounted);
     if (r != 0 && err[0] == '\0')
         snprintf(err, errcap, "ESP restore failed");
+    if (r == 0)
+        esp_log("UPDATE ESP restored: slot %c boots from %s", good,
+                g_esp_device);
+    else
+        esp_log("UPDATE ESP restore FAIL (slot %c, esp %s): %s",
+                good, g_esp_device, err);
     return r;
 }
 
@@ -3125,8 +3340,10 @@ static int esp_sync_restore(const char *slot_dir, char good,
  * downloading ~665 MB and refusing silently at sync time
  * (2026-12-11 GF65). Mirrors esp_sync_files' peak math with the
  * feed's artifact sizes; .prev degrade is accounted for (only the
- * new-set peak must fit). Returns 0 when it fits or there is no
- * ESP, -1 with err filled when it cannot fit. */
+ * new-set peak must fit). Returns 0 when it fits or the update is
+ * legitimately slot-only, -1 with err filled when it cannot fit —
+ * or when a partitioned data disk has no ESP at all, refused here
+ * before the download instead of after it. */
 static int esp_precheck_apply(const struct feed *feed,
                               char *err, size_t errcap)
 {
@@ -3766,17 +3983,34 @@ static void status_line(char *out, size_t outcap)
         if (g_feed_notes[0])
             snprintf(m, left, "notes=%s ", g_feed_notes);
     }
+    /* Restart-pending reason for Settings: awaiting-restart is the
+     * normal deferred reboot; booted-old-slot means a restart
+     * already happened and the machine came back on the old slot —
+     * the pending slot never booted (ESP not synced / wrong ESP),
+     * which is exactly the stuck state that used to look identical
+     * to "just restart" (2026-12-14 GF65). */
+    struct slot_state st;
+    int have_st = data_disk_present() && read_slot_state(&st) == 0;
+    const char *restart_reason = "none";
+    if (g_restart_pending)
+        restart_reason =
+            (g_pending_booted_old && have_st && g_boot_slot &&
+             g_boot_slot != st.active)
+                ? "booted-old-slot"
+                : "awaiting-restart";
     char tail[2048];
     snprintf(tail, sizeof(tail),
              "phase=%s bytes_done=%llu bytes_total=%llu percent=%d "
              "speed_bps=%lld last_movement=%lld last_checked=%lld "
-             "restart_pending=%s %sfailure=%s",
+             "restart_pending=%s booted=%c esp_device=%s "
+             "restart_reason=%s %sfailure=%s",
              phase_name(g_phase), g_bytes_done, g_bytes_total,
              progress_percent(), (long long)g_speed_bps,
              g_last_movement, g_last_checked,
-             g_restart_pending ? "yes" : "no", meta,
+             g_restart_pending ? "yes" : "no",
+             g_boot_slot ? g_boot_slot : '?', g_esp_device,
+             restart_reason, meta,
              g_failure[0] ? g_failure : "none");
-    struct slot_state st;
     if (!data_disk_present()) {
         snprintf(out, outcap,
                  "version=%s channel=%s active=? good=? attempts=? "
@@ -3785,7 +4019,7 @@ static void status_line(char *out, size_t outcap)
                  g_available[0] ? g_available : "unknown", tail);
         return;
     }
-    if (read_slot_state(&st) != 0) {
+    if (!have_st) {
         snprintf(out, outcap,
                  "version=%s channel=%s active=? good=? attempts=? "
                  "applying=%s available=%s no-state %s",
@@ -3800,6 +4034,33 @@ static void status_line(char *out, size_t outcap)
              g_applying ? "yes" : "no",
              g_available[0] ? g_available : "unknown",
              g_url[0] ? g_url : "(default)", tail);
+}
+
+/* Re-sync the ESP from the restart-pending slot (REPAIR, and the
+ * gate in front of RESTART's reboot). Idempotent: identical ESP
+ * files are hash-skipped, so the common case costs reads, not a
+ * ~650 MiB rewrite. Returns 0 when the ESP now boots the pending
+ * slot (or the update is legitimately slot-only), -1 with err
+ * filled. This is the recovery path for a pending update whose
+ * original ESP sync was missed — rebooting without it just boots
+ * the old kernel again (2026-12-14 GF65). */
+static int repair_pending_esp(char *err, size_t errcap)
+{
+    struct slot_state st;
+    if (read_slot_state(&st) != 0) {
+        snprintf(err, errcap, "cannot read slot state");
+        return -1;
+    }
+    char slot_dir[PATH_MAX];
+    if (snprintf(slot_dir, sizeof(slot_dir), "%s/slots/%c",
+                 g_data_dir, st.active) >= (int)sizeof(slot_dir)) {
+        snprintf(err, errcap, "slot path too long");
+        return -1;
+    }
+    esp_log("UPDATE ESP repair: re-syncing pending slot %c "
+            "(version %s, good slot %c, attempts %d)",
+            st.active, st.version, st.good, st.attempts);
+    return esp_sync_apply(slot_dir, st.active, st.good, err, errcap);
 }
 
 static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
@@ -4118,6 +4379,29 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
                 reply(ctx, "ERR no-restart-pending\n");
             return;
         }
+        /* Re-sync the ESP from the pending slot before rebooting,
+         * and refuse the reboot when that fails: Restart Now must
+         * never silently boot the old kernel again while claiming
+         * the update is installed. The failure is persisted +
+         * surfaced in STATUS/Settings; the user stays on the
+         * working slot and can retry, supersede with a newer
+         * nightly, or pick GRUB "previous" by hand. */
+        {
+            char err[1024];
+            if (repair_pending_esp(err, sizeof(err)) != 0) {
+                persist_apply_failure(err);
+                set_failure(err);
+                set_phase(PHASE_RESTART_PENDING);
+                if (from_ctl)
+                    log_line("UPDATE RESTART FAIL %s", err);
+                else if (reply) {
+                    snprintf(out, sizeof(out), "ERR %s\n", err);
+                    reply(ctx, out);
+                }
+                return;
+            }
+            g_failure[0] = '\0';
+        }
         if (from_ctl)
             log_line("UPDATE RESTART %s", g_available);
         else if (reply) {
@@ -4126,6 +4410,46 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
             reply(ctx, out);
         }
         reboot_now();
+        return;
+    }
+    if (strcmp(line, "REPAIR") == 0) {
+        if (g_applying) {
+            if (from_ctl)
+                log_line("UPDATE REPAIR FAIL already-running");
+            else if (reply)
+                reply(ctx, "ERR already-running\n");
+            return;
+        }
+        if (!g_restart_pending) {
+            if (from_ctl)
+                log_line("UPDATE REPAIR FAIL no-restart-pending");
+            else if (reply)
+                reply(ctx, "ERR no-restart-pending\n");
+            return;
+        }
+        char err[1024];
+        if (repair_pending_esp(err, sizeof(err)) != 0) {
+            persist_apply_failure(err);
+            set_failure(err);
+            set_phase(PHASE_RESTART_PENDING);
+            if (from_ctl)
+                log_line("UPDATE REPAIR FAIL %s", err);
+            else if (reply) {
+                snprintf(out, sizeof(out), "ERR %s\n", err);
+                reply(ctx, out);
+            }
+            return;
+        }
+        g_failure[0] = '\0';
+        broadcast_event("EVENT ESP REPAIRED %s\n", g_available);
+        if (from_ctl)
+            log_line("UPDATE ESP REPAIRED %s esp=%s", g_available,
+                     g_esp_device);
+        else if (reply) {
+            snprintf(out, sizeof(out), "OK repaired %s esp=%s\n",
+                     g_available, g_esp_device);
+            reply(ctx, out);
+        }
         return;
     }
     if (strcmp(line, "CHANNEL") == 0) {
@@ -4271,7 +4595,7 @@ static void maybe_restore_esp(void)
              st.good);
     char err[512];
     if (esp_sync_restore(slot_dir, st.good, err, sizeof(err)) != 0) {
-        log_line("UPDATE ESP restore FAILED: %s; staying up", err);
+        esp_log("UPDATE ESP restore FAILED: %s; staying up", err);
         return;
     }
     st.active = st.good;
@@ -4315,6 +4639,51 @@ static void detect_restart_pending(void)
     snprintf(g_available, sizeof(g_available), "%s", st.version);
     log_line("UPDATE RESTART PENDING %s slot=%c", st.version,
              st.active);
+    if (g_boot_slot && g_boot_slot != st.active) {
+        g_pending_booted_old = 1;
+        /* A restart already happened and the old slot booted
+         * again: the pending slot never ran (attempts stays 0).
+         * Probe the ESP (discovery only, no mount, no label wait —
+         * REPAIR/RESTART do the full resolve) so STATUS/Settings
+         * can name the boot partition, and leave the diagnosis in
+         * the readable ESP log. */
+        if (g_esp_dir && *g_esp_dir) {
+            snprintf(g_esp_device, sizeof(g_esp_device), "%s",
+                     g_esp_dir);
+            esp_log("UPDATE restart-pending %s but booted old "
+                    "slot %c (active %c, good %c, attempts %d): "
+                    "the pending slot never booted; ESP is %s "
+                    "(hook); REPAIR/RESTART will re-sync it",
+                    st.version, g_boot_slot, st.active, st.good,
+                    st.attempts, g_esp_dir);
+        } else {
+            const char *source = "unknown";
+            char *dev = esp_find_device(&source, 0);
+            if (dev) {
+                snprintf(g_esp_device, sizeof(g_esp_device), "%s",
+                         dev);
+                esp_log("UPDATE restart-pending %s but booted "
+                        "old slot %c (active %c, good %c, attempts "
+                        "%d): the pending slot never booted; ESP "
+                        "probe found %s (%s); REPAIR/RESTART will "
+                        "re-sync it",
+                        st.version, g_boot_slot, st.active, st.good,
+                        st.attempts, dev, source);
+                free(dev);
+            } else {
+                snprintf(g_esp_device, sizeof(g_esp_device),
+                         "none");
+                esp_log("UPDATE restart-pending %s but booted "
+                        "old slot %c (active %c, good %c, attempts "
+                        "%d): the pending slot never booted and no "
+                        "ESP was found at daemon start; REPAIR/"
+                        "RESTART will retry discovery and fail "
+                        "loudly if it is still missing",
+                        st.version, g_boot_slot, st.active, st.good,
+                        st.attempts);
+            }
+        }
+    }
 }
 
 /* Surface the last apply failure after a reboot/daemon restart:
@@ -4692,6 +5061,7 @@ int main(int argc, char **argv)
                     g_bytes_done = g_bytes_total;
                     g_speed_bps = 0;
                     g_restart_pending = 1;
+                    g_pending_booted_old = 0;
                     set_phase(PHASE_RESTART_PENDING);
                     publish_update_keys();
                     broadcast_event("EVENT APPLIED %s %c\n", ver, slot);
