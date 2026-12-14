@@ -17,7 +17,12 @@
 // portably onto a USB stick (no NVRAM entry — it boots on any
 // machine from the stick). When exactly one installable disk is
 // present the wizard picks it and shows its plan directly; with
-// several disks it shows the picker.
+// several disks it shows the picker. If that single disk's
+// automatic plan is impossible (the Mac case: APFS fills the
+// disk, so there is no free space to install beside macOS), the
+// wizard falls through to the mode picker — with Disk Utility
+// shrink guidance and the erase option — instead of dead-ending
+// on an error screen whose only button retries the same plan.
 //
 // The app logs INSTALLER lines the harness asserts on: detected,
 // plan shown, installed / failed.
@@ -183,6 +188,9 @@ export function Installer(): React.ReactElement {
   const [planTarget, setPlanTarget] = React.useState<string>("auto");
   const [planWipe, setPlanWipe] = React.useState<boolean>(false);
   const [message, setMessage] = React.useState<string>("");
+  // Why the automatic plan failed, shown on the mode picker the
+  // wizard falls through to (single-disk auto-plan failure).
+  const [modeNotice, setModeNotice] = React.useState<string>("");
   const [busy, setBusy] = React.useState<boolean>(false);
   // The header keeps the app's registry colour (its title bar —
   // the same rule as the Browser's #0ea5e9): the accent never
@@ -228,25 +236,41 @@ export function Installer(): React.ReactElement {
           " free-mb=" +
           disk.freeMb,
       );
-      await showPlan(disk, "auto");
+      await showPlan(disk, "auto", true);
       return;
     }
     Sevyn.log("INSTALLER detected " + found.length + " disks, pick one");
     setStep("pick");
   }
 
-  async function showPlan(disk: DiskInfo, planTargetArg: string): Promise<void> {
+  async function showPlan(
+    disk: DiskInfo,
+    planTargetArg: string,
+    fallbackToMode = false,
+  ): Promise<void> {
     setBusy(true);
     const { code, out } = await runCliAsync(
       "sevyn install plan --disk " + disk.path + " --target " + planTargetArg,
     );
     setBusy(false);
     if (code !== 0) {
-      setStep("error");
-      setMessage(out.trim() || "Could not compute the install plan.");
+      const why = out.trim() || "Could not compute the install plan.";
       Sevyn.log("INSTALLER plan failed disk=" + disk.path);
+      if (fallbackToMode) {
+        // Single-disk auto-plan failure (e.g. APFS fills the
+        // disk): the erase option and the shrink guidance live
+        // on the mode picker, so go there with the reason shown
+        // instead of dead-ending on the error screen.
+        setModeNotice(why);
+        setStep("mode");
+        Sevyn.log("INSTALLER auto plan impossible, mode picker disk=" + disk.path);
+        return;
+      }
+      setStep("error");
+      setMessage(why);
       return;
     }
+    setModeNotice("");
     setPlanText(out);
     setPlanMode(parseField(out, "mode") ?? "");
     setPlanTarget(planTargetArg);
@@ -287,6 +311,7 @@ export function Installer(): React.ReactElement {
     setPlanTarget("auto");
     setPlanWipe(false);
     setMessage("");
+    setModeNotice("");
     void detect();
   }
 
@@ -356,6 +381,7 @@ export function Installer(): React.ReactElement {
         onPress={() => {
           if (disk.bootDisk) return;
           setTarget(disk);
+          setModeNotice("");
           setStep("mode");
         }}
         style={{
@@ -466,6 +492,53 @@ export function Installer(): React.ReactElement {
           >
             How should SevynOS install on {target.path}?
           </Text>
+          {modeNotice !== "" && (
+            <Text
+              style={{ ...typeStyle("body"), color: dangerText, marginBottom: 12 }}
+            >
+              {modeNotice}
+            </Text>
+          )}
+          {target.macos && target.freeMb < 3584 && !target.sevyn && (
+            <View
+              style={{
+                marginBottom: 12,
+                borderRadius: 8,
+                backgroundColor: colors.elevated,
+                paddingLeft: 12,
+                paddingRight: 12,
+                paddingTop: 10,
+                paddingBottom: 10,
+              }}
+            >
+              <Text
+                style={{
+                  ...typeStyle("body"),
+                  fontWeight: "bold",
+                  color: colors.textPrimary,
+                }}
+              >
+                Install beside macOS: free space in Disk Utility first
+              </Text>
+              <Text
+                style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 2 }}
+              >
+                macOS is using this disk, and SevynOS cannot shrink APFS from
+                here — only macOS can. Boot macOS, open Disk Utility, and
+                shrink the APFS container to free 16–32 GB. Leave that space
+                unallocated (do not create a partition in it), then boot the
+                SevynOS installer again and it will offer to install beside
+                macOS. The install itself uses about 10 GB (a 2 GB boot
+                partition plus up to 8 GB for SevynOS).
+              </Text>
+              <Text
+                style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 2 }}
+              >
+                Or erase the disk below — that deletes macOS and everything
+                else on it, so back up first.
+              </Text>
+            </View>
+          )}
           {modesFor(target).map((m) => (
             <Pressable
               key={m.target}
@@ -676,6 +749,26 @@ export function Installer(): React.ReactElement {
       {step === "error" && (
         <View style={{ flexDirection: "column" }}>
           <Text style={{ ...typeStyle("body"), color: dangerText }}>{message}</Text>
+          {target && (
+            <Pressable
+              onPress={() => {
+                setModeNotice(message);
+                setStep("mode");
+              }}
+              style={{
+                marginTop: 16,
+                height: 36,
+                borderRadius: 8,
+                backgroundColor: colors.hover,
+                justifyContent: "center",
+                alignItems: "center",
+              }}
+            >
+              <Text style={{ ...typeStyle("body"), color: colors.textPrimary }}>
+                Choose how to install
+              </Text>
+            </Pressable>
+          )}
           <Pressable
             onPress={() => startOver()}
             style={{

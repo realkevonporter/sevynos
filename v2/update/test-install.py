@@ -18,6 +18,13 @@ Coverage:
     grub.cfg lists SevynOS + every detected OS, the slot layout
     lands on the data partition, and the protected partitions are
     byte-identical before/after
+  - macOS (2026-12-14 Mac fix): APFS-full disk refuses auto
+    with Disk Utility shrink guidance and whole names the
+    destroyed partitions; APFS with free space installs beside
+    macOS byte-identical; HFS+ mid-disk gap before Recovery HD
+    is found (largest-gap probe); CoreStorage reads as macOS;
+    whole-disk wipe of a Mac disk lands GPT + ESP + data with
+    the fallback bootloader
   - install without --yes refuses and writes nothing
   - live-ESP scan: duplicate SEVYNESP/SEVYN_DATA labels with
     /data on the internal disk still pick the removable stick
@@ -514,6 +521,157 @@ def main():
         check("whole-disk install removed the Windows partitions",
               "Windows" not in out and "SevynOS ESP" in out,
               out[:300])
+
+        # --- macOS (2026-12-14 Mac installer fix) ---
+        # Kevon's Mac: APFS fills the disk, ~127 MiB trailing
+        # free, and the wizard dead-ended. The backend must
+        # refuse auto with Disk Utility shrink guidance, offer
+        # whole naming what it destroys, install beside macOS
+        # when a shrink left free space, find a mid-disk HFS+
+        # gap before Recovery HD, and read CoreStorage as macOS.
+        d_apfs_full = build_disk("mac-apfs-full.img",
+                                 "macos-apfs-full")
+        d_apfs_free = build_disk("mac-apfs-free.img",
+                                 "macos-apfs-free")
+        d_hfs_gap = build_disk("mac-hfs-gap.img",
+                               "macos-hfs-recovery-gap")
+        d_corestorage = build_disk("mac-corestorage.img",
+                                   "macos-corestorage")
+
+        r = sevyn_install("probe", "--disk", str(d_apfs_full))
+        m = _re.search(r"disk-free-mb: (\d+)", r.stdout)
+        mac_free_mb = int(m.group(1)) if m else -1
+        check("probe macos-apfs-full finds macOS, only a sliver free",
+              "disk-macos: yes" in r.stdout and
+              "disk-os-list: macOS" in r.stdout and
+              "os: macos" in r.stdout and
+              0 < mac_free_mb < 3584,
+              r.stdout[:400])
+        r = sevyn_install("plan", "--disk", str(d_apfs_full),
+                          expect=1)
+        check("plan auto on APFS-full refuses with Disk Utility "
+              "shrink guidance + the erase alternative",
+              "APFS" in r.stderr and
+              "Disk Utility" in r.stderr and
+              "16-32 GB" in r.stderr and
+              "unallocated" in r.stderr and
+              "--target whole" in r.stderr,
+              r.stdout[:200] + r.stderr[:400])
+        r = sevyn_install("plan", "--disk", str(d_apfs_full),
+                          "--target", "whole", expect=0)
+        check("plan --target whole on APFS-full names the destroyed "
+              "Mac partitions",
+              "mode: whole-disk" in r.stdout and
+              "wipe: yes" in r.stdout and
+              "destroyed: 1 2" in r.stdout and
+              "macos: yes" in r.stdout and
+              "protected: none" in r.stdout, r.stdout[:400])
+
+        r = sevyn_install("probe", "--disk", str(d_apfs_free))
+        m = _re.search(r"disk-free-mb: (\d+)", r.stdout)
+        check("probe macos-apfs-free finds macOS + free space",
+              "disk-macos: yes" in r.stdout and
+              m is not None and int(m.group(1)) >= 3584,
+              r.stdout[:400])
+        r = sevyn_install("plan", "--disk", str(d_apfs_free),
+                          expect=0)
+        check("plan auto beside macOS is free-space, Mac protected",
+              "mode: free-space" in r.stdout and
+              "protected: 1 2" in r.stdout and
+              "macos: yes" in r.stdout and
+              "grub: SevynOS + macOS (firmware boot menu)"
+              in r.stdout, r.stdout[:400])
+        mac_esp_before = region_hash(d_apfs_free, 1)
+        apfs_before = region_hash(d_apfs_free, 2)
+        r = sevyn_install("install", "--disk", str(d_apfs_free),
+                          "--yes", expect=0)
+        check("install beside macOS (APFS) succeeds",
+              "install: ok" in r.stdout,
+              r.stdout[:300] + r.stderr[:300])
+        check("APFS + Apple EFI partitions byte-identical after "
+              "beside-macOS install",
+              region_hash(d_apfs_free, 1) == mac_esp_before and
+              region_hash(d_apfs_free, 2) == apfs_before)
+        check("beside-macOS ESP carries the fallback bootloader",
+              esp_file(d_apfs_free, 3, "/EFI/BOOT/BOOTX64.EFI")
+              is not None)
+        cfg = esp_file(d_apfs_free, 3, "/EFI/ubuntu/grub.cfg")
+        check("beside-macOS grub.cfg lists SevynOS",
+              cfg is not None and b"SevynOS" in cfg,
+              (cfg or b"")[:200])
+        r = sevyn_install("probe", "--disk", str(d_apfs_free))
+        check("probe after beside-macOS install finds macOS + SevynOS",
+              "disk-macos: yes" in r.stdout and
+              "disk-sevyn: yes" in r.stdout, r.stdout[:300])
+
+        # HFS+ with the free space mid-disk, before Recovery HD:
+        # a trailing-only probe saw only the 128 MiB sliver.
+        r = sevyn_install("probe", "--disk", str(d_hfs_gap))
+        m = _re.search(r"disk-free-mb: (\d+)", r.stdout)
+        check("probe macos-hfs-recovery-gap finds macOS + the "
+              "mid-disk gap",
+              "disk-macos: yes" in r.stdout and
+              m is not None and int(m.group(1)) >= 3584,
+              r.stdout[:400])
+        r = sevyn_install("plan", "--disk", str(d_hfs_gap), expect=0)
+        m = _re.search(r"new-esp: 4 start: (\d+)", r.stdout)
+        # Gap starts after 1 MiB GPT head + 200 MiB EFI +
+        # 1024 MiB HFS+ = MiB 1225, sector 1225 * 2048.
+        check("plan auto on HFS+ gap disk is free-space in the "
+              "mid-disk gap, Recovery HD protected",
+              "mode: free-space" in r.stdout and
+              "protected: 1 2 3" in r.stdout and
+              m is not None and int(m.group(1)) == 1225 * 2048,
+              r.stdout[:400])
+        hfs_before = region_hash(d_hfs_gap, 2)
+        recovery_before = region_hash(d_hfs_gap, 3)
+        r = sevyn_install("install", "--disk", str(d_hfs_gap),
+                          "--yes", expect=0)
+        check("install into the HFS+ mid-disk gap succeeds",
+              "install: ok" in r.stdout,
+              r.stdout[:300] + r.stderr[:300])
+        check("HFS+ + Recovery HD byte-identical after gap install",
+              region_hash(d_hfs_gap, 2) == hfs_before and
+              region_hash(d_hfs_gap, 3) == recovery_before)
+        check("gap-install ESP carries the fallback bootloader",
+              esp_file(d_hfs_gap, 4, "/EFI/BOOT/BOOTX64.EFI")
+              is not None)
+
+        r = sevyn_install("probe", "--disk", str(d_corestorage))
+        check("probe macos-corestorage reads CoreStorage as macOS",
+              "disk-macos: yes" in r.stdout and
+              "disk-os-list: macOS" in r.stdout and
+              "os: macos" in r.stdout, r.stdout[:400])
+        r = sevyn_install("plan", "--disk", str(d_corestorage),
+                          expect=0)
+        check("plan auto beside CoreStorage macOS is free-space",
+              "mode: free-space" in r.stdout and
+              "macos: yes" in r.stdout, r.stdout[:400])
+
+        # Whole-disk wipe of the APFS-full Mac disk: fresh GPT +
+        # ESP + data, fallback bootloader present, macOS gone.
+        r = sevyn_install("install", "--disk", str(d_apfs_full),
+                          "--target", "whole", "--yes", expect=0)
+        check("install --target whole on APFS-full Mac disk succeeds",
+              "install: ok" in r.stdout,
+              r.stdout[:300] + r.stderr[:300])
+        r = sevyn_install("probe", "--disk", str(d_apfs_full))
+        check("probe after Mac wipe finds SevynOS + GPT, no macOS",
+              "disk-gpt: yes" in r.stdout and
+              "disk-sevyn: yes" in r.stdout and
+              "disk-macos: no" in r.stdout, r.stdout[:300])
+        out = subprocess.run(["sgdisk", "-p", str(d_apfs_full)],
+                             capture_output=True, text=True).stdout
+        check("Mac wipe removed the Mac partitions, SevynOS ESP in",
+              "Macintosh HD" not in out and "SevynOS ESP" in out,
+              out[:300])
+        check("Mac-wipe ESP carries the fallback bootloader",
+              esp_file(d_apfs_full, 1, "/EFI/BOOT/BOOTX64.EFI")
+              is not None)
+        state = data_file(d_apfs_full, 2, "/slot-state.json")
+        check("Mac-wipe data partition carries the slot layout",
+              state is not None and b'"active": "A"' in state,
+              (state or b"")[:200])
 
         # --- live-ESP scan (2026-12-13 GF65 clean-install fix) ---
         # The old code tried only partition 1 of the /data disk.

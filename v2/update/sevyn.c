@@ -17418,6 +17418,12 @@ static int cmd_tokrah(int argc, char **argv)
 #define INST_MS_BASIC_TYPE "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7"
 #define INST_APFS_TYPE "7C3457EF-0000-11AA-AA11-00306543ECAC"
 #define INST_HFS_TYPE "48465300-0000-11AA-AA11-00306543ECAC"
+/* CoreStorage (pre-APFS macOS logical volumes, e.g. Fusion
+ * drives) and Apple Boot (the HFS+ Recovery HD partition) are
+ * macOS too — a disk carrying only those must still read as a
+ * Mac disk, never as empty/other. */
+#define INST_CORESTORAGE_TYPE "53746F72-6167-11AA-AA11-00306543ECAC"
+#define INST_APPLE_BOOT_TYPE "426F6F74-0000-11AA-AA11-00306543ECAC"
 #define INST_ESP_MB 2048
 #define INST_DATA_MIN_MB 1536
 #define INST_DATA_MAX_MB 8192
@@ -17452,7 +17458,8 @@ typedef struct {
      * lives under a distro directory and is not SevynOS; a Linux
      * data partition is a Linux-type (or MS-basic) partition with
      * a Linux filesystem and no SEVYN_DATA label. macOS is an
-     * APFS or HFS+ partition. Anything else with a readable
+     * APFS, HFS+, CoreStorage, or Apple Boot (Recovery HD)
+     * partition. Anything else with a readable
      * filesystem is "other" — reported honestly, never claimed
      * to be an OS it is not. */
     int is_linux_esp;
@@ -17472,7 +17479,10 @@ typedef struct {
     unsigned long long last_usable;
     inst_part parts[32];
     int nparts;
-    /* Largest trailing free run (1 MiB aligned), sectors; 0 when none. */
+    /* Largest aligned free gap anywhere on the disk (1 MiB
+     * aligned start), sectors; 0/0 when none. Not trailing-only:
+     * an HFS+ Mac keeps Recovery HD after the free space a
+     * Disk Utility shrink leaves, so the usable gap is mid-disk. */
     unsigned long long free_start;
     unsigned long long free_end;
     int is_boot_disk;
@@ -18171,7 +18181,9 @@ static int inst_probe_disk(const char *path, inst_disk *d)
              strcmp(p->fs, "xfs") == 0))
             p->is_linux_data = 1;
         if (strcmp(p->type, INST_APFS_TYPE) == 0 ||
-            strcmp(p->type, INST_HFS_TYPE) == 0)
+            strcmp(p->type, INST_HFS_TYPE) == 0 ||
+            strcmp(p->type, INST_CORESTORAGE_TYPE) == 0 ||
+            strcmp(p->type, INST_APPLE_BOOT_TYPE) == 0)
             p->is_macos_data = 1;
         if (p->fs[0] && !p->is_windows_esp && !p->is_windows_data &&
             !p->is_sevyn_esp && !p->is_sevyn_data &&
@@ -18203,19 +18215,53 @@ static int inst_probe_disk(const char *path, inst_disk *d)
         strncat(d->os_list, os_names[i],
                 sizeof(d->os_list) - strlen(d->os_list) - 1);
     }
-    /* Largest trailing free run: from the end of the last partition
-     * to last_usable, 1 MiB aligned. Only trailing free space is
-     * ever used — never carve between existing partitions. */
-    unsigned long long end = d->first_usable;
+    /* Largest aligned free gap anywhere on the disk — before,
+     * between, or after the existing partitions (2026-12-14 Mac
+     * fix). Trailing-only missed the HFS+ layout, where Recovery
+     * HD sits after the space a Disk Utility shrink frees, and
+     * reported only the sliver after Recovery. Walk the gaps in
+     * start order (partition numbers need not follow disk order),
+     * 1 MiB-align each gap's start, and keep the biggest. The
+     * alignment also keeps the GPT head out: the gap before a
+     * partition starting at sector 2048 aligns past its end. */
+    int order[32];
     for (int i = 0; i < d->nparts; i++)
-        if (d->parts[i].end >= end)
-            end = d->parts[i].end + 1;
-    unsigned long long aligned =
-        (end + INST_ALIGN_SECTORS - 1) / INST_ALIGN_SECTORS *
-        INST_ALIGN_SECTORS;
-    if (aligned <= d->last_usable) {
-        d->free_start = aligned;
-        d->free_end = d->last_usable;
+        order[i] = i;
+    for (int i = 0; i < d->nparts; i++)
+        for (int j = i + 1; j < d->nparts; j++)
+            if (d->parts[order[j]].start < d->parts[order[i]].start) {
+                int t = order[i];
+                order[i] = order[j];
+                order[j] = t;
+            }
+    unsigned long long cursor = d->first_usable;
+    unsigned long long best_size = 0;
+    for (int i = 0; i <= d->nparts; i++) {
+        unsigned long long gap_end;
+        if (i < d->nparts) {
+            const inst_part *p = &d->parts[order[i]];
+            gap_end = p->start > 0 ? p->start - 1 : 0;
+        } else {
+            gap_end = d->last_usable;
+        }
+        if (gap_end > d->last_usable)
+            gap_end = d->last_usable;
+        if (gap_end >= cursor) {
+            unsigned long long aligned =
+                (cursor + INST_ALIGN_SECTORS - 1) /
+                INST_ALIGN_SECTORS * INST_ALIGN_SECTORS;
+            if (aligned <= gap_end &&
+                gap_end - aligned + 1 > best_size) {
+                best_size = gap_end - aligned + 1;
+                d->free_start = aligned;
+                d->free_end = gap_end;
+            }
+        }
+        if (i < d->nparts) {
+            const inst_part *p = &d->parts[order[i]];
+            if (p->end + 1 > cursor)
+                cursor = p->end + 1;
+        }
     }
     inst_disk_attrs(d);
     return 0;
@@ -18542,9 +18588,32 @@ static int inst_compute_plan(inst_disk *d, const char *target,
         blocking_os = "macOS";
     /* The "not enough free space" tail: name the fix. An OS using
      * the disk means shrink it; a small empty disk is just small
-     * (never blame an OS that is not there). */
-    char nospace_tail[256];
-    if (d->has_windows || d->has_linux || d->has_macos) {
+     * (never blame an OS that is not there). APFS gets its own
+     * text (2026-12-14 Mac fix): Linux cannot shrink an APFS
+     * container, so the only shrink path is Disk Utility inside
+     * macOS, freeing 16-32 GB and leaving it unallocated (the
+     * install itself uses ~10 GB: 2048 MiB ESP + up to 8192 MiB
+     * data). */
+    int has_apfs = 0;
+    for (int i = 0; i < d->nparts; i++)
+        if (strcmp(d->parts[i].type, INST_APFS_TYPE) == 0)
+            has_apfs = 1;
+    char nospace_tail[512];
+    if (has_apfs) {
+        snprintf(nospace_tail, sizeof(nospace_tail),
+                 " — macOS (APFS) is using the disk, and SevynOS "
+                 "cannot shrink APFS from here. Boot macOS, open "
+                 "Disk Utility, shrink the APFS container to free "
+                 "16-32 GB, leave that space unallocated (do not "
+                 "create a partition in it), then run the "
+                 "installer again");
+    } else if (d->has_macos) {
+        snprintf(nospace_tail, sizeof(nospace_tail),
+                 " — macOS is using the disk. Shrink macOS by "
+                 "~10 GB in Disk Utility from inside macOS, leave "
+                 "that space unallocated, then run the installer "
+                 "again");
+    } else if (d->has_windows || d->has_linux) {
         snprintf(nospace_tail, sizeof(nospace_tail),
                  " — %s is using the disk. Shrink %s by ~10 GB from "
                  "inside %s, then run the installer again",

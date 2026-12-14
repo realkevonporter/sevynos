@@ -19,6 +19,17 @@ Creates a GPT disk image carrying a mock OS install and, per
     never silently convert it — only whole-disk re-partitions it).
   usb-free — a mock USB stick (one FAT32 partition + free space),
     for the portable install.
+  macos-apfs-full — a mock Mac disk whose APFS container fills
+    the disk (only a small trailing sliver free, like a real
+    Mac): auto plan must refuse with Disk Utility shrink
+    guidance, whole-disk plan must name the destroyed parts.
+  macos-apfs-free — the same Mac disk after a Disk Utility
+    shrink left free space: side-by-side install beside macOS.
+  macos-hfs-recovery-gap — an HFS+ Mac disk where the free
+    space is mid-disk, before the Recovery HD partition (the
+    layout a trailing-only free-space probe missed).
+  macos-corestorage — a pre-APFS CoreStorage Mac disk + free
+    space: CoreStorage must still read as macOS.
 
 The mock Windows bootloader is a stand-in EFI binary, not a real
 Windows install: by default a dummy file, or --bootmgfw <file> to
@@ -33,10 +44,16 @@ Usage:
   make-mock-windows-disk.py --out disk.img --layout linux-free
   make-mock-windows-disk.py --out disk.img --layout empty
   make-mock-windows-disk.py --out disk.img --layout usb-free
+  make-mock-windows-disk.py --out disk.img --layout macos-apfs-full
+  make-mock-windows-disk.py --out disk.img --layout macos-apfs-free
+  make-mock-windows-disk.py --out disk.img --layout macos-hfs-recovery-gap
+  make-mock-windows-disk.py --out disk.img --layout macos-corestorage
   Options: --windows-esp-mb (default 100), --windows-ntfs-mb (512),
            --free-mb (3072), --old-esp-mb (256), --old-data-mb (256),
            --linux-esp-mb (100), --linux-root-mb (512),
            --usb-part-mb (512), --empty-mb (6144),
+           --macos-esp-mb (200), --macos-main-mb (1024),
+           --macos-recovery-mb (64), --macos-trailing-mb (128),
            --bootmgfw <file>
 """
 
@@ -52,6 +69,10 @@ MIB_SECTORS = 2048  # 1 MiB = 2048 sectors
 ESP_TYPE = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"
 MS_DATA_TYPE = "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7"
 LINUX_TYPE = "0FC63DAF-8483-4772-8E79-3D69D8477DE4"
+APFS_TYPE = "7C3457EF-0000-11AA-AA11-00306543ECAC"
+HFS_TYPE = "48465300-0000-11AA-AA11-00306543ECAC"
+CORESTORAGE_TYPE = "53746F72-6167-11AA-AA11-00306543ECAC"
+APPLE_BOOT_TYPE = "426F6F74-0000-11AA-AA11-00306543ECAC"
 
 
 def run(argv, env=None, stdin_text=None):
@@ -114,7 +135,10 @@ def main():
     ap.add_argument("--layout", required=True,
                     choices=["windows-free", "windows-oldsevyn",
                              "windows-nofree", "linux-free", "empty",
-                             "mbr", "usb-free"])
+                             "mbr", "usb-free", "macos-apfs-full",
+                             "macos-apfs-free",
+                             "macos-hfs-recovery-gap",
+                             "macos-corestorage"])
     ap.add_argument("--windows-esp-mb", type=int, default=100)
     ap.add_argument("--windows-ntfs-mb", type=int, default=512)
     ap.add_argument("--free-mb", type=int, default=3072)
@@ -124,6 +148,10 @@ def main():
     ap.add_argument("--linux-root-mb", type=int, default=512)
     ap.add_argument("--usb-part-mb", type=int, default=512)
     ap.add_argument("--empty-mb", type=int, default=6144)
+    ap.add_argument("--macos-esp-mb", type=int, default=200)
+    ap.add_argument("--macos-main-mb", type=int, default=1024)
+    ap.add_argument("--macos-recovery-mb", type=int, default=64)
+    ap.add_argument("--macos-trailing-mb", type=int, default=128)
     ap.add_argument("--bootmgfw", default=None)
     args = ap.parse_args()
 
@@ -171,6 +199,40 @@ def main():
             (1, args.usb_part_mb, MS_DATA_TYPE, "USB stick"),
         ]
         free_mb = args.free_mb
+    elif layout.startswith("macos-"):
+        # A Mac disk: the Apple EFI partition, then the macOS
+        # container/volume. A parts entry with type None is a
+        # free-space gap (no partition created) — how the HFS+
+        # layout puts the usable space before Recovery HD.
+        main_type = {
+            "macos-apfs-full": APFS_TYPE,
+            "macos-apfs-free": APFS_TYPE,
+            "macos-hfs-recovery-gap": HFS_TYPE,
+            "macos-corestorage": CORESTORAGE_TYPE,
+        }[layout]
+        main_mb = args.macos_main_mb
+        if layout == "macos-apfs-full":
+            # APFS fills the disk: only the small trailing
+            # sliver a real Mac leaves (--free-mb is ignored).
+            # The disk as a whole must still be big enough for a
+            # whole-disk install, like a real Mac's — otherwise
+            # the erase path refuses as "too small" and the
+            # fixture proves nothing about it.
+            main_mb = max(main_mb, 4096)
+            free_mb = args.macos_trailing_mb
+        parts = [
+            (1, args.macos_esp_mb, ESP_TYPE, "EFI"),
+            (2, main_mb, main_type, "Macintosh HD"),
+        ]
+        if layout == "macos-hfs-recovery-gap":
+            # The shrink freed space mid-disk; Recovery HD sits
+            # after it, with only a sliver trailing.
+            parts.append((0, args.free_mb, None, ""))
+            parts.append((3, args.macos_recovery_mb,
+                          APPLE_BOOT_TYPE, "Recovery HD"))
+            free_mb = args.macos_trailing_mb
+        elif layout != "macos-apfs-full":
+            free_mb = args.free_mb
     fixed_mb = sum(p[1] for p in parts)
     # 1 MiB GPT head + parts + free run + 1 MiB GPT tail.
     total_mb = 1 + fixed_mb + free_mb + 1
@@ -182,6 +244,10 @@ def main():
     slices = {}  # num -> (slice path, start sector, size_mb)
     for num, size_mb, ptype, name in parts:
         end = start + size_mb * MIB_SECTORS - 1
+        if ptype is None:
+            # Free-space gap: advance past it, create nothing.
+            start = end + 1
+            continue
         run(["sgdisk",
              f"--new={num}:{start}:{end}",
              f"--typecode={num}:{ptype}",
@@ -264,6 +330,25 @@ def main():
                 "/README.txt": readme,
             })
             dd_into(stick, args.out, slices[1][0])
+        elif layout.startswith("macos-"):
+            # p1: the Apple EFI partition (FAT32, firmware dir).
+            esp_slice = os.path.join(td, "mac-esp.img")
+            make_fat32(esp_slice, slices[1][1], "EFI", {
+                "/EFI/APPLE/FIRMWARE/MOCK.fd": bootmgfw,
+            })
+            dd_into(esp_slice, args.out, slices[1][0])
+            # The macOS partitions carry no filesystem Linux can
+            # read here — a marker at the head is enough for the
+            # tests to prove the bytes survive a side-by-side
+            # install untouched (detection is by type GUID).
+            for num, marker in ((2, b"MOCK-MACOS-MAIN\x00"),
+                                (3, b"MOCK-RECOVERY-HD\x00")):
+                if num not in slices:
+                    continue
+                marker_path = os.path.join(td, f"mac-marker{num}.bin")
+                with open(marker_path, "wb") as f:
+                    f.write(marker + b"\x00" * 4096)
+                dd_into(marker_path, args.out, slices[num][0])
 
     print(f"mock disk: {args.out} layout={layout} size={total_mb} MiB")
     print(run(["sgdisk", "-p", args.out]).strip())
