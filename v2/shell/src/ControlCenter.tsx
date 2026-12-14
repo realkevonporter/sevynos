@@ -73,6 +73,9 @@ export interface ControlCenterProps {
 }
 
 type CcStatus = {
+  battery?: string;
+  "battery.state"?: string;
+  "battery.time_remaining"?: string;
   wifi?: string;
   volume?: string;
   bluetooth?: string;
@@ -111,6 +114,35 @@ export function commitSystemBrightness(n: number, source: string): void {
       Sevyn.log(source + ": sevyn brightness set " + clamped + " exited " + code);
     }
   });
+}
+
+// Battery row value: "82% · Charging · 1h 20m to full" /
+// "42% · 2h 6m left" / "—" with no battery. Time is statusd's
+// battery.time_remaining minutes (to full while charging, to
+// empty while discharging, "unknown" with no rate).
+export function batteryStatusLabel(status: CcStatus): string {
+  const raw = status.battery;
+  if (raw == null || raw === "" || raw === "unknown") return "—";
+  const pct = parseFloat(raw);
+  if (!Number.isFinite(pct)) return "—";
+  const parts = [Math.max(0, Math.min(100, Math.round(pct))) + "%"];
+  const state = status["battery.state"];
+  if (state === "charging") parts.push("Charging");
+  else if (state === "full") parts.push("Full");
+  else if (state === "not-charging") parts.push("Not charging");
+  const minsRaw = status["battery.time_remaining"];
+  const mins = minsRaw == null ? NaN : parseFloat(minsRaw);
+  if (
+    Number.isFinite(mins) &&
+    mins >= 0 &&
+    (state === "charging" || state === "discharging")
+  ) {
+    const h = Math.floor(mins / 60);
+    const m = Math.round(mins % 60);
+    const t = h > 0 ? h + "h " + m + "m" : m + "m";
+    parts.push(state === "charging" ? t + " to full" : t + " left");
+  }
+  return parts.join(" · ");
 }
 
 function wifiStatusLabel(v: string | undefined): string {
@@ -550,6 +582,27 @@ export function ControlCenter(props: ControlCenterProps): React.ReactElement {
               style={{ ...typeStyle("body"), color: palette.textSecondary }}
             >
               {wifiStatusLabel(status.wifi)}
+            </Text>
+          </View>
+
+          {/* Battery status row, 44 high. Status only — the
+              detail (health, time) lives in Settings → Power. */}
+          <View
+            style={{
+              ...rowGap,
+              flexDirection: "row",
+              alignItems: "center",
+              height: CC.toggleRowHeight,
+            }}
+          >
+            <Text style={{ flex: 1, ...typeStyle("body"), color: palette.textPrimary }}>
+              Battery
+            </Text>
+            <Text
+              testID="cc-battery-status"
+              style={{ ...typeStyle("body"), color: palette.textSecondary }}
+            >
+              {batteryStatusLabel(status)}
             </Text>
           </View>
 
