@@ -8,8 +8,10 @@
 //     the host's "camera:live" live image source (the same SHM
 //     framebuffer the Camera system app uses), polls streamStatus
 //     every 2 s as the daemon lease heartbeat, stops on unmount /
-//     isActive=false. onStarted/onStopped/onError fire from real
-//     daemon replies — a camera-less device reports through
+//     isActive=false. onPreviewStarted/onPreviewStopped (the
+//     vision-camera v5 contract Tokrah gates its shutter on) fire
+//     from real daemon replies, with onStarted/onStopped kept as
+//     aliases — a camera-less device reports through
 //     onError and renders the black placeholder, never a fake feed.
 //   * useCameraDevice(position): real device from camd STATUS/LIST
 //     (one camera on SevynOS v1; position is reported as the
@@ -52,13 +54,47 @@ function hostHasPermission(name) {
 // cheap; cache 5 s so a mount storm is one daemon round-trip.
 let deviceCache = null;
 let deviceCacheAt = 0;
+function logCamera(message) {
+  if (typeof console !== "undefined" && console.log)
+    console.log("[vision-camera] " + message);
+}
+
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// camd may still be starting when Tokrah mounts the camera screen;
+// a single failed probe used to latch "no device" forever. Retry
+// a few times with backoff before reporting unavailable.
+async function probeDeviceWithRetry(attempts) {
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    try {
+      const status = await SevynCamera.status();
+      if (status.available) return status;
+      logCamera("device probe " + attempt + ": no camera available");
+    } catch (err) {
+      logCamera(
+        "device probe " +
+          attempt +
+          " failed: " +
+          (err && err.message ? err.message : String(err)),
+      );
+    }
+    if (attempt < attempts) await delay(250 * attempt);
+  }
+  return null;
+}
+
 function probeDevice() {
   const now = Date.now();
   if (deviceCache && now - deviceCacheAt < 5000) return deviceCache;
   deviceCacheAt = now;
-  deviceCache = SevynCamera.status()
-    .then((status) => (status.available ? status : null))
-    .catch(() => null);
+  deviceCache = probeDeviceWithRetry(3).then((status) => {
+    // Don't cache a failure for the full window: the next mount
+    // should re-probe rather than inherit a stale "no device".
+    if (!status) deviceCacheAt = 0;
+    return status;
+  });
   return deviceCache;
 }
 
@@ -196,16 +232,44 @@ function useVideoOutput() {
 function Camera(props) {
   const isActive = !props || props.isActive !== false;
   const [streaming, setStreaming] = React.useState(false);
-  const onStarted = props && props.onStarted;
-  const onStopped = props && props.onStopped;
-  const onError = props && props.onError;
-  const callbacksRef = React.useRef({ onStarted, onStopped, onError });
-  callbacksRef.current = { onStarted, onStopped, onError };
+  const callbacksRef = React.useRef({});
+  callbacksRef.current = {
+    onPreviewStarted: props && props.onPreviewStarted,
+    onPreviewStopped: props && props.onPreviewStopped,
+    onStarted: props && props.onStarted,
+    onStopped: props && props.onStopped,
+    onError: props && props.onError,
+  };
 
   React.useEffect(() => {
     if (!isActive) return undefined;
     let live = true;
     let timer = null;
+    let previewRunning = false;
+
+    const fireStarted = () => {
+      if (previewRunning) return;
+      previewRunning = true;
+      setStreaming(true);
+      const cb = callbacksRef.current;
+      logCamera("preview started (camera:live)");
+      if (cb.onPreviewStarted) cb.onPreviewStarted();
+      if (cb.onStarted) cb.onStarted();
+    };
+    const fireStopped = () => {
+      if (!previewRunning) return;
+      previewRunning = false;
+      setStreaming(false);
+      const cb = callbacksRef.current;
+      logCamera("preview stopped");
+      if (cb.onPreviewStopped) cb.onPreviewStopped();
+      if (cb.onStopped) cb.onStopped();
+    };
+    const fireError = (err) => {
+      const cb = callbacksRef.current.onError;
+      if (cb) cb(err instanceof Error ? err : new Error(String(err)));
+    };
+
     const heartbeat = () => {
       timer = setTimeout(() => {
         if (!live) return;
@@ -213,46 +277,68 @@ function Camera(props) {
           .then((status) => {
             if (!live) return;
             if (!status.streaming) {
-              setStreaming(false);
-              const cb = callbacksRef.current.onStopped;
-              if (cb) cb();
+              // Lease lapsed / daemon restarted: try to restart
+              // the stream instead of going terminally black.
+              logCamera("stream lost; restarting");
+              fireStopped();
+              startWithRetry(1);
               return;
             }
             heartbeat();
           })
-          .catch(() => {
+          .catch((err) => {
+            logCamera(
+              "stream status failed: " + (err && err.message ? err.message : String(err)),
+            );
             if (live) heartbeat();
           });
       }, 2000);
     };
-    SevynCamera.streamStart({ width: 1280, height: 720 })
-      .then((status) => {
-        if (!live) {
-          SevynCamera.streamStop().catch(() => {});
-          return;
-        }
-        if (status.streaming) {
-          setStreaming(true);
-          const cb = callbacksRef.current.onStarted;
-          if (cb) cb();
-          heartbeat();
-        } else {
-          const cb = callbacksRef.current.onError;
-          if (cb) cb(new Error("No camera available on this device."));
-        }
-      })
-      .catch((err) => {
-        if (!live) return;
-        const cb = callbacksRef.current.onError;
-        if (cb) cb(err instanceof Error ? err : new Error(String(err)));
-      });
+
+    const startWithRetry = (attempt) => {
+      SevynCamera.streamStart({ width: 1280, height: 720 })
+        .then((status) => {
+          if (!live) {
+            SevynCamera.streamStop().catch(() => {});
+            return;
+          }
+          if (status.streaming) {
+            // Fabric probe: the host paints exactly this source;
+            // anything else means preview would stay black.
+            if (SevynCamera.liveSource() !== "camera:live")
+              logCamera("unexpected live source: " + SevynCamera.liveSource());
+            fireStarted();
+            heartbeat();
+          } else if (attempt < 3) {
+            logCamera("stream start attempt " + attempt + ": not streaming, retrying");
+            timer = setTimeout(() => live && startWithRetry(attempt + 1), 500 * attempt);
+          } else {
+            fireError(new Error("No camera available on this device."));
+          }
+        })
+        .catch((err) => {
+          if (!live) return;
+          logCamera(
+            "stream start attempt " +
+              attempt +
+              " failed: " +
+              (err && err.message ? err.message : String(err)),
+          );
+          if (attempt < 3) {
+            timer = setTimeout(() => live && startWithRetry(attempt + 1), 500 * attempt);
+          } else {
+            fireError(err);
+          }
+        });
+    };
+
+    startWithRetry(1);
     return () => {
       live = false;
       if (timer !== null) clearTimeout(timer);
+      fireStopped();
       setStreaming(false);
       SevynCamera.streamStop().catch(() => {});
-      const cb = callbacksRef.current.onStopped;
-      if (cb) cb();
     };
   }, [isActive]);
 
