@@ -83,6 +83,7 @@ import {
   formatPublished,
   channelLabel,
   plainFailure,
+  restartPendingDetail,
   type UpdateStatus,
 } from "./update-ui";
 
@@ -1584,6 +1585,17 @@ export function Settings(): React.ReactElement {
       setMessage(out.trim().split("\n")[0] || "Could not restart for the update.");
       refreshUpdate();
     }
+  }
+
+  async function repairForUpdate(): Promise<void> {
+    Sevyn.log("SETTINGS update-repair");
+    const { code, out } = await runCliAsync("sevyn update repair");
+    setMessage(
+      code === 0
+        ? "Boot partition repaired — restart to finish the update."
+        : out.trim().split("\n")[0] || "Could not repair the boot partition.",
+    );
+    refreshUpdate();
   }
 
   // Pane-open entry: fresh status, the one-time "Updated to"
@@ -4189,9 +4201,17 @@ export function Settings(): React.ReactElement {
               (version !== "" ? version + " is installed. " : "") +
                 "Restart to finish — SevynOS will keep reminding you with a badge until you do.",
             )}
+            {line(restartPendingDetail(effective), 10)}
             {buttons(
               <>
                 {primaryButton("Restart Now", () => void restartForUpdate())}
+                {effective.restartReason === "booted-old-slot"
+                  ? secondaryButton(
+                      "Repair Boot Partition",
+                      () => void repairForUpdate(),
+                      true,
+                    )
+                  : null}
                 {updateRestartLater
                   ? null
                   : secondaryButton("Later", () => setUpdateRestartLater(true), true)}
@@ -4234,6 +4254,17 @@ export function Settings(): React.ReactElement {
               "SevynOS went back to " +
                 (effective.version !== "" ? effective.version : "the previous version") +
                 ", which is running now. You can check for updates again whenever you're ready.",
+            )}
+            {line(
+              "Boot attempts: " +
+                effective.attempts +
+                (effective.booted !== "" && effective.booted !== "?"
+                  ? " · running slot " + effective.booted
+                  : "") +
+                (effective.active !== ""
+                  ? " · update slot " + effective.active
+                  : ""),
+              10,
             )}
             {buttons(primaryButton("Check for Updates", () => void checkForUpdates()))}
           </>,

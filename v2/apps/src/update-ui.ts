@@ -6,8 +6,12 @@
 // unchanged, new ones appended by #519):
 //   version channel active good attempts applying available url
 //   phase bytes_done bytes_total percent speed_bps last_movement
-//   last_checked restart_pending failure=<reason, last, may contain
-//   spaces>
+//   last_checked restart_pending booted esp_device restart_reason
+//   failure=<reason, last, may contain spaces>
+// restart_reason is none|awaiting-restart|booted-old-slot: the last
+// means a restart already happened and the old slot booted again —
+// the pending slot never ran (boot partition not synced), which
+// must not look like a plain "restart to finish".
 // `available` is unknown|none|<version>; phase is idle|checking|
 // downloading|verifying|installing|esp-sync|restart-pending|failed.
 // Against a pre-#519 daemon the new fields are simply absent and the
@@ -48,6 +52,12 @@ export interface UpdateStatus {
   lastMovement: number;
   lastChecked: number;
   restartPending: boolean;
+  /** Booted slot letter, "" when unknown. */
+  booted: string;
+  /** Chosen boot-partition device, "none"/"unknown" when absent. */
+  espDevice: string;
+  /** none | awaiting-restart | booted-old-slot ("" on old daemons). */
+  restartReason: string;
   /** Plain failure detail from the daemon; "" when none. */
   failure: string;
   // Signed-feed metadata ("" / 0 until a check has seen a feed).
@@ -72,6 +82,9 @@ export const EMPTY_UPDATE_STATUS: UpdateStatus = {
   lastMovement: 0,
   lastChecked: 0,
   restartPending: false,
+  booted: "",
+  espDevice: "unknown",
+  restartReason: "",
   failure: "",
   publishedAt: "",
   downloadBytes: 0,
@@ -146,6 +159,9 @@ export function parseUpdateStatus(out: string): UpdateStatus {
     lastMovement: numField(head, "last_movement"),
     lastChecked: numField(head, "last_checked"),
     restartPending,
+    booted: field(head, "booted") ?? "",
+    espDevice: field(head, "esp_device") ?? "unknown",
+    restartReason: field(head, "restart_reason") ?? "",
     failure,
     publishedAt: field(head, "published_at") ?? "",
     downloadBytes: numField(head, "download_bytes"),
@@ -309,6 +325,37 @@ export function channelLabel(channel: string): string {
   return channel;
 }
 
+/** Detail line for the restart-needed card: why it is pending,
+ *  boot attempts, slots, and the boot partition when known. The
+ *  booted-old-slot case names the stuck state plainly instead of
+ *  repeating "restart to finish" after a restart already failed
+ *  to boot the update. */
+export function restartPendingDetail(s: UpdateStatus): string {
+  const parts: string[] = [];
+  if (s.restartReason === "booted-old-slot") {
+    parts.push(
+      "This machine already restarted and came back on the previous version" +
+        (s.version !== "" ? " (" + s.version + ")" : "") +
+        " — the update never started. Repairing the boot partition, then restarting, is the way out.",
+    );
+  }
+  const facts: string[] = [];
+  facts.push("Boot attempts: " + s.attempts);
+  if (s.booted !== "" && s.booted !== "?") facts.push("running slot " + s.booted);
+  if (s.active !== "") facts.push("update slot " + s.active);
+  if (s.good !== "") facts.push("fallback slot " + s.good);
+  if (s.espDevice !== "" && s.espDevice !== "unknown") {
+    facts.push(
+      s.espDevice === "none"
+        ? "boot partition: not found"
+        : "boot partition: " + s.espDevice,
+    );
+  }
+  parts.push(facts.join(" · "));
+  if (s.failure !== "") parts.push("Detail: " + s.failure);
+  return parts.join(" ");
+}
+
 /** Plain-language failure headline; the daemon's reason stays as the
  *  detail line under it. Nothing was installed on any failure path —
  *  the running slot is untouched until the flip. */
@@ -319,6 +366,9 @@ export function plainFailure(reason: string): string {
   }
   if (r.includes("signature") || r.includes("signing") || r.includes("untrusted")) {
     return "The update couldn't be verified as genuine, so nothing was installed. Your system is unchanged.";
+  }
+  if (r.includes("no esp found") || r.includes("boot partition")) {
+    return "SevynOS couldn't find its boot partition, so the update was not installed — it could never have started. Your system is unchanged; the detail is in /data/update-esp.log.";
   }
   if (
     r.includes("no space") ||

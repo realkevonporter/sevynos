@@ -46,7 +46,14 @@ Coverage:
     peak), a too-small ESP refuses loudly BEFORE copying (ESP
     byte-identical, state unflipped), and a missing good slot
     degrades .prev explicitly (update lands, no "previous" entry)
-  - the sevyn CLI (status / check / channel / apply, ai list /
+  - ESP fail-closed (2026-12-14 GF65): a partitioned data disk
+    with no ESP refuses APPLY before the flip (never a slot-only
+    success GRUB cannot boot), the chosen ESP / refusal lands in
+    /data/update-esp.log, STATUS carries booted/esp_device/
+    restart_reason, REPAIR re-syncs a restart-pending slot, and
+    RESTART refuses to reboot when that re-sync fails; a
+    whole-disk data device stays legitimately slot-only
+  - the sevyn CLI (status / check / channel / apply / repair, ai list /
     select / status / ask)
   - no-data-disk degradation
 
@@ -502,7 +509,8 @@ def main():
           "attempts=0 applying=no available=unknown url=" + feed_url +
           " phase=idle bytes_done=0 bytes_total=0 percent=0 "
           "speed_bps=0 last_movement=0 last_checked=0 "
-          "restart_pending=no failure=none",
+          "restart_pending=no booted=A esp_device=unknown "
+          "restart_reason=none failure=none",
           d.sock("STATUS"))
     check("PING", d.sock("PING") == "OK pong")
     check("unknown verb rejected",
@@ -2288,6 +2296,173 @@ def main():
     os.close(m_fail)
     os.close(s_fail)
     shutil.rmtree(dfail)
+
+
+    # --- ESP fail-closed + repair (2026-12-14 GF65) ---------------
+    # Partitioned data disk, no ESP anywhere: APPLY must refuse
+    # BEFORE the flip. The old shape reported a slot-only success,
+    # flipped active/restartPending, and GRUB booted the old
+    # kernel forever with attempts stuck at 0.
+    (tmp / "mounts-espfail").write_text("")  # filled once dd known
+    desp, d_espfail, m_esp, s_esp = resume_fixture("espfail", "esp-1")
+    (tmp / "mounts-espfail").write_text(
+        f"/dev/nvme0n1p2 {desp} ext4 rw 0 0\n")
+    d_espfail.env["SEVYN_UPDATE_PROC_MOUNTS"] = str(
+        tmp / "mounts-espfail")
+    check("esp-fail: daemon starts", d_espfail.start())
+    write_feed(server_dir, key_file, "esp-2", "nightly",
+               artifacts_for(kern_r, init_r))
+    reply = d_espfail.sock("APPLY", timeout=30.0)
+    check("esp-fail: APPLY refused, no ESP on partitioned disk",
+          reply.startswith("ERR no ESP found"), reply)
+    st_esp = d_espfail.sock("STATUS")
+    check("esp-fail: STATUS failed + esp_device=none + reason",
+          "phase=failed" in st_esp and "esp_device=none" in st_esp
+          and "no ESP found" in st_esp, st_esp)
+    state_esp = json.loads((desp / "slot-state.json").read_text())
+    check("esp-fail: slot state unflipped, not restart-pending",
+          state_esp["active"] == "A"
+          and state_esp["version"] == "esp-1"
+          and not state_esp.get("restartPending"), str(state_esp))
+    esp_log_text = (desp / "update-esp.log").read_text()
+    check("esp-fail: refusal + data device in update-esp.log",
+          "no ESP found" in esp_log_text
+          and "nvme0n1p2" in esp_log_text, esp_log_text[:300])
+    check("esp-fail: failure persisted for Settings",
+          "no ESP found" in
+          (desp / "update-last-failure").read_text())
+    check("esp-fail: REPAIR with nothing pending refused",
+          d_espfail.sock("REPAIR") == "ERR no-restart-pending")
+    d_espfail.stop()
+    os.close(m_esp)
+    os.close(s_esp)
+    shutil.rmtree(desp)
+
+    # Whole-disk data device (QEMU -kernel): slot-only stays
+    # legitimate, and says so in the ESP log + STATUS.
+    dwhole, d_whole, m_whole, s_whole = resume_fixture(
+        "whole", "whole-1")
+    (tmp / "mounts-whole").write_text(
+        f"/dev/vda {dwhole} ext4 rw 0 0\n")
+    d_whole.env["SEVYN_UPDATE_PROC_MOUNTS"] = str(tmp / "mounts-whole")
+    check("whole-disk: daemon starts", d_whole.start())
+    write_feed(server_dir, key_file, "whole-2", "nightly",
+               artifacts_for(kern_r, init_r))
+    lines = apply_and_wait(d_whole, tmp / "update-whole.sock",
+                           "EVENT RESTART PENDING whole-2")
+    check("whole-disk: slot-only apply still lands",
+          any("EVENT RESTART PENDING whole-2" in ln for ln in lines),
+          str(lines[-4:]))
+    st_whole = d_whole.sock("STATUS")
+    check("whole-disk: STATUS esp_device + awaiting-restart",
+          "esp_device=none-whole-disk" in st_whole
+          and "restart_reason=awaiting-restart" in st_whole
+          and "booted=A" in st_whole, st_whole)
+    check("whole-disk: slot-only choice in update-esp.log",
+          "whole disk" in (dwhole / "update-esp.log").read_text())
+    check("whole-disk: REPAIR is a slot-only no-op success",
+          d_whole.sock("REPAIR").startswith(
+              "OK repaired whole-2 esp=none-whole-disk"))
+    check("whole-disk: RESTART reboots",
+          d_whole.sock("RESTART") == "OK restarting whole-2")
+    d_whole.stop()
+    os.close(m_whole)
+    os.close(s_whole)
+    shutil.rmtree(dwhole)
+
+    # Restart-pending but booted the old slot (the stuck GF65
+    # shape): STATUS names it, REPAIR re-syncs the ESP from the
+    # pending slot, RESTART then reboots into it.
+    drep, d_rep, m_rep, s_rep = resume_fixture("repair", "rep-1")
+    esp_rep = tmp / "esp-repair"
+    (esp_rep / "EFI" / "ubuntu").mkdir(parents=True)
+    (esp_rep / "vmlinuz").write_bytes(kern_a.read_bytes())
+    (esp_rep / "initramfs.cpio.gz").write_bytes(init_a.read_bytes())
+    (esp_rep / "EFI" / "ubuntu" / "grub.cfg").write_text(
+        "set timeout=3\nset default=0\n"
+        "menuentry \"SevynOS\" {\n"
+        "    linux /vmlinuz sevyn.slot=A\n"
+        "    initrd /initramfs.cpio.gz\n}\n")
+    (drep / "slots" / "A" / "vmlinuz").write_bytes(
+        kern_a.read_bytes())
+    (drep / "slots" / "A" / "initramfs.cpio.gz").write_bytes(
+        init_a.read_bytes())
+    (drep / "slots" / "B" / "vmlinuz").write_bytes(
+        kern_b.read_bytes())
+    (drep / "slots" / "B" / "initramfs.cpio.gz").write_bytes(
+        init_b.read_bytes())
+    (drep / "slot-state.json").write_text(json.dumps(
+        {"active": "B", "good": "A", "attempts": 0,
+         "version": "rep-2", "restartPending": True}, indent=2)
+        + "\n")
+    d_rep.env["SEVYN_UPDATE_ESP_DIR"] = str(esp_rep)
+    check("repair: daemon starts restart-pending on old slot",
+          d_rep.start())
+    st_rep = d_rep.sock("STATUS")
+    check("repair: STATUS restart_reason=booted-old-slot",
+          "restart_reason=booted-old-slot" in st_rep
+          and "booted=A" in st_rep and "attempts=0" in st_rep
+          and f"esp_device={esp_rep}" in st_rep, st_rep)
+    r = subprocess.run(
+        [str(cli_bin), "update", "repair"], capture_output=True,
+        text=True,
+        env={**os.environ,
+             "SEVYN_UPDATE_SOCK": str(tmp / "update-repair.sock")})
+    check("repair: CLI update repair re-syncs the ESP",
+          r.returncode == 0 and "repaired rep-2" in r.stdout,
+          r.stdout[:200] + r.stderr[:200])
+    check("repair: ESP now boots the pending slot",
+          sha256_file(esp_rep / "vmlinuz") == sha256_file(kern_b)
+          and sha256_file(esp_rep / "initramfs.cpio.gz")
+          == sha256_file(init_b)
+          and "sevyn.slot=B" in
+          (esp_rep / "EFI" / "ubuntu" / "grub.cfg").read_text())
+    check("repair: diagnosis + chosen ESP in update-esp.log",
+          "booted old slot" in (drep / "update-esp.log").read_text()
+          and str(esp_rep) in (drep / "update-esp.log").read_text())
+    n_rb_rep = geo_reboots()
+    check("repair: RESTART reboots after repair",
+          d_rep.sock("RESTART") == "OK restarting rep-2"
+          and geo_wait_reboot(n_rb_rep))
+    d_rep.stop()
+    os.close(m_rep)
+    os.close(s_rep)
+    shutil.rmtree(drep)
+    shutil.rmtree(esp_rep)
+
+    # Stuck shape with no ESP to repair to: RESTART must refuse
+    # the reboot (never silently boot the old kernel again) and
+    # surface the reason, staying restart-pending.
+    dstuck, d_stuck, m_stuck, s_stuck = resume_fixture(
+        "stuck", "stuck-1")
+    (dstuck / "slots" / "B" / "vmlinuz").write_bytes(
+        kern_b.read_bytes())
+    (dstuck / "slots" / "B" / "initramfs.cpio.gz").write_bytes(
+        init_b.read_bytes())
+    (dstuck / "slot-state.json").write_text(json.dumps(
+        {"active": "B", "good": "A", "attempts": 0,
+         "version": "stuck-2", "restartPending": True}, indent=2)
+        + "\n")
+    (tmp / "mounts-stuck").write_text(
+        f"/dev/nvme0n1p2 {dstuck} ext4 rw 0 0\n")
+    d_stuck.env["SEVYN_UPDATE_PROC_MOUNTS"] = str(tmp / "mounts-stuck")
+    check("stuck: daemon starts restart-pending on old slot",
+          d_stuck.start())
+    n_rb_stuck = geo_reboots()
+    reply = d_stuck.sock("RESTART", timeout=30.0)
+    check("stuck: RESTART refuses when ESP re-sync fails",
+          reply.startswith("ERR no ESP found"), reply)
+    check("stuck: no reboot was requested",
+          geo_reboots() == n_rb_stuck)
+    st_stuck = d_stuck.sock("STATUS")
+    check("stuck: still restart-pending with the reason surfaced",
+          "phase=restart-pending" in st_stuck
+          and "restart_reason=booted-old-slot" in st_stuck
+          and "failure=no ESP found" in st_stuck, st_stuck)
+    d_stuck.stop()
+    os.close(m_stuck)
+    os.close(s_stuck)
+    shutil.rmtree(dstuck)
 
     server.shutdown()
     os.close(master_fd)

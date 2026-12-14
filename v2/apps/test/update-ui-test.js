@@ -262,10 +262,46 @@ check("format: epoch today / earlier / never, published ISO", () => {
   assert.equal(U.formatPublished("not-a-date", now), "");
 });
 
+check("parse: booted/esp_device/restart_reason + detail", () => {
+  const s = U.parseUpdateStatus(
+    "version=17153db channel=nightly active=A good=B attempts=0 applying=no " +
+      "available=a6f8eba phase=restart-pending restart_pending=yes booted=B " +
+      "esp_device=none restart_reason=booted-old-slot failure=none\n",
+  );
+  assert.equal(s.booted, "B");
+  assert.equal(s.espDevice, "none");
+  assert.equal(s.restartReason, "booted-old-slot");
+  assert.equal(U.deriveUpdateView(s, local(), NOW), "restart-needed");
+  const detail = U.restartPendingDetail(s);
+  assert.ok(detail.includes("already restarted"), detail);
+  assert.ok(detail.includes("Boot attempts: 0"), detail);
+  assert.ok(detail.includes("running slot B"), detail);
+  assert.ok(detail.includes("update slot A"), detail);
+  assert.ok(detail.includes("boot partition: not found"), detail);
+  const awaiting = U.restartPendingDetail(
+    status({
+      restartPending: true,
+      restartReason: "awaiting-restart",
+      booted: "A",
+      active: "B",
+      good: "A",
+      attempts: 0,
+      espDevice: "/dev/nvme0n1p1",
+    }),
+  );
+  assert.ok(!awaiting.includes("already restarted"), awaiting);
+  assert.ok(awaiting.includes("boot partition: /dev/nvme0n1p1"), awaiting);
+});
+
 check("plainFailure: plain language per reason class", () => {
   assert.ok(U.plainFailure("sha256 mismatch on initramfs").includes("fingerprint"));
   assert.ok(U.plainFailure("signature verification failed").includes("genuine"));
   assert.ok(U.plainFailure("no space left on ESP").includes("free space"));
+  assert.ok(
+    U.plainFailure(
+      "no ESP found: the data disk is partitioned (/dev/nvme0n1p2) but no SEVYNESP boot partition could be found",
+    ).includes("boot partition"),
+  );
   assert.ok(U.plainFailure("cannot resolve host updates.example").includes("connection"));
   assert.ok(U.plainFailure("no-data-disk").includes("data disk"));
   assert.ok(U.plainFailure("something odd").includes("couldn't finish"));
