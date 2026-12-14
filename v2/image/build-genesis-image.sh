@@ -1364,6 +1364,23 @@ done
 cp -a "$SYSROOT/usr/share/alsa" "$STAGE/usr/share/alsa"
 [ -f "$STAGE/usr/share/alsa/alsa.conf" ] || { echo "error: ALSA config not staged in the image" >&2; exit 1; }
 
+# Timezone database (tzdata): statusd's SET_TIMEZONE validates the
+# requested IANA name against /usr/share/zoneinfo/<zone> in the
+# image (v2/services/statusd.c apply_timezone) — and the image
+# never staged the tree, so EVERY valid zone, America/New_York
+# included, was refused as "unknown timezone" on real hardware
+# while the host-side test stayed green (the CI host has zoneinfo;
+# the image did not). Stage the whole tree (~2.2 MB raw, ~0.2 MB
+# compressed in the initramfs — the ESP budget guard below remains
+# the hard gate) and fail loudly if the build host lacks tzdata,
+# same pattern as the ALSA tree above. cp -a keeps the relative
+# symlinks (Africa/Timbuktu -> Bamako et al.) intact.
+[ -f "$SYSROOT/usr/share/zoneinfo/America/New_York" ] || { echo "error: missing $SYSROOT/usr/share/zoneinfo/America/New_York (install tzdata)" >&2; exit 1; }
+mkdir -p "$STAGE/usr/share"
+cp -a "$SYSROOT/usr/share/zoneinfo" "$STAGE/usr/share/zoneinfo"
+[ -f "$STAGE/usr/share/zoneinfo/America/New_York" ] || { echo "error: zoneinfo not staged in the image (usr/share/zoneinfo/America/New_York missing)" >&2; exit 1; }
+echo "zoneinfo staged: $(du -sb "$STAGE/usr/share/zoneinfo" | cut -f1) bytes"
+
 # ALSA's default PCM requires the "audio" group (defaults.pcm.ipc_gid audio
 # in alsa.conf). The image stages no /etc/group, so getgrnam("audio") fails
 # and snd_pcm_open("default") returns EINVAL — audiod reports no device and

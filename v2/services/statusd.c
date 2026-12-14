@@ -49,8 +49,13 @@
  *                           (requesting client only; last_sync_ms 0 =
  *                           no sync yet this boot).
  *   client -> SET_TIMEZONE <tz>
- *                         : validate an IANA name, write /etc/timezone
- *                           + re-link /etc/localtime. Replies OK/ERR.
+ *                         : validate an IANA name against
+ *                           /usr/share/zoneinfo, write /etc/timezone,
+ *                           re-link /etc/localtime, and persist the
+ *                           choice to /data/sevynos/timezone (the
+ *                           rootfs is initramfs, so /etc alone
+ *                           reverts to UTC on reboot). Replies
+ *                           OK/ERR.
  *   client -> SET_BRIGHTNESS <0..100>
  *                         : set the internal panel backlight
  *                           (/sys/class/backlight, gap unit 26).
@@ -67,7 +72,10 @@
  * with a dead battery no longer comes up in 2010. The file is
  * written on every successful SET_TIME; the newest of the two paths
  * wins (installed systems persist /var/lib/sevynos on the rootfs,
- * .img systems persist /data on the data disk).
+ * .img systems persist /data on the data disk). It likewise
+ * reapplies the persisted timezone (/data/sevynos/timezone) at
+ * startup — statusd starts after the /data mount, so the choice
+ * survives the initramfs rootfs being rebuilt every boot.
  *
  * Trust model (unchanged): the socket is world-accessible, exactly
  * like the existing SET/POWEROFF verbs — any local user can already
@@ -887,6 +895,24 @@ static void handle_inotify(void)
 #define TIMEZONE_DIR "/usr/share/zoneinfo"
 #define TIMEZONE_FILE "/etc/timezone"
 #define LOCALTIME_PATH "/etc/localtime"
+/* The persisted choice. /etc lives in the initramfs rootfs and is
+ * rebuilt every boot, so a SET_TIMEZONE that only wrote /etc
+ * reverted to UTC on reboot; /data is the persistent data disk
+ * (statusd starts after its mount). The env overrides are for
+ * checks only (the brightness-state precedent — a scratch tree
+ * proves persist + startup reapply without touching the host's
+ * /etc); production always uses the defaults. */
+#define TIMEZONE_STATE_PATH "/data/sevynos/timezone"
+#define TIMEZONE_DIR_ENV "SEVYN_TIMEZONE_DIR"
+#define TIMEZONE_FILE_ENV "SEVYN_TIMEZONE_FILE"
+#define LOCALTIME_PATH_ENV "SEVYN_LOCALTIME_PATH"
+#define TIMEZONE_STATE_ENV "SEVYN_TIMEZONE_STATE"
+
+static const char *env_or_default(const char *name, const char *fallback)
+{
+    const char *v = getenv(name);
+    return (v && *v) ? v : fallback;
+}
 
 /* Last-known-time persistence. Installed systems persist
  * /var/lib/sevynos on the rootfs; .img systems run the rootfs from
@@ -1161,35 +1187,97 @@ static bool valid_timezone(const char *tz)
     return components >= 2;
 }
 
+/* Persist the applied choice to /data/sevynos/timezone so it
+ * survives reboot (best effort, like the last-known-time and
+ * brightness state: the zone is already applied for this boot, so
+ * a missing/unwritable /data is logged, not an ERR — but it is
+ * logged loudly, never silently dropped). */
+static void persist_timezone(const char *tz)
+{
+    const char *path = env_or_default(TIMEZONE_STATE_ENV, TIMEZONE_STATE_PATH);
+    char dir[256];
+    snprintf(dir, sizeof(dir), "%s", path);
+    char *slash = strrchr(dir, '/');
+    if (slash && slash != dir) {
+        *slash = '\0';
+        mkdir(dir, 0755);
+    }
+    FILE *f = fopen(path, "w");
+    if (!f) {
+        log_line("STATUSD timezone persist failed %s: %s (choice will not survive reboot)",
+                 path, strerror(errno));
+        return;
+    }
+    fprintf(f, "%s\n", tz);
+    if (fclose(f) != 0)
+        log_line("STATUSD timezone persist failed %s (choice will not survive reboot)",
+                 path);
+}
+
 static int apply_timezone(const char *tz, char *err, size_t errcap)
 {
     if (!valid_timezone(tz)) {
         snprintf(err, errcap, "invalid timezone");
         return -1;
     }
+    const char *tzdir = env_or_default(TIMEZONE_DIR_ENV, TIMEZONE_DIR);
+    const char *tzfile = env_or_default(TIMEZONE_FILE_ENV, TIMEZONE_FILE);
+    const char *localtime = env_or_default(LOCALTIME_PATH_ENV, LOCALTIME_PATH);
     char zoneinfo[256];
-    snprintf(zoneinfo, sizeof(zoneinfo), "%s/%s", TIMEZONE_DIR, tz);
+    snprintf(zoneinfo, sizeof(zoneinfo), "%s/%s", tzdir, tz);
     struct stat st;
     if (stat(zoneinfo, &st) != 0 || !S_ISREG(st.st_mode)) {
         snprintf(err, errcap, "unknown timezone");
         return -1;
     }
-    FILE *f = fopen(TIMEZONE_FILE, "w");
+    FILE *f = fopen(tzfile, "w");
     if (!f) {
-        snprintf(err, errcap, "cannot write %s: %s", TIMEZONE_FILE, strerror(errno));
+        snprintf(err, errcap, "cannot write %s: %s", tzfile, strerror(errno));
         return -1;
     }
     fprintf(f, "%s\n", tz);
     if (fclose(f) != 0) {
-        snprintf(err, errcap, "cannot write %s", TIMEZONE_FILE);
+        snprintf(err, errcap, "cannot write %s", tzfile);
         return -1;
     }
-    unlink(LOCALTIME_PATH);
-    if (symlink(zoneinfo, LOCALTIME_PATH) != 0) {
-        snprintf(err, errcap, "cannot link %s: %s", LOCALTIME_PATH, strerror(errno));
+    unlink(localtime);
+    if (symlink(zoneinfo, localtime) != 0) {
+        snprintf(err, errcap, "cannot link %s: %s", localtime, strerror(errno));
         return -1;
     }
+    persist_timezone(tz);
     return 0;
+}
+
+/* Startup: reapply the persisted timezone. /etc/timezone +
+ * /etc/localtime live in the initramfs rootfs and reset every
+ * boot; the choice on /data is the durable one. No persisted
+ * choice (first boot) leaves the image default alone; an
+ * unreadable/invalid persisted value is logged and ignored, never
+ * fatal. */
+static void restore_timezone(void)
+{
+    const char *path = env_or_default(TIMEZONE_STATE_ENV, TIMEZONE_STATE_PATH);
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return;
+    char tz[64] = "";
+    bool ok = fgets(tz, sizeof(tz), f) != NULL;
+    fclose(f);
+    if (!ok)
+        return;
+    size_t len = strlen(tz);
+    while (len > 0 && (tz[len - 1] == '\n' || tz[len - 1] == '\r' ||
+                       tz[len - 1] == ' ' || tz[len - 1] == '\t'))
+        tz[--len] = '\0';
+    if (!*tz)
+        return;
+    char err[128];
+    if (apply_timezone(tz, err, sizeof(err)) != 0) {
+        log_line("STATUSD persisted timezone %s not applied: %s", tz, err);
+        return;
+    }
+    log_line("STATUSD timezone restored from %s: %s", path, tz);
 }
 
 static void handle_set_timezone(const char *line, int reply_fd)
@@ -1389,6 +1477,7 @@ int main(void)
 
     setup_sysfs_watches();
     restore_last_known_time();
+    restore_timezone();
     restore_brightness();
     log_line("STATUSD READY socket=%s battery=%s battery.state=%s wifi=%s volume=%s brightness=%s",
              sock_path, find_value("battery")->current,
