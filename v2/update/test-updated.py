@@ -56,6 +56,7 @@ Coverage:
   - the sevyn CLI (status / check / channel / apply / repair, ai list /
     select / status / ask)
   - no-data-disk degradation
+  - live session (sevyn.live=1): APPLY refuses with live-mode
 
 Run: python3 v2/update/test-updated.py
 """
@@ -798,6 +799,27 @@ def main():
     check("APPLY with no data disk refused",
           nodata.sock("APPLY") == "ERR no-data-disk")
     nodata.stop()
+
+    # --- live session (Try / Install): APPLY refuses ---------------
+    # /data exists (tmpfs in the guest) but there is nothing
+    # persistent to update; the daemon must refuse before any
+    # feed fetch, with the live-mode reason.
+    live = Daemon(tmp, {
+        "SEVYN_UPDATE_SOCK": str(tmp / "update-live.sock"),
+        "SEVYN_UPDATE_DATA": str(data),
+        "SEVYN_UPDATE_TRUSTED_KEYS":
+            str(tmp / "trusted-update-keys.json"),
+        "SEVYN_UPDATE_VERSION_FILE": str(tmp / "os-version"),
+        "SEVYN_UPDATE_TMP": str(tmp / "dl"),
+        "SEVYN_UPDATE_HEALTH_FILE": str(tmp / "health.log"),
+        "SEVYN_UPDATE_SLOT": "A",
+        "SEVYN_UPDATE_LIVE": "1",
+        "SEVYN_UPDATE_CHECK_INTERVAL_SECS": "0",
+    })
+    check("daemon starts in live mode", live.start())
+    check("APPLY in live mode refused with live-mode reason",
+          live.sock("APPLY").startswith("ERR live-mode"))
+    live.stop()
 
     # --- CLI: ai (M4.5) ----------------------------------------------
     # Fake sevyn-aid: canned replies, records the verb lines it got.

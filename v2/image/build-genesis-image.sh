@@ -2337,7 +2337,24 @@ echo "M4 init: modules done @ $(cut -d" " -f1 /proc/uptime)s"
 # so built-ins (virtio-net etc.) never appear here.
 echo "M7 init: loaded modules: $(cut -d' ' -f1 /proc/modules 2>/dev/null | tr '\n' ' ')"
 ls /dev/dri/ 2>/dev/null || echo "M4 init: no /dev/dri (virtio-gpu module missing?)"
-# A/B slots live on the persistent data disk (ext4, LABEL=SEVYN_DATA).
+# Boot modes (2026-12-15, stick Try / Install / Portable):
+# - sevyn.live=1 ("Try SevynOS", and "Install SevynOS" with
+#   sevyn.install=1): clean live session. /data is a tmpfs seeded
+#   pristine by the normal first-boot paths (appd seeds the apps
+#   registry, settings/wifi/bluetooth dirs are created below);
+#   NO SEVYN_DATA partition is mounted — not the stick's, not an
+#   internal install's — so nothing is written to any disk and
+#   every live boot starts clean. The sevyn.data=PARTUUID= pin the
+#   live entries also carry is an identity pin only: it names the
+#   boot stick for /run/sevyn-boot-mode (the installer reads it to
+#   protect the stick and find the live ESP, since /data being
+#   tmpfs means the mount table cannot name the boot disk).
+# - otherwise (installed disk, or "SevynOS (Portable)"): A/B slots
+#   live on the persistent data disk (ext4, LABEL=SEVYN_DATA),
+#   pinned by sevyn.data=PARTUUID= when the GRUB entry carries it.
+#   A pin that does not resolve FAILS LOUD and never falls back to
+#   the by-label lookup: mounting another install's /data silently
+#   is worse than booting without a data disk.
 # udevd starts here — before the mount — because the /dev/disk/by-label
 # symlink it creates is how the disk is found on bare metal, where the
 # device name varies by bus (NVMe p2, USB sdX2). /dev/vda is tried
@@ -2346,6 +2363,14 @@ ls /dev/dri/ 2>/dev/null || echo "M4 init: no /dev/dri (virtio-gpu module missin
 # updater degrades to STATUS-only); the image still boots.
 SLOT=""
 for a in $(cat /proc/cmdline); do case "$a" in sevyn.slot=*) SLOT=${a#sevyn.slot=};; esac; done
+LIVE_ARG=""
+INSTALL_ARG=""
+for a in $(cat /proc/cmdline); do case "$a" in sevyn.live=*) LIVE_ARG=${a#sevyn.live=};; sevyn.install=*) INSTALL_ARG=${a#sevyn.install=};; esac; done
+BOOT_MODE=persistent
+if [ "$LIVE_ARG" = "1" ]; then
+  BOOT_MODE=live
+  [ "$INSTALL_ARG" = "1" ] && BOOT_MODE=install
+fi
 VERSION=$(cat /usr/share/sevyn/os-version 2>/dev/null || echo unknown)
 echo "M4 init: boot slot=${SLOT:-?} version=$VERSION"
 # M9 ESP-sync proof: a test feed's marker initramfs carries
@@ -2357,12 +2382,17 @@ if [ -f /m9-esp-marker ]; then cat /m9-esp-marker; fi
 echo "M7 init: udevd started @ $(cut -d" " -f1 /proc/uptime)s"
 /usr/bin/udevadm trigger --action=add --subsystem-match=block 2>/dev/null || echo "M7 init: block trigger failed"
 DATA_DEV=""
+DATA_PIN_FAILED=""
 # M11: the installed GRUB entry carries sevyn.data=PARTUUID=<uuid>
 # (or a device path) so init mounts the right data partition when
 # another SevynOS install's SEVYN_DATA label is also present.
-# Tried FIRST, before /dev/vda and the label lookup.
+# Tried FIRST, before /dev/vda and the label lookup. In live mode
+# the pin is identity only (see above): parsed, recorded, never
+# mounted.
 for a in $(cat /proc/cmdline); do case "$a" in sevyn.data=*) DATA_ARG=${a#sevyn.data=};; esac; done
-if [ -n "${DATA_ARG:-}" ]; then
+if [ "$BOOT_MODE" != "persistent" ]; then
+  echo "LIVE init: sevyn.live=1 mode=$BOOT_MODE - clean tmpfs /data, no data partition will be mounted"
+elif [ -n "${DATA_ARG:-}" ]; then
   case "$DATA_ARG" in
     PARTUUID=*)
       # Resolve with blkid (reads the partition table directly),
@@ -2389,30 +2419,95 @@ if [ -n "${DATA_ARG:-}" ]; then
         [ -z "$DATA_DEV" ] && sleep 0.1
         _i=$((_i + 1))
       done
-      [ -z "$DATA_DEV" ] && DATA_DEV=/dev/disk/by-partuuid/$_uuid
+      if [ -z "$DATA_DEV" ]; then
+        # Pin given but the partition never appeared: fail loud,
+        # do NOT fall back to by-label — that could mount another
+        # install's /data (the stick-beside-internal bug).
+        DATA_PIN_FAILED=1
+        echo "ERROR init: pinned data partition sevyn.data=$DATA_ARG not found - refusing by-label fallback (another install's SEVYN_DATA must never be mounted by mistake); booting without a data disk"
+      fi
       ;;
-    *) DATA_DEV=$DATA_ARG ;;
+    *)
+      if [ -e "$DATA_ARG" ]; then
+        DATA_DEV=$DATA_ARG
+      else
+        DATA_PIN_FAILED=1
+        echo "ERROR init: pinned data device sevyn.data=$DATA_ARG not found - refusing by-label fallback; booting without a data disk"
+      fi
+      ;;
   esac
-  echo "M11 init: sevyn.data=$DATA_ARG -> $DATA_DEV"
+  echo "M11 init: sevyn.data=$DATA_ARG -> ${DATA_DEV:-none}"
 fi
-i=0
-while [ -z "$DATA_DEV" ] && [ "$i" -lt 100 ]; do
-  if [ -e /dev/vda ]; then DATA_DEV=/dev/vda; break; fi
-  if [ -e /dev/disk/by-label/SEVYN_DATA ]; then DATA_DEV=/dev/disk/by-label/SEVYN_DATA; break; fi
-  sleep 0.1
-  i=$((i + 1))
-done
+if [ "$BOOT_MODE" = "persistent" ] && [ -z "${DATA_ARG:-}" ]; then
+  # No pin (QEMU checks, M6 data disk): the legacy lookup. A pin
+  # that failed above never reaches here.
+  i=0
+  while [ -z "$DATA_DEV" ] && [ "$i" -lt 100 ]; do
+    if [ -e /dev/vda ]; then DATA_DEV=/dev/vda; break; fi
+    if [ -e /dev/disk/by-label/SEVYN_DATA ]; then DATA_DEV=/dev/disk/by-label/SEVYN_DATA; break; fi
+    sleep 0.1
+    i=$((i + 1))
+  done
+fi
 DATA_MOUNTED=""
-if [ -n "$DATA_DEV" ]; then
+if [ "$BOOT_MODE" != "persistent" ]; then
+  # Live: tmpfs /data, capped at 2 GiB (tmpfs only consumes RAM
+  # for pages actually written; the cap stops a Try session from
+  # eating the whole machine). Pristine seeding is the normal
+  # first-boot work below + appd's registry seed — no slots dir
+  # is created, so nothing here looks like an installed system.
+  mkdir -p /data
+  if /bin/busybox mount -t tmpfs -o size=2048m,mode=0755 tmpfs /data 2>/dev/null; then
+    DATA_MOUNTED=1
+    echo "LIVE init: clean tmpfs /data mounted (mode=$BOOT_MODE, nothing will be saved)"
+  else
+    echo "ERROR init: live tmpfs /data mount failed (continuing without it)"
+  fi
+elif [ -n "$DATA_DEV" ]; then
   if /bin/busybox mount -t ext4 "$DATA_DEV" /data 2>/dev/null; then
     DATA_MOUNTED=1
     echo "M7 init: data disk mounted ($DATA_DEV)"
   else
     echo "M7 init: data disk mount failed ($DATA_DEV, continuing without it)"
   fi
+elif [ -n "$DATA_PIN_FAILED" ]; then
+  echo "ERROR init: no data disk (pinned partition missing - see above)"
 else
   echo "M7 init: no data disk (no /dev/vda, no SEVYN_DATA label)"
 fi
+# Boot-mode marker: the one place later stages learn how this
+# session booted. `sevyn boot-mode` reads the cmdline directly,
+# but the installer needs the boot MEDIUM: in live mode /data is
+# tmpfs, so /proc/mounts cannot name the stick. data_dev is the
+# resolved pinned partition in persistent mode; in live mode it
+# is the identity pin resolved best-effort (never mounted) so the
+# installer can protect the stick and find its ESP. Empty when
+# there is no pin (QEMU) or it never appeared.
+BOOT_DATA_DEV="$DATA_DEV"
+if [ "$BOOT_MODE" != "persistent" ]; then
+  BOOT_DATA_DEV=""
+  case "${DATA_ARG:-}" in
+    PARTUUID=*)
+      _uuid=${DATA_ARG#PARTUUID=}
+      _uuid=$(printf '%s' "$_uuid" | /bin/busybox tr 'A-Z' 'a-z')
+      _i=0
+      while [ -z "$BOOT_DATA_DEV" ] && [ "$_i" -lt 50 ]; do
+        BOOT_DATA_DEV=$(/usr/sbin/blkid -t "PARTUUID=$_uuid" -o device 2>/dev/null)
+        [ -z "$BOOT_DATA_DEV" ] && sleep 0.1
+        _i=$((_i + 1))
+      done
+      ;;
+  esac
+fi
+mkdir -p /run
+{
+  echo "mode=$BOOT_MODE"
+  echo "live=$([ "$BOOT_MODE" != "persistent" ] && echo 1 || echo 0)"
+  echo "install=$([ "$BOOT_MODE" = "install" ] && echo 1 || echo 0)"
+  echo "data_arg=${DATA_ARG:-}"
+  echo "data_dev=$BOOT_DATA_DEV"
+} > /run/sevyn-boot-mode 2>/dev/null || echo "init: WARNING could not write /run/sevyn-boot-mode"
+echo "init: boot mode=$BOOT_MODE data_dev=${BOOT_DATA_DEV:-none} (marker /run/sevyn-boot-mode)"
 # Apps dir (M3): installed apps must survive a reboot. The rootfs is
 # the initramfs - unpacked fresh on every boot - so /var/lib/sevyn/apps
 # lives in RAM unless it is bound to the persistent data disk. Bind
@@ -2428,7 +2523,14 @@ if [ -n "$DATA_MOUNTED" ]; then
   mkdir -p /data/sevyn/apps /var/lib/sevyn/apps
   if /bin/busybox mount -o bind /data/sevyn/apps /var/lib/sevyn/apps 2>/dev/null; then
     APPS_VOLATILE=0
-    echo "M7 init: apps dir persistent (/data/sevyn/apps)"
+    if [ "$BOOT_MODE" != "persistent" ]; then
+      # Live: apps install into the tmpfs for this session only
+      # (that is the point of Try); the volatile marker stays off
+      # so the loader allows it, and a reboot is clean again.
+      echo "LIVE init: apps dir on tmpfs (/data/sevyn/apps, this session only)"
+    else
+      echo "M7 init: apps dir persistent (/data/sevyn/apps)"
+    fi
   else
     echo "M7 init: WARNING apps dir bind-mount failed - installed apps will NOT survive a reboot"
   fi
@@ -3086,7 +3188,13 @@ chmod +x "$STAGE/init"
 # fail this build, never ship as an image with no way back in.
 grep -q "sevyn.recovery=1" "$STAGE/init" || { echo "error: staged init has no sevyn.recovery=1 entry (recovery console unreachable)" >&2; exit 1; }
 grep -q "SEVYN RECOVERY READY" "$STAGE/init" || { echo "error: staged init has no SEVYN RECOVERY READY marker (recovery console missing)" >&2; exit 1; }
-echo "Genesis init verified: sevyn.recovery=1 entry + recovery console present"
+# Try / Install / Portable (2026-12-15): the staged init must parse
+# sevyn.live and write the boot-mode marker — a stick whose Try
+# entry silently mounts persistent data is the bug this fixes.
+grep -q "sevyn.live=" "$STAGE/init" || { echo "error: staged init has no sevyn.live parsing (Try entry would not be clean)" >&2; exit 1; }
+grep -q "sevyn-boot-mode" "$STAGE/init" || { echo "error: staged init writes no /run/sevyn-boot-mode marker (installer cannot identify the boot stick in live mode)" >&2; exit 1; }
+grep -q "refusing by-label fallback" "$STAGE/init" || { echo "error: staged init lacks the pin-missing fail-loud path" >&2; exit 1; }
+echo "Genesis init verified: sevyn.recovery=1 entry + recovery console + sevyn.live boot modes present"
 
 # Initramfs compression is zstd -19, NOT gzip (2026-12-12): the
 # gzip -9 nightly reached 559.0 MiB and the GF65 updater refused it

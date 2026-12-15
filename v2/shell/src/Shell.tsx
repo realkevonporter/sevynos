@@ -127,6 +127,20 @@ function readSkip(): boolean {
   return raw.slice(nl + 1).trim() === "skip=1";
 }
 
+// Install intent (stick "Install SevynOS" GRUB entry): the entry
+// boots a clean live session with sevyn.install=1 on the cmdline;
+// `sevyn boot-mode` reports it as install=1 and the shell
+// auto-opens the Installer once the desktop mounts. Same output
+// shape as onboarding skip ("0\n" leading line, then key=value
+// lines). Fail-safe: anything unparseable reads as no intent, so
+// a normal boot never launches the Installer by mistake.
+function readInstallIntent(): boolean {
+  const raw = Sevyn.exec("sevyn boot-mode");
+  const nl = raw.indexOf("\n");
+  if (nl < 0) return false;
+  return /(^|\n)install=1(\n|$)/.test(raw.slice(nl + 1));
+}
+
 export function Shell(): React.ReactElement {
   const [launching, setLaunching] = React.useState<string | null>(null);
   // Menu bar + system menu (M5): the focused window, from the
@@ -344,6 +358,42 @@ export function Shell(): React.ReactElement {
       Sevyn.subscribeLockState();
     }
   }, []);
+  // Install intent: on an "Install SevynOS" boot, open the
+  // Installer as soon as the desktop is up (onboarding is skipped
+  // by the entry's sevyn.onboarding=0, so onboardingDone is true
+  // at mount; if a future entry ever runs onboarding first, this
+  // waits for it). appd may still be coming up when the shell
+  // mounts, so retry the launch for a few seconds instead of
+  // firing once into a not-ready appd. Runs at most once per
+  // session — closing the Installer must not reopen it.
+  const installIntentRef = React.useRef<boolean | null>(null);
+  if (installIntentRef.current === null) {
+    installIntentRef.current = readInstallIntent();
+  }
+  const installerLaunchedRef = React.useRef(false);
+  React.useEffect(() => {
+    if (!onboardingDone || !installIntentRef.current) return;
+    if (installerLaunchedRef.current) return;
+    installerLaunchedRef.current = true;
+    let attempts = 0;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const tryLaunch = (): void => {
+      attempts += 1;
+      if (Sevyn.launchApp("installer")) {
+        Sevyn.log("INSTALL intent: Installer auto-opened");
+        return;
+      }
+      if (attempts < 15) {
+        timer = setTimeout(tryLaunch, 1000);
+      } else {
+        Sevyn.log("INSTALL intent: Installer launch failed after retries");
+      }
+    };
+    tryLaunch();
+    return () => {
+      if (timer !== null) clearTimeout(timer);
+    };
+  }, [onboardingDone]);
   // Hourly time resync (#134 follow-up): the old time service
   // re-synced every hour (DEFAULT_RESYNC_INTERVAL_MS); the v2
   // image init only syncs once at boot, so the shell owns the
