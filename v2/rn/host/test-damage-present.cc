@@ -10,7 +10,14 @@
 //   5. full-damage fallback triggers: no previous frame, forced,
 //      background change, clip change, invalid op, area threshold;
 //   6. partial-present replay selection: ops intersecting the
-//      damage (plus clip ops) replay, distant ops do not.
+//      damage (plus clip ops) replay, distant ops do not;
+//   7. text bounds cover wrapped lines;
+//   8. removed/added ops damage their bounds;
+//   9. accumulated-damage ring (buffer-age blit plans): age 1
+//      blits current damage only, age 2/3 union the previous
+//      frames' damage, unknown/age-0/older-than-ring/oversized
+//      plans fall back to a fullscreen blit, ring wrap-around
+//      and clear (resize/invalidate) behave.
 //
 // The GL replay/scissor/blit wiring itself is proven by the
 // host-compile job and the GF65/Mac device proof, not here — the
@@ -268,6 +275,104 @@ int main() {
               d.rect == Rect{500 - pad, 400 - pad, 100 + 2 * pad,
                              80 + 2 * pad},
           "added op: new bounds damaged");
+  }
+
+  // 9. Accumulated-damage ring: the buffer-age blit plan. This is
+  // the Mac trail fix — a back buffer holding frame N-age must
+  // be repainted over the union of the last `age` damage rects,
+  // and anything the ring cannot prove plans fullscreen.
+  {
+    Rect surface{0, 0, kW, kH};
+    Rect d1{100, 100, 50, 50}; // frame N-2 damage
+    Rect d2{300, 100, 50, 50}; // frame N-1 damage
+    Rect d3{500, 100, 50, 50}; // frame N (current) damage
+    damage::History hist;
+    // Empty ring: only age 1 (back buffer = previous frame) may
+    // blit partial, and only the current rect.
+    damage::BlitPlan plan = hist.plan(d3, 1, kW, kH);
+    check(plan.partial && plan.rect == d3,
+          "ring: age 1 blits current damage only");
+    plan = hist.plan(d3, 2, kW, kH);
+    check(!plan.partial && plan.rect == surface,
+          "ring: age 2 with empty ring is fullscreen");
+    // Unknown age (-1: no extension / query failed) and age 0
+    // (contents undefined) never blit partial — swap-with-damage
+    // being present changes nothing here; it is not an input.
+    plan = hist.plan(d3, -1, kW, kH);
+    check(!plan.partial && plan.rect == surface,
+          "ring: unknown age is fullscreen");
+    plan = hist.plan(d3, 0, kW, kH);
+    check(!plan.partial && plan.rect == surface,
+          "ring: age 0 is fullscreen");
+    // Record two swapped frames, then plan the third.
+    hist.record(d1);
+    hist.record(d2);
+    check(hist.size() == 2, "ring: records swapped frames");
+    plan = hist.plan(d3, 1, kW, kH);
+    check(plan.partial && plan.rect == d3,
+          "ring: age 1 ignores older history");
+    plan = hist.plan(d3, 2, kW, kH);
+    check(plan.partial &&
+              plan.rect == damage::unionRect(d2, d3),
+          "ring: age 2 unions current + previous damage");
+    plan = hist.plan(d3, 3, kW, kH);
+    check(plan.partial &&
+              plan.rect ==
+                  damage::unionRect(damage::unionRect(d1, d2), d3),
+          "ring: age 3 unions current + two previous damages");
+    plan = hist.plan(d3, 4, kW, kH);
+    check(!plan.partial && plan.rect == surface,
+          "ring: age older than recorded history is fullscreen");
+    // A recorded full frame poisons any plan that reaches it:
+    // the union is the surface, so the blit is fullscreen.
+    damage::History afterFull;
+    afterFull.record(surface);
+    afterFull.record(d2);
+    plan = afterFull.plan(d3, 3, kW, kH);
+    check(!plan.partial && plan.rect == surface,
+          "ring: union reaching a full frame is fullscreen");
+    plan = afterFull.plan(d3, 2, kW, kH);
+    check(plan.partial && plan.rect == damage::unionRect(d2, d3),
+          "ring: plan not reaching the full frame stays partial");
+    // Accumulated rect past the area threshold: fullscreen is
+    // cheaper and just as correct.
+    damage::History big;
+    big.record(Rect{0, 0, kW, kH / 2});
+    plan = big.plan(Rect{0, kH / 2, kW, kH / 2}, 2, kW, kH);
+    check(!plan.partial && plan.rect == surface,
+          "ring: accumulated area past threshold is fullscreen");
+    // Ring wrap-around: capacity is bounded, the oldest rects
+    // fall out, and ages needing them go fullscreen while ages
+    // the ring still covers keep planning exact unions.
+    damage::History ring;
+    for (int i = 0; i < damage::kDamageHistoryCapacity + 2; i++)
+      ring.record(Rect{i * 10, 0, 10, 10});
+    check(ring.size() == damage::kDamageHistoryCapacity,
+          "ring: size caps at capacity");
+    Rect cur{1000, 500, 20, 20};
+    int newestX = (damage::kDamageHistoryCapacity + 1) * 10;
+    plan = ring.plan(cur, 2, kW, kH);
+    check(plan.partial &&
+              plan.rect ==
+                  damage::unionRect(Rect{newestX, 0, 10, 10}, cur),
+          "ring: wrap keeps the newest rect for age 2");
+    plan = ring.plan(cur, damage::kDamageHistoryCapacity + 1, kW, kH);
+    check(plan.partial, "ring: max covered age stays partial");
+    plan = ring.plan(cur, damage::kDamageHistoryCapacity + 2, kW, kH);
+    check(!plan.partial && plan.rect == surface,
+          "ring: age beyond capacity is fullscreen");
+    // Clear (resize / remap / invalidate): history from another
+    // size or swapchain must not seed a plan.
+    ring.clear();
+    check(ring.size() == 0, "ring: clear empties the history");
+    plan = ring.plan(cur, 2, kW, kH);
+    check(!plan.partial && plan.rect == surface,
+          "ring: after clear, age 2 is fullscreen again");
+    // Degenerate inputs never plan partial.
+    plan = hist.plan(Rect{}, 1, kW, kH);
+    check(!plan.partial, "ring: empty current damage is not partial");
+    plan = hist.plan(d3, 1, 0, 0);
+    check(!plan.partial, "ring: zero surface is not partial");
   }
 
   if (failures) {

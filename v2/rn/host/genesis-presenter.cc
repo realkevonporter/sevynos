@@ -432,8 +432,12 @@ bool GenesisPresenter::init(wl_display* display, wl_surface* surface,
   }
   eglSwapInterval(dpy, 1);
   // Damage-limited present: probe the partial-blit capabilities
-  // (see the member notes in the header). Absence is not an error —
-  // the blit simply stays fullscreen from the retained FBO.
+  // (see the member notes in the header). Buffer-age is what arms
+  // a partial blit (via the accumulated-damage ring);
+  // swap-with-damage only reports the blitted region to the
+  // driver. Absence of either is not an error — without
+  // buffer-age the blit simply stays fullscreen from the
+  // retained FBO.
   {
     const char* exts = eglQueryString(dpy, EGL_EXTENSIONS);
     std::string ext = exts ? exts : "";
@@ -725,6 +729,11 @@ void GenesisPresenter::invalidateDamage() {
   retainedValid_ = false;
   forceFullNext_ = true;
   damageClipActive_ = false;
+  // Rects recorded against another size/surface/swapchain say
+  // nothing about this back buffer — the accumulated-damage ring
+  // restarts empty, so the next partial blit needs a known age
+  // the ring can actually cover (else fullscreen).
+  damageHistory_.clear();
 }
 
 void GenesisPresenter::resize(int width, int height) {
@@ -1081,7 +1090,11 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
   // Bounded damage/frame-timing logging (at most one line per 5 s
   // while frames flow): partial vs full vs skipped counts, mean
   // damage area as a share of the surface, mean present wall time
-  // (swap wait included — that is the number the drag feels).
+  // (swap wait included — that is the number the drag feels), the
+  // buffer-age histogram, and partial-vs-full gamma blit counts.
+  // The histogram is the device proof of swapchain depth: age 1
+  // (GF65 fast release) vs age 2-3 (Mac HD 4000 / second output
+  // holding buffers) is exactly the split behind the trail bug.
   auto logDamageStats = [&](long long now) {
     if (damageLogLastMs_ == 0) {
       damageLogLastMs_ = now;
@@ -1098,10 +1111,17 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
     double avgMs =
         statFrames_ > 0 ? (double)statPresentMs_ / (double)statFrames_ : 0;
     logLine("GENESIS damage partial=%lld full=%lld skipped=%lld "
-            "avg-area=%.1f%% avg-present=%.1fms",
-            statPartial_, statFull_, statSkipped_, areaPct, avgMs);
+            "avg-area=%.1f%% avg-present=%.1fms "
+            "age0=%lld age1=%lld age2=%lld age3=%lld age4+=%lld "
+            "age-unknown=%lld blit-partial=%lld blit-full=%lld",
+            statPartial_, statFull_, statSkipped_, areaPct, avgMs,
+            statAge0_, statAge1_, statAge2_, statAge3_, statAge4Plus_,
+            statAgeUnknown_, statBlitPartial_, statBlitFull_);
     statPartial_ = statFull_ = statSkipped_ = 0;
     statDamageArea_ = statPresentMs_ = statFrames_ = 0;
+    statAge0_ = statAge1_ = statAge2_ = statAge3_ = 0;
+    statAge4Plus_ = statAgeUnknown_ = 0;
+    statBlitPartial_ = statBlitFull_ = 0;
     damageLogLastMs_ = now;
   };
   // Damage diff against the last swapped frame. Empty damage is a
@@ -1405,32 +1425,52 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
   glUseProgram(0);
   glBindTexture(GL_TEXTURE_2D, 0);
   glBindBuffer(GL_ARRAY_BUFFER, 0);
+  // Buffer age of the back buffer we are about to swap into:
+  // which presented frame it still holds (EGL_EXT_buffer_age).
+  // Queried on every present (full frames too — the histogram
+  // must show the machine's real swapchain depth, not only the
+  // partial frames). -1 = unknown (no extension / query failed);
+  // 0 = contents undefined. Both plan a fullscreen blit.
+  int bufferAge = -1;
+  if (bufferAgeFn_) {
+    EGLint age = 0;
+    // EGL_BUFFER_AGE_EXT.
+    if (eglQuerySurface((EGLDisplay)eglDisplay_,
+                        (EGLSurface)eglSurface_, 0x313D, &age) &&
+        age >= 0)
+      bufferAge = (int)age;
+  }
   // L2 gamma: encode the linear frame back to sRGB for the window
   // surface. The blit is a 1:1 quad with NEAREST sampling (no
   // filtering) and flipped V (the FBO's row 0 is the bottom of the
-  // frame; the quad's top edge samples v=1). On a partial present
-  // the blit covers only the damage rect when the platform
-  // guarantees the rest of the back buffer: swap-with-damage, or
-  // buffer-age 1 (the back buffer already holds the previous
-  // frame). With neither guarantee the blit stays fullscreen from
-  // the retained FBO — a partial blit into an undefined back
-  // buffer would show garbage outside the damage.
+  // frame; the quad's top edge samples v=1).
+  //
+  // Partial-blit rule (Mac trail/alternation fix, 2026-12-14):
+  // the blit may cover less than the fullscreen ONLY by the
+  // accumulated-damage plan for the back buffer's age — age 1
+  // blits this frame's damage, age 2 the union of this and the
+  // previous frame's damage, and so on (damage::History).
+  // eglSwapBuffersWithDamage NEVER arms a partial blit: it is a
+  // hint about the changed region and does not guarantee the
+  // back buffer outside the rect holds the previous frame — at
+  // age 2-3 (HD 4000 presenting slowly, a second output holding
+  // buffers) the old `swapWithDamage || ageOne` rule committed
+  // frame N-2/N-3 pixels everywhere outside the rect, which is
+  // the alternating blank/content window and the accumulating
+  // cursor trail Kevon filmed. The GF65 releases fast enough to
+  // get age 1, so it was accidentally correct there. Unknown
+  // age, age 0, an age older than the ring, a full-damage frame,
+  // or an accumulated rect past the area threshold all blit
+  // fullscreen from the retained FBO — the op replay into the
+  // FBO stays damage-limited either way.
   bool partialBlit = false;
+  damage::Rect blitRect{0, 0, width_, height_};
   if (linear) {
-    damage::Rect blitRect{0, 0, width_, height_};
     if (partial) {
-      bool ageOne = false;
-      if (bufferAgeFn_) {
-        EGLint age = 0;
-        // EGL_BUFFER_AGE_EXT.
-        if (eglQuerySurface((EGLDisplay)eglDisplay_,
-                            (EGLSurface)eglSurface_, 0x313D, &age))
-          ageOne = age == 1;
-      }
-      if (swapWithDamageFn_ || ageOne) {
-        blitRect = dmg.rect;
-        partialBlit = true;
-      }
+      damage::BlitPlan plan =
+          damageHistory_.plan(dmg.rect, bufferAge, width_, height_);
+      blitRect = plan.rect;
+      partialBlit = plan.partial;
     }
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glViewport(0, 0, width_, height_);
@@ -1470,9 +1510,17 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
   if (partialBlit && swapWithDamageFn_) {
     using SwapWithDamageFn =
         EGLBoolean (*)(EGLDisplay, EGLSurface, const EGLint*, EGLint);
-    // EGL damage rects use a bottom-left origin (glScissor space).
-    EGLint rects[4] = {dmg.rect.x, height_ - dmg.rect.y1(), dmg.rect.w,
-                       dmg.rect.h};
+    // Tell the driver the region actually blitted — the
+    // ACCUMULATED rect, not just this frame's damage: the pixels
+    // between the two rects were rewritten too, and the driver
+    // must not treat them as preserved-from-before. (The
+    // wl_surface damage the caller recorded stays this frame's
+    // damage — against the last committed frame, that is the
+    // region that changed; the committed buffer itself is now
+    // correct everywhere.) EGL damage rects use a bottom-left
+    // origin (glScissor space).
+    EGLint rects[4] = {blitRect.x, height_ - blitRect.y1(), blitRect.w,
+                       blitRect.h};
     swapped = reinterpret_cast<SwapWithDamageFn>(swapWithDamageFn_)(
                   dpy, surf, rects, 1) == EGL_TRUE;
   } else {
@@ -1496,6 +1544,15 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
   hasPrev_ = true;
   forceFullNext_ = false;
   retainedValid_ = linear;
+  // Record this frame's damage for future accumulated blits —
+  // only now, after the swap actually committed it (a failed
+  // swap invalidates and clears the ring instead). The legacy
+  // direct path has no retained FBO to blit from, so its frames
+  // clear the ring rather than seed plans they cannot serve.
+  if (linear)
+    damageHistory_.record(dmg.rect);
+  else
+    damageHistory_.clear();
   statFrames_++;
   statDamageArea_ += dmg.rect.area();
   statPresentMs_ += nowMs() - presentStartMs;
@@ -1503,6 +1560,24 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
     statFull_++;
   else
     statPartial_++;
+  if (bufferAge < 0)
+    statAgeUnknown_++;
+  else if (bufferAge == 0)
+    statAge0_++;
+  else if (bufferAge == 1)
+    statAge1_++;
+  else if (bufferAge == 2)
+    statAge2_++;
+  else if (bufferAge == 3)
+    statAge3_++;
+  else
+    statAge4Plus_++;
+  if (linear) {
+    if (partialBlit)
+      statBlitPartial_++;
+    else
+      statBlitFull_++;
+  }
   logDamageStats(nowMs());
   presents_++;
   long long now = nowMs();

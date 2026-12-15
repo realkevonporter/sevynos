@@ -75,9 +75,20 @@ namespace sevyn {
 //     ops intersecting the damage are replayed, in original order,
 //     under a scissor equal to the damage — painter's algorithm
 //     reproduced exactly inside the dirty rect, untouched pixels
-//     outside it. The gamma blit and the wl_surface damage are
-//     limited to the same rect where the platform allows it (see
-//     present() in the .cc for the swap-behaviour rules).
+//     outside it. The wl_surface damage is that same rect (the
+//     region that changed against the last committed frame). The
+//     gamma blit into the EGL back buffer is a different question:
+//     that buffer may hold a frame several swaps old, so the blit
+//     covers the ACCUMULATED damage for its buffer age (see
+//     History below), and falls back to fullscreen whenever the
+//     age is unknown or older than the recorded history.
+//     eglSwapBuffersWithDamage is only a hint about which region
+//     changed — it never guarantees the back buffer outside the
+//     rect holds the previous frame, so it must never arm a
+//     partial blit by itself (Mac cursor-trail/alternation bug,
+//     2026-12-14: age 2-3 buffers kept frame N-2/N-3 pixels
+//     outside the rect; the GF65's fast release gave age 1 and
+//     was accidentally correct).
 //
 // This namespace is header-only and GL-free so the unit test
 // (test-damage-present.cc) drives the exact code the presenter and
@@ -296,6 +307,84 @@ inline bool opIntersectsDamage(const DrawOp& op, Rect dirty) {
     return true;
   return intersects(opBounds(op, kEffectPadPx), dirty);
 }
+
+// ------------------------------------------------------------------
+// Accumulated damage for the EGL back buffer (buffer-age ring).
+//
+// EGL_EXT_buffer_age reports how many presented frames ago the
+// current back buffer's contents were drawn: age 1 = the previous
+// frame, age 2 = the frame before that, and so on; age 0 (or no
+// extension / a failed query) = contents undefined. To turn a
+// back buffer holding frame N-age into frame N, the blit must
+// repaint every pixel that changed in between — the union of the
+// last `age` frame-to-frame damage rects (the current frame's
+// damage plus the previous age-1 recorded ones). Anything less
+// leaves stale pixels from the old frame standing outside the
+// rect: alternating blank/content windows and a cursor trail
+// that accumulates per rotating buffer.
+//
+// History is a fixed ring of the most recent swapped frames'
+// damage rects. The plan is partial only when the age is known
+// and the ring still holds every rect the union needs; unknown
+// age, age 0, an age older than the ring, or an accumulated rect
+// past the area threshold all plan a fullscreen blit from the
+// retained FBO (the op replay into the FBO stays damage-limited
+// either way — that is the expensive part the damage path saves).
+// Invalidation (resize, remap, detach, context loss) clears the
+// ring: rects from another size/surface say nothing about this
+// back buffer.
+constexpr int kDamageHistoryCapacity = 8;
+
+struct BlitPlan {
+  Rect rect;        // region of the retained FBO to blit
+  bool partial = false; // false = fullscreen blit (rect = surface)
+};
+
+class History {
+ public:
+  void clear() {
+    count_ = 0;
+    next_ = 0;
+  }
+  int size() const { return count_; }
+
+  // Record one swapped frame's damage rect (already clipped to
+  // the surface; a full frame records the whole surface).
+  void record(Rect r) {
+    ring_[next_] = r;
+    next_ = (next_ + 1) % kDamageHistoryCapacity;
+    if (count_ < kDamageHistoryCapacity)
+      count_++;
+  }
+
+  // Plan the blit for a frame whose own damage is `current`,
+  // into a back buffer of the given age (<= 0 = unknown).
+  BlitPlan plan(Rect current, int age, int width, int height) const {
+    Rect surface{0, 0, width, height};
+    if (width <= 0 || height <= 0 || current.empty())
+      return BlitPlan{surface, false};
+    // Age k needs the previous k-1 rects; without them the union
+    // would miss a frame's changes — fullscreen, never guess.
+    if (age < 1 || age - 1 > count_)
+      return BlitPlan{surface, false};
+    Rect accumulated = current;
+    for (int i = 1; i < age; i++) {
+      int idx = (next_ - i + kDamageHistoryCapacity) %
+                kDamageHistoryCapacity;
+      accumulated = unionRect(accumulated, ring_[idx]);
+    }
+    accumulated = clipRect(accumulated, width, height);
+    if (accumulated.empty() || accumulated == surface ||
+        accumulated.area() * 100 > surface.area() * kFullAreaPercent)
+      return BlitPlan{surface, false};
+    return BlitPlan{accumulated, true};
+  }
+
+ private:
+  Rect ring_[kDamageHistoryCapacity];
+  int count_ = 0; // valid entries, capped at capacity
+  int next_ = 0;  // next write slot; most recent is next_-1
+};
 
 } // namespace damage
 
@@ -537,22 +626,35 @@ class GenesisPresenter {
   bool damageClipActive_ = false;
   damage::Result lastDamage_;
   bool lastPresentSkipped_ = false;
-  // Partial-blit capability, probed at init: swap-with-damage
-  // (EGL_KHR/EXT_swap_buffers_with_damage) lets the driver keep
-  // everything outside the damage; buffer-age (EGL_EXT_buffer_age)
-  // reporting age 1 says the back buffer already holds the
-  // previous frame. With neither, the window back buffer outside
-  // a partial blit would be undefined, so the blit stays
-  // fullscreen from the retained FBO (the op replay — the
-  // expensive part — is still damage-limited, and the
-  // wl_surface damage still tells the compositor the truth).
+  // Partial-blit capability, probed at init. Buffer-age
+  // (EGL_EXT_buffer_age) is the ONLY thing that may arm a partial
+  // gamma blit: it says which presented frame the back buffer
+  // still holds, and damageHistory_ turns that age into the
+  // accumulated rect that must be repainted (damage::History).
+  // Swap-with-damage (EGL_KHR/EXT_swap_buffers_with_damage) is
+  // used only to TELL the driver the blitted region once a
+  // partial blit is already proven safe by age — as a hint it
+  // guarantees nothing about the pixels outside the rect, and
+  // arming a partial blit on it alone was the Mac trail bug.
+  // Unknown age (no extension, query failure, age 0) or an age
+  // older than the ring keeps the blit fullscreen from the
+  // retained FBO; the op replay — the expensive part — is still
+  // damage-limited, and the wl_surface damage still tells the
+  // compositor the truth.
   void* swapWithDamageFn_ = nullptr;
   void* bufferAgeFn_ = nullptr;
+  damage::History damageHistory_;
   // Bounded damage/frame-timing logging: aggregates since the
   // last log line, emitted at most every 5 s while frames flow.
+  // The age histogram (0/1/2/3/4+/unknown) and partial-vs-full
+  // blit counts are what prove on device which swapchain depth a
+  // machine actually runs (GF65 age 1 vs Mac age 2-3).
   long long damageLogLastMs_ = 0;
   long long statPartial_ = 0, statFull_ = 0, statSkipped_ = 0;
   long long statDamageArea_ = 0, statPresentMs_ = 0, statFrames_ = 0;
+  long long statAge0_ = 0, statAge1_ = 0, statAge2_ = 0;
+  long long statAge3_ = 0, statAge4Plus_ = 0, statAgeUnknown_ = 0;
+  long long statBlitPartial_ = 0, statBlitFull_ = 0;
 };
 
 } // namespace sevyn
