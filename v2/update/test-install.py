@@ -30,7 +30,10 @@ Coverage:
     /data on the internal disk still pick the removable stick
     (even when its ESP is not partition 1), the install target
     is excluded from the scan, and a scan that finds nothing
-    reports every device checked + why it was rejected
+    reports every device checked + why it was rejected; a
+    readable ESP missing the pair lists its root contents,
+    while an ESP that cannot be read at all is rejected as a
+    mount/read failure, never as missing files
   - status: installed / dual-boot reporting
 
 Run: python3 v2/update/test-install.py
@@ -780,9 +783,14 @@ def main():
 
         # Nothing usable: the error names every device scanned and
         # why it was rejected — never the old bare generic line.
+        # The ESP is readable and genuinely lacks the initramfs,
+        # so the rejection says "missing" AND lists the root
+        # contents that prove it (2026-12-14 MacBook failure: a
+        # mount failure used to read exactly like this).
         d_broken = build_live_disk("broken-esp.img", [
             (64, ESP_TYPE, "vfat", "SEVYNESP",
-             {"/vmlinuz": b"lonely-kernel\n"}),
+             {"/vmlinuz": b"lonely-kernel\n",
+              "/marker.txt": b"marker\n"}),
         ])
         d_target3 = build_disk("scan-target3.img", "windows-free")
         e = scan_env([d_broken, d_target3], [d_broken], d_broken)
@@ -794,6 +802,56 @@ def main():
               "rejected: /initramfs.cpio.gz missing" in r.stderr and
               "skipped (install target)" in r.stderr and
               "(boot ESP not found)" not in r.stderr,
+              f"rc={r.returncode} out={r.stdout[:200]} "
+              f"err={r.stderr[:600]}")
+        check("live-ESP missing-file rejection lists ESP root "
+              "contents and does not claim a mount/read failure",
+              "ESP root contents:" in r.stderr and
+              "marker.txt" in r.stderr and
+              "vmlinuz" in r.stderr and
+              "mount/read failed" not in r.stderr,
+              f"rc={r.returncode} err={r.stderr[:600]}")
+
+        # An ESP that cannot be read at all (SEVYNESP label on a
+        # non-FAT filesystem: mdir fails on the image, the same
+        # rejection a failed vfat mount takes on a real disk)
+        # must be logged as a mount/read failure with the error,
+        # never as missing files — presence is unknown. The
+        # target is reused: the failed pre-flight wrote nothing.
+        d_unreadable = build_live_disk("unreadable-esp.img", [
+            (64, ESP_TYPE, "ext4", "SEVYNESP", {}),
+        ])
+        e = scan_env([d_unreadable, d_target3], [d_unreadable],
+                     d_unreadable)
+        r = run([str(sevyn), "install", "install", "--disk",
+                 str(d_target3), "--yes"], env=e)
+        check("live-ESP unreadable ESP is a mount/read failure, "
+              "not missing files, root contents unavailable",
+              r.returncode != 0 and
+              "rejected: ESP mount/read failed "
+              "(not missing files)" in r.stderr and
+              "mdir" in r.stderr and
+              "ESP root contents unavailable" in r.stderr and
+              "missing at ESP root" not in r.stderr,
+              f"rc={r.returncode} out={r.stdout[:200]} "
+              f"err={r.stderr[:600]}")
+
+        # A readable but empty ESP: both files missing, and the
+        # listing says so — distinct from a populated ESP and
+        # from an unreadable one.
+        d_empty_esp = build_live_disk("empty-esp.img", [
+            (64, ESP_TYPE, "vfat", "SEVYNESP", {}),
+        ])
+        e = scan_env([d_empty_esp, d_target3], [d_empty_esp],
+                     d_empty_esp)
+        r = run([str(sevyn), "install", "install", "--disk",
+                 str(d_target3), "--yes"], env=e)
+        check("live-ESP empty ESP lists (empty) root contents",
+              r.returncode != 0 and
+              "rejected: /vmlinuz /initramfs.cpio.gz missing "
+              "at ESP root" in r.stderr and
+              "ESP root contents: (empty)" in r.stderr and
+              "mount/read failed" not in r.stderr,
               f"rc={r.returncode} out={r.stdout[:200]} "
               f"err={r.stderr[:600]}")
 

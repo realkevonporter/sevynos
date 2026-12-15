@@ -17584,6 +17584,82 @@ static int inst_run_quiet(char **argv)
     return -1;
 }
 
+/* Run a command capturing stdout+stderr merged (mount/mdir error
+ * text is the evidence a rejection log needs; inst_run_quiet
+ * discards it). Returns the exit code, or -1 on spawn failure;
+ * *out gets a malloc'd NUL-terminated capture capped at 64 KiB. */
+static int inst_run_capture_all(char **argv, char **out)
+{
+    *out = calloc(1, 1);
+    if (!*out)
+        return -1;
+    int pipefd[2];
+    if (pipe(pipefd) != 0)
+        return -1;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        close(pipefd[0]);
+        dup2(pipefd[1], STDOUT_FILENO);
+        dup2(pipefd[1], STDERR_FILENO);
+        close(pipefd[1]);
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    close(pipefd[1]);
+    size_t cap = 65536, len = 0;
+    char *buf = malloc(cap);
+    if (!buf) {
+        close(pipefd[0]);
+        return -1;
+    }
+    for (;;) {
+        if (len + 4096 >= cap)
+            break;
+        ssize_t n = read(pipefd[0], buf + len, 4096);
+        if (n <= 0)
+            break;
+        len += (size_t)n;
+    }
+    close(pipefd[0]);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    buf[len] = '\0';
+    free(*out);
+    *out = buf;
+    if (WIFEXITED(status))
+        return WEXITSTATUS(status);
+    return -1;
+}
+
+/* Flatten captured command output to one log line: whitespace
+ * runs become single spaces, ends trimmed. A rejection is read
+ * off a photo of the installer screen, so one line per device. */
+static void inst_flatten(char *dst, size_t cap, const char *src)
+{
+    size_t n = 0;
+    int pending_space = 0;
+    if (cap == 0)
+        return;
+    for (const char *p = src ? src : ""; *p; p++) {
+        if (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') {
+            pending_space = n > 0;
+            continue;
+        }
+        if (pending_space && n + 1 < cap)
+            dst[n++] = ' ';
+        pending_space = 0;
+        if (n + 1 < cap)
+            dst[n++] = *p;
+    }
+    dst[n] = '\0';
+}
+
 /* Trim leading/trailing whitespace in place. */
 static void inst_trim(char *s)
 {
@@ -17688,19 +17764,52 @@ static int inst_blkid(const inst_disk *d, const inst_part *p)
  * such check, so on real disks the installer mounts the FAT
  * partition and uses plain file calls. Image files keep mtools
  * (no geometry there, and the host tests cannot mount). */
-static int inst_mount_vfat(const char *dev, const char *mnt, int ro)
+/* Mount a vfat partition, capturing WHY it failed. A mount
+ * failure is not evidence any file is missing — the live-ESP
+ * scan (2026-12-14 MacBook installer failure) reported a boot
+ * stick whose ESP root holds the kernel pair as "/vmlinuz
+ * /initramfs.cpio.gz missing at ESP root" because this error
+ * was swallowed and collapsed into the same 0 as a genuinely
+ * absent file. On failure err (when given) carries the mount
+ * command, its exit code, and its stderr on one line. */
+static int inst_mount_vfat_diag(const char *dev, const char *mnt, int ro,
+                                char *err, size_t errcap)
 {
-    if (mkdir(mnt, 0755) != 0 && errno != EEXIST)
+    if (err && errcap > 0)
+        err[0] = '\0';
+    if (mkdir(mnt, 0755) != 0 && errno != EEXIST) {
+        if (err)
+            snprintf(err, errcap, "mkdir %s failed: %s (errno %d)",
+                     mnt, strerror(errno), errno);
         return -1;
+    }
     char *m_ro[] = {"/bin/busybox", "mount", "-t", "vfat", "-o", "ro",
                     (char *)dev, (char *)mnt, NULL};
     char *m_rw[] = {"/bin/busybox", "mount", "-t", "vfat",
                     (char *)dev, (char *)mnt, NULL};
-    if (inst_run_quiet(ro ? m_ro : m_rw) != 0) {
+    char *out = NULL;
+    int rc = inst_run_capture_all(ro ? m_ro : m_rw, &out);
+    if (rc != 0) {
+        if (err) {
+            char flat[512];
+            inst_flatten(flat, sizeof(flat), out);
+            snprintf(err, errcap,
+                     "busybox mount -t vfat%s %s on %s failed "
+                     "rc=%d%s%s",
+                     ro ? " -o ro" : "", dev, mnt, rc,
+                     flat[0] ? ": " : "", flat);
+        }
+        free(out);
         rmdir(mnt);
         return -1;
     }
+    free(out);
     return 0;
+}
+
+static int inst_mount_vfat(const char *dev, const char *mnt, int ro)
+{
+    return inst_mount_vfat_diag(dev, mnt, ro, NULL, 0);
 }
 
 static void inst_umount(const char *mnt)
@@ -19254,7 +19363,11 @@ static int inst_esp_copy(inst_part_io *io, char **srcs, int nsrcs,
  * therefore resolve to the stick even when /data came up on the
  * internal disk, and an ESP that is not partition 1 still counts.
  * Every scanned device and rejection reason is printed, so a
- * failure says what was seen instead of guessing. The scan
+ * failure says what was seen instead of guessing. A candidate
+ * whose ESP cannot be mounted/read is rejected as a mount/read
+ * failure with the captured error — never as missing files,
+ * which is reserved for a readable ESP whose root listing
+ * (printed on the same line) lacks the pair. The scan
  * retries a few times for slow USB enumeration. Host tests drive
  * the same scan against image files via
  * SEVYN_INSTALL_LIVE_ESP_DISKS (colon-separated disk list) and
@@ -19295,6 +19408,143 @@ static int inst_env_list_has(const char *name, const char *value)
     return 0;
 }
 
+static int inst_cmp_name(const void *a, const void *b)
+{
+    return strcasecmp((const char *)a, (const char *)b);
+}
+
+/* "EFI/, marker.txt, vmlinuz" — sorted, one line, truncated
+ * with ", ..." rather than overflowing the log line. */
+static void inst_format_root_list(char names[][256], int n, char *out,
+                                  size_t cap)
+{
+    if (cap == 0)
+        return;
+    if (n == 0) {
+        snprintf(out, cap, "(empty)");
+        return;
+    }
+    qsort(names, (size_t)n, sizeof(names[0]), inst_cmp_name);
+    size_t len = 0;
+    out[0] = '\0';
+    for (int i = 0; i < n; i++) {
+        size_t need = strlen(names[i]) + (i > 0 ? 2 : 0);
+        if (len + need + 6 >= cap) {
+            snprintf(out + len, cap - len, ", ...");
+            return;
+        }
+        if (i > 0) {
+            memcpy(out + len, ", ", 2);
+            len += 2;
+        }
+        memcpy(out + len, names[i], strlen(names[i]) + 1);
+        len += strlen(names[i]);
+    }
+}
+
+/* Probe one live-ESP candidate for the kernel pair WITHOUT
+ * collapsing "could not read the ESP" into "files missing"
+ * (inst_fat_has returns 0 for both, which is how a mount
+ * failure on the boot stick read as missing files).
+ *
+ * Returns 0 when the ESP was read: has_k/has_i say whether
+ * /vmlinuz and /initramfs.cpio.gz are at the root, and detail
+ * lists the root contents so a rejection photo shows what IS
+ * there. Returns -1 when the ESP could not be read at all:
+ * detail carries the mount (real disk) or mdir (image file)
+ * failure, and has_k/has_i are meaningless. */
+static int inst_live_esp_probe(const inst_disk *d, const inst_part *p,
+                               int *has_k, int *has_i, char *detail,
+                               size_t cap)
+{
+    char names[64][256];
+    int n = 0;
+    *has_k = 0;
+    *has_i = 0;
+    if (cap > 0)
+        detail[0] = '\0';
+    if (!d->is_file) {
+        char dev[256];
+        inst_part_path(d->disk, p->num, dev, sizeof(dev));
+        char mnt[256];
+        snprintf(mnt, sizeof(mnt), "/tmp/sevyn-live-esp-mnt-%d",
+                 (int)getpid());
+        char err[768];
+        if (inst_mount_vfat_diag(dev, mnt, 1, err, sizeof(err)) != 0) {
+            snprintf(detail, cap, "%s", err);
+            return -1;
+        }
+        DIR *dir = opendir(mnt);
+        if (!dir) {
+            snprintf(detail, cap,
+                     "mounted %s but reading its ESP root %s "
+                     "failed: %s (errno %d)",
+                     dev, mnt, strerror(errno), errno);
+            inst_umount(mnt);
+            return -1;
+        }
+        struct dirent *e;
+        while ((e = readdir(dir)) != NULL && n < 64) {
+            if (strcmp(e->d_name, ".") == 0 ||
+                strcmp(e->d_name, "..") == 0)
+                continue;
+            char host[PATH_MAX];
+            snprintf(host, sizeof(host), "%s/%.240s", mnt, e->d_name);
+            struct stat st;
+            int is_dir = stat(host, &st) == 0 && S_ISDIR(st.st_mode);
+            snprintf(names[n], sizeof(names[0]), "%.240s%s", e->d_name,
+                     is_dir ? "/" : "");
+            n++;
+        }
+        closedir(dir);
+        char host[PATH_MAX];
+        snprintf(host, sizeof(host), "%s/vmlinuz", mnt);
+        *has_k = inst_is_file(host);
+        snprintf(host, sizeof(host), "%s/initramfs.cpio.gz", mnt);
+        *has_i = inst_is_file(host);
+        inst_umount(mnt);
+        inst_format_root_list(names, n, detail, cap);
+        return 0;
+    }
+    /* Image file (host tests): list the root first. If mdir
+     * cannot read the filesystem at all that is a read failure,
+     * not missing files; only once the listing succeeds does a
+     * failed per-file mdir mean the file is genuinely absent. */
+    char esp[512];
+    inst_esp_arg(d, p, esp, sizeof(esp));
+    char *argv[] = {"mdir", "-b", "-i", esp, "::/", NULL};
+    char *out = NULL;
+    int rc = inst_run_capture_all(argv, &out);
+    if (rc != 0) {
+        char flat[512];
+        inst_flatten(flat, sizeof(flat), out);
+        snprintf(detail, cap, "mdir -b -i %s ::/ failed rc=%d%s%s",
+                 esp, rc, flat[0] ? ": " : "", flat);
+        free(out);
+        return -1;
+    }
+    char *save = NULL;
+    char *line = strtok_r(out, "\n", &save);
+    while (line && n < 64) {
+        inst_trim(line);
+        const char *name = line;
+        if (name[0] == ':' && name[1] == ':')
+            name += 2;
+        if (name[0] == '/')
+            name++;
+        if (name[0]) {
+            snprintf(names[n], sizeof(names[0]), "%.240s", name);
+            n++;
+        }
+        line = strtok_r(NULL, "\n", &save);
+    }
+    free(out);
+    *has_k = inst_fat_has(d, p, "::/vmlinuz");
+    *has_i = inst_fat_has(d, p, "::/initramfs.cpio.gz");
+    inst_format_root_list(names, n, detail, cap);
+    return 0;
+}
+
 /* Copy /vmlinuz + /initramfs.cpio.gz off a candidate ESP into a
  * fresh temp dir. Real disk: mount vfat read-only and cp (mtools
  * cannot open NVMe partition devices — see inst_mount_vfat).
@@ -19323,7 +19573,13 @@ static int inst_live_copy_pair(const inst_disk *d, const inst_part *p,
         char mnt[256];
         snprintf(mnt, sizeof(mnt), "/tmp/sevyn-live-esp-%d",
                  (int)getpid());
-        if (inst_mount_vfat(dev, mnt, 1) == 0) {
+        char err[768];
+        if (inst_mount_vfat_diag(dev, mnt, 1, err, sizeof(err)) != 0) {
+            fprintf(stderr,
+                    "live-esp: ESP mount failed copying the kernel "
+                    "+ initramfs from %s (not missing files): %s\n",
+                    dev, err);
+        } else {
             char k[PATH_MAX], i[PATH_MAX];
             snprintf(k, sizeof(k), "%s/vmlinuz", mnt);
             snprintf(i, sizeof(i), "%s/initramfs.cpio.gz", mnt);
@@ -19426,18 +19682,36 @@ static int inst_live_scan_once(const char *exclude_disk, char *tmpdir,
                          p->num);
             else
                 inst_part_path(disk, p->num, dev, sizeof(dev));
-            int has_k = inst_fat_has(&d, p, "::/vmlinuz");
-            int has_i = inst_fat_has(&d, p, "::/initramfs.cpio.gz");
-            if (!has_k || !has_i) {
+            int has_k = 0, has_i = 0;
+            char detail[2048];
+            if (inst_live_esp_probe(&d, p, &has_k, &has_i, detail,
+                                    sizeof(detail)) != 0) {
+                /* The ESP could not be read at all. Say so —
+                 * never "missing": whether the pair is present
+                 * is unknown until the mount/read works. */
                 fprintf(stderr,
                         "live-esp scan: %s label=%s removable=%s "
-                        "data-disk=%s rejected: %s%s missing at ESP "
-                        "root\n",
+                        "data-disk=%s rejected: ESP mount/read "
+                        "failed (not missing files): %s; ESP root "
+                        "contents unavailable\n",
                         dev, p->label[0] ? p->label : "(none)",
                         d.removable ? "yes" : "no",
-                        is_data_disk ? "yes" : "no",
-                        has_k ? "" : "/vmlinuz ",
-                        has_i ? "" : "/initramfs.cpio.gz");
+                        is_data_disk ? "yes" : "no", detail);
+                continue;
+            }
+            if (!has_k || !has_i) {
+                char missing[64];
+                snprintf(missing, sizeof(missing), "%s%s%s",
+                         has_k ? "" : "/vmlinuz",
+                         (!has_k && !has_i) ? " " : "",
+                         has_i ? "" : "/initramfs.cpio.gz");
+                fprintf(stderr,
+                        "live-esp scan: %s label=%s removable=%s "
+                        "data-disk=%s rejected: %s missing at ESP "
+                        "root; ESP root contents: %s\n",
+                        dev, p->label[0] ? p->label : "(none)",
+                        d.removable ? "yes" : "no",
+                        is_data_disk ? "yes" : "no", missing, detail);
                 continue;
             }
             /* Prefer the live medium over an identical-label
