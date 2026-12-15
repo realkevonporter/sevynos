@@ -128,6 +128,8 @@
  *   sevyn net dns <host>        resolve a name through the guest DNS
  *   sevyn net announce          announce the link state to statusd
  *                               (wifi on/off; init calls this at boot)
+ *   sevyn net wired renew       DHCP on the wired interface now
+ *                               (carrier wait + lease round)
  *   sevyn screenshot            capture the full screen to Pictures
  *                               (/data/Pictures/Screenshot <date> at
  *                               <time>.png), print path=<...>, and
@@ -523,6 +525,11 @@ static void print_usage(FILE *f)
             "  sevyn net resume            post-resume recovery: wifi\n"
             "                              reassociate + DHCP renew +\n"
             "                              announce (best-effort)\n"
+            "  sevyn net wired renew [iface]\n"
+            "                              DHCP on the wired interface\n"
+            "                              now (waits bounded for\n"
+            "                              carrier; cable-after-boot\n"
+            "                              recovery by hand)\n"
             "  sevyn net wifi scan         scan for wireless networks\n"
             "  sevyn net wifi status       association state, SSID,\n"
             "                              address\n"
@@ -13540,6 +13547,205 @@ static int dhcp_renew_iface(const char *iface)
     return dhcp_rc;
 }
 
+/* ------------------------------------------------------------------ */
+/* net wired — ethernet DHCP by hand (2026-12-15, Mac ethernet).      */
+/*                                                                    */
+/* Init's link monitor DHCPs on wired carrier-up automatically;      */
+/* this verb is the manual path (and the diagnostic): it names the   */
+/* wired interface and its carrier state plainly, waits bounded for  */
+/* negotiation, and runs the shared lease round. Before this there   */
+/* was no wired verb at all — a cable plugged in after boot had no   */
+/* recovery short of rebooting with it already in.                   */
+/* ------------------------------------------------------------------ */
+
+static int wired_name(const char *name)
+{
+    return strncmp(name, "eth", 3) == 0 ||
+           strncmp(name, "enp", 3) == 0 ||
+           strncmp(name, "eno", 3) == 0 ||
+           strncmp(name, "ens", 3) == 0 ||
+           strncmp(name, "enx", 3) == 0;
+}
+
+/* Carrier on <iface>: 1 up, 0 down, -1 unknown/no such interface.
+ * Trust the carrier file when the driver reports it (tg3: 0 with
+ * no cable, 1 once negotiated); drivers that do not report it
+ * fall back to operstate, where "unknown" counts as up (virtual
+ * devices) — the same rule as init's iface_carrier_up and
+ * first_up_iface. SEVYN_SYS_CLASS_NET is the test hook. */
+static int iface_carrier(const char *iface)
+{
+    char path[256];
+    snprintf(path, sizeof(path), "%s/%s/carrier",
+             env_or("SEVYN_SYS_CLASS_NET", "/sys/class/net"), iface);
+    char *carrier = read_file_cap(path, 32);
+    if (carrier) {
+        int up = strcmp(carrier, "1") == 0;
+        free(carrier);
+        return up;
+    }
+    snprintf(path, sizeof(path), "%s/%s/operstate",
+             env_or("SEVYN_SYS_CLASS_NET", "/sys/class/net"), iface);
+    char *state = read_file_cap(path, 32);
+    if (!state)
+        return -1;
+    int up = strcmp(state, "up") == 0 ||
+             strcmp(state, "unknown") == 0;
+    free(state);
+    return up;
+}
+
+/* First wired interface in /sys/class/net, preferring one with
+ * carrier, alphabetical within each class so the choice is
+ * deterministic. Wireless entries are excluded even when their
+ * name looks wired (USB wifi can enumerate as enx*). */
+static int wired_iface(char *name, size_t cap)
+{
+    DIR *d = opendir(env_or("SEVYN_SYS_CLASS_NET", "/sys/class/net"));
+    if (!d)
+        return 0;
+    char best[IFNAMSIZ] = "";
+    int best_carrier = -1;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (!wired_name(e->d_name))
+            continue;
+        char wpath[512];
+        snprintf(wpath, sizeof(wpath), "%s/%s/wireless",
+                 env_or("SEVYN_SYS_CLASS_NET", "/sys/class/net"),
+                 e->d_name);
+        struct stat st;
+        if (stat(wpath, &st) == 0)
+            continue;
+        int carrier = iface_carrier(e->d_name);
+        if (best[0] == '\0' || carrier > best_carrier ||
+            (carrier == best_carrier &&
+             strcmp(e->d_name, best) < 0)) {
+            if (snprintf(best, sizeof(best), "%s", e->d_name) >=
+                (int)sizeof(best))
+                continue;
+            best_carrier = carrier;
+        }
+    }
+    closedir(d);
+    if (best[0] == '\0')
+        return 0;
+    snprintf(name, cap, "%s", best);
+    return 1;
+}
+
+/* The IPv4 address on <iface>, or 0 when it has none. */
+static int iface_ipv4(const char *iface, char *addr, size_t cap)
+{
+    struct ifaddrs *ifa = NULL;
+    if (getifaddrs(&ifa) != 0)
+        return 0;
+    int found = 0;
+    for (struct ifaddrs *p = ifa; p; p = p->ifa_next) {
+        if (!p->ifa_name || !p->ifa_addr)
+            continue;
+        if (strcmp(p->ifa_name, iface) != 0)
+            continue;
+        if (p->ifa_addr->sa_family != AF_INET)
+            continue;
+        struct sockaddr_in *sin = (struct sockaddr_in *)p->ifa_addr;
+        inet_ntop(AF_INET, &sin->sin_addr, addr, (socklen_t)cap);
+        found = 1;
+        break;
+    }
+    freeifaddrs(ifa);
+    return found;
+}
+
+/* Wait bounded for carrier on <iface> (gigabit negotiation takes
+ * seconds after the cable lands). SEVYN_WIRED_CARRIER_WAIT_S is a
+ * test hook; the image default is 10 s. Returns the final carrier
+ * state (iface_carrier's 1/0/-1). */
+static int wired_wait_carrier(const char *iface)
+{
+    int wait_s = 10;
+    const char *override = getenv("SEVYN_WIRED_CARRIER_WAIT_S");
+    if (override && override[0]) {
+        wait_s = atoi(override);
+        if (wait_s < 0)
+            wait_s = 0;
+        if (wait_s > 60)
+            wait_s = 60;
+    }
+    int carrier = iface_carrier(iface);
+    for (int i = 0; carrier == 0 && i < wait_s; i++) {
+        sleep(1);
+        carrier = iface_carrier(iface);
+    }
+    return carrier;
+}
+
+/* `sevyn net wired renew [iface]` — DHCP on the wired interface
+ * now. Plain verdicts: no wired hardware, no carrier (cable /
+ * router LAN port), no lease, or the leased address. */
+static int cmd_net_wired_renew(const char *want)
+{
+    char iface[IFNAMSIZ] = "";
+    if (want) {
+        if (strlen(want) >= sizeof(iface) ||
+            iface_carrier(want) < 0) {
+            fprintf(stderr, "error: no such interface %s\n", want);
+            return 1;
+        }
+        snprintf(iface, sizeof(iface), "%s", want);
+    } else if (!wired_iface(iface, sizeof(iface))) {
+        printf("wired: unavailable (no wired interface)\n");
+        return 1;
+    }
+    printf("wired: interface %s\n", iface);
+    fflush(stdout);
+    /* Administratively up first: a down interface never
+     * negotiates carrier. Best-effort (the ioctl helper is
+     * generic despite its wifi name). */
+    wifi_iface_set_up(iface, 1);
+    int carrier = wired_wait_carrier(iface);
+    if (carrier == 0) {
+        fprintf(stderr,
+                "error: no carrier on %s — check the cable is in "
+                "the laptop and a router LAN port (not WAN), "
+                "then retry `sevyn net wired renew`\n",
+                iface);
+        return 1;
+    }
+    printf("wired: carrier %s on %s, requesting DHCP lease\n",
+           carrier > 0 ? "up" : "unknown", iface);
+    fflush(stdout);
+    int dhcp_rc = dhcp_renew_iface(iface);
+    if (dhcp_rc != 0) {
+        fprintf(stderr,
+                "error: DHCP on %s got no lease (udhcpc exit %d "
+                "after retry) — carrier is up, so check the "
+                "router/DHCP server on that port\n",
+                iface, dhcp_rc);
+        return 1;
+    }
+    char addr[INET_ADDRSTRLEN] = "";
+    int have_addr = iface_ipv4(iface, addr, sizeof(addr));
+    printf("wired: DHCP lease renewed on %s address %s\n", iface,
+           have_addr && addr[0] ? addr : "unknown");
+    /* Tray agrees with reality; a down statusd is logged by
+     * cmd_net_announce and does not fail the renewal. */
+    cmd_net_announce();
+    return 0;
+}
+
+static int cmd_net_wired(int argc, char **argv)
+{
+    if (argc < 4)
+        return usage();
+    if (strcmp(argv[3], "renew") == 0) {
+        if (argc > 5)
+            return usage();
+        return cmd_net_wired_renew(argc == 5 ? argv[4] : NULL);
+    }
+    return usage();
+}
+
 static int cmd_net_wifi_connect(int argc, char **argv)
 {
     if (argc < 5 || argc > 6)
@@ -14532,9 +14738,12 @@ static int cmd_net_wifi(int argc, char **argv)
  * the supplicant is alive (it may have died across the suspend),
  * reassociate when not already COMPLETED (reconnect as the
  * fallback verb), wait bounded for association, then renew DHCP
- * on the wifi interface. When wifi yields no association but a
- * wired interface is up with an address, renew DHCP there
- * instead. Finally announce the link state to statusd so the
+ * on the wifi interface. When wifi yields no lease, renew DHCP
+ * on the wired interface — including one with carrier but no
+ * address yet (the old fallback required an existing address, so
+ * a cable plugged in before suspend, or a lease lost while
+ * asleep, was silently skipped). Finally announce the link
+ * state to statusd so the
  * tray agrees with reality. Reuses the connect path's helpers
  * (wifi_current / dhcp_renew_iface / cmd_net_announce) — no
  * parallel wifi logic. */
@@ -14609,20 +14818,32 @@ static int cmd_net_resume(void)
         }
     }
     if (!dhcp_done) {
-        /* Wired fallback: an up non-wifi interface with an address
-         * is the active link — renew its lease (it may have
-         * expired while asleep). No such interface is fine. */
+        /* Wired fallback: renew DHCP on the wired interface
+         * whether or not it already has an address — carrier is
+         * the gate, not an existing lease. Every outcome is
+         * logged; nothing is silently skipped. */
         char name[IFNAMSIZ] = "";
-        char addr[INET_ADDRSTRLEN] = "";
-        if (first_up_iface(name, sizeof(name), addr, sizeof(addr)) &&
-            strcmp(name, iface) != 0) {
-            int dhcp_rc = dhcp_renew_iface(name);
-            if (dhcp_rc == 0)
-                printf("net resume: DHCP lease renewed on %s\n", name);
-            else
-                printf("net resume: DHCP on %s got no lease "
-                       "(udhcpc exit %d)\n",
-                       name, dhcp_rc);
+        if (!wired_iface(name, sizeof(name))) {
+            printf("net resume: no wired interface\n");
+        } else {
+            wifi_iface_set_up(name, 1);
+            int carrier = wired_wait_carrier(name);
+            if (carrier == 0) {
+                printf("net resume: wired %s has no carrier "
+                       "(cable?), skipping DHCP\n",
+                       name);
+            } else {
+                int dhcp_rc = dhcp_renew_iface(name);
+                if (dhcp_rc == 0) {
+                    printf("net resume: DHCP lease renewed on %s\n",
+                           name);
+                    dhcp_done = 1;
+                } else {
+                    printf("net resume: DHCP on %s got no lease "
+                           "(udhcpc exit %d)\n",
+                           name, dhcp_rc);
+                }
+            }
         }
     }
     /* Announce whatever the link state now is; a down statusd is
@@ -16306,6 +16527,9 @@ static int cmd_net(int argc, char **argv)
     }
     if (strcmp(argv[2], "wifi") == 0) {
         return cmd_net_wifi(argc, argv);
+    }
+    if (strcmp(argv[2], "wired") == 0) {
+        return cmd_net_wired(argc, argv);
     }
     if (strcmp(argv[2], "fetch") == 0) {
         return cmd_net_fetch(argc, argv);

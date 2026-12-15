@@ -154,7 +154,9 @@
 #   is decompressed at stage time so the guest never depends on
 #   the kernel's zstd firmware support.
 # - Network: DHCP via busybox udhcpc on the first non-lo interface
-#   that gets a lease (ethernet-named first, wifi last). The
+#   that gets a lease (ethernet-named first, wifi last), plus a
+#   wired link monitor (carrier wait at boot, DHCP on link-up,
+#   retry with backoff, renewal at lease half-life). The
 #   hardcoded slirp resolv.conf stays as a fallback for the
 #   no-DHCP case. In QEMU slirp's DHCP serves the same 10.0.2.15
 #   the static config used, so the QEMU path is unchanged.
@@ -1800,13 +1802,36 @@ done
 # DHCP script for busybox udhcpc (M7): on `bound` (and `renew`)
 # configure the address + route + resolv.conf from the offer.
 # busybox udhcpc passes $interface, $ip, $subnet, $router, $dns
-# (space-separated) as environment variables.
+# (space-separated) and $lease (seconds) as environment variables.
+# Wired DHCP retry (2026-12-15, Mac ethernet): a lease also records
+# its expiry in /run/udhcpc-<iface>.lease ("<expiry-epoch>
+# <lease-seconds>") so init's link monitor can renew before expiry
+# instead of the old single boot-time pass expiring silently, and
+# `deconfig` keeps a still-valid address (a renewal round starts
+# with deconfig — clearing a live lease there would drop the
+# network if the renewal then failed).
 cat >"$STAGE/etc/udhcpc.script" <<'UDHCPC_EOF'
 #!/bin/busybox sh
 case "$1" in
   bound|renew)
     /bin/busybox ifconfig "$interface" "$ip" netmask "$subnet" up
-    for r in $router; do /bin/busybox route add default gw "$r" 2>/dev/null; done
+    # Replace this interface's default route(s), never stack a
+    # stale gateway ahead of the new one (cable moved to another
+    # router: the old default would win). Bounded: at most a few
+    # defaults can exist; stop when route del reports none left.
+    _n=0
+    while [ "$_n" -lt 4 ] && /bin/busybox route del default dev "$interface" 2>/dev/null; do
+      _n=$((_n + 1))
+    done
+    for r in $router; do /bin/busybox route add default gw "$r" dev "$interface" 2>/dev/null; done
+    _lease="${lease:-3600}"
+    case "$_lease" in ''|*[!0-9]*) _lease=3600;; esac
+    [ "$_lease" -gt 0 ] || _lease=3600
+    _now=$(/bin/busybox date +%s 2>/dev/null || echo 0)
+    case "$_now" in ''|*[!0-9]*) _now=0;; esac
+    if [ "$_now" -gt 0 ]; then
+      printf '%s %s\n' "$((_now + _lease))" "$_lease" > "/run/udhcpc-$interface.lease" 2>/dev/null || true
+    fi
     : > /etc/resolv.conf
     for d in $dns; do printf 'nameserver %s\n' "$d" >> /etc/resolv.conf; done
     # Fallback public resolvers (GF65, 2026-11-24: the ISP DNS
@@ -1825,7 +1850,25 @@ case "$1" in
     done
     ;;
   deconfig)
-    /bin/busybox ifconfig "$interface" 0.0.0.0
+    # Keep a still-valid lease's address: udhcpc runs deconfig at
+    # the start of a renewal round, and clearing there would drop
+    # a working network if the renewal then got no answer. An
+    # expired (or unknown) lease clears as before.
+    _expiry=0
+    if [ -f "/run/udhcpc-$interface.lease" ]; then
+      read _expiry _rest < "/run/udhcpc-$interface.lease" 2>/dev/null || _expiry=0
+      case "$_expiry" in ''|*[!0-9]*) _expiry=0;; esac
+    fi
+    _now=$(/bin/busybox date +%s 2>/dev/null || echo 0)
+    case "$_now" in ''|*[!0-9]*) _now=0;; esac
+    if [ "$_expiry" -le "$_now" ]; then
+      /bin/busybox ifconfig "$interface" 0.0.0.0
+      rm -f "/run/udhcpc-$interface.lease" 2>/dev/null || true
+    fi
+    ;;
+  leasefail|nak)
+    # No lease this round. A still-valid address stays (see
+    # deconfig); init's monitor retries with backoff.
     ;;
 esac
 UDHCPC_EOF
@@ -2614,43 +2657,220 @@ echo "BT init: bluetoothd started @ $(cut -d" " -f1 /proc/uptime)s"
 echo "BT init: bluealsad started (a2dp-source)"
 /usr/local/bin/sevyn bt agent >/data/logs/bluetooth-agent.log 2>&1 &
 echo "BT init: pairing agent started"
-# Network for the updater + the browser: DHCP (M7). udhcpc runs on
-# the first non-lo interface that gets a lease — ethernet-named
-# interfaces first (eth0 in QEMU, enp* on the GF65's wired LAN),
-# wifi last (an unassociated wifi interface never answers DHCP),
-# anything else after that. In QEMU slirp's DHCP serves the same
-# 10.0.2.15 the old static config used, so the QEMU path is
-# unchanged. If no interface gets a lease the staged resolv.conf
-# (slirp DNS) stays as the fallback and the boot continues without
-# a network (the updater degrades). Loopback first: code-server
-# serves on 127.0.0.1 and the serving checks connect to it — without
-# `lo` up, 127.0.0.1 is unreachable even though the server is
-# listening (the M4 local-run failure mode).
+# Network for the updater + the browser: DHCP (M7), with wired
+# link-up retry + lease renewal (2026-12-15, Mac ethernet: the
+# cable gave no internet because DHCP was a single boot-time pass
+# — plug in after boot, or slow gigabit negotiation, and no lease
+# was ever requested again; `udhcpc -q` also meant no renewal, so
+# a lease could expire mid-session). Now: interfaces are brought
+# up, boot waits bounded for wired carrier, the boot pass leases
+# as before, and a background monitor watches wired carrier
+# transitions (cable in -> DHCP, cable moved -> revalidate),
+# retries a missing address with backoff, and renews before the
+# recorded lease expiry (udhcpc.script writes /run/udhcpc-*.lease).
+# Wifi stays on the connect/resume DHCP path (a second client
+# racing wpa_supplicant association would fight `net wifi
+# connect`). In QEMU slirp's DHCP serves the same 10.0.2.15 the
+# old static config used, so the QEMU path is unchanged. If no
+# interface gets a lease the staged resolv.conf stays as the
+# fallback and the boot continues; the monitor keeps trying wired.
+# Loopback first: code-server serves on 127.0.0.1 and the serving
+# checks connect to it — without `lo` up, 127.0.0.1 is unreachable
+# even though the server is listening (the M4 local-run failure).
 /bin/busybox ifconfig lo 127.0.0.1 up 2>/dev/null && echo "M4 init: lo up" || echo "M4 init: lo up failed (code-server checks will fail)"
+mkdir -p /run/sevyn-net /data/logs 2>/dev/null
+if [ -d /data/logs ]; then NET_LOG=/data/logs/sevyn-net.log; else NET_LOG=/tmp/sevyn-net.log; fi
+net_log() {
+  # Transition/attempt lines only, file-bounded: a flapping cable
+  # or a dead DHCP server must not fill the disk.
+  printf '%s net: %s\n' "$(/bin/busybox date +%s 2>/dev/null || echo 0)" "$*" >>"$NET_LOG" 2>/dev/null || true
+  _sz=0
+  [ -f "$NET_LOG" ] && _sz=$(/bin/busybox wc -c <"$NET_LOG" 2>/dev/null || echo 0)
+  case "$_sz" in ''|*[!0-9]*) _sz=0;; esac
+  if [ "$_sz" -gt 65536 ]; then
+    /bin/busybox tail -n 200 "$NET_LOG" >/tmp/.sevyn-net.log 2>/dev/null && mv /tmp/.sevyn-net.log "$NET_LOG" 2>/dev/null || true
+  fi
+}
+iface_is_wired() {
+  case "$1" in eth*|enp*|eno*|ens*|enx*) [ ! -d "/sys/class/net/$1/wireless" ];; *) return 1;; esac
+}
+iface_carrier_up() {
+  # Trust the carrier file when the driver reports it (tg3 on the
+  # Mac: 0 with no cable, 1 once negotiated). Drivers that do not
+  # report carrier fall back to operstate, where "unknown" counts
+  # as up (virtual devices) — the first_up_iface rule in sevyn.c.
+  if [ -r "/sys/class/net/$1/carrier" ]; then
+    [ "$(cat "/sys/class/net/$1/carrier" 2>/dev/null)" = "1" ]
+    return
+  fi
+  case "$(cat "/sys/class/net/$1/operstate" 2>/dev/null)" in up|unknown) return 0;; *) return 1;; esac
+}
+iface_addr() {
+  /bin/busybox ifconfig "$1" 2>/dev/null | sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p'
+}
+dhcp_try() {
+  _sz=0
+  [ -f /tmp/udhcpc.log ] && _sz=$(/bin/busybox wc -c </tmp/udhcpc.log 2>/dev/null || echo 0)
+  case "$_sz" in ''|*[!0-9]*) _sz=0;; esac
+  [ "$_sz" -gt 65536 ] && : >/tmp/udhcpc.log
+  /bin/busybox udhcpc -i "$1" -s /etc/udhcpc.script -q -t 3 -T 2 -n >>/tmp/udhcpc.log 2>&1
+}
+lease_renew_at() {
+  # Echo the epoch at which the recorded lease should be renewed
+  # (half-life), or 0 when no lease is recorded.
+  _expiry=0; _lease=0
+  if [ -f "/run/udhcpc-$1.lease" ]; then
+    read _expiry _lease < "/run/udhcpc-$1.lease" 2>/dev/null || { _expiry=0; _lease=0; }
+    case "$_expiry" in ''|*[!0-9]*) _expiry=0;; esac
+    case "$_lease" in ''|*[!0-9]*) _lease=0;; esac
+  fi
+  if [ "$_expiry" -gt 0 ] && [ "$_lease" -gt 0 ]; then
+    echo $((_expiry - _lease / 2))
+  else
+    echo 0
+  fi
+}
+# Wired link monitor: carrier transitions, missing-address retry
+# with backoff (5s doubling to 60s), and renewal at lease
+# half-life. State per interface in /run/sevyn-net/<iface>.state
+# ("carrier next-try failures force"): force is set on a
+# down->up transition so a cable moved to a different router
+# revalidates instead of keeping a stale address/gateway.
+sevyn_net_monitor() {
+  while true; do
+    sleep 2
+    _now=$(/bin/busybox date +%s 2>/dev/null || echo 0)
+    case "$_now" in ''|*[!0-9]*) _now=0;; esac
+    [ "$_now" -gt 0 ] || continue
+    for iface in $(ls /sys/class/net/ 2>/dev/null | grep -v '^lo$'); do
+      iface_is_wired "$iface" || continue
+      /bin/busybox ifconfig "$iface" up 2>/dev/null || true
+      _state="/run/sevyn-net/$iface.state"
+      _carrier=0; iface_carrier_up "$iface" && _carrier=1
+      if [ -f "$_state" ]; then
+        read _prev _next _fails _force < "$_state" 2>/dev/null || { _prev=$_carrier; _next=0; _fails=0; _force=0; }
+      else
+        # First sight (boot, or a USB ethernet appearing): adopt
+        # the current carrier without a forced round — a missing
+        # address below still triggers DHCP.
+        _prev=$_carrier; _next=0; _fails=0; _force=0
+      fi
+      case "$_prev" in 0|1) ;; *) _prev=$_carrier;; esac
+      case "$_next" in ''|*[!0-9]*) _next=0;; esac
+      case "$_fails" in ''|*[!0-9]*) _fails=0;; esac
+      case "$_force" in 0|1) ;; *) _force=0;; esac
+      if [ "$_carrier" != "$_prev" ]; then
+        if [ "$_carrier" = "1" ]; then
+          net_log "wired $iface carrier up"
+          _force=1; _next=0; _fails=0
+        else
+          net_log "wired $iface carrier down"
+          _force=0; _next=0; _fails=0
+        fi
+      fi
+      if [ "$_carrier" = "1" ] && [ "$_now" -ge "$_next" ]; then
+        _addr=$(iface_addr "$iface")
+        _want=""; _reason=""
+        if [ "$_force" = "1" ]; then
+          _want=1; _reason="link-up"
+        elif [ -z "$_addr" ]; then
+          _want=1; _reason="no-address"
+        else
+          _renew=$(lease_renew_at "$iface")
+          if [ "$_renew" -gt 0 ] && [ "$_now" -ge "$_renew" ]; then
+            _want=1; _reason="renewal"
+          fi
+        fi
+        if [ -n "$_want" ]; then
+          _had_addr="$_addr"
+          if dhcp_try "$iface"; then
+            _addr=$(iface_addr "$iface")
+            net_log "wired $iface DHCP lease ${_addr:-unknown} ($_reason)"
+            _fails=0; _next=0; _force=0
+            /usr/local/bin/sevyn net announce >>"$NET_LOG" 2>&1 || true
+            if [ -z "$_had_addr" ]; then
+              # Network arrived after boot: the boot clock sync
+              # had nothing to sync against.
+              ( /usr/local/bin/sevyn time sync >>"$NET_LOG" 2>&1 || true ) &
+            fi
+          else
+            _fails=$((_fails + 1))
+            _delay=5; _i=1
+            while [ "$_i" -lt "$_fails" ] && [ "$_delay" -lt 60 ]; do
+              _delay=$((_delay * 2)); _i=$((_i + 1))
+            done
+            [ "$_delay" -gt 60 ] && _delay=60
+            _next=$((_now + _delay))
+            net_log "wired $iface DHCP no lease ($_reason, attempt $_fails, retry in ${_delay}s)"
+          fi
+        fi
+      fi
+      printf '%s %s %s %s\n' "$_carrier" "$_next" "$_fails" "$_force" >"$_state" 2>/dev/null || true
+    done
+  done
+}
+# Bring every interface up first: a wired interface left
+# administratively down never negotiates carrier, so DHCP on it
+# can only fail (a candidate Mac ethernet fault on its own).
+for iface in $(ls /sys/class/net/ 2>/dev/null | grep -v '^lo$'); do
+  /bin/busybox ifconfig "$iface" up 2>/dev/null || true
+done
+# Bounded carrier wait at boot: gigabit negotiation takes seconds
+# after the interface comes up; the old pass asked DHCP once,
+# immediately, and gave up. Six seconds covers negotiation; a
+# cable plugged in later is the monitor's job, so boot never
+# waits on an empty port beyond this.
+WIRED_ANY=""; WIRED_CARRIER=""
+for iface in $(ls /sys/class/net/ 2>/dev/null | grep -v '^lo$'); do
+  if iface_is_wired "$iface"; then
+    WIRED_ANY="$WIRED_ANY $iface"
+    iface_carrier_up "$iface" && WIRED_CARRIER="$WIRED_CARRIER $iface"
+  fi
+done
+if [ -n "$WIRED_ANY" ] && [ -z "$WIRED_CARRIER" ]; then
+  echo "M7 init: wired$WIRED_ANY present, waiting up to 6s for carrier"
+  _waited=0
+  while [ "$_waited" -lt 12 ] && [ -z "$WIRED_CARRIER" ]; do
+    sleep 0.5; _waited=$((_waited + 1))
+    for iface in $WIRED_ANY; do
+      iface_carrier_up "$iface" && WIRED_CARRIER="$WIRED_CARRIER $iface"
+    done
+  done
+  if [ -n "$WIRED_CARRIER" ]; then
+    echo "M7 init: wired carrier up on$WIRED_CARRIER"
+    net_log "boot wired carrier up on$WIRED_CARRIER"
+  else
+    echo "M7 init: no wired carrier (cable?) - monitor will DHCP on link-up"
+    net_log "boot no wired carrier on$WIRED_ANY (monitor watching)"
+  fi
+fi
 IFACES=""
 for iface in $(ls /sys/class/net/ 2>/dev/null | grep -v '^lo$'); do
-  case "$iface" in eth*|enp*|eno*|enx*) IFACES="$IFACES $iface";; esac
+  case "$iface" in eth*|enp*|eno*|ens*|enx*) iface_carrier_up "$iface" && IFACES="$IFACES $iface";; esac
 done
 for iface in $(ls /sys/class/net/ 2>/dev/null | grep -v '^lo$'); do
   case "$iface" in wlan*|wlp*) IFACES="$IFACES $iface";; esac
 done
 for iface in $(ls /sys/class/net/ 2>/dev/null | grep -v '^lo$'); do
-  case "$iface" in eth*|enp*|eno*|enx*|wlan*|wlp*) ;; *) IFACES="$IFACES $iface";; esac
+  case "$iface" in eth*|enp*|eno*|ens*|enx*|wlan*|wlp*) ;; *) IFACES="$IFACES $iface";; esac
 done
 DHCP_OK=""
 for iface in $IFACES; do
-  if /bin/busybox udhcpc -i "$iface" -s /etc/udhcpc.script -q -t 3 -T 2 -n >/tmp/udhcpc.log 2>&1; then
+  if dhcp_try "$iface"; then
     # The leased address is not on the console anywhere else (`sevyn
     # net status` prints it to the Terminal window, not the serial
     # log), so echo it here — the check asserts it, and a human
     # reading the boot log on the GF65 sees the address.
-    DHCP_ADDR=$(/bin/busybox ifconfig "$iface" 2>/dev/null | sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p')
+    DHCP_ADDR=$(iface_addr "$iface")
     echo "M7 init: DHCP lease on $iface (${DHCP_ADDR:-unknown})"
+    net_log "boot DHCP lease on $iface (${DHCP_ADDR:-unknown})"
     DHCP_OK="$iface"
     break
   fi
 done
-[ -n "$DHCP_OK" ] || echo "M7 init: no DHCP lease (continuing without a network)"
+[ -n "$DHCP_OK" ] || echo "M7 init: no DHCP lease (continuing without a network; wired monitor retrying)"
+sevyn_net_monitor &
+echo "M7 init: sevyn-net-monitor started (wired link-up DHCP + lease renewal)"
 # Update daemon first among the services: it records the boot attempt
 # for the booted slot before Genesis or the shell can fail, and marks
 # the slot good once the shell reaches READY.
@@ -3194,6 +3414,11 @@ grep -q "SEVYN RECOVERY READY" "$STAGE/init" || { echo "error: staged init has n
 grep -q "sevyn.live=" "$STAGE/init" || { echo "error: staged init has no sevyn.live parsing (Try entry would not be clean)" >&2; exit 1; }
 grep -q "sevyn-boot-mode" "$STAGE/init" || { echo "error: staged init writes no /run/sevyn-boot-mode marker (installer cannot identify the boot stick in live mode)" >&2; exit 1; }
 grep -q "refusing by-label fallback" "$STAGE/init" || { echo "error: staged init lacks the pin-missing fail-loud path" >&2; exit 1; }
+# Wired DHCP retry (2026-12-15): the staged init must carry the
+# link monitor — without it a cable plugged in after boot never
+# gets a lease (the Mac ethernet fault).
+grep -q "sevyn-net-monitor started" "$STAGE/init" || { echo "error: staged init has no wired link monitor (cable-after-boot would never DHCP)" >&2; exit 1; }
+grep -q "lease_renew_at" "$STAGE/init" || { echo "error: staged init has no DHCP lease renewal" >&2; exit 1; }
 echo "Genesis init verified: sevyn.recovery=1 entry + recovery console + sevyn.live boot modes present"
 
 # Initramfs compression is zstd -19, NOT gzip (2026-12-12): the
