@@ -34,6 +34,16 @@ Coverage:
     readable ESP missing the pair lists its root contents,
     while an ESP that cannot be read at all is rejected as a
     mount/read failure, never as missing files
+  - wipe-any-format (2026-12-15): explicit-confirm whole-disk
+    erase for MBR (NTFS primary + logical ext4), whole-disk
+    ext4/LUKS filesystems, Apple Partition Map, corrupt GPT,
+    hybrid MBR/GPT, and GPT with unknown-GUID/LUKS partitions —
+    probe names format+contents, auto refuses naming the erase
+    path, whole plan names every destroyed partition, install
+    lands GPT + ESP + data with old signatures cleared and no
+    chainload entries for destroyed OSes; a 40-partition GPT
+    is fully probed (auto plan protects all 40, whole plan
+    destroys all 40); portable on an MBR stick wipes it
   - status: installed / dual-boot reporting
 
 Run: python3 v2/update/test-install.py
@@ -410,15 +420,20 @@ def main():
         # in memory — the installer must not be fooled).
         d_mbr = build_disk("mbr.img", "mbr")
         r = sevyn_install("probe", "--disk", str(d_mbr))
-        check("probe MBR disk reports no GPT but a size",
+        check("probe MBR disk reports format + contents, no GPT",
               "disk-gpt: no" in r.stdout and
-              "disk-size-mb: 6144" in r.stdout,
-              r.stdout[:300])
+              "disk-format: mbr" in r.stdout and
+              "MBR partition table, 1 partition(s)" in r.stdout and
+              "disk-size-mb: 6144" in r.stdout and
+              "disk-free-mb: 0" in r.stdout,
+              r.stdout[:400])
         r = sevyn_install("plan", "--disk", str(d_mbr),
                           "--target", "whole", expect=0)
-        check("plan --target whole on an MBR disk is whole-disk",
+        check("plan --target whole on an MBR disk names the "
+              "destroyed MBR partition",
               "mode: whole-disk" in r.stdout and
-              "destroyed: none (non-GPT" in r.stdout,
+              "destroyed: 1" in r.stdout and
+              "destroyed-detail: 1" in r.stdout,
               r.stdout[:400])
 
         # --- installer v2: plan modes ---
@@ -675,6 +690,145 @@ def main():
         check("Mac-wipe data partition carries the slot layout",
               state is not None and b'"active": "A"' in state,
               (state or b"")[:200])
+
+
+        # --- wipe any format (2026-12-15) ---
+        # Kevon: "Allow me to wipe any drive format." Every
+        # format below must probe with its format + contents
+        # named, refuse auto (installing beside a table that is
+        # not a fully-read GPT is never safe), plan whole naming
+        # what it destroys, and install whole landing a clean
+        # GPT + ESP + data with the old signatures cleared.
+        wipe_cases = [
+            # layout, probe needles, destroyed needle,
+            # detail needles
+            ("mbr-ntfs-logical",
+             ["disk-format: mbr", "OldWindows", "OldLinux",
+              "disk-windows: yes", "disk-linux: yes"],
+             "destroyed: 1 5 6", ["ntfs", "ext4"]),
+            ("superfloppy-ext4",
+             ["disk-format: filesystem",
+              'ext4 filesystem "WHOLEEXT"'],
+             "destroyed: none", ["WHOLEEXT"]),
+            ("superfloppy-luks",
+             ["disk-format: filesystem", "crypto_LUKS"],
+             "destroyed: none", ["crypto_LUKS"]),
+            ("apm-hfs",
+             ["disk-format: apm", "Apple partition map",
+              "disk-macos: yes"],
+             "destroyed: 1", ["Apple_HFS", "Macintosh HD"]),
+            ("corrupt-gpt",
+             ["disk-format: corrupt-gpt",
+              "disk-incomplete: yes", "damaged GPT"],
+             "could not be fully read", ["damaged GPT"]),
+            ("hybrid-mbr-gpt",
+             ["disk-format: hybrid-mbr-gpt",
+              "disk-incomplete: yes"],
+             "destroyed: 1", ["MBR 0x07"]),
+            ("gpt-unknown-luks",
+             ["disk-format: gpt", "crypto_LUKS",
+              "12345678-1234-1234-1234-1234567890AB"],
+             "destroyed: 1 2 3", ["Mystery", "crypto_LUKS",
+                                  "OldRoot"]),
+        ]
+        for layout, probe_needles, destroyed_needle, \
+                detail_needles in wipe_cases:
+            disk = build_disk(f"wipe-{layout}.img", layout,
+                              extra=["--empty-mb", "6144"])
+            r = sevyn_install("probe", "--disk", str(disk))
+            check(f"probe {layout} names format + contents",
+                  all(n in r.stdout for n in probe_needles) and
+                  (layout == "gpt-unknown-luks" or
+                   "disk-free-mb: 0" in r.stdout),
+                  r.stdout[:500])
+            if layout == "mbr-ntfs-logical":
+                # Portable on an MBR stick must wipe it, never
+                # create GPT partitions over the MBR data.
+                r = run([str(sevyn), "install", "plan", "--disk",
+                         str(disk), "--target", "portable"],
+                        env=env_usb)
+                check("plan portable on an MBR stick is a wipe",
+                      r.returncode == 0 and
+                      "mode: portable" in r.stdout and
+                      "wipe: yes" in r.stdout and
+                      "destroyed: 1 5 6" in r.stdout,
+                      r.stdout[:400] + r.stderr[:200])
+            if layout != "gpt-unknown-luks":
+                r = sevyn_install("plan", "--disk", str(disk),
+                                  expect=1)
+                check(f"plan auto on {layout} refuses, names "
+                      f"the erase path",
+                      "--target whole" in r.stderr,
+                      r.stdout[:200] + r.stderr[:300])
+            r = sevyn_install("plan", "--disk", str(disk),
+                              "--target", "whole", expect=0)
+            check(f"plan whole on {layout} names what it destroys",
+                  "mode: whole-disk" in r.stdout and
+                  "wipe: yes" in r.stdout and
+                  destroyed_needle in r.stdout and
+                  all(n in r.stdout for n in detail_needles) and
+                  "protected: none" in r.stdout and
+                  "grub: SevynOS\n" in r.stdout,
+                  r.stdout[:600])
+            r = sevyn_install("install", "--disk", str(disk),
+                              "--target", "whole", "--yes",
+                              expect=0)
+            check(f"install whole on {layout} succeeds, "
+                  f"signatures cleared",
+                  "install: ok" in r.stdout and
+                  "cleared old" in r.stdout and
+                  "signatures" in r.stdout,
+                  r.stdout[:300] + r.stderr[:300])
+            r = sevyn_install("probe", "--disk", str(disk))
+            check(f"probe after {layout} wipe finds SevynOS GPT, "
+                  f"old contents gone",
+                  "disk-gpt: yes" in r.stdout and
+                  "disk-sevyn: yes" in r.stdout and
+                  "OldWindows" not in r.stdout and
+                  "OldLinux" not in r.stdout and
+                  "WHOLEEXT" not in r.stdout and
+                  "crypto_LUKS" not in r.stdout and
+                  "Mystery" not in r.stdout,
+                  r.stdout[:400])
+            check(f"{layout} wipe ESP carries fallback + slot "
+                  f"layout",
+                  esp_file(disk, 1, "/EFI/BOOT/BOOTX64.EFI")
+                  is not None and
+                  data_file(disk, 2, "/slot-state.json")
+                  is not None)
+            cfg = esp_file(disk, 1, "/EFI/ubuntu/grub.cfg")
+            check(f"{layout} wipe grub.cfg has no chainload for "
+                  f"destroyed OSes",
+                  cfg is not None and b"SevynOS" in cfg and
+                  b"Windows 11" not in cfg and
+                  b"Ubuntu" not in cfg,
+                  (cfg or b"")[:300])
+
+        # 40-partition GPT: the old 32-partition probe cap
+        # dropped 33+, so an auto plan overlapped them and a
+        # wipe plan named only 1-32.
+        d_many = build_disk("gpt-many.img", "gpt-many",
+                            extra=["--empty-mb", "8192"])
+        r = sevyn_install("probe", "--disk", str(d_many))
+        check("probe gpt-many reads all 40 partitions",
+              "disk-partitions: 40" in r.stdout and
+              "part: 40" in r.stdout, r.stdout[:400])
+        r = sevyn_install("plan", "--disk", str(d_many), expect=0)
+        m = _re.search(r"new-esp: (\d+) start: (\d+)", r.stdout)
+        check("plan auto on gpt-many protects all 40, ESP after "
+              "them",
+              "mode: free-space" in r.stdout and
+              m is not None and int(m.group(1)) == 41 and
+              int(m.group(2)) >= 8194048 and
+              " 40\n" in r.stdout,
+              r.stdout[:500])
+        r = sevyn_install("plan", "--disk", str(d_many),
+                          "--target", "whole", expect=0)
+        check("plan whole on gpt-many destroys all 40",
+              "destroyed: 1 2 3" in r.stdout and
+              " 40\n" in r.stdout and
+              "destroyed-detail: 40" in r.stdout,
+              r.stdout[:500])
 
         # --- live-ESP scan (2026-12-13 GF65 clean-install fix) ---
         # The old code tried only partition 1 of the /data disk.
