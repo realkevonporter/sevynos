@@ -652,6 +652,17 @@ jobs:
           g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host
           -o /tmp/test-resize-coalescer v2/rn/host/test-resize-coalescer.cc
           && /tmp/test-resize-coalescer
+      # Damage-limited present + accumulated-damage ring: the
+      # buffer-age blit plan (age 1/2/3 unions, unknown/old age
+      # fullscreen) behind the Mac cursor-trail fix. Header-only
+      # math, no GL; the blit wiring itself is proven by the
+      # presenter tests above and on-device.
+      - name: Compile + run the damage-present unit test (buffer-age ring)
+        run: >-
+          g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host
+          $(pkg-config --cflags freetype2 wayland-client)
+          -o /tmp/test-damage-present v2/rn/host/test-damage-present.cc
+          && /tmp/test-damage-present
       # Tap/touch: wl_touch -> pointer translation (tap = press,
       # 4px tap-vs-drag threshold mirroring drag.ts). The Wayland
       # subscription itself is proven by the host-compile job; a
