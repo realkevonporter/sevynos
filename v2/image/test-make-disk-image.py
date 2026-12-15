@@ -74,6 +74,13 @@ check("GPT creation keeps ESP + data typecodes and names",
       and "--change-name=1:EFI System" in args
       and "--change-name=2:Sevyn data" in args, " ".join(args))
 
+check("ESP version marker is hash-bound to the built pair",
+      mod.ESP_VERSION_FILE == "sevyn-version.txt"
+      and mod.version_marker_text("nightly-abc123", "a" * 64, "b" * 64)
+      == "version=nightly-abc123\n"
+         "vmlinuz_sha256=" + "a" * 64 + "\n"
+         "initramfs_sha256=" + "b" * 64 + "\n")
+
 failed = [c for c in CHECKS if not c[1]]
 print(f"{len(CHECKS) - len(failed)}/{len(CHECKS)} checks passed")
 sys.exit(1 if failed else 0)

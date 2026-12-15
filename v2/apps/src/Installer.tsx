@@ -33,6 +33,17 @@
 // the exact disk (path, model, size, contents, and every
 // destroyed partition) before anything writes.
 //
+// Wipe + verified source (2026-12-15): "Wipe / format this
+// disk" is a first-class action beside erase-and-install — it
+// erases without installing and leaves a blank GPT, so a fresh
+// install starts from a known-empty disk. The confirm screen
+// can always escape to the mode picker ("Choose how to install
+// instead"); before, a single-disk auto-plan looped Cancel
+// straight back to the same plan and erase was unreachable.
+// The backend installs only the boot disk's kernel pair whose
+// sevyn-version.txt marker matches the running system, and the
+// done screen shows the installed version + source it reports.
+//
 // The app logs INSTALLER lines the harness asserts on: detected,
 // plan shown, installed / failed.
 
@@ -123,6 +134,9 @@ type Step =
   | "mode"
   | "confirm"
   | "wipe-confirm"
+  | "wipe-format-confirm"
+  | "wiping"
+  | "wipe-done"
   | "installing"
   | "done"
   | "error";
@@ -176,6 +190,16 @@ function modesFor(disk: DiskInfo): ModeChoice[] {
       "format it is in — and installs SevynOS on the whole " +
       "disk. Needs a second confirmation.",
   });
+  modes.push({
+    target: "wipe",
+    label: "Wipe / format this disk",
+    detail:
+      "Deletes EVERYTHING on this disk" +
+      (disk.contents ? " (" + disk.contents + ")" : "") +
+      " and leaves it blank (an empty partition table), without " +
+      "installing SevynOS. Afterwards you can install fresh on " +
+      "the blank disk. Needs a second confirmation.",
+  });
   if (disk.removable) {
     modes.push({
       target: "portable",
@@ -221,6 +245,10 @@ export function Installer(): React.ReactElement {
   // Why the automatic plan failed, shown on the mode picker the
   // wizard falls through to (single-disk auto-plan failure).
   const [modeNotice, setModeNotice] = React.useState<string>("");
+  // What the backend verified it installed, from its
+  // installed-version / install-source lines.
+  const [installedVersion, setInstalledVersion] = React.useState<string>("");
+  const [installedSource, setInstalledSource] = React.useState<string>("");
   const [busy, setBusy] = React.useState<boolean>(false);
   // The header keeps the app's registry colour (its title bar —
   // the same rule as the Browser's #0ea5e9): the accent never
@@ -315,6 +343,8 @@ export function Installer(): React.ReactElement {
     if (!target) return;
     setStep("installing");
     setMessage("");
+    setInstalledVersion("");
+    setInstalledSource("");
     const { code, out } = await runCliAsync(
       "sevyn install install --disk " +
         target.path +
@@ -328,8 +358,57 @@ export function Installer(): React.ReactElement {
       Sevyn.log("INSTALLER failed disk=" + target.path);
       return;
     }
+    setInstalledVersion(parseField(out, "installed-version") ?? "");
+    setInstalledSource(parseField(out, "install-source") ?? "");
     setStep("done");
-    Sevyn.log("INSTALLER installed disk=" + target.path);
+    Sevyn.log(
+      "INSTALLER installed disk=" +
+        target.path +
+        " version=" +
+        (parseField(out, "installed-version") ?? "?") +
+        " source=" +
+        (parseField(out, "install-source") ?? "?"),
+    );
+  }
+
+  // Wipe confirmation: fetch the whole-disk plan so the screen
+  // names every destroyed partition. A disk too small for
+  // SevynOS refuses that plan but may still be wiped — then the
+  // confirmation names the disk from the probe instead, and the
+  // backend re-probes and refuses anything unsafe.
+  async function showWipeConfirm(disk: DiskInfo): Promise<void> {
+    setBusy(true);
+    const { code, out } = await runCliAsync(
+      "sevyn install plan --disk " + disk.path + " --target whole",
+    );
+    setBusy(false);
+    setPlanText(code === 0 ? out : "");
+    setStep("wipe-format-confirm");
+    Sevyn.log("INSTALLER wipe confirm disk=" + disk.path);
+  }
+
+  // Standalone wipe/format: erase without installing, leaving a
+  // blank GPT. The confirmation screen named every destroyed
+  // partition from the whole-disk plan before this runs.
+  async function wipeDisk(): Promise<void> {
+    if (!target) return;
+    setStep("wiping");
+    setMessage("");
+    const { code, out } = await runCliAsync(
+      "sevyn install wipe --disk " + target.path + " --yes",
+    );
+    if (code !== 0) {
+      // The disk may be partly wiped: drop the stale target so
+      // the error screen re-detects instead of offering modes
+      // computed from pre-wipe data.
+      setTarget(null);
+      setStep("error");
+      setMessage(out.trim() || "The wipe failed.");
+      Sevyn.log("INSTALLER wipe failed disk=" + target.path);
+      return;
+    }
+    setStep("wipe-done");
+    Sevyn.log("INSTALLER wiped disk=" + target.path);
   }
 
   function startOver(): void {
@@ -342,6 +421,8 @@ export function Installer(): React.ReactElement {
     setPlanWipe(false);
     setMessage("");
     setModeNotice("");
+    setInstalledVersion("");
+    setInstalledSource("");
     void detect();
   }
 
@@ -387,13 +468,19 @@ export function Installer(): React.ReactElement {
                 ? "Review the plan"
                 : step === "wipe-confirm"
                   ? "Erase the disk?"
-                  : step === "installing"
-                    ? "Installing…"
-                    : step === "done"
-                      ? "Done"
-                      : step === "error"
-                        ? "Something went wrong"
-                        : "Plan"}
+                  : step === "wipe-format-confirm"
+                    ? "Wipe the disk?"
+                    : step === "wiping"
+                      ? "Wiping…"
+                      : step === "wipe-done"
+                        ? "Disk wiped"
+                        : step === "installing"
+                          ? "Installing…"
+                          : step === "done"
+                            ? "Done"
+                            : step === "error"
+                              ? "Something went wrong"
+                              : "Plan"}
       </Text>
     </View>
   );
@@ -494,6 +581,55 @@ export function Installer(): React.ReactElement {
     return out;
   }
 
+  function modeCard(m: ModeChoice): React.ReactElement {
+    return (
+      <Pressable
+        key={m.target}
+        onPress={() => {
+          if (!target) return;
+          // Wipe/format never plans an install: fetch the
+          // whole-disk plan only so the confirmation names
+          // every destroyed partition, then confirm the wipe.
+          if (m.target === "wipe") void showWipeConfirm(target);
+          else void showPlan(target, m.target);
+        }}
+        style={{
+          marginBottom: 12,
+          borderRadius: 8,
+          backgroundColor: colors.elevated,
+          paddingLeft: 12,
+          paddingRight: 12,
+          paddingTop: 10,
+          paddingBottom: 10,
+        }}
+      >
+        <Text
+          style={{
+            ...typeStyle("body"),
+            fontWeight: "bold",
+            color: colors.textPrimary,
+          }}
+        >
+          {m.label}
+        </Text>
+        <Text style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 2 }}>
+          {m.detail}
+        </Text>
+      </Pressable>
+    );
+  }
+
+  // When macOS fills the disk, beside/replace are not offered
+  // and the destructive cards go ABOVE the Disk Utility shrink
+  // guidance — erase used to sit below it, off-screen in the
+  // installer window with no scroll affordance.
+  const showShrink = !!target && target.macos && target.freeMb < 3584 && !target.sevyn;
+  const allModes = target ? modesFor(target) : [];
+  const destructive = (m: ModeChoice): boolean =>
+    m.target === "whole" || m.target === "wipe";
+  const firstModes = showShrink ? allModes.filter(destructive) : allModes;
+  const restModes = showShrink ? allModes.filter((m) => !destructive(m)) : [];
+
   const body = (
     <ScrollView style={{ flex: 1, paddingLeft: 16, paddingRight: 16, paddingTop: 16 }}>
       {step === "detect" && (
@@ -539,13 +675,12 @@ export function Installer(): React.ReactElement {
             How should SevynOS install on {target.path}?
           </Text>
           {modeNotice !== "" && (
-            <Text
-              style={{ ...typeStyle("body"), color: dangerText, marginBottom: 12 }}
-            >
+            <Text style={{ ...typeStyle("body"), color: dangerText, marginBottom: 12 }}>
               {modeNotice}
             </Text>
           )}
-          {target.macos && target.freeMb < 3584 && !target.sevyn && (
+          {firstModes.map((m) => modeCard(m))}
+          {showShrink && (
             <View
               style={{
                 marginBottom: 12,
@@ -569,52 +704,22 @@ export function Installer(): React.ReactElement {
               <Text
                 style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 2 }}
               >
-                macOS is using this disk, and SevynOS cannot shrink APFS from
-                here — only macOS can. Boot macOS, open Disk Utility, and
-                shrink the APFS container to free 16–32 GB. Leave that space
-                unallocated (do not create a partition in it), then boot the
-                SevynOS installer again and it will offer to install beside
-                macOS. The install itself uses about 10 GB (a 2 GB boot
-                partition plus up to 8 GB for SevynOS).
+                macOS is using this disk, and SevynOS cannot shrink APFS from here — only
+                macOS can. Boot macOS, open Disk Utility, and shrink the APFS container to
+                free 16–32 GB. Leave that space unallocated (do not create a partition in
+                it), then boot the SevynOS installer again and it will offer to install
+                beside macOS. The install itself uses about 10 GB (a 2 GB boot partition
+                plus up to 8 GB for SevynOS).
               </Text>
               <Text
                 style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 2 }}
               >
-                Or erase the disk below — that deletes macOS and everything
-                else on it, so back up first.
+                Or erase the disk above — that deletes macOS and everything else on it, so
+                back up first.
               </Text>
             </View>
           )}
-          {modesFor(target).map((m) => (
-            <Pressable
-              key={m.target}
-              onPress={() => void showPlan(target, m.target)}
-              style={{
-                marginBottom: 12,
-                borderRadius: 8,
-                backgroundColor: colors.elevated,
-                paddingLeft: 12,
-                paddingRight: 12,
-                paddingTop: 10,
-                paddingBottom: 10,
-              }}
-            >
-              <Text
-                style={{
-                  ...typeStyle("body"),
-                  fontWeight: "bold",
-                  color: colors.textPrimary,
-                }}
-              >
-                {m.label}
-              </Text>
-              <Text
-                style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 2 }}
-              >
-                {m.detail}
-              </Text>
-            </Pressable>
-          ))}
+          {restModes.map((m) => modeCard(m))}
           <Pressable
             onPress={() => setStep("pick")}
             style={{
@@ -683,6 +788,24 @@ export function Installer(): React.ReactElement {
             </Text>
           </Pressable>
           <Pressable
+            onPress={() => {
+              setModeNotice("");
+              setStep("mode");
+            }}
+            style={{
+              marginTop: 12,
+              height: 36,
+              borderRadius: 8,
+              backgroundColor: colors.hover,
+              justifyContent: "center",
+              alignItems: "center",
+            }}
+          >
+            <Text style={{ ...typeStyle("body"), color: colors.textPrimary }}>
+              Choose how to install instead
+            </Text>
+          </Pressable>
+          <Pressable
             onPress={() => void detect()}
             style={{
               marginTop: 12,
@@ -699,7 +822,7 @@ export function Installer(): React.ReactElement {
           </Pressable>
         </View>
       )}
-      {step === "wipe-confirm" && target && (
+      {(step === "wipe-confirm" || step === "wipe-format-confirm") && target && (
         <View style={{ flexDirection: "column" }}>
           <Text
             style={{
@@ -709,7 +832,9 @@ export function Installer(): React.ReactElement {
               marginBottom: 8,
             }}
           >
-            Erase the entire disk?
+            {step === "wipe-format-confirm"
+              ? "Wipe / format the entire disk?"
+              : "Erase the entire disk?"}
           </Text>
           <Text
             style={{ ...typeStyle("body"), color: colors.textPrimary, marginBottom: 8 }}
@@ -724,9 +849,15 @@ export function Installer(): React.ReactElement {
               : ""}
             , including every operating system on it. This cannot be undone.
           </Text>
-          <Text
-            style={{ ...typeStyle("body"), color: dangerText, marginBottom: 8 }}
-          >
+          {step === "wipe-format-confirm" && (
+            <Text
+              style={{ ...typeStyle("body"), color: colors.textPrimary, marginBottom: 8 }}
+            >
+              This does not install SevynOS. The disk is left blank, and afterwards you
+              can install fresh on it. It is not a secure erase.
+            </Text>
+          )}
+          <Text style={{ ...typeStyle("body"), color: dangerText, marginBottom: 8 }}>
             Check this is the disk you mean
             {target.removable
               ? " — it is a removable disk."
@@ -755,7 +886,9 @@ export function Installer(): React.ReactElement {
             Make sure you have a backup of anything you need from this disk.
           </Text>
           <Pressable
-            onPress={() => void install()}
+            onPress={() =>
+              step === "wipe-format-confirm" ? void wipeDisk() : void install()
+            }
             style={{
               marginTop: 8,
               height: 44,
@@ -772,11 +905,13 @@ export function Installer(): React.ReactElement {
                 color: "#ffffff",
               }}
             >
-              Yes, erase the entire disk
+              {step === "wipe-format-confirm"
+                ? "Yes, wipe the entire disk"
+                : "Yes, erase the entire disk"}
             </Text>
           </Pressable>
           <Pressable
-            onPress={() => setStep("confirm")}
+            onPress={() => setStep(step === "wipe-format-confirm" ? "mode" : "confirm")}
             style={{
               marginTop: 12,
               height: 36,
@@ -788,6 +923,50 @@ export function Installer(): React.ReactElement {
           >
             <Text style={{ ...typeStyle("body"), color: colors.textPrimary }}>
               Go back
+            </Text>
+          </Pressable>
+        </View>
+      )}
+      {step === "wiping" && (
+        <Text style={{ ...typeStyle("body"), color: colors.textPrimary }}>
+          Wiping {target ? target.path : "…"} — erasing every partition and leaving a
+          blank disk. Do not power off.
+        </Text>
+      )}
+      {step === "wipe-done" && (
+        <View style={{ flexDirection: "column" }}>
+          <Text
+            style={{
+              ...typeStyle("title2"),
+              fontWeight: "bold",
+              color: colors.textPrimary,
+            }}
+          >
+            Disk wiped.
+          </Text>
+          <Text style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 8 }}>
+            {target ? target.path : "The disk"} is now blank — no remnants of the old
+            system or its files. Install SevynOS fresh on it, or close the Installer.
+          </Text>
+          <Pressable
+            onPress={() => startOver()}
+            style={{
+              marginTop: 16,
+              height: 44,
+              borderRadius: 8,
+              backgroundColor: accentFill,
+              justifyContent: "center",
+              alignItems: "center",
+            }}
+          >
+            <Text
+              style={{
+                ...typeStyle("body"),
+                fontWeight: "bold",
+                color: resolveAccent(accent, mode).onFill,
+              }}
+            >
+              Install SevynOS fresh
             </Text>
           </Pressable>
         </View>
@@ -819,6 +998,26 @@ export function Installer(): React.ReactElement {
                 : "Reboot and pick SevynOS or your other operating system from the " +
                   "boot menu. Your other operating systems were not touched."}
           </Text>
+          {(installedVersion !== "" || installedSource !== "") && (
+            <Text
+              style={{
+                ...typeStyle("body"),
+                color: colors.textPrimary,
+                backgroundColor: colors.elevated,
+                borderRadius: 8,
+                paddingLeft: 12,
+                paddingRight: 12,
+                paddingTop: 10,
+                paddingBottom: 10,
+                marginTop: 12,
+              }}
+            >
+              {"Installed version: " +
+                (installedVersion || "unknown") +
+                "\nInstall source: " +
+                (installedSource || "unknown")}
+            </Text>
+          )}
         </View>
       )}
       {step === "error" && (

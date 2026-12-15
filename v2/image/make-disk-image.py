@@ -78,6 +78,12 @@ USB stick is the minimum flash target):
                                  loads from the ESP — it cannot read
                                  ext4, so the kernel lives here, not
                                  in a slot; see the A/B note below)
+        /sevyn-version.txt       the version of that pair — the
+                                 installer only installs a pair whose
+                                 marker matches the running system,
+                                 from the boot disk, so a duplicate-
+                                 label internal ESP can never supply
+                                 an old system to a clean install
   p2  Sevyn data, ext4, LABEL=SEVYN_DATA, 864 MiB+ (auto-grown)
         /slots/A/ + /slot-state.json (built by make-data-disk.py —
         same layout as the M6 data disk)
@@ -141,6 +147,7 @@ internal NVMe/Windows install or the stick's saved data.
 """
 import argparse
 import math
+import hashlib
 import os
 import shutil
 import subprocess
@@ -150,6 +157,10 @@ import uuid
 from pathlib import Path
 
 ESP_TYPE = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"
+# ESP-root version marker beside /vmlinuz + /initramfs.cpio.gz:
+# the installer only installs a pair whose marker matches the
+# running system, from the boot disk.
+ESP_VERSION_FILE = "sevyn-version.txt"
 LINUX_TYPE = "0FC63DAF-8483-4772-8E79-3D69D8477DE4"
 SECTOR = 512
 ALIGN_SECTORS = 2048  # 1 MiB
@@ -163,6 +174,21 @@ def run(cmd, env=None, **kw):
         print(r.stderr, file=sys.stderr)
         raise SystemExit(1)
     return r
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def version_marker_text(version, kern_sha256, initrd_sha256):
+    """Contents of the hash-bound ESP version marker."""
+    return (f"version={version.strip()}\n"
+            f"vmlinuz_sha256={kern_sha256}\n"
+            f"initramfs_sha256={initrd_sha256}\n")
 
 
 def build_grub_cfg(data_partuuid):
@@ -336,6 +362,13 @@ def build(tmp, args, kernel, initramfs, make_data_disk, sysroot,
     # listed, so the init's output goes to the serial (the harness
     # reads it) while the GF65's display still shows the kernel boot
     # messages.
+    # Version marker beside the pair (see docstring): written
+    # from the same --version the slot-state is stamped with.
+    version_marker = tmp / ESP_VERSION_FILE
+    version_marker.write_text(version_marker_text(
+        args.version, sha256_file(kernel), sha256_file(initramfs)))
+    run(["mcopy", "-i", str(esp_img), str(version_marker),
+         "::/" + ESP_VERSION_FILE], env=mtools_env)
     grub_cfg = tmp / "grub.cfg"
     grub_cfg.write_text(build_grub_cfg(data_partuuid))
     run(["mcopy", "-i", str(esp_img), str(grub_cfg), "::/EFI/ubuntu/grub.cfg"],

@@ -601,6 +601,11 @@ static void print_usage(FILE *f)
             "                              install SevynOS beside any OS,\n"
             "                              on a whole disk, or portably\n"
             "                              on a USB stick (needs --yes)\n"
+            "  sevyn install wipe --disk <disk> --yes\n"
+            "                              erase/format a whole disk\n"
+            "                              without installing (leaves a\n"
+            "                              blank GPT; needs --yes;\n"
+            "                              not a secure erase)\n"
             "  sevyn install status        installed? dual-boot?\n"
             "  sevyn net fetch --method <m> <url> [--header <N:V>] [--data <b>]\n"
             "                              one HTTP(S) request; prints\n"
@@ -17721,6 +17726,16 @@ static int cmd_tokrah(int argc, char **argv)
 #define INST_LUKS_TYPE "CA7D7CCB-63ED-4C53-861C-174253605A84"
 #define INST_FILES_DIR "/usr/share/sevyn/install"
 #define INST_OS_VERSION_FILE "/usr/share/sevyn/os-version"
+/* ESP-root version marker: written beside /vmlinuz +
+ * /initramfs.cpio.gz by every producer of that pair (the stick
+ * image builder, the installer, and the updater's ESP sync).
+ * Hash-bound (version + sha256 of both files) so a stale or
+ * truncated pair under a fresh marker cannot lie. The
+ * installer only installs a pair whose marker matches the
+ * running session's version, from the boot disk — never a
+ * best-scoring ESP scan, which could silently clean-install an
+ * old system from a duplicate-label internal ESP. */
+#define INST_ESP_VERSION_FILE "sevyn-version.txt"
 
 typedef struct {
     int num;
@@ -20252,41 +20267,151 @@ static int inst_esp_copy(inst_part_io *io, char **srcs, int nsrcs,
     return rc == 0 ? 0 : -1;
 }
 
-/* Copy the live kernel + initramfs into tmpdir.
+/* Verified install source (2026-12-15, Mac clean-install
+ * failure): the installer used to scan every disk and copy the
+ * /vmlinuz + /initramfs.cpio.gz pair from the best-scoring
+ * SEVYNESP/ESP partition, with existence as the only check,
+ * then stamp slot-state with the RUNNING session's version.
+ * With duplicate SEVYNESP/SEVYN_DATA labels (boot stick +
+ * internal install) that could faithfully clean-install the
+ * OLD system while claiming the new version — exactly what
+ * Kevon saw: erase + fresh install, old version booted.
  *
- * Robust live-ESP scan (2026-12-13, GF65 clean-install failure):
- * the old code tried exactly one place — partition 1 of the disk
- * backing /data. On a machine that already has SevynOS installed
- * internally, the stick and the internal disk carry IDENTICAL
- * labels (SEVYNESP + SEVYN_DATA) and the stick's grub.cfg has no
- * sevyn.data=PARTUUID= pin, so init mounts /data by label and can
- * land on the INTERNAL data partition (by-label race / slow USB
- * enumeration). Partition 1 of that disk is then the internal ESP
- * (or, after a wipe/replace layout, not an ESP at all), the pair
- * check fails, and the installer reported a bare "(boot ESP not
- * found)" with no hint which devices were even looked at.
- *
- * Now: scan every disk (never the install target — its ESP is
- * about to be replaced/wiped), consider every partition labelled
- * SEVYNESP plus every vfat ESP-type partition, require the
- * /vmlinuz + /initramfs.cpio.gz pair at the root, and prefer the
- * live medium: removable first (the boot stick), then the disk
- * backing /data, then an exact SEVYNESP label. Duplicate labels
- * therefore resolve to the stick even when /data came up on the
- * internal disk, and an ESP that is not partition 1 still counts.
- * Every scanned device and rejection reason is printed, so a
- * failure says what was seen instead of guessing. A candidate
- * whose ESP cannot be mounted/read is rejected as a mount/read
- * failure with the captured error — never as missing files,
- * which is reserved for a readable ESP whose root listing
- * (printed on the same line) lacks the pair. The scan
- * retries a few times for slow USB enumeration. Host tests drive
- * the same scan against image files via
- * SEVYN_INSTALL_LIVE_ESP_DISKS (colon-separated disk list) and
- * SEVYN_INSTALL_REMOVABLE_DISKS (which of them are removable);
- * in-guest both are unset and /sys/block + sysfs decide. The
- * SEVYN_INSTALL_LIVE_ESP_DIR shortcut (a plain directory holding
- * the pair) still wins when set, as before. */
+ * Now the pair must come from the BOOT disk (init's boot-mode
+ * marker in a live session, else the disk backing /data) and
+ * carry an ESP-root sevyn-version.txt marker matching the
+ * running session's version. Missing marker, mismatched
+ * marker, unknown boot disk, or a pair only on some other
+ * disk all refuse BEFORE anything writes, naming what was
+ * seen. The copied pair's marker version is what slot-state
+ * and the done screen report. Every producer of the pair
+ * writes the marker: make-disk-image.py (stick image), this
+ * installer (new ESP), and sevyn-updated's ESP sync.
+ * SEVYN_INSTALL_LIVE_ESP_DIR (host tests) is a plain directory
+ * holding the pair + marker, verified the same way. */
+
+typedef struct {
+    char version[128];
+    char kern_sha256[65];
+    char initrd_sha256[65];
+} inst_esp_marker;
+
+typedef struct {
+    char dir[PATH_MAX];     /* dir holding the copied pair+marker */
+    char version[128];      /* marker version of the copied pair */
+    char kern_sha256[65];
+    char initrd_sha256[65];
+    char source[512];       /* one token: device or directory */
+    char source_label[64];  /* ESP label, or "-" */
+} inst_live_source;
+
+/* Strict marker parse:
+ *   version=<token>
+ *   vmlinuz_sha256=<64 hex>
+ *   initramfs_sha256=<64 hex>
+ * The version charset also keeps the slot-state JSON
+ * interpolation safe. Returns 0 on success. */
+static int inst_parse_esp_marker(const char *text, inst_esp_marker *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (!text)
+        return -1;
+    char buf[1024];
+    snprintf(buf, sizeof(buf), "%s", text);
+    char *save = NULL;
+    for (char *line = strtok_r(buf, "\n", &save); line;
+         line = strtok_r(NULL, "\n", &save)) {
+        inst_trim(line);
+        if (!line[0])
+            continue;
+        char *eq = strchr(line, '=');
+        if (!eq)
+            return -1;
+        *eq = '\0';
+        const char *value = eq + 1;
+        if (strcmp(line, "version") == 0)
+            snprintf(out->version, sizeof(out->version), "%s", value);
+        else if (strcmp(line, "vmlinuz_sha256") == 0)
+            snprintf(out->kern_sha256, sizeof(out->kern_sha256),
+                     "%s", value);
+        else if (strcmp(line, "initramfs_sha256") == 0)
+            snprintf(out->initrd_sha256, sizeof(out->initrd_sha256),
+                     "%s", value);
+        else
+            return -1;
+    }
+    size_t vlen = strlen(out->version);
+    if (vlen == 0 || vlen > 127)
+        return -1;
+    for (size_t i = 0; i < vlen; i++) {
+        char c = out->version[i];
+        if (!isalnum((unsigned char)c) && c != '.' && c != '_' &&
+            c != '+' && c != '-')
+            return -1;
+    }
+    const char *hashes[2] = {out->kern_sha256, out->initrd_sha256};
+    for (int h = 0; h < 2; h++) {
+        if (strlen(hashes[h]) != 64)
+            return -1;
+        for (int i = 0; i < 64; i++)
+            if (!isxdigit((unsigned char)hashes[h][i]))
+                return -1;
+    }
+    return 0;
+}
+
+static int inst_file_sha256_hex(const char *path, char out[65])
+{
+    FILE *f = fopen(path, "rb");
+    if (!f)
+        return -1;
+    EVP_MD_CTX *md = EVP_MD_CTX_new();
+    if (!md || EVP_DigestInit_ex(md, EVP_sha256(), NULL) != 1) {
+        if (md)
+            EVP_MD_CTX_free(md);
+        fclose(f);
+        return -1;
+    }
+    unsigned char chunk[65536];
+    size_t n;
+    int ok = 1;
+    while ((n = fread(chunk, 1, sizeof(chunk), f)) > 0) {
+        if (EVP_DigestUpdate(md, chunk, n) != 1) {
+            ok = 0;
+            break;
+        }
+    }
+    if (ferror(f))
+        ok = 0;
+    fclose(f);
+    unsigned char digest[32];
+    unsigned int dlen = 0;
+    if (ok && EVP_DigestFinal_ex(md, digest, &dlen) != 1)
+        ok = 0;
+    EVP_MD_CTX_free(md);
+    if (!ok || dlen != 32)
+        return -1;
+    for (int i = 0; i < 32; i++)
+        snprintf(out + i * 2, 3, "%02x", digest[i]);
+    out[64] = '\0';
+    return 0;
+}
+
+/* Verify the pair in `dir` against its marker hashes. */
+static int inst_verify_pair_hashes(const char *dir,
+                                   const inst_esp_marker *marker)
+{
+    char path[PATH_MAX], hex[65];
+    snprintf(path, sizeof(path), "%s/vmlinuz", dir);
+    if (inst_file_sha256_hex(path, hex) != 0 ||
+        strcasecmp(hex, marker->kern_sha256) != 0)
+        return -1;
+    snprintf(path, sizeof(path), "%s/initramfs.cpio.gz", dir);
+    if (inst_file_sha256_hex(path, hex) != 0 ||
+        strcasecmp(hex, marker->initrd_sha256) != 0)
+        return -1;
+    return 0;
+}
 
 static int inst_same_disk(const char *a, const char *b)
 {
@@ -20354,25 +20479,31 @@ static void inst_format_root_list(char names[][256], int n, char *out,
     }
 }
 
-/* Probe one live-ESP candidate for the kernel pair WITHOUT
- * collapsing "could not read the ESP" into "files missing"
- * (inst_fat_has returns 0 for both, which is how a mount
- * failure on the boot stick read as missing files).
+/* Probe one ESP candidate for the kernel pair + version marker
+ * WITHOUT collapsing "could not read the ESP" into "files
+ * missing" (inst_fat_has returns 0 for both, which is how a
+ * mount failure on the boot stick read as missing files).
  *
  * Returns 0 when the ESP was read: has_k/has_i say whether
- * /vmlinuz and /initramfs.cpio.gz are at the root, and detail
- * lists the root contents so a rejection photo shows what IS
- * there. Returns -1 when the ESP could not be read at all:
- * detail carries the mount (real disk) or mdir (image file)
- * failure, and has_k/has_i are meaningless. */
+ * /vmlinuz and /initramfs.cpio.gz are at the root, marker_state
+ * is 0 (no sevyn-version.txt), 1 (parsed marker in *marker),
+ * or 2 (present but invalid), and detail lists the root
+ * contents so a rejection photo shows what IS there. Returns
+ * -1 when the ESP could not be read at all: detail carries the
+ * mount (real disk) or mdir (image file) failure, and the
+ * has_* flags are meaningless. */
 static int inst_live_esp_probe(const inst_disk *d, const inst_part *p,
-                               int *has_k, int *has_i, char *detail,
-                               size_t cap)
+                               int *has_k, int *has_i,
+                               inst_esp_marker *marker,
+                               int *marker_state,
+                               char *detail, size_t cap)
 {
     char names[64][256];
     int n = 0;
     *has_k = 0;
     *has_i = 0;
+    memset(marker, 0, sizeof(*marker));
+    *marker_state = 0;
     if (cap > 0)
         detail[0] = '\0';
     if (!d->is_file) {
@@ -20414,6 +20545,16 @@ static int inst_live_esp_probe(const inst_disk *d, const inst_part *p,
         *has_k = inst_is_file(host);
         snprintf(host, sizeof(host), "%s/initramfs.cpio.gz", mnt);
         *has_i = inst_is_file(host);
+        snprintf(host, sizeof(host), "%s/%s", mnt,
+                 INST_ESP_VERSION_FILE);
+        char *marker_text = read_file_cap(host, 1023);
+        if (marker_text) {
+            *marker_state =
+                inst_parse_esp_marker(marker_text, marker) == 0
+                    ? 1
+                    : 2;
+            free(marker_text);
+        }
         inst_umount(mnt);
         inst_format_root_list(names, n, detail, cap);
         return 0;
@@ -20453,14 +20594,23 @@ static int inst_live_esp_probe(const inst_disk *d, const inst_part *p,
     free(out);
     *has_k = inst_fat_has(d, p, "::/vmlinuz");
     *has_i = inst_fat_has(d, p, "::/initramfs.cpio.gz");
+    char guest[64];
+    snprintf(guest, sizeof(guest), "::/%s", INST_ESP_VERSION_FILE);
+    char *marker_text = inst_fat_read(d, p, guest);
+    if (marker_text) {
+        *marker_state =
+            inst_parse_esp_marker(marker_text, marker) == 0 ? 1 : 2;
+        free(marker_text);
+    }
     inst_format_root_list(names, n, detail, cap);
     return 0;
 }
 
-/* Copy /vmlinuz + /initramfs.cpio.gz off a candidate ESP into a
- * fresh temp dir. Real disk: mount vfat read-only and cp (mtools
- * cannot open NVMe partition devices — see inst_mount_vfat).
- * Image file: mcopy out of the partition slice (host tests). */
+/* Copy /vmlinuz + /initramfs.cpio.gz + the version marker off a
+ * candidate ESP into a fresh temp dir. Real disk: mount vfat
+ * read-only and cp (mtools cannot open NVMe partition devices
+ * — see inst_mount_vfat). Image file: mcopy out of the
+ * partition slice (host tests). */
 static int inst_live_copy_pair(const inst_disk *d, const inst_part *p,
                                char *tmpdir, size_t cap)
 {
@@ -20468,17 +20618,22 @@ static int inst_live_copy_pair(const inst_disk *d, const inst_part *p,
     snprintf(td, sizeof(td), "/tmp/sevyn-live-kern-%d", (int)getpid());
     if (mkdir(td, 0755) != 0 && errno != EEXIST)
         return -1;
-    char k2[PATH_MAX], i2[PATH_MAX];
+    char k2[PATH_MAX], i2[PATH_MAX], m2[PATH_MAX];
     snprintf(k2, sizeof(k2), "%s/vmlinuz", td);
     snprintf(i2, sizeof(i2), "%s/initramfs.cpio.gz", td);
+    snprintf(m2, sizeof(m2), "%s/%s", td, INST_ESP_VERSION_FILE);
     int ok = 0;
     if (d->is_file) {
         char esp[512];
         inst_esp_arg(d, p, esp, sizeof(esp));
+        char guest[64];
+        snprintf(guest, sizeof(guest), "::/%s", INST_ESP_VERSION_FILE);
         char *cp1[] = {"mcopy", "-i", esp, "-o", "::/vmlinuz", k2, NULL};
         char *cp2[] = {"mcopy", "-i", esp, "-o",
                        "::/initramfs.cpio.gz", i2, NULL};
-        ok = inst_run_quiet(cp1) == 0 && inst_run_quiet(cp2) == 0;
+        char *cp3[] = {"mcopy", "-i", esp, "-o", guest, m2, NULL};
+        ok = inst_run_quiet(cp1) == 0 && inst_run_quiet(cp2) == 0 &&
+             inst_run_quiet(cp3) == 0;
     } else {
         char dev[256];
         inst_part_path(d->disk, p->num, dev, sizeof(dev));
@@ -20492,27 +20647,60 @@ static int inst_live_copy_pair(const inst_disk *d, const inst_part *p,
                     "+ initramfs from %s (not missing files): %s\n",
                     dev, err);
         } else {
-            char k[PATH_MAX], i[PATH_MAX];
+            char k[PATH_MAX], i[PATH_MAX], m[PATH_MAX];
             snprintf(k, sizeof(k), "%s/vmlinuz", mnt);
             snprintf(i, sizeof(i), "%s/initramfs.cpio.gz", mnt);
+            snprintf(m, sizeof(m), "%s/%s", mnt, INST_ESP_VERSION_FILE);
             char *cp1[] = {"/bin/busybox", "cp", k, k2, NULL};
             char *cp2[] = {"/bin/busybox", "cp", i, i2, NULL};
-            ok = inst_run_quiet(cp1) == 0 && inst_run_quiet(cp2) == 0;
+            char *cp3[] = {"/bin/busybox", "cp", m, m2, NULL};
+            ok = inst_run_quiet(cp1) == 0 &&
+                 inst_run_quiet(cp2) == 0 &&
+                 inst_run_quiet(cp3) == 0;
             inst_umount(mnt);
         }
     }
-    if (!ok || !inst_is_file(k2) || !inst_is_file(i2))
+    if (!ok || !inst_is_file(k2) || !inst_is_file(i2) ||
+        !inst_is_file(m2))
         return -1;
     snprintf(tmpdir, cap, "%s", td);
     return 0;
 }
 
-static int inst_live_scan_once(const char *exclude_disk, char *tmpdir,
-                               size_t cap)
+/* One verified-source scan. Only the boot disk's ESP may supply
+ * the pair; every other disk is logged as rejected (never
+ * silently used), so a duplicate-label internal ESP can no
+ * longer win by score. Host tests list candidate image files
+ * via SEVYN_INSTALL_LIVE_ESP_DISKS and name the boot disk via
+ * the boot-mode marker / mounts hooks, exactly as in-guest. */
+static int inst_live_scan_once(const char *exclude_disk,
+                               inst_live_source *src)
 {
-    /* Disk list: the test override, else every whole disk in
-     * /sys/block (partitions live under their disk there, loop/ram
-     * are never a boot stick). Sorted for a deterministic scan. */
+    char boot[256] = "";
+    if (inst_boot_disk(boot, sizeof(boot)) != 0 || !boot[0]) {
+        fprintf(stderr,
+                "live-esp scan: boot disk unknown (no boot-mode "
+                "marker, /data is not on a disk) — refusing to "
+                "guess an install source\n");
+        return -1;
+    }
+    if (exclude_disk && inst_same_disk(boot, exclude_disk)) {
+        fprintf(stderr,
+                "live-esp scan: boot disk %s is the install "
+                "target — refusing\n",
+                boot);
+        return -1;
+    }
+    const char *running = inst_version();
+    if (!running[0] || strcmp(running, "unknown") == 0) {
+        fprintf(stderr,
+                "live-esp scan: running system version is "
+                "unknown — refusing an unverifiable install "
+                "source\n");
+        return -1;
+    }
+    /* Disk list for the rejection log: the test override, else
+     * every whole disk in /sys/block. Sorted, deterministic. */
     char disks[64][256];
     int ndisks = 0;
     const char *override = getenv("SEVYN_INSTALL_LIVE_ESP_DISKS");
@@ -20553,19 +20741,36 @@ static int inst_live_scan_once(const char *exclude_disk, char *tmpdir,
                     snprintf(disks[b], sizeof(disks[0]), "%s", swap);
                 }
     }
-    char boot[256] = "";
-    inst_boot_disk(boot, sizeof(boot)); /* may stay "" — scan anyway */
+    /* The boot disk must be scanned even if enumeration has not
+     * listed it yet (slow USB): add it when missing. */
+    int boot_listed = 0;
+    for (int i = 0; i < ndisks; i++)
+        if (inst_same_disk(disks[i], boot))
+            boot_listed = 1;
+    if (!boot_listed && ndisks < 64)
+        snprintf(disks[ndisks++], sizeof(disks[0]), "%s", boot);
 
     inst_disk best_disk;
     int best_part = -1;
-    int best_score = -1;
+    int verified = 0;
+    inst_esp_marker best_marker;
     memset(&best_disk, 0, sizeof(best_disk));
+    memset(&best_marker, 0, sizeof(best_marker));
     for (int di = 0; di < ndisks; di++) {
         const char *disk = disks[di];
+        int is_boot = inst_same_disk(disk, boot);
         if (exclude_disk && inst_same_disk(disk, exclude_disk)) {
             fprintf(stderr,
                     "live-esp scan: %s skipped (install target)\n",
                     disk);
+            continue;
+        }
+        if (!is_boot) {
+            fprintf(stderr,
+                    "live-esp scan: %s rejected: not the boot "
+                    "disk (%s) — only the boot disk may supply "
+                    "the install source\n",
+                    disk, boot);
             continue;
         }
         inst_disk d;
@@ -20579,7 +20784,6 @@ static int inst_live_scan_once(const char *exclude_disk, char *tmpdir,
             inst_env_list_has("SEVYN_INSTALL_REMOVABLE_DISKS", disk);
         if (rem_override >= 0)
             d.removable = rem_override;
-        int is_data_disk = boot[0] && inst_same_disk(disk, boot);
         int considered = 0;
         for (int pi = 0; pi < d.nparts; pi++) {
             const inst_part *p = &d.parts[pi];
@@ -20595,20 +20799,19 @@ static int inst_live_scan_once(const char *exclude_disk, char *tmpdir,
             else
                 inst_part_path(disk, p->num, dev, sizeof(dev));
             int has_k = 0, has_i = 0;
+            inst_esp_marker marker;
+            int marker_state = 0;
             char detail[2048];
-            if (inst_live_esp_probe(&d, p, &has_k, &has_i, detail,
+            if (inst_live_esp_probe(&d, p, &has_k, &has_i, &marker,
+                                    &marker_state, detail,
                                     sizeof(detail)) != 0) {
-                /* The ESP could not be read at all. Say so —
-                 * never "missing": whether the pair is present
-                 * is unknown until the mount/read works. */
                 fprintf(stderr,
-                        "live-esp scan: %s label=%s removable=%s "
-                        "data-disk=%s rejected: ESP mount/read "
-                        "failed (not missing files): %s; ESP root "
-                        "contents unavailable\n",
+                        "live-esp scan: %s label=%s boot-disk=yes "
+                        "rejected: ESP mount/read failed (not "
+                        "missing files): %s; ESP root contents "
+                        "unavailable\n",
                         dev, p->label[0] ? p->label : "(none)",
-                        d.removable ? "yes" : "no",
-                        is_data_disk ? "yes" : "no", detail);
+                        detail);
                 continue;
             }
             if (!has_k || !has_i) {
@@ -20618,73 +20821,204 @@ static int inst_live_scan_once(const char *exclude_disk, char *tmpdir,
                          (!has_k && !has_i) ? " " : "",
                          has_i ? "" : "/initramfs.cpio.gz");
                 fprintf(stderr,
-                        "live-esp scan: %s label=%s removable=%s "
-                        "data-disk=%s rejected: %s missing at ESP "
-                        "root; ESP root contents: %s\n",
+                        "live-esp scan: %s label=%s boot-disk=yes "
+                        "rejected: %s missing at ESP root; ESP "
+                        "root contents: %s\n",
                         dev, p->label[0] ? p->label : "(none)",
-                        d.removable ? "yes" : "no",
-                        is_data_disk ? "yes" : "no", missing, detail);
+                        missing, detail);
                 continue;
             }
-            /* Prefer the live medium over an identical-label
-             * internal install: removable >> /data disk > exact
-             * label > ESP type > partition 1. */
-            int score = (d.removable ? 40 : 0) +
-                        (is_data_disk ? 20 : 0) + (labelled ? 10 : 0) +
-                        (p->is_esp ? 5 : 0) + (p->num == 1 ? 1 : 0);
+            if (marker_state == 0) {
+                fprintf(stderr,
+                        "live-esp scan: %s label=%s boot-disk=yes "
+                        "rejected: no %s version marker — cannot "
+                        "verify this pair is %s; reflash the "
+                        "stick with a current image or apply an "
+                        "update so the ESP sync writes the "
+                        "marker; ESP root contents: %s\n",
+                        dev, p->label[0] ? p->label : "(none)",
+                        INST_ESP_VERSION_FILE, running, detail);
+                continue;
+            }
+            if (marker_state != 1) {
+                fprintf(stderr,
+                        "live-esp scan: %s label=%s boot-disk=yes "
+                        "rejected: %s version marker is invalid "
+                        "(expected version + sha256 lines) — "
+                        "refusing an unverified pair; ESP root "
+                        "contents: %s\n",
+                        dev, p->label[0] ? p->label : "(none)",
+                        INST_ESP_VERSION_FILE, detail);
+                continue;
+            }
+            if (strcmp(marker.version, running) != 0) {
+                fprintf(stderr,
+                        "live-esp scan: %s label=%s boot-disk=yes "
+                        "rejected: version marker %s does not "
+                        "match the running system %s — refusing "
+                        "to install a different version than the "
+                        "one booted\n",
+                        dev, p->label[0] ? p->label : "(none)",
+                        marker.version, running);
+                continue;
+            }
+            /* Verified candidate. Exactly one may exist on the
+             * boot disk: two verified ESPs is ambiguity, not a
+             * choice to make by score. */
+            (void)labelled;
+            verified++;
             fprintf(stderr,
-                    "live-esp scan: %s label=%s removable=%s "
-                    "data-disk=%s has kernel+initramfs (score %d)\n",
+                    "live-esp scan: %s label=%s boot-disk=yes "
+                    "verified version %s\n",
                     dev, p->label[0] ? p->label : "(none)",
-                    d.removable ? "yes" : "no",
-                    is_data_disk ? "yes" : "no", score);
-            if (score > best_score) {
-                best_score = score;
+                    marker.version);
+            if (verified == 1) {
                 best_disk = d;
                 best_part = pi;
+                best_marker = marker;
             }
         }
         if (!considered)
             fprintf(stderr,
-                    "live-esp scan: %s removable=%s data-disk=%s "
-                    "rejected: no SEVYNESP-labelled or vfat ESP "
-                    "partition\n",
-                    disk, d.removable ? "yes" : "no",
-                    is_data_disk ? "yes" : "no");
+                    "live-esp scan: %s boot-disk=yes rejected: no "
+                    "SEVYNESP-labelled or vfat ESP partition\n",
+                    disk);
+    }
+    if (verified > 1) {
+        fprintf(stderr,
+                "live-esp scan: %d verified ESPs on the boot "
+                "disk %s — refusing to guess which pair booted\n",
+                verified, boot);
+        return -1;
     }
     if (best_part < 0)
         return -1;
     const inst_part *p = &best_disk.parts[best_part];
     char dev[256];
     if (best_disk.is_file)
-        snprintf(dev, sizeof(dev), "%.240s partition %d", best_disk.disk,
-                 p->num);
+        snprintf(dev, sizeof(dev), "%.240s partition %d",
+                 best_disk.disk, p->num);
     else
         inst_part_path(best_disk.disk, p->num, dev, sizeof(dev));
-    if (inst_live_copy_pair(&best_disk, p, tmpdir, cap) != 0) {
+    if (inst_live_copy_pair(&best_disk, p, src->dir,
+                            sizeof(src->dir)) != 0) {
         fprintf(stderr,
                 "live-esp scan: %s chosen but copying the kernel "
                 "+ initramfs out failed\n",
                 dev);
         return -1;
     }
-    printf("live-esp: using %s (label %s, removable %s)\n", dev,
-           p->label[0] ? p->label : "(none)",
-           best_disk.removable ? "yes" : "no");
+    /* Re-read the copied marker and hash the copied pair: what
+     * we stamp is what we actually copied, byte for byte, not
+     * what the scan hoped was there. */
+    char mpath[PATH_MAX];
+    snprintf(mpath, sizeof(mpath), "%s/%s", src->dir,
+             INST_ESP_VERSION_FILE);
+    char *copied_text = read_file_cap(mpath, 1023);
+    inst_esp_marker copied;
+    int copied_ok = copied_text &&
+                    inst_parse_esp_marker(copied_text, &copied) == 0;
+    free(copied_text);
+    if (!copied_ok || strcmp(copied.version, running) != 0 ||
+        strcmp(copied.kern_sha256, best_marker.kern_sha256) != 0 ||
+        strcmp(copied.initrd_sha256, best_marker.initrd_sha256) != 0) {
+        fprintf(stderr,
+                "live-esp scan: copied marker does not match "
+                "the verified marker / running system %s — "
+                "refusing\n",
+                running);
+        return -1;
+    }
+    if (inst_verify_pair_hashes(src->dir, &copied) != 0) {
+        fprintf(stderr,
+                "live-esp scan: copied pair hash mismatch "
+                "against %s — the ESP pair is stale, truncated, "
+                "or corrupt; refusing\n",
+                INST_ESP_VERSION_FILE);
+        return -1;
+    }
+    snprintf(src->version, sizeof(src->version), "%s", copied.version);
+    snprintf(src->kern_sha256, sizeof(src->kern_sha256), "%s",
+             copied.kern_sha256);
+    snprintf(src->initrd_sha256, sizeof(src->initrd_sha256), "%s",
+             copied.initrd_sha256);
+    if (best_disk.is_file)
+        snprintf(src->source, sizeof(src->source), "%s",
+                 best_disk.disk);
+    else
+        snprintf(src->source, sizeof(src->source), "%s", dev);
+    snprintf(src->source_label, sizeof(src->source_label), "%s",
+             p->label[0] ? p->label : "-");
+    printf("live-esp: using %s (label %s, removable %s, "
+           "version %s)\n",
+           dev, p->label[0] ? p->label : "(none)",
+           best_disk.removable ? "yes" : "no", src->version);
     return 0;
 }
 
-static int inst_live_kernel(char *tmpdir, size_t cap,
+static int inst_live_kernel(inst_live_source *src,
                             const char *exclude_disk)
 {
+    memset(src, 0, sizeof(*src));
     const char *dir = inst_live_esp_dir();
     if (dir[0]) {
-        char k[PATH_MAX], i[PATH_MAX];
+        char k[PATH_MAX], i[PATH_MAX], m[PATH_MAX];
         snprintf(k, sizeof(k), "%s/vmlinuz", dir);
         snprintf(i, sizeof(i), "%s/initramfs.cpio.gz", dir);
-        if (!inst_is_file(k) || !inst_is_file(i))
+        snprintf(m, sizeof(m), "%s/%s", dir, INST_ESP_VERSION_FILE);
+        if (!inst_is_file(k) || !inst_is_file(i)) {
+            fprintf(stderr,
+                    "live-esp: %s lacks /vmlinuz or "
+                    "/initramfs.cpio.gz — refusing\n",
+                    dir);
             return -1;
-        snprintf(tmpdir, cap, "%s", dir);
+        }
+        if (!inst_version()[0] ||
+            strcmp(inst_version(), "unknown") == 0) {
+            fprintf(stderr,
+                    "live-esp: running system version is "
+                    "unknown — refusing an unverifiable "
+                    "install source\n");
+            return -1;
+        }
+        char *marker_text = read_file_cap(m, 1023);
+        inst_esp_marker marker;
+        if (!marker_text ||
+            inst_parse_esp_marker(marker_text, &marker) != 0) {
+            fprintf(stderr,
+                    "live-esp: %s has no valid %s version "
+                    "marker — refusing an unverified install "
+                    "source\n",
+                    dir, INST_ESP_VERSION_FILE);
+            free(marker_text);
+            return -1;
+        }
+        free(marker_text);
+        if (strcmp(marker.version, inst_version()) != 0) {
+            fprintf(stderr,
+                    "live-esp: %s version marker %s does not "
+                    "match the running system %s — refusing\n",
+                    dir, marker.version, inst_version());
+            return -1;
+        }
+        if (inst_verify_pair_hashes(dir, &marker) != 0) {
+            fprintf(stderr,
+                    "live-esp: %s pair hash mismatch against "
+                    "%s — refusing a stale or corrupt pair\n",
+                    dir, INST_ESP_VERSION_FILE);
+            return -1;
+        }
+        snprintf(src->dir, sizeof(src->dir), "%s", dir);
+        snprintf(src->version, sizeof(src->version), "%s",
+                 marker.version);
+        snprintf(src->kern_sha256, sizeof(src->kern_sha256), "%s",
+                 marker.kern_sha256);
+        snprintf(src->initrd_sha256, sizeof(src->initrd_sha256),
+                 "%s", marker.initrd_sha256);
+        snprintf(src->source, sizeof(src->source), "%s", dir);
+        snprintf(src->source_label, sizeof(src->source_label), "-");
+        printf("live-esp: using %s (version %s)\n", dir,
+               src->version);
         return 0;
     }
     /* Slow USB enumeration can leave the stick absent from
@@ -20706,7 +21040,7 @@ static int inst_live_kernel(char *tmpdir, size_t cap,
             fprintf(stderr, "live-esp scan: retry %d/%d\n",
                     attempt + 1, retries);
         }
-        if (inst_live_scan_once(exclude_disk, tmpdir, cap) == 0)
+        if (inst_live_scan_once(exclude_disk, src) == 0)
             return 0;
     }
     return -1;
@@ -21203,7 +21537,7 @@ static int inst_wipe_signatures(const inst_disk *d,
                 d->disk, strerror(saved));
         return -1;
     }
-    printf("install: cleared old %s signatures on %s\n",
+    printf("erase: cleared old %s signatures on %s\n",
            plan->format[0] ? plan->format : "disk", d->disk);
     return 0;
 }
@@ -21395,16 +21729,19 @@ static int cmd_install_install(const char *disk_arg, const char *target,
                     files, need[i]);
             return 1;
         }
-    char kern_dir[PATH_MAX] = "";
-    if (inst_live_kernel(kern_dir, sizeof(kern_dir), disk_arg) != 0) {
+    inst_live_source live_src;
+    if (inst_live_kernel(&live_src, disk_arg) != 0) {
         fprintf(stderr,
-                "error: cannot find the live kernel + initramfs — "
-                "no SEVYNESP/ESP partition outside the install "
-                "target carries /vmlinuz + /initramfs.cpio.gz "
-                "(see the live-esp scan lines above for every "
-                "device checked and why it was rejected)\n");
+                "error: no verified install source — the boot "
+                "disk must carry /vmlinuz + /initramfs.cpio.gz "
+                "with a %s marker matching the running system "
+                "%s (see the live-esp scan lines above for every "
+                "device checked and why it was rejected). "
+                "Nothing was written.\n",
+                INST_ESP_VERSION_FILE, inst_version());
         return 1;
     }
+    const char *kern_dir = live_src.dir;
     char **mods = NULL;
     int nmods = 0;
     if (inst_grub_mods(&mods, &nmods) != 0) {
@@ -21512,7 +21849,8 @@ static int cmd_install_install(const char *disk_arg, const char *target,
     inst_esp_mkdir(&esp_io, "::/EFI/BOOT");
     inst_esp_mkdir(&esp_io, "::/EFI/ubuntu");
     char shim[PATH_MAX], grub[PATH_MAX], mmx[PATH_MAX], fbx[PATH_MAX],
-        csv[PATH_MAX], pf2[PATH_MAX], kern[PATH_MAX], initrd[PATH_MAX];
+        csv[PATH_MAX], pf2[PATH_MAX], kern[PATH_MAX], initrd[PATH_MAX],
+        vermark[PATH_MAX];
     snprintf(shim, sizeof(shim), "%s/shimx64.efi", files);
     snprintf(grub, sizeof(grub), "%s/grubx64.efi", files);
     snprintf(mmx, sizeof(mmx), "%s/mmx64.efi", files);
@@ -21521,6 +21859,8 @@ static int cmd_install_install(const char *disk_arg, const char *target,
     snprintf(pf2, sizeof(pf2), "%s/unicode.pf2", files);
     snprintf(kern, sizeof(kern), "%s/vmlinuz", kern_dir);
     snprintf(initrd, sizeof(initrd), "%s/initramfs.cpio.gz", kern_dir);
+    snprintf(vermark, sizeof(vermark), "%s/%s", kern_dir,
+             INST_ESP_VERSION_FILE);
     char *boot_srcs[] = {shim, grub, mmx, fbx};
     char *ubuntu_srcs[] = {shim, grub, mmx, csv, pf2};
     int ok = 1;
@@ -21547,6 +21887,14 @@ static int cmd_install_install(const char *disk_arg, const char *target,
     if (ok && inst_esp_copy(&esp_io, (char *[]){initrd}, 1,
                             "::/initramfs.cpio.gz") != 0)
         ok = 0;
+    /* The new ESP carries the copied pair's version marker, so
+     * a later install from this disk can verify it. */
+    if (ok) {
+        char guest[64];
+        snprintf(guest, sizeof(guest), "::/%s", INST_ESP_VERSION_FILE);
+        if (inst_esp_copy(&esp_io, (char *[]){vermark}, 1, guest) != 0)
+            ok = 0;
+    }
     char grubcfg[PATH_MAX];
     snprintf(grubcfg, sizeof(grubcfg), "/tmp/sevyn-inst-grub-%d",
              (int)getpid());
@@ -21591,7 +21939,9 @@ static int cmd_install_install(const char *disk_arg, const char *target,
         inst_io_cleanup(&data_io);
         return 1;
     }
-    if (inst_write_slots(&data_io, kern_dir, inst_version()) != 0) {
+    /* Slot-state stamps the COPIED pair's marker version, not
+     * merely the running session's. */
+    if (inst_write_slots(&data_io, kern_dir, live_src.version) != 0) {
         fprintf(stderr, "error: writing the slot layout failed\n");
         inst_io_cleanup(&data_io);
         return 1;
@@ -21630,13 +21980,39 @@ static int cmd_install_install(const char *disk_arg, const char *target,
                         "not found\n");
         return 1;
     }
+    char vermark_guest[64];
+    snprintf(vermark_guest, sizeof(vermark_guest), "::/%s",
+             INST_ESP_VERSION_FILE);
     if (!inst_fat_has(&d4, vesp, "::/EFI/ubuntu/grub.cfg") ||
         !inst_fat_has(&d4, vesp, "::/vmlinuz") ||
         !inst_fat_has(&d4, vesp, "::/initramfs.cpio.gz") ||
+        !inst_fat_has(&d4, vesp, vermark_guest) ||
         !inst_fat_has(&d4, vesp, "::/EFI/BOOT/BOOTX64.EFI")) {
         fprintf(stderr, "error: verification failed — ESP files "
                         "missing\n");
         return 1;
+    }
+    /* The new ESP's marker must be the verified source marker,
+     * not merely present. */
+    {
+        char *marker_text = inst_fat_read(&d4, vesp, vermark_guest);
+        inst_esp_marker written;
+        int marker_ok =
+            marker_text &&
+            inst_parse_esp_marker(marker_text, &written) == 0 &&
+            strcmp(written.version, live_src.version) == 0 &&
+            strcmp(written.kern_sha256, live_src.kern_sha256) == 0 &&
+            strcmp(written.initrd_sha256,
+                   live_src.initrd_sha256) == 0;
+        free(marker_text);
+        if (!marker_ok) {
+            fprintf(stderr,
+                    "error: verification failed — new ESP %s "
+                    "does not match the verified install "
+                    "source\n",
+                    INST_ESP_VERSION_FILE);
+            return 1;
+        }
     }
     char *cfg = inst_fat_read(&d4, vesp, "::/EFI/ubuntu/grub.cfg");
     if (!cfg || !strstr(cfg, "SevynOS") ||
@@ -21678,11 +22054,215 @@ static int cmd_install_install(const char *disk_arg, const char *target,
     printf("install: ok\n");
     printf("disk: %s\n", plan.disk);
     printf("mode: %s\n", inst_mode_name(plan.mode));
+    printf("installed-version: %s\n", live_src.version);
+    printf("install-source: %s\n", live_src.source);
+    printf("install-source-label: %s\n", live_src.source_label);
     printf("esp: %d\n", plan.esp_num);
     printf("data: %d\n", plan.data_num);
     printf("protected: untouched\n");
     if (!plan.wipe && plan.has_windows)
         printf("windows: untouched\n");
+    return 0;
+}
+
+/* Standalone wipe/format (2026-12-15): erase a disk WITHOUT
+ * installing, leaving a blank GPT ready for a fresh install.
+ * Before this, erase existed only inside the install flow, and
+ * when the Installer auto-planned there was no way to reach it
+ * at all — Kevon had no way to wipe the Mac's drive before
+ * starting. Same safety shape as whole-disk install: explicit
+ * --yes, boot disk refused, disk identity re-probed before
+ * writing, partitions unmounted, swap deactivated, foreign
+ * signatures zeroed, table zapped. Unlike install, a disk too
+ * small for SevynOS may still be wiped. Fail-closed beyond
+ * install: an unidentifiable boot disk refuses the wipe
+ * outright (standalone destruction, no install benefit to
+ * weigh), and a partition device is never a wipe target.
+ * Signature removal is not a secure erase — bulk data remains
+ * in now-unallocated space, and the output says so. */
+static int cmd_install_wipe(const char *disk_arg, int yes)
+{
+    if (!disk_arg) {
+        fprintf(stderr, "error: wipe needs --disk <disk>\n");
+        return 1;
+    }
+    /* A partition is not a disk: /sys/class/block/<dev>/partition
+     * exists only for partitions. Image files (host tests) are
+     * regular files and skip this. */
+    {
+        struct stat st;
+        if (stat(disk_arg, &st) == 0 && S_ISBLK(st.st_mode)) {
+            const char *base = strrchr(disk_arg, '/');
+            base = base ? base + 1 : disk_arg;
+            char syspath[512];
+            snprintf(syspath, sizeof(syspath),
+                     "/sys/class/block/%s/partition", base);
+            if (access(syspath, F_OK) == 0) {
+                fprintf(stderr,
+                        "error: %s is a partition, not a whole "
+                        "disk — refusing to wipe\n",
+                        disk_arg);
+                return 1;
+            }
+        }
+    }
+    inst_disk d;
+    if (inst_probe_disk(disk_arg, &d) != 0) {
+        fprintf(stderr, "error: cannot read disk %s\n", disk_arg);
+        return 1;
+    }
+    char boot[256] = "";
+    if (inst_boot_disk(boot, sizeof(boot)) != 0 || !boot[0]) {
+        fprintf(stderr,
+                "error: cannot identify the boot disk — "
+                "refusing to wipe %s\n",
+                disk_arg);
+        return 1;
+    }
+    if (inst_same_disk(boot, disk_arg)) {
+        fprintf(stderr,
+                "error: %s is the boot disk — refusing to wipe "
+                "the running system\n",
+                disk_arg);
+        return 1;
+    }
+    if (!yes) {
+        /* Preview only: name what would be destroyed, write
+         * nothing. */
+        printf("wipe: preview\n");
+        printf("disk: %s\n", disk_arg);
+        printf("format: %s\n", d.format);
+        printf("contents: %s\n", d.contents[0] ? d.contents : "-");
+        printf("destroyed:");
+        if (d.nparts == 0)
+            printf(" none (%s — the whole disk would be erased)",
+                   d.contents[0] ? d.contents : d.format);
+        for (int i = 0; i < d.nparts; i++)
+            printf(" %d", d.parts[i].num);
+        printf("\n");
+        for (int i = 0; i < d.nparts; i++) {
+            const inst_part *part = &d.parts[i];
+            printf("destroyed-detail: %d %s type: %s fs: %s "
+                   "label: %s size-mb: %llu\n",
+                   part->num,
+                   part->name[0] ? part->name : "(unnamed)",
+                   part->type[0] ? part->type : "-",
+                   part->fs[0] ? part->fs : "-",
+                   part->label[0] ? part->label : "-",
+                   part->end >= part->start
+                       ? inst_sectors_mb(&d,
+                                         part->end - part->start + 1)
+                       : 0);
+        }
+        fprintf(stderr,
+                "error: refusing to wipe %s without --yes — "
+                "wiping deletes EVERYTHING on the disk and "
+                "leaves a blank GPT; it does not install "
+                "SevynOS, and it is not a secure erase\n",
+                disk_arg);
+        return 1;
+    }
+    /* Re-probe: the disk must be the one that was confirmed —
+     * same size, format, and partition layout. */
+    inst_disk d2;
+    if (inst_probe_disk(disk_arg, &d2) != 0) {
+        fprintf(stderr, "error: cannot re-read disk %s\n", disk_arg);
+        return 1;
+    }
+    int same = d.size_sectors == d2.size_sectors &&
+               d.nparts == d2.nparts &&
+               d.total_parts == d2.total_parts &&
+               strcmp(d.format, d2.format) == 0;
+    for (int i = 0; same && i < d.nparts; i++)
+        same = d.parts[i].num == d2.parts[i].num &&
+               d.parts[i].start == d2.parts[i].start &&
+               d.parts[i].end == d2.parts[i].end &&
+               strcmp(d.parts[i].label, d2.parts[i].label) == 0;
+    if (!same) {
+        fprintf(stderr,
+                "error: disk %s changed since it was read — "
+                "re-check it and confirm the wipe again\n",
+                disk_arg);
+        return 1;
+    }
+    /* Everything on the disk is destroyed: name it for the
+     * result (the UI confirmation already named it from the
+     * whole-disk plan). */
+    inst_plan plan;
+    memset(&plan, 0, sizeof(plan));
+    plan.wipe = 1;
+    snprintf(plan.format, sizeof(plan.format), "%s", d.format);
+    snprintf(plan.contents, sizeof(plan.contents), "%s", d.contents);
+    for (int i = 0; i < d.nparts; i++)
+        plan.destroyed[plan.ndestroyed++] = d.parts[i].num;
+    plan.destroyed_unknown = d.incomplete || d.total_parts > d.nparts;
+    printf("wipe: erasing %s (%s)\n", disk_arg,
+           d.contents[0] ? d.contents : d.format);
+    fflush(stdout);
+    if (inst_unmount_target(&d) != 0 ||
+        inst_swapoff_target(&d) != 0)
+        return 1;
+    if (inst_wipe_signatures(&d, &plan) != 0)
+        return 1;
+    char *zap[] = {"sgdisk", "--zap-all", (char *)disk_arg, NULL};
+    if (inst_sgdisk_or_err(zap, "sgdisk --zap-all") != 0)
+        return 1;
+    /* Leave a blank GPT (not no table at all): the next
+     * installer run sees a clean, empty disk and auto-plans a
+     * fresh install on it. */
+    char *clear[] = {"sgdisk", "--clear", (char *)disk_arg, NULL};
+    if (inst_sgdisk_or_err(clear, "sgdisk --clear") != 0)
+        return 1;
+    inst_disk d3;
+    if (inst_probe_disk(disk_arg, &d3) != 0 || d3.nparts != 0 ||
+        strcmp(d3.format, "gpt") != 0) {
+        fprintf(stderr,
+                "error: wipe verification failed — %s does not "
+                "read back as a blank GPT (format %s, %d "
+                "partitions)\n",
+                disk_arg, d3.format, d3.nparts);
+        return 1;
+    }
+    printf("wipe: ok\n");
+    printf("disk: %s\n", disk_arg);
+    printf("previous-format: %s\n", d.format);
+    printf("previous-contents: %s\n",
+           d.contents[0] ? d.contents : "-");
+    printf("destroyed:");
+    if (plan.ndestroyed == 0)
+        printf(" none (%s — the whole disk was erased)",
+               d.contents[0] ? d.contents : d.format);
+    for (int i = 0; i < plan.ndestroyed; i++)
+        printf(" %d", plan.destroyed[i]);
+    if (plan.destroyed_unknown)
+        printf(" (and anything else on the disk — its table "
+               "could not be fully read)");
+    printf("\n");
+    for (int i = 0; i < plan.ndestroyed; i++) {
+        const inst_part *part = NULL;
+        for (int j = 0; j < d.nparts; j++)
+            if (d.parts[j].num == plan.destroyed[i])
+                part = &d.parts[j];
+        if (!part)
+            continue;
+        printf("destroyed-detail: %d %s type: %s fs: %s "
+               "label: %s size-mb: %llu\n",
+               part->num, part->name[0] ? part->name : "(unnamed)",
+               part->type[0] ? part->type : "-",
+               part->fs[0] ? part->fs : "-",
+               part->label[0] ? part->label : "-",
+               part->end >= part->start
+                   ? inst_sectors_mb(&d, part->end - part->start + 1)
+                   : 0);
+    }
+    if (plan.ndestroyed == 0)
+        printf("destroyed-detail: %s\n",
+               d.contents[0] ? d.contents : d.format);
+    printf("result: blank-gpt\n");
+    printf("partitions: 0\n");
+    printf("note: signature removal, not a secure erase — old "
+           "data remains in unallocated space until "
+           "overwritten\n");
     return 0;
 }
 
@@ -21734,7 +22314,7 @@ static int cmd_install(int argc, char **argv)
     if (argc < 3) {
         fprintf(stderr,
                 "usage: sevyn install "
-                "probe|plan|install|status [...]\n");
+                "probe|plan|install|wipe|status [...]\n");
         return 1;
     }
     const char *disk = NULL, *target = NULL;
@@ -21767,6 +22347,15 @@ static int cmd_install(int argc, char **argv)
         return cmd_install_plan(disk, target);
     if (strcmp(argv[2], "install") == 0)
         return cmd_install_install(disk, target, yes);
+    if (strcmp(argv[2], "wipe") == 0) {
+        if (target) {
+            fprintf(stderr,
+                    "error: wipe takes no --target — it erases "
+                    "the whole disk\n");
+            return 1;
+        }
+        return cmd_install_wipe(disk, yes);
+    }
     if (strcmp(argv[2], "status") == 0)
         return cmd_install_status();
     fprintf(stderr, "error: unknown install verb %s\n", argv[2]);
