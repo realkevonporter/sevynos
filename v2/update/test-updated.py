@@ -950,6 +950,10 @@ def main():
     (esp / "EFI" / "ubuntu").mkdir(parents=True)
     (esp / "vmlinuz").write_bytes(kern_a.read_bytes())
     (esp / "initramfs.cpio.gz").write_bytes(init_a.read_bytes())
+    (esp / "sevyn-version.txt").write_text(
+        "version=m9-esp-1\n"
+        f"vmlinuz_sha256={sha256_file(kern_a)}\n"
+        f"initramfs_sha256={sha256_file(init_a)}\n")
     (esp / "EFI" / "ubuntu" / "grub.cfg").write_text(
         "# SevynOS boot menu (GRUB, loaded by shim under Secure Boot).\n"
         "set timeout=3\n"
@@ -1068,6 +1072,11 @@ def main():
     check("grub.cfg pins the data partition by PARTUUID",
           "sevyn.data=PARTUUID=11111111-2222-3333-4444-555555555555"
           in grub, grub)
+    check("ESP version marker stamped with the new version",
+          (esp / "sevyn-version.txt").read_text() ==
+          "version=m9-esp-2\n"
+          f"vmlinuz_sha256={sha256_file(kern_b)}\n"
+          f"initramfs_sha256={sha256_file(init_b)}\n")
     check("ESP sync leaves no temp files",
           not list(esp.glob("*.tmp.*")) and
           not list((esp / "EFI" / "ubuntu").glob("*.tmp.*")))
@@ -1127,6 +1136,9 @@ def main():
           st2["attempts"] == 0, str(st2))
     check("ESP /vmlinuz restored to the good kernel",
           sha256_file(esp / "vmlinuz") == sha256_file(kern_a))
+    check("restore clears the version marker (good version "
+          "unrecorded — never stamp a guess)",
+          not (esp / "sevyn-version.txt").exists())
     grub = (esp / "EFI" / "ubuntu" / "grub.cfg").read_text()
     check("grub.cfg default entry back to the good slot",
           "linux /vmlinuz console=tty0 console=ttyS0 sevyn.slot=A"

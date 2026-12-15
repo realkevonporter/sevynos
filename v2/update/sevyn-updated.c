@@ -334,6 +334,13 @@ static const char *g_status_sock_path; /* SEVYN_STATUS_SOCK */
 
 #define ESP_MOUNT_POINT "/esp"
 #define ESP_GRUB_CFG_REL "EFI/ubuntu/grub.cfg"
+/* ESP-root version marker beside /vmlinuz + /initramfs.cpio.gz:
+ * hash-bound (version + sha256 of both files); the installer
+ * only installs a pair whose marker matches the running
+ * system, from the boot disk. Every sync that lands a new pair
+ * rewrites it; a restore (good slot's version is not recorded)
+ * removes it rather than stamp a wrong version. */
+#define ESP_VERSION_FILE "sevyn-version.txt"
 static int g_console_fd = -1;
 static volatile sig_atomic_t g_stop = 0;
 
@@ -2569,7 +2576,7 @@ static int esp_sync_files(const char *esp_dir,
                           const char *new_kern, const char *new_initrd,
                           const char *good_kern, const char *good_initrd,
                           char active_slot, char good_slot,
-                          const char *partuuid,
+                          const char *partuuid, const char *new_version,
                           char *err, size_t errcap)
 {
     /* Stale temps from an interrupted sync first: they inflate the
@@ -2743,6 +2750,53 @@ static int esp_sync_files(const char *esp_dir,
             prev_available = 0;
         } else {
             prev_on_disk = 1;
+        }
+    }
+    /* Version marker for the pair just landed (see
+     * ESP_VERSION_FILE). Written after the pair, before
+     * grub.cfg: a sync that cannot stamp the pair fails rather
+     * than leave a falsely verified ESP. NULL version (restore:
+     * the good slot's version is not recorded) removes the
+     * marker — installer verification then fails closed until a
+     * later verified sync or reflash. */
+    {
+        char marker_path[PATH_MAX];
+        if (snprintf(marker_path, sizeof(marker_path), "%s/%s",
+                     esp_dir, ESP_VERSION_FILE) >=
+            (int)sizeof(marker_path)) {
+            snprintf(err, errcap, "ESP sync: marker path too long");
+            return -1;
+        }
+        if (new_version && new_version[0]) {
+            char kern_hash[65], initrd_hash[65];
+            if (sha256_file_hex(new_kern, kern_hash) != 0 ||
+                sha256_file_hex(new_initrd, initrd_hash) != 0) {
+                snprintf(err, errcap,
+                         "ESP sync: cannot hash new pair for %s "
+                         "marker",
+                         ESP_VERSION_FILE);
+                log_line("UPDATE ESP SYNC FAIL %s", err);
+                return -1;
+            }
+            char marker_text[384];
+            snprintf(marker_text, sizeof(marker_text),
+                     "version=%s\n"
+                     "vmlinuz_sha256=%s\n"
+                     "initramfs_sha256=%s\n",
+                     new_version, kern_hash, initrd_hash);
+            if (write_file_atomic(marker_path, marker_text) != 0) {
+                snprintf(err, errcap,
+                         "ESP sync: cannot write %s marker",
+                         ESP_VERSION_FILE);
+                log_line("UPDATE ESP SYNC FAIL %s", err);
+                return -1;
+            }
+        } else if (unlink(marker_path) != 0 && errno != ENOENT) {
+            snprintf(err, errcap,
+                     "ESP sync: cannot clear stale %s marker",
+                     ESP_VERSION_FILE);
+            log_line("UPDATE ESP SYNC FAIL %s", err);
+            return -1;
         }
     }
     if (sync_dir(esp_dir) != 0) {
@@ -3263,6 +3317,7 @@ static void esp_release(int mounted)
  * slot-only: whole-disk/host-test, see esp_resolve), -1 on failure
  * with err filled. */
 static int esp_sync_apply(const char *slot_dir, char idle, char good,
+                          const char *new_version,
                           char *err, size_t errcap)
 {
     err[0] = '\0';
@@ -3295,7 +3350,7 @@ static int esp_sync_apply(const char *slot_dir, char idle, char good,
     char *partuuid = data_partuuid();
     int r = esp_sync_files(esp, new_kern, new_initrd, good_kern,
                            good_initrd, idle, good, partuuid,
-                           err, errcap);
+                           new_version, err, errcap);
     free(partuuid);
     esp_release(mounted);
     if (r != 0 && err[0] == '\0')
@@ -3331,8 +3386,10 @@ static int esp_sync_restore(const char *slot_dir, char good,
     if (rc != 0)
         return rc == 1 ? 0 : -1;
     char *partuuid = data_partuuid();
+    /* Restore: the good slot's version is not recorded in
+     * slot-state, so the marker is cleared, never guessed. */
     int r = esp_sync_files(esp, kern, initrd, kern, initrd, good, good,
-                           partuuid, err, errcap);
+                           partuuid, NULL, err, errcap);
     free(partuuid);
     esp_release(mounted);
     if (r != 0 && err[0] == '\0')
@@ -3559,7 +3616,8 @@ static void apply_child(int listen_fd, int ctl_fd, int progress_w,
      * never boot. A sync failure aborts the apply WITHOUT flipping
      * the state; the running system keeps booting the old kernel. */
     child_report(PHASE_ESP_SYNC, g_child_total);
-    if (esp_sync_apply(slot_dir, idle, st.good, err, sizeof(err)) != 0)
+    if (esp_sync_apply(slot_dir, idle, st.good, feed.version, err,
+                       sizeof(err)) != 0)
         child_fail(err);
     /* Flip the state: the idle slot becomes active; the good slot is
      * untouched until the new slot proves itself healthy. The reboot
@@ -4072,7 +4130,8 @@ static int repair_pending_esp(char *err, size_t errcap)
     esp_log("UPDATE ESP repair: re-syncing pending slot %c "
             "(version %s, good slot %c, attempts %d)",
             st.active, st.version, st.good, st.attempts);
-    return esp_sync_apply(slot_dir, st.active, st.good, err, errcap);
+    return esp_sync_apply(slot_dir, st.active, st.good, st.version,
+                          err, errcap);
 }
 
 static void run_verb(const char *verb_line, reply_fn reply, void *ctx,

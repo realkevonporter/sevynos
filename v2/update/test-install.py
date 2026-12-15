@@ -71,6 +71,12 @@ SEVYN_C = HERE / "sevyn.c"
 CHECKS = []
 
 
+def marker_text(version, kern, initrd):
+    return (f"version={version}\n"
+            f"vmlinuz_sha256={hashlib.sha256(kern).hexdigest()}\n"
+            f"initramfs_sha256={hashlib.sha256(initrd).hexdigest()}\n")
+
+
 def check(name, ok, detail=""):
     CHECKS.append((name, bool(ok), detail))
     print(f"  {'ok' if ok else 'FAIL'}: {name}" +
@@ -206,6 +212,10 @@ def main():
         live_esp.mkdir()
         (live_esp / "vmlinuz").write_bytes(b"dummy-kernel\n")
         (live_esp / "initramfs.cpio.gz").write_bytes(b"dummy-initramfs\n")
+        # Verified install source: the pair's version marker must
+        # match SEVYN_INSTALL_VERSION below.
+        (live_esp / "sevyn-version.txt").write_text(marker_text(
+            "m11-test-1", b"dummy-kernel\n", b"dummy-initramfs\n"))
         mounts = td / "mounts"
         mounts.write_text("proc /proc proc rw 0 0\n")
         env = {
@@ -376,6 +386,7 @@ def main():
                           expect=0)
         check("install free-space succeeds",
               "install: ok" in r.stdout, r.stdout[:300] + r.stderr[:300])
+        install_out = r.stdout
         check("Windows partitions byte-identical after free-space install",
               region_hash(d_free, 1) == win_esp_before and
               region_hash(d_free, 2) == win_ntfs_before)
@@ -393,6 +404,14 @@ def main():
         check("new ESP carries kernel + initramfs",
               esp_file(d_free, 3, "/vmlinuz") is not None and
               esp_file(d_free, 3, "/initramfs.cpio.gz") is not None)
+        check("install reports the verified installed version + source",
+              "installed-version: m11-test-1" in install_out and
+              f"install-source: {live_esp}" in install_out,
+              install_out[:400])
+        check("new ESP carries the version marker of the copied pair",
+              esp_file(d_free, 3, "/sevyn-version.txt") ==
+              marker_text("m11-test-1", b"dummy-kernel\n",
+                          b"dummy-initramfs\n").encode())
         check("new ESP carries the fallback bootloader",
               esp_file(d_free, 3, "/EFI/BOOT/BOOTX64.EFI") is not None)
         check("new ESP carries the Windows chainload entry",
@@ -401,6 +420,9 @@ def main():
         state = data_file(d_free, 4, "/slot-state.json")
         check("data partition carries the slot layout",
               state is not None and b'"active": "A"' in state,
+              (state or b"")[:200])
+        check("slot-state stamps the copied pair's marker version",
+              state is not None and b"m11-test-1" in state,
               (state or b"")[:200])
         r = sevyn_install("status", "--disk", str(d_free))
         check("status on a live (non-installed) host reports not "
@@ -929,7 +951,11 @@ def main():
                 start = end + 1
             return disk
 
-        def scan_env(candidates, removable, data_disk):
+        def scan_env(candidates, removable, boot_disk):
+            # Verified source: only the BOOT disk may supply the
+            # pair. The boot disk is named by init's boot-mode
+            # marker (live session: /data is tmpfs), exactly as
+            # on the stick.
             e = dict(env)
             e["SEVYN_INSTALL_LIVE_ESP_DIR"] = ""
             e["SEVYN_INSTALL_LIVE_ESP_DISKS"] = ":".join(
@@ -938,15 +964,25 @@ def main():
                 str(c) for c in removable)
             e["SEVYN_INSTALL_LIVE_ESP_RETRIES"] = "1"
             m = td / "mounts-scan"
-            m.write_text(f"{data_disk} /data ext4 rw 0 0\n")
+            m.write_text("tmpfs /data tmpfs rw,size=2048m 0 0\n")
             e["SEVYN_INSTALL_PROC_MOUNTS"] = str(m)
+            marker = td / "boot-marker-scan"
+            marker.write_text(
+                "mode=install\nlive=1\ninstall=1\n"
+                f"data_dev={boot_disk}\n")
+            e["SEVYN_BOOT_MARKER"] = str(marker)
             return e
 
-        pair = lambda tag: {"/vmlinuz": tag + b"-kernel\n",
-                            "/initramfs.cpio.gz": tag + b"-initrd\n"}
-        # Internal install: SEVYNESP p1 + SEVYN_DATA p2, and /data
-        # mounted from it (the by-label race). Stick: SEVYN_DATA
-        # p1, SEVYNESP p2 (ESP is NOT partition 1), removable.
+        def pair(tag, version="m11-test-1"):
+            kern = tag + b"-kernel\n"
+            initrd = tag + b"-initrd\n"
+            return {"/vmlinuz": kern,
+                    "/initramfs.cpio.gz": initrd,
+                    "/sevyn-version.txt": marker_text(
+                        version, kern, initrd).encode()}
+        # Internal install: SEVYNESP p1 + SEVYN_DATA p2 with an
+        # identical label. Stick (the boot disk): SEVYN_DATA p1,
+        # SEVYNESP p2 (ESP is NOT partition 1), removable.
         d_internal = build_live_disk("internal.img", [
             (64, ESP_TYPE, "vfat", "SEVYNESP", pair(b"internal")),
             (64, LINUX_TYPE, "ext4", "SEVYN_DATA", {}),
@@ -957,32 +993,34 @@ def main():
         ])
         d_target1 = build_disk("scan-target1.img", "windows-free")
         e = scan_env([d_internal, d_stick, d_target1], [d_stick],
-                     d_internal)
+                     d_stick)
         r = run([str(sevyn), "install", "install", "--disk",
                  str(d_target1), "--yes"], env=e)
-        check("live-ESP scan picks the removable stick over the "
-              "identical-label internal ESP (/data internal, stick "
-              "ESP not partition 1)",
+        check("verified source: boot stick supplies the pair, "
+              "identical-label internal ESP rejected as not the "
+              "boot disk (stick ESP not partition 1)",
               r.returncode == 0 and
               f"live-esp: using {d_stick} partition 2" in r.stdout and
-              esp_file(d_target1, 3, "/vmlinuz") == b"stick-kernel\n",
+              "rejected: not the boot disk" in r.stderr and
+              "installed-version: m11-test-1" in r.stdout and
+              f"install-source: {d_stick}" in r.stdout and
+              esp_file(d_target1, 3, "/vmlinuz") == b"stick-kernel\n" and
+              esp_file(d_target1, 3, "/sevyn-version.txt") ==
+              marker_text("m11-test-1", b"stick-kernel\n",
+                          b"stick-initrd\n").encode(),
               f"rc={r.returncode} out={r.stdout[:300]} "
               f"err={r.stderr[:500]}")
 
-        # The install target is excluded even when it would win:
-        # it is removable with a SEVYNESP pair (score 56) while
-        # the stick here is non-removable and only carries the
-        # /data bonus (35) — without exclusion the target's own
-        # ESP, about to be replaced, would supply the pair.
-        # (/data cannot sit on the target: boot-disk protection
-        # refuses that install before the scan ever runs.)
+        # The install target is excluded even though it carries
+        # a verified SEVYNESP pair: its ESP is about to be
+        # replaced, so it must never supply the pair.
         d_target2 = build_live_disk("scan-target2.img", [
             (64, ESP_TYPE, "vfat", "SEVYNESP", pair(b"target")),
         ], free_mb=4096)
         e = scan_env([d_target2, d_stick], [d_target2], d_stick)
         r = run([str(sevyn), "install", "install", "--disk",
                  str(d_target2), "--target", "free", "--yes"], env=e)
-        check("live-ESP scan excludes the install target",
+        check("verified source excludes the install target",
               r.returncode == 0 and
               "skipped (install target)" in r.stderr and
               f"live-esp: using {d_stick} partition 2" in r.stdout and
@@ -1063,6 +1101,206 @@ def main():
               "mount/read failed" not in r.stderr,
               f"rc={r.returncode} out={r.stdout[:200]} "
               f"err={r.stderr[:600]}")
+
+        # --- verified source refusals (2026-12-15) ---
+        # Boot stick marker is an OLD version while the internal
+        # ESP matches the running system: refuse, never fall
+        # back to the internal pair — that fallback is how a
+        # clean install booted the old system.
+        d_old_stick = build_live_disk("old-stick.img", [
+            (64, ESP_TYPE, "vfat", "SEVYNESP",
+             pair(b"oldstick", "old-version-0")),
+            (64, LINUX_TYPE, "ext4", "SEVYN_DATA", {}),
+        ])
+        before = hashlib.sha256(d_target3.read_bytes()).hexdigest()
+        e = scan_env([d_internal, d_old_stick, d_target3],
+                     [d_old_stick], d_old_stick)
+        r = run([str(sevyn), "install", "install", "--disk",
+                 str(d_target3), "--yes"], env=e)
+        check("verified source: boot-disk marker mismatch refuses, "
+              "matching internal ESP not used, target untouched",
+              r.returncode != 0 and
+              "version marker old-version-0 does not match the "
+              "running system m11-test-1" in r.stderr and
+              "rejected: not the boot disk" in r.stderr and
+              hashlib.sha256(d_target3.read_bytes()).hexdigest()
+              == before,
+              f"rc={r.returncode} err={r.stderr[:600]}")
+
+        # No marker at all (legacy ESP): unverifiable, refuse
+        # with the reflash/update explanation.
+        d_nomarker = build_live_disk("nomarker.img", [
+            (64, ESP_TYPE, "vfat", "SEVYNESP",
+             {"/vmlinuz": b"nomarker-kernel\n",
+              "/initramfs.cpio.gz": b"nomarker-initrd\n"}),
+            (64, LINUX_TYPE, "ext4", "SEVYN_DATA", {}),
+        ])
+        e = scan_env([d_nomarker, d_target3], [d_nomarker],
+                     d_nomarker)
+        r = run([str(sevyn), "install", "install", "--disk",
+                 str(d_target3), "--yes"], env=e)
+        check("verified source: missing version marker refuses",
+              r.returncode != 0 and
+              "no sevyn-version.txt version marker" in r.stderr and
+              hashlib.sha256(d_target3.read_bytes()).hexdigest()
+              == before,
+              f"rc={r.returncode} err={r.stderr[:600]}")
+
+        # Unknown boot disk (no marker, tmpfs /data): refuse
+        # rather than scan-and-guess.
+        e = scan_env([d_stick, d_target3], [d_stick], d_stick)
+        e["SEVYN_BOOT_MARKER"] = str(td / "no-boot-marker")
+        r = run([str(sevyn), "install", "install", "--disk",
+                 str(d_target3), "--yes"], env=e)
+        check("verified source: unknown boot disk refuses",
+              r.returncode != 0 and
+              "boot disk unknown" in r.stderr and
+              hashlib.sha256(d_target3.read_bytes()).hexdigest()
+              == before,
+              f"rc={r.returncode} err={r.stderr[:600]}")
+
+        # The live-ESP-dir shortcut is verified the same way.
+        bad_live = td / "live-esp-bad"
+        bad_live.mkdir()
+        (bad_live / "vmlinuz").write_bytes(b"bad-kernel\n")
+        (bad_live / "initramfs.cpio.gz").write_bytes(b"bad-initrd\n")
+        (bad_live / "sevyn-version.txt").write_text(marker_text(
+            "old-version-0", b"bad-kernel\n", b"bad-initrd\n"))
+        e = dict(env)
+        e["SEVYN_INSTALL_LIVE_ESP_DIR"] = str(bad_live)
+        r = run([str(sevyn), "install", "install", "--disk",
+                 str(d_target3), "--yes"], env=e)
+        check("verified source: live-ESP-dir mismatch refuses",
+              r.returncode != 0 and
+              "does not match the running system" in r.stderr and
+              hashlib.sha256(d_target3.read_bytes()).hexdigest()
+              == before,
+              f"rc={r.returncode} err={r.stderr[:600]}")
+
+        # Hash-bound marker: right version, wrong pair hashes
+        # (stale/truncated pair under a fresh marker) refuses.
+        d_badhash = build_live_disk("badhash.img", [
+            (64, ESP_TYPE, "vfat", "SEVYNESP",
+             {"/vmlinuz": b"badhash-kernel\n",
+              "/initramfs.cpio.gz": b"badhash-initrd\n",
+              "/sevyn-version.txt": marker_text(
+                  "m11-test-1", b"other-kernel\n",
+                  b"other-initrd\n").encode()}),
+            (64, LINUX_TYPE, "ext4", "SEVYN_DATA", {}),
+        ])
+        e = scan_env([d_badhash, d_target3], [d_badhash],
+                     d_badhash)
+        r = run([str(sevyn), "install", "install", "--disk",
+                 str(d_target3), "--yes"], env=e)
+        check("verified source: pair hash mismatch refuses",
+              r.returncode != 0 and
+              "hash mismatch" in r.stderr and
+              hashlib.sha256(d_target3.read_bytes()).hexdigest()
+              == before,
+              f"rc={r.returncode} err={r.stderr[:600]}")
+
+        # --- standalone wipe/format (2026-12-15) ---
+        # Wipe is fail-closed on boot identity: env_wipe names
+        # the stick as boot disk (live session marker).
+        env_wipe = dict(env)
+        wipe_marker = td / "boot-marker-wipe-ok"
+        wipe_marker.write_text(f"mode=install\ndata_dev={d_stick}\n")
+        env_wipe["SEVYN_BOOT_MARKER"] = str(wipe_marker)
+
+        def sevyn_wipe(*args):
+            return run([str(sevyn), "install", "wipe", *args],
+                       env=env_wipe)
+        d_wipe = build_live_disk("wipe-gpt.img", [
+            (64, ESP_TYPE, "vfat", "SEVYNESP", pair(b"wipe")),
+            (64, LINUX_TYPE, "ext4", "SEVYN_DATA", {}),
+        ])
+        before = hashlib.sha256(d_wipe.read_bytes()).hexdigest()
+        r = sevyn_wipe("--disk", str(d_wipe))
+        check("wipe without --yes previews, refuses, writes nothing",
+              r.returncode != 0 and "wipe: preview" in r.stdout and
+              "destroyed: 1 2" in r.stdout and
+              hashlib.sha256(d_wipe.read_bytes()).hexdigest()
+              == before, r.stdout[:300] + r.stderr[:300])
+        # Unknown boot identity refuses even with --yes
+        # (default env: no marker, no /data disk).
+        r = sevyn_install("wipe", "--disk", str(d_wipe), "--yes",
+                          expect=1)
+        check("wipe with unknown boot disk refuses, writes nothing",
+              "cannot identify the boot disk" in r.stderr and
+              hashlib.sha256(d_wipe.read_bytes()).hexdigest()
+              == before, r.stderr[:300])
+        r = sevyn_wipe("--disk", str(d_wipe), "--target", "whole",
+                       "--yes")
+        check("wipe rejects --target",
+              r.returncode != 0 and "no --target" in r.stderr and
+              hashlib.sha256(d_wipe.read_bytes()).hexdigest()
+              == before, r.stderr[:300])
+        # Boot disk refuses even with --yes.
+        e = dict(env)
+        marker = td / "boot-marker-wipe"
+        marker.write_text(f"mode=install\ndata_dev={d_wipe}\n")
+        e["SEVYN_BOOT_MARKER"] = str(marker)
+        r = run([str(sevyn), "install", "wipe", "--disk",
+                 str(d_wipe), "--yes"], env=e)
+        check("wipe of the boot disk refuses and writes nothing",
+              r.returncode != 0 and "boot disk" in r.stderr and
+              hashlib.sha256(d_wipe.read_bytes()).hexdigest()
+              == before,
+              f"rc={r.returncode} err={r.stderr[:300]}")
+        r = sevyn_wipe("--disk", str(d_wipe), "--yes")
+        check("wipe leaves a blank GPT and names what it destroyed",
+              r.returncode == 0 and
+              "wipe: ok" in r.stdout and
+              "result: blank-gpt" in r.stdout and
+              "partitions: 0" in r.stdout and
+              "destroyed: 1 2" in r.stdout and
+              "destroyed-detail: 1" in r.stdout and
+              "not a secure erase" in r.stdout,
+              r.stdout[:500] + r.stderr[:300])
+        r = sevyn_install("probe", "--disk", str(d_wipe))
+        check("probe after wipe: blank GPT, zero partitions",
+              "disk-format: gpt" in r.stdout and
+              "disk-partitions: 0" in r.stdout, r.stdout[:400])
+
+        # Foreign format (MBR) wipes to the same blank GPT.
+        d_wipe_mbr = build_disk("wipe-mbr.img", "mbr")
+        r = sevyn_wipe("--disk", str(d_wipe_mbr), "--yes")
+        check("wipe of an MBR disk leaves a blank GPT",
+              "wipe: ok" in r.stdout and
+              "previous-format: mbr" in r.stdout and
+              r.returncode == 0 and
+              "result: blank-gpt" in r.stdout,
+              r.stdout[:500] + r.stderr[:300])
+
+        # A disk too small for SevynOS can still be wiped.
+        small = td / "wipe-small.img"
+        with open(small, "wb") as f:
+            f.truncate(64 * 1024 * 1024)
+        run(["sgdisk", "--zap-all", "--clear", str(small)],
+            expect=0)
+        r = sevyn_wipe("--disk", str(small), "--yes")
+        check("wipe of a too-small-for-install disk succeeds",
+              r.returncode == 0 and "wipe: ok" in r.stdout,
+              r.stdout[:300] + r.stderr[:300])
+
+        # Wipe, then install fresh on the blank disk: no
+        # remnants, verified version reported.
+        d_fresh = build_disk("wipe-then-install.img",
+                             "windows-free")
+        r = sevyn_wipe("--disk", str(d_fresh), "--yes")
+        check("wipe before fresh install succeeds",
+              r.returncode == 0 and "wipe: ok" in r.stdout,
+              r.stdout[:300] + r.stderr[:300])
+        r = sevyn_install("install", "--disk", str(d_fresh),
+                          "--yes", expect=0)
+        check("fresh install after wipe succeeds, verified version",
+              "install: ok" in r.stdout and
+              "installed-version: m11-test-1" in r.stdout,
+              r.stdout[:400] + r.stderr[:300])
+        r = sevyn_install("probe", "--disk", str(d_fresh))
+        check("no Windows remnants after wipe + fresh install",
+              "disk-windows: no" in r.stdout and
+              "disk-sevyn: yes" in r.stdout, r.stdout[:400])
 
     failed = [c for c in CHECKS if not c[1]]
     print(f"\n{len(CHECKS) - len(failed)}/{len(CHECKS)} install checks passed")
