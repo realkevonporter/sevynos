@@ -1513,6 +1513,37 @@ def main():
     r = run_cli(binary, ["onboarding", "frobnicate"], cmdline_env)
     check("onboarding: unknown subcommand exits 1", r.returncode == 1)
 
+    # --- boot-mode verb (stick Try / Install / Portable) ---
+    Path(cmdline_path).write_text(
+        "console=ttyS0 sevyn.slot=A sevyn.live=1 "
+        "sevyn.onboarding=0 sevyn.data=PARTUUID=ABC\n")
+    r = run_cli(binary, ["boot-mode"], cmdline_env)
+    check("boot-mode: Try entry prints mode=live",
+          r.returncode == 0 and "mode=live" in r.stdout
+          and "live=1" in r.stdout and "install=0" in r.stdout,
+          r.stdout + r.stderr)
+    Path(cmdline_path).write_text(
+        "sevyn.live=1 sevyn.install=1 sevyn.onboarding=0\n")
+    r = run_cli(binary, ["boot-mode"], cmdline_env)
+    check("boot-mode: Install entry prints mode=install",
+          "mode=install" in r.stdout and "install=1" in r.stdout,
+          r.stdout + r.stderr)
+    # Live update apply refuses before reaching any daemon.
+    r = run_cli(binary, ["update", "apply"], cmdline_env)
+    check("update apply in live mode refuses with live message",
+          r.returncode == 1 and "live mode" in r.stderr,
+          r.stdout + r.stderr)
+    Path(cmdline_path).write_text(
+        "sevyn.slot=A sevyn.data=PARTUUID=ABC\n")
+    r = run_cli(binary, ["boot-mode"], cmdline_env)
+    check("boot-mode: Portable/installed prints mode=persistent",
+          "mode=persistent" in r.stdout and "live=0" in r.stdout,
+          r.stdout + r.stderr)
+    Path(cmdline_path).write_text("sevyn.live=10 xsevyn.live=1\n")
+    r = run_cli(binary, ["boot-mode"], cmdline_env)
+    check("boot-mode: sevyn.live=10 / xsevyn.live=1 are not tokens",
+          "mode=persistent" in r.stdout, r.stdout + r.stderr)
+
     # --- browser multi-tab (bug 4) ---
     # One --app instance per tab: `browser open-tab` launches a
     # fresh Chromium on the next free slot (base port + slot, own

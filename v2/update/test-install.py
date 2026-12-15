@@ -45,6 +45,12 @@ Coverage:
     is fully probed (auto plan protects all 40, whole plan
     destroys all 40); portable on an MBR stick wipes it
   - status: installed / dual-boot reporting
+  - Try / Install / Portable (2026-12-15): a portable stick's
+    grub.cfg carries the three entries (Try default + live,
+    Install live + intent, Portable persistent), all pinned by
+    PARTUUID; in a live session (/data on tmpfs) init's boot-mode
+    marker still identifies the stick so plan refuses it as a
+    target, and tmpfs alone never names a boot disk
 
 Run: python3 v2/update/test-install.py
 """
@@ -207,6 +213,8 @@ def main():
             "SEVYN_INSTALL_LIVE_ESP_DIR": str(live_esp),
             "SEVYN_INSTALL_VERSION": "m11-test-1",
             "SEVYN_INSTALL_PROC_MOUNTS": str(mounts),
+            # Isolate from any real marker on the host.
+            "SEVYN_BOOT_MARKER": str(td / "no-boot-marker"),
         }
 
         def sevyn_install(*args, expect=None):
@@ -321,6 +329,38 @@ def main():
                 env=env_boot)
         check("plan on the boot disk refuses", r.returncode != 0,
               r.stdout[:200] + r.stderr[:200])
+
+        # Live session (Try / Install): /data is tmpfs, so the
+        # mount table cannot name the stick — init's boot-mode
+        # marker does (data_dev= the pinned stick partition).
+        # Plan on the stick must still refuse.
+        mounts_live = td / "mounts-live"
+        mounts_live.write_text("tmpfs /data tmpfs rw,size=2048m 0 0\n")
+        marker = td / "boot-marker"
+        marker.write_text(
+            "mode=install\nlive=1\ninstall=1\n"
+            "data_arg=PARTUUID=12345678-1234-4234-9234-1234567890AB\n"
+            f"data_dev={d_free}\n")
+        env_live = dict(env)
+        env_live["SEVYN_INSTALL_PROC_MOUNTS"] = str(mounts_live)
+        env_live["SEVYN_BOOT_MARKER"] = str(marker)
+        r = run([str(sevyn), "install", "plan", "--disk", str(d_free)],
+                env=env_live)
+        check("live session: plan on the boot stick refuses (marker)",
+              r.returncode != 0, r.stdout[:200] + r.stderr[:200])
+        r = run([str(sevyn), "install", "probe", "--disk", str(d_free)],
+                env=env_live)
+        check("live session: probe marks the stick as boot disk",
+              "disk-boot-disk: yes" in r.stdout, r.stdout[:300])
+        # tmpfs /data with NO marker names no boot disk at all
+        # (never the literal string "tmpfs" protecting nothing
+        # while looking like protection).
+        env_nomarker = dict(env)
+        env_nomarker["SEVYN_INSTALL_PROC_MOUNTS"] = str(mounts_live)
+        r = run([str(sevyn), "install", "probe", "--disk", str(d_free)],
+                env=env_nomarker)
+        check("tmpfs /data without marker: no boot disk claimed",
+              "disk-boot-disk: no" in r.stdout, r.stdout[:300])
 
         # --- install without --yes writes nothing ---
         before = hashlib.sha256(d_free.read_bytes()).hexdigest()
@@ -524,6 +564,21 @@ def main():
         check("portable grub.cfg is SevynOS-only",
               cfg is not None and b"SevynOS" in cfg and
               b"Windows 11" not in cfg, (cfg or b"")[:300])
+        # Try / Install / Portable menu, same as the stick image.
+        cfg_text = (cfg or b"").decode("utf-8", "replace")
+        check("portable grub.cfg: Try default, live/clean",
+              "set default=0" in cfg_text
+              and 'menuentry "Try SevynOS"' in cfg_text
+              and "sevyn.live=1 sevyn.onboarding=0" in cfg_text,
+              cfg_text[:400])
+        check("portable grub.cfg: Install entry carries intent flag",
+              'menuentry "Install SevynOS"' in cfg_text
+              and "sevyn.live=1 sevyn.install=1" in cfg_text,
+              cfg_text[:400])
+        check("portable grub.cfg: Portable entry persistent + pinned",
+              'menuentry "SevynOS (Portable)"' in cfg_text
+              and cfg_text.count("sevyn.data=PARTUUID=") == 3,
+              cfg_text[:400])
         check("portable ESP carries the fallback bootloader",
               esp_file(d_usb, 2, "/EFI/BOOT/BOOTX64.EFI") is not None)
         check("portable install kept the stick's old partition",

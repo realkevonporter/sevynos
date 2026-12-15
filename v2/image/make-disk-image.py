@@ -46,7 +46,17 @@ USB stick is the minimum flash target):
                                  "ubuntu" boot option
         /EFI/ubuntu/grub.cfg     boot menu (loads /vmlinuz +
                                  /initramfs.cpio.gz with the SevynOS
-                                 cmdline)
+                                 cmdline): "Try SevynOS" (default,
+                                 sevyn.live=1 — clean tmpfs /data,
+                                 nothing written to any disk),
+                                 "Install SevynOS" (live + the
+                                 sevyn.install=1 intent flag; the
+                                 shell auto-opens the Installer),
+                                 "SevynOS (Portable)" (persistent:
+                                 mounts this stick's own data
+                                 partition, pinned by PARTUUID so
+                                 another install's SEVYN_DATA label
+                                 is never mounted by mistake)
         /EFI/ubuntu/*.mod, *.lst GRUB modules (GRUB's built-in prefix
                                  is /EFI/ubuntu)
 
@@ -92,16 +102,42 @@ the new slot's kernel + initramfs onto the ESP (preserving the old
 kernel as /vmlinuz.prev) and rewrites grub.cfg with a default entry
 for the new slot and a "previous" entry for the good slot — so an
 in-place update boots on bare metal, and a twice-failed slot falls
-back to the good one. The image's initial grub.cfg stays
-single-entry (slot A); the updater adds the previous entry on the
-first ESP sync, when .prev files first exist. Until the nightly
-signing key is provisioned, the feed ships unsigned and installed
-systems refuse it — a new nightly still means a new sevynos.img
-until then.
+back to the good one. The updater preserves every non-"SevynOS" /
+non-"SevynOS (previous)" menuentry verbatim, so the stick's Try /
+Install / Portable entries survive a Portable-mode update (they
+keep loading /vmlinuz, which the ESP sync updates in place, and
+the PARTUUID pin does not change). Until the nightly signing key
+is provisioned, the feed ships unsigned and installed systems
+refuse it — a new nightly still means a new sevynos.img until then.
+
+Try / Install / Portable (2026-12-15): the stick is no longer only
+a portable install whose saved work persists into every boot.
+"Try SevynOS" is the default entry: sevyn.live=1 makes init mount
+a tmpfs on /data (seeded pristine by the normal first-boot paths)
+and never mount any SEVYN_DATA partition, so a Try session writes
+nothing to the stick or to an internal install and every Try boot
+is clean. "Install SevynOS" is the same live session plus
+sevyn.install=1, which the shell turns into auto-opening the
+Installer; the installer still sees every target disk and finds
+the live ESP on the stick (init records the boot medium in
+/run/sevyn-boot-mode — /data is tmpfs, so the mount table alone
+cannot name the stick). Both live entries carry
+sevyn.onboarding=0 (straight to the desktop, like other live
+media) and the stick data partition's PARTUUID pin as an identity
+pin only — init does not mount it in live mode. "SevynOS
+(Portable)" is the old persistent behavior, now pinned:
+sevyn.data=PARTUUID=<this image's p2 GUID>, generated per image
+build below and written into both the GPT and grub.cfg, so init
+mounts this stick's data even when an internal SevynOS install's
+SEVYN_DATA label is also present (the old by-label fallback could
+mount the internal /data). Live sessions refuse update apply
+(nothing persistent to update): `sevyn update apply` and the
+update daemon both refuse with a live-mode message.
 
 To boot the GF65: dd if=sevynos.img of=/dev/sdX bs=4M status=progress
 (where sdX is the USB stick — NOT the internal NVMe), boot from USB,
-pick SevynOS. It does NOT touch the internal NVMe/Windows install.
+pick Try / Install / Portable. Try and Install do NOT touch the
+internal NVMe/Windows install or the stick's saved data.
 """
 import argparse
 import math
@@ -110,6 +146,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
 from pathlib import Path
 
 ESP_TYPE = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"
@@ -126,6 +163,65 @@ def run(cmd, env=None, **kw):
         print(r.stderr, file=sys.stderr)
         raise SystemExit(1)
     return r
+
+
+def build_grub_cfg(data_partuuid):
+    """The stick boot menu: Try (default, clean/live), Install
+    (live + Installer auto-open), Portable (persistent, pinned).
+
+    Every entry carries sevyn.data=PARTUUID=<data_partuuid>: in
+    Portable mode it is the mount pin (init mounts exactly this
+    stick's data partition, never another install's SEVYN_DATA
+    label); in the live entries it is an identity pin only — init
+    mounts tmpfs on /data and does not touch the pinned partition,
+    but records it in /run/sevyn-boot-mode so the installer can
+    still tell which disk is the boot stick (and never offer it as
+    an install target). The live entries skip onboarding
+    (sevyn.onboarding=0): a Try/Install session goes straight to
+    the desktop. Timeout 10s so the menu is actually visible and
+    choosable; the default is Try, the entry that writes nothing.
+    """
+    pin = f"sevyn.data=PARTUUID={data_partuuid}"
+    return (
+        "# SevynOS boot menu (GRUB, loaded by shim under Secure Boot).\n"
+        "# Try = clean live session (nothing is saved). Install = live\n"
+        "# session with the Installer opened. Portable = this stick's\n"
+        "# own saved data, pinned by PARTUUID.\n"
+        "set timeout=10\n"
+        "set default=0\n"
+        "menuentry \"Try SevynOS\" {\n"
+        f"    linux /vmlinuz console=tty0 console=ttyS0 sevyn.slot=A "
+        f"sevyn.live=1 sevyn.onboarding=0 {pin}\n"
+        "    initrd /initramfs.cpio.gz\n"
+        "}\n"
+        "menuentry \"Install SevynOS\" {\n"
+        f"    linux /vmlinuz console=tty0 console=ttyS0 sevyn.slot=A "
+        f"sevyn.live=1 sevyn.install=1 sevyn.onboarding=0 {pin}\n"
+        "    initrd /initramfs.cpio.gz\n"
+        "}\n"
+        "menuentry \"SevynOS (Portable)\" {\n"
+        f"    linux /vmlinuz console=tty0 console=ttyS0 sevyn.slot=A "
+        f"{pin}\n"
+        "    initrd /initramfs.cpio.gz\n"
+        "}\n")
+
+
+def sgdisk_args(out, esp_start, esp_end, data_start, data_end,
+                esp_partuuid, data_partuuid):
+    """The GPT creation command. Both partition GUIDs are chosen by
+    the caller (per image build) instead of sgdisk inventing them,
+    because grub.cfg must carry the data partition's PARTUUID pin
+    and the ESP is assembled before the GPT exists."""
+    return ["sgdisk", "--clear",
+            f"--new=1:{esp_start}:{esp_end}",
+            f"--typecode=1:{ESP_TYPE}",
+            "--change-name=1:EFI System",
+            f"--partition-guid=1:{esp_partuuid}",
+            f"--new=2:{data_start}:{data_end}",
+            f"--typecode=2:{LINUX_TYPE}",
+            "--change-name=2:Sevyn data",
+            f"--partition-guid=2:{data_partuuid}",
+            str(out)]
 
 
 def main():
@@ -200,6 +296,14 @@ def build(tmp, args, kernel, initramfs, make_data_disk, sysroot,
     out = Path(args.out)
     esp_img = tmp / "esp.img"
     data_img = tmp / "data.img"
+    # Partition GUIDs are generated per image build (not fixed
+    # constants: two sticks from different builds must not share a
+    # PARTUUID, or the pin cannot tell them apart) and pinned into
+    # grub.cfg below, so Portable mode mounts THIS stick's data
+    # partition even beside an internal SevynOS install.
+    esp_partuuid = str(uuid.uuid4()).upper()
+    data_partuuid = str(uuid.uuid4()).upper()
+    print(f"partition GUIDs: ESP {esp_partuuid} data {data_partuuid}")
 
     # --- ESP (FAT32) ---------------------------------------------------
     esp_sectors = args.esp_mb * 1024 * 1024 // SECTOR
@@ -233,14 +337,7 @@ def build(tmp, args, kernel, initramfs, make_data_disk, sysroot,
     # reads it) while the GF65's display still shows the kernel boot
     # messages.
     grub_cfg = tmp / "grub.cfg"
-    grub_cfg.write_text(
-        "# SevynOS boot menu (GRUB, loaded by shim under Secure Boot).\n"
-        "set timeout=3\n"
-        "set default=0\n"
-        "menuentry \"SevynOS\" {\n"
-        "    linux /vmlinuz console=tty0 console=ttyS0 sevyn.slot=A\n"
-        "    initrd /initramfs.cpio.gz\n"
-        "}\n")
+    grub_cfg.write_text(build_grub_cfg(data_partuuid))
     run(["mcopy", "-i", str(esp_img), str(grub_cfg), "::/EFI/ubuntu/grub.cfg"],
         env=mtools_env)
     # GRUB modules + lists, one mcopy for the lot (GRUB loads what it
@@ -296,12 +393,8 @@ def build(tmp, args, kernel, initramfs, make_data_disk, sysroot,
     out.parent.mkdir(parents=True, exist_ok=True)
     with open(out, "wb") as f:
         f.truncate(total_sectors * SECTOR)
-    run(["sgdisk", "--clear",
-         f"--new=1:{esp_start}:{esp_end}", f"--typecode=1:{ESP_TYPE}",
-         "--change-name=1:EFI System",
-         f"--new=2:{data_start}:{data_end}", f"--typecode=2:{LINUX_TYPE}",
-         "--change-name=2:Sevyn data",
-         str(out)])
+    run(sgdisk_args(out, esp_start, esp_end, data_start, data_end,
+                    esp_partuuid, data_partuuid))
     run(["dd", f"if={esp_img}", f"of={out}", "bs=512",
          f"seek={esp_start}", "conv=notrunc", "status=none"])
     run(["dd", f"if={data_img}", f"of={out}", "bs=512",
@@ -312,6 +405,13 @@ def build(tmp, args, kernel, initramfs, make_data_disk, sysroot,
     assert "EFI System" in r.stdout and "Sevyn data" in r.stdout, \
         f"partition table wrong:\n{r.stdout}"
     run(["sgdisk", "-v", str(out)])
+    # The PARTUUID pin in grub.cfg must be the GUID actually in the
+    # GPT — a mismatch boots Portable into the fail-loud pin-missing
+    # path. Read p2's GUID back and compare (case-insensitive:
+    # sgdisk prints uppercase).
+    r = run(["sgdisk", "-i", "2", str(out)])
+    assert data_partuuid in r.stdout.upper(), \
+        f"data PARTUUID {data_partuuid} not in GPT:\n{r.stdout}"
     esp_off = esp_start * SECTOR
     r = run(["mdir", "-i", f"{out}@@{esp_off}", "-/", "::"], env=mtools_env)
     for needle in ("BOOTX64", "grubx64", "MokManager", "fbx64",

@@ -361,6 +361,10 @@ static void print_usage(FILE *f)
             "  sevyn id signout          revoke + delete the record\n"
             "  sevyn onboarding skip       print skip=1 when the kernel\n"
             "                              cmdline carries sevyn.onboarding=0\n"
+            "  sevyn boot-mode             print mode=live|install|"
+            "persistent,\n"
+            "                              live=0|1, install=0|1 (stick Try /\n"
+            "                              Install entries vs a persistent boot)\n"
             "  sevyn ai list               list the plugged-in AIs\n"
             "  sevyn ai select <id>        plug in a different AI\n"
             "  sevyn ai status             show the selected AI + grant\n"
@@ -844,6 +848,10 @@ static void print_progress_line(const char *line)
     fflush(stdout);
 }
 
+/* Defined with the onboarding verb below; cmd_update needs it for
+ * the live-mode apply refusal. */
+static int cmdline_has_token(const char *tok);
+
 static int cmd_update(int argc, char **argv)
 {
     if (argc < 3)
@@ -868,6 +876,22 @@ static int cmd_update(int argc, char **argv)
     } else if (strcmp(verb, "channel") != 0 &&
                strcmp(verb, "url") != 0 && argc != 3)
         return usage();
+
+    /* Live (Try / Install) sessions run on a tmpfs /data: there is
+     * nothing persistent to update, and applying would write slots
+     * into RAM and sync the stick's ESP from a session that is
+     * supposed to write nothing. Refuse here, before the daemon
+     * (the daemon refuses too — Settings reaches it through this
+     * CLI, but the socket is the real choke point). */
+    if (strcmp(verb, "apply") == 0 &&
+        cmdline_has_token("sevyn.live=1")) {
+        fprintf(stderr,
+                "error: live mode (Try / Install) has nothing to "
+                "update - updates apply to an installed or Portable "
+                "system; reboot and pick SevynOS (Portable), or "
+                "install SevynOS first\n");
+        return 1;
+    }
 
     int fd = connect_daemon();
     if (fd < 0) {
@@ -6255,14 +6279,14 @@ static const char *cmdline_path(void)
     return env_or("SEVYN_CMDLINE_PATH", "/proc/cmdline");
 }
 
-static int cmdline_has_onboarding_skip(void)
+static int cmdline_has_token(const char *tok)
 {
     char *text = read_file_cap(cmdline_path(), 4096);
     if (!text)
         return 0;
-    /* Token match with boundaries: "sevyn.onboarding=0" at the
-       start or after whitespace, followed by whitespace or end. */
-    const char *tok = "sevyn.onboarding=0";
+    /* Token match with boundaries: the token at the start or
+       after whitespace, followed by whitespace or end (so
+       xsevyn.live=1 and sevyn.live=10 never match sevyn.live=1). */
     size_t n = strlen(tok);
     int found = 0;
     for (char *p = text; (p = strstr(p, tok)) != NULL; p++) {
@@ -6280,6 +6304,11 @@ static int cmdline_has_onboarding_skip(void)
     return found;
 }
 
+static int cmdline_has_onboarding_skip(void)
+{
+    return cmdline_has_token("sevyn.onboarding=0");
+}
+
 static int cmd_onboarding(int argc, char **argv)
 {
     if (argc < 3)
@@ -6291,6 +6320,31 @@ static int cmd_onboarding(int argc, char **argv)
         return 0;
     }
     return usage();
+}
+
+/* `sevyn boot-mode` prints how this session booted, from the
+ * kernel cmdline (same SEVYN_CMDLINE_PATH test hook as onboarding):
+ *   mode=live|install|persistent
+ *   live=0|1
+ *   install=0|1
+ * live = the stick's "Try SevynOS" entry (sevyn.live=1, tmpfs
+ * /data, nothing saved); install = "Install SevynOS" (live plus
+ * sevyn.install=1 — the shell auto-opens the Installer on this);
+ * persistent = an installed disk or "SevynOS (Portable)". The
+ * shell asks here because Sevyn.exec cannot read /proc/cmdline. */
+static int cmd_boot_mode(int argc, char **argv)
+{
+    (void)argv;
+    if (argc != 2)
+        return usage();
+    int live = cmdline_has_token("sevyn.live=1");
+    int install = live && cmdline_has_token("sevyn.install=1");
+    printf("mode=%s\n", install ? "install"
+                         : live  ? "live"
+                                 : "persistent");
+    printf("live=%d\n", live);
+    printf("install=%d\n", install);
+    return 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -18893,10 +18947,82 @@ static int inst_probe_disk(const char *path, inst_disk *d)
     return 0;
 }
 
-/* The disk carrying the mounted /data (the live USB's disk, or the
- * installed system's disk). Returns 0 and fills disk_out. */
+/* The disk this session booted from (the live USB's disk, or the
+ * installed system's disk) — never an install target. Returns 0
+ * and fills disk_out.
+ *
+ * Two sources, in order:
+ * 1. Init's /run/sevyn-boot-mode marker (SEVYN_BOOT_MARKER
+ *    overrides it for host tests): its data_dev= line names the
+ *    pinned data partition. This is the ONLY source that works in
+ *    a live (Try / Install) session, where /data is tmpfs and the
+ *    mount table cannot name the stick at all — without it the
+ *    stick itself could be offered as an install target.
+ * 2. The device mounted on /data in /proc/mounts (persistent
+ *    boots; also the pre-marker fallback). A tmpfs/ramfs /data is
+ *    NOT a disk: it returns -1 rather than naming "tmpfs" as the
+ *    boot disk (which would protect nothing). */
+/* Strip a partition suffix (/dev/sda2, /dev/nvme0n1p2) to the
+ * parent disk. A name with no trailing digits is already a whole
+ * disk (image files in tests). */
+static int inst_parent_disk(const char *device, char *disk_out,
+                            size_t cap)
+{
+    const char *base = strrchr(device, '/');
+    base = base ? base + 1 : device;
+    size_t blen = strlen(base);
+    size_t i = blen;
+    while (i > 0 && isdigit((unsigned char)base[i - 1]))
+        i--;
+    if (i == blen) {
+        if (strlen(device) >= cap)
+            return -1;
+        snprintf(disk_out, cap, "%s", device);
+        return 0;
+    }
+    size_t parent_len = i;
+    if (i > 1 && base[i - 1] == 'p' &&
+        isdigit((unsigned char)base[i - 2]))
+        parent_len = i - 1;
+    size_t dev_len = (size_t)(base - device);
+    if (dev_len + parent_len >= cap)
+        return -1;
+    memcpy(disk_out, device, dev_len);
+    memcpy(disk_out + dev_len, base, parent_len);
+    disk_out[dev_len + parent_len] = '\0';
+    return 0;
+}
+
+static int inst_boot_disk_from_marker(char *disk_out, size_t cap)
+{
+    const char *marker =
+        env_or("SEVYN_BOOT_MARKER", "/run/sevyn-boot-mode");
+    char *text = read_file_cap(marker, 4096);
+    if (!text)
+        return -1;
+    int rc = -1;
+    char *save = NULL;
+    for (char *line = strtok_r(text, "\n", &save); line;
+         line = strtok_r(NULL, "\n", &save)) {
+        if (strncmp(line, "data_dev=", 9) != 0 || !line[9])
+            continue;
+        char device[256];
+        snprintf(device, sizeof(device), "%s", line + 9);
+        char resolved[PATH_MAX];
+        if (realpath(device, resolved) != NULL &&
+            strlen(resolved) < sizeof(device))
+            snprintf(device, sizeof(device), "%s", resolved);
+        rc = inst_parent_disk(device, disk_out, cap);
+        break;
+    }
+    free(text);
+    return rc;
+}
+
 static int inst_boot_disk(char *disk_out, size_t cap)
 {
+    if (inst_boot_disk_from_marker(disk_out, cap) == 0)
+        return 0;
     const char *mounts =
         env_or("SEVYN_INSTALL_PROC_MOUNTS", "/proc/mounts");
     FILE *f = fopen(mounts, "r");
@@ -18925,37 +19051,19 @@ static int inst_boot_disk(char *disk_out, size_t cap)
     fclose(f);
     if (!device[0])
         return -1;
+    /* Live sessions mount tmpfs on /data: that names no disk.
+     * (Init's marker above is how the stick is identified then;
+     * reaching here with tmpfs means no marker — protect nothing
+     * rather than pretend "tmpfs" is the boot disk.) */
+    if (strcmp(device, "tmpfs") == 0 ||
+        strcmp(device, "ramfs") == 0 ||
+        strcmp(device, "none") == 0)
+        return -1;
     char resolved[PATH_MAX];
     if (realpath(device, resolved) != NULL &&
         strlen(resolved) < sizeof(device))
         snprintf(device, sizeof(device), "%s", resolved);
-    /* Strip the partition suffix to get the parent disk. */
-    const char *base = strrchr(device, '/');
-    base = base ? base + 1 : device;
-    size_t blen = strlen(base);
-    size_t i = blen;
-    while (i > 0 && isdigit((unsigned char)base[i - 1]))
-        i--;
-    if (i == blen) {
-        /* Whole disk (e.g. the QEMU -kernel path, or an image file
-         * used as the data device in tests): the device IS the
-         * disk carrying /data. */
-        snprintf(disk_out, cap, "%s", device);
-        return 0;
-    }
-    size_t parent_len = i;
-    if (i > 1 && base[i - 1] == 'p' &&
-        isdigit((unsigned char)base[i - 2]))
-        parent_len = i - 1;
-    char parent[256];
-    size_t dev_len = (size_t)(base - device);
-    if (dev_len + parent_len >= sizeof(parent))
-        return -1;
-    memcpy(parent, device, dev_len);
-    memcpy(parent + dev_len, base, parent_len);
-    parent[dev_len + parent_len] = '\0';
-    snprintf(disk_out, cap, "%s", parent);
-    return 0;
+    return inst_parent_disk(device, disk_out, cap);
 }
 
 /* sha256 of the first and last 1 MiB of a partition (busybox dd +
@@ -20389,11 +20497,48 @@ static int inst_write_grub_cfg(const char *path, const char *data_partuuid,
                                const char *win_esp_uuid,
                                const char *linux_esp_uuid,
                                const char *linux_boot,
-                               const char *linux_label, int has_macos)
+                               const char *linux_label, int has_macos,
+                               int portable)
 {
     FILE *f = fopen(path, "w");
     if (!f)
         return -1;
+    if (portable) {
+        /* A portable stick gets the same menu as the stick image
+         * (make-disk-image.py build_grub_cfg): Try (default,
+         * clean/live), Install (live + Installer auto-open),
+         * Portable (persistent, pinned to this stick's data).
+         * The live entries carry the pin as identity only. No
+         * chainload entries: a portable stick boots SevynOS, the
+         * host disk's own menu handles its OSes. */
+        fprintf(f,
+                "# SevynOS boot menu (GRUB, loaded by shim under Secure Boot).\n"
+                "# Written by the SevynOS installer (portable).\n"
+                "# Try = clean live session (nothing is saved). Install = live\n"
+                "# session with the Installer opened. Portable = this stick's\n"
+                "# own saved data, pinned by PARTUUID.\n"
+                "set timeout=10\n"
+                "set default=0\n"
+                "menuentry \"Try SevynOS\" {\n"
+                "    linux /vmlinuz console=tty0 console=ttyS0 sevyn.slot=A "
+                "sevyn.live=1 sevyn.onboarding=0 sevyn.data=PARTUUID=%s\n"
+                "    initrd /initramfs.cpio.gz\n"
+                "}\n"
+                "menuentry \"Install SevynOS\" {\n"
+                "    linux /vmlinuz console=tty0 console=ttyS0 sevyn.slot=A "
+                "sevyn.live=1 sevyn.install=1 sevyn.onboarding=0 "
+                "sevyn.data=PARTUUID=%s\n"
+                "    initrd /initramfs.cpio.gz\n"
+                "}\n"
+                "menuentry \"SevynOS (Portable)\" {\n"
+                "    linux /vmlinuz console=tty0 console=ttyS0 sevyn.slot=A "
+                "sevyn.data=PARTUUID=%s\n"
+                "    initrd /initramfs.cpio.gz\n"
+                "}\n",
+                data_partuuid, data_partuuid, data_partuuid);
+        fclose(f);
+        return 0;
+    }
     fprintf(f,
             "# SevynOS boot menu (GRUB, loaded by shim under Secure Boot).\n"
             "# Written by the SevynOS installer.\n"
@@ -21188,7 +21333,8 @@ static int cmd_install_install(const char *disk_arg, const char *target,
                                   plan.wipe ? ""
                                             : plan.linux_esp_uuid,
                                   plan.linux_boot, plan.linux_label,
-                                  plan.wipe ? 0 : plan.has_macos) != 0)
+                                  plan.wipe ? 0 : plan.has_macos,
+                                  plan.portable) != 0)
         ok = 0;
     if (ok && inst_esp_copy(&esp_io, (char *[]){grubcfg}, 1,
                             "::/EFI/ubuntu/grub.cfg") != 0)
@@ -22058,6 +22204,8 @@ static int dispatch(int argc, char **argv)
         return cmd_id(argc, argv);
     if (strcmp(argv[1], "onboarding") == 0)
         return cmd_onboarding(argc, argv);
+    if (strcmp(argv[1], "boot-mode") == 0)
+        return cmd_boot_mode(argc, argv);
     if (strcmp(argv[1], "code") == 0)
         return cmd_code(argc, argv);
     if (strcmp(argv[1], "web") == 0)

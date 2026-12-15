@@ -341,6 +341,10 @@ static char g_channel[32] = "nightly";
 static char g_url[1024] = "";
 static char g_version[128] = "unknown";
 static char g_boot_slot = 0; /* 'A' / 'B' from sevyn.slot=, or 0 */
+static int g_live = 0; /* sevyn.live=1: Try / Install session, tmpfs
+                          /data — APPLY refuses (nothing persistent
+                          to update, and a live session must write
+                          nothing to the stick's ESP) */
 static int g_applying = 0;
 static pid_t g_apply_pid = -1;
 static char g_available[128] = ""; /* "" = unknown; "none" = up to date */
@@ -856,11 +860,12 @@ static int save_config(void)
     return rc;
 }
 
-/* Kernel cmdline: sevyn.slot=A|B and sevyn.update_url=<url>. The
- * cmdline URL wins over the config file (the harness sets it).
- * SEVYN_UPDATE_SLOT (A|B) is a host-test hook: it applies only when
- * the cmdline carries no sevyn.slot= (the host's own cmdline never
- * does). */
+/* Kernel cmdline: sevyn.slot=A|B, sevyn.live=1 and
+ * sevyn.update_url=<url>. The cmdline URL wins over the config
+ * file (the harness sets it). SEVYN_UPDATE_SLOT (A|B) and
+ * SEVYN_UPDATE_LIVE (1) are host-test hooks: they apply only when
+ * the cmdline carries no sevyn.slot= / sevyn.live= (the host's
+ * own cmdline never does). */
 static void parse_cmdline(void)
 {
     char *text = read_file("/proc/cmdline");
@@ -871,6 +876,8 @@ static void parse_cmdline(void)
             if (strncmp(tok, "sevyn.slot=", 11) == 0 && tok[11] != '\0' &&
                 (tok[11] == 'A' || tok[11] == 'B') && tok[12] == '\0')
                 g_boot_slot = tok[11];
+            else if (strcmp(tok, "sevyn.live=1") == 0)
+                g_live = 1;
             else if (strncmp(tok, "sevyn.update_url=", 17) == 0 &&
                      tok[17] != '\0')
                 snprintf(g_url, sizeof(g_url), "%s", tok + 17);
@@ -882,6 +889,11 @@ static void parse_cmdline(void)
         if (slot && (slot[0] == 'A' || slot[0] == 'B') &&
             slot[1] == '\0')
             g_boot_slot = slot[0];
+    }
+    if (!g_live) {
+        const char *live = getenv("SEVYN_UPDATE_LIVE");
+        if (live && strcmp(live, "1") == 0)
+            g_live = 1;
     }
 }
 
@@ -4183,6 +4195,20 @@ static void run_verb(const char *verb_line, reply_fn reply, void *ctx,
                 log_line("UPDATE APPLY FAIL already-running");
             else if (reply)
                 reply(ctx, "ERR already-running\n");
+            return;
+        }
+        /* Live (Try / Install): /data is tmpfs, there is no slot
+         * layout to update and the session must write nothing to
+         * any disk — refuse before the data-disk check (tmpfs
+         * /data would pass it) and before any feed fetch. CHECK
+         * stays allowed: knowing an update exists is harmless. */
+        if (g_live) {
+            if (from_ctl)
+                log_line("UPDATE APPLY FAIL live-mode");
+            else if (reply)
+                reply(ctx, "ERR live-mode: updates apply to an "
+                           "installed or Portable system, not a "
+                           "live Try / Install session\n");
             return;
         }
         /* Restart-pending is NOT a refusal by itself: the pending
