@@ -30,6 +30,17 @@ Creates a GPT disk image carrying a mock OS install and, per
     layout a trailing-only free-space probe missed).
   macos-corestorage — a pre-APFS CoreStorage Mac disk + free
     space: CoreStorage must still read as macOS.
+  Wipe-any-format layouts (2026-12-15): every format the
+  explicit-confirm erase must handle, named in the probe/plan
+  and gone after a whole-disk install —
+  mbr-ntfs-logical (MBR NTFS primary + extended/logical ext4),
+  superfloppy-ext4 / superfloppy-luks (a filesystem / LUKS
+  header written straight onto the disk, no partition table),
+  apm-hfs (Apple Partition Map + HFS partition), corrupt-gpt
+  (GPT signature with both header CRCs broken), hybrid-mbr-gpt
+  (real MBR entries beside a GPT), gpt-unknown-luks (unknown
+  type GUID + LUKS partition + ext4), gpt-many (40 partitions:
+  the old 32-partition probe cap dropped 33+).
 
 The mock Windows bootloader is a stand-in EFI binary, not a real
 Windows install: by default a dummy file, or --bootmgfw <file> to
@@ -59,6 +70,7 @@ Usage:
 
 import argparse
 import os
+import struct
 import subprocess
 import sys
 import tempfile
@@ -129,6 +141,118 @@ def make_ext4(path, size_mb, label):
     run(["mkfs.ext4", "-q", "-L", label, path])
 
 
+LUKS_TYPE = "CA7D7CCB-63ED-4C53-861C-174253605A84"
+UNKNOWN_TYPE = "12345678-1234-1234-1234-1234567890AB"
+
+
+def _truncate(path, mb):
+    with open(path, "wb") as f:
+        f.truncate(mb * 1024 * 1024)
+
+
+def _write_at(path, offset, data):
+    with open(path, "r+b") as f:
+        f.seek(offset)
+        f.write(data)
+
+
+def _luks_header():
+    # Enough of a LUKS1 header for blkid to report crypto_LUKS.
+    return b"LUKS\xba\xbe" + struct.pack(">H", 1) + b"aes\x00" + b"\x00" * 64
+
+
+def build_wipe_layout(args, layout):
+    """Wipe-any-format fixture disks (see the module docstring)."""
+    out = args.out
+    mb = args.empty_mb
+    if layout == "superfloppy-ext4":
+        _truncate(out, mb)
+        run(["mkfs.ext4", "-q", "-F", "-L", "WHOLEEXT", out])
+    elif layout == "superfloppy-luks":
+        _truncate(out, mb)
+        _write_at(out, 0, _luks_header())
+    elif layout == "mbr-ntfs-logical":
+        _truncate(out, mb)
+        run(["sfdisk", out],
+            stdin_text="label: dos\n"
+                       "1 : size=512M, type=7\n"
+                       "2 : size=1536M, type=5\n"
+                       "5 : size=512M, type=83\n"
+                       "6 : size=512M, type=82\n")
+        # Real filesystems in the primary + first logical, so
+        # the probe names NTFS/ext4, not just MBR type bytes.
+        with tempfile.TemporaryDirectory(
+                dir=os.path.dirname(os.path.abspath(out))) as td:
+            ntfs = os.path.join(td, "ntfs.img")
+            make_ntfs(ntfs, 512, "OldWindows")
+            dd_into(ntfs, out, 2048)
+            ext = os.path.join(td, "ext.img")
+            make_ext4(ext, 512, "OldLinux")
+            # Logical 5 starts 1 MiB into the extended partition
+            # (which starts right after the 512 MiB primary).
+            dd_into(ext, out, 2048 + 512 * 2048 + 2048)
+    elif layout == "apm-hfs":
+        _truncate(out, mb)
+        # Driver descriptor map + partition map entries, in the
+        # real APM layout (512-byte blocks).
+        head = b"ER" + struct.pack(">HII", 512, mb * 2048, 1)
+        _write_at(out, 0, head.ljust(512, b"\x00"))
+        entries = [("Apple", "Apple_partition_map", 1, 63),
+                   ("Macintosh HD", "Apple_HFS", 64,
+                    mb * 2048 - 128)]
+        for blk, (name, typ, start, count) in enumerate(
+                entries, start=1):
+            e = b"PM" + struct.pack(">HIII", 0, len(entries),
+                                    start, count)
+            e += name.encode().ljust(32, b"\x00")
+            e += typ.encode().ljust(32, b"\x00")
+            _write_at(out, blk * 512, e.ljust(512, b"\x00"))
+        _write_at(out, 64 * 512, b"MOCK-APM-HFS\x00" + b"\x00" * 4096)
+    elif layout in ("corrupt-gpt", "hybrid-mbr-gpt",
+                    "gpt-unknown-luks", "gpt-many"):
+        _truncate(out, mb)
+        run(["sgdisk", "--zap-all", "--clear", out])
+        if layout == "gpt-many":
+            for i in range(1, 41):
+                start = 2048 + (i - 1) * 100 * 2048
+                run(["sgdisk", f"--new={i}:{start}:{start + 100 * 2048 - 1}",
+                     f"--typecode={i}:{LINUX_TYPE}",
+                     f"--change-name={i}:part{i}", out])
+        elif layout == "gpt-unknown-luks":
+            run(["sgdisk", "--new=1:2048:1050623",
+                 f"--typecode=1:{UNKNOWN_TYPE}",
+                 "--change-name=1:Mystery", out])
+            run(["sgdisk", "--new=2:1050624:2099199",
+                 f"--typecode=2:{LUKS_TYPE}",
+                 "--change-name=2:crypt", out])
+            run(["sgdisk", "--new=3:2099200:3147775",
+                 f"--typecode=3:{LINUX_TYPE}",
+                 "--change-name=3:OldRoot", out])
+            _write_at(out, 1050624 * 512, _luks_header())
+            with tempfile.TemporaryDirectory(
+                    dir=os.path.dirname(os.path.abspath(out))) as td:
+                ext = os.path.join(td, "ext.img")
+                make_ext4(ext, 512, "OldRoot")
+                dd_into(ext, out, 2099200)
+        else:
+            run(["sgdisk", "--new=1:2048:1050623",
+                 f"--typecode=1:{MS_DATA_TYPE}",
+                 "--change-name=1:Windows", out])
+            if layout == "corrupt-gpt":
+                # Break both header CRCs: the signature remains,
+                # neither header validates.
+                size = os.path.getsize(out)
+                _write_at(out, 512 + 16, b"\xff\xff\xff\xff")
+                _write_at(out, size - 512 + 16, b"\xff\xff\xff\xff")
+            else:  # hybrid-mbr-gpt: a real MBR entry beside the GPT
+                entry = bytes([0x80, 0, 2, 0, 0x07, 0xFE, 0xFF, 0xFF])
+                entry += struct.pack("<II", 2048, 1048576)
+                _write_at(out, 446, entry)
+                _write_at(out, 510, b"\x55\xaa")
+    print(f"mock disk: {out} layout={layout} size={mb} MiB")
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
@@ -138,7 +262,11 @@ def main():
                              "mbr", "usb-free", "macos-apfs-full",
                              "macos-apfs-free",
                              "macos-hfs-recovery-gap",
-                             "macos-corestorage"])
+                             "macos-corestorage",
+                             "mbr-ntfs-logical", "superfloppy-ext4",
+                             "superfloppy-luks", "apm-hfs",
+                             "corrupt-gpt", "hybrid-mbr-gpt",
+                             "gpt-unknown-luks", "gpt-many"])
     ap.add_argument("--windows-esp-mb", type=int, default=100)
     ap.add_argument("--windows-ntfs-mb", type=int, default=512)
     ap.add_argument("--free-mb", type=int, default=3072)
@@ -176,6 +304,10 @@ def main():
         print(f"mock disk: {args.out} layout=mbr "
               f"size={args.empty_mb} MiB")
         return 0
+    if layout in ("mbr-ntfs-logical", "superfloppy-ext4",
+                  "superfloppy-luks", "apm-hfs", "corrupt-gpt",
+                  "hybrid-mbr-gpt", "gpt-unknown-luks", "gpt-many"):
+        return build_wipe_layout(args, layout)
     # Partition plan: (num, size_mb or None for "to end", type, name)
     if layout.startswith("windows"):
         parts = [

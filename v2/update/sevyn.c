@@ -17433,8 +17433,14 @@ static int cmd_tokrah(int argc, char **argv)
 #define INST_LEGACY_ESP_MB 1152
 #define INST_LEGACY_DATA_MIN_MB 864
 #define INST_LEGACY_MIN_MB (INST_LEGACY_ESP_MB + INST_LEGACY_DATA_MIN_MB)
-#define INST_ALIGN_SECTORS 2048
 #define INST_SECTOR 512
+/* Wipe-any-format (2026-12-15): a GPT holds 128 entries by
+ * default, so the probe/plan arrays hold 128 partitions. The old
+ * 32 cap silently dropped partitions 33+ — a free-space plan
+ * could then overlap them, and a wipe plan named only 1-32 of
+ * the partitions it destroyed. */
+#define INST_MAX_PARTS 128
+#define INST_LUKS_TYPE "CA7D7CCB-63ED-4C53-861C-174253605A84"
 #define INST_FILES_DIR "/usr/share/sevyn/install"
 #define INST_OS_VERSION_FILE "/usr/share/sevyn/os-version"
 
@@ -17477,8 +17483,19 @@ typedef struct {
     unsigned long long size_sectors;
     unsigned long long first_usable;
     unsigned long long last_usable;
-    inst_part parts[32];
+    inst_part parts[INST_MAX_PARTS];
     int nparts;
+    int total_parts; /* partitions known, incl. any beyond the cap */
+    int incomplete;  /* table could not be fully read/validated:
+                      * only an explicit whole-disk erase may write */
+    int sector_size; /* logical sector bytes (512 unless 4Kn) */
+    /* What is on the disk, in the user's terms, for the picker
+     * and the erase confirmation: format is gpt | gpt-damaged |
+     * corrupt-gpt | hybrid-mbr-gpt | mbr | apm | filesystem |
+     * blank | unknown; contents names what an erase destroys
+     * even when there is no GPT to list partitions from. */
+    char format[32];
+    char contents[192];
     /* Largest aligned free gap anywhere on the disk (1 MiB
      * aligned start), sectors; 0/0 when none. Not trailing-only:
      * an HFS+ Mac keeps Recovery HD after the free space a
@@ -17511,18 +17528,23 @@ typedef struct {
     int esp_mb; /* chosen ESP size: INST_ESP_MB, or the legacy
                  * INST_LEGACY_ESP_MB on a small replace run */
     int esp_num, data_num; /* new partition numbers */
-    int replaced[32];
+    int replaced[INST_MAX_PARTS];
     int nreplaced;
     /* Whole-disk / wipe-portable: every existing partition is
      * destroyed (named in the plan; the UI confirms separately). */
-    int destroyed[32];
+    int destroyed[INST_MAX_PARTS];
     int ndestroyed;
+    int destroyed_unknown; /* table unreadable: erase is whole-disk
+                            * even though partitions cannot be named */
+    int sector_size;
+    char format[32];
+    char contents[192];
     /* Protected partitions (everything not being replaced or
      * destroyed), with edge hashes taken at plan time so install
      * can prove they are untouched afterwards. */
-    int prot[32];
+    int prot[INST_MAX_PARTS];
     int nprot;
-    char prot_hash[32][2][65];
+    char prot_hash[INST_MAX_PARTS][2][65];
     char win_esp_uuid[64];
     char win_esp_partuuid[64];
     int has_windows;
@@ -17693,6 +17715,113 @@ static void inst_part_path(const char *disk, int num, char *out, size_t cap)
         snprintf(out, cap, "%s%d", disk, num);
 }
 
+
+/* Logical sector size: 512 for image files and 512e disks, 4096
+ * for 4Kn disks (sysfs queue/logical_block_size). All install
+ * sector math goes through this — assuming 512 on a 4Kn disk
+ * would size the ESP 8x too large and misplace every offset. */
+static int inst_sector_size_of(const inst_disk *d)
+{
+    if (d->is_file)
+        return INST_SECTOR;
+    char path[512];
+    snprintf(path, sizeof(path), "/sys/block/%s/queue/logical_block_size",
+             d->devname);
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return INST_SECTOR;
+    char buf[32] = "";
+    char *got = fgets(buf, sizeof(buf), f);
+    fclose(f);
+    if (!got)
+        return INST_SECTOR;
+    long n = strtol(buf, NULL, 10);
+    if (n == 512 || n == 1024 || n == 2048 || n == 4096)
+        return (int)n;
+    return INST_SECTOR;
+}
+
+static unsigned long long inst_align_sectors(const inst_disk *d)
+{
+    int ss = d->sector_size ? d->sector_size : INST_SECTOR;
+    return (unsigned long long)(1024 * 1024 / ss);
+}
+
+static unsigned long long inst_mb_sectors(const inst_disk *d,
+                                          unsigned long long mb)
+{
+    return mb * inst_align_sectors(d);
+}
+
+static unsigned long long inst_sectors_mb(const inst_disk *d,
+                                          unsigned long long sectors)
+{
+    int ss = d->sector_size ? d->sector_size : INST_SECTOR;
+    return sectors * (unsigned long long)ss / (1024 * 1024);
+}
+
+/* Read exactly len bytes at a byte offset. Returns 0 on success. */
+static int inst_read_at(const char *path, unsigned long long offset,
+                        void *buf, size_t len)
+{
+    int fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return -1;
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n = pread(fd, (char *)buf + done, len - done,
+                          (off_t)(offset + done));
+        if (n <= 0) {
+            close(fd);
+            return -1;
+        }
+        done += (size_t)n;
+    }
+    close(fd);
+    return 0;
+}
+
+static unsigned int inst_le32(const unsigned char *p)
+{
+    return (unsigned int)p[0] | ((unsigned int)p[1] << 8) |
+           ((unsigned int)p[2] << 16) | ((unsigned int)p[3] << 24);
+}
+
+static unsigned long long inst_le64(const unsigned char *p)
+{
+    return (unsigned long long)inst_le32(p) |
+           ((unsigned long long)inst_le32(p + 4) << 32);
+}
+
+/* blkid of the whole disk (not a partition): TYPE/LABEL/PTTYPE.
+ * This is how a superfloppy filesystem (ext4/NTFS/LUKS written
+ * straight onto the disk), an MBR, or an Apple partition map is
+ * named in the probe instead of reading as an empty disk. */
+static void inst_blkid_whole(const inst_disk *d, char *type, size_t tcap,
+                             char *label, size_t lcap, char *pttype,
+                             size_t pcap)
+{
+    type[0] = label[0] = pttype[0] = '\0';
+    char *out = NULL;
+    char *argv[] = {"blkid", "-p", "-o", "export", (char *)d->disk, NULL};
+    if (run_capture(argv, &out) != 0 || !out) {
+        free(out);
+        return;
+    }
+    char *save = NULL;
+    char *line = strtok_r(out, "\n", &save);
+    while (line) {
+        if (strncmp(line, "TYPE=", 5) == 0)
+            snprintf(type, tcap, "%s", line + 5);
+        else if (strncmp(line, "LABEL=", 6) == 0)
+            snprintf(label, lcap, "%s", line + 6);
+        else if (strncmp(line, "PTTYPE=", 7) == 0)
+            snprintf(pttype, pcap, "%s", line + 7);
+        line = strtok_r(NULL, "\n", &save);
+    }
+    free(out);
+}
+
 /* mtools -i argument for an ESP partition: the device, or
  * <image>@@<byte-offset> for a partition inside an image file. */
 static void inst_esp_arg(const inst_disk *d, const inst_part *p, char *out,
@@ -17700,7 +17829,7 @@ static void inst_esp_arg(const inst_disk *d, const inst_part *p, char *out,
 {
     if (d->is_file)
         snprintf(out, cap, "%s@@%llu", d->disk,
-                 p->start * INST_SECTOR);
+                 p->start * (unsigned long long)(d->sector_size ? d->sector_size : INST_SECTOR));
     else
         inst_part_path(d->disk, p->num, out, cap);
 }
@@ -17718,7 +17847,8 @@ static int inst_blkid(const inst_disk *d, const inst_part *p)
     argv[n++] = "-o";
     argv[n++] = "export";
     if (d->is_file) {
-        snprintf(off, sizeof(off), "%llu", p->start * INST_SECTOR);
+        snprintf(off, sizeof(off), "%llu",
+                 p->start * (unsigned long long)(d->sector_size ? d->sector_size : INST_SECTOR));
         argv[n++] = "-O";
         argv[n++] = off;
         argv[n++] = (char *)d->disk;
@@ -18091,17 +18221,19 @@ static void inst_disk_attrs(inst_disk *d)
     }
 }
 
-/* Size of a disk in sectors, without a partition table: the file
- * size for an image; for a device, /sys/block/<dev>/size (always
- * present — no tool needed in the live image), falling back to
- * blockdev --getsz. Returns 0 when the size cannot be learned
- * (a missing path). */
+/* Size of a disk in logical sectors, without a partition table:
+ * the file size for an image; for a device, /sys/block/<dev>/size
+ * (always present — no tool needed in the live image), falling
+ * back to blockdev --getsz. Sysfs and blockdev both report
+ * 512-byte units even on 4Kn disks, so convert. Returns 0 when
+ * the size cannot be learned (a missing path). */
 static unsigned long long inst_disk_size_sectors(const inst_disk *d)
 {
+    int ss = d->sector_size ? d->sector_size : INST_SECTOR;
     if (d->is_file) {
         struct stat st;
         if (stat(d->disk, &st) == 0 && S_ISREG(st.st_mode))
-            return (unsigned long long)st.st_size / INST_SECTOR;
+            return (unsigned long long)st.st_size / (unsigned long long)ss;
         return 0;
     }
     char path[512];
@@ -18110,7 +18242,7 @@ static unsigned long long inst_disk_size_sectors(const inst_disk *d)
     if (inst_read_sysfs(path, size, sizeof(size)) == 0) {
         unsigned long long n = strtoull(size, NULL, 10);
         if (n > 0)
-            return n;
+            return n * INST_SECTOR / (unsigned long long)ss;
     }
     char *out = NULL;
     char *argv[] = {"blockdev", "--getsz", (char *)d->disk, NULL};
@@ -18120,135 +18252,100 @@ static unsigned long long inst_disk_size_sectors(const inst_disk *d)
     }
     unsigned long long n = strtoull(out, NULL, 10);
     free(out);
-    return n;
+    return n * INST_SECTOR / (unsigned long long)ss;
 }
 
-/* Does the disk carry a real on-disk GPT? sgdisk -p returns 0
- * for blank disks (it invents an empty GPT in memory) and for MBR
- * disks (it converts the MBR to GPT in memory) — so the installer
- * checks LBA1 for the "EFI PART" signature itself. A blank or MBR
- * disk reports gpt: no, and only the whole-disk format path
- * touches it (it re-partitions explicitly; free-space mode must
- * never silently convert an MBR disk to GPT). */
-static int inst_has_gpt_signature(const char *path)
+/* Validate one GPT header (main at LBA1, backup at the last LBA)
+ * ourselves: signature, header CRC, and the partition-entry
+ * array CRC. sgdisk alone cannot tell a corrupt GPT from an
+ * empty one — it invents an empty table in memory for both and
+ * exits 0, which used to make a disk whose GPT was damaged read
+ * as a blank disk with the whole disk free (an auto plan would
+ * then install over the hidden partitions). Returns 1 when the
+ * header and its entry array are intact, 0 otherwise;
+ * *has_sig reports the "EFI PART" signature alone. */
+static int inst_gpt_header_valid(const inst_disk *d,
+                                 unsigned long long lba, int *has_sig)
 {
-    int fd = open(path, O_RDONLY);
-    if (fd < 0)
+    int ss = d->sector_size ? d->sector_size : INST_SECTOR;
+    *has_sig = 0;
+    unsigned char *hdr = malloc((size_t)ss);
+    if (!hdr)
         return 0;
-    char sig[8] = "";
-    ssize_t n = pread(fd, sig, sizeof(sig), INST_SECTOR);
-    close(fd);
-    return n == (ssize_t)sizeof(sig) && memcmp(sig, "EFI PART", 8) == 0;
+    int ok = 0;
+    if (inst_read_at(d->disk, lba * (unsigned long long)ss, hdr,
+                     (size_t)ss) != 0)
+        goto out;
+    if (memcmp(hdr, "EFI PART", 8) != 0)
+        goto out;
+    *has_sig = 1;
+    unsigned int header_size = inst_le32(hdr + 12);
+    if (header_size < 92 || header_size > (unsigned int)ss)
+        goto out;
+    unsigned int stored_crc = inst_le32(hdr + 16);
+    memset(hdr + 16, 0, 4);
+    unsigned int crc = (unsigned int)crc32(0L, hdr, header_size);
+    if (crc != stored_crc)
+        goto out;
+    if (inst_le64(hdr + 24) != lba)
+        goto out;
+    unsigned long long entry_lba = inst_le64(hdr + 72);
+    unsigned int entry_count = inst_le32(hdr + 80);
+    unsigned int entry_size = inst_le32(hdr + 84);
+    unsigned int entries_crc = inst_le32(hdr + 88);
+    if (entry_count == 0 || entry_count > 4096 || entry_size < 128 ||
+        entry_size > 4096 || (entry_size & (entry_size - 1)) != 0)
+        goto out;
+    unsigned long long entries_bytes =
+        (unsigned long long)entry_count * entry_size;
+    if (entries_bytes > 4ULL * 1024 * 1024)
+        goto out;
+    if (entry_lba >= d->size_sectors ||
+        entry_lba + entries_bytes / (unsigned long long)ss >
+            d->size_sectors)
+        goto out;
+    unsigned char *entries = malloc((size_t)entries_bytes);
+    if (!entries)
+        goto out;
+    if (inst_read_at(d->disk, entry_lba * (unsigned long long)ss,
+                     entries, (size_t)entries_bytes) == 0 &&
+        (unsigned int)crc32(0L, entries, (uInt)entries_bytes) ==
+            entries_crc)
+        ok = 1;
+    free(entries);
+out:
+    free(hdr);
+    return ok;
 }
 
-/* Read a disk's GPT into d. Returns 0 when the table parsed. */
-static int inst_probe_disk(const char *path, inst_disk *d)
+/* GPT state: 0 = no GPT signature, 1 = main header intact,
+ * 2 = main damaged but backup intact (sgdisk recovers the
+ * partitions from the backup), 3 = signature present but
+ * neither header validates (corrupt GPT — partitions exist
+ * but cannot be listed; only a whole-disk erase may write). */
+static int inst_gpt_state(const inst_disk *d)
 {
-    memset(d, 0, sizeof(*d));
-    snprintf(d->disk, sizeof(d->disk), "%s", path);
-    const char *base = strrchr(path, '/');
-    snprintf(d->devname, sizeof(d->devname), "%s", base ? base + 1 : path);
-    d->is_file = inst_is_file(path);
-    char *out = NULL;
-    char *argv[] = {"sgdisk", "-p", (char *)path, NULL};
-    if (run_capture(argv, &out) != 0) {
-        free(out);
-        /* No GPT (a blank or MBR disk): the disk still exists and
-         * has a size, so report it with gpt=0 — the whole-disk
-         * format path re-partitions it. A disk with no size at
-         * all (a missing path) still fails. */
-        unsigned long long size = inst_disk_size_sectors(d);
-        if (size < 4096)
-            return -1;
-        d->size_sectors = size;
-        d->first_usable = INST_ALIGN_SECTORS;
-        d->last_usable = size - 34;
-        d->free_start = INST_ALIGN_SECTORS;
-        d->free_end = d->last_usable;
-        inst_disk_attrs(d);
-        return 0;
-    }
-    /* Header: "Disk <path>: <N> sectors" + "First usable sector is
-     * <A>, last usable sector is <B>". */
-    char *save = NULL;
-    char *line = strtok_r(out, "\n", &save);
-    int nums[32];
-    int nnums = 0;
-    while (line) {
-        if (strncmp(line, "Disk ", 5) == 0) {
-            /* "Disk <path>: <N> sectors" — NOT the "Disk identifier
-             * (GUID): ..." line: it has no " sectors" marker, and a
-             * GUID starting with a digit (or 0) would otherwise
-             * clobber the sector count. */
-            char *sectors = strstr(line, " sectors");
-            char *colon = strchr(line, ':');
-            if (sectors && colon && colon < sectors)
-                d->size_sectors = strtoull(colon + 1, NULL, 10);
-        } else if (strstr(line, "First usable sector is ") != NULL) {
-            /* "First usable sector is 34, last usable sector is 4062" */
-            char *a = strstr(line, "is ");
-            if (a)
-                d->first_usable = strtoull(a + 3, NULL, 10);
-            char *comma = strchr(line, ',');
-            if (comma) {
-                char *b = strstr(comma, "is ");
-                if (b)
-                    d->last_usable = strtoull(b + 3, NULL, 10);
-            }
-        } else if (line[0] == ' ' || isdigit((unsigned char)line[0])) {
-            /* Partition rows: num start end size-num size-unit code name */
-            int num = 0;
-            unsigned long long start = 0, end = 0;
-            char szn[16] = "", szu[8] = "", code[8] = "";
-            char name[64] = "";
-            int got = sscanf(line, " %d %llu %llu %15s %7s %7s %63[^\n]",
-                             &num, &start, &end, szn, szu, code, name);
-            if (got >= 6 && num > 0 && nnums < 32) {
-                nums[nnums++] = num;
-                (void)szn;
-                (void)szu;
-                (void)code;
-            }
-        }
-        line = strtok_r(NULL, "\n", &save);
-    }
-    free(out);
-    if (d->size_sectors == 0 || d->last_usable == 0) {
-        /* sgdisk ran but found no table (a blank disk it did not
-         * fail on): same fallback as the sgdisk-failure path. */
-        unsigned long long size = inst_disk_size_sectors(d);
-        if (size < 4096)
-            return -1;
-        d->size_sectors = size;
-        d->first_usable = INST_ALIGN_SECTORS;
-        d->last_usable = size - 34;
-        d->free_start = INST_ALIGN_SECTORS;
-        d->free_end = d->last_usable;
-        inst_disk_attrs(d);
-        return 0;
-    }
-    if (!inst_has_gpt_signature(path)) {
-        /* sgdisk invented an in-memory GPT (blank or MBR disk) —
-         * the on-disk table is not GPT. Report gpt: no with the
-         * whole disk free; only the whole-disk format path may
-         * write to it. */
-        d->gpt = 0;
-        d->nparts = 0;
-        d->first_usable = INST_ALIGN_SECTORS;
-        d->last_usable = d->size_sectors - 34;
-        d->free_start = INST_ALIGN_SECTORS;
-        d->free_end = d->last_usable;
-        inst_disk_attrs(d);
-        return 0;
-    }
-    d->gpt = 1;
-    for (int i = 0; i < nnums; i++) {
-        inst_part *p = &d->parts[d->nparts];
-        if (inst_sgdisk_info(d, nums[i], p) != 0)
-            continue;
-        d->nparts++;
-    }
-    /* Classify each partition: filesystem + OS detection. */
+    int sig_main = 0, sig_backup = 0;
+    int main_ok = inst_gpt_header_valid(d, 1, &sig_main);
+    if (main_ok)
+        return 1;
+    int backup_ok = 0;
+    if (d->size_sectors > 2)
+        backup_ok = inst_gpt_header_valid(d, d->size_sectors - 1,
+                                          &sig_backup);
+    if (backup_ok)
+        return 2;
+    if (sig_main || sig_backup)
+        return 3;
+    return 0;
+}
+
+/* Classify probed partitions (filesystem + OS detection) and
+ * build the detected-OS summary. Shared by the GPT, MBR, and
+ * APM probe paths so every format names its contents the same
+ * way in the picker and the erase confirmation. */
+static void inst_classify_parts(inst_disk *d)
+{
     for (int i = 0; i < d->nparts; i++) {
         inst_part *p = &d->parts[i];
         inst_blkid(d, p);
@@ -18261,7 +18358,6 @@ static int inst_probe_disk(const char *path, inst_disk *d)
                     p->is_sevyn_esp = 1;
                 free(cfg);
             }
-            /* Installer v2: a non-SevynOS distro GRUB on the ESP. */
             if (!p->is_sevyn_esp && !p->is_windows_esp) {
                 char distro[32] = "", boot[128] = "";
                 if (inst_detect_linux_esp(d, p, distro, sizeof(distro),
@@ -18274,30 +18370,35 @@ static int inst_probe_disk(const char *path, inst_disk *d)
                 }
             }
         }
-        if (strcmp(p->type, INST_MS_BASIC_TYPE) == 0 &&
-            strcmp(p->fs, "ntfs") == 0)
+        if (strcmp(p->fs, "ntfs") == 0 &&
+            (strcmp(p->type, INST_MS_BASIC_TYPE) == 0 || !p->type[0] ||
+             strncmp(p->type, "MBR", 3) == 0))
             p->is_windows_data = 1;
         if (strcmp(p->label, "SEVYN_DATA") == 0)
             p->is_sevyn_data = 1;
-        /* Installer v2: Linux root + macOS + other. A Linux-type
-         * (or MS-basic) partition with a Linux filesystem that is
-         * not the SevynOS data partition is a Linux install. */
         if (!p->is_sevyn_data &&
-            (strcmp(p->type, INST_LINUX_TYPE) == 0 ||
-             strcmp(p->type, INST_MS_BASIC_TYPE) == 0) &&
-            (strcmp(p->fs, "ext4") == 0 ||
-             strcmp(p->fs, "btrfs") == 0 ||
-             strcmp(p->fs, "xfs") == 0))
+            (strcmp(p->fs, "ext4") == 0 || strcmp(p->fs, "btrfs") == 0 ||
+             strcmp(p->fs, "xfs") == 0) &&
+            strcmp(p->type, INST_APFS_TYPE) != 0 &&
+            strcmp(p->type, INST_HFS_TYPE) != 0)
             p->is_linux_data = 1;
         if (strcmp(p->type, INST_APFS_TYPE) == 0 ||
             strcmp(p->type, INST_HFS_TYPE) == 0 ||
             strcmp(p->type, INST_CORESTORAGE_TYPE) == 0 ||
-            strcmp(p->type, INST_APPLE_BOOT_TYPE) == 0)
+            strcmp(p->type, INST_APPLE_BOOT_TYPE) == 0 ||
+            strncmp(p->type, "Apple_", 6) == 0 ||
+            strcmp(p->fs, "apfs") == 0 ||
+            strcmp(p->fs, "hfsplus") == 0)
             p->is_macos_data = 1;
-        if (p->fs[0] && !p->is_windows_esp && !p->is_windows_data &&
-            !p->is_sevyn_esp && !p->is_sevyn_data &&
-            !p->is_linux_esp && !p->is_linux_data &&
-            !p->is_macos_data && !p->is_esp)
+        /* Anything not recognised as a known OS is "other" —
+         * including an unknown GPT type GUID or a LUKS volume
+         * with no readable filesystem. An erase destroys it
+         * either way, so the confirmation must not read as if
+         * the disk were empty. */
+        if (!p->is_windows_esp && !p->is_windows_data &&
+            !p->is_sevyn_esp && !p->is_sevyn_data && !p->is_linux_esp &&
+            !p->is_linux_data && !p->is_macos_data && !p->is_esp &&
+            (p->fs[0] || p->type[0] || p->name[0]))
             p->is_other = 1;
         if (p->is_windows_esp || p->is_windows_data)
             d->has_windows = 1;
@@ -18310,7 +18411,6 @@ static int inst_probe_disk(const char *path, inst_disk *d)
         if (p->is_other)
             d->has_other = 1;
     }
-    /* The detected-OS summary, for the picker and the plan. */
     d->os_list[0] = '\0';
     const char *os_names[] = {"Windows 11", "Linux", "macOS", "Other"};
     int os_flags[] = {d->has_windows, d->has_linux, d->has_macos,
@@ -18324,52 +18424,469 @@ static int inst_probe_disk(const char *path, inst_disk *d)
         strncat(d->os_list, os_names[i],
                 sizeof(d->os_list) - strlen(d->os_list) - 1);
     }
-    /* Largest aligned free gap anywhere on the disk — before,
-     * between, or after the existing partitions (2026-12-14 Mac
-     * fix). Trailing-only missed the HFS+ layout, where Recovery
-     * HD sits after the space a Disk Utility shrink frees, and
-     * reported only the sliver after Recovery. Walk the gaps in
-     * start order (partition numbers need not follow disk order),
-     * 1 MiB-align each gap's start, and keep the biggest. The
-     * alignment also keeps the GPT head out: the gap before a
-     * partition starting at sector 2048 aligns past its end. */
-    int order[32];
-    for (int i = 0; i < d->nparts; i++)
-        order[i] = i;
-    for (int i = 0; i < d->nparts; i++)
-        for (int j = i + 1; j < d->nparts; j++)
-            if (d->parts[order[j]].start < d->parts[order[i]].start) {
-                int t = order[i];
-                order[i] = order[j];
-                order[j] = t;
+}
+
+/* Parse an MBR (DOS) partition table, including the extended /
+ * logical chain, into d->parts. Returns the partition count, or
+ * 0 when there is no MBR signature / only a protective entry.
+ * The partitions are listed so a wipe plan names what it
+ * destroys; auto/free modes still refuse non-GPT disks. */
+static int inst_parse_mbr(inst_disk *d)
+{
+    int ss = d->sector_size ? d->sector_size : INST_SECTOR;
+    unsigned char *mbr = malloc((size_t)ss);
+    if (!mbr)
+        return 0;
+    int count = 0;
+    if (inst_read_at(d->disk, 0, mbr, (size_t)ss) != 0 ||
+        mbr[510] != 0x55 || mbr[511] != 0xaa)
+        goto out;
+    unsigned long long ext_start = 0;
+    for (int i = 0; i < 4; i++) {
+        const unsigned char *e = mbr + 446 + i * 16;
+        unsigned int type = e[4];
+        unsigned long long start = inst_le32(e + 8);
+        unsigned long long sectors = inst_le32(e + 12);
+        if (type == 0 || sectors == 0 || type == 0xee)
+            continue;
+        if (type == 0x05 || type == 0x0f || type == 0x85) {
+            ext_start = start;
+            continue;
+        }
+        if (d->nparts >= INST_MAX_PARTS) {
+            d->incomplete = 1;
+            continue;
+        }
+        inst_part *p = &d->parts[d->nparts++];
+        memset(p, 0, sizeof(*p));
+        p->num = i + 1;
+        p->start = start;
+        p->end = start + sectors - 1;
+        snprintf(p->type, sizeof(p->type), "MBR 0x%02x", type);
+        snprintf(p->name, sizeof(p->name), "MBR partition %d", i + 1);
+        p->is_esp = type == 0xef;
+        count++;
+    }
+    /* Logical partitions: EBR chain inside the extended
+     * partition, bounded so a corrupt chain cannot loop. */
+    unsigned long long ebr = ext_start;
+    int logical = 5;
+    for (int hop = 0; ebr && hop < 64; hop++) {
+        unsigned char *eb = malloc((size_t)ss);
+        if (!eb)
+            break;
+        if (inst_read_at(d->disk, ebr * (unsigned long long)ss, eb,
+                         (size_t)ss) != 0 ||
+            eb[510] != 0x55 || eb[511] != 0xaa) {
+            free(eb);
+            d->incomplete = 1;
+            break;
+        }
+        unsigned long long next = 0;
+        for (int i = 0; i < 2; i++) {
+            const unsigned char *e = eb + 446 + i * 16;
+            unsigned int type = e[4];
+            unsigned long long start = inst_le32(e + 8);
+            unsigned long long sectors = inst_le32(e + 12);
+            if (type == 0 || sectors == 0)
+                continue;
+            if (type == 0x05 || type == 0x0f || type == 0x85) {
+                next = ext_start + start;
+                continue;
             }
-    unsigned long long cursor = d->first_usable;
-    unsigned long long best_size = 0;
-    for (int i = 0; i <= d->nparts; i++) {
-        unsigned long long gap_end;
-        if (i < d->nparts) {
+            if (d->nparts >= INST_MAX_PARTS) {
+                d->incomplete = 1;
+                continue;
+            }
+            inst_part *p = &d->parts[d->nparts++];
+            memset(p, 0, sizeof(*p));
+            p->num = logical++;
+            p->start = ebr + start;
+            p->end = p->start + sectors - 1;
+            snprintf(p->type, sizeof(p->type), "MBR 0x%02x", type);
+            snprintf(p->name, sizeof(p->name), "MBR logical %d",
+                     p->num);
+            p->is_esp = type == 0xef;
+            count++;
+        }
+        free(eb);
+        if (next == ebr)
+            break;
+        ebr = next;
+    }
+out:
+    free(mbr);
+    d->total_parts = d->nparts;
+    return count;
+}
+
+/* Parse an Apple Partition Map (pre-Intel / early Intel Macs)
+ * into d->parts. Returns the partition count, or 0 when the
+ * disk does not carry an APM. */
+static int inst_parse_apm(inst_disk *d)
+{
+    unsigned char head[512];
+    if (inst_read_at(d->disk, 0, head, sizeof(head)) != 0 ||
+        head[0] != 'E' || head[1] != 'R')
+        return 0;
+    unsigned int block_size = ((unsigned int)head[2] << 8) | head[3];
+    if (block_size < 512 || block_size > 4096 ||
+        (block_size & (block_size - 1)) != 0)
+        return 0;
+    int ss = d->sector_size ? d->sector_size : INST_SECTOR;
+    int count = 0;
+    for (unsigned int blk = 1; blk < 256; blk++) {
+        unsigned char e[512];
+        if (inst_read_at(d->disk,
+                         (unsigned long long)blk * block_size, e,
+                         sizeof(e)) != 0 ||
+            e[0] != 'P' || e[1] != 'M')
+            break;
+        unsigned int map_count =
+            ((unsigned int)e[4] << 24) | ((unsigned int)e[5] << 16) |
+            ((unsigned int)e[6] << 8) | e[7];
+        unsigned long long start_blk =
+            ((unsigned long long)e[8] << 24) |
+            ((unsigned long long)e[9] << 16) |
+            ((unsigned long long)e[10] << 8) | e[11];
+        unsigned long long blk_count =
+            ((unsigned long long)e[12] << 24) |
+            ((unsigned long long)e[13] << 16) |
+            ((unsigned long long)e[14] << 8) | e[15];
+        char name[33], type[33];
+        memcpy(name, e + 16, 32);
+        name[32] = '\0';
+        memcpy(type, e + 48, 32);
+        type[32] = '\0';
+        int type_ok = type[0] != '\0';
+        for (int i = 0; type[i]; i++)
+            if (!isprint((unsigned char)type[i]))
+                type_ok = 0;
+        unsigned long long disk_bytes =
+            d->size_sectors * (unsigned long long)ss;
+        if (blk_count > 0 && type_ok &&
+            start_blk * block_size < disk_bytes &&
+            blk_count * block_size <=
+                disk_bytes - start_blk * block_size &&
+            strcmp(type, "Apple_partition_map") != 0) {
+            if (d->nparts >= INST_MAX_PARTS) {
+                d->incomplete = 1;
+            } else {
+                inst_part *p = &d->parts[d->nparts++];
+                memset(p, 0, sizeof(*p));
+                p->num = count + 1;
+                p->start = start_blk * block_size / (unsigned int)ss;
+                unsigned long long sectors =
+                    blk_count * block_size / (unsigned int)ss;
+                p->end = sectors ? p->start + sectors - 1 : p->start;
+                snprintf(p->type, sizeof(p->type), "%s", type);
+                snprintf(p->name, sizeof(p->name), "%s",
+                         name[0] ? name : type);
+                count++;
+            }
+        }
+        if (map_count && blk >= map_count)
+            break;
+    }
+    d->total_parts = d->nparts;
+    return count;
+}
+
+/* Does the MBR carry real (non-protective) entries? Beside a
+ * GPT that is a hybrid MBR: the two tables can disagree, and
+ * sgdisk may refuse the disk outright ("Invalid partition
+ * data!"). Either way it is erase-only, never installed beside. */
+static int inst_mbr_has_real_entries(const inst_disk *d)
+{
+    int ss = d->sector_size ? d->sector_size : INST_SECTOR;
+    unsigned char *mbr = malloc((size_t)ss);
+    if (!mbr)
+        return 0;
+    int real = 0;
+    if (inst_read_at(d->disk, 0, mbr, (size_t)ss) == 0 &&
+        mbr[510] == 0x55 && mbr[511] == 0xaa) {
+        for (int i = 0; i < 4; i++) {
+            unsigned int type = mbr[446 + i * 16 + 4];
+            if (type != 0 && type != 0xee)
+                real = 1;
+        }
+    }
+    free(mbr);
+    return real;
+}
+
+/* Read a disk into d: GPT (validated), or — for the erase path
+ * — MBR, APM, a whole-disk filesystem, a corrupt/hybrid table,
+ * a blank disk, or unrecognized data. Every format reports its
+ * size, format, and contents so the explicit-confirm erase can
+ * name what it destroys; only a valid, fully-read GPT may be
+ * installed beside (free/replace modes). Returns 0 when the
+ * disk exists and has a size. */
+static int inst_probe_disk(const char *path, inst_disk *d)
+{
+    memset(d, 0, sizeof(*d));
+    snprintf(d->disk, sizeof(d->disk), "%s", path);
+    const char *base = strrchr(path, '/');
+    snprintf(d->devname, sizeof(d->devname), "%s", base ? base + 1 : path);
+    d->is_file = inst_is_file(path);
+    d->sector_size = inst_sector_size_of(d);
+    d->size_sectors = inst_disk_size_sectors(d);
+    if (d->size_sectors * (unsigned long long)d->sector_size <
+        2ULL * 1024 * 1024)
+        return -1;
+    d->first_usable = inst_align_sectors(d);
+    d->last_usable =
+        d->size_sectors > 34 ? d->size_sectors - 34 : d->size_sectors - 1;
+    int gpt_state = inst_gpt_state(d);
+    if (gpt_state == 1 || gpt_state == 2) {
+        d->gpt = 1;
+        int hybrid = inst_mbr_has_real_entries(d);
+        snprintf(d->format, sizeof(d->format), "%s",
+                 hybrid ? "hybrid-mbr-gpt"
+                        : gpt_state == 2 ? "gpt-damaged" : "gpt");
+        if (gpt_state == 2 || hybrid)
+            d->incomplete = 1;
+        char *out = NULL;
+        char *argv[] = {"sgdisk", "-p", (char *)path, NULL};
+        if (run_capture(argv, &out) != 0 || !out) {
+            free(out);
+            d->incomplete = 1;
+            if (hybrid && inst_parse_mbr(d) > 0) {
+                inst_classify_parts(d);
+                snprintf(d->contents, sizeof(d->contents),
+                         "hybrid MBR/GPT disk, %d MBR "
+                         "partition(s)%s%s",
+                         d->nparts, d->os_list[0] ? ", " : "",
+                         d->os_list);
+            } else {
+                snprintf(d->contents, sizeof(d->contents),
+                         "GPT disk whose partition table could "
+                         "not be read");
+            }
+            inst_disk_attrs(d);
+            return 0;
+        }
+        char *save = NULL;
+        char *line = strtok_r(out, "\n", &save);
+        int nums[INST_MAX_PARTS];
+        int nnums = 0;
+        while (line) {
+            if (strncmp(line, "Disk ", 5) == 0) {
+                char *sectors = strstr(line, " sectors");
+                char *colon = strchr(line, ':');
+                if (sectors && colon && colon < sectors) {
+                    unsigned long long n =
+                        strtoull(colon + 1, NULL, 10);
+                    if (n > 0)
+                        d->size_sectors = n;
+                }
+            } else if (strstr(line, "First usable sector is ") != NULL) {
+                char *a = strstr(line, "is ");
+                if (a)
+                    d->first_usable = strtoull(a + 3, NULL, 10);
+                char *comma = strchr(line, ',');
+                if (comma) {
+                    char *b = strstr(comma, "is ");
+                    if (b)
+                        d->last_usable = strtoull(b + 3, NULL, 10);
+                }
+            } else if (line[0] == ' ' ||
+                       isdigit((unsigned char)line[0])) {
+                int num = 0;
+                unsigned long long start = 0, end = 0;
+                char szn[16] = "", szu[8] = "", code[8] = "";
+                char name[64] = "";
+                int got = sscanf(line,
+                                 " %d %llu %llu %15s %7s %7s %63[^\n]",
+                                 &num, &start, &end, szn, szu, code,
+                                 name);
+                if (got >= 6 && num > 0) {
+                    d->total_parts++;
+                    if (nnums < INST_MAX_PARTS)
+                        nums[nnums++] = num;
+                    else
+                        d->incomplete = 1;
+                    (void)szn;
+                    (void)szu;
+                    (void)code;
+                }
+            }
+            line = strtok_r(NULL, "\n", &save);
+        }
+        free(out);
+        for (int i = 0; i < nnums; i++) {
+            inst_part *p = &d->parts[d->nparts];
+            if (inst_sgdisk_info(d, nums[i], p) != 0) {
+                d->incomplete = 1;
+                continue;
+            }
+            d->nparts++;
+        }
+        /* Validate the layout before trusting free space:
+         * overlapping or out-of-bounds partitions (foreign or
+         * damaged tables) must never be installed beside. */
+        int order[INST_MAX_PARTS];
+        for (int i = 0; i < d->nparts; i++)
+            order[i] = i;
+        for (int i = 0; i < d->nparts; i++)
+            for (int j = i + 1; j < d->nparts; j++)
+                if (d->parts[order[j]].start <
+                    d->parts[order[i]].start) {
+                    int t = order[i];
+                    order[i] = order[j];
+                    order[j] = t;
+                }
+        unsigned long long prev_end = 0;
+        for (int i = 0; i < d->nparts; i++) {
             const inst_part *p = &d->parts[order[i]];
-            gap_end = p->start > 0 ? p->start - 1 : 0;
+            if (p->start > p->end || p->end >= d->size_sectors ||
+                (i > 0 && p->start <= prev_end))
+                d->incomplete = 1;
+            if (p->end > prev_end)
+                prev_end = p->end;
+        }
+        inst_classify_parts(d);
+        if (d->os_list[0] && d->total_parts > 0)
+            snprintf(d->contents, sizeof(d->contents),
+                     "%s, %d partition(s)", d->os_list,
+                     d->total_parts);
+        else if (d->total_parts > 0)
+            snprintf(d->contents, sizeof(d->contents),
+                     "GPT disk, %d partition(s)", d->total_parts);
+        else
+            snprintf(d->contents, sizeof(d->contents),
+                     "empty GPT disk");
+        if (!d->incomplete) {
+            /* Largest aligned free gap anywhere on the disk —
+             * before, between, or after the existing partitions
+             * (2026-12-14 Mac fix: Recovery HD sits after the
+             * space a Disk Utility shrink frees). */
+            unsigned long long align = inst_align_sectors(d);
+            unsigned long long cursor = d->first_usable;
+            unsigned long long best_size = 0;
+            for (int i = 0; i <= d->nparts; i++) {
+                unsigned long long gap_end;
+                if (i < d->nparts) {
+                    const inst_part *p = &d->parts[order[i]];
+                    gap_end = p->start > 0 ? p->start - 1 : 0;
+                } else {
+                    gap_end = d->last_usable;
+                }
+                if (gap_end > d->last_usable)
+                    gap_end = d->last_usable;
+                if (gap_end >= cursor) {
+                    unsigned long long aligned =
+                        (cursor + align - 1) / align * align;
+                    if (aligned <= gap_end &&
+                        gap_end - aligned + 1 > best_size) {
+                        best_size = gap_end - aligned + 1;
+                        d->free_start = aligned;
+                        d->free_end = gap_end;
+                    }
+                }
+                if (i < d->nparts) {
+                    const inst_part *p = &d->parts[order[i]];
+                    if (p->end + 1 > cursor)
+                        cursor = p->end + 1;
+                }
+            }
+        }
+        inst_disk_attrs(d);
+        return 0;
+    }
+    /* No usable GPT. Name what is actually there so the erase
+     * confirmation is informed, and keep free space at zero:
+     * only the explicit whole-disk erase may write. */
+    d->gpt = 0;
+    if (gpt_state == 3) {
+        /* Signature present, neither header validates. A hybrid
+         * MBR (real MBR entries beside the GPT) also lands here
+         * when sgdisk refuses it — parse the MBR side so its
+         * partitions are at least named. */
+        int mbr_parts = inst_parse_mbr(d);
+        if (mbr_parts > 0) {
+            snprintf(d->format, sizeof(d->format), "hybrid-mbr-gpt");
+            d->incomplete = 1;
+            inst_classify_parts(d);
+            snprintf(d->contents, sizeof(d->contents),
+                     "hybrid MBR/GPT disk, %d MBR partition(s)%s%s",
+                     mbr_parts, d->os_list[0] ? ", " : "",
+                     d->os_list);
         } else {
-            gap_end = d->last_usable;
+            snprintf(d->format, sizeof(d->format), "corrupt-gpt");
+            d->incomplete = 1;
+            snprintf(d->contents, sizeof(d->contents),
+                     "damaged GPT partition table (partitions "
+                     "cannot be listed)");
         }
-        if (gap_end > d->last_usable)
-            gap_end = d->last_usable;
-        if (gap_end >= cursor) {
-            unsigned long long aligned =
-                (cursor + INST_ALIGN_SECTORS - 1) /
-                INST_ALIGN_SECTORS * INST_ALIGN_SECTORS;
-            if (aligned <= gap_end &&
-                gap_end - aligned + 1 > best_size) {
-                best_size = gap_end - aligned + 1;
-                d->free_start = aligned;
-                d->free_end = gap_end;
-            }
+        inst_disk_attrs(d);
+        return 0;
+    }
+    if (inst_parse_apm(d) > 0) {
+        snprintf(d->format, sizeof(d->format), "apm");
+        inst_classify_parts(d);
+        snprintf(d->contents, sizeof(d->contents),
+                 "Apple partition map, %d partition(s)%s%s",
+                 d->nparts, d->os_list[0] ? ", " : "", d->os_list);
+        inst_disk_attrs(d);
+        return 0;
+    }
+    d->nparts = 0;
+    d->total_parts = 0;
+    if (inst_parse_mbr(d) > 0) {
+        snprintf(d->format, sizeof(d->format), "mbr");
+        inst_classify_parts(d);
+        snprintf(d->contents, sizeof(d->contents),
+                 "MBR partition table, %d partition(s)%s%s",
+                 d->nparts, d->os_list[0] ? ", " : "", d->os_list);
+        inst_disk_attrs(d);
+        return 0;
+    }
+    d->nparts = 0;
+    d->total_parts = 0;
+    char fstype[64], fslabel[128], pttype[64];
+    inst_blkid_whole(d, fstype, sizeof(fstype), fslabel,
+                     sizeof(fslabel), pttype, sizeof(pttype));
+    if (fstype[0]) {
+        snprintf(d->format, sizeof(d->format), "filesystem");
+        d->has_other = 1;
+        snprintf(d->os_list, sizeof(d->os_list), "Other");
+        if (fslabel[0])
+            snprintf(d->contents, sizeof(d->contents),
+                     "%s filesystem \"%s\" (no partition table)",
+                     fstype, fslabel);
+        else
+            snprintf(d->contents, sizeof(d->contents),
+                     "%s filesystem (no partition table)", fstype);
+    } else if (strcmp(pttype, "mac") == 0) {
+        snprintf(d->format, sizeof(d->format), "apm");
+        d->incomplete = 1;
+        snprintf(d->contents, sizeof(d->contents),
+                 "Apple partition map (partitions cannot be listed)");
+    } else if (strcmp(pttype, "dos") == 0) {
+        snprintf(d->format, sizeof(d->format), "mbr");
+        snprintf(d->contents, sizeof(d->contents),
+                 "MBR partition table, no partitions");
+    } else {
+        /* Blank vs unrecognized foreign data: check the head. */
+        unsigned char head[4096];
+        int blank = 1;
+        if (inst_read_at(d->disk, 0, head, sizeof(head)) == 0) {
+            for (size_t i = 0; i < sizeof(head); i++)
+                if (head[i] != 0)
+                    blank = 0;
+        } else {
+            blank = 0;
         }
-        if (i < d->nparts) {
-            const inst_part *p = &d->parts[order[i]];
-            if (p->end + 1 > cursor)
-                cursor = p->end + 1;
+        if (blank) {
+            snprintf(d->format, sizeof(d->format), "blank");
+            snprintf(d->contents, sizeof(d->contents),
+                     "blank disk (no partition table)");
+        } else {
+            snprintf(d->format, sizeof(d->format), "unknown");
+            d->incomplete = 1;
+            snprintf(d->contents, sizeof(d->contents),
+                     "unrecognized data (no partition table)");
         }
     }
     inst_disk_attrs(d);
@@ -18448,7 +18965,7 @@ static int inst_hash_edges(const inst_disk *d, const inst_part *p,
                            char out_first[65], char out_last[65])
 {
     unsigned long long size_mb =
-        (p->end - p->start + 1) * INST_SECTOR / (1024 * 1024);
+        inst_sectors_mb(d, p->end - p->start + 1);
     if (size_mb < 2)
         return -1;
     /* Next to the image, not /tmp, for image files: a full tmpfs
@@ -18469,7 +18986,7 @@ static int inst_hash_edges(const inst_disk *d, const inst_part *p,
         /* Devices are addressed at the partition start already;
          * image files need the absolute offset. */
         unsigned long long start_mb =
-            d->is_file ? p->start * INST_SECTOR / (1024 * 1024) : 0;
+            d->is_file ? p->start / inst_align_sectors(d) : 0;
         unsigned long long skip_mb =
             edge == 0 ? start_mb : start_mb + size_mb - 1;
         char skip[32], infile[512];
@@ -18550,8 +19067,15 @@ static void inst_print_disk(const inst_disk *d)
 {
     printf("disk: %s\n", d->disk);
     printf("disk-size-mb: %llu\n",
-           d->size_sectors * INST_SECTOR / (1024 * 1024));
+           inst_sectors_mb(d, d->size_sectors));
     printf("disk-gpt: %s\n", d->gpt ? "yes" : "no");
+    printf("disk-format: %s\n", d->format[0] ? d->format : "unknown");
+    printf("disk-contents: %s\n",
+           d->contents[0] ? d->contents : "-");
+    printf("disk-sector-size: %d\n",
+           d->sector_size ? d->sector_size : INST_SECTOR);
+    printf("disk-partitions: %d\n", d->total_parts);
+    printf("disk-incomplete: %s\n", d->incomplete ? "yes" : "no");
     printf("disk-boot-disk: %s\n", d->is_boot_disk ? "yes" : "no");
     printf("disk-model: %s\n", d->model[0] ? d->model : "-");
     printf("disk-transport: %s\n", d->transport);
@@ -18563,9 +19087,8 @@ static void inst_print_disk(const inst_disk *d)
     printf("disk-other: %s\n", d->has_other ? "yes" : "no");
     printf("disk-os-list: %s\n", d->os_list[0] ? d->os_list : "-");
     printf("disk-free-mb: %llu\n",
-           d->free_end >= d->free_start
-               ? (d->free_end - d->free_start + 1) * INST_SECTOR /
-                     (1024 * 1024)
+           d->free_start && d->free_end >= d->free_start
+               ? inst_sectors_mb(d, d->free_end - d->free_start + 1)
                : 0);
     for (int i = 0; i < d->nparts; i++) {
         const inst_part *p = &d->parts[i];
@@ -18605,7 +19128,7 @@ static int cmd_install_probe(const char *disk_arg)
     if (disk_arg) {
         inst_disk d;
         if (inst_probe_disk(disk_arg, &d) != 0) {
-            fprintf(stderr, "error: cannot read GPT on %s\n", disk_arg);
+            fprintf(stderr, "error: cannot read disk %s\n", disk_arg);
             return 1;
         }
         if (boot[0] && strcmp(boot, disk_arg) == 0)
@@ -18656,6 +19179,10 @@ static int inst_compute_plan(inst_disk *d, const char *target,
     plan->has_linux = d->has_linux;
     plan->has_macos = d->has_macos;
     snprintf(plan->os_list, sizeof(plan->os_list), "%s", d->os_list);
+    plan->sector_size = d->sector_size;
+    snprintf(plan->format, sizeof(plan->format), "%s", d->format);
+    snprintf(plan->contents, sizeof(plan->contents), "%s",
+             d->contents);
     for (int i = 0; i < d->nparts; i++)
         if (d->parts[i].is_windows_esp) {
             snprintf(plan->win_esp_uuid, sizeof(plan->win_esp_uuid),
@@ -18732,18 +19259,21 @@ static int inst_compute_plan(inst_disk *d, const char *target,
                  " — the disk is too small for SevynOS");
     }
     unsigned long long free_mb =
-        d->free_end >= d->free_start
-            ? (d->free_end - d->free_start + 1) * INST_SECTOR /
-                  (1024 * 1024)
+        d->free_start && d->free_end >= d->free_start
+            ? inst_sectors_mb(d, d->free_end - d->free_start + 1)
             : 0;
     int want_free = 0, want_whole = 0, want_portable = 0,
         replace_num = 0;
     if (!target || strcmp(target, "auto") == 0) {
-        if (free_mb >= INST_MIN_FREE_MB)
+        if (!d->gpt || d->incomplete) {
+            /* Refused by the format gate below: a non-GPT or
+             * incompletely-read table is never installed beside,
+             * however much "free" space it appears to have. */
+        } else if (free_mb >= INST_MIN_FREE_MB)
             want_free = 1;
         else if (!d->has_sevyn) {
             unsigned long long disk_mb =
-                d->size_sectors * INST_SECTOR / (1024 * 1024);
+                inst_sectors_mb(d, d->size_sectors);
             snprintf(err, errcap,
                      "not enough free space on %s: %llu MiB free, "
                      "%d MiB needed%s%s",
@@ -18771,15 +19301,30 @@ static int inst_compute_plan(inst_disk *d, const char *target,
         }
         /* replace mode below */
     }
-    /* A disk with no GPT can only be whole-disk formatted (or
-     * wiped as a portable stick) — the format path re-partitions
-     * it explicitly. */
-    if (!d->gpt && !want_whole && !want_portable) {
-        snprintf(err, errcap,
-                 "disk %s has no GPT partition table — use --target "
-                 "whole to erase it and install SevynOS (this "
-                 "deletes everything on the disk)",
-                 d->disk);
+    /* A disk with no GPT — MBR, APM, a whole-disk filesystem,
+     * blank, or foreign data — and a GPT that could not be
+     * fully read/validated can only be whole-disk formatted
+     * (or wiped as a portable stick). The erase path
+     * re-partitions explicitly, whatever format was there;
+     * free/replace modes must never silently convert or
+     * install over a table they cannot fully see. */
+    if ((!d->gpt || d->incomplete) && !want_whole && !want_portable) {
+        if (!d->gpt)
+            snprintf(err, errcap,
+                     "disk %s has no GPT partition table (%s) — "
+                     "use --target whole to erase it and install "
+                     "SevynOS (this deletes everything on the disk)",
+                     d->disk,
+                     d->contents[0] ? d->contents : d->format);
+        else
+            snprintf(err, errcap,
+                     "disk %s partition table could not be fully "
+                     "read (%s) — installing beside it is not "
+                     "safe; use --target whole to erase it and "
+                     "install SevynOS (this deletes everything on "
+                     "the disk)",
+                     d->disk,
+                     d->contents[0] ? d->contents : d->format);
         return 1;
     }
     if (want_portable) {
@@ -18791,16 +19336,19 @@ static int inst_compute_plan(inst_disk *d, const char *target,
             return 1;
         }
         plan->portable = 1;
-        if (free_mb >= INST_MIN_FREE_MB)
+        if (d->gpt && !d->incomplete && free_mb >= INST_MIN_FREE_MB)
             want_free = 1;
         else
-            want_whole = 1; /* wipe the stick; named in the plan */
+            want_whole = 1; /* wipe the stick; named in the plan.
+                             * A non-GPT stick is always wiped —
+                             * free-space mode on it used to create
+                             * GPT partitions over the MBR data. */
     }
     if (want_whole) {
         /* Whole-disk format: fresh GPT, ESP + data at the start.
          * The disk must hold the install plus the GPT head/tail. */
         unsigned long long disk_mb =
-            d->size_sectors * INST_SECTOR / (1024 * 1024);
+            inst_sectors_mb(d, d->size_sectors);
         if (disk_mb < INST_MIN_FREE_MB + 4) {
             snprintf(err, errcap,
                      "disk %s is too small to install onto: %llu "
@@ -18812,15 +19360,14 @@ static int inst_compute_plan(inst_disk *d, const char *target,
         plan->wipe = 1;
         plan->esp_num = 1;
         plan->data_num = 2;
-        plan->esp_start = INST_ALIGN_SECTORS;
-        plan->esp_end = plan->esp_start + INST_ESP_MB * 2048 - 1;
+        plan->esp_start = inst_align_sectors(d);
+        plan->esp_end = plan->esp_start + inst_mb_sectors(d, INST_ESP_MB) - 1;
         plan->data_start = plan->esp_end + 1;
         unsigned long long data_max_end =
-            plan->data_start + INST_DATA_MAX_MB * 2048 - 1;
+            plan->data_start + inst_mb_sectors(d, INST_DATA_MAX_MB) - 1;
         plan->data_end = data_max_end < d->last_usable ? data_max_end
                                                        : d->last_usable;
-        if ((plan->data_end - plan->data_start + 1) * INST_SECTOR /
-                (1024 * 1024) <
+        if (inst_sectors_mb(d, plan->data_end - plan->data_start + 1) <
             INST_DATA_MIN_MB) {
             snprintf(err, errcap,
                      "not enough room on %s for the data partition",
@@ -18829,10 +19376,12 @@ static int inst_compute_plan(inst_disk *d, const char *target,
         }
         for (int i = 0; i < d->nparts; i++)
             plan->destroyed[plan->ndestroyed++] = d->parts[i].num;
+        plan->destroyed_unknown =
+            d->incomplete || d->total_parts > plan->ndestroyed;
     } else if (want_free) {
         if (free_mb < INST_MIN_FREE_MB) {
             unsigned long long disk_mb =
-                d->size_sectors * INST_SECTOR / (1024 * 1024);
+                inst_sectors_mb(d, d->size_sectors);
             snprintf(err, errcap,
                      "not enough free space on %s: %llu MiB free, "
                      "%d MiB needed%s%s",
@@ -18848,14 +19397,13 @@ static int inst_compute_plan(inst_disk *d, const char *target,
         }
         plan->mode = plan->portable ? 3 : 0;
         plan->esp_start = d->free_start;
-        plan->esp_end = plan->esp_start + INST_ESP_MB * 2048 - 1;
+        plan->esp_end = plan->esp_start + inst_mb_sectors(d, INST_ESP_MB) - 1;
         plan->data_start = plan->esp_end + 1;
         unsigned long long data_max_end =
-            plan->data_start + INST_DATA_MAX_MB * 2048 - 1;
+            plan->data_start + inst_mb_sectors(d, INST_DATA_MAX_MB) - 1;
         plan->data_end = data_max_end < d->free_end ? data_max_end
                                                     : d->free_end;
-        if ((plan->data_end - plan->data_start + 1) * INST_SECTOR /
-                (1024 * 1024) <
+        if (inst_sectors_mb(d, plan->data_end - plan->data_start + 1) <
             INST_DATA_MIN_MB) {
             snprintf(err, errcap,
                      "not enough free space on %s for the data "
@@ -18879,7 +19427,7 @@ static int inst_compute_plan(inst_disk *d, const char *target,
         /* Replace mode: every old SevynOS partition on the disk is
          * removed, and the new ESP + data go into the freed run —
          * which must be one contiguous run of at least the minimum. */
-        int old[32];
+        int old[INST_MAX_PARTS];
         int nold = 0;
         for (int i = 0; i < d->nparts; i++)
             if (d->parts[i].is_sevyn_esp || d->parts[i].is_sevyn_data)
@@ -18925,7 +19473,7 @@ static int inst_compute_plan(inst_disk *d, const char *target,
             run_end = d->parts[old[i]].end;
         }
         unsigned long long run_mb =
-            (run_end - run_start + 1) * INST_SECTOR / (1024 * 1024);
+            inst_sectors_mb(d, run_end - run_start + 1);
         /* Fresh-install sizes when the run holds them; legacy
          * sizes otherwise, so an existing install (1152 MiB ESP
          * era, run ~2016-2176 MiB) never loses replace-in-place
@@ -18948,11 +19496,10 @@ static int inst_compute_plan(inst_disk *d, const char *target,
         plan->mode = 1;
         plan->esp_mb = esp_mb;
         plan->esp_start = run_start;
-        plan->esp_end = plan->esp_start + esp_mb * 2048 - 1;
+        plan->esp_end = plan->esp_start + inst_mb_sectors(d, (unsigned long long)esp_mb) - 1;
         plan->data_start = plan->esp_end + 1;
         plan->data_end = run_end;
-        if ((plan->data_end - plan->data_start + 1) * INST_SECTOR /
-                (1024 * 1024) <
+        if (inst_sectors_mb(d, plan->data_end - plan->data_start + 1) <
             (unsigned long long)data_min_mb) {
             snprintf(err, errcap,
                      "existing SevynOS install on %s leaves too "
@@ -19002,8 +19549,7 @@ static int inst_compute_plan(inst_disk *d, const char *target,
             continue;
         plan->prot[plan->nprot] = d->parts[i].num;
         unsigned long long size_mb =
-            (d->parts[i].end - d->parts[i].start + 1) * INST_SECTOR /
-            (1024 * 1024);
+            inst_sectors_mb(d, d->parts[i].end - d->parts[i].start + 1);
         if (size_mb >= 2) {
             char h0[65] = "", h1[65] = "";
             if (inst_hash_edges(d, &d->parts[i], h0, h1) == 0) {
@@ -19043,9 +19589,11 @@ static void inst_print_plan(const inst_disk *d, const inst_plan *plan)
            plan->esp_num, plan->esp_start, plan->esp_end, plan->esp_mb);
     printf("new-data: %d start: %llu end: %llu size-mb: %llu\n",
            plan->data_num, plan->data_start, plan->data_end,
-           (plan->data_end - plan->data_start + 1) * INST_SECTOR /
-               (1024 * 1024));
+           inst_sectors_mb(d, plan->data_end - plan->data_start + 1));
     printf("os-list: %s\n", plan->os_list[0] ? plan->os_list : "-");
+    printf("format: %s\n", plan->format[0] ? plan->format : "unknown");
+    printf("contents: %s\n",
+           plan->contents[0] ? plan->contents : "-");
     printf("windows: %s\n", plan->has_windows ? "yes" : "no");
     printf("linux: %s\n", plan->has_linux ? "yes" : "no");
     printf("macos: %s\n", plan->has_macos ? "yes" : "no");
@@ -19062,11 +19610,39 @@ static void inst_print_plan(const inst_disk *d, const inst_plan *plan)
     if (plan->wipe) {
         printf("destroyed:");
         if (plan->ndestroyed == 0)
-            printf(" none (non-GPT disk — the whole disk is "
-                   "re-partitioned)");
+            printf(" none (%s — the whole disk is "
+                   "re-partitioned)",
+                   plan->contents[0] ? plan->contents : plan->format);
         for (int i = 0; i < plan->ndestroyed; i++)
             printf(" %d", plan->destroyed[i]);
+        if (plan->destroyed_unknown)
+            printf(" (and anything else on the disk — its table "
+                   "could not be fully read)");
         printf("\n");
+        /* Name every destroyed partition in the user's terms:
+         * the erase confirmation shows these lines, so an
+         * unknown-GUID or LUKS partition is never a bare
+         * number. */
+        for (int i = 0; i < plan->ndestroyed; i++) {
+            const inst_part *p = NULL;
+            for (int j = 0; j < d->nparts; j++)
+                if (d->parts[j].num == plan->destroyed[i])
+                    p = &d->parts[j];
+            if (!p)
+                continue;
+            printf("destroyed-detail: %d %s type: %s fs: %s "
+                   "label: %s size-mb: %llu\n",
+                   p->num, p->name[0] ? p->name : "(unnamed)",
+                   p->type[0] ? p->type : "-",
+                   p->fs[0] ? p->fs : "-",
+                   p->label[0] ? p->label : "-",
+                   p->end >= p->start
+                       ? inst_sectors_mb(d, p->end - p->start + 1)
+                       : 0);
+        }
+        if (plan->ndestroyed == 0)
+            printf("destroyed-detail: %s\n",
+                   plan->contents[0] ? plan->contents : plan->format);
     }
     printf("protected:");
     if (plan->nprot == 0)
@@ -19082,13 +19658,15 @@ static void inst_print_plan(const inst_disk *d, const inst_plan *plan)
     /* The GRUB menu: SevynOS plus a chainload entry for every
      * other OS found on the disk. */
     printf("grub: SevynOS");
-    if (plan->has_windows)
+    /* A wipe destroyed the other OSes, not kept them: no
+     * chainload entries in the plan or the written grub.cfg. */
+    if (!plan->wipe && plan->has_windows)
         printf(" + Windows 11");
-    if (plan->has_linux && plan->linux_label[0])
+    if (!plan->wipe && plan->has_linux && plan->linux_label[0])
         printf(" + %s", plan->linux_label);
-    else if (plan->has_linux)
+    else if (!plan->wipe && plan->has_linux)
         printf(" + Linux");
-    if (plan->has_macos)
+    if (!plan->wipe && plan->has_macos)
         printf(" + macOS (firmware boot menu)");
     if (plan->portable)
         printf(" (portable)");
@@ -19105,7 +19683,9 @@ static int inst_plan_equal(const inst_plan *a, const inst_plan *b)
         a->esp_mb != b->esp_mb ||
         a->esp_num != b->esp_num || a->data_num != b->data_num ||
         a->nreplaced != b->nreplaced || a->ndestroyed != b->ndestroyed ||
-        a->nprot != b->nprot)
+        a->destroyed_unknown != b->destroyed_unknown ||
+        a->sector_size != b->sector_size ||
+        strcmp(a->format, b->format) != 0 || a->nprot != b->nprot)
         return 0;
     for (int i = 0; i < a->nreplaced; i++)
         if (a->replaced[i] != b->replaced[i])
@@ -19143,7 +19723,7 @@ static int cmd_install_plan(const char *disk_arg, const char *target)
     }
     inst_disk d;
     if (inst_probe_disk(disk_arg, &d) != 0) {
-        fprintf(stderr, "error: cannot read GPT on %s\n", disk_arg);
+        fprintf(stderr, "error: cannot read disk %s\n", disk_arg);
         return 1;
     }
     char boot[256] = "";
@@ -19179,8 +19759,8 @@ static int inst_io_init(const inst_disk *d, const inst_part *p,
 {
     memset(io, 0, sizeof(*io));
     io->is_file = d->is_file;
-    io->offset = p->start * INST_SECTOR;
-    io->size = (p->end - p->start + 1) * INST_SECTOR;
+    io->offset = p->start * (unsigned long long)(d->sector_size ? d->sector_size : INST_SECTOR);
+    io->size = (p->end - p->start + 1) * (unsigned long long)(d->sector_size ? d->sector_size : INST_SECTOR);
     if (d->is_file) {
         snprintf(io->img, sizeof(io->img), "%s", d->disk);
         /* Next to the image, not /tmp: the staging file is as big
@@ -20042,6 +20622,320 @@ static void inst_register_boot_entry(const inst_disk *d, int esp_num)
     free(discard);
 }
 
+/* --- Wipe-any-format execution (2026-12-15) ---
+ * Erasing a disk in any format fails in practice not at the
+ * partition table — sgdisk --zap-all clears GPT and MBR alike —
+ * but around it: partitions still mounted (or swap still
+ * active) make the kernel refuse the new table, so the new
+ * partition devices never appear and mkfs runs against a stale
+ * node or fails; and old filesystem signatures (LUKS, APFS,
+ * NTFS backup, RAID/LVM metadata) survive a table zap and can
+ * be rediscovered. The helpers below unmount/deactivate the
+ * target first, zero the signature regions, surface sgdisk's
+ * own error text, and wait for the kernel to publish the new
+ * partition devices at the planned sizes before any mkfs. */
+
+static int inst_source_is_target(const inst_disk *d, const char *source)
+{
+    char resolved[PATH_MAX];
+    const char *src = source;
+    if (realpath(source, resolved) != NULL)
+        src = resolved;
+    if (strcmp(src, d->disk) == 0)
+        return 1;
+    size_t dl = strlen(d->disk);
+    if (strncmp(src, d->disk, dl) != 0)
+        return 0;
+    const char *rest = src + dl;
+    if (*rest == 'p')
+        rest++;
+    if (!*rest)
+        return 0;
+    for (const char *c = rest; *c; c++)
+        if (!isdigit((unsigned char)*c))
+            return 0;
+    return 1;
+}
+
+/* Unmount every filesystem mounted from the target disk.
+ * Refuses (before anything writes) when the target carries /
+ * or /data, or when a mount cannot be released. */
+static int inst_unmount_target(const inst_disk *d)
+{
+    if (d->is_file)
+        return 0;
+    const char *mounts =
+        env_or("SEVYN_INSTALL_PROC_MOUNTS", "/proc/mounts");
+    FILE *f = fopen(mounts, "r");
+    if (!f)
+        return 0;
+    char points[32][512];
+    char sources[32][256];
+    int n = 0;
+    char line[2048];
+    while (fgets(line, sizeof(line), f)) {
+        char source[256] = "", mount[512] = "";
+        if (sscanf(line, "%255s %511s", source, mount) != 2)
+            continue;
+        if (!inst_source_is_target(d, source))
+            continue;
+        unescape_mount(mount);
+        if (strcmp(mount, "/") == 0 || strcmp(mount, "/data") == 0) {
+            fprintf(stderr,
+                    "error: %s is mounted at %s — refusing to "
+                    "install onto the running system disk\n",
+                    source, mount);
+            fclose(f);
+            return -1;
+        }
+        if (n < 32) {
+            snprintf(sources[n], sizeof(sources[n]), "%s", source);
+            snprintf(points[n], sizeof(points[n]), "%s", mount);
+            n++;
+        }
+    }
+    fclose(f);
+    for (int i = n - 1; i >= 0; i--) {
+        char *argv[] = {"/bin/busybox", "umount", points[i], NULL};
+        char *out = NULL;
+        int rc = inst_run_capture_all(argv, &out);
+        if (rc != 0) {
+            char flat[512];
+            inst_flatten(flat, sizeof(flat), out);
+            fprintf(stderr,
+                    "error: cannot unmount %s (%s) before "
+                    "installing: %s — close anything using it "
+                    "and retry\n",
+                    sources[i], points[i], flat[0] ? flat : "busy");
+            free(out);
+            return -1;
+        }
+        free(out);
+        printf("install: unmounted %s (%s)\n", sources[i], points[i]);
+    }
+    return 0;
+}
+
+/* Deactivate swap on the target disk; active swap pins the old
+ * partition table exactly like a mount does. */
+static int inst_swapoff_target(const inst_disk *d)
+{
+    if (d->is_file)
+        return 0;
+    const char *swaps = env_or("SEVYN_INSTALL_PROC_SWAPS", "/proc/swaps");
+    FILE *f = fopen(swaps, "r");
+    if (!f)
+        return 0;
+    char line[1024];
+    int rc = 0;
+    while (fgets(line, sizeof(line), f)) {
+        char source[256] = "";
+        if (sscanf(line, "%255s", source) != 1)
+            continue;
+        if (!inst_source_is_target(d, source))
+            continue;
+        char *argv[] = {"swapoff", source, NULL};
+        char *out = NULL;
+        if (inst_run_capture_all(argv, &out) != 0) {
+            char flat[512];
+            inst_flatten(flat, sizeof(flat), out);
+            fprintf(stderr,
+                    "error: cannot deactivate swap on %s before "
+                    "installing: %s\n",
+                    source, flat[0] ? flat : "swapoff failed");
+            rc = -1;
+        } else {
+            printf("install: swap deactivated on %s\n", source);
+        }
+        free(out);
+        if (rc != 0)
+            break;
+    }
+    fclose(f);
+    return rc;
+}
+
+static int inst_zero_range(int fd, unsigned long long offset,
+                           unsigned long long len)
+{
+    static const char zeros[65536] = {0};
+    while (len > 0) {
+        size_t chunk = len > sizeof(zeros) ? sizeof(zeros)
+                                           : (size_t)len;
+        ssize_t n = pwrite(fd, zeros, chunk, (off_t)offset);
+        if (n <= 0)
+            return -1;
+        offset += (unsigned long long)n;
+        len -= (unsigned long long)n;
+    }
+    return 0;
+}
+
+/* Zero the regions where foreign signatures live before the
+ * table is zapped: the disk head and tail (MBR/GPT + backup,
+ * superfloppy filesystem primary/backup headers, APM) and the
+ * head/tail of every destroyed partition (LUKS primary and
+ * secondary headers, APFS container superblock, NTFS backup
+ * boot sector, HFS+ alternate volume header, RAID/LVM/ZFS
+ * labels). This is signature removal, not a secure erase —
+ * the bulk of the old data is overwritten by the install or
+ * left in now-unallocated space. */
+static int inst_wipe_signatures(const inst_disk *d,
+                                const inst_plan *plan)
+{
+    int fd = open(d->disk, O_RDWR);
+    if (fd < 0) {
+        fprintf(stderr, "error: cannot open %s for erase: %s\n",
+                d->disk, strerror(errno));
+        return -1;
+    }
+    unsigned long long disk_bytes =
+        d->size_sectors *
+        (unsigned long long)(d->sector_size ? d->sector_size
+                                            : INST_SECTOR);
+    unsigned long long head = 8ULL * 1024 * 1024;
+    if (head > disk_bytes)
+        head = disk_bytes;
+    int ok = inst_zero_range(fd, 0, head) == 0;
+    if (ok && disk_bytes > head)
+        ok = inst_zero_range(fd, disk_bytes - head, head) == 0;
+    for (int i = 0; ok && i < d->nparts; i++) {
+        const inst_part *p = &d->parts[i];
+        int destroyed = 0;
+        for (int j = 0; j < plan->ndestroyed; j++)
+            if (plan->destroyed[j] == p->num)
+                destroyed = 1;
+        if (!destroyed || p->end < p->start)
+            continue;
+        unsigned long long ss =
+            (unsigned long long)(d->sector_size ? d->sector_size
+                                                : INST_SECTOR);
+        unsigned long long start = p->start * ss;
+        unsigned long long bytes = (p->end - p->start + 1) * ss;
+        if (start >= disk_bytes)
+            continue;
+        if (bytes > disk_bytes - start)
+            bytes = disk_bytes - start;
+        unsigned long long edge = 4ULL * 1024 * 1024;
+        if (edge > bytes)
+            edge = bytes;
+        ok = inst_zero_range(fd, start, edge) == 0;
+        if (ok && bytes > edge)
+            ok = inst_zero_range(fd, start + bytes - edge, edge) == 0;
+    }
+    if (ok && fsync(fd) != 0)
+        ok = 0;
+    int saved = errno;
+    close(fd);
+    if (!ok) {
+        fprintf(stderr,
+                "error: clearing old signatures on %s failed: %s "
+                "— nothing was re-partitioned\n",
+                d->disk, strerror(saved));
+        return -1;
+    }
+    printf("install: cleared old %s signatures on %s\n",
+           plan->format[0] ? plan->format : "disk", d->disk);
+    return 0;
+}
+
+/* Run sgdisk, surfacing its own error text on failure instead
+ * of a bare "failed" — on a foreign table sgdisk's message is
+ * the diagnosis. */
+static int inst_sgdisk_or_err(char **argv, const char *what)
+{
+    char *out = NULL;
+    int rc = inst_run_capture_all(argv, &out);
+    if (rc != 0) {
+        char flat[1024];
+        inst_flatten(flat, sizeof(flat), out);
+        fprintf(stderr, "error: %s failed%s%s\n", what,
+                flat[0] ? ": " : "", flat);
+        free(out);
+        return -1;
+    }
+    free(out);
+    return 0;
+}
+
+/* After creating partitions on a real disk, wait for the kernel
+ * to publish the new partition devices at the planned sizes.
+ * When the kernel still holds the old table (a partition was
+ * mounted/open), the device nodes are stale — formatting one
+ * would write the wrong region — so time out with that exact
+ * diagnosis before any mkfs runs. */
+static int inst_wait_part_devices(const inst_disk *d,
+                                  const inst_plan *plan)
+{
+    if (d->is_file)
+        return 0;
+    struct {
+        int num;
+        unsigned long long sectors;
+    } want[2] = {{plan->esp_num, plan->esp_end - plan->esp_start + 1},
+                 {plan->data_num,
+                  plan->data_end - plan->data_start + 1}};
+    for (int attempt = 0; attempt < 50; attempt++) {
+        int ready = 1;
+        for (int i = 0; i < 2; i++) {
+            char dev[256];
+            inst_part_path(d->disk, want[i].num, dev, sizeof(dev));
+            const char *partbase = strrchr(dev, '/');
+            partbase = partbase ? partbase + 1 : dev;
+            char path[512];
+            snprintf(path, sizeof(path), "/sys/block/%s/%s/size",
+                     d->devname, partbase);
+            char size[32];
+            struct stat st;
+            unsigned long long expect512 =
+                want[i].sectors *
+                (unsigned long long)(d->sector_size
+                                         ? d->sector_size
+                                         : INST_SECTOR) /
+                INST_SECTOR;
+            if (stat(dev, &st) != 0 ||
+                inst_read_sysfs(path, size, sizeof(size)) != 0 ||
+                strtoull(size, NULL, 10) != expect512)
+                ready = 0;
+        }
+        if (ready)
+            return 0;
+        usleep(100000);
+    }
+    fprintf(stderr,
+            "error: the kernel is still using the old partition "
+            "table on %s (a partition is mounted or in use) — "
+            "the new partitions were written but their devices "
+            "did not appear; unmount everything on the disk, "
+            "reboot, and run the installer again\n",
+            d->disk);
+    return -1;
+}
+
+/* Zero a new partition's head/tail on a real disk before mkfs,
+ * so a foreign signature that sat inside the new partition's
+ * range (not at an old partition boundary) cannot outlive the
+ * format. Image files stage through a temp file that is dd'd
+ * over the whole partition, so they need no help. */
+static int inst_io_zero_edges(inst_part_io *io)
+{
+    if (io->is_file)
+        return 0;
+    int fd = open(io->dev, O_RDWR);
+    if (fd < 0)
+        return -1;
+    unsigned long long edge = 4ULL * 1024 * 1024;
+    if (edge > io->size)
+        edge = io->size;
+    int ok = inst_zero_range(fd, 0, edge) == 0;
+    if (ok && io->size > edge)
+        ok = inst_zero_range(fd, io->size - edge, edge) == 0;
+    if (ok && fsync(fd) != 0)
+        ok = 0;
+    close(fd);
+    return ok ? 0 : -1;
+}
+
 static int cmd_install_install(const char *disk_arg, const char *target,
                                int yes)
 {
@@ -20059,7 +20953,7 @@ static int cmd_install_install(const char *disk_arg, const char *target,
     }
     inst_disk d;
     if (inst_probe_disk(disk_arg, &d) != 0) {
-        fprintf(stderr, "error: cannot read GPT on %s\n", disk_arg);
+        fprintf(stderr, "error: cannot read disk %s\n", disk_arg);
         return 1;
     }
     char boot[256] = "";
@@ -20111,7 +21005,7 @@ static int cmd_install_install(const char *disk_arg, const char *target,
     }
     if (!verified) {
         if (fail_kind == 1) {
-            fprintf(stderr, "error: cannot re-read GPT on %s\n", disk_arg);
+            fprintf(stderr, "error: cannot re-read disk %s\n", disk_arg);
         } else if (fail_kind == 2) {
             fprintf(stderr, "error: disk changed: %s\n", fail_err);
         } else {
@@ -20150,21 +21044,25 @@ static int cmd_install_install(const char *disk_arg, const char *target,
     }
     printf("install: %s mode=%s esp=%d data=%d\n", plan.disk,
            inst_mode_name(plan.mode), plan.esp_num, plan.data_num);
-    /* Whole-disk format (or wiping a portable stick): remove the
-     * old table first, so the new partitions start clean. */
+    /* Release the target before touching its table: mounted
+     * partitions / active swap pin the old table in the kernel
+     * and the new partition devices never appear. */
+    if (inst_unmount_target(&d) != 0 ||
+        inst_swapoff_target(&d) != 0)
+        return 1;
+    /* Whole-disk format (or wiping a portable stick): clear the
+     * old signatures, then remove the old table — whatever
+     * format it was — so the new partitions start clean. */
     if (plan.wipe) {
-        char *argv[] = {"sgdisk", "--zap-all", (char *)disk_arg, NULL};
-        char *out = NULL;
-        int rc = run_capture(argv, &out);
-        free(out);
-        if (rc != 0) {
-            fprintf(stderr, "error: sgdisk --zap-all failed\n");
+        if (inst_wipe_signatures(&d, &plan) != 0)
             return 1;
-        }
+        char *argv[] = {"sgdisk", "--zap-all", (char *)disk_arg, NULL};
+        if (inst_sgdisk_or_err(argv, "sgdisk --zap-all") != 0)
+            return 1;
     }
     /* Replace mode: delete the old SevynOS partitions first. */
     if (plan.nreplaced > 0) {
-        char *argv[8 + 32];
+        char *argv[8 + INST_MAX_PARTS];
         int n = 0;
         argv[n++] = "sgdisk";
         for (int i = 0; i < plan.nreplaced; i++) {
@@ -20174,15 +21072,11 @@ static int cmd_install_install(const char *disk_arg, const char *target,
         }
         argv[n++] = (char *)disk_arg;
         argv[n] = NULL;
-        char *out = NULL;
-        int rc = run_capture(argv, &out);
-        free(out);
+        int rc = inst_sgdisk_or_err(argv, "sgdisk delete");
         for (int i = 1; i < n - 1; i++)
             free(argv[i]);
-        if (rc != 0) {
-            fprintf(stderr, "error: sgdisk delete failed\n");
+        if (rc != 0)
             return 1;
-        }
     }
     /* Create the new partitions. */
     char newesp[64], newdata[64], typeesp[64], typedata[64],
@@ -20201,17 +21095,14 @@ static int cmd_install_install(const char *disk_arg, const char *target,
              "--change-name=%d:SevynOS data", plan.data_num);
     char *argv[] = {"sgdisk", newesp, newdata, typeesp, typedata,
                     nameesp, namedata, (char *)disk_arg, NULL};
-    char *out = NULL;
-    if (run_capture(argv, &out) != 0) {
-        free(out);
-        fprintf(stderr, "error: sgdisk create failed\n");
+    if (inst_sgdisk_or_err(argv, "sgdisk create") != 0)
         return 1;
-    }
-    free(out);
+    if (inst_wait_part_devices(&d, &plan) != 0)
+        return 1;
     /* Re-probe: confirm the new partitions + read their PARTUUIDs. */
     inst_disk d3;
     if (inst_probe_disk(disk_arg, &d3) != 0) {
-        fprintf(stderr, "error: cannot re-read GPT after create\n");
+        fprintf(stderr, "error: cannot re-read disk after create\n");
         return 1;
     }
     inst_part *esp_part = NULL, *data_part = NULL;
@@ -20231,6 +21122,11 @@ static int cmd_install_install(const char *disk_arg, const char *target,
     inst_part_io esp_io, data_io;
     if (inst_io_init(&d3, esp_part, &esp_io) != 0) {
         fprintf(stderr, "error: cannot stage the new ESP\n");
+        return 1;
+    }
+    if (inst_io_zero_edges(&esp_io) != 0) {
+        fprintf(stderr, "error: clearing the new ESP failed\n");
+        inst_io_cleanup(&esp_io);
         return 1;
     }
     if (inst_io_mkfs_vfat(&esp_io) != 0) {
@@ -20285,11 +21181,14 @@ static int cmd_install_install(const char *disk_arg, const char *target,
     char grubcfg[PATH_MAX];
     snprintf(grubcfg, sizeof(grubcfg), "/tmp/sevyn-inst-grub-%d",
              (int)getpid());
+    /* A wipe destroyed the other OSes: no chainload entries
+     * for partitions that no longer exist. */
     if (ok && inst_write_grub_cfg(grubcfg, data_part->partuuid,
-                                  plan.win_esp_uuid,
-                                  plan.linux_esp_uuid, plan.linux_boot,
-                                  plan.linux_label,
-                                  plan.has_macos) != 0)
+                                  plan.wipe ? "" : plan.win_esp_uuid,
+                                  plan.wipe ? ""
+                                            : plan.linux_esp_uuid,
+                                  plan.linux_boot, plan.linux_label,
+                                  plan.wipe ? 0 : plan.has_macos) != 0)
         ok = 0;
     if (ok && inst_esp_copy(&esp_io, (char *[]){grubcfg}, 1,
                             "::/EFI/ubuntu/grub.cfg") != 0)
@@ -20308,6 +21207,12 @@ static int cmd_install_install(const char *disk_arg, const char *target,
     /* Stage the data partition: slots + slot-state. */
     if (inst_io_init(&d3, data_part, &data_io) != 0) {
         fprintf(stderr, "error: cannot stage the new data partition\n");
+        return 1;
+    }
+    if (inst_io_zero_edges(&data_io) != 0) {
+        fprintf(stderr,
+                "error: clearing the new data partition failed\n");
+        inst_io_cleanup(&data_io);
         return 1;
     }
     if (inst_io_mkfs_ext4(&data_io) != 0) {
@@ -20339,7 +21244,7 @@ static int cmd_install_install(const char *disk_arg, const char *target,
     /* Verify: re-probe, ESP contents, protected partitions. */
     inst_disk d4;
     if (inst_probe_disk(disk_arg, &d4) != 0) {
-        fprintf(stderr, "error: cannot re-read GPT after install\n");
+        fprintf(stderr, "error: cannot re-read disk after install\n");
         return 1;
     }
     inst_part *vesp = NULL, *vdata = NULL;
@@ -20365,8 +21270,9 @@ static int cmd_install_install(const char *disk_arg, const char *target,
     }
     char *cfg = inst_fat_read(&d4, vesp, "::/EFI/ubuntu/grub.cfg");
     if (!cfg || !strstr(cfg, "SevynOS") ||
-        (plan.has_windows && !strstr(cfg, "Windows 11")) ||
-        (plan.has_linux && plan.linux_label[0] &&
+        (!plan.wipe && plan.has_windows &&
+         !strstr(cfg, "Windows 11")) ||
+        (!plan.wipe && plan.has_linux && plan.linux_label[0] &&
          !strstr(cfg, plan.linux_label))) {
         free(cfg);
         fprintf(stderr, "error: verification failed — grub.cfg "
@@ -20405,7 +21311,7 @@ static int cmd_install_install(const char *disk_arg, const char *target,
     printf("esp: %d\n", plan.esp_num);
     printf("data: %d\n", plan.data_num);
     printf("protected: untouched\n");
-    if (plan.has_windows)
+    if (!plan.wipe && plan.has_windows)
         printf("windows: untouched\n");
     return 0;
 }

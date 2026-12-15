@@ -24,6 +24,15 @@
 // shrink guidance and the erase option — instead of dead-ending
 // on an error screen whose only button retries the same plan.
 //
+// Wipe-any-format (2026-12-15): the erase option is offered for
+// every disk format — GPT, MBR, Apple partition map, a whole-
+// disk filesystem (ext4/NTFS/LUKS with no table), a damaged or
+// hybrid table, blank, or unrecognized data. The probe names
+// the format and contents, installing beside is offered only
+// on a fully-read GPT, and the erase confirmation identifies
+// the exact disk (path, model, size, contents, and every
+// destroyed partition) before anything writes.
+//
 // The app logs INSTALLER lines the harness asserts on: detected,
 // plan shown, installed / failed.
 
@@ -48,6 +57,9 @@ type DiskInfo = {
   bootDisk: boolean;
   freeMb: number;
   gpt: boolean;
+  format: string;
+  contents: string;
+  incomplete: boolean;
 };
 
 function parseProbe(out: string): DiskInfo[] {
@@ -70,6 +82,9 @@ function parseProbe(out: string): DiskInfo[] {
         bootDisk: false,
         freeMb: 0,
         gpt: true,
+        format: "",
+        contents: "",
+        incomplete: false,
       };
     } else if (cur) {
       if (line.startsWith("disk-size-mb: "))
@@ -92,6 +107,10 @@ function parseProbe(out: string): DiskInfo[] {
       else if (line.startsWith("disk-free-mb: "))
         cur.freeMb = parseInt(line.slice(14).trim(), 10) || 0;
       else if (line.startsWith("disk-gpt: ")) cur.gpt = line.slice(10).trim() === "yes";
+      else if (line.startsWith("disk-format: ")) cur.format = line.slice(13).trim();
+      else if (line.startsWith("disk-contents: ")) cur.contents = line.slice(15).trim();
+      else if (line.startsWith("disk-incomplete: "))
+        cur.incomplete = line.slice(17).trim() === "yes";
     }
   }
   if (cur) disks.push(cur);
@@ -120,7 +139,11 @@ function modesFor(disk: DiskInfo): ModeChoice[] {
   // data minimum, permanent update fix 2026-12-12). An existing
   // SevynOS install can always replace in place (legacy-size
   // fallback in the installer), hence the disk.sevyn arm.
-  if (disk.freeMb >= 3584 || disk.sevyn) {
+  // Installing beside (or replacing) needs a fully-read GPT.
+  // MBR/APM/whole-disk-filesystem/damaged/unknown disks are
+  // erase-only — the backend refuses the other modes too.
+  const besideOk = disk.gpt && !disk.incomplete;
+  if (besideOk && (disk.freeMb >= 3584 || disk.sevyn)) {
     const beside =
       disk.osList && disk.osList !== "-"
         ? "Install SevynOS beside " + disk.osList
@@ -134,7 +157,7 @@ function modesFor(disk: DiskInfo): ModeChoice[] {
         ". Your other operating systems are never touched.",
     });
   }
-  if (disk.sevyn) {
+  if (besideOk && disk.sevyn) {
     modes.push({
       target: "replace",
       label: "Replace the old SevynOS install",
@@ -147,8 +170,10 @@ function modesFor(disk: DiskInfo): ModeChoice[] {
     target: "whole",
     label: "Erase the disk and install SevynOS",
     detail:
-      "Deletes EVERYTHING on this disk — all partitions, all " +
-      "operating systems on it — and installs SevynOS on the whole " +
+      "Deletes EVERYTHING on this disk" +
+      (disk.contents ? " (" + disk.contents + ")" : "") +
+      " — all partitions, all operating systems on it, whatever " +
+      "format it is in — and installs SevynOS on the whole " +
       "disk. Needs a second confirmation.",
   });
   if (disk.removable) {
@@ -158,7 +183,12 @@ function modesFor(disk: DiskInfo): ModeChoice[] {
       detail:
         "Installs SevynOS on the stick so it boots on any machine. " +
         "No boot entry is written to this machine — the stick boots " +
-        "from its own fallback bootloader.",
+        "from its own fallback bootloader." +
+        (disk.gpt && !disk.incomplete && disk.freeMb >= 3584
+          ? ""
+          : " This stick will be erased first (" +
+            (disk.contents || "no usable free space") +
+            ")."),
     });
   }
   return modes;
@@ -370,11 +400,13 @@ export function Installer(): React.ReactElement {
 
   function diskRow(disk: DiskInfo): React.ReactElement {
     const osText =
-      disk.osList && disk.osList !== "-"
-        ? disk.osList
-        : disk.gpt
-          ? "No operating system detected"
-          : "No partition table";
+      disk.contents && disk.contents !== "-"
+        ? disk.contents
+        : disk.osList && disk.osList !== "-"
+          ? disk.osList
+          : disk.gpt
+            ? "No operating system detected"
+            : "No partition table";
     return (
       <Pressable
         key={disk.path}
@@ -407,6 +439,12 @@ export function Installer(): React.ReactElement {
         <Text style={{ ...typeStyle("body"), color: colors.textPrimary, marginTop: 2 }}>
           {osText} · {formatSize(disk.freeMb)} free
         </Text>
+        {disk.incomplete && !disk.bootDisk && (
+          <Text style={{ ...typeStyle("body"), color: dangerText, marginTop: 2 }}>
+            Its partition table could not be fully read — it can only be erased, not
+            installed beside.
+          </Text>
+        )}
         {disk.bootDisk && (
           <Text style={{ ...typeStyle("body"), color: dangerText, marginTop: 2 }}>
             This is the disk you booted from — it can&apos;t be an install target.
@@ -446,6 +484,14 @@ export function Installer(): React.ReactElement {
       if (line.startsWith("destroyed: ")) return line.slice(11).trim();
     }
     return "";
+  }
+
+  function destroyedDetails(): string[] {
+    const out: string[] = [];
+    for (const line of planText.split("\n")) {
+      if (line.startsWith("destroyed-detail: ")) out.push(line.slice(18).trim());
+    }
+    return out;
   }
 
   const body = (
@@ -668,12 +714,41 @@ export function Installer(): React.ReactElement {
           <Text
             style={{ ...typeStyle("body"), color: colors.textPrimary, marginBottom: 8 }}
           >
-            This deletes EVERYTHING on {target.path}
+            This deletes EVERYTHING on {target.path} · {formatSize(target.sizeMb)}
+            {target.model && target.model !== "-" ? " · " + target.model : ""}
+            {" · " + target.transport}
+            {target.removable ? ", removable" : ", internal"}
+            {target.contents ? " — " + target.contents : ""}
             {destroyedList() && !destroyedList().startsWith("none")
               ? " — partitions " + destroyedList() + " will be destroyed"
               : ""}
             , including every operating system on it. This cannot be undone.
           </Text>
+          <Text
+            style={{ ...typeStyle("body"), color: dangerText, marginBottom: 8 }}
+          >
+            Check this is the disk you mean
+            {target.removable
+              ? " — it is a removable disk."
+              : " — it is an internal disk, not the USB stick you booted from."}
+          </Text>
+          {destroyedDetails().length > 0 && (
+            <Text
+              style={{
+                ...typeStyle("body"),
+                color: colors.textPrimary,
+                backgroundColor: colors.elevated,
+                borderRadius: 8,
+                paddingLeft: 12,
+                paddingRight: 12,
+                paddingTop: 10,
+                paddingBottom: 10,
+                marginBottom: 8,
+              }}
+            >
+              {"Will be destroyed:\n" + destroyedDetails().join("\n")}
+            </Text>
+          )}
           <Text
             style={{ ...typeStyle("body"), color: colors.textPrimary, marginBottom: 8 }}
           >
