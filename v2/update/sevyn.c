@@ -291,6 +291,9 @@ static void print_usage(FILE *f)
             "  sevyn files mkdir <path>    create a directory\n"
             "  sevyn files write <path> <text...>\n"
             "                              write text to a file\n"
+            "  sevyn files write-base64 <path> <base64>\n"
+            "  sevyn files append-base64 <path> <base64>\n"
+            "                              write/append binary (base64 chunk)\n"
             "  sevyn files copy <src> <dst>  copy a file or directory\n"
             "  sevyn files move <src> <dst>  move (rename; copy+delete\n"
             "                              across devices)\n"
@@ -2977,6 +2980,83 @@ static int cmd_files_extract(const char *archive, const char *dest_dir)
     return 0;
 }
 
+
+/* Binary write for apps (Sevyn Studio renders a WAV in JS and must
+ * land it as a file audiod can play; `files write` is text-only and
+ * exec argv cannot carry NUL bytes). One base64 chunk per call:
+ * write-base64 truncates, append-base64 appends, so a large file is
+ * a sequence of bounded calls. Strict decode: bad input writes
+ * nothing and fails, never a partial chunk. */
+static int files_b64_val(unsigned char c)
+{
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+static int cmd_files_write_base64(const char *path, const char *b64,
+                                  int append)
+{
+    size_t ilen = strlen(b64);
+    if (ilen == 0 || ilen % 4 != 0 || ilen > 1048576) {
+        fprintf(stderr, "error: base64 chunk must be 4..1048576 chars, "
+                        "multiple of 4\n");
+        return 1;
+    }
+    size_t cap = ilen / 4 * 3;
+    unsigned char *out = malloc(cap);
+    if (!out) {
+        fprintf(stderr, "error: out of memory\n");
+        return 1;
+    }
+    size_t n = 0;
+    for (size_t i = 0; i < ilen; i += 4) {
+        int v[4], pad = 0;
+        for (int j = 0; j < 4; j++) {
+            char c = b64[i + (size_t)j];
+            if (c == '=') {
+                if (i + 4 != ilen) { free(out); goto bad; }
+                v[j] = 0;
+                pad++;
+            } else {
+                if (pad > 0) { free(out); goto bad; }
+                v[j] = files_b64_val((unsigned char)c);
+                if (v[j] < 0) { free(out); goto bad; }
+            }
+        }
+        if (pad > 2) { free(out); goto bad; }
+        out[n++] = (unsigned char)((v[0] << 2) | (v[1] >> 4));
+        if (pad < 2)
+            out[n++] = (unsigned char)(((v[1] & 0xf) << 4) | (v[2] >> 2));
+        if (pad < 1)
+            out[n++] = (unsigned char)(((v[2] & 0x3) << 6) | v[3]);
+    }
+    {
+        FILE *f = fopen(path, append ? "ab" : "wb");
+        if (!f) {
+            fprintf(stderr, "error: cannot write %s: %s\n", path,
+                    strerror(errno));
+            free(out);
+            return 1;
+        }
+        size_t wrote = fwrite(out, 1, n, f);
+        int close_rc = fclose(f);
+        free(out);
+        if (wrote != n || close_rc != 0) {
+            fprintf(stderr, "error: short write to %s\n", path);
+            return 1;
+        }
+    }
+    printf("%s %zu bytes to %s\n", append ? "appended" : "wrote", n, path);
+    return 0;
+bad:
+    fprintf(stderr, "error: invalid base64 chunk\n");
+    return 1;
+}
+
 static int cmd_files(int argc, char **argv)
 {
     if (argc < 3)
@@ -3089,6 +3169,14 @@ static int cmd_files(int argc, char **argv)
         fclose(f);
         printf("wrote %zu bytes to %s\n", total, argv[3]);
         return 0;
+    }
+
+    if (strcmp(argv[2], "write-base64") == 0 ||
+        strcmp(argv[2], "append-base64") == 0) {
+        if (argc != 5)
+            return usage();
+        return cmd_files_write_base64(
+            argv[3], argv[4], strcmp(argv[2], "append-base64") == 0);
     }
     if (strcmp(argv[2], "copy") == 0) {
         if (argc != 5)
