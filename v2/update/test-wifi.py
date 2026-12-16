@@ -46,10 +46,23 @@ Scenarios:
                   a stale PSK -> connect must disconnect first,
                   then connect open (key_mgmt NONE, bssid any)
                   and succeed
+  stored-psk-no-sae
+                  transitional AP, saved entry holds a PSK but no
+                  sae_password, reconnect without a password ->
+                  SAE is not offered (W4), plain WPA-PSK/PMF-off
+  stored-psk-sae  same but sae_password is stamped -> SAE offered
+  wired-validate  `net wired renew` refuses wlan0 (wireless), lo
+                  (loopback) and a non-ethernet sysfs type (E5)
+  dhcp-lock       a held per-interface flock blocks a wired
+                  renew with an honest error and no udhcpc run;
+                  released, the renew succeeds (E1)
+  resume-wired    `net resume` renews wired DHCP even when wifi
+                  already renewed successfully (E2)
 
 Run: python3 v2/update/test-wifi.py
 Exit 0 = all checks pass.
 """
+import fcntl
 import os
 import subprocess
 import sys
@@ -119,12 +132,20 @@ elif cmd == "list_networks":
     if scenario == "xfinity-after-jamaica":
         print("0\tJamaica\tany\t[CURRENT]")
         print("3\txfinitywifi\tany\t")
+    elif scenario in ("stored-psk-no-sae", "stored-psk-sae"):
+        print("0\tJamaica\tany\t")
 elif cmd == "add_network":
     print("0")
 elif cmd == "get_network":
+    field = args[6] if len(args) > 6 else ""
     # The saved open entry holds a stale PSK (the trap).
-    if scenario == "xfinity-after-jamaica":
+    if scenario == "xfinity-after-jamaica" and field == "psk":
         print('"stale-password"')
+    elif scenario == "stored-psk-no-sae" and field == "psk":
+        print('"stored-password"')
+    elif scenario == "stored-psk-sae" and field in ("psk",
+                                                     "sae_password"):
+        print('"stored-password"')
     else:
         print("FAIL")
 elif cmd == "select_network":
@@ -166,7 +187,11 @@ elif cmd == "select_network":
     print("OK")
 elif cmd == "status":
     st = get_state()
-    if scenario == "xfinity-after-jamaica":
+    if scenario == "resume":
+        print("wpa_state=COMPLETED")
+        print("ssid=Jamaica")
+        print("bssid=fa:d0:0e:02:cc:f5")
+    elif scenario == "xfinity-after-jamaica":
         if st == "jamaica-retry":
             print("wpa_state=4WAY_HANDSHAKE")
             print("ssid=Jamaica")
@@ -184,6 +209,8 @@ elif cmd == "status":
             "m3-stall-wpa3": "4WAY_HANDSHAKE",
             "m3-stall-retry": "COMPLETED" if st == "sel:2" else "4WAY_HANDSHAKE",
             "wpa2": "COMPLETED",
+            "stored-psk-no-sae": "COMPLETED",
+            "stored-psk-sae": "COMPLETED",
             "dhcp-retry": "COMPLETED",
             "dhcp-no-lease": "COMPLETED",
         }.get(scenario, "DISCONNECTED")
@@ -207,8 +234,11 @@ if calls:
         n = len(open(calls).read().splitlines())
     except Exception:
         n = 0
+    iface = ""
+    if "-i" in sys.argv:
+        iface = sys.argv[sys.argv.index("-i") + 1]
     with open(calls, "a") as f:
-        f.write("udhcpc\n")
+        f.write(f"udhcpc {iface}\n")
 if mode == "fail" or (mode == "retry" and n == 0):
     print("udhcpc: no lease, failing")
     sys.exit(1)
@@ -232,7 +262,16 @@ def main():
     os.chmod(mock_dhcp, 0o755)
     dhcp_calls = os.path.join(tmp, "dhcp-calls.txt")
     net_tree = os.path.join(tmp, "net")
-    os.makedirs(os.path.join(net_tree, "wlan0"))
+    os.makedirs(os.path.join(net_tree, "wlan0", "wireless"))
+    Path(net_tree, "wlan0", "carrier").write_text("1\n")
+    os.makedirs(os.path.join(net_tree, "eth0"))
+    Path(net_tree, "eth0", "carrier").write_text("1\n")
+    Path(net_tree, "eth0", "type").write_text("1\n")
+    os.makedirs(os.path.join(net_tree, "lo"))
+    Path(net_tree, "lo", "carrier").write_text("1\n")
+    Path(net_tree, "lo", "type").write_text("772\n")
+    lock_dir = os.path.join(tmp, "locks")
+    os.makedirs(lock_dir)
     conf = os.path.join(tmp, "wifi", "wpa_supplicant.conf")
     log = os.path.join(tmp, "wifi", "wpa_supplicant.log")
     os.makedirs(os.path.dirname(conf), exist_ok=True)
@@ -268,6 +307,8 @@ def main():
             "SEVYN_UDHCPC": mock_dhcp,
             "MOCK_DHCP_MODE": dhcp_mode,
             "MOCK_DHCP_CALLS": dhcp_calls,
+            "SEVYN_NET_LOCK_DIR": lock_dir,
+            "SEVYN_WIRED_CARRIER_WAIT_S": "0",
         })
         argv = [binary, "net", "wifi", "connect", ssid]
         if psk:
@@ -279,6 +320,32 @@ def main():
 
     def read_calls():
         return Path(calls).read_text().splitlines()
+
+    def run_cli(args, scenario="", extra_env=None):
+        Path(calls).write_text("")
+        Path(dhcp_calls).write_text("")
+        Path(state_file).write_text("")
+        env = dict(os.environ)
+        env.update({
+            "SEVYN_WPA_CLI": mock,
+            "SEVYN_SYS_CLASS_NET": net_tree,
+            "SEVYN_WIFI_CONF": conf,
+            "SEVYN_WIFI_CTRL_DIR": os.path.join(tmp, "ctrl"),
+            "SEVYN_WIFI_LOG": log,
+            "MOCK_WIFI_SCENARIO": scenario,
+            "MOCK_WIFI_CALLS": calls,
+            "MOCK_WIFI_STATE_FILE": state_file,
+            "SEVYN_UDHCPC": mock_dhcp,
+            "MOCK_DHCP_MODE": "success",
+            "MOCK_DHCP_CALLS": dhcp_calls,
+            "SEVYN_NET_LOCK_DIR": lock_dir,
+            "SEVYN_WIRED_CARRIER_WAIT_S": "0",
+        })
+        if extra_env:
+            env.update(extra_env)
+        r = subprocess.run([binary, *args], env=env,
+                           capture_output=True, text=True, timeout=60)
+        return r.returncode, r.stdout + r.stderr
 
     rc, out = connect("wrong-password")
     check("wrong password fails", rc != 0, out)
@@ -390,6 +457,62 @@ def main():
           sum("select_network" in c for c in wcalls2) == 1
           and not any(c.endswith("key_mgmt WPA-PSK") for c in wcalls2),
           str(wcalls2))
+
+    # W4: stored PSK without sae_password must not offer SAE.
+    rc, out = connect("stored-psk-no-sae", psk=None)
+    scalls = read_calls()
+    check("stored-psk-no-sae connects", rc == 0, out)
+    check("stored-psk-no-sae offers plain WPA-PSK, no SAE",
+          any(c.endswith("key_mgmt WPA-PSK") for c in scalls)
+          and not any("SAE" in c for c in scalls), str(scalls))
+    check("stored-psk-no-sae keeps ieee80211w 0",
+          any("ieee80211w 0" in c for c in scalls), str(scalls))
+
+    rc, out = connect("stored-psk-sae", psk=None)
+    scalls = read_calls()
+    check("stored-psk-sae connects", rc == 0, out)
+    check("stored-psk-sae offers WPA-PSK SAE",
+          any("key_mgmt WPA-PSK SAE" in c for c in scalls),
+          str(scalls))
+
+    # E5: wired renew validates the named interface.
+    rc, out = run_cli(["net", "wired", "renew", "wlan0"])
+    check("wired renew refuses wireless iface",
+          rc != 0 and "wireless interface, not wired" in out, out)
+    rc, out = run_cli(["net", "wired", "renew", "lo"])
+    check("wired renew refuses loopback",
+          rc != 0 and "loopback" in out, out)
+    Path(net_tree, "eth0", "type").write_text("772\n")
+    rc, out = run_cli(["net", "wired", "renew", "eth0"])
+    check("wired renew refuses non-ethernet type",
+          rc != 0 and "not an ethernet interface" in out, out)
+    Path(net_tree, "eth0", "type").write_text("1\n")
+
+    # E1: a held per-interface flock blocks the lease round.
+    lock_path = os.path.join(lock_dir, "sevyn-net-eth0.lock")
+    with open(lock_path, "w") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        rc, out = run_cli(
+            ["net", "wired", "renew", "eth0"],
+            extra_env={"SEVYN_NET_LOCK_WAIT_S": "1"})
+        check("held DHCP lock blocks wired renew honestly",
+              rc != 0 and "another DHCP round on eth0" in out, out)
+        check("held DHCP lock means udhcpc never ran",
+              Path(dhcp_calls).read_text() == "",
+              Path(dhcp_calls).read_text())
+    rc, out = run_cli(["net", "wired", "renew", "eth0"])
+    check("released DHCP lock lets wired renew succeed",
+          rc == 0 and "DHCP lease renewed on eth0" in out, out)
+
+    # E2: resume renews wired even when wifi already renewed.
+    rc, out = run_cli(["net", "resume"], scenario="resume")
+    dhcp_ifaces = [l.split()[-1] for l in
+                   Path(dhcp_calls).read_text().splitlines()]
+    check("resume renews wifi and wired DHCP",
+          rc == 0 and "wlan0" in dhcp_ifaces
+          and "eth0" in dhcp_ifaces, out + str(dhcp_ifaces))
+    check("resume logs the wired renewal",
+          "DHCP lease renewed on eth0" in out, out)
 
     if FAILURES:
         print(f"\n{len(FAILURES)} FAILURES")

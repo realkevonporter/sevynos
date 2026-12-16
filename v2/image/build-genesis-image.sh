@@ -1812,18 +1812,41 @@ done
 # network if the renewal then failed).
 cat >"$STAGE/etc/udhcpc.script" <<'UDHCPC_EOF'
 #!/bin/busybox sh
+# Route/DNS faults are logged, never discarded (2026-12-15 net
+# hardening): a lease whose default route failed to install used
+# to look exactly like a working network until every connect
+# timed out.
+ulog() { printf 'udhcpc.script %s: %s\n' "$interface" "$*" >>/tmp/udhcpc.log 2>/dev/null || true; }
 case "$1" in
   bound|renew)
-    /bin/busybox ifconfig "$interface" "$ip" netmask "$subnet" up
+    /bin/busybox ifconfig "$interface" "$ip" netmask "$subnet" up 2>>/tmp/udhcpc.log \
+      || ulog "ifconfig $ip/$subnet failed"
+    # Wired wins over wifi when both hold leases: metric 10 vs
+    # 100, so plugging a cable in actually moves traffic.
+    if [ -d "/sys/class/net/$interface/wireless" ]; then _metric=100; _wireless=1; else _metric=10; _wireless=0; fi
     # Replace this interface's default route(s), never stack a
     # stale gateway ahead of the new one (cable moved to another
     # router: the old default would win). Bounded: at most a few
-    # defaults can exist; stop when route del reports none left.
+    # defaults can exist; stop when route del reports none left
+    # (that failure is the expected stop, not an error).
     _n=0
     while [ "$_n" -lt 4 ] && /bin/busybox route del default dev "$interface" 2>/dev/null; do
       _n=$((_n + 1))
     done
-    for r in $router; do /bin/busybox route add default gw "$r" dev "$interface" 2>/dev/null; done
+    if [ -z "$router" ]; then
+      ulog "lease has no router option - no default route installed"
+    fi
+    for r in $router; do
+      /bin/busybox route add default gw "$r" dev "$interface" metric "$_metric" 2>>/tmp/udhcpc.log \
+        || ulog "route add default gw $r dev $interface metric $_metric FAILED"
+    done
+    # Verify a default route via this interface actually landed;
+    # a silent miss here is the "has IP, no internet" fault.
+    _have_default=0
+    while read _rif _rdest _rgw _rflags _rref _ruse _rmetric _rrest; do
+      if [ "$_rif" = "$interface" ] && [ "$_rdest" = "00000000" ]; then _have_default=1; fi
+    done < /proc/net/route
+    [ "$_have_default" = "1" ] || ulog "WARNING no default route via $interface after lease (metric $_metric)"
     _lease="${lease:-3600}"
     case "$_lease" in ''|*[!0-9]*) _lease=3600;; esac
     [ "$_lease" -gt 0 ] || _lease=3600
@@ -1832,22 +1855,60 @@ case "$1" in
     if [ "$_now" -gt 0 ]; then
       printf '%s %s\n' "$((_now + _lease))" "$_lease" > "/run/udhcpc-$interface.lease" 2>/dev/null || true
     fi
-    : > /etc/resolv.conf
-    for d in $dns; do printf 'nameserver %s\n' "$d" >> /etc/resolv.conf; done
-    # Fallback public resolvers (GF65, 2026-11-24: the ISP DNS
-    # stopped answering mid-session and every lookup died — the
-    # updater's download failed with it. The DHCP servers stay
-    # first and are always consulted first; these are only reached
-    # after they time out. glibc consults at most three
-    # nameservers, so only fill up to three total.)
-    n=$(grep -c '^nameserver ' /etc/resolv.conf 2>/dev/null || true)
-    n=${n:-0}
-    for fb in 1.1.1.1 8.8.8.8; do
-      if [ "$n" -lt 3 ] && ! grep -qx "nameserver $fb" /etc/resolv.conf 2>/dev/null; then
-        printf 'nameserver %s\n' "$fb" >> /etc/resolv.conf
-        n=$((n + 1))
+    # resolv.conf comes from the preferred interface only: wired
+    # always writes; wifi writes only when no wired interface
+    # holds a live lease or a default route (otherwise a wifi
+    # renewal would stomp the wired DNS while traffic uses the
+    # wired metric-10 route). Written tmp+rename so a reader
+    # never sees a truncated file.
+    _write_resolv=1
+    if [ "$_wireless" = "1" ]; then
+      for _p in /sys/class/net/*; do
+        _other=${_p##*/}
+        [ "$_other" = "$interface" ] && continue
+        [ "$_other" = "lo" ] && continue
+        [ -d "$_p/wireless" ] && continue
+        if [ -f "/run/udhcpc-$_other.lease" ]; then
+          read _oexpiry _orest < "/run/udhcpc-$_other.lease" 2>/dev/null || _oexpiry=0
+          case "$_oexpiry" in ''|*[!0-9]*) _oexpiry=0;; esac
+          if [ "$_oexpiry" -gt "$_now" ]; then _write_resolv=0; fi
+        fi
+      done
+      if [ "$_write_resolv" = "1" ]; then
+        while read _rif _rdest _rgw _rflags _rref _ruse _rmetric _rrest; do
+          if [ "$_rdest" = "00000000" ] && [ "$_rif" != "$interface" ] \
+             && [ ! -d "/sys/class/net/$_rif/wireless" ]; then
+            _write_resolv=0
+          fi
+        done < /proc/net/route
       fi
-    done
+      [ "$_write_resolv" = "1" ] || ulog "wifi lease: keeping wired resolv.conf (wired preferred)"
+    fi
+    if [ "$_write_resolv" = "1" ]; then
+      _rtmp="/etc/resolv.conf.tmp.$$"
+      : > "$_rtmp" 2>/dev/null || _rtmp=""
+      if [ -n "$_rtmp" ]; then
+        for d in $dns; do printf 'nameserver %s\n' "$d" >> "$_rtmp"; done
+        # Fallback public resolvers (GF65, 2026-11-24: the ISP DNS
+        # stopped answering mid-session and every lookup died —
+        # the updater's download failed with it. The DHCP servers
+        # stay first and are always consulted first; these are
+        # only reached after they time out. glibc consults at
+        # most three nameservers, so only fill up to three.)
+        n=$(grep -c '^nameserver ' "$_rtmp" 2>/dev/null || true)
+        n=${n:-0}
+        for fb in 1.1.1.1 8.8.8.8; do
+          if [ "$n" -lt 3 ] && ! grep -qx "nameserver $fb" "$_rtmp" 2>/dev/null; then
+            printf 'nameserver %s\n' "$fb" >> "$_rtmp"
+            n=$((n + 1))
+          fi
+        done
+        mv "$_rtmp" /etc/resolv.conf 2>>/tmp/udhcpc.log \
+          || { ulog "resolv.conf rename FAILED"; rm -f "$_rtmp" 2>/dev/null || true; }
+      else
+        ulog "resolv.conf tmp create FAILED - keeping existing file"
+      fi
+    fi
     ;;
   deconfig)
     # Keep a still-valid lease's address: udhcpc runs deconfig at
@@ -2587,48 +2648,61 @@ fi
 # /data/firmware/b43 (downloaded on-device; never in the image).
 # Modules insmodded before /data mounted, so b43 probed without
 # firmware — point the loader at /data/firmware and reprobe.
+# A partial extraction must not reprobe: require the completion
+# sentinel the installer writes last (.sevyn-b43-installed) as well
+# as the .fw files themselves.
 if [ -n "$DATA_MOUNTED" ] && ls /data/firmware/b43/*.fw >/dev/null 2>&1; then
-  echo /data/firmware > /sys/module/firmware_class/parameters/path 2>/dev/null || true
-  for _pci in /sys/bus/pci/devices/*; do
-    if [ "$(cat "$_pci/vendor" 2>/dev/null)" = "0x14e4" ] && [ "$(cat "$_pci/device" 2>/dev/null)" = "0x4331" ]; then
-      _slot=$(basename "$_pci")
-      echo "$_slot" > "$_pci/driver/unbind" 2>/dev/null || true
-      echo "$_slot" > /sys/bus/pci/drivers_probe 2>/dev/null || true
-      echo "B43 init: reprobed $_slot with /data/firmware"
-      sleep 1
-    fi
-  done
+  if [ -f /data/firmware/b43/.sevyn-b43-installed ]; then
+    echo /data/firmware > /sys/module/firmware_class/parameters/path 2>/dev/null || true
+    for _pci in /sys/bus/pci/devices/*; do
+      if [ "$(cat "$_pci/vendor" 2>/dev/null)" = "0x14e4" ] && [ "$(cat "$_pci/device" 2>/dev/null)" = "0x4331" ]; then
+        _slot=$(basename "$_pci")
+        echo "$_slot" > "$_pci/driver/unbind" 2>/dev/null || true
+        echo "$_slot" > /sys/bus/pci/drivers_probe 2>/dev/null || true
+        echo "B43 init: reprobed $_slot with /data/firmware"
+        # No fixed sleep for the wlan device to appear: the
+        # late-wifi poller below (after the net helpers exist)
+        # waits for it backgrounded, so boot never blocks on a
+        # slow reprobe and a >1s appearance is not missed.
+      fi
+    done
+  else
+    echo "B43 init: firmware in /data/firmware/b43 is incomplete (no .sevyn-b43-installed sentinel) - not reprobing"
+  fi
 fi
 # Wi-Fi (M9): start wpa_supplicant when a wireless interface
 # exists, so a saved network associates and the DHCP loop below can
 # lease on it. The config lives on the data partition
 # (/data/wifi/wpa_supplicant.conf, 0600); without a saved network
 # the supplicant idles and the loop falls through to ethernet.
+WPA_STARTED=""
+start_wpa() {
+  case " $WPA_STARTED " in *" $1 "*) return 0;; esac
+  WPA_STARTED="$WPA_STARTED $1"
+  mkdir -p /data/wifi /run/wpa_supplicant
+  if [ ! -f /data/wifi/wpa_supplicant.conf ]; then
+    # v1 parity: the regulatory domain — without country=US the
+    # kernel may refuse 5 GHz transmit (scan sees the AP,
+    # association fails).
+    printf 'ctrl_interface=/run/wpa_supplicant\nupdate_config=1\ncountry=US\n' > /data/wifi/wpa_supplicant.conf
+    chmod 0600 /data/wifi/wpa_supplicant.conf
+  elif ! grep -q '^country=' /data/wifi/wpa_supplicant.conf; then
+    # Existing install predating the fix: repair the file before
+    # starting the supplicant so it picks the domain up at boot.
+    printf 'country=US\n' >> /data/wifi/wpa_supplicant.conf
+  fi
+  # Debug logging (Jamaica diagnosis): the supplicant's -dd
+  # log is the only thing that distinguishes a config fault
+  # from a BSS selection miss from a driver fault, and the
+  # daemon used to discard its stderr. Truncate per boot
+  # (0600, root-only, next to the conf) and log with -dd -f
+  # -t; no -K, so no keys or passwords ever land in the file.
+  : > /data/wifi/wpa_supplicant.log
+  chmod 0600 /data/wifi/wpa_supplicant.log
+  /usr/sbin/wpa_supplicant -B -i "$1" -c /data/wifi/wpa_supplicant.conf -Dnl80211 -dd -f /data/wifi/wpa_supplicant.log -t && echo "M9 init: wpa_supplicant started on $1" || echo "M9 init: wpa_supplicant failed on $1 (continuing)"
+}
 for iface in $(ls /sys/class/net/ 2>/dev/null | grep -v '^lo$'); do
-  case "$iface" in wlan*|wlp*)
-    mkdir -p /data/wifi /run/wpa_supplicant
-    if [ ! -f /data/wifi/wpa_supplicant.conf ]; then
-      # v1 parity: the regulatory domain — without country=US the
-      # kernel may refuse 5 GHz transmit (scan sees the AP,
-      # association fails).
-      printf 'ctrl_interface=/run/wpa_supplicant\nupdate_config=1\ncountry=US\n' > /data/wifi/wpa_supplicant.conf
-      chmod 0600 /data/wifi/wpa_supplicant.conf
-    elif ! grep -q '^country=' /data/wifi/wpa_supplicant.conf; then
-      # Existing install predating the fix: repair the file before
-      # starting the supplicant so it picks the domain up at boot.
-      printf 'country=US\n' >> /data/wifi/wpa_supplicant.conf
-    fi
-    # Debug logging (Jamaica diagnosis): the supplicant's -dd
-    # log is the only thing that distinguishes a config fault
-    # from a BSS selection miss from a driver fault, and the
-    # daemon used to discard its stderr. Truncate per boot
-    # (0600, root-only, next to the conf) and log with -dd -f
-    # -t; no -K, so no keys or passwords ever land in the file.
-    : > /data/wifi/wpa_supplicant.log
-    chmod 0600 /data/wifi/wpa_supplicant.log
-    /usr/sbin/wpa_supplicant -B -i "$iface" -c /data/wifi/wpa_supplicant.conf -Dnl80211 -dd -f /data/wifi/wpa_supplicant.log -t && echo "M9 init: wpa_supplicant started on $iface" || echo "M9 init: wpa_supplicant failed on $iface (continuing)"
-    ;;
-  esac
+  case "$iface" in wlan*|wlp*) start_wpa "$iface";; esac
 done
 # Bluetooth: the system bus, bluetoothd, bluealsad (A2DP source for
 # audiod's bluealsa route) and the pairing agent. Bonds persist:
@@ -2708,12 +2782,80 @@ iface_carrier_up() {
 iface_addr() {
   /bin/busybox ifconfig "$1" 2>/dev/null | sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p'
 }
+# Per-interface DHCP lock (2026-12-15 net hardening): the boot
+# pass, the link monitor, and `sevyn net ...` (C side) can all
+# run udhcpc on one interface at once — two clients racing the
+# same lease fight over address/route/resolv.conf. All sides
+# flock /run/sevyn-net-<iface>.lock (flock(2): released by the
+# kernel if a holder dies, so no stale lock ever wedges DHCP).
+# The staged busybox is copied from the build sysroot with no
+# applet guarantee, so probe the flock applet once at runtime
+# with the exact fd form used below; without it, fall back to
+# an atomic mkdir lock (shell-vs-shell only — it cannot exclude
+# the C side — with a dead-holder pid check so it cannot go
+# stale either). dhcp_try <iface> [lock-wait-seconds]:
+# rc 0 lease, 1 no lease, 2 lock busy past the bounded wait.
+FLOCK_OK=""
 dhcp_try() {
+  _iface="$1"; _wait="${2:-15}"
+  case "$_wait" in ''|*[!0-9]*) _wait=15;; esac
+  _lock="/run/sevyn-net-$_iface.lock"
+  if [ -z "$FLOCK_OK" ]; then
+    # Probe on a dedicated file, never the real lock: a busy
+    # real lock must not read as "applet missing".
+    if ( exec 9>>/run/.sevyn-flock-probe.lock; /bin/busybox flock -n 9 ) 2>/dev/null; then
+      FLOCK_OK=1
+    else
+      FLOCK_OK=0
+      net_log "busybox flock applet unavailable - DHCP lock degraded to mkdir fallback"
+    fi
+  fi
+  _locked=""
+  if [ "$FLOCK_OK" = "1" ]; then
+    # Pre-open in a subshell first: a redirection failure on
+    # `exec` in the main shell would kill init.
+    if ( : >>"$_lock" ) 2>/dev/null; then
+      exec 9>>"$_lock"
+      if /bin/busybox flock -w "$_wait" 9; then
+        _locked=flock
+      else
+        exec 9>&-
+        net_log "DHCP $_iface lock busy after ${_wait}s - skipping this round"
+        return 2
+      fi
+    else
+      net_log "DHCP $_iface lock file unopenable - running unlocked"
+    fi
+  else
+    _lockdir="$_lock.d"; _waited=0
+    while ! mkdir "$_lockdir" 2>/dev/null; do
+      _holder=$(cat "$_lockdir/pid" 2>/dev/null || echo "")
+      case "$_holder" in ''|*[!0-9]*) _holder="";; esac
+      if [ -n "$_holder" ] && ! kill -0 "$_holder" 2>/dev/null; then
+        rm -rf "$_lockdir" 2>/dev/null || true
+        continue
+      fi
+      if [ "$_waited" -ge $((_wait * 2)) ]; then
+        net_log "DHCP $_iface lock busy after ${_wait}s - skipping this round"
+        return 2
+      fi
+      sleep 0.5; _waited=$((_waited + 1))
+    done
+    printf '%s\n' "$$" >"$_lockdir/pid" 2>/dev/null || true
+    _locked=mkdir
+  fi
   _sz=0
   [ -f /tmp/udhcpc.log ] && _sz=$(/bin/busybox wc -c </tmp/udhcpc.log 2>/dev/null || echo 0)
   case "$_sz" in ''|*[!0-9]*) _sz=0;; esac
   [ "$_sz" -gt 65536 ] && : >/tmp/udhcpc.log
-  /bin/busybox udhcpc -i "$1" -s /etc/udhcpc.script -q -t 3 -T 2 -n >>/tmp/udhcpc.log 2>&1
+  /bin/busybox udhcpc -i "$_iface" -s /etc/udhcpc.script -q -t 3 -T 2 -n >>/tmp/udhcpc.log 2>&1
+  _rc=$?
+  if [ "$_locked" = "flock" ]; then
+    exec 9>&-
+  elif [ "$_locked" = "mkdir" ]; then
+    rm -rf "$_lock.d" 2>/dev/null || true
+  fi
+  return "$_rc"
 }
 lease_renew_at() {
   # Echo the epoch at which the recorded lease should be renewed
@@ -2783,7 +2925,26 @@ sevyn_net_monitor() {
         fi
         if [ -n "$_want" ]; then
           _had_addr="$_addr"
-          if dhcp_try "$iface"; then
+          # Bounded lock wait: another DHCP round (CLI renew)
+          # holding the lock must not stall the monitor loop.
+          dhcp_try "$iface" 10; _drc=$?
+          # Recheck carrier after the lock wait + round: a flap
+          # during either is otherwise missed (the transition
+          # was consumed while we were blocked), leaving a stale
+          # lease trusted on a moved cable. The post-round
+          # carrier is what gets recorded below.
+          _carrier_after=0; iface_carrier_up "$iface" && _carrier_after=1
+          _flapped=""
+          [ "$_carrier_after" != "$_carrier" ] && _flapped=1
+          _carrier="$_carrier_after"
+          if [ "$_drc" = "2" ]; then
+            # Lock busy is not a DHCP failure: no backoff
+            # penalty, recheck next loop (force kept if the
+            # link is still up so the round still happens).
+            _next=$((_now + 3))
+            if [ "$_carrier" = "0" ]; then _force=0; _next=0; fi
+            net_log "wired $iface DHCP deferred (lock busy, carrier $_carrier)"
+          elif [ "$_drc" = "0" ]; then
             _addr=$(iface_addr "$iface")
             net_log "wired $iface DHCP lease ${_addr:-unknown} ($_reason)"
             _fails=0; _next=0; _force=0
@@ -2803,10 +2964,86 @@ sevyn_net_monitor() {
             _next=$((_now + _delay))
             net_log "wired $iface DHCP no lease ($_reason, attempt $_fails, retry in ${_delay}s)"
           fi
+          if [ -n "$_flapped" ]; then
+            if [ "$_carrier" = "1" ]; then
+              # Link came up (or back) mid-round: the lease
+              # just taken may belong to the old segment.
+              net_log "wired $iface carrier up during DHCP - revalidating"
+              _force=1; _next=0; _fails=0
+            else
+              net_log "wired $iface carrier down during DHCP"
+              _force=0; _next=0; _fails=0
+            fi
+          fi
         fi
       fi
       printf '%s %s %s %s\n' "$_carrier" "$_next" "$_fails" "$_force" >"$_state" 2>/dev/null || true
     done
+  done
+}
+# Monitor supervision (2026-12-15): init is a shell script (no
+# inittab to respawn from), so a supervisor loop restarts the
+# monitor if it ever exits — a dead monitor silently means no
+# link-up DHCP and no renewal ever again. The monitor's pid is
+# published in /run/sevyn-net-monitor.pid for `sevyn net status`.
+# Restart delay backs off to 30s (reset after a minute of uptime)
+# and logging goes through bounded net_log, so a crash loop can
+# neither spin nor fill the disk.
+sevyn_net_monitor_supervisor() {
+  _restarts=0
+  while true; do
+    _started=$(/bin/busybox date +%s 2>/dev/null || echo 0)
+    case "$_started" in ''|*[!0-9]*) _started=0;; esac
+    sevyn_net_monitor &
+    _mon_pid=$!
+    printf '%s\n' "$_mon_pid" > /run/sevyn-net-monitor.pid 2>/dev/null || true
+    wait "$_mon_pid"; _mrc=$?
+    _ended=$(/bin/busybox date +%s 2>/dev/null || echo 0)
+    case "$_ended" in ''|*[!0-9]*) _ended=0;; esac
+    if [ "$_started" -gt 0 ] && [ $((_ended - _started)) -ge 60 ]; then _restarts=0; fi
+    _restarts=$((_restarts + 1))
+    _delay=2; _i=1
+    while [ "$_i" -lt "$_restarts" ] && [ "$_delay" -lt 30 ]; do
+      _delay=$((_delay * 2)); _i=$((_i + 1))
+    done
+    [ "$_delay" -gt 30 ] && _delay=30
+    net_log "sevyn-net-monitor exited rc=$_mrc (restart $_restarts in ${_delay}s)"
+    sleep "$_delay"
+  done
+}
+# Late-wifi poller (2026-12-15, b43 reprobe race): a wireless
+# interface can appear seconds after the boot scan (b43 reprobe
+# with /data firmware, slow module probe) — the old fixed
+# `sleep 1` then one scan missed it and wpa never started.
+# Poll backgrounded for up to 15s for a wlan/wlp interface the
+# boot scan did not start, start wpa on it, wait bounded for
+# association (carrier), then take a lease under the same
+# per-interface lock. Boot never blocks on any of this.
+wifi_late_poll() {
+  _polls=0
+  while [ "$_polls" -lt 30 ]; do
+    for _wiface in $(ls /sys/class/net/ 2>/dev/null | grep -v '^lo$'); do
+      case "$_wiface" in wlan*|wlp*) ;; *) continue;; esac
+      case " $WPA_STARTED " in *" $_wiface "*) continue;; esac
+      net_log "wifi $_wiface appeared after boot scan - starting wpa_supplicant"
+      start_wpa "$_wiface"
+      _assoc=0
+      while [ "$_assoc" -lt 20 ]; do
+        iface_carrier_up "$_wiface" && break
+        sleep 0.5; _assoc=$((_assoc + 1))
+      done
+      if iface_carrier_up "$_wiface"; then
+        if dhcp_try "$_wiface" 10; then
+          net_log "wifi $_wiface DHCP lease $(iface_addr "$_wiface") (late-appear)"
+          /usr/local/bin/sevyn net announce >>"$NET_LOG" 2>&1 || true
+        else
+          net_log "wifi $_wiface DHCP no lease (late-appear; connect/resume path retries)"
+        fi
+      else
+        net_log "wifi $_wiface not associated within 10s (saved network absent?)"
+      fi
+    done
+    sleep 0.5; _polls=$((_polls + 1))
   done
 }
 # Bring every interface up first: a wired interface left
@@ -2869,8 +3106,9 @@ for iface in $IFACES; do
   fi
 done
 [ -n "$DHCP_OK" ] || echo "M7 init: no DHCP lease (continuing without a network; wired monitor retrying)"
-sevyn_net_monitor &
+sevyn_net_monitor_supervisor &
 echo "M7 init: sevyn-net-monitor started (wired link-up DHCP + lease renewal)"
+wifi_late_poll &
 # Update daemon first among the services: it records the boot attempt
 # for the booted slot before Genesis or the shell can fail, and marks
 # the slot good once the shell reaches READY.
@@ -3425,6 +3663,11 @@ grep -q "refusing by-label fallback" "$STAGE/init" || { echo "error: staged init
 # gets a lease (the Mac ethernet fault).
 grep -q "sevyn-net-monitor started" "$STAGE/init" || { echo "error: staged init has no wired link monitor (cable-after-boot would never DHCP)" >&2; exit 1; }
 grep -q "lease_renew_at" "$STAGE/init" || { echo "error: staged init has no DHCP lease renewal" >&2; exit 1; }
+# Net hardening (2026-12-15): supervised monitor with pidfile,
+# per-interface DHCP lock, b43 completion sentinel.
+grep -q "sevyn-net-monitor.pid" "$STAGE/init" || { echo "error: staged init has no supervised net monitor pidfile" >&2; exit 1; }
+grep -q "sevyn-net-\$_iface.lock" "$STAGE/init" || { echo "error: staged init has no per-interface DHCP lock" >&2; exit 1; }
+grep -q ".sevyn-b43-installed" "$STAGE/init" || { echo "error: staged init lacks the b43 firmware completion sentinel check" >&2; exit 1; }
 echo "Genesis init verified: sevyn.recovery=1 entry + recovery console + sevyn.live boot modes present"
 
 # Initramfs compression is zstd -19, NOT gzip (2026-12-12): the
