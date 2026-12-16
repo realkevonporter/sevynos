@@ -1824,10 +1824,11 @@ static void *reaper_thread(void *arg)
                 continue;
             pthread_mutex_lock(&v->verb_mu);
             pthread_mutex_lock(&v->mu);
-            int64_t lease_ms = v->state == V_PLAYING ? g_playing_lease_ms
-                                                     : IDLE_REAP_MS;
+            int64_t reap_lease_ms = v->state == V_PLAYING
+                                        ? g_playing_lease_ms
+                                        : IDLE_REAP_MS;
             bool reap = !v->closing &&
-                        now_ms() - v->last_activity_ms > lease_ms;
+                        now_ms() - v->last_activity_ms > reap_lease_ms;
             pthread_mutex_unlock(&v->mu);
             if (reap) {
                 log_msg("reaping idle video %d (no verb for %lld ms)",
