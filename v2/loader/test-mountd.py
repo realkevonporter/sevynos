@@ -58,6 +58,18 @@ case "$4:$5" in
   TYPE:/dev/sdd1) echo "btrfs" ;;
   LABEL:/dev/sde) echo "FLASH" ;;
   TYPE:/dev/sde) echo "vfat" ;;
+  LABEL:/dev/sdf1) echo "SEVYNESP" ;;
+  TYPE:/dev/sdf1) echo "vfat" ;;
+  LABEL:/dev/sdf2) echo "SEVYN_DATA" ;;
+  TYPE:/dev/sdf2) echo "ext4" ;;
+  LABEL:/dev/sdf3) echo "Photos" ;;
+  TYPE:/dev/sdf3) echo "vfat" ;;
+  LABEL:/dev/sdg1) echo "SEVYNESP" ;;
+  TYPE:/dev/sdg1) echo "vfat" ;;
+  LABEL:/dev/sdh1) echo "SEVYN_DATA" ;;
+  TYPE:/dev/sdh1) echo "ext4" ;;
+  LABEL:/dev/sdi1) echo "Backup" ;;
+  TYPE:/dev/sdi1) echo "vfat" ;;
   *) exit 1 ;;
 esac
 """
@@ -105,6 +117,11 @@ def make_fixture(tmp):
     env["SEVYN_MOUNTD_MOUNTS"] = str(mounts)
     env["SEVYN_MOUNTD_MEDIA"] = str(media)
     env["SEVYN_MOUNTD_BLKID"] = str(blkid)
+    # Isolate from any real boot-mode marker on the host: by
+    # default no boot disk is named, so only the system-label
+    # exclusion can bite. The exclusion test points this at a
+    # fixture marker naming the boot stick.
+    env["SEVYN_BOOT_MARKER"] = str(tmp / "no-boot-marker")
     return env, sysfs, mounts, media
 
 
@@ -161,6 +178,75 @@ def test_once(tmp, binary):
     )
     check("stale empty media dir removed", not (media / "OldDir").exists())
     check("non-empty dir left alone", (taken / "keep.txt").exists())
+
+
+def add_removable(sysfs, dev, parts):
+    (sysfs / "block" / dev).mkdir(parents=True)
+    (sysfs / "block" / dev / "removable").write_text("1\n")
+    for part in parts:
+        (sysfs / "block" / dev / part).mkdir()
+        (sysfs / "block" / dev / part / "dev").write_text("8:1\n")
+
+
+def test_exclusions(tmp, binary):
+    """ESP-busy fix: the boot stick (named by init's boot-mode
+    marker data_dev pin) is never automounted — not its ESP, not
+    its data partition, not even an ordinary partition on it —
+    and SEVYNESP/SEVYN_DATA partitions on OTHER disks are never
+    automounted either. A normal user stick still mounts."""
+    fixture = tmp / "exclusions"
+    env, sysfs, _mounts, _media = make_fixture(fixture)
+    # sdf: the boot stick — SEVYNESP + SEVYN_DATA + a Photos
+    # partition. sdg/sdh: other disks carrying system labels.
+    # sdi: an ordinary user stick.
+    add_removable(sysfs, "sdf", ["sdf1", "sdf2", "sdf3"])
+    add_removable(sysfs, "sdg", ["sdg1"])
+    add_removable(sysfs, "sdh", ["sdh1"])
+    add_removable(sysfs, "sdi", ["sdi1"])
+    marker = fixture / "boot-mode"
+    marker.write_text(
+        "mode=install\nlive=1\ninstall=1\ndata_dev=/dev/sdf2\n"
+    )
+    env["SEVYN_BOOT_MARKER"] = str(marker)
+    r = run_once(binary, env)
+    check("exclusions run exits 0", r.returncode == 0, r.stderr)
+    out = r.stderr
+    check(
+        "boot stick ESP is not automounted",
+        "would mount /dev/sdf1" not in out
+        and "excluding boot-disk partition /dev/sdf1" in out,
+        out,
+    )
+    check(
+        "boot stick data partition is not automounted (Try writes nothing)",
+        "would mount /dev/sdf2" not in out
+        and "excluding boot-disk partition /dev/sdf2" in out,
+        out,
+    )
+    check(
+        "ordinary partition on the boot stick is not automounted",
+        "would mount /dev/sdf3" not in out
+        and "excluding boot-disk partition /dev/sdf3" in out,
+        out,
+    )
+    check(
+        "SEVYNESP on another disk is not automounted",
+        "would mount /dev/sdg1" not in out
+        and "excluding system partition /dev/sdg1" in out,
+        out,
+    )
+    check(
+        "SEVYN_DATA on another disk is not automounted",
+        "would mount /dev/sdh1" not in out
+        and "excluding system partition /dev/sdh1" in out,
+        out,
+    )
+    check(
+        "ordinary user stick still mounts",
+        "would mount /dev/sdi1 (vfat, label 'Backup') at " in out
+        and "/media/Backup" in out,
+        out,
+    )
 
 
 def read_lines_until(proc, pred, timeout=10.0):
@@ -240,6 +326,7 @@ def main():
             return 1
         test_selftest(tmp)
         test_once(tmp, binary)
+        test_exclusions(tmp, binary)
         test_poll_eject(tmp, binary)
     if FAILURES:
         print(f"FAIL: {len(FAILURES)} failure(s): {FAILURES}")

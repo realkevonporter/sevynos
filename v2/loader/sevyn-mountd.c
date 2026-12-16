@@ -19,6 +19,18 @@
  *     that order; an unsupported type is logged once and never retried
  *     until the device is re-inserted.
  *
+ * System partitions are NEVER automounted (2026-12-15 ESP-busy
+ * fix): every partition of the boot disk (named by init's
+ * /run/sevyn-boot-mode data_dev= pin, or by the device mounted on
+ * /data), and any partition labelled SEVYNESP / SEVYN_DATA on any
+ * disk. Automounting the boot stick's ESP read-write under /media
+ * made the installer's read-only mount of the same vfat device fail
+ * EBUSY ("Device or resource busy"), so the verified-source check
+ * refused every install; automounting SEVYN_DATA read-write also
+ * broke Try mode's "writes nothing" promise. The installer also
+ * reuses an existing mount read-only as a fallback, so a stick
+ * mounted by an older daemon no longer blocks the install either.
+ *
  * Mount flags are MS_NODEV|MS_NOSUID|MS_RELATIME, data
  * "iocharset=utf8" for vfat/exfat/ntfs3. A mount is tried read-write
  * first, then read-only, so a dirty NTFS or a write-protected stick is
@@ -45,7 +57,9 @@
  * (log what would be mounted, without mounting); --selftest (internal
  * unit checks, built with -DMOUNTD_SELFTEST). Paths are overridable
  * by env for testing: SEVYN_MOUNTD_SYSFS, SEVYN_MOUNTD_MOUNTS,
- * SEVYN_MOUNTD_MEDIA, SEVYN_MOUNTD_BLKID, SEVYN_MOUNTD_POLL_MS.
+ * SEVYN_MOUNTD_MEDIA, SEVYN_MOUNTD_BLKID, SEVYN_MOUNTD_POLL_MS,
+ * SEVYN_BOOT_MARKER (init's boot-mode marker, same override the
+ * installer uses).
  * Logs "MOUNTD ..." lines to stderr; the init redirects to
  * /data/logs/mountd.log.
  */
@@ -59,6 +73,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -298,9 +313,100 @@ static int is_partition_of(const char *part, const char *dev)
     return 1;
 }
 
+/* Parent disk name of a device path: /dev/sda2 -> sda,
+ * /dev/nvme0n1p2 -> nvme0n1, /dev/mmcblk0p1 -> mmcblk0, a whole
+ * disk (/dev/sda) -> itself. Returns 0, or -1 when the result is
+ * not a plain device name. */
+static int parent_disk_name(const char *device, char *out, size_t out_size)
+{
+    const char *base = strrchr(device, '/');
+    base = base ? base + 1 : device;
+    size_t len = strlen(base);
+    size_t i = len;
+    while (i > 0 && base[i - 1] >= '0' && base[i - 1] <= '9')
+        i--;
+    if (i < len && i > 1 && base[i - 1] == 'p' &&
+        base[i - 2] >= '0' && base[i - 2] <= '9')
+        i--;
+    if (i == 0 || i >= out_size)
+        return -1;
+    memcpy(out, base, i);
+    out[i] = '\0';
+    return valid_dev_name(out) ? 0 : -1;
+}
+
+/* SevynOS system partition labels: never automount, on any disk.
+ * SEVYNESP is the boot ESP the installer must mount read-only
+ * itself (an automounted RW copy makes that mount fail EBUSY);
+ * SEVYN_DATA is the persistent data partition (automounting it RW
+ * in a Try session breaks "writes nothing"). */
+static int is_system_label(const char *label)
+{
+    return label && (strcasecmp(label, "SEVYNESP") == 0 ||
+                     strcasecmp(label, "SEVYN_DATA") == 0);
+}
+
+/* Boot disk parent name from init's boot-mode marker: its
+ * data_dev= line names the pinned data partition (the identity
+ * pin in live Try/Install sessions, where /data is tmpfs and the
+ * mount table cannot name the stick). Returns 0 when found. */
+static int boot_parent_from_marker(char *out, size_t out_size)
+{
+    const char *marker = env_or("SEVYN_BOOT_MARKER", "/run/sevyn-boot-mode");
+    FILE *f = fopen(marker, "r");
+    if (!f)
+        return -1;
+    char line[512];
+    int rc = -1;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "data_dev=", 9) != 0 || !line[9])
+            continue;
+        char device[256];
+        snprintf(device, sizeof(device), "%.240s", line + 9);
+        size_t len = strlen(device);
+        while (len > 0 && (device[len - 1] == '\n' ||
+                           device[len - 1] == '\r' ||
+                           device[len - 1] == ' ' ||
+                           device[len - 1] == '\t'))
+            device[--len] = '\0';
+        if (!device[0])
+            break;
+        char resolved[PATH_MAX];
+        if (realpath(device, resolved) != NULL)
+            rc = parent_disk_name(resolved, out, out_size);
+        if (rc != 0)
+            rc = parent_disk_name(device, out, out_size);
+        break;
+    }
+    fclose(f);
+    return rc;
+}
+
+/* Boot disk parent name from the device mounted on /data
+ * (persistent boots; the pre-marker fallback). A tmpfs /data
+ * (live session) names no disk. Returns 0 when found. */
+static int boot_parent_from_data_mount(const struct mount_info *mounts,
+                                       size_t n_mounts, char *out,
+                                       size_t out_size)
+{
+    for (size_t i = 0; i < n_mounts; i++) {
+        if (strcmp(mounts[i].mountpoint, "/data") != 0)
+            continue;
+        if (strncmp(mounts[i].source, "/dev/", 5) != 0)
+            return -1;
+        char resolved[PATH_MAX];
+        if (realpath(mounts[i].source, resolved) != NULL &&
+            parent_disk_name(resolved, out, out_size) == 0)
+            return 0;
+        return parent_disk_name(mounts[i].source, out, out_size);
+    }
+    return -1;
+}
+
 struct candidate {
     char dev[64];      /* "sda1" */
     char devpath[128]; /* "/dev/sda1" */
+    char parent[64];   /* "sda" — the whole disk it belongs to */
 };
 
 /* Removable partitions to consider mounting: for each block device
@@ -355,6 +461,7 @@ static int collect_candidates(struct candidate *cands, size_t cap, size_t *out_n
             if (n < cap) {
                 snprintf(cands[n].dev, sizeof(cands[n].dev), "%s", pe->d_name);
                 snprintf(cands[n].devpath, sizeof(cands[n].devpath), "/dev/%s", pe->d_name);
+                snprintf(cands[n].parent, sizeof(cands[n].parent), "%s", de->d_name);
                 n++;
             }
             parts++;
@@ -367,6 +474,7 @@ static int collect_candidates(struct candidate *cands, size_t cap, size_t *out_n
             if (blkid_tag(devpath, "TYPE", type, sizeof(type)) == 0) {
                 snprintf(cands[n].dev, sizeof(cands[n].dev), "%s", de->d_name);
                 snprintf(cands[n].devpath, sizeof(cands[n].devpath), "%s", devpath);
+                snprintf(cands[n].parent, sizeof(cands[n].parent), "%s", de->d_name);
                 n++;
             }
         }
@@ -382,6 +490,8 @@ enum entry_state {
     ST_EJECTED,     /* was mounted, then unmounted: do not re-mount */
     ST_FAILED,      /* mount failed: retry after FAILED_RETRY_S */
     ST_UNSUPPORTED, /* unsupported filesystem: never retry until re-insert */
+    ST_EXCLUDED,    /* system partition (boot disk / SEVYNESP /
+                     * SEVYN_DATA): never automount */
 };
 
 struct entry {
@@ -496,6 +606,15 @@ static void attempt_mount(struct entry *e, const struct mount_info *mounts, size
     char label[256] = "";
     int have_type = blkid_tag(e->devpath, "TYPE", type, sizeof(type)) == 0;
     blkid_tag(e->devpath, "LABEL", label, sizeof(label)); /* a label may be absent */
+    /* System partitions are never automounted, whichever disk
+     * they are on (see the header: ESP-busy + Try writes-nothing). */
+    if (is_system_label(label)) {
+        log_line("excluding system partition %s (label '%s'); "
+                 "will not automount",
+                 e->devpath, label);
+        e->state = ST_EXCLUDED;
+        return;
+    }
     /* A known unsupported filesystem is skipped before any mount-name
      * is picked (in dry-run too, so dry-run never claims a mount that
      * would not happen). */
@@ -610,10 +729,43 @@ static void scan_once(int dry_run)
             i++;
         }
     }
+    /* Boot disk identity, re-read every scan: init's marker pin
+     * (live sessions) and/or the /data mount (persistent). Every
+     * partition of that disk is excluded from automount — the
+     * boot stick is a system disk, not a user volume, and its ESP
+     * must stay free for the installer's read-only mount. */
+    char boot_parent_marker[64] = "";
+    char boot_parent_data[64] = "";
+    int have_boot_marker =
+        boot_parent_from_marker(boot_parent_marker,
+                                sizeof(boot_parent_marker)) == 0;
+    int have_boot_data =
+        boot_parent_from_data_mount(mounts, n_mounts, boot_parent_data,
+                                    sizeof(boot_parent_data)) == 0;
     time_t now = time(NULL);
     for (size_t i = 0; i < n_cands; i++) {
         const char *at = mounted_at(mounts, n_mounts, cands[i].devpath);
         struct entry *e = find_entry(cands[i].devpath);
+        if ((have_boot_marker &&
+             strcmp(cands[i].parent, boot_parent_marker) == 0) ||
+            (have_boot_data &&
+             strcmp(cands[i].parent, boot_parent_data) == 0)) {
+            /* Excluded even when already mounted (an older daemon
+             * may have automounted it): leave that mount alone —
+             * the installer reuses it read-only — but never
+             * (re)mount it ourselves, so an eject sticks. */
+            if (!e) {
+                e = add_entry(cands[i].dev, cands[i].devpath);
+                if (!e)
+                    continue;
+            }
+            if (e->state != ST_EXCLUDED)
+                log_line("excluding boot-disk partition %s (boot "
+                         "disk %s); will not automount",
+                         cands[i].devpath, cands[i].parent);
+            e->state = ST_EXCLUDED;
+            continue;
+        }
         if (at) {
             /* Mounted (by us, or by something else): leave it alone. */
             if (!e) {
@@ -638,6 +790,8 @@ static void scan_once(int dry_run)
         if (e && e->state == ST_EJECTED)
             continue;
         if (e && e->state == ST_UNSUPPORTED)
+            continue;
+        if (e && e->state == ST_EXCLUDED)
             continue;
         if (e && e->state == ST_FAILED && now - e->last_try < FAILED_RETRY_S)
             continue;
@@ -711,6 +865,25 @@ static int run_selftest(void)
     st_check("dev name: '..' invalid", !valid_dev_name(".."));
     st_check("dev name: 'sda;rm' invalid", !valid_dev_name("sda;rm"));
 
+    char parent[64];
+    st_check("parent: sda2 -> sda",
+             parent_disk_name("/dev/sda2", parent, sizeof(parent)) == 0 &&
+                 strcmp(parent, "sda") == 0);
+    st_check("parent: nvme0n1p2 -> nvme0n1",
+             parent_disk_name("/dev/nvme0n1p2", parent, sizeof(parent)) == 0 &&
+                 strcmp(parent, "nvme0n1") == 0);
+    st_check("parent: mmcblk0p1 -> mmcblk0",
+             parent_disk_name("/dev/mmcblk0p1", parent, sizeof(parent)) == 0 &&
+                 strcmp(parent, "mmcblk0") == 0);
+    st_check("parent: whole disk stays itself",
+             parent_disk_name("/dev/sda", parent, sizeof(parent)) == 0 &&
+                 strcmp(parent, "sda") == 0);
+    st_check("system label: SEVYNESP", is_system_label("SEVYNESP"));
+    st_check("system label: SEVYN_DATA", is_system_label("SEVYN_DATA"));
+    st_check("system label: case-insensitive", is_system_label("sevynesp"));
+    st_check("system label: user label is not system",
+             !is_system_label("My Stick"));
+
     /* pick_mount_name against a scratch media dir. */
     char tmp[] = "/tmp/mountd-selftest-XXXXXX";
     if (!mkdtemp(tmp)) {
@@ -779,6 +952,38 @@ static int run_selftest(void)
                         "/media/My Stick") == 0);
     st_check("mounts: mounted_at misses an unmounted device",
              mounted_at(parsed, n_parsed, "/dev/sdb1") == NULL);
+
+    /* Boot-disk identity: marker data_dev pin (live) and the
+     * /data mount (persistent). */
+    char marker_file[PATH_MAX];
+    snprintf(marker_file, sizeof(marker_file), "%s/boot-mode", tmp);
+    FILE *bf = fopen(marker_file, "w");
+    if (!bf) {
+        printf("FAIL: cannot write boot marker fixture\n");
+        return 1;
+    }
+    fputs("mode=install\nlive=1\ninstall=1\ndata_dev=/dev/sdf2\n", bf);
+    fclose(bf);
+    setenv("SEVYN_BOOT_MARKER", marker_file, 1);
+    st_check("boot marker: data_dev=/dev/sdf2 -> sdf",
+             boot_parent_from_marker(parent, sizeof(parent)) == 0 &&
+                 strcmp(parent, "sdf") == 0);
+    struct mount_info data_mounts[2];
+    snprintf(data_mounts[0].source, sizeof(data_mounts[0].source),
+             "/dev/nvme0n1p3");
+    snprintf(data_mounts[0].mountpoint, sizeof(data_mounts[0].mountpoint),
+             "/data");
+    snprintf(data_mounts[1].source, sizeof(data_mounts[1].source), "tmpfs");
+    snprintf(data_mounts[1].mountpoint, sizeof(data_mounts[1].mountpoint),
+             "/run");
+    st_check("boot /data mount: nvme0n1p3 -> nvme0n1",
+             boot_parent_from_data_mount(data_mounts, 2, parent,
+                                         sizeof(parent)) == 0 &&
+                 strcmp(parent, "nvme0n1") == 0);
+    snprintf(data_mounts[0].source, sizeof(data_mounts[0].source), "tmpfs");
+    st_check("boot /data mount: tmpfs names no disk",
+             boot_parent_from_data_mount(data_mounts, 2, parent,
+                                         sizeof(parent)) != 0);
 
     printf(selftest_failures ? "MOUNTD SELFTEST: %d failure(s)\n" : "MOUNTD SELFTEST: all pass\n",
            selftest_failures);

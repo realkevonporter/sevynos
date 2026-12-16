@@ -33,7 +33,9 @@ Coverage:
     reports every device checked + why it was rejected; a
     readable ESP missing the pair lists its root contents,
     while an ESP that cannot be read at all is rejected as a
-    mount/read failure, never as missing files
+    mount/read failure, never as missing files; an
+    already-mounted boot ESP (ESP-busy) is reused read-only and
+    never unmounted, with marker/hash verification unchanged
   - wipe-any-format (2026-12-15): explicit-confirm whole-disk
     erase for MBR (NTFS primary + logical ext4), whole-disk
     ext4/LUKS filesystems, Apple Partition Map, corrupt GPT,
@@ -1027,6 +1029,75 @@ def main():
               esp_file(d_target2, 2, "/vmlinuz") == b"stick-kernel\n",
               f"rc={r.returncode} out={r.stdout[:300]} "
               f"err={r.stderr[:500]}")
+
+        # ESP-busy (2026-12-15): the boot stick's ESP is already
+        # mounted read-write (old mountd automounted it under
+        # /media/SEVYNESP), so a fresh read-only mount would fail
+        # EBUSY. The installer must reuse the existing mount
+        # read-only, never unmount it, and still verify the
+        # marker + hashes. The reused dir carries a DIFFERENT
+        # pair than the stick image slice, so a pass proves the
+        # reused mount — not the slice — supplied the install.
+        media_esp = td / "media" / "SEVYNESP"
+        (media_esp / "EFI" / "ubuntu").mkdir(parents=True)
+        (media_esp / "EFI" / "BOOT").mkdir(parents=True)
+        (media_esp / "EFI" / "ubuntu" / "grub.cfg").write_text(
+            'menuentry "SevynOS" { linux /vmlinuz }\n')
+        (media_esp / "EFI" / "BOOT" / "BOOTX64.EFI").write_bytes(
+            b"dummy-boot\n")
+        (media_esp / "vmlinuz").write_bytes(b"reused-kernel\n")
+        (media_esp / "initramfs.cpio.gz").write_bytes(
+            b"reused-initrd\n")
+        (media_esp / "sevyn-version.txt").write_text(marker_text(
+            "m11-test-1", b"reused-kernel\n", b"reused-initrd\n"))
+        mounts_reuse = td / "mounts-reuse"
+        mounts_reuse.write_text(
+            "tmpfs /data tmpfs rw,size=2048m 0 0\n"
+            f"{d_stick}2 {media_esp} vfat rw,relatime 0 0\n")
+        d_target_reuse = build_disk("scan-target-reuse.img",
+                                    "windows-free")
+        e = scan_env([d_internal, d_stick, d_target_reuse],
+                     [d_stick], d_stick)
+        e["SEVYN_INSTALL_PROC_MOUNTS"] = str(mounts_reuse)
+        r = run([str(sevyn), "install", "install", "--disk",
+                 str(d_target_reuse), "--yes"], env=e)
+        check("ESP-busy: already-mounted boot ESP is reused "
+              "read-only, install lands the reused pair, reused "
+              "mount left in place",
+              r.returncode == 0 and
+              "already mounted at" in r.stderr and
+              "reusing existing mount read-only" in r.stderr and
+              f"live-esp: using {d_stick} partition 2" in r.stdout and
+              esp_file(d_target_reuse, 3, "/vmlinuz")
+              == b"reused-kernel\n" and
+              (media_esp / "vmlinuz").read_bytes()
+              == b"reused-kernel\n" and
+              (media_esp / "sevyn-version.txt").exists(),
+              f"rc={r.returncode} out={r.stdout[:300]} "
+              f"err={r.stderr[:600]}")
+
+        # Reuse does not bypass verification: an already-mounted
+        # ESP whose marker is an old version still refuses, and
+        # the target is untouched.
+        (media_esp / "sevyn-version.txt").write_text(marker_text(
+            "old-version-0", b"reused-kernel\n", b"reused-initrd\n"))
+        d_target_reuse2 = build_disk("scan-target-reuse2.img",
+                                     "windows-free")
+        before_reuse = hashlib.sha256(
+            d_target_reuse2.read_bytes()).hexdigest()
+        e = scan_env([d_stick, d_target_reuse2], [d_stick], d_stick)
+        e["SEVYN_INSTALL_PROC_MOUNTS"] = str(mounts_reuse)
+        r = run([str(sevyn), "install", "install", "--disk",
+                 str(d_target_reuse2), "--yes"], env=e)
+        check("ESP-busy: reused mount with mismatched marker "
+              "still refuses, target untouched",
+              r.returncode != 0 and
+              "already mounted at" in r.stderr and
+              "version marker old-version-0 does not match the "
+              "running system m11-test-1" in r.stderr and
+              hashlib.sha256(d_target_reuse2.read_bytes()).hexdigest()
+              == before_reuse,
+              f"rc={r.returncode} err={r.stderr[:600]}")
 
         # Nothing usable: the error names every device scanned and
         # why it was rejected — never the old bare generic line.

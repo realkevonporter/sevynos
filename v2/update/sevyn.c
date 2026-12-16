@@ -18242,6 +18242,90 @@ static void inst_umount(const char *mnt)
     rmdir(mnt);
 }
 
+/* Existing mount of `dev`, from /proc/mounts (the
+ * SEVYN_INSTALL_PROC_MOUNTS override is the host-test seam).
+ * Returns 0 and fills `out` with the mount point when the device
+ * is already mounted as vfat on a readable directory.
+ *
+ * Why (2026-12-15 ESP-busy): sevyn-mountd used to automount the
+ * boot stick's ESP read-write under /media/SEVYNESP, and the
+ * installer's fresh read-only mount of the same vfat device then
+ * failed "Device or resource busy" on every retry — the
+ * verified-source check refused before writing anything, so no
+ * install was possible at all. Mountd no longer automounts
+ * system partitions, but a stick mounted by an older daemon (or
+ * by hand) must not block the install either: reuse that mount
+ * for read-only access, and never unmount a mount we did not
+ * create. The version-marker + hash verification downstream is
+ * unchanged, so reuse cannot smuggle an unverified pair in. */
+static int inst_existing_mount_for(const char *dev, char *out,
+                                   size_t cap)
+{
+    const char *mounts =
+        env_or("SEVYN_INSTALL_PROC_MOUNTS", "/proc/mounts");
+    FILE *f = fopen(mounts, "r");
+    if (!f)
+        return -1;
+    char dev_resolved[PATH_MAX] = "";
+    int have_dev_resolved = realpath(dev, dev_resolved) != NULL;
+    char line[8192];
+    int rc = -1;
+    while (fgets(line, sizeof(line), f)) {
+        char source[4096], mount[4096], fstype[64];
+        if (sscanf(line, "%4095s %4095s %63s", source, mount,
+                   fstype) != 3)
+            continue;
+        if (strcmp(fstype, "vfat") != 0)
+            continue;
+        int match = strcmp(source, dev) == 0;
+        if (!match && have_dev_resolved) {
+            char source_resolved[PATH_MAX];
+            match = realpath(source, source_resolved) != NULL &&
+                    strcmp(source_resolved, dev_resolved) == 0;
+        }
+        if (!match)
+            continue;
+        unescape_mount(mount);
+        struct stat st;
+        if (stat(mount, &st) != 0 || !S_ISDIR(st.st_mode))
+            continue;
+        if (strlen(mount) >= cap)
+            continue;
+        snprintf(out, cap, "%s", mount);
+        rc = 0;
+        break;
+    }
+    fclose(f);
+    return rc;
+}
+
+/* Read-only access to a vfat partition: reuse an existing mount
+ * when there is one (*owned = 0, release is a no-op — that mount
+ * is not ours to unmount), else mount fresh at tmp_mnt
+ * (*owned = 1). `root` receives the directory to read from.
+ * Write access never reuses: the new ESP is mounted fresh by
+ * inst_mount_vfat_diag directly. */
+static int inst_acquire_vfat_ro(const char *dev, const char *tmp_mnt,
+                                char *root, size_t root_cap,
+                                int *owned, char *err, size_t errcap)
+{
+    if (inst_existing_mount_for(dev, root, root_cap) == 0) {
+        *owned = 0;
+        return 0;
+    }
+    if (inst_mount_vfat_diag(dev, tmp_mnt, 1, err, errcap) != 0)
+        return -1;
+    snprintf(root, root_cap, "%s", tmp_mnt);
+    *owned = 1;
+    return 0;
+}
+
+static void inst_release_vfat_ro(const char *root, int owned)
+{
+    if (owned)
+        inst_umount(root);
+}
+
 /* "::/EFI/foo/bar" (mtools guest path) -> "<mnt>/EFI/foo/bar". */
 static void inst_guest_path(const char *mnt, const char *guest,
                             char *out, size_t cap)
@@ -18252,24 +18336,35 @@ static void inst_guest_path(const char *mnt, const char *guest,
     snprintf(out, cap, "%s%s", mnt, p);
 }
 
-/* Does a FAT (ESP) partition contain this guest path? On a real
- * disk, mount (read-only) and test the file; in an image file,
- * mdir exits 0 when the file exists. */
+/* Does a FAT (ESP) partition contain this guest path? Read-only
+ * access reuses an existing mount when there is one (ESP-busy:
+ * a fresh mount of an already-mounted vfat device fails EBUSY);
+ * on a real disk otherwise mount read-only and test the file;
+ * in an image file, mdir exits 0 when the file exists. */
 static int inst_fat_has(const inst_disk *d, const inst_part *p,
                         const char *guest_path)
 {
+    char dev[512];
+    inst_part_path(d->disk, p->num, dev, sizeof(dev));
+    char existing[PATH_MAX];
+    if (inst_existing_mount_for(dev, existing, sizeof(existing)) == 0) {
+        char host[PATH_MAX];
+        inst_guest_path(existing, guest_path, host, sizeof(host));
+        return inst_is_file(host);
+    }
     if (!d->is_file) {
-        char dev[256];
-        inst_part_path(d->disk, p->num, dev, sizeof(dev));
         char mnt[256];
         snprintf(mnt, sizeof(mnt), "/tmp/sevyn-inst-mnt-%d",
                  (int)getpid());
-        if (inst_mount_vfat(dev, mnt, 1) != 0)
+        char root[PATH_MAX];
+        int owned = 0;
+        if (inst_acquire_vfat_ro(dev, mnt, root, sizeof(root),
+                                 &owned, NULL, 0) != 0)
             return 0;
         char host[PATH_MAX];
-        inst_guest_path(mnt, guest_path, host, sizeof(host));
+        inst_guest_path(root, guest_path, host, sizeof(host));
         int ok = inst_is_file(host);
-        inst_umount(mnt);
+        inst_release_vfat_ro(root, owned);
         return ok;
     }
     char esp[512];
@@ -18282,23 +18377,33 @@ static int inst_fat_has(const inst_disk *d, const inst_part *p,
 }
 
 /* Read a file off a FAT (ESP) partition into a malloc'd buffer.
- * On a real disk, mount (read-only) and read it; in an image
+ * Existing mounts are reused read-only (see inst_fat_has); on a
+ * real disk otherwise mount read-only and read it; in an image
  * file, mcopy to stdout. Returns NULL when the file is missing. */
 static char *inst_fat_read(const inst_disk *d, const inst_part *p,
                            const char *guest_path)
 {
+    char dev[512];
+    inst_part_path(d->disk, p->num, dev, sizeof(dev));
+    char existing[PATH_MAX];
+    if (inst_existing_mount_for(dev, existing, sizeof(existing)) == 0) {
+        char host[PATH_MAX];
+        inst_guest_path(existing, guest_path, host, sizeof(host));
+        return read_file_cap(host, 65536);
+    }
     if (!d->is_file) {
-        char dev[256];
-        inst_part_path(d->disk, p->num, dev, sizeof(dev));
         char mnt[256];
         snprintf(mnt, sizeof(mnt), "/tmp/sevyn-inst-mnt-%d",
                  (int)getpid());
-        if (inst_mount_vfat(dev, mnt, 1) != 0)
+        char root[PATH_MAX];
+        int owned = 0;
+        if (inst_acquire_vfat_ro(dev, mnt, root, sizeof(root),
+                                 &owned, NULL, 0) != 0)
             return NULL;
         char host[PATH_MAX];
-        inst_guest_path(mnt, guest_path, host, sizeof(host));
+        inst_guest_path(root, guest_path, host, sizeof(host));
         char *text = read_file_cap(host, 65536);
-        inst_umount(mnt);
+        inst_release_vfat_ro(root, owned);
         return text;
     }
     char esp[512];
@@ -20506,24 +20611,44 @@ static int inst_live_esp_probe(const inst_disk *d, const inst_part *p,
     *marker_state = 0;
     if (cap > 0)
         detail[0] = '\0';
-    if (!d->is_file) {
-        char dev[256];
-        inst_part_path(d->disk, p->num, dev, sizeof(dev));
+    /* Read-only access: an existing mount of this partition is
+     * reused (ESP-busy — a fresh mount would fail EBUSY) and
+     * never unmounted; a real disk with no existing mount is
+     * mounted fresh; an image file with no existing mount keeps
+     * the mtools path below. The existing-mount check also runs
+     * for image files so host tests can drive the reuse path
+     * through the SEVYN_INSTALL_PROC_MOUNTS seam. */
+    char dev[512];
+    inst_part_path(d->disk, p->num, dev, sizeof(dev));
+    char root[1024];
+    int owned = 0;
+    int have_root =
+        inst_existing_mount_for(dev, root, sizeof(root)) == 0;
+    if (have_root)
+        fprintf(stderr,
+                "live-esp scan: %s already mounted at %s; reusing "
+                "existing mount read-only (not unmounting it)\n",
+                dev, root);
+    if (!have_root && !d->is_file) {
         char mnt[256];
         snprintf(mnt, sizeof(mnt), "/tmp/sevyn-live-esp-mnt-%d",
                  (int)getpid());
         char err[768];
-        if (inst_mount_vfat_diag(dev, mnt, 1, err, sizeof(err)) != 0) {
+        if (inst_acquire_vfat_ro(dev, mnt, root, sizeof(root),
+                                 &owned, err, sizeof(err)) != 0) {
             snprintf(detail, cap, "%s", err);
             return -1;
         }
-        DIR *dir = opendir(mnt);
+        have_root = 1;
+    }
+    if (have_root) {
+        DIR *dir = opendir(root);
         if (!dir) {
             snprintf(detail, cap,
                      "mounted %s but reading its ESP root %s "
                      "failed: %s (errno %d)",
-                     dev, mnt, strerror(errno), errno);
-            inst_umount(mnt);
+                     dev, root, strerror(errno), errno);
+            inst_release_vfat_ro(root, owned);
             return -1;
         }
         struct dirent *e;
@@ -20532,7 +20657,7 @@ static int inst_live_esp_probe(const inst_disk *d, const inst_part *p,
                 strcmp(e->d_name, "..") == 0)
                 continue;
             char host[PATH_MAX];
-            snprintf(host, sizeof(host), "%s/%.240s", mnt, e->d_name);
+            snprintf(host, sizeof(host), "%s/%.240s", root, e->d_name);
             struct stat st;
             int is_dir = stat(host, &st) == 0 && S_ISDIR(st.st_mode);
             snprintf(names[n], sizeof(names[0]), "%.240s%s", e->d_name,
@@ -20541,11 +20666,11 @@ static int inst_live_esp_probe(const inst_disk *d, const inst_part *p,
         }
         closedir(dir);
         char host[PATH_MAX];
-        snprintf(host, sizeof(host), "%s/vmlinuz", mnt);
+        snprintf(host, sizeof(host), "%s/vmlinuz", root);
         *has_k = inst_is_file(host);
-        snprintf(host, sizeof(host), "%s/initramfs.cpio.gz", mnt);
+        snprintf(host, sizeof(host), "%s/initramfs.cpio.gz", root);
         *has_i = inst_is_file(host);
-        snprintf(host, sizeof(host), "%s/%s", mnt,
+        snprintf(host, sizeof(host), "%s/%s", root,
                  INST_ESP_VERSION_FILE);
         char *marker_text = read_file_cap(host, 1023);
         if (marker_text) {
@@ -20555,7 +20680,7 @@ static int inst_live_esp_probe(const inst_disk *d, const inst_part *p,
                     : 2;
             free(marker_text);
         }
-        inst_umount(mnt);
+        inst_release_vfat_ro(root, owned);
         inst_format_root_list(names, n, detail, cap);
         return 0;
     }
@@ -20607,9 +20732,11 @@ static int inst_live_esp_probe(const inst_disk *d, const inst_part *p,
 }
 
 /* Copy /vmlinuz + /initramfs.cpio.gz + the version marker off a
- * candidate ESP into a fresh temp dir. Real disk: mount vfat
- * read-only and cp (mtools cannot open NVMe partition devices
- * — see inst_mount_vfat). Image file: mcopy out of the
+ * candidate ESP into a fresh temp dir. An existing mount is
+ * reused read-only and never unmounted (ESP-busy); a real disk
+ * with no existing mount is mounted vfat read-only (mtools
+ * cannot open NVMe partition devices — see inst_mount_vfat);
+ * an image file with no existing mount uses mcopy out of the
  * partition slice (host tests). */
 static int inst_live_copy_pair(const inst_disk *d, const inst_part *p,
                                char *tmpdir, size_t cap)
@@ -20623,7 +20750,43 @@ static int inst_live_copy_pair(const inst_disk *d, const inst_part *p,
     snprintf(i2, sizeof(i2), "%s/initramfs.cpio.gz", td);
     snprintf(m2, sizeof(m2), "%s/%s", td, INST_ESP_VERSION_FILE);
     int ok = 0;
-    if (d->is_file) {
+    char dev[512];
+    inst_part_path(d->disk, p->num, dev, sizeof(dev));
+    char root[1024];
+    int owned = 0;
+    int have_root =
+        inst_existing_mount_for(dev, root, sizeof(root)) == 0;
+    if (have_root)
+        fprintf(stderr,
+                "live-esp: %s already mounted at %s; copying the "
+                "pair from the existing mount read-only (not "
+                "unmounting it)\n",
+                dev, root);
+    if (!have_root && !d->is_file) {
+        char mnt[256];
+        snprintf(mnt, sizeof(mnt), "/tmp/sevyn-live-esp-%d",
+                 (int)getpid());
+        char err[768];
+        if (inst_acquire_vfat_ro(dev, mnt, root, sizeof(root),
+                                 &owned, err, sizeof(err)) != 0) {
+            fprintf(stderr,
+                    "live-esp: ESP mount failed copying the kernel "
+                    "+ initramfs from %s (not missing files): %s\n",
+                    dev, err);
+        } else {
+            have_root = 1;
+        }
+    }
+    if (have_root) {
+        char k[PATH_MAX], i[PATH_MAX], m[PATH_MAX];
+        snprintf(k, sizeof(k), "%s/vmlinuz", root);
+        snprintf(i, sizeof(i), "%s/initramfs.cpio.gz", root);
+        snprintf(m, sizeof(m), "%s/%s", root, INST_ESP_VERSION_FILE);
+        ok = copy_file_contents(k, k2, 0644) == 0 &&
+             copy_file_contents(i, i2, 0644) == 0 &&
+             copy_file_contents(m, m2, 0644) == 0;
+        inst_release_vfat_ro(root, owned);
+    } else if (d->is_file) {
         char esp[512];
         inst_esp_arg(d, p, esp, sizeof(esp));
         char guest[64];
@@ -20634,31 +20797,6 @@ static int inst_live_copy_pair(const inst_disk *d, const inst_part *p,
         char *cp3[] = {"mcopy", "-i", esp, "-o", guest, m2, NULL};
         ok = inst_run_quiet(cp1) == 0 && inst_run_quiet(cp2) == 0 &&
              inst_run_quiet(cp3) == 0;
-    } else {
-        char dev[256];
-        inst_part_path(d->disk, p->num, dev, sizeof(dev));
-        char mnt[256];
-        snprintf(mnt, sizeof(mnt), "/tmp/sevyn-live-esp-%d",
-                 (int)getpid());
-        char err[768];
-        if (inst_mount_vfat_diag(dev, mnt, 1, err, sizeof(err)) != 0) {
-            fprintf(stderr,
-                    "live-esp: ESP mount failed copying the kernel "
-                    "+ initramfs from %s (not missing files): %s\n",
-                    dev, err);
-        } else {
-            char k[PATH_MAX], i[PATH_MAX], m[PATH_MAX];
-            snprintf(k, sizeof(k), "%s/vmlinuz", mnt);
-            snprintf(i, sizeof(i), "%s/initramfs.cpio.gz", mnt);
-            snprintf(m, sizeof(m), "%s/%s", mnt, INST_ESP_VERSION_FILE);
-            char *cp1[] = {"/bin/busybox", "cp", k, k2, NULL};
-            char *cp2[] = {"/bin/busybox", "cp", i, i2, NULL};
-            char *cp3[] = {"/bin/busybox", "cp", m, m2, NULL};
-            ok = inst_run_quiet(cp1) == 0 &&
-                 inst_run_quiet(cp2) == 0 &&
-                 inst_run_quiet(cp3) == 0;
-            inst_umount(mnt);
-        }
     }
     if (!ok || !inst_is_file(k2) || !inst_is_file(i2) ||
         !inst_is_file(m2))
