@@ -77,7 +77,10 @@ resolve_tree() {
   # Verify the extracted content, not the archive bytes (see the pin
   # file header for why). Any failure in this pipeline yields a digest
   # that cannot match, so it fails loudly below, never silently.
-  ACTUAL="$(cd "$STAGE" && find . -type f | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -d' ' -f1)"
+  # Digest v2 covers symlink targets and executable bits as well as
+  # file contents/paths (NUL-safe): a repack that strips +x from the
+  # check scripts or retargets a link must fail here, not later.
+  ACTUAL="$(cd "$STAGE" && { find . -type l -printf 'L %p -> %l\n' | LC_ALL=C sort; find . -type f -perm /111 -printf 'X %p\n' | LC_ALL=C sort; find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum; } | sha256sum | cut -d' ' -f1)"
   if [ "$ACTUAL" != "$TREE_DIGEST" ]; then
     echo "error: genesis tree digest mismatch for $COMMIT" >&2
     echo "  expected: $TREE_DIGEST" >&2
