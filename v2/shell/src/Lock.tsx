@@ -19,8 +19,9 @@
 // Layout (1920x1080): a centered column — date line, ~96 px clock
 // (type/lockClock, scaled by output height), the notification stack
 // (LockNotifications, read-only), then the pad. The pad starts
-// hidden: any press on the screen reveals it ("Tap to unlock"). The
-// pad is Pressables (0–9 + DEL) — no keyboard involved. Dots above
+// hidden: any press on the screen — or the Space bar — reveals it
+// ("Tap or press Space to unlock"). The
+// pad is Pressables (0–9 + DEL). Dots above
 // the pad fill as digits land; a wrong code shakes the dots and
 // disables the pad for the D-L3 escalating delay (1 s, 5 s, 15 s,
 // 1 min, 5 min — enforced host-side in Sevyn.verifyPasscode; the
@@ -54,6 +55,7 @@
 // spacings without updating genesis-check §1k.
 import * as React from "react";
 import { Pressable, Text, View } from "./host";
+import { setAppKeyHandler } from "../../rn/renderer/sevyn-renderer";
 import { LockNotifications, formatLockTime } from "./LockNotifications";
 import { Wallpaper } from "./Wallpaper";
 import { normalizeWallpaperStyle, normalizeWallpaperColor } from "./wallpaper-variants";
@@ -193,6 +195,32 @@ export function Lock(): React.ReactElement {
   // The pad starts hidden (tap anywhere to reveal); the recovery
   // view replaces the pad area once the pad is shown.
   const [padShown, setPadShown] = React.useState(false);
+  // Space reveals the pad too (Kevon, 2026-12-16): the renderer's
+  // Space handling only activates a FOCUSED pressable, and nothing
+  // is focused on the clock view, so the key was a no-op. The app
+  // key slot runs before the focus keys; while the pad is hidden a
+  // plain Space (no chord modifiers) reveals it and is consumed.
+  // Once shown, Space falls through to the renderer's focused-
+  // pressable activation, so Tab+Space on a digit still works.
+  // Reveal only — no digit is entered and nothing is verified.
+  React.useEffect(() => {
+    if (padShown) return;
+    setAppKeyHandler((ev) => {
+      if (
+        ev.key === 57 && // Space (evdev)
+        ev.pressed &&
+        !ev.ctrl &&
+        !ev.alt &&
+        !ev.super &&
+        !ev.meta
+      ) {
+        setPadShown(true);
+        return true;
+      }
+      return false;
+    });
+    return () => setAppKeyHandler(null);
+  }, [padShown]);
   const [view, setView] = React.useState<"pad" | "recovery">("pad");
   const [digits, setDigits] = React.useState("");
   const [lockedUntil, setLockedUntil] = React.useState(0);
@@ -567,7 +595,9 @@ export function Lock(): React.ReactElement {
             alignItems: "center",
           }}
         >
-          <Text style={{ fontSize: 14, color: LOCK_TEXT_MUTED }}>Tap to unlock</Text>
+          <Text style={{ fontSize: 14, color: LOCK_TEXT_MUTED }}>
+            Tap or press Space to unlock
+          </Text>
         </View>
       ) : null}
       <View
