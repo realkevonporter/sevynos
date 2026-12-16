@@ -13,7 +13,8 @@
 # path disagrees. Contents are stable; archive wrappers are not.
 #
 # Format: <commit sha> <tree digest> (one line; comment lines start #).
-# Tree digest: sha256 of the output of
-#   find . -type f | LC_ALL=C sort | xargs sha256sum
-# run in the extracted tree root.
-996614562031f09229ee2476b29b86c45b2e2260 acedb77fda0983ad6e02d2dac8c649590b00ec2820a7b0afa196b835db536925
+# Tree digest v2 (2026-12-16): sha256 over symlink targets, the
+# executable-file list, and per-file sha256sums (NUL-safe paths),
+# run in the extracted tree root — see fetch-genesis.sh. v1 hashed
+# contents only, so a repack stripping +x would have passed.
+996614562031f09229ee2476b29b86c45b2e2260 83d85a9152ced068878db77f103a10d6bcd0d0211967d8649a86d4b614eae62d

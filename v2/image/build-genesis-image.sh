@@ -9,7 +9,7 @@
 #
 # Genesis changes over M13:
 # - Genesis is fetched at the CURRENT pin (v2/image/genesis-pin.txt,
-#   via fetch-genesis.sh — tarball sha256 verified; SEVYN_GENESIS_SRC
+#   via fetch-genesis.sh — extracted-tree digest verified; SEVYN_GENESIS_SRC
 #   overrides with a local checkout) and built with
 #   `cargo build --release --locked` in the fetched tree
 #   (compositor/Cargo.toml; Cargo.lock committed). The built
