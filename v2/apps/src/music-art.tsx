@@ -6,15 +6,14 @@
 // table, two renderers; keep them in step until the MiniPlayer
 // Fabric port deletes this file.
 //
-// Generated blobs, NOT embedded art: the audiod scan carries no
-// artwork (filename title/artist, album "Local Library"), so every
-// tile is deterministic generated art — a vivid base colour with
-// translucent abstract blobs, hashed from the album so an album
-// always gets the same tile. Embedded art is a named follow-up
-// (audiod scan fields + a JPEG painter).
+// Embedded cover first (audiod scan artworkPath, cached by the
+// daemon — Kevon, 2026-12-16); generated blobs only when the file
+// carries no artwork — a vivid base colour with translucent
+// abstract blobs, hashed from the album so an album always gets
+// the same tile.
 
 import * as React from "react";
-import { View } from "./host";
+import { Image, View } from "./host";
 
 export function formatTime(sec: number): string {
   if (!Number.isFinite(sec) || sec < 0) return "–:––";
@@ -68,7 +67,24 @@ const BLOB_LAYOUTS: { d: number; x: number; y: number }[][] = [
   ],
 ];
 
-export function albumArt(key: string, size: number): React.ReactElement {
+export function albumArt(
+  key: string,
+  size: number,
+  artworkPath: string = "",
+): React.ReactElement {
+  if (artworkPath !== "") {
+    return (
+      <Image
+        source={artworkPath}
+        resizeMode="cover"
+        style={{
+          width: size,
+          height: size,
+          borderRadius: Math.max(6, Math.round(size * 0.1)),
+        }}
+      />
+    );
+  }
   const h = hashOf(key);
   const scheme = ART_SCHEMES[h % ART_SCHEMES.length] ?? ART_SCHEMES[0];
   const layout = BLOB_LAYOUTS[h % BLOB_LAYOUTS.length] ?? BLOB_LAYOUTS[0];

@@ -63,6 +63,7 @@ const track = (path, artist = "Unknown Artist", album = "Local Library") => ({
   durationSec: 100,
   path,
   format: "wav",
+  artworkPath: "",
 });
 
 const LIB = [
@@ -89,6 +90,23 @@ check("trackFromPath builds the fallback track", () => {
   assert.equal(t.album, "Local Library");
   assert.equal(t.durationSec, 0);
   assert.equal(t.format, "mp3");
+  assert.equal(t.artworkPath, "");
+});
+
+check("albumsOf carries the first embedded cover, empty when none", () => {
+  const covered = {
+    ...track("/data/covered.mp3", "Ada", "Album A"),
+    artworkPath: "/data/.cache/music-art/abc.jpg",
+  };
+  const albums = albumsOf([
+    track("/data/bare.mp3", "Ada", "Album A"),
+    covered,
+    LIB[1],
+  ]);
+  const a = albums.find((x) => x.title === "Album A");
+  assert.equal(a.artworkPath, "/data/.cache/music-art/abc.jpg");
+  const bare = albums.find((x) => x.artist === "Ben");
+  assert.equal(bare.artworkPath, "");
 });
 
 check("formatTime", () => {

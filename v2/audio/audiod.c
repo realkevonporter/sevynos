@@ -41,7 +41,8 @@
  *                     is a hardware readback (cached 1 s), with
  *                     mixerMuted reporting the Master switch.
  *   SCAN [dir]        list playable files in dir (default /data)
- *                       with REAL probed durations
+ *                       with REAL probed durations and artworkPath
+ *                       (cached embedded cover, "" when none)
  *   MICSTART          start mic capture into the /sevyn-mic-audio
  *                       SHM ring (48 kHz mono s16, 10 ms chunks;
  *                       see audio-shm.h). The capture thread owns
@@ -201,6 +202,7 @@ typedef struct playback_state {
   pthread_cond_t cond;
   /* What is loaded. */
   char *path;                 /* owned, NULL when idle */
+  char artwork_path[1024];    /* cached embedded cover, "" when none */
   audio_format_info_t info;   /* valid when path != NULL */
   audio_decoder_t *dec;       /* owned by the playback thread while running */
   snd_pcm_t *pcm;             /* owned by the playback thread while running */
@@ -722,6 +724,7 @@ static void stop_playback_locked(void) {
   }
   free(g_st.path);
   g_st.path = NULL;
+  g_st.artwork_path[0] = '\0';
   g_st.playing = false;
   g_st.paused = false;
   g_st.ended = false;
@@ -1432,6 +1435,434 @@ static void stop_live_all(void) {
 /* command handlers — each writes exactly one JSON line to `out`       */
 /* ------------------------------------------------------------------ */
 
+/* ------------------------------------------------------------------ */
+/* embedded album art (Kevon, 2026-12-16: a file that carries a cover */
+/* shows the cover, not the generated tile)                           */
+/*                                                                    */
+/* SCAN and PLAY extract the embedded picture — ID3v2 APIC/PIC       */
+/* (MP3), FLAC PICTURE block, MP4/M4A covr atom, Ogg Vorbis          */
+/* METADATA_BLOCK_PICTURE — into a cache file under                  */
+/* /data/.cache/music-art/ and report it as the track's              */
+/* artworkPath ("" when the file carries none, or the picture is     */
+/* not a JPEG/PNG/WebP the painter can decode). The cache name       */
+/* hashes path + size + mtime, so a replaced file re-extracts and    */
+/* an unchanged library re-scan is a stat, not a rewrite.            */
+/* SEVYN_ART_CACHE_DIR overrides the cache dir (the host harness).   */
+/* Extraction never fails a scan or a play: any parse problem is     */
+/* simply "no artwork".                                             */
+/* ------------------------------------------------------------------ */
+
+#define MAX_ART_BYTES (8u * 1024u * 1024u)
+#define ART_CACHE_DIR_DEFAULT "/data/.cache/music-art"
+
+static uint32_t art_be32(const uint8_t *p) {
+  return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+         ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static const char *art_image_ext(const uint8_t *d, size_t len) {
+  if (len >= 3 && d[0] == 0xff && d[1] == 0xd8 && d[2] == 0xff)
+    return "jpg";
+  if (len >= 8 && memcmp(d, "\x89PNG\r\n\x1a\n", 8) == 0)
+    return "png";
+  if (len >= 12 && memcmp(d, "RIFF", 4) == 0 && memcmp(d + 8, "WEBP", 4) == 0)
+    return "webp";
+  return NULL;
+}
+
+/* Read exactly len bytes at offset; malloc'd, NULL on any failure. */
+static uint8_t *art_read_at(FILE *f, uint64_t off, size_t len) {
+  if (len == 0 || len > MAX_ART_BYTES)
+    return NULL;
+  if (fseeko(f, (off_t)off, SEEK_SET) != 0)
+    return NULL;
+  uint8_t *buf = malloc(len);
+  if (buf == NULL)
+    return NULL;
+  if (fread(buf, 1, len, f) != len) {
+    free(buf);
+    return NULL;
+  }
+  return buf;
+}
+
+/* A FLAC PICTURE structure (also the payload of the Ogg Vorbis
+ * METADATA_BLOCK_PICTURE comment): type, mime, description,
+ * dimensions, then the image. Returns the image span inside `d`. */
+static bool art_flac_picture_span(const uint8_t *d, size_t len,
+                                  const uint8_t **img, size_t *img_len) {
+  size_t o = 0;
+  if (len < 4)
+    return false;
+  o += 4; /* picture type */
+  for (int i = 0; i < 2; i++) { /* mime, description */
+    if (o + 4 > len)
+      return false;
+    uint32_t n = art_be32(d + o);
+    o += 4;
+    if (o + n > len)
+      return false;
+    o += n;
+  }
+  if (o + 16 + 4 > len)
+    return false;
+  o += 16; /* width, height, depth, colours */
+  uint32_t n = art_be32(d + o);
+  o += 4;
+  if (n == 0 || o + n > len)
+    return false;
+  *img = d + o;
+  *img_len = n;
+  return true;
+}
+
+/* ID3v2 APIC (v2.3/v2.4) / PIC (v2.2). Front cover (type 3) wins;
+ * otherwise the first picture. */
+static uint8_t *art_from_id3(FILE *f, const uint8_t hdr[10], size_t *out_len) {
+  int major = hdr[3];
+  if (major < 2 || major > 4)
+    return NULL;
+  uint32_t tag_size = ((uint32_t)(hdr[6] & 0x7f) << 21) |
+                      ((uint32_t)(hdr[7] & 0x7f) << 14) |
+                      ((uint32_t)(hdr[8] & 0x7f) << 7) | (hdr[9] & 0x7f);
+  if (tag_size == 0 || tag_size > 32u * 1024u * 1024u)
+    return NULL;
+  uint8_t *tag = art_read_at(f, 10, tag_size);
+  if (tag == NULL)
+    return NULL;
+  uint8_t *best = NULL;
+  size_t best_len = 0;
+  size_t o = 0;
+  /* v2.3/v2.4 extended header: skip it when flagged. */
+  if (major >= 3 && (hdr[5] & 0x40) && tag_size >= 4) {
+    uint32_t ext = art_be32(tag);
+    o = (major == 4) ? ext : ext + 4;
+  }
+  while (o < tag_size) {
+    const char *want = major == 2 ? "PIC" : "APIC";
+    size_t id_len = major == 2 ? 3 : 4;
+    size_t head_len = major == 2 ? 6 : 10;
+    if (o + head_len > tag_size || tag[o] == '\0')
+      break;
+    uint32_t frame_size;
+    if (major == 2)
+      frame_size = ((uint32_t)tag[o + 3] << 16) | ((uint32_t)tag[o + 4] << 8) |
+                   tag[o + 5];
+    else if (major == 4)
+      frame_size = ((uint32_t)(tag[o + 4] & 0x7f) << 21) |
+                   ((uint32_t)(tag[o + 5] & 0x7f) << 14) |
+                   ((uint32_t)(tag[o + 6] & 0x7f) << 7) | (tag[o + 7] & 0x7f);
+    else
+      frame_size = art_be32(tag + o + 4);
+    size_t body = o + head_len;
+    if (frame_size == 0 || body + frame_size > tag_size)
+      break;
+    if (memcmp(tag + o, want, id_len) == 0 && frame_size > 4) {
+      const uint8_t *p = tag + body;
+      size_t left = frame_size;
+      uint8_t encoding = p[0];
+      p++;
+      left--;
+      bool bad = false;
+      if (major == 2) {
+        if (left < 4)
+          bad = true;
+        else {
+          p += 3; /* format "JPG"/"PNG" */
+          left -= 3;
+        }
+      } else {
+        const uint8_t *nul = memchr(p, '\0', left);
+        if (nul == NULL)
+          bad = true;
+        else {
+          left -= (size_t)(nul - p) + 1;
+          p = nul + 1;
+        }
+      }
+      uint8_t pic_type = 0;
+      if (!bad) {
+        if (left < 1)
+          bad = true;
+        else {
+          pic_type = p[0];
+          p++;
+          left--;
+        }
+      }
+      /* Description, terminated per the text encoding. */
+      if (!bad && (encoding == 1 || encoding == 2)) {
+        size_t i = 0;
+        while (i + 1 < left && !(p[i] == 0 && p[i + 1] == 0))
+          i += 2;
+        if (i + 1 >= left)
+          bad = true;
+        else {
+          p += i + 2;
+          left -= i + 2;
+        }
+      } else if (!bad) {
+        const uint8_t *nul = memchr(p, '\0', left);
+        if (nul == NULL)
+          bad = true;
+        else {
+          left -= (size_t)(nul - p) + 1;
+          p = nul + 1;
+        }
+      }
+      if (!bad && left > 0 && left <= MAX_ART_BYTES &&
+          art_image_ext(p, left) != NULL && (pic_type == 3 || best == NULL)) {
+        uint8_t *copy = malloc(left);
+        if (copy != NULL) {
+          memcpy(copy, p, left);
+          free(best);
+          best = copy;
+          best_len = left;
+          if (pic_type == 3)
+            break;
+        }
+      }
+    }
+    o = body + frame_size;
+  }
+  free(tag);
+  *out_len = best_len;
+  return best;
+}
+
+static uint8_t *art_from_flac(FILE *f, size_t *out_len) {
+  uint64_t o = 4; /* past "fLaC" */
+  for (int i = 0; i < 64; i++) {
+    uint8_t head[4];
+    if (fseeko(f, (off_t)o, SEEK_SET) != 0 || fread(head, 1, 4, f) != 4)
+      return NULL;
+    bool last = (head[0] & 0x80) != 0;
+    int type = head[0] & 0x7f;
+    uint32_t len = ((uint32_t)head[1] << 16) | ((uint32_t)head[2] << 8) | head[3];
+    if (type == 6) { /* PICTURE */
+      uint8_t *block = art_read_at(f, o + 4, len);
+      if (block == NULL)
+        return NULL;
+      const uint8_t *img = NULL;
+      size_t img_len = 0;
+      uint8_t *copy = NULL;
+      if (art_flac_picture_span(block, len, &img, &img_len) &&
+          art_image_ext(img, img_len) != NULL) {
+        copy = malloc(img_len);
+        if (copy != NULL) {
+          memcpy(copy, img, img_len);
+          *out_len = img_len;
+        }
+      }
+      free(block);
+      return copy;
+    }
+    o += 4 + len;
+    if (last)
+      break;
+  }
+  return NULL;
+}
+
+/* MP4/M4A: walk container atoms to ilst/covr/data. The data atom's
+ * payload (after type + locale) is the image. */
+static uint8_t *art_mp4_walk(FILE *f, uint64_t start, uint64_t end, int depth,
+                             size_t *out_len) {
+  if (depth > 8)
+    return NULL;
+  uint64_t o = start;
+  while (o + 8 <= end) {
+    uint8_t head[16];
+    if (fseeko(f, (off_t)o, SEEK_SET) != 0 || fread(head, 1, 8, f) != 8)
+      return NULL;
+    uint64_t size = art_be32(head);
+    size_t head_len = 8;
+    if (size == 1) {
+      if (fread(head + 8, 1, 8, f) != 8)
+        return NULL;
+      size = ((uint64_t)art_be32(head + 8) << 32) | art_be32(head + 12);
+      head_len = 16;
+    } else if (size == 0) {
+      size = end - o;
+    }
+    if (size < head_len || o + size > end)
+      return NULL;
+    const char *type = (const char *)head + 4;
+    uint64_t body = o + head_len;
+    uint64_t body_len = size - head_len;
+    if (memcmp(type, "covr", 4) == 0) {
+      /* covr holds one data atom: 8 head + 4 type + 4 locale + image. */
+      uint8_t *inner = art_read_at(f, body, (size_t)body_len);
+      if (inner == NULL)
+        return NULL;
+      uint8_t *copy = NULL;
+      if (body_len > 16 && memcmp(inner + 4, "data", 4) == 0) {
+        const uint8_t *img = inner + 16;
+        size_t img_len = (size_t)body_len - 16;
+        if (art_image_ext(img, img_len) != NULL) {
+          copy = malloc(img_len);
+          if (copy != NULL) {
+            memcpy(copy, img, img_len);
+            *out_len = img_len;
+          }
+        }
+      }
+      free(inner);
+      if (copy != NULL)
+        return copy;
+    } else if (memcmp(type, "moov", 4) == 0 || memcmp(type, "udta", 4) == 0 ||
+               memcmp(type, "ilst", 4) == 0) {
+      uint8_t *found = art_mp4_walk(f, body, o + size, depth + 1, out_len);
+      if (found != NULL)
+        return found;
+    } else if (memcmp(type, "meta", 4) == 0 && body_len > 4) {
+      uint8_t *found = art_mp4_walk(f, body + 4, o + size, depth + 1, out_len);
+      if (found != NULL)
+        return found;
+    }
+    o += size;
+  }
+  return NULL;
+}
+
+/* Ogg Vorbis: METADATA_BLOCK_PICTURE=<base64 FLAC picture> in the
+ * comment header, which lives at the head of the file. */
+static uint8_t *art_from_ogg(FILE *f, uint64_t file_size, size_t *out_len) {
+  size_t scan = file_size < 1024u * 1024u ? (size_t)file_size : 1024u * 1024u;
+  uint8_t *buf = art_read_at(f, 0, scan);
+  if (buf == NULL)
+    return NULL;
+  static const char marker[] = "METADATA_BLOCK_PICTURE=";
+  const size_t marker_len = sizeof(marker) - 1;
+  uint8_t *result = NULL;
+  for (size_t i = 0; i + marker_len < scan && result == NULL; i++) {
+    if (strncasecmp((const char *)buf + i, marker, marker_len) != 0)
+      continue;
+    const char *b64 = (const char *)buf + i + marker_len;
+    size_t b64_len = 0;
+    while (i + marker_len + b64_len < scan) {
+      char c = b64[b64_len];
+      bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '=';
+      if (!ok)
+        break;
+      b64_len++;
+    }
+    if (b64_len < 16 || b64_len > MAX_ART_BYTES * 2)
+      continue;
+    uint8_t *decoded = malloc(b64_len * 3 / 4 + 3);
+    if (decoded == NULL)
+      continue;
+    size_t dn = 0;
+    int acc = 0, acc_bits = 0;
+    bool bad = false;
+    for (size_t j = 0; j < b64_len; j++) {
+      char c = b64[j];
+      int v;
+      if (c >= 'A' && c <= 'Z') v = c - 'A';
+      else if (c >= 'a' && c <= 'z') v = c - 'a' + 26;
+      else if (c >= '0' && c <= '9') v = c - '0' + 52;
+      else if (c == '+') v = 62;
+      else if (c == '/') v = 63;
+      else if (c == '=') break;
+      else { bad = true; break; }
+      acc = (acc << 6) | v;
+      acc_bits += 6;
+      if (acc_bits >= 8) {
+        acc_bits -= 8;
+        decoded[dn++] = (uint8_t)(acc >> acc_bits);
+      }
+    }
+    if (!bad) {
+      const uint8_t *img = NULL;
+      size_t img_len = 0;
+      if (art_flac_picture_span(decoded, dn, &img, &img_len) &&
+          art_image_ext(img, img_len) != NULL) {
+        result = malloc(img_len);
+        if (result != NULL) {
+          memcpy(result, img, img_len);
+          *out_len = img_len;
+        }
+      }
+    }
+    free(decoded);
+  }
+  free(buf);
+  return result;
+}
+
+/* Extract `path`'s embedded cover into the cache; writes the cache
+ * path to `out` ("" when there is no usable cover). */
+static void artwork_for(const char *path, char *out, size_t cap) {
+  out[0] = '\0';
+  struct stat st;
+  if (stat(path, &st) != 0 || !S_ISREG(st.st_mode))
+    return;
+  FILE *f = fopen(path, "rb");
+  if (f == NULL)
+    return;
+  uint8_t magic[12];
+  size_t got = fread(magic, 1, sizeof(magic), f);
+  uint8_t *img = NULL;
+  size_t img_len = 0;
+  if (got >= 10 && memcmp(magic, "ID3", 3) == 0)
+    img = art_from_id3(f, magic, &img_len);
+  else if (got >= 4 && memcmp(magic, "fLaC", 4) == 0)
+    img = art_from_flac(f, &img_len);
+  else if (got >= 8 && memcmp(magic + 4, "ftyp", 4) == 0)
+    img = art_mp4_walk(f, 0, (uint64_t)st.st_size, 0, &img_len);
+  else if (got >= 4 && memcmp(magic, "OggS", 4) == 0)
+    img = art_from_ogg(f, (uint64_t)st.st_size, &img_len);
+  fclose(f);
+  if (img == NULL)
+    return;
+  const char *ext = art_image_ext(img, img_len);
+  if (ext == NULL) {
+    free(img);
+    return;
+  }
+  const char *cache_dir = getenv("SEVYN_ART_CACHE_DIR");
+  if (cache_dir == NULL || cache_dir[0] == '\0')
+    cache_dir = ART_CACHE_DIR_DEFAULT;
+  /* mkdir -p the cache dir (parents may not exist on a fresh /data). */
+  char dir_copy[1024];
+  snprintf(dir_copy, sizeof(dir_copy), "%s", cache_dir);
+  for (char *p = dir_copy + 1; *p != '\0'; p++) {
+    if (*p == '/') {
+      *p = '\0';
+      mkdir(dir_copy, 0755);
+      *p = '/';
+    }
+  }
+  mkdir(dir_copy, 0755);
+  uint64_t hash = 1469598103934665603ull;
+  for (const char *p = path; *p != '\0'; p++) {
+    hash ^= (uint8_t)*p;
+    hash *= 1099511628211ull;
+  }
+  hash ^= (uint64_t)st.st_size + ((uint64_t)st.st_mtime << 1);
+  hash *= 1099511628211ull;
+  char cache_path[1024];
+  snprintf(cache_path, sizeof(cache_path), "%s/%016llx.%s", cache_dir,
+           (unsigned long long)hash, ext);
+  struct stat cached;
+  if (stat(cache_path, &cached) != 0 || cached.st_size != (off_t)img_len) {
+    char tmp_path[1056];
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp%ld", cache_path, (long)getpid());
+    FILE *w = fopen(tmp_path, "wb");
+    bool wrote = w != NULL && fwrite(img, 1, img_len, w) == img_len;
+    if (w != NULL && fclose(w) != 0)
+      wrote = false;
+    if (!wrote || rename(tmp_path, cache_path) != 0) {
+      unlink(tmp_path);
+      free(img);
+      return;
+    }
+  }
+  free(img);
+  snprintf(out, cap, "%s", cache_path);
+}
+
 static void json_escape_into(char *dst, size_t cap, const char *src) {
   size_t o = 0;
   for (size_t i = 0; src[i] != '\0' && o + 2 < cap; i++) {
@@ -1504,6 +1935,8 @@ static void status_json_locked(char *out, size_t cap) {
     path_esc[0] = '\0';
   char err_esc[256];
   json_escape_into(err_esc, sizeof(err_esc), g_st.error);
+  char art_esc[1024];
+  json_escape_into(art_esc, sizeof(art_esc), g_st.artwork_path);
   /* Live-audio snapshot (lock order: g_st.mu, then g_live.mu). */
   pthread_mutex_lock(&g_live.mu);
   bool mic_streaming = g_live.mic_running;
@@ -1528,7 +1961,8 @@ static void status_json_locked(char *out, size_t cap) {
              "{\"ok\":true,\"available\":%s,\"playing\":%s,\"paused\":%s,"
              "\"positionSec\":%.3f,\"durationSec\":%.3f,\"volume\":%d,"
              "\"mixerVolume\":%d,\"mixerMuted\":%s,"
-             "\"track\":{\"path\":\"%s\",\"format\":\"%s\",\"durationSec\":%.3f},"
+             "\"track\":{\"path\":\"%s\",\"format\":\"%s\",\"durationSec\":%.3f,"
+             "\"artworkPath\":\"%s\"},"
              "\"error\":\"%s\","
              "\"micStreaming\":%s,\"micRate\":%d,\"micFrames\":%llu,"
              "\"liveStreaming\":%s,\"liveFrames\":%llu,\"liveUnderruns\":%llu,"
@@ -1539,7 +1973,7 @@ static void status_json_locked(char *out, size_t cap) {
              g_st.playing ? "true" : "false", g_st.paused ? "true" : "false",
              state_position_sec_locked(), state_duration_sec_locked(), g_st.volume,
              mixer_volume, mixer_muted ? "true" : "false",
-             path_esc, g_st.info.format, g_st.info.duration_sec, err_esc,
+             path_esc, g_st.info.format, g_st.info.duration_sec, art_esc, err_esc,
              mic_streaming ? "true" : "false", mic_rate,
              (unsigned long long)mic_frames,
              live_streaming ? "true" : "false",
@@ -1649,6 +2083,9 @@ static void cmd_play(const char *path, char *out, size_t cap) {
     return;
   }
   const audio_format_info_t *info = audio_decoder_info(dec);
+  char artwork_path[1024] = "";
+  if (!is_stream)
+    artwork_for(path, artwork_path, sizeof(artwork_path));
 
   pthread_mutex_lock(&g_st.mu);
   if (!g_st.device_available && g_st.output_mode != 1) {
@@ -1670,6 +2107,7 @@ static void cmd_play(const char *path, char *out, size_t cap) {
     return;
   }
   g_st.path = strdup(path);
+  snprintf(g_st.artwork_path, sizeof(g_st.artwork_path), "%s", artwork_path);
   g_st.info = *info;
   g_st.dec = dec;
   g_st.pcm = pcm;
@@ -2051,18 +2489,23 @@ static void cmd_scan(const char *dir_arg, char *out, size_t cap) {
       if (sep[3] != '\0')
         snprintf(title, sizeof(title), "%s", sep + 3);
     }
-    char path_esc[1024], title_esc[512], artist_esc[512];
+    char artwork_path[1024];
+    artwork_for(full, artwork_path, sizeof(artwork_path));
+    char path_esc[1024], title_esc[512], artist_esc[512], art_esc[1024];
     json_escape_into(path_esc, sizeof(path_esc), full);
     json_escape_into(title_esc, sizeof(title_esc), title);
     json_escape_into(artist_esc, sizeof(artist_esc), artist);
+    json_escape_into(art_esc, sizeof(art_esc), artwork_path);
     if (!first)
       used += (size_t)snprintf(out + used, cap - used, ",");
     first = false;
     used += (size_t)snprintf(
         out + used, cap - used,
         "{\"id\":\"%s\",\"title\":\"%s\",\"artist\":\"%s\",\"album\":\"Local Library\","
-        "\"durationSec\":%.3f,\"path\":\"%s\",\"format\":\"%s\"}",
-        path_esc, title_esc, artist_esc, info.duration_sec, path_esc, info.format);
+        "\"durationSec\":%.3f,\"path\":\"%s\",\"format\":\"%s\","
+        "\"artworkPath\":\"%s\"}",
+        path_esc, title_esc, artist_esc, info.duration_sec, path_esc, info.format,
+        art_esc);
     if (used >= cap - 256)
       break; /* reply buffer guard: truncate the list, never overflow */
   }

@@ -103,6 +103,12 @@ async function main() {
 
   const proc = spawn(BIN, ["--socket", SOCK, "--device", "null"], {
     stdio: ["ignore", "pipe", "pipe"],
+    env: {
+      ...process.env,
+      SEVYN_ART_CACHE_DIR:
+        process.env.SEVYN_ART_CACHE_DIR ||
+        path.join(path.dirname(SOCK), "sevyn-art-cache"),
+    },
   });
   let stderr = "";
   proc.stderr.setEncoding("utf8");
@@ -388,6 +394,145 @@ async function main() {
     m4aTrack && Math.abs(m4aTrack.durationSec - 2) < 0.15,
     `dur ${m4aTrack?.durationSec}`,
   );
+  // --- embedded album art (Kevon, 2026-12-16) -------------------------
+  // Synthesize covered copies of the fixtures (ID3 APIC, FLAC
+  // PICTURE, MP4 covr) with a known 1x1 PNG and prove SCAN extracts
+  // it to the cache byte-for-byte; the bare fixture reports "".
+  {
+    const png = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=",
+      "base64",
+    );
+    const be32 = (n) => {
+      const b = Buffer.alloc(4);
+      b.writeUInt32BE(n);
+      return b;
+    };
+    const synchsafe = (n) =>
+      Buffer.from([(n >> 21) & 0x7f, (n >> 14) & 0x7f, (n >> 7) & 0x7f, n & 0x7f]);
+    const artDir = await fs.mkdtemp(path.join(path.dirname(SOCK), "sevyn-art-"));
+    // MP3: ID3v2.4 APIC (front cover, PNG) + the fixture's audio.
+    const mp3 = await fs.readFile(path.join(FIXTURES, "clip.mp3"));
+    const mp3Audio =
+      mp3.subarray(0, 3).toString() === "ID3"
+        ? mp3.subarray(
+            10 +
+              (((mp3[6] & 0x7f) << 21) |
+                ((mp3[7] & 0x7f) << 14) |
+                ((mp3[8] & 0x7f) << 7) |
+                (mp3[9] & 0x7f)),
+          )
+        : mp3;
+    const apicBody = Buffer.concat([
+      Buffer.from([0]),
+      Buffer.from("image/png\0"),
+      Buffer.from([3]),
+      Buffer.from("\0"),
+      png,
+    ]);
+    const apicFrame = Buffer.concat([
+      Buffer.from("APIC"),
+      synchsafe(apicBody.length),
+      Buffer.from([0, 0]),
+      apicBody,
+    ]);
+    const id3 = Buffer.concat([
+      Buffer.from("ID3"),
+      Buffer.from([4, 0, 0]),
+      synchsafe(apicFrame.length),
+      apicFrame,
+    ]);
+    await fs.writeFile(path.join(artDir, "covered.mp3"), Buffer.concat([id3, mp3Audio]));
+    // FLAC: PICTURE block after STREAMINFO.
+    const flac = await fs.readFile(path.join(FIXTURES, "clip.flac"));
+    const mime = Buffer.from("image/png");
+    const picture = Buffer.concat([
+      be32(3),
+      be32(mime.length),
+      mime,
+      be32(0),
+      be32(1),
+      be32(1),
+      be32(24),
+      be32(0),
+      be32(png.length),
+      png,
+    ]);
+    const picHead = Buffer.from([
+      6,
+      (picture.length >> 16) & 0xff,
+      (picture.length >> 8) & 0xff,
+      picture.length & 0xff,
+    ]);
+    const streamInfoLen = (flac[5] << 16) | (flac[6] << 8) | flac[7];
+    const flacCovered = Buffer.concat([
+      flac.subarray(0, 4 + 4 + streamInfoLen),
+      picHead,
+      picture,
+      flac.subarray(4 + 4 + streamInfoLen),
+    ]);
+    await fs.writeFile(path.join(artDir, "covered.flac"), flacCovered);
+    // M4A: covr/data appended inside moov (moov is the last atom).
+    const m4a = await fs.readFile(path.join(FIXTURES, "clip.m4a"));
+    const atom = (type, body) =>
+      Buffer.concat([be32(body.length + 8), Buffer.from(type), body]);
+    const covr = atom(
+      "udta",
+      atom(
+        "meta",
+        Buffer.concat([
+          Buffer.alloc(4),
+          atom(
+            "ilst",
+            atom("covr", atom("data", Buffer.concat([be32(14), be32(0), png]))),
+          ),
+        ]),
+      ),
+    );
+    let moovAt = -1;
+    for (let o = 0; o + 8 <= m4a.length;) {
+      const size = m4a.readUInt32BE(o);
+      if (m4a.subarray(o + 4, o + 8).toString() === "moov") moovAt = o;
+      if (size <= 0) break;
+      o += size;
+    }
+    const m4aCovered = Buffer.concat([m4a, covr]);
+    m4aCovered.writeUInt32BE(m4a.readUInt32BE(moovAt) + covr.length, moovAt);
+    await fs.writeFile(path.join(artDir, "covered.m4a"), m4aCovered);
+    await fs.copyFile(path.join(FIXTURES, "clip.mp3"), path.join(artDir, "bare.mp3"));
+
+    const artScan = await cmd(`SCAN ${artDir}`);
+    const byName = Object.fromEntries(
+      (artScan.tracks || []).map((t) => [path.basename(t.path), t]),
+    );
+    for (const name of ["covered.mp3", "covered.flac", "covered.m4a"]) {
+      const t = byName[name];
+      const cached =
+        t && t.artworkPath ? await fs.readFile(t.artworkPath).catch(() => null) : null;
+      check(
+        `scan art: ${name} embedded cover extracted byte-for-byte`,
+        cached !== null && cached.equals(png),
+        t ? t.artworkPath : "track missing",
+      );
+    }
+    check(
+      "scan art: bare file reports no artwork",
+      byName["bare.mp3"] !== undefined && byName["bare.mp3"].artworkPath === "",
+      JSON.stringify(byName["bare.mp3"]?.artworkPath),
+    );
+    const played = await cmd(`PLAY ${path.join(artDir, "covered.mp3")}`);
+    check(
+      "play art: STATUS track carries the cover",
+      played.ok &&
+        played.track &&
+        typeof played.track.artworkPath === "string" &&
+        played.track.artworkPath.endsWith(".png"),
+      JSON.stringify(played.track?.artworkPath),
+    );
+    await cmd("STOP");
+    await fs.rm(artDir, { recursive: true, force: true });
+  }
+
   const scanMissing = await cmd("SCAN /data/does-not-exist-dir");
   check(
     "scan missing dir: clean not-found",

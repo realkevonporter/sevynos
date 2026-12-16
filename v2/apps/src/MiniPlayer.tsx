@@ -398,7 +398,7 @@ export function MiniPlayer(): React.ReactElement {
         style={{ height: ART_SIZE, flexDirection: "row", alignItems: "center" }}
       >
         {current !== null ? (
-          albumArt(current.album + "\n" + current.artist, ART_SIZE)
+          albumArt(current.album + "\n" + current.artist, ART_SIZE, current.artworkPath)
         ) : (
           <View
             style={{

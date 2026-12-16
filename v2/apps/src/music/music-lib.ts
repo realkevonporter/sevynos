@@ -65,6 +65,7 @@ export function trackFromPath(path: string): Track {
     durationSec: 0,
     path,
     format: formatOf(path),
+    artworkPath: "",
   };
 }
 
@@ -88,6 +89,9 @@ export interface Album {
   title: string;
   artist: string;
   rows: Track[];
+  /** First embedded cover among the album's tracks ("" = none,
+   * the tile stays generated art). */
+  artworkPath: string;
 }
 
 /** Group the tracks by artist or album, first-seen order. */
@@ -111,8 +115,18 @@ export function albumsOf(list: Track[]): Album[] {
   for (const t of list) {
     const key = t.album + "\n" + t.artist;
     const found = albums.find((a) => a.key === key);
-    if (found !== undefined) found.rows.push(t);
-    else albums.push({ key, title: t.album, artist: t.artist, rows: [t] });
+    if (found !== undefined) {
+      found.rows.push(t);
+      if (found.artworkPath === "" && t.artworkPath !== "")
+        found.artworkPath = t.artworkPath;
+    } else
+      albums.push({
+        key,
+        title: t.album,
+        artist: t.artist,
+        rows: [t],
+        artworkPath: t.artworkPath,
+      });
   }
   return albums;
 }

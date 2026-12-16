@@ -83,6 +83,9 @@ function trackFromDaemon(raw, fallbackDurationSec) {
     durationSec,
     path,
     format,
+    // Cached embedded cover from the daemon scan ("" = no cover,
+    // the app shows its generated tile).
+    artworkPath: typeof raw.artworkPath === "string" ? raw.artworkPath : "",
   };
 }
 
