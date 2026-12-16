@@ -13247,6 +13247,68 @@ static int wifi_find_network_id(const char *iface, const char *ssid,
     return found;
 }
 
+/* Defined with cmd_net_wifi_status below; the scan gate reads
+ * wpa_state through it. */
+static int wpa_status_field_into(const char *out, const char *key,
+                                 char *buf, size_t cap);
+
+/* wpa_state values that mean a connect attempt is in flight.
+ * Automatic scanning (Kevon 2026-12-15: a network in range must
+ * appear in the list without a manual scan) must never scan in
+ * one of these — a scan mid-handshake fights the association,
+ * and a saved network retrying on its own (Jamaica's M3 stall)
+ * is exactly the state that made the next connect fail. The UI
+ * surfaces check the same list first so they can stay silent;
+ * this CLI gate is the authority for every caller. */
+static int wifi_state_is_connecting(const char *state)
+{
+    return strcmp(state, "AUTHENTICATING") == 0 ||
+           strcmp(state, "ASSOCIATING") == 0 ||
+           strcmp(state, "ASSOCIATED") == 0 ||
+           strcmp(state, "4WAY_HANDSHAKE") == 0 ||
+           strcmp(state, "GROUP_HANDSHAKE") == 0;
+}
+
+/* One scan at a time, across every surface: Settings, the tray
+ * menu and onboarding all auto-refresh now, and two overlapping
+ * `sevyn net wifi scan` processes would issue concurrent wpa_cli
+ * scans (the second earns FAIL-BUSY and, before this gate, read
+ * stale scan_results as if fresh). Nonblocking flock on
+ * /run/sevyn-wifi-scan.lock (SEVYN_NET_LOCK_DIR is the DHCP
+ * lock's test hook, reused): the loser fails fast with a busy
+ * error its caller treats as "keep the list, retry on the
+ * backoff" — it never queues a second scan behind the first.
+ * The fd is deliberately kept open until process exit (the
+ * kernel releases the flock then, crash included) and is
+ * O_CLOEXEC so the wpa_cli child cannot inherit and outlive it.
+ * Best effort: if the lock file cannot be opened, the scan
+ * proceeds — the connect-state and FAIL-BUSY gates below still
+ * protect the supplicant, and a scan must not break because
+ * /run is odd. Returns 1 to proceed, 0 when another scan holds
+ * the lock (reason printed). */
+static int wifi_scan_lock_try(void)
+{
+    char path[512];
+    if (snprintf(path, sizeof(path), "%s/sevyn-wifi-scan.lock",
+                 env_or("SEVYN_NET_LOCK_DIR", "/run")) >=
+        (int)sizeof(path))
+        return 1;
+    int fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0644);
+    if (fd < 0)
+        return 1;
+    if (flock(fd, LOCK_EX | LOCK_NB) == 0)
+        return 1; /* fd stays open: exit releases the lock */
+    if (errno == EWOULDBLOCK) {
+        fprintf(stderr,
+                "error: wifi scan already in progress — keeping "
+                "the current list; try again in a moment\n");
+        close(fd);
+        return 0;
+    }
+    close(fd);
+    return 1;
+}
+
 static int cmd_net_wifi_scan(void)
 {
     char iface[IFNAMSIZ] = "";
@@ -13260,16 +13322,67 @@ static int cmd_net_wifi_scan(void)
     }
     if (wifi_ensure_supplicant(iface) != 0)
         return 1;
+    if (!wifi_scan_lock_try())
+        return 1;
+    /* Never scan during an active connect (see
+     * wifi_state_is_connecting). Deferring is silent in the UI:
+     * the list already shown stays, and the next automatic
+     * refresh lands after the attempt settles. Nothing here
+     * disconnects or otherwise disturbs the attempt — a scan
+     * must never quiesce a retrying saved network. */
     char *out = NULL;
-    if (wpa_cli(iface, &out, (const char *[]){"scan", NULL}) != 0) {
+    if (wpa_cli(iface, &out, (const char *[]){"status", NULL}) == 0 &&
+        out) {
+        char state[64] = "";
+        wpa_status_field_into(out, "wpa_state", state, sizeof(state));
+        if (wifi_state_is_connecting(state)) {
+            fprintf(stderr,
+                    "error: wifi scan deferred — a connection is "
+                    "in progress (%s); keeping the current list\n",
+                    state);
+            free(out);
+            return 1;
+        }
+    }
+    free(out);
+    out = NULL;
+    /* The reply matters, not just the exit code (wpa_cli exits 0
+     * on a FAIL reply — see wpa_cli_ok). FAIL-BUSY means the
+     * supplicant is busy (scanning already, or retrying a failed
+     * network): reading scan_results anyway would present stale
+     * results as a fresh list — the xfinitywifi-after-Jamaica
+     * trap — so fail honestly and let the caller back off. */
+    if (wpa_cli(iface, &out, (const char *[]){"scan", NULL}) != 0 ||
+        !out || strncmp(out, "OK", 2) != 0) {
+        if (out && strncmp(out, "FAIL-BUSY", 9) == 0)
+            fprintf(stderr,
+                    "error: wifi scan busy — the supplicant is "
+                    "busy (FAIL-BUSY); keeping the current list, "
+                    "try again in a moment\n");
+        else
+            fprintf(stderr, "error: scan failed: %s\n",
+                    out && out[0] ? out : "no reply");
         free(out);
-        fprintf(stderr, "error: scan failed\n");
         return 1;
     }
     free(out);
     out = NULL;
-    sleep(3);
-    if (wpa_cli(iface, &out, (const char *[]){"scan_results", NULL}) != 0) {
+    /* SEVYN_WIFI_SCAN_WAIT_S is a test hook (the
+     * SEVYN_WIFI_CONNECT_WAIT_S pattern); unset in the image,
+     * where the scan needs its ~3 s across all channels. */
+    int scan_wait_s = 3;
+    const char *wait_env = getenv("SEVYN_WIFI_SCAN_WAIT_S");
+    if (wait_env && wait_env[0]) {
+        scan_wait_s = atoi(wait_env);
+        if (scan_wait_s < 0)
+            scan_wait_s = 0;
+        if (scan_wait_s > 10)
+            scan_wait_s = 10;
+    }
+    if (scan_wait_s > 0)
+        sleep((unsigned)scan_wait_s);
+    if (wpa_cli(iface, &out, (const char *[]){"scan_results", NULL}) != 0 ||
+        !out || strncmp(out, "FAIL", 4) == 0) {
         free(out);
         fprintf(stderr, "error: scan_results failed\n");
         return 1;
