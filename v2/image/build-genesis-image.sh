@@ -2913,10 +2913,16 @@ echo "M5 init: $WIFI"
 # list and launches; the harness drives it over /dev/ttyS2.
 /usr/local/bin/sevyn-appd &
 # Mount daemon: watches for removable USB sticks and mounts them under
-# /media/<label> so Files lists them. Starts after the udevd settle
-# above, so /sys/block is populated; its log goes to /data/logs/
-# mountd.log — /data is the persistent data disk, so the log survives
-# a reboot/poweroff (a /tmp log would be destroyed with the guest).
+# /media/<label> so Files lists them. It never automounts the boot
+# disk (named by the /run/sevyn-boot-mode marker written above) or
+# SEVYNESP/SEVYN_DATA partitions — automounting the boot stick's ESP
+# read-write made the installer's read-only mount fail EBUSY, and
+# automounting SEVYN_DATA would break Try mode's writes-nothing
+# promise. Starts after the udevd settle above, so /sys/block is
+# populated; its log goes to /data/logs/mountd.log — /data is the
+# persistent data disk, so the log survives a reboot/poweroff (a
+# /tmp log would be destroyed with the guest); in live Try/Install
+# sessions /data is tmpfs, so the log writes nothing to any disk.
 mkdir -p /media /data/logs
 /usr/local/bin/sevyn-mountd >/data/logs/mountd.log 2>&1 &
 echo "M7 init: mountd started @ $(cut -d" " -f1 /proc/uptime)s"
