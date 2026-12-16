@@ -195,6 +195,23 @@ export function q(s: string): string {
   return '"' + s.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
 }
 
+// The connect failure line to show the user. The CLI may print a
+// "note: ... retrying once ..." line before the final verdict
+// (Jamaica M3 stall, 2026-12-15: the Join dialog showed only that
+// note — the first line — and hid why the retry also failed).
+// Prefer the LAST "error:" line; otherwise the last non-empty
+// line; otherwise the caller's fallback.
+export function wifiConnectError(out: string, fallback: string): string {
+  const lines = out
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (lines[i].startsWith("error:")) return lines[i];
+  }
+  return lines.length > 0 ? lines[lines.length - 1] : fallback;
+}
+
 // Split an execAsync result ("<exit-code>\n<output>") into its
 // code and output.
 export function execResult(raw: string): { code: number; out: string } {

@@ -27,8 +27,18 @@ Scenarios:
   auth-reject     CTRL-EVENT-AUTH-REJECT status 13 -> refused
                   authentication, password not tested
   m3-stall-retry  transitional, M3 arrives then IGTK install
-                  fails -> retry ONCE plain WPA-PSK/PMF-off,
-                  connects (password was accepted at M3)
+                  fails -> retry ONCE plain WPA-PSK/PMF-off with
+                  group_mgmt reset to the 128-bit pair and
+                  CCMP-only pairwise/group, connects (password
+                  was accepted at M3)
+  m3-stall-retry-fails
+                  same, but the plain retry also stalls at M3
+                  -> final error line after the retry note
+  group-mgmt cap  group_mgmt is capped to the BIP ciphers the
+                  driver claims via `iw phy info`; no iw answer
+                  falls back to AES-128-CMAC BIP-GMAC-128, a
+                  driver claiming the 256-bit variants keeps
+                  them (pure WPA3 stays joinable)
   m3-stall-wpa3   pure WPA3, M3 + IGTK failure -> named IGTK
                   error, NO plain-PSK downgrade retry
   transitional    Jamaica scan is WPA2-PSK+WPA3-SAE -> profile
@@ -163,6 +173,12 @@ elif cmd == "select_network":
             "wlan0: WPA: Failed to configure IGTK to the driver",
             "wlan0: CTRL-EVENT-DISCONNECTED bssid=fa:d0:0e:02:cc:f5 reason=1",
         ] if nsel == 1 else [],
+        "m3-stall-retry-fails": [
+            "wlan0: WPA: RX message 1 of 4-Way Handshake from fa:d0:0e:02:cc:f5 (ver=2)",
+            "wlan0: WPA: RX message 3 of 4-Way Handshake from fa:d0:0e:02:cc:f5 (ver=2)",
+            "wlan0: WPA: Failed to configure IGTK to the driver",
+            "wlan0: CTRL-EVENT-DISCONNECTED bssid=fa:d0:0e:02:cc:f5 reason=1",
+        ],
         "m3-stall-wpa3": [
             "wlan0: WPA: RX message 1 of 4-Way Handshake from fa:d0:0e:02:cc:f5 (ver=2)",
             "wlan0: WPA: RX message 3 of 4-Way Handshake from fa:d0:0e:02:cc:f5 (ver=2)",
@@ -208,6 +224,7 @@ elif cmd == "status":
             "auth-reject": "AUTHENTICATING",
             "m3-stall-wpa3": "4WAY_HANDSHAKE",
             "m3-stall-retry": "COMPLETED" if st == "sel:2" else "4WAY_HANDSHAKE",
+            "m3-stall-retry-fails": "4WAY_HANDSHAKE",
             "wpa2": "COMPLETED",
             "stored-psk-no-sae": "COMPLETED",
             "stored-psk-sae": "COMPLETED",
@@ -221,6 +238,25 @@ elif cmd == "status":
         print("wpa_state=DISCONNECTED")
 else:
     print("OK")
+"""
+
+
+MOCK_IW = r"""#!/usr/bin/env python3
+import os, sys
+mode = os.environ.get("MOCK_IW_MODE", "fail")
+if mode == "fail":
+    sys.exit(1)
+print("Wiphy phy0")
+print("\tSupported Ciphers:")
+print("\t\t* WEP40 (00-0f-ac:1)")
+print("\t\t* CCMP-128 (00-0f-ac:4)")
+print("\t\t* BIP-CMAC-128 (00-0f-ac:6)")
+print("\t\t* GCMP-128 (00-0f-ac:8)")
+print("\t\t* BIP-GMAC-128 (00-0f-ac:11)")
+if mode == "256":
+    print("\t\t* BIP-GMAC-256 (00-0f-ac:12)")
+    print("\t\t* BIP-CMAC-256 (00-0f-ac:13)")
+print("\tAvailable Antennas: TX 0 RX 0")
 """
 
 
@@ -257,12 +293,17 @@ def main():
     mock = os.path.join(tmp, "wpa_cli")
     Path(mock).write_text(MOCK_WPA_CLI)
     os.chmod(mock, 0o755)
+    mock_iw = os.path.join(tmp, "iw")
+    Path(mock_iw).write_text(MOCK_IW)
+    os.chmod(mock_iw, 0o755)
     mock_dhcp = os.path.join(tmp, "udhcpc")
     Path(mock_dhcp).write_text(MOCK_UDHCPC)
     os.chmod(mock_dhcp, 0o755)
     dhcp_calls = os.path.join(tmp, "dhcp-calls.txt")
     net_tree = os.path.join(tmp, "net")
     os.makedirs(os.path.join(net_tree, "wlan0", "wireless"))
+    os.makedirs(os.path.join(net_tree, "wlan0", "phy80211"))
+    Path(net_tree, "wlan0", "phy80211", "name").write_text("phy0\n")
     Path(net_tree, "wlan0", "carrier").write_text("1\n")
     os.makedirs(os.path.join(net_tree, "eth0"))
     Path(net_tree, "eth0", "carrier").write_text("1\n")
@@ -280,7 +321,7 @@ def main():
     state_file = os.path.join(tmp, "mock-state.txt")
 
     def connect(scenario, ssid="Jamaica", psk="test-password-123",
-                dhcp_mode="success"):
+                dhcp_mode="success", iw_mode="fail"):
         # Fresh log per attempt, seeded with a stale line from a
         # PREVIOUS attempt: its disconnect reason must not leak
         # into this attempt's verdict (the CLI snapshots the log
@@ -305,6 +346,8 @@ def main():
             "MOCK_WIFI_CALLS": calls,
             "MOCK_WIFI_STATE_FILE": state_file,
             "SEVYN_UDHCPC": mock_dhcp,
+            "SEVYN_IW": mock_iw,
+            "MOCK_IW_MODE": iw_mode,
             "MOCK_DHCP_MODE": dhcp_mode,
             "MOCK_DHCP_CALLS": dhcp_calls,
             "SEVYN_NET_LOCK_DIR": lock_dir,
@@ -395,9 +438,27 @@ def main():
           any("pairwise CCMP GCMP TKIP" in c for c in tcalls)
           and any("group CCMP GCMP TKIP" in c for c in tcalls),
           str(tcalls))
-    check("transitional sets group_mgmt all BIP variants",
-          any("group_mgmt AES-128-CMAC BIP-GMAC-128 BIP-GMAC-256 BIP-CMAC-256" in c
-              for c in tcalls), str(tcalls))
+    check("transitional caps group_mgmt to 128-bit BIP without iw",
+          any(c.endswith("group_mgmt AES-128-CMAC BIP-GMAC-128")
+              for c in tcalls)
+          and not any("256" in c for c in tcalls), str(tcalls))
+
+    # Driver claiming only 128-bit BIP: same cap, from iw.
+    rc, out = connect("wrong-password", iw_mode="128")
+    icalls = read_calls()
+    check("iw 128-only driver caps group_mgmt to 128-bit BIP",
+          any(c.endswith("group_mgmt AES-128-CMAC BIP-GMAC-128")
+              for c in icalls)
+          and not any("BIP-GMAC-256" in c or "BIP-CMAC-256" in c
+                      for c in icalls), str(icalls))
+
+    # Driver claiming the 256-bit variants keeps them.
+    rc, out = connect("wrong-password", iw_mode="256")
+    icalls = read_calls()
+    check("iw 256-capable driver keeps all BIP variants",
+          any("group_mgmt AES-128-CMAC BIP-GMAC-128 "
+              "BIP-GMAC-256 BIP-CMAC-256" in c for c in icalls),
+          str(icalls))
     check("transitional sets sae_password alongside psk",
           any('sae_password "test-password-123"' in c for c in tcalls)
           and any('psk "test-password-123"' in c for c in tcalls),
@@ -434,7 +495,7 @@ def main():
     check("auth-reject named with status code",
           "refused authentication (status 13)" in out, out)
 
-    rc, out = connect("m3-stall-retry")
+    rc, out = connect("m3-stall-retry", iw_mode="256")
     mcalls = read_calls()
     check("m3 stall retry connects", rc == 0, out)
     check("m3 stall retry reported connected",
@@ -447,12 +508,39 @@ def main():
           and any("ieee80211w 0" in c for c in mcalls), str(mcalls))
     check("m3 stall retry is explained",
           "reached message 3" in out and "retrying once" in out, out)
+    check("m3 stall retry resets group_mgmt to 128-bit BIP",
+          any(c.endswith("group_mgmt AES-128-CMAC BIP-GMAC-128")
+              for c in mcalls), str(mcalls))
+    check("m3 stall retry is CCMP-only pairwise/group",
+          any(c.endswith("pairwise CCMP") for c in mcalls)
+          and any(c.endswith("group CCMP") for c in mcalls),
+          str(mcalls))
 
-    rc, out = connect("m3-stall-wpa3")
+    rc, out = connect("m3-stall-retry-fails", iw_mode="256")
+    fcalls = read_calls()
+    check("m3 stall retry-fails fails", rc != 0, out)
+    check("m3 stall retry-fails retried exactly once",
+          sum("select_network" in c for c in fcalls) == 2,
+          str(fcalls))
+    check("m3 stall retry-fails shows final error after note",
+          "retrying once" in out
+          and out.rindex("error:") > out.index("retrying once")
+          and "IGTK" in out[out.rindex("error:"):], out)
+    check("m3 stall retry-fails reset plain profile",
+          any(c.endswith("group_mgmt AES-128-CMAC BIP-GMAC-128")
+              for c in fcalls)
+          and any(c.endswith("pairwise CCMP") for c in fcalls)
+          and any(c.endswith("group CCMP") for c in fcalls),
+          str(fcalls))
+
+    rc, out = connect("m3-stall-wpa3", iw_mode="256")
     wcalls2 = read_calls()
     check("m3 stall wpa3 fails", rc != 0, out)
     check("m3 stall wpa3 names IGTK, password accepted",
           "IGTK" in out and "password was accepted" in out, out)
+    check("m3 stall wpa3 keeps 256-bit BIP on capable driver",
+          any("BIP-GMAC-256" in c and "BIP-CMAC-256" in c
+              for c in wcalls2), str(wcalls2))
     check("m3 stall wpa3 never downgrades to plain PSK",
           sum("select_network" in c for c in wcalls2) == 1
           and not any(c.endswith("key_mgmt WPA-PSK") for c in wcalls2),

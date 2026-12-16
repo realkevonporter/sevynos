@@ -9,7 +9,7 @@
 // password must never reach the CLI — a password-less connect to
 // a secured network used to save an OPEN entry for the SSID and
 // trap every later attempt). The shell connects via execAsync and
-// shows the CLI's error (first line) in the dialog when it fails,
+// shows the CLI's final error line in the dialog when it fails,
 // so the user can retry.
 
 import * as React from "react";
