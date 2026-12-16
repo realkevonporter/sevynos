@@ -174,6 +174,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
@@ -11373,6 +11374,23 @@ static int cmd_net_status(void)
     printf("gateway: %s\n", gw[0] ? gw : "none");
     printf("dns: %s\n", dns[0] ? dns : "none");
     printf("wifi: %s\n", wifi);
+    /* E4: the wired link monitor is supervised by init and publishes
+     * its pid; report liveness so a silently dead monitor (which
+     * reverts cable-after-boot to pre-#616 behaviour) is visible. */
+    {
+        const char *pid_path =
+            env_or("SEVYN_NET_MONITOR_PID", "/run/sevyn-net-monitor.pid");
+        FILE *pf = fopen(pid_path, "r");
+        long mpid = 0;
+        if (pf) {
+            if (fscanf(pf, "%ld", &mpid) != 1)
+                mpid = 0;
+            fclose(pf);
+        }
+        printf("net-monitor: %s\n",
+               mpid > 1 && kill((pid_t)mpid, 0) == 0 ? "running"
+                                                      : "not running");
+    }
     return 0;
 }
 
@@ -13290,17 +13308,24 @@ static int cmd_net_wifi_status(void)
     return 0;
 }
 
-/* Does the saved network <id> already hold a PSK? `get_network <id>
- * psk` prints the stored (quoted) psk, or FAIL when none is set. */
-static int wifi_network_has_psk(const char *iface, const char *id)
+/* Does the saved network <id> already hold <field>? `get_network
+ * <id> <field>` prints the stored (quoted) value, or FAIL when
+ * none is set. */
+static int wifi_network_has_field(const char *iface, const char *id,
+                                  const char *field)
 {
     char *out = NULL;
     int rc = wpa_cli(iface, &out,
-                     (const char *[]){"get_network", id, "psk", NULL});
+                     (const char *[]){"get_network", id, field, NULL});
     int has = rc == 0 && out && out[0] != '\0' &&
               strncmp(out, "FAIL", 4) != 0;
     free(out);
     return has;
+}
+
+static int wifi_network_has_psk(const char *iface, const char *id)
+{
+    return wifi_network_has_field(iface, id, "psk");
 }
 
 /* One connect attempt's evidence, gathered while waiting.
@@ -13505,6 +13530,91 @@ static void wifi_disconnect_quiet(const char *iface)
     free(out);
 }
 
+/* Per-interface DHCP lock (E1): connect, wired renew, resume and
+ * init's link monitor can all start a lease round on the same
+ * interface at once, and two udhcpc rounds race on the address /
+ * resolv.conf the script writes. Serialize rounds per interface
+ * with flock() on /run/sevyn-net-<iface>.lock — the kernel
+ * releases it when the holder dies, so a crashed round never
+ * wedges the interface. Bounded wait: nonblocking retries for
+ * ~10 s (a round is two udhcpc tries at -t 5), then an honest
+ * error instead of queueing forever behind a stuck holder.
+ * SEVYN_NET_LOCK_DIR / SEVYN_NET_LOCK_WAIT_S are test hooks;
+ * unset in the image. The fd is O_CLOEXEC so the udhcpc child
+ * does not inherit (and outlive) the lock. Returns 0 with the
+ * lock fd in *fd_out, -1 with the reason printed. */
+static int dhcp_lock_acquire(const char *iface, int *fd_out)
+{
+    char safe[IFNAMSIZ];
+    size_t n = strlen(iface);
+    if (n == 0 || n >= sizeof(safe)) {
+        fprintf(stderr, "error: bad interface name %s\n", iface);
+        return -1;
+    }
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)iface[i];
+        safe[i] = (isalnum(c) || c == '_' || c == '-') ? (char)c : '_';
+    }
+    safe[n] = '\0';
+    char path[512];
+    if (snprintf(path, sizeof(path), "%s/sevyn-net-%s.lock",
+                 env_or("SEVYN_NET_LOCK_DIR", "/run"), safe) >=
+        (int)sizeof(path)) {
+        fprintf(stderr, "error: DHCP lock path too long for %s\n",
+                iface);
+        return -1;
+    }
+    int fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        fprintf(stderr,
+                "error: cannot open DHCP lock %s (%s) — not "
+                "starting an unserialized lease round on %s\n",
+                path, strerror(errno), iface);
+        return -1;
+    }
+    int wait_s = 10;
+    const char *override = getenv("SEVYN_NET_LOCK_WAIT_S");
+    if (override && override[0]) {
+        wait_s = atoi(override);
+        if (wait_s < 0)
+            wait_s = 0;
+        if (wait_s > 60)
+            wait_s = 60;
+    }
+    struct timespec deadline;
+    clock_gettime(CLOCK_MONOTONIC, &deadline);
+    deadline.tv_sec += wait_s;
+    for (;;) {
+        if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
+            *fd_out = fd;
+            return 0;
+        }
+        if (errno != EWOULDBLOCK && errno != EINTR) {
+            fprintf(stderr,
+                    "error: cannot lock %s (%s) — not starting an "
+                    "unserialized lease round on %s\n",
+                    path, strerror(errno), iface);
+            close(fd);
+            return -1;
+        }
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if (now.tv_sec > deadline.tv_sec ||
+            (now.tv_sec == deadline.tv_sec &&
+             now.tv_nsec >= deadline.tv_nsec)) {
+            fprintf(stderr,
+                    "error: another DHCP round on %s is still "
+                    "running after %d s — not starting a second "
+                    "one; retry in a moment\n",
+                    iface, wait_s);
+            close(fd);
+            return -1;
+        }
+        struct timespec pause_ts = {0, 100000000};
+        nanosleep(&pause_ts, NULL);
+    }
+}
+
 /* One DHCP lease attempt round on <iface> (udhcpc, retried once):
  * association alone gives no address, and a no-lease udhcpc used
  * to be reported as "connected / address: none" success
@@ -13513,10 +13623,15 @@ static void wifi_disconnect_quiet(const char *iface)
  * once (a single discover round can lose to a slow AP), then
  * report the failure honestly. SEVYN_UDHCPC is a test hook (the
  * SEVYN_WPA_CLI pattern); unset in the image. Returns 0 on a
- * lease, the udhcpc exit code otherwise. Shared by the connect
- * path and `sevyn net resume` (post-suspend lease renewal). */
+ * lease, the udhcpc exit code otherwise, -1 when the per-iface
+ * lock could not be taken (reason already printed). Shared by
+ * the connect path, wired renew and `sevyn net resume`
+ * (post-suspend lease renewal) — every caller gets the lock. */
 static int dhcp_renew_iface(const char *iface)
 {
+    int lock_fd = -1;
+    if (dhcp_lock_acquire(iface, &lock_fd) != 0)
+        return -1;
     int dhcp_rc = -1;
     for (int attempt_dhcp = 0; attempt_dhcp < 2 && dhcp_rc != 0;
          attempt_dhcp++) {
@@ -13549,6 +13664,7 @@ static int dhcp_renew_iface(const char *iface)
         }
         free(dhcp_out);
     }
+    close(lock_fd); /* releases the flock */
     return dhcp_rc;
 }
 
@@ -13685,6 +13801,57 @@ static int wired_wait_carrier(const char *iface)
     return carrier;
 }
 
+/* Is <iface> really a wired interface (E5)? An explicit
+ * `net wired renew wlan0` (or lo) used to run DHCP on it anyway
+ * and report a "wired" lease. Loopback and anything with a
+ * wireless/ sysfs dir are refused by name; when the ARPHRD type
+ * is readable it must be ethernet (1). An unreadable type does
+ * not refuse — some drivers/virtual devices do not publish it,
+ * and the name+wireless checks already passed. Returns 0 when
+ * wired, -1 with the reason printed. SEVYN_SYS_CLASS_NET is the
+ * test hook, same as iface_carrier/wired_iface. */
+static int iface_require_wired(const char *iface)
+{
+    if (strcmp(iface, "lo") == 0) {
+        fprintf(stderr,
+                "error: %s is the loopback interface, not a wired "
+                "interface — `sevyn net wired renew` needs an "
+                "ethernet interface\n",
+                iface);
+        return -1;
+    }
+    char path[512];
+    snprintf(path, sizeof(path), "%s/%s/wireless",
+             env_or("SEVYN_SYS_CLASS_NET", "/sys/class/net"), iface);
+    struct stat st;
+    if (stat(path, &st) == 0) {
+        fprintf(stderr,
+                "error: %s is a wireless interface, not wired — "
+                "use `sevyn net wifi connect` for it\n",
+                iface);
+        return -1;
+    }
+    snprintf(path, sizeof(path), "%s/%s/type",
+             env_or("SEVYN_SYS_CLASS_NET", "/sys/class/net"), iface);
+    char *type = read_file_cap(path, 32);
+    if (type) {
+        size_t n = strlen(type);
+        while (n > 0 && (type[n - 1] == '\r' || type[n - 1] == '\t'))
+            type[--n] = '\0';
+        int ethernet = strcmp(type, "1") == 0;
+        if (!ethernet)
+            fprintf(stderr,
+                    "error: %s is not an ethernet interface "
+                    "(sysfs type %s) — `sevyn net wired renew` "
+                    "needs a wired interface\n",
+                    iface, type[0] ? type : "?");
+        free(type);
+        if (!ethernet)
+            return -1;
+    }
+    return 0;
+}
+
 /* `sevyn net wired renew [iface]` — DHCP on the wired interface
  * now. Plain verdicts: no wired hardware, no carrier (cable /
  * router LAN port), no lease, or the leased address. */
@@ -13692,11 +13859,13 @@ static int cmd_net_wired_renew(const char *want)
 {
     char iface[IFNAMSIZ] = "";
     if (want) {
-        if (strlen(want) >= sizeof(iface) ||
+        if (strlen(want) >= sizeof(iface) || strchr(want, '/') ||
             iface_carrier(want) < 0) {
             fprintf(stderr, "error: no such interface %s\n", want);
             return 1;
         }
+        if (iface_require_wired(want) != 0)
+            return 1;
         snprintf(iface, sizeof(iface), "%s", want);
     } else if (!wired_iface(iface, sizeof(iface))) {
         printf("wired: unavailable (no wired interface)\n");
@@ -13723,7 +13892,7 @@ static int cmd_net_wired_renew(const char *want)
     int dhcp_rc = dhcp_renew_iface(iface);
     if (dhcp_rc != 0) {
         fprintf(stderr,
-                "error: DHCP on %s got no lease (udhcpc exit %d "
+                "error: DHCP on %s got no lease (DHCP exit %d "
                 "after retry) — carrier is up, so check the "
                 "router/DHCP server on that port\n",
                 iface, dhcp_rc);
@@ -13920,7 +14089,20 @@ static int cmd_net_wifi_connect(int argc, char **argv)
      * out. The stored PSK is simply not used for open networks. */
     int open_network = strcmp(akm, "open") == 0;
     int use_psk = !open_network && (psk || stored_psk);
-    int offer_sae = use_psk && strcmp(akm, "wpa2") != 0;
+    /* W4: only offer SAE when a sae_password will actually be in
+     * place — set below from a password argument, or already
+     * stamped on the saved entry. A stored-PSK reconnect whose
+     * entry predates sae_password stamping used to offer an SAE
+     * half with nothing to authenticate with; fall back to plain
+     * WPA-PSK (the AKM a transitional AP also advertises)
+     * instead. Re-entering the password stamps sae_password and
+     * restores the SAE offer. */
+    int stored_sae = saved && !psk && use_psk &&
+                     strcmp(akm, "wpa2") != 0 &&
+                     wifi_network_has_field(iface, id,
+                                            "sae_password");
+    int offer_sae = use_psk && strcmp(akm, "wpa2") != 0 &&
+                    (psk || stored_sae);
     const char *key_mgmt =
         offer_sae ? "WPA-PSK SAE" : use_psk ? "WPA-PSK" : "NONE";
     if (wpa_cli_ok(iface, "set key_mgmt",
@@ -14169,7 +14351,7 @@ static int cmd_net_wifi_connect(int argc, char **argv)
         cmd_net_announce();
         fprintf(stderr,
                 "error: associated with %s but DHCP got no lease "
-                "(udhcpc exit %d after retry) — no address, not "
+                "(DHCP exit %d after retry) — no address, not "
                 "connected\n",
                 ssid, dhcp_rc);
         return 1;
@@ -14459,22 +14641,77 @@ static int b43_chip_slot(char *slot, size_t cap)
     closedir(d);
     return found;
 }
+/* W1: "installed" means a COMPLETE extraction, not any stray
+ * .fw file. A cutter run interrupted halfway (power loss, kill)
+ * used to leave one .fw behind and every later status/install
+ * reported firmware installed while b43 still could not load.
+ * The sentinel is written only after extraction succeeds and
+ * the required file(s) are present in the staging dir, and the
+ * staging dir is renamed into place whole — so the live dir is
+ * either the old complete set or the new complete set, never a
+ * partial one. Required set: ucode29_mimo.fw is the file the
+ * BCM4331 (core rev 29) load is known to need (the test
+ * fixture's cutter output); the sentinel additionally proves
+ * the cutter ran to completion over the whole package. */
+#define B43_SENTINEL ".sevyn-b43-installed"
+static const char *const B43_REQUIRED_FW[] = {"ucode29_mimo.fw", NULL};
+
+static int b43_file_nonempty(const char *path)
+{
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISREG(st.st_mode) &&
+           st.st_size > 0;
+}
+
+static int b43_dir_complete(const char *dir)
+{
+    char path[1200];
+    snprintf(path, sizeof(path), "%s/%s", dir, B43_SENTINEL);
+    if (!b43_file_nonempty(path))
+        return 0;
+    for (int i = 0; B43_REQUIRED_FW[i]; i++) {
+        snprintf(path, sizeof(path), "%s/%s", dir,
+                 B43_REQUIRED_FW[i]);
+        if (!b43_file_nonempty(path))
+            return 0;
+    }
+    return 1;
+}
+
 static int b43_firmware_installed(void)
 {
-    DIR *d = opendir(b43_fw_dir());
+    return b43_dir_complete(b43_fw_dir());
+}
+
+/* Recursive remove for the staging/old firmware dirs (never
+ * follows symlinks). Best-effort: returns -1 if anything
+ * survived. */
+static int b43_remove_tree(const char *path)
+{
+    struct stat st;
+    if (lstat(path, &st) != 0)
+        return errno == ENOENT ? 0 : -1;
+    if (!S_ISDIR(st.st_mode))
+        return unlink(path) == 0 ? 0 : -1;
+    DIR *d = opendir(path);
     if (!d)
-        return 0;
+        return -1;
+    int rc = 0;
     struct dirent *e;
-    int found = 0;
     while ((e = readdir(d)) != NULL) {
-        size_t n = strlen(e->d_name);
-        if (n > 3 && strcmp(e->d_name + n - 3, ".fw") == 0) {
-            found = 1;
-            break;
-        }
+        if (strcmp(e->d_name, ".") == 0 ||
+            strcmp(e->d_name, "..") == 0)
+            continue;
+        char child[1200];
+        if (snprintf(child, sizeof(child), "%s/%s", path,
+                     e->d_name) >= (int)sizeof(child) ||
+            b43_remove_tree(child) != 0)
+            rc = -1;
     }
     closedir(d);
-    return found;
+    if (rmdir(path) != 0)
+        rc = -1;
+    return rc;
 }
 static int cmd_net_wifi_firmware_status(void)
 {
@@ -14627,7 +14864,23 @@ static int cmd_net_wifi_firmware_install(int argc, char **argv)
     snprintf(work, sizeof(work), "%s/.b43-extract-%d",
              env_or("SEVYN_FIRMWARE_ROOT", "/data/firmware"),
              (int)getpid());
-    if (ai_mkdir_p(work) != 0 || ai_mkdir_p(b43_fw_dir()) != 0) {
+    /* Staging + old dirs are siblings of the live firmware dir
+     * (same filesystem, so the final rename is atomic). A
+     * partial live dir from an interrupted earlier run is only
+     * replaced once the new set is complete + sentinel-stamped. */
+    char fwdir[1024], staging[1100], olddir[1100], parent[1024];
+    snprintf(fwdir, sizeof(fwdir), "%s", b43_fw_dir());
+    size_t fwlen = strlen(fwdir);
+    while (fwlen > 1 && fwdir[fwlen - 1] == '/')
+        fwdir[--fwlen] = '\0';
+    snprintf(staging, sizeof(staging), "%s.extract-%d", fwdir,
+             (int)getpid());
+    snprintf(olddir, sizeof(olddir), "%s.old-%d", fwdir,
+             (int)getpid());
+    if (ai_dirname(fwdir, parent, sizeof(parent)) != 0 ||
+        ai_mkdir_p(work) != 0 || ai_mkdir_p(parent) != 0 ||
+        b43_remove_tree(staging) != 0 ||
+        b43_remove_tree(olddir) != 0 || mkdir(staging, 0755) != 0) {
         fprintf(stderr, "error: cannot create firmware dirs\n");
         return 1;
     }
@@ -14638,6 +14891,8 @@ static int cmd_net_wifi_firmware_install(int argc, char **argv)
     free(out);
     if (rc != 0) {
         fprintf(stderr, "error: could not unpack firmware package\n");
+        b43_remove_tree(staging);
+        b43_remove_tree(work);
         return 1;
     }
     char wl[1200];
@@ -14645,14 +14900,73 @@ static int cmd_net_wifi_firmware_install(int argc, char **argv)
                              "wl_apsta.o", work);
     char *cut_argv[] = {
         (char *)env_or("SEVYN_B43_FWCUTTER", "/usr/bin/b43-fwcutter"),
-        "-w", (char *)b43_fw_dir(), wl, NULL
+        "-w", staging, wl, NULL
     };
     rc = run_capture(cut_argv, &out);
     free(out);
-    if (rc != 0 || !b43_firmware_installed()) {
+    b43_remove_tree(work);
+    /* Required files must be in the STAGING dir before the
+     * sentinel is written; a cutter that exits 0 without them
+     * (package layout changed) is a failure, not an install. */
+    int required_ok = rc == 0;
+    for (int i = 0; required_ok && B43_REQUIRED_FW[i]; i++) {
+        char req[1300];
+        snprintf(req, sizeof(req), "%s/%s", staging,
+                 B43_REQUIRED_FW[i]);
+        required_ok = b43_file_nonempty(req);
+    }
+    if (!required_ok) {
         fprintf(stderr,
                 "error: firmware extraction failed (b43-fwcutter "
                 "missing or package layout changed)\n");
+        b43_remove_tree(staging);
+        return 1;
+    }
+    /* Sentinel last, fsync'd, still inside staging: it only
+     * becomes visible in the live dir via the rename below. */
+    {
+        char sentinel[1300];
+        snprintf(sentinel, sizeof(sentinel), "%s/%s", staging,
+                 B43_SENTINEL);
+        int sfd = open(sentinel, O_WRONLY | O_CREAT | O_TRUNC,
+                       0644);
+        int sok = sfd >= 0;
+        if (sok) {
+            const char *body = "ucode29_mimo.fw\n";
+            sok = write(sfd, body, strlen(body)) ==
+                      (ssize_t)strlen(body) &&
+                  fsync(sfd) == 0;
+            if (close(sfd) != 0)
+                sok = 0;
+        }
+        if (!sok || !b43_dir_complete(staging)) {
+            fprintf(stderr,
+                    "error: firmware extraction incomplete; "
+                    "not installing a partial set\n");
+            b43_remove_tree(staging);
+            return 1;
+        }
+    }
+    /* Swap into place: live -> old, staging -> live, drop old.
+     * On a failed second rename, put the old dir back. */
+    struct stat st;
+    int have_old = lstat(fwdir, &st) == 0;
+    if ((have_old && rename(fwdir, olddir) != 0) ||
+        rename(staging, fwdir) != 0) {
+        fprintf(stderr,
+                "error: cannot move extracted firmware into %s "
+                "(%s)\n",
+                fwdir, strerror(errno));
+        if (have_old)
+            rename(olddir, fwdir);
+        b43_remove_tree(staging);
+        return 1;
+    }
+    b43_remove_tree(olddir);
+    if (!b43_firmware_installed()) {
+        fprintf(stderr,
+                "error: firmware install did not verify in %s\n",
+                fwdir);
         return 1;
     }
     if (downloaded)
@@ -14743,11 +15057,15 @@ static int cmd_net_wifi(int argc, char **argv)
  * the supplicant is alive (it may have died across the suspend),
  * reassociate when not already COMPLETED (reconnect as the
  * fallback verb), wait bounded for association, then renew DHCP
- * on the wifi interface. When wifi yields no lease, renew DHCP
- * on the wired interface — including one with carrier but no
- * address yet (the old fallback required an existing address, so
- * a cable plugged in before suspend, or a lease lost while
- * asleep, was silently skipped). Finally announce the link
+ * on the wifi interface. Then always renew DHCP on the wired
+ * interface when it has carrier, regardless of the wifi result
+ * (E2: a wifi lease does not mean the wired lease survived the
+ * suspend — the cable may be the route that matters, and its
+ * lease may have expired while asleep) — including one with
+ * carrier but no address yet (the old fallback required an
+ * existing address, so a cable plugged in before suspend, or a
+ * lease lost while asleep, was silently skipped). Finally
+ * announce the link
  * state to statusd so the
  * tray agrees with reality. Reuses the connect path's helpers
  * (wifi_current / dhcp_renew_iface / cmd_net_announce) — no
@@ -14817,22 +15135,31 @@ static int cmd_net_resume(void)
                 dhcp_done = 1;
             } else {
                 printf("net resume: DHCP on %s got no lease "
-                       "(udhcpc exit %d)\n",
+                       "(DHCP exit %d)\n",
                        iface, dhcp_rc);
             }
         }
     }
-    if (!dhcp_done) {
-        /* Wired fallback: renew DHCP on the wired interface
-         * whether or not it already has an address — carrier is
-         * the gate, not an existing lease. Every outcome is
-         * logged; nothing is silently skipped. */
+    {
+        /* Wired renew (E2): always attempted when carrier is
+         * present, even when wifi already renewed — each
+         * interface's lease expires on its own clock. Carrier
+         * is the gate, not an existing lease/address. When wifi
+         * already succeeded, only an already-up carrier counts
+         * (no 10 s negotiation wait delaying a working resume
+         * for an unplugged cable); when wifi yielded nothing,
+         * wait bounded for negotiation as before. Every outcome
+         * is logged; nothing is silently skipped. The lease
+         * round itself takes the per-interface flock (E1). */
         char name[IFNAMSIZ] = "";
         if (!wired_iface(name, sizeof(name))) {
-            printf("net resume: no wired interface\n");
+            if (!dhcp_done)
+                printf("net resume: no wired interface\n");
         } else {
             wifi_iface_set_up(name, 1);
-            int carrier = wired_wait_carrier(name);
+            int carrier = iface_carrier(name);
+            if (carrier == 0 && !dhcp_done)
+                carrier = wired_wait_carrier(name);
             if (carrier == 0) {
                 printf("net resume: wired %s has no carrier "
                        "(cable?), skipping DHCP\n",
@@ -14845,7 +15172,7 @@ static int cmd_net_resume(void)
                     dhcp_done = 1;
                 } else {
                     printf("net resume: DHCP on %s got no lease "
-                           "(udhcpc exit %d)\n",
+                           "(DHCP exit %d)\n",
                            name, dhcp_rc);
                 }
             }
@@ -17717,6 +18044,11 @@ static int cmd_tokrah(int argc, char **argv)
 #define INST_LEGACY_DATA_MIN_MB 864
 #define INST_LEGACY_MIN_MB (INST_LEGACY_ESP_MB + INST_LEGACY_DATA_MIN_MB)
 #define INST_SECTOR 512
+/* Defined below (with the live-ESP scan); declared here so every
+ * disk-identity comparison uses it instead of strcmp — a disk
+ * reached via a symlink (/dev/disk/by-id/...) is the same disk
+ * (I3). */
+static int inst_same_disk(const char *a, const char *b);
 /* Wipe-any-format (2026-12-15): a GPT holds 128 entries by
  * default, so the probe/plan arrays hold 128 partitions. The old
  * 32 cap silently dropped partitions 33+ — a free-space plan
@@ -18266,8 +18598,6 @@ static int inst_existing_mount_for(const char *dev, char *out,
     FILE *f = fopen(mounts, "r");
     if (!f)
         return -1;
-    char dev_resolved[PATH_MAX] = "";
-    int have_dev_resolved = realpath(dev, dev_resolved) != NULL;
     char line[8192];
     int rc = -1;
     while (fgets(line, sizeof(line), f)) {
@@ -18277,12 +18607,7 @@ static int inst_existing_mount_for(const char *dev, char *out,
             continue;
         if (strcmp(fstype, "vfat") != 0)
             continue;
-        int match = strcmp(source, dev) == 0;
-        if (!match && have_dev_resolved) {
-            char source_resolved[PATH_MAX];
-            match = realpath(source, source_resolved) != NULL &&
-                    strcmp(source_resolved, dev_resolved) == 0;
-        }
+        int match = inst_same_disk(source, dev);
         if (!match)
             continue;
         unescape_mount(mount);
@@ -19583,7 +19908,7 @@ static int cmd_install_probe(const char *disk_arg)
             fprintf(stderr, "error: cannot read disk %s\n", disk_arg);
             return 1;
         }
-        if (boot[0] && strcmp(boot, disk_arg) == 0)
+        if (boot[0] && inst_same_disk(boot, disk_arg))
             d.is_boot_disk = 1;
         inst_print_disk(&d);
         return 0;
@@ -19605,7 +19930,7 @@ static int cmd_install_probe(const char *disk_arg)
             printf("disk-gpt: no\n");
             continue;
         }
-        if (boot[0] && strcmp(boot, disks[i]) == 0)
+        if (boot[0] && inst_same_disk(boot, disks[i]))
             d.is_boot_disk = 1;
         inst_print_disk(&d);
         if (i + 1 < n)
@@ -20128,7 +20453,7 @@ static void inst_print_plan(const inst_disk *d, const inst_plan *plan)
 
 static int inst_plan_equal(const inst_plan *a, const inst_plan *b)
 {
-    if (strcmp(a->disk, b->disk) != 0 || a->mode != b->mode ||
+    if (!inst_same_disk(a->disk, b->disk) || a->mode != b->mode ||
         a->wipe != b->wipe || a->portable != b->portable ||
         a->esp_start != b->esp_start || a->esp_end != b->esp_end ||
         a->data_start != b->data_start || a->data_end != b->data_end ||
@@ -20180,7 +20505,7 @@ static int cmd_install_plan(const char *disk_arg, const char *target)
     }
     char boot[256] = "";
     if (inst_boot_disk(boot, sizeof(boot)) == 0 &&
-        strcmp(boot, disk_arg) == 0)
+        inst_same_disk(boot, disk_arg))
         d.is_boot_disk = 1;
     inst_plan plan;
     char err[1024];
@@ -21362,105 +21687,228 @@ static int inst_require_file(const char *dir, const char *name)
     return inst_is_file(p) ? 0 : -1;
 }
 
-/* Register the UEFI boot entry (best-effort: without efivars the
- * fallback /EFI/BOOT/BOOTX64.EFI still boots the new ESP). */
-static void inst_register_boot_entry(const inst_disk *d, int esp_num)
+/* --- UEFI boot entry registration (I1/I2) ---
+ * The old code created the entry, then promoted the FIRST
+ * SevynOS-labelled entry in `efibootmgr -v` — on a reinstall
+ * that is the pre-existing (stale) entry, so the new ESP was
+ * never actually first and the install still claimed ok.
+ * Now: snapshot the Boot#### set before --create, diff after to
+ * identify exactly the new entry, put that one first in
+ * BootOrder preserving the rest, and propagate every failure:
+ * a non-portable install whose boot entry could not be
+ * registered is NOT a successful install (the caller still
+ * verifies the ESP, fallback BOOTX64.EFI included, then exits
+ * nonzero without claiming ok). The fallback copy itself is
+ * unconditional in the ESP staging above and verified below —
+ * it is the portable/manual-boot path, not a silent substitute
+ * for a failed registration.
+ *
+ * Test hooks (unset in the image): SEVYN_EFIBOOTMGR points at a
+ * stub efibootmgr, SEVYN_EFIVARS_DIR at a fake efivars dir, and
+ * SEVYN_INSTALL_FORCE_BOOT_ENTRY=1 runs registration even for
+ * an image-file target so host tests can drive the stub. */
+
+#define INST_MAX_BOOT_ENTRIES 128
+
+/* Parse one efibootmgr listing: collect the Boot#### entry ids
+ * (normalized uppercase hex, 4 chars) and, when order_out is
+ * given, the BootOrder value. Robust to the format variants:
+ * "Boot0001* SevynOS\tHD(...)", inactive "Boot0002  Windows",
+ * "BootCurrent: 0001" / "Timeout: 1 seconds" (not entries),
+ * "BootOrder: 0001,0000" with optional spaces, CRLF endings,
+ * and a missing BootOrder line (order_out stays empty). */
+static int inst_parse_efibootmgr(const char *text,
+                                 char ids[][8], int max_ids,
+                                 char *order_out, size_t order_cap)
 {
-    if (d->is_file)
-        return; /* image files have no firmware to register with */
+    if (order_out && order_cap)
+        order_out[0] = '\0';
+    int n = 0;
+    const char *p = text;
+    while (*p) {
+        const char *eol = strchr(p, '\n');
+        size_t len = eol ? (size_t)(eol - p) : strlen(p);
+        while (len > 0 && (p[len - 1] == '\r' || p[len - 1] == ' ' ||
+                           p[len - 1] == '\t'))
+            len--;
+        if (len >= 8 && strncmp(p, "Boot", 4) == 0 &&
+            isxdigit((unsigned char)p[4]) &&
+            isxdigit((unsigned char)p[5]) &&
+            isxdigit((unsigned char)p[6]) &&
+            isxdigit((unsigned char)p[7]) &&
+            (len == 8 || p[8] == '*' || p[8] == ' ' ||
+             p[8] == '\t')) {
+            if (n < max_ids) {
+                for (int i = 0; i < 4; i++)
+                    ids[n][i] =
+                        (char)toupper((unsigned char)p[4 + i]);
+                ids[n][4] = '\0';
+                n++;
+            }
+        } else if (order_out && order_cap &&
+                   len > 10 && strncmp(p, "BootOrder:", 10) == 0) {
+            const char *v = p + 10;
+            size_t vlen = len - 10;
+            while (vlen > 0 && (*v == ' ' || *v == '\t')) {
+                v++;
+                vlen--;
+            }
+            /* Keep only hex digits and commas (drop spaces). */
+            size_t o = 0;
+            for (size_t i = 0; i < vlen && o + 1 < order_cap; i++)
+                if (isxdigit((unsigned char)v[i]) || v[i] == ',')
+                    order_out[o++] =
+                        (char)toupper((unsigned char)v[i]);
+            order_out[o] = '\0';
+        }
+        if (!eol)
+            break;
+        p = eol + 1;
+    }
+    return n;
+}
+
+static int inst_boot_id_in(char ids[][8], int n, const char *id)
+{
+    for (int i = 0; i < n; i++)
+        if (strcmp(ids[i], id) == 0)
+            return 1;
+    return 0;
+}
+
+/* Run efibootmgr with the given args (NULL-terminated, without
+ * argv[0]); returns its exit code, stdout in *out. */
+static int inst_efibootmgr(char **args, char **out)
+{
+    char *argv[16];
+    argv[0] = (char *)env_or("SEVYN_EFIBOOTMGR", "efibootmgr");
+    int n = 1;
+    for (int i = 0; args[i] && n < 15; i++)
+        argv[n++] = args[i];
+    argv[n] = NULL;
+    return run_capture(argv, out);
+}
+
+/* Register the UEFI boot entry and put it first in BootOrder.
+ * Returns 0 on success (including the image-file no-op), -1 on
+ * any failure with the reason printed to stderr. */
+static int inst_register_boot_entry(const inst_disk *d, int esp_num)
+{
+    const char *force = getenv("SEVYN_INSTALL_FORCE_BOOT_ENTRY");
+    if (d->is_file && !(force && strcmp(force, "1") == 0))
+        return 0; /* image files have no firmware to register with */
     struct stat st;
-    if (stat("/sys/firmware/efi/efivars", &st) != 0) {
-        printf("warning: no UEFI variables (not booted via UEFI?) — "
-               "boot entry not registered; the fallback BOOTX64.EFI "
-               "still boots the new ESP\n");
-        return;
+    const char *efivars =
+        env_or("SEVYN_EFIVARS_DIR", "/sys/firmware/efi/efivars");
+    if (stat(efivars, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        fprintf(stderr,
+                "error: no UEFI variables at %s — this session "
+                "was not booted via UEFI (or efivarfs is not "
+                "mounted), so no SevynOS boot entry can be "
+                "registered; the fallback BOOTX64.EFI is on the "
+                "new ESP for a manual firmware boot\n",
+                efivars);
+        return -1;
     }
-    if (access("/usr/sbin/efibootmgr", X_OK) != 0 &&
-        access("efibootmgr", X_OK) != 0) {
-        printf("warning: efibootmgr not found — boot entry not "
-               "registered; the fallback BOOTX64.EFI still boots "
-               "the new ESP\n");
-        return;
+    /* Snapshot the existing entries BEFORE --create (I1). */
+    char before_ids[INST_MAX_BOOT_ENTRIES][8];
+    char *out = NULL;
+    char *list_args[] = {NULL};
+    int rc = inst_efibootmgr(list_args, &out);
+    if (rc != 0 || !out) {
+        fprintf(stderr,
+                "error: efibootmgr failed (exit %d%s) — boot "
+                "entry not registered\n",
+                rc, rc == 127 ? ", not found" : "");
+        free(out);
+        return -1;
     }
+    int n_before = inst_parse_efibootmgr(out, before_ids,
+                                         INST_MAX_BOOT_ENTRIES,
+                                         NULL, 0);
+    free(out);
+    out = NULL;
     char partnum[16];
     snprintf(partnum, sizeof(partnum), "%d", esp_num);
-    char *create[] = {"efibootmgr", "--create", "--disk",
-                      (char *)d->disk, "--part", partnum,
-                      "--label", "SevynOS",
-                      "--loader", "/EFI/ubuntu/shimx64.efi", NULL};
-    char *out = NULL;
-    if (run_capture(create, &out) != 0) {
-        free(out);
-        printf("warning: efibootmgr --create failed — boot entry "
-               "not registered; the fallback BOOTX64.EFI still "
-               "boots the new ESP\n");
-        return;
-    }
+    char *create_args[] = {"--create", "--disk", (char *)d->disk,
+                           "--part", partnum, "--label", "SevynOS",
+                           "--loader", "/EFI/ubuntu/shimx64.efi",
+                           NULL};
+    rc = inst_efibootmgr(create_args, &out);
     free(out);
     out = NULL;
-    /* Find the new entry number in the verbose listing. */
-    char *argv[] = {"efibootmgr", "-v", NULL};
-    if (run_capture(argv, &out) != 0 || !out) {
+    if (rc != 0) {
+        fprintf(stderr,
+                "error: efibootmgr --create failed (exit %d%s) — "
+                "boot entry not registered; the fallback "
+                "BOOTX64.EFI is on the new ESP for a manual "
+                "firmware boot\n",
+                rc, rc == 127 ? ", not found" : "");
+        return -1;
+    }
+    /* Diff: exactly the entries that were not in the snapshot.
+     * A pre-existing SevynOS entry is in the snapshot and can
+     * never be picked here. */
+    rc = inst_efibootmgr(list_args, &out);
+    if (rc != 0 || !out) {
+        fprintf(stderr,
+                "error: efibootmgr failed after --create (exit "
+                "%d) — cannot confirm the new boot entry\n",
+                rc);
         free(out);
-        printf("warning: efibootmgr -v failed — cannot confirm the "
-               "new boot entry\n");
-        return;
+        return -1;
     }
-    char newnum[8] = "";
-    char *save = NULL;
-    char *line = strtok_r(out, "\n", &save);
-    while (line) {
-        if (strncmp(line, "Boot", 4) == 0 && strlen(line) >= 8 &&
-            strstr(line, "SevynOS") != NULL) {
-            memcpy(newnum, line + 4, 4);
-            newnum[4] = '\0';
-            break;
-        }
-        line = strtok_r(NULL, "\n", &save);
-    }
-    free(out);
-    if (!newnum[0]) {
-        printf("warning: new boot entry not found in efibootmgr -v\n");
-        return;
-    }
-    /* Put the new entry first in BootOrder, preserving the rest. */
-    out = NULL;
-    char *argv2[] = {"efibootmgr", NULL};
-    if (run_capture(argv2, &out) != 0 || !out) {
-        free(out);
-        return;
-    }
+    char after_ids[INST_MAX_BOOT_ENTRIES][8];
     char order[1024] = "";
-    line = strtok_r(out, "\n", &save);
-    while (line) {
-        if (strncmp(line, "BootOrder: ", 11) == 0) {
-            snprintf(order, sizeof(order), "%s", line + 11);
-            break;
-        }
-        line = strtok_r(NULL, "\n", &save);
-    }
+    int n_after = inst_parse_efibootmgr(out, after_ids,
+                                        INST_MAX_BOOT_ENTRIES,
+                                        order, sizeof(order));
     free(out);
-    if (!order[0])
-        return;
-    /* Rebuild the order: new first, then the old entries minus new. */
-    char rebuilt[1024];
+    char newnum[8] = "";
+    int n_new = 0;
+    for (int i = 0; i < n_after; i++) {
+        if (!inst_boot_id_in(before_ids, n_before, after_ids[i])) {
+            snprintf(newnum, sizeof(newnum), "%s", after_ids[i]);
+            n_new++;
+        }
+    }
+    if (n_new != 1) {
+        fprintf(stderr,
+                "error: efibootmgr --create did not produce "
+                "exactly one new boot entry (%d new) — BootOrder "
+                "left unchanged\n",
+                n_new);
+        return -1;
+    }
+    /* Put the new entry first, preserving the rest of BootOrder
+     * (minus the new entry itself, wherever --create put it).
+     * No BootOrder line at all: the new entry alone. */
+    char rebuilt[1200];
     snprintf(rebuilt, sizeof(rebuilt), "%s", newnum);
     char *tok_save = NULL;
     char *tok = strtok_r(order, ",", &tok_save);
     while (tok) {
-        if (strcmp(tok, newnum) != 0) {
-            strncat(rebuilt, ",", sizeof(rebuilt) - strlen(rebuilt) - 1);
-            strncat(rebuilt, tok, sizeof(rebuilt) - strlen(rebuilt) - 1);
+        if (strlen(tok) == 4 && strcmp(tok, newnum) != 0) {
+            size_t used = strlen(rebuilt);
+            snprintf(rebuilt + used, sizeof(rebuilt) - used,
+                     ",%s", tok);
         }
         tok = strtok_r(NULL, ",", &tok_save);
     }
-    char *argv3[] = {"efibootmgr", "-o", rebuilt, NULL};
-    char *discard = NULL;
-    if (run_capture(argv3, &discard) != 0)
-        printf("warning: efibootmgr -o failed — BootOrder unchanged\n");
-    else
-        printf("boot-entry: SevynOS (%s) first in BootOrder\n", newnum);
-    free(discard);
+    char *order_args[] = {"-o", rebuilt, NULL};
+    out = NULL;
+    rc = inst_efibootmgr(order_args, &out);
+    free(out);
+    if (rc != 0) {
+        fprintf(stderr,
+                "error: efibootmgr -o %s failed (exit %d) — "
+                "BootOrder unchanged, new SevynOS entry %s is "
+                "registered but not first\n",
+                rebuilt, rc, newnum);
+        return -1;
+    }
+    printf("boot-entry: SevynOS (%s) first in BootOrder\n", newnum);
+    return 0;
 }
 
 /* --- Wipe-any-format execution (2026-12-15) ---
@@ -21482,10 +21930,17 @@ static int inst_source_is_target(const inst_disk *d, const char *source)
     const char *src = source;
     if (realpath(source, resolved) != NULL)
         src = resolved;
-    if (strcmp(src, d->disk) == 0)
+    if (inst_same_disk(src, d->disk))
         return 1;
-    size_t dl = strlen(d->disk);
-    if (strncmp(src, d->disk, dl) != 0)
+    /* Partition-of-target: compare against the resolved disk
+     * path too, so a target named via /dev/disk/by-id/... still
+     * matches its /dev/sda1 partition mount source (I3). */
+    char disk_resolved[PATH_MAX];
+    const char *disk = d->disk;
+    if (realpath(d->disk, disk_resolved) != NULL)
+        disk = disk_resolved;
+    size_t dl = strlen(disk);
+    if (strncmp(src, disk, dl) != 0)
         return 0;
     const char *rest = src + dl;
     if (*rest == 'p')
@@ -21799,7 +22254,7 @@ static int cmd_install_install(const char *disk_arg, const char *target,
     }
     char boot[256] = "";
     if (inst_boot_disk(boot, sizeof(boot)) == 0 &&
-        strcmp(boot, disk_arg) == 0)
+        inst_same_disk(boot, disk_arg))
         d.is_boot_disk = 1;
     inst_plan plan;
     char err[1024];
@@ -21829,7 +22284,7 @@ static int cmd_install_install(const char *disk_arg, const char *target,
             continue;
         }
         if (inst_boot_disk(boot, sizeof(boot)) == 0 &&
-            strcmp(boot, disk_arg) == 0)
+            inst_same_disk(boot, disk_arg))
             d2.is_boot_disk = 1;
         char err2[1024];
         if (inst_compute_plan(&d2, target, &plan2, err2,
@@ -22090,13 +22545,23 @@ static int cmd_install_install(const char *disk_arg, const char *target,
         return 1;
     }
     inst_io_cleanup(&data_io);
-    /* UEFI boot entry (best-effort; the fallback still boots). A
-     * portable install deliberately registers nothing: its boot
-     * entries must not depend on NVRAM, which does not travel
-     * between machines — the fallback BOOTX64.EFI is the boot
-     * path. */
+    /* UEFI boot entry (I2: failure propagates). A portable
+     * install deliberately registers nothing: its boot entries
+     * must not depend on NVRAM, which does not travel between
+     * machines — the fallback BOOTX64.EFI is the boot path.
+     * A non-portable install whose registration fails still
+     * runs the verification below (so the fallback + marker on
+     * the new ESP are proven present), then exits nonzero
+     * without claiming "install: ok" — the files are on disk
+     * and manually bootable, but the machine will not boot
+     * SevynOS by default, and saying ok would be a lie. The
+     * version marker is already committed with the ESP at this
+     * point; that is honest (the pair it names is verified
+     * below) and lets a retry/reinstall verify this ESP as a
+     * source. */
+    int boot_entry_rc = 0;
     if (!plan.portable)
-        inst_register_boot_entry(&d3, plan.esp_num);
+        boot_entry_rc = inst_register_boot_entry(&d3, plan.esp_num);
     else
         printf("boot-entry: none (portable — fallback BOOTX64.EFI)\n");
     /* Verify: re-probe, ESP contents, protected partitions. */
@@ -22188,6 +22653,24 @@ static int cmd_install_install(const char *disk_arg, const char *target,
                 return 1;
             }
         }
+    }
+    if (boot_entry_rc != 0) {
+        /* ESP + data verified above (fallback BOOTX64.EFI
+         * included), but no registered first boot entry: not
+         * ok, and the exit code must say so (I2). */
+        printf("install: incomplete (boot entry not registered; "
+               "fallback BOOTX64.EFI verified on the new ESP)\n");
+        printf("disk: %s\n", plan.disk);
+        printf("esp: %d\n", plan.esp_num);
+        printf("data: %d\n", plan.data_num);
+        fprintf(stderr,
+                "error: install incomplete — SevynOS is on %s "
+                "but its UEFI boot entry could not be "
+                "registered (see above); boot the fallback "
+                "BOOTX64.EFI from the firmware menu, or re-run "
+                "the install from a UEFI session\n",
+                plan.disk);
+        return 1;
     }
     printf("install: ok\n");
     printf("disk: %s\n", plan.disk);

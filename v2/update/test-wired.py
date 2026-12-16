@@ -32,6 +32,11 @@ Scenarios:
                   renewal, and parses as sh; udhcpc.script records
                   lease expiry and keeps a valid address through
                   deconfig
+  hardening       per-interface flock (rc2 deferral while held),
+                  monitor supervisor respawn + pidfile, route
+                  metric wired 10 / wifi 100, default-route
+                  verification, wired-preferred atomic
+                  resolv.conf, late-wifi poll, b43 sentinel
 
 Run: python3 v2/update/test-wired.py
 Exit 0 = all checks pass.
@@ -231,6 +236,20 @@ def main():
         ("sevyn-net-monitor started", "monitor start marker present"),
         ("/run/udhcpc-$interface.lease", "lease expiry recorded"),
         ("route del default dev", "stale gateway replaced"),
+        ("/run/sevyn-net-$_iface.lock", "per-interface DHCP lock present"),
+        ("flock -w", "bounded flock wait present"),
+        ("lock busy", "lock-busy deferral present"),
+        ("carrier up during DHCP", "carrier recheck after DHCP present"),
+        ("sevyn_net_monitor_supervisor", "monitor supervisor present"),
+        ("/run/sevyn-net-monitor.pid", "monitor pidfile present"),
+        ("wifi_late_poll", "late-wifi poller present"),
+        (".sevyn-b43-installed", "b43 completion sentinel present"),
+        ("metric \"$_metric\"", "route metric present"),
+        ("_metric=100", "wifi metric 100 present"),
+        ("_metric=10", "wired metric 10 present"),
+        ("no default route via $interface", "default-route verify present"),
+        ("resolv.conf.tmp.$$", "atomic resolv.conf tmp present"),
+        ("keeping wired resolv.conf", "wired-preferred resolv.conf present"),
     ]:
         check(label, needle in build, needle)
 
@@ -288,6 +307,7 @@ def main():
         f"    printf '%s %s\\n' \"$(( $(date +%s) + 3600 ))\" 3600 > {mon_dir}/udhcpc-eth0.lease\n"
         "    exit 0;;\n"
         "  date|wc|tail) exec \"$cmd\" \"$@\";;\n"
+        "  flock) exec flock \"$@\";;\n"
         "esac\n"
     )
     os.chmod(mock_busybox, 0o755)
@@ -302,6 +322,8 @@ def main():
     funcs = funcs.replace("/bin/busybox", mock_busybox)
     funcs = funcs.replace("/sys/class/net", mon_net)
     funcs = funcs.replace("/run/sevyn-net", os.path.join(mon_dir, "state"))
+    funcs = funcs.replace("/run/.sevyn-flock-probe.lock",
+                          os.path.join(mon_dir, "flock-probe.lock"))
     funcs = funcs.replace("/run/udhcpc-", os.path.join(mon_dir, "udhcpc-"))
     funcs = funcs.replace("/usr/local/bin/sevyn", mock_sevyn)
     funcs = funcs.replace("/tmp/udhcpc.log",
@@ -352,6 +374,160 @@ def main():
     finally:
         proc.kill()
         proc.wait(timeout=10)
+
+    # Lock simulation: hold the per-interface flock from the host
+    # (as the C side would), dhcp_try with a 1s bounded wait must
+    # defer with rc 2 and never run udhcpc; released, it leases.
+    import fcntl
+    lock_path = os.path.join(mon_dir, "state-eth0.lock")
+    lock_script = os.path.join(mon_dir, "lock-try.sh")
+    Path(lock_script).write_text(
+        f"NET_LOG={mon_dir}/sevyn-net.log\n" + funcs
+        + "\ndhcp_try eth0 1\n")
+    before = len(udhcpc_calls())
+    with open(lock_path, "a+") as lock_f:
+        fcntl.flock(lock_f, fcntl.LOCK_EX)
+        r = subprocess.run(["sh", lock_script], capture_output=True,
+                           text=True, timeout=30)
+        check("dhcp_try defers rc2 while lock held, no udhcpc",
+              r.returncode == 2 and len(udhcpc_calls()) == before,
+              f"rc={r.returncode} calls={udhcpc_calls()}")
+    r = subprocess.run(["sh", lock_script], capture_output=True,
+                       text=True, timeout=30)
+    check("dhcp_try leases once lock released",
+          r.returncode == 0 and len(udhcpc_calls()) == before + 1,
+          f"rc={r.returncode} calls={udhcpc_calls()}")
+
+    # Supervisor simulation: monitor exits once, supervisor must
+    # respawn it and republish the pidfile.
+    sup_dir = tempfile.mkdtemp(dir=tmp, prefix="supervisor-")
+    sup_funcs = funcs.replace('sleep "$_delay"', "sleep 0.2")
+    sup_script = os.path.join(sup_dir, "supervisor.sh")
+    Path(sup_script).write_text(
+        f"NET_LOG={sup_dir}/sevyn-net.log\n" + sup_funcs + "\n"
+        "sevyn_net_monitor() {\n"
+        f"  _n=$(cat {sup_dir}/runs 2>/dev/null || echo 0)\n"
+        "  _n=$((_n + 1))\n"
+        f"  printf '%s\\n' \"$_n\" > {sup_dir}/runs\n"
+        "  if [ \"$_n\" = \"1\" ]; then exit 3; fi\n"
+        "  sleep 30\n"
+        "}\n"
+        "sevyn_net_monitor_supervisor\n")
+    proc = subprocess.Popen(["sh", sup_script],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL)
+    try:
+        deadline = time.time() + 8
+        runs = "0"
+        while time.time() < deadline:
+            p = Path(sup_dir, "runs")
+            runs = p.read_text().strip() if p.exists() else "0"
+            if runs == "2":
+                break
+            time.sleep(0.1)
+        pidfile = Path(mon_dir, "state-monitor.pid")
+        check("supervisor respawns exited monitor",
+              runs == "2", f"runs={runs}")
+        check("supervisor publishes monitor pidfile",
+              pidfile.exists()
+              and pidfile.read_text().strip().isdigit(),
+              str(pidfile))
+        sup_log = Path(sup_dir, "sevyn-net.log").read_text() \
+            if Path(sup_dir, "sevyn-net.log").exists() else ""
+        check("supervisor logs exit and restart",
+              "sevyn-net-monitor exited rc=3" in sup_log, sup_log)
+    finally:
+        proc.kill()
+        proc.wait(timeout=10)
+
+    # udhcpc.script simulation: metric wired 10 / wifi 100,
+    # default-route verification logging, and wired-preferred
+    # atomic resolv.conf. Paths are rewritten into a sandbox.
+    scr_dir = tempfile.mkdtemp(dir=tmp, prefix="udhcpc-")
+    scr_net = os.path.join(scr_dir, "net")
+    os.makedirs(os.path.join(scr_net, "eth0"))
+    os.makedirs(os.path.join(scr_net, "wlan0", "wireless"))
+    route_calls = os.path.join(scr_dir, "route-calls.txt")
+    Path(route_calls).write_text("")
+    scr_busybox = os.path.join(scr_dir, "busybox")
+    Path(scr_busybox).write_text(
+        "#!/bin/sh\n"
+        "cmd=$1; shift\n"
+        "case \"$cmd\" in\n"
+        "  ifconfig) exit 0;;\n"
+        f"  route) echo \"route $*\" >> {route_calls}; "
+        "[ \"$1\" = del ] && exit 1; exit 0;;\n"
+        "  date) exec date \"$@\";;\n"
+        "esac\n"
+    )
+    os.chmod(scr_busybox, 0o755)
+    proc_route = os.path.join(scr_dir, "route")
+    resolv = os.path.join(scr_dir, "resolv.conf")
+    scr = script
+    scr = scr.replace("/bin/busybox", scr_busybox)
+    scr = scr.replace("/sys/class/net", scr_net)
+    scr = scr.replace("/proc/net/route", proc_route)
+    scr = scr.replace("/etc/resolv.conf", resolv)
+    scr = scr.replace("/run/udhcpc-", os.path.join(scr_dir, "udhcpc-"))
+    scr = scr.replace("/tmp/udhcpc.log",
+                      os.path.join(scr_dir, "udhcpc.log"))
+    scr_path = os.path.join(scr_dir, "udhcpc.script")
+    Path(scr_path).write_text(scr)
+    os.chmod(scr_path, 0o755)
+
+    def run_bound(iface, dns):
+        env = dict(os.environ)
+        env.update({"interface": iface, "ip": "192.168.1.50",
+                    "subnet": "255.255.255.0", "router": "192.168.1.1",
+                    "dns": dns, "lease": "3600"})
+        return subprocess.run(["sh", scr_path, "bound"], env=env,
+                              capture_output=True, text=True, timeout=30)
+
+    # Wired lease with a default route present afterwards.
+    Path(proc_route).write_text(
+        "Iface Destination Gateway Flags RefCnt Use Metric Mask\n"
+        "eth0 00000000 0101A8C0 0003 0 0 10 00000000\n")
+    Path(resolv).write_text("nameserver 10.0.2.3\n")
+    r = run_bound("eth0", "192.168.1.1")
+    check("wired bound installs metric 10 default",
+          "route add default gw 192.168.1.1 dev eth0 metric 10"
+          in Path(route_calls).read_text(),
+          Path(route_calls).read_text())
+    check("wired bound writes resolv.conf from its DNS",
+          Path(resolv).read_text().startswith("nameserver 192.168.1.1"),
+          Path(resolv).read_text())
+    # Wifi renewal while the wired lease is live: metric 100
+    # route, but resolv.conf stays wired's.
+    Path(proc_route).write_text(
+        "Iface Destination Gateway Flags RefCnt Use Metric Mask\n"
+        "eth0 00000000 0101A8C0 0003 0 0 10 00000000\n"
+        "wlan0 00000000 0101A8C0 0003 0 0 100 00000000\n")
+    r = run_bound("wlan0", "9.9.9.9")
+    check("wifi bound installs metric 100 default",
+          "route add default gw 192.168.1.1 dev wlan0 metric 100"
+          in Path(route_calls).read_text(),
+          Path(route_calls).read_text())
+    check("wifi bound keeps wired resolv.conf",
+          "9.9.9.9" not in Path(resolv).read_text()
+          and "192.168.1.1" in Path(resolv).read_text(),
+          Path(resolv).read_text())
+    # Wifi alone (wired lease gone, no wired default): writes.
+    os.unlink(os.path.join(scr_dir, "udhcpc-eth0.lease"))
+    Path(proc_route).write_text(
+        "Iface Destination Gateway Flags RefCnt Use Metric Mask\n"
+        "wlan0 00000000 0101A8C0 0003 0 0 100 00000000\n")
+    r = run_bound("wlan0", "9.9.9.9")
+    check("wifi alone writes resolv.conf",
+          Path(resolv).read_text().startswith("nameserver 9.9.9.9"),
+          Path(resolv).read_text())
+    # No default route after lease: verification logs it.
+    Path(proc_route).write_text(
+        "Iface Destination Gateway Flags RefCnt Use Metric Mask\n")
+    r = run_bound("eth0", "192.168.1.1")
+    scr_log = Path(scr_dir, "udhcpc.log").read_text() \
+        if Path(scr_dir, "udhcpc.log").exists() else ""
+    check("missing default route after lease is logged",
+          "no default route via eth0" in scr_log, scr_log)
 
     if FAILURES:
         print(f"\n{len(FAILURES)} FAILURES")

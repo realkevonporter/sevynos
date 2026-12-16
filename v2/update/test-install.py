@@ -46,6 +46,12 @@ Coverage:
     chainload entries for destroyed OSes; a 40-partition GPT
     is fully probed (auto plan protects all 40, whole plan
     destroys all 40); portable on an MBR stick wipes it
+  - boot entry (I1/I2): stub efibootmgr with a pre-existing
+    SevynOS entry — the NEW entry (snapshot diff) goes first in
+    BootOrder, the stale one is not promoted; a failing
+    --create makes the install exit nonzero with no "install:
+    ok" while the fallback BOOTX64.EFI is verified on the ESP;
+    a symlinked disk alias is recognized as the boot disk (I3)
   - status: installed / dual-boot reporting
   - Try / Install / Portable (2026-12-15): a portable stick's
     grub.cfg carries the three entries (Try default + live,
@@ -1372,6 +1378,130 @@ def main():
         check("no Windows remnants after wipe + fresh install",
               "disk-windows: no" in r.stdout and
               "disk-sevyn: yes" in r.stdout, r.stdout[:400])
+
+        # --- boot entry registration (I1/I2) + disk alias (I3) ---
+        # Stub efibootmgr: a pre-existing SevynOS entry (0001)
+        # sits behind Windows (0000); --create adds 0002 and
+        # appends it to BootOrder, like the real tool. The
+        # installer must promote exactly the new 0002 (snapshot
+        # diff), never the stale 0001.
+        efi_stub = td / "efibootmgr-stub"
+        efi_stub.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, sys\n"
+            "state_path = os.environ['MOCK_EFI_STATE']\n"
+            "calls_path = os.environ['MOCK_EFI_CALLS']\n"
+            "mode = os.environ.get('MOCK_EFI_MODE', 'ok')\n"
+            "with open(calls_path, 'a') as f:\n"
+            "    f.write(' '.join(sys.argv[1:]) + '\\n')\n"
+            "try:\n"
+            "    lines = open(state_path).read().splitlines()\n"
+            "    order, created = lines[0], lines[1] == '1'\n"
+            "except Exception:\n"
+            "    order, created = '0000,0001', False\n"
+            "def save():\n"
+            "    open(state_path, 'w').write(\n"
+            "        order + '\\n' + ('1' if created else '0') + '\\n')\n"
+            "args = sys.argv[1:]\n"
+            "if '--create' in args:\n"
+            "    if mode == 'fail-create':\n"
+            "        print('Could not create boot entry',\n"
+            "              file=sys.stderr)\n"
+            "        sys.exit(1)\n"
+            "    created = True\n"
+            "    order = order + ',0002'\n"
+            "    save()\n"
+            "elif '-o' in args:\n"
+            "    order = args[args.index('-o') + 1]\n"
+            "    save()\n"
+            "print('BootCurrent: 0000')\n"
+            "print('Timeout: 1 seconds')\n"
+            "print(f'BootOrder: {order}')\n"
+            "print('Boot0000* Windows Boot Manager')\n"
+            "print('Boot0001* SevynOS')\n"
+            "if created:\n"
+            "    print('Boot0002* SevynOS')\n"
+        )
+        efi_stub.chmod(0o755)
+        efivars = td / "efivars"
+        efivars.mkdir()
+
+        def boot_env(name, mode="ok"):
+            e = dict(env)
+            e["SEVYN_EFIBOOTMGR"] = str(efi_stub)
+            e["SEVYN_EFIVARS_DIR"] = str(efivars)
+            e["SEVYN_INSTALL_FORCE_BOOT_ENTRY"] = "1"
+            e["MOCK_EFI_STATE"] = str(td / f"efi-state-{name}")
+            e["MOCK_EFI_CALLS"] = str(td / f"efi-calls-{name}")
+            e["MOCK_EFI_MODE"] = mode
+            return e
+
+        d_boot = build_disk("boot-entry.img", "windows-free")
+        r = run([str(sevyn), "install", "install", "--disk",
+                 str(d_boot), "--yes"], env=boot_env("ok"))
+        efi_calls = (td / "efi-calls-ok").read_text().splitlines()
+        check("install with stub efibootmgr succeeds",
+              r.returncode == 0 and "install: ok" in r.stdout,
+              r.stdout[:400] + r.stderr[:400])
+        check("new boot entry (0002) first, stale SevynOS (0001) "
+              "not promoted",
+              "boot-entry: SevynOS (0002) first in BootOrder"
+              in r.stdout
+              and "-o 0002,0000,0001" in efi_calls,
+              r.stdout[:400] + str(efi_calls))
+        check("efibootmgr snapshot taken before --create",
+              efi_calls[0] == ""
+              and "--create" in efi_calls[1],
+              str(efi_calls))
+
+        # A failing --create: nonzero exit, no ok claim, but the
+        # fallback bootloader is verified on the new ESP.
+        d_boot_fail = build_disk("boot-entry-fail.img",
+                                 "windows-free")
+        r = run([str(sevyn), "install", "install", "--disk",
+                 str(d_boot_fail), "--yes"],
+                env=boot_env("fail", mode="fail-create"))
+        check("failed boot entry makes install exit nonzero",
+              r.returncode != 0, r.stdout[:400] + r.stderr[:400])
+        check("failed boot entry claims no install: ok",
+              "install: ok" not in r.stdout
+              and "install: incomplete" in r.stdout
+              and "boot entry" in r.stderr,
+              r.stdout[:400] + r.stderr[:400])
+        check("fallback BOOTX64.EFI present despite boot-entry "
+              "failure",
+              esp_file(d_boot_fail, 3, "/EFI/BOOT/BOOTX64.EFI")
+              is not None)
+
+        # No efivars (non-UEFI session): clear error, no ok.
+        d_boot_noefi = build_disk("boot-entry-noefi.img",
+                                  "windows-free")
+        e = boot_env("noefi")
+        e["SEVYN_EFIVARS_DIR"] = str(td / "no-efivars-here")
+        r = run([str(sevyn), "install", "install", "--disk",
+                 str(d_boot_noefi), "--yes"], env=e)
+        check("no UEFI variables fails honestly, no install: ok",
+              r.returncode != 0
+              and "install: ok" not in r.stdout
+              and "not booted via UEFI" in r.stderr,
+              r.stdout[:400] + r.stderr[:400])
+
+        # I3: a symlinked alias of the boot disk is the boot disk.
+        alias = td / "boot-alias.img"
+        alias.symlink_to(d_boot)
+        marker = td / "boot-marker-alias"
+        marker.write_text(f"mode=install\ndata_dev={d_boot}\n")
+        e = dict(env)
+        e["SEVYN_BOOT_MARKER"] = str(marker)
+        r = run([str(sevyn), "install", "probe", "--disk",
+                 str(alias)], env=e)
+        check("symlinked alias recognized as boot disk (probe)",
+              "disk-boot-disk: yes" in r.stdout, r.stdout[:400])
+        r = run([str(sevyn), "install", "wipe", "--disk",
+                 str(alias), "--yes"], env=e)
+        check("wipe via symlinked alias of boot disk refuses",
+              r.returncode != 0 and "boot disk" in r.stderr,
+              r.stdout[:300] + r.stderr[:300])
 
     failed = [c for c in CHECKS if not c[1]]
     print(f"\n{len(CHECKS) - len(failed)}/{len(CHECKS)} install checks passed")
