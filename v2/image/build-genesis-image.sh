@@ -1992,6 +1992,12 @@ done
 [ -f "$ROOT/image/fonts/SevynEmoji.ttf" ] || { echo "error: missing emoji font $ROOT/image/fonts/SevynEmoji.ttf" >&2; exit 1; }
 mkdir -p "$STAGE/usr/share/fonts/truetype/emoji"
 cp "$ROOT/image/fonts/SevynEmoji.ttf" "$STAGE/usr/share/fonts/truetype/emoji/FluentEmoji3D.ttf"
+# Assert the staged copy is the full font, not a truncated stub: a
+# short copy would load as no face and emoji would silently fall
+# back to monochrome DejaVu / .notdef on device (the painter logs
+# "PAINTER emoji face ... colour probe" at startup either way).
+[ "$(stat -c %s "$STAGE/usr/share/fonts/truetype/emoji/FluentEmoji3D.ttf")" = "$(stat -c %s "$ROOT/image/fonts/SevynEmoji.ttf")" ] || { echo "error: staged emoji font size mismatch" >&2; exit 1; }
+echo "emoji font staged: $(stat -c %s "$STAGE/usr/share/fonts/truetype/emoji/FluentEmoji3D.ttf") bytes"
 # Fontconfig emoji alias (2026-12-14 blank-emoji hardening): the
 # staged face's family is "Sevyn Emoji", which nothing asks for —
 # pages and apps ask for "emoji", "Apple Color Emoji", "Noto

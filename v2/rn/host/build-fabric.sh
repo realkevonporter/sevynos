@@ -447,8 +447,8 @@ ALL_LIBS="$(find "$BUILD_DIR" -name '*.a' ! -name '*lean*' ! -path '*/CMakeFiles
 # MapLibre core (Sevyn Maps S1): the core archive built above, merged
 # into libfabric.a alongside the Fabric targets — plus the vendored
 # sibling archives the core needs at link time, verified from the
-# core archive's undefined symbols: 26 hb_* (harfbuzz), 9 FT_*
-# (freetype), CSSColorParser::parse (csscolorparser). nunicode and
+# core archive's undefined symbols: 26 hb_* (harfbuzz),
+# CSSColorParser::parse (csscolorparser). nunicode and
 # parsedate are merged too (small, same closure — the link decides
 # whether they are pulled). The tile-spec archives (libmlt-cpp.a,
 # libfastpfor-lib.a) are merged too: the core references
@@ -457,9 +457,25 @@ ALL_LIBS="$(find "$BUILD_DIR" -name '*.a' ! -name '*lean*' ! -path '*/CMakeFiles
 # NOT merged: the system libsqlite3 (already in the host link line)
 # provides the same sqlite3_* symbols, and merging the vendored copy
 # would put two sqlite builds in the host binary.
-MAPLIBRE_LIBS="$(find "$MAPLIBRE_BUILD_DIR" \( -name 'libmbgl-core.a' -o -name 'libmbgl-harfbuzz.a' -o -name 'libmbgl-freetype.a' -o -name 'libmbgl-vendor-csscolorparser.a' -o -name 'libmbgl-vendor-nunicode.a' -o -name 'libmbgl-vendor-parsedate.a' -o -name 'libmlt-cpp.a' -o -name 'libfastpfor-lib.a' \) ! -path '*/CMakeFiles/*' | sort)"
-[ "$(printf '%s\n' "$MAPLIBRE_LIBS" | wc -l)" -eq 8 ] || {
-  echo "error: expected 8 MapLibre archives, found: $MAPLIBRE_LIBS" >&2
+# libmbgl-freetype.a is deliberately NOT merged either (2026-12-16,
+# Kevon: colour emoji never render on device, monochrome DejaVu /
+# .notdef fallback everywhere): the host painter links the SYSTEM
+# libfreetype (build-host.sh / build-m9-image.sh pkg-config freetype2,
+# PNG-enabled, so CBDT colour emoji decode), but merging MapLibre's
+# vendored FreeType put a second FreeType build in libfabric.a ahead
+# of the shared lib on the link line — the painter's FT_* calls (and
+# MapLibre's 9 FT_*) resolved to the vendored build, whose config is
+# MapLibre's (brotli/zlib off, PNG only if its cmake happened to find
+# it), and CBDT glyph loads failed into the never-blank fallback.
+# The painter tests link only the system FreeType, so they passed
+# while the device rendered mono. One FreeType per binary: MapLibre's
+# FT_* resolve against the system libfreetype already in every host
+# link line (the sqlite precedent above). The verify step below
+# fails the build if any FT_* symbol is ever DEFINED in libfabric.a
+# again.
+MAPLIBRE_LIBS="$(find "$MAPLIBRE_BUILD_DIR" \( -name 'libmbgl-core.a' -o -name 'libmbgl-harfbuzz.a' -o -name 'libmbgl-vendor-csscolorparser.a' -o -name 'libmbgl-vendor-nunicode.a' -o -name 'libmbgl-vendor-parsedate.a' -o -name 'libmlt-cpp.a' -o -name 'libfastpfor-lib.a' \) ! -path '*/CMakeFiles/*' | sort)"
+[ "$(printf '%s\n' "$MAPLIBRE_LIBS" | wc -l)" -eq 7 ] || {
+  echo "error: expected 7 MapLibre archives, found: $MAPLIBRE_LIBS" >&2
   exit 1
 }
 ALL_LIBS="$(printf '%s\n%s\n' "$ALL_LIBS" "$MAPLIBRE_LIBS" | sort)"
@@ -534,6 +550,16 @@ echo "libfabric.a objects: $OBJ_COUNT"
 # the core archive merged in. Namespace is `mln`, not `mbgl` — the
 # mbgl -> mln rename landed 2026-08-14 (PR #4487) and the S1 pin is
 # Dec 2026, post-rename.
+# One FreeType per binary (see the merge comment above): libfabric.a
+# must not DEFINE any FT_* symbol — the host's system libfreetype
+# provides them. A defined FT_* here means a vendored FreeType crept
+# back into the merge and will interpose the painter's calls.
+if nm "$FABRIC_A" 2>/dev/null | grep -qE ' [Tt] FT_'; then
+  echo "error: libfabric.a defines FT_* symbols (vendored FreeType merged?) — colour emoji will break" >&2
+  nm "$FABRIC_A" 2>/dev/null | grep -E ' [Tt] FT_' | head -20 >&2
+  exit 1
+fi
+echo "libfabric.a defines no FT_* symbols (system FreeType only)"
 for sym in "facebook::react::ShadowNode" "YGNodeNew" "facebook::jsi::Value" "mln::Map"; do
   nm -C "$FABRIC_A" 2>/dev/null | grep -q "$sym" || {
     echo "error: expected symbol $sym not found in libfabric.a" >&2

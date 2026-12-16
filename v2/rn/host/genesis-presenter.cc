@@ -778,9 +778,13 @@ bool GenesisPresenter::atlasGlyph(uint32_t cp, float size, bool bold,
                                  float& v1, int& w, int& h,
                                  int& bitmapLeft, int& bitmapTop,
                                  int& advance26, bool& color, bool& lcd) {
+  // Phase bits 58-61: low two are the LCD subpixel phase, bit 2/3
+  // (phase values 4/8) are the VS16/VS15 face steering the text loop
+  // peeks ahead for — ❤️ (colour) and ❤ (mono) must not share an
+  // atlas entry.
   uint64_t key = ((uint64_t)(bold ? 1 : 0) << 56) |
       ((uint64_t)(mono ? 1 : 0) << 57) |
-      ((uint64_t)(phase & 0x3) << 58) |
+      ((uint64_t)(phase & 0xF) << 58) |
       ((uint64_t)(uint32_t)ceilf(size) << 32) | cp;
   for (auto& e : atlas_) {
     if (e.first == key && e.second.family == family) {
@@ -1283,6 +1287,22 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
             if (phase == 3) {
               phase = 0;
               penInt += 1;
+            }
+            // VS16/VS15 lookahead, matching Painter::drawText: a
+            // following U+FE0F promotes the base to the colour emoji
+            // face (❤️), U+FE0E demotes it to text. The steering
+            // rides in phase bits 2/3, which glyphFor interprets;
+            // the modifier itself renders as an empty zero-advance
+            // glyph on the next iteration. Without this peek the
+            // presenter drew ❤️ as the monochrome DejaVu heart while
+            // the CPU painter drew it in colour.
+            if (j < line.size()) {
+              uint32_t next = 0;
+              utf8DecodeLocal(line, j, next);
+              if (next == 0xFE0F)
+                phase |= 4;
+              else if (next == 0xFE0E)
+                phase |= 8;
             }
             float u0 = 0, v0 = 0, u1 = 0, v1 = 0;
             int gw = 0, gh = 0, bl = 0, bt = 0, adv26 = 0;

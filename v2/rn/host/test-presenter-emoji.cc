@@ -269,10 +269,12 @@ int main() {
   check(countNonWhite(fb, 10, 10, 200, 60) > 600,
         "presenter 😀🔥🚀 non-blank");
 
-  // Row 2: sequences are non-blank (heart mono on this path, flag
-  // as letters, thumbs-up colour).
+  // Row 2: sequences are non-blank (heart COLOUR via VS16 peek,
+  // flag as letters, thumbs-up colour).
   check(countNonWhite(fb, 10, 70, 300, 120) > 300,
         "presenter ❤️ flag skin-tone row non-blank");
+  check(countSaturated(fb, 10, 70, 60, 120) > 100,
+        "presenter ❤️ is the colour heart (VS16 peek)");
   check(countSaturated(fb, 10, 70, 300, 120) > 100,
         "presenter skin-tone row has colour (thumbs-up)");
 
@@ -290,16 +292,13 @@ int main() {
         "presenter mixed text+emoji non-blank");
 
   // CPU/GPU agreement: same ops through the CPU painter, sampled
-  // across every row except the ❤️ row (documented divergence:
-  // colour heart on CPU, monochrome heart on the presenter).
+  // across every row (❤️ row included since the VS16 peek landed).
   Painter cpu(W, H);
   cpu.beginFrame(kWhite);
   cpu.paint(ops);
   int worst = 0;
   int sampled = 0;
   for (int y = 12; y < 240; y += 7) {
-    if (y >= 70 && y < 130)
-      continue; // ❤️ row: known CPU/presenter divergence
     for (int x = 12; x < 400; x += 7) {
       int gr, gg, gb, cr, cg, cb;
       pxAt(fb, x, y, gr, gg, gb);
