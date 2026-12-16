@@ -68,6 +68,13 @@ Scenarios:
                   released, the renew succeeds (E1)
   resume-wired    `net resume` renews wired DHCP even when wifi
                   already renewed successfully (E2)
+  scan            automatic scanning's CLI gate: a plain scan
+                  lists networks; FAIL-BUSY fails honestly with
+                  no stale scan_results read; a connect in
+                  progress (AUTHENTICATING / ASSOCIATING /
+                  4WAY / GROUP) defers the scan without issuing
+                  one; a held scan flock (another surface's scan)
+                  fails fast, released it scans again
 
 Run: python3 v2/update/test-wifi.py
 Exit 0 = all checks pass.
@@ -127,7 +134,8 @@ if cmd == "ping":
     print("PONG")
 elif cmd == "scan":
     # A supplicant stuck retrying a failed network refuses scans.
-    print("FAIL-BUSY" if get_state() == "jamaica-retry" else "OK")
+    print("FAIL-BUSY" if get_state() == "jamaica-retry"
+          or scenario == "scan-busy" else "OK")
 elif cmd == "scan_results":
     print("bssid / frequency / signal level / flags / ssid")
     if scenario == "wpa2":
@@ -203,7 +211,11 @@ elif cmd == "select_network":
     print("OK")
 elif cmd == "status":
     st = get_state()
-    if scenario == "resume":
+    if st.startswith("wpa:"):
+        print(f"wpa_state={st[4:]}")
+        print("ssid=Jamaica")
+        print("bssid=fa:d0:0e:02:cc:f5")
+    elif scenario == "resume":
         print("wpa_state=COMPLETED")
         print("ssid=Jamaica")
         print("bssid=fa:d0:0e:02:cc:f5")
@@ -364,10 +376,10 @@ def main():
     def read_calls():
         return Path(calls).read_text().splitlines()
 
-    def run_cli(args, scenario="", extra_env=None):
+    def run_cli(args, scenario="", extra_env=None, state=""):
         Path(calls).write_text("")
         Path(dhcp_calls).write_text("")
-        Path(state_file).write_text("")
+        Path(state_file).write_text(state)
         env = dict(os.environ)
         env.update({
             "SEVYN_WPA_CLI": mock,
@@ -601,6 +613,44 @@ def main():
           and "eth0" in dhcp_ifaces, out + str(dhcp_ifaces))
     check("resume logs the wired renewal",
           "DHCP lease renewed on eth0" in out, out)
+
+    # Automatic scanning: the CLI scan gate every surface shares.
+    scan_env = {"SEVYN_WIFI_SCAN_WAIT_S": "0"}
+    rc, out = run_cli(["net", "wifi", "scan"], extra_env=scan_env)
+    check("scan lists networks", rc == 0 and "Jamaica" in out
+          and "xfinitywifi" in out, out)
+    check("scan issues scan then scan_results",
+          read_calls().count("scan") == 1
+          and "scan_results" in read_calls(), str(read_calls()))
+
+    rc, out = run_cli(["net", "wifi", "scan"], scenario="scan-busy",
+                      extra_env=scan_env)
+    check("FAIL-BUSY scan fails honestly",
+          rc != 0 and "FAIL-BUSY" in out, out)
+    check("FAIL-BUSY never reads stale scan_results",
+          "scan_results" not in read_calls() and "Jamaica" not in out,
+          out + str(read_calls()))
+
+    for wpa_state in ("AUTHENTICATING", "ASSOCIATING",
+                      "4WAY_HANDSHAKE", "GROUP_HANDSHAKE"):
+        rc, out = run_cli(["net", "wifi", "scan"], extra_env=scan_env,
+                          state=f"wpa:{wpa_state}")
+        check(f"scan deferred while {wpa_state}",
+              rc != 0 and "deferred" in out and wpa_state in out, out)
+        check(f"no scan issued while {wpa_state}",
+              "scan" not in read_calls()
+              and "disconnect" not in read_calls(), str(read_calls()))
+
+    scan_lock_path = os.path.join(lock_dir, "sevyn-wifi-scan.lock")
+    with open(scan_lock_path, "w") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        rc, out = run_cli(["net", "wifi", "scan"], extra_env=scan_env)
+        check("held scan lock fails fast (no duplicate scan)",
+              rc != 0 and "already in progress" in out
+              and "scan" not in read_calls(), out + str(read_calls()))
+    rc, out = run_cli(["net", "wifi", "scan"], extra_env=scan_env)
+    check("released scan lock lets the scan run",
+          rc == 0 and "Jamaica" in out, out)
 
     if FAILURES:
         print(f"\n{len(FAILURES)} FAILURES")

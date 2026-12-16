@@ -78,9 +78,14 @@ import {
   INLINE_MENU_ID,
 } from "./context-menu";
 import {
+  WIFI_AUTOSCAN_INTERVAL_MS,
+  mergeWifiNetworks,
   openWifiMenu,
   dispatchWifiMenuPick,
   dismissWifiMenu,
+  wifiAutoscanDelayMs,
+  wifiMenuIsOpen,
+  wifiNetworksChanged,
   buildWifiMenuItems,
   parseWifiScan,
   parseWifiSaved,
@@ -215,7 +220,19 @@ export function Shell(): React.ReactElement {
   const wifiMenuData = React.useRef<{
     networks: WifiMenuNetwork[];
     radioOn: boolean;
-  }>({ networks: [], radioOn: true });
+    currentSsid: string | null;
+    available: boolean;
+  }>({ networks: [], radioOn: true, currentSsid: null, available: false });
+  // Automatic scanning while the dropdown is open (wifi-menu.ts
+  // cadence): timer + consecutive-failure count for the backoff,
+  // and ref mirrors of the busy/connecting flags so a timer tick
+  // never reads them stale.
+  const wifiBusyRef = React.useRef(false);
+  const wifiConnectingRef = React.useRef(false);
+  const wifiMenuTimerRef = React.useRef<ReturnType<typeof setTimeout> | undefined>(
+    undefined,
+  );
+  const wifiMenuFailuresRef = React.useRef(0);
   // Dock order (gap unit 17): a re-render trigger only — bumping
   // this after a reorder re-reads the order file immediately (the
   // shell otherwise re-renders on app events).
@@ -1248,21 +1265,99 @@ export function Shell(): React.ReactElement {
   }, [controlCenter, launcher]);
 
   // WiFi dropdown (wifi-menu.ts): the tray icon opens a Genesis
-  // inline menu from a live scan. The scan takes ~4 s; the tray
-  // label reads "Scanning…" while it runs (wifiBusy). The three
-  // reads run in parallel — the scan is the slow one.
+  // inline menu from a live scan — no manual scan step. While the
+  // menu stays open it keeps re-scanning on the wifi-menu.ts
+  // cadence, so a network that comes into range appears in the
+  // open list on its own; the menu is only redrawn when the list
+  // or connection actually changed (signal wobble never redraws
+  // it), a busy/deferred scan keeps the shown menu and backs
+  // off, and a pick/dismiss stops the timer for good — a late
+  // scan never resurrects a closed menu. The opening scan takes
+  // ~4 s; the tray label reads "Scanning…" while it runs
+  // (wifiBusy). The three reads run in parallel — the scan is
+  // the slow one.
+  function stopWifiMenuAutoRefresh(): void {
+    if (wifiMenuTimerRef.current !== undefined) {
+      clearTimeout(wifiMenuTimerRef.current);
+      wifiMenuTimerRef.current = undefined;
+    }
+  }
+  function scheduleWifiMenuAutoRefresh(ms: number): void {
+    stopWifiMenuAutoRefresh();
+    const timer = setTimeout(() => void refreshWifiMenu(), ms);
+    if (typeof timer === "object" && timer !== null && "unref" in timer) {
+      (timer as { unref: () => void }).unref();
+    }
+    wifiMenuTimerRef.current = timer;
+  }
+  async function refreshWifiMenu(): Promise<void> {
+    if (!wifiMenuIsOpen()) return;
+    if (wifiBusyRef.current || wifiConnectingRef.current) {
+      scheduleWifiMenuAutoRefresh(WIFI_AUTOSCAN_INTERVAL_MS);
+      return;
+    }
+    wifiBusyRef.current = true;
+    const [scanRaw, savedRaw, statusRaw] = await Promise.all([
+      Sevyn.execAsync("sevyn net wifi scan"),
+      Sevyn.execAsync("sevyn net wifi saved"),
+      Sevyn.execAsync("sevyn net wifi status"),
+    ]);
+    wifiBusyRef.current = false;
+    if (!wifiMenuIsOpen()) return;
+    const scan = execResult(scanRaw);
+    if (scan.code !== 0) {
+      wifiMenuFailuresRef.current += 1;
+      scheduleWifiMenuAutoRefresh(wifiAutoscanDelayMs(wifiMenuFailuresRef.current));
+      return;
+    }
+    wifiMenuFailuresRef.current = 0;
+    const saved = parseWifiSaved(savedRaw);
+    const status = parseWifiStatus(statusRaw);
+    const marked = parseWifiScan(scanRaw).map((n) => ({
+      ...n,
+      saved: saved.indexOf(n.ssid) >= 0,
+    }));
+    const prev = wifiMenuData.current;
+    const merged = mergeWifiNetworks(prev.networks, marked);
+    const changed =
+      !prev.available ||
+      prev.radioOn !== status.radioOn ||
+      prev.currentSsid !== status.currentSsid ||
+      wifiNetworksChanged(prev.networks, merged, false);
+    wifiMenuData.current = {
+      networks: merged,
+      radioOn: status.radioOn,
+      currentSsid: status.currentSsid,
+      available: true,
+    };
+    if (changed) {
+      const items = buildWifiMenuItems(
+        merged,
+        saved,
+        status.currentSsid,
+        status.radioOn,
+        true,
+      );
+      const anchor = wifiMenuAnchor(getSurfaceSizeSnapshot().width);
+      openWifiMenu(anchor.x, anchor.y, items, handleWifiPick, stopWifiMenuAutoRefresh);
+    }
+    scheduleWifiMenuAutoRefresh(WIFI_AUTOSCAN_INTERVAL_MS);
+  }
   async function openWifiDropdown(): Promise<void> {
-    if (wifiBusy) return;
+    if (wifiBusyRef.current) return;
+    stopWifiMenuAutoRefresh();
     dismissContextMenu();
     dismissWifiMenu();
     Sevyn.closeMenu();
     setControlCenter(false);
+    wifiBusyRef.current = true;
     setWifiBusy(true);
     const [scanRaw, savedRaw, statusRaw] = await Promise.all([
       Sevyn.execAsync("sevyn net wifi scan"),
       Sevyn.execAsync("sevyn net wifi saved"),
       Sevyn.execAsync("sevyn net wifi status"),
     ]);
+    wifiBusyRef.current = false;
     setWifiBusy(false);
     const scan = execResult(scanRaw);
     const networks = parseWifiScan(scanRaw);
@@ -1276,7 +1371,12 @@ export function Shell(): React.ReactElement {
       ...n,
       saved: saved.indexOf(n.ssid) >= 0,
     }));
-    wifiMenuData.current = { networks: marked, radioOn: status.radioOn };
+    wifiMenuData.current = {
+      networks: marked,
+      radioOn: status.radioOn,
+      currentSsid: status.currentSsid,
+      available: scan.code === 0,
+    };
     const items = buildWifiMenuItems(
       marked,
       saved,
@@ -1285,7 +1385,17 @@ export function Shell(): React.ReactElement {
       scan.code === 0,
     );
     const anchor = wifiMenuAnchor(getSurfaceSizeSnapshot().width);
-    openWifiMenu(anchor.x, anchor.y, items, handleWifiPick, () => {});
+    const opened = openWifiMenu(
+      anchor.x,
+      anchor.y,
+      items,
+      handleWifiPick,
+      stopWifiMenuAutoRefresh,
+    );
+    if (opened) {
+      wifiMenuFailuresRef.current = 0;
+      scheduleWifiMenuAutoRefresh(WIFI_AUTOSCAN_INTERVAL_MS);
+    }
   }
 
   // A WiFi menu pick: toggle, disconnect, a network row, Settings.
@@ -1336,11 +1446,13 @@ export function Shell(): React.ReactElement {
   // dialog when a stored-credential connect fails. Failures show
   // the CLI's final error line in the dialog (not a retry note).
   async function connectWifiFromMenu(ssid: string, password: string): Promise<boolean> {
-    if (wifiConnecting) return true;
+    if (wifiConnectingRef.current) return true;
+    wifiConnectingRef.current = true;
     setWifiConnecting(true);
     setWifiMessage("");
     const cmd = "sevyn net wifi connect " + q(ssid) + (password ? " " + q(password) : "");
     const { code, out } = execResult(await Sevyn.execAsync(cmd));
+    wifiConnectingRef.current = false;
     setWifiConnecting(false);
     if (code !== 0) {
       setWifiMessage(wifiConnectError(out, "Could not connect."));

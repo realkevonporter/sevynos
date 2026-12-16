@@ -83,6 +83,7 @@ export function parseWifiSaved(raw: string): string[] {
 export function parseWifiStatus(raw: string): {
   radioOn: boolean;
   currentSsid: string | null;
+  state: string;
 } {
   const nl = raw.indexOf("\n");
   const out = nl < 0 ? "" : raw.slice(nl + 1);
@@ -95,7 +96,97 @@ export function parseWifiStatus(raw: string): {
   return {
     radioOn: state !== "off",
     currentSsid: ssid && ssid !== "none" ? ssid : null,
+    state,
   };
+}
+
+// --- Automatic scanning (Kevon 2026-12-15) ----------------------
+// A network that comes into range must appear in the list on its
+// own, without a manual scan. Every visible list (tray menu,
+// onboarding step; Settings has its synced copy of this policy in
+// wifi-autoscan.ts) re-scans on this cadence while it is on
+// screen. The CLI scan itself takes ~3 s, so the period is
+// measured from the END of one scan to the start of the next:
+// ~13 s between fresh lists, never a scan storm. A failed or
+// busy/deferred scan (FAIL-BUSY, a connect in progress — the CLI
+// refuses to scan then, see cmd_net_wifi_scan) backs off
+// 10 s -> 20 s -> 40 s -> 60 s and keeps the list already shown;
+// the next success resets the cadence. No surface scans while a
+// connect it started is in flight, and the CLI gate covers a
+// connect started elsewhere (another surface, a saved network
+// retrying on its own).
+export const WIFI_AUTOSCAN_INTERVAL_MS = 10000;
+export const WIFI_AUTOSCAN_MAX_BACKOFF_MS = 60000;
+
+// Delay before the next automatic scan: the plain interval after
+// a success (failures === 0), doubling per consecutive failure,
+// capped. Pure, so the policy is unit-testable.
+export function wifiAutoscanDelayMs(consecutiveFailures: number): number {
+  if (consecutiveFailures <= 0) return WIFI_AUTOSCAN_INTERVAL_MS;
+  const delay = WIFI_AUTOSCAN_INTERVAL_MS * 2 ** consecutiveFailures;
+  return Math.min(delay, WIFI_AUTOSCAN_MAX_BACKOFF_MS);
+}
+
+// wpa_state values that mean a connect attempt is in flight. An
+// automatic scan must never start in one of these — scanning
+// mid-handshake is how a retrying saved network poisons the next
+// connect (Jamaica / xfinitywifi, 2026-12-15). The CLI enforces
+// the same gate; surfaces check first so they can stay silent.
+export function wifiStateIsConnecting(state: string): boolean {
+  return (
+    state === "AUTHENTICATING" ||
+    state === "ASSOCIATING" ||
+    state === "ASSOCIATED" ||
+    state === "4WAY_HANDSHAKE" ||
+    state === "GROUP_HANDSHAKE"
+  );
+}
+
+// Merge a fresh scan into the list already on screen without
+// churn: networks still in range keep their row position (signal
+// jitter must not reshuffle the list under the user's finger),
+// vanished networks drop out, and newly-seen networks append in
+// scan order (strongest first among themselves). The first scan
+// (prev empty) is the scan order unchanged.
+export function mergeWifiNetworks<T extends { ssid: string }>(prev: T[], next: T[]): T[] {
+  const nextBySsid = new Map(next.map((n) => [n.ssid, n]));
+  const merged: T[] = [];
+  for (const old of prev) {
+    const fresh = nextBySsid.get(old.ssid);
+    if (fresh) {
+      merged.push(fresh);
+      nextBySsid.delete(old.ssid);
+    }
+  }
+  for (const fresh of next) {
+    if (nextBySsid.has(fresh.ssid)) merged.push(fresh);
+  }
+  return merged;
+}
+
+// Whether two lists differ in anything a row shows. Signal is
+// optional: the tray menu ignores it (a dBm wobble must not redraw
+// the Genesis menu), the in-panel lists include it (the row text
+// updates in place, positions held by mergeWifiNetworks).
+export function wifiNetworksChanged<T extends WifiMenuNetwork>(
+  prev: T[],
+  next: T[],
+  includeSignal: boolean,
+): boolean {
+  if (prev.length !== next.length) return true;
+  for (let i = 0; i < prev.length; i++) {
+    const a = prev[i];
+    const b = next[i];
+    if (
+      a.ssid !== b.ssid ||
+      a.secured !== b.secured ||
+      a.saved !== b.saved ||
+      (includeSignal && a.signal !== b.signal)
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 // The signal + lock text for a network row (the shortcut slot,
@@ -259,6 +350,13 @@ export function dispatchWifiMenuPick(item: string): boolean {
   p.onPick(item);
   p.onSettled();
   return true;
+}
+
+// Is the Wi-Fi menu still open? The auto-refresh timer asks
+// before re-scanning: a pick or dismiss clears the pending slot,
+// and a closed menu must never be resurrected by a late scan.
+export function wifiMenuIsOpen(): boolean {
+  return pending !== null;
 }
 
 export function dismissWifiMenu(): void {

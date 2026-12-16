@@ -8,6 +8,13 @@
 // ship: every row here comes from `sevyn net wifi scan`, and a
 // tap runs the real connect (up to ~30 s association + DHCP).
 //
+// Automatic scanning (Kevon 2026-12-15): while the list (or the
+// Connected view) is on screen it re-scans on the wifi-menu.ts
+// cadence, so a network that comes into range appears with no
+// Rescan tap; the refresh is silent (no "Scanning…" churn), is
+// skipped while a password is typed or a connect is in flight,
+// and a busy/deferred scan keeps the shown list and backs off.
+//
 // Flow: on mount, `wifi status` first — already associated (a
 // resumed or pre-connected device) lands straight on Connected;
 // radio off offers Turn Wi-Fi On; no interface (QEMU) is
@@ -42,13 +49,18 @@ import * as React from "react";
 import { View, Text, Pressable, TextInput } from "./host";
 import { accentFill, resolveAccent, type ThemeMode } from "./theme";
 import {
+  WIFI_AUTOSCAN_INTERVAL_MS,
+  mergeWifiNetworks,
   parseWifiScan,
   parseWifiSaved,
   parseWifiStatus,
   execResult,
   wifiConnectError,
   q,
+  wifiAutoscanDelayMs,
   wifiNetworkShortcut,
+  wifiNetworksChanged,
+  wifiStateIsConnecting,
   type WifiMenuNetwork,
 } from "./wifi-menu";
 import type { StepProps } from "./Onboarding";
@@ -122,6 +134,14 @@ export function WifiStep(props: StepProps): React.ReactElement {
   // the user backs out mid-flight — never setState into an
   // unmounted step.
   const alive = React.useRef(true);
+  // Mirrors for the auto-refresh timer, which must never act on a
+  // stale phase/list picture from the render that armed it.
+  const phaseRef = React.useRef(phase);
+  phaseRef.current = phase;
+  const networksRef = React.useRef(networks);
+  networksRef.current = networks;
+  const connectedSsidRef = React.useRef(connectedSsid);
+  connectedSsidRef.current = connectedSsid;
   React.useEffect(() => {
     alive.current = true;
     return () => {
@@ -159,12 +179,13 @@ export function WifiStep(props: StepProps): React.ReactElement {
     if (!alive.current) return;
     if (execResult(scanRaw).code === 0) {
       const saved = parseWifiSaved(savedRaw);
-      setNetworks(
-        parseWifiScan(scanRaw).map((n) => ({
-          ...n,
-          saved: saved.indexOf(n.ssid) >= 0,
-        })),
-      );
+      const marked = parseWifiScan(scanRaw).map((n) => ({
+        ...n,
+        saved: saved.indexOf(n.ssid) >= 0,
+      }));
+      const merged = mergeWifiNetworks(networksRef.current, marked);
+      networksRef.current = merged;
+      setNetworks(merged);
     }
     setPhase(current ? "connected" : "list");
   };
@@ -178,6 +199,78 @@ export function WifiStep(props: StepProps): React.ReactElement {
   loadRef.current = load;
   React.useEffect(() => {
     void loadRef.current();
+  }, []);
+
+  // One silent automatic refresh: status first (never scan into
+  // an active connect — the CLI gate is the backstop), then scan
+  // + saved, merged into the shown list without reshuffling it.
+  // Returns whether a fresh list landed, for the backoff. A
+  // connection gained on its own (a saved network auto-joining)
+  // moves the step to Connected, the same landing load() makes.
+  const refreshNetworks = async (): Promise<boolean> => {
+    if (!alive.current) return false;
+    const statusRaw = await Sevyn.execAsync("sevyn net wifi status");
+    if (!alive.current || execResult(statusRaw).code !== 0) return false;
+    const status = parseWifiStatus(statusRaw);
+    if (!status.radioOn || wifiStateIsConnecting(status.state)) return false;
+    const [scanRaw, savedRaw] = await Promise.all([
+      Sevyn.execAsync("sevyn net wifi scan"),
+      Sevyn.execAsync("sevyn net wifi saved"),
+    ]);
+    if (!alive.current || execResult(scanRaw).code !== 0) return false;
+    const saved = parseWifiSaved(savedRaw);
+    const marked = parseWifiScan(scanRaw).map((n) => ({
+      ...n,
+      saved: saved.indexOf(n.ssid) >= 0,
+    }));
+    const merged = mergeWifiNetworks(networksRef.current, marked);
+    if (wifiNetworksChanged(networksRef.current, merged, true)) {
+      setNetworks(merged);
+    }
+    networksRef.current = merged;
+    if (status.currentSsid && status.currentSsid !== connectedSsidRef.current) {
+      props.setState({ wifi: status.currentSsid });
+      setConnectedSsid(status.currentSsid);
+      if (phaseRef.current === "list") setPhase("connected");
+    }
+    return true;
+  };
+  const refreshRef = React.useRef(refreshNetworks);
+  refreshRef.current = refreshNetworks;
+
+  // The auto-refresh timer: first tick one interval after mount
+  // (load() already scanned), then the wifi-menu.ts cadence with
+  // backoff on busy/deferred/failed scans. Only the list and
+  // Connected phases refresh — never while loading, typing a
+  // password, or connecting. Self-rescheduling setTimeout (no
+  // setInterval in this runtime), unref'd where offered so test
+  // processes are not held open.
+  React.useEffect(() => {
+    let stopped = false;
+    let failures = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const arm = (ms: number): void => {
+      timer = setTimeout(() => void tick(), ms);
+      if (typeof timer === "object" && timer !== null && "unref" in timer) {
+        (timer as { unref: () => void }).unref();
+      }
+    };
+    const tick = async (): Promise<void> => {
+      if (stopped || !alive.current) return;
+      if (phaseRef.current !== "list" && phaseRef.current !== "connected") {
+        arm(WIFI_AUTOSCAN_INTERVAL_MS);
+        return;
+      }
+      const ok = await refreshRef.current();
+      if (stopped || !alive.current) return;
+      failures = ok ? 0 : failures + 1;
+      arm(wifiAutoscanDelayMs(failures));
+    };
+    arm(WIFI_AUTOSCAN_INTERVAL_MS);
+    return () => {
+      stopped = true;
+      if (timer !== undefined) clearTimeout(timer);
+    };
   }, []);
 
   // One connect attempt. Returns whether it succeeded, so a

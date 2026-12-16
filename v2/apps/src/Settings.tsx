@@ -115,6 +115,13 @@ import {
   restartPendingDetail,
   type UpdateStatus,
 } from "./update-ui";
+import {
+  WIFI_AUTOSCAN_INTERVAL_MS,
+  mergeWifiNetworks,
+  wifiAutoscanDelayMs,
+  wifiNetworksChanged,
+  wifiStateIsConnecting,
+} from "./wifi-autoscan";
 
 function readWallpaperStyle(): string {
   const { out } = runCli("sevyn settings get wallpaperStyle");
@@ -924,6 +931,25 @@ export function Settings(): React.ReactElement {
     readWifiFirmwareNeedsDownload(),
   );
   const [fwInstalling, setFwInstalling] = React.useState<boolean>(false);
+  // Automatic scanning (wifi-autoscan.ts): the timer tick reads
+  // refs, not state, so a tick armed renders ago never acts on a
+  // stale connecting/selected/radio picture. The mirrors are
+  // assigned on every render below the state they track.
+  const wifiRef = React.useRef(wifi);
+  wifiRef.current = wifi;
+  const networksRef = React.useRef(networks);
+  networksRef.current = networks;
+  const wifiMessageRef = React.useRef(wifiMessage);
+  wifiMessageRef.current = wifiMessage;
+  const scanningRef = React.useRef(false);
+  const connectingRef = React.useRef("");
+  const selectedRef = React.useRef(selected);
+  selectedRef.current = selected;
+  const fwInstallingRef = React.useRef(fwInstalling);
+  fwInstallingRef.current = fwInstalling;
+  const scanWifiRef = React.useRef<(auto: boolean) => Promise<boolean>>(
+    async () => false,
+  );
   const [powerMessage, setPowerMessage] = React.useState<string>("");
   const [timeState, setTimeState] = React.useState<TimeState>(() => readTime());
   const [timezoneInput, setTimezoneInput] = React.useState<string>(timeState.timezone);
@@ -1056,6 +1082,64 @@ export function Settings(): React.ReactElement {
     // refreshUpdate is stable for this component (defined below).
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pane, update, updateChecking, updateCheckFailed, updateApplyStarted]);
+  // Automatic Wi-Fi scanning: while the Wi-Fi pane is on screen,
+  // scan on entry and keep re-scanning (wifi-autoscan.ts cadence)
+  // so a network that comes into range appears in the list with
+  // no manual Scan tap — the button stays as an extra. The tick
+  // re-reads the radio status first (cheap, and the only way an
+  // off->on flip from the tray menu is noticed), then stays
+  // silent and keeps the shown list when a connect is in flight
+  // (this pane's or the supplicant's own retry — the CLI gate is
+  // the backstop), while a password is being typed for a selected
+  // network, or while firmware installs. A busy/deferred/failed
+  // scan backs off; it never clears the list or overwrites a
+  // message. Self-rescheduling setTimeout (no setInterval in
+  // this runtime), unref'd where the runtime offers it so test
+  // processes are not held open.
+  React.useEffect(() => {
+    if (pane !== "wifi") return undefined;
+    let stopped = false;
+    let failures = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const arm = (ms: number): void => {
+      timer = setTimeout(() => void tick(), ms);
+      if (typeof timer === "object" && timer !== null && "unref" in timer) {
+        (timer as { unref: () => void }).unref();
+      }
+    };
+    const tick = async (): Promise<void> => {
+      if (stopped) return;
+      const fresh = readWifi();
+      if (
+        fresh.available !== wifiRef.current.available ||
+        fresh.state !== wifiRef.current.state ||
+        fresh.ssid !== wifiRef.current.ssid ||
+        fresh.address !== wifiRef.current.address
+      ) {
+        setWifi(fresh);
+      }
+      if (
+        !fresh.available ||
+        fresh.state === "off" ||
+        connectingRef.current !== "" ||
+        selectedRef.current !== "" ||
+        fwInstallingRef.current ||
+        wifiStateIsConnecting(fresh.state)
+      ) {
+        arm(WIFI_AUTOSCAN_INTERVAL_MS);
+        return;
+      }
+      const ok = await scanWifiRef.current(true);
+      if (stopped) return;
+      failures = ok ? 0 : failures + 1;
+      arm(wifiAutoscanDelayMs(failures));
+    };
+    arm(0);
+    return () => {
+      stopped = true;
+      if (timer !== undefined) clearTimeout(timer);
+    };
+  }, [pane]);
   const [navSearch, setNavSearch] = React.useState<string>("");
   const [about, setAbout] = React.useState<AboutInfo | null>(null);
   // Sound: the hardware Master level, read back from audiod on
@@ -1642,15 +1726,29 @@ export function Settings(): React.ReactElement {
     Sevyn.log("SETTINGS power=restart");
   }
 
-  async function scanWifi(): Promise<void> {
-    if (scanning) return;
-    setScanning(true);
-    setWifiMessage("");
+  // One scan, manual (the Scan button) or automatic (the pane
+  // timer above). Returns whether a fresh list landed, so the
+  // timer can back off on busy/deferred/failed scans. An
+  // automatic scan is silent: no "Scanning…" button churn, no
+  // message overwrite, and the shown list is kept on failure.
+  // The ref guard (not the `scanning` state, which a timer tick
+  // could read stale) makes overlapping scans impossible from
+  // this pane; the CLI scan lock covers other surfaces.
+  async function scanWifi(auto = false): Promise<boolean> {
+    if (scanningRef.current || connectingRef.current !== "") return false;
+    scanningRef.current = true;
+    if (!auto) {
+      setScanning(true);
+      setWifiMessage("");
+    }
     const { code, out } = await runCliAsync("sevyn net wifi scan");
-    setScanning(false);
     if (code !== 0) {
-      setWifiMessage(out.trim().split("\n")[0] || "Scan failed.");
-      return;
+      scanningRef.current = false;
+      if (!auto) {
+        setScanning(false);
+        setWifiMessage(out.trim().split("\n")[0] || "Scan failed.");
+      }
+      return false;
     }
     const found: WifiNetwork[] = [];
     // The saved list marks known networks: a saved secured network
@@ -1677,16 +1775,33 @@ export function Settings(): React.ReactElement {
         });
       }
     }
-    setNetworks(found);
-    setWifiMessage(found.length === 0 ? "No networks found." : "");
+    scanningRef.current = false;
+    // Merge, don't replace: rows keep their position across
+    // automatic refreshes (signal jitter must not reshuffle the
+    // list), new networks append, vanished ones drop out.
+    const merged = mergeWifiNetworks(networksRef.current, found);
+    networksRef.current = merged;
+    if (!auto || wifiNetworksChanged(networks, merged)) {
+      setNetworks(merged);
+    }
+    if (!auto) {
+      setScanning(false);
+      setWifiMessage(found.length === 0 ? "No networks found." : "");
+    } else if (found.length > 0 && wifiMessageRef.current === "No networks found.") {
+      setWifiMessage("");
+    }
+    return true;
   }
+  scanWifiRef.current = scanWifi;
 
   async function connectWifi(ssid: string, psk: string): Promise<boolean> {
-    if (connecting) return true;
+    if (connectingRef.current !== "") return true;
+    connectingRef.current = ssid;
     setConnecting(ssid);
     setWifiMessage("");
     const cmd = "sevyn net wifi connect " + q(ssid) + (psk ? " " + q(psk) : "");
     const { code, out } = await runCliAsync(cmd);
+    connectingRef.current = "";
     setConnecting("");
     if (code !== 0) {
       setWifiMessage(wifiConnectError(out, "Could not connect."));
@@ -1716,7 +1831,9 @@ export function Settings(): React.ReactElement {
       setWifiMessage("Could not forget " + ssid + ".");
       return;
     }
-    setNetworks(networks.filter((n) => n.ssid !== ssid));
+    const remaining = networksRef.current.filter((n) => n.ssid !== ssid);
+    networksRef.current = remaining;
+    setNetworks(remaining);
     setWifi(readWifi());
     setWifiMessage("Forgot " + ssid + ".");
   }
@@ -1733,7 +1850,7 @@ export function Settings(): React.ReactElement {
     setWifi(readWifi());
     setWifiMessage(
       code === 0
-        ? "Wi-Fi firmware installed. Scan to join a network (2.4 GHz only on this chip)."
+        ? "Wi-Fi firmware installed. Networks appear automatically (2.4 GHz only on this chip)."
         : out.trim().split("\n").pop() ||
             "Firmware download failed. Plug in ethernet and try again.",
     );
@@ -2732,7 +2849,7 @@ export function Settings(): React.ReactElement {
                   marginTop: 12,
                 }}
               >
-                No saved networks. Scan above to connect to nearby wireless networks.
+                No networks in range yet — this list refreshes automatically.
               </Text>
             ) : null}
           </>,
