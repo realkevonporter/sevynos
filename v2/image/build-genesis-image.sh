@@ -1586,6 +1586,21 @@ if [ -n "$COMMS_NODE_SRC" ]; then
 else
   ln -s ../code-server/lib/node "$STAGE/usr/share/sevyn/comms/node"
 fi
+# castd (casting): zero-dep Node daemon + sender modules, run on the
+# comms Node runtime above. Owns /run/sevyn-cast.sock; discovery is
+# mDNS + SSDP on the LAN, senders are DLNA SOAP / Cast channel /
+# AirPlay (see v2/cast/README.md for what is proven vs gated).
+# Ported from build-m13-image.sh 2026-12-16: casting shipped in the
+# CLI + Music/Radio picker but castd was never staged or started in
+# the genesis (nightly) image, so every cast tap on the GF65 failed
+# with "cannot reach the cast daemon".
+mkdir -p "$STAGE/usr/share/sevyn/cast"
+cp "$ROOT/cast/castd.mjs" "$ROOT/cast/cast-targets.mjs" \
+   "$ROOT/cast/dlna.mjs" "$ROOT/cast/chromecast.mjs" \
+   "$ROOT/cast/airplay.mjs" "$ROOT/cast/airplay2.mjs" \
+   "$ROOT/cast/hap.mjs" "$ROOT/cast/bplist.mjs" \
+   "$ROOT/cast/alac.mjs" "$ROOT/cast/ptp.mjs" \
+   "$STAGE/usr/share/sevyn/cast/"
 cp "$BUILD_TMP/pristine/"*.sevyn "$STAGE/usr/share/sevyn/pristine/"
 # The staged Tokrah hbc exists only when the Tokrah bundle ran
 # (TOKRAH_SRC set); without it the dir stays empty and Tokrah
@@ -3250,6 +3265,13 @@ echo "audiod started @ $(cut -d" " -f1 /proc/uptime)s"
 # block above creates it.)
 /usr/local/bin/sevyn-videod >/data/logs/videod.log 2>&1 &
 echo "videod started @ $(cut -d" " -f1 /proc/uptime)s"
+# castd (casting): AirPlay/Chromecast/DLNA discovery + senders on
+# the comms Node runtime. Best-effort like commsd: no LAN means an
+# empty target list, never a boot failure. Log on /data like the
+# other daemons. Starts after audiod (AirPlay PCM tap source).
+/usr/share/sevyn/comms/node /usr/share/sevyn/cast/castd.mjs \
+  >/data/logs/castd.log 2>&1 &
+echo "castd started @ $(cut -d" " -f1 /proc/uptime)s"
 
 # sevyn-webd (Sevyn Browser WPE engine): staged by default, started
 # unless sevyn.web=0 (Kevon flip 2026-12-12, GF65 proof owed).

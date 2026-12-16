@@ -126,6 +126,19 @@ export function parseCastReply(out: string): CastReply {
       code: "unreachable",
     };
   }
+  // The sevyn CLI reports a down daemon on stderr as plain text
+  // ("error: cannot reach the cast daemon"), which the exec bridge
+  // merges into the output. That is an unreachable daemon, not an
+  // unreadable reply — surface it as such (GF65 2026-12-16: castd
+  // was missing from the genesis image and the picker showed the
+  // double-wrapped protocol error).
+  if (/^error: (cannot reach|cannot talk to|no reply from) the cast daemon/.test(line)) {
+    return {
+      ok: false,
+      error: "Cast service isn't running. Restart SevynOS and try again.",
+      code: "unreachable",
+    };
+  }
   try {
     const parsed: unknown = JSON.parse(line);
     if (typeof parsed !== "object" || parsed === null) {

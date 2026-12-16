@@ -112,6 +112,10 @@ ok("down daemon / garbage becomes an honest error, never a throw", () => {
   assert.equal(parseCastReply("").ok, false);
   assert.equal(parseCastReply("").code, "unreachable");
   assert.equal(parseCastReply("segfault").code, "protocol");
+  // CLI stderr for a down daemon is unreachable, not protocol.
+  const down = parseCastReply("error: cannot reach the cast daemon");
+  assert.equal(down.code, "unreachable");
+  assert.ok(!down.error.includes("unreadable"));
   assert.equal(parseCastReply('{"nope":1}').ok, false);
 });
 
