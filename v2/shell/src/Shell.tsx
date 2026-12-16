@@ -86,6 +86,7 @@ import {
   parseWifiSaved,
   parseWifiStatus,
   wifiMenuAnchor,
+  wifiConnectError,
   execResult,
   q,
   WIFI_TOGGLE_ITEM,
@@ -1333,7 +1334,7 @@ export function Shell(): React.ReactElement {
   // with no argument (stored credentials). Returns whether the
   // connect succeeded, so the pick handler can open the password
   // dialog when a stored-credential connect fails. Failures show
-  // the CLI's specific error (first line) in the dialog.
+  // the CLI's final error line in the dialog (not a retry note).
   async function connectWifiFromMenu(ssid: string, password: string): Promise<boolean> {
     if (wifiConnecting) return true;
     setWifiConnecting(true);
@@ -1342,7 +1343,7 @@ export function Shell(): React.ReactElement {
     const { code, out } = execResult(await Sevyn.execAsync(cmd));
     setWifiConnecting(false);
     if (code !== 0) {
-      setWifiMessage(out.trim().split("\n")[0] || "Could not connect.");
+      setWifiMessage(wifiConnectError(out, "Could not connect."));
       return false;
     }
     setWifiPasswordSsid("");

@@ -746,6 +746,22 @@ function q(s: string): string {
   return '"' + s.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
 }
 
+// The connect failure line to show: the CLI may print a
+// "note: ... retrying once ..." line before the final verdict
+// (Jamaica M3 stall, 2026-12-15 — showing the first line hid why
+// the retry also failed). Prefer the LAST "error:" line, else the
+// last non-empty line, else the fallback. (wifi-menu.ts twin.)
+function wifiConnectError(out: string, fallback: string): string {
+  const lines = out
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (lines[i].startsWith("error:")) return lines[i];
+  }
+  return lines.length > 0 ? lines[lines.length - 1] : fallback;
+}
+
 // About This SevynOS (port of v2/shell/src/about.ts — the same
 // parsers, read through runCli instead of Sevyn.exec). Every field
 // comes from the machine's ACTUAL data, read when the About pane
@@ -2139,7 +2155,7 @@ export function Settings(): React.ReactElement {
     const { code, out } = await runCliAsync(cmd);
     setConnecting("");
     if (code !== 0) {
-      setWifiMessage(out.trim().split("\n")[0] || "Could not connect.");
+      setWifiMessage(wifiConnectError(out, "Could not connect."));
       return false;
     }
     setWifi(readWifi());

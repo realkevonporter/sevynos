@@ -180,7 +180,16 @@ function makeCtx(initial) {
       const saved = wifi.saved.indexOf(ssid) >= 0;
       if (secured && !psk && !saved)
         return "1\nerror: password required for " + ssid + "\n";
-      if (psk === "wrongpass") return "1\nerror: association timed out (" + ssid + ")\n";
+      if (psk === "wrongpass")
+        return (
+          "1\nnote: " +
+          ssid +
+          " reached message 3 then stalled " +
+          "(group-key/PMF); retrying once with plain WPA-PSK, PMF off\n" +
+          "error: association timed out (" +
+          ssid +
+          ")\n"
+        );
       wifi.currentSsid = ssid;
       return "0\nconnected: " + ssid + "\naddress: 192.168.1.5\n";
     }
@@ -359,7 +368,11 @@ async function main() {
       assert.ok(c.texts().includes("Join HomeWiFi"), "still in password phase");
       assert.ok(
         c.texts().includes("error: association timed out (HomeWiFi)"),
-        "CLI error shown",
+        "final CLI error shown",
+      );
+      assert.ok(
+        !c.texts().some((t) => t.startsWith("note:")),
+        "retry note does not hide the final error",
       );
       assert.ok(c.texts().includes("Wi-Fi"), "still on wifi");
     });

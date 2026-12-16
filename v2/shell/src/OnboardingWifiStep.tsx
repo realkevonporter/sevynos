@@ -17,7 +17,7 @@
 // through to the password field); an unsaved secured network asks
 // for its password inline (the WifiPasswordDialog shape — secure
 // TextInput, Connect disabled until a password is typed, the
-// CLI's first error line shown on failure — but inline in the
+// CLI's final error line shown on failure — but inline in the
 // panel, not a Dialog shell). The password is never stored in
 // state past the connect call.
 //
@@ -46,6 +46,7 @@ import {
   parseWifiSaved,
   parseWifiStatus,
   execResult,
+  wifiConnectError,
   q,
   wifiNetworkShortcut,
   type WifiMenuNetwork,
@@ -197,7 +198,7 @@ export function WifiStep(props: StepProps): React.ReactElement {
     if (!alive.current) return false;
     const { code, out } = execResult(raw);
     if (code !== 0) {
-      setError(out.trim().split("\n")[0] || STRINGS.connectFailed);
+      setError(wifiConnectError(out, STRINGS.connectFailed));
       setPhase(fromPassword ? "password" : "list");
       return false;
     }

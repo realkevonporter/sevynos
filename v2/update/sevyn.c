@@ -12606,6 +12606,10 @@ static const char *wpa_supplicant_path(void)
 {
     return env_or("SEVYN_WPA_SUPPLICANT", "/usr/sbin/wpa_supplicant");
 }
+static const char *iw_path(void)
+{
+    return env_or("SEVYN_IW", "/usr/sbin/iw");
+}
 
 /* Run argv (NULL-terminated, no shell) and capture stdout. Returns
  * the exit code, or -1 when the spawn failed; *out gets a malloc'd
@@ -12967,6 +12971,101 @@ static void wifi_flags_akm(const char *flags, char *akm, size_t cap)
     else
         v = "open";
     snprintf(akm, cap, "%s", v);
+}
+
+/* The group_mgmt (PMF/IGTK) ciphers to offer, capped to what the
+ * driver actually claims to support.
+ *
+ * Jamaica, 2026-12-15: the profile offered every BIP variant
+ * (AES-128-CMAC BIP-GMAC-128 BIP-GMAC-256 BIP-CMAC-256), the
+ * handshake reached Message 3, then stalled installing the group
+ * key — offering a 256-bit BIP cipher the driver/firmware cannot
+ * install turns a negotiable association into an M3 stall.
+ * wpa_cli get_capability has no group_mgmt feature, so the driver
+ * list comes from `iw phy <phy> info` ("Supported Ciphers:",
+ * iw is staged in the image); BIP-CMAC-128 there is
+ * AES-128-CMAC in supplicant spelling. Hardware that claims the
+ * 256-bit variants keeps them (a pure-WPA3 AP indicating
+ * BIP-GMAC-256 must stay joinable); when iw or the phy name is
+ * unavailable, or no BIP cipher is listed, fall back to the
+ * 128-bit pair every PMF AP must accept — never offer a cipher
+ * on spec. */
+static void wifi_group_mgmt_ciphers(const char *iface, char *out,
+                                    size_t cap)
+{
+    snprintf(out, cap, "AES-128-CMAC BIP-GMAC-128");
+    char phy_path[512];
+    if (snprintf(phy_path, sizeof(phy_path), "%s/%s/phy80211/name",
+                 env_or("SEVYN_SYS_CLASS_NET", "/sys/class/net"),
+                 iface) >= (int)sizeof(phy_path))
+        return;
+    FILE *f = fopen(phy_path, "r");
+    if (!f)
+        return;
+    char phy[64] = "";
+    if (!fgets(phy, sizeof(phy), f)) {
+        fclose(f);
+        return;
+    }
+    fclose(f);
+    phy[strcspn(phy, " \t\r\n")] = '\0';
+    if (!phy[0])
+        return;
+    char *info = NULL;
+    char *argv[] = {(char *)iw_path(), "phy", phy, "info", NULL};
+    if (run_capture_quiet(argv, &info) != 0 || !info) {
+        free(info);
+        return;
+    }
+    /* Canonical supplicant order, with the iw spelling beside it. */
+    static const struct {
+        const char *supplicant;
+        const char *iw;
+    } bip[] = {
+        {"AES-128-CMAC", "BIP-CMAC-128"},
+        {"BIP-GMAC-128", "BIP-GMAC-128"},
+        {"BIP-GMAC-256", "BIP-GMAC-256"},
+        {"BIP-CMAC-256", "BIP-CMAC-256"},
+    };
+    int supported[4] = {0, 0, 0, 0};
+    int in_ciphers = 0;
+    char *save = NULL;
+    for (char *line = strtok_r(info, "\n", &save); line;
+         line = strtok_r(NULL, "\n", &save)) {
+        if (strstr(line, "Supported Ciphers:")) {
+            in_ciphers = 1;
+            continue;
+        }
+        if (!in_ciphers)
+            continue;
+        char *star = strchr(line, '*');
+        if (!star)
+            break; /* next section heading ends the cipher list */
+        char token[64] = "";
+        if (sscanf(star + 1, "%63s", token) != 1)
+            continue;
+        for (size_t i = 0; i < sizeof(bip) / sizeof(bip[0]); i++)
+            if (strcmp(token, bip[i].iw) == 0 ||
+                strcmp(token, bip[i].supplicant) == 0)
+                supported[i] = 1;
+    }
+    free(info);
+    if (!supported[0] && !supported[1] && !supported[2] &&
+        !supported[3])
+        return; /* no BIP claimed: keep the 128-bit fallback */
+    size_t len = 0;
+    out[0] = '\0';
+    for (size_t i = 0; i < sizeof(bip) / sizeof(bip[0]); i++) {
+        if (!supported[i])
+            continue;
+        int n = snprintf(out + len, cap - len, "%s%s",
+                         len ? " " : "", bip[i].supplicant);
+        if (n < 0 || (size_t)n >= cap - len) {
+            snprintf(out, cap, "AES-128-CMAC BIP-GMAC-128");
+            return;
+        }
+        len += (size_t)n;
+    }
 }
 
 /* The AKM for one SSID, from a fresh scan (the connect path's
@@ -13444,6 +13543,10 @@ static void wifi_attempt_scan_log(struct wifi_attempt *a)
 }
 
 /* The stage-aware failure line for a connect that did not complete.
+ * Printed to stderr, like the retry note: stdout is block-buffered
+ * when piped, so a printf verdict flushes after the note and the
+ * UI can end up showing the note instead of the final error
+ * (Jamaica, 2026-12-15).
  * Every branch says what was actually observed and what it rules
  * in or out — in particular whether the password was ever tested,
  * which is the question a wrong-password probe is asking. */
@@ -13451,12 +13554,12 @@ static void wifi_attempt_report(const struct wifi_attempt *a,
                                 const char *ssid)
 {
     if (a->auth_reject_status >= 0) {
-        printf("error: %s refused authentication (status %d) — the access point rejected the client before association; the password was not tested\n",
+        fprintf(stderr, "error: %s refused authentication (status %d) — the access point rejected the client before association; the password was not tested\n",
                ssid, a->auth_reject_status);
         return;
     }
     if (a->assoc_reject_status >= 0) {
-        printf("error: %s refused association (status %d) — the access point rejected the association request; the password was not tested\n",
+        fprintf(stderr, "error: %s refused association (status %d) — the access point rejected the association request; the password was not tested\n",
                ssid, a->assoc_reject_status);
         return;
     }
@@ -13465,42 +13568,42 @@ static void wifi_attempt_report(const struct wifi_attempt *a,
          * MIC and we verified Message 3's — the password is
          * CORRECT. The failure is installing the group key
          * the driver was handed, not authentication. */
-        printf("error: %s handshake reached message 3, then the %s group key could not be installed (driver/firmware refused it) — the password was accepted; see `sevyn net wifi log`\n",
+        fprintf(stderr, "error: %s handshake reached message 3, then the %s group key could not be installed (driver/firmware refused it) — the password was accepted; see `sevyn net wifi log`\n",
                ssid, a->igtk_failed ? "IGTK (PMF)" : "GTK");
         return;
     }
     if ((a->psk_failed && !a->saw_m3) ||
         (a->saw_m1 && !a->saw_m3 && a->disconnect_reason == 15)) {
-        printf("error: authentication failed for %s — the access point sent the handshake, then ended it (wrong password is the usual cause)\n",
+        fprintf(stderr, "error: authentication failed for %s — the access point sent the handshake, then ended it (wrong password is the usual cause)\n",
                ssid);
         return;
     }
     if (a->saw_4way && !a->saw_m1) {
-        printf("error: association timed out (%s) — associated, but the access point never sent EAPOL-Key message 1, so the password was never tested (AP or driver dropping the handshake start; see `sevyn net wifi log`)\n",
+        fprintf(stderr, "error: association timed out (%s) — associated, but the access point never sent EAPOL-Key message 1, so the password was never tested (AP or driver dropping the handshake start; see `sevyn net wifi log`)\n",
                ssid);
         return;
     }
     if (a->saw_m1 && !a->saw_m3) {
-        printf("error: association timed out (%s) — the handshake stalled waiting for message 3 after message 1 arrived (wrong password is the usual cause)\n",
+        fprintf(stderr, "error: association timed out (%s) — the handshake stalled waiting for message 3 after message 1 arrived (wrong password is the usual cause)\n",
                ssid);
         return;
     }
     if (a->saw_m3) {
-        printf("error: association timed out (%s) — the handshake stalled after message 3%s (last state %s); the password was accepted, so this is a group-key/PMF stall, not a wrong password\n",
+        fprintf(stderr, "error: association timed out (%s) — the handshake stalled after message 3%s (last state %s); the password was accepted, so this is a group-key/PMF stall, not a wrong password\n",
                ssid,
                a->saw_m4_sent ? " (message 4 was sent)" : "",
                a->last_state[0] ? a->last_state : "unknown");
         return;
     }
     if (a->saw_associating || a->saw_authenticating) {
-        printf("error: association timed out (%s) — authentication/association never completed (last state %s%s%d%s)\n",
+        fprintf(stderr, "error: association timed out (%s) — authentication/association never completed (last state %s%s%d%s)\n",
                ssid, a->last_state[0] ? a->last_state : "unknown",
                a->disconnect_reason >= 0 ? ", disconnect reason " : "",
                a->disconnect_reason >= 0 ? a->disconnect_reason : 0,
                a->disconnect_reason >= 0 ? "" : "");
         return;
     }
-    printf("error: association timed out (%s) — the access point never answered (last state %s; out of range, or not accepting clients)\n",
+    fprintf(stderr, "error: association timed out (%s) — the access point never answered (last state %s; out of range, or not accepting clients)\n",
            ssid, a->last_state[0] ? a->last_state : "unknown");
 }
 
@@ -14117,6 +14220,9 @@ static int cmd_net_wifi_connect(int argc, char **argv)
                                      NULL}) != 0)
         return 1;
     if (use_psk) {
+        char group_mgmt[96];
+        wifi_group_mgmt_ciphers(iface, group_mgmt,
+                                sizeof(group_mgmt));
         const struct {
             const char *var;
             const char *val;
@@ -14131,12 +14237,12 @@ static int cmd_net_wifi_connect(int argc, char **argv)
              * cipher — the AP picks from what it advertises. */
             {"pairwise", "CCMP GCMP TKIP", "set pairwise"},
             {"group", "CCMP GCMP TKIP", "set group"},
-            /* Explicit, all BIP variants: never inherit a stale
-             * saved group_mgmt, and never exclude the 256-bit
-             * variant a Wi-Fi 6 gateway may require for PMF. */
-            {"group_mgmt",
-             "AES-128-CMAC BIP-GMAC-128 BIP-GMAC-256 BIP-CMAC-256",
-             "set group_mgmt"},
+            /* Explicit, capped to the driver's claimed BIP
+             * ciphers (wifi_group_mgmt_ciphers): never inherit a
+             * stale saved group_mgmt, and never offer a 256-bit
+             * variant the driver cannot install — that is the
+             * Jamaica M3 stall. Supported hardware keeps 256. */
+            {"group_mgmt", group_mgmt, "set group_mgmt"},
             {"auth_alg", "OPEN", "set auth_alg"},
         };
         for (size_t i = 0; i < sizeof(profile) / sizeof(profile[0]);
@@ -14329,15 +14435,37 @@ static int cmd_net_wifi_connect(int argc, char **argv)
                 "(group-key/PMF); retrying once with plain "
                 "WPA-PSK, PMF off\n",
                 ssid);
-        if (wpa_cli_ok(iface, "set key_mgmt",
-                        (const char *[]){"set_network", id,
-                                         "key_mgmt", "WPA-PSK",
-                                         NULL}) != 0 ||
-            wpa_cli_ok(iface, "set pmf",
-                        (const char *[]){"set_network", id,
-                                         "ieee80211w", "0",
-                                         NULL}) != 0 ||
-            wpa_cli_ok(iface, "save_config",
+        /* The plain retry must be plain in EVERY field, not just
+         * key_mgmt/PMF: Jamaica 2026-12-15 retried with the
+         * first attempt's group_mgmt (256-bit BIP offers) and
+         * GCMP/TKIP pairwise/group ciphers still saved, so the
+         * retry could stall at the same group-key install.
+         * Reset group_mgmt to the 128-bit pair and pairwise/
+         * group to CCMP-only, then save — the saved profile is
+         * the plain one that actually connected. */
+        static const struct {
+            const char *var;
+            const char *val;
+            const char *what;
+        } plain_profile[] = {
+            {"key_mgmt", "WPA-PSK", "set key_mgmt"},
+            {"ieee80211w", "0", "set pmf"},
+            {"group_mgmt", "AES-128-CMAC BIP-GMAC-128",
+             "set group_mgmt"},
+            {"pairwise", "CCMP", "set pairwise"},
+            {"group", "CCMP", "set group"},
+        };
+        for (size_t i = 0;
+             i < sizeof(plain_profile) / sizeof(plain_profile[0]);
+             i++) {
+            if (wpa_cli_ok(iface, plain_profile[i].what,
+                            (const char *[]){"set_network", id,
+                                             plain_profile[i].var,
+                                             plain_profile[i].val,
+                                             NULL}) != 0)
+                return 1;
+        }
+        if (wpa_cli_ok(iface, "save_config",
                         (const char *[]){"save_config", NULL}) != 0)
             return 1;
     }
