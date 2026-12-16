@@ -680,6 +680,17 @@ export function Shell(): React.ReactElement {
     miniPlayerPublished.current = next;
     Sevyn.setStatus("music.miniplayer", next);
   }, [miniPlayerOpen]);
+  // Music window state, same publish pattern: the host's media
+  // cleanup reads music.open when the MiniPlayer closes (keep
+  // playing while Music is open; stop when neither surface is).
+  const musicOpen = running.has("music");
+  const musicPublished = React.useRef<string | null>(null);
+  React.useEffect(() => {
+    const next = musicOpen ? "open" : "closed";
+    if (musicPublished.current === next) return;
+    musicPublished.current = next;
+    Sevyn.setStatus("music.open", next);
+  }, [musicOpen]);
 
   const onLaunch = (appId: string) => {
     const app = apps.find((a) => a.id === appId);
