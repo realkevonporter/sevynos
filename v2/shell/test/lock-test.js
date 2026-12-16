@@ -2,7 +2,7 @@
 // Node test for the built full lock bundle (dist/lock.js).
 // Loads the bundle with the mock Sevyn host and drives it the way
 // the real host does: mount -> clock view (date, large time,
-// notifications, "Tap to unlock") -> tap to reveal the pad -> tap
+// notifications, "Tap or press Space to unlock") -> Space to reveal the pad -> tap
 // digits -> dots fill -> six digits -> verifyPasscode -> ok ->
 // unlock; wrong code -> dots clear, dots shake, the pad is disabled
 // for the retryAfter with the escalating delay shown (no second
@@ -119,7 +119,7 @@ check("lock mounts on the clock view: date, 96px time, hint, home bar, no pad", 
   const time = ops.find((o) => o.type === "text" && /^\d{1,2}:\d{2} [AP]M$/.test(o.text));
   assert.ok(time, "large time present");
   assert.equal(time.fontSize, 96, "clock is the lockClock token (96px at 1080p)");
-  assert.ok(texts.includes("Tap to unlock"), "tap-to-unlock hint");
+  assert.ok(texts.includes("Tap or press Space to unlock"), "reveal hint");
   const bars = ops.filter(
     (o) => o.type === "rect" && o.color === "#ffffff" && o.w === 134 && o.h === 5,
   );
@@ -254,13 +254,17 @@ check("stack rows are not pressable: tapping one opens/answers nothing", () => {
   assert.equal(Sevyn._unlockCalls, 0, "no unlock from the stack");
 });
 
-check("tap-to-reveal: the full-screen pressable shows the pad", () => {
+check("space-to-reveal: Space shows the pad, other keys/chords do not", () => {
   const ops = lastPresent().ops;
   const reveal = ops
     .filter((o) => o.type === "rect" && o.nodeId != null && o.nodeId >= 0)
     .sort((a, b) => b.w * b.h - a.w * b.h)[0];
-  assert.ok(reveal && reveal.w === 1920 && reveal.h === 1080, "reveal is full-screen");
-  click(reveal);
+  assert.ok(reveal && reveal.w === 1920 && reveal.h === 1080, "click reveal is full-screen");
+  // A non-Space key and a Cmd+Space chord leave the pad hidden.
+  Sevyn._handlers.key({ key: 30, pressed: true });
+  Sevyn._handlers.key({ key: 57, pressed: true, super: true });
+  assert.equal(padButtons(lastPresent().ops).length, 0, "no pad before plain Space");
+  Sevyn._handlers.key({ key: 57, pressed: true });
   const after = lastPresent().ops;
   assert.ok(textsOf(after).includes("Enter passcode"), "pad label after reveal");
   assert.equal(padButtons(after).length, 11, "10 digit buttons + DEL");
