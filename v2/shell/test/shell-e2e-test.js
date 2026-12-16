@@ -4730,6 +4730,23 @@ check("status push re-renders the tray", () => {
         ),
         "closed published, calls=" + JSON.stringify(Sevyn._setStatusCalls),
       );
+      // music.open rides the same publish pattern (the host's
+      // media cleanup reads it when the MiniPlayer closes).
+      Sevyn._setStatusCalls.length = 0;
+      Sevyn._handlers.appEvent("EVENT LAUNCHED music");
+      await new Promise((r) => setTimeout(r, 100));
+      await flush();
+      assert.ok(
+        Sevyn._setStatusCalls.some(([k, v]) => k === "music.open" && v === "open"),
+        "music.open open published, calls=" + JSON.stringify(Sevyn._setStatusCalls),
+      );
+      Sevyn._handlers.appEvent("EVENT STOPPED music signal 15");
+      await new Promise((r) => setTimeout(r, 100));
+      await flush();
+      assert.ok(
+        Sevyn._setStatusCalls.some(([k, v]) => k === "music.open" && v === "closed"),
+        "music.open closed published, calls=" + JSON.stringify(Sevyn._setStatusCalls),
+      );
     },
   );
 

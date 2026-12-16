@@ -67,9 +67,12 @@
  * permanently, 2026-12-14). Per-video verb mutexes keep
  * PLAY/PAUSE/SEEK/STOP serialized per video; a refcount keeps a
  * video alive while any verb is in flight. A reaper stops
- * non-playing videos no verb has touched for 120 s (live players
+ * videos no verb has touched past their lease (playing: 15 s,
+ * otherwise 120 s; live players
  * poll STATUS twice a second), so an OPEN whose client vanished
- * mid-probe frees its slot instead of squatting until reboot.
+ * mid-probe, or with a video playing behind a closed/crashed
+ * window, frees its slot and stops decoding instead of
+ * playing to an empty room until reboot.
  *
  * Limits (v1): max 4 concurrent videos (ids 1..4), a 1920x1080
  * pixel budget per published frame (either dimension may reach
@@ -128,9 +131,16 @@
 /* Paused SEEK decodes forward at most this many packets looking for
  * the target frame; a broken file must not spin the command loop. */
 #define SEEK_MAX_PACKETS 600
-/* Non-playing video with no verb for this long is reaped (its
- * client is gone: live players poll STATUS every 500 ms). */
+/* Video with no verb for this long is reaped (its client is
+ * gone: live players poll STATUS every 500 ms). Playing videos
+ * get the short lease: a closed/crashed player must not keep
+ * decoding and sounding. The host exit cleanup is the fast
+ * path; this is the crash backstop. */
 #define IDLE_REAP_MS 120000
+#define PLAYING_LEASE_MS 15000
+/* Effective playing lease; SEVYN_VIDEO_PLAYING_LEASE_MS overrides
+ * it (test harness shortens it to prove the reap). */
+static int64_t g_playing_lease_ms = PLAYING_LEASE_MS;
 /* Whole OPEN (probe + first frame) deadline, enforced through the
  * format interrupt callback so a chained segment fetch cannot
  * hold a slot (or its client thread) forever. */
@@ -1787,11 +1797,12 @@ static void handle_list(FILE *out)
     fprintf(out, "]}\n");
 }
 
-/* Idle reaper: stop non-playing videos no verb has touched for
- * IDLE_REAP_MS. This is what frees a slot whose OPEN client
- * vanished mid-probe (the reply went nowhere, nobody will ever
- * STOP it) instead of leaking it until reboot. Live players poll
- * STATUS every 500 ms, so they are never idle. */
+/* Idle reaper: stop videos no verb has touched past their lease
+ * (PLAYING_LEASE_MS while playing, IDLE_REAP_MS otherwise).
+ * Frees a slot whose OPEN client vanished mid-probe and stops a
+ * playing video whose window closed/crashed without STOP,
+ * instead of leaking/playing until reboot. Live players poll
+ * STATUS every 500 ms, so they never lapse. */
 static void *reaper_thread(void *arg)
 {
     (void)arg;
@@ -1801,9 +1812,11 @@ static void *reaper_thread(void *arg)
         for (int i = 0; i < VIDEO_MAX_VIDEOS; i++) {
             video_t *v = &g_videos[i];
             pthread_mutex_lock(&g_videos_mu);
+            int64_t lease_ms = v->state == V_PLAYING ? g_playing_lease_ms
+                                                     : IDLE_REAP_MS;
             bool candidate = v->used && !v->closing &&
                              v->state != V_OPENING &&
-                             now - v->last_activity_ms > IDLE_REAP_MS;
+                             now - v->last_activity_ms > lease_ms;
             if (candidate)
                 v->refs++;
             pthread_mutex_unlock(&g_videos_mu);
@@ -1811,8 +1824,10 @@ static void *reaper_thread(void *arg)
                 continue;
             pthread_mutex_lock(&v->verb_mu);
             pthread_mutex_lock(&v->mu);
-            bool reap = !v->closing && v->state != V_PLAYING &&
-                        now_ms() - v->last_activity_ms > IDLE_REAP_MS;
+            int64_t lease_ms = v->state == V_PLAYING ? g_playing_lease_ms
+                                                     : IDLE_REAP_MS;
+            bool reap = !v->closing &&
+                        now_ms() - v->last_activity_ms > lease_ms;
             pthread_mutex_unlock(&v->mu);
             if (reap) {
                 log_msg("reaping idle video %d (no verb for %lld ms)",
@@ -1934,6 +1949,12 @@ static void usage(void)
 
 int main(int argc, char **argv)
 {
+    const char *lease_env = getenv("SEVYN_VIDEO_PLAYING_LEASE_MS");
+    if (lease_env != NULL) {
+        long lease = strtol(lease_env, NULL, 10);
+        if (lease >= 250 && lease <= 3600000)
+            g_playing_lease_ms = lease;
+    }
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--socket") == 0 && i + 1 < argc)
             g_sock_path = argv[++i];

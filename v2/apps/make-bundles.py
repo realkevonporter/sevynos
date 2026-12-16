@@ -125,6 +125,11 @@ OVERRIDES = {
     # mini-player close; status.read so the music.miniplayer key
     # arrives (the reconciler manifest lacked it and the toggle
     # label could go stale).
+    # MiniPlayer reads music.open for the close-handoff (host
+    # media cleanup: closing it while Music is open keeps playing).
+    "music-mini-player": {
+        "permissions": ["status.read"],
+    },
     "music": {
         "permissions": ["cli.exec", "status.read"],
         "renderer": "fabric",

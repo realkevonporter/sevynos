@@ -175,6 +175,10 @@ async function main() {
 
   const proc = spawn(BIN, ["--socket", SOCK, "--audiod-socket", AUDIO_SOCK], {
     stdio: ["ignore", "pipe", "pipe"],
+    // Short playing lease so the abandoned-playback reap (below)
+    // is provable in seconds; live sections poll STATUS far more
+    // often than this, so nothing they drive can lapse.
+    env: { ...process.env, SEVYN_VIDEO_PLAYING_LEASE_MS: "3000" },
   });
   let stderr = "";
   proc.stderr.setEncoding("utf8");
@@ -766,6 +770,36 @@ async function main() {
         fh ? `seq ${fh.seq}, ${fh.width}x${fh.height}` : "no segment",
       );
       await cmd(`STOP ${o.id}`);
+    }
+  }
+
+  // --- abandoned playing video is reaped (close-app backstop) ----------
+  // A player that vanishes mid-playback (window closed/crashed
+  // without STOP) must not keep decoding/sounding: with no verb
+  // touching it past the playing lease, the reaper stops it.
+  // LIST does not count as activity for the video, so polling
+  // LIST here cannot keep it alive. Fixture is 4 s; seek to 0 so
+  // it cannot end on its own before the lease lapses.
+  if (fixture) {
+    const o = await cmd(`OPEN ${FIXTURE}`);
+    check("lease: fixture opens", o.ok, JSON.stringify(o).slice(0, 160));
+    if (o.ok) {
+      await cmd(`SEEK ${o.id} 0`);
+      const pl = await cmd(`PLAY ${o.id}`);
+      check("lease: playing", pl.ok && pl.state === "playing");
+      let reaped = false;
+      for (let i = 0; i < 40 && !reaped; i++) {
+        await sleep(250);
+        const l = await cmd("LIST");
+        reaped = l.ok && !l.videos.some((v) => v.id === o.id);
+      }
+      check("lease: abandoned playing video reaped", reaped);
+      const st = await cmd(`STATUS ${o.id}`);
+      check(
+        "lease: reaped video is gone",
+        !st.ok && st.code === "no-such-video",
+        JSON.stringify(st).slice(0, 160),
+      );
     }
   }
 

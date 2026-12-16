@@ -79,6 +79,7 @@
 #include "common.h"
 #include "compositor-bridge.h"
 #include "fabric/sevyn-fabric.h"
+#include "media-ownership.h"
 #include "menu-json.h"
 #include "painter.h"
 #include "runtime-control.h"
@@ -1008,6 +1009,16 @@ jsi::Value makeAsyncPromise(jsi::Runtime& rt,
   return promiseCtor.callAsConstructor(rt, {std::move(executorValue)});
 }
 
+// appd CLOSE is SIGTERM: route it through the same clean exit
+// as the window X so media cleanup runs (default SIGTERM killed
+// the host outright and left daemon playback running). Apps only;
+// the shell/lock keep default signal behavior.
+std::atomic<bool>* g_appExitRequested = nullptr;
+void onAppTerminateSignal(int) {
+  if (g_appExitRequested != nullptr)
+    g_appExitRequested->store(true);
+}
+
 class RnHost {
  public:
   RnHost(int width, int height, std::string bundle, std::string appId,
@@ -1075,6 +1086,7 @@ class RnHost {
   }
 
   int run();
+  void stopOwnedMediaOnExit();
 
  private:
   // Lock blackout fix: a fatal exit after the lock engaged must
@@ -1292,6 +1304,13 @@ class RnHost {
   // connection per call). Copied — never shared — into the worker
   // threads that run the calls.
   VideodClient videod_;
+  // Media this app instance started in the daemons (video ids /
+  // audiod track), stopped on every exit path — window close
+  // exits the host without unmounting React, so app cleanup
+  // never runs (media-ownership.h). Shared so the async worker
+  // lambdas that record ownership never capture a dying host.
+  std::shared_ptr<MediaOwnership> media_ =
+      std::make_shared<MediaOwnership>();
   // The camd client for the RN camera module (Sevyn.camera*): one
   // client per host process, stateless (one short-lived socket
   // connection per call). Copied — never shared — into the worker
@@ -2701,8 +2720,11 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
                 size_t count) {
            std::string path = count >= 1 ? jsString(rt, args[0]) : "";
            AudiodClient client = audiod_;
-           return makeAsyncPromise(rt, [client, path] {
-             return client.play(path);
+           auto media = media_;
+           return makeAsyncPromise(rt, [client, path, media] {
+             std::string reply = client.play(path);
+             media->noteAudioStarted(reply);
+             return reply;
            });
          });
   hostFn("audioPause", 0,
@@ -2715,13 +2737,23 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
          [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*,
                 size_t) {
            AudiodClient client = audiod_;
-           return makeAsyncPromise(rt, [client] { return client.resume(); });
+           auto media = media_;
+           return makeAsyncPromise(rt, [client, media] {
+             std::string reply = client.resume();
+             media->noteAudioStarted(reply);
+             return reply;
+           });
          });
   hostFn("audioStop", 0,
          [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*,
                 size_t) {
            AudiodClient client = audiod_;
-           return makeAsyncPromise(rt, [client] { return client.stop(); });
+           auto media = media_;
+           return makeAsyncPromise(rt, [client, media] {
+             std::string reply = client.stop();
+             media->noteAudioStopped(reply);
+             return reply;
+           });
          });
   hostFn("audioSeek", 1,
          [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
@@ -2770,7 +2802,13 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
          [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value*,
                 size_t) {
            AudiodClient client = audiod_;
-           return makeAsyncPromise(rt, [client] { return client.status(); });
+           auto media = media_;
+           std::string appId = appId_;
+           return makeAsyncPromise(rt, [client, media, appId] {
+             std::string reply = client.status();
+             media->noteAudioStatus(appId, reply);
+             return reply;
+           });
          });
   hostFn("audioScan", 1,
          [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
@@ -2813,8 +2851,11 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
                 size_t count) {
            std::string uri = count >= 1 ? jsString(rt, args[0]) : "";
            VideodClient client = videod_;
-           return makeAsyncPromise(rt, [client, uri] {
-             return client.open(uri);
+           auto media = media_;
+           return makeAsyncPromise(rt, [client, uri, media] {
+             std::string reply = client.open(uri);
+             media->noteVideoOpen(reply);
+             return reply;
            });
          });
   hostFn("videoPlay", 1,
@@ -2875,8 +2916,11 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
                    "bad-argument", "Video stop requires a video id.");
              });
            VideodClient client = videod_;
-           return makeAsyncPromise(rt, [client, id] {
-             return client.stop(id);
+           auto media = media_;
+           return makeAsyncPromise(rt, [client, id, media] {
+             std::string reply = client.stop(id);
+             media->noteVideoStop(id, reply);
+             return reply;
            });
          });
   hostFn("videoStatus", 1,
@@ -5666,8 +5710,44 @@ int RnHost::failOpenLock(int code, const char* reason) {
   return code;
 }
 
+// Stop daemon playback this app instance started (media-
+// ownership.h). Synchronous daemon roundtrips with their client
+// timeouts: a wedged daemon delays exit by at most the timeout,
+// never forever. Music/MiniPlayer sibling-open keeps playing.
+void RnHost::stopOwnedMediaOnExit() {
+  if (appId_.empty() || lockMode_ || overlayMode_)
+    return;
+  bool miniPlayerOpen = false;
+  bool musicOpen = false;
+  {
+    std::lock_guard<std::mutex> lk(statusMutex_);
+    auto mini = statusSnapshot_.find("music.miniplayer");
+    miniPlayerOpen = mini != statusSnapshot_.end() && mini->second == "open";
+    auto music = statusSnapshot_.find("music.open");
+    musicOpen = music != statusSnapshot_.end() && music->second == "open";
+  }
+  MediaOwnership::ExitPlan plan =
+      media_->takeExitPlan(appId_, miniPlayerOpen, musicOpen);
+  for (int id : plan.videoIds) {
+    logLine("HOST exit: stopping owned video %d (app %s)", id, appId_.c_str());
+    videod_.stop(id);
+  }
+  if (plan.stopAudio) {
+    logLine("HOST exit: stopping owned audio (app %s)", appId_.c_str());
+    audiod_.stop();
+  }
+}
+
 int RnHost::run() {
   const bool isApp = !appId_.empty() && !lockMode_ && !overlayMode_;
+  if (isApp) {
+    g_appExitRequested = &exitRequested_;
+    struct sigaction sa {};
+    sa.sa_handler = onAppTerminateSignal;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGTERM, &sa, nullptr);
+    sigaction(SIGINT, &sa, nullptr);
+  }
   if (headless_) {
     logLine("HOST headless mode: no Wayland surface");
   } else {
@@ -5970,12 +6050,14 @@ int RnHost::run() {
       if (exitRequested_.load()) {
         logLine("HOST %s exiting (close requested)",
                 isApp ? "app" : "shell");
+        stopOwnedMediaOnExit();
         return 0;
       }
       if (headlessSeconds_ > 0 &&
           nowMs() - headlessStartMs_ >= (long long)headlessSeconds_ * 1000) {
         logLine("HOST headless run complete (%d seconds, %lld presents)",
                 headlessSeconds_, headlessPresents_);
+        stopOwnedMediaOnExit();
         return 0;
       }
       // A throwing microtask (e.g. an unhandled promise rejection
@@ -6028,6 +6110,7 @@ int RnHost::run() {
       // strand a black locked session.
       if (lockMode_ && wayland_->lockEngaged())
         return failOpenLock(0, "exit requested without unlock");
+      stopOwnedMediaOnExit();
       return 0;
     }
     // P3 --die-after-ms (test hook only): a real process death.
@@ -6044,6 +6127,7 @@ int RnHost::run() {
     }
     if (!wayland_->dispatch(16)) {
       logLine("HOST Wayland display lost, exiting");
+      stopOwnedMediaOnExit();
       return failOpenLock(1, "wayland display lost");
     }
     // M12: the Genesis fps sample window's time bound is evaluated

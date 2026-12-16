@@ -233,6 +233,7 @@ static struct value values[] = {
     { "settings.section", "" },
     { "settings.changed", "" },
     { "music.miniplayer", "closed" },
+    { "music.open", "closed" },
     { "update.available", "" },
     { "update.phase", "idle" },
     { "volume.osd", "" },
