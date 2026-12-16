@@ -561,10 +561,44 @@ Painter::Painter(int width, int height) : width_(width), height_(height) {
     const char* emojiEnv = getenv("SEVYN_EMOJI_FONT");
     const char* emojiPath =
         (emojiEnv && *emojiEnv) ? emojiEnv : kFontEmoji;
-    if (!registry_->loadFile(emojiPath, /*isEmoji=*/true))
+    if (!registry_->loadFile(emojiPath, /*isEmoji=*/true)) {
       logLine("PAINTER no emoji face at %s (emoji fall back to "
               "DejaVu / .notdef box)",
               emojiPath);
+    } else {
+      // One-line settler for the blank/mono-emoji reports: prove at
+      // startup that the colour face not only loads but DECODES a
+      // CBDT glyph (U+1F600 at the strike size). A face that loads
+      // while glyph decode fails (FreeType built without PNG, or a
+      // second vendored FreeType interposing FT_* — the 2026-12-16
+      // MapLibre merge bug) otherwise fails silently into the
+      // monochrome fallback on every emoji. Logged once per process
+      // (several Painters exist: shell, Fabric measurement, apps).
+      static bool probed = false;
+      if (!probed) {
+        probed = true;
+        FT_Face emoji =
+            static_cast<FT_Face>(registry_->emojiFace());
+        int strike = registry_->emojiStrikePpem();
+        FT_Error err = FT_Set_Pixel_Sizes(
+            emoji, 0, (FT_UInt)(strike > 0 ? strike : 32));
+        if (err == 0)
+          err = FT_Load_Char(emoji, 0x1F600,
+                             FT_LOAD_RENDER | FT_LOAD_COLOR);
+        if (err == 0 && emoji->glyph->bitmap.buffer &&
+            emoji->glyph->bitmap.pixel_mode == FT_PIXEL_MODE_BGRA)
+          logLine("PAINTER emoji face %s strike=%d colour probe "
+                  "U+1F600 ok (%ux%u BGRA)",
+                  emojiPath, strike, emoji->glyph->bitmap.width,
+                  emoji->glyph->bitmap.rows);
+        else
+          logLine("PAINTER emoji face %s strike=%d colour probe "
+                  "U+1F600 FAILED (FreeType error %d, pixel_mode %d) "
+                  "— emoji will fall back to DejaVu / .notdef",
+                  emojiPath, strike, (int)err,
+                  (int)emoji->glyph->bitmap.pixel_mode);
+      }
+    }
     fontReady_ = ftFace_ != nullptr;
     if (!fontReady_)
       logLine("PAINTER no usable font (regular face failed to load)");

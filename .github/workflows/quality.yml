@@ -396,6 +396,25 @@ jobs:
         run: >-
           sh v2/rn/host/build-host.sh v2/rn/host/deps
           /usr/share/wayland-protocols /tmp/sevyn-rn-host /tmp/sevyn-host-build
+      # One FreeType per binary (2026-12-16 colour-emoji outage):
+      # MapLibre's vendored FreeType merged into libfabric.a sat ahead
+      # of the shared libfreetype on the link line, so the painter's
+      # FT_* calls resolved to the vendored build and CBDT colour
+      # emoji failed into the monochrome fallback on device — while
+      # the painter/presenter emoji tests, which link only the system
+      # FreeType, stayed green. The host binary must carry FT_* as
+      # UNDEFINED (provided by the shared libfreetype it DT_NEEDEDs),
+      # never defined.
+      - name: Host links exactly one FreeType (system, for colour emoji)
+        run: |
+          if nm /tmp/sevyn-rn-host | grep -qE ' [Tt] FT_(Load_Char|New_Face|Init_FreeType)$'; then
+            echo "error: sevyn-rn-host defines FT_* symbols (vendored FreeType interposed) — colour emoji will break"
+            nm /tmp/sevyn-rn-host | grep -E ' [Tt] FT_' | head -20
+            exit 1
+          fi
+          nm /tmp/sevyn-rn-host | grep -qE ' U FT_Load_Char$' || { echo "error: FT_Load_Char not an undefined (shared-lib) symbol in sevyn-rn-host"; exit 1; }
+          readelf -d /tmp/sevyn-rn-host | grep -q 'NEEDED.*libfreetype' || { echo "error: sevyn-rn-host does not DT_NEEDED libfreetype"; exit 1; }
+          echo "host FreeType: system shared lib only"
       # Sevyn Maps S1: the MapLibre core proof — constructs a Map object
       # (no rendering) against the core archive built above. Runs under
       # xvfb-run: HeadlessFrontend creates a GL backend at construction,
