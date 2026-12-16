@@ -25,8 +25,8 @@
 //                light + dark with the user accent, generated
 //                artwork tiles, paused-wins transport logic,
 //                1 s status poll, error boundary (index.tsx).
-//   follow-ups — embedded artwork / tags (audiod scan fields + a
-//                JPEG painter), MiniPlayer on Fabric (it stays
+//   follow-ups — embedded tags (title/artist/album from ID3 etc.),
+//                MiniPlayer on Fabric (it stays
 //                reconciler this PR; it shares audiod + the
 //                music.miniplayer status key with this app).
 //
@@ -200,10 +200,10 @@ function persistMusicState(state: MusicState): void {
   }
 }
 
-// Generated album art: a vivid base with translucent blobs, hashed
-// from the album so an album always gets the same tile. Embedded
-// art needs audiod scan fields + a JPEG painter (named follow-up);
-// the scan carries no artwork today.
+// Album art: the file's embedded cover when the audiod scan found
+// one (artworkPath, cached by the daemon — Kevon, 2026-12-16),
+// otherwise generated art — a vivid base with translucent blobs,
+// hashed from the album so an album always gets the same tile.
 function hashOf(key: string): number {
   let h = 0;
   for (let i = 0; i < key.length; i++) h = (h * 31 + key.charCodeAt(i)) >>> 0;
@@ -284,6 +284,29 @@ function albumArt(key: string, size: number): React.ReactElement {
       })}
     </View>
   );
+}
+
+/** A track/album tile: embedded cover when present, generated
+ * tile only when the file carries no artwork. */
+function coverArt(
+  artworkPath: string,
+  fallbackKey: string,
+  size: number,
+): React.ReactElement {
+  if (artworkPath !== "") {
+    return (
+      <Image
+        source={{ uri: "file://" + artworkPath }}
+        resizeMode="cover"
+        style={{
+          width: size,
+          height: size,
+          borderRadius: Math.max(6, Math.round(size * 0.1)),
+        }}
+      />
+    );
+  }
+  return albumArt(fallbackKey, size);
 }
 
 export function Music(): React.ReactElement {
@@ -1150,7 +1173,7 @@ export function Music(): React.ReactElement {
           }}
           style={{ flex: 1, flexDirection: "row", alignItems: "center" }}
         >
-          {albumArt(track.album + "\n" + track.artist, ART_SIZE)}
+          {coverArt(track.artworkPath, track.album + "\n" + track.artist, ART_SIZE)}
           <View style={{ flex: 1, marginLeft: 10, justifyContent: "center" }}>
             <Text
               numberOfLines={1}
@@ -1396,7 +1419,7 @@ export function Music(): React.ReactElement {
                   marginRight: ci < row.length - 1 ? GRID_GAP : 0,
                 }}
               >
-                {albumArt(album.key, tileSize)}
+                {coverArt(album.artworkPath, album.key, tileSize)}
                 <Text
                   numberOfLines={1}
                   style={{
@@ -1931,7 +1954,7 @@ export function Music(): React.ReactElement {
             style={{ flex: 1, flexDirection: "row", alignItems: "center" }}
           >
             {current !== null ? (
-              albumArt(current.album + "\n" + current.artist, NOW_PLAYING_ART)
+              coverArt(current.artworkPath, current.album + "\n" + current.artist, NOW_PLAYING_ART)
             ) : (
               <View
                 style={{
@@ -2072,7 +2095,7 @@ export function Music(): React.ReactElement {
         <View style={{ flex: 1, flexDirection: "row", marginTop: 20 }}>
           <View style={{ alignItems: "center", justifyContent: "center" }}>
             {current !== null
-              ? albumArt(current.album + "\n" + current.artist, artSize)
+              ? coverArt(current.artworkPath, current.album + "\n" + current.artist, artSize)
               : albumArt("nothing", artSize)}
           </View>
           <View style={{ flex: 1, marginLeft: 28, justifyContent: "center" }}>

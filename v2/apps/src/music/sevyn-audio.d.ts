@@ -11,6 +11,8 @@ export interface AudiodTrack {
   durationSec: number;
   path: string;
   format: string;
+  /** Cached embedded cover image path; "" when the file has none. */
+  artworkPath: string;
 }
 
 export interface AudiodStatus {
