@@ -16,6 +16,7 @@ const GRANTED = {
   status: "granted",
   canAskAgain: true,
   granted: true,
+  expires: "never",
   accessPrivileges: "all",
 };
 
@@ -52,10 +53,43 @@ async function getAssetsAsync(options) {
     assets = assets.filter((a) => a.creationTime >= opts.createdAfter);
   if (opts.createdBefore != null)
     assets = assets.filter((a) => a.creationTime <= opts.createdBefore);
-  const first = opts.first || 20;
-  const start = opts.after
-    ? Math.max(0, assets.findIndex((a) => a.id === opts.after) + 1)
-    : 0;
+  // Honour the legacy sort contract Tokrah sends
+  // ([[SortBy.creationTime, false]] = newest first). scanMedia's
+  // own order is already newest-first, but an explicit ascending
+  // request must not silently come back descending.
+  const sort = Array.isArray(opts.sortBy) ? opts.sortBy[0] : null;
+  if (sort) {
+    const field = Array.isArray(sort) ? sort[0] : sort;
+    const ascending = Array.isArray(sort) ? sort[1] === true : false;
+    const key = {
+      creationTime: "creationTime",
+      modificationTime: "modificationTime",
+      mediaType: "mediaType",
+      width: "width",
+      height: "height",
+      duration: "duration",
+    }[field];
+    if (key) {
+      assets = assets.slice().sort((a, b) => {
+        const av = a[key];
+        const bv = b[key];
+        const cmp =
+          typeof av === "string" || typeof bv === "string"
+            ? String(av).localeCompare(String(bv))
+            : av - bv;
+        return ascending ? cmp : -cmp;
+      });
+    }
+  }
+  const first =
+    Number.isFinite(opts.first) && opts.first >= 0 ? Math.floor(opts.first) : 20;
+  let start = 0;
+  if (opts.after) {
+    const cursorIndex = assets.findIndex((a) => a.id === opts.after);
+    // A stale cursor (file deleted between pages) ends pagination
+    // instead of restarting at page one and duplicating Recents.
+    start = cursorIndex === -1 ? assets.length : cursorIndex + 1;
+  }
   const page = assets.slice(start, start + first);
   return {
     assets: page.map(toAsset),
