@@ -334,6 +334,8 @@ jobs:
           -lpthread && /tmp/test-videod-client
       - name: Run the JS camera adapter tests (mock host)
         run: node v2/rn/renderer/test/camera-test.js
+      - name: Run the JS MapLibre adapter tests (one map platform)
+        run: node v2/rn/renderer/test/maplibre-test.js
       - name: Compile + run the camd client test (fake daemon)
         run: >-
           g++ -O2 -std=c++17 -Wall -Wextra -o /tmp/test-camd-client

@@ -186,7 +186,10 @@ const DEDICATED = {
   // (2026-12-12 GF65). Dedicated stub renders the deck + ref verbs.
   "rn-swiper-list": "stub-swiper-list.js",
   // Events map: the generic stub painted no tiles and positioned
-  // no markers (2026-12-12 GF65). Dedicated raster-tile stub.
+  // no markers (2026-12-12 GF65). Dedicated raster-tile stub —
+  // reconciler mode only; Fabric mode resolves the native
+  // @sevynos/react-native-maplibre wrapper instead (one map
+  // platform slice 1, checked before DEDICATED below).
   "@maplibre/maplibre-react-native": "stub-maplibre.js",
   "expo-secure-store": "stub-expo-secure-store.js",
   "expo-constants": "stub-expo-constants.js",
@@ -377,6 +380,21 @@ config.resolver.resolveRequest = (context, moduleName, platform) => {
   // Image; reconciler keeps the M6 placeholder). Checked before
   // DEDICATED, whose expo-image entry is only the deep-subpath
   // fallback.
+  // One map platform slice 1: in Fabric mode Tokrah's RN
+  // MapLibre import resolves to the native-engine wrapper
+  // (v2/rn/renderer/maplibre) — vector OpenFreeMap tiles, the
+  // same engine Sevyn Maps uses. Reconciler mode has no Fabric
+  // surface, so it keeps the raster stub via DEDICATED.
+  if (
+    IS_FABRIC &&
+    (moduleName === "@maplibre/maplibre-react-native" ||
+      moduleName === "@sevynos/react-native-maplibre")
+  ) {
+    return {
+      type: "sourceFile",
+      filePath: path.join(V2_DIR, "rn", "renderer", "maplibre", "index.tsx"),
+    };
+  }
   if (moduleName === "expo-image") {
     return {
       type: "sourceFile",

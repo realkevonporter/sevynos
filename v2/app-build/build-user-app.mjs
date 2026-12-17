@@ -452,6 +452,10 @@ if (bundler === "metro") {
       "sevyn-host": hostModule,
       "sevyn-map-view": join(rendererDir, "sevyn-map-view.tsx"),
       "sevyn-web-view": join(rendererDir, "sevyn-web-view.tsx"),
+      // One map platform slice 1: RN MapLibre API over the
+      // native SevynMapView engine (either import name).
+      "@sevynos/react-native-maplibre": join(rendererDir, "maplibre", "index.tsx"),
+      "@maplibre/maplibre-react-native": join(rendererDir, "maplibre", "index.tsx"),
     },
     nodePaths: [nodeModules],
     format: "iife",
