@@ -41,7 +41,14 @@
  * ids, so the backend synthesises call_0, call_1, ... per round in
  * part order; the tool-result messages carry those ids back, and
  * the translation recovers each call's name from the assistant
- * message that made it.
+ * message that made it. Gemini 3 functionCall parts carry a
+ * part-level thoughtSignature that must be echoed back exactly on
+ * the next request or the API answers HTTP 400 — it rides through
+ * the stream accumulator, the parsed tool call, and the assistant
+ * history message (as thought_signature) into build_request. A
+ * first call with no preserved signature (transferred/legacy
+ * history) gets Google's documented dummy,
+ * skip_thought_signature_validator, as a last resort.
  *
  * Fail-closed, always: offline / unreachable / bad key / malformed
  * API response / too many actions -> no action lines, END, and the
@@ -2053,6 +2060,7 @@ static char *build_request(const char *model, struct msg_list *ml)
                 first = 0;
             }
             const jval_t *calls = json_obj_get(root, "tool_calls");
+            size_t emitted_calls = 0;
             if (calls && calls->type == J_ARR) {
                 for (size_t k = 0; k < json_arr_len(calls); k++) {
                     const jval_t *c = json_arr_get(calls, k);
@@ -2064,6 +2072,8 @@ static char *build_request(const char *model, struct msg_list *ml)
                     const char *args =
                         fn ? json_str(json_obj_get(fn, "arguments"))
                            : NULL;
+                    const char *sig = json_str(
+                        json_obj_get(c, "thought_signature"));
                     if (!name)
                         continue;
                     if (id && n_names < 256) {
@@ -2089,7 +2099,29 @@ static char *build_request(const char *model, struct msg_list *ml)
                     sb_append(&parts, "\",\"args\":");
                     sb_append(&parts,
                               (args && args[0] != '\0') ? args : "{}");
-                    sb_append(&parts, "}}");
+                    sb_append(&parts, "}");
+                    /* Gemini 3: echo the part-level
+                     * thoughtSignature exactly as returned.
+                     * Parallel calls: only the first part
+                     * carries one, so later unsigned calls get
+                     * none. A first call with no preserved
+                     * signature gets the documented dummy —
+                     * literal string in REST JSON, never
+                     * base64 (the API rejects the encoded
+                     * form). */
+                    if (sig && sig[0] != '\0') {
+                        char *se = json_escape(sig);
+                        sb_append(&parts,
+                                  ",\"thoughtSignature\":\"");
+                        sb_append(&parts, se ? se : "");
+                        sb_append(&parts, "\"");
+                        free(se);
+                    } else if (emitted_calls == 0) {
+                        sb_append(&parts, ",\"thoughtSignature\":\""
+                                  "skip_thought_signature_validator\"");
+                    }
+                    sb_append(&parts, "}");
+                    emitted_calls++;
                 }
             }
             new_role = "model";
@@ -2189,6 +2221,7 @@ struct tool_call {
     char *id;
     char *name;
     char *args_json;
+    char *thought_signature; /* part-level, may be NULL */
 };
 
 struct tool_calls {
@@ -2202,6 +2235,7 @@ static void tool_calls_free(struct tool_calls *tc)
         free(tc->items[i].id);
         free(tc->items[i].name);
         free(tc->items[i].args_json);
+        free(tc->items[i].thought_signature);
     }
     free(tc->items);
     tc->items = NULL;
@@ -2351,6 +2385,10 @@ static int parse_tool_calls(const char *body, struct tool_calls *tc)
         tc->items[tc->len].id = strdup(idbuf);
         tc->items[tc->len].name = strdup(name);
         tc->items[tc->len].args_json = args;
+        const char *sig =
+            json_str(json_obj_get(part, "thoughtSignature"));
+        tc->items[tc->len].thought_signature =
+            (sig && sig[0] != '\0') ? strdup(sig) : NULL;
         if (!tc->items[tc->len].id || !tc->items[tc->len].name) {
             tool_calls_free(tc);
             json_free(root);
@@ -2432,7 +2470,13 @@ static char *assistant_msg_json(struct tool_calls *tc)
         sb_append_esc(&sb, tc->items[i].name);
         sb_append(&sb, "\",\"arguments\":\"");
         sb_append_esc(&sb, tc->items[i].args_json);
-        sb_append(&sb, "\"}}");
+        sb_append(&sb, "\"}");
+        if (tc->items[i].thought_signature) {
+            sb_append(&sb, ",\"thought_signature\":\"");
+            sb_append_esc(&sb, tc->items[i].thought_signature);
+            sb_append(&sb, "\"");
+        }
+        sb_append(&sb, "}");
     }
     sb_append(&sb, "]}");
     return sb.data;
@@ -2489,6 +2533,7 @@ struct stream_tool_call {
     char *name; /* NULL until a chunk carries it */
     char *args; /* concatenated arguments fragments */
     size_t args_len, args_cap;
+    char *thought_signature; /* part-level, may be NULL */
 };
 
 struct stream_state {
@@ -2520,6 +2565,7 @@ static void stream_free(struct stream_state *st)
         free(st->calls[i].id);
         free(st->calls[i].name);
         free(st->calls[i].args);
+        free(st->calls[i].thought_signature);
     }
     free(st->calls);
     memset(st, 0, sizeof(*st));
@@ -2633,6 +2679,10 @@ static void stream_acc_tool_call(struct stream_state *st, const jval_t *part)
     snprintf(idbuf, sizeof(idbuf), "call_%zu", st->n_calls - 1);
     slot->id = strdup(idbuf);
     slot->name = strdup(name);
+    const char *sig =
+        json_str(json_obj_get(part, "thoughtSignature"));
+    slot->thought_signature =
+        (sig && sig[0] != '\0') ? strdup(sig) : NULL;
     const jval_t *args = json_obj_get(fc, "args");
     if (args) {
         char *s = jval_to_json(args);
@@ -2787,7 +2837,15 @@ static char *stream_message_json(struct stream_state *st)
         sb_append(&sb, nesc ? nesc : "");
         sb_append(&sb, "\",\"args\":");
         sb_append(&sb, c->args ? c->args : "{}");
-        sb_append(&sb, "}}");
+        sb_append(&sb, "}");
+        if (c->thought_signature) {
+            char *sesc = json_escape(c->thought_signature);
+            sb_append(&sb, ",\"thoughtSignature\":\"");
+            sb_append(&sb, sesc ? sesc : "");
+            sb_append(&sb, "\"");
+            free(sesc);
+        }
+        sb_append(&sb, "}");
         free(nesc);
     }
     sb_append(&sb, "]}}]}");
