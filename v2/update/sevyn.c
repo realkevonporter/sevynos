@@ -13728,6 +13728,7 @@ struct wifi_attempt {
     int saw_m4_sent;   /* EAPOL-Key Message 4 sent */
     int igtk_failed;   /* IGTK (PMF group key) install failed */
     int gtk_failed;    /* GTK (group key) install failed */
+    int ptk_failed;    /* PTK (pairwise key) install failed */
     int psk_failed;    /* "4-Way Handshake failed" log line */
     int disconnect_reason; /* last CTRL-EVENT-DISCONNECTED reason= */
     int m4_disconnect_reason; /* disconnect AFTER Message 4 sent */
@@ -13787,6 +13788,21 @@ static void wifi_attempt_scan_log(struct wifi_attempt *a)
         if (strstr(line, "IGTK") &&
             (strstr(line, "Failed") || strstr(line, "failed")))
             a->igtk_failed = 1;
+        /* PTK install failure (Jamaica 2026-12-16 log photo):
+         * M3 verified, M4 sent, then the driver/firmware refuses
+         * the pairwise key, the supplicant deauthenticates
+         * locally (reason=1 locally_generated=1) while still in
+         * 4WAY state, and its could_be_psk_mismatch heuristic
+         * mislabels the drop WRONG_KEY / "pre-shared key may be
+         * incorrect" — that heuristic fires on ANY disconnect in
+         * 4WAY state with a PSK-family AKM and never checks that
+         * Message 3's MIC already proved the password. The
+         * "Failed to set PTK to the driver (alg=.. keylen=..)"
+         * line is the verdict; without parsing it the report
+         * fell through to a generic group-key/PMF stall. */
+        else if (strstr(line, "PTK") &&
+                 (strstr(line, "Failed") || strstr(line, "failed")))
+            a->ptk_failed = 1;
         else if (strstr(line, "GTK") &&
                  (strstr(line, "Failed") || strstr(line, "failed")))
             a->gtk_failed = 1;
@@ -13849,6 +13865,17 @@ static void wifi_attempt_report(const struct wifi_attempt *a,
                ssid, a->assoc_reject_status);
         return;
     }
+    if (a->ptk_failed) {
+        /* Message 3's MIC verified and Message 4 was sent, so
+         * the password is CORRECT — the supplicant's WRONG_KEY
+         * temp-disable label for this drop is its
+         * could_be_psk_mismatch heuristic, not evidence. The
+         * failure is the driver/firmware refusing the pairwise
+         * key it was handed (cipher/keylen it cannot program). */
+        fprintf(stderr, "error: %s handshake reached message 3, then the pairwise key (PTK) could not be installed (driver/firmware refused it) — the password was accepted, not wrong, despite the supplicant's WRONG_KEY label; see `sevyn net wifi log`\n",
+               ssid);
+        return;
+    }
     if (a->igtk_failed || a->gtk_failed) {
         /* Message 3 received means the AP verified Message 2's
          * MIC and we verified Message 3's — the password is
@@ -13875,7 +13902,7 @@ static void wifi_attempt_report(const struct wifi_attempt *a,
         return;
     }
     if (a->saw_m4_sent && a->m4_disconnect_reason >= 0) {
-        fprintf(stderr, "error: %s disconnected after message 4 was sent (disconnect reason %d, last state %s) — the password was accepted and the group keys installed, then the association dropped; see `sevyn net wifi log`\n",
+        fprintf(stderr, "error: %s disconnected after message 4 was sent (disconnect reason %d, last state %s) — the password was accepted (message 3 verified), then the association dropped locally; not a wrong password, whatever the supplicant's WRONG_KEY label says; see `sevyn net wifi log`\n",
                ssid, a->m4_disconnect_reason,
                a->last_state[0] ? a->last_state : "unknown");
         return;
@@ -14724,6 +14751,24 @@ static int cmd_net_wifi_connect(int argc, char **argv)
         attempt.m4_disconnect_reason = -1;
         attempt.auth_reject_status = -1;
         attempt.assoc_reject_status = -1;
+        /* Clear the BSSID ignore list before selecting — at
+         * connect start and between ladder rungs. A failed
+         * attempt temp-disables the network (WRONG_KEY, 30-60 s)
+         * and ignores the BSSID (60 s at count 3, Jamaica
+         * 2026-12-16 photo). select_network clears the
+         * temp-disable itself, but nothing clears the ignore
+         * list: the next rung would skip the very BSSID that
+         * just proved the password at Message 3 and either
+         * wander to another BSSID/band or stall out its wait
+         * behind the ignore timeout and the consecutive-failure
+         * scan backoff. Best effort: an old supplicant without
+         * the command must not fail the connect. */
+        {
+            char *ignored = NULL;
+            wpa_cli(iface, &ignored,
+                    (const char *[]){"blacklist", "clear", NULL});
+            free(ignored);
+        }
         if (wpa_cli_ok(iface, "select_network",
                         (const char *[]){"select_network", id,
                                          NULL}) != 0)
@@ -14798,6 +14843,7 @@ static int cmd_net_wifi_connect(int argc, char **argv)
             if (attempt.auth_reject_status >= 0 ||
                 attempt.assoc_reject_status >= 0 ||
                 attempt.igtk_failed || attempt.gtk_failed ||
+                attempt.ptk_failed ||
                 (attempt.psk_failed && !attempt.saw_m3) ||
                 (attempt.saw_m1 && !attempt.saw_m3 &&
                  attempt.disconnect_reason == 15) ||
@@ -14812,7 +14858,7 @@ static int cmd_net_wifi_connect(int argc, char **argv)
          * indefinitely and poisons the next connect. */
         wifi_disconnect_quiet(iface);
         int m3_stall = attempt.saw_m3 || attempt.igtk_failed ||
-                       attempt.gtk_failed;
+                       attempt.gtk_failed || attempt.ptk_failed;
         if (!m3_stall || pass >= ladder_len) {
             /* Ladder exhausted (or never eligible): restore
              * the initial profile so the saved entry is not
