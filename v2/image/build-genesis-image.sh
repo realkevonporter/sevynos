@@ -3285,7 +3285,11 @@ for a in $(cat /proc/cmdline); do case "$a" in sevyn.web=*) WEB_ARG=${a#sevyn.we
 if [ "${WEB_ARG:-1}" = "1" ]; then
   if [ -x /usr/local/bin/sevyn-webd ]; then
     mkdir -p /data/browser/cache /data/logs
-    HOME=/data/browser XDG_CACHE_HOME=/data/browser/cache SEVYN_WEBD_SOCKET=/run/sevyn-webd.sock SEVYN_WEBD_STATE_DIR=/data/browser WEBKIT_EXEC_PATH=/usr/share/sevyn/wpe/libexec/wpe-webkit-2.0 GST_PLUGIN_PATH=/usr/lib/x86_64-linux-gnu/gstreamer-1.0 GST_REGISTRY=/run/gst-registry.bin /usr/local/bin/sevyn-webd >/data/logs/sevyn-webd.log 2>&1 &
+    # Software GL for webd until the host EGLImage import lands: on a
+    # real GPU WPE emits tiled-modifier DMA-BUFs the host CPU-copy
+    # path must drop, leaving a blank page (GF65, 2026-12-17).
+    # llvmpipe frames are linear/SHM and copy cleanly.
+    HOME=/data/browser XDG_CACHE_HOME=/data/browser/cache LIBGL_ALWAYS_SOFTWARE=1 MESA_LOADER_DRIVER_OVERRIDE=kms_swrast WEBKIT_DISABLE_DMABUF_RENDERER=1 SEVYN_WEBD_SOCKET=/run/sevyn-webd.sock SEVYN_WEBD_STATE_DIR=/data/browser WEBKIT_EXEC_PATH=/usr/share/sevyn/wpe/libexec/wpe-webkit-2.0 GST_PLUGIN_PATH=/usr/lib/x86_64-linux-gnu/gstreamer-1.0 GST_REGISTRY=/run/gst-registry.bin /usr/local/bin/sevyn-webd >/data/logs/sevyn-webd.log 2>&1 &
     echo "WEBD started (sevyn.web=1)"
   else
     echo "WEBD sevyn.web=1 but sevyn-webd not staged; Chromium browser unchanged"

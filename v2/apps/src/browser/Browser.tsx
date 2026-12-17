@@ -161,6 +161,22 @@ export function Browser(): React.ReactElement {
 
   const client = () => clientRef.current as WebdClient;
 
+  // Live tab state: poll while a real page is showing so loading,
+  // progress, title and load errors reach the chrome. Without this
+  // the shell froze at navigate-time state (blank page, no error).
+  React.useEffect(() => {
+    if (engine !== "wpe" || !active || isBlankUrl(active.url)) return;
+    const id = setInterval(async () => {
+      try {
+        const { tabs: list, activeId: aid } = await client().tabs();
+        setTabs(list);
+        if (aid) setActiveId(aid);
+      } catch {}
+    }, 1000);
+    return () => clearInterval(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [engine, active?.id, active?.url]);
+
   async function navigate(raw: string) {
     const url = resolveAddressInput(raw);
     if (!url || !active) return;
@@ -494,7 +510,64 @@ export function Browser(): React.ReactElement {
   ) : engine === "wpe" && active && !isBlankUrl(active.url) ? (
     // Real engine: the page is the daemon tab's native texture,
     // not a JS payload — CliWebdClient.pageContent() is null.
-    <SevynWebView tabId={active.id} zoom={active.zoom} style={{ flex: 1 }} />
+    <View style={{ flex: 1 }}>
+      <SevynWebView tabId={active.id} zoom={active.zoom} style={{ flex: 1 }} />
+      {active.loading ? (
+        <View
+          style={{
+            position: "absolute",
+            top: 0,
+            left: 0,
+            height: 3,
+            width: `${Math.max(5, Math.min(100, active.progress * 100))}%`,
+            backgroundColor: p.accent,
+          }}
+        />
+      ) : null}
+      {active.error ? (
+        <View
+          style={{
+            position: "absolute",
+            top: 0,
+            left: 0,
+            right: 0,
+            bottom: 0,
+            alignItems: "center",
+            justifyContent: "center",
+            backgroundColor: p.page,
+            padding: 32,
+          }}
+        >
+          <Text style={{ fontSize: 22, fontWeight: "700", color: p.textPrimary }}>
+            This page couldn't load
+          </Text>
+          <Text
+            style={{
+              fontSize: 14,
+              color: p.textSecondary,
+              marginTop: 10,
+              textAlign: "center",
+            }}
+          >
+            {active.url}
+            {"\n"}
+            {active.error}
+          </Text>
+          <Pressable
+            onPress={() => navAction("reload")}
+            style={{
+              marginTop: 20,
+              paddingHorizontal: 22,
+              paddingVertical: 10,
+              borderRadius: 10,
+              backgroundColor: p.accent,
+            }}
+          >
+            <Text style={{ color: "#ffffff", fontWeight: "600" }}>Try again</Text>
+          </Pressable>
+        </View>
+      ) : null}
+    </View>
   ) : content ? (
     <ScrollView
       style={{ flex: 1, backgroundColor: p.page }}
