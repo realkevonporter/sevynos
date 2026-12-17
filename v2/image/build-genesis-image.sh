@@ -1160,7 +1160,9 @@ fi
 
 # --- stage the rootfs ------------------------------------------------------
 mkdir -p "$STAGE/bin" "$STAGE/proc" "$STAGE/sys" "$STAGE/dev" "$STAGE/run" \
-         "$STAGE/tmp" "$STAGE/data" "$STAGE/root/.local/share/code-server/User" \
+         "$STAGE/tmp" "$STAGE/data" "$STAGE/root/.local/share/code-server/User/snippets" \
+         "$STAGE/usr/share/sevyn/code-seed/User/snippets" "$STAGE/usr/lib/git-core" \
+         "$STAGE/usr/share/git-core" "$STAGE/etc/ssh" \
          "$STAGE/usr/local/bin" \
          "$STAGE/usr/share/sevyn/shell" "$STAGE/usr/share/sevyn/pristine" \
          "$STAGE/usr/share/sevyn/tokrah" \
@@ -1255,6 +1257,9 @@ python3 "$ROOT/image/copy-closure.py" \
   "$BUILD_TMP/sevyn-rn-host:/usr/local/bin/sevyn-rn-host" \
   "$BUILD_TMP/sevyn-browser:/usr/local/bin/sevyn-browser" \
   "$CODE_SERVER_DIR/lib/node:/usr/share/sevyn/code-server/lib/node" \
+  "$SYSROOT/usr/bin/git:/usr/bin/git" \
+  "$SYSROOT/usr/bin/ssh:/usr/bin/ssh" \
+  "$SYSROOT/usr/bin/ssh-keygen:/usr/bin/ssh-keygen" \
   "$CHROMIUM_DIR/chrome:/usr/share/sevyn/chromium/chrome"
 
 # Strip debug info from the staged first-party binaries (2026-12-11
@@ -1738,14 +1743,201 @@ rm -rf "$STAGE/usr/share/sevyn/code-server/lib/vscode/extensions/mermaid-chat-fe
   "$STAGE/usr/share/sevyn/code-server/lib/vscode/extensions/ms-vscode.js-debug" \
   "$STAGE/usr/share/sevyn/code-server/lib/vscode/extensions/ms-vscode.vscode-js-profile-table"
 echo "code-server: dropped $MAP_COUNT *.map files (devtools-only) + *.md"
+# Tuned Sevyn Code defaults (IDE Slice D). The integrated terminal
+# stays the `sevyn` CLI (no Linux shell for users/developers — the
+# locked rule; git runs through the SCM panel / `sevyn` verbs, not a
+# bash terminal). Perf choices for the GF65: minimap off, no
+# telemetry/update checks, autosave so the dev watch loop sees edits.
+# This staged copy is the SEED: init copies it to the persistent
+# /data/code-server/User on first boot and bind-mounts that over
+# /root/.local/share/code-server, so settings/extensions survive
+# reboots and nightly updates (the initramfs root does not).
 cat >"$STAGE/root/.local/share/code-server/User/settings.json" <<'EOF'
 {
   "terminal.integrated.defaultProfile.linux": "sevyn",
   "terminal.integrated.profiles.linux": {
     "sevyn": { "path": "/usr/local/bin/sevyn" }
+  },
+  "workbench.startupEditor": "none",
+  "workbench.sideBar.location": "left",
+  "workbench.panel.defaultLocation": "bottom",
+  "editor.fontSize": 14,
+  "editor.tabSize": 2,
+  "editor.insertSpaces": true,
+  "editor.minimap.enabled": false,
+  "editor.formatOnSave": false,
+  "files.autoSave": "afterDelay",
+  "files.autoSaveDelay": 1000,
+  "files.eol": "\n",
+  "telemetry.telemetryLevel": "off",
+  "update.mode": "none",
+  "extensions.autoUpdate": false,
+  "security.workspace.trust.enabled": false,
+  "git.enabled": true,
+  "git.path": "/usr/bin/git",
+  "git.openRepositoryInParentFolders": "always",
+  "git.autofetch": false,
+  "json.schemas": [
+    {
+      "fileMatch": ["manifest.json"],
+      "url": "file:///usr/share/sevyn/code-server/sevyn-manifest.schema.json"
+    }
+  ]
+}
+EOF
+# .sevyn manifest JSON schema (loader parity: build-user-app.mjs
+# validateManifest — user builds are never system/protected, so those
+# fields are absent here on purpose).
+cat >"$STAGE/usr/share/sevyn/code-server/sevyn-manifest.schema.json" <<'EOF'
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": ".sevyn app manifest",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "name", "version", "color", "glyph"],
+  "properties": {
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+      "description": "Unique app id (lowercase letters, digits, - and _; not 'shell')"
+    },
+    "name": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "version": {
+      "type": "string",
+      "pattern": "^\\d{1,5}\\.\\d{1,5}\\.\\d{1,5}$",
+      "description": "X.Y.Z"
+    },
+    "color": { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" },
+    "glyph": { "type": "string", "minLength": 1, "maxLength": 4 },
+    "permissions": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "enum": ["status.read", "cli.exec", "camera", "microphone", "browser", "notifications"]
+      }
+    },
+    "singleInstance": { "type": "boolean", "default": true },
+    "renderer": { "enum": ["reconciler", "fabric"], "default": "reconciler" }
   }
 }
 EOF
+# RN + manifest snippets for .sevyn app authoring.
+cat >"$STAGE/root/.local/share/code-server/User/snippets/typescriptreact.json" <<'EOF'
+{
+  "Sevyn app screen": {
+    "prefix": "sevyn-screen",
+    "body": [
+      "import React from 'react';",
+      "import { SafeAreaView, StyleSheet, Text, View } from 'react-native';",
+      "",
+      "export default function ${1:App}() {",
+      "  return (",
+      "    <SafeAreaView style={styles.root}>",
+      "      <View style={styles.body}>",
+      "        <Text style={styles.title}>${2:Hello SevynOS}</Text>",
+      "        $0",
+      "      </View>",
+      "    </SafeAreaView>",
+      "  );",
+      "}",
+      "",
+      "const styles = StyleSheet.create({",
+      "  root: { flex: 1 },",
+      "  body: { flex: 1, padding: 16 },",
+      "  title: { fontSize: 24, fontWeight: '700' },",
+      "});"
+    ],
+    "description": "React Native screen for a .sevyn app"
+  },
+  "Sevyn pressable button": {
+    "prefix": "sevyn-button",
+    "body": [
+      "<Pressable onPress={() => $2} style={styles.button}>",
+      "  <Text style={styles.buttonText}>${1:Tap me}</Text>",
+      "</Pressable>$0"
+    ],
+    "description": "Pressable button (import Pressable from react-native)"
+  }
+}
+EOF
+cat >"$STAGE/root/.local/share/code-server/User/snippets/json.json" <<'EOF'
+{
+  "Sevyn manifest": {
+    "prefix": "sevyn-manifest",
+    "body": [
+      "{",
+      "  \"id\": \"${1:my-app}\",",
+      "  \"name\": \"${2:My App}\",",
+      "  \"version\": \"1.0.0\",",
+      "  \"color\": \"#${3:5B5BD6}\",",
+      "  \"glyph\": \"${4:M}\",",
+      "  \"permissions\": [],",
+      "  \"singleInstance\": true,",
+      "  \"renderer\": \"fabric\"",
+      "}$0"
+    ],
+    "description": ".sevyn app manifest.json"
+  }
+}
+EOF
+# Seed copy init uses on first boot (the staged /root tree is hidden
+# once the persistent bind-mount lands, so keep the seed elsewhere).
+cp -a "$STAGE/root/.local/share/code-server/User/." "$STAGE/usr/share/sevyn/code-seed/User/"
+
+# Git for the SCM panel (IDE Slice D): /usr/bin/git + ssh/ssh-keygen
+# ride the main copy-closure above; git's exec dir does not. Most of
+# /usr/lib/git-core is hardlinks to the one git binary — staging them
+# as copies would add ~500 MB, so hardlinked helpers become symlinks
+# to /usr/bin/git (git dispatches on argv[0] either way). Distinct
+# binaries: git-remote-https is the one SCM needs (clone/fetch/push
+# over HTTPS, CA bundle already staged for Chromium); the server/mail
+# helpers (git-daemon, git-http-backend, git-imap-send) stay out —
+# image budget. Small scripts (credential helpers, mergetools) copy.
+for _f in "$SYSROOT/usr/bin/git" "$SYSROOT/usr/bin/ssh" "$SYSROOT/usr/bin/ssh-keygen"; do
+  [ -x "$_f" ] || { echo "error: missing $_f (install git + openssh-client in the sysroot)" >&2; exit 1; }
+done
+[ -d "$SYSROOT/usr/lib/git-core" ] || { echo "error: sysroot has no /usr/lib/git-core (install git)" >&2; exit 1; }
+GIT_INODE=$(stat -c %i "$SYSROOT/usr/bin/git")
+for _src in "$SYSROOT"/usr/lib/git-core/*; do
+  _name=$(basename "$_src")
+  case "$_name" in
+    git-daemon|git-http-backend|git-imap-send) continue ;;
+  esac
+  if [ -L "$_src" ]; then
+    cp -a "$_src" "$STAGE/usr/lib/git-core/$_name"
+  elif [ -d "$_src" ]; then
+    cp -a "$_src" "$STAGE/usr/lib/git-core/$_name"
+  elif [ "$(stat -c %i "$_src")" = "$GIT_INODE" ]; then
+    ln -s ../../bin/git "$STAGE/usr/lib/git-core/$_name"
+  elif [ "$_name" = "git-remote-https" ]; then
+    python3 "$ROOT/image/copy-closure.py" "$SYSROOT" "$STAGE" \
+      "$_src:/usr/lib/git-core/git-remote-https" \
+      || { echo "error: git-remote-https closure failed" >&2; exit 1; }
+  else
+    cp -a "$_src" "$STAGE/usr/lib/git-core/$_name"
+  fi
+done
+[ -x "$STAGE/usr/lib/git-core/git-remote-https" ] || { echo "error: git-remote-https not staged" >&2; exit 1; }
+# Templates (git init) + system config: no pager (less is not staged),
+# main as the default branch. No identity is invented — the user sets
+# user.name/user.email in ~/.gitconfig (persisted via /data bind).
+if [ -d "$SYSROOT/usr/share/git-core/templates" ]; then
+  cp -a "$SYSROOT/usr/share/git-core/templates" "$STAGE/usr/share/git-core/templates"
+fi
+cat >"$STAGE/etc/gitconfig" <<'EOF'
+[init]
+	defaultBranch = main
+[core]
+	pager = cat
+EOF
+# ssh client config: accept-new host keys (first GitHub connect works
+# without a terminal prompt the SCM panel cannot show).
+cat >"$STAGE/etc/ssh/ssh_config" <<'EOF'
+Host *
+    StrictHostKeyChecking accept-new
+EOF
+strip --strip-all "$STAGE/usr/bin/git" "$STAGE/usr/bin/ssh" "$STAGE/usr/bin/ssh-keygen" "$STAGE/usr/lib/git-core/git-remote-https" 2>/dev/null || true
+echo "git staged: $(ls "$STAGE/usr/lib/git-core" | wc -l) helpers in /usr/lib/git-core"
 
 # The browser (M5): the trimmed Chromium tree. The chrome binary
 # itself came in through the copy-closure above (with its system
@@ -3398,15 +3590,89 @@ if [ -f /data/ai/relay-agent.json ]; then
     echo "RELAY agent not started: no tailnet address yet (re-join still in flight?)"
   fi
 fi
-# Sevyn Code (M4): code-server serves the IDE on 127.0.0.1:8080
-# (localhost only — the browser that paints it arrives in M5). It
-# needs HOME for its user-data dir (the staged settings file lives
-# under /root/.local/share/code-server). --auth none: the IDE is local
-# only; auth arrives with the browser milestone. The pid file is what
-# `sevyn code status` reads for "running".
+# Sevyn Code (M4 + IDE Slice D): code-server serves the IDE on
+# 127.0.0.1:8080 (localhost only). --auth none: the IDE is local
+# only. The pid file is what `sevyn code status` reads for "running".
+# Persistence: settings/extensions live on /data/code-server,
+# bind-mounted over /root/.local/share/code-server (bluetooth-bonds
+# pattern), seeded from /usr/share/sevyn/code-seed on first boot —
+# without this every reboot/nightly reset the IDE to defaults.
+# /data/Projects is the default workspace folder.
 export HOME=/root
-/usr/share/sevyn/code-server/bin/code-server --auth none --disable-telemetry --disable-update-check --bind-addr 127.0.0.1:8080 >/tmp/code-server.log 2>&1 &
-echo $! > /run/code-server.pid
+mkdir -p /data/Projects /data/logs /root/.local/share/code-server/User
+if [ -n "$DATA_MOUNTED" ]; then
+  mkdir -p /data/code-server/User/snippets
+  [ -f /data/code-server/User/settings.json ] || cp /usr/share/sevyn/code-seed/User/settings.json /data/code-server/User/settings.json 2>/dev/null || true
+  for _snip in /usr/share/sevyn/code-seed/User/snippets/*.json; do
+    [ -f "$_snip" ] || continue
+    _base=$(basename "$_snip")
+    [ -f "/data/code-server/User/snippets/$_base" ] || cp "$_snip" "/data/code-server/User/snippets/$_base" 2>/dev/null || true
+  done
+  if [ ! -f /data/Projects/README.md ] && [ -z "$(ls -A /data/Projects 2>/dev/null)" ]; then
+    cat >/data/Projects/README.md <<'PROJ_EOF'
+# Projects
+
+Your .sevyn apps live here. Each app is a folder with `manifest.json`
++ `index.tsx`.
+
+Build and install from the Terminal:
+
+    sevyn app build /data/Projects/<your-app>
+    sevyn app install /data/Projects/<your-app>.sevyn
+PROJ_EOF
+  fi
+  /bin/busybox mount -o bind /data/code-server /root/.local/share/code-server 2>/dev/null \
+    && echo "IDE init: code-server data persistent (/data/code-server)" \
+    || echo "IDE init: WARNING code-server bind-mount failed - settings will NOT survive a reboot"
+else
+  echo "IDE init: WARNING no data disk - code-server settings this session only"
+fi
+# Supervisor: restart on exit with backoff, watchdog-kill a launch
+# that never serves (the known startup-hang: logs "error timed out"
+# and never answers), log to /data/logs/code-server.log (bounded).
+# The M4 ready-wait below only polls; this loop owns relaunching.
+code_server_supervisor() {
+  _backoff=2
+  while true; do
+    if [ -d /data/logs ]; then _log=/data/logs/code-server.log; else _log=/tmp/code-server.log; fi
+    _sz=0
+    [ -f "$_log" ] && _sz=$(/bin/busybox wc -c <"$_log" 2>/dev/null || echo 0)
+    case "$_sz" in ''|*[!0-9]*) _sz=0;; esac
+    if [ "$_sz" -gt 1048576 ]; then
+      /bin/busybox tail -n 500 "$_log" >/tmp/.code-server.log 2>/dev/null && mv /tmp/.code-server.log "$_log" 2>/dev/null || true
+    fi
+    echo "IDE supervisor: launching code-server @ $(cut -d' ' -f1 /proc/uptime)s" >>"$_log"
+    /usr/share/sevyn/code-server/bin/code-server --auth none --disable-telemetry --disable-update-check --bind-addr 127.0.0.1:8080 /data/Projects >>"$_log" 2>&1 &
+    _pid=$!
+    echo "$_pid" > /run/code-server.pid
+    _served=0; _waited=0; _fails=0
+    while kill -0 "$_pid" 2>/dev/null; do
+      sleep 5; _waited=$((_waited + 5))
+      # Once serving, probe every 30 s, not every 5 s.
+      [ "$_served" = "1" ] && sleep 25
+      if wget -qO- http://127.0.0.1:8080/ 2>/dev/null | grep -q codeServerVersion; then
+        _served=1; _fails=0; _backoff=2
+      elif [ "$_served" = "1" ]; then
+        _fails=$((_fails + 1))
+        if [ "$_fails" -ge 3 ]; then
+          echo "IDE supervisor: code-server stopped serving, killing $_pid" >>"$_log"
+          kill "$_pid" 2>/dev/null || true
+          break
+        fi
+      elif [ "$_waited" -ge 120 ]; then
+        echo "IDE supervisor: code-server did not serve in 120s, killing $_pid" >>"$_log"
+        kill "$_pid" 2>/dev/null || true
+        break
+      fi
+    done
+    wait "$_pid" 2>/dev/null
+    echo "IDE supervisor: code-server exited, restarting in ${_backoff}s" >>"$_log"
+    sleep "$_backoff"
+    _backoff=$((_backoff * 2)); [ "$_backoff" -gt 30 ] && _backoff=30
+  done
+}
+code_server_supervisor >/tmp/code-server-supervisor.log 2>&1 &
+echo "IDE init: code-server supervisor started"
 # --- Genesis compositor (Stage 3) ----------------------------------------
 # sevyn.recovery=1: direct entry to the recovery console, skipping
 # the compositor entirely (RECOVERY.md item 4) — for the case where
@@ -3630,25 +3896,16 @@ echo "SEVYNOS_M2_READY"
 # relaunch after the compositor + the shell are up runs under less startup
 # load. A failure here does NOT fail the boot -- the M4 check asserts
 # code status separately, with the server log as the diagnostic.
+# The supervisor (above) owns relaunching incl. the never-serves
+# watchdog; this wait only polls, up to 360 s (3 supervisor attempts).
 CODE_OK=0
-attempt=1
-while [ "$attempt" -le 3 ] && [ "$CODE_OK" = "0" ]; do
-  i=0
-  while [ "$i" -lt 1200 ]; do
-    if wget -qO- http://127.0.0.1:8080/ 2>/dev/null | grep -q codeServerVersion; then CODE_OK=1; break; fi
-    sleep 0.1
-    i=$((i + 1))
-  done
-  if [ "$CODE_OK" = "0" ] && [ "$attempt" -lt 3 ]; then
-    echo "M4 init: code-server attempt $attempt did not serve; relaunching"
-    if [ -f /run/code-server.pid ]; then kill "$(cat /run/code-server.pid)" 2>/dev/null || true; fi
-    sleep 1
-    /usr/share/sevyn/code-server/bin/code-server --auth none --disable-telemetry --disable-update-check --bind-addr 127.0.0.1:8080 >>/tmp/code-server.log 2>&1 &
-    echo $! > /run/code-server.pid
-  fi
-  attempt=$((attempt + 1))
+i=0
+while [ "$i" -lt 3600 ]; do
+  if wget -qO- http://127.0.0.1:8080/ 2>/dev/null | grep -q codeServerVersion; then CODE_OK=1; break; fi
+  sleep 0.1
+  i=$((i + 1))
 done
-if [ "$CODE_OK" = "1" ]; then echo "M4 init: code-server serving"; else echo "M4 init: code-server NOT serving (see /tmp/code-server.log)"; echo "--- code-server.log ---"; cat /tmp/code-server.log 2>/dev/null || echo "(no code-server log)"; echo "--- end code-server.log ---"; fi
+if [ "$CODE_OK" = "1" ]; then echo "M4 init: code-server serving"; else echo "M4 init: code-server NOT serving (see /data/logs/code-server.log)"; echo "--- code-server.log ---"; cat /data/logs/code-server.log 2>/dev/null || cat /tmp/code-server.log 2>/dev/null || echo "(no code-server log)"; echo "--- end code-server.log ---"; fi
 echo "SEVYNOS_M4_READY"
 echo "SEVYNOS_M4_SLOT ${SLOT:-?} VERSION $VERSION"
 # The AI daemon must answer before the harness starts driving it:
