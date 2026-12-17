@@ -18351,6 +18351,50 @@ static int cmd_tailscale_status(void)
     return 0;
 }
 
+/* Sanitized one-line reason from `tailscale up` output for the
+ * join failure message: last non-empty line, auth key and any
+ * hskey-/tskey- token redacted, capped. The generic rc-only error
+ * left Settings (and the user) with nothing to act on. */
+static void tailscale_failure_reason(const char *out, const char *authkey,
+                                     char *dst, size_t dstsz)
+{
+    dst[0] = '\0';
+    if (!out)
+        return;
+    const char *line = out, *best = NULL;
+    size_t bestlen = 0;
+    for (const char *c = out;; c++) {
+        if (*c == '\n' || *c == '\0') {
+            const char *b = line;
+            while (b < c && (*b == ' ' || *b == '\t' || *b == '\r'))
+                b++;
+            if (c > b) { best = b; bestlen = (size_t)(c - b); }
+            if (*c == '\0')
+                break;
+            line = c + 1;
+        }
+    }
+    if (!best)
+        return;
+    if (bestlen >= dstsz)
+        bestlen = dstsz - 1;
+    memcpy(dst, best, bestlen);
+    dst[bestlen] = '\0';
+    /* Redact the exact key, then any key-shaped token. */
+    if (authkey && authkey[0]) {
+        char *hit;
+        while ((hit = strstr(dst, authkey)) != NULL)
+            memset(hit, '*', strlen(authkey) < dstsz - (size_t)(hit - dst)
+                                   ? strlen(authkey)
+                                   : dstsz - (size_t)(hit - dst) - 1);
+    }
+    for (char *c = dst; *c; c++) {
+        if (strncmp(c, "hskey-", 6) == 0 || strncmp(c, "tskey-", 6) == 0)
+            while (*c && *c != ' ' && *c != '\t')
+                *c++ = '*';
+    }
+}
+
 /* `sevyn tailscale up --login-server <url> [--authkey <key> |
  * --file <path>] [--confirm] [--via <source>]` (relay 1b): join a
  * tailnet. The pre-provisioned auth key is the first path (no
@@ -18432,6 +18476,11 @@ static int cmd_tailscale_up(int argc, char **argv)
     targv[ti++] = (char *)login_server;
     targv[ti++] = (char *)"--accept-dns=false";
     if (authkey) {
+        /* A supplied key means (re)register with it: without
+         * --force-reauth a stale local identity (node deleted
+         * server-side) loops registering against the dead node
+         * and never consumes the key. */
+        targv[ti++] = (char *)"--force-reauth";
         targv[ti++] = (char *)"--authkey";
         targv[ti++] = (char *)authkey;
     }
@@ -18456,7 +18505,13 @@ static int cmd_tailscale_up(int argc, char **argv)
         /* The auth-URL file is stale on failure — remove it so
          * Settings stops showing a dead URL. */
         unlink(ai_relay_auth_url_path());
-        fprintf(stderr, "error: tailscale up failed (rc=%d)\n", rc);
+        char reason[320];
+        tailscale_failure_reason(out, authkey, reason, sizeof(reason));
+        if (reason[0])
+            fprintf(stderr, "error: tailscale up failed (rc=%d): %s\n",
+                    rc, reason);
+        else
+            fprintf(stderr, "error: tailscale up failed (rc=%d)\n", rc);
         free(out);
         return 1;
     }

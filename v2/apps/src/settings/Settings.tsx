@@ -1213,6 +1213,7 @@ export function Settings(): React.ReactElement {
   const [relayKey, setRelayKey] = React.useState<string>("");
   const [relayConfirm, setRelayConfirm] = React.useState<boolean>(false);
   const [relayMessage, setRelayMessage] = React.useState<string>("");
+  const [relayJoining, setRelayJoining] = React.useState<boolean>(false);
   // Relay agent (Phase 2): the cloud-agent listener. `agentConfirm`
   // is the two-step enable dialog; `revokeConfirm` the two-step
   // forget dialog; `pairingDismissed` holds the fingerprint of a
@@ -1907,27 +1908,56 @@ export function Settings(): React.ReactElement {
   // Leave is immediate (revoking access needs no confirm). After
   // either, the state is re-read, so the banner and the pill follow
   // the real state.
-  function joinRelay(): void {
-    if (loginServer.trim() === "" || relayKey.trim() === "") {
+  async function joinRelay(): Promise<void> {
+    if (relayJoining) return;
+    const key = relayKey.trim();
+    if (loginServer.trim() === "" || key === "") {
       setRelayMessage("Enter a login server and an auth key first.");
       return;
     }
-    const { code } = runCli(
-      "sevyn files write /tmp/relay-authkey.tmp " + q(relayKey.trim()),
-    );
-    if (code !== 0) {
-      setRelayMessage("Could not join the tailnet.");
+    // Format/length validation before spending the single-use key:
+    // a truncated paste must say so, with the character count.
+    if (
+      (!key.startsWith("hskey-auth-") && !key.startsWith("tskey-auth-")) ||
+      key.length < 40 ||
+      /\s/.test(key)
+    ) {
+      setRelayMessage(
+        "That auth key looks incomplete (" +
+          key.length +
+          " characters) — paste the whole hskey-auth-… key and try again.",
+      );
       return;
     }
-    const joined = runCli(
-      "sevyn tailscale up --login-server " +
-        q(loginServer.trim()) +
-        " --file /tmp/relay-authkey.tmp --confirm --via settings",
-    );
-    if (joined.code !== 0) {
-      setRelayMessage("Could not join the tailnet.");
-      return;
-    }
+    setRelayJoining(true);
+    setRelayMessage("Joining the tailnet…");
+    try {
+      const { code } = await runCliAsync(
+        "sevyn files write /tmp/relay-authkey.tmp " + q(key),
+      );
+      if (code !== 0) {
+        setRelayMessage("Could not stage the auth key on this device.");
+        return;
+      }
+      const joined = await runCliAsync(
+        "sevyn tailscale up --login-server " +
+          q(loginServer.trim()) +
+          " --file /tmp/relay-authkey.tmp --confirm --via settings",
+      );
+      if (joined.code !== 0) {
+        const detail = joined.out
+          .trim()
+          .replace(/^error:\s*/, "")
+          .split("\n")
+          .filter(Boolean)
+          .pop();
+        setRelayMessage(
+          detail
+            ? "Could not join the tailnet: " + detail
+            : "Could not join the tailnet.",
+        );
+        return;
+      }
     setRelayKey("");
     const current = readRelay();
     setRelay(current);
@@ -1937,6 +1967,9 @@ export function Settings(): React.ReactElement {
         : "Joined the tailnet.",
     );
     Sevyn.log("SETTINGS relay=on tailnet=" + current.tailnet);
+    } finally {
+      setRelayJoining(false);
+    }
   }
 
   function leaveRelay(): void {
@@ -4896,7 +4929,7 @@ export function Settings(): React.ReactElement {
                     tokens.color.fixed.relayBackground,
                     () => {
                       setRelayConfirm(false);
-                      joinRelay();
+                      void joinRelay();
                     },
                   )}
                 </View>
