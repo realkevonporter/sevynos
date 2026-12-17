@@ -119,6 +119,12 @@ declare global {
     // Same run off the JS thread (M9 wifi scan/connect): a Promise
     // of the same "<exit-code>\n<output>" shape.
     execAsync(cmdline: string): Promise<string>;
+    // execAsync with live output chunks (wifi connect ladder
+    // notes); resolves the same "<exit-code>\n<output>" shape.
+    execStream(
+      cmdline: string,
+      onChunk: (chunk: string) => void,
+    ): Promise<string>;
     // RN audio module (port of PR #129): async audiod calls. Each
     // returns a Promise of ONE JSON line — the daemon's reply, or a
     // synthesized {ok:false, code, error} line. The JS adapter
