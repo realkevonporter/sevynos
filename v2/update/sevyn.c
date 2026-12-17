@@ -13409,6 +13409,61 @@ static int wifi_scan_lock_try(void)
     return 1;
 }
 
+/* One connect at a time, across every surface, and no scan
+ * while one runs (Jamaica, 2026-12-16 round 2): the scan gate
+ * above defers only in AUTHENTICATING/ASSOCIATING/ASSOCIATED/
+ * 4WAY/GROUP, but a just-selected attempt sits in SCANNING and
+ * each UI surface guards only its own connecting flag — an
+ * autoscan from Settings/tray/onboarding could issue wpa_cli
+ * scan mid-attempt and reset it (M4 sent, then SCANNING).
+ * The connect path holds this flock for the whole attempt
+ * (scan-for-AKM through DHCP); the scan verb defers while it
+ * is held. Same lock-dir test hook and fd-kept-open pattern
+ * as the scan lock. Best effort on open failure, like the
+ * scan lock; a held lock fails the second connect fast. */
+static int wifi_connect_lock_try(void)
+{
+    char path[512];
+    if (snprintf(path, sizeof(path), "%s/sevyn-wifi-connect.lock",
+                 env_or("SEVYN_NET_LOCK_DIR", "/run")) >=
+        (int)sizeof(path))
+        return 1;
+    int fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0644);
+    if (fd < 0)
+        return 1;
+    if (flock(fd, LOCK_EX | LOCK_NB) == 0)
+        return 1; /* fd stays open: exit releases the lock */
+    if (errno == EWOULDBLOCK) {
+        fprintf(stderr,
+                "error: wifi connect already in progress — "
+                "wait for it to finish, then try again\n");
+        close(fd);
+        return 0;
+    }
+    close(fd);
+    return 1;
+}
+
+static int wifi_connect_lock_held(void)
+{
+    char path[512];
+    if (snprintf(path, sizeof(path), "%s/sevyn-wifi-connect.lock",
+                 env_or("SEVYN_NET_LOCK_DIR", "/run")) >=
+        (int)sizeof(path))
+        return 0;
+    int fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0644);
+    if (fd < 0)
+        return 0;
+    if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
+        flock(fd, LOCK_UN);
+        close(fd);
+        return 0;
+    }
+    int held = errno == EWOULDBLOCK;
+    close(fd);
+    return held;
+}
+
 static int cmd_net_wifi_scan(void)
 {
     char iface[IFNAMSIZ] = "";
@@ -13422,6 +13477,12 @@ static int cmd_net_wifi_scan(void)
     }
     if (wifi_ensure_supplicant(iface) != 0)
         return 1;
+    if (wifi_connect_lock_held()) {
+        fprintf(stderr,
+                "error: wifi scan deferred — a connection is "
+                "in progress; keeping the current list\n");
+        return 1;
+    }
     if (!wifi_scan_lock_try())
         return 1;
     /* Never scan during an active connect (see
@@ -13669,6 +13730,7 @@ struct wifi_attempt {
     int gtk_failed;    /* GTK (group key) install failed */
     int psk_failed;    /* "4-Way Handshake failed" log line */
     int disconnect_reason; /* last CTRL-EVENT-DISCONNECTED reason= */
+    int m4_disconnect_reason; /* disconnect AFTER Message 4 sent */
     int auth_reject_status;  /* CTRL-EVENT-AUTH-REJECT status_code= */
     int assoc_reject_status; /* CTRL-EVENT-ASSOC-REJECT status_code= */
     int disconnect_cycles;   /* attempted -> DISCONNECTED edges */
@@ -13739,8 +13801,19 @@ static void wifi_attempt_scan_log(struct wifi_attempt *a)
             a->psk_failed = 1;
         else if (strstr(line, "CTRL-EVENT-DISCONNECTED")) {
             int reason = wifi_log_int_after(line, "reason=");
-            if (reason >= 0)
+            if (reason >= 0) {
                 a->disconnect_reason = reason;
+                /* Jamaica 2026-12-16: M4 was sent (password
+                 * accepted, group keys installed) and then the
+                 * association dropped back to SCANNING. That
+                 * disconnect is definitive for this profile —
+                 * record it separately so the wait fails fast
+                 * into the retry ladder instead of burning the
+                 * full timeout, and so the report can name the
+                 * reason instead of a generic M3 stall. */
+                if (a->saw_m4_sent)
+                    a->m4_disconnect_reason = reason;
+            }
         } else if (strstr(line, "CTRL-EVENT-AUTH-REJECT")) {
             int status = wifi_log_int_after(line, "status_code=");
             if (status >= 0)
@@ -13801,11 +13874,20 @@ static void wifi_attempt_report(const struct wifi_attempt *a,
                ssid);
         return;
     }
+    if (a->saw_m4_sent && a->m4_disconnect_reason >= 0) {
+        fprintf(stderr, "error: %s disconnected after message 4 was sent (disconnect reason %d, last state %s) — the password was accepted and the group keys installed, then the association dropped; see `sevyn net wifi log`\n",
+               ssid, a->m4_disconnect_reason,
+               a->last_state[0] ? a->last_state : "unknown");
+        return;
+    }
     if (a->saw_m3) {
-        fprintf(stderr, "error: association timed out (%s) — the handshake stalled after message 3%s (last state %s); the password was accepted, so this is a group-key/PMF stall, not a wrong password\n",
+        fprintf(stderr, "error: association timed out (%s) — the handshake stalled after message 3%s (last state %s%s%d%s); the password was accepted, so this is a group-key/PMF stall, not a wrong password\n",
                ssid,
                a->saw_m4_sent ? " (message 4 was sent)" : "",
-               a->last_state[0] ? a->last_state : "unknown");
+               a->last_state[0] ? a->last_state : "unknown",
+               a->disconnect_reason >= 0 ? ", disconnect reason " : "",
+               a->disconnect_reason >= 0 ? a->disconnect_reason : 0,
+               a->disconnect_reason >= 0 ? "" : "");
         return;
     }
     if (a->saw_associating || a->saw_authenticating) {
@@ -14236,6 +14318,53 @@ static int cmd_net_wired(int argc, char **argv)
     return usage();
 }
 
+/* One rung of the M3-stall retry ladder (Jamaica round 2,
+ * 2026-12-16). A transitional/unknown network that stalls at
+ * or after Message 3 is retried with progressively plainer
+ * profiles, each saved before it is selected so the saved
+ * profile is whichever one actually connected:
+ *   1. SAE/PMF, group_mgmt hard-capped to the 128-bit BIP
+ *      pair, pairwise/group CCMP-only
+ *   2. plain WPA-PSK, PMF off, CCMP-only
+ *   3. WPA-PSK with PMF on (ieee80211w=1, 128-bit BIP) for
+ *      PMF-required transitional gateways that refuse rung 2
+ * Pure WPA3 never enters the ladder (plain PSK cannot
+ * associate there and offering it would be a downgrade). */
+struct wifi_profile {
+    const char *key_mgmt;
+    const char *ieee80211w;
+    const char *group_mgmt;
+    const char *pairwise;
+    const char *group;
+};
+
+static int wifi_profile_apply(const char *iface, const char *id,
+                              const struct wifi_profile *p)
+{
+    const struct {
+        const char *var;
+        const char *val;
+        const char *what;
+    } fields[] = {
+        {"key_mgmt", p->key_mgmt, "set key_mgmt"},
+        {"ieee80211w", p->ieee80211w, "set pmf"},
+        {"group_mgmt", p->group_mgmt, "set group_mgmt"},
+        {"pairwise", p->pairwise, "set pairwise"},
+        {"group", p->group, "set group"},
+    };
+    for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
+        if (wpa_cli_ok(iface, fields[i].what,
+                        (const char *[]){"set_network", id,
+                                         fields[i].var,
+                                         fields[i].val, NULL}) != 0)
+            return 1;
+    }
+    if (wpa_cli_ok(iface, "save_config",
+                    (const char *[]){"save_config", NULL}) != 0)
+        return 1;
+    return 0;
+}
+
 static int cmd_net_wifi_connect(int argc, char **argv)
 {
     if (argc < 5 || argc > 6)
@@ -14260,6 +14389,11 @@ static int cmd_net_wifi_connect(int argc, char **argv)
         return 1;
     }
     if (wifi_ensure_supplicant(iface) != 0)
+        return 1;
+    /* Hold the connect flock for the whole attempt (quiesce,
+     * AKM scan, ladder, DHCP): scans from other surfaces defer
+     * while it is held, and a second connect fails fast. */
+    if (!wifi_connect_lock_try())
         return 1;
     /* Quiesce a stuck attempt before doing anything else.
      *
@@ -14432,30 +14566,37 @@ static int cmd_net_wifi_connect(int argc, char **argv)
                     (const char *[]){"set_network", id, "bssid", "any",
                                      NULL}) != 0)
         return 1;
+    /* Ladder eligibility: transitional/unknown secured only.
+     * Rung 1 is hard-capped (128-bit BIP, CCMP-only) even when
+     * iw claims 256-bit BIP / GCMP — Jamaica 2026-12-16 still
+     * stalled after M4 with the exotic offers on the table, and
+     * a transitional AP must accept the plain offers. Pure
+     * WPA3 keeps the driver-capped list (a BIP-256-only AP
+     * must stay joinable) and the widened pairwise/group. */
+    int ladder_eligible = use_psk &&
+                          (strcmp(akm, "transitional") == 0 ||
+                           strcmp(akm, "unknown") == 0);
+    char group_mgmt_buf[96] = "AES-128-CMAC BIP-GMAC-128";
+    if (use_psk && !ladder_eligible)
+        wifi_group_mgmt_ciphers(iface, group_mgmt_buf,
+                                sizeof(group_mgmt_buf));
+    struct wifi_profile initial_profile = {
+        key_mgmt, offer_sae ? "1" : "0", group_mgmt_buf,
+        ladder_eligible ? "CCMP" : "CCMP GCMP TKIP",
+        ladder_eligible ? "CCMP" : "CCMP GCMP TKIP",
+    };
     if (use_psk) {
-        char group_mgmt[96];
-        wifi_group_mgmt_ciphers(iface, group_mgmt,
-                                sizeof(group_mgmt));
         const struct {
             const char *var;
             const char *val;
             const char *what;
         } profile[] = {
-            {"ieee80211w", offer_sae ? "1" : "0", "set pmf"},
+            {"ieee80211w", initial_profile.ieee80211w, "set pmf"},
             {"proto", "RSN", "set proto"},
-            /* Not CCMP-only: a gateway advertising GCMP (or a
-             * TKIP group cipher) was unselectable, and the
-             * association/handshake died for a cipher we never
-             * offered. Offering the list does not force a weak
-             * cipher — the AP picks from what it advertises. */
-            {"pairwise", "CCMP GCMP TKIP", "set pairwise"},
-            {"group", "CCMP GCMP TKIP", "set group"},
-            /* Explicit, capped to the driver's claimed BIP
-             * ciphers (wifi_group_mgmt_ciphers): never inherit a
-             * stale saved group_mgmt, and never offer a 256-bit
-             * variant the driver cannot install — that is the
-             * Jamaica M3 stall. Supported hardware keeps 256. */
-            {"group_mgmt", group_mgmt, "set group_mgmt"},
+            {"pairwise", initial_profile.pairwise, "set pairwise"},
+            {"group", initial_profile.group, "set group"},
+            {"group_mgmt", initial_profile.group_mgmt,
+             "set group_mgmt"},
             {"auth_alg", "OPEN", "set auth_alg"},
         };
         for (size_t i = 0; i < sizeof(profile) / sizeof(profile[0]);
@@ -14538,30 +14679,49 @@ static int cmd_net_wifi_connect(int argc, char **argv)
      * Fail fast only on definitive evidence: an AUTH/ASSOC-REJECT,
      * an IGTK/GTK install failure, the supplicant's own
      * handshake-failed line before Message 3, a disconnect
-     * reason 15 after Message 1 but before Message 3, or two
-     * full attempt->DISCONNECTED cycles.
+     * reason 15 after Message 1 but before Message 3, a
+     * disconnect after Message 4 was sent, or two full
+     * handshake->SCANNING/DISCONNECTED cycles.
      *
-     * M3-stall retry (Jamaica, 2026-12-13): Message 3 received
-     * proves the password correct; stalling there with PMF
-     * negotiated points at the IGTK/group-key install. On a
-     * transitional or unknown-AKM network — where plain WPA2-PSK
-     * is a legitimate offer the AP advertised — retry ONCE with
-     * plain WPA-PSK and PMF off. Never on a pure-WPA3 network
-     * (PMF is mandatory there; plain PSK cannot associate and
-     * offering it would be a downgrade), and never when the
-     * password was actually refused (no Message 3). */
-    int wait_s = 30;
+     * M3-stall ladder (Jamaica, 2026-12-13/15/16): Message 3
+     * received proves the password correct. On a transitional
+     * or unknown-AKM network, walk the ladder in
+     * wifi_profile: SAE/PMF capped -> plain PSK PMF-off ->
+     * PSK PMF-on. A stored-PSK entry without sae_password
+     * starts at the plain rung, so its ladder is plain ->
+     * PMF-on. Never on a pure-WPA3 network, and never when
+     * the password was actually refused (no Message 3). */
+    int wait_s = ladder_eligible ? 20 : 30;
     const char *wait_env = getenv("SEVYN_WIFI_CONNECT_WAIT_S");
     if (wait_env && atoi(wait_env) > 0)
         wait_s = atoi(wait_env);
+    static const struct wifi_profile plain_profile = {
+        "WPA-PSK", "0", "AES-128-CMAC BIP-GMAC-128", "CCMP",
+        "CCMP",
+    };
+    static const struct wifi_profile pmf_psk_profile = {
+        "WPA-PSK", "1", "AES-128-CMAC BIP-GMAC-128", "CCMP",
+        "CCMP",
+    };
+    /* Rungs after the initial profile, in order. */
+    const struct wifi_profile *ladder[2];
+    int ladder_len = 0;
+    if (ladder_eligible && offer_sae) {
+        ladder[ladder_len++] = &plain_profile;
+        ladder[ladder_len++] = &pmf_psk_profile;
+    } else if (ladder_eligible) {
+        ladder[ladder_len++] = &pmf_psk_profile;
+    }
     int associated = 0;
     struct wifi_attempt attempt;
-    for (int pass = 0; pass < 2 && !associated; pass++) {
+    for (int pass = 0; pass < 1 + ladder_len && !associated;
+         pass++) {
         /* Evidence starts here: log lines from before this
          * attempt must not be read as its verdict. */
         memset(&attempt, 0, sizeof(attempt));
         attempt.log_offset = wifi_log_size();
         attempt.disconnect_reason = -1;
+        attempt.m4_disconnect_reason = -1;
         attempt.auth_reject_status = -1;
         attempt.assoc_reject_status = -1;
         if (wpa_cli_ok(iface, "select_network",
@@ -14570,6 +14730,7 @@ static int cmd_net_wifi_connect(int argc, char **argv)
             return 1;
         int was_attempting = 0;
         int definitive = 0;
+        char prev_state[64] = "";
         for (int i = 0; i < wait_s && !associated && !definitive;
              i++) {
             sleep(1);
@@ -14605,14 +14766,30 @@ static int cmd_net_wifi_connect(int argc, char **argv)
                 int attempting = attempt.saw_authenticating ||
                                  attempt.saw_associating ||
                                  attempt.saw_4way;
-                if (was_attempting &&
-                    strcmp(state, "DISCONNECTED") == 0) {
+                /* A deauth straight to rescan never shows
+                 * DISCONNECTED at a 1 s poll (Jamaica
+                 * 2026-12-16: M4 sent, last state SCANNING) —
+                 * count 4WAY/GROUP -> SCANNING/DISCONNECTED
+                 * as a failed cycle too, once per drop. */
+                int prev_handshake =
+                    strcmp(prev_state, "4WAY_HANDSHAKE") == 0 ||
+                    strcmp(prev_state, "GROUP_HANDSHAKE") == 0;
+                int dropped =
+                    strcmp(state, "SCANNING") == 0 ||
+                    strcmp(state, "DISCONNECTED") == 0;
+                if (prev_handshake && dropped) {
                     attempt.disconnect_cycles++;
                     was_attempting = 0;
-                } else if (attempting &&
-                           strcmp(state, "DISCONNECTED") != 0) {
+                } else if (was_attempting &&
+                           strcmp(state, "DISCONNECTED") == 0) {
+                    attempt.disconnect_cycles++;
+                    was_attempting = 0;
+                } else if (attempting && !dropped) {
                     was_attempting = 1;
                 }
+                if (state[0])
+                    snprintf(prev_state, sizeof(prev_state), "%s",
+                             state);
             }
             free(out);
             if (associated)
@@ -14624,6 +14801,7 @@ static int cmd_net_wifi_connect(int argc, char **argv)
                 (attempt.psk_failed && !attempt.saw_m3) ||
                 (attempt.saw_m1 && !attempt.saw_m3 &&
                  attempt.disconnect_reason == 15) ||
+                attempt.m4_disconnect_reason >= 0 ||
                 attempt.disconnect_cycles >= 2)
                 definitive = 1;
         }
@@ -14635,51 +14813,28 @@ static int cmd_net_wifi_connect(int argc, char **argv)
         wifi_disconnect_quiet(iface);
         int m3_stall = attempt.saw_m3 || attempt.igtk_failed ||
                        attempt.gtk_failed;
-        int may_retry_plain =
-            pass == 0 && offer_sae && m3_stall &&
-            (strcmp(akm, "transitional") == 0 ||
-             strcmp(akm, "unknown") == 0);
-        if (!may_retry_plain) {
+        if (!m3_stall || pass >= ladder_len) {
+            /* Ladder exhausted (or never eligible): restore
+             * the initial profile so the saved entry is not
+             * left on a rung that never connected. Best
+             * effort — the report below is the verdict. */
+            if (pass > 0)
+                wifi_profile_apply(iface, id, &initial_profile);
             wifi_attempt_report(&attempt, ssid);
             return 1;
         }
+        const struct wifi_profile *next = ladder[pass];
         fprintf(stderr,
                 "note: %s reached message 3 then stalled "
-                "(group-key/PMF); retrying once with plain "
-                "WPA-PSK, PMF off\n",
-                ssid);
-        /* The plain retry must be plain in EVERY field, not just
-         * key_mgmt/PMF: Jamaica 2026-12-15 retried with the
-         * first attempt's group_mgmt (256-bit BIP offers) and
-         * GCMP/TKIP pairwise/group ciphers still saved, so the
-         * retry could stall at the same group-key install.
-         * Reset group_mgmt to the 128-bit pair and pairwise/
-         * group to CCMP-only, then save — the saved profile is
-         * the plain one that actually connected. */
-        static const struct {
-            const char *var;
-            const char *val;
-            const char *what;
-        } plain_profile[] = {
-            {"key_mgmt", "WPA-PSK", "set key_mgmt"},
-            {"ieee80211w", "0", "set pmf"},
-            {"group_mgmt", "AES-128-CMAC BIP-GMAC-128",
-             "set group_mgmt"},
-            {"pairwise", "CCMP", "set pairwise"},
-            {"group", "CCMP", "set group"},
-        };
-        for (size_t i = 0;
-             i < sizeof(plain_profile) / sizeof(plain_profile[0]);
-             i++) {
-            if (wpa_cli_ok(iface, plain_profile[i].what,
-                            (const char *[]){"set_network", id,
-                                             plain_profile[i].var,
-                                             plain_profile[i].val,
-                                             NULL}) != 0)
-                return 1;
-        }
-        if (wpa_cli_ok(iface, "save_config",
-                        (const char *[]){"save_config", NULL}) != 0)
+                "(group-key/PMF); retrying with %s, PMF %s "
+                "(ladder step %d of %d)\n",
+                ssid, next->key_mgmt,
+                strcmp(next->ieee80211w, "1") == 0 ? "on" : "off",
+                pass + 2, ladder_len + 1);
+        /* Every field, not just key_mgmt/PMF, and saved
+         * before select: the saved profile is whichever
+         * rung actually connects. */
+        if (wifi_profile_apply(iface, id, next) != 0)
             return 1;
     }
     if (!associated) {
