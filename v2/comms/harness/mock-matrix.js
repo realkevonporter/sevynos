@@ -440,6 +440,40 @@ const server = http.createServer(async (req, res) => {
         expires_in: 3600,
       });
     }
+    // Presence (Calls finish): seeded users are online/active;
+    // an unknown user 404s so commsd's honest "unknown" path runs.
+    if (
+      req.method === "GET" &&
+      path.match(/^\/_matrix\/client\/v3\/presence\/[^/]+\/status$/)
+    ) {
+      const userId = decodeURIComponent(path.split("/")[5]);
+      if (!users[userId])
+        return send(res, 404, { errcode: "M_NOT_FOUND", error: "no user" });
+      return send(res, 200, {
+        presence: "online",
+        currently_active: true,
+        last_active_ago: 0,
+      });
+    }
+    // User directory search (Calls finish): substring match over
+    // the seeded users' ids + display names.
+    if (req.method === "POST" && path === "/_matrix/client/v3/user_directory/search") {
+      const body = await readBody(req);
+      const term = String(body.search_term || "").toLowerCase();
+      const results = Object.entries(users)
+        .filter(
+          ([userId, u]) =>
+            userId.toLowerCase().includes(term) ||
+            u.displayname.toLowerCase().includes(term),
+        )
+        .slice(0, body.limit || 20)
+        .map(([userId, u]) => ({
+          user_id: userId,
+          display_name: u.displayname,
+          avatar_url: null,
+        }));
+      return send(res, 200, { results, limited: false });
+    }
     if (req.method === "GET" && path.startsWith("/_matrix/client/v3/profile/")) {
       const userId = decodeURIComponent(path.split("/").pop());
       const user = users[userId];

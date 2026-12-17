@@ -305,6 +305,10 @@
           const stream = await localStream(video);
           if (stream) {
             entry.local = stream;
+            // Fresh call starts unmuted/camera-on: the stream is
+            // cached/shared, so a CALLMUTE/CALLCAM toggle from a
+            // previous call must not leak into this one.
+            for (const t of stream.getTracks()) t.enabled = true;
             for (const t of stream.getTracks()) entry.pc.addTrack(t, stream);
             document.getElementById("local").srcObject = stream;
           }
@@ -328,6 +332,10 @@
           mark("local-stream");
           if (stream) {
             entry.local = stream;
+            // Fresh call starts unmuted/camera-on: the stream is
+            // cached/shared, so a CALLMUTE/CALLCAM toggle from a
+            // previous call must not leak into this one.
+            for (const t of stream.getTracks()) t.enabled = true;
             for (const t of stream.getTracks()) entry.pc.addTrack(t, stream);
             document.getElementById("local").srcObject = stream;
           }
@@ -578,6 +586,9 @@
           // still joins receive-only, exactly like P2P.
           const stream = await localStream(video);
           if (stream) {
+            // Fresh join starts unmuted/camera-on (shared cached
+            // stream — see createOffer).
+            for (const t of stream.getTracks()) t.enabled = true;
             document.getElementById("local").srcObject = stream;
             for (const track of stream.getTracks()) {
               try {
@@ -601,6 +612,38 @@
         async leaveLiveKit({ callId }) {
           await lkLeave(callId);
           return { ok: true };
+        },
+        // setCallMedia({ callId, kind, enabled }): CALLMUTE/CALLCAM
+        // for a live call, legacy P2P or LiveKit. Toggles
+        // track.enabled on the call's local tracks of that kind —
+        // the same track objects the sender/publication carry, so
+        // the peer stops receiving that media (a disabled track
+        // sends silence/black, it does not just hide a UI flag).
+        // Throws when the call or a local track of that kind does
+        // not exist, so the daemon never records a mute nothing
+        // applied. The local stream is cached/shared, so a fresh
+        // call re-enables its tracks at offer/answer/join time
+        // (below) — a mute never leaks into the next call.
+        async setCallMedia({ callId, kind, enabled }) {
+          const tracks = [];
+          const pcEntry = pcs.get(callId);
+          if (pcEntry) {
+            for (const sender of pcEntry.pc.getSenders()) {
+              if (sender.track && sender.track.kind === kind) tracks.push(sender.track);
+            }
+          }
+          const lkEntry = lkRooms.get(callId);
+          if (lkEntry) {
+            for (const track of lkEntry.published) {
+              if (track.kind === kind) tracks.push(track);
+            }
+          }
+          if (!pcEntry && !lkEntry) throw new Error("no such call " + callId);
+          if (tracks.length === 0)
+            throw new Error("no local " + kind + " track on call " + callId);
+          for (const track of tracks) track.enabled = !!enabled;
+          status("call media " + callId + " " + kind + " " + (enabled ? "on" : "off"));
+          return { ok: true, kind, enabled: !!enabled };
         },
       };
       status("bridge ready");

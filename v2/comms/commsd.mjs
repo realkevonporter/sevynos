@@ -27,6 +27,22 @@
 //   CALL <roomId|userId> [--video|--audio] [--legacy] | ANSWER <callId> |
 //   HANGUP <callId> | CALLS | RTCCALL <roomId|userId> [--video|--audio] |
 //   RTCJOIN <callId> | RTCLEAVE <callId> | RCS STATUS | SHUTDOWN |
+//   PIN <userId> | UNPIN <userId> | PINS | BLOCK <userId> |
+//   UNBLOCK <userId> | BLOCKED | HISTORYCLEAR |
+//   PRESENCE <userId...> | DIRECTORY <term...> |
+//   CALLMUTE <on|off> | CALLCAM <on|off>
+// Calls finish: pins (favourites) + blocked peers persist in
+// <data>/calls-state.json (0600). A blocked peer's incoming legacy
+// invite is auto-rejected (m.call.reject) and an incoming RTC
+// membership is ignored — both logged "call-blocked", never rung,
+// never pushed. Outgoing CALL/RTCCALL to a blocked peer fails.
+// HISTORYCLEAR drops ended call records (live ones stay).
+// PRESENCE answers per user, "unknown" when the homeserver cannot
+// say (error / presence disabled / not logged in) — never invented.
+// CALLMUTE on = microphone muted; CALLCAM on = camera on. Both
+// route to the live call's media engine and only flip the call
+// record (muted/cameraOff, exposed in CALLS) once the engine
+// applied it; with no engine (NullBridge) they fail honestly.
 //   LKJOIN <url> <token> [--video] [--no-audio] | LKLEAVE | LKSTATUS |
 //   LKMIC <on|off> | LKCAM <on|off> | LKDATA <base64> [--lossy] |
 //   PCOFFER <id> [--video] [iceServersBase64] | PCANSWER <id> <sdpBase64> |
@@ -150,6 +166,7 @@ const RTC_LIVEKIT_URL = arg(
   "https://matrix-rtc.sevynid.com/livekit/jwt",
 );
 const ACCOUNT_FILE = path.join(DATA_DIR, "account.json");
+const CALLS_STATE_FILE = path.join(DATA_DIR, "calls-state.json");
 
 function log(obj) {
   console.log(`COMMS ${JSON.stringify(obj)}`);
@@ -173,6 +190,54 @@ function b64(n) {
 
 function now() {
   return new Date().toISOString();
+}
+
+// ---------------------------------------------------------------------------
+// Calls state — pinned favourites + blocked peers (persistent)
+// ---------------------------------------------------------------------------
+// Device-local (not account-scoped: one account record lives in
+// this data dir, and blocking must already be in force when sync
+// delivers the first invite after a restart, before any verb).
+// Loaded once at startup (main) and lazily by the verbs; a corrupt
+// or missing file reads as empty and is rewritten on next change.
+const callsState = { pins: [], blocked: [] };
+let callsStateLoaded = null; // Promise, loaded once per process
+const rejectedBlockedCallIds = new Set(); // dedupe invite re-fires
+
+function validUserId(userId) {
+  return typeof userId === "string" && /^@[^\s:]+:[^\s]+$/.test(userId);
+}
+
+function loadCallsState() {
+  if (!callsStateLoaded) {
+    callsStateLoaded = (async () => {
+      try {
+        const raw = await fs.readFile(CALLS_STATE_FILE, "utf8");
+        const data = JSON.parse(raw);
+        for (const key of ["pins", "blocked"]) {
+          const list = Array.isArray(data?.[key]) ? data[key] : [];
+          callsState[key] = [...new Set(list.filter(validUserId))];
+        }
+      } catch {
+        /* no state file yet (or unreadable): start empty */
+      }
+      return callsState;
+    })();
+  }
+  return callsStateLoaded;
+}
+
+async function saveCallsState() {
+  await fs.mkdir(DATA_DIR, { recursive: true, mode: 0o700 });
+  const tmp = `${CALLS_STATE_FILE}.tmp`;
+  await fs.writeFile(tmp, `${JSON.stringify(callsState)}\n`, { mode: 0o600 });
+  await fs.chmod(tmp, 0o600).catch(() => {});
+  await fs.rename(tmp, CALLS_STATE_FILE);
+  await fs.chmod(CALLS_STATE_FILE, 0o600).catch(() => {});
+}
+
+function isBlocked(userId) {
+  return !!userId && callsState.blocked.includes(userId);
 }
 
 // ---------------------------------------------------------------------------
@@ -869,6 +934,10 @@ function callView(c) {
     direction: c.direction,
     state: c.state,
     media: c.media,
+    // Local mic/camera state (CALLMUTE/CALLCAM). Only flipped once
+    // the media engine applied it — never a UI-only flag.
+    muted: c.muted === true,
+    cameraOff: c.cameraOff ?? !c.video,
     // Explicit on every call, not just RTC ones — the app routes
     // ANSWER/HANGUP on this. livekitUrl/livekitToken are NEVER
     // here (internal only: the URL + JWT must never leave the
@@ -1031,6 +1100,29 @@ async function fetchIceServers() {
   return [];
 }
 
+// Blocked peers: outgoing calls fail before any invite/membership
+// is sent. A user-id target is checked directly (before a DM room
+// is created for them); a room target is checked via its other
+// joined member (the 1:1 peer — a group room's first other member
+// is the best peer identity the call record itself would carry).
+function assertNotBlocked(userId) {
+  if (isBlocked(userId)) throw new Error(`${userId} is blocked`);
+}
+function roomPeer(roomId) {
+  const room = client?.getRoom(roomId);
+  if (!room) return null;
+  return (
+    room
+      .getJoinedMembers()
+      .map((m) => m.userId)
+      .find((u) => u !== account?.userId) || null
+  );
+}
+async function assertCallTargetNotBlocked(target) {
+  await loadCallsState();
+  if (target.startsWith("@")) assertNotBlocked(target);
+}
+
 // A call target is a room id or a user id: find the 2-member DM
 // room, or create one with an invite. Shared by legacy CALL and
 // RTCCALL (same resolution, same room).
@@ -1058,6 +1150,7 @@ async function startCall(roomId, video) {
         .map((m) => m.userId)
         .find((u) => u !== account.userId) || null
     : null;
+  assertNotBlocked(peer);
   const call = {
     callId,
     roomId,
@@ -1298,6 +1391,33 @@ function onTimeline(ev, room) {
     const offer = content.offer;
     if (!offer || offer.type !== "offer") return;
     if (calls.has(callId)) return; // duplicate invite (Decrypted re-fire)
+    // Blocked peer: auto-reject and ignore — no call record, no
+    // ring, no subscriber push. The reject is best-effort (the
+    // peer's own ring timeout is the backstop); the log line is
+    // the honest record that the call arrived and was refused.
+    if (isBlocked(ev.getSender())) {
+      if (!rejectedBlockedCallIds.has(callId)) {
+        rejectedBlockedCallIds.add(callId);
+        if (rejectedBlockedCallIds.size > 2000) rejectedBlockedCallIds.clear();
+        const blocked = {
+          kind: "call-blocked",
+          callId,
+          roomId: room.roomId,
+          peer: ev.getSender(),
+          transport: "legacy",
+        };
+        log(blocked);
+        mirrorConsole(blocked);
+        void sendCallEvent(room.roomId, "m.call.reject", {
+          call_id: callId,
+          version: "1",
+          party_id: account.deviceId,
+        }).catch(() => {
+          /* reject is best-effort; the invite is ignored either way */
+        });
+      }
+      return;
+    }
     const call = {
       callId,
       roomId: room.roomId,
@@ -1616,6 +1736,7 @@ async function startRtcCall(roomId, video) {
         .find((u) => u !== account.userId) || null
     : null;
   const callId = newCallId();
+  assertNotBlocked(peer);
   const call = {
     callId,
     roomId,
@@ -1775,6 +1896,21 @@ function onRtcMembership(ev) {
     }
     return;
   }
+  // Blocked peer: ignore the membership — no ring, no record, no
+  // push. MatrixRTC has no reject verb to send (an empty
+  // membership of ours would not end their call), so ignoring is
+  // the honest refusal; their ring times out on their side.
+  if (isBlocked(sender)) {
+    const blocked = {
+      kind: "call-blocked",
+      roomId,
+      peer: sender,
+      transport: "matrixrtc",
+    };
+    log(blocked);
+    mirrorConsole(blocked);
+    return;
+  }
   // A peer we have no RTC call with joined: incoming RTC call.
   const call = {
     callId: newCallId(),
@@ -1808,6 +1944,91 @@ function onRtcMembership(ev) {
     if (call.state === "incoming") void rtcLeave(call.callId, "timeout");
   }, RTC_RING_TIMEOUT_MS);
   call.timer.unref?.();
+}
+
+// ---------------------------------------------------------------------------
+// Calls finish — mute/camera routing, presence, directory
+// ---------------------------------------------------------------------------
+// The live call CALLMUTE/CALLCAM act on: connected first, then
+// ringing/incoming (the single-live-call assumption the ANSWER /
+// HANGUP no-id forms already make).
+function liveCallRecord() {
+  const live = [...calls.values()].filter((c) =>
+    ["connected", "ringing", "incoming"].includes(c.state),
+  );
+  return live.find((c) => c.state === "connected") || live[0] || null;
+}
+
+// Route a mic/camera toggle to the live call's media engine.
+// Native LiveKit (rtc-node) and the Chromium bridge both expose
+// setMicrophoneEnabled/setCameraEnabled(enabled, callId); the
+// NullBridge deliberately does not, so a signaling-only box fails
+// honestly instead of flipping a record nothing applied. An RTC
+// call that has not joined LiveKit yet (incoming, unanswered) has
+// no engine to route to either. The record flips only on success.
+async function setCallMedia(kind, enabled) {
+  const call = liveCallRecord();
+  if (!call) throw new Error("no active call");
+  if (call.rtc && !call.joinedLiveKit)
+    throw new Error("call media not joined yet (answer the call first)");
+  const impl = call.rtc ? callMediaImpl(call) : getBridge();
+  const fn = kind === "mic" ? impl.setMicrophoneEnabled : impl.setCameraEnabled;
+  if (typeof fn !== "function")
+    throw new Error(
+      "media engine unavailable (no Chromium/native media on this box); " +
+        `${kind === "mic" ? "mute" : "camera"} not applied`,
+    );
+  await fn.call(impl, enabled, call.callId);
+  if (kind === "mic") call.muted = !enabled;
+  else call.cameraOff = !enabled;
+  log({
+    kind: kind === "mic" ? "call-mute" : "call-camera",
+    callId: call.callId,
+    muted: call.muted === true,
+    cameraOff: call.cameraOff ?? !call.video,
+  });
+  return call;
+}
+
+// Presence for one user: the homeserver's word via getPresence,
+// falling back to the SDK's cached user presence, else honestly
+// "unknown" (presence disabled on the homeserver, a federation
+// error, or not logged in — never an invented online/offline).
+async function presenceFor(userId) {
+  const unknown = (error) => ({
+    userId,
+    presence: "unknown",
+    statusMsg: null,
+    currentlyActive: null,
+    lastActiveAgo: null,
+    ...(error ? { error } : {}),
+  });
+  if (!client) return unknown("not logged in");
+  try {
+    const res = await client.getPresence(userId);
+    if (["online", "offline", "unavailable"].includes(res?.presence)) {
+      return {
+        userId,
+        presence: res.presence,
+        statusMsg: res.status_msg ?? null,
+        currentlyActive: res.currently_active ?? null,
+        lastActiveAgo: res.last_active_ago ?? null,
+      };
+    }
+    return unknown("homeserver returned no presence");
+  } catch (e) {
+    const cached = client.getUser?.(userId)?.presence;
+    if (["online", "offline", "unavailable"].includes(cached)) {
+      return {
+        userId,
+        presence: cached,
+        statusMsg: null,
+        currentlyActive: null,
+        lastActiveAgo: null,
+      };
+    }
+    return unknown(String(e?.message || e));
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -2007,7 +2228,9 @@ async function handleLine(line) {
         const legacy = parts.includes("--legacy");
         if (!target)
           throw new Error("usage: CALL <roomId|userId> [--video|--audio] [--legacy]");
+        await assertCallTargetNotBlocked(target);
         const roomId = await resolveCallRoom(target);
+        assertNotBlocked(roomPeer(roomId));
         // RTC-first with legacy fallback (2026-12-08): MatrixRTC
         // reaches Element X peers, which have no legacy VoIP stack
         // — a legacy-only CALL rings into nothing for them. Try
@@ -2065,7 +2288,9 @@ async function handleLine(line) {
         const target = parts[1];
         const video = parts.includes("--video");
         if (!target) throw new Error("usage: RTCCALL <roomId|userId> [--video|--audio]");
+        await assertCallTargetNotBlocked(target);
         const roomId = await resolveCallRoom(target);
+        assertNotBlocked(roomPeer(roomId));
         const call = await startRtcCall(roomId, video);
         return { ok: true, ...callView(call) };
       }
@@ -2091,6 +2316,83 @@ async function handleLine(line) {
       case "CALLS": {
         await refreshCallsMedia();
         return { ok: true, calls: [...calls.values()].map(callView) };
+      }
+      case "PIN":
+      case "UNPIN":
+      case "PINS":
+      case "BLOCK":
+      case "UNBLOCK":
+      case "BLOCKED": {
+        // Pinned favourites + blocked peers (persistent, see
+        // callsState). Idempotent: pinning a pinned user (or
+        // unpinning an unpinned one) succeeds with the same list.
+        // No login required — the lists are device-local and must
+        // be editable before/without a session.
+        await loadCallsState();
+        const key = verb.startsWith("PIN") || verb === "UNPIN" ? "pins" : "blocked";
+        if (verb === "PINS") return { ok: true, pins: [...callsState.pins] };
+        if (verb === "BLOCKED") return { ok: true, blocked: [...callsState.blocked] };
+        const userId = parts[1] || "";
+        if (!validUserId(userId)) throw new Error(`usage: ${verb} <userId>`);
+        if (verb === "BLOCK" && userId === account?.userId)
+          throw new Error("cannot block yourself");
+        const add = verb === "PIN" || verb === "BLOCK";
+        if (add && !callsState[key].includes(userId)) callsState[key].push(userId);
+        if (!add) callsState[key] = callsState[key].filter((u) => u !== userId);
+        await saveCallsState();
+        log({ kind: "calls-state", verb, userId });
+        return { ok: true, [key]: [...callsState[key]] };
+      }
+      case "HISTORYCLEAR": {
+        // Drop ended call records; live calls (incoming / ringing
+        // / connected) stay exactly as they are.
+        let cleared = 0;
+        for (const [callId, c] of [...calls.entries()]) {
+          if (c.state !== "ended") continue;
+          clearRtcTimers(c);
+          if (c.timer) clearTimeout(c.timer);
+          calls.delete(callId);
+          cleared++;
+        }
+        log({ kind: "history-clear", cleared });
+        return {
+          ok: true,
+          cleared,
+          calls: [...calls.values()].map(callView),
+        };
+      }
+      case "PRESENCE": {
+        const userIds = parts.slice(1);
+        if (userIds.length === 0 || !userIds.every(validUserId))
+          throw new Error("usage: PRESENCE <userId...>");
+        const presence = [];
+        for (const userId of userIds) presence.push(await presenceFor(userId));
+        return { ok: true, presence };
+      }
+      case "DIRECTORY": {
+        if (!client) throw new Error("not logged in");
+        const term = parts.slice(1).join(" ").trim();
+        if (!term) throw new Error("usage: DIRECTORY <term>");
+        const res = await client.searchUserDirectory({ term, limit: 20 });
+        const results = (res?.results || []).map((u) => ({
+          userId: u.user_id,
+          displayName: u.display_name ?? null,
+          avatarUrl: u.avatar_url ?? null,
+        }));
+        return { ok: true, term, results, limited: res?.limited === true };
+      }
+      case "CALLMUTE":
+      case "CALLCAM": {
+        // CALLMUTE on = muted, off = unmuted. CALLCAM on = camera
+        // on, off = camera off. (The CLI mirrors this exactly:
+        // `sevyn comms mute on|off`, `sevyn comms camera on|off`.)
+        const onOff = (parts[1] || "").toLowerCase();
+        if (onOff !== "on" && onOff !== "off") throw new Error(`usage: ${verb} <on|off>`);
+        const call =
+          verb === "CALLMUTE"
+            ? await setCallMedia("mic", onOff === "off")
+            : await setCallMedia("camera", onOff === "on");
+        return { ok: true, ...callView(call) };
       }
       case "LKJOIN": {
         // LKJOIN <url> <token> [--video] [--no-audio]
@@ -2306,6 +2608,10 @@ async function handleLine(line) {
 // ---------------------------------------------------------------------------
 async function main() {
   await fs.mkdir(DATA_DIR, { recursive: true, mode: 0o700 });
+  // Pins/blocked load before the socket opens and before sync can
+  // deliver an invite — a blocked peer must never ring, not even
+  // in the startup window.
+  await loadCallsState();
   try {
     await fs.unlink(SOCK_PATH);
   } catch {

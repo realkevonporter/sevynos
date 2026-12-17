@@ -458,6 +458,23 @@ static void print_usage(FILE *f)
             "  sevyn comms pc candidates|state|close <id>\n"
             "                              report / switch the RTC media path\n"
             "  sevyn comms calls           list calls (JSON)\n"
+            "  sevyn comms pin <userId>    pin a favourite (persistent)\n"
+            "  sevyn comms unpin <userId>  unpin a favourite\n"
+            "  sevyn comms pins            list pinned favourites (JSON)\n"
+            "  sevyn comms block <userId>  block a peer (persistent;\n"
+            "                              incoming auto-rejected)\n"
+            "  sevyn comms unblock <userId>\n"
+            "  sevyn comms blocked         list blocked peers (JSON)\n"
+            "  sevyn comms history-clear   clear ended call records\n"
+            "  sevyn comms presence <userId...>\n"
+            "                              Matrix presence (JSON;\n"
+            "                              unknown when unsayable)\n"
+            "  sevyn comms directory <term...>\n"
+            "                              user directory search (JSON)\n"
+            "  sevyn comms mute <on|off>   mute/unmute the live call\n"
+            "                              (on = muted)\n"
+            "  sevyn comms camera <on|off> camera on/off on the live\n"
+            "                              call (on = camera on)\n"
             "  sevyn comms rcs status      RCS staging state\n"
             "  sevyn comms rcs probe       SIP/MSRP skeleton vs mock ACS\n"
             "  sevyn comms sevynid begin   start a Sevyn ID sign-in\n"
@@ -8833,6 +8850,58 @@ static int cmd_comms(int argc, char **argv)
             return comms_roundtrip(cmd);
         }
         return usage();
+    }
+    /* Calls finish: pins/blocked (persistent in commsd), history
+     * clear, presence, directory, and live-call mute/camera.
+     * Thin forwarders like the rest — the daemon owns the state
+     * and the media routing; mute on = muted, camera on = camera
+     * on (the daemon's CALLMUTE/CALLCAM contract). */
+    if ((strcmp(verb, "pin") == 0 || strcmp(verb, "unpin") == 0 ||
+         strcmp(verb, "block") == 0 || strcmp(verb, "unblock") == 0) &&
+        argc == 4) {
+        const char *daemon_verb = strcmp(verb, "pin") == 0    ? "PIN"
+                                  : strcmp(verb, "unpin") == 0  ? "UNPIN"
+                                  : strcmp(verb, "block") == 0  ? "BLOCK"
+                                                                : "UNBLOCK";
+        char cmd[512];
+        snprintf(cmd, sizeof(cmd), "%s %s", daemon_verb, argv[3]);
+        return comms_roundtrip(cmd);
+    }
+    if (strcmp(verb, "pins") == 0 && argc == 3)
+        return comms_roundtrip("PINS");
+    if (strcmp(verb, "blocked") == 0 && argc == 3)
+        return comms_roundtrip("BLOCKED");
+    if (strcmp(verb, "history-clear") == 0 && argc == 3)
+        return comms_roundtrip("HISTORYCLEAR");
+    if (strcmp(verb, "presence") == 0 && argc >= 4) {
+        char cmd[4096];
+        size_t n = (size_t)snprintf(cmd, sizeof(cmd), "PRESENCE");
+        for (int i = 3; i < argc && n < sizeof(cmd) - 1; i++)
+            n += (size_t)snprintf(cmd + n, sizeof(cmd) - n, " %s", argv[i]);
+        if (n >= sizeof(cmd) - 1) {
+            fprintf(stderr, "error: presence list too long\n");
+            return 1;
+        }
+        return comms_roundtrip(cmd);
+    }
+    if (strcmp(verb, "directory") == 0 && argc >= 4) {
+        char cmd[1024];
+        size_t n = (size_t)snprintf(cmd, sizeof(cmd), "DIRECTORY");
+        for (int i = 3; i < argc && n < sizeof(cmd) - 1; i++)
+            n += (size_t)snprintf(cmd + n, sizeof(cmd) - n, " %s", argv[i]);
+        if (n >= sizeof(cmd) - 1) {
+            fprintf(stderr, "error: directory term too long\n");
+            return 1;
+        }
+        return comms_roundtrip(cmd);
+    }
+    if ((strcmp(verb, "mute") == 0 || strcmp(verb, "camera") == 0) &&
+        argc == 4 &&
+        (strcmp(argv[3], "on") == 0 || strcmp(argv[3], "off") == 0)) {
+        char cmd[64];
+        snprintf(cmd, sizeof(cmd), "%s %s",
+                 strcmp(verb, "mute") == 0 ? "CALLMUTE" : "CALLCAM", argv[3]);
+        return comms_roundtrip(cmd);
     }
     /* Sevyn ID sign-in via MAS (P3): thin forwarders to the
      * daemon's SEVYNID verbs — the daemon owns the PKCE, the

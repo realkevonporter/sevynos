@@ -858,6 +858,12 @@ fi
 [ -f "$BUILD_TMP/app-dist/store.hbc" ] || { echo "error: store.hbc not built" >&2; exit 1; }
 [ -f "$BUILD_TMP/app-dist/photos.hbc" ] || { echo "error: photos.hbc not built" >&2; exit 1; }
 [ -f "$BUILD_TMP/app-dist/video.hbc" ] || { echo "error: video.hbc not built" >&2; exit 1; }
+# Calls is Store-only (Calls finish): --comms-hbc is deliberately NOT
+# passed, so make-bundles.py builds no calls.sevyn into pristine
+# (its stock loop skips calls; the standalone bundle is built only
+# for the Store). comms.hbc is still built + checked above so a
+# broken Comms.tsx fails this build. Messages is unaffected — it is
+# already a standalone Store app and never rides this invocation.
 python3 "$APPS_DIR/make-bundles.py" \
   --hbc "$BUILD_TMP/app-dist/app.hbc" \
   --crash-hbc "$BUILD_TMP/app-dist/crash.hbc" \
@@ -871,7 +877,6 @@ python3 "$APPS_DIR/make-bundles.py" \
   --camera-hbc "$BUILD_TMP/app-dist/camera.hbc" \
   --music-hbc "$BUILD_TMP/app-dist/music.hbc" \
   --mini-player-hbc "$BUILD_TMP/app-dist/mini-player.hbc" \
-  --comms-hbc "$BUILD_TMP/app-dist/comms.hbc" \
   --store-hbc "$BUILD_TMP/app-dist/store.hbc" \
   --photos-hbc "$BUILD_TMP/app-dist/photos.hbc" \
   --video-hbc "$BUILD_TMP/app-dist/video.hbc" \
