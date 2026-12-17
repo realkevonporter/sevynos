@@ -167,6 +167,15 @@ function realQueueMicrotask(callback) {
 }
 
 function specialModule(name) {
+  if (name === "Appearance") {
+    // Appearance (header-dark fix): the vendored real Appearance
+    // reads NativeAppearance.getColorScheme(); the generic Proxy
+    // answered undefined, so Tokrah's header (anything !== "light"
+    // is dark) painted black over the light feed. Real module from
+    // the shared appearance state: light by default, app override
+    // honoured, "auto" resets. See shim/appearance.js.
+    return require("./appearance.js").nativeAppearanceModule();
+  }
   if (name === "NativeMicrotasksCxx") {
     const mod = { queueMicrotask: realQueueMicrotask };
     Object.defineProperty(mod, "exportedMethods", { value: {}, enumerable: false });

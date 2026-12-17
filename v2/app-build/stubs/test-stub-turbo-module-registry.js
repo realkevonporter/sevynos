@@ -275,6 +275,30 @@ async function main() {
     assert.equal(registry.get("AnythingElse").foo(), undefined);
   });
 
+  // --- Appearance: real module, light default, override honoured -------
+  check("Appearance getColorScheme defaults to light, never undefined", () => {
+    const appearance = registry.getEnforcing("Appearance");
+    assert.equal(appearance.getColorScheme(), "light");
+    assert.equal(appearance.getConstants().colorScheme, "light");
+    appearance.addListener("appearanceChanged");
+    appearance.removeListeners(1);
+  });
+  check("Appearance dark override + auto reset", () => {
+    const appearance = registry.get("Appearance");
+    appearance.setColorScheme("dark");
+    assert.equal(registry.getEnforcing("Appearance").getColorScheme(), "dark");
+    appearance.setColorScheme("auto");
+    assert.equal(appearance.getColorScheme(), "light");
+  });
+  check("NativeModules.Appearance agrees", () => {
+    const nativeModule = require("./stub-native-module");
+    assert.equal(nativeModule.default.Appearance.getColorScheme(), "light");
+    nativeModule.default.Appearance.setColorScheme("dark");
+    assert.equal(registry.get("Appearance").getColorScheme(), "dark");
+    nativeModule.default.Appearance.setColorScheme("unspecified");
+    assert.equal(nativeModule.default.Appearance.getColorScheme(), "light");
+  });
+
   console.log(`\n${passed} passed`);
 }
 
