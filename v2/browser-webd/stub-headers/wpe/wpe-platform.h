@@ -48,6 +48,8 @@ void wpe_view_buffer_released(WPEView *view, WPEBuffer *buffer);
 void wpe_view_buffer_rendered(WPEView *view, WPEBuffer *buffer);
 
 int wpe_buffer_get_width(WPEBuffer *buffer);
+/* Rows unpadded (width * 4); returned GBytes owned by buffer. */
+GBytes *wpe_buffer_import_to_pixels(WPEBuffer *buffer, GError **error);
 int wpe_buffer_get_height(WPEBuffer *buffer);
 guint32 wpe_buffer_dma_buf_get_format(WPEBufferDMABuf *buffer);
 guint wpe_buffer_dma_buf_get_n_planes(WPEBufferDMABuf *buffer);

@@ -96,13 +96,6 @@ JSCValue *webkit_web_view_evaluate_javascript_finish(WebKitWebView *view,
                                                      GError **error);
 
 /* WebKitSettings */
-typedef enum {
-    WEBKIT_HARDWARE_ACCELERATION_POLICY_ON_DEMAND,
-    WEBKIT_HARDWARE_ACCELERATION_POLICY_ALWAYS,
-    WEBKIT_HARDWARE_ACCELERATION_POLICY_NEVER
-} WebKitHardwareAccelerationPolicy;
-void webkit_settings_set_hardware_acceleration_policy(
-    WebKitSettings *settings, WebKitHardwareAccelerationPolicy policy);
 void webkit_settings_set_enable_javascript(WebKitSettings *settings, gboolean enabled);
 void webkit_settings_set_enable_developer_extras(WebKitSettings *settings, gboolean enabled);
 void webkit_settings_set_enable_media_stream(WebKitSettings *settings, gboolean enabled);
