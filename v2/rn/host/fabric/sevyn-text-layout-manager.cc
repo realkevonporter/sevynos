@@ -57,6 +57,21 @@ float trackingOf(const facebook::react::TextAttributes& attrs, float size) {
   return systemTrackingForSize(size);
 }
 
+
+// UTF-8 boundary at or before byte offset n.
+size_t utf8Floor(const std::string& text, size_t n) {
+  if (n >= text.size())
+    return text.size();
+  while (n > 0 && (static_cast<unsigned char>(text[n]) & 0xC0) == 0x80)
+    --n;
+  return n;
+}
+size_t utf8Ceil(const std::string& text, size_t n) {
+  while (n < text.size() &&
+         (static_cast<unsigned char>(text[n]) & 0xC0) == 0x80)
+    ++n;
+  return n;
+}
 } // namespace
 
 SevynTextLayoutManager::SevynTextLayoutManager(
@@ -67,10 +82,12 @@ SevynTextLayoutManager::SevynTextLayoutManager(
     logLine("SEVYN_FABRIC_TEXT no usable font (DejaVu missing?) — text measures 0 wide");
 }
 
-std::vector<SevynTextLayoutManager::Line> SevynTextLayoutManager::wrapLines(
+std::vector<SevynTextLayoutManager::Line>
+SevynTextLayoutManager::wrapLinesScaled(
     const facebook::react::AttributedString& attributedString,
     float maxWidth,
-    int maxLines) const {
+    int maxLines,
+    float scale) const {
   std::vector<Line> lines;
   Line cur;
   // The largest font size on the current line (drives its height
@@ -83,6 +100,7 @@ std::vector<SevynTextLayoutManager::Line> SevynTextLayoutManager::wrapLines(
     cur.height = curMaxLineHeight > 0
         ? curMaxLineHeight
         : curMaxFont * kLineHeightFactor;
+    cur.fontSize = curMaxFont;
     lines.push_back(cur);
     cur = Line{};
     curMaxFont = 0;
@@ -110,8 +128,13 @@ std::vector<SevynTextLayoutManager::Line> SevynTextLayoutManager::wrapLines(
     }
     cur.text += word;
     cur.width += wordW;
-    if (size > curMaxFont)
+    if (size > curMaxFont) {
       curMaxFont = size;
+      cur.bold = bold;
+      cur.mono = mono;
+      cur.letterSpacing = tracking;
+      cur.family = family;
+    }
     if (lineHeight > curMaxLineHeight)
       curMaxLineHeight = lineHeight;
   };
@@ -122,10 +145,10 @@ std::vector<SevynTextLayoutManager::Line> SevynTextLayoutManager::wrapLines(
       // (B1d); B1b gives them a zero-size frame, as the cxx stub does.
       continue;
     }
-    float size = fontSizeOf(fragment.textAttributes);
+    float size = fontSizeOf(fragment.textAttributes) * scale;
     bool bold = isBold(fragment.textAttributes);
-    float lineHeight = lineHeightOf(fragment.textAttributes, size);
-    float tracking = trackingOf(fragment.textAttributes, size);
+    float lineHeight = lineHeightOf(fragment.textAttributes, size / scale) * scale;
+    float tracking = trackingOf(fragment.textAttributes, size / scale) * scale;
     bool mono = isMonoFamily(fragment.textAttributes.fontFamily);
     const std::string& family = fragment.textAttributes.fontFamily;
     const std::string& text = fragment.string;
@@ -165,9 +188,139 @@ std::vector<SevynTextLayoutManager::Line> SevynTextLayoutManager::wrapLines(
     flushLine();
   }
 
-  if (maxLines > 0 && (int)lines.size() > maxLines)
-    lines.resize((size_t)maxLines);
+  (void)maxLines; // truncation/ellipsization: wrapLines wrapper
   return lines;
+}
+
+// Wrap + ParagraphAttributes semantics: adjustsFontSizeToFit shrinks
+// the font (to minimumFontScale) until the text fits maxWidth within
+// maximumNumberOfLines; remaining overflow ellipsizes the last kept
+// line (ellipsizeMode tail/head/middle; clip truncates silently) so
+// painted text never exceeds its frame.
+std::vector<SevynTextLayoutManager::Line> SevynTextLayoutManager::wrapLines(
+    const facebook::react::AttributedString& attributedString,
+    float maxWidth,
+    const facebook::react::ParagraphAttributes& paragraphAttributes) const {
+  int maxLines = paragraphAttributes.maximumNumberOfLines;
+  bool bounded = maxWidth > 0 && !std::isinf(maxWidth);
+  auto fits = [&](const std::vector<Line>& lines) {
+    if (maxLines > 0 && (int)lines.size() > maxLines)
+      return false;
+    if (bounded)
+      for (const auto& line : lines)
+        if (line.width > maxWidth + 0.5f)
+          return false;
+    return true;
+  };
+  auto lines = wrapLinesScaled(attributedString, maxWidth, maxLines, 1.0f);
+  if (paragraphAttributes.adjustsFontSizeToFit && bounded && !fits(lines)) {
+    float minScale = paragraphAttributes.minimumFontScale;
+    if (std::isnan(minScale) || minScale <= 0 || minScale > 1)
+      minScale = 0.5f;
+    // Binary search the largest scale that fits (widths scale
+    // linearly; wrap points only improve as scale drops).
+    float lo = minScale, hi = 1.0f;
+    auto loLines = wrapLinesScaled(attributedString, maxWidth, maxLines, lo);
+    if (fits(loLines)) {
+      for (int i = 0; i < 12; i++) {
+        float mid = (lo + hi) / 2;
+        auto midLines =
+            wrapLinesScaled(attributedString, maxWidth, maxLines, mid);
+        if (fits(midLines)) {
+          lo = mid;
+          loLines = midLines;
+        } else {
+          hi = mid;
+        }
+      }
+      lines = loLines;
+    } else {
+      lines = loLines; // smallest allowed; ellipsize the rest
+    }
+  }
+  bool truncated = maxLines > 0 && (int)lines.size() > maxLines;
+  if (truncated)
+    lines.resize((size_t)maxLines);
+  if (!bounded || lines.empty())
+    return lines;
+  auto ellipsize = [&](Line& line, bool moreContent) {
+    if (line.width <= maxWidth + 0.5f && !moreContent)
+      return;
+    using Mode = facebook::react::EllipsizeMode;
+    Mode mode = paragraphAttributes.ellipsizeMode;
+    // RN's JS default ellipsizeMode is "tail", but ParagraphAttributes
+    // defaults to Clip and our renderer never sets it — truncated
+    // text ellipsizes at the tail unless head/middle was named.
+    const std::string dots = "\xE2\x80\xA6"; // U+2026
+    auto widthOf = [&](const std::string& t) {
+      return painter_->measureTextWidth(
+          t, line.fontSize, line.bold, line.letterSpacing, line.mono,
+          line.family);
+    };
+    std::string text = line.text;
+    if (mode == Mode::Head) {
+      while (!text.empty() && widthOf(dots + text) > maxWidth)
+        text.erase(0, utf8Ceil(text, 1));
+      text = dots + text;
+    } else if (mode == Mode::Middle) {
+      while (text.size() > 2 && widthOf(text) > maxWidth) {
+        size_t mid = utf8Floor(text, text.size() / 2);
+        size_t cut = utf8Ceil(text, mid + 1);
+        if (cut <= mid)
+          break;
+        text.erase(mid, cut - mid);
+      }
+      if (widthOf(text) > maxWidth || moreContent) {
+        size_t mid = utf8Floor(text, text.size() / 2);
+        text = text.substr(0, mid) + dots + text.substr(utf8Ceil(text, mid));
+        while (text.size() > dots.size() && widthOf(text) > maxWidth) {
+          size_t m2 = utf8Floor(text, text.size() / 2);
+          text.erase(m2, utf8Ceil(text, m2 + 1) - m2);
+        }
+      }
+    } else { // Tail / Clip
+      while (!text.empty() && widthOf(text + dots) > maxWidth) {
+        size_t cut = utf8Floor(text, text.size() - 1);
+        text.resize(cut);
+        while (!text.empty() && text.back() == ' ')
+          text.pop_back();
+      }
+      text += dots;
+    }
+    line.text = text;
+    line.width = std::min(widthOf(text), maxWidth);
+  };
+  for (size_t i = 0; i < lines.size(); i++)
+    ellipsize(lines[i], truncated && i + 1 == lines.size());
+  return lines;
+}
+
+std::vector<SevynTextLayoutManager::PaintLine>
+SevynTextLayoutManager::paintLines(
+    const facebook::react::AttributedStringBox& attributedStringBox,
+    const facebook::react::ParagraphAttributes& paragraphAttributes,
+    const facebook::react::Size& size) const {
+  std::vector<PaintLine> result;
+  if (attributedStringBox.getMode() !=
+      facebook::react::AttributedStringBox::Mode::Value)
+    return result;
+  auto lines =
+      wrapLines(attributedStringBox.getValue(), size.width, paragraphAttributes);
+  float y = 0;
+  for (const auto& line : lines) {
+    PaintLine out;
+    out.text = line.text;
+    out.y = y;
+    out.width = line.width;
+    out.height = line.height;
+    out.fontSize = line.fontSize;
+    out.bold = line.bold;
+    out.letterSpacing = line.letterSpacing;
+    out.family = line.family;
+    result.push_back(out);
+    y += line.height;
+  }
+  return result;
 }
 
 facebook::react::TextMeasurement SevynTextLayoutManager::measure(
@@ -192,8 +345,7 @@ facebook::react::TextMeasurement SevynTextLayoutManager::measure(
   return textMeasureCache_.get(key, [&]() {
     const auto& attributedString = attributedStringBox.getValue();
     float maxWidth = layoutConstraints.maximumSize.width;
-    auto lines = wrapLines(attributedString, maxWidth,
-                           paragraphAttributes.maximumNumberOfLines);
+    auto lines = wrapLines(attributedString, maxWidth, paragraphAttributes);
     facebook::react::Size size{.width = 0, .height = 0};
     for (const auto& line : lines) {
       if (line.width > size.width)
@@ -226,8 +378,8 @@ facebook::react::LinesMeasurements SevynTextLayoutManager::measureLines(
   facebook::react::LinesMeasurements result;
   if (attributedStringBox.getMode() != facebook::react::AttributedStringBox::Mode::Value)
     return result;
-  auto lines = wrapLines(attributedStringBox.getValue(), size.width,
-                         paragraphAttributes.maximumNumberOfLines);
+  auto lines =
+      wrapLines(attributedStringBox.getValue(), size.width, paragraphAttributes);
   float y = 0;
   for (const auto& line : lines) {
     float ascender = line.fontSize * 0.8f;
@@ -235,7 +387,7 @@ facebook::react::LinesMeasurements SevynTextLayoutManager::measureLines(
     result.push_back(facebook::react::LineMeasurement(
         line.text,
         facebook::react::Rect{.origin = {.x = 0, .y = y},
-                              .size = {.width = line.width, .height = line.height}},
+                              .size = {.width = std::min(line.width, size.width > 0 ? size.width : line.width), .height = line.height}},
         descender, line.fontSize * 0.7f /* capHeight */, ascender,
         line.fontSize * 0.5f /* xHeight */));
     y += line.height;
