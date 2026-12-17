@@ -67,7 +67,12 @@ import {
   View,
   useWindowDimensions,
 } from "react-native";
-import { runCli, runCliAsync, parseField } from "./cli";
+import {
+  runCli,
+  runCliAsync,
+  runCliStream,
+  parseField,
+} from "./cli";
 import { symbolDarkPath, symbolPath } from "./icons";
 import { SecretField } from "./SecretField";
 import { readThemeMode, resolveAccent, tokens } from "./theme";
@@ -2290,7 +2295,15 @@ export function Settings(): React.ReactElement {
     setConnecting(ssid);
     setWifiMessage("");
     const cmd = "sevyn net wifi connect " + q(ssid) + (psk ? " " + q(psk) : "");
-    const { code, out } = await runCliAsync(cmd);
+    setWifiMessage("Connecting to " + ssid + "…");
+    // Ladder notes stream in as live progress; the final
+    // verdict below always replaces them (a note is never
+    // the final toast — Jamaica 2026-12-17).
+    const { code, out } = await runCliStream(cmd, (line) => {
+      const t = line.trim();
+      if (t.startsWith("note:"))
+        setWifiMessage(t.slice("note:".length).trim());
+    });
     connectingRef.current = "";
     setConnecting("");
     if (code !== 0) {

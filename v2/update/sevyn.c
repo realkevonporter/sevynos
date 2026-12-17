@@ -559,9 +559,14 @@ static void print_usage(FILE *f)
             "                              download + extract the\n"
             "                              Broadcom firmware this\n"
             "                              chip needs (2.4 GHz)\n"
-            "  sevyn net wifi log [n]      show the last n lines\n"
-            "                              (default 200) of the\n"
-            "                              supplicant debug log\n"
+            "  sevyn net wifi log [n]      last n signal lines\n"
+            "                              (default 200; scan/BSS\n"
+            "                              noise filtered out)\n"
+            "  sevyn net wifi log raw [n]  last n unfiltered lines\n"
+            "  sevyn net wifi log grep <pat> [n]\n"
+            "                              last n lines matching\n"
+            "                              pat (| = alternatives,\n"
+            "                              case-insensitive)\n"
             "  sevyn bt status           Bluetooth power, adapter,\n"
             "                              connected count\n"
             "  sevyn bt scan [seconds]   discover nearby devices\n"
@@ -13963,7 +13968,7 @@ static void wifi_attempt_report(const struct wifi_attempt *a,
     }
     if (a->ctrl_wedged && !a->ptk_failed && !a->igtk_failed &&
         !a->gtk_failed) {
-        fprintf(stderr, "error: %s connect stalled — a wpa_cli control call timed out (supplicant wedged), so the attempt was cut short%s; see `sevyn net wifi log`\\n",
+        fprintf(stderr, "error: %s connect stalled — a wpa_cli control call timed out (supplicant wedged), so the attempt was cut short%s; see `sevyn net wifi log`\n",
                ssid,
                a->saw_m3 ? " after message 3 (the password was accepted)"
                          : "");
@@ -14710,10 +14715,16 @@ static int cmd_net_wifi_connect(int argc, char **argv)
     if (use_psk && !ladder_eligible)
         wifi_group_mgmt_ciphers(iface, group_mgmt_buf,
                                 sizeof(group_mgmt_buf));
+    /* Pairwise CCMP-only on the ladder (the PTK-install
+     * hypothesis: never hand the driver a GCMP pairwise key),
+     * but group keeps TKIP acceptable: the AP picks the group
+     * cipher, an older extender may run a TKIP group cipher,
+     * and refusing it at profile level fails the GTK install
+     * on every rung identically (Jamaica round 3 audit). */
     struct wifi_profile initial_profile = {
         key_mgmt, offer_sae ? "1" : "0", group_mgmt_buf,
         ladder_eligible ? "CCMP" : "CCMP GCMP TKIP",
-        ladder_eligible ? "CCMP" : "CCMP GCMP TKIP",
+        ladder_eligible ? "CCMP TKIP" : "CCMP GCMP TKIP",
     };
     if (use_psk) {
         const struct {
@@ -14827,11 +14838,11 @@ static int cmd_net_wifi_connect(int argc, char **argv)
         wait_s = atoi(wait_env);
     static const struct wifi_profile plain_profile = {
         "WPA-PSK", "0", "AES-128-CMAC BIP-GMAC-128", "CCMP",
-        "CCMP",
+        "CCMP TKIP",
     };
     static const struct wifi_profile pmf_psk_profile = {
         "WPA-PSK", "1", "AES-128-CMAC BIP-GMAC-128", "CCMP",
-        "CCMP",
+        "CCMP TKIP",
     };
     /* Rungs after the initial profile, in order. */
     const struct wifi_profile *ladder[2];
@@ -14844,6 +14855,17 @@ static int cmd_net_wifi_connect(int argc, char **argv)
     }
     int associated = 0;
     struct wifi_attempt attempt;
+    /* Evidence aggregated across ladder rungs for the final
+     * report: rung 3 stalling differently must not erase rung
+     * 1's PTK-install verdict (Jamaica round 3 audit — the
+     * report read only the last rung, so the definitive line
+     * could vanish from the verdict the user sees). */
+    struct wifi_attempt total;
+    memset(&total, 0, sizeof(total));
+    total.disconnect_reason = -1;
+    total.m4_disconnect_reason = -1;
+    total.auth_reject_status = -1;
+    total.assoc_reject_status = -1;
     for (int pass = 0; pass < 1 + ladder_len && !associated;
          pass++) {
         /* Evidence starts here: log lines from before this
@@ -15014,6 +15036,31 @@ static int cmd_net_wifi_connect(int argc, char **argv)
         if (associated)
             break;
         wifi_attempt_scan_log(&attempt);
+        /* Fold this rung into the aggregate verdict evidence. */
+        total.saw_authenticating |= attempt.saw_authenticating;
+        total.saw_associating |= attempt.saw_associating;
+        total.saw_4way |= attempt.saw_4way;
+        total.saw_m1 |= attempt.saw_m1;
+        total.saw_m3 |= attempt.saw_m3;
+        total.saw_m4_sent |= attempt.saw_m4_sent;
+        total.igtk_failed |= attempt.igtk_failed;
+        total.gtk_failed |= attempt.gtk_failed;
+        total.ptk_failed |= attempt.ptk_failed;
+        total.psk_failed |= attempt.psk_failed;
+        total.ctrl_wedged |= attempt.ctrl_wedged;
+        if (attempt.disconnect_reason >= 0)
+            total.disconnect_reason = attempt.disconnect_reason;
+        if (attempt.m4_disconnect_reason >= 0)
+            total.m4_disconnect_reason =
+                attempt.m4_disconnect_reason;
+        if (attempt.auth_reject_status >= 0)
+            total.auth_reject_status = attempt.auth_reject_status;
+        if (attempt.assoc_reject_status >= 0)
+            total.assoc_reject_status =
+                attempt.assoc_reject_status;
+        if (attempt.last_state[0])
+            snprintf(total.last_state, sizeof(total.last_state),
+                     "%s", attempt.last_state);
         /* Quiesce: a failed select left selected is retried
          * indefinitely and poisons the next connect. */
         wifi_disconnect_quiet(iface);
@@ -15027,7 +15074,7 @@ static int cmd_net_wifi_connect(int argc, char **argv)
              * effort — the report below is the verdict. */
             if (pass > 0)
                 wifi_profile_apply(iface, id, &initial_profile);
-            wifi_attempt_report(&attempt, ssid);
+            wifi_attempt_report(&total, ssid);
             return 1;
         }
         const struct wifi_profile *next = ladder[pass];
@@ -15040,18 +15087,32 @@ static int cmd_net_wifi_connect(int argc, char **argv)
                     strcmp(next->ieee80211w, "1") == 0 ? "on" : "off",
                     pass + 2, ladder_len + 1);
         else
+            /* Name what this rung actually proved — the old
+             * note said "group-key/PMF" even when the PTK
+             * install was refused, sending diagnosis down the
+             * wrong path (Jamaica round 3). */
             fprintf(stderr,
-                    "note: %s reached message 3 then stalled "
-                    "(group-key/PMF); retrying with %s, PMF %s "
+                    "note: %s reached message 3 (password "
+                    "accepted) then %s; retrying with %s, PMF %s "
                     "(ladder step %d of %d)\n",
-                    ssid, next->key_mgmt,
+                    ssid,
+                    attempt.ptk_failed
+                        ? "the pairwise key (PTK) install was refused"
+                    : attempt.igtk_failed
+                        ? "the IGTK (PMF group key) install was refused"
+                    : attempt.gtk_failed
+                        ? "the group key (GTK) install was refused"
+                    : attempt.m4_disconnect_reason >= 0
+                        ? "disconnected after message 4 was sent"
+                        : "stalled",
+                    next->key_mgmt,
                     strcmp(next->ieee80211w, "1") == 0 ? "on" : "off",
                     pass + 2, ladder_len + 1);
         /* The next rung's profile is applied at the top of
          * the next pass, before its select. */
     }
     if (!associated) {
-        wifi_attempt_report(&attempt, ssid);
+        wifi_attempt_report(&total, ssid);
         return 1;
     }
     /* DHCP: the shared lease round (dhcp_renew_iface above). */
@@ -15228,33 +15289,114 @@ static int cmd_net_wifi_on(void)
     return 0;
 }
 
-/* `sevyn net wifi log [n]` — print the last n lines (default
- * 200, 1..1000) of the supplicant debug log. Read-only: the
- * log is the -dd output of the running daemon (no -K, so no
- * keys or passwords). Exit 1 when there is no log file yet —
- * the daemon has never been started with logging (an image
- * predating this change, or a start that fell back without
- * it). */
+/* `sevyn net wifi log [n]` / `log raw [n]` / `log grep <pat> [n]`
+ * — the supplicant debug log, readable.
+ *
+ * The daemon runs -dd (the EAPOL-Key stage lines the connect
+ * verdict reads only exist at that level), so the raw tail is
+ * drowned in scan bookkeeping: BSS flush_by_age / add / remove,
+ * nl80211 survey dumps, P2P noise, EAPOL Session-Id polls
+ * (Jamaica, 2026-12-17: a 200-line tail photo was ALL
+ * flush_by_age — the PTK/Key-negotiation/DISCONNECTED lines
+ * that settle the failure were pages above it, and the
+ * Terminal has no shell, so there was no grep to reach them).
+ * Default `log` therefore prints the last n SIGNAL lines
+ * (association/handshake/key/disconnect events); `log raw`
+ * keeps the old unfiltered tail; `log grep <pat>` is the
+ * missing grep — substring, case-insensitive, `|` separates
+ * alternatives, e.g.
+ *   sevyn net wifi log grep "PTK|Key negotiation|DISCONNECTED"
+ * Read-only; no -K, so no keys or passwords in the log.
+ * Exit 1 when there is no log file yet. */
+static int wifi_log_line_is_signal(const char *line)
+{
+    static const char *const keep[] = {
+        "CTRL-EVENT-", "EAPOL", "WPA:", "Trying to associate",
+        "Associated with", "Authentication with",
+        "CTRL-IFACE", "deauth", "Deauth", "TEMP-DISABLED",
+        "CONN_FAILED", "Key negotiation", "PTK", "GTK",
+        "IGTK", "SAE", "assoc", "Assoc", "auth", "Auth",
+        "DISCONNECTED", "CONNECTED", "SCAN-RESULTS",
+        "selected network", "Select network", "bssid=",
+        NULL,
+    };
+    static const char *const drop[] = {
+        "BSS:", "flush_by_age", "nl80211:", "P2P:",
+        "EAPOL: EAP Session-Id", "scan results",
+        "Scan results", "CTRL-IFACE monitor",
+        "CTRL-IFACE global", "wpa_driver_nl80211",
+        "nl80211: survey", "Off-channel", "off-channel",
+        NULL,
+    };
+    for (int i = 0; drop[i]; i++)
+        if (strstr(line, drop[i]))
+            return 0;
+    for (int i = 0; keep[i]; i++)
+        if (strstr(line, keep[i]))
+            return 1;
+    return 0;
+}
+
+/* Case-insensitive substring; `|` in pat = alternatives. */
+static int wifi_log_line_matches(const char *line, const char *pat)
+{
+    char buf[256];
+    snprintf(buf, sizeof(buf), "%s", pat);
+    for (char *alt = strtok(buf, "|"); alt;
+         alt = strtok(NULL, "|")) {
+        size_t alen = strlen(alt);
+        if (alen == 0)
+            continue;
+        for (const char *p = line; *p; p++) {
+            size_t i = 0;
+            while (i < alen && p[i] &&
+                   tolower((unsigned char)p[i]) ==
+                       tolower((unsigned char)alt[i]))
+                i++;
+            if (i == alen)
+                return 1;
+        }
+    }
+    return 0;
+}
+
 static int cmd_net_wifi_log(int argc, char **argv)
 {
     long n = 200;
-    if (argc == 5) {
+    int raw = 0;
+    const char *grep_pat = NULL;
+    int argi = 4;
+    if (argi < argc && strcmp(argv[argi], "raw") == 0) {
+        raw = 1;
+        argi++;
+    } else if (argi < argc && strcmp(argv[argi], "grep") == 0) {
+        argi++;
+        if (argi >= argc) {
+            fprintf(stderr,
+                    "error: log grep needs a pattern, e.g. "
+                    "sevyn net wifi log grep \"PTK|DISCONNECTED\"\n");
+            return 1;
+        }
+        grep_pat = argv[argi++];
+    }
+    if (argi < argc) {
         char *end = NULL;
-        n = strtol(argv[4], &end, 10);
+        n = strtol(argv[argi], &end, 10);
         if (!end || *end || n < 1 || n > 1000) {
             fprintf(stderr, "error: log lines must be 1-1000\n");
             return 1;
         }
-    } else if (argc != 4) {
-        return usage();
+        argi++;
     }
+    if (argi != argc)
+        return usage();
     FILE *f = fopen(wifi_log_path(), "r");
     if (!f) {
         fprintf(stderr, "error: no supplicant log at %s yet — run a wifi verb once, then retry\n",
                 wifi_log_path());
         return 1;
     }
-    /* Ring of the last n lines; each line capped so one
+    /* Ring of the last n kept lines; each line capped so one
      * pathological line cannot grow memory without bound. */
     char **ring = calloc((size_t)n, sizeof *ring);
     if (!ring) {
@@ -15265,6 +15407,11 @@ static int cmd_net_wifi_log(int argc, char **argv)
     char buf[2048];
     long idx = 0, count = 0;
     while (fgets(buf, sizeof(buf), f)) {
+        int keep_line = grep_pat
+                            ? wifi_log_line_matches(buf, grep_pat)
+                            : raw || wifi_log_line_is_signal(buf);
+        if (!keep_line)
+            continue;
         free(ring[idx]);
         ring[idx] = strdup(buf);
         if (!ring[idx])
@@ -15280,6 +15427,9 @@ static int cmd_net_wifi_log(int argc, char **argv)
         if (line)
             fputs(line, stdout);
     }
+    if (count == 0)
+        printf("wifi log: no %s lines yet (try `sevyn net wifi log raw`)\n",
+               grep_pat ? "matching" : "signal");
     for (long i = 0; i < n; i++)
         free(ring[i]);
     free(ring);

@@ -1462,7 +1462,25 @@ export function Shell(): React.ReactElement {
     setWifiConnecting(true);
     setWifiMessage("");
     const cmd = "sevyn net wifi connect " + q(ssid) + (password ? " " + q(password) : "");
-    const { code, out } = execResult(await Sevyn.execAsync(cmd));
+    setWifiMessage("Connecting to " + ssid + "…");
+    // Ladder notes stream as live progress; final verdict
+    // replaces them (never a note as the final message).
+    let pending = "";
+    const raw =
+      typeof Sevyn.execStream === "function"
+        ? await Sevyn.execStream(cmd, (chunk: string) => {
+            pending += chunk;
+            let nl = pending.indexOf("\n");
+            while (nl >= 0) {
+              const t = pending.slice(0, nl).trim();
+              pending = pending.slice(nl + 1);
+              if (t.startsWith("note:"))
+                setWifiMessage(t.slice("note:".length).trim());
+              nl = pending.indexOf("\n");
+            }
+          })
+        : await Sevyn.execAsync(cmd);
+    const { code, out } = execResult(raw);
     wifiConnectingRef.current = false;
     setWifiConnecting(false);
     if (code !== 0) {

@@ -557,10 +557,10 @@ def main():
           any("key_mgmt WPA-PSK SAE" in c for c in tcalls), str(tcalls))
     check("transitional sets ieee80211w 1 (PMF optional)",
           any("ieee80211w 1" in c for c in tcalls), str(tcalls))
-    check("transitional rung 1 is CCMP-only pairwise/group",
+    check("transitional rung 1 pairwise CCMP-only, group CCMP+TKIP",
           any(c.endswith("pairwise CCMP") for c in tcalls)
-          and any(c.endswith("group CCMP") for c in tcalls)
-          and not any("GCMP" in c or "TKIP" in c for c in tcalls),
+          and any(c.endswith("group CCMP TKIP") for c in tcalls)
+          and not any("GCMP" in c for c in tcalls),
           str(tcalls))
     check("transitional caps group_mgmt to 128-bit BIP without iw",
           any(c.endswith("group_mgmt AES-128-CMAC BIP-GMAC-128")
@@ -638,9 +638,9 @@ def main():
     check("m3 stall retry resets group_mgmt to 128-bit BIP",
           any(c.endswith("group_mgmt AES-128-CMAC BIP-GMAC-128")
               for c in mcalls), str(mcalls))
-    check("m3 stall retry is CCMP-only pairwise/group",
+    check("m3 stall retry pairwise CCMP, group CCMP+TKIP",
           any(c.endswith("pairwise CCMP") for c in mcalls)
-          and any(c.endswith("group CCMP") for c in mcalls),
+          and any(c.endswith("group CCMP TKIP") for c in mcalls),
           str(mcalls))
 
     rc, out = connect("m3-stall-retry-fails", iw_mode="256")
@@ -661,7 +661,7 @@ def main():
           any(c.endswith("group_mgmt AES-128-CMAC BIP-GMAC-128")
               for c in fcalls)
           and any(c.endswith("pairwise CCMP") for c in fcalls)
-          and any(c.endswith("group CCMP") for c in fcalls),
+          and any(c.endswith("group CCMP TKIP") for c in fcalls),
           str(fcalls))
 
     rc, out = connect("m3-stall-wpa3", iw_mode="256")
@@ -730,6 +730,9 @@ def main():
           "pairwise key (PTK) could not be installed" in out
           and "password was accepted, not wrong" in out
           and "authentication failed" not in out, out)
+    check("ptk note names PTK, never group-key/PMF stall",
+          "pairwise key (PTK) install was refused" in out
+          and "group-key/PMF" not in out, out)
     check("ptk fails walked three rungs, ignore cleared each time",
           sum("select_network" in c for c in pcalls) == 3
           and sum(c == "blacklist clear" for c in pcalls) == 3,
@@ -879,6 +882,36 @@ def main():
     rc, out = run_cli(["net", "wifi", "scan"], extra_env=scan_env)
     check("released connect lock lets the scan run",
           rc == 0 and "Jamaica" in out, out)
+
+    # Log readability (Jamaica 2026-12-17): -dd tail was all
+    # BSS flush_by_age; default log filters noise, grep is the
+    # Terminal's missing grep, raw keeps the old tail.
+    Path(log).write_text(
+        "wlan0: BSS: flush_by_age: BSS fa:d0:0e:02:cc:f5 age 30\n"
+        "wlan0: nl80211: survey data missing\n"
+        "wlan0: WPA: RX message 3 of 4-Way Handshake from fa:d0:0e:02:cc:f5\n"
+        "wlan0: WPA: Failed to set PTK to the driver (alg=5 keylen=32)\n"
+        "wlan0: CTRL-EVENT-DISCONNECTED bssid=fa:d0:0e:02:cc:f5 reason=1 locally_generated=1\n"
+        "wlan0: BSS: flush_by_age: BSS aa:bb age 31\n"
+        "wlan0: WPA: Key negotiation completed with fa:d0:0e:02:cc:f5\n")
+    rc, out = run_cli(["net", "wifi", "log"])
+    check("log default filters BSS/nl80211 noise, keeps signal",
+          rc == 0 and "flush_by_age" not in out
+          and "Failed to set PTK" in out
+          and "CTRL-EVENT-DISCONNECTED" in out, out)
+    rc, out = run_cli(["net", "wifi", "log", "grep",
+                       "PTK|Key negotiation|DISCONNECTED|Jamaica"])
+    check("log grep alternation finds PTK/negotiation/disconnect",
+          rc == 0 and "Failed to set PTK" in out
+          and "Key negotiation completed" in out
+          and "CTRL-EVENT-DISCONNECTED" in out
+          and "flush_by_age" not in out, out)
+    rc, out = run_cli(["net", "wifi", "log", "raw", "2"])
+    check("log raw keeps unfiltered tail",
+          rc == 0 and "flush_by_age" in out, out)
+    rc, out = run_cli(["net", "wifi", "log", "grep"])
+    check("log grep without pattern errors with example",
+          rc != 0 and "log grep" in out, out)
 
     # Host deadline pin: wifi connect gets 150s (scan + ladder
     # + DHCP + margin); 90s let a wedged rung eat the attempt.
