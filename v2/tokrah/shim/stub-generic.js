@@ -29,6 +29,9 @@ const stub = new Proxy(StubComponent, {
     // ("context.render is not a function"). Undefined keeps it a
     // function component.
     if (prop === "prototype" || prop === "isReactComponent") return undefined;
+    // Never thenable: await/import assimilation would call
+    // stub.then(resolve) and hang forever.
+    if (prop === "then" || prop === "catch" || prop === "finally") return undefined;
     return stub;
   },
   apply(_t, _thisArg, args) {
@@ -36,7 +39,12 @@ const stub = new Proxy(StubComponent, {
     if (first && typeof first === "object" && first.children != null) {
       return React.createElement(React.Fragment, null, first.children);
     }
-    return undefined;
+    // Promise contract: plain-function calls are usually async API
+    // calls Tokrah chains with .then — resolve undefined instead of
+    // returning it bare (GF65 Home 'then' crash).
+    const promise = Promise.resolve(undefined);
+    promise.remove = () => {};
+    return promise;
   },
 });
 module.exports = new Proxy(

@@ -97,6 +97,10 @@ const imageSource = require("./image-source");
 const ExpoImageFabric = require("./stub-expo-image-fabric").Image;
 const MapLibre = require("./stub-maplibre");
 const { LegendList } = require("./stub-legend-list");
+const MobileAds = require("./stub-google-mobile-ads");
+const GenericStub = require("./stub-generic");
+const NativeModuleStub = require("./stub-native-module");
+const TurboStub = require("./stub-turbo-module-registry");
 // Reconciler react-native shim: stub the renderer it requires.
 Module._load = function (request, ...args) {
   if (request === "react") return ReactStub;
@@ -555,6 +559,57 @@ for (const [name, mod] of [
       emptyTypes.some((t) => typeof t === "function"),
     );
   }
+  // -- NativeAd surface (GF65 Reels/Home ad-slot crashes
+  //    2026-12-17): createForAdRequest exists and rejects no-fill
+  //    (Tokrah .catch collapses the slot); enums/views/TestIds the
+  //    feed/reel components read are all present.
+  check(
+    "NativeAd.createForAdRequest is a function",
+    typeof MobileAds.NativeAd.createForAdRequest === "function",
+  );
+  let noFill = null;
+  await MobileAds.NativeAd.createForAdRequest("unit", {}).catch((e) => {
+    noFill = e;
+  });
+  check(
+    "NativeAd request rejects no-fill, never fabricates",
+    noFill && /no-fill/.test(noFill.message),
+  );
+  check(
+    "NativeAd enums + views + TestIds present",
+    MobileAds.NativeAdEventType.IMPRESSION &&
+      MobileAds.NativeAssetType.HEADLINE &&
+      MobileAds.NativeMediaAspectRatio.PORTRAIT &&
+      MobileAds.NativeAdChoicesPlacement.TOP_RIGHT &&
+      MobileAds.TestIds.NATIVE &&
+      MobileAds.TestIds.ADAPTIVE_BANNER &&
+      typeof MobileAds.NativeAdView === "function" &&
+      typeof MobileAds.NativeAsset === "function" &&
+      typeof MobileAds.NativeMediaView === "function",
+  );
+
+  // -- Promise contract (GF65 Home 'then' of undefined): generic,
+  //    native-module, and turbo-module stub calls resolve instead
+  //    of returning bare undefined; stubs themselves are never
+  //    thenable (await would hang).
+  check("generic stub not thenable", GenericStub.default.then === undefined);
+  check(
+    "generic stub call resolves",
+    (await GenericStub.default.someAsyncThing()) === undefined,
+  );
+  check(
+    "native module method resolves + remove rides along",
+    (await NativeModuleStub.default.SomeModule.someMethod()) === undefined &&
+      typeof NativeModuleStub.default.SomeModule.addListener().remove === "function",
+  );
+  check(
+    "turbo module method resolves",
+    (await TurboStub.get("SomeTurbo").someMethod()) === undefined,
+  );
+  check(
+    "expo-image prefetch resolves true without native prefetch",
+    (await ExpoImageFabric.prefetch("https://example.com/a.jpg")) === true,
+  );
 
   console.log("SHIM CRASH-FIX TEST PASSED (" + passed + " checks)");
 })().catch((e) => {

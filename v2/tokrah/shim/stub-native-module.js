@@ -44,9 +44,39 @@ function makeModule() {
         // neither, so Object.keys(undefined) throws and the bundle dies
         // at load.
         if (prop === "exportedMethods" || prop === "modulesConstants") return {};
-        const fn = () => undefined;
-        Object.defineProperty(fn, "exportedMethods", { value: {}, enumerable: false });
-        Object.defineProperty(fn, "modulesConstants", { value: {}, enumerable: false });
+        // Promise contract (GF65 Home crash 2026-12-17:
+        // "Cannot read property 'then' of undefined"): most native
+        // methods Tokrah chains are async (promise) methods, so a
+        // bare undefined return crashes the caller at .then. Resolve
+        // undefined instead; a remove() rides along for the
+        // addListener/subscription shape. getConstants above stays
+        // synchronous, as its callers require.
+        // Callable module: NativeModules.SomeModule.someMethod()
+        // must work too — the property access above returns this,
+        // and its own properties are the same promise-returning
+        // methods (a bare function has no .someMethod).
+        const fn = new Proxy(
+          () => {
+            const promise = Promise.resolve(undefined);
+            promise.remove = () => {};
+            return promise;
+          },
+          {
+            get(_t, sub) {
+              if (sub === "exportedMethods" || sub === "modulesConstants") return {};
+              if (sub === "then" || sub === "catch" || sub === "finally")
+                return undefined;
+              if (sub === "getConstants")
+                return () => ({
+                  Dimensions: {
+                    window: { width: 800, height: 500, scale: 1, fontScale: 1 },
+                    screen: { width: 800, height: 500, scale: 1, fontScale: 1 },
+                  },
+                });
+              return fn;
+            },
+          },
+        );
         return fn;
       },
     },
