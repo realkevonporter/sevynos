@@ -68,6 +68,7 @@ const orderFiles = {};
 // statusd broadcast (the real SET broadcasts STATUS volume N, and
 // the tray + panel re-render from it).
 let modeSetting = "dark";
+let accentSetting = "violet";
 const volumeSets = [];
 const brightnessSets = [];
 let volumeMutedFromSetting = "0";
@@ -91,6 +92,7 @@ const lockExecs = [];
 // When set, the next `sevyn net wifi connect` fails (a wrong/stale
 // stored PSK) so the stored-credential failure path can be tested.
 let wifiConnectFailNext = false;
+let wifiRadioOn = true;
 Sevyn._execHandler = (cmd) => {
   if (cmd === "sevyn lock") {
     lockExecs.push(cmd);
@@ -98,7 +100,11 @@ Sevyn._execHandler = (cmd) => {
   }
   if (cmd === "sevyn settings get wallpaperStyle") return "0\nwallpaperStyle=default\n";
   if (cmd === "sevyn settings get wallpaperColor") return "0\nwallpaperColor=#090b11\n";
-  if (cmd === "sevyn settings get accent") return "0\naccent=violet\n";
+  if (cmd === "sevyn settings get accent") return "0\naccent=" + accentSetting + "\n";
+  if (cmd.startsWith("sevyn settings set accent ")) {
+    accentSetting = cmd.slice("sevyn settings set accent ".length);
+    return "0\naccent=" + accentSetting + "\n";
+  }
   if (cmd === "sevyn settings get mode") return "0\nmode=" + modeSetting + "\n";
   if (cmd.startsWith("sevyn settings set mode ")) {
     modeSetting = cmd.slice("sevyn settings set mode ".length);
@@ -136,7 +142,9 @@ Sevyn._execHandler = (cmd) => {
     return "0\nJamaica\t-45\tsecured\twpa2\nJamaica_5GEXT\t-52\tsecured\twpa2\nxfinitywifi\t-60\topen\topen\n";
   if (cmd === "sevyn net wifi saved") return "0\nJamaica\n";
   if (cmd === "sevyn net wifi status")
-    return "0\nstate: COMPLETED\nssid: Jamaica\naddress: 192.168.1.50\n";
+    return wifiRadioOn
+      ? "0\nstate: COMPLETED\nssid: Jamaica\naddress: 192.168.1.50\n"
+      : "0\nstate: off\nssid: none\naddress: none\n";
   if (cmd.startsWith("sevyn net wifi connect ")) {
     wifiConnects.push(cmd);
     if (wifiConnectFailNext) {
@@ -151,6 +159,7 @@ Sevyn._execHandler = (cmd) => {
   }
   if (cmd === "sevyn net wifi off" || cmd === "sevyn net wifi on") {
     wifiConnects.push(cmd);
+    wifiRadioOn = cmd === "sevyn net wifi on";
     return "0\nwifi: " + cmd.slice("sevyn net wifi ".length) + "\n";
   }
   // Onboarding gate (piece 2): the shell mounts first-run setup
@@ -951,6 +960,7 @@ const volumeTrack = (ops) => {
       o.nodeId != null &&
       o.nodeId >= 0 &&
       o.h === 56 &&
+      o.w > 100 &&
       o.x >= panel.x &&
       o.x < panel.x + panel.w &&
       o.y >= panel.y &&
@@ -3793,9 +3803,13 @@ check("status push re-renders the tray", () => {
   await checkAsync("control center: icon opens the panel with all rows", async () => {
     Sevyn._status.volume = "43";
     Sevyn._handlers.status({ key: "volume", value: "43" });
-    const after = openControlCenter();
+    openControlCenter();
+    // The Wi-Fi tile reads `sevyn net wifi status` on open (async).
+    await flush();
+    const after = lastPresent();
     const texts = controlPanelTexts(after.ops);
     for (const t of [
+      "Control Center",
       "Light",
       "Dark",
       "Volume",
@@ -3803,7 +3817,13 @@ check("status push re-renders the tray", () => {
       "Brightness",
       "Bluetooth",
       "Focus",
-      "Connected",
+      "Airplane",
+      "Accent",
+      "Lock",
+      "Settings",
+      "Power…",
+      // The Wi-Fi tile shows the associated SSID (mock status).
+      "Jamaica",
     ]) {
       assert.ok(
         texts.includes(t),
@@ -3951,13 +3971,16 @@ check("status push re-renders the tray", () => {
         o.nodeId != null &&
         o.nodeId >= 0 &&
         o.h === 56 &&
+        o.w > 100 &&
+        o.w > 100 &&
         o.x >= panel.x &&
         o.x < panel.x + panel.w &&
         o.y >= panel.y &&
         o.y < panel.y + panel.h,
     );
     assert.ok(tracks.length >= 2, "volume + brightness tracks present");
-    const brightTrack = tracks[1];
+    // Mockup order: Brightness slider above Volume.
+    const brightTrack = tracks[0];
     const rowY = brightTrack.y + brightTrack.h / 2;
     const before = brightnessSets.length;
     pressAt(brightTrack, 860, rowY); // value 50
@@ -3986,9 +4009,9 @@ check("status push re-renders the tray", () => {
       const focusText = ops.find((o) => o.type === "text" && o.text === "Focus");
       assert.ok(focusText, "Focus label present");
       const focusY = focusText.y + focusText.h / 2;
-      // The toggle sits at the row's right edge (panel padding +
-      // toggle width): the smallest hit rect at its centre.
-      const toggle = smallestRectAt(ops, panel.x + panel.w - 35, focusY);
+      // Slice 2: Focus is a 2x2 tile — the tile itself is the
+      // toggle; the smallest hit rect at its label is the tile.
+      const toggle = smallestRectAt(ops, focusText.x + focusText.w / 2, focusY);
       assert.ok(toggle, "Focus toggle pressable present");
       const before = Sevyn._setStatusCalls.length;
       click(toggle);
@@ -4000,17 +4023,130 @@ check("status push re-renders the tray", () => {
         "Focus on written, calls=" + JSON.stringify(Sevyn._setStatusCalls.slice(before)),
       );
       let texts = controlPanelTexts(lastPresent().ops);
-      assert.ok(texts.includes("On"), "panel shows Focus On");
+      assert.ok(
+        texts.includes("On — toasts held"),
+        "panel shows Focus On, texts=" + JSON.stringify(texts),
+      );
       // Toggle back off so later checks see the default state. The
       // panel re-rendered, so re-find the toggle on the Focus row.
       const ops2 = lastPresent().ops;
       const focusText2 = ops2.find((o) => o.type === "text" && o.text === "Focus");
       const focusY2 = focusText2.y + focusText2.h / 2;
-      click(smallestRectAt(ops2, panel.x + panel.w - 35, focusY2));
+      click(smallestRectAt(ops2, focusText2.x + focusText2.w / 2, focusY2));
       await flush();
       texts = controlPanelTexts(lastPresent().ops);
-      assert.ok(!texts.includes("On"), "panel shows Focus Off again");
+      assert.ok(!texts.includes("On — toasts held"), "panel shows Focus Off again");
       assert.equal(Sevyn._status["notifications.focus"], "off");
+    },
+  );
+
+  // Slice 2 tiles/footer: Wi-Fi tile runs the real radio verb,
+  // Airplane composes both radios + persists prior state in
+  // statusd keys, the accent picker writes the setting, and
+  // Power asks inline before anything powers off.
+  await checkAsync(
+    "control center: wifi/airplane tiles, accent picker, power confirm",
+    async () => {
+      const tileAt = (label) => {
+        const ops = lastPresent().ops;
+        const panel = findControlPanel(ops);
+        const t = ops.find(
+          (o) =>
+            o.type === "text" && o.text === label && o.x >= panel.x && o.y >= panel.y,
+        );
+        assert.ok(t, label + " tile label present");
+        return smallestRectAt(ops, t.x + t.w / 2, t.y + t.h / 2);
+      };
+      // Wi-Fi tile: radio on (SSID Jamaica) -> off -> on.
+      let before = wifiConnects.length;
+      click(tileAt("Wi-Fi"));
+      await flush();
+      assert.ok(
+        wifiConnects.slice(before).includes("sevyn net wifi off"),
+        "wifi off verb ran, calls=" + JSON.stringify(wifiConnects.slice(before)),
+      );
+      click(tileAt("Wi-Fi"));
+      await flush();
+      assert.ok(
+        wifiConnects.slice(before).includes("sevyn net wifi on"),
+        "wifi on verb ran, calls=" + JSON.stringify(wifiConnects.slice(before)),
+      );
+      // Airplane on: wifi was on, bluetooth off — only wifi is
+      // commanded off, prior state persisted, airplane=on.
+      before = wifiConnects.length;
+      const statusBefore = Sevyn._setStatusCalls.length;
+      click(tileAt("Airplane"));
+      await flush();
+      assert.ok(
+        wifiConnects.slice(before).includes("sevyn net wifi off"),
+        "airplane silences wifi, calls=" + JSON.stringify(wifiConnects.slice(before)),
+      );
+      const writes = Sevyn._setStatusCalls.slice(statusBefore);
+      assert.ok(
+        writes.some(([k, v]) => k === "airplane" && v === "on"),
+        "airplane=on persisted, writes=" + JSON.stringify(writes),
+      );
+      assert.ok(
+        writes.some(([k, v]) => k === "airplane.wifi" && v === "on"),
+        "prior wifi state saved, writes=" + JSON.stringify(writes),
+      );
+      // Airplane off: wifi restored on.
+      before = wifiConnects.length;
+      click(tileAt("Airplane"));
+      await flush();
+      assert.ok(
+        wifiConnects.slice(before).includes("sevyn net wifi on"),
+        "airplane off restores wifi, calls=" + JSON.stringify(wifiConnects.slice(before)),
+      );
+      assert.equal(Sevyn._status.airplane, "off");
+      // Accent picker: tap the coral swatch (second 28px disc in
+      // the panel below the Accent label) — the setting writes.
+      const ops = lastPresent().ops;
+      const panel = findControlPanel(ops);
+      const accentText = ops.find((o) => o.type === "text" && o.text === "Accent");
+      assert.ok(accentText, "Accent label present");
+      const swatches = ops.filter(
+        (o) =>
+          o.type === "rect" &&
+          o.nodeId != null &&
+          o.nodeId >= 0 &&
+          o.w === 28 &&
+          o.h === 28 &&
+          o.x >= panel.x &&
+          o.x < panel.x + panel.w &&
+          o.y > accentText.y,
+      );
+      assert.ok(swatches.length >= 6, "six accent swatches, got " + swatches.length);
+      click(swatches[1]);
+      await flush();
+      assert.equal(accentSetting, "coral", "accent setting written");
+      // Restore violet for later checks.
+      const ops2 = lastPresent().ops;
+      const accentText2 = ops2.find((o) => o.type === "text" && o.text === "Accent");
+      const swatches2 = ops2.filter(
+        (o) =>
+          o.type === "rect" &&
+          o.nodeId != null &&
+          o.nodeId >= 0 &&
+          o.w === 28 &&
+          o.h === 28 &&
+          o.x >= panel.x &&
+          o.x < panel.x + panel.w &&
+          o.y > accentText2.y,
+      );
+      click(swatches2[0]);
+      await flush();
+      assert.equal(accentSetting, "violet");
+      // Power… asks inline; Cancel keeps the panel + machine on.
+      click(tileAt("Power…"));
+      await flush();
+      let texts = controlPanelTexts(lastPresent().ops);
+      assert.ok(texts.includes("Shut down?"), "power confirm shows");
+      click(tileAt("Cancel"));
+      await flush();
+      texts = controlPanelTexts(lastPresent().ops);
+      assert.ok(!texts.includes("Shut down?"), "cancel dismisses confirm");
+      assert.ok(findControlPanel(lastPresent().ops), "panel still open");
     },
   );
 
@@ -4606,6 +4742,38 @@ check("status push re-renders the tray", () => {
         "grid tile tap launches, logs=" + JSON.stringify(Sevyn._logs.slice(before)),
       );
       assert.ok(!launcherOpen(lastPresent().ops), "launcher closes on tile tap");
+      await stopApp("music");
+    },
+  );
+
+  // Slice 2: the grid is keyboard-drivable — live search filters,
+  // Enter launches the highlighted (first matching) tile, and a
+  // no-match query says so instead of showing a blank grid.
+  await checkAsync(
+    "launcher: grid Enter launches match; no-match shows empty state",
+    async () => {
+      openLauncherViaTray();
+      click(pressableAtText(lastPresent().ops, "Grid"));
+      focusLauncherSearch();
+      type("zzzz");
+      let texts = launcherTexts(lastPresent().ops);
+      assert.ok(
+        texts.some((t) => t.includes("No apps match")),
+        "grid empty state, texts=" + JSON.stringify(texts),
+      );
+      pressEsc();
+      openLauncherViaTray();
+      click(pressableAtText(lastPresent().ops, "Grid"));
+      focusLauncherSearch();
+      type("music");
+      const before = Sevyn._logs.length;
+      pressEnter();
+      assert.ok(
+        Sevyn._logs.slice(before).includes("LAUNCH music"),
+        "grid Enter launches highlighted tile, logs=" +
+          JSON.stringify(Sevyn._logs.slice(before)),
+      );
+      assert.ok(!launcherOpen(lastPresent().ops), "launcher closes on Enter");
       await stopApp("music");
     },
   );

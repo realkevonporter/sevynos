@@ -51,6 +51,7 @@ import {
   markRoomRead,
   markItemRead,
   clearAll,
+  removeNotification,
   unreadTotal,
   newestUnreadMessageRoomId,
   truncatePreview,
@@ -657,6 +658,9 @@ export function AiOverlay(): React.ReactElement | null {
           focusOn={notif.focus}
           onToggleFocus={toggleFocus}
           onClearAll={() => storeFile(clearAll(notifRef.current))}
+          onDismissItem={(item) =>
+            storeFile(removeNotification(notifRef.current, item.id))
+          }
           onOpenItem={(item) => {
             openItem(item);
             closeCenter();

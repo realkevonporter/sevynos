@@ -48,11 +48,12 @@ const FILE_DEBOUNCE_MS = 250;
 // settings 4, files 8, actions 4) would otherwise run the panel off
 // the surface.
 const RESULTS_HEIGHT = 320;
-// Grid tiles mirror the Dock's resting tile (64, gap 8); the column
-// is wider than the tile so the name label fits under it.
-const GRID_TILE = 64;
-const GRID_GAP = 8;
-const GRID_COLUMN = 88;
+// Grid geometry (mockup .launch-grid): 104px columns, 16px gaps,
+// centred, scrollable. The tile is 72 (the mockup's app-icon
+// scale); the column is wider so the name label fits under it.
+const GRID_TILE = 72;
+const GRID_GAP = 16;
+const GRID_COLUMN = 104;
 const GRID_SIDE_MARGIN = 48;
 
 export interface LauncherProps {
@@ -127,6 +128,10 @@ export function Launcher(props: LauncherProps): React.ReactElement {
   const [query, setQuery] = React.useState("");
   const [fileResults, setFileResults] = React.useState<SearchResult[]>([]);
   const [highlight, setHighlight] = React.useState(0);
+  // Grid keyboard highlight (Slice 2): arrows move it through the
+  // filtered tiles, Enter launches it — the grid is fully
+  // keyboard-drivable like Spotlight, not tap-only.
+  const [gridHighlight, setGridHighlight] = React.useState(0);
   // The file-walk generation: only the latest query's reply may
   // land. The timer is re-armed on every keystroke (debounce).
   const generationRef = React.useRef(0);
@@ -189,6 +194,7 @@ export function Launcher(props: LauncherProps): React.ReactElement {
   // query or the (async) file results change the list.
   React.useEffect(() => {
     setHighlight(0);
+    setGridHighlight(0);
   }, [query, fileResults]);
 
   // The grid filters by app name (case-insensitive substring); an
@@ -198,6 +204,10 @@ export function Launcher(props: LauncherProps): React.ReactElement {
     gridQuery === ""
       ? apps
       : apps.filter((a) => a.name.toLowerCase().includes(gridQuery));
+  const gridPerRow = Math.max(
+    1,
+    Math.floor((size.width - 2 * GRID_SIDE_MARGIN + GRID_GAP) / (GRID_COLUMN + GRID_GAP)),
+  );
 
   function activate(r: SearchResult): void {
     if (r.kind === "app") props.onLaunch(r.id);
@@ -212,11 +222,28 @@ export function Launcher(props: LauncherProps): React.ReactElement {
   }
 
   function activateHighlighted(): void {
+    if (view === "grid") {
+      const app = gridApps[Math.min(gridHighlight, gridApps.length - 1)];
+      if (app) {
+        props.onLaunch(app.id);
+        props.onClose();
+      }
+      return;
+    }
     const r = flatRef.current[highlight];
     if (r) activate(r);
   }
 
   function moveHighlight(delta: number): void {
+    if (view === "grid") {
+      // Down/Up move a whole row in the grid.
+      setGridHighlight((h) => {
+        const n = gridApps.length;
+        if (n === 0) return 0;
+        return Math.max(0, Math.min(n - 1, h + delta * gridPerRow));
+      });
+      return;
+    }
     setHighlight((h) => {
       const n = flatRef.current.length;
       if (n === 0) return 0;
@@ -442,10 +469,6 @@ export function Launcher(props: LauncherProps): React.ReactElement {
   // Grid rows: chunked manually (no flexWrap — the rows are
   // deterministic, and the mock layout shares the shell's
   // explicit-geometry style), each row centered.
-  const gridPerRow = Math.max(
-    1,
-    Math.floor((size.width - 2 * GRID_SIDE_MARGIN + GRID_GAP) / (GRID_COLUMN + GRID_GAP)),
-  );
   const gridRows: ShellApp[][] = [];
   for (let i = 0; i < gridApps.length; i += gridPerRow) {
     gridRows.push(gridApps.slice(i, i + gridPerRow));
@@ -527,15 +550,31 @@ export function Launcher(props: LauncherProps): React.ReactElement {
           </View>
           {/* Rows start below the field + toggle (48 + 48 + 8 +
               32 + 24 gap); each row is full-width with centred
-              tiles, so no row depends on the parent's alignment. */}
-          <View
+              tiles, so no row depends on the parent's alignment.
+              The grid scrolls (mockup overflow:auto) — more apps
+              than fit must not run off the surface. */}
+          <ScrollView
             style={{
               position: "absolute",
               top: 160,
               left: 0,
               width: size.width,
+              height: Math.max(0, size.height - 160),
             }}
           >
+            {gridApps.length === 0 ? (
+              <Text
+                testID="launcher-grid-empty"
+                style={{
+                  ...typeStyle("body"),
+                  color: palette.textSecondary,
+                  textAlign: "center",
+                  marginTop: 24,
+                }}
+              >
+                {"No apps match “" + query.trim() + "”"}
+              </Text>
+            ) : null}
             {gridRows.map((row, ri) => (
               <View
                 key={ri}
@@ -558,6 +597,17 @@ export function Launcher(props: LauncherProps): React.ReactElement {
                       width: GRID_COLUMN,
                       marginLeft: i === 0 ? 0 : GRID_GAP,
                       alignItems: "center",
+                      paddingTop: 8,
+                      paddingBottom: 8,
+                      borderRadius: 12,
+                      // Keyboard highlight ring (accent = selection,
+                      // tokens accent.appliesTo).
+                      borderWidth: ri * gridPerRow + i === gridHighlight ? 2 : 0,
+                      borderColor: accentFill,
+                      backgroundColor:
+                        ri * gridPerRow + i === gridHighlight
+                          ? palette.sunken
+                          : "transparent",
                     }}
                   >
                     {tileFace(app, GRID_TILE)}
@@ -575,7 +625,7 @@ export function Launcher(props: LauncherProps): React.ReactElement {
                 ))}
               </View>
             ))}
-          </View>
+          </ScrollView>
         </View>
       )}
     </React.Fragment>

@@ -216,6 +216,12 @@ export function clearAll(file: NotificationFile): NotificationFile {
   return { ...file, items: [] };
 }
 
+/** Per-item dismiss (mockup Center n-x): removes one item; the
+ *  badge follows from unreadTotal on the stored file. */
+export function removeNotification(file: NotificationFile, id: string): NotificationFile {
+  return { ...file, items: file.items.filter((n) => n.id !== id) };
+}
+
 export function unreadTotal(file: NotificationFile): number {
   return file.items.reduce((n, item) => n + (item.read ? 0 : 1), 0);
 }

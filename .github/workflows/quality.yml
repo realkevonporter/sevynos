@@ -859,6 +859,10 @@ jobs:
         run: node v2/shell/test/onboarding-appearance-test.js
       - name: Run the onboarding Privacy step test (mock host)
         run: node v2/shell/test/onboarding-privacy-test.js
+      - name: Run the Control Center model test (Slice 2 tiles/airplane/accent)
+        run: node v2/shell/test/control-center-test.js
+      - name: Run the notification store test (banner/Center model)
+        run: node v2/shell/test/notifications-test.js
       - name: Run the lock bundle + trigger tests (mock host)
         run: >-
           node v2/shell/test/lock-test.js &&

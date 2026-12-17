@@ -178,4 +178,18 @@ check("update notifications: once per version, system kind, settings tap", () =>
   assert.equal(N.NOTIFICATION_KEYS.updatePhase, "update.phase");
 });
 
+check("removeNotification dismisses one item, badge follows", () => {
+  let file = N.emptyFile();
+  file = N.addNotification(file, msg("m1", "room1"));
+  file = N.addNotification(file, msg("m2", "room2"));
+  assert.equal(N.unreadTotal(file), 2);
+  file = N.removeNotification(file, "m1");
+  assert.equal(file.items.length, 1);
+  assert.equal(file.items[0].id, "m2");
+  assert.equal(N.unreadTotal(file), 1);
+  // Unknown id is a no-op.
+  file = N.removeNotification(file, "nope");
+  assert.equal(file.items.length, 1);
+});
+
 console.log(`\n${passed} notification store checks passed`);
