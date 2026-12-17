@@ -757,6 +757,43 @@ def main():
                 tz_daemon.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 tz_daemon.kill()
+        # 9. Timezone fallback: no persisted choice, settings.json
+        #    timezone wins; region-only applies provisional, unpersisted.
+        for name, settings, expect, persisted in [
+            ("settings", '{"timezone":"America/New_York","region":"US"}',
+             "America/New_York", True),
+            ("region", '{"timezone":"UTC","region":"JM"}',
+             "America/Jamaica", False),
+        ]:
+            (tz_zoneinfo / "America" / "Jamaica").write_text("fake zone\n")
+            tz_state.unlink(missing_ok=True)
+            tz_etc_file.unlink(missing_ok=True)
+            tz_localtime.unlink(missing_ok=True)
+            settings_file = tmp / f"settings-{name}.json"
+            settings_file.write_text(settings)
+            env9 = dict(tz_env, SEVYN_SETTINGS_PATH=str(settings_file),
+                        SEVYN_STATUS_SOCK=str(tmp / f"tz9-{name}.sock"))
+            d9 = start_brightness_daemon(env9)
+            try:
+                deadline = time.time() + 5
+                ok = False
+                while time.time() < deadline:
+                    if tz_etc_file.exists() and \
+                            tz_etc_file.read_text().strip() == expect:
+                        ok = True
+                        break
+                    time.sleep(0.1)
+                check(f"timezone fallback ({name}): {expect} applied", ok)
+                check(
+                    f"timezone fallback ({name}): persisted={persisted}",
+                    tz_state.exists() == persisted,
+                )
+            finally:
+                d9.terminate()
+                try:
+                    d9.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    d9.kill()
     finally:
         if fake is not None:
             fake.stop.set()

@@ -24588,6 +24588,8 @@ static int cmd_time_timezone(const char *tz)
         fprintf(stderr, "error: cannot reach the status daemon\n");
         return 1;
     }
+    if (strncmp(reply, "OK", 2) == 0)
+        settings_set_value("timezone", tz); /* keep settings.json in sync */
     return print_reply(reply);
 }
 

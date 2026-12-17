@@ -238,6 +238,8 @@ static struct value values[] = {
     { "update.phase", "idle" },
     { "volume.osd", "" },
     { "brightness.osd", "" },
+    { "time.timezone", "" },
+    { "time.offset_minutes", "0" },
 };
 #define NVALUES (sizeof(values) / sizeof(values[0]))
 
@@ -1215,7 +1217,33 @@ static void persist_timezone(const char *tz)
                  path);
 }
 
-static int apply_timezone(const char *tz, char *err, size_t errcap)
+static char current_timezone[64] = "";
+static void publish_timezone(void)
+{
+    if (!*current_timezone)
+        return;
+    /* Offset for the shell clock: JS Date in the shell process
+     * caches the launch-time zone (UTC), so /etc/localtime changes
+     * never repainted the top bar. statusd owns the zone and
+     * publishes name + current UTC offset; the shell renders
+     * now+offset with UTC getters and repaints on this broadcast. */
+    char tzbuf[320];
+    snprintf(tzbuf, sizeof(tzbuf), ":%s/%s",
+             env_or_default(TIMEZONE_DIR_ENV, TIMEZONE_DIR),
+             current_timezone);
+    setenv("TZ", tzbuf, 1);
+    tzset();
+    time_t now = time(NULL);
+    struct tm tmv;
+    localtime_r(&now, &tmv);
+    char off[16];
+    snprintf(off, sizeof(off), "%ld", (long)(tmv.tm_gmtoff / 60));
+    set_value("time.timezone", current_timezone);
+    set_value("time.offset_minutes", off);
+}
+
+static int apply_timezone_persist(const char *tz, bool persist,
+                                  char *err, size_t errcap)
 {
     if (!valid_timezone(tz)) {
         snprintf(err, errcap, "invalid timezone");
@@ -1246,8 +1274,16 @@ static int apply_timezone(const char *tz, char *err, size_t errcap)
         snprintf(err, errcap, "cannot link %s: %s", localtime, strerror(errno));
         return -1;
     }
-    persist_timezone(tz);
+    if (persist)
+        persist_timezone(tz);
+    snprintf(current_timezone, sizeof(current_timezone), "%s", tz);
+    publish_timezone();
     return 0;
+}
+
+static int apply_timezone(const char *tz, char *err, size_t errcap)
+{
+    return apply_timezone_persist(tz, true, err, errcap);
 }
 
 /* Startup: reapply the persisted timezone. /etc/timezone +
@@ -1256,29 +1292,106 @@ static int apply_timezone(const char *tz, char *err, size_t errcap)
  * choice (first boot) leaves the image default alone; an
  * unreadable/invalid persisted value is logged and ignored, never
  * fatal. */
-static void restore_timezone(void)
+static bool read_trimmed_file(const char *path, char *out, size_t cap)
 {
-    const char *path = env_or_default(TIMEZONE_STATE_ENV, TIMEZONE_STATE_PATH);
     FILE *f = fopen(path, "r");
     if (!f)
-        return;
-    char tz[64] = "";
-    bool ok = fgets(tz, sizeof(tz), f) != NULL;
+        return false;
+    bool ok = fgets(out, (int)cap, f) != NULL;
     fclose(f);
     if (!ok)
-        return;
-    size_t len = strlen(tz);
-    while (len > 0 && (tz[len - 1] == '\n' || tz[len - 1] == '\r' ||
-                       tz[len - 1] == ' ' || tz[len - 1] == '\t'))
-        tz[--len] = '\0';
-    if (!*tz)
-        return;
+        return false;
+    size_t len = strlen(out);
+    while (len > 0 && (out[len - 1] == '\n' || out[len - 1] == '\r' ||
+                       out[len - 1] == ' ' || out[len - 1] == '\t'))
+        out[--len] = '\0';
+    return *out != '\0';
+}
+
+/* settings.json is flat "key":"value" pairs written by the sevyn
+ * CLI; extract one string value without a JSON parser. */
+static bool settings_json_string(const char *path, const char *key,
+                                 char *out, size_t cap)
+{
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return false;
+    static char buf[16384];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+    char needle[80];
+    snprintf(needle, sizeof(needle), "\"%s\"", key);
+    const char *p = strstr(buf, needle);
+    if (!p)
+        return false;
+    p = strchr(p + strlen(needle), ':');
+    if (!p)
+        return false;
+    p++;
+    while (*p == ' ' || *p == '\t')
+        p++;
+    if (*p != '"')
+        return false;
+    p++;
+    size_t i = 0;
+    while (p[i] && p[i] != '"' && i + 1 < cap) {
+        out[i] = p[i];
+        i++;
+    }
+    out[i] = '\0';
+    return p[i] == '"' && i > 0;
+}
+
+static const char *region_provisional_timezone(const char *region)
+{
+    static const struct { const char *region, *tz; } map[] = {
+        { "US", "America/New_York" }, { "CA", "America/Toronto" },
+        { "JM", "America/Jamaica" },  { "GB", "Europe/London" },
+        { "IE", "Europe/Dublin" },    { "DE", "Europe/Berlin" },
+        { "FR", "Europe/Paris" },     { "AU", "Australia/Sydney" },
+        { "NZ", "Pacific/Auckland" }, { "JP", "Asia/Tokyo" },
+        { "IN", "Asia/Kolkata" },     { "BR", "America/Sao_Paulo" },
+        { "MX", "America/Mexico_City" },
+    };
+    for (size_t i = 0; i < sizeof(map) / sizeof(map[0]); i++)
+        if (strcmp(region, map[i].region) == 0)
+            return map[i].tz;
+    return NULL;
+}
+
+/* Startup fallback chain: persisted choice -> settings.json
+ * timezone (non-UTC) -> region-derived provisional (applied, NOT
+ * persisted as a user choice). Before this, no persisted choice
+ * left the clock on UTC forever even after Settings was set. */
+static void restore_timezone(void)
+{
+    char tz[64] = "";
     char err[128];
-    if (apply_timezone(tz, err, sizeof(err)) != 0) {
-        log_line("STATUSD persisted timezone %s not applied: %s", tz, err);
+    const char *path = env_or_default(TIMEZONE_STATE_ENV, TIMEZONE_STATE_PATH);
+    if (read_trimmed_file(path, tz, sizeof(tz)) &&
+        apply_timezone(tz, err, sizeof(err)) == 0) {
+        log_line("STATUSD timezone restored from %s: %s", path, tz);
         return;
     }
-    log_line("STATUSD timezone restored from %s: %s", path, tz);
+    const char *settings = env_or_default("SEVYN_SETTINGS_PATH",
+                                          "/data/settings.json");
+    if (settings_json_string(settings, "timezone", tz, sizeof(tz)) &&
+        strcmp(tz, "UTC") != 0 &&
+        apply_timezone(tz, err, sizeof(err)) == 0) {
+        log_line("STATUSD timezone restored from settings.json: %s", tz);
+        return;
+    }
+    char region[16] = "";
+    if (settings_json_string(settings, "region", region, sizeof(region))) {
+        const char *prov = region_provisional_timezone(region);
+        if (prov && apply_timezone_persist(prov, false, err, sizeof(err)) == 0) {
+            log_line("STATUSD timezone provisional from region %s: %s "
+                     "(not persisted)", region, prov);
+            return;
+        }
+    }
+    log_line("STATUSD no timezone choice found; clock stays UTC");
 }
 
 static void handle_set_timezone(const char *line, int reply_fd)
@@ -1374,7 +1487,8 @@ static void handle_command(const char *line, int reply_fd)
         if (strcmp(key, "brightness") == 0) {
             log_line("STATUSD ignoring SET brightness (use SET_BRIGHTNESS)");
         } else if (strcmp(key, "battery") == 0 ||
-                   strncmp(key, "battery.", 8) == 0) {
+                   strncmp(key, "battery.", 8) == 0 ||
+                   strncmp(key, "time.", 5) == 0) {
             /* Daemon-owned hardware state, like brightness: the
              * 30 s re-read would overwrite a SET anyway. */
             log_line("STATUSD ignoring SET %s (daemon-owned)", key);
@@ -1525,6 +1639,7 @@ int main(void)
              * keeps the percentage/state/time live. set_value()
              * broadcasts only on change. */
             publish_battery();
+            publish_timezone();
             continue;
         }
         if (fds[0].revents & POLLIN) {

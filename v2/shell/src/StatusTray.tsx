@@ -54,6 +54,10 @@ export interface StatusSnapshot {
   // flowing — the mark that someone can see the screen right now,
   // distinct from the blue RELAY pill (reachable/connected only).
   "ai.screen"?: string;
+  // Timezone (statusd-owned): JS Date caches the shell's launch
+  // zone (UTC), so the clock renders now+offset with UTC getters.
+  "time.timezone"?: string;
+  "time.offset_minutes"?: string;
 }
 
 const CLOCK_DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -75,7 +79,20 @@ const CLOCK_MONTHS = [
 // The tray clock label (gap unit 31): "Sat Dec 12 2:54 PM" —
 // weekday + month + day + 12-hour time, the macOS menu-bar shape.
 // Pure so the shape is pinned by the shell e2e tray assertion.
-export function formatClockLabel(d: Date): string {
+export function formatClockLabel(d: Date, offsetMinutes?: number): string {
+  if (offsetMinutes != null && Number.isFinite(offsetMinutes)) {
+    const shifted = new Date(d.getTime() + offsetMinutes * 60000);
+    let h = shifted.getUTCHours();
+    const mins = String(shifted.getUTCMinutes()).padStart(2, "0");
+    const ap = h >= 12 ? "PM" : "AM";
+    h = h % 12;
+    if (h === 0) h = 12;
+    return (
+      CLOCK_DAYS[shifted.getUTCDay()] + " " +
+      CLOCK_MONTHS[shifted.getUTCMonth()] + " " +
+      shifted.getUTCDate() + " " + h + ":" + mins + " " + ap
+    );
+  }
   let hours = d.getHours();
   const minutes = String(d.getMinutes()).padStart(2, "0");
   const ampm = hours >= 12 ? "PM" : "AM";
@@ -206,7 +223,13 @@ export function StatusTray(props: StatusTrayProps): React.ReactElement {
     const timer = setTimeout(() => setClockTick((t) => t + 1), 30 * 1000);
     return () => clearTimeout(timer);
   }, [clockTick]);
-  const clockLabel = formatClockLabel(new Date());
+  const tzOffset = status["time.offset_minutes"] != null
+    ? parseInt(status["time.offset_minutes"], 10)
+    : NaN;
+  const clockLabel = formatClockLabel(
+    new Date(),
+    Number.isFinite(tzOffset) ? tzOffset : undefined,
+  );
   const battPct = batteryPercent(status.battery);
   const battCharging = status["battery.state"] === "charging";
   const battLow = batteryIsLow(battPct, status["battery.state"]);
