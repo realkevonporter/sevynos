@@ -2258,9 +2258,18 @@ fi
 # (Apple-extracted; staged only if present in the sysroot).
 # Sized to stay inside the ESP budget guard's legacy-transition
 # headroom (~13 MiB at f608e85); the guard remains the hard gate.
+# mac80211 crypto, requested by name at key-install time
+# (ccm(aes)/gcm(aes)/cmac(aes) for CCMP/GCMP/BIP) — NOT hard
+# module deps, so dep closure never pulls them. Without them
+# secured Wi-Fi refuses the PTK install on every chip (GF65
+# iwlwifi + MacBook b43, Jamaica 2026-12-17) while open
+# networks work. stage-modules.py skips builtins and fails
+# loudly if a name is neither staged nor builtin, so listing
+# them is safe on kernels that build them in.
 python3 "$ROOT/image/stage-modules.py" "$SYSROOT" "$kernel_version" "$STAGE" \
   virtio-gpu usbhid hid-generic xhci-pci virtio-blk virtio-net ext4 \
   i915 nouveau iwlwifi iwlmvm mac80211 cfg80211 nvme alx \
+  ccm gcm cmac ctr gf128mul \
   snd-hda-intel snd-hda-codec-realtek snd-hda-codec-generic snd-hda-codec-hdmi \
   uvcvideo videodev videobuf2-common videobuf2-memops videobuf2-v4l2 \
   i2c-hid-acpi i2c-hid hid-multitouch intel-lpss-pci \

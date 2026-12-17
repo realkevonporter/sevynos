@@ -733,6 +733,13 @@ def main():
     check("ptk note names PTK, never group-key/PMF stall",
           "pairwise key (PTK) install was refused" in out
           and "group-key/PMF" not in out, out)
+    check("ptk note+report capture alg/keylen",
+          "install was refused (alg=5 keylen=32)" in out
+          and "refused it, alg=5 keylen=32" in out, out)
+    check("pairwise CCMP-only, never GCMP/TKIP pairwise",
+          all("pairwise CCMP GCMP" not in c for c in pcalls)
+          and any(c.endswith("pairwise CCMP") for c in pcalls),
+          str(pcalls))
     check("ptk fails walked three rungs, ignore cleared each time",
           sum("select_network" in c for c in pcalls) == 3
           and sum(c == "blacklist clear" for c in pcalls) == 3,
