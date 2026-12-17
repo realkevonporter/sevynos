@@ -156,15 +156,24 @@ static void push_state(bool force)
     /* readerAvailable / pwaInstallable are probed by JS after load
      * (probe_page_features) and patched into the next state push. */
     extern bool g_reader_available, g_pwa_installable;
+static char *g_load_error; /* last main-frame load failure, or NULL */
     json_obj_set(s, "readerAvailable", json_new_bool(g_reader_available));
     json_obj_set(s, "pwaInstallable", json_new_bool(g_pwa_installable));
     json_obj_set(s, "trackersBlocked", json_new_num(t->trackers_this_nav));
+    /* Load failure is shell-visible state, not just a log line: with
+     * no network the page frame may never paint, so the shell needs
+     * the reason to show an offline/error surface + Retry. */
+    if (g_load_error)
+        json_obj_set(s, "error", json_new_str(g_load_error));
+    else
+        json_obj_set(s, "error", json_new_null());
     Json *msg = json_new_obj();
     json_obj_set(msg, "type", json_new_str("state"));
     json_obj_set(msg, "state", s);
     send_msg(msg);
 }
 bool g_reader_available, g_pwa_installable;
+static char *g_load_error; /* last main-frame load failure, or NULL */
 
 /* --- frames ----------------------------------------------------------- */
 
@@ -403,6 +412,7 @@ static void on_load_changed(WebKitWebView *view, WebKitLoadEvent event,
     Tab *t = g_tab;
     switch (event) {
     case WEBKIT_LOAD_STARTED:
+        g_clear_pointer(&g_load_error, g_free);
         t->load_finished = false;
         t->trackers_this_nav = 0;
         t->tracker_event_sent = false;
@@ -430,6 +440,8 @@ static gboolean on_load_failed(WebKitWebView *view, WebKitLoadEvent event,
                                     error ? error->message : "?");
     send_log(message);
     g_free(message);
+    g_free(g_load_error);
+    g_load_error = g_strdup(error ? error->message : "Page failed to load");
     push_state(true);
     return FALSE;                    /* show WebKit's error page */
 }

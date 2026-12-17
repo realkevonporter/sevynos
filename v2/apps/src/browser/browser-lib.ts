@@ -15,6 +15,7 @@ export interface TabState {
   pwaInstallable: boolean;
   trackersBlocked: number;
   crashed?: string;
+  error?: string | null;
 }
 
 export const BLANK_URLS = ["", "about:blank", "sevyn://start"];
