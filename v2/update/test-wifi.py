@@ -68,6 +68,12 @@ Scenarios:
                   released, the renew succeeds (E1)
   resume-wired    `net resume` renews wired DHCP even when wifi
                   already renewed successfully (E2)
+  m4-disconnect   M4 sent then disconnect reason=7 / SCANNING
+                  -> fail fast, ladder plain then PMF-on PSK,
+                  connects on PMF-on; all-rungs-fail variant
+                  names disconnect reason 7, password accepted
+  stored-psk-m3   stored PSK, no sae_password, M3 stall ->
+                  ladder plain -> PMF-on PSK connects
   scan            automatic scanning's CLI gate: a plain scan
                   lists networks; FAIL-BUSY fails honestly with
                   no stale scan_results read; a connect in
@@ -150,7 +156,8 @@ elif cmd == "list_networks":
     if scenario == "xfinity-after-jamaica":
         print("0\tJamaica\tany\t[CURRENT]")
         print("3\txfinitywifi\tany\t")
-    elif scenario in ("stored-psk-no-sae", "stored-psk-sae"):
+    elif scenario in ("stored-psk-no-sae", "stored-psk-sae",
+                      "stored-psk-m3"):
         print("0\tJamaica\tany\t")
 elif cmd == "add_network":
     print("0")
@@ -159,7 +166,7 @@ elif cmd == "get_network":
     # The saved open entry holds a stale PSK (the trap).
     if scenario == "xfinity-after-jamaica" and field == "psk":
         print('"stale-password"')
-    elif scenario == "stored-psk-no-sae" and field == "psk":
+    elif scenario in ("stored-psk-no-sae", "stored-psk-m3") and field == "psk":
         print('"stored-password"')
     elif scenario == "stored-psk-sae" and field in ("psk",
                                                      "sae_password"):
@@ -193,6 +200,24 @@ elif cmd == "select_network":
             "wlan0: WPA: Sending EAPOL-Key 4/4",
             "wlan0: WPA: Failed to configure IGTK to the driver",
         ],
+        "m4-ladder": [
+            "wlan0: WPA: RX message 1 of 4-Way Handshake from fa:d0:0e:02:cc:f5 (ver=2)",
+            "wlan0: WPA: RX message 3 of 4-Way Handshake from fa:d0:0e:02:cc:f5 (ver=2)",
+            "wlan0: WPA: Sending EAPOL-Key 4/4",
+            "wlan0: CTRL-EVENT-DISCONNECTED bssid=fa:d0:0e:02:cc:f5 reason=7",
+        ] if nsel < 3 else [],
+        "m4-fails": [
+            "wlan0: WPA: RX message 1 of 4-Way Handshake from fa:d0:0e:02:cc:f5 (ver=2)",
+            "wlan0: WPA: RX message 3 of 4-Way Handshake from fa:d0:0e:02:cc:f5 (ver=2)",
+            "wlan0: WPA: Sending EAPOL-Key 4/4",
+            "wlan0: CTRL-EVENT-DISCONNECTED bssid=fa:d0:0e:02:cc:f5 reason=7",
+        ],
+        "stored-psk-m3": [
+            "wlan0: WPA: RX message 1 of 4-Way Handshake from fa:d0:0e:02:cc:f5 (ver=2)",
+            "wlan0: WPA: RX message 3 of 4-Way Handshake from fa:d0:0e:02:cc:f5 (ver=2)",
+            "wlan0: WPA: Failed to configure IGTK to the driver",
+            "wlan0: CTRL-EVENT-DISCONNECTED bssid=fa:d0:0e:02:cc:f5 reason=1",
+        ] if nsel == 1 else [],
         "wrong-password": [
             "wlan0: WPA: RX message 1 of 4-Way Handshake from fa:d0:0e:02:cc:f5 (ver=2)",
             "wlan0: CTRL-EVENT-DISCONNECTED bssid=fa:d0:0e:02:cc:f5 reason=15",
@@ -229,6 +254,26 @@ elif cmd == "status":
         else:
             print("wpa_state=DISCONNECTED")
         print("bssid=aa:bb:cc:dd:ee:01")
+    elif st.startswith("sel:") and scenario in ("m4-ladder",
+                                                "m4-fails"):
+        # First poll 4WAY, then SCANNING (deauth straight to
+        # rescan, never DISCONNECTED): count status calls
+        # since the last select from the calls log.
+        try:
+            calls = open(calls_path).read().splitlines()
+            last_sel = max(i for i, l in enumerate(calls)
+                           if "select_network" in l)
+            nstatus = sum(l == "status"
+                          for l in calls[last_sel:])
+        except Exception:
+            nstatus = 1
+        if scenario == "m4-ladder" and st == "sel:3":
+            state = "COMPLETED"
+        else:
+            state = "4WAY_HANDSHAKE" if nstatus <= 1 else "SCANNING"
+        print(f"wpa_state={state}")
+        print("ssid=Jamaica")
+        print("bssid=fa:d0:0e:02:cc:f5")
     elif st.startswith("sel:"):
         state = {
             "wrong-password": "4WAY_HANDSHAKE",
@@ -240,6 +285,7 @@ elif cmd == "status":
             "wpa2": "COMPLETED",
             "stored-psk-no-sae": "COMPLETED",
             "stored-psk-sae": "COMPLETED",
+            "stored-psk-m3": "COMPLETED" if st == "sel:2" else "4WAY_HANDSHAKE",
             "dhcp-retry": "COMPLETED",
             "dhcp-no-lease": "COMPLETED",
         }.get(scenario, "DISCONNECTED")
@@ -446,9 +492,10 @@ def main():
           any("key_mgmt WPA-PSK SAE" in c for c in tcalls), str(tcalls))
     check("transitional sets ieee80211w 1 (PMF optional)",
           any("ieee80211w 1" in c for c in tcalls), str(tcalls))
-    check("transitional widens pairwise/group beyond CCMP",
-          any("pairwise CCMP GCMP TKIP" in c for c in tcalls)
-          and any("group CCMP GCMP TKIP" in c for c in tcalls),
+    check("transitional rung 1 is CCMP-only pairwise/group",
+          any(c.endswith("pairwise CCMP") for c in tcalls)
+          and any(c.endswith("group CCMP") for c in tcalls)
+          and not any("GCMP" in c or "TKIP" in c for c in tcalls),
           str(tcalls))
     check("transitional caps group_mgmt to 128-bit BIP without iw",
           any(c.endswith("group_mgmt AES-128-CMAC BIP-GMAC-128")
@@ -464,13 +511,15 @@ def main():
           and not any("BIP-GMAC-256" in c or "BIP-CMAC-256" in c
                       for c in icalls), str(icalls))
 
-    # Driver claiming the 256-bit variants keeps them.
+    # Transitional rung 1 hard-caps BIP at 128-bit even when
+    # the driver claims 256 (Jamaica round 2); pure WPA3
+    # below keeps the 256-bit variants.
     rc, out = connect("wrong-password", iw_mode="256")
     icalls = read_calls()
-    check("iw 256-capable driver keeps all BIP variants",
-          any("group_mgmt AES-128-CMAC BIP-GMAC-128 "
-              "BIP-GMAC-256 BIP-CMAC-256" in c for c in icalls),
-          str(icalls))
+    check("transitional rung 1 hard-caps BIP despite iw 256",
+          any(c.endswith("group_mgmt AES-128-CMAC BIP-GMAC-128")
+              for c in icalls)
+          and not any("256" in c for c in icalls), str(icalls))
     check("transitional sets sae_password alongside psk",
           any('sae_password "test-password-123"' in c for c in tcalls)
           and any('psk "test-password-123"' in c for c in tcalls),
@@ -519,7 +568,8 @@ def main():
           any(c.endswith("key_mgmt WPA-PSK") for c in mcalls)
           and any("ieee80211w 0" in c for c in mcalls), str(mcalls))
     check("m3 stall retry is explained",
-          "reached message 3" in out and "retrying once" in out, out)
+          "reached message 3" in out and "ladder step 2 of 3" in out,
+          out)
     check("m3 stall retry resets group_mgmt to 128-bit BIP",
           any(c.endswith("group_mgmt AES-128-CMAC BIP-GMAC-128")
               for c in mcalls), str(mcalls))
@@ -531,13 +581,17 @@ def main():
     rc, out = connect("m3-stall-retry-fails", iw_mode="256")
     fcalls = read_calls()
     check("m3 stall retry-fails fails", rc != 0, out)
-    check("m3 stall retry-fails retried exactly once",
-          sum("select_network" in c for c in fcalls) == 2,
+    check("m3 stall retry-fails walks all three rungs",
+          sum("select_network" in c for c in fcalls) == 3,
           str(fcalls))
-    check("m3 stall retry-fails shows final error after note",
-          "retrying once" in out
-          and out.rindex("error:") > out.index("retrying once")
+    check("m3 stall retry-fails shows final error after notes",
+          "ladder step 3 of 3" in out
+          and out.rindex("error:") > out.index("ladder step 3")
           and "IGTK" in out[out.rindex("error:"):], out)
+    check("m3 stall ladder rung 3 is PSK with PMF on",
+          any(c.endswith("key_mgmt WPA-PSK") for c in fcalls)
+          and fcalls.count("set_network 0 ieee80211w 1") >= 2,
+          str(fcalls))
     check("m3 stall retry-fails reset plain profile",
           any(c.endswith("group_mgmt AES-128-CMAC BIP-GMAC-128")
               for c in fcalls)
@@ -574,6 +628,43 @@ def main():
     check("stored-psk-sae offers WPA-PSK SAE",
           any("key_mgmt WPA-PSK SAE" in c for c in scalls),
           str(scalls))
+
+    # Jamaica round 2: M4 sent, then disconnect to SCANNING.
+    rc, out = connect("m4-ladder", iw_mode="256")
+    mcalls = read_calls()
+    check("m4 disconnect ladder connects on PMF-on rung",
+          rc == 0 and "connected: Jamaica" in out, out)
+    check("m4 disconnect walks three rungs",
+          sum("select_network" in c for c in mcalls) == 3,
+          str(mcalls))
+    check("m4 ladder rung 2 plain, rung 3 PMF on, both CCMP",
+          "ladder step 2 of 3" in out and "PMF off" in out
+          and "ladder step 3 of 3" in out and "PMF on" in out
+          and not any("GCMP" in c or "256" in c for c in mcalls),
+          out + str(mcalls))
+
+    rc, out = connect("m4-fails", iw_mode="256")
+    mcalls = read_calls()
+    check("m4 disconnect all rungs fail", rc != 0, out)
+    check("m4 final report names disconnect reason 7",
+          "disconnected after message 4" in out
+          and "disconnect reason 7" in out
+          and "password was accepted" in out, out)
+    check("m4 fails walked three rungs then restored rung 1",
+          sum("select_network" in c for c in mcalls) == 3
+          and mcalls[-1] == "save_config"
+          and any("key_mgmt WPA-PSK SAE" in c
+                  for c in mcalls[-8:]), str(mcalls))
+
+    # Stored PSK without sae_password: plain -> PMF-on ladder.
+    rc, out = connect("stored-psk-m3", psk=None)
+    scalls = read_calls()
+    check("stored-psk-m3 connects on PMF-on rung",
+          rc == 0 and "connected: Jamaica" in out, out)
+    check("stored-psk-m3 ladder is two rungs, never SAE",
+          sum("select_network" in c for c in scalls) == 2
+          and not any("SAE" in c for c in scalls)
+          and "ladder step 2 of 2" in out, out + str(scalls))
 
     # E5: wired renew validates the named interface.
     rc, out = run_cli(["net", "wired", "renew", "wlan0"])
@@ -650,6 +741,24 @@ def main():
               and "scan" not in read_calls(), out + str(read_calls()))
     rc, out = run_cli(["net", "wifi", "scan"], extra_env=scan_env)
     check("released scan lock lets the scan run",
+          rc == 0 and "Jamaica" in out, out)
+
+    connect_lock_path = os.path.join(lock_dir,
+                                     "sevyn-wifi-connect.lock")
+    with open(connect_lock_path, "w") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        rc, out = run_cli(["net", "wifi", "scan"],
+                          extra_env=scan_env)
+        check("scan deferred while connect lock held",
+              rc != 0 and "deferred" in out
+              and "scan" not in read_calls(),
+              out + str(read_calls()))
+        rc, out = connect("wpa2")
+        check("second connect fails fast while lock held",
+              rc != 0 and "connect already in progress" in out,
+              out)
+    rc, out = run_cli(["net", "wifi", "scan"], extra_env=scan_env)
+    check("released connect lock lets the scan run",
           rc == 0 and "Jamaica" in out, out)
 
     if FAILURES:
