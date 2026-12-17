@@ -564,6 +564,77 @@ def s_airplay(d, w):
                         outline=255, width=2 * s)
 
 
+# Control Center glyphs (Slice 2, mockup cc tiles + footer + sliders):
+# drawn in 20x20 space like the tray symbols. White on the accent /
+# muted tile disc; dark variants for the footer buttons on light
+# surfaces (DARK_APP_SYMBOLS below).
+def s_bluetooth(d, w):
+    # The Bluetooth rune: vertical stem with two triangles.
+    s = SS
+    d.line([(7 * s, 3 * s), (13 * s, 7 * s), (7 * s, 10 * s),
+            (13 * s, 13 * s), (7 * s, 17 * s)], fill=255, width=2 * s,
+           joint="curve")
+    d.line([(7 * s, 3 * s), (7 * s, 17 * s)], fill=255, width=2 * s)
+
+
+def s_airplane(d, w):
+    # Plane silhouette, nose up (the mockup's i-plane shape).
+    s = SS
+    d.polygon(
+        [(10 * s, 2 * s), (12 * s, 4 * s), (12 * s, 8 * s),
+         (18 * s, 12 * s), (18 * s, 14 * s), (12 * s, 12.5 * s),
+         (12 * s, 16 * s), (14 * s, 18 * s), (14 * s, 19 * s),
+         (10 * s, 18 * s), (6 * s, 19 * s), (6 * s, 18 * s),
+         (8 * s, 16 * s), (8 * s, 12.5 * s), (2 * s, 14 * s),
+         (2 * s, 12 * s), (8 * s, 8 * s), (8 * s, 4 * s)],
+        fill=255,
+    )
+
+
+def s_sun(d, w):
+    # Disc + eight rays (brightness / Light segment).
+    import math
+    s = SS
+    d.ellipse([(7 * s, 7 * s), (13 * s, 13 * s)], fill=255)
+    for k in range(8):
+        a = k * math.pi / 4
+        x0, y0 = 10 + 4.6 * math.cos(a), 10 + 4.6 * math.sin(a)
+        x1, y1 = 10 + 6.8 * math.cos(a), 10 + 6.8 * math.sin(a)
+        d.line([(x0 * s, y0 * s), (x1 * s, y1 * s)], fill=255, width=2 * s)
+
+
+def s_lock(d, w):
+    # Shackle arc + body + keyhole dot.
+    s = SS
+    d.arc([(6 * s, 2 * s), (14 * s, 12 * s)], 180, 360, fill=255, width=2 * s)
+    d.line([(6 * s, 7 * s), (6 * s, 10 * s)], fill=255, width=2 * s)
+    d.line([(14 * s, 7 * s), (14 * s, 10 * s)], fill=255, width=2 * s)
+    d.rounded_rectangle([(4 * s, 9 * s), (16 * s, 18 * s)], radius=2 * s,
+                        fill=255)
+    d.ellipse([(9 * s, 12 * s), (11 * s, 14 * s)], fill=0)
+
+
+def s_gear(d, w):
+    # Ring + hub + eight teeth (Settings).
+    import math
+    s = SS
+    for k in range(8):
+        a = k * math.pi / 4
+        x0, y0 = 10 + 5.2 * math.cos(a), 10 + 5.2 * math.sin(a)
+        x1, y1 = 10 + 7.6 * math.cos(a), 10 + 7.6 * math.sin(a)
+        d.line([(x0 * s, y0 * s), (x1 * s, y1 * s)], fill=255,
+               width=int(2.6 * s))
+    d.ellipse([(4.5 * s, 4.5 * s), (15.5 * s, 15.5 * s)], fill=255)
+    d.ellipse([(7.5 * s, 7.5 * s), (12.5 * s, 12.5 * s)], fill=0)
+
+
+def s_power(d, w):
+    # Arc open at the top + stem.
+    s = SS
+    d.arc([(4 * s, 4 * s), (16 * s, 16 * s)], 300, 240, fill=255, width=2 * s)
+    d.line([(10 * s, 2 * s), (10 * s, 9 * s)], fill=255, width=2 * s)
+
+
 SYMBOLS = {
     # name -> (width, height, draw fn)
     "close": (16, 16, s_close),
@@ -590,6 +661,12 @@ SYMBOLS = {
     "airplay": (20, 20, s_airplay),
     "bell": (20, 20, s_bell),
     "moon": (20, 20, s_moon),
+    "bluetooth": (20, 20, s_bluetooth),
+    "airplane": (20, 20, s_airplane),
+    "sun": (20, 20, s_sun),
+    "lock": (20, 20, s_lock),
+    "gear": (20, 20, s_gear),
+    "power": (20, 20, s_power),
 }
 
 # Tray symbols that also appear on the light top bar (surface (i)):
@@ -615,6 +692,12 @@ DARK_APP_SYMBOLS = (
     "bolt",
     "search",
     "airplay",
+    "bluetooth",
+    "airplane",
+    "sun",
+    "lock",
+    "gear",
+    "power",
 )
 
 

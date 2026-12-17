@@ -1,7 +1,12 @@
 // SevynOS v2 — Control Center (polish surface (i), manifest §4a).
 //
 // A panel, not a menu: it hangs off the control icon at the bar's
-// right end (top 40, right 16, 320 wide). Live: the mode
+// right end (top 40, right 16, 320 wide). Slice 2 (RN shell
+// mockups): the panel is the mockup's shape — title, Light/Dark
+// segmented, a 2x2 tile grid (Wi-Fi / Bluetooth / Focus /
+// Airplane), Brightness + Volume sliders, Battery, the six-accent
+// picker, and a Lock / Settings / Power footer. Every control is
+// wired to its real verb (below); nothing is faked. Live: the mode
 // segmented control (light/dark), the volume slider, the
 // brightness slider (gap unit 26 — statusd owns the backlight;
 // when the status key reads "unknown" there is no backlight on
@@ -10,8 +15,16 @@
 // reads statusd's `bluetooth` key, which the CLI announces on
 // every power/status call — opening the panel re-reads
 // `sevyn bt status` so a change made in Settings shows here).
-// Wi-Fi is a status row only (statusd's wifi is read-only — no
-// toggle).
+// The Wi-Fi tile is a real toggle too (`sevyn net wifi on|off`);
+// its state is read from `sevyn net wifi status` on open (the
+// statusd `wifi` key only says associated-or-not, not radio
+// on/off) and shows the SSID when associated. Airplane Mode has
+// no single verb — it composes the two radio verbs, saving each
+// radio's prior state in statusd keys (`airplane`,
+// `airplane.wifi`, `airplane.bluetooth`) so disengaging restores
+// exactly what was on; manually re-enabling a radio disengages
+// it (control-center-model.ts). The accent picker writes the
+// `accent` setting through the shell (live retheme, like mode).
 //
 // Volume is TWO writes on release, because the two halves are
 // separate daemons and neither updates the other:
@@ -43,7 +56,7 @@
 // overlay while open, and menus are closed then), or the icon.
 
 import * as React from "react";
-import { View, Text, Pressable } from "./host";
+import { View, Text, Pressable, Image } from "./host";
 import { tokens } from "../../rn/renderer/tokens";
 import { resolveAccent, typeStyle } from "./theme";
 import {
@@ -58,6 +71,15 @@ import {
 } from "../../rn/renderer/sevyn-renderer";
 import { SevynAudio } from "../../rn/renderer/sevyn-audio";
 import { parseShortcutBindings, type ShortcutBinding } from "./genesis-shell";
+import { symbolPath } from "./icons";
+import { parseWifiStatus } from "./wifi-menu";
+import {
+  CC_ACCENTS,
+  airplanePlan,
+  focusTileLabel,
+  wifiTileLabel,
+  type RadioStates,
+} from "./control-center-model";
 
 export type ShellMode = "dark" | "light";
 
@@ -69,6 +91,16 @@ export interface ControlCenterProps {
   mode: ShellMode;
   accent: string;
   onModeChange(next: ShellMode): void;
+  // Accent picker: the shell persists `accent` + pushes
+  // settings.changed so the whole shell rethemes live (the mode
+  // path's shape).
+  onAccentChange(name: string): void;
+  // Footer (mockup): Lock / Settings / Power. Power is confirmed
+  // inline in the panel before onPower runs — a stray tap must
+  // never power the machine off.
+  onLock(): void;
+  onSettings(): void;
+  onPower(): void;
   onClose(): void;
 }
 
@@ -81,6 +113,9 @@ type CcStatus = {
   bluetooth?: string;
   brightness?: string;
   "notifications.focus"?: string;
+  airplane?: string;
+  "airplane.wifi"?: string;
+  "airplane.bluetooth"?: string;
 };
 
 export function parseVolume(v: string | undefined): number {
@@ -145,10 +180,7 @@ export function batteryStatusLabel(status: CcStatus): string {
   return parts.join(" · ");
 }
 
-function wifiStatusLabel(v: string | undefined): string {
-  if (v == null || v === "" || v === "unknown") return "Offline";
-  return v === "on" ? "Connected" : "Offline";
-}
+type WifiRadio = "on" | "off" | "unavailable" | "unknown";
 
 // Slider geometry (manifest §4a + tokens.controlCenter). The panel
 // is 320 wide with a 1px edge ring and 12px padding, so the content
@@ -271,12 +303,12 @@ export function ControlCenter(props: ControlCenterProps): React.ReactElement {
     };
   }, []);
 
-  function toggleBluetooth(): void {
-    if (btBusy) return;
-    const next = !btOn;
+  // One Bluetooth power command with the optimistic knob + honest
+  // fallback. Resolves true when the radio took the state.
+  function setBluetooth(next: boolean): Promise<boolean> {
     setBtOverride(next);
     setBtBusy(true);
-    void Sevyn.execAsync("sevyn bt power " + (next ? "on" : "off")).then((raw) => {
+    return Sevyn.execAsync("sevyn bt power " + (next ? "on" : "off")).then((raw) => {
       setBtBusy(false);
       const code = parseInt(raw.split("\n")[0], 10);
       if (code !== 0) {
@@ -285,6 +317,108 @@ export function ControlCenter(props: ControlCenterProps): React.ReactElement {
         // radio is not in.
         setBtOverride(null);
         Sevyn.log("control-center: sevyn bt power exited " + code);
+        return false;
+      }
+      return true;
+    });
+  }
+  function toggleBluetooth(): void {
+    if (btBusy || radioBusy) return;
+    const next = !btOn;
+    void setBluetooth(next).then((ok) => {
+      // Manually re-enabling a radio disengages Airplane Mode
+      // (the mockup's setBt(true) clears state.plane).
+      if (ok && next && airplaneOn) Sevyn.setStatus("airplane", "off");
+    });
+  }
+
+  // Wi-Fi tile: radio state + SSID from `sevyn net wifi status`
+  // on open (the statusd key cannot distinguish radio-off from
+  // unassociated). "unavailable" = no wireless interface (the
+  // verb exits non-zero); the tile then shows it and does not
+  // pretend to toggle.
+  const [wifiRadio, setWifiRadio] = React.useState<WifiRadio>("unknown");
+  const [wifiSsid, setWifiSsid] = React.useState<string | null>(null);
+  const [wifiBusy, setWifiBusy] = React.useState(false);
+  const refreshWifi = React.useCallback((): Promise<void> => {
+    return Sevyn.execAsync("sevyn net wifi status").then((raw) => {
+      const code = parseInt(raw.split("\n")[0], 10);
+      if (code !== 0) {
+        setWifiRadio("unavailable");
+        setWifiSsid(null);
+        return;
+      }
+      const parsed = parseWifiStatus(raw);
+      setWifiRadio(parsed.radioOn ? "on" : "off");
+      setWifiSsid(parsed.currentSsid);
+    });
+  }, []);
+  React.useEffect(() => {
+    void refreshWifi();
+  }, [refreshWifi]);
+
+  function setWifi(next: boolean): Promise<boolean> {
+    setWifiBusy(true);
+    // Optimistic tile; the refresh after the verb is the truth.
+    setWifiRadio(next ? "on" : "off");
+    if (!next) setWifiSsid(null);
+    return Sevyn.execAsync("sevyn net wifi " + (next ? "on" : "off")).then((raw) => {
+      setWifiBusy(false);
+      const code = parseInt(raw.split("\n")[0], 10);
+      if (code !== 0) {
+        Sevyn.log("control-center: sevyn net wifi exited " + code);
+      }
+      void refreshWifi();
+      return code === 0;
+    });
+  }
+  function toggleWifi(): void {
+    if (wifiBusy || radioBusy || wifiRadio === "unavailable") return;
+    const next = wifiRadio !== "on";
+    void setWifi(next).then((ok) => {
+      if (ok && next && airplaneOn) Sevyn.setStatus("airplane", "off");
+    });
+  }
+
+  // Airplane Mode: composed from the two radio verbs; the prior
+  // state persists in statusd so closing the panel (or rebooting
+  // the shell) does not forget what to restore.
+  const airplaneOn = status.airplane === "on";
+  const [radioBusy, setRadioBusy] = React.useState(false);
+  const [powerConfirm, setPowerConfirm] = React.useState(false);
+  function toggleAirplane(): void {
+    if (radioBusy || wifiBusy || btBusy) return;
+    const current: RadioStates = {
+      wifiOn: wifiRadio === "on",
+      bluetoothOn: btOn,
+    };
+    const saved: RadioStates | null =
+      status["airplane.wifi"] != null || status["airplane.bluetooth"] != null
+        ? {
+            wifiOn: status["airplane.wifi"] === "on",
+            bluetoothOn: status["airplane.bluetooth"] === "on",
+          }
+        : null;
+    const plan = airplanePlan(!airplaneOn, current, saved);
+    setRadioBusy(true);
+    const jobs: Promise<boolean>[] = [];
+    if (plan.wifi) jobs.push(setWifi(plan.wifi === "on"));
+    if (plan.bluetooth) jobs.push(setBluetooth(plan.bluetooth === "on"));
+    void Promise.all(jobs).then((results) => {
+      setRadioBusy(false);
+      if (results.every(Boolean)) {
+        if (plan.savePrior) {
+          Sevyn.setStatus("airplane.wifi", plan.savePrior.wifiOn ? "on" : "off");
+          Sevyn.setStatus(
+            "airplane.bluetooth",
+            plan.savePrior.bluetoothOn ? "on" : "off",
+          );
+        }
+        Sevyn.setStatus("airplane", airplaneOn ? "off" : "on");
+      } else {
+        // A radio refused: do not claim Airplane changed state.
+        Sevyn.log("control-center: airplane toggle partially failed");
+        void refreshWifi();
       }
     });
   }
@@ -400,6 +534,113 @@ export function ControlCenter(props: ControlCenterProps): React.ReactElement {
 
   const rowGap = { marginTop: CC.rowGap };
 
+  // One 2x2 tile (mockup .cc-tile): 52 high, radius 12, the 32px
+  // icon disc in the accent fill when on / muted when off (the
+  // white glyph reads on both), label + state line.
+  function tile(
+    testID: string,
+    symbol: string,
+    label: string,
+    state: string,
+    on: boolean,
+    onPress: () => void,
+  ): React.ReactElement {
+    return (
+      <Pressable
+        testID={testID}
+        onPress={onPress}
+        style={{
+          flex: 1,
+          height: 52,
+          borderRadius: 12,
+          backgroundColor: palette.sunken,
+          flexDirection: "row",
+          alignItems: "center",
+          paddingLeft: 10,
+          paddingRight: 10,
+        }}
+      >
+        <View
+          style={{
+            width: 32,
+            height: 32,
+            borderRadius: 16,
+            backgroundColor: on ? accentFill : palette.textMuted,
+            justifyContent: "center",
+            alignItems: "center",
+          }}
+        >
+          <Image
+            source={symbolPath(symbol)}
+            style={{ width: 18, height: symbol === "wifi" ? 13 : 18 }}
+          />
+        </View>
+        <View style={{ flex: 1, marginLeft: 10 }}>
+          <Text
+            style={{
+              fontSize: 13,
+              fontWeight: "bold",
+              color: palette.textPrimary,
+            }}
+          >
+            {label}
+          </Text>
+          <Text
+            testID={testID + "-state"}
+            style={{ fontSize: 12, color: palette.textSecondary }}
+          >
+            {state}
+          </Text>
+        </View>
+      </Pressable>
+    );
+  }
+
+  // One footer button (mockup .cc-foot): 40 high, glyph + label.
+  // The glyph is the white symbol on dark, the dark variant on
+  // light (the tray-symbol rule).
+  function footerButton(
+    testID: string,
+    symbol: string,
+    label: string,
+    onPress: () => void,
+  ): React.ReactElement {
+    return (
+      <Pressable
+        testID={testID}
+        onPress={onPress}
+        style={{
+          flex: 1,
+          height: 40,
+          borderRadius: 8,
+          backgroundColor: palette.sunken,
+          flexDirection: "row",
+          justifyContent: "center",
+          alignItems: "center",
+        }}
+      >
+        <Image
+          source={
+            mode === "light"
+              ? symbolPath(symbol).replace("/symbols/", "/symbols-dark/")
+              : symbolPath(symbol)
+          }
+          style={{ width: 15, height: 15 }}
+        />
+        <Text
+          style={{
+            marginLeft: 6,
+            fontSize: 13,
+            fontWeight: "bold",
+            color: palette.textPrimary,
+          }}
+        >
+          {label}
+        </Text>
+      </Pressable>
+    );
+  }
+
   return (
     <React.Fragment>
       {/* Backdrop: click-away dismisses. The panel itself is a
@@ -446,6 +687,17 @@ export function ControlCenter(props: ControlCenterProps): React.ReactElement {
             padding: CC.padding,
           }}
         >
+          {/* Title (mockup h3). */}
+          <Text
+            style={{
+              fontSize: 14,
+              fontWeight: "bold",
+              color: palette.textPrimary,
+              marginBottom: CC.rowGap,
+            }}
+          >
+            Control Center
+          </Text>
           {/* Appearance: Light / Dark segmented, 32 high. The
               container is the sunken well; the active segment is
               the raised surface. */}
@@ -469,12 +721,24 @@ export function ControlCenter(props: ControlCenterProps): React.ReactElement {
                   }}
                   style={{
                     flex: 1,
+                    flexDirection: "row",
                     justifyContent: "center",
                     alignItems: "center",
                     borderRadius: tokens.radii.button,
                     backgroundColor: active ? palette.elevated : "transparent",
                   }}
                 >
+                  <Image
+                    source={
+                      mode === "light"
+                        ? symbolPath(m === "light" ? "sun" : "moon").replace(
+                            "/symbols/",
+                            "/symbols-dark/",
+                          )
+                        : symbolPath(m === "light" ? "sun" : "moon")
+                    }
+                    style={{ width: 14, height: 14, marginRight: 6 }}
+                  />
                   <Text
                     style={{
                       ...typeStyle("body"),
@@ -489,121 +753,51 @@ export function ControlCenter(props: ControlCenterProps): React.ReactElement {
             })}
           </View>
 
-          {/* Volume slider row, 56 high. The Pressable is the
-              track's hit area (full row height, track width);
-              press arms the drag, moves update it, release
-              commits both backend writes. */}
-          <View
-            style={{
-              ...rowGap,
-              flexDirection: "row",
-              alignItems: "center",
-              height: CC.sliderRowHeight,
-            }}
-          >
-            <Text
-              style={{
-                width: LABEL_W,
-                ...typeStyle("body"),
-                color: palette.textPrimary,
-              }}
-            >
-              Volume
-            </Text>
-            <Pressable
-              testID="cc-volume-slider"
-              onPress={onVolumePress}
-              style={{
-                flex: 1,
-                height: CC.sliderRowHeight,
-                justifyContent: "center",
-                marginLeft: ROW_GAP,
-              }}
-            >
-              <View
-                style={{
-                  height: CC.sliderTrackHeight,
-                  borderRadius: 2,
-                  backgroundColor: palette.border,
-                }}
-              />
-              <View
-                style={{
-                  position: "absolute",
-                  left: 0,
-                  top: TRACK_TOP,
-                  width: fillWidth,
-                  height: CC.sliderTrackHeight,
-                  borderRadius: 2,
-                  backgroundColor: accentFill,
-                }}
-              />
-              <View
-                style={{
-                  position: "absolute",
-                  left: knobLeft,
-                  top: KNOB_TOP,
-                  width: CC.sliderKnob,
-                  height: CC.sliderKnob,
-                  borderRadius: CC.sliderKnob / 2,
-                  backgroundColor: palette.textPrimary,
-                }}
-              />
-            </Pressable>
-            <Text
-              testID="cc-volume-value"
-              style={{
-                width: PCT_W,
-                marginLeft: ROW_GAP,
-                ...typeStyle("body"),
-                color: palette.textSecondary,
-                textAlign: "right",
-              }}
-            >
-              {shownValue + "%"}
-            </Text>
+          {/* 2x2 tile grid (mockup .cc-grid/.cc-tile): 52 high,
+              radius 12, 32px icon disc in the accent when on and
+              muted when off, label + state line. Each tile is the
+              real toggle for its verb (see the state logic above). */}
+          <View style={{ ...rowGap, flexDirection: "row" }}>
+            {tile(
+              "cc-wifi-toggle",
+              "wifi",
+              "Wi-Fi",
+              wifiTileLabel(wifiRadio, wifiSsid),
+              wifiRadio === "on",
+              toggleWifi,
+            )}
+            <View style={{ width: CC.rowGap }} />
+            {tile(
+              "cc-bluetooth-toggle",
+              "bluetooth",
+              "Bluetooth",
+              btOn ? "On" : "Off",
+              btOn,
+              toggleBluetooth,
+            )}
           </View>
-
-          {/* Wi-Fi status row, 44 high. Status only — statusd's
-              wifi is read-only, so there is no toggle. */}
-          <View
-            style={{
-              ...rowGap,
-              flexDirection: "row",
-              alignItems: "center",
-              height: CC.toggleRowHeight,
-            }}
-          >
-            <Text style={{ flex: 1, ...typeStyle("body"), color: palette.textPrimary }}>
-              Wi-Fi
-            </Text>
-            <Text
-              testID="cc-wifi-status"
-              style={{ ...typeStyle("body"), color: palette.textSecondary }}
-            >
-              {wifiStatusLabel(status.wifi)}
-            </Text>
-          </View>
-
-          {/* Battery status row, 44 high. Status only — the
-              detail (health, time) lives in Settings → Power. */}
-          <View
-            style={{
-              ...rowGap,
-              flexDirection: "row",
-              alignItems: "center",
-              height: CC.toggleRowHeight,
-            }}
-          >
-            <Text style={{ flex: 1, ...typeStyle("body"), color: palette.textPrimary }}>
-              Battery
-            </Text>
-            <Text
-              testID="cc-battery-status"
-              style={{ ...typeStyle("body"), color: palette.textSecondary }}
-            >
-              {batteryStatusLabel(status)}
-            </Text>
+          <View style={{ ...rowGap, flexDirection: "row" }}>
+            {tile(
+              "cc-focus-toggle",
+              "moon",
+              "Focus",
+              focusTileLabel(status["notifications.focus"] === "on"),
+              status["notifications.focus"] === "on",
+              () =>
+                Sevyn.setStatus(
+                  "notifications.focus",
+                  status["notifications.focus"] === "on" ? "off" : "on",
+                ),
+            )}
+            <View style={{ width: CC.rowGap }} />
+            {tile(
+              "cc-airplane-toggle",
+              "airplane",
+              "Airplane",
+              airplaneOn ? "On" : "Off",
+              airplaneOn,
+              toggleAirplane,
+            )}
           </View>
 
           {/* Brightness slider (gap unit 26): the volume row's
@@ -725,59 +919,83 @@ export function ControlCenter(props: ControlCenterProps): React.ReactElement {
             </Text>
           </View>
 
-          {/* Bluetooth: live toggle. Pressing runs
-              `sevyn bt power on|off`; the knob follows the tap
-              optimistically and falls back to statusd's truth
-              if the CLI refuses (no adapter). */}
+          {/* Volume slider row, 56 high. The Pressable is the
+              track's hit area (full row height, track width);
+              press arms the drag, moves update it, release
+              commits both backend writes. */}
           <View
             style={{
               ...rowGap,
               flexDirection: "row",
               alignItems: "center",
-              height: CC.toggleRowHeight,
+              height: CC.sliderRowHeight,
             }}
           >
-            <Text style={{ flex: 1, ...typeStyle("body"), color: palette.textPrimary }}>
-              Bluetooth
-            </Text>
             <Text
-              testID="cc-bluetooth-status"
               style={{
+                width: LABEL_W,
                 ...typeStyle("body"),
-                color: palette.textSecondary,
-                marginRight: 8,
+                color: palette.textPrimary,
               }}
             >
-              {btOn ? "On" : "Off"}
+              Volume
             </Text>
             <Pressable
-              testID="cc-bluetooth-toggle"
-              onPress={toggleBluetooth}
+              testID="cc-volume-slider"
+              onPress={onVolumePress}
               style={{
-                width: CC.toggleWidth,
-                height: CC.toggleHeight,
-                borderRadius: CC.toggleHeight / 2,
-                backgroundColor: btOn ? accentFill : palette.border,
+                flex: 1,
+                height: CC.sliderRowHeight,
                 justifyContent: "center",
+                marginLeft: ROW_GAP,
               }}
             >
               <View
                 style={{
-                  width: CC.toggleKnob,
-                  height: CC.toggleKnob,
-                  borderRadius: CC.toggleKnob / 2,
+                  height: CC.sliderTrackHeight,
+                  borderRadius: 2,
+                  backgroundColor: palette.border,
+                }}
+              />
+              <View
+                style={{
+                  position: "absolute",
+                  left: 0,
+                  top: TRACK_TOP,
+                  width: fillWidth,
+                  height: CC.sliderTrackHeight,
+                  borderRadius: 2,
+                  backgroundColor: accentFill,
+                }}
+              />
+              <View
+                style={{
+                  position: "absolute",
+                  left: knobLeft,
+                  top: KNOB_TOP,
+                  width: CC.sliderKnob,
+                  height: CC.sliderKnob,
+                  borderRadius: CC.sliderKnob / 2,
                   backgroundColor: palette.textPrimary,
-                  marginLeft: btOn ? CC.toggleWidth - CC.toggleKnob - 2 : 2,
                 }}
               />
             </Pressable>
+            <Text
+              testID="cc-volume-value"
+              style={{
+                width: PCT_W,
+                marginLeft: ROW_GAP,
+                ...typeStyle("body"),
+                color: palette.textSecondary,
+                textAlign: "right",
+              }}
+            >
+              {shownValue + "%"}
+            </Text>
           </View>
-          {/* Focus (gap unit 29): the quick-settings tile macOS
-              parity expects. The overlay owns the notification
-              store; this writes `notifications.focus` as a command
-              and the overlay adopts + persists it (the tray moon /
-              Center / Settings path). The row reads the status
-              snapshot, so every toggle surface agrees. */}
+
+          {/* Battery status row, 44 high. Status only — the
+              detail (health, time) lives in Settings → Power. */}
           <View
             style={{
               ...rowGap,
@@ -787,49 +1005,79 @@ export function ControlCenter(props: ControlCenterProps): React.ReactElement {
             }}
           >
             <Text style={{ flex: 1, ...typeStyle("body"), color: palette.textPrimary }}>
-              Focus
+              Battery
             </Text>
             <Text
-              testID="cc-focus-status"
+              testID="cc-battery-status"
+              style={{ ...typeStyle("body"), color: palette.textSecondary }}
+            >
+              {batteryStatusLabel(status)}
+            </Text>
+          </View>
+
+          {/* Accent picker (mockup .accent-row): the six token
+              accents as 28px swatches; the selected one carries
+              the ring. Picking rethemes the whole shell live via
+              the shell's onAccentChange (settings + push). */}
+          <View style={{ ...rowGap }}>
+            <View style={{ flexDirection: "row", alignItems: "center" }}>
+              <Text
+                style={{
+                  flex: 1,
+                  ...typeStyle("body"),
+                  fontWeight: "bold",
+                  color: palette.textPrimary,
+                }}
+              >
+                Accent
+              </Text>
+              <Text style={{ fontSize: 12, color: palette.textSecondary }}>
+                selection · toggles · AI
+              </Text>
+            </View>
+            <View
               style={{
-                ...typeStyle("body"),
-                color: palette.textSecondary,
-                marginRight: 8,
+                flexDirection: "row",
+                alignItems: "center",
+                marginTop: CC.rowGap,
               }}
             >
-              {status["notifications.focus"] === "on" ? "On" : "Off"}
-            </Text>
-            <Pressable
-              testID="cc-focus-toggle"
-              onPress={() => {
-                Sevyn.setStatus(
-                  "notifications.focus",
-                  status["notifications.focus"] === "on" ? "off" : "on",
+              {CC_ACCENTS.map((name, i) => {
+                const fill = resolveAccent(name, mode).fill;
+                const selected = resolveAccent(accent, mode).name === name;
+                return (
+                  <Pressable
+                    key={name}
+                    testID={"cc-accent-" + name}
+                    onPress={() => props.onAccentChange(name)}
+                    style={{
+                      width: 28,
+                      height: 28,
+                      borderRadius: 14,
+                      marginLeft: i === 0 ? 0 : 10,
+                      backgroundColor: fill,
+                      borderWidth: selected ? 2 : 0,
+                      borderColor: palette.textPrimary,
+                      justifyContent: "center",
+                      alignItems: "center",
+                    }}
+                  >
+                    {selected ? (
+                      <View
+                        style={{
+                          width: 8,
+                          height: 8,
+                          borderRadius: 4,
+                          backgroundColor: resolveAccent(name, mode).onFill,
+                        }}
+                      />
+                    ) : null}
+                  </Pressable>
                 );
-              }}
-              style={{
-                width: CC.toggleWidth,
-                height: CC.toggleHeight,
-                borderRadius: CC.toggleHeight / 2,
-                backgroundColor:
-                  status["notifications.focus"] === "on" ? accentFill : palette.border,
-                justifyContent: "center",
-              }}
-            >
-              <View
-                style={{
-                  width: CC.toggleKnob,
-                  height: CC.toggleKnob,
-                  borderRadius: CC.toggleKnob / 2,
-                  backgroundColor: palette.textPrimary,
-                  marginLeft:
-                    status["notifications.focus"] === "on"
-                      ? CC.toggleWidth - CC.toggleKnob - 2
-                      : 2,
-                }}
-              />
-            </Pressable>
+              })}
+            </View>
           </View>
+
           {/* Global shortcuts: live app bindings + revoke (the
               consent surface — see the state comment above). */}
           <View style={{ ...rowGap }}>
@@ -880,6 +1128,82 @@ export function ControlCenter(props: ControlCenterProps): React.ReactElement {
               ))
             )}
           </View>
+          {/* Footer (mockup .cc-foot): Lock / Settings / Power.
+              Power asks inline first — the mockup's confirm
+              dialog, kept in-panel so a stray tap can never
+              power the machine off. */}
+          {powerConfirm ? (
+            <View style={{ ...rowGap, flexDirection: "row", alignItems: "center" }}>
+              <Text
+                style={{
+                  flex: 1,
+                  ...typeStyle("body"),
+                  color: palette.textPrimary,
+                }}
+              >
+                Shut down?
+              </Text>
+              <Pressable
+                testID="cc-power-cancel"
+                onPress={() => setPowerConfirm(false)}
+                style={{
+                  height: 40,
+                  paddingLeft: 12,
+                  paddingRight: 12,
+                  borderRadius: 8,
+                  backgroundColor: palette.sunken,
+                  justifyContent: "center",
+                  alignItems: "center",
+                }}
+              >
+                <Text style={{ ...typeStyle("body"), color: palette.textPrimary }}>
+                  Cancel
+                </Text>
+              </Pressable>
+              <Pressable
+                testID="cc-power-confirm"
+                onPress={() => {
+                  setPowerConfirm(false);
+                  props.onClose();
+                  props.onPower();
+                }}
+                style={{
+                  height: 40,
+                  marginLeft: CC.rowGap,
+                  paddingLeft: 12,
+                  paddingRight: 12,
+                  borderRadius: 8,
+                  backgroundColor: tokens.color.danger[mode],
+                  justifyContent: "center",
+                  alignItems: "center",
+                }}
+              >
+                <Text
+                  style={{
+                    ...typeStyle("body"),
+                    fontWeight: "bold",
+                    color: "#ffffff",
+                  }}
+                >
+                  Shut Down
+                </Text>
+              </Pressable>
+            </View>
+          ) : (
+            <View style={{ ...rowGap, flexDirection: "row" }}>
+              {footerButton("cc-lock", "lock", "Lock", () => {
+                props.onClose();
+                props.onLock();
+              })}
+              <View style={{ width: CC.rowGap }} />
+              {footerButton("cc-settings", "gear", "Settings", () => {
+                props.onClose();
+                props.onSettings();
+              })}
+              <View style={{ width: CC.rowGap }} />
+              {footerButton("cc-power", "power", "Power…", () => setPowerConfirm(true))}
+            </View>
+          )}
         </Pressable>
       </View>
     </React.Fragment>

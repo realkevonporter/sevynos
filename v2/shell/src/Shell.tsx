@@ -861,6 +861,15 @@ export function Shell(): React.ReactElement {
     setModeTick((t) => t + 1);
   }
 
+  // Accent (Slice 2 Control Center picker): same shape as mode —
+  // persist the setting, push settings.changed so the shell and
+  // apps retheme live, and tick so this render re-reads it.
+  function onAccentChange(name: string): void {
+    Sevyn.exec("sevyn settings set accent " + name);
+    Sevyn.setStatus("settings.changed", "accent=" + name + ":" + Date.now());
+    setModeTick((t) => t + 1);
+  }
+
   // Active-app name for the top bar (M5): the focused app's
   // display name from the app list; the window title when the app
   // id is not a known app; null on the desktop (no focused
@@ -1473,8 +1482,7 @@ export function Shell(): React.ReactElement {
             while (nl >= 0) {
               const t = pending.slice(0, nl).trim();
               pending = pending.slice(nl + 1);
-              if (t.startsWith("note:"))
-                setWifiMessage(t.slice("note:".length).trim());
+              if (t.startsWith("note:")) setWifiMessage(t.slice("note:".length).trim());
               nl = pending.indexOf("\n");
             }
           })
@@ -1704,6 +1712,10 @@ export function Shell(): React.ReactElement {
               mode={mode}
               accent={accent}
               onModeChange={onModeChange}
+              onAccentChange={onAccentChange}
+              onLock={() => dispatchSystemAction(SYSTEM_MENU_ITEMS.lock)}
+              onSettings={() => dispatchSystemAction(SYSTEM_MENU_ITEMS.settings)}
+              onPower={() => dispatchSystemAction(SYSTEM_MENU_ITEMS.shutdown)}
               onClose={() => setControlCenter(false)}
             />
           ) : null}

@@ -21,6 +21,8 @@ export interface NotificationCenterProps {
   focusOn: boolean;
   onToggleFocus(): void;
   onClearAll(): void;
+  // Per-item dismiss (mockup n-x).
+  onDismissItem(item: NotificationItem): void;
   onOpenItem(item: NotificationItem): void;
   onClose(): void;
 }
@@ -89,6 +91,20 @@ export function NotificationCenter(props: NotificationCenterProps): React.ReactE
           {item.body}
         </Text>
       </View>
+      <Pressable
+        testID={"notification-center-dismiss-" + item.id}
+        onPress={() => props.onDismissItem(item)}
+        style={{
+          width: 22,
+          height: 22,
+          borderRadius: 11,
+          marginLeft: 8,
+          justifyContent: "center",
+          alignItems: "center",
+        }}
+      >
+        <Text style={{ fontSize: 13, color: palette.textSecondary }}>×</Text>
+      </Pressable>
     </Pressable>
   );
 

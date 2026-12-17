@@ -840,6 +840,18 @@ const Sevyn = {
       Object.assign({}, a, { permissions: a.permissions.slice() }),
     );
   },
+  // Workspaces (gap unit 34): the host bridge answers the
+  // compositor's workspace list; "" = compositor unreachable,
+  // which hides the indicator (never a guessed "1 / 1").
+  getWorkspaces() {
+    return Sevyn._workspaces || "";
+  },
+  switchWorkspace() {
+    return Sevyn._workspaces || "";
+  },
+  getTilingState() {
+    return "";
+  },
   closeApp() {
     logs.push("CLOSEAPP");
     return true;
