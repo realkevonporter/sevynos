@@ -9,10 +9,11 @@
 // (currentSource = station stream URL).
 
 import * as React from "react";
-import { Pressable, ScrollView, Text, View } from "react-native";
+import { Pressable, ScrollView, Text, TextInput, View } from "react-native";
 import {
   capabilityNote,
   castListCommand,
+  castPairCommand,
   castPauseCommand,
   castPlayCommand,
   castRefreshCommand,
@@ -21,7 +22,10 @@ import {
   castStopCommand,
   castVolumeCommand,
   isCastable,
+  isPinRequiredError,
   kindLabel,
+  needsPinPairing,
+  normalizePin,
   parseCastReply,
   toggleGroupSelection,
 } from "./cast-lib";
@@ -47,6 +51,8 @@ export function CastPicker(props: CastPickerProps): React.ReactElement {
   const [loading, setLoading] = React.useState<boolean>(true);
   const [busy, setBusy] = React.useState<boolean>(false);
   const [error, setError] = React.useState<string>("");
+  const [pinTarget, setPinTarget] = React.useState<CastTarget | null>(null);
+  const [pin, setPin] = React.useState<string>("");
 
   async function refresh(command: string = castListCommand()): Promise<void> {
     setLoading(true);
@@ -73,11 +79,65 @@ export function CastPicker(props: CastPickerProps): React.ReactElement {
     const reply = parseCastReply((await runCliAsync(command)).out);
     if (!reply.ok) {
       setError(reply.error);
+      if (isPinRequiredError(reply.code, reply.error)) {
+        const target = targets.find((t) => selected.includes(t.id) && needsPinPairing(t));
+        if (target) void startPair(target);
+      }
     } else {
       setError("");
       if ("sessions" in reply) setSessions(reply.sessions);
     }
     setBusy(false);
+  }
+
+  // PIN pairing: castd asks the receiver to show a code
+  // (/pair-pin-start) and replies pinRequired; the entry below
+  // then completes pair-setup and credentials persist in castd.
+  async function startPair(target: CastTarget): Promise<void> {
+    setBusy(true);
+    const reply = parseCastReply((await runCliAsync(castPairCommand(target.id))).out);
+    setBusy(false);
+    if (!reply.ok) {
+      setError(reply.error);
+      return;
+    }
+    if ("pinRequired" in reply && reply.pinRequired) {
+      setPinTarget(target);
+      setPin("");
+      setError("");
+    } else {
+      setPinTarget(null);
+      setError("");
+      void refresh();
+    }
+  }
+
+  async function submitPin(): Promise<void> {
+    if (!pinTarget) return;
+    const digits = normalizePin(pin);
+    if (digits === null) {
+      setError("Enter the code shown on " + pinTarget.name + ".");
+      return;
+    }
+    setBusy(true);
+    const reply = parseCastReply(
+      (await runCliAsync(castPairCommand(pinTarget.id, digits))).out,
+    );
+    setBusy(false);
+    if (!reply.ok) {
+      // Wrong PIN stays in the entry so it can be corrected.
+      setError(reply.error);
+      return;
+    }
+    const pairedTarget = pinTarget;
+    setPinTarget(null);
+    setPin("");
+    setError("");
+    if (selected.includes(pairedTarget.id)) {
+      void act(castPlayCommand(selected, currentSource));
+    } else {
+      void refresh();
+    }
   }
 
   function smallButton(
@@ -173,6 +233,23 @@ export function CastPicker(props: CastPickerProps): React.ReactElement {
             {kindLabel(target.kind)}
           </Text>
         </Pressable>
+        {needsPinPairing(target) && !active ? (
+          <View style={{ flexDirection: "row", marginTop: 10 }}>
+            {smallButton(busy ? "Pairing…" : "Pair", () => {
+              void startPair(target);
+            })}
+            <View style={{ width: 8 }} />
+            <Text
+              style={{
+                ...typeStyle("callout"),
+                color: colors.textSecondary,
+                alignSelf: "center",
+              }}
+            >
+              Shows a code on the receiver
+            </Text>
+          </View>
+        ) : null}
         {session && session.state !== "error" ? (
           <View
             style={{
@@ -285,6 +362,64 @@ export function CastPicker(props: CastPickerProps): React.ReactElement {
           >
             {error}
           </Text>
+        ) : null}
+
+        {pinTarget ? (
+          <View
+            style={{
+              borderRadius: 12,
+              borderWidth: 1,
+              borderColor: accentFill,
+              backgroundColor: colors.appBody,
+              padding: 14,
+              marginTop: 14,
+            }}
+          >
+            <Text
+              style={{
+                ...typeStyle("title3"),
+                fontWeight: "600",
+                color: colors.textPrimary,
+              }}
+            >
+              {"Enter the code shown on " + pinTarget.name}
+            </Text>
+            <View style={{ flexDirection: "row", alignItems: "center", marginTop: 10 }}>
+              <TextInput
+                value={pin}
+                onChangeText={setPin}
+                placeholder="0000"
+                keyboardType="number-pad"
+                autoFocus={true}
+                style={{
+                  flex: 1,
+                  height: 36,
+                  borderRadius: 8,
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                  backgroundColor: colors.surface,
+                  color: colors.textPrimary,
+                  paddingLeft: 12,
+                  paddingRight: 12,
+                  fontSize: 18,
+                  letterSpacing: 4,
+                }}
+              />
+              <View style={{ width: 8 }} />
+              {smallButton(
+                busy ? "Pairing…" : "Pair",
+                () => {
+                  void submitPin();
+                },
+                true,
+              )}
+              <View style={{ width: 8 }} />
+              {smallButton("Cancel", () => {
+                setPinTarget(null);
+                setPin("");
+              })}
+            </View>
+          </View>
         ) : null}
 
         <ScrollView style={{ marginTop: 6 }}>

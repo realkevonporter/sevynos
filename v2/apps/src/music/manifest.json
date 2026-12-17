@@ -3,11 +3,8 @@
   "glyph": "M",
   "id": "music",
   "name": "Music",
-  "permissions": [
-    "cli.exec",
-    "status.read"
-  ],
+  "permissions": ["cli.exec", "status.read"],
   "renderer": "fabric",
   "singleInstance": true,
-  "version": "2.1.1"
+  "version": "2.1.2"
 }

@@ -157,6 +157,17 @@ export class SrpClient {
     return bigIntToBytes(v, this.byteLength);
   }
 
+  // Minimal big-endian bytes (no leading zeros). HAP/SRP proof
+  // hashing uses this form for g, A, B and S; PAD() applies only
+  // to the operands of k = H(N | PAD(g)) and u = H(PAD(A) |
+  // PAD(B)). Padding g in H(g) was the GF65 HomePod refusal:
+  // TLV error 2 at M4 on every transient attempt.
+  bytes(v) {
+    if (v === 0n) return Buffer.from([0]);
+    const hex = v.toString(16);
+    return Buffer.from(hex.length % 2 ? "0" + hex : hex, "hex");
+  }
+
   // k = H(N | PAD(g))
   multiplier() {
     return bytesToBigInt(this.digest(this.pad(this.group.n), this.pad(this.group.g)));
@@ -164,7 +175,12 @@ export class SrpClient {
 
   // Given server salt + B, produce { proof (M1), sessionKey (K),
   // verifyM2 }. x = H(salt | H(I ":" P)); u = H(PAD(A) | PAD(B));
-  // S = (B - k*g^x)^(a + u*x); K = H(S).
+  // S = (B - k*g^x)^(a + u*x); K = H(S) with S minimal-byte.
+  // M1 = H(H(N) xor H(g) | H(I) | salt | A | B | K) and
+  // M2 = H(A | M1 | K), all integers minimal-byte (g is the
+  // single byte 0x05), matching srptools/pyatv and other
+  // Apple-accepted senders. Pinned by independent vectors in
+  // test-cast.mjs / test-cast-full.mjs.
   respond(salt, serverPublicKey) {
     const { n, g } = this.group;
     const B = bytesToBigInt(serverPublicKey);
@@ -180,21 +196,20 @@ export class SrpClient {
     const k = this.multiplier();
     const base = (((B - k * modPow(g, x, n)) % n) + n) % n;
     const S = modPow(base, this.a + u * x, n);
-    const K = this.digest(this.pad(S));
-    // M1 = H(H(N) xor H(g) | H(I) | salt | PAD(A) | PAD(B) | K)
-    const hN = this.digest(this.pad(n));
-    const hg = this.digest(this.pad(g));
+    const K = this.digest(this.bytes(S));
+    const hN = this.digest(this.bytes(n));
+    const hg = this.digest(this.bytes(g));
     const xor = Buffer.from(hN.map((b, i) => b ^ hg[i]));
     const proof = this.digest(
       xor,
       this.digest(Buffer.from(this.username, "utf8")),
       salt,
-      this.pad(this.A),
-      this.pad(B),
+      this.bytes(this.A),
+      this.bytes(B),
       K,
     );
     const verifyM2 = (m2) => {
-      const expected = this.digest(this.pad(this.A), proof, K);
+      const expected = this.digest(this.bytes(this.A), proof, K);
       return (
         m2.length === expected.length && crypto.timingSafeEqual(Buffer.from(m2), expected)
       );
@@ -438,12 +453,24 @@ export class HapFraming {
 
 // --- Pair-setup ------------------------------------------------------
 
-function tlvError(tlv, what) {
+function tlvError(tlv, what, { transient = false } = {}) {
   if (tlv.has(HAP_TLV.error)) {
     const code = tlv.get(HAP_TLV.error)[0];
+    // Error 2 means different things per path: on the PIN path
+    // the code was wrong; on the transient path no PIN was
+    // entered, so naming one misleads (GF65 HomePod, 2026-12-17).
+    if (code === 2 && transient) {
+      throw new CastError(
+        "pairing",
+        what +
+          " refused by receiver: transient pairing authentication failed" +
+          " — check the receiver's AirPlay access allows anyone on the" +
+          " same network with no password, then try again",
+      );
+    }
     const names = {
       1: "unknown",
-      2: "authentication failed (wrong PIN?)",
+      2: "authentication failed (wrong PIN)",
       3: "backoff (too many attempts)",
       4: "max peers",
       5: "max tries",
@@ -480,7 +507,7 @@ export async function pairSetup(
     m1.push([HAP_TLV.flags, flags]);
   }
   const m2 = decodeTlv8(await request("/pair-setup", encodeTlv8(m1), headers));
-  tlvError(m2, "pair-setup");
+  tlvError(m2, "pair-setup", { transient });
   const salt = m2.get(HAP_TLV.salt);
   const serverPublicKey = m2.get(HAP_TLV.publicKey);
   if (!salt || !serverPublicKey) {
@@ -494,7 +521,7 @@ export async function pairSetup(
     [HAP_TLV.proof, proof],
   ]);
   const m4 = decodeTlv8(await request("/pair-setup", m3, headers));
-  tlvError(m4, "pair-setup");
+  tlvError(m4, "pair-setup", { transient });
   const serverProof = m4.get(HAP_TLV.proof);
   if (!serverProof || !verifyM2(serverProof)) {
     throw new CastError("pairing", "pair-setup M4 proof did not verify");
@@ -531,7 +558,7 @@ export async function pairSetup(
     [HAP_TLV.encryptedData, chachaSeal(encryptKey, "PS-Msg05", subTlv)],
   ]);
   const m6 = decodeTlv8(await request("/pair-setup", m5, headers));
-  tlvError(m6, "pair-setup");
+  tlvError(m6, "pair-setup", { transient });
   const sealed = m6.get(HAP_TLV.encryptedData);
   if (!sealed) throw new CastError("pairing", "pair-setup M6 missing encrypted data");
   const accessory = decodeTlv8(chachaOpen(encryptKey, "PS-Msg06", sealed));

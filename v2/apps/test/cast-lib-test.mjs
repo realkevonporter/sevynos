@@ -10,12 +10,16 @@ import {
   capabilityNote,
   castListCommand,
   castMuteCommand,
+  castPairCommand,
   castPauseCommand,
   castPlayCommand,
   castSeekCommand,
   castVolumeCommand,
   isCastable,
+  isPinRequiredError,
   kindLabel,
+  needsPinPairing,
+  normalizePin,
   parseCastReply,
   toggleGroupSelection,
 } from "../src/music/cast-lib.ts";
@@ -147,4 +151,40 @@ ok("capability notes: HomePod castable, FairPlay-only refused", () => {
   assert.equal(kindLabel("dlna"), "DLNA");
 });
 
-console.log(passed + "/6 cast-lib tests passed");
+ok("PIN pairing: command, pinRequired reply, helpers", () => {
+  assert.equal(
+    castPairCommand("airplay:tv@192.168.1.60"),
+    'sevyn cast pair "airplay:tv@192.168.1.60"',
+  );
+  assert.equal(
+    castPairCommand("airplay:tv@192.168.1.60", "1234"),
+    'sevyn cast pair "airplay:tv@192.168.1.60" "1234"',
+  );
+  const pinReply = parseCastReply(
+    '{"ok":true,"pinRequired":true,"paired":null,"name":"Living Room TV","stored":false}',
+  );
+  assert.equal(pinReply.ok, true);
+  assert.equal(pinReply.pinRequired, true);
+  const paired = parseCastReply(
+    '{"ok":true,"pinRequired":false,"paired":"airplay:tv@192.168.1.60","name":"Living Room TV","stored":true}',
+  );
+  assert.equal(paired.stored, true);
+  // HomeKit pairing bit 46 set, transient bit 48 clear.
+  const pinTv = {
+    ...homepod,
+    name: "Living Room TV",
+    txt: { model: "AppleTV6,2", features: "0x0,0x4000" },
+  };
+  assert.equal(needsPinPairing(pinTv), true);
+  assert.equal(needsPinPairing(homepod), false);
+  assert.equal(needsPinPairing(tv), false);
+  assert.equal(normalizePin("1234"), "1234");
+  assert.equal(normalizePin("123-45-678"), "12345678");
+  assert.equal(normalizePin("12"), null);
+  assert.equal(normalizePin("abcd"), null);
+  assert.equal(isPinRequiredError("pin-required", "x"), true);
+  assert.equal(isPinRequiredError("pairing", "TV needs PIN pairing"), true);
+  assert.equal(isPinRequiredError("pairing", "wrong PIN"), false);
+});
+
+console.log(passed + "/7 cast-lib tests passed");

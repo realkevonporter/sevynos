@@ -35,6 +35,7 @@ import {
   targetsFromMdns,
 } from "./cast-targets.mjs";
 import { CastDaemon, httpRequest, serveUnixSocket } from "./castd.mjs";
+import { pairSetup } from "./hap.mjs";
 import {
   CastFrameDecoder,
   ChromecastSender,
@@ -669,11 +670,68 @@ const tests = [
       const A = BigInt("0x" + srp.publicKey.toString("hex"));
       const u = BigInt("0x" + H(pad(A), pad(B)).toString("hex"));
       const S = modPow((A * modPow(v, u)) % n, b);
-      const K = H(pad(S));
+      const minimal = (val) => {
+        const hex = val.toString(16);
+        return Buffer.from(hex.length % 2 ? "0" + hex : hex, "hex");
+      };
+      const K = H(minimal(S));
       assert.ok(sessionKey.equals(K), "client and server derive same K");
-      const m2 = H(pad(A), m3.get(0x04), K);
+      const m2 = H(minimal(A), m3.get(0x04), K);
       assert.ok(verifyM2(m2), "M2 proof verifies");
       assert.ok(!verifyM2(crypto.randomBytes(64)));
+    },
+  ],
+
+  [
+    "srp proof/session key match independent srptools-style vector",
+    () => {
+      // Fixed a/b/salt, PIN 3939. Expected K/M1/M2 computed with
+      // an independent Python implementation of the srptools
+      // formulas (minimal-byte g/A/B/S in proofs and K; PAD only
+      // for k and u). The padded-g variant the GF65 HomePod
+      // refused (TLV error 2 at M4) produces different bytes.
+      const srp = new SrpClient({ password: "3939", privateKey: 123456789n });
+      const salt = Buffer.from("00112233445566778899aabbccddeeff", "hex");
+      const B = Buffer.from(
+        "1e3d6d92b2aca616da364c960065184d479f5787abebd228e1fff8717edb5a95e92d4d43a155f335ebaa15caba9646eca7e1da9c0efa8f9ab68754a0f921aa5968a2eed4723d92091bd960d542ddcc78ee8ccf12ee1bff95e311d7da7c24d77265e9f83044df7311110bce56d716ad83b072ac6a183061cebca7ca6a93b76e79459d43f9f1210ac6f3c879ab42a280661372e848e1469de22b1588397dc3bdf9fba4e701c2e40a959391752e426685dbc24462130df61877e9f736ff070e9b6e6364fb16a08bd37b7758c2380507cec6c3ade5f6757d316931abc55142d58f3f1f3bd9589c6dbab4cce4cd36d2f92019d390e54a14ecb2e4ff6cd65a165f3a2c54c6c9104c4822bb6d4c7a1491a629d930a65301b1d58a8497cafa62b4654926ea11f0914441e642b66f7661e974553eda53a53467a3be02e4b84840fa0bbca6c69a7307b2b82436196574b00daa690a6d791cb1f96012751647cf192b07fee8e5a3cf22638c136eb6196a20730f992ba3f2d914df85338145584642c45acb8e",
+        "hex",
+      );
+      const { proof, sessionKey, verifyM2 } = srp.respond(salt, B);
+      assert.equal(
+        sessionKey.toString("hex"),
+        "09fea6863708fbcaac065d57c8539723d0547f0b1db95d75ab4d817e875fa6714061ec074c346a2cc29b8989d09735880e687708386e53960ce368572cc97f90",
+      );
+      assert.equal(
+        proof.toString("hex"),
+        "cf20ef70790de72285c190ee58960b65eaf1faa4f41e8cef2b7f33b692e47dcdf9d0ce06a50356886f44c008218b96bd23767dc3c1a4559f44c5363c135cf420",
+      );
+      assert.ok(
+        verifyM2(
+          Buffer.from(
+            "7476a6f304c1553ff8775f3b8087daaf9f28e61bd8f874075e59849927299faa1d20fbfb576905f4bdf871ccc3d70294df2473ceaad599c03e73565bf746cd07",
+            "hex",
+          ),
+        ),
+      );
+    },
+  ],
+
+  [
+    "pair-setup error 2 wording: transient is not wrong PIN",
+    async () => {
+      const refuse = async () =>
+        encodeTlv8([
+          [0x06, 2],
+          [0x07, 2],
+        ]);
+      await assert.rejects(
+        pairSetup(refuse, { transient: true }),
+        /transient pairing authentication failed.*anyone on the same network/s,
+      );
+      await assert.rejects(
+        pairSetup(refuse, { pin: "1234" }),
+        /authentication failed \(wrong PIN\)/,
+      );
     },
   ],
 

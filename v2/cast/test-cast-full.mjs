@@ -199,14 +199,35 @@ class MockAccessory {
   }
 
   srpServerFinish(m3) {
-    const { probe, salt, v, b, B, n } = this.srp;
+    const { probe, salt, v, b, B, n, g } = this.srp;
     const A = toBig(m3.get(HAP_TLV.publicKey));
     const u = toBig(probe.digest(probe.pad(A), probe.pad(B)));
     const S = modPow((A * modPow(v, u, n)) % n, b, n);
-    const K = probe.digest(probe.pad(S));
+    // Apple/srptools shape: minimal-byte integers in K and the
+    // proofs (g is one byte); PAD only for k and u. The mock
+    // verifies the client proof, so a padded-g regression fails
+    // here the way the GF65 HomePod refused it.
+    const K = probe.digest(probe.bytes(S));
     this.sessionKey = K;
     const proof = m3.get(HAP_TLV.proof);
-    const m2 = probe.digest(probe.pad(A), proof, K);
+    const hN = probe.digest(probe.bytes(n));
+    const hg = probe.digest(probe.bytes(g));
+    const xor = Buffer.from(hN.map((byte, i) => byte ^ hg[i]));
+    const expectedProof = probe.digest(
+      xor,
+      probe.digest(Buffer.from("Pair-Setup")),
+      salt,
+      probe.bytes(A),
+      probe.bytes(B),
+      K,
+    );
+    if (!proof.equals(expectedProof)) {
+      return encodeTlv8([
+        [HAP_TLV.state, 4],
+        [HAP_TLV.error, 2],
+      ]);
+    }
+    const m2 = probe.digest(probe.bytes(A), proof, K);
     return encodeTlv8([
       [HAP_TLV.state, 4],
       [HAP_TLV.proof, m2],
@@ -232,6 +253,10 @@ class MockAccessory {
         }),
         contentType: "application/x-apple-binary-plist",
       };
+    }
+    if (uri === "/pair-pin-start") {
+      this.sawPinStart = true;
+      return {};
     }
     if (uri === "/pair-setup") {
       const tlv = decodeTlv8(body);
@@ -705,6 +730,41 @@ await ok(
     await session2.teardown();
   },
 );
+
+await ok("srp vector (independent) + pair-pin-start flow", async () => {
+  const srp = new SrpClient({ password: "3939", privateKey: 123456789n });
+  const { proof, sessionKey, verifyM2 } = srp.respond(
+    Buffer.from("00112233445566778899aabbccddeeff", "hex"),
+    Buffer.from(
+      "1e3d6d92b2aca616da364c960065184d479f5787abebd228e1fff8717edb5a95e92d4d43a155f335ebaa15caba9646eca7e1da9c0efa8f9ab68754a0f921aa5968a2eed4723d92091bd960d542ddcc78ee8ccf12ee1bff95e311d7da7c24d77265e9f83044df7311110bce56d716ad83b072ac6a183061cebca7ca6a93b76e79459d43f9f1210ac6f3c879ab42a280661372e848e1469de22b1588397dc3bdf9fba4e701c2e40a959391752e426685dbc24462130df61877e9f736ff070e9b6e6364fb16a08bd37b7758c2380507cec6c3ade5f6757d316931abc55142d58f3f1f3bd9589c6dbab4cce4cd36d2f92019d390e54a14ecb2e4ff6cd65a165f3a2c54c6c9104c4822bb6d4c7a1491a629d930a65301b1d58a8497cafa62b4654926ea11f0914441e642b66f7661e974553eda53a53467a3be02e4b84840fa0bbca6c69a7307b2b82436196574b00daa690a6d791cb1f96012751647cf192b07fee8e5a3cf22638c136eb6196a20730f992ba3f2d914df85338145584642c45acb8e",
+      "hex",
+    ),
+  );
+  assert.equal(
+    sessionKey.toString("hex"),
+    "09fea6863708fbcaac065d57c8539723d0547f0b1db95d75ab4d817e875fa6714061ec074c346a2cc29b8989d09735880e687708386e53960ce368572cc97f90",
+  );
+  assert.equal(
+    proof.toString("hex"),
+    "cf20ef70790de72285c190ee58960b65eaf1faa4f41e8cef2b7f33b692e47dcdf9d0ce06a50356886f44c008218b96bd23767dc3c1a4559f44c5363c135cf420",
+  );
+  assert.ok(
+    verifyM2(
+      Buffer.from(
+        "7476a6f304c1553ff8775f3b8087daaf9f28e61bd8f874075e59849927299faa1d20fbfb576905f4bdf871ccc3d70294df2473ceaad599c03e73565bf746cd07",
+        "hex",
+      ),
+    ),
+  );
+
+  const mock = new MockAccessory({ pin: "1234", transient: false });
+  const session = new AirPlay2Session(homepodTarget, {
+    localIp: "192.168.1.2",
+    connectTcp: mock.connectTcp,
+  });
+  assert.deepEqual(await session.startPinPairing(), { pinRequired: true });
+  assert.equal(mock.sawPinStart, true);
+});
 
 await ok("RAOP session streams RTP (et=0 and et=1) vs mock receiver", async () => {
   for (const et of ["0", "1"]) {

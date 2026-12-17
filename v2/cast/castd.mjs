@@ -45,7 +45,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { AirPlaySender, RaopSession } from "./airplay.mjs";
-import { AirPlay2Session } from "./airplay2.mjs";
+import { AirPlay2Session, supportsTransient } from "./airplay2.mjs";
 import {
   CastRegistry,
   MDNS_SERVICE_TYPES,
@@ -1011,15 +1011,29 @@ export class CastDaemon {
     if (target.kind !== "airplay") {
       throw new CastError("unsupported", target.name + " does not pair (not AirPlay)");
     }
-    const ptp = await this.ensurePtp();
+    const stored = this.pairings.get(target.id) ?? this.pairings.get(target.host);
     const session = new AirPlay2Session(target, {
       localIp: this.localIp,
       deviceId: this.deviceId,
       groupUUID: crypto.randomUUID().toUpperCase(),
-      ptp,
+      ptp: await this.ensurePtp(),
       pin,
-      credentials: pin ? null : this.pairings.get(target.id),
+      credentials: pin ? null : stored,
     });
+    // PAIR with no PIN, no stored credentials and no transient
+    // pairing: ask the receiver to show its code and tell the
+    // picker a PIN is required. PAIR <id> <pin> then completes
+    // pair-setup M1-M6 and stores the long-term credentials.
+    if (!pin && !stored && !supportsTransient(target)) {
+      await session.startPinPairing();
+      return {
+        ok: true,
+        pinRequired: true,
+        paired: null,
+        name: target.name,
+        stored: false,
+      };
+    }
     try {
       await session.connect();
       if (session.newCredentials) {
@@ -1027,6 +1041,7 @@ export class CastDaemon {
       }
       return {
         ok: true,
+        pinRequired: false,
         paired: target.id,
         name: target.name,
         stored: Boolean(session.newCredentials || this.pairings.get(target.id)),
