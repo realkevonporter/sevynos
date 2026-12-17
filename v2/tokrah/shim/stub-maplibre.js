@@ -6,9 +6,10 @@
 // and "Search this area" could never appear.
 //
 // This dedicated stub is a raster-tile map: Web Mercator
-// projection, CARTO light/dark raster tiles (the same basemaps
-// Tokrah's positron/dark-matter GL styles draw, as PNGs the host
-// Image can decode), drag pan, zoom buttons, tap-to-press with
+// projection, keyless OpenStreetMap raster tiles (PNGs the host
+// Image can decode; Tokrah's GL style URL only selects light vs
+// dark treatment — no third-party basemap key is ever used),
+// drag pan, zoom buttons, tap-to-press with
 // lngLat, positioned Markers, GeoJSON circle layers and polygon
 // outlines, and the Map/Camera imperative refs Tokrah calls
 // (getBounds/getCenter/getZoom, easeTo). MapLibre zoom is the
@@ -45,15 +46,19 @@ function worldToLngLat(x, y, zoom) {
   const lat = (180 / Math.PI) * Math.atan(0.5 * (Math.exp(n) - Math.exp(-n)));
   return [lng, clamp(lat, -MAX_LAT, MAX_LAT)];
 }
-function tileUrl(style, z, x, y) {
-  const dark = typeof style === "string" && /dark/i.test(style);
-  const kind = dark ? "dark_all" : "light_all";
-  return "https://basemaps.cartocdn.com/" + kind + "/" + z + "/" + x + "/" + y + ".png";
+function isDarkStyle(style) {
+  return typeof style === "string" && /dark/i.test(style);
 }
-// Fallback tile source when CARTO fails (offline-ish / blocked):
-// OSM standard tiles, same slippy-map addressing.
-function fallbackTileUrl(z, x, y) {
+// Keyless OSM standard tiles, slippy-map addressing. Dark styles
+// render the same tiles under a dark scrim (see Map) instead of
+// a keyed dark basemap.
+function tileUrl(style, z, x, y) {
   return "https://tile.openstreetmap.org/" + z + "/" + x + "/" + y + ".png";
+}
+// Fallback when the primary OSM tile host fails: the OSM.de tile
+// service, also keyless, same addressing and attribution.
+function fallbackTileUrl(z, x, y) {
+  return "https://tile.openstreetmap.de/" + z + "/" + x + "/" + y + ".png";
 }
 // Zoom that fits [west,south,east,north] in a width x height
 // viewport (512px-tile convention, same as worldSize).
@@ -553,6 +558,20 @@ const Map = React.forwardRef(function Map(props, ref) {
       },
     },
     tiles,
+    isDarkStyle(props && props.mapStyle)
+      ? React.createElement(View, {
+          key: "dark-scrim",
+          pointerEvents: "none",
+          style: {
+            position: "absolute",
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+            backgroundColor: "rgba(8,12,20,0.42)",
+          },
+        })
+      : null,
     geoElements,
     markers,
     zoomable
@@ -563,7 +582,7 @@ const Map = React.forwardRef(function Map(props, ref) {
             style: {
               position: "absolute",
               right: 12,
-              bottom: 36,
+              bottom: 44,
               borderRadius: 10,
               overflow: "hidden",
               backgroundColor: "rgba(255,255,255,0.92)",
@@ -603,12 +622,17 @@ const Map = React.forwardRef(function Map(props, ref) {
         style: {
           position: "absolute",
           left: 6,
-          bottom: 4,
+          bottom: 6,
           fontSize: 9,
-          color: "rgba(0,0,0,0.55)",
+          color: "rgba(0,0,0,0.7)",
+          backgroundColor: "rgba(255,255,255,0.78)",
+          paddingHorizontal: 4,
+          paddingVertical: 1,
+          borderRadius: 3,
+          overflow: "hidden",
         },
       },
-      "© OpenStreetMap contributors © CARTO",
+      "© OpenStreetMap contributors",
     ),
   );
 });
