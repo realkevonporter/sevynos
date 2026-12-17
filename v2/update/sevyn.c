@@ -521,6 +521,13 @@ static void print_usage(FILE *f)
             "                              overwrites; busy during a call)\n"
             "  sevyn music record-stop     stop recording, finalize the\n"
             "                              .wav (JSON: path/frames/seconds)\n"
+            "  sevyn music dj <subverb>    Radio DJ decks: status, load\n"
+            "                              a|b <path|url|station:id>\n"
+            "                              [token], play/pause/cue/eject\n"
+            "                              a|b, seek/pitch/channel/eq/\n"
+            "                              filter a|b, crossfader 0..100,\n"
+            "                              master, fx, fx-amount, pad\n"
+            "                              1..6, broadcast, stop (JSON)\n"
             "  sevyn cast [--socket <path>] <verb>\n"
             "                              talk to a castd other than the\n"
             "                              system one (harness socket)\n"
@@ -8940,30 +8947,465 @@ static int connect_audio(void)
     return connect_sock("SEVYN_AUDIO_SOCK", AUDIO_SOCK);
 }
 
-static int audio_roundtrip(const char *cmd)
+/* One audiod line out, reply into `reply` (not printed). Returns 0
+ * when a reply line was read — even an {ok:false} one — and 1 on
+ * transport failure (reply set to ""). The DJ translator below
+ * needs silent DJSTATUS reads (EQ band form, FX wet/type, cue
+ * point) before it can build the real verb. */
+static int audio_query(const char *cmd, char *reply, size_t cap)
 {
+    reply[0] = '\0';
     int fd = connect_audio();
-    if (fd < 0) {
-        fprintf(stderr, "error: cannot reach the audio daemon\n");
+    if (fd < 0)
         return 1;
-    }
     if (comms_send(fd, cmd) != 0) {
-        fprintf(stderr, "error: cannot talk to the audio daemon\n");
         close(fd);
         return 1;
     }
-    static char reply[65536];
-    int n = read_line(fd, reply, sizeof(reply));
+    int n = read_line(fd, reply, cap);
     close(fd);
-    if (n <= 0) {
-        fprintf(stderr, "error: no reply from the audio daemon\n");
-        return 1;
-    }
+    return n > 0 ? 0 : 1;
+}
+
+static int audio_print_reply(const char *reply)
+{
     int rc = print_reply(reply);
     if (rc == 0 && strncmp(reply, "{\"ok\":false", 11) == 0)
         return 1;
     return rc;
 }
+
+static int audio_roundtrip(const char *cmd)
+{
+    static char reply[65536];
+    if (audio_query(cmd, reply, sizeof(reply)) != 0) {
+        fprintf(stderr, "error: cannot reach the audio daemon\n");
+        return 1;
+    }
+    return audio_print_reply(reply);
+}
+
+/* ------------------------------------------------------------------ */
+/* music dj — Radio DJ decks: CLI subverbs -> audiod DJ* verbs        */
+/* ------------------------------------------------------------------ */
+
+/* The Radio app (and the Terminal) speak friendly subverbs; audiod
+ * speaks DJSTATUS/DJLOAD/… with its own ranges. This translator is
+ * the one place the two meet:
+ *   status                       -> DJSTATUS
+ *   load a|b <path>              -> DJLOAD A|B <path> (spaces ok)
+ *   load a|b <url> [token]       -> DJLOAD A|B <url> [token]
+ *                                   (token = Authorization: Bearer
+ *                                   in audiod; never in status/logs)
+ *   load a|b station:<id> <tok>  -> DJLOAD A|B
+ *                                   https://music.sevynos.org/api/
+ *                                   tracks/<id>/file <tok>
+ *   play|pause|eject a|b         -> DJPLAY|DJPAUSE|DJUNLOAD
+ *   cue a|b                      -> DJSEEK to the deck's cueSec
+ *                                   (read via DJSTATUS) + DJPAUSE
+ *                                   (audiod DJCUE only *sets* a cue)
+ *   seek|pitch|filter a|b <v>    -> DJSEEK|DJPITCH|DJFILTER
+ *   channel a|b <0..100>         -> DJCHANNEL (channel volume)
+ *   gain a|b <dB -24..+6>        -> DJCHANNEL, linear map
+ *                                   (0 dB = 80, +6 = 100, -24 = 0)
+ *   eq a|b <low> <mid> <high>    -> DJEQ (all three bands)
+ *   eq a|b <low|mid|high> <dB>   -> DJEQ with the other bands read
+ *                                   from DJSTATUS first
+ *   crossfader <0..100>          -> DJXFADER <-100..100>
+ *                                   (0 = A, 50 = center, 100 = B)
+ *   master <0..100>              -> DJMASTER
+ *   fx <echo|reverb|flanger> on|off [wet]
+ *                                -> DJFX <type> BOTH <wet>, or
+ *                                   DJFX off BOTH <wet> (off only
+ *                                   when that FX is the active one;
+ *                                   otherwise a no-op status reply)
+ *   fx <phaser|gate|crush> …     -> honest unsupported error (the
+ *                                   engine has no such effect)
+ *   fx-amount <0..100>           -> DJFX <current type> BOTH <wet>
+ *                                   (type read via DJSTATUS; wet is
+ *                                   stored even while FX is off)
+ *   pad <1..6|name>              -> DJPAD airhorn|siren|rewind|
+ *                                   scratch|shot|echo-out
+ *   broadcast <url> <sess> <tok> -> DJBROADCAST <url> <sess> <tok>
+ *   broadcast off                -> DJBROADCAST OFF
+ *   sync|loop …                  -> honest unsupported error (no
+ *                                   BPM analysis in the engine, so
+ *                                   sync/beat-loop cannot be faked)
+ *   stop                         -> DJSTOP
+ * Every reply is audiod's own JSON ({ok:true,dj:{…}} /
+ * {ok:false,code,error}); translator refusals use the same shape
+ * so the app surfaces them verbatim. */
+
+static int dj_fail(const char *code, const char *msg)
+{
+    printf("{\"ok\":false,\"code\":\"%s\",\"error\":\"%s\"}\n", code, msg);
+    return 1;
+}
+
+static int dj_deck(const char *s, char *out)
+{
+    if (s && (strcmp(s, "a") == 0 || strcmp(s, "A") == 0)) {
+        *out = 'A';
+        return 0;
+    }
+    if (s && (strcmp(s, "b") == 0 || strcmp(s, "B") == 0)) {
+        *out = 'B';
+        return 1;
+    }
+    return -1;
+}
+
+static int dj_parse_num(const char *s, double *out)
+{
+    if (!s || !*s)
+        return 0;
+    char *end = NULL;
+    double v = strtod(s, &end);
+    if (end == s || *end != '\0')
+        return 0;
+    *out = v;
+    return 1;
+}
+
+static int dj_round(double v)
+{
+    return (int)(v + (v >= 0 ? 0.5 : -0.5));
+}
+
+/* nth occurrence of `needle` in `hay`, or NULL. */
+static const char *dj_nth(const char *hay, const char *needle, int nth)
+{
+    const char *p = hay;
+    for (int i = 0; i <= nth; i++) {
+        p = strstr(p, needle);
+        if (!p)
+            return NULL;
+        if (i < nth)
+            p += strlen(needle);
+    }
+    return p;
+}
+
+/* Silent DJSTATUS into a caller buffer. 0 on a reply, 1 when the
+ * daemon is unreachable (caller reports that, not a guess). */
+static int dj_status(char *reply, size_t cap)
+{
+    return audio_query("DJSTATUS", reply, cap);
+}
+
+/* Current FX type ("off"/"echo"/…) + wet from a DJSTATUS reply. */
+static int dj_status_fx(const char *reply, char *type, size_t cap, int *wet)
+{
+    const char *fx = strstr(reply, "\"fx\":");
+    const char *p = fx ? strstr(fx, "\"type\":") : NULL;
+    if (!p)
+        return 0;
+    p = strchr(p + strlen("\"type\":"), '"');
+    if (!p)
+        return 0;
+    p++;
+    const char *q = strchr(p, '"');
+    if (!q || (size_t)(q - p) >= cap)
+        return 0;
+    memcpy(type, p, (size_t)(q - p));
+    type[q - p] = '\0';
+    const char *w = strstr(q, "\"wet\":");
+    *wet = w ? atoi(w + strlen("\"wet\":")) : 50;
+    return 1;
+}
+
+static int cmd_music_dj(int argc, char **argv)
+{
+    /* argv[2] = "dj", argv[3] = subverb, argv[4..] = its args. */
+    const char *sub = argv[3];
+    char cmd[8192];
+    char deck;
+    int deck_idx;
+
+    if (strcmp(sub, "status") == 0 && argc == 4)
+        return audio_roundtrip("DJSTATUS");
+    if (strcmp(sub, "stop") == 0 && argc == 4)
+        return audio_roundtrip("DJSTOP");
+
+    if (strcmp(sub, "sync") == 0)
+        return dj_fail("unsupported",
+                       "SYNC needs BPM analysis, which the DJ engine "
+                       "does not do yet - match pitch by ear");
+    if (strcmp(sub, "loop") == 0)
+        return dj_fail("unsupported",
+                       "Beat loops need BPM analysis, which the DJ "
+                       "engine does not do yet");
+
+    if (strcmp(sub, "load") == 0) {
+        if (argc < 6 || (deck_idx = dj_deck(argv[4], &deck)) < 0)
+            return dj_fail("bad-argument",
+                           "usage: sevyn music dj load a|b "
+                           "<path|url|station:id> [token]");
+        const char *src = argv[5];
+        if (strncmp(src, "station:", 8) == 0) {
+            const char *id = src + 8;
+            if (!*id || argc != 7)
+                return dj_fail("bad-argument",
+                               "station tracks load with your login "
+                               "token: sevyn music dj load a|b "
+                               "station:<id> <token>");
+            for (const char *c = id; *c; c++)
+                if (!isdigit((unsigned char)*c))
+                    return dj_fail("bad-argument",
+                                   "station:<id> needs a numeric track id");
+            snprintf(cmd, sizeof(cmd),
+                     "DJLOAD %c https://music.sevynos.org/api/tracks/%s/file %s",
+                     deck, id, argv[6]);
+            return audio_roundtrip(cmd);
+        }
+        if (strncasecmp(src, "http://", 7) == 0 ||
+            strncasecmp(src, "https://", 8) == 0) {
+            if (argc == 6)
+                snprintf(cmd, sizeof(cmd), "DJLOAD %c %s", deck, src);
+            else if (argc == 7)
+                snprintf(cmd, sizeof(cmd), "DJLOAD %c %s %s", deck, src,
+                         argv[6]);
+            else
+                return dj_fail("bad-argument",
+                               "usage: sevyn music dj load a|b <url> [token]");
+            return audio_roundtrip(cmd);
+        }
+        /* Local path: rejoin the rest so paths with spaces work. */
+        size_t off = (size_t)snprintf(cmd, sizeof(cmd), "DJLOAD %c", deck);
+        for (int i = 5; i < argc; i++) {
+            if (off + strlen(argv[i]) + 2 >= sizeof(cmd))
+                return dj_fail("bad-argument", "path too long");
+            off += (size_t)snprintf(cmd + off, sizeof(cmd) - off, " %s",
+                                    argv[i]);
+        }
+        return audio_roundtrip(cmd);
+    }
+
+    if ((strcmp(sub, "play") == 0 || strcmp(sub, "pause") == 0 ||
+         strcmp(sub, "eject") == 0) &&
+        argc == 5 && (deck_idx = dj_deck(argv[4], &deck)) >= 0) {
+        const char *verb = strcmp(sub, "play") == 0    ? "DJPLAY"
+                           : strcmp(sub, "pause") == 0 ? "DJPAUSE"
+                                                       : "DJUNLOAD";
+        snprintf(cmd, sizeof(cmd), "%s %c", verb, deck);
+        return audio_roundtrip(cmd);
+    }
+
+    if (strcmp(sub, "cue") == 0 && argc == 5 &&
+        (deck_idx = dj_deck(argv[4], &deck)) >= 0) {
+        static char reply[65536];
+        if (dj_status(reply, sizeof(reply)) != 0)
+            return dj_fail("unavailable", "cannot reach the audio daemon");
+        const char *p = dj_nth(reply, "\"cueSec\":", deck_idx);
+        double cue = p ? strtod(p + strlen("\"cueSec\":"), NULL) : 0;
+        snprintf(cmd, sizeof(cmd), "DJSEEK %c %.3f", deck, cue);
+        if (audio_query(cmd, reply, sizeof(reply)) != 0)
+            return dj_fail("unavailable", "cannot reach the audio daemon");
+        if (strncmp(reply, "{\"ok\":false", 11) == 0)
+            return audio_print_reply(reply);
+        snprintf(cmd, sizeof(cmd), "DJPAUSE %c", deck);
+        return audio_roundtrip(cmd);
+    }
+
+    if ((strcmp(sub, "seek") == 0 || strcmp(sub, "pitch") == 0 ||
+         strcmp(sub, "filter") == 0 || strcmp(sub, "channel") == 0) &&
+        argc == 6 && (deck_idx = dj_deck(argv[4], &deck)) >= 0) {
+        const char *verb = strcmp(sub, "seek") == 0     ? "DJSEEK"
+                           : strcmp(sub, "pitch") == 0  ? "DJPITCH"
+                           : strcmp(sub, "filter") == 0 ? "DJFILTER"
+                                                        : "DJCHANNEL";
+        snprintf(cmd, sizeof(cmd), "%s %c %s", verb, deck, argv[5]);
+        return audio_roundtrip(cmd);
+    }
+
+    if (strcmp(sub, "gain") == 0 && argc == 6 &&
+        (deck_idx = dj_deck(argv[4], &deck)) >= 0) {
+        double db;
+        if (!dj_parse_num(argv[5], &db))
+            return dj_fail("bad-argument",
+                           "usage: sevyn music dj gain a|b <dB -24..+6>");
+        if (db < -24)
+            db = -24;
+        if (db > 6)
+            db = 6;
+        snprintf(cmd, sizeof(cmd), "DJCHANNEL %c %d", deck,
+                 dj_round((db + 24) / 30 * 100));
+        return audio_roundtrip(cmd);
+    }
+
+    if (strcmp(sub, "eq") == 0 && argc >= 6 &&
+        (deck_idx = dj_deck(argv[4], &deck)) >= 0) {
+        if (argc == 8) { /* all three bands, the app's form */
+            snprintf(cmd, sizeof(cmd), "DJEQ %c %s %s %s", deck, argv[5],
+                     argv[6], argv[7]);
+            return audio_roundtrip(cmd);
+        }
+        if (argc == 7) { /* one band: keep the other two */
+            int band = strcmp(argv[5], "low") == 0   ? 0
+                       : strcmp(argv[5], "mid") == 0 ? 1
+                       : strcmp(argv[5], "high") == 0 ? 2
+                                                       : -1;
+            double db;
+            if (band < 0 || !dj_parse_num(argv[6], &db))
+                return dj_fail("bad-argument",
+                               "usage: sevyn music dj eq a|b "
+                               "<low|mid|high> <dB> or eq a|b "
+                               "<lowDb> <midDb> <highDb>");
+            static char reply[65536];
+            if (dj_status(reply, sizeof(reply)) != 0)
+                return dj_fail("unavailable",
+                               "cannot reach the audio daemon");
+            const char *p = dj_nth(reply, "\"eqDb\":", deck_idx);
+            double eq[3] = {0, 0, 0};
+            if (p && (p = strchr(p, '[')) != NULL) {
+                const char *v = p + 1;
+                for (int i = 0; i < 3; i++) {
+                    eq[i] = strtod(v, (char **)&v);
+                    if (*v == ',')
+                        v++;
+                }
+            }
+            eq[band] = db;
+            snprintf(cmd, sizeof(cmd), "DJEQ %c %.1f %.1f %.1f", deck,
+                     eq[0], eq[1], eq[2]);
+            return audio_roundtrip(cmd);
+        }
+        return dj_fail("bad-argument",
+                       "usage: sevyn music dj eq a|b <lowDb> <midDb> "
+                       "<highDb>");
+    }
+
+    if (strcmp(sub, "crossfader") == 0 && argc == 5) {
+        double v;
+        if (!dj_parse_num(argv[4], &v))
+            return dj_fail("bad-argument",
+                           "usage: sevyn music dj crossfader <0..100> "
+                           "(0 = deck A, 50 = center, 100 = deck B)");
+        if (v < 0)
+            v = 0;
+        if (v > 100)
+            v = 100;
+        snprintf(cmd, sizeof(cmd), "DJXFADER %d", dj_round(v * 2 - 100));
+        return audio_roundtrip(cmd);
+    }
+
+    if (strcmp(sub, "master") == 0 && argc == 5) {
+        snprintf(cmd, sizeof(cmd), "DJMASTER %s", argv[4]);
+        return audio_roundtrip(cmd);
+    }
+
+    if (strcmp(sub, "fx") == 0 && (argc == 6 || argc == 7)) {
+        const char *name = argv[4];
+        if (strcmp(name, "phaser") == 0 || strcmp(name, "gate") == 0 ||
+            strcmp(name, "crush") == 0) {
+            char msg[128];
+            snprintf(msg, sizeof(msg),
+                     "The DJ engine has no %s effect yet - echo, "
+                     "reverb and flanger are the real ones",
+                     name);
+            return dj_fail("unsupported", msg);
+        }
+        if (strcmp(name, "echo") != 0 && strcmp(name, "reverb") != 0 &&
+            strcmp(name, "flanger") != 0)
+            return dj_fail("bad-argument",
+                           "usage: sevyn music dj fx "
+                           "<echo|reverb|flanger> <on|off> [wet 0..100]");
+        int on = strcmp(argv[5], "on") == 0;
+        if (!on && strcmp(argv[5], "off") != 0)
+            return dj_fail("bad-argument",
+                           "usage: sevyn music dj fx "
+                           "<echo|reverb|flanger> <on|off> [wet 0..100]");
+        static char reply[65536];
+        char type[16] = "off";
+        int wet = 50;
+        int have_status = dj_status(reply, sizeof(reply)) == 0 &&
+                          dj_status_fx(reply, type, sizeof(type), &wet);
+        if (argc == 7) {
+            double w;
+            if (!dj_parse_num(argv[6], &w))
+                return dj_fail("bad-argument", "fx wet must be 0..100");
+            wet = dj_round(w < 0 ? 0 : w > 100 ? 100 : w);
+        }
+        if (on) {
+            snprintf(cmd, sizeof(cmd), "DJFX %s BOTH %d", name, wet);
+            return audio_roundtrip(cmd);
+        }
+        /* Off: only kill the unit when this FX is the active one;
+         * turning off an inactive FX is a no-op status reply. */
+        if (have_status && strcmp(type, name) != 0)
+            return audio_print_reply(reply);
+        snprintf(cmd, sizeof(cmd), "DJFX off BOTH %d", wet);
+        return audio_roundtrip(cmd);
+    }
+
+    if (strcmp(sub, "fx-amount") == 0 && argc == 5) {
+        double w;
+        if (!dj_parse_num(argv[4], &w))
+            return dj_fail("bad-argument",
+                           "usage: sevyn music dj fx-amount <0..100>");
+        int wet = dj_round(w < 0 ? 0 : w > 100 ? 100 : w);
+        static char reply[65536];
+        char type[16] = "off";
+        int cur_wet = 50;
+        if (dj_status(reply, sizeof(reply)) != 0 ||
+            !dj_status_fx(reply, type, sizeof(type), &cur_wet))
+            return dj_fail("unavailable", "cannot reach the audio daemon");
+        snprintf(cmd, sizeof(cmd), "DJFX %s BOTH %d", type, wet);
+        return audio_roundtrip(cmd);
+    }
+
+    if (strcmp(sub, "pad") == 0 && argc == 5) {
+        static const char *pads[] = {"airhorn", "siren",  "rewind",
+                                     "scratch", "shot",   "echo-out"};
+        const char *name = NULL;
+        if (strlen(argv[4]) == 1 && argv[4][0] >= '1' &&
+            argv[4][0] <= '6')
+            name = pads[argv[4][0] - '1'];
+        else
+            for (int i = 0; i < 6; i++)
+                if (strcmp(argv[4], pads[i]) == 0)
+                    name = pads[i];
+        if (!name)
+            return dj_fail("bad-argument",
+                           "usage: sevyn music dj pad <1..6> (airhorn, "
+                           "siren, rewind, scratch, shot, echo-out)");
+        snprintf(cmd, sizeof(cmd), "DJPAD %s", name);
+        return audio_roundtrip(cmd);
+    }
+
+    if (strcmp(sub, "broadcast") == 0) {
+        if (argc == 5 && strcmp(argv[4], "off") == 0)
+            return audio_roundtrip("DJBROADCAST OFF");
+        if (argc == 7) {
+            snprintf(cmd, sizeof(cmd), "DJBROADCAST %s %s %s", argv[4],
+                     argv[5], argv[6]);
+            return audio_roundtrip(cmd);
+        }
+        return dj_fail("bad-argument",
+                       "usage: sevyn music dj broadcast <chunk-url> "
+                       "<session> <token> | broadcast off");
+    }
+
+    if (strcmp(sub, "on-air") == 0) {
+        if (argc == 5 && strcmp(argv[4], "off") == 0)
+            return audio_roundtrip("DJBROADCAST OFF");
+        return dj_fail("unsupported",
+                       "Going ON AIR needs a live session from the "
+                       "Radio app (it signs in and opens one) - use "
+                       "the mixer's ON AIR button");
+    }
+
+    {
+        char msg[160];
+        snprintf(msg, sizeof(msg),
+                 "unknown dj subverb - status, load, play, pause, "
+                 "cue, eject, seek, pitch, channel, eq, filter, "
+                 "crossfader, master, fx, fx-amount, pad, "
+                 "broadcast, stop");
+        return dj_fail("bad-argument", msg);
+    }
+}
+
 
 static int cmd_music(int argc, char **argv)
 {
@@ -9012,6 +9454,8 @@ static int cmd_music(int argc, char **argv)
     }
     if (strcmp(verb, "record-stop") == 0 && argc == 3)
         return audio_roundtrip("RECORDSTOP");
+    if (strcmp(verb, "dj") == 0 && argc >= 4)
+        return cmd_music_dj(argc, argv);
     if (strcmp(verb, "scan") == 0 && (argc == 3 || argc == 4)) {
         char cmd[4096];
         if (argc == 4)

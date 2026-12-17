@@ -7,14 +7,24 @@ image), per the all-apps-to-the-Store lock.
 
 Views: Console (now playing, listeners, stats, AutoDJ
 schedule/playlists), Library (station tracks + storage, local
-/data/Music), Live DJ Mixer (decks + crossfader over local files,
-live-key ingest info), Player (any station slug), Domain &
+/data/Music), Live DJ Mixer (twin decks over station tracks +
+local files, ON AIR broadcast), Player (any station slug), Domain &
 Security (station address, SSL/firewall status, sign out).
 
 API rides `sevyn net fetch` via cli.exec (Store/Maps precedent);
 pure logic in `radio-lib.ts`, tested by
 `v2/apps/test/radio-lib-test.mjs`. Session persists in
 `/data/.radio-state.json`.
+
+Live DJ flow: decks drive audiod via `sevyn music dj …` (the CLI
+translates to audiod DJ* verbs; contract in radio-lib.ts). Station
+tracks load from the authenticated `/api/tracks/<id>/file` URL with
+the login token as a Bearer header in audiod (never in status/logs).
+ON AIR opens a PCM live session (`POST /api/live/start`,
+pcm_s16le/48000/2) and points audiod's chunk poster at
+`/api/live/chunk?session=…`; off air stops the poster and ends the
+session, handing back to AutoDJ. SYNC/LOOP (no BPM analysis) and
+phaser/gate/crush FX are refused honestly by the CLI.
 
 Honest limits: track upload is web-console only until a binary
 upload path exists (`net fetch --data` is percent-encoded text);

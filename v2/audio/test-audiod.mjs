@@ -13,6 +13,8 @@
 //   SHM ring seq discipline + real-time frame flow) and live
 //   RECORD/RECORDSTOP to a WAV file on the null capture device
 //   (silent samples, real frame flow, finalized header),
+//   DJ engine (two decks, crossfader/EQ/filter/FX/pads, broadcast
+//   PCM chunk POSTs to a local live-session endpoint),
 //   remote-audio playout (LIVESTART — a JS writer feeds sine chunks
 //   into the ring the way commsd will, and the daemon consumes
 //   them), and a clean SHUTDOWN.
@@ -1397,6 +1399,368 @@ async function main() {
     ]);
     proc2.kill("SIGKILL");
     await fs.rm(sock2, { force: true });
+  }
+
+  // --- DJ engine (SevynMusic Radio) -------------------------------------
+  {
+    const http = await import("node:http");
+    // 8 s stereo sine WAV at 48 kHz so decks have room to cue/pitch.
+    const djWav = path.join(path.dirname(SOCK), "sevyn-dj-test.wav");
+    {
+      const rate = 48000;
+      const frames = rate * 8;
+      const data = Buffer.alloc(frames * 4);
+      for (let i = 0; i < frames; i++) {
+        const v = Math.round(Math.sin((2 * Math.PI * 440 * i) / rate) * 12000);
+        data.writeInt16LE(v, i * 4);
+        data.writeInt16LE(v, i * 4 + 2);
+      }
+      const hdr = Buffer.alloc(44);
+      hdr.write("RIFF", 0);
+      hdr.writeUInt32LE(36 + data.length, 4);
+      hdr.write("WAVEfmt ", 8);
+      hdr.writeUInt32LE(16, 16);
+      hdr.writeUInt16LE(1, 20);
+      hdr.writeUInt16LE(2, 22);
+      hdr.writeUInt32LE(rate, 24);
+      hdr.writeUInt32LE(rate * 4, 28);
+      hdr.writeUInt16LE(4, 32);
+      hdr.writeUInt16LE(16, 34);
+      hdr.write("data", 36);
+      hdr.writeUInt32LE(data.length, 40);
+      await fs.writeFile(djWav, Buffer.concat([hdr, data]));
+    }
+
+    let dj = await cmd("DJSTATUS");
+    check(
+      "dj: idle status, decks empty, broadcast off",
+      dj.ok && dj.dj.decks.length === 2 && !dj.dj.decks[0].loaded &&
+        !dj.dj.decks[1].loaded && dj.dj.broadcast.state === "off",
+      JSON.stringify(dj).slice(0, 160),
+    );
+    const djIdlePlay = await cmd("DJPLAY A");
+    check(
+      "dj: play empty deck is clean idle",
+      !djIdlePlay.ok && djIdlePlay.code === "idle",
+    );
+    const djBadDeck = await cmd("DJPLAY C");
+    check(
+      "dj: bad deck is clean bad-argument",
+      !djBadDeck.ok && djBadDeck.code === "bad-argument",
+    );
+    const djMissing = await cmd("DJLOAD A /data/does-not-exist.wav");
+    check(
+      "dj: load missing file is clean not-found",
+      !djMissing.ok && djMissing.code === "not-found",
+      JSON.stringify(djMissing),
+    );
+    const djRel = await cmd("DJLOAD A relative.wav");
+    check(
+      "dj: load relative path is clean bad-argument",
+      !djRel.ok && djRel.code === "bad-argument",
+    );
+
+    dj = await cmd(`DJLOAD A ${djWav}`);
+    check(
+      "dj: deck A loads local file with real duration",
+      dj.ok && dj.dj.decks[0].loaded &&
+        Math.abs(dj.dj.decks[0].durationSec - 8) < 0.1,
+      JSON.stringify(dj.dj?.decks?.[0]),
+    );
+
+    // Finite file URL loads deck B — the station-track shape: the
+    // endpoint requires the login token, which rides as the DJLOAD
+    // trailing argument and must reach the server as an
+    // Authorization: Bearer header without ever appearing in the
+    // deck path / status reply.
+    const seenAuth = [];
+    const fileServer = http.createServer(async (req, res) => {
+      seenAuth.push(req.headers.authorization || "");
+      if (req.url === "/redir.wav") {
+        res.writeHead(302, { Location: "/api/tracks/42/file" });
+        return res.end();
+      }
+      if (req.headers.authorization !== "Bearer load-token-xyz") {
+        res.writeHead(401, { "Content-Type": "application/json" });
+        return res.end('{"error":"login required"}');
+      }
+      const body = await fs.readFile(djWav);
+      res.writeHead(200, {
+        "Content-Type": "audio/wav",
+        "Content-Length": body.length,
+      });
+      res.end(body);
+    });
+    await new Promise((r) => fileServer.listen(0, "127.0.0.1", r));
+    const trackUrl =
+      `http://127.0.0.1:${fileServer.address().port}/api/tracks/42/file`;
+    const djNoAuth = await cmd(`DJLOAD B ${trackUrl}`);
+    check(
+      "dj: station track without token is a clean stream-error",
+      !djNoAuth.ok && djNoAuth.code === "stream-error" &&
+        /401/.test(djNoAuth.error),
+      JSON.stringify(djNoAuth),
+    );
+    dj = await cmd(`DJLOAD B ${trackUrl} load-token-xyz`);
+    check(
+      "dj: deck B loads authenticated track-file URL, token not in status",
+      dj.ok && dj.dj.decks[1].loaded && dj.dj.decks[1].durationSec > 7.9 &&
+        dj.dj.decks[1].path === trackUrl &&
+        !JSON.stringify(dj).includes("load-token-xyz") &&
+        seenAuth.includes("Bearer load-token-xyz"),
+      JSON.stringify(dj).slice(0, 200),
+    );
+    // Same-host redirect keeps the token (cross-host drops it).
+    dj = await cmd(
+      `DJLOAD B http://127.0.0.1:${fileServer.address().port}/redir.wav load-token-xyz`,
+    );
+    check(
+      "dj: same-host redirect load keeps auth",
+      dj.ok && dj.dj.decks[1].loaded &&
+        !JSON.stringify(dj).includes("load-token-xyz"),
+      JSON.stringify(dj).slice(0, 160),
+    );
+    fileServer.close();
+
+    dj = await cmd("DJPLAY A");
+    check("dj: deck A plays", dj.ok && dj.dj.decks[0].playing);
+    await sleep(1100);
+    dj = await cmd("DJSTATUS");
+    check(
+      "dj: position advances in real time, master open on null device",
+      dj.dj.decks[0].positionSec > 0.6 && dj.dj.decks[0].positionSec < 2 &&
+        dj.dj.masterAvailable && dj.dj.peak > 0,
+      `pos ${dj.dj.decks[0].positionSec} peak ${dj.dj.peak}`,
+    );
+    dj = await cmd("DJPAUSE A");
+    const djPosA = dj.dj.decks[0].positionSec;
+    await sleep(600);
+    dj = await cmd("DJSTATUS");
+    check(
+      "dj: pause freezes position",
+      !dj.dj.decks[0].playing &&
+        Math.abs(dj.dj.decks[0].positionSec - djPosA) < 0.05,
+      `was ${djPosA}, now ${dj.dj.decks[0].positionSec}`,
+    );
+    dj = await cmd("DJCUE A 2.5");
+    check(
+      "dj: cue set",
+      dj.ok && Math.abs(dj.dj.decks[0].cueSec - 2.5) < 0.01,
+    );
+    dj = await cmd("DJCUEPLAY A");
+    check(
+      "dj: cue-play jumps to cue and plays",
+      dj.ok && dj.dj.decks[0].playing &&
+        Math.abs(dj.dj.decks[0].positionSec - 2.5) < 0.2,
+      `pos ${dj.dj.decks[0].positionSec}`,
+    );
+    const djCueOor = await cmd("DJCUE A 99");
+    check(
+      "dj: cue out of range is clean out-of-range",
+      !djCueOor.ok && djCueOor.code === "out-of-range",
+    );
+    dj = await cmd("DJSEEK A 1");
+    check("dj: seek", dj.ok && Math.abs(dj.dj.decks[0].positionSec - 1) < 0.2);
+    dj = await cmd("DJPITCH A 8");
+    check("dj: pitch +8%", dj.ok && dj.dj.decks[0].pitchPct === 8);
+    dj = await cmd("DJPITCH A 999");
+    check("dj: pitch clamps to +50", dj.ok && dj.dj.decks[0].pitchPct === 50);
+    await cmd("DJPITCH A 0");
+    dj = await cmd("DJCHANNEL A 80");
+    check("dj: channel volume", dj.ok && dj.dj.decks[0].channel === 80);
+    dj = await cmd("DJEQ A -24 3 12");
+    check(
+      "dj: 3-band EQ",
+      dj.ok && dj.dj.decks[0].eqDb[0] === -24 && dj.dj.decks[0].eqDb[2] === 12,
+    );
+    dj = await cmd("DJFILTER A -60");
+    check("dj: filter lowpass side", dj.ok && dj.dj.decks[0].filter === -60);
+    dj = await cmd("DJFILTER A 40");
+    check("dj: filter highpass side", dj.ok && dj.dj.decks[0].filter === 40);
+    await cmd("DJFILTER A 0");
+    await cmd("DJEQ A 0 0 0");
+    dj = await cmd("DJXFADER -100 smooth");
+    check(
+      "dj: crossfader full A, smooth curve",
+      dj.ok && dj.dj.xfader === -100 && dj.dj.xfaderCurve === "smooth",
+    );
+    dj = await cmd("DJXFADER 100 sharp");
+    check(
+      "dj: crossfader full B, sharp curve",
+      dj.ok && dj.dj.xfader === 100 && dj.dj.xfaderCurve === "sharp",
+    );
+    await cmd("DJXFADER 0 smooth");
+    dj = await cmd("DJMASTER 90");
+    check("dj: master volume", dj.ok && dj.dj.master === 90);
+    await cmd("DJMASTER 100");
+
+    for (const fx of ["echo A 60 375", "reverb BOTH 50 60", "flanger B 40 0.5"]) {
+      dj = await cmd(`DJFX ${fx}`);
+      const want = fx.split(" ")[0];
+      check(
+        `dj: FX ${want} assigned`,
+        dj.ok && dj.dj.fx.type === want,
+        JSON.stringify(dj.dj?.fx),
+      );
+      await sleep(300);
+    }
+    dj = await cmd("DJFX off");
+    check("dj: FX off", dj.ok && dj.dj.fx.type === "off");
+    const djBadFx = await cmd("DJFX chorus");
+    check(
+      "dj: bad FX is clean bad-argument",
+      !djBadFx.ok && djBadFx.code === "bad-argument",
+    );
+
+    for (const pad of ["airhorn", "siren", "shot"]) {
+      dj = await cmd(`DJPAD ${pad}`);
+      check(`dj: pad ${pad} fires`, dj.ok && dj.dj.padsActive >= 1);
+      await sleep(250);
+    }
+    dj = await cmd("DJPAD scratch A");
+    check("dj: pad scratch on deck A", dj.ok);
+    await sleep(1200);
+    dj = await cmd("DJSTATUS");
+    check(
+      "dj: scratch ends, deck A still playing",
+      dj.dj.decks[0].playing,
+      `pos ${dj.dj.decks[0].positionSec}`,
+    );
+    dj = await cmd("DJPAD rewind A");
+    check("dj: pad rewind on deck A", dj.ok);
+    await sleep(900);
+    dj = await cmd("DJSTATUS");
+    check("dj: rewind ends, deck A playing again", dj.dj.decks[0].playing);
+    const djBadPad = await cmd("DJPAD laser");
+    check(
+      "dj: bad pad is clean bad-argument",
+      !djBadPad.ok && djBadPad.code === "bad-argument",
+    );
+
+    // Broadcast: local live-session endpoint captures PCM chunk POSTs.
+    const chunks = [];
+    const bcServer = http.createServer((req, res) => {
+      const parts = [];
+      req.on("data", (c) => parts.push(c));
+      req.on("end", () => {
+        chunks.push({ url: req.url, headers: req.headers, body: Buffer.concat(parts) });
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end('{"ok":true}');
+      });
+    });
+    await new Promise((r) => bcServer.listen(0, "127.0.0.1", r));
+    const bcUrl = `http://127.0.0.1:${bcServer.address().port}/api/live/chunk?session=sess-123`;
+    const djBadBc = await cmd("DJBROADCAST ftp://example.com sess tok");
+    check(
+      "dj: broadcast bad URL is clean bad-argument",
+      !djBadBc.ok && djBadBc.code === "bad-argument",
+    );
+    dj = await cmd(`DJBROADCAST ${bcUrl} sess-123 secret-token-xyz`);
+    check(
+      "dj: broadcast starts, token never in status",
+      dj.ok && dj.dj.broadcast.active &&
+        !JSON.stringify(dj).includes("secret-token-xyz"),
+      JSON.stringify(dj.dj?.broadcast),
+    );
+    await sleep(1600);
+    dj = await cmd("DJSTATUS");
+    check(
+      "dj: broadcast chunks POSTed, state live",
+      chunks.length >= 3 && dj.dj.broadcast.state === "live" &&
+        dj.dj.broadcast.chunksSent >= 3,
+      `server ${chunks.length}, sent ${dj.dj.broadcast.chunksSent}, ` +
+        `state ${dj.dj.broadcast.state}, err ${dj.dj.broadcast.error}`,
+    );
+    if (chunks.length > 0) {
+      const c0 = chunks[0];
+      let energy = 0;
+      for (let i = 0; i + 1 < c0.body.length; i += 2)
+        energy += Math.abs(c0.body.readInt16LE(i));
+      check(
+        "dj: chunk headers carry session/token/seq/format",
+        c0.url === "/api/live/chunk?session=sess-123" &&
+          c0.headers.authorization === "Bearer secret-token-xyz" &&
+          c0.headers["x-sevyn-session"] === "sess-123" &&
+          Number(c0.headers["x-sevyn-seq"]) >= 1 &&
+          /audio\/L16/.test(c0.headers["content-type"] || ""),
+        JSON.stringify(c0.headers),
+      );
+      check(
+        "dj: chunk body is 250ms stereo s16 PCM with real signal",
+        c0.body.length === 48000 && energy > 0,
+        `bytes ${c0.body.length}, energy ${energy}`,
+      );
+      const seqs = chunks.map((c) => Number(c.headers["x-sevyn-seq"]));
+      check(
+        "dj: chunk seq increases",
+        seqs.every((v, i) => i === 0 || v > seqs[i - 1]),
+        seqs.join(","),
+      );
+    }
+    dj = await cmd("DJBROADCAST OFF");
+    check(
+      "dj: broadcast off",
+      dj.ok && !dj.dj.broadcast.active && dj.dj.broadcast.state === "off",
+    );
+    bcServer.close();
+
+    // 401 from the endpoint stops broadcast with an honest error.
+    const authServer = http.createServer((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        res.writeHead(401);
+        res.end("no");
+      });
+    });
+    await new Promise((r) => authServer.listen(0, "127.0.0.1", r));
+    await cmd(
+      `DJBROADCAST http://127.0.0.1:${authServer.address().port}/chunks sess bad-token`,
+    );
+    await sleep(900);
+    dj = await cmd("DJSTATUS");
+    check(
+      "dj: 401 stops broadcast with honest error",
+      !dj.dj.broadcast.active && dj.dj.broadcast.state === "error" &&
+        /401/.test(dj.dj.broadcast.error),
+      JSON.stringify(dj.dj.broadcast),
+    );
+    authServer.close();
+
+    // Echo-out: decks fade and pause, echo tail rings.
+    await cmd("DJPLAY B");
+    dj = await cmd("DJPAD echo-out");
+    check(
+      "dj: echo-out engages echo FX",
+      dj.ok && dj.dj.fx.type === "echo" && dj.dj.fx.assign === "BOTH",
+    );
+    await sleep(2000);
+    dj = await cmd("DJSTATUS");
+    check(
+      "dj: echo-out pauses decks after fade",
+      !dj.dj.decks[0].playing && !dj.dj.decks[1].playing,
+    );
+    await cmd("DJFX off");
+
+    // STATUS carries the dj object; PLAY takes the output back.
+    s = await cmd("STATUS");
+    check(
+      "dj: STATUS embeds dj state (backward compatible)",
+      s.ok && s.dj && s.dj.decks[0].loaded === true,
+    );
+    await cmd("DJPLAY A");
+    r = await cmd(`PLAY ${path.join(FIXTURES, "clip.wav")}`);
+    check("dj: PLAY still works after DJ", r.ok && r.playing);
+    dj = await cmd("DJSTATUS");
+    check("dj: PLAY stops DJ decks", !dj.dj.decks[0].playing);
+    await cmd("STOP");
+
+    dj = await cmd("DJSTOP");
+    check("dj: DJSTOP ok, decks stay loaded", dj.ok && dj.dj.decks[0].loaded);
+    dj = await cmd("DJUNLOAD A");
+    check("dj: unload A", dj.ok && !dj.dj.decks[0].loaded);
+    dj = await cmd("DJUNLOAD B");
+    check("dj: unload B", dj.ok && !dj.dj.decks[1].loaded);
+    await fs.rm(djWav, { force: true });
   }
 
   // --- shutdown ----------------------------------------------------------
