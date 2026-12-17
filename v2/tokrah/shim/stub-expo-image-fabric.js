@@ -62,9 +62,13 @@ function ExpoImage(props) {
 }
 
 ExpoImage.prefetch = (source) =>
-  typeof Image.prefetch === "function"
-    ? Image.prefetch(normalizeSource(source, 0))
-    : Promise.resolve(true);
+  // Wrap: vendored Image.prefetch can return undefined (native
+  // method absent), and callers chain .then on the result.
+  Promise.resolve(
+    typeof Image.prefetch === "function"
+      ? Image.prefetch(normalizeSource(source, 0))
+      : true,
+  ).then((result) => result !== false);
 ExpoImage.clearMemoryCache = () => Promise.resolve(true);
 ExpoImage.clearDiskCache = () => Promise.resolve(true);
 ExpoImage.loadAsync = () => Promise.resolve();
