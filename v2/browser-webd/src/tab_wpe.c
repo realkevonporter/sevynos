@@ -194,6 +194,18 @@ static void on_buffer_rendered(WPEView *view, WPEBuffer *buffer, gpointer data)
 
     if (WPE_IS_BUFFER_DMA_BUF(buffer)) {
         WPEBufferDMABuf *dmabuf = WPE_BUFFER_DMA_BUF(buffer);
+        /* Frame-kind settler in the daemon log: a blank page must
+         * name its buffer kind/modifier without a host-log dive.
+         * First frames only — steady state stays quiet. */
+        if (seq <= 5)
+            fprintf(stderr,
+                    "sevyn-webd tab %s frame %ld kind=dmabuf %ux%u "
+                    "fourcc=0x%x modifier=0x%llx\n",
+                    t->id, seq, wpe_buffer_get_width(buffer),
+                    wpe_buffer_get_height(buffer),
+                    wpe_buffer_dma_buf_get_format(dmabuf),
+                    (unsigned long long)
+                        wpe_buffer_dma_buf_get_modifier(dmabuf));
         guint n_planes = wpe_buffer_dma_buf_get_n_planes(dmabuf);
         if (n_planes > WEBD_MAX_FDS)
             n_planes = WEBD_MAX_FDS;
@@ -218,6 +230,11 @@ static void on_buffer_rendered(WPEView *view, WPEBuffer *buffer, gpointer data)
         json_obj_set(msg, "modifier", json_new_str(modifier));
         json_obj_set(msg, "planes", planes);
     } else if (WPE_IS_BUFFER_SHM(buffer)) {
+        if (seq <= 5)
+            fprintf(stderr,
+                    "sevyn-webd tab %s frame %ld kind=shm %ux%u\n",
+                    t->id, seq, wpe_buffer_get_width(buffer),
+                    wpe_buffer_get_height(buffer));
         /* Software rendering fallback: copy pixels into a memfd the
          * host can mmap. Slower than DMA-BUF, same header shape. */
         WPEBufferSHM *shm = WPE_BUFFER_SHM(buffer);
@@ -253,6 +270,9 @@ static void on_buffer_rendered(WPEView *view, WPEBuffer *buffer, gpointer data)
         wpe_view_buffer_released(t->wpe_view, buffer);
         return;
     } else {
+        fprintf(stderr,
+                "sevyn-webd tab %s frame %ld kind=unknown (dropped)\n",
+                t->id, seq);
         json_free(msg);
         wpe_view_buffer_released(t->wpe_view, buffer);
         return;
@@ -1196,6 +1216,16 @@ int tab_process_main(int argc, char **argv)
     t->wpe_view = webkit_web_view_get_wpe_view(t->view);
 
     WebKitSettings *settings = webkit_web_view_get_settings(t->view);
+    /* Software compositing, always: the host CPU-copies frames into
+     * its SHM segment and must drop tiled-modifier DMA-BUFs, so a
+     * GPU-composited page paints blank on real hardware (GF65,
+     * 2026-12-17 — env-only software GL in init did not stop WPE
+     * allocating GBM DMA-BUFs on the render node). NEVER makes
+     * WebKit render in software and emit SHM/linear buffers the
+     * host copy path accepts, on every GPU, until the host
+     * EGLImage DMA-BUF import lands. */
+    webkit_settings_set_hardware_acceleration_policy(
+        settings, WEBKIT_HARDWARE_ACCELERATION_POLICY_NEVER);
     webkit_settings_set_enable_javascript(settings, TRUE);
     webkit_settings_set_enable_media_stream(settings, TRUE);
     webkit_settings_set_enable_webrtc(settings, TRUE);
