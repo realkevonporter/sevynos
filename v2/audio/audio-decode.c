@@ -711,6 +711,9 @@ static int stream_parse_url(const char *url, stream_url_t *out) {
 
 typedef struct stream_decoder {
   char *url; /* original URL, reconnects go here (redirects re-follow) */
+  char *auth_token; /* bearer token for url's host only, or NULL;
+                       never logged, dropped on cross-host redirect */
+  char auth_host[256]; /* host the token may be sent to */
   uint16_t channels;
   uint32_t sample_rate;
   volatile int aborted;
@@ -780,6 +783,10 @@ static void stream_free(stream_decoder_t *s) {
   free(s->buf);
   free(s->pending);
   free(s->url);
+  if (s->auth_token != NULL) {
+    memset(s->auth_token, 0, strlen(s->auth_token));
+    free(s->auth_token);
+  }
   free(s);
 }
 
@@ -1059,15 +1066,25 @@ static int stream_http_open(stream_decoder_t *s, const char *url) {
       size_t l = strlen(host_hdr);
       snprintf(host_hdr + l, sizeof(host_hdr) - l, ":%d", u.port);
     }
-    char req[1800];
+    /* Bearer token only to the host it was issued for: a redirect
+     * elsewhere (CDN, attacker) must not receive it. */
+    const char *auth =
+        (s->auth_token != NULL && s->auth_host[0] != '\0' &&
+         strcasecmp(u.host, s->auth_host) == 0)
+            ? s->auth_token
+            : NULL;
+    char req[2560];
     int req_len = snprintf(req, sizeof(req),
                            "GET %s HTTP/1.1\r\n"
                            "Host: %s\r\n"
                            "User-Agent: SevynOS audiod\r\n"
                            "Accept: audio/mpeg, */*\r\n"
+                           "%s%s%s"
                            "Connection: close\r\n"
                            "\r\n",
-                           u.path, host_hdr);
+                           u.path, host_hdr,
+                           auth ? "Authorization: Bearer " : "",
+                           auth ? auth : "", auth ? "\r\n" : "");
     if (req_len < 0 || req_len >= (int)sizeof(req) ||
         stream_send_all(s, req, (size_t)req_len) != 0) {
       stream_set_error(s, "cannot send stream request");
@@ -1413,8 +1430,9 @@ static int stream_reconnect(stream_decoder_t *s) {
  * whether this is a file over HTTP (Content-Length) or a live
  * stream (chunked/identity). The caller then either downloads the
  * finite body (audio_decoder_open) or primes the MP3 stream. */
-static stream_decoder_t *stream_connect_new(const char *url, char *err,
-                                            size_t err_cap) {
+static stream_decoder_t *stream_connect_new(const char *url,
+                                            const char *bearer_token,
+                                            char *err, size_t err_cap) {
   stream_decoder_t *s = calloc(1, sizeof(*s));
   if (s == NULL) {
     set_err(err, err_cap, "out of memory");
@@ -1427,6 +1445,13 @@ static stream_decoder_t *stream_connect_new(const char *url, char *err,
     free(s);
     set_err(err, err_cap, "out of memory");
     return NULL;
+  }
+  if (bearer_token != NULL && bearer_token[0] != '\0') {
+    stream_url_t u;
+    if (stream_parse_url(url, &u) == 0) {
+      s->auth_token = strdup(bearer_token);
+      snprintf(s->auth_host, sizeof(s->auth_host), "%s", u.host);
+    }
   }
   mp3dec_init(&s->mp3);
   if (stream_http_open(s, url) != 0) {
@@ -1715,8 +1740,14 @@ static audio_decoder_t *open_file_decoder(const char *path, char *err,
                                           size_t err_cap);
 
 audio_decoder_t *audio_decoder_open(const char *path, char *err, size_t err_cap) {
+  return audio_decoder_open_auth(path, NULL, err, err_cap);
+}
+
+audio_decoder_t *audio_decoder_open_auth(const char *path,
+                                         const char *bearer_token,
+                                         char *err, size_t err_cap) {
   if (audio_decoder_is_stream_url(path)) {
-    stream_decoder_t *s = stream_connect_new(path, err, err_cap);
+    stream_decoder_t *s = stream_connect_new(path, bearer_token, err, err_cap);
     if (s == NULL)
       return NULL;
     if (s->finite && s->content_left > 0 &&

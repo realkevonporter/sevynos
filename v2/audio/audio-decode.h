@@ -72,6 +72,15 @@ typedef struct audio_format_info {
  * `err` is always NUL-terminated. */
 audio_decoder_t *audio_decoder_open(const char *path, char *err, size_t err_cap);
 
+/* Same, with an optional bearer token for an http(s) URL (the Radio
+ * DJ station-track load): sent as `Authorization: Bearer <token>`
+ * only to the URL's own host — a redirect to another host drops it.
+ * The token is never logged or stored in the decoder's error text.
+ * NULL/"" behaves exactly like audio_decoder_open. */
+audio_decoder_t *audio_decoder_open_auth(const char *path,
+                                         const char *bearer_token,
+                                         char *err, size_t err_cap);
+
 /* Read up to `frames` PCM frames into `out` (interleaved s16).
  * Returns frames read, 0 on clean EOF, <0 on decode error. */
 int audio_decoder_read(audio_decoder_t *d, int16_t *out, size_t frames);

@@ -7,6 +7,41 @@
 import assert from "node:assert/strict";
 import {
   apiCommand,
+  crateTracks,
+  djBroadcastCommand,
+  djBroadcastOffCommand,
+  djChannelCommand,
+  djCrossfaderCommand,
+  djEqCommand,
+  djFilterCommand,
+  djFxAmountCommand,
+  djFxCommand,
+  djLoadCommand,
+  djLoopCommand,
+  djMasterCommand,
+  djPadCommand,
+  djPitchCommand,
+  djSeekCommand,
+  djStatusCommand,
+  djStopCommand,
+  djSyncCommand,
+  djTransportCommand,
+  effectiveBpm,
+  emptyDjState,
+  liveChunkUrl,
+  liveStartRequest,
+  liveStopRequest,
+  mergeDjState,
+  parseLiveSession,
+  stationTrackId,
+  trackFileUrl,
+  filledSegments,
+  filterCrate,
+  formatSigned,
+  formatTime,
+  parseDjReply,
+  parseDjStatus,
+  segmentValue,
   crossfadeGains,
   daypartLabel,
   formatBytes,
@@ -160,6 +195,259 @@ ok("isValidEmail", () => {
   assert.ok(isValidEmail("kevon@example.com"));
   assert.ok(!isValidEmail("nope"));
   assert.ok(!isValidEmail("a@b"));
+});
+
+ok("dj command builders", () => {
+  assert.equal(djStatusCommand(), "sevyn music dj status");
+  assert.equal(djStopCommand(), "sevyn music dj stop");
+  // Station tracks resolve to the authenticated track-file URL with
+  // the login token as the trailing argument.
+  assert.equal(
+    djLoadCommand("a", { kind: "station", source: "station:42", title: "T", artist: "", bytes: 0 }, "tok123"),
+    'sevyn music dj load a "https://music.sevynos.org/api/tracks/42/file" "tok123"',
+  );
+  assert.equal(
+    djLoadCommand("b", { kind: "local", source: "/data/Music/my song.mp3", title: "my song", artist: "", bytes: 0 }, "tok123"),
+    'sevyn music dj load b "/data/Music/my song.mp3"',
+  );
+  assert.equal(trackFileUrl("7"), "https://music.sevynos.org/api/tracks/7/file");
+  assert.equal(stationTrackId("station:42"), "42");
+  assert.equal(stationTrackId("https://music.sevynos.org/api/tracks/42/file"), "42");
+  assert.equal(stationTrackId("/data/Music/x.mp3"), "");
+  assert.equal(djTransportCommand("a", "play"), "sevyn music dj play a");
+  assert.equal(djTransportCommand("b", "cue"), "sevyn music dj cue b");
+  assert.equal(djTransportCommand("b", "eject"), "sevyn music dj eject b");
+  assert.equal(djSeekCommand("a", 83.26), "sevyn music dj seek a 83.3");
+  assert.equal(djSeekCommand("a", -5), "sevyn music dj seek a 0");
+  assert.equal(djSyncCommand("b"), "sevyn music dj sync b");
+  assert.equal(djLoopCommand("a", 4), "sevyn music dj loop a 4");
+  assert.equal(djLoopCommand("a", 0), "sevyn music dj loop a off");
+  assert.equal(djFxCommand("echo", true, 50), "sevyn music dj fx echo on 50");
+  assert.equal(djFxCommand("crush", false, 50), "sevyn music dj fx crush off 50");
+  assert.equal(djPadCommand(1), "sevyn music dj pad 1");
+  assert.equal(djPadCommand(99), "sevyn music dj pad 6");
+  // ON AIR: live/start declares audiod's PCM format; broadcast
+  // points the chunk poster at the session's chunk URL.
+  assert.deepEqual(liveStartRequest("tok"), {
+    method: "POST",
+    path: "/api/live/start",
+    token: "tok",
+    json: { format: "pcm_s16le", sampleRate: 48000, channels: 2 },
+  });
+  assert.equal(parseLiveSession({ session: "abc" }), "abc");
+  assert.equal(parseLiveSession({}), "");
+  assert.equal(parseLiveSession(null), "");
+  assert.equal(
+    liveChunkUrl("a b"),
+    "https://music.sevynos.org/api/live/chunk?session=a%20b",
+  );
+  assert.equal(
+    djBroadcastCommand("sess1", "tok123"),
+    'sevyn music dj broadcast "https://music.sevynos.org/api/live/chunk?session=sess1" "sess1" "tok123"',
+  );
+  assert.equal(djBroadcastOffCommand(), "sevyn music dj broadcast off");
+  assert.deepEqual(liveStopRequest("tok", "sess1"), {
+    method: "POST",
+    path: "/api/live/stop?session=sess1",
+    token: "tok",
+  });
+});
+
+ok("dj builders clamp to the contract ranges", () => {
+  assert.equal(djPitchCommand("a", 20), "sevyn music dj pitch a 8");
+  assert.equal(djPitchCommand("a", -20), "sevyn music dj pitch a -8");
+  assert.equal(djChannelCommand("b", 140), "sevyn music dj channel b 100");
+  assert.equal(djChannelCommand("b", -5), "sevyn music dj channel b 0");
+  // EQ always sends all three bands (audiod DJEQ is all-three).
+  assert.equal(
+    djEqCommand("a", { low: -99, mid: 0, high: 3.26 }),
+    "sevyn music dj eq a -24 0 3.3",
+  );
+  assert.equal(djFilterCommand("b", -250), "sevyn music dj filter b -100");
+  assert.equal(djCrossfaderCommand(0), "sevyn music dj crossfader 0");
+  assert.equal(djCrossfaderCommand(0.5), "sevyn music dj crossfader 50");
+  assert.equal(djCrossfaderCommand(2), "sevyn music dj crossfader 100");
+  assert.equal(djMasterCommand(140), "sevyn music dj master 100");
+  assert.equal(djFxAmountCommand(-1), "sevyn music dj fx-amount 0");
+});
+
+ok("parseDjStatus parses the audiod dj shape", () => {
+  const st = parseDjStatus({
+    ok: true,
+    dj: {
+      active: true,
+      masterAvailable: true,
+      master: 90,
+      peak: 0.5,
+      error: "",
+      decks: [
+        {
+          loaded: true, playing: true, ended: false,
+          path: "https://music.sevynos.org/api/tracks/42/file",
+          format: "mp3", positionSec: 61, durationSec: 200,
+          cueSec: 2.5, pitchPct: 4, channel: 80,
+          eqDb: [-24, 0, 99], filter: -40,
+        },
+        {
+          loaded: true, playing: false, ended: false,
+          path: "/data/Music/my song.mp3", format: "mp3",
+          positionSec: 0, durationSec: 180, cueSec: 0, pitchPct: 0,
+          channel: 100, eqDb: [0, 0, 0], filter: 0,
+        },
+      ],
+      xfader: -50,
+      xfaderCurve: "smooth",
+      fx: { type: "echo", assign: "BOTH", wet: 40, param: 375 },
+      padsActive: 0,
+      broadcast: {
+        active: true, state: "live",
+        url: "https://music.sevynos.org/api/live/chunk?session=s1",
+        session: "s1", seq: 9, chunksSent: 9, drops: 0, errors: 0,
+        error: "",
+      },
+    },
+  });
+  assert.equal(st.onAir, true);
+  assert.equal(st.broadcastState, "live");
+  assert.equal(st.broadcastSession, "s1");
+  assert.equal(st.broadcastError, "");
+  // xfader -50 (audiod) = 0.25 (UI); center 0 = 0.5.
+  assert.equal(st.crossfader, 0.25);
+  assert.equal(st.master, 90);
+  assert.equal(st.fx.echo, true);
+  assert.equal(st.fx.reverb, false);
+  assert.equal(st.fx.crush, false);
+  assert.equal(st.fxAmount, 40);
+  assert.deepEqual(st.padNames, ["Airhorn", "Siren", "Rewind", "Scratch", "Shot", "Echo Out"]);
+  // Station URL normalizes back to the crate source; audiod has no
+  // title/artist/BPM to report.
+  assert.equal(st.decks.a.source, "station:42");
+  assert.equal(st.decks.a.title, "");
+  assert.equal(st.decks.a.bpm, 0);
+  assert.equal(st.decks.a.cueSec, 2.5);
+  assert.equal(st.decks.a.pitch, 4);
+  assert.equal(st.decks.a.channel, 80);
+  assert.equal(st.decks.a.eq.low, -24);
+  assert.equal(st.decks.a.eq.high, 6);
+  assert.equal(st.decks.a.filter, -40);
+  assert.equal(st.decks.b.source, "/data/Music/my song.mp3");
+  assert.equal(st.decks.b.title, "my song");
+  assert.equal(parseDjStatus(null), null);
+  assert.equal(parseDjStatus({ ok: true }), null);
+  assert.equal(parseDjStatus({ ok: true, dj: { decks: { a: {}, b: {} } } }), null);
+  const empty = emptyDjState();
+  assert.equal(empty.crossfader, 0.5);
+  assert.equal(empty.master, 100);
+  assert.equal(empty.padNames.length, 6);
+  assert.equal(empty.decks.a.channel, 100);
+});
+
+ok("mergeDjState keeps crate metadata for the same track", () => {
+  const prev = emptyDjState();
+  prev.decks.a = {
+    ...prev.decks.a, loaded: true, source: "station:42",
+    title: "Song", artist: "Artist",
+  };
+  const next = parseDjStatus({
+    ok: true,
+    dj: {
+      master: 100, xfader: 0,
+      fx: { type: "off", assign: "BOTH", wet: 50 },
+      broadcast: { active: false, state: "off", session: "", error: "" },
+      decks: [
+        { loaded: true, playing: true, path: "https://music.sevynos.org/api/tracks/42/file", positionSec: 5, durationSec: 200, cueSec: 0, pitchPct: 0, channel: 100, eqDb: [0, 0, 0], filter: 0 },
+        { loaded: false, playing: false, path: "", positionSec: 0, durationSec: 0, cueSec: 0, pitchPct: 0, channel: 100, eqDb: [0, 0, 0], filter: 0 },
+      ],
+    },
+  });
+  const merged = mergeDjState(prev, next);
+  assert.equal(merged.decks.a.title, "Song");
+  assert.equal(merged.decks.a.artist, "Artist");
+  assert.equal(merged.decks.a.positionSec, 5);
+  assert.equal(merged.onAir, false);
+  // A different track does not inherit the old metadata.
+  const other = mergeDjState(prev, {
+    ...next,
+    decks: {
+      ...next.decks,
+      a: { ...next.decks.a, source: "station:99", title: "" },
+    },
+  });
+  assert.equal(other.decks.a.title, "");
+});
+
+ok("parseDjReply success, refusal, and missing engine", () => {
+  const dj = {
+    master: 100, xfader: 0,
+    fx: { type: "off", assign: "BOTH", wet: 50 },
+    broadcast: { active: false, state: "off", session: "", error: "" },
+    decks: [
+      { loaded: false, playing: false, path: "", positionSec: 0, durationSec: 0, cueSec: 0, pitchPct: 0, channel: 100, eqDb: [0, 0, 0], filter: 0 },
+      { loaded: false, playing: false, path: "", positionSec: 0, durationSec: 0, cueSec: 0, pitchPct: 0, channel: 100, eqDb: [0, 0, 0], filter: 0 },
+    ],
+  };
+  const okReply = parseDjReply(0, JSON.stringify({ ok: true, dj }));
+  assert.equal(okReply.ok, true);
+  assert.equal(okReply.state.crossfader, 0.5);
+  const noState = parseDjReply(0, '{"ok":true}');
+  assert.equal(noState.ok, true);
+  assert.equal(noState.state, null);
+  const refused = parseDjReply(1, '{"ok":false,"code":"unsupported","error":"SYNC needs BPM analysis"}');
+  assert.equal(refused.ok, false);
+  assert.equal(refused.error, "SYNC needs BPM analysis");
+  const missing = parseDjReply(1, "error: unknown music verb: dj");
+  assert.equal(missing.ok, false);
+  assert.ok(missing.error.includes("isn't in this OS build"));
+  const silent = parseDjReply(1, "");
+  assert.equal(silent.ok, false);
+  assert.ok(silent.error.includes("exit 1"));
+  // Log noise before the JSON line is tolerated.
+  const noisy = parseDjReply(0, "audiod: deck a loaded\n" + JSON.stringify({ ok: true, dj }));
+  assert.equal(noisy.ok, true);
+});
+
+ok("crateTracks merges station + local, filterCrate searches", () => {
+  const crate = crateTracks(
+    [{ id: 7, title: "Station Song", artist: "Singer", bytes: 100 }],
+    ["local tune.mp3", "local tune.mp3"],
+  );
+  // Local duplicates share a source, so the crate dedupes them.
+  assert.equal(crate.length, 2);
+  assert.equal(crate[0].source, "station:7");
+  assert.equal(crate[1].source, "/data/Music/local tune.mp3");
+  assert.equal(crate[1].title, "local tune");
+  assert.equal(filterCrate(crate, "station", "").length, 1);
+  assert.equal(filterCrate(crate, "local", "").length, 1);
+  assert.equal(filterCrate(crate, "all", "singer").length, 1);
+  assert.equal(filterCrate(crate, "all", "zzz").length, 0);
+});
+
+ok("segmentValue centers, detents, filledSegments", () => {
+  assert.equal(segmentValue(0, 10, 0, 100), 5);
+  assert.equal(segmentValue(9, 10, 0, 100), 95);
+  assert.equal(segmentValue(99, 10, 0, 100), 95);
+  // Pitch -8..+8 over 17 segments: the middle segment is exactly 0.
+  assert.equal(segmentValue(8, 17, -8, 8, 0), 0);
+  // EQ -24..+6 is asymmetric: segments near 0 dB snap to the detent.
+  assert.equal(segmentValue(23, 30, -24, 6, 0), 0);
+  assert.equal(segmentValue(24, 30, -24, 6, 0), 0);
+  assert.ok(segmentValue(0, 30, -24, 6, 0) < -22);
+  assert.equal(filledSegments(50, 10, 0, 100), 5);
+  assert.equal(filledSegments(-99, 10, 0, 100), 0);
+  assert.equal(filledSegments(999, 10, 0, 100), 10);
+});
+
+ok("formatTime, formatSigned, effectiveBpm", () => {
+  assert.equal(formatTime(0), "0:00");
+  assert.equal(formatTime(187), "3:07");
+  assert.equal(formatTime(3723), "1:02:03");
+  assert.equal(formatTime(-1), "–:––");
+  assert.equal(formatSigned(2, "%", 1), "+2.0%");
+  assert.equal(formatSigned(-12, " dB", 0), "-12 dB");
+  assert.equal(formatSigned(0, " dB", 0), "0 dB");
+  const deck = { ...emptyDjState().decks.a, bpm: 120, pitch: 8 };
+  assert.ok(Math.abs(effectiveBpm(deck) - 129.6) < 1e-9);
+  assert.equal(effectiveBpm(emptyDjState().decks.a), 0);
 });
 
 console.log(n + " radio-lib tests passed");
