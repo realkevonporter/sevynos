@@ -2,7 +2,7 @@
 // Node test for the built full lock bundle (dist/lock.js).
 // Loads the bundle with the mock Sevyn host and drives it the way
 // the real host does: mount -> clock view (date, large time,
-// notifications, "Tap or press Space to unlock") -> Space to reveal the pad -> tap
+// notifications, "Tap, press Space, or type your passcode") -> Space to reveal the pad -> tap
 // digits -> dots fill -> six digits -> verifyPasscode -> ok ->
 // unlock; wrong code -> dots clear, dots shake, the pad is disabled
 // for the retryAfter with the escalating delay shown (no second
@@ -119,7 +119,7 @@ check("lock mounts on the clock view: date, 96px time, hint, home bar, no pad", 
   const time = ops.find((o) => o.type === "text" && /^\d{1,2}:\d{2} [AP]M$/.test(o.text));
   assert.ok(time, "large time present");
   assert.equal(time.fontSize, 96, "clock is the lockClock token (96px at 1080p)");
-  assert.ok(texts.includes("Tap or press Space to unlock"), "reveal hint");
+  assert.ok(texts.includes("Tap, press Space, or type your passcode"), "reveal hint");
   const bars = ops.filter(
     (o) => o.type === "rect" && o.color === "#ffffff" && o.w === 134 && o.h === 5,
   );
@@ -309,6 +309,8 @@ check("wrong code clears the dots and shows the delay, without unlocking", () =>
     const before = Sevyn._verifyCalls.length;
     tapDigit("1");
     assert.equal(filledDots(lastPresent().ops), 0, "tap ignored while locked out");
+    Sevyn._handlers.key({ key: 2, pressed: true }); // keyboard "1"
+    assert.equal(filledDots(lastPresent().ops), 0, "keyboard ignored while locked out");
     assert.equal(Sevyn._verifyCalls.length, before, "no verify while locked out");
     await sleep(1100);
     tapDigit("1");
@@ -375,6 +377,93 @@ check("wrong code clears the dots and shows the delay, without unlocking", () =>
         (padTop - 68) +
         ")",
     );
+  });
+
+  // --- Keyboard entry (Kevon, 2026-12-17) ---
+  // Digits are "1" here (the geometry check tapped it).
+  const key = (k, extra) => Sevyn._handlers.key({ key: k, pressed: true, ...extra });
+
+  check("keyboard digits (top row + numpad), Backspace/Delete, Enter partial", () => {
+    assert.equal(filledDots(lastPresent().ops), 1, "starts at 1 digit");
+    key(3); // top-row "2"
+    assert.equal(filledDots(lastPresent().ops), 2, "top-row digit counts");
+    key(75); // numpad "4"
+    assert.equal(filledDots(lastPresent().ops), 3, "numpad digit counts");
+    key(14); // Backspace
+    assert.equal(filledDots(lastPresent().ops), 2, "Backspace removes last digit");
+    key(111); // Delete
+    assert.equal(filledDots(lastPresent().ops), 1, "Delete removes last digit");
+    const before = Sevyn._verifyCalls.length;
+    key(28); // Enter on a partial code
+    key(96); // numpad Enter likewise
+    assert.equal(filledDots(lastPresent().ops), 1, "Enter keeps the partial code");
+    assert.equal(Sevyn._verifyCalls.length, before, "Enter never verifies partial");
+    key(5, { ctrl: true }); // Ctrl+4 chord
+    key(5, { super: true });
+    Sevyn._handlers.key({ key: 5, pressed: false }); // key release
+    assert.equal(filledDots(lastPresent().ops), 1, "chords/releases ignored");
+    key(1); // Escape clears
+    assert.equal(filledDots(lastPresent().ops), 0, "Escape clears entered digits");
+  });
+
+  check("correct code typed on the keyboard verifies and unlocks", () => {
+    const before = Sevyn._verifyCalls.length;
+    for (const k of [2, 3, 4, 5, 6, 7]) key(k); // 1 2 3 4 5 6
+    assert.equal(Sevyn._verifyCalls.length, before + 1, "verify called once");
+    assert.equal(
+      Sevyn._verifyCalls[Sevyn._verifyCalls.length - 1],
+      "123456",
+      "the typed code is what was verified",
+    );
+    assert.equal(Sevyn._unlockCalls, 2, "keyboard unlock called");
+  });
+
+  check("recovery view: digits ignored, Escape returns to the pad", () => {
+    click(pressableAtText(lastPresent().ops, "Forgot passcode?"));
+    assert.equal(padButtons(lastPresent().ops).length, 0, "recovery view open");
+    key(2); // digit in recovery
+    assert.equal(padButtons(lastPresent().ops).length, 0, "digit ignored in recovery");
+    assert.ok(
+      textsOf(lastPresent().ops).some((t) => t.includes("sevyn.recovery=1")),
+      "still on the recovery view",
+    );
+    key(1); // Escape
+    const back = lastPresent().ops;
+    assert.ok(textsOf(back).includes("Enter passcode"), "Escape returns to the pad");
+    assert.equal(filledDots(back), 0, "no digit leaked into the pad");
+  });
+
+  check("typing a digit on the clock view reveals the pad and counts it", () => {
+    // A fresh lock session in its own VM context (the main session's
+    // pad is already shown and never re-hides).
+    const mockSrc = fs.readFileSync(
+      path.join(__dirname, "..", "..", "rn", "renderer", "test", "mock-sevyn.js"),
+      "utf8",
+    );
+    const sandbox = {
+      console,
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+      queueMicrotask,
+      module: { exports: {} },
+    };
+    sandbox.globalThis = sandbox;
+    vm.createContext(sandbox);
+    vm.runInContext(mockSrc, sandbox, { filename: "mock-sevyn.js" });
+    const Fresh = sandbox.module.exports;
+    Fresh.height = 1080;
+    Fresh.width = 1920;
+    sandbox.Sevyn = Fresh;
+    vm.runInContext(bundle, sandbox, { filename: "lock.js" });
+    const freshOps = () => Fresh._presents[Fresh._presents.length - 1].ops;
+    assert.equal(padButtons(freshOps()).length, 0, "fresh session starts hidden");
+    Fresh._handlers.key({ key: 2, pressed: true }); // "1"
+    assert.equal(padButtons(freshOps()).length, 11, "digit reveals the pad");
+    assert.equal(filledDots(freshOps()), 1, "and counts as the first digit");
+    Fresh._handlers.key({ key: 14, pressed: true }); // Backspace
+    assert.equal(filledDots(freshOps()), 0, "Backspace works in the fresh session");
   });
 
   check("lock screen never writes: no store writes, no status publishes", () => {
