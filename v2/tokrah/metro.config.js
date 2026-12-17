@@ -193,6 +193,11 @@ const DEDICATED = {
   "expo-linking": "stub-expo-linking.js",
   "expo-widgets": "stub-expo-widgets.js",
   "react-native-vision-camera": "stub-vision-camera.js",
+  // Tokrah's camera/live/call Effects pickers map over the real
+  // catalogue data. The generic stub made CATALOGUE_FILTERS a
+  // callable proxy, so `.map` returned undefined and the drawer
+  // rendered no filters; the dedicated stub exposes the catalogue.
+  "react-native-ar-effects": "stub-ar-effects.js",
   // The real Skia package throws at module scope (no native JSI
   // bindings on SevynOS); Tokrah's CreateFlow always mounts the
   // Skia editor loader, so the unmapped import crashed every /post
@@ -263,7 +268,6 @@ const GENERIC_PKGS = [
   "react-native-sortables",
   "react-native-image-viewing",
   "@ptomasroos/react-native-multi-slider",
-  "react-native-ar-effects",
   "@react-native-firebase/app",
   "@bsky.app/expo-image-crop-tool",
 ];

@@ -12,10 +12,13 @@
 // photo.jpg" — parseListOutput below is the real contract, and
 // test-stub-media-picker.js pins it against that format.
 //
-// Roots mirror the system apps: Photos scans /data/photos +
-// /data/Pictures + /data top level, Video adds /data/videos,
-// Files exposes Downloads/Music/Pictures, Camera saves to
-// /data/photos and /data/camera. /data itself is top-level only
+// Roots mirror the system apps and the Files favourites: Photos
+// scans /data/photos + /data/Pictures, Video adds /data/videos,
+// Files exposes Desktop/Documents/Downloads/Music/Pictures, and
+// Camera saves to /data/photos and /data/camera. Mounted removable
+// volumes live under /media/<label>, so Recents includes them too;
+// the scan bounds below keep a large stick from turning the picker
+// into an unbounded walk. /data itself is top-level only
 // (recursing it would walk app-data and every system store).
 "use strict";
 
@@ -25,12 +28,18 @@ const MEDIA_ROOTS = [
   { dir: "/data/camera", recursive: true },
   { dir: "/data/videos", recursive: true },
   { dir: "/data/Downloads", recursive: true },
+  { dir: "/data/Desktop", recursive: true },
+  { dir: "/data/Documents", recursive: true },
   { dir: "/data/Music", recursive: true },
+  { dir: "/media", recursive: true },
   { dir: "/data", recursive: false },
 ];
 const AUDIO_ROOTS = [
   { dir: "/data/Music", recursive: true },
   { dir: "/data/Downloads", recursive: true },
+  { dir: "/data/Desktop", recursive: true },
+  { dir: "/data/Documents", recursive: true },
+  { dir: "/media", recursive: true },
   { dir: "/data", recursive: false },
 ];
 
@@ -38,7 +47,10 @@ const AUDIO_ROOTS = [
 const SCAN_MAX_DEPTH = 3;
 const SCAN_MAX_LIST_CALLS = 96;
 const SCAN_MAX_FILES = 2000;
-const STAT_BATCH = 64;
+// The host exec tokenizer caps a command at 64 tokens. A stat call
+// already spends three ("sevyn", "files", "stat"), so batches must
+// stay comfortably below that or trailing paths are silently lost.
+const STAT_BATCH = 32;
 
 const MIME = {
   jpg: "image/jpeg",

@@ -125,6 +125,7 @@ globalThis.Sevyn = {
     ),
 };
 const Vision = require("./stub-vision-camera");
+const ArEffects = require("./stub-ar-effects");
 const SkiaMod = require("./stub-skia");
 Module._load = originalLoad;
 
@@ -174,6 +175,16 @@ function check(name, cond) {
       onPreviewStopped: () => previewStopped++,
     }),
   );
+  const placeholder = tree.children.find((c) => c && c.type === RNStub.View);
+  const placeholderText =
+    placeholder && placeholder.children.find((c) => c && c.type === RNStub.Text);
+  check(
+    "camera placeholder is black with honest status, never blank white",
+    !!placeholder &&
+      placeholder.props.style.backgroundColor === "#000000" &&
+      !!placeholderText &&
+      placeholderText.children[0] === "Starting camera…",
+  );
   const cleanup = camInst.effects.find(Boolean)();
   await new Promise((r) => setTimeout(r, 5));
   tree = render(camInst, () =>
@@ -217,18 +228,67 @@ function check(name, cond) {
   check("stream start retries after failure", retryPreviewStarted === 1);
   retryCleanup();
 
-  // Photo capture real file shape; video honest reject.
+  // Exact Tokrah VisionCameraCapture calls: options into both
+  // output hooks, settings/callbacks into capturePhoto, then
+  // saveToTemporaryFileAsync + dispose on the PhotoFile.
   const photoInst = makeInstance();
-  const photo = render(photoInst, () => Vision.usePhotoOutput());
-  const shot = await photo.capturePhoto();
+  const photo = render(photoInst, () =>
+    Vision.usePhotoOutput({
+      targetResolution: Vision.CommonResolutions.QHD_4_3,
+      containerFormat: "jpeg",
+      quality: 0.92,
+    }),
+  );
+  const shot = await photo.capturePhoto({ flashMode: "off" }, {});
   check(
     "capturePhoto file",
     shot.path === "/data/camera/shot.jpg" && shot.width === 1280,
   );
+  check(
+    "capturePhoto temporary-file contract",
+    shot.orientation === "up" &&
+      (await shot.saveToTemporaryFileAsync()) === "/data/camera/shot.jpg",
+  );
+  shot.dispose();
+  await assert.rejects(shot.saveToTemporaryFileAsync(), /disposed/);
+  check("capturePhoto dispose contract", true);
+
   const videoInst = makeInstance();
-  const video = render(videoInst, () => Vision.useVideoOutput());
+  const video = render(videoInst, () =>
+    Vision.useVideoOutput({
+      targetResolution: Vision.CommonResolutions.FHD_16_9,
+      enableAudio: false,
+      fileType: "mp4",
+    }),
+  );
+  const recorder = await video.createRecorder({ maxDuration: 180 });
+  check(
+    "createRecorder Recorder shape",
+    recorder.isRecording === false &&
+      recorder.recordedFileSize === 0 &&
+      typeof recorder.startRecording === "function" &&
+      typeof recorder.stopRecording === "function" &&
+      typeof recorder.cancelRecording === "function",
+  );
+  await assert.rejects(
+    recorder.startRecording(
+      () => {},
+      () => {},
+    ),
+    /not available/,
+  );
+  await recorder.stopRecording();
+  await recorder.cancelRecording();
   await assert.rejects(video.startRecording(), /not available/);
   check("video record honest error", true);
+
+  check(
+    "AR catalogue filters are real mappable data",
+    Array.isArray(ArEffects.CATALOGUE_FILTERS) &&
+      ArEffects.CATALOGUE_FILTERS.length === 13 &&
+      ArEffects.CATALOGUE_FILTERS.map((effect) => effect.id).includes("noir") &&
+      ArEffects.getEffectById("warm-sunset").name === "Warm Sunset",
+  );
 
   // Skia color/path/paint.
   const { Skia } = SkiaMod;

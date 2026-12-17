@@ -22,7 +22,11 @@ const DIRS = {
   "/data/camera": [],
   "/data/videos": [["f", "clip.mp4"]],
   "/data/Downloads": [["f", "song.mp3"]],
+  "/data/Desktop": [["f", "desktop.png"]],
+  "/data/Documents": [["f", "document-video.mov"]],
   "/data/Music": [["f", "track.m4a"]],
+  "/media": [["d", "USB Stick"]],
+  "/media/USB Stick": [["f", "stick-photo.jpg"]],
   "/data": [
     ["f", "top.jpg"],
     ["d", "photos"],
@@ -35,7 +39,10 @@ const STATS = {
   "/data/Pictures/shot.webp": [300, 1700002000],
   "/data/videos/clip.mp4": [4000, 1700004000],
   "/data/Downloads/song.mp3": [500, 1700001000],
+  "/data/Desktop/desktop.png": [900, 1700007000],
+  "/data/Documents/document-video.mov": [1000, 1700008000],
   "/data/Music/track.m4a": [600, 1700005000],
+  "/media/USB Stick/stick-photo.jpg": [1100, 1700009000],
   "/data/top.jpg": [700, 1700006000],
   "/data/loose.mp4": [800, 1700000500],
 };
@@ -116,11 +123,20 @@ global.Sevyn = {
   assert.equal(typeof ML.addListener, "function");
   assert.equal((await ML.presentPermissionsPickerAsync()).granted, true);
 
-  const page = await ML.getAssetsAsync({ mediaType: ["photo", "video"], first: 50 });
+  const page = await ML.getAssetsAsync({
+    first: 60,
+    mediaType: [ML.MediaType.photo, ML.MediaType.video],
+    sortBy: [[ML.SortBy.creationTime, false]],
+    resolveWithFullInfo: false,
+  });
   const names = page.assets.map((a) => a.filename);
-  // Newest-first by real mtime; hidden/non-media excluded; the
-  // nested album file and /data top-level files are found.
+  // Newest-first by real mtime; hidden/non-media excluded; nested,
+  // Desktop/Documents, mounted-volume, and /data top-level media
+  // are all part of device Recents.
   assert.deepEqual(names, [
+    "stick-photo.jpg",
+    "document-video.mov",
+    "desktop.png",
     "top.jpg",
     "clip.mp4",
     "nested pic.png",
@@ -130,13 +146,31 @@ global.Sevyn = {
   ]);
   for (const a of page.assets) {
     assert.ok(!a.uri.includes("/f "), "uri must not carry the type prefix: " + a.uri);
-    assert.ok(a.uri.startsWith("file:///data/"));
+    assert.ok(a.uri.startsWith("file:///"));
     assert.ok(a.creationTime > 0, "creationTime from stat");
   }
   const nested = page.assets.find((a) => a.filename === "nested pic.png");
   assert.equal(nested.uri, "file:///data/photos/album/nested pic.png");
-  assert.equal(page.totalCount, 6);
+  assert.equal(page.totalCount, 9);
   assert.equal(page.hasNextPage, false);
+  assert.equal(perm.expires, "never");
+
+  const ascending = await ML.getAssetsAsync({
+    first: 2,
+    mediaType: ["photo", "video"],
+    sortBy: [[ML.SortBy.creationTime, true]],
+  });
+  assert.deepEqual(
+    ascending.assets.map((a) => a.filename),
+    ["old.jpg", "loose.mp4"],
+  );
+  const staleCursor = await ML.getAssetsAsync({
+    first: 60,
+    mediaType: ["photo", "video"],
+    after: "/data/photos/deleted-between-pages.jpg",
+  });
+  assert.deepEqual(staleCursor.assets, []);
+  assert.equal(staleCursor.hasNextPage, false);
 
   // Pagination by cursor.
   const p1 = await ML.getAssetsAsync({ mediaType: ["photo"], first: 2 });
@@ -153,7 +187,7 @@ global.Sevyn = {
   // finish() path: getAssetInfoAsync must not return null.
   const info = await ML.getAssetInfoAsync(page.assets[0]);
   assert.equal(info.localUri, page.assets[0].uri);
-  assert.equal(info.fileSize, 700);
+  assert.equal(info.fileSize, 1100);
 
   const albums = await ML.getAlbumsAsync();
   assert.ok(albums.some((a) => a.id === "/data/photos" && a.assetCount >= 1));
@@ -168,11 +202,11 @@ global.Sevyn = {
   nextPick = "media-pick-0";
   const picked = await IP.launchImageLibraryAsync({ mediaTypes: ["images"] });
   assert.equal(picked.canceled, false);
-  assert.equal(picked.assets[0].fileName, "top.jpg");
+  assert.equal(picked.assets[0].fileName, "stick-photo.jpg");
   assert.equal(picked.assets[0].type, "image");
   assert.equal(picked.assets[0].mimeType, "image/jpeg");
-  assert.equal(picked.assets[0].fileSize, 700);
-  assert.ok(menuItems.length >= 1 && menuItems[0].label === "top.jpg");
+  assert.equal(picked.assets[0].fileSize, 1100);
+  assert.ok(menuItems.length >= 1 && menuItems[0].label === "stick-photo.jpg");
   nextPick = "dismiss";
   const cancelled = await IP.launchImageLibraryAsync({});
   assert.equal(cancelled.canceled, true);
@@ -202,6 +236,67 @@ global.Sevyn = {
   const finfo = await FS.getInfoAsync("file:///data/photos/old.jpg");
   assert.equal(finfo.exists, true);
   assert.equal(finfo.size, 100);
+
+  // Tokrah Recents is a four-column LegendList. The shim must group
+  // tiles into rows (not one vertical stack) and drive pagination
+  // from scroll position.
+  const Module = require("node:module");
+  const ReactStub = {
+    Fragment: "Fragment",
+    createElement(type, props, ...children) {
+      return { type, props: props || {}, children: children.flat() };
+    },
+    useRef(initial) {
+      if (!this._legendRef) this._legendRef = { current: initial };
+      return this._legendRef;
+    },
+  };
+  const RNStub = {
+    ScrollView: function ScrollView() {},
+    View: function View() {},
+  };
+  const originalLoad = Module._load;
+  Module._load = function (request, ...args) {
+    if (request === "react") return ReactStub;
+    if (request === "react-native") return RNStub;
+    return originalLoad.call(this, request, ...args);
+  };
+  delete require.cache[require.resolve("./stub-legend-list.js")];
+  const { LegendList } = require("./stub-legend-list.js");
+  Module._load = originalLoad;
+  let endReached = 0;
+  const grid = LegendList({
+    data: ["camera", "a", "b", "c", "d"],
+    numColumns: 4,
+    columnWrapperStyle: { columnGap: 2, rowGap: 2 },
+    keyExtractor: (item) => item,
+    onEndReached: () => {
+      endReached += 1;
+    },
+    onEndReachedThreshold: 0.5,
+    renderItem: ({ item }) => item,
+  });
+  assert.equal(grid.type, RNStub.ScrollView);
+  const rows = grid.children.filter((child) => child && child.type === RNStub.View);
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].children.length, 4);
+  assert.equal(rows[1].children.length, 1);
+  assert.deepEqual(rows[0].props.style[1], { columnGap: 2, rowGap: 2 });
+  grid.props.onScroll({
+    nativeEvent: {
+      contentOffset: { y: 900 },
+      layoutMeasurement: { height: 400 },
+      contentSize: { height: 1400 },
+    },
+  });
+  grid.props.onScroll({
+    nativeEvent: {
+      contentOffset: { y: 950 },
+      layoutMeasurement: { height: 400 },
+      contentSize: { height: 1400 },
+    },
+  });
+  assert.equal(endReached, 1);
 
   console.log("MEDIA PICKER PASS");
 })().catch((e) => {

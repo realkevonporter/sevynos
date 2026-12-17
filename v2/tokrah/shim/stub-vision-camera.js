@@ -27,15 +27,20 @@
 //     microphone permission honestly reports not-determined/false
 //     instead of the old always-granted lie... except Tokrah's
 //     cohost flow gates on it; see VisionCamera below.
-//   * usePhotoOutput().capturePhoto(): real JPEG via camd CAPTURE
-//     to /data/camera, resolves {path,width,height} (vision-camera
-//     v5 PhotoFile shape subset Tokrah reads).
-//   * useVideoOutput(): camd's encoder is MJPEG into an SHM ring,
-//     not a file recorder — startRecording rejects with an honest
-//     error rather than pretending a file exists. (File recording
-//     lands with the WebRTC/encoder wave.)
+//   * usePhotoOutput(options).capturePhoto(settings, callbacks):
+//     real JPEG via camd CAPTURE to /data/camera. The returned
+//     PhotoFile carries saveToTemporaryFileAsync() and dispose(),
+//     which Tokrah calls immediately after capture; omitting them
+//     made a successful shutter throw before onCaptured could run.
+//   * useVideoOutput(options).createRecorder(options): camd's
+//     encoder is MJPEG into an SHM ring, not a file recorder. The
+//     recorder object still has Tokrah's full Recorder shape
+//     (isRecording/recordedFileSize/start/stop/cancel), and
+//     startRecording rejects with an honest error rather than
+//     pretending a file exists. (File recording lands with the
+//     WebRTC/encoder wave.)
 const React = require("react");
-const { View, Image } = require("react-native");
+const { View, Image, Text } = require("react-native");
 const { SevynCamera } = require("../../rn/renderer/sevyn-camera.js");
 
 function hostHasPermission(name) {
@@ -193,20 +198,33 @@ const CommonResolutions = {
   UHD_16_9: { width: 3840, height: 2160 },
 };
 
-function usePhotoOutput() {
+function usePhotoOutput(_options) {
   return React.useMemo(
     () => ({
-      capturePhoto: async () => {
+      capturePhoto: async (_settings, _callbacks) => {
         const shot = await SevynCamera.capture();
         if (!shot.path) throw new Error("Camera capture returned no file.");
+        let disposed = false;
         return {
           path: shot.path,
           width: shot.width,
           height: shot.height,
           isRawPhoto: false,
           isMirrored: false,
-          orientation: "landscape-left",
+          // VisionCamera's PhotoFile orientation vocabulary is
+          // up/down/left/right. camd's JPEG dimensions are already
+          // in display orientation, so Tokrah must not swap them.
+          orientation: "up",
           timestamp: shot.timestamp || Date.now(),
+          // camd already wrote the JPEG to /data/camera; that file
+          // is the temporary file Tokrah asks VisionCamera for.
+          saveToTemporaryFileAsync: async () => {
+            if (disposed) throw new Error("Photo has already been disposed.");
+            return shot.path;
+          },
+          dispose: () => {
+            disposed = true;
+          },
         };
       },
     }),
@@ -214,15 +232,37 @@ function usePhotoOutput() {
   );
 }
 
-function useVideoOutput() {
+const VIDEO_RECORDING_UNAVAILABLE =
+  "Video recording to file is not available on SevynOS yet (camd encoder is a live MJPEG ring).";
+
+function createRecorder() {
+  const recorder = {
+    isRecording: false,
+    recordedFileSize: 0,
+    startRecording: async (_onFinished, _onError) => {
+      recorder.isRecording = false;
+      throw new Error(VIDEO_RECORDING_UNAVAILABLE);
+    },
+    stopRecording: async () => {
+      recorder.isRecording = false;
+    },
+    cancelRecording: async () => {
+      recorder.isRecording = false;
+    },
+  };
+  return recorder;
+}
+
+function useVideoOutput(_options) {
   return React.useMemo(
     () => ({
-      startRecording: () =>
-        Promise.reject(
-          new Error(
-            "Video recording to file is not available on SevynOS yet (camd encoder is a live MJPEG ring).",
-          ),
-        ),
+      // Tokrah's VisionCamera v5 flow is
+      // createRecorder({maxDuration}) -> Recorder. Returning the
+      // recorder (instead of only legacy start/stop verbs) keeps
+      // the tap on the honest-error path instead of a TypeError
+      // for a missing createRecorder.
+      createRecorder: async (_recorderOptions) => createRecorder(),
+      startRecording: () => Promise.reject(new Error(VIDEO_RECORDING_UNAVAILABLE)),
       stopRecording: () => Promise.resolve(),
     }),
     [],
@@ -232,6 +272,7 @@ function useVideoOutput() {
 function Camera(props) {
   const isActive = !props || props.isActive !== false;
   const [streaming, setStreaming] = React.useState(false);
+  const [errorMessage, setErrorMessage] = React.useState(null);
   const callbacksRef = React.useRef({});
   callbacksRef.current = {
     onPreviewStarted: props && props.onPreviewStarted,
@@ -251,6 +292,7 @@ function Camera(props) {
       if (previewRunning) return;
       previewRunning = true;
       setStreaming(true);
+      setErrorMessage(null);
       const cb = callbacksRef.current;
       logCamera("preview started (camera:live)");
       if (cb.onPreviewStarted) cb.onPreviewStarted();
@@ -266,8 +308,11 @@ function Camera(props) {
       if (cb.onStopped) cb.onStopped();
     };
     const fireError = (err) => {
+      const error = err instanceof Error ? err : new Error(String(err));
+      setStreaming(false);
+      setErrorMessage(error.message || "Camera unavailable.");
       const cb = callbacksRef.current.onError;
-      if (cb) cb(err instanceof Error ? err : new Error(String(err)));
+      if (cb) cb(error);
     };
 
     const heartbeat = () => {
@@ -343,6 +388,11 @@ function Camera(props) {
   }, [isActive]);
 
   const resizeMode = props && props.resizeMode === "contain" ? "contain" : "cover";
+  const placeholderText = !isActive
+    ? "Camera paused."
+    : errorMessage
+      ? "Camera unavailable: " + errorMessage
+      : "Starting camera…";
   return React.createElement(
     View,
     {
@@ -356,7 +406,34 @@ function Camera(props) {
           resizeMode,
           style: { position: "absolute", left: 0, top: 0, right: 0, bottom: 0 },
         })
-      : null,
+      : React.createElement(
+          View,
+          {
+            style: {
+              position: "absolute",
+              left: 0,
+              top: 0,
+              right: 0,
+              bottom: 0,
+              backgroundColor: "#000000",
+              alignItems: "center",
+              justifyContent: "center",
+              paddingHorizontal: 24,
+            },
+          },
+          React.createElement(
+            Text,
+            {
+              style: {
+                color: "#ffffff",
+                fontSize: 15,
+                lineHeight: 21,
+                textAlign: "center",
+              },
+            },
+            placeholderText,
+          ),
+        ),
     props && props.children,
   );
 }
