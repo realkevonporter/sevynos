@@ -253,6 +253,83 @@ async function main() {
     `code=${r.code} out=${r.out.trim().slice(0, 40)}`,
   );
 
+  // Calls finish forwarders: pin/unpin/pins/block/unblock/blocked/
+  // history-clear/presence/directory/mute/camera. The daemon is up
+  // but not logged in: pins/blocked/history are device-local and
+  // succeed, presence answers honestly "unknown", directory needs
+  // a session ("not logged in" JSON proves the forward), and mute
+  // with no live call fails in the daemon — none may fall through
+  // to usage().
+  const cliOk = async (name, args, needle) => {
+    const res = await run(BIN, ["comms", ...args], env);
+    check(
+      name,
+      res.code === 0 && res.out.includes(needle),
+      `code=${res.code} out=${res.out.trim().slice(0, 120)}`,
+    );
+  };
+  await cliOk("pin forwards", ["pin", "@bob:test.local"], '"pins":["@bob:test.local"]');
+  await cliOk("pins forwards", ["pins"], '"pins":["@bob:test.local"]');
+  await cliOk(
+    "block forwards",
+    ["block", "@carol:test.local"],
+    '"blocked":["@carol:test.local"]',
+  );
+  await cliOk("blocked forwards", ["blocked"], '"blocked":["@carol:test.local"]');
+  await cliOk("unblock forwards", ["unblock", "@carol:test.local"], '"blocked":[]');
+  await cliOk("history-clear forwards", ["history-clear"], '"cleared":0');
+  await cliOk(
+    "presence forwards (unknown when not logged in)",
+    ["presence", "@bob:test.local"],
+    '"presence":"unknown"',
+  );
+  await forwarded("directory", ["directory", "bob"]);
+  r = await run(BIN, ["comms", "mute", "on"], env);
+  check(
+    "mute on reaches the daemon (no active call)",
+    r.code === 1 && r.out.includes("no active call"),
+    `code=${r.code} out=${r.out.trim().slice(0, 120)}`,
+  );
+  r = await run(BIN, ["comms", "camera", "off"], env);
+  check(
+    "camera off reaches the daemon (no active call)",
+    r.code === 1 && r.out.includes("no active call"),
+    `code=${r.code} out=${r.out.trim().slice(0, 120)}`,
+  );
+  r = await run(BIN, ["comms", "mute", "bogus"], env);
+  check(
+    "mute with an unknown value is a usage error",
+    r.code === 1 && r.out.trim() === "" && r.err.includes("sevyn comms"),
+    `code=${r.code} out=${r.out.trim().slice(0, 40)}`,
+  );
+  // Persistence: restart commsd on the same data dir — the pin
+  // must survive (calls-state.json), proving the state is durable,
+  // not daemon memory.
+  daemon.kill();
+  await sleep(500);
+  const daemon2 = spawn(
+    "node",
+    [
+      join(HERE, "commsd.mjs"),
+      "--socket",
+      SOCK,
+      "--data",
+      join(TMP, "data"),
+      "--bridge",
+      "null",
+    ],
+    { stdio: ["ignore", "ignore", daemonErr] },
+  );
+  check("commsd restarts on the same data dir", await waitForSocket(SOCK));
+  await cliOk(
+    "pin survives a commsd restart (persistent calls state)",
+    ["pins"],
+    '"pins":["@bob:test.local"]',
+  );
+  await cliOk("unpin forwards", ["unpin", "@bob:test.local"], '"pins":[]');
+  daemon2.kill();
+  await sleep(500);
+
   // An unknown verb still falls through to usage: exit 1, empty
   // stdout, usage on stderr.
   r = await run(BIN, ["comms", "frobnicate"], env);

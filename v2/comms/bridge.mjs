@@ -31,6 +31,10 @@
 //   joinLiveKit({callId, url, token, video}) -> {ok}   (MatrixRTC: media
 //     via the LiveKit SFU instead of P2P; the daemon supplies the JWT)
 //   leaveLiveKit(callId) -> void
+//   setMicrophoneEnabled(enabled, callId) / setCameraEnabled(enabled,
+//     callId) -> {ok}   (ChromiumBridge only: toggle the live call's
+//     local tracks. NullBridge deliberately lacks them so commsd's
+//     CALLMUTE/CALLCAM fail honestly on a signaling-only box.)
 //   mediaState() -> "none" | "connecting" | "connected"
 //   close() -> void
 
@@ -468,6 +472,22 @@ export class ChromiumBridge {
         /* page may be gone */
       }
     }
+  }
+
+  // CALLMUTE/CALLCAM routing (commsd setCallMedia): toggle the
+  // live call's local audio/video tracks in the page — the same
+  // tracks the P2P sender / LiveKit publication carry, so the
+  // peer really stops receiving mic/camera. Throws when the page
+  // has no such call or no local track of that kind, so commsd
+  // never flips its record for a toggle nothing applied.
+  async setMicrophoneEnabled(enabled, callId) {
+    await this.ensureStarted();
+    return this.callFn("setCallMedia", { callId, kind: "audio", enabled });
+  }
+
+  async setCameraEnabled(enabled, callId) {
+    await this.ensureStarted();
+    return this.callFn("setCallMedia", { callId, kind: "video", enabled });
   }
 
   mediaState() {

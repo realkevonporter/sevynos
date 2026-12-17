@@ -680,6 +680,242 @@ async function main() {
         JSON.stringify(r),
       );
 
+      // -- Calls finish: pins/blocked/presence/directory/mute --------
+      // Pins + blocked persist in <data>/calls-state.json (0600);
+      // a blocked peer cannot be called and their incoming legacy
+      // invite is auto-rejected (never rings, logged call-blocked);
+      // presence/directory ride the mock's new routes; mute/camera
+      // route to the live call's engine (Chromium) or fail honestly
+      // (NullBridge — record must NOT flip); HISTORYCLEAR drops
+      // ended records and keeps the live one.
+      r = await alice.c.cmd("PINS");
+      check("PINS starts empty", r.ok && r.pins.length === 0, JSON.stringify(r));
+      r = await alice.c.cmd("PIN @bob:test.local");
+      check(
+        "PIN bob",
+        r.ok && r.pins.length === 1 && r.pins[0] === "@bob:test.local",
+        JSON.stringify(r),
+      );
+      r = await alice.c.cmd("PIN @bob:test.local");
+      check("PIN is idempotent", r.ok && r.pins.length === 1, JSON.stringify(r));
+      r = await alice.c.cmd("PIN not-a-user");
+      check("PIN rejects a bad user id", r.ok === false, JSON.stringify(r));
+      r = await alice.c.cmd("PIN @carol:test.local");
+      check("PIN carol", r.ok && r.pins.length === 2, JSON.stringify(r));
+      r = await alice.c.cmd("UNPIN @carol:test.local");
+      check(
+        "UNPIN carol",
+        r.ok && r.pins.length === 1 && r.pins[0] === "@bob:test.local",
+        JSON.stringify(r),
+      );
+      {
+        const statePath = path.join(TMP, "alice", "calls-state.json");
+        const st = await fs.stat(statePath);
+        const onDisk = JSON.parse(await fs.readFile(statePath, "utf8"));
+        check(
+          "calls-state.json persists pins at 0600",
+          (st.mode & 0o777) === 0o600 &&
+            onDisk.pins.includes("@bob:test.local") &&
+            Array.isArray(onDisk.blocked),
+          `mode=${(st.mode & 0o777).toString(8)} disk=${JSON.stringify(onDisk)}`,
+        );
+      }
+      r = await alice.c.cmd("PRESENCE @bob:test.local @nobody:test.local");
+      check(
+        "PRESENCE: bob online, unknown user honestly unknown",
+        r.ok &&
+          r.presence.length === 2 &&
+          r.presence[0].userId === "@bob:test.local" &&
+          r.presence[0].presence === "online" &&
+          r.presence[1].presence === "unknown",
+        JSON.stringify(r),
+      );
+      r = await alice.c.cmd("PRESENCE");
+      check("PRESENCE with no user is a usage error", r.ok === false, JSON.stringify(r));
+      r = await alice.c.cmd("DIRECTORY bob");
+      check(
+        "DIRECTORY finds bob with display name + avatar field",
+        r.ok &&
+          r.results.some(
+            (u) =>
+              u.userId === "@bob:test.local" &&
+              u.displayName === "Bob" &&
+              "avatarUrl" in u,
+          ),
+        JSON.stringify(r),
+      );
+      r = await alice.c.cmd("DIRECTORY");
+      check("DIRECTORY with no term is a usage error", r.ok === false, JSON.stringify(r));
+
+      r = await alice.c.cmd("BLOCK @bob:test.local");
+      check(
+        "BLOCK bob",
+        r.ok && r.blocked.length === 1 && r.blocked[0] === "@bob:test.local",
+        JSON.stringify(r),
+      );
+      r = await alice.c.cmd("CALL @bob:test.local --audio --legacy");
+      check(
+        "outgoing CALL to a blocked peer fails",
+        r.ok === false && String(r.error || "").includes("blocked"),
+        JSON.stringify(r),
+      );
+      r = await alice.c.cmd("CALL !call:test.local --audio --legacy");
+      check(
+        "outgoing CALL into a blocked peer's room fails",
+        r.ok === false && String(r.error || "").includes("blocked"),
+        JSON.stringify(r),
+      );
+      r = await alice.c.cmd("RTCCALL @bob:test.local --audio");
+      check(
+        "outgoing RTCCALL to a blocked peer fails",
+        r.ok === false && String(r.error || "").includes("blocked"),
+        JSON.stringify(r),
+      );
+      // Incoming from the blocked peer: auto-rejected, never rings.
+      r = await bob.c.cmd("CALL !call:test.local --audio --legacy");
+      check(
+        "bob calls alice (blocked there)",
+        r.ok && r.state === "ringing",
+        JSON.stringify(r),
+      );
+      const blockedCallId = r.callId;
+      const bobRejected = await waitFor(
+        async () => {
+          const c = await bob.c.cmd("CALLS");
+          return c.ok
+            ? c.calls.find((x) => x.callId === blockedCallId && x.state === "ended")
+            : null;
+        },
+        15000,
+        "bob's blocked call to be auto-rejected",
+      );
+      check("blocked incoming call is auto-rejected (bob sees ended)", !!bobRejected);
+      {
+        const c = await alice.c.cmd("CALLS");
+        check(
+          "blocked call never rings on alice (no record)",
+          c.ok && !c.calls.some((x) => x.callId === blockedCallId),
+          JSON.stringify(c.calls.map((x) => x.callId)),
+        );
+        check(
+          "blocked call is logged call-blocked",
+          alice.logBuf.text.includes('"kind":"call-blocked"'),
+        );
+      }
+      r = await alice.c.cmd("UNBLOCK @bob:test.local");
+      check("UNBLOCK bob", r.ok && r.blocked.length === 0, JSON.stringify(r));
+      r = await alice.c.cmd("BLOCKED");
+      check(
+        "BLOCKED is empty after unblock",
+        r.ok && r.blocked.length === 0,
+        JSON.stringify(r),
+      );
+
+      // Mute/camera on a live legacy call + HISTORYCLEAR keeps live.
+      r = await alice.c.cmd("CALL !call:test.local --video --legacy");
+      check(
+        "alice calls bob for mute/camera",
+        r.ok && r.state === "ringing",
+        JSON.stringify(r),
+      );
+      const muteCallId = r.callId;
+      check(
+        "fresh call record is unmuted, camera on",
+        r.muted === false && r.cameraOff === false,
+        JSON.stringify(r),
+      );
+      const muteIncoming = await waitFor(
+        async () => {
+          const c = await bob.c.cmd("CALLS");
+          return c.ok
+            ? c.calls.find((x) => x.callId === muteCallId && x.state === "incoming")
+            : null;
+        },
+        10000,
+        "bob to see the mute/camera incoming call",
+      );
+      check("bob sees the mute/camera call", !!muteIncoming);
+      r = await bob.c.cmd(`ANSWER ${muteCallId}`);
+      check(
+        "bob answers the mute/camera call",
+        r.ok && r.state === "connected",
+        JSON.stringify(r),
+      );
+      r = await alice.c.cmd("HISTORYCLEAR");
+      check(
+        "HISTORYCLEAR clears ended, keeps the live call",
+        r.ok &&
+          r.cleared >= 1 &&
+          r.calls.some((x) => x.callId === muteCallId) &&
+          !r.calls.some((x) => x.state === "ended"),
+        JSON.stringify(r),
+      );
+      r = await alice.c.cmd("CALLMUTE on");
+      if (bridge === "chromium") {
+        check(
+          "CALLMUTE on mutes via the bridge (record flips)",
+          r.ok && r.callId === muteCallId && r.muted === true,
+          JSON.stringify(r),
+        );
+        r = await alice.c.cmd("CALLCAM off");
+        check(
+          "CALLCAM off turns the camera off via the bridge",
+          r.ok && r.cameraOff === true && r.muted === true,
+          JSON.stringify(r),
+        );
+        r = await alice.c.cmd("CALLMUTE off");
+        check("CALLMUTE off unmutes", r.ok && r.muted === false, JSON.stringify(r));
+        r = await alice.c.cmd("CALLCAM on");
+        check(
+          "CALLCAM on restores the camera",
+          r.ok && r.cameraOff === false,
+          JSON.stringify(r),
+        );
+      } else {
+        check(
+          "CALLMUTE on a NullBridge box fails honestly",
+          r.ok === false && String(r.error || "").includes("media engine unavailable"),
+          JSON.stringify(r),
+        );
+        const c = await alice.c.cmd("CALLS");
+        const live = c.ok ? c.calls.find((x) => x.callId === muteCallId) : null;
+        check(
+          "failed mute does not flip the record (muted stays false in CALLS)",
+          !!live && live.muted === false && live.cameraOff === false,
+          JSON.stringify(live),
+        );
+        r = await alice.c.cmd("CALLCAM off");
+        check(
+          "CALLCAM on a NullBridge box fails honestly",
+          r.ok === false && String(r.error || "").includes("media engine unavailable"),
+          JSON.stringify(r),
+        );
+      }
+      r = await alice.c.cmd("CALLMUTE bogus");
+      check(
+        "CALLMUTE with a bad value is a usage error",
+        r.ok === false,
+        JSON.stringify(r),
+      );
+      r = await alice.c.cmd(`HANGUP ${muteCallId}`);
+      check(
+        "alice hangs up the mute/camera call",
+        r.ok && r.state === "ended",
+        JSON.stringify(r),
+      );
+      r = await alice.c.cmd("CALLMUTE on");
+      check(
+        "CALLMUTE with no live call fails",
+        r.ok === false && String(r.error || "").includes("no active call"),
+        JSON.stringify(r),
+      );
+      r = await alice.c.cmd("HISTORYCLEAR");
+      check(
+        "HISTORYCLEAR after hangup clears the ended record",
+        r.ok && r.cleared >= 1 && !r.calls.some((x) => x.callId === muteCallId),
+        JSON.stringify(r),
+      );
+
       // -- MatrixRTC (P5): full lifecycle against the mock backend ----
       // The mock homeserver now serves the MSC4143 transports
       // endpoint (advertising the mock lk-jwt-service), the OpenID

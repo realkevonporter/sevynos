@@ -24,6 +24,12 @@ apps.ts, built only when --messages-hbc is passed, permissions
 ["cli.exec", "browser"], renderer "fabric" for the Fabric port. The
 image build never passes --messages-hbc, so no messages bundle is
 baked into the image.
+Calls is Store-only too (Calls finish): it stays in apps.ts (the
+shell's appd-down fallback list + icon staging), but the stock loop
+below SKIPS it, so no calls.sevyn is baked into pristine. Its
+bundle is built standalone only when --comms-hbc is passed (the
+Store build; the genesis image no longer passes it). Messages is
+unaffected: comms.hbc serves Calls only since the Messages split.
   - bundleHash = sha256(app.hbc),
   - terminal: system + protected, signed with a fresh Ed25519 keypair
     generated for this image build; the public key lands in the
@@ -401,6 +407,11 @@ def main():
         print(f"trusted key: {key_id}")
 
         for app in apps:
+            if app["id"] == "calls":
+                # Store-only (see docstring): never baked into
+                # pristine; built standalone below when --comms-hbc
+                # is passed for the Store.
+                continue
             ov = OVERRIDES.get(app["id"], {})
             app_hbc = hbc_for.get(app["id"], hbc)
             manifest = {
@@ -439,6 +450,34 @@ def main():
             print(f"  {app['id']}.sevyn ({signed}, "
                   f"system={manifest['system']}, "
                   f"perms={manifest['permissions']}{native}{renderer})")
+
+        if args.comms_hbc:
+            # Standalone Store app (Calls finish): Calls is skipped
+            # by the stock loop above, so its bundle is built here
+            # only when --comms-hbc is passed — the Store build
+            # passes it, the genesis image does not, so no
+            # calls.sevyn is baked into the image. Manifest fields
+            # mirror the old stock fields (apps.ts colour/glyph,
+            # OVERRIDES permissions); version/build stay at the old
+            # stock stamp until the Store catalog entry lands —
+            # bump both together then.
+            manifest = {
+                "id": "calls",
+                "name": "Calls",
+                "version": "1.0.0",
+                "build": 0,
+                "entry": "app.hbc",
+                "color": "#7c3aed",
+                "glyph": "V",
+                "system": False,
+                "protected": False,
+                "singleInstance": True,
+                "permissions": OVERRIDES["calls"]["permissions"],
+                "bundleHash": sha256_hex(hbc_for["calls"]),
+            }
+            write_bundle(out_dir / "calls.sevyn", manifest, hbc_for["calls"])
+            print("  calls.sevyn (standalone Store app, unsigned, "
+                  "system=False, perms=['camera', 'cli.exec', 'browser'])")
 
         if args.solitaire_hbc:
             # Standalone Store app (Kevon, 2026-12-08): Solitaire is
@@ -577,7 +616,8 @@ def main():
             print("  badsystem.sevyn (test fixture, untrusted system)")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-    print(f"wrote {len(apps)} stock bundles to {out_dir}")
+    stock = len([a for a in apps if a["id"] != "calls"])
+    print(f"wrote {stock} stock bundles to {out_dir}")
     return 0
 
 
