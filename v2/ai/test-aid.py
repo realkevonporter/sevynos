@@ -410,15 +410,22 @@ def resp_gemini_text(content):
                         "finishReason": "STOP"}]}}
 
 
-def resp_gemini_tool_calls(calls):
+def resp_gemini_tool_calls(calls, sigs=None):
     """calls: [(name, args_dict)] -> one generateContent reply.
     Gemini returns no call ids, so there are none here — the
-    backend synthesises call_0, call_1, ... per round."""
+    backend synthesises call_0, call_1, ... per round. sigs, when
+    given, aligns with calls: a non-None entry rides part-level as
+    thoughtSignature, the way Gemini 3 returns it (parallel calls:
+    only the first part carries one)."""
+    parts = []
+    for i, (name, args) in enumerate(calls):
+        part = {"functionCall": {"name": name, "args": args}}
+        if sigs and i < len(sigs) and sigs[i]:
+            part["thoughtSignature"] = sigs[i]
+        parts.append(part)
     return {"status": 200, "body": {
-        "candidates": [{"content": {"parts": [
-            {"functionCall": {"name": name, "args": args}}
-            for name, args in calls]},
-            "finishReason": "STOP"}]}}
+        "candidates": [{"content": {"parts": parts},
+                        "finishReason": "STOP"}]}}
 
 
 def resp_gemini_sse(parts, delay=0.05):
@@ -1784,6 +1791,73 @@ def main():
               direct_gemini_call.stdout.splitlines() == [
                   "LAUNCH files", "END"],
               direct_gemini_call.stdout)
+
+        # 14n-g. Thought signatures (2026-12-17 GF65 HTTP 400:
+        #      "Function call is missing a thought_signature in
+        #      functionCall parts"). Gemini 3 signs the first
+        #      functionCall part; round 2 must echo it verbatim,
+        #      part-level. Parallel second calls carry none and
+        #      must get none. Unsigned history gets Google's
+        #      documented dummy on the first call only.
+        def round2_call_parts():
+            return [p for content in
+                    fake_gemini.requests[1].get("contents", [])
+                    for p in content.get("parts", [])
+                    if "functionCall" in p]
+        # Non-streamed (plain JSON body) signed parallel calls.
+        fake_gemini.set_scenario([
+            resp_gemini_tool_calls(
+                [("read", {"path": str(read_root / "settings.json")}),
+                 ("read", {"path": str(read_root / "registry.json")})],
+                sigs=["sig-plain-abc+/=", None]),
+            resp_gemini_tool_calls([("launch", {"id": "files"})]),
+        ])
+        c.send("ASK read both files then launch files")
+        check("ASK gemini-ai signed calls -> allowed=3",
+              c.readline() ==
+              "OK backend=gemini-ai allowed=3 denied=0 failed=0")
+        parts2 = round2_call_parts() if len(fake_gemini.requests) == 2 else []
+        check("round 2 echoes thoughtSignature verbatim, first only",
+              len(parts2) == 2 and
+              parts2[0].get("thoughtSignature") == "sig-plain-abc+/=" and
+              "thoughtSignature" not in parts2[1],
+              json.dumps(parts2))
+        # Streamed signed call: signature survives SSE accumulation.
+        fake_gemini.set_scenario([
+            resp_gemini_sse([
+                {"functionCall": {
+                    "name": "read",
+                    "args": {"path": str(read_root / "settings.json")}},
+                 "thoughtSignature": "sig-stream-xyz"}]),
+            resp_gemini_tool_calls([("launch", {"id": "files"})]),
+        ])
+        c.send("ASK read the settings then launch files")
+        check("ASK gemini-ai streamed signed call -> allowed=2",
+              c.readline() ==
+              "OK backend=gemini-ai allowed=2 denied=0 failed=0")
+        parts2 = round2_call_parts() if len(fake_gemini.requests) == 2 else []
+        check("round 2 echoes streamed thoughtSignature verbatim",
+              len(parts2) == 1 and
+              parts2[0].get("thoughtSignature") == "sig-stream-xyz",
+              json.dumps(parts2))
+        # Unsigned history: dummy on first call only.
+        fake_gemini.set_scenario([
+            resp_gemini_tool_calls(
+                [("read", {"path": str(read_root / "settings.json")}),
+                 ("read", {"path": str(read_root / "registry.json")})]),
+            resp_gemini_tool_calls([("launch", {"id": "files"})]),
+        ])
+        c.send("ASK read both files then launch files")
+        check("ASK gemini-ai unsigned calls -> allowed=3",
+              c.readline() ==
+              "OK backend=gemini-ai allowed=3 denied=0 failed=0")
+        parts2 = round2_call_parts() if len(fake_gemini.requests) == 2 else []
+        check("unsigned history: dummy signature on first call only",
+              len(parts2) == 2 and
+              parts2[0].get("thoughtSignature") ==
+              "skip_thought_signature_validator" and
+              "thoughtSignature" not in parts2[1],
+              json.dumps(parts2))
 
         # 14n-h. The request contract (2026-12-11 GF65 HTTP 400):
         #      the default model is a current one (gemini-2.5-flash
