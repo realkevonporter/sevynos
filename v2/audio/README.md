@@ -82,6 +82,31 @@ MIXERVOLUME <0..100>
                   -> status (the hardware Master level — the one
                      system volume, Music + Chromium; clamped,
                      amixer-style; no-audio-device with no hardware)
+MICSTART          -> {ok, streaming, sampleRate, channels, shm}
+                     (mic capture into the /sevyn-mic-audio SHM
+                     ring for commsd; idempotent; busy while
+                     recording)
+MICSTOP           -> {ok, streaming:false, recording} (idempotent;
+                     never stops a recording)
+RECORD <abs .wav> -> {ok, recording:true, path, sampleRate,
+                     channels:1, frames:0} — record the mic to a
+                     mono s16le WAV at the negotiated capture rate
+                     (48 kHz normally). Placeholder header up
+                     front, finalized on RECORDSTOP; the file must
+                     not exist (already-exists — never overwrites);
+                     busy while a call holds the mic or another
+                     take is running. Record-only audio is NOT
+                     published to the mic SHM ring. STATUS carries
+                     recording / recordPath / recordFrames (sample
+                     frames) / recordSampleRate / recordError;
+                     recordPath+recordFrames keep the last take.
+                     Terminal: `sevyn music record <path>`.
+RECORDSTOP        -> {ok, recording:false, path, frames,
+                     durationSec, sampleRate, channels, error}
+                     (error "" on a clean take; a mid-take write
+                     failure keeps the partial WAV and names it).
+                     Not recording: idle. SHUTDOWN finalizes too.
+                     Terminal: `sevyn music record-stop`.
 SCAN [dir]        -> {ok, tracks:[{id, title, artist, album,
                       durationSec, path, format}]} (default /data;
                       undecodable files skipped, never fail the scan)
@@ -99,7 +124,9 @@ SHUTDOWN          -> {ok}, then a clean exit (tests)
 
 Stable error codes: `idle | not-found | unsupported-format |
 decode-error | out-of-range | bad-argument | no-audio-device |
-unsupported-sample-format | stream-error`. A bad call is always a clean
+unsupported-sample-format | stream-error | busy` (capture owned by
+a call or a recording) `| already-exists` (RECORD refuses to
+overwrite) `| io-error` (RECORD create/write/finalize failure). A bad call is always a clean
 `{ok:false}` reply — the daemon never drops a connection and never
 dies on input. That is the guard the old volume-up bug needed: the
 host only ever sees JSON.
@@ -142,13 +169,17 @@ decoder libraries, no sound server.
 
 ## Tests
 
-`node test-audiod.mjs` — 78 assertions, exit 0 on pass. Spawns
+`node test-audiod.mjs` — exit 0 on pass. Spawns
 audiod with `--device null` and drives the socket: idle-state guards,
 bad calls (missing file, non-audio file, garbage/NaN seek + volume,
 idle pause/resume/seek), all 7 test WAVs (real durations + real-time
 position advance), pause-freeze / resume / seek / volume edges,
 track switching, mp3/flac/ogg clips to clean end-of-track, SCAN
-(real durations, bad files skipped), clean SHUTDOWN + exit 0.
+(real durations, bad files skipped), mic ring + RECORD to a WAV
+file on the null capture device (silent samples, real frame flow:
+busy/already-exists/bad-path guards, finalized header checked
+byte-for-byte against the reported frame count), clean SHUTDOWN +
+exit 0.
 Runs in CI as the `audiod` job in `.github/workflows/quality.yml`.
 
 What the harness **cannot** prove: audible output on real hardware

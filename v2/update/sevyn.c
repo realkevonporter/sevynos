@@ -499,6 +499,11 @@ static void print_usage(FILE *f)
             "  sevyn music seek <seconds>  seek inside the current track\n"
             "  sevyn music volume <0..100> set playback volume (clamped)\n"
             "  sevyn music scan [dir]      list playable files (JSON)\n"
+            "  sevyn music record <path>   record the mic to a new .wav\n"
+            "                              file (absolute path; never\n"
+            "                              overwrites; busy during a call)\n"
+            "  sevyn music record-stop     stop recording, finalize the\n"
+            "                              .wav (JSON: path/frames/seconds)\n"
             "  sevyn cast [--socket <path>] <verb>\n"
             "                              talk to a castd other than the\n"
             "                              system one (harness socket)\n"
@@ -8788,6 +8793,13 @@ static int cmd_music(int argc, char **argv)
         snprintf(cmd, sizeof(cmd), "VOLUME %s", argv[3]);
         return audio_roundtrip(cmd);
     }
+    if (strcmp(verb, "record") == 0 && argc == 4) {
+        char cmd[4096];
+        snprintf(cmd, sizeof(cmd), "RECORD %s", argv[3]);
+        return audio_roundtrip(cmd);
+    }
+    if (strcmp(verb, "record-stop") == 0 && argc == 3)
+        return audio_roundtrip("RECORDSTOP");
     if (strcmp(verb, "scan") == 0 && (argc == 3 || argc == 4)) {
         char cmd[4096];
         if (argc == 4)

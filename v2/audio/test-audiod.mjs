@@ -11,6 +11,8 @@
 //   drop-and-reconnect),
 //   SCAN with real probed durations, live mic capture (MICSTART —
 //   SHM ring seq discipline + real-time frame flow) and live
+//   RECORD/RECORDSTOP to a WAV file on the null capture device
+//   (silent samples, real frame flow, finalized header),
 //   remote-audio playout (LIVESTART — a JS writer feeds sine chunks
 //   into the ring the way commsd will, and the daemon consumes
 //   them), and a clean SHUTDOWN.
@@ -970,6 +972,184 @@ async function main() {
   check("mic restart: ring reset, newest chunk seq complete", micReOk, micReDetail);
   const micStop2 = await cmd("MICSTOP");
   check("micstop (restart): ok", micStop2.ok && !micStop2.streaming);
+
+  // --- RECORD / RECORDSTOP: mic capture to a WAV file -------------------
+  // The null PCM captures silence at real time, so this proves the
+  // whole path except non-zero samples: frame flow, STATUS fields,
+  // busy/already-exists/bad-path guards, and a finalized header that
+  // matches the reported frame count byte-for-byte. A real mic on
+  // the GF65 proves the samples themselves.
+  const recDir = path.dirname(SOCK);
+  const recPath = path.join(recDir, `sevyn-record-test-${process.pid}.wav`);
+  const recExisting = path.join(
+    recDir,
+    `sevyn-record-existing-${process.pid}.wav`,
+  );
+  await fs.rm(recPath, { force: true });
+  await fs.writeFile(recExisting, "sentinel-do-not-overwrite");
+  const sRec0 = await cmd("STATUS");
+  check(
+    "status: record fields present, not recording",
+    sRec0.ok &&
+      sRec0.recording === false &&
+      typeof sRec0.recordPath === "string" &&
+      typeof sRec0.recordFrames === "number" &&
+      typeof sRec0.recordSampleRate === "number" &&
+      sRec0.recordError === "",
+    JSON.stringify(sRec0).slice(0, 200),
+  );
+  const recStopIdle = await cmd("RECORDSTOP");
+  check(
+    "recordstop while idle: clean idle error",
+    !recStopIdle.ok && recStopIdle.code === "idle",
+    JSON.stringify(recStopIdle),
+  );
+  const recRelative = await cmd("RECORD relative/take.wav");
+  check(
+    "record relative path: clean bad-argument",
+    !recRelative.ok && recRelative.code === "bad-argument",
+  );
+  const recBadExt = await cmd(
+    `RECORD ${path.join(recDir, `take-${process.pid}.mp3`)}`,
+  );
+  check(
+    "record non-.wav path: clean bad-argument",
+    !recBadExt.ok && recBadExt.code === "bad-argument",
+  );
+  const recNoDir = await cmd(
+    `RECORD ${path.join(recDir, "no-such-dir-xyz", "take.wav")}`,
+  );
+  check(
+    "record into missing directory: clean not-found",
+    !recNoDir.ok && recNoDir.code === "not-found",
+    JSON.stringify(recNoDir),
+  );
+  const recOverwrite = await cmd(`RECORD ${recExisting}`);
+  check(
+    "record over existing file: clean already-exists",
+    !recOverwrite.ok && recOverwrite.code === "already-exists",
+    JSON.stringify(recOverwrite),
+  );
+  check(
+    "record refused overwrite: sentinel untouched",
+    (await fs.readFile(recExisting, "utf8")) ===
+      "sentinel-do-not-overwrite",
+  );
+  const recStart = await cmd(`RECORD ${recPath}`);
+  check(
+    "record: ok, recording, 48 kHz mono",
+    recStart.ok &&
+      recStart.recording &&
+      recStart.path === recPath &&
+      recStart.sampleRate === 48000 &&
+      recStart.channels === 1 &&
+      recStart.frames === 0,
+    JSON.stringify(recStart).slice(0, 200),
+  );
+  const recAgain = await cmd(
+    `RECORD ${path.join(recDir, `other-${process.pid}.wav`)}`,
+  );
+  check(
+    "record while recording: clean busy",
+    !recAgain.ok && recAgain.code === "busy",
+    JSON.stringify(recAgain),
+  );
+  const micDuringRec = await cmd("MICSTART");
+  check(
+    "micstart while recording: clean busy (single consumer)",
+    !micDuringRec.ok && micDuringRec.code === "busy",
+    JSON.stringify(micDuringRec),
+  );
+  const micStopDuringRec = await cmd("MICSTOP");
+  check(
+    "micstop while recording: ok, does not stop the take",
+    micStopDuringRec.ok &&
+      !micStopDuringRec.streaming &&
+      micStopDuringRec.recording === true,
+    JSON.stringify(micStopDuringRec),
+  );
+  await sleep(1100);
+  const sRec1 = await cmd("STATUS");
+  check(
+    "status: recording with frames advancing at ~real time",
+    sRec1.ok &&
+      sRec1.recording &&
+      sRec1.recordPath === recPath &&
+      sRec1.recordSampleRate === 48000 &&
+      sRec1.recordFrames >= 20000 &&
+      sRec1.recordFrames <= 90000 &&
+      !sRec1.micStreaming,
+    `recordFrames ${sRec1.recordFrames} after ~1.1s`,
+  );
+  const recStop = await cmd("RECORDSTOP");
+  check(
+    "recordstop: ok, frames + duration reported, no error",
+    recStop.ok &&
+      !recStop.recording &&
+      recStop.path === recPath &&
+      recStop.frames >= sRec1.recordFrames &&
+      recStop.sampleRate === 48000 &&
+      Math.abs(recStop.durationSec - recStop.frames / 48000) < 0.01 &&
+      recStop.error === "",
+    JSON.stringify(recStop).slice(0, 200),
+  );
+  const sRec2 = await cmd("STATUS");
+  check(
+    "status after recordstop: last take kept, frames frozen",
+    sRec2.ok &&
+      !sRec2.recording &&
+      sRec2.recordPath === recPath &&
+      sRec2.recordFrames === recStop.frames,
+    `recordFrames ${sRec2.recordFrames}, stop frames ${recStop.frames}`,
+  );
+  // The finalized WAV: canonical 44-byte PCM header whose sizes
+  // match the reported frame count and the bytes on disk.
+  const wav = await fs.readFile(recPath);
+  const wavOk =
+    wav.length === 44 + recStop.frames * 2 &&
+    wav.toString("ascii", 0, 4) === "RIFF" &&
+    wav.readUInt32LE(4) === 36 + recStop.frames * 2 &&
+    wav.toString("ascii", 8, 12) === "WAVE" &&
+    wav.toString("ascii", 12, 16) === "fmt " &&
+    wav.readUInt32LE(16) === 16 &&
+    wav.readUInt16LE(20) === 1 && // PCM
+    wav.readUInt16LE(22) === 1 && // mono
+    wav.readUInt32LE(24) === 48000 &&
+    wav.readUInt32LE(28) === 96000 && // byte rate
+    wav.readUInt16LE(32) === 2 && // block align
+    wav.readUInt16LE(34) === 16 && // bits
+    wav.toString("ascii", 36, 40) === "data" &&
+    wav.readUInt32LE(40) === recStop.frames * 2;
+  check(
+    "recorded WAV: finalized header matches frames + file size",
+    wavOk,
+    `file ${wav.length} bytes, frames ${recStop.frames}`,
+  );
+  const recStopAgain = await cmd("RECORDSTOP");
+  check(
+    "recordstop twice: clean idle error",
+    !recStopAgain.ok && recStopAgain.code === "idle",
+  );
+  // The other direction of single-consumer: a call holding the mic
+  // refuses RECORD, and the finished take still refuses overwrite.
+  const micForBusy = await cmd("MICSTART");
+  check("micstart for record-busy check: ok", micForBusy.ok);
+  const recDuringCall = await cmd(
+    `RECORD ${path.join(recDir, `during-call-${process.pid}.wav`)}`,
+  );
+  check(
+    "record while call holds mic: clean busy",
+    !recDuringCall.ok && recDuringCall.code === "busy",
+    JSON.stringify(recDuringCall),
+  );
+  await cmd("MICSTOP");
+  const recOverwriteTake = await cmd(`RECORD ${recPath}`);
+  check(
+    "record over finished take: clean already-exists",
+    !recOverwriteTake.ok && recOverwriteTake.code === "already-exists",
+  );
+  await fs.rm(recPath, { force: true });
+  await fs.rm(recExisting, { force: true });
 
   // --- video audio: VIDEOSTART / VIDEOSTOP ---------------------------
   // The video ring is videod-owned: audiod opens the existing

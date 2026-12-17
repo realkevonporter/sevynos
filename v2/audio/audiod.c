@@ -48,6 +48,28 @@
  *                       see audio-shm.h). The capture thread owns
  *                       the ring; commsd reads it. Idempotent.
  *   MICSTOP           stop mic capture (the ring stays mapped)
+ *   RECORD <abs .wav> record mic capture to a WAV file (mono s16le
+ *                     at the negotiated capture rate, 48 kHz
+ *                     normally; placeholder header written up front,
+ *                     finalized on RECORDSTOP). The file must not
+ *                     already exist — RECORD never overwrites.
+ *                     Capture is single-consumer: RECORD while a
+ *                     call holds the mic (MICSTART), MICSTART while
+ *                     recording, and RECORD while recording all
+ *                     fail cleanly with code "busy" rather than
+ *                     sharing the device. A record-only capture
+ *                     does NOT publish to the mic SHM ring, so a
+ *                     recording never leaks into a call. STATUS
+ *                     reports recording/recordPath/recordFrames/
+ *                     recordSampleRate/recordError (recordPath and
+ *                     recordFrames keep the last take after stop).
+ *   RECORDSTOP        stop recording, finalize the WAV header,
+ *                     reply {recording:false, path, frames,
+ *                     durationSec, sampleRate, error} (error is ""
+ *                     on a clean take; a mid-take write failure
+ *                     keeps the partial file and names it there).
+ *                     Not recording: clean "idle" error. SHUTDOWN
+ *                     also finalizes an in-progress take.
  *   LIVESTART         start live playout from the
  *                       /sevyn-remote-audio SHM ring (commsd writes
  *                       peer PCM into it; audiod plays it through
@@ -92,7 +114,10 @@
  *   idle | not-found | unsupported-format | decode-error |
  *   out-of-range | bad-argument | no-audio-device |
  *   unsupported-sample-format | stream-error (stream connect /
- *   TLS / HTTP / stall failures; the message says which)
+ *   TLS / HTTP / stall failures; the message says which) |
+ *   busy (capture already owned by a call or a recording) |
+ *   already-exists (RECORD refuses to overwrite) | io-error
+ *   (RECORD file create/write/finalize failure)
  * A bad call is always a clean {ok:false} reply — never a crash, never
  * a dropped connection. That is the whole point: the old Music rebuild
  * died because a volume-up rejection escaped into Genesis; here the
@@ -324,6 +349,17 @@ typedef struct live_state {
   uint8_t *mic_shm;        /* mapped segment, NULL until first MICSTART */
   int mic_shm_fd;
   uint64_t mic_frames;     /* chunks published */
+  /* Mic recording to file (RECORD). Mutually exclusive with the
+   * call consumer above (mic_running): one capture thread, one
+   * consumer, the other start verb answers "busy". record_fp is
+   * written by the mic thread and finalized by RECORDSTOP, both
+   * under mu, so the header rewrite never races a chunk write. */
+  bool recording;
+  FILE *record_fp;         /* open WAV, NULL when not recording */
+  char record_path[1024];  /* current/last take, "" before the first */
+  uint64_t record_frames;  /* sample frames written (not chunks) */
+  int record_rate;         /* negotiated capture rate for the take */
+  char record_error[256];  /* mid-take write failure, "" when clean */
   /* Remote playout (audiod reads /sevyn-remote-audio). */
   bool live_running;
   bool live_thread_running;
@@ -938,17 +974,44 @@ static void *mic_thread_fn(void *arg) {
     }
     if (got < AUD_SHM_FRAME_SAMPLES)
       break; /* stopping mid-chunk */
-    uint8_t *chunk = aud_shm_chunk(shm, n);
-    uint32_t seq = aud_shm_chunk_seq(n);
-    aud_shm_begin_write(chunk, seq);
-    memcpy(chunk + 4, buf, AUD_SHM_CHUNK_BYTES);
-    aud_shm_end_write(chunk, seq);
-    struct aud_shm_header *h = (struct aud_shm_header *)shm;
-    __atomic_store_n(&h->write_pos, n + 1, __ATOMIC_RELEASE);
+    /* One consumer at a time (RECORD vs MICSTART answer "busy" to
+     * each other), decided per chunk under mu: a call publishes to
+     * the SHM ring, a recording writes the WAV file, never both —
+     * so record-only audio cannot leak into the call ring. The
+     * file write rides mu (960 bytes per 10 ms chunk): RECORDSTOP
+     * finalizes the header under the same lock after joining this
+     * thread, so a chunk write can never race the header rewrite. */
     pthread_mutex_lock(&g_live.mu);
-    g_live.mic_frames++;
+    if (g_live.mic_running && shm != NULL) {
+      uint8_t *chunk = aud_shm_chunk(shm, n);
+      uint32_t seq = aud_shm_chunk_seq(n);
+      aud_shm_begin_write(chunk, seq);
+      memcpy(chunk + 4, buf, AUD_SHM_CHUNK_BYTES);
+      aud_shm_end_write(chunk, seq);
+      struct aud_shm_header *h = (struct aud_shm_header *)shm;
+      __atomic_store_n(&h->write_pos, n + 1, __ATOMIC_RELEASE);
+      g_live.mic_frames++;
+      n++;
+    } else if (g_live.recording && g_live.record_fp != NULL &&
+               g_live.record_error[0] == '\0') {
+      /* RIFF sizes are u32: refuse to grow past what the header can
+       * describe (~12 h of 48 kHz mono) instead of wrapping them. */
+      uint64_t next = g_live.record_frames + AUD_SHM_FRAME_SAMPLES;
+      if (next * 2 > 0xfffff000ULL) {
+        snprintf(g_live.record_error, sizeof(g_live.record_error),
+                 "recording reached the WAV size limit; take truncated");
+        log_line("record: %s", g_live.record_error);
+      } else if (fwrite(buf, 2, AUD_SHM_FRAME_SAMPLES,
+                        g_live.record_fp) != AUD_SHM_FRAME_SAMPLES ||
+                 fflush(g_live.record_fp) != 0) {
+        snprintf(g_live.record_error, sizeof(g_live.record_error),
+                 "cannot write recording file: %s", strerror(errno));
+        log_line("record: %s", g_live.record_error);
+      } else {
+        g_live.record_frames = next;
+      }
+    }
     pthread_mutex_unlock(&g_live.mu);
-    n++;
     timespec_add_ms(&deadline, 10);
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
@@ -1100,8 +1163,237 @@ static void *live_playout_thread(void *arg) {
  * never write shared state on exit. */
 static void fail_json(char *out, size_t cap, const char *code,
                       const char *msg);
+static void json_escape_into(char *dst, size_t cap, const char *src);
+
+/* --- WAV recording (RECORD / RECORDSTOP) --------------------------- */
+/* Canonical 44-byte PCM WAV header, mono s16le. Written as a
+ * placeholder (0 frames) before capture starts and rewritten with
+ * the real frame count on stop, so a take is a valid WAV from the
+ * first chunk on and an interrupted daemon leaves a parseable file
+ * whose header under-reports rather than a corrupt one. */
+static void wav_put_le16(uint8_t *p, uint16_t v) {
+  p[0] = (uint8_t)(v & 0xff);
+  p[1] = (uint8_t)((v >> 8) & 0xff);
+}
+static void wav_put_le32(uint8_t *p, uint32_t v) {
+  p[0] = (uint8_t)(v & 0xff);
+  p[1] = (uint8_t)((v >> 8) & 0xff);
+  p[2] = (uint8_t)((v >> 16) & 0xff);
+  p[3] = (uint8_t)((v >> 24) & 0xff);
+}
+static int wav_write_header(FILE *fp, int rate, uint64_t frames) {
+  uint32_t data_bytes = (uint32_t)(frames * 2);
+  uint8_t h[44];
+  memcpy(h + 0, "RIFF", 4);
+  wav_put_le32(h + 4, 36 + data_bytes);
+  memcpy(h + 8, "WAVE", 4);
+  memcpy(h + 12, "fmt ", 4);
+  wav_put_le32(h + 16, 16);                    /* fmt chunk size */
+  wav_put_le16(h + 20, 1);                     /* PCM */
+  wav_put_le16(h + 22, 1);                     /* mono */
+  wav_put_le32(h + 24, (uint32_t)rate);
+  wav_put_le32(h + 28, (uint32_t)rate * 2);    /* byte rate */
+  wav_put_le16(h + 32, 2);                     /* block align */
+  wav_put_le16(h + 34, 16);                    /* bits per sample */
+  memcpy(h + 36, "data", 4);
+  wav_put_le32(h + 40, data_bytes);
+  if (fseek(fp, 0, SEEK_SET) != 0)
+    return -1;
+  if (fwrite(h, 1, sizeof(h), fp) != sizeof(h))
+    return -1;
+  if (fflush(fp) != 0)
+    return -1;
+  /* Land back at EOF so a finalize-then-keep-writing mistake can
+   * never scribble over samples (finalize is terminal today). */
+  if (fseek(fp, 0, SEEK_END) != 0)
+    return -1;
+  return 0;
+}
+
+/* RECORD path rules: absolute, .wav (any case), a real basename,
+ * no control characters, fits the STATUS buffer. Existence and
+ * parent-directory checks happen at open (O_EXCL), not here, so
+ * there is no check-then-create race. Returns NULL when valid. */
+static const char *record_path_problem(const char *path) {
+  if (path == NULL || path[0] == '\0')
+    return "RECORD requires an absolute .wav path";
+  if (path[0] != '/')
+    return "RECORD requires an absolute .wav path";
+  size_t len = strlen(path);
+  if (len >= 1024)
+    return "RECORD path is too long";
+  if (len < 5 || strcasecmp(path + len - 4, ".wav") != 0)
+    return "RECORD requires a .wav path";
+  const char *base = strrchr(path, '/');
+  if (base == NULL || strlen(base + 1) <= 4)
+    return "RECORD requires a file name before .wav";
+  for (const char *c = path; *c != '\0'; c++) {
+    if ((unsigned char)*c < 0x20 || (unsigned char)*c == 0x7f)
+      return "RECORD path contains control characters";
+  }
+  return NULL;
+}
+
+static void cmd_record(const char *path, char *out, size_t cap) {
+  const char *problem = record_path_problem(path);
+  if (problem != NULL) {
+    fail_json(out, cap, "bad-argument", problem);
+    return;
+  }
+  pthread_mutex_lock(&g_live.mu);
+  if (g_live.recording) {
+    pthread_mutex_unlock(&g_live.mu);
+    fail_json(out, cap, "busy",
+              "already recording; RECORDSTOP before starting another take");
+    return;
+  }
+  if (g_live.mic_running) {
+    pthread_mutex_unlock(&g_live.mu);
+    fail_json(out, cap, "busy",
+              "microphone is in use by a call (MICSTART); "
+              "recording cannot share it");
+    return;
+  }
+  char err[256];
+  snd_pcm_t *pcm = NULL;
+  int rate = 0;
+  if (mic_open_capture(&pcm, &rate, err, sizeof(err)) != 0) {
+    pthread_mutex_unlock(&g_live.mu);
+    fail_json(out, cap, "no-audio-device", err);
+    return;
+  }
+  /* O_EXCL: a take never overwrites an existing file — the caller
+   * picks a fresh name (Studio timestamps its takes). */
+  int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+  if (fd < 0) {
+    int e = errno;
+    snd_pcm_close(pcm);
+    pthread_mutex_unlock(&g_live.mu);
+    if (e == EEXIST)
+      fail_json(out, cap, "already-exists",
+                "RECORD refuses to overwrite an existing file");
+    else if (e == ENOENT || e == ENOTDIR)
+      fail_json(out, cap, "not-found",
+                "RECORD directory does not exist");
+    else {
+      char msg[256];
+      snprintf(msg, sizeof(msg), "cannot create recording file: %s",
+               strerror(e));
+      fail_json(out, cap, "io-error", msg);
+    }
+    return;
+  }
+  FILE *fp = fdopen(fd, "wb");
+  if (fp == NULL || wav_write_header(fp, rate, 0) != 0) {
+    if (fp != NULL)
+      fclose(fp);
+    else
+      close(fd);
+    unlink(path);
+    snd_pcm_close(pcm);
+    pthread_mutex_unlock(&g_live.mu);
+    fail_json(out, cap, "io-error", "cannot write recording file header");
+    return;
+  }
+  snprintf(g_live.record_path, sizeof(g_live.record_path), "%s", path);
+  g_live.record_fp = fp;
+  g_live.record_frames = 0;
+  g_live.record_rate = rate;
+  g_live.record_error[0] = '\0';
+  g_live.recording = true;
+  g_live.mic_pcm = pcm;
+  g_live.mic_rate = rate;
+  g_live.mic_stop = 0;
+  g_live.mic_thread_running = true;
+  if (pthread_create(&g_live.mic_thread, NULL, mic_thread_fn, NULL) != 0) {
+    fclose(fp);
+    unlink(path);
+    snd_pcm_close(pcm);
+    g_live.record_fp = NULL;
+    g_live.recording = false;
+    g_live.mic_pcm = NULL;
+    g_live.mic_thread_running = false;
+    pthread_mutex_unlock(&g_live.mu);
+    fail_json(out, cap, "no-audio-device", "cannot start mic thread");
+    return;
+  }
+  pthread_mutex_unlock(&g_live.mu);
+  log_line("record: recording started (%d Hz) -> %s", rate, path);
+  char path_esc[2048];
+  json_escape_into(path_esc, sizeof(path_esc), path);
+  snprintf(out, cap,
+           "{\"ok\":true,\"recording\":true,\"path\":\"%s\","
+           "\"sampleRate\":%d,\"channels\":1,\"frames\":0}\n",
+           path_esc, rate);
+}
+
+static void cmd_recordstop(char *out, size_t cap) {
+  pthread_mutex_lock(&g_live.mu);
+  if (!g_live.recording) {
+    pthread_mutex_unlock(&g_live.mu);
+    fail_json(out, cap, "idle", "not recording");
+    return;
+  }
+  g_live.recording = false;
+  g_live.mic_stop = 1;
+  pthread_t th = g_live.mic_thread;
+  pthread_mutex_unlock(&g_live.mu);
+  pthread_join(th, NULL);
+  pthread_mutex_lock(&g_live.mu);
+  g_live.mic_pcm = NULL;
+  g_live.mic_thread_running = false;
+  FILE *fp = g_live.record_fp;
+  g_live.record_fp = NULL;
+  char path[1024];
+  snprintf(path, sizeof(path), "%s", g_live.record_path);
+  uint64_t frames = g_live.record_frames;
+  int rate = g_live.record_rate;
+  char rec_err[256];
+  snprintf(rec_err, sizeof(rec_err), "%s", g_live.record_error);
+  /* Finalize under mu: no new RECORD can start (and overwrite the
+   * record_* fields) until the header is rewritten and closed.
+   * record_path/record_frames stay set afterwards so STATUS keeps
+   * reporting the last take. */
+  int finalize_rc = fp != NULL ? wav_write_header(fp, rate, frames) : -1;
+  if (fp != NULL) {
+    if (finalize_rc == 0 && fsync(fileno(fp)) != 0)
+      finalize_rc = -1;
+    if (fclose(fp) != 0 && finalize_rc == 0)
+      finalize_rc = -1;
+  }
+  pthread_mutex_unlock(&g_live.mu);
+  if (finalize_rc != 0) {
+    char msg[1200];
+    snprintf(msg, sizeof(msg),
+             "cannot finalize recording %s (%llu frames captured)",
+             path, (unsigned long long)frames);
+    log_line("record: %s", msg);
+    fail_json(out, cap, "io-error", msg);
+    return;
+  }
+  log_line("record: recording stopped -> %s (%llu frames)", path,
+           (unsigned long long)frames);
+  char path_esc[2048];
+  json_escape_into(path_esc, sizeof(path_esc), path);
+  char err_esc[512];
+  json_escape_into(err_esc, sizeof(err_esc), rec_err);
+  snprintf(out, cap,
+           "{\"ok\":true,\"recording\":false,\"path\":\"%s\","
+           "\"frames\":%llu,\"durationSec\":%.3f,\"sampleRate\":%d,"
+           "\"channels\":1,\"error\":\"%s\"}\n",
+           path_esc, (unsigned long long)frames,
+           rate > 0 ? (double)frames / (double)rate : 0.0, rate, err_esc);
+}
+
 static void cmd_micstart(char *out, size_t cap) {
   pthread_mutex_lock(&g_live.mu);
+  if (g_live.recording) {
+    pthread_mutex_unlock(&g_live.mu);
+    fail_json(out, cap, "busy",
+              "microphone is recording to a file (RECORD); "
+              "a call cannot share it");
+    return;
+  }
   if (g_live.mic_running) {
     int rate = g_live.mic_rate;
     pthread_mutex_unlock(&g_live.mu);
@@ -1159,8 +1451,13 @@ static void cmd_micstart(char *out, size_t cap) {
 static void cmd_micstop(char *out, size_t cap) {
   pthread_mutex_lock(&g_live.mu);
   if (!g_live.mic_running) {
+    /* Idempotent, and never stops a recording: MICSTOP is the call
+     * consumer's stop, RECORDSTOP is the file consumer's. */
+    bool recording = g_live.recording;
     pthread_mutex_unlock(&g_live.mu);
-    snprintf(out, cap, "{\"ok\":true,\"streaming\":false}\n");
+    snprintf(out, cap,
+             "{\"ok\":true,\"streaming\":false,\"recording\":%s}\n",
+             recording ? "true" : "false");
     return;
   }
   g_live.mic_running = false;
@@ -1173,7 +1470,8 @@ static void cmd_micstop(char *out, size_t cap) {
   g_live.mic_thread_running = false;
   pthread_mutex_unlock(&g_live.mu);
   log_line("live: mic capture stopped");
-  snprintf(out, cap, "{\"ok\":true,\"streaming\":false}\n");
+  snprintf(out, cap,
+           "{\"ok\":true,\"streaming\":false,\"recording\":false}\n");
 }
 
 static void cmd_livestart(char *out, size_t cap) {
@@ -1379,10 +1677,13 @@ static void cmd_videostop(char *out, size_t cap) {
 static void stop_live_all(void) {
   pthread_mutex_lock(&g_live.mu);
   pthread_t mic_th = 0, live_th = 0, video_th = 0;
-  bool mic_run = g_live.mic_running, live_run = g_live.live_running;
+  bool mic_run = g_live.mic_running || g_live.recording;
+  bool rec_run = g_live.recording;
+  bool live_run = g_live.live_running;
   bool video_run = g_live.video_running;
   if (mic_run) {
     g_live.mic_running = false;
+    g_live.recording = false;
     g_live.mic_stop = 1;
     mic_th = g_live.mic_thread;
   }
@@ -1406,6 +1707,20 @@ static void stop_live_all(void) {
   pthread_mutex_lock(&g_live.mu);
   g_live.mic_pcm = NULL;
   g_live.mic_thread_running = false;
+  if (rec_run && g_live.record_fp != NULL) {
+    /* Shutdown finalizes the take exactly like RECORDSTOP, so the
+     * WAV on disk is valid even when the daemon exits mid-record. */
+    if (wav_write_header(g_live.record_fp, g_live.record_rate,
+                         g_live.record_frames) != 0)
+      log_line("record: cannot finalize %s on shutdown",
+               g_live.record_path);
+    fclose(g_live.record_fp);
+    g_live.record_fp = NULL;
+    log_line("record: recording finalized on shutdown -> %s "
+             "(%llu frames)",
+             g_live.record_path,
+             (unsigned long long)g_live.record_frames);
+  }
   g_live.live_pcm = NULL;
   g_live.live_thread_running = false;
   g_live.video_pcm = NULL;
@@ -1942,6 +2257,13 @@ static void status_json_locked(char *out, size_t cap) {
   bool mic_streaming = g_live.mic_running;
   int mic_rate = g_live.mic_rate;
   uint64_t mic_frames = g_live.mic_frames;
+  bool recording = g_live.recording;
+  char record_path[1024];
+  snprintf(record_path, sizeof(record_path), "%s", g_live.record_path);
+  uint64_t record_frames = g_live.record_frames;
+  int record_rate = g_live.record_rate;
+  char record_error[256];
+  snprintf(record_error, sizeof(record_error), "%s", g_live.record_error);
   bool live_streaming = g_live.live_running;
   uint64_t live_frames = g_live.live_frames;
   uint64_t live_underruns = g_live.live_underruns;
@@ -1949,6 +2271,10 @@ static void status_json_locked(char *out, size_t cap) {
   uint64_t video_frames = g_live.video_frames;
   uint64_t video_underruns = g_live.video_underruns;
   pthread_mutex_unlock(&g_live.mu);
+  char record_path_esc[2048];
+  json_escape_into(record_path_esc, sizeof(record_path_esc), record_path);
+  char record_err_esc[512];
+  json_escape_into(record_err_esc, sizeof(record_err_esc), record_error);
   char route_addr[18];
   pthread_mutex_lock(&g_route_mu);
   snprintf(route_addr, sizeof(route_addr), "%s", g_route_bluetooth_addr);
@@ -1965,6 +2291,9 @@ static void status_json_locked(char *out, size_t cap) {
              "\"artworkPath\":\"%s\"},"
              "\"error\":\"%s\","
              "\"micStreaming\":%s,\"micRate\":%d,\"micFrames\":%llu,"
+             "\"recording\":%s,\"recordPath\":\"%s\","
+             "\"recordFrames\":%llu,\"recordSampleRate\":%d,"
+             "\"recordError\":\"%s\","
              "\"liveStreaming\":%s,\"liveFrames\":%llu,\"liveUnderruns\":%llu,"
              "\"videoStreaming\":%s,\"videoFrames\":%llu,\"videoUnderruns\":%llu,"
              "\"output\":\"%s\",\"castTap\":%s,"
@@ -1976,6 +2305,9 @@ static void status_json_locked(char *out, size_t cap) {
              path_esc, g_st.info.format, g_st.info.duration_sec, art_esc, err_esc,
              mic_streaming ? "true" : "false", mic_rate,
              (unsigned long long)mic_frames,
+             recording ? "true" : "false", record_path_esc,
+             (unsigned long long)record_frames, record_rate,
+             record_err_esc,
              live_streaming ? "true" : "false",
              (unsigned long long)live_frames,
              (unsigned long long)live_underruns,
@@ -1991,6 +2323,9 @@ static void status_json_locked(char *out, size_t cap) {
              "\"mixerMuted\":%s,"
              "\"track\":null,\"error\":\"%s\","
              "\"micStreaming\":%s,\"micRate\":%d,\"micFrames\":%llu,"
+             "\"recording\":%s,\"recordPath\":\"%s\","
+             "\"recordFrames\":%llu,\"recordSampleRate\":%d,"
+             "\"recordError\":\"%s\","
              "\"liveStreaming\":%s,\"liveFrames\":%llu,\"liveUnderruns\":%llu,"
              "\"videoStreaming\":%s,\"videoFrames\":%llu,\"videoUnderruns\":%llu,"
              "\"output\":\"%s\",\"castTap\":%s,"
@@ -1999,6 +2334,9 @@ static void status_json_locked(char *out, size_t cap) {
              mixer_volume, mixer_muted ? "true" : "false", err_esc,
              mic_streaming ? "true" : "false", mic_rate,
              (unsigned long long)mic_frames,
+             recording ? "true" : "false", record_path_esc,
+             (unsigned long long)record_frames, record_rate,
+             record_err_esc,
              live_streaming ? "true" : "false",
              (unsigned long long)live_frames,
              (unsigned long long)live_underruns,
@@ -2598,6 +2936,10 @@ static int dispatch_line(const char *line, char *out, size_t cap) {
     cmd_micstart(out, cap);
   else if (strcmp(cmd, "MICSTOP") == 0)
     cmd_micstop(out, cap);
+  else if (strcmp(cmd, "RECORD") == 0)
+    cmd_record(arg, out, cap);
+  else if (strcmp(cmd, "RECORDSTOP") == 0)
+    cmd_recordstop(out, cap);
   else if (strcmp(cmd, "LIVESTART") == 0)
     cmd_livestart(out, cap);
   else if (strcmp(cmd, "LIVESTOP") == 0)
