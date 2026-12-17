@@ -702,7 +702,35 @@ static void print_usage(FILE *f)
             "  sevyn app close <id>\n"
             "                              stop a running app (every\n"
             "                              instance of the id; hands\n"
-            "                              CLOSE to appd)\n");
+            "                              CLOSE to appd)\n"
+            "  sevyn app create <dir> [--id <id>] [--name <name>]\n"
+            "                              scaffold a new .sevyn app\n"
+            "                              (manifest.json + index.tsx +\n"
+            "                              assets/ + README) ready for\n"
+            "                              sevyn app dev\n"
+            "  sevyn app list [--raw]\n"
+            "                              list installed apps (id,\n"
+            "                              name, version; --raw prints\n"
+            "                              the loader list lines)\n"
+            "  sevyn app launch <id> [path]\n"
+            "                              launch an installed app\n"
+            "                              windowed (hands LAUNCH to\n"
+            "                              appd; path opens a file in it)\n"
+            "  sevyn app stop <id>\n"
+            "                              stop a running app (alias\n"
+            "                              of app close)\n"
+            "  sevyn app logs <id> [--follow] [--lines <n>]\n"
+            "                              print the app's log\n"
+            "                              (/data/logs/<id>.log, written\n"
+            "                              by appd from the app's\n"
+            "                              stdout/stderr)\n"
+            "  sevyn app dev <src-dir> [--bundler <esbuild|metro>]\n"
+            "                              build, install and launch,\n"
+            "                              then watch the source tree:\n"
+            "                              every save rebuilds,\n"
+            "                              reinstalls and relaunches\n"
+            "                              (Ctrl-C stops watching; the\n"
+            "                              app keeps running)\n");
 }
 
 static int usage(void)
@@ -19555,6 +19583,667 @@ static int cmd_app_verify(int argc, char **argv)
     return 1;
 }
 
+/* ------------------------------------------------------------------ */
+/* Developer verbs (Sevyn Code full IDE, Slice A): create / list /   */
+/* launch / stop / logs / dev. build/install/uninstall/verify/close  */
+/* already existed; these close the on-device dev loop so a          */
+/* developer never needs the dock or a manual catalog edit:          */
+/*   sevyn app create ~/Projects/my-app                              */
+/*   sevyn app dev    ~/Projects/my-app   (watch + relaunch)         */
+/*   sevyn app logs   my-app --follow                                */
+/* ------------------------------------------------------------------ */
+
+static int valid_app_id(const char *id)
+{
+    size_t n = strlen(id);
+    if (n < 1 || n > 64 || strcmp(id, "shell") == 0)
+        return 0;
+    if (!((id[0] >= 'a' && id[0] <= 'z') ||
+          (id[0] >= '0' && id[0] <= '9')))
+        return 0;
+    for (size_t i = 1; i < n; i++) {
+        char c = id[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+              c == '-' || c == '_'))
+            return 0;
+    }
+    return 1;
+}
+
+/* One appd round-trip: send "<verb> <arg>", print the reply. */
+static int appd_verb(const char *verb, const char *arg)
+{
+    int fd = connect_sock("SEVYN_APPS_SOCK", DEFAULT_APPS_SOCK);
+    if (fd < 0) {
+        fprintf(stderr, "error: cannot connect to appd (%s)\n",
+                DEFAULT_APPS_SOCK);
+        return 1;
+    }
+    char line[16384];
+    if (snprintf(line, sizeof(line), "%s %s", verb, arg) >=
+        (int)sizeof(line)) {
+        fprintf(stderr, "error: argument too long\n");
+        close(fd);
+        return 1;
+    }
+    if (send_line(fd, line) != 0) {
+        fprintf(stderr, "error: cannot send %s to appd\n", verb);
+        close(fd);
+        return 1;
+    }
+    if (read_line(fd, line, sizeof(line)) <= 0) {
+        fprintf(stderr, "error: no reply from appd\n");
+        close(fd);
+        return 1;
+    }
+    close(fd);
+    return print_reply(line);
+}
+
+static int cmd_app_launch(int argc, char **argv)
+{
+    if (argc < 4 || argc > 5)
+        return usage();
+    if (!valid_app_id(argv[3]))
+        return usage();
+    if (argc == 4)
+        return appd_verb("LAUNCH", argv[3]);
+    char arg[16384];
+    if (snprintf(arg, sizeof(arg), "%s %s", argv[3], argv[4]) >=
+        (int)sizeof(arg)) {
+        fprintf(stderr, "error: path too long\n");
+        return 1;
+    }
+    return appd_verb("LAUNCH", arg);
+}
+
+/* `sevyn app list [--raw]`: appd LIST replies with one
+ * "APP <id>|<name>|<version>|<color>|<glyph>|system=..|..." line
+ * per installed app, then "OK list". Default output is a readable
+ * id/name/version table; --raw passes the loader lines through. */
+static int cmd_app_list(int argc, char **argv)
+{
+    int raw = 0;
+    if (argc == 4 && strcmp(argv[3], "--raw") == 0)
+        raw = 1;
+    else if (argc != 3)
+        return usage();
+    int fd = connect_sock("SEVYN_APPS_SOCK", DEFAULT_APPS_SOCK);
+    if (fd < 0) {
+        fprintf(stderr, "error: cannot connect to appd (%s)\n",
+                DEFAULT_APPS_SOCK);
+        return 1;
+    }
+    if (send_line(fd, "LIST") != 0) {
+        fprintf(stderr, "error: cannot send LIST to appd\n");
+        close(fd);
+        return 1;
+    }
+    char line[16384];
+    int count = 0;
+    for (;;) {
+        if (read_line(fd, line, sizeof(line)) <= 0) {
+            fprintf(stderr, "error: no reply from appd\n");
+            close(fd);
+            return 1;
+        }
+        if (strncmp(line, "OK ", 3) == 0)
+            break;
+        if (strncmp(line, "ERR ", 4) == 0) {
+            fprintf(stderr, "error: %s\n", line + 4);
+            close(fd);
+            return 1;
+        }
+        if (strncmp(line, "APP ", 4) != 0)
+            continue;
+        const char *l = line + 4;
+        count++;
+        if (raw) {
+            printf("%s\n", l);
+            continue;
+        }
+        /* id|name|version|... — copy the first three fields. */
+        char id[65] = "", name[65] = "", version[32] = "";
+        const char *f[3] = { id, name, version };
+        size_t caps[3] = { sizeof(id), sizeof(name), sizeof(version) };
+        const char *p = l;
+        for (int i = 0; i < 3 && p; i++) {
+            const char *bar = strchr(p, '|');
+            size_t n = bar ? (size_t)(bar - p) : strlen(p);
+            if (n >= caps[i])
+                n = caps[i] - 1;
+            memcpy((char *)f[i], p, n);
+            ((char *)f[i])[n] = '\0';
+            p = bar ? bar + 1 : NULL;
+        }
+        printf("%-28s %-36s %s\n", id, name, version);
+    }
+    close(fd);
+    if (count == 0)
+        printf("no apps installed\n");
+    return 0;
+}
+
+/* `sevyn app logs <id> [--follow] [--lines <n>]`: appd tees every
+ * launched app's stdout/stderr to /data/logs/<id>.log
+ * (SEVYN_APP_LOG_DIR override, same env appd honours). Default
+ * prints the last 200 lines; --follow keeps printing new output
+ * until Ctrl-C (survives the app restarting: a truncated/rotated
+ * file is reopened from the top). */
+static int cmd_app_logs(int argc, char **argv)
+{
+    if (argc < 4)
+        return usage();
+    const char *app_id = argv[3];
+    if (!valid_app_id(app_id))
+        return usage();
+    int follow = 0;
+    long lines = 200;
+    for (int i = 4; i < argc; i++) {
+        if (strcmp(argv[i], "--follow") == 0 ||
+            strcmp(argv[i], "-f") == 0) {
+            follow = 1;
+        } else if (strcmp(argv[i], "--lines") == 0 && i + 1 < argc) {
+            lines = atol(argv[++i]);
+            if (lines < 0)
+                return usage();
+        } else {
+            return usage();
+        }
+    }
+    char path[PATH_MAX];
+    if (snprintf(path, sizeof(path), "%s/%s.log",
+                 env_or("SEVYN_APP_LOG_DIR", "/data/logs"), app_id) >=
+        (int)sizeof(path)) {
+        fprintf(stderr, "error: log path too long\n");
+        return 1;
+    }
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        fprintf(stderr,
+                "error: no log for %s yet (%s) — launch the app "
+                "first; appd writes the log from launch\n",
+                app_id, path);
+        return 1;
+    }
+    /* Tail: scan once, remembering the offset where the last
+     * `lines` lines begin (ring of line-start offsets). */
+    long *starts = NULL;
+    if (lines > 0) {
+        starts = malloc(sizeof(long) * (size_t)lines);
+        if (!starts) {
+            fclose(f);
+            return 1;
+        }
+    }
+    long pos = 0, ring = 0, total = 0;
+    int c;
+    int at_start = 1;
+    while ((c = fgetc(f)) != EOF) {
+        if (at_start && lines > 0) {
+            starts[ring] = pos;
+            ring = (ring + 1) % lines;
+            total++;
+        }
+        at_start = (c == '\n');
+        pos++;
+    }
+    long begin = 0;
+    if (lines > 0 && total > lines)
+        begin = starts[ring];
+    free(starts);
+    fseek(f, begin, SEEK_SET);
+    char buf[8192];
+    size_t r;
+    while ((r = fread(buf, 1, sizeof(buf), f)) > 0)
+        fwrite(buf, 1, r, stdout);
+    fflush(stdout);
+    if (!follow) {
+        fclose(f);
+        return 0;
+    }
+    long offset = ftell(f);
+    for (;;) {
+        usleep(250 * 1000);
+        struct stat st;
+        if (stat(path, &st) != 0)
+            continue; /* rotated away; wait for it to reappear */
+        if (st.st_size < offset) {
+            /* Truncated/rotated under us: reopen from the top. */
+            fclose(f);
+            f = fopen(path, "r");
+            if (!f) {
+                offset = 0;
+                continue;
+            }
+            offset = 0;
+        }
+        clearerr(f);
+        fseek(f, offset, SEEK_SET);
+        while ((r = fread(buf, 1, sizeof(buf), f)) > 0)
+            fwrite(buf, 1, r, stdout);
+        fflush(stdout);
+        offset = ftell(f);
+    }
+}
+
+static int write_text_file(const char *path, const char *text)
+{
+    FILE *f = fopen(path, "wx"); /* never clobber */
+    if (!f)
+        return -1;
+    int ok = fputs(text, f) >= 0;
+    if (fclose(f) != 0)
+        ok = 0;
+    return ok ? 0 : -1;
+}
+
+/* `sevyn app create <dir> [--id <id>] [--name <name>]`: scaffold a
+ * buildable .sevyn app source tree. The template is the same shape
+ * as v2/apps/test/rn-tictactoe (the source the image build proves):
+ * manifest.json validated by build-user-app.mjs, index.tsx entered
+ * through AppRegistry + runApplication, assets/ for bundle assets.
+ * Refuses to write into a non-empty directory. */
+static int cmd_app_create(int argc, char **argv)
+{
+    if (argc < 4)
+        return usage();
+    const char *dir = argv[3];
+    const char *id = NULL;
+    const char *name = NULL;
+    for (int i = 4; i < argc; i++) {
+        if (strcmp(argv[i], "--id") == 0 && i + 1 < argc)
+            id = argv[++i];
+        else if (strcmp(argv[i], "--name") == 0 && i + 1 < argc)
+            name = argv[++i];
+        else
+            return usage();
+    }
+    /* Default id/name from the directory basename. */
+    char base[128];
+    const char *slash = strrchr(dir, '/');
+    const char *bn = slash ? slash + 1 : dir;
+    if (!*bn && slash) { /* trailing slash: use the previous part */
+        const char *end = slash;
+        while (end > dir && end[-1] == '/')
+            end--;
+        const char *start = end;
+        while (start > dir && start[-1] != '/')
+            start--;
+        size_t n = (size_t)(end - start);
+        if (n >= sizeof(base))
+            n = sizeof(base) - 1;
+        memcpy(base, start, n);
+        base[n] = '\0';
+    } else {
+        snprintf(base, sizeof(base), "%s", bn);
+    }
+    char id_buf[65];
+    if (!id) {
+        size_t n = 0;
+        for (const char *p = base; *p && n + 1 < sizeof(id_buf); p++) {
+            char ch = (char)tolower((unsigned char)*p);
+            if ((ch >= 'a' && ch <= 'z') ||
+                (ch >= '0' && ch <= '9') || ch == '-' || ch == '_')
+                id_buf[n++] = ch;
+            else if (n > 0 && id_buf[n - 1] != '-')
+                id_buf[n++] = '-';
+        }
+        while (n > 0 && id_buf[n - 1] == '-')
+            n--;
+        id_buf[n] = '\0';
+        id = id_buf;
+    }
+    if (!valid_app_id(id)) {
+        fprintf(stderr,
+                "error: invalid app id '%s' (lowercase letters, "
+                "digits, - and _, starting with a letter or digit; "
+                "pass --id)\n",
+                id);
+        return 1;
+    }
+    char name_buf[65];
+    if (!name) {
+        snprintf(name_buf, sizeof(name_buf), "%s", base);
+        name = name_buf;
+    }
+    if (strlen(name) < 1 || strlen(name) > 64 || strchr(name, '"') ||
+        strchr(name, '\\') || strchr(name, '/') || strchr(name, '\n')) {
+        fprintf(stderr, "error: invalid app name '%s'\n", name);
+        return 1;
+    }
+    struct stat st;
+    if (stat(dir, &st) == 0) {
+        if (!S_ISDIR(st.st_mode)) {
+            fprintf(stderr, "error: %s exists and is not a directory\n",
+                    dir);
+            return 1;
+        }
+        DIR *d = opendir(dir);
+        struct dirent *de;
+        int empty = 1;
+        while (d && (de = readdir(d)) != NULL) {
+            if (strcmp(de->d_name, ".") != 0 &&
+                strcmp(de->d_name, "..") != 0)
+                empty = 0;
+        }
+        if (d)
+            closedir(d);
+        if (!empty) {
+            fprintf(stderr,
+                    "error: %s is not empty — create refuses to "
+                    "write into an existing tree\n",
+                    dir);
+            return 1;
+        }
+    } else if (ai_mkdir_p(dir) != 0) {
+        fprintf(stderr, "error: cannot create %s: %s\n", dir,
+                strerror(errno));
+        return 1;
+    }
+    char path[PATH_MAX];
+    char glyph[2] = { (char)toupper((unsigned char)name[0]), '\0' };
+    char manifest[1024];
+    snprintf(manifest, sizeof(manifest),
+             "{\n"
+             "  \"id\": \"%s\",\n"
+             "  \"name\": \"%s\",\n"
+             "  \"version\": \"0.1.0\",\n"
+             "  \"color\": \"#5B5BD6\",\n"
+             "  \"glyph\": \"%s\",\n"
+             "  \"permissions\": []\n"
+             "}\n",
+             id, name, glyph);
+    snprintf(path, sizeof(path), "%s/manifest.json", dir);
+    if (write_text_file(path, manifest) != 0) {
+        fprintf(stderr, "error: cannot write %s: %s\n", path,
+                strerror(errno));
+        return 1;
+    }
+    char index_tsx[4096];
+    snprintf(index_tsx, sizeof(index_tsx),
+             "// %s — a SevynOS app. Plain React Native: View/Text\n"
+             "// from 'react-native', entered through AppRegistry.\n"
+             "//\n"
+             "//   sevyn app dev .     build, install, launch, watch\n"
+             "//   sevyn app logs %s --follow\n"
+             "import * as React from \"react\";\n"
+             "import { AppRegistry, View, Text, Pressable } from "
+             "\"react-native\";\n"
+             "\n"
+             "function App(): React.ReactElement {\n"
+             "  const [count, setCount] = React.useState(0);\n"
+             "  return (\n"
+             "    <View style={{ flex: 1, padding: 24,\n"
+             "                   backgroundColor: \"#f9fafb\" }}>\n"
+             "      <Text style={{ fontSize: 28, fontWeight: \"bold\" "
+             "}}>\n"
+             "        %s\n"
+             "      </Text>\n"
+             "      <Text style={{ fontSize: 16, marginTop: 8 }}>\n"
+             "        Edit index.tsx and save — sevyn app dev "
+             "rebuilds\n"
+             "        and relaunches automatically.\n"
+             "      </Text>\n"
+             "      <Pressable\n"
+             "        onPress={() => setCount(count + 1)}\n"
+             "        style={{ marginTop: 24, padding: 16,\n"
+             "                 backgroundColor: \"#5B5BD6\",\n"
+             "                 borderRadius: 12, alignItems: \"center\" "
+             "}}>\n"
+             "        <Text style={{ color: \"#ffffff\", fontSize: 16 "
+             "}}>\n"
+             "          {\"Tapped \" + count + \" times\"}\n"
+             "        </Text>\n"
+             "      </Pressable>\n"
+             "    </View>\n"
+             "  );\n"
+             "}\n"
+             "\n"
+             "AppRegistry.registerComponent(\"%s\", () => App);\n"
+             "// No native side calls runApplication on SevynOS, so\n"
+             "// the entry calls it itself (rootTag 1 is the host's\n"
+             "// single root surface).\n"
+             "AppRegistry.runApplication(\"%s\", { rootTag: 1 });\n",
+             name, id, name, id, id);
+    snprintf(path, sizeof(path), "%s/index.tsx", dir);
+    if (write_text_file(path, index_tsx) != 0) {
+        fprintf(stderr, "error: cannot write %s: %s\n", path,
+                strerror(errno));
+        return 1;
+    }
+    snprintf(path, sizeof(path), "%s/assets", dir);
+    ai_mkdir_p(path);
+    snprintf(path, sizeof(path), "%s/assets/.gitkeep", dir);
+    write_text_file(path, "");
+    char readme[2048];
+    snprintf(readme, sizeof(readme),
+             "# %s\n"
+             "\n"
+             "A SevynOS `.sevyn` app (id `%s`).\n"
+             "\n"
+             "## Develop\n"
+             "\n"
+             "```\n"
+             "sevyn app dev .                 # build, install, "
+             "launch, watch for saves\n"
+             "sevyn app logs %s --follow    # app stdout/stderr\n"
+             "```\n"
+             "\n"
+             "## Ship a bundle\n"
+             "\n"
+             "```\n"
+             "sevyn app build . --out %s.sevyn\n"
+             "sevyn app verify %s.sevyn\n"
+             "sevyn app install %s.sevyn\n"
+             "```\n"
+             "\n"
+             "`manifest.json` declares id/name/version/color/glyph "
+             "and the\n"
+             "permissions the app needs (status.read, cli.exec, "
+             "camera,\n"
+             "microphone, browser, notifications). Entry point is "
+             "`index.tsx`;\n"
+             "files under `assets/` ship inside the bundle.\n",
+             name, id, id, id, id, id);
+    snprintf(path, sizeof(path), "%s/README.md", dir);
+    write_text_file(path, readme);
+    snprintf(path, sizeof(path), "%s/tsconfig.json", dir);
+    write_text_file(path,
+                    "{\n"
+                    "  \"compilerOptions\": {\n"
+                    "    \"target\": \"ES2022\",\n"
+                    "    \"module\": \"ESNext\",\n"
+                    "    \"jsx\": \"react\",\n"
+                    "    \"moduleResolution\": \"bundler\",\n"
+                    "    \"strict\": true,\n"
+                    "    \"skipLibCheck\": true,\n"
+                    "    \"noEmit\": true\n"
+                    "  },\n"
+                    "  \"include\": [\"index.tsx\"]\n"
+                    "}\n");
+    printf("created %s (id %s)\n", dir, id);
+    printf("next: sevyn app dev %s\n", dir);
+    return 0;
+}
+
+/* --- sevyn app dev: build -> install -> launch, then watch --- */
+
+/* Newest mtime (ns) anywhere under dir, skipping build output and
+ * VCS/dependency trees. Returns 0 when nothing readable. */
+static long long tree_newest_mtime(const char *dir, int depth)
+{
+    if (depth > 8)
+        return 0;
+    DIR *d = opendir(dir);
+    if (!d)
+        return 0;
+    long long newest = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.')
+            continue;
+        if (strcmp(de->d_name, "node_modules") == 0 ||
+            strcmp(de->d_name, "dist") == 0)
+            continue;
+        char path[PATH_MAX];
+        if (snprintf(path, sizeof(path), "%s/%s", dir, de->d_name) >=
+            (int)sizeof(path))
+            continue;
+        struct stat st;
+        if (stat(path, &st) != 0)
+            continue;
+        if (S_ISDIR(st.st_mode)) {
+            long long sub = tree_newest_mtime(path, depth + 1);
+            if (sub > newest)
+                newest = sub;
+        } else {
+            size_t l = strlen(de->d_name);
+            if (l > 6 && strcmp(de->d_name + l - 6, ".sevyn") == 0)
+                continue; /* our own build output */
+            long long mt = (long long)st.st_mtim.tv_sec * 1000000000LL +
+                           st.st_mtim.tv_nsec;
+            if (mt > newest)
+                newest = mt;
+        }
+    }
+    closedir(d);
+    return newest;
+}
+
+/* Read "id" out of <src>/manifest.json (json_string_after above). */
+static char *manifest_id(const char *src)
+{
+    char path[PATH_MAX];
+    if (snprintf(path, sizeof(path), "%s/manifest.json", src) >=
+        (int)sizeof(path))
+        return NULL;
+    char *text = read_file_cap(path, 65536);
+    if (!text)
+        return NULL;
+    char *id = json_string_after(text, NULL, "\"id\"");
+    free(text);
+    return id;
+}
+
+static volatile sig_atomic_t g_dev_stop = 0;
+static void dev_on_signal(int sig)
+{
+    (void)sig;
+    g_dev_stop = 1;
+}
+
+/* One dev cycle: build to a temp bundle, install it, relaunch.
+ * A failed build/install keeps the running app untouched and
+ * returns non-zero; the watcher keeps watching so the next save
+ * retries. Relaunch is close+launch: state resets per cycle (the
+ * host has no JS-bundle reload path — this is the honest
+ * substitute for Fast Refresh, not a claim of it). */
+static int dev_cycle(const char *src, const char *id,
+                     const char *bundler)
+{
+    char bundle[PATH_MAX];
+    snprintf(bundle, sizeof(bundle), "/tmp/sevyn-dev-%s.sevyn", id);
+    char *build_argv[9];
+    int n = 0;
+    build_argv[n++] = (char *)"sevyn";
+    build_argv[n++] = (char *)"app";
+    build_argv[n++] = (char *)"build";
+    build_argv[n++] = (char *)src;
+    build_argv[n++] = (char *)"--out";
+    build_argv[n++] = bundle;
+    if (bundler) {
+        build_argv[n++] = (char *)"--bundler";
+        build_argv[n++] = (char *)bundler;
+    }
+    build_argv[n] = NULL;
+    if (cmd_app_build(n, build_argv) != 0) {
+        fprintf(stderr, "dev: build failed — fix and save to retry\n");
+        return 1;
+    }
+    char *install_argv[5] = { (char *)"sevyn", (char *)"app",
+                              (char *)"install", bundle, NULL };
+    if (cmd_app_install(4, install_argv) != 0) {
+        fprintf(stderr,
+                "dev: install failed — fix and save to retry\n");
+        return 1;
+    }
+    /* Close any running instance (not-running is fine), then
+     * launch fresh so the new bundle is what runs. */
+    appd_verb("CLOSE", id);
+    if (appd_verb("LAUNCH", id) != 0) {
+        fprintf(stderr, "dev: launch failed\n");
+        return 1;
+    }
+    printf("dev: %s running — logs: sevyn app logs %s --follow\n", id,
+           id);
+    fflush(stdout);
+    return 0;
+}
+
+static int cmd_app_dev(int argc, char **argv)
+{
+    if (argc < 4)
+        return usage();
+    const char *src = argv[3];
+    const char *bundler = NULL;
+    for (int i = 4; i < argc; i++) {
+        if (strcmp(argv[i], "--bundler") == 0 && i + 1 < argc)
+            bundler = argv[++i];
+        else
+            return usage();
+    }
+    char *id = manifest_id(src);
+    if (!id || !valid_app_id(id)) {
+        fprintf(stderr,
+                "error: no valid manifest.json id in %s "
+                "(scaffold one with: sevyn app create <dir>)\n",
+                src);
+        free(id);
+        return 1;
+    }
+    signal(SIGINT, dev_on_signal);
+    signal(SIGTERM, dev_on_signal);
+    printf("dev: building %s (%s) — Ctrl-C stops watching\n", id, src);
+    fflush(stdout);
+    dev_cycle(src, id, bundler);
+    long long seen = tree_newest_mtime(src, 0);
+    while (!g_dev_stop) {
+        usleep(500 * 1000);
+        long long now = tree_newest_mtime(src, 0);
+        if (now > seen) {
+            /* Debounce: wait for the save burst to settle so a
+             * multi-file save builds once, on complete files. */
+            long long settle;
+            do {
+                settle = now;
+                usleep(300 * 1000);
+                now = tree_newest_mtime(src, 0);
+            } while (now > settle && !g_dev_stop);
+            seen = now;
+            if (g_dev_stop)
+                break;
+            printf("dev: change detected, rebuilding %s\n", id);
+            fflush(stdout);
+            /* The id can change in manifest.json; re-read it. */
+            char *new_id = manifest_id(src);
+            if (new_id && valid_app_id(new_id)) {
+                free(id);
+                id = new_id;
+            } else {
+                free(new_id);
+            }
+            dev_cycle(src, id, bundler);
+            seen = tree_newest_mtime(src, 0);
+        }
+    }
+    printf("dev: stopped watching (app keeps running; "
+           "sevyn app stop %s to close it)\n",
+           id);
+    free(id);
+    return 0;
+}
+
 static int cmd_app(int argc, char **argv)
 {
     if (argc < 3)
@@ -19567,8 +20256,19 @@ static int cmd_app(int argc, char **argv)
         return cmd_app_uninstall(argc, argv);
     if (strcmp(argv[2], "verify") == 0)
         return cmd_app_verify(argc, argv);
-    if (strcmp(argv[2], "close") == 0)
+    if (strcmp(argv[2], "close") == 0 ||
+        strcmp(argv[2], "stop") == 0)
         return cmd_app_close(argc, argv);
+    if (strcmp(argv[2], "create") == 0)
+        return cmd_app_create(argc, argv);
+    if (strcmp(argv[2], "list") == 0)
+        return cmd_app_list(argc, argv);
+    if (strcmp(argv[2], "launch") == 0)
+        return cmd_app_launch(argc, argv);
+    if (strcmp(argv[2], "logs") == 0)
+        return cmd_app_logs(argc, argv);
+    if (strcmp(argv[2], "dev") == 0)
+        return cmd_app_dev(argc, argv);
     if (argc < 4 || strcmp(argv[2], "run") != 0)
         return usage();
     const char *app_id = argv[3];

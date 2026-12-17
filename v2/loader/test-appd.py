@@ -276,6 +276,7 @@ def main():
         "SEVYN_HOST": str(fake_host),
         "SEVYN_APPS_SOCK": str(sock_path),
         "SEVYN_APP_CTL": str(ctl_path),
+        "SEVYN_APP_LOG_DIR": str(tmp / "app-logs"),
         "FAKE_HOST_MODE": "ok",
         # Hosts must not expire mid-test: a sleep that runs out
         # makes the daemon report a spontaneous STOPPED (reason
@@ -343,6 +344,17 @@ def main():
         check("app ready line in log", wait_for(
             "APP READY", lambda: "SEVYNOS_M3_APP_READY" in log_text()))
         check("pid file written", (run / "files.pid").exists())
+        # Per-app log tee: the host's stdout lands in
+        # <log-dir>/<id>.log (what `sevyn app logs` reads) as well
+        # as the daemon log checked above.
+        files_log = tmp / "app-logs" / "files.log"
+        check("per-app log written", wait_for(
+            "per-app log",
+            lambda: files_log.exists() and
+            "SEVYNOS_M3_APP_READY" in files_log.read_text(
+                errors="replace") and
+            "files launched (pid" in files_log.read_text(
+                errors="replace")))
         check("fake host got app args + permissions", wait_for(
             "fake host args",
             lambda: fake_host_log.exists() and
