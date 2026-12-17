@@ -498,11 +498,110 @@ function Switch(props) {
     }),
   );
 }
+// List pagination (2026-12-17): the reconciler FlatList used to
+// drop onEndReached/onScroll/header/footer/contentContainerStyle,
+// so no reconciler list could paginate. Shared end-reached logic:
+// checked from onScroll AND onLayout/onContentSizeChange (a short
+// first page never scrolls), horizontal axis honoured, once per
+// data length until data grows — same contract as stub-legend-list.
+function renderListComponentProp(comp) {
+  if (comp == null) return null;
+  if (typeof comp === "object" && comp.$$typeof != null) return comp;
+  return React.createElement(comp);
+}
+function useListEndReached(props, dataLength) {
+  const stateRef = React.useRef({
+    endReachedForLength: -1,
+    metrics: { offset: 0, layout: 0, content: 0 },
+  });
+  const metricsRef = {
+    get current() {
+      return stateRef.current.metrics;
+    },
+  };
+  const horizontal = !!(props && props.horizontal);
+  const maybeEndReached = () => {
+    if (!props || typeof props.onEndReached !== "function") return;
+    const { offset, layout, content } = metricsRef.current;
+    if (![offset, layout, content].every(Number.isFinite)) return;
+    if (content <= 0 || layout <= 0) return;
+    const threshold =
+      Number.isFinite(props.onEndReachedThreshold) && props.onEndReachedThreshold >= 0
+        ? props.onEndReachedThreshold
+        : 0.5;
+    const distanceFromEnd = content - (offset + layout);
+    if (distanceFromEnd > layout * threshold) return;
+    if (stateRef.current.endReachedForLength === dataLength) return;
+    stateRef.current.endReachedForLength = dataLength;
+    props.onEndReached({ distanceFromEnd });
+  };
+  if (typeof React.useEffect === "function")
+    React.useEffect(() => {
+      maybeEndReached();
+    }, [dataLength]);
+  return {
+    onScroll: (event) => {
+      if (props && typeof props.onScroll === "function") props.onScroll(event);
+      const native = event && event.nativeEvent;
+      if (!native) return;
+      const axis = horizontal ? "x" : "y";
+      const sizeAxis = horizontal ? "width" : "height";
+      if (native.contentOffset && Number.isFinite(native.contentOffset[axis]))
+        metricsRef.current.offset = native.contentOffset[axis];
+      if (native.layoutMeasurement && Number.isFinite(native.layoutMeasurement[sizeAxis]))
+        metricsRef.current.layout = native.layoutMeasurement[sizeAxis];
+      if (native.contentSize && Number.isFinite(native.contentSize[sizeAxis]))
+        metricsRef.current.content = native.contentSize[sizeAxis];
+      maybeEndReached();
+    },
+    onLayout: (event) => {
+      if (props && typeof props.onLayout === "function") props.onLayout(event);
+      const layout = event && event.nativeEvent && event.nativeEvent.layout;
+      const size = layout && (horizontal ? layout.width : layout.height);
+      if (Number.isFinite(size)) metricsRef.current.layout = size;
+      maybeEndReached();
+    },
+    onContentSizeChange: (width, height) => {
+      if (props && typeof props.onContentSizeChange === "function")
+        props.onContentSizeChange(width, height);
+      const size = horizontal ? width : height;
+      if (Number.isFinite(size)) metricsRef.current.content = size;
+      maybeEndReached();
+    },
+  };
+}
+function listScrollProps(props, handlers) {
+  return {
+    style: props && props.style,
+    horizontal: !!(props && props.horizontal),
+    contentContainerStyle: props && props.contentContainerStyle,
+    onScroll: handlers.onScroll,
+    onLayout: handlers.onLayout,
+    onContentSizeChange: handlers.onContentSizeChange,
+    onScrollBeginDrag: props && props.onScrollBeginDrag,
+    onScrollEndDrag: props && props.onScrollEndDrag,
+    onMomentumScrollBegin: props && props.onMomentumScrollBegin,
+    onMomentumScrollEnd: props && props.onMomentumScrollEnd,
+    scrollEventThrottle:
+      props && props.scrollEventThrottle != null ? props.scrollEventThrottle : 16,
+    refreshControl: props && props.refreshControl,
+    showsHorizontalScrollIndicator: props && props.showsHorizontalScrollIndicator,
+    showsVerticalScrollIndicator: props && props.showsVerticalScrollIndicator,
+  };
+}
 function FlatList(props) {
   const data = (props && props.data) || [];
   const renderItem = props && props.renderItem;
   const keyExtractor = (props && props.keyExtractor) || ((item, i) => String(i));
-  const items = renderItem
+  const handlers = useListEndReached(props, data.length);
+  const numColumns =
+    props &&
+    Number.isFinite(props.numColumns) &&
+    props.numColumns > 1 &&
+    !props.horizontal
+      ? Math.floor(props.numColumns)
+      : 1;
+  const rendered = renderItem
     ? data.map((item, index) =>
         React.createElement(
           React.Fragment,
@@ -510,13 +609,42 @@ function FlatList(props) {
           renderItem({ item, index, separators: {} }),
         ),
       )
-    : null;
-  return React.createElement("ScrollView", { style: props && props.style }, items);
+    : [];
+  let items = rendered;
+  if (numColumns > 1) {
+    items = [];
+    for (let start = 0; start < rendered.length; start += numColumns) {
+      items.push(
+        React.createElement(
+          "View",
+          {
+            key: "flat-row-" + start,
+            style: [{ flexDirection: "row" }, props && props.columnWrapperStyle],
+          },
+          rendered.slice(start, start + numColumns),
+        ),
+      );
+    }
+  }
+  return React.createElement(
+    "ScrollView",
+    listScrollProps(props, handlers),
+    renderListComponentProp(props && props.ListHeaderComponent),
+    items,
+    data.length === 0 ? renderListComponentProp(props && props.ListEmptyComponent) : null,
+    renderListComponentProp(props && props.ListFooterComponent),
+  );
 }
 function SectionList(props) {
   const sections = (props && props.sections) || [];
   const renderItem = props && props.renderItem;
   const renderSectionHeader = props && props.renderSectionHeader;
+  const renderSectionFooter = props && props.renderSectionFooter;
+  const totalLength = sections.reduce(
+    (sum, section) => sum + ((section && section.data && section.data.length) || 0),
+    0,
+  );
+  const handlers = useListEndReached(props, totalLength);
   const out = [];
   sections.forEach((section, si) => {
     if (renderSectionHeader)
@@ -537,8 +665,23 @@ function SectionList(props) {
           ),
         );
     });
+    if (renderSectionFooter)
+      out.push(
+        React.createElement(
+          React.Fragment,
+          { key: `f${si}` },
+          renderSectionFooter({ section }),
+        ),
+      );
   });
-  return React.createElement("ScrollView", { style: props && props.style }, out);
+  return React.createElement(
+    "ScrollView",
+    listScrollProps(props, handlers),
+    renderListComponentProp(props && props.ListHeaderComponent),
+    out,
+    totalLength === 0 ? renderListComponentProp(props && props.ListEmptyComponent) : null,
+    renderListComponentProp(props && props.ListFooterComponent),
+  );
 }
 function VirtualizedList(props) {
   return React.createElement(FlatList, props);

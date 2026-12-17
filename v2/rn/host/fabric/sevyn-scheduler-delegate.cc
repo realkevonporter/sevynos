@@ -88,6 +88,11 @@ bool SevynSchedulerDelegate::scrollAt(float x, float y, float dx, float dy) {
   return true;
 }
 
+void SevynSchedulerDelegate::tickScrollEvents() {
+  if (mount_)
+    mount_->tickScrollEvents();
+}
+
 facebook::react::Tag SevynSchedulerDelegate::hitTest(float x, float y) const {
   if (!mount_)
     return 0;

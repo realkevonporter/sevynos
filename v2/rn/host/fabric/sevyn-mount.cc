@@ -16,6 +16,7 @@
 #include <react/renderer/components/scrollview/ScrollViewProps.h>
 #include <react/renderer/components/text/ParagraphState.h>
 #include <react/renderer/components/textinput/TextInputState.h>
+#include <react/renderer/components/view/BaseViewEventEmitter.h>
 #include <react/renderer/components/view/BaseViewProps.h>
 #include <react/renderer/components/view/primitives.h>
 #include <react/renderer/core/ConcreteState.h>
@@ -66,6 +67,42 @@ float fontSizeOf(const facebook::react::TextAttributes& attrs) {
 // through here.
 bool nameIs(facebook::react::ComponentName name, const char* expected) {
   return name != nullptr && std::strcmp(name, expected) == 0;
+}
+
+// Pagination fix (2026-12-17): dispatch onLayout for a mounted
+// view. The host never did, so vendored ScrollView never
+// synthesized onContentSizeChange (it derives it from the inner
+// content View's onLayout) and VirtualizedList's content/visible
+// lengths stayed 0 — onEndReached could never fire, in any list,
+// in any app. The emitter dedupes identical frames, so calling
+// this on every Create and frame-changing Update is safe.
+void dispatchLayout(const facebook::react::ShadowView& view) {
+  auto* emitter = dynamic_cast<const facebook::react::BaseViewEventEmitter*>(
+      view.eventEmitter.get());
+  if (emitter != nullptr)
+    emitter->onLayout(view.layoutMetrics);
+}
+
+bool framesEqual(const facebook::react::Rect& a, const facebook::react::Rect& b) {
+  return a.origin.x == b.origin.x && a.origin.y == b.origin.y &&
+      a.size.width == b.size.width && a.size.height == b.size.height;
+}
+
+// Scroll metrics in the shape a platform sends (shared by onScroll
+// and the drag/momentum events).
+facebook::react::ScrollEvent scrollMetrics(
+    const facebook::react::Point& offset,
+    const facebook::react::Size& content,
+    const facebook::react::Rect& frame) {
+  facebook::react::ScrollEvent metrics;
+  metrics.contentSize = content;
+  metrics.contentOffset = offset;
+  metrics.containerSize =
+      facebook::react::Size{(float)frame.size.width, (float)frame.size.height};
+  metrics.zoomScale = 1;
+  metrics.timestamp = (float)std::chrono::duration<double>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
+  return metrics;
 }
 
 } // namespace
@@ -154,6 +191,7 @@ void SevynMount::apply(const facebook::react::ShadowViewMutation::List& mutation
         if (isWebViewComponentName(view.componentName) &&
             webSessions_ != nullptr)
           syncWebSession(*webSessions_, view);
+        dispatchLayout(view);
         break;
       }
       case Type::Delete: {
@@ -174,6 +212,7 @@ void SevynMount::apply(const facebook::react::ShadowViewMutation::List& mutation
         // Fix 1: a deleted view's scroll offset dies with it (a
         // remounted ScrollView starts at the top).
         scrollOffsets_.erase(mutation.oldChildShadowView.tag);
+        scrollBursts_.erase(mutation.oldChildShadowView.tag);
         // W5: a deleted view's animated override dies with it.
         animatedOverrides_.erase(mutation.oldChildShadowView.tag);
         break;
@@ -200,6 +239,9 @@ void SevynMount::apply(const facebook::react::ShadowViewMutation::List& mutation
       case Type::Update: {
         const auto& view = mutation.newChildShadowView;
         auto it = views_.find(view.tag);
+        bool frameChanged = it == views_.end() ||
+            !framesEqual(it->second.view.layoutMetrics.frame,
+                         view.layoutMetrics.frame);
         if (it != views_.end())
           it->second.view = view;
         else
@@ -231,6 +273,8 @@ void SevynMount::apply(const facebook::react::ShadowViewMutation::List& mutation
         if (isWebViewComponentName(view.componentName) &&
             webSessions_ != nullptr)
           syncWebSession(*webSessions_, view);
+        if (frameChanged)
+          dispatchLayout(view);
         break;
       }
     }
@@ -360,19 +404,58 @@ bool SevynMount::scrollByTag(facebook::react::Tag tag, float dx, float dy) {
   auto* emitter = dynamic_cast<const facebook::react::ScrollViewEventEmitter*>(
       view.eventEmitter.get());
   if (emitter != nullptr) {
-    facebook::react::ScrollEvent metrics;
-    metrics.contentSize = content;
-    metrics.contentOffset = facebook::react::Point{newX, newY};
-    metrics.containerSize =
-        facebook::react::Size{(float)frame.size.width, (float)frame.size.height};
-    metrics.zoomScale = 1;
-    metrics.timestamp = (float)std::chrono::duration<double>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
+    auto metrics =
+        scrollMetrics(facebook::react::Point{newX, newY}, content, frame);
+    // Burst bookkeeping: a delta after >120ms idle closes the
+    // previous burst first (the tick may not have run), then this
+    // delta opens a new one with onScrollBeginDrag.
+    auto now = std::chrono::steady_clock::now();
+    auto burst = scrollBursts_.find(tag);
+    if (burst != scrollBursts_.end() &&
+        now - burst->second > std::chrono::milliseconds(120))
+      endScrollBurst(tag);
+    if (scrollBursts_.find(tag) == scrollBursts_.end())
+      emitter->onScrollBeginDrag(metrics);
+    scrollBursts_[tag] = now;
     emitter->onScroll(metrics);
   }
   logLine("FABRIC scroll tag=%d offset=%.0f,%.0f content=%.0fx%.0f", (int)tag,
           (double)newX, (double)newY, (double)content.width, (double)content.height);
   return true;
+}
+
+void SevynMount::endScrollBurst(facebook::react::Tag tag) {
+  if (scrollBursts_.erase(tag) == 0)
+    return;
+  auto it = views_.find(tag);
+  if (it == views_.end())
+    return;
+  const auto& view = it->second.view;
+  auto* emitter = dynamic_cast<const facebook::react::ScrollViewEventEmitter*>(
+      view.eventEmitter.get());
+  if (emitter == nullptr)
+    return;
+  auto metrics = scrollMetrics(
+      scrollOffsetFor(tag), contentSizeFor(tag), view.layoutMetrics.frame);
+  facebook::react::ScrollEndDragEvent endDrag(metrics);
+  endDrag.targetContentOffset = metrics.contentOffset;
+  endDrag.velocity = facebook::react::Point{0, 0};
+  emitter->onScrollEndDrag(endDrag);
+  emitter->onMomentumScrollBegin(metrics);
+  emitter->onMomentumScrollEnd(metrics);
+}
+
+void SevynMount::tickScrollEvents() {
+  if (scrollBursts_.empty())
+    return;
+  auto now = std::chrono::steady_clock::now();
+  std::vector<facebook::react::Tag> idle;
+  for (const auto& [tag, last] : scrollBursts_) {
+    if (now - last > std::chrono::milliseconds(120))
+      idle.push_back(tag);
+  }
+  for (auto tag : idle)
+    endScrollBurst(tag);
 }
 
 void SevynMount::collectScrollViewsAtPoint(

@@ -12,12 +12,18 @@
 // start underneath the header). Both are honored by the vendored
 // ScrollView via Yoga, so no host change is needed.
 //
+// Pagination: `onEndReached` is checked from onScroll AND from
+// onLayout/onContentSizeChange — a short first page that fits the
+// viewport never scrolls, so a scroll-only trigger would never
+// paginate (Tokrah-on-SevynOS, 2026-12-17). Horizontal lists use
+// the x axis. It fires once per data length until data grows.
+//
 // `numColumns` is honored by grouping items into explicit rows.
 // Tokrah's Add Media Recents grid asks for four columns; dropping the
 // prop stacked every fixed-size tile in one column and made a populated
 // library look like only the Camera tile existed. `onEndReached` is
 // driven from ScrollView's onScroll so paginated grids can load the
-// next page; it fires once per content length until data grows.
+// next page.
 const React = require("react");
 
 // Fabric (Tokrah launch, throw #10): render the vendored component,
@@ -103,27 +109,65 @@ function LegendList(props) {
         )
       : null;
 
-  const endReachedForLength = React.useRef(-1);
-  const onScroll = (event) => {
-    if (props && typeof props.onScroll === "function") props.onScroll(event);
+  const stateRef = React.useRef({
+    endReachedForLength: -1,
+    metrics: { offset: 0, layout: 0, content: 0 },
+  });
+  const metricsRef = {
+    get current() {
+      return stateRef.current.metrics;
+    },
+  };
+  const horizontal = !!(props && props.horizontal);
+  const maybeEndReached = () => {
     if (!props || typeof props.onEndReached !== "function") return;
-    const native = event && event.nativeEvent;
-    if (!native) return;
-    const offsetY = native.contentOffset && native.contentOffset.y;
-    const layoutHeight = native.layoutMeasurement && native.layoutMeasurement.height;
-    const contentHeight = native.contentSize && native.contentSize.height;
-    if (![offsetY, layoutHeight, contentHeight].every(Number.isFinite)) return;
-    if (contentHeight <= 0) return;
+    const { offset, layout, content } = metricsRef.current;
+    if (![offset, layout, content].every(Number.isFinite)) return;
+    if (content <= 0 || layout <= 0) return;
     const threshold =
       Number.isFinite(props.onEndReachedThreshold) && props.onEndReachedThreshold >= 0
         ? props.onEndReachedThreshold
         : 0.5;
-    const distanceFromEnd = contentHeight - (offsetY + layoutHeight);
-    if (distanceFromEnd > layoutHeight * threshold) return;
-    if (endReachedForLength.current === data.length) return;
-    endReachedForLength.current = data.length;
+    const distanceFromEnd = content - (offset + layout);
+    if (distanceFromEnd > layout * threshold) return;
+    if (stateRef.current.endReachedForLength === data.length) return;
+    stateRef.current.endReachedForLength = data.length;
     props.onEndReached({ distanceFromEnd });
   };
+  const onScroll = (event) => {
+    if (props && typeof props.onScroll === "function") props.onScroll(event);
+    const native = event && event.nativeEvent;
+    if (!native) return;
+    const axis = horizontal ? "x" : "y";
+    const sizeAxis = horizontal ? "width" : "height";
+    if (native.contentOffset && Number.isFinite(native.contentOffset[axis]))
+      metricsRef.current.offset = native.contentOffset[axis];
+    if (native.layoutMeasurement && Number.isFinite(native.layoutMeasurement[sizeAxis]))
+      metricsRef.current.layout = native.layoutMeasurement[sizeAxis];
+    if (native.contentSize && Number.isFinite(native.contentSize[sizeAxis]))
+      metricsRef.current.content = native.contentSize[sizeAxis];
+    maybeEndReached();
+  };
+  const onLayout = (event) => {
+    if (props && typeof props.onLayout === "function") props.onLayout(event);
+    const layout = event && event.nativeEvent && event.nativeEvent.layout;
+    const size = layout && (horizontal ? layout.width : layout.height);
+    if (Number.isFinite(size)) metricsRef.current.layout = size;
+    maybeEndReached();
+  };
+  const onContentSizeChange = (width, height) => {
+    if (props && typeof props.onContentSizeChange === "function")
+      props.onContentSizeChange(width, height);
+    const size = horizontal ? width : height;
+    if (Number.isFinite(size)) metricsRef.current.content = size;
+    maybeEndReached();
+  };
+  // Data grew while the page still fits the viewport: re-check
+  // with the last known metrics (content size may lag a frame).
+  if (typeof React.useEffect === "function")
+    React.useEffect(() => {
+      maybeEndReached();
+    }, [data.length]);
 
   return React.createElement(
     ScrollView,
@@ -132,6 +176,12 @@ function LegendList(props) {
       horizontal: !!(props && props.horizontal),
       contentContainerStyle: props && props.contentContainerStyle,
       onScroll,
+      onLayout,
+      onContentSizeChange,
+      onScrollBeginDrag: props && props.onScrollBeginDrag,
+      onScrollEndDrag: props && props.onScrollEndDrag,
+      onMomentumScrollBegin: props && props.onMomentumScrollBegin,
+      onMomentumScrollEnd: props && props.onMomentumScrollEnd,
       scrollEventThrottle:
         props && props.scrollEventThrottle != null ? props.scrollEventThrottle : 16,
       refreshControl: props && props.refreshControl,
