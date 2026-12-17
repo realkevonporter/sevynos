@@ -87,6 +87,11 @@ Scenarios:
                   timeout skips to rung 3, connects
   hidden-scan     hidden SSID row (literal \x00 escapes) ->
                   scan lists "Hidden network", never raw escapes
+  auto-dhcp       boot auto-connect: COMPLETED with no address
+                  -> watcher pass DHCPs; DISCONNECTED and a held
+                  connect lock never DHCP; forked watcher is a
+                  singleton (Jamaica 2026-12-17: connected (none)
+                  until manual reconnect)
   scan            automatic scanning's CLI gate: a plain scan
                   lists networks; FAIL-BUSY fails honestly with
                   no stale scan_results read; a connect in
@@ -100,6 +105,8 @@ Exit 0 = all checks pass.
 """
 import fcntl
 import os
+import signal
+import time
 import subprocess
 import sys
 import tempfile
@@ -475,6 +482,7 @@ def main():
             "MOCK_DHCP_CALLS": dhcp_calls,
             "SEVYN_NET_LOCK_DIR": lock_dir,
             "SEVYN_WIRED_CARRIER_WAIT_S": "0",
+            "SEVYN_WIFI_DHCP_WATCH": "0",
         })
         argv = [binary, "net", "wifi", "connect", ssid]
         if psk:
@@ -506,6 +514,7 @@ def main():
             "MOCK_DHCP_CALLS": dhcp_calls,
             "SEVYN_NET_LOCK_DIR": lock_dir,
             "SEVYN_WIRED_CARRIER_WAIT_S": "0",
+            "SEVYN_WIFI_DHCP_WATCH": "0",
         })
         if extra_env:
             env.update(extra_env)
@@ -931,6 +940,58 @@ def main():
     check("wifiConnectError maps 124 and skips note lines",
           "code === 124" in menu_ts
           and 'startsWith("note:")' in menu_ts, "ui verdict pin")
+
+    # Auto-connect DHCP watcher (Jamaica 2026-12-17): associated
+    # COMPLETED with no IPv4 (fake wlan0 has none on the host)
+    # must DHCP without a manual reconnect; DISCONNECTED must
+    # not; a held connect lock defers to the manual path.
+    once_env = {"SEVYN_WIFI_DHCP_WATCH": "once",
+                "SEVYN_UDHCPC_LEASE_DIR": tmp}
+    rc, out = run_cli(["net", "announce"], scenario="resume",
+                      extra_env=once_env)
+    check("auto-connect COMPLETED no address DHCPs on announce",
+          Path(dhcp_calls).read_text().splitlines() == ["udhcpc wlan0"],
+          out + Path(dhcp_calls).read_text())
+    check("auto-connect DHCP named in output",
+          "auto-connect, no address" in out, out)
+    rc, out = run_cli(["net", "announce"], extra_env=once_env)
+    check("disconnected auto-connect never DHCPs",
+          Path(dhcp_calls).read_text() == "", out)
+    with open(connect_lock_path, "w") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        rc, out = run_cli(["net", "announce"], scenario="resume",
+                          extra_env=once_env)
+        check("watcher defers while manual connect holds lock",
+              Path(dhcp_calls).read_text() == "", out)
+    # Forked watcher: singleton across announces, DHCPs on its
+    # first pass, pid recorded in the lock file.
+    watch_env = {"SEVYN_WIFI_DHCP_WATCH": "1",
+                 "SEVYN_UDHCPC_LEASE_DIR": tmp,
+                 "SEVYN_NET_LOG": os.path.join(tmp, "net.log")}
+    run_cli(["net", "announce"], scenario="resume",
+            extra_env=watch_env)
+    deadline = time.time() + 10
+    while time.time() < deadline and \
+            not Path(dhcp_calls).read_text().strip():
+        time.sleep(0.1)
+    check("forked watcher DHCPs auto-connect without reconnect",
+          Path(dhcp_calls).read_text().splitlines() == ["udhcpc wlan0"],
+          Path(dhcp_calls).read_text())
+    watch_lock = os.path.join(lock_dir, "sevyn-wifi-dhcp-watch.lock")
+    watcher_pid = int(Path(watch_lock).read_text().strip() or 0)
+    check("watcher pid recorded", watcher_pid > 1, str(watcher_pid))
+    # Second announce while watcher alive: no second watcher,
+    # no immediate second DHCP round (watcher is in its poll
+    # sleep; dhcp_calls was truncated by run_cli, so any line
+    # here would be a duplicate round).
+    run_cli(["net", "announce"], scenario="resume",
+            extra_env=watch_env)
+    time.sleep(0.5)
+    check("second announce spawns no duplicate watcher round",
+          Path(dhcp_calls).read_text() == "",
+          Path(dhcp_calls).read_text())
+    if watcher_pid > 1:
+        os.kill(watcher_pid, signal.SIGTERM)
 
     if FAILURES:
         print(f"\n{len(FAILURES)} FAILURES")
