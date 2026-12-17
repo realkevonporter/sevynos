@@ -177,6 +177,57 @@ static char *g_load_error; /* last main-frame load failure, or NULL */
 
 /* --- frames ----------------------------------------------------------- */
 
+
+/* Forward pixels as a kind=shm memfd frame (host CPU-copy path).
+ * Takes ownership of msg; releases the WPE buffer either way.
+ * Used for real SHM buffers and for tiled DMA-BUFs converted via
+ * wpe_buffer_import_to_pixels(). */
+static void send_shm_frame(Json *msg, WPEBuffer *buffer,
+                           const void *pixels, gsize size,
+                           guint32 stride, const char *format)
+{
+    Tab *t = g_tab;
+    int fd = memfd_create("sevyn-webd-frame", 0);
+    if (fd < 0 || !pixels || size == 0 ||
+        ftruncate(fd, (off_t)size) != 0) {
+        if (fd >= 0)
+            close(fd);
+        json_free(msg);
+        wpe_view_buffer_released(t->wpe_view, buffer);
+        return;
+    }
+    void *map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (map == MAP_FAILED) {
+        close(fd);
+        json_free(msg);
+        wpe_view_buffer_released(t->wpe_view, buffer);
+        return;
+    }
+    memcpy(map, pixels, size);
+    munmap(map, size);
+    json_obj_set(msg, "kind", json_new_str("shm"));
+    json_obj_set(msg, "stride", json_new_num(stride));
+    json_obj_set(msg, "format", json_new_str(format));
+    webd_send_packet(SUPERVISOR_FD, msg, &fd, 1);
+    json_free(msg);
+    close(fd);
+    /* The copy is ours; WebKit's buffer can go straight back. */
+    wpe_view_buffer_released(t->wpe_view, buffer);
+}
+
+/* DRM fourcc -> host shm format name, or NULL if the host copy
+ * path cannot name it (caller forwards the DMA-BUF as-is). */
+static const char *shm_format_for_fourcc(guint32 fourcc)
+{
+    switch (fourcc) {
+    case 0x34325241: return "argb8888";  /* AR24 */
+    case 0x34325258: return "xrgb8888";  /* XR24 */
+    case 0x34324241: return "abgr8888";  /* AB24 */
+    case 0x34324258: return "xbgr8888";  /* XB24 */
+    default: return NULL;
+    }
+}
+
 static void on_buffer_rendered(WPEView *view, WPEBuffer *buffer, gpointer data)
 {
     (void)view;
@@ -206,6 +257,49 @@ static void on_buffer_rendered(WPEView *view, WPEBuffer *buffer, gpointer data)
                     wpe_buffer_dma_buf_get_format(dmabuf),
                     (unsigned long long)
                         wpe_buffer_dma_buf_get_modifier(dmabuf));
+        /* Tiled (non-linear) DMA-BUF: the host CPU-copy path must
+         * drop it, which painted blank pages on the GF65. Convert
+         * in-tab via the real WPE 2.54 API and forward as SHM.
+         * (There is no hardware-acceleration-policy setting in
+         * WPE WebKit — that is WebKitGTK-only; PR #651 invented
+         * it in the stub headers and broke the image build.)
+         * Linear buffers keep the zero-copy DMA-BUF path below.
+         * The GBytes is owned by the buffer: copy it out now,
+         * never unref it. Rows are unpadded (width * 4). */
+        guint64 modifier_value = wpe_buffer_dma_buf_get_modifier(dmabuf);
+        const char *shm_format =
+            shm_format_for_fourcc(wpe_buffer_dma_buf_get_format(dmabuf));
+        if (modifier_value != 0 && shm_format) {
+            GError *import_error = NULL;
+            GBytes *bytes =
+                wpe_buffer_import_to_pixels(buffer, &import_error);
+            gsize size = 0;
+            const void *pixels =
+                bytes ? g_bytes_get_data(bytes, &size) : NULL;
+            guint32 width = (guint32)wpe_buffer_get_width(buffer);
+            guint32 height = (guint32)wpe_buffer_get_height(buffer);
+            if (pixels && width > 0 && height > 0 &&
+                size >= (gsize)width * height * 4) {
+                if (seq <= 5)
+                    fprintf(stderr,
+                            "sevyn-webd tab %s frame %ld kind=shm "
+                            "(converted tiled dmabuf modifier=0x%llx)\n",
+                            t->id, seq,
+                            (unsigned long long)modifier_value);
+                send_shm_frame(msg, buffer, pixels,
+                               (gsize)width * height * 4, width * 4,
+                               shm_format);
+                return;
+            }
+            if (seq <= 5)
+                fprintf(stderr,
+                        "sevyn-webd tab %s frame %ld tiled dmabuf "
+                        "import_to_pixels failed: %s (forwarding "
+                        "dmabuf as-is)\n",
+                        t->id, seq,
+                        import_error ? import_error->message : "?");
+            g_clear_error(&import_error);
+        }
         guint n_planes = wpe_buffer_dma_buf_get_n_planes(dmabuf);
         if (n_planes > WEBD_MAX_FDS)
             n_planes = WEBD_MAX_FDS;
@@ -235,39 +329,14 @@ static void on_buffer_rendered(WPEView *view, WPEBuffer *buffer, gpointer data)
                     "sevyn-webd tab %s frame %ld kind=shm %ux%u\n",
                     t->id, seq, wpe_buffer_get_width(buffer),
                     wpe_buffer_get_height(buffer));
-        /* Software rendering fallback: copy pixels into a memfd the
-         * host can mmap. Slower than DMA-BUF, same header shape. */
+        /* Software rendering fallback: copy pixels into a memfd
+         * the host can mmap. Slower than DMA-BUF, same shape. */
         WPEBufferSHM *shm = WPE_BUFFER_SHM(buffer);
         GBytes *bytes = wpe_buffer_shm_get_data(shm);
         gsize size = 0;
         const void *pixels = bytes ? g_bytes_get_data(bytes, &size) : NULL;
-        int fd = memfd_create("sevyn-webd-frame", 0);
-        if (fd < 0 || !pixels || ftruncate(fd, (off_t)size) != 0) {
-            if (fd >= 0)
-                close(fd);
-            json_free(msg);
-            wpe_view_buffer_released(t->wpe_view, buffer);
-            return;
-        }
-        void *map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        if (map == MAP_FAILED) {
-            close(fd);
-            json_free(msg);
-            wpe_view_buffer_released(t->wpe_view, buffer);
-            return;
-        }
-        memcpy(map, pixels, size);
-        munmap(map, size);
-        fds[n_fds++] = fd;
-        json_obj_set(msg, "kind", json_new_str("shm"));
-        json_obj_set(msg, "stride",
-                     json_new_num(wpe_buffer_shm_get_stride(shm)));
-        json_obj_set(msg, "format", json_new_str("argb8888"));
-        webd_send_packet(SUPERVISOR_FD, msg, fds, n_fds);
-        json_free(msg);
-        close(fd);
-        /* SHM copy is ours; WebKit's buffer can go straight back. */
-        wpe_view_buffer_released(t->wpe_view, buffer);
+        send_shm_frame(msg, buffer, pixels, size,
+                       wpe_buffer_shm_get_stride(shm), "argb8888");
         return;
     } else {
         fprintf(stderr,
@@ -1216,16 +1285,11 @@ int tab_process_main(int argc, char **argv)
     t->wpe_view = webkit_web_view_get_wpe_view(t->view);
 
     WebKitSettings *settings = webkit_web_view_get_settings(t->view);
-    /* Software compositing, always: the host CPU-copies frames into
-     * its SHM segment and must drop tiled-modifier DMA-BUFs, so a
-     * GPU-composited page paints blank on real hardware (GF65,
-     * 2026-12-17 — env-only software GL in init did not stop WPE
-     * allocating GBM DMA-BUFs on the render node). NEVER makes
-     * WebKit render in software and emit SHM/linear buffers the
-     * host copy path accepts, on every GPU, until the host
-     * EGLImage DMA-BUF import lands. */
-    webkit_settings_set_hardware_acceleration_policy(
-        settings, WEBKIT_HARDWARE_ACCELERATION_POLICY_NEVER);
+    /* No software-compositing switch exists in WPE WebKit (the
+     * hardware-acceleration policy is WebKitGTK-only). Tiled
+     * DMA-BUF frames are converted to SHM in on_buffer_rendered
+     * via wpe_buffer_import_to_pixels, so GPU compositing paints
+     * on every GPU without forcing software rendering. */
     webkit_settings_set_enable_javascript(settings, TRUE);
     webkit_settings_set_enable_media_stream(settings, TRUE);
     webkit_settings_set_enable_webrtc(settings, TRUE);

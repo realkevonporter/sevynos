@@ -3499,9 +3499,11 @@ if [ "${WEB_ARG:-1}" = "1" ]; then
     # KMS dumb-buffer driver and WPE's headless display allocates
     # through GBM on the render node, where forcing it can fail EGL
     # init and no frame is ever produced (the host gets away with
-    # it on the Wayland platform; webd does not). The tab also sets
-    # hardware-acceleration NEVER (tab_wpe.c), which is what makes
-    # WebKit emit SHM/linear buffers deterministically.
+    # it on the Wayland platform; webd does not). There is no
+    # hardware-acceleration policy in WPE WebKit (WebKitGTK-only);
+    # the tab converts tiled DMA-BUF frames to SHM via
+    # wpe_buffer_import_to_pixels (tab_wpe.c), so GPU frames paint
+    # without forcing software compositing.
     # WEBKIT_DISABLE_DMABUF_RENDERER is a WebKitGTK variable; WPE
     # ignores it, so it is not set.
     HOME=/data/browser XDG_CACHE_HOME=/data/browser/cache LIBGL_ALWAYS_SOFTWARE=1 SEVYN_WEBD_SOCKET=/run/sevyn-webd.sock SEVYN_WEBD_STATE_DIR=/data/browser WEBKIT_EXEC_PATH=/usr/share/sevyn/wpe/libexec/wpe-webkit-2.0 GST_PLUGIN_PATH=/usr/lib/x86_64-linux-gnu/gstreamer-1.0 GST_REGISTRY=/run/gst-registry.bin /usr/local/bin/sevyn-webd >/data/logs/sevyn-webd.log 2>&1 &
