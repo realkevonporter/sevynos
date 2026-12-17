@@ -20,7 +20,10 @@
 // (type/lockClock, scaled by output height), the notification stack
 // (LockNotifications, read-only), then the pad. The pad starts
 // hidden: any press on the screen — or the Space bar — reveals it
-// ("Tap or press Space to unlock"). The
+// ("Tap, press Space, or type your passcode"). Typing a digit
+// reveals it too and counts as the first digit; the full keyboard
+// works on the pad (top-row + numpad digits, Backspace/Delete,
+// Enter, Escape). The
 // pad is Pressables (0–9 + DEL). Dots above
 // the pad fill as digits land; a wrong code shakes the dots and
 // disables the pad for the D-L3 escalating delay (1 s, 5 s, 15 s,
@@ -156,6 +159,20 @@ function readNetUp(): boolean | null {
   return m[1] !== "none";
 }
 
+// Numpad digit keys (evdev KEY_KP7..KEY_KP0) -> digit.
+const NUMPAD_DIGITS: Record<number, string> = {
+  71: "7",
+  72: "8",
+  73: "9",
+  75: "4",
+  76: "5",
+  77: "6",
+  79: "1",
+  80: "2",
+  81: "3",
+  82: "0",
+};
+
 const PAD_ROWS: string[][] = [
   ["1", "2", "3"],
   ["4", "5", "6"],
@@ -195,32 +212,6 @@ export function Lock(): React.ReactElement {
   // The pad starts hidden (tap anywhere to reveal); the recovery
   // view replaces the pad area once the pad is shown.
   const [padShown, setPadShown] = React.useState(false);
-  // Space reveals the pad too (Kevon, 2026-12-16): the renderer's
-  // Space handling only activates a FOCUSED pressable, and nothing
-  // is focused on the clock view, so the key was a no-op. The app
-  // key slot runs before the focus keys; while the pad is hidden a
-  // plain Space (no chord modifiers) reveals it and is consumed.
-  // Once shown, Space falls through to the renderer's focused-
-  // pressable activation, so Tab+Space on a digit still works.
-  // Reveal only — no digit is entered and nothing is verified.
-  React.useEffect(() => {
-    if (padShown) return;
-    setAppKeyHandler((ev) => {
-      if (
-        ev.key === 57 && // Space (evdev)
-        ev.pressed &&
-        !ev.ctrl &&
-        !ev.alt &&
-        !ev.super &&
-        !ev.meta
-      ) {
-        setPadShown(true);
-        return true;
-      }
-      return false;
-    });
-    return () => setAppKeyHandler(null);
-  }, [padShown]);
   const [view, setView] = React.useState<"pad" | "recovery">("pad");
   const [digits, setDigits] = React.useState("");
   const [lockedUntil, setLockedUntil] = React.useState(0);
@@ -309,6 +300,70 @@ export function Lock(): React.ReactElement {
     if (lockedOut || digits.length === 0) return;
     setDigits(digits.slice(0, -1));
   };
+
+  // Keyboard entry (Kevon, 2026-12-17): one always-on app key
+  // handler for the whole lock session. The app key slot runs
+  // before the focus keys; plain keys only (Ctrl/Alt/Super/Meta
+  // chords and key releases fall through untouched). Digits —
+  // top row and numpad — take the exact pressDigit path pad taps
+  // take (dots, lockout, verify, shake/delay unchanged); typing
+  // while the pad is hidden reveals it AND counts as the first
+  // digit. Space still reveals without entering anything, and
+  // once shown falls through to focused-pressable activation, so
+  // Tab+Space on a digit still works. Enter never verifies a
+  // partial code (the 6th digit auto-verifies, so a complete code
+  // is already submitted) — it is consumed on the pad so it can
+  // neither burn a wrong attempt nor activate a focused button.
+  // Escape clears the entered digits, or leaves the recovery
+  // view; digits are ignored in the recovery view.
+  React.useEffect(() => {
+    setAppKeyHandler((ev) => {
+      if (!ev.pressed || ev.ctrl || ev.alt || ev.super || ev.meta) return false;
+      const digit =
+        ev.key >= 2 && ev.key <= 11
+          ? "1234567890"[ev.key - 2] // top row 1..0 (evdev)
+          : NUMPAD_DIGITS[ev.key];
+      if (digit !== undefined) {
+        if (view !== "pad") return false;
+        if (!padShown) setPadShown(true);
+        pressDigit(digit);
+        return true;
+      }
+      if (ev.key === 57) {
+        // Space (evdev): reveal only.
+        if (padShown) return false;
+        setPadShown(true);
+        return true;
+      }
+      if (!padShown) return false;
+      if (ev.key === 1) {
+        // Escape
+        if (view === "recovery") {
+          setView("pad");
+          return true;
+        }
+        if (digits.length === 0) return false;
+        setDigits("");
+        return true;
+      }
+      if (view !== "pad") return false;
+      if (ev.key === 14 || ev.key === 111) {
+        // Backspace / Delete
+        pressDelete();
+        return true;
+      }
+      if (ev.key === 28 || ev.key === 96) {
+        // Enter / numpad Enter: complete codes auto-verify on the
+        // 6th digit; a partial code is a no-op, never an attempt.
+        return true;
+      }
+      return false;
+    });
+    return () => setAppKeyHandler(null);
+    // pressDigit/pressDelete close over digits + lockedOut; the
+    // handler re-registers whenever the state it reads changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [padShown, view, digits, lockedOut]);
 
   const dots = [];
   for (let i = 0; i < 6; i++) {
@@ -596,7 +651,7 @@ export function Lock(): React.ReactElement {
           }}
         >
           <Text style={{ fontSize: 14, color: LOCK_TEXT_MUTED }}>
-            Tap or press Space to unlock
+            Tap, press Space, or type your passcode
           </Text>
         </View>
       ) : null}
