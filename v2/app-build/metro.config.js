@@ -256,6 +256,18 @@ config.resolver.resolveRequest = (context, moduleName, platform) => {
       filePath: path.join(TOOLCHAIN, "renderer", "sevyn-map-view.tsx"),
     };
   }
+  if (
+    moduleName === "@sevynos/react-native-maplibre" ||
+    moduleName === "@maplibre/maplibre-react-native"
+  ) {
+    // One map platform slice 1: the RN MapLibre API over the
+    // native SevynMapView engine — user apps import either name
+    // and get the same wrapper Sevyn Maps' engine backs.
+    return {
+      type: "sourceFile",
+      filePath: path.join(TOOLCHAIN, "renderer", "maplibre", "index.tsx"),
+    };
+  }
   if (moduleName === "sevyn-web-view") {
     // Sevyn Browser: the typed SevynWebView wrapper over the
     // host's native SevynWebView component (same staging).
