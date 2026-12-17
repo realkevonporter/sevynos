@@ -16,9 +16,11 @@
 //
 // Behaviour (macOS 27):
 //   - icons shrink to fit the surface (no chevron scrolling);
-//   - no magnification: tiles stay flat at their resting size, even
-//     under the pointer — the hover grow effect was removed;
-//   - a white dot under each running app;
+//   - magnification (RN shell slice 1, mockup): tiles grow by
+//     pointer distance. The host has no transform style, so this
+//     is a size-step: column widths follow magnifiedTileSize and
+//     the pill widens, tiles bottom-aligned so they grow upward;
+//   - a 4px dot under each running app, accent when focused;
 //   - right-clicking a tile opens a context menu for that app (M6:
 //     a Genesis-drawn menu): the menu itself lives in Shell.tsx —
 //     the dock only forwards the tile's onContextMenu event,
@@ -47,10 +49,11 @@ import type { ContextMenuEvent, PressEvent } from "../../rn/renderer/sevyn-rende
 import {
   subscribeSurfaceSize,
   getSurfaceSizeSnapshot,
+  subscribePointerMove,
 } from "../../rn/renderer/sevyn-renderer";
 import { dockInsertionIndex, useReorderDrag } from "../../rn/renderer/icon-drag";
 import { tokens } from "../../rn/renderer/tokens";
-import { appIconSizeFor } from "./theme";
+import { appIconSizeFor, resolveAccent, type ThemeMode } from "./theme";
 import type { MinimizedWindow } from "./minimized";
 import { dockDragItems } from "./genesis-shell";
 
@@ -79,18 +82,25 @@ export interface DockProps {
   // (the shell focuses the app; Genesis unminimizes on activate).
   minimized?: MinimizedWindow[];
   onRestoreMinimized?(appId: string): void;
+  // RN shell slice 1: glass follows the shell mode (mockup
+  // re-themes bar + dock together); the focused app's running
+  // dot takes the accent. Absent = dark glass, no focused dot
+  // (the pre-slice behaviour).
+  mode?: ThemeMode;
+  accent?: string | null;
+  focusedAppId?: string | null;
 }
 
 // --- geometry (pure; exercised by the shell e2e test) ---
 
-export const DOCK_MAX_TILE = 64;
+export const DOCK_MAX_TILE = 56;
 export const DOCK_MIN_TILE = 40;
 export const DOCK_GAP = 8;
 export const DOCK_PAD_X = 8;
 export const DOCK_PAD_Y = 8;
 export const DOCK_BOTTOM_MARGIN = 8;
 export const DOCK_SIDE_MARGIN = 24;
-export const DOCK_DOT = 6;
+export const DOCK_DOT = 4;
 export const DOCK_DOT_GAP = 4;
 // The minimized-section separator (gap unit 36): a 1px rule with a
 // normal tile gap on each side, so it costs DOCK_GAP + 1 beyond
@@ -122,6 +132,40 @@ export const DOCK_GLASS_EDGE = tokens.topbar.glass.edge.dark;
 export const DOCK_GLASS_HIGHLIGHT = tokens.topbar.glass.highlight.dark;
 export const DOCK_GLASS_SHADE = tokens.topbar.glass.shade.dark;
 
+// Mode-aware glass (slice 1): same token set the top bar reads,
+// picked by mode. DOCK_GLASS* above stay as the dark defaults.
+export function dockGlassFor(mode: ThemeMode): {
+  fill: string;
+  edge: string;
+  highlight: string;
+  shade: string;
+} {
+  return {
+    fill: tokens.topbar.glass.fill[mode],
+    edge: tokens.topbar.glass.edge[mode],
+    highlight: tokens.topbar.glass.highlight[mode],
+    shade: tokens.topbar.glass.shade[mode],
+  };
+}
+
+// Magnification (slice 1): peak tile under the pointer and the
+// falloff radius in resting-tile pitches. Cosine falloff so
+// neighbours grow smoothly; at/after the radius, resting size.
+export const DOCK_MAGNIFIED_TILE = 72;
+export const DOCK_MAGNIFY_RADIUS_PITCHES = 2.5;
+export function magnifiedTileSize(distance: number, resting: number): number {
+  const pitch = resting + DOCK_GAP;
+  const radius = DOCK_MAGNIFY_RADIUS_PITCHES * pitch;
+  const d = Math.abs(distance);
+  if (d >= radius) return resting;
+  const peak = Math.max(
+    resting,
+    Math.round((resting * DOCK_MAGNIFIED_TILE) / DOCK_MAX_TILE),
+  );
+  const t = (1 + Math.cos((Math.PI * d) / radius)) / 2;
+  return Math.round(resting + (peak - resting) * t);
+}
+
 export function iconPath(appId: string): string {
   return "/usr/share/sevyn/shell/icons/" + appId + ".png";
 }
@@ -136,9 +180,9 @@ export function minimizedExtraWidth(minimizedCount: number): number {
 // Resting tile size for n tiles (apps + minimized) on a surface of
 // width surfaceWidth: as large as possible up to DOCK_MAX_TILE,
 // shrinking so the whole pill fits between the side margins.
-// extraFixed is minimizedExtraWidth's separator cost. (Tiles never
-// grow — there is no magnification — so no headroom is reserved
-// for a magnified dock.)
+// extraFixed is minimizedExtraWidth's separator cost. Magnified
+// tiles widen the pill past resting width (macOS behaviour);
+// resting size itself reserves no headroom.
 export function restingTileSize(
   n: number,
   surfaceWidth: number,
@@ -198,6 +242,33 @@ export function Dock(props: DockProps): React.ReactElement {
   const pillWidth = restingPillWidth(totalTiles, tile, extraFixed);
   const pillLeft = (surfaceWidth - pillWidth) / 2;
   const pillTop = size.height - DOCK_BOTTOM_MARGIN - pillHeight;
+  const glass = dockGlassFor(props.mode ?? "dark");
+  const accentFill = resolveAccent(props.accent ?? null, props.mode ?? "dark").fill;
+  // Magnification pointer (slice 1): quantized x while the pointer
+  // is in the dock band, null outside. Quantizing to 4px keeps
+  // re-renders (and the return-true re-present) off pointer rate.
+  const [pointerX, setPointerX] = React.useState<number | null>(null);
+  const pointerRef = React.useRef<number | null>(null);
+  const bandRef = React.useRef({ left: 0, right: 0, top: 0 });
+  bandRef.current = {
+    left: pillLeft - DOCK_GAP,
+    right: pillLeft + pillWidth + DOCK_GAP,
+    top: pillTop - 24,
+  };
+  React.useEffect(
+    () =>
+      subscribePointerMove((ev: { x: number; y: number }) => {
+        const band = bandRef.current;
+        const inside = ev.x >= band.left && ev.x <= band.right && ev.y >= band.top;
+        const next = inside ? Math.round(ev.x / 4) * 4 : null;
+        if (next === pointerRef.current) return false;
+        pointerRef.current = next;
+        setPointerX(next);
+        return true;
+      }),
+    [],
+  );
+  const centers = dockTileCenters(n, tile, surfaceWidth, totalTiles, extraFixed);
   // The pressed tile's id, captured at press time: the click and the
   // drop resolve through it, never through a possibly stale index
   // (the app list can only change on an app event mid-drag).
@@ -347,7 +418,7 @@ export function Dock(props: DockProps): React.ReactElement {
       {/* Glass edge: a 1px ring behind the pill. */}
       <View
         style={{
-          backgroundColor: DOCK_GLASS_EDGE,
+          backgroundColor: glass.edge,
           borderRadius: DOCK_RADIUS + 1,
           padding: 1,
         }}
@@ -356,7 +427,7 @@ export function Dock(props: DockProps): React.ReactElement {
           style={{
             flexDirection: "row",
             alignItems: "flex-end",
-            backgroundColor: DOCK_GLASS,
+            backgroundColor: glass.fill,
             borderRadius: DOCK_RADIUS,
             paddingLeft: DOCK_PAD_X,
             paddingRight: DOCK_PAD_X,
@@ -369,7 +440,10 @@ export function Dock(props: DockProps): React.ReactElement {
               index — the pill keeps its size, so nothing else
               shifts. Outside a drag this is the app order. */}
           {preview.map((entry, i) => {
-            const ts = tile;
+            const ts =
+              pointerX !== null && !dragging
+                ? magnifiedTileSize(pointerX - (centers[i] ?? pointerX), tile)
+                : tile;
             if (entry === null) {
               return (
                 <View
@@ -462,7 +536,11 @@ export function Dock(props: DockProps): React.ReactElement {
                     height: DOCK_DOT,
                     marginTop: DOCK_DOT_GAP,
                     borderRadius: DOCK_DOT / 2,
-                    backgroundColor: props.running.has(app.id) ? "#ffffff" : "#00000000",
+                    backgroundColor: props.running.has(app.id)
+                      ? props.focusedAppId === app.id
+                        ? accentFill
+                        : "#ffffff"
+                      : "#00000000",
                   }}
                 />
               </View>
@@ -577,7 +655,7 @@ export function Dock(props: DockProps): React.ReactElement {
             right: 1,
             top: 1,
             height: 1,
-            backgroundColor: DOCK_GLASS_HIGHLIGHT,
+            backgroundColor: glass.highlight,
             borderRadius: DOCK_RADIUS,
           }}
         />
@@ -589,7 +667,7 @@ export function Dock(props: DockProps): React.ReactElement {
             right: 1,
             bottom: 1,
             height: 1,
-            backgroundColor: DOCK_GLASS_SHADE,
+            backgroundColor: glass.shade,
             borderRadius: DOCK_RADIUS,
           }}
         />

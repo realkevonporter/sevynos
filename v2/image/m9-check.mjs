@@ -891,8 +891,8 @@ async function termCmdCode(b, cmd, code, timeoutMs = 180000) {
 
 // Absolute-pointer move on the usb-tablet (axes 0..32767) with NO
 // button press — a pure hover (a drag would press the tile and launch
-// the app instead). The dock no longer magnifies on hover, so this
-// move only proves the tile does not grow — see the dock section.
+// the app instead). Slice 1 magnification grows tiles under it —
+// see the dock section.
 async function pointerMove(qmp, W, H, x, y) {
   const ax = Math.max(0, Math.min(32767, Math.round((x / W) * 32767)));
   const ay = Math.max(0, Math.min(32767, Math.round((y / H) * 32767)));
@@ -1762,7 +1762,7 @@ async function main() {
       }
     } else {
       // Tile top from the bottom edge: last row matching the bottom
-      // colour at the centre column, minus the 64px tile height.
+      // colour at the centre column, minus the 56px tile height.
       let yBot = -1;
       for (let y = y0 + 50; y <= y0 + 70; y++) {
         const i = (y * W + cx) * 3;
@@ -1774,7 +1774,7 @@ async function main() {
           yBot = y;
         }
       }
-      if (yBot >= 0) yTop = yBot - 63;
+      if (yBot >= 0) yTop = yBot - 55;
     }
     if (yTop < 0) return null;
     return { x: cx, yTop };
@@ -1796,13 +1796,13 @@ async function main() {
       }
       foundTiles[id] = tile;
       const { x: cx, yTop } = tile;
-      // Samples sit inside the 64px glass-pill tile (yTop=990):
-      // top +5, bottom +58, glyph band +7..+56.
+      // Samples sit inside the 56px glass-pill tile (yTop=1001):
+      // top +5, bottom +50, glyph band +7..+49.
       const top = pxAt(settled, cx, yTop + 5);
-      const bottom = pxAt(settled, cx, yTop + 58);
+      const bottom = pxAt(settled, cx, yTop + 50);
       const wantTop = lighten(hexRgb(color), 0.22);
       const wantBottom = darken(hexRgb(color), 0.14);
-      const glyph = whiteIn(settled, cx - 28, yTop + 7, cx + 28, yTop + 56);
+      const glyph = whiteIn(settled, cx - 24, yTop + 7, cx + 24, yTop + 49);
       const ok =
         closeTo(top, wantTop, 14) && closeTo(bottom, wantBottom, 14) && glyph > 100;
       if (!ok) iconsOk = false;
@@ -1826,10 +1826,10 @@ async function main() {
     for (const l of snapLines.slice(-4)) console.log(`  guest: ${l.trim()}`);
   }
   // Dock redesign: the dock is a floating glass pill (macOS 27 style),
-  // not a full-width bar. 15 apps at 64px tiles: pill 1088 wide, ring
-  // 1090, pill x416..1504, tiles y989..1053. First tile Browser at
-  // x424..488 (centre 456), last tile Video at x1432..1496
-  // (centre 1464), Calculator at x496..560 (centre 528).
+  // not a full-width bar. 15 apps at 56px tiles (slice 1): pill 968
+  // wide, ring 970, pill x476..1444, tiles y1001..1057. First tile
+  // Browser at x484..540 (centre 512), last tile Video at
+  // x1380..1436 (centre 1408), Calculator x548..604 (centre 576).
   //
   // The tiles are gradient icons (#102), so the old solid base-colour
   // counts read 0 for every tile — a finder on the base colour returns
@@ -1861,7 +1861,7 @@ async function main() {
     const first = foundTiles["browser"];
     check(
       "dock: first tile fully visible (Browser gradient)",
-      !!first && first.x >= 424 && first.x <= 488 && Math.abs(first.yTop - 990) <= 4,
+      !!first && first.x >= 484 && first.x <= 540 && Math.abs(first.yTop - 1001) <= 4,
       first
         ? `browser tile centre x=${first.x} yTop=${first.yTop}`
         : "browser tile not found",
@@ -1869,20 +1869,20 @@ async function main() {
     const last = foundTiles["video"];
     check(
       "dock: last tile fully visible (Video gradient)",
-      !!last && last.x >= 1432 && last.x <= 1496 && Math.abs(last.yTop - 990) <= 4,
+      !!last && last.x >= 1380 && last.x <= 1436 && Math.abs(last.yTop - 1001) <= 4,
       last ? `video tile centre x=${last.x} yTop=${last.yTop}` : "video tile not found",
     );
     const chevron =
       countColor(settled, 31, 41, 55, 10, {
-        x0: 416,
-        y0: 982,
-        x1: 424,
+        x0: 476,
+        y0: 992,
+        x1: 484,
         y1: 1072,
       }) +
       countColor(settled, 31, 41, 55, 10, {
-        x0: 1496,
-        y0: 982,
-        x1: 1504,
+        x0: 1436,
+        y0: 992,
+        x1: 1444,
         y1: 1072,
       });
     check(
@@ -1897,9 +1897,9 @@ async function main() {
     check("dock: no scroll chevron in the dock band", false, "no settled frame");
   }
 
-  // Dock hover: hovering the Calculator tile must NOT grow it — the
-  // magnification is removed, so the tile stays 64px and its
-  // gradient-top count in the region stays at its resting value.
+  // Dock hover (slice 1): hovering the Calculator tile magnifies
+  // it (56 -> 72 peak), so its gradient-top count grows well past
+  // the resting value.
   // (No true backdrop blur is claimed: the glass is a translucent
   // fill + highlight, see the PR body.)
   // The baseline is a fresh pre-hover shot, not the settled frame,
@@ -1911,17 +1911,17 @@ async function main() {
   // the tile's top ~11 rows match the top colour at rest
   // (~400-500px), so hovered must stay near the resting count.
   {
-    const hoverRegion = { x0: 456, y0: 940, x1: 616, y1: 1080 };
+    const hoverRegion = { x0: 496, y0: 940, x1: 656, y1: 1080 };
     const calcTop = (img) => countColor(img, 165, 128, 248, 12, hoverRegion);
     const baseImg = await shot(b.qmp, join(OUT, "m9-shot-dock-base.ppm"));
     const before = calcTop(baseImg);
-    await pointerMove(b.qmp, 1920, 1080, 528, 1021);
+    await pointerMove(b.qmp, 1920, 1080, 576, 1029);
     await sleep(800);
     const hoverImg = await shot(b.qmp, join(OUT, "m9-shot-dock-hover.ppm"));
     const hovered = calcTop(hoverImg);
     check(
-      "dock: hover does not magnify the tile (Calculator gradient-top unchanged)",
-      before > 100 && hovered > 50 && hovered < before * 1.3 + 100,
+      "dock: hover magnifies the tile (Calculator gradient-top grows)",
+      before > 100 && hovered > before * 1.2,
       `calc-top before=${before} hovered=${hovered}`,
     );
     await pointerMove(b.qmp, 1920, 1080, 960, 500);
@@ -1947,10 +1947,10 @@ async function main() {
   // to prove the new order, then drags Browser back so the rest of
   // the run sees the seed order.
   if (settled) {
-    const dragY = 1021;
-    const browserX = foundTiles["browser"]?.x ?? 456;
-    const calcX = foundTiles["calculator"]?.x ?? 528;
-    const calX = foundTiles["calendar"]?.x ?? 600;
+    const dragY = 1029;
+    const browserX = foundTiles["browser"]?.x ?? 512;
+    const calcX = foundTiles["calculator"]?.x ?? 576;
+    const calX = foundTiles["calendar"]?.x ?? 640;
     // Step the pointer in the pointerDrag cadence (80ms between
     // motions — wider than the 16ms throttle, so every step
     // commits) without releasing the button.
@@ -2006,7 +2006,9 @@ async function main() {
       const floatTile = tileAt(midImg, "#0ea5e9");
       check(
         "dock drag: dragged tile floats at the pointer mid-drag",
-        !!floatTile && near(floatTile.x, midX, 24) && Math.abs(floatTile.yTop - 990) <= 8,
+        !!floatTile &&
+          near(floatTile.x, midX, 24) &&
+          Math.abs(floatTile.yTop - 1001) <= 8,
         floatTile
           ? `browser float centre x=${floatTile.x} yTop=${floatTile.yTop} (pointer x=${midX})`
           : "browser tile not found mid-drag",
@@ -2031,6 +2033,10 @@ async function main() {
         15000,
         reorderBefore,
       );
+      // Pointer out of the dock band: magnification (slice 1)
+      // would shift tile centres off their resting slots.
+      await pointerMove(b.qmp, 1920, 1080, 960, 500);
+      await sleep(500);
       const afterImg = await shot(b.qmp, join(OUT, "m9-shot-dock-drag-after.ppm"));
       const afterBrowser = tileAt(afterImg, "#0ea5e9");
       const afterCalc = tileAt(afterImg, "#8b5cf6");
@@ -2073,6 +2079,8 @@ async function main() {
           15000,
           restoreBefore,
         );
+        await pointerMove(b.qmp, 1920, 1080, 960, 500);
+        await sleep(500);
         const backImg = await shot(b.qmp, join(OUT, "m9-shot-dock-drag-restored.ppm"));
         const backBrowser = tileAt(backImg, "#0ea5e9");
         const backCalc = tileAt(backImg, "#8b5cf6");

@@ -44,9 +44,8 @@ export interface AiButtonProps {
   onQuickAsk(): void;
 }
 
-// tokens.chat.buttonSize (56px): distinct from the dock tiles (61px
-// at 1024px, see shell-e2e-test.js — the tile filter excludes this
-// size).
+// tokens.chat.buttonSize (56px): same size as resting dock tiles
+// since slice 1 — shell-e2e-test.js tells them apart by icon op.
 export const AI_BUTTON_SIZE = tokens.chat.buttonSize;
 
 // How far the pointer may wander from the press point before the

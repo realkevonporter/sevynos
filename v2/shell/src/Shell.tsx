@@ -851,8 +851,7 @@ export function Shell(): React.ReactElement {
   // Mode (surface (i)): the `mode` setting (dark default, light |
   // dark — sevyn.c, unconsumed until this PR). The Control Center's
   // segmented control writes it; the top bar glass, wordmark, tray,
-  // and panel all read it here. The dock keeps its dark glass in
-  // v1 (a follow-up — the dock is a separate surface).
+  // panel, and (RN shell slice 1) the dock glass all read it here.
   const mode: ShellMode = normalizeMode(readSetting("mode"));
 
   function onModeChange(next: ShellMode): void {
@@ -1681,6 +1680,9 @@ export function Shell(): React.ReactElement {
           <Dock
             apps={apps}
             running={running}
+            mode={mode}
+            accent={accent}
+            focusedAppId={focused?.appId ?? null}
             badges={{ messages: unreadNotifications }}
             minimized={minimized}
             onRestoreMinimized={(appId) => {
