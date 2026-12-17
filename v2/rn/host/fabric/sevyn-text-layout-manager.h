@@ -64,6 +64,23 @@ class SevynTextLayoutManager final : public facebook::react::TextLayoutManager {
       const facebook::react::ParagraphAttributes& paragraphAttributes,
       const facebook::react::Size& size) const;
 
+  // One line as the mount paints it: text + frame + the exact font
+  // metrics layout measured with (size after adjustsFontSizeToFit
+  // scaling, weight, family, tracking). Paint and measure must agree
+  // or small text overflows its frame.
+  struct PaintLine {
+    std::string text;
+    float x = 0, y = 0, width = 0, height = 0;
+    float fontSize = 0;
+    bool bold = false;
+    float letterSpacing = 0;
+    std::string family;
+  };
+  std::vector<PaintLine> paintLines(
+      const facebook::react::AttributedStringBox& attributedStringBox,
+      const facebook::react::ParagraphAttributes& paragraphAttributes,
+      const facebook::react::Size& size) const;
+
   // Direct text-width measurement (W6 TextInput cursor/selection):
   // the painter's exact width for one unwrapped string — no
   // word-wrap, so runs of spaces measure exactly (measure() goes
@@ -92,6 +109,10 @@ class SevynTextLayoutManager final : public facebook::react::TextLayoutManager {
     float width = 0;
     float height = 0;
     float fontSize = 0;
+    bool bold = false;
+    bool mono = false;
+    float letterSpacing = 0;
+    std::string family;
   };
 
   // Greedy word-wrap of the attributed string at maxWidth (<= 0 or
@@ -101,7 +122,12 @@ class SevynTextLayoutManager final : public facebook::react::TextLayoutManager {
   std::vector<Line> wrapLines(
       const facebook::react::AttributedString& attributedString,
       float maxWidth,
-      int maxLines) const;
+      const facebook::react::ParagraphAttributes& paragraphAttributes) const;
+  std::vector<Line> wrapLinesScaled(
+      const facebook::react::AttributedString& attributedString,
+      float maxWidth,
+      int maxLines,
+      float scale) const;
 
   // The measurement Painter (owned; 1x1, never presented). Mutable so
   // the const measure()/measureLines() can use its (non-const) measure

@@ -100,4 +100,15 @@ grep -q "Taps: 0" "$LOG" || fail "no tap counter text in headless ops"
 # its presence proves the present-driven clock is live (not just wired).
 grep -q "SEVYN_FRAME_CLOCK first frame" "$LOG" || \
   fail "no SEVYN_FRAME_CLOCK first frame (present path did not tick the clock)"
+# Text-layout regressions: 11pt/8pt paint at measured size (ops
+# fontSize), the long word ellipsizes inside 120px, and
+# adjustsFontSizeToFit shrinks 20pt to fit 120px.
+grep -q '"t":"@realkevonporter yesterday"[^}]*"fs":11[,}]' "$LOG" || \
+  fail "11pt metadata did not paint at 11pt (font floor regression)"
+grep -q '"t":"COLLECTION VALUE"[^}]*"fs":8[,}]' "$LOG" || \
+  fail "8pt label did not paint at 8pt (font floor regression)"
+grep -q 'Supercalifragili' "$LOG" || fail "long word missing"
+grep -q '…' "$LOG" || fail "numberOfLines=1 long word not ellipsized"
+grep -qE '"t":"1,234,567 TD"[^}]*"fs":([0-9]|1[0-9])(\.[0-9]+)?[,}]' "$LOG" || \
+  fail "adjustsFontSizeToFit did not shrink 20pt value to fit"
 echo "PASS: fabric hello mounted (bootstrap + mount log + two-line Paragraph)"

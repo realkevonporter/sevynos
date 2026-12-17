@@ -28,6 +28,27 @@ function App(): React.ReactElement {
           Hello, SevynOS — Fabric is live
         </Text>
       </View>
+      {/* Text-layout regression cases (Tokrah build31 overlaps):
+          small text must paint at its measured size (no 14pt floor),
+          numberOfLines={1} must ellipsize, adjustsFontSizeToFit
+          must shrink. Asserted from the headless ops dump. */}
+      <Text style={{ fontSize: 11, color: "#374151" }}>@realkevonporter yesterday</Text>
+      <Text style={{ fontSize: 8, color: "#6b7280" }}>COLLECTION VALUE</Text>
+      <View style={{ width: 120 }}>
+        <Text numberOfLines={1} style={{ fontSize: 14, color: "#111827" }}>
+          Supercalifragilisticexpialidociouslongword
+        </Text>
+      </View>
+      <View style={{ width: 120 }}>
+        <Text
+          numberOfLines={1}
+          adjustsFontSizeToFit
+          minimumFontScale={0.5}
+          style={{ fontSize: 20, color: "#111827" }}
+        >
+          1,234,567 TD
+        </Text>
+      </View>
       <Pressable
         onPress={() => setTaps(taps + 1)}
         style={{

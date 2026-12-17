@@ -34,9 +34,10 @@ namespace {
 // The host default present background (the reconciler's Sevyn.present
 // default, sevyn-rn-host.cc) — used when the root View names none.
 constexpr uint32_t kDefaultBg = 0x0b0b0fff;
-// RN's default font size (points) when a fragment names none — the
-// same default the TextLayoutManager uses.
-constexpr float kDefaultFontSize = 14.0f;
+// SevynOS system default font size (points) when a fragment names
+// none — the same 13pt default the TextLayoutManager measures with.
+// Paint must never floor at a larger size than layout measured.
+constexpr float kDefaultFontSize = 13.0f;
 
 // Meta's Color is an int32 ARGB value (hostPlatformColorFromRGBA:
 // (a << 24) | (r << 16) | (g << 8) | b). DrawOp colors are 0xRRGGBBAA.
@@ -656,7 +657,7 @@ void SevynMount::emitTextInput(
   // props.text at layout) is the JS-side text; fall back to the props
   // when the node was never laid out (no state yet).
   std::string stateText;
-  float fontSize = kDefaultFontSize;
+  float fontSize = 0;
   bool bold = false;
   std::string family;
   uint32_t color = 0x000000ff;
@@ -679,6 +680,8 @@ void SevynMount::emitTextInput(
       }
     }
   }
+  if (fontSize <= 0)
+    fontSize = kDefaultFontSize;
   if (stateText.empty())
     stateText = textProps->text;
 
@@ -1100,46 +1103,51 @@ void SevynMount::emitNode(
       }
       if (!attributedString.isEmpty()) {
         facebook::react::AttributedStringBox box(attributedString);
-        auto lines = textLayoutManager_->measureLines(
+        auto lines = textLayoutManager_->paintLines(
             box, paraAttrs,
             facebook::react::Size{(float)frame.size.width, (float)frame.size.height});
-        // Per-line font metrics come from the fragments, NOT from the
-        // LineMeasurements: wrapLines() never assigns Line.fontSize
-        // (a latent bug, separate PR), so the line's ascender /
-        // descender / capHeight are zero — but its text + frame are
-        // correct, and those are what the mount uses.
-        float fontSize = kDefaultFontSize;
-        bool bold = false;
-        std::string family;
+        // Paint at the size layout measured (per line, from
+        // measureLines) — never floored above it. Small metadata
+        // (8-11pt) painted at a 14pt floor overflowed its frame and
+        // overlapped neighbours (Tokrah build31 layout gaps).
         uint32_t color = 0x000000ff;
         for (const auto& fragment : attributedString.getFragments()) {
-          fontSize = std::max(fontSize, fontSizeOf(fragment.textAttributes));
-          bold = bold || isBold(fragment.textAttributes);
-          if (family.empty())
-            family = fragment.textAttributes.fontFamily;
           if (fragment.textAttributes.foregroundColor) {
             color = colorToRgba(*fragment.textAttributes.foregroundColor);
             break;
           }
         }
+        // Clip to the paragraph frame: truncated text can never
+        // paint over neighbouring views.
+        sevyn::DrawOp clip;
+        clip.kind = sevyn::DrawOp::Kind::PushClip;
+        clip.x = absX;
+        clip.y = absY;
+        clip.w = (float)frame.size.width;
+        clip.h = (float)frame.size.height;
+        ops.push_back(clip);
         for (const auto& line : lines) {
           if (line.text.empty())
             continue;
           sevyn::DrawOp op;
           op.kind = sevyn::DrawOp::Kind::Text;
-          op.x = absX + (float)line.frame.origin.x;
-          op.y = absY + (float)line.frame.origin.y;
-          op.w = (float)line.frame.size.width;
-          op.h = (float)line.frame.size.height;
+          op.x = absX + line.x;
+          op.y = absY + line.y;
+          op.w = line.width;
+          op.h = line.height;
           op.text = line.text;
-          op.fontSize = fontSize;
-          op.fontBold = bold;
-          op.fontFamily = family;
+          op.fontSize = line.fontSize > 0 ? line.fontSize : kDefaultFontSize;
+          op.fontBold = line.bold;
+          op.fontFamily = line.family;
+          op.letterSpacing = line.letterSpacing;
           op.color = color;
           op.align = 0;
           op.nodeId = -1;
           ops.push_back(op);
         }
+        sevyn::DrawOp pop;
+        pop.kind = sevyn::DrawOp::Kind::PopClip;
+        ops.push_back(pop);
       }
     }
 

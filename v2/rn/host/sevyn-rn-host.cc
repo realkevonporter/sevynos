@@ -5385,7 +5385,7 @@ void RnHost::logHeadlessOps(const std::vector<DrawOp>& ops) {
     first = false;
     j << "{\"t\":\"" << jsonEscape(op.text) << "\",\"x\":" << (int)op.x
       << ",\"y\":" << (int)op.y << ",\"w\":" << (int)op.w
-      << ",\"h\":" << (int)op.h << "}";
+      << ",\"h\":" << (int)op.h << ",\"fs\":" << op.fontSize << "}";
   }
   j << "],\"press\":[";
   first = true;
