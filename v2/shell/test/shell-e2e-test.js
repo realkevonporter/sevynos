@@ -3,7 +3,7 @@
 // Loads the bundle with the mock Sevyn host and drives it like the real
 // host would: mount -> present, pointer click on a dock tile -> LAUNCH
 // + "Starting …" state, status push -> tray re-render, pointer move
-// over the dock -> no magnification (tiles stay flat). The wallpaper
+// over the dock -> magnification (slice 1). The wallpaper
 // (default variant) and the desktop icons (/data/Desktop, canned)
 // are asserted from the same mount. Dock tiles and desktop icons
 // launch at release time and drag to reorder (gap unit 17, audit
@@ -15,7 +15,7 @@
 //
 // The mock's app list is extended to 13 apps (the 12 stock apps plus
 // the M10 calls app under its working title). At the 1024px mock
-// surface 13 tiles fit at the 64px max, so no shrink-to-fit happens.
+// surface 13 tiles fit at the 56px max, so no shrink-to-fit happens.
 //
 // Run: node test/shell-e2e-test.js   (from v2/shell, after npm run build)
 //
@@ -548,8 +548,8 @@ async function checkAsync(name, fn) {
 
 const lastPresent = () => Sevyn._presents[Sevyn._presents.length - 1];
 // The AI button is a 56px square pressable (see AiButton.tsx) in the
-// same bottom band as the dock tiles, so the tile filter excludes
-// that size — otherwise the button counts as a 15th tile.
+// same bottom band as the (now also 56px) dock tiles, so the tile
+// filter keys on the dock icon image instead of size.
 const AI_BUTTON_SIZE = 56;
 // Tile pressables, left to right. The tray's pressables (the
 // control icon, M5 — the Power button is gone) live in the top
@@ -559,8 +559,18 @@ const AI_BUTTON_SIZE = 56;
 // "New folder" / "New text file" actions are 132x34 and the desktop
 // icons are 104x92, so the square filter keeps them out too (and the
 // 6x6 running dots are excluded by the size floor).
-const tiles = (ops) =>
-  ops
+const tiles = (ops) => {
+  // Slice 1: resting dock tiles are 56px, same as the AI button,
+  // so size no longer separates them — a dock tile is the square
+  // pressable backed by a dock icon image op at the same rect.
+  const icons = ops.filter(
+    (o) =>
+      o.type === "image" &&
+      typeof o.asset === "string" &&
+      o.asset.startsWith("/usr/share/sevyn/shell/icons/") &&
+      !o.asset.includes("/symbols/"),
+  );
+  return ops
     .filter(
       (o) =>
         o.nodeId != null &&
@@ -569,10 +579,11 @@ const tiles = (ops) =>
         o.y >= 32 &&
         o.w === o.h &&
         o.w > 10 &&
-        o.w !== AI_BUTTON_SIZE,
+        icons.some((im) => im.x === o.x && im.y === o.y && im.w === o.w && im.h === o.h),
     )
     .sort((a, b) => a.x - b.x);
-// The AI button rect (the only 56x56 square pressable) and the
+};
+// The AI button rect (56x56 square pressable, bottom-right) and the
 // sidebar panel rect (the only #1F2937 rect at its width — the dark
 // surface; the header shares the fill, so the first match may be the
 // header, which only exists while the sidebar is open).
@@ -1274,19 +1285,19 @@ check("dock shows 13 tiles, no chevrons, as a centered glass pill", () => {
   // pressable rects instead (the two Ms and two Ss collide).
   const hits = tiles(last.ops);
   assert.equal(hits.length, 13, "13 pressable rects, got " + hits.length);
-  // 13 tiles at the 1024px mock surface fit at the 64px max.
+  // 13 tiles at the 1024px mock surface fit at the 56px max.
   assert.ok(
-    hits.every((t) => t.w === 64 && t.h === 64),
-    "all tiles 64x64, got " + JSON.stringify(hits.map((t) => [t.w, t.h])),
+    hits.every((t) => t.w === 56 && t.h === 56),
+    "all tiles 56x56, got " + JSON.stringify(hits.map((t) => [t.w, t.h])),
   );
-  // Centered pill, not a full-width bar: 944px pill (946px ring) at
-  // x40, so the first tile starts at x48 and the last tile ends at
-  // x976.
-  assert.equal(hits[0].x, 48, "first tile x=48, got " + hits[0].x);
+  // Centered pill, not a full-width bar: 840px pill (842px ring) at
+  // x91, so the first tile starts at x100 and the last tile ends at
+  // x924.
+  assert.equal(hits[0].x, 100, "first tile x=100, got " + hits[0].x);
   assert.equal(
     hits[12].x + hits[12].w,
-    976,
-    "last tile right=976, got " + (hits[12].x + hits[12].w),
+    924,
+    "last tile right=924, got " + (hits[12].x + hits[12].w),
   );
   // Glass: the pill fill is present.
   assert.ok(
@@ -2090,9 +2101,9 @@ check("status push re-renders the tray", () => {
   // Icon drag / dock reorder (gap unit 17, audit #20): dragging a
   // dock tile past its neighbours slides the others aside and drops
   // it into the new slot; the order persists through the order file.
-  // Geometry at the mock surface (13 apps, 64px tiles, 944px pill at
-  // x40 — tile centres 80 + i*72): Files starts at centre 80,
-  // Browser's centre is 224, so a release at x240 lands at index 2
+  // Geometry at the mock surface (13 apps, 56px tiles, 840px pill at
+  // x92 — tile centres 128 + i*64): Files starts at centre 128,
+  // Browser's centre is 256, so a release at x272 lands at index 2
   // (past Browser's centre). The pointer path uses the hover test's
   // assumed-geometry tile centre y (715.5): the mock stacks the dock
   // below the surface vertically, so the rect y is not the tile's
@@ -2132,8 +2143,8 @@ check("status push re-renders the tray", () => {
       // throttled to one commit per ~16ms, so the first move already
       // committed the lifted tile (the flush below is a no-op wait
       // kept for the mock's async cadence).
-      moveTo(240, tileY);
-      moveTo(240, tileY);
+      moveTo(272, tileY);
+      moveTo(272, tileY);
       await flush();
       assert.equal(
         tiles(lastPresent().ops).length,
@@ -2147,7 +2158,7 @@ check("status push re-renders the tray", () => {
         (o) =>
           o.type === "text" &&
           o.text === "F" &&
-          Math.abs(o.x - (240 - filesTile.w / 2)) < 3 &&
+          Math.abs(o.x - (272 - filesTile.w / 2)) < 3 &&
           Math.abs(o.y - filesTile.y) < 40,
       );
       assert.ok(floating, "dragged tile floats at the pointer");
@@ -2158,7 +2169,7 @@ check("status push re-renders the tray", () => {
       );
       // Release commits: the log line, the persisted file, and the
       // re-rendered row all agree on [terminal, browser, files, ...].
-      release(filesTile, 240, tileY);
+      release(filesTile, 272, tileY);
       assert.equal(
         Sevyn._logs.filter((l) => l.startsWith("DOCK reorder")).length,
         reordersBefore + 1,
@@ -2509,37 +2520,29 @@ check("status push re-renders the tray", () => {
     },
   );
 
-  await checkAsync("pointer move over a tile does not magnify it", () => {
+  await checkAsync("pointer move over a tile magnifies by distance (slice 1)", () => {
     // Hover point from the dock's assumed geometry (1024x768, 13
-    // apps, 64px tiles: 944px pill at x40, tile 3 centre
-    // (296, 715.5)). The mock lays out x correctly (centered pill)
-    // but stacks the dock below the surface vertically — its flex
-    // distribution ignores auto-height siblings — so the hover point
-    // cannot come from the tile rects; sizes, not positions, are what
-    // this test proves. Placement is proven in QEMU (m9-check).
-    // The real Wayland host forwards motion as type "motion"
-    // (wayland.cc onPointerMotion); the headless driver uses "move".
-    // This hover uses type "enter" — the real first-contact path:
-    // the pointer's first arrival on the surface is a wl_pointer
-    // enter, not a motion event. The move-away below uses "move" so
-    // both host vocabularies are covered too.
-    Sevyn._handlers.pointer({ type: "enter", x: 296, y: 715.5 });
-    const after = lastPresent();
-    const afterTiles = tiles(after.ops);
-    // No magnification: every tile stays 64px under the pointer.
+    // apps, 56px tiles: 840px pill at x92, tile 3 centre
+    // (320, 715.5)). Sizes, not positions, are what this proves
+    // (mock stacks dock below surface vertically).
+    Sevyn._handlers.pointer({ type: "enter", x: 320, y: 715.5 });
+    const afterTiles = tiles(lastPresent().ops);
+    const heights = afterTiles.map((t) => t.h);
+    assert.equal(Math.max(...heights), 72, "peak tile 72, got " + heights);
     assert.ok(
-      afterTiles.every((t) => t.h === 64),
-      "all tiles stay 64px, got " + JSON.stringify(afterTiles.map((t) => t.h)),
+      heights.some((h) => h > 56 && h < 72),
+      "neighbours partial, got " + heights,
     );
+    assert.equal(heights[0], 56, "far tile resting, got " + heights);
+    assert.equal(heights[12], 56, "far tile resting, got " + heights);
   });
 
   await checkAsync("pointer move away leaves every tile flat", () => {
     Sevyn._handlers.pointer({ type: "move", x: 512, y: 100 });
-    const after = lastPresent();
-    const afterTiles = tiles(after.ops);
+    const afterTiles = tiles(lastPresent().ops);
     assert.ok(
-      afterTiles.every((t) => t.h === 64),
-      "all tiles stay 64px",
+      afterTiles.every((t) => t.h === 56),
+      "all tiles back to 56px, got " + JSON.stringify(afterTiles.map((t) => t.h)),
     );
   });
 

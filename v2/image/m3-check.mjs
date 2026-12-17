@@ -508,15 +508,15 @@ async function main() {
   // CI runs at 1280x800, not 1024x768, and hardcoding 1024 geometry
   // fails there (the first tile lands at x212, not x84, and the pill
   // extends past x984). Everything below derives from W/H.
-  // No magnification: tiles stay flat, so the resting size divides the
-  // available width by the app count (mirrors Dock.tsx).
+  // Resting size divides the available width by the app count
+  // (mirrors Dock.tsx; magnification only widens under pointer).
   const restingTileSize = (n, surfaceWidth) => {
     const cap = surfaceWidth - 2 * 24;
     const fixed = 2 * 8 + (n - 1) * 8;
-    return Math.max(40, Math.min(64, Math.floor((cap - fixed) / n)));
+    return Math.max(40, Math.min(56, Math.floor((cap - fixed) / n)));
   };
   const restingPillWidth = (n, tile) => 2 * 8 + n * tile + (n - 1) * 8;
-  const restingPillHeight = (tile) => 2 * 8 + tile + 4 + 6;
+  const restingPillHeight = (tile) => 2 * 8 + tile + 4 + 4;
   const dockGeom = (n) => {
     const tile = restingTileSize(n, W);
     const pillW = restingPillWidth(n, tile);
@@ -533,8 +533,7 @@ async function main() {
 
   // The dock is appd-driven now: registry order is the alphabetical
   // seed order, so the first tile is Browser (#0ea5e9 = 14,165,233).
-  // Tile 0 sits at (pillX + 8, pillTop + 1 + 8); at 1280x800 with
-  // 15 tiles that is x104..168, y711..775.
+  // Tile 0 sits at (pillX + 8, pillTop + 1 + 8).
   // The pill floats and centres (no glass at the far edges) and
   // there is no scroll chevron in the pill's padding strips. The
   // chevron count is scoped to the strips (like m9), NOT the whole
@@ -591,7 +590,7 @@ async function main() {
   );
 
   // Baseline browser-blue count for the window-appears check below
-  // (the dock tile alone contributes ~4096).
+  // (the dock tile alone contributes ~3136).
   const blueBefore = countColor(img, 14, 165, 233, 12);
 
   // 3. Keyboard: Tab from no-focus lands on the first tile; Enter
