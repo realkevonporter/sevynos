@@ -344,6 +344,34 @@ export class AirPlay2Session {
     return this;
   }
 
+  // Ask a PIN receiver (Apple TV class) to display its pairing
+  // code: POST /pair-pin-start on a short-lived connection.
+  // Sending pair-setup M1 alone does not put a code on screen.
+  // Returns { pinRequired: true }; the caller then collects the
+  // code and runs pair-setup with it (credentials persist via
+  // castd's pairing store, pair-verify on reconnect).
+  async startPinPairing() {
+    const transport = await this.connectTcp(this.target.host, this.target.port || 7000);
+    const conn = new RtspConnection(transport);
+    try {
+      const res = await conn.request("POST", "/pair-pin-start", {
+        headers: this.baseHeaders({ "X-Apple-HKP": "3" }),
+      });
+      if (res.status >= 400) {
+        throw new CastError(
+          "pairing",
+          this.target.name +
+            " refused to show a pairing code (HTTP " +
+            res.status +
+            " on /pair-pin-start)",
+        );
+      }
+      return { pinRequired: true };
+    } finally {
+      conn.close();
+    }
+  }
+
   async pair() {
     const request = async (path, body, headers) => {
       const res = await this.conn.request("POST", path, {
@@ -372,12 +400,12 @@ export class AirPlay2Session {
       result = await pairSetup(request, { transient: true });
     } else {
       throw new CastError(
-        "pairing",
+        "pin-required",
         this.target.name +
           " needs PIN pairing (no transient pairing advertised); " +
-          "run sevyn cast pair " +
+          "pair it from the cast picker or run sevyn cast pair " +
           this.target.id +
-          " <pin> with the code it shows",
+          " to show a code on it, then enter that code",
       );
     }
     this.channelKeys = result.channelKeys;

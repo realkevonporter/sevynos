@@ -43,6 +43,13 @@ export type CastReply =
   | { ok: true; targets: CastTarget[] }
   | {
       ok: true;
+      pinRequired: boolean;
+      paired: string | null;
+      name: string;
+      stored: boolean;
+    }
+  | {
+      ok: true;
       casting: CastingState | null;
       sessions: CastSession[];
       targetCount: number;
@@ -159,6 +166,15 @@ export function parseCastReply(out: string): CastReply {
     if (Array.isArray(reply.targets)) {
       return { ok: true, targets: reply.targets as CastTarget[] };
     }
+    if (typeof reply.pinRequired === "boolean" || "paired" in reply) {
+      return {
+        ok: true,
+        pinRequired: reply.pinRequired === true,
+        paired: typeof reply.paired === "string" ? reply.paired : null,
+        name: typeof reply.name === "string" ? reply.name : "",
+        stored: reply.stored === true,
+      };
+    }
     return {
       ok: true,
       casting: (reply.casting as CastingState | null) ?? null,
@@ -239,4 +255,32 @@ export function toggleGroupSelection(selected: string[], targetId: string): stri
   return selected.includes(targetId)
     ? selected.filter((id) => id !== targetId)
     : [...selected, targetId];
+}
+
+// A PIN-pairing receiver (Apple TV class): AirPlay 2 with
+// HomeKit pairing (bit 46) but no transient pairing (bit 48).
+// The picker offers Pair for these; castd asks the receiver to
+// show a code (/pair-pin-start) and replies pinRequired.
+export function needsPinPairing(target: CastTarget): boolean {
+  if (target.kind !== "airplay" || !target.protocols.includes("airplay")) {
+    return false;
+  }
+  const features = featuresOf(target);
+  const transient = (features & (BigInt(1) << BigInt(48))) !== BigInt(0);
+  const homeKit = (features & (BigInt(1) << BigInt(46))) !== BigInt(0);
+  return homeKit && !transient;
+}
+
+// True when a cast/pair failure means "collect a PIN first":
+// castd's pin-required code, or the session error text that
+// rides inside a PLAY reply's sessions[].
+export function isPinRequiredError(code: string, error: string): boolean {
+  return code === "pin-required" || /needs PIN pairing|PIN pairing/i.test(error);
+}
+
+// Receivers show a 4-digit code (some show XXX-XX-XXX); accept
+// digits with spaces/dashes, return the bare digits or null.
+export function normalizePin(raw: string): string | null {
+  const digits = raw.replace(/[\s-]/g, "");
+  return /^\d{4,8}$/.test(digits) ? digits : null;
 }
