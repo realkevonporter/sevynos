@@ -13967,6 +13967,8 @@ struct wifi_attempt {
     int igtk_failed;   /* IGTK (PMF group key) install failed */
     int gtk_failed;    /* GTK (group key) install failed */
     int ptk_failed;    /* PTK (pairwise key) install failed */
+    int ptk_alg;       /* alg= from the PTK failure line, -1 none */
+    int ptk_keylen;    /* keylen= from the PTK failure line */
     int psk_failed;    /* "4-Way Handshake failed" log line */
     int disconnect_reason; /* last CTRL-EVENT-DISCONNECTED reason= */
     int m4_disconnect_reason; /* disconnect AFTER Message 4 sent */
@@ -14039,9 +14041,16 @@ static void wifi_attempt_scan_log(struct wifi_attempt *a)
          * "Failed to set PTK to the driver (alg=.. keylen=..)"
          * line is the verdict; without parsing it the report
          * fell through to a generic group-key/PMF stall. */
-        else if (strstr(line, "PTK") &&
-                 (strstr(line, "Failed") || strstr(line, "failed")))
+        else if (strstr(line, "Failed to set PTK to the driver")) {
+            /* Exact line only: a broad PTK+Failed match also
+             * fires on unrelated supplicant chatter. Capture
+             * alg/keylen — they name the refused cipher
+             * (CCMP keylen 16, GCMP-256/TKIP keylen 32), the
+             * settler the Jamaica photos could not show. */
             a->ptk_failed = 1;
+            a->ptk_alg = wifi_log_int_after(line, "alg=");
+            a->ptk_keylen = wifi_log_int_after(line, "keylen=");
+        }
         else if (strstr(line, "GTK") &&
                  (strstr(line, "Failed") || strstr(line, "failed")))
             a->gtk_failed = 1;
@@ -14119,8 +14128,12 @@ static void wifi_attempt_report(const struct wifi_attempt *a,
          * could_be_psk_mismatch heuristic, not evidence. The
          * failure is the driver/firmware refusing the pairwise
          * key it was handed (cipher/keylen it cannot program). */
-        fprintf(stderr, "error: %s handshake reached message 3, then the pairwise key (PTK) could not be installed (driver/firmware refused it) — the password was accepted, not wrong, despite the supplicant's WRONG_KEY label; see `sevyn net wifi log`\n",
-               ssid);
+        if (a->ptk_alg >= 0 && a->ptk_keylen >= 0)
+            fprintf(stderr, "error: %s handshake reached message 3, then the pairwise key (PTK) could not be installed (driver/firmware refused it, alg=%d keylen=%d) — the password was accepted, not wrong, despite the supplicant's WRONG_KEY label; see `sevyn net wifi log`\n",
+                    ssid, a->ptk_alg, a->ptk_keylen);
+        else
+            fprintf(stderr, "error: %s handshake reached message 3, then the pairwise key (PTK) could not be installed (driver/firmware refused it) — the password was accepted, not wrong, despite the supplicant's WRONG_KEY label; see `sevyn net wifi log`\n",
+                    ssid);
         return;
     }
     if (a->igtk_failed || a->gtk_failed) {
@@ -14845,7 +14858,8 @@ static int cmd_net_wifi_connect(int argc, char **argv)
      * stalled after M4 with the exotic offers on the table, and
      * a transitional AP must accept the plain offers. Pure
      * WPA3 keeps the driver-capped list (a BIP-256-only AP
-     * must stay joinable) and the widened pairwise/group. */
+     * must stay joinable); pairwise is CCMP-only for all
+     * secured profiles below. */
     int ladder_eligible = use_psk &&
                           (strcmp(akm, "transitional") == 0 ||
                            strcmp(akm, "unknown") == 0);
@@ -14853,16 +14867,20 @@ static int cmd_net_wifi_connect(int argc, char **argv)
     if (use_psk && !ladder_eligible)
         wifi_group_mgmt_ciphers(iface, group_mgmt_buf,
                                 sizeof(group_mgmt_buf));
-    /* Pairwise CCMP-only on the ladder (the PTK-install
-     * hypothesis: never hand the driver a GCMP pairwise key),
-     * but group keeps TKIP acceptable: the AP picks the group
-     * cipher, an older extender may run a TKIP group cipher,
-     * and refusing it at profile level fails the GTK install
-     * on every rung identically (Jamaica round 3 audit). */
+    /* Pairwise CCMP-only on EVERY secured profile, not just
+     * the ladder (Jamaica PTK round, 2026-12-17: secured
+     * Wi-Fi fails on both the GF65 and the MacBook, open
+     * networks work — never hand any driver a GCMP/TKIP
+     * pairwise key it may refuse to install; CCMP is the
+     * mandatory RSN pairwise cipher, a GCMP-only AP is the
+     * accepted loss). Group keeps TKIP acceptable: the AP
+     * picks the group cipher, an older extender may run a
+     * TKIP group cipher, and refusing it at profile level
+     * fails the GTK install on every rung identically
+     * (Jamaica round 3 audit). */
     struct wifi_profile initial_profile = {
         key_mgmt, offer_sae ? "1" : "0", group_mgmt_buf,
-        ladder_eligible ? "CCMP" : "CCMP GCMP TKIP",
-        ladder_eligible ? "CCMP TKIP" : "CCMP GCMP TKIP",
+        "CCMP", "CCMP TKIP",
     };
     if (use_psk) {
         const struct {
@@ -15004,6 +15022,8 @@ static int cmd_net_wifi_connect(int argc, char **argv)
     total.m4_disconnect_reason = -1;
     total.auth_reject_status = -1;
     total.assoc_reject_status = -1;
+    total.ptk_alg = -1;
+    total.ptk_keylen = -1;
     for (int pass = 0; pass < 1 + ladder_len && !associated;
          pass++) {
         /* Evidence starts here: log lines from before this
@@ -15014,6 +15034,8 @@ static int cmd_net_wifi_connect(int argc, char **argv)
         attempt.m4_disconnect_reason = -1;
         attempt.auth_reject_status = -1;
         attempt.assoc_reject_status = -1;
+        attempt.ptk_alg = -1;
+        attempt.ptk_keylen = -1;
         /* Apply this rung's profile before selecting it (saved
          * before select: the saved profile is whichever rung
          * actually connects). A wedged control call here fails
@@ -15184,6 +15206,10 @@ static int cmd_net_wifi_connect(int argc, char **argv)
         total.igtk_failed |= attempt.igtk_failed;
         total.gtk_failed |= attempt.gtk_failed;
         total.ptk_failed |= attempt.ptk_failed;
+        if (attempt.ptk_alg >= 0) {
+            total.ptk_alg = attempt.ptk_alg;
+            total.ptk_keylen = attempt.ptk_keylen;
+        }
         total.psk_failed |= attempt.psk_failed;
         total.ctrl_wedged |= attempt.ctrl_wedged;
         if (attempt.disconnect_reason >= 0)
@@ -15222,6 +15248,18 @@ static int cmd_net_wifi_connect(int argc, char **argv)
                     "timeout); retrying with %s, PMF %s "
                     "(ladder step %d of %d)\n",
                     ssid, next->key_mgmt,
+                    strcmp(next->ieee80211w, "1") == 0 ? "on" : "off",
+                    pass + 2, ladder_len + 1);
+        else if (attempt.ptk_failed && attempt.ptk_alg >= 0 &&
+                 attempt.ptk_keylen >= 0)
+            fprintf(stderr,
+                    "note: %s reached message 3 (password "
+                    "accepted) then the pairwise key (PTK) "
+                    "install was refused (alg=%d keylen=%d); "
+                    "retrying with %s, PMF %s "
+                    "(ladder step %d of %d)\n",
+                    ssid, attempt.ptk_alg, attempt.ptk_keylen,
+                    next->key_mgmt,
                     strcmp(next->ieee80211w, "1") == 0 ? "on" : "off",
                     pass + 2, ladder_len + 1);
         else
