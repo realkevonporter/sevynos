@@ -180,6 +180,15 @@ function makeCtx(initial) {
       const saved = wifi.saved.indexOf(ssid) >= 0;
       if (secured && !psk && !saved)
         return "1\nerror: password required for " + ssid + "\n";
+      if (psk === "hangpass")
+        // Host deadline kill (124) with only the ladder retry
+        // note captured — Jamaica ladder hang, 2026-12-16.
+        return (
+          "124\nnote: " +
+          ssid +
+          " reached message 3 then stalled (group-key/PMF); " +
+          "retrying with WPA-PSK, PMF off (ladder step 2 of 3)\n"
+        );
       if (psk === "wrongpass")
         return (
           "1\nnote: " +
@@ -396,6 +405,29 @@ async function main() {
         "connect ran with the typed password",
       );
       assert.ok(c.texts().includes("✓ Connected to HomeWiFi"), "connected banner");
+    });
+  }
+
+  // --- Flow 2b: deadline kill, note-only output. ---
+  {
+    const c = makeCtx({});
+    await c.goToWifi();
+    c.tapText("HomeWiFi");
+    await flush();
+    c.click(c.pressableAtText("Password"));
+    c.type("hangpass");
+    await flush();
+    c.tapText("Connect");
+    await flush();
+    check("wifi: 124 note-only shows honest timeout, never the note", () => {
+      assert.ok(
+        c.texts().some((t) => t.startsWith("error: connect timed out")),
+        "timeout verdict shown",
+      );
+      assert.ok(
+        !c.texts().some((t) => t.startsWith("note:")),
+        "retry note is not the verdict",
+      );
     });
   }
 

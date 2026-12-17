@@ -623,9 +623,15 @@ function q(s: string): string {
 // The connect failure line to show: the CLI may print a
 // "note: ... retrying once ..." line before the final verdict
 // (Jamaica M3 stall, 2026-12-15 — showing the first line hid why
-// the retry also failed). Prefer the LAST "error:" line, else the
-// last non-empty line, else the fallback. (wifi-menu.ts twin.)
-function wifiConnectError(out: string, fallback: string): string {
+// the retry also failed). Prefer the LAST "error:" line; exit
+// 124 (host deadline kill) is an honest timeout; else the last
+// non-note line, else the fallback. A "note:" is never the
+// verdict. (wifi-menu.ts twin.)
+function wifiConnectError(
+  out: string,
+  fallback: string,
+  code?: number,
+): string {
   const lines = out
     .split("\n")
     .map((l) => l.trim())
@@ -633,7 +639,25 @@ function wifiConnectError(out: string, fallback: string): string {
   for (let i = lines.length - 1; i >= 0; i--) {
     if (lines[i].startsWith("error:")) return lines[i];
   }
-  return lines.length > 0 ? lines[lines.length - 1] : fallback;
+  // Exit 124 = the host exec deadline SIGKILLed the CLI
+  // (Jamaica ladder hang, 2026-12-16: output held only the
+  // step-2 retry note, which the UI then showed as the final
+  // message, looking like a hang forever). A note: is never
+  // the verdict.
+  if (code === 124)
+    return "error: connect timed out — the attempt was cut short before it finished; try again";
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (!lines[i].startsWith("note:")) return lines[i];
+  }
+  return fallback;
+}
+
+// Hidden SSIDs arrive from wpa_cli as literal \x00 escapes;
+// the CLI scan normalizes them, this is the UI-side guard so a
+// raw escape row can never render (GF65 scan list, 2026-12-16).
+function wifiDisplaySsid(ssid: string): string {
+  const stripped = ssid.replace(/\\x[0-9a-fA-F]{2}/g, "").trim();
+  return stripped.length > 0 ? ssid : "Hidden network";
 }
 
 // About This SevynOS (port of v2/shell/src/about.ts — the same
@@ -1768,7 +1792,7 @@ export function Settings(): React.ReactElement {
       const parts = line.split("\t");
       if (parts.length >= 3 && parts[0]) {
         found.push({
-          ssid: parts[0],
+          ssid: wifiDisplaySsid(parts[0]),
           signal: parseInt(parts[1], 10) || 0,
           secured: parts[2] === "secured",
           saved: saved.has(parts[0]),
@@ -1804,7 +1828,7 @@ export function Settings(): React.ReactElement {
     connectingRef.current = "";
     setConnecting("");
     if (code !== 0) {
-      setWifiMessage(wifiConnectError(out, "Could not connect."));
+      setWifiMessage(wifiConnectError(out, "Could not connect.", code));
       return false;
     }
     setWifi(readWifi());

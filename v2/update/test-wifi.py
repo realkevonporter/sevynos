@@ -79,6 +79,14 @@ Scenarios:
                   password accepted, never wrong-password
   stored-psk-m3   stored PSK, no sae_password, M3 stall ->
                   ladder plain -> PMF-on PSK connects
+  wedged-status   status poll wedges on rung 1 (Jamaica ladder
+                  hang 2026-12-16: unbounded wpa_cli ate the
+                  host deadline) -> per-call timeout fails the
+                  rung, ladder connects on rung 2
+  wedged-apply    rung 2 profile-apply set_network wedges ->
+                  timeout skips to rung 3, connects
+  hidden-scan     hidden SSID row (literal \x00 escapes) ->
+                  scan lists "Hidden network", never raw escapes
   scan            automatic scanning's CLI gate: a plain scan
                   lists networks; FAIL-BUSY fails honestly with
                   no stale scan_results read; a connect in
@@ -112,7 +120,7 @@ def check(name, cond, detail=""):
 
 
 MOCK_WPA_CLI = r"""#!/usr/bin/env python3
-import os, sys
+import os, sys, time
 
 # argv: wpa_cli -p <ctrl> -i <iface> <cmd> [args...]
 args = sys.argv[1:]
@@ -156,6 +164,21 @@ elif cmd == "scan_results":
     else:
         print("fa:d0:0e:02:cc:f5\t2462\t-55\t[WPA2-PSK-CCMP][WPA3-SAE-CCMP][ESS]\tJamaica")
     print("aa:bb:cc:dd:ee:01\t5180\t-60\t[ESS]\txfinitywifi")
+    if scenario == "hidden-scan":
+        print("aa:bb:cc:dd:ee:02\t2462\t-70\t[WPA2-PSK-CCMP][ESS]\t"
+              + "\\x00" * 8)
+elif cmd == "set_network" and scenario == "wedged-apply" \
+        and "key_mgmt" in args:
+    # Initial key_mgmt set is call 1; rung 2's profile-apply
+    # key_mgmt set (call 2) wedges; rung 3's (call 3) answers.
+    try:
+        n = sum("set_network" in l and "key_mgmt" in l
+                for l in open(calls_path).read().splitlines())
+    except Exception:
+        n = 1
+    if n == 2:
+        time.sleep(30)
+    print("OK")
 elif cmd == "list_networks":
     print("network id / ssid / bssid / flags")
     if scenario == "xfinity-after-jamaica":
@@ -235,6 +258,18 @@ elif cmd == "select_network":
             "wlan0: WPA: 4-Way Handshake failed - pre-shared key may be incorrect",
             'wlan0: CTRL-EVENT-SSID-TEMP-DISABLED id=3 ssid="Jamaica" auth_failures=3 duration=30 reason=WRONG_KEY',
         ],
+        "wedged-status": [
+            "wlan0: WPA: RX message 1 of 4-Way Handshake from fa:d0:0e:02:cc:f5 (ver=2)",
+            "wlan0: WPA: RX message 3 of 4-Way Handshake from fa:d0:0e:02:cc:f5 (ver=2)",
+            "wlan0: WPA: Failed to configure IGTK to the driver",
+            "wlan0: CTRL-EVENT-DISCONNECTED bssid=fa:d0:0e:02:cc:f5 reason=1",
+        ] if nsel == 1 else [],
+        "wedged-apply": [
+            "wlan0: WPA: RX message 1 of 4-Way Handshake from fa:d0:0e:02:cc:f5 (ver=2)",
+            "wlan0: WPA: RX message 3 of 4-Way Handshake from fa:d0:0e:02:cc:f5 (ver=2)",
+            "wlan0: WPA: Failed to configure IGTK to the driver",
+            "wlan0: CTRL-EVENT-DISCONNECTED bssid=fa:d0:0e:02:cc:f5 reason=1",
+        ] if nsel == 1 else [],
         "stored-psk-m3": [
             "wlan0: WPA: RX message 1 of 4-Way Handshake from fa:d0:0e:02:cc:f5 (ver=2)",
             "wlan0: WPA: RX message 3 of 4-Way Handshake from fa:d0:0e:02:cc:f5 (ver=2)",
@@ -259,6 +294,8 @@ elif cmd == "select_network":
     print("OK")
 elif cmd == "status":
     st = get_state()
+    if scenario == "wedged-status" and st == "sel:1":
+        time.sleep(30)
     if st.startswith("wpa:"):
         print(f"wpa_state={st[4:]}")
         print("ssid=Jamaica")
@@ -310,6 +347,8 @@ elif cmd == "status":
             "stored-psk-sae": "COMPLETED",
             "stored-psk-m3": "COMPLETED" if st == "sel:2" else "4WAY_HANDSHAKE",
             "ptk-ladder": "COMPLETED" if st == "sel:2" else "4WAY_HANDSHAKE",
+            "wedged-status": "COMPLETED" if st == "sel:2" else "4WAY_HANDSHAKE",
+            "wedged-apply": "COMPLETED" if st == "sel:2" else "4WAY_HANDSHAKE",
             "ptk-fails": "4WAY_HANDSHAKE",
             "dhcp-retry": "COMPLETED",
             "dhcp-no-lease": "COMPLETED",
@@ -425,6 +464,7 @@ def main():
             "SEVYN_WIFI_CTRL_DIR": os.path.join(tmp, "ctrl"),
             "SEVYN_WIFI_LOG": log,
             "SEVYN_WIFI_CONNECT_WAIT_S": "3",
+            "SEVYN_WPA_CLI_TIMEOUT_MS": "300",
             "MOCK_WIFI_SCENARIO": scenario,
             "MOCK_WIFI_CALLS": calls,
             "MOCK_WIFI_STATE_FILE": state_file,
@@ -695,6 +735,28 @@ def main():
           and sum(c == "blacklist clear" for c in pcalls) == 3,
           str(pcalls))
 
+    # Jamaica ladder hang 2026-12-16: a wedged wpa_cli call
+    # must fail its rung (per-call timeout), not eat the whole
+    # attempt/host deadline.
+    import time as _time
+    t0 = _time.time()
+    rc, out = connect("wedged-status")
+    check("wedged status poll fails rung, ladder connects rung 2",
+          rc == 0 and "connected: Jamaica" in out
+          and "wpa_cli status timed out" in out
+          and "ladder step 2 of 3" in out, out)
+    check("wedged status bounded by per-call timeout",
+          _time.time() - t0 < 20, f"{_time.time() - t0:.1f}s")
+
+    t0 = _time.time()
+    rc, out = connect("wedged-apply")
+    check("wedged profile-apply skips rung 2, connects rung 3",
+          rc == 0 and "connected: Jamaica" in out
+          and "wpa_cli set_network timed out" in out
+          and "ladder step 3 of 3" in out, out)
+    check("wedged apply bounded by per-call timeout",
+          _time.time() - t0 < 20, f"{_time.time() - t0:.1f}s")
+
     rc, out = connect("m4-fails", iw_mode="256")
     mcalls = read_calls()
     check("m4 disconnect all rungs fail", rc != 0, out)
@@ -762,6 +824,11 @@ def main():
     rc, out = run_cli(["net", "wifi", "scan"], extra_env=scan_env)
     check("scan lists networks", rc == 0 and "Jamaica" in out
           and "xfinitywifi" in out, out)
+    rc, out = run_cli(["net", "wifi", "scan"],
+                      scenario="hidden-scan", extra_env=scan_env)
+    check("hidden SSID lists as Hidden network, no raw escapes",
+          rc == 0 and "Hidden network" in out
+          and "\\x00" not in out, out)
     check("scan issues scan then scan_results",
           read_calls().count("scan") == 1
           and "scan_results" in read_calls(), str(read_calls()))
@@ -812,6 +879,18 @@ def main():
     rc, out = run_cli(["net", "wifi", "scan"], extra_env=scan_env)
     check("released connect lock lets the scan run",
           rc == 0 and "Jamaica" in out, out)
+
+    # Host deadline pin: wifi connect gets 150s (scan + ladder
+    # + DHCP + margin); 90s let a wedged rung eat the attempt.
+    host_cc = (HERE.parent / "rn" / "host" /
+               "sevyn-rn-host.cc").read_text()
+    check("host wifi-connect deadline is 150s",
+          "isWifiConnect ? 150" in host_cc, "deadline pin")
+    menu_ts = (HERE.parent / "shell" / "src" /
+               "wifi-menu.ts").read_text()
+    check("wifiConnectError maps 124 and skips note lines",
+          "code === 124" in menu_ts
+          and 'startsWith("note:")' in menu_ts, "ui verdict pin")
 
     if FAILURES:
         print(f"\n{len(FAILURES)} FAILURES")

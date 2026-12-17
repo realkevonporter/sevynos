@@ -54,7 +54,7 @@ export function parseWifiScan(raw: string): WifiMenuNetwork[] {
     const parts = line.split("\t");
     if (parts.length >= 3 && parts[0]) {
       found.push({
-        ssid: parts[0],
+        ssid: wifiDisplaySsid(parts[0]),
         signal: parseInt(parts[1], 10) || 0,
         secured: parts[2] === "secured",
         akm: parts.length >= 4 ? parts[3] : "unknown",
@@ -290,9 +290,15 @@ export function q(s: string): string {
 // "note: ... retrying once ..." line before the final verdict
 // (Jamaica M3 stall, 2026-12-15: the Join dialog showed only that
 // note — the first line — and hid why the retry also failed).
-// Prefer the LAST "error:" line; otherwise the last non-empty
-// line; otherwise the caller's fallback.
-export function wifiConnectError(out: string, fallback: string): string {
+// Prefer the LAST "error:" line; exit 124 (host deadline kill)
+// is an honest timeout; otherwise the last non-note line;
+// otherwise the caller's fallback. A "note:" retry line is
+// never the verdict.
+export function wifiConnectError(
+  out: string,
+  fallback: string,
+  code?: number,
+): string {
   const lines = out
     .split("\n")
     .map((l) => l.trim())
@@ -300,7 +306,25 @@ export function wifiConnectError(out: string, fallback: string): string {
   for (let i = lines.length - 1; i >= 0; i--) {
     if (lines[i].startsWith("error:")) return lines[i];
   }
-  return lines.length > 0 ? lines[lines.length - 1] : fallback;
+  // Exit 124 = the host exec deadline SIGKILLed the CLI
+  // (Jamaica ladder hang, 2026-12-16: output held only the
+  // step-2 retry note, which the UI then showed as the final
+  // message, looking like a hang forever). A note: is never
+  // the verdict.
+  if (code === 124)
+    return "error: connect timed out — the attempt was cut short before it finished; try again";
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (!lines[i].startsWith("note:")) return lines[i];
+  }
+  return fallback;
+}
+
+// Hidden SSIDs arrive from wpa_cli as literal \x00 escapes;
+// the CLI scan normalizes them, this is the UI-side guard so a
+// raw escape row can never render (GF65 scan list, 2026-12-16).
+export function wifiDisplaySsid(ssid: string): string {
+  const stripped = ssid.replace(/\\x[0-9a-fA-F]{2}/g, "").trim();
+  return stripped.length > 0 ? ssid : "Hidden network";
 }
 
 // Split an execAsync result ("<exit-code>\n<output>") into its

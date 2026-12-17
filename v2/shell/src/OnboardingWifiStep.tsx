@@ -291,7 +291,7 @@ export function WifiStep(props: StepProps): React.ReactElement {
     if (!alive.current) return false;
     const { code, out } = execResult(raw);
     if (code !== 0) {
-      setError(wifiConnectError(out, STRINGS.connectFailed));
+      setError(wifiConnectError(out, STRINGS.connectFailed, code));
       setPhase(fromPassword ? "password" : "list");
       return false;
     }
