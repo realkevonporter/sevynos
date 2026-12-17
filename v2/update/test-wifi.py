@@ -72,6 +72,11 @@ Scenarios:
                   -> fail fast, ladder plain then PMF-on PSK,
                   connects on PMF-on; all-rungs-fail variant
                   names disconnect reason 7, password accepted
+  ptk-fail        M3 verified, M4 sent, PTK install refused,
+                  locally_generated reason=1 + WRONG_KEY label
+                  (Jamaica 2026-12-16 photo) -> ladder rung 2
+                  connects; all-rungs variant names PTK install,
+                  password accepted, never wrong-password
   stored-psk-m3   stored PSK, no sae_password, M3 stall ->
                   ladder plain -> PMF-on PSK connects
   scan            automatic scanning's CLI gate: a plain scan
@@ -212,6 +217,24 @@ elif cmd == "select_network":
             "wlan0: WPA: Sending EAPOL-Key 4/4",
             "wlan0: CTRL-EVENT-DISCONNECTED bssid=fa:d0:0e:02:cc:f5 reason=7",
         ],
+        "ptk-ladder": [
+            "wlan0: WPA: RX message 1 of 4-Way Handshake from fa:d0:0e:02:cc:f5 (ver=2)",
+            "wlan0: WPA: RX message 3 of 4-Way Handshake from fa:d0:0e:02:cc:f5 (ver=2)",
+            "wlan0: WPA: Sending EAPOL-Key 4/4",
+            "wlan0: WPA: Failed to set PTK to the driver (alg=5 keylen=32 bssid=fa:d0:0e:02:cc:f5)",
+            "wlan0: CTRL-EVENT-DISCONNECTED bssid=fa:d0:0e:02:cc:f5 reason=1 locally_generated=1",
+            "wlan0: WPA: 4-Way Handshake failed - pre-shared key may be incorrect",
+            'wlan0: CTRL-EVENT-SSID-TEMP-DISABLED id=3 ssid="Jamaica" auth_failures=3 duration=30 reason=WRONG_KEY',
+        ] if nsel == 1 else [],
+        "ptk-fails": [
+            "wlan0: WPA: RX message 1 of 4-Way Handshake from fa:d0:0e:02:cc:f5 (ver=2)",
+            "wlan0: WPA: RX message 3 of 4-Way Handshake from fa:d0:0e:02:cc:f5 (ver=2)",
+            "wlan0: WPA: Sending EAPOL-Key 4/4",
+            "wlan0: WPA: Failed to set PTK to the driver (alg=5 keylen=32 bssid=fa:d0:0e:02:cc:f5)",
+            "wlan0: CTRL-EVENT-DISCONNECTED bssid=fa:d0:0e:02:cc:f5 reason=1 locally_generated=1",
+            "wlan0: WPA: 4-Way Handshake failed - pre-shared key may be incorrect",
+            'wlan0: CTRL-EVENT-SSID-TEMP-DISABLED id=3 ssid="Jamaica" auth_failures=3 duration=30 reason=WRONG_KEY',
+        ],
         "stored-psk-m3": [
             "wlan0: WPA: RX message 1 of 4-Way Handshake from fa:d0:0e:02:cc:f5 (ver=2)",
             "wlan0: WPA: RX message 3 of 4-Way Handshake from fa:d0:0e:02:cc:f5 (ver=2)",
@@ -286,6 +309,8 @@ elif cmd == "status":
             "stored-psk-no-sae": "COMPLETED",
             "stored-psk-sae": "COMPLETED",
             "stored-psk-m3": "COMPLETED" if st == "sel:2" else "4WAY_HANDSHAKE",
+            "ptk-ladder": "COMPLETED" if st == "sel:2" else "4WAY_HANDSHAKE",
+            "ptk-fails": "4WAY_HANDSHAKE",
             "dhcp-retry": "COMPLETED",
             "dhcp-no-lease": "COMPLETED",
         }.get(scenario, "DISCONNECTED")
@@ -642,6 +667,33 @@ def main():
           and "ladder step 3 of 3" in out and "PMF on" in out
           and not any("GCMP" in c or "256" in c for c in mcalls),
           out + str(mcalls))
+
+    # Jamaica 2026-12-16 photo: PTK install refused after M4,
+    # WRONG_KEY mislabel — ladder must walk, report must not
+    # call the password wrong, and every select is preceded by
+    # a BSSID-ignore clear (temp-disable is cleared by
+    # select_network itself; the ignore list is not).
+    rc, out = connect("ptk-ladder", iw_mode="256")
+    pcalls = read_calls()
+    check("ptk install failure ladders to plain rung and connects",
+          rc == 0 and "connected: Jamaica" in out
+          and sum("select_network" in c for c in pcalls) == 2, out)
+    check("bssid ignore cleared before every select",
+          sum(c == "blacklist clear" for c in pcalls)
+          == sum("select_network" in c for c in pcalls),
+          str(pcalls))
+
+    rc, out = connect("ptk-fails", iw_mode="256")
+    pcalls = read_calls()
+    check("ptk all rungs fail", rc != 0, out)
+    check("ptk final report names PTK install, password accepted",
+          "pairwise key (PTK) could not be installed" in out
+          and "password was accepted, not wrong" in out
+          and "authentication failed" not in out, out)
+    check("ptk fails walked three rungs, ignore cleared each time",
+          sum("select_network" in c for c in pcalls) == 3
+          and sum(c == "blacklist clear" for c in pcalls) == 3,
+          str(pcalls))
 
     rc, out = connect("m4-fails", iw_mode="256")
     mcalls = read_calls()
