@@ -45,6 +45,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <csignal>
 #include <cstring>
 #include <execinfo.h>
@@ -1191,8 +1192,31 @@ class RnHost {
   bool hasPermission(const std::string& name) const {
     // The shell is trusted: it always has every permission. An app
     // has only what its manifest granted (passed on the command line
-    // by appd from the registry).
-    return appId_.empty() || permissions_.count(name) > 0;
+    // by appd from the registry), minus any per-app revocation the
+    // user set in Settings Privacy (`sevyn perm set`, stored in
+    // /data/permissions.json as {"<appId>.<name>": "0"}).
+    if (appId_.empty())
+      return true;
+    if (permissions_.count(name) == 0)
+      return false;
+    const char* env = std::getenv("SEVYN_PERMISSIONS_PATH");
+    std::ifstream in(env && *env ? env : "/data/permissions.json");
+    if (!in)
+      return true;
+    std::string text((std::istreambuf_iterator<char>(in)),
+                     std::istreambuf_iterator<char>());
+    std::string key = "\"" + appId_ + "." + name + "\"";
+    size_t at = text.find(key);
+    if (at == std::string::npos)
+      return true;
+    size_t colon = text.find(':', at + key.size());
+    if (colon == std::string::npos)
+      return true;
+    size_t vstart = text.find('"', colon);
+    if (vstart == std::string::npos)
+      return true;
+    return text.compare(vstart + 1, 1, "0") != 0 ||
+           text.size() <= vstart + 2 || text[vstart + 2] != '"';
   }
 
   int width_, height_;

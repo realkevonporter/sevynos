@@ -45,8 +45,8 @@
 //   * volume (0..1) / muted map to audiod's software VOLUME level
 //     while this player owns the daemon, and are applied on play()
 //     otherwise. playbackRate is stored/reported only (no daemon
-//     verb). Recording stays inert: permissions report denied and
-//     the recorder never records (no mic-capture-to-file path yet).
+//     verb). Recording permissions read the manifest `microphone`
+//     grant (Sevyn.hasPermission), same as VisionCamera.
 //
 // Hermes-safe: plain functions and Object.defineProperties, no
 // class syntax at all (let alone class extends).
@@ -54,6 +54,22 @@ const React = require("react");
 const { SevynAudio } = require("../../rn/renderer/sevyn-audio.js");
 
 const DEFAULT_UPDATE_INTERVAL_MS = 500;
+
+function recordingPermission() {
+  let granted = false;
+  try {
+    const host = globalThis.Sevyn;
+    granted =
+      !!host &&
+      typeof host.hasPermission === "function" &&
+      host.hasPermission("microphone") === true;
+  } catch {
+    granted = false;
+  }
+  return granted
+    ? { status: "granted", granted: true, canAskAgain: true }
+    : { status: "denied", granted: false, canAskAgain: true };
+}
 
 // The player that currently owns audiod's single playback slot.
 let activePlayer = null;
@@ -568,9 +584,7 @@ module.exports = {
     Promise.resolve({ status: "denied", granted: false, canAskAgain: false }),
   getNotificationPermissionsAsync: () =>
     Promise.resolve({ status: "denied", granted: false, canAskAgain: false }),
-  requestRecordingPermissionsAsync: () =>
-    Promise.resolve({ status: "denied", granted: false, canAskAgain: false }),
-  getRecordingPermissionsAsync: () =>
-    Promise.resolve({ status: "denied", granted: false, canAskAgain: false }),
+  requestRecordingPermissionsAsync: () => Promise.resolve(recordingPermission()),
+  getRecordingPermissionsAsync: () => Promise.resolve(recordingPermission()),
   AudioModule: {},
 };

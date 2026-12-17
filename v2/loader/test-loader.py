@@ -315,6 +315,17 @@ def main():
     p4 = [a for a in reg["apps"] if a["id"] == "perm4"][0]
     check("camera recorded", p4["permissions"] == ["camera", "cli.exec"])
 
+    # 16c2. microphone (Tokrah Live) is a known permission too.
+    b10c2 = tmp / "perm4b.sevyn"
+    make_bundle(b10c2, app_id="perm4b",
+                permissions=["camera", "microphone", "cli.exec"])
+    rc, out = run_loader(env, "install", str(b10c2))
+    check("microphone installs", rc == 0, out)
+    reg = json.loads((apps / "registry.json").read_text())
+    p4b = [a for a in reg["apps"] if a["id"] == "perm4b"][0]
+    check("microphone recorded",
+          p4b["permissions"] == ["camera", "microphone", "cli.exec"])
+
     # 16d. notifications (developer push API) is a known permission
     # too: an app declaring it installs, and the permission is
     # recorded so appd passes it to the host for Sevyn.notify.
@@ -349,7 +360,7 @@ def main():
     # 20. registry survives a reload: list after a fresh process.
     rc, out = run_loader(env, "list")
     ids = {line.split("|")[0] for line in out.strip().splitlines()}
-    check("registry persists", ids == {"files", "self", "terminal", "perm2", "perm3", "perm4", "perm5"}, out)
+    check("registry persists", ids == {"files", "self", "terminal", "perm2", "perm3", "perm4", "perm4b", "perm5"}, out)
 
     # 21. native browser (PR 2): signed with a trusted key, binary
     # present + executable under the native bin dir — installs, and

@@ -3857,6 +3857,144 @@ static int cmd_settings(int argc, char **argv)
     return usage();
 }
 
+
+/* ------------------------------------------------------------------ */
+/* perm — per-app permission overrides (`sevyn perm get|set`)          */
+/*                                                                    */
+/* The manifest grant is the ceiling: an app only ever has what it    */
+/* declared. /data/permissions.json holds user revocations as         */
+/* {"<appId>.<permission>": "0"|"1"} — absent means granted (the      */
+/* install consent), "0" revokes. The RN host reads the same file in  */
+/* hasPermission(), so Settings Privacy toggles take effect on the   */
+/* app's next permission check, no relaunch needed for camera/mic.    */
+/* ------------------------------------------------------------------ */
+
+static const char *permissions_path(void)
+{
+    return env_or("SEVYN_PERMISSIONS_PATH", "/data/permissions.json");
+}
+
+static int valid_perm_token(const char *s)
+{
+    if (!s || !*s)
+        return 0;
+    for (const char *c = s; *c; c++) {
+        if (!((*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') ||
+              (*c >= '0' && *c <= '9') || *c == '-' || *c == '_' ||
+              *c == '.'))
+            return 0;
+    }
+    return 1;
+}
+
+/* Read one override: 1 granted (default), 0 revoked. */
+static int perm_override(const char *app, const char *name)
+{
+    char pattern[160];
+    snprintf(pattern, sizeof(pattern), "\"%s.%s\"", app, name);
+    char *text = read_file_cap(permissions_path(), 16384);
+    if (!text)
+        return 1;
+    char *v = json_string_after(text, NULL, pattern);
+    int granted = !(v && strcmp(v, "0") == 0);
+    free(v);
+    free(text);
+    return granted;
+}
+
+static int cmd_perm(int argc, char **argv)
+{
+    if (argc < 3)
+        return usage();
+    if (strcmp(argv[2], "get") == 0) {
+        if (argc != 5 || !valid_perm_token(argv[3]) ||
+            !valid_perm_token(argv[4]))
+            return usage();
+        printf("%s.%s=%d\n", argv[3], argv[4],
+               perm_override(argv[3], argv[4]));
+        return 0;
+    }
+    if (strcmp(argv[2], "set") == 0) {
+        if (argc != 6 || !valid_perm_token(argv[3]) ||
+            !valid_perm_token(argv[4]) ||
+            (strcmp(argv[5], "0") != 0 && strcmp(argv[5], "1") != 0))
+            return usage();
+        /* Read-modify-write preserving other entries: scan the
+         * flat {"k": "v", ...} object we ourselves write. */
+        char *text = read_file_cap(permissions_path(), 16384);
+        char keys[128][160];
+        char vals[128][8];
+        size_t n = 0;
+        if (text) {
+            const char *p = text;
+            while (n < 128 && (p = strchr(p, '"')) != NULL) {
+                const char *kend = strchr(p + 1, '"');
+                if (!kend)
+                    break;
+                const char *colon = strchr(kend, ':');
+                if (!colon)
+                    break;
+                const char *vstart = strchr(colon, '"');
+                if (!vstart)
+                    break;
+                const char *vend = strchr(vstart + 1, '"');
+                if (!vend)
+                    break;
+                size_t klen = (size_t)(kend - (p + 1));
+                size_t vlen = (size_t)(vend - (vstart + 1));
+                if (klen < sizeof(keys[0]) && vlen < sizeof(vals[0])) {
+                    memcpy(keys[n], p + 1, klen);
+                    keys[n][klen] = '\0';
+                    memcpy(vals[n], vstart + 1, vlen);
+                    vals[n][vlen] = '\0';
+                    n++;
+                }
+                p = vend + 1;
+            }
+            free(text);
+        }
+        char target[160];
+        snprintf(target, sizeof(target), "%s.%s", argv[3], argv[4]);
+        size_t i;
+        for (i = 0; i < n; i++)
+            if (strcmp(keys[i], target) == 0)
+                break;
+        if (i == n) {
+            if (n >= 128) {
+                fprintf(stderr, "error: too many permission overrides\n");
+                return 1;
+            }
+            snprintf(keys[n], sizeof(keys[n]), "%s", target);
+            n++;
+        }
+        snprintf(vals[i], sizeof(vals[i]), "%s", argv[5]);
+        const char *path = permissions_path();
+        char tmp[512];
+        if (snprintf(tmp, sizeof(tmp), "%s.tmp", path) >= (int)sizeof(tmp))
+            return 1;
+        FILE *f = fopen(tmp, "w");
+        if (!f) {
+            fprintf(stderr, "error: cannot write %s: %s\n", tmp,
+                    strerror(errno));
+            return 1;
+        }
+        fprintf(f, "{");
+        for (size_t j = 0; j < n; j++)
+            fprintf(f, "%s\"%s\": \"%s\"", j == 0 ? "" : ", ", keys[j],
+                    vals[j]);
+        fprintf(f, "}\n");
+        if (fclose(f) != 0 || rename(tmp, path) != 0) {
+            fprintf(stderr, "error: cannot write %s: %s\n", path,
+                    strerror(errno));
+            unlink(tmp);
+            return 1;
+        }
+        printf("%s=%s\n", target, argv[5]);
+        return 0;
+    }
+    return usage();
+}
+
 /* ------------------------------------------------------------------ */
 /* lock — device passcode record + `sevyn lock` verbs (P2)            */
 /* ------------------------------------------------------------------ */
@@ -24481,6 +24619,8 @@ static int dispatch(int argc, char **argv)
         return cmd_files(argc, argv);
     if (strcmp(argv[1], "settings") == 0)
         return cmd_settings(argc, argv);
+    if (strcmp(argv[1], "perm") == 0)
+        return cmd_perm(argc, argv);
     if (strcmp(argv[1], "volume") == 0)
         return cmd_volume(argc, argv);
     if (strcmp(argv[1], "brightness") == 0)

@@ -1381,6 +1381,46 @@ export function Settings(): React.ReactElement {
     setRegion(readSettingValue("region", "US"));
     setKeyboardLayout(readSettingValue("keyboard", "us"));
   }
+  // Per-app camera/microphone permissions: apps whose manifest
+  // declares camera/microphone, with the user's revocation state
+  // from `sevyn perm` (/data/permissions.json; host-enforced).
+  type AppPerm = { appId: string; appName: string; name: string; on: boolean };
+  const [appPerms, setAppPerms] = React.useState<AppPerm[]>([]);
+  function refreshAppPerms(): void {
+    const out: AppPerm[] = [];
+    try {
+      for (const app of Sevyn.listApps() || []) {
+        for (const name of ["camera", "microphone"]) {
+          if (!(app.permissions || []).includes(name)) continue;
+          const { out: line } = runCli("sevyn perm get " + app.id + " " + name);
+          out.push({
+            appId: app.id,
+            appName: app.name,
+            name,
+            on: parseField(line, app.id + "." + name) !== "0",
+          });
+        }
+      }
+    } catch {
+      /* listApps unavailable: pane shows no app rows */
+    }
+    setAppPerms(out);
+  }
+  function setAppPerm(perm: AppPerm, next: boolean): void {
+    const { code } = runCli(
+      "sevyn perm set " + perm.appId + " " + perm.name + " " + (next ? "1" : "0"),
+    );
+    if (code === 0) {
+      setAppPerms((prev) =>
+        prev.map((x) =>
+          x.appId === perm.appId && x.name === perm.name ? { ...x, on: next } : x,
+        ),
+      );
+      Sevyn.log(
+        "SETTINGS perm " + perm.appId + "." + perm.name + "=" + (next ? "1" : "0"),
+      );
+    }
+  }
   function setToggleSetting(key: string, next: boolean): void {
     const { code } = runCli("sevyn settings set " + key + " " + (next ? "1" : "0"));
     if (code === 0) {
@@ -2574,6 +2614,9 @@ export function Settings(): React.ReactElement {
       next === "keyboard"
     ) {
       refreshChoiceSettings();
+    }
+    if (next === "privacy") {
+      refreshAppPerms();
     }
   }
 
@@ -5229,7 +5272,7 @@ export function Settings(): React.ReactElement {
       <View>
         {paneTitle(
           "Privacy & Security",
-          "The passcode unlocks this device on the lock screen. There is no per-app permission store yet.",
+          "The passcode unlocks this device on the lock screen. App camera and microphone access is controlled below.",
         )}
         {card(
           <>
@@ -5349,6 +5392,54 @@ export function Settings(): React.ReactElement {
             {secondaryButton("Turn Off Passcode", () => setPasscodeClearConfirm(true))}
           </View>
         ) : null}
+        {card(
+          <>
+            <Text
+              style={{
+                fontSize: 14,
+                lineHeight: 19,
+                fontWeight: "bold",
+                color: palette.text,
+                marginBottom: 12,
+              }}
+            >
+              App Permissions
+            </Text>
+            {appPerms.length === 0 ? (
+              <Text style={{ fontSize: 12.5, lineHeight: 18, color: palette.text2 }}>
+                No installed app declares camera or microphone access.
+              </Text>
+            ) : (
+              appPerms.map((perm, i) => (
+                <View
+                  key={perm.appId + "." + perm.name}
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    paddingTop: i === 0 ? 0 : 12,
+                    marginTop: i === 0 ? 0 : 12,
+                    borderTopWidth: i === 0 ? 0 : 1,
+                    borderTopColor: palette.sep,
+                  }}
+                >
+                  <View style={{ flex: 1, marginRight: 16 }}>
+                    <Text style={{ fontSize: 14, lineHeight: 19, color: palette.text }}>
+                      {perm.appName} — {perm.name === "camera" ? "Camera" : "Microphone"}
+                    </Text>
+                    <Text
+                      style={{ fontSize: 12.5, lineHeight: 17, color: palette.text2 }}
+                    >
+                      {perm.on
+                        ? "Allowed when the app asks."
+                        : "Blocked. The app cannot use it."}
+                    </Text>
+                  </View>
+                  {toggleSwitch(perm.on, () => setAppPerm(perm, !perm.on))}
+                </View>
+              ))
+            )}
+          </>,
+        )}
         {card(
           <>
             <Text

@@ -65,7 +65,7 @@ Module._load = function (request, ...args) {
 const calls = [];
 let failStarts = 0;
 globalThis.Sevyn = {
-  hasPermission: (name) => name === "camera",
+  hasPermission: (name) => name === "camera" || name === "microphone",
   cameraStatus: () =>
     Promise.resolve(
       JSON.stringify({
@@ -137,16 +137,16 @@ function check(name, cond) {
 }
 
 (async () => {
-  // Permissions reflect manifest grant, mic honest.
+  // Permissions reflect manifest grants (camera + microphone).
   check("camera permission granted", Vision.useCameraPermission().hasPermission === true);
   check(
-    "mic permission honest false",
-    Vision.useMicrophonePermission().hasPermission === false,
+    "mic permission granted",
+    Vision.useMicrophonePermission().hasPermission === true,
   );
   check(
     "VisionCamera statics",
     Vision.VisionCamera.cameraPermissionStatus === "authorized" &&
-      Vision.VisionCamera.microphonePermissionStatus === "not-determined",
+      Vision.VisionCamera.microphonePermissionStatus === "authorized",
   );
 
   // Device hook resolves real camd device.

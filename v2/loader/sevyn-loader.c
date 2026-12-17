@@ -335,6 +335,8 @@ static int write_file_atomic(const char *path, const char *data, size_t len)
  * set; an app without cli.exec gets an ERR from Sevyn.exec. Camera:
  * "camera" — capture via camd; the Camera app gates on it with
  * Sevyn.hasPermission("camera") plus its own first-use consent.
+ * Microphone: "microphone" — capture via audiod; same grant shape
+ * (manifest declares it, Settings Privacy can revoke per app).
  * Browser: "browser" — embed web pages via the WebView component
  * (v2/rn/renderer/webview.js); the component gates on
  * Sevyn.hasPermission("browser") the same way, and also needs
@@ -343,8 +345,9 @@ static int write_file_atomic(const char *path, const char *data, size_t len)
  * notify`; the host gates notify on it, and the overlay only
  * delivers posts from apps whose manifest declares it. */
 static const char *kKnownPermissions[] = { "status.read", "cli.exec",
-                                           "camera", "browser",
-                                           "notifications", NULL };
+                                           "camera", "microphone",
+                                           "browser", "notifications",
+                                           NULL };
 
 static int permission_known(const char *p)
 {
