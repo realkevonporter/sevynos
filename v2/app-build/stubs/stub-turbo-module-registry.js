@@ -151,7 +151,18 @@ function makeModule() {
   );
 }
 
+// Appearance (header-dark fix): the vendored real Appearance reads
+// NativeAppearance.getColorScheme(); the generic Proxy answered
+// undefined, so apps treating anything !== "light" as dark painted
+// dark over light. Real module from the shared appearance state:
+// light by default, app override honoured, "auto" resets. See
+// stubs/appearance.js.
+function specialModule(name) {
+  if (name === "Appearance") return require("./appearance.js").nativeAppearanceModule();
+  return null;
+}
+
 module.exports = {
-  get: (name) => hostModule(name) || makeModule(),
-  getEnforcing: (name) => hostModule(name) || makeModule(),
+  get: (name) => hostModule(name) || specialModule(name) || makeModule(),
+  getEnforcing: (name) => hostModule(name) || specialModule(name) || makeModule(),
 };

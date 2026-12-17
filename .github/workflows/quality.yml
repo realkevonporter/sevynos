@@ -718,6 +718,8 @@ jobs:
         run: node v2/tokrah/shim/test-stub-expo-wave-e.js
       - name: Run the Tokrah crash-fix shim test (reanimated/PermissionStatus/swiper; fake host, no Hermes)
         run: node v2/tokrah/shim/test-stub-shims.js
+      - name: Run the Appearance shim test (getColorScheme light default/dark override; no Hermes)
+        run: node v2/tokrah/shim/test-stub-appearance.js
       - name: Run the W7 Wave B shim test (screens/safe-area/pager/svg/webview; fake host, no Hermes)
         run: node v2/tokrah/shim/test-w7-wave-b.js
       - name: Run the W7 reanimated/gesture test (animations/gestures; fake host, no Hermes)

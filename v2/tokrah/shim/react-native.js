@@ -116,12 +116,28 @@ const PixelRatio = {
   getPixelSizeForLayoutSize: (n) => Math.round(n),
   roundToNearestPixel: (n) => Math.round(n),
 };
+// Shared with both registry stubs (shim/appearance.js): light by
+// default, app setColorScheme override honoured, "auto" resets —
+// so the reconciler and Fabric paths can never disagree on the
+// scheme (the header-dark bug was exactly that disagreement).
+const appearanceState = require("./appearance.js");
 const Appearance = {
-  getColorScheme: () => "light",
-  addChangeListener: () => ({ remove() {} }),
+  getColorScheme: appearanceState.getColorScheme,
+  setColorScheme: appearanceState.setColorScheme,
+  addChangeListener: appearanceState.addChangeListener,
   removeChangeListener: () => {},
 };
-const useColorScheme = () => "light";
+const useColorScheme = () => {
+  const [scheme, setScheme] = React.useState(appearanceState.getColorScheme);
+  React.useEffect(
+    () =>
+      appearanceState.addChangeListener((preferences) =>
+        setScheme(preferences.colorScheme),
+      ).remove,
+    [],
+  );
+  return scheme;
+};
 const useWindowDimensions = () => ({
   width: windowWidth(),
   height: windowHeight(),

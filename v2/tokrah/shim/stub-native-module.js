@@ -53,11 +53,35 @@ function makeModule() {
   );
 }
 
+// Appearance (header-dark fix): NativeModules.Appearance must be
+// the real shared module, not the no-op Proxy — its
+// getColorScheme() returning undefined is what painted Tokrah's
+// header dark over the light feed. See shim/appearance.js.
+function nativeModules() {
+  return new Proxy(
+    {},
+    {
+      get(_target, prop) {
+        if (prop === "Appearance")
+          return require("./appearance.js").nativeAppearanceModule();
+        if (prop === "then") return undefined;
+        return makeModule();
+      },
+    },
+  );
+}
+
 module.exports = {
-  get: () => makeModule(),
-  getEnforcing: () => makeModule(),
+  get: (name) =>
+    name === "Appearance"
+      ? require("./appearance.js").nativeAppearanceModule()
+      : makeModule(),
+  getEnforcing: (name) =>
+    name === "Appearance"
+      ? require("./appearance.js").nativeAppearanceModule()
+      : makeModule(),
   // BatchedBridge NativeModules shape.
-  default: makeModule(),
+  default: nativeModules(),
 };
 
 // Mark as an ES module (the real package is ESM with a default
