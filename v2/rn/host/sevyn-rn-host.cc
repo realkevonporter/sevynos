@@ -347,7 +347,11 @@ std::string runSevynStreaming(
   // it mid-association with exit 124 and Settings reports "Could not
   // connect" for secured and open networks alike. Scan takes ~4-5 s
   // and stays under the deadline, so it needs no carve-out. Give
-  // connect a 90 s deadline (30 s association + 20 s DHCP + margin).
+  // connect a 150 s deadline: AKM scan (~5 s) + the M3-stall retry
+  // ladder (3 rungs x 20 s waits + per-call wpa_cli timeouts) +
+  // DHCP (20 s) + margin. 90 s was too tight — Jamaica 2026-12-16,
+  // a wedged wpa_cli call inside rung 2 ate the whole budget and
+  // the kill landed before rung 3 or any final error printed.
   const bool isWifiConnect = tokens.size() >= 4 && tokens[1] == "net" &&
                              tokens[2] == "wifi" && tokens[3] == "connect";
   // `sevyn ai ask` / `sevyn ai session` / `sevyn ai chat` wait on the
@@ -369,7 +373,7 @@ std::string runSevynStreaming(
   const bool isNetDownload = tokens.size() >= 3 && tokens[1] == "net" &&
                              tokens[2] == "download";
   const int execTimeoutSec =
-      isInstall ? 300 : (isAi ? 300 : (isWifiConnect ? 90 : (isNetDownload ? 90 : 10)));
+      isInstall ? 300 : (isAi ? 300 : (isWifiConnect ? 150 : (isNetDownload ? 90 : 10)));
   std::vector<char*> argv;
   for (auto& t : tokens)
     argv.push_back(t.data());

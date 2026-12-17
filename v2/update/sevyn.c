@@ -12714,8 +12714,18 @@ static const char *iw_path(void)
 /* Run argv (NULL-terminated, no shell) and capture stdout. Returns
  * the exit code, or -1 when the spawn failed; *out gets a malloc'd
  * NUL-terminated stdout ("" when nothing was printed). Capped at
- * 64 KiB — wpa_cli output is small. */
-static int run_capture(char *const argv[], char **out)
+ * 64 KiB — wpa_cli output is small.
+ *
+ * timeout_ms > 0 bounds the whole call: poll the pipe and the
+ * child, SIGKILL on expiry, return 124 (the timeout(1) code).
+ * Jamaica ladder hang, 2026-12-16: run_capture had NO timeout, so
+ * one wedged wpa_cli control call inside rung 2 ate the host's
+ * whole 90 s exec deadline; the host SIGKILLed the CLI before
+ * rung 3 or any final error printed, and the UI showed the
+ * step-2 retry note as if the attempt were still running. A
+ * wedged call must fail its rung, not the attempt. */
+static int run_capture_timed(char *const argv[], char **out,
+                             int timeout_ms, int quiet)
 {
     *out = calloc(1, 1);
     if (!*out)
@@ -12732,8 +12742,14 @@ static int run_capture(char *const argv[], char **out)
     if (pid == 0) {
         close(pipefd[0]);
         dup2(pipefd[1], STDOUT_FILENO);
-        /* stderr goes to the console (wpa_cli errors are one-liners
-         * the user should see); stdout is the captured channel. */
+        if (quiet) {
+            int dn = open("/dev/null", O_WRONLY);
+            if (dn >= 0)
+                dup2(dn, STDERR_FILENO);
+        }
+        /* stderr otherwise goes to the console (wpa_cli errors
+         * are one-liners the user should see); stdout is the
+         * captured channel. */
         close(pipefd[1]);
         execvp(argv[0], argv);
         _exit(127);
@@ -12743,26 +12759,99 @@ static int run_capture(char *const argv[], char **out)
     char *buf = malloc(cap);
     if (!buf) {
         close(pipefd[0]);
+        kill(pid, SIGKILL);
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {
+        }
         return -1;
     }
-    for (;;) {
-        if (len + 4096 >= cap)
-            break;
-        ssize_t n = read(pipefd[0], buf + len, 4096);
-        if (n <= 0)
-            break;
-        len += (size_t)n;
+    int flags = fcntl(pipefd[0], F_GETFL, 0);
+    if (flags >= 0)
+        fcntl(pipefd[0], F_SETFL, flags | O_NONBLOCK);
+    struct timespec deadline = {0, 0};
+    if (timeout_ms > 0) {
+        clock_gettime(CLOCK_MONOTONIC, &deadline);
+        deadline.tv_sec += timeout_ms / 1000;
+        deadline.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+        if (deadline.tv_nsec >= 1000000000L) {
+            deadline.tv_sec++;
+            deadline.tv_nsec -= 1000000000L;
+        }
+    }
+    int status = 0, exited = 0, eof = 0, timed_out = 0;
+    while (!eof || !exited) {
+        if (timeout_ms > 0 && !exited) {
+            struct timespec now;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            if (now.tv_sec > deadline.tv_sec ||
+                (now.tv_sec == deadline.tv_sec &&
+                 now.tv_nsec >= deadline.tv_nsec)) {
+                timed_out = 1;
+                kill(pid, SIGKILL);
+                while (waitpid(pid, &status, 0) < 0 &&
+                       errno == EINTR) {
+                }
+                exited = 1;
+                break;
+            }
+        }
+        struct pollfd pfd = {pipefd[0], POLLIN, 0};
+        int pr = eof ? 0 : poll(&pfd, 1, 50);
+        if (pr > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR))) {
+            for (;;) {
+                if (len + 4096 >= cap) {
+                    eof = 1;
+                    break;
+                }
+                ssize_t n = read(pipefd[0], buf + len, 4096);
+                if (n > 0) {
+                    len += (size_t)n;
+                    continue;
+                }
+                if (n == 0)
+                    eof = 1;
+                break; /* EAGAIN: wait for more / child exit */
+            }
+        } else if (pr == 0 && eof) {
+            /* Pipe drained but child still running (it closed
+             * stdout): fall through to the waitpid poll. */
+        }
+        if (!exited) {
+            pid_t w = waitpid(pid, &status, WNOHANG);
+            if (w == pid)
+                exited = 1;
+            else if (w < 0 && errno != EINTR)
+                exited = 1;
+        }
+        if (exited && !eof) {
+            /* Child gone: one last drain, then EOF either way —
+             * a grandchild holding the pipe must not hang us. */
+            for (;;) {
+                if (len + 4096 >= cap)
+                    break;
+                ssize_t n = read(pipefd[0], buf + len, 4096);
+                if (n > 0) {
+                    len += (size_t)n;
+                    continue;
+                }
+                break;
+            }
+            eof = 1;
+        }
     }
     close(pipefd[0]);
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-    }
     buf[len] = '\0';
     free(*out);
     *out = buf;
+    if (timed_out)
+        return 124;
     if (WIFEXITED(status))
         return WEXITSTATUS(status);
     return -1;
+}
+
+static int run_capture(char *const argv[], char **out)
+{
+    return run_capture_timed(argv, out, 0, 0);
 }
 
 /* Like run_capture, but the child's stderr goes to /dev/null:
@@ -12770,53 +12859,7 @@ static int run_capture(char *const argv[], char **out)
  * looking for a bootloader file that simply isn't there). */
 static int run_capture_quiet(char *const argv[], char **out)
 {
-    *out = calloc(1, 1);
-    if (!*out)
-        return -1;
-    int pipefd[2];
-    if (pipe(pipefd) != 0)
-        return -1;
-    pid_t pid = fork();
-    if (pid < 0) {
-        close(pipefd[0]);
-        close(pipefd[1]);
-        return -1;
-    }
-    if (pid == 0) {
-        close(pipefd[0]);
-        dup2(pipefd[1], STDOUT_FILENO);
-        int dn = open("/dev/null", O_WRONLY);
-        if (dn >= 0)
-            dup2(dn, STDERR_FILENO);
-        close(pipefd[1]);
-        execvp(argv[0], argv);
-        _exit(127);
-    }
-    close(pipefd[1]);
-    size_t cap = 65536, len = 0;
-    char *buf = malloc(cap);
-    if (!buf) {
-        close(pipefd[0]);
-        return -1;
-    }
-    for (;;) {
-        if (len + 4096 >= cap)
-            break;
-        ssize_t n = read(pipefd[0], buf + len, 4096);
-        if (n <= 0)
-            break;
-        len += (size_t)n;
-    }
-    close(pipefd[0]);
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-    }
-    buf[len] = '\0';
-    free(*out);
-    *out = buf;
-    if (WIFEXITED(status))
-        return WEXITSTATUS(status);
-    return -1;
+    return run_capture_timed(argv, out, 0, 1);
 }
 
 /* First wireless interface (wlan* / wlp*) in /sys/class/net, or 0. */
@@ -12878,7 +12921,33 @@ static int wpa_cli(const char *iface, char **out, const char **args)
     for (int i = 0; args[i] && n < 10; i++)
         argv[n++] = (char *)args[i];
     argv[n] = NULL;
-    return run_capture(argv, out);
+    /* Every control call is bounded (~5 s): a wedged supplicant
+     * ctrl socket must fail the rung/step that issued the call,
+     * not eat the whole connect attempt (Jamaica ladder hang,
+     * 2026-12-16). SEVYN_WPA_CLI_TIMEOUT_MS is a test hook. */
+    int timeout_ms = 5000;
+    const char *tmo = getenv("SEVYN_WPA_CLI_TIMEOUT_MS");
+    if (tmo && atoi(tmo) > 0) {
+        timeout_ms = atoi(tmo);
+        if (timeout_ms < 100)
+            timeout_ms = 100;
+        if (timeout_ms > 30000)
+            timeout_ms = 30000;
+    }
+    int rc = run_capture_timed(argv, out, timeout_ms, 0);
+    if (rc == 124) {
+        if (timeout_ms % 1000 == 0)
+            fprintf(stderr,
+                    "error: wpa_cli %s timed out after %ds — "
+                    "supplicant control call wedged\n",
+                    args[0] ? args[0] : "?", timeout_ms / 1000);
+        else
+            fprintf(stderr,
+                    "error: wpa_cli %s timed out after %dms — "
+                    "supplicant control call wedged\n",
+                    args[0] ? args[0] : "?", timeout_ms);
+    }
+    return rc;
 }
 
 /* `wpa_cli` for a mutating command (set_network, enable_network,
@@ -12900,11 +12969,13 @@ static int wpa_cli_ok(const char *iface, const char *what,
     char *out = NULL;
     int rc = wpa_cli(iface, &out, args);
     int ok = rc == 0 && out && strncmp(out, "OK", 2) == 0;
-    if (!ok)
+    if (!ok && rc != 124) /* timeout already named by wpa_cli */
         fprintf(stderr, "error: %s failed: %s\n", what,
                 out && out[0] ? out : "no reply");
     free(out);
-    return ok ? 0 : 1;
+    /* 2 = wedged control call (timeout): the ladder treats it
+     * as a failed rung and moves on instead of aborting. */
+    return ok ? 0 : rc == 124 ? 2 : 1;
 }
 
 /* Ensure /data/wifi/wpa_supplicant.conf carries `country=US`.
@@ -13561,7 +13632,31 @@ static int cmd_net_wifi_scan(void)
             char *f4 = f3 ? strchr(f3 + 1, '\t') : NULL;
             if (f1 && f2 && f3 && f4 && f4[1]) {
                 struct wifi_hit hit;
-                snprintf(hit.ssid, sizeof(hit.ssid), "%s", f4 + 1);
+                /* Hidden SSIDs arrive as literal \x00 escapes
+                 * (wpa_cli escapes the NUL padding) — the scan
+                 * list showed a row of \x00\x00\x00... on the
+                 * GF65 (2026-12-16). An SSID that is only \x00
+                 * escapes (or other non-printables) is a hidden
+                 * network: name it that, never the raw escapes.
+                 * Dedup below collapses several hidden BSSs
+                 * into the one strongest "Hidden network" row. */
+                {
+                    const char *raw = f4 + 1;
+                    int hidden = 1;
+                    for (size_t i = 0; raw[i]; i++) {
+                        if (raw[i] == '\\' && raw[i + 1] == 'x' &&
+                            raw[i + 2] && raw[i + 3]) {
+                            i += 3;
+                            continue;
+                        }
+                        if ((unsigned char)raw[i] > ' ') {
+                            hidden = 0;
+                            break;
+                        }
+                    }
+                    snprintf(hit.ssid, sizeof(hit.ssid), "%s",
+                             hidden ? "Hidden network" : raw);
+                }
                 hit.signal = atoi(f2 + 1);
                 /* [WPA2-PSK-CCMP] / [WPA-PSK-...] / [RSN-...] mean
                  * secured; bare [ESS] is an open network. WEP is
@@ -13735,6 +13830,7 @@ struct wifi_attempt {
     int auth_reject_status;  /* CTRL-EVENT-AUTH-REJECT status_code= */
     int assoc_reject_status; /* CTRL-EVENT-ASSOC-REJECT status_code= */
     int disconnect_cycles;   /* attempted -> DISCONNECTED edges */
+    int ctrl_wedged;         /* a wpa_cli call timed out (124) */
     char last_state[64];
     char bssid[32];
 };
@@ -13863,6 +13959,14 @@ static void wifi_attempt_report(const struct wifi_attempt *a,
     if (a->assoc_reject_status >= 0) {
         fprintf(stderr, "error: %s refused association (status %d) — the access point rejected the association request; the password was not tested\n",
                ssid, a->assoc_reject_status);
+        return;
+    }
+    if (a->ctrl_wedged && !a->ptk_failed && !a->igtk_failed &&
+        !a->gtk_failed) {
+        fprintf(stderr, "error: %s connect stalled — a wpa_cli control call timed out (supplicant wedged), so the attempt was cut short%s; see `sevyn net wifi log`\\n",
+               ssid,
+               a->saw_m3 ? " after message 3 (the password was accepted)"
+                         : "");
         return;
     }
     if (a->ptk_failed) {
@@ -14380,16 +14484,15 @@ static int wifi_profile_apply(const char *iface, const char *id,
         {"group", p->group, "set group"},
     };
     for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
-        if (wpa_cli_ok(iface, fields[i].what,
-                        (const char *[]){"set_network", id,
-                                         fields[i].var,
-                                         fields[i].val, NULL}) != 0)
-            return 1;
+        int rc = wpa_cli_ok(iface, fields[i].what,
+                            (const char *[]){"set_network", id,
+                                             fields[i].var,
+                                             fields[i].val, NULL});
+        if (rc != 0)
+            return rc; /* 2 = wedged call: rung fails, ladder moves */
     }
-    if (wpa_cli_ok(iface, "save_config",
-                    (const char *[]){"save_config", NULL}) != 0)
-        return 1;
-    return 0;
+    return wpa_cli_ok(iface, "save_config",
+                      (const char *[]){"save_config", NULL});
 }
 
 static int cmd_net_wifi_connect(int argc, char **argv)
@@ -14693,8 +14796,8 @@ static int cmd_net_wifi_connect(int argc, char **argv)
                     (const char *[]){"save_config", NULL}) != 0)
         return 1;
     /* Wait for association (up to ~30 s per attempt — the host
-     * gives connect a 90 s exec deadline: attempts + DHCP +
-     * margin), then DHCP on the wifi interface — association
+     * gives connect a 150 s exec deadline: scan + ladder rungs
+     * + DHCP + margin), then DHCP on the wifi interface — association
      * alone gives no address.
      *
      * The wait reads two sources: `wpa_cli status` for the state
@@ -14751,6 +14854,33 @@ static int cmd_net_wifi_connect(int argc, char **argv)
         attempt.m4_disconnect_reason = -1;
         attempt.auth_reject_status = -1;
         attempt.assoc_reject_status = -1;
+        /* Apply this rung's profile before selecting it (saved
+         * before select: the saved profile is whichever rung
+         * actually connects). A wedged control call here fails
+         * THIS rung and the ladder moves to the next profile
+         * instead of aborting the attempt (2026-12-16). */
+        if (pass > 0) {
+            int arc = wifi_profile_apply(iface, id, ladder[pass - 1]);
+            if (arc == 2 && pass < ladder_len) {
+                const struct wifi_profile *next = ladder[pass];
+                fprintf(stderr,
+                        "note: %s profile step wedged (wpa_cli "
+                        "timeout); retrying with %s, PMF %s "
+                        "(ladder step %d of %d)\n",
+                        ssid, next->key_mgmt,
+                        strcmp(next->ieee80211w, "1") == 0 ? "on"
+                                                           : "off",
+                        pass + 2, ladder_len + 1);
+                continue;
+            }
+            if (arc != 0) {
+                if (arc == 2)
+                    attempt.ctrl_wedged = 1;
+                wifi_profile_apply(iface, id, &initial_profile);
+                wifi_attempt_report(&attempt, ssid);
+                return 1;
+            }
+        }
         /* Clear the BSSID ignore list before selecting — at
          * connect start and between ladder rungs. A failed
          * attempt temp-disables the network (WRONG_KEY, 30-60 s)
@@ -14769,10 +14899,35 @@ static int cmd_net_wifi_connect(int argc, char **argv)
                     (const char *[]){"blacklist", "clear", NULL});
             free(ignored);
         }
-        if (wpa_cli_ok(iface, "select_network",
-                        (const char *[]){"select_network", id,
-                                         NULL}) != 0)
-            return 1;
+        {
+            int src = wpa_cli_ok(iface, "select_network",
+                                 (const char *[]){"select_network",
+                                                  id, NULL});
+            if (src == 2) {
+                /* Wedged select: fail this rung, not the
+                 * attempt — walk to the next profile. */
+                attempt.ctrl_wedged = 1;
+                if (pass < ladder_len) {
+                    const struct wifi_profile *next = ladder[pass];
+                    fprintf(stderr,
+                            "note: %s select wedged (wpa_cli "
+                            "timeout); retrying with %s, PMF %s "
+                            "(ladder step %d of %d)\n",
+                            ssid, next->key_mgmt,
+                            strcmp(next->ieee80211w, "1") == 0
+                                ? "on"
+                                : "off",
+                            pass + 2, ladder_len + 1);
+                    continue;
+                }
+                if (pass > 0)
+                    wifi_profile_apply(iface, id, &initial_profile);
+                wifi_attempt_report(&attempt, ssid);
+                return 1;
+            }
+            if (src != 0)
+                return 1;
+        }
         int was_attempting = 0;
         int definitive = 0;
         char prev_state[64] = "";
@@ -14781,8 +14936,12 @@ static int cmd_net_wifi_connect(int argc, char **argv)
             sleep(1);
             wifi_attempt_scan_log(&attempt);
             char *out = NULL;
-            if (wpa_cli(iface, &out,
-                        (const char *[]){"status", NULL}) == 0) {
+            int status_rc = wpa_cli(iface, &out,
+                                    (const char *[]){"status",
+                                                     NULL});
+            if (status_rc == 124)
+                attempt.ctrl_wedged = 1;
+            if (status_rc == 0) {
                 char state[64] = "";
                 wpa_status_field_into(out, "wpa_state", state,
                                       sizeof(state));
@@ -14840,7 +14999,8 @@ static int cmd_net_wifi_connect(int argc, char **argv)
             if (associated)
                 break;
             wifi_attempt_scan_log(&attempt);
-            if (attempt.auth_reject_status >= 0 ||
+            if (attempt.ctrl_wedged ||
+                attempt.auth_reject_status >= 0 ||
                 attempt.assoc_reject_status >= 0 ||
                 attempt.igtk_failed || attempt.gtk_failed ||
                 attempt.ptk_failed ||
@@ -14858,7 +15018,8 @@ static int cmd_net_wifi_connect(int argc, char **argv)
          * indefinitely and poisons the next connect. */
         wifi_disconnect_quiet(iface);
         int m3_stall = attempt.saw_m3 || attempt.igtk_failed ||
-                       attempt.gtk_failed || attempt.ptk_failed;
+                       attempt.gtk_failed || attempt.ptk_failed ||
+                       attempt.ctrl_wedged;
         if (!m3_stall || pass >= ladder_len) {
             /* Ladder exhausted (or never eligible): restore
              * the initial profile so the saved entry is not
@@ -14870,18 +15031,24 @@ static int cmd_net_wifi_connect(int argc, char **argv)
             return 1;
         }
         const struct wifi_profile *next = ladder[pass];
-        fprintf(stderr,
-                "note: %s reached message 3 then stalled "
-                "(group-key/PMF); retrying with %s, PMF %s "
-                "(ladder step %d of %d)\n",
-                ssid, next->key_mgmt,
-                strcmp(next->ieee80211w, "1") == 0 ? "on" : "off",
-                pass + 2, ladder_len + 1);
-        /* Every field, not just key_mgmt/PMF, and saved
-         * before select: the saved profile is whichever
-         * rung actually connects. */
-        if (wifi_profile_apply(iface, id, next) != 0)
-            return 1;
+        if (attempt.ctrl_wedged && !attempt.saw_m3)
+            fprintf(stderr,
+                    "note: %s control call wedged (wpa_cli "
+                    "timeout); retrying with %s, PMF %s "
+                    "(ladder step %d of %d)\n",
+                    ssid, next->key_mgmt,
+                    strcmp(next->ieee80211w, "1") == 0 ? "on" : "off",
+                    pass + 2, ladder_len + 1);
+        else
+            fprintf(stderr,
+                    "note: %s reached message 3 then stalled "
+                    "(group-key/PMF); retrying with %s, PMF %s "
+                    "(ladder step %d of %d)\n",
+                    ssid, next->key_mgmt,
+                    strcmp(next->ieee80211w, "1") == 0 ? "on" : "off",
+                    pass + 2, ladder_len + 1);
+        /* The next rung's profile is applied at the top of
+         * the next pass, before its select. */
     }
     if (!associated) {
         wifi_attempt_report(&attempt, ssid);

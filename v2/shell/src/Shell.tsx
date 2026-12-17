@@ -1466,7 +1466,7 @@ export function Shell(): React.ReactElement {
     wifiConnectingRef.current = false;
     setWifiConnecting(false);
     if (code !== 0) {
-      setWifiMessage(wifiConnectError(out, "Could not connect."));
+      setWifiMessage(wifiConnectError(out, "Could not connect.", code));
       return false;
     }
     setWifiPasswordSsid("");
