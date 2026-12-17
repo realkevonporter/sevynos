@@ -23,10 +23,10 @@
 //     (host-enforced on every camera* call). hasPermission reads
 //     Sevyn.hasPermission("camera"); requestPermission resolves
 //     that same truth — there is no runtime prompt to fake.
-//     Microphone: no mic capture path in this wave (W7 Wave D), so
-//     microphone permission honestly reports not-determined/false
-//     instead of the old always-granted lie... except Tokrah's
-//     cohost flow gates on it; see VisionCamera below.
+//     Microphone: same grant shape — manifest `microphone`
+//     permission (audiod capture exists), read via
+//     Sevyn.hasPermission("microphone"); Settings Privacy can
+//     revoke it per app and the host honours that.
 //   * usePhotoOutput(options).capturePhoto(settings, callbacks):
 //     real JPEG via camd CAPTURE to /data/camera. The returned
 //     PhotoFile carries saveToTemporaryFileAsync() and dispose(),
@@ -163,13 +163,11 @@ function useCameraPermission() {
 }
 
 function useMicrophonePermission() {
-  // No mic capture path yet (Wave D). Honest: not granted, and
-  // requesting cannot grant it. Tokrah's live UI handles the
-  // denied state; faking granted broke cohost accept downstream.
+  const granted = hostHasPermission("microphone");
   return {
-    hasPermission: false,
-    canRequestPermission: false,
-    requestPermission: () => Promise.resolve(false),
+    hasPermission: granted,
+    canRequestPermission: !granted,
+    requestPermission: () => Promise.resolve(hostHasPermission("microphone")),
   };
 }
 
@@ -181,9 +179,11 @@ const VisionCamera = {
   get cameraPermissionStatus() {
     return hostHasPermission("camera") ? "authorized" : "denied";
   },
-  microphonePermissionStatus: "not-determined",
+  get microphonePermissionStatus() {
+    return hostHasPermission("microphone") ? "authorized" : "denied";
+  },
   requestCameraPermission: () => Promise.resolve(hostHasPermission("camera")),
-  requestMicrophonePermission: () => Promise.resolve(false),
+  requestMicrophonePermission: () => Promise.resolve(hostHasPermission("microphone")),
 };
 
 const CommonResolutions = {

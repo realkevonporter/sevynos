@@ -53,6 +53,15 @@ module.exports = {
   },
   canOpenURL: (url) => Promise.resolve(/^https?:\/\//i.test(String(url))),
   openSettings: async () => {
+    // Deep-link to Privacy & Security (per-app camera/mic toggles):
+    // Settings consumes the settings.section status key on mount /
+    // focus, same as the launcher search.
+    try {
+      if (typeof Sevyn !== "undefined" && Sevyn && typeof Sevyn.setStatus === "function")
+        Sevyn.setStatus("settings.section", "privacy");
+    } catch {
+      /* Settings still opens on its default pane */
+    }
     await hostExec("sevyn app open settings");
   },
   addEventListener: () => ({ remove() {} }),

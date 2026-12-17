@@ -157,7 +157,45 @@ function makeModule() {
 // dark over light. Real module from the shared appearance state:
 // light by default, app override honoured, "auto" resets. See
 // stubs/appearance.js.
+function androidPermissionGranted(permission) {
+  const map = {
+    "android.permission.CAMERA": "camera",
+    "android.permission.RECORD_AUDIO": "microphone",
+  };
+  const sevynName = map[String(permission)];
+  if (!sevynName) return false;
+  try {
+    const host = globalThis.Sevyn;
+    return (
+      !!host &&
+      typeof host.hasPermission === "function" &&
+      host.hasPermission(sevynName) === true
+    );
+  } catch {
+    return false;
+  }
+}
+
 function specialModule(name) {
+  if (name === "PermissionsAndroid" || name === "NativePermissionsAndroid") {
+    const mod = {
+      checkPermission: (permission) =>
+        Promise.resolve(androidPermissionGranted(permission)),
+      requestPermission: (permission) =>
+        Promise.resolve(androidPermissionGranted(permission) ? "granted" : "denied"),
+      requestMultiplePermissions: (permissions) => {
+        const out = {};
+        for (const permission of permissions || [])
+          out[permission] = androidPermissionGranted(permission) ? "granted" : "denied";
+        return Promise.resolve(out);
+      },
+      shouldShowRequestPermissionRationale: () => Promise.resolve(false),
+      getConstants: () => ({}),
+    };
+    Object.defineProperty(mod, "exportedMethods", { value: {}, enumerable: false });
+    Object.defineProperty(mod, "modulesConstants", { value: {}, enumerable: false });
+    return mod;
+  }
   if (name === "Appearance") return require("./appearance.js").nativeAppearanceModule();
   return null;
 }

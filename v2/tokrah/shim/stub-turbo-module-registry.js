@@ -166,7 +166,48 @@ function realQueueMicrotask(callback) {
   }, 0);
 }
 
+function androidPermissionGranted(permission) {
+  const map = {
+    "android.permission.CAMERA": "camera",
+    "android.permission.RECORD_AUDIO": "microphone",
+  };
+  const sevynName = map[String(permission)];
+  if (!sevynName) return false;
+  try {
+    const host = globalThis.Sevyn;
+    return (
+      !!host &&
+      typeof host.hasPermission === "function" &&
+      host.hasPermission(sevynName) === true
+    );
+  } catch {
+    return false;
+  }
+}
+
 function specialModule(name) {
+  if (name === "PermissionsAndroid" || name === "NativePermissionsAndroid") {
+    // PermissionsAndroid: Tokrah's Android permission calls map to
+    // the manifest camera/microphone grants. check/request resolve
+    // the host truth; unknown permissions are denied, never faked.
+    const mod = {
+      checkPermission: (permission) =>
+        Promise.resolve(androidPermissionGranted(permission)),
+      requestPermission: (permission) =>
+        Promise.resolve(androidPermissionGranted(permission) ? "granted" : "denied"),
+      requestMultiplePermissions: (permissions) => {
+        const out = {};
+        for (const permission of permissions || [])
+          out[permission] = androidPermissionGranted(permission) ? "granted" : "denied";
+        return Promise.resolve(out);
+      },
+      shouldShowRequestPermissionRationale: () => Promise.resolve(false),
+      getConstants: () => ({}),
+    };
+    Object.defineProperty(mod, "exportedMethods", { value: {}, enumerable: false });
+    Object.defineProperty(mod, "modulesConstants", { value: {}, enumerable: false });
+    return mod;
+  }
   if (name === "Appearance") {
     // Appearance (header-dark fix): the vendored real Appearance
     // reads NativeAppearance.getColorScheme(); the generic Proxy

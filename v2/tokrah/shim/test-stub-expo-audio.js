@@ -109,6 +109,7 @@ function makeFakeAudiod() {
       }
     },
     host: {
+      hasPermission: (name) => name === "microphone",
       audioPlay(path) {
         calls.push(["play", path]);
         if (!(path in durations))
@@ -345,11 +346,12 @@ async function main() {
     await until(() => fake.calls.some((c) => c[0] === "stop"), "unmount stops");
   }
 
-  // Recorder/permissions stay inert-but-shaped.
+  // Recording permission reflects the microphone manifest grant.
   {
     assert.equal(audio.RecordingPresets.HIGH_QUALITY.extension, ".m4a");
     const perm = await audio.requestRecordingPermissionsAsync();
-    assert.equal(perm.status, "denied");
+    assert.equal(perm.status, "granted");
+    assert.equal(perm.granted, true);
     await audio.setAudioModeAsync({ playsInSilentMode: true });
   }
 
