@@ -315,13 +315,13 @@ for (const [name, mod] of [
     Math.abs(roundTrip[0] + 74.006) < 1e-9 && Math.abs(roundTrip[1] - 40.7128) < 1e-9,
   );
   check(
-    "dark style uses dark tiles",
-    tileUrl(
-      "https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json",
-      11,
-      1,
-      2,
-    ) === "https://basemaps.cartocdn.com/dark_all/11/1/2.png",
+    "tiles are keyless OSM, never a keyed basemap",
+    tileUrl("dark-matter", 11, 1, 2) ===
+      "https://tile.openstreetmap.org/11/1/2.png" &&
+      tileUrl("positron", 11, 1, 2) ===
+        "https://tile.openstreetmap.org/11/1/2.png" &&
+      MapLibre.__test.fallbackTileUrl(11, 1, 2) ===
+        "https://tile.openstreetmap.de/11/1/2.png",
   );
   const mapRef = { current: null };
   const cameraRef = { current: null };
@@ -333,7 +333,7 @@ for (const [name, mod] of [
     render(mapInst, () =>
       MapLibre.Map({
         ref: mapRef,
-        mapStyle: "https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json",
+        mapStyle: "dark-matter",
         style: { position: "absolute", left: 0, top: 0, right: 0, bottom: 0 },
         onRegionDidChange: (event) =>
           regionEvents.push(event.nativeEvent.userInteraction),
@@ -386,9 +386,9 @@ for (const [name, mod] of [
     (node) =>
       node.type === RNStub.Image &&
       node.props.source &&
-      /dark_all\/12\//.test(node.props.source.uri),
+      /tile\.openstreetmap\.org\/12\//.test(node.props.source.uri),
   );
-  check("map renders dark raster tiles at zoom+1", tileImages.length >= 4);
+  check("map renders OSM raster tiles at zoom+1", tileImages.length >= 4);
   const markerNode = flat.find(
     (node) =>
       node.type === RNStub.Pressable && node.props.style && node.props.style.width === 0,
