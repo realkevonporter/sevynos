@@ -96,6 +96,14 @@ const { GestureHandlerRootView } = require("./stub-gesture-handler");
 const imageSource = require("./image-source");
 const ExpoImageFabric = require("./stub-expo-image-fabric").Image;
 const MapLibre = require("./stub-maplibre");
+const { LegendList } = require("./stub-legend-list");
+// Reconciler react-native shim: stub the renderer it requires.
+Module._load = function (request, ...args) {
+  if (request === "react") return ReactStub;
+  if (request.endsWith("sevyn-renderer.js")) return { render() {} };
+  return originalLoad.call(this, request, ...args);
+};
+const RNShim = require("./react-native");
 Module._load = originalLoad;
 
 let passed = 0;
@@ -316,10 +324,8 @@ for (const [name, mod] of [
   );
   check(
     "tiles are keyless OSM, never a keyed basemap",
-    tileUrl("dark-matter", 11, 1, 2) ===
-      "https://tile.openstreetmap.org/11/1/2.png" &&
-      tileUrl("positron", 11, 1, 2) ===
-        "https://tile.openstreetmap.org/11/1/2.png" &&
+    tileUrl("dark-matter", 11, 1, 2) === "https://tile.openstreetmap.org/11/1/2.png" &&
+      tileUrl("positron", 11, 1, 2) === "https://tile.openstreetmap.org/11/1/2.png" &&
       MapLibre.__test.fallbackTileUrl(11, 1, 2) ===
         "https://tile.openstreetmap.de/11/1/2.png",
   );
@@ -435,6 +441,120 @@ for (const [name, mod] of [
     "map tap reports lngLat",
     pressEvents.length === 1 && Math.abs(pressEvents[0][0] + 73.99) < 0.01,
   );
+
+  // -- LegendList pagination: short page (never scrolls) fires
+  //    onEndReached from layout/content-size; once per data
+  //    length; horizontal axis; scroll near end fires.
+  {
+    let calls = 0;
+    const inst2 = makeInstance();
+    const renderLegend = (data) =>
+      render(inst2, () =>
+        LegendList({
+          data,
+          renderItem: ({ item }) => ReactStub.createElement(RNStub.View, { item }),
+          onEndReached: () => calls++,
+          onEndReachedThreshold: 0.5,
+        }),
+      );
+    let legendTree = renderLegend([1, 2, 3]);
+    legendTree.props.onLayout({
+      nativeEvent: { layout: { width: 400, height: 800 } },
+    });
+    legendTree.props.onContentSizeChange(400, 300); // fits viewport
+    check("legend short page paginates without scroll", calls === 1);
+    legendTree.props.onContentSizeChange(400, 300);
+    check("legend once per data length", calls === 1);
+    legendTree = renderLegend([1, 2, 3, 4, 5, 6]);
+    legendTree.props.onContentSizeChange(400, 500); // still short, data grew
+    check("legend paginates again after data grows", calls === 2);
+    legendTree.props.onScroll({
+      nativeEvent: {
+        contentOffset: { x: 0, y: 0 },
+        layoutMeasurement: { width: 400, height: 800 },
+        contentSize: { width: 400, height: 5000 },
+      },
+    });
+    check("legend far from end does not paginate", calls === 2);
+    legendTree = renderLegend([1, 2, 3, 4, 5, 6, 7]);
+    legendTree.props.onScroll({
+      nativeEvent: {
+        contentOffset: { x: 0, y: 4300 },
+        layoutMeasurement: { width: 400, height: 800 },
+        contentSize: { width: 400, height: 5000 },
+      },
+    });
+    check("legend scroll near end paginates", calls === 3);
+  }
+  {
+    let calls = 0;
+    const inst3 = makeInstance();
+    const tree = render(inst3, () =>
+      LegendList({
+        horizontal: true,
+        data: ["a", "b"],
+        renderItem: ({ item }) => ReactStub.createElement(RNStub.View, { item }),
+        onEndReached: () => calls++,
+      }),
+    );
+    tree.props.onLayout({ nativeEvent: { layout: { width: 600, height: 60 } } });
+    tree.props.onContentSizeChange(200, 60);
+    check("legend horizontal short page paginates", calls === 1);
+  }
+
+  // -- Reconciler FlatList: header/footer/empty forwarded,
+  //    contentContainerStyle kept, short page paginates.
+  {
+    let calls = 0;
+    const inst4 = makeInstance();
+    const renderFlat = (data) =>
+      render(inst4, () =>
+        RNShim.FlatList({
+          data,
+          renderItem: ({ item }) => ReactStub.createElement("View", { item }),
+          ListHeaderComponent: () => ReactStub.createElement("Header"),
+          ListFooterComponent: () => ReactStub.createElement("Footer"),
+          ListEmptyComponent: () => ReactStub.createElement("Empty"),
+          contentContainerStyle: { paddingTop: 76 },
+          onEndReached: () => calls++,
+        }),
+      );
+    let flatTree = renderFlat([1, 2]);
+    const types = [];
+    const collectTypes = (node) => {
+      if (Array.isArray(node)) return node.forEach(collectTypes);
+      if (node && typeof node === "object") {
+        types.push(node.type);
+        (node.children || []).forEach(collectTypes);
+      }
+    };
+    collectTypes(flatTree);
+    check(
+      "flatlist forwards header/footer, keeps contentContainerStyle",
+      types.some((t) => typeof t === "function") &&
+        types.filter((t) => typeof t === "function").length >= 2 &&
+        flatTree.props.contentContainerStyle.paddingTop === 76,
+    );
+    flatTree.props.onLayout({
+      nativeEvent: { layout: { width: 400, height: 800 } },
+    });
+    flatTree.props.onContentSizeChange(400, 200);
+    check("flatlist short page paginates", calls === 1);
+    flatTree = renderFlat([]);
+    const emptyTypes = [];
+    const collectEmpty = (node) => {
+      if (Array.isArray(node)) return node.forEach(collectEmpty);
+      if (node && typeof node === "object") {
+        emptyTypes.push(node.type);
+        (node.children || []).forEach(collectEmpty);
+      }
+    };
+    collectEmpty(flatTree);
+    check(
+      "flatlist empty component renders",
+      emptyTypes.some((t) => typeof t === "function"),
+    );
+  }
 
   console.log("SHIM CRASH-FIX TEST PASSED (" + passed + " checks)");
 })().catch((e) => {

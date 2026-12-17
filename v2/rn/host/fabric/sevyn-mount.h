@@ -76,6 +76,7 @@
 // 28,28 under the root — absolute 28,28.
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -168,6 +169,15 @@ class SevynMount {
   // a vertical one dy only.
   bool scrollByTag(facebook::react::Tag tag, float dx, float dy);
 
+  // Pagination events (2026-12-17): a wheel/drag burst fires
+  // onScrollBeginDrag on its first delta; when the burst goes idle
+  // (>120ms with no delta) the host tick calls this to fire
+  // onScrollEndDrag + onMomentumScrollEnd with the final metrics.
+  // Without these, handlers that paginate/snap on momentum-end
+  // (Reels paging) never run. Called from FabricRuntime::induceBeat
+  // on the JS thread, before the beat flushes queued events.
+  void tickScrollEvents();
+
   // Pressables hit-test fix — resolve a screen point to the mounted
   // view under it, in the SAME coordinate space emitNode paints in:
   // walk the retained views_ tree topmost-first (reverse paint
@@ -251,6 +261,15 @@ class SevynMount {
   // scrollAt/scrollByTag (non-const) write it.
   mutable std::unordered_map<facebook::react::Tag, facebook::react::Point> scrollOffsets_;
   facebook::react::Point scrollOffsetFor(facebook::react::Tag tag) const;
+
+  // Active scroll bursts (see tickScrollEvents): last delta time
+  // per ScrollView tag; presence means beginDrag fired and the
+  // matching endDrag/momentumEnd are still owed.
+  std::unordered_map<facebook::react::Tag, std::chrono::steady_clock::time_point>
+      scrollBursts_;
+  // Fire endDrag + momentumEnd for one burst with current metrics
+  // and clear it. No-op when no burst is active for the tag.
+  void endScrollBurst(facebook::react::Tag tag);
 
   // The scrollable content size of a ScrollView: the max extent of
   // its mounted descendants, relative to the ScrollView's own

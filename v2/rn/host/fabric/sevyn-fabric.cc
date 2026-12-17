@@ -1193,6 +1193,10 @@ FabricRuntime::~FabricRuntime() {
 }
 
 void FabricRuntime::induceBeat() {
+  // Close idle scroll bursts first so endDrag/momentumEnd queue
+  // into this same beat (pagination/snap handlers).
+  if (impl_ && impl_->delegate)
+    impl_->delegate->tickScrollEvents();
   if (impl_ && impl_->eventBeat != nullptr)
     impl_->eventBeat->induceBeat();
 }

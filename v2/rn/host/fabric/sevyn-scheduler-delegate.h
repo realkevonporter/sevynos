@@ -81,6 +81,11 @@ class SevynSchedulerDelegate final : public facebook::react::SchedulerDelegate {
   // when an offset changed.
   bool scrollAt(float x, float y, float dx, float dy);
 
+  // Close idle scroll bursts (mount's tickScrollEvents): fires
+  // onScrollEndDrag/onMomentumScrollEnd for bursts idle >120ms.
+  // Called on the host tick before the event beat flushes.
+  void tickScrollEvents();
+
   // Pressables hit-test fix — the mounted view under (x, y) in
   // painted coordinates (the mount's hitTest: host-side scroll
   // offsets subtracted, ScrollView clip honoured), or 0 when
