@@ -87,8 +87,15 @@
  *   APPD LIST <loader list line> (one per app)
  *   APPD PONG
  *
+ * Per-app logs (Sevyn Code dev loop): every launched app's
+ * stdout/stderr is teed by appd to /data/logs/<id>.log
+ * (SEVYN_APP_LOG_DIR override) AND to the console, so the serial
+ * log keeps the host's READY lines while `sevyn app logs <id>`
+ * reads the file. Logs rotate at launch past 4 MiB (<id>.log.1).
+ *
  * Paths come from the environment for the host-side unit tests:
  *   SEVYN_APPS_DIR, SEVYN_PRISTINE_DIR, SEVYN_RUN_DIR,
+ *   SEVYN_APP_LOG_DIR,
  *   SEVYN_LOADER (default /usr/local/bin/sevyn-loader),
  *   SEVYN_HOST (default /usr/local/bin/sevyn-rn-host),
  *   SEVYN_APPS_SOCK (default /run/sevyn-apps.sock),
@@ -136,6 +143,8 @@
 #define DEFAULT_HOST "/usr/local/bin/sevyn-rn-host"
 #define DEFAULT_SOCK "/run/sevyn-apps.sock"
 #define DEFAULT_CTL "/dev/ttyS2"
+#define DEFAULT_LOG_DIR "/data/logs"
+#define APP_LOG_ROTATE_BYTES (4 * 1024 * 1024)
 #define DEFAULT_SESSION "/data/session.json"
 #define DEFAULT_SETTINGS "/data/settings.json"
 #define MAX_APPS 32
@@ -162,6 +171,7 @@ static const char *g_loader;
 static const char *g_host;
 static const char *g_sock_path;
 static const char *g_ctl_path;
+static const char *g_log_dir;
 static int g_console_fd = -1;
 static volatile sig_atomic_t g_stop = 0;
 
@@ -282,6 +292,9 @@ struct app_proc {
      * Reap unlinks exactly this path. */
     char pidfile[PATH_MAX];
     int winw, winh; /* launch window size (session restore) */
+    int log_pipe;   /* read end of the child's stdout/stderr tee,
+                       -1 when the child closed its output */
+    int log_fd;     /* /data/logs/<id>.log append fd, -1 on failure */
 };
 
 static struct app_proc g_apps[MAX_APPS];
@@ -329,6 +342,52 @@ static void remove_app(struct app_proc *a)
     memmove(&g_apps[idx], &g_apps[idx + 1],
             (g_napps - idx - 1) * sizeof(*a));
     g_napps--;
+}
+
+/* Tee one app's output: drain its pipe (bounded per call so a
+ * chatty app cannot starve the poll loop) to its log file and to
+ * the console/stderr exactly as inherited stdio used to. EOF (the
+ * app closed stdout/stderr but may still run) retires the pipe. */
+static void drain_app_log(struct app_proc *a)
+{
+    if (a->log_pipe < 0)
+        return;
+    char buf[8192];
+    size_t budget = 65536;
+    while (budget > 0) {
+        ssize_t n = read(a->log_pipe, buf,
+                         budget < sizeof(buf) ? budget : sizeof(buf));
+        if (n > 0) {
+            budget -= (size_t)n;
+            if (a->log_fd >= 0) {
+                size_t off = 0;
+                while (off < (size_t)n) {
+                    ssize_t w = write(a->log_fd, buf + off,
+                                      (size_t)n - off);
+                    if (w < 0 && errno == EINTR)
+                        continue;
+                    if (w <= 0)
+                        break;
+                    off += (size_t)w;
+                }
+            }
+            if (g_console_fd >= 0)
+                write_all_console(buf, (size_t)n);
+            (void)!fwrite(buf, 1, (size_t)n, stderr);
+            continue;
+        }
+        if (n == 0) {
+            close(a->log_pipe);
+            a->log_pipe = -1;
+        }
+        break; /* EAGAIN: drained for now */
+    }
+}
+
+static void drain_all_app_logs(void)
+{
+    for (size_t i = 0; i < g_napps; i++)
+        drain_app_log(&g_apps[i]);
 }
 
 
@@ -881,6 +940,45 @@ static int launch_app(const char *id, const char *path, int *opened,
         manifest_window(id, &winw, &winh);
     snprintf(winw_buf, sizeof(winw_buf), "%d", winw);
     snprintf(winh_buf, sizeof(winh_buf), "%d", winh);
+    /* Per-app log tee: pipe the child's stdout/stderr through
+     * appd to /data/logs/<id>.log + console (drain_app_log).
+     * Best-effort: if the log dir/file or pipe cannot be created
+     * the child keeps inherited stdio — logging never blocks a
+     * launch. Rotate a grown log at launch (<id>.log.1). */
+    int log_pipe[2] = { -1, -1 };
+    int log_fd = -1;
+    {
+        mkdir_p(g_log_dir);
+        char log_path[PATH_MAX];
+        if (snprintf(log_path, sizeof(log_path), "%s/%s.log",
+                     g_log_dir, id) < (int)sizeof(log_path)) {
+            struct stat lst;
+            if (stat(log_path, &lst) == 0 &&
+                lst.st_size > APP_LOG_ROTATE_BYTES) {
+                char old_path[PATH_MAX];
+                if (snprintf(old_path, sizeof(old_path), "%s.1",
+                             log_path) < (int)sizeof(old_path))
+                    rename(log_path, old_path);
+            }
+            log_fd = open(log_path, O_WRONLY | O_CREAT | O_APPEND,
+                          0644);
+        }
+        if (log_fd >= 0 && pipe(log_pipe) == 0) {
+            fcntl(log_pipe[0], F_SETFL, O_NONBLOCK);
+            fcntl(log_pipe[0], F_SETFD, FD_CLOEXEC);
+            fcntl(log_pipe[1], F_SETFD, FD_CLOEXEC);
+        } else {
+            if (log_pipe[0] >= 0)
+                close(log_pipe[0]);
+            if (log_pipe[1] >= 0)
+                close(log_pipe[1]);
+            log_pipe[0] = log_pipe[1] = -1;
+            if (log_fd >= 0) {
+                close(log_fd);
+                log_fd = -1;
+            }
+        }
+    }
     /* Block the daemon's shutdown signals around fork: the child
      * inherits the parent's SIGTERM/SIGINT handler (on_signal, which
      * only sets g_stop) until it resets them below, so a CLOSE
@@ -895,6 +993,12 @@ static int launch_app(const char *id, const char *path, int *opened,
     sigaddset(&block, SIGTERM);
     sigaddset(&block, SIGINT);
     if (sigprocmask(SIG_BLOCK, &block, &oldmask) != 0) {
+        if (log_pipe[0] >= 0)
+            close(log_pipe[0]);
+        if (log_pipe[1] >= 0)
+            close(log_pipe[1]);
+        if (log_fd >= 0)
+            close(log_fd);
         free(hbc);
         snprintf(err, errcap, "sigprocmask failed: %s", strerror(errno));
         return -1;
@@ -902,6 +1006,12 @@ static int launch_app(const char *id, const char *path, int *opened,
     pid_t pid = fork();
     if (pid < 0) {
         sigprocmask(SIG_SETMASK, &oldmask, NULL);
+        if (log_pipe[0] >= 0)
+            close(log_pipe[0]);
+        if (log_pipe[1] >= 0)
+            close(log_pipe[1]);
+        if (log_fd >= 0)
+            close(log_fd);
         free(hbc);
         snprintf(err, errcap, "fork failed: %s", strerror(errno));
         return -1;
@@ -909,9 +1019,9 @@ static int launch_app(const char *id, const char *path, int *opened,
     if (pid == 0) {
         /* Child: default dispositions, then restore the mask — a
          * SIGTERM pending from the blocked window is now fatal,
-         * before or after execv. Its own session; stdio stays
-         * inherited (the console), so the host's logLine output
-         * reaches the serial log. The argument list is built, not
+         * before or after execv. Its own session; stdio goes
+         * through the log tee pipe, so the host's logLine output
+         * reaches both the serial log and /data/logs/<id>.log. The argument list is built, not
          * hard-coded per branch, so the optional --open <path>
          * (open-with) appends in one place. The order matches the
          * old execl calls exactly. */
@@ -919,6 +1029,16 @@ static int launch_app(const char *id, const char *path, int *opened,
         signal(SIGINT, SIG_DFL);
         sigprocmask(SIG_SETMASK, &oldmask, NULL);
         setsid();
+        if (log_pipe[1] >= 0) {
+            /* stdout+stderr into the tee pipe; line-buffered
+             * consumers see output as appd drains it. */
+            dup2(log_pipe[1], STDOUT_FILENO);
+            dup2(log_pipe[1], STDERR_FILENO);
+            close(log_pipe[0]);
+            close(log_pipe[1]);
+            if (log_fd >= 0)
+                close(log_fd);
+        }
         const char *argv[32];
         int ai = 0;
         if (use_native) {
@@ -964,12 +1084,24 @@ static int launch_app(const char *id, const char *path, int *opened,
      * so a shutdown SIGTERM is never delayed past this point. */
     sigprocmask(SIG_SETMASK, &oldmask, NULL);
     free(hbc);
+    if (log_pipe[1] >= 0)
+        close(log_pipe[1]); /* parent keeps the read end only */
     struct app_proc *a = &g_apps[g_napps++];
     snprintf(a->id, sizeof(a->id), "%s", id);
     a->pid = pid;
     a->closing = 0;
     a->winw = winw;
     a->winh = winh;
+    a->log_pipe = log_pipe[0];
+    a->log_fd = log_fd;
+    if (log_fd >= 0) {
+        char hdr[160];
+        int hn = snprintf(hdr, sizeof(hdr),
+                          "--- %s launched (pid %ld) ---\n", id,
+                          (long)pid);
+        if (hn > 0)
+            (void)!write(log_fd, hdr, (size_t)hn);
+    }
     char *pp = pid_path_instance(id, pid, first);
     if (pp) {
         snprintf(a->pidfile, sizeof(a->pidfile), "%s", pp);
@@ -1075,6 +1207,13 @@ static void reap_children(void)
         int was_closing = a->closing;
         char pidfile[PATH_MAX];
         snprintf(pidfile, sizeof(pidfile), "%s", a->pidfile);
+        /* Final drain: the child's last output (crash reason,
+         * goodbye line) must land in the log before we close it. */
+        drain_app_log(a);
+        if (a->log_pipe >= 0)
+            close(a->log_pipe);
+        if (a->log_fd >= 0)
+            close(a->log_fd);
         remove_app(a);
         if (pidfile[0])
             unlink(pidfile);
@@ -1531,6 +1670,9 @@ int main(int argc, char **argv)
     g_ctl_path = getenv("SEVYN_APP_CTL");
     if (!g_ctl_path || !*g_ctl_path)
         g_ctl_path = DEFAULT_CTL;
+    g_log_dir = getenv("SEVYN_APP_LOG_DIR");
+    if (!g_log_dir || !*g_log_dir)
+        g_log_dir = DEFAULT_LOG_DIR;
 
     g_console_fd = open("/dev/console", O_WRONLY | O_NONBLOCK);
     signal(SIGPIPE, SIG_IGN);
@@ -1593,7 +1735,7 @@ int main(int argc, char **argv)
     size_t ctl_len = 0;
 
     while (!g_stop) {
-        struct pollfd pfds[2 + MAX_CLIENTS];
+        struct pollfd pfds[2 + MAX_CLIENTS + MAX_APPS];
         int nfds = 0;
         pfds[nfds].fd = listen_fd;
         pfds[nfds].events = POLLIN;
@@ -1608,6 +1750,12 @@ int main(int argc, char **argv)
             pfds[nfds].events = POLLIN;
             if (g_clients[i].out_off < g_clients[i].out_len)
                 pfds[nfds].events |= POLLOUT;
+            nfds++;
+        }
+        size_t napps_polled = g_napps;
+        for (size_t i = 0; i < g_napps; i++) {
+            pfds[nfds].fd = g_apps[i].log_pipe;
+            pfds[nfds].events = POLLIN;
             nfds++;
         }
         int r = poll(pfds, (nfds_t)nfds, 100);
@@ -1707,6 +1855,13 @@ int main(int argc, char **argv)
                 }
             }
         }
+        /* App log pipes: only the instances polled above (a launch
+         * during client service shifts g_apps; its pipe is drained
+         * next iteration, <=100ms later). drain is non-blocking
+         * and bounded, and revents only gate the wakeup — draining
+         * unconditionally also covers POLLHUP-with-data. */
+        (void)napps_polled;
+        drain_all_app_logs();
         flush_clients();
         compact_clients();
         reap_children();
