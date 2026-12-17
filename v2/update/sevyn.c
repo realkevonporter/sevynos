@@ -12783,10 +12783,14 @@ static int cmd_net_dns(const char *host)
     return 0;
 }
 
+/* Defined with the wifi DHCP watcher below (after the DHCP lease
+ * round it drives): init's boot `net announce` is what starts it. */
+static void wifi_dhcp_watcher_ensure(void);
+
 /* Read the link state and announce it to statusd (wifi on/off).
  * Init calls this once the interface is up; the value is what the
  * shell tray shows. */
-static int cmd_net_announce(void)
+static int net_announce_link(void)
 {
     char name[IFNAMSIZ] = "";
     char addr[INET_ADDRSTRLEN] = "";
@@ -12806,6 +12810,20 @@ static int cmd_net_announce(void)
     close(fd);
     printf("wifi: %s\n", up ? "on" : "off");
     return 0;
+}
+
+static int cmd_net_announce(void)
+{
+    /* Boot auto-connect DHCP (2026-12-17, Jamaica on the GF65):
+     * init calls `net announce` once at boot, before the saved
+     * network has associated — that call is the watcher's start
+     * signal. The watcher then DHCPs whenever association lands
+     * with no address, which the boot pass (DHCP before
+     * association) and the wired-only link monitor never did:
+     * Jamaica auto-connected with address (none) until a manual
+     * disconnect/reconnect forced the connect path's DHCP. */
+    wifi_dhcp_watcher_ensure();
+    return net_announce_link();
 }
 
 /* ------------------------------------------------------------------ */
@@ -13916,6 +13934,13 @@ static int cmd_net_wifi_status(void)
     printf("ssid: %s\n", ssid[0] ? ssid : "none");
     printf("address: %s\n", addr[0] ? addr : "none");
     free(out);
+    /* Associated with no address is the auto-connect DHCP gap:
+     * make sure the watcher is running to close it (it DHCPs on
+     * its first pass; the next status poll shows the address).
+     * Also the recovery path if the boot announce ran before the
+     * wireless interface appeared. */
+    if (strcmp(state, "COMPLETED") == 0 && !addr[0])
+        wifi_dhcp_watcher_ensure();
     return 0;
 }
 
@@ -14603,6 +14628,192 @@ static int cmd_net_wired(int argc, char **argv)
         return cmd_net_wired_renew(argc == 5 ? argv[4] : NULL);
     }
     return usage();
+}
+
+/* ------------------------------------------------------------------ */
+/* Wifi auto-connect DHCP watcher (2026-12-17, Jamaica GF65).         */
+/*                                                                    */
+/* Manual connect DHCPs after association; boot auto-connect does    */
+/* not: init's boot DHCP pass runs before the saved network has      */
+/* associated (no lease possible), the link monitor watches wired    */
+/* carrier only, and nothing re-asks once wpa_supplicant reaches     */
+/* COMPLETED — Jamaica showed "Connected to Jamaica (none)" until    */
+/* a manual disconnect/reconnect. This watcher closes that gap: a    */
+/* singleton detached loop (flock-held, pid in the lock file)        */
+/* started by `net announce` (init's boot call) and by `net wifi     */
+/* status` when it sees COMPLETED with no address. Each pass:        */
+/* COMPLETED + no IPv4 -> DHCP round; COMPLETED + lease past         */
+/* half-life (udhcpc.script records /run/udhcpc-<iface>.lease) ->    */
+/* renewal round. A manual connect in flight owns DHCP itself, so    */
+/* the pass defers while the connect lock is held; the per-iface     */
+/* DHCP lock serializes against every other round regardless.        */
+/* Failures back off 5s doubling to 60s; idle polls every 5s so a    */
+/* roam/reassociation without an address is caught too.              */
+/* SEVYN_WIFI_DHCP_WATCH=0 disables (test harness), =once runs one    */
+/* synchronous pass instead of forking (deterministic tests);        */
+/* SEVYN_NET_LOCK_DIR / SEVYN_UDHCPC_LEASE_DIR are the lock/lease    */
+/* test hooks. Unset in the image.                                   */
+
+/* Lease renewal due? udhcpc.script writes "<expiry-epoch>
+ * <lease-seconds>"; renew at half-life, same rule as init's wired
+ * monitor. No recorded lease -> not due (the no-address rule
+ * above is what covers a missing lease). */
+static int wifi_lease_renewal_due(const char *iface)
+{
+    char path[512];
+    if (snprintf(path, sizeof(path), "%s/udhcpc-%s.lease",
+                 env_or("SEVYN_UDHCPC_LEASE_DIR", "/run"), iface) >=
+        (int)sizeof(path))
+        return 0;
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return 0;
+    long expiry = 0, lease = 0;
+    int got = fscanf(f, "%ld %ld", &expiry, &lease);
+    fclose(f);
+    if (got != 2 || expiry <= 0 || lease <= 0)
+        return 0;
+    return (long)time(NULL) >= expiry - lease / 2;
+}
+
+/* One watcher pass. Returns 0 idle/leased, 1 DHCP round failed
+ * (caller backs off), 2 not associated / no interface / manual
+ * connect owns DHCP (caller polls again shortly). */
+static int wifi_dhcp_pass(void)
+{
+    char iface[IFNAMSIZ] = "";
+    if (!wifi_iface(iface, sizeof(iface)))
+        return 2;
+    if (wifi_iface_up(iface) == 0)
+        return 2; /* radio off: never DHCP, never restart wpa */
+    if (wifi_connect_lock_held())
+        return 2; /* manual connect DHCPs itself */
+    char *out = NULL;
+    if (wpa_cli(iface, &out, (const char *[]){"status", NULL}) != 0) {
+        free(out);
+        return 2;
+    }
+    char state[64] = "", ssid[64] = "";
+    wpa_status_field_into(out, "wpa_state", state, sizeof(state));
+    wpa_status_field_into(out, "ssid", ssid, sizeof(ssid));
+    free(out);
+    if (strcmp(state, "COMPLETED") != 0)
+        return 2;
+    char addr[INET_ADDRSTRLEN] = "";
+    int have_addr = iface_ipv4(iface, addr, sizeof(addr));
+    const char *reason = NULL;
+    if (!have_addr)
+        reason = "auto-connect, no address";
+    else if (wifi_lease_renewal_due(iface))
+        reason = "lease renewal";
+    if (!reason)
+        return 0;
+    printf("wifi-dhcp: %s associated with %s (%s) — requesting "
+           "DHCP lease\n",
+           iface, ssid[0] ? ssid : "?", reason);
+    fflush(stdout);
+    int dhcp_rc = dhcp_renew_iface(iface);
+    if (dhcp_rc != 0) {
+        printf("wifi-dhcp: DHCP on %s got no lease (exit %d) — "
+               "retrying with backoff\n",
+               iface, dhcp_rc);
+        fflush(stdout);
+        return 1;
+    }
+    addr[0] = '\0';
+    have_addr = iface_ipv4(iface, addr, sizeof(addr));
+    printf("wifi-dhcp: DHCP lease on %s address %s (%s)\n", iface,
+           have_addr && addr[0] ? addr : "unknown", reason);
+    fflush(stdout);
+    /* Tray agrees with reality; a down statusd does not fail
+     * the lease. Link-only announce: the watcher must not
+     * re-enter watcher-ensure. */
+    net_announce_link();
+    return 0;
+}
+
+static void wifi_dhcp_watcher_ensure(void)
+{
+    const char *mode = getenv("SEVYN_WIFI_DHCP_WATCH");
+    if (mode && strcmp(mode, "0") == 0)
+        return;
+    if (mode && strcmp(mode, "once") == 0) {
+        wifi_dhcp_pass();
+        return;
+    }
+    char iface[IFNAMSIZ] = "";
+    if (!wifi_iface(iface, sizeof(iface)))
+        return; /* no wireless hardware: nothing to watch */
+    char path[512];
+    if (snprintf(path, sizeof(path), "%s/sevyn-wifi-dhcp-watch.lock",
+                 env_or("SEVYN_NET_LOCK_DIR", "/run")) >=
+        (int)sizeof(path))
+        return;
+    int fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0644);
+    if (fd < 0)
+        return;
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        close(fd); /* a watcher already holds it */
+        return;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(fd);
+        return;
+    }
+    if (pid > 0) {
+        close(fd); /* child holds the flock via the shared fd */
+        return;
+    }
+    /* Watcher child: detached, stdio to the net log, lock held
+     * for life (kernel releases it if the watcher dies, and the
+     * next announce/status starts a fresh one). */
+    setsid();
+    signal(SIGHUP, SIG_IGN);
+    if (ftruncate(fd, 0) == 0) {
+        char pid_line[32];
+        int n = snprintf(pid_line, sizeof(pid_line), "%ld\n",
+                         (long)getpid());
+        if (n > 0 && write(fd, pid_line, (size_t)n) < 0) {
+            /* pid record is diagnostic only */
+        }
+    }
+    int log_fd = open(env_or("SEVYN_NET_LOG", "/data/logs/sevyn-net.log"),
+                      O_CREAT | O_WRONLY | O_APPEND, 0644);
+    if (log_fd < 0)
+        log_fd = open("/tmp/sevyn-net.log",
+                      O_CREAT | O_WRONLY | O_APPEND, 0644);
+    int null_fd = open("/dev/null", O_RDONLY);
+    if (null_fd >= 0) {
+        dup2(null_fd, STDIN_FILENO);
+        if (null_fd > STDERR_FILENO)
+            close(null_fd);
+    }
+    if (log_fd >= 0) {
+        dup2(log_fd, STDOUT_FILENO);
+        dup2(log_fd, STDERR_FILENO);
+        if (log_fd > STDERR_FILENO)
+            close(log_fd);
+    }
+    printf("wifi-dhcp: watcher started (pid %ld)\n", (long)getpid());
+    fflush(stdout);
+    int fails = 0;
+    for (;;) {
+        int rc = wifi_dhcp_pass();
+        int delay;
+        if (rc == 1) {
+            fails++;
+            delay = 5;
+            for (int i = 1; i < fails && delay < 60; i++)
+                delay *= 2;
+            if (delay > 60)
+                delay = 60;
+        } else {
+            fails = 0;
+            delay = 5;
+        }
+        sleep((unsigned)delay);
+    }
 }
 
 /* One rung of the M3-stall retry ladder (Jamaica round 2,
