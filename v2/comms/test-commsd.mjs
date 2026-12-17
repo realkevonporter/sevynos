@@ -1437,6 +1437,11 @@ async function main() {
         r.ok && r.rtc === false && r.transport === "legacy" && r.state === "ringing",
         JSON.stringify(r),
       );
+      check(
+        "fallback call carries rtcError naming the RTC failure",
+        typeof r.rtcError === "string" && r.rtcError.length > 0,
+        JSON.stringify(r),
+      );
       const rtcFallbackCallId = r.callId;
       r = await alice.c.cmd(`HANGUP ${rtcFallbackCallId}`);
       check(
@@ -1458,6 +1463,28 @@ async function main() {
       check(
         "legacy-flag call hangs up cleanly",
         r.ok && r.state === "ended",
+        JSON.stringify(r),
+      );
+      // Bare handle resolves to @handle:<account domain> and finds
+      // the existing DM room instead of ringing a room named
+      // "bob" (2026-12-17: dialing shan_tell_ never resolved).
+      r = await alice.c.cmd("CALL bob --audio --legacy");
+      check(
+        "CALL with a bare handle resolves to the DM room",
+        r.ok && r.peer === "@bob:test.local" && r.state === "ringing",
+        JSON.stringify(r),
+      );
+      const bareHandleCallId = r.callId;
+      r = await alice.c.cmd(`HANGUP ${bareHandleCallId}`);
+      check(
+        "bare-handle call hangs up cleanly",
+        r.ok && r.state === "ended",
+        JSON.stringify(r),
+      );
+      r = await alice.c.cmd("DM bob");
+      check(
+        "DM with a bare handle resolves to a room",
+        r.ok && typeof r.roomId === "string" && r.roomId.startsWith("!"),
         JSON.stringify(r),
       );
       // -- native media mode (DESIGN.md §6–§7): MEDIA verb + native join -----

@@ -944,6 +944,11 @@ function callView(c) {
     // daemon, and are never logged either).
     rtc: c.rtc === true,
     transport: c.rtc === true ? "matrixrtc" : "legacy",
+    // Why MatrixRTC setup failed before the legacy fallback rang
+    // (null on a clean RTC call and on --legacy). The app shows
+    // this in-call so a legacy ring to an Element X peer is not
+    // mistaken for a working MatrixRTC call.
+    rtcError: c.rtcError ?? null,
     // Raw bridge stats (connectionState, framesReceived, candidate
     // counts) so a caller can tell ICE "checking with pairs" apart
     // from "new with zero remote candidates" — the app ignores this
@@ -1118,15 +1123,31 @@ function roomPeer(roomId) {
       .find((u) => u !== account?.userId) || null
   );
 }
+// A bare Sevyn ID handle ("shan_tell_") is a user on the
+// account's own homeserver — the app accepts it and commsd owns
+// resolution. Room ids (!…), aliases (#…), and full user ids
+// (@…:server) pass through unchanged. Anything with a colon or
+// whitespace is not a bare handle.
+function normalizeCallTarget(target) {
+  if (typeof target !== "string") return target;
+  if (target.startsWith("@") || target.startsWith("!") || target.startsWith("#"))
+    return target;
+  if (!/^[A-Za-z0-9._=+/-]+$/.test(target)) return target;
+  const domain = account?.userId?.split(":").slice(1).join(":") || "sevynid.com";
+  return `@${target}:${domain}`;
+}
+
 async function assertCallTargetNotBlocked(target) {
   await loadCallsState();
-  if (target.startsWith("@")) assertNotBlocked(target);
+  const normalized = normalizeCallTarget(target);
+  if (normalized.startsWith("@")) assertNotBlocked(normalized);
 }
 
 // A call target is a room id or a user id: find the 2-member DM
 // room, or create one with an invite. Shared by legacy CALL and
 // RTCCALL (same resolution, same room).
-async function resolveCallRoom(target) {
+async function resolveCallRoom(rawTarget) {
+  const target = normalizeCallTarget(rawTarget);
   if (!target.startsWith("@")) return target;
   const dm = client.getRooms().find((r) => {
     const members = r.getJoinedMembers().map((m) => m.userId);
@@ -2185,26 +2206,27 @@ async function handleLine(line) {
         // this change does not touch CALL; a follow-up can share
         // it with the resolveCallRoom helper that landed in P5).
         // A room id passes through unchanged, like CALL.
-        let roomId = target;
-        if (target.startsWith("@")) {
+        const dmTarget = normalizeCallTarget(target);
+        let roomId = dmTarget;
+        if (dmTarget.startsWith("@")) {
           const dm = client.getRooms().find((r) => {
             const members = r.getJoinedMembers().map((m) => m.userId);
             return (
               members.length === 2 &&
-              members.includes(target) &&
+              members.includes(dmTarget) &&
               members.includes(account.userId)
             );
           });
           if (dm) roomId = dm.roomId;
           else {
             const created = await client.createRoom({
-              invite: [target],
+              invite: [dmTarget],
               is_direct: true,
             });
             roomId = created.room_id;
           }
         }
-        log({ kind: "dm", userId: target, roomId });
+        log({ kind: "dm", userId: dmTarget, roomId });
         return { ok: true, roomId };
       }
       case "SEND": {
@@ -2240,15 +2262,18 @@ async function handleLine(line) {
         // legacy-only peer is NOT detected — the fallback fires on
         // RTC *setup* failure only; an RTC call to a peer that
         // never joins still rings 180 s and times out.
+        let rtcError = null;
         if (!legacy) {
           try {
             const call = await startRtcCall(roomId, video);
             return { ok: true, ...callView(call) };
           } catch (e) {
-            log({ kind: "rtc-fallback", roomId, error: String(e?.message || e) });
+            rtcError = String(e?.message || e);
+            log({ kind: "rtc-fallback", roomId, error: rtcError });
           }
         }
         const call = await startCall(roomId, video);
+        if (rtcError) call.rtcError = rtcError;
         return { ok: true, ...callView(call) };
       }
       case "ANSWER": {
