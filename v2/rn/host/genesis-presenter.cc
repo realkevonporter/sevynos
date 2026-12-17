@@ -184,6 +184,7 @@ const char* kTexFragmentShader =
     "uniform float u_linear;\n"
     "uniform vec4 u_rect;\n"
     "uniform float u_radius;\n"
+    "uniform vec2 u_blur_step;\n"
     "vec3 srgbToLin(vec3 c) {\n"
     "  vec3 lo = c / 12.92;\n"
     "  vec3 hi = pow((c + 0.055) / 1.055, vec3(2.4));\n"
@@ -210,10 +211,23 @@ const char* kTexFragmentMain =
     "  } else if (u_mode < 2.5) {\n"
     "    vec3 cov = texture2D(u_tex, v_uv).rgb;\n"
     "    gl_FragColor = vec4(cov * clip, 1.0);\n"
-    "  } else {\n"
+    "  } else if (u_mode < 3.5) {\n"
     "    vec3 cov = texture2D(u_tex, v_uv).rgb;\n"
     "    vec3 rgb = u_linear > 0.5 ? srgbToLin(u_tint.rgb) : u_tint.rgb;\n"
     "    gl_FragColor = vec4(rgb * cov * clip, 1.0);\n"
+    "  } else {\n"
+    // Mode 4: backdrop blur (expo-blur). u_tex holds a copy of
+    // the frame so far; 5x5 taps at u_blur_step spacing, tint
+    // mixed over. Alpha is the mask alone — the blurred
+    // backdrop REPLACES what is under it (Crew privacy).
+    "    vec3 acc = vec3(0.0);\n"
+    "    for (int i = -2; i <= 2; i++)\n"
+    "      for (int j = -2; j <= 2; j++)\n"
+    "        acc += texture2D(u_tex, v_uv + vec2(float(i), float(j)) * u_blur_step).rgb;\n"
+    "    acc /= 25.0;\n"
+    "    vec3 tint = u_linear > 0.5 ? srgbToLin(u_tint.rgb) : u_tint.rgb;\n"
+    "    float mask = u_radius > 0.0 ? roundedCov(v_pos, u_rect, u_radius) : 1.0;\n"
+    "    gl_FragColor = vec4(mix(acc, tint, u_tint.a), mask * clip);\n"
     "  }\n"
     "}\n";
 
@@ -528,6 +542,7 @@ bool GenesisPresenter::initGl() {
   texLinear_ = glGetUniformLocation(progTex_, "u_linear");
   texRect_ = glGetUniformLocation(progTex_, "u_rect");
   texRadius_ = glGetUniformLocation(progTex_, "u_radius");
+  texBlurStep_ = glGetUniformLocation(progTex_, "u_blur_step");
   rectClipRect_ = glGetUniformLocation(progRect_, "u_clipRect");
   rectClipRadius_ = glGetUniformLocation(progRect_, "u_clipRadius");
   rectClipCount_ = glGetUniformLocation(progRect_, "u_clipCount");
@@ -676,6 +691,10 @@ void GenesisPresenter::shutdown() {
   if (liveTex_) {
     glDeleteTextures(1, &liveTex_);
     liveTex_ = 0;
+  }
+  if (blurTex_) {
+    glDeleteTextures(1, &blurTex_);
+    blurTex_ = 0;
   }
   if (atlasTex_) {
     glDeleteTextures(1, &atlasTex_);
@@ -1423,6 +1442,56 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
         // allow-list); an illegal name or no frame yet draws
         // nothing, like the CPU painter.
         drawLiveQuad(op, textSource.liveWebPixels(op.asset), proj);
+        break;
+      }
+      case DrawOp::Kind::BackdropBlur: {
+        // expo-blur BlurView: copy the frame so far and redraw
+        // the rect sampling it blurred (tex mode 4). The copy is
+        // whole-frame so taps near the rect edge read real
+        // neighbours. If the copy cannot be made the tint rect
+        // still paints at full alpha — obscuring is the contract
+        // (Crew privacy), transparency is never the fallback.
+        if (!blurTex_) {
+          glGenTextures(1, &blurTex_);
+          glBindTexture(GL_TEXTURE_2D, blurTex_);
+          glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+          glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+          glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+          glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        } else {
+          glBindTexture(GL_TEXTURE_2D, blurTex_);
+        }
+        glDisable(GL_SCISSOR_TEST);
+        glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 0, 0, width_,
+                         height_, 0);
+        glUseProgram(progTex_);
+        glUniformMatrix4fv(texProj_, 1, GL_FALSE, proj);
+        float cr = 0, cg = 0, cb = 0, ca = 0;
+        rgba01(op.color, cr, cg, cb, ca);
+        glUniform4f(texTint_, cr, cg, cb, ca);
+        glUniform1f(texMode_, 4.0f);
+        glUniform4f(texRect_, op.x, op.y, op.w, op.h);
+        glUniform1f(texRadius_, clampRadius(op.radius, op.w, op.h));
+        float step = std::max(1.0f, op.blurRadius * 0.5f);
+        glUniform2f(texBlurStep_, step / (float)width_,
+                    step / (float)height_);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, blurTex_);
+        applyClip();
+        glBindBuffer(GL_ARRAY_BUFFER, vbo_);
+        glEnableVertexAttribArray((GLuint)texPos_);
+        glVertexAttribPointer((GLuint)texPos_, 2, GL_FLOAT, GL_FALSE,
+                              4 * sizeof(float), (void*)0);
+        glEnableVertexAttribArray((GLuint)texUv_);
+        glVertexAttribPointer((GLuint)texUv_, 2, GL_FLOAT, GL_FALSE,
+                              4 * sizeof(float), (void*)(2 * sizeof(float)));
+        // Texture v=0 is the framebuffer bottom; op y is y-down.
+        drawQuad(op.x, op.y, op.x + op.w, op.y + op.h,
+                 op.x / (float)width_, 1.0f - op.y / (float)height_,
+                 (op.x + op.w) / (float)width_,
+                 1.0f - (op.y + op.h) / (float)height_);
+        glDisableVertexAttribArray((GLuint)texPos_);
+        glDisableVertexAttribArray((GLuint)texUv_);
         break;
       }
       case DrawOp::Kind::PushClip: {

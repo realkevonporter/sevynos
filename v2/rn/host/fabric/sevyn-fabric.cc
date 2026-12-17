@@ -77,6 +77,7 @@
 #include "sevyn-event-beat.h"
 #include "sevyn-frame-clock.h"
 #include "sevyn-image-manager.h"
+#include "sevyn-blur-view.h"
 #include "sevyn-map-view.h"
 #include "sevyn-scheduler-delegate.h"
 #include "sevyn-text-input.h"
@@ -126,6 +127,9 @@ facebook::react::ComponentDescriptorRegistry::Shared makeRegistry(
   // Sevyn Maps S3: the native MapView descriptor (name
   // "SevynMapView" — JS uiViewClassName == registry name).
   providerRegistry.add(concreteComponentDescriptorProvider<SevynMapComponentDescriptor>());
+  // expo-blur: the native BlurView descriptor (name
+  // "SevynBlurView" — JS uiViewClassName == registry name).
+  providerRegistry.add(concreteComponentDescriptorProvider<SevynBlurComponentDescriptor>());
   // Sevyn Browser: the native WebView descriptor (name
   // "SevynWebView" — JS uiViewClassName == registry name).
   providerRegistry.add(concreteComponentDescriptorProvider<SevynWebComponentDescriptor>());

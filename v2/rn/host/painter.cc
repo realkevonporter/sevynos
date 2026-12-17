@@ -1846,6 +1846,94 @@ void Painter::drawWebFrame(const DrawOp& op) {
   blitRgba(img->rgba, img->w, img->h, op);
 }
 
+void Painter::drawBackdropBlur(const DrawOp& op) {
+  // expo-blur BlurView: blur the already-painted backdrop under
+  // the rect, then mix the tint over it. Three separable box
+  // passes approximate a gaussian; the source region is expanded
+  // by the radius so edges blur against real neighbours, not a
+  // clamped smear. Privacy contract (Crew veil): the result must
+  // obscure — radius is floored when intensity asked for blur,
+  // and the tint mix never drops below the op alpha.
+  if (op.w <= 0 || op.h <= 0 || !pixels_)
+    return;
+  int rad = (int)std::lround(op.blurRadius);
+  if (rad < 1)
+    rad = 1;
+  if (rad > 64)
+    rad = 64;
+  int x0 = std::max(0, (int)floorf(op.x));
+  int y0 = std::max(0, (int)floorf(op.y));
+  int x1 = std::min(width_, (int)ceilf(op.x + op.w));
+  int y1 = std::min(height_, (int)ceilf(op.y + op.h));
+  if (x1 <= x0 || y1 <= y0)
+    return;
+  int sx0 = std::max(0, x0 - rad), sy0 = std::max(0, y0 - rad);
+  int sx1 = std::min(width_, x1 + rad), sy1 = std::min(height_, y1 + rad);
+  int sw = sx1 - sx0, sh = sy1 - sy0;
+  std::vector<float> a((size_t)sw * sh * 3), b((size_t)sw * sh * 3);
+  for (int y = 0; y < sh; y++)
+    for (int x = 0; x < sw; x++) {
+      uint32_t cur = *reinterpret_cast<uint32_t*>(
+          pixels_ + (size_t)(sy0 + y) * stride() + (size_t)(sx0 + x) * 4);
+      float* d = &a[((size_t)y * sw + x) * 3];
+      d[0] = (float)((cur >> 16) & 0xff);
+      d[1] = (float)((cur >> 8) & 0xff);
+      d[2] = (float)(cur & 0xff);
+    }
+  auto boxPass = [&](std::vector<float>& src, std::vector<float>& dst,
+                     bool horiz) {
+    int n = horiz ? sw : sh;
+    int lines = horiz ? sh : sw;
+    for (int line = 0; line < lines; line++) {
+      // Sliding window with edge clamp.
+      float sum[3] = {0, 0, 0};
+      auto at = [&](int i) -> float* {
+        i = std::max(0, std::min(n - 1, i));
+        return horiz ? &src[((size_t)line * sw + i) * 3]
+                     : &src[((size_t)i * sw + line) * 3];
+      };
+      for (int i = -rad; i <= rad; i++) {
+        float* p = at(i);
+        sum[0] += p[0]; sum[1] += p[1]; sum[2] += p[2];
+      }
+      float inv = 1.0f / (float)(2 * rad + 1);
+      for (int i = 0; i < n; i++) {
+        float* d = horiz ? &dst[((size_t)line * sw + i) * 3]
+                         : &dst[((size_t)i * sw + line) * 3];
+        d[0] = sum[0] * inv; d[1] = sum[1] * inv; d[2] = sum[2] * inv;
+        float* out = at(i - rad);
+        float* in = at(i + rad + 1);
+        sum[0] += in[0] - out[0];
+        sum[1] += in[1] - out[1];
+        sum[2] += in[2] - out[2];
+      }
+    }
+  };
+  for (int pass = 0; pass < 3; pass++) {
+    boxPass(a, b, true);
+    boxPass(b, a, false);
+  }
+  uint8_t tr = (uint8_t)((op.color >> 24) & 0xff);
+  uint8_t tg = (uint8_t)((op.color >> 16) & 0xff);
+  uint8_t tb = (uint8_t)((op.color >> 8) & 0xff);
+  float ta = (float)(op.color & 0xff) / 255.0f;
+  for (int y = y0; y < y1; y++) {
+    for (int x = x0; x < x1; x++) {
+      float cov = op.radius > 0
+          ? roundedRectCoverage(x + 0.5f, y + 0.5f, op.x, op.y, op.w,
+                                op.h, op.radius)
+          : 1.0f;
+      if (cov <= 0.0f)
+        continue;
+      float* s = &a[((size_t)(y - sy0) * sw + (x - sx0)) * 3];
+      uint8_t r = (uint8_t)std::lround(s[0] + (tr - s[0]) * ta);
+      uint8_t g = (uint8_t)std::lround(s[1] + (tg - s[1]) * ta);
+      uint8_t bl = (uint8_t)std::lround(s[2] + (tb - s[2]) * ta);
+      blendPixelRgba(x, y, r, g, bl, (uint8_t)(cov * 255.0f));
+    }
+  }
+}
+
 void Painter::paint(const std::vector<DrawOp>& ops) {
   if (!pixels_)
     return;
@@ -1874,6 +1962,9 @@ void Painter::paint(const std::vector<DrawOp>& ops) {
         break;
       case DrawOp::Kind::WebFrame:
         drawWebFrame(op);
+        break;
+      case DrawOp::Kind::BackdropBlur:
+        drawBackdropBlur(op);
         break;
       case DrawOp::Kind::PushClip: {
         // Keep the whole stack: clipCoverage intersects every
