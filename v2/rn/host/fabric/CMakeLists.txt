@@ -655,6 +655,7 @@ add_library(sevyn_fabric STATIC
   ../third_party/webpdec-impl.cc
   sevyn-http-fetch.cc
   sevyn-map-backend.cc
+  sevyn-blur-view.cc
   sevyn-map-view.cc
   sevyn-web-view.cc
 )

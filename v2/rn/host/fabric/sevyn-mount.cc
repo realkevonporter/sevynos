@@ -23,6 +23,7 @@
 
 #include "common.h"
 #include "sevyn-image-manager.h"
+#include "sevyn-blur-view.h"
 #include "sevyn-map-view.h"
 #include "sevyn-web-view.h"
 #include "sevyn-text-input.h"
@@ -1219,6 +1220,38 @@ void SevynMount::emitNode(
             (double)op.w, (double)op.h);
         ops.push_back(op);
       }
+    }
+    // expo-blur BlurView: one BackdropBlur op over everything
+    // painted so far under this rect; children recurse below and
+    // stay sharp. Intensity 0..100 maps to radius + tint alpha;
+    // tint light/dark/default picks the tint colour. The Crew
+    // veil (intensity 55) lands ~19px radius + ~50% tint —
+    // content unreadable, which is the privacy contract.
+    if (isBlurViewComponentName(view.componentName) &&
+        frame.size.width > 0 && frame.size.height > 0) {
+      auto* blurProps =
+          dynamic_cast<const SevynBlurProps*>(view.props.get());
+      double intensity = blurProps != nullptr ? blurProps->intensity : 50.0;
+      if (intensity < 0)
+        intensity = 0;
+      if (intensity > 100)
+        intensity = 100;
+      std::string tint =
+          blurProps != nullptr ? blurProps->tint : std::string{"default"};
+      bool dark = tint.find("dark") != std::string::npos;
+      uint32_t alpha =
+          (uint32_t)std::lround(255.0 * (0.20 + 0.50 * intensity / 100.0));
+      sevyn::DrawOp op;
+      op.kind = sevyn::DrawOp::Kind::BackdropBlur;
+      op.x = absX;
+      op.y = absY;
+      op.w = (float)frame.size.width;
+      op.h = (float)frame.size.height;
+      op.radius = radius;
+      op.blurRadius = (float)(2.0 + intensity * 0.32);
+      op.color = (dark ? 0x00000000u : 0xffffff00u) | alpha;
+      op.nodeId = isPressable(view) ? (int)view.tag : -1;
+      ops.push_back(op);
     }
   }
 

@@ -22,7 +22,8 @@ struct DrawOp {
     LiveImage,
     LiveVideoImage,
     MapFrame,
-    WebFrame
+    WebFrame,
+    BackdropBlur
   };
   Kind kind = Kind::Rect;
   // Rect / clip / image box.
@@ -134,6 +135,13 @@ struct DrawOp {
   // (a browser viewport is whatever Yoga laid out).
   // Hit-test id: the renderer tags pressable rects/texts so a pointer
   // event can be routed back to the JS node. -1 = not pressable.
+  // BackdropBlur: blur what is already painted under the rect
+  // (expo-blur BlurView — Crew privacy veil, frosted chrome).
+  // color is the tint (rgb + mix alpha), radius the corner radius,
+  // blurRadius the blur sigma-ish radius in px. Painters MUST
+  // obscure: a backdrop that cannot be sampled falls back to the
+  // tint at full alpha, never to transparency.
+  float blurRadius = 0;
   int nodeId = -1;
 };
 

@@ -193,7 +193,8 @@ inline bool opsEqual(const DrawOp& a, const DrawOp& b) {
       a.lineHeight != b.lineHeight ||
       a.letterSpacing != b.letterSpacing || a.fontMono != b.fontMono ||
       a.fontFamily != b.fontFamily || a.align != b.align ||
-      a.asset != b.asset || a.cover != b.cover)
+      a.asset != b.asset || a.cover != b.cover ||
+      a.blurRadius != b.blurRadius)
     return false;
   if (a.gradientStops.size() != b.gradientStops.size())
     return false;
@@ -525,6 +526,8 @@ class GenesisPresenter {
   int rectGradStops_ = -1, rectGradPos_ = -1;
   int texProj_ = -1, texTint_ = -1, texMode_ = -1;
   int texRect_ = -1, texRadius_ = -1;
+  int texBlurStep_ = -1;
+  uint32_t blurTex_ = 0;
   // Rounded-clip uniforms (both programs): up to kMaxRoundedClips
   // rounded clips as SDF coverage; square clips ride the scissor.
   static constexpr int kMaxRoundedClips = 8;

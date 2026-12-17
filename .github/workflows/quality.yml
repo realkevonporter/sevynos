@@ -250,6 +250,17 @@ jobs:
           v2/rn/host/common.cc v2/rn/host/test-painter-gradient.cc
           $(pkg-config --libs freetype2 libpng) -lpthread &&
           /tmp/test-painter-gradient
+      # BackdropBlur (Crew veil, 2026-12-17): CPU painter proof
+      # that blurred detail collapses to unreadable contrast.
+      - name: Compile + run the painter blur test (CPU pixels)
+        run: >-
+          g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host
+          $(pkg-config --cflags freetype2 libpng)
+          -o /tmp/test-painter-blur
+          v2/rn/host/painter.cc v2/rn/host/font-registry.cc
+          v2/rn/host/common.cc v2/rn/host/test-painter-blur.cc
+          $(pkg-config --libs freetype2 libpng) -lpthread &&
+          /tmp/test-painter-blur
       - name: Compile + run the presenter gradient test (GPU pixels)
         run: >-
           g++ -O2 -std=c++17 -Wall -Wextra -DSEVYN_HAVE_EGL=1

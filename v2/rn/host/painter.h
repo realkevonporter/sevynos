@@ -195,6 +195,7 @@ class Painter {
   void drawLiveVideoImage(const DrawOp& op);
   void drawMapFrame(const DrawOp& op);
   void drawWebFrame(const DrawOp& op);
+  void drawBackdropBlur(const DrawOp& op);
   // Bilinear blit of an in-memory RGBA buffer into the op's box
   // (premultiplied-alpha interpolation, same as drawImage). Shared
   // by the cached-image path and the live-frame path so the two
