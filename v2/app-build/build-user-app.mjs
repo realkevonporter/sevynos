@@ -101,6 +101,7 @@ const KNOWN_PERMISSIONS = new Set([
   "status.read",
   "cli.exec",
   "camera",
+  "microphone",
   "browser",
   "notifications",
 ]);
