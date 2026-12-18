@@ -122,7 +122,7 @@ class SevynMount {
   // stopped, SHM unlinked, frame id freed).
   void apply(const facebook::react::ShadowViewMutation::List& mutations);
 
-  // W5: an animated override for one mounted view — the values the
+  // W5 + opacity/transform: an animated override for one mounted view — the values the
   // native Animated backend delivers through the sync-update path
   // (schedulerShouldSynchronouslyUpdateViewOnUIThread), which the
   // shadow tree never sees. backgroundColor is the packed int32 ARGB
@@ -134,11 +134,31 @@ class SevynMount {
   // Update/Delete in apply() clear the override for that tag (the new
   // props win; the commit hook re-applies animated values on React
   // commits).
+  // One packed transform operation (translate/scale/rotate/skew),
+  // unresolved: percent translates need the frame size, which only
+  // emitNode knows. Angles are radians (the packed form).
+  struct AnimatedTransformOp {
+    enum class Kind { Translate, Scale, Rotate, Skew, Matrix } kind =
+        Kind::Translate;
+    float x = 0, y = 0; // translate px / scale factors / skew radians
+    bool xPercent = false, yPercent = false;
+    float angle = 0; // rotateZ radians
+    sevyn::Affine matrix; // Kind::Matrix (already resolved)
+  };
   struct AnimatedOverride {
     bool hasBackgroundColor = false;
     uint32_t backgroundColor = 0; // 0xRRGGBBAA (DrawOp colour)
     bool hasBorderRadius = false;
     float borderRadius = 0;
+    bool hasOpacity = false;
+    float opacity = 1;
+    bool hasTransform = false;
+    std::vector<AnimatedTransformOp> transformOps;
+    // transformOrigin packed alongside (percent of frame or px,
+    // per axis); unset = RN default (centre).
+    bool hasTransformOrigin = false;
+    float originX = 50, originY = 50;
+    bool originXPercent = true, originYPercent = true;
   };
   void setAnimatedOverride(
       facebook::react::Tag tag, const AnimatedOverride& override);
@@ -220,7 +240,22 @@ class SevynMount {
       facebook::react::Tag tag,
       std::vector<sevyn::DrawOp>& ops,
       float offsetX,
-      float offsetY) const;
+      float offsetY,
+      float inheritedOpacity = 1,
+      sevyn::Affine inheritedTransform = sevyn::Affine{}) const;
+  // This node's effective opacity / transform: static props
+  // (BaseViewProps::opacity / resolveTransform) with the animated
+  // override winning per-prop, composed under the inherited values.
+  // absX/absY is the node's absolute layout origin (the transform
+  // acts about the frame centre / transformOrigin there).
+  void nodeOpacityTransform(
+      const facebook::react::ShadowView& view,
+      float absX,
+      float absY,
+      float inheritedOpacity,
+      const sevyn::Affine& inheritedTransform,
+      float& opacityOut,
+      sevyn::Affine& transformOut) const;
 
   // Emit a TextInput's own ops (W6): the text (session text when a
   // session exists, else the shadow state's text), the placeholder
@@ -323,7 +358,8 @@ class SevynMount {
       float x,
       float y,
       float offsetX,
-      float offsetY) const;
+      float offsetY,
+      sevyn::Affine inheritedTransform = sevyn::Affine{}) const;
 
   std::unordered_map<facebook::react::Tag, MountedView> views_;
   // W5: per-tag animated overrides (see setAnimatedOverride). Applied

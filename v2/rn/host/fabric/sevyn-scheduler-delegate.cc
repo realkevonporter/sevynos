@@ -2,7 +2,10 @@
 // for the pull discipline: only schedulerShouldRenderTransactions pulls).
 #include "sevyn-scheduler-delegate.h"
 
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <vector>
 
 #include <react/renderer/mounting/MountingCoordinator.h>
 #include <react/renderer/mounting/MountingTransaction.h>
@@ -48,6 +51,106 @@ const facebook::react::ShadowView& mutationView(
   return mutation.newChildShadowView;
 }
 
+// Packed animated value -> float. Numbers pass through; strings
+// carry units ("50%" percent translate, "45deg"/"1rad" rotate from
+// string interpolations). `percent` reports a % suffix.
+bool packedFloat(const folly::dynamic& v, float& out, bool& percent) {
+  percent = false;
+  if (v.isNumber()) {
+    out = (float)v.asDouble();
+    return std::isfinite(out);
+  }
+  if (!v.isString())
+    return false;
+  const std::string str = v.asString();
+  char* end = nullptr;
+  double n = std::strtod(str.c_str(), &end);
+  if (end == str.c_str() || !std::isfinite(n))
+    return false;
+  std::string suffix = end;
+  if (suffix == "%") {
+    percent = true;
+  } else if (suffix == "deg") {
+    n = n * 3.14159265358979 / 180.0; // to radians (packed form)
+  } else if (!suffix.empty() && suffix != "rad" && suffix != "px") {
+    return false;
+  }
+  out = (float)n;
+  return true;
+}
+
+// Packed transform: [{translateX: n|"50%"}, {scale: n}, {scaleX: n},
+// {rotateZ: radians|"45deg"}, {skewX: radians}, {matrix: [16]}]
+// (TransformUtils::updateTransformProps). rotateX/rotateY/perspective
+// have no 2D affine form and are skipped (named in the log via the
+// caller's dropped flag). False only when the value is not an array.
+bool parsePackedTransform(const folly::dynamic& v,
+                          SevynMount::AnimatedOverride& override,
+                          bool& dropped3d) {
+  if (!v.isArray())
+    return false;
+  using Op = SevynMount::AnimatedTransformOp;
+  for (const auto& entry : v) {
+    if (!entry.isObject())
+      continue;
+    for (const auto& item : entry.items()) {
+      const std::string key = item.first.asString();
+      const folly::dynamic& val = item.second;
+      float n = 0;
+      bool pct = false;
+      Op op;
+      if (key == "translateX" && packedFloat(val, n, pct)) {
+        op.kind = Op::Kind::Translate; op.x = n; op.xPercent = pct;
+      } else if (key == "translateY" && packedFloat(val, n, pct)) {
+        op.kind = Op::Kind::Translate; op.y = n; op.yPercent = pct;
+      } else if (key == "scale" && packedFloat(val, n, pct)) {
+        op.kind = Op::Kind::Scale; op.x = n; op.y = n;
+      } else if (key == "scaleX" && packedFloat(val, n, pct)) {
+        op.kind = Op::Kind::Scale; op.x = n; op.y = 1;
+      } else if (key == "scaleY" && packedFloat(val, n, pct)) {
+        op.kind = Op::Kind::Scale; op.x = 1; op.y = n;
+      } else if ((key == "rotate" || key == "rotateZ") &&
+                 packedFloat(val, n, pct)) {
+        op.kind = Op::Kind::Rotate; op.angle = n;
+      } else if (key == "skewX" && packedFloat(val, n, pct)) {
+        op.kind = Op::Kind::Skew; op.x = n;
+      } else if (key == "skewY" && packedFloat(val, n, pct)) {
+        op.kind = Op::Kind::Skew; op.y = n;
+      } else if (key == "matrix" && val.isArray()) {
+        // 16 = column-major 4x4 (Transform::operator dynamic);
+        // 6 = [a b c d tx ty]. Anything else is dropped.
+        std::vector<float> m;
+        for (const auto& e : val) {
+          float f = 0; bool p2 = false;
+          if (!packedFloat(e, f, p2)) { m.clear(); break; }
+          m.push_back(f);
+        }
+        if (m.size() == 16) {
+          op.kind = Op::Kind::Matrix;
+          op.matrix.a = m[0]; op.matrix.b = m[1];
+          op.matrix.c = m[4]; op.matrix.d = m[5];
+          op.matrix.tx = m[12]; op.matrix.ty = m[13];
+        } else if (m.size() == 6) {
+          op.kind = Op::Kind::Matrix;
+          op.matrix.a = m[0]; op.matrix.b = m[1];
+          op.matrix.c = m[2]; op.matrix.d = m[3];
+          op.matrix.tx = m[4]; op.matrix.ty = m[5];
+        } else {
+          dropped3d = true;
+          continue;
+        }
+      } else {
+        // rotateX / rotateY / perspective / translateZ / scaleZ:
+        // no 2D form — visible in the log, never silent.
+        dropped3d = true;
+        continue;
+      }
+      override.transformOps.push_back(op);
+    }
+  }
+  override.hasTransform = true;
+  return true;
+}
 } // namespace
 
 SevynSchedulerDelegate::SevynSchedulerDelegate(
@@ -223,13 +326,14 @@ void SevynSchedulerDelegate::schedulerShouldSynchronouslyUpdateViewOnUIThread(
   // UIManager forwards them here via the Scheduler — the shadow tree
   // never sees them, so they land as per-tag overrides in the mount
   // and the mount re-presents immediately. Expressible in the current
-  // DrawOp vocabulary: backgroundColor (packed int32 ARGB) and
+  // DrawOp vocabulary: backgroundColor (packed int32 ARGB),
   // borderRadius (packed double; per-corner keys fall back to the
-  // top-left corner, the only radius the mount's rect op carries).
-  // NOT expressible: opacity and transform — DrawOp has no opacity or
-  // transform field, so those props are dropped here (a painter +
-  // DrawOp follow-up) and the log line names them so a dropped prop
-  // is visible, not silent.
+  // top-left corner, the only radius the mount's rect op carries),
+  // opacity (packed double) and transform (packed operation array —
+  // translate/scale/rotateZ/skew/matrix; the mount composes it
+  // about the frame centre under ancestors and stamps the inherited
+  // opacity+affine on every subtree op). Only 3D entries
+  // (rotateX/Y, perspective) drop, named in the log.
   if (!mount_ || !present_)
     return;
   SevynMount::AnimatedOverride override;
@@ -260,8 +364,49 @@ void SevynSchedulerDelegate::schedulerShouldSynchronouslyUpdateViewOnUIThread(
           override.borderRadius = (float)value.asDouble();
           haveOverride = true;
         }
-      } else if (key == "opacity" || key == "transform") {
-        dropped = true;
+      } else if (key == "opacity") {
+        float n = 0;
+        bool pct = false;
+        if (packedFloat(value, n, pct)) {
+          override.hasOpacity = true;
+          override.opacity = n;
+          haveOverride = true;
+        }
+      } else if (key == "transform") {
+        if (parsePackedTransform(value, override, dropped))
+          haveOverride = true;
+      } else if (key == "transformOrigin" && value.isArray()) {
+        // [{value, unit}, {value, unit}, z] (packTransformOrigin).
+        size_t axis = 0;
+        for (const auto& entry : value) {
+          if (axis > 1)
+            break;
+          float n = 0;
+          bool pct = false;
+          if (entry.isObject()) {
+            for (const auto& item : entry.items()) {
+              if (item.first.asString() == "value")
+                packedFloat(item.second, n, pct);
+              if (item.first.asString() == "unit" &&
+                  item.second.isString())
+                pct = item.second.asString() == "percent";
+            }
+          } else {
+            packedFloat(entry, n, pct);
+          }
+          if (axis == 0) {
+            override.originX = n;
+            override.originXPercent = pct;
+          } else {
+            override.originY = n;
+            override.originYPercent = pct;
+          }
+          axis++;
+        }
+        if (axis > 0) {
+          override.hasTransformOrigin = true;
+          haveOverride = true;
+        }
       }
     }
   }
@@ -281,11 +426,28 @@ void SevynSchedulerDelegate::schedulerShouldSynchronouslyUpdateViewOnUIThread(
         (override.backgroundColor >> 16) & 0xff,
         (override.backgroundColor >> 8) & 0xff);
   }
+  // Transform summary for the probe log: net translate + x-scale of
+  // the packed ops (exact for the common translate/scale/rotate
+  // lists; the mount's composition is the real value).
+  double tx = 0, ty = 0, scale = 1, rotate = 0;
+  for (const auto& op : override.transformOps) {
+    using Kind = SevynMount::AnimatedTransformOp::Kind;
+    if (op.kind == Kind::Translate && !op.xPercent && !op.yPercent) {
+      tx += op.x;
+      ty += op.y;
+    } else if (op.kind == Kind::Scale) {
+      scale *= op.x;
+    } else if (op.kind == Kind::Rotate) {
+      rotate += op.angle;
+    }
+  }
   logLine(
-      "SEVYN_FABRIC_SYNC_UPDATE tag=%d color=%s radius=%.1f%s", (int)tag,
-      override.hasBackgroundColor ? colorBuf : "-",
+      "SEVYN_FABRIC_SYNC_UPDATE tag=%d color=%s radius=%.1f "
+      "opacity=%.3f tx=%.1f ty=%.1f scale=%.3f rotate=%.3f%s",
+      (int)tag, override.hasBackgroundColor ? colorBuf : "-",
       override.hasBorderRadius ? (double)override.borderRadius : -1.0,
-      dropped ? " dropped=opacity/transform" : "");
+      override.hasOpacity ? (double)override.opacity : -1.0, tx, ty,
+      scale, rotate, dropped ? " dropped=3d-transform" : "");
 }
 
 void SevynSchedulerDelegate::schedulerDidUpdateShadowTree(

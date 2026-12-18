@@ -24,6 +24,14 @@
 // library look like only the Camera tile existed. `onEndReached` is
 // driven from ScrollView's onScroll so paginated grids can load the
 // next page.
+//
+// Scroll behaviour (Tokrah chat, 2026-12-18): the ref is forwarded
+// and exposes scrollToEnd/scrollToOffset/scrollToIndex/scrollToItem;
+// maintainVisibleContentPosition pins the bottom on new messages
+// when the user is at/near it and preserves position across history
+// prepends; alignItemsAtEnd, initialScrollIndex and inverted are
+// honored. All of it lives in list-scroll.js, shared with the
+// reconciler FlatList so the two lists can never disagree.
 const React = require("react");
 
 // Fabric (Tokrah launch, throw #10): render the vendored component,
@@ -33,19 +41,17 @@ const React = require("react");
 // getter callback for component `View` must be a function".
 // Bare "react-native" resolves per-mode (vendored 0.88.1 in Fabric,
 // the shim in reconciler mode), so this stays correct in both.
-const { ScrollView, View } = require("react-native");
+const RN = require("react-native");
+const { ScrollView, View } = RN;
+const {
+  useListScroll,
+  listScrollViewProps,
+  renderComponentProp,
+  withItemLayout,
+  forwardRefCompat,
+} = require("./list-scroll.js");
 
-// ListHeader/Footer/EmptyComponent may be a component type OR an
-// already-created element (FlatList accepts both): an element must be
-// rendered as-is — createElement() on it makes the element the TYPE,
-// which throws React #130 (an element-shaped object as a type).
-function renderComponentProp(comp) {
-  if (comp == null) return null;
-  if (typeof comp === "object" && comp.$$typeof != null) return comp;
-  return React.createElement(comp);
-}
-
-function LegendList(props) {
+function renderLegendList(props, ref) {
   const data = (props && props.data) || [];
   const renderItem = props && props.renderItem;
   const keyExtractor = (props && props.keyExtractor) || ((item, i) => String(i));
@@ -56,13 +62,41 @@ function LegendList(props) {
     !props.horizontal
       ? Math.floor(props.numColumns)
       : 1;
+  const inverted = !!(props && props.inverted);
+  const keys = data.map((item, index) => String(keyExtractor(item, index)));
+
+  const scroll = useListScroll(props, {
+    ref: ref || (props && props.ref),
+    dataLength: data.length,
+    keys,
+    // Reconciler mode only: the shim's ScrollView ref is a raw
+    // renderer instance with no scrollTo method, so scrolling
+    // goes through the renderer. Fabric's vendored react-native
+    // has no __sevynRenderer and its ScrollView scrolls itself.
+    rendererScrollTo:
+      RN.__sevynRenderer && RN.__sevynRenderer.scrollTo
+        ? RN.__sevynRenderer.scrollTo
+        : null,
+  });
+
+  // Inverted: data[0] sits at the visual bottom, so render in
+  // reverse data order (list-scroll.js owns the scroll semantics).
+  const entries = data.map((item, index) => ({ item, index }));
+  if (inverted) entries.reverse();
 
   const rendered = renderItem
-    ? data.map((item, index) =>
+    ? entries.map(({ item, index }) =>
         React.createElement(
           React.Fragment,
-          { key: keyExtractor(item, index) },
-          renderItem({ item, index, separators: {} }),
+          { key: keys[index] },
+          // Grid rows record their own offset; an item's onLayout
+          // inside a row is row-relative and would overwrite it.
+          numColumns > 1
+            ? renderItem({ item, index, separators: {} })
+            : withItemLayout(
+                renderItem({ item, index, separators: {} }),
+                scroll.itemLayoutHandler([index]),
+              ),
         ),
       )
     : [];
@@ -71,12 +105,14 @@ function LegendList(props) {
   if (numColumns > 1) {
     items = [];
     for (let start = 0; start < rendered.length; start += numColumns) {
+      const rowEntries = entries.slice(start, start + numColumns);
       items.push(
         React.createElement(
           View,
           {
             key: "legend-row-" + start,
             style: [{ flexDirection: "row" }, props && props.columnWrapperStyle],
+            onLayout: scroll.itemLayoutHandler(rowEntries.map((entry) => entry.index)),
           },
           rendered.slice(start, start + numColumns),
         ),
@@ -109,91 +145,19 @@ function LegendList(props) {
         )
       : null;
 
-  const stateRef = React.useRef({
-    endReachedForLength: -1,
-    metrics: { offset: 0, layout: 0, content: 0 },
-  });
-  const metricsRef = {
-    get current() {
-      return stateRef.current.metrics;
-    },
-  };
-  const horizontal = !!(props && props.horizontal);
-  const maybeEndReached = () => {
-    if (!props || typeof props.onEndReached !== "function") return;
-    const { offset, layout, content } = metricsRef.current;
-    if (![offset, layout, content].every(Number.isFinite)) return;
-    if (content <= 0 || layout <= 0) return;
-    const threshold =
-      Number.isFinite(props.onEndReachedThreshold) && props.onEndReachedThreshold >= 0
-        ? props.onEndReachedThreshold
-        : 0.5;
-    const distanceFromEnd = content - (offset + layout);
-    if (distanceFromEnd > layout * threshold) return;
-    if (stateRef.current.endReachedForLength === data.length) return;
-    stateRef.current.endReachedForLength = data.length;
-    props.onEndReached({ distanceFromEnd });
-  };
-  const onScroll = (event) => {
-    if (props && typeof props.onScroll === "function") props.onScroll(event);
-    const native = event && event.nativeEvent;
-    if (!native) return;
-    const axis = horizontal ? "x" : "y";
-    const sizeAxis = horizontal ? "width" : "height";
-    if (native.contentOffset && Number.isFinite(native.contentOffset[axis]))
-      metricsRef.current.offset = native.contentOffset[axis];
-    if (native.layoutMeasurement && Number.isFinite(native.layoutMeasurement[sizeAxis]))
-      metricsRef.current.layout = native.layoutMeasurement[sizeAxis];
-    if (native.contentSize && Number.isFinite(native.contentSize[sizeAxis]))
-      metricsRef.current.content = native.contentSize[sizeAxis];
-    maybeEndReached();
-  };
-  const onLayout = (event) => {
-    if (props && typeof props.onLayout === "function") props.onLayout(event);
-    const layout = event && event.nativeEvent && event.nativeEvent.layout;
-    const size = layout && (horizontal ? layout.width : layout.height);
-    if (Number.isFinite(size)) metricsRef.current.layout = size;
-    maybeEndReached();
-  };
-  const onContentSizeChange = (width, height) => {
-    if (props && typeof props.onContentSizeChange === "function")
-      props.onContentSizeChange(width, height);
-    const size = horizontal ? width : height;
-    if (Number.isFinite(size)) metricsRef.current.content = size;
-    maybeEndReached();
-  };
-  // Data grew while the page still fits the viewport: re-check
-  // with the last known metrics (content size may lag a frame).
-  if (typeof React.useEffect === "function")
-    React.useEffect(() => {
-      maybeEndReached();
-    }, [data.length]);
-
+  // Inverted lists flip header/footer visually (RN renders the
+  // header at the bottom); reversed rendering swaps them to match.
   return React.createElement(
     ScrollView,
-    {
-      style: props && props.style,
-      horizontal: !!(props && props.horizontal),
-      contentContainerStyle: props && props.contentContainerStyle,
-      onScroll,
-      onLayout,
-      onContentSizeChange,
-      onScrollBeginDrag: props && props.onScrollBeginDrag,
-      onScrollEndDrag: props && props.onScrollEndDrag,
-      onMomentumScrollBegin: props && props.onMomentumScrollBegin,
-      onMomentumScrollEnd: props && props.onMomentumScrollEnd,
-      scrollEventThrottle:
-        props && props.scrollEventThrottle != null ? props.scrollEventThrottle : 16,
-      refreshControl: props && props.refreshControl,
-      showsHorizontalScrollIndicator: props && props.showsHorizontalScrollIndicator,
-      showsVerticalScrollIndicator: props && props.showsVerticalScrollIndicator,
-    },
-    header,
+    listScrollViewProps(props, scroll),
+    inverted ? footer : header,
     items,
     empty,
-    footer,
+    inverted ? header : footer,
   );
 }
+
+const LegendList = forwardRefCompat(renderLegendList);
 module.exports = { LegendList, default: LegendList };
 
 // Mark as an ES module (the real package is ESM with a default

@@ -104,7 +104,24 @@ const TurboStub = require("./stub-turbo-module-registry");
 // Reconciler react-native shim: stub the renderer it requires.
 Module._load = function (request, ...args) {
   if (request === "react") return ReactStub;
-  if (request.endsWith("sevyn-renderer.js")) return { render() {} };
+  if (request.endsWith("sevyn-renderer.js"))
+    return {
+      render() {},
+      // Reconciler ScrollView refs are raw instances; the shim
+      // scrolls them through renderer.scrollTo (clamping there).
+      scrollTo(inst, x, y) {
+        // Clamp like the real renderer (content - viewport).
+        inst.scrollX = Math.max(
+          0,
+          Math.min((inst.contentWidth || 0) - (inst.__layoutWidth || 0), x),
+        );
+        inst.scrollY = Math.max(
+          0,
+          Math.min((inst.contentHeight || 0) - (inst.__layoutHeight || 0), y),
+        );
+        (inst.__scrollCalls = inst.__scrollCalls || []).push({ x, y });
+      },
+    };
   return originalLoad.call(this, request, ...args);
 };
 const RNShim = require("./react-native");
@@ -559,6 +576,280 @@ for (const [name, mod] of [
       emptyTypes.some((t) => typeof t === "function"),
     );
   }
+  // -- LegendList chat scroll (2026-12-18): ref forwarded with
+  //    scroll verbs, alignItemsAtEnd + maintainVisibleContent
+  //    Position pin the bottom on mount/append, prepend preserves
+  //    position, scrolled-up append does not yank.
+  {
+    const fakeNode = () => {
+      const calls = [];
+      return { calls, scrollTo: (o) => calls.push(o) };
+    };
+    const itemElements = (tree) => {
+      const out = [];
+      const walk = (node) => {
+        if (Array.isArray(node)) return node.forEach(walk);
+        if (node && typeof node === "object") {
+          if (node.props && node.props.item !== undefined) out.push(node);
+          (node.children || []).forEach(walk);
+        }
+      };
+      walk(tree);
+      return out;
+    };
+    const chatRef = { current: null };
+    const chatInst = makeInstance();
+    const msg = (id) => ({ id });
+    let messages = Array.from({ length: 20 }, (_, i) => msg("m" + (i + 1)));
+    const renderChat = () =>
+      render(chatInst, () =>
+        LegendList({
+          ref: chatRef,
+          data: messages,
+          keyExtractor: (item) => item.id,
+          renderItem: ({ item }) =>
+            ReactStub.createElement(RNStub.View, { item: item.id }),
+          alignItemsAtEnd: true,
+          maintainVisibleContentPosition: { autoscrollToBottomThreshold: 0.2 },
+        }),
+      );
+    let chatTree = renderChat();
+    check(
+      "legend ref exposes scroll verbs",
+      chatRef.current &&
+        typeof chatRef.current.scrollToEnd === "function" &&
+        typeof chatRef.current.scrollToOffset === "function" &&
+        typeof chatRef.current.scrollToIndex === "function",
+    );
+    check(
+      "legend alignItemsAtEnd hugs end",
+      Array.isArray(chatTree.props.contentContainerStyle) &&
+        chatTree.props.contentContainerStyle[1].justifyContent === "flex-end" &&
+        chatTree.props.contentContainerStyle[1].flexGrow === 1,
+    );
+    const chatNode = fakeNode();
+    chatTree.props.ref(chatNode);
+    chatTree.props.onLayout({ nativeEvent: { layout: { width: 400, height: 800 } } });
+    chatTree.props.onContentSizeChange(400, 2000);
+    check(
+      "legend initial mount pins bottom",
+      chatNode.calls.length === 1 && chatNode.calls[0].y === 1200,
+    );
+    // New message while at the bottom: maintain pins, and the
+    // chat screen's own onContentSizeChange scrollToEnd works.
+    messages = [...messages, msg("m21")];
+    chatTree = renderChat();
+    chatTree.props.onContentSizeChange(400, 2100);
+    check(
+      "legend append pins bottom",
+      chatNode.calls[chatNode.calls.length - 1].y === 1300,
+    );
+    chatRef.current.scrollToEnd({ animated: true });
+    check(
+      "legend ref scrollToEnd",
+      chatNode.calls[chatNode.calls.length - 1].y === 1300 &&
+        chatNode.calls[chatNode.calls.length - 1].animated === true,
+    );
+    // Scrolled up reading history: append must not yank.
+    chatTree.props.onScroll({
+      nativeEvent: {
+        contentOffset: { x: 0, y: 200 },
+        layoutMeasurement: { width: 400, height: 800 },
+        contentSize: { width: 400, height: 2100 },
+      },
+    });
+    const callsBeforeAppend = chatNode.calls.length;
+    messages = [...messages, msg("m22")];
+    chatTree = renderChat();
+    chatTree.props.onContentSizeChange(400, 2200);
+    check(
+      "legend append while scrolled up does not yank",
+      chatNode.calls.length === callsBeforeAppend,
+    );
+    // History prepend while scrolled up: offset shifts by the
+    // content delta so the same messages stay on screen.
+    chatTree.props.onScroll({
+      nativeEvent: {
+        contentOffset: { x: 0, y: 500 },
+        layoutMeasurement: { width: 400, height: 800 },
+        contentSize: { width: 400, height: 2200 },
+      },
+    });
+    messages = [msg("h1"), msg("h2"), ...messages];
+    chatTree = renderChat();
+    chatTree.props.onContentSizeChange(400, 2400);
+    check(
+      "legend prepend preserves position",
+      chatNode.calls[chatNode.calls.length - 1].y === 700 &&
+        chatNode.calls[chatNode.calls.length - 1].animated === false,
+    );
+    // scrollToIndex from measured item layouts + viewPosition.
+    itemElements(chatTree).forEach((el, i) =>
+      el.props.onLayout({
+        nativeEvent: { layout: { x: 0, y: i * 100, width: 400, height: 100 } },
+      }),
+    );
+    chatRef.current.scrollToIndex({ index: 10, animated: false });
+    check(
+      "legend scrollToIndex measured",
+      chatNode.calls[chatNode.calls.length - 1].y === 1000,
+    );
+    chatRef.current.scrollToIndex({ index: 10, viewPosition: 1, animated: false });
+    check(
+      "legend scrollToIndex viewPosition",
+      chatNode.calls[chatNode.calls.length - 1].y === 300,
+    );
+    chatRef.current.scrollToOffset({ offset: 42, animated: false });
+    check("legend scrollToOffset", chatNode.calls[chatNode.calls.length - 1].y === 42);
+
+    // initialScrollIndex wins over the end pin.
+    const idxRef = { current: null };
+    const idxInst = makeInstance();
+    const idxTree = render(idxInst, () =>
+      LegendList({
+        ref: idxRef,
+        data: Array.from({ length: 50 }, (_, i) => i),
+        renderItem: ({ item }) => ReactStub.createElement(RNStub.View, { item }),
+        initialScrollIndex: 5,
+        getItemLayout: (_data, index) => ({
+          length: 100,
+          offset: index * 100,
+          index,
+        }),
+      }),
+    );
+    const idxNode = fakeNode();
+    idxTree.props.ref(idxNode);
+    idxTree.props.onLayout({ nativeEvent: { layout: { width: 400, height: 800 } } });
+    idxTree.props.onContentSizeChange(400, 5000);
+    check(
+      "legend initialScrollIndex applied",
+      idxNode.calls.length === 1 && idxNode.calls[0].y === 500,
+    );
+
+    // Inverted: newest first in data, rendered reversed, opens
+    // at the visual bottom; scrollToEnd goes to the data end
+    // (visual top); a prepended newest message pins the bottom.
+    const invRef = { current: null };
+    const invInst = makeInstance();
+    let invData = ["n3", "n2", "n1"];
+    const renderInv = () =>
+      render(invInst, () =>
+        LegendList({
+          ref: invRef,
+          inverted: true,
+          maintainVisibleContentPosition: true,
+          data: invData,
+          keyExtractor: (item) => item,
+          renderItem: ({ item }) => ReactStub.createElement(RNStub.View, { item }),
+        }),
+      );
+    let invTree = renderInv();
+    check(
+      "legend inverted renders reversed",
+      itemElements(invTree)
+        .map((el) => el.props.item)
+        .join() === "n1,n2,n3",
+    );
+    const invNode = fakeNode();
+    invTree.props.ref(invNode);
+    invTree.props.onLayout({ nativeEvent: { layout: { width: 400, height: 800 } } });
+    invTree.props.onContentSizeChange(400, 2000);
+    check(
+      "legend inverted opens at visual bottom",
+      invNode.calls[invNode.calls.length - 1].y === 1200,
+    );
+    invRef.current.scrollToEnd({ animated: false });
+    check(
+      "legend inverted scrollToEnd is data end",
+      invNode.calls[invNode.calls.length - 1].y === 0,
+    );
+    invRef.current.scrollToOffset({ offset: 0, animated: false });
+    check(
+      "legend inverted scrollToOffset counts from bottom",
+      invNode.calls[invNode.calls.length - 1].y === 1200,
+    );
+    invData = ["n4", ...invData];
+    invTree = renderInv();
+    invTree.props.onContentSizeChange(400, 2100);
+    check(
+      "legend inverted new message pins bottom",
+      invNode.calls[invNode.calls.length - 1].y === 1300,
+    );
+  }
+
+  // -- Reconciler FlatList scroll: same contract, plus the raw
+  //    renderer-instance node path (no scrollTo method, no
+  //    layout events — renderer.scrollTo does the move).
+  {
+    const flatRef = { current: null };
+    const flatInst = makeInstance();
+    let flatData = Array.from({ length: 20 }, (_, i) => "m" + (i + 1));
+    const renderFlatChat = () =>
+      render(flatInst, () =>
+        RNShim.FlatList({
+          ref: flatRef,
+          data: flatData,
+          keyExtractor: (item) => item,
+          renderItem: ({ item }) => ReactStub.createElement("View", { item }),
+          alignItemsAtEnd: true,
+          maintainVisibleContentPosition: true,
+          getItemLayout: (_data, index) => ({
+            length: 100,
+            offset: index * 100,
+            index,
+          }),
+        }),
+      );
+    let flatChatTree = renderFlatChat();
+    check(
+      "flatlist ref exposes scroll verbs",
+      flatRef.current &&
+        typeof flatRef.current.scrollToEnd === "function" &&
+        typeof flatRef.current.scrollToIndex === "function" &&
+        typeof flatRef.current.scrollToOffset === "function",
+    );
+    const instanceNode = {
+      type: "ScrollView",
+      contentWidth: 400,
+      contentHeight: 2000,
+      scrollX: 0,
+      scrollY: 0,
+      __layoutWidth: 400,
+      __layoutHeight: 800,
+    };
+    flatChatTree.props.ref(instanceNode);
+    flatChatTree.props.onLayout({
+      nativeEvent: { layout: { width: 400, height: 800 } },
+    });
+    flatChatTree.props.onContentSizeChange(400, 2000);
+    check("flatlist initial mount pins bottom", instanceNode.scrollY === 1200);
+    flatData = [...flatData, "m21"];
+    instanceNode.contentHeight = 2100;
+    flatChatTree = renderFlatChat();
+    flatChatTree.props.onContentSizeChange(400, 2100);
+    check("flatlist append pins bottom", instanceNode.scrollY === 1300);
+    flatRef.current.scrollToIndex({ index: 3, animated: false });
+    check("flatlist scrollToIndex getItemLayout", instanceNode.scrollY === 300);
+    flatRef.current.scrollToOffset({ offset: 42, animated: false });
+    check("flatlist scrollToOffset", instanceNode.scrollY === 42);
+    flatRef.current.scrollToEnd({ animated: false });
+    check("flatlist scrollToEnd", instanceNode.scrollY === 1300);
+    // Prepend preserves: scrolled to 500, history adds 200px.
+    flatChatTree.props.onScroll({
+      nativeEvent: {
+        contentOffset: { x: 0, y: 500 },
+        layoutMeasurement: { width: 400, height: 800 },
+        contentSize: { width: 400, height: 2100 },
+      },
+    });
+    flatData = ["h1", "h2", ...flatData];
+    instanceNode.contentHeight = 2300;
+    flatChatTree = renderFlatChat();
+    flatChatTree.props.onContentSizeChange(400, 2300);
+    check("flatlist prepend preserves position", instanceNode.scrollY === 700);
+  }
+
   // -- NativeAd surface (GF65 Reels/Home ad-slot crashes
   //    2026-12-17): createForAdRequest exists and rejects no-fill
   //    (Tokrah .catch collapses the slot); enums/views/TestIds the

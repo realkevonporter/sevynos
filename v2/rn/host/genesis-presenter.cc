@@ -61,16 +61,26 @@ namespace {
 
 // Vertex shader, shared by both programs: pixel coords (y-down) +
 // UVs, orthographic projection to clip space.
+// a_pos is LAYOUT space; u_affine/u_affine_t map it to screen
+// (RN transform, identity by default — the blit sets identity).
+// v_pos stays layout (SDFs/clips/gradient in layout space),
+// v_screen is where the pixel lands (backdrop-blur sampling).
 const char* kVertexShader =
     "attribute vec2 a_pos;\n"
     "attribute vec2 a_uv;\n"
     "uniform mat4 u_proj;\n"
+    "uniform vec4 u_affine;\n"
+    "uniform vec2 u_affine_t;\n"
     "varying vec2 v_uv;\n"
     "varying vec2 v_pos;\n"
+    "varying vec2 v_screen;\n"
     "void main() {\n"
-    "  gl_Position = u_proj * vec4(a_pos, 0.0, 1.0);\n"
+    "  vec2 sp = vec2(u_affine.x * a_pos.x + u_affine.z * a_pos.y,"
+    " u_affine.y * a_pos.x + u_affine.w * a_pos.y) + u_affine_t;\n"
+    "  gl_Position = u_proj * vec4(sp, 0.0, 1.0);\n"
     "  v_uv = a_uv;\n"
     "  v_pos = a_pos;\n"
+    "  v_screen = sp;\n"
     "}\n";
 
 // Rounded-rect SDF coverage, shared by both fragment shaders:
@@ -178,7 +188,10 @@ const char* kTexFragmentShader =
     "precision mediump float;\n"
     "varying vec2 v_uv;\n"
     "varying vec2 v_pos;\n"
+    "varying vec2 v_screen;\n"
     "uniform sampler2D u_tex;\n"
+    "uniform float u_opacity;\n"
+    "uniform vec2 u_surface;\n"
     "uniform vec4 u_tint;\n"
     "uniform float u_mode;\n"
     "uniform float u_linear;\n"
@@ -207,27 +220,29 @@ const char* kTexFragmentMain =
     "    vec3 rgb = u_linear > 0.5 ? srgbToLin(tex.rgb) : tex.rgb;\n"
     "    float mask = u_radius > 0.0 ? roundedCov(v_pos, u_rect, u_radius)"
     " : 1.0;\n"
-    "    gl_FragColor = vec4(rgb, tex.a * mask * clip);\n"
+    "    gl_FragColor = vec4(rgb, tex.a * mask * clip * u_opacity);\n"
     "  } else if (u_mode < 2.5) {\n"
     "    vec3 cov = texture2D(u_tex, v_uv).rgb;\n"
-    "    gl_FragColor = vec4(cov * clip, 1.0);\n"
+    "    gl_FragColor = vec4(cov * clip * u_opacity, 1.0);\n"
     "  } else if (u_mode < 3.5) {\n"
     "    vec3 cov = texture2D(u_tex, v_uv).rgb;\n"
     "    vec3 rgb = u_linear > 0.5 ? srgbToLin(u_tint.rgb) : u_tint.rgb;\n"
-    "    gl_FragColor = vec4(rgb * cov * clip, 1.0);\n"
+    "    gl_FragColor = vec4(rgb * cov * clip * u_opacity, 1.0);\n"
     "  } else {\n"
     // Mode 4: backdrop blur (expo-blur). u_tex holds a copy of
     // the frame so far; 5x5 taps at u_blur_step spacing, tint
     // mixed over. Alpha is the mask alone — the blurred
     // backdrop REPLACES what is under it (Crew privacy).
+    "    vec2 buv = vec2(v_screen.x / u_surface.x,"
+    " 1.0 - v_screen.y / u_surface.y);\n"
     "    vec3 acc = vec3(0.0);\n"
     "    for (int i = -2; i <= 2; i++)\n"
     "      for (int j = -2; j <= 2; j++)\n"
-    "        acc += texture2D(u_tex, v_uv + vec2(float(i), float(j)) * u_blur_step).rgb;\n"
+    "        acc += texture2D(u_tex, buv + vec2(float(i), float(j)) * u_blur_step).rgb;\n"
     "    acc /= 25.0;\n"
     "    vec3 tint = u_linear > 0.5 ? srgbToLin(u_tint.rgb) : u_tint.rgb;\n"
     "    float mask = u_radius > 0.0 ? roundedCov(v_pos, u_rect, u_radius) : 1.0;\n"
-    "    gl_FragColor = vec4(mix(acc, tint, u_tint.a), mask * clip);\n"
+    "    gl_FragColor = vec4(mix(acc, tint, u_tint.a), mask * clip * u_opacity);\n"
     "  }\n"
     "}\n";
 
@@ -551,6 +566,14 @@ bool GenesisPresenter::initGl() {
   texClipCount_ = glGetUniformLocation(progTex_, "u_clipCount");
   texPos_ = glGetAttribLocation(progTex_, "a_pos");
   texUv_ = glGetAttribLocation(progTex_, "a_uv");
+  rectAffine_ = glGetUniformLocation(progRect_, "u_affine");
+  rectAffineT_ = glGetUniformLocation(progRect_, "u_affine_t");
+  texAffine_ = glGetUniformLocation(progTex_, "u_affine");
+  texAffineT_ = glGetUniformLocation(progTex_, "u_affine_t");
+  texOpacity_ = glGetUniformLocation(progTex_, "u_opacity");
+  texSurface_ = glGetUniformLocation(progTex_, "u_surface");
+  blitAffine_ = glGetUniformLocation(progBlit_, "u_affine");
+  blitAffineT_ = glGetUniformLocation(progBlit_, "u_affine_t");
   blitProj_ = glGetUniformLocation(progBlit_, "u_proj");
   blitTex_ = glGetUniformLocation(progBlit_, "u_tex");
   blitPos_ = glGetAttribLocation(progBlit_, "a_pos");
@@ -964,6 +987,10 @@ namespace {
 // A radius never exceeds half the smaller side (pill / circle is
 // the limit) and never goes negative — the shaders' SDF assumes
 // it, exactly as the CPU painter clamps.
+void setAffineUniforms(int affineLoc, int tLoc, const Affine& t) {
+  glUniform4f(affineLoc, t.a, t.b, t.c, t.d);
+  glUniform2f(tLoc, t.tx, t.ty);
+}
 float clampRadius(float radius, float w, float h) {
   if (radius <= 0 || w <= 0 || h <= 0)
     return 0;
@@ -992,10 +1019,10 @@ void GenesisPresenter::applyClip() {
       fy1 = std::min(fy1, (float)damageClip_.y1());
     }
     for (size_t i = 0; i < clips_.size(); i++) {
-      fx0 = std::max(fx0, clips_[i].x);
-      fy0 = std::max(fy0, clips_[i].y);
-      fx1 = std::min(fx1, clips_[i].x + clips_[i].w);
-      fy1 = std::min(fy1, clips_[i].y + clips_[i].h);
+      fx0 = std::max(fx0, clips_[i].sx);
+      fy0 = std::max(fy0, clips_[i].sy);
+      fx1 = std::min(fx1, clips_[i].sx + clips_[i].sw);
+      fy1 = std::min(fy1, clips_[i].sy + clips_[i].sh);
     }
     int x0 = std::max(0, (int)floorf(fx0));
     int y0 = std::max(0, (int)floorf(fy0));
@@ -1079,6 +1106,8 @@ void GenesisPresenter::drawLiveQuad(const DrawOp& op,
                GL_UNSIGNED_BYTE, img->rgba);
   glUseProgram(progTex_);
   glUniformMatrix4fv(texProj_, 1, GL_FALSE, proj);
+  setAffineUniforms(texAffine_, texAffineT_, op.transform);
+  glUniform1f(texOpacity_, op.opacity);
   glUniform4f(texTint_, 1, 1, 1, 1);
   glUniform1f(texMode_, 1.0f);
   // borderRadius on the image: mask the quad to the rounded rect
@@ -1202,8 +1231,12 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
   // set here covers the whole op loop.
   glUseProgram(progRect_);
   glUniform1f(rectLinear_, linear ? 1.0f : 0.0f);
+  setAffineUniforms(rectAffine_, rectAffineT_, Affine{});
   glUseProgram(progTex_);
   glUniform1f(texLinear_, linear ? 1.0f : 0.0f);
+  setAffineUniforms(texAffine_, texAffineT_, Affine{});
+  glUniform1f(texOpacity_, 1.0f);
+  glUniform2f(texSurface_, (float)width_, (float)height_);
   for (const DrawOp& op : ops) {
     // Damage-limited replay: ops that cannot touch the dirty rect
     // are already correct in the retained frame. Clip ops always
@@ -1215,8 +1248,10 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
       case DrawOp::Kind::Rect: {
         glUseProgram(progRect_);
         glUniformMatrix4fv(rectProj_, 1, GL_FALSE, proj);
+        setAffineUniforms(rectAffine_, rectAffineT_, op.transform);
         float cr = 0, cg = 0, cb = 0, ca = 0;
         rgba01(op.color, cr, cg, cb, ca);
+        ca *= op.opacity;
         glUniform4f(rectColor_, cr, cg, cb, ca);
         glUniform4f(rectRect_, op.x, op.y, op.w, op.h);
         glUniform1f(rectRadius_, clampRadius(op.radius, op.w, op.h));
@@ -1242,7 +1277,7 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
             stops[i * 4 + 0] = sr;
             stops[i * 4 + 1] = sg;
             stops[i * 4 + 2] = sb;
-            stops[i * 4 + 3] = sa;
+            stops[i * 4 + 3] = sa * op.opacity;
             pos[i] = op.gradientStops[(size_t)i].position;
           }
           glUniform4fv(rectGradStops_, gradCount, stops);
@@ -1337,7 +1372,12 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
               float gy = floorf(baseline) - (float)bt;
               glUseProgram(progTex_);
               glUniformMatrix4fv(texProj_, 1, GL_FALSE, proj);
-              glUniform4f(texTint_, cr, cg, cb, ca);
+              setAffineUniforms(texAffine_, texAffineT_, op.transform);
+              // Mode 0 reads tint.a (scaled here); modes 1/2/3 read
+              // u_opacity (colour glyph: opacity; LCD: alpha*opacity).
+              glUniform1f(texOpacity_,
+                          lcdGlyph ? ca * op.opacity : op.opacity);
+              glUniform4f(texTint_, cr, cg, cb, ca * op.opacity);
               glUniform4f(texRect_, gx, gy, (float)gw, (float)gh);
               glUniform1f(texRadius_, 0.0f);
               // Color glyphs draw from the RGBA atlas through the
@@ -1390,6 +1430,8 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
           break;
         glUseProgram(progTex_);
         glUniformMatrix4fv(texProj_, 1, GL_FALSE, proj);
+        setAffineUniforms(texAffine_, texAffineT_, op.transform);
+        glUniform1f(texOpacity_, op.opacity);
         glUniform4f(texTint_, 1, 1, 1, 1);
         glUniform1f(texMode_, 1.0f);
         // borderRadius on the image: mask the quad to the
@@ -1466,6 +1508,8 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
                          height_, 0);
         glUseProgram(progTex_);
         glUniformMatrix4fv(texProj_, 1, GL_FALSE, proj);
+        setAffineUniforms(texAffine_, texAffineT_, op.transform);
+        glUniform1f(texOpacity_, op.opacity);
         float cr = 0, cg = 0, cb = 0, ca = 0;
         rgba01(op.color, cr, cg, cb, ca);
         glUniform4f(texTint_, cr, cg, cb, ca);
@@ -1499,7 +1543,10 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
         // intersects the rects for the scissor and passes the
         // rounded entries to the shaders, so nesting composes
         // instead of squaring the corners back off.
-        clips_.push_back(Clip{op.x, op.y, op.w, op.h, op.radius});
+        float cbx, cby, cbw, cbh;
+        op.transform.bounds(op.x, op.y, op.w, op.h, cbx, cby, cbw, cbh);
+        clips_.push_back(
+            Clip{op.x, op.y, op.w, op.h, op.radius, cbx, cby, cbw, cbh});
         applyClip();
         break;
       }
@@ -1566,6 +1613,7 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
     glDisable(GL_SCISSOR_TEST);
     glUseProgram(progBlit_);
     glUniformMatrix4fv(blitProj_, 1, GL_FALSE, proj);
+    setAffineUniforms(blitAffine_, blitAffineT_, Affine{});
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, gammaTex_);
     glUniform1i(blitTex_, 0);

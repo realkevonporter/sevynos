@@ -8,15 +8,17 @@
 // - Colour view: static 100×100 size, backgroundColor animates
 //   #5B5BD6→#E52B42 (a NON-layout prop — the backend's sync-update
 //   path), 2s.
-// The two run SEQUENTIALLY (width 0–2s, colour 2–4s), started once in
+// - Opacity view: opacity 0→1 (sync-update), 2s.
+// - Transform view: translateX 0→120 + scale 1→1.5 (sync-update), 2s.
+// All run SEQUENTIALLY (width 0–2s, colour 2–4s, opacity 4–6s,
+// transform 6–8s), started once in
 // useEffect. JS never touches the values again: every intermediate
 // value comes from the native backend, stepped by the frame clock and
 // delivered by the host main loop's drain. Built with `--bundler metro
 // --renderer fabric`; the host logs the mount mutations (the width in
 // every Update frame) and the SEVYN_FABRIC_SYNC_UPDATE lines (the
-// colour per frame) headlessly, which is the W5 gate. The manifest
-// names renderer "fabric". Opacity/transform are NOT animated here:
-// DrawOp cannot express them (W5 scope — see NOTES.md).
+// colour/opacity/transform per frame) headlessly, which is the gate.
+// The manifest names renderer "fabric".
 //
 // WHY TWO VIEWS (not one view, and not sequencing alone): Meta's
 // AnimationBackend routes a whole surface's frame through the commit
@@ -43,6 +45,8 @@ import { Animated, AppRegistry, View } from "react-native";
 function App(): React.ReactElement {
   const width = React.useRef(new Animated.Value(100)).current;
   const color = React.useRef(new Animated.Value(0)).current;
+  const opacity = React.useRef(new Animated.Value(0)).current;
+  const transform = React.useRef(new Animated.Value(0)).current;
 
   React.useEffect(() => {
     // SEQUENCED, not parallel — and on separate views. See the header
@@ -59,12 +63,30 @@ function App(): React.ReactElement {
         duration: 2000,
         useNativeDriver: true,
       }),
+      Animated.timing(opacity, {
+        toValue: 1,
+        duration: 2000,
+        useNativeDriver: true,
+      }),
+      Animated.timing(transform, {
+        toValue: 1,
+        duration: 2000,
+        useNativeDriver: true,
+      }),
     ]).start();
-  }, [width, color]);
+  }, [width, color, opacity, transform]);
 
   const backgroundColor = color.interpolate({
     inputRange: [0, 1],
     outputRange: ["#5B5BD6", "#E52B42"],
+  });
+  const translateX = transform.interpolate({
+    inputRange: [0, 1],
+    outputRange: [0, 120],
+  });
+  const scale = transform.interpolate({
+    inputRange: [0, 1],
+    outputRange: [1, 1.5],
   });
 
   return (
@@ -84,6 +106,26 @@ function App(): React.ReactElement {
           marginTop: 16,
           borderRadius: 8,
           backgroundColor,
+        }}
+      />
+      <Animated.View
+        style={{
+          width: 100,
+          height: 60,
+          marginTop: 16,
+          borderRadius: 8,
+          backgroundColor: "#2E7D32",
+          opacity,
+        }}
+      />
+      <Animated.View
+        style={{
+          width: 100,
+          height: 60,
+          marginTop: 16,
+          borderRadius: 8,
+          backgroundColor: "#E52B42",
+          transform: [{ translateX }, { scale }],
         }}
       />
     </View>
