@@ -56,4 +56,14 @@ const jval_t *json_arr_get(const jval_t *v, size_t i);
  * quotes). Returns a malloc'd string the caller frees. */
 char *json_escape(const char *s);
 
+/* Canonical JSON serialization (bundle signature v2): object keys
+ * sorted recursively by UTF-8 byte order, compact (no whitespace),
+ * strings escaped exactly as JavaScript's JSON.stringify escapes
+ * them, numbers re-emitted as their verbatim input lexeme (numraw).
+ * When `v` is an object and `exclude_key` is non-NULL, that one
+ * top-level key is omitted (the loader canonicalizes a manifest
+ * without its "signature" field); nested objects keep every key.
+ * Returns a malloc'd NUL-terminated string, or NULL on error. */
+char *json_canonical_excluding(const jval_t *v, const char *exclude_key);
+
 #endif /* SEVYN_JSON_H */

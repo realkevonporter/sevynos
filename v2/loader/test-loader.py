@@ -58,17 +58,91 @@ def b64(data: bytes) -> str:
     return base64.b64encode(data).decode()
 
 
+def canonical_json(value) -> str:
+    """Canonical JSON for signature v2 (v2/app-build/SIGNING.md) —
+    byte-identical to the loader's json_canonical_excluding and
+    sign-bundle.mjs canonicalJSON for the str/bool/int/list/dict
+    manifests built here."""
+    if value is None:
+        return "null"
+    if value is True:
+        return "true"
+    if value is False:
+        return "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        return repr(value)
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, list):
+        return "[" + ",".join(canonical_json(v) for v in value) + "]"
+    if isinstance(value, dict):
+        return "{" + ",".join(
+            json.dumps(k, ensure_ascii=False) + ":" +
+            canonical_json(value[k]) for k in sorted(value)) + "}"
+    raise TypeError(f"cannot canonicalize {type(value)}")
+
+
+def sign_manifest(manifest, files, sign_key, sign_key_id=None,
+                  bad_signature=False, sign_priv=None, version=2):
+    """Attach a signature to manifest. files maps every bundle path
+    except manifest.json to its bytes. version=1 crafts a legacy
+    signature (the loader must reject it). sign_priv signs with a
+    different private key than the claimed publicKey (wrong-key
+    test)."""
+    key_id = sign_key_id or sha256_hex(sign_key["pub"])[:16]
+    if version == 1:
+        signed = (f"sevyn-bundle-v1\n{manifest['id']}\n"
+                  f"{manifest['version']}\n"
+                  f"{manifest['bundleHash']}\n").encode()
+        file_hashes = None
+    else:
+        file_hashes = {path: sha256_hex(data)
+                       for path, data in sorted(files.items())}
+        unsigned = {k: v for k, v in manifest.items()
+                    if k != "signature"}
+        text = "sevyn-bundle-v2\n" + canonical_json(unsigned) + "\n"
+        for path, digest in file_hashes.items():
+            text += f"{path}\n{digest}\n"
+        signed = text.encode()
+    # openssl pkeyutl cannot sign Ed25519 in one shot, so use the
+    # loader's own sign helper (same libcrypto calls as the verifier).
+    sig = subprocess.run(
+        [str(SIGN_BIN), sign_priv or sign_key["priv"]],
+        input=signed, capture_output=True, check=True,
+    ).stdout
+    if bad_signature:
+        sig = bytes([sig[0] ^ 0xFF]) + sig[1:]
+    signature = {
+        "algorithm": "ed25519",
+        "keyId": key_id,
+        "publicKey": b64(sign_key["pub"]),
+        "value": b64(sig),
+    }
+    if version == 2:
+        signature["version"] = 2
+        signature["files"] = file_hashes
+    manifest["signature"] = signature
+    return manifest
+
+
 def make_bundle(out_path, *, app_id="files", name="Files",
                 version="1.0.0", system=False, protected=False,
                 permissions=None, entry=b"FAKE-HBC", color="#3b82f6",
                 glyph="F", sign_key=None, sign_key_id=None,
                 tamper_hash=False, bad_signature=False,
                 bundle_hash=None, extra_manifest=None, native=False,
-                binary=None):
+                binary=None, assets=None, sign_version=2,
+                sign_priv=None, tamper_manifest=None):
     """Build a .sevyn zip. sign_key is a dict with 'pub' (32 bytes raw)
-    and 'priv' (path to the PEM private key)."""
+    and 'priv' (path to the PEM private key). extra_manifest is
+    applied BEFORE signing (it is part of the signed manifest);
+    tamper_manifest is applied AFTER signing (the tamper tests)."""
     if permissions is None:
         permissions = []
+    if assets is None:
+        assets = {"assets/icon.txt": b"icon"}
     if bundle_hash is None:
         bundle_hash = sha256_hex(entry)
         if tamper_hash:
@@ -88,30 +162,39 @@ def make_bundle(out_path, *, app_id="files", name="Files",
     if native:
         manifest["native"] = True
         manifest["binary"] = binary
-    if sign_key is not None:
-        key_id = sign_key_id or sha256_hex(sign_key["pub"])[:16]
-        signed = f"sevyn-bundle-v1\n{app_id}\n{version}\n{bundle_hash}\n".encode()
-        # openssl pkeyutl cannot sign Ed25519 in one shot, so use the
-        # loader's own sign helper (same libcrypto calls as the verifier).
-        sig = subprocess.run(
-            [str(SIGN_BIN), sign_key["priv"]],
-            input=signed, capture_output=True, check=True,
-        ).stdout
-        if bad_signature:
-            sig = bytes([sig[0] ^ 0xFF]) + sig[1:]
-        manifest["signature"] = {
-            "algorithm": "ed25519",
-            "keyId": key_id,
-            "publicKey": b64(sign_key["pub"]),
-            "value": b64(sig),
-        }
     if extra_manifest:
         manifest.update(extra_manifest)
+    files = {"app.hbc": entry, **assets}
+    if sign_key is not None:
+        sign_manifest(manifest, files, sign_key,
+                      sign_key_id=sign_key_id,
+                      bad_signature=bad_signature,
+                      sign_priv=sign_priv, version=sign_version)
+    if tamper_manifest:
+        manifest.update(tamper_manifest)
     with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("manifest.json", json.dumps(manifest))
-        z.writestr("app.hbc", entry)
-        z.writestr("assets/icon.txt", "icon")
+        for path in sorted(files):
+            z.writestr(path, files[path])
     return manifest
+
+
+def rewrite_bundle(src_path, out_path, *, replace=None, add=None,
+                   remove=()):
+    """Copy a bundle zip, replacing/adding/removing entries — the
+    post-signing tamper tool. The manifest is copied byte-for-byte
+    unless replace carries a new manifest.json."""
+    replace = replace or {}
+    add = add or {}
+    with zipfile.ZipFile(src_path) as zin, \
+            zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            if item.filename in remove:
+                continue
+            data = replace.get(item.filename, zin.read(item.filename))
+            zout.writestr(item.filename, data)
+        for path, data in add.items():
+            zout.writestr(path, data)
 
 
 def gen_keypair(d, name):
@@ -514,6 +597,159 @@ def main():
     make_bundle(b21, app_id="badbuild", extra_manifest={"build": -1})
     rc, out = run_loader(env, "install", str(b21))
     check("negative build refused", rc == 2 and "build must be" in out, out)
+
+    # 28. Signature v2 covers the WHOLE manifest: editing permissions
+    # (or claiming system) on a signed bundle after signing refuses
+    # it. Under v1 both edits verified fine — that was the hole.
+    b22 = tmp / "tamperperm.sevyn"
+    make_bundle(b22, app_id="tamperperm", permissions=[],
+                sign_key=other_key,
+                tamper_manifest={"permissions": ["cli.exec"]})
+    rc, out = run_loader(env, "install", str(b22))
+    check("permission tamper on signed bundle refused",
+          rc == 2 and "signature verification failed" in out, out)
+    check("tampered-permission app not installed",
+          not (apps / "tamperperm").exists())
+    rc, out = run_loader(env, "verify", str(b22))
+    check("verify also refuses permission tamper",
+          rc == 2 and "signature verification failed" in out, out)
+    b22b = tmp / "tampersys.sevyn"
+    make_bundle(b22b, app_id="tampersys", system=False,
+                sign_key=trusted_key,
+                tamper_manifest={"system": True, "protected": True})
+    rc, out = run_loader(env, "install", str(b22b))
+    check("system claim added after trusted signing refused",
+          rc == 2 and "signature verification failed" in out, out)
+
+    # 29. Signature v2 covers every file: swapping an asset, adding a
+    # file, or removing a file after signing all refuse the bundle.
+    b23 = tmp / "assetbase.sevyn"
+    make_bundle(b23, app_id="assetapp", sign_key=other_key)
+    b23a = tmp / "assetswap.sevyn"
+    rewrite_bundle(b23, b23a, replace={"assets/icon.txt": b"evil"})
+    rc, out = run_loader(env, "install", str(b23a))
+    check("asset swap on signed bundle refused",
+          rc == 2 and "does not match bundle contents" in out, out)
+    b23b = tmp / "assetadd.sevyn"
+    rewrite_bundle(b23, b23b, add={"assets/extra.txt": b"extra"})
+    rc, out = run_loader(env, "install", str(b23b))
+    check("added file on signed bundle refused",
+          rc == 2 and "does not match bundle contents" in out, out)
+    b23c = tmp / "assetremove.sevyn"
+    rewrite_bundle(b23, b23c, remove=("assets/icon.txt",))
+    rc, out = run_loader(env, "install", str(b23c))
+    check("removed file on signed bundle refused",
+          rc == 2 and "does not match bundle contents" in out, out)
+    rc, out = run_loader(env, "install", str(b23))
+    check("untampered signed bundle still installs", rc == 0, out)
+
+    # 30. A signature made by a different private key than the
+    # claimed publicKey refuses (wrong-key signature).
+    b24 = tmp / "wrongkey.sevyn"
+    make_bundle(b24, app_id="wrongkey", sign_key=other_key,
+                sign_priv=trusted_key["priv"])
+    rc, out = run_loader(env, "install", str(b24))
+    check("wrong-key signature refused",
+          rc == 2 and "signature verification failed" in out, out)
+
+    # 31. Signature v1 is rejected outright (fail closed): it covered
+    # only id/version/bundleHash. Re-signing is the fix.
+    b25 = tmp / "v1sig.sevyn"
+    make_bundle(b25, app_id="v1sig", sign_key=other_key, sign_version=1)
+    rc, out = run_loader(env, "install", str(b25))
+    check("v1 signature refused with re-sign error",
+          rc == 2 and "signature version 1 no longer accepted" in out, out)
+    rc, out = run_loader(env, "verify", str(b25))
+    check("verify refuses v1 signature too",
+          rc == 2 and "signature version 1 no longer accepted" in out, out)
+
+    # 32. A symlink inside a signed bundle refuses it (its target's
+    # bytes are not covered by the file hashes).
+    b26 = tmp / "symlink.sevyn"
+    make_bundle(b26, app_id="symlinkapp", sign_key=other_key)
+    b26b = tmp / "symlink2.sevyn"
+    with zipfile.ZipFile(b26) as zin, \
+            zipfile.ZipFile(b26b, "w", zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            zout.writestr(item.filename, zin.read(item.filename))
+        link = zipfile.ZipInfo("assets/link")
+        link.create_system = 3  # unix
+        link.external_attr = 0o120777 << 16
+        zout.writestr(link, "/etc/passwd")
+    rc, out = run_loader(env, "install", str(b26b))
+    check("symlink in signed bundle refused",
+          rc == 2 and "symlink or special file" in out, out)
+
+    # 33. Key continuity: a signed app can only be replaced by the
+    # same key (or a trusted key — official takeover / image-key
+    # rotation). Unsigned-over-signed and other-key-over-signed are
+    # policy refusals (rc 3), in install and verify alike.
+    third_key = gen_keypair(tmp, "third")
+    b27 = tmp / "cont1.sevyn"
+    make_bundle(b27, app_id="cont", version="1.0.0", sign_key=other_key)
+    rc, out = run_loader(env, "install", str(b27))
+    check("continuity: signed app installs", rc == 0, out)
+    b27b = tmp / "cont2.sevyn"
+    make_bundle(b27b, app_id="cont", version="1.0.1", sign_key=other_key)
+    rc, out = run_loader(env, "install", str(b27b))
+    check("continuity: same-key replacement ok", rc == 0, out)
+    b27c = tmp / "cont3.sevyn"
+    make_bundle(b27c, app_id="cont", version="1.0.2", sign_key=third_key)
+    rc, out = run_loader(env, "install", str(b27c))
+    check("continuity: different-key replacement refused",
+          rc == 3 and "key continuity" in out, out)
+    rc, out = run_loader(env, "verify", str(b27c))
+    check("continuity: verify mirrors the refusal",
+          rc == 3 and "key continuity" in out, out)
+    b27d = tmp / "cont4.sevyn"
+    make_bundle(b27d, app_id="cont", version="1.0.3")
+    rc, out = run_loader(env, "install", str(b27d))
+    check("continuity: unsigned over signed refused",
+          rc == 3 and "key continuity" in out, out)
+    reg = json.loads((apps / "registry.json").read_text())
+    cont = [a for a in reg["apps"] if a["id"] == "cont"][0]
+    check("continuity: still 1.0.1 after refusals",
+          cont["version"] == "1.0.1")
+    b27e = tmp / "cont5.sevyn"
+    make_bundle(b27e, app_id="cont", version="1.0.4",
+                sign_key=trusted_key)
+    rc, out = run_loader(env, "install", str(b27e))
+    check("continuity: trusted key may take over", rc == 0, out)
+    rc, out = run_loader(env, "install", str(b27b))
+    check("continuity: self-signed over trusted-signed refused",
+          rc == 3 and "key continuity" in out, out)
+
+    # 34. Unsigned -> signed binds the id to that key from then on.
+    b28 = tmp / "bind1.sevyn"
+    make_bundle(b28, app_id="bind", version="1.0.0")
+    rc, out = run_loader(env, "install", str(b28))
+    check("bind: unsigned installs", rc == 0, out)
+    b28b = tmp / "bind2.sevyn"
+    make_bundle(b28b, app_id="bind", version="1.0.1", sign_key=other_key)
+    rc, out = run_loader(env, "install", str(b28b))
+    check("bind: signed over unsigned ok (binds key)", rc == 0, out)
+    rc, out = run_loader(env, "install", str(b28))
+    check("bind: unsigned over now-signed refused",
+          rc == 3 and "key continuity" in out, out)
+
+    # 35. Shell components require a signature (self-signed allowed);
+    # verify mirrors install.
+    b29 = tmp / "dock-unsigned.sevyn"
+    make_bundle(b29, app_id="mydock",
+                extra_manifest={"kind": "shell-component",
+                                "slot": "dock"})
+    rc, out = run_loader(env, "install", str(b29))
+    check("unsigned shell-component install refused",
+          rc == 3 and "shell-component" in out, out)
+    rc, out = run_loader(env, "verify", str(b29))
+    check("unsigned shell-component verify refused",
+          rc == 3 and "shell-component" in out, out)
+    b29b = tmp / "dock-signed.sevyn"
+    make_bundle(b29b, app_id="mydock", sign_key=other_key,
+                extra_manifest={"kind": "shell-component",
+                                "slot": "dock"})
+    rc, out = run_loader(env, "install", str(b29b))
+    check("self-signed shell-component installs", rc == 0, out)
 
     print()
     if FAILURES:

@@ -60,13 +60,26 @@
  *   permissions   array of strings, each from the known set
  *                 {"status.read"} — unknown permissions refuse install
  *   bundleHash    sha256 hex of app.hbc; the loader verifies it
- *   signature     optional {algorithm:"ed25519", keyId, publicKey,
- *                 value}. Signed data is the ASCII string
- *                 "sevyn-bundle-v1\n<id>\n<version>\n<bundleHash>\n".
+ *   signature     optional {algorithm:"ed25519", version:2, keyId,
+ *                 publicKey, value, files:{<relpath>:<sha256hex>}}.
+ *                 files covers EVERY file in the bundle except
+ *                 manifest.json. Signed data is the byte string
+ *                 "sevyn-bundle-v2\n" + canonicalJSON(manifest
+ *                 without signature) + "\n" + for each file sorted
+ *                 by path: "<path>\n<sha256hex>\n" (canonical JSON:
+ *                 recursive key sort, compact, JSON.stringify
+ *                 string escaping, numbers verbatim — see
+ *                 v2/app-build/SIGNING.md). So permissions, system,
+ *                 kind/slot, native/binary and every asset byte are
+ *                 covered; the extracted tree's file set and hashes
+ *                 must exactly equal signature.files, and symlinks
+ *                 or special files in a signed bundle refuse it.
  *                 keyId must be the first 16 hex chars of
  *                 sha256(publicKey). A present-but-invalid signature
  *                 refuses install; a valid self-signed (untrusted key)
  *                 installs as a normal app with a LOADER note.
+ *                 Signature version 1 (which covered only
+ *                 id/version/bundleHash) is REJECTED: re-sign.
  *
  * Signature policy (the locked rule): a signature is required to
  * replace or become a system app. Concretely:
@@ -79,6 +92,14 @@
  *     only bundles the image build signed may claim it).
  *   - reinstalling a protected app from pristine is allowed (it is the
  *     recovery path); the pristine bundle goes through the same checks.
+ * Key continuity: when the installed app has a signatureKeyId, a
+ * replacement must be signed by the same key — an unsigned or
+ * differently-signed bundle cannot take over a signed app's id. The
+ * one exception is a valid TRUSTED signature (official takeover /
+ * image-key rotation: stock bundles are re-signed with a fresh image
+ * key each build, so a newer trusted key must be able to replace an
+ * older one). Replacing an unsigned app with a signed bundle is
+ * allowed and binds the id to that key from then on.
  * Uninstall refuses protected apps and running apps (a live pid file
  * under the run dir).
  *
@@ -507,11 +528,183 @@ static int native_binary_path_ok(const char *p)
     return 1;
 }
 
+
+/* --- signature v2: bundle file inventory --- */
+
+/* One regular file in the extracted bundle tree (path relative to the
+ * bundle root, '/'-separated) and its sha256. */
+struct bundle_file {
+    char *path;
+    char hash[65];
+};
+
+struct bundle_files {
+    struct bundle_file *v;
+    size_t n, cap;
+};
+
+static void bundle_files_free(struct bundle_files *bf)
+{
+    for (size_t i = 0; i < bf->n; i++)
+        free(bf->v[i].path);
+    free(bf->v);
+    memset(bf, 0, sizeof(*bf));
+}
+
+static int bundle_files_push(struct bundle_files *bf, const char *path,
+                             const char *hash)
+{
+    if (bf->n == bf->cap) {
+        size_t ncap = bf->cap ? bf->cap * 2 : 16;
+        struct bundle_file *nb = (struct bundle_file *)realloc(
+            bf->v, ncap * sizeof(*nb));
+        if (!nb)
+            return -1;
+        bf->v = nb;
+        bf->cap = ncap;
+    }
+    bf->v[bf->n].path = strdup(path);
+    if (!bf->v[bf->n].path)
+        return -1;
+    memcpy(bf->v[bf->n].hash, hash, 65);
+    bf->n++;
+    return 0;
+}
+
+/* A path that may appear in signature.files: relative, '/'-separated,
+ * no empty / "." / ".." components, no backslash, no control chars
+ * (a newline in a path would make the signed input ambiguous), and
+ * never the manifest itself (it carries the signature). */
+static int valid_bundle_relpath(const char *path)
+{
+    if (!path || !*path || path[0] == '/')
+        return 0;
+    if (strcmp(path, "manifest.json") == 0)
+        return 0;
+    size_t n = strlen(path);
+    if (n > 512 || path[n - 1] == '/')
+        return 0;
+    const char *comp = path;
+    for (size_t i = 0; i <= n; i++) {
+        unsigned char c = (unsigned char)path[i];
+        if (c == '/' || c == '\0') {
+            size_t clen = (size_t)(path + i - comp);
+            if (clen == 0)
+                return 0;
+            if ((clen == 1 && comp[0] == '.') ||
+                (clen == 2 && comp[0] == '.' && comp[1] == '.'))
+                return 0;
+            comp = path + i + 1;
+        } else if (c < 0x20 || c == 0x7f || c == '\\') {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+#define MAX_BUNDLE_FILES 20000
+#define MAX_BUNDLE_DEPTH 32
+
+/* Walk the extracted bundle tree collecting every regular file except
+ * the top-level manifest.json, hashing each. A signed bundle may not
+ * contain symlinks or special files (fifo/device/socket): their
+ * contents are not covered by the file hashes, so they refuse the
+ * bundle. Returns 0 on success, -1 with err set. */
+static int collect_bundle_files(const char *dir, const char *prefix,
+                                int depth, struct bundle_files *out,
+                                char *err, size_t errcap)
+{
+    if (depth > MAX_BUNDLE_DEPTH) {
+        snprintf(err, errcap, "manifest: signed bundle nested too deep");
+        return -1;
+    }
+    DIR *d = opendir(dir);
+    if (!d) {
+        snprintf(err, errcap, "manifest: cannot read bundle contents");
+        return -1;
+    }
+    struct dirent *de;
+    int rc = 0;
+    while (rc == 0 && (de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+            continue;
+        char *full = path_join(dir, de->d_name);
+        char *rel = prefix[0] ? path_join(prefix, de->d_name)
+                              : strdup(de->d_name);
+        if (!full || !rel) {
+            snprintf(err, errcap, "out of memory");
+            free(full);
+            free(rel);
+            rc = -1;
+            break;
+        }
+        struct stat st;
+        if (lstat(full, &st) != 0) {
+            snprintf(err, errcap, "manifest: cannot stat bundle file %s",
+                     rel);
+            rc = -1;
+        } else if (S_ISDIR(st.st_mode)) {
+            rc = collect_bundle_files(full, rel, depth + 1, out, err,
+                                      errcap);
+        } else if (S_ISREG(st.st_mode)) {
+            if (strcmp(rel, "manifest.json") != 0) {
+                if (!valid_bundle_relpath(rel)) {
+                    snprintf(err, errcap,
+                             "manifest: signed bundle contains a file "
+                             "with an invalid name: %s",
+                             rel);
+                    rc = -1;
+                } else if (out->n >= MAX_BUNDLE_FILES) {
+                    snprintf(err, errcap,
+                             "manifest: signed bundle has too many files");
+                    rc = -1;
+                } else {
+                    char hash[65];
+                    if (sha256_file_hex(full, hash) != 0) {
+                        snprintf(err, errcap,
+                                 "manifest: cannot hash bundle file %s",
+                                 rel);
+                        rc = -1;
+                    } else if (bundle_files_push(out, rel, hash) != 0) {
+                        snprintf(err, errcap, "out of memory");
+                        rc = -1;
+                    }
+                }
+            }
+        } else {
+            snprintf(err, errcap,
+                     "manifest: signed bundle contains a symlink or "
+                     "special file: %s",
+                     rel);
+            rc = -1;
+        }
+        free(full);
+        free(rel);
+    }
+    closedir(d);
+    return rc;
+}
+
+static int cmp_bundle_files(const void *a, const void *b)
+{
+    return strcmp(((const struct bundle_file *)a)->path,
+                  ((const struct bundle_file *)b)->path);
+}
+
+static int cmp_str_ptrs(const void *a, const void *b)
+{
+    return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
 /* Parse + validate a manifest object. On error returns -1 with err set.
  * `sig_ok` is set to 1 when a signature is present AND valid, 0 when
- * absent; a present-but-invalid signature is an error (-1). */
-static int parse_manifest(const jval_t *obj, struct manifest *m, char *err,
-                          size_t errcap, int *sig_ok)
+ * absent; a present-but-invalid signature is an error (-1).
+ * `bundle_dir` is the extracted bundle tree: signature v2 covers
+ * every file in it, so verification walks it. It may be NULL only
+ * for an unsigned manifest. */
+static int parse_manifest(const jval_t *obj, const char *bundle_dir,
+                          struct manifest *m, char *err, size_t errcap,
+                          int *sig_ok)
 {
     memset(m, 0, sizeof(*m));
     *sig_ok = 0;
@@ -665,7 +858,7 @@ static int parse_manifest(const jval_t *obj, struct manifest *m, char *err,
         goto fail;
     }
     m->bundle_hash = strdup(s);
-    /* Optional signature. */
+    /* Optional signature (v2; v1 is rejected, fail closed). */
     v = json_obj_get(obj, "signature");
     if (v) {
         if (v->type != J_OBJ) {
@@ -678,6 +871,21 @@ static int parse_manifest(const jval_t *obj, struct manifest *m, char *err,
         if (strcmp(alg, "ed25519") != 0) {
             snprintf(err, errcap,
                      "manifest: unsupported signature algorithm '%s'", alg);
+            goto fail;
+        }
+        /* Version gate first, so a v1 bundle gets the re-sign error
+         * rather than a confusing files/encoding error. v1 carried
+         * no version field at all. */
+        const jval_t *ver = json_obj_get(v, "version");
+        if (!ver || (ver->type == J_NUM && ver->number == 1)) {
+            snprintf(err, errcap,
+                     "manifest: signature version 1 no longer accepted, "
+                     "re-sign the bundle (sevyn app sign)");
+            goto fail;
+        }
+        if (ver->type != J_NUM || ver->number != 2) {
+            snprintf(err, errcap,
+                     "manifest: unsupported signature version");
             goto fail;
         }
         const char *key_id = req_str(v, "keyId", err, errcap);
@@ -719,17 +927,125 @@ static int parse_manifest(const jval_t *obj, struct manifest *m, char *err,
                      "manifest: keyId does not match publicKey");
             goto fail;
         }
-        /* Verify the signature over the signing input. */
-        char input[512];
-        int n = snprintf(input, sizeof(input),
-                         "sevyn-bundle-v1\n%s\n%s\n%s\n", m->id, m->version,
-                         m->bundle_hash);
-        if (n < 0 || (size_t)n >= sizeof(input)) {
-            snprintf(err, errcap, "manifest: signing input too long");
+        /* signature.files must name every bundle file (except
+         * manifest.json) with its sha256. Validate its shape, then
+         * require the extracted tree to match it exactly: an added,
+         * removed or swapped file refuses the bundle. */
+        const jval_t *files = json_obj_get(v, "files");
+        if (!files || files->type != J_OBJ) {
+            snprintf(err, errcap,
+                     "manifest: signature.files must be an object "
+                     "covering every bundle file");
             goto fail;
         }
-        if (!ed25519_verify(m->sig_pubkey, m->sig_value,
-                            (const unsigned char *)input, (size_t)n)) {
+        for (size_t i = 0; i < files->len; i++) {
+            const char *fh = json_str(files->items[i]);
+            if (!valid_bundle_relpath(files->keys[i])) {
+                snprintf(err, errcap,
+                         "manifest: signature.files has invalid path "
+                         "'%s'",
+                         files->keys[i]);
+                goto fail;
+            }
+            if (!fh || !is_hex(fh, 64)) {
+                snprintf(err, errcap,
+                         "manifest: signature.files['%s'] must be a "
+                         "sha256 hex string",
+                         files->keys[i]);
+                goto fail;
+            }
+        }
+        if (!bundle_dir) {
+            snprintf(err, errcap,
+                     "manifest: cannot verify signature without the "
+                     "bundle contents");
+            goto fail;
+        }
+        struct bundle_files actual;
+        memset(&actual, 0, sizeof(actual));
+        if (collect_bundle_files(bundle_dir, "", 0, &actual, err,
+                                 errcap) != 0) {
+            bundle_files_free(&actual);
+            goto fail;
+        }
+        qsort(actual.v, actual.n, sizeof(*actual.v), cmp_bundle_files);
+        /* Sorted signature.files keys, for the pairwise compare and
+         * the signed input (paths sorted by UTF-8 byte order). */
+        const char **sig_paths = (const char **)calloc(
+            files->len ? files->len : 1, sizeof(*sig_paths));
+        if (!sig_paths) {
+            bundle_files_free(&actual);
+            snprintf(err, errcap, "out of memory");
+            goto fail;
+        }
+        for (size_t i = 0; i < files->len; i++)
+            sig_paths[i] = files->keys[i];
+        qsort(sig_paths, files->len, sizeof(*sig_paths), cmp_str_ptrs);
+        int files_match = (actual.n == files->len);
+        const char *mismatch = NULL;
+        if (files_match) {
+            for (size_t i = 0; i < actual.n; i++) {
+                const char *fh =
+                    json_str(json_obj_get(files, sig_paths[i]));
+                if (strcmp(actual.v[i].path, sig_paths[i]) != 0 ||
+                    strcmp(actual.v[i].hash, fh) != 0) {
+                    files_match = 0;
+                    mismatch = sig_paths[i];
+                    break;
+                }
+            }
+        }
+        if (!files_match) {
+            if (mismatch)
+                snprintf(err, errcap,
+                         "manifest: signature file list does not match "
+                         "bundle contents (%s)",
+                         mismatch);
+            else
+                snprintf(err, errcap,
+                         "manifest: signature file list does not match "
+                         "bundle contents (%zu signed, %zu present)",
+                         files->len, actual.n);
+            free(sig_paths);
+            bundle_files_free(&actual);
+            goto fail;
+        }
+        /* Signed input: "sevyn-bundle-v2\n" + canonical manifest
+         * (without signature) + "\n" + "<path>\n<sha256hex>\n" per
+         * file, paths sorted. The canonical manifest covers every
+         * manifest field — permissions, system, kind/slot,
+         * native/binary, bundleHash, and any future field. */
+        char *canon = json_canonical_excluding(obj, "signature");
+        if (!canon) {
+            free(sig_paths);
+            bundle_files_free(&actual);
+            snprintf(err, errcap, "manifest: cannot canonicalize");
+            goto fail;
+        }
+        size_t input_len = strlen("sevyn-bundle-v2\n") + strlen(canon) + 1;
+        for (size_t i = 0; i < actual.n; i++)
+            input_len += strlen(actual.v[i].path) + 1 + 64 + 1;
+        char *input = (char *)malloc(input_len + 1);
+        if (!input) {
+            free(canon);
+            free(sig_paths);
+            bundle_files_free(&actual);
+            snprintf(err, errcap, "out of memory");
+            goto fail;
+        }
+        char *w = input;
+        w += sprintf(w, "sevyn-bundle-v2\n%s\n", canon);
+        for (size_t i = 0; i < actual.n; i++)
+            w += sprintf(w, "%s\n%s\n", actual.v[i].path,
+                         actual.v[i].hash);
+        free(canon);
+        free(sig_paths);
+        bundle_files_free(&actual);
+        int sig_valid = ed25519_verify(m->sig_pubkey, m->sig_value,
+                                       (const unsigned char *)input,
+                                       (size_t)(w - input));
+        free(input);
+        if (!sig_valid) {
             snprintf(err, errcap,
                      "manifest: signature verification failed");
             goto fail;
@@ -831,6 +1147,27 @@ static struct reg_entry *registry_find(struct registry *r, const char *id)
     return NULL;
 }
 
+/* Key continuity: a signed installed app may only be replaced by a
+ * bundle signed with the same key, so nobody can take over a signed
+ * app's id (and its data/permissions) with a differently-signed or
+ * unsigned bundle. The one exception is a valid trusted signature:
+ * official takeover, and image-key rotation for stock apps (each
+ * image build signs with a fresh key). An unsigned installed app may
+ * be replaced by anything the other rules allow; a signed
+ * replacement then binds the id to its key. Returns 1 when the
+ * replacement may proceed. */
+static int key_continuity_ok(const struct reg_entry *existing,
+                             const struct manifest *m, int trusted)
+{
+    if (!existing || !existing->sig_key_id)
+        return 1;
+    if (trusted)
+        return 1;
+    if (!m->has_signature)
+        return 0;
+    return strcmp(existing->sig_key_id, m->sig_key_id) == 0;
+}
+
 static int registry_remove(struct registry *r, const char *id)
 {
     for (size_t i = 0; i < r->n; i++) {
@@ -849,8 +1186,6 @@ static int registry_remove(struct registry *r, const char *id)
             free(e->sig_key_id);
             free(e->kind);
             free(e->slot);
-        free(e->kind);
-        free(e->slot);
             memmove(&r->entries[i], &r->entries[i + 1],
                     (r->n - i - 1) * sizeof(*e));
             r->n--;
@@ -1248,7 +1583,8 @@ static int cmd_install(const char *bundle_path)
             goto out;
         }
         int sig_ok = 0;
-        if (parse_manifest(root, &m, err, sizeof(err), &sig_ok) != 0) {
+        if (parse_manifest(root, tmp_dir, &m, err, sizeof(err),
+                           &sig_ok) != 0) {
             json_free(root);
             log_line("LOADER install failed: %s", err);
             goto out;
@@ -1314,6 +1650,15 @@ static int cmd_install(const char *bundle_path)
             log_line("LOADER install refused: replacing system app %s "
                      "requires a trusted signature",
                      m.id);
+            registry_free(&reg);
+            rc = 3;
+            goto out;
+        }
+        if (!key_continuity_ok(existing, &m, trusted)) {
+            log_line("LOADER install refused: key continuity: %s is "
+                     "signed with key %s; a replacement must be signed "
+                     "with the same key (or a trusted key)",
+                     m.id, existing->sig_key_id);
             registry_free(&reg);
             rc = 3;
             goto out;
@@ -1551,19 +1896,25 @@ static int peek_bundle(const char *bundle, char **id_out, char *ver,
     size_t len = 0;
     char *data = mp ? read_file(mp, &len) : NULL;
     free(mp);
-    rm_rf(tmp);
-    if (!data)
+    if (!data) {
+        rm_rf(tmp);
         return -1;
+    }
     char jerr[128];
     jval_t *root = json_parse(data, jerr, sizeof(jerr));
     free(data);
-    if (!root)
+    if (!root) {
+        rm_rf(tmp);
         return -1;
+    }
     char err[256];
     struct manifest m;
     int sig_ok = 0;
-    int rc = parse_manifest(root, &m, err, sizeof(err), &sig_ok);
+    /* Signature v2 verification walks the extracted tree, so tmp
+     * stays alive until the manifest is parsed. */
+    int rc = parse_manifest(root, tmp, &m, err, sizeof(err), &sig_ok);
     json_free(root);
+    rm_rf(tmp);
     if (rc != 0)
         return -1;
     *id_out = strdup(m.id);
@@ -1730,7 +2081,7 @@ static int verify_bundle(const char *bundle_path, const char *tmp_dir)
     }
     struct manifest m;
     int sig_ok = 0;
-    if (parse_manifest(root, &m, err, sizeof(err), &sig_ok) != 0) {
+    if (parse_manifest(root, tmp_dir, &m, err, sizeof(err), &sig_ok) != 0) {
         json_free(root);
         log_line("LOADER verify failed: %s", err);
         verify_error("%s", err);
@@ -1759,6 +2110,19 @@ static int verify_bundle(const char *bundle_path, const char *tmp_dir)
     }
     int trusted = (m.has_signature &&
                    key_trusted(m.sig_key_id, m.sig_pubkey));
+    if (m.kind && strcmp(m.kind, "shell-component") == 0 &&
+        !m.has_signature) {
+        log_line("LOADER verify refused: %s is a shell-component and "
+                 "requires a valid signature (self-signed allowed)",
+                 m.id);
+        verify_error("%s is a shell-component and requires a valid "
+                     "signature (self-signed allowed)",
+                     m.id);
+        manifest_free(&m);
+        free(manifest_path);
+        free(hbc_path);
+        return 3;
+    }
     if (m.system && !trusted) {
         log_line("LOADER verify failed: %s claims system without a "
                  "trusted signature",
@@ -1815,6 +2179,22 @@ static int verify_bundle(const char *bundle_path, const char *tmp_dir)
                  m.id);
         verify_error("replacing system app %s requires a trusted signature",
                      m.id);
+        registry_free(&reg);
+        manifest_free(&m);
+        free(manifest_path);
+        free(hbc_path);
+        return 3;
+    }
+    /* Mirror install's key-continuity rule for the same reason. */
+    if (!key_continuity_ok(existing, &m, trusted)) {
+        log_line("LOADER verify refused: key continuity: %s is signed "
+                 "with key %s; a replacement must be signed with the "
+                 "same key (or a trusted key)",
+                 m.id, existing->sig_key_id);
+        verify_error("key continuity: %s is signed with key %s; a "
+                     "replacement must be signed with the same key "
+                     "(or a trusted key)",
+                     m.id, existing->sig_key_id);
         registry_free(&reg);
         manifest_free(&m);
         free(manifest_path);
