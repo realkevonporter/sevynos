@@ -15,3 +15,4 @@ export const Pressable = "Pressable" as const;
 export const ScrollView = "ScrollView" as const;
 export const TextInput = "TextInput" as const;
 export const WebView = "WebView" as const;
+export const BlurView = "BlurView" as const;

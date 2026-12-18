@@ -3,7 +3,9 @@
 // A floating, centered glass pill at the bottom of the screen — not a
 // full-width bar. Translucent white over the dark desktop reads as
 // frosted glass; a 1px edge ring, top highlight, and bottom shade give
-// it the Liquid Glass edge. No compositor backdrop blur: the
+// it the Liquid Glass edge. The pill is a BlurView: the host painter
+// blurs the wallpaper painted under it in this surface (real
+// backdrop blur, vibrancy included). No compositor backdrop blur: the
 // shell is ONE Background layer surface (wallpaper + top bar +
 // dock in a single surface), so a Genesis blur region cannot
 // sit between the wallpaper and the dock icons — on the GF65
@@ -43,7 +45,7 @@
 // the apps-only pill the m-checks measure.
 
 import * as React from "react";
-import { View, Text, Pressable, Image } from "./host";
+import { View, Text, Pressable, Image, BlurView } from "./host";
 import { type ShellApp } from "./apps";
 import type { ContextMenuEvent, PressEvent } from "../../rn/renderer/sevyn-renderer";
 import {
@@ -423,7 +425,9 @@ export function Dock(props: DockProps): React.ReactElement {
           padding: 1,
         }}
       >
-        <View
+        <BlurView
+          intensity={60}
+          tint={props.mode === "light" ? "light" : "dark"}
           style={{
             flexDirection: "row",
             alignItems: "flex-end",
@@ -644,7 +648,7 @@ export function Dock(props: DockProps): React.ReactElement {
               </View>
             );
           })}
-        </View>
+        </BlurView>
         {/* Top highlight: a 1px strip whose rounded corners taper it
             to follow the pill's top curve (the painter's rounded-rect
             SDF cuts the strip where the edge curves away). */}

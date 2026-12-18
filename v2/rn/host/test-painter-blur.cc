@@ -88,6 +88,15 @@ int main() {
   check(redAt(p2, 2, 2) < 30, "rounded corner outside mask unblurred");
   check(redAt(p2, 50, 50) > 225, "centre tinted white");
 
+  // Vibrancy: saturated colour under glass gets more saturated.
+  Painter p3(100, 100);
+  p3.beginFrame(0x804040ff); // muted red
+  DrawOp blur3 = blur;
+  blur3.w = 100; blur3.h = 100; blur3.radius = 0;
+  blur3.color = 0xffffff00; // no tint
+  p3.paint({blur3});
+  check(redAt(p3, 50, 50) > 128, "vibrancy saturates backdrop");
+
   printf("%d passed, %d failed\n", g_passed, g_failed);
   return g_failed == 0 ? 0 : 1;
 }

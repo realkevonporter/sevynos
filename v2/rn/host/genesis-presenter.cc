@@ -236,10 +236,17 @@ const char* kTexFragmentMain =
     "    vec2 buv = vec2(v_screen.x / u_surface.x,"
     " 1.0 - v_screen.y / u_surface.y);\n"
     "    vec3 acc = vec3(0.0);\n"
-    "    for (int i = -2; i <= 2; i++)\n"
-    "      for (int j = -2; j <= 2; j++)\n"
-    "        acc += texture2D(u_tex, buv + vec2(float(i), float(j)) * u_blur_step).rgb;\n"
-    "    acc /= 25.0;\n"
+    "    float wsum = 0.0;\n"
+    "    for (int i = -4; i <= 4; i++)\n"
+    "      for (int j = -4; j <= 4; j++) {\n"
+    "        float gw = exp(-float(i * i + j * j) / 8.0);\n"
+    "        acc += gw * texture2D(u_tex, buv + vec2(float(i), float(j)) * u_blur_step).rgb;\n"
+    "        wsum += gw;\n"
+    "      }\n"
+    "    acc /= wsum;\n"
+    // Vibrancy: glass saturates what shows through it.
+    "    float lum = dot(acc, vec3(0.299, 0.587, 0.114));\n"
+    "    acc = clamp(mix(vec3(lum), acc, 1.25), 0.0, 1.0);\n"
     "    vec3 tint = u_linear > 0.5 ? srgbToLin(u_tint.rgb) : u_tint.rgb;\n"
     "    float mask = u_radius > 0.0 ? roundedCov(v_pos, u_rect, u_radius) : 1.0;\n"
     "    gl_FragColor = vec4(mix(acc, tint, u_tint.a), mask * clip * u_opacity);\n"
@@ -1516,7 +1523,7 @@ bool GenesisPresenter::present(const std::vector<DrawOp>& ops, uint32_t bg,
         glUniform1f(texMode_, 4.0f);
         glUniform4f(texRect_, op.x, op.y, op.w, op.h);
         glUniform1f(texRadius_, clampRadius(op.radius, op.w, op.h));
-        float step = std::max(1.0f, op.blurRadius * 0.5f);
+        float step = std::max(1.0f, op.blurRadius * 0.35f);
         glUniform2f(texBlurStep_, step / (float)width_,
                     step / (float)height_);
         glActiveTexture(GL_TEXTURE0);

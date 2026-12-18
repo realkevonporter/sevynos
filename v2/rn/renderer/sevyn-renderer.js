@@ -935,7 +935,36 @@ function emitInstanceBody(inst, ox, oy, ops, clip) {
     return;
   }
 
-  if (inst.type === "View" || inst.type === "Pressable") {
+  if (inst.type === "BlurView") {
+    // Real backdrop blur: the host painters blur what is already
+    // painted under this rect (wallpaper under shell glass, post
+    // content under a Crew veil), then mix the tint. Children
+    // recurse after and stay sharp. Props mirror expo-blur:
+    // intensity 0..100, tint light/dark/default; style may carry
+    // an explicit tint colour via backgroundColor.
+    const p = inst.props || {};
+    const intensity = Math.max(
+      0,
+      Math.min(100, typeof p.intensity === "number" ? p.intensity : 50),
+    );
+    const dark = typeof p.tint === "string" && p.tint.indexOf("dark") !== -1;
+    const alpha = Math.round(255 * (0.2 + 0.5 * (intensity / 100)));
+    const tintHex =
+      st.backgroundColor ||
+      (dark ? "#000000" : "#ffffff") +
+        alpha.toString(16).padStart(2, "0");
+    ops.push({
+      type: "backdropBlur",
+      x,
+      y,
+      w,
+      h,
+      radius: st.borderRadius || 0,
+      blurRadius: 2 + intensity * 0.32,
+      color: tintHex,
+      nodeId,
+    });
+  } else if (inst.type === "View" || inst.type === "Pressable") {
     // A View that declares onContextMenu (gap unit 11, audit #14:
     // the shell desktop surface) is hit-testable: its rect carries
     // its yogaId, so a right-click on empty desktop space dispatches
