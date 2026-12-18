@@ -19,6 +19,7 @@ declare module "react" {
       ScrollView: any;
       TextInput: any;
       WebView: any;
+      BlurView: any;
     }
   }
 }

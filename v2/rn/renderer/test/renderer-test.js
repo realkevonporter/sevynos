@@ -3866,5 +3866,32 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     assert.ok(texts.some((o) => o.text === "abcd"));
   });
 
+  // BlurView: real backdropBlur op, children after it (sharp).
+  renderer.update(
+    h(
+      "View",
+      { style: { width: 400, height: 300, backgroundColor: "#123456" } },
+      h(
+        "BlurView",
+        {
+          intensity: 60,
+          tint: "dark",
+          style: { height: 64, borderRadius: 20, backgroundColor: "#ffffff1f" },
+        },
+        h("Text", { style: { fontSize: 14, color: "#fff" } }, "glass"),
+      ),
+    ),
+  );
+  check("BlurView emits backdropBlur op before children", () => {
+    const ops = lastPresent().ops;
+    const blur = ops.find((o) => o.type === "backdropBlur");
+    assert.ok(blur, "backdropBlur op present");
+    assert.equal(blur.radius, 20);
+    assert.ok(Math.abs(blur.blurRadius - 21.2) < 0.01, "radius from intensity");
+    assert.equal(blur.color, "#ffffff1f");
+    const textIdx = ops.findIndex((o) => o.type === "text" && o.text === "glass");
+    assert.ok(ops.indexOf(blur) < textIdx, "blur paints before children");
+  });
+
   console.log(`\n${passed} renderer checks passed`);
 })();

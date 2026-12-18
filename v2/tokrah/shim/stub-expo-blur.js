@@ -37,19 +37,13 @@ function BlurView(props) {
       p.children,
     );
   }
-  // No native component (reconciler/tests): frosted scrim fallback.
-  // Still obscures — a BlurView must never be transparent, or
-  // privacy veils (Crew) leak their content.
-  const dark = tint.indexOf("dark") !== -1;
-  const alpha = Math.min(
-    0.97,
-    0.35 + (Math.max(0, Math.min(100, intensity)) / 100) * 0.6,
+  // Reconciler renderer: the host "BlurView" component emits a
+  // real BackdropBlur op (same painters as Fabric). No scrim.
+  return React.createElement(
+    "BlurView",
+    { style: p.style, intensity, tint, pointerEvents: p.pointerEvents },
+    p.children,
   );
-  const bg = dark ? "rgba(0,0,0," + alpha + ")" : "rgba(255,255,255," + alpha + ")";
-  const style = Array.isArray(p.style)
-    ? p.style.concat([{ backgroundColor: bg }])
-    : [p.style, { backgroundColor: bg }];
-  return React.createElement(View, { style, pointerEvents: p.pointerEvents }, p.children);
 }
 module.exports = { BlurView, default: BlurView };
 

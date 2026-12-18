@@ -1860,6 +1860,10 @@ std::vector<DrawOp> RnHost::parseOps(jsi::Runtime& rt,
       op.kind = DrawOp::Kind::PushClip;
     } else if (type == "popClip") {
       op.kind = DrawOp::Kind::PopClip;
+    } else if (type == "backdropBlur") {
+      // Reconciler BlurView (shell glass, expo-blur reconciler):
+      // same DrawOp the Fabric SevynBlurView mount emits.
+      op.kind = DrawOp::Kind::BackdropBlur;
     } else {
       continue;
     }
@@ -1869,6 +1873,13 @@ std::vector<DrawOp> RnHost::parseOps(jsi::Runtime& rt,
     op.h = num("h");
     op.radius = num("radius");
     op.nodeId = (int)num("nodeId", -1);
+    if (op.kind == DrawOp::Kind::BackdropBlur) {
+      op.blurRadius = num("blurRadius", 18);
+      uint32_t c = 0xffffff80;
+      if (hasProp(rt, o, "color"))
+        parseColor(jsString(rt, jsProp(rt, o, "color")), c);
+      op.color = c;
+    }
     if (op.kind == DrawOp::Kind::Rect || op.kind == DrawOp::Kind::Text) {
       uint32_t c = 0x000000ff;
       if (hasProp(rt, o, "color"))

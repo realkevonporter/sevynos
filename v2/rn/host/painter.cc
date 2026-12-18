@@ -1988,6 +1988,13 @@ void Painter::drawBackdropBlur(const DrawOp& op) {
       if (cov <= 0.0f)
         continue;
       float* s = &a[((size_t)(y - sy0) * sw + (x - sx0)) * 3];
+      // Vibrancy: glass saturates what shows through it (matches
+      // the GPU presenter's mode-4 shader).
+      float lum = 0.299f * s[0] + 0.587f * s[1] + 0.114f * s[2];
+      float sat[3];
+      for (int c = 0; c < 3; c++)
+        sat[c] = std::max(0.0f, std::min(255.0f, lum + (s[c] - lum) * 1.25f));
+      s = sat;
       uint8_t r = (uint8_t)std::lround(s[0] + (tr - s[0]) * ta);
       uint8_t g = (uint8_t)std::lround(s[1] + (tg - s[1]) * ta);
       uint8_t bl = (uint8_t)std::lround(s[2] + (tb - s[2]) * ta);

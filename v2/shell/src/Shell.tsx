@@ -19,7 +19,7 @@
 // LAUNCHED event (or a STOPPED/CRASHED for the same id) arrives.
 
 import * as React from "react";
-import { View, Text, Pressable } from "./host";
+import { View, Text, Pressable, BlurView } from "./host";
 import { Dock } from "./Dock";
 import { applyMinimizedChanged, type MinimizedWindow } from "./minimized";
 import { Onboarding } from "./Onboarding";
@@ -1550,7 +1550,9 @@ export function Shell(): React.ReactElement {
               padding: 1,
             }}
           >
-            <View
+            <BlurView
+              intensity={60}
+              tint={mode === "light" ? "light" : "dark"}
               style={{
                 flex: 1,
                 flexDirection: "row",
@@ -1649,7 +1651,7 @@ export function Shell(): React.ReactElement {
                   }
                 }}
               />
-            </View>
+            </BlurView>
             {/* Top highlight: a 1px strip just inside the ring. */}
             <View
               style={{
