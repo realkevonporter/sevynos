@@ -1,16 +1,29 @@
 // SevynOS v2 — Store entry point (evaluated by Hermes in the
-// host). Renders <Store /> into the app window (M9: sized from Sevyn.width/height).
+// host). Renders <Store /> into the app window. Also registers
+// with AppRegistry when the Fabric host provides it, so the
+// bundle carries the standard RN entry contract.
 
 import * as React from "react";
 import { render } from "../../rn/renderer/sevyn-renderer";
 import { ErrorBoundary } from "./error-boundary";
 import { Store } from "./Store";
 
-// A render error with no boundary unmounts the root and the window
-// goes blank (2026-12-04: pressing play threw in the post-play
-// commit). The boundary keeps a fallback screen with a retry
-// instead of the blank window.
-render(React.createElement(ErrorBoundary, null, React.createElement(Store)), {
+function StoreRoot(): React.ReactElement {
+  return React.createElement(ErrorBoundary, null, React.createElement(Store));
+}
+
+const registry = (
+  globalThis as unknown as {
+    AppRegistry?: {
+      registerComponent: (name: string, factory: () => unknown) => void;
+    };
+  }
+).AppRegistry;
+if (registry && typeof registry.registerComponent === "function") {
+  registry.registerComponent("store", () => StoreRoot);
+}
+
+render(React.createElement(StoreRoot), {
   width: Sevyn.width || 800,
   height: Sevyn.height || 500,
   backgroundColor: "#111827",

@@ -65,7 +65,9 @@ import {
 // The hosted catalog (P8 serves it). https: `sevyn net fetch`
 // speaks TLS now (see the header), and the store forces HTTPS
 // (plain http 301s to https).
-export const CATALOG_URL = "https://store.sevynOS.org/catalog.json";
+export const CATALOG_URL = "https://api.sevynos.org/store/catalog.json";
+export const CATALOG_FALLBACK_URL = "https://store.sevynos.org/catalog.json";
+export const ICON_ORIGIN_URL = "https://store.sevynos.org/catalog.json";
 
 // The stock bundles staged in the image (make-bundles.py). Only
 // the empty-catalog-bundle fallback installs from pristine.
@@ -86,6 +88,11 @@ export interface CatalogApp {
   signature: CatalogSignature;
   bundle: string;
   featured: boolean;
+  publisherType: "company" | "individual" | "official";
+  publisherId: string;
+  publisherName: string;
+  sizeBytes: number;
+  publishedAt: string;
 }
 
 export interface Catalog {
@@ -180,6 +187,15 @@ export function parseCatalog(text: string): CatalogResult {
       signature,
       bundle,
       featured: entry.featured === true,
+      publisherType:
+        entry.publisherType === "company" || entry.publisherType === "individual"
+          ? entry.publisherType
+          : "official",
+      publisherId: asString(entry.publisherId) ?? "sevynos",
+      publisherName: asString(entry.publisherName) ?? "SevynOS",
+      sizeBytes:
+        typeof entry.sizeBytes === "number" && entry.sizeBytes >= 0 ? entry.sizeBytes : 0,
+      publishedAt: asString(entry.publishedAt) ?? "",
     });
   }
   return { ok: true, catalog: { version: parsed.version, updated, apps } };
@@ -220,6 +236,29 @@ export { compareVersions } from "./store-download";
 /** The pristine bundle path for a stock app id. */
 export function pristinePath(appId: string): string {
   return PRISTINE_DIR + "/" + appId + ".sevyn";
+}
+
+export function developerName(app: CatalogApp): string {
+  return app.publisherName || "SevynOS";
+}
+export function developerKind(app: CatalogApp): string {
+  return app.publisherType === "company"
+    ? "Company"
+    : app.publisherType === "individual"
+      ? "Individual developer"
+      : "Official publisher";
+}
+export function isVerifiedDeveloper(app: CatalogApp): boolean {
+  return (
+    app.signature === "trusted" ||
+    app.publisherType === "official" ||
+    (app.publisherType === "company" && app.publisherId === "sevynos")
+  );
+}
+export function formatSize(bytes: number): string {
+  if (bytes <= 0) return "";
+  if (bytes < 1024 * 1024) return Math.round(bytes / 1024) + " KB";
+  return (bytes / (1024 * 1024)).toFixed(1) + " MB";
 }
 
 /** The ids with a bundle in pristine, from `sevyn files list`. */
@@ -279,6 +318,8 @@ export function Store(): React.ReactElement {
   const [tab, setTab] = React.useState<Tab>("featured");
   const [query, setQuery] = React.useState<string>("");
   const [category, setCategory] = React.useState<string>(CATEGORY_ALL);
+  const [sort, setSort] = React.useState<string>("featured");
+  const [catalogSource, setCatalogSource] = React.useState<string>(CATALOG_URL);
   const [selected, setSelected] = React.useState<CatalogApp | null>(null);
   const [installDialog, setInstallDialog] = React.useState<{
     path: string;
@@ -309,11 +350,16 @@ export function Store(): React.ReactElement {
     setLoadingCatalog(true);
     setCatalogError(null);
     try {
-      const { code, out } = await runCliAsync(
-        "sevyn net fetch --method GET " + CATALOG_URL,
-      );
+      let source = CATALOG_URL;
+      let reply = await runCliAsync("sevyn net fetch --method GET " + CATALOG_URL);
+      let result = parseFetchReply(reply.code, reply.out);
+      if (!result.ok) {
+        source = CATALOG_FALLBACK_URL;
+        reply = await runCliAsync("sevyn net fetch --method GET " + CATALOG_FALLBACK_URL);
+        result = parseFetchReply(reply.code, reply.out);
+      }
       if (!mountedRef.current) return;
-      const result = parseFetchReply(code, out);
+      setCatalogSource(source);
       if (result.ok) {
         setCatalog(result.catalog);
         setCatalogError(null);
@@ -402,7 +448,7 @@ export function Store(): React.ReactElement {
     setStatus("Downloading " + app.name + "…");
     setDownloading(app.id);
     try {
-      const result = await downloadAndVerify(runCliAsync, runCli, CATALOG_URL, app);
+      const result = await downloadAndVerify(runCliAsync, runCli, catalogSource, app);
       if (!mountedRef.current) return;
       if (!result.ok) {
         setStatus(null);
@@ -434,7 +480,7 @@ export function Store(): React.ReactElement {
       if (isStockAppIcon(app.id)) continue;
       if (cached.has(app.id) || iconPaths.has(app.id)) continue;
       if (!isSafeAppId(app.id)) continue;
-      const url = resolveCatalogUrl(CATALOG_URL, app.icon);
+      const url = resolveCatalogUrl(ICON_ORIGIN_URL, app.icon);
       if (url === "") continue;
       const path = iconCachePath(app.id);
       try {
@@ -511,28 +557,41 @@ export function Store(): React.ReactElement {
   const visibleApps = React.useMemo(() => {
     if (!catalog) return [];
     const q = query.trim().toLowerCase();
-    return catalog.apps.filter((app) => {
-      if (tab === "featured" && !app.featured) return false;
-      if (tab === "browse" && category === CATEGORY_INSTALLED && !installed.has(app.id))
-        return false;
-      if (
-        tab === "browse" &&
-        category !== CATEGORY_ALL &&
-        category !== CATEGORY_INSTALLED &&
-        app.category !== category
-      )
-        return false;
-      if (q === "") return true;
-      return (
-        app.name.toLowerCase().includes(q) ||
-        app.description.toLowerCase().includes(q) ||
-        app.category.toLowerCase().includes(q)
-      );
-    });
-  }, [catalog, tab, category, query, installed]);
+    return catalog.apps
+      .filter((app) => {
+        if (tab === "featured" && !app.featured) return false;
+        if (tab === "browse" && category === CATEGORY_INSTALLED && !installed.has(app.id))
+          return false;
+        if (
+          tab === "browse" &&
+          category !== CATEGORY_ALL &&
+          category !== CATEGORY_INSTALLED &&
+          app.category !== category
+        )
+          return false;
+        if (q === "") return true;
+        return (
+          app.name.toLowerCase().includes(q) ||
+          app.description.toLowerCase().includes(q) ||
+          app.category.toLowerCase().includes(q) ||
+          developerName(app).toLowerCase().includes(q) ||
+          app.publisherId.toLowerCase().includes(q)
+        );
+      })
+      .sort((a, b) => {
+        if (sort === "name") return a.name.localeCompare(b.name);
+        if (sort === "developer")
+          return (
+            developerName(a).localeCompare(developerName(b)) ||
+            a.name.localeCompare(b.name)
+          );
+        if (sort === "recent") return b.publishedAt.localeCompare(a.publishedAt);
+        return Number(b.featured) - Number(a.featured) || a.name.localeCompare(b.name);
+      });
+  }, [catalog, tab, category, query, installed, sort]);
 
   function signatureBadge(app: CatalogApp): React.ReactElement {
-    if (app.signature === "trusted") {
+    if (isVerifiedDeveloper(app)) {
       return (
         <View
           style={{
@@ -740,12 +799,18 @@ export function Store(): React.ReactElement {
             >
               {app.name}
             </Text>
+            <Text style={{ ...typeStyle("body"), color: accentFill, marginTop: 2 }}>
+              {developerName(app)}
+              {isVerifiedDeveloper(app) ? " ✓" : ""}
+            </Text>
             <Text
-              style={{ ...typeStyle("body"), color: colors.textSecondary, marginTop: 4 }}
+              style={{ ...typeStyle("body"), color: colors.textSecondary, marginTop: 2 }}
             >
               {app.version}
+              {app.build > 0 ? " (build " + app.build + ")" : ""}
               {" • "}
               {app.category}
+              {formatSize(app.sizeBytes) ? " • " + formatSize(app.sizeBytes) : ""}
               {found !== undefined ? " • Installed" : ""}
             </Text>
           </View>
@@ -796,12 +861,18 @@ export function Store(): React.ReactElement {
             >
               {app.name}
             </Text>
+            <Text style={{ ...typeStyle("body"), color: accentFill, marginTop: 4 }}>
+              {developerName(app)}
+              {isVerifiedDeveloper(app) ? " ✓ Verified" : ""}
+            </Text>
             <Text
               style={{ ...typeStyle("body"), color: colors.textSecondary, marginTop: 4 }}
             >
               Version {app.version}
+              {app.build > 0 ? " (build " + app.build + ")" : ""}
               {" • "}
               {app.category}
+              {formatSize(app.sizeBytes) ? " • " + formatSize(app.sizeBytes) : ""}
             </Text>
             <View style={{ flexDirection: "row", marginTop: 8 }}>
               {signatureBadge(app)}
@@ -816,6 +887,43 @@ export function Store(): React.ReactElement {
         >
           {signatureNote(app)}
         </Text>
+        <Text
+          style={{
+            ...typeStyle("title3"),
+            fontWeight: "bold",
+            color: colors.textPrimary,
+            marginTop: 16,
+          }}
+        >
+          Developer
+        </Text>
+        <Text style={{ ...typeStyle("body"), color: colors.textSecondary, marginTop: 8 }}>
+          {developerName(app)}
+          {isVerifiedDeveloper(app) ? " ✓ Verified" : ""} • {developerKind(app)} • @
+          {app.publisherId}
+        </Text>
+        {catalog !== null &&
+        catalog.apps.some(
+          (other) => other.id !== app.id && other.publisherId === app.publisherId,
+        ) ? (
+          <View style={{ marginTop: 12 }}>
+            <Text
+              style={{
+                ...typeStyle("title3"),
+                fontWeight: "bold",
+                color: colors.textPrimary,
+              }}
+            >
+              More from {developerName(app)}
+            </Text>
+            {catalog.apps
+              .filter(
+                (other) => other.id !== app.id && other.publisherId === app.publisherId,
+              )
+              .slice(0, 5)
+              .map((other) => appRow(other))}
+          </View>
+        ) : null}
         <Text
           style={{
             ...typeStyle("title3"),
@@ -930,12 +1038,22 @@ export function Store(): React.ReactElement {
           </Text>
         </Pressable>
       </View>
+      <Text style={{ ...typeStyle("body"), color: colors.textSecondary, marginTop: 4 }}>
+        Apps by companies and individual developers — trust by badge, not gate.
+        {catalog !== null
+          ? " " +
+            catalog.apps.length +
+            " apps • " +
+            new Set(catalog.apps.map((a) => a.publisherId)).size +
+            " developers"
+          : ""}
+      </Text>
       <TextInput
         value={query}
         onChangeText={(text: string) => {
           setQuery(text);
         }}
-        placeholder="Search apps"
+        placeholder="Search apps or developers"
         // The search is the Store's front door: it takes focus on
         // mount so typing filters immediately (the Terminal input's
         // autoFocus precedent — the first autoFocus input wins).
@@ -1032,6 +1150,45 @@ export function Store(): React.ReactElement {
                 }}
               >
                 {cat}
+                {catalog !== null && cat !== CATEGORY_ALL && cat !== CATEGORY_INSTALLED
+                  ? " (" + catalog.apps.filter((a) => a.category === cat).length + ")"
+                  : ""}
+              </Text>
+            </Pressable>
+          ))}
+        </View>
+      ) : null}
+      {selected === null && tab === "browse" && catalog !== null ? (
+        <View style={{ flexDirection: "row", flexWrap: "wrap", marginTop: 4 }}>
+          {[
+            ["featured", "Featured"],
+            ["name", "Name"],
+            ["developer", "Developer"],
+            ["recent", "Recently updated"],
+          ].map(([value, label]) => (
+            <Pressable
+              key={value}
+              onPress={() => setSort(value)}
+              style={{
+                backgroundColor: sort === value ? accentFill : colors.hover,
+                borderRadius: 16,
+                height: 32,
+                paddingLeft: 12,
+                paddingRight: 12,
+                justifyContent: "center",
+                alignItems: "center",
+                marginRight: 8,
+                marginBottom: 8,
+              }}
+            >
+              <Text
+                style={{
+                  ...typeStyle("body"),
+                  fontWeight: "bold",
+                  color: sort === value ? accentOnFill : colors.textPrimary,
+                }}
+              >
+                {label}
               </Text>
             </Pressable>
           ))}
