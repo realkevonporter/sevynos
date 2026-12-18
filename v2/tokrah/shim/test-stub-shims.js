@@ -588,6 +588,43 @@ for (const [name, mod] of [
       typeof MobileAds.NativeMediaView === "function",
   );
 
+  // -- Modal overlay (GF65 identity switch sheet 2026-12-18):
+  //    visible transparent fade modal is a full-window absolute
+  //    overlay (not inline flex:1 collapsing in the header),
+  //    transparent honoured, opacity animated; hidden = null.
+  {
+    const inst = makeInstance();
+    const tree = render(inst, () =>
+      RNShim.Modal({
+        visible: true,
+        transparent: true,
+        animationType: "fade",
+        children: ReactStub.createElement("View", { testID: "sheet" }),
+      }),
+    );
+    const style = tree.props.style;
+    check(
+      "modal overlay absolute full-window topmost",
+      style[0].position === "absolute" &&
+        style[0].left === 0 &&
+        style[0].top === 0 &&
+        style[0].width > 0 &&
+        style[0].height > 0 &&
+        style[0].zIndex === 9999,
+    );
+    check(
+      "modal transparent honoured + fade opacity animated",
+      style[0].backgroundColor === "transparent" &&
+        style[1] &&
+        style[1].opacity !== undefined,
+    );
+    const inst2 = makeInstance();
+    const hidden = render(inst2, () =>
+      RNShim.Modal({ visible: false, transparent: true, children: null }),
+    );
+    check("modal hidden renders null", hidden === null);
+  }
+
   // -- Promise contract (GF65 Home 'then' of undefined): generic,
   //    native-module, and turbo-module stub calls resolve instead
   //    of returning bare undefined; stubs themselves are never
