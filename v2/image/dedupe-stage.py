@@ -13,8 +13,11 @@ relative symlinks to one kept copy.
 
 Safety: boot-critical and identity-sensitive trees are never
 touched (init, the canonical loader, exec dirs, kernel modules,
-firmware, CA certs, pristine bundles, installer bootloader
-files). Hardlinked files are skipped (cpio already stores them
+CA certs, pristine bundles, installer bootloader files).
+Firmware IS deduped: stage-firmware.py stages symlinked firmware
+dirs by content (nvidia/tu117/gsp -> ../tu116/gsp), so identical
+copies ride the ESP twice; request_firmware follows symlinks in
+the rootfs like any other open. Hardlinked files are skipped (cpio already stores them
 once). If any copy in a duplicate set is executable, the kept
 copy is made executable too, so a symlink never loses +x.
 
@@ -37,9 +40,7 @@ PROTECTED_PREFIXES = (
     "usr/sbin/",
     "usr/local/bin/",
     "lib/modules/",
-    "lib/firmware/",
     "usr/lib/modules/",
-    "usr/lib/firmware/",
     "etc/ssl/certs/",
     "usr/share/sevyn/pristine/",
     "usr/share/sevyn/install/",
@@ -139,10 +140,10 @@ def self_test():
         os.makedirs(os.path.join(stage, "usr/share/a"))
         os.makedirs(os.path.join(stage, "usr/share/b"))
         os.makedirs(os.path.join(stage, "usr/local/bin"))
-        os.makedirs(os.path.join(stage, "lib/firmware"))
+        os.makedirs(os.path.join(stage, "lib/modules"))
         for rel in ("usr/share/a/blob.bin", "usr/share/b/blob.bin",
                     "usr/local/bin/blob.bin",
-                    "lib/firmware/blob.bin"):
+                    "lib/modules/blob.bin"):
             with open(os.path.join(stage, rel), "wb") as f:
                 f.write(payload)
         small = b"y" * 100
@@ -162,8 +163,8 @@ def self_test():
             os.path.join(stage, "usr/local/bin/blob.bin")),
             "exec dir stays a real file")
         check(not os.path.islink(
-            os.path.join(stage, "lib/firmware/blob.bin")),
-            "firmware stays a real file")
+            os.path.join(stage, "lib/modules/blob.bin")),
+            "kernel modules stay real files")
         check(not os.path.islink(
             os.path.join(stage, "usr/share/b/small.bin")),
             "small files untouched")

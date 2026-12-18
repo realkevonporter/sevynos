@@ -165,8 +165,10 @@ jobs:
       - name: Guard v2 shell icons in initramfs
         run: |
           zstd -dc v2/image/build/initramfs.cpio.gz | cpio -t 2>/dev/null > /tmp/initramfs-list.txt
-          for f in files terminal browser settings music photos calendar notes calculator camera messages store video-calls voice-calls installer; do
-            grep -qx "usr/share/sevyn/shell/icons/$f.png" /tmp/initramfs-list.txt || { echo "error: missing icon usr/share/sevyn/shell/icons/$f.png in initramfs" >&2; exit 1; }
+          for f in browser calculator calendar calls camera code files installer maps messages music notes photos radio settings solitaire store studio terminal tokrah video; do
+            for m in light dark; do
+              grep -qx "usr/share/sevyn/shell/icons/$m/$f.png" /tmp/initramfs-list.txt || { echo "error: missing icon usr/share/sevyn/shell/icons/$m/$f.png in initramfs" >&2; exit 1; }
+            done
           done
       - name: Guard v2 commsd + mock comms servers in initramfs
         run: |
