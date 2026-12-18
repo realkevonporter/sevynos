@@ -2,8 +2,11 @@
 //
 // A floating, centered glass pill at the bottom of the screen — not a
 // full-width bar. Translucent white over the dark desktop reads as
-// frosted glass; a 1px edge ring, top highlight, and bottom shade give
-// it the Liquid Glass edge. The pill is a BlurView: the host painter
+// frosted glass; a 1px edge ring and bottom shade give it the
+// Liquid Glass edge. (No top highlight strip: on the GF65 it read
+// as a bright line along the pill's top edge — removed
+// 2026-12-18 at Kevon's word, same for the top bar.) The pill
+// is a BlurView: the host painter
 // blurs the wallpaper painted under it in this surface (real
 // backdrop blur, vibrancy included). No compositor backdrop blur: the
 // shell is ONE Background layer surface (wallpaper + top bar +
@@ -19,9 +22,11 @@
 // Behaviour (macOS 27):
 //   - icons shrink to fit the surface (no chevron scrolling);
 //   - magnification (RN shell slice 1, mockup): tiles grow by
-//     pointer distance. The host has no transform style, so this
-//     is a size-step: column widths follow magnifiedTileSize and
-//     the pill widens, tiles bottom-aligned so they grow upward;
+//     pointer distance, face-only inside fixed slots — the pill
+//     and every neighbour stay put, the magnified face is
+//     absolutely positioned bottom-anchored/centered over its
+//     slot (2026-12-18: the size-step version widened the pill
+//     and shifted the whole dock, Kevon's report);
 //   - a 4px dot under each running app, accent when focused;
 //   - right-clicking a tile opens a context menu for that app (M6:
 //     a Genesis-drawn menu): the menu itself lives in Shell.tsx —
@@ -97,8 +102,12 @@ export interface DockProps {
 
 export const DOCK_MAX_TILE = 56;
 export const DOCK_MIN_TILE = 40;
-export const DOCK_GAP = 8;
-export const DOCK_PAD_X = 8;
+// Gap 14 / pad 12 (2026-12-18, Kevon: "the apps has no space in
+// between"): the icon face paints at 112% of the tile, so an 8px
+// slot gap left only ~1px between icon faces. 14px leaves ~7px
+// of visible glass between faces at the 56px resting tile.
+export const DOCK_GAP = 14;
+export const DOCK_PAD_X = 12;
 export const DOCK_PAD_Y = 8;
 export const DOCK_BOTTOM_MARGIN = 8;
 export const DOCK_SIDE_MARGIN = 24;
@@ -115,20 +124,20 @@ export const DOCK_RADIUS = tokens.radii.dock;
 // dark glass in v1, like the shell's mode comment in Shell.tsx:
 // a light-mode dock glass is a follow-up, not this pass. The
 // values below are tokens.topbar.glass.dark, so the dock and the
-// top bar share one glass definition). The pill's #ffffff1f fill
-// composites over the desktop — but the edge ring is a slightly
-// larger View BEHIND the pill, so its #ffffff14 fill paints under
-// the pill too and tints the interior a second time. The desktop
-// under the dock is the default wallpaper's flat base #06080F
-// (6,8,15) — the auras, horizon, and grain do not reach the dock
-// band — so the interior reads (52,54,59): ring 8% over #06080F
-// is (25,27,33), then fill 12% over that is (52,54,59). The ring
-// edge alone reads (25,27,33); the top highlight white at 25%
-// over the interior reads (102,104,108); the bottom shade black
-// at 20% reads (41,43,47). (Composites computed from the
-// #0b0b0f-era measured values (57,57,59) / (30,30,33) /
-// (106,106,108) / (45,45,47) with the same floor-truncating
-// blend; the m-checks assert the (52,54,59) interior.)
+// top bar share one glass definition). The pill's fill composites
+// over the desktop — but the edge ring is a slightly larger View
+// BEHIND the pill, so its fill paints under the pill too and
+// tints the interior a second time. The desktop under the dock
+// is the default wallpaper's flat base #06080F (6,8,15), so with
+// the 2026-12-18 transparency pass (Kevon: "Make the dock and
+// top bar more transparent" — dark fill #ffffff1f 12% ->
+// #ffffff12 7%, edge #ffffff14 8% -> #ffffff0d 5%; light fill
+// #ffffffb3 70% -> #ffffff85 52%) the dark interior reads
+// (34,36,43): ring 5% over #06080F is (18,20,27), then fill 7%
+// over that is (34,36,43). The bottom shade black at 20% reads
+// (27,28,34). (Same floor-truncating blend as the measured
+// (52,54,59)-era values; the m-checks assert the (34,36,43)
+// interior.)
 export const DOCK_GLASS = tokens.topbar.glass.fill.dark;
 export const DOCK_GLASS_EDGE = tokens.topbar.glass.edge.dark;
 export const DOCK_GLASS_HIGHLIGHT = tokens.topbar.glass.highlight.dark;
@@ -194,8 +203,8 @@ export function minimizedExtraWidth(minimizedCount: number): number {
 // width surfaceWidth: as large as possible up to DOCK_MAX_TILE,
 // shrinking so the whole pill fits between the side margins.
 // extraFixed is minimizedExtraWidth's separator cost. Magnified
-// tiles widen the pill past resting width (macOS behaviour);
-// resting size itself reserves no headroom.
+// faces overflow their fixed slots; the pill never widens, so
+// resting size reserves no headroom.
 export function restingTileSize(
   n: number,
   surfaceWidth: number,
@@ -476,7 +485,7 @@ export function Dock(props: DockProps): React.ReactElement {
                 <View
                   key="drag-slot"
                   style={{
-                    width: ts,
+                    width: tile,
                     marginLeft: i === 0 ? 0 : DOCK_GAP,
                   }}
                 />
@@ -498,7 +507,10 @@ export function Dock(props: DockProps): React.ReactElement {
               <View
                 key={app.id}
                 style={{
-                  width: ts,
+                  // Fixed slot: magnification grows only the face
+                  // inside, never the column — pill width, slot
+                  // centers, and the dot below never move.
+                  width: tile,
                   marginLeft: i === 0 ? 0 : DOCK_GAP,
                   flexDirection: "column",
                   alignItems: "center",
@@ -520,17 +532,31 @@ export function Dock(props: DockProps): React.ReactElement {
                     props.onTileContextMenu(app.id, ev)
                   }
                   style={{
-                    width: ts,
-                    height: ts,
+                    width: tile,
+                    height: tile,
                   }}
                 >
-                  {tileFace(app, ts)}
+                  {/* Magnified face: absolutely positioned,
+                      bottom-anchored and centered over the fixed
+                      slot, overflowing it — neighbours and the
+                      pill do not move. */}
+                  <View
+                    style={{
+                      position: "absolute",
+                      left: Math.round((tile - ts) / 2),
+                      bottom: 0,
+                      width: ts,
+                      height: ts,
+                    }}
+                  >
+                    {tileFace(app, ts)}
+                  </View>
                   {badgeCount > 0 ? (
                     <View
                       style={{
                         position: "absolute",
-                        right: -3,
-                        top: -3,
+                        right: Math.round((tile - ts) / 2) - 3,
+                        top: tile - ts - 3,
                         minWidth: badgeSize,
                         height: badgeSize,
                         borderRadius: badgeSize / 2,
@@ -672,20 +698,8 @@ export function Dock(props: DockProps): React.ReactElement {
             );
           })}
         </BlurView>
-        {/* Top highlight: a 1px strip whose rounded corners taper it
-            to follow the pill's top curve (the painter's rounded-rect
-            SDF cuts the strip where the edge curves away). */}
-        <View
-          style={{
-            position: "absolute",
-            left: 1,
-            right: 1,
-            top: 1,
-            height: 1,
-            backgroundColor: glass.highlight,
-            borderRadius: DOCK_RADIUS,
-          }}
-        />
+        {/* No top highlight strip — it read as a bright line along
+            the pill's top edge on the GF65 (removed 2026-12-18). */}
         {/* Bottom shade, same shape, for depth. */}
         <View
           style={{

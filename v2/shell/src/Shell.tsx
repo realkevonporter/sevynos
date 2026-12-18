@@ -1606,8 +1606,9 @@ export function Shell(): React.ReactElement {
           {/* Top bar (polish surface (c), mode from surface (i)):
               32px, the dock's glass mirrored exactly — the edge ring
               is a 1px-larger View behind the fill (padding 1), the
-              highlight/shade are absolute 1px strips just inside
-              it. The glass, wordmark, and tray all follow the `mode`
+              shade is an absolute 1px strip just inside it (the
+              top highlight strip was removed 2026-12-18: bright
+              line artifact, same as the dock's). The glass, wordmark, and tray all follow the `mode`
               setting (surface (i) writes it): one alias flips the
               bar when the mode switch lands. */}
           <View
@@ -1719,17 +1720,8 @@ export function Shell(): React.ReactElement {
                 }}
               />
             </BlurView>
-            {/* Top highlight: a 1px strip just inside the ring. */}
-            <View
-              style={{
-                position: "absolute",
-                left: 1,
-                right: 1,
-                top: 1,
-                height: 1,
-                backgroundColor: tokens.topbar.glass.highlight[mode],
-              }}
-            />
+            {/* No top highlight strip — same bright-line artifact
+                as the dock's, removed 2026-12-18. */}
             {/* Bottom shade, same shape, for depth. */}
             <View
               style={{

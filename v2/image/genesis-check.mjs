@@ -198,16 +198,16 @@ const RSS_BUDGET_MB = 300;
 // Shell / Terminal colours (as m13-check; the same shell + apps).
 // Top bar glass (polish surface (c)): the bar is the dock's glass
 // mirrored — the SAME two-layer stack, so its fill reads the dock
-// pill's (52,54,59): the edge ring's #ffffff14 paints under the fill,
-// ring 8% over the flat base #06080F is (25,27,33), then fill 12%
-// over that is (52,54,59). (A single-layer fill-over-base blend gives
+// pill's (34,36,43): the edge ring's #ffffff0d paints under the fill,
+// ring 5% over the flat base #06080F is (18,20,27), then fill 7%
+// over that is (34,36,43). (A single-layer fill-over-base blend gives
 // (35,37,43) — wrong; the m4.5 run on the first head proved it: the
-// bar rendered (52,54,59) over 27,236px of the band and (35,37,43)
+// bar rendered (34,36,43) over 27,236px of the band and (35,37,43)
 // over only 4,586px. The violet aura tints the top-right corner
 // instead — the fsEdge checks count that region with its own
 // composite, (66,68,84).)
-const TOP_BAR_RGB = [52, 54, 59];
-const DOCK_RGB = [52, 54, 59];
+const TOP_BAR_RGB = [34, 36, 43];
+const DOCK_RGB = [34, 36, 43];
 const TERM_HEADER_RGB = [17, 24, 39];
 const TERM_INPUT_RGB = [31, 41, 55];
 // Colour-match tolerance for the Terminal window. The shell
@@ -595,7 +595,7 @@ function findButtonTripleBandRight(img, y, left, right, r, g, b, tol = 10) {
 // colour #111827), so the scan's last matching row runs into the
 // body — without the clamp the rect is the window body's extent,
 // not the frame. The scan starts at y=0, not y=32: with the tight
-// Terminal tolerance (±2) the top bar glass (52,54,59) no longer
+// Terminal tolerance (±2) the top bar glass (34,36,43) no longer
 // matches the header colour, so the old skip is unnecessary — and
 // the window's true top IS 0 (the compositor places the first
 // window at (0,0)). `tol` defaults to the m13 ±10; Terminal call

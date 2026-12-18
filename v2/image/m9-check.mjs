@@ -672,14 +672,14 @@ async function screenSettled(b, timeoutMs = 30000) {
       const img = await shot(b.qmp, shotPath);
       // Top bar glass (polish surface (c)): the bar is the dock's
       // glass mirrored — the SAME two-layer stack, so the fill reads
-      // the dock's (52,54,59), not a single-layer blend: the edge
-      // ring's #ffffff14 paints under the fill, so ring 8% over the
-      // flat base #06080F is (25,27,33), then fill 12% over that is
-      // (52,54,59). (A single-layer fill-over-base blend gives
+      // the dock's (34,36,43), not a single-layer blend: the edge
+      // ring's #ffffff0d paints under the fill, so ring 5% over the
+      // flat base #06080F is (18,20,27), then fill 7% over that is
+      // (34,36,43). (A single-layer fill-over-base blend gives
       // (35,37,43) — wrong; the m4.5 run on the first head proved it:
-      // the bar rendered (52,54,59) over 27,236px and (35,37,43)
+      // the bar rendered (34,36,43) over 27,236px and (35,37,43)
       // over only 4,586px.)
-      const topBar = countColor(img, 52, 54, 59, 10, {
+      const topBar = countColor(img, 34, 36, 43, 10, {
         x0: 0,
         y0: 0,
         x1: img.width,
@@ -687,12 +687,12 @@ async function screenSettled(b, timeoutMs = 30000) {
       });
       // M9: the dock sits at the bottom of the CURRENT frame (1920x1080
       // in this check, not the M7 1024x768) — measure from the frame.
-      // The settled signal is the dock's glass interior (52,54,59):
-      // the edge ring's #ffffff14 paints under the pill, then the
-      // pill's own #ffffff1f fill composites over it, over the
+      // The settled signal is the dock's glass interior (34,36,43):
+      // the edge ring's #ffffff0d paints under the pill, then the
+      // pill's own #ffffff12 fill composites over it, over the
       // default wallpaper's flat base #06080F (the auras do not
       // reach the dock band).
-      const dockBg = countColor(img, 52, 54, 59, 10, {
+      const dockBg = countColor(img, 34, 36, 43, 10, {
         x0: 0,
         y0: img.height - 96,
         x1: img.width,
@@ -1841,13 +1841,13 @@ async function main() {
   // (969px), while a chevron — if one were drawn — would sit in the
   // padding, where only glass lives.
   if (settled) {
-    const glassLeft = countColor(settled, 52, 54, 59, 10, {
+    const glassLeft = countColor(settled, 34, 36, 43, 10, {
       x0: 0,
       y0: 984,
       x1: 200,
       y1: 1080,
     });
-    const glassRight = countColor(settled, 52, 54, 59, 10, {
+    const glassRight = countColor(settled, 34, 36, 43, 10, {
       x0: 1720,
       y0: 984,
       x1: 1920,

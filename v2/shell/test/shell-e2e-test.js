@@ -571,7 +571,9 @@ const AI_BUTTON_SIZE = 56;
 const tiles = (ops) => {
   // Slice 1: resting dock tiles are 56px, same as the AI button,
   // so size no longer separates them — a dock tile is the square
-  // pressable backed by a dock icon image op at the same rect.
+  // pressable whose slot center carries a dock icon image op.
+  // The icon face paints at 112% of the tile (readable-icons
+  // pass), centered on the slot, so match by center, not rect.
   const icons = ops.filter(
     (o) =>
       o.type === "image" &&
@@ -588,7 +590,15 @@ const tiles = (ops) => {
         o.y >= 32 &&
         o.w === o.h &&
         o.w > 10 &&
-        icons.some((im) => im.x === o.x && im.y === o.y && im.w === o.w && im.h === o.h),
+        icons.some(
+          (im) =>
+            Math.abs(im.x + im.w / 2 - (o.x + o.w / 2)) <= 2 &&
+            // Bottom-anchored face: the icon's bottom sits a few
+            // px below the slot's (112% face), resting or
+            // magnified — the center rises as the face grows.
+            im.y + im.h - (o.y + o.h) >= 0 &&
+            im.y + im.h - (o.y + o.h) <= 8,
+        ),
     )
     .sort((a, b) => a.x - b.x);
 };
@@ -756,7 +766,7 @@ const desktopActions = (ops) =>
 // Running dots are the white 6x6 rects; every tile also carries a
 // transparent 6x6 spacer so columns stay aligned.
 const runningDots = (ops) =>
-  ops.filter((o) => o.type === "rect" && o.w === 6 && o.h === 6 && o.color === "#ffffff");
+  ops.filter((o) => o.type === "rect" && o.w === 4 && o.h === 4 && o.color === "#ffffff");
 // The monogram letter inside each tile rect, left to right —
 // identifies which app a tile is after a reorder. (The mock lays
 // text out from its container's left edge, so a tile's monogram
@@ -850,14 +860,14 @@ const flushSync = () => {
 };
 // Control Center (surface (i)): the panel is the 320-wide rect
 // in the top-bar glass edge colour (tokens.topbar.glass.edge:
-// #ffffff14 dark, #00000014 light) — the width alone also matches
+// #ffffff0d dark, #00000014 light) — the width alone also matches
 // an unrelated 320-wide overlay rect, so the colour pins it.
 const findControlPanel = (ops) =>
   ops.find(
     (o) =>
       o.type === "rect" &&
       o.w === 320 &&
-      (o.color === "#ffffff14" || o.color === "#00000014"),
+      (o.color === "#ffffff0d" || o.color === "#00000014"),
   );
 const controlPanelTexts = (ops) => {
   const panel = findControlPanel(ops);
@@ -1300,18 +1310,20 @@ check("dock shows 13 tiles, no chevrons, as a centered glass pill", () => {
     hits.every((t) => t.w === 56 && t.h === 56),
     "all tiles 56x56, got " + JSON.stringify(hits.map((t) => [t.w, t.h])),
   );
-  // Centered pill, not a full-width bar: 840px pill (842px ring) at
-  // x91, so the first tile starts at x100 and the last tile ends at
-  // x924.
-  assert.equal(hits[0].x, 100, "first tile x=100, got " + hits[0].x);
+  // Centered pill, not a full-width bar: 920px pill (922px ring)
+  // at x51 — 13 tiles at 56px, 14px gaps, 12px pads (2026-12-18
+  // spacing pass) — so the first tile starts at x64, the last
+  // tile ends at x960, and neighbouring slots sit 14px apart.
+  assert.equal(hits[0].x, 64, "first tile x=64, got " + hits[0].x);
   assert.equal(
     hits[12].x + hits[12].w,
-    924,
-    "last tile right=924, got " + (hits[12].x + hits[12].w),
+    960,
+    "last tile right=960, got " + (hits[12].x + hits[12].w),
   );
+  assert.equal(hits[1].x - (hits[0].x + hits[0].w), 14, "14px gap between tile slots");
   // Glass: the pill fill is present.
   assert.ok(
-    last.ops.some((o) => o.type === "rect" && o.color === "#ffffff1f"),
+    last.ops.some((o) => o.type === "backdropBlur" && o.color === "#ffffff12"),
     "glass pill fill present",
   );
   // Icon contract: one image op per tile, stacked over the monogram.
@@ -2111,9 +2123,9 @@ check("status push re-renders the tray", () => {
   // Icon drag / dock reorder (gap unit 17, audit #20): dragging a
   // dock tile past its neighbours slides the others aside and drops
   // it into the new slot; the order persists through the order file.
-  // Geometry at the mock surface (13 apps, 56px tiles, 840px pill at
-  // x92 — tile centres 128 + i*64): Files starts at centre 128,
-  // Browser's centre is 256, so a release at x272 lands at index 2
+  // Geometry at the mock surface (13 apps, 56px tiles, 920px pill
+  // at x52 — tile centres 92 + i*70): Files starts at centre 92,
+  // Browser's centre is 232, so a release at x272 lands at index 2
   // (past Browser's centre). The pointer path uses the hover test's
   // assumed-geometry tile centre y (715.5): the mock stacks the dock
   // below the surface vertically, so the rect y is not the tile's
@@ -2532,19 +2544,38 @@ check("status push re-renders the tray", () => {
 
   await checkAsync("pointer move over a tile magnifies by distance (slice 1)", () => {
     // Hover point from the dock's assumed geometry (1024x768, 13
-    // apps, 56px tiles: 840px pill at x92, tile 3 centre
-    // (320, 715.5)). Sizes, not positions, are what this proves
-    // (mock stacks dock below surface vertically).
-    Sevyn._handlers.pointer({ type: "enter", x: 320, y: 715.5 });
-    const afterTiles = tiles(lastPresent().ops);
-    const heights = afterTiles.map((t) => t.h);
-    assert.equal(Math.max(...heights), 72, "peak tile 72, got " + heights);
-    assert.ok(
-      heights.some((h) => h > 56 && h < 72),
-      "neighbours partial, got " + heights,
+    // apps, 56px tiles, 14px gaps: 920px pill at x52, tile 3
+    // centre (302, 715.5)). Fixed-slot magnification
+    // (2026-12-18): the pressable slots never move or resize —
+    // only the icon faces grow, bottom-anchored over their
+    // slots, so the pill and neighbours do not shift.
+    const beforeTiles = tiles(lastPresent().ops);
+    Sevyn._handlers.pointer({ type: "enter", x: 302, y: 715.5 });
+    const ops = lastPresent().ops;
+    const afterTiles = tiles(ops);
+    assert.deepEqual(
+      afterTiles.map((t) => [t.x, t.y, t.w, t.h]),
+      beforeTiles.map((t) => [t.x, t.y, t.w, t.h]),
+      "slots fixed during magnification",
     );
-    assert.equal(heights[0], 56, "far tile resting, got " + heights);
-    assert.equal(heights[12], 56, "far tile resting, got " + heights);
+    const faces = ops
+      .filter(
+        (o) =>
+          o.type === "image" &&
+          typeof o.asset === "string" &&
+          o.asset.startsWith("/usr/share/sevyn/shell/icons/") &&
+          !o.asset.includes("/symbols/"),
+      )
+      .sort((a, b) => a.x - b.x)
+      .map((im) => im.w);
+    // Face = 112% of tile size: resting 63, peak (72px) 81.
+    assert.equal(Math.max(...faces), 81, "peak face 81, got " + faces);
+    assert.ok(
+      faces.some((w) => w > 63 && w < 81),
+      "neighbours partial, got " + faces,
+    );
+    assert.equal(faces[0], 63, "far face resting, got " + faces);
+    assert.equal(faces[12], 63, "far face resting, got " + faces);
   });
 
   await checkAsync("pointer move away leaves every tile flat", () => {
@@ -2553,6 +2584,19 @@ check("status push re-renders the tray", () => {
     assert.ok(
       afterTiles.every((t) => t.h === 56),
       "all tiles back to 56px, got " + JSON.stringify(afterTiles.map((t) => t.h)),
+    );
+    const faces = lastPresent()
+      .ops.filter(
+        (o) =>
+          o.type === "image" &&
+          typeof o.asset === "string" &&
+          o.asset.startsWith("/usr/share/sevyn/shell/icons/") &&
+          !o.asset.includes("/symbols/"),
+      )
+      .map((im) => im.w);
+    assert.ok(
+      faces.every((w) => w === 63),
+      "all faces back to resting 63px, got " + faces,
     );
   });
 
@@ -3866,7 +3910,11 @@ check("status push re-renders the tray", () => {
       let after = lastPresent();
       assert.ok(
         after.ops.some(
-          (o) => o.type === "rect" && o.color === "#ffffffb3" && o.y === 1 && o.h === 28,
+          (o) =>
+            o.type === "backdropBlur" &&
+            o.color === "#ffffff85" &&
+            o.y === 1 &&
+            o.h === 28,
         ),
         "bar flips to light glass",
       );
@@ -3889,7 +3937,11 @@ check("status push re-renders the tray", () => {
       after = lastPresent();
       assert.ok(
         after.ops.some(
-          (o) => o.type === "rect" && o.color === "#ffffff1f" && o.y === 1 && o.h === 28,
+          (o) =>
+            o.type === "backdropBlur" &&
+            o.color === "#ffffff12" &&
+            o.y === 1 &&
+            o.h === 28,
         ),
         "bar flips back to dark glass",
       );
