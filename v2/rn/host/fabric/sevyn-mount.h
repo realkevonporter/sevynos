@@ -224,6 +224,15 @@ class SevynMount {
       facebook::react::Tag tag, float* x, float* y, float* width,
       float* height) const;
 
+  // Native Modal (sevyn-modal.h): advance enter/exit animations;
+  // true when a frame changed and the caller should re-present.
+  // Fires onShow/onDismiss as animations complete.
+  bool tickModals();
+  // Escape/back: fire onRequestClose on the topmost presenting
+  // modal. True when a modal consumed the key.
+  bool requestCloseTopModal();
+  bool hasPresentingModal() const;
+
  private:
   struct MountedView {
     facebook::react::ShadowView view;
@@ -242,7 +251,24 @@ class SevynMount {
       float offsetX,
       float offsetY,
       float inheritedOpacity = 1,
-      sevyn::Affine inheritedTransform = sevyn::Affine{}) const;
+      sevyn::Affine inheritedTransform = sevyn::Affine{},
+      bool skipModals = false) const;
+  // Paint one ModalHostView as an overlay root: presentation
+  // frame, dim/opaque backdrop, native fade/slide progress.
+  void emitModal(facebook::react::Tag tag, std::vector<sevyn::DrawOp>& ops) const;
+  // Modal tags in tree (mount) order — later is topmost.
+  void collectModals(facebook::react::Tag tag, std::vector<facebook::react::Tag>& out) const;
+  struct ModalState {
+    bool presenting = false; // painted (enter, shown, or exiting)
+    bool entering = false;
+    bool exiting = false;
+    bool showFired = false;
+    float progress = 0; // 0 hidden .. 1 shown
+    std::chrono::steady_clock::time_point started{};
+    float from = 0;
+  };
+  // Sync animation state from a Create/Update's visible prop.
+  void syncModal(const facebook::react::ShadowView& view);
   // This node's effective opacity / transform: static props
   // (BaseViewProps::opacity / resolveTransform) with the animated
   // override winning per-prop, composed under the inherited values.
@@ -366,6 +392,7 @@ class SevynMount {
   // in emitNode on top of the stored props; cleared by apply() on
   // Update/Delete for the tag.
   std::unordered_map<facebook::react::Tag, AnimatedOverride> animatedOverrides_;
+  std::unordered_map<facebook::react::Tag, ModalState> modalStates_;
   facebook::react::Tag rootTag_ = 1;
   std::shared_ptr<SevynTextLayoutManager> textLayoutManager_;
   // The host editing sessions (W6): the mount reads them to render

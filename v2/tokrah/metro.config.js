@@ -439,13 +439,11 @@ config.resolver.resolveRequest = (context, moduleName, platform) => {
       filePath: path.join(SHIM_DIR, "stub-empty.js"),
     };
   }
-  // Modal: vendored RN renders RCTModalHostView (absolute, no size)
-  // and relies on native presenting a separate full-screen window.
-  // The SevynOS mount treats it as a generic view, so the frame
-  // collapses inside its parent and sheet children overflow-paint
-  // inline (GF65 identity switcher, 2026-12-18). Substitute an
-  // in-tree full-window overlay with fade/slide animation.
-  if (tail === "Libraries/Modal/Modal.js") {
+  // Modal: Fabric bundles use the REAL vendored Modal — the host
+  // implements ModalHostView natively (sevyn-modal.cc + mount
+  // overlay, 2026-12-18). Only the reconciler renderer, which has
+  // no Fabric mount, keeps the JS overlay substitute.
+  if (!IS_FABRIC && tail === "Libraries/Modal/Modal.js") {
     return {
       type: "sourceFile",
       filePath: path.join(SHIM_DIR, "stub-modal.js"),

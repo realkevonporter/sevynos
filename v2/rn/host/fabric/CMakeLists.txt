@@ -515,6 +515,12 @@ target_link_libraries(rrc_textinput
 target_compile_reactnative_options(rrc_textinput PRIVATE)
 target_compile_options(rrc_textinput PRIVATE -Wpedantic)
 add_subdirectory(${REACT_COMMON_DIR}/react/renderer/components/modal rrc_modal) # rrc_modal
+# Native Modal: drop the vendored platform/cxx ModalHostViewUtils
+# (ModalHostViewScreenSize() returns {0,0} — the collapsed-modal
+# root cause); sevyn-modal.cc provides the real surface size.
+get_target_property(rrc_modal_SOURCES rrc_modal SOURCES)
+list(FILTER rrc_modal_SOURCES EXCLUDE REGEX "ModalHostViewUtils\\.cpp$")
+set_target_properties(rrc_modal PROPERTIES SOURCES "${rrc_modal_SOURCES}")
 add_subdirectory(${REACT_COMMON_DIR}/react/renderer/components/safeareaview rrc_safeareaview) # rrc_safeareaview
 add_subdirectory(${REACT_COMMON_DIR}/react/renderer/components/unimplementedview rrc_unimplementedview) # rrc_unimplementedview
 add_subdirectory(${REACT_COMMON_DIR}/react/renderer/componentregistry/native rrc_native) # rrc_native
@@ -651,6 +657,7 @@ add_library(sevyn_fabric STATIC
   sevyn-event-beat.cc
   sevyn-frame-clock.cc
   sevyn-mount.cc
+  sevyn-modal.cc
   sevyn-image-manager.cc
   ../third_party/webpdec-impl.cc
   sevyn-http-fetch.cc

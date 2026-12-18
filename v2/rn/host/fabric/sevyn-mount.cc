@@ -10,6 +10,8 @@
 #include <variant>
 
 #include <react/renderer/attributedstring/AttributedStringBox.h>
+#include <react/renderer/components/FBReactNativeSpec/EventEmitters.h>
+#include <react/renderer/components/FBReactNativeSpec/Props.h>
 #include <react/renderer/components/image/ImageProps.h>
 #include <react/renderer/components/image/ImageState.h>
 #include <react/renderer/components/scrollview/ScrollViewEventEmitter.h>
@@ -25,6 +27,7 @@
 #include "sevyn-image-manager.h"
 #include "sevyn-blur-view.h"
 #include "sevyn-map-view.h"
+#include "sevyn-modal.h"
 #include "sevyn-web-view.h"
 #include "sevyn-text-input.h"
 
@@ -221,6 +224,8 @@ void SevynMount::apply(const facebook::react::ShadowViewMutation::List& mutation
         if (isWebViewComponentName(view.componentName) &&
             webSessions_ != nullptr)
           syncWebSession(*webSessions_, view);
+        if (isModalComponentName(view.componentName))
+          syncModal(view);
         dispatchLayout(view);
         break;
       }
@@ -245,6 +250,7 @@ void SevynMount::apply(const facebook::react::ShadowViewMutation::List& mutation
         scrollBursts_.erase(mutation.oldChildShadowView.tag);
         // W5: a deleted view's animated override dies with it.
         animatedOverrides_.erase(mutation.oldChildShadowView.tag);
+        modalStates_.erase(mutation.oldChildShadowView.tag);
         break;
       }
       case Type::Insert: {
@@ -303,6 +309,8 @@ void SevynMount::apply(const facebook::react::ShadowViewMutation::List& mutation
         if (isWebViewComponentName(view.componentName) &&
             webSessions_ != nullptr)
           syncWebSession(*webSessions_, view);
+        if (isModalComponentName(view.componentName))
+          syncModal(view);
         if (frameChanged)
           dispatchLayout(view);
         break;
@@ -321,6 +329,220 @@ bool SevynMount::isPressable(const facebook::react::ShadowView& view) {
       events[Offset::StartShouldSetResponder] || events[Offset::ResponderGrant] ||
       events[Offset::ResponderRelease] || events[Offset::PointerDown] ||
       events[Offset::Click];
+}
+
+
+// --- Native Modal -------------------------------------------------
+// ModalHostView is an overlay root, not an in-flow view: buildOps
+// paints the app tree with modal subtrees skipped, then each
+// presenting modal in mount order (stacked modals: later on top).
+// Layout size comes from SevynModalComponentDescriptor (surface /
+// presentation frame); paint origin is the presentation frame, not
+// the Yoga origin inside the parent (Tokrah mounts the identity
+// sheet inside its header).
+void SevynMount::syncModal(const facebook::react::ShadowView& view) {
+  auto* props =
+      dynamic_cast<const facebook::react::ModalHostViewProps*>(view.props.get());
+  if (props == nullptr)
+    return;
+  ModalState& state = modalStates_[view.tag];
+  const bool none =
+      props->animationType ==
+      facebook::react::ModalHostViewAnimationType::None;
+  if (props->visible && !state.presenting) {
+    state.presenting = true;
+    state.entering = !none;
+    state.exiting = false;
+    state.showFired = false;
+    state.from = 0;
+    state.progress = none ? 1 : 0;
+    state.started = std::chrono::steady_clock::now();
+    logLine("SEVYN_MODAL show tag=%d animation=%d presentation=%d transparent=%d",
+            (int)view.tag, (int)props->animationType,
+            (int)props->presentationStyle, props->transparent ? 1 : 0);
+    if (none) {
+      state.showFired = true;
+      if (auto* emitter = dynamic_cast<
+              const facebook::react::ModalHostViewEventEmitter*>(
+              view.eventEmitter.get()))
+        emitter->onShow({});
+    }
+  } else if (!props->visible && state.presenting && !state.exiting) {
+    state.exiting = true;
+    state.entering = false;
+    state.from = state.progress;
+    state.started = std::chrono::steady_clock::now();
+    logLine("SEVYN_MODAL dismiss tag=%d", (int)view.tag);
+    if (none) {
+      state.presenting = false;
+      state.exiting = false;
+      state.progress = 0;
+      if (auto* emitter = dynamic_cast<
+              const facebook::react::ModalHostViewEventEmitter*>(
+              view.eventEmitter.get()))
+        emitter->onDismiss({});
+    }
+  }
+}
+
+bool SevynMount::tickModals() {
+  bool dirty = false;
+  const auto now = std::chrono::steady_clock::now();
+  for (auto& [tag, state] : modalStates_) {
+    if (!state.presenting || (!state.entering && !state.exiting))
+      continue;
+    const float durationMs = state.entering ? 260.0f : 220.0f;
+    const float elapsed =
+        std::chrono::duration<float, std::milli>(now - state.started).count();
+    const float t = std::clamp(elapsed / durationMs, 0.0f, 1.0f);
+    // Ease-out enter, ease-in exit.
+    const float eased = state.entering
+        ? 1 - (1 - t) * (1 - t) * (1 - t)
+        : t * t;
+    state.progress = state.entering
+        ? state.from + (1 - state.from) * eased
+        : state.from * (1 - eased);
+    dirty = true;
+    if (t < 1)
+      continue;
+    auto it = views_.find(tag);
+    const auto* emitter = it == views_.end()
+        ? nullptr
+        : dynamic_cast<const facebook::react::ModalHostViewEventEmitter*>(
+              it->second.view.eventEmitter.get());
+    if (state.entering) {
+      state.entering = false;
+      state.progress = 1;
+      if (!state.showFired) {
+        state.showFired = true;
+        if (emitter != nullptr)
+          emitter->onShow({});
+      }
+    } else {
+      state.exiting = false;
+      state.presenting = false;
+      state.progress = 0;
+      if (emitter != nullptr)
+        emitter->onDismiss({});
+    }
+  }
+  return dirty;
+}
+
+void SevynMount::collectModals(
+    facebook::react::Tag tag, std::vector<facebook::react::Tag>& out) const {
+  auto it = views_.find(tag);
+  if (it == views_.end())
+    return;
+  if (isModalComponentName(it->second.view.componentName))
+    out.push_back(tag);
+  for (auto child : it->second.children)
+    collectModals(child, out);
+}
+
+bool SevynMount::hasPresentingModal() const {
+  std::vector<facebook::react::Tag> modals;
+  collectModals(rootTag_, modals);
+  for (auto tag : modals) {
+    auto it = modalStates_.find(tag);
+    if (it != modalStates_.end() && it->second.presenting)
+      return true;
+  }
+  return false;
+}
+
+bool SevynMount::requestCloseTopModal() {
+  std::vector<facebook::react::Tag> modals;
+  collectModals(rootTag_, modals);
+  for (auto tagIt = modals.rbegin(); tagIt != modals.rend(); ++tagIt) {
+    auto state = modalStates_.find(*tagIt);
+    if (state == modalStates_.end() || !state->second.presenting ||
+        state->second.exiting)
+      continue;
+    auto view = views_.find(*tagIt);
+    if (view == views_.end())
+      continue;
+    if (auto* emitter = dynamic_cast<
+            const facebook::react::ModalHostViewEventEmitter*>(
+            view->second.view.eventEmitter.get())) {
+      logLine("SEVYN_MODAL requestClose tag=%d", (int)*tagIt);
+      emitter->onRequestClose({});
+      return true;
+    }
+  }
+  return false;
+}
+
+void SevynMount::emitModal(
+    facebook::react::Tag tag, std::vector<sevyn::DrawOp>& ops) const {
+  auto it = views_.find(tag);
+  auto stateIt = modalStates_.find(tag);
+  if (it == views_.end() || stateIt == modalStates_.end() ||
+      !stateIt->second.presenting)
+    return;
+  const auto& view = it->second.view;
+  auto* props =
+      dynamic_cast<const facebook::react::ModalHostViewProps*>(view.props.get());
+  using Style = facebook::react::ModalHostViewPresentationStyle;
+  using Anim = facebook::react::ModalHostViewAnimationType;
+  const Style style = props != nullptr ? props->presentationStyle : Style::FullScreen;
+  const Anim anim = props != nullptr ? props->animationType : Anim::None;
+  const bool transparent = props != nullptr && props->transparent;
+  const auto surface = modalSurfaceSize();
+  const auto frame = modalPresentationFrame(style, surface);
+  const float progress = std::clamp(stateIt->second.progress, 0.0f, 1.0f);
+  const float opacity = anim == Anim::Fade ? progress : 1.0f;
+  sevyn::Affine transform;
+  if (anim == Anim::Slide)
+    transform = sevyn::Affine::translate(0, (1 - progress) * (float)frame.size.height);
+
+  const bool sheet = style == Style::PageSheet || style == Style::FormSheet;
+  if (sheet) {
+    // System dim outside the sheet, fading with the presentation.
+    sevyn::DrawOp dim;
+    dim.kind = sevyn::DrawOp::Kind::Rect;
+    dim.x = 0;
+    dim.y = 0;
+    dim.w = (float)surface.width;
+    dim.h = (float)surface.height;
+    dim.color = 0x00000066;
+    dim.opacity = progress;
+    dim.nodeId = (int)tag; // blocks touches to the app beneath
+    ops.push_back(dim);
+  } else if (!transparent) {
+    // Opaque presentation: the JS container paints white /
+    // backdropColor, but guarantee coverage under it.
+    sevyn::DrawOp fill;
+    fill.kind = sevyn::DrawOp::Kind::Rect;
+    fill.x = (float)frame.origin.x;
+    fill.y = (float)frame.origin.y;
+    fill.w = (float)frame.size.width;
+    fill.h = (float)frame.size.height;
+    fill.color = 0xffffffff;
+    fill.opacity = opacity;
+    fill.transform = transform;
+    fill.nodeId = (int)tag;
+    ops.push_back(fill);
+  }
+  // Clip to the presentation frame (sheet corners round).
+  sevyn::DrawOp clip;
+  clip.kind = sevyn::DrawOp::Kind::PushClip;
+  clip.x = (float)frame.origin.x;
+  clip.y = (float)frame.origin.y;
+  clip.w = (float)frame.size.width;
+  clip.h = (float)frame.size.height;
+  clip.radius = sheet ? 12 : 0;
+  clip.opacity = opacity;
+  clip.transform = transform;
+  ops.push_back(clip);
+  for (auto child : it->second.children)
+    emitNode(child, ops, (float)frame.origin.x, (float)frame.origin.y,
+             opacity, transform, true);
+  sevyn::DrawOp pop;
+  pop.kind = sevyn::DrawOp::Kind::PopClip;
+  pop.opacity = opacity;
+  pop.transform = transform;
+  ops.push_back(pop);
 }
 
 std::vector<sevyn::DrawOp> SevynMount::buildOps(uint32_t& bg) const {
@@ -345,7 +567,11 @@ std::vector<sevyn::DrawOp> SevynMount::buildOps(uint32_t& bg) const {
     }
   }
   for (auto child : root->second.children)
-    emitNode(child, ops, 0, 0);
+    emitNode(child, ops, 0, 0, 1, sevyn::Affine{}, true);
+  std::vector<facebook::react::Tag> modals;
+  collectModals(rootTag_, modals);
+  for (auto tag : modals)
+    emitModal(tag, ops);
   return ops;
 }
 
@@ -499,6 +725,10 @@ void SevynMount::collectScrollViewsAtPoint(
   if (it == views_.end())
     return;
   const auto& view = it->second.view;
+  // Modal subtrees are collected only via scrollAt's modal path
+  // (presentation-frame origin), never at their in-parent origin.
+  if (isModalComponentName(view.componentName))
+    return;
   const auto& frame = view.layoutMetrics.frame;
   float absX = offsetX + (float)frame.origin.x;
   float absY = offsetY + (float)frame.origin.y;
@@ -520,7 +750,32 @@ void SevynMount::collectScrollViewsAtPoint(
 
 bool SevynMount::scrollAt(float x, float y, float dx, float dy) {
   std::vector<facebook::react::Tag> chain;
-  collectScrollViewsAtPoint(rootTag_, x, y, 0, 0, chain);
+  // A presenting modal blocks scrolling the app beneath: collect
+  // only inside the topmost modal, at its presentation origin.
+  std::vector<facebook::react::Tag> modals;
+  collectModals(rootTag_, modals);
+  bool modalPresenting = false;
+  for (auto tagIt = modals.rbegin(); tagIt != modals.rend(); ++tagIt) {
+    auto state = modalStates_.find(*tagIt);
+    if (state == modalStates_.end() || !state->second.presenting)
+      continue;
+    modalPresenting = true;
+    auto view = views_.find(*tagIt);
+    if (view != views_.end()) {
+      auto* props = dynamic_cast<const facebook::react::ModalHostViewProps*>(
+          view->second.view.props.get());
+      const auto frame = modalPresentationFrame(
+          props != nullptr ? props->presentationStyle
+                           : facebook::react::ModalHostViewPresentationStyle::FullScreen,
+          modalSurfaceSize());
+      for (auto child : view->second.children)
+        collectScrollViewsAtPoint(child, x, y, (float)frame.origin.x,
+                                  (float)frame.origin.y, chain);
+    }
+    break;
+  }
+  if (!modalPresenting)
+    collectScrollViewsAtPoint(rootTag_, x, y, 0, 0, chain);
   // Innermost first (see the header).
   for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
     if (scrollByTag(*it, dx, dy))
@@ -538,6 +793,32 @@ bool SevynMount::scrollAt(float x, float y, float dx, float dy) {
 // the overflow-frame recursion), and the self rect is expanded by
 // hitSlop, which the vendored walk leaves to the platform.
 facebook::react::Tag SevynMount::hitTest(float x, float y) const {
+  // A presenting modal blocks the app beneath: only the topmost
+  // modal subtree is hit-testable. Its paint origin is the
+  // presentation frame, so offset by (frame - layout origin).
+  std::vector<facebook::react::Tag> modals;
+  collectModals(rootTag_, modals);
+  for (auto tagIt = modals.rbegin(); tagIt != modals.rend(); ++tagIt) {
+    auto state = modalStates_.find(*tagIt);
+    if (state == modalStates_.end() || !state->second.presenting)
+      continue;
+    auto view = views_.find(*tagIt);
+    if (view == views_.end())
+      continue;
+    auto* props = dynamic_cast<const facebook::react::ModalHostViewProps*>(
+        view->second.view.props.get());
+    const auto frame = modalPresentationFrame(
+        props != nullptr ? props->presentationStyle
+                         : facebook::react::ModalHostViewPresentationStyle::FullScreen,
+        modalSurfaceSize());
+    const auto& layout = view->second.view.layoutMetrics.frame;
+    facebook::react::Tag hit = hitTestNode(
+        *tagIt, x, y, (float)frame.origin.x - (float)layout.origin.x,
+        (float)frame.origin.y - (float)layout.origin.y);
+    // Inside the surface but outside every modal child: the modal
+    // itself is the target (touch blocking), never the app beneath.
+    return hit != 0 ? hit : *tagIt;
+  }
   return hitTestNode(rootTag_, x, y, 0, 0);
 }
 
@@ -968,11 +1249,14 @@ void SevynMount::emitNode(
     float offsetX,
     float offsetY,
     float inheritedOpacity,
-    sevyn::Affine inheritedTransform) const {
+    sevyn::Affine inheritedTransform,
+    bool skipModals) const {
   auto it = views_.find(tag);
   if (it == views_.end())
     return;
   const auto& view = it->second.view;
+  if (skipModals && isModalComponentName(view.componentName))
+    return;
   const auto& frame = view.layoutMetrics.frame;
   const std::string componentName =
       view.componentName == nullptr ? "" : view.componentName;
@@ -1439,7 +1723,7 @@ void SevynMount::emitNode(
     auto offset = scrollOffsetFor(view.tag);
     for (auto child : it->second.children)
       emitNode(child, ops, absX - offset.x, absY - offset.y, nodeOpacity,
-               nodeTransform);
+               nodeTransform, skipModals);
     sevyn::DrawOp pop;
     pop.kind = sevyn::DrawOp::Kind::PopClip;
     ops.push_back(pop);
@@ -1463,7 +1747,7 @@ void SevynMount::emitNode(
     ops.push_back(clip);
     stampOwn();
     for (auto child : it->second.children)
-      emitNode(child, ops, absX, absY, nodeOpacity, nodeTransform);
+      emitNode(child, ops, absX, absY, nodeOpacity, nodeTransform, skipModals);
     sevyn::DrawOp pop;
     pop.kind = sevyn::DrawOp::Kind::PopClip;
     ops.push_back(pop);
@@ -1472,7 +1756,7 @@ void SevynMount::emitNode(
 
   stampOwn();
   for (auto child : it->second.children)
-    emitNode(child, ops, absX, absY, nodeOpacity, nodeTransform);
+    emitNode(child, ops, absX, absY, nodeOpacity, nodeTransform, skipModals);
 }
 
 } // namespace sevyn::fabric

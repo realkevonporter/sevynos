@@ -85,6 +85,9 @@ class SevynSchedulerDelegate final : public facebook::react::SchedulerDelegate {
   // onScrollEndDrag/onMomentumScrollEnd for bursts idle >120ms.
   // Called on the host tick before the event beat flushes.
   void tickScrollEvents();
+  // Native Modal: advance animations, re-present on change.
+  void tickModals();
+  bool requestCloseTopModal();
 
   // Pressables hit-test fix — the mounted view under (x, y) in
   // painted coordinates (the mount's hitTest: host-side scroll
