@@ -1306,6 +1306,10 @@ if [ "$SEVYN_STAGE_WPE" = "1" ]; then
   # Source tarball (LGPL offer lives on the release asset) and the
   # WebDriver test binary do not belong in the initramfs (~48M).
   rm -f "$STAGE/usr/share/sevyn/wpe"/SOURCE-*.tar.xz "$STAGE/usr/share/sevyn/wpe/bin/WPEWebDriver"
+  # ESP slice-1 round 2: MiniBrowser/jsc are dev shells; webd
+  # links the library and spawns the libexec processes only.
+  rm -f "$STAGE/usr/share/sevyn/wpe/bin/MiniBrowser" \
+    "$STAGE/usr/share/sevyn/wpe/bin/jsc"
   ls "$STAGE/usr/share/sevyn/wpe/lib"/libWPEWebKit-2.0.so.* >/dev/null 2>&1 || { echo "error: WPE prefix not staged" >&2; exit 1; }
   mkdir -p "$STAGE/etc/ld.so.conf.d" "$STAGE/usr/lib/x86_64-linux-gnu/gio/modules" "$STAGE/usr/lib/x86_64-linux-gnu/gstreamer-1.0"
   printf '/usr/share/sevyn/wpe/lib\n' >"$STAGE/etc/ld.so.conf.d/sevyn-wpe.conf"
@@ -1953,7 +1957,8 @@ GIT_INODE=$(stat -c %i "$SYSROOT/usr/bin/git")
 for _src in "$SYSROOT"/usr/lib/git-core/*; do
   _name=$(basename "$_src")
   case "$_name" in
-    git-daemon|git-http-backend|git-imap-send) continue ;;
+    git-daemon|git-http-backend|git-imap-send|git-shell|scalar|git-http-fetch|git-http-push|git-remote-ftp|git-remote-ftps) continue ;;
+    # git-remote-http STAYS: git-remote-https is a symlink to it.
   esac
   if [ -L "$_src" ]; then
     cp -a "$_src" "$STAGE/usr/lib/git-core/$_name"
@@ -2231,6 +2236,9 @@ for d in \
     echo "warning: $SYSROOT/$d not found, skipping" >&2
   fi
 done
+# ESP slice-1 round 2: xkb geometry is ignored by libxkbcommon
+# (keymaps resolve from symbols/types/keycodes/compat/rules).
+rm -rf "$STAGE/usr/share/X11/xkb/geometry"
 # ESP slice-1 trim: the painter loads DejaVu Sans + Sans Mono only
 # (painter.cc kFontRegular/Bold/Mono/MonoBold); Serif faces are
 # dead weight and fontconfig falls back to Sans for serif generics.

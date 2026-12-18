@@ -30,9 +30,9 @@ MAX_GROWTH_MIB = 5
 def stage_report(stage, top=30):
     """Return (total_bytes, [(prefix, bytes), ...] top-N).
 
-    Sizes are aggregated by the first three path components
-    (usr/share/sevyn/code-server, usr/lib/x86_64-linux-gnu, ...)
-    so the report names the payload, not the whole tree.
+    Sizes are aggregated by the first four path components
+    (usr/share/sevyn/code-server, lib/firmware/nvidia, ...) so
+    the report names the payload, not the whole tree.
     Symlinks count as their own tiny size, never the target's.
     """
     totals = {}
@@ -46,7 +46,7 @@ def stage_report(stage, top=30):
                 continue
             rel = os.path.relpath(path, stage)
             parts = rel.split(os.sep)
-            prefix = os.sep.join(parts[:3]) if len(parts) > 3 \
+            prefix = os.sep.join(parts[:4]) if len(parts) > 4 \
                 else os.sep.join(parts[:-1]) or "."
             totals[prefix] = totals.get(prefix, 0) + size
             total += size
