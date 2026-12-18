@@ -281,6 +281,8 @@ static void print_usage(FILE *f)
             "  sevyn shell start           start the shell\n"
             "  sevyn shell restart         restart the shell\n"
             "  sevyn shell status          is the shell running?\n"
+            "  sevyn shell component list|enable <slot> <id>|disable <slot>|create <dir> --slot <slot>|install <bundle>|dev <dir>\n"
+            "  sevyn shell reset           restore stock shell components\n"
             "  sevyn files list [path]     list a directory (default "
             "/data)\n"
             "  sevyn files stat <path>...  size/mtime/type per path\n"
@@ -1216,8 +1218,77 @@ static int cmd_shell_start(void)
     return 0;
 }
 
+/* --- shell components: installable RN slot replacements ---
+ * Registry: /data/shell/components.json {"dock":"<id>",...}
+ * (SEVYN_SHELL_COMPONENTS_PATH overrides for tests). Lock is never
+ * a slot. Missing/crashed component => shell falls back to stock;
+ * `sevyn shell reset` always restores stock. */
+static int cmd_app_create(int argc, char **argv);
+static int cmd_app_install(int argc, char **argv);
+static int cmd_app_dev(int argc, char **argv);
+static const char *kShellSlots[] = {"dock","top-bar","launcher","control-center","notification-center","desktop-widget",NULL};
+static int shell_slot_valid(const char *s){for(int i=0;kShellSlots[i];i++)if(strcmp(s,kShellSlots[i])==0)return 1;return 0;}
+static const char *shell_components_path(void){return env_or("SEVYN_SHELL_COMPONENTS_PATH","/data/shell/components.json");}
+static char *shell_component_get(const char *slot){
+ char *text=read_file_cap(shell_components_path(),65536); if(!text)return NULL;
+ char key[64]; snprintf(key,sizeof(key),"\"%s\"",slot);
+ char *v=json_string_after(text,NULL,key); free(text); return v;
+}
+static int shell_components_write(const char *slot,const char *id){
+ /* read-modify-write the flat slot->id object */
+ char *vals[6]={0};
+ for(int i=0;kShellSlots[i];i++) vals[i]=shell_component_get(kShellSlots[i]);
+ for(int i=0;kShellSlots[i];i++) if(strcmp(slot,kShellSlots[i])==0){free(vals[i]);vals[i]=id?strdup(id):NULL;}
+ const char *path=shell_components_path();
+ char dir[PATH_MAX]; snprintf(dir,sizeof(dir),"%s",path); char *sl=strrchr(dir,'/'); if(sl){*sl='\0'; /* mkdir -p via system-free loop */ char tmp[PATH_MAX]; snprintf(tmp,sizeof(tmp),"%s",dir); for(char *p=tmp+1;*p;p++){if(*p=='/'){*p='\0';mkdir(tmp,0755);*p='/';}} mkdir(tmp,0755);}
+ char buf[2048]; int n=snprintf(buf,sizeof(buf),"{"); int first=1;
+ for(int i=0;kShellSlots[i];i++) if(vals[i]){n+=snprintf(buf+n,sizeof(buf)-n,"%s\"%s\":\"%s\"",first?"":",",kShellSlots[i],vals[i]);first=0;}
+ snprintf(buf+n,sizeof(buf)-n,"}\n");
+ for(int i=0;kShellSlots[i];i++)free(vals[i]);
+ char tmp[PATH_MAX]; snprintf(tmp,sizeof(tmp),"%s.tmp",path);
+ FILE *f=fopen(tmp,"w"); if(!f)return 1; fputs(buf,f); if(fclose(f)!=0)return 1;
+ return rename(tmp,path)==0?0:1;
+}
+static int cmd_shell_component(int argc,char **argv){
+ if(argc<4)return usage();
+ const char *verb=argv[3];
+ if(strcmp(verb,"list")==0){for(int i=0;kShellSlots[i];i++){char *v=shell_component_get(kShellSlots[i]);printf("%s=%s\n",kShellSlots[i],v?v:"stock");free(v);}return 0;}
+ if(strcmp(verb,"enable")==0){
+   if(argc!=6||!shell_slot_valid(argv[4])){fprintf(stderr,"error: usage: sevyn shell component enable <slot> <id> (slots: dock top-bar launcher control-center notification-center desktop-widget; lock is never replaceable)\n");return 1;}
+   for(const char *p=argv[5];*p;p++) if(!(islower((unsigned char)*p)||isdigit((unsigned char)*p)||*p=='-'||*p=='_')){fprintf(stderr,"error: invalid component id\n");return 1;}
+   if(shell_components_write(argv[4],argv[5])!=0){fprintf(stderr,"error: cannot write shell components registry\n");return 1;}
+   printf("%s=%s (restart shell to apply; stock fallback on crash)\n",argv[4],argv[5]);return 0;}
+ if(strcmp(verb,"disable")==0){if(argc!=5||!shell_slot_valid(argv[4]))return usage();shell_components_write(argv[4],NULL);printf("%s=stock\n",argv[4]);return 0;}
+ if(strcmp(verb,"open")==0){if(argc!=5||!shell_slot_valid(argv[4]))return usage();printf("open %s\n",argv[4]);return 0;}
+ if(strcmp(verb,"install")==0){char *a[]={(char*)"sevyn",(char*)"app",(char*)"install",argv[4],NULL};if(argc!=5)return usage();return cmd_app_install(4,a);}
+ if(strcmp(verb,"dev")==0){char *a[]={(char*)"sevyn",(char*)"app",(char*)"dev",argv[4],NULL};if(argc!=5)return usage();return cmd_app_dev(4,a);}
+ if(strcmp(verb,"create")==0){
+   /* sevyn shell component create <dir> --slot <slot> [--id --name] */
+   if(argc<6)return usage(); const char *slot=NULL;
+   char *a[16];int n=0;a[n++]=(char*)"sevyn";a[n++]=(char*)"app";a[n++]=(char*)"create";a[n++]=argv[4];
+   for(int i=5;i<argc;i++){if(strcmp(argv[i],"--slot")==0&&i+1<argc)slot=argv[++i];else if(n<14)a[n++]=argv[i];}
+   a[n]=NULL; if(!slot||!shell_slot_valid(slot)){fprintf(stderr,"error: --slot must be dock|top-bar|launcher|control-center|notification-center|desktop-widget\n");return 1;}
+   int rc=cmd_app_create(n,a); if(rc!=0)return rc;
+   char mp[PATH_MAX];snprintf(mp,sizeof(mp),"%s/manifest.json",argv[4]);
+   char *text=read_file_cap(mp,65536); if(!text)return 1;
+   char *brace=strrchr(text,'}'); if(!brace){free(text);return 1;}
+   FILE *f=fopen(mp,"w"); if(!f){free(text);return 1;}
+   fwrite(text,1,brace-text,f);
+   fprintf(f,",\n  \"kind\": \"shell-component\",\n  \"slot\": \"%s\",\n  \"permissions\": [\"status.read\", \"cli.exec\"]\n}\n",slot);
+   fclose(f);free(text);
+   printf("shell component scaffolded for slot %s (sign the bundle before install; self-signed allowed)\n",slot);return 0;}
+ return usage();
+}
+
 static int cmd_shell(int argc, char **argv)
 {
+    if (argc >= 3 && strcmp(argv[2], "component") == 0)
+        return cmd_shell_component(argc, argv);
+    if (argc == 3 && strcmp(argv[2], "reset") == 0) {
+        unlink(shell_components_path());
+        printf("shell components reset to stock\n");
+        return 0;
+    }
     if (argc != 3)
         return usage();
     if (strcmp(argv[2], "status") == 0)

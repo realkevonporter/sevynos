@@ -195,6 +195,26 @@ export function Shell(): React.ReactElement {
   // the dock menu (and vice versa) — only one top panel is open
   // at a time.
   const [controlCenter, setControlCenter] = React.useState(false);
+  // Custom shell components: enabled slot -> component id. Stock
+  // dock/top-bar hide only after the component launches in its own
+  // sandboxed host process; launch failure keeps stock (fallback).
+  const [customSlots, setCustomSlots] = React.useState<Record<string,string>>({});
+  React.useEffect(() => {
+    try {
+      const raw = Sevyn.exec("sevyn shell component list");
+      const out = raw.slice(raw.indexOf("\n") + 1);
+      const next: Record<string,string> = {};
+      for (const line of out.split("\n")) {
+        const eq = line.indexOf("="); if (eq < 0) continue;
+        const slot = line.slice(0, eq), id = line.slice(eq + 1).trim();
+        if (!id || id === "stock") continue;
+        const launch = Sevyn.exec("sevyn app launch " + id);
+        if (launch.startsWith("0\n")) next[slot] = id;
+        else Sevyn.log("SHELL component " + slot + "=" + id + " launch failed, stock fallback");
+      }
+      if (Object.keys(next).length) setCustomSlots(next);
+    } catch (e) { /* stock shell */ }
+  }, []);
   // Mode (surface (i)): a re-render trigger only — bumping this
   // after writing the mode setting re-reads it immediately (the
   // shell re-reads settings on every render, like the wallpaper
@@ -1685,7 +1705,7 @@ export function Shell(): React.ReactElement {
                 : "Pick an app from the dock to begin."}
             </Text>
           </View>
-          <Dock
+          {customSlots.dock ? null : (<Dock
             apps={apps}
             running={running}
             mode={mode}
@@ -1703,7 +1723,7 @@ export function Shell(): React.ReactElement {
             onTileContextMenu={onDockTileContextMenu}
             onReorder={onDockReorder}
             canDrag={() => !contextMenuOpen}
-          />
+          />)}
           {/* Control Center (surface (i)): a panel, not a menu —
           it hangs off the control icon at the bar's right end.
           Last child, so it paints over the desktop. */}

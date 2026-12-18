@@ -140,11 +140,13 @@ function validateManifest(raw) {
     "permissions",
     "singleInstance",
     "renderer",
+    "kind",
+    "slot",
   ]);
   for (const k of Object.keys(m)) {
     if (!allowed.has(k))
       fail(
-        `manifest.json: unknown field '${k}' (allowed: id, name, version, color, glyph, permissions, singleInstance, renderer)`,
+        `manifest.json: unknown field '${k}' (allowed: id, name, version, color, glyph, permissions, singleInstance, renderer, kind, slot)`,
       );
   }
   if (m.system === true || m.protected === true)
@@ -183,7 +185,16 @@ function validateManifest(raw) {
     fail(
       `manifest.json: renderer must be 'reconciler' or 'fabric' (got '${m.renderer}')`,
     );
+  const SLOTS = ["dock","top-bar","launcher","control-center","notification-center","desktop-widget"];
+  if (m.kind !== undefined && m.kind !== "app" && m.kind !== "shell-component")
+    fail(`manifest.json: kind must be 'app' or 'shell-component' (got '${m.kind}')`);
+  if (m.kind === "shell-component") {
+    if (!SLOTS.includes(m.slot))
+      fail(`manifest.json: shell-component slot must be one of ${SLOTS.join(", ")} (lock is never replaceable)`);
+  } else if (m.slot !== undefined) fail("manifest.json: slot requires kind 'shell-component'");
   return {
+    kind: m.kind || "app",
+    slot: m.slot || null,
     id: m.id,
     name: m.name,
     version: m.version,
@@ -450,6 +461,7 @@ if (bundler === "metro") {
       "@expo/vector-icons": join(toolchain, "stubs", "stub-vector-icons.js"),
       "sevyn-renderer": join(rendererDir, "sevyn-renderer.js"),
       "sevyn-host": hostModule,
+      "@sevynos/shell": join(toolchain, "shell-sdk.js"),
       "sevyn-map-view": join(rendererDir, "sevyn-map-view.tsx"),
       "sevyn-web-view": join(rendererDir, "sevyn-web-view.tsx"),
       // One map platform slice 1: RN MapLibre API over the
@@ -523,6 +535,7 @@ const outManifest = {
   // B1b: the renderer field is written only when fabric (opt-in);
   // reconciler bundles omit it — the field's absence IS the default.
   ...(renderer === "fabric" ? { renderer: "fabric" } : {}),
+  ...(manifest.kind === "shell-component" ? { kind: manifest.kind, slot: manifest.slot } : {}),
 };
 const entries = [
   {
