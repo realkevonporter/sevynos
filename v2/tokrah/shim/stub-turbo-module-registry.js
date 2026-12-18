@@ -2,8 +2,12 @@
 // has ONLY named exports (get / getEnforcing) — no default export — so
 // this stub must not define one either: Babel's _interopNamespace
 // copies `default` as a getter and then assigns it, which throws.
-// Any turbo module resolves to a no-op Proxy module — except the
-// modules the host provides through Sevyn.getTurboModule (below).
+// Host-provided and special-cased modules below are real and pass
+// through shaped. Any OTHER module is unknown: property access is
+// safe (load-time enumeration must not die), but calling a method
+// logs loudly and rejects with ERR_SEVYNOS_UNSUPPORTED — money/auth
+// names hard-throw (S1 fake-success purge, 2026-12-18; the old
+// no-op Proxy resolved undefined for everything).
 "use strict";
 
 // Host-provided TurboModules (B2, clipboard fix 4c): the host installs
@@ -19,7 +23,7 @@
 // selection as Sevyn.clipboardRead/Write, so the standard RN Clipboard
 // API round-trips with the renderer's TextInput copy/paste. When there
 // is no host (node tests, a bundle run without Sevyn) or the host does
-// not provide the module yet, fall through to the no-op Proxy below —
+// not provide the module yet, fall through to the unknown-module proxy below —
 // the old behaviour — instead of throwing at import time. The lookup
 // happens on every get/getEnforcing call, not at module load, so the
 // host only needs to exist by the time the app asks for the module.
@@ -64,7 +68,7 @@ function hostModule(name) {
       // W5: Meta's real AnimatedModule, passed through as-is — its
       // JSI HostObject methods are the generated spec's method set.
       // Validate the shape (the spec's core entry points) so a
-      // half-built host falls back to the no-op Proxy instead of
+      // half-built host falls back to the unknown-module proxy instead of
       // throwing at animation start.
       if (
         typeof mod.createAnimatedNode !== "function" ||
@@ -148,7 +152,7 @@ function hostModule(name) {
 //     are the same class of silent drop — setUpTimers polyfills the
 //     globals from this spec too — so they get a setTimeout-based
 //     fallback with the spec's IdleDeadline shape instead of a bare
-//     no-op. The scheduler does not use them; this only stops a
+//     rejection. The scheduler does not use them; this only stops a
 //     future caller from silently never firing.
 function realQueueMicrotask(callback) {
   if (typeof callback !== "function") {
@@ -269,83 +273,9 @@ function specialModule(name) {
   return null;
 }
 
-function makeModule() {
-  return new Proxy(
-    {},
-    {
-      get(_target, prop) {
-        // Real RN's Dimensions module calls
-        // NativeDeviceInfo.getConstants().Dimensions at load; the
-        // host window is 800x500 by default, but an app may launch
-        // at another size (a manifest "window" field) — read the
-        // live size off the Sevyn host object when it is there.
-        // The host installs Sevyn (with width/height) before the
-        // bundle evaluates, so this is the true launch size.
-        if (prop === "getConstants")
-          return () => {
-            const sevyn =
-              typeof globalThis !== "undefined" ? globalThis.Sevyn : undefined;
-            const w = sevyn && typeof sevyn.width === "number" ? sevyn.width : 800;
-            const h = sevyn && typeof sevyn.height === "number" ? sevyn.height : 500;
-            return {
-              Dimensions: {
-                window: { width: w, height: h, scale: 1, fontScale: 1 },
-                screen: { width: w, height: h, scale: 1, fontScale: 1 },
-              },
-            };
-          };
-        if (prop === "then") return undefined;
-        // expo-modules-core enumerates a native module's exportedMethods
-        // (and modulesConstants) at load via Object.keys — e.g.
-        // NativeModulesProxy.native.ts does
-        // Object.keys(NativeUnimoduleProxy.exportedMethods). That access
-        // lands on the function this trap returns for the module name,
-        // not on this Proxy, so the function itself must carry the two
-        // records (non-enumerable, so Object.keys() on the stub stays []
-        // like the reconciler shim's marker). A bare function has
-        // neither, so Object.keys(undefined) throws and the bundle dies
-        // at load.
-        if (prop === "exportedMethods" || prop === "modulesConstants") return {};
-        // Promise contract (GF65 Home crash 2026-12-17:
-        // "Cannot read property 'then' of undefined"): most native
-        // methods Tokrah chains are async (promise) methods, so a
-        // bare undefined return crashes the caller at .then. Resolve
-        // undefined instead; a remove() rides along for the
-        // addListener/subscription shape. getConstants above stays
-        // synchronous, as its callers require.
-        // Callable module: NativeModules.SomeModule.someMethod()
-        // must work too — the property access above returns this,
-        // and its own properties are the same promise-returning
-        // methods (a bare function has no .someMethod).
-        const fn = new Proxy(
-          () => {
-            const promise = Promise.resolve(undefined);
-            promise.remove = () => {};
-            return promise;
-          },
-          {
-            get(_t, sub) {
-              if (sub === "exportedMethods" || sub === "modulesConstants") return {};
-              if (sub === "then" || sub === "catch" || sub === "finally")
-                return undefined;
-              if (sub === "getConstants")
-                return () => ({
-                  Dimensions: {
-                    window: { width: 800, height: 500, scale: 1, fontScale: 1 },
-                    screen: { width: 800, height: 500, scale: 1, fontScale: 1 },
-                  },
-                });
-              return fn;
-            },
-          },
-        );
-        return fn;
-      },
-    },
-  );
-}
+const { unknownModule } = require("./unsupported.js");
 
 module.exports = {
-  get: (name) => hostModule(name) || specialModule(name) || makeModule(),
-  getEnforcing: (name) => hostModule(name) || specialModule(name) || makeModule(),
+  get: (name) => hostModule(name) || specialModule(name) || unknownModule(name),
+  getEnforcing: (name) => hostModule(name) || specialModule(name) || unknownModule(name),
 };

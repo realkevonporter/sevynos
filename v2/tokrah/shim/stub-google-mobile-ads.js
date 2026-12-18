@@ -36,26 +36,91 @@ function NativeAsset(props) {
 function NativeMediaView(props) {
   return React.createElement(View, { style: props && props.style });
 }
-const makeAd = () => ({
-  load: () => {},
-  show: () => Promise.resolve(),
-  addAdEventListener: () => ({ remove: () => {} }),
-});
+// S1 (2026-12-18): interstitial/rewarded load() emits a real ERROR
+// event and show() rejects no-fill. The old load no-op + show resolve
+// let reward flows believe an ad had shown. Banner stays an empty
+// View and NativeAd keeps rejecting (above).
+const makeAd = (kind) => {
+  const listeners = new Map();
+  const emitError = () => {
+    const error = new Error("Ad failed to load: no-fill (SevynOS has no AdMob SDK)");
+    error.code = "googleMobileAds/no-fill";
+    const fns = listeners.get("error") || [];
+    fns.slice().forEach((fn) => {
+      try {
+        fn(error);
+      } catch {}
+    });
+    if (!fns.length) {
+      console.error(
+        "[SevynOS unsupported] google-mobile-ads " +
+          kind +
+          " load() no-fill (SevynOS has no AdMob SDK)",
+      );
+    }
+  };
+  return {
+    load: () => {
+      setTimeout(emitError, 0);
+    },
+    show: () => noFill(),
+    addAdEventListener: (type, fn) => {
+      const key = String(type);
+      if (!listeners.has(key)) listeners.set(key, []);
+      listeners.get(key).push(fn);
+      return {
+        remove: () => {
+          const arr = listeners.get(key) || [];
+          const i = arr.indexOf(fn);
+          if (i >= 0) arr.splice(i, 1);
+        },
+      };
+    },
+    addAdEventsListener: (fn) => {
+      const key = "error";
+      if (!listeners.has(key)) listeners.set(key, []);
+      const wrapped = (error) => fn({ type: "error", payload: error });
+      listeners.get(key).push(wrapped);
+      return {
+        remove: () => {
+          const arr = listeners.get(key) || [];
+          const i = arr.indexOf(wrapped);
+          if (i >= 0) arr.splice(i, 1);
+        },
+      };
+    },
+  };
+};
 // The package's default export is a function returning the MobileAds
 // singleton (ads.init calls MobileAds().setRequestConfiguration).
 const MobileAds = () => ({
-  setRequestConfiguration: () => Promise.resolve(),
-  initialize: () => Promise.resolve(),
+  // Storing request configuration is real local state; it just has
+  // no SDK to apply to, and says so.
+  setRequestConfiguration: () => {
+    console.error(
+      "[SevynOS unsupported] google-mobile-ads setRequestConfiguration() stored locally only (no AdMob SDK)",
+    );
+    return Promise.resolve();
+  },
+  // Real initialize() resolves with per-adapter statuses; an empty
+  // list is the truthful "no adapters initialized" answer and does
+  // not crash startup the way a rejection in ads.init would.
+  initialize: () => {
+    console.error(
+      "[SevynOS unsupported] google-mobile-ads initialize(): no adapters (no AdMob SDK)",
+    );
+    return Promise.resolve([]);
+  },
 });
 module.exports = {
   BannerAd,
   MobileAds,
   default: MobileAds,
   MaxAdContentRating: { G: "G", PG: "PG", T: "T", MA: "MA" },
-  InterstitialAd: { createForAdRequest: () => makeAd() },
-  RewardedAd: { createForAdRequest: () => makeAd() },
-  RewardedInterstitialAd: { createForAdRequest: () => makeAd() },
-  AppOpenAd: { createForAdRequest: () => makeAd() },
+  InterstitialAd: { createForAdRequest: () => makeAd("interstitial") },
+  RewardedAd: { createForAdRequest: () => makeAd("rewarded") },
+  RewardedInterstitialAd: { createForAdRequest: () => makeAd("interstitial") },
+  AppOpenAd: { createForAdRequest: () => makeAd("app-open") },
   NativeAd: { createForAdRequest: () => noFill() },
   NativeAdView,
   NativeAsset,

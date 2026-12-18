@@ -1,31 +1,22 @@
-// SevynOS — expo-clipboard stub (M6 inert; W6 delegates to the host).
-//
-// When the host provides a Clipboard TurboModule (B2 #397 —
-// Sevyn.getTurboModule("Clipboard"), shaped by the
-// TurboModuleRegistry stub into the NativeClipboard spec:
-// getString() => Promise<string>, setString(content) => void), this
-// stub delegates to it, so expo-clipboard round-trips with the
-// renderer's TextInput copy/paste and the RN Clipboard API. When there
-// is no host (Node harness, a bundle run without Sevyn) or the host
-// does not provide the module, it falls back to the M6 inert behaviour
-// (empty string / resolved void) instead of throwing at import time.
-//
-// The TurboModuleRegistry is required lazily, at call time — not at
-// module load — so a circular import can never kill the mount, and so
-// the host only needs to exist by the time the app asks for the
-// clipboard. In Fabric mode the same stub file is used: the registry
-// stub is still the adapter (the host provides Sevyn.getTurboModule,
-// not a TurboModuleBinding), so the lazy require resolves to the stub
-// in both renderers.
+// SevynOS — expo-clipboard (S1, 2026-12-18). With a host Clipboard
+// module (Sevyn.getTurboModule("Clipboard") — the same TextClipboard /
+// Wayland selection as TextInput copy/paste) text round-trips for
+// real. Without a host, get/set REJECT with ERR_SEVYNOS_UNSUPPORTED
+// instead of the old inert ""/void fake success. Image/URL clipboard
+// has no host verb: set resolves false, getImage null, getUrl rejects.
+"use strict";
+const { rejectUnsupported, warnUnsupported } = require("./unsupported.js");
 function clipboardModule() {
   try {
-    const registry = require("react-native/Libraries/TurboModule/TurboModuleRegistry");
-    if (!registry || typeof registry.get !== "function") return null;
-    const mod = registry.get("Clipboard");
-    // The registry stub returns a no-op Proxy when the host provides
-    // nothing — its getString returns undefined, not a Promise. Treat
-    // a module whose getString is not a function as absent.
-    if (!mod || typeof mod.getString !== "function") return null;
+    const sevyn = globalThis.Sevyn;
+    if (!sevyn || typeof sevyn.getTurboModule !== "function") return null;
+    const mod = sevyn.getTurboModule("Clipboard");
+    if (
+      !mod ||
+      typeof mod.getString !== "function" ||
+      typeof mod.setString !== "function"
+    )
+      return null;
     return mod;
   } catch {
     return null;
@@ -34,7 +25,8 @@ function clipboardModule() {
 
 function getStringAsync() {
   const mod = clipboardModule();
-  if (!mod) return Promise.resolve("");
+  if (!mod)
+    return rejectUnsupported("expo-clipboard.getStringAsync() (no host clipboard)");
   try {
     return Promise.resolve(mod.getString()).then((v) => (v == null ? "" : String(v)));
   } catch (e) {
@@ -44,10 +36,10 @@ function getStringAsync() {
 
 function setStringAsync(content) {
   const mod = clipboardModule();
-  if (!mod) return Promise.resolve();
+  if (!mod)
+    return rejectUnsupported("expo-clipboard.setStringAsync() (no host clipboard)");
   try {
-    const r = mod.setString(content);
-    return Promise.resolve(r);
+    return Promise.resolve(mod.setString(content));
   } catch (e) {
     return Promise.reject(e);
   }
@@ -60,7 +52,10 @@ module.exports = {
   getImageAsync: () => Promise.resolve(null),
   setImageAsync: () => Promise.resolve(false),
   setUrlAsync: () => Promise.resolve(false),
-  getUrlAsync: () => Promise.resolve(""),
-  addClipboardListener: () => ({ remove() {} }),
+  getUrlAsync: () => rejectUnsupported("expo-clipboard.getUrlAsync() (no URL clipboard)"),
+  addClipboardListener: () => {
+    warnUnsupported("expo-clipboard.addClipboardListener() (never fires)");
+    return { remove() {} };
+  },
   removeClipboardListener: () => {},
 };

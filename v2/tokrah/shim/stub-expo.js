@@ -10,9 +10,10 @@
 // expo-router's splash flow also imports requireOptionalNativeModule
 // from 'expo': on the SevynOS host there are no native modules, so it
 // returns null (its documented "not found" answer). requireNativeModule
-// returns a no-op module Proxy instead of throwing — the shim's
-// standing pattern for missing native surface (a throw at load time
-// would kill the mount for modules that call it at module scope).
+// returns an unknown-module proxy (S1, 2026-12-18): access is safe at
+// load time, but calling a method logs loudly and rejects with
+// ERR_SEVYNOS_UNSUPPORTED (money/auth names hard-throw) instead of
+// the old no-op resolve-undefined.
 "use strict";
 const React = require("react");
 const { AppRegistry, View } = require("react-native");
@@ -22,18 +23,7 @@ const { AppRegistry, View } = require("react-native");
 // NativeComponents), so createElement("View") throws "View config
 // getter callback for component `View` must be a function".
 
-function makeModule() {
-  return new Proxy(
-    {},
-    {
-      get(_target, prop) {
-        if (prop === "getConstants") return () => ({});
-        if (prop === "then") return undefined;
-        return () => undefined;
-      },
-    },
-  );
-}
+const { unknownModule, warnUnsupported } = require("./unsupported.js");
 
 module.exports = {
   registerRootComponent: (component) => {
@@ -49,16 +39,24 @@ module.exports = {
     return component;
   },
   requireOptionalNativeModule: () => null,
-  requireNativeModule: () => makeModule(),
+  requireNativeModule: (name) => unknownModule(name),
   // requireNativeView(name) returns a native view component. On the
   // host there are no native views: return a component that renders
   // its children in a plain View.
-  requireNativeView: () => {
+  requireNativeView: (name) => {
+    warnUnsupported(
+      "expo.requireNativeView(" + String(name) + ") (renders children in a plain View)",
+    );
     return function SevynNativeView(props) {
       return React.createElement(View, props);
     };
   },
-  requireNativeViewManager: () => {
+  requireNativeViewManager: (name) => {
+    warnUnsupported(
+      "expo.requireNativeViewManager(" +
+        String(name) +
+        ") (renders children in a plain View)",
+    );
     return function SevynNativeView(props) {
       return React.createElement(View, props);
     };

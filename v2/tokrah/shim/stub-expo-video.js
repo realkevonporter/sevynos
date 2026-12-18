@@ -61,9 +61,12 @@
 //     before that it paints the poster (props.poster, or the
 //     source's poster/metadata.artwork) over the black placeholder,
 //     so a thumbnail overlay never uncovers a black segment.
-//   * No host verb exists for volume (except 0 == muted, above),
-//     playbackRate, or thumbnails: volume/rate are stored and
-//     reported (partial volume does not change daemon gain), and
+//   * No host verb exists for partial volume (except 0 == muted,
+//     above), playbackRate, or thumbnails (checked sevyn-video.js,
+//     S1 2026-12-18): a rate other than 1 logs loudly and the
+//     reported rate stays 1 (the actual rate); a partial volume
+//     logs loudly and snaps to the real gain state (0 muted / 1
+//     full) instead of reporting a gain the daemon is not applying.
 //     generateThumbnailsAsync rejects so callers take their
 //     no-frame path instead of waiting forever.
 //
@@ -948,7 +951,15 @@ function createVideoPlayer(source) {
       },
       set(value) {
         if (typeof value !== "number" || !Number.isFinite(value)) return;
-        const next = clamp(value, 0, 1);
+        let next = clamp(value, 0, 1);
+        if (next > 0 && next < 1) {
+          require("./unsupported.js").warnUnsupported(
+            "expo-video volume=" +
+              next +
+              " (no daemon gain verb; playing at full volume)",
+          );
+          next = 1;
+        }
         if (s.volume === next) return;
         const oldVolume = s.volume;
         s.volume = next;
@@ -965,10 +976,17 @@ function createVideoPlayer(source) {
       set(value) {
         if (typeof value !== "number" || !Number.isFinite(value)) return;
         const next = clamp(value, 0, 16);
-        if (s.playbackRate === next) return;
+        if (next !== 1) {
+          require("./unsupported.js").warnUnsupported(
+            "expo-video playbackRate=" + next + " (no daemon rate verb; playing at 1x)",
+          );
+        }
+        // Report only the real rate; never emit a change to a rate
+        // the daemon is not playing at.
+        if (s.playbackRate === 1) return;
         const oldPlaybackRate = s.playbackRate;
-        s.playbackRate = next;
-        emit("playbackRateChange", { playbackRate: next, oldPlaybackRate });
+        s.playbackRate = 1;
+        emit("playbackRateChange", { playbackRate: 1, oldPlaybackRate });
       },
     },
     timeUpdateEventInterval: {

@@ -1,25 +1,28 @@
-// SevynOS M6 — expo-crypto stub.
-//
-// randomUUID is real (RFC 4122 v4 over getRandomValues, which
-// env.js installs): Tokrah's media upload calls Crypto.randomUUID()
-// first, and the missing export threw before any network
-// (finish-line voice-notes diagnosis, 2026-12-10). getRandomBytes
-// likewise returns actual random bytes, not zeros.
+// SevynOS — expo-crypto (S1, 2026-12-18). Random bytes/UUIDs are
+// real ONLY when a real CSPRNG backs them (host crypto.getRandomValues).
+// The old Math.random fallback is gone: without a CSPRNG these throw
+// ERR_SEVYNOS_UNSUPPORTED instead of returning predictable bytes that
+// look secure. digestStringAsync likewise only runs over a real
+// crypto.subtle and throws honestly without one.
 "use strict";
+const { unsupportedError } = require("./unsupported.js");
 
 function randomBytes(n) {
   const bytes = new Uint8Array(n || 0);
-  if (typeof crypto !== "undefined" && crypto.getRandomValues) {
-    crypto.getRandomValues(bytes);
-  } else {
-    for (let i = 0; i < bytes.length; i++) {
-      bytes[i] = Math.floor(Math.random() * 256);
-    }
+  const c = typeof crypto !== "undefined" ? crypto : null;
+  // env.js installs a throwing getRandomValues when no CSPRNG exists;
+  // its error propagates. A getRandomValues that is present and real
+  // (host/Node) fills the array.
+  if (!c || typeof c.getRandomValues !== "function") {
+    throw unsupportedError("expo-crypto random bytes (no CSPRNG on this host)");
   }
+  c.getRandomValues(bytes);
   return bytes;
 }
 
 function randomUUID() {
+  const c = typeof crypto !== "undefined" ? crypto : null;
+  if (c && typeof c.randomUUID === "function") return c.randomUUID();
   const bytes = randomBytes(16);
   bytes[6] = (bytes[6] & 0x0f) | 0x40; // version 4
   bytes[8] = (bytes[8] & 0x3f) | 0x80; // variant 10xx
@@ -41,12 +44,13 @@ function randomUUID() {
 }
 
 module.exports = {
-  getRandomBytesAsync: (n) => Promise.resolve(randomBytes(n)),
+  getRandomBytesAsync: (n) => Promise.resolve().then(() => randomBytes(n)),
   getRandomBytes: (n) => randomBytes(n),
   randomUUID,
   digestStringAsync: async (algorithm, data, options) => {
     const subtle = typeof crypto !== "undefined" && crypto.subtle;
-    if (!subtle) throw new Error("crypto.subtle unavailable on this host");
+    if (!subtle)
+      throw unsupportedError("expo-crypto.digestStringAsync() (no crypto.subtle)");
     const buf = await subtle.digest(algorithm, new TextEncoder().encode(String(data)));
     const bytes = new Uint8Array(buf);
     if (options && options.encoding === "base64") {

@@ -1,13 +1,19 @@
-// SevynOS M6 — expo-keep-awake stub.
-function useKeepAwake() {}
+// SevynOS — expo-keep-awake honest reject (S1, 2026-12-18). Nothing
+// keeps the display awake; activate rejects instead of resolving.
+// deactivate is void fire-and-forget and stays void (nothing is
+// active). useKeepAwake warns once instead of pretending.
+"use strict";
+const { rejectUnsupported, warnUnsupported } = require("./unsupported.js");
+function useKeepAwake() {
+  warnUnsupported("expo-keep-awake.useKeepAwake() (display may sleep)");
+}
 module.exports = {
-  activateKeepAwakeAsync: () => Promise.resolve(),
+  isAvailableAsync: () => Promise.resolve(false),
+  activateKeepAwakeAsync: () =>
+    rejectUnsupported("expo-keep-awake.activateKeepAwakeAsync()"),
   deactivateKeepAwake: () => {},
+  deactivateKeepAwakeAsync: () => Promise.resolve(),
   useKeepAwake,
   default: useKeepAwake,
 };
-
-// Mark as an ES module (the real package is ESM with a default
-// export): without this, Babel wraps the stub as { default: exports }
-// and `X.default` resolves to the exports object, not the default.
 Object.defineProperty(module.exports, "__esModule", { value: true });
