@@ -44,9 +44,16 @@ global.Sevyn = {
   assert.ok(id);
   await new Promise((r) => setTimeout(r, 60));
   assert.equal(fired.request.content.title, "hi");
-  await N.setBadgeCountAsync(3);
-  assert.equal(await N.getBadgeCountAsync(), 3);
-  assert.equal((await N.getExpoPushTokenAsync()).data, "");
+  // S1: no system badge / push service — badge set reports false,
+  // count stays 0, push token rejects, permissions not granted.
+  assert.equal(await N.setBadgeCountAsync(3), false);
+  assert.equal(await N.getBadgeCountAsync(), 0);
+  await assert.rejects(
+    () => N.getExpoPushTokenAsync(),
+    (e) => e.code === "ERR_SEVYNOS_UNSUPPORTED",
+  );
+  assert.equal((await N.getPermissionsAsync()).granted, false);
+  assert.equal((await N.requestPermissionsAsync()).status, "denied");
 
   const ML = require("./stub-expo-media-library.js");
   assert.equal((await ML.requestPermissionsAsync()).status, "granted");

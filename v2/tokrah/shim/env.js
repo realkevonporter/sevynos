@@ -216,10 +216,17 @@
     };
   }
   if (typeof crypto === "undefined" || !crypto.getRandomValues) {
+    // S1 fake-success purge (2026-12-18): NO Math.random fallback.
+    // Predictable bytes that look like a CSPRNG are worse than a
+    // loud failure. Until the host exposes a real CSPRNG verb,
+    // getRandomValues throws ERR_SEVYNOS_UNSUPPORTED.
     globalThis.crypto = {
-      getRandomValues: (arr) => {
-        for (let i = 0; i < arr.length; i++) arr[i] = Math.floor(Math.random() * 256);
-        return arr;
+      getRandomValues: () => {
+        const error = new Error(
+          "[SevynOS unsupported] crypto.getRandomValues() has no CSPRNG on this host; refusing Math.random fallback",
+        );
+        error.code = "ERR_SEVYNOS_UNSUPPORTED";
+        throw error;
       },
     };
   }

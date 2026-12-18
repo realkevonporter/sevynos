@@ -44,8 +44,11 @@
 //     player.loop restarts the track at finish instead.
 //   * volume (0..1) / muted map to audiod's software VOLUME level
 //     while this player owns the daemon, and are applied on play()
-//     otherwise. playbackRate is stored/reported only (no daemon
-//     verb). Recording permissions read the manifest `microphone`
+//     otherwise. playbackRate has NO daemon verb (checked
+//     sevyn-audio.js, S1 2026-12-18): setting a rate other than 1
+//     logs loudly and the reported rate stays 1 — the actual rate —
+//     instead of storing/reporting a rate that is not playing.
+//     Recording permissions read the manifest `microphone`
 //     grant (Sevyn.hasPermission), same as VisionCamera.
 //
 // Hermes-safe: plain functions and Object.defineProperties, no
@@ -143,6 +146,7 @@ function createAudioPlayer(source, options) {
       muted: s.muted,
       volume: s.volume,
       playbackRate: s.playbackRate,
+      playbackRateSupported: false,
       isLive: s.isLoaded && s.duration === 0 && s.playing,
       playbackState: s.error
         ? "error"
@@ -466,8 +470,17 @@ function createAudioPlayer(source, options) {
       enumerable: true,
       get: () => s.playbackRate,
       set: (value) => {
-        if (typeof value === "number" && Number.isFinite(value) && value > 0)
-          s.playbackRate = value;
+        if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return;
+        if (value === 1) {
+          s.playbackRate = 1;
+          return;
+        }
+        // No audiod rate verb: keep reporting the real rate (1).
+        require("./unsupported.js").warnUnsupported(
+          "expo-audio playbackRate=" + value + " (no daemon rate verb; playing at 1x)",
+        );
+        s.playbackRate = 1;
+        emit();
       },
     },
   });

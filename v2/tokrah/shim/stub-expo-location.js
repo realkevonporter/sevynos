@@ -1,30 +1,33 @@
-// SevynOS M6 — expo-location stub. No location hardware; the
-// current position is the null island fix (0,0) so flows that read
-// it do not crash.
-const pos = () =>
-  Promise.resolve({
-    coords: { latitude: 0, longitude: 0, altitude: 0, accuracy: 0, heading: 0, speed: 0 },
-    timestamp: Date.now(),
-  });
+// SevynOS — expo-location honest reject (S1, 2026-12-18). There is
+// no location hardware/service on SevynOS yet. The old stub returned
+// a null-island (0,0) fix with accuracy 0 while reporting permission
+// denied — flows that read the position silently used a fabricated
+// coordinate. Position/geocode calls now reject with
+// ERR_SEVYNOS_UNSUPPORTED, permission truthfully reports denied, and
+// services report disabled. getLastKnownPositionAsync resolving null
+// is the API's documented "no fix" answer and stays.
+"use strict";
+const { rejectUnsupported } = require("./unsupported.js");
+const denied = () =>
+  Promise.resolve({ status: "denied", granted: false, canAskAgain: false });
 module.exports = {
-  getCurrentPositionAsync: pos,
+  getCurrentPositionAsync: () =>
+    rejectUnsupported("expo-location.getCurrentPositionAsync()"),
   getLastKnownPositionAsync: () => Promise.resolve(null),
-  getForegroundPermissionsAsync: () =>
-    Promise.resolve({ status: "undetermined", canAskAgain: true }),
-  requestForegroundPermissionsAsync: () =>
-    Promise.resolve({ status: "denied", canAskAgain: false }),
-  getBackgroundPermissionsAsync: () =>
-    Promise.resolve({ status: "undetermined", canAskAgain: true }),
-  requestBackgroundPermissionsAsync: () =>
-    Promise.resolve({ status: "denied", canAskAgain: false }),
-  watchPositionAsync: () => Promise.resolve({ remove() {} }),
-  reverseGeocodeAsync: () => Promise.resolve([]),
-  geocodeAsync: () => Promise.resolve([]),
+  getForegroundPermissionsAsync: denied,
+  requestForegroundPermissionsAsync: denied,
+  getBackgroundPermissionsAsync: denied,
+  requestBackgroundPermissionsAsync: denied,
+  watchPositionAsync: () => rejectUnsupported("expo-location.watchPositionAsync()"),
+  watchHeadingAsync: () => rejectUnsupported("expo-location.watchHeadingAsync()"),
+  getHeadingAsync: () => rejectUnsupported("expo-location.getHeadingAsync()"),
+  reverseGeocodeAsync: () => rejectUnsupported("expo-location.reverseGeocodeAsync()"),
+  geocodeAsync: () => rejectUnsupported("expo-location.geocodeAsync()"),
   hasServicesEnabledAsync: () => Promise.resolve(false),
-  // expo-modules-core PermissionStatus enum. Tokrah compares
-  // permission results against it (Events header, Add Media
-  // gallery flow); a missing export is an instant TypeError on
-  // the denied path (2026-12-12 GF65 crashes).
+  startGeofencingAsync: () => rejectUnsupported("expo-location.startGeofencingAsync()"),
+  startLocationUpdatesAsync: () =>
+    rejectUnsupported("expo-location.startLocationUpdatesAsync()"),
+  stopLocationUpdatesAsync: () => Promise.resolve(),
   PermissionStatus: {
     GRANTED: "granted",
     DENIED: "denied",

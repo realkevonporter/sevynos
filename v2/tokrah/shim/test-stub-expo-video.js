@@ -584,8 +584,11 @@ function callIndex(prefix, from) {
   await waitFor("leaving volume 0 unmutes", () =>
     [...host.videos.values()].every((v) => v.muted === false),
   );
+  // S1: no daemon rate verb — reported rate stays the real 1x.
   quiet.playbackRate = 99;
-  check("playbackRate clamps to 16", quiet.playbackRate === 16);
+  check("playbackRate stays honest 1 (no daemon verb)", quiet.playbackRate === 1);
+  quiet.volume = 0.5;
+  check("partial volume snaps to real full gain", quiet.volume === 1);
   await assert.rejects(quiet.generateThumbnailsAsync([0]), /not supported/);
   check("thumbnails reject instead of hanging", true);
   await quiet.release();

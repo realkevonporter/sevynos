@@ -916,23 +916,39 @@ for (const [name, mod] of [
     check("modal hidden renders null", hidden === null);
   }
 
-  // -- Promise contract (GF65 Home 'then' of undefined): generic,
-  //    native-module, and turbo-module stub calls resolve instead
-  //    of returning bare undefined; stubs themselves are never
-  //    thenable (await would hang).
+  // -- S1 fake-success purge: unknown generic/native/turbo calls
+  //    reject loudly (never resolve undefined, never bare undefined
+  //    that crashes at .then); stubs themselves are never thenable
+  //    (await would hang); listener registration stays a real
+  //    subscription so mount cannot crash.
   check("generic stub not thenable", GenericStub.default.then === undefined);
+  let genericErr = null;
+  await GenericStub.default.someAsyncThing().catch((e) => {
+    genericErr = e;
+  });
   check(
-    "generic stub call resolves",
-    (await GenericStub.default.someAsyncThing()) === undefined,
+    "generic stub call rejects unsupported",
+    genericErr && genericErr.code === "ERR_SEVYNOS_UNSUPPORTED",
   );
+  let nativeErr = null;
+  await NativeModuleStub.default.SomeModule.someMethod().catch((e) => {
+    nativeErr = e;
+  });
   check(
-    "native module method resolves + remove rides along",
-    (await NativeModuleStub.default.SomeModule.someMethod()) === undefined &&
+    "native module method rejects + listener remove rides along",
+    nativeErr &&
+      nativeErr.code === "ERR_SEVYNOS_UNSUPPORTED" &&
       typeof NativeModuleStub.default.SomeModule.addListener().remove === "function",
   );
+  let turboErr = null;
+  await TurboStub.get("SomeTurbo")
+    .someMethod()
+    .catch((e) => {
+      turboErr = e;
+    });
   check(
-    "turbo module method resolves",
-    (await TurboStub.get("SomeTurbo").someMethod()) === undefined,
+    "turbo module method rejects unsupported",
+    turboErr && turboErr.code === "ERR_SEVYNOS_UNSUPPORTED",
   );
   check(
     "expo-image prefetch resolves true without native prefetch",
