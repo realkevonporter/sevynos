@@ -1626,6 +1626,18 @@ fi
 # The bundles are still built above (lines 662-667) — the build
 # proves the toolchain works in this image's environment.
 cp "$BUILD_TMP/trusted-keys/"*.pub "$STAGE/usr/share/sevyn/trusted-keys/"
+# Persistent official Store key(s) from the repo (v2/image/trusted-keys):
+# Store-published official bundles are signed with the long-lived Store
+# key, not the fresh per-image key above. Without staging it the loader
+# refuses v2-signed official bundles as system-app replacements
+# (Settings/Store updates on the GF65, 2026-12-18). Verify each file is
+# 32 raw bytes and its sha256 starts with its <keyId> filename.
+for pub in "$ROOT/image/trusted-keys/"*.pub; do
+  [ -f "$pub" ] || continue
+  python3 -c "import hashlib,pathlib,sys; p=pathlib.Path(sys.argv[1]); raw=p.read_bytes(); assert len(raw)==32, p; assert hashlib.sha256(raw).hexdigest().startswith(p.stem), p" "$pub" \
+    || { echo "error: $pub is not a valid trusted key (32 raw bytes, keyId = sha256 prefix)" >&2; exit 1; }
+  cp "$pub" "$STAGE/usr/share/sevyn/trusted-keys/"
+done
 cp "$BUILD_TMP/trusted-update-keys/trusted-update-keys.json" "$STAGE/usr/share/sevyn/trusted-update-keys.json"
 cp "$OUT/os-version" "$STAGE/usr/share/sevyn/os-version"
 
