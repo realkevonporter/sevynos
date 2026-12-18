@@ -1314,7 +1314,36 @@ if [ "$SEVYN_STAGE_WPE" = "1" ]; then
   mkdir -p "$STAGE/etc/ld.so.conf.d" "$STAGE/usr/lib/x86_64-linux-gnu/gio/modules" "$STAGE/usr/lib/x86_64-linux-gnu/gstreamer-1.0"
   printf '/usr/share/sevyn/wpe/lib\n' >"$STAGE/etc/ld.so.conf.d/sevyn-wpe.conf"
   [ -f "$SYSROOT/usr/lib/x86_64-linux-gnu/gio/modules/libgiognutls.so" ] || { echo "error: missing libgiognutls.so (install glib-networking)" >&2; exit 1; }
-  cp "$SYSROOT/usr/lib/x86_64-linux-gnu/gio/modules/libgiognutls.so" "$STAGE/usr/lib/x86_64-linux-gnu/gio/modules/"
+  # Stage libgiognutls.so WITH its dependency closure (libgnutls,
+  # nettle, hogweed, p11-kit, tasn1, idn2, unistring, ...). It used
+  # to be copied alone on the assumption its deps rode in via the
+  # git/libcurl closure; a single missing dep makes GIO silently
+  # have NO TLS backend, so every HTTPS load in WPE fails while
+  # plain HTTP and local pages paint (2026-12-18 TLS audit).
+  python3 "$ROOT/image/copy-closure.py" "$SYSROOT" "$STAGE" \
+    "$SYSROOT/usr/lib/x86_64-linux-gnu/gio/modules/libgiognutls.so:/usr/lib/x86_64-linux-gnu/gio/modules/libgiognutls.so"
+  [ -f "$STAGE/usr/lib/x86_64-linux-gnu/gio/modules/libgiognutls.so" ] || { echo "error: libgiognutls.so not staged" >&2; exit 1; }
+  # GIO module cache: without giomodule.cache GIO rescans the modules
+  # dir at runtime (usually fine, unproven on device). Generate the
+  # cache against the staged dir when the tool exists; the cache
+  # stores module basenames, so a cache built on the staged tree is
+  # valid in the image. Hard-fail if generation fails.
+  if command -v gio-querymodules >/dev/null 2>&1; then
+    gio-querymodules "$STAGE/usr/lib/x86_64-linux-gnu/gio/modules" || { echo "error: gio-querymodules failed on staged gio modules" >&2; exit 1; }
+    [ -f "$STAGE/usr/lib/x86_64-linux-gnu/gio/modules/giomodule.cache" ] || { echo "error: giomodule.cache not generated" >&2; exit 1; }
+    grep -a -q "libgiognutls" "$STAGE/usr/lib/x86_64-linux-gnu/gio/modules/giomodule.cache" || { echo "error: giomodule.cache does not list libgiognutls (TLS backend would not register)" >&2; exit 1; }
+  else
+    echo "warning: gio-querymodules not on build host; image ships without giomodule.cache" >&2
+  fi
+  # p11-kit config: libgnutls consults p11-kit for the system trust
+  # store on some builds. Stage its config/module dirs when present
+  # so that path resolves inside the image instead of dangling.
+  for _p11 in usr/share/p11-kit etc/pkcs11; do
+    if [ -d "$SYSROOT/$_p11" ]; then
+      mkdir -p "$STAGE/$(dirname "$_p11")"
+      cp -a "$SYSROOT/$_p11" "$STAGE/$_p11"
+    fi
+  done
   for _gst in libgstplayback libgstaudioconvert libgstvolume libgstapp libgsttypefindfunctions libgstaudiorate libgstvideoconvertscale libgstisomp4 libgstmatroska libgstsoup libgstaudioparsers libgstautodetect; do
     _src="$SYSROOT/usr/lib/x86_64-linux-gnu/gstreamer-1.0/${_gst}.so"
     [ -f "$_src" ] || { echo "error: missing GStreamer plugin $_src" >&2; exit 1; }
@@ -1324,10 +1353,10 @@ if [ "$SEVYN_STAGE_WPE" = "1" ]; then
   # Closure proof: every DT_NEEDED of libWPEWebKit must exist in the
   # stage, or sevyn-webd dies at startup on device (copy-closure
   # silently skips "not found" libs).
-  for _need in $(readelf -d "$STAGE/usr/share/sevyn/wpe/lib/libWPEWebKit-2.0.so.1" | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p'); do
+  for _need in $(readelf -d "$STAGE/usr/share/sevyn/wpe/lib/libWPEWebKit-2.0.so.1" "$STAGE/usr/lib/x86_64-linux-gnu/gio/modules/libgiognutls.so" | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p' | sort -u); do
     find "$STAGE/usr/lib" "$STAGE/lib" "$STAGE/usr/share/sevyn/wpe/lib" -name "$_need" 2>/dev/null | grep -q . || { echo "error: WPE runtime dep $_need missing from stage (add its package to workflow apt lists)" >&2; exit 1; }
   done
-  echo "WPE staged: $(du -sb "$STAGE/usr/share/sevyn/wpe" | cut -f1) bytes prefix (closure proven)"
+  echo "WPE staged: $(du -sb "$STAGE/usr/share/sevyn/wpe" | cut -f1) bytes prefix (closure proven, incl. libgiognutls TLS backend)"
 fi
 
 # ffmpeg shared libraries (videod): the copy-closure above staged
@@ -2029,6 +2058,52 @@ cp -r "$CHROMIUM_DIR/." "$STAGE/usr/share/sevyn/chromium/"
 # "No such file or directory".
 mkdir -p "$STAGE/etc/ssl" "$STAGE/etc/fonts" "$STAGE/usr/lib/x86_64-linux-gnu"
 cp -r "$SYSROOT/etc/ssl/certs" "$STAGE/etc/ssl/certs"
+# CA symlink targets (2026-12-18 TLS audit): /etc/ssl/certs is
+# almost entirely symlinks — every named .pem and hash link points
+# at /usr/share/ca-certificates/mozilla/*.crt. cp -r above copies
+# the links, not their targets, so the image shipped a cert dir
+# whose only real file was the ca-certificates.crt bundle. Anything
+# doing hashed-dir trust lookup (GnuTLS/glib-networking for WPE,
+# OpenSSL for git) then sees an effectively empty trust store and
+# HTTPS fails silently. Stage the target tree, then prove no link
+# in the staged cert dir dangles.
+if [ -d "$SYSROOT/usr/share/ca-certificates" ]; then
+  mkdir -p "$STAGE/usr/share"
+  cp -a "$SYSROOT/usr/share/ca-certificates" "$STAGE/usr/share/ca-certificates"
+  # Locally-installed CAs link into /usr/local/share/ca-certificates.
+  if [ -d "$SYSROOT/usr/local/share/ca-certificates" ]; then
+    mkdir -p "$STAGE/usr/local/share"
+    cp -a "$SYSROOT/usr/local/share/ca-certificates" "$STAGE/usr/local/share/ca-certificates"
+  fi
+else
+  echo "warning: $SYSROOT/usr/share/ca-certificates not found; dereferencing CA links instead" >&2
+  rm -rf "$STAGE/etc/ssl/certs"
+  cp -rL "$SYSROOT/etc/ssl/certs" "$STAGE/etc/ssl/certs"
+fi
+[ -s "$STAGE/etc/ssl/certs/ca-certificates.crt" ] || { echo "error: staged CA bundle missing or empty" >&2; exit 1; }
+# Prove the staged trust store actually resolves: count cert links
+# whose targets exist inside the stage, drop any that still dangle
+# (build-host-local CAs whose package is not staged — same pattern
+# as the fontconfig conf.d cleanup below), and hard-fail if the
+# resolvable count is implausibly low, which is the empty-trust-
+# store failure this guards against.
+_resolved=0
+for _link in "$STAGE/etc/ssl/certs/"*; do
+  [ -L "$_link" ] || continue
+  _target="$(readlink "$_link")"
+  case "$_target" in
+    /*) _staged="$STAGE$_target" ;;
+    *) _staged="$STAGE/etc/ssl/certs/$_target" ;;
+  esac
+  if [ -e "$_staged" ]; then
+    _resolved=$((_resolved + 1))
+  else
+    echo "warning: dropping dangling CA cert link $_link -> $_target" >&2
+    rm -f "$_link"
+  fi
+done
+[ "$_resolved" -ge 50 ] || { echo "error: only $_resolved CA cert links resolve in stage (trust store would be empty)" >&2; exit 1; }
+echo "CA certs staged: bundle + $_resolved resolvable cert links"
 cp -r "$SYSROOT/etc/fonts/." "$STAGE/etc/fonts/"
 # Fontconfig conf.avail (2026-12-14 blank-emoji hardening): most
 # /etc/fonts/conf.d entries are absolute symlinks into

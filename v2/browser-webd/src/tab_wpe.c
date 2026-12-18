@@ -548,6 +548,33 @@ static gboolean on_load_failed(WebKitWebView *view, WebKitLoadEvent event,
     return FALSE;                    /* show WebKit's error page */
 }
 
+/* TLS failures get their own log line + error state. Without this
+ * handler a certificate/trust failure (e.g. an empty staged trust
+ * store) presents as a blank page with nothing in the log to split
+ * TLS from rendering. Returning FALSE keeps WebKit's default error
+ * page; we never auto-accept a bad certificate. */
+static gboolean on_load_failed_with_tls_errors(WebKitWebView *view,
+                                               const char *uri,
+                                               GTlsCertificate *certificate,
+                                               GTlsCertificateFlags errors,
+                                               gpointer data)
+{
+    (void)view;
+    (void)certificate;
+    (void)data;
+    char *message = g_strdup_printf(
+        "load-failed-with-tls-errors %s: certificate flags 0x%x", uri,
+        (unsigned)errors);
+    send_log(message);
+    g_free(message);
+    g_free(g_load_error);
+    g_load_error = g_strdup_printf(
+        "Secure connection failed (certificate error 0x%x)",
+        (unsigned)errors);
+    push_state(true);
+    return FALSE;                    /* show WebKit's error page */
+}
+
 static void on_resource_load_started(WebKitWebView *view,
                                      WebKitWebResource *resource,
                                      WebKitURIRequest *request, gpointer data)
@@ -1339,6 +1366,8 @@ int tab_process_main(int argc, char **argv)
                      G_CALLBACK(on_buffer_rendered), NULL);
     g_signal_connect(t->view, "load-changed", G_CALLBACK(on_load_changed), NULL);
     g_signal_connect(t->view, "load-failed", G_CALLBACK(on_load_failed), NULL);
+    g_signal_connect(t->view, "load-failed-with-tls-errors",
+                     G_CALLBACK(on_load_failed_with_tls_errors), NULL);
     g_signal_connect(t->view, "resource-load-started",
                      G_CALLBACK(on_resource_load_started), NULL);
     g_signal_connect(t->view, "permission-request",
