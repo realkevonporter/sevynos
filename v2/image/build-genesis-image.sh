@@ -1047,6 +1047,10 @@ rm -rf "$CHROMIUM_DIR/MEIPreload"
 # Mesa/ANGLE GL; Chromium is the legacy engine post-WPE-flip and
 # the initramfs is over the ESP budget with WPE staged.
 rm -f "$CHROMIUM_DIR/libvk_swiftshader.so" "$CHROMIUM_DIR/vk_swiftshader_icd.json"
+# ESP slice-1 trim: 200%-scale UI assets — the shell renders at 1x
+# only (no fractional-scale protocol yet), Chromium falls back to
+# the 100% pak.
+rm -f "$CHROMIUM_DIR/chrome_200_percent.pak"
 echo "Chromium $CHROMIUM_VERSION staged ($(du -sh "$CHROMIUM_DIR" | cut -f1))"
 
 # --- Tailscale (AI relay 1a) ----------------------------------------------
@@ -1294,6 +1298,11 @@ if [ "$SEVYN_STAGE_WPE" = "1" ]; then
   # Dev files are build-time only (sevyn-webd compile above); keep
   # them out of the initramfs.
   rm -rf "$STAGE/usr/share/sevyn/wpe/include" "$STAGE/usr/share/sevyn/wpe/lib/pkgconfig"
+  # ESP slice-1 trim: translations/docs are never read by webd.
+  rm -rf "$STAGE/usr/share/sevyn/wpe/share/locale" \
+    "$STAGE/usr/share/sevyn/wpe/share/doc" \
+    "$STAGE/usr/share/sevyn/wpe/share/gtk-doc" \
+    "$STAGE/usr/share/sevyn/wpe/share/man"
   # Source tarball (LGPL offer lives on the release asset) and the
   # WebDriver test binary do not belong in the initramfs (~48M).
   rm -f "$STAGE/usr/share/sevyn/wpe"/SOURCE-*.tar.xz "$STAGE/usr/share/sevyn/wpe/bin/WPEWebDriver"
@@ -1390,6 +1399,10 @@ cp -a "$SYSROOT/usr/share/alsa" "$STAGE/usr/share/alsa"
 [ -f "$SYSROOT/usr/share/zoneinfo/America/New_York" ] || { echo "error: missing $SYSROOT/usr/share/zoneinfo/America/New_York (install tzdata)" >&2; exit 1; }
 mkdir -p "$STAGE/usr/share"
 cp -a "$SYSROOT/usr/share/zoneinfo" "$STAGE/usr/share/zoneinfo"
+# ESP slice-1 trim: posix/ and right/ are duplicate copies of the
+# canonical zone tree (right/ adds leap seconds); statusd validates
+# canonical IANA names only.
+rm -rf "$STAGE/usr/share/zoneinfo/posix" "$STAGE/usr/share/zoneinfo/right"
 [ -f "$STAGE/usr/share/zoneinfo/America/New_York" ] || { echo "error: zoneinfo not staged in the image (usr/share/zoneinfo/America/New_York missing)" >&2; exit 1; }
 echo "zoneinfo staged: $(du -sb "$STAGE/usr/share/zoneinfo" | cut -f1) bytes"
 
@@ -1477,18 +1490,16 @@ for f in files terminal browser settings music photos calendar notes calculator 
     exit 1
   fi
 done
+# ESP slice-1 trim (2026-12-18): the bare icons/<id>.png set and the
+# bare hero/large/small/title variants are byte-identical copies of
+# the dark/ set (plus preview-*.png dev sheets) — every caller goes
+# through the mode-aware helpers (icons.ts appIconPath /
+# appIconVariantPath in shell + apps), so staging both cost
+# ~3.7 MiB of initramfs for nothing. Only light/ + dark/ (master +
+# hero/large/small/title) and the symbol sets are staged.
 mkdir -p "$STAGE/usr/share/sevyn/shell/icons/light/hero" "$STAGE/usr/share/sevyn/shell/icons/light/large" "$STAGE/usr/share/sevyn/shell/icons/light/small" "$STAGE/usr/share/sevyn/shell/icons/light/title" "$STAGE/usr/share/sevyn/shell/icons/dark/hero" "$STAGE/usr/share/sevyn/shell/icons/dark/large" "$STAGE/usr/share/sevyn/shell/icons/dark/small" "$STAGE/usr/share/sevyn/shell/icons/dark/title" \
-         "$STAGE/usr/share/sevyn/shell/icons/large" \
-         "$STAGE/usr/share/sevyn/shell/icons/hero" \
-         "$STAGE/usr/share/sevyn/shell/icons/small" \
-         "$STAGE/usr/share/sevyn/shell/icons/title" \
          "$STAGE/usr/share/sevyn/shell/icons/symbols" \
          "$STAGE/usr/share/sevyn/shell/icons/symbols-dark"
-cp "$ROOT/shell/icons/"*.png "$STAGE/usr/share/sevyn/shell/icons/"
-cp "$ROOT/shell/icons/large/"*.png "$STAGE/usr/share/sevyn/shell/icons/large/"
-cp "$ROOT/shell/icons/hero/"*.png "$STAGE/usr/share/sevyn/shell/icons/hero/"
-cp "$ROOT/shell/icons/small/"*.png "$STAGE/usr/share/sevyn/shell/icons/small/"
-cp "$ROOT/shell/icons/title/"*.png "$STAGE/usr/share/sevyn/shell/icons/title/"
 cp "$ROOT/shell/icons/symbols/"*.png "$STAGE/usr/share/sevyn/shell/icons/symbols/"
 cp "$ROOT/shell/icons/symbols-dark/"*.png "$STAGE/usr/share/sevyn/shell/icons/symbols-dark/"
 for m in light dark; do cp "$ROOT/shell/icons/$m/"*.png "$STAGE/usr/share/sevyn/shell/icons/$m/"; for v in hero large small title; do cp "$ROOT/shell/icons/$m/$v/"*.png "$STAGE/usr/share/sevyn/shell/icons/$m/$v/"; done; done
@@ -1549,6 +1560,14 @@ cp -r "$COMMS_DIR/node_modules" "$BUILD_TMP/comms/node_modules"
 # Source maps are devtools-only (627 files, ~1.24 MB gz in
 # initramfs); commsd never reads them. WPE budget trim.
 find "$BUILD_TMP/comms" -name '*.map' -type f -delete
+# ESP slice-1 trim: same devtools-only class as the maps — READMEs
+# and type declarations are never read by commsd at runtime.
+find "$BUILD_TMP/comms" -name '*.md' -type f -delete
+find "$BUILD_TMP/comms" -name '*.d.ts' -type f -delete
+# Native prebuilds for other platforms (@livekit/rtc-node ships
+# darwin/win32/arm64 builds) can never load on x86_64.
+find "$BUILD_TMP/comms" -type d -name prebuilds \
+  -exec sh -c 'for d in "$1"/*/; do case "$d" in */linux-x64/) ;; *) rm -rf "$d" ;; esac; done' _ {} \; 2>/dev/null || true
 cp "$COMMS_DIR/harness/mock-matrix.js" "$COMMS_DIR/harness/mock-acs.js" \
    "$BUILD_TMP/comms-mock/"
 COMMS_NODE_SRC=""
@@ -1736,6 +1755,13 @@ rm -rf "$NM_STAGE/react-devtools-core" "$NM_STAGE/@types" "$NM_STAGE/terser"
 find "$NM_STAGE" -type f -name '*.map' -delete
 find "$NM_STAGE" -type f -name '*.md' -delete
 find "$NM_STAGE" -type f -name '*.d.ts' -delete
+# ESP slice-1 trim: test trees and vendor type declarations are
+# never loaded by Metro/esbuild on-device (same verified class as
+# the vendor __tests__ prune above).
+find "$NM_STAGE" -type d -name '__tests__' -prune -exec rm -rf {} +
+find "$VENDOR_STAGE" -type f -name '*.d.ts' -delete
+find "$NM_STAGE" -type d -name prebuilds \
+  -exec sh -c 'for d in "$1"/*/; do case "$d" in */linux-x64/) ;; *) rm -rf "$d" ;; esac; done' _ {} \; 2>/dev/null || true
 [ ! -d "$VENDOR_STAGE/ReactCommon" ] || { echo "error: vendor prune did not run" >&2; exit 1; }
 [ -x "$STAGE/usr/share/sevyn/app-build/hermesc" ] || { echo "error: staged hermesc not executable" >&2; exit 1; }
 [ -f "$STAGE/usr/share/sevyn/app-build/sign-bundle.mjs" ] || { echo "error: staged sign-bundle.mjs missing" >&2; exit 1; }
@@ -1761,6 +1787,14 @@ rm -rf "$STAGE/usr/share/sevyn/code-server/lib/vscode/extensions/mermaid-chat-fe
   "$STAGE/usr/share/sevyn/code-server/lib/vscode/extensions/ms-vscode.js-debug" \
   "$STAGE/usr/share/sevyn/code-server/lib/vscode/extensions/ms-vscode.vscode-js-profile-table"
 echo "code-server: dropped $MAP_COUNT *.map files (devtools-only) + *.md"
+# ESP slice-1 trim: native-module prebuilds for other platforms
+# (darwin/win32/linux-arm64/...) can never load on this x86_64
+# image, and the colorize/test-resolver extensions exist only for
+# VS Code's own test suite. Keep linux-x64 prebuilds only.
+find "$STAGE/usr/share/sevyn/code-server" -type d -name prebuilds \
+  -exec sh -c 'for d in "$1"/*/; do case "$d" in */linux-x64/) ;; *) rm -rf "$d" ;; esac; done' _ {} \; 2>/dev/null || true
+rm -rf "$STAGE/usr/share/sevyn/code-server/lib/vscode/extensions/vscode-colorize-tests" \
+  "$STAGE/usr/share/sevyn/code-server/lib/vscode/extensions/vscode-test-resolver"
 # Tuned Sevyn Code defaults (IDE Slice D). The integrated terminal
 # stays the `sevyn` CLI (no Linux shell for users/developers — the
 # locked rule; git runs through the SCM panel / `sevyn` verbs, not a
@@ -2197,6 +2231,11 @@ for d in \
     echo "warning: $SYSROOT/$d not found, skipping" >&2
   fi
 done
+# ESP slice-1 trim: the painter loads DejaVu Sans + Sans Mono only
+# (painter.cc kFontRegular/Bold/Mono/MonoBold); Serif faces are
+# dead weight and fontconfig falls back to Sans for serif generics.
+rm -f "$STAGE/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf" \
+  "$STAGE/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf"
 # Emoji font (SevynOS-owned, MIT — Microsoft fluentui-emoji; license
 # in v2/image/fonts/LICENSE-FLUENT.txt): SevynEmoji.ttf is committed
 # in the repo (18,441,064 bytes, 1,372 glyphs, CBDT 128 ppem strike —
@@ -4045,7 +4084,13 @@ if [ -r "/boot/config-$kernel_version" ] && ! grep -q '^CONFIG_RD_ZSTD=y' "/boot
   echo "error: kernel $kernel_version lacks CONFIG_RD_ZSTD=y — it cannot unpack a zstd initramfs" >&2
   exit 1
 fi
-(cd "$STAGE" && find . | cpio -o -H newc 2>/dev/null | zstd -19 -q -c >"$OUT/initramfs.cpio.gz")
+# ESP slice-1 (2026-12-18): stage-wide duplicate dedupe (the lib
+# dedupe above only covers the lib dirs) + the top-30 stage size
+# report, so growth is visible in every Public build log long
+# before the ESP guard has to refuse a nightly.
+python3 "$ROOT/image/dedupe-stage.py" "$STAGE"
+python3 "$ROOT/image/stage-size.py" --stage "$STAGE" --top 30
+(cd "$STAGE" && find . | LC_ALL=C sort | cpio -o -H newc 2>/dev/null | zstd -19 -q -c >"$OUT/initramfs.cpio.gz")
 
 # ESP budget guard (permanent fix, 2026-12-12): the fixed
 # 535/560 MiB initramfs budgets capped one file with math that
@@ -4062,6 +4107,13 @@ python3 "$ROOT/image/check-esp-budget.py" \
   --kernel "$OUT/vmlinuz" \
   --initramfs "$OUT/initramfs.cpio.gz" \
   || { echo "error: ESP budget guard failed — this build could not be applied on a legacy 1152 MiB ESP" >&2; exit 1; }
+# Size-regression gate: fail if the packed initramfs grew >5 MiB
+# past the recorded baseline (deliberate baseline bump in the same
+# PR is the only way growth ships).
+python3 "$ROOT/image/stage-size.py" \
+  --initramfs "$OUT/initramfs.cpio.gz" \
+  --baseline "$ROOT/image/stage-size-baseline.json" \
+  || { echo "error: initramfs size-regression gate failed" >&2; exit 1; }
 
 # M7: the GPT USB-boot disk image (ESP + data partition) — built
 # rootless by make-disk-image.py from the kernel + initramfs just

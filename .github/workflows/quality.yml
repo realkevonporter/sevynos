@@ -824,6 +824,10 @@ jobs:
         run: python3 v2/update/test-firmware.py
       - name: Run the ESP budget guard self-test
         run: python3 v2/image/check-esp-budget.py --self-test
+      - name: Run the stage dedupe + size gate self-tests
+        run: |
+          python3 v2/image/dedupe-stage.py --self-test
+          python3 v2/image/stage-size.py --self-test
 
   # lock record (P2): the passcode record + `sevyn lock` verbs.
   # Compiles sevyn.c and drives the verbs against a temp record
