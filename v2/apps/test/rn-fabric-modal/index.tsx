@@ -18,8 +18,7 @@ import { AppRegistry, Modal, Pressable, Text, View } from "react-native";
 function App(): React.ReactElement {
   const [phase, setPhase] = React.useState(0);
   const [events, setEvents] = React.useState<string[]>([]);
-  const note = (name: string) =>
-    setEvents((prev) => [...prev.slice(-5), name]);
+  const note = (name: string) => setEvents((prev) => [...prev.slice(-5), name]);
 
   React.useEffect(() => {
     const timers = [
@@ -71,12 +70,8 @@ function App(): React.ReactElement {
               paddingBottom: 32,
             }}
           >
-            <Text style={{ fontSize: 18, color: "#111111" }}>
-              Identity sheet
-            </Text>
-            <Text style={{ fontSize: 14, color: "#555555" }}>
-              Switch account row
-            </Text>
+            <Text style={{ fontSize: 18, color: "#111111" }}>Identity sheet</Text>
+            <Text style={{ fontSize: 14, color: "#555555" }}>Switch account row</Text>
           </View>
         </View>
       </Modal>
@@ -89,9 +84,7 @@ function App(): React.ReactElement {
         onRequestClose={() => note("slide-close")}
       >
         <View style={{ flex: 1, backgroundColor: "#20304a", padding: 24 }}>
-          <Text style={{ color: "#ffffff", fontSize: 20 }}>
-            Slide modal full screen
-          </Text>
+          <Text style={{ color: "#ffffff", fontSize: 20 }}>Slide modal full screen</Text>
         </View>
       </Modal>
 
