@@ -155,7 +155,35 @@ void syncWebSession(
 
 void SevynMount::setAnimatedOverride(
     facebook::react::Tag tag, const AnimatedOverride& override) {
-  animatedOverrides_[tag] = override;
+  // Merge per-prop: parallel animations on one view (fade + slide
+  // as separate values, or Reanimated updating opacity and
+  // transform in separate sync updates) must not clobber each
+  // other. A present prop replaces; an absent one keeps its last
+  // animated value until Update/Delete clears the whole override.
+  AnimatedOverride& slot = animatedOverrides_[tag];
+  if (override.hasBackgroundColor) {
+    slot.hasBackgroundColor = true;
+    slot.backgroundColor = override.backgroundColor;
+  }
+  if (override.hasBorderRadius) {
+    slot.hasBorderRadius = true;
+    slot.borderRadius = override.borderRadius;
+  }
+  if (override.hasOpacity) {
+    slot.hasOpacity = true;
+    slot.opacity = override.opacity;
+  }
+  if (override.hasTransform) {
+    slot.hasTransform = true;
+    slot.transformOps = override.transformOps;
+  }
+  if (override.hasTransformOrigin) {
+    slot.hasTransformOrigin = true;
+    slot.originX = override.originX;
+    slot.originY = override.originY;
+    slot.originXPercent = override.originXPercent;
+    slot.originYPercent = override.originYPercent;
+  }
 }
 
 void SevynMount::clearAnimatedOverride(facebook::react::Tag tag) {
@@ -562,7 +590,8 @@ facebook::react::Tag SevynMount::hitTestNode(
     float x,
     float y,
     float offsetX,
-    float offsetY) const {
+    float offsetY,
+    sevyn::Affine inheritedTransform) const {
   auto it = views_.find(tag);
   if (it == views_.end())
     return 0;
@@ -576,6 +605,23 @@ facebook::react::Tag SevynMount::hitTestNode(
   const float height = (float)frame.size.height;
   const bool isRoot = nameIs(view.componentName, "Root");
   const bool isScrollView = nameIs(view.componentName, "ScrollView");
+  // Opacity/transform: (x, y) arrives in SCREEN space; the frame
+  // tests below run in layout space, so inverse-map the point
+  // through this node's effective transform (the same composition
+  // emitNode stamps on ops). Children get the original screen
+  // point + this transform as inherited. A singular transform
+  // (scale 0) hits nothing.
+  float nodeOpacity = 1;
+  sevyn::Affine nodeTransform = inheritedTransform;
+  nodeOpacityTransform(view, absX, absY, 1, inheritedTransform,
+                       nodeOpacity, nodeTransform);
+  float lx = x, ly = y;
+  if (!nodeTransform.isIdentity()) {
+    sevyn::Affine inv;
+    if (!nodeTransform.inverse(inv))
+      return 0;
+    inv.apply(x, y, lx, ly);
+  }
 
   auto* props =
       dynamic_cast<const facebook::react::BaseViewProps*>(view.props.get());
@@ -587,11 +633,11 @@ facebook::react::Tag SevynMount::hitTestNode(
   const facebook::react::EdgeInsets hitSlop =
       props != nullptr ? props->hitSlop : facebook::react::EdgeInsets{0};
   const bool insideFrame =
-      x >= absX && x < absX + width && y >= absY && y < absY + height;
-  const bool insideSelf = x >= absX - (float)hitSlop.left &&
-      x < absX + width + (float)hitSlop.right &&
-      y >= absY - (float)hitSlop.top &&
-      y < absY + height + (float)hitSlop.bottom;
+      lx >= absX && lx < absX + width && ly >= absY && ly < absY + height;
+  const bool insideSelf = lx >= absX - (float)hitSlop.left &&
+      lx < absX + width + (float)hitSlop.right &&
+      ly >= absY - (float)hitSlop.top &&
+      ly < absY + height + (float)hitSlop.bottom;
   // The overflow frame: the frame expanded by however far children
   // overflow it (overflowInset is negative on an overflowing side —
   // LayoutMetrics::getOverflowFrame's arithmetic). Outside both the
@@ -599,10 +645,10 @@ facebook::react::Tag SevynMount::hitTestNode(
   // be under the point.
   const auto& overflow = view.layoutMetrics.overflowInset;
   const bool insideOverflow =
-      x >= absX + std::min(0.0f, (float)overflow.left) &&
-      x < absX + width - std::min(0.0f, (float)overflow.right) &&
-      y >= absY + std::min(0.0f, (float)overflow.top) &&
-      y < absY + height - std::min(0.0f, (float)overflow.bottom);
+      lx >= absX + std::min(0.0f, (float)overflow.left) &&
+      lx < absX + width - std::min(0.0f, (float)overflow.right) &&
+      ly >= absY + std::min(0.0f, (float)overflow.top) &&
+      ly < absY + height - std::min(0.0f, (float)overflow.bottom);
   if (!isRoot && !insideSelf && !insideOverflow)
     return 0;
 
@@ -623,7 +669,8 @@ facebook::react::Tag SevynMount::hitTestNode(
     const auto& children = it->second.children;
     for (auto child = children.rbegin(); child != children.rend(); ++child) {
       facebook::react::Tag hit =
-          hitTestNode(*child, x, y, childOffsetX, childOffsetY);
+          hitTestNode(*child, x, y, childOffsetX, childOffsetY,
+                      nodeTransform);
       if (hit != 0)
         return hit;
     }
@@ -638,6 +685,105 @@ facebook::react::Tag SevynMount::hitTestNode(
       (pointerEvents == PointerEventsMode::Auto ||
        pointerEvents == PointerEventsMode::BoxOnly);
   return canBeTarget && insideSelf ? tag : 0;
+}
+
+void SevynMount::nodeOpacityTransform(
+    const facebook::react::ShadowView& view,
+    float absX,
+    float absY,
+    float inheritedOpacity,
+    const sevyn::Affine& inheritedTransform,
+    float& opacityOut,
+    sevyn::Affine& transformOut) const {
+  opacityOut = inheritedOpacity;
+  transformOut = inheritedTransform;
+  if (nameIs(view.componentName, "Root") ||
+      nameIs(view.componentName, "Text") ||
+      nameIs(view.componentName, "RawText"))
+    return;
+  auto* props =
+      dynamic_cast<const facebook::react::BaseViewProps*>(view.props.get());
+  auto overrideIt = animatedOverrides_.find(view.tag);
+  const AnimatedOverride* override =
+      overrideIt == animatedOverrides_.end() ? nullptr : &overrideIt->second;
+
+  float ownOpacity = 1;
+  if (override != nullptr && override->hasOpacity)
+    ownOpacity = override->opacity;
+  else if (props != nullptr)
+    ownOpacity = (float)props->opacity;
+  if (std::isnan(ownOpacity))
+    ownOpacity = 1;
+  opacityOut = inheritedOpacity * std::clamp(ownOpacity, 0.0f, 1.0f);
+
+  const auto& frame = view.layoutMetrics.frame;
+  const float fw = (float)frame.size.width;
+  const float fh = (float)frame.size.height;
+  sevyn::Affine local; // view-local transform, about-centre applied below
+  bool haveLocal = false;
+  if (override != nullptr && override->hasTransform) {
+    haveLocal = true;
+    for (const auto& op : override->transformOps) {
+      sevyn::Affine step;
+      switch (op.kind) {
+        case AnimatedTransformOp::Kind::Translate:
+          step = sevyn::Affine::translate(
+              op.xPercent ? op.x * fw / 100.0f : op.x,
+              op.yPercent ? op.y * fh / 100.0f : op.y);
+          break;
+        case AnimatedTransformOp::Kind::Scale:
+          step = sevyn::Affine::scaleXY(op.x, op.y);
+          break;
+        case AnimatedTransformOp::Kind::Rotate:
+          step = sevyn::Affine::rotate(op.angle);
+          break;
+        case AnimatedTransformOp::Kind::Skew:
+          step.c = std::tan(op.x);
+          step.b = std::tan(op.y);
+          break;
+        case AnimatedTransformOp::Kind::Matrix:
+          step = op.matrix;
+          break;
+      }
+      // RN list order: first entry is outermost ([{translate},
+      // {scale}] translates the scaled view) — same accumulation
+      // as BaseViewProps::resolveTransform.
+      local = local.compose(step);
+    }
+    if (override->hasTransformOrigin) {
+      float ox = override->originXPercent
+          ? override->originX * fw / 100.0f
+          : override->originX;
+      float oy = override->originYPercent
+          ? override->originY * fh / 100.0f
+          : override->originY;
+      float offX = ox - fw / 2, offY = oy - fh / 2;
+      local = sevyn::Affine::translate(offX, offY)
+                  .compose(local)
+                  .compose(sevyn::Affine::translate(-offX, -offY));
+    }
+  } else if (props != nullptr && !props->transform.operations.empty()) {
+    // Static transform (incl. Reanimated styles committed through
+    // the shadow tree): resolveTransform folds operations +
+    // transformOrigin into one matrix designed to act about the
+    // frame centre. Column-major 4x4: a=m[0] b=m[1] c=m[4] d=m[5]
+    // tx=m[12] ty=m[13]; the 2D affine drops z/perspective.
+    auto resolved = props->resolveTransform(view.layoutMetrics);
+    local.a = (float)resolved.matrix[0];
+    local.b = (float)resolved.matrix[1];
+    local.c = (float)resolved.matrix[4];
+    local.d = (float)resolved.matrix[5];
+    local.tx = (float)resolved.matrix[12];
+    local.ty = (float)resolved.matrix[13];
+    haveLocal = !local.isIdentity();
+  }
+  if (haveLocal && !local.isIdentity()) {
+    const float cx = absX + fw / 2, cy = absY + fh / 2;
+    sevyn::Affine aboutCentre = sevyn::Affine::translate(cx, cy)
+                                    .compose(local)
+                                    .compose(sevyn::Affine::translate(-cx, -cy));
+    transformOut = inheritedTransform.compose(aboutCentre);
+  }
 }
 
 void SevynMount::emitTextInput(
@@ -820,7 +966,9 @@ void SevynMount::emitNode(
     facebook::react::Tag tag,
     std::vector<sevyn::DrawOp>& ops,
     float offsetX,
-    float offsetY) const {
+    float offsetY,
+    float inheritedOpacity,
+    sevyn::Affine inheritedTransform) const {
   auto it = views_.find(tag);
   if (it == views_.end())
     return;
@@ -833,6 +981,23 @@ void SevynMount::emitNode(
   // op this node emits — and every child — is positioned from here.
   const float absX = offsetX + (float)frame.origin.x;
   const float absY = offsetY + (float)frame.origin.y;
+  // Opacity/transform inheritance: this node's effective values
+  // (static props, animated override winning) composed under the
+  // ancestors'. Own ops are stamped below (stampOwn, before the
+  // children recurse with these as their inherited values), so
+  // every op in the subtree carries the full product/composition
+  // and painters never walk a tree.
+  float nodeOpacity = inheritedOpacity;
+  sevyn::Affine nodeTransform = inheritedTransform;
+  nodeOpacityTransform(view, absX, absY, inheritedOpacity,
+                       inheritedTransform, nodeOpacity, nodeTransform);
+  const size_t ownOpsStart = ops.size();
+  auto stampOwn = [&]() {
+    for (size_t i = ownOpsStart; i < ops.size(); i++) {
+      ops[i].opacity = nodeOpacity;
+      ops[i].transform = nodeTransform;
+    }
+  };
 
   // Text / RawText carry no ops of their own — they never appear in
   // mutations at all (see the header): their content lives in the
@@ -1270,9 +1435,11 @@ void SevynMount::emitNode(
     clip.h = (float)frame.size.height;
     clip.radius = radius;
     ops.push_back(clip);
+    stampOwn();
     auto offset = scrollOffsetFor(view.tag);
     for (auto child : it->second.children)
-      emitNode(child, ops, absX - offset.x, absY - offset.y);
+      emitNode(child, ops, absX - offset.x, absY - offset.y, nodeOpacity,
+               nodeTransform);
     sevyn::DrawOp pop;
     pop.kind = sevyn::DrawOp::Kind::PopClip;
     ops.push_back(pop);
@@ -1294,16 +1461,18 @@ void SevynMount::emitNode(
     clip.h = (float)frame.size.height;
     clip.radius = radius;
     ops.push_back(clip);
+    stampOwn();
     for (auto child : it->second.children)
-      emitNode(child, ops, absX, absY);
+      emitNode(child, ops, absX, absY, nodeOpacity, nodeTransform);
     sevyn::DrawOp pop;
     pop.kind = sevyn::DrawOp::Kind::PopClip;
     ops.push_back(pop);
     return;
   }
 
+  stampOwn();
   for (auto child : it->second.children)
-    emitNode(child, ops, absX, absY);
+    emitNode(child, ops, absX, absY, nodeOpacity, nodeTransform);
 }
 
 } // namespace sevyn::fabric

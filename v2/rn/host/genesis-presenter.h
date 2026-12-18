@@ -174,9 +174,12 @@ inline Rect opBounds(const DrawOp& op, int pad) {
         lines++;
     h = std::max(h, lineH * (float)lines);
   }
-  Rect r{(int)std::floor(op.x), (int)std::floor(op.y),
-         (int)std::ceil(op.x + op.w) - (int)std::floor(op.x),
-         (int)std::ceil(op.y + h) - (int)std::floor(op.y)};
+  // Transformed bounds: the op paints where its affine lands it.
+  float bx, by, bw, bh;
+  op.transform.bounds(op.x, op.y, op.w, h, bx, by, bw, bh);
+  Rect r{(int)std::floor(bx), (int)std::floor(by),
+         (int)std::ceil(bx + bw) - (int)std::floor(bx),
+         (int)std::ceil(by + bh) - (int)std::floor(by)};
   if (r.w <= 0 || r.h <= 0)
     return Rect{};
   return expandRect(r, pad);
@@ -194,7 +197,8 @@ inline bool opsEqual(const DrawOp& a, const DrawOp& b) {
       a.letterSpacing != b.letterSpacing || a.fontMono != b.fontMono ||
       a.fontFamily != b.fontFamily || a.align != b.align ||
       a.asset != b.asset || a.cover != b.cover ||
-      a.blurRadius != b.blurRadius)
+      a.blurRadius != b.blurRadius || a.opacity != b.opacity ||
+      !(a.transform == b.transform))
     return false;
   if (a.gradientStops.size() != b.gradientStops.size())
     return false;
@@ -210,7 +214,11 @@ inline bool opValid(const DrawOp& op) {
   return std::isfinite(op.x) && std::isfinite(op.y) &&
          std::isfinite(op.w) && std::isfinite(op.h) &&
          std::isfinite(op.radius) && std::isfinite(op.fontSize) &&
-         std::isfinite(op.lineHeight) && op.w >= 0 && op.h >= 0;
+         std::isfinite(op.lineHeight) && op.w >= 0 && op.h >= 0 &&
+         std::isfinite(op.opacity) && std::isfinite(op.transform.a) &&
+         std::isfinite(op.transform.b) && std::isfinite(op.transform.c) &&
+         std::isfinite(op.transform.d) && std::isfinite(op.transform.tx) &&
+         std::isfinite(op.transform.ty);
 }
 
 enum class FullReason {
@@ -535,6 +543,13 @@ class GenesisPresenter {
   int texClipRect_ = -1, texClipRadius_ = -1, texClipCount_ = -1;
   int texPos_ = -1, texUv_ = -1;
   int rectLinear_ = -1, texLinear_ = -1;
+  // Opacity/transform: vertex-shader affine (u_affine/u_affine_t,
+  // identity for the blit) + tex u_opacity / u_surface (blur taps
+  // sample the backdrop in screen space via v_screen).
+  int rectAffine_ = -1, rectAffineT_ = -1;
+  int texAffine_ = -1, texAffineT_ = -1;
+  int blitAffine_ = -1, blitAffineT_ = -1;
+  int texOpacity_ = -1, texSurface_ = -1;
   // L2 gamma: linear-light offscreen target + encode blit. Text (and
   // rects/images) blend in linear light in the FBO, then one blit
   // encodes the frame back to sRGB for the window surface — the only
@@ -600,8 +615,9 @@ class GenesisPresenter {
   // is kept whole so rounded corners survive nesting (a rounded
   // card inside a ScrollView).
   struct Clip {
-    float x, y, w, h;
+    float x, y, w, h; // layout rect (shader SDF, layout space)
     float radius = 0;
+    float sx, sy, sw, sh; // screen bounds (scissor)
   };
   std::vector<Clip> clips_;
 

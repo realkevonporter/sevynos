@@ -189,6 +189,9 @@ class Painter {
   // coverage and gamma-correct blend as fillRect. Stops arrive
   // resolved (see resolveGradientStops in common.h).
   void fillGradientRect(const DrawOp& op);
+  // Transformed rect fill: inverse-map each destination pixel in
+  // the transformed bounds to layout space, SDF coverage there.
+  void fillRectAffine(const DrawOp& op);
   void drawText(const DrawOp& op);
   void drawImage(const DrawOp& op);
   void drawLiveImage(const DrawOp& op);
@@ -232,8 +235,13 @@ class Painter {
   // whole (not collapsed to one intersected rect) precisely so
   // rounded corners survive nesting.
   struct Clip {
-    float x, y, w, h;
+    float x, y, w, h; // layout-space rect
     float radius = 0;
+    // Inverse of the clip op's inherited transform: clipCoverage
+    // maps each destination pixel back to layout space and tests
+    // the rect there, so a translated/scaled/rotated clip cuts
+    // exactly (identity = the historical test).
+    Affine inverse;
   };
   std::vector<Clip> clips_;
   // Coverage of pixel (px, py) under the whole clip stack, 0..1

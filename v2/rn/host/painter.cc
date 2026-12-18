@@ -118,6 +118,17 @@ float roundedRectCoverage(float px, float py, float x, float y, float w,
 }
 
 
+
+// Scale a 0xRRGGBBAA colour's alpha by opacity (0..1).
+uint32_t withOpacity(uint32_t color, float opacity) {
+  if (opacity >= 1.0f)
+    return color;
+  if (opacity <= 0.0f)
+    return color & 0xffffff00u;
+  uint32_t a = (uint32_t)lroundf((float)(color & 0xff) * opacity);
+  return (color & 0xffffff00u) | a;
+}
+
 // Video frame segments (v2/video/video-frame.h): same 64-byte
 // header + RGBA layout as the camera frame, magic SEVYNVID,
 // 1920x1080 max. Segment size 64 + 1920*1080*4 = 8,294,464.
@@ -680,10 +691,14 @@ void Painter::loadBundledFonts(const std::string& bundleDir) {
 float Painter::clipCoverage(int px, int py) const {
   float cov = 1.0f;
   for (const Clip& c : clips_) {
+    // Destination pixel centre -> layout space (identity for the
+    // historical untransformed clip).
+    float lx, ly;
+    c.inverse.apply(px + 0.5f, py + 0.5f, lx, ly);
     if (c.radius > 0) {
-      cov *= roundedRectCoverage(px + 0.5f, py + 0.5f, c.x, c.y, c.w, c.h,
-                                 c.radius);
-    } else if (px < c.x || py < c.y || px >= c.x + c.w || py >= c.y + c.h) {
+      cov *= roundedRectCoverage(lx, ly, c.x, c.y, c.w, c.h, c.radius);
+    } else if (lx < c.x || ly < c.y || lx >= c.x + c.w ||
+               ly >= c.y + c.h) {
       // Square clip: the historical hard pixel test, unchanged —
       // ScrollView / TextInput edges stay exactly where they were.
       return 0.0f;
@@ -818,36 +833,69 @@ void Painter::fillRect(float fx, float fy, float fw, float fh, uint32_t color,
   }
 }
 
+void Painter::fillRectAffine(const DrawOp& op) {
+  if (op.w <= 0 || op.h <= 0 || !pixels_ || op.opacity <= 0)
+    return;
+  Affine inv;
+  if (!op.transform.inverse(inv))
+    return; // singular (scale 0): paints nothing
+  float bx, by, bw, bh;
+  op.transform.bounds(op.x, op.y, op.w, op.h, bx, by, bw, bh);
+  int x0 = std::max(0, (int)floorf(bx));
+  int y0 = std::max(0, (int)floorf(by));
+  int x1 = std::min(width_, (int)ceilf(bx + bw));
+  int y1 = std::min(height_, (int)ceilf(by + bh));
+  uint32_t color = withOpacity(op.color, op.opacity);
+  for (int y = y0; y < y1; y++) {
+    for (int x = x0; x < x1; x++) {
+      float lx, ly;
+      inv.apply(x + 0.5f, y + 0.5f, lx, ly);
+      float cov = roundedRectCoverage(lx, ly, op.x, op.y, op.w, op.h,
+                                      op.radius);
+      if (cov <= 0.0f)
+        continue;
+      blendPixel(x, y, color, (uint8_t)(cov * 255.0f));
+    }
+  }
+}
+
 void Painter::fillGradientRect(const DrawOp& op) {
-  if (op.w <= 0 || op.h <= 0 || !pixels_ || op.gradientStops.empty())
+  if (op.w <= 0 || op.h <= 0 || !pixels_ || op.gradientStops.empty() ||
+      op.opacity <= 0)
     return;
   // CSS gradient line: direction (sin, -cos) in y-down pixels for
   // an angle measured clockwise from "to top"; the line through the
   // centre with length |w*sin| + |h*cos| makes t = 0 / 1 land on
-  // the two supporting lines tangent to the rect's corners.
+  // the two supporting lines tangent to the rect's corners. All in
+  // LAYOUT space: destination pixels inverse-map through the op
+  // transform first (identity = the historical loop).
+  Affine inv;
+  if (!op.transform.inverse(inv))
+    return;
   const float rad = op.gradientAngleDeg * 3.14159265358979f / 180.0f;
   const float dx = sinf(rad), dy = -cosf(rad);
   const float len = fabsf(op.w * dx) + fabsf(op.h * dy);
   if (len <= 0)
     return;
   const float cx = op.x + op.w / 2, cy = op.y + op.h / 2;
-  int x0 = std::max(0, (int)floorf(op.x));
-  int y0 = std::max(0, (int)floorf(op.y));
-  int x1 = std::min(width_, (int)ceilf(op.x + op.w));
-  int y1 = std::min(height_, (int)ceilf(op.y + op.h));
+  float bx, by, bw, bh;
+  op.transform.bounds(op.x, op.y, op.w, op.h, bx, by, bw, bh);
+  int x0 = std::max(0, (int)floorf(bx));
+  int y0 = std::max(0, (int)floorf(by));
+  int x1 = std::min(width_, (int)ceilf(bx + bw));
+  int y1 = std::min(height_, (int)ceilf(by + bh));
   for (int y = y0; y < y1; y++) {
     for (int x = x0; x < x1; x++) {
-      float px = x + 0.5f, py = y + 0.5f;
-      // Same corner coverage as fillRect (roundedRectCoverage);
-      // blendPixel applies the rounded-clip stack on top.
-      float cov = op.radius > 0
-                      ? roundedRectCoverage(px, py, op.x, op.y, op.w, op.h,
-                                            op.radius)
-                      : 1.0f;
+      float px, py;
+      inv.apply(x + 0.5f, y + 0.5f, px, py);
+      float cov = roundedRectCoverage(px, py, op.x, op.y, op.w, op.h,
+                                      op.radius);
       if (cov <= 0.0f)
         continue;
       float t = 0.5f + ((px - cx) * dx + (py - cy) * dy) / len;
-      blendPixel(x, y, sampleGradient(op.gradientStops, t),
+      blendPixel(x, y,
+                 withOpacity(sampleGradient(op.gradientStops, t),
+                             op.opacity),
                  (uint8_t)(cov * 255.0f));
     }
   }
@@ -1622,7 +1670,7 @@ void Painter::drawText(const DrawOp& op) {
                 g->bitmap.data() + ((size_t)row * g->width + col) * 4;
             if (px4[3])
               blendPixelRgba(gx + col, gy + row, px4[2], px4[1], px4[0],
-                             px4[3]);
+                             (uint8_t)(px4[3] * op.opacity));
           }
         }
       } else if (g->isLcd) {
@@ -1735,14 +1783,28 @@ void Painter::blitRgba(const uint8_t* rgba, int iw, int ih,
     iy = std::min(std::max(iy, 0), ih - 1);
     return rgba + ((size_t)iy * iw + ix) * 4;
   };
-  int x0 = std::max(0, (int)floorf(op.x));
-  int y0 = std::max(0, (int)floorf(op.y));
-  int x1 = std::min(width_, (int)ceilf(op.x + op.w));
-  int y1 = std::min(height_, (int)ceilf(op.y + op.h));
+  if (op.opacity <= 0 || op.w <= 0 || op.h <= 0)
+    return;
+  Affine inv;
+  if (!op.transform.inverse(inv))
+    return;
+  float bx, by, bw, bh;
+  op.transform.bounds(op.x, op.y, op.w, op.h, bx, by, bw, bh);
+  int x0 = std::max(0, (int)floorf(bx));
+  int y0 = std::max(0, (int)floorf(by));
+  int x1 = std::min(width_, (int)ceilf(bx + bw));
+  int y1 = std::min(height_, (int)ceilf(by + bh));
   for (int y = y0; y < y1; y++) {
     for (int x = x0; x < x1; x++) {
-      float sx = srcX + (x + 0.5f - op.x) / op.w * srcW - 0.5f;
-      float sy = srcY + (y + 0.5f - op.y) / op.h * srcH - 0.5f;
+      // Destination centre -> layout space; outside the op rect
+      // (rotated corners) paints nothing.
+      float lx, ly;
+      inv.apply(x + 0.5f, y + 0.5f, lx, ly);
+      if (lx < op.x || ly < op.y || lx >= op.x + op.w ||
+          ly >= op.y + op.h)
+        continue;
+      float sx = srcX + (lx - op.x) / op.w * srcW - 0.5f;
+      float sy = srcY + (ly - op.y) / op.h * srcH - 0.5f;
       int ix = (int)floorf(sx);
       int iy = (int)floorf(sy);
       float fx = sx - (float)ix;
@@ -1764,7 +1826,7 @@ void Painter::blitRgba(const uint8_t* rgba, int iw, int ih,
       uint8_t cr = (uint8_t)std::min(255.0f, r / a);
       uint8_t cg = (uint8_t)std::min(255.0f, g / a);
       uint8_t cb = (uint8_t)std::min(255.0f, b / a);
-      uint8_t ca = (uint8_t)(a * 255.0f);
+      uint8_t ca = (uint8_t)(a * 255.0f * op.opacity);
       uint32_t color = ((uint32_t)cr << 24) | ((uint32_t)cg << 16) |
                        ((uint32_t)cb << 8) | ca;
       // borderRadius on the Image (op.radius): mask the blit to
@@ -1773,8 +1835,8 @@ void Painter::blitRgba(const uint8_t* rgba, int iw, int ih,
       // 0 keeps the historical full-rect blit.
       uint8_t cov = 255;
       if (op.radius > 0) {
-        float rc = roundedRectCoverage(x + 0.5f, y + 0.5f, op.x, op.y,
-                                       op.w, op.h, op.radius);
+        float rc = roundedRectCoverage(lx, ly, op.x, op.y, op.w, op.h,
+                                       op.radius);
         if (rc <= 0.0f)
           continue;
         cov = (uint8_t)(rc * 255.0f);
@@ -1929,7 +1991,8 @@ void Painter::drawBackdropBlur(const DrawOp& op) {
       uint8_t r = (uint8_t)std::lround(s[0] + (tr - s[0]) * ta);
       uint8_t g = (uint8_t)std::lround(s[1] + (tg - s[1]) * ta);
       uint8_t bl = (uint8_t)std::lround(s[2] + (tb - s[2]) * ta);
-      blendPixelRgba(x, y, r, g, bl, (uint8_t)(cov * 255.0f));
+      blendPixelRgba(x, y, r, g, bl,
+                     (uint8_t)(cov * 255.0f * op.opacity));
     }
   }
 }
@@ -1942,12 +2005,44 @@ void Painter::paint(const std::vector<DrawOp>& ops) {
       case DrawOp::Kind::Rect:
         if (!op.gradientStops.empty())
           fillGradientRect(op);
+        else if (op.transform.isIdentity())
+          fillRect(op.x, op.y, op.w, op.h,
+                   withOpacity(op.color, op.opacity), op.radius);
         else
-          fillRect(op.x, op.y, op.w, op.h, op.color, op.radius);
+          fillRectAffine(op);
         break;
-      case DrawOp::Kind::Text:
-        drawText(op);
+      case DrawOp::Kind::Text: {
+        if (op.opacity <= 0)
+          break;
+        if (op.transform.isIdentity() && op.opacity >= 1.0f) {
+          drawText(op);
+          break;
+        }
+        // CPU text: origin through the transform, size scaled by
+        // sqrt|det|, alpha by opacity. Glyph bitmaps themselves do
+        // not rotate on the CPU path (the GPU presenter rotates
+        // the quad exactly) — a rotated label stays upright at the
+        // rotated position, the documented CPU limit.
+        DrawOp t = op;
+        float ox, oy;
+        op.transform.apply(op.x, op.y, ox, oy);
+        float sc = op.transform.scale();
+        if (sc <= 0)
+          break;
+        t.x = ox;
+        t.y = oy;
+        t.w = op.w * sc;
+        t.h = op.h * sc;
+        t.fontSize = op.fontSize * sc;
+        if (t.lineHeight > 0)
+          t.lineHeight = op.lineHeight * sc;
+        t.letterSpacing = op.letterSpacing * sc;
+        t.color = withOpacity(op.color, op.opacity);
+        t.opacity = op.opacity; // colour glyphs read it in drawText
+        t.transform = Affine{};
+        drawText(t);
         break;
+      }
       case DrawOp::Kind::Image:
         drawImage(op);
         break;
@@ -1963,16 +2058,44 @@ void Painter::paint(const std::vector<DrawOp>& ops) {
       case DrawOp::Kind::WebFrame:
         drawWebFrame(op);
         break;
-      case DrawOp::Kind::BackdropBlur:
-        drawBackdropBlur(op);
+      case DrawOp::Kind::BackdropBlur: {
+        if (op.opacity <= 0)
+          break;
+        if (op.transform.isIdentity()) {
+          drawBackdropBlur(op);
+          break;
+        }
+        // Blur samples the screen-space backdrop: paint the
+        // transformed bounds (exact for translate/scale, the
+        // bounding box for rotate).
+        DrawOp t = op;
+        float bx, by, bw, bh;
+        op.transform.bounds(op.x, op.y, op.w, op.h, bx, by, bw, bh);
+        float sc = op.transform.scale();
+        t.x = bx;
+        t.y = by;
+        t.w = bw;
+        t.h = bh;
+        t.radius = op.radius * sc;
+        t.blurRadius = op.blurRadius * sc;
+        t.transform = Affine{};
+        drawBackdropBlur(t);
         break;
+      }
       case DrawOp::Kind::PushClip: {
         // Keep the whole stack: clipCoverage intersects every
-        // entry (rounded entries by SDF), so nesting a rounded
-        // card inside a ScrollView clips to both shapes. The old
-        // collapse to one intersected rect would square the
-        // corners back off.
-        clips_.push_back(Clip{op.x, op.y, op.w, op.h, op.radius});
+        // entry (rounded entries by SDF, in layout space via the
+        // inverse transform), so nesting a rounded card inside a
+        // ScrollView clips to both shapes. A singular transform
+        // clips everything (inverse stays identity but the rect
+        // collapses — use an empty rect).
+        Clip clip{op.x, op.y, op.w, op.h, op.radius, Affine{}};
+        if (!op.transform.inverse(clip.inverse)) {
+          clip.w = 0;
+          clip.h = 0;
+          clip.inverse = Affine{};
+        }
+        clips_.push_back(clip);
         break;
       }
       case DrawOp::Kind::PopClip:

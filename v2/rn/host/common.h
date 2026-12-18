@@ -5,11 +5,90 @@
 // data — no JS values cross this boundary.
 #pragma once
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <vector>
 
 namespace sevyn {
+
+
+// 2D affine transform (RN transform: translate / scale / rotateZ /
+// skew): screen = (a*x + c*y + tx, b*x + d*y + ty). Identity by
+// default, so every existing producer paints exactly as before.
+// The Fabric mount composes a view's own transform (about its
+// centre / transformOrigin) under its ancestors' and stamps the
+// result on every op in the subtree — ops keep LAYOUT coordinates
+// (x/y/w/h) and painters apply this map, so clips, gradients and
+// radius SDFs stay in layout space while pixels land transformed.
+struct Affine {
+  float a = 1, b = 0, c = 0, d = 1, tx = 0, ty = 0;
+  bool isIdentity() const {
+    return a == 1 && b == 0 && c == 0 && d == 1 && tx == 0 && ty == 0;
+  }
+  float det() const { return a * d - b * c; }
+  // Uniform-ish scale factor (sqrt|det|): text size / radius scaling.
+  float scale() const { return std::sqrt(std::fabs(det())); }
+  void apply(float x, float y, float& ox, float& oy) const {
+    ox = a * x + c * y + tx;
+    oy = b * x + d * y + ty;
+  }
+  // (*this) after `inner`: apply inner first, then this.
+  Affine compose(const Affine& inner) const {
+    Affine r;
+    r.a = a * inner.a + c * inner.b;
+    r.b = b * inner.a + d * inner.b;
+    r.c = a * inner.c + c * inner.d;
+    r.d = b * inner.c + d * inner.d;
+    r.tx = a * inner.tx + c * inner.ty + tx;
+    r.ty = b * inner.tx + d * inner.ty + ty;
+    return r;
+  }
+  bool inverse(Affine& out) const {
+    float dt = det();
+    if (!std::isfinite(dt) || std::fabs(dt) < 1e-12f)
+      return false;
+    out.a = d / dt;
+    out.b = -b / dt;
+    out.c = -c / dt;
+    out.d = a / dt;
+    out.tx = (c * ty - d * tx) / dt;
+    out.ty = (b * tx - a * ty) / dt;
+    return true;
+  }
+  bool operator==(const Affine& o) const {
+    return a == o.a && b == o.b && c == o.c && d == o.d && tx == o.tx &&
+        ty == o.ty;
+  }
+  static Affine translate(float x, float y) {
+    Affine r; r.tx = x; r.ty = y; return r;
+  }
+  static Affine scaleXY(float x, float y) {
+    Affine r; r.a = x; r.d = y; return r;
+  }
+  static Affine rotate(float radians) {
+    Affine r;
+    float cs = std::cos(radians), sn = std::sin(radians);
+    r.a = cs; r.b = sn; r.c = -sn; r.d = cs;
+    return r;
+  }
+  // Axis-aligned bounds of rect (x,y,w,h) under this map.
+  void bounds(float x, float y, float w, float h, float& bx, float& by,
+              float& bw, float& bh) const {
+    float xs[4], ys[4];
+    apply(x, y, xs[0], ys[0]);
+    apply(x + w, y, xs[1], ys[1]);
+    apply(x, y + h, xs[2], ys[2]);
+    apply(x + w, y + h, xs[3], ys[3]);
+    float x0 = xs[0], x1 = xs[0], y0 = ys[0], y1 = ys[0];
+    for (int i = 1; i < 4; i++) {
+      x0 = std::min(x0, xs[i]); x1 = std::max(x1, xs[i]);
+      y0 = std::min(y0, ys[i]); y1 = std::max(y1, ys[i]);
+    }
+    bx = x0; by = y0; bw = x1 - x0; bh = y1 - y0;
+  }
+};
 
 // One draw operation. Coordinates are in shell pixels (1024x768 surface).
 struct DrawOp {
@@ -143,6 +222,13 @@ struct DrawOp {
   // tint at full alpha, never to transparency.
   float blurRadius = 0;
   int nodeId = -1;
+  // Inherited opacity (RN opacity, static or Animated/Reanimated):
+  // the product down the subtree, clamped 0..1 by the producer.
+  // Painters multiply every alpha they emit by it. 1 = opaque
+  // (the historical behaviour); 0 paints nothing (clips still push).
+  float opacity = 1;
+  // Inherited 2D transform (see Affine): layout coords -> screen.
+  Affine transform;
 };
 
 // Parse "#RRGGBB" / "#RRGGBBAA" / "rgb(r,g,b)" into 0xRRGGBBAA.
