@@ -379,6 +379,8 @@ struct manifest {
      * NULL = absent = reconciler. The host reads it at launch; the
      * loader validates it here so a built bundle always installs. */
     char *renderer;
+    char *kind; /* app (default) | shell-component */
+    char *slot; /* dock|top-bar|launcher|control-center|notification-center|desktop-widget; never lock */
     /* Signature (optional). */
     int has_signature;
     char *sig_key_id;
@@ -402,6 +404,8 @@ static void manifest_free(struct manifest *m)
     free(m->permissions);
     free(m->bundle_hash);
     free(m->renderer);
+    free(m->kind);
+    free(m->slot);
     free(m->sig_key_id);
     memset(m, 0, sizeof(*m));
 }
@@ -632,6 +636,28 @@ static int parse_manifest(const jval_t *obj, struct manifest *m, char *err,
         }
         m->renderer = strdup(s);
     }
+    v = json_obj_get(obj, "kind");
+    if (v) {
+        s = json_str(v);
+        if (!s || (strcmp(s, "app") != 0 && strcmp(s, "shell-component") != 0)) {
+            snprintf(err, errcap, "manifest: kind must be 'app' or 'shell-component'");
+            goto fail;
+        }
+        m->kind = strdup(s);
+    }
+    v = json_obj_get(obj, "slot");
+    if (m->kind && strcmp(m->kind, "shell-component") == 0) {
+        static const char *slots[] = {"dock","top-bar","launcher","control-center","notification-center","desktop-widget",NULL};
+        s = v ? json_str(v) : NULL;
+        int ok = 0;
+        for (int i = 0; slots[i]; i++) if (s && strcmp(s, slots[i]) == 0) ok = 1;
+        if (!ok) { snprintf(err, errcap, "manifest: shell-component slot invalid (lock is never replaceable)"); goto fail; }
+        m->slot = strdup(s);
+        if (m->native_) { snprintf(err, errcap, "manifest: shell-component cannot be native"); goto fail; }
+    } else if (v) {
+        snprintf(err, errcap, "manifest: slot requires kind 'shell-component'");
+        goto fail;
+    }
     if (!(s = req_str(obj, "bundleHash", err, errcap)))
         goto fail;
     if (!is_hex(s, 64)) {
@@ -766,6 +792,8 @@ struct reg_entry {
     char **permissions;
     size_t npermissions;
     char *sig_key_id; /* NULL when unsigned */
+    char *kind;
+    char *slot;
 };
 
 struct registry {
@@ -788,6 +816,8 @@ static void registry_free(struct registry *r)
             free(e->permissions[j]);
         free(e->permissions);
         free(e->sig_key_id);
+        free(e->kind);
+        free(e->slot);
     }
     free(r->entries);
     memset(r, 0, sizeof(*r));
@@ -817,6 +847,10 @@ static int registry_remove(struct registry *r, const char *id)
                 free(e->permissions[j]);
             free(e->permissions);
             free(e->sig_key_id);
+            free(e->kind);
+            free(e->slot);
+        free(e->kind);
+        free(e->slot);
             memmove(&r->entries[i], &r->entries[i + 1],
                     (r->n - i - 1) * sizeof(*e));
             r->n--;
@@ -911,6 +945,10 @@ static int registry_load(struct registry *r, char *err, size_t errcap)
                     e->permissions[e->npermissions++] = strdup(p);
             }
         }
+        const char *kind = json_str(json_obj_get(o, "kind"));
+        e->kind = strdup(kind ? kind : "app");
+        const char *slot = json_str(json_obj_get(o, "slot"));
+        e->slot = slot ? strdup(slot) : NULL;
         const char *kid = json_str(json_obj_get(o, "signatureKeyId"));
         if (kid)
             e->sig_key_id = strdup(kid);
@@ -1005,6 +1043,14 @@ static int registry_save(struct registry *r, char *err, size_t errcap)
             REG_APPEND("%s\"%s\"", j ? "," : "", ep);
             free(ep);
         }
+        {
+            char *ekind = json_escape(e->kind ? e->kind : "app");
+            char *eslot = e->slot ? json_escape(e->slot) : NULL;
+            if (!ekind || (e->slot && !eslot)) { free(ekind); free(eslot); free(buf); snprintf(err, errcap, "out of memory"); return -1; }
+            if (eslot) REG_APPEND("],\"kind\":\"%s\",\"slot\":\"%s\"", ekind, eslot);
+            else REG_APPEND("],\"kind\":\"%s\",\"slot\":null", ekind);
+            free(ekind); free(eslot);
+        }
         if (e->sig_key_id) {
             char *ek = json_escape(e->sig_key_id);
             if (!ek) {
@@ -1012,10 +1058,10 @@ static int registry_save(struct registry *r, char *err, size_t errcap)
                 snprintf(err, errcap, "out of memory");
                 return -1;
             }
-            REG_APPEND("],\"signatureKeyId\":\"%s\"}", ek);
+            REG_APPEND(",\"signatureKeyId\":\"%s\"}", ek);
             free(ek);
         } else {
-            REG_APPEND("],\"signatureKeyId\":null}");
+            REG_APPEND(",\"signatureKeyId\":null}");
         }
     }
     REG_APPEND("]}\n");
@@ -1227,6 +1273,10 @@ static int cmd_install(const char *bundle_path)
         /* Signature policy. */
         int trusted = (m.has_signature &&
                        key_trusted(m.sig_key_id, m.sig_pubkey));
+        if (m.kind && strcmp(m.kind, "shell-component") == 0 && !m.has_signature) {
+            log_line("LOADER install refused: %s is a shell-component and requires a valid signature (self-signed allowed)", m.id);
+            rc = 3; goto out;
+        }
         if (m.system && !trusted) {
             log_line("LOADER install refused: %s claims system but has "
                      "no valid trusted signature",
@@ -1358,6 +1408,8 @@ static int cmd_install(const char *bundle_path)
                                          sizeof(char *));
         for (size_t i = 0; i < m.npermissions; i++)
             e->permissions[i] = strdup(m.permissions[i]);
+        e->kind = strdup(m.kind ? m.kind : "app");
+        if (m.slot) e->slot = strdup(m.slot);
         if (m.has_signature)
             e->sig_key_id = strdup(m.sig_key_id);
         free(dest);
@@ -1618,6 +1670,7 @@ static int cmd_list(void)
             printf("%s%s", j ? "," : "", e->permissions[j]);
         printf("|build=%ld|key=%s", e->build,
                e->sig_key_id ? e->sig_key_id : "-");
+        printf("|kind=%s|slot=%s", e->kind?e->kind:"app", e->slot?e->slot:"-");
         if (e->native_)
             printf("|native=%s", e->binary);
         printf("\n");
@@ -1784,6 +1837,8 @@ static int verify_bundle(const char *bundle_path, const char *tmp_dir)
     printf("build=%ld\n", m.build);
     printf("system=%d\n", m.system);
     printf("signature=%s\n", sig);
+    printf("kind=%s\n", m.kind?m.kind:"app");
+    printf("slot=%s\n", m.slot?m.slot:"");
     printf("native=%d\n", m.native_);
     printf("binary=%s\n", m.native_ ? m.binary : "");
     printf("permissions=");

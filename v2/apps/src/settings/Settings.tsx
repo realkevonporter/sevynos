@@ -5910,6 +5910,20 @@ export function Settings(): React.ReactElement {
             </View>
           </>,
         )}
+        {sectionLabel("Shell Components")}
+        {card(
+          <>
+            <Text style={{ fontSize: 14, lineHeight: 20, color: palette.text }}>
+              Replace the dock, top bar, launcher, Control Center, notification center, or desktop widgets with your own React Native components. The lock screen is never replaceable.
+            </Text>
+            <Text style={{ fontSize: 12.5, lineHeight: 18, color: palette.text2, marginTop: 4 }}>
+              Build one with: sevyn shell component create ~/Projects/my-dock --slot dock, then sevyn shell component dev. Enable with sevyn shell component enable dock &lt;id&gt;. A component that fails to launch falls back to stock.
+            </Text>
+            <Pressable onPress={() => { try { runCli("sevyn shell reset"); } catch (e) {} }} style={{ marginTop: 12, paddingVertical: 10, paddingHorizontal: 14, borderRadius: 10, backgroundColor: palette.card2 }}>
+              <Text style={{ fontSize: 14, fontWeight: "bold", color: palette.text }}>Reset shell components to stock</Text>
+            </Pressable>
+          </>,
+        )}
         {sectionLabel("Wallpaper")}
         {card(
           <>
