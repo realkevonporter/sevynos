@@ -202,20 +202,21 @@ check("every registry app has a staged icon in every variant", () => {
   assert.equal(iconPaths.isStockAppIcon("nope"), false);
   assert.equal(
     iconPaths.appIconVariantPath("files", "hero"),
-    "/usr/share/sevyn/shell/icons/hero/files.png",
+    "/usr/share/sevyn/shell/icons/dark/hero/files.png",
   );
   assert.equal(
     iconPaths.appIconVariantPath("music", "title"),
-    "/usr/share/sevyn/shell/icons/title/music.png",
+    "/usr/share/sevyn/shell/icons/dark/title/music.png",
   );
   const iconsDir = path.join(__dirname, "..", "..", "shell", "icons");
   for (const id of ids) {
     for (const rel of [
-      id + ".png",
-      "hero/" + id + ".png",
-      "large/" + id + ".png",
-      "small/" + id + ".png",
-      "title/" + id + ".png",
+      "dark/" + id + ".png",
+      "light/" + id + ".png",
+      "dark/hero/" + id + ".png",
+      "dark/large/" + id + ".png",
+      "dark/small/" + id + ".png",
+      "dark/title/" + id + ".png",
     ]) {
       assert.ok(fs.existsSync(path.join(iconsDir, rel)), "staged icon missing: " + rel);
     }

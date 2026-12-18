@@ -1,0 +1,4 @@
+{
+  "initramfs_mib": 470,
+  "note": "Slice-1 ESP trim target (2026-12-18): initramfs was 483.0 MiB and failed the legacy-transition ESP peak by 2.0 MiB. stage-size.py fails the build if the packed initramfs grows >5 MiB past this baseline; bump deliberately in the same PR as any intended growth. The ESP budget guard (check-esp-budget.py, legacy 1152 MiB ceiling) remains the hard gate."
+}

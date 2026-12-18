@@ -659,18 +659,12 @@ for f in files terminal browser settings music photos calendar notes calculator 
     exit 1
   fi
 done
+# ESP slice-1 trim: bare icons/<id>.png + bare variants duplicate
+# the dark/ set byte-for-byte; only light/ + dark/ are staged
+# (see build-genesis-image.sh).
 mkdir -p "$STAGE/usr/share/sevyn/shell/icons/light/hero" "$STAGE/usr/share/sevyn/shell/icons/light/large" "$STAGE/usr/share/sevyn/shell/icons/light/small" "$STAGE/usr/share/sevyn/shell/icons/light/title" "$STAGE/usr/share/sevyn/shell/icons/dark/hero" "$STAGE/usr/share/sevyn/shell/icons/dark/large" "$STAGE/usr/share/sevyn/shell/icons/dark/small" "$STAGE/usr/share/sevyn/shell/icons/dark/title" \
-         "$STAGE/usr/share/sevyn/shell/icons/large" \
-         "$STAGE/usr/share/sevyn/shell/icons/hero" \
-         "$STAGE/usr/share/sevyn/shell/icons/small" \
-         "$STAGE/usr/share/sevyn/shell/icons/title" \
          "$STAGE/usr/share/sevyn/shell/icons/symbols" \
          "$STAGE/usr/share/sevyn/shell/icons/symbols-dark"
-cp "$ROOT/shell/icons/"*.png "$STAGE/usr/share/sevyn/shell/icons/"
-cp "$ROOT/shell/icons/large/"*.png "$STAGE/usr/share/sevyn/shell/icons/large/"
-cp "$ROOT/shell/icons/hero/"*.png "$STAGE/usr/share/sevyn/shell/icons/hero/"
-cp "$ROOT/shell/icons/small/"*.png "$STAGE/usr/share/sevyn/shell/icons/small/"
-cp "$ROOT/shell/icons/title/"*.png "$STAGE/usr/share/sevyn/shell/icons/title/"
 cp "$ROOT/shell/icons/symbols/"*.png "$STAGE/usr/share/sevyn/shell/icons/symbols/"
 cp "$ROOT/shell/icons/symbols-dark/"*.png "$STAGE/usr/share/sevyn/shell/icons/symbols-dark/"
 for m in light dark; do cp "$ROOT/shell/icons/$m/"*.png "$STAGE/usr/share/sevyn/shell/icons/$m/"; for v in hero large small title; do cp "$ROOT/shell/icons/$m/$v/"*.png "$STAGE/usr/share/sevyn/shell/icons/$m/$v/"; done; done
