@@ -304,8 +304,7 @@ const overlaySandbox = {
   queueMicrotask: global.queueMicrotask,
   setTimeout,
   clearTimeout,
-  setInterval,
-  clearInterval,
+  // No setInterval/clearInterval — see makeDialogContext.
 };
 vm.createContext(overlaySandbox);
 vm.runInContext(overlayMockSrc, overlaySandbox, { filename: "mock-sevyn.js" });
@@ -424,8 +423,14 @@ const makeDialogContext = (appId, permissions) => {
     queueMicrotask: global.queueMicrotask,
     setTimeout,
     clearTimeout,
-    setInterval,
-    clearInterval,
+    // NO setInterval/clearInterval: model the real host's timer
+    // surface (sevyn-rn-host.cc installTimers historically
+    // installed setTimeout/clearTimeout only). Passing Node's
+    // setInterval here masked nightly 7f8f426, where the shell
+    // called setInterval in a mount effect, threw with no error
+    // boundary above it, and every click on the device went
+    // dead. The host now installs setInterval too, but shell
+    // code must not depend on it — this harness proves that.
   };
   vm.createContext(sandbox);
   vm.runInContext(overlayMockSrc, sandbox, { filename: "mock-sevyn.js" });
@@ -468,8 +473,14 @@ const makeBootLockContext = (passcode, lockAtBoot) => {
     queueMicrotask: global.queueMicrotask,
     setTimeout,
     clearTimeout,
-    setInterval,
-    clearInterval,
+    // NO setInterval/clearInterval: model the real host's timer
+    // surface (sevyn-rn-host.cc installTimers historically
+    // installed setTimeout/clearTimeout only). Passing Node's
+    // setInterval here masked nightly 7f8f426, where the shell
+    // called setInterval in a mount effect, threw with no error
+    // boundary above it, and every click on the device went
+    // dead. The host now installs setInterval too, but shell
+    // code must not depend on it — this harness proves that.
   };
   vm.createContext(sandbox);
   vm.runInContext(overlayMockSrc, sandbox, { filename: "mock-sevyn.js" });
@@ -1075,6 +1086,14 @@ const stopApp = async (id) => {
   await flush();
 };
 
+// Host-faithful globals for the main bundle too: the real host
+// historically provided no setInterval/clearInterval, and Node's
+// masked the 7f8f426 dead-clicks outage. Delete them before the
+// bundle mounts and keep them deleted for the whole run — any
+// shell code path that reaches for setInterval now fails here
+// the way it failed on the GF65, instead of passing in Node.
+delete global.setInterval;
+delete global.clearInterval;
 vm.runInThisContext(bundle, { filename: "shell.js" });
 // Load the overlay bundle in its own context (its own process on
 // the real host). AiOverlay mounts closed and renders null until

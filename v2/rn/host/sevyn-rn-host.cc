@@ -1479,7 +1479,11 @@ class RnHost {
   struct Timer {
     uint32_t id;
     double fireAtMs;  // steady_clock ms
-    jsi::Function fn;
+    // shared_ptr: jsi::Function is move-only, and a repeating
+    // timer must be rescheduled (same fn) before its callback
+    // runs so clearInterval inside the callback still cancels it.
+    std::shared_ptr<jsi::Function> fn;
+    double intervalMs = 0;  // >0: setInterval, reschedule on fire
   };
   std::vector<Timer> timers_;
   uint32_t nextTimerId_ = 1;
@@ -4427,19 +4431,30 @@ void RnHost::installTimers(jsi::Runtime& rt) {
         jsi::Function::createFromHostFunction(
             rt, jsi::PropNameID::forAscii(rt, name), params, fn));
   };
-  jsi::HostFunctionType setTimer =
-      [this](jsi::Runtime& rt, const jsi::Value&, const jsi::Value* args,
-             size_t count) {
-        if (count < 1 || !args[0].isObject())
-          return jsi::Value::undefined();
-        double ms = count >= 2 ? jsNumber(rt, args[1], 0) : 0;
-        if (ms < 0)
-          ms = 0;
-        uint32_t id = nextTimerId_++;
-        timers_.push_back(Timer{id, nowMs() + ms,
-                                args[0].asObject(rt).asFunction(rt)});
-        return jsi::Value((double)id);
-      };
+  auto makeSetTimer = [this](bool repeat) {
+    return jsi::HostFunctionType(
+        [this, repeat](jsi::Runtime& rt, const jsi::Value&,
+                       const jsi::Value* args, size_t count) {
+          if (count < 1 || !args[0].isObject())
+            return jsi::Value::undefined();
+          double ms = count >= 2 ? jsNumber(rt, args[1], 0) : 0;
+          if (ms < 0)
+            ms = 0;
+          // A repeating timer with a 0 ms period would spin the
+          // main loop; browsers clamp nested intervals to 1 ms+.
+          if (repeat && ms < 1)
+            ms = 1;
+          uint32_t id = nextTimerId_++;
+          timers_.push_back(Timer{
+              id, nowMs() + ms,
+              std::make_shared<jsi::Function>(
+                  args[0].asObject(rt).asFunction(rt)),
+              repeat ? ms : 0});
+          return jsi::Value((double)id);
+        });
+  };
+  jsi::HostFunctionType setTimer = makeSetTimer(false);
+  jsi::HostFunctionType setIntervalTimer = makeSetTimer(true);
   jsi::HostFunctionType clearTimer =
       [this](jsi::Runtime&, const jsi::Value&, const jsi::Value* args,
              size_t count) {
@@ -4457,6 +4472,17 @@ void RnHost::installTimers(jsi::Runtime& rt) {
   hostFn("setImmediate", 1, setTimer);
   hostFn("clearTimeout", 1, clearTimer);
   hostFn("clearImmediate", 1, clearTimer);
+  // setInterval/clearInterval: RN and shell code reasonably expect
+  // them, and their absence was a live outage — nightly 7f8f426's
+  // shell called setInterval in a mount effect, threw
+  // ReferenceError with no error boundary above it, and every
+  // click on the GF65 went dead while the cursor still moved.
+  // The shell no longer depends on this, but the host providing
+  // the standard timer surface means the next caller cannot
+  // repeat the crash. clearInterval is clearTimer: ids share one
+  // space, as in browsers.
+  hostFn("setInterval", 2, setIntervalTimer);
+  hostFn("clearInterval", 1, clearTimer);
 }
 
 void RnHost::fireDueTimers(jsi::Runtime& rt) {
@@ -4472,8 +4498,17 @@ void RnHost::fireDueTimers(jsi::Runtime& rt) {
     }
   }
   for (auto& t : due) {
+    if (t.intervalMs > 0) {
+      // Reschedule BEFORE the callback so clearInterval inside it
+      // still cancels the next tick. Skip missed periods instead
+      // of bursting to catch up.
+      double next = t.fireAtMs + t.intervalMs;
+      if (next <= now)
+        next = now + t.intervalMs;
+      timers_.push_back(Timer{t.id, next, t.fn, t.intervalMs});
+    }
     try {
-      t.fn.call(rt);
+      t.fn->call(rt);
     } catch (const jsi::JSError& e) {
       logLine("HOST timer callback failed: %s", e.getMessage().c_str());
       logLine("HOST timer stack: %s", e.getStack().c_str());

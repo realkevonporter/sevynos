@@ -277,8 +277,24 @@ export function Shell(): React.ReactElement {
       }
     };
     sync();
-    const timer = setInterval(sync, 2000);
-    return () => clearInterval(timer);
+    // Self-rescheduling setTimeout, not setInterval: the host
+    // historically installed setTimeout / clearTimeout only (see
+    // the hourly time-resync effect below), and calling the
+    // then-undefined setInterval here threw inside this
+    // effect at mount, taking the whole shell's input down with
+    // it (nightly 7f8f426: cursor moved, every click dead).
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const tick = (): void => {
+      if (stopped) return;
+      sync();
+      timer = setTimeout(tick, 2000);
+    };
+    timer = setTimeout(tick, 2000);
+    return () => {
+      stopped = true;
+      if (timer !== undefined) clearTimeout(timer);
+    };
   }, []);
   // Mode (surface (i)): a re-render trigger only — bumping this
   // after writing the mode setting re-reads it immediately (the
