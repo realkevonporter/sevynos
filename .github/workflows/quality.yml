@@ -812,6 +812,10 @@ jobs:
         run: python3 v2/update/test-app-close.py
       - name: Run the CLI app dev-verbs tests (fake appd socket)
         run: python3 v2/update/test-app-dev.py
+      - name: Run the shell-component tests (dock scaffold + apply)
+        run: python3 v2/update/test-shell-components.py
+      - name: Run the shell SDK tests (@sevynos/shell)
+        run: node v2/app-build/test-shell-sdk.mjs
       - name: Run the CLI screenshot tests (fake compositor bridge)
         run: python3 v2/update/test-screenshot.py
       - name: Run the CLI Bluetooth tests (mock bluetoothctl)

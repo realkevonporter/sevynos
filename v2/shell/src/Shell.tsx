@@ -198,22 +198,87 @@ export function Shell(): React.ReactElement {
   // Custom shell components: enabled slot -> component id. Stock
   // dock/top-bar hide only after the component launches in its own
   // sandboxed host process; launch failure keeps stock (fallback).
-  const [customSlots, setCustomSlots] = React.useState<Record<string,string>>({});
+  // The registry is POLLED, not read once at mount: enabling a
+  // component (`sevyn shell component apply`, Settings picker) or
+  // reverting (`sevyn shell reset`) applies live, with no shell
+  // restart or reboot. A slot whose id disappears closes the old
+  // component and stock returns; a changed id launches the new
+  // component. A failed launch retries at most every ~30 s so a
+  // broken component cannot spam execs or logs.
+  const [customSlots, setCustomSlots] = React.useState<
+    Record<string, string>
+  >({});
+  const customSlotsRef = React.useRef<Record<string, string>>({});
+  const componentLaunchRef = React.useRef<
+    Record<string, { id: string; at: number }>
+  >({});
   React.useEffect(() => {
-    try {
-      const raw = Sevyn.exec("sevyn shell component list");
-      const out = raw.slice(raw.indexOf("\n") + 1);
-      const next: Record<string,string> = {};
-      for (const line of out.split("\n")) {
-        const eq = line.indexOf("="); if (eq < 0) continue;
-        const slot = line.slice(0, eq), id = line.slice(eq + 1).trim();
-        if (!id || id === "stock") continue;
-        const launch = Sevyn.exec("sevyn app launch " + id);
-        if (launch.startsWith("0\n")) next[slot] = id;
-        else Sevyn.log("SHELL component " + slot + "=" + id + " launch failed, stock fallback");
+    const sync = () => {
+      try {
+        const raw = Sevyn.exec("sevyn shell component list");
+        if (!raw.startsWith("0\n")) return;
+        const out = raw.slice(raw.indexOf("\n") + 1);
+        const wanted: Record<string, string> = {};
+        for (const line of out.split("\n")) {
+          const eq = line.indexOf("=");
+          if (eq < 0) continue;
+          const slot = line.slice(0, eq);
+          const id = line.slice(eq + 1).trim();
+          if (!id || id === "stock") continue;
+          wanted[slot] = id;
+        }
+        const prev = customSlotsRef.current;
+        const next: Record<string, string> = {};
+        for (const slot of Object.keys(wanted)) {
+          const id = wanted[slot];
+          if (prev[slot] === id) {
+            next[slot] = id;
+            continue;
+          }
+          const attempt = componentLaunchRef.current[slot];
+          const now = Date.now();
+          if (attempt && attempt.id === id && now - attempt.at < 30000) {
+            continue;
+          }
+          componentLaunchRef.current[slot] = { id, at: now };
+          const launch = Sevyn.exec("sevyn app launch " + id);
+          if (launch.startsWith("0\n")) {
+            next[slot] = id;
+            Sevyn.log("SHELL component " + slot + "=" + id + " live");
+          } else {
+            Sevyn.log(
+              "SHELL component " +
+                slot +
+                "=" +
+                id +
+                " launch failed, stock fallback",
+            );
+          }
+        }
+        for (const slot of Object.keys(prev)) {
+          if (next[slot] !== prev[slot]) {
+            try {
+              Sevyn.exec("sevyn app close " + prev[slot]);
+            } catch (e) {
+              // Already gone; stock is back either way.
+            }
+            delete componentLaunchRef.current[slot];
+          }
+        }
+        const changed =
+          Object.keys(next).length !== Object.keys(prev).length ||
+          Object.keys(next).some((slot) => next[slot] !== prev[slot]);
+        if (changed) {
+          customSlotsRef.current = next;
+          setCustomSlots(next);
+        }
+      } catch (e) {
+        // Stock shell: a failed registry read changes nothing.
       }
-      if (Object.keys(next).length) setCustomSlots(next);
-    } catch (e) { /* stock shell */ }
+    };
+    sync();
+    const timer = setInterval(sync, 2000);
+    return () => clearInterval(timer);
   }, []);
   // Mode (surface (i)): a re-render trigger only — bumping this
   // after writing the mode setting re-reads it immediately (the
