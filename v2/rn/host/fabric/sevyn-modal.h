@@ -27,7 +27,8 @@
 #pragma once
 
 #include <react/renderer/components/FBReactNativeSpec/Props.h>
-#include <react/renderer/components/modal/ModalHostViewComponentDescriptor.h>
+#include <react/renderer/components/modal/ModalHostViewShadowNode.h>
+#include <react/renderer/core/ConcreteComponentDescriptor.h>
 #include <react/renderer/graphics/Rect.h>
 #include <react/renderer/graphics/Size.h>
 
@@ -51,14 +52,17 @@ facebook::react::Rect modalPresentationFrame(
 
 bool isModalComponentName(const char* name);
 
-// Descriptor: vendored adopt() with the size taken from the live
-// surface + presentation style instead of the (possibly stale)
-// state screenSize.
+// Descriptor: the vendored ModalHostViewComponentDescriptor is
+// final and its adopt() sizes from state.screenSize (stale after
+// resize, 0x0 from the cxx stub), so SevynOS registers its own
+// ConcreteComponentDescriptor<ModalHostViewShadowNode> whose
+// adopt() sizes from the live surface + presentation style.
 class SevynModalComponentDescriptor final
-    : public facebook::react::ModalHostViewComponentDescriptor {
+    : public facebook::react::ConcreteComponentDescriptor<
+          facebook::react::ModalHostViewShadowNode> {
  public:
-  using facebook::react::ModalHostViewComponentDescriptor::
-      ModalHostViewComponentDescriptor;
+  using facebook::react::ConcreteComponentDescriptor<
+      facebook::react::ModalHostViewShadowNode>::ConcreteComponentDescriptor;
 
   void adopt(facebook::react::ShadowNode& shadowNode) const override;
 };
