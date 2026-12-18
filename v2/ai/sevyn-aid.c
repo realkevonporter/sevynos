@@ -279,6 +279,12 @@
  * device reboots when it lands, so the daemon only waits long
  * enough to catch an immediate failure. */
 #define UPDATE_CHECK_TIMEOUT_S 30
+/* EXEC timeouts: most verbs are instant; a build verb (app build,
+ * shell component apply/build — bundler + hermesc + sign +
+ * install) legitimately runs far past the 30 s bound on device,
+ * and killing it mid-build read as a mysterious build failure. */
+#define EXEC_TIMEOUT_S 30
+#define EXEC_BUILD_TIMEOUT_S 180
 #define UPDATE_APPLY_WAIT_S 5
 /* Pristine stock bundles: the offline reinstall source, never
  * writable by the AI in any mode (design §3.5). */
@@ -1202,7 +1208,8 @@ static const char *perm_for_verb(const char *verb)
      * standard grant names neither, so under it both are refused —
      * they only run when a grant names them (god mode, P2, names
      * both). No grant is invented here. */
-    if (strcmp(verb, "WRITE") == 0)
+    if (strcmp(verb, "WRITE") == 0 ||
+        strcmp(verb, "WRITEAPPEND") == 0)
         return "file.write";
     if (strcmp(verb, "UPDATE") == 0)
         return "system.update";
@@ -1259,7 +1266,8 @@ static int parse_action(const char *line, struct action *a)
      * after the path, with \n escapes). The path token must fit
      * arg1 whole (127 chars) and the content must be non-empty —
      * a WRITE with no content is not an action. */
-    if (strcmp(verb, "WRITE") == 0) {
+    if (strcmp(verb, "WRITE") == 0 ||
+        strcmp(verb, "WRITEAPPEND") == 0) {
         if (n < 2)
             return -1;
         const char *p = a->rest;
@@ -1516,6 +1524,11 @@ static int copy_file_exact(const char *src, const char *dst)
 
 static int exec_write(const struct action *a, char *err, size_t errcap)
 {
+    /* WRITEAPPEND appends one chunk instead of replacing: a source
+     * file longer than one action line (~1900 bytes) is written as
+     * a first WRITE chunk plus WRITEAPPEND chunks. Same bounds,
+     * same permission, same 64 KiB total cap. */
+    int append = strcmp(a->verb, "WRITEAPPEND") == 0;
     const char *path = a->arg1;
     if (!write_path_allowed(path)) {
         snprintf(err, errcap, "WRITE path not allowed: %s", path);
@@ -1545,7 +1558,10 @@ static int exec_write(const struct action *a, char *err, size_t errcap)
         /* Refuse to replace a file the backend could not have
          * fully read — replacing it would destroy content the
          * model never saw. */
-        if (st.st_size > (off_t)WRITE_EXISTING_CAP) {
+        if (st.st_size > (off_t)WRITE_EXISTING_CAP ||
+            (append &&
+             st.st_size + (off_t)strlen(content) >
+                 (off_t)WRITE_EXISTING_CAP)) {
             free(content);
             snprintf(err, errcap,
                      "WRITE file over the 64 KiB cap: %s", path);
@@ -1558,7 +1574,11 @@ static int exec_write(const struct action *a, char *err, size_t errcap)
          * so the .sevyn-bak name fits in 160 with room. */
         char bak[160];
         snprintf(bak, sizeof(bak), "%s.sevyn-bak", path);
-        if (copy_file_exact(path, bak) != 0) {
+        struct stat bst;
+        /* Append chunks keep the ORIGINAL backup: only the first
+         * write of a sequence creates .sevyn-bak. */
+        if ((!append || stat(bak, &bst) != 0) &&
+            copy_file_exact(path, bak) != 0) {
             free(content);
             snprintf(err, errcap, "WRITE cannot back up %s: %s",
                      path, strerror(errno));
@@ -1596,7 +1616,18 @@ static int exec_write(const struct action *a, char *err, size_t errcap)
             }
         }
     }
-    if (write_file_atomic(path, content) != 0) {
+    if (append && exists) {
+        FILE *af = fopen(path, "a");
+        if (!af || fputs(content, af) == EOF ||
+            fclose(af) != 0) {
+            if (af)
+                fclose(af);
+            free(content);
+            snprintf(err, errcap, "WRITE cannot append %s: %s",
+                     path, strerror(errno));
+            return -1;
+        }
+    } else if (write_file_atomic(path, content) != 0) {
         free(content);
         snprintf(err, errcap, "WRITE cannot write %s: %s", path,
                  strerror(errno));
@@ -1619,9 +1650,33 @@ static int exec_write(const struct action *a, char *err, size_t errcap)
 /* EXEC executor (P0): runs `sevyn` CLI verbs only, never a bare
  * shell (D5). The args are split on whitespace (no quote handling
  * — the backend emits simple verb tokens) and exec'd directly.
- * The child's output is discarded; only its exit code matters. A
- * 30 s deadline bounds a hung CLI verb so one EXEC cannot stall the
- * daemon. */
+ * The child's stdout+stderr tail is captured into the RESULT
+ * detail (the model re-plans from the real output, success lines
+ * and error lines alike). A 30 s deadline bounds a hung CLI verb
+ * so one EXEC cannot stall the daemon; build verbs get 180 s. */
+/* Append to a capture buffer keeping the TAIL: a build's error
+ * is its last lines, not its first. Returns the new length. */
+static size_t capture_tail(char *out, size_t out_cap, size_t olen,
+                           const char *data, size_t n)
+{
+    if (out_cap < 2)
+        return 0;
+    if (n >= out_cap - 1) {
+        memcpy(out, data + n - (out_cap - 1), out_cap - 1);
+        out[out_cap - 1] = '\0';
+        return out_cap - 1;
+    }
+    if (olen + n >= out_cap) {
+        size_t drop = olen + n - (out_cap - 1);
+        memmove(out, out + drop, olen - drop);
+        olen -= drop;
+    }
+    memcpy(out + olen, data, n);
+    olen += n;
+    out[olen] = '\0';
+    return olen;
+}
+
 /* Run a `sevyn` CLI argv: fork, execv, wait up to timeout_s. When
  * out is non-NULL, the child's stdout is captured into it (up to
  * out_cap-1 bytes, NUL-terminated, first line kept whole); otherwise
@@ -1630,7 +1685,8 @@ static int exec_write(const struct action *a, char *err, size_t errcap)
  * UPDATE apply path, which does not use this helper (it requests
  * the apply and detaches). Shared by EXEC and UPDATE check. */
 static int run_cli_argv(char *const argv[], int timeout_s, char *out,
-                        size_t out_cap, char *err, size_t errcap)
+                        size_t out_cap, int merge_stderr, char *err,
+                        size_t errcap)
 {
     int out_pipe[2] = { -1, -1 };
     if (out && pipe(out_pipe) != 0) {
@@ -1649,11 +1705,17 @@ static int run_cli_argv(char *const argv[], int timeout_s, char *out,
     }
     if (pid == 0) {
         if (out) {
-            /* UPDATE check: stdout is captured; stderr stays on
-             * the daemon's stderr so a failing check is visible
-             * in the log. */
+            /* Captured run: stdout goes to the pipe. EXEC also
+             * merges stderr (merge_stderr) — the real failure
+             * reason lives there, and discarding it left the
+             * model with a bare "sevyn exited 1" to invent an
+             * excuse around. UPDATE check keeps stderr on the
+             * daemon's stderr so a failing check is visible in
+             * the log. */
             close(out_pipe[0]);
             dup2(out_pipe[1], STDOUT_FILENO);
+            if (merge_stderr)
+                dup2(out_pipe[1], STDERR_FILENO);
             close(out_pipe[1]);
         } else {
             /* EXEC: stdout and stderr are both discarded. */
@@ -1708,14 +1770,9 @@ static int run_cli_argv(char *const argv[], int timeout_s, char *out,
             if (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) {
                 char tmp[1024];
                 ssize_t r = read(out_pipe[0], tmp, sizeof(tmp));
-                if (r > 0 && olen + 1 < out_cap) {
-                    size_t take = (size_t)r;
-                    if (olen + take >= out_cap)
-                        take = out_cap - olen - 1;
-                    memcpy(out + olen, tmp, take);
-                    olen += take;
-                    out[olen] = '\0';
-                }
+                if (r > 0)
+                    olen = capture_tail(out, out_cap, olen, tmp,
+                                        (size_t)r);
             }
         }
         struct timespec nap = { .tv_sec = 0, .tv_nsec = 50 * 1000000 };
@@ -1729,14 +1786,7 @@ static int run_cli_argv(char *const argv[], int timeout_s, char *out,
             ssize_t r = read(out_pipe[0], tmp, sizeof(tmp));
             if (r <= 0)
                 break;
-            if (olen + 1 < out_cap) {
-                size_t take = (size_t)r;
-                if (olen + take >= out_cap)
-                    take = out_cap - olen - 1;
-                memcpy(out + olen, tmp, take);
-                olen += take;
-                out[olen] = '\0';
-            }
+            olen = capture_tail(out, out_cap, olen, tmp, (size_t)r);
         }
         close(out_pipe[0]);
     }
@@ -1766,7 +1816,67 @@ static int exec_cli(const struct action *a, char *err, size_t errcap)
         snprintf(err, errcap, "EXEC needs a CLI verb");
         return -1;
     }
-    return run_cli_argv(argv, 30, NULL, 0, err, errcap);
+    /* Build verbs get the long bound (see EXEC_BUILD_TIMEOUT_S);
+     * watch verbs (app dev, shell component dev) never return by
+     * design and stay on the short bound — the prompt steers the
+     * model to apply, not dev. */
+    int timeout_s = EXEC_TIMEOUT_S;
+    if (nargs >= 3 && strcmp(argv[1], "app") == 0 &&
+        (strcmp(argv[2], "build") == 0 ||
+         strcmp(argv[2], "sign") == 0 ||
+         strcmp(argv[2], "keygen") == 0))
+        timeout_s = EXEC_BUILD_TIMEOUT_S;
+    if (nargs >= 4 && strcmp(argv[1], "shell") == 0 &&
+        strcmp(argv[2], "component") == 0 &&
+        (strcmp(argv[3], "apply") == 0 ||
+         strcmp(argv[3], "build") == 0 ||
+         strcmp(argv[3], "create") == 0))
+        timeout_s = EXEC_BUILD_TIMEOUT_S;
+    /* Capture stdout+stderr (tail): the RESULT detail is what the
+     * model re-plans from, so it must carry the verb's real
+     * output — "installed=1 enabled=1" on success, the actual
+     * error line on failure — never a bare exit code. */
+    char captured[4096];
+    char run_err[256];
+    int rc = run_cli_argv(argv, timeout_s, captured,
+                          sizeof(captured), 1, run_err,
+                          sizeof(run_err));
+    /* Flatten to one line, trimmed, tail-first within errcap. */
+    char flat[4096];
+    size_t w = 0;
+    int last_space = 1;
+    for (size_t i = 0; captured[i] && w + 1 < sizeof(flat); i++) {
+        unsigned char c = (unsigned char)captured[i];
+        if (c < 0x20 || c == 0x7f) {
+            if (!last_space)
+                flat[w++] = ' ';
+            last_space = 1;
+        } else {
+            flat[w++] = (char)c;
+            last_space = (c == ' ');
+        }
+    }
+    while (w > 0 && flat[w - 1] == ' ')
+        w--;
+    flat[w] = '\0';
+    const char *detail = flat;
+    if (rc == 0) {
+        if (flat[0])
+            snprintf(err, errcap, "%s", detail);
+        else
+            snprintf(err, errcap, "ok");
+        return 0;
+    }
+    if (flat[0]) {
+        /* Keep the tail: the last error line is the reason. */
+        size_t room = errcap > 64 ? errcap - 64 : errcap;
+        if (strlen(detail) > room)
+            detail += strlen(detail) - room;
+        snprintf(err, errcap, "%s: %s", run_err, detail);
+    } else {
+        snprintf(err, errcap, "%s", run_err);
+    }
+    return -1;
 }
 
 /* UPDATE executor (P1): check/apply via the existing updater
@@ -1790,7 +1900,7 @@ static int exec_update(const struct action *a, char *err, size_t errcap)
         char *argv[] = { (char *)g_cli_path, "update", "check", NULL };
         char out[512];
         if (run_cli_argv(argv, UPDATE_CHECK_TIMEOUT_S, out,
-                         sizeof(out), err, errcap) != 0)
+                         sizeof(out), 0, err, errcap) != 0)
             return -1;
         /* The check's output is the result the backend acts on:
          * keep the first line, trimmed, as the detail. */
@@ -1924,7 +2034,7 @@ static int exec_reboot(const struct action *a, char *err, size_t errcap)
 {
     (void)a;
     char *argv[] = { (char *)g_cli_path, "reboot", NULL };
-    if (run_cli_argv(argv, REBOOT_TIMEOUT_S, NULL, 0, err, errcap) != 0)
+    if (run_cli_argv(argv, REBOOT_TIMEOUT_S, NULL, 0, 0, err, errcap) != 0)
         return -1;
     log_line("AID REBOOT requested");
     snprintf(err, errcap, "reboot requested");
@@ -1964,7 +2074,8 @@ static int execute_action(const struct action *a, char *err,
         return exec_cli(a, err, errcap);
     /* P1: WRITE replaces a file (bounded, §1.4.3) and UPDATE
      * checks/applies a system update via the existing updater. */
-    if (strcmp(a->verb, "WRITE") == 0)
+    if (strcmp(a->verb, "WRITE") == 0 ||
+        strcmp(a->verb, "WRITEAPPEND") == 0)
         return exec_write(a, err, errcap);
     if (strcmp(a->verb, "UPDATE") == 0)
         return exec_update(a, err, errcap);
@@ -2061,7 +2172,7 @@ static int run_one_action(const struct action *a, char *detail,
                  a->perm ? a->perm : "unknown action");
         return 0;
     }
-    char xerr[256];
+    char xerr[1024];
     int xrc = execute_action(a, xerr, sizeof(xerr));
     if (xrc == 0) {
         log_line("AID ALLOW %s %s", g_selected, action_line);
@@ -2513,7 +2624,7 @@ static int run_session(const char *backend_path, const char *task,
                 stash_backend_text(backend_text, backend_textcap, line);
             continue; /* chatter, not an action */
         }
-        char detail[256];
+        char detail[1024];
         int outcome = run_one_action(&a, detail, sizeof(detail),
                                      via_relay);
         if (outcome == 1)
@@ -2529,7 +2640,7 @@ static int run_session(const char *backend_path, const char *task,
             if (*p == '\n' || *p == '\r')
                 *p = ' ';
         }
-        char result[512];
+        char result[1280];
         snprintf(result, sizeof(result), "RESULT %s %s\n",
                  outcome == 1 ? "OK" : outcome == 0 ? "DENIED"
                                                      : "FAILED",

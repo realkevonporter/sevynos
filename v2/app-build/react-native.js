@@ -739,6 +739,9 @@ const exportsObj = {
   Pressable: "Pressable",
   ScrollView: "ScrollView",
   TextInput: "TextInput",
+  // SevynOS extension: the real backdrop-blur host component, so
+  // shell components (dock/top-bar) get glass via plain RN imports.
+  BlurView: "BlurView",
   ActivityIndicator,
   Modal,
   KeyboardAvoidingView,

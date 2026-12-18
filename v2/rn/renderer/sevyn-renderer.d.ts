@@ -34,6 +34,9 @@ export interface AppSnapshot {
     // running single-instance app focuses it; a running multi-instance
     // app opens a new window instead.
     singleInstance: boolean;
+    // Installed bundle icon paths (absolute); absent when none.
+    iconLight?: string;
+    iconDark?: string;
   }[];
   running: string[];
   lastEvent: { kind: string; id: string } | null;

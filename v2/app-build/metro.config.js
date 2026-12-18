@@ -247,6 +247,16 @@ config.resolver.resolveRequest = (context, moduleName, platform) => {
   if (moduleName === "sevyn-host") {
     return { type: "sourceFile", filePath: path.join(TOOLCHAIN, "host.ts") };
   }
+  if (moduleName === "@sevynos/shell") {
+    // Shell-component SDK (useApps/useRunningApps/launchApp/...):
+    // staged next to build-user-app.mjs in the toolchain, like
+    // sevyn-renderer. Without this mapping a Metro/Fabric shell
+    // component importing the SDK fails to bundle at all.
+    return {
+      type: "sourceFile",
+      filePath: path.join(TOOLCHAIN, "shell-sdk.js"),
+    };
+  }
   if (moduleName === "sevyn-map-view") {
     // Sevyn Maps S5: the typed MapView wrapper over the host's
     // native SevynMapView component (renderer/ rides in the

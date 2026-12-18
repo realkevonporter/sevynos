@@ -281,7 +281,11 @@ static void print_usage(FILE *f)
             "  sevyn shell start           start the shell\n"
             "  sevyn shell restart         restart the shell\n"
             "  sevyn shell status          is the shell running?\n"
-            "  sevyn shell component list|enable <slot> <id>|disable <slot>|create <dir> --slot <slot>|install <bundle>|dev <dir>\n"
+            "  sevyn shell component list|enable <slot> <id>|disable <slot>\n"
+            "  sevyn shell component create <dir> --slot <slot>   scaffold a shell component (dock template for the dock slot)\n"
+            "  sevyn shell component apply <dir>   build + sign + install + enable + verify (one verb)\n"
+            "  sevyn shell component build <dir> [--out <bundle>]   build + sign only\n"
+            "  sevyn shell component install <bundle>|dev <dir>\n"
             "  sevyn shell reset           restore stock shell components\n"
             "  sevyn files list [path]     list a directory (default "
             "/data)\n"
@@ -745,7 +749,10 @@ static void print_usage(FILE *f)
             "                              every save rebuilds,\n"
             "                              reinstalls and relaunches\n"
             "                              (Ctrl-C stops watching; the\n"
-            "                              app keeps running)\n");
+            "                              app keeps running)\n"
+            "  sevyn app apply <src-dir>   build + sign + install +\n"
+            "                              launch + verify (one verb;\n"
+            "                              prints installed=1 launched=1)\n");
 }
 
 static int usage(void)
@@ -1238,7 +1245,10 @@ static int cmd_shell_start(void)
  * `sevyn shell reset` always restores stock. */
 static int cmd_app_create(int argc, char **argv);
 static int cmd_app_install(int argc, char **argv);
-static int cmd_app_dev(int argc, char **argv);
+static int cmd_app_build(int argc, char **argv);
+static int cmd_app_sign_tool(int argc, char **argv);
+static int valid_app_id(const char *id);
+static long long tree_newest_mtime(const char *dir, int depth);
 static const char *kShellSlots[] = {"dock","top-bar","launcher","control-center","notification-center","desktop-widget",NULL};
 static int shell_slot_valid(const char *s){for(int i=0;kShellSlots[i];i++)if(strcmp(s,kShellSlots[i])==0)return 1;return 0;}
 static const char *shell_components_path(void){return env_or("SEVYN_SHELL_COMPONENTS_PATH","/data/shell/components.json");}
@@ -1262,35 +1272,808 @@ static int shell_components_write(const char *slot,const char *id){
  FILE *f=fopen(tmp,"w"); if(!f)return 1; fputs(buf,f); if(fclose(f)!=0)return 1;
  return rename(tmp,path)==0?0:1;
 }
-static int cmd_shell_component(int argc,char **argv){
- if(argc<4)return usage();
- const char *verb=argv[3];
- if(strcmp(verb,"list")==0){for(int i=0;kShellSlots[i];i++){char *v=shell_component_get(kShellSlots[i]);printf("%s=%s\n",kShellSlots[i],v?v:"stock");free(v);}return 0;}
- if(strcmp(verb,"enable")==0){
-   if(argc!=6||!shell_slot_valid(argv[4])){fprintf(stderr,"error: usage: sevyn shell component enable <slot> <id> (slots: dock top-bar launcher control-center notification-center desktop-widget; lock is never replaceable)\n");return 1;}
-   for(const char *p=argv[5];*p;p++) if(!(islower((unsigned char)*p)||isdigit((unsigned char)*p)||*p=='-'||*p=='_')){fprintf(stderr,"error: invalid component id\n");return 1;}
-   if(shell_components_write(argv[4],argv[5])!=0){fprintf(stderr,"error: cannot write shell components registry\n");return 1;}
-   printf("%s=%s (restart shell to apply; stock fallback on crash)\n",argv[4],argv[5]);return 0;}
- if(strcmp(verb,"disable")==0){if(argc!=5||!shell_slot_valid(argv[4]))return usage();shell_components_write(argv[4],NULL);printf("%s=stock\n",argv[4]);return 0;}
- if(strcmp(verb,"open")==0){if(argc!=5||!shell_slot_valid(argv[4]))return usage();printf("open %s\n",argv[4]);return 0;}
- if(strcmp(verb,"install")==0){char *a[]={(char*)"sevyn",(char*)"app",(char*)"install",argv[4],NULL};if(argc!=5)return usage();return cmd_app_install(4,a);}
- if(strcmp(verb,"dev")==0){char *a[]={(char*)"sevyn",(char*)"app",(char*)"dev",argv[4],NULL};if(argc!=5)return usage();return cmd_app_dev(4,a);}
- if(strcmp(verb,"create")==0){
-   /* sevyn shell component create <dir> --slot <slot> [--id --name] */
-   if(argc<6)return usage(); const char *slot=NULL;
-   char *a[16];int n=0;a[n++]=(char*)"sevyn";a[n++]=(char*)"app";a[n++]=(char*)"create";a[n++]=argv[4];
-   for(int i=5;i<argc;i++){if(strcmp(argv[i],"--slot")==0&&i+1<argc)slot=argv[++i];else if(n<14)a[n++]=argv[i];}
-   a[n]=NULL; if(!slot||!shell_slot_valid(slot)){fprintf(stderr,"error: --slot must be dock|top-bar|launcher|control-center|notification-center|desktop-widget\n");return 1;}
-   int rc=cmd_app_create(n,a); if(rc!=0)return rc;
-   char mp[PATH_MAX];snprintf(mp,sizeof(mp),"%s/manifest.json",argv[4]);
-   char *text=read_file_cap(mp,65536); if(!text)return 1;
-   char *brace=strrchr(text,'}'); if(!brace){free(text);return 1;}
-   FILE *f=fopen(mp,"w"); if(!f){free(text);return 1;}
-   fwrite(text,1,brace-text,f);
-   fprintf(f,",\n  \"kind\": \"shell-component\",\n  \"slot\": \"%s\",\n  \"permissions\": [\"status.read\", \"cli.exec\"]\n}\n",slot);
-   fclose(f);free(text);
-   printf("shell component scaffolded for slot %s (sign the bundle before install: sevyn app keygen once, then sevyn app sign <bundle>; self-signed allowed)\n",slot);return 0;}
- return usage();
+/* --- shell component templates -----------------------------------
+ * `create --slot dock` scaffolds a REAL dock (glass pill, live
+ * useApps() list, bundle icons by mode, running dots, fixed-slot
+ * magnification), not the generic counter app `app create` makes.
+ * Other slots get a glass panel over the same live app list. The
+ * placeholders __NAME__/__SLOT__ are substituted at scaffold time.
+ * The templates import @sevynos/shell + react-native (Shape B:
+ * plain RN imports, builder-resolved) — so a scaffold
+ * builds as-is with `sevyn shell component apply <dir>`. */
+static const char kDockTemplate[] =
+    "// __NAME__ — a custom SevynOS dock (shell component, slot \"dock\").\n"
+    "//\n"
+    "// Built by `sevyn shell component apply .` (build + sign + install\n"
+    "// + enable). Revert any time with `sevyn shell reset`.\n"
+    "//\n"
+    "// The app list is LIVE: useApps() reads the current installed apps\n"
+    "// at runtime, so this dock always shows your actual apps — never\n"
+    "// edit a hard-coded list in here. Icons prefer each app's installed\n"
+    "// bundle icon for the current light/dark mode, then the staged\n"
+    "// system icon, then a monogram tile. Magnification grows the tile\n"
+    "// FACE inside a fixed slot: the pill and every neighbour stay put.\n"
+    "import * as React from \"react\";\n"
+    "import { View, Text, Pressable, Image, BlurView, AppRegistry } from \"react-native\";\n"
+    "import {\n"
+    "  cli,\n"
+    "  launchApp,\n"
+    "  useApps,\n"
+    "  usePointer,\n"
+    "  useRunningApps,\n"
+    "  useSurfaceSize,\n"
+    "} from \"@sevynos/shell\";\n"
+    "\n"
+    "const TILE = 52;\n"
+    "const GAP = 8;\n"
+    "const PAD_X = 10;\n"
+    "const PAD_Y = 10;\n"
+    "const DOT = 4;\n"
+    "const DOT_GAP = 5;\n"
+    "const PILL_HEIGHT = PAD_Y * 2 + TILE + DOT_GAP + DOT;\n"
+    "const MAGNIFIED = 72;\n"
+    "const MAGNIFY_RADIUS = 2.5 * (TILE + GAP);\n"
+    "\n"
+    "function useMode(): string {\n"
+    "  const [mode, setMode] = React.useState(\"dark\");\n"
+    "  React.useEffect(() => {\n"
+    "    const read = () => {\n"
+    "      const v = cli(\"settings get mode\").trim();\n"
+    "      if (v === \"light\" || v === \"dark\") setMode(v);\n"
+    "    };\n"
+    "    read();\n"
+    "    const timer = setInterval(read, 3000);\n"
+    "    return () => clearInterval(timer);\n"
+    "  }, []);\n"
+    "  return mode;\n"
+    "}\n"
+    "\n"
+    "function magnifiedSize(distance: number): number {\n"
+    "  const d = Math.abs(distance);\n"
+    "  if (d >= MAGNIFY_RADIUS) return TILE;\n"
+    "  const t = (1 + Math.cos((Math.PI * d) / MAGNIFY_RADIUS)) / 2;\n"
+    "  return Math.round(TILE + (MAGNIFIED - TILE) * t);\n"
+    "}\n"
+    "\n"
+    "function Dock(): React.ReactElement {\n"
+    "  const mode = useMode();\n"
+    "  const light = mode === \"light\";\n"
+    "  const apps = useApps().filter((a: any) => a.id !== \"music-mini-player\");\n"
+    "  const running = new Set(useRunningApps());\n"
+    "  const pointer = usePointer();\n"
+    "  const surface = useSurfaceSize();\n"
+    "  const pillWidth =\n"
+    "    apps.length === 0\n"
+    "      ? PAD_X * 2 + TILE\n"
+    "      : PAD_X * 2 + apps.length * TILE + (apps.length - 1) * GAP;\n"
+    "  const pillLeft =\n"
+    "    surface.width > 0 ? Math.max(0, (surface.width - pillWidth) / 2) : 0;\n"
+    "  const inBand =\n"
+    "    pointer !== null &&\n"
+    "    surface.height > 0 &&\n"
+    "    pointer.y >= surface.height - PILL_HEIGHT - 36;\n"
+    "  const glass = light ? \"rgba(255,255,255,0.42)\" : \"rgba(28,28,34,0.46)\";\n"
+    "  const edge = light ? \"rgba(255,255,255,0.65)\" : \"rgba(255,255,255,0.18)\";\n"
+    "  return (\n"
+    "    <View\n"
+    "      style={{\n"
+    "        flex: 1,\n"
+    "        flexDirection: \"column\",\n"
+    "        justifyContent: \"flex-end\",\n"
+    "        alignItems: \"center\",\n"
+    "        paddingBottom: 10,\n"
+    "      }}\n"
+    "    >\n"
+    "      <View\n"
+    "        style={{\n"
+    "          backgroundColor: edge,\n"
+    "          borderRadius: 25,\n"
+    "          padding: 1,\n"
+    "          width: pillWidth + 2,\n"
+    "          height: PILL_HEIGHT + 2,\n"
+    "        }}\n"
+    "      >\n"
+    "        <BlurView\n"
+    "          intensity={70}\n"
+    "          tint={light ? \"light\" : \"dark\"}\n"
+    "          style={{\n"
+    "            flexDirection: \"row\",\n"
+    "            alignItems: \"flex-end\",\n"
+    "            backgroundColor: glass,\n"
+    "            borderRadius: 24,\n"
+    "            width: pillWidth,\n"
+    "            height: PILL_HEIGHT,\n"
+    "            paddingLeft: PAD_X,\n"
+    "            paddingRight: PAD_X,\n"
+    "            paddingTop: PAD_Y,\n"
+    "            paddingBottom: PAD_Y,\n"
+    "          }}\n"
+    "        >\n"
+    "          {apps.map((app: any, i: number) => {\n"
+    "            const center =\n"
+    "              pillLeft + 1 + PAD_X + TILE / 2 + i * (TILE + GAP);\n"
+    "            const face =\n"
+    "              inBand && pointer\n"
+    "                ? magnifiedSize(pointer.x - center)\n"
+    "                : TILE;\n"
+    "            const radius = Math.round(face * 0.24);\n"
+    "            const bundleIcon = light ? app.iconLight : app.iconDark;\n"
+    "            return (\n"
+    "              <View\n"
+    "                key={app.id}\n"
+    "                style={{\n"
+    "                  width: TILE,\n"
+    "                  height: TILE + DOT_GAP + DOT,\n"
+    "                  marginLeft: i === 0 ? 0 : GAP,\n"
+    "                  flexDirection: \"column\",\n"
+    "                  alignItems: \"center\",\n"
+    "                  justifyContent: \"flex-end\",\n"
+    "                }}\n"
+    "              >\n"
+    "                <Pressable\n"
+    "                  onPress={() => launchApp(app.id)}\n"
+    "                  style={{\n"
+    "                    width: TILE,\n"
+    "                    height: TILE,\n"
+    "                  }}\n"
+    "                >\n"
+    "                  <View\n"
+    "                    style={{\n"
+    "                      position: \"absolute\",\n"
+    "                      left: Math.round((TILE - face) / 2),\n"
+    "                      bottom: 0,\n"
+    "                      width: face,\n"
+    "                      height: face,\n"
+    "                      backgroundColor: app.color || \"#6b7280\",\n"
+    "                      borderRadius: radius,\n"
+    "                      justifyContent: \"center\",\n"
+    "                      alignItems: \"center\",\n"
+    "                    }}\n"
+    "                  >\n"
+    "                    <Text\n"
+    "                      style={{\n"
+    "                        fontSize: Math.max(16, Math.round(face * 0.42)),\n"
+    "                        fontWeight: \"bold\",\n"
+    "                        color: \"#ffffff\",\n"
+    "                        textAlign: \"center\",\n"
+    "                      }}\n"
+    "                    >\n"
+    "                      {app.glyph || app.name.charAt(0).toUpperCase()}\n"
+    "                    </Text>\n"
+    "                    <Image\n"
+    "                      source={\n"
+    "                        \"/usr/share/sevyn/shell/icons/\" +\n"
+    "                        mode +\n"
+    "                        \"/\" +\n"
+    "                        app.id +\n"
+    "                        \".png\"\n"
+    "                      }\n"
+    "                      style={{\n"
+    "                        position: \"absolute\",\n"
+    "                        left: -Math.round(face * 0.06),\n"
+    "                        top: -Math.round(face * 0.06),\n"
+    "                        width: Math.round(face * 1.12),\n"
+    "                        height: Math.round(face * 1.12),\n"
+    "                      }}\n"
+    "                    />\n"
+    "                    {bundleIcon ? (\n"
+    "                      <Image\n"
+    "                        source={bundleIcon}\n"
+    "                        style={{\n"
+    "                          position: \"absolute\",\n"
+    "                          left: 0,\n"
+    "                          top: 0,\n"
+    "                          width: face,\n"
+    "                          height: face,\n"
+    "                        }}\n"
+    "                      />\n"
+    "                    ) : null}\n"
+    "                  </View>\n"
+    "                </Pressable>\n"
+    "                <View\n"
+    "                  style={{\n"
+    "                    width: DOT,\n"
+    "                    height: DOT,\n"
+    "                    marginTop: DOT_GAP,\n"
+    "                    borderRadius: DOT / 2,\n"
+    "                    backgroundColor: running.has(app.id)\n"
+    "                      ? light\n"
+    "                        ? \"#1c1c22\"\n"
+    "                        : \"#ffffff\"\n"
+    "                      : \"#00000000\",\n"
+    "                  }}\n"
+    "                />\n"
+    "              </View>\n"
+    "            );\n"
+    "          })}\n"
+    "        </BlurView>\n"
+    "      </View>\n"
+    "    </View>\n"
+    "  );\n"
+    "}\n"
+    "\n"
+    "AppRegistry.registerComponent(\"__ID__\", () => Dock);\n"
+    "AppRegistry.runApplication(\"__ID__\", { initialProps: {} });\n"
+    "";
+
+static const char kShellComponentTemplate[] =
+    "// __NAME__ — a custom SevynOS shell component (slot \"__SLOT__\").\n"
+    "//\n"
+    "// Built by `sevyn shell component apply .` (build + sign + install\n"
+    "// + enable). Revert any time with `sevyn shell reset`.\n"
+    "//\n"
+    "// The app list is LIVE: useApps() reads the current installed apps\n"
+    "// at runtime — never hard-code an app list in here.\n"
+    "import * as React from \"react\";\n"
+    "import { View, Text, Pressable, BlurView, AppRegistry } from \"react-native\";\n"
+    "import { launchApp, useApps, useStatus } from \"@sevynos/shell\";\n"
+    "\n"
+    "function Component(): React.ReactElement {\n"
+    "  const apps = useApps().filter((a: any) => a.id !== \"music-mini-player\");\n"
+    "  const status = useStatus();\n"
+    "  return (\n"
+    "    <View style={{ flex: 1, padding: 16 }}>\n"
+    "      <BlurView\n"
+    "        intensity={60}\n"
+    "        tint=\"dark\"\n"
+    "        style={{\n"
+    "          borderRadius: 20,\n"
+    "          backgroundColor: \"rgba(28,28,34,0.5)\",\n"
+    "          padding: 16,\n"
+    "        }}\n"
+    "      >\n"
+    "        <Text\n"
+    "          style={{ fontSize: 20, fontWeight: \"bold\", color: \"#ffffff\" }}\n"
+    "        >\n"
+    "          __NAME__\n"
+    "        </Text>\n"
+    "        <Text style={{ fontSize: 13, color: \"#d4d4d8\", marginTop: 4 }}>\n"
+    "          {\"Slot __SLOT__ · \" + apps.length + \" apps installed\"}\n"
+    "        </Text>\n"
+    "        <View style={{ flexDirection: \"row\", marginTop: 14 }}>\n"
+    "          {apps.slice(0, 8).map((app: any) => (\n"
+    "            <Pressable\n"
+    "              key={app.id}\n"
+    "              onPress={() => launchApp(app.id)}\n"
+    "              style={{\n"
+    "                width: 52,\n"
+    "                height: 52,\n"
+    "                marginRight: 8,\n"
+    "                borderRadius: 13,\n"
+    "                backgroundColor: app.color || \"#6b7280\",\n"
+    "                justifyContent: \"center\",\n"
+    "                alignItems: \"center\",\n"
+    "              }}\n"
+    "            >\n"
+    "              <Text\n"
+    "                style={{\n"
+    "                  fontSize: 20,\n"
+    "                  fontWeight: \"bold\",\n"
+    "                  color: \"#ffffff\",\n"
+    "                  textAlign: \"center\",\n"
+    "                }}\n"
+    "              >\n"
+    "                {app.glyph || app.name.charAt(0).toUpperCase()}\n"
+    "              </Text>\n"
+    "            </Pressable>\n"
+    "          ))}\n"
+    "        </View>\n"
+    "        <Text style={{ fontSize: 11, color: \"#a1a1aa\", marginTop: 12 }}>\n"
+    "          {String(status[\"ai.god_mode\"] || \"\") === \"on\"\n"
+    "            ? \"God mode on\"\n"
+    "            : \"Edit index.tsx, then: sevyn shell component apply .\"}\n"
+    "        </Text>\n"
+    "      </BlurView>\n"
+    "    </View>\n"
+    "  );\n"
+    "}\n"
+    "\n"
+    "AppRegistry.registerComponent(\"__ID__\", () => Component);\n"
+    "AppRegistry.runApplication(\"__ID__\", { initialProps: {} });\n"
+    "";
+
+/* Overwrite a scaffold file (write_text_file below is create-only,
+ * "wx"; the shell scaffold replaces the generic app files). */
+static int shell_write_file(const char *path, const char *text)
+{
+    FILE *f = fopen(path, "w");
+    if (!f)
+        return -1;
+    int ok = fputs(text, f) >= 0;
+    if (fclose(f) != 0)
+        ok = 0;
+    return ok ? 0 : -1;
+}
+
+/* Replace every occurrence of `from` in `text` with `to`.
+ * Returns a malloc'd string (or a copy when from is absent). */
+static char *replace_all(const char *text, const char *from,
+                         const char *to)
+{
+    size_t flen = strlen(from), tlen = strlen(to);
+    size_t count = 0;
+    for (const char *p = text; (p = strstr(p, from)) != NULL; p += flen)
+        count++;
+    char *out = malloc(strlen(text) + count * (tlen - flen) + 1);
+    if (!out)
+        return NULL;
+    char *w = out;
+    const char *p = text;
+    const char *hit;
+    while ((hit = strstr(p, from)) != NULL) {
+        memcpy(w, p, (size_t)(hit - p));
+        w += hit - p;
+        memcpy(w, to, tlen);
+        w += tlen;
+        p = hit + flen;
+    }
+    strcpy(w, p);
+    return out;
+}
+
+/* Read one string field from <dir>/manifest.json. */
+static char *shell_manifest_field(const char *dir, const char *key)
+{
+    char path[PATH_MAX];
+    if (snprintf(path, sizeof(path), "%s/manifest.json", dir) >=
+        (int)sizeof(path))
+        return NULL;
+    char *text = read_file_cap(path, 65536);
+    if (!text)
+        return NULL;
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    char *v = json_string_after(text, NULL, pat);
+    free(text);
+    return v;
+}
+
+/* Build + sign a shell-component source dir into a bundle.
+ * Shell components REQUIRE a valid signature (the loader refuses
+ * unsigned ones; self-signed is allowed), while `app build`
+ * produces an unsigned bundle — so build alone can never install
+ * a dock. This is the missing half: app build, keygen once when
+ * no developer key exists yet, then sign (signature v2). Every
+ * step's own output stays on stdout/stderr so a failure names
+ * its real reason. Returns 0 and fills bundle_out/id_out/slot_out
+ * (malloc'd) on success. */
+static int build_signed_bundle(const char *dir,
+                               const char *out_override,
+                               int require_shell,
+                                        char *bundle_out,
+                                        size_t bundle_cap,
+                                        char **id_out, char **slot_out)
+{
+    char *id = shell_manifest_field(dir, "id");
+    char *kind = shell_manifest_field(dir, "kind");
+    char *slot = shell_manifest_field(dir, "slot");
+    if (!id || !valid_app_id(id)) {
+        fprintf(stderr,
+                "error: no valid manifest.json id in %s (scaffold "
+                "one with: sevyn shell component create <dir> "
+                "--slot dock)\n",
+                dir);
+        free(id); free(kind); free(slot);
+        return 1;
+    }
+    if (require_shell &&
+        (!kind || strcmp(kind, "shell-component") != 0 || !slot ||
+         !shell_slot_valid(slot))) {
+        fprintf(stderr,
+                "error: %s is not a shell component (manifest needs "
+                "\"kind\": \"shell-component\" and a valid \"slot\"; "
+                "lock is never replaceable)\n",
+                dir);
+        free(id); free(kind); free(slot);
+        return 1;
+    }
+    free(kind);
+    if (out_override)
+        snprintf(bundle_out, bundle_cap, "%s", out_override);
+    else
+        snprintf(bundle_out, bundle_cap, "%s/%s.sevyn", dir, id);
+    {
+        char *build_argv[] = { (char *)"sevyn", (char *)"app",
+                               (char *)"build", (char *)dir,
+                               (char *)"--out", bundle_out, NULL };
+        printf("step=build dir=%s bundle=%s\n", dir, bundle_out);
+        fflush(stdout);
+        int rc = cmd_app_build(6, build_argv);
+        if (rc != 0) {
+            fprintf(stderr,
+                    "error: build failed at step "
+                    "build (app build exited %d — see its output "
+                    "above)\n",
+                    rc);
+            free(id); free(slot);
+            return rc;
+        }
+    }
+    /* Developer key: keygen once, only when none exists (keygen
+     * refuses to overwrite, and replacing the key would orphan
+     * every component already signed with it — key continuity). */
+    {
+        const char *key_env = getenv("SEVYN_DEV_KEY");
+        char key_path[PATH_MAX];
+        if (key_env && *key_env)
+            snprintf(key_path, sizeof(key_path), "%s", key_env);
+        else {
+            const char *home = getenv("HOME");
+            snprintf(key_path, sizeof(key_path),
+                     "%s/.sevyn/developer-key.json",
+                     home && *home ? home : "/data");
+        }
+        struct stat kst;
+        if (stat(key_path, &kst) != 0) {
+            char *keygen_argv[] = { (char *)"sevyn", (char *)"app",
+                                    (char *)"keygen", NULL };
+            printf("step=keygen (no developer key yet)\n");
+            fflush(stdout);
+            int rc = cmd_app_sign_tool(3, keygen_argv);
+            if (rc != 0) {
+                fprintf(stderr,
+                        "error: shell component build failed at "
+                        "step keygen (exited %d — see its output "
+                        "above)\n",
+                        rc);
+                free(id); free(slot);
+                return rc;
+            }
+        }
+    }
+    {
+        char *sign_argv[] = { (char *)"sevyn", (char *)"app",
+                              (char *)"sign", bundle_out, NULL };
+        printf("step=sign bundle=%s\n", bundle_out);
+        fflush(stdout);
+        int rc = cmd_app_sign_tool(4, sign_argv);
+        if (rc != 0) {
+            fprintf(stderr,
+                    "error: build failed at step "
+                    "sign (exited %d — see its output above)\n",
+                    rc);
+            free(id); free(slot);
+            return rc;
+        }
+    }
+    printf("built=%s id=%s slot=%s signed=1\n", bundle_out, id,
+           slot ? slot : "-");
+    *id_out = id;
+    *slot_out = slot;
+    return 0;
+}
+
+/* `sevyn shell component build <dir> [--out <bundle>]`: build +
+ * sign only (no install/enable). */
+static int shell_component_build(int argc, char **argv)
+{
+    if (argc < 5)
+        return usage();
+    const char *out = NULL;
+    for (int i = 5; i < argc; i++) {
+        if (strcmp(argv[i], "--out") == 0 && i + 1 < argc)
+            out = argv[++i];
+        else
+            return usage();
+    }
+    char bundle[PATH_MAX];
+    char *id = NULL, *slot = NULL;
+    int rc = build_signed_bundle(argv[4], out, 1, bundle,
+                                 sizeof(bundle), &id, &slot);
+    free(id);
+    free(slot);
+    return rc;
+}
+
+/* `sevyn shell component apply <dir>`: the whole path in one
+ * verb — build, sign, install, enable, verify the registry.
+ * This is what the on-device AI runs for "build me a dock": one
+ * command whose exit code and printed lines are the proof
+ * (installed=1 enabled=1), or whose stderr names the step that
+ * failed and why. The shell picks the enabled component up live
+ * (it polls the registry) and hides the stock slot; no restart,
+ * no reboot. `sevyn shell reset` reverts to stock. */
+static int shell_component_apply(const char *dir)
+{
+    char bundle[PATH_MAX];
+    char *id = NULL, *slot = NULL;
+    int rc = build_signed_bundle(dir, NULL, 1, bundle,
+                                 sizeof(bundle), &id, &slot);
+    if (rc != 0)
+        return rc;
+    {
+        char *install_argv[] = { (char *)"sevyn", (char *)"app",
+                                 (char *)"install", bundle, NULL };
+        printf("step=install bundle=%s\n", bundle);
+        fflush(stdout);
+        rc = cmd_app_install(4, install_argv);
+        if (rc != 0) {
+            fprintf(stderr,
+                    "error: shell component apply failed at step "
+                    "install (exited %d — see its output above)\n",
+                    rc);
+            free(id); free(slot);
+            return rc;
+        }
+    }
+    if (shell_components_write(slot, id) != 0) {
+        fprintf(stderr,
+                "error: shell component apply failed at step "
+                "enable (cannot write %s)\n",
+                shell_components_path());
+        free(id); free(slot);
+        return 1;
+    }
+    char *check = shell_component_get(slot);
+    if (!check || strcmp(check, id) != 0) {
+        fprintf(stderr,
+                "error: shell component apply failed at step "
+                "verify (registry %s=%s, expected %s)\n",
+                slot, check ? check : "stock", id);
+        free(check); free(id); free(slot);
+        return 1;
+    }
+    free(check);
+    printf("slot=%s id=%s installed=1 enabled=1\n", slot, id);
+    printf("the shell applies it live and hides the stock %s; "
+           "revert with: sevyn shell reset\n",
+           slot);
+    free(id);
+    free(slot);
+    return 0;
+}
+
+static volatile sig_atomic_t g_shell_dev_stop = 0;
+static void shell_dev_on_signal(int sig)
+{
+    (void)sig;
+    g_shell_dev_stop = 1;
+}
+
+/* `sevyn shell component dev <dir>`: apply, then watch the source
+ * tree and re-apply on every save (the old dev delegated to
+ * `app dev`, which builds UNSIGNED and launches as a normal app —
+ * a shell component can never install that way). */
+static int shell_component_dev(const char *dir)
+{
+    signal(SIGINT, shell_dev_on_signal);
+    signal(SIGTERM, shell_dev_on_signal);
+    printf("dev: applying %s — Ctrl-C stops watching\n", dir);
+    fflush(stdout);
+    shell_component_apply(dir);
+    long long seen = tree_newest_mtime(dir, 0);
+    while (!g_shell_dev_stop) {
+        usleep(500 * 1000);
+        long long now = tree_newest_mtime(dir, 0);
+        if (now > seen) {
+            long long settle;
+            do {
+                settle = now;
+                usleep(300 * 1000);
+                now = tree_newest_mtime(dir, 0);
+            } while (now > settle && !g_shell_dev_stop);
+            seen = now;
+            if (g_shell_dev_stop)
+                break;
+            printf("dev: change detected, re-applying %s\n", dir);
+            fflush(stdout);
+            shell_component_apply(dir);
+            seen = tree_newest_mtime(dir, 0);
+        }
+    }
+    printf("dev: stopped watching (component stays enabled; "
+           "sevyn shell reset reverts to stock)\n");
+    return 0;
+}
+
+/* `sevyn shell component create <dir> --slot <slot> [--id --name]`:
+ * scaffold a real component for the slot. The manifest is written
+ * clean (one permissions field — the old scaffold appended a
+ * second one), index.tsx is the slot template above, and the
+ * README names the one-verb apply path. */
+static int shell_component_create(int argc, char **argv)
+{
+    if (argc < 6)
+        return usage();
+    const char *slot = NULL;
+    char *a[16];
+    int n = 0;
+    a[n++] = (char *)"sevyn";
+    a[n++] = (char *)"app";
+    a[n++] = (char *)"create";
+    a[n++] = argv[4];
+    for (int i = 5; i < argc; i++) {
+        if (strcmp(argv[i], "--slot") == 0 && i + 1 < argc)
+            slot = argv[++i];
+        else if (n < 14)
+            a[n++] = argv[i];
+    }
+    a[n] = NULL;
+    if (!slot || !shell_slot_valid(slot)) {
+        fprintf(stderr,
+                "error: --slot must be dock|top-bar|launcher|"
+                "control-center|notification-center|desktop-widget "
+                "(lock is never replaceable)\n");
+        return 1;
+    }
+    /* cmd_app_create prints its own "next: sevyn app dev" line,
+     * which is wrong for a shell component — keep its errors,
+     * drop its stdout, and print the right next step below. */
+    fflush(stdout);
+    int saved_stdout = dup(STDOUT_FILENO);
+    int nullfd = open("/dev/null", O_WRONLY);
+    if (saved_stdout >= 0 && nullfd >= 0)
+        dup2(nullfd, STDOUT_FILENO);
+    int rc = cmd_app_create(n, a);
+    fflush(stdout);
+    if (saved_stdout >= 0) {
+        dup2(saved_stdout, STDOUT_FILENO);
+        close(saved_stdout);
+    }
+    if (nullfd >= 0)
+        close(nullfd);
+    if (rc != 0)
+        return rc;
+    char *id = shell_manifest_field(argv[4], "id");
+    char *name = shell_manifest_field(argv[4], "name");
+    if (!id || !name) {
+        fprintf(stderr, "error: scaffold manifest unreadable in %s\n",
+                argv[4]);
+        free(id); free(name);
+        return 1;
+    }
+    char glyph[2] = { (char)toupper((unsigned char)name[0]), '\0' };
+    char manifest[1024];
+    snprintf(manifest, sizeof(manifest),
+             "{\n"
+             "  \"id\": \"%s\",\n"
+             "  \"name\": \"%s\",\n"
+             "  \"version\": \"0.1.0\",\n"
+             "  \"color\": \"#5B5BD6\",\n"
+             "  \"glyph\": \"%s\",\n"
+             "  \"kind\": \"shell-component\",\n"
+             "  \"slot\": \"%s\",\n"
+             "  \"permissions\": [\"status.read\", \"cli.exec\"]\n"
+             "}\n",
+             id, name, glyph, slot);
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/manifest.json", argv[4]);
+    if (shell_write_file(path, manifest) != 0) {
+        fprintf(stderr, "error: cannot write %s\n", path);
+        free(id); free(name);
+        return 1;
+    }
+    const char *tpl = strcmp(slot, "dock") == 0
+                          ? kDockTemplate
+                          : kShellComponentTemplate;
+    char *with_name = replace_all(tpl, "__NAME__", name);
+    char *with_slot = with_name
+                          ? replace_all(with_name, "__SLOT__", slot)
+                          : NULL;
+    free(with_name);
+    char *index_tsx = with_slot
+                          ? replace_all(with_slot, "__ID__", id)
+                          : NULL;
+    free(with_slot);
+    snprintf(path, sizeof(path), "%s/index.tsx", argv[4]);
+    if (!index_tsx || shell_write_file(path, index_tsx) != 0) {
+        fprintf(stderr, "error: cannot write %s\n", path);
+        free(index_tsx); free(id); free(name);
+        return 1;
+    }
+    free(index_tsx);
+    char readme[1024];
+    snprintf(readme, sizeof(readme),
+             "# %s\n"
+             "\n"
+             "A SevynOS shell component for the `%s` slot "
+             "(id `%s`).\n"
+             "\n"
+             "## Build, sign, install, enable (one verb)\n"
+             "\n"
+             "```\n"
+             "sevyn shell component apply .\n"
+             "sevyn shell component list\n"
+             "sevyn shell reset          # revert to stock\n"
+             "```\n"
+             "\n"
+             "`apply` builds the bundle, signs it (shell "
+             "components\n"
+             "require a signature; self-signed is allowed, the "
+             "developer\n"
+             "key is created once), installs it, enables the "
+             "slot, and\n"
+             "verifies the registry. The shell applies it live. "
+             "Edit\n"
+             "`index.tsx` and re-apply, or watch with "
+             "`sevyn shell\n"
+             "component dev .`. The app list comes from "
+             "`useApps()`\n"
+             "(`@sevynos/shell`) at runtime — never hard-code "
+             "apps.\n",
+             name, slot, id);
+    snprintf(path, sizeof(path), "%s/README.md", argv[4]);
+    shell_write_file(path, readme);
+    printf("shell component scaffolded for slot %s (id %s)\n", slot,
+           id);
+    printf("next: sevyn shell component apply %s\n", argv[4]);
+    free(id);
+    free(name);
+    return 0;
+}
+
+static int cmd_shell_component(int argc, char **argv)
+{
+    if (argc < 4)
+        return usage();
+    const char *verb = argv[3];
+    if (strcmp(verb, "list") == 0) {
+        for (int i = 0; kShellSlots[i]; i++) {
+            char *v = shell_component_get(kShellSlots[i]);
+            printf("%s=%s\n", kShellSlots[i], v ? v : "stock");
+            free(v);
+        }
+        return 0;
+    }
+    if (strcmp(verb, "enable") == 0) {
+        if (argc != 6 || !shell_slot_valid(argv[4])) {
+            fprintf(stderr,
+                    "error: usage: sevyn shell component enable "
+                    "<slot> <id> (slots: dock top-bar launcher "
+                    "control-center notification-center "
+                    "desktop-widget; lock is never replaceable)\n");
+            return 1;
+        }
+        if (!valid_app_id(argv[5])) {
+            fprintf(stderr, "error: invalid component id\n");
+            return 1;
+        }
+        if (shell_components_write(argv[4], argv[5]) != 0) {
+            fprintf(stderr,
+                    "error: cannot write shell components "
+                    "registry\n");
+            return 1;
+        }
+        printf("%s=%s (the shell applies it live; stock fallback "
+               "on launch failure)\n",
+               argv[4], argv[5]);
+        return 0;
+    }
+    if (strcmp(verb, "disable") == 0) {
+        if (argc != 5 || !shell_slot_valid(argv[4]))
+            return usage();
+        shell_components_write(argv[4], NULL);
+        printf("%s=stock\n", argv[4]);
+        return 0;
+    }
+    if (strcmp(verb, "open") == 0) {
+        if (argc != 5 || !shell_slot_valid(argv[4]))
+            return usage();
+        printf("open %s\n", argv[4]);
+        return 0;
+    }
+    if (strcmp(verb, "install") == 0) {
+        char *a[] = { (char *)"sevyn", (char *)"app",
+                      (char *)"install", argv[4], NULL };
+        if (argc != 5)
+            return usage();
+        return cmd_app_install(4, a);
+    }
+    if (strcmp(verb, "create") == 0)
+        return shell_component_create(argc, argv);
+    if (strcmp(verb, "build") == 0)
+        return shell_component_build(argc, argv);
+    if (strcmp(verb, "apply") == 0) {
+        if (argc != 5)
+            return usage();
+        return shell_component_apply(argv[4]);
+    }
+    if (strcmp(verb, "dev") == 0) {
+        if (argc != 5)
+            return usage();
+        return shell_component_dev(argv[4]);
+    }
+    return usage();
 }
 
 static int cmd_shell(int argc, char **argv)
@@ -20411,6 +21194,74 @@ static int cmd_app_dev(int argc, char **argv)
     return 0;
 }
 
+/* `sevyn app apply <src-dir>`: the whole regular-app path in one
+ * verb — build, sign, install, launch, with a printed proof line
+ * (installed=1 launched=1) or a named failing step. This is what
+ * the on-device AI runs for "build me an app": the old sequence
+ * (write sources by hand, app build, install, launch as separate
+ * tool calls with discarded output) failed blind. Signing a
+ * regular app is not required by the loader, but signing here
+ * binds the id to the developer key (key continuity) so later
+ * updates from the same key are accepted and others refused. */
+static int cmd_app_apply(int argc, char **argv)
+{
+    if (argc != 4)
+        return usage();
+    const char *dir = argv[3];
+    char *kind = shell_manifest_field(dir, "kind");
+    if (kind && strcmp(kind, "shell-component") == 0) {
+        fprintf(stderr,
+                "error: %s is a shell component — use: sevyn shell "
+                "component apply %s\n",
+                dir, dir);
+        free(kind);
+        return 1;
+    }
+    free(kind);
+    char bundle[PATH_MAX];
+    char *id = NULL, *slot = NULL;
+    int rc = build_signed_bundle(dir, NULL, 0, bundle, sizeof(bundle),
+                                 &id, &slot);
+    free(slot);
+    if (rc != 0)
+        return rc;
+    {
+        char *install_argv[] = { (char *)"sevyn", (char *)"app",
+                                 (char *)"install", bundle, NULL };
+        printf("step=install bundle=%s\n", bundle);
+        fflush(stdout);
+        rc = cmd_app_install(4, install_argv);
+        if (rc != 0) {
+            fprintf(stderr,
+                    "error: app apply failed at step install "
+                    "(exited %d — see its output above)\n",
+                    rc);
+            free(id);
+            return rc;
+        }
+    }
+    printf("id=%s installed=1\n", id);
+    {
+        char *launch_argv[] = { (char *)"sevyn", (char *)"app",
+                                (char *)"launch", id, NULL };
+        printf("step=launch id=%s\n", id);
+        fflush(stdout);
+        rc = cmd_app_launch(4, launch_argv);
+        if (rc != 0) {
+            fprintf(stderr,
+                    "error: app apply failed at step launch "
+                    "(exited %d — the app is installed; see its "
+                    "output above)\n",
+                    rc);
+            free(id);
+            return rc;
+        }
+    }
+    printf("id=%s installed=1 launched=1\n", id);
+    free(id);
+    return 0;
+}
+
 static int cmd_app(int argc, char **argv)
 {
     if (argc < 3)
@@ -20439,6 +21290,8 @@ static int cmd_app(int argc, char **argv)
         return cmd_app_logs(argc, argv);
     if (strcmp(argv[2], "dev") == 0)
         return cmd_app_dev(argc, argv);
+    if (strcmp(argv[2], "apply") == 0)
+        return cmd_app_apply(argc, argv);
     if (argc < 4 || strcmp(argv[2], "run") != 0)
         return usage();
     const char *app_id = argv[3];

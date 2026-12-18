@@ -1692,7 +1692,8 @@ static const char *TOOLS_BASE_JSON =
     "\"required\":[\"path\"]}}},"
     "{\"type\":\"function\",\"function\":{\"name\":\"exec\","
     "\"description\":\"Run sevyn CLI verbs (e.g. \\\"update status\\\", "
-    "\\\"app build <src-dir>\\\"). "
+    "\\\"app apply <src-dir>\\\", \\\"shell component apply <dir>\\\" "
+    "for a custom dock/top-bar/launcher). "
     "Never a shell command; only sevyn verbs.\","
     "\"parameters\":{\"type\":\"object\",\"properties\":"
     "{\"args\":{\"type\":\"string\",\"description\":\"The sevyn CLI arguments, e.g. \\\"update status\\\".\"}},"
@@ -1701,13 +1702,15 @@ static const char *TOOLS_BASE_JSON =
     "\"description\":\"Replace a file's content. Only /data/ and "
     "/var/lib/sevyn/ are writable; the previous copy is kept as "
     "<path>.sevyn-bak. The existing file must be 64 KiB or smaller, "
-    "and the content must fit one action line (about 1900 bytes). "
+    "and each chunk must fit one action line (about 1900 bytes); "
+    "use append:true chunks for longer files. "
     "When building an app in god mode, new files under "
     "/data/ai/apps/<id>/ are allowed; everywhere else write replaces "
     "an existing file.\","
     "\"parameters\":{\"type\":\"object\",\"properties\":"
     "{\"path\":{\"type\":\"string\",\"description\":\"Absolute path to write.\"},"
-    "\"content\":{\"type\":\"string\",\"description\":\"The new file content.\"}},"
+    "\"content\":{\"type\":\"string\",\"description\":\"The new file content (one chunk, about 1900 bytes max).\"},"
+    "\"append\":{\"type\":\"boolean\",\"description\":\"True to append this chunk to the file instead of replacing it. For a file longer than one chunk: first write replaces, then write each next chunk with append true.\"}},"
     "\"required\":[\"path\",\"content\"]}}},"
     "{\"type\":\"function\",\"function\":{\"name\":\"update\","
     "\"description\":\"Check for a system update (\\\"check\\\"), or "
@@ -1957,6 +1960,17 @@ static char *args_field(const char *args_json, const char *key)
     char *out = v ? strdup(v) : NULL;
     json_free(root);
     return out;
+}
+
+static int args_bool(const char *args_json, const char *key)
+{
+    char err[256];
+    jval_t *root = json_parse(args_json, err, sizeof(err));
+    if (!root)
+        return 0;
+    int v = json_bool(json_obj_get(root, key), 0);
+    json_free(root);
+    return v;
 }
 
 /* Rebuild the assistant message (with its tool calls) for the
@@ -2544,7 +2558,13 @@ int main(void)
               "8. update check asks whether a system update is "
               "available; update apply installs it and the device "
               "reboots. Apply is god-mode-only and is refused under "
-              "the standard grant — do not retry a refused apply. ");
+              "the standard grant — do not retry a refused apply. "
+              "9. Report tool results truthfully: claim success "
+              "only when a RESULT proves it, and when a tool "
+              "fails, quote its real error from the RESULT. "
+              "Never invent a reason — no 'upcoming update', no "
+              "'format constraints' — and never say you created "
+              "or installed something a RESULT did not confirm. ");
     if (g_god_mode) {
         /* God mode is on: the grant line above already lists the
          * god permissions, so these rules name what they mean. */
@@ -2561,25 +2581,68 @@ int main(void)
                   "(lowercase letters, digits, - and _, 1-64 "
                   "characters, first character a lowercase letter or "
                   "digit; e.g. \\\"tic tac toe\\\" becomes \\\"tictactoe\\\"). "
-                  "Write its manifest.json and index.tsx under "
-                  "/data/ai/apps/<id>/. New files are allowed ONLY "
-                  "there; write stays replace-only everywhere else. "
-                  "An app's index.tsx imports its components (View, "
-                  "Text, Image, Pressable, ScrollView, TextInput) "
-                  "from 'sevyn-host' and renders from "
-                  "'sevyn-renderer': write import { View, Text } "
-                  "from 'sevyn-host'; and import { render } from "
-                  "'sevyn-renderer';. Never import from "
-                  "'react-native': it is not installed and the "
-                  "build fails. "
-                  "Each write must fit one action line (about 1900 "
-                  "bytes): write a longer source in successive full "
-                  "rewrites, each adding the next piece. Then run "
-                  "exec \\\"app build /data/ai/apps/<id> --out "
-                  "/data/ai/apps/<id>.sevyn\\\", then install the "
-                  "bundle, then launch the app. Never put "
-                  "system:true or protected:true in a manifest: user "
-                  "apps are unsigned and never system. ");
+                  "First scaffold it: exec \\\"app create "
+                  "/data/ai/apps/<id> --name \\\"<Name>\\\"\\\". "
+                  "That writes a valid manifest.json and a starter "
+                  "index.tsx. If create says the directory is not "
+                  "empty, read its manifest.json and edit the "
+                  "existing app, or pick a new id. Then replace "
+                  "index.tsx with your app using write. Apps are "
+                  "plain React Native: import { View, Text, "
+                  "Image, Pressable, ScrollView, TextInput, "
+                  "StyleSheet, AppRegistry } from "
+                  "'react-native'; and enter through "
+                  "AppRegistry.registerComponent('<id>', () => "
+                  "App); AppRegistry.runApplication('<id>', { "
+                  "initialProps: {} }); — exporting a component "
+                  "alone launches blank. Never import from "
+                  "'sevyn-host' or 'sevyn-renderer' in an app. "
+                  "Each write chunk must fit one action line "
+                  "(about 1900 bytes): for a longer source, first "
+                  "write replaces, then write each next chunk "
+                  "with append:true — never successive full "
+                  "rewrites. Only edit manifest.json if needed, "
+                  "and then only these fields: id, name, "
+                  "version (\\\"0.1.0\\\"), color "
+                  "(\\\"#RRGGBB\\\"), glyph (one character), "
+                  "permissions (only status.read, cli.exec, "
+                  "camera, microphone, browser, notifications), "
+                  "singleInstance. No description, entry, icon, "
+                  "system, or protected fields — the build "
+                  "refuses unknown fields, and user apps are "
+                  "never system. Then run exec \\\"app apply "
+                  "/data/ai/apps/<id>\\\" — one verb that "
+                  "builds, signs, installs, and launches. The "
+                  "app is built only when the apply RESULT is "
+                  "OK and contains installed=1 launched=1; then "
+                  "tell the user it is installed and open. "
+                  "Shell components are NOT apps: when the user "
+                  "asks for a dock, top bar, launcher, control "
+                  "center, notification center, or desktop widget "
+                  "— or to replace or customize any of those — do "
+                  "NOT write a regular app and do NOT use app "
+                  "build, install, or launch for it; that can "
+                  "never replace the stock dock. Instead run exec "
+                  "\\\"shell component create /data/ai/apps/<id> "
+                  "--slot dock\\\" (use the slot the user asked "
+                  "for; the lock screen is never replaceable). "
+                  "That scaffolds a real component whose app list "
+                  "is live at runtime. Then run exec \\\"shell "
+                  "component apply /data/ai/apps/<id>\\\" — one verb "
+                  "that builds, signs (shell components require a "
+                  "signature; self-signed is allowed), installs, "
+                  "enables, and verifies. Editing index.tsx with "
+                  "write is optional and only for the user's "
+                  "specific changes: keep useApps() from "
+                  "'@sevynos/shell' and never hard-code app names "
+                  "or icons — the user's current apps come from "
+                  "the runtime, not from you. If create says the "
+                  "directory is not empty, read its manifest.json "
+                  "and apply the existing component, or pick a "
+                  "new id. The dock is replaced only when the "
+                  "apply RESULT is OK and contains installed=1 "
+                  "enabled=1; then tell the user it is live and "
+                  "that 'sevyn shell reset' reverts to stock. ");
     }
     sb_append(&sys, "\"}");
     if (msg_push(&msgs, sys.data) != 0) {
@@ -2881,6 +2944,7 @@ int main(void)
                  * truncated. */
                 char *p = args_field(c->args_json, "path");
                 char *ct = args_field(c->args_json, "content");
+                int append = args_bool(c->args_json, "append");
                 if (!p || !ct) {
                     tool_err =
                         strdup("ERR: write needs a path and content");
@@ -2898,18 +2962,20 @@ int main(void)
                         if (!esc) {
                             tool_err = strdup("ERR: out of memory");
                         } else {
-                            size_t need = strlen("WRITE ") +
+                            size_t need = strlen(append ? "WRITEAPPEND " : "WRITE ") +
                                           strlen(p) + 1 +
                                           strlen(esc) + 1;
                             if (need > ACTION_LINE_CAP) {
                                 tool_err = strdup(
-                                    "ERR: write content too long for "
+                                    "ERR: write chunk too long for "
                                     "one action line (about 1900 "
-                                    "bytes max)");
+                                    "bytes max) — split it: first "
+                                    "chunk write, next chunks write "
+                                    "with append:true");
                             } else {
                                 struct strbuf sb;
                                 if (sb_init(&sb) == 0) {
-                                    sb_append(&sb, "WRITE ");
+                                    sb_append(&sb, append ? "WRITEAPPEND " : "WRITE ");
                                     sb_append(&sb, p);
                                     sb_append(&sb, " ");
                                     sb_append(&sb, esc);
@@ -3048,10 +3114,11 @@ int main(void)
                 char prog_rel[256];
                 prog_id[0] = '\0';
                 prog_rel[0] = '\0';
-                if (strncmp(line, "WRITE ", 6) == 0) {
+                if (strncmp(line, "WRITE ", 6) == 0 ||
+                    strncmp(line, "WRITEAPPEND ", 12) == 0) {
                     /* The path is the first token: the escaped
                      * content follows it on the same line. */
-                    const char *ps = line + 6;
+                    const char *ps = line + (line[5] == 'A' ? 12 : 6);
                     const char *pe = ps;
                     while (*pe && *pe != ' ')
                         pe++;
@@ -3068,10 +3135,13 @@ int main(void)
                                      "%s", rel);
                         }
                     }
-                } else if (strncmp(line, "EXEC app build ", 15) == 0) {
+                } else if (strncmp(line, "EXEC app build ", 15) == 0 ||
+                           strncmp(line, "EXEC app apply ", 15) == 0 ||
+                           strncmp(line, "EXEC shell component apply ",
+                                   27) == 0) {
                     /* The build's source dir: the token after
-                     * "app build ". */
-                    const char *src = line + 15;
+                     * the verb. */
+                    const char *src = line + (line[5] == 's' ? 27 : 15);
                     while (*src == ' ')
                         src++;
                     const char *end = src;
@@ -3121,8 +3191,18 @@ int main(void)
                 }
                 if (prog_kind != 0) {
                     if (strncmp(result, "RESULT OK", 9) == 0) {
-                        if (prog_kind == 2)
+                        if (prog_kind == 2) {
                             emit_progress("built", prog_id);
+                            emit_progress("installed", prog_id);
+                            emit_manifest_field("appname",
+                                                g_build_name);
+                            emit_manifest_field("appversion",
+                                                g_build_version);
+                            emit_manifest_field("appcolor",
+                                                g_build_color);
+                            emit_manifest_field("appglyph",
+                                                g_build_glyph);
+                        }
                         else if (prog_kind == 3) {
                             emit_progress("installed", prog_id);
                             emit_manifest_field("appname",

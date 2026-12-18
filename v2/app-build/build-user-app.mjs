@@ -40,7 +40,9 @@
 // installs. User builds are NEVER system/protected apps: a manifest
 // claiming system:true or protected:true is refused here (the loader
 // would refuse the install anyway — fail early, with a clear error).
-// User builds are unsigned; the loader installs unsigned normal apps.
+// User builds are unsigned; the loader installs unsigned normal apps
+// but refuses unsigned shell components (kind shell-component needs
+// a signature — `sevyn shell component apply` builds + signs).
 //
 // Usage:
 //   node build-user-app.mjs --src <dir> [--out <bundle.sevyn>]
@@ -318,6 +320,22 @@ const entryName = ["index.tsx", "index.ts", "index.js"].find((f) =>
   existsSync(join(srcAbs, f)),
 );
 if (!entryName) fail(`no index.tsx / index.ts / index.js in ${srcDir}`);
+// The entry must actually mount something: render(...) from
+// sevyn-renderer, or AppRegistry.runApplication(...) through the
+// react-native shim. An entry that only defines/exports a
+// component builds and installs cleanly, then launches blank —
+// fail here, by name, instead (2026-12-18: the on-device AI's
+// apps "built" but never appeared).
+{
+  const entrySrc = readFileSync(join(srcAbs, entryName), "utf8");
+  if (!/\brender\s*\(/.test(entrySrc) && !/runApplication\s*\(/.test(entrySrc)) {
+    fail(
+      `${entryName} never renders: call render(React.createElement(App)) ` +
+        `from 'sevyn-renderer', or AppRegistry.runApplication(...) ` +
+        `from 'react-native' — exporting a component alone launches blank`,
+    );
+  }
+}
 
 const toolchain = resolve(
   getArg("--toolchain", process.env.SEVYN_APP_BUILD_TOOLCHAIN || HERE),
@@ -572,3 +590,15 @@ try {
   fail(`cannot write output '${outPath}': ${e.message}`);
 }
 console.log(`built ${outPath} (${manifest.id} ${manifest.version})`);
+if (manifest.kind === "shell-component") {
+  // The trap behind the 2026-12-18 custom-dock failure: this
+  // bundle is UNSIGNED, and the loader refuses unsigned shell
+  // components. Say so at build time, with the one-verb path
+  // that builds + signs + installs + enables.
+  console.log(
+    "note: shell-component bundles require a signature — this " +
+      "bundle is unsigned and will not install as-is. Run " +
+      "`sevyn shell component apply <src-dir>` to build, sign, " +
+      "install, and enable in one verb.",
+  );
+}

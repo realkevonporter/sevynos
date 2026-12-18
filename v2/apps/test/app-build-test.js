@@ -457,6 +457,17 @@ check("entry missing", () => {
   assert.notEqual(r.status, 0);
   assert.match(r.stderr, /no index\.tsx/);
 });
+check("entry with no render/runApplication refused", () => {
+  const dir = writeSrc(
+    "bad-no-render",
+    HELLO_MANIFEST,
+    'import { View } from "react-native";\n' +
+      "export default function App() { return null; }\n",
+  );
+  const r = runBuild(dir);
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /never renders/);
+});
 check("toolchain missing is a clear error", () => {
   const dir = writeSrc("good-src", HELLO_MANIFEST, HELLO_ENTRY);
   const empty = path.join(TMP, "empty-toolchain");

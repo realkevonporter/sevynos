@@ -635,6 +635,16 @@ def main():
         f"#!/bin/sh\necho \"$@\" >> {cli_calls}\n"
         "if [ \"$1\" = \"update\" ] && [ \"$2\" = \"check\" ]; then "
         "echo \"update available: 1.2.3\"; fi\n"
+        # Shell-component apply: the proof lines the real verb prints.
+        "if [ \"$1\" = \"shell\" ] && [ \"$3\" = \"apply\" ]; then "
+        "echo \"slot=dock id=my-dock installed=1 enabled=1\"; fi\n"
+        # App apply: the proof line the real verb prints.
+        "if [ \"$1\" = \"app\" ] && [ \"$2\" = \"apply\" ]; then "
+        "echo \"id=tictactoe installed=1 launched=1\"; fi\n"
+        # A build that fails with a real reason on stderr.
+        "case \"$*\" in *broken*) "
+        "echo \"error: manifest.json: kind must be app\" >&2; exit 1;; "
+        "esac\n"
         "exit 0\n")
     fake_cli.chmod(0o755)
     # P2: the god-mode grant (the full 11-permission list, a copy of
@@ -1510,9 +1520,15 @@ def main():
         manifest = ('{"id":"tictactoe","name":"Tic Tac Toe",'
                     '"version":"1.0.0","color":"#5B5BD6","glyph":"X"}')
         index = ('import * as React from "react";\n'
-                 'import { render } from "sevyn-renderer";\n'
-                 'import { View, Text } from "sevyn-host";\n'
-                 'render(<View><Text>Tic Tac Toe</Text></View>);')
+                 'import { View, Text, AppRegistry } from '
+                 '"react-native";\n'
+                 'function App() { return (<View><Text>Tic Tac Toe'
+                 '</Text></View>); }\n'
+                 'AppRegistry.registerComponent("tictactoe", '
+                 '() => App);\n'
+                 'AppRegistry.runApplication("tictactoe", '
+                 '{ initialProps: {} });')
+        index_a, index_b = index[:80], index[80:]
         # 14m-a. God OFF: the prompt never mentions building an
         #      app — the flow is god-mode-only.
         check("god off to start (§14m)", set_god(False))
@@ -1541,40 +1557,46 @@ def main():
         check("SELECT muse-ai ok (§14m)",
               c.readline() == "OK selected muse-ai")
         fake_api.set_scenario([
-            resp_tool_calls([("call_1", "write",
+            resp_tool_calls([("call_1", "exec",
+                              {"args": "app create " + str(ws) +
+                               ' --name "Tic Tac Toe"'})]),
+            resp_tool_calls([("call_2", "write",
                               {"path": manifest_path,
                                "content": manifest})]),
-            resp_tool_calls([("call_2", "write",
+            resp_tool_calls([("call_3", "write",
                               {"path": index_path,
-                               "content": index})]),
-            resp_tool_calls([("call_3", "exec",
-                              {"args": "app build " + str(ws) +
-                               " --out " + bundle_path})]),
-            resp_tool_calls([("call_4", "install",
-                              {"path": bundle_path})]),
+                               "content": index_a})]),
+            resp_tool_calls([("call_4", "write",
+                              {"path": index_path,
+                               "content": index_b,
+                               "append": True})]),
+            resp_tool_calls([("call_5", "exec",
+                              {"args": "app apply " + str(ws)})]),
             resp_no_tools()])
         fake_api.requests.clear()
         c.send("SESSION build me a tic tac toe app")
         reply = c.readline()
-        check("SESSION build app, god on -> allowed=4",
-              reply == "OK backend=muse-ai allowed=4 denied=0 "
+        check("SESSION build app, god on -> allowed=5",
+              reply == "OK backend=muse-ai allowed=5 denied=0 "
               "failed=0", reply)
         check("god-on prompt authorizes the build flow",
               "Building an app" in
               fake_api.requests[0]["messages"][0]["content"] and
               "/data/ai/apps/" in
               fake_api.requests[0]["messages"][0]["content"] and
-              "app build" in
-              fake_api.requests[0]["messages"][0]["content"])
-        check("god-on prompt names the import contract",
-              "from 'sevyn-host'" in
+              "app apply" in
               fake_api.requests[0]["messages"][0]["content"] and
-              "from 'sevyn-renderer'" in
-              fake_api.requests[0]["messages"][0]["content"] and
-              "Never import from 'react-native'" in
+              "append:true" in
               fake_api.requests[0]["messages"][0]["content"])
-        check("exec tool description names app build",
-              any("app build" in t["function"]["description"]
+        check("god-on prompt names the RN import contract",
+              "from 'react-native'" in
+              fake_api.requests[0]["messages"][0]["content"] and
+              "AppRegistry.runApplication" in
+              fake_api.requests[0]["messages"][0]["content"] and
+              "Never import from 'sevyn-host'" in
+              fake_api.requests[0]["messages"][0]["content"])
+        check("exec tool description names app apply",
+              any("app apply" in t["function"]["description"]
                   for t in fake_api.requests[0].get("tools", [])
                   if t["function"]["name"] == "exec"),
               str([t["function"]["name"]
@@ -1585,17 +1607,88 @@ def main():
         check("index written under the new workspace",
               (ws / "index.tsx").exists() and
               (ws / "index.tsx").read_text() == index)
-        check("fake CLI saw app build with --out",
+        check("fake CLI saw app create + app apply",
               cli_calls.exists() and
-              ("app build " + str(ws) + " --out " + bundle_path)
-              in cli_calls.read_text(),
+              ("app create " + str(ws)) in cli_calls.read_text() and
+              ("app apply " + str(ws)) in cli_calls.read_text(),
               cli_calls.read_text() if cli_calls.exists()
               else "(none)")
-        check("INSTALL reached appd",
-              wait_recorded(fake_appd, "INSTALL " + bundle_path))
+        check("app apply proof reached the model",
+              len(fake_api.requests) >= 6 and
+              "installed=1" in json.dumps(fake_api.requests[5]) and
+              "launched=1" in json.dumps(fake_api.requests[5]))
         check("god off at the end of §14m", set_god(False))
         check("STATUS god_mode=off at the end of §14m",
               "god_mode=off" in god_status())
+
+        # 14m-c. Custom dock (2026-12-18): the god-on prompt routes
+        #      dock requests to the shell-component verbs (never
+        #      app build/install/launch), and the RESULT detail
+        #      carries the verb's real output — installed=1
+        #      enabled=1 on success, the actual error line on
+        #      failure — so the model reports proof, not excuses.
+        check("god on (§14m-c)", set_god(True))
+        if cli_calls.exists():
+            cli_calls.unlink()
+        fake_api.set_scenario([
+            resp_tool_calls([("call_1", "exec",
+                              {"args": "shell component create "
+                               "/data/ai/apps/my-dock --slot dock"})]),
+            resp_tool_calls([("call_2", "exec",
+                              {"args": "shell component apply "
+                               "/data/ai/apps/my-dock"})]),
+            resp_no_tools()])
+        fake_api.requests.clear()
+        c.send("SESSION build me a modern dock with my current apps")
+        reply = c.readline()
+        check("SESSION custom dock, god on -> allowed=2",
+              reply == "OK backend=muse-ai allowed=2 denied=0 "
+              "failed=0", reply)
+        prompt = fake_api.requests[0]["messages"][0]["content"]
+        check("god-on prompt routes dock to shell components",
+              "Shell components are NOT apps" in prompt and
+              "shell component create" in prompt and
+              "shell component apply" in prompt and
+              "never hard-code app names" in prompt and
+              "installed=1" in prompt)
+        check("god-on prompt forbids invented excuses",
+              "Never invent a reason" in prompt)
+        check("exec tool description names shell component apply",
+              any("shell component apply" in
+                  t["function"]["description"]
+                  for t in fake_api.requests[0].get("tools", [])
+                  if t["function"]["name"] == "exec"))
+        check("apply RESULT proof reached the model",
+              len(fake_api.requests) >= 3 and
+              "installed=1" in json.dumps(fake_api.requests[2]) and
+              "enabled=1" in json.dumps(fake_api.requests[2]),
+              json.dumps(fake_api.requests[2])[:300]
+              if len(fake_api.requests) >= 3 else "(no 3rd request)")
+        check("fake CLI saw create + apply, no app build",
+              cli_calls.exists() and
+              "shell component create" in cli_calls.read_text() and
+              "shell component apply" in cli_calls.read_text() and
+              "app build" not in cli_calls.read_text(),
+              cli_calls.read_text() if cli_calls.exists()
+              else "(none)")
+        # A failing build: the real stderr reason reaches the model.
+        fake_api.set_scenario([
+            resp_tool_calls([("call_1", "exec",
+                              {"args": "app build "
+                               "/data/ai/apps/broken"})]),
+            resp_no_tools()])
+        fake_api.requests.clear()
+        c.send("SESSION build the broken app")
+        reply = c.readline()
+        check("SESSION failing build -> failed=1",
+              reply == "OK backend=muse-ai allowed=0 denied=0 "
+              "failed=1", reply)
+        check("real build error reached the model",
+              len(fake_api.requests) >= 2 and
+              "kind must be app" in json.dumps(fake_api.requests[1]),
+              json.dumps(fake_api.requests[1])[:300]
+              if len(fake_api.requests) >= 2 else "(no 2nd request)")
+        check("god off at the end of §14m-c", set_god(False))
 
         # 14n. The second + third AIs (P9f): ChatGPT (openai-ai)
         #      and Gemini (gemini-ai) plug into the same connector
@@ -2551,17 +2644,21 @@ def main():
         check("SELECT muse-ai ok (progress)",
               c.readline() == "OK selected muse-ai")
         fake_api.set_scenario([
-            resp_tool_calls([("call_1", "write",
+            resp_tool_calls([("call_1", "exec",
+                              {"args": "app create " + str(ws) +
+                               ' --name "Tic Tac Toe"'})]),
+            resp_tool_calls([("call_2", "write",
                               {"path": manifest_path,
                                "content": manifest})]),
-            resp_tool_calls([("call_2", "write",
+            resp_tool_calls([("call_3", "write",
                               {"path": index_path,
-                               "content": index})]),
-            resp_tool_calls([("call_3", "exec",
-                              {"args": "app build " + str(ws) +
-                               " --out " + bundle_path})]),
-            resp_tool_calls([("call_4", "install",
-                              {"path": bundle_path})]),
+                               "content": index_a})]),
+            resp_tool_calls([("call_4", "write",
+                              {"path": index_path,
+                               "content": index_b,
+                               "append": True})]),
+            resp_tool_calls([("call_5", "exec",
+                              {"args": "app apply " + str(ws)})]),
             resp_no_tools()])
         if cli_calls.exists():
             cli_calls.unlink()
@@ -2581,9 +2678,9 @@ def main():
               progress == [
                   "PROGRESS writing tictactoe manifest.json",
                   "PROGRESS writing tictactoe index.tsx",
+                  "PROGRESS writing tictactoe index.tsx",
                   "PROGRESS building tictactoe",
                   "PROGRESS built tictactoe",
-                  "PROGRESS installing tictactoe",
                   "PROGRESS installed tictactoe",
                   "PROGRESS appname Tic Tac Toe",
                   "PROGRESS appversion 1.0.0",
@@ -2591,21 +2688,19 @@ def main():
                   "PROGRESS appglyph X",
               ],
               str(progress))
-        check("CHAT build -> final OK allowed=4 + TEXT",
-              final == "OK backend=muse-ai allowed=4 denied=0 "
+        check("CHAT build -> final OK allowed=5 + TEXT",
+              final == "OK backend=muse-ai allowed=5 denied=0 "
                        "failed=0 text=done",
               str(final))
         check("CHAT build wrote the manifest + index",
               (ws / "manifest.json").read_text() == manifest and
               (ws / "index.tsx").read_text() == index)
-        check("CHAT build ran app build via the CLI",
+        check("CHAT build ran app create + app apply via the CLI",
               cli_calls.exists() and
-              ("app build " + str(ws) + " --out " + bundle_path)
-              in cli_calls.read_text(),
+              ("app create " + str(ws)) in cli_calls.read_text() and
+              ("app apply " + str(ws)) in cli_calls.read_text(),
               cli_calls.read_text() if cli_calls.exists()
               else "(none)")
-        check("CHAT build INSTALL reached appd",
-              wait_recorded(fake_appd, "INSTALL " + bundle_path))
         c.send(f"CHAT END {chat_id}")
         check("CHAT END ok (progress)",
               c.readline() == f"OK chat ended {chat_id}")
@@ -2614,17 +2709,21 @@ def main():
         #      over `sevyn ai chat` — the CLI prints the PROGRESS
         #      lines as they arrive, then the final line.
         fake_api.set_scenario([
-            resp_tool_calls([("call_1", "write",
+            resp_tool_calls([("call_1", "exec",
+                              {"args": "app create " + str(ws) +
+                               ' --name "Tic Tac Toe"'})]),
+            resp_tool_calls([("call_2", "write",
                               {"path": manifest_path,
                                "content": manifest})]),
-            resp_tool_calls([("call_2", "write",
+            resp_tool_calls([("call_3", "write",
                               {"path": index_path,
-                               "content": index})]),
-            resp_tool_calls([("call_3", "exec",
-                              {"args": "app build " + str(ws) +
-                               " --out " + bundle_path})]),
-            resp_tool_calls([("call_4", "install",
-                              {"path": bundle_path})]),
+                               "content": index_a})]),
+            resp_tool_calls([("call_4", "write",
+                              {"path": index_path,
+                               "content": index_b,
+                               "append": True})]),
+            resp_tool_calls([("call_5", "exec",
+                              {"args": "app apply " + str(ws)})]),
             resp_no_tools()])
         if cli_calls.exists():
             cli_calls.unlink()
@@ -2644,9 +2743,9 @@ def main():
               turn_lines[:10] == [
                   "PROGRESS writing tictactoe manifest.json",
                   "PROGRESS writing tictactoe index.tsx",
+                  "PROGRESS writing tictactoe index.tsx",
                   "PROGRESS building tictactoe",
                   "PROGRESS built tictactoe",
-                  "PROGRESS installing tictactoe",
                   "PROGRESS installed tictactoe",
                   "PROGRESS appname Tic Tac Toe",
                   "PROGRESS appversion 1.0.0",
@@ -2656,7 +2755,7 @@ def main():
               cli_turn.stdout)
         check("sevyn ai chat build ends with the final TEXT",
               len(turn_lines) == 11 and
-              turn_lines[10] == "backend=muse-ai allowed=4 denied=0 "
+              turn_lines[10] == "backend=muse-ai allowed=5 denied=0 "
                                 "failed=0 text=done",
               cli_turn.stdout)
         check("sevyn ai chat build exits 0 (cli progress)",
