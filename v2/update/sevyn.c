@@ -686,6 +686,19 @@ static void print_usage(FILE *f)
             "                              metro bundles against the real\n"
             "                              react-native package, esbuild\n"
             "                              (default) against the shim\n"
+            "  sevyn app keygen [--key <path>]\n"
+            "                              create your developer signing\n"
+            "                              key (default ~/.sevyn/\n"
+            "                              developer-key.json, mode 0600;\n"
+            "                              refuses to overwrite — back it\n"
+            "                              up: losing it means you cannot\n"
+            "                              update your published apps)\n"
+            "  sevyn app sign <bundle> [--key <path>] [--out <path>]\n"
+            "                              sign a .sevyn bundle with your\n"
+            "                              developer key (signature v2:\n"
+            "                              covers the whole manifest and\n"
+            "                              every file; required for shell\n"
+            "                              components and Store updates)\n"
             "  sevyn app install <bundle>\n"
             "                              install a .sevyn bundle (hands\n"
             "                              it to appd; the loader checks\n"
@@ -1276,7 +1289,7 @@ static int cmd_shell_component(int argc,char **argv){
    fwrite(text,1,brace-text,f);
    fprintf(f,",\n  \"kind\": \"shell-component\",\n  \"slot\": \"%s\",\n  \"permissions\": [\"status.read\", \"cli.exec\"]\n}\n",slot);
    fclose(f);free(text);
-   printf("shell component scaffolded for slot %s (sign the bundle before install; self-signed allowed)\n",slot);return 0;}
+   printf("shell component scaffolded for slot %s (sign the bundle before install: sevyn app keygen once, then sevyn app sign <bundle>; self-signed allowed)\n",slot);return 0;}
  return usage();
 }
 
@@ -18929,6 +18942,89 @@ static int cmd_app_build(int argc, char **argv)
     return 1;
 }
 
+/* `sevyn app keygen [--key <path>]` and
+ * `sevyn app sign <bundle> [--key <path>] [--out <path>]`: developer
+ * bundle signing (signature v2, v2/app-build/SIGNING.md). The real
+ * work lives in v2/app-build/sign-bundle.mjs (zero-dependency Node:
+ * Ed25519 + zip); these verbs run it under the staged node exactly
+ * like `sevyn app build` (SEVYN_NODE override; SEVYN_SIGN_SCRIPT
+ * overrides the script path) and propagate its exit code. Arguments
+ * are shape-checked here so a typo gets usage, then passed through
+ * verbatim. */
+#define APP_SIGN_SCRIPT "/usr/share/sevyn/app-build/sign-bundle.mjs"
+
+static int cmd_app_sign_tool(int argc, char **argv)
+{
+    /* argv: sevyn app <keygen|sign> ... */
+    int is_sign = strcmp(argv[2], "sign") == 0;
+    int i = 3;
+    if (is_sign) {
+        if (argc < 4 || argv[3][0] == '-')
+            return usage();
+        i = 4;
+    }
+    for (; i < argc; i++) {
+        if ((strcmp(argv[i], "--key") == 0 ||
+             (is_sign && strcmp(argv[i], "--out") == 0)) &&
+            i + 1 < argc) {
+            i++;
+        } else {
+            return usage();
+        }
+    }
+    const char *node = getenv("SEVYN_NODE");
+    if (!node || !*node)
+        node = APP_BUILD_NODE;
+    const char *script = getenv("SEVYN_SIGN_SCRIPT");
+    if (!script || !*script)
+        script = APP_SIGN_SCRIPT;
+    struct stat st;
+    if (stat(node, &st) != 0) {
+        fprintf(stderr,
+                "error: app signing toolchain is not installed (no %s "
+                "— update to a newer image)\n",
+                node);
+        return 1;
+    }
+    if (stat(script, &st) != 0) {
+        fprintf(stderr,
+                "error: app signing script is not installed (no %s — "
+                "update to a newer image)\n",
+                script);
+        return 1;
+    }
+    const char **args =
+        (const char **)calloc((size_t)argc + 1, sizeof(*args));
+    if (!args)
+        return 1;
+    int n = 0;
+    args[n++] = node;
+    args[n++] = script;
+    for (int j = 2; j < argc; j++)
+        args[n++] = argv[j];
+    args[n] = NULL;
+    pid_t pid = fork();
+    if (pid < 0) {
+        fprintf(stderr, "error: cannot fork for app signing\n");
+        free(args);
+        return 1;
+    }
+    if (pid == 0) {
+        execv(node, (char *const *)args);
+        fprintf(stderr, "error: cannot exec %s\n", node);
+        _exit(1);
+    }
+    free(args);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR)
+            return 1;
+    }
+    if (WIFEXITED(status))
+        return WEXITSTATUS(status);
+    return 1;
+}
+
 /* `sevyn app install <bundle>` hands the bundle to appd's INSTALL
  * verb over /run/sevyn-apps.sock (SEVYN_APPS_SOCK override) and
  * prints the daemon's reply. The loader does the real work — the
@@ -20321,6 +20417,9 @@ static int cmd_app(int argc, char **argv)
         return usage();
     if (strcmp(argv[2], "build") == 0)
         return cmd_app_build(argc, argv);
+    if (strcmp(argv[2], "keygen") == 0 ||
+        strcmp(argv[2], "sign") == 0)
+        return cmd_app_sign_tool(argc, argv);
     if (strcmp(argv[2], "install") == 0)
         return cmd_app_install(argc, argv);
     if (strcmp(argv[2], "uninstall") == 0)

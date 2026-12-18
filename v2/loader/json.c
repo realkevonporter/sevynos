@@ -540,3 +540,145 @@ char *json_escape(const char *s)
     out[len] = '\0';
     return out;
 }
+
+/* --- canonical serialization (bundle signature v2) --- */
+
+typedef struct {
+    char *buf;
+    size_t len;
+    size_t cap;
+    int failed;
+} canon_t;
+
+static void canon_put(canon_t *c, const char *s, size_t n)
+{
+    if (c->failed)
+        return;
+    if (c->len + n + 1 > c->cap) {
+        size_t ncap = c->cap ? c->cap * 2 : 256;
+        while (ncap < c->len + n + 1)
+            ncap *= 2;
+        char *nb = (char *)realloc(c->buf, ncap);
+        if (!nb) {
+            c->failed = 1;
+            return;
+        }
+        c->buf = nb;
+        c->cap = ncap;
+    }
+    memcpy(c->buf + c->len, s, n);
+    c->len += n;
+    c->buf[c->len] = '\0';
+}
+
+static void canon_puts(canon_t *c, const char *s)
+{
+    canon_put(c, s, strlen(s));
+}
+
+/* Keys are UTF-8 byte strings; strcmp gives UTF-8 byte order, which
+ * is code-point order. The Node/Python signers sort the same way. */
+static int canon_key_cmp(const void *a, const void *b)
+{
+    const char *const *ka = (const char *const *)a;
+    const char *const *kb = (const char *const *)b;
+    return strcmp(*ka, *kb);
+}
+
+static void canon_value(canon_t *c, const jval_t *v, const char *exclude_key)
+{
+    if (c->failed || !v) {
+        c->failed = 1;
+        return;
+    }
+    switch (v->type) {
+    case J_NULL:
+        canon_puts(c, "null");
+        return;
+    case J_BOOL:
+        canon_puts(c, v->boolean ? "true" : "false");
+        return;
+    case J_NUM:
+        /* Verbatim lexeme: 1.0, 1e2 and a 30-digit integer all
+         * round-trip exactly as written in the manifest. */
+        if (!v->numraw) {
+            c->failed = 1;
+            return;
+        }
+        canon_puts(c, v->numraw);
+        return;
+    case J_STR: {
+        char *esc = json_escape(v->string ? v->string : "");
+        if (!esc) {
+            c->failed = 1;
+            return;
+        }
+        canon_puts(c, "\"");
+        canon_puts(c, esc);
+        canon_puts(c, "\"");
+        free(esc);
+        return;
+    }
+    case J_ARR:
+        canon_puts(c, "[");
+        for (size_t i = 0; i < v->len; i++) {
+            if (i)
+                canon_puts(c, ",");
+            canon_value(c, v->items[i], NULL);
+        }
+        canon_puts(c, "]");
+        return;
+    case J_OBJ: {
+        /* Sort an index of the keys (excluding exclude_key at this
+         * level only), then emit in sorted order. Duplicate keys
+         * cannot occur: the parser rejects them. */
+        const char **keys =
+            (const char **)calloc(v->len ? v->len : 1, sizeof(*keys));
+        if (!keys) {
+            c->failed = 1;
+            return;
+        }
+        size_t n = 0;
+        for (size_t i = 0; i < v->len; i++) {
+            if (exclude_key && strcmp(v->keys[i], exclude_key) == 0)
+                continue;
+            keys[n++] = v->keys[i];
+        }
+        qsort(keys, n, sizeof(*keys), canon_key_cmp);
+        canon_puts(c, "{");
+        for (size_t i = 0; i < n; i++) {
+            if (i)
+                canon_puts(c, ",");
+            char *esc = json_escape(keys[i]);
+            if (!esc) {
+                c->failed = 1;
+                free(keys);
+                return;
+            }
+            canon_puts(c, "\"");
+            canon_puts(c, esc);
+            canon_puts(c, "\":");
+            free(esc);
+            canon_value(c, json_obj_get(v, keys[i]), NULL);
+        }
+        canon_puts(c, "}");
+        free(keys);
+        return;
+    }
+    }
+    c->failed = 1;
+}
+
+char *json_canonical_excluding(const jval_t *v, const char *exclude_key)
+{
+    canon_t c;
+    memset(&c, 0, sizeof(c));
+    canon_value(&c, v, exclude_key);
+    if (c.failed) {
+        free(c.buf);
+        return NULL;
+    }
+    if (!c.buf)
+        return strdup("");
+    return c.buf;
+}

@@ -238,15 +238,62 @@ def gen_keypair(tmp: Path):
     return priv, pub
 
 
-def sign_bundle(sign_bin: Path, priv: Path, pub: bytes, manifest: dict) -> dict:
+def canonical_json(value) -> str:
+    """Canonical JSON for signature v2 (v2/app-build/SIGNING.md):
+    object keys sorted recursively (code-point order = UTF-8 byte
+    order), compact, JSON.stringify string escaping, numbers as
+    written. Must stay byte-identical to json_canonical_excluding
+    in v2/loader/json.c and canonicalJSON in
+    v2/app-build/sign-bundle.mjs. Manifests built here hold only
+    str/bool/int/list/dict, so int formatting is the whole number
+    story (repr for float matches json.dumps if one ever appears).
+    """
+    if value is None:
+        return "null"
+    if value is True:
+        return "true"
+    if value is False:
+        return "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        return repr(value)
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, list):
+        return "[" + ",".join(canonical_json(v) for v in value) + "]"
+    if isinstance(value, dict):
+        return "{" + ",".join(
+            json.dumps(k, ensure_ascii=False) + ":" +
+            canonical_json(value[k]) for k in sorted(value)) + "}"
+    raise TypeError(f"cannot canonicalize {type(value)}")
+
+
+def sign_bundle(sign_bin: Path, priv: Path, pub: bytes, manifest: dict,
+                hbc: bytes, assets=None) -> dict:
+    """Signature v2: covers the canonical manifest (without the
+    signature) and every bundle file except manifest.json. The file
+    set must match write_bundle exactly: app.hbc, assets/icon.txt
+    (the app name + newline), plus any extra assets."""
     key_id = sha256_hex(pub)[:16]
-    signed = (f"sevyn-bundle-v1\n{manifest['id']}\n{manifest['version']}\n"
-              f"{manifest['bundleHash']}\n").encode()
-    sig = subprocess.run([str(sign_bin), str(priv)], input=signed,
+    files = {
+        "app.hbc": sha256_hex(hbc),
+        "assets/icon.txt": sha256_hex(
+            (manifest["name"] + "\n").encode()),
+    }
+    for arcname, data in (assets or {}).items():
+        files[arcname] = sha256_hex(data)
+    files = dict(sorted(files.items()))
+    unsigned = {k: v for k, v in manifest.items() if k != "signature"}
+    signed_text = "sevyn-bundle-v2\n" + canonical_json(unsigned) + "\n"
+    for path, digest in files.items():
+        signed_text += f"{path}\n{digest}\n"
+    sig = subprocess.run([str(sign_bin), str(priv)],
+                         input=signed_text.encode(),
                          capture_output=True, check=True).stdout
     assert len(sig) == 64, f"bad signature length {len(sig)}"
-    return {"algorithm": "ed25519", "keyId": key_id,
-            "publicKey": b64(pub), "value": b64(sig)}
+    return {"algorithm": "ed25519", "version": 2, "keyId": key_id,
+            "publicKey": b64(pub), "value": b64(sig), "files": files}
 
 
 def write_bundle(out_path: Path, manifest: dict, hbc: bytes, assets=None):
@@ -440,7 +487,7 @@ def main():
                 manifest["binary"] = ov["binary"]
             if ov.get("sign"):
                 manifest["signature"] = sign_bundle(
-                    sign_bin, priv, pub, manifest)
+                    sign_bin, priv, pub, manifest, app_hbc)
             write_bundle(out_dir / f"{app['id']}.sevyn", manifest, app_hbc)
             signed = "signed" if ov.get("sign") else "unsigned"
             native = (f", native={manifest['binary']}"
@@ -611,7 +658,7 @@ def main():
                 "bundleHash": sha256_hex(hbc),
             }
             badsystem["signature"] = sign_bundle(
-                sign_bin, bad_priv, bad_pub, badsystem)
+                sign_bin, bad_priv, bad_pub, badsystem, hbc)
             write_bundle(test_dir / "badsystem.sevyn", badsystem, hbc)
             print("  badsystem.sevyn (test fixture, untrusted system)")
     finally:

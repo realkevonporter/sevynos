@@ -233,13 +233,41 @@ def main():
         if window is not None:
             manifest["window"] = window
         if sign:
-            signed = (f"sevyn-bundle-v1\n{app_id}\n{version}\n"
-                      f"{manifest['bundleHash']}\n").encode()
-            sig = subprocess.run([str(sign_bin), str(priv)], input=signed,
+            # Signature v2 (v2/app-build/SIGNING.md): canonical
+            # manifest without signature + every file's hash. The
+            # bundle holds only app.hbc besides the manifest.
+            import hashlib as _hl
+
+            def canonical(value):
+                if value is None:
+                    return "null"
+                if value is True:
+                    return "true"
+                if value is False:
+                    return "false"
+                if isinstance(value, int):
+                    return str(value)
+                if isinstance(value, float):
+                    return repr(value)
+                if isinstance(value, str):
+                    return json.dumps(value, ensure_ascii=False)
+                if isinstance(value, list):
+                    return "[" + ",".join(
+                        canonical(v) for v in value) + "]"
+                return "{" + ",".join(
+                    json.dumps(k, ensure_ascii=False) + ":" +
+                    canonical(value[k]) for k in sorted(value)) + "}"
+
+            files = {"app.hbc": _hl.sha256(entry).hexdigest()}
+            text = ("sevyn-bundle-v2\n" + canonical(manifest) + "\n"
+                    + f"app.hbc\n{files['app.hbc']}\n")
+            sig = subprocess.run([str(sign_bin), str(priv)],
+                                 input=text.encode(),
                                  capture_output=True, check=True).stdout
             manifest["signature"] = {
-                "algorithm": "ed25519", "keyId": key_id,
-                "publicKey": b64(pub), "value": b64(sig)}
+                "algorithm": "ed25519", "version": 2, "keyId": key_id,
+                "publicKey": b64(pub), "value": b64(sig),
+                "files": files}
         with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as z:
             z.writestr("manifest.json", json.dumps(manifest))
             z.writestr("app.hbc", entry)

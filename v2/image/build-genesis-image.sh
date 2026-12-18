@@ -1663,6 +1663,9 @@ mkdir -p "$STAGE/usr/share/sevyn/app-build/vendor"
 cp "$BUILD_TMP/hermes-cli/hermesc" "$STAGE/usr/share/sevyn/app-build/hermesc"
 chmod 0755 "$STAGE/usr/share/sevyn/app-build/hermesc"
 cp "$ROOT/app-build/build-user-app.mjs" "$STAGE/usr/share/sevyn/app-build/"
+# Bundle signing (signature v2): `sevyn app keygen` / `sevyn app sign`
+# delegate to this zero-dependency script under the staged node.
+cp "$ROOT/app-build/sign-bundle.mjs" "$STAGE/usr/share/sevyn/app-build/"
 cp "$ROOT/app-build/build-metro.mjs" "$ROOT/app-build/metro.config.js" "$ROOT/app-build/babel.config.js" "$ROOT/app-build/env.js" "$STAGE/usr/share/sevyn/app-build/"
 cp "$ROOT/app-build/react-native.js" "$ROOT/app-build/shell-sdk.js" "$STAGE/usr/share/sevyn/app-build/"
 cp "$ROOT/app-build/stubs/stub-reanimated.js" "$ROOT/app-build/stubs/stub-gesture-handler.js" "$ROOT/app-build/stubs/stub-safe-area.js" "$ROOT/app-build/stubs/stub-screens.js" "$ROOT/app-build/stubs/stub-vector-icons.js" "$ROOT/app-build/stubs/stub-empty.js" "$ROOT/app-build/stubs/stub-turbo-module-registry.js" "$ROOT/app-build/stubs/stub-renderer-proxy.js" "$ROOT/app-build/stubs/stub-native-module.js" "$STAGE/usr/share/sevyn/app-build/stubs/"
@@ -1721,6 +1724,7 @@ find "$NM_STAGE" -type f -name '*.md' -delete
 find "$NM_STAGE" -type f -name '*.d.ts' -delete
 [ ! -d "$VENDOR_STAGE/ReactCommon" ] || { echo "error: vendor prune did not run" >&2; exit 1; }
 [ -x "$STAGE/usr/share/sevyn/app-build/hermesc" ] || { echo "error: staged hermesc not executable" >&2; exit 1; }
+[ -f "$STAGE/usr/share/sevyn/app-build/sign-bundle.mjs" ] || { echo "error: staged sign-bundle.mjs missing" >&2; exit 1; }
 [ -f "$STAGE/usr/share/sevyn/app-build/vendor/react-native-0.88/package.json" ] || { echo "error: staged RN vendor tree missing" >&2; exit 1; }
 echo "app-build toolchain staged ($(du -sh "$STAGE/usr/share/sevyn/app-build" | cut -f1))"
 
