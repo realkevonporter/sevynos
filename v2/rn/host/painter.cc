@@ -1805,28 +1805,72 @@ void Painter::blitRgba(const uint8_t* rgba, int iw, int ih,
         continue;
       float sx = srcX + (lx - op.x) / op.w * srcW - 0.5f;
       float sy = srcY + (ly - op.y) / op.h * srcH - 0.5f;
-      int ix = (int)floorf(sx);
-      int iy = (int)floorf(sy);
-      float fx = sx - (float)ix;
-      float fy = sy - (float)iy;
-      const uint8_t* ps[4] = {texel(ix, iy), texel(ix + 1, iy),
-                              texel(ix, iy + 1), texel(ix + 1, iy + 1)};
-      float ws[4] = {(1 - fx) * (1 - fy), fx * (1 - fy), (1 - fx) * fy,
-                     fx * fy};
       float a = 0, r = 0, g = 0, b = 0;
-      for (int k = 0; k < 4; k++) {
-        float pa = ps[k][3] / 255.0f;
-        a += ws[k] * pa;
-        r += ws[k] * ps[k][0] * pa;
-        g += ws[k] * ps[k][1] * pa;
-        b += ws[k] * ps[k][2] * pa;
+      // Minification AA: one destination pixel covers footX x footY
+      // source texels (a 256px icon in a 56px dock tile covers
+      // ~4.6). Point/bilinear sampling there aliases — detail
+      // crunches and shimmers while magnifying. Integrate the
+      // footprint area (premultiplied) instead; sub-sample stride
+      // caps the cost at 8x8 taps for huge photos.
+      float invScale = inv.scale();
+      float footX = srcW / op.w * invScale;
+      float footY = srcH / op.h * invScale;
+      if (footX > 1.25f || footY > 1.25f) {
+        float xLo = sx + 0.5f - footX / 2, xHi = sx + 0.5f + footX / 2;
+        float yLo = sy + 0.5f - footY / 2, yHi = sy + 0.5f + footY / 2;
+        int stepX = std::max(1, (int)ceilf(footX / 8.0f));
+        int stepY = std::max(1, (int)ceilf(footY / 8.0f));
+        float wSum = 0;
+        for (int iy = (int)floorf(yLo); iy < (int)ceilf(yHi); iy += stepY) {
+          float wy = std::min(yHi, iy + (float)stepY) -
+                     std::max(yLo, (float)iy);
+          if (wy <= 0)
+            continue;
+          for (int ix = (int)floorf(xLo); ix < (int)ceilf(xHi);
+               ix += stepX) {
+            float wx = std::min(xHi, ix + (float)stepX) -
+                       std::max(xLo, (float)ix);
+            if (wx <= 0)
+              continue;
+            const uint8_t* px = texel(ix, iy);
+            float w = wx * wy;
+            float pa = px[3] / 255.0f;
+            wSum += w;
+            a += w * pa;
+            r += w * px[0] * pa;
+            g += w * px[1] * pa;
+            b += w * px[2] * pa;
+          }
+        }
+        if (wSum > 0) {
+          a /= wSum;
+          r /= wSum;
+          g /= wSum;
+          b /= wSum;
+        }
+      } else {
+        int ix = (int)floorf(sx);
+        int iy = (int)floorf(sy);
+        float fx = sx - (float)ix;
+        float fy = sy - (float)iy;
+        const uint8_t* ps[4] = {texel(ix, iy), texel(ix + 1, iy),
+                                texel(ix, iy + 1), texel(ix + 1, iy + 1)};
+        float ws[4] = {(1 - fx) * (1 - fy), fx * (1 - fy),
+                       (1 - fx) * fy, fx * fy};
+        for (int k = 0; k < 4; k++) {
+          float pa = ps[k][3] / 255.0f;
+          a += ws[k] * pa;
+          r += ws[k] * ps[k][0] * pa;
+          g += ws[k] * ps[k][1] * pa;
+          b += ws[k] * ps[k][2] * pa;
+        }
       }
       if (a <= 0.001f)
         continue;
-      uint8_t cr = (uint8_t)std::min(255.0f, r / a);
-      uint8_t cg = (uint8_t)std::min(255.0f, g / a);
-      uint8_t cb = (uint8_t)std::min(255.0f, b / a);
-      uint8_t ca = (uint8_t)(a * 255.0f * op.opacity);
+      uint8_t cr = (uint8_t)std::min(255.0f, r / a + 0.5f);
+      uint8_t cg = (uint8_t)std::min(255.0f, g / a + 0.5f);
+      uint8_t cb = (uint8_t)std::min(255.0f, b / a + 0.5f);
+      uint8_t ca = (uint8_t)std::min(255.0f, a * 255.0f * op.opacity + 0.5f);
       uint32_t color = ((uint32_t)cr << 24) | ((uint32_t)cg << 16) |
                        ((uint32_t)cb << 8) | ca;
       // borderRadius on the Image (op.radius): mask the blit to

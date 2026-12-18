@@ -261,6 +261,17 @@ jobs:
           v2/rn/host/common.cc v2/rn/host/test-painter-blur.cc
           $(pkg-config --libs freetype2 libpng) -lpthread &&
           /tmp/test-painter-blur
+      # Image minification AA (2026-12-18): 256px icon at 56px dock
+      # tile must area-average, not speckle.
+      - name: Compile + run the painter downscale test (CPU pixels)
+        run: >-
+          g++ -O2 -std=c++17 -Wall -Wextra -I v2/rn/host
+          $(pkg-config --cflags freetype2 libpng)
+          -o /tmp/test-painter-downscale
+          v2/rn/host/painter.cc v2/rn/host/font-registry.cc
+          v2/rn/host/common.cc v2/rn/host/test-painter-downscale.cc
+          $(pkg-config --libs freetype2 libpng) -lpthread &&
+          /tmp/test-painter-downscale
       - name: Compile + run the presenter gradient test (GPU pixels)
         run: >-
           g++ -O2 -std=c++17 -Wall -Wextra -DSEVYN_HAVE_EGL=1
