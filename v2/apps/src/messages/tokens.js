@@ -312,8 +312,8 @@ const tokens = {
   },
   topbar: {
     glass: {
-      edge: { dark: "#ffffff14", light: "#00000014" },
-      fill: { dark: "#ffffff1f", light: "#ffffffb3" },
+      edge: { dark: "#ffffff0d", light: "#00000014" },
+      fill: { dark: "#ffffff12", light: "#ffffff85" },
       highlight: { dark: "#ffffff40", light: "#ffffff" },
       shade: { dark: "#00000033", light: "#00000033" },
     },

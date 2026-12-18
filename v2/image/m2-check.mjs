@@ -14,9 +14,9 @@
 //   1. The image boots and the shell mounts (SEVYNOS_M2_READY on serial).
 //   2. The shell surface is on screen: top bar, main area, and dock
 //      colours are all present in the first screendump. The dock is
-//      a floating glass pill — its interior reads (52,54,59): the
-//      edge ring (#ffffff14) paints under the pill too, then the
-//      pill's own #ffffff1f fill composites over it — over the
+//      a floating glass pill — its interior reads (34,36,43): the
+//      edge ring (#ffffff0d) paints under the pill too, then the
+//      pill's own #ffffff12 fill composites over it — over the
 //      default wallpaper's flat base #06080F (the auras do not
 //      reach the dock band). That glass,
 //      not the old #101014 bar, is the settled signal.
@@ -443,12 +443,12 @@ async function main() {
       await sleep(1000);
       continue;
     }
-    // Top bar glass (52,54,59) — polish surface (c): the bar mirrors
-    // the dock's two-layer glass (ring #ffffff14 under fill #ffffff1f),
-    // so its fill reads the dock pill's (52,54,59); dock glass (52,54,59)
+    // Top bar glass (34,36,43) — polish surface (c): the bar mirrors
+    // the dock's two-layer glass (ring #ffffff0d under fill #ffffff12),
+    // so its fill reads the dock pill's (34,36,43); dock glass (34,36,43)
     // — the pill
-    // interior: the edge ring's #ffffff14 paints under the pill,
-    // then the pill's own #ffffff1f fill composites over it, over
+    // interior: the edge ring's #ffffff0d paints under the pill,
+    // then the pill's own #ffffff12 fill composites over it, over
     // the default wallpaper's flat base #06080F (the auras do not
     // reach the dock band).
     // (No true backdrop blur: the painter only sees its own surface,
@@ -456,8 +456,8 @@ async function main() {
     // what's behind.) The band is the bottom 128px of the frame —
     // the pill sits at the bottom with an 8px margin, so this holds
     // at any surface size (CI runs at 1280x800, not 1024x768).
-    topBar = countColor(img, 52, 54, 59, 10, { x0: 0, y0: 0, x1: img.width, y1: 32 });
-    dockBg = countColor(img, 52, 54, 59, 10, {
+    topBar = countColor(img, 34, 36, 43, 10, { x0: 0, y0: 0, x1: img.width, y1: 32 });
+    dockBg = countColor(img, 34, 36, 43, 10, {
       x0: 0,
       y0: img.height - 128,
       x1: img.width,
@@ -489,10 +489,10 @@ async function main() {
   // available width by the app count (mirrors Dock.tsx).
   const restingTileSize = (n, surfaceWidth) => {
     const cap = surfaceWidth - 2 * 24;
-    const fixed = 2 * 8 + (n - 1) * 8;
+    const fixed = 2 * 12 + (n - 1) * 14;
     return Math.max(40, Math.min(64, Math.floor((cap - fixed) / n)));
   };
-  const restingPillWidth = (n, tile) => 2 * 8 + n * tile + (n - 1) * 8;
+  const restingPillWidth = (n, tile) => 2 * 12 + n * tile + (n - 1) * 14;
   const restingPillHeight = (tile) => 2 * 8 + tile + 4 + 6;
   const dockGeom = (n) => {
     const tile = restingTileSize(n, W);
@@ -510,25 +510,25 @@ async function main() {
   // left/right of the bottom band), and there is no scroll chevron
   // (#1f2937) in the pill's padding strips. The chevron count is
   // scoped to the strips (like m9), NOT the whole dock band: the
-  // pill's bottom shade now composites to (41,43,47) over the
+  // pill's bottom shade now composites to (27,28,34) over the
   // wallpaper, which falls within tolerance 10 of the chevron colour
   // and reads ~915px across the full band — the shade, not a chevron.
-  // Tile 0 sits at (pillX + 8, pillTop + 1 + 8); at 1280x800 with
+  // Tile 0 sits at (pillX + 12, pillTop + 1 + 8); at 1280x800 with
   // 15 tiles that is x104..168, y711..775.
   const tile0 = {
-    x0: g14.pillX + 8,
+    x0: g14.pillX + 12,
     y0: g14.pillTop + 1 + 8,
-    x1: g14.pillX + 8 + g14.tile,
+    x1: g14.pillX + 12 + g14.tile,
     y1: g14.pillTop + 1 + 8 + g14.tile,
   };
   const filesBlue = countColor(img, 59, 130, 246, 12, tile0);
-  const glassLeft = countColor(img, 52, 54, 59, 10, {
+  const glassLeft = countColor(img, 34, 36, 43, 10, {
     x0: 0,
     y0: dockBand.y0,
     x1: Math.max(0, g14.pillX - 8),
     y1: H,
   });
-  const glassRight = countColor(img, 52, 54, 59, 10, {
+  const glassRight = countColor(img, 34, 36, 43, 10, {
     x0: g14.pillX + g14.pillW + 8,
     y0: dockBand.y0,
     x1: W,
@@ -538,7 +538,7 @@ async function main() {
     countColor(img, 31, 41, 55, 10, {
       x0: g14.pillX,
       y0: g14.pillTop,
-      x1: g14.pillX + 8,
+      x1: g14.pillX + 12,
       y1: g14.pillTop + g14.pillH,
     }) +
     countColor(img, 31, 41, 55, 10, {
@@ -732,8 +732,8 @@ async function main() {
   // 7. Final frame still shows the shell, then clean poweroff.
   const shotFinal = join(OUT, "m2-shot-final.ppm");
   const imgFinal = await shot(qmp, shotFinal);
-  const fTop = countColor(imgFinal, 52, 54, 59, 10, { x0: 0, y0: 0, x1: W, y1: 32 });
-  const fDock = countColor(imgFinal, 52, 54, 59, 10, {
+  const fTop = countColor(imgFinal, 34, 36, 43, 10, { x0: 0, y0: 0, x1: W, y1: 32 });
+  const fDock = countColor(imgFinal, 34, 36, 43, 10, {
     x0: 0,
     y0: H - 128,
     x1: W,

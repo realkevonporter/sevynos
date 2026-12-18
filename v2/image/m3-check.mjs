@@ -468,19 +468,19 @@ async function main() {
       await sleep(1000);
       continue;
     }
-    // Top bar glass (52,54,59) — polish surface (c): the bar mirrors
-    // the dock's two-layer glass (ring #ffffff14 under fill #ffffff1f),
-    // so its fill reads the dock pill's (52,54,59); dock glass (52,54,59)
+    // Top bar glass (34,36,43) — polish surface (c): the bar mirrors
+    // the dock's two-layer glass (ring #ffffff0d under fill #ffffff12),
+    // so its fill reads the dock pill's (34,36,43); dock glass (34,36,43)
     // — the pill
-    // interior: the edge ring's #ffffff14 paints under the pill,
-    // then the pill's own #ffffff1f fill composites over it, over
+    // interior: the edge ring's #ffffff0d paints under the pill,
+    // then the pill's own #ffffff12 fill composites over it, over
     // the default wallpaper's flat base #06080F (the auras do not
     // reach the dock band). The
     // band is the bottom 128px of the frame — the pill sits at the
     // bottom with an 8px margin, so this holds at any surface size
     // (CI runs at 1280x800, not 1024x768).
-    topBar = countColor(img, 52, 54, 59, 10, { x0: 0, y0: 0, x1: img.width, y1: 32 });
-    dockBg = countColor(img, 52, 54, 59, 10, {
+    topBar = countColor(img, 34, 36, 43, 10, { x0: 0, y0: 0, x1: img.width, y1: 32 });
+    dockBg = countColor(img, 34, 36, 43, 10, {
       x0: 0,
       y0: img.height - 128,
       x1: img.width,
@@ -512,10 +512,10 @@ async function main() {
   // (mirrors Dock.tsx; magnification only widens under pointer).
   const restingTileSize = (n, surfaceWidth) => {
     const cap = surfaceWidth - 2 * 24;
-    const fixed = 2 * 8 + (n - 1) * 8;
+    const fixed = 2 * 12 + (n - 1) * 14;
     return Math.max(40, Math.min(56, Math.floor((cap - fixed) / n)));
   };
-  const restingPillWidth = (n, tile) => 2 * 8 + n * tile + (n - 1) * 8;
+  const restingPillWidth = (n, tile) => 2 * 12 + n * tile + (n - 1) * 14;
   const restingPillHeight = (tile) => 2 * 8 + tile + 4 + 4;
   const dockGeom = (n) => {
     const tile = restingTileSize(n, W);
@@ -533,28 +533,28 @@ async function main() {
 
   // The dock is appd-driven now: registry order is the alphabetical
   // seed order, so the first tile is Browser (#0ea5e9 = 14,165,233).
-  // Tile 0 sits at (pillX + 8, pillTop + 1 + 8).
+  // Tile 0 sits at (pillX + 12, pillTop + 1 + 8).
   // The pill floats and centres (no glass at the far edges) and
   // there is no scroll chevron in the pill's padding strips. The
   // chevron count is scoped to the strips (like m9), NOT the whole
-  // dock band: the pill's bottom shade now composites to (41,43,47)
+  // dock band: the pill's bottom shade now composites to (27,28,34)
   // over the wallpaper, which falls within tolerance 10 of the
   // chevron colour and reads ~915px across the full band — the shade,
   // not a chevron.
   const tile0 = {
-    x0: g14.pillX + 8,
+    x0: g14.pillX + 12,
     y0: g14.pillTop + 1 + 8,
-    x1: g14.pillX + 8 + g14.tile,
+    x1: g14.pillX + 12 + g14.tile,
     y1: g14.pillTop + 1 + 8 + g14.tile,
   };
   const browserBlue = countColor(img, 14, 165, 233, 12, tile0);
-  const glassLeft = countColor(img, 52, 54, 59, 10, {
+  const glassLeft = countColor(img, 34, 36, 43, 10, {
     x0: 0,
     y0: dockBand.y0,
     x1: Math.max(0, g14.pillX - 8),
     y1: H,
   });
-  const glassRight = countColor(img, 52, 54, 59, 10, {
+  const glassRight = countColor(img, 34, 36, 43, 10, {
     x0: g14.pillX + g14.pillW + 8,
     y0: dockBand.y0,
     x1: W,
@@ -564,7 +564,7 @@ async function main() {
     countColor(img, 31, 41, 55, 10, {
       x0: g14.pillX,
       y0: g14.pillTop,
-      x1: g14.pillX + 8,
+      x1: g14.pillX + 12,
       y1: g14.pillTop + g14.pillH,
     }) +
     countColor(img, 31, 41, 55, 10, {
@@ -830,8 +830,8 @@ async function main() {
   await sleep(500);
   {
     const imgAlive = await shot(qmp, join(OUT, "m3-shot-after-crash.ppm"));
-    const t = countColor(imgAlive, 52, 54, 59, 10, { x0: 0, y0: 0, x1: W, y1: 32 });
-    const d = countColor(imgAlive, 52, 54, 59, 10, { x0: 0, y0: H - 128, x1: W, y1: H });
+    const t = countColor(imgAlive, 34, 36, 43, 10, { x0: 0, y0: 0, x1: W, y1: 32 });
+    const d = countColor(imgAlive, 34, 36, 43, 10, { x0: 0, y0: H - 128, x1: W, y1: H });
     check(
       "sandbox: shell still on screen after app crash",
       t > 10000 && d > 2000,
@@ -903,8 +903,8 @@ async function main() {
   // 11. Final frame still shows the shell, then clean poweroff.
   const shotFinal = join(OUT, "m3-shot-final.ppm");
   const imgFinal = await shot(qmp, shotFinal);
-  const fTop = countColor(imgFinal, 52, 54, 59, 10, { x0: 0, y0: 0, x1: W, y1: 32 });
-  const fDock = countColor(imgFinal, 52, 54, 59, 10, {
+  const fTop = countColor(imgFinal, 34, 36, 43, 10, { x0: 0, y0: 0, x1: W, y1: 32 });
+  const fDock = countColor(imgFinal, 34, 36, 43, 10, {
     x0: 0,
     y0: H - 128,
     x1: W,
