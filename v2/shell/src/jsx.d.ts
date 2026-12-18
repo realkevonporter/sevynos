@@ -38,6 +38,9 @@ declare global {
     // Files, Terminal, Notes, Browser). Absent on old list lines.
     singleInstance: boolean;
     permissions: string[];
+    // Installed bundle icon paths (absolute); absent when none.
+    iconLight?: string;
+    iconDark?: string;
   }
 
   // Menus (M4, Genesis menu program, design §2 + §6). The wire

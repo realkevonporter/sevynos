@@ -52,6 +52,10 @@ bool parseAppLine(const std::string& line, AppInfo& out) {
   for (const std::string& part : parts) {
     if (part.rfind("build=", 0) == 0)
       out.build = strtol(part.c_str() + 6, nullptr, 10);
+    else if (part.rfind("iconLight=", 0) == 0)
+      out.iconLight = part.substr(10);
+    else if (part.rfind("iconDark=", 0) == 0)
+      out.iconDark = part.substr(9);
   }
   if (parts[permsIdx].rfind("perms=", 0) == 0) {
     std::string perms = parts[permsIdx].substr(6);

@@ -3150,6 +3150,10 @@ void RnHost::installSevyn(jsi::Runtime& rt) {
                perms.setValueAtIndex(rt, j,
                                      apps[i].permissions[j].c_str());
              o.setProperty(rt, "permissions", perms);
+             if (!apps[i].iconLight.empty())
+               o.setProperty(rt, "iconLight", apps[i].iconLight.c_str());
+             if (!apps[i].iconDark.empty())
+               o.setProperty(rt, "iconDark", apps[i].iconDark.c_str());
              arr.setValueAtIndex(rt, i, o);
            }
            return arr;

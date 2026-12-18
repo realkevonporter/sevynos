@@ -172,6 +172,17 @@ export function iconPath(appId: string, mode: ThemeMode = "dark"): string {
   return "/usr/share/sevyn/shell/icons/" + mode + "/" + appId + ".png";
 }
 
+// Installed bundle icon for the theme, when the app declares one.
+// Rendered OVER the staged image icon: a missing bundle file draws
+// nothing and the image icon shows; both missing, the monogram.
+export function bundleIconPath(
+  app: ShellApp,
+  mode: ThemeMode = "dark",
+): string | null {
+  const p = mode === "light" ? app.iconLight : app.iconDark;
+  return p && p.startsWith("/") ? p : null;
+}
+
 // Extra fixed pill width the minimized section costs beyond its
 // tiles (gap unit 36): the separator rule plus one gap. Zero when
 // nothing is minimized — the apps-only geometry is unchanged.
@@ -398,12 +409,24 @@ export function Dock(props: DockProps): React.ReactElement {
           source={iconPath(app.id, props.mode ?? "dark")}
           style={{
             position: "absolute",
-            left: 0,
-            top: 0,
-            width: ts,
-            height: ts,
+            left: -Math.round(ts * 0.06),
+            top: -Math.round(ts * 0.06),
+            width: Math.round(ts * 1.12),
+            height: Math.round(ts * 1.12),
           }}
         />
+        {bundleIconPath(app, props.mode ?? "dark") ? (
+          <Image
+            source={bundleIconPath(app, props.mode ?? "dark") as string}
+            style={{
+              position: "absolute",
+              left: 0,
+              top: 0,
+              width: ts,
+              height: ts,
+            }}
+          />
+        ) : null}
       </View>
     );
   }

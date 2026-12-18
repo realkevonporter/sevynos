@@ -664,6 +664,8 @@ export function Shell(): React.ReactElement {
           glyph: a.glyph,
           // Absent on old list lines: single-instance (the default).
           singleInstance: a.singleInstance !== false,
+          iconLight: a.iconLight,
+          iconDark: a.iconDark,
         }))
       : APPS;
   // Mini player (P6): the `music-mini-player` window is a real
