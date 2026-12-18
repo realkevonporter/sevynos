@@ -976,13 +976,38 @@ uint32_t GenesisPresenter::imageTexture(const std::string& path,
   GLuint tex = 0;
   glGenTextures(1, &tex);
   glBindTexture(GL_TEXTURE_2D, tex);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
   glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
   glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, img->w, img->h, 0, GL_RGBA,
                GL_UNSIGNED_BYTE, img->rgba);
+  // Minification AA: static images (icons 256px drawn at ~56px in
+  // the dock, photos in thumbnails) alias badly with plain
+  // GL_LINEAR — detail crunches and shimmers during dock
+  // magnification. Generate a mip chain and trilinear-filter it,
+  // with anisotropy where the driver offers it. GLES2 only
+  // mipmaps power-of-two textures (NPOT needs OES_texture_npot);
+  // an NPOT texture with a mipmap filter is incomplete and draws
+  // black, so those keep GL_LINEAR.
+  const char* ext = (const char*)glGetString(GL_EXTENSIONS);
+  bool pot = (img->w & (img->w - 1)) == 0 && (img->h & (img->h - 1)) == 0;
+  bool npotOk = ext && strstr(ext, "GL_OES_texture_npot");
+  if (pot || npotOk) {
+    glGenerateMipmap(GL_TEXTURE_2D);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
+                    GL_LINEAR_MIPMAP_LINEAR);
+    if (ext && strstr(ext, "GL_EXT_texture_filter_anisotropic")) {
+      GLfloat maxAniso = 1.0f;
+      glGetFloatv(0x84FF /* GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT */,
+                  &maxAniso);
+      glTexParameterf(GL_TEXTURE_2D,
+                      0x84FE /* GL_TEXTURE_MAX_ANISOTROPY_EXT */,
+                      std::min(maxAniso, 8.0f));
+    }
+  } else {
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+  }
   glBindTexture(GL_TEXTURE_2D, 0);
   images_.push_back({path, tex, img->w, img->h});
   w = img->w;
