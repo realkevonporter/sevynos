@@ -180,7 +180,7 @@ static char *g_load_error; /* last main-frame load failure, or NULL */
 
 /* Forward pixels as a kind=shm memfd frame (host CPU-copy path).
  * Takes ownership of msg; releases the WPE buffer either way.
- * Used for real SHM buffers and for tiled DMA-BUFs converted via
+ * Used for real SHM buffers and for DMA-BUFs converted via
  * wpe_buffer_import_to_pixels(). */
 static void send_shm_frame(Json *msg, WPEBuffer *buffer,
                            const void *pixels, gsize size,
@@ -257,19 +257,24 @@ static void on_buffer_rendered(WPEView *view, WPEBuffer *buffer, gpointer data)
                     wpe_buffer_dma_buf_get_format(dmabuf),
                     (unsigned long long)
                         wpe_buffer_dma_buf_get_modifier(dmabuf));
-        /* Tiled (non-linear) DMA-BUF: the host CPU-copy path must
-         * drop it, which painted blank pages on the GF65. Convert
-         * in-tab via the real WPE 2.54 API and forward as SHM.
+        /* DMA-BUF (tiled or linear): the host CPU-copy path must
+         * drop tiled buffers, and linear buffers allocated on a
+         * different GPU than the compositor (GF65 is dual-GPU)
+         * may not be CPU-mappable there either — both painted
+         * blank pages while the RN shell painted fine. Convert
+         * every known-fourcc DMA-BUF in-tab via the real WPE
+         * 2.54 API and forward as SHM; only an unknown fourcc or
+         * a failed import falls through to forwarding the
+         * DMA-BUF as-is below.
          * (There is no hardware-acceleration-policy setting in
          * WPE WebKit — that is WebKitGTK-only; PR #651 invented
          * it in the stub headers and broke the image build.)
-         * Linear buffers keep the zero-copy DMA-BUF path below.
          * The GBytes is owned by the buffer: copy it out now,
          * never unref it. Rows are unpadded (width * 4). */
         guint64 modifier_value = wpe_buffer_dma_buf_get_modifier(dmabuf);
         const char *shm_format =
             shm_format_for_fourcc(wpe_buffer_dma_buf_get_format(dmabuf));
-        if (modifier_value != 0 && shm_format) {
+        if (shm_format) {
             GError *import_error = NULL;
             GBytes *bytes =
                 wpe_buffer_import_to_pixels(buffer, &import_error);
@@ -283,7 +288,7 @@ static void on_buffer_rendered(WPEView *view, WPEBuffer *buffer, gpointer data)
                 if (seq <= 5)
                     fprintf(stderr,
                             "sevyn-webd tab %s frame %ld kind=shm "
-                            "(converted tiled dmabuf modifier=0x%llx)\n",
+                            "(converted dmabuf modifier=0x%llx)\n",
                             t->id, seq,
                             (unsigned long long)modifier_value);
                 send_shm_frame(msg, buffer, pixels,
@@ -291,14 +296,22 @@ static void on_buffer_rendered(WPEView *view, WPEBuffer *buffer, gpointer data)
                                shm_format);
                 return;
             }
-            if (seq <= 5)
+            /* Rate-limited, not first-frames-only: if import keeps
+             * failing (wrong GPU), the log must still name it
+             * minutes in, without flooding at frame rate. */
+            if (seq <= 5 || seq % 300 == 0)
                 fprintf(stderr,
-                        "sevyn-webd tab %s frame %ld tiled dmabuf "
+                        "sevyn-webd tab %s frame %ld dmabuf "
                         "import_to_pixels failed: %s (forwarding "
                         "dmabuf as-is)\n",
                         t->id, seq,
                         import_error ? import_error->message : "?");
             g_clear_error(&import_error);
+        } else if (seq <= 5 || seq % 300 == 0) {
+            fprintf(stderr,
+                    "sevyn-webd tab %s frame %ld dmabuf fourcc=0x%x "
+                    "has no shm format (forwarding dmabuf as-is)\n",
+                    t->id, seq, wpe_buffer_dma_buf_get_format(dmabuf));
         }
         guint n_planes = wpe_buffer_dma_buf_get_n_planes(dmabuf);
         if (n_planes > WEBD_MAX_FDS)
@@ -1223,15 +1236,36 @@ int tab_process_main(int argc, char **argv)
                                          g_object_unref);
 
     /* Headless display on the compositor's DRM device when the
-     * host names one (SEVYN_WEBD_DRM_DEVICE=/dev/dri/renderD128);
-     * DMA-BUF import only works when WPE and Genesis share a GPU. */
+     * host names one (SEVYN_WEBD_DRM_DEVICE=/dev/dri/renderD128,
+     * set by init); DMA-BUF import only works when WPE and
+     * Genesis share a GPU, and the default pick on a dual-GPU
+     * box (GF65) can land on the wrong one. If the named device
+     * fails to create/connect, fall back to the default headless
+     * display instead of dying — a possibly-wrong-GPU tab that
+     * still converts frames beats no tab at all. */
     GError *error = NULL;
     const char *drm_device = getenv("SEVYN_WEBD_DRM_DEVICE");
-    if (drm_device && *drm_device)
+    bool display_connected = false;
+    if (drm_device && *drm_device) {
         t->display = wpe_display_headless_new_for_device(drm_device, &error);
-    else
+        if (t->display && wpe_display_connect(t->display, &error)) {
+            display_connected = true;
+            fprintf(stderr, "sevyn-webd tab %s: headless display on %s\n",
+                    t->id, drm_device);
+        } else {
+            fprintf(stderr,
+                    "sevyn-webd tab %s: headless display on %s failed: "
+                    "%s (falling back to default device)\n",
+                    t->id, drm_device, error ? error->message : "?");
+            g_clear_error(&error);
+            g_clear_object(&t->display);
+            t->display = wpe_display_headless_new();
+        }
+    } else {
         t->display = wpe_display_headless_new();
-    if (!t->display || !wpe_display_connect(t->display, &error)) {
+    }
+    if (!display_connected &&
+        (!t->display || !wpe_display_connect(t->display, &error))) {
         fprintf(stderr, "sevyn-webd tab %s: headless display failed: %s\n",
                 t->id, error ? error->message : "?");
         return 1;
@@ -1286,8 +1320,8 @@ int tab_process_main(int argc, char **argv)
 
     WebKitSettings *settings = webkit_web_view_get_settings(t->view);
     /* No software-compositing switch exists in WPE WebKit (the
-     * hardware-acceleration policy is WebKitGTK-only). Tiled
-     * DMA-BUF frames are converted to SHM in on_buffer_rendered
+     * hardware-acceleration policy is WebKitGTK-only). DMA-BUF
+     * frames are converted to SHM in on_buffer_rendered
      * via wpe_buffer_import_to_pixels, so GPU compositing paints
      * on every GPU without forcing software rendering. */
     webkit_settings_set_enable_javascript(settings, TRUE);
