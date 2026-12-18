@@ -98,6 +98,7 @@ export const APP_ICON_IDS: readonly string[] = [
   "studio",
   "terminal",
   "tokrah",
+  "video",
 ];
 
 /** Whether a stock direction-C icon is staged for this app id. */

@@ -280,6 +280,26 @@ def main():
     check("list carries color + glyph",
           "files|Files|1.0.0|#3b82f6|F|" in out, out)
 
+    # 3b. bundle icons: manifest iconLight/iconDark surface in list
+    # as absolute installed paths; a traversal icon is refused.
+    bicon = tmp / "iconapp.sevyn"
+    make_bundle(bicon, app_id="iconapp", name="IconApp",
+                extra_manifest={"iconLight": "assets/icon-light.png",
+                                "iconDark": "assets/icon-dark.png"},
+                assets={"assets/icon-light.png": b"PNG-L",
+                        "assets/icon-dark.png": b"PNG-D"})
+    rc, out = run_loader(env, "install", str(bicon))
+    check("install icon app", rc == 0, out)
+    rc, out = run_loader(env, "list")
+    check("list carries bundle icon paths",
+          f"|iconLight={apps}/iconapp/assets/icon-light.png" in out and
+          f"|iconDark={apps}/iconapp/assets/icon-dark.png" in out, out)
+    bbadicon = tmp / "badicon.sevyn"
+    make_bundle(bbadicon, app_id="badicon", name="BadIcon",
+                extra_manifest={"iconDark": "../escape.png"})
+    rc, out = run_loader(env, "install", str(bbadicon))
+    check("traversal icon refused", rc == 2 and "iconDark" in out, out)
+
     # 4. install with a tampered bundleHash is refused.
     b2 = tmp / "bad.sevyn"
     make_bundle(b2, app_id="bad", tamper_hash=True)
@@ -443,7 +463,7 @@ def main():
     # 20. registry survives a reload: list after a fresh process.
     rc, out = run_loader(env, "list")
     ids = {line.split("|")[0] for line in out.strip().splitlines()}
-    check("registry persists", ids == {"files", "self", "terminal", "perm2", "perm3", "perm4", "perm4b", "perm5"}, out)
+    check("registry persists", ids == {"files", "iconapp", "self", "terminal", "perm2", "perm3", "perm4", "perm4b", "perm5"}, out)
 
     # 21. native browser (PR 2): signed with a trusted key, binary
     # present + executable under the native bin dir — installs, and

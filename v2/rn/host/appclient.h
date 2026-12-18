@@ -33,6 +33,10 @@ struct AppInfo {
   // a single-instance app can have only one window open.
   bool singleInstance = true;
   std::vector<std::string> permissions;
+  // Installed bundle icon paths (absolute), empty when the bundle
+  // declares none. Shell prefers these over staged image icons.
+  std::string iconLight;
+  std::string iconDark;
 };
 
 class AppClient {

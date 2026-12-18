@@ -29,7 +29,7 @@ import {
   getSurfaceSizeSnapshot,
 } from "../../rn/renderer/sevyn-renderer";
 import { resolveAccent, typeStyle, appIconSizeFor } from "./theme";
-import { iconPath } from "./Dock";
+import { bundleIconPath, iconPath } from "./Dock";
 import {
   searchSync,
   searchFiles,
@@ -108,12 +108,24 @@ function tileFace(
         source={iconPath(app.id, mode)}
         style={{
           position: "absolute",
-          left: 0,
-          top: 0,
-          width: ts,
-          height: ts,
+          left: -Math.round(ts * 0.06),
+          top: -Math.round(ts * 0.06),
+          width: Math.round(ts * 1.12),
+          height: Math.round(ts * 1.12),
         }}
       />
+      {bundleIconPath(app, mode) ? (
+        <Image
+          source={bundleIconPath(app, mode) as string}
+          style={{
+            position: "absolute",
+            left: -Math.round(ts * 0.06),
+            top: -Math.round(ts * 0.06),
+            width: Math.round(ts * 1.12),
+            height: Math.round(ts * 1.12),
+          }}
+        />
+      ) : null}
     </View>
   );
 }

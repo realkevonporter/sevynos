@@ -390,6 +390,9 @@ struct manifest {
     char *binary;
     char *color;
     char *glyph;
+    char *icon; /* optional bundle-relative PNG */
+    char *icon_light;
+    char *icon_dark;
     int system;
     int protected_;
     int single_instance; /* default true; false = multi-instance */
@@ -420,6 +423,9 @@ static void manifest_free(struct manifest *m)
     free(m->binary);
     free(m->color);
     free(m->glyph);
+    free(m->icon);
+    free(m->icon_light);
+    free(m->icon_dark);
     for (size_t i = 0; i < m->npermissions; i++)
         free(m->permissions[i]);
     free(m->permissions);
@@ -785,6 +791,34 @@ static int parse_manifest(const jval_t *obj, const char *bundle_dir,
         goto fail;
     }
     m->glyph = strdup(s);
+    /* Optional bundle icons: relative PNG paths inside the bundle.
+     * iconLight/iconDark win by theme in the shell; icon is the
+     * single-icon fallback. A leading slash (catalog-style
+     * "/icons/<id>.png") is not a bundle path and is ignored for
+     * `icon` only, since published manifests carry that form. */
+    {
+        const char *fields[3] = {"icon", "iconLight", "iconDark"};
+        char **slots[3] = {&m->icon, &m->icon_light, &m->icon_dark};
+        for (int i = 0; i < 3; i++) {
+            v = json_obj_get(obj, fields[i]);
+            if (!v) continue;
+            s = json_str(v);
+            if (!s) {
+                snprintf(err, errcap, "manifest: %s must be a string", fields[i]);
+                goto fail;
+            }
+            if (i == 0 && s[0] == '/') continue;
+            size_t ilen = strlen(s);
+            if (!valid_bundle_relpath(s) || ilen < 4 ||
+                strcmp(s + ilen - 4, ".png") != 0 || strchr(s, '|')) {
+                snprintf(err, errcap,
+                         "manifest: %s must be a bundle-relative .png path",
+                         fields[i]);
+                goto fail;
+            }
+            *slots[i] = strdup(s);
+        }
+    }
     v = json_obj_get(obj, "system");
     m->system = v ? json_bool(v, 0) : 0;
     v = json_obj_get(obj, "protected");
@@ -1110,6 +1144,8 @@ struct reg_entry {
     char *sig_key_id; /* NULL when unsigned */
     char *kind;
     char *slot;
+    char *icon_light; /* bundle-relative, NULL when absent */
+    char *icon_dark;
 };
 
 struct registry {
@@ -1134,6 +1170,8 @@ static void registry_free(struct registry *r)
         free(e->sig_key_id);
         free(e->kind);
         free(e->slot);
+        free(e->icon_light);
+        free(e->icon_dark);
     }
     free(r->entries);
     memset(r, 0, sizeof(*r));
@@ -1186,6 +1224,8 @@ static int registry_remove(struct registry *r, const char *id)
             free(e->sig_key_id);
             free(e->kind);
             free(e->slot);
+            free(e->icon_light);
+            free(e->icon_dark);
             memmove(&r->entries[i], &r->entries[i + 1],
                     (r->n - i - 1) * sizeof(*e));
             r->n--;
@@ -1284,6 +1324,10 @@ static int registry_load(struct registry *r, char *err, size_t errcap)
         e->kind = strdup(kind ? kind : "app");
         const char *slot = json_str(json_obj_get(o, "slot"));
         e->slot = slot ? strdup(slot) : NULL;
+        const char *il = json_str(json_obj_get(o, "iconLight"));
+        if (il && valid_bundle_relpath(il)) e->icon_light = strdup(il);
+        const char *idk = json_str(json_obj_get(o, "iconDark"));
+        if (idk && valid_bundle_relpath(idk)) e->icon_dark = strdup(idk);
         const char *kid = json_str(json_obj_get(o, "signatureKeyId"));
         if (kid)
             e->sig_key_id = strdup(kid);
@@ -1385,6 +1429,20 @@ static int registry_save(struct registry *r, char *err, size_t errcap)
             if (eslot) REG_APPEND("],\"kind\":\"%s\",\"slot\":\"%s\"", ekind, eslot);
             else REG_APPEND("],\"kind\":\"%s\",\"slot\":null", ekind);
             free(ekind); free(eslot);
+        }
+        {
+            char *eil = e->icon_light ? json_escape(e->icon_light) : NULL;
+            char *eidk = e->icon_dark ? json_escape(e->icon_dark) : NULL;
+            if ((e->icon_light && !eil) || (e->icon_dark && !eidk)) {
+                free(eil); free(eidk); free(buf);
+                snprintf(err, errcap, "out of memory");
+                return -1;
+            }
+            if (eil) REG_APPEND(",\"iconLight\":\"%s\"", eil);
+            else REG_APPEND(",\"iconLight\":null");
+            if (eidk) REG_APPEND(",\"iconDark\":\"%s\"", eidk);
+            else REG_APPEND(",\"iconDark\":null");
+            free(eil); free(eidk);
         }
         if (e->sig_key_id) {
             char *ek = json_escape(e->sig_key_id);
@@ -1755,6 +1813,12 @@ static int cmd_install(const char *bundle_path)
             e->permissions[i] = strdup(m.permissions[i]);
         e->kind = strdup(m.kind ? m.kind : "app");
         if (m.slot) e->slot = strdup(m.slot);
+        {
+            const char *il = m.icon_light ? m.icon_light : m.icon;
+            const char *idk = m.icon_dark ? m.icon_dark : m.icon;
+            if (il) e->icon_light = strdup(il);
+            if (idk) e->icon_dark = strdup(idk);
+        }
         if (m.has_signature)
             e->sig_key_id = strdup(m.sig_key_id);
         free(dest);
@@ -2024,6 +2088,37 @@ static int cmd_list(void)
         printf("|kind=%s|slot=%s", e->kind?e->kind:"app", e->slot?e->slot:"-");
         if (e->native_)
             printf("|native=%s", e->binary);
+        {
+            /* Bundle icons: registry fields, falling back to the
+             * installed manifest so apps installed before the
+             * registry carried icons still surface theirs. Paths
+             * are resolved absolute under the app dir. */
+            char *il = e->icon_light ? strdup(e->icon_light) : NULL;
+            char *idk = e->icon_dark ? strdup(e->icon_dark) : NULL;
+            if (!il || !idk) {
+                char *mp = path_join(e->path, "manifest.json");
+                size_t mlen = 0;
+                char *mdata = mp ? read_file(mp, &mlen) : NULL;
+                free(mp);
+                if (mdata) {
+                    char jerr[128];
+                    jval_t *mroot = json_parse(mdata, jerr, sizeof(jerr));
+                    if (mroot) {
+                        const char *base = json_str(json_obj_get(mroot, "icon"));
+                        if (base && base[0] == '/') base = NULL;
+                        const char *ml = json_str(json_obj_get(mroot, "iconLight"));
+                        const char *md = json_str(json_obj_get(mroot, "iconDark"));
+                        if (!il) { const char *v2 = ml ? ml : base; if (v2 && valid_bundle_relpath(v2)) il = strdup(v2); }
+                        if (!idk) { const char *v2 = md ? md : base; if (v2 && valid_bundle_relpath(v2)) idk = strdup(v2); }
+                        json_free(mroot);
+                    }
+                    free(mdata);
+                }
+            }
+            if (il) printf("|iconLight=%s/%s", e->path, il);
+            if (idk) printf("|iconDark=%s/%s", e->path, idk);
+            free(il); free(idk);
+        }
         printf("\n");
     }
     registry_free(&reg);

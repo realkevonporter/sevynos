@@ -33,6 +33,10 @@ export interface ShellApp {
   // app opens a new window instead. Files, Terminal, Notes and
   // Browser are multi-instance (Kevon, 2026-11-10).
   singleInstance: boolean;
+  // Installed bundle icons (absolute paths from appd); the dock
+  // and launcher prefer these over staged image icons.
+  iconLight?: string;
+  iconDark?: string;
 }
 
 export const APPS: ShellApp[] = [
