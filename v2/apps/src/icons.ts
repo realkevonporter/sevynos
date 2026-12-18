@@ -8,28 +8,33 @@
 
 export const ICON_DIR = "/usr/share/sevyn/shell/icons";
 
-export function appIconPath(appId: string): string {
-  return ICON_DIR + "/" + appId + ".png";
+export type AppIconMode = "dark" | "light";
+
+// Theme-aware app icons (2026-12-18 realistic light/dark set):
+// staged under icons/light/ and icons/dark/; the bare icons/<id>.png
+// is the dark variant for mode-unaware callers.
+export function appIconPath(appId: string, mode: AppIconMode = "dark"): string {
+  return ICON_DIR + "/" + mode + "/" + appId + ".png";
 }
 
 // 96x96 variant for the fallback screen tile (App.tsx).
-export function appIconHeroPath(appId: string): string {
-  return ICON_DIR + "/hero/" + appId + ".png";
+export function appIconHeroPath(appId: string, mode: AppIconMode = "dark"): string {
+  return ICON_DIR + "/" + mode + "/hero/" + appId + ".png";
 }
 
 // 72x72 variant for the EmptyState tile (App.tsx).
-export function appIconLargePath(appId: string): string {
-  return ICON_DIR + "/large/" + appId + ".png";
+export function appIconLargePath(appId: string, mode: AppIconMode = "dark"): string {
+  return ICON_DIR + "/" + mode + "/large/" + appId + ".png";
 }
 
 // 40x40 variant for the Store list row (App.tsx).
-export function appIconSmallPath(appId: string): string {
-  return ICON_DIR + "/small/" + appId + ".png";
+export function appIconSmallPath(appId: string, mode: AppIconMode = "dark"): string {
+  return ICON_DIR + "/" + mode + "/small/" + appId + ".png";
 }
 
 // 20x20 glyph-only variant for window title bars.
-export function appIconTitlePath(appId: string): string {
-  return ICON_DIR + "/title/" + appId + ".png";
+export function appIconTitlePath(appId: string, mode: AppIconMode = "dark"): string {
+  return ICON_DIR + "/" + mode + "/title/" + appId + ".png";
 }
 
 export function symbolPath(name: string): string {
@@ -68,21 +73,26 @@ export function symbolDarkPath(name: string): string {
 // icon).
 
 export const APP_ICON_IDS: readonly string[] = [
-  "files",
-  "terminal",
   "browser",
-  "settings",
-  "music",
-  "photos",
-  "calendar",
-  "notes",
   "calculator",
-  "camera",
-  "video",
-  "messages",
+  "calendar",
   "calls",
-  "store",
+  "camera",
+  "code",
+  "files",
   "installer",
+  "maps",
+  "messages",
+  "music",
+  "notes",
+  "photos",
+  "radio",
+  "settings",
+  "solitaire",
+  "store",
+  "studio",
+  "terminal",
+  "tokrah",
 ];
 
 /** Whether a stock direction-C icon is staged for this app id. */
@@ -93,16 +103,20 @@ export function isStockAppIcon(appId: string): boolean {
 export type AppIconVariant = "hero" | "large" | "small" | "title";
 
 /** The staged path for an app icon variant (see the helpers above). */
-export function appIconVariantPath(appId: string, variant: AppIconVariant): string {
+export function appIconVariantPath(
+  appId: string,
+  variant: AppIconVariant,
+  mode: AppIconMode = "dark",
+): string {
   switch (variant) {
     case "hero":
-      return appIconHeroPath(appId);
+      return appIconHeroPath(appId, mode);
     case "large":
-      return appIconLargePath(appId);
+      return appIconLargePath(appId, mode);
     case "small":
-      return appIconSmallPath(appId);
+      return appIconSmallPath(appId, mode);
     case "title":
-      return appIconTitlePath(appId);
+      return appIconTitlePath(appId, mode);
   }
 }
 

@@ -77,7 +77,11 @@ const EMPTY_GROUPS: SearchGroups = { apps: [], files: [], settings: [], actions:
 // pattern: the app's flat colour under its staged icon PNG — a
 // missing file draws nothing, so the monogram shows. tileFace
 // itself lives in Dock.tsx (not exported); this mirrors it.
-function tileFace(app: ShellApp, ts: number): React.ReactElement {
+function tileFace(
+  app: ShellApp,
+  ts: number,
+  mode: ShellMode = "dark",
+): React.ReactElement {
   const radius = appIconSizeFor(ts).iconRadius;
   return (
     <View
@@ -101,7 +105,7 @@ function tileFace(app: ShellApp, ts: number): React.ReactElement {
         {app.glyph}
       </Text>
       <Image
-        source={iconPath(app.id)}
+        source={iconPath(app.id, mode)}
         style={{
           position: "absolute",
           left: 0,
@@ -333,7 +337,7 @@ export function Launcher(props: LauncherProps): React.ReactElement {
   function rowIcon(r: SearchResult): React.ReactElement {
     if (r.kind === "app") {
       const app = apps.find((a) => a.id === r.id);
-      if (app) return tileFace(app, 32);
+      if (app) return tileFace(app, 32, mode);
     }
     // Non-app rows: a single-letter chip in the sunken well (no
     // staged icon exists for settings/actions; files carry no icon
@@ -610,7 +614,7 @@ export function Launcher(props: LauncherProps): React.ReactElement {
                           : "transparent",
                     }}
                   >
-                    {tileFace(app, GRID_TILE)}
+                    {tileFace(app, GRID_TILE, mode)}
                     <Text
                       style={{
                         marginTop: 8,
