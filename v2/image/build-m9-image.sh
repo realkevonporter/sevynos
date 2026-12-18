@@ -659,7 +659,8 @@ for f in files terminal browser settings music photos calendar notes calculator 
     exit 1
   fi
 done
-mkdir -p "$STAGE/usr/share/sevyn/shell/icons/large" \
+mkdir -p "$STAGE/usr/share/sevyn/shell/icons/light/hero" "$STAGE/usr/share/sevyn/shell/icons/light/large" "$STAGE/usr/share/sevyn/shell/icons/light/small" "$STAGE/usr/share/sevyn/shell/icons/light/title" "$STAGE/usr/share/sevyn/shell/icons/dark/hero" "$STAGE/usr/share/sevyn/shell/icons/dark/large" "$STAGE/usr/share/sevyn/shell/icons/dark/small" "$STAGE/usr/share/sevyn/shell/icons/dark/title" \
+         "$STAGE/usr/share/sevyn/shell/icons/large" \
          "$STAGE/usr/share/sevyn/shell/icons/hero" \
          "$STAGE/usr/share/sevyn/shell/icons/small" \
          "$STAGE/usr/share/sevyn/shell/icons/title" \
@@ -672,6 +673,7 @@ cp "$ROOT/shell/icons/small/"*.png "$STAGE/usr/share/sevyn/shell/icons/small/"
 cp "$ROOT/shell/icons/title/"*.png "$STAGE/usr/share/sevyn/shell/icons/title/"
 cp "$ROOT/shell/icons/symbols/"*.png "$STAGE/usr/share/sevyn/shell/icons/symbols/"
 cp "$ROOT/shell/icons/symbols-dark/"*.png "$STAGE/usr/share/sevyn/shell/icons/symbols-dark/"
+for m in light dark; do cp "$ROOT/shell/icons/$m/"*.png "$STAGE/usr/share/sevyn/shell/icons/$m/"; for v in hero large small title; do cp "$ROOT/shell/icons/$m/$v/"*.png "$STAGE/usr/share/sevyn/shell/icons/$m/$v/"; done; done
 # File/folder icons (Yaru style, v2/shell/icons/build_icons.py):
 # staged under a separate dir so the dock e2e's 14-image count
 # under icons/ is untouched. The default (violet) folder and the

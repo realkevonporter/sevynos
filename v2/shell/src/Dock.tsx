@@ -166,8 +166,8 @@ export function magnifiedTileSize(distance: number, resting: number): number {
   return Math.round(resting + (peak - resting) * t);
 }
 
-export function iconPath(appId: string): string {
-  return "/usr/share/sevyn/shell/icons/" + appId + ".png";
+export function iconPath(appId: string, mode: ThemeMode = "dark"): string {
+  return "/usr/share/sevyn/shell/icons/" + mode + "/" + appId + ".png";
 }
 
 // Extra fixed pill width the minimized section costs beyond its
@@ -393,7 +393,7 @@ export function Dock(props: DockProps): React.ReactElement {
         {/* Real icon over the monogram: a missing file
             draws nothing, so the monogram shows. */}
         <Image
-          source={iconPath(app.id)}
+          source={iconPath(app.id, props.mode ?? "dark")}
           style={{
             position: "absolute",
             left: 0,

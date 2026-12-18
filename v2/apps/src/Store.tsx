@@ -671,7 +671,9 @@ export function Store(): React.ReactElement {
         </Text>
         {stock ? (
           <Image
-            source={size >= 64 ? appIconHeroPath(app.id) : appIconSmallPath(app.id)}
+            source={
+              size >= 64 ? appIconHeroPath(app.id, mode) : appIconSmallPath(app.id, mode)
+            }
             style={{ width: size, height: size, position: "absolute", left: 0, top: 0 }}
           />
         ) : remote !== undefined ? (
