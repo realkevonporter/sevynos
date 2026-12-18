@@ -79,6 +79,7 @@
 #include "sevyn-image-manager.h"
 #include "sevyn-blur-view.h"
 #include "sevyn-map-view.h"
+#include "sevyn-modal.h"
 #include "sevyn-scheduler-delegate.h"
 #include "sevyn-text-input.h"
 #include "sevyn-text-layout-manager.h"
@@ -121,7 +122,7 @@ facebook::react::ComponentDescriptorRegistry::Shared makeRegistry(
   providerRegistry.add(concreteComponentDescriptorProvider<TextComponentDescriptor>());
   providerRegistry.add(concreteComponentDescriptorProvider<RawTextComponentDescriptor>());
   providerRegistry.add(concreteComponentDescriptorProvider<ImageComponentDescriptor>());
-  providerRegistry.add(concreteComponentDescriptorProvider<ModalHostViewComponentDescriptor>());
+  providerRegistry.add(concreteComponentDescriptorProvider<SevynModalComponentDescriptor>());
   providerRegistry.add(concreteComponentDescriptorProvider<SafeAreaViewComponentDescriptor>());
   providerRegistry.add(concreteComponentDescriptorProvider<SevynTextInputComponentDescriptor>());
   // Sevyn Maps S3: the native MapView descriptor (name
@@ -985,6 +986,7 @@ FabricRuntime::FabricRuntime(
       std::make_unique<SevynFeatureFlagsProvider>());
   impl_->width = width;
   impl_->height = height;
+  setModalSurfaceSize((float)width, (float)height);
   impl_->moduleName = moduleName;
 
   // 1. ContextContainer + TextLayoutManager.
@@ -1199,8 +1201,10 @@ FabricRuntime::~FabricRuntime() {
 void FabricRuntime::induceBeat() {
   // Close idle scroll bursts first so endDrag/momentumEnd queue
   // into this same beat (pagination/snap handlers).
-  if (impl_ && impl_->delegate)
+  if (impl_ && impl_->delegate) {
     impl_->delegate->tickScrollEvents();
+    impl_->delegate->tickModals();
+  }
   if (impl_ && impl_->eventBeat != nullptr)
     impl_->eventBeat->induceBeat();
 }
@@ -1988,6 +1992,9 @@ void FabricRuntime::resizeSurface(int width, int height) {
   using namespace facebook::react;
   if (!impl_ || !impl_->surfaceHandler)
     return;
+  impl_->width = width;
+  impl_->height = height;
+  setModalSurfaceSize((float)width, (float)height);
   try {
     // Same constraints the constructor applies once: the root IS the
     // surface, so pin its minimum to the surface size so Yoga measures
@@ -2017,6 +2024,11 @@ void FabricRuntime::dispatchKey(
   impl_->lastCtrl = ctrl;
   impl_->lastAlt = alt;
   impl_->lastMeta = meta;
+  // Native Modal: Escape is the back button — topmost modal gets
+  // onRequestClose and consumes the key.
+  if (pressed && key == 1 && impl_->delegate &&
+      impl_->delegate->requestCloseTopModal())
+    return;
   // Sevyn Browser: a focused web view owns the keyboard — both
   // key-down and key-up forward to the page (keycode = evdev + 8,
   // the XKB hardware code; keyval = the keysym). A focused

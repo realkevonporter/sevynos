@@ -645,6 +645,11 @@ jobs:
       # the sync-update path logs the colour per frame.
       - name: Headless Fabric Animated probe (W5 gate)
         run: sh v2/rn/host/test-fabric-animated.sh /tmp/sevyn-rn-host v2/rn/host/deps
+      # Native Modal gate: real vendored RN Modal over the host
+      # ModalHostView (fade identity sheet, slide, stacked,
+      # pageSheet, onShow/onDismiss) — no Metro Modal shim.
+      - name: Headless Fabric Modal probe (native Modal gate)
+        run: sh v2/rn/host/test-fabric-modal.sh /tmp/sevyn-rn-host v2/rn/host/deps
       # Music gate: the Fabric Music app (src/music/) mounts
       # headless against a real audiod on the null device with
       # fixture tracks under /data — library scan, now-playing,

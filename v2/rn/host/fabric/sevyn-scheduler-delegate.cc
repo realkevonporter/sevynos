@@ -191,6 +191,13 @@ bool SevynSchedulerDelegate::scrollAt(float x, float y, float dx, float dy) {
   return true;
 }
 
+void SevynSchedulerDelegate::tickModals() {
+  if (mount_ && mount_->tickModals())
+    represent();
+}
+bool SevynSchedulerDelegate::requestCloseTopModal() {
+  return mount_ && mount_->requestCloseTopModal();
+}
 void SevynSchedulerDelegate::tickScrollEvents() {
   if (mount_)
     mount_->tickScrollEvents();
