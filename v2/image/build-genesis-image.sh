@@ -3501,12 +3501,36 @@ if [ "${WEB_ARG:-1}" = "1" ]; then
     # init and no frame is ever produced (the host gets away with
     # it on the Wayland platform; webd does not). There is no
     # hardware-acceleration policy in WPE WebKit (WebKitGTK-only);
-    # the tab converts tiled DMA-BUF frames to SHM via
+    # the tab converts DMA-BUF frames to SHM via
     # wpe_buffer_import_to_pixels (tab_wpe.c), so GPU frames paint
     # without forcing software compositing.
     # WEBKIT_DISABLE_DMABUF_RENDERER is a WebKitGTK variable; WPE
     # ignores it, so it is not set.
+    # Name the DRM render node explicitly: WPE's default headless
+    # device pick on a dual-GPU box (GF65) can land on the wrong
+    # GPU, where DMA-BUF import_to_pixels fails and pages paint
+    # blank while the shell paints fine (2026-12-17, nightly
+    # 727d527). Prefer renderD128, else the first render node.
+    # Exported only around the webd launch so no later daemon
+    # inherits a WPE-specific device pin.
+    WEBD_DRM_DEVICE=""
+    if [ -e /dev/dri/renderD128 ]; then
+      WEBD_DRM_DEVICE=/dev/dri/renderD128
+    else
+      for d in /dev/dri/renderD*; do
+        [ -e "$d" ] || continue
+        WEBD_DRM_DEVICE="$d"
+        break
+      done
+    fi
+    if [ -n "$WEBD_DRM_DEVICE" ]; then
+      SEVYN_WEBD_DRM_DEVICE="$WEBD_DRM_DEVICE"
+      WPE_DRM_DEVICE="$WEBD_DRM_DEVICE"
+      export SEVYN_WEBD_DRM_DEVICE WPE_DRM_DEVICE
+      echo "WEBD drm device $WEBD_DRM_DEVICE"
+    fi
     HOME=/data/browser XDG_CACHE_HOME=/data/browser/cache LIBGL_ALWAYS_SOFTWARE=1 SEVYN_WEBD_SOCKET=/run/sevyn-webd.sock SEVYN_WEBD_STATE_DIR=/data/browser WEBKIT_EXEC_PATH=/usr/share/sevyn/wpe/libexec/wpe-webkit-2.0 GST_PLUGIN_PATH=/usr/lib/x86_64-linux-gnu/gstreamer-1.0 GST_REGISTRY=/run/gst-registry.bin /usr/local/bin/sevyn-webd >/data/logs/sevyn-webd.log 2>&1 &
+    unset SEVYN_WEBD_DRM_DEVICE WPE_DRM_DEVICE
     echo "WEBD started (sevyn.web=1)"
   else
     echo "WEBD sevyn.web=1 but sevyn-webd not staged; Chromium browser unchanged"
