@@ -5,7 +5,8 @@
 // window (sevyn-webd + WPE WebKit, DMA-BUF via Genesis — CONTRACT.md),
 // presented by the SevynWebView native component ("sevyn-web-view")
 // keyed by tab id. If the daemon does not answer at boot the shell
-// runs on mock-webd.ts and labels itself "Engine preview".
+// shows an honest engine-down error with retry; mock-webd.ts fixture
+// pages run only under the explicit browserEnginePreview dev setting.
 //
 // Surfaces: sidebar (Bookmarks / Reading List / Privacy), toolbar
 // above tab strip (2026-12-07 revision, kept), unified address/search
@@ -30,7 +31,7 @@ import {
   zoomStep,
 } from "./browser-lib";
 import type { PrivacyReport, TabState } from "./browser-lib";
-import { CliWebdClient } from "./webd";
+import { chooseEngine, CliWebdClient } from "./webd";
 import type {
   Bookmark,
   Download,
@@ -80,7 +81,8 @@ export function Browser(): React.ReactElement {
   const [mode] = React.useState<"light" | "dark">(readMode);
   const p: Palette = paletteFor(mode);
   const clientRef = React.useRef<WebdClient | null>(null);
-  const [engine, setEngine] = React.useState<"mock" | "wpe">("mock");
+  const [engine, setEngine] =
+    React.useState<"mock" | "wpe" | "down" | "starting">("starting");
   const [tabs, setTabs] = React.useState<TabState[]>([]);
   const [activeId, setActiveId] = React.useState<string | null>(null);
   const [address, setAddress] = React.useState("");
@@ -140,24 +142,45 @@ export function Browser(): React.ReactElement {
     return tab;
   }, []);
 
-  // Boot: real daemon if it answers, mock otherwise.
-  React.useEffect(() => {
-    (async () => {
-      const cli = new CliWebdClient();
+  // Boot: real daemon, retrying briefly for start order. Fixture
+  // pages are dev-only (browserEnginePreview setting); a silent
+  // daemon in production is an honest error, never a fake page.
+  const boot = React.useCallback(async () => {
+    setEngine("starting");
+    const cli = new CliWebdClient();
+    let running = false;
+    for (let attempt = 0; attempt < 20 && !running; attempt++) {
       const st = await cli
         .status()
         .catch(() => ({ running: false, version: "", drm: "" }));
-      const client: WebdClient = st.running ? cli : new MockWebd();
-      clientRef.current = client;
-      setEngine(client.engine);
-      Sevyn.log("BROWSER engine " + client.engine);
-      const existing = await client.tabs();
-      if (existing.tabs.length === 0) await client.openTab("sevyn://start");
-      await syncTabs(client);
-      await refreshChrome(client);
-    })();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+      running = st.running;
+      if (!running) await new Promise((r) => setTimeout(r, 500));
+    }
+    let devPreview = false;
+    try {
+      devPreview = Sevyn.exec("sevyn settings get browserEnginePreview").includes(
+        "true",
+      );
+    } catch {}
+    const choice = chooseEngine(running, devPreview);
+    Sevyn.log("BROWSER engine " + choice);
+    if (choice === "down") {
+      clientRef.current = null;
+      setEngine("down");
+      return;
+    }
+    const client: WebdClient = choice === "wpe" ? cli : new MockWebd();
+    clientRef.current = client;
+    setEngine(client.engine);
+    const existing = await client.tabs();
+    if (existing.tabs.length === 0) await client.openTab("sevyn://start");
+    await syncTabs(client);
+    await refreshChrome(client);
+  }, [refreshChrome, syncTabs]);
+
+  React.useEffect(() => {
+    void boot();
+  }, [boot]);
 
   const client = () => clientRef.current as WebdClient;
 
@@ -566,6 +589,49 @@ export function Browser(): React.ReactElement {
             <Text style={{ color: "#ffffff", fontWeight: "600" }}>Try again</Text>
           </Pressable>
         </View>
+      ) : null}
+    </View>
+  ) : engine === "down" || engine === "starting" ? (
+    <View
+      style={{
+        flex: 1,
+        alignItems: "center",
+        justifyContent: "center",
+        backgroundColor: p.page,
+        padding: 32,
+      }}
+    >
+      <Text style={{ fontSize: 22, fontWeight: "700", color: p.textPrimary }}>
+        {engine === "starting"
+          ? "Starting browser engine…"
+          : "Browser engine isn't running"}
+      </Text>
+      {engine === "down" ? (
+        <>
+          <Text
+            style={{
+              fontSize: 14,
+              color: p.textSecondary,
+              marginTop: 10,
+              textAlign: "center",
+            }}
+          >
+            sevyn-webd did not answer, so no page can load. This is an error, not a
+            preview page.
+          </Text>
+          <Pressable
+            onPress={() => void boot()}
+            style={{
+              marginTop: 20,
+              paddingHorizontal: 22,
+              paddingVertical: 10,
+              borderRadius: 10,
+              backgroundColor: p.accent,
+            }}
+          >
+            <Text style={{ color: "#ffffff", fontWeight: "600" }}>Try again</Text>
+          </Pressable>
+        </>
       ) : null}
     </View>
   ) : content ? (
@@ -988,7 +1054,9 @@ export function Browser(): React.ReactElement {
           <Text style={{ fontSize: 11, color: p.textMuted }}>
             {engine === "mock"
               ? "Engine preview (mock surface)"
-              : "WPE WebKit · sevyn-webd"}
+              : engine === "down"
+                ? "Engine down"
+                : "WPE WebKit · sevyn-webd"}
           </Text>
         </View>
       ) : null}

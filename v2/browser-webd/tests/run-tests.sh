@@ -177,6 +177,26 @@ check "tabs empty after close" "$OUT" '"tabs":[]'
 OUT=$(web clear-history)
 check "clear history" "$OUT" '"cleared":'
 
+# Privilege-drop socket regression (GF65 2026-12-19): webd drops
+# to sevyn-web before bind, so its socket must live in a directory
+# that user owns — /run itself is root-owned and bind fails EACCES,
+# leaving the shell on the fixture page. Prove the dropped daemon
+# binds in its own dir and the CLI handshake answers.
+if [ "$(id -u)" = 0 ] && id nobody >/dev/null 2>&1; then
+  kill "$DAEMON_PID" 2>/dev/null; wait "$DAEMON_PID" 2>/dev/null
+  chmod 0755 "$TMP"
+  mkdir -p "$TMP/sockdir" "$TMP/state2"
+  chown nobody:nogroup "$TMP/sockdir" "$TMP/state2"
+  chmod 0755 "$TMP/sockdir"
+  SEVYN_WEBD_SOCKET="$TMP/sockdir/webd.sock" SEVYN_WEBD_STATE_DIR="$TMP/state2" \
+    "$BUILD/sevyn-webd-test" --user nobody --foreground 2>"$TMP/daemon2.log" &
+  DAEMON_PID=$!
+  for _ in $(seq 1 50); do [ -S "$TMP/sockdir/webd.sock" ] && break; sleep 0.1; done
+  OUT=$(SEVYN_WEBD_SOCKET="$TMP/sockdir/webd.sock" web status)
+  check "dropped-user daemon answers status" "$OUT" '"running":true'
+  check "dropped-user socket owned by nobody" "$(stat -c %U "$TMP/sockdir/webd.sock" 2>/dev/null)" "nobody"
+fi
+
 if [ "$FAIL" != 0 ]; then
   echo "--- daemon log ---"; cat "$TMP/daemon.log"
   echo "integration: FAILURES"

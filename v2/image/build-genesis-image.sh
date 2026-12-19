@@ -3711,9 +3711,15 @@ if [ "${WEB_ARG:-1}" = "1" ]; then
     # HOME/state/cache, and the render node via the render group;
     # webd drops root to it (--user) before spawning helpers.
     # The sandbox stays ON.
-    mkdir -p /run/user/1000 /data/browser/cache /data/logs
+    mkdir -p /run/user/1000 /run/sevyn-webd /data/browser/cache /data/logs
     chown 1000:1000 /run/user/1000
     chmod 0700 /run/user/1000
+    # Socket dir owned by sevyn-web: webd drops root before bind,
+    # and /run itself is root-owned, so binding /run/sevyn-webd.sock
+    # as uid 1000 fails EACCES and the daemon never answers (GF65
+    # fixture page, 2026-12-19). Clients connect through this dir.
+    chown 1000:1000 /run/sevyn-webd
+    chmod 0755 /run/sevyn-webd
     if [ "$(stat -c %u /data/browser 2>/dev/null)" != "1000" ]; then
       chown -R 1000:1000 /data/browser 2>/dev/null || echo "WEBD WARNING chown /data/browser to sevyn-web failed"
     fi
@@ -3726,7 +3732,7 @@ if [ "${WEB_ARG:-1}" = "1" ]; then
     HOME=/data/browser XDG_RUNTIME_DIR=/run/user/1000 /usr/local/bin/sevyn-webd --exec-as-user sevyn-web -- /usr/bin/dbus-daemon --session --address=unix:path=/run/user/1000/bus --fork --nopidfile >/data/logs/sevyn-web-session-bus.log 2>&1 \
       && echo "WEBD session bus started for sevyn-web" \
       || echo "WEBD WARNING session bus failed (see /data/logs/sevyn-web-session-bus.log)"
-    HOME=/data/browser XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus XDG_CACHE_HOME=/data/browser/cache LIBGL_ALWAYS_SOFTWARE=1 SEVYN_WEBD_SOCKET=/run/sevyn-webd.sock SEVYN_WEBD_STATE_DIR=/data/browser WEBKIT_EXEC_PATH=/usr/share/sevyn/wpe/libexec/wpe-webkit-2.0 GST_PLUGIN_PATH=/usr/lib/x86_64-linux-gnu/gstreamer-1.0 GST_REGISTRY=/run/user/1000/gst-registry.bin /usr/local/bin/sevyn-webd --user sevyn-web >/data/logs/sevyn-webd.log 2>&1 &
+    HOME=/data/browser XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus XDG_CACHE_HOME=/data/browser/cache LIBGL_ALWAYS_SOFTWARE=1 SEVYN_WEBD_SOCKET=/run/sevyn-webd/webd.sock SEVYN_WEBD_STATE_DIR=/data/browser WEBKIT_EXEC_PATH=/usr/share/sevyn/wpe/libexec/wpe-webkit-2.0 GST_PLUGIN_PATH=/usr/lib/x86_64-linux-gnu/gstreamer-1.0 GST_REGISTRY=/run/user/1000/gst-registry.bin /usr/local/bin/sevyn-webd --user sevyn-web >/data/logs/sevyn-webd.log 2>&1 &
     unset SEVYN_WEBD_DRM_DEVICE WPE_DRM_DEVICE
     echo "WEBD started as sevyn-web (sevyn.web=1)"
   else

@@ -24,7 +24,7 @@
 // exactly as a map's backend does. SevynWebSessions is that store:
 // one entry per mounted SevynWebView tag, owning a frame-subscribe
 // connection thread to the daemon socket ($SEVYN_WEBD_SOCKET, else
-// /run/sevyn-webd.sock, else $XDG_RUNTIME_DIR/sevyn-webd.sock —
+// /run/sevyn-webd/webd.sock, else $XDG_RUNTIME_DIR/sevyn-webd.sock —
 // the daemon's own resolution order, with the init socket first
 // because that is where the session init puts it) and its frame id
 // (1..WEB_MAX_VIEWS, /sevyn-web-<id>). The mount syncs a session

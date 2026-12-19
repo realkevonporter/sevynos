@@ -2,8 +2,9 @@
 //
 // Control plane is `sevyn web …` CLI verbs over Sevyn.execAsync
 // (cli.exec permission), JSON on stdout. If the daemon does not
-// answer `sevyn web status`, the shell falls back to mock-webd.ts,
-// labelling itself "Engine preview". The shell only ever talks to
+// answer `sevyn web status`, the shell shows an honest engine-down
+// error (mock-webd.ts only under the explicit browserEnginePreview
+// dev setting). The shell only ever talks to
 // the WebdClient interface below — mock and daemon are
 // interchangeable, which is the point of the contract. The page
 // surface itself is the SevynWebView native component
@@ -143,6 +144,17 @@ async function verb<T>(args: string[]): Promise<{ code: number; data: T | null }
     data = null;
   }
   return { code: Number.isNaN(code) ? -1 : code, data };
+}
+
+// Production must never silently substitute fixture pages for the
+// real web: mock is reachable only when the dev preview setting is
+// explicitly on. Otherwise a silent daemon is an error state.
+export function chooseEngine(
+  daemonRunning: boolean,
+  devPreview: boolean,
+): "wpe" | "mock" | "down" {
+  if (daemonRunning) return "wpe";
+  return devPreview ? "mock" : "down";
 }
 
 export class CliWebdClient implements WebdClient {
