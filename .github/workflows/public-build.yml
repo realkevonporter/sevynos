@@ -85,6 +85,7 @@ jobs:
             xdg-dbus-proxy \
             libglib2.0-dev \
             glib-networking \
+            ca-certificates \
             libsoup-3.0-0 \
             libsoup-3.0-dev \
             libgstreamer-gl1.0-0 \
